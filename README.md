@@ -468,8 +468,9 @@ exactly as they would be after a process kill. A rolling deploy that adds a job 
 get right; see **Rolling deploys and new job kinds** below.
 
 **A `Node` does this for you.** Cancelling a `Node`'s context is a *drain* request, not an abort: every
-runner is told to stop claiming, each is drained against `NodeConfig.DrainTimeout`, the timeout warning
-names how many jobs were still in flight, and only then is the scheduler and health server torn down.
+runner, those added with `AddRunner` included, is told to stop claiming, each is drained against
+`NodeConfig.DrainTimeout`, the timeout warning names how many jobs were still in flight, and only then is
+the scheduler and health server torn down.
 A zero `DrainTimeout` waits for in-flight work however long it takes — genuinely unbounded, since the
 heartbeat renews a running job's lease indefinitely. Size it to the longest drain your deployment will
 tolerate.
@@ -2130,14 +2131,74 @@ in any states, so a batch's view shows what has been produced before the batch h
 </details>
 
 <details>
+<summary><strong><code>Adding and removing runners while a node runs</code></strong></summary>
+<br>
+
+A host whose work comes and goes (a runner per tenant, per provider, or per any resource that is switched
+on and off) adds runners to a running `Node` and removes them again, without a restart:
+
+```go
+node, _ := flywheel.NewNode(flywheel.NodeConfig{
+    Runners:          []flywheel.RunnerConfig{baseRunner}, // stays for the node's life
+    DrainTimeout:     30 * time.Second,
+    RegistryInterval: 15 * time.Second,
+})
+go func() { _ = node.Run(ctx) }()
+
+// The resource is switched on: start a runner for its queue.
+h, err := node.AddRunner(flywheel.RunnerConfig{
+    Name: "provider-x", DB: db, Driver: driver, Registry: reg,
+    Queues: []string{"provider-x"}, Concurrency: 4,
+})
+if err != nil {
+    // ErrNodeDraining: the node is draining or has stopped, and takes no new runner.
+    // ErrDuplicateRunner: a runner named "provider-x" is still on the node.
+    // Anything else: the config itself is invalid.
+    return err
+}
+
+// Later, the resource is switched off: stop claiming, finish what is in flight, leave.
+if err := node.RemoveRunner(ctx, h); err != nil {
+    var timeout *flywheel.DrainTimeoutError
+    if errors.As(err, &timeout) {
+        // timeout.InFlight jobs are still running; the runner leaves by itself once they finish.
+    }
+}
+```
+
+**An added runner is covered as a configured one is.** `AddRunner` validates its config as `NewNode` does,
+through `NewRunner`, and refuses a `Name` another runner on the node already has with `ErrDuplicateRunner`;
+`Name` is optional, and unnamed runners never collide. On a running node the runner starts claiming at
+once. Before `Run` it waits and starts with the others, so a host can build its first set this way. A
+registering node lists it on its row, with its name and its registry's kinds, before `AddRunner` returns,
+and drops it as soon as `RemoveRunner` has removed it, without waiting for the next heartbeat. A requested
+drain and `Run`'s own drain stop and drain it with the rest, under the one `DrainTimeout`, and an error its
+`Run` returns stops the node, as a configured runner's does. Once a drain has begun, or `Run` has returned,
+`AddRunner` refuses with `ErrNodeDraining`.
+
+**What `RemoveRunner` waits for.** It stops the runner's claims and blocks until the jobs it has in flight
+finish, never cancelling one, bounded by its context and the node's `DrainTimeout`, whichever ends first.
+When the wait ends first it returns a `*DrainTimeoutError` naming the jobs still in flight, and the runner
+stays on the node, stopped: it keeps its name and its place on the row, is drained with the rest when the
+node drains, and leaves by itself once its last job finishes; calling `RemoveRunner` again waits for that
+again. A handle that names no runner on the node (the zero `RunnerHandle`, one from another node, or one
+whose runner has left) is refused with `ErrUnknownRunner`. Only `AddRunner` hands out handles, so the
+runners in `NodeConfig.Runners` stay for the node's life, and the first of them is always there for the
+registry and the default readiness check. Both calls are safe from any goroutine, during `Run` and during a
+drain.
+
+</details>
+
+<details>
 <summary><strong><code>Nodes and queue pause — seeing the fleet and holding a queue</code></strong></summary>
 <br>
 
 **The node registry.** Set `NodeConfig.RegistryInterval` and a `Node` registers itself in `job_nodes`.
 Before it starts anything it writes a row for this process lifetime — a new id, its `host:pid` (the
 `executor_id` its runners stamp on every run), its host, the `Version` and `Commit` you give it, its
-runners' queues, executor classes, and slots, and every kind their registries register — then heartbeats
-it with each runner's jobs in flight, and stamps its stop time when `Run` returns:
+runners' names, queues, executor classes, and slots, and every kind their registries register — then
+heartbeats it with each runner's jobs in flight, rewrites it at once when `AddRunner` or `RemoveRunner`
+changes its runners, and stamps its stop time when `Run` returns:
 
 ```go
 node, err := flywheel.NewNode(flywheel.NodeConfig{
@@ -2165,7 +2226,8 @@ runner's executor class — as far back as `NodeRetention` keeps rows.
 **Draining a node.** `RequestDrain(ctx, db, nodeID)` asks one node to stop taking work, and records the
 request, with its actor and reason, in the control history. Within one heartbeat the node stops every
 runner's claims and reports `Draining`, then `Drained` once its jobs in flight finish. It keeps running —
-its health server and its Scheduler — until its context ends, and takes work again only after a restart.
+its health server and its Scheduler — until its context ends, refuses `AddRunner` with `ErrNodeDraining`,
+and takes work again only after a restart.
 
 **Pausing a queue across the fleet.** `PauseQueue(ctx, db, queue)` holds a queue for every Runner: each
 reads the paused set once per `RunnerConfig.QueueStateRefresh` (five seconds by default), before it

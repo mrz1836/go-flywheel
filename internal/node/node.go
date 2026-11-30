@@ -1,8 +1,10 @@
 // Package node hosts the Node lifecycle: it wires one or more runners, an
 // optional scheduler, and an optional health server into a single Run call that
-// starts them together and drains cleanly on context cancellation. It is a leaf
-// over internal/core, re-exported through the root flywheel facade as Node,
-// NodeConfig, HealthConfig, and NewNode.
+// starts them together and drains cleanly on context cancellation. A host may
+// also add runners to a Node and remove them while it runs, and the Node covers
+// those as it covers its configured ones. It is a leaf over internal/core,
+// re-exported through the root flywheel facade as Node, NodeConfig,
+// HealthConfig, NewNode, RunnerHandle, and the Node's sentinel errors.
 package node
 
 import (
@@ -33,7 +35,8 @@ type HealthConfig struct {
 	// Addr is the listen address (e.g. ":8080"). Empty disables the server.
 	Addr string
 	// Readiness reports whether the node is ready to serve work. When nil, the
-	// Node installs a default that pings the first runner's database. /healthz is
+	// Node installs a default that pings the database of the first runner in
+	// NodeConfig.Runners, whatever runners are added or removed. /healthz is
 	// always a shallow liveness 200; /readyz gates its 200 on Readiness.
 	Readiness func(ctx context.Context) error
 	// MetricsHandler, when non-nil, is served at /metrics. The Node stays format-
@@ -52,7 +55,9 @@ type HealthConfig struct {
 type NodeConfig struct {
 	// Runners are the dispatch loops this Node hosts. Each may claim a different
 	// set of queues at a different concurrency for a different executor class. At
-	// least one is required.
+	// least one is required, and no two may share a non-empty Name. They stay for
+	// the Node's life; AddRunner adds more, before Run or while it runs, and
+	// RemoveRunner removes those again.
 	Runners []core.RunnerConfig
 	// Scheduler, when non-nil, runs periodic ticks plus the stuck-lease sweep,
 	// and applies the periodic definitions its Periodics declare and keeps them
@@ -91,13 +96,16 @@ type NodeConfig struct {
 	// names the gaps), write the node's row — a new id for this process
 	// lifetime, its host:pid (the job_runs.executor_id its runners write), host,
 	// Version, Commit, runners, and the kinds their registries register — and
-	// heartbeat it at this cadence with its runners' in-flight counts. Run
+	// heartbeat it at this cadence with its runners' in-flight counts. The row
+	// lists every runner on the node, added ones included: AddRunner and
+	// RemoveRunner write it at once rather than at the next heartbeat. Run
 	// writes the row's stop time once its runners have stopped, before it
 	// returns. ListNodes reads the rows.
 	//
 	// A registering node honors RequestDrain within one heartbeat: it stops
 	// every runner's claims and reports draining, then drained once nothing is in
-	// flight, and keeps running and heartbeating until its context ends. With a
+	// flight, and keeps running and heartbeating until its context ends. From
+	// then on AddRunner refuses with ErrNodeDraining. With a
 	// Scheduler it also deletes the rows of nodes whose heartbeat is older than
 	// the Scheduler's NodeRetention, at start and then hourly. Keep the interval
 	// well below ListNodesParams.StaleAfter (a minute by default), or a healthy
@@ -111,14 +119,33 @@ type NodeConfig struct {
 // scheduler, and an optional health server, starts them together, and drains
 // cleanly when its context is cancelled. It turns the ~100 lines of lifecycle
 // boilerplate every host re-implements into a single Run call.
+//
+// A host whose work comes and goes, such as a runner per resource that is
+// switched on and off, adds runners with AddRunner and removes them with
+// RemoveRunner without restarting the Node. An added runner is covered as a
+// configured one is: by the registry row, a requested drain, and Run's drain.
 type Node struct {
 	cfg       NodeConfig
-	runners   []*core.Runner
 	scheduler *core.Scheduler
 	logger    *slog.Logger
 	// registry is the node's job_nodes row and its upkeep; nil when the node
 	// does not register.
 	registry *registration
+
+	// mu guards the runners and where the node is in its life. It is never
+	// held across a database write or a wait: the registry takes its own lock
+	// first and this one inside it, never the other way round.
+	mu sync.Mutex
+	// runners are the runners the node hosts: NodeConfig.Runners first, in
+	// order, then each one AddRunner added and RemoveRunner has not removed.
+	runners []*hostedRunner
+	state   nodeState
+	// start starts a runner on Run's run context, and writeRow writes a
+	// registering node's row at once on it. Run sets both before it starts its
+	// runners; until then they are nil, and writeRow stays nil for a node that
+	// does not register.
+	start    func(hr *hostedRunner)
+	writeRow func()
 }
 
 // NewNode validates cfg and constructs the Node. Each runner is built through
@@ -133,13 +160,16 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		logger = slog.Default()
 	}
 
-	runners := make([]*core.Runner, 0, len(cfg.Runners))
+	runners := make([]*hostedRunner, 0, len(cfg.Runners))
 	for i := range cfg.Runners {
-		r, err := core.NewRunner(cfg.Runners[i])
+		hr, err := newHostedRunner(cfg.Runners[i])
 		if err != nil {
 			return nil, fmt.Errorf("flywheel: node runner[%d]: %w", i, err)
 		}
-		runners = append(runners, r)
+		if err = checkName(runners, cfg.Runners[i].Name); err != nil {
+			return nil, fmt.Errorf("flywheel: node runner[%d]: %w", i, err)
+		}
+		runners = append(runners, hr)
 	}
 
 	// The scheduler config is validated by its own constructor rather than here.
@@ -158,12 +188,9 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		cfg.Health.Readiness = dbPinger(cfg.Runners[0].DB)
 	}
 
-	registry, err := newRegistration(cfg, runners, logger)
-	if err != nil {
-		return nil, err
-	}
-
-	return &Node{cfg: cfg, runners: runners, scheduler: scheduler, logger: logger, registry: registry}, nil
+	n := &Node{cfg: cfg, scheduler: scheduler, logger: logger, runners: runners, state: stateIdle}
+	n.registry = newRegistration(cfg, logger, n.hostedRunners, n.drainRequested)
+	return n, nil
 }
 
 // Run starts every component and blocks until ctx is cancelled and all components
@@ -174,15 +201,17 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 // Cancelling ctx is a *drain* request, not an abort. Every runner is told to stop
 // claiming, then drained; only once the drain has finished — or run out of
 // DrainTimeout — is the rest of the node torn down.
+//
+// The runners are those in NodeConfig.Runners and those AddRunner added, before
+// Run or while it runs. Run starts them together, and its drain covers every one
+// still on the node, under the one DrainTimeout.
 func (n *Node) Run(ctx context.Context) error {
-	// A registering node checks its table and writes its row before anything
-	// starts, so a node that cannot register claims nothing, and one that can is
-	// listed from its first claim.
+	// A registering node checks its table before anything starts, so a node that
+	// cannot register claims nothing.
 	if n.registry != nil {
 		if err := n.registry.checkSchema(ctx); err != nil {
 			return err
 		}
-		n.registry.start(ctx)
 	}
 
 	// The components run on a context detached from the caller's. That is what
@@ -192,25 +221,39 @@ func (n *Node) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 
-	var wg sync.WaitGroup
-	errCh := make(chan error, len(n.runners)+3)
 	// fail records a component's first real (non-cancellation) error and tears
 	// down its siblings by cancelling the shared run context.
+	var failure firstError
 	fail := func(err error) {
 		if err != nil && !errors.Is(err, context.Canceled) {
-			errCh <- err
+			failure.keep(err)
 			cancel()
 		}
 	}
 
-	for i := range n.runners {
-		r := n.runners[i]
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			fail(r.Run(runCtx))
-		}()
+	n.mu.Lock()
+	n.start = func(hr *hostedRunner) { n.launch(runCtx, fail, hr) }
+	if n.registry != nil {
+		n.writeRow = func() { n.registry.refresh(runCtx) }
 	}
+	n.mu.Unlock()
+
+	// A registering node writes its row before its runners start, so it is
+	// listed from its first claim. A runner AddRunner adds meanwhile is on the
+	// row too: start writes it, or AddRunner does once start has.
+	if n.registry != nil {
+		n.registry.start(ctx)
+	}
+
+	n.mu.Lock()
+	n.state = stateRunning
+	for _, hr := range n.runners {
+		n.start(hr)
+	}
+	started := len(n.runners)
+	n.mu.Unlock()
+
+	var wg sync.WaitGroup
 	if n.scheduler != nil {
 		wg.Add(1)
 		go func() {
@@ -232,68 +275,80 @@ func (n *Node) Run(ctx context.Context) error {
 			fail(n.registry.run(runCtx))
 		}()
 	}
+	components := make(chan struct{})
+	go func() { wg.Wait(); close(components) }()
 
 	n.logger.InfoContext(ctx, "flywheel: node started",
-		"runners", len(n.runners),
+		"runners", started,
 		"scheduler", n.scheduler != nil,
 		"health_addr", n.cfg.Health.Addr)
 
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-
 	select {
-	case <-done:
 	case <-ctx.Done():
-		drainCtx, cancelDrain := n.drainContext()
+	case <-runCtx.Done():
+		// A component failed, and cancelling the run context ends every other
+		// one. The node takes no new runner while they exit, and a host cancel
+		// meanwhile turns the wait into the drain below, bounded as any drain is.
+		_, exits := n.beginDrain(false)
+		awaitComponents(ctx, append(exits, components))
+	}
+	if ctx.Err() != nil {
+		drainCtx, cancelDrain := n.drainContext(context.Background())
 		defer cancelDrain()
 
-		n.drainRunners(ctx, drainCtx)
+		exits := n.drainRunners(ctx, drainCtx)
 		// The runners have stopped claiming and have had their whole drain budget.
 		// What is left is the scheduler and the health server, which have no
 		// in-flight work to protect and stop on the run context.
 		cancel()
-		n.awaitComponents(drainCtx, done)
+		awaitComponents(drainCtx, append(exits, components))
 	}
+
+	n.mu.Lock()
+	n.state = stateStopped
+	n.mu.Unlock()
 
 	// The runners have stopped, so the row's last word is its stop time.
 	if n.registry != nil {
 		n.registry.stop(ctx)
 	}
 
-	if firstErr := drainErrors(errCh); firstErr != nil {
-		n.logger.ErrorContext(ctx, "flywheel: node stopped with error", "error", firstErr)
-		return firstErr
+	if err := failure.get(); err != nil {
+		n.logger.ErrorContext(ctx, "flywheel: node stopped with error", "error", err)
+		return err
 	}
 	n.logger.InfoContext(ctx, "flywheel: node drained and stopped")
 	return nil
 }
 
-// drainContext bounds the whole shutdown sequence. It is built on a fresh
-// background context rather than the caller's, which is already cancelled by the
-// time it is needed.
+// drainContext bounds a drain by DrainTimeout, on parent. Run's drain passes a
+// fresh background context, since the caller's is already cancelled by the time
+// it is needed; RemoveRunner passes its caller's, so whichever ends first ends
+// the wait.
 //
-// A zero DrainTimeout waits for in-flight work however long it takes.
-func (n *Node) drainContext() (context.Context, context.CancelFunc) {
+// A zero DrainTimeout leaves parent unbounded: Run's drain then waits for
+// in-flight work however long it takes.
+func (n *Node) drainContext(parent context.Context) (context.Context, context.CancelFunc) {
 	if n.cfg.DrainTimeout <= 0 {
-		return context.Background(), func() {}
+		return parent, func() {}
 	}
-	return context.WithTimeout(context.Background(), n.cfg.DrainTimeout)
+	return context.WithTimeout(parent, n.cfg.DrainTimeout)
 }
 
 // drainRunners expresses the Node's drain in terms of the Runner's
 // rather than duplicating it: waiting on component goroutines conflates "the
-// loop returned" with "in-flight work finished".
+// loop returned" with "in-flight work finished". It covers every runner on the
+// node, added ones included, and returns the channels that close as each
+// started one exits.
 //
 // Every runner is stopped before any is drained, so none picks up fresh work
 // while a sibling is still finishing — the alternative drains runner 0 while
 // runner 1 keeps claiming. The Drain calls then share one deadline, because
 // DrainTimeout bounds the node's shutdown and not each runner's separately.
-func (n *Node) drainRunners(logCtx, drainCtx context.Context) {
-	for _, r := range n.runners {
-		r.Stop()
-	}
-	for i, r := range n.runners {
-		err := r.Drain(drainCtx)
+func (n *Node) drainRunners(logCtx, drainCtx context.Context) []<-chan struct{} {
+	runners, exits := n.beginDrain(true)
+	for i, hr := range runners {
+		err := hr.runner.Drain(drainCtx)
 		if err == nil {
 			continue
 		}
@@ -306,20 +361,26 @@ func (n *Node) drainRunners(logCtx, drainCtx context.Context) {
 		}
 		n.logger.WarnContext(logCtx, "flywheel: node drain timed out with jobs still in flight",
 			"runner", i,
+			"name", hr.cfg.Name,
 			"in_flight", inFlight,
 			"drain_timeout", n.cfg.DrainTimeout.String(),
 			"error", err)
 	}
+	return exits
 }
 
-// awaitComponents waits for the scheduler and health server to exit, bounded by
-// the same deadline the runners' drain spent. A runner whose drain timed out may
-// still be parked on its own in-flight job, which is why this wait is bounded
-// too: the drain budget has already been spent once and must not be spent twice.
-func (n *Node) awaitComponents(drainCtx context.Context, done <-chan struct{}) {
-	select {
-	case <-done:
-	case <-drainCtx.Done():
+// awaitComponents waits for each of exits to close: the runners' and the other
+// components'. After a drain it is bounded by the same deadline the runners'
+// drain spent. A runner whose drain timed out may still be parked on its own
+// in-flight job, which is why this wait is bounded too: the drain budget has
+// already been spent once and must not be spent twice.
+func awaitComponents(ctx context.Context, exits []<-chan struct{}) {
+	for _, exit := range exits {
+		select {
+		case <-exit:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
@@ -401,19 +462,25 @@ func dbPinger(db *gorm.DB) func(context.Context) error {
 	}
 }
 
-// drainErrors non-blockingly collects the first error buffered on errCh. It does
-// not close the channel, so it is safe even if a component is still shutting down
-// after a drain timeout.
-func drainErrors(errCh <-chan error) error {
-	var first error
-	for {
-		select {
-		case err := <-errCh:
-			if first == nil {
-				first = err
-			}
-		default:
-			return first
-		}
+// firstError keeps the first error the node's components report. It is safe
+// for concurrent use, and its zero value is ready.
+type firstError struct {
+	mu  sync.Mutex
+	err error
+}
+
+// keep records err unless an error is already recorded.
+func (f *firstError) keep(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err == nil {
+		f.err = err
 	}
+}
+
+// get returns the recorded error, or nil.
+func (f *firstError) get() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.err
 }

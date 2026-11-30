@@ -446,8 +446,9 @@ In code it is `RequestDrain`, recorded in the history (`ListAudit` with `AuditTa
 id). Within one heartbeat the node stops every runner's claims and reports `draining`; once its jobs in
 flight finish it reports `drained`. It keeps running — its health server answers, its Scheduler keeps
 ticking, and it keeps heartbeating — until you stop it. A stopped runner cannot restart, so a drained node
-takes work again only after a restart. A drain already requested changes nothing; a stopped or unknown
-node is refused with `flywheel: node not found` (`ErrNodeNotFound`).
+takes work again only after a restart; until then its `AddRunner` refuses with `ErrNodeDraining`, and the
+runners the host added before the drain are drained with the rest. A drain already requested changes
+nothing; a stopped or unknown node is refused with `flywheel: node not found` (`ErrNodeNotFound`).
 
 A node with `RegistryInterval` set refuses to start with `ErrSchemaOutdated` naming `job_nodes (table)`
 until the table exists: migrate first, as for `job_queues` above.

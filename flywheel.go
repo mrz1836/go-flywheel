@@ -180,6 +180,7 @@ type (
 	RunSeed               = core.RunSeed
 	Runner                = core.Runner
 	RunnerConfig          = core.RunnerConfig
+	RunnerHandle          = node.RunnerHandle
 	RunningJob            = core.RunningJob
 	SQLiteOpts            = core.SQLiteOpts
 	Scheduler             = core.Scheduler
@@ -317,6 +318,7 @@ var (
 	ErrBulkTooLarge       = core.ErrBulkTooLarge
 	ErrBulkUnbounded      = core.ErrBulkUnbounded
 	ErrDecodeArgs         = core.ErrDecodeArgs
+	ErrDuplicateRunner    = node.ErrDuplicateRunner
 	ErrFollowUpLimit      = core.ErrFollowUpLimit
 	ErrIndexDrift         = core.ErrIndexDrift
 	ErrJobCancelled       = core.ErrJobCancelled
@@ -325,6 +327,7 @@ var (
 	ErrJobRunning         = core.ErrJobRunning
 	ErrJobTerminal        = core.ErrJobTerminal
 	ErrMissingKind        = core.ErrMissingKind
+	ErrNodeDraining       = node.ErrNodeDraining
 	ErrNodeNotFound       = core.ErrNodeNotFound
 	ErrPeriodicNotFound   = core.ErrPeriodicNotFound
 	ErrReplayUnbounded    = core.ErrReplayUnbounded
@@ -335,6 +338,7 @@ var (
 	ErrSchemaOutdated     = core.ErrSchemaOutdated
 	ErrStatsNotRolledUp   = core.ErrStatsNotRolledUp
 	ErrUnknownKind        = core.ErrUnknownKind
+	ErrUnknownRunner      = node.ErrUnknownRunner
 	ErrUnsupportedDialect = core.ErrUnsupportedDialect
 	ErrValidation         = core.ErrValidation
 )
