@@ -75,6 +75,11 @@ var nonTerminalStates = []string{ //nolint:gochecknoglobals // intentional share
 
 // RunnerConfig configures a Runner.
 type RunnerConfig struct {
+	// Name labels the Runner on a Node. Optional. A Node refuses two runners
+	// with the same non-empty Name, among those in NodeConfig.Runners and those
+	// added with Node.AddRunner, and a registering Node reports it on its row
+	// (NodeRunner.Name). A Runner run on its own does not read it.
+	Name string
 	// DB is the database the Runner reads queue state from (RunUntilIdle), and,
 	// with CooperativeCancel, the state of a job whose claim an attempt lost.
 	DB *gorm.DB

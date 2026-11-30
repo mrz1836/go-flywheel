@@ -126,8 +126,8 @@ per paused queue or per node, so the levers are how fast each takes hold.
   fifty reads a second. A negative value turns the check off: the runner reads nothing, claims every
   queue, needs no `job_queues`, and ignores a pause and a cap.
 - **`NodeConfig.RegistryInterval`: the heartbeat.** A registering node writes one update of its row per
-  interval, after one read of whether a drain was requested, plus an insert at start and an update at
-  stop. It bounds how fast a drain takes hold (one heartbeat) and how fresh the in-flight counts are. Keep
+  interval, after one read of whether a drain was requested, plus an insert at start, an update at each
+  `AddRunner` and `RemoveRunner`, and an update at stop. It bounds how fast a drain takes hold (one heartbeat) and how fresh the in-flight counts are. Keep
   it well below `ListNodesParams.StaleAfter` (a minute by default) or a healthy node reads stale between
   beats: fifteen seconds is a quarter of the default.
 - **`SchedulerConfig.NodeRetention` (7 days): how far back node rows reach.** A registering Node that

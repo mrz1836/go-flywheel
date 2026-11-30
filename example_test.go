@@ -12,6 +12,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	flywheel "github.com/mrz1836/go-flywheel"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -189,6 +190,50 @@ func ExampleNewNode() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	_ = node.Run(ctx)
+}
+
+// ExampleNode_AddRunner starts a runner for a resource on a running Node when
+// the resource is switched on, and removes it when the resource is switched
+// off, without restarting the Node. The Node covers the added runner as it
+// covers its configured one: its registry row, a requested drain, and Run's
+// drain. It runs until SIGINT/SIGTERM, so it has no checked output.
+func ExampleNode_AddRunner() {
+	db, _ := gorm.Open(postgres.Open(os.Getenv("DATABASE_URL")), &gorm.Config{})
+	_ = flywheel.Migrate(db)
+
+	reg := flywheel.NewRegistry()
+	flywheel.Register(reg, EmailWorker{})
+	driver := flywheel.NewPostgresDriver(db)
+	runner := func(name string, queues ...string) flywheel.RunnerConfig {
+		return flywheel.RunnerConfig{
+			Name: name, DB: db, Driver: driver, Registry: reg,
+			Queues: queues, Concurrency: 4, ClaimAnyClass: true,
+		}
+	}
+
+	node, err := flywheel.NewNode(flywheel.NodeConfig{
+		Runners:      []flywheel.RunnerConfig{runner("base", "default")}, // stays for the node's life
+		DrainTimeout: 30 * time.Second,
+	})
+	if err != nil {
+		panic(err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go func() { _ = node.Run(ctx) }()
+
+	// The resource is switched on: its runner claims its queue from now on.
+	h, err := node.AddRunner(runner("mail", "mail"))
+	if err != nil {
+		panic(err) // ErrNodeDraining, ErrDuplicateRunner, or an invalid config
+	}
+
+	// The resource is switched off: the runner claims nothing more, finishes
+	// what it has in flight, and leaves.
+	var timeout *flywheel.DrainTimeoutError
+	if err := node.RemoveRunner(ctx, h); errors.As(err, &timeout) {
+		fmt.Println("still finishing", timeout.InFlight, "jobs; the runner leaves once they end")
+	}
 }
 
 // ExampleUpsertPeriodic declares a periodic job in code: run "send_email" every

@@ -25,6 +25,8 @@ const defaultNodeListLimit = 100
 
 // NodeRunner is one runner of a node, as the node last reported it.
 type NodeRunner struct {
+	// Name is the runner's RunnerConfig.Name; empty when unset.
+	Name string `json:"name,omitempty"`
 	// Queues are the queues the runner claims from.
 	Queues []string `json:"queues"`
 	// ExecutorClass is the routing label the runner serves.
@@ -78,7 +80,8 @@ type NodeInfo struct {
 	Drained  bool `json:"drained"`
 	// DrainRequestedAt is when RequestDrain asked the node to drain, in UTC.
 	DrainRequestedAt *time.Time `json:"drain_requested_at,omitempty"`
-	// Runners are the node's runners, as of its last heartbeat.
+	// Runners are the node's runners, as of its last heartbeat, or of the last
+	// Node.AddRunner or Node.RemoveRunner since, which write the row at once.
 	Runners []NodeRunner `json:"runners"`
 	// Kinds is every kind its runners' registries register, sorted.
 	Kinds []string `json:"kinds"`

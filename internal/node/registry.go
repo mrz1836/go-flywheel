@@ -18,9 +18,10 @@ import (
 	"gorm.io/gorm"
 )
 
-// stopWriteTimeout bounds the write that stamps a node's stop time, which runs
-// after the caller's context has ended.
-const stopWriteTimeout = 5 * time.Second
+// writeTimeout bounds a write made outside the heartbeat: the one that stamps
+// a node's stop time, which runs after the caller's context has ended, and the
+// one a change to its runners makes at once.
+const writeTimeout = 5 * time.Second
 
 // Node-row retention, applied by a registering Node that runs a Scheduler.
 const (
@@ -57,31 +58,37 @@ type nodeRow struct {
 func (nodeRow) TableName() string { return "job_nodes" }
 
 // registration is a registering Node's row and its upkeep: the insert at
-// start, a heartbeat every interval that also answers a drain request, the
-// prune of old rows when the node runs a Scheduler, and the stop time when Run
-// returns. A failed write is logged and retried at the next beat; it never
-// stops the node or its runners.
+// start, a heartbeat every interval that also answers a drain request, a write
+// at once when the node's runners change, the prune of old rows when the node
+// runs a Scheduler, and the stop time when Run returns. A failed write is
+// logged and retried at the next beat; it never stops the node or its runners.
 type registration struct {
-	db        *gorm.DB
-	logger    *slog.Logger
-	interval  time.Duration
-	runners   []*core.Runner
-	configs   []core.RunnerConfig
+	db       *gorm.DB
+	logger   *slog.Logger
+	interval time.Duration
+	// runners returns the runners the node hosts now, and drain stops them all
+	// and refuses new ones, for a requested drain. Both take the Node's lock,
+	// so a caller may hold mu but never the Node's lock.
+	runners   func() []*hostedRunner
+	drain     func()
 	id        string
 	executor  string
 	host      string
 	version   string
 	commit    string
 	scheduler bool
-	kinds     datatypes.JSON
 	// retention is how long another node's row is kept after its last
 	// heartbeat; zero when the node runs no Scheduler, which prunes nothing.
 	retention time.Duration
 
-	// mu guards what the beats change: whether the row has been written, when
-	// the node started (which a re-inserted row keeps), whether it is draining,
-	// and when it last pruned.
+	// mu guards what the writes change: whether Run has started and stopped
+	// the row's upkeep, whether the row has been written, when the node started
+	// (which a re-inserted row keeps), whether it is draining, and when it last
+	// pruned. It also orders the writes, so each one reports the runners as of
+	// its own moment and none overwrites a later one.
 	mu        sync.Mutex
+	started   bool
+	stopped   bool
 	inserted  bool
 	startedAt time.Time
 	draining  bool
@@ -91,30 +98,15 @@ type registration struct {
 // newRegistration builds a Node's registration, or nil when cfg leaves the node
 // unregistered. Its executor identity follows the runtime's rule — host:pid,
 // with "unknown" for a host that cannot be read — so it is the job_runs.executor_id
-// its runners write.
-func newRegistration(cfg NodeConfig, runners []*core.Runner, logger *slog.Logger) (*registration, error) {
+// its runners write. runners and drain are the Node's: what it hosts now, and
+// how a requested drain stops it.
+func newRegistration(cfg NodeConfig, logger *slog.Logger, runners func() []*hostedRunner, drain func()) *registration {
 	if cfg.RegistryInterval <= 0 {
-		return nil, nil //nolint:nilnil // a nil registration is an unregistered node
+		return nil
 	}
 	host, err := os.Hostname()
 	if err != nil || host == "" {
 		host = "unknown"
-	}
-	var kinds []string
-	for _, rc := range cfg.Runners {
-		for _, k := range rc.Registry.Kinds() {
-			if !slices.Contains(kinds, k.Kind) {
-				kinds = append(kinds, k.Kind)
-			}
-		}
-	}
-	slices.Sort(kinds)
-	if kinds == nil {
-		kinds = []string{}
-	}
-	rawKinds, err := json.Marshal(kinds)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: node registry: encode kinds: %w", err)
 	}
 	var retention time.Duration
 	if cfg.Scheduler != nil {
@@ -125,11 +117,11 @@ func newRegistration(cfg NodeConfig, runners []*core.Runner, logger *slog.Logger
 	}
 	return &registration{
 		db: cfg.Runners[0].DB, logger: logger, interval: cfg.RegistryInterval,
-		runners: runners, configs: cfg.Runners,
+		runners: runners, drain: drain,
 		id: models.NewID(), executor: host + ":" + strconv.Itoa(os.Getpid()), host: host,
 		version: cfg.Version, commit: cfg.Commit, scheduler: cfg.Scheduler != nil,
-		kinds: datatypes.JSON(rawKinds), retention: retention,
-	}, nil
+		retention: retention,
+	}
 }
 
 // checkSchema refuses a database whose job_nodes lacks a table or column the
@@ -163,6 +155,7 @@ func (g *registration) start(ctx context.Context) {
 	now := models.ClockFrom(ctx).Now(ctx).UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.started, g.stopped = true, false
 	g.startedAt = now
 	g.insert(ctx, now)
 }
@@ -170,10 +163,11 @@ func (g *registration) start(ctx context.Context) {
 // insert writes the row as of now, recording whether it landed. The caller
 // holds mu.
 func (g *registration) insert(ctx context.Context, now time.Time) {
+	runners, kinds := g.rowRunners()
 	row := nodeRow{
 		ID: g.id, ExecutorID: g.executor, Host: g.host, Version: g.version, CommitHash: g.commit,
 		StartedAt: g.startedAt, HeartbeatAt: now, Scheduler: g.scheduler, Draining: g.draining,
-		Runners: g.runnersJSON(), Kinds: g.kinds,
+		Runners: runners, Kinds: kinds,
 	}
 	if err := g.db.WithContext(ctx).Create(&row).Error; err != nil {
 		g.logger.WarnContext(ctx, "flywheel: node registry heartbeat failed", "node_id", g.id, "error", err)
@@ -202,13 +196,12 @@ func (g *registration) run(ctx context.Context) error {
 
 // beat writes one heartbeat. It first answers a drain request: once one is
 // recorded on the row, it stops every runner's claims and reports draining
-// from this beat on. Then it writes the time, the runners' in-flight counts,
-// and the drain state, re-inserting the row when the update finds none, and
-// prunes old rows when an hour has passed since the last prune.
+// from this beat on. Then it writes the row, and prunes old rows when an hour
+// has passed since the last prune.
 func (g *registration) beat(ctx context.Context) {
-	now := models.ClockFrom(ctx).Now(ctx).UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := models.ClockFrom(ctx).Now(ctx).UTC()
 	if !g.inserted {
 		g.insert(ctx, now)
 		return
@@ -216,9 +209,42 @@ func (g *registration) beat(ctx context.Context) {
 	if !g.draining {
 		g.answerDrain(ctx)
 	}
+	g.update(ctx, now)
+	if time.Since(g.lastPrune) >= nodePruneInterval {
+		g.prune(ctx)
+	}
+}
+
+// refresh writes the row at once, for a change to the node's runners, on a
+// context of its own bounded by writeTimeout, so the row does not wait for the
+// next heartbeat to show it. It writes nothing before start or after stop,
+// which write the runners themselves. Like a beat, it reads the time once it
+// holds mu, so the writes' heartbeats never go backwards.
+func (g *registration) refresh(ctx context.Context) {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+	defer cancel()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.started || g.stopped {
+		return
+	}
+	now := models.ClockFrom(ctx).Now(ctx).UTC()
+	if !g.inserted {
+		g.insert(writeCtx, now)
+		return
+	}
+	g.update(writeCtx, now)
+}
+
+// update writes the time, the runners with their in-flight counts, their
+// kinds, and the drain state, re-inserting the row when the update finds none.
+// The caller holds mu.
+func (g *registration) update(ctx context.Context, now time.Time) {
+	runners, kinds := g.rowRunners()
 	res := g.db.WithContext(ctx).Model(&nodeRow{}).Where("id = ?", g.id).Updates(map[string]any{
 		"heartbeat_at": now,
-		"runners":      g.runnersJSON(),
+		"runners":      runners,
+		"kinds":        kinds,
 		"draining":     g.draining,
 	})
 	switch {
@@ -229,15 +255,12 @@ func (g *registration) beat(ctx context.Context) {
 	case res.RowsAffected == 0:
 		g.insert(ctx, now)
 	}
-	if time.Since(g.lastPrune) >= nodePruneInterval {
-		g.prune(ctx)
-	}
 }
 
 // answerDrain reads whether a drain has been requested and, if so, stops every
 // runner: each finishes what it has in flight and claims nothing more, and since
 // a stopped Runner cannot restart, the node takes work again only after a
-// restart. The caller holds mu.
+// restart. The node refuses AddRunner from then on. The caller holds mu.
 func (g *registration) answerDrain(ctx context.Context) {
 	var rows []nodeRow
 	if err := g.db.WithContext(ctx).Select("drain_requested_at").Where("id = ?", g.id).Limit(1).
@@ -250,9 +273,7 @@ func (g *registration) answerDrain(ctx context.Context) {
 	if len(rows) == 0 || rows[0].DrainRequestedAt == nil {
 		return
 	}
-	for _, r := range g.runners {
-		r.Stop()
-	}
+	g.drain()
 	g.draining = true
 	g.logger.InfoContext(ctx, "flywheel: node draining: a drain was requested; its runners claim nothing more",
 		"node_id", g.id)
@@ -285,36 +306,53 @@ func (g *registration) prune(ctx context.Context) {
 }
 
 // stop stamps the node's stop time, with its runners' last in-flight counts, on
-// a context of its own bounded by stopWriteTimeout: ctx has ended by now. A
-// failure is logged.
+// a context of its own bounded by writeTimeout: ctx has ended by now. A failure
+// is logged. No write follows it.
 func (g *registration) stop(ctx context.Context) {
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopWriteTimeout)
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
 	defer cancel()
 	now := models.ClockFrom(ctx).Now(ctx).UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.stopped = true
+	runners, kinds := g.rowRunners()
 	if err := g.db.WithContext(writeCtx).Model(&nodeRow{}).Where("id = ?", g.id).Updates(map[string]any{
 		"heartbeat_at": now,
 		"stopped_at":   now,
-		"runners":      g.runnersJSON(),
+		"runners":      runners,
+		"kinds":        kinds,
 		"draining":     g.draining,
 	}).Error; err != nil {
 		g.logger.WarnContext(ctx, "flywheel: node registry stop failed", "node_id", g.id, "error", err)
 	}
 }
 
-// runnersJSON reports each runner's queues, executor class, slot count, and the
-// jobs it has in flight now.
-func (g *registration) runnersJSON() datatypes.JSON {
-	out := make([]core.NodeRunner, len(g.runners))
-	for i, r := range g.runners {
-		cfg := g.configs[i]
+// rowRunners reports the node's runners as its row records them, in the order
+// they joined the node: each one's name, queues, executor class, slot count,
+// and the jobs it has in flight now. It also reports the sorted union of the
+// kinds their registries register.
+func (g *registration) rowRunners() (runners, kinds datatypes.JSON) {
+	hosted := g.runners()
+	out := make([]core.NodeRunner, len(hosted))
+	names := []string{}
+	for i, hr := range hosted {
 		out[i] = core.NodeRunner{
-			Queues: cfg.Queues, ExecutorClass: cfg.ExecutorClass, Concurrency: max(cfg.Concurrency, 1),
-			InFlight: r.InFlight(),
+			Name: hr.cfg.Name, Queues: hr.cfg.Queues, ExecutorClass: hr.cfg.ExecutorClass,
+			Concurrency: max(hr.cfg.Concurrency, 1), InFlight: hr.runner.InFlight(),
+		}
+		for _, k := range hr.kinds {
+			if !slices.Contains(names, k) {
+				names = append(names, k)
+			}
 		}
 	}
-	raw, err := json.Marshal(out)
+	slices.Sort(names)
+	return encodeJSON(out), encodeJSON(names)
+}
+
+// encodeJSON encodes v for a jsonb column, as an empty array should it fail.
+func encodeJSON(v any) datatypes.JSON {
+	raw, err := json.Marshal(v)
 	if err != nil {
 		return datatypes.JSON("[]")
 	}

@@ -1257,7 +1257,8 @@ Stable for SQL; `QueueDepthHistory` reads them in buckets:
 | `oldest_ready_ms` | how long the queue's oldest ready job had been claimable, in milliseconds; 0 when nothing was ready |
 
 **`job_nodes`** — the node registry: one row per process lifetime of a Node with `RegistryInterval` set,
-written by the node when it starts, updated at each heartbeat, stamped when it stops, and deleted once its
+written by the node when it starts, updated at each heartbeat and at once when `AddRunner` or `RemoveRunner`
+changes its runners, stamped when it stops, and deleted once its
 heartbeat is older than `SchedulerConfig.NodeRetention` by a registering Node that runs a Scheduler.
 Stable for SQL; `ListNodes` reads it:
 
@@ -1269,7 +1270,7 @@ Stable for SQL; `ListNodes` reads it:
 | `started_at`, `heartbeat_at`, `stopped_at` | when the node started, last heartbeated, and stopped, in UTC; `stopped_at` is NULL while it runs, and for a node that died |
 | `scheduler` | whether the node runs a Scheduler |
 | `draining`, `drain_requested_at` | whether the node has stopped its runners' claims, and when `RequestDrain` asked it to; NULL until then |
-| `runners` | a JSON array, one object per runner: its `queues`, `executor_class`, `concurrency`, and `in_flight` at the last heartbeat |
+| `runners` | a JSON array, one object per runner on the node, in the order it joined: its `name` (left out when unset), `queues`, `executor_class`, `concurrency`, and `in_flight` at the last write |
 | `kinds` | a JSON array: every kind the node's runners' registries register, sorted |
 
 **`job_queues`** — the queue state: one row per queue an operator has paused or capped, created by
@@ -1732,8 +1733,9 @@ themselves (`NodeConfig.RegistryInterval`) and have not stopped, then, with a no
 that stopped at or after it; each group newest start first, 100 by default and `MaxReadLimit` at most.
 Each `NodeInfo` carries the node's id (one per process lifetime), its executor identity (`host:pid`), host,
 `Version`, and `Commit`, when it started, last heartbeated, and stopped, whether it runs a Scheduler, its
-drain state, its runners (each one's queues, executor class, slots, and jobs in flight at the last
-heartbeat), and the kinds its runners' registries register. `Stale` flags a node that has not stopped and
+drain state, its runners (each one's name, queues, executor class, slots, and jobs in flight at the last
+write: a heartbeat, or an `AddRunner` or `RemoveRunner` since), and the kinds its runners' registries
+register. `Stale` flags a node that has not stopped and
 has not heartbeated within `StaleAfter` (a minute by default), by the context's clock. A node that died
 wrote no stop time, so it stays listed, stale, until node retention (`SchedulerConfig.NodeRetention`, 7
 days by default) prunes its row. It is one read of `job_nodes`, which holds a row per registering process
