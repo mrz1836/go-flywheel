@@ -216,22 +216,21 @@ job per bucket is created no matter how many times the code runs.
 
 ## 5. Correlate a side effect to the attempt that produced it — `Job.RunID`
 
-A worker that writes to another table (or an external system) needs to record *which attempt* produced
-each write, so a retry after a crash does not double it and so you can trace an effect back to its run.
-`Job.RunID` is the pre-allocated `job_runs.id` for the attempt — unique, stable for the attempt's whole
-lifetime, and already committed (the run stub is written before the worker body), so a row you write may
-carry it as a foreign key safely.
+A worker that writes to another table needs to record *which attempt* produced each write, so you can
+trace an effect back to its run. `Job.RunID` is the pre-allocated `job_runs.id` for the attempt — unique
+and already committed (the run stub is written before the worker body), so a row you write may carry it as
+a foreign key safely. It names one attempt: every retry, reclaim, forced retry and replay gets a new one, so
+it is a correlation id, not an idempotency key. To make an effect happen once, see the next recipe.
 
 ```go
-func (w *EnrichWorker) Work(ctx context.Context, job flywheel.Job[EnrichArgs]) (flywheel.Result, error) {
+func (w *EnrichWorker) Work(ctx context.Context, job *flywheel.Job[EnrichArgs]) (flywheel.Result, error) {
     data, err := w.provider.Fetch(ctx, job.Args.SubjectID)
     if err != nil {
         return flywheel.Result{}, err
     }
-    // Key the side-effect row on the attempt. A retry writes the same job_run_id,
-    // so a unique constraint on it makes the second write a no-op instead of a dup.
-    if err := w.db.WithContext(ctx).Clauses(onConflictDoNothing).Create(&SourceFetch{
-        JobRunID: job.RunID, // the idempotency key the contract points at
+    // Record which attempt fetched this. A retry writes another row carrying its own run id.
+    if err := w.db.WithContext(ctx).Create(&SourceFetch{
+        JobRunID: job.RunID, // FK -> job_runs.id
         Payload:  data,
     }).Error; err != nil {
         return flywheel.Result{}, err
@@ -248,6 +247,40 @@ job. The runtime already keeps `job_runs`: one audit row per attempt, with the o
 
 <br>
 
+## 5a. Make an external call happen once — `Job.EffectKey`
+
+A worker killed after its external call returns and before its finalize commits runs again, and calls again.
+Key the call on something that survives the retry: `Job.EffectKey(name)`, which is `Job.ID + ":" + name`. It
+is the same on every attempt of the job, including a reclaim after a crash, a forced retry and a replay.
+
+```go
+func (w *ChargeWorker) Work(ctx context.Context, job *flywheel.Job[ChargeArgs]) (flywheel.Result, error) {
+    req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.url, body(job.Args))
+    if err != nil {
+        return flywheel.Result{}, err
+    }
+    // The provider applies a charge once per key, however many attempts send it.
+    req.Header.Set("Idempotency-Key", job.EffectKey("charge"))
+    resp, err := w.client.Do(req)
+    if err != nil {
+        return flywheel.Result{}, err
+    }
+    defer resp.Body.Close()
+    return flywheel.Result{}, nil
+}
+```
+
+- **One name per effect.** A job that charges and then emails keys them `EffectKey("charge")` and
+  `EffectKey("welcome-email")`.
+- **A new job has new keys.** To repeat an effect on purpose, enqueue a new job. A forced retry and a replay
+  re-run the same job and reuse its keys.
+- **A provider's window is finite.** Most providers forget a key after about a day. For an effect that must
+  never repeat, keep a ledger table with a unique constraint on the `EffectKey`, and **insert first, then
+  call**: two attempts can overlap (a reclaim does not stop the old worker), so check-then-call lets both
+  through. [`CONTRACT.md`](CONTRACT.md) has the whole rule.
+
+<br>
+
 ## 6. Choosing between them — the decision table
 
 | You want | Key | Collides with | Frees when | Re-enqueuable? |
@@ -257,6 +290,7 @@ job. The runtime already keeps `job_runs`: one audit row per attempt, with the o
 | Join the in-flight job and wait for its result | `UniqueActiveKey` + `AlreadyEnqueuedError` + `WaitForJob` | a still-live job with the key | the job reaches a terminal state | Yes, once the active one finishes |
 | At most one per time window | either, with the bucket in the key | same-bucket job | per the key type above | per the key type above |
 | Correlate an effect to an attempt | *(not a unique key)* — use `Job.RunID` | — | — | — |
+| Make an external call happen once across attempts | *(not a job key)* — use `Job.EffectKey(name)` as the provider's idempotency key or a ledger's unique key | — | — | a new job has new keys |
 | Enqueue atomically with your own write | *(any key)* + `InsertOpts.Tx` | per the key | per the key | the job exists iff your transaction commits; a collision leaves the transaction usable |
 
 The distinction that trips people up: **`UniqueKey` colliding with a terminal job is a feature, not a
