@@ -18,6 +18,9 @@
 //     the runtime schema migrated in, dropped on cleanup, so parallel tests do not
 //     collide. It skips (or, under FLYWHEEL_REQUIRE_POSTGRES, fails) when no test
 //     database is configured; see [RequirePostgresDSN].
+//   - [NewPostgresIsolatedDSN] mints the same kind of schema and returns its DSN
+//     instead of a handle, so a second process (a child runner a test kills, say)
+//     can open the very schema the test uses.
 //
 // # Assertions
 //
