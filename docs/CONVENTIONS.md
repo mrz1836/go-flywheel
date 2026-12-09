@@ -99,6 +99,53 @@ keeps this honest, so nothing dead survives a green lint.
 
 <br>
 
+## Crash and outage tests: kill a real process, not a context
+
+Two tools prove crash behavior, and each has its job.
+
+- **The `loadtest` fault gates** (`KillWorker`, `PauseDatabase`) simulate a death or an outage by gating the
+  driver in-process. They are cheap enough to run a 100,000-job drain, so they stay the tool for measured
+  recovery at scale. They cannot show what only a real death or outage exposes: a goroutine that keeps a
+  connection alive, a pool that hands out a dead connection, a renewal that blocks on a TCP timeout.
+- **`internal/crashtest`** does the real thing: it runs a scenario in a child process, SIGKILLs the child's
+  process group at a marker the child printed, drops one process's PostgreSQL connections server-side, and
+  restarts or pauses the PostgreSQL container. Use it for any claim about what a dead process or a lost
+  connection leaves behind.
+
+**The entry-test pattern.** There is no `TestMain`. A package that uses the harness has one entry test,
+`TestCrashChild`, which registers its scenarios and calls `crashtest.RunChild(t)`. In an ordinary run
+`RunChild` returns at once. The parent re-runs the test binary with `-test.run=^TestCrashChild$` and
+`FLYWHEEL_CRASHTEST_SCENARIO` set, so the child is the same binary and inherits `-race` and build tags.
+`crashtest.Start` puts the child in its own process group and kills the group when the test ends, so a
+failing test leaves no process behind.
+
+**Give the parent and child one database.** In-memory SQLite is private to its process, so a child needs a WAL
+file (the DSN shape `flywheeltest.NewWALFileDB` uses). On PostgreSQL, `flywheeltest.NewPostgresIsolatedDSN`
+returns the DSN of a fresh schema for both to open. Tag a child's connections with `crashtest.WithAppName`
+so `crashtest.DropConnections` can cut them without touching the test's own.
+
+**Environment variables.**
+
+| Variable | Meaning |
+|---|---|
+| `FLYWHEEL_TEST_DATABASE_URL` | The PostgreSQL server the integration suite uses. |
+| `FLYWHEEL_REQUIRE_POSTGRES` | Turns a missing `FLYWHEEL_TEST_DATABASE_URL` from a skip into a failure. |
+| `FLYWHEEL_TEST_PG_CONTAINER` | The Docker container running that server. Without it, the restart and pause tests skip. |
+| `FLYWHEEL_CRASHTEST_SCENARIO` | Set by the harness on a child. Never set it by hand. |
+
+Restarting or pausing the server cuts every connection to it, so set `FLYWHEEL_TEST_PG_CONTAINER` only for a
+run of those tests alone, not for `go test ./...`, whose packages run in parallel against the same server.
+
+**Never simulate a crash by cancelling a context.** Finalization strips cancellation from its context, so a
+job whose context is cancelled still finishes. A crash is a process that stops without running any of its own
+code, and only a signal the process cannot catch does that.
+
+**Wait on the database, not the clock.** To wait for a lease to run out, poll the sweep or the row, not
+`time.Sleep(lease)`. Keep each test's lease short (a couple of seconds) and give `WaitFor` a generous deadline
+(about 30 seconds), because a child built with `-race` takes a second or more to start.
+
+<br>
+
 ## Verifying cohesion
 
 Cohesion is a property you prove, not eyeball. It has two layers.

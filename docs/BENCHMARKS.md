@@ -1498,7 +1498,7 @@ claimed, its run stubs reading `started`, and its finalizes never issued, which 
 
 Result: every job reaches a terminal state, every stale stub is marked `crashed` with a `finished_at`,
 and no job runs twice — checked three independent ways (one success row per job, no two attempts on a
-job overlapping in time, and an in-process execution tracker). It runs in CI on every pull request.
+job overlapping in time, and an in-process execution tracker). It runs in CI on every pull request, on PostgreSQL 17 and 18, under `-race`. The measurements in this document were taken on the PostgreSQL version each section names.
 
 ```bash
 go test -tags=loadtest -run TestWorkerKillMidDrainReclaimsEveryJob ./loadtest/
