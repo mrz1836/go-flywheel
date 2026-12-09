@@ -47,10 +47,29 @@ func RequirePostgresDSN(t *testing.T) string {
 	return ""
 }
 
+// NewPostgresIsolatedDSN creates the same kind of schema as NewPostgresIsolatedDB
+// (unique, fully migrated, dropped on cleanup) and returns the DSN that is scoped
+// to it, rather than a handle. It is for a test that hands the database to
+// another process, such as a child runner a crash test kills: parent and child
+// each open the DSN and see the same schema.
+func NewPostgresIsolatedDSN(t *testing.T) string {
+	t.Helper()
+	dsn, _ := newIsolatedSchema(t)
+	return dsn
+}
+
 // NewPostgresIsolatedDB returns a *gorm.DB bound to a freshly created Postgres
 // schema carrying the full runtime schema. Each call mints a unique schema and
 // its own pool, so callers can use t.Parallel; the schema is dropped on cleanup.
 func NewPostgresIsolatedDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	_, db := newIsolatedSchema(t)
+	return db
+}
+
+// newIsolatedSchema mints the schema, migrates it, and returns its scoped DSN
+// with a handle open on it.
+func newIsolatedSchema(t *testing.T) (string, *gorm.DB) {
 	t.Helper()
 	dsn := RequirePostgresDSN(t)
 
@@ -72,7 +91,8 @@ func NewPostgresIsolatedDB(t *testing.T) *gorm.DB {
 		t.Fatalf("create schema %s: %v", schema, err)
 	}
 
-	db, err := gorm.Open(postgres.Open(WithSearchPath(dsn, schema)), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	scoped := WithSearchPath(dsn, schema)
+	db, err := gorm.Open(postgres.Open(scoped), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		t.Fatalf("open schema-scoped connection for %s: %v", schema, err)
 	}
@@ -86,7 +106,7 @@ func NewPostgresIsolatedDB(t *testing.T) *gorm.DB {
 	if err := core.Migrate(db); err != nil {
 		t.Fatalf("migrate schema %s: %v", schema, err)
 	}
-	return db
+	return scoped, db
 }
 
 // WithSearchPath appends a search_path runtime parameter to a Postgres URL DSN so
