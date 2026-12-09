@@ -80,8 +80,14 @@ jobs:
   #   ✅ Assert coverage        → prove the exactly-once tests ran rather than skipped
   # ----------------------------------------------------------------------------------
   postgres:
-    name: 🐘 PostgreSQL 17
+    name: 🐘 PostgreSQL ${{ matrix.postgres }}
     runs-on: ubuntu-24.04
+    # Each supported major version runs the whole job on its own runner. fail-fast
+    # stays off so one version's failure never hides the other's result.
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["17", "18"]
     timeout-minutes: 20
     permissions:
       contents: read # Required: checkout the source under test
@@ -89,14 +95,13 @@ jobs:
     # ------------------------------------------------------------------
     # Service container
     #
-    # Image matches the version the downstream consumer's test harness boots, so a
-    # behavioral difference between here and there is never the image. Swap the tag
-    # for a digest pin (postgres@sha256:...) if you want image immutability too; the
-    # cost is a manual bump on every upstream patch release.
+    # The image tag follows the matrix, so each leg tests one supported major version.
+    # Swap the tag for a digest pin (postgres@sha256:...) if you want image
+    # immutability too; the cost is a manual bump on every upstream patch release.
     # ------------------------------------------------------------------
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:${{ matrix.postgres }}-alpine
         env:
           POSTGRES_USER: flywheel
           POSTGRES_PASSWORD: flywheel
@@ -173,7 +178,7 @@ jobs:
       # Prove the guarantees were actually exercised.
       #
       # FLYWHEEL_REQUIRE_POSTGRES already makes a missing DSN fatal. This is the second
-      # line of defense: it asserts the five exactly-once tests reported PASS by name,
+      # line of defense: it asserts the exactly-once and crash-recovery tests reported PASS by name,
       # so a future refactor that renames, moves, or accidentally excludes them turns
       # the build red instead of quietly reducing coverage to nothing.
       # --------------------------------------------------------------------
@@ -184,7 +189,9 @@ jobs:
           TestNodePGMultipleRunnersExactlyOnce
           TestRunnerPGUniqueKeyRaceOneWins
           TestRunnerPGLeaseExpiryReclaimsJob
-          TestRunnerPGFanOutAtomicityNoDoubleDispatch"
+          TestRunnerPGFanOutAtomicityNoDoubleDispatch
+          TestSIGKILLLeavesTheClaimAndTheSweepRecoversItPostgres
+          TestDropConnectionsCutsOnlyTheTaggedProcess"
 
           missing=0
           while read -r name; do
@@ -202,7 +209,32 @@ jobs:
             echo "::error::${missing} exactly-once test(s) did not run. A green suite that skips these proves nothing."
             exit 1
           fi
-          echo "All 5 exactly-once guarantees exercised against real PostgreSQL."
+          echo "All exactly-once and crash-recovery guarantees exercised against real PostgreSQL."
+
+      # --------------------------------------------------------------------
+      # Crash and outage tests that act on the server itself.
+      #
+      # These restart and pause the PostgreSQL container, which cuts every connection
+      # to it. They run alone, after the suite, because the suite's packages run in
+      # parallel against the same server and a restart would fail them at random.
+      # FLYWHEEL_TEST_PG_CONTAINER is set only here, so the suite step skips them.
+      # --------------------------------------------------------------------
+      - name: 🔌 Run the server restart and pause tests
+        env:
+          FLYWHEEL_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          go test -tags=integration -race -count=1 -timeout=10m -v \
+            -run 'TestRestartPostgresComesBack|TestPausePostgresComesBack' \
+            . 2>&1 | tee /tmp/crash-outage.log
+          for name in TestRestartPostgresComesBack TestPausePostgresComesBack; do
+            if grep -qE "^--- PASS: ${name}\b" /tmp/crash-outage.log; then
+              echo "  ✅ ${name}"
+            else
+              echo "::error::${name} did not report PASS — it was skipped, renamed, or removed."
+              exit 1
+            fi
+          done
 
       # --------------------------------------------------------------------
       # Compile the load harness.
@@ -235,7 +267,7 @@ jobs:
           FLYWHEEL_LOADTEST_DATABASE_URL: postgres://flywheel:flywheel@localhost:5432/flywheel_test?sslmode=disable
         run: |
           set -euo pipefail
-          go test -tags=loadtest -count=1 -timeout=10m -v \
+          go test -tags=loadtest -race -count=1 -timeout=10m -v \
             -run 'TestWorkerKillMidDrainReclaimsEveryJob|TestWorkerKilledOnItsLastAttemptLeavesTheJobDiscarded' \
             ./loadtest/ 2>&1 | tee /tmp/loadtest-chaos.log
 
