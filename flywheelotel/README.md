@@ -4,12 +4,12 @@ OpenTelemetry for [go-flywheel](../README.md): one trace from the request that e
 worker's own spans, the `observers` attempt metrics as OpenTelemetry instruments, and gauges of queue depth
 and lag.
 
-It is a Go module of its own, so the go-flywheel core never depends on OpenTelemetry. It imports only
-OpenTelemetry's API packages: your application chooses the SDK, its version and the exporters, and sets them
-up as it already does.
+It is a package of go-flywheel, released with it, and the only one that imports OpenTelemetry: a program that
+doesn't import it compiles none of OpenTelemetry. It imports only OpenTelemetry's API packages, so your
+application chooses the SDK, its version and the exporters, and sets them up as it already does.
 
-```bash
-go get github.com/mrz1836/go-flywheel/flywheelotel
+```go
+import "github.com/mrz1836/go-flywheel/flywheelotel"
 ```
 
 <br>
@@ -145,16 +145,6 @@ message never goes on a metric. The job id is on the span instead, as `messaging
 
 The span attributes follow OpenTelemetry's messaging semantic conventions at version **1.45.0**
 (`go.opentelemetry.io/otel/semconv/v1.45.0`, shipped with OpenTelemetry Go v1.48.0). Those conventions are at
-**Development** stability, so a later version may rename attributes; this module pins the version and moves
+**Development** stability, so a later version may rename attributes; this package pins the version and moves
 it deliberately, in a release that says so. The messaging metrics those conventions define are not emitted,
 since they would count what the metrics above already count.
-
-<br>
-
-## Versions and releases
-
-The module requires the go-flywheel release whose `Attempt`, `Middleware` and `Job.Metadata` it builds on,
-and is tagged on its own, as `flywheelotel/vX.Y.Z`. In this repository its `go.mod` replaces the core with
-the checkout beside it (`replace github.com/mrz1836/go-flywheel => ../`), so every change to the core is
-tested against the module in the same pull request; your build ignores that line and uses the required
-release.

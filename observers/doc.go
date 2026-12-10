@@ -9,9 +9,10 @@
 // sink a consumer implements against Prometheus, OpenTelemetry, statsd, or
 // CloudWatch. flywheel itself imports none of them — MemRecorder, the in-memory
 // reference recorder, backs the local `/metrics` endpoint with no external system.
-// For OpenTelemetry the separate github.com/mrz1836/go-flywheel/flywheelotel
-// module ships one, flywheelotel.Recorder, which records this taxonomy under
-// OpenTelemetry names, beside a tracing middleware and queue gauges.
+// For OpenTelemetry the flywheelotel package ships one, flywheelotel.Recorder,
+// which records this taxonomy under OpenTelemetry names, beside a tracing
+// middleware and queue gauges; it is the only package of go-flywheel that
+// imports OpenTelemetry.
 //
 // The three building blocks compose:
 //

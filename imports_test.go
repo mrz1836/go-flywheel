@@ -8,20 +8,35 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestCoreImportsNoOpenTelemetry proves this module builds no OpenTelemetry
-// package: not in any package, not in any test, under every build tag the
-// repository uses. OpenTelemetry support lives in the separate flywheelotel
-// module, so a host that does not use it compiles none of it.
+// otelPackage is the one package of this module that may import OpenTelemetry.
+const otelPackage = "github.com/mrz1836/go-flywheel/flywheelotel"
+
+// TestCoreImportsNoOpenTelemetry proves OpenTelemetry stays in the flywheelotel
+// package: no other package of this module, and none of their tests, under any
+// build tag the repository uses, depends on it. A host that does not import
+// flywheelotel compiles none of OpenTelemetry.
 func TestCoreImportsNoOpenTelemetry(t *testing.T) {
 	t.Parallel()
-	out, err := exec.CommandContext(t.Context(), "go", "list", "-deps", "-test",
+	out, err := exec.CommandContext(t.Context(), "go", "list",
 		"-tags=integration,loadtest", "-f", "{{.ImportPath}}", "./...").Output()
+	require.NoError(t, err)
+	var pkgs []string
+	for pkg := range strings.Lines(string(out)) {
+		if pkg = strings.TrimSpace(pkg); pkg != otelPackage {
+			pkgs = append(pkgs, pkg)
+		}
+	}
+	require.NotEmpty(t, pkgs)
+
+	args := append([]string{"list", "-deps", "-test", "-tags=integration,loadtest", "-f", "{{.ImportPath}}"}, pkgs...)
+	out, err = exec.CommandContext(t.Context(), "go", args...).Output()
 	require.NoError(t, err)
 	var otel []string
 	for pkg := range strings.Lines(string(out)) {
-		if strings.HasPrefix(pkg, "go.opentelemetry.io/") {
-			otel = append(otel, strings.TrimSpace(pkg))
+		pkg = strings.TrimSpace(pkg)
+		if strings.HasPrefix(pkg, "go.opentelemetry.io/") || pkg == otelPackage {
+			otel = append(otel, pkg)
 		}
 	}
-	require.Empty(t, otel, "packages this module builds")
+	require.Empty(t, otel, "packages other than flywheelotel that build OpenTelemetry")
 }

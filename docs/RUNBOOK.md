@@ -32,7 +32,7 @@ The gauges are sampled fresh on every scrape from `SampleQueueHealth`; the histo
 accumulate over the process lifetime. Percentiles come from the `_bucket` series via
 `histogram_quantile`, so their accuracy is bounded by the recorder's buckets (`DefaultLatencyBuckets`).
 
-**With OpenTelemetry.** The [`flywheelotel`](../flywheelotel/README.md) module records the same events
+**With OpenTelemetry.** The [`flywheelotel`](../flywheelotel/README.md) package records the same events
 through `observers.NewMetrics(flywheelotel.NewRecorder())`, under the names in the second column, with the
 same attribute keys; a Prometheus exporter translates them back to the first column's, so the symptoms
 below read the same either way. Its queue gauges come from `flywheelotel.RegisterQueueGauges`, sampled at

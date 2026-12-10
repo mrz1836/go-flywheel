@@ -3,9 +3,10 @@
 // package's attempt metrics as OpenTelemetry instruments, and gauges of queue
 // depth and lag.
 //
-// It is a module of its own, so the go-flywheel core never depends on
-// OpenTelemetry. It imports only OpenTelemetry's API packages; the host chooses
-// the SDK, its version, and the exporters, and sets them up as it already does.
+// It is the one package of go-flywheel that imports OpenTelemetry, so a program
+// that does not import it compiles none of OpenTelemetry. It imports only
+// OpenTelemetry's API packages; the host chooses the SDK, its version, and the
+// exporters, and sets them up as it already does.
 //
 // # Wiring
 //
@@ -64,5 +65,5 @@ package flywheelotel
 const SystemName = "flywheel"
 
 // scopeName is the instrumentation scope of every tracer and meter this package
-// creates: the module's import path, as OpenTelemetry recommends.
+// creates: the package's import path, as OpenTelemetry recommends.
 const scopeName = "github.com/mrz1836/go-flywheel/flywheelotel"

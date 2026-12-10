@@ -21,7 +21,7 @@ section() { printf '\n=== %s ===\n' "$1"; }
 
 # ---------------------------------------------------------------------------
 # 1. Link check: every relative link + #anchor in README + docs/*.md, and the
-#    flywheelotel module's README, resolves.
+#    flywheelotel package's README, resolves.
 #    There is no one-liner for this; the checker computes GitHub heading slugs
 #    so in-page nav anchors are validated too.
 # ---------------------------------------------------------------------------
@@ -160,14 +160,12 @@ fi
 #    -tags is not honored), so this is a per-package loop over the buildable
 #    packages. The loadtest package is entirely behind //go:build loadtest, so
 #    `go doc` cannot reach it under any tag — a tagged build proves its source,
-#    doc comments included, is well-formed instead. flywheelotel is a module of
-#    its own, which `go doc` reaches only from inside it.
+#    doc comments included, is well-formed instead.
 # ---------------------------------------------------------------------------
 section "go doc (per package — ./... and -tags are invalid)"
-for pkg in . ./internal/core ./internal/node ./config ./observers ./workers ./cmd/flywheel; do
+for pkg in . ./internal/core ./internal/node ./config ./observers ./flywheelotel ./workers ./cmd/flywheel; do
     if go doc "$pkg" >/dev/null; then echo "  ok   go doc $pkg"; else echo "  FAIL go doc $pkg"; fail=1; fi
 done
-if (cd flywheelotel && go doc . >/dev/null); then echo "  ok   go doc ./flywheelotel (its own module)"; else echo "  FAIL go doc ./flywheelotel"; fail=1; fi
 if go build -tags=loadtest ./loadtest/... >/dev/null; then echo "  ok   go build -tags=loadtest ./loadtest/... (go doc can't reach a tagged package)"; else echo "  FAIL go build -tags=loadtest ./loadtest/..."; fail=1; fi
 
 # ---------------------------------------------------------------------------
@@ -178,20 +176,17 @@ if go build ./examples/...; then echo "ok"; else echo "  FAIL: go build ./exampl
 
 # ---------------------------------------------------------------------------
 # 6. Lint under every build tag (magex lint is the authority; this mirrors its
-#    tag coverage), then the flywheelotel module from inside it, since a lint of
-#    ./... from the root stops at a nested module. Slow; skip with
-#    COHESION_SKIP_LINT=1.
+#    tag coverage). Slow; skip with COHESION_SKIP_LINT=1.
 # ---------------------------------------------------------------------------
 if [ "${COHESION_SKIP_LINT:-0}" = "1" ]; then
     section "golangci-lint (SKIPPED via COHESION_SKIP_LINT=1)"
 elif ! command -v golangci-lint >/dev/null 2>&1; then
     section "golangci-lint (SKIPPED — not on PATH; run 'magex lint')"
 else
-    section "golangci-lint (default / integration / loadtest / flywheelotel)"
+    section "golangci-lint (default / integration / loadtest)"
     golangci-lint run ./... || fail=1
     golangci-lint run --build-tags=integration ./... || fail=1
     golangci-lint run --build-tags=loadtest ./loadtest/... || fail=1
-    (cd flywheelotel && golangci-lint run ./...) || fail=1
 fi
 
 echo
