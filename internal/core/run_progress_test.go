@@ -241,6 +241,13 @@ func TestProgressIsWrittenAtMostOncePerHeartbeat(t *testing.T) {
 		p := storedProgress(t, db, id)
 		return p != nil && p.Counters["done"] == last.Load()
 	}, 5*time.Second, 5*time.Millisecond, "the last value set reaches the database")
+	// The write that stored it is counted by a callback after its UPDATE returns,
+	// so the count can trail the row by a moment. The heartbeat writes progress
+	// right after a renewal, on one goroutine: once the next renewal starts, that
+	// write and its count are done.
+	seen := driver.renewals.Load()
+	require.Eventually(t, func() bool { return driver.renewals.Load() > seen },
+		5*time.Second, 5*time.Millisecond, "the heartbeat renews again")
 	written, renewed := writes.Load(), driver.renewals.Load()
 	assert.GreaterOrEqual(t, written, int64(1))
 	assert.LessOrEqual(t, written, renewed, "at most one progress write per renewal")

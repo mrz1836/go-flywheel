@@ -292,6 +292,10 @@ func batchCollisions(t *testing.T, s *suite) {
 	}
 }
 
+// maxChunk is the most rows one InsertMany statement holds on each dialect, the
+// published maximum a larger ChunkSize is clamped to.
+var maxChunk = map[flywheel.Dialect]int{flywheel.DialectPostgres: 2730, flywheel.DialectSQLite: 1365}
+
 // chunkSizes: one row per chunk gives the same result as the default, and a
 // chunk at the dialect's maximum goes through.
 func chunkSizes(t *testing.T, s *suite) {
@@ -310,18 +314,18 @@ func chunkSizes(t *testing.T, s *suite) {
 		}
 	}
 
-	// A ChunkSize far above the maximum is clamped to it, so 3,000 rows take at
-	// least two statements and the first holds the maximum. The first and last
-	// rows collide, so a collision lands in two different chunks.
+	// A ChunkSize far above the maximum is clamped to it, so two rows more than
+	// the maximum take exactly two statements, the first holding the maximum. The
+	// first and last rows collide, so a collision lands in each chunk.
 	first := s.mustEnqueue(t, s.Pool, "holder", flywheel.InsertOpts{UniqueKey: "edge-first"})
 	last := s.mustEnqueue(t, s.Pool, "holder", flywheel.InsertOpts{UniqueKey: "edge-last"})
-	const n = 3000
+	n := maxChunk[s.Dialect] + 2
 	big := items("chunks.max", n)
 	big[0].Opts.UniqueKey = "edge-first"
 	big[n-1].Opts.UniqueKey = "edge-last"
 	res, err := s.insertMany(s.Pool, big, flywheel.BatchOpts{ChunkSize: 1_000_000})
 	require.NoError(t, err, "a ChunkSize above the maximum is clamped, not refused")
-	assert.GreaterOrEqual(t, res.Chunks, 2, "3,000 rows exceed one chunk at the maximum")
+	assert.Equal(t, 2, res.Chunks, "a chunk at the maximum, then the two rows past it")
 	assert.Equal(t, n-2, res.Inserted, "every row but the two collisions landed")
 	assert.Equal(t, 2, res.Skipped)
 	assert.Equal(t, first, res.ExistingIDs[0], "the collision in the first chunk names its holder")

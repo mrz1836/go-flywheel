@@ -13,8 +13,11 @@ import (
 )
 
 // caseTimeout bounds one behavior, so a write that waits on a lock it can never
-// get fails the subtest instead of hanging the run.
-const caseTimeout = 60 * time.Second
+// get fails the subtest instead of hanging the run. It is generous because a
+// chunk at SQLite's maximum binds 24,570 values, which some SQLite drivers bind
+// in time quadratic in their count: seconds on a fast machine, far longer under
+// the race detector on a small CI runner.
+const caseTimeout = 5 * time.Minute
 
 // Factory opens a fresh database for one subtest and registers its cleanup on t.
 type Factory func(t *testing.T) DB
