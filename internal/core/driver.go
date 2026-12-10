@@ -80,7 +80,8 @@ type Driver interface {
 	InsertChild(ctx context.Context, tx *gorm.DB, fu FollowUp, parentID string) error
 
 	// Sweep reclaims jobs whose lease has expired (state running, leased_until
-	// in the past), in bounded batches, and marks each stale run stub crashed. A
+	// older than now by DriverOpts.ReclaimGrace, which the built-in drivers
+	// apply), in bounded batches, and marks each stale run stub crashed. A
 	// reclaimed job returns to available unless its crashed attempt was its last
 	// (attempt >= max_attempts), or, when DriverOpts.MaxCrashes is positive, its
 	// MaxCrashes-th crash: that job is discarded and finalized at now, as a failed

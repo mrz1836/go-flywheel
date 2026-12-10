@@ -147,12 +147,30 @@ func TestCrashChild(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if err = sqlDB.PingContext(ctx); err != nil {
+		sqlDB.SetMaxOpenConns(1)
+		backend := func() (pid int, err error) {
+			err = sqlDB.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid)
+			return pid, err
+		}
+		first, err := backend()
+		if err != nil {
 			return err
 		}
 		crashtest.Mark("connected")
-		<-ctx.Done()
-		return nil
+		// Keep querying: a dropped connection fails or is replaced by the pool, and the
+		// first query served by a different backend proves the process recovered.
+		for tick := time.NewTicker(50 * time.Millisecond); ; {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-tick.C:
+				if pid, qErr := backend(); qErr == nil && pid != first {
+					crashtest.Mark("reconnected")
+					<-ctx.Done()
+					return nil
+				}
+			}
+		}
 	})
 	registerChargeScenario()
 	registerOutageScenario()

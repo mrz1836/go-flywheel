@@ -99,8 +99,10 @@ request, the conditional-write predicate, or the dedup check:
 - An idempotency key on the outbound request (most payment and messaging APIs accept one) — pass
   `Job.EffectKey("charge")`, with a constant name for each effect, so one job can key several.
 - A conditional write — insert a row keyed by `Job.EffectKey(...)`, and let a unique-constraint violation
-  tell you the side effect already happened on a prior attempt.
-- A dedup check before the call — look up `Job.EffectKey(...)` in your own ledger; skip if present.
+  tell you a prior attempt already claimed the effect. A claim is not a completion: see "Insert first, then
+  call" below for telling an effect that finished from an attempt that died mid-call.
+- A dedup check on the effect's own record — look up `Job.EffectKey(...)` in your own ledger for a row marked
+  done; a lookup that only finds nothing proves nothing when two attempts can overlap (see below).
 
 **Do not use `Job.RunID` as the key.** `RunID` is the id of this attempt's `job_runs` row, and every attempt
 gets a new one. A retry after a crash between the call and the finalize carries a different `RunID`, so the
@@ -174,7 +176,7 @@ runtime provides.
 |---|---|---|
 | An external API call with a side effect (charge, send, provision) | The process can die after the call returns and before finalize commits | Pass `Job.EffectKey(name)` as the request's idempotency key |
 | Writing a row from an external response | Same window; the write can repeat | Key the row on `Job.EffectKey(name)` (unique) so the second write conflicts; set a foreign key to `Job.RunID` only to record which attempt wrote it |
-| Recording that a side effect happened | The ledger write itself can repeat | Insert keyed by `Job.EffectKey(name)` *before* the call; a unique-constraint violation *is* the "already done" answer |
+| Recording that a side effect happened | The ledger write itself can repeat | Insert keyed by `Job.EffectKey(name)` *before* the call; a unique-constraint violation means an attempt already claimed the effect, and the row's done mark says whether it finished |
 | Enqueuing follow-up work | A retried attempt re-enqueues | Give the follow-up a `UniqueKey`, or return it via `Result.FollowUps` so it is enqueued atomically inside the finalize (exactly once with the state advance) |
 | A multi-step external workflow | Any step's completion can outlive the finalize | Make each step individually idempotent on its own `Job.EffectKey(step)`, or checkpoint progress in your own table keyed by it |
 | Mutating shared external state under a "lock" | The lease is liveness, not mutual exclusion | Do not rely on the lease; use a conditional/compare-and-swap write against the external system |

@@ -266,6 +266,12 @@ func (w *ChargeWorker) Work(ctx context.Context, job *flywheel.Job[ChargeArgs]) 
         return flywheel.Result{}, err
     }
     defer resp.Body.Close()
+    if resp.StatusCode >= 500 {
+        return flywheel.Result{}, fmt.Errorf("charge: provider returned %s", resp.Status) // retried with the same key
+    }
+    if resp.StatusCode >= 400 {
+        return flywheel.Result{}, flywheel.Permanent(fmt.Errorf("charge: provider refused: %s", resp.Status))
+    }
     return flywheel.Result{}, nil
 }
 ```
@@ -408,7 +414,8 @@ func (InvoiceWorker) Work(ctx context.Context, job *flywheel.Job[InvoiceArgs]) (
 
 **Precedence.** A job cancelled under the attempt, then `Result.Cancel`, then `Result.Snooze`, then a
 returned `Cancel`, `Snooze`, `Permanent` (in that order, if one error wraps several), then
-`ErrDecodeArgs`, the worker's `Classifier`, the timeout override, and finally a transient failure.
+`ErrDecodeArgs`, the worker's `Classifier`, an `ErrValidation` default, the timeout override, and finally a
+transient failure.
 
 **A worker's `ErrValidation`** is classified `validation` and discarded, as a `*ValidationError` is, unless
 the worker's `Classifier` returns a class for it.
