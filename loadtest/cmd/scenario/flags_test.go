@@ -39,7 +39,9 @@ func TestParseFlagsDefaults(t *testing.T) {
 		{"Indexes", opts.cfg.Indexes, loadtest.IndexesFull},
 		{"WorkDuration", opts.cfg.WorkDuration, time.Duration(0)},
 		{"Lease", opts.cfg.Lease, time.Duration(0)},
-		{"SampleInterval", opts.cfg.SampleInterval, time.Second},
+		// Zero defers to the mix's own cadence, which Config.validate applies: a
+		// second, as before, or thirty seconds for the soak.
+		{"SampleInterval", opts.cfg.SampleInterval, time.Duration(0)},
 		{"Timeout", opts.cfg.Timeout, 30 * time.Minute},
 		{"Limiter", opts.cfg.Limiter, loadtest.LimiterNone},
 		{"Rate", opts.cfg.Rate, 0},
@@ -249,5 +251,81 @@ func TestParseFlagsExplorerIndexes(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "-explorer-indexes") {
 			t.Errorf("-explorer-indexes %q: err = %v, want a refusal naming the flag", bad, err)
 		}
+	}
+}
+
+// TestParseFlagsMapsEverySoakFlag proves each soak flag reaches the field it
+// names, so a soak's report records the command line that made it.
+func TestParseFlagsMapsEverySoakFlag(t *testing.T) {
+	opts, err := parseFlags([]string{
+		"-dsn", testDSN, "-mix", "soak",
+		"-processes", "3",
+		"-reclaim-grace", "45s",
+		"-sweep-interval", "5s",
+		"-check-interval", "20s",
+		"-fault-every", "5m",
+		"-fault-kinds", "kill-worker,kill-scheduler",
+		"-failover-cmd", "docker restart pg",
+		"-failover-at", "12m,28m",
+		"-recover-timeout", "4m",
+		"-summary-out", "soak.md",
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	checks := []struct {
+		name      string
+		got, want any
+	}{
+		{"Mix", opts.cfg.Mix, loadtest.WorkloadSoak},
+		{"Processes", opts.cfg.Processes, 3},
+		{"ReclaimGrace", opts.cfg.ReclaimGrace, 45 * time.Second},
+		{"SweepInterval", opts.cfg.SweepInterval, 5 * time.Second},
+		{"CheckInterval", opts.cfg.CheckInterval, 20 * time.Second},
+		{"FaultEvery", opts.cfg.FaultEvery, 5 * time.Minute},
+		{"FaultKinds", opts.cfg.FaultKinds, "kill-worker,kill-scheduler"},
+		{"FailoverCmd", opts.cfg.FailoverCmd, "docker restart pg"},
+		{"FailoverAt", opts.cfg.FailoverAt, "12m,28m"},
+		{"RecoverTimeout", opts.cfg.RecoverTimeout, 4 * time.Minute},
+		{"summaryOut", opts.summaryOut, "soak.md"},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("%s = %v, want %v", c.name, c.got, c.want)
+		}
+	}
+}
+
+// TestParseFlagsSoakRefusals proves a flag the chosen mix would ignore is
+// refused by name: another mix's settings on a soak, and the soak's on another
+// mix. A soak's report that echoed an ignored flag would describe a run that
+// did not happen.
+func TestParseFlagsSoakRefusals(t *testing.T) {
+	soak := []string{"-dsn", testDSN, "-mix", "soak"}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{append(soak, "-fault", "kill-worker"), "-fault"},
+		{append(soak, "-limiter", "token-bucket"), "-limiter"},
+		{append(soak, "-worker-snooze", "5"), "-worker-snooze"},
+		{append(soak, "-replay"), "-replay"},
+		{append(soak, "-fail-fraction", "0.1"), "-fail-fraction"},
+		{append(soak, "-fairness", "round-robin-parent"), "-fairness"},
+		{append(soak, "-terminal-seed", "10"), "-terminal-seed"},
+		{append(soak, "-metrics-addr", "127.0.0.1:9090"), "-metrics-addr"},
+		{[]string{"-dsn", testDSN, "-processes", "3"}, "-processes"},
+		{[]string{"-dsn", testDSN, "-mix", "steady", "-failover-cmd", "true"}, "-failover-cmd"},
+		{[]string{"-dsn", testDSN, "-summary-out", "x.md"}, "-summary-out"},
+	} {
+		_, err := parseFlags(tc.args, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("parseFlags(%v) = %v, want a refusal naming %s", tc.args, err, tc.want)
+		}
+	}
+
+	// A script that passes the defaults unconditionally still runs a soak.
+	if _, err := parseFlags(append(soak, "-fault", "none", "-limiter", "none"), io.Discard); err != nil {
+		t.Errorf("explicit defaults on a soak: %v", err)
 	}
 }

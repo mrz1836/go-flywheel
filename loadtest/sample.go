@@ -5,6 +5,7 @@ package loadtest
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -17,10 +18,12 @@ import (
 // must not do. Once every ten samples is enough to see a bloat trajectory.
 const pgstattupleEvery = 10
 
-// sampledTables are the relations the sampler reports on.
+// sampledTables are the relations pgstattuple_approx reports on: the four tables
+// retention prunes, which are the ones whose free space and dead tuples a
+// retention window decides.
 //
-//nolint:gochecknoglobals // the runtime's own three tables, fixed
-var sampledTables = []string{"jobs", "job_runs"}
+//nolint:gochecknoglobals // the runtime's four retention-pruned tables, fixed
+var sampledTables = []string{"jobs", "job_runs", "job_run_finishes", "job_run_logs"}
 
 // sampleset accumulates storage samples and the run-level peaks derived from
 // them.
@@ -159,6 +162,9 @@ func (h *Harness) sampleOnce(ctx context.Context, prevWAL int64, withBloat bool)
 
 	collect(h.sampleTableStats(ctx, &sample))
 	collect(h.sampleSizes(ctx, &sample))
+	if h.cfg.Mix == WorkloadSoak {
+		collect(h.sampleIndexSizes(ctx, &sample))
+	}
 
 	wal, err := h.sampleWAL(ctx)
 	if err != nil {
@@ -240,17 +246,19 @@ func (h *Harness) sampleTableStats(ctx context.Context, sample *StorageSample) e
 	return nil
 }
 
-// sampleSizes reads total relation and index sizes.
+// sampleSizes reads total relation, heap and index sizes.
 func (h *Harness) sampleSizes(ctx context.Context, sample *StorageSample) error {
 	type row struct {
 		Relname    string
 		TableBytes int64
+		HeapBytes  int64
 		IndexBytes int64
 	}
 	var rows []row
 	if err := h.probe.WithContext(ctx).Raw(`
 		SELECT relname,
 		       pg_total_relation_size(relid) AS table_bytes,
+		       pg_relation_size(relid)       AS heap_bytes,
 		       pg_indexes_size(relid)        AS index_bytes
 		FROM pg_stat_user_tables
 		WHERE schemaname = current_schema()`).Scan(&rows).Error; err != nil {
@@ -258,13 +266,42 @@ func (h *Harness) sampleSizes(ctx context.Context, sample *StorageSample) error 
 	}
 
 	sample.TableBytes = make(map[string]int64, len(rows))
+	sample.HeapBytes = make(map[string]int64, len(rows))
 	sample.IndexBytes = make(map[string]int64, len(rows))
 	for _, r := range rows {
 		sample.TableBytes[r.Relname] = r.TableBytes
+		sample.HeapBytes[r.Relname] = r.HeapBytes
 		sample.IndexBytes[r.Relname] = r.IndexBytes
 	}
 	return nil
 }
+
+// sampleIndexSizes reads each index's size. Only the soak takes it: over hours,
+// an index that keeps growing while its table holds steady is the bloat a
+// per-table total hides.
+func (h *Harness) sampleIndexSizes(ctx context.Context, sample *StorageSample) error {
+	var rows []struct {
+		Indexrelname string
+		Bytes        int64
+	}
+	if err := h.probe.WithContext(ctx).Raw(`
+		SELECT indexrelname, pg_relation_size(indexrelid) AS bytes
+		FROM pg_stat_user_indexes
+		WHERE schemaname = current_schema()`).Scan(&rows).Error; err != nil {
+		return fmt.Errorf("loadtest: sample index sizes: %w", err)
+	}
+	sample.IndexSizes = make(map[string]int64, len(rows))
+	for _, r := range rows {
+		sample.IndexSizes[r.Indexrelname] = r.Bytes
+	}
+	return nil
+}
+
+// notOwnConnections is the predicate that leaves this process's own connections
+// out of the contention samples on a soak run, where the supervisor's checker
+// and producers would otherwise be counted as load on the system under test.
+// On every other run it excludes nothing.
+const notOwnConnections = `(? = '' OR NOT starts_with(coalesce(a.application_name, ''), ?))`
 
 // sampleWAL reads the cluster's WAL byte counter.
 //
@@ -308,7 +345,8 @@ func (h *Harness) sampleLockWaits(ctx context.Context) (int64, float64, error) {
 		WHERE NOT l.granted
 		  AND a.datname = current_database()
 		  AND a.backend_type = 'client backend'
-		  AND a.pid <> pg_backend_pid()`).Scan(&row).Error; err != nil {
+		  AND a.pid <> pg_backend_pid()
+		  AND `+notOwnConnections, h.ownApp, h.ownApp).Scan(&row).Error; err != nil {
 		return 0, 0, fmt.Errorf("loadtest: sample lock waits: %w", err)
 	}
 	return row.Waiters, row.LongestWait, nil
@@ -340,12 +378,13 @@ func (h *Harness) sampleLockWaits(ctx context.Context) (int64, float64, error) {
 func (h *Harness) sampleXactAge(ctx context.Context) (float64, error) {
 	var age float64
 	if err := h.probe.WithContext(ctx).Raw(`
-		SELECT coalesce(max(extract(epoch from (now() - xact_start))), 0)
-		FROM pg_stat_activity
-		WHERE datname = current_database()
-		  AND xact_start IS NOT NULL
-		  AND backend_type = 'client backend'
-		  AND pid <> pg_backend_pid()`).Scan(&age).Error; err != nil {
+		SELECT coalesce(max(extract(epoch from (now() - a.xact_start))), 0)
+		FROM pg_stat_activity a
+		WHERE a.datname = current_database()
+		  AND a.xact_start IS NOT NULL
+		  AND a.backend_type = 'client backend'
+		  AND a.pid <> pg_backend_pid()
+		  AND `+notOwnConnections, h.ownApp, h.ownApp).Scan(&age).Error; err != nil {
 		return 0, fmt.Errorf("loadtest: sample transaction age: %w", err)
 	}
 	return age, nil
@@ -366,7 +405,7 @@ func (h *Harness) sampleBloat(ctx context.Context, sample *StorageSample) error 
 			DeadTuplePercent  float64
 		}
 		if err := h.probe.WithContext(ctx).Raw(
-			`SELECT approx_free_percent, dead_tuple_percent FROM pgstattuple_approx(?::regclass)`, table,
+			`SELECT approx_free_percent, dead_tuple_percent FROM `+h.bloatFunction()+`(?::regclass)`, table,
 		).Scan(&row).Error; err != nil {
 			return fmt.Errorf("loadtest: sample bloat for %s: %w", table, err)
 		}
@@ -384,14 +423,24 @@ func (h *Harness) sampleBloat(ctx context.Context, sample *StorageSample) error 
 // the database. Absent, the two percent maps are omitted and the note says so —
 // reporting zero free space and zero dead tuples would be a measurement nobody
 // took.
+//
+// It also records the schema the extension lives in. The harness's connections
+// search only the run's own schema, and CREATE EXTENSION puts the extension's
+// functions in the database's default schema, so the sampler calls the function
+// through its schema rather than trusting the search path to find it.
 func (h *Harness) pgstattupleAvailable(ctx context.Context) bool {
-	var n int64
-	if err := h.probe.WithContext(ctx).
-		Raw(`SELECT count(*) FROM pg_extension WHERE extname = 'pgstattuple'`).Scan(&n).Error; err != nil {
+	var schemas []string
+	if err := h.probe.WithContext(ctx).Raw(`
+		SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+		WHERE e.extname = 'pgstattuple'`).Scan(&schemas).Error; err != nil {
 		h.errs.add(fmt.Errorf("loadtest: check for pgstattuple: %w", err))
 		return false
 	}
-	if n == 0 {
+	if len(schemas) > 0 {
+		fn := quoteIdent(schemas[0]) + ".pgstattuple_approx"
+		h.bloatFunc.Store(&fn)
+	}
+	if len(schemas) == 0 {
 		h.notes.add(
 			"pgstattuple is not installed in this database, so FreePercent and DeadTuplePercent are " +
 				"absent rather than zero. CREATE EXTENSION pgstattuple to collect them.",
@@ -404,6 +453,20 @@ func (h *Harness) pgstattupleAvailable(ctx context.Context) bool {
 		pgstattupleEvery,
 	)
 	return true
+}
+
+// bloatFunction names pgstattuple_approx through the schema the extension was
+// found in, or unqualified before the check has run.
+func (h *Harness) bloatFunction() string {
+	if fn := h.bloatFunc.Load(); fn != nil {
+		return *fn
+	}
+	return "pgstattuple_approx"
+}
+
+// quoteIdent quotes a PostgreSQL identifier read from the catalog.
+func quoteIdent(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
 // noteSamplingCaveats records what the sampled numbers do and do not mean.

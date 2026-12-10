@@ -214,6 +214,51 @@ not keep pace (two passes in two minutes).
 
 <br>
 
+## Retention and table growth
+
+Retention deletes finished jobs in bounded batches, one transaction per batch, in the order
+`job_run_finishes`, `job_run_logs`, `job_runs`, `jobs`. Whether that keeps the tables from growing depends
+on three things that interact: the retention window (how many finished rows are kept), autovacuum (how fast
+the space they leave is made reusable), and the storage parameters above (how often autovacuum runs on
+`jobs`). No single setting answers it, so measure it at your settings.
+
+**How to measure it.** Run the soak (see [`BENCHMARKS.md`](BENCHMARKS.md#soak-with-real-faults)) at the
+retention window and storage parameters you mean to run, against a database like production's, for at least
+nine retention cycles (retention plus its interval) and ideally a day. Its report judges each of the four
+tables by its high-water mark: how far the table's largest size in the run's final third rose above its
+largest size in the middle third, projected over seven days, must stay within a tenth of the table's size
+(16 MiB at least, so a small table's noise is not read as growth).
+
+It compares peaks rather than fitting a line because a table's size is a saw-tooth. It holds while free
+space is reused, drops when VACUUM truncates its empty trailing pages, and refills. A line fitted to part of a
+tooth tilts with the phase it caught, while a bounded table's peaks stay level. The comparison leaves out the
+settling after each failover, and it is inconclusive unless each third spans at least three retention cycles
+and autovacuum ran at least three times on `jobs` in the final third.
+
+**The decision, from that report.**
+
+1. **Read each table's verdict and projection** at the chosen retention: `jobs`, `job_runs`,
+   `job_run_finishes` and `job_run_logs`.
+2. **If every table plateaus, batched deletes are enough** at that window. Keep the default batch sizes,
+   and record the run's numbers beside the decision.
+3. **If a table keeps growing, check the run before the design.** Was it long enough, did autovacuum run
+   (the report counts its runs per table), and were the tuned storage parameters installed (the report
+   records `StorageParams` as installed)? A table that grows because autovacuum could not keep up is
+   fixed by autovacuum settings, not by a new schema.
+4. **If it still grows, partition the history tables by time:** `job_runs`, `job_run_finishes` and
+   `job_run_logs`, so retention drops a whole partition instead of deleting rows. All three already order by
+   time: run ids are UUIDv7, and `job_run_finishes` is keyed `(finished_at, run_id)`.
+5. **`jobs` stays unpartitioned either way.** Live and finished jobs share it, and its partial indexes rely
+   on that: `jobs_ready`, `jobs_unique_active_key` and `jobs_running_leased` select live rows from the
+   same table the finished ones sit in, and a unique index on a partitioned table must include the partition
+   key, which would split a job's identity across partitions.
+
+Partitioning is not implemented; it would be a later change, made only if the numbers call for it. The
+verdict for the runtime's own defaults waits for a 24-hour soak against a managed database with a
+synchronous standby, and will be recorded here.
+
+<br>
+
 ## Explorer indexes and their write cost
 
 `ExplorerIndexSet` holds four optional indexes for `QueryJobs`' common shapes: `jobs_explore_kind`,

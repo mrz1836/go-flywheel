@@ -51,13 +51,19 @@ const (
 	// claim interleaves the parents instead. It is what measures A4 (window share) and
 	// A5 (non-starvation).
 	WorkloadFairness Workload = "fairness"
+	// WorkloadSoak runs a mixed workload for Duration across several worker
+	// processes and one scheduler process, injects real faults on a schedule
+	// (process kills, backend terminations, a failover command), and checks the
+	// runtime's guarantees across processes as it goes. See runSoak and the
+	// package documentation.
+	WorkloadSoak Workload = "soak"
 )
 
 // Valid reports whether w is a recognized Workload.
 func (w Workload) Valid() bool {
 	switch w {
 	case WorkloadEnqueueOnly, WorkloadDrainOnly, WorkloadSteady, WorkloadFanOut,
-		WorkloadBarrier, WorkloadMixedSpeed, WorkloadFairness:
+		WorkloadBarrier, WorkloadMixedSpeed, WorkloadFairness, WorkloadSoak:
 		return true
 	default:
 		return false
@@ -433,6 +439,46 @@ type Config struct {
 	// Budget). Zero selects a small default. It is the ceiling the re-convergence
 	// check holds the replayed cohort to: no job runs more than its restored budget.
 	ReplayBudget int
+
+	// The fields below apply only to the soak mix, which refuses to start when a
+	// mix-specific field of another mix is set, and is refused by them in turn.
+	// List-valued settings are comma lists in a string, as ExplorerIndexes is, so
+	// Config stays comparable.
+
+	// Processes is how many worker processes the soak runs, each hosting Runners
+	// runners at Workers concurrency. Zero selects two.
+	Processes int
+	// ReclaimGrace is DriverOpts.ReclaimGrace for the soak's drivers: how long a
+	// lease must have expired before the sweep reclaims it. Zero selects the
+	// runtime's default and a negative value turns the grace off, as in
+	// DriverOpts.
+	ReclaimGrace time.Duration
+	// SweepInterval is the soak scheduler's lease-sweep cadence. Zero selects the
+	// runtime's default.
+	SweepInterval time.Duration
+	// CheckInterval is how often the soak checks its invariants while it runs.
+	// Zero selects the smaller of 30 seconds and a quarter of RetentionMaxAge. It
+	// must be at most half of RetentionMaxAge, so every finished job is seen
+	// finished before retention can delete it.
+	CheckInterval time.Duration
+	// FaultEvery is how often the soak injects the next fault in FaultKinds. Zero
+	// injects none, leaving only the failovers FailoverAt schedules.
+	FaultEvery time.Duration
+	// FaultKinds is the comma list of faults FaultEvery rotates through, in order:
+	// any of SoakFaultKinds. Empty selects all three.
+	FaultKinds string
+	// FailoverCmd is a shell command the soak runs, under sh -c, at each offset in
+	// FailoverAt: a managed database's failover command, or a container restart
+	// as a local stand-in. Its exit status, duration and output are reported.
+	FailoverCmd string
+	// FailoverAt is the comma list of offsets into the run at which FailoverCmd
+	// runs, such as "2h,8h,14h". It is required with FailoverCmd and refused
+	// without it.
+	FailoverAt string
+	// RecoverTimeout bounds how long the soak waits for the workers and the
+	// scheduler to recover after a failover before it records the failover as not
+	// recovered. Zero selects ten minutes.
+	RecoverTimeout time.Duration
 }
 
 // ExplorerIndexNames lists the names Config.ExplorerIndexes accepts, in the
@@ -518,6 +564,11 @@ func (c Config) validate() (Config, error) {
 	if !c.Mix.Valid() {
 		return Config{}, fmt.Errorf("loadtest: unknown mix %q: %w", c.Mix, ErrInvalidConfig)
 	}
+	if c.Mix == WorkloadSoak {
+		if err := c.refuseForSoak(); err != nil {
+			return Config{}, err
+		}
+	}
 	if c.Indexes == "" {
 		c.Indexes = IndexesFull
 	}
@@ -547,6 +598,9 @@ func (c Config) validate() (Config, error) {
 	}
 	if c.SampleInterval <= 0 {
 		c.SampleInterval = defaultSampleInterval
+		if c.Mix == WorkloadSoak {
+			c.SampleInterval = defaultSoakSampleInterval
+		}
 	}
 	if c.Timeout <= 0 {
 		c.Timeout = defaultTimeout
@@ -574,10 +628,10 @@ func (c Config) validate() (Config, error) {
 			ErrInvalidConfig,
 		)
 	}
-	if c.Duration > 0 && c.Mix != WorkloadSteady {
+	if c.Duration > 0 && c.Mix != WorkloadSteady && c.Mix != WorkloadSoak {
 		return Config{}, fmt.Errorf(
-			"loadtest: Duration applies only to the steady mix, got %q: a fixed population drains "+
-				"when it is empty, not when a clock says so: %w",
+			"loadtest: Duration applies only to the steady and soak mixes, got %q: a fixed population "+
+				"drains when it is empty, not when a clock says so: %w",
 			c.Mix, ErrInvalidConfig,
 		)
 	}
@@ -593,7 +647,7 @@ func (c Config) validate() (Config, error) {
 			c.Duration, c.Timeout, ErrInvalidConfig,
 		)
 	}
-	if c.RetentionMaxAge > 0 && c.TerminalSeed == 0 && c.Mix != WorkloadSteady {
+	if c.RetentionMaxAge > 0 && c.TerminalSeed == 0 && c.Mix != WorkloadSteady && c.Mix != WorkloadSoak {
 		return Config{}, fmt.Errorf(
 			"loadtest: RetentionMaxAge is set but nothing will be finalized old enough to prune: "+
 				"seed a terminal backlog with TerminalSeed, or use the steady mix: %w",
@@ -709,6 +763,20 @@ func (c Config) validate() (Config, error) {
 		if err := c.Faults.Validate(c); err != nil {
 			return Config{}, err
 		}
+	}
+
+	// The soak checks its own settings, and checks its connection budget against
+	// the server it is pointed at rather than against a fixed figure: it spans
+	// several processes, and a managed database's max_connections is rarely 100.
+	if c.Mix == WorkloadSoak {
+		return c.validateSoak()
+	}
+	if c.soakFieldsSet() {
+		return Config{}, fmt.Errorf(
+			"loadtest: Processes, ReclaimGrace, SweepInterval, CheckInterval, FaultEvery, FaultKinds, "+
+				"FailoverCmd, FailoverAt and RecoverTimeout apply only to the soak mix, got %q: %w",
+			c.Mix, ErrInvalidConfig,
+		)
 	}
 
 	if n := c.connections(); n > maxConnections {

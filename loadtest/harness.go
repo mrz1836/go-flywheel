@@ -118,6 +118,18 @@ type Harness struct {
 	cancelSweeper context.CancelFunc
 	cancelFaults  context.CancelFunc
 	wg            sync.WaitGroup
+
+	// ownApp is the application_name prefix of this process's own connections on
+	// a soak run, which the sampler leaves out of its transaction-age and lock
+	// samples so they describe the worker and scheduler processes. Empty on every
+	// other run.
+	ownApp string
+	// keepSchema leaves the run's schema in place at Close, for a soak whose
+	// checks failed and whose rows are the evidence.
+	keepSchema bool
+	// bloatFunc is pgstattuple_approx qualified with the schema the extension
+	// lives in, once the sampler has found it.
+	bloatFunc atomic.Pointer[string]
 }
 
 // progress is the run's live completion state, fed by the harness's own
@@ -320,11 +332,29 @@ func newHarness(ctx context.Context, cfg Config) (*Harness, error) {
 	// to 2, so a 32-connection pool would close and reopen 30 TCP connections
 	// per burst and the measurement would be dominated by connection setup —
 	// which production, with a long-lived pool, never pays.
-	if h.work, err = openPool(scoped, cfg.Runners*(cfg.Workers+1)); err != nil {
+	//
+	// A soak's runners live in its worker processes, so its work pool only
+	// carries the producers' single inserts and the drain check, and its
+	// connections are named, so faults can find them and the sampler can leave
+	// them out.
+	workConns := cfg.Runners * (cfg.Workers + 1)
+	if cfg.Mix == WorkloadSoak {
+		workConns = soakProducerConnections
+		h.ownApp = h.schema + "-sup"
+		scoped = withAppName(scoped, h.ownApp)
+	}
+	if h.work, err = openPool(scoped, workConns); err != nil {
 		return h, fmt.Errorf("loadtest: open work pool: %w", err)
 	}
 	if h.probe, err = openPool(scoped, 1); err != nil {
 		return h, fmt.Errorf("loadtest: open probe pool: %w", err)
+	}
+	if cfg.Mix == WorkloadSoak {
+		// The soak's scheduler runs in a process of its own, with its own pool.
+		if err = installSchema(ctx, h.work, cfg.Indexes, cfg.Storage, cfg.explorerIndexes()...); err != nil {
+			return h, err
+		}
+		return h, nil
 	}
 	// The scheduler gets its own pool rather than sharing the runners'. Its two
 	// activities would otherwise queue behind the work pool whenever the runners
@@ -580,8 +610,8 @@ func (h *Harness) Close(ctx context.Context) error {
 	}
 
 	if h.admin != nil {
-		if h.schema != "" {
-			fail(dropSchema(ctx, h.admin, h.schema))
+		if h.schema != "" && !h.keepSchema {
+			fail(retryDrop(ctx, func(c context.Context) error { return dropSchema(c, h.admin, h.schema) }))
 		}
 		if sqlDB, err := h.admin.DB(); err == nil {
 			fail(sqlDB.Close())

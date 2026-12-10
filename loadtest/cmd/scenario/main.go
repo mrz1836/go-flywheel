@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -29,6 +31,12 @@ import (
 )
 
 func main() {
+	// A soak re-runs this program for each of its worker and scheduler
+	// processes, with SoakChildEnv set and the process's configuration on stdin.
+	// That has to be decided before the flags are parsed: a child takes none.
+	if os.Getenv(loadtest.SoakChildEnv) == "1" {
+		os.Exit(loadtest.RunSoakChild(context.Background(), os.Stdin, os.Stdout, os.Stderr))
+	}
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -57,6 +65,11 @@ func run(args []string, stdout, stderr *os.File) error {
 	if writeErr := writeReport(report, opts.out, stdout); writeErr != nil {
 		return errors.Join(runErr, writeErr)
 	}
+	if opts.summaryOut != "" && report.Soak != nil {
+		if writeErr := writeSummary(report, opts.summaryOut); writeErr != nil {
+			return errors.Join(runErr, writeErr)
+		}
+	}
 	if !opts.quiet {
 		printSummary(stderr, report)
 	}
@@ -78,6 +91,18 @@ func writeReport(report loadtest.Report, path string, stdout *os.File) error {
 		return nil
 	}
 	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return fmt.Errorf("scenario: write %s: %w", path, err)
+	}
+	return nil
+}
+
+// writeSummary writes a soak's Markdown summary.
+func writeSummary(report loadtest.Report, path string) error {
+	var b strings.Builder
+	if err := loadtest.WriteSoakSummary(&b, report); err != nil {
+		return fmt.Errorf("scenario: render the summary: %w", err)
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
 		return fmt.Errorf("scenario: write %s: %w", path, err)
 	}
 	return nil
@@ -119,6 +144,22 @@ func printSummary(w *os.File, r loadtest.Report) {
 			name, l.Count, l.P50, l.P95, l.P99, l.Max)
 	}
 	p("peak RSS (harness client): %d bytes\n", r.PeakRSS)
+
+	if s := r.Soak; s != nil {
+		p("\nsoak verdict: %s", s.Verdict)
+		if s.Indicative {
+			p(" (indicative: under six hours)")
+		}
+		p("\n")
+		for _, c := range s.Checks {
+			p("  %-20s %-12s %s\n", c.Name, c.Verdict, c.Detail)
+		}
+		p("fault windows: %d; process incarnations: %d; logs in %s\n", len(s.Windows), len(s.Incarnations),
+			filepath.Join(os.TempDir(), s.LogDir))
+		for _, schema := range s.KeptSchemas {
+			p("kept for inspection: DROP SCHEMA %s CASCADE;\n", schema)
+		}
+	}
 
 	// The caveats print with the numbers, not in a file somewhere else. A
 	// percentile whose error bar is elsewhere is a percentile without one.

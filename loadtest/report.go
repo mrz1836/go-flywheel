@@ -45,11 +45,17 @@ type StorageSample struct {
 	// writes no index entry, and an update to an indexed column cannot be HOT.
 	TupleUpdates, HOTUpdates map[string]int64
 	// TableBytes and IndexBytes come from pg_total_relation_size and
-	// pg_indexes_size; FreePercent and DeadTuplePercent from pgstattuple_approx
-	// when the extension is installed. Absent, the two percent maps are nil and
-	// the report says so in Notes rather than reporting zero.
-	TableBytes, IndexBytes        map[string]int64
-	FreePercent, DeadTuplePercent map[string]float64
+	// pg_indexes_size, and HeapBytes from pg_relation_size: the table's own pages,
+	// without its indexes or TOAST. FreePercent and DeadTuplePercent come from
+	// pgstattuple_approx, for the tables retention prunes, when the extension is
+	// installed. Absent, the two percent maps are nil and the report says so in
+	// Notes rather than reporting zero.
+	TableBytes, IndexBytes, HeapBytes map[string]int64
+	FreePercent, DeadTuplePercent     map[string]float64
+	// IndexSizes is each index's size, keyed by index name. Only the soak samples
+	// it: an index that keeps growing while its table plateaus is the bloat a
+	// table-level number hides.
+	IndexSizes map[string]int64 `json:",omitempty"`
 	// WALBytes is the delta in pg_stat_wal since the previous sample. It is
 	// cluster-wide: PostgreSQL offers no per-database breakdown.
 	WALBytes int64
@@ -216,6 +222,10 @@ type Report struct {
 	// Fairness carries the interleaving and non-starvation account on a fairness-mix
 	// run, and is nil otherwise.
 	Fairness *FairnessReport
+
+	// Soak carries the soak's verdicts, fault windows, processes and table-growth
+	// account on a soak run, and is nil otherwise.
+	Soak *SoakReport
 }
 
 // FairnessReport is the account of a fairness-mix run: whether the parents'
@@ -403,6 +413,24 @@ type configJSON struct {
 	// Both omit-empty, so no other mix's config section carries them.
 	Parents  int    `json:"parents,omitempty"`
 	Fairness string `json:"fairness,omitempty"`
+	// Duration, the retention settings and Storage record a time-bounded run's
+	// shape. All omit-empty, so a drain run's config section is unchanged.
+	Duration           string `json:"duration,omitempty"`
+	RetentionMaxAge    string `json:"retention,omitempty"`
+	RetentionInterval  string `json:"retention_interval,omitempty"`
+	RetentionBatchSize int    `json:"retention_batch,omitempty"`
+	Storage            string `json:"storage,omitempty"`
+	// The soak's settings, omit-empty on every other mix. FailoverCmd is
+	// redacted like the DSN.
+	Processes      int    `json:"processes,omitempty"`
+	ReclaimGrace   string `json:"reclaim_grace,omitempty"`
+	SweepInterval  string `json:"sweep_interval,omitempty"`
+	CheckInterval  string `json:"check_interval,omitempty"`
+	FaultEvery     string `json:"fault_every,omitempty"`
+	FaultKinds     string `json:"fault_kinds,omitempty"`
+	FailoverCmd    string `json:"failover_cmd,omitempty"`
+	FailoverAt     string `json:"failover_at,omitempty"`
+	RecoverTimeout string `json:"recover_timeout,omitempty"`
 }
 
 // reportJSON is Report's wire form.
@@ -440,6 +468,7 @@ type reportJSON struct {
 	Replay         *ReplayReport     `json:"replay,omitempty"`
 	Backoff        *BackoffReport    `json:"backoff,omitempty"`
 	Fairness       *FairnessReport   `json:"fairness,omitempty"`
+	Soak           *SoakReport       `json:"soak,omitempty"`
 }
 
 // MarshalJSON renders the report in its wire form.
@@ -478,6 +507,7 @@ func (r Report) MarshalJSON() ([]byte, error) {
 		Replay:         r.Replay,
 		Backoff:        r.Backoff,
 		Fairness:       r.Fairness,
+		Soak:           r.Soak,
 	}
 	data, err := json.Marshal(out)
 	if err != nil {
@@ -534,6 +564,7 @@ func (r *Report) UnmarshalJSON(data []byte) error {
 		Replay:               in.Replay,
 		Backoff:              in.Backoff,
 		Fairness:             in.Fairness,
+		Soak:                 in.Soak,
 	}
 	return nil
 }
@@ -568,10 +599,42 @@ func configToJSON(c Config) configJSON {
 			}
 			return ""
 		}(),
-		MaxAttempts: c.MaxAttempts,
-		Parents:     c.Parents,
-		Fairness:    string(c.Fairness),
+		MaxAttempts:        c.MaxAttempts,
+		Parents:            c.Parents,
+		Fairness:           string(c.Fairness),
+		Duration:           durationOrEmpty(c.Duration),
+		RetentionMaxAge:    durationOrEmpty(c.RetentionMaxAge),
+		RetentionInterval:  durationOrEmpty(c.RetentionInterval),
+		RetentionBatchSize: c.RetentionBatchSize,
+		Storage:            storageOrEmpty(c.Storage),
+		Processes:          c.Processes,
+		ReclaimGrace:       durationOrEmpty(c.ReclaimGrace),
+		SweepInterval:      durationOrEmpty(c.SweepInterval),
+		CheckInterval:      durationOrEmpty(c.CheckInterval),
+		FaultEvery:         durationOrEmpty(c.FaultEvery),
+		FaultKinds:         c.FaultKinds,
+		FailoverCmd:        redactCommand(c.FailoverCmd, c.DSN),
+		FailoverAt:         c.FailoverAt,
+		RecoverTimeout:     durationOrEmpty(c.RecoverTimeout),
 	}
+}
+
+// durationOrEmpty renders a duration for the wire, or "" for zero so an
+// omit-empty field stays absent.
+func durationOrEmpty(d time.Duration) string {
+	if d == 0 {
+		return ""
+	}
+	return d.String()
+}
+
+// storageOrEmpty renders a storage condition, dropping the default so a report
+// from before the field existed reads back the same.
+func storageOrEmpty(s StorageCondition) string {
+	if s == StorageDefault {
+		return ""
+	}
+	return string(s)
 }
 
 // gatedName renders a limiter kind for the wire, dropping the "none" default to
@@ -619,6 +682,21 @@ func configFromJSON(c configJSON) Config {
 		MaxAttempts:     c.MaxAttempts,
 		Parents:         c.Parents,
 		Fairness:        FairnessStrategy(c.Fairness),
+
+		Duration:           mustParseDuration(c.Duration),
+		RetentionMaxAge:    mustParseDuration(c.RetentionMaxAge),
+		RetentionInterval:  mustParseDuration(c.RetentionInterval),
+		RetentionBatchSize: c.RetentionBatchSize,
+		Storage:            StorageCondition(c.Storage),
+		Processes:          c.Processes,
+		ReclaimGrace:       mustParseDuration(c.ReclaimGrace),
+		SweepInterval:      mustParseDuration(c.SweepInterval),
+		CheckInterval:      mustParseDuration(c.CheckInterval),
+		FaultEvery:         mustParseDuration(c.FaultEvery),
+		FaultKinds:         c.FaultKinds,
+		FailoverCmd:        c.FailoverCmd,
+		FailoverAt:         c.FailoverAt,
+		RecoverTimeout:     mustParseDuration(c.RecoverTimeout),
 	}
 }
 

@@ -37,6 +37,12 @@ var (
 	// budget allowed. It is a distinct sentinel because it is the replay guarantee
 	// stated as a number, the counterpart to ErrExactlyOnceViolated.
 	ErrReplayReconvergence = errors.New("replay re-convergence violated")
+	// ErrSoakUnsupported reports a soak started on a system without unix process
+	// groups and signals, which is how the soak kills its worker processes.
+	ErrSoakUnsupported = errors.New("soak mode needs a unix system")
+	// ErrSoakFailed reports a soak whose report carries a failed check. The report
+	// is still returned and still written: it is the evidence of what failed.
+	ErrSoakFailed = errors.New("soak check failed")
 )
 
 // maxDistinctErrors bounds how many distinct error messages an errset retains.
