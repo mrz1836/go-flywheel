@@ -67,21 +67,60 @@ func openCrashDB(dsn string) (*gorm.DB, error) {
 
 // newCrashNode builds a one-runner node over db whose workers are registered by reg.
 func newCrashNode(db *gorm.DB, reg *flywheel.Registry) (*flywheel.Node, error) {
+	return newCrashNodeLeased(db, reg, crashLease, 0)
+}
+
+// newCrashNodeLeased is newCrashNode with the lease and the heartbeat interval
+// given; a zero heartbeat takes the runner's default of a third of the lease.
+func newCrashNodeLeased(db *gorm.DB, reg *flywheel.Registry, lease, heartbeat time.Duration) (*flywheel.Node, error) {
+	return newCrashNodeLeasedConcurrent(db, reg, lease, heartbeat, 1)
+}
+
+// newCrashNodeLeasedConcurrent is newCrashNodeLeased with the runner's concurrency
+// given, for a child that holds several jobs at once. SQLite allows one.
+func newCrashNodeLeasedConcurrent(
+	db *gorm.DB, reg *flywheel.Registry, lease, heartbeat time.Duration, concurrency int,
+) (*flywheel.Node, error) {
 	driver := flywheel.NewSQLiteDriver(db)
 	if db.Name() == "postgres" {
 		driver = flywheel.NewPostgresDriver(db)
 	}
 	return flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
-			DB:            db,
-			Driver:        driver,
-			Registry:      reg,
-			Queues:        []string{"default"},
-			ClaimAnyClass: true,
-			PollInterval:  20 * time.Millisecond,
-			LeaseDuration: crashLease,
+			DB:                db,
+			Driver:            driver,
+			Registry:          reg,
+			Queues:            []string{"default"},
+			ClaimAnyClass:     true,
+			Concurrency:       concurrency,
+			PollInterval:      20 * time.Millisecond,
+			LeaseDuration:     lease,
+			HeartbeatInterval: heartbeat,
 		}},
 	})
+}
+
+// newCrashScheduler builds a scheduler over db whose sweep reclaims a lease the
+// moment it expires, so a test that kills a runner waits for the lease alone. The
+// grace is exercised by the outage and grace tests.
+func newCrashScheduler(db *gorm.DB, client *flywheel.Client) (*flywheel.Scheduler, error) {
+	return newCrashSchedulerGrace(db, client, -1)
+}
+
+// newCrashSchedulerGrace is newCrashScheduler with the sweep's reclaim grace
+// given: zero selects the default and a negative value disables it.
+func newCrashSchedulerGrace(db *gorm.DB, client *flywheel.Client, grace time.Duration) (*flywheel.Scheduler, error) {
+	opts := flywheel.DriverOpts{ReclaimGrace: grace}
+	var driver flywheel.Driver
+	if db.Name() == "postgres" {
+		driver = flywheel.NewPostgresDriverWithOptions(db, opts)
+	} else {
+		var err error
+		if driver, err = flywheel.NewSQLiteDriverWithOptions(db, flywheel.SQLiteOpts{DriverOpts: opts, SkipPragmaCheck: true}); err != nil {
+			return nil, err
+		}
+	}
+	return flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{DB: db, Client: client, Driver: driver})
 }
 
 // TestCrashChild is the entry point a child process runs; see crashtest.
@@ -116,6 +155,7 @@ func TestCrashChild(t *testing.T) {
 		return nil
 	})
 	registerChargeScenario()
+	registerOutageScenario()
 	crashtest.RunChild(t)
 }
 
@@ -163,7 +203,7 @@ func killARunnerMidAttempt(t *testing.T, db *gorm.DB, dsn string) {
 
 	// Nothing renews the lease now, so the sweep reclaims the job as soon as it
 	// has expired. Poll the sweep rather than sleeping out the lease.
-	sched, err := flywheel.NewScheduler(db, flywheel.NewClient(db))
+	sched, err := newCrashScheduler(db, flywheel.NewClient(db))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		n, sweepErr := sched.Sweep(ctx)

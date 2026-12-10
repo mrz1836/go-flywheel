@@ -684,6 +684,9 @@ func (h *Harness) startRunners(ctx context.Context) error {
 
 	inner := flywheel.NewPostgresDriverWithOptions(h.sched, flywheel.DriverOpts{
 		SweepBatchSize: h.cfg.SweepBatchSize,
+		// The chaos scenarios kill runners and expect the next sweep to reclaim
+		// their jobs as soon as the lease runs out, so the grace is off here.
+		ReclaimGrace: -1,
 	})
 	sweeper := newTimingDriver(inner, h.timings, h.cfg.Runners).
 		countingReclaims(&h.prog.reclaimed)

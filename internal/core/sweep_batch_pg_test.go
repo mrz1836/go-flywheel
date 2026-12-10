@@ -36,7 +36,7 @@ func TestSweepReclaimsADeepBacklogInBoundedBatchesPostgres(t *testing.T) {
 	const backlog = 200_000
 	seedExpiredLeasesBulkPG(t, db, backlog, now)
 
-	d := NewPostgresDriverWithOptions(db, DriverOpts{SweepBatchSize: 1000})
+	d := NewPostgresDriverWithOptions(db, DriverOpts{SweepBatchSize: 1000, ReclaimGrace: -1})
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err, "a backlog past the 65,535-parameter limit must still sweep")
 	assert.Equal(t, backlog, reclaimed)
@@ -67,8 +67,8 @@ func TestSweepSkipsRowsLockedByAConcurrentSweepPostgres(t *testing.T) {
 	const backlog = 20_000
 	seedExpiredLeasesBulkPG(t, db, backlog, now)
 
-	a := NewPostgresDriverWithOptions(db, DriverOpts{SweepBatchSize: 500})
-	b := NewPostgresDriverWithOptions(db, DriverOpts{SweepBatchSize: 500})
+	a := NewPostgresDriverWithOptions(db, DriverOpts{SweepBatchSize: 500, ReclaimGrace: -1})
+	b := NewPostgresDriverWithOptions(db, DriverOpts{SweepBatchSize: 500, ReclaimGrace: -1})
 
 	var wg sync.WaitGroup
 	counts := make([]int, 2)
@@ -118,7 +118,7 @@ func TestSweepSkipsRowsLockedByAConcurrentSweepPostgres(t *testing.T) {
 func TestFenceSweepClearsTheTokenPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	d := NewPostgresDriver(db)
+	d := NewPostgresDriverWithOptions(db, DriverOpts{ReclaimGrace: -1})
 	ctx := context.Background()
 
 	seedClaimable(t, db, 1)
@@ -153,7 +153,7 @@ func TestSweepLeavesSoftDeletedJobsAlonePostgres(t *testing.T) {
 	seedExpiredLeasesBulkPG(t, db, 3, now)
 	require.NoError(t, db.Where("id = ?", "bulk-expired-0").Delete(&jobRow{}).Error)
 
-	d := NewPostgresDriver(db)
+	d := NewPostgresDriverWithOptions(db, DriverOpts{ReclaimGrace: -1})
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err)
 	assert.Equal(t, 2, reclaimed, "a soft-deleted running job is not reclaimed")

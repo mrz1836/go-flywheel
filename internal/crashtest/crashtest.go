@@ -427,6 +427,28 @@ func RestartPostgres(t testing.TB, db *sql.DB) {
 	awaitQuery(t, db)
 }
 
+// StopPostgres stops the PostgreSQL container (docker stop) for d, then starts it
+// again. While it is stopped every connection is refused, which is the shape of a
+// failover that takes the old primary away for a while. It returns once db
+// answers a query again, and starts the container even when the test fails. It
+// skips like [RestartPostgres].
+func StopPostgres(t testing.TB, db *sql.DB, d time.Duration) {
+	t.Helper()
+	name := container(t)
+	docker(t, "stop", name)
+	stopped := true
+	start := func() {
+		if stopped {
+			stopped = false
+			_ = exec.Command("docker", "start", name).Run() //nolint:gosec // see docker
+		}
+	}
+	t.Cleanup(start)
+	time.Sleep(d)
+	start()
+	awaitQuery(t, db)
+}
+
 // PausePostgres freezes the PostgreSQL container (docker pause) for d, then
 // unpauses it. While it is paused, connections hang instead of failing, which is
 // the shape of a managed failover's black hole. It returns once db answers a

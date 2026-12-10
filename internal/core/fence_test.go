@@ -48,7 +48,7 @@ func leaseToken(t testing.TB, db *gorm.DB, jobID string) *string {
 func TestFenceClaimStampsATokenOnEveryRow(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := noGraceSQLiteDriver(db)
 	ctx := context.Background()
 
 	seedClaimable(t, db, 3)
@@ -74,7 +74,7 @@ func TestFenceClaimStampsATokenOnEveryRow(t *testing.T) {
 func TestFenceEachClaimMintsAFreshToken(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := noGraceSQLiteDriver(db)
 	ctx := context.Background()
 
 	id := seedClaimable(t, db, 1)[0]
@@ -104,7 +104,7 @@ func TestFenceEachClaimMintsAFreshToken(t *testing.T) {
 func TestFenceUnclaimedRowHasNoToken(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := noGraceSQLiteDriver(db)
 	ctx := context.Background()
 
 	ids := seedClaimable(t, db, 2)
@@ -134,7 +134,7 @@ func TestFenceUnclaimedRowHasNoToken(t *testing.T) {
 func TestFenceSupersededFinalizeAdvancesNothing(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := noGraceSQLiteDriver(db)
 	ctx := context.Background()
 
 	seedClaimable(t, db, 1)
@@ -194,7 +194,7 @@ func TestFenceSupersededFinalizeAdvancesNothing(t *testing.T) {
 func TestFenceSweepClearsTheToken(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := noGraceSQLiteDriver(db)
 	ctx := context.Background()
 
 	seedClaimable(t, db, 1)
@@ -229,7 +229,7 @@ func TestFenceOperatorActionsClearTheToken(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
-			d := NewSQLiteDriver(db)
+			d := noGraceSQLiteDriver(db)
 			ctx := context.Background()
 
 			seedClaimable(t, db, 1)

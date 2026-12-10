@@ -118,11 +118,87 @@ never reclaimed. If a job *is* being reclaimed while its worker is still running
   interval is not holding it. Lengthen `LeaseDuration` to comfortably exceed the p99 worker duration, or
   confirm the heartbeat is enabled. See the lease/heartbeat sizing section of [`TUNING.md`](TUNING.md).
 - **The heartbeat is failing.** The renewal is a database write; if the database is unavailable the
-  renewal fails silently and the lease lapses.
+  renewal fails and the lease lapses. The runner logs each failure as `jobs: lease renewal failed` and
+  retries within seconds, but nothing else acts on it. The sweep's reclaim grace (next section) is what
+  keeps a short outage from reclaiming the job.
 
 A nonzero `flywheel_jobs_superseded_total` is the same failure seen from the other side: a reclaimed job
 is re-dispatched, both attempts run, and the original attempt's finalize is fenced out (its outcome
 discarded) when it finally returns. Every increment is work that ran twice. Alert on it.
+
+<br>
+
+## The database is down or failing over
+
+A database outage cuts every runner off from its leases at once. No renewal can land, so every lease in
+flight lapses even though every worker is healthy and still running. What happens next depends on how
+long the outage lasts, compared with the lease (`RunnerConfig.LeaseDuration`, 30 seconds by default) and
+the reclaim grace (`DriverOpts.ReclaimGrace`, 60 seconds by default).
+
+**What each part does while the database is away.**
+
+- **Runners keep the work they have.** Each attempt's heartbeat logs `jobs: lease renewal failed` (warn,
+  with `job_id`, `run_id` and the error) and tries again every quarter of the heartbeat interval, at least
+  once a second, with each try cut off before the next is due. A paused or black-holed database
+  therefore fails the renewals quickly instead of hanging them. Workers are not interrupted.
+- **Runners stop claiming.** Polls fail and back off (`RunnerConfig.MaxPollBackoff`, 30 seconds by
+  default), so a recovering database is not hit ten times a second by every runner.
+- **The scheduler's sweep, ticks and maintenance fail** and log. They resume on the next tick.
+- **A finalize that cannot be written** returns an error, and the attempt's outcome is not recorded. The job
+  stays `running` until its lease is reclaimed, and then runs again. Key a worker's side effects with
+  `Job.EffectKey` so that second run repeats none of them (see [`CONTRACT.md`](CONTRACT.md)).
+
+**What happens when it comes back.**
+
+1. Within a retry interval, each runner's next renewal reaches the database. Renewal is fenced on the
+   lease token, not on the expiry, so a job that has not been reclaimed yet **holds its claim** and its
+   lease is extended again.
+2. The sweep reclaims a job only once its lease has been expired for longer than the grace. A job the
+   outage left lapsed for less than that is renewed first and never reclaimed.
+3. A job whose lease was lapsed longer than the grace by the time a sweep ran is reclaimed as a crash:
+   its attempt is recorded `crashed`, it counts toward `DriverOpts.MaxCrashes`, and a runner claims it
+   again while the original worker may still be running. Its original result is discarded as superseded.
+
+So an outage is ridden out when `outage - lease < grace`, where `outage - lease` is how long the leases
+had lapsed when the database returned. **Size `ReclaimGrace` to the longest failover you expect**, and
+remember what it costs: recovery from a *real* crash takes about the lease plus the grace plus the sweep
+interval (30 seconds by default), roughly two minutes with the defaults, where it used to take one. A
+negative `ReclaimGrace` turns the grace off and restores the old behavior, a reclaim as soon as a lease
+expires.
+
+**What to look for in the logs.**
+
+| Log line | Meaning |
+|---|---|
+| `jobs: lease renewal failed` | One renewal could not reach the database. It is retried within seconds. |
+| `jobs: lease claim lost; this attempt's result will be discarded` | A renewal reached the database and the job had already been reclaimed or claimed elsewhere. The worker runs on unless `RunnerConfig.CancelOnLostClaim` is set. |
+| `jobs: lease sweep failed`, `jobs: poll failed` | The scheduler or a runner could not reach the database. Both retry on their own. |
+
+**What to check after recovery.**
+
+- `flywheel_jobs_superseded_total` should not have moved. A rise means the outage outlasted lease plus
+  grace, and each job it counts ran twice at once.
+- Crashed runs from the outage window:
+
+  ```sql
+  SELECT job_id, attempt, started_at FROM job_runs
+  WHERE outcome = 'crashed' AND started_at > now() - interval '1 hour'
+  ORDER BY started_at;
+  ```
+
+  A job with a crashed run in the window was reclaimed. With `MaxCrashes` set, check that none of them
+  was discarded for it (`flywheel status` and `flywheel.RecentFailures` list what was discarded and why),
+  and replay any that were.
+
+**When to pause queues instead.** If a failover is planned and will outlast lease plus grace, pause the
+queues that call external systems first (see [Pausing a queue](#pausing-a-queue)). Running attempts finish,
+nothing new is claimed, and nothing is reclaimed while the work is paused. Resume once the database is
+back and stable. For an unplanned outage you cannot pause anything: the grace is what you have.
+
+**Workers that must stop when their claim is gone.** `RunnerConfig.CancelOnLostClaim` cancels a worker's
+context with the cause `flywheel.ErrClaimLost` as soon as its renewal finds the claim reclaimed. It is off
+by default, because a worker interrupted between two side effects is a failure of its own. Turn it on only
+for workers written to stop safely, and see [`CONTRACT.md`](CONTRACT.md).
 
 <br>
 

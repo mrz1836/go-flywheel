@@ -24,7 +24,7 @@ func leasedUntil(t testing.TB, db *gorm.DB, jobID string) *time.Time {
 func TestRenewLeaseExtendsAHeldClaim(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := noGraceSQLiteDriver(db)
 	ctx := context.Background()
 
 	seedClaimable(t, db, 1)
@@ -56,7 +56,7 @@ func TestRenewLeaseExtendsAHeldClaim(t *testing.T) {
 func TestRenewLeaseReportsALostClaim(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := noGraceSQLiteDriver(db)
 	ctx := context.Background()
 
 	seedClaimable(t, db, 1)
@@ -90,7 +90,7 @@ func TestRenewLeaseReportsALostClaim(t *testing.T) {
 func TestRenewLeaseRejectsANonRunningJob(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := noGraceSQLiteDriver(db)
 	ctx := context.Background()
 	now := time.Now()
 
@@ -112,7 +112,7 @@ func TestRenewLeaseRejectsANonRunningJob(t *testing.T) {
 func TestRenewLeaseUnknownJobIsNotAnError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := noGraceSQLiteDriver(db)
 
 	held, err := d.RenewLease(context.Background(), "no-such-job", "no-such-token", time.Now().Add(time.Hour))
 	require.NoError(t, err)
@@ -125,7 +125,7 @@ func TestRenewLeaseUnknownJobIsNotAnError(t *testing.T) {
 func TestRenewLeaseSurfacesDBError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := noGraceSQLiteDriver(db)
 	closeDB(t, db)
 
 	_, err := d.RenewLease(context.Background(), "j", "tok", time.Now().Add(time.Hour))

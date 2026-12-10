@@ -138,6 +138,13 @@ var ErrDecodeArgs = errors.New("jobs: decode args")
 // result is not applied to the job.
 var ErrJobCancelled = errors.New("jobs: job cancelled while running")
 
+// ErrClaimLost is the cause a Runner with RunnerConfig.CancelOnLostClaim gives a
+// running attempt's context when the runner finds its claim gone, because the
+// lease sweep reclaimed the job or another runner holds it now: read it with
+// context.Cause(ctx). A worker that sees it should stop, because a second attempt
+// may be running the same job and this attempt's result will be discarded.
+var ErrClaimLost = errors.New("jobs: claim lost while running")
+
 // decodeArgsError is the error a registered worker's dispatch returns when the
 // job's args do not decode. Its text is the one the runtime has always written to
 // the run row, and it is a type rather than a chain of %w because fmt.Errorf
@@ -311,6 +318,12 @@ var (
 	// silently do nothing.
 	errRunnerCooperativeCancelNeedsHeartbeat = errors.New(
 		"jobs: runner config: CooperativeCancel needs the lease heartbeat, and HeartbeatInterval is negative",
+	)
+	// errRunnerCancelOnLostClaimNeedsHeartbeat is returned when CancelOnLostClaim
+	// is set with renewal disabled: a lost claim is found by a renewal, so with
+	// none the setting would silently do nothing.
+	errRunnerCancelOnLostClaimNeedsHeartbeat = errors.New(
+		"jobs: runner config: CancelOnLostClaim needs the lease heartbeat, and HeartbeatInterval is negative",
 	)
 )
 

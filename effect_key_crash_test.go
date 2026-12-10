@@ -126,7 +126,7 @@ func killAfterTheEffect(t *testing.T, db *gorm.DB, dsn, keyMode string) (request
 	child.WaitFor(t, "called", crashStartTimeout)
 	child.Kill(t)
 
-	sched, err := flywheel.NewScheduler(db, flywheel.NewClient(db))
+	sched, err := newCrashScheduler(db, flywheel.NewClient(db))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		n, sweepErr := sched.Sweep(ctx)

@@ -204,6 +204,24 @@ type RunnerConfig struct {
 	// attempt's result and leaves its worker running until it returns, which suits
 	// a worker that cannot stop safely mid-step.
 	CooperativeCancel bool
+	// CancelOnLostClaim, when set, cancels an attempt's context with cause
+	// ErrClaimLost when the heartbeat finds the attempt's claim gone: the lease
+	// sweep reclaimed the job, or another runner claimed it. The renewal that finds
+	// the claim gone fires it, so a worker hears within one heartbeat.
+	//
+	// It shortens the time two attempts of one job overlap, which the default
+	// cannot: by default a lost claim stops renewal and logs, and the worker runs
+	// to the end with its result discarded. Set it only for workers written to
+	// stop safely mid-step; a worker interrupted between two side effects is a
+	// failure mode of its own. A worker that reads context.Cause(ctx) and sees
+	// ErrClaimLost should stop and return. The attempt's result is discarded
+	// either way.
+	//
+	// With CooperativeCancel also set, a job found cancelled is cancelled with
+	// ErrJobCancelled, as it is without this setting, and any other lost claim
+	// with ErrClaimLost. It needs the heartbeat: NewRunner refuses it with a
+	// negative HeartbeatInterval.
+	CancelOnLostClaim bool
 	// PollInterval is the pause between empty polls.
 	PollInterval time.Duration
 	// MaxPollBackoff caps the delay between polls after consecutive failures.
@@ -383,6 +401,9 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	}
 	if cfg.CooperativeCancel && cfg.HeartbeatInterval < 0 {
 		return nil, errRunnerCooperativeCancelNeedsHeartbeat
+	}
+	if cfg.CancelOnLostClaim && cfg.HeartbeatInterval < 0 {
+		return nil, errRunnerCancelOnLostClaimNeedsHeartbeat
 	}
 	if _, isSQLite := cfg.Driver.(*sqliteDriver); isSQLite && cfg.Concurrency > 1 {
 		return nil, ErrSQLiteConcurrency
@@ -1520,12 +1541,13 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 
 	r.cfg.Observer.OnStart(ctx, jobEv)
 
-	// With CooperativeCancel the attempt's context carries a cancel of its own,
-	// which the heartbeat fires with the cause ErrJobCancelled when it finds the
-	// job cancelled. The execution timeout derives from it, so context.Cause
-	// reports the cancel through both.
+	// With CooperativeCancel or CancelOnLostClaim the attempt's context carries a
+	// cancel of its own, which the heartbeat fires with the cause ErrJobCancelled
+	// when it finds the job cancelled, or ErrClaimLost when it finds the claim
+	// gone. The execution timeout derives from it, so context.Cause reports the
+	// cancel through both.
 	workCtx := ctx
-	if r.cfg.CooperativeCancel {
+	if r.cfg.CooperativeCancel || r.cfg.CancelOnLostClaim {
 		var cancelWork context.CancelCauseFunc
 		workCtx, cancelWork = context.WithCancelCause(ctx)
 		defer cancelWork(nil)

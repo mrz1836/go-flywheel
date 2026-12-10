@@ -191,6 +191,7 @@ jobs:
           TestRunnerPGLeaseExpiryReclaimsJob
           TestRunnerPGFanOutAtomicityNoDoubleDispatch
           TestSIGKILLLeavesTheClaimAndTheSweepRecoversItPostgres
+          TestRealCrashIsStillRecoveredAfterTheGracePostgres
           TestDropConnectionsCutsOnlyTheTaggedProcess"
 
           missing=0
@@ -214,20 +215,20 @@ jobs:
       # --------------------------------------------------------------------
       # Crash and outage tests that act on the server itself.
       #
-      # These restart and pause the PostgreSQL container, which cuts every connection
+      # These restart, stop and pause the PostgreSQL container, which cuts every connection
       # to it. They run alone, after the suite, because the suite's packages run in
       # parallel against the same server and a restart would fail them at random.
       # FLYWHEEL_TEST_PG_CONTAINER is set only here, so the suite step skips them.
       # --------------------------------------------------------------------
-      - name: 🔌 Run the server restart and pause tests
+      - name: 🔌 Run the server restart, stop and pause tests
         env:
           FLYWHEEL_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
         run: |
           set -euo pipefail
-          go test -tags=integration -race -count=1 -timeout=10m -v \
-            -run 'TestRestartPostgresComesBack|TestPausePostgresComesBack' \
+          go test -tags=integration -race -count=1 -timeout=15m -v \
+            -run 'TestRestartPostgresComesBack|TestPausePostgresComesBack|TestOutageLongerThanLeaseDoesNotRunJobsTwicePostgres' \
             . 2>&1 | tee /tmp/crash-outage.log
-          for name in TestRestartPostgresComesBack TestPausePostgresComesBack; do
+          for name in TestRestartPostgresComesBack TestPausePostgresComesBack TestOutageLongerThanLeaseDoesNotRunJobsTwicePostgres; do
             if grep -qE "^--- PASS: ${name}\b" /tmp/crash-outage.log; then
               echo "  ✅ ${name}"
             else

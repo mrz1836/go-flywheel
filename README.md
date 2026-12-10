@@ -819,9 +819,11 @@ func (w ExportWorker) Work(ctx context.Context, job *flywheel.Job[ExportArgs]) (
 
 Only a cancel stops a worker. A claim lost any other way (the lease sweep's reclaim or crash discard, a claim
 under another token, a retry with `RetryOpts.AllowRunning`) leaves it running, as it does without the
-setting. A state read that fails is retried at the next heartbeat; renewal never resumes. The read goes
-through `RunnerConfig.DB`, so point that at the primary: a lagging replica can read the job as still running
-and miss the cancel.
+setting, unless `RunnerConfig.CancelOnLostClaim` is also set: then a claim lost any other way cancels the
+worker's context with the cause `flywheel.ErrClaimLost`, for workers written to stop safely mid-step. A state
+read that fails is retried at the next heartbeat; renewal never resumes. The read goes through
+`RunnerConfig.DB`, so point that at the primary: a lagging replica can read the job as still running and
+miss the cancel.
 
 **What the attempt records.** A worker that returns an error after the cancel, `ctx.Err()` or any other, is
 recorded as the cancel it was: outcome `cancelled`, `superseded`, its error wrapped in `ErrJobCancelled`
