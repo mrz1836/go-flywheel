@@ -99,6 +99,26 @@ keeps this honest, so nothing dead survives a green lint.
 
 <br>
 
+## Changing the public API
+
+[`COMPATIBILITY.md`](COMPATIBILITY.md) is the policy; these are the patterns it leans on in the code.
+
+- **A deprecation is a pair.** The core symbol and its root forwarder each carry a `// Deprecated:`
+  paragraph naming the replacement, since godoc shows only the forwarder's. The forwarder's call is itself
+  a use of a deprecated symbol, so it carries
+  `//nolint:staticcheck // forwards a deprecated function under its own deprecation`, as
+  `ListActiveByKind`'s does. The forwarder stays until the removal, which deletes both.
+- **An interface never gains a method.** Every exported interface is one a host implements or satisfies,
+  so a new method breaks it. Add an optional interface and detect it with a type assertion, as
+  `DialectProvider` extends `Executor`.
+- **A changed default, a deprecation, or a removal drafts its release-note line** in the pull request's
+  description, under Impact / Risk, including how to keep the old behavior.
+
+The [API report](COMPATIBILITY.md#the-api-report-on-every-pull-request) lists what a branch changes in
+the exported API; run it before opening the pull request (see [Verifying cohesion](#verifying-cohesion)).
+
+<br>
+
 ## Crash and outage tests: kill a real process, not a context
 
 Two tools prove crash behavior, and each has its job.
@@ -205,6 +225,8 @@ go test -tags=integration -race -count=1 ./...
 # The secret scan CI runs — gitleaks specifically, not the full `go-pre-commit run lint`,
 # which fails on this repo by a known pre-existing rss_*.go GOOS collision, unrelated to any change:
 go-pre-commit run gitleaks --all-files
+# The public API report CI posts on every pull request, against the latest release tag:
+./scripts/api-compat.sh "$(git describe --tags --abbrev=0 --match 'v[0-9]*')"
 ```
 
 After `magex format:fix`, check `git status` and revert any reformatted committed JSON or snapshot churn
