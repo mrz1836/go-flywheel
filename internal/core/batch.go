@@ -6,14 +6,14 @@ import (
 	"fmt"
 
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
-// jobRowColumns is the number of columns jobRow binds on an INSERT — the
-// bind-parameter cost of one row, and therefore the divisor that turns a
-// dialect's parameter ceiling into a rows-per-statement ceiling. It is an upper
-// bound (a NULL optional column may not be bound at all), so a chunk sized from
-// it can never exceed the driver's real parameter cap.
+// jobRowColumns is the bind-parameter budget of one row in a bulk insert, and
+// therefore the divisor that turns a dialect's parameter ceiling into a
+// rows-per-statement ceiling. It is an upper bound on what a row binds
+// (insertJobColumnCount), so a chunk sized from it can never exceed the driver's
+// real parameter cap, and a column added to the insert fits without moving the
+// published maxima.
 const jobRowColumns = 24
 
 // Bulk-enqueue chunk sizing. The defaults sit at roughly a third of each
@@ -31,15 +31,17 @@ const (
 
 	// maxPostgresChunk and maxSQLiteChunk are the hard per-statement ceilings a
 	// requested ChunkSize is clamped down to — the bind-parameter limit divided by
-	// jobRow's column count.
+	// jobRowColumns.
 	maxPostgresChunk = 65535 / jobRowColumns
 	maxSQLiteChunk   = 32766 / jobRowColumns
 )
 
 // BatchItem is one job in a bulk enqueue. Kind names the worker; Args is the
 // pre-marshaled payload, as Enqueue takes it; Opts carries this row's per-job
-// options. Opts.Tx is ignored here — the transaction is chosen once for the whole
-// batch by BatchOpts.
+// options. Where the rows are written is chosen once for the whole batch, by
+// BatchOpts.Exec or BatchOpts.Tx: Opts.Tx is ignored here, and an item that sets
+// Opts.Exec is refused with a *ValidationError, so no row can be written outside
+// the transaction the rest of the batch joins.
 type BatchItem struct {
 	Kind string
 	Args []byte
@@ -57,17 +59,37 @@ type BatchOpts struct {
 	// not rejected: the caller asked for throughput, not for a specific statement
 	// shape.
 	ChunkSize int
-	// Tx, when set, writes every chunk on the caller's transaction (outbox). The
-	// batch opens no transaction of its own, so the caller's commit is the only
-	// durability boundary — all rows land, or none do. A collision leaves the
-	// transaction usable at READ COMMITTED, as InsertOpts.Tx describes, including
-	// what REPEATABLE READ and SERIALIZABLE do instead.
+	// Exec, when set, writes every chunk through the caller's executor — a pgx or
+	// database/sql transaction or pool, adapted by pgxexec.Wrap or WrapSQL. Use it
+	// when the caller's data layer is not GORM; a GORM caller sets Tx. Setting
+	// both Exec and Tx is a *ValidationError.
 	//
-	// Roll the transaction back after a failed InsertMany. On PostgreSQL the failed
-	// statement has aborted it already; on SQLite a chunk whose read-back failed
-	// may have left its rows in it, while BatchResult.IDs reports them as not
-	// landed. On PostgreSQL a failed holder read — best effort, so not an error
-	// InsertMany returns — also aborts the transaction, and the commit then fails.
+	// On a transaction (outbox), every chunk runs on it and the batch opens no
+	// transaction of its own, so the caller's commit is the only durability
+	// boundary — all rows land, or none do. A collision leaves the transaction
+	// usable at READ COMMITTED, as InsertOpts.Exec describes, including what
+	// REPEATABLE READ and SERIALIZABLE do instead. On a pool that can begin a
+	// transaction (a Beginner, as WrapSQL over a *sql.DB and pgxexec.Wrap over a
+	// *pgxpool.Pool are), each chunk is written and committed in a transaction of
+	// its own, as the zero value writes them. On any other executor each chunk
+	// runs on it directly, and still lands whole or not at all, because a chunk is
+	// one statement.
+	//
+	// Roll the caller's transaction back after a failed InsertMany. On PostgreSQL
+	// the failed statement has aborted it already; on SQLite a chunk whose
+	// returned ids could not be read may have left its rows in it, while
+	// BatchResult.IDs reports them as not landed. A failed holder read — best
+	// effort, so not an error InsertMany returns — also aborts a PostgreSQL
+	// transaction, and the commit then fails.
+	Exec Executor
+	// Tx, when set, writes every chunk on the caller's GORM transaction (outbox).
+	// It behaves exactly as Exec does on a transaction, through an internal
+	// adapter over the handle's connection pool; use it when the caller's data
+	// layer is GORM. Setting both Tx and Exec is a *ValidationError.
+	//
+	// The batch opens no transaction of its own on Tx, whatever handle it is, and
+	// the atomicity, isolation-level and roll-back rules in Exec's comment apply
+	// unchanged.
 	Tx *gorm.DB
 	// SkipDuplicates, when true, drops rows whose unique key collides with an
 	// existing job without reporting them: BatchResult.Skipped stays zero and
@@ -111,41 +133,49 @@ type BatchResult struct {
 // or metadata are refused fails the whole call, naming the item, and writes no
 // row.
 //
-// A unique-key collision is never fatal. The colliding row is skipped, its entry
-// in IDs is left empty, and the batch continues. With BatchOpts.SkipDuplicates
-// false (the default) the skip is counted in BatchResult.Skipped and the job
-// holding the key is named at the row's ExistingIDs entry — one read per chunk
-// that skipped a row, on the handle the chunk ran on, after the chunk is written.
-// This matches the single-row contract, where a collision is a successful no-op
-// the caller distinguishes by the returned error, which names the holder.
+// Each chunk is one INSERT … ON CONFLICT DO NOTHING RETURNING id: the ids it
+// returns are the rows that landed, so a chunk costs one statement. A unique-key
+// collision is never fatal. The colliding row is skipped, its entry in IDs is
+// left empty, and the batch continues. With BatchOpts.SkipDuplicates false (the
+// default) the skip is counted in BatchResult.Skipped and the job holding the key
+// is named at the row's ExistingIDs entry — one more read per chunk that skipped
+// a row, on the executor the chunk ran on, after the chunk is written. This
+// matches the single-row contract, where a collision is a successful no-op the
+// caller distinguishes by the returned error, which names the holder.
 //
-// When opts.Tx is set every chunk runs on that transaction and the batch opens
-// none of its own, so the caller's commit is the only durability boundary — all
-// rows land or none do, and a rolled-back caller transaction leaves no orphaned
-// job. Without opts.Tx each chunk commits independently, so a mid-batch failure
+// When opts.Exec is a transaction, or opts.Tx is set, every chunk runs on the
+// caller's transaction and the batch opens none of its own, so the caller's
+// commit is the only durability boundary — all rows land or none do, and a
+// rolled-back caller transaction leaves no orphaned job. Otherwise each chunk
+// commits independently — in a transaction of its own on the client's
+// connection, or on a pool opts.Exec can begin one on — so a mid-batch failure
 // leaves the chunks before it committed; the returned BatchResult reports exactly
 // how many rows landed and the error wraps the failing chunk's index. A caller
-// that needs all-or-nothing supplies opts.Tx.
+// that needs all-or-nothing supplies its own transaction.
 func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpts) (BatchResult, error) {
+	if opts.Exec != nil && opts.Tx != nil {
+		return BatchResult{}, fmt.Errorf("jobs: insert many: %w",
+			newValidationError("Exec", "BatchOpts.Exec and BatchOpts.Tx are both set; set only one"))
+	}
 	if len(items) == 0 {
 		return BatchResult{}, nil
 	}
-
-	// The handle picks the dialect and, when opts.Tx is set, the transaction every
-	// chunk runs on. When Tx is set the batch opens NO transaction of its own:
-	// committing a chunk on c.writeDB while the caller's domain transaction is
-	// still open would orphan a job row after the caller rolls back.
 	for i := range items {
 		if items[i].Opts.Exec != nil {
 			return BatchResult{}, fmt.Errorf("jobs: insert many: item %d: %w", i,
-				newValidationError("Exec", "InsertOpts.Exec on a batch item is not supported; set BatchOpts.Tx"))
+				newValidationError("Exec", "InsertOpts.Exec on a batch item is not supported; set BatchOpts.Exec"))
 		}
 	}
-	handle := c.writeDB
-	if opts.Tx != nil {
-		handle = opts.Tx
+
+	// The target picks the dialect and where every chunk runs. On a caller's
+	// transaction the batch opens NO transaction of its own: committing a chunk
+	// elsewhere while the caller's transaction is still open would orphan a job
+	// row after the caller rolls back.
+	target, err := writeTargetFor(opts.Exec, opts.Tx, c.writeDB)
+	if err != nil {
+		return BatchResult{}, fmt.Errorf("jobs: insert many: %w", err)
 	}
-	chunkSize := chunkSizeFor(handle.Name(), opts.ChunkSize)
+	chunkSize := chunkSizeFor(dialectOf(target.ex), opts.ChunkSize)
 
 	rows := make([]jobRow, len(items))
 	ids := make([]string, len(items))
@@ -164,12 +194,17 @@ func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpt
 	chunkIdx := 0
 	for start := 0; start < len(rows); start += chunkSize {
 		end := min(start+chunkSize, len(rows))
-		landed, err := c.insertChunk(ctx, handle, opts.Tx != nil, rows[start:end])
+		var landed map[string]struct{}
+		err := target.run(ctx, func(ex Executor) error {
+			var chunkErr error
+			landed, chunkErr = conflictInsertChunk(ctx, ex, rows[start:end])
+			return chunkErr
+		})
 		if err != nil {
-			// Partial progress: chunks before this one are committed (or, under
-			// opts.Tx, stand or fall with the caller's commit). Report what landed
-			// and name the failing chunk. The ids minted for this chunk and every
-			// later one name no job, so they are cleared.
+			// Partial progress: chunks before this one are committed (or, on the
+			// caller's transaction, stand or fall with its commit). Report what
+			// landed and name the failing chunk. The ids minted for this chunk and
+			// every later one name no job, so they are cleared.
 			clear(ids[start:])
 			return res, fmt.Errorf("jobs: insert many: chunk %d: %w", chunkIdx, err)
 		}
@@ -189,24 +224,107 @@ func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpt
 			}
 		}
 		if len(skipped) > 0 {
-			nameHolders(ctx, handle, rows, skipped, res.ExistingIDs)
+			nameHolders(ctx, target.ex, rows, skipped, res.ExistingIDs)
 		}
 		chunkIdx++
 	}
 	return res, nil
 }
 
+// writeTarget is where a batch's chunks, or a seeded run, are written: on ex
+// directly, or, when inTx is set, in a transaction of their own that inTx opens
+// on ex's connection for each call to run. Reads after a write — a batch's holder
+// lookup — go to ex.
+type writeTarget struct {
+	ex   Executor
+	inTx func(ctx context.Context, fn func(Executor) error) error
+}
+
+// run runs fn on the target: in a transaction of its own when the target opens
+// one, which commits when fn succeeds and rolls back when it fails.
+func (w writeTarget) run(ctx context.Context, fn func(Executor) error) error {
+	if w.inTx == nil {
+		return fn(w.ex)
+	}
+	return w.inTx(ctx, fn)
+}
+
+// writeTargetFor resolves where a batch or a seed writes. exec wins: a Beginner
+// gets a transaction per call, and any other executor — the caller's
+// transaction — is written on directly. Else tx, the caller's GORM handle, is
+// written on directly through the bridge. Else db, the client's connection, gets
+// a GORM transaction per call. Refusing both exec and tx is the caller's job.
+func writeTargetFor(exec Executor, tx, db *gorm.DB) (writeTarget, error) {
+	if exec != nil {
+		if b, ok := exec.(Beginner); ok {
+			return writeTarget{ex: exec, inTx: beginEach(b)}, nil
+		}
+		return writeTarget{ex: exec}, nil
+	}
+	if tx != nil {
+		ex, err := bridgeGORM(tx)
+		if err != nil {
+			return writeTarget{}, err
+		}
+		return writeTarget{ex: ex}, nil
+	}
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return writeTarget{}, err
+	}
+	return writeTarget{ex: ex, inTx: gormEach(db)}, nil
+}
+
+// beginEach runs each call in a transaction b begins. A failed call is rolled
+// back under a context that cannot be cancelled, so a cancelled ctx — often the
+// reason the call failed — still releases the transaction.
+func beginEach(b Beginner) func(ctx context.Context, fn func(Executor) error) error {
+	return func(ctx context.Context, fn func(Executor) error) error {
+		tx, err := b.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback(context.WithoutCancel(ctx))
+			}
+		}()
+		if err := fn(tx); err != nil {
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
+}
+
+// gormEach runs each call in a GORM transaction on db, bridged to an Executor.
+func gormEach(db *gorm.DB) func(ctx context.Context, fn func(Executor) error) error {
+	return func(ctx context.Context, fn func(Executor) error) error {
+		return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			ex, err := bridgeGORM(tx)
+			if err != nil {
+				return err
+			}
+			return fn(ex)
+		})
+	}
+}
+
 // nameHolders fills existing[i], for each skipped row i, with the id of the job
-// holding that row's key, in one read on handle.
+// holding that row's key, in one read on ex.
 //
 // It runs after the chunk is written — after the chunk's own transaction commits
 // when the batch has no caller transaction — so a failed read, which on
 // PostgreSQL aborts the transaction it runs in, can never roll back rows the
 // chunk landed. A failed read leaves those entries empty: the rows were skipped
 // either way, and naming their holders is best effort. On a caller's transaction
-// there is no other handle to read on: a holder written earlier in it is visible
-// only there.
-func nameHolders(ctx context.Context, handle *gorm.DB, rows []jobRow, skipped []int, existing []string) {
+// there is no other connection to read on: a holder written earlier in it is
+// visible only there.
+func nameHolders(ctx context.Context, ex Executor, rows []jobRow, skipped []int, existing []string) {
 	keys := make([]string, 0, len(skipped))
 	activeKeys := make([]string, 0, len(skipped))
 	for _, i := range skipped {
@@ -217,7 +335,7 @@ func nameHolders(ctx context.Context, handle *gorm.DB, rows []jobRow, skipped []
 			activeKeys = append(activeKeys, *rows[i].UniqueActiveKey)
 		}
 	}
-	holders, err := readKeyHolders(ctx, handle, keys, activeKeys)
+	holders, err := readKeyHoldersOn(ctx, ex, keys, activeKeys)
 	if err != nil {
 		return
 	}
@@ -255,121 +373,55 @@ func InsertManyTyped[A Args](
 	return InsertMany(ctx, c, items, batch)
 }
 
-// insertChunk runs one chunk through the shared conflict-insert atom under the
-// batch's transaction policy.
+// conflictInsertChunk inserts one chunk of pre-built job rows on ex and reports
+// which landed. It is the one conflict-insert primitive InsertMany and the
+// finalize's follow-up fan-out and barrier continuation share; the chunk
+// iteration and the transaction policy wrap it per caller.
 //
-// When onTx is true the chunk runs directly on the caller's handle and opens NO
-// transaction of its own — the structural guarantee that a batch sharing a
-// caller's transaction can never commit a row on a separate connection and orphan
-// it. When onTx is false each chunk is wrapped in its own transaction on the
-// write handle, so a mid-batch failure leaves prior chunks committed.
-func (c *Client) insertChunk(
-	ctx context.Context, handle *gorm.DB, onTx bool, chunk []jobRow,
-) (map[string]struct{}, error) {
-	if onTx {
-		return conflictInsertChunk(ctx, handle, chunk)
-	}
-	var landed map[string]struct{}
-	err := handle.Transaction(func(tx *gorm.DB) error {
-		var chunkErr error
-		landed, chunkErr = conflictInsertChunk(ctx, tx, chunk)
-		return chunkErr
-	})
-	if err != nil {
-		return nil, err
-	}
-	return landed, nil
-}
-
-// conflictInsertChunk inserts one chunk of pre-built job rows on db with
-// ON CONFLICT DO NOTHING, then reports which rows actually landed. It is the one
-// conflict-insert primitive InsertMany and the finalize follow-up fan-out share;
-// the chunk-iteration and transaction policy wrap it per caller. Because a skipped
-// row raises no error, a collision never aborts the transaction the chunk runs
-// in.
+// Every row is completed and checked first (completeRow), so a refused row fails
+// its chunk before any SQL runs. The chunk is then one statement, insertJobsSQL:
+// a targetless ON CONFLICT DO NOTHING skips any row that collides on a unique
+// index — with an existing job, or with a row earlier in the same statement —
+// without raising an error, so a collision never aborts the transaction the chunk
+// runs in, and RETURNING id names exactly the rows that landed. A row is only
+// ever skipped for a unique key: its id is freshly minted, so the primary key
+// never collides.
 //
-// The insert is targetless (clause.OnConflict{DoNothing: true}) because both
-// unique indexes are partial — jobs_unique_key and jobs_unique_active_key each
-// carry a WHERE predicate — and a bare-column conflict target cannot name a
-// partial index's arbiter. A targetless DO NOTHING covers any unique violation on
-// the table, which is exactly the per-row "skip a duplicate" semantics wanted,
-// and it renders on both PostgreSQL and SQLite (≥ 3.35).
-//
-// A row is only ever skipped by the conflict when it carries a unique key: its id
-// is a freshly minted value that cannot pre-exist, so the PK never collides. When
-// no row in the chunk carries a unique_key or unique_active_key, every row landed
-// and the read-back is skipped entirely — which is the whole cost of a bulk
-// enqueue at scale, because the read-back's id-IN over a mid-load table dominates
-// the insert by an order of magnitude while the insert itself is cheap.
-//
-// When the chunk does carry unique keys, landing is read back rather than counted
-// from RowsAffected, which is unusable here: jobRow's metadata and tags are
-// datatypes.JSON columns with a default: tag, so GORM auto-appends
-// RETURNING metadata, tags and scans it back — a path that skips every row whose
-// returning fields are already non-zero, and every row is stamped with its tags.
-// RowsAffected therefore equals len(rows) whether a row conflicted or not. The
-// same-handle read-back sees rows still uncommitted in the caller's transaction,
-// and a skipped row — whose app-minted id was never inserted — is simply absent.
-func conflictInsertChunk(ctx context.Context, db *gorm.DB, rows []jobRow) (map[string]struct{}, error) {
+// The statement succeeds or fails whole. Any error, including one met while
+// reading the returned ids, fails the chunk, and none of its rows is reported as
+// landed. An error the statement raised means none did; one met while reading the
+// ids afterwards — possible on SQLite, which writes every row before it returns
+// the first id — may leave them written in the transaction the chunk ran in,
+// which is then rolled back: by the chunk's own transaction, or by the caller, as
+// BatchOpts.Exec tells it to.
+func conflictInsertChunk(ctx context.Context, ex Executor, rows []jobRow) (map[string]struct{}, error) {
 	if len(rows) == 0 {
 		return map[string]struct{}{}, nil
 	}
-	if err := insertSkippingConflicts(ctx, db, rows); err != nil {
-		return nil, err
-	}
-	landed, err := landedRows(ctx, db, rows)
-	if err != nil {
-		return nil, fmt.Errorf("jobs: batch: read back landed ids: %w", err)
-	}
-	return landed, nil
-}
-
-// insertSkippingConflicts is conflictInsertChunk's write: one multi-row INSERT
-// with a targetless ON CONFLICT DO NOTHING, which skips a row that collides on
-// any unique index without raising an error.
-func insertSkippingConflicts(ctx context.Context, db *gorm.DB, rows []jobRow) error {
-	return db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&rows).Error
-}
-
-// landedRows is conflictInsertChunk's read-back: the ids of rows that landed,
-// read on db. Rows with no unique key cannot have been skipped, so a set without
-// one is reported landed with no read at all; otherwise the ids are read back by
-// primary key. It returns the read's error unwrapped, so each caller names the
-// failure in its own words.
-func landedRows(ctx context.Context, db *gorm.DB, rows []jobRow) (map[string]struct{}, error) {
-	landed := make(map[string]struct{}, len(rows))
-	if !chunkHasUniqueKey(rows) {
-		for i := range rows {
-			landed[rows[i].ID] = struct{}{}
-		}
-		return landed, nil
-	}
-
-	ids := make([]string, len(rows))
+	args := make([]any, 0, len(rows)*insertJobColumnCount)
 	for i := range rows {
-		ids[i] = rows[i].ID
+		if err := completeRow(&rows[i]); err != nil {
+			return nil, err
+		}
+		args = append(args, insertArgs(&rows[i])...)
 	}
-	var got []string
-	if err := db.WithContext(ctx).Model(&jobRow{}).
-		Where("id IN ?", ids).Pluck("id", &got).Error; err != nil {
+	returned, err := ex.Query(ctx, insertJobsSQL(len(rows)), args...)
+	if err != nil {
 		return nil, err
 	}
-	for _, id := range got {
+	defer func() { _ = returned.Close() }()
+	landed := make(map[string]struct{}, len(rows))
+	for returned.Next() {
+		var id string
+		if err := returned.Scan(&id); err != nil {
+			return nil, fmt.Errorf("jobs: batch: read the landed ids: %w", err)
+		}
 		landed[id] = struct{}{}
 	}
-	return landed, nil
-}
-
-// chunkHasUniqueKey reports whether any row in the chunk carries a unique key of
-// either kind — the only rows a targetless ON CONFLICT DO NOTHING can skip, and so
-// the only reason a chunk needs its landings read back.
-func chunkHasUniqueKey(rows []jobRow) bool {
-	for i := range rows {
-		if rows[i].UniqueKey != nil || rows[i].UniqueActiveKey != nil {
-			return true
-		}
+	if err := returned.Err(); err != nil {
+		return nil, err
 	}
-	return false
+	return landed, nil
 }
 
 // chunkSizeFor resolves the rows-per-statement for a bulk insert on the given
@@ -377,9 +429,9 @@ func chunkHasUniqueKey(rows []jobRow) bool {
 // above the dialect maximum is clamped down to it (documented, not errored). An
 // unrecognized dialect gets the smaller SQLite bounds, which are safe on any
 // backend the runtime supports.
-func chunkSizeFor(dialect string, requested int) int {
+func chunkSizeFor(dialect Dialect, requested int) int {
 	def, hardMax := defaultSQLiteChunk, maxSQLiteChunk
-	if dialect == "postgres" {
+	if dialect == DialectPostgres {
 		def, hardMax = defaultPostgresChunk, maxPostgresChunk
 	}
 	switch {

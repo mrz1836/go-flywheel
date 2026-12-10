@@ -72,6 +72,31 @@ type DialectProvider interface {
 	Dialect() Dialect
 }
 
+// Beginner is the optional Executor capability of a connection pool: it opens a
+// transaction.
+//
+// InsertMany and SeedRun use it when they are handed a pool rather than a
+// transaction: each chunk of a batch, or a seeded run and its finish entry, is
+// written in a transaction of its own and committed before the next one starts.
+// An Executor on a transaction must not implement it, so that a write handed the
+// caller's transaction can never commit on its own.
+type Beginner interface {
+	// Begin opens a transaction on the pool.
+	Begin(ctx context.Context) (TxExecutor, error)
+}
+
+// TxExecutor is an Executor on a transaction a Beginner opened, with the two
+// calls that end it. Its statements run on that transaction until one of them
+// is called; after that they fail.
+type TxExecutor interface {
+	Executor
+	// Commit commits the transaction.
+	Commit(ctx context.Context) error
+	// Rollback rolls the transaction back. Calling it after Commit, or a second
+	// time, returns an error and changes nothing.
+	Rollback(ctx context.Context) error
+}
+
 // dialectOf returns the dialect an executor speaks: its own, else PostgreSQL.
 func dialectOf(e Executor) Dialect {
 	if p, ok := e.(DialectProvider); ok {
@@ -121,8 +146,13 @@ func dialectFromDriverName(name string) Dialect {
 // WrapSQL adapts a *sql.DB, *sql.Tx or *sql.Conn as an Executor. A statement run
 // through it joins the transaction when conn is a *sql.Tx.
 //
+// A *sql.DB or *sql.Conn — anything that can begin a transaction — is also a
+// Beginner, so InsertMany and SeedRun handed one write each chunk, or a run and
+// its finish entry, in a transaction of their own. A *sql.Tx is not.
+//
 // The dialect is detected once, here, from the driver of a *sql.DB; any other
-// conn is PostgreSQL unless WithDialect says otherwise.
+// conn is PostgreSQL unless WithDialect says otherwise. A transaction a Beginner
+// opens keeps the dialect.
 func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
 	e := &sqlExecutor{conn: conn}
 	if db, ok := conn.(*sql.DB); ok {
@@ -134,7 +164,15 @@ func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
 	if e.dialect == "" {
 		e.dialect = DialectPostgres
 	}
+	if b, ok := conn.(sqlBeginner); ok {
+		return &sqlPool{sqlExecutor: e, beginner: b}
+	}
 	return e
+}
+
+// sqlBeginner is what a *sql.DB and a *sql.Conn share for opening a transaction.
+type sqlBeginner interface {
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
 }
 
 // sqlExecutor is the database/sql adapter.
@@ -142,6 +180,36 @@ type sqlExecutor struct {
 	conn    SQLConn
 	dialect Dialect
 }
+
+// sqlPool is the database/sql adapter over a connection that can begin a
+// transaction.
+type sqlPool struct {
+	*sqlExecutor
+
+	beginner sqlBeginner
+}
+
+// Begin implements Beginner.
+func (p *sqlPool) Begin(ctx context.Context) (TxExecutor, error) {
+	tx, err := p.beginner.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &sqlTx{sqlExecutor: &sqlExecutor{conn: tx, dialect: p.dialect}, tx: tx}, nil
+}
+
+// sqlTx is a transaction a sqlPool began.
+type sqlTx struct {
+	*sqlExecutor
+
+	tx *sql.Tx
+}
+
+// Commit implements TxExecutor.
+func (t *sqlTx) Commit(context.Context) error { return t.tx.Commit() }
+
+// Rollback implements TxExecutor.
+func (t *sqlTx) Rollback(context.Context) error { return t.tx.Rollback() }
 
 // Dialect implements DialectProvider.
 func (e *sqlExecutor) Dialect() Dialect { return e.dialect }
@@ -191,6 +259,10 @@ func (r errRow) Scan(...any) error { return r.err }
 // to an Executor. It runs statements on the handle's connection pool, bypassing
 // GORM's callbacks, so they join the handle's transaction exactly as GORM's own
 // would. It fails when the handle's pool is not one database/sql can drive.
+//
+// It is never a Beginner, even on a pool: a caller that needs a transaction on a
+// GORM handle opens it through GORM (see gormEach), so GORM's own bookkeeping
+// for it stays right.
 func bridgeGORM(db *gorm.DB) (Executor, error) {
 	pool, ok := db.Statement.ConnPool.(SQLConn)
 	if !ok {

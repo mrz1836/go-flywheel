@@ -43,5 +43,6 @@
 // work from tests, benchmarks, and subtests alike.
 //
 // See the package examples for the common enqueue-and-wait flow through the public
-// flywheel API.
+// flywheel API. A conformance suite for executor adapters lives in the
+// executortest subpackage.
 package flywheeltest

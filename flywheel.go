@@ -40,9 +40,11 @@ type (
 	Actor                 = core.Actor
 	ActorType             = core.ActorType
 	AlreadyEnqueuedError  = core.AlreadyEnqueuedError
+	Beginner              = core.Beginner
 	Dialect               = core.Dialect
 	DialectProvider       = core.DialectProvider
 	Executor              = core.Executor
+	TxExecutor            = core.TxExecutor
 	Row                   = core.Row
 	Rows                  = core.Rows
 	SQLConn               = core.SQLConn
@@ -486,6 +488,8 @@ func Indexes(dialect string) ([]string, error) {
 	return core.Indexes(dialect)
 }
 
+// InsertMany enqueues many jobs in bounded chunks, on BatchOpts.Exec or
+// BatchOpts.Tx when set, else on the Client's connection.
 func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpts) (BatchResult, error) {
 	return core.InsertMany(ctx, c, items, opts)
 }
@@ -699,7 +703,9 @@ func PeriodicHistory(ctx context.Context, db *gorm.DB, slug string) ([]PeriodicF
 	return core.PeriodicHistory(ctx, db, slug)
 }
 
-// WrapSQL adapts a *sql.DB, *sql.Tx or *sql.Conn as an Executor for InsertOpts.Exec.
+// WrapSQL adapts a *sql.DB, *sql.Tx or *sql.Conn as an Executor for the Exec
+// option of an insert, a batch or a seed. Over a *sql.DB or *sql.Conn it is
+// also a Beginner.
 func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
 	return core.WrapSQL(conn, opts...)
 }
@@ -806,6 +812,8 @@ func SampleQueueHealth(ctx context.Context, db *gorm.DB) (QueueHealth, error) {
 	return core.SampleQueueHealth(ctx, db)
 }
 
+// SeedRun writes one job_runs row and returns its id, on RunSeed.Exec or
+// RunSeed.Tx when set (db may then be nil), else on db.
 func SeedRun(ctx context.Context, db *gorm.DB, seed RunSeed) (string, error) {
 	return core.SeedRun(ctx, db, seed)
 }

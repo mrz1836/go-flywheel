@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -15,6 +16,8 @@ import (
 // of the caller's own on the same handle, and how the caller ends it.
 type adapterTx struct {
 	opts          InsertOpts
+	batch         BatchOpts
+	seed          RunSeed
 	write         func(ctx context.Context, id string) error
 	commit        func() error
 	rollback      func() error
@@ -42,7 +45,9 @@ func gormAdapter(db *gorm.DB) adapter {
 		tx := db.Begin()
 		require.NoError(t, tx.Error)
 		return adapterTx{
-			opts: InsertOpts{Tx: tx},
+			opts:  InsertOpts{Tx: tx},
+			batch: BatchOpts{Tx: tx},
+			seed:  RunSeed{Tx: tx},
 			write: func(ctx context.Context, id string) error {
 				return tx.WithContext(ctx).Exec("INSERT INTO "+domainTable+" (id) VALUES (?)", id).Error
 			},
@@ -62,7 +67,9 @@ func sqlAdapter(db *gorm.DB) adapter {
 		require.NoError(t, err)
 		ex := WrapSQL(tx, WithDialect(DialectOfDB(sqlDB)))
 		return adapterTx{
-			opts: InsertOpts{Exec: ex},
+			opts:  InsertOpts{Exec: ex},
+			batch: BatchOpts{Exec: ex},
+			seed:  RunSeed{Exec: ex},
 			write: func(ctx context.Context, id string) error {
 				_, err := tx.ExecContext(ctx, rebindFor(DialectOfDB(sqlDB), "INSERT INTO "+domainTable+" (id) VALUES ($1)"), id)
 				return err
@@ -79,8 +86,11 @@ func sqlPoolAdapter(db *gorm.DB) adapter {
 	return adapter{"sql pool", func(t *testing.T) adapterTx {
 		sqlDB, err := db.DB()
 		require.NoError(t, err)
+		ex := WrapSQL(sqlDB)
 		return adapterTx{
-			opts: InsertOpts{Exec: WrapSQL(sqlDB)},
+			opts:  InsertOpts{Exec: ex},
+			batch: BatchOpts{Exec: ex},
+			seed:  RunSeed{Exec: ex},
 			write: func(ctx context.Context, id string) error {
 				_, err := sqlDB.ExecContext(ctx, rebindFor(DialectOfDB(sqlDB), "INSERT INTO "+domainTable+" (id) VALUES ($1)"), id)
 				return err
@@ -183,6 +193,114 @@ func assertCollisionIsIdenticalOnEveryAdapter(t *testing.T, db *gorm.DB, adapter
 				})
 			}
 		}
+	}
+}
+
+// kindItems builds n plain BatchItems of kind.
+func kindItems(kind string, n int) []BatchItem {
+	items := batchItems(n)
+	for i := range items {
+		items[i].Kind = kind
+	}
+	return items
+}
+
+// assertInsertManyJoinsCallerTransaction proves a batch commits or rolls back
+// with the caller's own write, on every transactional adapter.
+func assertInsertManyJoinsCallerTransaction(t *testing.T, db *gorm.DB, adapters []adapter) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	createDomainTable(t, db)
+	c := NewClient(db)
+
+	for _, a := range adapters {
+		for _, commit := range []bool{true, false} {
+			name := a.name + "/rollback"
+			if commit {
+				name = a.name + "/commit"
+			}
+			t.Run(name, func(t *testing.T) {
+				tx := a.begin(t)
+				if !tx.transactional {
+					t.Skip("a pool has no transaction of the caller's to join")
+				}
+				kind := "many." + name
+				res, err := InsertMany(ctx, c, kindItems(kind, 3), tx.batch)
+				if err != nil {
+					_ = tx.rollback()
+				}
+				require.NoError(t, err)
+				require.Equal(t, 3, res.Inserted)
+				require.NoError(t, tx.write(ctx, kind))
+
+				want := int64(0)
+				if commit {
+					want = 3
+					require.NoError(t, tx.commit())
+				} else {
+					require.NoError(t, tx.rollback())
+				}
+				assert.Equal(t, want, countWhere(t, db, "jobs", "kind = ?", kind), "the batch follows the transaction")
+				assert.Equal(t, want/3, countWhere(t, db, domainTable, "id = ?", kind), "so does the caller's row")
+			})
+		}
+	}
+}
+
+// hostRunsTable is a host's table with a foreign key onto job_runs.id.
+const hostRunsTable = "host_runs"
+
+// assertSeedRunOnExecutor proves a seeded run joins the caller's transaction on
+// every transactional adapter: it reads its job's kind on that transaction, it
+// is a foreign-key target once the transaction commits, and a second run for the
+// same attempt still returns ErrRunAlreadyRecorded.
+func assertSeedRunOnExecutor(t *testing.T, db *gorm.DB, adapters []adapter) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	createDomainTable(t, db)
+	require.NoError(t, db.Exec("CREATE TABLE "+hostRunsTable+" (id TEXT PRIMARY KEY, job_run_id TEXT REFERENCES job_runs (id))").Error)
+	c := NewClient(db)
+
+	for _, a := range adapters {
+		t.Run(a.name, func(t *testing.T) {
+			tx := a.begin(t)
+			if !tx.transactional {
+				t.Skip("a pool has no transaction of the caller's to join")
+			}
+			kind := "seed." + a.name
+			jobID, err := Enqueue(ctx, c, kind, []byte(`{}`), tx.opts)
+			require.NoError(t, err)
+			finished := time.Now().UTC()
+			seed := tx.seed
+			seed.JobID, seed.Attempt, seed.ExecutorID = jobID, 1, "exec-1"
+			seed.StartedAt, seed.FinishedAt = finished.Add(-time.Second), &finished
+			runID, err := SeedRun(ctx, nil, seed)
+			if err != nil {
+				_ = tx.rollback()
+			}
+			require.NoError(t, err, "SeedRun needs no db when the seed names its executor or transaction")
+			require.NoError(t, tx.write(ctx, runID))
+			require.NoError(t, tx.commit())
+
+			run := readRun(t, db, runID)
+			assert.Equal(t, kind, run.Kind, "the run read its job, written earlier on the same transaction")
+			assert.EqualValues(t, 1, countWhere(t, db, "job_run_finishes", "run_id = ?", runID), "the finish entry committed with the run")
+			require.NoError(t, db.Exec("INSERT INTO "+hostRunsTable+" (id, job_run_id) VALUES (?, ?)", "host-"+a.name, runID).Error,
+				"a later transaction references the committed run")
+			if db.Name() == "postgres" {
+				assert.Error(t, db.Exec("INSERT INTO "+hostRunsTable+" (id, job_run_id) VALUES (?, ?)", "dangling-"+a.name, "no-such-run").Error,
+					"the foreign key is real, so the reference above proves the run committed")
+			}
+
+			again := a.begin(t)
+			dup := again.seed
+			dup.JobID, dup.Attempt, dup.ExecutorID = jobID, 1, "exec-2"
+			_, err = SeedRun(ctx, nil, dup)
+			require.NoError(t, again.rollback())
+			assert.ErrorIs(t, err, ErrRunAlreadyRecorded)
+		})
 	}
 }
 

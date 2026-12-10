@@ -236,3 +236,25 @@ func TestSeedRunTruncatesLongErrors(t *testing.T) {
 	assert.LessOrEqual(t, len(*row.ErrorMessage), maxErrorMessage)
 	assert.True(t, utf8.ValidString(*row.ErrorMessage), "the cut backs off to a rune boundary")
 }
+
+func TestRunSeedExecAndTxBothSetIsRefused(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := newDB(t)
+	jobID := enqueueSeedJob(t, ctx, db)
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	defer func() { _ = tx.Rollback() }()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+
+	_, err = SeedRun(ctx, db, RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1", Tx: tx, Exec: WrapSQL(sqlDB)})
+	require.ErrorIs(t, err, ErrValidation)
+	var ve *ValidationError
+	require.ErrorAs(t, err, &ve)
+	assert.Contains(t, ve.Message, "RunSeed.Exec")
+	assert.Contains(t, ve.Message, "RunSeed.Tx")
+	var n int64
+	require.NoError(t, tx.Model(&jobRunRow{}).Where("job_id = ?", jobID).Count(&n).Error)
+	assert.Zero(t, n, "nothing was written")
+}

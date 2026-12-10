@@ -124,12 +124,21 @@ func seedTagsJSON(cfg Config) datatypes.JSON {
 // counterpart to seedAPI's single-row rate — so it goes through the exported API
 // a host calls, not the harness's own reduced bulk struct (seedBulk). That is the
 // point of the batched enqueue benchmark: it times the runtime's own producer
-// path, chunk boundaries, ON CONFLICT clause and SELECT-back included, at each
+// path, chunk boundaries, ON CONFLICT clause and RETURNING included, at each
 // candidate chunk size.
 func seedInsertMany(
 	ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec, chunkSize int, onInsert func(int),
 ) error {
-	return seedInsertManyStamped(ctx, db, cfg, specs, chunkSize, seedStampNone, onInsert)
+	return seedInsertManyWith(ctx, db, cfg, specs, chunkSize, seedStampNone, false, onInsert)
+}
+
+// seedInsertManyKeyed is seedInsertMany with a distinct UniqueKey on every job:
+// the shape of an idempotent bulk load, whose chunks are the ones a collision can
+// skip rows from.
+func seedInsertManyKeyed(
+	ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec, chunkSize int, onInsert func(int),
+) error {
+	return seedInsertManyWith(ctx, db, cfg, specs, chunkSize, seedStampNone, true, onInsert)
 }
 
 // seedStamp is what seedInsertManyStamped writes beside each job's args.
@@ -157,6 +166,15 @@ func (s seedStamp) String() string {
 // so a benchmark can compare the two on one binary.
 func seedInsertManyStamped(
 	ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec, chunkSize int, stamp seedStamp, onInsert func(int),
+) error {
+	return seedInsertManyWith(ctx, db, cfg, specs, chunkSize, stamp, false, onInsert)
+}
+
+// seedInsertManyWith inserts the workload through InsertMany, each job stamped
+// as stamp says and, when keyed, carrying a UniqueKey of its own.
+func seedInsertManyWith(
+	ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec, chunkSize int, stamp seedStamp, keyed bool,
+	onInsert func(int),
 ) error {
 	client := flywheel.NewClient(db)
 	var (
@@ -189,6 +207,9 @@ func seedInsertManyStamped(
 				Tags:          tags,
 				Metadata:      metadata,
 			},
+		}
+		if keyed {
+			items[i].Opts.UniqueKey = fmt.Sprintf("seed-%d", i)
 		}
 	}
 

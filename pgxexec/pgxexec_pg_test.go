@@ -4,9 +4,12 @@ package pgxexec_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/mrz1836/go-flywheel/pgxexec"
@@ -101,4 +104,103 @@ func TestInsertCollisionOnAPgxTransactionLeavesItUsable(t *testing.T) {
 		assert.EqualValues(t, 1, count(t, db, "domain_rows", "id = ?", row), tc.name)
 	}
 	assert.Zero(t, count(t, db, "jobs", "kind = ?", "dup"))
+}
+
+func TestInsertManyJoinsAPgxTransaction(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := flywheeltest.NewPostgresIsolatedDB(t)
+	require.NoError(t, db.Exec("CREATE TABLE domain_rows (id TEXT PRIMARY KEY)").Error)
+	conn := connect(t, db)
+	c := flywheel.NewClient(db)
+
+	for _, commit := range []bool{true, false} {
+		kind := fmt.Sprintf("pgx.many.%v", commit)
+		tx, err := conn.Begin(ctx)
+		require.NoError(t, err)
+		_, err = tx.Exec(ctx, "INSERT INTO domain_rows (id) VALUES ($1)", kind)
+		require.NoError(t, err)
+		items := []flywheel.BatchItem{{Kind: kind}, {Kind: kind, Opts: flywheel.InsertOpts{UniqueKey: kind}}, {Kind: kind}}
+		res, err := flywheel.InsertMany(ctx, c, items, flywheel.BatchOpts{Exec: pgxexec.Wrap(tx), ChunkSize: 2})
+		require.NoError(t, err)
+		require.Equal(t, 3, res.Inserted)
+		want := int64(0)
+		if commit {
+			want = 3
+			require.NoError(t, tx.Commit(ctx))
+		} else {
+			require.NoError(t, tx.Rollback(ctx))
+		}
+		assert.Equal(t, want, count(t, db, "jobs", "kind = ?", kind), "commit=%v: the batch follows the transaction", commit)
+		assert.Equal(t, want/3, count(t, db, "domain_rows", "id = ?", kind), "commit=%v: so does the caller's row", commit)
+	}
+}
+
+func TestSeedRunJoinsAPgxTransaction(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := flywheeltest.NewPostgresIsolatedDB(t)
+	require.NoError(t, flywheel.InstallIndexes(ctx, db))
+	require.NoError(t, db.Exec("CREATE TABLE host_runs (id TEXT PRIMARY KEY, job_run_id TEXT REFERENCES job_runs (id))").Error)
+	conn := connect(t, db)
+	c := flywheel.NewClient(db)
+
+	for _, commit := range []bool{true, false} {
+		tx, err := conn.Begin(ctx)
+		require.NoError(t, err)
+		ex := pgxexec.Wrap(tx)
+		jobID, err := flywheel.Enqueue(ctx, c, "pgx.seed", []byte(`{}`), flywheel.InsertOpts{Exec: ex})
+		require.NoError(t, err)
+		finished := time.Now()
+		runID, err := flywheel.SeedRun(ctx, nil, flywheel.RunSeed{
+			JobID: jobID, Attempt: 1, ExecutorID: "exec-1", Outcome: flywheel.OutcomeSuccess,
+			StartedAt: finished.Add(-time.Second), FinishedAt: &finished, Exec: ex,
+		})
+		require.NoError(t, err)
+		_, err = tx.Exec(ctx, "INSERT INTO host_runs (id, job_run_id) VALUES ($1, $2)", fmt.Sprintf("in-tx-%v", commit), runID)
+		require.NoError(t, err, "the run is a foreign-key target inside the transaction that wrote it")
+		if !commit {
+			require.NoError(t, tx.Rollback(ctx))
+			assert.Zero(t, count(t, db, "job_runs", "id = ?", runID), "the run rolled back")
+			assert.Zero(t, count(t, db, "job_run_finishes", "run_id = ?", runID), "so did its finish entry")
+			continue
+		}
+		require.NoError(t, tx.Commit(ctx))
+		assert.EqualValues(t, 1, count(t, db, "job_run_finishes", "run_id = ?", runID), "the finish entry committed with the run")
+		require.NoError(t, db.Exec("INSERT INTO host_runs (id, job_run_id) VALUES (?, ?)", "later", runID).Error,
+			"a later transaction references the committed run")
+
+		again, err := conn.Begin(ctx)
+		require.NoError(t, err)
+		_, err = flywheel.SeedRun(ctx, nil, flywheel.RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-2", Exec: pgxexec.Wrap(again)})
+		require.NoError(t, again.Rollback(ctx))
+		assert.ErrorIs(t, err, flywheel.ErrRunAlreadyRecorded)
+	}
+}
+
+func TestWrapBeginsOnAPoolOrConnOnly(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := flywheeltest.NewPostgresIsolatedDB(t)
+	conn := connect(t, db)
+	pool, err := pgxpool.New(ctx, flywheeltest.RequirePostgresDSN(t))
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	_, ok := pgxexec.Wrap(conn).(flywheel.Beginner)
+	assert.True(t, ok, "a *pgx.Conn can begin")
+	tx, err := conn.Begin(ctx)
+	require.NoError(t, err)
+	_, ok = pgxexec.Wrap(tx).(flywheel.Beginner)
+	assert.False(t, ok, "a pgx.Tx cannot: a write handed it must never commit on its own")
+	require.NoError(t, tx.Rollback(ctx))
+
+	b, ok := pgxexec.Wrap(pool).(flywheel.Beginner)
+	require.True(t, ok, "a *pgxpool.Pool can begin")
+	begun, err := b.Begin(ctx)
+	require.NoError(t, err)
+	_, nested := begun.(flywheel.Beginner)
+	assert.False(t, nested, "a transaction the pool began cannot begin another")
+	require.NoError(t, begun.Commit(ctx))
+	assert.Error(t, begun.Rollback(ctx), "a committed transaction cannot be rolled back")
 }
