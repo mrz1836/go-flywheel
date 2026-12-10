@@ -13,6 +13,8 @@ writes without opening a second, GORM-shaped handle.
 Setting both `Exec` and `Tx` returns a `*ValidationError`. `InsertOpts.Tx` is not deprecated: GORM stays a
 first-class way to enqueue, and every existing call works as before.
 
+`InsertMany` takes only a GORM transaction (`BatchOpts.Tx`) for now; an item that sets `InsertOpts.Exec` is refused with a `*ValidationError` rather than written outside your transaction.
+
 ## The executor
 
 `InsertOpts.Exec` takes a `flywheel.Executor`, the three statements an insert needs:

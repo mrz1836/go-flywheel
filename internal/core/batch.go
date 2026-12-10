@@ -135,6 +135,12 @@ func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpt
 	// chunk runs on. When Tx is set the batch opens NO transaction of its own:
 	// committing a chunk on c.writeDB while the caller's domain transaction is
 	// still open would orphan a job row after the caller rolls back.
+	for i := range items {
+		if items[i].Opts.Exec != nil {
+			return BatchResult{}, fmt.Errorf("jobs: insert many: item %d: %w", i,
+				newValidationError("Exec", "InsertOpts.Exec on a batch item is not supported; set BatchOpts.Tx"))
+		}
+	}
 	handle := c.writeDB
 	if opts.Tx != nil {
 		handle = opts.Tx
@@ -277,10 +283,8 @@ func (c *Client) insertChunk(
 
 // conflictInsertChunk inserts one chunk of pre-built job rows on db with
 // ON CONFLICT DO NOTHING, then reports which rows actually landed. It is the one
-// conflict-insert primitive InsertMany and the finalize follow-up fan-out share,
-// and a keyed single insert on InsertOpts.Tx runs its two halves
-// (insertSkippingConflicts, then landedRows) with its own error wording; the
-// chunk-iteration and transaction policy wrap it per caller. Because a skipped
+// conflict-insert primitive InsertMany and the finalize follow-up fan-out share;
+// the chunk-iteration and transaction policy wrap it per caller. Because a skipped
 // row raises no error, a collision never aborts the transaction the chunk runs
 // in.
 //

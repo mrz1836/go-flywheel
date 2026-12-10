@@ -195,3 +195,15 @@ func TestHandleClockKeepsAGormContextClock(t *testing.T) {
 	require.NoError(t, tx.First(&row, "id = ?", id2).Error)
 	assert.True(t, row.CreatedAt.Equal(other), "the call's ctx clock wins: %v", row.CreatedAt)
 }
+
+func TestInsertManyRefusesAnExecOnAnItem(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+
+	_, err = InsertMany(context.Background(), NewClient(db),
+		[]BatchItem{{Kind: "k", Args: []byte(`{}`), Opts: InsertOpts{Exec: WrapSQL(sqlDB)}}}, BatchOpts{})
+	require.ErrorIs(t, err, ErrValidation)
+	assert.Zero(t, countWhere(t, db, "jobs", "kind = ?", "k"), "nothing was written")
+}

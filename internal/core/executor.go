@@ -231,20 +231,32 @@ func prepareSQL(ctx context.Context, e *sqlExecutor, d Dialect, query string) (s
 // definite answer: the library's version is a property of the linked driver, not
 // of a connection. A failed query is not cached.
 func checkSQLiteVersion(ctx context.Context, e *sqlExecutor) error {
-	sqliteGate.mu.Lock()
-	defer sqliteGate.mu.Unlock()
-	if sqliteGate.done {
-		return sqliteGate.err
+	if done, err := sqliteGateResult(); done {
+		return err
 	}
+	// The query runs outside the lock: on a one-connection pool the lock holder
+	// would otherwise wait for a connection that another caller holds while it
+	// waits for the lock.
 	var v string
 	if err := e.conn.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&v); err != nil {
 		return fmt.Errorf("jobs: read the SQLite version: %w", err)
 	}
-	sqliteGate.done = true
-	if !sqliteAtLeast(v, sqliteMinMajor, sqliteMinMinor) {
-		sqliteGate.err = fmt.Errorf("%w (found %s)", ErrSQLiteTooOld, v)
+	sqliteGate.mu.Lock()
+	defer sqliteGate.mu.Unlock()
+	if !sqliteGate.done {
+		sqliteGate.done = true
+		if !sqliteAtLeast(v, sqliteMinMajor, sqliteMinMinor) {
+			sqliteGate.err = fmt.Errorf("%w (found %s)", ErrSQLiteTooOld, v)
+		}
 	}
 	return sqliteGate.err
+}
+
+// sqliteGateResult returns the cached version verdict, and whether there is one.
+func sqliteGateResult() (done bool, err error) {
+	sqliteGate.mu.Lock()
+	defer sqliteGate.mu.Unlock()
+	return sqliteGate.done, sqliteGate.err
 }
 
 // sqliteAtLeast reports whether version "major.minor.patch" is at least
