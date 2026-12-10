@@ -14,6 +14,12 @@
 # Go List
 go.list
 
+# Go workspaces. The flywheelotel module builds against this checkout's core
+# through the replace in its go.mod, so no workspace is needed, and a local one
+# must not be committed: it would change what every tool and CI job builds.
+go.work
+go.work.sum
+
 # Output of the go coverage tool, specifically when used with LiteIDE
 *.out
 

@@ -11,26 +11,34 @@ these procedures rest on, see [`CONTRACT.md`](CONTRACT.md); for sizing the knobs
 Wire `observers.NewMetrics(rec)` into the runner (and pass the same observer to the scheduler, so sweep
 timing lands in one recorder), then serve `observers.MetricsHandler(rec, sample)`. The scrape exposes:
 
-| Series | Type | The question it answers |
-|---|---|---|
-| `flywheel_claim_duration_seconds` | histogram | How long does a claim round trip take? (contention) |
-| `flywheel_finalize_duration_seconds` | histogram | How long does persisting an outcome take? (database) |
-| `flywheel_job_duration_seconds` | histogram | How long does a worker body run? (downstream) |
-| `flywheel_sweep_duration_seconds` | histogram | How long does one lease-reclaim pass take? |
-| `flywheel_queue_ready` | gauge | How many jobs are claimable right now? |
-| `flywheel_queue_inflight` | gauge | How many jobs are running? |
-| `flywheel_queue_oldest_ready_seconds` | gauge | How long has the oldest ready job waited? (lag) |
-| `flywheel_queue_jobs{state}` | gauge | How many jobs sit in each state? Every state but `succeeded`, which is history rather than queue (`Overview` counts it). |
-| `flywheel_jobs_claimed_total` | counter | Total jobs claimed. |
-| `flywheel_jobs_finished_total{outcome}` | counter | State-advancing finalizations by outcome. |
-| `flywheel_jobs_retried_total` | counter | Scheduled retries. |
-| `flywheel_jobs_superseded_total` | counter | Attempts executed and discarded — the double-execution signal. |
-| `flywheel_sweep_discarded_total` | counter | Jobs the lease sweep discarded: a crash on the job's last attempt, or its `MaxCrashes`-th crash. A steady rate is a job taking its process down. |
-| `flywheel_metrics_dropped_series_total` | counter | Series dropped to the cardinality ceiling. |
+| Series | OpenTelemetry | Type | The question it answers |
+|---|---|---|---|
+| `flywheel_claim_duration_seconds` | `flywheel.claim.duration` | histogram | How long does a claim round trip take? (contention) |
+| `flywheel_finalize_duration_seconds` | `flywheel.finalize.duration` | histogram | How long does persisting an outcome take? (database) |
+| `flywheel_job_duration_seconds` | `flywheel.job.duration` | histogram | How long does a worker body run? (downstream) |
+| `flywheel_sweep_duration_seconds` | `flywheel.sweep.duration` | histogram | How long does one lease-reclaim pass take? |
+| `flywheel_queue_ready` | `flywheel.queue.ready` | gauge | How many jobs are claimable right now? |
+| `flywheel_queue_inflight` | `flywheel.queue.inflight` | gauge | How many jobs are running? |
+| `flywheel_queue_oldest_ready_seconds` | `flywheel.queue.oldest_ready` | gauge | How long has the oldest ready job waited? (lag) |
+| `flywheel_queue_jobs{state}` | `flywheel.queue.jobs{state}` | gauge | How many jobs sit in each state? Every state but `succeeded`, which is history rather than queue (`Overview` counts it). |
+| `flywheel_jobs_claimed_total` | `flywheel.jobs.claimed` | counter | Total jobs claimed. |
+| `flywheel_jobs_finished_total{outcome}` | `flywheel.jobs.finished{outcome}` | counter | State-advancing finalizations by outcome. |
+| `flywheel_jobs_retried_total` | `flywheel.jobs.retried` | counter | Scheduled retries. |
+| `flywheel_jobs_superseded_total` | `flywheel.jobs.superseded` | counter | Attempts executed and discarded — the double-execution signal. |
+| `flywheel_sweep_discarded_total` | `flywheel.sweep.discarded` | counter | Jobs the lease sweep discarded: a crash on the job's last attempt, or its `MaxCrashes`-th crash. A steady rate is a job taking its process down. |
+| `flywheel_metrics_dropped_series_total` | none | counter | Series dropped to the cardinality ceiling. |
 
 The gauges are sampled fresh on every scrape from `SampleQueueHealth`; the histograms and counters
 accumulate over the process lifetime. Percentiles come from the `_bucket` series via
 `histogram_quantile`, so their accuracy is bounded by the recorder's buckets (`DefaultLatencyBuckets`).
+
+**With OpenTelemetry.** The [`flywheelotel`](../flywheelotel/README.md) module records the same events
+through `observers.NewMetrics(flywheelotel.NewRecorder())`, under the names in the second column, with the
+same attribute keys; a Prometheus exporter translates them back to the first column's, so the symptoms
+below read the same either way. Its queue gauges come from `flywheelotel.RegisterQueueGauges`, sampled at
+most once per interval (thirty seconds by default) rather than on every collection. The dropped-series
+counter belongs to `MemRecorder` and has no OpenTelemetry form: an OpenTelemetry SDK applies its own
+cardinality limit.
 
 **Without a scrape.** A deployment that ships logs rather than scraping can still watch the lag. With
 `SchedulerConfig.HealthSampleInterval` set, every `jobs: queue health` line carries

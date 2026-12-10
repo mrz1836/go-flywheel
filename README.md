@@ -138,7 +138,7 @@ The runtime is built from focused, composable pieces:
 - **Free-form routing** — a `ExecutorClass` label routes jobs to executor pools; empty is the wildcard ([types.go](internal/core/types.go))
 - **Pre-claim admission** — an optional `Limiter` gates a runner before it claims, keyed on an arbitrary downstream resource; a job that cannot run yet is never claimed, leased, or audited. Ships an in-process token bucket and a shared database-backed limiter ([limiter.go](internal/core/limiter.go), [limiter_db.go](internal/core/limiter_db.go))
 - **Observability built in** — a dependency-free `Observer` seam with ready-made metrics, slog, and Prometheus adapters, queue-health/lag inspection, a `/metrics` endpoint, and `flywheel status` ([observer.go](internal/core/observer.go), [observers/](observers), [health.go](internal/core/health.go))
-- **Worker middleware** — `RunnerConfig.Middleware` wraps every attempt with your own code, a span or a tenant context, and a worker reads the metadata its job was enqueued with ([middleware.go](internal/core/middleware.go))
+- **Worker middleware and tracing** — `RunnerConfig.Middleware` wraps every attempt with your own code, a span or a tenant context, and the separate [`flywheelotel`](flywheelotel) module traces a job from the request that enqueued it into its worker, with OpenTelemetry metrics and queue gauges ([middleware.go](internal/core/middleware.go))
 - **Postgres + SQLite** — `FOR UPDATE SKIP LOCKED` and `BEGIN IMMEDIATE` drivers ([driver_postgres.go](internal/core/driver_postgres.go), [driver_sqlite.go](internal/core/driver_sqlite.go))
 - **Generic workers** — ready-made `ExecWorker`, `ShellWorker`, `PythonWorker`, `MageWorker` (magex/mage), and `HTTPWorker` so local scripts and build tasks need no custom Go ([workers/](workers))
 
@@ -2070,6 +2070,37 @@ guarantees.
 </details>
 
 <details>
+<summary><strong><code>Tracing and metrics with OpenTelemetry</code></strong></summary>
+<br>
+
+The [`flywheelotel`](flywheelotel) module is go-flywheel's OpenTelemetry support. It is a separate module, so
+the core gains no dependency, and it imports only OpenTelemetry's API: your application keeps its own SDK and
+exporters.
+
+```go
+client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{InsertHook: flywheelotel.NewInsertHook()})
+runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
+    // DB, Driver, Registry, Queues, ...
+    Client:     client,
+    Middleware: []flywheel.Middleware{flywheelotel.NewMiddleware()},
+    Observer:   observers.NewMetrics(flywheelotel.NewRecorder()),
+})
+registration, err := flywheelotel.RegisterQueueGauges(scheduler.SampleHealth)
+```
+
+- **One trace from the request into the worker.** The insert hook writes the caller's trace context into
+  the job's metadata, the middleware runs each attempt in a `process <kind>` consumer span under it, and the
+  worker's own spans nest under that. Follow-ups inherit the trace; retries are sibling spans.
+- **The same metrics as the Prometheus endpoint,** recorded through `observers.NewMetrics` under
+  OpenTelemetry names a Prometheus exporter translates back, so the two cannot drift.
+- **Queue gauges** of depth and lag, sampled at most once per interval however often they are collected.
+
+The [module's README](flywheelotel/README.md) has the attribute and metric tables, the cardinality rules, and
+the semantic-conventions version it follows.
+
+</details>
+
+<details>
 <summary><strong><code>Observability, health, and metrics</code></strong></summary>
 <br>
 
@@ -2078,7 +2109,8 @@ attempt's lifecycle — claim, start, finish, retry, supersede — with no metri
 and the [`observers/`](observers) package ships ready adapters that plug straight in:
 
 - `observers.NewMetrics(rec)` translates events into a `MetricsRecorder` — a small four-method sink you back
-  with Prometheus, OpenTelemetry, statsd, or CloudWatch (the core imports none of them).
+  with Prometheus, OpenTelemetry, statsd, or CloudWatch (the core imports none of them). The
+  [`flywheelotel`](flywheelotel) module ships the OpenTelemetry one.
 - `observers.NewSlog(logger)` logs routine events at debug level and failures above it: a failed attempt
   at warn and a job a failure discarded at error, each with the worker's error, the attempt against its
   budget, and the job's resulting state ([RUNBOOK](docs/RUNBOOK.md#symptom-jobs-fail-or-are-discarded)).
@@ -2726,6 +2758,7 @@ command, the config reference, and the macOS launchd setup.
 - **Cookbook** – Enqueue recipes for deduplication, joining an in-flight job, side-effect correlation, and recording who enqueued a job in [`docs/COOKBOOK.md`](docs/COOKBOOK.md)
 - **Integrating** – Building dashboards and external platforms on the runtime's data, and upgrading an existing database, in [`docs/INTEGRATING.md`](docs/INTEGRATING.md)
 - **Runbook** – Operating the runtime and reading its metrics in [`docs/RUNBOOK.md`](docs/RUNBOOK.md)
+- **OpenTelemetry** – Traces from enqueue to worker, the attempt metrics and the queue gauges, in the [`flywheelotel`](flywheelotel/README.md) module
 - **Tuning** – Sizing the knobs from measured numbers in [`docs/TUNING.md`](docs/TUNING.md)
 - **Dashboards** – An importable Grafana dashboard over the metrics in [`docs/dashboards/`](docs/dashboards/)
 - **Benchmarks** – The measured 100k baseline, environment, and index comparison in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)

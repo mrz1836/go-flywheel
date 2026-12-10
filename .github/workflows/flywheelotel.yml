@@ -1,0 +1,130 @@
+# ------------------------------------------------------------------------------------
+#  OpenTelemetry Module Workflow
+#
+#  Purpose: Vet and test the flywheelotel module, the repository's second Go module,
+#  against the core in the same commit. The module's go.mod replaces the core with
+#  this checkout (`replace … => ../`), so a change to the core that breaks the module
+#  fails here, in the pull request that made it.
+#
+#  `go test ./...` from the repository root does not enter a nested module, so the
+#  root's own jobs never run these tests. The synced fortress-* workflows reach the
+#  module through magex today; this job keeps that coverage from depending on them.
+#
+#  Repo-owned: this file is deliberately NOT part of the synced fortress-* set and does
+#  not depend on .github/actions/*, which the sync also owns. A repo-owned guarantee
+#  must not be removable by an upstream template update.
+#
+#  Hardening:
+#    - Default-deny permissions; the single job requests contents:read only
+#    - Third-party actions pinned to commit SHAs with human-readable version comments
+#    - Checkout runs without persisting credentials
+#    - Pinned runner image and an explicit job timeout
+#    - GOTOOLCHAIN=local: the toolchain in go.mod is used, never downloaded on demand
+#    - Test caching defeated (-count=1) so a green run always reflects a real execution
+#
+#  Triggers:
+#    - Push to master
+#    - Pull requests
+#    - Manual: via workflow_dispatch
+#
+#  Maintainer: @mrz1836
+#
+# ------------------------------------------------------------------------------------
+
+name: OpenTelemetry module
+
+# --------------------------------------------------------------------
+# Trigger Configuration
+#
+# The module builds against the core in the same checkout, so a change anywhere
+# outside the docs can break it. Documentation-only changes cannot.
+# --------------------------------------------------------------------
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+  workflow_dispatch: # Allow manual triggering — bypasses paths-ignore
+
+# Security: Restrict default permissions (jobs must explicitly request what they need)
+permissions: {}
+
+# --------------------------------------------------------------------
+# Concurrency Control
+# --------------------------------------------------------------------
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ----------------------------------------------------------------------------------
+  # Vet and test the module
+  #
+  # Workflow phases (each preserved as a step):
+  #   📥 Checkout code      → source only, no credentials persisted
+  #   🐹 Set up Go          → version resolved from the module's go.mod, no download
+  #   🧹 Check tidiness     → go.mod and go.sum list exactly what the module uses
+  #   🔍 Vet                → the module's packages and tests
+  #   🧪 Test               → -race, uncached
+  # ----------------------------------------------------------------------------------
+  flywheelotel:
+    name: 🔭 flywheelotel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # Required: checkout the source under test
+    env:
+      # Use the toolchain declared in go.mod; never fetch one mid-build.
+      GOTOOLCHAIN: local
+    defaults:
+      run:
+        working-directory: flywheelotel
+
+    steps:
+      # --------------------------------------------------------------------
+      # Check out the code under test
+      # --------------------------------------------------------------------
+      - name: 📥 Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # --------------------------------------------------------------------
+      # Go toolchain
+      #
+      # actions/setup-go is used directly rather than ./.github/actions/setup-go-with-cache:
+      # that composite action is owned by the upstream sync. The version and the cache key
+      # come from the module's own go.mod and go.sum, not the root's.
+      # --------------------------------------------------------------------
+      - name: 🐹 Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: flywheelotel/go.mod
+          cache: true
+          cache-dependency-path: flywheelotel/go.sum
+
+      # --------------------------------------------------------------------
+      # A go.mod or go.sum that is out of date with the module's imports would
+      # build here, through the replace, and fail for a consumer.
+      # --------------------------------------------------------------------
+      - name: 🧹 Check go.mod and go.sum are tidy
+        run: go mod tidy -diff
+
+      - name: 🔍 Vet
+        run: go vet ./...
+
+      # --------------------------------------------------------------------
+      # -count=1 defeats the test cache: a cached PASS would report green without
+      # running against the core in this commit.
+      # --------------------------------------------------------------------
+      - name: 🧪 Test
+        run: go test -race -count=1 ./...

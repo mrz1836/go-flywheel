@@ -1327,7 +1327,7 @@ keys, which a worker reads back as `Job.Metadata` and `GetJob` returns. Three ke
 | Key | Constant | Set by | Read by |
 |---|---|---|---|
 | `request_id` | `MetadataKeyRequestID` | the insert: `InsertOpts.RequestID`, else the inserting context's. No caller or hook can set it | the Runner, onto the worker's context and `Job.Logger` |
-| `traceparent` | `MetadataKeyTraceParent` | the host, usually through an `InsertHook` | the finalize, which copies it forward; a tracing middleware |
+| `traceparent` | `MetadataKeyTraceParent` | the host, usually through an `InsertHook` such as `flywheelotel.NewInsertHook` | the finalize, which copies it forward; a tracing middleware |
 | `tracestate` | `MetadataKeyTraceState` | the host, beside `traceparent` | as `traceparent` |
 
 What a new job takes from the job that caused it:
@@ -1989,19 +1989,22 @@ WHERE f.finished_at >= $1 AND f.finished_at < $2;
 
 ## Prometheus or database stats?
 
-They answer different questions, and a deployment usually wants both.
+They answer different questions, and a deployment usually wants both. OpenTelemetry is the third option:
+the same metrics as Prometheus, through your OpenTelemetry pipeline, plus traces.
 
-| | Prometheus (`observers.NewMetrics`, `/metrics`) | Database stats (this guide) |
-|---|---|---|
-| Resolution | seconds | an hour (a partial hour at the edges) |
-| History | your Prometheus retention | 400 days of rollups, past job retention |
-| Scope | the processes you scrape | every process that writes the database |
-| Survives restarts | counters reset | yes |
-| Per-job drill-down | no | yes — run ids, errors, outputs |
-| Best for | alerting on what is happening this minute | dashboards, trends, "what happened to job X" |
+| | Prometheus (`observers.NewMetrics`, `/metrics`) | OpenTelemetry ([`flywheelotel`](../flywheelotel/README.md)) | Database stats (this guide) |
+|---|---|---|---|
+| Resolution | seconds | seconds (your exporter's interval) | an hour (a partial hour at the edges) |
+| History | your Prometheus retention | your backend's retention | 400 days of rollups, past job retention |
+| Scope | the processes you scrape | the processes that export | every process that writes the database |
+| Survives restarts | counters reset | counters reset | yes |
+| Per-job drill-down | no | through traces: each attempt is a span carrying its job id and run id | yes — run ids, errors, outputs |
+| Best for | alerting on what is happening this minute | the same, where the rest of your telemetry already goes; following one request into its jobs | dashboards, trends, "what happened to job X" |
 
-Alert on the queue's live health (lag, failure counters) from Prometheus; build trend, capacity, and
-regression views from the rollups. Minute-resolution history is deliberately not stored in the database.
+Alert on the queue's live health (lag, failure counters) from Prometheus or OpenTelemetry; build trend,
+capacity, and regression views from the rollups. Minute-resolution history is deliberately not stored in the
+database. The two metric stacks record the same events under names that translate into each other, so a
+dashboard moves between them unchanged ([`RUNBOOK.md`](RUNBOOK.md#reading-the-metrics)).
 
 <br>
 

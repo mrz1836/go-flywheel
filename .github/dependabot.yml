@@ -58,6 +58,39 @@ updates:
       exclude: ["github.com/mrz1836/*"]
 
   # ──────────────────────────────────────────────────────────────
+  # 1b. Go Modules of the OpenTelemetry module (flywheelotel/)
+  #     A second module, with its own go.mod and go.sum, which an
+  #     entry for "/" never reads.
+  # ──────────────────────────────────────────────────────────────
+  - package-ecosystem: "gomod"
+    directory: "/flywheelotel"
+    target-branch: "master"
+    schedule:
+      interval: "weekly"
+      day: "wednesday"
+      time: "11:00"
+      timezone: "America/New_York"
+    allow:
+      - dependency-type: "direct"
+    groups:
+      flywheelotel-gomod-all:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    open-pull-requests-limit: 10
+    assignees: ["mrz1836"]
+    labels: ["chore", "dependencies", "gomod"]
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    cooldown:
+      default-days: 3
+      semver-patch-days: 3
+      semver-minor-days: 7
+      semver-major-days: 14
+      exclude: ["github.com/mrz1836/*"]
+
+  # ──────────────────────────────────────────────────────────────
   # 2. GitHub Actions Workflows
   # ──────────────────────────────────────────────────────────────
   - package-ecosystem: "github-actions"

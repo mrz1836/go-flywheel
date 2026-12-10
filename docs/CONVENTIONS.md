@@ -153,6 +153,33 @@ code, and only a signal the process cannot catch does that.
 
 <br>
 
+## A second module: `flywheelotel`
+
+The repository holds two Go modules. The root is the core, `github.com/mrz1836/go-flywheel`. The
+`flywheelotel/` directory is `github.com/mrz1836/go-flywheel/flywheelotel`, the OpenTelemetry support, with
+its own `go.mod` and `go.sum`, so the core never depends on OpenTelemetry. A root test,
+`TestCoreImportsNoOpenTelemetry`, fails if any package or test of the core, under any build tag, comes to
+import it; the module's `TestPackageImportsOnlyTheOpenTelemetryAPI` fails if the module's own package comes to
+depend on an SDK or an exporter.
+
+- **It builds against this checkout's core.** Its `go.mod` requires a released core and replaces it with
+  `../`, so a change to the core runs the module's tests in the same pull request. A consumer's build ignores
+  a dependency's replace and resolves the required release. No `go.work` is needed, and `.gitignore` keeps
+  one from being committed.
+- **Root commands stop at its boundary.** `go test ./...`, `go vet ./...`, `golangci-lint run ./...` and
+  `go doc` from the root do not enter it. Run them from inside `flywheelotel/`, as the gates below and
+  `scripts/cohesion-check.sh` do. `magex test`, `test:race`, `lint` and `format:fix` already walk every
+  module.
+- **CI runs it in its own workflow,** `.github/workflows/flywheelotel.yml` (repo-owned, like the PostgreSQL
+  one): `go mod tidy -diff`, `go vet` and `go test -race` inside the module. Dependabot watches its
+  `go.mod` as a separate directory.
+- **It is tagged on its own,** as `flywheelotel/vX.Y.Z`, and released after the core. When a module change
+  needs a core change, the order is: tag the core, raise the module's require to that tag
+  (`go get github.com/mrz1836/go-flywheel@vX.Y.Z` inside `flywheelotel/`, then `go mod tidy`), merge, then tag
+  the module. The replace stays.
+
+<br>
+
 ## Verifying cohesion
 
 Cohesion is a property you prove, not eyeball. It has two layers.
@@ -165,7 +192,8 @@ works:
 
 - `go doc ./...` is invalid — `go doc` rejects the wildcard (*too many periods*). Use a per-package
   loop: `go doc .` (the facade), then `go doc ./internal/core` and `./internal/node` (the implementation
-  behind it), then `./config`, `./observers`, `./workers`, `./cmd/flywheel`.
+  behind it), then `./config`, `./observers`, `./workers`, `./cmd/flywheel`, and `go doc .` from inside
+  `flywheelotel/`, a module of its own.
 - `go doc` has no build-tag support (no `-tags` flag, and `GOFLAGS=-tags` is ignored), so it cannot
   reach a package that is entirely behind a build tag. The `loadtest` package is proven with
   `go build -tags=loadtest ./loadtest/...` instead.
@@ -187,6 +215,8 @@ golangci-lint run --build-tags=loadtest ./loadtest/...
 export FLYWHEEL_TEST_DATABASE_URL="postgres://$USER@localhost:5432/flywheel_test?sslmode=disable"
 export FLYWHEEL_REQUIRE_POSTGRES=1
 go test -tags=integration -race -count=1 ./...
+# The flywheelotel module, from inside it (root commands stop at a nested module):
+(cd flywheelotel && go mod tidy -diff && go vet ./... && go test -race -count=1 ./... && golangci-lint run ./...)
 # The secret scan CI runs — gitleaks specifically, not the full `go-pre-commit run lint`,
 # which fails on this repo by a known pre-existing rss_*.go GOOS collision, unrelated to any change:
 go-pre-commit run gitleaks --all-files
