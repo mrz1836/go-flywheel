@@ -2758,6 +2758,7 @@ command, the config reference, and the macOS launchd setup.
 - **Cookbook** – Enqueue recipes for deduplication, joining an in-flight job, side-effect correlation, and recording who enqueued a job in [`docs/COOKBOOK.md`](docs/COOKBOOK.md)
 - **Integrating** – Building dashboards and external platforms on the runtime's data, and upgrading an existing database, in [`docs/INTEGRATING.md`](docs/INTEGRATING.md)
 - **Runbook** – Operating the runtime and reading its metrics in [`docs/RUNBOOK.md`](docs/RUNBOOK.md)
+- **Compatibility** – What a release may change, how deprecations and changed defaults are announced, and the API report every pull request gets, in [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)
 - **OpenTelemetry** – Traces from enqueue to worker, the attempt metrics and the queue gauges, in the [`flywheelotel`](flywheelotel/README.md) package
 - **Tuning** – Sizing the knobs from measured numbers in [`docs/TUNING.md`](docs/TUNING.md)
 - **Dashboards** – An importable Grafana dashboard over the metrics in [`docs/dashboards/`](docs/dashboards/)

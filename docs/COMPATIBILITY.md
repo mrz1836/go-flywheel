@@ -1,0 +1,243 @@
+# Compatibility
+
+What go-flywheel promises across releases: what an upgrade may change, how long a deprecated API stays,
+and how a changed default is announced. A host reads it to know what an upgrade can break. A
+contributor reads it to know what a change owes before it ships.
+
+The module is on the v0 line. Go's module rules let a v0 release change anything; this module holds
+itself to more than that, as set out below.
+
+<br>
+
+## Contents
+
+- [What is covered](#what-is-covered)
+- [What is not covered](#what-is-not-covered)
+- [What a release may change](#what-a-release-may-change)
+- [Deprecating an API](#deprecating-an-api)
+- [Changing a default](#changing-a-default)
+- [A change that can't be staged](#a-change-that-cant-be-staged)
+- [Supported versions](#supported-versions)
+- [The schema](#the-schema)
+- [Release notes](#release-notes)
+- [The API report on every pull request](#the-api-report-on-every-pull-request)
+
+<br>
+
+## What is covered
+
+- **The Go API of every package a host can import:** `flywheel` (the module root), `config`,
+  `observers`, `workers`, `flywheeltest`, `flywheeltest/executortest`, `pgxexec`, and `flywheelotel`.
+  That is every exported name, its signature, its struct fields and methods, and the behavior its
+  documentation states.
+- **The columns [the data contract](INTEGRATING.md#tables-and-columns) lists as stable** for direct SQL.
+- **The CLI's commands, flags and config keys,** and the field names of its `--json` output.
+- **Metric names and their labels:** the Prometheus names in `observers`, and the OpenTelemetry instrument
+  names and attribute keys in `flywheelotel`.
+- **The [`jobs:` and `flywheel:` prefixes](CONVENTIONS.md#error-and-log-prefixes-jobs-and-flywheel)** of
+  error and log messages, and the `Err` sentinels callers match with `errors.Is`. Operators `grep` for the
+  prefixes, and code branches on the sentinels.
+
+<br>
+
+## What is not covered
+
+- **`internal/`.** Go forbids importing it from outside the module. Everything a host can reach of it, it
+  reaches through the root package, which is covered.
+- **The `loadtest` package and the programs under `examples/`.** They are tools and illustrations, not
+  APIs.
+- **The CLI's human-readable output:** table layouts, column widths, wording. A script reads `--json`.
+- **Message text after the prefix.** The prefix and the sentinel are the contract; the sentence after
+  them may be reworded to say something more clearly.
+- **Index names and shapes, and the columns the data contract does not list.**
+
+**What "compatible" means for Go code.** As with Go's own compatibility promise, a few uses of an API can
+break in a release that is compatible by these rules. Avoid them in code that should upgrade cleanly:
+
+- **An unkeyed struct literal,** one that lists values without field names, stops compiling when a field
+  is added. Name the fields: `flywheel.RetryOpts{Force: true}`.
+- **Embedding one of this module's types** in your own, or **a dot import**, can collide with a field,
+  method or name a release adds.
+- **Code that depends on a type's exact layout or method set** through reflection or `unsafe`.
+
+**Interfaces never gain a method.** Every exported interface in this module is one a host implements, or
+satisfies with a value of its own: `Worker` and the optional interfaces a worker may add (`Retryable`,
+`Classifier`, `Defaults`, `Timeouter`, and the rest), `Observer`, `observers.MetricsRecorder`, `Limiter`,
+`HTTPDoer`, `Driver`, the `Executor` family, `SQLConn`, `pgxexec.Querier`, and `executortest.Binder`. A
+new method would break every implementation, so a new capability goes in a new optional interface, which
+the runtime detects with a type assertion: `DialectProvider` extends `Executor` that way.
+
+**Types from other modules follow their own promise.** Some signatures carry types this module does not
+own: `*gorm.DB`, pgx's types, and `FakeHTTPDoer`, which is go-foundation's `testutil.FakeHTTPDoer` under
+this module's name. This promise covers which of those types an API takes or returns, not the types'
+own APIs.
+
+**OpenTelemetry's messaging attributes follow upstream.** The span attributes `flywheelotel` takes from
+OpenTelemetry's messaging conventions are at Development stability there, so when the pinned conventions
+move to a version that renames one, the release follows the rename and lists it under Changed. The
+`flywheel.*` attributes and the metric names stay covered as above.
+([`flywheelotel`'s README](../flywheelotel/README.md#semantic-conventions) has the pinned version.)
+
+<br>
+
+## What a release may change
+
+- **A patch release** (`v0.43.1`) fixes bugs. It removes nothing, changes no signature, and changes no
+  default.
+- **A minor release** (`v0.44.0`) may:
+  - add to the API;
+  - deprecate an API, [as below](#deprecating-an-api);
+  - change a default, with a release-note entry that says how to keep the old behavior
+    ([below](#changing-a-default));
+  - remove an API that was deprecated in an earlier minor release, so a host always gets at least one
+    minor release of warning;
+  - make [a change that can't be staged](#a-change-that-cant-be-staged), with the extra steps that needs.
+
+A removal is allowed from the next minor release on, never required: a deprecated API that costs
+nothing to keep can stay.
+
+<br>
+
+## Deprecating an API
+
+1. **Mark it.** Add a `// Deprecated:` paragraph to its doc comment that says why, and names the
+   replacement. `staticcheck` (check SA1019, in golangci-lint's default set) then flags every remaining
+   use, in a host's code and in this module's.
+2. **Mark the forwarder too.** An API declared in `internal/core` or `internal/node` is exported through a
+   forwarder in the root package, and godoc shows the forwarder's comment, not the core one's. Both carry
+   the paragraph. The forwarder's call to the deprecated core API is itself a use, so it carries
+   `//nolint:staticcheck // forwards a deprecated function under its own deprecation`.
+3. **Keep the forwarder until the removal.** `TestFacadeForwardsEveryExportedSymbol` fails while a core
+   symbol has no forwarder, so the removal deletes both in one change.
+4. **Say so in the release notes,** under Deprecated: what, why, and a one-line migration.
+
+**Example: `ListActiveByKind`.** It was deprecated in v0.26.0, so it could be removed from v0.27.0 on. The
+forwarder reads:
+
+```go
+// ListActiveByKind returns the non-terminal jobs of a kind, each with its args.
+//
+// Deprecated: ListActiveByKind is unbounded by contract and returns args; use
+// InsertOpts.UniqueActiveKey, which answers the same question with one index
+// probe.
+func ListActiveByKind(ctx context.Context, db *gorm.DB, kind string) ([]JobArgsView, error) {
+	return core.ListActiveByKind(ctx, db, kind) //nolint:staticcheck // forwards a deprecated function under its own deprecation
+}
+```
+
+Its release-note lines, the one that deprecates it and the one that removes it:
+
+> **Deprecated:** `ListActiveByKind`, which loads every in-flight job of a kind with its args to answer
+> "is there one already?". Set `InsertOpts.UniqueActiveKey` on the insert instead: it answers the same
+> question with one index probe.
+
+> **Removed:** `ListActiveByKind`, deprecated since v0.26.0. Use `InsertOpts.UniqueActiveKey`.
+
+<br>
+
+## Changing a default
+
+A default is what a host gets without asking for it. A minor release may change one when the new
+behavior is better for nearly everyone, and the release notes list it under **Changed** with what
+changed, why, and how to keep the old behavior. A change no setting can undo is not a changed default:
+it is [a change that can't be staged](#a-change-that-cant-be-staged).
+
+**Examples.** v0.43.0 changed two defaults. Written to this rule, their entries read:
+
+> **Changed: the lease sweep waits out a grace before reclaiming.** A lease is reclaimed only once it
+> has been expired for `DriverOpts.ReclaimGrace`, 60 seconds by default, so a job whose runner is healthy
+> but could not renew through a database outage or failover is not reclaimed, and run twice, when the
+> database comes back. A job whose process really died is recovered that much later. To keep the old
+> behavior, set `ReclaimGrace` to a negative value (`-1`) in the options of
+> `NewPostgresDriverWithOptions` or `NewSQLiteDriverWithOptions`.
+
+> **Changed: a worker's validation error is not retried.** A worker error that wraps `ErrValidation` is
+> classified `ErrorValidation` and discards the job, since retrying cannot fix invalid input. To keep
+> retrying it, give the worker a `Classifier`, whose class replaces the default:
+>
+> ```go
+> func (w *InvoiceWorker) Classify(err error) flywheel.ErrorClass {
+>     if errors.Is(err, flywheel.ErrValidation) {
+>         return flywheel.ErrorTransient
+>     }
+>     return "" // the runtime's default class
+> }
+> ```
+
+<br>
+
+## A change that can't be staged
+
+Some changes can't keep the old form working beside the new one for a release, such as replacing a type
+that nearly every signature takes. Such a change still ships in a minor release, and it brings:
+
+- **an adapter or shim** that keeps existing code working, wherever one can be written;
+- **a tool that rewrites calling code,** where the change is mechanical;
+- **a migration guide** in `docs/`, linked from the release notes;
+- **an announcement in the previous minor release's notes,** so no host meets it unwarned.
+
+<br>
+
+## Supported versions
+
+- **Go:** the version on `go.mod`'s `go` line, or later.
+- **PostgreSQL:** the major versions the integration suite runs on in CI, 17 and 18
+  (`.github/workflows/integration-postgres.yml`).
+- **SQLite:** 3.35 or later, the first with `RETURNING`. An older library is refused with
+  `ErrSQLiteTooOld`.
+
+Raising a minimum, which includes dropping a PostgreSQL major version from that list, is announced in the
+notes of the minor release before the one that raises it. When a dependency's security fix forces a newer
+Go sooner than that, the raise ships when it must, and its notes say why.
+
+<br>
+
+## The schema
+
+A release that changes the schema only adds to it: a new table, or a column that is nullable or carries
+a default. [Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database) lists what each
+release adds and how to apply it, and it is part of this promise: a database migrated for a release keeps
+working with the previous release's binaries.
+
+<br>
+
+## Release notes
+
+Each release's notes have two parts:
+
+- **A hand-written section at the top,** in this order: **Changed** (defaults and behavior), **Deprecated**,
+  **Removed**, and the announcements for the next release. The maintainer who tags the release writes it
+  from the lines each pull request drafts: a pull request that changes a default, deprecates, removes, or
+  raises a minimum drafts its release-note line in its description, under Impact / Risk.
+- **The generated list of commits** below it, which the release tooling writes.
+
+A release with none of these has no hand-written section.
+
+<br>
+
+## The API report on every pull request
+
+Every pull request runs the **API compatibility report** (`.github/workflows/api-compat.yml`). Its job
+summary lists the incompatible and compatible changes to the exported Go API in two sections: the pull
+request's own changes, and everything since the latest release tag, which is what the next release would
+carry. An incompatible change is a warning, not a failure: the reviewer checks it against this policy.
+The job fails only when it cannot produce the report, so a broken run never reads as "no changes".
+
+**`internal/core` and `internal/node` appear in it.** The root package re-exports most of its types from
+them through aliases (`DriverOpts = core.DriverOpts`), and the comparison tool,
+[`apidiff`](https://pkg.go.dev/golang.org/x/exp/cmd/apidiff), matches a type from another package by its
+name alone. A field removed from `core.DriverOpts`, or one whose type changed, is invisible in a diff of
+the root package; it shows only in a diff of `internal/core`. Every symbol those two packages export is public through the root package (the
+facade test holds that), so their entries are as real as the root's.
+
+**Run it locally** against any tag, branch or commit. It compares the working tree, uncommitted edits
+included:
+
+```bash
+./scripts/api-compat.sh v0.43.0
+./scripts/api-compat.sh "This branch=origin/master" v0.43.0
+```
+
+**What it can't see** stays with the reviewer: the CLI, metric names, columns, message prefixes, and
+behavior, defaults included. A type moved into another package and aliased back under its old name is
+reported as changed, though code that uses it still compiles.

@@ -1114,7 +1114,7 @@ maintenance loop can call `Scheduler.RollupStats(ctx)` instead of the activity.
 ### Stability tiers
 
 1. **The Go API is stable.** Every function, type, and field this guide names is covered by the module's
-   compatibility promise.
+   [compatibility promise](COMPATIBILITY.md).
 2. **The columns documented below are stable for direct SQL.** Their names, types, and meaning will not
    change without a major version.
 3. **Everything else is internal**: other columns, index names and shapes, the histogram encoding beyond
