@@ -528,7 +528,7 @@ func (c *Client) stampFor(ctx context.Context, kind string, opts InsertOpts, ori
 		Source:       origin.source,
 		ParentJobID:  derefString(opts.Parent),
 		PeriodicSlug: origin.periodicSlug,
-	}, opts.Tags, opts.Metadata, requestID)
+	}, opts.Tags, opts.Metadata, requestID, traceContext{})
 }
 
 // buildRow constructs the jobs row for one enqueue from kind, payload, and opts:

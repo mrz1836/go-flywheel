@@ -22,8 +22,13 @@ type dispatchInput struct {
 	ParentJobID *string
 	EnqueuedAt  time.Time
 	Tags        []string
-	Logger      *slog.Logger
-	RunID       string
+	// Metadata is the claimed metadata, shared with the RawJob, never copied.
+	Metadata []byte
+	// QueueWait is how long the attempt waited for a worker, as its run row
+	// records it; a Middleware reads it on the Attempt.
+	QueueWait time.Duration
+	Logger    *slog.Logger
+	RunID     string
 	// Progress is the attempt's progress sink, which the Job carries for
 	// SetProgress and the heartbeat writes from.
 	Progress *progressSink
@@ -150,6 +155,7 @@ func Register[A Args](reg *Registry, w Worker[A]) {
 				ParentJobID: in.ParentJobID,
 				EnqueuedAt:  in.EnqueuedAt,
 				Tags:        in.Tags,
+				Metadata:    in.Metadata,
 				Logger:      in.Logger,
 				RunID:       in.RunID,
 				progress:    in.Progress,

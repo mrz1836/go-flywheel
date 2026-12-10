@@ -13,6 +13,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"time"
 
@@ -211,6 +212,19 @@ type Job[A Args] struct {
 	// snooze, or an InsertOpts.ScheduleAt moves when the job runs, not this.
 	EnqueuedAt time.Time
 	Tags       []string
+	// Metadata is the job's metadata object as the claim returned it: the keys
+	// its insert stored (InsertOpts.Metadata or FollowUp.Metadata, and an
+	// InsertHook's), the request id under MetadataKeyRequestID, and the trace
+	// context a follow-up inherits under MetadataKeyTraceParent and
+	// MetadataKeyTraceState. It is "{}" for a job inserted with none of these,
+	// and may be empty for a row written outside the runtime or on a Job the
+	// Runner did not build.
+	//
+	// It is read-only. It shares the bytes the claim returned rather than copying
+	// them, so a worker that changes it changes what every other reader of this
+	// attempt sees, and nothing a worker writes to it is stored. Read one key with
+	// MetadataValue, or unmarshal it once to read several.
+	Metadata json.RawMessage
 	// Logger is RunnerConfig.Logger (slog.Default when unset) carrying the
 	// attempt's fields under the keys the slog observer's lines use: job_id,
 	// kind, queue, run_id, attempt, and max_attempts, plus request_id when the
@@ -229,6 +243,17 @@ type Job[A Args] struct {
 	// progress carries SetProgress's reports to the attempt's heartbeat. It is
 	// nil on a Job the Runner did not build, which makes SetProgress a no-op.
 	progress *progressSink
+}
+
+// MetadataValue returns the value stored under key in the job's metadata,
+// decoded as encoding/json decodes a value into an any: a string, a float64, a
+// bool, nil, a []any, or a map[string]any. ok is false when the key is absent,
+// or when Metadata is empty or not a JSON object.
+//
+// It decodes Metadata on every call and keeps nothing, so a worker that reads
+// several keys unmarshals Metadata once instead.
+func (j *Job[A]) MetadataValue(key string) (any, bool) {
+	return metadataValue(j.Metadata, key)
 }
 
 // RawJob is a claimed jobs row as the Driver returns it, before the Runner
@@ -265,9 +290,12 @@ type RawJob struct {
 	// ScheduledAt is when this attempt became claimable. A retry or a snooze
 	// moves it forward, so it is not the enqueue time.
 	ScheduledAt time.Time
-	// Metadata is the raw jobs.metadata JSON blob. The Runner uses it to
-	// thread request_id through to the worker's ctx and slog attrs; workers
-	// generally read the value via [ctxutil.RequestIDFrom] rather than parsing it.
+	// Metadata is the raw jobs.metadata JSON blob. The Runner threads its
+	// request_id through to the worker's ctx and slog attrs, hands the whole
+	// object to the worker as Job.Metadata and to every Middleware as
+	// Attempt.Metadata, and the finalize reads its trace context for the
+	// follow-ups and barrier continuation it inserts. A worker reads the request
+	// id via [ctxutil.RequestIDFrom] rather than parsing it.
 	Metadata []byte
 }
 
@@ -355,6 +383,12 @@ type FollowUp struct {
 	// Tags and Metadata are stored on the child as InsertOpts.Tags and
 	// InsertOpts.Metadata are, under the same limits; the child's request id is
 	// the finishing job's. A refused one fails the finalize that returns it.
+	//
+	// The child also inherits the finishing job's trace context, its
+	// MetadataKeyTraceParent and MetadataKeyTraceState, unless Metadata or the
+	// Runner's InsertHook sets either key; the two are inherited together or not
+	// at all. An inherited key never fails the finalize: one that would push the
+	// merged object past MaxMetadataBytes is left out.
 	Tags     []string
 	Metadata map[string]any
 }
@@ -446,5 +480,9 @@ type InsertOpts struct {
 	// InsertHook, which override its own. A merged object larger than
 	// MaxMetadataBytes, or one JSON cannot encode, fails the insert with a
 	// *ValidationError naming "metadata", and nothing is written.
+	//
+	// The worker reads it back as Job.Metadata. MetadataKeyTraceParent and
+	// MetadataKeyTraceState are the W3C trace context's keys: the job's
+	// follow-ups and barrier continuation inherit them (see FollowUp.Metadata).
 	Metadata map[string]any
 }

@@ -62,6 +62,8 @@ type (
 	AuditOrder            = core.AuditOrder
 	AuditPage             = core.AuditPage
 	AuditTarget           = core.AuditTarget
+	Attempt               = core.Attempt
+	AttemptFunc           = core.AttemptFunc
 	Barrier               = core.Barrier
 	BarrierView           = core.BarrierView
 	Baseline              = core.Baseline
@@ -146,6 +148,7 @@ type (
 	ListRunLogsParams     = core.ListRunLogsParams
 	ListRunningParams     = core.ListRunningParams
 	ListRunsParams        = core.ListRunsParams
+	Middleware            = core.Middleware
 	MigrateOpts           = core.MigrateOpts
 	Node                  = node.Node
 	NodeConfig            = node.NodeConfig
@@ -301,6 +304,9 @@ const (
 	MaxTags                  = core.MaxTags
 	MaxTreeDepth             = core.MaxTreeDepth
 	MaxTreeNodes             = core.MaxTreeNodes
+	MetadataKeyRequestID     = core.MetadataKeyRequestID
+	MetadataKeyTraceParent   = core.MetadataKeyTraceParent
+	MetadataKeyTraceState    = core.MetadataKeyTraceState
 	OutcomeCancelled         = core.OutcomeCancelled
 	OutcomeCrashed           = core.OutcomeCrashed
 	OutcomeError             = core.OutcomeError

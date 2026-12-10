@@ -1319,6 +1319,32 @@ Rollup hours are UTC hours. `StatsSeries` sums them into calendar days in any zo
 number of hours (a day across a DST change is 23 or 25 hours); a half-hour zone such as `Asia/Kolkata` is
 refused for day buckets.
 
+### Metadata keys the runtime reads
+
+A job's metadata object is the producer's: `InsertOpts.Metadata`, a `FollowUp`'s, and an `InsertHook`'s
+keys, which a worker reads back as `Job.Metadata` and `GetJob` returns. Three keys are the runtime's:
+
+| Key | Constant | Set by | Read by |
+|---|---|---|---|
+| `request_id` | `MetadataKeyRequestID` | the insert: `InsertOpts.RequestID`, else the inserting context's. No caller or hook can set it | the Runner, onto the worker's context and `Job.Logger` |
+| `traceparent` | `MetadataKeyTraceParent` | the host, usually through an `InsertHook` | the finalize, which copies it forward; a tracing middleware |
+| `tracestate` | `MetadataKeyTraceState` | the host, beside `traceparent` | as `traceparent` |
+
+What a new job takes from the job that caused it:
+
+| New job | `request_id` | `traceparent` and `tracestate` |
+|---|---|---|
+| A worker's follow-up (`Result.FollowUps`) | the finishing job's | the finishing job's, unless the follow-up's metadata or the Runner's hook sets either key |
+| A barrier continuation a child's finalize fires | the finishing child's | the finishing child's, unless the Runner's hook sets either key |
+| A barrier continuation the lease sweep fires | the sweep's context's, usually none | none |
+| A continuation `CancelJob` or `CancelByParent` fires | the control's context's | none |
+| A periodic fire | the Scheduler's context's, usually none | none: it starts a new trace |
+| A retry, a snooze, a replay | its own: a job's metadata never changes | its own |
+
+The two trace keys travel together, and each is inherited only as a string of 1 to 512 bytes. They count
+toward `MaxMetadataBytes`, but never fail a finalize: a follow-up they would push past the limit is inserted
+without them. The finalize decodes them only when it inserts a row.
+
 <br>
 
 ## The read APIs

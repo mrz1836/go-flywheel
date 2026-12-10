@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"strings"
 
 	founddb "github.com/mrz1836/go-foundation/db"
@@ -325,7 +326,16 @@ var (
 	errRunnerCancelOnLostClaimNeedsHeartbeat = errors.New(
 		"jobs: runner config: CancelOnLostClaim needs the lease heartbeat, and HeartbeatInterval is negative",
 	)
+	// errRunnerMiddleware is returned, wrapped with the entry's index, for a nil
+	// RunnerConfig.Middleware entry or one that returns a nil AttemptFunc, which
+	// would otherwise panic on the first attempt, far from the mistake.
+	errRunnerMiddleware = errors.New("jobs: runner config")
 )
+
+// errForeignAttempt is what the end of a middleware chain returns when a
+// middleware calls next with an Attempt the Runner did not build: there is no
+// claimed job behind it to run.
+var errForeignAttempt = errors.New("jobs: middleware called next with an Attempt the Runner did not build")
 
 // errWorkerPanicked wraps a recovered worker panic.
 var errWorkerPanicked = errors.New("jobs: worker panicked")
@@ -350,6 +360,13 @@ func (e *panicError) Error() string { return fmt.Sprintf("%s: %v", errWorkerPani
 
 // Unwrap exposes errWorkerPanicked for errors.Is.
 func (e *panicError) Unwrap() error { return errWorkerPanicked }
+
+// recoveredPanic builds the error a recovered panic is recorded as. It is called
+// from the deferred function that recovered rec, so the stack it captures still
+// holds the frames that panicked.
+func recoveredPanic(rec any) *panicError {
+	return &panicError{value: rec, stack: truncate(string(debug.Stack()), maxPanicStack)}
+}
 
 // SchedulerConfig validation errors returned by NewScheduler and
 // NewSchedulerWithConfig.

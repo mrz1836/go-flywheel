@@ -29,8 +29,9 @@ type JobDetail struct {
 	// so they were left in the database and Args is nil.
 	ArgsOmitted bool `json:"args_omitted,omitempty"`
 	// Metadata is the job's metadata object as stored: the request id it was
-	// enqueued under, the producer's keys, and an insert hook's (see InsertOpts).
-	// It is {} when the stored value is empty or NULL.
+	// enqueued under, the producer's keys, an insert hook's (see InsertOpts),
+	// and the trace context a follow-up inherited (see FollowUp.Metadata). It is
+	// {} when the stored value is empty or NULL.
 	Metadata json.RawMessage `json:"metadata"`
 	// UniqueKey and UniqueActiveKey are the job's unique keys, empty when unset.
 	UniqueKey       string `json:"unique_key,omitempty"`
