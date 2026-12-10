@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -295,4 +296,28 @@ func ExampleSchedulerConfig_periodics() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	_ = node.Run(ctx)
+}
+
+// ExampleJob_EffectKey keys a provider call on the job, so every attempt of the
+// job sends the same Idempotency-Key and the provider applies the charge once.
+func ExampleJob_EffectKey() {
+	// A worker receives its job from the runner; this one is built by hand.
+	job := &flywheel.Job[EmailArgs]{ID: "01J0EXAMPLEJOB", Kind: "email.send"}
+
+	req, err := http.NewRequest(http.MethodPost, "https://provider.example/charges", http.NoBody)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	req.Header.Set("Idempotency-Key", job.EffectKey("charge"))
+
+	fmt.Println(req.Header.Get("Idempotency-Key"))
+	// The same job, the same effect, the same key on a later attempt.
+	fmt.Println(job.EffectKey("charge") == req.Header.Get("Idempotency-Key"))
+	// Another effect of the same job has a key of its own.
+	fmt.Println(job.EffectKey("welcome-email"))
+	// Output:
+	// 01J0EXAMPLEJOB:charge
+	// true
+	// 01J0EXAMPLEJOB:welcome-email
 }

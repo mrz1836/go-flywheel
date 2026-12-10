@@ -83,19 +83,36 @@ The runtime guarantees exactly-once **state advance** (the job moves forward onc
 completed" and "the finalize committed."
 
 **A worker performing a non-idempotent external operation must make it idempotent** — and the runtime
-hands you the key to do it. `Job.RunID` is a unique, pre-allocated identifier for the attempt, stable
-across the attempt's whole lifetime. Use it as the idempotency key on the external request, the
-conditional-write predicate, or the dedup check:
+hands you the key to do it. `Job.EffectKey(name)` returns `Job.ID + ":" + name`. It is the same on every
+attempt of the job: a retry after an error, a snooze, a reclaim after a crash, a forced retry and a replay
+all run the same job, so they all carry the same key. Use it as the idempotency key on the external
+request, the conditional-write predicate, or the dedup check:
 
 - An idempotency key on the outbound request (most payment and messaging APIs accept one) — pass
-  `Job.RunID`.
-- A conditional write — insert a row keyed by `Job.RunID`, and let a unique-constraint violation tell you
-  the side effect already happened on a prior attempt.
-- A dedup check before the call — look up `Job.RunID` in your own ledger; skip if present.
+  `Job.EffectKey("charge")`, with a constant name for each effect, so one job can key several.
+- A conditional write — insert a row keyed by `Job.EffectKey(...)`, and let a unique-constraint violation
+  tell you the side effect already happened on a prior attempt.
+- A dedup check before the call — look up `Job.EffectKey(...)` in your own ledger; skip if present.
 
-Because the run stub is committed before the worker body, a row you write during the attempt may set its
-foreign key to `Job.RunID` safely — the `job_runs` row already exists. That is the seam the checklist
-below points at.
+**Do not use `Job.RunID` as the key.** `RunID` is the id of this attempt's `job_runs` row, and every attempt
+gets a new one. A retry after a crash between the call and the finalize carries a different `RunID`, so the
+provider, or your unique constraint, sees a new key and the effect happens again. `RunID` is for linking a
+record to the attempt that made it, and for logs. Because the run stub is committed before the worker body,
+a row you write during the attempt may set its foreign key to `Job.RunID` safely — the `job_runs` row
+already exists.
+
+**Keys follow the job.** A forced retry of a finished job (`RetryJobWithOptions` with `Force`) and a replay
+re-run the same job, so they reuse its keys: one job, one effect. To repeat an effect on purpose, enqueue a
+new job; a new job has new keys. A provider keeps an idempotency key only for so long (often 24 hours), and a
+request after that is a new request. For an effect that must never repeat, keep your own ledger with a unique
+constraint on the `EffectKey` and consult it too.
+
+**Insert first, then call.** Two attempts of one job can run at once: a reclaim does not stop the old
+worker, and `RetryOpts.AllowRunning` re-queues a job whose attempt is still running. A ledger you check
+before the call (look, find nothing, call) lets both attempts through. Insert the ledger row first, under the
+unique constraint, and call only if your insert won; then mark the row done after the call. A row inserted
+but never marked done is an attempt that died mid-call, and the next attempt decides whether to call again
+(safe when the provider honors the key).
 
 **The lease is a liveness mechanism, not a mutual-exclusion primitive.** It answers "is the worker still
 alive?", not "is anyone else allowed to touch this?". With the heartbeat disabled or failing, a slow
@@ -137,16 +154,16 @@ runtime provides.
 
 | The effect | Why a re-run is possible | The seam to use |
 |---|---|---|
-| An external API call with a side effect (charge, send, provision) | The process can die after the call returns and before finalize commits | Pass `Job.RunID` as the request's idempotency key |
-| Writing a row from an external response | Same window; the write can repeat | Key the row on `Job.RunID` (unique) so the second write conflicts, or set a foreign key to it and dedup |
-| Recording that a side effect happened | The ledger write itself can repeat | Insert keyed by `Job.RunID`; a unique-constraint violation *is* the "already done" answer |
+| An external API call with a side effect (charge, send, provision) | The process can die after the call returns and before finalize commits | Pass `Job.EffectKey(name)` as the request's idempotency key |
+| Writing a row from an external response | Same window; the write can repeat | Key the row on `Job.EffectKey(name)` (unique) so the second write conflicts; set a foreign key to `Job.RunID` only to record which attempt wrote it |
+| Recording that a side effect happened | The ledger write itself can repeat | Insert keyed by `Job.EffectKey(name)` *before* the call; a unique-constraint violation *is* the "already done" answer |
 | Enqueuing follow-up work | A retried attempt re-enqueues | Give the follow-up a `UniqueKey`, or return it via `Result.FollowUps` so it is enqueued atomically inside the finalize (exactly once with the state advance) |
-| A multi-step external workflow | Any step's completion can outlive the finalize | Make each step individually idempotent on `Job.RunID`, or checkpoint progress in your own table keyed by `Job.RunID` |
+| A multi-step external workflow | Any step's completion can outlive the finalize | Make each step individually idempotent on its own `Job.EffectKey(step)`, or checkpoint progress in your own table keyed by it |
 | Mutating shared external state under a "lock" | The lease is liveness, not mutual exclusion | Do not rely on the lease; use a conditional/compare-and-swap write against the external system |
 
 The rule underneath the table: **the runtime makes the job's own state exactly-once for free; you make
-each external effect idempotent, and `Job.RunID` is the key you build that on.** A worker whose external
-effects are all idempotent on `Job.RunID` inherits end-to-end exactly-once behavior — the state advance
+each external effect idempotent, and `Job.EffectKey` is the key you build that on.** A worker whose external
+effects are all idempotent on `Job.EffectKey` inherits end-to-end exactly-once behavior — the state advance
 from the runtime, the side-effect deduplication from you.
 
 <br>

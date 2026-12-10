@@ -861,7 +861,7 @@ the sweep reclaims only running jobs, so nothing will finish that run. The
 **You do not need your own job-lifecycle table.** Every attempt already gets a row in `job_runs`, and
 that row has a stable id you can hang a foreign key off. Two fields are the whole seam:
 
-- **`Job.RunID`** — the `job_runs.id` for *this* attempt, handed to your worker before its body runs.
+- **`Job.RunID`** — the `job_runs.id` for *this* attempt, handed to your worker before its body runs. Every attempt gets a new one, so use it to correlate, not as an idempotency key; for an external call that must happen once, key it on `Job.EffectKey(name)`, which is the same on every attempt (see the [cookbook](docs/COOKBOOK.md)).
 - **`Result.Output`** — your structured record of what the attempt did, stored on `job_runs.output`
   and read back by `flywheel.ListRuns`.
 
@@ -873,7 +873,8 @@ func (w EnrichWorker) Work(ctx context.Context, job *flywheel.Job[EnrichArgs]) (
     }
 
     // A side-effect row correlated to the attempt that produced it. RunID is safe
-    // to reference: the run row is committed before your worker body starts.
+    // to reference: the run row is committed before your worker body starts. A
+    // retry has a RunID of its own; key an external call on job.EffectKey instead.
     w.db.Create(&SourceFetch{
         ID:       fetch.ID,
         Provider: fetch.Provider,

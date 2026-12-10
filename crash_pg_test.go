@@ -36,6 +36,20 @@ func TestSIGKILLLeavesTheClaimAndTheSweepRecoversItPostgres(t *testing.T) {
 	killARunnerMidAttempt(t, db, dsn)
 }
 
+// TestEffectKeyIsStableAcrossAttemptsPostgres is the PostgreSQL mirror of the
+// effect-key kill proof.
+func TestEffectKeyIsStableAcrossAttemptsPostgres(t *testing.T) {
+	t.Parallel()
+	effectKeyAcrossACrash(t, newCrashPostgres)
+}
+
+// TestEffectKeyStabilityPostgres is the PostgreSQL mirror of the stability test.
+func TestEffectKeyStabilityPostgres(t *testing.T) {
+	t.Parallel()
+	db, _ := newCrashPostgres(t)
+	effectKeyStability(t, db)
+}
+
 // TestDropConnectionsCutsOnlyTheTaggedProcess drops the child's server-side
 // connections and checks the test's own survive.
 func TestDropConnectionsCutsOnlyTheTaggedProcess(t *testing.T) {

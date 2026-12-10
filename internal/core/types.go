@@ -188,6 +188,8 @@ type Timeouter interface {
 }
 
 // Job is what a worker receives. RunID and Logger are injected by the Runner.
+// ID is the same on every attempt of a job, which makes it, and EffectKey built
+// on it, the stable identity of the work; RunID names one attempt.
 type Job[A Args] struct {
 	ID    string
 	Kind  string
@@ -216,8 +218,12 @@ type Job[A Args] struct {
 	// or by attempt, say whether the attempt was the job's last, and be read
 	// beside the runtime's own lines for the same attempt.
 	Logger *slog.Logger
-	// RunID is the pre-allocated job_runs.id for this attempt. A side-effect
-	// row may set its job_run_id to RunID safely — the run row already exists.
+	// RunID is the pre-allocated job_runs.id for this attempt, and it is new for
+	// every attempt: a retry, a snooze, a reclaim after a crash, a forced retry
+	// and a replay each get another. Use it to link a record to the attempt that
+	// made it, as a foreign key (the run row already exists) or in logs. Do not
+	// use it as an idempotency key: a retry would carry a different one and the
+	// effect would repeat. Use EffectKey for that.
 	RunID string
 
 	// progress carries SetProgress's reports to the attempt's heartbeat. It is

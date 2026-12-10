@@ -115,6 +115,7 @@ func TestCrashChild(t *testing.T) {
 		<-ctx.Done()
 		return nil
 	})
+	registerChargeScenario()
 	crashtest.RunChild(t)
 }
 
