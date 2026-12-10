@@ -55,6 +55,14 @@ cancellation (`context.WithoutCancel`), so a drain or a `SIGTERM` that cancels t
 mid-finalize does not roll back the outcome the worker already produced. Once finalize has persisted a
 result, the shutdown that arrives a millisecond later cannot lose it.
 
+**A worker's verdict is explicit, and its order is fixed.** A worker steers its job by what it returns. In
+order of precedence: a job cancelled under the attempt; `Result.Cancel`; `Result.Snooze`; a returned
+`flywheel.Cancel`, `flywheel.Snooze` or `flywheel.Permanent` error, found with `errors.As` so wrapping
+keeps it (Cancel first, then Snooze, then Permanent, when one error wraps several); then
+`ErrDecodeArgs`, the kind's `Classifier`, an `ErrValidation` default, and the timeout override. A snooze
+spends no attempt, and a zero or negative delay makes the job claimable at once. `Permanent` is not
+overridden by the `Classifier` or by a deadline.
+
 **Enqueue is idempotent under a unique key, and enqueue-in-transaction is atomic with your state.** An
 insert carrying `UniqueKey` collides with any job that bears that key, terminal or not, and returns
 `ErrAlreadyEnqueued` instead of creating a duplicate; `UniqueActiveKey` does the same only while a job is

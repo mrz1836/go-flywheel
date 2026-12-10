@@ -1587,7 +1587,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 		result.Cancel = true
 		finalErr = fmt.Errorf("%w: %w", ErrJobCancelled, workErr)
 	case workErr != nil:
-		finalErr = r.classify(entry, workErr, raw)
+		finalErr = r.finalError(entry, workErr, raw, &result)
 	}
 	// Finalize first, then report what was actually persisted. Emitting the
 	// outcome before the driver has applied it means a superseded attempt is
@@ -1798,6 +1798,37 @@ func (r *Runner) runWork(
 	return entry.dispatch(ctx, in)
 }
 
+// finalError turns a worker's error into the verdict the driver finalizes, and
+// sets result for the outcomes a returned error can ask for.
+//
+// A worker that set Result.Cancel or Result.Snooze itself keeps them, and
+// planFinalize's order applies, so the Result takes precedence over any error.
+// Otherwise an error carrying Cancel, Snooze or Permanent (Cancel first, then
+// Snooze, then Permanent) steers the job before classify runs, so neither the
+// worker's Classifier nor the deadline override reaches an outcome the worker
+// asked for by name.
+func (r *Runner) finalError(entry registryEntry, workErr error, raw RawJob, result *Result) error {
+	if !result.Cancel && result.Snooze == nil {
+		if outcome, ok := outcomeFromError(workErr); ok {
+			switch {
+			case outcome.cancel:
+				// Unclassified, like a cancel under the attempt: the run reads
+				// outcome cancelled with the message and no error class.
+				result.Cancel = true
+				return workErr
+			case outcome.snooze != nil:
+				// A snooze takes precedence over an error in planFinalize, so the
+				// error reaches only the run's error_message.
+				result.Snooze = outcome.snooze
+				return workErr
+			default:
+				return &classifiedError{cause: workErr, class: ErrorPermanent}
+			}
+		}
+	}
+	return r.classify(entry, workErr, raw)
+}
+
 // classify wraps a worker error with the Runner's verdict — the error class
 // (worker Classifier or transient) and the retry delay (worker Retryable or
 // the exponential backoff) — for the Driver to apply.
@@ -1806,11 +1837,21 @@ func (r *Runner) runWork(
 // Classifier would say: the worker never ran, so it has nothing to decide, and a
 // Classifier that reads every unknown error as transient would otherwise retry
 // bytes that can never decode until the attempt budget is spent.
+//
+// Otherwise a worker error wrapping ErrValidation defaults to validation, the
+// Classifier's class replaces that default, and an execution-timeout deadline
+// overrides both.
 func (r *Runner) classify(entry registryEntry, workErr error, raw RawJob) error {
 	class := ErrorTransient
 	if errors.Is(workErr, ErrDecodeArgs) {
 		class = ErrorValidation
 	} else {
+		// A worker's own ErrValidation is a validation failure, which retrying
+		// cannot fix. It is the default in place of transient, so a Classifier
+		// that returns a class still wins.
+		if errors.Is(workErr, ErrValidation) {
+			class = ErrorValidation
+		}
 		if entry.classifier != nil {
 			if c := entry.classifier.Classify(workErr); c != "" {
 				class = c

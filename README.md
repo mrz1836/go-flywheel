@@ -435,6 +435,20 @@ will never change. Fix the producer or the args type, then replay. A worker that
 type cannot decode declares `json.RawMessage` args and decodes inside `Work`, where its `Classifier`
 applies.
 
+**A worker can steer the runner by returning an error.** `flywheel.Permanent(err)` discards the job now,
+whatever attempts remain; `flywheel.Snooze(d)` reschedules it after `d` without spending an attempt, as
+`Result.Snooze` does; `flywheel.Cancel(err)` ends it as `cancelled`, as `Result.Cancel` does, with the
+message on the run. Each survives wrapping (`errors.As`), so a helper several calls deep can return one
+without the worker translating it. A zero or negative `Snooze` delay makes the job available at once. When
+several apply, the order is: a job cancelled under the attempt, `Result.Cancel`, `Result.Snooze`, a returned
+`Cancel`, `Snooze`, then `Permanent` (which the worker's `Classifier` and the timeout override do not
+change), then `ErrDecodeArgs`, the `Classifier`, and the timeout override. See the
+[cookbook](docs/COOKBOOK.md#8-stop-retrying-snooze-or-cancel-from-deep-inside-a-helper).
+
+**A worker's `ErrValidation` is not retried.** A worker error that wraps `ErrValidation` (or a
+`*ValidationError`) is classified `validation`, so the job is discarded instead of retried. A `Classifier`
+that returns a class for it wins, and a timeout still reads as `timeout`.
+
 **Drain is explicit.** `Stop` and `Drain` are safe before `Run`, concurrently with it, and after it
 returns:
 
