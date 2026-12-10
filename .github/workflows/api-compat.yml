@@ -1,0 +1,149 @@
+# ------------------------------------------------------------------------------------
+#  API Compatibility Report Workflow
+#
+#  Purpose: Report how a pull request changes the module's public Go API, so a
+#  reviewer sees an incompatible change at a glance and holds it to the compatibility
+#  policy (docs/COMPATIBILITY.md). The job summary has two sections: the pull
+#  request's own changes (its merge commit against the base branch), and everything
+#  since the latest release tag (what the next release would carry).
+#
+#  Report-only: an incompatible change is a warning annotation on a green job, since
+#  the policy allows planned removals and a reviewer decides. Failing to produce the
+#  report (the tool does not install, a tree does not load, no tag is reachable)
+#  fails the job, so a broken report never reads as "no changes".
+#
+#  The comparison is scripts/api-compat.sh, which runs the same way locally.
+#
+#  Repo-owned: like integration-postgres.yml, this file is deliberately NOT part of
+#  the synced fortress-* set and does not depend on .github/actions/*, which the sync
+#  also owns.
+#
+#  Hardening:
+#    - Default-deny permissions; the single job requests contents:read only
+#    - Third-party actions pinned to commit SHAs with human-readable version comments
+#    - Checkout runs without persisting credentials
+#    - Pinned runner image and an explicit job timeout
+#    - GOTOOLCHAIN=local: the toolchain in go.mod is used, never downloaded on demand
+#    - The manual run's base reaches the script through env, never the script's text
+#
+#  Triggers:
+#    - Pull requests
+#    - Manual: via workflow_dispatch, against the latest tag or a chosen base
+#
+#  Maintainer: @mrz1836
+#
+# ------------------------------------------------------------------------------------
+
+name: API compatibility
+
+# --------------------------------------------------------------------
+# Trigger Configuration
+#
+# No path filter, on purpose. If this job is made a required status check, it must
+# run on every pull request: GitHub treats a required check that never ran as
+# pending forever and blocks the merge. A documentation-only change costs one short
+# run.
+# --------------------------------------------------------------------
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Compare with this tag, branch or commit instead of the latest release tag"
+        required: false
+        default: ""
+        type: string
+
+# Security: Restrict default permissions (jobs must explicitly request what they need)
+permissions: {}
+
+# --------------------------------------------------------------------
+# Concurrency Control
+# --------------------------------------------------------------------
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ----------------------------------------------------------------------------------
+  # Public API report
+  #
+  # Workflow phases (each preserved as a step):
+  #   📥 Checkout code          → full history and tags, no credentials persisted
+  #   🐹 Set up Go              → version resolved from go.mod, no toolchain download
+  #   🔍 Report API changes     → scripts/api-compat.sh, to the log and the job summary
+  # ----------------------------------------------------------------------------------
+  report:
+    name: API compatibility report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # Required: checkout the source under comparison
+    env:
+      # Use the toolchain declared in go.mod; never fetch one mid-build. The script's
+      # pinned apidiff is built with it too, which is why that pin must not need a
+      # newer Go than go.mod's go line.
+      GOTOOLCHAIN: local
+
+    steps:
+      # --------------------------------------------------------------------
+      # Check out the code under comparison.
+      #
+      # fetch-depth 0 brings the full history and every tag. A shallow clone has
+      # neither the latest release tag nor the merge commit's first parent, so the
+      # script would have nothing to compare with.
+      # --------------------------------------------------------------------
+      - name: 📥 Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # --------------------------------------------------------------------
+      # Go toolchain
+      #
+      # actions/setup-go is used directly rather than ./.github/actions/setup-go-with-cache,
+      # for the reason integration-postgres.yml gives: that composite action is owned
+      # by the upstream sync. go-version-file keeps one source of truth.
+      # --------------------------------------------------------------------
+      - name: 🐹 Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # --------------------------------------------------------------------
+      # The report.
+      #
+      # On a pull request the checkout is the merge commit GitHub built for it, and
+      # its first parent is the base branch's tip, so HEAD^1 isolates exactly this
+      # pull request's changes. The second section compares with the latest release
+      # tag, or with the base a manual run names.
+      #
+      # The script writes the report only once it is complete, and exits non-zero
+      # when it cannot produce one, so this step fails rather than publishing a
+      # partial or empty report.
+      # --------------------------------------------------------------------
+      - name: 🔍 Report public API changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_INPUT: ${{ inputs.base }}
+        run: |
+          set -euo pipefail
+          bases=()
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            bases+=("This pull request=HEAD^1")
+          fi
+          if [ -n "${BASE_INPUT:-}" ]; then
+            bases+=("${BASE_INPUT}")
+          elif tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*')"; then
+            bases+=("${tag}")
+          else
+            echo "::error::No release tag is reachable from HEAD, so there is no release to compare with."
+            exit 1
+          fi
+
+          report="${RUNNER_TEMP}/api-compat.md"
+          ./scripts/api-compat.sh "${bases[@]}" > "${report}"
+          cat "${report}"
+          cat "${report}" >> "${GITHUB_STEP_SUMMARY}"
