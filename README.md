@@ -132,7 +132,7 @@ The runtime is built from focused, composable pieces:
 - **Job analytics for dashboards** — what is running now, what just finished, per-kind stats over any window, hourly and daily trends from rollups that outlive retention, and low-noise regression alerts ([docs/INTEGRATING.md](docs/INTEGRATING.md))
 - **Idempotent enqueue** — `jobs_unique_key` partial unique index dedupes work, and a collision names the job holding the key ([client.go](internal/core/client.go))
 - **Waiting on a job** — `WaitForJob` blocks until a job reaches a terminal state, polling with backoff under your deadline; joined with the job a collision names, a unit of work runs once for every caller that asks while it is in flight ([wait.go](internal/core/wait.go))
-- **Outbox pattern** — enqueue on the caller's own `*gorm.DB` transaction for exactly-once side effects ([client.go](internal/core/client.go))
+- **Outbox pattern** — enqueue on the caller's own pgx, `database/sql` or GORM transaction for exactly-once side effects: set `InsertOpts.Exec` (`pgxexec.Wrap(tx)`, `flywheel.WrapSQL(tx)`) or `InsertOpts.Tx` ([docs/DATABASE.md](docs/DATABASE.md))
 - **Follow-up jobs (DAG)** — workers return child jobs that are enqueued atomically ([types.go](internal/core/types.go))
 - **Bulk enqueue** — `InsertMany` writes N jobs in bounded, dialect-aware chunks, honoring the outbox transaction and per-row idempotency ([batch.go](internal/core/batch.go))
 - **Free-form routing** — a `ExecutorClass` label routes jobs to executor pools; empty is the wildcard ([types.go](internal/core/types.go))
@@ -215,7 +215,8 @@ func main() {
 	flywheel.Register(reg, Summarizer{})
 
 	// ② Enqueue work. Returns instantly — the caller never waits on the LLM.
-	//    (Pass InsertOpts.Tx to enqueue inside your own DB transaction.)
+	//    (Pass InsertOpts.Tx, or InsertOpts.Exec for pgx and database/sql, to
+	//    enqueue inside your own DB transaction.)
 	_, _ = flywheel.Insert(context.Background(), flywheel.NewClient(db),
 		SummarizeDoc{DocID: "42"}, flywheel.InsertOpts{})
 
@@ -2640,6 +2641,7 @@ command, the config reference, and the macOS launchd setup.
 
 - **API Reference** – Dive into the godocs at [pkg.go.dev/github.com/mrz1836/go-flywheel](https://pkg.go.dev/github.com/mrz1836/go-flywheel)
 - **Contract** – The exactly-once guarantees and their limits in [`docs/CONTRACT.md`](docs/CONTRACT.md)
+- **Database layers** – Enqueueing inside a pgx, `database/sql` or GORM transaction, and the dialect rules, in [`docs/DATABASE.md`](docs/DATABASE.md)
 - **Cookbook** – Enqueue recipes for deduplication, joining an in-flight job, side-effect correlation, and recording who enqueued a job in [`docs/COOKBOOK.md`](docs/COOKBOOK.md)
 - **Integrating** – Building dashboards and external platforms on the runtime's data, and upgrading an existing database, in [`docs/INTEGRATING.md`](docs/INTEGRATING.md)
 - **Runbook** – Operating the runtime and reading its metrics in [`docs/RUNBOOK.md`](docs/RUNBOOK.md)

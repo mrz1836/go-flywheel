@@ -406,24 +406,30 @@ type InsertOpts struct {
 	// the worker's ctx after it elapses. It overrides the worker's Timeouter and
 	// the runner's DefaultTimeout.
 	Timeout time.Duration
-	// Tx, when set, writes the job row on the caller's transaction (outbox).
+	// Exec, when set, writes the job row through the caller's executor — a pgx or
+	// database/sql transaction or pool, adapted by pgxexec.Wrap or WrapSQL — so
+	// the job commits or rolls back with the caller's own writes (outbox). Use it
+	// when the caller's data layer is not GORM; a GORM caller sets Tx. Setting
+	// both Exec and Tx is a *ValidationError.
 	//
-	// A keyed insert on Tx is ON CONFLICT DO NOTHING followed by one primary-key
-	// read-back of its own row, which is how it learns whether the row landed; an
-	// unkeyed insert on Tx is a plain INSERT. At READ COMMITTED, PostgreSQL's
-	// default, a unique-key collision therefore leaves the transaction usable: it
-	// comes back as an *AlreadyEnqueuedError while the caller's later writes and
-	// its commit still succeed — on PostgreSQL, where a failed INSERT would abort
-	// the transaction, as on SQLite.
-	//
-	// Under REPEATABLE READ or SERIALIZABLE, a collision with a holder that
-	// committed after the transaction took its snapshot cannot be skipped: it
+	// The insert is one INSERT … ON CONFLICT DO NOTHING RETURNING id, which is how
+	// it learns whether the row landed. At READ COMMITTED, PostgreSQL's default,
+	// a unique-key collision therefore leaves the transaction usable: it comes
+	// back as an *AlreadyEnqueuedError while the caller's later writes and its
+	// commit still succeed. Under REPEATABLE READ or SERIALIZABLE, a collision
+	// with a holder that committed after the transaction took its snapshot
 	// surfaces as PostgreSQL's serialization failure (SQLSTATE 40001), which such
-	// a caller already has to retry, and the retried transaction sees the holder
-	// and gets the *AlreadyEnqueuedError. And on PostgreSQL, a failure of the read
-	// that names the holder — a cancelled ctx, a statement timeout — aborts the
-	// transaction like any failed statement; the collision is still reported, and
-	// the caller's next statement or its commit fails.
+	// a caller already has to retry; the retried transaction sees the holder and
+	// gets the *AlreadyEnqueuedError. A failure of the read that names the holder
+	// aborts a PostgreSQL transaction like any failed statement; the collision is
+	// still reported.
+	Exec Executor
+	// Tx, when set, writes the job row on the caller's GORM transaction (outbox).
+	// It behaves exactly as Exec does, through an internal adapter over the
+	// handle's connection pool; use it when the caller's data layer is GORM.
+	// Setting both Tx and Exec is a *ValidationError.
+	//
+	// The isolation-level rules in Exec's comment apply unchanged.
 	Tx *gorm.DB
 	// RequestID, when non-empty, is stamped on the job's metadata so the
 	// Runner can thread it through ctx + slog on dequeue. Falls back to
