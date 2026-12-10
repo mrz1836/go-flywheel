@@ -263,13 +263,17 @@ func (r *Runner) renewOnce(ctx context.Context, raw RawJob, runID string, interv
 // host, a failover that drops packets) fails the renewal in time for the next
 // attempt instead of blocking the heartbeat past its tick.
 //
-// The SQLite driver runs without the bound: it has no network to hang, and a
+// A SQLite database runs without the bound: it has no network to hang, and a
 // cancelled statement makes database/sql discard its connection, which destroys
-// a bare `:memory:` database (see startHeartbeat's stop).
+// a bare `:memory:` database (see startHeartbeat's stop). It is recognised by the
+// runner's database as well as by the driver type, so a driver that wraps the
+// built-in one is not bounded either.
 func (r *Runner) renewLeaseBounded(
 	ctx context.Context, raw RawJob, expiresAt time.Time, interval time.Duration,
 ) (bool, error) {
-	if _, isSQLite := r.cfg.Driver.(*sqliteDriver); !isSQLite && interval > 0 {
+	_, isSQLiteDriver := r.cfg.Driver.(*sqliteDriver)
+	isSQLite := isSQLiteDriver || (r.cfg.DB != nil && r.cfg.DB.Name() == "sqlite")
+	if !isSQLite && interval > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, interval-interval/10)
 		defer cancel()

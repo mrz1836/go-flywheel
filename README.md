@@ -786,8 +786,9 @@ or the heartbeat is disabled or failing.
 
 **What this does not give you.** The fence closes the *library's* double-dispatch window. It cannot
 make a non-idempotent external call safe: a worker killed after its side effect and before its
-finalize still re-runs. Write workers that tolerate a re-run — the fence guarantees only one attempt's
-outcome is ever recorded, not that only one attempt ever executes.
+finalize still re-runs. Write workers that tolerate a re-run — key the external call on `Job.EffectKey(name)`,
+which is the same on every attempt (see the [cookbook](docs/COOKBOOK.md)) — the fence guarantees only one
+attempt's outcome is ever recorded, not that only one attempt ever executes.
 
 </details>
 

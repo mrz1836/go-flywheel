@@ -220,7 +220,11 @@ func (c *Child) cleanup(r *os.File) {
 
 func (c *Child) killGroup() {
 	// The group outlives its leader when the leader had children, so signal it
-	// even after the leader exited. ESRCH just means nothing is left.
+	// even after the leader exited. ESRCH just means nothing is left. Once the
+	// group is empty its id is free for the system to reuse, so a signal sent long
+	// after the child exited could in principle reach an unrelated group; the
+	// harness signals within the test that started the child, a window short
+	// enough to accept.
 	_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
 }
 

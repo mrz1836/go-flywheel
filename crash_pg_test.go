@@ -51,7 +51,8 @@ func TestEffectKeyStabilityPostgres(t *testing.T) {
 }
 
 // TestDropConnectionsCutsOnlyTheTaggedProcess drops the child's server-side
-// connections and checks the test's own survive.
+// connections, checks the test's own survive, and checks the child's next query
+// is served by a fresh connection.
 func TestDropConnectionsCutsOnlyTheTaggedProcess(t *testing.T) {
 	t.Parallel()
 	own, dsn := newCrashPostgres(t)
@@ -76,6 +77,10 @@ func TestDropConnectionsCutsOnlyTheTaggedProcess(t *testing.T) {
 		return left == 0
 	}, 10*time.Second, 50*time.Millisecond, "the tagged backends are gone")
 	require.NoError(t, ownSQL.Ping(), "the test's own connection is untouched")
+
+	child.WaitFor(t, "reconnected", crashStartTimeout)
+	require.NoError(t, own.Raw(`SELECT count(*) FROM pg_stat_activity WHERE application_name = ?`, tag).Scan(&tagged).Error)
+	assert.Positive(t, tagged, "the child's pool replaced the dropped connection")
 }
 
 // TestRestartPostgresComesBack restarts the server and checks the same pool works
