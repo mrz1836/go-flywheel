@@ -205,5 +205,8 @@ func TestInsertManyRefusesAnExecOnAnItem(t *testing.T) {
 	_, err = InsertMany(context.Background(), NewClient(db),
 		[]BatchItem{{Kind: "k", Args: []byte(`{}`), Opts: InsertOpts{Exec: WrapSQL(sqlDB)}}}, BatchOpts{})
 	require.ErrorIs(t, err, ErrValidation)
+	var ve *ValidationError
+	require.ErrorAs(t, err, &ve)
+	assert.Contains(t, ve.Message, "BatchOpts.Exec", "the refusal points at the option that routes a batch")
 	assert.Zero(t, countWhere(t, db, "jobs", "kind = ?", "k"), "nothing was written")
 }

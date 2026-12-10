@@ -2,10 +2,13 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/mrz1836/go-foundation/models"
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -47,16 +50,33 @@ type RunSeed struct {
 	// fingerprint a failed attempt does, over its job's kind and the stored
 	// message, with an empty error class: a seed carries none.
 	ErrorMessage string
-	// Tx, when set, writes the row on the caller's transaction.
+	// Exec, when set, writes the row through the caller's database executor — a
+	// pgx or database/sql transaction or pool, adapted by pgxexec.Wrap or WrapSQL.
+	// It is where the row is written, not who ran the attempt: that is
+	// ExecutorClass and ExecutorID. Use it when the caller's data layer is not
+	// GORM; a GORM caller sets Tx. Setting both Exec and Tx is a
+	// *ValidationError.
+	//
+	// On a transaction the run and its finish entry are written on it and commit
+	// or roll back with the caller's own writes. On a pool that can begin a
+	// transaction (a Beginner) they are written in one transaction of their own;
+	// on any other executor, directly, one statement after the other.
+	Exec Executor
+	// Tx, when set, writes the row on the caller's GORM transaction. It behaves
+	// exactly as Exec does on a transaction, through an internal adapter over the
+	// handle's connection pool; use it when the caller's data layer is GORM.
 	Tx *gorm.DB
 }
 
 // SeedRun writes one job_runs row and returns its id.
 //
 // The returned id is a stable foreign-key target. The row is committed before
-// SeedRun returns — or, with Tx set, when the caller's transaction commits — so
-// a host provenance row may reference it immediately, from a later statement or
-// a separate transaction.
+// SeedRun returns — or, with Exec or Tx on the caller's transaction, when that
+// transaction commits — so a host provenance row may reference it immediately,
+// from a later statement or a separate transaction.
+//
+// The row is written through seed.Exec, else on seed.Tx, else on db in a
+// transaction of its own; db may be nil when seed.Exec or seed.Tx is set.
 //
 // JobID and ExecutorID are required and return a ValidationError (wrapping
 // ErrValidation) when empty. Everything else defaults: Outcome to
@@ -68,7 +88,8 @@ type RunSeed struct {
 // collision returns ErrRunAlreadyRecorded rather than a raw driver error. That
 // mapping depends on the job_runs_job_attempt unique index — an IndexCorrectness
 // entry of IndexSet — being installed; without it the duplicate is accepted
-// silently.
+// silently. The insert is a plain INSERT, so on PostgreSQL the collision aborts
+// the caller's transaction like any failed statement.
 //
 // The seeded row is byte-identical in shape to a runtime-written one: the same
 // marshaling and the same error truncation, reached through the same helpers the
@@ -89,13 +110,16 @@ func SeedRun(ctx context.Context, db *gorm.DB, seed RunSeed) (string, error) {
 	if seed.ExecutorID == "" {
 		return "", newValidationError("executor_id", "is required")
 	}
-
-	target := db
-	if seed.Tx != nil {
-		target = seed.Tx
+	if seed.Exec != nil && seed.Tx != nil {
+		return "", fmt.Errorf("flywheel: SeedRun: %w",
+			newValidationError("Exec", "RunSeed.Exec and RunSeed.Tx are both set; set only one"))
 	}
-	if target == nil {
+	if seed.Exec == nil && seed.Tx == nil && db == nil {
 		return "", fmt.Errorf("flywheel: SeedRun: db is nil")
+	}
+	target, err := writeTargetFor(seed.Exec, seed.Tx, db)
+	if err != nil {
+		return "", fmt.Errorf("flywheel: SeedRun: %w", err)
 	}
 
 	startedAt := seed.StartedAt
@@ -107,32 +131,18 @@ func SeedRun(ctx context.Context, db *gorm.DB, seed RunSeed) (string, error) {
 		outcome = OutcomeStarted
 	}
 
-	// The run's kind and queue are its job's, read on the same handle the row is
-	// written on — the caller's transaction when Tx is set, so a job inserted
-	// earlier in that transaction is visible. Unscoped, because a soft-deleted job's
-	// history is still history. A job that does not exist leaves both empty, which
-	// the stats aggregate resolves through jobs exactly as it does a row an older
-	// binary wrote.
-	var job jobRow
-	if err := target.WithContext(ctx).Unscoped().Model(&jobRow{}).
-		Select("kind, queue").Where("id = ?", seed.JobID).Limit(1).Find(&job).Error; err != nil {
-		return "", fmt.Errorf("flywheel: SeedRun: read job: %w", err)
-	}
-
 	row := jobRunRow{
 		ID:            models.NewID(),
 		JobID:         seed.JobID,
 		Attempt:       seed.Attempt,
-		Kind:          job.Kind,
-		Queue:         job.Queue,
 		ExecutorClass: string(seed.ExecutorClass),
 		ExecutorID:    seed.ExecutorID,
-		StartedAt:     startedAt,
+		StartedAt:     startedAt.UTC(),
 		Outcome:       string(outcome),
-		CreatedAt:     startedAt,
+		CreatedAt:     startedAt.UTC(),
 	}
 	if seed.FinishedAt != nil {
-		finishedAt := *seed.FinishedAt
+		finishedAt := seed.FinishedAt.UTC()
 		row.FinishedAt = &finishedAt
 		durationMs := int(finishedAt.Sub(startedAt).Milliseconds())
 		row.DurationMs = &durationMs
@@ -145,14 +155,6 @@ func SeedRun(ctx context.Context, db *gorm.DB, seed RunSeed) (string, error) {
 		row.ErrorMessage = &message
 		row.ErrorPayload = payload
 	}
-	if failedOutcome(outcome) {
-		var stored string
-		if row.ErrorMessage != nil {
-			stored = *row.ErrorMessage
-		}
-		fingerprint := fingerprintOf(job.Kind, "", stored, nil)
-		row.ErrorFingerprint = &fingerprint
-	}
 	output, marshalErr := marshalRunOutput(seed.Output, defaultMaxOutputBytes)
 	if marshalErr != nil {
 		return "", fmt.Errorf("flywheel: SeedRun: %w", marshalErr)
@@ -160,30 +162,69 @@ func SeedRun(ctx context.Context, db *gorm.DB, seed RunSeed) (string, error) {
 	row.Output = output
 
 	// The run and its finish-log entry are written together, as a finalize writes
-	// them: on the caller's transaction when Tx is set, or in one of their own.
-	write := func(tx *gorm.DB) error {
-		if createErr := tx.WithContext(ctx).Create(&row).Error; createErr != nil {
-			if isDuplicateKey(createErr) {
-				return ErrRunAlreadyRecorded
-			}
-			return fmt.Errorf("flywheel: SeedRun: %w", models.WrapDBError(createErr))
-		}
-		if row.FinishedAt == nil {
-			return nil
-		}
-		if err := tx.WithContext(ctx).Exec(fmt.Sprintf(finishLogInsert, "job_runs", " AND id = ?"), row.ID).Error; err != nil {
-			return fmt.Errorf("flywheel: SeedRun: log finish: %w", err)
-		}
-		return nil
-	}
-	var err error
-	if seed.Tx != nil {
-		err = write(seed.Tx)
-	} else {
-		err = target.WithContext(ctx).Transaction(write)
-	}
+	// them: on the caller's transaction, or in one of their own.
+	err = target.run(ctx, func(ex Executor) error {
+		return writeSeededRun(ctx, ex, &row, failedOutcome(outcome))
+	})
 	if err != nil {
 		return "", err
 	}
 	return row.ID, nil
+}
+
+// seedJobSQL reads the kind and queue a seeded run copies from its job.
+const seedJobSQL = `SELECT kind, queue FROM jobs WHERE id = $1 LIMIT 1`
+
+// seedRunSQL is the job_runs insert of a seeded run. Every column it leaves out
+// is NULL or the column's default, as on a row the runtime writes.
+const seedRunSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue, executor_class, executor_id, ` +
+	`started_at, finished_at, outcome, error_message, error_payload, output, duration_ms, error_fingerprint, created_at) ` +
+	`VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
+
+// writeSeededRun writes row on ex, and its finish-log entry when it finished.
+//
+// The run's kind and queue are its job's, read on ex — the caller's transaction
+// when the seed joins one, so a job inserted earlier in it is visible. The read
+// takes no soft-delete filter, because a soft-deleted job's history is still
+// history. A job that does not exist leaves both empty, which the stats
+// aggregate resolves through jobs exactly as it does a row an older binary
+// wrote. A failed run's fingerprint is over that kind, so it is computed here.
+func writeSeededRun(ctx context.Context, ex Executor, row *jobRunRow, failed bool) error {
+	switch err := ex.QueryRow(ctx, seedJobSQL, row.JobID).Scan(&row.Kind, &row.Queue); {
+	case errors.Is(err, sql.ErrNoRows):
+		row.Kind, row.Queue = "", ""
+	case err != nil:
+		return fmt.Errorf("flywheel: SeedRun: read job: %w", err)
+	}
+	if failed {
+		fingerprint := fingerprintOf(row.Kind, "", derefString(row.ErrorMessage), nil)
+		row.ErrorFingerprint = &fingerprint
+	}
+
+	if _, err := ex.Exec(ctx, seedRunSQL,
+		row.ID, row.JobID, row.Attempt, row.Kind, row.Queue, row.ExecutorClass, row.ExecutorID,
+		row.StartedAt, row.FinishedAt, row.Outcome, row.ErrorMessage, jsonOrNull(row.ErrorPayload),
+		jsonOrNull(row.Output), row.DurationMs, row.ErrorFingerprint, row.CreatedAt,
+	); err != nil {
+		if isDuplicateKey(err) {
+			return ErrRunAlreadyRecorded
+		}
+		return fmt.Errorf("flywheel: SeedRun: %w", models.WrapDBError(err))
+	}
+	if row.FinishedAt == nil {
+		return nil
+	}
+	if _, err := ex.Exec(ctx, fmt.Sprintf(finishLogInsert, "job_runs", " AND id = $1"), row.ID); err != nil {
+		return fmt.Errorf("flywheel: SeedRun: log finish: %w", err)
+	}
+	return nil
+}
+
+// jsonOrNull binds a JSON column as text, or as NULL when it is empty, as GORM
+// writes an empty datatypes.JSON.
+func jsonOrNull(j datatypes.JSON) any {
+	if len(j) == 0 {
+		return nil
+	}
+	return string(j)
 }

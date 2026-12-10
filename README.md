@@ -944,7 +944,8 @@ can store is capped, and a cut record says so:
 | Retention runs | The only thing that removes it. `DeleteFinishedJobs` deletes `job_runs` **before** `jobs`, so a host FK onto `job_runs.id` wants **`ON DELETE SET NULL`** — or leave retention disabled. |
 
 Need run history that no worker produced — fixtures, a backfill, an import? `flywheel.SeedRun` writes a
-`job_runs` row directly, honoring your transaction, and returns the same stable id:
+`job_runs` row directly, honoring your transaction (`RunSeed.Exec` for pgx or `database/sql`, `RunSeed.Tx`
+for GORM), and returns the same stable id:
 
 ```go
 runID, err := flywheel.SeedRun(ctx, db, flywheel.RunSeed{
@@ -1283,10 +1284,21 @@ one read per chunk that skipped a row. Set `BatchOpts.SkipDuplicates` to drop co
 instead, which skips that read. `InsertManyTyped[A]` is the generic form: it reads each job's kind from
 the args value, exactly as `Insert` does.
 
-**The outbox guarantee carries over.** Set `BatchOpts.Tx` and every chunk writes on your transaction —
-the batch opens none of its own, so the rows land with your domain writes or not at all. Leave it unset
-and each chunk commits independently, so a mid-batch failure leaves the earlier chunks committed and the
-returned error names the failing chunk.
+**The outbox guarantee carries over.** Hand the batch your transaction and every chunk writes on it —
+the batch opens none of its own, so the rows land with your domain writes or not at all:
+
+```go
+// pgx or database/sql
+res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Exec: pgxexec.Wrap(tx)}) // or flywheel.WrapSQL(tx)
+
+// GORM
+res, err = flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Tx: tx})
+```
+
+Leave both unset, or hand it a pool (`pgxexec.Wrap(pool)`, `flywheel.WrapSQL(db)`), and each chunk commits
+in a transaction of its own, so a mid-batch failure leaves the earlier chunks committed and the returned
+error names the failing chunk. Each chunk is one `INSERT … ON CONFLICT DO NOTHING RETURNING id`, whose
+returned ids are the rows that landed. [`DATABASE.md`](docs/DATABASE.md) has what each option opens.
 
 `ChunkSize` defaults to a value chosen so a chunk stays well inside the driver's bind-parameter ceiling;
 a request above the dialect maximum is clamped down, not rejected.
@@ -2748,7 +2760,7 @@ Four complete, runnable programs live under [`examples/`](examples), smallest fi
 - **[`local-tasks`](examples/local-tasks)** — local developer tasks run durably: a shell script, a Python script, and a magex/mage target, each a typed worker with a captured audit trail.
 - **[`split-executors`](examples/split-executors)** — one registry across two executors, a long-running pool and a bounded invocation-scoped burst, routed by `ExecutorClass`.
 
-Testing your own integration? The [`flywheeltest`](flywheeltest) package ships ready-made fixtures — an in-memory or file-backed SQLite database (or an isolated PostgreSQL schema) with the runtime schema migrated in, plus `WaitForJobState`, which fails fast on a wrong terminal state or a missing job, and a trivial success worker — so your tests can enqueue and assert without a bespoke harness.
+Testing your own integration? The [`flywheeltest`](flywheeltest) package ships ready-made fixtures — an in-memory or file-backed SQLite database (or an isolated PostgreSQL schema) with the runtime schema migrated in, plus `WaitForJobState`, which fails fast on a wrong terminal state or a missing job, and a trivial success worker — so your tests can enqueue and assert without a bespoke harness. Writing your own executor adapter? [`flywheeltest/executortest`](flywheeltest/executortest) is a conformance suite that proves it behaves like the built-in pgx, `database/sql` and GORM ones.
 
 All unit tests run via [GitHub Actions](https://github.com/mrz1836/go-flywheel/actions) and use [Go version 1.26.x](https://go.dev/doc/go1.26). View the [configuration file](.github/workflows/fortress.yml).
 

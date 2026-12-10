@@ -31,7 +31,7 @@ func TestChunkSizeFor(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name      string
-		dialect   string
+		dialect   Dialect
 		requested int
 		want      int
 	}{
@@ -53,9 +53,12 @@ func TestChunkSizeFor(t *testing.T) {
 }
 
 // TestConflictChunkRowsAffectedIsUnusableForCounting is a characterization gate:
-// it pins the trap that forces the SELECT-back. A conflicting []jobRow chunk
-// reports RowsAffected == len(chunk), so anyone who "optimizes" attribution back
-// to RowsAffected breaks the count — and this test fails to say so.
+// it pins why a chunk is not written with GORM's Create. A conflicting []jobRow
+// chunk created through GORM reports RowsAffected == len(chunk), because GORM
+// appends RETURNING for the defaulted JSON columns, so the count cannot say which
+// rows landed. The chunk is plain SQL ending in RETURNING id instead, whose
+// returned ids are the landed rows; anyone who moves it back to GORM's Create and
+// counts with RowsAffected breaks the count — and this test fails to say so.
 func TestConflictChunkRowsAffectedIsUnusableForCounting(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -74,8 +77,8 @@ func TestConflictChunkRowsAffectedIsUnusableForCounting(t *testing.T) {
 	require.NoError(t, res.Error)
 
 	assert.EqualValues(t, len(rows), res.RowsAffected,
-		"RowsAffected is pinned to len(chunk) by GORM's RETURNING write-back; if this ever drops to the "+
-			"real landed count, attribution may move back off the SELECT-back")
+		"RowsAffected is pinned to len(chunk) by GORM's RETURNING write-back, so a chunk written through "+
+			"GORM's Create could not tell a skipped row from a landed one")
 
 	// Ground truth: only two of the three landed.
 	var count int64
@@ -87,19 +90,21 @@ func TestConflictChunkRowsAffectedIsUnusableForCounting(t *testing.T) {
 // two rows sharing a unique_key in ONE statement. The old one-by-one loop got
 // intra-batch dedup for free; the batch relies on the DB's conflict semantics, so
 // this proves targetless ON CONFLICT DO NOTHING dedups within a single statement
-// on glebarez SQLite.
+// on glebarez SQLite, and that RETURNING reports only the row that landed.
 func TestConflictChunkSkipsIntraBatchDuplicate(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
+	ex, err := bridgeGORM(db)
+	require.NoError(t, err)
 
 	rows := []jobRow{
 		buildRow(ctx, "k", []byte(`{}`), InsertOpts{UniqueKey: "same"}),
 		buildRow(ctx, "k", []byte(`{}`), InsertOpts{UniqueKey: "same"}),
 	}
-	landed, err := conflictInsertChunk(ctx, db, rows)
+	landed, err := conflictInsertChunk(ctx, ex, rows)
 	require.NoError(t, err)
-	assert.Len(t, landed, 1, "exactly one of two intra-batch duplicates must land")
+	assert.Equal(t, map[string]struct{}{rows[0].ID: {}}, landed, "the first of two intra-batch duplicates lands, and only it is returned")
 
 	var count int64
 	require.NoError(t, db.Table("jobs").Where("unique_key = ?", "same").Count(&count).Error)
@@ -245,10 +250,8 @@ func TestInsertManySkipDuplicatesFlag(t *testing.T) {
 				{Kind: "b", Args: []byte(`{}`), Opts: InsertOpts{UniqueKey: "dup"}},
 				{Kind: "b", Args: []byte(`{}`)},
 			}
-			var res BatchResult
-			reads := captureSQL(t, db, func(db *gorm.DB) {
-				res, err = InsertMany(ctx, NewClient(db), items, BatchOpts{SkipDuplicates: tc.skip})
-			})
+			hooked, pool := withHookPool(t, db, nil)
+			res, err := InsertMany(ctx, NewClient(hooked), items, BatchOpts{SkipDuplicates: tc.skip})
 			require.NoError(t, err)
 			assert.Equal(t, 2, res.Inserted)
 			assert.Equal(t, tc.wantSkipped, res.Skipped)
@@ -261,7 +264,7 @@ func TestInsertManySkipDuplicatesFlag(t *testing.T) {
 				want[1] = holder
 			}
 			assert.Equal(t, want, res.ExistingIDs)
-			assert.Len(t, holderReads(reads), tc.wantHolderReads)
+			assert.Len(t, holderReads(pool.recorded()), tc.wantHolderReads)
 		})
 	}
 }
@@ -324,10 +327,8 @@ func TestInsertManyNamesHoldersAcrossChunks(t *testing.T) {
 		{Kind: "b", Args: []byte(`{}`), Opts: InsertOpts{UniqueKey: "C"}}, plain, // chunk 3: keyed, lands
 		plain, {Kind: "b", Args: []byte(`{}`), Opts: InsertOpts{UniqueActiveKey: "held"}}, // chunk 4: pre-existing holder
 	}
-	var res BatchResult
-	reads := captureSQL(t, db, func(db *gorm.DB) {
-		res, err = InsertMany(ctx, NewClient(db), items, BatchOpts{ChunkSize: 2})
-	})
+	hooked, pool := withHookPool(t, db, nil)
+	res, err := InsertMany(ctx, NewClient(hooked), items, BatchOpts{ChunkSize: 2})
 	require.NoError(t, err)
 	assert.Equal(t, 5, res.Chunks)
 	assert.Equal(t, 8, res.Inserted)
@@ -336,7 +337,7 @@ func TestInsertManyNamesHoldersAcrossChunks(t *testing.T) {
 	want := make([]string, len(items))
 	want[4], want[9] = res.IDs[0], pre
 	assert.Equal(t, want, res.ExistingIDs)
-	assert.Len(t, holderReads(reads), 2, "one holder read per chunk that skipped a row")
+	assert.Len(t, holderReads(pool.recorded()), 2, "one holder read per chunk that skipped a row")
 }
 
 // assertInsertManyTxNamesHolders proves the batch's holder read runs on the
@@ -384,13 +385,19 @@ func TestInsertManyHolderReadFailureLeavesTheRowsLanded(t *testing.T) {
 	ctx := context.Background()
 	_, err := Enqueue(ctx, NewClient(db), "pre", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
 	require.NoError(t, err)
-	failGormHolderReads(t, db)
+	hooked, pool := withHookPool(t, db, func(query string) error {
+		if strings.Contains(query, "unique_active_key") {
+			return errors.New("holder read failed")
+		}
+		return nil
+	})
 
 	items := []BatchItem{
 		{Kind: "b", Args: []byte(`{}`)},
 		{Kind: "b", Args: []byte(`{}`), Opts: InsertOpts{UniqueKey: "dup"}},
 	}
-	res, err := InsertMany(ctx, NewClient(db), items, BatchOpts{})
+	res, err := InsertMany(ctx, NewClient(hooked), items, BatchOpts{})
+	require.Len(t, holderReads(pool.recorded()), 1, "the holder read ran, and failed")
 	require.NoError(t, err, "a failed holder read is not a failed batch")
 	assert.Equal(t, 1, res.Inserted)
 	assert.Equal(t, 1, res.Skipped)

@@ -2,25 +2,72 @@ package core
 
 import (
 	"context"
-	"errors"
+	"database/sql"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
 
-// failGormHolderReads registers a Query callback on db that fails every read of
-// the columns readKeyHolders selects: the holder lookup the GORM-based batch path
-// runs, and nothing else.
-func failGormHolderReads(t *testing.T, db *gorm.DB) {
+// hookPool is a GORM connection pool over a *sql.DB that records the plain
+// statements the runtime sends through it, and can fail its queries. A
+// transaction it begins is the *sql.DB's own, so statements inside one pass it
+// by: on InsertMany's default path it sees the holder reads, which run after each
+// chunk commits, and not the chunks.
+type hookPool struct {
+	*sql.DB
+
+	onQuery func(query string) error
+
+	mu         sync.Mutex
+	statements []string
+}
+
+func (p *hookPool) record(query string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.statements = append(p.statements, query)
+}
+
+// recorded returns the statements sent through the pool so far.
+func (p *hookPool) recorded() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.statements)
+}
+
+func (p *hookPool) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	p.record(query)
+	return p.DB.ExecContext(ctx, query, args...)
+}
+
+func (p *hookPool) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	p.record(query)
+	if p.onQuery != nil {
+		if err := p.onQuery(query); err != nil {
+			return nil, err
+		}
+	}
+	return p.DB.QueryContext(ctx, query, args...)
+}
+
+func (p *hookPool) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	p.record(query)
+	return p.DB.QueryRowContext(ctx, query, args...)
+}
+
+// withHookPool returns a handle on db whose connection pool is a hookPool over
+// db's own *sql.DB, failing queries with onQuery when it is set.
+func withHookPool(t *testing.T, db *gorm.DB, onQuery func(query string) error) (*gorm.DB, *hookPool) {
 	t.Helper()
-	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:fail_holder_read",
-		func(tx *gorm.DB) {
-			if slices.Contains(tx.Statement.Selects, "unique_active_key") {
-				_ = tx.AddError(errors.New("holder read failed"))
-			}
-		}))
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	pool := &hookPool{DB: sqlDB, onQuery: onQuery}
+	hooked := db.WithContext(context.Background())
+	hooked.Statement.ConnPool = pool
+	return hooked, pool
 }
 
 // hookExecutor decorates an Executor so a test can fail or observe the statements

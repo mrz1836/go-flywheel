@@ -225,6 +225,28 @@ func BenchmarkEnqueueBatched100k(b *testing.B) {
 // the timer on every iteration.
 func runBatchedEnqueueBenchmark(b *testing.B, cfg Config, chunkSize int) {
 	b.Helper()
+	runSeedBenchmark(b, cfg, func(ctx context.Context, h *Harness, specs []jobSpec) error {
+		return seedInsertMany(ctx, h.work, h.cfg, specs, chunkSize, func(n int) { h.prog.enqueued.Add(int64(n)) })
+	})
+}
+
+// BenchmarkEnqueueBatchedKeyed100k measures an idempotent bulk load: 100,000
+// rows through flywheel.InsertMany at the default chunk of 1,000, each carrying a
+// UniqueKey of its own. A keyed chunk is the one whose landed rows are not known
+// in advance, so this is the measurement of how a chunk learns them.
+func BenchmarkEnqueueBatchedKeyed100k(b *testing.B) {
+	cfg := baselineConfig(benchDSN(b))
+	cfg.Mix = WorkloadEnqueueOnly
+	runSeedBenchmark(b, cfg, func(ctx context.Context, h *Harness, specs []jobSpec) error {
+		return seedInsertManyKeyed(ctx, h.work, h.cfg, specs, 1000, func(n int) { h.prog.enqueued.Add(int64(n)) })
+	})
+}
+
+// runSeedBenchmark times seed, a bulk enqueue of the prepared workload, and
+// reports jobs/s; the harness provisioning is bracketed out of the timer on
+// every iteration, as runBatchedEnqueueBenchmark does.
+func runSeedBenchmark(b *testing.B, cfg Config, seed func(ctx context.Context, h *Harness, specs []jobSpec) error) {
+	b.Helper()
 
 	var totalJobs, totalTime float64
 
@@ -243,8 +265,7 @@ func runBatchedEnqueueBenchmark(b *testing.B, cfg Config, chunkSize int) {
 		b.StartTimer()
 
 		start := time.Now()
-		seedErr := seedInsertMany(context.Background(), h.work, h.cfg, specs, chunkSize,
-			func(n int) { h.prog.enqueued.Add(int64(n)) })
+		seedErr := seed(context.Background(), h, specs)
 		elapsed := time.Since(start)
 
 		b.StopTimer()
@@ -289,45 +310,10 @@ func BenchmarkEnqueueBatchedStamped100k(b *testing.B) {
 // iteration.
 func runStampedEnqueueBenchmark(b *testing.B, cfg Config, chunkSize int, stamp seedStamp) {
 	b.Helper()
-
-	var totalJobs, totalTime float64
-
-	b.ResetTimer()
-	for range b.N {
-		b.StopTimer()
-		h, err := newHarness(context.Background(), cfg)
-		if h == nil {
-			b.Fatalf("newHarness: %v", err)
-		}
-		if err != nil {
-			_ = h.Close(context.Background())
-			b.Fatalf("newHarness: %v", err)
-		}
-		_, specs := h.prepareWorkload()
-		b.StartTimer()
-
-		start := time.Now()
-		seedErr := seedInsertManyStamped(context.Background(), h.work, h.cfg, specs, chunkSize, stamp,
+	runSeedBenchmark(b, cfg, func(ctx context.Context, h *Harness, specs []jobSpec) error {
+		return seedInsertManyStamped(ctx, h.work, h.cfg, specs, chunkSize, stamp,
 			func(n int) { h.prog.enqueued.Add(int64(n)) })
-		elapsed := time.Since(start)
-
-		b.StopTimer()
-		if seedErr != nil {
-			_ = h.Close(context.Background())
-			b.Fatalf("seed: %v", seedErr)
-		}
-		totalJobs += float64(len(specs))
-		totalTime += elapsed.Seconds()
-		if err := h.Close(context.Background()); err != nil {
-			b.Fatalf("close: %v", err)
-		}
-		b.StartTimer()
-	}
-	b.StopTimer()
-
-	if totalTime > 0 {
-		b.ReportMetric(totalJobs/totalTime, "jobs/s")
-	}
+	})
 }
 
 // heartbeatBenchConfig is the shape both halves of the A/B derive from.

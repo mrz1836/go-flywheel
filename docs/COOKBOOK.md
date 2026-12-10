@@ -449,5 +449,14 @@ err = gdb.Transaction(func(tx *gorm.DB) error {
 })
 ```
 
+A batch and a seeded run join it the same way, through `BatchOpts` and `RunSeed`:
+
+```go
+ex := pgxexec.Wrap(tx) // or flywheel.WrapSQL(tx); a GORM caller sets Tx: tx instead
+res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Exec: ex})
+runID, err := flywheel.SeedRun(ctx, nil, flywheel.RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "import", Exec: ex})
+```
+
 A unique-key collision comes back as an `*AlreadyEnqueuedError` and leaves your transaction usable, so your
-other writes still commit. [`DATABASE.md`](DATABASE.md) has the adapters and the dialect rules.
+other writes still commit; in a batch it is a skipped row, never an error. [`DATABASE.md`](DATABASE.md) has
+the adapters and the dialect rules.

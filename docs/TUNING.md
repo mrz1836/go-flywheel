@@ -161,9 +161,9 @@ per paused queue or per node, so the levers are how fast each takes hold.
   52,230 jobs/s against single-row `Enqueue`'s 9,897 — a 5.3× speedup from cutting 100,000 statements to
   100.
 - **The default chunk of 1,000 is where the curve knees.** Doubling to 2,000 buys only 1.4 % (the round
-  trips are no longer the bottleneck), and 1,000 × 22 columns = 22,000 bind parameters sits at roughly a
-  third of PostgreSQL's 65,535 ceiling, so a future column addition cannot push a default-configured
-  caller over it. Leave it at 1,000 unless you have measured a reason not to.
+  trips are no longer the bottleneck), and 1,000 × 18 columns = 18,000 bind parameters sits well inside
+  PostgreSQL's 65,535 ceiling — the chunk maxima are sized for 24 columns a row — so a future column
+  addition cannot push a default-configured caller over it. Leave it at 1,000 unless you have measured a reason not to.
 
 <br>
 

@@ -214,7 +214,7 @@ at `-count=5`, median of five ([`enqueue-batched-100k.txt`](benchmarks/enqueue-b
 ### The chunk-size sweep
 
 The default chunk size — 1,000 on PostgreSQL — is where the round-trip savings have flattened while the
-statement stays far inside the 65,535 bind-parameter ceiling (1,000 × 22 columns = 22,000 parameters).
+statement stays far inside the 65,535 bind-parameter ceiling (1,000 × 18 columns = 18,000 parameters).
 
 | Chunk size | Throughput | vs single-row | Statements |
 |---|---|---|---|
@@ -227,13 +227,17 @@ Doubling the chunk from 1,000 to 2,000 buys 1.4 % — by then the round trips ar
 bottleneck — so the default sits at 1,000 where the curve knees, roughly a third of the ceiling so a
 future column addition cannot push a default-configured caller over it.
 
-**The landed-row read-back is skipped when no row carries a unique key.** A row can only be dropped by
-the conflict clause if it has a `unique_key` or `unique_active_key`; its id is a freshly minted value
-that never pre-exists, so the primary key never collides. A chunk without unique keys therefore lands
-whole and needs no `SELECT`-back to attribute — which is the difference between the numbers above and an
-earlier form that paid an id-`IN` read-back per chunk, where the read-back dominated the insert by an
-order of magnitude because a bulk load leaves the table's planner statistics stale. A uniquely-keyed bulk
-load still pays that read-back per chunk.
+**A chunk learns which rows landed from its own statement.** Each chunk is one
+`INSERT … ON CONFLICT DO NOTHING RETURNING id`, and the ids it returns are the rows that landed, so no
+chunk reads its rows back. The numbers above predate that, but measured unkeyed chunks, which already
+skipped the read-back: a row can only be dropped by the conflict clause if it has a `unique_key` or
+`unique_active_key`. An earlier form paid an id-`IN` read-back per chunk, which dominated the insert by an
+order of magnitude because a bulk load leaves the table's planner statistics stale; a uniquely-keyed bulk
+load paid it until the chunk moved to `RETURNING id`. `BenchmarkEnqueueBatchedKeyed100k` measures that
+shape — 100,000 rows at chunk 1,000, each with a `UniqueKey` of its own — and the move took it from
+19,225–21,397 to 24,487–26,388 jobs/s (medians of three, in three before/after pairs run back to back on an
+Apple M1 Max, go1.27.5 and PostgreSQL 17.12 on loopback). Unkeyed chunks, which never paid the read-back,
+measured no slower.
 
 ### Stamping each row: tags, metadata, and a hook
 

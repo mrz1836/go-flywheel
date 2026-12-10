@@ -1376,7 +1376,7 @@ func reclaimDiscardUpdate(now time.Time) map[string]any {
 // bounded multi-row INSERT each, on the finalize tx directly (no sub-transaction,
 // so the fan-out stays atomic with the state advance) — instead of one statement
 // per child holding the row lock across the whole set. The count is the number of
-// rows that actually landed, read back per chunk by the shared primitive: a
+// rows that actually landed, which each chunk's INSERT … RETURNING id reports: a
 // colliding child is skipped by ON CONFLICT DO NOTHING and does not count, exactly
 // as it did not under the old per-child ErrAlreadyEnqueued swallow.
 func (d *baseDriver) insertFollowUps(
@@ -1398,11 +1398,15 @@ func (d *baseDriver) insertFollowUps(
 		rows[i] = row
 	}
 
+	ex, err := bridgeGORM(tx)
+	if err != nil {
+		return 0, err
+	}
 	chunkSize := d.opts.followUpChunkSize()
 	enqueued := 0
 	for start := 0; start < len(rows); start += chunkSize {
 		end := min(start+chunkSize, len(rows))
-		landed, err := conflictInsertChunk(ctx, tx, rows[start:end])
+		landed, err := conflictInsertChunk(ctx, ex, rows[start:end])
 		if err != nil {
 			return enqueued, err
 		}
@@ -1585,7 +1589,11 @@ func fireBarrierIfComplete(ctx context.Context, tx *gorm.DB, parentID, spawnedBy
 	if err != nil {
 		return false, err
 	}
-	if _, err := conflictInsertChunk(ctx, tx, []jobRow{row}); err != nil {
+	ex, err := bridgeGORM(tx)
+	if err != nil {
+		return false, fmt.Errorf("jobs: enqueue barrier continuation: %w", err)
+	}
+	if _, err := conflictInsertChunk(ctx, ex, []jobRow{row}); err != nil {
 		return false, fmt.Errorf("jobs: enqueue barrier continuation: %w", err)
 	}
 	if err := tx.WithContext(ctx).Model(&jobRow{}).Where("id = ?", parentID).

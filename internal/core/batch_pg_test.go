@@ -214,8 +214,9 @@ func TestInsertManyTxNamesHoldersOnTheCallersTransactionPostgres(t *testing.T) {
 }
 
 // TestConflictChunkRowsAffectedIsUnusableForCountingPostgres is the RowsAffected
-// characterization gate on Postgres — the second dialect where the SELECT-back
-// must not be regressed back to RowsAffected.
+// characterization gate on Postgres — the second dialect where a chunk written
+// through GORM's Create could not say which rows landed, which is why the chunk
+// reads its RETURNING ids instead.
 func TestConflictChunkRowsAffectedIsUnusableForCountingPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
@@ -233,7 +234,8 @@ func TestConflictChunkRowsAffectedIsUnusableForCountingPostgres(t *testing.T) {
 	require.NoError(t, res.Error)
 
 	assert.EqualValues(t, len(rows), res.RowsAffected,
-		"RowsAffected is pinned to len(chunk) by GORM's RETURNING write-back on Postgres too")
+		"RowsAffected is pinned to len(chunk) by GORM's RETURNING write-back on Postgres too, so it cannot "+
+			"tell a skipped row from a landed one")
 
 	var count int64
 	require.NoError(t, db.Table("jobs").Where("kind = ?", "k").Count(&count).Error)

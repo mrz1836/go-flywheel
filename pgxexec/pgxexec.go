@@ -1,10 +1,14 @@
-// Package pgxexec adapts pgx to the executor an enqueue runs on, so a job can
-// join a pgx transaction.
+// Package pgxexec adapts pgx to the executor an enqueue runs on, so a job, a
+// batch of jobs or a seeded run can join a pgx transaction.
 //
 //	tx, _ := pool.Begin(ctx)
 //	// … the caller's own writes on tx …
 //	_, err := flywheel.Insert(ctx, client, args, flywheel.InsertOpts{Exec: pgxexec.Wrap(tx)})
 //	// commit or roll back tx: the job goes with it.
+//
+// Wrapped, a *pgxpool.Pool or *pgx.Conn is also a flywheel.Beginner, so
+// InsertMany and SeedRun handed one write each chunk, or a run and its finish
+// entry, in a transaction of their own.
 package pgxexec
 
 import (
@@ -24,12 +28,61 @@ type Querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// Wrap adapts a pgx.Tx, *pgx.Conn or *pgxpool.Pool as an executor for
-// InsertOpts.Exec. A statement run through it joins the transaction when q is a
-// pgx.Tx. The dialect is PostgreSQL.
-func Wrap(q Querier) core.Executor { return executor{q} }
+// Wrap adapts a pgx.Tx, *pgx.Conn or *pgxpool.Pool as an executor for the Exec
+// option of an insert, a batch or a seed. A statement run through it joins the
+// transaction when q is a pgx.Tx. The dialect is PostgreSQL.
+//
+// When q is not a pgx.Tx but can begin one — a *pgxpool.Pool or a *pgx.Conn —
+// the executor is also a core.Beginner, whose transactions are pgx.Tx values
+// wrapped the same way. A pgx.Tx is never one, even though it has a Begin of its
+// own (a savepoint): a write handed the caller's transaction must not commit on
+// its own.
+func Wrap(q Querier) core.Executor {
+	if _, ok := q.(pgx.Tx); ok {
+		return executor{q}
+	}
+	if b, ok := q.(beginner); ok {
+		return poolExecutor{executor: executor{q}, b: b}
+	}
+	return executor{q}
+}
+
+// beginner is what *pgxpool.Pool and *pgx.Conn share for opening a transaction.
+type beginner interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
 
 type executor struct{ q Querier }
+
+// poolExecutor is the executor over a pool or a connection, which can begin a
+// transaction.
+type poolExecutor struct {
+	executor
+
+	b beginner
+}
+
+// Begin implements core.Beginner.
+func (p poolExecutor) Begin(ctx context.Context) (core.TxExecutor, error) {
+	tx, err := p.b.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return txExecutor{executor: executor{tx}, tx: tx}, nil
+}
+
+// txExecutor is a transaction a poolExecutor began.
+type txExecutor struct {
+	executor
+
+	tx pgx.Tx
+}
+
+// Commit implements core.TxExecutor.
+func (t txExecutor) Commit(ctx context.Context) error { return t.tx.Commit(ctx) }
+
+// Rollback implements core.TxExecutor.
+func (t txExecutor) Rollback(ctx context.Context) error { return t.tx.Rollback(ctx) }
 
 // Dialect implements core.DialectProvider.
 func (executor) Dialect() core.Dialect { return core.DialectPostgres }

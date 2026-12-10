@@ -214,17 +214,53 @@ func (c *Client) insertOn(
 	}
 }
 
-// insertJobSQL is the one statement a single insert runs. The conflict clause is
-// targetless because both unique indexes are partial, and a bare-column conflict
-// target cannot name a partial index's arbiter; a targetless DO NOTHING skips a
-// row that violates any unique index. Both PostgreSQL and SQLite (3.35 or later)
-// render it.
-const insertJobSQL = `INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority, state, attempt, ` +
-	`max_attempts, timeout_ms, scheduled_at, unique_key, unique_active_key, parent_job_id, executor_class, tags) ` +
-	`VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) ` +
-	`ON CONFLICT DO NOTHING RETURNING id`
+// insertJobColumns is the column list of a jobs insert, in insertArgs' order.
+const insertJobColumns = `id, created_at, updated_at, metadata, kind, queue, args, priority, state, attempt, ` +
+	`max_attempts, timeout_ms, scheduled_at, unique_key, unique_active_key, parent_job_id, executor_class, tags`
 
-// insertArgs lists row's values in insertJobSQL's column order. JSON travels as
+// insertJobColumnCount is the number of columns in insertJobColumns: the values
+// one row binds.
+const insertJobColumnCount = 18
+
+// insertJobSQL is the one statement a single insert runs.
+var insertJobSQL = insertJobsSQL(1)
+
+// insertJobsSQL is the statement that inserts n jobs: one VALUES tuple per row,
+// numbered $1 onward in insertArgs' order, row after row.
+//
+// The conflict clause is targetless because both unique indexes are partial, and
+// a bare-column conflict target cannot name a partial index's arbiter; a
+// targetless DO NOTHING skips a row that violates any unique index, including a
+// row that repeats the key of one earlier in the same statement. RETURNING id
+// then returns exactly the rows that landed: a skipped row returns nothing. Both
+// PostgreSQL and SQLite (3.35 or later) render it.
+func insertJobsSQL(n int) string {
+	const head = `INSERT INTO jobs (` + insertJobColumns + `) VALUES `
+	const tail = ` ON CONFLICT DO NOTHING RETURNING id`
+	var b strings.Builder
+	b.Grow(len(head) + len(tail) + n*insertJobColumnCount*7)
+	b.WriteString(head)
+	p := 0
+	for r := range n {
+		if r > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteByte('(')
+		for c := range insertJobColumnCount {
+			if c > 0 {
+				b.WriteString(", ")
+			}
+			p++
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa(p))
+		}
+		b.WriteByte(')')
+	}
+	b.WriteString(tail)
+	return b.String()
+}
+
+// insertArgs lists row's values in insertJobColumns' order. JSON travels as
 // text, which PostgreSQL parses as jsonb and SQLite stores as written, so every
 // adapter binds it the same way.
 func insertArgs(row *jobRow) []any {
