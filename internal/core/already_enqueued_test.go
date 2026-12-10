@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -200,19 +199,15 @@ func TestInsertCollisionNamesTheHolder(t *testing.T) {
 	assertCollisionNamesTheHolder(t, newDB(t))
 }
 
-// failHolderReads registers a Query callback on db that fails every read of the
-// columns readKeyHolders selects — the holder lookup and nothing else, so the
-// insert and its landing read-back still run.
-func failHolderReads(t *testing.T, db *gorm.DB) error {
+// failingHolderExecutor returns an Executor over db that fails every Query — the holder
+// lookup and nothing else, so the insert itself (a QueryRow) still runs — and the
+// error it fails with.
+func failingHolderExecutor(t *testing.T, db *gorm.DB) (Executor, error) {
 	t.Helper()
 	errRead := errors.New("holder read failed")
-	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:fail_holder_read",
-		func(tx *gorm.DB) {
-			if slices.Contains(tx.Statement.Selects, "unique_active_key") {
-				_ = tx.AddError(errRead)
-			}
-		}))
-	return errRead
+	inner, err := bridgeGORM(db)
+	require.NoError(t, err)
+	return &hookExecutor{Executor: inner, onQuery: func(string) error { return errRead }}, errRead
 }
 
 // TestInsertCollisionLookupFailureStillReportsTheCollision proves a failed holder
@@ -230,9 +225,9 @@ func TestInsertCollisionLookupFailureStillReportsTheCollision(t *testing.T) {
 		c := NewClient(db)
 		_, err := Enqueue(ctx, c, "holder", []byte(`{}`), InsertOpts{UniqueKey: "k"})
 		require.NoError(t, err)
-		errRead := failHolderReads(t, db)
+		failing, errRead := failingHolderExecutor(t, db)
 
-		_, err = Enqueue(ctx, c, "dup", []byte(`{}`), InsertOpts{UniqueKey: "k"})
+		_, err = Enqueue(ctx, c, "dup", []byte(`{}`), InsertOpts{UniqueKey: "k", Exec: failing})
 		requireHolder(t, err, "", "k")
 		assert.NotErrorIs(t, err, errRead, "the read failure is not what the caller sees")
 	})
@@ -243,11 +238,11 @@ func TestInsertCollisionLookupFailureStillReportsTheCollision(t *testing.T) {
 		c := NewClient(db)
 		_, err := Enqueue(ctx, c, "holder", []byte(`{}`), InsertOpts{UniqueActiveKey: "k"})
 		require.NoError(t, err)
-		_ = failHolderReads(t, db)
 
 		var collision error
 		require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-			_, collision = Enqueue(ctx, c, "dup", []byte(`{}`), InsertOpts{UniqueActiveKey: "k", Tx: tx})
+			failing, _ := failingHolderExecutor(t, tx)
+			_, collision = Enqueue(ctx, c, "dup", []byte(`{}`), InsertOpts{UniqueActiveKey: "k", Exec: failing})
 			return nil
 		}))
 		requireHolder(t, collision, "", "k")
@@ -259,9 +254,9 @@ func TestInsertCollisionLookupFailureStillReportsTheCollision(t *testing.T) {
 		c := NewClient(db)
 		_, err := Enqueue(ctx, c, "holder", []byte(`{}`), InsertOpts{UniqueActiveKey: "active"})
 		require.NoError(t, err)
-		_ = failHolderReads(t, db)
+		failing, _ := failingHolderExecutor(t, db)
 
-		_, err = Enqueue(ctx, c, "dup", []byte(`{}`), InsertOpts{UniqueKey: "unique", UniqueActiveKey: "active"})
+		_, err = Enqueue(ctx, c, "dup", []byte(`{}`), InsertOpts{UniqueKey: "unique", UniqueActiveKey: "active", Exec: failing})
 		requireHolder(t, err, "", "unique")
 	})
 }
@@ -369,48 +364,37 @@ func TestInsertTxCollisionReadsOnTheTransaction(t *testing.T) {
 	}))
 }
 
-// TestInsertTxCostsOneReadOnlyWithAKey pins what a Tx insert costs: an unkeyed
-// insert is a plain INSERT with no read at all, and a keyed one is an
-// ON CONFLICT DO NOTHING insert plus exactly one primary-key read-back.
-func TestInsertTxCostsOneReadOnlyWithAKey(t *testing.T) {
+// TestInsertCostsOneStatement pins what an insert costs on a caller's
+// transaction, keyed or not: one INSERT … ON CONFLICT DO NOTHING RETURNING id,
+// and no read at all.
+func TestInsertCostsOneStatement(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name         string
-		opts         InsertOpts
-		wantConflict bool
-		wantReads    int
+		name string
+		opts InsertOpts
 	}{
-		{"unkeyed: a plain insert", InsertOpts{}, false, 0},
-		{"keyed: conflict insert plus a primary-key read-back", InsertOpts{UniqueKey: "k"}, true, 1},
+		{"unkeyed", InsertOpts{}},
+		{"keyed", InsertOpts{UniqueKey: "k"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
-			sqls, rec := countStatements(db)
+			rec := &recordingExecutor{}
 
-			require.NoError(t, rec.Transaction(func(tx *gorm.DB) error {
+			require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+				inner, err := bridgeGORM(tx)
+				require.NoError(t, err)
+				rec.Executor = inner
 				opts := tc.opts
-				opts.Tx = tx
+				opts.Exec = rec
 				id, err := Enqueue(context.Background(), NewClient(db), "k", []byte(`{}`), opts)
 				require.NotEmpty(t, id)
 				return err
 			}))
 
-			var inserts, reads []string
-			for _, s := range *sqls {
-				switch {
-				case strings.HasPrefix(s, "INSERT"):
-					inserts = append(inserts, s)
-				case strings.HasPrefix(s, "SELECT"):
-					reads = append(reads, s)
-				}
-			}
-			require.Len(t, inserts, 1)
-			assert.Equal(t, tc.wantConflict, strings.Contains(inserts[0], "ON CONFLICT"), inserts[0])
-			require.Len(t, reads, tc.wantReads, "%v", reads)
-			if tc.wantReads > 0 {
-				assert.Contains(t, reads[0], "WHERE id IN", "the read-back is a primary-key read")
-			}
+			require.Len(t, rec.statements, 1, "%v", rec.statements)
+			assert.True(t, strings.HasPrefix(rec.statements[0], "INSERT"), rec.statements[0])
+			assert.Contains(t, rec.statements[0], "ON CONFLICT DO NOTHING RETURNING id")
 		})
 	}
 }
@@ -433,24 +417,25 @@ func TestInsertTxKeyedSurfacesNonDuplicateError(t *testing.T) {
 	assert.True(t, strings.HasPrefix(insertErr.Error(), "jobs: insert: "), insertErr.Error())
 }
 
-// TestInsertTxKeyedReadBackFailureNamesTheInsert proves a failed read-back of a
-// keyed single insert on Tx is reported as that insert's failure, in its own
-// words, rather than as a batch's or as a collision.
-func TestInsertTxKeyedReadBackFailureNamesTheInsert(t *testing.T) {
+// TestInsertStatementFailureNamesTheInsert proves a keyed insert whose statement
+// fails for a reason other than a collision is reported as that insert's failure,
+// in its own words, rather than as a collision.
+func TestInsertStatementFailureNamesTheInsert(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	errRead := errors.New("read failed")
-	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:fail_reads",
-		func(tx *gorm.DB) { _ = tx.AddError(errRead) }))
+	errRun := errors.New("statement failed")
 
 	var insertErr error
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		_, insertErr = Enqueue(context.Background(), NewClient(db), "k", []byte(`{}`), InsertOpts{UniqueKey: "k", Tx: tx})
+		inner, err := bridgeGORM(tx)
+		require.NoError(t, err)
+		failing := &hookExecutor{Executor: inner, onQueryRow: func(string) error { return errRun }}
+		_, insertErr = Enqueue(context.Background(), NewClient(db), "k", []byte(`{}`), InsertOpts{UniqueKey: "k", Exec: failing})
 		return nil
 	}))
-	require.ErrorIs(t, insertErr, errRead)
+	require.ErrorIs(t, insertErr, errRun)
 	assert.NotErrorIs(t, insertErr, ErrAlreadyEnqueued)
-	assert.EqualError(t, insertErr, "jobs: insert: read back the row: read failed")
+	assert.EqualError(t, insertErr, "jobs: insert: database operation failed: statement failed")
 }
 
 // TestEnqueueBucketCollisionReadsNothing proves the Scheduler never pays for a
@@ -719,14 +704,18 @@ func TestInsertCollisionWithAHolderThatFinishesBeforeTheRead(t *testing.T) {
 			require.NoError(t, err)
 
 			var finished atomic.Bool
-			require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:finish_holder",
-				func(tx *gorm.DB) {
-					if slices.Contains(tx.Statement.Selects, "unique_active_key") && finished.CompareAndSwap(false, true) {
-						_ = db.Exec("UPDATE jobs SET state = ? WHERE id = ?", string(StateSucceeded), holder).Error
-					}
-				}))
+			inner, err := bridgeGORM(db)
+			require.NoError(t, err)
+			finishing := &hookExecutor{Executor: inner, onQuery: func(string) error {
+				if finished.CompareAndSwap(false, true) {
+					_ = db.Exec("UPDATE jobs SET state = ? WHERE id = ?", string(StateSucceeded), holder).Error
+				}
+				return nil
+			}}
+			withHook := tc.opts
+			withHook.Exec = finishing
 
-			_, err = Enqueue(ctx, c, "dup", []byte(`{}`), tc.opts)
+			_, err = Enqueue(ctx, c, "dup", []byte(`{}`), withHook)
 			require.True(t, finished.Load(), "the holder finished before the read")
 			requireHolder(t, err, "", "subject")
 

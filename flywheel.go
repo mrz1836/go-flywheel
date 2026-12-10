@@ -12,6 +12,7 @@ package flywheel
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	core "github.com/mrz1836/go-flywheel/internal/core"
@@ -39,6 +40,13 @@ type (
 	Actor                 = core.Actor
 	ActorType             = core.ActorType
 	AlreadyEnqueuedError  = core.AlreadyEnqueuedError
+	Dialect               = core.Dialect
+	DialectProvider       = core.DialectProvider
+	Executor              = core.Executor
+	Row                   = core.Row
+	Rows                  = core.Rows
+	SQLConn               = core.SQLConn
+	SQLOption             = core.SQLOption
 	Anomaly               = core.Anomaly
 	AnomalyParams         = core.AnomalyParams
 	AnomalySignal         = core.AnomalySignal
@@ -213,6 +221,8 @@ type (
 )
 
 const (
+	DialectPostgres          = core.DialectPostgres
+	DialectSQLite            = core.DialectSQLite
 	ActorAgent               = core.ActorAgent
 	ActorSystem              = core.ActorSystem
 	ActorUser                = core.ActorUser
@@ -344,6 +354,7 @@ var (
 	ErrUnknownKind        = core.ErrUnknownKind
 	ErrUnknownRunner      = node.ErrUnknownRunner
 	ErrUnsupportedDialect = core.ErrUnsupportedDialect
+	ErrSQLiteTooOld       = core.ErrSQLiteTooOld
 	ErrValidation         = core.ErrValidation
 )
 
@@ -686,6 +697,21 @@ func PauseQueue(ctx context.Context, db *gorm.DB, queue string) error {
 
 func PeriodicHistory(ctx context.Context, db *gorm.DB, slug string) ([]PeriodicFire, error) {
 	return core.PeriodicHistory(ctx, db, slug)
+}
+
+// WrapSQL adapts a *sql.DB, *sql.Tx or *sql.Conn as an Executor for InsertOpts.Exec.
+func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
+	return core.WrapSQL(conn, opts...)
+}
+
+// WithDialect states the dialect of a connection WrapSQL cannot detect.
+func WithDialect(d Dialect) SQLOption {
+	return core.WithDialect(d)
+}
+
+// DialectOfDB returns the dialect of db's driver, for WithDialect on a *sql.Tx.
+func DialectOfDB(db *sql.DB) Dialect {
+	return core.DialectOfDB(db)
 }
 
 func Permanent(err error) error {

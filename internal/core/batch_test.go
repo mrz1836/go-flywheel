@@ -384,7 +384,7 @@ func TestInsertManyHolderReadFailureLeavesTheRowsLanded(t *testing.T) {
 	ctx := context.Background()
 	_, err := Enqueue(ctx, NewClient(db), "pre", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
 	require.NoError(t, err)
-	_ = failHolderReads(t, db)
+	failGormHolderReads(t, db)
 
 	items := []BatchItem{
 		{Kind: "b", Args: []byte(`{}`)},

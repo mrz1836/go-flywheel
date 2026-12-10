@@ -1,0 +1,321 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+
+	"gorm.io/gorm"
+)
+
+// Dialect names the SQL dialect an Executor speaks.
+type Dialect string
+
+// The dialects the runtime writes SQL for.
+const (
+	// DialectPostgres is PostgreSQL: $n placeholders and jsonb columns.
+	DialectPostgres Dialect = "postgres"
+	// DialectSQLite is SQLite 3.35 or later: ? placeholders and text JSON.
+	DialectSQLite Dialect = "sqlite"
+)
+
+// Executor runs the statements an insert needs, on a connection pool or on the
+// caller's transaction.
+//
+// Statements are written with $1, $2, … placeholders; an adapter whose database
+// uses another form rewrites them. An Executor adapts one database layer (pgx,
+// database/sql, GORM) and owns no transaction: the caller begins, commits and
+// rolls back, and a statement run through it joins whatever transaction the
+// adapted value is.
+//
+// An Executor may also implement DialectProvider. One that does not is
+// PostgreSQL.
+type Executor interface {
+	// Exec runs a statement that returns no rows and reports the rows it affected.
+	Exec(ctx context.Context, sql string, args ...any) (rowsAffected int64, err error)
+	// Query runs a statement that returns rows. The caller closes the result.
+	Query(ctx context.Context, sql string, args ...any) (Rows, error)
+	// QueryRow runs a statement expected to return at most one row. An empty
+	// result surfaces from Row.Scan as an error that satisfies
+	// errors.Is(err, sql.ErrNoRows).
+	QueryRow(ctx context.Context, sql string, args ...any) Row
+}
+
+// Rows iterates the result of Executor.Query. It is the common shape of pgx.Rows
+// and *sql.Rows, except that Close reports an error.
+type Rows interface {
+	// Next advances to the next row and reports whether there is one.
+	Next() bool
+	// Scan copies the current row's columns into dest.
+	Scan(dest ...any) error
+	// Err reports an error met while iterating.
+	Err() error
+	// Close releases the rows. It is safe to call more than once.
+	Close() error
+}
+
+// Row is the result of Executor.QueryRow.
+type Row interface {
+	// Scan copies the row's columns into dest, or returns an error satisfying
+	// errors.Is(err, sql.ErrNoRows) when the statement returned no row.
+	Scan(dest ...any) error
+}
+
+// DialectProvider is the optional Executor capability that names the dialect.
+// An Executor without it is treated as PostgreSQL.
+type DialectProvider interface {
+	// Dialect returns the SQL dialect the executor speaks.
+	Dialect() Dialect
+}
+
+// dialectOf returns the dialect an executor speaks: its own, else PostgreSQL.
+func dialectOf(e Executor) Dialect {
+	if p, ok := e.(DialectProvider); ok {
+		if d := p.Dialect(); d != "" {
+			return d
+		}
+	}
+	return DialectPostgres
+}
+
+// SQLConn is what WrapSQL adapts: the method set *sql.DB, *sql.Tx and *sql.Conn
+// share.
+type SQLConn interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// SQLOption configures WrapSQL.
+type SQLOption func(*sqlExecutor)
+
+// WithDialect states the dialect of the wrapped connection. It is needed for a
+// *sql.Tx or *sql.Conn on SQLite, and for a SQLite driver WrapSQL does not
+// recognize; a *sql.DB on a recognized driver needs no option.
+func WithDialect(d Dialect) SQLOption {
+	return func(e *sqlExecutor) { e.dialect = d }
+}
+
+// DialectOfDB returns the dialect of db's driver: SQLite for a driver whose type
+// is named sqlite, PostgreSQL otherwise. Pass it to WithDialect to wrap a *sql.Tx
+// opened from db.
+func DialectOfDB(db *sql.DB) Dialect {
+	if db == nil {
+		return DialectPostgres
+	}
+	return dialectFromDriverName(fmt.Sprintf("%T", db.Driver()))
+}
+
+// dialectFromDriverName maps a driver's Go type name onto a dialect.
+func dialectFromDriverName(name string) Dialect {
+	if strings.Contains(strings.ToLower(name), "sqlite") {
+		return DialectSQLite
+	}
+	return DialectPostgres
+}
+
+// WrapSQL adapts a *sql.DB, *sql.Tx or *sql.Conn as an Executor. A statement run
+// through it joins the transaction when conn is a *sql.Tx.
+//
+// The dialect is detected once, here, from the driver of a *sql.DB; any other
+// conn is PostgreSQL unless WithDialect says otherwise.
+func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
+	e := &sqlExecutor{conn: conn}
+	if db, ok := conn.(*sql.DB); ok {
+		e.dialect = DialectOfDB(db)
+	}
+	for _, opt := range opts {
+		opt(e)
+	}
+	if e.dialect == "" {
+		e.dialect = DialectPostgres
+	}
+	return e
+}
+
+// sqlExecutor is the database/sql adapter.
+type sqlExecutor struct {
+	conn    SQLConn
+	dialect Dialect
+}
+
+// Dialect implements DialectProvider.
+func (e *sqlExecutor) Dialect() Dialect { return e.dialect }
+
+// Exec implements Executor.
+func (e *sqlExecutor) Exec(ctx context.Context, query string, args ...any) (int64, error) {
+	q, err := prepareSQL(ctx, e, e.dialect, query)
+	if err != nil {
+		return 0, err
+	}
+	res, err := e.conn.ExecContext(ctx, q, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// Query implements Executor.
+func (e *sqlExecutor) Query(ctx context.Context, query string, args ...any) (Rows, error) {
+	q, err := prepareSQL(ctx, e, e.dialect, query)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := e.conn.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// QueryRow implements Executor.
+func (e *sqlExecutor) QueryRow(ctx context.Context, query string, args ...any) Row {
+	q, err := prepareSQL(ctx, e, e.dialect, query)
+	if err != nil {
+		return errRow{err}
+	}
+	return e.conn.QueryRowContext(ctx, q, args...)
+}
+
+// errRow is a Row that failed before it ran.
+type errRow struct{ err error }
+
+// Scan returns the error.
+func (r errRow) Scan(...any) error { return r.err }
+
+// bridgeGORM is the internal bridge from a *gorm.DB — a pool or a transaction —
+// to an Executor. It runs statements on the handle's connection pool, bypassing
+// GORM's callbacks, so they join the handle's transaction exactly as GORM's own
+// would. It fails when the handle's pool is not one database/sql can drive.
+func bridgeGORM(db *gorm.DB) (Executor, error) {
+	pool, ok := db.Statement.ConnPool.(SQLConn)
+	if !ok {
+		return nil, fmt.Errorf("jobs: the gorm handle's connection pool (%T) cannot run plain statements", db.Statement.ConnPool)
+	}
+	d := DialectPostgres
+	if db.Name() == "sqlite" {
+		d = DialectSQLite
+	}
+	return &sqlExecutor{conn: pool, dialect: d}, nil
+}
+
+// The oldest SQLite with RETURNING.
+const sqliteMinMajor, sqliteMinMinor = 3, 35
+
+var sqliteGate struct {
+	mu   sync.Mutex
+	done bool
+	err  error
+}
+
+// ErrSQLiteTooOld reports a SQLite library older than 3.35, which has no RETURNING.
+var ErrSQLiteTooOld = errors.New("flywheel: SQLite 3.35 or later is required (RETURNING)")
+
+// prepareSQL readies a statement for e's dialect: it rebinds the placeholders
+// for SQLite, after checking once per process that the library is new enough.
+func prepareSQL(ctx context.Context, e *sqlExecutor, d Dialect, query string) (string, error) {
+	if d != DialectSQLite {
+		return query, nil
+	}
+	if err := checkSQLiteVersion(ctx, e); err != nil {
+		return "", err
+	}
+	return rebindQuestion(query), nil
+}
+
+// checkSQLiteVersion runs select sqlite_version() once per process and caches a
+// definite answer: the library's version is a property of the linked driver, not
+// of a connection. A failed query is not cached.
+func checkSQLiteVersion(ctx context.Context, e *sqlExecutor) error {
+	if done, err := sqliteGateResult(); done {
+		return err
+	}
+	// The query runs outside the lock: on a one-connection pool the lock holder
+	// would otherwise wait for a connection that another caller holds while it
+	// waits for the lock.
+	var v string
+	if err := e.conn.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&v); err != nil {
+		return fmt.Errorf("jobs: read the SQLite version: %w", err)
+	}
+	sqliteGate.mu.Lock()
+	defer sqliteGate.mu.Unlock()
+	if !sqliteGate.done {
+		sqliteGate.done = true
+		if !sqliteAtLeast(v, sqliteMinMajor, sqliteMinMinor) {
+			sqliteGate.err = fmt.Errorf("%w (found %s)", ErrSQLiteTooOld, v)
+		}
+	}
+	return sqliteGate.err
+}
+
+// sqliteGateResult returns the cached version verdict, and whether there is one.
+func sqliteGateResult() (done bool, err error) {
+	sqliteGate.mu.Lock()
+	defer sqliteGate.mu.Unlock()
+	return sqliteGate.done, sqliteGate.err
+}
+
+// sqliteAtLeast reports whether version "major.minor.patch" is at least
+// major.minor.
+func sqliteAtLeast(version string, major, minor int) bool {
+	parts := strings.Split(version, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	maj, err1 := strconv.Atoi(parts[0])
+	mnr, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return maj > major || (maj == major && mnr >= minor)
+}
+
+// rebindQuestion rewrites $n placeholders as ?, leaving anything inside a
+// single-quoted string literal alone. The statements the runtime writes use each
+// placeholder once, in ascending order, so positional ? binds the same values.
+func rebindQuestion(query string) string {
+	var b strings.Builder
+	b.Grow(len(query))
+	inString := false
+	for i := 0; i < len(query); i++ {
+		c := query[i]
+		switch {
+		case c == '\'':
+			inString = !inString
+			b.WriteByte(c)
+		case c == '$' && !inString && i+1 < len(query) && query[i+1] >= '0' && query[i+1] <= '9':
+			j := i + 1
+			for j < len(query) && query[j] >= '0' && query[j] <= '9' {
+				j++
+			}
+			b.WriteByte('?')
+			i = j - 1
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// isUniqueViolation reports whether err carries a unique-constraint violation in
+// a driver-neutral way: a PostgreSQL SQLSTATE 23505 through SQLState(), or one of
+// SQLite's unique / primary-key constraint codes through Code(). It imports
+// neither driver.
+func isUniqueViolation(err error) bool {
+	var pg interface{ SQLState() string }
+	if errors.As(err, &pg) && pg.SQLState() == "23505" {
+		return true
+	}
+	var lite interface{ Code() int }
+	if errors.As(err, &lite) {
+		switch lite.Code() {
+		case 1555, 2067: // SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_UNIQUE
+			return true
+		}
+	}
+	return false
+}

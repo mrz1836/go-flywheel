@@ -51,7 +51,7 @@ terminal job once it is older than the window, and with the row goes the key: th
 lands and runs the work again. When "at most once" has to outlive retention, hold the key where retention
 cannot reach it. Either keep retention off, or its window longer than the key must hold, or record the key
 in a table of your own under a unique constraint, written in the same transaction as the enqueue
-(`InsertOpts.Tx`), so your table, not the job row, refuses the second submission.
+(`InsertOpts.Exec` or `InsertOpts.Tx`), so your table, not the job row, refuses the second submission.
 
 <br>
 
@@ -171,7 +171,7 @@ finished starts the next run: the key freed when the job did.
   paused job, or one whose queue no runner serves, would otherwise be waited on forever. At the deadline
   it returns the last view it read and an error wrapping `ctx.Err()` that says what state the job was
   still in.
-- **Wait after an outbox commit.** A job inserted on `InsertOpts.Tx` is invisible to `db` until your
+- **Wait after an outbox commit.** A job inserted on `InsertOpts.Exec` or `InsertOpts.Tx` is invisible to `db` until your
   transaction commits, and waiting on it before then returns `ErrJobNotFound`.
 - **Wait on the primary.** Pass `WaitForJob` the database the job was written through, not a read
   replica: a lagging replica has not seen a job enqueued — or named by a collision — a moment ago, so
@@ -291,7 +291,7 @@ func (w *ChargeWorker) Work(ctx context.Context, job *flywheel.Job[ChargeArgs]) 
 | At most one per time window | either, with the bucket in the key | same-bucket job | per the key type above | per the key type above |
 | Correlate an effect to an attempt | *(not a unique key)* — use `Job.RunID` | — | — | — |
 | Make an external call happen once across attempts | *(not a job key)* — use `Job.EffectKey(name)` as the provider's idempotency key or a ledger's unique key | — | — | a new job has new keys |
-| Enqueue atomically with your own write | *(any key)* + `InsertOpts.Tx` | per the key | per the key | the job exists iff your transaction commits; a collision leaves the transaction usable |
+| Enqueue atomically with your own write | *(any key)* + `InsertOpts.Exec` (pgx, `database/sql`) or `InsertOpts.Tx` (GORM) | per the key | per the key | the job exists iff your transaction commits; a collision leaves the transaction usable |
 
 The distinction that trips people up: **`UniqueKey` colliding with a terminal job is a feature, not a
 bug.** It is what "at most once" means. If you find yourself wanting the key to free up after the
@@ -415,3 +415,32 @@ the worker's `Classifier` returns a class for it.
 
 **The anti-pattern it replaces:** implementing `Classifier` for a whole kind to recognise one error, or
 translating the same error into a `Result` at every worker.
+
+<br>
+
+## 9. Enqueue inside your own transaction — pgx, `database/sql` or GORM
+
+The job must exist if and only if your own write commits. Hand the insert your transaction, whatever layer
+it comes from:
+
+```go
+// pgx
+tx, _ := pool.Begin(ctx)
+defer tx.Rollback(ctx)
+_, _ = tx.Exec(ctx, "INSERT INTO orders (id) VALUES ($1)", orderID)
+_, err := flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, flywheel.InsertOpts{Exec: pgxexec.Wrap(tx)})
+
+// database/sql
+tx, _ := db.BeginTx(ctx, nil)
+defer tx.Rollback()
+_, err = flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, flywheel.InsertOpts{Exec: flywheel.WrapSQL(tx)})
+
+// GORM
+err = gdb.Transaction(func(tx *gorm.DB) error {
+    _, err := flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, flywheel.InsertOpts{Tx: tx})
+    return err
+})
+```
+
+A unique-key collision comes back as an `*AlreadyEnqueuedError` and leaves your transaction usable, so your
+other writes still commit. [`DATABASE.md`](DATABASE.md) has the adapters and the dialect rules.
