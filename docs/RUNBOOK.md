@@ -894,6 +894,11 @@ deadlock under load. The library verifies the pragmas at construction (`NewSQLit
 `NewSQLiteDriverWithOptions` returns `ErrSQLitePragma`), but it cannot set them for you — they are DSN
 parameters on the connection you open.
 
+**Import the driver you open the database with.** The library imports no SQLite driver, so a program
+that uses it only with PostgreSQL links no SQLite engine. Your program imports the driver whose dialector
+it passes to `gorm.Open` (the README's quickstart uses `github.com/glebarez/sqlite`), as it already does
+to open the database.
+
 **The exact DSN.** Open the connection with every one of these:
 
 ```
@@ -907,6 +912,11 @@ file:/path/to/app.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragm
 | `synchronous(NORMAL)` | A committed outcome survives a crash. `OFF` risks losing committed job state on power loss and is **rejected**; `NORMAL` or `FULL` are safe. |
 | `foreign_keys(1)` | A host foreign key onto `job_runs` is unenforced without it. The runtime declares none, so this is **warned about, not required** — set it if your schema has such an FK. |
 | `_txlock=immediate` | The claim's write lock is taken up front. Without it the transaction starts deferred and can hit `SQLITE_BUSY` upgrading to a write mid-claim, even against a single writer. It is a DSN parameter `PRAGMA` cannot report, so the check **warns** when the DSN lacks it rather than failing. |
+
+**Where the `_txlock` warning reads the DSN.** The check reads it from the `DSN` field of the dialector
+the connection was opened with, which `github.com/glebarez/sqlite` and `gorm.io/driver/sqlite` both
+have. With a dialector it can't read, such as one your code wraps around the driver's, the check stays
+silent, so confirm `_txlock=immediate` in that DSN yourself.
 
 **The single-writer constraint.** SQLite serializes writers and has no `SKIP LOCKED`, so the runtime's
 SQLite driver is correct only at `Concurrency: 1` — `NewRunner` enforces this with

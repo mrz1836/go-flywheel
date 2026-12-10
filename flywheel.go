@@ -17,7 +17,7 @@ import (
 
 	core "github.com/mrz1836/go-flywheel/internal/core"
 	node "github.com/mrz1836/go-flywheel/internal/node"
-	"github.com/mrz1836/go-foundation/testutil"
+	"github.com/mrz1836/go-foundation/testutil/httpfake"
 	"gorm.io/gorm"
 )
 
@@ -98,7 +98,7 @@ type (
 	ErrorGroupsResult     = core.ErrorGroupsResult
 	ExecutorClass         = core.ExecutorClass
 	FailureView           = core.FailureView
-	FakeHTTPDoer          = testutil.FakeHTTPDoer
+	FakeHTTPDoer          = httpfake.FakeHTTPDoer
 	FinalizeOutcome       = core.FinalizeOutcome
 	FinishEvent           = core.FinishEvent
 	FinishedCursor        = core.FinishedCursor
@@ -626,7 +626,7 @@ func NewDBLimiter(db *gorm.DB, cfg DBLimiterConfig) (*DBLimiter, error) {
 }
 
 func NewFakeHTTPDoer() *FakeHTTPDoer {
-	return testutil.NewFakeHTTPDoer()
+	return httpfake.NewFakeHTTPDoer()
 }
 
 func NewNode(cfg NodeConfig) (*Node, error) {

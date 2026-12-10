@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/glebarez/sqlite v1.11.0
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/mrz1836/go-foundation v0.15.0
+	github.com/mrz1836/go-foundation v0.16.0
 	github.com/mrz1836/go-selfupdate v0.1.7
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/spf13/cobra v1.10.2

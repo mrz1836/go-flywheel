@@ -6,8 +6,8 @@ import (
 
 // HTTPDoer is the seam through which workers make external HTTP calls. Tests
 // substitute a fake so no real network call is made — see
-// go-foundation/testutil.FakeHTTPDoer, re-exported as flywheel.FakeHTTPDoer,
-// which satisfies this interface structurally.
+// go-foundation/testutil/httpfake.FakeHTTPDoer, re-exported as
+// flywheel.FakeHTTPDoer, which satisfies this interface structurally.
 type HTTPDoer interface {
 	Do(req *http.Request) (*http.Response, error)
 }

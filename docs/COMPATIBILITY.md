@@ -68,8 +68,8 @@ new method would break every implementation, so a new capability goes in a new o
 the runtime detects with a type assertion: `DialectProvider` extends `Executor` that way.
 
 **Types from other modules follow their own promise.** Some signatures carry types this module does not
-own: `*gorm.DB`, pgx's types, and `FakeHTTPDoer`, which is go-foundation's `testutil.FakeHTTPDoer` under
-this module's name. This promise covers which of those types an API takes or returns, not the types'
+own: `*gorm.DB`, pgx's types, and `FakeHTTPDoer`, which is go-foundation's `testutil/httpfake.FakeHTTPDoer`
+(also reachable as `testutil.FakeHTTPDoer`) under this module's name. This promise covers which of those types an API takes or returns, not the types'
 own APIs.
 
 **OpenTelemetry's messaging attributes follow upstream.** The span attributes `flywheelotel` takes from

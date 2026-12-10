@@ -56,8 +56,8 @@ github.com/mattn/go-sqlite3 v1.14.47 h1:jOBI62gS7nKeZv+as1oGEy0+1qISgXwH/QBlR6Kb
 github.com/mattn/go-sqlite3 v1.14.47/go.mod h1:6JTjA44L93a0QCyJef5YvlPoKXntQPjzWv5gtm9sB6w=
 github.com/microsoft/go-mssqldb v1.7.2 h1:CHkFJiObW7ItKTJfHo1QX7QBBD1iV+mn1eOyRP3b/PA=
 github.com/microsoft/go-mssqldb v1.7.2/go.mod h1:kOvZKUdrhhFQmxLZqbwUV0rHkNkZpthMITIb2Ko1IoA=
-github.com/mrz1836/go-foundation v0.15.0 h1:XeyHNp2gSeYlD6DyX3fj01nOZFtKk55ua/OcH8yOtvQ=
-github.com/mrz1836/go-foundation v0.15.0/go.mod h1:AJ7d3ZjT6KyQ2aK0IY/NPI6vPH/DPcIZRvlJc4ryT6g=
+github.com/mrz1836/go-foundation v0.16.0 h1:Go2MQQ5u7ZgBVTIUBg+XZ2y5BFHNFZcZlVQDchfomWc=
+github.com/mrz1836/go-foundation v0.16.0/go.mod h1:qNxzUsDO1yHrx9y+5vysJ1j90F+McWf7c8HvnUqzG18=
 github.com/mrz1836/go-sanitize v1.6.2 h1:kYGZzEhEKtwXOpfItA27S3VF2ZZqrE4LhKVB8/eO8VA=
 github.com/mrz1836/go-sanitize v1.6.2/go.mod h1:pvfxDJrk2WZZyNcWQ25OqRJxkiohPc9/0f3BQHcpHRY=
 github.com/mrz1836/go-selfupdate v0.1.7 h1:COjQpTXPrnnwRw5l4w+qhJzuGT+805wcadQ+wT/b3BI=

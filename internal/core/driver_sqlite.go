@@ -7,8 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/glebarez/sqlite"
-	founddb "github.com/mrz1836/go-foundation/db"
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/gorm"
 )
@@ -45,7 +43,7 @@ type SQLiteOpts struct {
 // rather than failing. A host that wants a missing pragma to be fatal should call
 // NewSQLiteDriverWithOptions.
 func NewSQLiteDriver(db *gorm.DB) Driver {
-	if err := checkSQLitePragmas(db); err != nil {
+	if err := checkSQLitePragmas(db, slog.Default()); err != nil {
 		slog.Default().Error(
 			"flywheel: sqlite connection check failed; the serialized claim can deadlock under load — "+
 				"use NewSQLiteDriverWithOptions to make this fatal, or see the embedder checklist in docs/RUNBOOK.md",
@@ -68,7 +66,7 @@ func NewSQLiteDriver(db *gorm.DB) Driver {
 // construction rather than as an intermittent failure later.
 func NewSQLiteDriverWithOptions(db *gorm.DB, opts SQLiteOpts) (Driver, error) {
 	if !opts.SkipPragmaCheck {
-		if err := checkSQLitePragmas(db); err != nil {
+		if err := checkSQLitePragmas(db, slog.Default()); err != nil {
 			return nil, err
 		}
 	}
@@ -78,23 +76,19 @@ func NewSQLiteDriverWithOptions(db *gorm.DB, opts SQLiteOpts) (Driver, error) {
 // checkSQLitePragmas verifies the connection pragmas the serialized claim relies
 // on, returning ErrSQLitePragma (naming the pragma) on a hard failure. The fatal
 // checks — WAL for a file database (an in-memory database, which cannot use WAL,
-// is exempt), a positive busy_timeout, and a safe synchronous level — are the
-// shared verifier in go-foundation/db; on success this adds flywheel's own
-// non-fatal warnings for a file database. foreign_keys and _txlock are warned
-// about (file databases only), never fatal.
-func checkSQLitePragmas(db *gorm.DB) error {
-	if err := founddb.VerifySQLitePragmas(db); err != nil {
+// is exempt), a positive busy_timeout, and a safe synchronous level — are
+// verifySQLitePragmas; on success this adds the non-fatal warnings for a file
+// database. foreign_keys and _txlock are warned about (file databases only),
+// never fatal, through logger.
+func checkSQLitePragmas(db *gorm.DB, logger *slog.Logger) error {
+	inMemory, err := verifySQLitePragmas(db)
+	if err != nil {
 		return err
 	}
-	// The fatal checks passed, so journal_mode is either wal or memory; re-read
-	// it to decide whether to add the file-only warnings. An in-memory database
-	// is exempt — a single writer makes foreign_keys and _txlock moot.
-	journalMode, err := founddb.SQLitePragmaString(db, "journal_mode")
-	if err != nil {
-		return fmt.Errorf("%w: reading journal_mode: %w", ErrSQLitePragma, err)
-	}
-	if !strings.EqualFold(journalMode, "memory") {
-		warnSQLitePragmas(db)
+	// An in-memory database is exempt from the warnings: a single writer makes
+	// foreign_keys and _txlock moot.
+	if !inMemory {
+		warnSQLitePragmas(db, logger)
 	}
 	return nil
 }
@@ -106,22 +100,20 @@ func checkSQLitePragmas(db *gorm.DB) error {
 // connection — a false negative that rejects a working connection is a worse
 // failure than a documented requirement — and neither fires for an in-memory
 // database, where a single writer makes both moot.
-func warnSQLitePragmas(db *gorm.DB) {
-	if foreignKeys, err := founddb.SQLitePragmaInt(db, "foreign_keys"); err == nil && foreignKeys == 0 {
-		slog.Default().Warn(
+func warnSQLitePragmas(db *gorm.DB, logger *slog.Logger) {
+	if foreignKeys, err := sqlitePragma[int](db, "foreign_keys"); err == nil && foreignKeys == 0 {
+		logger.Warn(
 			"flywheel: sqlite foreign_keys is off; a host FK onto job_runs will be unenforced (the runtime declares none)",
 		)
 	}
 
 	// _txlock is a DSN parameter PRAGMA cannot report, so it is read off the
-	// dialector when that is the glebarez driver and skipped otherwise.
-	if d, ok := db.Dialector.(*sqlite.Dialector); ok {
-		if !strings.Contains(strings.ToLower(d.DSN), "_txlock=immediate") {
-			slog.Default().Warn(
-				"flywheel: sqlite DSN lacks _txlock=immediate; the claim's write lock is taken lazily and can " +
-					"hit SQLITE_BUSY under load — see the embedder checklist in docs/RUNBOOK.md",
-			)
-		}
+	// dialector when its DSN can be read (sqliteDSN) and skipped otherwise.
+	if dsn, ok := sqliteDSN(db.Dialector); ok && !strings.Contains(strings.ToLower(dsn), "_txlock=immediate") {
+		logger.Warn(
+			"flywheel: sqlite DSN lacks _txlock=immediate; the claim's write lock is taken lazily and can " +
+				"hit SQLITE_BUSY under load — see the embedder checklist in docs/RUNBOOK.md",
+		)
 	}
 }
 
