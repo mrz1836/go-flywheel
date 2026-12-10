@@ -114,7 +114,7 @@ func TestSweepEventNamesEachReclaimedJob(t *testing.T) {
 		db := newDB(t)
 		rec := &sweepRecorder{}
 		s := newSchedulerCfg(t, SchedulerConfig{
-			DB: db, Client: NewClient(db), Driver: &opaqueSweepDriver{Driver: NewSQLiteDriver(db), reclaimed: 2}, Observer: rec,
+			DB: db, Client: NewClient(db), Driver: &opaqueSweepDriver{Driver: noGraceSQLiteDriver(db), reclaimed: 2}, Observer: rec,
 		})
 		n, err := s.Sweep(context.Background())
 		require.NoError(t, err)

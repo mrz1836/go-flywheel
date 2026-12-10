@@ -317,6 +317,7 @@ var (
 	ErrBarrierTooWide     = core.ErrBarrierTooWide
 	ErrBulkTooLarge       = core.ErrBulkTooLarge
 	ErrBulkUnbounded      = core.ErrBulkUnbounded
+	ErrClaimLost          = core.ErrClaimLost
 	ErrDecodeArgs         = core.ErrDecodeArgs
 	ErrDuplicateRunner    = node.ErrDuplicateRunner
 	ErrFollowUpLimit      = core.ErrFollowUpLimit

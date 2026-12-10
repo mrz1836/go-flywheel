@@ -58,6 +58,9 @@ func (d *postgresDriver) Sweep(ctx context.Context, now time.Time) (int, error) 
 // reclaimUpdate's and reclaimDiscardUpdate's, which SQLite applies as two
 // updates.
 //
+// The lease is expired when leased_until is before cutoff, which is now less
+// DriverOpts.ReclaimGrace; now stamps finalized_at and updated_at.
+//
 // The crash count is in the statement only when there is a budget, so the
 // default sweep reads no run before it updates the stubs. When it is there it
 // probes each reclaimed job's own runs through job_runs_job_attempt; the lock
@@ -69,7 +72,7 @@ func (d *postgresDriver) Sweep(ctx context.Context, now time.Time) (int, error) 
 // dialect divergence in a reclaim path, introduced by the rewrite that exists to
 // make the dialects explicit.
 func (d *postgresDriver) reclaimExpired(
-	ctx context.Context, tx *gorm.DB, now time.Time, limit int,
+	ctx context.Context, tx *gorm.DB, now, cutoff time.Time, limit int,
 ) ([]reclaimedJob, error) {
 	spent, args := "attempt >= max_attempts", []any{}
 	if maxCrashes := d.opts.MaxCrashes; maxCrashes > 0 {
@@ -95,7 +98,7 @@ RETURNING jobs.id, jobs.state, jobs.kind, jobs.queue, jobs.attempt, jobs.max_att
     expired.leased_until`
 
 	var rows []reclaimRow
-	args = append(args, now, limit, now, now)
+	args = append(args, cutoff, limit, now, now)
 	if err := tx.WithContext(ctx).Raw(sql, args...).Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("jobs: reclaim jobs: %w", err)
 	}

@@ -21,6 +21,20 @@ never reclaimed, because each renewal pushes `leased_until` ahead of the sweep's
   `flywheel_job_duration_seconds`. The lease is the recovery deadline for a *crashed* worker — too long
   and a genuinely dead job waits that long before its work is retried; too short and a slow-but-alive
   worker risks reclaim if the heartbeat ever stalls.
+- **`DriverOpts.ReclaimGrace` (default 60 s) is how long a lease must have been expired before the sweep
+  reclaims it, and it is what lets running jobs survive a database outage.** While the database is away no
+  renewal lands and every lease lapses, so without a grace the first sweep after it returns reclaims every
+  job that was in flight while its worker is still running. Within the grace each runner renews first, and
+  the job is never reclaimed. Size it to the longest outage or failover you want to ride out, minus the
+  lease: an outage of `T` leaves leases lapsed for `T - LeaseDuration`, and the grace must exceed that. A
+  negative value turns it off.
+- **Recovery from a real crash takes about `LeaseDuration + ReclaimGrace + SweepInterval`.** A runner that
+  dies leaves its lease to run out, then the grace, and the next sweep (every 30 s by default) takes the
+  job: up to roughly two minutes with the defaults. That is the price of the grace; if you need faster
+  crash recovery and can tolerate duplicated work through an outage, shorten the grace, or set it
+  negative. See [the runbook](RUNBOOK.md#the-database-is-down-or-failing-over).
+- **A failed renewal is retried every quarter of `HeartbeatInterval`, at least once a second,** until it
+  holds or the claim is gone, so a runner re-asserts its lease within seconds of the database returning.
 - **Do not set a lease under three seconds without setting `HeartbeatInterval` explicitly.** The derived
   interval floors at one second, so a lease at or under three seconds gets less renewal headroom than
   the `/3` divisor promises, and one at or under a second gets none. Short-lease deployments should set

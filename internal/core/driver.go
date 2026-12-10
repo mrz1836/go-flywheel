@@ -141,6 +141,10 @@ const (
 	// O(children) completion count per child finalize on top of the cheap chunked
 	// insert FollowUpLimit bounds, so an operator may want to cap it independently.
 	defaultBarrierMaxChildren = 10000
+	// defaultReclaimGrace is how long a lease must be expired before the sweep
+	// reclaims it, when DriverOpts.ReclaimGrace is left zero. It is sized to ride
+	// out a typical managed-database failover, which commonly outlasts the lease.
+	defaultReclaimGrace = time.Minute
 )
 
 // DriverOpts configures a Driver's batching behavior and its lease sweep's crash
@@ -190,6 +194,36 @@ type DriverOpts struct {
 	// attempt. Zero or negative gives crashes no budget of their own: a crash spends
 	// one attempt, and the job is discarded when its attempts are used up.
 	MaxCrashes int
+
+	// ReclaimGrace is how long a lease must have been expired before the sweep
+	// reclaims it: a job is reclaimed when its leased_until is older than now minus
+	// the grace. Zero selects defaultReclaimGrace (60 seconds); a negative value
+	// disables the grace, so the sweep reclaims a lease the moment it expires.
+	//
+	// The grace is what lets a running job survive a database outage. While the
+	// database is unreachable no renewal can land, so every lease lapses even
+	// though every worker is healthy; when the database returns, the next sweep
+	// would otherwise reclaim all of them before their runners have renewed, and
+	// each job would run twice at once. Within the grace a runner's first renewal
+	// after the outage still holds its claim, because renewal is fenced on the
+	// lease token and not on the expiry.
+	//
+	// It also lengthens recovery from a real crash: a job whose runner died is
+	// reclaimed about lease + grace + the sweep interval after its last renewal.
+	// Size it to the longest database outage or failover to ride out.
+	ReclaimGrace time.Duration
+}
+
+// reclaimGrace resolves the reclaim grace: zero selects the default and a
+// negative value disables it.
+func (o DriverOpts) reclaimGrace() time.Duration {
+	switch {
+	case o.ReclaimGrace < 0:
+		return 0
+	case o.ReclaimGrace == 0:
+		return defaultReclaimGrace
+	}
+	return o.ReclaimGrace
 }
 
 // sweepBatchSize resolves the configured batch size, applying the default for a
@@ -238,17 +272,19 @@ func (o DriverOpts) barrierMaxChildren() int {
 }
 
 // reclaimFunc is one dialect's expired-lease batch: it selects up to limit jobs
-// whose lease expired before now, discards each one whose crashed attempt was
+// whose lease expired before cutoff (the sweep's now less DriverOpts.ReclaimGrace),
+// discards each one whose crashed attempt was
 // its last or spent its crash budget (spentAttempts, crashBudgetSpent) and
 // returns the rest to available, clears every fence token, and reports the jobs
-// it reclaimed in reclaim order.
+// it reclaimed in reclaim order. now stamps what the reclaim writes
+// (finalized_at, updated_at); cutoff alone decides which leases are expired.
 //
 // The dialect passes this *up* into the shared loop rather than the loop
 // reaching *down* into the dialect, because Go embedding promotes methods
 // without dispatching them: a loop on baseDriver calling d.reclaimExpired would
 // bind to baseDriver's own copy, never the outer type's, and the SKIP LOCKED
 // path would silently never run.
-type reclaimFunc func(ctx context.Context, tx *gorm.DB, now time.Time, limit int) ([]reclaimedJob, error)
+type reclaimFunc func(ctx context.Context, tx *gorm.DB, now, cutoff time.Time, limit int) ([]reclaimedJob, error)
 
 // reclaimedJob is one job a reclaim batch took from an expired lease: the state
 // the reclaim left it in, and what the sweep needs to crash its run stub, report
@@ -1001,6 +1037,7 @@ func (d *baseDriver) InsertChild(
 // tidiness.
 func (d *baseDriver) sweep(ctx context.Context, now time.Time, reclaim reclaimFunc) (int, error) {
 	batchSize := d.opts.sweepBatchSize()
+	cutoff := now.Add(-d.opts.reclaimGrace())
 	report := sweepReportFrom(ctx)
 	reclaimed := 0
 	for {
@@ -1010,7 +1047,7 @@ func (d *baseDriver) sweep(ctx context.Context, now time.Time, reclaim reclaimFu
 		if err := ctx.Err(); err != nil {
 			return reclaimed, fmt.Errorf("jobs: sweep cancelled after %d reclaimed: %w", reclaimed, err)
 		}
-		swept, err := d.sweepBatch(ctx, now, batchSize, reclaim)
+		swept, err := d.sweepBatch(ctx, now, cutoff, batchSize, reclaim)
 		if err != nil {
 			return reclaimed, err
 		}
@@ -1032,11 +1069,11 @@ func (d *baseDriver) sweep(ctx context.Context, now time.Time, reclaim reclaimFu
 // It returns the batch's jobs in reclaim order, each with its crashed run and the
 // state the reclaim applied.
 func (d *baseDriver) sweepBatch(
-	ctx context.Context, now time.Time, limit int, reclaim reclaimFunc,
+	ctx context.Context, now, cutoff time.Time, limit int, reclaim reclaimFunc,
 ) ([]SweptJob, error) {
 	var swept []SweptJob
 	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		jobs, err := reclaim(ctx, tx, now, limit)
+		jobs, err := reclaim(ctx, tx, now, cutoff, limit)
 		if err != nil {
 			return err
 		}

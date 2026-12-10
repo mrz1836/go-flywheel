@@ -463,9 +463,16 @@ func upgradeSuite(t *testing.T, bare func(*testing.T) *gorm.DB, migrate func(*go
 // driverForTest selects the dialect's Driver.
 func driverForTest(t *testing.T, db *gorm.DB) Driver {
 	t.Helper()
-	d, err := driverFor(db)
-	require.NoError(t, err)
-	return d
+	// No reclaim grace: these tests expire a lease and sweep at once.
+	opts := DriverOpts{ReclaimGrace: -1}
+	switch db.Name() {
+	case "postgres":
+		return NewPostgresDriverWithOptions(db, opts)
+	default:
+		d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: opts, SkipPragmaCheck: true})
+		require.NoError(t, err)
+		return d
+	}
 }
 
 // TestOldRowsAreAcceptedByTheNewSchemaDefaults pins the column defaults the

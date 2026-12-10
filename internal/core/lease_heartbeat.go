@@ -33,7 +33,7 @@ type renewal int
 const (
 	// renewalHeld means the lease was extended: the attempt still holds its claim.
 	renewalHeld renewal = iota
-	// renewalFailed means the renewal itself failed; the next tick retries it.
+	// renewalFailed means the renewal itself failed; it is retried shortly.
 	renewalFailed
 	// renewalLost means the claim is gone: nothing is left to renew.
 	renewalLost
@@ -59,8 +59,10 @@ const (
 // By default it stops renewing and logs, and the worker keeps running.
 // Cancelling it would be a new failure mode — a worker interrupted
 // mid-side-effect — and it would buy nothing, because the fence discards that
-// worker's result either way. A host that does want cancellation on claim loss
-// has OnLeaseRenewed, which sees every renewal and can act on their absence.
+// worker's result either way. A host whose workers are written to stop safely
+// opts in with RunnerConfig.CancelOnLostClaim, which cancels the attempt's
+// context with the cause ErrClaimLost to shorten the overlap with the new
+// attempt.
 //
 // CooperativeCancel opts in for the one loss that asks the work to stop: an
 // operator's cancel. With it set, the renewal that finds the claim gone is
@@ -68,9 +70,19 @@ const (
 // attempt's context cancelled, with the cause ErrJobCancelled, for a worker
 // written to stop on it. Every other loss — the lease sweep's reclaim or
 // discard, a claim under another token, a retry, a delete — still cancels
-// nothing, for the reasons above. A read that fails is retried at each
+// nothing, for the reasons above, unless CancelOnLostClaim is also set. A read that fails is retried at each
 // following tick, so one failed statement cannot lose the cancel; renewal never
 // resumes.
+//
+// # Why a failed renewal retries quickly
+//
+// A failed renewal is almost always the database being unreachable, and the
+// reclaim grace (DriverOpts.ReclaimGrace) is the time the runner has, after the
+// database returns, to renew before the sweep reclaims the job. Waiting a whole
+// interval to retry would spend a third of a lease for nothing, so a failure is
+// retried every retryInterval until the renewal holds or the claim is lost; each
+// attempt is bounded by a deadline under the interval so a hung connection
+// cannot stall the retries.
 //
 // # Why progress rides the renewal
 //
@@ -117,21 +129,34 @@ func (r *Runner) startHeartbeat(
 			case <-ticker.C:
 			}
 			if !claimLost {
-				switch verdict, renewedAt := r.renewOnce(hbCtx, raw, runID); verdict {
-				case renewalHeld:
+				verdict, renewedAt, ok := r.renewRetrying(hbCtx, raw, runID, interval, stopped)
+				if !ok {
+					return
+				}
+				if verdict == renewalHeld {
 					r.writeProgress(hbCtx, raw, runID, hooks.progress, renewedAt)
 					hooks.logs.flush(hbCtx, r.cfg.DB, r.cfg.Logger, false)
+					// A renewal that retried left a tick queued behind it; the
+					// cadence restarts from this renewal.
+					ticker.Reset(interval)
 					continue
-				case renewalFailed:
-					continue
-				case renewalLost:
 				}
 				if hooks.cancel == nil {
 					return
 				}
 				claimLost = true
 			}
-			if r.cancelIfJobCancelled(hbCtx, raw, runID, hooks.cancel, !readFailed) {
+			if !r.cfg.CooperativeCancel {
+				// Only CancelOnLostClaim reaches here: nothing to read, the loss is
+				// the whole news.
+				hooks.cancel(ErrClaimLost)
+				return
+			}
+			answered, cancelled := r.cancelIfJobCancelled(hbCtx, raw, runID, hooks.cancel, !readFailed)
+			if answered {
+				if !cancelled && r.cfg.CancelOnLostClaim {
+					hooks.cancel(ErrClaimLost)
+				}
 				return
 			}
 			readFailed = true
@@ -156,20 +181,54 @@ func (r *Runner) startHeartbeat(
 	}
 }
 
+// renewRetrying renews once and, while the renewal itself fails, again every
+// retryInterval(interval) until it is held or lost, so a healthy worker
+// re-asserts its lease within seconds of the database returning rather than a
+// whole interval later. It reports what it found and false when stopped first.
+//
+// This is what the reclaim grace relies on: the grace keeps the sweep from
+// reclaiming a lease for a while after it lapses, and a prompt renewal after
+// the outage is what turns that time into a held claim.
+func (r *Runner) renewRetrying(
+	ctx context.Context, raw RawJob, runID string, interval time.Duration, stopped <-chan struct{},
+) (renewal, time.Time, bool) {
+	retry := retryInterval(interval)
+	for {
+		verdict, renewedAt := r.renewOnce(ctx, raw, runID, interval)
+		if verdict != renewalFailed {
+			return verdict, renewedAt, true
+		}
+		timer := time.NewTimer(retry)
+		select {
+		case <-stopped:
+			timer.Stop()
+			return verdict, renewedAt, false
+		case <-timer.C:
+		}
+	}
+}
+
+// retryInterval is the pause between renewals after a failed one: a quarter of
+// the heartbeat interval, at least one second, and never longer than the
+// interval itself.
+func retryInterval(interval time.Duration) time.Duration {
+	return min(interval, max(minHeartbeatInterval, interval/4))
+}
+
 // renewOnce extends the lease once and reports what it found, with the clock
 // reading the renewal was stamped at.
 //
 // A failed renewal is not the end: the lease still has two intervals to run, so
-// the next tick is the retry, and giving up on one transient error would strand
+// renewRetrying tries again shortly, and giving up on one transient error would strand
 // a job whose worker is perfectly healthy. A *lost* claim is — there is nothing
 // left to renew, and retrying would only repeat the warning.
-func (r *Runner) renewOnce(ctx context.Context, raw RawJob, runID string) (renewal, time.Time) {
+func (r *Runner) renewOnce(ctx context.Context, raw RawJob, runID string, interval time.Duration) (renewal, time.Time) {
 	renewedAt := models.ClockFrom(ctx).Now(ctx)
 	// Renew to now+lease rather than leased_until+lease: a heartbeat that stalled
 	// and then caught up must not be able to bank a lease far into the future.
 	expiresAt := renewedAt.Add(r.cfg.LeaseDuration)
 
-	held, err := r.cfg.Driver.RenewLease(ctx, raw.ID, raw.LeaseToken, expiresAt)
+	held, err := r.renewLeaseBounded(ctx, raw, expiresAt, interval)
 	switch {
 	case err != nil:
 		r.cfg.Logger.WarnContext(ctx, "jobs: lease renewal failed",
@@ -199,6 +258,25 @@ func (r *Runner) renewOnce(ctx context.Context, raw RawJob, runID string) (renew
 	return renewalHeld, renewedAt
 }
 
+// renewLeaseBounded calls Driver.RenewLease with a deadline shorter than the
+// heartbeat interval, so a database that hangs rather than refuses (a paused
+// host, a failover that drops packets) fails the renewal in time for the next
+// attempt instead of blocking the heartbeat past its tick.
+//
+// The SQLite driver runs without the bound: it has no network to hang, and a
+// cancelled statement makes database/sql discard its connection, which destroys
+// a bare `:memory:` database (see startHeartbeat's stop).
+func (r *Runner) renewLeaseBounded(
+	ctx context.Context, raw RawJob, expiresAt time.Time, interval time.Duration,
+) (bool, error) {
+	if _, isSQLite := r.cfg.Driver.(*sqliteDriver); !isSQLite && interval > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, interval-interval/10)
+		defer cancel()
+	}
+	return r.cfg.Driver.RenewLease(ctx, raw.ID, raw.LeaseToken, expiresAt)
+}
+
 // writeProgress writes the attempt's progress when it changed since the last
 // write: one UPDATE of the run's progress and progress_at by its id, stamped
 // with the renewal's clock reading in UTC. The caller runs it only after a
@@ -224,10 +302,10 @@ func (r *Runner) writeProgress(ctx context.Context, raw RawJob, runID string, si
 
 // cancelIfJobCancelled reads the state of a job whose claim this attempt lost
 // and, when it is cancelled, cancels the attempt's context with the cause
-// ErrJobCancelled. It reports whether the read answered: a job in any other
-// state, or one that no longer exists, cancels nothing and also ends the
-// heartbeat, while a failed read returns false so the caller reads again at the
-// next tick. warn logs a failed read; the caller passes it for the first
+// ErrJobCancelled. It reports whether the read answered, and whether it
+// cancelled: a job in any other state, or one that no longer exists, cancels
+// nothing and also ends the heartbeat, while a failed read answers false so the
+// caller reads again at the next tick. warn logs a failed read; the caller passes it for the first
 // failure only, so a streak of them logs one line.
 //
 // It reads through RunnerConfig.DB, by primary key, on the heartbeat's detached
@@ -236,27 +314,28 @@ func (r *Runner) writeProgress(ctx context.Context, raw RawJob, runID string, si
 // database.
 func (r *Runner) cancelIfJobCancelled(
 	ctx context.Context, raw RawJob, runID string, cancelWork context.CancelCauseFunc, warn bool,
-) bool {
+) (answered, cancelled bool) {
 	var row jobRow
 	err := quietMissing(r.cfg.DB).WithContext(ctx).Model(&jobRow{}).
 		Select("state").Where("id = ?", raw.ID).Take(&row).Error
 	switch {
 	case errors.Is(err, gorm.ErrRecordNotFound):
-		return true
+		return true, false
 	case err != nil:
 		if warn {
 			r.cfg.Logger.WarnContext(ctx, "jobs: job state read failed after a lost claim; retrying at the next heartbeat",
 				slog.String("job_id", raw.ID), slog.String("run_id", runID),
 				slog.String("kind", raw.Kind), slog.String("error", err.Error()))
 		}
-		return false
+		return false, false
 	case JobState(row.State) == StateCancelled:
 		r.cfg.Logger.InfoContext(ctx, "jobs: job cancelled; cancelling its running attempt",
 			slog.String("job_id", raw.ID), slog.String("run_id", runID),
 			slog.String("kind", raw.Kind), slog.Int("attempt", raw.Attempt))
 		cancelWork(ErrJobCancelled)
+		return true, true
 	}
-	return true
+	return true, false
 }
 
 // heartbeatInterval resolves the renewal cadence: an explicit positive value as

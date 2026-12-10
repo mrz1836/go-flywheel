@@ -121,6 +121,16 @@ worker can have its job reclaimed and re-dispatched while it is still running. T
 duplication: both attempts ran their external calls. Do not treat holding a lease as holding a lock over
 a shared external resource.
 
+**The sweep waits a grace past the lease, and a runner can cancel a worker whose claim is gone.** A sweep
+reclaims a job only once its lease has been expired for longer than `DriverOpts.ReclaimGrace` (60 seconds
+by default), so a database outage that stops every renewal does not make the next sweep reclaim every
+running job; each runner renews first, and a renewal is fenced on the lease token, not the expiry. The grace
+narrows the window in which two attempts of one job overlap. It does not remove it: an outage longer than
+the lease plus the grace, or a worker stalled that long, still ends in a reclaim while the original runs.
+By default that worker runs on and its result is discarded. `RunnerConfig.CancelOnLostClaim` instead
+cancels its context with the cause `ErrClaimLost` when the runner finds the claim gone, for workers written
+to stop safely mid-step. It shortens the overlap; it does not make the lease a lock.
+
 **A worker that ignores its context runs to completion regardless of timeout.** The runtime cancels the
 worker's context when a lease or execution timeout elapses, but it cannot stop a worker that does not
 check `ctx.Done()`. A goroutine ignoring cancellation runs until it returns on its own. Honor the context

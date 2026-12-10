@@ -163,7 +163,12 @@ func TestRunnerPGLeaseExpiryReclaimsJob(t *testing.T) {
 	).Error)
 
 	// Sweep + drain.
-	sched, err := NewScheduler(db, NewClient(db))
+	// The sweep's reclaim grace is off: the lease expired a minute ago and the
+	// test wants the reclaim itself, not the grace's wait.
+	sched, err := NewSchedulerWithConfig(SchedulerConfig{
+		DB: db, Client: NewClient(db),
+		Driver: NewPostgresDriverWithOptions(db, DriverOpts{ReclaimGrace: -1}),
+	})
 	require.NoError(t, err)
 	reclaimed, err := sched.Sweep(context.Background())
 	require.NoError(t, err)

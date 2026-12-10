@@ -195,7 +195,7 @@ func TestRunnerPGDrainStrandsNothingTheSweepCannotReclaim(t *testing.T) {
 	Register(reg, blocked)
 	seedFastJobs(t, db, jobs)
 
-	driver := NewPostgresDriver(db)
+	driver := NewPostgresDriverWithOptions(db, DriverOpts{ReclaimGrace: -1})
 	r, err := NewRunner(RunnerConfig{
 		DB:            db,
 		Driver:        driver,

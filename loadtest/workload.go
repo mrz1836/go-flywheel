@@ -148,7 +148,9 @@ const runtimeFanOutCeiling = 10_000
 // every parent's finalize with ErrFollowUpLimit or ErrBarrierTooWide. A run at or
 // below the ceiling gets the zero value, which is exactly the runtime default.
 func workDriverOpts(cfg Config) flywheel.DriverOpts {
-	var opts flywheel.DriverOpts
+	// The grace is off: a fault that expires leases and sweeps by hand (see
+	// Harness.reclaimExpired) expects the reclaim to happen at once.
+	opts := flywheel.DriverOpts{ReclaimGrace: -1}
 	c := childCount(cfg)
 	if (cfg.Mix == WorkloadFanOut || cfg.Mix == WorkloadBarrier) && c > runtimeFanOutCeiling {
 		opts.FollowUpLimit = c

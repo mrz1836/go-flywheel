@@ -134,7 +134,7 @@ func newRunner(t testing.TB, db *gorm.DB, reg *Registry) *Runner {
 	t.Helper()
 	runner, err := NewRunner(RunnerConfig{
 		DB:            db,
-		Driver:        NewSQLiteDriver(db),
+		Driver:        noGraceSQLiteDriver(db),
 		Registry:      reg,
 		Queues:        []string{"default", "periodic"},
 		ExecutorClass: "local",
@@ -172,7 +172,7 @@ func clockCtx(ctx context.Context, clk models.Clock) context.Context {
 // which is where a reader should look for it.
 func newScheduler(t testing.TB, db *gorm.DB) *Scheduler {
 	t.Helper()
-	s, err := NewScheduler(db, NewClient(db))
+	s, err := NewSchedulerWithConfig(SchedulerConfig{DB: db, Client: NewClient(db), Driver: noGraceSQLiteDriver(db)})
 	if err != nil {
 		t.Fatalf("newScheduler: %v", err)
 	}
@@ -189,7 +189,7 @@ func newScheduler(t testing.TB, db *gorm.DB) *Scheduler {
 func newSchedulerCfg(t testing.TB, cfg SchedulerConfig) *Scheduler {
 	t.Helper()
 	if cfg.Driver == nil && cfg.DB != nil {
-		cfg.Driver = NewSQLiteDriver(cfg.DB)
+		cfg.Driver = noGraceSQLiteDriver(cfg.DB)
 	}
 	s, err := NewSchedulerWithConfig(cfg)
 	if err != nil {
@@ -242,7 +242,7 @@ func rwRunner(t testing.TB, db *gorm.DB, reg *Registry, mutators ...func(*Runner
 	t.Helper()
 	cfg := RunnerConfig{
 		DB:            db,
-		Driver:        NewSQLiteDriver(db),
+		Driver:        noGraceSQLiteDriver(db),
 		Registry:      reg,
 		Queues:        []string{"default", "periodic"},
 		ExecutorClass: "local",
@@ -258,4 +258,15 @@ func rwRunner(t testing.TB, db *gorm.DB, reg *Registry, mutators ...func(*Runner
 		t.Fatalf("rwRunner: %v", err)
 	}
 	return r
+}
+
+// noGraceSQLiteDriver is a SQLite driver whose sweep reclaims a lease the moment
+// it expires, for the many tests that expire a lease by a second or a minute and
+// sweep at once. The grace itself is tested in reclaim_grace_test.go.
+func noGraceSQLiteDriver(db *gorm.DB) Driver {
+	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: DriverOpts{ReclaimGrace: -1}, SkipPragmaCheck: true})
+	if err != nil {
+		panic(err)
+	}
+	return d
 }

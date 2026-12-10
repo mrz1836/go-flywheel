@@ -150,16 +150,20 @@ func (d *sqliteDriver) Sweep(ctx context.Context, now time.Time) (int, error) {
 // the batch's earlier crashes comes first, and a job whose crash budget this
 // reclaim spends is discarded too; with no budget it reads no run.
 //
+// A lease is expired when leased_until is before cutoff, which is now less
+// DriverOpts.ReclaimGrace, the same cutoff the PostgreSQL path applies; now stamps
+// what the reclaim writes.
+//
 // It runs through Model(&jobRow{}), so GORM's soft-delete scope applies and a
 // soft-deleted running job is left alone. The PostgreSQL path spells that same
 // condition out by hand, because a raw statement inherits no scope.
 func (d *sqliteDriver) reclaimExpired(
-	ctx context.Context, tx *gorm.DB, now time.Time, limit int,
+	ctx context.Context, tx *gorm.DB, now, cutoff time.Time, limit int,
 ) ([]reclaimedJob, error) {
 	var rows []reclaimRow
 	if err := tx.WithContext(ctx).Model(&jobRow{}).
 		Select("id", "kind", "queue", "attempt", "max_attempts", "parent_job_id", "leased_until").
-		Where("state = ? AND leased_until < ?", string(StateRunning), now).
+		Where("state = ? AND leased_until < ?", string(StateRunning), cutoff).
 		Order("leased_until").
 		Limit(limit).
 		Find(&rows).Error; err != nil {

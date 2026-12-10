@@ -159,7 +159,7 @@ func effectKeyStability(t *testing.T, db *gorm.DB) {
 
 	// Expire the blocked attempt's lease and let the sweep reclaim it.
 	require.NoError(t, db.Table("jobs").Where("id = ?", id).Update("leased_until", time.Now().Add(-time.Minute)).Error)
-	sched, err := flywheel.NewScheduler(db, client)
+	sched, err := newCrashScheduler(db, client)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		n, sweepErr := sched.Sweep(ctx)

@@ -243,9 +243,10 @@ func probeStateReads(t *testing.T, db *gorm.DB) *stateReadProbe {
 // heartbeat and lease.
 func coopRunner(
 	t *testing.T, db *gorm.DB, d Driver, reg *Registry, cooperative bool, obs Observer, logs slog.Handler,
+	mutators ...func(*RunnerConfig),
 ) *Runner {
 	t.Helper()
-	r, err := NewRunner(RunnerConfig{
+	cfg := RunnerConfig{
 		DB: db, Driver: d, Registry: reg,
 		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1,
 		LeaseDuration:     coopLease,
@@ -254,7 +255,11 @@ func coopRunner(
 		CooperativeCancel: cooperative,
 		Observer:          obs,
 		Logger:            slog.New(logs),
-	})
+	}
+	for _, mutate := range mutators {
+		mutate(&cfg)
+	}
+	r, err := NewRunner(cfg)
 	require.NoError(t, err)
 	return r
 }
@@ -315,6 +320,7 @@ type coopAttempt struct {
 // with or without CooperativeCancel, returning once the worker is running.
 func startCoopAttempt(
 	t *testing.T, db *gorm.DB, cooperative bool, w *coopWorker[coopArgs], opts InsertOpts,
+	mutators ...func(*RunnerConfig),
 ) *coopAttempt {
 	t.Helper()
 	a := &coopAttempt{
@@ -327,7 +333,7 @@ func startCoopAttempt(
 	}
 	reg := NewRegistry()
 	Register(reg, w)
-	r := coopRunner(t, db, a.driver, reg, cooperative, a.obs, a.logs)
+	r := coopRunner(t, db, a.driver, reg, cooperative, a.obs, a.logs, mutators...)
 
 	id, err := Insert(context.Background(), NewClient(db), coopArgs{V: "x"}, opts)
 	require.NoError(t, err)
@@ -628,7 +634,7 @@ func TestNewRunnerRefusesCooperativeCancelWithoutAHeartbeat(t *testing.T) {
 	db := newDB(t)
 	build := func(cooperative bool, interval time.Duration) error {
 		_, err := NewRunner(RunnerConfig{
-			DB: db, Driver: NewSQLiteDriver(db), Registry: NewRegistry(), Queues: []string{"default"},
+			DB: db, Driver: noGraceSQLiteDriver(db), Registry: NewRegistry(), Queues: []string{"default"},
 			HeartbeatInterval: interval, CooperativeCancel: cooperative,
 		})
 		return err

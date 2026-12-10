@@ -21,7 +21,7 @@ type writePathOpener func(t *testing.T) (*gorm.DB, Driver)
 func sqliteWritePath(t *testing.T) (*gorm.DB, Driver) {
 	t.Helper()
 	db := newDB(t)
-	return db, NewSQLiteDriver(db)
+	return db, noGraceSQLiteDriver(db)
 }
 
 // writePathT0 anchors every write-path case: the job becomes claimable at T0,
