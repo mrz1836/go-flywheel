@@ -664,7 +664,7 @@ func fireParentsBarriers(ctx context.Context, tx *gorm.DB, cancelled []bulkCandi
 	slices.Sort(parents)
 	var fired []string
 	for _, parent := range parents {
-		ok, err := fireBarrierIfComplete(ctx, tx, parent, "")
+		ok, err := fireBarrierIfComplete(ctx, tx, parent, "", nil)
 		if err != nil {
 			return nil, err
 		}

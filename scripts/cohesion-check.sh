@@ -20,12 +20,13 @@ fail=0
 section() { printf '\n=== %s ===\n' "$1"; }
 
 # ---------------------------------------------------------------------------
-# 1. Link check: every relative link + #anchor in README + docs/*.md resolves.
+# 1. Link check: every relative link + #anchor in README + docs/*.md, and the
+#    flywheelotel package's README, resolves.
 #    There is no one-liner for this; the checker computes GitHub heading slugs
 #    so in-page nav anchors are validated too.
 # ---------------------------------------------------------------------------
-section "link check (README.md + docs/*.md)"
-perl - README.md docs/*.md <<'PERL'
+section "link check (README.md + docs/*.md + flywheelotel/README.md)"
+perl - README.md docs/*.md flywheelotel/README.md <<'PERL'
 use strict; use warnings;
 
 sub canon {
@@ -162,7 +163,7 @@ fi
 #    doc comments included, is well-formed instead.
 # ---------------------------------------------------------------------------
 section "go doc (per package — ./... and -tags are invalid)"
-for pkg in . ./internal/core ./internal/node ./config ./observers ./workers ./cmd/flywheel; do
+for pkg in . ./internal/core ./internal/node ./config ./observers ./flywheelotel ./workers ./cmd/flywheel; do
     if go doc "$pkg" >/dev/null; then echo "  ok   go doc $pkg"; else echo "  FAIL go doc $pkg"; fail=1; fi
 done
 if go build -tags=loadtest ./loadtest/... >/dev/null; then echo "  ok   go build -tags=loadtest ./loadtest/... (go doc can't reach a tagged package)"; else echo "  FAIL go build -tags=loadtest ./loadtest/..."; fail=1; fi

@@ -892,7 +892,7 @@ func CancelJob(ctx context.Context, db *gorm.DB, id string) error {
 			return err
 		}
 		if job.ParentJobID != nil {
-			if _, err := fireBarrierIfComplete(ctx, tx, *job.ParentJobID, id); err != nil {
+			if _, err := fireBarrierIfComplete(ctx, tx, *job.ParentJobID, id, nil); err != nil {
 				return err
 			}
 		}
@@ -1188,7 +1188,7 @@ func scopeBatch(
 			return nil
 		}
 		if t.fireBarrier {
-			if fired, e = fireBarrierIfComplete(ctx, tx, parentJobID, ""); e != nil {
+			if fired, e = fireBarrierIfComplete(ctx, tx, parentJobID, "", nil); e != nil {
 				return e
 			}
 		}

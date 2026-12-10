@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"os"
-	"runtime/debug"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -297,6 +296,34 @@ type RunnerConfig struct {
 	// Observer, when set, receives lifecycle events (claim/start/finish/retry) for
 	// metrics or tracing. Optional; a nil Observer installs an internal no-op.
 	Observer Observer
+	// Middleware wraps every attempt of a registered kind, outermost first: the
+	// first entry runs first and returns last, and the last one calls the
+	// worker. NewRunner builds the chain once, and refuses a nil entry or one
+	// that returns a nil AttemptFunc. Nil or empty calls the worker directly, at
+	// no cost per attempt.
+	//
+	// The chain runs where the worker runs, so the worker's guarantees hold for
+	// it:
+	//   - after Observer.OnStart and the lease heartbeat's start, on a context
+	//     that carries the job's request id, so a context derived from it keeps
+	//     the id;
+	//   - inside the cooperative-cancel and execution-timeout contexts, so a
+	//     cancel reaches the middleware and a timeout covers it too;
+	//   - inside the panic recovery, so a middleware's panic is recorded as a
+	//     worker's is: an ordinary failed attempt, with its stack. A worker's own
+	//     panic is recovered at the end of the chain first, so every middleware
+	//     sees it as an error returned from next;
+	//   - before the finalize, so OnFinish, OnRetry and OnSupersede fire after the
+	//     whole chain has returned, and report what it returned.
+	//
+	// A job of a kind the Runner does not register runs no middleware, as it
+	// fires no OnStart. The context a middleware passes on reaches the worker
+	// only: the finalize, and the follow-ups it inserts, run on the Runner's own.
+	//
+	// An Observer watches; a middleware steers. The context it passes to next is
+	// the worker's, and the result and error it returns are what the Runner
+	// records. Attempt.Outcome tells it what that record will say.
+	Middleware []Middleware
 	// Logger is the base logger bound onto each Job. Optional.
 	Logger *slog.Logger
 	// CaptureLogs, when set, keeps the lines each worker logs through Job.Logger
@@ -349,6 +376,10 @@ type LeaseRenewal struct {
 type Runner struct {
 	cfg        RunnerConfig
 	executorID string
+	// chain is RunnerConfig.Middleware composed around the worker call, built
+	// once by NewRunner. It is nil without middleware, and then runWork calls
+	// the worker directly.
+	chain AttemptFunc
 	// pool bounds how many dispatches run at once. It is built in NewRunner, not
 	// in the dispatch loop, so every method that consults it is total: callable
 	// before Run, concurrently with it, and after it returns — which is exactly
@@ -408,6 +439,10 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if _, isSQLite := cfg.Driver.(*sqliteDriver); isSQLite && cfg.Concurrency > 1 {
 		return nil, ErrSQLiteConcurrency
 	}
+	chain, err := composeMiddleware(cfg.Middleware)
+	if err != nil {
+		return nil, err
+	}
 
 	if cfg.Concurrency <= 0 {
 		cfg.Concurrency = 1
@@ -444,6 +479,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	return &Runner{
 		cfg:        cfg,
 		executorID: executorIdentity(),
+		chain:      chain,
 		pool:       newPool(cfg.Concurrency),
 		stopCh:     make(chan struct{}),
 	}, nil
@@ -1524,6 +1560,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	// The worker's progress reports reach the heartbeat through the sink, which
 	// the Job carries for SetProgress, and its captured lines through the buffer.
 	hooks := attemptHooks{progress: newProgressSink(), logs: runLogs}
+	queueWait, _ := queueWaitOf(raw.ScheduledAt, startedAt)
 	in := dispatchInput{
 		ID:          raw.ID,
 		Kind:        raw.Kind,
@@ -1534,6 +1571,8 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 		ParentJobID: raw.ParentJobID,
 		EnqueuedAt:  raw.CreatedAt,
 		Tags:        raw.Tags,
+		Metadata:    raw.Metadata,
+		QueueWait:   queueWait,
 		Logger:      logger,
 		RunID:       runID,
 		Progress:    hooks.progress,
@@ -1576,19 +1615,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	result, workErr := r.runWork(workCtx, entry, in)
 	finishedAt := models.ClockFrom(ctx).Now(ctx)
 
-	var finalErr error
-	switch {
-	case workErr != nil && errors.Is(context.Cause(workCtx), ErrJobCancelled):
-		// The job was cancelled under the attempt and its worker stopped for it.
-		// Record the cancel it was rather than a failure: the error stays
-		// unclassified, so the run reads outcome cancelled with no error class,
-		// as its job does. The cancel already took the claim, so the finalize is
-		// superseded and applies nothing to the job.
-		result.Cancel = true
-		finalErr = fmt.Errorf("%w: %w", ErrJobCancelled, workErr)
-	case workErr != nil:
-		finalErr = r.finalError(entry, workErr, raw, &result)
-	}
+	result, finalErr := r.settle(workCtx, entry, raw, result, workErr)
 	// Finalize first, then report what was actually persisted. Emitting the
 	// outcome before the driver has applied it means a superseded attempt is
 	// reported as a success it never had.
@@ -1735,10 +1762,7 @@ func (r *Runner) observe(
 
 	// The wait the run stub recorded, from the same two instants, so the event
 	// and the row agree to the millisecond.
-	var queueWait time.Duration
-	if ms := queueWaitMs(raw.ScheduledAt, startedAt); ms != nil {
-		queueWait = time.Duration(*ms) * time.Millisecond
-	}
+	queueWait, _ := queueWaitOf(raw.ScheduledAt, startedAt)
 	r.cfg.Observer.OnFinish(ctx, FinishEvent{
 		JobEvent:         ev,
 		Outcome:          out.RunOutcome,
@@ -1786,28 +1810,59 @@ func (r *Runner) resolveTimeout(entry registryEntry, raw RawJob) time.Duration {
 // normal backoff, and the other in-flight jobs on this runner are unaffected.
 // The error keeps the stack at the panic, cut at 16 KiB, which the finalize
 // records in the run's error_payload; its message stays the short panic text.
+//
+// With RunnerConfig.Middleware the chain runs in the worker's place, so this
+// recovery covers a middleware's panic too. The end of the chain recovers the
+// worker's own panic first (runAttempt), so each middleware sees it as an error.
+// Without middleware the worker is called directly, and nothing is built.
 func (r *Runner) runWork(
 	ctx context.Context, entry registryEntry, in dispatchInput,
 ) (result Result, err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
-			result = Result{}
-			err = &panicError{value: rec, stack: truncate(string(debug.Stack()), maxPanicStack)}
+			result, err = Result{}, recoveredPanic(rec)
 		}
 	}()
+	if r.chain != nil {
+		return r.runChain(ctx, entry, in)
+	}
 	return entry.dispatch(ctx, in)
 }
 
-// finalError turns a worker's error into the verdict the driver finalizes, and
-// sets result for the outcomes a returned error can ask for.
+// settle turns what an attempt returned into the result and error its finalize
+// records, with the Runner's retry delay on a classified failure.
+func (r *Runner) settle(
+	workCtx context.Context, entry registryEntry, raw RawJob, result Result, workErr error,
+) (Result, error) {
+	return settle(workCtx, result, workErr, func(err error) error { return r.classify(entry, err, raw) })
+}
+
+// settle is the verdict an attempt's return comes to: the Result and error the
+// finalize records, which planFinalize maps onto the job's state. The Runner's
+// dispatch and Attempt.Outcome both decide through it, so a middleware is told
+// the verdict the Runner applies. classify turns an error no named outcome
+// claimed into a *classifiedError; the Runner's also picks the retry delay.
 //
-// A worker that set Result.Cancel or Result.Snooze itself keeps them, and
-// planFinalize's order applies, so the Result takes precedence over any error.
-// Otherwise an error carrying Cancel, Snooze or Permanent (Cancel first, then
-// Snooze, then Permanent) steers the job before classify runs, so neither the
-// worker's Classifier nor the deadline override reaches an outcome the worker
-// asked for by name.
-func (r *Runner) finalError(entry registryEntry, workErr error, raw RawJob, result *Result) error {
+// A worker error under a cancel of the attempt (cause ErrJobCancelled) records
+// the cancel it was rather than a failure: the error stays unclassified, so the
+// run reads outcome cancelled with no error class, as its job does. The cancel
+// already took the claim, so the finalize is superseded and applies nothing to
+// the job.
+//
+// Otherwise a worker that set Result.Cancel or Result.Snooze itself keeps them,
+// and planFinalize's order applies, so the Result takes precedence over any
+// error. Failing that, an error carrying Cancel, Snooze or Permanent (Cancel
+// first, then Snooze, then Permanent) steers the job before classify runs, so
+// neither the worker's Classifier nor the deadline override reaches an outcome
+// the worker asked for by name.
+func settle(workCtx context.Context, result Result, workErr error, classify func(error) error) (Result, error) {
+	switch {
+	case workErr == nil:
+		return result, nil
+	case errors.Is(context.Cause(workCtx), ErrJobCancelled):
+		result.Cancel = true
+		return result, fmt.Errorf("%w: %w", ErrJobCancelled, workErr)
+	}
 	if !result.Cancel && result.Snooze == nil {
 		if outcome, ok := outcomeFromError(workErr); ok {
 			switch {
@@ -1815,23 +1870,38 @@ func (r *Runner) finalError(entry registryEntry, workErr error, raw RawJob, resu
 				// Unclassified, like a cancel under the attempt: the run reads
 				// outcome cancelled with the message and no error class.
 				result.Cancel = true
-				return workErr
+				return result, workErr
 			case outcome.snooze != nil:
 				// A snooze takes precedence over an error in planFinalize, so the
 				// error reaches only the run's error_message.
 				result.Snooze = outcome.snooze
-				return workErr
+				return result, workErr
 			default:
-				return &classifiedError{cause: workErr, class: ErrorPermanent}
+				return result, &classifiedError{cause: workErr, class: ErrorPermanent}
 			}
 		}
 	}
-	return r.classify(entry, workErr, raw)
+	return result, classify(workErr)
 }
 
 // classify wraps a worker error with the Runner's verdict — the error class
-// (worker Classifier or transient) and the retry delay (worker Retryable or
-// the exponential backoff) — for the Driver to apply.
+// (errorClassOf) and the retry delay (worker Retryable or the exponential
+// backoff) — for the Driver to apply.
+func (r *Runner) classify(entry registryEntry, workErr error, raw RawJob) error {
+	class := errorClassOf(entry.classifier, workErr)
+	var delay time.Duration
+	if entry.retryable != nil {
+		delay = entry.retryable.NextRetry(workErr, raw.Attempt)
+	}
+	if delay <= 0 {
+		delay = r.backoff(raw.Attempt)
+	}
+	return &classifiedError{cause: workErr, class: class, retryDelay: delay}
+}
+
+// errorClassOf is the class a failed attempt's error is recorded under, given
+// the worker's Classifier (nil for none). It reads nothing else, so the Runner
+// and Attempt.Outcome classify alike.
 //
 // Args that failed to decode are a validation error whatever the worker's
 // Classifier would say: the worker never ran, so it has nothing to decide, and a
@@ -1841,37 +1911,28 @@ func (r *Runner) finalError(entry registryEntry, workErr error, raw RawJob, resu
 // Otherwise a worker error wrapping ErrValidation defaults to validation, the
 // Classifier's class replaces that default, and an execution-timeout deadline
 // overrides both.
-func (r *Runner) classify(entry registryEntry, workErr error, raw RawJob) error {
-	class := ErrorTransient
+func errorClassOf(classifier Classifier, workErr error) ErrorClass {
 	if errors.Is(workErr, ErrDecodeArgs) {
+		return ErrorValidation
+	}
+	class := ErrorTransient
+	// A worker's own ErrValidation is a validation failure, which retrying
+	// cannot fix. It is the default in place of transient, so a Classifier that
+	// returns a class still wins.
+	if errors.Is(workErr, ErrValidation) {
 		class = ErrorValidation
-	} else {
-		// A worker's own ErrValidation is a validation failure, which retrying
-		// cannot fix. It is the default in place of transient, so a Classifier
-		// that returns a class still wins.
-		if errors.Is(workErr, ErrValidation) {
-			class = ErrorValidation
-		}
-		if entry.classifier != nil {
-			if c := entry.classifier.Classify(workErr); c != "" {
-				class = c
-			}
-		}
-		// An execution-timeout deadline always classifies as timeout, overriding
-		// any worker classifier, so a hung attempt is distinguishable in the audit
-		// trail.
-		if errors.Is(workErr, context.DeadlineExceeded) {
-			class = ErrorTimeout
+	}
+	if classifier != nil {
+		if c := classifier.Classify(workErr); c != "" {
+			class = c
 		}
 	}
-	var delay time.Duration
-	if entry.retryable != nil {
-		delay = entry.retryable.NextRetry(workErr, raw.Attempt)
+	// An execution-timeout deadline always classifies as timeout, overriding any
+	// worker classifier, so a hung attempt is distinguishable in the audit trail.
+	if errors.Is(workErr, context.DeadlineExceeded) {
+		class = ErrorTimeout
 	}
-	if delay <= 0 {
-		delay = r.backoff(raw.Attempt)
-	}
-	return &classifiedError{cause: workErr, class: class, retryDelay: delay}
+	return class
 }
 
 // backoff is the exponential retry delay with ±25% jitter.

@@ -63,6 +63,18 @@ keeps it (Cancel first, then Snooze, then Permanent, when one error wraps severa
 spends no attempt, and a zero or negative delay makes the job claimable at once. `Permanent` is not
 overridden by the `Classifier` or by a deadline.
 
+**Middleware runs where the worker runs, under the same guarantees.** `RunnerConfig.Middleware` wraps each
+attempt of a registered kind, outermost first. The chain starts after `OnStart` and after the lease
+heartbeat starts, so the claim is held while it runs. It runs inside the cooperative-cancel and
+execution-timeout contexts, so a cancel reaches a middleware and a timeout covers it as well as the worker.
+It runs inside the panic recovery, so a middleware's panic costs one attempt and is recorded with its stack,
+as a worker's is; a worker's own panic is recovered at the end of the chain first, so every middleware sees
+it as an error. What the chain returns is what the verdict above is decided from, and `Attempt.Outcome`
+reports that verdict to a middleware before it is recorded. `OnFinish`, `OnRetry` and `OnSupersede` fire
+after the whole chain has returned, and report what it returned. A middleware that does not call `next`
+skips the worker, and its result is recorded all the same. The context a middleware passes on reaches the
+worker only: the finalize, and the follow-ups it inserts, run on the Runner's own context.
+
 **Enqueue is idempotent under a unique key, and enqueue-in-transaction is atomic with your state.** An
 insert carrying `UniqueKey` collides with any job that bears that key, terminal or not, and returns
 `ErrAlreadyEnqueued` instead of creating a duplicate; `UniqueActiveKey` does the same only while a job is

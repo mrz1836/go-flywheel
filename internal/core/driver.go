@@ -586,18 +586,29 @@ func (d *baseDriver) InsertRunStub(
 	return nil
 }
 
-// queueWaitMs is how long an attempt waited for a worker: from the instant it
-// became claimable to the instant it started, in whole milliseconds. It is nil
-// when the claimable instant is unknown (a RawJob a custom Driver built without
-// ScheduledAt), and clamped at zero, because clock skew between the node that
-// scheduled the job and the node that ran it can put the start a hair before the
-// schedule, and a negative wait is not a wait.
+// queueWaitMs is how long an attempt waited for a worker, as job_runs records it:
+// queueWaitOf in whole milliseconds, nil when the wait is unknown.
 func queueWaitMs(scheduledAt, startedAt time.Time) *int {
-	if scheduledAt.IsZero() {
+	wait, ok := queueWaitOf(scheduledAt, startedAt)
+	if !ok {
 		return nil
 	}
-	wait := max(int(startedAt.Sub(scheduledAt).Milliseconds()), 0)
-	return &wait
+	ms := int(wait.Milliseconds())
+	return &ms
+}
+
+// queueWaitOf is how long an attempt waited for a worker: from the instant it
+// became claimable to the instant it started, cut to whole milliseconds, so the
+// run row, FinishEvent.QueueWait and Attempt.QueueWait agree. ok is false when
+// the claimable instant is unknown (a RawJob a custom Driver built without
+// ScheduledAt). It is clamped at zero, because clock skew between the node that
+// scheduled the job and the node that ran it can put the start a hair before the
+// schedule, and a negative wait is not a wait.
+func queueWaitOf(scheduledAt, startedAt time.Time) (time.Duration, bool) {
+	if scheduledAt.IsZero() {
+		return 0, false
+	}
+	return max(startedAt.Sub(scheduledAt).Truncate(time.Millisecond), 0), true
 }
 
 // jobFinalizeUpdate is the jobs-row column set for a finalization.
@@ -857,10 +868,12 @@ func (d *baseDriver) Finalize(
 			}
 		}
 
+		// The finishing job's metadata goes to every row this finalize inserts, so
+		// each inherits its trace context; it is decoded only when one is built.
 		enqueued := 0
 		if plan.followUps && !out.Superseded {
 			var followErr error
-			if enqueued, followErr = d.insertFollowUps(txCtx, tx, result.FollowUps, raw.ID); followErr != nil {
+			if enqueued, followErr = d.insertFollowUps(txCtx, tx, result.FollowUps, raw.ID, raw.Metadata); followErr != nil {
 				return followErr
 			}
 		}
@@ -874,7 +887,7 @@ func (d *baseDriver) Finalize(
 		// sweep discard that took the claim ran the check itself, in the transaction
 		// that made the child terminal.
 		if !out.Superseded && raw.ParentJobID != nil && isTerminalStateString(string(plan.jobState)) {
-			if _, err := fireBarrierIfComplete(txCtx, tx, *raw.ParentJobID, raw.ID); err != nil {
+			if _, err := fireBarrierIfComplete(txCtx, tx, *raw.ParentJobID, raw.ID, raw.Metadata); err != nil {
 				return err
 			}
 		}
@@ -932,10 +945,12 @@ func (d *baseDriver) RenewLease(
 // priority, executor class, and tags from fu, max attempts and timeout from d
 // alone, since a FollowUp names neither.
 //
-// Its tags are fu's, else d's, and its metadata fu's, merged over the context's
-// request id and stamped by the InsertHook of the Client ctx carries (the
-// Runner's on a finalize, the Scheduler's on a sweep; none on a control's
-// context). A refused one fails the transaction that inserts the row.
+// Its tags are fu's, else d's. Its metadata is fu's, merged over inherited (the
+// trace context of the job whose finalize inserts the row; zero on every other
+// path) and under the context's request id, and stamped by the InsertHook of
+// the Client ctx carries (the Runner's on a finalize, the Scheduler's on a
+// sweep; none on a control's context). A refused one fails the transaction that
+// inserts the row; an inherited key never does.
 //
 // It preserves the child's asymmetry with a top-level Insert: a child may carry a
 // UniqueKey and, when fu.Parent, a parent_job_id, but never a UniqueActiveKey. It
@@ -943,6 +958,7 @@ func (d *baseDriver) RenewLease(
 // the barrier's continuation, so they cannot drift on a child's row shape.
 func buildChildRow(
 	ctx context.Context, fu FollowUp, parentID, spawnedBy string, source InsertSource, d *kindDefaults,
+	inherited traceContext,
 ) (jobRow, error) {
 	payload, err := json.Marshal(fu.Args)
 	if err != nil {
@@ -958,7 +974,7 @@ func buildChildRow(
 	}
 	st, err := stampRow(ctx, insertHookFrom(ctx), InsertInfo{
 		Kind: fu.Kind, Queue: queue, Source: source, SpawnedBy: spawnedBy, ParentJobID: recordedParent,
-	}, routed.Tags, fu.Metadata, ctxutil.RequestIDFrom(ctx))
+	}, routed.Tags, fu.Metadata, ctxutil.RequestIDFrom(ctx), inherited)
 	if err != nil {
 		return jobRow{}, fmt.Errorf("jobs: build follow-up %q: %w", fu.Kind, err)
 	}
@@ -1004,11 +1020,13 @@ func buildChildRow(
 // finalize's follow-ups, the child takes its kind's Defaults from the Registry
 // ctx carries (the Runner's, on the context a Runner finalizes on), and none
 // without one, and is stamped as a follow-up spawned by parentID by the
-// InsertHook of the Client ctx carries, if any.
+// InsertHook of the Client ctx carries, if any. It is given only the parent's
+// id, not its metadata, so the child inherits no trace context.
 func (d *baseDriver) InsertChild(
 	ctx context.Context, tx *gorm.DB, fu FollowUp, parentID string,
 ) error {
-	row, err := buildChildRow(ctx, fu, parentID, parentID, InsertSourceFollowUp, kindDefaultsFrom(ctx, fu.Kind))
+	row, err := buildChildRow(ctx, fu, parentID, parentID, InsertSourceFollowUp,
+		kindDefaultsFrom(ctx, fu.Kind), traceContext{})
 	if err != nil {
 		return err
 	}
@@ -1379,8 +1397,11 @@ func reclaimDiscardUpdate(now time.Time) map[string]any {
 // rows that actually landed, which each chunk's INSERT … RETURNING id reports: a
 // colliding child is skipped by ON CONFLICT DO NOTHING and does not count, exactly
 // as it did not under the old per-child ErrAlreadyEnqueued swallow.
+//
+// parentMetadata is the finishing job's metadata. Its trace context is decoded
+// once, here, and every child inherits it (see FollowUp.Metadata).
 func (d *baseDriver) insertFollowUps(
-	ctx context.Context, tx *gorm.DB, followUps []FollowUp, parentID string,
+	ctx context.Context, tx *gorm.DB, followUps []FollowUp, parentID string, parentMetadata []byte,
 ) (int, error) {
 	if len(followUps) == 0 {
 		return 0, nil
@@ -1389,9 +1410,11 @@ func (d *baseDriver) insertFollowUps(
 		return 0, ErrFollowUpLimit
 	}
 
+	inherited := traceContextOf(parentMetadata)
 	rows := make([]jobRow, len(followUps))
 	for i, fu := range followUps {
-		row, err := buildChildRow(ctx, fu, parentID, parentID, InsertSourceFollowUp, kindDefaultsFrom(ctx, fu.Kind))
+		row, err := buildChildRow(ctx, fu, parentID, parentID, InsertSourceFollowUp,
+			kindDefaultsFrom(ctx, fu.Kind), inherited)
 		if err != nil {
 			return 0, err
 		}
@@ -1519,12 +1542,18 @@ func resolveBarrierColumns(tx *gorm.DB, raw RawJob, b *Barrier) (string, datatyp
 //
 // spawnedBy is the child whose terminal transition this check follows, which an
 // InsertHook on ctx's Client sees as the continuation's InsertInfo.SpawnedBy; a
-// control's context carries no Client, so it runs no hook.
+// control's context carries no Client, so it runs no hook. spawnedByMetadata is
+// that child's metadata when a finalize runs the check, so the continuation
+// inherits its trace context; the sweep and the controls pass nil, and the
+// continuation they fire inherits none. It is decoded only when the
+// continuation is built.
 //
 // fired is true only when this call enqueued the continuation and cleared the
 // barrier. A caller that keeps writing the parent's children after a fire must
 // stop: the continuation is now the parent's one pending child.
-func fireBarrierIfComplete(ctx context.Context, tx *gorm.DB, parentID, spawnedBy string) (fired bool, err error) {
+func fireBarrierIfComplete(
+	ctx context.Context, tx *gorm.DB, parentID, spawnedBy string, spawnedByMetadata []byte,
+) (fired bool, err error) {
 	// Fast gate: a plain read of the parent's barrier_kind by primary key. A parent
 	// with no barrier — every parent that did not declare one — returns here, having
 	// touched nothing else.
@@ -1585,7 +1614,7 @@ func fireBarrierIfComplete(ctx context.Context, tx *gorm.DB, parentID, spawnedBy
 	if err != nil {
 		return false, err
 	}
-	row, err := buildChildRow(ctx, fu, parentID, spawnedBy, InsertSourceBarrier, d)
+	row, err := buildChildRow(ctx, fu, parentID, spawnedBy, InsertSourceBarrier, d, traceContextOf(spawnedByMetadata))
 	if err != nil {
 		return false, err
 	}
@@ -1618,7 +1647,7 @@ func fireDiscardedParentsBarriers(ctx context.Context, tx *gorm.DB, jobs []recla
 		}
 	}
 	for _, parentID := range slices.Sorted(maps.Keys(lastDiscarded)) {
-		if _, err := fireBarrierIfComplete(ctx, tx, parentID, lastDiscarded[parentID]); err != nil {
+		if _, err := fireBarrierIfComplete(ctx, tx, parentID, lastDiscarded[parentID], nil); err != nil {
 			return err
 		}
 	}

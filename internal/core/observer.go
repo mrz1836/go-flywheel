@@ -15,6 +15,10 @@ import (
 // methods receive the worker ctx, so a tracing implementation can pull the active
 // span and ctxutil.RequestIDFrom(ctx) without extra plumbing.
 //
+// An Observer watches and cannot steer: to give the worker a context of its own
+// (a span the worker's spans nest under, a tenant) or to replace what an attempt
+// returns, wrap the attempt with RunnerConfig.Middleware instead.
+//
 // OnStart fires only for a registered kind. A job whose kind the Runner does not
 // register never starts: it goes straight to OnFinish carrying ErrUnknownKind,
 // as a snooze with no error class while RunnerConfig.UnknownKindGrace defers it

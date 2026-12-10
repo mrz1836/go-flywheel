@@ -21,9 +21,35 @@ const (
 	// MaxTagBytes is the most bytes in one tag.
 	MaxTagBytes = 64
 	// MaxMetadataBytes is the most bytes a job's metadata object marshals to,
-	// once the request id, the caller's keys, and an insert hook's are merged.
+	// once the request id, the caller's keys, an insert hook's, and the trace
+	// context a follow-up inherits are merged.
 	MaxMetadataBytes = 8192
 )
+
+// The keys of a job's metadata the runtime itself reads or writes. A host may
+// set the two trace keys; the request id is the runtime's alone.
+const (
+	// MetadataKeyRequestID holds the request id an insert stamps
+	// (InsertOpts.RequestID, else the inserting context's), which the Runner puts
+	// on the worker's context and Job.Logger. Neither InsertOpts.Metadata nor an
+	// InsertHook can set it.
+	MetadataKeyRequestID = constants.FieldRequestID
+	// MetadataKeyTraceParent holds a W3C traceparent: the trace the job's
+	// attempts belong to. The follow-ups and barrier continuation a job's
+	// finalize inserts inherit it, with MetadataKeyTraceState, unless their own
+	// metadata or the Runner's InsertHook sets either key. A periodic fire and
+	// a continuation the lease sweep or a control fires inherit nothing, and a
+	// retried job keeps the metadata it was inserted with.
+	MetadataKeyTraceParent = "traceparent"
+	// MetadataKeyTraceState holds the W3C tracestate that goes with
+	// MetadataKeyTraceParent. It is inherited only beside a traceparent.
+	MetadataKeyTraceState = "tracestate"
+)
+
+// maxInheritedValueBytes caps a trace key a new job inherits. 512 bytes is the
+// tracestate length W3C requires every vendor to propagate, and a traceparent
+// is 55. A longer value is not inherited.
+const maxInheritedValueBytes = 512
 
 // InsertSource says where an insert came from. An InsertHook reads it in
 // InsertInfo.
@@ -66,7 +92,9 @@ type InsertInfo struct {
 // InsertHook stamps a job's metadata as the job is inserted, so a host records
 // who or what enqueued every job in one place: the hook's keys are merged into
 // the job's metadata over the caller's (InsertOpts.Metadata, FollowUp.Metadata),
-// under the request id, which neither can replace.
+// under the request id, which neither can replace. A follow-up's or barrier
+// continuation's inherited trace context sits beneath both: a hook that sets
+// MetadataKeyTraceParent or MetadataKeyTraceState replaces it.
 //
 // It is called once per row, before the row is built, on every insert through
 // the Client whose ClientOpts carries it; through RunnerConfig.Client, on the
@@ -92,13 +120,17 @@ type InsertHook func(ctx context.Context, in InsertInfo) map[string]any
 type stamp struct{ tags, metadata datatypes.JSON }
 
 // stampRow validates tags, calls hook once (when there is one) with in, and
-// merges the job's metadata over requestID, in that order. It writes nothing;
-// a refusal is a *ValidationError naming its field.
+// merges the job's metadata over requestID and the trace context it inherits,
+// in that order. It writes nothing; a refusal is a *ValidationError naming its
+// field.
 //
 // Every insert path builds its row's tags and metadata here, so they cannot
-// drift on a limit or on the order the metadata merges in.
+// drift on a limit or on the order the metadata merges in. Only a finalize's
+// follow-ups and barrier continuation pass an inherited trace context; every
+// other path passes the zero one.
 func stampRow(
 	ctx context.Context, hook InsertHook, in InsertInfo, tags []string, meta map[string]any, requestID string,
+	inherited traceContext,
 ) (stamp, error) {
 	tagJSON, err := tagsJSON(tags)
 	if err != nil {
@@ -108,11 +140,73 @@ func stampRow(
 	if hook != nil {
 		hooked = hook(ctx, in)
 	}
-	metaJSON, err := metadataJSON(requestID, meta, hooked)
+	metaJSON, err := metadataJSON(requestID, inherited, meta, hooked)
 	if err != nil {
 		return stamp{}, err
 	}
 	return stamp{tags: tagJSON, metadata: metaJSON}, nil
+}
+
+// traceContext is the trace context a new job inherits from the job whose
+// finalize inserts it: its traceparent and, beside it, its tracestate. The zero
+// value inherits nothing.
+type traceContext struct{ parent, state string }
+
+// traceContextOf reads the trace context a job's metadata hands down to the
+// jobs its finalize inserts. The traceparent must be a string of 1 to
+// maxInheritedValueBytes bytes, or nothing is inherited; the tracestate is
+// inherited beside it under the same rule, or left out alone. Metadata that is
+// empty or not a JSON object yields nothing, so a malformed value is never
+// copied forward and never fails the finalize that reads it.
+//
+// It decodes the whole object, so the finalize calls it once, and only when it
+// builds a child row.
+func traceContextOf(metadata []byte) traceContext {
+	if len(metadata) == 0 {
+		return traceContext{}
+	}
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(metadata, &keys) != nil {
+		return traceContext{}
+	}
+	parent, ok := inheritable(keys[MetadataKeyTraceParent])
+	if !ok {
+		return traceContext{}
+	}
+	state, _ := inheritable(keys[MetadataKeyTraceState])
+	return traceContext{parent: parent, state: state}
+}
+
+// inheritable reports whether raw is a JSON string a new job may inherit, and
+// returns it: 1 to maxInheritedValueBytes bytes.
+func inheritable(raw json.RawMessage) (string, bool) {
+	var s string
+	if len(raw) == 0 || json.Unmarshal(raw, &s) != nil || s == "" || len(s) > maxInheritedValueBytes {
+		return "", false
+	}
+	return s, true
+}
+
+// metadataValue returns the value stored under key in a metadata object,
+// decoded into an any. ok is false when the key is absent, or when metadata is
+// empty or not a JSON object. It decodes on every call and keeps nothing.
+func metadataValue(metadata []byte, key string) (any, bool) {
+	if len(metadata) == 0 {
+		return nil, false
+	}
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(metadata, &keys) != nil {
+		return nil, false
+	}
+	raw, ok := keys[key]
+	if !ok {
+		return nil, false
+	}
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
+		return nil, false
+	}
+	return v, true
 }
 
 // apply writes the stamp's tags and metadata onto row.
@@ -160,32 +254,57 @@ func tagsJSON(tags []string) (datatypes.JSON, error) {
 	return datatypes.JSON(out), nil
 }
 
-// metadataJSON merges a job's metadata object: the caller's keys, then the
-// hook's over them, then the request id over both, so neither can replace it
-// (with no request id, the object has no request_id key at all). With no keys
-// from either it returns exactly what an insert wrote before metadata could be
+// metadataJSON merges a job's metadata object: the inherited trace context,
+// then the caller's keys over it, then the hook's over those, then the request
+// id over all, so none can replace it (with no request id, the object has no
+// request_id key at all). The trace context's two keys travel together: when
+// the caller or the hook sets either one, neither is inherited. With nothing to
+// merge it returns exactly what an insert wrote before metadata could be
 // passed: the request id alone, or {}.
-func metadataJSON(requestID string, caller, hooked map[string]any) (datatypes.JSON, error) {
-	if len(caller) == 0 && len(hooked) == 0 {
+//
+// The inherited keys count toward MaxMetadataBytes but never fail the insert:
+// when they would push the object past the limit, it is written without them.
+// Only the caller's and the hook's keys can fail it, as they always could.
+func metadataJSON(requestID string, inherited traceContext, caller, hooked map[string]any) (datatypes.JSON, error) {
+	if inherited.parent == "" && len(caller) == 0 && len(hooked) == 0 {
 		return datatypes.JSON(ctxutil.RequestIDToMetadata(nil, requestID)), nil
 	}
-	merged := make(map[string]any, len(caller)+len(hooked)+1)
+	merged := make(map[string]any, len(caller)+len(hooked)+3)
 	for k, v := range caller {
-		if k != constants.FieldRequestID {
+		if k != MetadataKeyRequestID {
 			merged[k] = v
 		}
 	}
 	for k, v := range hooked {
-		if k != constants.FieldRequestID {
+		if k != MetadataKeyRequestID {
 			merged[k] = v
 		}
 	}
 	if requestID != "" {
-		merged[constants.FieldRequestID] = requestID
+		merged[MetadataKeyRequestID] = requestID
+	}
+	_, ownParent := merged[MetadataKeyTraceParent]
+	_, ownState := merged[MetadataKeyTraceState]
+	inherit := inherited.parent != "" && !ownParent && !ownState
+	if inherit {
+		merged[MetadataKeyTraceParent] = inherited.parent
+		if inherited.state != "" {
+			merged[MetadataKeyTraceState] = inherited.state
+		}
 	}
 	out, err := json.Marshal(merged)
 	if err != nil {
 		return nil, newValidationError("metadata", "cannot be encoded as JSON")
+	}
+	if len(out) > MaxMetadataBytes && inherit {
+		// The inherited keys pushed the object over the limit. Telemetry must
+		// not cost a job its insert, or a finalize its recorded outcome, so the
+		// job is written with its own keys alone.
+		delete(merged, MetadataKeyTraceParent)
+		delete(merged, MetadataKeyTraceState)
+		if out, err = json.Marshal(merged); err != nil {
+			return nil, newValidationError("metadata", "cannot be encoded as JSON")
+		}
 	}
 	if len(out) > MaxMetadataBytes {
 		return nil, newValidationError("metadata", fmt.Sprintf("is larger than %d bytes once merged", MaxMetadataBytes))

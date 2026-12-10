@@ -138,6 +138,7 @@ The runtime is built from focused, composable pieces:
 - **Free-form routing** — a `ExecutorClass` label routes jobs to executor pools; empty is the wildcard ([types.go](internal/core/types.go))
 - **Pre-claim admission** — an optional `Limiter` gates a runner before it claims, keyed on an arbitrary downstream resource; a job that cannot run yet is never claimed, leased, or audited. Ships an in-process token bucket and a shared database-backed limiter ([limiter.go](internal/core/limiter.go), [limiter_db.go](internal/core/limiter_db.go))
 - **Observability built in** — a dependency-free `Observer` seam with ready-made metrics, slog, and Prometheus adapters, queue-health/lag inspection, a `/metrics` endpoint, and `flywheel status` ([observer.go](internal/core/observer.go), [observers/](observers), [health.go](internal/core/health.go))
+- **Worker middleware and tracing** — `RunnerConfig.Middleware` wraps every attempt with your own code, a span or a tenant context, and the [`flywheelotel`](flywheelotel) package traces a job from the request that enqueued it into its worker, with OpenTelemetry metrics and queue gauges ([middleware.go](internal/core/middleware.go))
 - **Postgres + SQLite** — `FOR UPDATE SKIP LOCKED` and `BEGIN IMMEDIATE` drivers ([driver_postgres.go](internal/core/driver_postgres.go), [driver_sqlite.go](internal/core/driver_sqlite.go))
 - **Generic workers** — ready-made `ExecWorker`, `ShellWorker`, `PythonWorker`, `MageWorker` (magex/mage), and `HTTPWorker` so local scripts and build tasks need no custom Go ([workers/](workers))
 
@@ -1177,6 +1178,29 @@ The Runner and the Scheduler carry the Client on the context they pass to `Drive
 `Driver.Sweep`, never on a worker's, so a `Driver` that wraps a built-in one must pass that context
 through.
 
+**The worker reads it back.** `job.Metadata` is the object as the claim returned it, and
+`job.MetadataValue(key)` decodes one key, so a key stamped at insert, by the caller or the hook, reaches the
+worker:
+
+```go
+func (w InvoiceWorker) Work(ctx context.Context, job *flywheel.Job[Invoice]) (flywheel.Result, error) {
+    tenant, _ := job.MetadataValue("tenant") // "t1", as encoding/json decodes it
+    // ...
+}
+```
+
+It is read-only: it shares the claimed bytes, and nothing a worker writes to it is stored. `MetadataValue`
+decodes on every call, so a worker that reads several keys unmarshals `job.Metadata` once instead.
+
+**Three keys are the runtime's.** `request_id` (`MetadataKeyRequestID`) is the request id, which no caller
+or hook can set. `traceparent` and `tracestate` (`MetadataKeyTraceParent`, `MetadataKeyTraceState`) are the
+W3C trace context: a host sets them, usually through a hook, and the runtime copies them forward. A
+worker's follow-ups and the barrier continuation its children fire inherit the finishing job's pair, as
+they inherit its request id, unless the follow-up's own metadata or the Runner's hook sets either key. A
+periodic fire, a continuation the lease sweep or a control fires, and a retry inherit nothing. An inherited
+pair counts toward the 8 KiB limit but never fails a finalize: a follow-up it would push over the limit is
+inserted without it.
+
 **Keep the hook small and quick.** It may run inside the transaction of a finalize or a sweep batch, so
 it must not block. It cannot refuse an insert, but its keys count toward the 8 KiB limit: a result that
 pushes the metadata past it, or that JSON cannot encode, fails the insert, and inside a finalize or a
@@ -2002,6 +2026,81 @@ A complete, runnable version of this is [`examples/split-executors`](examples/sp
 </details>
 
 <details>
+<summary><strong><code>Wrapping every attempt — worker middleware</code></strong></summary>
+<br>
+
+**A middleware runs your code around every attempt.** It receives the next function in the chain and
+returns one that runs in its place, so it can start a span, attach a tenant or a deadline policy to the
+context the worker gets, report a panic with the job's identity, or time the attempt:
+
+```go
+timing := func(next flywheel.AttemptFunc) flywheel.AttemptFunc {
+    return func(ctx context.Context, a flywheel.Attempt) (flywheel.Result, error) {
+        start := time.Now()
+        res, err := next(ctx, a)
+        outcome, class := a.Outcome(ctx, res, err)
+        slog.InfoContext(ctx, "attempt finished", "kind", a.Kind, "attempt", a.Attempt,
+            "outcome", outcome, "error_class", class, "queue_wait", a.QueueWait, "took", time.Since(start))
+        return res, err
+    }
+}
+runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
+    // DB, Driver, Registry, Queues, ...
+    Middleware: []flywheel.Middleware{timing},
+})
+```
+
+- **Outermost first.** The first middleware runs first and returns last; the last one calls the worker.
+  `NewRunner` builds the chain once, and refuses a nil entry.
+- **It runs where the worker runs.** After `OnStart` and the lease heartbeat's start, inside the
+  cooperative-cancel and timeout contexts, so a timeout covers the middleware too, and inside the panic
+  recovery, so a middleware's panic is recorded like a worker's. A worker's own panic reaches each middleware
+  as an error returned from `next`.
+- **It can steer.** The context it passes to `next` is the worker's; one derived from the context it
+  received keeps the request id. The result and error it returns are what the Runner records, and
+  `Attempt.Outcome` says what that record will be. An `Observer` only watches.
+- **`Attempt`** is the attempt's identity: id, kind, queue, attempt and budget, run id, parent, tags, metadata,
+  enqueue time, and how long it waited. Changing its fields changes nothing the worker sees.
+- Only registered kinds run through it, and a Runner without middleware calls the worker directly, at no
+  cost per attempt.
+
+[`docs/CONTRACT.md`](docs/CONTRACT.md#what-is-guaranteed) says where the chain sits among the runtime's
+guarantees.
+
+</details>
+
+<details>
+<summary><strong><code>Tracing and metrics with OpenTelemetry</code></strong></summary>
+<br>
+
+The [`flywheelotel`](flywheelotel) package is go-flywheel's OpenTelemetry support. It is the only package that
+imports OpenTelemetry, so a program that doesn't import it compiles none of it, and it imports only
+OpenTelemetry's API: your application keeps its own SDK and exporters.
+
+```go
+client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{InsertHook: flywheelotel.NewInsertHook()})
+runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
+    // DB, Driver, Registry, Queues, ...
+    Client:     client,
+    Middleware: []flywheel.Middleware{flywheelotel.NewMiddleware()},
+    Observer:   observers.NewMetrics(flywheelotel.NewRecorder()),
+})
+registration, err := flywheelotel.RegisterQueueGauges(scheduler.SampleHealth)
+```
+
+- **One trace from the request into the worker.** The insert hook writes the caller's trace context into
+  the job's metadata, the middleware runs each attempt in a `process <kind>` consumer span under it, and the
+  worker's own spans nest under that. Follow-ups inherit the trace; retries are sibling spans.
+- **The same metrics as the Prometheus endpoint,** recorded through `observers.NewMetrics` under
+  OpenTelemetry names a Prometheus exporter translates back, so the two cannot drift.
+- **Queue gauges** of depth and lag, sampled at most once per interval however often they are collected.
+
+The [package's README](flywheelotel/README.md) has the attribute and metric tables, the cardinality rules, and
+the semantic-conventions version it follows.
+
+</details>
+
+<details>
 <summary><strong><code>Observability, health, and metrics</code></strong></summary>
 <br>
 
@@ -2010,7 +2109,8 @@ attempt's lifecycle — claim, start, finish, retry, supersede — with no metri
 and the [`observers/`](observers) package ships ready adapters that plug straight in:
 
 - `observers.NewMetrics(rec)` translates events into a `MetricsRecorder` — a small four-method sink you back
-  with Prometheus, OpenTelemetry, statsd, or CloudWatch (the core imports none of them).
+  with Prometheus, OpenTelemetry, statsd, or CloudWatch (the core imports none of them). The
+  [`flywheelotel`](flywheelotel) package ships the OpenTelemetry one.
 - `observers.NewSlog(logger)` logs routine events at debug level and failures above it: a failed attempt
   at warn and a job a failure discarded at error, each with the worker's error, the attempt against its
   budget, and the job's resulting state ([RUNBOOK](docs/RUNBOOK.md#symptom-jobs-fail-or-are-discarded)).
@@ -2658,6 +2758,7 @@ command, the config reference, and the macOS launchd setup.
 - **Cookbook** – Enqueue recipes for deduplication, joining an in-flight job, side-effect correlation, and recording who enqueued a job in [`docs/COOKBOOK.md`](docs/COOKBOOK.md)
 - **Integrating** – Building dashboards and external platforms on the runtime's data, and upgrading an existing database, in [`docs/INTEGRATING.md`](docs/INTEGRATING.md)
 - **Runbook** – Operating the runtime and reading its metrics in [`docs/RUNBOOK.md`](docs/RUNBOOK.md)
+- **OpenTelemetry** – Traces from enqueue to worker, the attempt metrics and the queue gauges, in the [`flywheelotel`](flywheelotel/README.md) package
 - **Tuning** – Sizing the knobs from measured numbers in [`docs/TUNING.md`](docs/TUNING.md)
 - **Dashboards** – An importable Grafana dashboard over the metrics in [`docs/dashboards/`](docs/dashboards/)
 - **Benchmarks** – The measured 100k baseline, environment, and index comparison in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)

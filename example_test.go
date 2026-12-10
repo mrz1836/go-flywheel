@@ -358,3 +358,42 @@ func ExampleCancel() {
 	fmt.Println(errors.As(err, &cancel), errors.Is(err, errUnsubscribed))
 	// Output: true true
 }
+
+// ExampleRunnerConfig_middleware wraps every attempt in a middleware that times
+// it and reports the outcome the Runner records for it. A middleware can also
+// hand the worker a context of its own: a span, a tenant, a deadline policy.
+func ExampleRunnerConfig_middleware() {
+	db, _ := gorm.Open(sqlite.Open("file:example-middleware?mode=memory&cache=shared"),
+		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	_ = flywheel.Migrate(db)
+	reg := flywheel.NewRegistry()
+	flywheel.Register(reg, EmailWorker{})
+	_, _ = flywheel.Insert(context.Background(), flywheel.NewClient(db),
+		EmailArgs{To: "a@example.com", Subject: "hi"}, flywheel.InsertOpts{})
+
+	timing := func(next flywheel.AttemptFunc) flywheel.AttemptFunc {
+		return func(ctx context.Context, a flywheel.Attempt) (flywheel.Result, error) {
+			start := time.Now()
+			res, err := next(ctx, a)
+			outcome, _ := a.Outcome(ctx, res, err)
+			fmt.Println(a.Kind, "attempt", a.Attempt, outcome, time.Since(start) >= 0)
+			return res, err
+		}
+	}
+	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
+		DB:            db,
+		Driver:        flywheel.NewSQLiteDriver(db),
+		Registry:      reg,
+		Queues:        []string{"default"},
+		ClaimAnyClass: true,
+		Logger:        slog.New(slog.DiscardHandler),
+		Middleware:    []flywheel.Middleware{timing},
+	})
+	if err != nil {
+		panic(err)
+	}
+	if err = runner.RunUntilIdle(context.Background()); err != nil {
+		panic(err)
+	}
+	// Output: send_email attempt 1 success true
+}

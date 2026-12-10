@@ -153,6 +153,21 @@ code, and only a signal the process cannot catch does that.
 
 <br>
 
+## OpenTelemetry stays in `flywheelotel`
+
+`flywheelotel` is the one package that imports OpenTelemetry, so a host that does not import it compiles none
+of OpenTelemetry. Two tests hold the line, and a change that crosses it fails them rather than a review:
+
+- `TestCoreImportsNoOpenTelemetry`, at the root, fails when any other package of the module, or any test,
+  under any build tag, comes to depend on OpenTelemetry or on `flywheelotel`.
+- `TestPackageImportsOnlyTheOpenTelemetryAPI`, in `flywheelotel`, fails when the package itself comes to
+  depend on an OpenTelemetry SDK or exporter. Its tests may use the SDK; the host chooses the one it runs.
+
+Code that needs a span or a metric from outside `flywheelotel` reaches it through a seam the host wires,
+as `Observer`, `Middleware` and `InsertHook` are, not through an import.
+
+<br>
+
 ## Verifying cohesion
 
 Cohesion is a property you prove, not eyeball. It has two layers.
@@ -165,7 +180,7 @@ works:
 
 - `go doc ./...` is invalid — `go doc` rejects the wildcard (*too many periods*). Use a per-package
   loop: `go doc .` (the facade), then `go doc ./internal/core` and `./internal/node` (the implementation
-  behind it), then `./config`, `./observers`, `./workers`, `./cmd/flywheel`.
+  behind it), then `./config`, `./observers`, `./flywheelotel`, `./workers`, `./cmd/flywheel`.
 - `go doc` has no build-tag support (no `-tags` flag, and `GOFLAGS=-tags` is ignored), so it cannot
   reach a package that is entirely behind a build tag. The `loadtest` package is proven with
   `go build -tags=loadtest ./loadtest/...` instead.

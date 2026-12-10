@@ -237,7 +237,7 @@ func TestInsertFollowUpsPropagatesError(t *testing.T) {
 	closeDB(t, db)
 
 	_, err := d.insertFollowUps(context.Background(), db,
-		[]FollowUp{{Kind: "k", Args: map[string]any{}}}, "parent")
+		[]FollowUp{{Kind: "k", Args: map[string]any{}}}, "parent", nil)
 	require.Error(t, err, "a follow-up insert failure aborts and is returned")
 }
 
