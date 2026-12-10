@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	founddb "github.com/mrz1836/go-foundation/db"
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/gorm"
 )
@@ -77,22 +76,18 @@ func NewSQLiteDriverWithOptions(db *gorm.DB, opts SQLiteOpts) (Driver, error) {
 // checkSQLitePragmas verifies the connection pragmas the serialized claim relies
 // on, returning ErrSQLitePragma (naming the pragma) on a hard failure. The fatal
 // checks — WAL for a file database (an in-memory database, which cannot use WAL,
-// is exempt), a positive busy_timeout, and a safe synchronous level — are the
-// shared verifier in go-foundation/db; on success this adds flywheel's own
-// non-fatal warnings for a file database. foreign_keys and _txlock are warned
-// about (file databases only), never fatal, through logger.
+// is exempt), a positive busy_timeout, and a safe synchronous level — are
+// verifySQLitePragmas; on success this adds the non-fatal warnings for a file
+// database. foreign_keys and _txlock are warned about (file databases only),
+// never fatal, through logger.
 func checkSQLitePragmas(db *gorm.DB, logger *slog.Logger) error {
-	if err := founddb.VerifySQLitePragmas(db); err != nil {
+	inMemory, err := verifySQLitePragmas(db)
+	if err != nil {
 		return err
 	}
-	// The fatal checks passed, so journal_mode is either wal or memory; re-read
-	// it to decide whether to add the file-only warnings. An in-memory database
-	// is exempt — a single writer makes foreign_keys and _txlock moot.
-	journalMode, err := founddb.SQLitePragmaString(db, "journal_mode")
-	if err != nil {
-		return fmt.Errorf("%w: reading journal_mode: %w", ErrSQLitePragma, err)
-	}
-	if !strings.EqualFold(journalMode, "memory") {
+	// An in-memory database is exempt from the warnings: a single writer makes
+	// foreign_keys and _txlock moot.
+	if !inMemory {
 		warnSQLitePragmas(db, logger)
 	}
 	return nil
@@ -106,7 +101,7 @@ func checkSQLitePragmas(db *gorm.DB, logger *slog.Logger) error {
 // failure than a documented requirement — and neither fires for an in-memory
 // database, where a single writer makes both moot.
 func warnSQLitePragmas(db *gorm.DB, logger *slog.Logger) {
-	if foreignKeys, err := founddb.SQLitePragmaInt(db, "foreign_keys"); err == nil && foreignKeys == 0 {
+	if foreignKeys, err := sqlitePragma[int](db, "foreign_keys"); err == nil && foreignKeys == 0 {
 		logger.Warn(
 			"flywheel: sqlite foreign_keys is off; a host FK onto job_runs will be unenforced (the runtime declares none)",
 		)
