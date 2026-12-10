@@ -68,6 +68,7 @@ type (
 	ClaimEvent            = core.ClaimEvent
 	Classifier            = core.Classifier
 	Client                = core.Client
+	CancelError           = core.CancelError
 	ClientOpts            = core.ClientOpts
 	CountOpts             = core.CountOpts
 	DBLimiter             = core.DBLimiter
@@ -150,6 +151,7 @@ type (
 	PeriodicSource        = core.PeriodicSource
 	PeriodicSpec          = core.PeriodicSpec
 	PeriodicView          = core.PeriodicView
+	PermanentError        = core.PermanentError
 	PublishKindsOpts      = core.PublishKindsOpts
 	QueueDepth            = core.QueueDepth
 	QueueDepthPoint       = core.QueueDepthPoint
@@ -191,6 +193,7 @@ type (
 	SeriesInterval        = core.SeriesInterval
 	SeriesParams          = core.SeriesParams
 	SlowRunsParams        = core.SlowRunsParams
+	SnoozeError           = core.SnoozeError
 	StatsCoverage         = core.StatsCoverage
 	StatsGroupBy          = core.StatsGroupBy
 	StatsParams           = core.StatsParams
@@ -362,6 +365,10 @@ func Baselines(ctx context.Context, db *gorm.DB, window time.Duration) ([]Baseli
 
 func BulkJobs(ctx context.Context, db *gorm.DB, spec BulkSpec) (BulkResult, error) {
 	return core.BulkJobs(ctx, db, spec)
+}
+
+func Cancel(err error) error {
+	return core.Cancel(err)
 }
 
 func CancelByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
@@ -681,6 +688,10 @@ func PeriodicHistory(ctx context.Context, db *gorm.DB, slug string) ([]PeriodicF
 	return core.PeriodicHistory(ctx, db, slug)
 }
 
+func Permanent(err error) error {
+	return core.Permanent(err)
+}
+
 func Progress(ctx context.Context, db *gorm.DB, parentJobID string) (BatchProgress, error) {
 	return core.Progress(ctx, db, parentJobID)
 }
@@ -791,6 +802,10 @@ func SetQueueConcurrency(ctx context.Context, db *gorm.DB, queue string, n *int)
 
 func SlowRuns(ctx context.Context, db *gorm.DB, p SlowRunsParams) ([]JobRunView, error) {
 	return core.SlowRuns(ctx, db, p)
+}
+
+func Snooze(d time.Duration) error {
+	return core.Snooze(d)
 }
 
 func Stats(ctx context.Context, db *gorm.DB, p StatsParams) (StatsResult, error) {

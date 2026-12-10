@@ -364,3 +364,54 @@ and inside a finalize or a sweep batch it fails that transaction. Tags follow th
 before the hook runs: at most `MaxTags` (16), each 1 to `MaxTagBytes` (64) bytes of valid UTF-8 with no
 control characters. A refusal writes nothing and names its field (`tags` or `metadata`) in a
 `*flywheel.ValidationError`; `InsertMany` names the item.
+
+<br>
+
+## 8. Stop retrying, snooze or cancel from deep inside a helper
+
+A worker usually learns that retrying is pointless, or that it should wait, several calls below `Work`: in
+the HTTP client that sees a 404, or the rate limiter that knows the next free slot. Returning one of three
+errors says so, and it keeps working however many `%w` wrap it on the way up.
+
+```go
+func fetchInvoice(ctx context.Context, id string) (Invoice, error) {
+    resp, err := httpGet(ctx, invoiceURL(id))
+    switch {
+    case err != nil:
+        return Invoice{}, err // transient: retried on the usual ladder
+    case resp.StatusCode == http.StatusNotFound:
+        return Invoice{}, flywheel.Permanent(fmt.Errorf("invoice %s: not found", id)) // discard now
+    case resp.StatusCode == http.StatusTooManyRequests:
+        return Invoice{}, flywheel.Snooze(retryAfter(resp)) // try again later; spends no attempt
+    case resp.StatusCode == http.StatusGone:
+        return Invoice{}, flywheel.Cancel(fmt.Errorf("invoice %s: withdrawn", id)) // end as cancelled
+    }
+    return decodeInvoice(resp)
+}
+
+func (InvoiceWorker) Work(ctx context.Context, job *flywheel.Job[InvoiceArgs]) (flywheel.Result, error) {
+    inv, err := fetchInvoice(ctx, job.Args.ID)
+    if err != nil {
+        return flywheel.Result{}, fmt.Errorf("sync invoice: %w", err) // still recognized
+    }
+    // ...
+}
+```
+
+- `Permanent(err)` discards the job on this attempt, whatever attempts remain, with the run classified
+  `permanent`. The worker's `Classifier` and the execution-timeout override do not apply: you said so
+  explicitly.
+- `Snooze(d)` reschedules the job `d` from now and raises its `max_attempts` by one, so the attempt is not
+  spent. A zero or negative `d` makes it claimable immediately.
+- `Cancel(err)` moves the job to `cancelled`, and a barrier waiting on it as its last child fires.
+- The message of each lands on the run's `error_message`; `errors.Is` still reaches the cause.
+
+**Precedence.** A job cancelled under the attempt, then `Result.Cancel`, then `Result.Snooze`, then a
+returned `Cancel`, `Snooze`, `Permanent` (in that order, if one error wraps several), then
+`ErrDecodeArgs`, the worker's `Classifier`, the timeout override, and finally a transient failure.
+
+**A worker's `ErrValidation`** is classified `validation` and discarded, as a `*ValidationError` is, unless
+the worker's `Classifier` returns a class for it.
+
+**The anti-pattern it replaces:** implementing `Classifier` for a whole kind to recognise one error, or
+translating the same error into a `Result` at every worker.

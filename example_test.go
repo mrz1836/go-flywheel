@@ -321,3 +321,40 @@ func ExampleJob_EffectKey() {
 	// true
 	// 01J0EXAMPLEJOB:welcome-email
 }
+
+// ExamplePermanent stops retrying: a worker that finds the invoice does not exist
+// returns Permanent, and the job is discarded on this attempt, whatever attempts
+// remain. The error survives wrapping, so errors.Is still reaches the cause.
+func ExamplePermanent() {
+	errNotFound := errors.New("invoice not found")
+	err := fmt.Errorf("sync invoice: %w", flywheel.Permanent(errNotFound))
+
+	var perm *flywheel.PermanentError
+	fmt.Println(errors.As(err, &perm), errors.Is(err, errNotFound))
+	// Output: true true
+}
+
+// ExampleSnooze defers a job without spending an attempt: a worker told to
+// back off for thirty seconds returns Snooze, and the job runs again after that
+// delay with its retry budget intact.
+func ExampleSnooze() {
+	err := fmt.Errorf("send report: %w", flywheel.Snooze(30*time.Second))
+
+	var snooze *flywheel.SnoozeError
+	if errors.As(err, &snooze) {
+		fmt.Println(snooze.Delay)
+	}
+	// Output: 30s
+}
+
+// ExampleCancel ends a job as cancelled from inside a worker: an email whose
+// recipient has unsubscribed is not a failure, so it is cancelled rather than
+// retried, with the reason recorded on the run.
+func ExampleCancel() {
+	errUnsubscribed := errors.New("recipient unsubscribed")
+	err := fmt.Errorf("send email: %w", flywheel.Cancel(errUnsubscribed))
+
+	var cancel *flywheel.CancelError
+	fmt.Println(errors.As(err, &cancel), errors.Is(err, errUnsubscribed))
+	// Output: true true
+}
