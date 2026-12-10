@@ -94,6 +94,19 @@ func dropSchema(ctx context.Context, admin *gorm.DB, schema string) error {
 	return nil
 }
 
+// retryDrop runs a schema drop up to three times: a fault may have ended the
+// admin pool's connection, and the first statement on it then fails.
+func retryDrop(ctx context.Context, drop func(context.Context) error) error {
+	var err error
+	for range 3 {
+		if err = drop(ctx); err == nil {
+			return nil
+		}
+		time.Sleep(time.Second)
+	}
+	return err
+}
+
 // installSchema brings up the runtime's tables and the index set the condition
 // selects.
 //

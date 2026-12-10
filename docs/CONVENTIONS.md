@@ -111,6 +111,11 @@ Two tools prove crash behavior, and each has its job.
   process group at a marker the child printed, drops one process's PostgreSQL connections server-side, and
   restarts or pauses the PostgreSQL container. Use it for any claim about what a dead process or a lost
   connection leaves behind.
+- **The soak** (`loadtest`, `-mix soak`) runs the same mechanism for long-lived processes: each worker and
+  scheduler process in its own process group, a kill that is a SIGKILL of the group, and a kill that counts
+  only once the process has been reaped and seen to die of that signal. It is its own supervisor rather than
+  a user of `crashtest`, because its children run for hours, are restarted, log to files, and must die with
+  a supervisor that crashed; see [`BENCHMARKS.md`](BENCHMARKS.md#soak-with-real-faults).
 
 **The entry-test pattern.** There is no `TestMain`. A package that uses the harness has one entry test,
 `TestCrashChild`, which registers its scenarios and calls `crashtest.RunChild(t)`. In an ordinary run
@@ -132,6 +137,8 @@ so `crashtest.DropConnections` can cut them without touching the test's own.
 | `FLYWHEEL_REQUIRE_POSTGRES` | Turns a missing `FLYWHEEL_TEST_DATABASE_URL` from a skip into a failure. |
 | `FLYWHEEL_TEST_PG_CONTAINER` | The Docker container running that server. Without it, the restart and pause tests skip. |
 | `FLYWHEEL_CRASHTEST_SCENARIO` | Set by the harness on a child. Never set it by hand. |
+| `FLYWHEEL_LOADTEST_DATABASE_URL` | The PostgreSQL server the load harness and the soak use; their database-backed tests skip without it. |
+| `FLYWHEEL_SOAK_CHILD` | Set by the soak on its worker and scheduler processes. Never set it by hand. |
 
 Restarting or pausing the server cuts every connection to it, so set `FLYWHEEL_TEST_PG_CONTAINER` only for a
 run of those tests alone, not for `go test ./...`, whose packages run in parallel against the same server.

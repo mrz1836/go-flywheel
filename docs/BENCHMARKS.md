@@ -2068,5 +2068,211 @@ go run -tags=loadtest ./loadtest/cmd/scenario -jobs 1000000 -mix steady \
   -sample-interval 30s -storage-tuning -metrics-addr :9090 -out docs/benchmarks/soak-24h.json
 ```
 
-It is marked **procedure-shipped-not-executed**: the honest status, by choice, rather than a number this
-series did not measure.
+It is marked **procedure-shipped-not-executed**. It measures table growth under a steady closed loop in one
+process, with no fault. The day-long run that serves as evidence is the
+[soak with real faults](#soak-with-real-faults) below, whose
+[24-hour command](#the-24-hour-run-against-a-managed-database) runs the runtime across real processes
+against a managed database, with failovers.
+
+<br/>
+
+## Soak with real faults
+
+The bounded soak above runs in one process, and the chaos scenarios' faults are gates on the driver: no
+process is ever killed, and no database fails over. This soak runs the runtime the way a deployment does,
+as **several worker processes and one scheduler process**, against any PostgreSQL. It kills them for real,
+ends their database connections, and runs a failover command you supply, on a schedule. Meanwhile it checks
+the runtime's guarantees across processes and samples how every table and index grows. It is a mode of the
+scenario command: `-mix soak`.
+
+### What it runs
+
+- **Processes.** `-processes` worker processes, each a `Node` hosting `-runners` runners at `-workers`
+  concurrency on the runtime's defaults (`CancelOnLostClaim` off), and one scheduler process running the lease
+  sweep, retention, and one periodic definition that fires every 15 seconds. The process running the soak is
+  the supervisor. It restarts what a fault killed at once, as a new incarnation, and an unexpected exit with
+  backoff, giving up after five in five minutes. Every child stops when the supervisor's end of its stdin
+  closes, so none outlives a supervisor that died.
+- **Workload.** A closed loop holds `-jobs` jobs active. About 30% are enqueued one at a time through GORM,
+  40% as batches on a pgx pool (`InsertMany` with `BatchOpts.Exec`, a transaction per chunk), and 30% inside
+  a pgx transaction that writes a domain row beside its jobs, alternating `InsertOpts.Exec` and
+  `BatchOpts.Exec`. A tenth of those transactions roll back on purpose. Each job's behavior is drawn from the
+  seed:
+
+  | Behavior | Share | What it does |
+  |---|---:|---|
+  | fast | 40% | works 50–250 ms and succeeds |
+  | slow | 10% | works 1.2–1.7 leases, so only lease renewal keeps it claimed |
+  | flaky | 10% | fails its first attempt, succeeds on the retry |
+  | doomed | 5% | fails three attempts and ends discarded |
+  | snooze-once | 10% | snoozes its first attempt, then succeeds |
+  | effect | 10% | calls a fake external system with `Job.EffectKey("effect")`, and fails its first attempt after the call, so the retry calls again with the same key |
+  | fan-out | 8% | enqueues three children on success |
+  | barrier | 7% | enqueues three children and a continuation that runs once all three have finished |
+
+- **Faults, one at a time.** `kill-worker` SIGKILLs one worker process's group. `kill-scheduler` SIGKILLs the
+  scheduler's. `terminate-backends` runs `pg_terminate_backend` on every connection the run opened (each
+  carries an `application_name` with the run's prefix), except the outage probe's. `-fault-every` rotates
+  through `-fault-kinds`, and `-failover-cmd` runs at each offset in `-failover-at`. Each fault opens a window
+  that closes when recovery is observed. A fault due while a window is open waits, and the delay is
+  recorded. After each window the loop waits lease + grace + sweep, one whole crash-recovery cycle, before
+  the next fault.
+
+### What it checks
+
+Every attempt writes a start row and an end row to an attempt ledger in a schema of its own, retried until
+they land: the start before the work begins, the end before the worker returns. The supervisor, which no
+fault touches, keeps the rest: every job it knows of, the fake external system's records, the ids of the
+rolled-back transactions, and every process incarnation and fault window. Each check reports pass, fail or
+inconclusive, with counts and a reason.
+
+| Check | Passes when |
+|---|---|
+| **no-lost** | No job disappears sooner than retention could have removed it: one seen unfinished at *t* and gone before *t* + retention − 5 s is lost. One gone later, never seen finished, is unverifiable, which makes the check inconclusive. After the drain, every job still present is finished. |
+| **no-overlap** | No two attempts of one job ran at once, across all processes. An attempt left open by a killed process ran until the supervisor reaped that process. |
+| **effects-once** | Each effect job sent one key, its own, and every effect job seen succeeded had called. The endpoint applies each key once. With the key built from the job's id, this checks that the key does not change across retries, and that the endpoint's dedup absorbs every repeat. |
+| **tx-consistent** | A committed transaction left its domain row and its job, and one rolled back, or failed before `COMMIT`, left neither. A `COMMIT` that returned an error left both or neither. No job of a transaction that did not commit ever ran. |
+| **follow-ups-complete** | Each fan-out or barrier parent seen succeeded has exactly one job per child slot, and a barrier parent exactly one continuation, which finished. |
+| **faults-recovered** | Every window closed by its deadline, inside the envelope, and every failover command exited 0. |
+| **unexpected-exits** | Every process exit was a fault's SIGKILL, or a clean stop after the final SIGTERM. |
+| **plateau** | Each table retention prunes has stopped growing: its high-water mark in the run's final third rose above the one in its middle third by no more than a tenth of its size, projected over seven days (16 MiB at least). The settling after each failover is left out. It is inconclusive unless each third spans three retention cycles (retention plus its interval) and autovacuum ran at least three times on `jobs` in the final third. See [`TUNING.md`](TUNING.md#retention-and-table-growth). |
+
+Times in the ledger are the host's wall clock, which every process shares. The database's clock would add a
+synchronous standby's commit latency to every timestamp, and change machine at a failover. A monitor
+compares the wall clock against the monotonic one every second, and an overlap no longer than a step it
+recorded nearby is reported as ambiguous rather than counted.
+
+**The envelope.** The runtime does not promise to ride out every outage. A runner renews its lease every
+heartbeat, so when an outage starts its last renewal is at most one heartbeat old, and the sweep then waits
+out the reclaim grace: once an outage lasts **lease + grace − heartbeat**, the sweep may reclaim a job whose
+worker is still running. The soak measures each window's outage with a probe of its own (`SELECT 1` every
+250 ms, with a 1-second timeout). A window whose outage reached the envelope fails `faults-recovered` with that
+reason, and an overlap that began inside it is listed as outside the envelope rather than counted as a
+violation. A failover window runs from the command's start until every live worker process has finished an
+attempt, and the scheduler has finished a sweep, that started after the failover took effect: after the
+command returned and after the last outage the probe saw. The window cannot close while the probe still sees
+the database down. A failover command that returns before the failover has even begun can still close its
+window on work done before the outage, so prefer one that waits for the failover to finish.
+
+### The one-hour local run
+
+| | |
+|---|---|
+| **Machine** | Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3 (arm64) |
+| **Go** | go1.27.5 darwin/arm64 |
+| **PostgreSQL** | 17.11 (`postgres:17-alpine` in Docker, default parameters, `pgstattuple` installed), on a loopback port; the supervisor and every process on the same machine |
+| **Seed** | `1` |
+
+`docs/benchmarks/soak-1h-local.json` and its summary
+[`soak-1h-local.md`](benchmarks/soak-1h-local.md), produced by:
+
+```bash
+go run -tags=loadtest ./loadtest/cmd/scenario -mix soak -dsn "$FLYWHEEL_LOADTEST_DATABASE_URL" \
+  -jobs 2000 -processes 2 -runners 1 -workers 16 -duration 1h -timeout 1h20m \
+  -retention 10m -storage-tuning -fault-every 5m \
+  -failover-cmd 'docker stop flywheel-soak-pg && sleep 20 && docker start flywheel-soak-pg' \
+  -failover-at 12m,28m \
+  -out docs/benchmarks/soak-1h-local.json -summary-out docs/benchmarks/soak-1h-local.md
+```
+
+It runs on the runtime's defaults: a 5-second lease (the harness's floor), renewal every third of it, the
+60-second reclaim grace, and a 30-second sweep. The envelope is therefore 5 s + 60 s − 1.7 s ≈ 63 s.
+The failover command stops the database's container for twenty seconds, four leases, so every lease in
+flight lapses and only the grace stands between the outage and a job running twice. A plain
+`docker restart` measured about a third of a second here, shorter than a lease, which would test nothing
+the grace exists for.
+
+**Every invariant held, through thirteen faults.** The verdict is *inconclusive* only because of the plateau,
+which a one-hour run cannot decide by design (below).
+
+| Check | Verdict | What it covered |
+|---|---|---|
+| no-lost | **pass** | 175,030 jobs followed (115,251 enqueued, 59,779 created by the runtime), every one seen finished |
+| no-overlap | **pass** | 221,902 attempts across 10 process incarnations, no two of one job at once |
+| effects-once | **pass** | 11,570 effect jobs, one key each; 11,569 repeat calls answered from the record |
+| tx-consistent | **pass** | 15,302 commits with their domain rows; 1,745 rollbacks and 2 failures before `COMMIT` left nothing |
+| follow-ups-complete | **pass** | 17,304 fan-out and barrier parents, each with its three children and, for a barrier, one continuation |
+| faults-recovered | **pass** | 13 windows, all inside the envelope |
+| unexpected-exits | **pass** | 10 incarnations: 7 killed by a fault, 3 stopped cleanly at the end |
+| plateau | inconclusive | each third of a one-hour run spans 1.6 retention cycles, short of the 3 it needs |
+
+**The faults and how long recovery took**, from the moment each took effect. A window closes when the
+evidence of recovery is in, so each figure includes the wait for that evidence:
+
+| Fault | Count | Recovered in | Deadline | What it waited for |
+|---|---:|---|---:|---|
+| kill-worker | 4 | 68–93 s | 125 s | each of the 15–16 attempts the killed process left open to run again: lease + grace + one sweep |
+| kill-scheduler | 3 | 30.2–30.3 s | 60 s | the replacement's first sweep, one sweep interval after it starts |
+| terminate-backends | 4 | 0.2–30.3 s | 125 s | an attempt finished in every worker, and a sweep, after 39–49 backends had exited |
+| failover (20 s outage) | 2 | 25.8 s, 30.2 s | 10 min | the same, after the probe's 20.3-second outage ended |
+
+- **The grace rode out both outages.** Each held the database down for 20.3 seconds, four leases, so every
+  lease in flight lapsed. No attempt was superseded in the whole run, no job was reclaimed by a failover's
+  sweep, and no two attempts overlapped: the renewals after each outage found their claims still held.
+- **Every crashed attempt was recovered.** The four worker kills left 63 attempts open, and the sweeps
+  reclaimed 64 leases in those windows: the extra one was a job claimed by a killed process before it had
+  recorded its start. Each orphan ran again, or ended in a terminal state.
+- **Maintenance stayed bounded.** The longest transaction any sample saw was 0.13 s, and no lock wait was
+  caught.
+- **Throughput** is the workload's, not a ceiling: 49 jobs finished a second, on a laptop that was also the
+  database server.
+
+**Table growth.** Every pruned table filled within 20 to 30 minutes and then held. `jobs` reached 29.5 MiB
+by 20 minutes, 32.0 MiB after the first failover's backlog, dropped to 28.0 MiB at 45 minutes when VACUUM
+truncated its empty trailing pages, and refilled to 31.3 MiB, where it stayed. `job_runs` held between 24.8
+and 28.1 MiB, and `job_run_finishes` between 8.4 and 9.3 MiB. The last `pgstattuple` sample read 26% free
+space in `jobs` and 23% in `job_runs`: the space VACUUM frees and inserts reuse. That is the saw-tooth the
+plateau check is built for, and also why one hour cannot judge it. At a 10-minute retention each third of the
+run spans 1.6 retention cycles, so the comparison of its peaks would be a comparison of where two teeth
+happened to fall. The verdict on the plateau belongs to the 24-hour run.
+
+**What the hour does not show.** One machine ran the database, the supervisor and every process, and a
+container stop is a clean shutdown, not a promotion. The attempt ledger, kept beside the run's schema, grew
+to 105 MiB for 222 thousand attempts.
+
+### The 24-hour run against a managed database
+
+Point it at a staging copy of the managed database you will run, with a synchronous standby, at the settings
+you will run, and use the provider's own failover command. A local container restart rehearses the harness;
+only a real failover tests the runtime against the outage your provider actually has.
+
+```bash
+export FLYWHEEL_LOADTEST_DATABASE_URL='postgres://…'   # the staging primary's endpoint
+go run -tags=loadtest ./loadtest/cmd/scenario -mix soak \
+  -jobs 5000 -processes 3 -runners 1 -workers 12 \
+  -duration 24h -timeout 25h -retention 2h -storage-tuning \
+  -lease 30s -reclaim-grace 2m -fault-every 30m \
+  -failover-cmd '<the provider failover command>' -failover-at 2h,5h,8h \
+  -out docs/benchmarks/soak-24h.json -summary-out docs/benchmarks/soak-24h.md
+```
+
+- **The failover command** is whatever forces a failover on your provider, run under `sh -c` with your own
+  credentials: `aws rds failover-db-cluster --db-cluster-identifier <cluster>` on an Aurora cluster, for
+  example, or `gcloud sql instances failover <instance>` on Cloud SQL. Make it wait until the failover has
+  finished (follow the first with `aws rds wait db-cluster-available`, say), so the window is judged from
+  after it. It gets `FLYWHEEL_SOAK_APP_PREFIX` and
+  `FLYWHEEL_SOAK_SCHEMA` in its environment, never the DSN. Its exit status, duration and output are in the
+  report, redacted of the DSN and any password.
+
+- **Size the grace to the provider's failover**, not the default: the envelope is lease + grace − heartbeat,
+  and a failover that outlasts it fails the run by design. With a 30-second lease and a 2-minute grace it is
+  about 2m20s. Check the provider's documented failover time and the outage the first window measures.
+- **Keep the failovers early.** Promotion moves the server to the standby, and its statistics and table
+  sizes settle afterwards. The plateau compares the high-water marks of the middle and final thirds, and
+  leaves out the settling after each failover (to its recovery, plus a retention window and a retention
+  interval). Failovers at 2, 5 and 8 hours keep the final third clean and leave most of the middle third.
+- **Check the connection budget.** The run refuses to start when the server's `max_connections`, less its
+  reserved connections and those already in use, cannot hold the supervisor, every worker process, the
+  scheduler, and one worker process of headroom for restarts; the arithmetic is in the error and in the
+  report. The command above needs 78: 10 for the supervisor, 3 × (12 + 1 + 3) for the workers, 4 for the
+  scheduler and 16 of headroom. Stay clear of the run's database with other work: the transaction-age and lock samples are
+  database-wide.
+- **Leave it alone for the day.** The laptop or host running it must not sleep: every interval would count as
+  an outage, and the clock monitor would record the step.
+
+**What to look at in its report.** The Markdown summary's verdict and checks table first. Then the fault
+windows: each recovery time against its deadline, and each outage against the envelope. A failover whose
+outage approached the envelope is a reason to raise the grace in production. Then the table growth over the
+final third, the evidence for the decision in [`TUNING.md`](TUNING.md#retention-and-table-growth). A failed
+check keeps the run's schemas for inspection and prints the `DROP` commands; the per-process logs are in the
+directory the report names.

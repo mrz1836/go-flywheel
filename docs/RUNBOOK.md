@@ -200,6 +200,22 @@ context with the cause `flywheel.ErrClaimLost` as soon as its renewal finds the 
 by default, because a worker interrupted between two side effects is a failure of its own. Turn it on only
 for workers written to stop safely, and see [`CONTRACT.md`](CONTRACT.md).
 
+**Rehearse it before production.** Before you trust a new database, a new provider's failover, or a new
+retention window, run the soak against a staging copy of it: a mixed workload across several worker
+processes and a scheduler process, real process kills and backend terminations, and your provider's own
+failover command as `-failover-cmd`, at the lease, grace and retention you mean to run. Its report says, check
+by check, whether any job was lost or ran twice at once, whether every failover recovered inside the
+outage the grace covers, and whether the tables stop growing. See
+[`BENCHMARKS.md`](BENCHMARKS.md#soak-with-real-faults) for the command and how to read the report.
+
+**A scheduler that keeps crashing never does maintenance.** Each of the scheduler's activities first runs one
+interval after the scheduler starts: the sweep after `SweepInterval`, retention after `RetentionInterval`.
+A scheduler restarted more often than its longest interval therefore never sweeps or prunes, however
+healthy each start looks: crashed jobs stay `running` and the tables grow. If the scheduler's process is
+restarting in a loop, treat it as an outage of the sweep, not a blip, and fix the loop first. The absence of
+`jobs: lease sweep failed` proves nothing here; check that the scheduler stays up for longer than its
+longest interval.
+
 <br>
 
 ## Symptom: jobs fail or are discarded

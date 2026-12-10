@@ -41,9 +41,9 @@ func TestDurationMustBeBelowTimeout(t *testing.T) {
 	}
 }
 
-// TestDurationRequiresTheSteadyMix pins the flag to the only mix it means
-// anything for: a fixed population drains when it is empty, not when a clock
-// says so.
+// TestDurationRequiresTheSteadyMix pins the flag to the mixes it means anything
+// for, the steady and soak mixes: a fixed population drains when it is empty,
+// not when a clock says so.
 func TestDurationRequiresTheSteadyMix(t *testing.T) {
 	t.Parallel()
 
