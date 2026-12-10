@@ -188,6 +188,20 @@ as `Observer`, `Middleware` and `InsertHook` are, not through an import.
 
 <br>
 
+## No SQLite driver in the library
+
+SQLite is a first-class dialect, but the library imports no SQLite driver: a program that uses only
+PostgreSQL should not link a SQLite engine, and a program that uses SQLite already imports the driver it
+opens the database with. Only the packages that open a database themselves import one: `flywheeltest`,
+the CLI (`cmd/flywheel`) and the examples.
+
+`TestCoreImportsNoSQLiteDriver`, at the root, holds the line. It fails when any other package of the
+module comes to depend on a known SQLite driver, directly or through a dependency, and names the import
+that brings it in. Code that needs something from a SQLite connection asks the connection itself
+(`db.Name() == "sqlite"`, a `PRAGMA` query), never a driver's types.
+
+<br>
+
 ## Verifying cohesion
 
 Cohesion is a property you prove, not eyeball. It has two layers.
