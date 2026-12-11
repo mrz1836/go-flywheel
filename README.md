@@ -2754,7 +2754,7 @@ command, the config reference, and the macOS launchd setup.
 
 - **API Reference** – Dive into the godocs at [pkg.go.dev/github.com/mrz1836/go-flywheel](https://pkg.go.dev/github.com/mrz1836/go-flywheel)
 - **Contract** – The exactly-once guarantees and their limits in [`docs/CONTRACT.md`](docs/CONTRACT.md)
-- **Database layers** – Enqueueing inside a pgx, `database/sql` or GORM transaction, and the dialect rules, in [`docs/DATABASE.md`](docs/DATABASE.md)
+- **Database layers** – Enqueueing inside a pgx, `database/sql` or GORM transaction, how the core writes its SQL, and the direction: the whole runtime moving onto the same small interface, with GORM leaving the module's dependencies, in [`docs/DATABASE.md`](docs/DATABASE.md)
 - **Cookbook** – Enqueue recipes for deduplication, joining an in-flight job, side-effect correlation, and recording who enqueued a job in [`docs/COOKBOOK.md`](docs/COOKBOOK.md)
 - **Integrating** – Building dashboards and external platforms on the runtime's data, and upgrading an existing database, in [`docs/INTEGRATING.md`](docs/INTEGRATING.md)
 - **Runbook** – Operating the runtime and reading its metrics in [`docs/RUNBOOK.md`](docs/RUNBOOK.md)
