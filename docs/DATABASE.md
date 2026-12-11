@@ -1,9 +1,32 @@
 # Database layers
 
-go-flywheel's runtime talks to the database through GORM. Its **writes on your behalf**, though — an
-insert, a batch of inserts, and a seeded run — can join a transaction from any of three data layers, so
-a service on pgx or `database/sql` enqueues atomically with its own writes without opening a second,
-GORM-shaped handle.
+go-flywheel reaches the database in two ways today. **Its writes on your behalf**, an insert, a batch of
+inserts and a seeded run, go through a small executor interface, so they can join a transaction from pgx,
+`database/sql` or GORM, and a service on pgx or `database/sql` enqueues atomically with its own writes without
+opening a second, GORM-shaped handle. **The rest of the runtime**, the claim, the scheduler, maintenance, the
+reads and the controls, still goes through GORM, and is moving onto the same interface one area at a time,
+with its SQL written out. When every path is on it, one release changes the remaining `*gorm.DB` parameters to
+the executor, and GORM leaves the module's dependencies ([Where this is going](#where-this-is-going)). SQLite
+stays a first-class dialect throughout.
+
+## Contents
+
+- [Enqueueing in your transaction](#enqueueing-in-your-transaction)
+- [The executor](#the-executor)
+- [Pools and transactions](#pools-and-transactions)
+- [Examples](#examples)
+- [What the insert runs](#what-the-insert-runs)
+- [How the core writes SQL](#how-the-core-writes-sql)
+- [Dialect rules](#dialect-rules)
+- [Soft delete](#soft-delete)
+- [Time](#time)
+- [Errors and supported drivers](#errors-and-supported-drivers)
+- [Using a GORM handle](#using-a-gorm-handle)
+- [Writing an adapter](#writing-an-adapter)
+- [Changing the core's SQL](#changing-the-cores-sql)
+- [Where this is going](#where-this-is-going)
+
+## Enqueueing in your transaction
 
 | Your transaction | Single insert | Bulk (`InsertMany`) | Seeded run (`SeedRun`) | Adapter |
 |---|---|---|---|---|
@@ -11,9 +34,10 @@ GORM-shaped handle.
 | `*sql.Tx`, `*sql.DB`, `*sql.Conn` | `InsertOpts.Exec` | `BatchOpts.Exec` | `RunSeed.Exec` | `flywheel.WrapSQL(tx)` |
 | `*gorm.DB` (a pool or a transaction) | `InsertOpts.Tx` | `BatchOpts.Tx` | `RunSeed.Tx` | none: wrapped internally |
 
-Setting both `Exec` and `Tx` on the same options returns a `*ValidationError`. The `Tx` fields are not
-deprecated: GORM stays a first-class way to write, and every existing call works as before. `SeedRun`'s
-`db` argument may be nil when the seed sets `Exec` or `Tx`.
+Setting both `Exec` and `Tx` on the same options returns a `*ValidationError`. The `Tx` fields work as they
+always have; the release that moves the rest of the API onto the executor removes them, since `Exec` covers a
+GORM transaction too ([Using a GORM handle](#using-a-gorm-handle)). `SeedRun`'s `db` argument may be nil when
+the seed sets `Exec` or `Tx`.
 
 In a batch, where the rows go is chosen once, by `BatchOpts`: an item whose own `InsertOpts.Exec` is set is
 refused with a `*ValidationError` rather than written outside your transaction, and an item's
@@ -70,6 +94,11 @@ yours, or, with nothing opened, because a chunk is one statement. On your transa
 nothing, so your commit is the only durability boundary for all of it; otherwise a mid-batch failure leaves
 the chunks before it committed, and the error names the failing chunk. Roll your transaction back after a
 failed `InsertMany` or `SeedRun`: on PostgreSQL the failed statement has aborted it already.
+
+A call that needs a transaction of its own, handed your transaction instead, opens a savepoint inside it, so
+a failure rolls back only that call and leaves your transaction usable on PostgreSQL. On a GORM handle that
+is GORM's nested transaction (unless the handle turned nested transactions off): a retry refused by a unique
+index works this way today.
 
 ## Examples
 
@@ -142,17 +171,83 @@ aborts your transaction like any failed statement.
 These statements are plain SQL on whatever connection or transaction they are handed, through GORM's too:
 they bypass GORM's callbacks, hooks and logger, which see none of them.
 
+## How the core writes SQL
+
+Every statement the runtime runs on the executor is written out by hand, next to the code that runs it: a Go
+constant, or a small function that appends the optional parts. There is no ORM between the code and the
+database, and no generated query layer. The reasons are the job queue's own:
+
+- **The SQL is the contract.** A claim is correct because of its exact predicates, its lock clause and the
+  index its `ORDER BY` can walk; a finalize, because of the lease-token guard in its `WHERE`. Those belong in
+  text a reviewer reads and an operator can `EXPLAIN`, not in what a builder decides to emit. A builder that
+  quietly adds a soft-delete filter, an `updated_at` or a `RETURNING` clause makes the statement that runs
+  differ from the one anyone reviewed.
+- **Two dialects, one implementation.** PostgreSQL and SQLite share every statement except where they really
+  differ (the claim, and a data-modifying `WITH` that SQLite lacks), and those differences are visible
+  branches in one place rather than two generated packages.
+- **Measured.** On the claim, run stub and finalize, plain SQL on the executor sent exactly the statements
+  GORM sent, took a claim of 32 jobs on PostgreSQL from about 2.5 ms to 1.1–1.3 ms per call, and cut
+  allocations per job by half to two thirds; drain throughput, which the database bounds, showed no
+  significant change. sqlc, the generated layer measured beside it, binds a list on PostgreSQL only as an
+  array, and an array cost the claim its index (below).
+
+The rules every statement follows:
+
+- **Placeholders** are `$1, $2, …`. The SQLite path rewrites them, leaving anything inside a single-quoted
+  string alone.
+- **A list binds one placeholder per element,** `queue IN ($2, $3)`, never an array (`= ANY($2)`) unless a plan
+  shows the array costs nothing. On 100,000 claimable jobs, the claim with its queue list as an array stopped
+  using `jobs_ready`: a sequential scan and an on-disk sort of every claimable job, 66–78 ms per claim,
+  against 0.7–0.9 ms with one placeholder per queue.
+- **`now` is one bound value per statement,** read once from the call's clock ([Time](#time)).
+- **Results are read by one scan helper per row shape,** so every statement that reads a job reads its columns
+  the same way.
+- **What an ORM would do implicitly is written explicitly:** `deleted_at IS NULL` ([Soft delete](#soft-delete)),
+  `updated_at`, column defaults, `LIMIT 1`, `FOR UPDATE`, `ON CONFLICT`.
+
 ## Dialect rules
 
-- **Placeholders.** Statements are written with `$1, $2, …`. The SQLite path rewrites them to `?`, leaving
-  anything inside a single-quoted string alone.
+- **Locking.** `FOR UPDATE SKIP LOCKED` and `FOR UPDATE` are PostgreSQL's. SQLite serializes writers, and
+  the claim takes the write lock up front on a `_txlock=immediate` connection, so it needs neither.
 - **JSON.** `args`, `metadata` and `tags` are bound as text: PostgreSQL parses them as `jsonb`, SQLite
   stores them as written.
-- **Timestamps.** They are bound as `time.Time` and encoded by your driver exactly as GORM's would be, so
-  rows are identical whichever adapter wrote them. The clock comes from the call's `ctx`
-  (`models.WithClock`), then from the `*gorm.DB` handle's own context.
+- **Timestamps on SQLite are text,** compared as text, so their exact bytes decide sort order and range
+  reads ([Time](#time)).
 - **`RETURNING`.** SQLite needs 3.35 or later. The adapter checks `sqlite_version()` once per process and
   returns `ErrSQLiteTooOld` below it. The SQLite drivers this module uses bundle a newer version.
+
+## Soft delete
+
+`jobs` carries a `deleted_at` column, so a host can retire a job without losing its history. The runtime
+leaves soft-deleted jobs out of claims, counts, pages and controls. A few statements reach them on purpose:
+the lookup of who holds a unique key (the unique indexes don't exclude a soft-deleted row, so it still holds
+its key), the stats history (a run of a soft-deleted job still happened), and seeding a run's history.
+
+GORM added `deleted_at IS NULL` to any statement built on the job model by itself; plain SQL adds nothing by
+itself. So every SQL string in the core that names the `jobs` table is listed, with its decision, in
+`TestSoftDeleteInventory` (`internal/core/soft_delete_inventory_test.go`): either its declaration spells
+`deleted_at IS NULL`, or its entry says why it reaches soft-deleted jobs. A new statement fails that test
+until it is listed.
+
+## Time
+
+- **The clock comes from the call's `ctx`** (`clock.WithClock`, or `models.WithClock`, which shares its key).
+  An insert on a GORM transaction (`InsertOpts.Tx`) also reads it from that handle's own context when `ctx`
+  carries none.
+- **Each column keeps the zone it has always been written in.** The run history and everything read by time
+  range is stamped in UTC: `job_runs`, `job_run_finishes`, `job_run_logs`, `job_audit`, the stats rollups,
+  queue samples, nodes, kinds and queue pauses. On SQLite only a single zone makes text order agree with time
+  order, and every stats window reads `job_runs` by range (`NormalizeRunTimestamps`, which the stats rollup
+  runs once per scheduler, rewrites `job_runs` times an older release wrote in another zone). `jobs`,
+  `job_periodics` and the limiter tables carry the clock's zone.
+- **The stored text on SQLite** is `2006-01-02 15:04:05.999999999-07:00`, the format GORM's SQLite driver
+  (`github.com/glebarez/go-sqlite`) writes. `TestSQLiteTimestampsGolden`
+  (`internal/core/sqlite_timestamps_golden_test.go`) pins the exact text of every time column of every table,
+  so a change that writes a different byte fails it.
+- **modernc.org/sqlite** formats a bound time differently by default (Go's `Time.String()`), and cannot read
+  that text back. Through `WrapSQL` on that driver, set `_time_format=sqlite` in the DSN, which makes it write
+  the same text as above. A coming release formats SQLite times in the core itself, so the driver's choice
+  stops mattering.
 
 ## Errors and supported drivers
 
@@ -163,6 +258,34 @@ above have a conflict clause and never raise one, so for them the mapping is a s
 insert does raise one on a duplicate `(job_id, attempt)`, and that is a real mapping: it returns
 `ErrRunAlreadyRecorded`. It needs the `job_runs_job_attempt` unique index (`InstallIndexes`); without it the
 duplicate is accepted.
+
+An empty result is `sql.ErrNoRows` on every adapter (`pgxexec` maps pgx's own). Match go-flywheel's sentinels
+(`ErrJobNotFound`, `ErrAlreadyEnqueued`, `ErrRunAlreadyRecorded`, …) with `errors.Is`, and a driver's own
+codes with `errors.As`.
+
+## Using a GORM handle
+
+GORM's connection pool is `database/sql` underneath, so a `*gorm.DB` becomes an executor through `WrapSQL`,
+which is how the runtime already bridges a GORM handle internally:
+
+```go
+sqlDB, err := gdb.DB() // the pool: a Beginner, its dialect detected from the driver
+ex := flywheel.WrapSQL(sqlDB)
+
+err = gdb.Transaction(func(tx *gorm.DB) error {
+    // ... your own writes on tx ...
+    _, err := flywheel.Insert(ctx, client, SendInvoice{ID: id}, flywheel.InsertOpts{
+        // The statements join tx. On SQLite, add flywheel.WithDialect(flywheel.DialectSQLite).
+        Exec: flywheel.WrapSQL(tx.Statement.ConnPool),
+    })
+    return err
+})
+```
+
+Statements run this way go to the database through GORM's pool, not through GORM itself, so GORM's logger,
+callbacks and plugins don't see them. To trace them, use a driver-level tracer (pgx's `QueryTracer` sees every
+statement, GORM's PostgreSQL driver included), and go-flywheel's observers or `flywheelotel` for jobs. A
+handle opened with `PrepareStmt` wraps its pool in a GORM type of its own: take the pool from `gdb.DB()`.
 
 ## Writing an adapter
 
@@ -189,3 +312,48 @@ func TestMyAdapter(t *testing.T) {
 The suite package imports only the standard library, `flywheel` and testify. Your factory still opens the
 database with `flywheeltest`, which uses GORM, because a `Client` is built on a GORM handle today; the suite
 writes through your adapter and reads back through it.
+
+## Changing the core's SQL
+
+Moving a path from GORM to the executor follows these rules, so each change is a refactor a reviewer can
+verify, not a behavior change hidden in a rewrite:
+
+- **Behavior-preserving.** Same statements, same results, same errors. A bug found on the way is fixed in a
+  pull request of its own.
+- **The tests are unchanged.** Only test helpers may change. A test that needs editing means the change
+  altered behavior: stop and find out why.
+- **One area per pull request:** the claim and finalize, the scheduler, maintenance, a family of reads, or the
+  controls; never the whole runtime at once.
+- **Reproduce what GORM did implicitly, statement by statement:**
+  - **soft delete:** a statement on the job model got `deleted_at IS NULL`, `Updates` included; `Unscoped()`,
+    `Table("jobs")` and raw SQL didn't. List each new statement in `TestSoftDeleteInventory`;
+  - **timestamps:** `Updates` on a model with an `UpdatedAt` field set `updated_at` when the column map left it
+    out, and `Create` filled a zero `CreatedAt` or `UpdatedAt`, both from GORM's clock (`NowFunc`), not the
+    context's; the row hooks read the context's clock. Keep each value's source and zone;
+  - **defaults:** `Create` left a zero field with a `default:` tag out of the `INSERT`, so the column default
+    applied;
+  - **row limits:** `First` added `ORDER BY` the primary key and `LIMIT 1`; `Take` added only `LIMIT 1`;
+  - **lists:** GORM expanded a slice bound to `IN ?` into one placeholder per element, which is the rule above;
+  - **locking and conflicts:** `clause.Locking` became `FOR UPDATE` on PostgreSQL only; each `OnConflict`
+    becomes the matching `ON CONFLICT` clause;
+  - **not found:** a branch on `gorm.ErrRecordNotFound` keeps its meaning through `sql.ErrNoRows`;
+  - **transactions:** `Transaction` inside a caller's transaction opened a savepoint, so a failed inner block
+    rolled back only itself. Keep that;
+  - **SQLite:** keep every statement's SQLite form, and its timestamp text (`TestSQLiteTimestampsGolden`).
+- **Count and explain.** Compare the statements each call sends before and after (pgx's `QueryTracer` counts
+  both), and `EXPLAIN` any statement on the claim, lease or finalize path.
+
+## Where this is going
+
+When every path runs on the executor, one minor release changes the public API in a single step:
+
+- every function, config field and interface method that takes a `*gorm.DB` takes a `flywheel.Executor`
+  instead, so `flywheel.RetryJob(ctx, db, id)` keeps its name and its godoc, with `db` an executor;
+- a component that opens transactions of its own (a runner, a scheduler, a node, the database limiter) needs
+  an executor that can begin one, a pool rather than a transaction, and says so when it is built;
+- `InsertOpts.Tx`, `BatchOpts.Tx`, `RunSeed.Tx`, `Client.WriteDB()` and `Models()` go: `Exec` and
+  [a wrapped GORM handle](#using-a-gorm-handle) cover the first four, and host schema tools read SQL migration
+  files;
+- GORM leaves the module's dependencies.
+
+That release is breaking, and comes with a migration guide.
