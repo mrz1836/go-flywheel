@@ -1,0 +1,235 @@
+package core
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// softDeleteHandling is how one statement on the jobs table treats soft-deleted
+// rows. Exactly one field is set.
+type softDeleteHandling struct {
+	// filters is true when the statement must leave soft-deleted jobs out: the
+	// declaration it appears in has to spell deleted_at IS NULL.
+	filters bool
+	// unscoped is why the statement deliberately reaches soft-deleted jobs too,
+	// or why the question does not arise.
+	unscoped string
+}
+
+// softDeleteInventory lists every SQL string literal in this package that
+// names the jobs table, and every builder call that targets it by name
+// (Table("jobs …")), keyed by file and declaration, with an ordinal when one
+// declaration has several. GORM scopes a statement built on Model(&jobRow{}) to
+// deleted_at IS NULL by itself; a literal gets no such scope, so each one is
+// listed here with the decision behind it.
+func softDeleteInventory() map[string]softDeleteHandling {
+	return map[string]softDeleteHandling{
+		"client.go insertJobsSQL": {unscoped: "an insert: there is no row yet to have been deleted"},
+		"client.go readKeyHoldersOn": {
+			unscoped: "the unique indexes have no deleted_at condition, so a soft-deleted job still holds its key",
+		},
+		"driver.go crashStaleStubs": {
+			unscoped: "the job ids come from the reclaim, which already left soft-deleted jobs out",
+		},
+		"driver_postgres.go postgresDriver.Dequeue":        {filters: true},
+		"driver_postgres.go postgresDriver.reclaimExpired": {filters: true},
+		"health.go RecentFailures": {
+			unscoped: "the job ids come from a read of failed jobs scoped to live ones",
+		},
+		"inspect.go listRunning": {filters: true},
+		"replay.go activeKeyHeld": {
+			unscoped: "jobs_unique_active_key has no deleted_at condition, so a soft-deleted holder still blocks",
+		},
+		"seed.go seedJobSQL": {
+			unscoped: "a soft-deleted job's history can still be seeded, as before the executor path",
+		},
+		"stats_rollup.go resolvedKindExpr": {
+			unscoped: "a run of a soft-deleted job still counts in the stats; the job only names its kind",
+		},
+		"stats_rollup.go resolvedQueueExpr": {
+			unscoped: "a run of a soft-deleted job still counts in the stats; the job only names its queue",
+		},
+		"stats_rollup.go resolvedJobStateExpr": {
+			unscoped: "a run of a soft-deleted job still counts in the stats; the job only says whether it was discarded",
+		},
+		"stats_rollup.go countEnqueued": {
+			unscoped: "it counts soft-deleted jobs too: the insert happened",
+		},
+		"stats_rollup.go probeJobIDs": {
+			unscoped: "an ordered probe of inserted ids, soft-deleted jobs included, to match countEnqueued",
+		},
+	}
+}
+
+// jobsStatement matches SQL that reads, joins, updates or inserts the jobs
+// table by name.
+var jobsStatement = regexp.MustCompile(`(?i)\b(from|join|update|into)\s+jobs\b`)
+
+// liveJobsPredicate is the condition that leaves soft-deleted jobs out.
+var liveJobsPredicate = regexp.MustCompile(`(?i)\bdeleted_at\s+IS\s+NULL\b`)
+
+// jobsTableTarget matches the argument of a Table call that targets jobs.
+var jobsTableTarget = regexp.MustCompile(`^\s*jobs\b`)
+
+// jobsLiteral is one string literal, or Table argument, that names jobs.
+type jobsLiteral struct {
+	key      string // file, declaration and ordinal
+	position string // file:line, for the failure message
+	text     string
+	// declFilters reports whether the declaration the literal appears in spells
+	// deleted_at IS NULL in any of its string literals.
+	declFilters bool
+}
+
+// scanJobsLiterals parses the package's non-test Go files and returns every
+// string literal that names the jobs table in a statement, and every
+// Table("jobs …") argument.
+func scanJobsLiterals(t *testing.T) []jobsLiteral {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	require.NoError(t, err)
+	fset := token.NewFileSet()
+	var found []jobsLiteral
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		require.NoError(t, err)
+		for _, decl := range file.Decls {
+			for declName, node := range declarationsOf(decl) {
+				found = append(found, jobsLiteralsIn(fset, name, declName, node)...)
+			}
+		}
+	}
+	return found
+}
+
+// declarationsOf names each declaration in decl: a function or method
+// (Type.Method), or each named const or var of a group.
+func declarationsOf(decl ast.Decl) map[string]ast.Node {
+	out := map[string]ast.Node{}
+	switch d := decl.(type) {
+	case *ast.FuncDecl:
+		name := d.Name.Name
+		if d.Recv != nil && len(d.Recv.List) == 1 {
+			typ := d.Recv.List[0].Type
+			if star, ok := typ.(*ast.StarExpr); ok {
+				typ = star.X
+			}
+			if id, ok := typ.(*ast.Ident); ok {
+				name = id.Name + "." + name
+			}
+		}
+		out[name] = d
+	case *ast.GenDecl:
+		for _, spec := range d.Specs {
+			if vs, ok := spec.(*ast.ValueSpec); ok && len(vs.Names) > 0 {
+				out[vs.Names[0].Name] = vs
+			}
+		}
+	}
+	return out
+}
+
+// jobsLiteralsIn returns the literals in node that name jobs, keyed under
+// file and declName.
+func jobsLiteralsIn(fset *token.FileSet, file, declName string, node ast.Node) []jobsLiteral {
+	declFilters := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		if s, ok := stringLiteral(n); ok && liveJobsPredicate.MatchString(s) {
+			declFilters = true
+		}
+		return true
+	})
+	var found []jobsLiteral
+	add := func(lit *ast.BasicLit, text string) {
+		found = append(found, jobsLiteral{
+			position: fset.Position(lit.Pos()).String(), text: text, declFilters: declFilters,
+		})
+	}
+	ast.Inspect(node, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Table" && len(call.Args) > 0 {
+				if s, ok := stringLiteral(call.Args[0]); ok && jobsTableTarget.MatchString(s) {
+					add(call.Args[0].(*ast.BasicLit), s)
+					return false
+				}
+			}
+		}
+		if s, ok := stringLiteral(n); ok && jobsStatement.MatchString(s) {
+			add(n.(*ast.BasicLit), s)
+		}
+		return true
+	})
+	for i := range found {
+		found[i].key = file + " " + declName
+		if len(found) > 1 {
+			found[i].key += " #" + strconv.Itoa(i+1)
+		}
+	}
+	return found
+}
+
+// stringLiteral returns n's value when n is a string literal.
+func stringLiteral(n ast.Node) (string, bool) {
+	lit, ok := n.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	s, err := strconv.Unquote(lit.Value)
+	return s, err == nil
+}
+
+// TestSoftDeleteInventory holds every SQL literal that names the jobs table to
+// a written decision about soft-deleted jobs. A statement GORM builds on the
+// row model gets deleted_at IS NULL for free; plain SQL gets nothing for free,
+// so a forgotten predicate would silently put soft-deleted jobs back into a
+// claim, a count or a page. A new literal fails here until it is listed with
+// its decision, and a listed "filters" entry fails if its declaration stops
+// spelling the predicate.
+func TestSoftDeleteInventory(t *testing.T) {
+	t.Parallel()
+
+	inventory := softDeleteInventory()
+	seen := map[string]bool{}
+	var unlisted []string
+	for _, lit := range scanJobsLiterals(t) {
+		seen[lit.key] = true
+		handling, listed := inventory[lit.key]
+		if !listed {
+			unlisted = append(unlisted, lit.key+" ("+lit.position+"): "+strings.Join(strings.Fields(lit.text), " "))
+			continue
+		}
+		if handling.filters {
+			assert.Truef(t, lit.declFilters,
+				"%s (%s) is listed as leaving soft-deleted jobs out, but its declaration no longer spells deleted_at IS NULL",
+				lit.key, lit.position)
+		} else {
+			assert.NotEmptyf(t, handling.unscoped, "%s is listed without a decision", lit.key)
+		}
+	}
+	sort.Strings(unlisted)
+	assert.Empty(t, unlisted,
+		"SQL that names the jobs table must be listed in softDeleteInventory, with deleted_at IS NULL or a reason it reaches soft-deleted jobs")
+
+	var stale []string
+	for key := range inventory {
+		if !seen[key] {
+			stale = append(stale, key)
+		}
+	}
+	sort.Strings(stale)
+	assert.Empty(t, stale, "softDeleteInventory lists statements that no longer exist")
+}

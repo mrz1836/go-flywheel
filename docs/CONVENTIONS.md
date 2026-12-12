@@ -202,6 +202,17 @@ that brings it in. Code that needs something from a SQLite connection asks the c
 
 <br>
 
+## Changing the core's SQL
+
+The runtime is moving from GORM onto the executor one area at a time, with its SQL written out by hand.
+[`DATABASE.md`](DATABASE.md#changing-the-cores-sql) has the rules each change follows: behavior-preserving,
+tests unchanged, one area per pull request, and everything GORM did implicitly reproduced statement by
+statement. Two tests hold the line across every change: `TestSoftDeleteInventory`, which lists every SQL
+string naming the `jobs` table with its soft-delete decision, and `TestSQLiteTimestampsGolden`, which pins the
+stored text of every SQLite time column.
+
+<br>
+
 ## Verifying cohesion
 
 Cohesion is a property you prove, not eyeball. It has two layers.
