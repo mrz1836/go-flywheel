@@ -302,10 +302,13 @@ if err := flywheel.Migrate(db); err != nil { // db is a *gorm.DB
 `Migrate` creates the tables from versioned SQL files embedded in the module, one set for PostgreSQL and
 one for SQLite, and records each file it applies in `job_schema_migrations`; then it sets the `jobs`
 table's storage parameters and applies the partial/unique indexes GORM cannot express from struct tags.
-It is idempotent against an up-to-date schema — a re-run creates nothing and changes nothing — so it is
-safe to run on every deploy, and it refuses to run if a file it already applied has changed. A database
-an earlier release installed is upgraded as before, adding the columns and tables it lacks. See
-[The schema in SQL files](docs/DATABASE.md#the-schema-in-sql-files).
+It is idempotent against an up-to-date schema — a re-run only reads, and creates and changes nothing — so
+it is safe to run on every deploy, and it refuses to run if a file it already applied has changed. A
+database an earlier release installed is adopted on its first `Migrate`: the columns and tables it lacks
+are added, and version 1 is recorded, with no row rewritten. A column that would change how the runtime
+behaves, such as `json` where it declares `jsonb`, stops it with a `SchemaIncompatibleError` naming every
+such column, before any change. See [The schema in SQL files](docs/DATABASE.md#the-schema-in-sql-files)
+and [Adopting an existing database](docs/DATABASE.md#adopting-an-existing-database).
 
 **Host-owned** — your loader creates the tables, you apply the indexes:
 

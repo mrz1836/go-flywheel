@@ -25,6 +25,7 @@ stays a first-class dialect throughout.
 - [Writing an adapter](#writing-an-adapter)
 - [Changing the core's SQL](#changing-the-cores-sql)
 - [The schema in SQL files](#the-schema-in-sql-files)
+- [Adopting an existing database](#adopting-an-existing-database)
 - [Where this is going](#where-this-is-going)
 
 ## Enqueueing in your transaction
@@ -412,19 +413,114 @@ of an index in a schema file would be a second definition to drift from the firs
 set only when they differ, so a `Migrate` doesn't queue behind autovacuum, and they land after the tables
 exist and before they hold rows.
 
+**The expected catalogs.** Beside the files, the module embeds what each file leaves in the database's
+catalog, one JSON file per schema file under the same name:
+
+```text
+internal/core/catalogs/
+├── postgres/0001_baseline.json
+└── sqlite/0001_baseline.json
+```
+
+Each lists the fifteen tables as the catalog reads them back once the files up to that one are applied:
+every column in order, with its type as the catalog spells it (`int8`, `timestamptz`, `jsonb` on
+PostgreSQL; the declared type on SQLite), whether it is `NOT NULL`, its default as read back (`'{}'::jsonb`),
+PostgreSQL's length and time precision, and each table's primary key. Adoption compares a database with the
+first file's; `InspectSchema` and the runtime's startup check compare it with the last one's. They are
+generated, never written by hand: `TestExpectedCatalogsMatchTheSchemaFiles` and its PostgreSQL mirror apply
+the files to a scratch database, read its catalog, and require the JSON to match, and with
+`FLYWHEEL_UPDATE_GOLDEN=1` they write it instead. They sit outside `migrations/`, so that directory holds
+SQL alone.
+
 **What `Migrate` runs, in order,** on one connection, which holds the migration lock on PostgreSQL:
 
 1. **The schema files.** A fresh database, one with neither `job_schema_migrations` nor any of the fifteen
    tables (tables of your own don't count), gets every file. A versioned one gets the checksum check, then
-   the files it hasn't recorded.
-2. **The column check.** A table that lacks a column its row struct declares goes through `AutoMigrate`, as
-   before. On a database the files built, it finds nothing and sends no DDL.
+   the files it hasn't recorded. One an earlier release installed, with the tables but no
+   `job_schema_migrations`, is adopted ([below](#adopting-an-existing-database)), and then gets the files
+   after the first.
+2. **The gap check.** One catalog query reads the tables' columns, and any table or column the last
+   expected catalog declares and the database lacks is added, as it would be on adoption. It is the repair
+   for a table or column dropped by hand, which `ErrSchemaOutdated` tells an operator to run `Migrate` for.
+   A type, default or nullability difference is left alone here; `InspectSchemaWithOptions` reports it.
 3. **The storage parameters.**
 4. **The indexes.**
 
-**A database an earlier release installed** has the tables but no `job_schema_migrations`. `Migrate`
-applies no file to it, and upgrades it in step 2, exactly as earlier releases did. It stays without a
-version table.
+On an up-to-date database every step only reads: the version table, one catalog query for the columns, and
+the storage parameters and indexes. No transaction is opened, and on SQLite no write lock is taken, so a
+command that migrates on every run never waits on a long-running process writing to the same file.
+
+## Adopting an existing database
+
+Every database an earlier release installed has the fifteen tables but no `job_schema_migrations`. Some
+were built by `Migrate` through GORM's `AutoMigrate`, some by a host's own migration tool, and some are a
+few releases behind. The first `Migrate` that meets one adopts it in place, under the migration lock on
+PostgreSQL:
+
+1. It reads the tables' columns and primary keys from the catalog, in one query, and compares them with the
+   first expected catalog, which is what `0001_baseline.sql` builds and what `AutoMigrate` built.
+2. If any difference is incompatible (the table below), or any missing column can't be added in place (a
+   `NOT NULL` column without a default, or a primary-key column), it returns a `SchemaIncompatibleError`
+   listing every one, with what was expected and what was found. No statement has run: the database is as
+   it was, and nothing is recorded.
+3. It adds what is missing: a missing table with a `CREATE TABLE`, and a missing column with `ALTER TABLE …
+   ADD COLUMN`, each from the expected catalog, with its type, `NOT NULL` and default. Each table's
+   additions run in their own transaction, under `SET LOCAL lock_timeout` when `MigrateOpts.LockTimeout` is
+   set. `TestCatalogDDLRebuildsTheBaseline` proves the generated statements build exactly what the file
+   builds.
+4. In one transaction, it creates `job_schema_migrations` and records `0001_baseline.sql`, with its
+   checksum, as applied.
+5. It applies any later schema file through the usual path.
+
+It never changes a column's type or default (no `ALTER TYPE`, no `SET DEFAULT`), never rewrites a row, and
+never rebuilds a table. Every step is safe to repeat: a run cut short leaves columns behind and no record,
+and the next `Migrate` compares again, finds them, and finishes. A catalog read that fails is an error, never
+a verdict that the tables are missing. Two concurrent adoptions on PostgreSQL run one after the other, and
+the second finds the database versioned.
+
+**What counts as a difference.** Never: a table, column, index or constraint the runtime doesn't declare;
+the order of the columns, since a column a later release added comes last; whether a primary-key column is
+declared `NOT NULL`, which PostgreSQL implies and SQLite records either way; and, on SQLite, the case of a
+type's name (`json` for `JSON`), which SQLite ignores. Everything else is compared,
+and each difference is compatible, when the runtime's SQL works on it unchanged, or incompatible:
+
+| Difference | Verdict | Why |
+|---|---|---|
+| `varchar` without a length where the runtime declares `text` (PostgreSQL) | compatible | the same type by another name |
+| `uuid`, or `varchar(n)` with n ≥ 36, on an id column (PostgreSQL) | compatible | the runtime writes UUIDv7 strings there and compares them only for equality and order, and a UUIDv7's text order matches its byte order |
+| `uuid` on some of `jobs.id`, `job_runs.id`, `job_runs.job_id`, `job_run_finishes.run_id` but not all | incompatible | the runtime joins these to one another, and PostgreSQL has no operator between `uuid` and `text` |
+| a default on a column the runtime declares `NOT NULL` without one, such as `gen_random_uuid()` on `jobs.id` | compatible | the runtime always writes the column, so the default is never used |
+| on SQLite, a declared type with the same affinity (`BOOLEAN` for `numeric`, `TIMESTAMP` for `datetime`, `BIGINT` for `integer`, `VARCHAR(255)` for `text`) | compatible | a declared type sets only the conversion SQLite applies on write |
+| on SQLite, TEXT affinity for `datetime` or `JSON`; INTEGER for `numeric`; NUMERIC for `integer`; NUMERIC (`UUID`) on an id column | compatible | none of them changes what the runtime writes: times and JSON as text, booleans as 0 and 1, integers, and ids as text |
+| `json` where the runtime declares `jsonb` | incompatible | job queries, counts and bulk actions filter with `@>` and `<>`, which `json` lacks, and the explorer's GIN index needs `jsonb` |
+| `timestamp` without a time zone, or a precision below 6 | incompatible | the runtime binds some times in the process's zone, so processes in different zones would order jobs wrongly; a lower precision rounds the times the runtime wrote, so comparing them with the times it binds (a lease's expiry, a cursor's position) can come out differently |
+| `integer` or `smallint` where the runtime declares `bigint` | incompatible | the Unix-second columns overflow in 2038, and durations in milliseconds past 24.9 days |
+| `varchar(n)` on a column that is not an id, `uuid` on one that is not, or any other type | incompatible | a longer value fails its write, or a non-UUID one does |
+| a missing or different default (after the casts PostgreSQL adds, and reading SQLite's `false` as `0`) | incompatible | some inserts leave the column out and rely on the default: `job_periodics.recent_jobs`, `job_runs.enqueued_children` and `superseded`, and every column a previous release's binaries don't know |
+| a default on a nullable column the runtime declares without one | incompatible | the runtime's inserts leave such columns out and rely on `NULL`: a default on `deleted_at` would soft-delete every new job |
+| `NULL` where the runtime declares `NOT NULL`, or the reverse | incompatible | a read that expects a value fails on `NULL`, and an insert that leaves the column out fails on `NOT NULL` |
+| a different primary key | incompatible | the claim, the finish feed and the rollups rely on each key's uniqueness and order |
+| on SQLite, any other change of affinity (`TEXT` for `integer`, `REAL`, `BLOB`) | incompatible | SQLite would store the runtime's values in another form |
+
+**The id columns** are `jobs.id`, `jobs.parent_job_id` and `jobs.lease_token`; `job_runs.id` and `job_id`;
+`job_periodics.id`; `job_audit.id`; `job_nodes.id`; `limiter_holds.token`; `job_run_finishes.run_id`;
+`job_run_logs.run_id` and `job_id`; `job_stats_hourly.slowest_run_id`; and
+`job_error_groups_hourly.first_run_id` and `last_run_id`. `job_audit.target_id` is not one: it also holds
+queue names and schedule slugs. When `jobs.id`, `job_runs.id`, `job_runs.job_id` and
+`job_run_finishes.run_id` are all `uuid`, a missing column that holds a job's or a run's id is added as
+`uuid` too. One behavior differs on `uuid`: a read by a malformed id (`flywheel jobs show not-an-id`) fails
+with the database's error instead of reporting the job not found.
+
+There is no option to accept an incompatible difference. Each one changes how the runtime behaves: a filter
+that fails, times that sort wrong, a number that overflows, an insert that fails. The fix is the host's own
+DDL, and [the runbook](RUNBOOK.md#symptom-migrate-refuses-an-incompatible-schema) gives it for each type.
+
+**Inspecting without migrating.** `InspectSchema` reports the missing tables and columns, as it always has,
+from the same catalog query and the last expected catalog. `InspectSchemaWithOptions` with `Strict` also
+reports each type, default, nullability and primary-key difference, with `Compatible` set by the table
+above. Neither needs `job_schema_migrations`, so both serve a host-owned schema too. The startup check a
+Runner, a Scheduler and a Node run is the same comparison, over only the tables each one writes, and stops
+with `ErrSchemaOutdated` on a gap.
 
 ## Where this is going
 

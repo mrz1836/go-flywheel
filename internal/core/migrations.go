@@ -222,8 +222,10 @@ func schemaVersionTableDDL(d Dialect) string {
 // applySchemaFiles brings ex's tables up to the schema files: on a fresh database it
 // applies them all and creates job_schema_migrations; on a versioned one it checks
 // every recorded file it embeds is unchanged, then applies those not recorded; on a
-// database with the runtime's tables but no version table it does nothing. Each file
-// runs in its own transaction, opened by inTx, with its version row.
+// database an earlier release installed, with the runtime's tables but no version
+// table, it adopts the database (adoptSchema), recording the first file without
+// running it, then applies the rest. Each file runs in its own transaction, opened
+// by inTx, with its version row.
 //
 // A recorded version this release does not embed is accepted: a later release
 // migrated the database, and since every schema change is additive, the tables
@@ -259,9 +261,13 @@ func applySchemaFiles(ctx context.Context, ex Executor,
 			}
 		}
 	case len(present) > 0:
-		// An earlier release installed it, without a version table; the gap step
-		// that follows upgrades it, as it always has.
-		return nil
+		// An earlier release installed it, without a version table: the first
+		// file's tables are there already, perhaps short of some columns.
+		if err := adoptSchema(ctx, ex, inTx, files[0], lockTimeout); err != nil {
+			return err
+		}
+		pending = files[1:]
+		present[schemaVersionTable] = true
 	}
 	createVersionTable := !present[schemaVersionTable]
 	for _, f := range pending {
@@ -296,6 +302,12 @@ func applySchemaFile(ctx context.Context, tx Executor, f schemaFile, createVersi
 			return fmt.Errorf("statement %d (%s): %w", i+1, statementLabel(stmt), err)
 		}
 	}
+	return recordSchemaFile(ctx, tx, f)
+}
+
+// recordSchemaFile records f in job_schema_migrations as applied now, by the
+// context's clock, in UTC.
+func recordSchemaFile(ctx context.Context, tx Executor, f schemaFile) error {
 	appliedAt := models.ClockFrom(ctx).Now(ctx).UTC()
 	if _, err := tx.Exec(ctx, `INSERT INTO `+schemaVersionTable+` (version, name, checksum, applied_at)
 		VALUES ($1, $2, $3, $4)`, f.version, f.name, f.checksum, appliedAt); err != nil {

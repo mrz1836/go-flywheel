@@ -14,7 +14,8 @@ import (
 )
 
 // newDoctorCmd builds `flywheel doctor`: validate the config as serve would, open
-// and ping the database, bring the schema up to date (reporting what that changed), and print
+// and ping the database, bring the schema up to date (reporting what that changed,
+// the schema version, and any difference from the runtime's tables), and print
 // the effective settings, the index parity, how the declared schedules compare
 // with the database, and the stats rollup's lag — a one-shot health check before
 // installing the daemon or after an upgrade.
@@ -45,7 +46,12 @@ func newDoctorCmd(configPath *string) *cobra.Command {
 //
 // The schema is inspected before Migrate runs, so the report says what the
 // upgrade added — the one place an operator sees, after deploying a new release,
-// exactly which columns and tables it brought.
+// exactly which columns and tables it brought — and whether it adopted a
+// database an earlier release installed. After Migrate it reports the recorded
+// schema version and inspects the schema strictly: a difference the runtime
+// works with unchanged, such as a host's uuid id column, is listed as
+// information, and one that changes how the runtime behaves fails the check
+// with a SchemaIncompatibleError naming it.
 //
 // The schedules are compared with the database and their drift reported, but
 // drift does not fail the check: serve repairs every kind of it on start, and an
@@ -62,12 +68,28 @@ func runDoctor(
 	if err := pingDB(ctx, db); err != nil {
 		return fmt.Errorf("database unreachable: %w", err)
 	}
+	before, err := flywheel.SchemaVersion(ctx, db)
+	if err != nil {
+		return fmt.Errorf("schema inspection failed: %w", err)
+	}
 	gaps, err := flywheel.InspectSchema(ctx, db)
 	if err != nil {
 		return fmt.Errorf("schema inspection failed: %w", err)
 	}
 	if err := migrateOnStart(db); err != nil {
 		return fmt.Errorf("schema check failed: %w", err)
+	}
+	after, err := flywheel.SchemaVersion(ctx, db)
+	if err != nil {
+		return fmt.Errorf("schema check failed: %w", err)
+	}
+	differences, err := flywheel.InspectSchemaWithOptions(ctx, db, flywheel.InspectSchemaOpts{Strict: true})
+	if err != nil {
+		return fmt.Errorf("schema check failed: %w", err)
+	}
+	compatible, incompatible := splitDifferences(differences)
+	if len(incompatible) > 0 {
+		return fmt.Errorf("schema check failed: %w", &flywheel.SchemaIncompatibleError{Drift: incompatible})
 	}
 	indexDrift, err := flywheel.InspectIndexes(ctx, db)
 	if err != nil {
@@ -86,7 +108,12 @@ func runDoctor(
 	_, _ = fmt.Fprintln(out, "flywheel doctor:")
 	_, _ = fmt.Fprintf(out, "  config:       %s\n", configPath)
 	_, _ = fmt.Fprintf(out, "  database:     %s (reachable, schema OK)\n", dbLabel(cfg))
-	_, _ = fmt.Fprintf(out, "  schema:       %s\n", describeSchemaChange(gaps))
+	_, _ = fmt.Fprintf(out, "  schema:       %s\n", describeSchemaChange(gaps, before, after))
+	_, _ = fmt.Fprintf(out, "  version:      %d\n", after)
+	_, _ = fmt.Fprintf(out, "  differences:  %s\n", describeDifferences(compatible))
+	for _, d := range compatible {
+		_, _ = fmt.Fprintf(out, "    - %s\n", d)
+	}
 	_, _ = fmt.Fprintf(out, "  indexes:      %s\n", describeIndexDrift(indexDrift))
 	if isSQLite(cfg) {
 		_, _ = fmt.Fprintf(out, "  sqlite:       WAL, busy_timeout=5000ms, single writer\n")
@@ -243,18 +270,45 @@ func scheduleDrift(spec flywheel.PeriodicSpec, row *flywheel.PeriodicView) []str
 	return fields
 }
 
-// describeSchemaChange renders what Migrate added to the schema: "up to date"
-// when the inspection found nothing missing, else the tables and columns it
-// brought.
-func describeSchemaChange(gaps []flywheel.SchemaDrift) string {
-	if len(gaps) == 0 {
+// describeSchemaChange renders what Migrate did to the schema, given the gaps
+// inspected before it and the schema version before and after: "adopted" when it
+// first recorded a version on a database an earlier release installed, with the
+// tables and columns it added; else "up to date" when nothing was missing, or
+// the tables and columns it brought.
+func describeSchemaChange(gaps []flywheel.SchemaDrift, before, after int) string {
+	added := describeAdded(gaps)
+	switch {
+	case adopted(gaps, before, after) && added == "":
+		return fmt.Sprintf("adopted (version %d)", after)
+	case adopted(gaps, before, after):
+		return fmt.Sprintf("adopted (version %d; added %s)", after, added)
+	case added == "":
 		return "up to date"
 	}
-	names := make([]string, len(gaps))
-	for i, g := range gaps {
-		names[i] = g.String()
+	return "upgraded (added " + added + ")"
+}
+
+// splitDifferences separates a strict schema inspection into the differences
+// the runtime works with unchanged and the ones it does not.
+func splitDifferences(drift []flywheel.SchemaDrift) (compatible, incompatible []flywheel.SchemaDrift) {
+	for _, d := range drift {
+		if d.Compatible {
+			compatible = append(compatible, d)
+		} else {
+			incompatible = append(incompatible, d)
+		}
 	}
-	return "upgraded (added " + strings.Join(names, ", ") + ")"
+	return compatible, incompatible
+}
+
+// describeDifferences renders the compatible differences a strict inspection
+// found: "none", or how many there are. They are information, not a failure:
+// the runtime's SQL works on them unchanged.
+func describeDifferences(compatible []flywheel.SchemaDrift) string {
+	if len(compatible) == 0 {
+		return "none"
+	}
+	return fmt.Sprintf("%d compatible, which the runtime works with unchanged:", len(compatible))
 }
 
 // describeIndexDrift renders the post-migrate index parity: "in sync" when every

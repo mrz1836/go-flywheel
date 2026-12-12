@@ -371,7 +371,7 @@ func TestSchemaProbeIsNotAVerdictOnAnUnreachableDatabase(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, sqlDB.Close())
 
-	checked, err := probeSchema(context.Background(), db, &jobRunRow{})
+	checked, err := probeSchema(context.Background(), db, "job_runs")
 	require.NoError(t, err)
 	assert.False(t, checked, "an unreachable database is no verdict, so the probe runs again next start")
 }

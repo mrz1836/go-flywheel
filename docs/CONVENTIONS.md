@@ -215,6 +215,19 @@ nullable or has a default, so the previous release's binaries keep working on th
 `TestMigrationTreesMatchAcrossDialects` holds the two directories to one list of names. Indexes still go in
 `IndexSet`.
 
+Each schema file has an expected catalog beside it, `internal/core/catalogs/<dialect>/NNNN_slug.json`: what
+the database's catalog reads back once the files up to that one are applied, which `InspectSchema`, the
+startup check and adoption compare a database with. Generate the new file's on both dialects, never by hand:
+
+```bash
+FLYWHEEL_UPDATE_GOLDEN=1 go test -run 'TestExpectedCatalogsMatchTheSchemaFiles$' ./internal/core/
+FLYWHEEL_UPDATE_GOLDEN=1 FLYWHEEL_REQUIRE_POSTGRES=1 \
+  go test -tags=integration -run 'TestExpectedCatalogsMatchTheSchemaFilesPostgres' ./internal/core/
+```
+
+Read the diff: the new columns, and nothing else, should appear. An earlier version's catalog never changes,
+any more than its file does.
+
 <br>
 
 ## Changing the core's SQL

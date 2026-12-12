@@ -186,10 +186,29 @@ const feedScanSQL = `SELECT f.finished_at, f.run_id, r.id, r.job_id, ` +
 	`LEFT JOIN job_runs r ON r.id = f.run_id ` +
 	`ORDER BY f.finished_at, f.run_id`
 
-// scanFinishes runs feedScanSQL from start to horizon, both bound in UTC: the
-// zone the finish log is written in, which SQLite compares as text.
+// feedScanFromTimeSQL is feedScanSQL for a position with no run id, a first
+// poll's: every entry at or after the position's time. A run id is never empty,
+// so this is what feedScanSQL would read, without comparing run_id with an empty
+// string, which fails on a host's schema that declares run_id uuid.
+const feedScanFromTimeSQL = `SELECT f.finished_at, f.run_id, r.id, r.job_id, ` +
+	resolvedKindExpr + ` AS kind, ` + resolvedQueueExpr + ` AS queue, ` +
+	`r.attempt, r.outcome, r.job_state, r.error_class, r.duration_ms, ` +
+	`CASE WHEN r.superseded THEN 1 ELSE 0 END AS sup ` +
+	`FROM (SELECT finished_at, run_id FROM job_run_finishes ` +
+	`WHERE finished_at >= ? AND finished_at <= ? ` +
+	`ORDER BY finished_at, run_id LIMIT ?) f ` +
+	`LEFT JOIN job_runs r ON r.id = f.run_id ` +
+	`ORDER BY f.finished_at, f.run_id`
+
+// scanFinishes runs feedScanSQL from start to horizon, or feedScanFromTimeSQL
+// when start has no run id, both bound in UTC: the zone the finish log is
+// written in, which SQLite compares as text.
 func scanFinishes(ctx context.Context, db *gorm.DB, start feedPos, horizon time.Time) ([]feedEntry, error) {
-	rows, err := db.WithContext(ctx).Raw(feedScanSQL, start.At, start.At, start.At, start.RunID, horizon, feedScanLimit).Rows()
+	query, args := feedScanSQL, []any{start.At, start.At, start.At, start.RunID, horizon, feedScanLimit}
+	if start.RunID == "" {
+		query, args = feedScanFromTimeSQL, []any{start.At, horizon, feedScanLimit}
+	}
+	rows, err := db.WithContext(ctx).Raw(query, args...).Rows()
 	if err != nil {
 		return nil, err
 	}

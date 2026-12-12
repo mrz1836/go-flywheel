@@ -96,7 +96,8 @@ A database several releases behind applies each older upgrade first, oldest firs
 [from a release before the schedule columns](#from-a-release-before-the-schedule-columns), then
 [from a release before the progress and limit columns](#from-a-release-before-the-progress-and-limit-columns)
 — and then this one. `InspectSchema` names every gap, whichever release left it, and `Migrate` closes them
-all in one call.
+all in one call, adopting the database as it does
+([Library-owned install](#library-owned-install-migrate-flywheel-migrate)).
 
 ### What the release adds
 
@@ -134,9 +135,39 @@ other.
 `Migrate` builds a new database from versioned SQL files embedded in the module, and records each file it
 applies in `job_schema_migrations`
 ([The schema in SQL files](DATABASE.md#the-schema-in-sql-files)). Upgrading such a database applies the
-files it hasn't recorded, each in its own transaction. A database an earlier release installed has no
-`job_schema_migrations`, and is upgraded column by column, as before. The command is the same either way,
-and it stops before touching the schema if a file it already applied has changed.
+files it hasn't recorded, each in its own transaction, and stops before touching the schema if a file it
+already applied has changed.
+
+**The first `Migrate` on a database an earlier release installed adopts it.** Such a database has the
+tables but no `job_schema_migrations`. `Migrate` reads the tables' columns from the catalog, compares them
+with what the first schema file builds
+([Adopting an existing database](DATABASE.md#adopting-an-existing-database)), adds any table or column
+they lack, as earlier releases did, and records version 1, creating `job_schema_migrations` in the same
+transaction. It changes no column's type or default, rewrites no row, and rebuilds nothing. `flywheel
+migrate` prints `adopted: version 1` beside anything it added, and `flywheel doctor` shows `schema: adopted
+(version 1)`. From then on the database is versioned like a new one, and a `Migrate` that finds nothing
+to do only reads.
+
+**What stops it.** A column whose type, default, nullability or primary key would change how the
+runtime's SQL behaves stops `Migrate` before any statement: `json` where the runtime declares `jsonb`,
+`timestamp` without a time zone, `integer` where it declares `bigint`, a missing default, a nullable
+column it declares `NOT NULL`. The error is a `SchemaIncompatibleError`
+(`errors.Is(err, flywheel.ErrSchemaIncompatible)`) listing every such column, with what was expected and
+what was found. Nothing has changed and nothing is recorded: fix each column with your own DDL
+([the runbook](RUNBOOK.md#symptom-migrate-refuses-an-incompatible-schema) has the statement for each
+type), then run it again. A difference the runtime works with unchanged is accepted, such as a `uuid` id
+column where it declares `text`, `varchar` where it declares `text`, or a `BOOLEAN` declaration on SQLite;
+`flywheel doctor` lists those as information.
+
+**If you run `Migrate` at every start, keep doing it.** On an up-to-date database it is a few catalog
+reads, with no transaction and, on SQLite, no write lock, so a short-lived command that migrates never
+waits behind a long-running process writing to the same file. Two failures stop a start, both deliberate
+and recoverable: a `SchemaIncompatibleError` (above), which only an unversioned database can raise, and
+an `IndexDriftError`, when an installed index's definition differs from the runtime's. Decide on the
+second deliberately: `MigrateOpts.Reconcile` is off by default because rebuilding the index takes an
+`ACCESS EXCLUSIVE` lock on its table, which a start should not take uninvited. Leave it off and correct a
+drifted index by hand, or set it where a brief lock at startup is acceptable. A database that can't be
+reached fails `Migrate` too; a Runner started without it rides out the outage on its poll backoff.
 
 `flywheel serve` and `flywheel doctor` migrate too, with concurrent index builds, so either can be the
 first thing to touch a live database without blocking the queue's writers; both also repair an index an
@@ -204,11 +235,15 @@ cannot finish before a long-running transaction does. If a concurrent build is i
 `InstallIndexesWithOptions` with `Concurrently` replaces it. `InstallStorageParameters` has nothing new to
 apply this release.
 
-**3. Keep the parity check in CI.** Both reports are empty for a schema that matches this release:
+**3. Keep the parity check in CI.** For a schema that matches this release, the gaps and the index drift
+are empty, and the strict report has no entry with `Compatible` false:
 
 ```go
 schemaGaps, _ := flywheel.InspectSchema(ctx, db)  // missing tables and columns
 indexDrift, _ := flywheel.InspectIndexes(ctx, db) // missing, drifted, or invalid indexes
+// Also each column whose type, default or nullability differs, and each table whose primary key does,
+// with Compatible set where the runtime works with it unchanged (a uuid id column, say).
+strict, _ := flywheel.InspectSchemaWithOptions(ctx, db, flywheel.InspectSchemaOpts{Strict: true})
 ```
 
 ### After the deploy
@@ -236,7 +271,7 @@ a job of the new kind. See **Rolling deploys and new job kinds** in the [README]
 ### Verifying
 
 ```bash
-flywheel doctor             # schema: up to date · indexes: in sync · …
+flywheel doctor             # schema: up to date · version: 1 · differences: none · indexes: in sync · …
 flywheel jobs logs <run-id> # one attempt's captured lines, once a Runner with CaptureLogs has run it
 flywheel retention          # what retention keeps and what is due, rule by rule
 ```
@@ -1808,7 +1843,8 @@ holds a row per process lifetime, pruned at `NodeRetention`, which is also how f
 | `BackfillRunFinishes(ctx, db)` | write finish-log entries for runs an older release finalized, and re-roll any covered hour they land in; the rollup runs it for you, and `flywheel stats rebuild` runs it before rebuilding |
 | `NormalizeRunTimestamps(ctx, db)` | SQLite only: re-stamp pre-upgrade `job_runs` timestamps in UTC; the backfill runs it for you |
 | `HistogramBounds(version)` | the bucket bounds behind a stored histogram |
-| `InspectSchema`, `InspectIndexes`, `InspectIndexesWithOptions` | the CI parity checks; the last also checks the explorer indexes you installed |
+| `InspectSchema`, `InspectSchemaWithOptions`, `InspectIndexes`, `InspectIndexesWithOptions` | the CI parity checks; `InspectSchemaWithOptions` with `Strict` also reports columns whose type, default or nullability differs, and `InspectIndexesWithOptions` also checks the explorer indexes you installed |
+| `SchemaVersion(ctx, db)` | the highest schema version `Migrate` recorded in `job_schema_migrations`; 0 for a database it has not installed or adopted |
 
 <br>
 

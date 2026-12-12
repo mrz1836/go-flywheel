@@ -44,11 +44,6 @@ func TestMigrateAcceptsAVersionALaterReleaseAppliedPostgres(t *testing.T) {
 	assertMigrateAcceptsALaterVersion(t, db, log)
 }
 
-func TestMigrateLeavesAnEarlierInstallUnversionedPostgres(t *testing.T) {
-	t.Parallel()
-	assertMigrateLeavesAnEarlierInstallUnversioned(t, newBarePostgres(t))
-}
-
 // tracedPostgres opens a handle on a fresh, empty schema whose every statement,
 // on every connection of its pool, reaches the returned log. The log sits below
 // GORM, in pgx, because Migrate pins a connection from the pool and runs on it

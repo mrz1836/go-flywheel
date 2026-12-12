@@ -1051,19 +1051,19 @@ func (r *Runner) checkSchema(ctx context.Context) error {
 	if r.schemaChecked.Load() {
 		return nil
 	}
-	models := runPathModels()
+	tables := runPathTables()
 	if r.cfg.QueueStateRefresh >= 0 {
-		models = append(models, &jobQueueRow{})
+		tables = append(tables, "job_queues")
 	}
 	if r.cfg.CaptureLogs != nil {
-		models = append(models, &jobRunLogRow{})
+		tables = append(tables, "job_run_logs")
 	}
-	checked, err := probeSchema(ctx, r.cfg.DB, models...)
+	checked, err := probeSchema(ctx, r.cfg.DB, tables...)
 	if err != nil {
 		return fmt.Errorf("jobs: runner schema check: %w", err)
 	}
 	if limiter, ok := r.cfg.Limiter.(*DBLimiter); ok {
-		limiterChecked, err := probeSchema(ctx, limiter.db, &limiterBucketRow{})
+		limiterChecked, err := probeSchema(ctx, limiter.db, "limiter_buckets")
 		if err != nil {
 			return fmt.Errorf("jobs: runner schema check: %w", err)
 		}
