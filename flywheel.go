@@ -711,7 +711,8 @@ func PeriodicHistory(ctx context.Context, db *gorm.DB, slug string) ([]PeriodicF
 
 // WrapSQL adapts a *sql.DB, *sql.Tx or *sql.Conn as an Executor for the Exec
 // option of an insert, a batch or a seed. Over a *sql.DB or *sql.Conn it is
-// also a Beginner.
+// also a Beginner. On SQLite any driver works, with any DSN: the runtime
+// formats each time it binds itself.
 func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
 	return core.WrapSQL(conn, opts...)
 }

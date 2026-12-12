@@ -27,7 +27,9 @@ const (
 // caller's transaction.
 //
 // Statements are written with $1, $2, … placeholders; an adapter whose database
-// uses another form rewrites them. An Executor adapts one database layer (pgx,
+// uses another form rewrites them. On SQLite the runtime binds each time as
+// text, already formatted, so an adapter passes it on as it is and the stored
+// text never depends on its driver. An Executor adapts one database layer (pgx,
 // database/sql, GORM) and owns no transaction: the caller begins, commits and
 // rolls back, and a statement run through it joins whatever transaction the
 // adapted value is.
@@ -153,6 +155,9 @@ func dialectFromDriverName(name string) Dialect {
 // The dialect is detected once, here, from the driver of a *sql.DB; any other
 // conn is PostgreSQL unless WithDialect says otherwise. A transaction a Beginner
 // opens keeps the dialect.
+//
+// On SQLite any driver works, with any DSN: the runtime binds each time as text
+// it formatted itself, so a driver's own time format never reaches a table.
 func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
 	e := &sqlExecutor{conn: conn}
 	if db, ok := conn.(*sql.DB); ok {
@@ -262,7 +267,8 @@ func (r errRow) Scan(...any) error { return r.err }
 //
 // It is never a Beginner, even on a pool: a caller that needs a transaction on a
 // GORM handle opens it through GORM (see gormEach), so GORM's own bookkeeping
-// for it stays right.
+// for it stays right. On SQLite it comes wrapped by withSQLiteTimes, as every
+// executor the core receives does.
 func bridgeGORM(db *gorm.DB) (Executor, error) {
 	pool, ok := db.Statement.ConnPool.(SQLConn)
 	if !ok {
@@ -272,7 +278,7 @@ func bridgeGORM(db *gorm.DB) (Executor, error) {
 	if db.Name() == "sqlite" {
 		d = DialectSQLite
 	}
-	return &sqlExecutor{conn: pool, dialect: d}, nil
+	return withSQLiteTimes(&sqlExecutor{conn: pool, dialect: d}), nil
 }
 
 // The oldest SQLite with RETURNING.

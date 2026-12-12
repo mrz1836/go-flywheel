@@ -193,7 +193,9 @@ as `Observer`, `Middleware` and `InsertHook` are, not through an import.
 SQLite is a first-class dialect, but the library imports no SQLite driver: a program that uses only
 PostgreSQL should not link a SQLite engine, and a program that uses SQLite already imports the driver it
 opens the database with. Only the packages that open a database themselves import one: `flywheeltest`,
-the CLI (`cmd/flywheel`) and the examples.
+the CLI (`cmd/flywheel`) and the examples. A test that needs another driver lives in a test-only package
+of its own, as the modernc.org/sqlite tests do in `internal/modernctest`: modernc registers the same
+driver name as glebarez, so the two can't share a test binary.
 
 `TestCoreImportsNoSQLiteDriver`, at the root, holds the line. It fails when any other package of the
 module comes to depend on a known SQLite driver, directly or through a dependency, and names the import
