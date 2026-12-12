@@ -42,13 +42,19 @@ func (w *progressWorker) Work(ctx context.Context, job *Job[progressArgs]) (Resu
 // that nothing but the test takes the claim.
 func progressRunner(t *testing.T, db *gorm.DB, d Driver, w *progressWorker) *Runner {
 	t.Helper()
+	return progressRunnerEvery(t, db, d, w, progressHeartbeat)
+}
+
+// progressRunnerEvery is progressRunner with the given heartbeat interval.
+func progressRunnerEvery(t *testing.T, db *gorm.DB, d Driver, w *progressWorker, heartbeat time.Duration) *Runner {
+	t.Helper()
 	reg := NewRegistry()
 	Register[progressArgs](reg, w)
 	r, err := NewRunner(RunnerConfig{
 		DB: db, Driver: d, Registry: reg,
 		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1,
 		LeaseDuration:     5 * time.Second,
-		HeartbeatInterval: progressHeartbeat,
+		HeartbeatInterval: heartbeat,
 		PollInterval:      5 * time.Millisecond,
 		QueueStateRefresh: -1,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),

@@ -17,15 +17,28 @@ import (
 // once, so the test also covers the pruning that makes room for the next.
 const progressHOTWrites = 50
 
+// progressHOTHeartbeat is the HOT test's heartbeat interval. On PostgreSQL each
+// lease renewal must finish within nine tenths of the interval, and progress is
+// written only after a renewal that did. progressHeartbeat's 20ms leaves 18ms,
+// which a loaded machine (the integration suite under -race) can miss on every
+// tick for as long as the test waits; a tenth of a second leaves 90ms.
+const progressHOTHeartbeat = 100 * time.Millisecond
+
 // TestProgressWritesKeepTheRunUpdateHOTPostgres proves the heartbeat's progress
 // write stays a heap-only update on PostgreSQL: no index covers the columns it
 // sets, so across fifty writes, and the finalize after them, every job_runs
-// update in the test's schema is HOT.
+// update in the test's schema is HOT, except where a full page forced the row
+// onto a new one.
 //
-// It does not run in parallel. A HOT update needs room on the row's page, which
-// pruning the row's dead versions makes, and a long transaction in another test
-// holds pruning back; run alone, nothing but this test touches the database
-// while it measures.
+// A HOT update needs room on the row's page, which pruning the row's dead
+// versions makes, and an open snapshot anywhere in the database holds pruning
+// back. The test does not run in parallel, so no other test in its package
+// holds one, but go test ./... runs the other packages' tests against the same
+// database at the same time. While pruning is held back, the row's versions fill
+// its page and the next one moves to a new page, an update that cannot be HOT.
+// So the test allows as many non-HOT updates as the versions it wrote can fill
+// pages (pageFills), and no more: an index on a column the heartbeat or the
+// finalize writes would make every one of them non-HOT.
 func TestProgressWritesKeepTheRunUpdateHOTPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	writes := countProgressWrites(t, db)
@@ -45,10 +58,10 @@ func TestProgressWritesKeepTheRunUpdateHOTPostgres(t *testing.T) {
 	}}
 	_, err := Insert(ctx, NewClient(db), progressArgs{}, InsertOpts{})
 	require.NoError(t, err)
-	wait := drainInBackground(t, ctx, progressRunner(t, db, NewPostgresDriver(db), w))
+	wait := drainInBackground(t, ctx, progressRunnerEvery(t, db, NewPostgresDriver(db), w, progressHOTHeartbeat))
 
 	require.Eventually(t, func() bool { return writes.Load() >= progressHOTWrites },
-		30*time.Second, 10*time.Millisecond, "the heartbeat writes the changing progress")
+		60*time.Second, 10*time.Millisecond, "the heartbeat writes the changing progress")
 	close(release)
 	wait()
 
@@ -61,8 +74,24 @@ func TestProgressWritesKeepTheRunUpdateHOTPostgres(t *testing.T) {
 		upd, hot = runUpdateStats(t, db)
 		return upd >= want
 	}, 15*time.Second, 100*time.Millisecond, "the statistics count every update")
-	t.Logf("job_runs: %d updates, %d of them HOT", upd, hot)
-	assert.Equal(t, upd, hot, "every job_runs update is a heap-only update")
+	fills := pageFills(t, db, upd)
+	t.Logf("job_runs: %d updates, %d of them HOT; the versions fill at most %d pages", upd, hot, fills)
+	assert.LessOrEqual(t, upd-hot, fills, "every job_runs update is HOT but those a full page moved")
+}
+
+// pageFills returns how many pages n versions of the test's one job_runs row
+// fill: the row's size on a page, with its line pointer, over a page's room
+// after its header, rounded up. That is the most of n updates that can lose HOT
+// for want of room. The row's latest version stands in for all of them, since
+// the earlier ones carried less.
+func pageFills(t *testing.T, db *gorm.DB, n int64) int64 {
+	t.Helper()
+	const pageHeader, linePointer = 24, 4
+	var row struct{ Block, Tuple int64 }
+	require.NoError(t, db.Raw(`SELECT current_setting('block_size')::bigint AS block, pg_column_size(r.*) AS tuple `+
+		`FROM job_runs r`).Scan(&row).Error)
+	perPage := (row.Block - pageHeader) / (row.Tuple + linePointer)
+	return (n + perPage - 1) / perPage
 }
 
 // runUpdateStats reads the test schema's job_runs update counts.

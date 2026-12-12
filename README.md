@@ -280,9 +280,9 @@ running both means two migration authorities against one database.
 | Who creates the tables? | `Migrate(db)` | your loader, from `Models()` |
 | Who creates the indexes? | `Migrate(db)` | you, from `IndexSet(dialect)` / `InstallIndexes` |
 | Who sets the storage parameters? | `Migrate(db)` | you, from `InstallStorageParameters` |
-| Who owns migration history? | nobody — `AutoMigrate` is declarative | your migration tool |
+| Who owns migration history? | `Migrate`, in `job_schema_migrations` | your migration tool |
 | Does the runtime run DDL at startup? | yes, every start | no |
-| Is a co-located host schema safe? | only if the host's tooling excludes all fifteen tables | yes — the tables are in your loader |
+| Is a co-located host schema safe? | only if the host's tooling excludes all fifteen tables and `job_schema_migrations` | yes — the tables are in your loader |
 | **Pick this when** | the database is the runtime's alone: a dedicated queue database, a CLI, a local SQLite file | the runtime's tables share a database with an application schema |
 
 **The last row is the rule: a shared database means host-owned.** If your app's own tables live in the
@@ -299,9 +299,13 @@ if err := flywheel.Migrate(db); err != nil { // db is a *gorm.DB
 }
 ```
 
-`Migrate` runs `AutoMigrate` over the row structs, sets the `jobs` table's storage parameters, and
-applies the partial/unique indexes GORM cannot express from struct tags. It is idempotent against an
-up-to-date schema — a re-run creates nothing and changes nothing — so it is safe to run on every deploy.
+`Migrate` creates the tables from versioned SQL files embedded in the module, one set for PostgreSQL and
+one for SQLite, and records each file it applies in `job_schema_migrations`; then it sets the `jobs`
+table's storage parameters and applies the partial/unique indexes GORM cannot express from struct tags.
+It is idempotent against an up-to-date schema — a re-run creates nothing and changes nothing — so it is
+safe to run on every deploy, and it refuses to run if a file it already applied has changed. A database
+an earlier release installed is upgraded as before, adding the columns and tables it lacks. See
+[The schema in SQL files](docs/DATABASE.md#the-schema-in-sql-files).
 
 **Host-owned** — your loader creates the tables, you apply the indexes:
 

@@ -4,6 +4,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -345,16 +346,46 @@ func TestReplayRetriesABatchAConcurrentEnqueueRacesPostgres(t *testing.T) {
 	}
 }
 
+// keyDeadlockAttempts bounds how many times
+// TestReplayRetriesABatchThatLosesAKeyDeadlockPostgres builds its deadlock
+// before PostgreSQL must have failed the replay in one of them.
+const keyDeadlockAttempts = 5
+
 // TestReplayRetriesABatchThatLosesAKeyDeadlockPostgres drives the deadlock form
 // of the key race. The batch covers P-1 (key K1) and P-2 (K2). A host
 // transaction enqueues K2 and leaves it uncommitted, so the replay's UPDATE takes
 // K1's index entry and then waits on K2; the host then enqueues K1 and waits on
-// the replay. PostgreSQL breaks the cycle by failing the replay, which has waited
-// longest, with 40P01. Its batch rolled back whole, so the replay reruns it: the
-// rerun waits on the host's uncommitted keys, the host's commit fails it with
-// 23505, and the next rerun reads both holders and leaves both jobs terminal.
+// the replay. PostgreSQL breaks the cycle by failing the replay with 40P01. Its
+// batch rolled back whole, so the replay reruns it: the rerun waits on the host's
+// uncommitted keys, the host's commit fails it with 23505, and the next rerun
+// reads both holders and leaves both jobs terminal.
+//
+// Which waiter PostgreSQL fails depends on timing. Each waiter looks for a
+// deadlock once, deadlock_timeout (one second by default) after it starts
+// waiting, and the one whose look finds the cycle is failed. The replay starts
+// waiting first, so it is failed whenever the host's enqueue closes the cycle
+// within deadlock_timeout. On a loaded machine the enqueue can arrive later:
+// the replay has already looked and found nothing, and the host's own look
+// fails the host instead. Such an attempt shows nothing about the replay, so the
+// test builds the deadlock again on a fresh schema; any other failure fails it.
+// Widening the window instead would mean changing deadlock_timeout, which takes
+// superuser rights the suite does not require.
 func TestReplayRetriesABatchThatLosesAKeyDeadlockPostgres(t *testing.T) {
 	t.Parallel()
+	for attempt := 1; attempt <= keyDeadlockAttempts; attempt++ {
+		if replayLosesAKeyDeadlock(t) {
+			return
+		}
+		t.Logf("attempt %d: PostgreSQL failed the host's enqueue rather than the replay", attempt)
+	}
+	t.Fatalf("PostgreSQL failed the host's enqueue rather than the replay in all %d attempts", keyDeadlockAttempts)
+}
+
+// replayLosesAKeyDeadlock builds the deadlock on a fresh schema and checks the
+// replay reruns its batch through it. It returns false, having checked nothing
+// about the replay, when PostgreSQL failed the host's enqueue instead.
+func replayLosesAKeyDeadlock(t *testing.T) bool {
+	t.Helper()
 	db := NewPostgresIsolatedDB(t)
 	ctx := context.Background()
 	c := NewClient(db)
@@ -371,8 +402,8 @@ func TestReplayRetriesABatchThatLosesAKeyDeadlockPostgres(t *testing.T) {
 	done := replayInBackground(ctx, db)
 	awaitBlockedBy(t, db, pid, "the replay's UPDATE takes K1, then waits on the host's K2")
 
-	// The host now takes K1 and waits on the replay: a cycle. The replay is the
-	// victim, so the host's insert lands once the replay's batch rolls back.
+	// The host now takes K1 and waits on the replay: a cycle. When the replay is
+	// the victim, the host's insert lands once the replay's batch rolls back.
 	type enqueued struct {
 		id  string
 		err error
@@ -388,7 +419,15 @@ func TestReplayRetriesABatchThatLosesAKeyDeadlockPostgres(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("the host's enqueue did not finish")
 	}
-	require.NoError(t, k1.err, "PostgreSQL fails the replay, which waited first, not the host")
+	var coded interface{ SQLState() string }
+	if errors.As(k1.err, &coded) && coded.SQLState() == "40P01" {
+		// The host was the victim. Rolling its transaction back frees K2, so the
+		// replay finishes before the next attempt starts.
+		require.NoError(t, host.Rollback().Error)
+		awaitReplay(t, done)
+		return false
+	}
+	require.NoError(t, k1.err, "the host's enqueue fails only as the deadlock's victim")
 	// The rerun reads both keys as free, since the host has not committed, and its
 	// UPDATE waits on the host again; the commit then fails it with 23505, and the
 	// rerun after that reads both holders.
@@ -403,6 +442,7 @@ func TestReplayRetriesABatchThatLosesAKeyDeadlockPostgres(t *testing.T) {
 	assert.Equal(t, string(StateDiscarded), jobState(t, db, "P-2"))
 	assert.Equal(t, string(StateAvailable), jobState(t, db, k1.id), "the host keeps K1")
 	assert.Equal(t, string(StateAvailable), jobState(t, db, k2), "the host keeps K2")
+	return true
 }
 
 // TestReplayHolderLookupReachesTheActiveKeyIndexPostgres proves the holder lookup

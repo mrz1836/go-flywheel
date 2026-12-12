@@ -87,8 +87,10 @@ const utcText = `^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,9})?\+00:00$`
 // come from gorm.Config.NowFunc, the wall clock in the process's zone in
 // production; this database fixes it to another instant, at another offset, so
 // a column GORM stamps implicitly is told apart from one the runtime stamps.
-// Run-log lines keep the time slog gave their record, the wall clock, so that
-// one column is pinned by format and zone, not value.
+// Two columns hold the wall clock: run-log lines keep the time slog gave their
+// record, and Migrate, which takes no context, stamps each schema file it
+// applies with the time it ran. Those two are pinned by format and zone, not
+// value.
 //
 // Each column is checked right after its writer runs, so a later writer can't
 // hide a regression. The run rows are checked again after the stats rollup,
@@ -146,6 +148,13 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 			covered[g.table][g.column] = true
 		}
 	}
+
+	pin("after Migrate", goldenRow{
+		"job_schema_migrations", "applied_at", "version = ?",
+		[]any{1},
+		"", utcText,
+		"Migrate: the time it applied the schema file (the wall clock), in UTC",
+	})
 
 	// A Runner's attempts, at +2s, on two jobs inserted at +0s. The Runner runs
 	// until no job in the database is pending, whatever its queue, so these go
@@ -545,7 +554,7 @@ func assertEveryTimeColumnCovered(t *testing.T, db *gorm.DB, covered map[string]
 	tables := []string{
 		"jobs", "job_runs", "job_periodics", "job_run_finishes", "job_stats_hourly", "job_stats_progress",
 		"job_audit", "job_kinds", "job_error_groups_hourly", "job_queue_samples", "job_nodes", "job_queues",
-		"job_run_logs", "limiter_buckets", "limiter_holds",
+		"job_run_logs", "limiter_buckets", "limiter_holds", "job_schema_migrations",
 	}
 	total := 0
 	for _, table := range tables {
@@ -563,5 +572,5 @@ func assertEveryTimeColumnCovered(t *testing.T, db *gorm.DB, covered map[string]
 		require.NoError(t, rows.Err())
 		require.NoError(t, rows.Close())
 	}
-	assert.Equal(t, 33, total, "the runtime's tables carry 33 time columns")
+	assert.Equal(t, 34, total, "the runtime's tables carry 34 time columns")
 }

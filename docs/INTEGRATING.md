@@ -131,6 +131,13 @@ commits on its own, so a lock timeout fails only the statement that could not ge
 before it is applied, and a re-run completes the rest. Two migrations of one schema run one after the
 other.
 
+`Migrate` builds a new database from versioned SQL files embedded in the module, and records each file it
+applies in `job_schema_migrations`
+([The schema in SQL files](DATABASE.md#the-schema-in-sql-files)). Upgrading such a database applies the
+files it hasn't recorded, each in its own transaction. A database an earlier release installed has no
+`job_schema_migrations`, and is upgraded column by column, as before. The command is the same either way,
+and it stops before touching the schema if a file it already applied has changed.
+
 `flywheel serve` and `flywheel doctor` migrate too, with concurrent index builds, so either can be the
 first thing to touch a live database without blocking the queue's writers; both also repair an index an
 interrupted `migrate --concurrently` left invalid. Running `flywheel migrate --concurrently --lock-timeout

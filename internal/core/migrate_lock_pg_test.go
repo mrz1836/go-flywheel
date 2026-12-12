@@ -117,11 +117,17 @@ func TestMigrateLockTimeoutHoldsNoLockPastItsOwnStepPostgres(t *testing.T) {
 // of one fresh schema at the same instant from two pools — two `flywheel serve`
 // processes starting together. Unserialized, both race the same CREATE TABLE
 // and one fails on a duplicate object; under the migration lock the second runs
-// after the first and finds nothing to do. One pool is capped at a single
-// connection, so the migration provably runs entirely on the connection that
-// holds the lock.
+// after the first and finds nothing to do, so each schema file is applied and
+// recorded once. One pool is capped at a single connection, so the migration
+// provably runs entirely on the connection that holds the lock.
 func TestConcurrentMigrationsOfOneSchemaBothSucceedPostgres(t *testing.T) {
 	t.Parallel()
+	files, err := schemaFiles(DialectPostgres)
+	require.NoError(t, err)
+	var versions []int
+	for _, f := range files {
+		versions = append(versions, f.version)
+	}
 	for round := range 3 {
 		first := newBarePostgres(t)
 		second := reopenSchema(t, first)
@@ -153,6 +159,10 @@ func TestConcurrentMigrationsOfOneSchemaBothSucceedPostgres(t *testing.T) {
 		drift, err := InspectIndexes(context.Background(), first)
 		require.NoError(t, err)
 		assert.Empty(t, drift, "round %d", round)
+		var recorded []int
+		require.NoError(t, first.Raw(`SELECT version FROM job_schema_migrations ORDER BY version`).
+			Scan(&recorded).Error, "round %d", round)
+		assert.Equal(t, versions, recorded, "round %d: each schema file recorded once", round)
 		assert.True(t, migrationLockFree(t, first), "round %d: the lock was released", round)
 	}
 }
