@@ -138,7 +138,7 @@ func (c *Client) executor(opts InsertOpts) (Executor, error) {
 		return nil, newValidationError("Exec", "InsertOpts.Exec and InsertOpts.Tx are both set; set only one")
 	}
 	if opts.Exec != nil {
-		return opts.Exec, nil
+		return withSQLiteTimes(opts.Exec), nil
 	}
 	return bridgeGORM(c.handle(opts))
 }

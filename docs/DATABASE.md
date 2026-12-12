@@ -212,7 +212,8 @@ The rules every statement follows:
 - **JSON.** `args`, `metadata` and `tags` are bound as text: PostgreSQL parses them as `jsonb`, SQLite
   stores them as written.
 - **Timestamps on SQLite are text,** compared as text, so their exact bytes decide sort order and range
-  reads ([Time](#time)).
+  reads. The core formats every time it binds on SQLite itself, rather than leaving the text to the
+  driver ([Time](#time)).
 - **`RETURNING`.** SQLite needs 3.35 or later. The adapter checks `sqlite_version()` once per process and
   returns `ErrSQLiteTooOld` below it. The SQLite drivers this module uses bundle a newer version.
 
@@ -240,14 +241,18 @@ until it is listed.
   order, and every stats window reads `job_runs` by range (`NormalizeRunTimestamps`, which the stats rollup
   runs once per scheduler, rewrites `job_runs` times an older release wrote in another zone). `jobs`,
   `job_periodics` and the limiter tables carry the clock's zone.
-- **The stored text on SQLite** is `2006-01-02 15:04:05.999999999-07:00`, the format GORM's SQLite driver
-  (`github.com/glebarez/go-sqlite`) writes. `TestSQLiteTimestampsGolden`
-  (`internal/core/sqlite_timestamps_golden_test.go`) pins the exact text of every time column of every table,
-  so a change that writes a different byte fails it.
-- **modernc.org/sqlite** formats a bound time differently by default (Go's `Time.String()`), and cannot read
-  that text back. Through `WrapSQL` on that driver, set `_time_format=sqlite` in the DSN, which makes it write
-  the same text as above. A coming release formats SQLite times in the core itself, so the driver's choice
-  stops mattering.
+- **The stored text on SQLite** is `2006-01-02 15:04:05.999999999-07:00`, in the column's zone: the
+  format GORM's SQLite driver (`github.com/glebarez/go-sqlite`) has always written. Trailing zeros of the
+  fraction are dropped, a whole second has none, and UTC is `+00:00`. The core formats each time it binds
+  before the statement reaches the executor, so `WrapSQL` on any driver and DSN, a GORM handle and an
+  adapter of your own all receive the same text, and the database holds the same bytes.
+  `TestSQLiteTimestampsGolden` (`internal/core/sqlite_timestamps_golden_test.go`) pins the exact text of
+  every time column of every table, so a change that writes a different byte fails it.
+- **Rows an earlier release wrote through `WrapSQL` over modernc.org/sqlite,** at that driver's default
+  settings, hold Go's `Time.String()` text instead (`2006-01-02 15:04:05.999999999 -0700 MST`, sometimes
+  followed by ` m=±…`). That text sorts apart from every other row, and in some zones the driver can't read
+  it back. Re-insert those rows, or rewrite each value from its date, time and numeric offset into the format
+  above.
 
 ## Errors and supported drivers
 
@@ -313,6 +318,10 @@ The suite package imports only the standard library, `flywheel` and testify. You
 database with `flywheeltest`, which uses GORM, because a `Client` is built on a GORM handle today; the suite
 writes through your adapter and reads back through it.
 
+On SQLite, each time a statement binds reaches your adapter as text the runtime already formatted
+([Time](#time)), and an unset one as `nil`. Pass the values to your driver as they are: the stored text is
+then the same as every other adapter's, whatever the driver's own time format.
+
 ## Changing the core's SQL
 
 Moving a path from GORM to the executor follows these rules, so each change is a refactor a reviewer can
@@ -340,6 +349,10 @@ verify, not a behavior change hidden in a rewrite:
   - **transactions:** `Transaction` inside a caller's transaction opened a savepoint, so a failed inner block
     rolled back only itself. Keep that;
   - **SQLite:** keep every statement's SQLite form, and its timestamp text (`TestSQLiteTimestampsGolden`).
+    Bind a time as `time.Time` or `*time.Time`, and run the statement on an executor the core received:
+    every one passes through a wrapper that formats those two types on SQLite, and only those (a
+    `sql.NullTime` would reach the driver unformatted), while PostgreSQL gets the time value its
+    `timestamptz` needs.
 - **Count and explain.** Compare the statements each call sends before and after (pgx's `QueryTracer` counts
   both), and `EXPLAIN` any statement on the claim, lease or finalize path.
 

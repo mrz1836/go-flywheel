@@ -256,6 +256,7 @@ func (w writeTarget) run(ctx context.Context, fn func(Executor) error) error {
 // a GORM transaction per call. Refusing both exec and tx is the caller's job.
 func writeTargetFor(exec Executor, tx, db *gorm.DB) (writeTarget, error) {
 	if exec != nil {
+		exec = withSQLiteTimes(exec)
 		if b, ok := exec.(Beginner); ok {
 			return writeTarget{ex: exec, inTx: beginEach(b)}, nil
 		}
