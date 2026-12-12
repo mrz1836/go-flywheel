@@ -204,6 +204,19 @@ that brings it in. Code that needs something from a SQLite connection asks the c
 
 <br>
 
+## Changing the schema
+
+A schema change is a new numbered file in both `internal/core/migrations/postgres` and
+`internal/core/migrations/sqlite`, under the same name, together with the field on the row struct. It is
+never an edit to a released file: every database that applied the file would refuse the next `Migrate`
+([`DATABASE.md`](DATABASE.md#the-schema-in-sql-files)). Keep it additive, a new table or a column that is
+nullable or has a default, so the previous release's binaries keep working on the migrated database.
+`TestBaselineMatchesAutoMigrate` holds the files to the row structs on both dialects, and
+`TestMigrationTreesMatchAcrossDialects` holds the two directories to one list of names. Indexes still go in
+`IndexSet`.
+
+<br>
+
 ## Changing the core's SQL
 
 The runtime is moving from GORM onto the executor one area at a time, with its SQL written out by hand.

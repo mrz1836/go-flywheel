@@ -1,0 +1,388 @@
+package core
+
+import (
+	"context"
+	"crypto/sha256"
+	"embed"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mrz1836/go-foundation/models"
+)
+
+// migrationFS holds the schema files: migrations/postgres and migrations/sqlite,
+// one numbered file per schema change.
+//
+// The files define the runtime's tables and columns. Indexes and storage
+// parameters are not in them: IndexSet and StorageParameterSet declare those,
+// and Migrate applies them after the files, comparing each with the catalog, as
+// it always has.
+//
+//go:embed migrations
+var migrationFS embed.FS //nolint:gochecknoglobals // go:embed requires a package-level variable
+
+// schemaVersionTable records the schema files applied to a database: one row per
+// file, by version, with its name, checksum and the time it was applied.
+const schemaVersionTable = "job_schema_migrations"
+
+// errSchemaFileChanged reports a schema file whose text differs from the copy
+// that was applied to the database. The message is for the operator; no caller
+// recovers from it in code, so it is not exported.
+var errSchemaFileChanged = errors.New("an applied schema file must never change; add a new file instead")
+
+// schemaFileNameRe is the form of a schema file's name: a four-digit version and
+// a lower-case slug.
+var schemaFileNameRe = regexp.MustCompile(`^(\d{4})_[a-z0-9_]+\.sql$`)
+
+// schemaFile is one numbered schema file of one dialect: its version, its base
+// name, its text, and the SHA-256 of its bytes.
+type schemaFile struct {
+	version  int
+	name     string
+	sql      string
+	checksum string
+}
+
+// schemaFiles returns d's schema files in version order, refusing a misnamed or
+// missing version.
+func schemaFiles(d Dialect) ([]schemaFile, error) {
+	return readSchemaFiles(migrationFS, path.Join("migrations", string(d)))
+}
+
+// readSchemaFiles reads the schema files in dir of fsys, in version order. Every
+// entry must be a file named NNNN_slug.sql, and the versions must run from 1
+// with no gap, so a file that is misnamed or out of sequence fails every
+// Migrate (and the tests) rather than being skipped.
+func readSchemaFiles(fsys fs.FS, dir string) ([]schemaFile, error) {
+	entries, err := fs.ReadDir(fsys, dir)
+	if err != nil {
+		return nil, fmt.Errorf("read schema files: %w", err)
+	}
+	files := make([]schemaFile, 0, len(entries))
+	for _, entry := range entries {
+		m := schemaFileNameRe.FindStringSubmatch(entry.Name())
+		if m == nil || entry.IsDir() {
+			return nil, fmt.Errorf("schema file %q in %s: want NNNN_name.sql", entry.Name(), dir)
+		}
+		version, _ := strconv.Atoi(m[1]) // four digits, by the pattern
+		if want := len(files) + 1; version != want {
+			return nil, fmt.Errorf("schema file %s in %s: version %d, want %d: versions start at 1 and leave no gaps",
+				entry.Name(), dir, version, want)
+		}
+		raw, err := fs.ReadFile(fsys, path.Join(dir, entry.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("read schema file %s: %w", entry.Name(), err)
+		}
+		sum := sha256.Sum256(raw)
+		files = append(files, schemaFile{
+			version: version, name: entry.Name(), sql: string(raw), checksum: hex.EncodeToString(sum[:]),
+		})
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("no schema files in %s", dir)
+	}
+	return files, nil
+}
+
+// splitStatements splits SQL text into its statements at each semicolon outside
+// a string, a quoted identifier, a comment or a dollar-quoted body. Comments and
+// space before a statement are dropped, and so is a piece with no statement in
+// it; a comment inside a statement is kept.
+//
+// The rules are the lexical ones both dialects share: '…' strings (” inside
+// one, and \' inside a PostgreSQL E'…' string), "…" and `…` identifiers, -- and
+// /* */ comments (not nested), and PostgreSQL's $tag$…$tag$ bodies. A file
+// that broke them would fail the tests that apply every file to both databases.
+func splitStatements(sql string) []string {
+	var out []string
+	start := -1 // where the current statement's text begins, once it has any
+	for i := 0; i < len(sql); {
+		switch c := sql[i]; {
+		case c == ';':
+			if start >= 0 {
+				out = append(out, strings.TrimSpace(sql[start:i]))
+				start = -1
+			}
+			i++
+		case strings.HasPrefix(sql[i:], "--"):
+			i = skipPast(sql, i+2, "\n")
+		case strings.HasPrefix(sql[i:], "/*"):
+			i = skipPast(sql, i+2, "*/")
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			i++
+		default:
+			if start < 0 {
+				start = i
+			}
+			i = skipToken(sql, i)
+		}
+	}
+	if start >= 0 {
+		out = append(out, strings.TrimSpace(sql[start:]))
+	}
+	return out
+}
+
+// skipToken returns the index just past the token that starts at sql[i]: a
+// quoted string, identifier or dollar-quoted body as a whole, otherwise one
+// byte. An unterminated one runs to the end of the text.
+func skipToken(sql string, i int) int {
+	switch c := sql[i]; {
+	case c == '\'':
+		escapes := i > 0 && (sql[i-1] == 'E' || sql[i-1] == 'e') && (i < 2 || !isIdentByte(sql[i-2]))
+		return skipQuoted(sql, i+1, '\'', escapes)
+	case c == '"' || c == '`':
+		return skipQuoted(sql, i+1, c, false)
+	case c == '$' && (i == 0 || !isIdentByte(sql[i-1])):
+		if tag, ok := dollarTag(sql[i:]); ok {
+			return skipPast(sql, i+len(tag), tag)
+		}
+	}
+	return i + 1
+}
+
+// skipQuoted returns the index just past the quote that closes a run opened
+// before sql[i]. A doubled quote is part of the text, and so, with escapes, is
+// a backslash and the byte after it.
+func skipQuoted(sql string, i int, quote byte, escapes bool) int {
+	for i < len(sql) {
+		switch sql[i] {
+		case '\\':
+			if escapes {
+				i += 2
+				continue
+			}
+		case quote:
+			if i+1 < len(sql) && sql[i+1] == quote {
+				i += 2
+				continue
+			}
+			return i + 1
+		}
+		i++
+	}
+	return len(sql)
+}
+
+// skipPast returns the index just past the first end at or after sql[i], or the
+// end of the text when there is none.
+func skipPast(sql string, i int, end string) int {
+	if j := strings.Index(sql[i:], end); j >= 0 {
+		return i + j + len(end)
+	}
+	return len(sql)
+}
+
+// dollarTag returns the $tag$ that opens a dollar-quoted body at the start of s:
+// $$, or a tag that starts with a letter or underscore. $1 is a placeholder,
+// not a tag.
+func dollarTag(s string) (string, bool) {
+	for j := 1; j < len(s); j++ {
+		c := s[j]
+		if c == '$' {
+			return s[:j+1], true
+		}
+		if !isIdentByte(c) || (j == 1 && c >= '0' && c <= '9') {
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// isIdentByte reports whether c can continue an unquoted identifier.
+func isIdentByte(c byte) bool {
+	return c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80
+}
+
+// schemaVersionTableDDL is the CREATE TABLE statement for job_schema_migrations on d.
+//
+// It is the runner's bookkeeping rather than a schema file: it is created in the
+// transaction of the first file applied to a fresh database, so a database
+// either has the files' tables and the record of them, or neither.
+func schemaVersionTableDDL(d Dialect) string {
+	timestamp := "timestamptz"
+	if d == DialectSQLite {
+		timestamp = "datetime"
+	}
+	return "CREATE TABLE " + schemaVersionTable + " (\n" +
+		"    version integer PRIMARY KEY,\n" +
+		"    name text NOT NULL,\n" +
+		"    checksum text NOT NULL,\n" +
+		"    applied_at " + timestamp + " NOT NULL\n" +
+		")"
+}
+
+// applySchemaFiles brings ex's tables up to the schema files: on a fresh database it
+// applies them all and creates job_schema_migrations; on a versioned one it checks
+// every recorded file it embeds is unchanged, then applies those not recorded; on a
+// database with the runtime's tables but no version table it does nothing. Each file
+// runs in its own transaction, opened by inTx, with its version row.
+//
+// A recorded version this release does not embed is accepted: a later release
+// migrated the database, and since every schema change is additive, the tables
+// carry everything this release reads and writes.
+func applySchemaFiles(ctx context.Context, ex Executor,
+	inTx func(context.Context, func(Executor) error) error, lockTimeout time.Duration,
+) error {
+	d := dialectOf(ex)
+	files, err := schemaFiles(d)
+	if err != nil {
+		return err
+	}
+	present, err := presentTables(ctx, ex, append(runtimeTables(), schemaVersionTable))
+	if err != nil {
+		return err
+	}
+	pending := files
+	switch {
+	case present[schemaVersionTable]:
+		applied, err := appliedSchemaFiles(ctx, ex)
+		if err != nil {
+			return err
+		}
+		pending = nil
+		for _, f := range files {
+			recorded, ok := applied[f.version]
+			switch {
+			case !ok:
+				pending = append(pending, f)
+			case recorded != f.checksum:
+				return fmt.Errorf("schema file %s was applied with checksum %s, but this release's copy has %s: %w",
+					f.name, recorded, f.checksum, errSchemaFileChanged)
+			}
+		}
+	case len(present) > 0:
+		// An earlier release installed it, without a version table; the gap step
+		// that follows upgrades it, as it always has.
+		return nil
+	}
+	createVersionTable := !present[schemaVersionTable]
+	for _, f := range pending {
+		if err := inTx(ctx, func(tx Executor) error {
+			return applySchemaFile(ctx, tx, f, createVersionTable, lockTimeout)
+		}); err != nil {
+			return fmt.Errorf("apply %s: %w", f.name, err)
+		}
+		createVersionTable = false
+	}
+	return nil
+}
+
+// applySchemaFile runs one schema file's statements on tx, one per call, and
+// records it. createVersionTable creates job_schema_migrations first, in the
+// same transaction. On PostgreSQL a positive lockTimeout bounds each
+// statement's wait for its table lock.
+func applySchemaFile(ctx context.Context, tx Executor, f schemaFile, createVersionTable bool, lockTimeout time.Duration) error {
+	d := dialectOf(tx)
+	if d == DialectPostgres && lockTimeout > 0 {
+		if _, err := tx.Exec(ctx, lockTimeoutStatement(lockTimeout)); err != nil {
+			return fmt.Errorf("set lock_timeout: %w", err)
+		}
+	}
+	if createVersionTable {
+		if _, err := tx.Exec(ctx, schemaVersionTableDDL(d)); err != nil {
+			return fmt.Errorf("create %s: %w", schemaVersionTable, err)
+		}
+	}
+	for i, stmt := range splitStatements(f.sql) {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("statement %d (%s): %w", i+1, statementLabel(stmt), err)
+		}
+	}
+	appliedAt := models.ClockFrom(ctx).Now(ctx).UTC()
+	if _, err := tx.Exec(ctx, `INSERT INTO `+schemaVersionTable+` (version, name, checksum, applied_at)
+		VALUES ($1, $2, $3, $4)`, f.version, f.name, f.checksum, appliedAt); err != nil {
+		return fmt.Errorf("record version %d: %w", f.version, err)
+	}
+	return nil
+}
+
+// statementLabel is the start of a statement, up to its first parenthesis or
+// line break, to name it in an error.
+func statementLabel(stmt string) string {
+	if i := strings.IndexAny(stmt, "(\n"); i >= 0 {
+		stmt = stmt[:i]
+	}
+	const maxLabel = 60
+	if r := []rune(stmt); len(r) > maxLabel {
+		stmt = string(r[:maxLabel]) + "…"
+	}
+	return strings.TrimSpace(stmt)
+}
+
+// presentTables reports which of names exist as tables in ex's database: in the
+// current schema on PostgreSQL. It is one catalog read.
+func presentTables(ctx context.Context, ex Executor, names []string) (map[string]bool, error) {
+	holders := make([]string, len(names))
+	args := make([]any, len(names))
+	for i, name := range names {
+		holders[i] = "$" + strconv.Itoa(i+1)
+		args[i] = name
+	}
+	query := `SELECT table_name FROM information_schema.tables
+		WHERE table_schema = current_schema() AND table_name IN (` + strings.Join(holders, ", ") + `)`
+	if dialectOf(ex) == DialectSQLite {
+		query = `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (` + strings.Join(holders, ", ") + `)`
+	}
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list the runtime's tables: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	present := make(map[string]bool, len(names))
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("list the runtime's tables: %w", err)
+		}
+		present[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list the runtime's tables: %w", err)
+	}
+	return present, nil
+}
+
+// appliedSchemaFiles reads job_schema_migrations: each recorded version's checksum.
+func appliedSchemaFiles(ctx context.Context, ex Executor) (map[int]string, error) {
+	rows, err := ex.Query(ctx, `SELECT version, checksum FROM `+schemaVersionTable)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", schemaVersionTable, err)
+	}
+	defer func() { _ = rows.Close() }()
+	applied := map[int]string{}
+	for rows.Next() {
+		var (
+			version  int
+			checksum string
+		)
+		if err := rows.Scan(&version, &checksum); err != nil {
+			return nil, fmt.Errorf("read %s: %w", schemaVersionTable, err)
+		}
+		applied[version] = checksum
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read %s: %w", schemaVersionTable, err)
+	}
+	return applied, nil
+}
+
+// runtimeTables returns the fifteen tables the runtime owns, in Models order.
+func runtimeTables() []string {
+	return []string{
+		"jobs", "job_runs", "job_periodics",
+		"limiter_buckets", "limiter_holds",
+		"job_run_finishes", "job_stats_hourly", "job_stats_progress",
+		"job_audit", "job_kinds",
+		"job_error_groups_hourly", "job_queue_samples",
+		"job_nodes", "job_queues",
+		"job_run_logs",
+	}
+}

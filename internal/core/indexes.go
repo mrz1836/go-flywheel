@@ -436,11 +436,16 @@ func setLocalLockTimeout(tx *gorm.DB, timeout time.Duration) error {
 	if timeout <= 0 || tx.Name() != "postgres" {
 		return nil
 	}
-	ms := max(timeout.Milliseconds(), 1)
-	if err := tx.Exec(fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'`, ms)).Error; err != nil {
+	if err := tx.Exec(lockTimeoutStatement(timeout)).Error; err != nil {
 		return fmt.Errorf("set lock_timeout: %w", err)
 	}
 	return nil
+}
+
+// lockTimeoutStatement is the PostgreSQL statement that scopes a positive
+// timeout to the current transaction, rounded up to a whole millisecond.
+func lockTimeoutStatement(timeout time.Duration) string {
+	return fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'`, max(timeout.Milliseconds(), 1))
 }
 
 // quoteIndexIdent double-quotes an index name for a DROP INDEX statement. The

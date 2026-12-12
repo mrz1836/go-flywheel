@@ -24,6 +24,7 @@ stays a first-class dialect throughout.
 - [Using a GORM handle](#using-a-gorm-handle)
 - [Writing an adapter](#writing-an-adapter)
 - [Changing the core's SQL](#changing-the-cores-sql)
+- [The schema in SQL files](#the-schema-in-sql-files)
 - [Where this is going](#where-this-is-going)
 
 ## Enqueueing in your transaction
@@ -240,7 +241,8 @@ until it is listed.
   queue samples, nodes, kinds and queue pauses. On SQLite only a single zone makes text order agree with time
   order, and every stats window reads `job_runs` by range (`NormalizeRunTimestamps`, which the stats rollup
   runs once per scheduler, rewrites `job_runs` times an older release wrote in another zone). `jobs`,
-  `job_periodics` and the limiter tables carry the clock's zone.
+  `job_periodics` and the limiter tables carry the clock's zone. `job_schema_migrations` records when each
+  schema file was applied in UTC too, from the wall clock, since `Migrate` takes no context.
 - **The stored text on SQLite** is `2006-01-02 15:04:05.999999999-07:00`, in the column's zone: the
   format GORM's SQLite driver (`github.com/glebarez/go-sqlite`) has always written. Trailing zeros of the
   fraction are dropped, a whole second has none, and UTC is `+00:00`. The core formats each time it binds
@@ -355,6 +357,74 @@ verify, not a behavior change hidden in a rewrite:
     `timestamptz` needs.
 - **Count and explain.** Compare the statements each call sends before and after (pgx's `QueryTracer` counts
   both), and `EXPLAIN` any statement on the claim, lease or finalize path.
+
+## The schema in SQL files
+
+The runtime's tables are defined by numbered SQL files embedded in the module, one directory per dialect:
+
+```text
+internal/core/migrations/
+├── postgres/0001_baseline.sql
+└── sqlite/0001_baseline.sql
+```
+
+`0001_baseline.sql` creates the fifteen tables exactly as `AutoMigrate` did in every earlier release: the
+same columns in the same order, with the same types, defaults, nullability and primary keys.
+`TestBaselineMatchesAutoMigrate` and its PostgreSQL mirror build one database each way and require their
+catalogs to be equal, down to the table text SQLite stores.
+
+**The rules for a schema file:**
+
+- **Numbered, with no gaps.** `NNNN_slug.sql`: four digits counting up from `0001`, and a lower-case slug.
+  A misnamed or out-of-sequence file fails every `Migrate`.
+- **One change on both dialects.** Both directories hold the same file names, so a version means the same
+  change on PostgreSQL and on SQLite (`TestMigrationTreesMatchAcrossDialects`).
+- **Forward-only, and never edited once released.** There are no down files. A correction is a new file.
+  Every change stays additive ([Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database)),
+  so a database migrated for a release keeps working with the previous release's binaries.
+- **Plain statements.** The core splits a file at each semicolon outside a string, a quoted identifier, a
+  comment or a dollar-quoted body, and runs one statement per call, so any executor can apply it. Comments go
+  between statements: SQLite stores a table's `CREATE TABLE` text as written, comments included.
+- **No indexes and no storage parameters** (below).
+
+**The version table.** `Migrate` records each file it applies in `job_schema_migrations`:
+
+| Column | Holds |
+|---|---|
+| `version` | the file's number; the primary key |
+| `name` | the file's name, such as `0001_baseline.sql` |
+| `checksum` | the SHA-256 of the file's bytes in lowercase hex, which is what `sha256sum` prints for the file |
+| `applied_at` | when it was applied, in UTC |
+
+Each file runs in its own transaction, together with its row, so a failure leaves nothing behind and a
+retry starts that file over. On a fresh database the first file's transaction also creates the table, so a
+database has either the files' tables and the record of them, or neither. Before it applies anything,
+`Migrate` compares the checksum of each recorded file it carries with its own copy. If one differs, the
+file was edited after it was applied, and `Migrate` fails without changing the database, naming the file
+and both checksums. A recorded version it doesn't carry is accepted: a later release migrated the
+database, its schema only adds to this release's, and an older binary that runs `Migrate` at start during
+a rolling deploy must keep starting.
+
+**What stays declarative.** Indexes stay in `IndexSet` and storage parameters in `StorageParameterSet`,
+applied after the files as before. The index step compares each definition with the catalog, reports or
+repairs drift, and can build with `CREATE INDEX CONCURRENTLY`, which can't run inside a transaction; a copy
+of an index in a schema file would be a second definition to drift from the first. Storage parameters are
+set only when they differ, so a `Migrate` doesn't queue behind autovacuum, and they land after the tables
+exist and before they hold rows.
+
+**What `Migrate` runs, in order,** on one connection, which holds the migration lock on PostgreSQL:
+
+1. **The schema files.** A fresh database, one with neither `job_schema_migrations` nor any of the fifteen
+   tables (tables of your own don't count), gets every file. A versioned one gets the checksum check, then
+   the files it hasn't recorded.
+2. **The column check.** A table that lacks a column its row struct declares goes through `AutoMigrate`, as
+   before. On a database the files built, it finds nothing and sends no DDL.
+3. **The storage parameters.**
+4. **The indexes.**
+
+**A database an earlier release installed** has the tables but no `job_schema_migrations`. `Migrate`
+applies no file to it, and upgrades it in step 2, exactly as earlier releases did. It stays without a
+version table.
 
 ## Where this is going
 

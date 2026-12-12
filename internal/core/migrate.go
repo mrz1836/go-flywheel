@@ -59,12 +59,13 @@ func Models() []any {
 //	----------------------------  -----------------------  -------------------------------
 //	Who creates the tables?       Migrate(db)              your loader, from Models
 //	Who creates the indexes?      Migrate(db)              you, from IndexSet/InstallIndexes
-//	Who owns migration history?   nobody (AutoMigrate      your migration tool
-//	                              is declarative)
+//	Who owns migration history?   Migrate, in              your migration tool
+//	                              job_schema_migrations
 //	Runtime runs DDL at startup?  yes, every start         no
 //	Co-located host schema safe?  only if the host's       yes — the tables are in
 //	                              tooling excludes the     your loader
-//	                              runtime tables
+//	                              runtime tables and
+//	                              job_schema_migrations
 //	Pick this when                the database is the      the runtime's tables share a
 //	                              runtime's alone          database with an app schema
 //
@@ -84,17 +85,28 @@ func Models() []any {
 // Call it against a bare SQLite or PostgreSQL database the runtime is the only
 // writer of.
 //
+// It creates the tables from versioned SQL files embedded in the module, one set
+// per dialect, and records each file it applies in job_schema_migrations: its
+// version, its name, the SHA-256 of its bytes, and when it was applied, in UTC.
+// Each file runs in its own transaction with its record. On a database that
+// already has job_schema_migrations, Migrate first checks each recorded file this
+// release carries against its own copy: if one was edited, it fails naming the
+// file and changes nothing. Then it applies the files not yet recorded. A
+// database an earlier release installed, which has the tables but no
+// job_schema_migrations, is upgraded as before: see MigrateWithOptions.
+//
 // The indexes it applies are IndexSet(db.Name()), in that order, through the
 // same apply path [InstallIndexes] uses, and the storage parameters are
 // StorageParameterSet(db.Name()) through the path [InstallStorageParameters]
 // uses. On PostgreSQL those tune the jobs table for its update rate; on SQLite
 // there are none to apply.
 //
-// Migrate is idempotent against an up-to-date schema: AutoMigrate is a no-op and
-// every index already matches, so repeated calls do nothing. Against a database
-// whose index definition has drifted from the runtime's it fails loudly by
-// default — with an IndexDriftError naming the drift — rather than leaving the
-// stale index in place; set MigrateOpts.Reconcile to rebuild it instead. See
+// Migrate is idempotent against an up-to-date schema: every schema file is
+// recorded, no table lacks a column, and every index already matches, so
+// repeated calls change nothing. Against a database whose index definition has
+// drifted from the runtime's it fails loudly by default — with an
+// IndexDriftError naming the drift — rather than leaving the stale index in
+// place; set MigrateOpts.Reconcile to rebuild it instead. See
 // MigrateOpts.Reconcile for the lock that takes.
 //
 // Migrate is MigrateWithOptions(db, MigrateOpts{}).
@@ -132,15 +144,15 @@ type MigrateOpts struct {
 	// Migrate instead of queueing every later query on the table behind it; retry
 	// it. Zero waits indefinitely. See IndexOpts.LockTimeout.
 	//
-	// Each step commits on its own: every table's AutoMigrate, every storage
-	// parameter statement, and every plain index build runs in its own short
-	// transaction under SET LOCAL lock_timeout. That is what keeps the timeout from
-	// lengthening the very stall it guards against — a lock is held only for the
-	// statement that needed it, so the ACCESS EXCLUSIVE lock an ADD COLUMN takes on
-	// job_runs is released the moment job_runs is done, not held while the rest of
-	// the schema is migrated. A Migrate that fails part-way therefore leaves the
-	// steps before the failure applied; every step is additive and idempotent, so
-	// the retry completes it.
+	// Each step commits on its own: every schema file, every table's AutoMigrate,
+	// every storage parameter statement, and every plain index build runs in its
+	// own short transaction under SET LOCAL lock_timeout. That is what keeps the
+	// timeout from lengthening the very stall it guards against — a lock is held
+	// only for the statement that needed it, so the ACCESS EXCLUSIVE lock an ADD
+	// COLUMN takes on job_runs is released the moment job_runs is done, not held
+	// while the rest of the schema is migrated. A Migrate that fails part-way
+	// therefore leaves the steps before the failure applied; every step is
+	// additive and idempotent, so the retry completes it.
 	LockTimeout time.Duration
 
 	// ExtraIndexes are indexes the host chooses to install beside IndexSet's,
@@ -151,7 +163,8 @@ type MigrateOpts struct {
 	ExtraIndexes []Index
 }
 
-// MigrateWithOptions installs the schema per opts: AutoMigrate over Models,
+// MigrateWithOptions installs the schema per opts: the schema files (see
+// Migrate), AutoMigrate for any table that lacks a column Models declares,
 // StorageParameterSet's statements, then IndexSet's statements in order, then
 // opts.ExtraIndexes.
 //
@@ -166,11 +179,14 @@ type MigrateOpts struct {
 //
 // # Upgrading
 //
-// Against a database an older release installed, Migrate is the upgrade: the
-// columns and tables a release adds are all additive — defaulted or nullable — so
-// AutoMigrate adds them without rewriting a row (on PostgreSQL 11+ a constant
-// default is a catalog change only), and binaries still running the older
-// release keep working against the result. Migrate, then deploy.
+// Against a database an older release installed, Migrate is the upgrade. One
+// with job_schema_migrations gets the schema files it has not recorded; one an
+// earlier release installed without it gets the columns and tables it lacks
+// through AutoMigrate, as before. Either way the columns and tables a release
+// adds are additive — defaulted or nullable — so they land without rewriting a
+// row (on PostgreSQL 11+ a constant default is a catalog change only), and
+// binaries still running the older release keep working against the result.
+// Migrate, then deploy.
 //
 // # Concurrent callers
 //
@@ -199,14 +215,41 @@ func MigrateWithOptions(db *gorm.DB, opts MigrateOpts) error {
 	return nil
 }
 
-// migrateSchema applies the tables, then the storage parameters, then the
-// indexes. The order is load-bearing rather than tidy: fillfactor governs only
-// pages written after it is set, so applying it after rows exist leaves every
-// existing page at the old target. On SQLite the storage step is a no-op.
+// migrateSchema applies the schema files, then fills any column gap, then the
+// storage parameters, then the indexes. The order is load-bearing rather than
+// tidy: fillfactor governs only pages written after it is set, so applying it
+// after rows exist leaves every existing page at the old target. On SQLite the
+// storage step is a no-op.
 //
-// Each table's AutoMigrate and each storage statement runs on its own, so a
-// LockTimeout scopes one statement's lock wait and that statement's locks are
-// released when it commits — see MigrateOpts.LockTimeout.
+// The schema files build a fresh database and bring a versioned one up to date;
+// a database an earlier release installed, which has no version table, is left
+// to the gap step, which upgrades it as earlier releases did. Every statement
+// runs on db, the connection the caller pinned and locked.
+func migrateSchema(ctx context.Context, db *gorm.DB, opts MigrateOpts) error {
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return err
+	}
+	if err := applySchemaFiles(ctx, ex, gormEach(db), opts.LockTimeout); err != nil {
+		return err
+	}
+	if err := autoMigrateGaps(ctx, db, opts.LockTimeout); err != nil {
+		return err
+	}
+	if err := applyStorageParameters(ctx, db, opts.LockTimeout); err != nil {
+		return err
+	}
+	return applyIndexes(ctx, db, IndexOpts(opts))
+}
+
+// autoMigrateGaps passes each table that lacks a column its model declares to
+// AutoMigrate: the table step for a database an earlier release installed, and a
+// repair for one whose table or column was dropped by hand. On a database the
+// schema files built it finds nothing and runs no DDL.
+//
+// Each table's AutoMigrate runs on its own, so a LockTimeout scopes one
+// statement's lock wait and that statement's locks are released when it commits
+// — see MigrateOpts.LockTimeout.
 //
 // A table that already carries every column its model declares is not passed to
 // AutoMigrate at all. Every schema change the runtime makes is additive, so such
@@ -216,7 +259,7 @@ func MigrateWithOptions(db *gorm.DB, opts MigrateOpts) error {
 // an ACCESS EXCLUSIVE lock on jobs at every `flywheel serve` start, which queues
 // behind any long transaction on the table and stalls every claim queued behind
 // it. With the skip, a Migrate of an up-to-date schema runs no DDL at all.
-func migrateSchema(ctx context.Context, db *gorm.DB, opts MigrateOpts) error {
+func autoMigrateGaps(ctx context.Context, db *gorm.DB, lockTimeout time.Duration) error {
 	for _, model := range Models() {
 		gaps, err := inspectSchema(ctx, db, model)
 		if err != nil {
@@ -225,16 +268,13 @@ func migrateSchema(ctx context.Context, db *gorm.DB, opts MigrateOpts) error {
 		if len(gaps) == 0 {
 			continue
 		}
-		if err := withLockTimeout(db, opts.LockTimeout, func(tx *gorm.DB) error {
+		if err := withLockTimeout(db, lockTimeout, func(tx *gorm.DB) error {
 			return tx.AutoMigrate(model)
 		}); err != nil {
 			return fmt.Errorf("automigrate %T: %w", model, err)
 		}
 	}
-	if err := applyStorageParameters(ctx, db, opts.LockTimeout); err != nil {
-		return err
-	}
-	return applyIndexes(ctx, db, IndexOpts(opts))
+	return nil
 }
 
 // migrationLockClass is the first key of the advisory lock that serializes
