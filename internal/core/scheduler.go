@@ -872,7 +872,11 @@ func (s *Scheduler) advanceWithFires(
 	ctx context.Context, def jobPeriodicRow, fires []periodicFireEntry, nextRun, now time.Time,
 ) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		row, found, err := lockPeriodicWhere(tx, "id = ?", def.ID)
+		ex, err := bridgeGORM(tx)
+		if err != nil {
+			return err
+		}
+		row, found, err := lockPeriodicByID(ctx, ex, def.ID)
 		if err != nil || !found {
 			return err
 		}

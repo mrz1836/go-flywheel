@@ -179,6 +179,95 @@ func TestNewRunRow(t *testing.T) {
 	})
 }
 
+// TestCheckPeriodicRow proves what a periodic row gets before a write of the
+// whole row, through GORM's BeforeSave or the runtime's plain insert alike: the
+// queue and args defaults, the context clock's now as updated_at in the clock's
+// zone, and a *ValidationError naming each required field it lacks, with the
+// row returned unchanged.
+func TestCheckPeriodicRow(t *testing.T) {
+	t.Parallel()
+	zone := time.FixedZone("UTC+9", 9*3600)
+	now := time.Date(2026, 3, 8, 9, 30, 0, 0, zone)
+	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+	interval := 30
+	valid := jobPeriodicRow{Slug: "checked", Kind: "k", NextRunAt: now, IntervalSeconds: &interval}
+
+	t.Run("a valid row takes the defaults and the clock's now", func(t *testing.T) {
+		t.Parallel()
+		row, err := checkPeriodicRow(ctx, valid)
+		require.NoError(t, err)
+		assert.Empty(t, row.ID, "the id is the insert's to mint")
+		assert.Equal(t, defaultPeriodicQueue, row.Queue)
+		assert.JSONEq(t, "{}", string(row.ArgsTemplate))
+		assert.Equal(t, now, row.UpdatedAt, "the clock's now, in its zone")
+		assert.True(t, row.CreatedAt.IsZero(), "created_at is the insert's")
+
+		given := valid
+		given.Queue, given.ArgsTemplate = "nightly", []byte(`{"a":1}`)
+		row, err = checkPeriodicRow(ctx, given)
+		require.NoError(t, err)
+		assert.Equal(t, "nightly", row.Queue)
+		assert.JSONEq(t, `{"a":1}`, string(row.ArgsTemplate))
+	})
+
+	cronExpr := "* * * * *"
+	for _, tc := range []struct {
+		name, field string
+		edit        func(*jobPeriodicRow)
+	}{
+		{"a missing slug", "slug", func(r *jobPeriodicRow) { r.Slug = "" }},
+		{"a missing kind", "kind", func(r *jobPeriodicRow) { r.Kind = "" }},
+		{"a missing next run", "next_run_at", func(r *jobPeriodicRow) { r.NextRunAt = time.Time{} }},
+		{"both schedules", "schedule", func(r *jobPeriodicRow) { r.CronExpr = &cronExpr }},
+		{"no schedule", "schedule", func(r *jobPeriodicRow) { r.IntervalSeconds = nil }},
+	} {
+		t.Run(tc.name+" is refused, as the hook refuses it", func(t *testing.T) {
+			t.Parallel()
+			in := valid
+			tc.edit(&in)
+			row, err := checkPeriodicRow(ctx, in)
+			var verr *ValidationError
+			require.ErrorAs(t, err, &verr)
+			assert.Equal(t, tc.field, verr.Field)
+			assert.Equal(t, in, row, "a refused row is returned unchanged")
+
+			hooked := in
+			err = newDB(t).WithContext(ctx).Create(&hooked).Error
+			var hookErr *ValidationError
+			require.ErrorAs(t, err, &hookErr)
+			assert.Equal(t, *verr, *hookErr)
+		})
+	}
+}
+
+// TestNewPeriodicRow proves what a periodic row gets before its insert, through
+// GORM's BeforeCreate or the runtime's plain insert alike: a minted id unless
+// it has one, and the context clock's now for a zero created_at, in the
+// clock's zone.
+func TestNewPeriodicRow(t *testing.T) {
+	t.Parallel()
+	zone := time.FixedZone("UTC-5", -5*3600)
+	now := time.Date(2026, 3, 8, 9, 30, 0, 0, zone)
+	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+
+	row := newPeriodicRow(ctx, jobPeriodicRow{Slug: "new"})
+	assert.NotEmpty(t, row.ID)
+	assert.Equal(t, now, row.CreatedAt)
+	assert.True(t, row.UpdatedAt.IsZero(), "updated_at is checkPeriodicRow's")
+
+	created := now.Add(-time.Hour)
+	row = newPeriodicRow(ctx, jobPeriodicRow{ID: "given", Slug: "new", CreatedAt: created})
+	assert.Equal(t, "given", row.ID)
+	assert.Equal(t, created, row.CreatedAt)
+
+	interval := 30
+	hooked := jobPeriodicRow{Slug: "hooked", Kind: "k", NextRunAt: now, IntervalSeconds: &interval}
+	require.NoError(t, newDB(t).WithContext(ctx).Create(&hooked).Error)
+	assert.NotEmpty(t, hooked.ID)
+	assert.Equal(t, now, hooked.CreatedAt, "the hook stamps the same")
+	assert.Equal(t, now, hooked.UpdatedAt)
+}
+
 // TestJobPeriodicRowBeforeSaveRejectsBothCronAndInterval proves the
 // exactly-one-of-schedule invariant rejects a row carrying both.
 func TestJobPeriodicRowBeforeSaveRejectsBothCronAndInterval(t *testing.T) {
@@ -237,9 +326,9 @@ func TestJobPeriodicRowBeforeSaveAppliesDefaultsAndStampsUpdatedAt(t *testing.T)
 	assert.False(t, row.CreatedAt.IsZero())
 }
 
-// TestJobPeriodicPartialUpdateBypassesValidation proves the scheduler's
-// bare-model column update (Model(&jobPeriodicRow{}).Updates(...)) is not
-// tripped by the BeforeSave invariant — the guard skips identity-less updates.
+// TestJobPeriodicPartialUpdateBypassesValidation proves a bare-model column
+// update (Model(&jobPeriodicRow{}).Updates(...)) is not tripped by the
+// BeforeSave invariant — the guard skips identity-less updates.
 func TestJobPeriodicPartialUpdateBypassesValidation(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -249,8 +338,8 @@ func TestJobPeriodicPartialUpdateBypassesValidation(t *testing.T) {
 	row := jobPeriodicRow{Slug: "advance", Kind: "k", NextRunAt: now, IntervalSeconds: &interval}
 	require.NoError(t, db.Create(&row).Error)
 
-	// Advance next_run_at via a column map on a bare model, exactly as the
-	// scheduler's fire() does. This must not raise a validation error.
+	// Advance next_run_at via a column map on a bare model, as a GORM caller's
+	// column set does. This must not raise a validation error.
 	next := now.Add(time.Minute)
 	require.NoError(t, db.Model(&jobPeriodicRow{}).
 		Where("id = ?", row.ID).

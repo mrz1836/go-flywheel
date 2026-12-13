@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +12,6 @@ import (
 	"github.com/robfig/cron/v3"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // PausePeriodic holds a periodic definition by slug: from the next tick it
@@ -58,7 +58,11 @@ func PausePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 	}
 	now := models.ClockFrom(ctx).Now(ctx)
 	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		row, err := lockPeriodic(tx, slug)
+		ex, err := bridgeGORM(tx)
+		if err != nil {
+			return err
+		}
+		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil || row.PausedAt != nil {
 			return err
 		}
@@ -122,7 +126,11 @@ func ResumePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 	}
 	now := models.ClockFrom(ctx).Now(ctx)
 	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		row, err := lockPeriodic(tx, slug)
+		ex, err := bridgeGORM(tx)
+		if err != nil {
+			return err
+		}
+		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil || row.PausedAt == nil {
 			return err
 		}
@@ -180,7 +188,11 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 	}
 	var id string
 	err = c.WriteDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		row, err := lockPeriodic(tx, slug)
+		ex, err := bridgeGORM(tx)
+		if err != nil {
+			return err
+		}
+		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil {
 			return err
 		}
@@ -223,12 +235,12 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 	}
 }
 
-// lockPeriodic reads slug's definition inside tx, under FOR UPDATE on
-// PostgreSQL so a concurrent pause, resume, or fire waits for this one. SQLite
-// has no row lock and needs none: its writers are already serialized, the same
-// idiom lockBucket uses. A missing definition is ErrPeriodicNotFound.
-func lockPeriodic(tx *gorm.DB, slug string) (jobPeriodicRow, error) {
-	row, found, err := lockPeriodicWhere(tx, "slug = ?", slug)
+// lockPeriodic reads slug's definition on ex, a transaction, under FOR UPDATE
+// on PostgreSQL so a concurrent pause, resume, or fire waits for this one.
+// SQLite has no row lock and needs none: its writers are already serialized,
+// the same idiom lockBucket uses. A missing definition is ErrPeriodicNotFound.
+func lockPeriodic(ctx context.Context, ex Executor, slug string) (jobPeriodicRow, error) {
+	row, found, err := lockPeriodicWhere(ctx, ex, periodicBySlugSQL, slug)
 	switch {
 	case err != nil:
 		return jobPeriodicRow{}, err
@@ -239,21 +251,28 @@ func lockPeriodic(tx *gorm.DB, slug string) (jobPeriodicRow, error) {
 	}
 }
 
-// lockPeriodicWhere reads the definition query and arg select inside tx, locked
-// as lockPeriodic locks it, reporting a missing one as found == false.
-func lockPeriodicWhere(tx *gorm.DB, query string, arg any) (jobPeriodicRow, bool, error) {
-	q := quietMissing(tx).Where(query, arg)
-	if tx.Name() == "postgres" {
-		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+// lockPeriodicByID reads the definition id on ex, locked as lockPeriodic locks
+// it, reporting a missing one as found == false.
+func lockPeriodicByID(ctx context.Context, ex Executor, id string) (jobPeriodicRow, bool, error) {
+	return lockPeriodicWhere(ctx, ex, periodicByIDSQL, id)
+}
+
+// lockPeriodicWhere runs query, a read of one definition by arg, on ex, with
+// FOR UPDATE appended on PostgreSQL, reporting a missing definition as
+// found == false.
+func lockPeriodicWhere(ctx context.Context, ex Executor, query string, arg any) (jobPeriodicRow, bool, error) {
+	if dialectOf(ex) == DialectPostgres {
+		query += " FOR UPDATE"
 	}
-	var row jobPeriodicRow
-	if err := q.First(&row).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return jobPeriodicRow{}, false, nil
-		}
+	row, err := scanPeriodicRow(ex.QueryRow(ctx, query, arg).Scan)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return jobPeriodicRow{}, false, nil
+	case err != nil:
 		return jobPeriodicRow{}, false, err
+	default:
+		return row, true, nil
 	}
-	return row, true, nil
 }
 
 // PeriodicHistorySize is how many of its latest fires a periodic definition

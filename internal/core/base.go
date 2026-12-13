@@ -116,46 +116,67 @@ func newRunRow(ctx context.Context, r jobRunRow) (jobRunRow, error) {
 	return r, nil
 }
 
-// BeforeCreate mints the ID and defaults CreatedAt. Required-field and schedule
-// validation runs in BeforeSave so it covers both create and full-row update.
+// BeforeCreate applies newPeriodicRow to a periodic row GORM creates, with the
+// clock of the statement's context: the same id and created_at the runtime's
+// own plain-SQL insert gives a row. GORM runs it after BeforeSave.
 func (p *jobPeriodicRow) BeforeCreate(tx *gorm.DB) error {
-	now := models.ClockFrom(tx.Statement.Context).Now(tx.Statement.Context)
+	*p = newPeriodicRow(tx.Statement.Context, *p)
+	return nil
+}
+
+// BeforeSave applies checkPeriodicRow to a periodic row GORM creates or saves
+// whole, with the clock of the statement's context: the same validation and
+// defaults the runtime's own plain-SQL insert gives a row.
+//
+// A column map on a bare model (Model(&jobPeriodicRow{}).Updates(...)) carries
+// no identity fields, so it is detected and skipped: partial column updates
+// neither validate nor re-default. The runtime writes its own column sets as
+// plain SQL, which runs no hook; the skip keeps a GORM caller's working.
+func (p *jobPeriodicRow) BeforeSave(tx *gorm.DB) error {
+	if p.ID == "" && p.Slug == "" && p.Kind == "" {
+		return nil
+	}
+	row, err := checkPeriodicRow(tx.Statement.Context, *p)
+	*p = row
+	return err
+}
+
+// newPeriodicRow returns p ready to insert: it mints the ID unless p has one,
+// and defaults a zero CreatedAt to the context clock's now, in the clock's
+// zone. The insert checks the row with checkPeriodicRow first, as GORM runs
+// BeforeSave before BeforeCreate.
+func newPeriodicRow(ctx context.Context, p jobPeriodicRow) jobPeriodicRow {
+	now := models.ClockFrom(ctx).Now(ctx)
 	if p.ID == "" {
 		p.ID = models.NewID()
 	}
 	if p.CreatedAt.IsZero() {
 		p.CreatedAt = now
 	}
-	return nil
+	return p
 }
 
-// BeforeSave validates the required fields and the exactly-one-of
-// cron/interval rule, applies the queue/args defaults, and stamps UpdatedAt. It
-// runs on both create and full-row update.
-//
-// The scheduler advances a definition with a column map on a bare model
-// (Model(&jobPeriodicRow{}).Updates(...)); that path carries no identity fields,
-// so it is detected and skipped — partial column updates neither validate nor
-// re-default.
-func (p *jobPeriodicRow) BeforeSave(tx *gorm.DB) error {
-	if p.ID == "" && p.Slug == "" && p.Kind == "" {
-		return nil
-	}
-
+// checkPeriodicRow returns p checked and defaulted for a write of the whole
+// row: it requires the slug, the kind, and next_run_at, and exactly one of a
+// cron expression or an interval; defaults the queue to "periodic" and the
+// args template to an empty object; and stamps UpdatedAt with the context
+// clock's now, in the clock's zone. A row it refuses fails with a
+// *ValidationError naming the field, and is returned unchanged.
+func checkPeriodicRow(ctx context.Context, p jobPeriodicRow) (jobPeriodicRow, error) {
 	if p.Slug == "" {
-		return newValidationError("slug", "is required")
+		return p, newValidationError("slug", "is required")
 	}
 	if p.Kind == "" {
-		return newValidationError("kind", "is required")
+		return p, newValidationError("kind", "is required")
 	}
 	if p.NextRunAt.IsZero() {
-		return newValidationError("next_run_at", "is required")
+		return p, newValidationError("next_run_at", "is required")
 	}
 
 	hasCron := p.CronExpr != nil && *p.CronExpr != ""
 	hasInterval := p.IntervalSeconds != nil
 	if hasCron == hasInterval {
-		return newValidationError("schedule", "exactly one of cron_expr or interval_seconds is required")
+		return p, newValidationError("schedule", "exactly one of cron_expr or interval_seconds is required")
 	}
 
 	if p.Queue == "" {
@@ -164,6 +185,6 @@ func (p *jobPeriodicRow) BeforeSave(tx *gorm.DB) error {
 	if len(p.ArgsTemplate) == 0 {
 		p.ArgsTemplate = datatypes.JSON("{}")
 	}
-	p.UpdatedAt = models.ClockFrom(tx.Statement.Context).Now(tx.Statement.Context)
-	return nil
+	p.UpdatedAt = models.ClockFrom(ctx).Now(ctx)
+	return p, nil
 }

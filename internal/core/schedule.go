@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +14,6 @@ import (
 	"github.com/robfig/cron/v3"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // PeriodicSpec declares a periodic (cron or fixed-interval) job. It is the
@@ -161,18 +161,26 @@ func UpsertPeriodic(ctx context.Context, db *gorm.DB, spec PeriodicSpec) error {
 // also returns the row it updated, as it read it before the update, or the zero
 // row for one it inserted: the Scheduler's start-up apply reads its pause to log
 // a declaration it finds paused, with no query of its own.
+//
+// Each statement runs on its own, on db's pool, or joins db's transaction when db
+// is one: the lookup, the insert or the update, and the re-read after a lost
+// insert.
 func upsertPeriodic(ctx context.Context, db *gorm.DB, spec PeriodicSpec, source PeriodicSource) (jobPeriodicRow, error) {
 	if err := spec.validate(); err != nil {
 		return jobPeriodicRow{}, err
 	}
 	now := models.ClockFrom(ctx).Now(ctx)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return jobPeriodicRow{}, err
+	}
 
-	existing, found, err := loadPeriodic(ctx, db, spec.Slug)
+	existing, found, err := loadPeriodicOn(ctx, ex, spec.Slug)
 	if err != nil {
 		return jobPeriodicRow{}, err
 	}
 	if !found {
-		_, inserted, ierr := insertPeriodic(ctx, db, spec, source, now)
+		_, inserted, ierr := insertPeriodicOn(ctx, ex, spec, source, now)
 		if ierr != nil || inserted {
 			return jobPeriodicRow{}, ierr
 		}
@@ -180,24 +188,83 @@ func upsertPeriodic(ctx context.Context, db *gorm.DB, spec PeriodicSpec, source 
 		// Treating that as success could leave its spec in place rather than this
 		// one — a rolling deploy that changes a cron would keep the old one — so
 		// adopt the row that landed and apply this spec to it.
-		if existing, found, err = loadPeriodic(ctx, db, spec.Slug); err != nil {
+		if existing, found, err = loadPeriodicOn(ctx, ex, spec.Slug); err != nil {
 			return jobPeriodicRow{}, err
 		}
 		if !found {
 			return jobPeriodicRow{}, fmt.Errorf("flywheel: upsert periodic %q: inserted and removed concurrently", spec.Slug)
 		}
 	}
-	return existing, updatePeriodic(ctx, db, existing, spec, source, now)
+	return existing, updatePeriodic(ctx, ex, existing, spec, source, now)
 }
 
-// loadPeriodic reads the periodic definition for slug, reporting a missing one as
-// found == false rather than as an error. The lookup is quiet about the miss, so
-// declaring a new schedule logs no "record not found".
+// periodicColumns are job_periodics' columns, in the order scanPeriodicRow reads
+// them. They are named rather than selected with *, so a read of a database
+// whose schema is older than the binary fails naming the column it lacks,
+// instead of leaving a field at its zero value.
+const periodicColumns = `id, slug, kind, args_template, queue, cron_expr, interval_seconds, next_run_at, ` +
+	`last_enqueued_at, is_active, source, paused_at, paused_by_type, paused_by_id, paused_reason, recent_jobs, ` +
+	`created_at, updated_at`
+
+// The statements that read and write one periodic definition. job_periodics has
+// no soft delete: a definition is deactivated, paused, or deleted outright.
+const (
+	// periodicBySlugSQL reads slug's definition. A host-owned install without
+	// idx_job_periodics_slug can hold a slug twice, so the order makes the read
+	// pick the lowest id every time.
+	periodicBySlugSQL = `SELECT ` + periodicColumns + ` FROM job_periodics WHERE slug = $1 ORDER BY id LIMIT 1`
+	// periodicByIDSQL reads a definition by its primary key.
+	periodicByIDSQL = `SELECT ` + periodicColumns + ` FROM job_periodics WHERE id = $1 LIMIT 1`
+	// insertPeriodicSQL writes a new definition unless its slug exists (see
+	// insertPeriodicOn). recent_jobs is left to its column default, '[]'.
+	insertPeriodicSQL = `INSERT INTO job_periodics (id, slug, kind, args_template, queue, cron_expr, ` +
+		`interval_seconds, next_run_at, last_enqueued_at, is_active, source, paused_at, paused_by_type, ` +
+		`paused_by_id, paused_reason, created_at, updated_at) ` +
+		`VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) ON CONFLICT DO NOTHING`
+	// updatePeriodicSQL writes a column set to one definition: the first %s is
+	// the SET list (setList), the second the definition's id.
+	updatePeriodicSQL = `UPDATE job_periodics SET %s WHERE id = %s`
+	// deletePeriodicSQL removes a definition, and its history with it.
+	deletePeriodicSQL = `DELETE FROM job_periodics WHERE id = $1`
+	// listPeriodicsSQL reads every definition, ordered by slug.
+	listPeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ORDER BY slug`
+)
+
+// scanPeriodicRow reads one job_periodics row selected as periodicColumns.
+func scanPeriodicRow(scan func(dest ...any) error) (jobPeriodicRow, error) {
+	var r jobPeriodicRow
+	err := scan(&r.ID, &r.Slug, &r.Kind, &r.ArgsTemplate, &r.Queue, &r.CronExpr, &r.IntervalSeconds, &r.NextRunAt,
+		&r.LastEnqueuedAt, &r.IsActive, &r.Source, &r.PausedAt, &r.PausedByType, &r.PausedByID, &r.PausedReason,
+		&r.RecentJobs, &r.CreatedAt, &r.UpdatedAt)
+	return r, err
+}
+
+// updatePeriodicColumns writes the column set upd to the definition id, on ex.
+// Every caller's set carries updated_at: the statement adds nothing it leaves
+// out.
+func updatePeriodicColumns(ctx context.Context, ex Executor, id string, upd map[string]any) error {
+	var args sqlArgs
+	set := setList(&args, upd)
+	_, err := ex.Exec(ctx, fmt.Sprintf(updatePeriodicSQL, set, args.bind(id)), args.vals...)
+	return err
+}
+
+// loadPeriodic is loadPeriodicOn on db's pool, or in db's transaction when db is
+// one.
 func loadPeriodic(ctx context.Context, db *gorm.DB, slug string) (jobPeriodicRow, bool, error) {
-	var row jobPeriodicRow
-	err := quietMissing(db).WithContext(ctx).Where("slug = ?", slug).First(&row).Error
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return jobPeriodicRow{}, false, err
+	}
+	return loadPeriodicOn(ctx, ex, slug)
+}
+
+// loadPeriodicOn reads the periodic definition for slug, reporting a missing one
+// as found == false rather than as an error.
+func loadPeriodicOn(ctx context.Context, ex Executor, slug string) (jobPeriodicRow, bool, error) {
+	row, err := scanPeriodicRow(ex.QueryRow(ctx, periodicBySlugSQL, slug).Scan)
 	switch {
-	case errors.Is(err, gorm.ErrRecordNotFound):
+	case errors.Is(err, sql.ErrNoRows):
 		return jobPeriodicRow{}, false, nil
 	case err != nil:
 		return jobPeriodicRow{}, false, fmt.Errorf("flywheel: load periodic %q: %w", slug, err)
@@ -247,7 +314,19 @@ func periodicRow(spec PeriodicSpec, source PeriodicSource, now time.Time) (jobPe
 	return row, nil
 }
 
-// insertPeriodic inserts spec as a new periodic row written by source, with
+// insertPeriodic is insertPeriodicOn on db's pool, or in db's transaction when
+// db is one.
+func insertPeriodic(
+	ctx context.Context, db *gorm.DB, spec PeriodicSpec, source PeriodicSource, now time.Time,
+) (jobPeriodicRow, bool, error) {
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return jobPeriodicRow{}, false, err
+	}
+	return insertPeriodicOn(ctx, ex, spec, source, now)
+}
+
+// insertPeriodicOn inserts spec as a new periodic row written by source, with
 // next_run_at at its first fire time after now, and reports whether the insert
 // landed, returning the row it wrote when it did. The insert does nothing when
 // the slug already exists: a concurrent writer that inserted it first is
@@ -261,26 +340,49 @@ func periodicRow(spec PeriodicSpec, source PeriodicSource, now time.Time) (jobPe
 // also what keeps a caller's transaction usable: a unique violation on PostgreSQL
 // would abort it.
 //
-// RowsAffected is exact here, unlike conflictInsertChunk's: a single-struct create
-// counts the rows its RETURNING clause yields, and a skipped insert yields none.
-// TestInsertPeriodicReportsWhetherItLanded pins it on both dialects.
-func insertPeriodic(
-	ctx context.Context, db *gorm.DB, spec PeriodicSpec, source PeriodicSource, now time.Time,
+// The statement's affected-row count is exact on both dialects: one when the
+// row landed, zero when the conflict skipped it.
+// TestInsertPeriodicReportsWhetherItLanded pins it.
+func insertPeriodicOn(
+	ctx context.Context, ex Executor, spec PeriodicSpec, source PeriodicSource, now time.Time,
 ) (jobPeriodicRow, bool, error) {
 	row, err := periodicRow(spec, source, now)
 	if err != nil {
 		return jobPeriodicRow{}, false, err
 	}
-	res := db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
-	if res.Error != nil {
-		return jobPeriodicRow{}, false, fmt.Errorf(
-			"flywheel: insert periodic %q: %w", spec.Slug, models.WrapDBError(res.Error),
-		)
+	row, inserted, err := insertPeriodicRow(ctx, ex, row)
+	if err != nil {
+		return jobPeriodicRow{}, false, fmt.Errorf("flywheel: insert periodic %q: %w", spec.Slug, models.WrapDBError(err))
 	}
-	if res.RowsAffected != 1 {
+	return row, inserted, nil
+}
+
+// insertPeriodicRow inserts row unless its slug exists, after checking and
+// defaulting it as jobPeriodicRow's BeforeSave and BeforeCreate hooks do, in
+// that order (checkPeriodicRow, then newPeriodicRow). It returns the row as
+// written and whether it landed; a row that did not land is the zero row. A nil
+// IsActive is written as true, the column's default: a row is inserted inactive
+// only through a pointer to false.
+func insertPeriodicRow(ctx context.Context, ex Executor, row jobPeriodicRow) (jobPeriodicRow, bool, error) {
+	row, err := checkPeriodicRow(ctx, row)
+	if err != nil {
+		return jobPeriodicRow{}, false, err
+	}
+	row = newPeriodicRow(ctx, row)
+	active := row.IsActive == nil || *row.IsActive
+	row.IsActive = &active
+	n, err := ex.Exec(ctx, insertPeriodicSQL,
+		row.ID, row.Slug, row.Kind, jsonOrNull(row.ArgsTemplate), row.Queue, row.CronExpr, row.IntervalSeconds,
+		row.NextRunAt, row.LastEnqueuedAt, active, row.Source, row.PausedAt, row.PausedByType, row.PausedByID,
+		row.PausedReason, row.CreatedAt, row.UpdatedAt)
+	switch {
+	case err != nil:
+		return jobPeriodicRow{}, false, err
+	case n != 1:
 		return jobPeriodicRow{}, false, nil
+	default:
+		return row, true, nil
 	}
-	return row, true, nil
 }
 
 // updatePeriodic reconciles an existing periodic row in place. It writes the
@@ -288,13 +390,13 @@ func insertPeriodic(
 // pause columns or the history: the pause belongs to PausePeriodic and
 // ResumePeriodic alone, and the history to the fires.
 func updatePeriodic(
-	ctx context.Context, db *gorm.DB, existing jobPeriodicRow, spec PeriodicSpec, source PeriodicSource, now time.Time,
+	ctx context.Context, ex Executor, existing jobPeriodicRow, spec PeriodicSpec, source PeriodicSource, now time.Time,
 ) error {
 	queue, args := periodicQueueAndArgs(spec)
 	updates := map[string]any{
 		"kind":             spec.Kind,
 		"queue":            queue,
-		"args_template":    args,
+		"args_template":    jsonOrNull(args),
 		"is_active":        spec.Active,
 		"source":           string(source),
 		"updated_at":       now,
@@ -313,8 +415,7 @@ func updatePeriodic(
 		}
 		updates["next_run_at"] = nextRun
 	}
-	if err := db.WithContext(ctx).Model(&jobPeriodicRow{}).
-		Where("id = ?", existing.ID).Updates(updates).Error; err != nil {
+	if err := updatePeriodicColumns(ctx, ex, existing.ID, updates); err != nil {
 		return fmt.Errorf("flywheel: update periodic %q: %w", spec.Slug, models.WrapDBError(err))
 	}
 	return nil
@@ -355,16 +456,16 @@ func SetPeriodicActive(ctx context.Context, db *gorm.DB, slug string, active boo
 	if err != nil {
 		return err
 	}
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		row, err := lockPeriodic(tx, slug)
+	err = gormTx(ctx, db, func(ex Executor) error {
+		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil {
 			return err
 		}
 		now := models.ClockFrom(ctx).Now(ctx)
-		if err := tx.Model(&jobPeriodicRow{}).Where("id = ?", row.ID).Updates(map[string]any{
+		if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
 			"is_active":  active,
 			"updated_at": now,
-		}).Error; err != nil {
+		}); err != nil {
 			return err
 		}
 		if (row.IsActive != nil && *row.IsActive) == active {
@@ -374,6 +475,7 @@ func SetPeriodicActive(ctx context.Context, db *gorm.DB, slug string, active boo
 		if active {
 			action = AuditActivated
 		}
+		tx, _ := gormHandleOf(ex)
 		return recordAudit(ctx, tx, actor, now, []auditChange{{target: AuditTargetPeriodic, targetID: slug, action: action}})
 	})
 	if err != nil && !errors.Is(err, ErrPeriodicNotFound) {
@@ -399,14 +501,15 @@ func DeletePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 	if err != nil {
 		return err
 	}
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		row, err := lockPeriodic(tx, slug)
+	err = gormTx(ctx, db, func(ex Executor) error {
+		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil {
 			return err
 		}
-		if err := tx.Where("id = ?", row.ID).Delete(&jobPeriodicRow{}).Error; err != nil {
+		if _, err := ex.Exec(ctx, deletePeriodicSQL, row.ID); err != nil {
 			return err
 		}
+		tx, _ := gormHandleOf(ex)
 		return recordAudit(ctx, tx, actor, models.ClockFrom(ctx).Now(ctx),
 			[]auditChange{{target: AuditTargetPeriodic, targetID: slug, action: AuditDeleted}})
 	})
@@ -451,8 +554,12 @@ type PeriodicView struct {
 
 // ListPeriodics returns every periodic definition, ordered by slug.
 func ListPeriodics(ctx context.Context, db *gorm.DB) ([]PeriodicView, error) {
-	var rows []jobPeriodicRow
-	if err := db.WithContext(ctx).Order("slug").Find(&rows).Error; err != nil {
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: list periodics: %w", err)
+	}
+	rows, err := queryPeriodics(ctx, ex, listPeriodicsSQL)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: list periodics: %w", err)
 	}
 	views := make([]PeriodicView, len(rows))
@@ -460,6 +567,29 @@ func ListPeriodics(ctx context.Context, db *gorm.DB) ([]PeriodicView, error) {
 		views[i] = periodicViewFromRow(rows[i])
 	}
 	return views, nil
+}
+
+// queryPeriodics runs query, a read of periodicColumns, on ex and returns every
+// row it reads. It closes the rows before it returns, so the next statement can
+// run on the same transaction.
+func queryPeriodics(ctx context.Context, ex Executor, query string, args ...any) ([]jobPeriodicRow, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []jobPeriodicRow
+	for rows.Next() {
+		row, err := scanPeriodicRow(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // periodicViewFromRow projects an unexported jobPeriodicRow into PeriodicView.

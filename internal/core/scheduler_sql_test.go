@@ -94,7 +94,9 @@ type bareWelcomeWorker struct{}
 
 func (bareWelcomeWorker) Kind() string { return "mail.welcome" }
 
-func (bareWelcomeWorker) Work(context.Context, *Job[signupArgs]) (Result, error) { return Result{}, nil }
+func (bareWelcomeWorker) Work(context.Context, *Job[signupArgs]) (Result, error) {
+	return Result{}, nil
+}
 
 // registryOf registers workers in a fresh Registry.
 func registryOf(register ...func(*Registry)) *Registry {
@@ -164,6 +166,20 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		hooked := jobPeriodicRow{Slug: "sql.no-flag", Kind: "sql.kind", NextRunAt: now, IntervalSeconds: &sixty}
 		require.NoError(t, db.WithContext(ctx).Create(&hooked).Error)
 		assert.True(t, periodicIsActive(t, db, "sql.no-flag"), "GORM's insert of a nil flag writes true")
+
+		ex, err := bridgeGORM(db)
+		require.NoError(t, err)
+		_, inserted, err := insertPeriodicRow(ctx, ex,
+			jobPeriodicRow{Slug: "sql.plain-no-flag", Kind: "sql.kind", NextRunAt: now, IntervalSeconds: &sixty})
+		require.NoError(t, err)
+		require.True(t, inserted)
+		assert.True(t, periodicIsActive(t, db, "sql.plain-no-flag"), "the plain insert of a nil flag writes true")
+		_, inserted, err = insertPeriodicRow(ctx, ex, jobPeriodicRow{
+			Slug: "sql.plain-off", Kind: "sql.kind", NextRunAt: now, IntervalSeconds: &sixty, IsActive: new(false),
+		})
+		require.NoError(t, err)
+		require.True(t, inserted)
+		assert.False(t, periodicIsActive(t, db, "sql.plain-off"), "and of a false flag, false")
 	})
 
 	t.Run("an invalid definition is refused and writes nothing", func(t *testing.T) {
