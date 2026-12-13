@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mrz1836/go-foundation/models"
@@ -354,7 +355,11 @@ func PeriodicHistory(ctx context.Context, db *gorm.DB, slug string) ([]PeriodicF
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: PeriodicHistory: db is nil")
 	}
-	row, found, err := loadPeriodic(ctx, db, slug)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: periodic history %q: %w", slug, err)
+	}
+	row, found, err := loadPeriodic(ctx, ex, slug)
 	if err != nil {
 		return nil, err
 	}
@@ -372,24 +377,22 @@ func PeriodicHistory(ctx context.Context, db *gorm.DB, slug string) ([]PeriodicF
 		return history, nil
 	}
 
-	var jobs []jobRow
-	if err := db.WithContext(ctx).Unscoped().Model(&jobRow{}).Select("id", "state", "attempt").
-		Where("id IN ?", ids).Find(&jobs).Error; err != nil {
+	jobs, err := historyJobs(ctx, ex, ids)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: periodic history %q: read jobs: %w", slug, err)
 	}
 	byID := make(map[string]jobRow, len(jobs))
-	latest := make([][]any, 0, len(jobs))
+	latest := make([]jobRow, 0, len(jobs))
 	for _, job := range jobs {
 		byID[job.ID] = job
 		if job.Attempt > 0 {
-			latest = append(latest, []any{job.ID, job.Attempt})
+			latest = append(latest, job)
 		}
 	}
 	runs := make(map[string]jobRunRow, len(latest))
 	if len(latest) > 0 {
-		var rows []jobRunRow
-		if err := db.WithContext(ctx).Model(&jobRunRow{}).Select("job_id", "attempt", "outcome", "finished_at").
-			Where("(job_id, attempt) IN ?", latest).Find(&rows).Error; err != nil {
+		rows, err := historyRuns(ctx, ex, latest)
+		if err != nil {
 			return nil, fmt.Errorf("flywheel: periodic history %q: read runs: %w", slug, err)
 		}
 		for _, run := range rows {
@@ -412,6 +415,75 @@ func PeriodicHistory(ctx context.Context, db *gorm.DB, slug string) ([]PeriodicF
 		}
 	}
 	return history, nil
+}
+
+// The reads behind PeriodicHistory, after the definition's own.
+const (
+	// historyJobsSQL reads the state and attempt of the fired jobs: %s is the
+	// parenthesized id list (bindList). It reaches soft-deleted jobs too: a fire
+	// of a job deleted since still happened, and its state is reported.
+	historyJobsSQL = `SELECT id, state, attempt FROM jobs WHERE id IN %s`
+	// historyRunsSQL reads the run of each job's latest attempt: %s is the
+	// parenthesized list of (job_id, attempt) pairs, one placeholder for each
+	// value. job_runs_job_attempt serves the lookup.
+	historyRunsSQL = `SELECT job_id, attempt, outcome, finished_at FROM job_runs WHERE (job_id, attempt) IN %s`
+)
+
+// historyJobs reads the id, state, and attempt of each job of ids that exists,
+// soft-deleted or not, on ex.
+func historyJobs(ctx context.Context, ex Executor, ids []string) ([]jobRow, error) {
+	var args sqlArgs
+	rows, err := ex.Query(ctx, fmt.Sprintf(historyJobsSQL, args.bindList(ids)), args.vals...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []jobRow
+	for rows.Next() {
+		var job jobRow
+		if err := rows.Scan(&job.ID, &job.State, &job.Attempt); err != nil {
+			return nil, err
+		}
+		out = append(out, job)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
+}
+
+// historyRuns reads the job id, attempt, outcome, and finish time of the run at
+// each of jobs' current attempt, on ex.
+func historyRuns(ctx context.Context, ex Executor, jobs []jobRow) ([]jobRunRow, error) {
+	var (
+		args  sqlArgs
+		pairs strings.Builder
+	)
+	pairs.WriteByte('(')
+	for i, job := range jobs {
+		if i > 0 {
+			pairs.WriteByte(',')
+		}
+		pairs.WriteString("(" + args.bind(job.ID) + "," + args.bind(job.Attempt) + ")")
+	}
+	pairs.WriteByte(')')
+	rows, err := ex.Query(ctx, fmt.Sprintf(historyRunsSQL, pairs.String()), args.vals...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []jobRunRow
+	for rows.Next() {
+		var run jobRunRow
+		if err := rows.Scan(&run.JobID, &run.Attempt, &run.Outcome, &run.FinishedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, run)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // resumedNextRun is the next_run_at a resume writes for row at now: row's own

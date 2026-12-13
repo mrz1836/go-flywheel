@@ -175,7 +175,7 @@ func upsertPeriodic(ctx context.Context, db *gorm.DB, spec PeriodicSpec, source 
 		return jobPeriodicRow{}, err
 	}
 
-	existing, found, err := loadPeriodicOn(ctx, ex, spec.Slug)
+	existing, found, err := loadPeriodic(ctx, ex, spec.Slug)
 	if err != nil {
 		return jobPeriodicRow{}, err
 	}
@@ -188,7 +188,7 @@ func upsertPeriodic(ctx context.Context, db *gorm.DB, spec PeriodicSpec, source 
 		// Treating that as success could leave its spec in place rather than this
 		// one — a rolling deploy that changes a cron would keep the old one — so
 		// adopt the row that landed and apply this spec to it.
-		if existing, found, err = loadPeriodicOn(ctx, ex, spec.Slug); err != nil {
+		if existing, found, err = loadPeriodic(ctx, ex, spec.Slug); err != nil {
 			return jobPeriodicRow{}, err
 		}
 		if !found {
@@ -249,19 +249,9 @@ func updatePeriodicColumns(ctx context.Context, ex Executor, id string, upd map[
 	return err
 }
 
-// loadPeriodic is loadPeriodicOn on db's pool, or in db's transaction when db is
-// one.
-func loadPeriodic(ctx context.Context, db *gorm.DB, slug string) (jobPeriodicRow, bool, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return jobPeriodicRow{}, false, err
-	}
-	return loadPeriodicOn(ctx, ex, slug)
-}
-
-// loadPeriodicOn reads the periodic definition for slug, reporting a missing one
+// loadPeriodic reads the periodic definition for slug, reporting a missing one
 // as found == false rather than as an error.
-func loadPeriodicOn(ctx context.Context, ex Executor, slug string) (jobPeriodicRow, bool, error) {
+func loadPeriodic(ctx context.Context, ex Executor, slug string) (jobPeriodicRow, bool, error) {
 	row, err := scanPeriodicRow(ex.QueryRow(ctx, periodicBySlugSQL, slug).Scan)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):

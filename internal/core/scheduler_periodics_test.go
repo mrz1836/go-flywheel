@@ -47,7 +47,9 @@ func declaringScheduler(
 // exists.
 func periodicRowBySlug(t testing.TB, db *gorm.DB, slug string) (jobPeriodicRow, bool) {
 	t.Helper()
-	row, found, err := loadPeriodic(context.Background(), db, slug)
+	ex, err := bridgeGORM(db)
+	require.NoError(t, err)
+	row, found, err := loadPeriodic(context.Background(), ex, slug)
 	require.NoError(t, err)
 	return row, found
 }
