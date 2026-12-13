@@ -77,7 +77,7 @@ func (jobRow) TableName() string { return "jobs" }
 // of drain throughput and 21% more WAL per job (docs/BENCHMARKS.md). Windowed
 // reads find runs through job_run_finishes instead (see jobRunFinishRow).
 //
-// Its three timestamps are stamped in UTC (see BeforeCreate). On PostgreSQL the
+// Its three timestamps are stamped in UTC (see newRunRow). On PostgreSQL the
 // columns are timestamptz and the zone is immaterial; on SQLite a timestamp is
 // text, and only a single zone makes a text range comparison a time comparison.
 //
