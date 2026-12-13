@@ -105,7 +105,8 @@ export GOWORK=off
 # the package that declares them.
 # Comparing these two is exact rather than noisy, because
 # TestFacadeForwardsEveryExportedSymbol (facade_test.go) holds every symbol they
-# export reachable through the root package, so all of it is public.
+# export reachable through the root package, apart from the names its
+# facadeExempt lists, so all of it but those names is public.
 # ---------------------------------------------------------------------------
 list_packages() {
     local module all pkg

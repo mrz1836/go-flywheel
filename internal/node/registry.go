@@ -2,7 +2,9 @@ package node
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -36,8 +38,8 @@ const (
 
 // nodeRow is job_nodes as a registering Node writes it. It is the node's own
 // model of the runtime's table, kept column for column with the one Models
-// returns, which TestTheNodeWritesEveryColumnTheRuntimeDeclares holds it to.
-// Its times are UTC.
+// returns, which TestTheNodeWritesEveryColumnTheRuntimeDeclares holds it to;
+// insertNodeSQL names every one of its columns. Its times are UTC.
 type nodeRow struct {
 	ID               string         `gorm:"column:id;primaryKey"`
 	ExecutorID       string         `gorm:"column:executor_id;not null"`
@@ -56,6 +58,28 @@ type nodeRow struct {
 
 // TableName binds nodeRow to the job_nodes table.
 func (nodeRow) TableName() string { return "job_nodes" }
+
+// The statements a registering Node runs, as plain SQL on its GORM handle's
+// pool (core.BridgeGORM), each committing on its own. job_nodes has no soft
+// delete: a prune deletes the rows.
+const (
+	// insertNodeSQL writes the node's row, every column of nodeRow named.
+	insertNodeSQL = `INSERT INTO job_nodes (id, executor_id, host, version, commit_hash, started_at, ` +
+		`heartbeat_at, stopped_at, scheduler, draining, drain_requested_at, runners, kinds) ` +
+		`VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`
+	// heartbeatNodeSQL writes a heartbeat: the drain state, the time, the
+	// runners' kinds, and the runners.
+	heartbeatNodeSQL = `UPDATE job_nodes SET draining = $1, heartbeat_at = $2, kinds = $3, runners = $4 WHERE id = $5`
+	// drainRequestedSQL reads when a drain was requested for the node, if one was.
+	drainRequestedSQL = `SELECT drain_requested_at FROM job_nodes WHERE id = $1 LIMIT 1`
+	// pruneNodesSQL deletes at most %d rows, lowest ids first, of nodes other
+	// than the pruning one ($2) whose heartbeat is older than $1.
+	pruneNodesSQL = `DELETE FROM job_nodes WHERE id IN ` +
+		`(SELECT id FROM job_nodes WHERE heartbeat_at < $1 AND id <> $2 ORDER BY id LIMIT %d)`
+	// stopNodeSQL writes the last heartbeat with the stop time.
+	stopNodeSQL = `UPDATE job_nodes SET draining = $1, heartbeat_at = $2, kinds = $3, runners = $4, ` +
+		`stopped_at = $5 WHERE id = $6`
+)
 
 // registration is a registering Node's row and its upkeep: the insert at
 // start, a heartbeat every interval that also answers a drain request, a write
@@ -169,7 +193,13 @@ func (g *registration) insert(ctx context.Context, now time.Time) {
 		StartedAt: g.startedAt, HeartbeatAt: now, Scheduler: g.scheduler, Draining: g.draining,
 		Runners: runners, Kinds: kinds,
 	}
-	if err := g.db.WithContext(ctx).Create(&row).Error; err != nil {
+	ex, err := core.BridgeGORM(g.db)
+	if err == nil {
+		_, err = ex.Exec(ctx, insertNodeSQL,
+			row.ID, row.ExecutorID, row.Host, row.Version, row.CommitHash, row.StartedAt, row.HeartbeatAt,
+			row.StoppedAt, row.Scheduler, row.Draining, row.DrainRequestedAt, string(row.Runners), string(row.Kinds))
+	}
+	if err != nil {
 		g.logger.WarnContext(ctx, "flywheel: node registry heartbeat failed", "node_id", g.id, "error", err)
 		return
 	}
@@ -241,18 +271,17 @@ func (g *registration) refresh(ctx context.Context) {
 // The caller holds mu.
 func (g *registration) update(ctx context.Context, now time.Time) {
 	runners, kinds := g.rowRunners()
-	res := g.db.WithContext(ctx).Model(&nodeRow{}).Where("id = ?", g.id).Updates(map[string]any{
-		"heartbeat_at": now,
-		"runners":      runners,
-		"kinds":        kinds,
-		"draining":     g.draining,
-	})
+	var updated int64
+	ex, err := core.BridgeGORM(g.db)
+	if err == nil {
+		updated, err = ex.Exec(ctx, heartbeatNodeSQL, g.draining, now, string(kinds), string(runners), g.id)
+	}
 	switch {
-	case res.Error != nil:
+	case err != nil:
 		if ctx.Err() == nil {
-			g.logger.WarnContext(ctx, "flywheel: node registry heartbeat failed", "node_id", g.id, "error", res.Error)
+			g.logger.WarnContext(ctx, "flywheel: node registry heartbeat failed", "node_id", g.id, "error", err)
 		}
-	case res.RowsAffected == 0:
+	case updated == 0:
 		g.insert(ctx, now)
 	}
 }
@@ -261,16 +290,24 @@ func (g *registration) update(ctx context.Context, now time.Time) {
 // runner: each finishes what it has in flight and claims nothing more, and since
 // a stopped Runner cannot restart, the node takes work again only after a
 // restart. The node refuses AddRunner from then on. The caller holds mu.
+//
+// A node whose row is gone has no request to answer: the heartbeat's update
+// re-inserts the row.
 func (g *registration) answerDrain(ctx context.Context) {
-	var rows []nodeRow
-	if err := g.db.WithContext(ctx).Select("drain_requested_at").Where("id = ?", g.id).Limit(1).
-		Find(&rows).Error; err != nil {
+	var requested *time.Time
+	ex, err := core.BridgeGORM(g.db)
+	if err == nil {
+		err = ex.QueryRow(ctx, drainRequestedSQL, g.id).Scan(&requested)
+	}
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return
+	case err != nil:
 		if ctx.Err() == nil {
 			g.logger.WarnContext(ctx, "flywheel: node registry heartbeat failed", "node_id", g.id, "error", err)
 		}
 		return
-	}
-	if len(rows) == 0 || rows[0].DrainRequestedAt == nil {
+	case requested == nil:
 		return
 	}
 	g.drain()
@@ -289,17 +326,21 @@ func (g *registration) prune(ctx context.Context) {
 	}
 	g.lastPrune = time.Now()
 	cutoff := models.ClockFrom(ctx).Now(ctx).UTC().Add(-g.retention)
+	ex, err := core.BridgeGORM(g.db)
+	if err != nil {
+		g.logger.WarnContext(ctx, "flywheel: node registry prune failed", "node_id", g.id, "error", err)
+		return
+	}
+	stmt := fmt.Sprintf(pruneNodesSQL, nodePruneBatch)
 	for ctx.Err() == nil {
-		batch := g.db.Model(&nodeRow{}).Select("id").
-			Where("heartbeat_at < ? AND id <> ?", cutoff, g.id).Order("id").Limit(nodePruneBatch)
-		res := g.db.WithContext(ctx).Where("id IN (?)", batch).Delete(&nodeRow{})
-		if res.Error != nil {
+		deleted, err := ex.Exec(ctx, stmt, cutoff, g.id)
+		if err != nil {
 			if ctx.Err() == nil {
-				g.logger.WarnContext(ctx, "flywheel: node registry prune failed", "node_id", g.id, "error", res.Error)
+				g.logger.WarnContext(ctx, "flywheel: node registry prune failed", "node_id", g.id, "error", err)
 			}
 			return
 		}
-		if res.RowsAffected < nodePruneBatch {
+		if deleted < nodePruneBatch {
 			return
 		}
 	}
@@ -316,13 +357,11 @@ func (g *registration) stop(ctx context.Context) {
 	defer g.mu.Unlock()
 	g.stopped = true
 	runners, kinds := g.rowRunners()
-	if err := g.db.WithContext(writeCtx).Model(&nodeRow{}).Where("id = ?", g.id).Updates(map[string]any{
-		"heartbeat_at": now,
-		"stopped_at":   now,
-		"runners":      runners,
-		"kinds":        kinds,
-		"draining":     g.draining,
-	}).Error; err != nil {
+	ex, err := core.BridgeGORM(g.db)
+	if err == nil {
+		_, err = ex.Exec(writeCtx, stopNodeSQL, g.draining, now, string(kinds), string(runners), now, g.id)
+	}
+	if err != nil {
 		g.logger.WarnContext(ctx, "flywheel: node registry stop failed", "node_id", g.id, "error", err)
 	}
 }
