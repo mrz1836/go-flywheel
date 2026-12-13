@@ -180,7 +180,7 @@ func upsertPeriodic(ctx context.Context, db *gorm.DB, spec PeriodicSpec, source 
 		return jobPeriodicRow{}, err
 	}
 	if !found {
-		_, inserted, ierr := insertPeriodicOn(ctx, ex, spec, source, now)
+		_, inserted, ierr := insertPeriodic(ctx, ex, spec, source, now)
 		if ierr != nil || inserted {
 			return jobPeriodicRow{}, ierr
 		}
@@ -216,7 +216,7 @@ const (
 	// periodicByIDSQL reads a definition by its primary key.
 	periodicByIDSQL = `SELECT ` + periodicColumns + ` FROM job_periodics WHERE id = $1 LIMIT 1`
 	// insertPeriodicSQL writes a new definition unless its slug exists (see
-	// insertPeriodicOn). recent_jobs is left to its column default, '[]'.
+	// insertPeriodic). recent_jobs is left to its column default, '[]'.
 	insertPeriodicSQL = `INSERT INTO job_periodics (id, slug, kind, args_template, queue, cron_expr, ` +
 		`interval_seconds, next_run_at, last_enqueued_at, is_active, source, paused_at, paused_by_type, ` +
 		`paused_by_id, paused_reason, created_at, updated_at) ` +
@@ -314,19 +314,7 @@ func periodicRow(spec PeriodicSpec, source PeriodicSource, now time.Time) (jobPe
 	return row, nil
 }
 
-// insertPeriodic is insertPeriodicOn on db's pool, or in db's transaction when
-// db is one.
-func insertPeriodic(
-	ctx context.Context, db *gorm.DB, spec PeriodicSpec, source PeriodicSource, now time.Time,
-) (jobPeriodicRow, bool, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return jobPeriodicRow{}, false, err
-	}
-	return insertPeriodicOn(ctx, ex, spec, source, now)
-}
-
-// insertPeriodicOn inserts spec as a new periodic row written by source, with
+// insertPeriodic inserts spec as a new periodic row written by source, with
 // next_run_at at its first fire time after now, and reports whether the insert
 // landed, returning the row it wrote when it did. The insert does nothing when
 // the slug already exists: a concurrent writer that inserted it first is
@@ -343,7 +331,7 @@ func insertPeriodic(
 // The statement's affected-row count is exact on both dialects: one when the
 // row landed, zero when the conflict skipped it.
 // TestInsertPeriodicReportsWhetherItLanded pins it.
-func insertPeriodicOn(
+func insertPeriodic(
 	ctx context.Context, ex Executor, spec PeriodicSpec, source PeriodicSource, now time.Time,
 ) (jobPeriodicRow, bool, error) {
 	row, err := periodicRow(spec, source, now)

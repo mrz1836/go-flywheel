@@ -718,10 +718,12 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 func (s *Scheduler) Tick(ctx context.Context) (int, error) {
 	now := models.ClockFrom(ctx).Now(ctx)
 
-	var defs []jobPeriodicRow
-	if err := s.db.WithContext(ctx).
-		Where("is_active = ? AND paused_at IS NULL AND next_run_at <= ?", true, now).
-		Find(&defs).Error; err != nil {
+	ex, err := bridgeGORM(s.db)
+	if err != nil {
+		return 0, fmt.Errorf("jobs: load due periodics: %w", err)
+	}
+	defs, err := queryPeriodics(ctx, ex, duePeriodicsSQL, true, now)
+	if err != nil {
 		return 0, fmt.Errorf("jobs: load due periodics: %w", err)
 	}
 
@@ -740,6 +742,11 @@ func (s *Scheduler) Tick(ctx context.Context) (int, error) {
 	}
 	return enqueued, errors.Join(errs...)
 }
+
+// duePeriodicsSQL reads the definitions a tick fires: active ($1, bound true),
+// not paused, and due at $2, the tick's now.
+const duePeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ` +
+	`WHERE is_active = $1 AND paused_at IS NULL AND next_run_at <= $2`
 
 // Sweep reclaims jobs whose lease has expired — state running with leased_until
 // in the past, which is what a job looks like when its executor died mid-attempt
@@ -850,8 +857,11 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 	}
 
 	if len(fires) == 0 {
-		if err := s.db.WithContext(ctx).Model(&jobPeriodicRow{}).Where("id = ?", def.ID).
-			Updates(map[string]any{"next_run_at": nextRun, "updated_at": now}).Error; err != nil {
+		ex, err := bridgeGORM(s.db)
+		if err == nil {
+			err = updatePeriodicColumns(ctx, ex, def.ID, map[string]any{"next_run_at": nextRun, "updated_at": now})
+		}
+		if err != nil {
 			return 0, fmt.Errorf("jobs: advance periodic %q: %w", def.Slug, err)
 		}
 		return 0, nil
@@ -871,11 +881,7 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 func (s *Scheduler) advanceWithFires(
 	ctx context.Context, def jobPeriodicRow, fires []periodicFireEntry, nextRun, now time.Time,
 ) error {
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		ex, err := bridgeGORM(tx)
-		if err != nil {
-			return err
-		}
+	return gormTx(ctx, s.db, func(ex Executor) error {
 		row, found, err := lockPeriodicByID(ctx, ex, def.ID)
 		if err != nil || !found {
 			return err
@@ -884,12 +890,12 @@ func (s *Scheduler) advanceWithFires(
 		if err != nil {
 			return err
 		}
-		return tx.Model(&jobPeriodicRow{}).Where("id = ?", def.ID).Updates(map[string]any{
+		return updatePeriodicColumns(ctx, ex, def.ID, map[string]any{
 			"next_run_at":      nextRun,
 			"updated_at":       now,
 			"last_enqueued_at": now,
-			"recent_jobs":      history,
-		}).Error
+			"recent_jobs":      jsonOrNull(history),
+		})
 	})
 }
 

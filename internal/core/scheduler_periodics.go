@@ -253,9 +253,12 @@ func (s *Scheduler) reconcilePeriodics(ctx context.Context, skip map[string]stru
 	if len(slugs) == 0 {
 		return 0, nil
 	}
-	var present []string
-	if err := s.db.WithContext(ctx).Model(&jobPeriodicRow{}).
-		Where("slug IN ?", slugs).Pluck("slug", &present).Error; err != nil {
+	ex, err := bridgeGORM(s.db)
+	if err != nil {
+		return 0, fmt.Errorf("jobs: reconcile periodics: %w", err)
+	}
+	present, err := presentPeriodicSlugs(ctx, ex, slugs)
+	if err != nil {
 		return 0, fmt.Errorf("jobs: reconcile periodics: %w", err)
 	}
 	exists := make(map[string]struct{}, len(present))
@@ -274,7 +277,7 @@ func (s *Scheduler) reconcilePeriodics(ctx context.Context, skip map[string]stru
 			errs = append(errs, fmt.Errorf("jobs: reconcile periodics: %w", err))
 			break
 		}
-		row, inserted, err := insertPeriodic(ctx, s.db, spec, PeriodicDeclared, now)
+		row, inserted, err := insertPeriodic(ctx, ex, spec, PeriodicDeclared, now)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("jobs: reconcile periodic %q: %w", spec.Slug, err))
 			continue
@@ -289,4 +292,31 @@ func (s *Scheduler) reconcilePeriodics(ctx context.Context, skip map[string]stru
 			"slug", spec.Slug, "kind", spec.Kind, "next_run_at", row.NextRunAt)
 	}
 	return created, errors.Join(errs...)
+}
+
+// periodicSlugsSQL reads which of a list of slugs have a definition: %s is the
+// parenthesized list (bindList).
+const periodicSlugsSQL = `SELECT slug FROM job_periodics WHERE slug IN %s`
+
+// presentPeriodicSlugs returns those of slugs that have a definition, on ex, in
+// one indexed read.
+func presentPeriodicSlugs(ctx context.Context, ex Executor, slugs []string) ([]string, error) {
+	var args sqlArgs
+	rows, err := ex.Query(ctx, fmt.Sprintf(periodicSlugsSQL, args.bindList(slugs)), args.vals...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var present []string
+	for rows.Next() {
+		var slug string
+		if err := rows.Scan(&slug); err != nil {
+			return nil, err
+		}
+		present = append(present, slug)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return present, rows.Close()
 }

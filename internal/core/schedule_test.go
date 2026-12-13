@@ -309,20 +309,22 @@ func TestUpsertPeriodicReportsARowRemovedMidUpsert(t *testing.T) {
 // TestInsertPeriodicReportsWhetherItLanded and its PostgreSQL mirror: the first
 // insert of a slug lands and the second is skipped, and each says which. The
 // fixes that rely on the flag — UpsertPeriodic's adopt path and the reconcile's
-// warn-once — rest on GORM counting a single-struct conflict insert exactly.
+// warn-once — rest on the insert's affected-row count being exact.
 func assertInsertPeriodicReportsWhetherItLanded(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	spec := PeriodicSpec{Slug: "landed", Kind: "test.landed", Every: time.Minute, Active: true}
+	ex, err := bridgeGORM(db)
+	require.NoError(t, err)
 
-	first, inserted, err := insertPeriodic(ctx, db, spec, PeriodicDeclared, now)
+	first, inserted, err := insertPeriodic(ctx, ex, spec, PeriodicDeclared, now)
 	require.NoError(t, err)
 	assert.True(t, inserted, "the first insert of a slug lands")
 	assert.NotEmpty(t, first.ID)
 
 	spec.Kind = "test.second"
-	lost, inserted, err := insertPeriodic(ctx, db, spec, PeriodicDeclared, now)
+	lost, inserted, err := insertPeriodic(ctx, ex, spec, PeriodicDeclared, now)
 	require.NoError(t, err, "a skipped insert is not an error")
 	assert.False(t, inserted, "the second insert of the slug is skipped and says so")
 	assert.Equal(t, jobPeriodicRow{}, lost, "a skipped insert returns no row: the one it built does not exist")
