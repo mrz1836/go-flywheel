@@ -525,6 +525,24 @@ func rawFromRow(r jobRow, attempt int, leaseToken string) (RawJob, error) {
 	}, nil
 }
 
+// claimedColumns are the jobs columns a claim reads back, in the order
+// scanClaimedRow scans them: exactly the ones rawFromRow reads. The PostgreSQL
+// claim names them in its RETURNING list, and the SQLite claim in its SELECT.
+const claimedColumns = `jobs.id, jobs.kind, jobs.queue, jobs.args, jobs.attempt, jobs.max_attempts,
+    jobs.timeout_ms, jobs.parent_job_id, jobs.tags, jobs.created_at, jobs.scheduled_at, jobs.metadata`
+
+// scanClaimedRow scans one row of claimedColumns into a jobRow, by position,
+// with scan, a Rows' or a Row's Scan. The JSON columns go through
+// datatypes.JSON's own Scan, which copies the value whether the driver hands
+// it over as bytes or as text; ids scan into strings, so a uuid id reads as
+// its text.
+func scanClaimedRow(scan func(dest ...any) error) (jobRow, error) {
+	var r jobRow
+	err := scan(&r.ID, &r.Kind, &r.Queue, &r.Args, &r.Attempt, &r.MaxAttempts,
+		&r.TimeoutMs, &r.ParentJobID, &r.Tags, &r.CreatedAt, &r.ScheduledAt, &r.Metadata)
+	return r, err
+}
+
 // truncate caps s at n bytes, cutting on a rune boundary so a multi-byte rune is
 // never split. A raw byte slice would split a straddling rune and leave invalid
 // UTF-8 in the stored error message (corrupting the audit trail, and failing the

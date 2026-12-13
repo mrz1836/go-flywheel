@@ -108,6 +108,21 @@ RETURNING jobs.id, jobs.state, jobs.kind, jobs.queue, jobs.attempt, jobs.max_att
 // Dequeue claims up to limit ready jobs in one round trip: the CTE selects and
 // row-locks the highest-priority rows with SKIP LOCKED, then the UPDATE claims
 // and leases them atomically, RETURNING the claimed rows.
+//
+// It is one statement on the executor over the driver's handle:
+//
+//	WITH claimed AS (
+//	    SELECT id FROM jobs
+//	    WHERE state IN ('available', 'retryable', 'scheduled') AND deleted_at IS NULL
+//	      AND scheduled_at <= $1 AND queue IN ($2,…) [AND (executor_class = $n OR executor_class = '')]
+//	    ORDER BY priority, scheduled_at LIMIT $n FOR UPDATE SKIP LOCKED)
+//	UPDATE jobs SET state = 'running', attempt = attempt + 1, leased_until = $n, lease_token = $n, updated_at = $1
+//	FROM claimed WHERE jobs.id = claimed.id RETURNING <claimedColumns>
+//
+// The queues bind one placeholder each, which is what lets the planner walk
+// jobs_ready (docs/DATABASE.md), and now binds once, as $1, for both of its
+// uses. The class predicate keeps its OR spelling, which the claim-plan tool
+// rewrites to compare it with an IN.
 func (d *postgresDriver) Dequeue(
 	ctx context.Context, queues []string, class ExecutorClass, claimAny bool, limit int, lease time.Duration,
 ) ([]RawJob, error) {
@@ -119,40 +134,47 @@ func (d *postgresDriver) Dequeue(
 	// RawJob.LeaseToken for why per-row generation would buy nothing.
 	token := models.NewID()
 
+	var a sqlArgs
+	at := a.bind(now)
+	queueIn := a.bindList(queues)
 	classFilter := ""
-	args := []any{now, queues}
 	if !claimAny {
-		classFilter = "AND (executor_class = ? OR executor_class = '')"
-		args = append(args, string(class))
+		classFilter = "AND (executor_class = " + a.bind(string(class)) + " OR executor_class = '')"
 	}
-	args = append(args, limit, now.Add(lease), token, now)
-
 	sql := fmt.Sprintf(`
 WITH claimed AS (
     SELECT id FROM jobs
     WHERE state IN ('available', 'retryable', 'scheduled')
       AND deleted_at IS NULL
-      AND scheduled_at <= ?
-      AND queue IN ?
-      %s
+      AND scheduled_at <= %[1]s
+      AND queue IN %[2]s
+      %[3]s
     ORDER BY priority, scheduled_at
-    LIMIT ?
+    LIMIT %[4]s
     FOR UPDATE SKIP LOCKED
 )
 UPDATE jobs
-SET state = 'running', attempt = attempt + 1, leased_until = ?, lease_token = ?, updated_at = ?
+SET state = 'running', attempt = attempt + 1, leased_until = %[5]s, lease_token = %[6]s, updated_at = %[1]s
 FROM claimed
 WHERE jobs.id = claimed.id
-RETURNING jobs.id, jobs.kind, jobs.queue, jobs.args, jobs.attempt, jobs.max_attempts,
-    jobs.timeout_ms, jobs.parent_job_id, jobs.tags, jobs.created_at, jobs.scheduled_at, jobs.metadata`, classFilter)
+RETURNING %[7]s`, at, queueIn, classFilter, a.bind(limit), a.bind(now.Add(lease)), a.bind(token), claimedColumns)
 
-	var rows []jobRow
-	if err := d.db.WithContext(ctx).Raw(sql, args...).Scan(&rows).Error; err != nil {
+	ex, err := bridgeGORM(d.db)
+	if err != nil {
 		return nil, fmt.Errorf("jobs: postgres dequeue: %w", err)
 	}
+	rows, err := ex.Query(ctx, sql, a.vals...)
+	if err != nil {
+		return nil, fmt.Errorf("jobs: postgres dequeue: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
 
-	claimed := make([]RawJob, 0, len(rows))
-	for _, r := range rows {
+	claimed := make([]RawJob, 0, limit)
+	for rows.Next() {
+		r, err := scanClaimedRow(rows.Scan)
+		if err != nil {
+			return nil, fmt.Errorf("jobs: postgres dequeue: %w", err)
+		}
 		// The RETURNING attempt is already incremented by the UPDATE. lease_token
 		// is deliberately absent from RETURNING: this call minted it.
 		rj, err := rawFromRow(r, r.Attempt, token)
@@ -160,6 +182,9 @@ RETURNING jobs.id, jobs.kind, jobs.queue, jobs.args, jobs.attempt, jobs.max_atte
 			return nil, err
 		}
 		claimed = append(claimed, rj)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("jobs: postgres dequeue: %w", err)
 	}
 	return claimed, nil
 }
