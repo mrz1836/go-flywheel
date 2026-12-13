@@ -1,6 +1,9 @@
 package core
 
 import (
+	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -33,4 +36,29 @@ func (a *sqlArgs) bindList(vs []string) string {
 		holders[i] = a.bind(v)
 	}
 	return "(" + strings.Join(holders, ",") + ")"
+}
+
+// sqlExpr is a column value written as SQL around one bound value, such as
+// max_attempts + $3: sql holds %s where the value's placeholder goes.
+type sqlExpr struct {
+	sql string
+	arg any
+}
+
+// setList renders a column set as an UPDATE's SET list, binding each value on
+// a: "c1 = $1, c2 = $2", in column order, so the statement's text is the same on
+// every call with the same columns. An sqlExpr is written as its SQL around its
+// value's placeholder; every other value, nil included, is bound as it is. The
+// columns are the runtime's own fixed names, never input.
+func setList(a *sqlArgs, upd map[string]any) string {
+	cols := slices.Sorted(maps.Keys(upd))
+	parts := make([]string, len(cols))
+	for i, col := range cols {
+		if e, ok := upd[col].(sqlExpr); ok {
+			parts[i] = col + " = " + fmt.Sprintf(e.sql, a.bind(e.arg))
+			continue
+		}
+		parts[i] = col + " = " + a.bind(upd[col])
+	}
+	return strings.Join(parts, ", ")
 }

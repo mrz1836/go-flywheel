@@ -41,7 +41,9 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"driver.go crashStaleStubs": {
 			unscoped: "the job ids come from the reclaim, which already left soft-deleted jobs out",
 		},
-		"driver.go renewLeaseSQL": {filters: true},
+		"driver.go finalizeFenceSQL":                       {filters: true},
+		"driver.go renewLeaseSQL":                          {filters: true},
+		"driver.go supersededStateSQL":                     {filters: true},
 		"driver_postgres.go postgresDriver.Dequeue":        {filters: true},
 		"driver_postgres.go postgresDriver.reclaimExpired": {filters: true},
 		"driver_sqlite.go leaseClaimed":                    {filters: true},
