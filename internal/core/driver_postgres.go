@@ -120,8 +120,8 @@ RETURNING jobs.id, jobs.state, jobs.kind, jobs.queue, jobs.attempt, jobs.max_att
 //	FROM claimed WHERE jobs.id = claimed.id RETURNING <claimedColumns>
 //
 // The queues bind one placeholder each, which is what lets the planner walk
-// jobs_ready (docs/DATABASE.md), and now binds once, as $1, for both of its
-// uses. The class predicate keeps its OR spelling, which the claim-plan tool
+// jobs_ready (docs/DATABASE.md), and the call's clock reading binds once, as
+// $1, for both of its uses. The class predicate keeps its OR spelling, which the claim-plan tool
 // rewrites to compare it with an IN.
 func (d *postgresDriver) Dequeue(
 	ctx context.Context, queues []string, class ExecutorClass, claimAny bool, limit int, lease time.Duration,

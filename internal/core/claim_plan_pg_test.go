@@ -60,8 +60,8 @@ func captureClaimSQL(
 		sql  string
 		args []any
 	}
-	// A session with a context of its own has a statement of its own, so the hook
-	// stays off db.
+	// A GORM session with a context of its own has a statement of its own, so the
+	// hook stays off db.
 	capture := db.Session(&gorm.Session{Context: ctx})
 	hookStatements(t, capture, stmtHook{before: func(_ context.Context, query string, args []any) error {
 		if strings.Contains(query, "FOR UPDATE SKIP LOCKED") {

@@ -389,9 +389,10 @@ func (l *statementLog) take() []string {
 }
 
 // hotPathStatementSuite pins the statements each call on a job's way through a
-// runner sends, by their leading word, transactions included: one per write
-// that needs no transaction, and the claim and the finalize in one each.
-// SQLite's once-per-process version check is left out.
+// runner sends, by their leading word, transactions included: one statement for
+// each write that needs no transaction, and the finalize, and the claim on
+// SQLite, in one transaction each. SQLite's once-per-process version check is
+// left out.
 func hotPathStatementSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)

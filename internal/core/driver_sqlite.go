@@ -287,9 +287,9 @@ func (d *sqliteDriver) Dequeue(
 //	  [AND executor_class IN ($n,$m)] AND deleted_at IS NULL
 //	ORDER BY priority, scheduled_at LIMIT <limit>
 //
-// The claimable states and the class pair (the runner's class, and ” for a job
-// any class may run) are bound, and the limit is written into the text, as GORM
-// built the statement.
+// The claimable states and the class pair (the runner's class, and the empty
+// class a job any class may run carries) are bound, and the limit is written
+// into the text, as GORM built the statement.
 func selectClaimable(
 	ctx context.Context, ex Executor, queues []string, class ExecutorClass, claimAny bool, limit int, now time.Time,
 ) ([]jobRow, error) {
@@ -320,7 +320,7 @@ func selectClaimable(
 	return out, rows.Close()
 }
 
-// leaseClaimed claims and leases the jobs ids names, on ex:
+// leaseClaimed claims and leases the jobs with the given ids, on ex:
 //
 //	UPDATE jobs SET state = 'running', attempt = attempt + 1,
 //	  leased_until = $1, lease_token = $2, updated_at = $3
