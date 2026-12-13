@@ -812,7 +812,7 @@ func retryHolder(ctx context.Context, db *gorm.DB, id string) *AlreadyEnqueuedEr
 // attempt — max_attempts = attempt + Budget, or attempt + max_attempts (the
 // current max_attempts, which every snooze raised by one) when Budget is
 // non-positive — applied in-SQL per row, mirroring the free-snooze path's
-// gorm.Expr in jobFinalizeUpdate. attempt itself is never written, so it stays
+// max_attempts + n in jobFinalizeUpdate. attempt itself is never written, so it stays
 // strictly monotonic as the job_runs(job_id, attempt) audit key and a replayed
 // job's next run continues the sequence rather than colliding with it. It is shared by RetryJobWithOptions and the bulk replay engine, so the
 // two cannot drift on the arithmetic that makes a replay obviously correct.

@@ -305,13 +305,7 @@ func beginEach(b Beginner) func(ctx context.Context, fn func(Executor) error) er
 // gormEach runs each call in a GORM transaction on db, bridged to an Executor.
 func gormEach(db *gorm.DB) func(ctx context.Context, fn func(Executor) error) error {
 	return func(ctx context.Context, fn func(Executor) error) error {
-		return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			ex, err := bridgeGORM(tx)
-			if err != nil {
-				return err
-			}
-			return fn(ex)
-		})
+		return gormTx(ctx, db, fn)
 	}
 }
 

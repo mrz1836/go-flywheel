@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // The claim is the runtime's hottest query, and for most of this package's life
@@ -41,48 +40,43 @@ const planProbeJobs = 5000
 // measured against.
 const planProbeLimit = 8
 
-// claimSQLRecorder captures the statement GORM finally sends.
-//
-// Trace receives a closure returning the SQL with bind values already
-// interpolated by the dialector, so what comes back is directly re-executable.
-// That is the only reason these probes can explain the real claim: the
-// statement is built by fmt.Sprintf inside postgresDriver.Dequeue, so there is
-// no constant to import, and a copy kept here would drift from the driver
-// silently and let this file pass while asserting a plan for a query nobody
-// runs.
-type claimSQLRecorder struct {
-	sql string
-}
-
-func (r *claimSQLRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
-func (r *claimSQLRecorder) Info(context.Context, string, ...any)     {}
-func (r *claimSQLRecorder) Warn(context.Context, string, ...any)     {}
-func (r *claimSQLRecorder) Error(context.Context, string, ...any)    {}
-
-func (r *claimSQLRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
-	r.sql, _ = fc()
-}
-
 // captureClaimSQL returns the statement the PostgreSQL driver emits for one
 // claim, without claiming anything: Dequeue is an UPDATE, so it runs inside a
 // transaction that is rolled back.
+//
+// The statement is recorded where it leaves for the database, at the connection
+// pool, with the values bound to it, and the dialector interpolates the values
+// into the text, so what comes back is directly re-executable. That is the only
+// reason these probes can explain the real claim: the statement is assembled
+// inside postgresDriver.Dequeue, so there is no constant to import, and a copy
+// kept here would drift from the driver silently and let this file pass while
+// asserting a plan for a query nobody runs.
 func captureClaimSQL(
 	ctx context.Context, t *testing.T, db *gorm.DB, queues []string, class ExecutorClass, claimAny bool,
 ) string {
 	t.Helper()
 
-	rec := &claimSQLRecorder{}
-	prev := db.Logger
-	db.Logger = rec
-	defer func() { db.Logger = prev }()
+	var claim struct {
+		sql  string
+		args []any
+	}
+	// A GORM session with a context of its own has a statement of its own, so the
+	// hook stays off db.
+	capture := db.Session(&gorm.Session{Context: ctx})
+	hookStatements(t, capture, stmtHook{before: func(_ context.Context, query string, args []any) error {
+		if strings.Contains(query, "FOR UPDATE SKIP LOCKED") {
+			claim.sql, claim.args = query, args
+		}
+		return nil
+	}})
 
-	tx := db.WithContext(ctx).Begin()
+	tx := capture.Begin()
 	require.NoError(t, tx.Error)
 	_, err := NewPostgresDriver(tx).Dequeue(ctx, queues, class, claimAny, planProbeLimit, time.Minute)
 	require.NoError(t, tx.Rollback().Error)
 	require.NoError(t, err)
-	require.NotEmpty(t, strings.TrimSpace(rec.sql), "the driver traced no statement")
-	return rec.sql
+	require.NotEmpty(t, strings.TrimSpace(claim.sql), "the driver sent no claim")
+	return db.Explain(claim.sql, claim.args...)
 }
 
 // explainClaim runs EXPLAIN (ANALYZE) on a captured claim and returns the plan.

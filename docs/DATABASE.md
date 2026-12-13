@@ -3,11 +3,14 @@
 go-flywheel reaches the database in two ways today. **Its writes on your behalf**, an insert, a batch of
 inserts and a seeded run, go through a small executor interface, so they can join a transaction from pgx,
 `database/sql` or GORM, and a service on pgx or `database/sql` enqueues atomically with its own writes without
-opening a second, GORM-shaped handle. **The rest of the runtime**, the claim, the scheduler, maintenance, the
-reads and the controls, still goes through GORM, and is moving onto the same interface one area at a time,
-with its SQL written out. When every path is on it, one release changes the remaining `*gorm.DB` parameters to
-the executor, and GORM leaves the module's dependencies ([Where this is going](#where-this-is-going)). SQLite
-stays a first-class dialect throughout.
+opening a second, GORM-shaped handle. **A runner's work on each job** runs on the same interface, as plain SQL
+over the pool of the GORM handle it was given: the claim, the run stub, lease renewals and progress, the
+finalize's own statements, the queue-state read and `RunUntilIdle`'s pending count
+([What a runner runs](#what-a-runner-runs)). **The rest of the runtime**, the lease sweep, the follow-ups and
+barriers a finalize writes, the scheduler, maintenance, the reads and the controls, still goes through GORM,
+and is moving onto the same interface one area at a time, with its SQL written out. When every path is on it,
+one release changes the remaining `*gorm.DB` parameters to the executor, and GORM leaves the module's
+dependencies ([Where this is going](#where-this-is-going)). SQLite stays a first-class dialect throughout.
 
 ## Contents
 
@@ -16,6 +19,7 @@ stays a first-class dialect throughout.
 - [Pools and transactions](#pools-and-transactions)
 - [Examples](#examples)
 - [What the insert runs](#what-the-insert-runs)
+- [What a runner runs](#what-a-runner-runs)
 - [How the core writes SQL](#how-the-core-writes-sql)
 - [Dialect rules](#dialect-rules)
 - [Soft delete](#soft-delete)
@@ -174,6 +178,28 @@ aborts your transaction like any failed statement.
 These statements are plain SQL on whatever connection or transaction they are handed, through GORM's too:
 they bypass GORM's callbacks, hooks and logger, which see none of them.
 
+## What a runner runs
+
+Each job a runner executes meets the same statements, all plain SQL on the pool of the runner's GORM handle
+(`RunnerConfig.DB`, and the one its driver was built on):
+
+| Step | Statement | PostgreSQL | SQLite |
+|---|---|---|---|
+| Claim | a `WITH … FOR UPDATE SKIP LOCKED` CTE and `UPDATE … RETURNING` on PostgreSQL; a `SELECT` then an `UPDATE` of the selected ids in one transaction on SQLite | 1 | 4 (`BEGIN`, `SELECT`, `UPDATE`, `COMMIT`) |
+| Run stub | `INSERT INTO job_runs` of the attempt's eleven columns | 1 | 1 |
+| Lease renewal, each heartbeat | `UPDATE jobs SET leased_until, updated_at` under the fence | 1 | 1 |
+| Progress, when it changed | `UPDATE job_runs SET progress, progress_at` by id | 1 | 1 |
+| Finalize | in one transaction: the stub's start, the job's state under the fence, the run row and its finish entry | 5 | 6 |
+| State read after a lost claim, with `CooperativeCancel` | `SELECT state FROM jobs` by id | 1 | 1 |
+
+The fence is `id = $1 AND state = 'running' AND lease_token = $2 AND deleted_at IS NULL`: the renewal and the
+finalize touch a job only while it is running under the attempt's own claim ([the contract](CONTRACT.md)). A
+finalize whose claim was lost reads the job's state once more, and one that returns follow-ups or completes a
+barrier writes those through GORM, in the same transaction. `RunUntilIdle` counts the pending jobs after
+each claim that comes back empty, and every `RunnerConfig.QueueStateRefresh` a runner reads its queues'
+pauses and caps from `job_queues`, one statement each. `TestHotPathStatementCounts` pins these counts on both
+dialects.
+
 ## How the core writes SQL
 
 Every statement the runtime runs on the executor is written out by hand, next to the code that runs it: a Go
@@ -296,6 +322,12 @@ callbacks and plugins don't see them. To trace them, use a driver-level tracer (
 statement, GORM's PostgreSQL driver included), and go-flywheel's observers or `flywheelotel` for jobs. A
 handle opened with `PrepareStmt` wraps its pool in a GORM type of its own: take the pool from `gdb.DB()`.
 
+**A runner's handle is used the same way.** The statements of [What a runner runs](#what-a-runner-runs) go
+to the pool of the handle in `RunnerConfig.DB` and of the one the driver was built on, not through GORM, so
+GORM's logger, callbacks and plugins see none of them: a plugin that routes reads to a replica, for one,
+doesn't route the heartbeat's read, which goes to the handle's own pool. The claim's and the finalize's
+transactions are still begun through GORM, so a SQLite DSN's `_txlock=immediate` applies to them.
+
 ## Writing an adapter
 
 An adapter is any value with the three `Executor` methods, plus `DialectProvider` on SQLite and `Beginner`
@@ -357,8 +389,10 @@ verify, not a behavior change hidden in a rewrite:
     every one passes through a wrapper that formats those two types on SQLite, and only those (a
     `sql.NullTime` would reach the driver unformatted), while PostgreSQL gets the time value its
     `timestamptz` needs.
-- **Count and explain.** Compare the statements each call sends before and after (pgx's `QueryTracer` counts
-  both), and `EXPLAIN` any statement on the claim, lease or finalize path.
+- **Count and explain.** Compare the statements each call sends before and after. A counting wrapper around
+  the handle's connection pool sees GORM's statements and the executor's alike, transactions included, on
+  both dialects (`TestHotPathStatementCounts` is one); pgx's `QueryTracer` counts both on PostgreSQL. `EXPLAIN`
+  any statement on the claim, lease or finalize path.
 
 ## The schema in SQL files
 

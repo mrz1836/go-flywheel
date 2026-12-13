@@ -41,8 +41,13 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"driver.go crashStaleStubs": {
 			unscoped: "the job ids come from the reclaim, which already left soft-deleted jobs out",
 		},
+		"driver.go finalizeFenceSQL":                       {filters: true},
+		"driver.go liveJobStateSQL":                        {filters: true},
+		"driver.go renewLeaseSQL":                          {filters: true},
 		"driver_postgres.go postgresDriver.Dequeue":        {filters: true},
 		"driver_postgres.go postgresDriver.reclaimExpired": {filters: true},
+		"driver_sqlite.go leaseClaimed":                    {filters: true},
+		"driver_sqlite.go selectClaimable":                 {filters: true},
 		"health.go RecentFailures": {
 			unscoped: "the job ids come from a read of failed jobs scoped to live ones",
 		},
@@ -50,6 +55,7 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"replay.go activeKeyHeld": {
 			unscoped: "jobs_unique_active_key has no deleted_at condition, so a soft-deleted holder still blocks",
 		},
+		"runner.go Runner.pendingCount": {filters: true},
 		"seed.go seedJobSQL": {
 			unscoped: "a soft-deleted job's history can still be seeded, as before the executor path",
 		},

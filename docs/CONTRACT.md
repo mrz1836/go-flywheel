@@ -28,12 +28,13 @@ every attempt ends after `max_attempts` crashes rather than looping. With `Drive
 also discards a job on its `MaxCrashes`-th crash, counted over the job's life, whatever attempts remain.
 
 **A fence bounds a finalize: only the attempt holding the current claim advances the job's state.** Each
-claim mints a lease token, and the finalize's state update is scoped to `id = ? AND lease_token = ?`. If
-the job was reclaimed (by a sweep) or moved (by a cancel) while the attempt ran, the token no longer
-matches, the update touches no row, and the attempt's outcome is *discarded* rather than racing the new
-claim. Whichever attempt holds the lease wins; the other does not silently overwrite it. The discarded
-attempt is still recorded: its `job_runs` row carries its real outcome with `superseded = true`, a
-durable trace of the double execution beyond the `SupersedeEvent` an observer sees.
+claim mints a lease token, and the finalize's state update is scoped to the job and that token:
+`id = $1 AND state = 'running' AND lease_token = $2 AND deleted_at IS NULL`. If the job was reclaimed
+(by a sweep) or moved (by a cancel) while the attempt ran, the token no longer matches, the update
+touches no row, and the attempt's outcome is *discarded* rather than racing the new claim. Whichever
+attempt holds the lease wins; the other does not silently overwrite it. The discarded attempt is still
+recorded: its `job_runs` row carries its real outcome with `superseded = true`, a durable trace of the
+double execution beyond the `SupersedeEvent` an observer sees.
 
 **A retry or a replay never starts a job while its attempt still runs.** `RetryJob` and
 `RetryJobWithOptions` refuse a running job with `ErrJobRunning`, and with `Force` they also refuse a

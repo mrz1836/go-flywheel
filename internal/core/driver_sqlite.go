@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -224,10 +225,11 @@ func (d *sqliteDriver) earlierCrashes(ctx context.Context, tx *gorm.DB, rows []r
 }
 
 // Dequeue claims up to limit ready jobs. SQLite has no SKIP LOCKED, so the
-// claim is a SELECT of the highest-priority rows followed by an UPDATE of their
-// ids, both inside one transaction.
-//
-//nolint:gocognit,gocyclo // the select-then-claim transaction is one cohesive unit
+// claim is a SELECT of the highest-priority rows (selectClaimable) followed by
+// an UPDATE of their ids (leaseClaimed), both inside one transaction. GORM
+// opens it (gormTx), so a connection opened with _txlock=immediate takes the
+// write lock at BEGIN, before the SELECT, and the claim never has to upgrade a
+// read lock another connection could be holding.
 func (d *sqliteDriver) Dequeue(
 	ctx context.Context, queues []string, class ExecutorClass, claimAny bool, limit int, lease time.Duration,
 ) ([]RawJob, error) {
@@ -236,24 +238,14 @@ func (d *sqliteDriver) Dequeue(
 	}
 
 	var claimed []RawJob
-	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := gormTx(ctx, d.db, func(ex Executor) error {
 		now := models.ClockFrom(ctx).Now(ctx)
 		// One token per claim call, stamped on every row in the batch. See
 		// RawJob.LeaseToken for why per-row generation would buy nothing.
 		token := models.NewID()
 
-		query := tx.Model(&jobRow{}).
-			Where("state IN ?", claimableStates).
-			Where("scheduled_at <= ?", now).
-			Where("queue IN ?", queues).
-			Order("priority, scheduled_at").
-			Limit(limit)
-		if !claimAny {
-			query = query.Where("executor_class IN ?", []string{string(class), ""})
-		}
-
-		var rows []jobRow
-		if err := query.Find(&rows).Error; err != nil {
+		rows, err := selectClaimable(ctx, ex, queues, class, claimAny, limit, now)
+		if err != nil {
 			return fmt.Errorf("select claimable jobs: %w", err)
 		}
 		if len(rows) == 0 {
@@ -264,13 +256,7 @@ func (d *sqliteDriver) Dequeue(
 		for i := range rows {
 			ids[i] = rows[i].ID
 		}
-		if err := tx.Model(&jobRow{}).Where("id IN ?", ids).Updates(map[string]any{
-			"state":        string(StateRunning),
-			"attempt":      gorm.Expr("attempt + 1"),
-			"leased_until": now.Add(lease),
-			"lease_token":  token,
-			"updated_at":   now,
-		}).Error; err != nil {
+		if err := leaseClaimed(ctx, ex, ids, now.Add(lease), token, now); err != nil {
 			return fmt.Errorf("claim jobs: %w", err)
 		}
 
@@ -290,4 +276,59 @@ func (d *sqliteDriver) Dequeue(
 		return nil, fmt.Errorf("jobs: sqlite dequeue: %w", err)
 	}
 	return claimed, nil
+}
+
+// selectClaimable reads up to limit claimable jobs on ex, highest priority
+// first, and closes its rows before it returns, so the claim's UPDATE can run
+// on the same transaction:
+//
+//	SELECT <claimedColumns> FROM jobs
+//	WHERE state IN ($1,$2,$3) AND scheduled_at <= $4 AND queue IN ($5,…)
+//	  [AND executor_class IN ($n,$m)] AND deleted_at IS NULL
+//	ORDER BY priority, scheduled_at LIMIT <limit>
+//
+// The claimable states and the class pair (the runner's class, and the empty
+// class a job any class may run carries) are bound, and the limit is written
+// into the text, as GORM built the statement.
+func selectClaimable(
+	ctx context.Context, ex Executor, queues []string, class ExecutorClass, claimAny bool, limit int, now time.Time,
+) ([]jobRow, error) {
+	var a sqlArgs
+	where := "state IN " + a.bindList(claimableStates) +
+		" AND scheduled_at <= " + a.bind(now) +
+		" AND queue IN " + a.bindList(queues)
+	if !claimAny {
+		where += " AND executor_class IN " + a.bindList([]string{string(class), ""})
+	}
+	rows, err := ex.Query(ctx, "SELECT "+claimedColumns+" FROM jobs WHERE "+where+
+		" AND deleted_at IS NULL ORDER BY priority, scheduled_at LIMIT "+strconv.Itoa(limit), a.vals...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []jobRow
+	for rows.Next() {
+		r, err := scanClaimedRow(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
+}
+
+// leaseClaimed claims and leases the jobs with the given ids, on ex:
+//
+//	UPDATE jobs SET state = 'running', attempt = attempt + 1,
+//	  leased_until = $1, lease_token = $2, updated_at = $3
+//	WHERE id IN ($4,…) AND deleted_at IS NULL
+func leaseClaimed(ctx context.Context, ex Executor, ids []string, until time.Time, token string, now time.Time) error {
+	var a sqlArgs
+	_, err := ex.Exec(ctx, "UPDATE jobs SET state = 'running', attempt = attempt + 1, leased_until = "+a.bind(until)+
+		", lease_token = "+a.bind(token)+", updated_at = "+a.bind(now)+
+		" WHERE id IN "+a.bindList(ids)+" AND deleted_at IS NULL", a.vals...)
+	return err
 }

@@ -1264,11 +1264,19 @@ func (r *Runner) stopped(untilIdle bool, err error) error {
 	return fmt.Errorf("jobs: runner stopped: %w", err)
 }
 
-// pendingCount reports how many jobs are still in a non-terminal state.
+// pendingCount reports how many jobs are still in a non-terminal state, leaving
+// soft-deleted jobs out. It is one count on the executor over RunnerConfig.DB:
+//
+//	SELECT count(*) FROM jobs WHERE state IN ($1,…) AND deleted_at IS NULL
 func (r *Runner) pendingCount(ctx context.Context) (int64, error) {
+	ex, err := bridgeGORM(r.cfg.DB)
+	if err != nil {
+		return 0, fmt.Errorf("jobs: count pending: %w", err)
+	}
+	var a sqlArgs
 	var count int64
-	if err := r.cfg.DB.WithContext(ctx).Model(&jobRow{}).
-		Where("state IN ?", nonTerminalStates).Count(&count).Error; err != nil {
+	if err := ex.QueryRow(ctx, "SELECT count(*) FROM jobs WHERE state IN "+a.bindList(nonTerminalStates)+
+		" AND deleted_at IS NULL", a.vals...).Scan(&count); err != nil {
 		return 0, fmt.Errorf("jobs: count pending: %w", err)
 	}
 	return count, nil

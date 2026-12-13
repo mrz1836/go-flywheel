@@ -1,0 +1,124 @@
+# Round log of the claim-and-finalize before/after benchmarks (docs/BENCHMARKS.md).
+# Each line is a run's start or end, with the machine's 1-, 5- and 15-minute load averages.
+# Other work on the machine pushed its load average as high as 123 during the first per-call
+# set ("calls") and drain rounds 1 and 2. The per-call set was re-run ("calls(rerun)") and the
+# tables use the re-run; they leave drain rounds 1 and 2 out and use rounds 3-8 and the
+# heartbeat-only rounds, all at a 1-minute load average under 25.
+
+22:52:23 calls before start load: 7.35 29.67 24.45
+22:52:58 calls before end load: 26.13 31.81 25.44
+22:52:58 calls after start load: 26.13 31.81 25.44
+22:53:32 calls after end load: 41.80 35.09 26.89
+22:53:32 calls after start load: 41.80 35.09 26.89
+22:54:29 calls after end load: 83.00 45.81 31.27
+22:54:29 calls before start load: 83.00 45.81 31.27
+22:55:19 calls before end load: 89.80 53.19 34.82
+22:55:19 calls before start load: 89.80 53.19 34.82
+22:56:33 calls before end load: 123.52 70.54 42.88
+22:56:33 calls after start load: 123.52 70.54 42.88
+22:57:36 calls after end load: 93.56 70.66 44.75
+22:57:36 calls after start load: 93.56 70.66 44.75
+22:58:28 calls after end load: 83.82 71.38 46.61
+22:58:28 calls before start load: 83.82 71.38 46.61
+22:59:18 calls before end load: 77.67 71.34 47.99
+22:59:18 calls before start load: 77.67 71.34 47.99
+23:00:24 calls before end load: 78.05 73.22 50.43
+23:00:24 calls after start load: 78.05 73.22 50.43
+23:01:45 calls after end load: 91.15 77.65 54.13
+23:01:45 calls after start load: 91.15 77.65 54.13
+23:02:51 calls after end load: 74.84 75.46 55.02
+23:02:51 calls before start load: 74.84 75.46 55.02
+23:04:06 calls before end load: 66.72 71.88 55.33
+23:04:06 drain round 1
+23:04:06 drain before start load: 66.72 71.88 55.33
+23:11:40 drain before end load: 25.87 70.52 64.84
+23:11:40 drain after start load: 25.87 70.52 64.84
+23:15:13 drain after end load: 45.03 55.08 58.97
+23:15:13 drain round 2
+23:15:13 drain after start load: 45.03 55.08 58.97
+23:21:34 drain after end load: 21.87 62.45 64.46
+23:21:34 drain before start load: 21.87 62.45 64.46
+23:23:45 drain before end load: 7.90 43.31 56.55
+23:23:45 drain round 3
+23:23:45 drain before start load: 7.90 43.31 56.55
+23:25:58 drain before end load: 9.26 31.41 49.85
+23:25:58 drain after start load: 9.26 31.41 49.85
+23:28:19 drain after end load: 6.85 22.15 43.31
+23:28:19 drain round 4
+23:28:19 drain after start load: 6.85 22.15 43.31
+23:30:36 drain after end load: 8.39 17.90 38.53
+23:30:36 drain before start load: 8.39 17.90 38.53
+23:32:49 drain before end load: 6.20 14.47 34.18
+23:32:49 drain round 5
+23:32:49 drain before start load: 6.20 14.47 34.18
+23:34:59 drain before end load: 9.47 13.34 30.98
+23:34:59 drain after start load: 9.47 13.34 30.98
+23:37:16 drain after end load: 13.40 12.73 28.11
+23:37:16 drain round 6
+23:37:16 drain after start load: 13.40 12.73 28.11
+23:39:42 drain after end load: 8.64 12.17 25.55
+23:39:42 drain before start load: 8.64 12.17 25.55
+23:42:10 drain before end load: 19.36 14.11 24.10
+23:42:10 done
+23:42:35 rerun start
+23:42:35 calls(rerun) before start load: 16.00 13.72 23.67
+23:42:50 calls(rerun) before end load: 13.88 13.36 23.36
+23:42:50 calls(rerun) after start load: 13.88 13.36 23.36
+23:43:02 calls(rerun) after end load: 12.89 13.16 23.18
+23:43:02 calls(rerun) after start load: 12.89 13.16 23.18
+23:43:16 calls(rerun) after end load: 11.21 12.78 22.86
+23:43:16 calls(rerun) before start load: 11.21 12.78 22.86
+23:43:31 calls(rerun) before end load: 9.69 12.37 22.54
+23:43:31 calls(rerun) before start load: 9.69 12.37 22.54
+23:43:46 calls(rerun) before end load: 9.74 12.24 22.31
+23:43:46 calls(rerun) after start load: 9.74 12.24 22.31
+23:43:58 calls(rerun) after end load: 8.62 11.86 22.00
+23:43:58 calls(rerun) after start load: 8.62 11.86 22.00
+23:44:10 calls(rerun) after end load: 7.83 11.59 21.79
+23:44:10 calls(rerun) before start load: 7.83 11.59 21.79
+23:44:25 calls(rerun) before end load: 8.81 11.62 21.62
+23:44:25 calls(rerun) before start load: 8.81 11.62 21.62
+23:44:39 calls(rerun) before end load: 7.78 11.26 21.32
+23:44:39 calls(rerun) after start load: 7.78 11.26 21.32
+23:44:52 calls(rerun) after end load: 7.19 11.02 21.12
+23:44:52 calls(rerun) after start load: 7.19 11.02 21.12
+23:45:05 calls(rerun) after end load: 7.20 10.84 20.87
+23:45:05 calls(rerun) before start load: 7.20 10.84 20.87
+23:45:18 calls(rerun) before end load: 7.10 10.70 20.71
+23:45:18 drain round 7
+23:45:18 drain before start load: 7.10 10.70 20.71
+23:47:37 drain before end load: 4.08 8.81 18.48
+23:47:37 drain after start load: 4.08 8.81 18.48
+23:49:58 drain after end load: 7.73 9.26 17.25
+23:49:58 drain round 8
+23:49:58 drain after start load: 7.73 9.26 17.25
+23:52:38 drain after end load: 24.29 14.45 17.91
+23:52:38 drain before start load: 24.29 14.45 17.91
+23:54:58 drain before end load: 13.77 13.61 17.04
+23:54:58 done
+23:56:20 heartbeat-only rounds start
+23:56:20 heartbeat before start load: 7.04 11.64 15.96
+23:58:10 heartbeat before end load: 12.86 13.77 16.37
+23:58:10 heartbeat after start load: 12.86 13.77 16.37
+23:59:51 heartbeat after end load: 5.48 10.78 14.91
+23:59:51 heartbeat after start load: 5.48 10.78 14.91
+00:01:40 heartbeat after end load: 6.64 9.15 13.74
+00:01:40 heartbeat before start load: 6.64 9.15 13.74
+00:03:30 heartbeat before end load: 7.98 9.26 13.24
+00:03:30 heartbeat before start load: 7.98 9.26 13.24
+00:05:18 heartbeat before end load: 7.12 8.71 12.57
+00:05:19 heartbeat after start load: 7.12 8.71 12.57
+00:07:05 heartbeat after end load: 12.34 9.82 12.52
+00:07:05 heartbeat after start load: 12.34 9.82 12.52
+00:08:45 heartbeat after end load: 6.94 8.63 11.76
+00:08:45 heartbeat before start load: 6.94 8.63 11.76
+00:10:22 heartbeat before end load: 6.18 7.96 11.17
+00:10:22 heartbeat before start load: 6.18 7.96 11.17
+00:11:58 heartbeat before end load: 5.55 7.23 10.54
+00:11:58 heartbeat after start load: 5.55 7.23 10.54
+00:13:35 heartbeat after end load: 6.99 7.33 10.21
+00:13:35 heartbeat after start load: 6.99 7.33 10.21
+00:15:15 heartbeat after end load: 10.45 8.13 10.20
+00:15:15 heartbeat before start load: 10.45 8.13 10.20
+00:16:52 heartbeat before end load: 5.67 7.08 9.56
+00:16:52 done

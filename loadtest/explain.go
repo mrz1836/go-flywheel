@@ -345,19 +345,16 @@ type ExplainReport struct {
 	Notes      []string           `json:"notes,omitempty"`
 }
 
-// claimSQLRecorder is a gorm logger that keeps the last statement it traced.
+// claimSQLRecorder is a gorm logger that keeps every statement it traced.
 //
 // GORM hands Trace a closure returning the final SQL with bind values already
 // interpolated by Dialector.Explain, which is directly re-executable — so this
-// is how the tool explains the query the driver actually emits without the
-// driver growing a seam to expose it. The claim SQL lives once, inside an
-// unexported method; re-typing it here would be the same class of mistake as a
-// hand-copied index list.
+// is how the tool explains a read the runtime still builds through GORM (the
+// progress rollup's, the stats reads) without the runtime growing a seam to
+// expose it. Those statements live once, inside unexported functions; re-typing
+// them here would be the same class of mistake as a hand-copied index list.
 type claimSQLRecorder struct {
-	sql string
-	// all accumulates every statement, in order, for a caller that emits more than
-	// one per capture — the progress rollup runs several reads. captureClaimSQL
-	// still reads sql, the last one, which is all a single-Dequeue capture needs.
+	// all accumulates every statement, in order: a capture can run several.
 	all []string
 }
 
@@ -370,48 +367,48 @@ func (r *claimSQLRecorder) Info(context.Context, string, ...any)  {}
 func (r *claimSQLRecorder) Warn(context.Context, string, ...any)  {}
 func (r *claimSQLRecorder) Error(context.Context, string, ...any) {}
 
-// Trace records the statement, both as the last one seen and appended to the full
-// list. A single-Dequeue capture reads sql; a multi-statement capture reads all.
+// Trace records the statement.
 func (r *claimSQLRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
 	sql, _ := fc()
-	r.sql = sql
 	r.all = append(r.all, sql)
 }
 
 // captureClaimSQL runs one Dequeue through the real PostgreSQL driver and
-// returns the statement it emitted.
+// returns the statement it emitted, with its bind values interpolated.
 //
 // The call runs inside a transaction that is always rolled back. That is not
 // tidiness: Dequeue is an UPDATE, and a capture that committed would claim rows
 // out of the table the matrix is about to measure against.
+//
+// The statement is taken where it leaves for the database: the transaction's
+// connection is wrapped in a statementCapture for the call. The claim lives
+// once, inside an unexported method, so this is how the tool explains the
+// query the driver actually sends without the driver growing a seam to expose
+// it. The dialector then interpolates the bind values, the rendering GORM's
+// logger gives a statement, so the result is directly re-executable.
 func captureClaimSQL(
 	ctx context.Context, db *gorm.DB, queues []string, class string, claimAny bool, limit int, lease time.Duration,
 ) (string, error) {
-	rec := &claimSQLRecorder{}
-
-	// The pool passed here is the capture pool, opened for this purpose alone, so
-	// swapping its logger cannot affect anything else the run does.
-	prev := db.Logger
-	db.Logger = rec
-	defer func() { db.Logger = prev }()
-
 	tx := db.WithContext(ctx).Begin()
 	if tx.Error != nil {
 		return "", fmt.Errorf("loadtest: begin capture transaction: %w", tx.Error)
 	}
+	capture := &statementCapture{ConnPool: tx.Statement.ConnPool}
+	tx.Statement.ConnPool = capture
 	_, dequeueErr := flywheel.NewPostgresDriver(tx).Dequeue(
 		ctx, queues, flywheel.ExecutorClass(class), claimAny, limit, lease,
 	)
+	tx.Statement.ConnPool = capture.ConnPool
 	if err := tx.Rollback().Error; err != nil {
 		return "", fmt.Errorf("loadtest: roll back capture transaction: %w", err)
 	}
 	if dequeueErr != nil {
 		return "", fmt.Errorf("loadtest: capture claim SQL: %w", dequeueErr)
 	}
-	if strings.TrimSpace(rec.sql) == "" {
-		return "", fmt.Errorf("loadtest: %w: the driver traced no statement", ErrClaimSQLUnrecognized)
+	if strings.TrimSpace(capture.query) == "" {
+		return "", fmt.Errorf("loadtest: %w: the driver sent no statement", ErrClaimSQLUnrecognized)
 	}
-	return pinLeaseToken(rec.sql), nil
+	return pinLeaseToken(db.Explain(capture.query, capture.args...)), nil
 }
 
 // pinnedLeaseToken is the value every captured statement's lease_token is

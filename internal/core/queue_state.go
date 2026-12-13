@@ -47,8 +47,9 @@ func (r *Runner) queueStateRefresh() time.Duration {
 // claimable returns the queues the Runner claims from now: its configured
 // queues without the ones an operator paused, in configuration order. It reads
 // the queue state at most once per refresh, when one has passed since its last
-// attempt — one primary-key read of job_queues over the Runner's queues, which
-// returns the paused set and the concurrency caps — and applies the smallest
+// attempt — one primary-key read of job_queues over the Runner's queues
+// (readQueueStates, on RunnerConfig.DB), which returns the paused set and the
+// concurrency caps — and applies the smallest
 // cap among its queues as the pool's limit, or Concurrency with none. A read
 // that fails keeps the set and the limit the last successful one left, and
 // warns once for the streak; until a read succeeds, every configured queue is
@@ -64,9 +65,11 @@ func (r *Runner) claimable(ctx context.Context) []string {
 	defer s.mu.Unlock()
 	if now := time.Now(); s.lastTry.IsZero() || now.Sub(s.lastTry) >= refresh {
 		s.lastTry = now
+		ex, err := bridgeGORM(r.cfg.DB)
 		var rows []jobQueueRow
-		err := r.cfg.DB.WithContext(ctx).Model(&jobQueueRow{}).Select("queue", "paused_at", "max_concurrency").
-			Where("queue IN ?", r.cfg.Queues).Find(&rows).Error
+		if err == nil {
+			rows, err = readQueueStates(ctx, ex, r.cfg.Queues)
+		}
 		switch {
 		case err != nil && ctx.Err() == nil:
 			if !s.failing {
@@ -100,6 +103,29 @@ func (r *Runner) claimable(ctx context.Context) []string {
 		return r.cfg.Queues
 	}
 	return slices.DeleteFunc(slices.Clone(r.cfg.Queues), func(q string) bool { return s.paused[q] })
+}
+
+// readQueueStates reads the pause and the concurrency cap of each of queues that
+// has a job_queues row, in one read by primary key, on ex:
+//
+//	SELECT queue, paused_at, max_concurrency FROM job_queues WHERE queue IN ($1,…)
+func readQueueStates(ctx context.Context, ex Executor, queues []string) ([]jobQueueRow, error) {
+	var a sqlArgs
+	rows, err := ex.Query(ctx,
+		"SELECT queue, paused_at, max_concurrency FROM job_queues WHERE queue IN "+a.bindList(queues), a.vals...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []jobQueueRow
+	for rows.Next() {
+		var row jobQueueRow
+		if err := rows.Scan(&row.Queue, &row.PausedAt, &row.MaxConcurrency); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
 }
 
 // untilQueueStateRefresh is how long until the Runner reads the queue state

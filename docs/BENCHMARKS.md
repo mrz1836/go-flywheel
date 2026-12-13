@@ -311,11 +311,11 @@ The 100k plans above were captured by hand in `psql`, which is fine for a findin
 choose a fix by. `loadtest/cmd/explain` does it reproducibly and at depth. It does not contain a copy
 of the claim SQL — the statement lives once, built by `fmt.Sprintf` inside an unexported driver method,
 and a re-typed copy would drift from the runtime silently. Instead the tool **captures what the driver
-emits**: it opens a pool with a recording `gorm/logger.Interface`, calls `Dequeue` inside a transaction,
-takes the SQL back out of `Trace` with its bind values already interpolated, rolls the transaction back,
-and `EXPLAIN (ANALYZE, BUFFERS)`-es that string. Every candidate spelling is derived from the captured
-statement by one documented `strings.Replace`, so everything except the clause under test is
-byte-identical.
+sends**: it calls `Dequeue` inside a transaction whose connection records each statement with its bind
+values, interpolates the values with GORM's PostgreSQL dialector (the rendering GORM's logger gives a
+statement), rolls the transaction back, and `EXPLAIN (ANALYZE, BUFFERS)`-es that string. Every candidate
+spelling is derived from the captured statement by one documented `strings.Replace`, so everything except
+the clause under test is byte-identical.
 
 ```bash
 go run -tags=loadtest ./loadtest/cmd/explain \
@@ -1899,6 +1899,112 @@ these two last:
 go run -tags=loadtest ./loadtest/cmd/explain -dsn "$FLYWHEEL_LOADTEST_DATABASE_URL" -query stats \
   -jobs 1000000 -timeout 90m -out docs/benchmarks/retention-rules-1m.txt
 ```
+
+<br/>
+
+## The claim and finalize path as plain SQL
+
+The statements a runner sends for each job — the claim, the run stub, lease renewals and progress, the
+finalize's own statements, the heartbeat's state read, the queue-state read and `RunUntilIdle`'s pending
+count — moved from GORM's builder to plain SQL on the executor
+([What a runner runs](DATABASE.md#what-a-runner-runs)). The statements are the same, apart from GORM's
+default transaction around a single write, so the measurable difference is what building them cost:
+**allocations per job fell by about 42 % and bytes per job by about 64 % on PostgreSQL, the run stub and a
+lease renewal got 32–46 % faster per call, and drain throughput, which the database bounds, did not drop.**
+
+**Statements per call,** pinned by `TestHotPathStatementCounts` on both dialects, transactions included:
+
+| Call | PostgreSQL before → after | SQLite before → after |
+|---|---|---|
+| Claim | 1 → 1 | 4 → 4 (`BEGIN`, `SELECT`, `UPDATE`, `COMMIT`) |
+| Run stub | 3 → 1 | 3 → 1 |
+| Lease renewal | 3 → 1 | 3 → 1 |
+| Progress write | 3 → 1 | 3 → 1 |
+| Finalize, success | 5 → 5 | 6 → 6 |
+| State read after a lost claim, queue-state read, pending count | 1 → 1 each | 1 → 1 each |
+
+The three statements were GORM's default transaction: a `BEGIN` and a `COMMIT` around one `INSERT` or
+`UPDATE`. A job that finishes within one heartbeat now costs 6 statements on PostgreSQL where it cost 8, plus
+its share of a claim, and 7 on SQLite where it cost 9, plus its share of a 4-statement claim; each renewal and
+each progress write costs 1 where it cost 3. A host whose GORM handle sets `SkipDefaultTransaction`, as the
+load harness does, already sent one.
+
+**Per call.** `BenchmarkHotPathCalls`, a claim of 32 jobs, a run stub, a renewal and a finalize, each on rows
+seeded before the timer, 1,000 calls per sample, six samples per side, through `benchstat` (medians; `~` is no
+significant difference). Its database is a plain GORM handle, so the before column pays the default
+transaction:
+
+| SQLite (file, WAL, `_txlock=immediate`) | Time before → after | Bytes before → after | Allocations before → after |
+|---|---|---|---|
+| Claim of 32 | 6.75 → 6.57 ms (~) | 111.4 → 86.3 KiB | 2,601 → 1,513 |
+| Run stub | 54.9 → 36.0 µs (−35 %) | 12.7 → 1.6 KiB | 118 → 31 |
+| Lease renewal | 43.0 → 29.3 µs (−32 %) | 8.3 KiB → 800 B | 94 → 22 |
+| Finalize | 134.0 → 115.6 µs (−14 %) | 24.8 → 8.9 KiB | 282 → 170 |
+
+| PostgreSQL | Time before → after | Bytes before → after | Allocations before → after |
+|---|---|---|---|
+| Claim of 32 | not resolvable (below) | 76.5 → 38.0 KiB | 1,181 → 704 |
+| Run stub | 226.3 → 140.7 µs (−38 %) | 13.1 → 1.2 KiB | 116 → 21 |
+| Lease renewal | 218.0 → 118.0 µs (−46 %) | 8.4 KiB → 584 B | 93 → 14 |
+| Finalize | 440.4 → 427.0 µs (~) | 20.3 → 8.4 KiB | 230 → 143 |
+
+The PostgreSQL claim's samples fall in two groups on both sides, 1.1–1.2 ms and 2.5–3.7 ms, by the state of
+a schema seeded with 32,000 jobs moments earlier, so its time difference is not resolvable here; its
+allocations are exact. The SQLite claim of 32 takes about 6.5 ms over 32,000 jobs because it reads the whole
+table: it binds its three states as values, as GORM bound them, and SQLite uses a partial index only when a
+query's `WHERE` spells the index's own condition, `jobs_ready`'s `state IN ('available', 'retryable',
+'scheduled')`. This change keeps the statement as it was; writing the states as literals, as the PostgreSQL
+claim does, is a change of its own.
+
+**Drains.** `BenchmarkClaim100k`, `BenchmarkFinalize100k` and `BenchmarkDrainWithHeartbeatOn`, 100,000 jobs
+each, six samples per side, through `benchstat`. Allocations and bytes are the whole process's, harness
+included, divided by 100,000:
+
+| Drain | Jobs/s before → after | Allocations per job | Bytes per job |
+|---|---|---|---|
+| `Claim100k` (no work) | 5,749 → 6,010 (+4.5 %) | 446 → 258 | 45.7 → 16.5 KB |
+| `Finalize100k` (1 ms of work) | 5,872 → 5,963 (~) | 456 → 265 | 47.1 → 17.0 KB |
+| `DrainWithHeartbeatOn` (25 ms, 1 s lease) | 1,028 → 1,000 (~, 12 samples) | 496 → 281 | 54.4 → 17.9 KB |
+
+Claim and finalize p99 did not move within the harness's histogram buckets (3.1 and 6.3 ms) in any drain.
+The drains run on a pool with `SkipDefaultTransaction`, so they sent one statement per write before and
+after; what changed is the client's work per statement, and the database bounds the throughput.
+
+`DrainWithHeartbeatOn` has twelve samples. In the six drain rounds its median after was 5 % lower, inside
+its own spread (p = 0.08), so it ran six more rounds alone, interleaved the same way, in which after was 2 %
+ahead (p = 0.82). Over all twelve the difference is not significant (p = 0.25).
+
+**Environment.** Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3 (arm64); Go 1.27.5; PostgreSQL 17.12
+(Homebrew) on the same machine, with the parameters of [Environment](#environment). Before is `d43ab73`
+with this change's tests and `BenchmarkHotPathCalls` added; after is this change. Each side was built once,
+and the runs alternated, before then after, then after then before. **The machine was shared**: other work
+pushed its load average as high as 123 during the first per-call set and the first two drain rounds. The
+per-call set was re-run at a load average of 7–16, and the drains took two more rounds; the tables use only
+runs at a load average under 25. The round log records the load before and after every run, and the drain
+files hold all eight rounds.
+
+```bash
+# Build each side once, at its commit, from the module root:
+go test -c -o core.test ./internal/core
+go test -c -tags=integration -o core-pg.test ./internal/core
+go test -c -tags=loadtest -o loadtest.test ./loadtest
+# Then, per round and side (the binaries run from their package's directory):
+./core.test -test.run '^$' -test.bench 'BenchmarkHotPathCalls$' -test.benchtime 1000x -test.benchmem
+FLYWHEEL_TEST_DATABASE_URL=... ./core-pg.test -test.run '^$' \
+  -test.bench 'BenchmarkHotPathCallsPostgres$' -test.benchtime 1000x -test.benchmem
+FLYWHEEL_LOADTEST_DATABASE_URL=... ./loadtest.test -test.run '^$' \
+  -test.bench 'BenchmarkClaim100k$|BenchmarkFinalize100k$|BenchmarkDrainWithHeartbeatOn$' -test.benchmem
+benchstat before=<before outputs> after=<after outputs>
+```
+
+Raw outputs: [`claim-finalize-sql-calls-before.txt`](benchmarks/claim-finalize-sql-calls-before.txt),
+[`claim-finalize-sql-calls-after.txt`](benchmarks/claim-finalize-sql-calls-after.txt),
+[`claim-finalize-sql-drains-before.txt`](benchmarks/claim-finalize-sql-drains-before.txt),
+[`claim-finalize-sql-drains-after.txt`](benchmarks/claim-finalize-sql-drains-after.txt), the heartbeat drain's
+own rounds, [`claim-finalize-sql-heartbeat-before.txt`](benchmarks/claim-finalize-sql-heartbeat-before.txt) and
+[`claim-finalize-sql-heartbeat-after.txt`](benchmarks/claim-finalize-sql-heartbeat-after.txt), the round log
+with the load of each run, [`claim-finalize-sql-rounds.txt`](benchmarks/claim-finalize-sql-rounds.txt), and the
+`benchstat` comparisons, [`claim-finalize-sql-benchstat.txt`](benchmarks/claim-finalize-sql-benchstat.txt).
 
 <br/>
 

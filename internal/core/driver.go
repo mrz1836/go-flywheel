@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -525,6 +526,24 @@ func rawFromRow(r jobRow, attempt int, leaseToken string) (RawJob, error) {
 	}, nil
 }
 
+// claimedColumns are the jobs columns a claim reads back, in the order
+// scanClaimedRow scans them: exactly the ones rawFromRow reads. The PostgreSQL
+// claim names them in its RETURNING list, and the SQLite claim in its SELECT.
+const claimedColumns = `jobs.id, jobs.kind, jobs.queue, jobs.args, jobs.attempt, jobs.max_attempts,
+    jobs.timeout_ms, jobs.parent_job_id, jobs.tags, jobs.created_at, jobs.scheduled_at, jobs.metadata`
+
+// scanClaimedRow scans one row of claimedColumns into a jobRow, by position,
+// with scan, a Rows' or a Row's Scan. The JSON columns go through
+// datatypes.JSON's own Scan, which copies the value whether the driver hands
+// it over as bytes or as text; ids scan into strings, so a uuid id reads as
+// its text.
+func scanClaimedRow(scan func(dest ...any) error) (jobRow, error) {
+	var r jobRow
+	err := scan(&r.ID, &r.Kind, &r.Queue, &r.Args, &r.Attempt, &r.MaxAttempts,
+		&r.TimeoutMs, &r.ParentJobID, &r.Tags, &r.CreatedAt, &r.ScheduledAt, &r.Metadata)
+	return r, err
+}
+
 // truncate caps s at n bytes, cutting on a rune boundary so a multi-byte rune is
 // never split. A raw byte slice would split a straddling rune and leave invalid
 // UTF-8 in the stored error message (corrupting the audit trail, and failing the
@@ -564,10 +583,15 @@ type baseDriver struct {
 // the kind, the queue, and how long this attempt waited for a worker — all of
 // which raw already carries, so they ride on the insert the runtime makes
 // anyway rather than costing a statement.
+//
+// The row is newRunRow's — a zero startedAt is the context clock's now, and
+// every time is stamped in UTC — written by one statement, insertRunStubSQL,
+// on the executor over the driver's handle. It opens no transaction: a single
+// insert commits whole or not at all.
 func (d *baseDriver) InsertRunStub(
 	ctx context.Context, runID string, raw RawJob, startedAt time.Time, class ExecutorClass, execID string,
 ) error {
-	row := jobRunRow{
+	row, err := newRunRow(ctx, jobRunRow{
 		ID:            runID,
 		JobID:         raw.ID,
 		Attempt:       raw.Attempt,
@@ -579,12 +603,27 @@ func (d *baseDriver) InsertRunStub(
 		Outcome:       string(OutcomeStarted),
 		QueueWaitMs:   queueWaitMs(raw.ScheduledAt, startedAt),
 		CreatedAt:     startedAt,
+	})
+	if err != nil {
+		return fmt.Errorf("jobs: insert run stub: %w", models.WrapDBError(err))
 	}
-	if err := d.db.WithContext(ctx).Create(&row).Error; err != nil {
+	ex, err := bridgeGORM(d.db)
+	if err != nil {
+		return fmt.Errorf("jobs: insert run stub: %w", err)
+	}
+	if _, err := ex.Exec(ctx, insertRunStubSQL,
+		row.ID, row.JobID, row.Attempt, row.Kind, row.Queue, row.ExecutorClass, row.ExecutorID,
+		row.StartedAt, row.Outcome, row.QueueWaitMs, row.CreatedAt,
+	); err != nil {
 		return fmt.Errorf("jobs: insert run stub: %w", models.WrapDBError(err))
 	}
 	return nil
 }
+
+// insertRunStubSQL writes a run stub's eleven columns. Every column it leaves
+// out is NULL or the column's default: enqueued_children 0, superseded false.
+const insertRunStubSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue, executor_class, executor_id, ` +
+	`started_at, outcome, queue_wait_ms, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
 
 // queueWaitMs is how long an attempt waited for a worker, as job_runs records it:
 // queueWaitOf in whole milliseconds, nil when the wait is unknown.
@@ -631,7 +670,7 @@ func jobFinalizeUpdate(plan finalizePlan, finishedAt time.Time) map[string]any {
 		upd["finalized_at"] = *plan.finalizedAt
 	}
 	if plan.maxAttemptsDelta != 0 {
-		upd["max_attempts"] = gorm.Expr("max_attempts + ?", plan.maxAttemptsDelta)
+		upd["max_attempts"] = sqlExpr{sql: "max_attempts + %s", arg: plan.maxAttemptsDelta}
 	}
 	return upd
 }
@@ -666,7 +705,7 @@ func runFinalizeUpdate(
 ) (map[string]any, error) {
 	upd := map[string]any{
 		"outcome":           string(plan.runOutcome),
-		"finished_at":       gorm.Expr("COALESCE(finished_at, ?)", finishedAt.UTC()),
+		"finished_at":       sqlExpr{sql: "COALESCE(finished_at, %s)", arg: finishedAt.UTC()},
 		"duration_ms":       durationMs,
 		"cost_micros":       result.CostMicros,
 		"enqueued_children": enqueued,
@@ -689,7 +728,7 @@ func runFinalizeUpdate(
 			return nil, err
 		}
 		upd["error_message"] = message
-		upd["error_payload"] = payload
+		upd["error_payload"] = jsonOrNull(payload)
 		if failedOutcome(plan.runOutcome) && plan.errorClass != nil {
 			upd["error_fingerprint"] = fingerprintOf(kind, *plan.errorClass, message, workErr)
 		}
@@ -699,7 +738,7 @@ func runFinalizeUpdate(
 		if err != nil {
 			return nil, err
 		}
-		upd["output"] = out
+		upd["output"] = jsonOrNull(out)
 	}
 	return upd, nil
 }
@@ -784,6 +823,12 @@ func marshalRunOutput(output any, maxBytes int) (datatypes.JSON, error) {
 // to tell: re-deriving the plan on the far side would produce the outcome the
 // attempt *would* have had, which is exactly the wrong answer.
 //
+// Its own statements are plain SQL on the transaction gormTx opens: the stub's
+// start (runStartedSQL), the fenced state advance (finalizeFenceSQL), the state
+// a superseding claim left (liveJobStateSQL), and the run row with its finish
+// entry (finalizeRunRow). The follow-up inserts and the barrier statements run
+// through GORM on the same transaction's handle.
+//
 //nolint:gocognit // one transaction closure with three cohesive steps
 func (d *baseDriver) Finalize(
 	ctx context.Context, raw RawJob, runID string, result Result, workErr error, finishedAt time.Time,
@@ -804,13 +849,16 @@ func (d *baseDriver) Finalize(
 	// its values, so the clock and request id InsertChild reads still resolve.
 	txCtx := context.WithoutCancel(ctx)
 
-	err := d.db.WithContext(txCtx).Transaction(func(tx *gorm.DB) error {
-		var stub jobRunRow
-		if err := tx.Model(&jobRunRow{}).
-			Select("started_at").Where("id = ?", runID).First(&stub).Error; err != nil {
+	err := gormTx(txCtx, d.db, func(ex Executor) error {
+		// The follow-up and barrier statements still run through GORM, on this
+		// transaction's own handle; gormTx always hands out one that has it.
+		tx, _ := gormHandleOf(ex)
+
+		var startedAt time.Time
+		if err := ex.QueryRow(txCtx, runStartedSQL, runID).Scan(&startedAt); err != nil {
 			return fmt.Errorf("jobs: load run stub: %w", err)
 		}
-		durationMs := int(finishedAt.Sub(stub.StartedAt).Milliseconds())
+		durationMs := int(finishedAt.Sub(startedAt).Milliseconds())
 
 		// Scope the state advance to the claim this attempt still holds. A
 		// concurrent CancelJob or a lease-sweep reclaim moves the job out of
@@ -837,15 +885,16 @@ func (d *baseDriver) Finalize(
 				return err
 			}
 			upd["barrier_kind"] = kind
-			upd["barrier_spec"] = specJSON
+			upd["barrier_spec"] = jsonOrNull(specJSON)
 		}
-		res := tx.Model(&jobRow{}).
-			Where("id = ? AND state = ? AND lease_token = ?", raw.ID, string(StateRunning), raw.LeaseToken).
-			Updates(upd)
-		if res.Error != nil {
-			return fmt.Errorf("jobs: advance job state: %w", res.Error)
+		var a sqlArgs
+		set := setList(&a, upd)
+		advanced, err := ex.Exec(txCtx,
+			fmt.Sprintf(finalizeFenceSQL, set, a.bind(raw.ID), a.bind(raw.LeaseToken)), a.vals...)
+		if err != nil {
+			return fmt.Errorf("jobs: advance job state: %w", err)
 		}
-		out.Superseded = res.RowsAffected == 0
+		out.Superseded = advanced == 0
 		if out.Superseded {
 			// Nothing was scheduled, because nothing was written to the job at all.
 			out.ScheduledAt = nil
@@ -854,14 +903,13 @@ func (d *baseDriver) Finalize(
 			// wrote, and the real one is what tells a caller *how* the claim was
 			// lost — cancelled underneath the attempt, or reclaimed and re-running.
 			// It is one extra SELECT on a path that should be rare.
-			var current jobRow
-			switch err := quietMissing(tx).Model(&jobRow{}).
-				Select("state").Where("id = ?", raw.ID).First(&current).Error; {
+			var current string
+			switch err := ex.QueryRow(txCtx, liveJobStateSQL, raw.ID).Scan(&current); {
 			case err == nil:
-				out.State = JobState(current.State)
-			case errors.Is(err, gorm.ErrRecordNotFound):
-				// Deleted out from under the attempt. There is no state to report,
-				// and the zero value says exactly that.
+				out.State = JobState(current)
+			case errors.Is(err, sql.ErrNoRows):
+				// Deleted out from under the attempt, or soft-deleted. There is no
+				// state to report, and the zero value says exactly that.
 				out.State = ""
 			default:
 				return fmt.Errorf("jobs: read superseded job state: %w", err)
@@ -898,7 +946,7 @@ func (d *baseDriver) Finalize(
 		if err != nil {
 			return err
 		}
-		if err := finalizeRunRow(tx, runID, runUpd); err != nil {
+		if err := finalizeRunRow(txCtx, ex, runID, runUpd); err != nil {
 			return fmt.Errorf("jobs: update run row: %w", err)
 		}
 		return nil
@@ -911,6 +959,21 @@ func (d *baseDriver) Finalize(
 	return out, nil
 }
 
+// runStartedSQL reads when a run stub started, by its primary key.
+const runStartedSQL = `SELECT started_at FROM job_runs WHERE id = $1 LIMIT 1`
+
+// finalizeFenceSQL advances a job's state under the fence: only a job still
+// running under the attempt's own claim, and not soft-deleted, matches. The
+// first %s is the SET list (setList); the other two are the job's id and the
+// attempt's lease token, bound after the list's values.
+const finalizeFenceSQL = `UPDATE jobs SET %s WHERE id = %s AND state = 'running' AND lease_token = %s ` +
+	`AND deleted_at IS NULL`
+
+// liveJobStateSQL reads one job's state by its id: the state a superseding
+// claim left, or the one the heartbeat checks after a lost claim. A job that
+// no longer exists, or was soft-deleted, has none.
+const liveJobStateSQL = `SELECT state FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+
 // RenewLease extends a claimed job's lease for as long as the claim still holds
 // it. There is no dialect split: it is a single guarded UPDATE, and both drivers
 // express it identically.
@@ -922,20 +985,29 @@ func (d *baseDriver) Finalize(
 //
 // until is an absolute expiry rather than an extension, so a caller that renews
 // to now+lease cannot bank an ever-growing lease out of a stalled heartbeat.
+//
+// It is renewLeaseSQL, one statement on the executor over the driver's handle,
+// stamping updated_at from the context's clock. One row affected means the
+// claim still holds the job; none means it does not, a soft-deleted job
+// included.
 func (d *baseDriver) RenewLease(
 	ctx context.Context, jobID, leaseToken string, until time.Time,
 ) (bool, error) {
-	res := d.db.WithContext(ctx).Model(&jobRow{}).
-		Where("id = ? AND state = ? AND lease_token = ?", jobID, string(StateRunning), leaseToken).
-		Updates(map[string]any{
-			"leased_until": until,
-			"updated_at":   models.ClockFrom(ctx).Now(ctx),
-		})
-	if res.Error != nil {
-		return false, fmt.Errorf("jobs: renew lease: %w", res.Error)
+	ex, err := bridgeGORM(d.db)
+	if err != nil {
+		return false, fmt.Errorf("jobs: renew lease: %w", err)
 	}
-	return res.RowsAffected == 1, nil
+	n, err := ex.Exec(ctx, renewLeaseSQL, until, models.ClockFrom(ctx).Now(ctx), jobID, leaseToken)
+	if err != nil {
+		return false, fmt.Errorf("jobs: renew lease: %w", err)
+	}
+	return n == 1, nil
 }
+
+// renewLeaseSQL extends a lease under the fence Finalize applies, on a job that
+// has not been soft-deleted.
+const renewLeaseSQL = `UPDATE jobs SET leased_until = $1, updated_at = $2 ` +
+	`WHERE id = $3 AND state = 'running' AND lease_token = $4 AND deleted_at IS NULL`
 
 // buildChildRow constructs the jobs row for one follow-up from fu, the spawning
 // job's id, and d, the defaults of fu's kind (nil for none), stamped for source
@@ -1181,23 +1253,30 @@ const finishLogInsert = `INSERT INTO job_run_finishes (finished_at, run_id) SELE
 	`WHERE finished_at IS NOT NULL%s ON CONFLICT DO NOTHING`
 
 // finalizeRunRow applies a finalize's job_runs column set to one run and logs
-// the run's finish, in the caller's transaction.
+// the run's finish, on ex, the caller's transaction.
 //
 // On PostgreSQL the two are one statement — the UPDATE as a data-modifying CTE
 // whose RETURNING feeds the log INSERT — so logging costs the finalize no extra
 // round trip, and the UPDATE stays HOT-eligible because it still writes no
 // indexed column. SQLite has no data-modifying CTE; it runs the two statements
-// back to back, which in-process costs nothing worth folding away.
-func finalizeRunRow(tx *gorm.DB, runID string, upd map[string]any) error {
-	if tx.Name() == "postgres" {
-		set, args := updateSetClause(upd)
-		return tx.Exec(`WITH u AS (UPDATE job_runs SET `+set+` WHERE id = ? RETURNING id, finished_at) `+
-			fmt.Sprintf(finishLogInsert, "u", ""), append(args, runID)...).Error
-	}
-	if err := tx.Model(&jobRunRow{}).Where("id = ?", runID).Updates(upd).Error; err != nil {
+// back to back, which in-process costs nothing worth folding away:
+//
+//	WITH u AS (UPDATE job_runs SET <setList(upd)> WHERE id = $n RETURNING id, finished_at)
+//	INSERT INTO job_run_finishes (finished_at, run_id) SELECT finished_at, id FROM u
+//	WHERE finished_at IS NOT NULL ON CONFLICT DO NOTHING
+func finalizeRunRow(ctx context.Context, ex Executor, runID string, upd map[string]any) error {
+	var a sqlArgs
+	set := setList(&a, upd)
+	if dialectOf(ex) == DialectPostgres {
+		_, err := ex.Exec(ctx, `WITH u AS (UPDATE job_runs SET `+set+` WHERE id = `+a.bind(runID)+
+			` RETURNING id, finished_at) `+fmt.Sprintf(finishLogInsert, "u", ""), a.vals...)
 		return err
 	}
-	return tx.Exec(fmt.Sprintf(finishLogInsert, "job_runs", " AND id = ?"), runID).Error
+	if _, err := ex.Exec(ctx, `UPDATE job_runs SET `+set+` WHERE id = `+a.bind(runID), a.vals...); err != nil {
+		return err
+	}
+	_, err := ex.Exec(ctx, fmt.Sprintf(finishLogInsert, "job_runs", " AND id = $1"), runID)
+	return err
 }
 
 // crashedStub is one run stub the sweep marked crashed.
