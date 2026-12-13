@@ -1,0 +1,250 @@
+package core
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/mrz1836/go-foundation/models"
+	"gorm.io/datatypes"
+	"gorm.io/gorm"
+)
+
+// BenchmarkSweepAndChildrenCalls measures, one call at a time, the statements
+// around a job's own claim and finalize: a sweep that reclaims 100 expired
+// leases and crashes their stubs, a finalize that inserts 10 follow-ups, a
+// child's finalize that fires its parent's barrier, a flush of 100 captured log
+// lines, and a DBLimiter acquire with its release. It runs on a SQLite file in
+// WAL mode with _txlock=immediate, the configuration the runbook asks a host
+// for; its PostgreSQL mirror is BenchmarkSweepAndChildrenCallsPostgres, which
+// leaves the limiter to BenchmarkDBLimiterAcquirePostgres.
+//
+// Each call works on rows seeded before the timer starts, so the time and the
+// allocations reported are the call's own. Run it at a fixed count, so every
+// round works on the same number of rows:
+//
+//	go test -run '^$' -bench BenchmarkSweepAndChildrenCalls -benchtime 200x -benchmem ./internal/core/
+func BenchmarkSweepAndChildrenCalls(b *testing.B) {
+	benchSweepAndChildrenCalls(b, openBenchSQLite, true)
+}
+
+// benchSweepBatch is how many expired leases one measured sweep reclaims.
+const benchSweepBatch = 100
+
+// benchSweepAndChildrenCalls runs the sub-benchmarks on databases open returns,
+// a fresh one for each; withLimiter adds the limiter's.
+func benchSweepAndChildrenCalls(b *testing.B, open func(*testing.B) *gorm.DB, withLimiter bool) {
+	b.Helper()
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	b.Run("sweep100", func(b *testing.B) {
+		db := open(b)
+		d := benchSweepDriver(b, db)
+		base := seedBenchExpiredLeases(ctx, b, db, b.N)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			// Batch i's leases expired at base + i seconds; this sweep's cutoff is
+			// just past them, and every earlier batch is already reclaimed.
+			n, err := d.Sweep(ctx, base.Add(time.Duration(i)*time.Second+time.Millisecond))
+			if err != nil || n != benchSweepBatch {
+				b.Fatalf("reclaimed %d: %v", n, err)
+			}
+		}
+	})
+
+	b.Run("finalize10followups", func(b *testing.B) {
+		db := open(b)
+		d := benchDriver(b, db)
+		raws, runIDs := claimBenchJobs(ctx, b, db, d, b.N)
+		followUps := make([]FollowUp, 10)
+		for i := range followUps {
+			followUps[i] = FollowUp{Kind: "bench.child", Args: map[string]int{"i": i}}
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			out, err := d.Finalize(ctx, raws[i], runIDs[i], Result{FollowUps: followUps}, nil, time.Now())
+			if err != nil || out.EnqueuedChildren != len(followUps) {
+				b.Fatalf("enqueued %d: %v", out.EnqueuedChildren, err)
+			}
+		}
+	})
+
+	b.Run("barrierFire", func(b *testing.B) {
+		db := open(b)
+		d := benchDriver(b, db)
+		children, runIDs := seedBenchBarrierChildren(ctx, b, db, b.N)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			out, err := d.Finalize(ctx, children[i], runIDs[i], Result{}, nil, time.Now())
+			if err != nil || out.Superseded {
+				b.Fatalf("finalize superseded=%v: %v", out.Superseded, err)
+			}
+		}
+	})
+
+	b.Run("runLogFlush100", func(b *testing.B) {
+		db := open(b)
+		buffers := make([]*runLogBuffer, b.N)
+		at := time.Now().UTC()
+		for i := range buffers {
+			buffers[i] = fillRunLog(100, at)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			buffers[i].flush(ctx, db, logger, false)
+		}
+	})
+
+	if !withLimiter {
+		return
+	}
+	b.Run("limiterAcquireRelease", func(b *testing.B) {
+		db := open(b)
+		lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 16, HoldTTL: time.Minute})
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			g, err := lim.Acquire(ctx, "bench", 1)
+			if err != nil || g.N != 1 {
+				b.Fatalf("granted %d: %v", g.N, err)
+			}
+			lim.Release(ctx, g)
+		}
+	})
+}
+
+// benchSweepDriver is the dialect's Driver for db with no reclaim grace, so a
+// sweep reclaims every lease that expired before its now.
+func benchSweepDriver(b *testing.B, db *gorm.DB) Driver {
+	b.Helper()
+	opts := DriverOpts{ReclaimGrace: -1}
+	if db.Name() == "postgres" {
+		return NewPostgresDriverWithOptions(db, opts)
+	}
+	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: opts, SkipPragmaCheck: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	return d
+}
+
+// seedBenchExpiredLeases seeds batches of benchSweepBatch running jobs, each
+// with its started stub, batch i's leases expiring at the returned base plus i
+// seconds.
+func seedBenchExpiredLeases(ctx context.Context, b *testing.B, db *gorm.DB, batches int) time.Time {
+	b.Helper()
+	seedBenchJobs(ctx, b, db, batches*benchSweepBatch)
+	var ids []string
+	if err := db.Model(&jobRow{}).Order("id").Pluck("id", &ids).Error; err != nil {
+		b.Fatal(err)
+	}
+	base := time.Now().Add(-24 * time.Hour)
+	stubs := make([]jobRunRow, 0, len(ids))
+	for i := range batches {
+		batch := ids[i*benchSweepBatch : (i+1)*benchSweepBatch]
+		until := base.Add(time.Duration(i) * time.Second)
+		if err := db.Model(&jobRow{}).Where("id IN ?", batch).Updates(map[string]any{
+			"state": string(StateRunning), "attempt": 1, "lease_token": models.NewID(), "leased_until": until,
+		}).Error; err != nil {
+			b.Fatal(err)
+		}
+		for _, id := range batch {
+			stubs = append(stubs, jobRunRow{
+				JobID: id, Attempt: 1, Kind: "bench.hot", Queue: defaultQueue, ExecutorID: "bench",
+				StartedAt: base, Outcome: string(OutcomeStarted),
+			})
+		}
+	}
+	if err := db.CreateInBatches(stubs, 500).Error; err != nil {
+		b.Fatal(err)
+	}
+	if db.Name() == "postgres" {
+		// Freshly written tables have no statistics until autovacuum reaches
+		// them, and a plan made without any is not the one a host's sweep runs.
+		if err := db.Exec("ANALYZE jobs, job_runs").Error; err != nil {
+			b.Fatal(err)
+		}
+	}
+	return base
+}
+
+// claimBenchJobs seeds n jobs, claims them all, and writes each one's run stub.
+func claimBenchJobs(ctx context.Context, b *testing.B, db *gorm.DB, d Driver, n int) ([]RawJob, []string) {
+	b.Helper()
+	seedBenchJobs(ctx, b, db, n)
+	var raws []RawJob
+	for len(raws) < n {
+		claimed, err := d.Dequeue(ctx, []string{defaultQueue}, "", true, 500, time.Hour)
+		if err != nil || len(claimed) == 0 {
+			b.Fatalf("claimed %d jobs: %v", len(claimed), err)
+		}
+		raws = append(raws, claimed...)
+	}
+	runIDs := benchIDs(n)
+	for i, raw := range raws {
+		if err := d.InsertRunStub(ctx, runIDs[i], raw, time.Now(), "", "bench"); err != nil {
+			b.Fatal(err)
+		}
+	}
+	return raws, runIDs
+}
+
+// seedBenchBarrierChildren seeds n finished parents, each with a declared
+// barrier and one running child, the generation's last, and the child's run
+// stub; it returns the children as a claim handed them out, and their stubs.
+func seedBenchBarrierChildren(ctx context.Context, b *testing.B, db *gorm.DB, n int) ([]RawJob, []string) {
+	b.Helper()
+	now := time.Now()
+	kind := "bench.continuation"
+	spec := datatypes.JSON(`{"args":{},"queue":"default","executor_class":"","priority":100}`)
+	parents := make([]jobRow, n)
+	for i := range parents {
+		parents[i] = jobRow{
+			Kind: "bench.parent", State: string(StateSucceeded), ScheduledAt: now, BarrierKind: &kind, BarrierSpec: spec,
+		}
+	}
+	if err := db.CreateInBatches(parents, 500).Error; err != nil {
+		b.Fatal(err)
+	}
+	until := now.Add(time.Hour)
+	children := make([]jobRow, n)
+	raws := make([]RawJob, n)
+	for i := range children {
+		token := models.NewID()
+		parentID := parents[i].ID
+		children[i] = jobRow{
+			Kind: "bench.child", State: string(StateRunning), Attempt: 1, ScheduledAt: now,
+			ParentJobID: &parentID, LeaseToken: &token, LeasedUntil: &until,
+		}
+	}
+	if err := db.CreateInBatches(children, 500).Error; err != nil {
+		b.Fatal(err)
+	}
+	runIDs := benchIDs(n)
+	stubs := make([]jobRunRow, n)
+	for i, c := range children {
+		raws[i] = RawJob{
+			ID: c.ID, Kind: c.Kind, Queue: c.Queue, Args: []byte(`{}`), Attempt: 1, MaxAttempts: c.MaxAttempts,
+			LeaseToken: *c.LeaseToken, ParentJobID: c.ParentJobID, CreatedAt: c.CreatedAt, ScheduledAt: now,
+			Metadata: []byte(`{}`),
+		}
+		stubs[i] = jobRunRow{
+			ID: runIDs[i], JobID: c.ID, Attempt: 1, Kind: c.Kind, Queue: c.Queue, ExecutorID: "bench",
+			StartedAt: now, Outcome: string(OutcomeStarted),
+		}
+	}
+	if err := db.WithContext(ctx).CreateInBatches(stubs, 500).Error; err != nil {
+		b.Fatal(err)
+	}
+	return raws, runIDs
+}
