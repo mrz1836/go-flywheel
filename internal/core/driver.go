@@ -582,10 +582,15 @@ type baseDriver struct {
 // the kind, the queue, and how long this attempt waited for a worker — all of
 // which raw already carries, so they ride on the insert the runtime makes
 // anyway rather than costing a statement.
+//
+// The row is newRunRow's — a zero startedAt is the context clock's now, and
+// every time is stamped in UTC — written by one statement, insertRunStubSQL,
+// on the executor over the driver's handle. It opens no transaction: a single
+// insert commits whole or not at all.
 func (d *baseDriver) InsertRunStub(
 	ctx context.Context, runID string, raw RawJob, startedAt time.Time, class ExecutorClass, execID string,
 ) error {
-	row := jobRunRow{
+	row, err := newRunRow(ctx, jobRunRow{
 		ID:            runID,
 		JobID:         raw.ID,
 		Attempt:       raw.Attempt,
@@ -597,12 +602,27 @@ func (d *baseDriver) InsertRunStub(
 		Outcome:       string(OutcomeStarted),
 		QueueWaitMs:   queueWaitMs(raw.ScheduledAt, startedAt),
 		CreatedAt:     startedAt,
+	})
+	if err != nil {
+		return fmt.Errorf("jobs: insert run stub: %w", models.WrapDBError(err))
 	}
-	if err := d.db.WithContext(ctx).Create(&row).Error; err != nil {
+	ex, err := bridgeGORM(d.db)
+	if err != nil {
+		return fmt.Errorf("jobs: insert run stub: %w", err)
+	}
+	if _, err := ex.Exec(ctx, insertRunStubSQL,
+		row.ID, row.JobID, row.Attempt, row.Kind, row.Queue, row.ExecutorClass, row.ExecutorID,
+		row.StartedAt, row.Outcome, row.QueueWaitMs, row.CreatedAt,
+	); err != nil {
 		return fmt.Errorf("jobs: insert run stub: %w", models.WrapDBError(err))
 	}
 	return nil
 }
+
+// insertRunStubSQL writes a run stub's eleven columns. Every column it leaves
+// out is NULL or the column's default: enqueued_children 0, superseded false.
+const insertRunStubSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue, executor_class, executor_id, ` +
+	`started_at, outcome, queue_wait_ms, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
 
 // queueWaitMs is how long an attempt waited for a worker, as job_runs records it:
 // queueWaitOf in whole milliseconds, nil when the wait is unknown.

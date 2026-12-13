@@ -108,6 +108,77 @@ func TestJobRunRowBeforeCreateRequiresMandatoryFields(t *testing.T) {
 	assert.False(t, run.CreatedAt.IsZero())
 }
 
+// TestNewRunRow proves what a run row gets before its insert, through GORM's
+// hook or the run stub's plain insert alike: a minted id unless it has one, the
+// context clock's now for a zero start and creation time, every time in UTC,
+// and a *ValidationError naming each required field it lacks.
+func TestNewRunRow(t *testing.T) {
+	t.Parallel()
+	zone := time.FixedZone("UTC+9", 9*3600)
+	now := time.Date(2026, 3, 8, 9, 30, 0, 123456789, zone)
+	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+	valid := jobRunRow{JobID: models.NewID(), Attempt: 2, ExecutorID: "h1", Outcome: string(OutcomeStarted)}
+
+	t.Run("zero times take the clock's now, in UTC", func(t *testing.T) {
+		t.Parallel()
+		row, err := newRunRow(ctx, valid)
+		require.NoError(t, err)
+		assert.NotEmpty(t, row.ID)
+		assert.Equal(t, now.UTC(), row.StartedAt)
+		assert.Equal(t, now.UTC(), row.CreatedAt)
+		assert.Nil(t, row.FinishedAt)
+	})
+
+	t.Run("given values are kept, and every time moves to UTC", func(t *testing.T) {
+		t.Parallel()
+		in := valid
+		in.ID = "run-given"
+		in.StartedAt = now.Add(time.Second)
+		in.CreatedAt = now.Add(2 * time.Second)
+		finished := now.Add(3 * time.Second)
+		in.FinishedAt = &finished
+		row, err := newRunRow(ctx, in)
+		require.NoError(t, err)
+		assert.Equal(t, "run-given", row.ID)
+		assert.Equal(t, now.Add(time.Second).UTC(), row.StartedAt)
+		assert.Equal(t, now.Add(2*time.Second).UTC(), row.CreatedAt)
+		require.NotNil(t, row.FinishedAt)
+		assert.Equal(t, finished.UTC(), *row.FinishedAt)
+		assert.Equal(t, zone, finished.Location(), "the caller's time is not modified")
+	})
+
+	for _, tc := range []struct {
+		field string
+		clear func(*jobRunRow)
+	}{
+		{"job_id", func(r *jobRunRow) { r.JobID = "" }},
+		{"executor_id", func(r *jobRunRow) { r.ExecutorID = "" }},
+		{"outcome", func(r *jobRunRow) { r.Outcome = "" }},
+	} {
+		t.Run("a missing "+tc.field+" is refused", func(t *testing.T) {
+			t.Parallel()
+			in := valid
+			tc.clear(&in)
+			_, err := newRunRow(ctx, in)
+			require.ErrorIs(t, err, ErrValidation)
+			var verr *ValidationError
+			require.ErrorAs(t, err, &verr)
+			assert.Equal(t, tc.field, verr.Field)
+
+			hooked := in
+			require.ErrorIs(t, newDB(t).WithContext(ctx).Create(&hooked).Error, ErrValidation, "the hook refuses it too")
+		})
+	}
+
+	t.Run("the run stub refuses a run with no executor", func(t *testing.T) {
+		t.Parallel()
+		d := driverForTest(t, newDB(t))
+		err := d.InsertRunStub(ctx, models.NewID(), RawJob{ID: models.NewID(), Attempt: 1}, now, "", "")
+		require.ErrorIs(t, err, ErrValidation)
+		assert.ErrorContains(t, err, "jobs: insert run stub")
+	})
+}
+
 // TestJobPeriodicRowBeforeSaveRejectsBothCronAndInterval proves the
 // exactly-one-of-schedule invariant rejects a row carrying both.
 func TestJobPeriodicRowBeforeSaveRejectsBothCronAndInterval(t *testing.T) {

@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -64,29 +66,40 @@ func (j *jobRow) BeforeCreate(tx *gorm.DB) error {
 	return nil
 }
 
-// BeforeCreate mints the ID, requires the mandatory audit fields, defaults
-// StartedAt and CreatedAt to the context clock's now, and stamps every timestamp
-// in UTC. There is no save-time hook: the one update a run row receives is a
-// column map (Finalize, the sweep), which carries its own UTC stamps.
+// BeforeCreate applies newRunRow to a run row GORM creates, with the clock of
+// the statement's context: the same id, required fields, defaults and UTC
+// stamps the runtime's own plain-SQL insert gets.
+func (r *jobRunRow) BeforeCreate(tx *gorm.DB) error {
+	row, err := newRunRow(tx.Statement.Context, *r)
+	*r = row
+	return err
+}
+
+// newRunRow returns r ready to insert: it mints the ID, requires the mandatory
+// audit fields, defaults StartedAt and CreatedAt to the context clock's now, and
+// stamps every timestamp in UTC. There is no save-time counterpart: the one
+// update a run row receives is a column set (Finalize, the sweep), which
+// carries its own UTC stamps. A missing field fails with a *ValidationError,
+// with the fields checked before it already filled in.
 //
 // The UTC stamp is load-bearing on SQLite, where a timestamp is stored as text in
 // the zone it was written in. A range read over job_runs — every stats window,
 // the rollup's hour scan — compares that text, and only a single zone makes text
 // order agree with time order, across a DST change included. On PostgreSQL the
 // columns are timestamptz and the conversion is a no-op.
-func (r *jobRunRow) BeforeCreate(tx *gorm.DB) error {
-	now := models.ClockFrom(tx.Statement.Context).Now(tx.Statement.Context)
+func newRunRow(ctx context.Context, r jobRunRow) (jobRunRow, error) {
+	now := models.ClockFrom(ctx).Now(ctx)
 	if r.ID == "" {
 		r.ID = models.NewID()
 	}
 	if r.JobID == "" {
-		return newValidationError("job_id", "is required")
+		return r, newValidationError("job_id", "is required")
 	}
 	if r.ExecutorID == "" {
-		return newValidationError("executor_id", "is required")
+		return r, newValidationError("executor_id", "is required")
 	}
 	if r.Outcome == "" {
-		return newValidationError("outcome", "is required")
+		return r, newValidationError("outcome", "is required")
 	}
 	if r.StartedAt.IsZero() {
 		r.StartedAt = now
@@ -100,7 +113,7 @@ func (r *jobRunRow) BeforeCreate(tx *gorm.DB) error {
 		finished := r.FinishedAt.UTC()
 		r.FinishedAt = &finished
 	}
-	return nil
+	return r, nil
 }
 
 // BeforeCreate mints the ID and defaults CreatedAt. Required-field and schedule
