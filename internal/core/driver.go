@@ -825,7 +825,7 @@ func marshalRunOutput(output any, maxBytes int) (datatypes.JSON, error) {
 //
 // Its own statements are plain SQL on the transaction gormTx opens: the stub's
 // start (runStartedSQL), the fenced state advance (finalizeFenceSQL), the state
-// a superseding claim left (supersededStateSQL), and the run row with its finish
+// a superseding claim left (liveJobStateSQL), and the run row with its finish
 // entry (finalizeRunRow). The follow-up inserts and the barrier statements run
 // through GORM on the same transaction's handle.
 //
@@ -904,7 +904,7 @@ func (d *baseDriver) Finalize(
 			// lost — cancelled underneath the attempt, or reclaimed and re-running.
 			// It is one extra SELECT on a path that should be rare.
 			var current string
-			switch err := ex.QueryRow(txCtx, supersededStateSQL, raw.ID).Scan(&current); {
+			switch err := ex.QueryRow(txCtx, liveJobStateSQL, raw.ID).Scan(&current); {
 			case err == nil:
 				out.State = JobState(current)
 			case errors.Is(err, sql.ErrNoRows):
@@ -969,9 +969,10 @@ const runStartedSQL = `SELECT started_at FROM job_runs WHERE id = $1 LIMIT 1`
 const finalizeFenceSQL = `UPDATE jobs SET %s WHERE id = %s AND state = 'running' AND lease_token = %s ` +
 	`AND deleted_at IS NULL`
 
-// supersededStateSQL reads the state a superseding claim left. A job that no
-// longer exists, or was soft-deleted, has none.
-const supersededStateSQL = `SELECT state FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+// liveJobStateSQL reads one job's state by its id: the state a superseding
+// claim left, or the one the heartbeat checks after a lost claim. A job that
+// no longer exists, or was soft-deleted, has none.
+const liveJobStateSQL = `SELECT state FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
 
 // RenewLease extends a claimed job's lease for as long as the claim still holds
 // it. There is no dialect split: it is a single guarded UPDATE, and both drivers

@@ -2,14 +2,13 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/datatypes"
-	"gorm.io/gorm"
 )
 
 // attemptHooks are what one attempt hands its heartbeat beside the claim.
@@ -282,10 +281,11 @@ func (r *Runner) renewLeaseBounded(
 }
 
 // writeProgress writes the attempt's progress when it changed since the last
-// write: one UPDATE of the run's progress and progress_at by its id, stamped
-// with the renewal's clock reading in UTC. The caller runs it only after a
-// renewal that held the claim. A failed write is logged and left for the next
-// tick, which writes whatever is latest then.
+// write: one UPDATE of the run's progress and progress_at by its id
+// (writeProgressSQL), stamped with the renewal's clock reading in UTC, on the
+// executor over RunnerConfig.DB. The caller runs it only after a renewal that
+// held the claim. A failed write is logged and left for the next tick, which
+// writes whatever is latest then.
 func (r *Runner) writeProgress(ctx context.Context, raw RawJob, runID string, sink *progressSink, at time.Time) {
 	if sink == nil {
 		return
@@ -294,8 +294,10 @@ func (r *Runner) writeProgress(ctx context.Context, raw RawJob, runID string, si
 	if !ok {
 		return
 	}
-	err := r.cfg.DB.WithContext(ctx).Model(&jobRunRow{}).Where("id = ?", runID).
-		Updates(map[string]any{"progress": datatypes.JSON(value), "progress_at": at.UTC()}).Error
+	ex, err := bridgeGORM(r.cfg.DB)
+	if err == nil {
+		_, err = ex.Exec(ctx, writeProgressSQL, jsonOrNull(value), at.UTC(), runID)
+	}
 	if err != nil {
 		r.cfg.Logger.WarnContext(ctx, "jobs: progress write failed",
 			slog.String("job_id", raw.ID), slog.String("run_id", runID), slog.String("error", err.Error()))
@@ -303,6 +305,11 @@ func (r *Runner) writeProgress(ctx context.Context, raw RawJob, runID string, si
 	}
 	sink.wrote(value, version)
 }
+
+// writeProgressSQL writes a run's progress, the JSON as text, and when it was
+// written. It changes no indexed column, so it stays HOT-eligible on
+// PostgreSQL.
+const writeProgressSQL = `UPDATE job_runs SET progress = $1, progress_at = $2 WHERE id = $3`
 
 // cancelIfJobCancelled reads the state of a job whose claim this attempt lost
 // and, when it is cancelled, cancels the attempt's context with the cause
@@ -312,18 +319,20 @@ func (r *Runner) writeProgress(ctx context.Context, raw RawJob, runID string, si
 // caller reads again at the next tick. warn logs a failed read; the caller passes it for the first
 // failure only, so a streak of them logs one line.
 //
-// It reads through RunnerConfig.DB, by primary key, on the heartbeat's detached
-// context, for the reason startHeartbeat's stop gives: an in-flight statement is
-// short, and cancelling it could cost a single-connection SQLite host its
-// database.
+// It reads through RunnerConfig.DB, by primary key (liveJobStateSQL, which
+// reads a soft-deleted job as gone), on the heartbeat's detached context, for
+// the reason startHeartbeat's stop gives: an in-flight statement is short, and
+// cancelling it could cost a single-connection SQLite host its database.
 func (r *Runner) cancelIfJobCancelled(
 	ctx context.Context, raw RawJob, runID string, cancelWork context.CancelCauseFunc, warn bool,
 ) (answered, cancelled bool) {
-	var row jobRow
-	err := quietMissing(r.cfg.DB).WithContext(ctx).Model(&jobRow{}).
-		Select("state").Where("id = ?", raw.ID).Take(&row).Error
+	var state string
+	ex, err := bridgeGORM(r.cfg.DB)
+	if err == nil {
+		err = ex.QueryRow(ctx, liveJobStateSQL, raw.ID).Scan(&state)
+	}
 	switch {
-	case errors.Is(err, gorm.ErrRecordNotFound):
+	case errors.Is(err, sql.ErrNoRows):
 		return true, false
 	case err != nil:
 		if warn {
@@ -332,7 +341,7 @@ func (r *Runner) cancelIfJobCancelled(
 				slog.String("kind", raw.Kind), slog.String("error", err.Error()))
 		}
 		return false, false
-	case JobState(row.State) == StateCancelled:
+	case JobState(state) == StateCancelled:
 		r.cfg.Logger.InfoContext(ctx, "jobs: job cancelled; cancelling its running attempt",
 			slog.String("job_id", raw.ID), slog.String("run_id", runID),
 			slog.String("kind", raw.Kind), slog.Int("attempt", raw.Attempt))
