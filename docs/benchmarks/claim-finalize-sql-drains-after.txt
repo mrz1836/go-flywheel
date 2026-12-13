@@ -1,0 +1,64 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkClaim100k-10               	       1	16269365458 ns/op	   6252500 claim-p99-ns	   6252500 finalize-p99-ns	      6147 jobs/s	1649203032 B/op	25837993 allocs/op
+BenchmarkFinalize100k-10            	       1	16763135043 ns/op	   3126250 claim-p99-ns	   4843165 finalize-p99-ns	      5965 jobs/s	1692526384 B/op	26448620 allocs/op
+BenchmarkDrainWithHeartbeatOn-10    	       1	174011360417 ns/op	  77490642 claim-p99-ns	 245046925 finalize-p99-ns	       574.7 jobs/s	1810957640 B/op	28384831 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkClaim100k-10               	       1	145080030250 ns/op	 245046925 claim-p99-ns	 400159952 finalize-p99-ns	       689.3 jobs/s	1685808776 B/op	26315223 allocs/op
+BenchmarkFinalize100k-10            	       1	79732885667 ns/op	 100039988 claim-p99-ns	 154981283 finalize-p99-ns	      1254 jobs/s	1710823272 B/op	26624178 allocs/op
+BenchmarkDrainWithHeartbeatOn-10    	       1	96258120042 ns/op	   6252500 claim-p99-ns	  19372661 finalize-p99-ns	      1039 jobs/s	1828114760 B/op	28897536 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkClaim100k-10               	       1	16513507166 ns/op	   6252500 claim-p99-ns	   6252500 finalize-p99-ns	      6056 jobs/s	1647712784 B/op	25811178 allocs/op
+BenchmarkFinalize100k-10            	       1	17758654749 ns/op	   3828859 claim-p99-ns	   6252500 finalize-p99-ns	      5631 jobs/s	1696506760 B/op	26516375 allocs/op
+BenchmarkDrainWithHeartbeatOn-10    	       1	101006186209 ns/op	   6252500 claim-p99-ns	  19372661 finalize-p99-ns	       990.0 jobs/s	1782551088 B/op	27984582 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkClaim100k-10               	       1	17258495667 ns/op	   6252500 claim-p99-ns	   6252500 finalize-p99-ns	      5794 jobs/s	1649141328 B/op	25824852 allocs/op
+BenchmarkFinalize100k-10            	       1	16760886249 ns/op	   3828859 claim-p99-ns	   6252500 finalize-p99-ns	      5966 jobs/s	1694900136 B/op	26495795 allocs/op
+BenchmarkDrainWithHeartbeatOn-10    	       1	98257556542 ns/op	   4843165 claim-p99-ns	  19372661 finalize-p99-ns	      1018 jobs/s	1798226808 B/op	28301981 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkClaim100k-10               	       1	17016887291 ns/op	   6252500 claim-p99-ns	   6252500 finalize-p99-ns	      5877 jobs/s	1643696296 B/op	25735356 allocs/op
+BenchmarkFinalize100k-10            	       1	16004933083 ns/op	   3126250 claim-p99-ns	   6252500 finalize-p99-ns	      6248 jobs/s	1696316392 B/op	26521319 allocs/op
+BenchmarkDrainWithHeartbeatOn-10    	       1	98754126500 ns/op	   4843165 claim-p99-ns	  19372661 finalize-p99-ns	      1013 jobs/s	1805053944 B/op	28420622 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkClaim100k-10               	       1	16507119667 ns/op	   9686330 claim-p99-ns	   9686330 finalize-p99-ns	      6058 jobs/s	1650907136 B/op	25872852 allocs/op
+BenchmarkFinalize100k-10            	       1	16262853250 ns/op	   3126250 claim-p99-ns	   6252500 finalize-p99-ns	      6149 jobs/s	1694490480 B/op	26481272 allocs/op
+BenchmarkDrainWithHeartbeatOn-10    	       1	106256191750 ns/op	   6252500 claim-p99-ns	  19372661 finalize-p99-ns	       941.1 jobs/s	1752031032 B/op	27386132 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkClaim100k-10               	       1	16767151500 ns/op	   6252500 claim-p99-ns	   6252500 finalize-p99-ns	      5964 jobs/s	1646777080 B/op	25783509 allocs/op
+BenchmarkFinalize100k-10            	       1	16777864833 ns/op	   3828859 claim-p99-ns	   6252500 finalize-p99-ns	      5960 jobs/s	1690461064 B/op	26404610 allocs/op
+BenchmarkDrainWithHeartbeatOn-10    	       1	101756612958 ns/op	   4843165 claim-p99-ns	  19372661 finalize-p99-ns	       982.7 jobs/s	1781837864 B/op	27955201 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkClaim100k-10               	       1	16513132666 ns/op	   6252500 claim-p99-ns	   6252500 finalize-p99-ns	      6056 jobs/s	1647625672 B/op	25809413 allocs/op
+BenchmarkFinalize100k-10            	       1	17257518793 ns/op	   3828859 claim-p99-ns	   6252500 finalize-p99-ns	      5795 jobs/s	1695573008 B/op	26505280 allocs/op
+BenchmarkDrainWithHeartbeatOn-10    	       1	117541645751 ns/op	  19372661 claim-p99-ns	 100039988 finalize-p99-ns	       850.8 jobs/s	1780225184 B/op	27905518 allocs/op
+PASS

@@ -1,0 +1,163 @@
+# benchstat comparisons for docs/BENCHMARKS.md, "The claim and finalize path as plain SQL".
+
+## Per call, SQLite: benchstat before=calls-sqlite-before after=calls-sqlite-after
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+                         │    before    │                after                │
+                         │    sec/op    │    sec/op     vs base               │
+HotPathCalls/claim32-10    6.753m ±  6%   6.573m ±  5%        ~ (p=0.180 n=6)
+HotPathCalls/stub-10       54.94µ ±  4%   35.98µ ± 16%  -34.51% (p=0.002 n=6)
+HotPathCalls/renewal-10    43.01µ ± 16%   29.33µ ±  6%  -31.80% (p=0.002 n=6)
+HotPathCalls/finalize-10   134.0µ ±  8%   115.6µ ±  4%  -13.73% (p=0.002 n=6)
+geomean                    215.1µ         168.3µ        -21.74%
+
+                         │    before     │                after                │
+                         │     B/op      │     B/op      vs base               │
+HotPathCalls/claim32-10    111.44Ki ± 0%   86.26Ki ± 0%  -22.59% (p=0.002 n=6)
+HotPathCalls/stub-10       12.725Ki ± 0%   1.605Ki ± 0%  -87.39% (p=0.002 n=6)
+HotPathCalls/renewal-10      8466.5 ± 1%     800.0 ± 0%  -90.55% (p=0.002 n=6)
+HotPathCalls/finalize-10   24.758Ki ± 0%   8.908Ki ± 1%  -64.02% (p=0.002 n=6)
+geomean                     23.21Ki        5.571Ki       -76.00%
+
+                         │   before    │               after                │
+                         │  allocs/op  │  allocs/op   vs base               │
+HotPathCalls/claim32-10    2.601k ± 0%   1.513k ± 0%  -41.83% (p=0.002 n=6)
+HotPathCalls/stub-10       118.00 ± 0%    31.00 ± 0%  -73.73% (p=0.002 n=6)
+HotPathCalls/renewal-10     94.00 ± 0%    22.00 ± 0%  -76.60% (p=0.002 n=6)
+HotPathCalls/finalize-10    282.0 ± 0%    170.0 ± 0%  -39.72% (p=0.002 n=6)
+geomean                     300.3         115.1       -61.68%
+
+## Per call, PostgreSQL: benchstat before=calls-pg-before after=calls-pg-after
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+                                 │    before    │                after                 │
+                                 │    sec/op    │    sec/op      vs base               │
+HotPathCallsPostgres/claim32-10    3.039m ± 61%   1.187m ± 119%  -60.95% (p=0.026 n=6)
+HotPathCallsPostgres/stub-10       226.3µ ± 23%   140.7µ ±   8%  -37.83% (p=0.002 n=6)
+HotPathCallsPostgres/renewal-10    218.0µ ± 12%   118.0µ ±  28%  -45.86% (p=0.002 n=6)
+HotPathCallsPostgres/finalize-10   440.4µ ±  4%   427.0µ ±   4%        ~ (p=0.065 n=6)
+geomean                            506.9µ         302.8µ         -40.25%
+
+                                 │    before     │                after                │
+                                 │     B/op      │     B/op      vs base               │
+HotPathCallsPostgres/claim32-10     76.49Ki ± 1%   38.02Ki ± 0%  -50.29% (p=0.002 n=6)
+HotPathCallsPostgres/stub-10       13.080Ki ± 0%   1.245Ki ± 0%  -90.48% (p=0.002 n=6)
+HotPathCallsPostgres/renewal-10      8551.5 ± 0%     584.0 ± 0%  -93.17% (p=0.002 n=6)
+HotPathCallsPostgres/finalize-10   20.290Ki ± 0%   8.389Ki ± 0%  -58.66% (p=0.002 n=6)
+geomean                             20.29Ki        3.879Ki       -80.88%
+
+                                 │   before    │               after               │
+                                 │  allocs/op  │ allocs/op   vs base               │
+HotPathCallsPostgres/claim32-10    1181.0 ± 0%   704.0 ± 0%  -40.39% (p=0.002 n=6)
+HotPathCallsPostgres/stub-10       116.00 ± 0%   21.00 ± 0%  -81.90% (p=0.002 n=6)
+HotPathCallsPostgres/renewal-10     93.00 ± 0%   14.00 ± 0%  -84.95% (p=0.002 n=6)
+HotPathCallsPostgres/finalize-10    230.0 ± 0%   143.0 ± 0%  -37.83% (p=0.002 n=6)
+geomean                             232.7        73.76       -68.30%
+
+## Drains, rounds 3-8
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+                        │   before    │               after                │
+                        │   sec/op    │    sec/op     vs base              │
+Claim100k-10              17.40 ±  6%    16.64 ±  4%  -4.34% (p=0.002 n=6)
+Finalize100k-10           17.03 ±  3%    16.77 ±  6%       ~ (p=0.240 n=6)
+DrainWithHeartbeatOn-10   95.88 ± 11%   101.38 ± 16%       ~ (p=0.093 n=6)
+geomean                   30.51          30.47        -0.13%
+
+                        │    before     │                after                 │
+                        │ claim-p99-sec │ claim-p99-sec  vs base               │
+Claim100k-10               6.253m ± 55%   6.253m ±  55%        ~ (p=1.000 n=6)
+Finalize100k-10            3.126m ± 22%   3.829m ±  18%        ~ (p=0.242 n=6)
+DrainWithHeartbeatOn-10    4.843m ± 35%   5.548m ± 249%        ~ (p=0.076 n=6)
+geomean                    4.558m         5.102m         +11.95%
+
+                        │      before      │                 after                  │
+                        │ finalize-p99-sec │ finalize-p99-sec  vs base              │
+Claim100k-10                  6.253m ± 55%      6.253m ±  55%       ~ (p=1.000 n=6)
+Finalize100k-10               6.253m ± 23%      6.253m ±   0%       ~ (p=1.000 n=6)
+DrainWithHeartbeatOn-10       17.34m ± 44%      19.37m ± 416%       ~ (p=0.121 n=6)
+geomean                       8.785m            9.115m         +3.76%
+
+                        │    before    │               after                │
+                        │    jobs/s    │    jobs/s     vs base              │
+Claim100k-10              5.749k ±  6%   6.010k ±  4%  +4.54% (p=0.002 n=6)
+Finalize100k-10           5.872k ±  3%   5.963k ±  6%       ~ (p=0.240 n=6)
+DrainWithHeartbeatOn-10   1043.5 ± 10%    986.4 ± 14%       ~ (p=0.076 n=6)
+geomean                   3.278k         3.282k        +0.11%
+
+                        │    before    │                after                │
+                        │     B/op     │     B/op      vs base               │
+Claim100k-10              4.258Gi ± 1%   1.535Gi ± 0%  -63.96% (p=0.002 n=6)
+Finalize100k-10           4.389Gi ± 1%   1.579Gi ± 0%  -64.03% (p=0.002 n=6)
+DrainWithHeartbeatOn-10   5.086Gi ± 8%   1.660Gi ± 2%  -67.37% (p=0.002 n=6)
+geomean                   4.564Gi        1.590Gi       -65.16%
+
+                        │   before    │               after                │
+                        │  allocs/op  │  allocs/op   vs base               │
+Claim100k-10              44.64M ± 0%   25.81M ± 0%  -42.18% (p=0.002 n=6)
+Finalize100k-10           45.61M ± 0%   26.50M ± 0%  -41.90% (p=0.002 n=6)
+DrainWithHeartbeatOn-10   49.61M ± 5%   27.97M ± 2%  -43.62% (p=0.002 n=6)
+geomean                   46.57M        26.75M       -42.57%
+
+## DrainWithHeartbeatOn alone, six more rounds
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+                        │   before    │            after            │
+                        │   sec/op    │   sec/op    vs base         │
+DrainWithHeartbeatOn-10   101.13 ± 7%   98.76 ± 9%  ~ (p=0.818 n=6)
+
+                        │    before     │             after              │
+                        │ claim-p99-sec │ claim-p99-sec  vs base         │
+DrainWithHeartbeatOn-10   5.548m ± 125%    4.843m ± 29%  ~ (p=0.288 n=6)
+
+                        │      before      │               after               │
+                        │ finalize-p99-sec │ finalize-p99-sec  vs base         │
+DrainWithHeartbeatOn-10      19.37m ± 158%       19.37m ± 29%  ~ (p=0.758 n=6)
+
+                        │   before   │            after             │
+                        │   jobs/s   │   jobs/s     vs base         │
+DrainWithHeartbeatOn-10   991.5 ± 7%   1012.5 ± 8%  ~ (p=0.818 n=6)
+
+                        │    before    │                after                │
+                        │     B/op     │     B/op      vs base               │
+DrainWithHeartbeatOn-10   5.065Gi ± 9%   1.678Gi ± 3%  -66.87% (p=0.002 n=6)
+
+                        │   before    │               after                │
+                        │  allocs/op  │  allocs/op   vs base               │
+DrainWithHeartbeatOn-10   49.55M ± 5%   28.36M ± 4%  -42.76% (p=0.002 n=6)
+
+## DrainWithHeartbeatOn, all twelve low-load samples (drain rounds 3-8 and the six above)
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+                        │   before   │             after             │
+                        │   sec/op   │   sec/op     vs base          │
+DrainWithHeartbeatOn-10   97.26 ± 9%   100.01 ± 6%  ~ (p=0.242 n=12)
+
+                        │    before     │              after              │
+                        │ claim-p99-sec │ claim-p99-sec  vs base          │
+DrainWithHeartbeatOn-10    4.843m ± 29%    4.843m ± 29%  ~ (p=0.548 n=12)
+
+                        │      before      │               after                │
+                        │ finalize-p99-sec │ finalize-p99-sec  vs base          │
+DrainWithHeartbeatOn-10       19.37m ± 29%        19.37m ± 0%  ~ (p=0.505 n=12)
+
+                        │   before    │             after             │
+                        │   jobs/s    │   jobs/s     vs base          │
+DrainWithHeartbeatOn-10   1.028k ± 8%   1.000k ± 6%  ~ (p=0.247 n=12)
+
+                        │    before    │                after                 │
+                        │     B/op     │     B/op      vs base                │
+DrainWithHeartbeatOn-10   5.065Gi ± 7%   1.667Gi ± 1%  -67.09% (p=0.000 n=12)
+
+                        │   before    │                after                │
+                        │  allocs/op  │  allocs/op   vs base                │
+DrainWithHeartbeatOn-10   49.55M ± 4%   28.13M ± 2%  -43.23% (p=0.000 n=12)

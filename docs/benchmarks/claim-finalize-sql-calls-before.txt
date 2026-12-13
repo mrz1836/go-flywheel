@@ -1,0 +1,108 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkHotPathCalls/claim32-10         	    1000	   6945715 ns/op	  114143 B/op	    2601 allocs/op
+BenchmarkHotPathCalls/stub-10            	    1000	     57236 ns/op	   13025 B/op	     118 allocs/op
+BenchmarkHotPathCalls/renewal-10         	    1000	     49711 ns/op	    8455 B/op	      94 allocs/op
+BenchmarkHotPathCalls/finalize-10        	    1000	    145138 ns/op	   25355 B/op	     282 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkHotPathCalls/claim32-10         	    1000	   6557738 ns/op	  114102 B/op	    2601 allocs/op
+BenchmarkHotPathCalls/stub-10            	    1000	     54678 ns/op	   13034 B/op	     118 allocs/op
+BenchmarkHotPathCalls/renewal-10         	    1000	     43210 ns/op	    8518 B/op	      94 allocs/op
+BenchmarkHotPathCalls/finalize-10        	    1000	    130924 ns/op	   25335 B/op	     282 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkHotPathCalls/claim32-10         	    1000	   6671487 ns/op	  114105 B/op	    2601 allocs/op
+BenchmarkHotPathCalls/stub-10            	    1000	     53485 ns/op	   13026 B/op	     118 allocs/op
+BenchmarkHotPathCalls/renewal-10         	    1000	     42585 ns/op	    8470 B/op	      94 allocs/op
+BenchmarkHotPathCalls/finalize-10        	    1000	    132465 ns/op	   25350 B/op	     282 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkHotPathCalls/claim32-10         	    1000	   6568945 ns/op	  114116 B/op	    2601 allocs/op
+BenchmarkHotPathCalls/stub-10            	    1000	     53437 ns/op	   13016 B/op	     118 allocs/op
+BenchmarkHotPathCalls/renewal-10         	    1000	     42552 ns/op	    8472 B/op	      94 allocs/op
+BenchmarkHotPathCalls/finalize-10        	    1000	    135105 ns/op	   25370 B/op	     282 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkHotPathCalls/claim32-10         	    1000	   6835078 ns/op	  114080 B/op	    2601 allocs/op
+BenchmarkHotPathCalls/stub-10            	    1000	     56703 ns/op	   13050 B/op	     118 allocs/op
+BenchmarkHotPathCalls/renewal-10         	    1000	     42806 ns/op	    8461 B/op	      94 allocs/op
+BenchmarkHotPathCalls/finalize-10        	    1000	    132994 ns/op	   25359 B/op	     282 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkHotPathCalls/claim32-10         	    1000	   7145348 ns/op	  114120 B/op	    2601 allocs/op
+BenchmarkHotPathCalls/stub-10            	    1000	     55198 ns/op	   13038 B/op	     118 allocs/op
+BenchmarkHotPathCalls/renewal-10         	    1000	     47589 ns/op	    8463 B/op	      94 allocs/op
+BenchmarkHotPathCalls/finalize-10        	    1000	    137406 ns/op	   25338 B/op	     282 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkHotPathCallsPostgres/claim32-10         	    1000	   2544193 ns/op	   78341 B/op	    1181 allocs/op
+BenchmarkHotPathCallsPostgres/stub-10            	    1000	    175099 ns/op	   13435 B/op	     116 allocs/op
+BenchmarkHotPathCallsPostgres/renewal-10         	    1000	    210895 ns/op	    8541 B/op	      93 allocs/op
+BenchmarkHotPathCallsPostgres/finalize-10        	    1000	    442566 ns/op	   20774 B/op	     230 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkHotPathCallsPostgres/claim32-10         	    1000	   3486988 ns/op	   78462 B/op	    1181 allocs/op
+BenchmarkHotPathCallsPostgres/stub-10            	    1000	    242187 ns/op	   13386 B/op	     116 allocs/op
+BenchmarkHotPathCallsPostgres/renewal-10         	    1000	    224462 ns/op	    8552 B/op	      93 allocs/op
+BenchmarkHotPathCallsPostgres/finalize-10        	    1000	    432402 ns/op	   20770 B/op	     230 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkHotPathCallsPostgres/claim32-10         	    1000	   3753696 ns/op	   78622 B/op	    1182 allocs/op
+BenchmarkHotPathCallsPostgres/stub-10            	    1000	    207608 ns/op	   13398 B/op	     116 allocs/op
+BenchmarkHotPathCallsPostgres/renewal-10         	    1000	    225921 ns/op	    8551 B/op	      93 allocs/op
+BenchmarkHotPathCallsPostgres/finalize-10        	    1000	    444597 ns/op	   20775 B/op	     230 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkHotPathCallsPostgres/claim32-10         	    1000	   3323607 ns/op	   78301 B/op	    1181 allocs/op
+BenchmarkHotPathCallsPostgres/stub-10            	    1000	    238749 ns/op	   13391 B/op	     116 allocs/op
+BenchmarkHotPathCallsPostgres/renewal-10         	    1000	    211448 ns/op	    8538 B/op	      93 allocs/op
+BenchmarkHotPathCallsPostgres/finalize-10        	    1000	    438261 ns/op	   20785 B/op	     230 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkHotPathCallsPostgres/claim32-10         	    1000	   2753912 ns/op	   78116 B/op	    1181 allocs/op
+BenchmarkHotPathCallsPostgres/stub-10            	    1000	    234857 ns/op	   13387 B/op	     116 allocs/op
+BenchmarkHotPathCallsPostgres/renewal-10         	    1000	    230500 ns/op	    8559 B/op	      93 allocs/op
+BenchmarkHotPathCallsPostgres/finalize-10        	    1000	    459296 ns/op	   20779 B/op	     230 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkHotPathCallsPostgres/claim32-10         	    1000	   1198711 ns/op	   77823 B/op	    1181 allocs/op
+BenchmarkHotPathCallsPostgres/stub-10            	    1000	    217698 ns/op	   13397 B/op	     116 allocs/op
+BenchmarkHotPathCallsPostgres/renewal-10         	    1000	    190972 ns/op	    8564 B/op	      93 allocs/op
+BenchmarkHotPathCallsPostgres/finalize-10        	    1000	    432805 ns/op	   20780 B/op	     230 allocs/op
+PASS
