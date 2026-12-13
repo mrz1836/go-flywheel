@@ -55,6 +55,7 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"replay.go activeKeyHeld": {
 			unscoped: "jobs_unique_active_key has no deleted_at condition, so a soft-deleted holder still blocks",
 		},
+		"runner.go Runner.pendingCount": {filters: true},
 		"seed.go seedJobSQL": {
 			unscoped: "a soft-deleted job's history can still be seeded, as before the executor path",
 		},
