@@ -18,7 +18,6 @@ import (
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // maxErrorMessage is the byte cap on a stored JobRun.error_message.
@@ -281,12 +280,14 @@ func (o DriverOpts) barrierMaxChildren() int {
 // it reclaimed in reclaim order. now stamps what the reclaim writes
 // (finalized_at, updated_at); cutoff alone decides which leases are expired.
 //
+// Its statements run on ex, the batch's transaction.
+//
 // The dialect passes this *up* into the shared loop rather than the loop
 // reaching *down* into the dialect, because Go embedding promotes methods
 // without dispatching them: a loop on baseDriver calling d.reclaimExpired would
 // bind to baseDriver's own copy, never the outer type's, and the SKIP LOCKED
 // path would silently never run.
-type reclaimFunc func(ctx context.Context, tx *gorm.DB, now, cutoff time.Time, limit int) ([]reclaimedJob, error)
+type reclaimFunc func(ctx context.Context, ex Executor, now, cutoff time.Time, limit int) ([]reclaimedJob, error)
 
 // reclaimedJob is one job a reclaim batch took from an expired lease: the state
 // the reclaim left it in, and what the sweep needs to crash its run stub, report
@@ -300,14 +301,14 @@ type reclaimedJob struct {
 // reclaimRow is one expired lease as a dialect's reclaim reads it, with the
 // lease that orders it. State is the state the reclaim applied.
 type reclaimRow struct {
-	ID          string    `gorm:"column:id"`
-	State       string    `gorm:"column:state"`
-	Kind        string    `gorm:"column:kind"`
-	Queue       string    `gorm:"column:queue"`
-	Attempt     int       `gorm:"column:attempt"`
-	MaxAttempts int       `gorm:"column:max_attempts"`
-	ParentJobID *string   `gorm:"column:parent_job_id"`
-	LeasedUntil time.Time `gorm:"column:leased_until"`
+	ID          string
+	State       string
+	Kind        string
+	Queue       string
+	Attempt     int
+	MaxAttempts int
+	ParentJobID *string
+	LeasedUntil time.Time
 }
 
 // inReclaimOrder returns rows as reclaimed jobs, oldest expired lease first and
@@ -1177,23 +1178,26 @@ func (d *baseDriver) sweep(ctx context.Context, now time.Time, reclaim reclaimFu
 // audit row still reading started, or end a generation without its continuation.
 // It returns the batch's jobs in reclaim order, each with its crashed run and the
 // state the reclaim applied.
+//
+// GORM opens the transaction (gormTx), so a SQLite DSN's _txlock=immediate
+// applies to it, and every statement in it is plain SQL on its executor.
 func (d *baseDriver) sweepBatch(
 	ctx context.Context, now, cutoff time.Time, limit int, reclaim reclaimFunc,
 ) ([]SweptJob, error) {
 	var swept []SweptJob
-	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		jobs, err := reclaim(ctx, tx, now, cutoff, limit)
+	err := gormTx(ctx, d.db, func(ex Executor) error {
+		jobs, err := reclaim(ctx, ex, now, cutoff, limit)
 		if err != nil {
 			return err
 		}
 		if len(jobs) == 0 {
 			return nil
 		}
-		runs, err := crashStaleStubs(tx, jobs, now)
+		runs, err := crashStaleStubs(ctx, ex, jobs, now)
 		if err != nil {
 			return fmt.Errorf("jobs: crash stale stubs: %w", err)
 		}
-		if err := fireDiscardedParentsBarriers(ctx, tx, jobs); err != nil {
+		if err := fireDiscardedParentsBarriers(ctx, ex, jobs); err != nil {
 			return err
 		}
 		swept = make([]SweptJob, len(jobs))
@@ -1299,15 +1303,37 @@ func finalizeRunRow(ctx context.Context, ex Executor, runID string, upd map[stri
 
 // crashedStub is one run stub the sweep marked crashed.
 type crashedStub struct {
-	ID      string `gorm:"column:id"`
-	JobID   string `gorm:"column:job_id"`
-	Attempt int    `gorm:"column:attempt"`
+	ID      string
+	JobID   string
+	Attempt int
+}
+
+// scanCrashedStubs reads rows of a stub's id, job id and attempt, in that
+// order, and closes them, so the next statement can run on the same
+// transaction. err is the error of the statement that returned rows.
+func scanCrashedStubs(rows Rows, err error) ([]crashedStub, error) {
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []crashedStub
+	for rows.Next() {
+		var s crashedStub
+		if err := rows.Scan(&s.ID, &s.JobID, &s.Attempt); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // crashStaleStubs marks the run stub of each reclaimed attempt crashed and logs
-// its finish, in the caller's transaction — one statement per state the reclaim
-// applied on PostgreSQL, and a read and a write per state on SQLite, for the
-// reasons finalizeRunRow gives. It returns, per job, the run of its crashed
+// its finish, on ex, the batch's transaction — one statement per state the
+// reclaim applied on PostgreSQL, and a read and a write per state on SQLite, for
+// the reasons finalizeRunRow gives. It returns, per job, the run of its crashed
 // attempt: the stub at the job's attempt. A job whose process died before it
 // committed that stub has none.
 //
@@ -1321,12 +1347,20 @@ type crashedStub struct {
 //
 // Each stub is found through its job's own attempt, keyed by the batch's job
 // ids, so a statement binds one value per job: the bound SweepBatchSize already
-// places on the reclaim.
+// places on the reclaim. On PostgreSQL that is a data-modifying CTE per state:
+//
+//	WITH u AS (UPDATE job_runs SET finished_at = $1, job_state = $2, outcome = $3 FROM jobs j
+//	  WHERE j.id IN ($4,…) AND job_runs.job_id = j.id AND job_runs.attempt = j.attempt
+//	  AND job_runs.outcome = $n RETURNING job_runs.id, job_runs.job_id, job_runs.attempt, job_runs.finished_at),
+//	f AS (<the finish-log insert from u>) SELECT id, job_id, attempt FROM u
+//
+// The job ids come from the reclaim, which already left soft-deleted jobs out,
+// so the join adds no deleted_at condition.
 //
 // The stub records the state the reclaim applied to its job, so a crashed
 // attempt's effect on the job — back to available, or discarded when it ended
 // the job — is countable from runs alone, like every finalized attempt's.
-func crashStaleStubs(tx *gorm.DB, jobs []reclaimedJob, now time.Time) (map[string]string, error) {
+func crashStaleStubs(ctx context.Context, ex Executor, jobs []reclaimedJob, now time.Time) (map[string]string, error) {
 	byState := make(map[string][]string, 2)
 	for _, j := range jobs {
 		byState[j.State] = append(byState[j.State], j.ID)
@@ -1341,27 +1375,27 @@ func crashStaleStubs(tx *gorm.DB, jobs []reclaimedJob, now time.Time) (map[strin
 	states := []string{string(StateAvailable), string(StateDiscarded)}
 
 	var stubs []crashedStub
-	if tx.Name() == "postgres" {
+	if dialectOf(ex) == DialectPostgres {
 		for _, state := range states {
 			group := byState[state]
 			if len(group) == 0 {
 				continue
 			}
-			set, args := updateSetClause(upd(state))
-			args = append(args, group, string(OutcomeStarted))
-			var crashed []crashedStub
-			if err := tx.Raw(`WITH u AS (UPDATE job_runs SET `+set+` FROM jobs j `+
-				`WHERE j.id IN ? AND job_runs.job_id = j.id AND job_runs.attempt = j.attempt AND job_runs.outcome = ? `+
-				`RETURNING job_runs.id, job_runs.job_id, job_runs.attempt, job_runs.finished_at), `+
-				`f AS (`+fmt.Sprintf(finishLogInsert, "u", "")+`) SELECT id, job_id, attempt FROM u`,
-				args...).Scan(&crashed).Error; err != nil {
+			var a sqlArgs
+			set := setList(&a, upd(state))
+			crashed, err := scanCrashedStubs(ex.Query(ctx, `WITH u AS (UPDATE job_runs SET `+set+` FROM jobs j `+
+				`WHERE j.id IN `+a.bindList(group)+` AND job_runs.job_id = j.id AND job_runs.attempt = j.attempt `+
+				`AND job_runs.outcome = `+a.bind(string(OutcomeStarted))+
+				` RETURNING job_runs.id, job_runs.job_id, job_runs.attempt, job_runs.finished_at), `+
+				`f AS (`+fmt.Sprintf(finishLogInsert, "u", "")+`) SELECT id, job_id, attempt FROM u`, a.vals...))
+			if err != nil {
 				return nil, err
 			}
 			stubs = append(stubs, crashed...)
 		}
 	} else {
 		var err error
-		if stubs, err = crashStaleStubsSQLite(tx, jobs, states, upd); err != nil {
+		if stubs, err = crashStaleStubsSQLite(ctx, ex, jobs, states, upd); err != nil {
 			return nil, err
 		}
 	}
@@ -1377,9 +1411,13 @@ func crashStaleStubs(tx *gorm.DB, jobs []reclaimedJob, now time.Time) (map[strin
 // reads the batch's started stubs, keeps each one at its job's attempt, and
 // crashes those by run id, one update per state, before logging their finishes.
 // The single writer holds the batch's lock, so the read and the writes cannot
-// diverge.
+// diverge:
+//
+//	SELECT id, job_id, attempt FROM job_runs WHERE job_id IN ($1,…) AND outcome = $n
+//	UPDATE job_runs SET finished_at = $1, job_state = $2, outcome = $3 WHERE id IN ($4,…)
+//	<the finish-log insert from job_runs> AND id IN ($1,…)
 func crashStaleStubsSQLite(
-	tx *gorm.DB, jobs []reclaimedJob, states []string, upd func(state string) map[string]any,
+	ctx context.Context, ex Executor, jobs []reclaimedJob, states []string, upd func(state string) map[string]any,
 ) ([]crashedStub, error) {
 	ids := make([]string, len(jobs))
 	byID := make(map[string]reclaimedJob, len(jobs))
@@ -1387,9 +1425,10 @@ func crashStaleStubsSQLite(
 		ids[i] = j.ID
 		byID[j.ID] = j
 	}
-	var started []crashedStub
-	if err := tx.Model(&jobRunRow{}).Select("id", "job_id", "attempt").
-		Where("job_id IN ? AND outcome = ?", ids, string(OutcomeStarted)).Find(&started).Error; err != nil {
+	var a sqlArgs
+	started, err := scanCrashedStubs(ex.Query(ctx, `SELECT id, job_id, attempt FROM job_runs WHERE job_id IN `+
+		a.bindList(ids)+` AND outcome = `+a.bind(string(OutcomeStarted)), a.vals...))
+	if err != nil {
 		return nil, err
 	}
 
@@ -1406,7 +1445,9 @@ func crashStaleStubsSQLite(
 	}
 	for _, state := range states {
 		if group := runsByState[state]; len(group) > 0 {
-			if err := tx.Model(&jobRunRow{}).Where("id IN ?", group).Updates(upd(state)).Error; err != nil {
+			var u sqlArgs
+			set := setList(&u, upd(state))
+			if _, err := ex.Exec(ctx, `UPDATE job_runs SET `+set+` WHERE id IN `+u.bindList(group), u.vals...); err != nil {
 				return nil, err
 			}
 		}
@@ -1415,39 +1456,17 @@ func crashStaleStubsSQLite(
 	for i, s := range stubs {
 		runIDs[i] = s.ID
 	}
-	if err := tx.Exec(fmt.Sprintf(finishLogInsert, "job_runs", " AND id IN ?"), runIDs).Error; err != nil {
+	var f sqlArgs
+	if _, err := ex.Exec(ctx, fmt.Sprintf(finishLogInsert, "job_runs", " AND id IN "+f.bindList(runIDs)),
+		f.vals...); err != nil {
 		return nil, err
 	}
 	return stubs, nil
 }
 
-// updateSetClause renders a column map as an UPDATE's SET list for raw SQL, in
-// column order so the statement text is stable. A gorm.Expr value is spliced as
-// its SQL with its own bind values; every other value is one bind. The column
-// names are the runtime's own fixed identifiers, never caller input.
-func updateSetClause(upd map[string]any) (string, []any) {
-	cols := make([]string, 0, len(upd))
-	for col := range upd {
-		cols = append(cols, col)
-	}
-	slices.Sort(cols)
-	parts := make([]string, len(cols))
-	var args []any
-	for i, col := range cols {
-		if expr, ok := upd[col].(clause.Expr); ok {
-			parts[i] = col + " = " + expr.SQL
-			args = append(args, expr.Vars...)
-			continue
-		}
-		parts[i] = col + " = ?"
-		args = append(args, upd[col])
-	}
-	return strings.Join(parts, ", "), args
-}
-
 // reclaimUpdate is the jobs-row column set for a lease reclaim that returns the
-// job to the queue. Only SQLite's reclaim uses it, with reclaimDiscardUpdate for
-// the jobs it discards. PostgreSQL's reclaim is one statement that decides each
+// job to the queue. Only SQLite's reclaim uses it (reclaimJobsSQL), with
+// reclaimDiscardUpdate for the jobs it discards. PostgreSQL's reclaim is one statement that decides each
 // row's state in place, with a CASE, so it spells the same columns out in its
 // SQL; a change here has to be made there too.
 //
@@ -1765,8 +1784,8 @@ const (
 // parent's generation. The parents are checked in id order, so two sweeps whose
 // batches share parents lock those parent rows in the same order. jobs is in
 // reclaim order, and a continuation is spawned by the last of its parent's
-// children the batch discarded.
-func fireDiscardedParentsBarriers(ctx context.Context, tx *gorm.DB, jobs []reclaimedJob) error {
+// children the batch discarded. The checks run on ex, the batch's transaction.
+func fireDiscardedParentsBarriers(ctx context.Context, ex Executor, jobs []reclaimedJob) error {
 	lastDiscarded := map[string]string{}
 	for _, j := range jobs {
 		if j.State == string(StateDiscarded) && j.ParentJobID != nil {
@@ -1774,7 +1793,7 @@ func fireDiscardedParentsBarriers(ctx context.Context, tx *gorm.DB, jobs []recla
 		}
 	}
 	for _, parentID := range slices.Sorted(maps.Keys(lastDiscarded)) {
-		if _, err := fireBarrierIfComplete(ctx, tx, parentID, lastDiscarded[parentID], nil); err != nil {
+		if _, err := fireBarrierIfCompleteOn(ctx, ex, parentID, lastDiscarded[parentID], nil); err != nil {
 			return err
 		}
 	}

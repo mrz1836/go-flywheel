@@ -66,43 +66,58 @@ func (d *postgresDriver) Sweep(ctx context.Context, now time.Time) (int, error) 
 // probes each reclaimed job's own runs through job_runs_job_attempt; the lock
 // SKIP LOCKED takes covers the jobs rows alone.
 //
-// The predicate carries deleted_at IS NULL explicitly. A raw statement gets no
-// GORM soft-delete scope, and without it this dialect would reclaim
-// soft-deleted running jobs while SQLite's Model-scoped path does not — a
-// dialect divergence in a reclaim path, introduced by the rewrite that exists to
-// make the dialects explicit.
+// It is one statement on ex, the batch's transaction. The budget, the cutoff
+// and the limit bind in the order they appear, and now binds once for both of
+// its uses. The predicate carries deleted_at IS NULL, as SQLite's does: plain
+// SQL inherits no soft-delete scope, and without it the sweep would reclaim
+// soft-deleted running jobs. RETURNING's columns are read by position into a
+// reclaimRow.
 func (d *postgresDriver) reclaimExpired(
-	ctx context.Context, tx *gorm.DB, now, cutoff time.Time, limit int,
+	ctx context.Context, ex Executor, now, cutoff time.Time, limit int,
 ) ([]reclaimedJob, error) {
-	spent, args := "attempt >= max_attempts", []any{}
+	var a sqlArgs
+	spent := "attempt >= max_attempts"
 	if maxCrashes := d.opts.MaxCrashes; maxCrashes > 0 {
 		spent = "(attempt >= max_attempts OR 1 + (SELECT count(*) FROM job_runs r " +
-			"WHERE r.job_id = jobs.id AND " + crashedRunCondition + ") >= ?)"
-		args = append(args, maxCrashes)
+			"WHERE r.job_id = jobs.id AND " + crashedRunCondition + ") >= " + a.bind(maxCrashes) + ")"
 	}
-	sql := `
+	expiredBefore, batch, at := a.bind(cutoff), a.bind(limit), a.bind(now)
+	sql := fmt.Sprintf(`
 WITH expired AS (
-    SELECT id, leased_until, ` + spent + ` AS spent FROM jobs
-    WHERE state = 'running' AND leased_until < ? AND deleted_at IS NULL
+    SELECT id, leased_until, %[1]s AS spent FROM jobs
+    WHERE state = 'running' AND leased_until < %[2]s AND deleted_at IS NULL
     ORDER BY leased_until
-    LIMIT ?
+    LIMIT %[3]s
     FOR UPDATE SKIP LOCKED
 )
 UPDATE jobs
 SET state = CASE WHEN expired.spent THEN 'discarded' ELSE 'available' END,
-    finalized_at = CASE WHEN expired.spent THEN ? ELSE jobs.finalized_at END,
-    leased_until = NULL, lease_token = NULL, updated_at = ?
+    finalized_at = CASE WHEN expired.spent THEN %[4]s ELSE jobs.finalized_at END,
+    leased_until = NULL, lease_token = NULL, updated_at = %[4]s
 FROM expired
 WHERE jobs.id = expired.id
 RETURNING jobs.id, jobs.state, jobs.kind, jobs.queue, jobs.attempt, jobs.max_attempts, jobs.parent_job_id,
-    expired.leased_until`
+    expired.leased_until`, spent, expiredBefore, batch, at)
 
-	var rows []reclaimRow
-	args = append(args, cutoff, limit, now, now)
-	if err := tx.WithContext(ctx).Raw(sql, args...).Scan(&rows).Error; err != nil {
+	rows, err := ex.Query(ctx, sql, a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("jobs: reclaim jobs: %w", err)
 	}
-	return inReclaimOrder(rows), nil
+	defer func() { _ = rows.Close() }()
+	var reclaimed []reclaimRow
+	for rows.Next() {
+		var r reclaimRow
+		if err := rows.Scan(
+			&r.ID, &r.State, &r.Kind, &r.Queue, &r.Attempt, &r.MaxAttempts, &r.ParentJobID, &r.LeasedUntil,
+		); err != nil {
+			return nil, fmt.Errorf("jobs: reclaim jobs: %w", err)
+		}
+		reclaimed = append(reclaimed, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("jobs: reclaim jobs: %w", err)
+	}
+	return inReclaimOrder(reclaimed), nil
 }
 
 // Dequeue claims up to limit ready jobs in one round trip: the CTE selects and
