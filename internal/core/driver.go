@@ -960,20 +960,29 @@ func (d *baseDriver) Finalize(
 //
 // until is an absolute expiry rather than an extension, so a caller that renews
 // to now+lease cannot bank an ever-growing lease out of a stalled heartbeat.
+//
+// It is renewLeaseSQL, one statement on the executor over the driver's handle,
+// stamping updated_at from the context's clock. One row affected means the
+// claim still holds the job; none means it does not, a soft-deleted job
+// included.
 func (d *baseDriver) RenewLease(
 	ctx context.Context, jobID, leaseToken string, until time.Time,
 ) (bool, error) {
-	res := d.db.WithContext(ctx).Model(&jobRow{}).
-		Where("id = ? AND state = ? AND lease_token = ?", jobID, string(StateRunning), leaseToken).
-		Updates(map[string]any{
-			"leased_until": until,
-			"updated_at":   models.ClockFrom(ctx).Now(ctx),
-		})
-	if res.Error != nil {
-		return false, fmt.Errorf("jobs: renew lease: %w", res.Error)
+	ex, err := bridgeGORM(d.db)
+	if err != nil {
+		return false, fmt.Errorf("jobs: renew lease: %w", err)
 	}
-	return res.RowsAffected == 1, nil
+	n, err := ex.Exec(ctx, renewLeaseSQL, until, models.ClockFrom(ctx).Now(ctx), jobID, leaseToken)
+	if err != nil {
+		return false, fmt.Errorf("jobs: renew lease: %w", err)
+	}
+	return n == 1, nil
 }
+
+// renewLeaseSQL extends a lease under the fence Finalize applies, on a job that
+// has not been soft-deleted.
+const renewLeaseSQL = `UPDATE jobs SET leased_until = $1, updated_at = $2 ` +
+	`WHERE id = $3 AND state = 'running' AND lease_token = $4 AND deleted_at IS NULL`
 
 // buildChildRow constructs the jobs row for one follow-up from fu, the spawning
 // job's id, and d, the defaults of fu's kind (nil for none), stamped for source
