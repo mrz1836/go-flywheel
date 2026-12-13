@@ -1615,7 +1615,8 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 		return "", nil, fmt.Errorf("jobs: marshal barrier args: %w", err)
 	}
 	routed := kindDefaultsFrom(ctx, b.Kind).applyTo(
-		InsertOpts{Queue: b.Queue, Priority: b.Priority, ExecutorClass: b.ExecutorClass})
+		InsertOpts{Queue: b.Queue, Priority: b.Priority, ExecutorClass: b.ExecutorClass},
+	)
 	spec := barrierSpec{
 		Args:          args,
 		Queue:         orString(routed.Queue, raw.Queue),
@@ -1666,8 +1667,8 @@ func fireBarrierIfComplete(
 // on a soft-deleted parent: the gate (barrierGateSQL), the locked re-read
 // (barrierLockSQL, with FOR UPDATE on PostgreSQL), the count of the pending
 // children (barrierSiblingsSQL), the continuation's insert (conflictInsertChunk),
-// and the clear (clearBarrierSQL). The clear stamps updated_at from gormNow, the
-// source GORM stamped it from when it wrote the clear.
+// and the clear (clearBarrierSQL). The clear stamps updated_at with gormNow: the
+// GORM handle's NowFunc, not the context's clock.
 //
 // spawnedBy is the child whose terminal transition this check follows, which an
 // InsertHook on ctx's Client sees as the continuation's InsertInfo.SpawnedBy; a
@@ -1759,7 +1760,7 @@ func fireBarrierIfCompleteOn(
 }
 
 // The statements of a barrier, each on one parent's row by its id, and none on
-// a soft-deleted parent, as GORM scoped them to the job model.
+// a soft-deleted parent.
 const (
 	// barrierRoutingSQL reads the routing a continuation falls back on from the
 	// parent declaring the barrier (resolveBarrierColumns).

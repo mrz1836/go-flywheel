@@ -1,0 +1,122 @@
+### Per call, SQLite
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+                                               │   before    │               after                │
+                                               │   sec/op    │   sec/op     vs base               │
+SweepAndChildrenCalls/sweep100-10                4.609m ± 2%   4.452m ± 4%   -3.40% (p=0.026 n=6)
+SweepAndChildrenCalls/finalize10followups-10     300.2µ ± 4%   299.3µ ± 3%        ~ (p=0.818 n=6)
+SweepAndChildrenCalls/barrierFire-10             272.7µ ± 6%   242.4µ ± 2%  -11.09% (p=0.002 n=6)
+SweepAndChildrenCalls/runLogFlush100-10          630.9µ ± 3%   557.0µ ± 3%  -11.71% (p=0.002 n=6)
+SweepAndChildrenCalls/limiterAcquireRelease-10   177.9µ ± 8%   135.9µ ± 2%  -23.61% (p=0.002 n=6)
+geomean                                          531.3µ        476.1µ       -10.40%
+
+                                               │    before     │                after                │
+                                               │     B/op      │     B/op      vs base               │
+SweepAndChildrenCalls/sweep100-10                 290.7Ki ± 0%   277.2Ki ± 0%   -4.64% (p=0.002 n=6)
+SweepAndChildrenCalls/finalize10followups-10      40.00Ki ± 1%   40.04Ki ± 0%        ~ (p=1.000 n=6)
+SweepAndChildrenCalls/barrierFire-10              39.44Ki ± 0%   17.58Ki ± 1%  -55.42% (p=0.002 n=6)
+SweepAndChildrenCalls/runLogFlush100-10          131.74Ki ± 0%   84.94Ki ± 0%  -35.53% (p=0.002 n=6)
+SweepAndChildrenCalls/limiterAcquireRelease-10    46.35Ki ± 0%   11.88Ki ± 1%  -74.37% (p=0.002 n=6)
+geomean                                           77.53Ki        45.59Ki       -41.20%
+
+                                               │   before    │               after                │
+                                               │  allocs/op  │  allocs/op   vs base               │
+SweepAndChildrenCalls/sweep100-10                5.176k ± 0%   4.114k ± 0%  -20.52% (p=0.002 n=6)
+SweepAndChildrenCalls/finalize10followups-10      672.0 ± 0%    669.0 ± 0%   -0.45% (p=0.002 n=6)
+SweepAndChildrenCalls/barrierFire-10              579.0 ± 0%    378.5 ± 0%  -34.63% (p=0.002 n=6)
+SweepAndChildrenCalls/runLogFlush100-10          1782.0 ± 0%    822.0 ± 0%  -53.87% (p=0.002 n=6)
+SweepAndChildrenCalls/limiterAcquireRelease-10    531.0 ± 0%    233.0 ± 0%  -56.12% (p=0.002 n=6)
+geomean                                          1.138k         724.4       -36.32%
+
+### Per call, PostgreSQL
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+                                                     │    before    │               after                │
+                                                     │    sec/op    │   sec/op     vs base               │
+SweepAndChildrenCallsPostgres/sweep100-10              11.58m ±  1%   10.35m ± 3%  -10.62% (p=0.002 n=6)
+SweepAndChildrenCallsPostgres/finalize10followups-10   856.4µ ± 11%   841.2µ ± 7%        ~ (p=0.485 n=6)
+SweepAndChildrenCallsPostgres/barrierFire-10           1.042m ±  4%   1.015m ± 4%   -2.60% (p=0.041 n=6)
+SweepAndChildrenCallsPostgres/runLogFlush100-10        1.670m ±  4%   1.519m ± 6%   -9.01% (p=0.002 n=6)
+geomean                                                2.038m         1.914m        -6.08%
+
+                                                     │    before    │                after                │
+                                                     │     B/op     │     B/op      vs base               │
+SweepAndChildrenCallsPostgres/sweep100-10              249.4Ki ± 1%   195.2Ki ± 0%  -21.72% (p=0.002 n=6)
+SweepAndChildrenCallsPostgres/finalize10followups-10   58.16Ki ± 0%   58.12Ki ± 0%        ~ (p=0.065 n=6)
+SweepAndChildrenCallsPostgres/barrierFire-10           40.19Ki ± 1%   17.41Ki ± 0%  -56.68% (p=0.002 n=6)
+SweepAndChildrenCallsPostgres/runLogFlush100-10        300.4Ki ± 0%   226.1Ki ± 0%  -24.75% (p=0.002 n=6)
+geomean                                                115.0Ki        81.74Ki       -28.94%
+
+                                                     │   before    │               after                │
+                                                     │  allocs/op  │  allocs/op   vs base               │
+SweepAndChildrenCallsPostgres/sweep100-10              3.387k ± 0%   2.089k ± 0%  -38.32% (p=0.002 n=6)
+SweepAndChildrenCallsPostgres/finalize10followups-10    599.0 ± 0%    597.0 ± 0%   -0.33% (p=0.002 n=6)
+SweepAndChildrenCallsPostgres/barrierFire-10            543.0 ± 0%    331.0 ± 0%  -39.04% (p=0.002 n=6)
+SweepAndChildrenCallsPostgres/runLogFlush100-10        2403.0 ± 0%    741.0 ± 0%  -69.16% (p=0.002 n=6)
+geomean                                                1.276k         743.7       -41.70%
+
+### DBLimiter on PostgreSQL
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+                                              │   before    │               after               │
+                                              │   sec/op    │   sec/op     vs base              │
+DBLimiterAcquirePostgres/without_overrides-10   724.3µ ± 4%   693.4µ ± 2%  -4.27% (p=0.015 n=6)
+DBLimiterAcquirePostgres/with_overrides-10      716.6µ ± 2%   698.2µ ± 1%  -2.58% (p=0.002 n=6)
+geomean                                         720.5µ        695.8µ       -3.42%
+
+                                              │    before    │                after                │
+                                              │     B/op     │     B/op      vs base               │
+DBLimiterAcquirePostgres/without_overrides-10   49.93Ki ± 1%   11.95Ki ± 0%  -76.06% (p=0.002 n=6)
+DBLimiterAcquirePostgres/with_overrides-10      49.95Ki ± 0%   11.90Ki ± 0%  -76.17% (p=0.002 n=6)
+geomean                                         49.94Ki        11.93Ki       -76.12%
+
+                                              │   before   │               after               │
+                                              │ allocs/op  │ allocs/op   vs base               │
+DBLimiterAcquirePostgres/without_overrides-10   526.0 ± 0%   203.0 ± 0%  -61.41% (p=0.002 n=6)
+DBLimiterAcquirePostgres/with_overrides-10      527.0 ± 0%   204.0 ± 0%  -61.29% (p=0.002 n=6)
+geomean                                         526.5        203.5       -61.35%
+
+### Drains (loadtest)
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+                         │   before    │               after                │
+                         │   sec/op    │    sec/op     vs base              │
+DrainWithLogCaptureOn-10    92.88 ± 2%    92.51 ±  2%       ~ (p=0.485 n=6)
+Sweep100k-10               126.6µ ± 2%   120.8µ ± 10%       ~ (p=0.065 n=6)
+geomean                    108.4m        105.7m        -2.53%
+
+                         │    before     │             after              │
+                         │ claim-p99-sec │ claim-p99-sec  vs base         │
+DrainWithLogCaptureOn-10    2.422m ± 29%    2.422m ± 29%  ~ (p=1.000 n=6)
+
+                         │      before      │               after               │
+                         │ finalize-p99-sec │ finalize-p99-sec  vs base         │
+DrainWithLogCaptureOn-10       9.686m ± 58%       9.686m ± 58%  ~ (p=1.000 n=6)
+
+                         │   before    │            after             │
+                         │   jobs/s    │   jobs/s     vs base         │
+DrainWithLogCaptureOn-10   1.077k ± 2%   1.081k ± 2%  ~ (p=0.409 n=6)
+
+                         │    before     │                after                │
+                         │     B/op      │     B/op      vs base               │
+DrainWithLogCaptureOn-10    5.520Gi ± 0%   4.132Gi ± 0%  -25.15% (p=0.002 n=6)
+Sweep100k-10               15.633Ki ± 2%   5.036Ki ± 0%  -67.79% (p=0.002 n=6)
+geomean                     9.289Mi        4.561Mi       -50.90%
+
+                         │   before    │               after                │
+                         │  allocs/op  │  allocs/op   vs base               │
+DrainWithLogCaptureOn-10   57.41M ± 0%   41.40M ± 0%  -27.88% (p=0.002 n=6)
+Sweep100k-10               109.00 ± 0%    59.00 ± 0%  -45.87% (p=0.002 n=6)
+geomean                    79.10k        49.43k       -37.52%
+
+             │    before     │                after                 │
+             │ sweep-p99-sec │ sweep-p99-sec  vs base               │
+Sweep100k-10    271.0µ ± 12%    195.4µ ± 22%  -27.90% (p=0.009 n=6)

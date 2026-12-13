@@ -1,0 +1,62 @@
+# Interleaved rounds: the time and the load averages (1, 5, 15 minutes) at the start and end of each run
+13:44:18 calls round 1
+13:44:19 calls before start load: 10.06 79.20 87.05
+13:44:42 calls before end load: 8.70 73.32 84.70
+13:44:42 calls after start load: 8.70 73.32 84.70
+13:45:07 calls after end load: 7.02 67.74 82.36
+13:45:07 calls round 2
+13:45:07 calls after start load: 7.02 67.74 82.36
+13:45:30 calls after end load: 6.84 62.80 80.15
+13:45:30 calls before start load: 6.84 62.80 80.15
+13:45:54 calls before end load: 6.08 59.00 78.39
+13:45:54 calls round 3
+13:45:54 calls before start load: 6.08 59.00 78.39
+13:46:18 calls before end load: 5.61 54.64 76.25
+13:46:18 calls after start load: 5.61 54.64 76.25
+13:46:41 calls after end load: 5.15 50.59 74.16
+13:46:41 calls round 4
+13:46:41 calls after start load: 5.15 50.59 74.16
+13:47:05 calls after end load: 5.35 46.96 72.17
+13:47:05 calls before start load: 5.35 46.96 72.17
+13:47:21 calls before end load: 5.27 44.91 71.00
+13:47:21 calls round 5
+13:47:21 calls before start load: 5.27 44.91 71.00
+13:47:45 calls before end load: 5.41 41.76 69.11
+13:47:45 calls after start load: 5.41 41.76 69.11
+13:48:09 calls after end load: 5.59 39.45 67.64
+13:48:09 calls round 6
+13:48:09 calls after start load: 5.59 39.45 67.64
+13:48:32 calls after end load: 5.81 36.79 65.86
+13:48:32 calls before start load: 5.81 36.79 65.86
+13:48:56 calls before end load: 5.23 34.16 64.07
+13:48:56 drain round 1
+13:48:56 drain before start load: 5.23 34.16 64.07
+13:50:39 drain before end load: 5.63 26.15 57.64
+13:50:39 drain after start load: 5.63 26.15 57.64
+13:52:26 drain after end load: 8.88 20.90 51.74
+13:52:26 drain round 2
+13:52:26 drain after start load: 8.88 20.90 51.74
+13:54:12 drain after end load: 11.37 17.98 47.00
+13:54:12 drain before start load: 11.37 17.98 47.00
+13:55:58 drain before end load: 10.32 15.73 42.74
+13:55:58 drain round 3
+13:55:58 drain before start load: 10.32 15.73 42.74
+13:57:44 drain before end load: 11.79 14.50 39.12
+13:57:44 drain after start load: 11.79 14.50 39.12
+13:59:31 drain after end load: 9.78 13.11 35.59
+13:59:31 drain round 4
+13:59:31 drain after start load: 9.78 13.11 35.59
+14:01:15 drain after end load: 7.43 11.31 32.27
+14:01:15 drain before start load: 7.43 11.31 32.27
+14:02:59 drain before end load: 6.62 10.03 29.45
+14:02:59 drain round 5
+14:02:59 drain before start load: 6.62 10.03 29.45
+14:04:43 drain before end load: 5.38 8.59 26.63
+14:04:43 drain after start load: 5.38 8.59 26.63
+14:06:30 drain after end load: 5.81 7.89 24.26
+14:06:30 drain round 6
+14:06:30 drain after start load: 5.81 7.89 24.26
+14:08:13 drain after end load: 6.31 7.36 22.15
+14:08:13 drain before start load: 6.31 7.36 22.15
+14:09:57 drain before end load: 8.36 7.78 20.59
+14:09:57 done

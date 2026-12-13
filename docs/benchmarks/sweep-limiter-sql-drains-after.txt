@@ -1,0 +1,43 @@
+# BenchmarkSweep100k and BenchmarkDrainWithLogCaptureOn (loadtest, PostgreSQL, 100,000 jobs), six rounds
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkDrainWithLogCaptureOn-10    	       1	92009441042 ns/op	   2421583 claim-p99-ns	   9686330 finalize-p99-ns	      1087 jobs/s	4440067856 B/op	41442520 allocs/op
+BenchmarkSweep100k-10                	    9256	    120959 ns/op	    239304 sweep-p99-ns	    5159 B/op	      59 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkDrainWithLogCaptureOn-10    	       1	94756872042 ns/op	   3126250 claim-p99-ns	  15315433 finalize-p99-ns	      1055 jobs/s	4430067912 B/op	41303524 allocs/op
+BenchmarkSweep100k-10                	    9726	    121307 ns/op	    195391 sweep-p99-ns	    5145 B/op	      59 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkDrainWithLogCaptureOn-10    	       1	92504069043 ns/op	   2421583 claim-p99-ns	   9686330 finalize-p99-ns	      1081 jobs/s	4435168384 B/op	41383109 allocs/op
+BenchmarkSweep100k-10                	    9380	    120587 ns/op	    195391 sweep-p99-ns	    5156 B/op	      59 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkDrainWithLogCaptureOn-10    	       1	92755787416 ns/op	   2421583 claim-p99-ns	   9686330 finalize-p99-ns	      1078 jobs/s	4436880320 B/op	41408471 allocs/op
+BenchmarkSweep100k-10                	    9717	    119193 ns/op	    195391 sweep-p99-ns	    5157 B/op	      59 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkDrainWithLogCaptureOn-10    	       1	92258640167 ns/op	   2421583 claim-p99-ns	   9686330 finalize-p99-ns	      1084 jobs/s	4435989272 B/op	41400109 allocs/op
+BenchmarkSweep100k-10                	    9980	    118473 ns/op	    195391 sweep-p99-ns	    5145 B/op	      59 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkDrainWithLogCaptureOn-10    	       1	92509670626 ns/op	   2421583 claim-p99-ns	   9686330 finalize-p99-ns	      1081 jobs/s	4441253568 B/op	41469384 allocs/op
+BenchmarkSweep100k-10                	    9789	    132266 ns/op	    195391 sweep-p99-ns	    5157 B/op	      59 allocs/op
+PASS

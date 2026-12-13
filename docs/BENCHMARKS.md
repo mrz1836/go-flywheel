@@ -2008,6 +2008,97 @@ with the load of each run, [`claim-finalize-sql-rounds.txt`](benchmarks/claim-fi
 
 <br/>
 
+## The sweep, the limiter and a finalize's children as plain SQL
+
+The statements around each job's own claim and finalize moved the same way: the lease sweep's reclaim, the
+stubs it crashes and its crash budget; the follow-ups and barrier checks a finalize writes; `DBLimiter`'s
+acquire, release and hold sweep; and the flush of captured log lines
+([What a runner runs](DATABASE.md#what-a-runner-runs),
+[What the sweep and the limiter run](DATABASE.md#what-the-sweep-and-the-limiter-run)). The statements are the
+same, so the measurable difference is again what building them cost: **allocations fell by a fifth to two
+thirds on every call whose statements moved, a `DBLimiter` acquire and release allocates 61 % less on
+PostgreSQL, a 100,000-job drain with log capture allocates 28 % less with the same throughput, and no call got
+slower.**
+
+**Statements per call** are unchanged, with one exception. `TestSweepAndChildrenStatementCounts` pins them on
+both dialects, transactions included: a sweep batch, a finalize's follow-ups and each barrier check, an acquire,
+a release, a hold sweep and a flush send what they sent before. `Driver.InsertChild` on a pool sent GORM's
+default transaction around its one insert, `BEGIN`, `INSERT`, `COMMIT`, and now sends the `INSERT` alone.
+
+**Per call.** `BenchmarkSweepAndChildrenCalls` times a sweep that reclaims 100 expired leases and crashes their
+stubs, a finalize with 10 follow-ups, a child's finalize that fires its parent's barrier, a flush of 100 log
+lines, and on SQLite a `DBLimiter` acquire with its release; `BenchmarkDBLimiterAcquirePostgres` times the
+limiter on PostgreSQL. Each call works on rows seeded before the timer, 200 calls per sample (the PostgreSQL
+limiter's 2,000), six samples per side, through `benchstat` (medians; `~` is no significant difference):
+
+| SQLite (file, WAL, `_txlock=immediate`) | Time before → after | Bytes before → after | Allocations before → after |
+|---|---|---|---|
+| Sweep of 100 expired leases | 4.61 → 4.45 ms (−3 %) | 290.7 → 277.2 KiB | 5,176 → 4,114 |
+| Finalize with 10 follow-ups | 300.2 → 299.3 µs (~) | 40.0 → 40.0 KiB | 672 → 669 |
+| Finalize that fires a barrier | 272.7 → 242.4 µs (−11 %) | 39.4 → 17.6 KiB | 579 → 378–379 |
+| Flush of 100 log lines | 630.9 → 557.0 µs (−12 %) | 131.7 → 84.9 KiB | 1,782 → 822 |
+| `DBLimiter` acquire and release | 177.9 → 135.9 µs (−24 %) | 46.4 → 11.9 KiB | 531 → 233 |
+
+| PostgreSQL | Time before → after | Bytes before → after | Allocations before → after |
+|---|---|---|---|
+| Sweep of 100 expired leases | 11.58 → 10.35 ms (−11 %) | 249.4 → 195.2 KiB | 3,387 → 2,089 |
+| Finalize with 10 follow-ups | 856.4 → 841.2 µs (~) | 58.2 → 58.1 KiB | 599 → 597 |
+| Finalize that fires a barrier | 1.042 → 1.015 ms (−3 %) | 40.2 → 17.4 KiB | 543 → 331 |
+| Flush of 100 log lines | 1.670 → 1.519 ms (−9 %) | 300.4 → 226.1 KiB | 2,403 → 741 |
+| `DBLimiter` acquire and release | 724.3 → 693.4 µs (−4 %) | 49.9 → 12.0 KiB | 526 → 203 |
+
+The limiter's row is its resource without an override; the one with an override measured the same (716.6 →
+698.2 µs, 527 → 204 allocations). The follow-ups were already one shared multi-row insert on the executor, so
+that finalize barely moves; the barrier's gate, locked read, count and clear, and every limiter statement,
+were built by GORM before. The PostgreSQL sweep runs on a schema the benchmark analyzes after seeding it: a
+freshly written table has no statistics until autovacuum reaches it, and without them the same batch took
+about 98 ms.
+
+**Drains.** `BenchmarkSweep100k`, a sweep that reclaims nothing over 100,000 jobs (the fixed cost a scheduler
+pays on every interval), and `BenchmarkDrainWithLogCaptureOn`, 100,000 jobs whose workers log, with capture on,
+six samples per side. The drain's allocations and bytes are the whole process's, harness included, divided by
+100,000:
+
+| | Before → after |
+|---|---|
+| `Sweep100k`, time per sweep | 126.6 → 120.8 µs (~, p = 0.065); p99 271 → 195 µs (−28 %) |
+| `Sweep100k`, cost per sweep | 15.6 → 5.0 KiB; 109 → 59 allocations |
+| `DrainWithLogCaptureOn`, throughput | 1,077 → 1,081 jobs/s (~) |
+| `DrainWithLogCaptureOn`, cost per job | 59.3 → 44.4 KB; 574 → 414 allocations |
+
+Claim and finalize p99 did not move within the harness's histogram buckets (2.4 and 9.7 ms).
+
+**Environment.** Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3 (arm64); Go 1.27.5; PostgreSQL 17.12
+(Homebrew) on the same machine, with the parameters of [Environment](#environment). Before is `b14f3cc` with
+this change's tests and `BenchmarkSweepAndChildrenCalls` added; after is this change. Each side was built once,
+and the runs alternated, before then after, then after then before. The machine was shared; every run started
+and ended at a one-minute load average between 5 and 12, which the round log records.
+
+```bash
+# Build each side once, at its commit, from the module root:
+go test -c -o core.test ./internal/core
+go test -c -tags=integration -o core-pg.test ./internal/core
+go test -c -tags=loadtest -o loadtest.test ./loadtest
+# Then, per round and side (the binaries run from their package's directory):
+./core.test -test.run '^$' -test.bench 'BenchmarkSweepAndChildrenCalls$' -test.benchtime 200x -test.benchmem
+FLYWHEEL_TEST_DATABASE_URL=... ./core-pg.test -test.run '^$' \
+  -test.bench 'BenchmarkSweepAndChildrenCallsPostgres$' -test.benchtime 200x -test.benchmem
+FLYWHEEL_TEST_DATABASE_URL=... ./core-pg.test -test.run '^$' \
+  -test.bench 'BenchmarkDBLimiterAcquirePostgres$' -test.benchtime 2000x -test.benchmem
+FLYWHEEL_LOADTEST_DATABASE_URL=... ./loadtest.test -test.run '^$' \
+  -test.bench 'BenchmarkSweep100k$|BenchmarkDrainWithLogCaptureOn$' -test.benchmem
+benchstat before=<before outputs> after=<after outputs>
+```
+
+Raw outputs: [`sweep-limiter-sql-calls-before.txt`](benchmarks/sweep-limiter-sql-calls-before.txt),
+[`sweep-limiter-sql-calls-after.txt`](benchmarks/sweep-limiter-sql-calls-after.txt),
+[`sweep-limiter-sql-drains-before.txt`](benchmarks/sweep-limiter-sql-drains-before.txt),
+[`sweep-limiter-sql-drains-after.txt`](benchmarks/sweep-limiter-sql-drains-after.txt), the round log with the
+load of each run, [`sweep-limiter-sql-rounds.txt`](benchmarks/sweep-limiter-sql-rounds.txt), and the
+`benchstat` comparisons, [`sweep-limiter-sql-benchstat.txt`](benchmarks/sweep-limiter-sql-benchstat.txt).
+
+<br/>
+
 ## Running the harness yourself
 
 The harness lives behind its own build tag and is excluded from the default test matrix, so it never
