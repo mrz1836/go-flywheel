@@ -826,8 +826,8 @@ func marshalRunOutput(output any, maxBytes int) (datatypes.JSON, error) {
 // Its own statements are plain SQL on the transaction gormTx opens: the stub's
 // start (runStartedSQL), the fenced state advance (finalizeFenceSQL), the state
 // a superseding claim left (liveJobStateSQL), and the run row with its finish
-// entry (finalizeRunRow). The follow-up inserts and the barrier statements run
-// through GORM on the same transaction's handle.
+// entry (finalizeRunRow), and the follow-up inserts (insertFollowUps). The
+// barrier statements run through GORM on the same transaction's handle.
 //
 //nolint:gocognit // one transaction closure with three cohesive steps
 func (d *baseDriver) Finalize(
@@ -850,8 +850,8 @@ func (d *baseDriver) Finalize(
 	txCtx := context.WithoutCancel(ctx)
 
 	err := gormTx(txCtx, d.db, func(ex Executor) error {
-		// The follow-up and barrier statements still run through GORM, on this
-		// transaction's own handle; gormTx always hands out one that has it.
+		// The barrier statements still run through GORM, on this transaction's
+		// own handle; gormTx always hands out one that has it.
 		tx, _ := gormHandleOf(ex)
 
 		var startedAt time.Time
@@ -921,7 +921,7 @@ func (d *baseDriver) Finalize(
 		enqueued := 0
 		if plan.followUps && !out.Superseded {
 			var followErr error
-			if enqueued, followErr = d.insertFollowUps(txCtx, tx, result.FollowUps, raw.ID, raw.Metadata); followErr != nil {
+			if enqueued, followErr = d.insertFollowUps(txCtx, ex, result.FollowUps, raw.ID, raw.Metadata); followErr != nil {
 				return followErr
 			}
 		}
@@ -1094,6 +1094,12 @@ func buildChildRow(
 // without one, and is stamped as a follow-up spawned by parentID by the
 // InsertHook of the Client ctx carries, if any. It is given only the parent's
 // id, not its metadata, so the child inherits no trace context.
+//
+// The row gets the defaults every insert gets (completeRow) and is written by
+// insertChildSQL, one statement on the executor over tx: it joins tx when tx is
+// a transaction, and commits on its own when tx is a pool. The statement has no
+// conflict clause, so a collision is the database's own unique violation, which
+// on PostgreSQL aborts a transaction tx is in.
 func (d *baseDriver) InsertChild(
 	ctx context.Context, tx *gorm.DB, fu FollowUp, parentID string,
 ) error {
@@ -1102,14 +1108,29 @@ func (d *baseDriver) InsertChild(
 	if err != nil {
 		return err
 	}
-	if createErr := tx.WithContext(ctx).Create(&row).Error; createErr != nil {
-		if isDuplicateKey(createErr) {
-			return ErrAlreadyEnqueued
-		}
-		return fmt.Errorf("jobs: insert child: %w", models.WrapDBError(createErr))
+	ex, err := bridgeGORM(tx)
+	if err != nil {
+		return fmt.Errorf("jobs: insert child: %w", err)
 	}
-	return nil
+	err = completeRow(&row)
+	if err == nil {
+		_, err = ex.Exec(ctx, insertChildSQL, insertArgs(&row)...)
+	}
+	switch {
+	case err == nil:
+		return nil
+	case isDuplicateKey(err):
+		return ErrAlreadyEnqueued
+	default:
+		return fmt.Errorf("jobs: insert child: %w", models.WrapDBError(err))
+	}
 }
+
+// insertChildSQL inserts one job, its values in insertArgs' order. Unlike
+// insertJobSQL it has no conflict clause: InsertChild reports a collision as
+// ErrAlreadyEnqueued from the violation itself.
+const insertChildSQL = `INSERT INTO jobs (` + insertJobColumns + `) ` +
+	`VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`
 
 // sweep runs reclaim in bounded batches until the backlog is drained or ctx is
 // cancelled, reporting the total reclaimed across every batch.
@@ -1457,8 +1478,8 @@ func reclaimDiscardUpdate(now time.Time) map[string]any {
 	return upd
 }
 
-// insertFollowUps inserts a worker's follow-up jobs on tx and reports how many
-// were enqueued. A unique_key collision is skipped rather than fatal: the child
+// insertFollowUps inserts a worker's follow-up jobs on ex, the finalize's
+// transaction, and reports how many were enqueued. A unique_key collision is skipped rather than fatal: the child
 // is already enqueued, so the parent's finalization has nothing to correct and
 // must not be rolled back over it. Each child takes its kind's Defaults from the
 // Registry ctx carries, which is the Runner's when a Runner finalizes, and is
@@ -1480,7 +1501,7 @@ func reclaimDiscardUpdate(now time.Time) map[string]any {
 // parentMetadata is the finishing job's metadata. Its trace context is decoded
 // once, here, and every child inherits it (see FollowUp.Metadata).
 func (d *baseDriver) insertFollowUps(
-	ctx context.Context, tx *gorm.DB, followUps []FollowUp, parentID string, parentMetadata []byte,
+	ctx context.Context, ex Executor, followUps []FollowUp, parentID string, parentMetadata []byte,
 ) (int, error) {
 	if len(followUps) == 0 {
 		return 0, nil
@@ -1500,10 +1521,6 @@ func (d *baseDriver) insertFollowUps(
 		rows[i] = row
 	}
 
-	ex, err := bridgeGORM(tx)
-	if err != nil {
-		return 0, err
-	}
 	chunkSize := d.opts.followUpChunkSize()
 	enqueued := 0
 	for start := 0; start < len(rows); start += chunkSize {

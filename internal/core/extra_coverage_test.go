@@ -235,8 +235,10 @@ func TestInsertFollowUpsPropagatesError(t *testing.T) {
 	db := newDB(t)
 	d := baseDriver{db: db}
 	closeDB(t, db)
+	ex, err := bridgeGORM(db)
+	require.NoError(t, err)
 
-	_, err := d.insertFollowUps(context.Background(), db,
+	_, err = d.insertFollowUps(context.Background(), ex,
 		[]FollowUp{{Kind: "k", Args: map[string]any{}}}, "parent", nil)
 	require.Error(t, err, "a follow-up insert failure aborts and is returned")
 }

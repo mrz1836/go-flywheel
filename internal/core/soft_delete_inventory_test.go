@@ -42,6 +42,7 @@ func softDeleteInventory() map[string]softDeleteHandling {
 			unscoped: "the job ids come from the reclaim, which already left soft-deleted jobs out",
 		},
 		"driver.go finalizeFenceSQL":                       {filters: true},
+		"driver.go insertChildSQL":                         {unscoped: "an insert: there is no row yet to have been deleted"},
 		"driver.go liveJobStateSQL":                        {filters: true},
 		"driver.go renewLeaseSQL":                          {filters: true},
 		"driver_postgres.go postgresDriver.Dequeue":        {filters: true},
