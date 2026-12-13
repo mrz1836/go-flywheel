@@ -8,9 +8,12 @@ over the pool of the GORM handle it was given: the claim, the run stub, lease re
 finalize with the follow-ups and barriers it writes, the run-log lines it captured, the queue-state read and
 `RunUntilIdle`'s pending count ([What a runner runs](#what-a-runner-runs)). So do **the lease sweep and the
 database limiter**: reclaiming expired leases, crashing their run stubs, the crash budget, and `DBLimiter`'s
-acquire, release and hold sweep ([What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)).
-**The rest of the runtime**, the scheduler's periodics, maintenance, the reads and the controls, still goes
-through GORM, and is moving onto the same interface one area at a time, with its SQL written out. When every
+acquire, release and hold sweep ([What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)). So
+do **the scheduler's own statements**: the periodic tick and the history of each fire, the periodic definitions
+with their pause, resume and manual trigger, the reconcile of declared periodics, the kind catalog and the node
+registry ([What the scheduler runs](#what-the-scheduler-runs)). **The rest of the runtime**, maintenance
+(retention and the stats rollup), the reads and the job controls, still goes through GORM, and is moving onto
+the same interface one area at a time, with its SQL written out. When every
 path is on it, one release changes the remaining `*gorm.DB` parameters to the executor, and GORM leaves the
 module's dependencies ([Where this is going](#where-this-is-going)). SQLite stays a first-class dialect
 throughout.
@@ -24,6 +27,7 @@ throughout.
 - [What the insert runs](#what-the-insert-runs)
 - [What a runner runs](#what-a-runner-runs)
 - [What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)
+- [What the scheduler runs](#what-the-scheduler-runs)
 - [How the core writes SQL](#how-the-core-writes-sql)
 - [Dialect rules](#dialect-rules)
 - [Soft delete](#soft-delete)
@@ -230,6 +234,33 @@ A sweep that finds nothing expired, the one a scheduler pays on every interval, 
 discard's `finalized_at` with the sweep's own instant; the crashed stubs record that instant, in UTC, as their
 finish. `TestSweepAndChildrenStatementCounts` pins these statements on both dialects.
 
+## What the scheduler runs
+
+A `Scheduler`'s periodics, the schedule controls, the kind catalog and a `Node`'s row in the node registry run
+plain SQL on the pool of the GORM handle they were given: `SchedulerConfig.DB` for the scheduler, the handle
+passed to each call, and a node's first runner's `RunnerConfig.DB` for its row. Each schedule control and each
+fire's history is one transaction GORM begins, or a savepoint when a control is handed a caller's transaction:
+
+| Call | PostgreSQL | SQLite |
+|---|---|---|
+| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due; for each, one job `INSERT … ON CONFLICT DO NOTHING` per missed bucket, through the scheduler's `Client`; when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided, one `UPDATE` of the next fire | the same, without `FOR UPDATE` |
+| `UpsertPeriodic`, and a `Scheduler`'s start-up apply | the definition's `SELECT` by slug, then an `INSERT … ON CONFLICT DO NOTHING` for a new slug or an `UPDATE` by id; an insert that lost to a concurrent one reads the slug again and updates the row that won | the same |
+| `Scheduler.ReconcilePeriodics` | one `SELECT slug … WHERE slug IN (…)` of the declared slugs; one `INSERT … ON CONFLICT DO NOTHING` for each missing one | the same |
+| `PausePeriodic`, `ResumePeriodic`, `SetPeriodicActive`, `DeletePeriodic` | `BEGIN`; the definition's `SELECT … FOR UPDATE`; its `UPDATE`, or its `DELETE`; the control history's `INSERT`; `COMMIT`. A pause of a paused definition, or a resume of one that isn't, stops after the `SELECT`, and setting the active flag it already has records no entry | the same, without `FOR UPDATE` |
+| `TriggerPeriodic` | the same, on the client's write connection, with the job's `INSERT` before the definition's `UPDATE` | the same, without `FOR UPDATE` |
+| `PeriodicHistory` | the definition's `SELECT` by slug; its fired jobs' `SELECT` by id, soft-deleted jobs included; their latest runs' `SELECT … WHERE (job_id, attempt) IN (($1,$2), …)` | the same |
+| `ListPeriodics`, `ListKinds` | one `SELECT`, ordered by slug, or by kind | the same |
+| `PublishKinds` | one `INSERT … ON CONFLICT (kind) DO UPDATE` of every kind the registry registers | the same |
+| A node's row | at start, its `INSERT`; each heartbeat, the drain request's `SELECT` until the node drains, and the row's `UPDATE`, or an `INSERT` when the row is gone; with a `Scheduler`, the prune's `DELETE` of up to 1,000 other nodes' rows past `SchedulerConfig.NodeRetention`, repeated while a batch comes back full; at stop, one `UPDATE` | the same |
+
+Every other write commits on its own, one statement each: the upsert's insert or update, the update of a tick
+whose buckets all collided, the reconcile's inserts, `PublishKinds`, and the node's writes. Each write to
+`job_periodics` stamps `updated_at` with the call's clock, in its zone, and a new definition's `created_at`
+too; its history starts as the column's default, `[]`. The catalog's and the registry's times are UTC. The reads name their columns, so on a database whose schema is
+older than the binary they fail naming the column it lacks; a `Scheduler` already refuses to start on one
+(`ErrSchemaOutdated`). `TestSchedulerStatementCounts` and `TestNodeRegistryStatementCounts` pin these
+statements on both dialects.
+
 ## How the core writes SQL
 
 Every statement the runtime runs on the executor is written out by hand, next to the code that runs it: a Go
@@ -360,7 +391,11 @@ transactions are still begun through GORM, so a SQLite DSN's `_txlock=immediate`
 holds for the lease sweep, on the handle its driver was built on, and for a `DBLimiter`, on the handle
 `NewDBLimiter` was given ([What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)): GORM
 begins each sweep batch's transaction and each `Acquire`, `Release` and hold-sweep batch's, and the statements
-in them bypass it.
+in them bypass it. The same holds for the scheduler's statements
+([What the scheduler runs](#what-the-scheduler-runs)): GORM begins each schedule control's transaction and each
+fire's history's, and every statement bypasses it, so a plugin that routes reads to a replica doesn't route
+`Tick`'s scan, `PeriodicHistory`, `ListPeriodics` or `ListKinds` either: each reads through the pool of the
+handle it was given.
 
 ## Writing an adapter
 

@@ -162,9 +162,9 @@ func UpsertPeriodic(ctx context.Context, db *gorm.DB, spec PeriodicSpec) error {
 // row for one it inserted: the Scheduler's start-up apply reads its pause to log
 // a declaration it finds paused, with no query of its own.
 //
-// Each statement runs on its own, on db's pool, or joins db's transaction when db
-// is one: the lookup, the insert or the update, and the re-read after a lost
-// insert.
+// Its statements (the lookup, the insert or the update, and the re-read after a
+// lost insert) each commit on their own on db's pool, or join db's transaction
+// when db is one.
 func upsertPeriodic(ctx context.Context, db *gorm.DB, spec PeriodicSpec, source PeriodicSource) (jobPeriodicRow, error) {
 	if err := spec.validate(); err != nil {
 		return jobPeriodicRow{}, err
