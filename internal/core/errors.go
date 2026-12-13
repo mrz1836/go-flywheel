@@ -255,13 +255,14 @@ func (e *IndexDriftError) Unwrap() error { return ErrIndexDrift }
 // differ from what it declares in a way it does not change in place.
 var ErrSchemaIncompatible = errors.New("flywheel: database schema is incompatible with the runtime")
 
-// SchemaIncompatibleError is returned by Migrate when the database's copy of the
-// runtime's tables differs from what the runtime declares in a way Migrate does
-// not change in place: a column whose type, default, nullability or primary key
-// would change how the runtime's SQL behaves, or a missing column it cannot add
-// (NOT NULL without a default, or part of a primary key). It carries every such
-// difference, so a host fixes them all at once rather than one failed start at a
-// time, and it unwraps to ErrSchemaIncompatible.
+// SchemaIncompatibleError is returned by Migrate, and by SchemaDiff, when the
+// database's copy of the runtime's tables differs from what the runtime declares
+// in a way Migrate does not change in place: a column whose type, default,
+// nullability or primary key would change how the runtime's SQL behaves, or a
+// missing column it cannot add (NOT NULL without a default, or part of a primary
+// key). It carries every such difference, so a host fixes them all at once
+// rather than one failed start at a time, and it unwraps to
+// ErrSchemaIncompatible.
 //
 // Migrate returns it before it changes anything, so the database is as it was.
 // There is no option to accept the differences: each one is a change in behavior

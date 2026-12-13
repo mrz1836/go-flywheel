@@ -195,9 +195,10 @@ Go sooner than that, the raise ships when it must, and its notes say why.
 ## The schema
 
 A release that changes the schema only adds to it: a new table, or a column that is nullable or carries
-a default. [Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database) lists what each
-release adds and how to apply it, and it is part of this promise: a database migrated for a release keeps
-working with the previous release's binaries.
+a default, in a new numbered schema file.
+[Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database) says how to apply it, and
+it is part of this promise: a database migrated for a release keeps working with the previous release's
+binaries.
 
 <br>
 

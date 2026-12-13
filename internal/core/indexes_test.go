@@ -161,12 +161,13 @@ func TestIndexesMatchesIndexSetOrder(t *testing.T) {
 }
 
 // TestInstallIndexesCreatesEveryIndex proves the host-owned install step reaches
-// index parity with Migrate: tables from Models, indexes from InstallIndexes.
+// index parity with Migrate: tables from the schema files, indexes from
+// InstallIndexes.
 func TestInstallIndexesCreatesEveryIndex(t *testing.T) {
 	t.Parallel()
 
 	db := newBareSQLite(t)
-	require.NoError(t, db.AutoMigrate(Models()...), "the host's loader owns the tables")
+	installTablesFromMigrations(t, db)
 
 	require.NoError(t, InstallIndexes(context.Background(), db))
 	for _, name := range migrateIndexes {
@@ -193,8 +194,8 @@ func TestInstallIndexesRequiresTheTables(t *testing.T) {
 }
 
 // TestCorrectnessIndexesAreWhatEnforceIdempotency is the honesty check on the
-// classification (A1, SQLite half). A host-owned schema — tables from Models,
-// indexes from IndexSet — must reject a duplicate UniqueKey with
+// classification (A1, SQLite half). A host-owned schema — tables from the
+// schema files, indexes from IndexSet — must reject a duplicate UniqueKey with
 // ErrAlreadyEnqueued; the *same* schema built from only the IndexPerformance
 // entries must accept it. Without the negative half the classification is
 // decorative: a set where everything was labelled "correctness" would pass the
@@ -217,7 +218,7 @@ func TestCorrectnessIndexesAreWhatEnforceIdempotency(t *testing.T) {
 	t.Run("every index", func(t *testing.T) {
 		t.Parallel()
 		db := newBareSQLite(t)
-		require.NoError(t, db.AutoMigrate(Models()...))
+		installTablesFromMigrations(t, db)
 		require.NoError(t, InstallIndexes(ctx, db))
 
 		assert.ErrorIs(t, enqueueTwice(t, db), ErrAlreadyEnqueued,

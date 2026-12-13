@@ -144,8 +144,8 @@ func (g *registration) checkSchema(ctx context.Context) error {
 	}
 	return fmt.Errorf(
 		"flywheel: node registry: %w: missing %s; migrate before deploying this binary: run Migrate "+
-			"(`flywheel migrate`) on a library-owned install, or apply the upgrade DDL in docs/INTEGRATING.md "+
-			"on a host-owned one",
+			"(`flywheel migrate`) on a library-owned install, or apply the new schema files with your "+
+			"migration tool on a host-owned one",
 		core.ErrSchemaOutdated, strings.Join(missing, ", "),
 	)
 }

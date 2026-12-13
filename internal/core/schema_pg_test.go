@@ -24,16 +24,16 @@ func TestMigrateUpgradesALegacySchemaInPlacePostgres(t *testing.T) {
 	})
 }
 
-// TestHostOwnedUpgradePostgres is the host-owned upgrade — the path both real
-// hosts take: their migration tool applies the new columns and table (here,
-// AutoMigrate over Models stands in for the generated migration), then the
-// deploy step installs indexes and storage parameters through the runtime's
-// helpers.
+// TestHostOwnedUpgradePostgres is the host-owned upgrade of a database from
+// before the schema files, the route the docs give a host whose migration tool
+// owns it: SchemaDiff's statements bring its tables to the first schema file
+// (the tool then records that file as applied), and the deploy step installs
+// indexes and storage parameters through the runtime's helpers.
 func TestHostOwnedUpgradePostgres(t *testing.T) {
 	t.Parallel()
 	upgradeSuite(t, newBarePostgres, func(db *gorm.DB) error {
 		ctx := context.Background()
-		if err := db.AutoMigrate(Models()...); err != nil {
+		if err := applySchemaDiff(ctx, db); err != nil {
 			return err
 		}
 		if err := InstallIndexesWithOptions(ctx, db, IndexOpts{Concurrently: true, LockTimeout: 5 * time.Second}); err != nil {
@@ -41,6 +41,20 @@ func TestHostOwnedUpgradePostgres(t *testing.T) {
 		}
 		return InstallStorageParameters(ctx, db)
 	})
+}
+
+// applySchemaDiff runs SchemaDiff's statements on db, as a host runs them.
+func applySchemaDiff(ctx context.Context, db *gorm.DB) error {
+	stmts, err := SchemaDiff(ctx, db)
+	if err != nil {
+		return err
+	}
+	for _, stmt := range stmts {
+		if err := db.Exec(stmt).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // TestInspectSchemaReportsWhatAnOlderSchemaLacksPostgres mirrors the SQLite

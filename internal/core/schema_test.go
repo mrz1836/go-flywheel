@@ -3,7 +3,10 @@ package core
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,7 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
-	"gorm.io/gorm/schema"
 )
 
 // legacyJobRunRow is job_runs exactly as the release before the analytics
@@ -67,20 +69,6 @@ type legacyJobPeriodicRow struct {
 // TableName binds legacyJobPeriodicRow to the job_periodics table.
 func (legacyJobPeriodicRow) TableName() string { return "job_periodics" }
 
-// legacyLimiterBucketRow is limiter_buckets exactly as every release before the
-// limiter overrides declared it. Like legacyJobRunRow it stands in for both a
-// database an older release installed and that release's binary still writing
-// to it after the migration.
-type legacyLimiterBucketRow struct {
-	Resource   string    `gorm:"column:resource;primaryKey"`
-	Tokens     int       `gorm:"column:tokens;not null"`
-	RefilledAt time.Time `gorm:"column:refilled_at;not null"`
-	UpdatedAt  time.Time `gorm:"column:updated_at;not null"`
-}
-
-// TableName binds legacyLimiterBucketRow to the limiter_buckets table.
-func (legacyLimiterBucketRow) TableName() string { return "limiter_buckets" }
-
 // legacyIndexNames are the indexes added since a release before the stats
 // tables: the analytics release's, the two on the audit history's table, the
 // two on the error-group and queue-sample tables, the one on the node
@@ -120,16 +108,29 @@ var scheduleColumns = []SchemaDrift{
 	{Table: "job_periodics", Column: "recent_jobs"},
 }
 
+// installFrozenTables runs the statements of testdata/schema_<name>_<dialect>.sql
+// on db, one per call: the tables an older release built, as GORM's AutoMigrate
+// emitted them, captured once and frozen so no test needs AutoMigrate to build
+// them again. Each file's header says what produced it.
+func installFrozenTables(t *testing.T, db *gorm.DB, name string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "schema_"+name+"_"+db.Name()+".sql"))
+	require.NoError(t, err)
+	stmts := splitStatements(string(raw))
+	require.NotEmpty(t, stmts)
+	for _, stmt := range stmts {
+		require.NoError(t, db.Exec(stmt).Error, "frozen statement:\n%s", stmt)
+	}
+}
+
 // installLegacySchema builds, on a bare database, the schema a release before
 // the stats tables installed: its tables (no job_run_finishes or
 // job_stats_hourly, job_runs without the analytics or progress columns,
 // job_periodics without paused_at, limiter_buckets without the overrides, no
-// job_run_logs) and its indexes.
+// job_run_logs), frozen in testdata, and its indexes.
 func installLegacySchema(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	require.NoError(t, db.AutoMigrate(
-		&jobRow{}, &legacyJobRunRow{}, &legacyJobPeriodicRow{}, &legacyLimiterBucketRow{}, &limiterHoldRow{},
-	))
+	installFrozenTables(t, db, "legacy")
 	set, err := IndexSet(db.Name())
 	require.NoError(t, err)
 	for _, idx := range set {
@@ -141,26 +142,23 @@ func installLegacySchema(t *testing.T, db *gorm.DB) {
 }
 
 // installPreviousReleaseSchema builds, on a bare database, the schema the
-// previous release installed: every table Models returns but
+// previous release installed: the first schema file's tables but
 // previousReleaseTableNames, without previousReleaseColumns, and every index in
-// IndexSet but previousReleaseIndexNames.
+// IndexSet but previousReleaseIndexNames. A released schema file never changes,
+// so its statements are as frozen as a captured fixture.
 func installPreviousReleaseSchema(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	var tables []any
-	for _, model := range Models() {
-		named, ok := model.(schema.Tabler)
-		require.True(t, ok, "%T names its table", model)
-		if !slices.Contains(previousReleaseTableNames, named.TableName()) {
-			tables = append(tables, model)
+	files, err := schemaFiles(Dialect(db.Name()))
+	require.NoError(t, err)
+	for _, stmt := range splitStatements(files[0].sql) {
+		if slices.ContainsFunc(previousReleaseTableNames, func(table string) bool {
+			return strings.HasPrefix(stmt, "CREATE TABLE "+table+" ")
+		}) {
+			continue
 		}
+		require.NoError(t, db.Exec(stmt).Error, "baseline statement:\n%s", stmt)
 	}
-	require.NoError(t, db.AutoMigrate(tables...))
-	for _, col := range previousReleaseColumns {
-		if db.Migrator().HasColumn(col.Table, col.Column) {
-			require.NoError(t, db.Exec("ALTER TABLE "+col.Table+" DROP COLUMN "+col.Column).Error,
-				"previous-release column %s", col)
-		}
-	}
+	dropColumns(t, db, previousReleaseColumns...)
 	set, err := IndexSet(db.Name())
 	require.NoError(t, err)
 	for _, idx := range set {

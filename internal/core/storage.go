@@ -85,9 +85,11 @@ func StorageParameters(dialect string) ([]string, error) {
 // InstallStorageParameters applies every storage parameter for db's dialect.
 //
 // It is the host-owned install step, the counterpart of InstallIndexes: a host
-// whose migration tool created the tables calls this once per install or deploy
-// to reach storage parity with Migrate, which applies the same set through the
-// same function. On SQLite it is a no-op.
+// whose migration tool applied the schema files (Migrations) calls this once per
+// install or deploy, after them and before InstallIndexes, to reach storage
+// parity with Migrate, which applies the same set through the same function. The
+// schema files leave these out, as they leave out the indexes. On SQLite it is a
+// no-op.
 //
 // # Apply it before the table is written, not after
 //

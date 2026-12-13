@@ -31,14 +31,15 @@ var historicallyDriftedIndexes = map[string]string{
 	"idx_jobs_deleted_at": staleDeletedAtDDL,
 }
 
-// seedSchemaWithHistoricalDrift builds a host-owned schema — tables from Models —
-// carrying every runtime index at its current definition except jobs_ready and
-// idx_jobs_deleted_at, which it installs at their stale historical definitions.
+// seedSchemaWithHistoricalDrift builds a host-owned schema — tables from the
+// schema files — carrying every runtime index at its current definition except
+// jobs_ready and idx_jobs_deleted_at, which it installs at their stale
+// historical definitions.
 // The correct indexes come from IndexSet so they cannot drift from the runtime;
 // only the two deliberately-stale ones are written out.
 func seedSchemaWithHistoricalDrift(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	require.NoError(t, db.AutoMigrate(Models()...), "the host's loader owns the tables")
+	installTablesFromMigrations(t, db)
 
 	set, err := IndexSet(db.Name())
 	require.NoError(t, err)

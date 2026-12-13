@@ -328,9 +328,10 @@ request id, and details: the state the job changed from, and the options the cal
 outlives the job, so a job retention has pruned still has one.
 
 **A control fails with a missing `job_audit` relation.** Every control writes the table, so this release
-was deployed before its migration ran. Migrate (`flywheel migrate`, or the statements in
-[`INTEGRATING.md`](INTEGRATING.md#upgrading-an-existing-database) for a host-owned schema), then run the
-control again: the failed call changed nothing. A Scheduler with `AuditRetention` set refuses to start
+was deployed before its migration ran. Migrate (`flywheel migrate`, or, on a host-owned schema, the new
+schema files applied with your migration tool, as
+[`INTEGRATING.md`](INTEGRATING.md#upgrading-an-existing-database) describes), then run the control again:
+the failed call changed nothing. A Scheduler with `AuditRetention` set refuses to start
 with `ErrSchemaOutdated` naming `job_audit (table)` for the same reason.
 
 **The history grows by one entry per changed job.** Set `SchedulerConfig.AuditRetention` to bound it (see
@@ -487,8 +488,9 @@ paused, and stays paused for the jobs that arrive.
   `job_queues`, so it keeps the paused set it last read, and warns once per run of failures; a runner that
   has never read the set claims every queue. The read recovers on its own once the database answers.
 - **A runner refuses to start with `ErrSchemaOutdated` naming `job_queues (table)`.** The release was
-  deployed before its migration. Migrate (`flywheel migrate`, or the statements in
-  [`INTEGRATING.md`](INTEGRATING.md#upgrading-an-existing-database) for a host-owned schema). A host that
+  deployed before its migration. Migrate (`flywheel migrate`, or, on a host-owned schema, the new schema
+  files applied with your migration tool, as
+  [`INTEGRATING.md`](INTEGRATING.md#upgrading-an-existing-database) describes). A host that
   cannot migrate first sets `QueueStateRefresh` negative, which turns the check off, and queue pause with
   it.
 - **During a rolling deploy** a runner of a release without queue pause still claims a paused queue's
@@ -832,9 +834,9 @@ is documented for consumers in [`INTEGRATING.md`](INTEGRATING.md). Operating it 
 signals.
 
 **Deploying a release that changes the schema.** Migrate first, then deploy: `flywheel migrate
---concurrently --lock-timeout 5s` (library-owned), or your migration tool plus `InstallIndexesWithOptions`
-with `Concurrently` (host-owned) — the runbook is
-[Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database). A binary deployed before
+--concurrently --lock-timeout 5s` (library-owned), or the new schema files applied with your migration
+tool, then `InstallStorageParameters` and `InstallIndexesWithOptions` with `Concurrently` (host-owned) —
+the runbook is [Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database). A binary deployed before
 the migration does not run half-working: it stops at startup with
 
 ```

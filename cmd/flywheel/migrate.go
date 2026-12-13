@@ -97,20 +97,19 @@ func migrateOnStart(db *gorm.DB) error {
 }
 
 // adopted reports whether a migration adopted a database an earlier release
-// installed: one that had the runtime's tables, all or some, and no recorded
-// schema version before (before is 0), and has one after. A fresh database,
-// which lacked every table, was installed rather than adopted.
+// installed: one that had no recorded schema version before (before is 0), has
+// one after, and had the jobs table, which every release created, before. A
+// fresh database, which lacked it, was installed rather than adopted.
 func adopted(gaps []flywheel.SchemaDrift, before, after int) bool {
 	if before != 0 || after == 0 {
 		return false
 	}
-	missingTables := 0
 	for _, g := range gaps {
-		if g.Column == "" {
-			missingTables++
+		if g.Table == "jobs" && g.Column == "" {
+			return false
 		}
 	}
-	return missingTables < len(flywheel.Models())
+	return true
 }
 
 // describeAdded lists the tables and columns a migration brought, or the empty

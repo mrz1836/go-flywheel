@@ -2,7 +2,8 @@
 // runtime. It runs a runner + scheduler over SQLite or PostgreSQL from a
 // flywheel.yaml file (`serve`), turns declarative schedules into durable cron
 // replacements, and inspects and operates the queue (migrate, enqueue, jobs,
-// schedule, doctor).
+// schedule, doctor). `flywheel schema` exports the schema files for a host whose
+// own migration tool owns the database.
 package main
 
 import (
@@ -82,6 +83,7 @@ func newRootCmd() *cobra.Command {
 		newStatsCmd(&configPath),
 		newErrorsCmd(&configPath),
 		newDoctorCmd(&configPath),
+		newSchemaCmd(&configPath),
 		newVersionCmd(),
 	)
 

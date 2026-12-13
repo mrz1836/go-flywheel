@@ -608,49 +608,69 @@ func gapTypes(d Dialect, found map[string]expectedTable) func(table string, c ex
 	}
 }
 
-// fillGaps adds each table and column in gaps to ex's database, from want: one
-// transaction per table, opened by inTx, beginning with SET LOCAL lock_timeout on
-// PostgreSQL when lockTimeout is positive. A missing table is created whole; a
-// missing column is added with its type, NOT NULL and default. Each transaction
-// commits before the next table, so the ACCESS EXCLUSIVE lock an ADD COLUMN
-// takes is held only for its own table.
-func fillGaps(ctx context.Context, d Dialect, inTx func(context.Context, func(Executor) error) error,
-	want expectedSchema, found map[string]expectedTable, gaps []SchemaDrift, lockTimeout time.Duration,
-) error {
+// tableStatements are the statements that fill one table's gaps.
+type tableStatements struct {
+	table      string
+	statements []string
+}
+
+// gapStatements returns the statements that add each table and column in gaps
+// to a database whose tables are found, from want, grouped by table in the order
+// gaps names them: a CREATE TABLE for a missing table, and an ALTER TABLE … ADD
+// COLUMN, with its type, NOT NULL and default, for each missing column. Column
+// types follow gapTypes. It runs nothing: adoption and the gap step run what it
+// returns, and SchemaDiff returns it, so the two cannot disagree.
+func gapStatements(
+	d Dialect, want expectedSchema, found map[string]expectedTable, gaps []SchemaDrift,
+) []tableStatements {
 	typeOf := gapTypes(d, found)
-	byTable := map[string][]string{}
-	var order []string
+	var out []tableStatements
+	at := map[string]int{}
 	for _, g := range gaps {
-		if _, seen := byTable[g.Table]; !seen {
-			order = append(order, g.Table)
-			byTable[g.Table] = []string{}
+		i, seen := at[g.Table]
+		if !seen {
+			i = len(out)
+			at[g.Table] = i
+			out = append(out, tableStatements{table: g.Table})
 		}
 		if g.Column != "" {
 			t, _ := want.table(g.Table)
 			c, _ := t.column(g.Column)
-			byTable[g.Table] = append(byTable[g.Table], addColumnDDL(d, g.Table, typeOf(g.Table, c)))
+			out[i].statements = append(out[i].statements, addColumnDDL(d, g.Table, typeOf(g.Table, c)))
 		}
 	}
-	for _, table := range order {
-		statements := byTable[table]
-		if len(statements) == 0 {
-			t, _ := want.table(table)
-			statements = []string{createTableDDL(d, t, typeOf)}
+	for i := range out {
+		if len(out[i].statements) == 0 {
+			t, _ := want.table(out[i].table)
+			out[i].statements = []string{createTableDDL(d, t, typeOf)}
 		}
+	}
+	return out
+}
+
+// fillGaps adds each table and column in gaps to ex's database, from want, with
+// gapStatements' statements: one transaction per table, opened by inTx,
+// beginning with SET LOCAL lock_timeout on PostgreSQL when lockTimeout is
+// positive. Each transaction commits before the next table, so the ACCESS
+// EXCLUSIVE lock an ADD COLUMN takes is held only for its own table.
+func fillGaps(ctx context.Context, d Dialect, inTx func(context.Context, func(Executor) error) error,
+	want expectedSchema, found map[string]expectedTable, gaps []SchemaDrift, lockTimeout time.Duration,
+) error {
+	for _, table := range gapStatements(d, want, found, gaps) {
 		if err := inTx(ctx, func(tx Executor) error {
 			if d == DialectPostgres && lockTimeout > 0 {
 				if _, err := tx.Exec(ctx, lockTimeoutStatement(lockTimeout)); err != nil {
 					return fmt.Errorf("set lock_timeout: %w", err)
 				}
 			}
-			for _, stmt := range statements {
+			for _, stmt := range table.statements {
 				if _, err := tx.Exec(ctx, stmt); err != nil {
 					return fmt.Errorf("%s: %w", statementLabel(stmt), err)
 				}
 			}
 			return nil
 		}); err != nil {
-			return fmt.Errorf("add the missing columns of %s: %w", table, err)
+			return fmt.Errorf("add the missing columns of %s: %w", table.table, err)
 		}
 	}
 	return nil

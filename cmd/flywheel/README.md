@@ -132,9 +132,17 @@ flywheel serve                        # run the runtime until Ctrl+C
 | `flywheel errors` | Error groups over a recent window, the most failures first: each group's fingerprint, kind, error class, failures, retried, discarded, first and last seen (UTC), and its normalized message cut to 60 characters, then the coverage line `flywheel stats` prints (`--since 24h --kind --fingerprint --limit 50 --json`; `--hourly` adds each group's failures hour by hour, over a window of at most 7 days) |
 | `flywheel stats rebuild` | Backfill the finish log for runs an older release finalized, then recompute the hourly stats rollups for a range, rolling any hours between it and the rollup's progress too (`--from --to [--force]`) |
 | `flywheel doctor` | Validate the config as `serve` does (failing on anything `serve` would refuse, such as a malformed schedule), migrate (as `serve` does), print effective settings, compare the declared schedules with the database (missing, inactive, differing, undeclared), and report the stats rollup's lag |
+| `flywheel schema export` | Write the schema files `migrate` applies into a directory, for your own migration tool: `--format plain` (`NNNN_slug.sql`), `goose` (`-- +goose Up`) or `golang-migrate` (`NNNN_slug.up.sql`), no down files (`--dialect postgres\|sqlite --dir <path>`). A file already there is left alone when it matches and stops the export when it doesn't. Needs no config or database |
+| `flywheel schema sql` | Print the whole schema as one SQL script: the schema files, then the storage parameters, then the indexes (`--dialect postgres\|sqlite`). A desired state for a tool that compares one with a database. Needs no config or database |
+| `flywheel schema diff` | Print, as SQL, the `CREATE TABLE` and `ALTER TABLE … ADD COLUMN` statements that bring the configured database's tables to the first schema file, without running them, or `nothing to add`: the route onto the schema files for a database your own migration tool built before they existed. Fails, naming every column, on a difference no statement fixes |
 
 All commands take `--config <path>` (default `./flywheel.yaml`, else
 `$XDG_CONFIG_HOME/flywheel/flywheel.yaml`).
+
+`serve`, `doctor` and `migrate` migrate the database, so point them only at a database the runtime installs
+itself. If your own migration tool owns the schema, vendor the files with `flywheel schema export` and apply
+them with the tool, then install the indexes and storage parameters from your deploy path
+([Upgrading an existing database](../../docs/INTEGRATING.md#host-owned-install-your-migration-tool)).
 
 The control commands — `jobs retry`, `cancel`, `reschedule`, `priority`, `pause`, `resume`, and `delete`,
 `schedule rm`, `enable`, `disable`, `pause`, `resume`, and `trigger`, `queues pause`, `resume`, and

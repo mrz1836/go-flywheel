@@ -13,6 +13,7 @@ package flywheel
 import (
 	"context"
 	"database/sql"
+	"io/fs"
 	"time"
 
 	core "github.com/mrz1836/go-flywheel/internal/core"
@@ -35,9 +36,9 @@ type Worker[A Args] = core.Worker[A]
 // args before Registry.Validate and Registry.Enqueue accept them.
 type ArgsValidator[A Args] = core.ArgsValidator[A]
 
-// SchemaIncompatibleError is returned by Migrate when the runtime's tables differ
-// from what it declares in a way it does not change in place. It names every
-// difference and unwraps to ErrSchemaIncompatible.
+// SchemaIncompatibleError is returned by Migrate, and by SchemaDiff, when the
+// runtime's tables differ from what it declares in a way Migrate does not change
+// in place. It names every difference and unwraps to ErrSchemaIncompatible.
 type SchemaIncompatibleError = core.SchemaIncompatibleError
 
 type (
@@ -622,12 +623,26 @@ func Migrate(db *gorm.DB) error {
 	return core.Migrate(db)
 }
 
+// Migrations returns the schema files for dialect ("postgres" or "sqlite") as a
+// flat fs.FS of NNNN_slug.sql files in apply order, byte for byte the files
+// Migrate applies, for a host whose own migration tool owns the database.
+func Migrations(dialect string) (fs.FS, error) {
+	return core.Migrations(dialect)
+}
+
 func MigrateWithOptions(db *gorm.DB, opts MigrateOpts) error {
 	return core.MigrateWithOptions(db, opts)
 }
 
+// Models returns the runtime's row structs, for a GORM-based schema loader.
+//
+// Deprecated: a host whose migration tool owns the schema applies the schema
+// files instead: Migrations returns them for any tool that reads SQL files, and
+// SchemaSQL the whole schema for a tool that compares a desired state. A
+// database a loader built from Models reaches the files with SchemaDiff. Models
+// is removed with the GORM-based API.
 func Models() []any {
-	return core.Models()
+	return core.Models() //nolint:staticcheck // forwards a deprecated function under its own deprecation
 }
 
 func NewClient(writeDB *gorm.DB) *Client {
@@ -834,6 +849,18 @@ func RetryJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts Retry
 
 func SampleQueueHealth(ctx context.Context, db *gorm.DB) (QueueHealth, error) {
 	return core.SampleQueueHealth(ctx, db)
+}
+
+// SchemaDiff returns the statements that bring db's copy of the runtime's tables
+// to what the first schema file builds, without running them.
+func SchemaDiff(ctx context.Context, db *gorm.DB) ([]string, error) {
+	return core.SchemaDiff(ctx, db)
+}
+
+// SchemaSQL returns the schema Migrate builds for dialect as one SQL script: the
+// schema files in order, then the storage parameters, then the indexes.
+func SchemaSQL(dialect string) (string, error) {
+	return core.SchemaSQL(dialect)
 }
 
 func SchemaVersion(ctx context.Context, db *gorm.DB) (int, error) {

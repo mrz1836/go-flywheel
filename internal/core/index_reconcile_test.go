@@ -21,7 +21,7 @@ import (
 func hostOwnedSchemaWithDriftedStateIndex(t *testing.T) *gorm.DB {
 	t.Helper()
 	db := newBareSQLite(t)
-	require.NoError(t, db.AutoMigrate(Models()...), "the host's loader owns the tables")
+	installTablesFromMigrations(t, db)
 	require.NoError(t, db.Exec(`CREATE INDEX jobs_state ON jobs (state)`).Error,
 		"a non-partial jobs_state drifts from the runtime's partial declaration")
 	return db
@@ -100,7 +100,7 @@ func TestInstallIndexesWithReconcileOnAFreshSchema(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := newBareSQLite(t)
-	require.NoError(t, db.AutoMigrate(Models()...))
+	installTablesFromMigrations(t, db)
 
 	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Reconcile: true}))
 	for _, name := range migrateIndexes {
@@ -146,7 +146,7 @@ func TestReconcileIndexSurfacesDropAndCreateErrors(t *testing.T) {
 	t.Run("a failed drop is surfaced", func(t *testing.T) {
 		t.Parallel()
 		db := newBareSQLite(t)
-		require.NoError(t, db.AutoMigrate(Models()...))
+		installTablesFromMigrations(t, db)
 		// No index named "ghost" exists, so the unguarded DROP INDEX fails.
 		err := reconcileIndex(ctx, db, IndexDrift{Name: "ghost", Expected: `CREATE INDEX ghost ON jobs (state)`}, 0)
 		require.ErrorContains(t, err, "drop")
@@ -155,7 +155,7 @@ func TestReconcileIndexSurfacesDropAndCreateErrors(t *testing.T) {
 	t.Run("a failed create is surfaced", func(t *testing.T) {
 		t.Parallel()
 		db := newBareSQLite(t)
-		require.NoError(t, db.AutoMigrate(Models()...))
+		installTablesFromMigrations(t, db)
 		require.NoError(t, db.Exec(`CREATE INDEX tmp_idx ON jobs (state)`).Error)
 		// The drop succeeds; the create fails on a table that does not exist.
 		err := reconcileIndex(ctx, db, IndexDrift{Name: "tmp_idx", Expected: `CREATE INDEX tmp_idx ON no_such_table (col)`}, 0)
@@ -180,7 +180,7 @@ func TestApplyIndexesSurfacesErrors(t *testing.T) {
 	t.Run("a failed create of an absent index is surfaced", func(t *testing.T) {
 		t.Parallel()
 		db := newBareSQLite(t)
-		require.NoError(t, db.AutoMigrate(Models()...)) // tables, no indexes
+		installTablesFromMigrations(t, db)
 		sqlDB, err := db.DB()
 		require.NoError(t, err)
 		sqlDB.SetMaxOpenConns(1)

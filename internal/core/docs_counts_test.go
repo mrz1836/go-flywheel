@@ -44,21 +44,20 @@ func spelled(t *testing.T, n int) string {
 	return numberWords[n]
 }
 
-// TestReadmeNamesEveryRuntimeTable pins the schema-setup guide to Models(): it
-// counts the tables Models returns and names each one, so a host that excludes
-// the runtime's tables from its migration tool by name excludes all of them.
+// TestReadmeNamesEveryRuntimeTable pins the schema-setup guide to the tables
+// the schema files create: it counts them and names each one, so a host that
+// excludes the runtime's tables from its migration tool by name excludes all of
+// them.
 func TestReadmeNamesEveryRuntimeTable(t *testing.T) {
 	t.Parallel()
 	guide := readmeSchemaSetup(t)
 
-	models := Models()
-	count := spelled(t, len(models))
+	tables := runtimeTables()
+	count := spelled(t, len(tables))
 	assert.True(t, strings.Contains(guide, "owns "+count+" tables"),
-		"the guide says it owns %s tables, the count Models returns", count)
-	for _, m := range models {
-		named, ok := m.(interface{ TableName() string })
-		require.True(t, ok, "%T names its table", m)
-		assert.True(t, strings.Contains(guide, "`"+named.TableName()+"`"), "the guide names %s", named.TableName())
+		"the guide says it owns %s tables, the count the schema files create", count)
+	for _, table := range tables {
+		assert.True(t, strings.Contains(guide, "`"+table+"`"), "the guide names %s", table)
 	}
 	for _, word := range numberWords {
 		if word == count {

@@ -12,11 +12,11 @@ import (
 )
 
 // TestInstallIndexesCreatesEveryIndexPostgres proves the host-owned install step
-// reaches index parity with Migrate on PostgreSQL: tables from Models, indexes
-// from InstallIndexes.
+// reaches index parity with Migrate on PostgreSQL: tables from the schema files,
+// indexes from InstallIndexes.
 func TestInstallIndexesCreatesEveryIndexPostgres(t *testing.T) {
 	db := newBarePostgres(t)
-	require.NoError(t, db.AutoMigrate(Models()...), "the host's loader owns the tables")
+	installTablesFromMigrations(t, db)
 
 	require.NoError(t, InstallIndexes(context.Background(), db))
 	for _, name := range migrateIndexes {
@@ -45,7 +45,7 @@ func TestCorrectnessIndexesAreWhatEnforceIdempotencyPostgres(t *testing.T) {
 
 	t.Run("every index", func(t *testing.T) {
 		db := newBarePostgres(t)
-		require.NoError(t, db.AutoMigrate(Models()...))
+		installTablesFromMigrations(t, db)
 		require.NoError(t, InstallIndexes(ctx, db))
 
 		assert.ErrorIs(t, enqueueTwice(t, db), ErrAlreadyEnqueued,
@@ -57,7 +57,7 @@ func TestCorrectnessIndexesAreWhatEnforceIdempotencyPostgres(t *testing.T) {
 		// applyIndexKinds fails the test if the subset is empty, so this half
 		// cannot pass vacuously.
 		db := newBarePostgres(t)
-		require.NoError(t, db.AutoMigrate(Models()...))
+		installTablesFromMigrations(t, db)
 		applyIndexKinds(t, db, IndexPerformance)
 
 		assert.NoError(t, enqueueTwice(t, db),

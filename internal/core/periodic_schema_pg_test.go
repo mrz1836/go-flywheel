@@ -41,13 +41,12 @@ func TestMigrateUpgradesThePreviousReleaseSchemaPostgres(t *testing.T) {
 }
 
 // TestHostOwnedUpgradeFromThePreviousReleasePostgres is the host-owned upgrade
-// from the previous release: the migration tool adds the column (AutoMigrate
-// over Models stands in for the generated migration), then the deploy step
-// installs the indexes as it always does.
+// from the previous release: SchemaDiff's statements add what it lacks, then
+// the deploy step installs the indexes as it always does.
 func TestHostOwnedUpgradeFromThePreviousReleasePostgres(t *testing.T) {
 	t.Parallel()
 	previousReleaseUpgradeSuite(t, newBarePostgres(t), func(db *gorm.DB) error {
-		if err := db.AutoMigrate(Models()...); err != nil {
+		if err := applySchemaDiff(context.Background(), db); err != nil {
 			return err
 		}
 		return InstallIndexesWithOptions(context.Background(), db, IndexOpts{Concurrently: true, LockTimeout: 5 * time.Second})

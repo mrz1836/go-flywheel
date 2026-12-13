@@ -252,8 +252,8 @@ type jobStatsHourlyRow struct {
 	// Enqueued counts the jobs inserted in the hour, by the insert time their
 	// UUIDv7 ids carry: arrivals, to set against the attempts that finished. An
 	// hour that only received inserts has rows too. It is the one field with a
-	// default: tag, because AutoMigrate adds it to a populated table, which a
-	// NOT NULL column without a default refuses, and a zero GORM leaves to the
+	// default: tag, because a release added it to populated tables, which a NOT
+	// NULL column without a default refuses, and a zero GORM leaves to the
 	// default reads the same as one it writes.
 	Enqueued int64 `gorm:"column:enqueued;not null;default:0"`
 

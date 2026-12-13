@@ -3,6 +3,7 @@ package modernctest_test
 import (
 	"context"
 	"database/sql"
+	"io/fs"
 	"path/filepath"
 	"testing"
 	"time"
@@ -14,43 +15,26 @@ import (
 	_ "modernc.org/sqlite" // registers the "sqlite" database/sql driver
 )
 
-// schema is the part of the runtime's SQLite schema these tests write: the
-// tables, with the columns, types and defaults Migrate gives them, and none of
-// the indexes. Every time column is declared datetime, as Migrate declares it,
-// which is what makes modernc parse the column's text into a time.Time on a
-// read. A column the runtime's inserts name and this schema lacks fails the
-// insert, so the copy cannot fall behind silently where it matters.
-//
-//nolint:gochecknoglobals // the fixture's DDL, read by every test
-var schema = []string{
-	`CREATE TABLE jobs (id text, created_at datetime NOT NULL, updated_at datetime NOT NULL,
-		metadata JSON NOT NULL DEFAULT '{}', kind text NOT NULL, queue text NOT NULL DEFAULT 'default',
-		args JSON NOT NULL, priority integer NOT NULL DEFAULT 100, state text NOT NULL DEFAULT 'available',
-		attempt integer NOT NULL DEFAULT 0, max_attempts integer NOT NULL DEFAULT 25, timeout_ms integer,
-		scheduled_at datetime NOT NULL, leased_until datetime, lease_token text, unique_key text,
-		unique_active_key text, parent_job_id text, executor_class text NOT NULL DEFAULT '',
-		finalized_at datetime, barrier_kind text, barrier_spec JSON, tags JSON NOT NULL DEFAULT '[]',
-		deleted_at datetime, PRIMARY KEY (id))`,
-	`CREATE TABLE job_runs (id text, job_id text NOT NULL, attempt integer NOT NULL,
-		kind text NOT NULL DEFAULT '', queue text NOT NULL DEFAULT '', executor_class text NOT NULL DEFAULT '',
-		executor_id text NOT NULL, started_at datetime NOT NULL, finished_at datetime, outcome text NOT NULL,
-		error_class text, error_message text, error_payload JSON, output JSON, duration_ms integer,
-		queue_wait_ms integer, cost_micros integer, enqueued_children integer NOT NULL DEFAULT 0,
-		error_fingerprint text, job_state text, superseded numeric NOT NULL DEFAULT false, progress JSON,
-		progress_at datetime, created_at datetime NOT NULL, PRIMARY KEY (id))`,
-	`CREATE TABLE job_run_finishes (finished_at datetime, run_id text, PRIMARY KEY (finished_at, run_id))`,
-}
-
 // openDB opens a fresh database file on modernc's driver with its default
-// settings (no _time_format), and creates the tables the runtime writes.
+// settings (no _time_format), and creates the runtime's tables from the
+// published schema files, each executed whole, as a host's migration tool on
+// this driver would. Every time column is declared datetime there, which is
+// what makes modernc parse the column's text into a time.Time on a read.
 func openDB(t *testing.T) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "jobs.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	for _, ddl := range schema {
-		_, err := db.ExecContext(context.Background(), ddl)
+	fsys, err := flywheel.Migrations("sqlite")
+	require.NoError(t, err)
+	entries, err := fs.ReadDir(fsys, ".")
+	require.NoError(t, err)
+	require.NotEmpty(t, entries)
+	for _, entry := range entries {
+		raw, err := fs.ReadFile(fsys, entry.Name())
 		require.NoError(t, err)
+		_, err = db.ExecContext(context.Background(), string(raw))
+		require.NoError(t, err, "apply %s", entry.Name())
 	}
 	return db
 }
