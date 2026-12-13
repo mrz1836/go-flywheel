@@ -38,6 +38,11 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"client.go readKeyHoldersOn": {
 			unscoped: "the unique indexes have no deleted_at condition, so a soft-deleted job still holds its key",
 		},
+		"driver.go barrierGateSQL":     {filters: true},
+		"driver.go barrierLockSQL":     {filters: true},
+		"driver.go barrierRoutingSQL":  {filters: true},
+		"driver.go barrierSiblingsSQL": {filters: true},
+		"driver.go clearBarrierSQL":    {filters: true},
 		"driver.go crashStaleStubs": {
 			unscoped: "the job ids come from the reclaim, which already left soft-deleted jobs out",
 		},

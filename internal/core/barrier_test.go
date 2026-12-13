@@ -324,9 +324,12 @@ func TestResolveBarrierColumnsSurfacesErrors(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
+	ex, err := bridgeGORM(db)
+	require.NoError(t, err)
+
 	t.Run("a missing parent row is surfaced", func(t *testing.T) {
 		t.Parallel()
-		_, _, err := resolveBarrierColumns(db, RawJob{ID: "ghost"}, &Barrier{Kind: "cont"})
+		_, _, err := resolveBarrierColumns(context.Background(), ex, RawJob{ID: "ghost"}, &Barrier{Kind: "cont"})
 		require.ErrorContains(t, err, "read barrier parent routing")
 	})
 
@@ -338,7 +341,7 @@ func TestResolveBarrierColumnsSurfacesErrors(t *testing.T) {
 		})
 		// A channel cannot be JSON-marshaled, so the args marshal fails after the
 		// parent read succeeds.
-		_, _, err := resolveBarrierColumns(db, RawJob{ID: "P-marshal", Queue: "default"},
+		_, _, err := resolveBarrierColumns(context.Background(), ex, RawJob{ID: "P-marshal", Queue: "default"},
 			&Barrier{Kind: "cont", Args: make(chan int)})
 		require.ErrorContains(t, err, "marshal barrier args")
 	})

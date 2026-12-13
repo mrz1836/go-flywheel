@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -304,6 +305,19 @@ func gormHandleOf(ex Executor) (*gorm.DB, bool) {
 		return nil, false
 	}
 	return b.db, true
+}
+
+// gormNow returns the time GORM stamps updated_at with when a column set on a
+// model that has the column leaves it out: the NowFunc of the handle ex runs on
+// (gormHandleOf), or, for an executor that is not a GORM bridge, the local wall
+// clock, which is GORM's own default NowFunc. A statement moved off GORM that
+// relied on that stamp writes it explicitly with this value, so the stamp keeps
+// its source of time, which is not the context's clock.
+func gormNow(ex Executor) time.Time {
+	if db, ok := gormHandleOf(ex); ok && db.NowFunc != nil {
+		return db.NowFunc()
+	}
+	return time.Now().Local()
 }
 
 // gormTx runs fn in a transaction GORM opens on db, handing fn an executor on

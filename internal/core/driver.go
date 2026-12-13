@@ -826,8 +826,9 @@ func marshalRunOutput(output any, maxBytes int) (datatypes.JSON, error) {
 // Its own statements are plain SQL on the transaction gormTx opens: the stub's
 // start (runStartedSQL), the fenced state advance (finalizeFenceSQL), the state
 // a superseding claim left (liveJobStateSQL), and the run row with its finish
-// entry (finalizeRunRow), and the follow-up inserts (insertFollowUps). The
-// barrier statements run through GORM on the same transaction's handle.
+// entry (finalizeRunRow), the follow-up inserts (insertFollowUps), and the
+// barrier's declaration (resolveBarrierColumns) and completion check
+// (fireBarrierIfCompleteOn).
 //
 //nolint:gocognit // one transaction closure with three cohesive steps
 func (d *baseDriver) Finalize(
@@ -850,10 +851,6 @@ func (d *baseDriver) Finalize(
 	txCtx := context.WithoutCancel(ctx)
 
 	err := gormTx(txCtx, d.db, func(ex Executor) error {
-		// The barrier statements still run through GORM, on this transaction's
-		// own handle; gormTx always hands out one that has it.
-		tx, _ := gormHandleOf(ex)
-
 		var startedAt time.Time
 		if err := ex.QueryRow(txCtx, runStartedSQL, runID).Scan(&startedAt); err != nil {
 			return fmt.Errorf("jobs: load run stub: %w", err)
@@ -880,7 +877,7 @@ func (d *baseDriver) Finalize(
 			if err := validateBarrier(result, d.opts.barrierMaxChildren()); err != nil {
 				return err
 			}
-			kind, specJSON, err := resolveBarrierColumns(tx, raw, result.Barrier)
+			kind, specJSON, err := resolveBarrierColumns(txCtx, ex, raw, result.Barrier)
 			if err != nil {
 				return err
 			}
@@ -935,7 +932,7 @@ func (d *baseDriver) Finalize(
 		// sweep discard that took the claim ran the check itself, in the transaction
 		// that made the child terminal.
 		if !out.Superseded && raw.ParentJobID != nil && isTerminalStateString(string(plan.jobState)) {
-			if _, err := fireBarrierIfComplete(txCtx, tx, *raw.ParentJobID, raw.ID, raw.Metadata); err != nil {
+			if _, err := fireBarrierIfCompleteOn(txCtx, ex, *raw.ParentJobID, raw.ID, raw.Metadata); err != nil {
 				return err
 			}
 		}
@@ -1583,31 +1580,28 @@ func validateBarrier(result Result, maxChildren int) error {
 // then the parent's; max attempts, the timeout, and the tags take the kind's
 // default, or stay unset for the runtime's.
 //
-// The kind's defaults come from the Registry on tx's context, which is the
-// Runner's when a Runner finalizes (its transaction carries the finalize's
-// context); on any other handle there are none. queue is on the RawJob;
-// executor_class and priority are read from the parent row, which is the rare
-// declaration path rather than a per-finalize cost.
-func resolveBarrierColumns(tx *gorm.DB, raw RawJob, b *Barrier) (string, datatypes.JSON, error) {
-	var parent jobRow
-	if err := tx.Model(&jobRow{}).Select("executor_class, priority").
-		Where("id = ?", raw.ID).First(&parent).Error; err != nil {
+// The kind's defaults come from the Registry ctx carries, which is the Runner's
+// when a Runner finalizes (the finalize's own context); on any other context
+// there are none. queue is on the RawJob; executor_class and priority are read
+// from the parent row on ex (barrierRoutingSQL), which is the rare declaration
+// path rather than a per-finalize cost.
+func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barrier) (string, datatypes.JSON, error) {
+	var parentClass string
+	var parentPriority int
+	if err := ex.QueryRow(ctx, barrierRoutingSQL, raw.ID).Scan(&parentClass, &parentPriority); err != nil {
 		return "", nil, fmt.Errorf("jobs: read barrier parent routing: %w", err)
 	}
 	args, err := json.Marshal(b.Args)
 	if err != nil {
 		return "", nil, fmt.Errorf("jobs: marshal barrier args: %w", err)
 	}
-	var d *kindDefaults
-	if ctx := tx.Statement.Context; ctx != nil {
-		d = kindDefaultsFrom(ctx, b.Kind)
-	}
-	routed := d.applyTo(InsertOpts{Queue: b.Queue, Priority: b.Priority, ExecutorClass: b.ExecutorClass})
+	routed := kindDefaultsFrom(ctx, b.Kind).applyTo(
+		InsertOpts{Queue: b.Queue, Priority: b.Priority, ExecutorClass: b.ExecutorClass})
 	spec := barrierSpec{
 		Args:          args,
 		Queue:         orString(routed.Queue, raw.Queue),
-		ExecutorClass: orString(string(routed.ExecutorClass), parent.ExecutorClass),
-		Priority:      orInt(routed.Priority, parent.Priority),
+		ExecutorClass: orString(string(routed.ExecutorClass), parentClass),
+		Priority:      orInt(routed.Priority, parentPriority),
 		MaxAttempts:   routed.MaxAttempts,
 		Tags:          routed.Tags,
 	}
@@ -1621,13 +1615,26 @@ func resolveBarrierColumns(tx *gorm.DB, raw RawJob, b *Barrier) (string, datatyp
 	return b.Kind, datatypes.JSON(specJSON), nil
 }
 
-// fireBarrierIfComplete enqueues a parent's barrier continuation when the child
-// that just became terminal in tx was the last of the generation still pending,
-// and reports whether it did. Every path that makes a child terminal runs it in
-// the transaction that does so — the child's finalize, the lease sweep's discard,
-// CancelJob, and each CancelByParent batch — so the enqueue is atomic with the
-// child's own state change, and the continuation runs whichever way the last
-// child ended.
+// fireBarrierIfComplete is fireBarrierIfCompleteOn for a caller that holds a
+// GORM handle: the controls (CancelJob, CancelByParent, and a bulk cancel). Its
+// statements run on tx's own connection, so they join tx's transaction.
+func fireBarrierIfComplete(
+	ctx context.Context, tx *gorm.DB, parentID, spawnedBy string, spawnedByMetadata []byte,
+) (fired bool, err error) {
+	ex, err := bridgeGORM(tx)
+	if err != nil {
+		return false, fmt.Errorf("jobs: barrier check: %w", err)
+	}
+	return fireBarrierIfCompleteOn(ctx, ex, parentID, spawnedBy, spawnedByMetadata)
+}
+
+// fireBarrierIfCompleteOn enqueues a parent's barrier continuation when the
+// child that just became terminal in ex's transaction was the last of the
+// generation still pending, and reports whether it did. Every path that makes a
+// child terminal runs it in the transaction that does so — the child's finalize,
+// the lease sweep's discard, CancelJob, and each CancelByParent batch — so the
+// enqueue is atomic with the child's own state change, and the continuation runs
+// whichever way the last child ended.
 //
 // The overwhelmingly common case — a parent that declared no barrier — returns at
 // the fast gate, having taken no lock and issued no completion count. When a barrier
@@ -1635,6 +1642,13 @@ func resolveBarrierColumns(tx *gorm.DB, raw RawJob, b *Barrier) (string, datatyp
 // that, two children becoming terminal at once could each see the other as still
 // pending under READ COMMITTED and neither fire. On SQLite the single-writer model
 // already serializes those writes, so the row lock is taken on PostgreSQL alone.
+//
+// Its statements are plain SQL on ex, each on the parent's row by its id and none
+// on a soft-deleted parent: the gate (barrierGateSQL), the locked re-read
+// (barrierLockSQL, with FOR UPDATE on PostgreSQL), the count of the pending
+// children (barrierSiblingsSQL), the continuation's insert (conflictInsertChunk),
+// and the clear (clearBarrierSQL). The clear stamps updated_at from gormNow, the
+// source GORM stamped it from when it wrote the clear.
 //
 // spawnedBy is the child whose terminal transition this check follows, which an
 // InsertHook on ctx's Client sees as the continuation's InsertInfo.SpawnedBy; a
@@ -1644,54 +1658,54 @@ func resolveBarrierColumns(tx *gorm.DB, raw RawJob, b *Barrier) (string, datatyp
 // continuation they fire inherits none. It is decoded only when the
 // continuation is built.
 //
-// fired is true only when this call enqueued the continuation and cleared the
-// barrier. A caller that keeps writing the parent's children after a fire must
-// stop: the continuation is now the parent's one pending child.
-func fireBarrierIfComplete(
-	ctx context.Context, tx *gorm.DB, parentID, spawnedBy string, spawnedByMetadata []byte,
+// fired is true when this call fired the barrier: it inserted the continuation,
+// or found it already enqueued, and cleared the barrier. A caller that keeps
+// writing the parent's children after a fire must stop: the continuation is now
+// the parent's one pending child.
+func fireBarrierIfCompleteOn(
+	ctx context.Context, ex Executor, parentID, spawnedBy string, spawnedByMetadata []byte,
 ) (fired bool, err error) {
 	// Fast gate: a plain read of the parent's barrier_kind by primary key. A parent
 	// with no barrier — every parent that did not declare one — returns here, having
 	// touched nothing else.
-	var gate jobRow
-	switch err := quietMissing(tx).WithContext(ctx).Model(&jobRow{}).
-		Select("barrier_kind").Where("id = ?", parentID).First(&gate).Error; {
-	case errors.Is(err, gorm.ErrRecordNotFound):
+	var kind *string
+	switch err := ex.QueryRow(ctx, barrierGateSQL, parentID).Scan(&kind); {
+	case errors.Is(err, sql.ErrNoRows):
 		return false, nil // the parent row is gone (pruned); nothing to fire
 	case err != nil:
 		return false, fmt.Errorf("jobs: read barrier gate: %w", err)
 	}
-	if gate.BarrierKind == nil {
+	if kind == nil {
 		return false, nil
 	}
 
 	// A barrier is declared. Lock the parent row so concurrent completion checks
 	// serialize on it, then re-read under the lock: a concurrent finalize may have
 	// fired and cleared the barrier between the gate read and the lock.
-	var parent jobRow
-	locked := quietMissing(tx).WithContext(ctx).Model(&jobRow{}).
-		Select("barrier_kind, barrier_spec").Where("id = ?", parentID)
-	if tx.Name() == "postgres" {
-		locked = locked.Clauses(clause.Locking{Strength: "UPDATE"})
+	locked := barrierLockSQL
+	if dialectOf(ex) == DialectPostgres {
+		locked += " FOR UPDATE"
 	}
-	switch err := locked.First(&parent).Error; {
-	case errors.Is(err, gorm.ErrRecordNotFound):
+	var spec []byte
+	switch err := ex.QueryRow(ctx, locked, parentID).Scan(&kind, &spec); {
+	case errors.Is(err, sql.ErrNoRows):
 		return false, nil
 	case err != nil:
 		return false, fmt.Errorf("jobs: lock barrier parent: %w", err)
 	}
-	if parent.BarrierKind == nil {
+	if kind == nil {
 		return false, nil // a concurrent write already fired and cleared it
 	}
 
 	// Count the parent's still-pending children, index-only via jobs_parent_state
-	// (Model adds deleted_at IS NULL, which the partial index requires). This child's
-	// own terminal state is already applied in this transaction, so a zero count means
-	// it is the last of the generation.
+	// (deleted_at IS NULL is in the statement because the partial index requires it).
+	// This child's own terminal state is already applied in this transaction, so a
+	// zero count means it is the last of the generation.
+	var a sqlArgs
 	var remaining int64
-	if err := tx.WithContext(ctx).Model(&jobRow{}).
-		Where("parent_job_id = ? AND state NOT IN ?", parentID, terminalStateStrings()).
-		Count(&remaining).Error; err != nil {
+	if err := ex.QueryRow(ctx,
+		fmt.Sprintf(barrierSiblingsSQL, a.bind(parentID), a.bindList(terminalStateStrings())), a.vals...,
+	).Scan(&remaining); err != nil {
 		return false, fmt.Errorf("jobs: count barrier siblings: %w", err)
 	}
 	if remaining > 0 {
@@ -1702,11 +1716,11 @@ func fireBarrierIfComplete(
 	// twice, and clear the barrier so the continuation's own finalize skips the check.
 	// It is built from the stored spec alone, never from a registry on ctx, so every
 	// path that fires the barrier builds the same row.
-	fu, err := followUpFromBarrierSpec(*parent.BarrierKind, parent.BarrierSpec, parentID)
+	fu, err := followUpFromBarrierSpec(*kind, spec, parentID)
 	if err != nil {
 		return false, err
 	}
-	d, err := barrierSpecDefaults(parent.BarrierSpec)
+	d, err := barrierSpecDefaults(spec)
 	if err != nil {
 		return false, err
 	}
@@ -1714,19 +1728,36 @@ func fireBarrierIfComplete(
 	if err != nil {
 		return false, err
 	}
-	ex, err := bridgeGORM(tx)
-	if err != nil {
-		return false, fmt.Errorf("jobs: enqueue barrier continuation: %w", err)
-	}
 	if _, err := conflictInsertChunk(ctx, ex, []jobRow{row}); err != nil {
 		return false, fmt.Errorf("jobs: enqueue barrier continuation: %w", err)
 	}
-	if err := tx.WithContext(ctx).Model(&jobRow{}).Where("id = ?", parentID).
-		Updates(map[string]any{"barrier_kind": nil, "barrier_spec": nil}).Error; err != nil {
+	var c sqlArgs
+	set := setList(&c, map[string]any{"barrier_kind": nil, "barrier_spec": nil, "updated_at": gormNow(ex)})
+	if _, err := ex.Exec(ctx, fmt.Sprintf(clearBarrierSQL, set, c.bind(parentID)), c.vals...); err != nil {
 		return false, fmt.Errorf("jobs: clear fired barrier: %w", err)
 	}
 	return true, nil
 }
+
+// The statements of a barrier, each on one parent's row by its id, and none on
+// a soft-deleted parent, as GORM scoped them to the job model.
+const (
+	// barrierRoutingSQL reads the routing a continuation falls back on from the
+	// parent declaring the barrier (resolveBarrierColumns).
+	barrierRoutingSQL = `SELECT executor_class, priority FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+	// barrierGateSQL is the fast gate: whether the parent declared a barrier.
+	barrierGateSQL = `SELECT barrier_kind FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+	// barrierLockSQL re-reads the barrier; PostgreSQL appends FOR UPDATE.
+	barrierLockSQL = `SELECT barrier_kind, barrier_spec FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+	// barrierSiblingsSQL counts the parent's children not yet terminal: the
+	// first %s is the parent's id, the second the terminal states, one
+	// placeholder each.
+	barrierSiblingsSQL = `SELECT count(*) FROM jobs WHERE parent_job_id = %s AND state NOT IN %s ` +
+		`AND deleted_at IS NULL`
+	// clearBarrierSQL clears a fired barrier: the first %s is the SET list
+	// (setList), the second the parent's id.
+	clearBarrierSQL = `UPDATE jobs SET %s WHERE id = %s AND deleted_at IS NULL`
+)
 
 // fireDiscardedParentsBarriers runs the barrier check once for each distinct
 // parent of the jobs a sweep batch discarded, in the batch's transaction: a
