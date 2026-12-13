@@ -57,24 +57,21 @@ func PausePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 		return err
 	}
 	now := models.ClockFrom(ctx).Now(ctx)
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		ex, err := bridgeGORM(tx)
-		if err != nil {
-			return err
-		}
+	err = gormTx(ctx, db, func(ex Executor) error {
 		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil || row.PausedAt != nil {
 			return err
 		}
-		if err := tx.Model(&jobPeriodicRow{}).Where("id = ?", row.ID).Updates(map[string]any{
+		if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
 			"paused_at":      now,
 			"paused_by_type": string(actor.Type),
 			"paused_by_id":   actor.ID,
 			"paused_reason":  actor.Reason,
 			"updated_at":     now,
-		}).Error; err != nil {
+		}); err != nil {
 			return err
 		}
+		tx, _ := gormHandleOf(ex)
 		return recordAudit(ctx, tx, actor, now,
 			[]auditChange{{target: AuditTargetPeriodic, targetID: slug, action: AuditPaused}})
 	})
@@ -125,11 +122,7 @@ func ResumePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 		return err
 	}
 	now := models.ClockFrom(ctx).Now(ctx)
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		ex, err := bridgeGORM(tx)
-		if err != nil {
-			return err
-		}
+	err = gormTx(ctx, db, func(ex Executor) error {
 		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil || row.PausedAt == nil {
 			return err
@@ -138,16 +131,17 @@ func ResumePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 		if err != nil {
 			return err
 		}
-		if err := tx.Model(&jobPeriodicRow{}).Where("id = ?", row.ID).Updates(map[string]any{
+		if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
 			"paused_at":      nil,
 			"paused_by_type": "",
 			"paused_by_id":   "",
 			"paused_reason":  "",
 			"next_run_at":    nextRun,
 			"updated_at":     now,
-		}).Error; err != nil {
+		}); err != nil {
 			return err
 		}
+		tx, _ := gormHandleOf(ex)
 		return recordAudit(ctx, tx, actor, now,
 			[]auditChange{{target: AuditTargetPeriodic, targetID: slug, action: AuditResumed}})
 	})
@@ -187,11 +181,7 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 		return "", err
 	}
 	var id string
-	err = c.WriteDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		ex, err := bridgeGORM(tx)
-		if err != nil {
-			return err
-		}
+	err = gormTx(ctx, c.WriteDB(), func(ex Executor) error {
 		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil {
 			return err
@@ -201,6 +191,9 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 			payload = []byte("{}")
 		}
 		now := models.ClockFrom(ctx).Now(ctx)
+		// The job joins the transaction through its GORM handle, which is also
+		// what an InsertHook sees as the insert's InsertOpts.Tx.
+		tx, _ := gormHandleOf(ex)
 		jobID, collided, err := c.insert(ctx, row.Kind, payload, InsertOpts{Tx: tx, Queue: row.Queue, ScheduleAt: &now},
 			insertOrigin{source: InsertSourcePeriodic, periodicSlug: slug})
 		if err != nil {
@@ -213,11 +206,11 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 		if err != nil {
 			return err
 		}
-		if err := tx.Model(&jobPeriodicRow{}).Where("id = ?", row.ID).Updates(map[string]any{
+		if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
 			"last_enqueued_at": now,
 			"updated_at":       now,
-			"recent_jobs":      history,
-		}).Error; err != nil {
+			"recent_jobs":      jsonOrNull(history),
+		}); err != nil {
 			return err
 		}
 		id = jobID
