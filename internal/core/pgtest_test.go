@@ -170,3 +170,39 @@ func execSeriesInSlicesPG(t testing.TB, db *gorm.DB, sql string, n int, args ...
 		}
 	}
 }
+
+// newPostgresUUIDDB returns a database on the runtime's current schema whose
+// every job and run id column is uuid rather than text, as a host that owns its
+// schema may declare them (docs/DATABASE.md, "Adopting an existing database").
+// It is built the way such a host gets there: the baseline with uuid ids, the
+// runtime's indexes, then Migrate, which adopts it and adds what the host's
+// schema lacks with uuid ids to match.
+//
+// SQL that works on text ids can fail on uuid ones: a comparison of an id with a
+// string literal, a bound id cast to text, an id mixed with text in a UNION or a
+// CASE. Tests of statements that touch an id column run on both schemas
+// (postgresIDSchemas).
+func newPostgresUUIDDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db := newBarePostgres(t)
+	installUUIDHostSchema(t, db)
+	if err := Migrate(db); err != nil {
+		t.Fatalf("migrate the uuid schema: %v", err)
+	}
+	return db
+}
+
+// postgresIDSchemas are the two id column types a PostgreSQL test of
+// id-touching SQL runs on: the runtime's own text, and uuid.
+func postgresIDSchemas() []struct {
+	name string
+	open dbOpener
+} {
+	return []struct {
+		name string
+		open dbOpener
+	}{
+		{name: "text ids", open: postgresOpener},
+		{name: "uuid ids", open: newPostgresUUIDDB},
+	}
+}

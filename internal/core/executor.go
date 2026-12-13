@@ -266,9 +266,9 @@ func (r errRow) Scan(...any) error { return r.err }
 // would. It fails when the handle's pool is not one database/sql can drive.
 //
 // It is never a Beginner, even on a pool: a caller that needs a transaction on a
-// GORM handle opens it through GORM (see gormEach), so GORM's own bookkeeping
-// for it stays right. On SQLite it comes wrapped by withSQLiteTimes, as every
-// executor the core receives does.
+// GORM handle opens it through GORM (gormTx), so GORM's own bookkeeping for it
+// stays right. On SQLite it comes wrapped by withSQLiteTimes, as every executor
+// the core receives does. It remembers db, which gormHandleOf returns.
 func bridgeGORM(db *gorm.DB) (Executor, error) {
 	pool, ok := db.Statement.ConnPool.(SQLConn)
 	if !ok {
@@ -278,7 +278,51 @@ func bridgeGORM(db *gorm.DB) (Executor, error) {
 	if db.Name() == "sqlite" {
 		d = DialectSQLite
 	}
-	return withSQLiteTimes(&sqlExecutor{conn: pool, dialect: d}), nil
+	return withSQLiteTimes(&gormBridge{sqlExecutor: &sqlExecutor{conn: pool, dialect: d}, db: db}), nil
+}
+
+// gormBridge is the executor bridgeGORM returns: the database/sql adapter over
+// a GORM handle's connection pool, holding the handle it came from.
+type gormBridge struct {
+	*sqlExecutor
+
+	db *gorm.DB
+}
+
+// gormHandleOf returns the GORM handle an executor from bridgeGORM runs on, and
+// false for any other executor. It looks through the SQLite time wrapper.
+//
+// Inside gormTx the handle is the transaction's own, so a statement GORM runs on
+// it joins the executor's transaction, commits with it and rolls back with it.
+// Code that runs plain SQL uses it to call code that still takes a *gorm.DB.
+func gormHandleOf(ex Executor) (*gorm.DB, bool) {
+	if s, ok := ex.(*sqliteTimes); ok {
+		ex = s.ex
+	}
+	b, ok := ex.(*gormBridge)
+	if !ok {
+		return nil, false
+	}
+	return b.db, true
+}
+
+// gormTx runs fn in a transaction GORM opens on db, handing fn an executor on
+// that transaction, and commits when fn returns nil or rolls back when it
+// returns an error.
+//
+// On a pool it is a BEGIN through the pool's own BeginTx, so a SQLite DSN's
+// _txlock=immediate applies as it does to any GORM transaction. Inside a
+// caller's transaction it is a SAVEPOINT, so a failing fn rolls back only its
+// own statements and leaves the caller's transaction usable. Every statement
+// runs on ctx: pass a context without cancellation for work that must finish.
+func gormTx(ctx context.Context, db *gorm.DB, fn func(Executor) error) error {
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		ex, err := bridgeGORM(tx)
+		if err != nil {
+			return err
+		}
+		return fn(ex)
+	})
 }
 
 // The oldest SQLite with RETURNING.
