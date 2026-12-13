@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // The bounds of one attempt's captured run log (RunLogCapture).
@@ -217,12 +218,12 @@ func (b *runLogBuffer) add(level slog.Level, msg string, attrs []byte, at time.T
 // fails on its own earlier half. Each statement commits on its own, with no
 // transaction around it: that skip is what makes a half-written flush safe to
 // repeat, and leaving out the transaction's BEGIN and COMMIT keeps an attempt's
-// last write, which holds its slot, to one round trip. final marks the
-// attempt's last write, after
-// the finalize and the heartbeat's last write, which adds the truncation line
-// when any line was dropped. A failed write keeps its lines for the next one
-// and is logged to logger, the Runner's own, never the worker's. A nil buffer
-// writes nothing.
+// last write, which holds its slot, to one round trip. The statements are plain
+// SQL on the executor over db (writeRunLogRows), and the first that fails ends
+// the write. final marks the attempt's last write, after the finalize and the
+// heartbeat's last write, which adds the truncation line when any line was
+// dropped. A failed write keeps its lines for the next one and is logged to
+// logger, the Runner's own, never the worker's. A nil buffer writes nothing.
 func (b *runLogBuffer) flush(ctx context.Context, db *gorm.DB, logger *slog.Logger, final bool) {
 	if b == nil {
 		return
@@ -242,8 +243,7 @@ func (b *runLogBuffer) flush(ctx context.Context, db *gorm.DB, logger *slog.Logg
 	if len(rows) == 0 {
 		return
 	}
-	err := db.WithContext(ctx).Session(&gorm.Session{SkipDefaultTransaction: true}).
-		Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(rows, runLogWriteBatch).Error
+	err := writeRunLogRows(ctx, db, rows)
 	if err == nil {
 		return
 	}
@@ -252,6 +252,77 @@ func (b *runLogBuffer) flush(ctx context.Context, db *gorm.DB, logger *slog.Logg
 	b.mu.Unlock()
 	logger.WarnContext(ctx, "jobs: run log write failed",
 		slog.String("job_id", b.jobID), slog.String("run_id", b.runID), slog.String("error", err.Error()))
+}
+
+// writeRunLogRows writes rows on the executor over db in statements of at most
+// runLogWriteBatch rows (insertRunLogsSQL), each committing on its own, and
+// stops at the first that fails, leaving the ones before it written. The
+// attributes are bound as JSON text; a row with none is written as {}, the
+// column's default.
+func writeRunLogRows(ctx context.Context, db *gorm.DB, rows []jobRunLogRow) error {
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return err
+	}
+	for start := 0; start < len(rows); start += runLogWriteBatch {
+		batch := rows[start:min(start+runLogWriteBatch, len(rows))]
+		args := make([]any, 0, len(batch)*runLogColumnCount)
+		for i := range batch {
+			r := &batch[i]
+			attrs := string(r.Attrs)
+			if attrs == "" {
+				attrs = "{}"
+			}
+			args = append(args, r.RunID, r.Seq, r.JobID, r.LoggedAt, r.Level, r.Message, attrs)
+		}
+		if _, err := ex.Exec(ctx, insertRunLogsSQL(len(batch)), args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runLogColumns is the column list of a run-log insert, in writeRunLogRows'
+// order, and runLogColumnCount the values one row binds.
+const (
+	runLogColumns     = `run_id, seq, job_id, logged_at, level, message, attrs`
+	runLogColumnCount = 7
+)
+
+// insertRunLogsSQL is the statement that writes n lines, one VALUES tuple each,
+// numbered $1 onward row after row, skipping a line already written:
+//
+//	INSERT INTO job_run_logs (run_id, seq, job_id, logged_at, level, message, attrs)
+//	VALUES ($1, $2, $3, $4, $5, $6, $7), … ON CONFLICT DO NOTHING
+//
+// At runLogWriteBatch lines that is 3,500 values, far below either database's
+// limit. The placeholders are written straight into the text, so building it
+// costs one allocation whatever n is.
+func insertRunLogsSQL(n int) string {
+	const head = `INSERT INTO job_run_logs (` + runLogColumns + `) VALUES `
+	const tail = ` ON CONFLICT DO NOTHING`
+	var b strings.Builder
+	b.Grow(len(head) + len(tail) + n*(runLogColumnCount*7+4))
+	b.WriteString(head)
+	var digits [20]byte
+	p := 0
+	for r := range n {
+		if r > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteByte('(')
+		for c := range runLogColumnCount {
+			if c > 0 {
+				b.WriteString(", ")
+			}
+			p++
+			b.WriteByte('$')
+			b.Write(strconv.AppendInt(digits[:0], int64(p), 10))
+		}
+		b.WriteByte(')')
+	}
+	b.WriteString(tail)
+	return b.String()
 }
 
 // runLogHandler sits beneath the logger a Runner binds onto Job.Logger: it

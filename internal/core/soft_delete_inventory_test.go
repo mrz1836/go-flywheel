@@ -38,15 +38,23 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"client.go readKeyHoldersOn": {
 			unscoped: "the unique indexes have no deleted_at condition, so a soft-deleted job still holds its key",
 		},
+		"driver.go barrierGateSQL":     {filters: true},
+		"driver.go barrierLockSQL":     {filters: true},
+		"driver.go barrierRoutingSQL":  {filters: true},
+		"driver.go barrierSiblingsSQL": {filters: true},
+		"driver.go clearBarrierSQL":    {filters: true},
 		"driver.go crashStaleStubs": {
 			unscoped: "the job ids come from the reclaim, which already left soft-deleted jobs out",
 		},
 		"driver.go finalizeFenceSQL":                       {filters: true},
+		"driver.go insertChildSQL":                         {unscoped: "an insert: there is no row yet to have been deleted"},
 		"driver.go liveJobStateSQL":                        {filters: true},
 		"driver.go renewLeaseSQL":                          {filters: true},
 		"driver_postgres.go postgresDriver.Dequeue":        {filters: true},
 		"driver_postgres.go postgresDriver.reclaimExpired": {filters: true},
+		"driver_sqlite.go expiredLeasesSQL":                {filters: true},
 		"driver_sqlite.go leaseClaimed":                    {filters: true},
+		"driver_sqlite.go reclaimJobsSQL":                  {filters: true},
 		"driver_sqlite.go selectClaimable":                 {filters: true},
 		"health.go RecentFailures": {
 			unscoped: "the job ids come from a read of failed jobs scoped to live ones",

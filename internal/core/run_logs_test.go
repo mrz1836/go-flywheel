@@ -422,16 +422,17 @@ func TestRunLogsStopAtTheirBoundsWithATruncationLine(t *testing.T) {
 }
 
 // failRunLogWrites makes the inserts into job_run_logs that fail decides fail,
-// counting each insert from 1.
+// counting each insert statement from 1. It fails them at db's connection pool
+// (hookStatements), so it sees an insert however it was built.
 func failRunLogWrites(t *testing.T, db *gorm.DB, fail func(n int64) bool) {
 	t.Helper()
 	var n atomic.Int64
-	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:fail_run_log_writes",
-		func(tx *gorm.DB) {
-			if tx.Statement.Table == "job_run_logs" && fail(n.Add(1)) {
-				_ = tx.AddError(errors.New("injected run log write failure"))
-			}
-		}))
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if strings.HasPrefix(normalizeSQL(query), "INSERT INTO job_run_logs") && fail(n.Add(1)) {
+			return errors.New("injected run log write failure")
+		}
+		return nil
+	}})
 }
 
 // TestRunLogsAreWrittenByTheHeartbeatAndAfterTheFinalize proves when lines reach

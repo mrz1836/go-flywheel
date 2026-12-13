@@ -330,7 +330,9 @@ func TestDBLimiterLockBucketSurfacesMissingRow(t *testing.T) {
 	lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 1, HoldTTL: time.Minute})
 	require.NoError(t, err)
 
-	_, err = lim.lockBucket(db, "no-such-resource")
+	ex, err := bridgeGORM(db)
+	require.NoError(t, err)
+	_, err = lim.lockBucket(context.Background(), ex, "no-such-resource")
 	require.ErrorContains(t, err, "lock bucket")
 }
 

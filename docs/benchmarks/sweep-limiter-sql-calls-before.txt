@@ -1,0 +1,161 @@
+# BenchmarkSweepAndChildrenCalls (SQLite file, WAL, _txlock=immediate), 200 calls per sample, six rounds
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkSweepAndChildrenCalls/sweep100-10         	     200	   4638176 ns/op	  297907 B/op	    5176 allocs/op
+BenchmarkSweepAndChildrenCalls/finalize10followups-10         	     200	    300686 ns/op	   40917 B/op	     672 allocs/op
+BenchmarkSweepAndChildrenCalls/barrierFire-10                 	     200	    287987 ns/op	   40529 B/op	     579 allocs/op
+BenchmarkSweepAndChildrenCalls/runLogFlush100-10              	     200	    640581 ns/op	  134905 B/op	    1782 allocs/op
+BenchmarkSweepAndChildrenCalls/limiterAcquireRelease-10       	     200	    175669 ns/op	   47409 B/op	     531 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkSweepAndChildrenCalls/sweep100-10         	     200	   4652294 ns/op	  297753 B/op	    5176 allocs/op
+BenchmarkSweepAndChildrenCalls/finalize10followups-10         	     200	    289109 ns/op	   40905 B/op	     672 allocs/op
+BenchmarkSweepAndChildrenCalls/barrierFire-10                 	     200	    271009 ns/op	   40252 B/op	     579 allocs/op
+BenchmarkSweepAndChildrenCalls/runLogFlush100-10              	     200	    625148 ns/op	  134906 B/op	    1782 allocs/op
+BenchmarkSweepAndChildrenCalls/limiterAcquireRelease-10       	     200	    176531 ns/op	   47409 B/op	     531 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkSweepAndChildrenCalls/sweep100-10         	     200	   4585989 ns/op	  297775 B/op	    5176 allocs/op
+BenchmarkSweepAndChildrenCalls/finalize10followups-10         	     200	    299726 ns/op	   40897 B/op	     672 allocs/op
+BenchmarkSweepAndChildrenCalls/barrierFire-10                 	     200	    279510 ns/op	   40336 B/op	     579 allocs/op
+BenchmarkSweepAndChildrenCalls/runLogFlush100-10              	     200	    626535 ns/op	  134906 B/op	    1782 allocs/op
+BenchmarkSweepAndChildrenCalls/limiterAcquireRelease-10       	     200	    175910 ns/op	   47581 B/op	     531 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkSweepAndChildrenCalls/sweep100-10         	     200	   4511475 ns/op	  297638 B/op	    5176 allocs/op
+BenchmarkSweepAndChildrenCalls/finalize10followups-10         	     200	    299229 ns/op	   41075 B/op	     672 allocs/op
+BenchmarkSweepAndChildrenCalls/barrierFire-10                 	     200	    269461 ns/op	   40432 B/op	     579 allocs/op
+BenchmarkSweepAndChildrenCalls/runLogFlush100-10              	     200	    648071 ns/op	  134905 B/op	    1782 allocs/op
+BenchmarkSweepAndChildrenCalls/limiterAcquireRelease-10       	     200	    179362 ns/op	   47531 B/op	     531 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkSweepAndChildrenCalls/sweep100-10         	     200	   4630281 ns/op	  297664 B/op	    5176 allocs/op
+BenchmarkSweepAndChildrenCalls/finalize10followups-10         	     200	    307987 ns/op	   41221 B/op	     673 allocs/op
+BenchmarkSweepAndChildrenCalls/barrierFire-10                 	     200	    273609 ns/op	   40308 B/op	     579 allocs/op
+BenchmarkSweepAndChildrenCalls/runLogFlush100-10              	     200	    628894 ns/op	  134911 B/op	    1782 allocs/op
+BenchmarkSweepAndChildrenCalls/limiterAcquireRelease-10       	     200	    191362 ns/op	   47429 B/op	     531 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkSweepAndChildrenCalls/sweep100-10         	     200	   4587437 ns/op	  297641 B/op	    5176 allocs/op
+BenchmarkSweepAndChildrenCalls/finalize10followups-10         	     200	    302040 ns/op	   41007 B/op	     672 allocs/op
+BenchmarkSweepAndChildrenCalls/barrierFire-10                 	     200	    271717 ns/op	   40579 B/op	     579 allocs/op
+BenchmarkSweepAndChildrenCalls/runLogFlush100-10              	     200	    632838 ns/op	  134906 B/op	    1782 allocs/op
+BenchmarkSweepAndChildrenCalls/limiterAcquireRelease-10       	     200	    181372 ns/op	   47490 B/op	     531 allocs/op
+PASS
+
+# BenchmarkSweepAndChildrenCallsPostgres, 200 calls per sample, six rounds
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkSweepAndChildrenCallsPostgres/sweep100-10         	     200	  11648415 ns/op	  255842 B/op	    3387 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/finalize10followups-10         	     200	    890400 ns/op	   59573 B/op	     599 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/barrierFire-10                 	     200	   1069829 ns/op	   41141 B/op	     543 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/runLogFlush100-10              	     200	   1689820 ns/op	  307620 B/op	    2403 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkSweepAndChildrenCallsPostgres/sweep100-10         	     200	  11493974 ns/op	  256742 B/op	    3388 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/finalize10followups-10         	     200	    919797 ns/op	   59555 B/op	     599 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/barrierFire-10                 	     200	   1043925 ns/op	   41136 B/op	     543 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/runLogFlush100-10              	     200	   1649403 ns/op	  307615 B/op	    2403 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkSweepAndChildrenCallsPostgres/sweep100-10         	     200	  11582592 ns/op	  255259 B/op	    3387 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/finalize10followups-10         	     200	    950395 ns/op	   59548 B/op	     598 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/barrierFire-10                 	     200	   1086638 ns/op	   41591 B/op	     544 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/runLogFlush100-10              	     200	   1731077 ns/op	  307616 B/op	    2403 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkSweepAndChildrenCallsPostgres/sweep100-10         	     200	  11455190 ns/op	  254732 B/op	    3387 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/finalize10followups-10         	     200	    764329 ns/op	   59605 B/op	     599 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/barrierFire-10                 	     200	   1026958 ns/op	   41139 B/op	     543 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/runLogFlush100-10              	     200	   1707186 ns/op	  307617 B/op	    2403 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkSweepAndChildrenCallsPostgres/sweep100-10         	     200	  11583150 ns/op	  255301 B/op	    3387 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/finalize10followups-10         	     200	    822354 ns/op	   59552 B/op	     599 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/barrierFire-10                 	     200	   1039991 ns/op	   41189 B/op	     543 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/runLogFlush100-10              	     200	   1629016 ns/op	  307621 B/op	    2403 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkSweepAndChildrenCallsPostgres/sweep100-10         	     200	  11640335 ns/op	  255450 B/op	    3387 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/finalize10followups-10         	     200	    818510 ns/op	   59506 B/op	     598 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/barrierFire-10                 	     200	    999294 ns/op	   41168 B/op	     543 allocs/op
+BenchmarkSweepAndChildrenCallsPostgres/runLogFlush100-10              	     200	   1618849 ns/op	  307615 B/op	    2403 allocs/op
+PASS
+
+# BenchmarkDBLimiterAcquirePostgres, 2000 calls per sample, six rounds
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkDBLimiterAcquirePostgres/without_overrides-10         	    2000	    738030 ns/op	   51201 B/op	     526 allocs/op
+BenchmarkDBLimiterAcquirePostgres/with_overrides-10            	    2000	    727831 ns/op	   51052 B/op	     527 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkDBLimiterAcquirePostgres/without_overrides-10         	    2000	    721075 ns/op	   51059 B/op	     526 allocs/op
+BenchmarkDBLimiterAcquirePostgres/with_overrides-10            	    2000	    715420 ns/op	   51371 B/op	     527 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkDBLimiterAcquirePostgres/without_overrides-10         	    2000	    731123 ns/op	   51179 B/op	     526 allocs/op
+BenchmarkDBLimiterAcquirePostgres/with_overrides-10            	    2000	    712984 ns/op	   51201 B/op	     527 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkDBLimiterAcquirePostgres/without_overrides-10         	    2000	    694533 ns/op	   51474 B/op	     526 allocs/op
+BenchmarkDBLimiterAcquirePostgres/with_overrides-10            	    2000	    714350 ns/op	   51296 B/op	     527 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkDBLimiterAcquirePostgres/without_overrides-10         	    2000	    724750 ns/op	   51044 B/op	     526 allocs/op
+BenchmarkDBLimiterAcquirePostgres/with_overrides-10            	    2000	    717834 ns/op	   51102 B/op	     527 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkDBLimiterAcquirePostgres/without_overrides-10         	    2000	    723881 ns/op	   51069 B/op	     526 allocs/op
+BenchmarkDBLimiterAcquirePostgres/with_overrides-10            	    2000	    724356 ns/op	   51044 B/op	     527 allocs/op
+PASS

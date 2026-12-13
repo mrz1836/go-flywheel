@@ -5,12 +5,15 @@ inserts and a seeded run, go through a small executor interface, so they can joi
 `database/sql` or GORM, and a service on pgx or `database/sql` enqueues atomically with its own writes without
 opening a second, GORM-shaped handle. **A runner's work on each job** runs on the same interface, as plain SQL
 over the pool of the GORM handle it was given: the claim, the run stub, lease renewals and progress, the
-finalize's own statements, the queue-state read and `RunUntilIdle`'s pending count
-([What a runner runs](#what-a-runner-runs)). **The rest of the runtime**, the lease sweep, the follow-ups and
-barriers a finalize writes, the scheduler, maintenance, the reads and the controls, still goes through GORM,
-and is moving onto the same interface one area at a time, with its SQL written out. When every path is on it,
-one release changes the remaining `*gorm.DB` parameters to the executor, and GORM leaves the module's
-dependencies ([Where this is going](#where-this-is-going)). SQLite stays a first-class dialect throughout.
+finalize with the follow-ups and barriers it writes, the run-log lines it captured, the queue-state read and
+`RunUntilIdle`'s pending count ([What a runner runs](#what-a-runner-runs)). So do **the lease sweep and the
+database limiter**: reclaiming expired leases, crashing their run stubs, the crash budget, and `DBLimiter`'s
+acquire, release and hold sweep ([What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)).
+**The rest of the runtime**, the scheduler's periodics, maintenance, the reads and the controls, still goes
+through GORM, and is moving onto the same interface one area at a time, with its SQL written out. When every
+path is on it, one release changes the remaining `*gorm.DB` parameters to the executor, and GORM leaves the
+module's dependencies ([Where this is going](#where-this-is-going)). SQLite stays a first-class dialect
+throughout.
 
 ## Contents
 
@@ -20,6 +23,7 @@ dependencies ([Where this is going](#where-this-is-going)). SQLite stays a first
 - [Examples](#examples)
 - [What the insert runs](#what-the-insert-runs)
 - [What a runner runs](#what-a-runner-runs)
+- [What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)
 - [How the core writes SQL](#how-the-core-writes-sql)
 - [Dialect rules](#dialect-rules)
 - [Soft delete](#soft-delete)
@@ -190,15 +194,41 @@ Each job a runner executes meets the same statements, all plain SQL on the pool 
 | Lease renewal, each heartbeat | `UPDATE jobs SET leased_until, updated_at` under the fence | 1 | 1 |
 | Progress, when it changed | `UPDATE job_runs SET progress, progress_at` by id | 1 | 1 |
 | Finalize | in one transaction: the stub's start, the job's state under the fence, the run row and its finish entry | 5 | 6 |
+| … with follow-ups | in the same transaction: one `INSERT … ON CONFLICT DO NOTHING RETURNING id` per chunk of `DriverOpts.FollowUpChunkSize` | +1 per chunk | +1 per chunk |
+| … declaring a barrier | in the same transaction, before the fence: the job's own `executor_class` and `priority`, which the continuation falls back on | +1 | +1 |
+| … of a child | in the same transaction: the parent's `barrier_kind`; with a barrier declared, a re-read of it (`FOR UPDATE` on PostgreSQL) and a count of the children still pending; for the last child, the continuation's `INSERT` and the barrier's clear | +1, +3 or +5 | +1, +3 or +5 |
 | State read after a lost claim, with `CooperativeCancel` | `SELECT state FROM jobs` by id | 1 | 1 |
+| Captured log lines, with `CaptureLogs` | `INSERT INTO job_run_logs … ON CONFLICT DO NOTHING`, up to 500 lines each, each committing on its own | 1 per 500 lines | 1 per 500 lines |
 
 The fence is `id = $1 AND state = 'running' AND lease_token = $2 AND deleted_at IS NULL`: the renewal and the
 finalize touch a job only while it is running under the attempt's own claim ([the contract](CONTRACT.md)). A
-finalize whose claim was lost reads the job's state once more, and one that returns follow-ups or completes a
-barrier writes those through GORM, in the same transaction. `RunUntilIdle` counts the pending jobs after
-each claim that comes back empty, and every `RunnerConfig.QueueStateRefresh` a runner reads its queues'
-pauses and caps from `job_queues`, one statement each. `TestHotPathStatementCounts` pins these counts on both
+finalize whose claim was lost reads the job's state once more, and writes no follow-up and checks no barrier.
+Every barrier statement reads and writes the parent's row by its id, and none touches a soft-deleted parent;
+the clear sets `updated_at` from the GORM handle's `NowFunc`, the clock GORM stamped it with, not the call's
+clock. `RunUntilIdle` counts the pending jobs after each claim that comes back empty, and every
+`RunnerConfig.QueueStateRefresh` a runner reads its queues' pauses and caps from `job_queues`, one statement
+each. `TestHotPathStatementCounts` and `TestSweepAndChildrenStatementCounts` pin these counts on both
 dialects.
+
+## What the sweep and the limiter run
+
+The lease sweep (`Scheduler.Sweep`, through the driver's `Sweep`) reclaims the jobs whose lease expired, in
+batches of `DriverOpts.SweepBatchSize`, and `DBLimiter` admits work against budgets every process sharing the
+database sees. Both run plain SQL on the pool of the GORM handle they were built on, each batch and each call in
+one transaction GORM begins, so a SQLite DSN's `_txlock=immediate` takes the write lock at its `BEGIN`:
+
+| Call | PostgreSQL | SQLite |
+|---|---|---|
+| A sweep batch | `BEGIN`; `WITH expired AS (SELECT … FOR UPDATE SKIP LOCKED) UPDATE jobs … RETURNING`, which returns each expired job to available or discards it, counting its earlier crashes when `DriverOpts.MaxCrashes` is set; then, for each state it applied, one `WITH u AS (UPDATE job_runs …) INSERT INTO job_run_finishes …` for the stubs at the jobs' attempts; `COMMIT` | `BEGIN`; the expired leases' `SELECT`; with a crash budget, a grouped count of the jobs' earlier crashes; one `UPDATE jobs` for each state it applied; the stubs' `SELECT`, one `UPDATE job_runs` for each state, and their finish entries' `INSERT`; `COMMIT` |
+| … that discards a child | the barrier check of each parent, as a child's finalize runs it | the same |
+| `DBLimiter.Acquire` | `BEGIN`; the bucket's `INSERT … ON CONFLICT DO NOTHING` and its `SELECT … FOR UPDATE`; with a concurrency cap, the `DELETE` of the resource's expired holds and the `SUM` of the rest; the bucket's `UPDATE`; for a positive grant under a concurrency cap, the hold's `INSERT`; `COMMIT` | the same, without `FOR UPDATE` |
+| `DBLimiter.Release` | `BEGIN`; `UPDATE limiter_holds SET n = n - $1` by token; the `DELETE` of the hold once it has none; `COMMIT` | the same |
+| `DBLimiter.Sweep`, each batch | `BEGIN`; up to 1,000 tokens of expired or drained holds; their `DELETE`; `COMMIT` | the same |
+
+A sweep that finds nothing expired, the one a scheduler pays on every interval, is `BEGIN`, one statement and
+`COMMIT`. Every statement the sweep runs on `jobs` leaves soft-deleted jobs out, and stamps `updated_at` and a
+discard's `finalized_at` with the sweep's own instant; the crashed stubs record that instant, in UTC, as their
+finish. `TestSweepAndChildrenStatementCounts` pins these statements on both dialects.
 
 ## How the core writes SQL
 
@@ -326,7 +356,11 @@ handle opened with `PrepareStmt` wraps its pool in a GORM type of its own: take 
 to the pool of the handle in `RunnerConfig.DB` and of the one the driver was built on, not through GORM, so
 GORM's logger, callbacks and plugins see none of them: a plugin that routes reads to a replica, for one,
 doesn't route the heartbeat's read, which goes to the handle's own pool. The claim's and the finalize's
-transactions are still begun through GORM, so a SQLite DSN's `_txlock=immediate` applies to them.
+transactions are still begun through GORM, so a SQLite DSN's `_txlock=immediate` applies to them. The same
+holds for the lease sweep, on the handle its driver was built on, and for a `DBLimiter`, on the handle
+`NewDBLimiter` was given ([What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)): GORM
+begins each sweep batch's transaction and each `Acquire`, `Release` and hold-sweep batch's, and the statements
+in them bypass it.
 
 ## Writing an adapter
 

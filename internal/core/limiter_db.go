@@ -125,6 +125,13 @@ var _ Limiter = (*DBLimiter)(nil)
 // grants nothing until enough holds are released or expire; it never revokes
 // one.
 //
+// The transaction is GORM's (gormTx), so a SQLite DSN's _txlock=immediate takes
+// the write lock at its BEGIN, and its statements are plain SQL on that
+// transaction: seedBucketSQL, lockBucket, then, with a cap in force,
+// reclaimHoldsSQL and heldPermitsSQL, updateBucketSQL, and insertHoldSQL for a
+// positive grant under a concurrency cap. Every time they write is now, the
+// context clock's.
+//
 //nolint:gocognit,gocyclo // one transaction with the cohesive refill/reclaim/grant steps
 func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant, error) {
 	if n <= 0 {
@@ -136,14 +143,13 @@ func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant,
 	now := models.ClockFrom(ctx).Now(ctx)
 
 	var g Grant
-	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := gormTx(ctx, l.db, func(ex Executor) error {
 		// (1) Insert-first, then lock. The bucket row is the per-resource mutex, held
 		// even when Rate is zero, so reclaim + count + grant serialize per resource.
-		seed := limiterBucketRow{Resource: resource, Tokens: l.burst, RefilledAt: now, UpdatedAt: now}
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&seed).Error; err != nil {
+		if _, err := ex.Exec(ctx, seedBucketSQL, resource, l.burst, now, now); err != nil {
 			return fmt.Errorf("seed bucket: %w", err)
 		}
-		locked, err := l.lockBucket(tx, resource)
+		locked, err := l.lockBucket(ctx, ex, resource)
 		if err != nil {
 			return err
 		}
@@ -164,17 +170,15 @@ func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant,
 		// self-healing does not depend on the sweeper running.
 		held := 0
 		if c.maxConcurrent > 0 {
-			if err := tx.Where("resource = ? AND expires_at < ?", resource, now).
-				Delete(&limiterHoldRow{}).Error; err != nil {
+			if _, err := ex.Exec(ctx, reclaimHoldsSQL, resource, now); err != nil {
 				return fmt.Errorf("reclaim expired holds: %w", err)
 			}
 			// (4) held = SUM(n) over the survivors.
-			var agg struct{ Total int64 }
-			if err := tx.Model(&limiterHoldRow{}).Where("resource = ?", resource).
-				Select("COALESCE(SUM(n), 0) AS total").Scan(&agg).Error; err != nil {
+			var total int64
+			if err := ex.QueryRow(ctx, heldPermitsSQL, resource).Scan(&total); err != nil {
 				return fmt.Errorf("count holds: %w", err)
 			}
-			held = int(agg.Total)
+			held = int(total)
 		}
 
 		// (5) granted = min(ask, tokens, headroom), floored at zero.
@@ -196,9 +200,9 @@ func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant,
 		if c.rate > 0 {
 			locked.Tokens -= granted
 		}
-		if err := tx.Model(&limiterBucketRow{}).Where("resource = ?", resource).
-			Updates(map[string]any{"tokens": locked.Tokens, "refilled_at": locked.RefilledAt, "updated_at": now}).
-			Error; err != nil {
+		var a sqlArgs
+		set := setList(&a, map[string]any{"tokens": locked.Tokens, "refilled_at": locked.RefilledAt, "updated_at": now})
+		if _, err := ex.Exec(ctx, fmt.Sprintf(updateBucketSQL, set, a.bind(resource)), a.vals...); err != nil {
 			return fmt.Errorf("persist bucket: %w", err)
 		}
 
@@ -210,8 +214,7 @@ func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant,
 		if c.maxConcurrent > 0 {
 			token := models.NewID()
 			expiresAt := now.Add(l.holdTTL)
-			hold := limiterHoldRow{Token: token, Resource: resource, N: granted, ExpiresAt: expiresAt}
-			if err := tx.Create(&hold).Error; err != nil {
+			if _, err := ex.Exec(ctx, insertHoldSQL, token, resource, granted, expiresAt); err != nil {
 				return fmt.Errorf("record hold: %w", err)
 			}
 			g.Token = token
@@ -230,21 +233,58 @@ func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant,
 	return g, nil
 }
 
-// lockBucket loads the resource's bucket row for update. The FOR UPDATE clause is
-// PostgreSQL-only: SQLite has no row lock, but the library opens it with
-// _txlock=immediate so a plain managed transaction is already a BEGIN IMMEDIATE
-// that serializes writers — the same idiom the barrier's parent lock uses.
-func (l *DBLimiter) lockBucket(tx *gorm.DB, resource string) (limiterBucketRow, error) {
-	q := tx.Model(&limiterBucketRow{}).Where("resource = ?", resource)
-	if tx.Name() == "postgres" {
-		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+// lockBucket loads the resource's bucket row for update, on ex, the Acquire's
+// transaction: lockBucketSQL, every column read by position. The FOR UPDATE
+// clause is PostgreSQL-only: SQLite has no row lock, but the library opens it
+// with _txlock=immediate so a plain managed transaction is already a BEGIN
+// IMMEDIATE that serializes writers — the same idiom the barrier's parent lock
+// uses. A resource with no bucket row fails with an error satisfying
+// errors.Is(err, sql.ErrNoRows).
+func (l *DBLimiter) lockBucket(ctx context.Context, ex Executor, resource string) (limiterBucketRow, error) {
+	q := lockBucketSQL
+	if dialectOf(ex) == DialectPostgres {
+		q += " FOR UPDATE"
 	}
 	var row limiterBucketRow
-	if err := q.First(&row).Error; err != nil {
+	if err := ex.QueryRow(ctx, q, resource).Scan(
+		&row.Resource, &row.Tokens, &row.RefilledAt, &row.UpdatedAt,
+		&row.MaxConcurrentOverride, &row.RateOverride, &row.BurstOverride,
+	); err != nil {
 		return limiterBucketRow{}, fmt.Errorf("lock bucket: %w", err)
 	}
 	return row, nil
 }
+
+// The statements of an Acquire, a Release and the hold sweep. The bucket and
+// hold tables have no soft delete, so each delete removes its rows.
+const (
+	// seedBucketSQL writes a resource's bucket, full, unless it has one: an
+	// existing bucket keeps its tokens and its overrides.
+	seedBucketSQL = `INSERT INTO limiter_buckets (resource, tokens, refilled_at, updated_at) ` +
+		`VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`
+	// lockBucketSQL reads a resource's bucket; PostgreSQL appends FOR UPDATE.
+	lockBucketSQL = `SELECT resource, tokens, refilled_at, updated_at, max_concurrent_override, rate_override, ` +
+		`burst_override FROM limiter_buckets WHERE resource = $1 LIMIT 1`
+	// reclaimHoldsSQL deletes a resource's holds that expired before $2.
+	reclaimHoldsSQL = `DELETE FROM limiter_holds WHERE resource = $1 AND expires_at < $2`
+	// heldPermitsSQL sums the permits a resource's holds take.
+	heldPermitsSQL = `SELECT COALESCE(SUM(n), 0) FROM limiter_holds WHERE resource = $1`
+	// updateBucketSQL writes a bucket's refill: the first %s is the SET list
+	// (setList), the second the resource.
+	updateBucketSQL = `UPDATE limiter_buckets SET %s WHERE resource = %s`
+	// insertHoldSQL records one grant's concurrency hold.
+	insertHoldSQL = `INSERT INTO limiter_holds (token, resource, n, expires_at) VALUES ($1, $2, $3, $4)`
+	// releaseHoldSQL returns $1 permits of a hold, in one expression, so a
+	// concurrent release is never lost.
+	releaseHoldSQL = `UPDATE limiter_holds SET n = n - $1 WHERE token = $2`
+	// deleteDrainedHoldSQL deletes a hold that has no permits left.
+	deleteDrainedHoldSQL = `DELETE FROM limiter_holds WHERE token = $1 AND n <= 0`
+	// expiredHoldsSQL reads up to a limit (%d, written into the text) of the
+	// tokens of holds that expired before $1 or have no permits left.
+	expiredHoldsSQL = `SELECT token FROM limiter_holds WHERE expires_at < $1 OR n <= 0 LIMIT %d`
+	// deleteHoldsSQL deletes the holds whose tokens %s lists.
+	deleteHoldsSQL = `DELETE FROM limiter_holds WHERE token IN %s`
+)
 
 // Release returns a grant's concurrency permits in one transaction: it decrements
 // the hold's n atomically, then deletes the row once it reaches zero. It is a
@@ -252,16 +292,20 @@ func (l *DBLimiter) lockBucket(tx *gorm.DB, resource string) (limiterBucketRow, 
 // expression, not a read-modify-write — it neither loses a concurrent decrement
 // nor errors when the row is already gone. It is errorless by contract: a failure
 // is logged, and the stranded capacity self-heals via the TTL.
+//
+// Its two statements, releaseHoldSQL and deleteDrainedHoldSQL, are plain SQL in
+// a transaction GORM opens (gormTx). Neither writes a time: the hold has no
+// updated_at, and the bucket is not touched.
 func (l *DBLimiter) Release(ctx context.Context, g Grant) {
 	if g.N <= 0 || g.Token == "" {
 		return
 	}
-	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&limiterHoldRow{}).Where("token = ?", g.Token).
-			UpdateColumn("n", gorm.Expr("n - ?", g.N)).Error; err != nil {
+	err := gormTx(ctx, l.db, func(ex Executor) error {
+		if _, err := ex.Exec(ctx, releaseHoldSQL, g.N, g.Token); err != nil {
 			return err
 		}
-		return tx.Where("token = ? AND n <= 0", g.Token).Delete(&limiterHoldRow{}).Error
+		_, err := ex.Exec(ctx, deleteDrainedHoldSQL, g.Token)
+		return err
 	})
 	if err != nil {
 		l.log.WarnContext(ctx, "flywheel: limiter release failed; capacity self-heals via TTL",
@@ -390,30 +434,53 @@ func (l *DBLimiter) Sweep(ctx context.Context) (int, error) {
 
 // sweepBatch reclaims one bounded batch inside a single transaction, selecting the
 // tokens to reap then deleting by id — the retention shape, not DELETE ... LIMIT,
-// which SQLite does not accept without a compile-time option.
+// which SQLite does not accept without a compile-time option. The transaction is
+// GORM's (gormTx); its two statements, expiredHoldsSQL and deleteHoldsSQL, are
+// plain SQL on it, and the count is the rows the delete affected.
 func (l *DBLimiter) sweepBatch(ctx context.Context, now time.Time, limit int) (int, error) {
 	var deleted int
-	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var tokens []string
-		if err := tx.Model(&limiterHoldRow{}).
-			Where("expires_at < ? OR n <= 0", now).
-			Limit(limit).Pluck("token", &tokens).Error; err != nil {
+	err := gormTx(ctx, l.db, func(ex Executor) error {
+		tokens, err := expiredHoldTokens(ctx, ex, now, limit)
+		if err != nil {
 			return fmt.Errorf("find expired holds: %w", err)
 		}
 		if len(tokens) == 0 {
 			return nil
 		}
-		res := tx.Where("token IN ?", tokens).Delete(&limiterHoldRow{})
-		if res.Error != nil {
-			return fmt.Errorf("delete expired holds: %w", res.Error)
+		var a sqlArgs
+		n, err := ex.Exec(ctx, fmt.Sprintf(deleteHoldsSQL, a.bindList(tokens)), a.vals...)
+		if err != nil {
+			return fmt.Errorf("delete expired holds: %w", err)
 		}
-		deleted = int(res.RowsAffected)
+		deleted = int(n)
 		return nil
 	})
 	if err != nil {
 		return 0, fmt.Errorf("flywheel: limiter sweep: %w", err)
 	}
 	return deleted, nil
+}
+
+// expiredHoldTokens reads expiredHoldsSQL on ex, and closes its rows before it
+// returns, so the delete can run on the same transaction.
+func expiredHoldTokens(ctx context.Context, ex Executor, now time.Time, limit int) ([]string, error) {
+	rows, err := ex.Query(ctx, fmt.Sprintf(expiredHoldsSQL, limit), now)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var tokens []string
+	for rows.Next() {
+		var token string
+		if err := rows.Scan(&token); err != nil {
+			return nil, err
+		}
+		tokens = append(tokens, token)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return tokens, rows.Close()
 }
 
 // RunSweeper runs Sweep on the configured interval until ctx is cancelled. It

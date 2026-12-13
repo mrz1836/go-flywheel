@@ -141,11 +141,10 @@ func TestFenceSweepClearsTheTokenPostgres(t *testing.T) {
 // TestSweepLeavesSoftDeletedJobsAlonePostgres pins the condition the raw
 // statement has to carry by hand.
 //
-// The SQLite reclaim runs through Model(&jobRow{}) and inherits GORM's
-// soft-delete scope for free. A raw statement inherits nothing, so without an
-// explicit `deleted_at IS NULL` this dialect would reclaim soft-deleted running
-// jobs and SQLite would not — a dialect divergence introduced by the very
-// rewrite meant to make the dialects explicit.
+// Plain SQL inherits no soft-delete scope, so without an explicit
+// `deleted_at IS NULL` this dialect would reclaim soft-deleted running jobs and
+// SQLite, whose statements spell the same condition, would not: a dialect
+// divergence in a reclaim path.
 func TestSweepLeavesSoftDeletedJobsAlonePostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)

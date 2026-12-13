@@ -107,13 +107,13 @@ func TestSweepCommitsEachBatchIndependently(t *testing.T) {
 
 	// A reclaim that succeeds twice and then fails leaves two batches committed.
 	calls := 0
-	failing := func(ctx context.Context, tx *gorm.DB, at, cutoff time.Time, limit int) ([]reclaimedJob, error) {
+	failing := func(ctx context.Context, ex Executor, at, cutoff time.Time, limit int) ([]reclaimedJob, error) {
 		calls++
 		if calls > 2 {
 			return nil, errors.New("reclaim exploded")
 		}
 		lite := &sqliteDriver{baseDriver{db: db}}
-		return lite.reclaimExpired(ctx, tx, at, cutoff, limit)
+		return lite.reclaimExpired(ctx, ex, at, cutoff, limit)
 	}
 
 	d := &sqliteDriver{baseDriver{db: db, opts: DriverOpts{SweepBatchSize: 10}}}
@@ -150,10 +150,9 @@ func TestSweepDrainsTheBacklogOnSQLiteWithoutSkipLocked(t *testing.T) {
 		"a reclaimed job holds no token, or the expired attempt can finalize over the next claim")
 }
 
-// TestSweepLeavesSoftDeletedJobsAlone pins the soft-delete scope. The SQLite
-// reclaim inherits it from Model(&jobRow{}); the PostgreSQL one spells it out
-// by hand. Both must agree, and this is the assertion that says so on the
-// dialect where it is implicit.
+// TestSweepLeavesSoftDeletedJobsAlone pins the soft-delete scope. Both
+// dialects' reclaims spell deleted_at IS NULL out by hand, and must agree; this
+// is the assertion that says so on SQLite.
 func TestSweepLeavesSoftDeletedJobsAlone(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -206,13 +205,13 @@ func TestSweepCancelledReportsPartialProgress(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	batches := 0
-	counting := func(rctx context.Context, tx *gorm.DB, at, cutoff time.Time, limit int) ([]reclaimedJob, error) {
+	counting := func(rctx context.Context, ex Executor, at, cutoff time.Time, limit int) ([]reclaimedJob, error) {
 		batches++
 		if batches == 2 {
 			cancel()
 		}
 		lite := &sqliteDriver{baseDriver{db: db}}
-		return lite.reclaimExpired(rctx, tx, at, cutoff, limit)
+		return lite.reclaimExpired(rctx, ex, at, cutoff, limit)
 	}
 
 	d := &sqliteDriver{baseDriver{db: db, opts: DriverOpts{SweepBatchSize: 10}}}
@@ -246,10 +245,10 @@ func TestSweepWithACancelledContextDoesNoWork(t *testing.T) {
 	cancel()
 
 	batches := 0
-	counting := func(rctx context.Context, tx *gorm.DB, at, cutoff time.Time, limit int) ([]reclaimedJob, error) {
+	counting := func(rctx context.Context, ex Executor, at, cutoff time.Time, limit int) ([]reclaimedJob, error) {
 		batches++
 		lite := &sqliteDriver{baseDriver{db: db}}
-		return lite.reclaimExpired(rctx, tx, at, cutoff, limit)
+		return lite.reclaimExpired(rctx, ex, at, cutoff, limit)
 	}
 
 	d := &sqliteDriver{baseDriver{db: db, opts: DriverOpts{SweepBatchSize: 10}}}
@@ -272,10 +271,10 @@ func TestSweepOnAnEmptyQueueRunsExactlyOneBatch(t *testing.T) {
 	db := newDB(t)
 
 	batches := 0
-	counting := func(ctx context.Context, tx *gorm.DB, at, cutoff time.Time, limit int) ([]reclaimedJob, error) {
+	counting := func(ctx context.Context, ex Executor, at, cutoff time.Time, limit int) ([]reclaimedJob, error) {
 		batches++
 		lite := &sqliteDriver{baseDriver{db: db}}
-		return lite.reclaimExpired(ctx, tx, at, cutoff, limit)
+		return lite.reclaimExpired(ctx, ex, at, cutoff, limit)
 	}
 
 	d := &sqliteDriver{baseDriver{db: db, opts: DriverOpts{SweepBatchSize: 10}}}

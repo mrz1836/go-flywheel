@@ -147,25 +147,22 @@ func (d *sqliteDriver) Sweep(ctx context.Context, now time.Time) (int, error) {
 // DriverOpts.ReclaimGrace, the same cutoff the PostgreSQL path applies; now stamps
 // what the reclaim writes.
 //
-// It runs through Model(&jobRow{}), so GORM's soft-delete scope applies and a
-// soft-deleted running job is left alone. The PostgreSQL path spells that same
-// condition out by hand, because a raw statement inherits no scope.
+// Its statements are plain SQL on ex, the batch's transaction, which GORM
+// opened, so a DSN's _txlock=immediate holds the write lock from the read on:
+// expiredLeasesSQL, then reclaimJobsSQL once per state. Both spell deleted_at IS
+// NULL out, as the PostgreSQL path does, so a soft-deleted running job is left
+// alone.
 func (d *sqliteDriver) reclaimExpired(
-	ctx context.Context, tx *gorm.DB, now, cutoff time.Time, limit int,
+	ctx context.Context, ex Executor, now, cutoff time.Time, limit int,
 ) ([]reclaimedJob, error) {
-	var rows []reclaimRow
-	if err := tx.WithContext(ctx).Model(&jobRow{}).
-		Select("id", "kind", "queue", "attempt", "max_attempts", "parent_job_id", "leased_until").
-		Where("state = ? AND leased_until < ?", string(StateRunning), cutoff).
-		Order("leased_until").
-		Limit(limit).
-		Find(&rows).Error; err != nil {
+	rows, err := selectExpiredLeases(ctx, ex, cutoff, limit)
+	if err != nil {
 		return nil, fmt.Errorf("jobs: find expired leases: %w", err)
 	}
 	if len(rows) == 0 {
 		return nil, nil
 	}
-	crashes, err := d.earlierCrashes(ctx, tx, rows)
+	crashes, err := d.earlierCrashes(ctx, ex, rows)
 	if err != nil {
 		return nil, err
 	}
@@ -190,18 +187,56 @@ func (d *sqliteDriver) reclaimExpired(
 		if len(group.ids) == 0 {
 			continue
 		}
-		if err := tx.WithContext(ctx).Model(&jobRow{}).
-			Where("id IN ?", group.ids).Updates(group.upd).Error; err != nil {
+		var a sqlArgs
+		set := setList(&a, group.upd)
+		if _, err := ex.Exec(ctx, fmt.Sprintf(reclaimJobsSQL, set, a.bindList(group.ids)), a.vals...); err != nil {
 			return nil, fmt.Errorf("jobs: reclaim jobs: %w", err)
 		}
 	}
 	return inReclaimOrder(rows), nil
 }
 
+// expiredLeasesSQL reads up to a limit of the oldest leases that expired before
+// $2, of jobs that are not soft-deleted. The running state is bound as $1, and
+// the limit is written into the text (%d), as GORM built the statement.
+const expiredLeasesSQL = `SELECT id, kind, queue, attempt, max_attempts, parent_job_id, leased_until FROM jobs ` +
+	`WHERE state = $1 AND leased_until < $2 AND deleted_at IS NULL ORDER BY leased_until LIMIT %d`
+
+// reclaimJobsSQL applies one reclaim column set (reclaimUpdate or
+// reclaimDiscardUpdate) to the jobs it names that are not soft-deleted: the
+// first %s is the SET list (setList), the second the ids.
+const reclaimJobsSQL = `UPDATE jobs SET %s WHERE id IN %s AND deleted_at IS NULL`
+
+// selectExpiredLeases reads expiredLeasesSQL on ex into reclaim rows, and closes
+// its rows before it returns, so the reclaim's updates can run on the same
+// transaction.
+func selectExpiredLeases(ctx context.Context, ex Executor, cutoff time.Time, limit int) ([]reclaimRow, error) {
+	rows, err := ex.Query(ctx, fmt.Sprintf(expiredLeasesSQL, limit), string(StateRunning), cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []reclaimRow
+	for rows.Next() {
+		var r reclaimRow
+		if err := rows.Scan(&r.ID, &r.Kind, &r.Queue, &r.Attempt, &r.MaxAttempts, &r.ParentJobID, &r.LeasedUntil); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
+}
+
 // earlierCrashes counts, per job of a reclaim batch, the runs the sweep crashed
-// before this reclaim (crashedRunCondition), in one grouped read. With no crash
-// budget it reads nothing and returns nil, which counts zero for every job.
-func (d *sqliteDriver) earlierCrashes(ctx context.Context, tx *gorm.DB, rows []reclaimRow) (map[string]int, error) {
+// before this reclaim (crashedRunCondition), in one grouped read on ex. With no
+// crash budget it reads nothing and returns nil, which counts zero for every job:
+//
+//	SELECT r.job_id, count(*) AS n FROM job_runs r WHERE r.job_id IN ($1,…) AND <crashedRunCondition>
+//	GROUP BY r.job_id
+func (d *sqliteDriver) earlierCrashes(ctx context.Context, ex Executor, rows []reclaimRow) (map[string]int, error) {
 	if d.opts.MaxCrashes <= 0 {
 		return nil, nil
 	}
@@ -209,19 +244,26 @@ func (d *sqliteDriver) earlierCrashes(ctx context.Context, tx *gorm.DB, rows []r
 	for i, r := range rows {
 		ids[i] = r.ID
 	}
-	var counts []struct {
-		JobID string `gorm:"column:job_id"`
-		N     int    `gorm:"column:n"`
-	}
-	if err := tx.WithContext(ctx).Raw(`SELECT r.job_id, count(*) AS n FROM job_runs r `+
-		`WHERE r.job_id IN ? AND `+crashedRunCondition+` GROUP BY r.job_id`, ids).Scan(&counts).Error; err != nil {
+	var a sqlArgs
+	counts, err := ex.Query(ctx, `SELECT r.job_id, count(*) AS n FROM job_runs r `+
+		`WHERE r.job_id IN `+a.bindList(ids)+` AND `+crashedRunCondition+` GROUP BY r.job_id`, a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("jobs: count earlier crashes: %w", err)
 	}
-	crashes := make(map[string]int, len(counts))
-	for _, c := range counts {
-		crashes[c.JobID] = c.N
+	defer func() { _ = counts.Close() }()
+	crashes := make(map[string]int, len(rows))
+	for counts.Next() {
+		var jobID string
+		var n int
+		if err := counts.Scan(&jobID, &n); err != nil {
+			return nil, fmt.Errorf("jobs: count earlier crashes: %w", err)
+		}
+		crashes[jobID] = n
 	}
-	return crashes, nil
+	if err := counts.Err(); err != nil {
+		return nil, fmt.Errorf("jobs: count earlier crashes: %w", err)
+	}
+	return crashes, counts.Close()
 }
 
 // Dequeue claims up to limit ready jobs. SQLite has no SKIP LOCKED, so the
