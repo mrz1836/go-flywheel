@@ -68,17 +68,11 @@ func progressRunnerEvery(t *testing.T, db *gorm.DB, d Driver, w *progressWorker,
 func countProgressWrites(t testing.TB, db *gorm.DB) *atomic.Int64 {
 	t.Helper()
 	var n atomic.Int64
-	require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:count_progress_writes",
-		func(tx *gorm.DB) {
-			if tx.Error != nil || tx.Statement.RowsAffected == 0 || tx.Statement.Table != "job_runs" {
-				return
-			}
-			if values, ok := tx.Statement.Dest.(map[string]any); ok {
-				if _, wrote := values["progress"]; wrote {
-					n.Add(1)
-				}
-			}
-		}))
+	hookStatements(t, db, stmtHook{executed: func(_ context.Context, query string, _ []any, rowsAffected int64) {
+		if rowsAffected > 0 && progressWriteSQL.MatchString(normalizeSQL(query)) {
+			n.Add(1)
+		}
+	}})
 	return &n
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -215,12 +216,13 @@ func TestResumingAQueueResumesClaims(t *testing.T) {
 // set, leaving every other statement alone.
 func failQueueStateReads(t *testing.T, db *gorm.DB, fail *atomic.Bool) {
 	t.Helper()
-	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:fail_queue_state_"+t.Name(),
-		func(tx *gorm.DB) {
-			if fail.Load() && tx.Statement.Table == "job_queues" {
-				_ = tx.AddError(errors.New("queue state unreadable"))
-			}
-		}))
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if fail.Load() && strings.HasPrefix(normalizeSQL(query), "SELECT ") &&
+			strings.Contains(normalizeSQL(query), " FROM job_queues ") {
+			return errors.New("queue state unreadable")
+		}
+		return nil
+	}})
 }
 
 // TestARunnerKeepsItsLastPausedSetWhenARefreshFails proves a Runner that read

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -215,27 +215,24 @@ type stateReadProbe struct {
 func probeStateReads(t *testing.T, db *gorm.DB) *stateReadProbe {
 	t.Helper()
 	p := &stateReadProbe{}
-	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:state_read_probe",
-		func(tx *gorm.DB) {
-			ctx := tx.Statement.Context
-			if ctx == nil || ctx.Value(dispatchCtxKey{}) == nil {
-				return
+	hookStatements(t, db, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
+		if ctx == nil || ctx.Value(dispatchCtxKey{}) == nil {
+			return nil
+		}
+		if !strings.HasPrefix(normalizeSQL(query), jobStateReadPrefix) {
+			return nil
+		}
+		p.reads.Add(1)
+		for {
+			n := p.failNext.Load()
+			if n <= 0 {
+				return nil
 			}
-			if tx.Statement.Table != "jobs" || !slices.Equal(tx.Statement.Selects, []string{"state"}) {
-				return
+			if p.failNext.CompareAndSwap(n, n-1) {
+				return errInjectedStateRead
 			}
-			p.reads.Add(1)
-			for {
-				n := p.failNext.Load()
-				if n <= 0 {
-					return
-				}
-				if p.failNext.CompareAndSwap(n, n-1) {
-					_ = tx.AddError(errInjectedStateRead)
-					return
-				}
-			}
-		}))
+		}
+	}})
 	return p
 }
 

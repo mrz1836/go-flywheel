@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -467,7 +468,7 @@ func TestDequeueLimitNeverExceedsFreeSlots(t *testing.T) {
 //
 // The load-bearing assertion is therefore not on the return value — the loop
 // drains its pool on the way out regardless, so a caller cannot observe the
-// difference there. It is on *when the decision was taken*: a query callback on
+// difference there. It is on *when the decision was taken*: a statement hook on
 // the runner's own database records how many jobs were executing each time the
 // pending count ran, and the invariant is that the runner never asks "is the
 // queue idle?" while its own pool is busy.
@@ -478,21 +479,25 @@ func TestRunUntilIdleDoesNotReturnWhileAJobIsStillRunning(t *testing.T) {
 	d := newPoolDriver(1)
 	r := newPoolRunner(t, d, w, 2, 0)
 
-	// Nothing else queries this database during the run, so every callback here
-	// is a pending count. It reads the pool rather than the worker's own counter
+	// The hook sees every statement on the runner's database; it acts on the
+	// pending count. It reads the pool rather than the worker's own counter
 	// because the pool is incremented synchronously by the dispatching loop,
 	// where the worker's counter is only incremented once the worker body has
 	// been entered — a marker that arrives too late to catch the window.
-	var busyAtCount atomic.Int32
-	require.NoError(t, r.cfg.DB.Callback().Query().Before("gorm:query").
-		Register("test:pending_count_probe", func(*gorm.DB) {
+	var busyAtCount, counts atomic.Int32
+	hookStatements(t, r.cfg.DB, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if strings.HasPrefix(normalizeSQL(query), pendingCountPrefix) {
+			counts.Add(1)
 			if n := r.pool.inFlight(); n > 0 {
 				busyAtCount.Add(int32(n)) //nolint:gosec // a pool size, bounded by Concurrency
 			}
-		}))
+		}
+		return nil
+	}})
 
 	require.NoError(t, r.RunUntilIdle(context.Background()))
 
+	require.Positive(t, counts.Load(), "the hook saw the pending count")
 	assert.Zero(t, busyAtCount.Load(),
 		"the queue was declared idle while this runner's own pool still had a job in flight")
 	assert.EqualValues(t, 1, w.done.Load(), "the job reached a terminal state")
