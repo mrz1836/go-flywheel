@@ -43,6 +43,8 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		},
 		"driver_postgres.go postgresDriver.Dequeue":        {filters: true},
 		"driver_postgres.go postgresDriver.reclaimExpired": {filters: true},
+		"driver_sqlite.go leaseClaimed":                    {filters: true},
+		"driver_sqlite.go selectClaimable":                 {filters: true},
 		"health.go RecentFailures": {
 			unscoped: "the job ids come from a read of failed jobs scoped to live ones",
 		},
