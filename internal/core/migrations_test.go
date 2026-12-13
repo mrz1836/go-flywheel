@@ -233,7 +233,10 @@ func TestNormalizeSQLiteTableSQL(t *testing.T) {
 
 // TestBaselineMatchesAutoMigrate is the SQLite half of the proof that the schema
 // files build the schema every earlier release built; see
-// assertBaselineMatchesAutoMigrate.
+// assertBaselineMatchesAutoMigrate. It, its PostgreSQL mirror and
+// TestModelsCarryJobColumns are the tests that still call AutoMigrate, on
+// purpose: they hold the row structs, which GORM still reads and writes through,
+// to the files, until the structs are removed.
 func TestBaselineMatchesAutoMigrate(t *testing.T) {
 	t.Parallel()
 	assertBaselineMatchesAutoMigrate(t, newBareSQLite(t), newBareSQLite(t))
@@ -287,9 +290,9 @@ func assertBaselineMatchesAutoMigrate(t *testing.T, auto, files *gorm.DB) {
 
 // assertFreshInstallRecordsVersions migrates db, a bare database whose
 // statements reach log, and checks what the schema files did: every table
-// statement Migrate sent is the files' own, in a transaction, and AutoMigrate
-// added nothing after them; each file is recorded with its checksum; and a
-// second Migrate sends no DDL and no write.
+// statement Migrate sent is the files' own, in a transaction, and nothing
+// added a table or column after them; each file is recorded with its checksum;
+// and a second Migrate sends no DDL and no write.
 func assertFreshInstallRecordsVersions(t *testing.T, db *gorm.DB, log *boundLog, d Dialect) {
 	t.Helper()
 	files, err := schemaFiles(d)

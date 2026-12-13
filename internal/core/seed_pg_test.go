@@ -17,7 +17,7 @@ import (
 // NewPostgresIsolatedDB applies 2 of the 8 indexes and omits
 // job_runs_job_attempt, so a collision test written against it would insert both
 // rows happily and pass while proving nothing. Topping it up with InstallIndexes
-// is also the host-owned install this plan documents — tables from the loader,
+// is also the host-owned install the docs describe — tables from the host's tool,
 // indexes from the runtime — so the test runs on the shape a real host has.
 func newSeedPostgresDB(t *testing.T) *gorm.DB {
 	t.Helper()

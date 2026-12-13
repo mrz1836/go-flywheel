@@ -262,7 +262,7 @@ Each section below is self-contained; open the ones you need.
 <summary><strong><code>Schema setup — pick exactly one install path</code></strong></summary>
 <br>
 
-`go-flywheel` owns fifteen tables, the ones `Models()` returns — `jobs`, `job_runs`, and `job_periodics`;
+`go-flywheel` owns fifteen tables, the ones its schema files create — `jobs`, `job_runs`, and `job_periodics`;
 `limiter_buckets` and `limiter_holds` for the shared database-backed limiter (additive: empty unless you
 construct a `DBLimiter`); `job_run_finishes`, `job_stats_hourly`, and `job_stats_progress`, the finish
 log every finalize writes and the stats rollup's tables; `job_audit`, the history every control
@@ -277,17 +277,19 @@ running both means two migration authorities against one database.
 
 | Question | **Library-owned** | **Host-owned** |
 |---|---|---|
-| Who creates the tables? | `Migrate(db)` | your loader, from `Models()` |
-| Who creates the indexes? | `Migrate(db)` | you, from `IndexSet(dialect)` / `InstallIndexes` |
-| Who sets the storage parameters? | `Migrate(db)` | you, from `InstallStorageParameters` |
-| Who owns migration history? | `Migrate`, in `job_schema_migrations` | your migration tool |
+| Who creates the tables? | `Migrate(db)` | your migration tool, from `Migrations()` or `SchemaSQL()` |
+| Who creates the indexes? | `Migrate(db)` | you, with `InstallIndexes` (the set is `IndexSet(dialect)`) |
+| Who sets the storage parameters? | `Migrate(db)` | you, with `InstallStorageParameters` |
+| Who owns migration history? | `Migrate`, in `job_schema_migrations` | your migration tool, in a table of its own |
 | Does the runtime run DDL at startup? | yes, every start | no |
-| Is a co-located host schema safe? | only if the host's tooling excludes all fifteen tables and `job_schema_migrations` | yes — the tables are in your loader |
+| Is a co-located host schema safe? | only if the host's tooling excludes all fifteen tables and `job_schema_migrations` | yes — the tables are in your migrations |
 | **Pick this when** | the database is the runtime's alone: a dedicated queue database, a CLI, a local SQLite file | the runtime's tables share a database with an application schema |
 
 **The last row is the rule: a shared database means host-owned.** If your app's own tables live in the
 same database, your migration tool must know about all fifteen — a tool that cannot see them will happily
-propose dropping them. A tool told to leave the runtime's tables alone by name needs every name above.
+propose dropping them. A tool told to leave the runtime's tables alone by name needs every name above. On
+PostgreSQL, the tables can also live in a schema of their own, selected with `search_path`
+([A schema of its own](docs/INTEGRATING.md#a-schema-of-its-own)).
 
 **Library-owned** — one call, no external tooling:
 
@@ -301,7 +303,7 @@ if err := flywheel.Migrate(db); err != nil { // db is a *gorm.DB
 
 `Migrate` creates the tables from versioned SQL files embedded in the module, one set for PostgreSQL and
 one for SQLite, and records each file it applies in `job_schema_migrations`; then it sets the `jobs`
-table's storage parameters and applies the partial/unique indexes GORM cannot express from struct tags.
+table's storage parameters and applies the partial and unique indexes, comparing each with the catalog.
 It is idempotent against an up-to-date schema — a re-run only reads, and creates and changes nothing — so
 it is safe to run on every deploy, and it refuses to run if a file it already applied has changed. A
 database an earlier release installed is adopted on its first `Migrate`: the columns and tables it lacks
@@ -310,28 +312,40 @@ behaves, such as `json` where it declares `jsonb`, stops it with a `SchemaIncomp
 such column, before any change. See [The schema in SQL files](docs/DATABASE.md#the-schema-in-sql-files)
 and [Adopting an existing database](docs/DATABASE.md#adopting-an-existing-database).
 
-**Host-owned** — your loader creates the tables, you apply the indexes:
+**Host-owned** — your migration tool applies the schema files, you apply the indexes:
+
+```bash
+# 1. Vendor the schema files into a directory of their own, in your tool's shape, and apply them
+#    with a history table of their own: their versions count from 0001, beside your app's.
+flywheel schema export --dialect postgres --format goose --dir db/migrations/flywheel
+goose -dir db/migrations/flywheel -table flywheel_goose_db_version postgres "$DATABASE_URL" up
+```
 
 ```go
-// 1. In your schema loader (Atlas / atlas-provider-gorm, or any GORM-based generator),
-//    so your migration tool knows all fifteen tables exist and never proposes dropping them.
-stmts, err := gormschema.New("postgres").Load(
-    append(myapp.AllModels(), flywheel.Models()...)...,
-)
-
-// 2. In your install/deploy path, right where you apply your migrations.
-if err := flywheel.InstallIndexes(ctx, db); err != nil {
+// 2. In your install/deploy path, right after you apply your migrations.
+if err := flywheel.InstallStorageParameters(ctx, db); err != nil {
     return err
 }
-if err := flywheel.InstallStorageParameters(ctx, db); err != nil {
+if err := flywheel.InstallIndexes(ctx, db); err != nil {
     return err
 }
 ```
 
-Step 2 is **not optional and not an optimization.** `Models()` gives your loader the tables and columns;
-it does not give it the indexes, because every one of them has a `WHERE` predicate or spans columns a
-GORM struct tag cannot express. `IndexSet` declares eighteen indexes, and four of them are
-correctness-bearing: `jobs_unique_key`, `jobs_unique_active_key`, `job_runs_job_attempt`, and
+`--format` also writes golang-migrate's `NNNN_slug.up.sql` and plain `NNNN_slug.sql`, and
+`flywheel.Migrations(dialect)` returns the same files as an `fs.FS`. Re-export on every upgrade: files
+already vendored are left alone, and a vendored file that was edited stops the export. A tool that diffs a
+desired state against its migration directory, such as Atlas, needs the runtime's tables in that desired
+state too, or it proposes dropping them: include the exported files there, which create the tables and
+nothing else. `flywheel schema sql` (`flywheel.SchemaSQL`) prints the whole schema as one script, indexes
+and storage parameters included, for comparing a live database with everything the runtime expects. A
+database a loader built from the deprecated `Models()` moves onto the files with `flywheel schema diff`;
+[Upgrading an existing database](docs/INTEGRATING.md#upgrading-an-existing-database) has the routine for
+each mode.
+
+Step 2 is **not optional and not an optimization.** The schema files give your tool the tables and
+columns; they do not create the indexes, because the install compares each one's definition with the
+catalog and can build it concurrently, which a migration file cannot. `IndexSet` declares eighteen
+indexes, and four of them are correctness-bearing: `jobs_unique_key`, `jobs_unique_active_key`, `job_runs_job_attempt`, and
 `idx_job_periodics_slug`. Without `jobs_unique_key` and `jobs_unique_active_key` the database accepts
 duplicate enqueues and **`ErrAlreadyEnqueued` is never returned.** Use `flywheel.IndexSet(dialect)` when
 you want them classified:
@@ -344,13 +358,13 @@ for _, idx := range must(flywheel.IndexSet("postgres")) {
 }
 ```
 
-> **Apply the indexes to a database; do not paste them into a generated migration.** Your loader still
-> does not describe them, so a migration that creates them has its *next* diff see indexes in the
-> migration directory that are absent from the desired state — and propose dropping them back out. Run
-> them as an install step instead: a versioned diff compares the directory against the loader and never
-> inspects the live database, so indexes created outside the directory are invisible to it. (A
-> declarative `schema apply` *does* inspect the database and would drop them, which is one more reason a
-> shared database wants versioned mode.)
+> **Apply the indexes to a database; do not paste them into a generated migration.** A migration runs
+> each one as a plain `CREATE INDEX` inside a transaction, which blocks the table's writers for the whole
+> build and is skipped, not corrected, when an index of that name already exists. Run them as an install
+> step instead: a versioned diff compares the directory against the desired state and never inspects the
+> live database, so indexes created outside the directory are invisible to it. (A declarative `schema
+> apply` *does* inspect the database and would drop them, which is one more reason a shared database wants
+> versioned mode.)
 
 **The install compares indexes by definition, not by name.** `CREATE INDEX IF NOT EXISTS` matches on the
 name alone, so a database already carrying an index of that name keeps its old definition through an
@@ -1650,9 +1664,9 @@ record that it existed and of who acted on it. `SchedulerConfig.AuditRetention` 
 `delete`, and `schedule rm`, `enable`, and `disable` take `--reason`, and record the operating-system user with the source `cli`; `flywheel jobs history <job-id>`
 prints a job's history.
 
-`Migrate` creates the table. A host-owned schema adds it with the statements in
-[Upgrading an existing database](docs/INTEGRATING.md#upgrading-an-existing-database) before deploying,
-because every control writes it.
+`Migrate` creates the table. A host-owned schema gets it from the schema files, applied as
+[Upgrading an existing database](docs/INTEGRATING.md#upgrading-an-existing-database) describes, before
+deploying, because every control writes it.
 
 </details>
 
@@ -2677,9 +2691,9 @@ add`) did. `NextPeriodicFires(view, after, n)` lists a definition's next `n` fir
 `MaxNextFires` (100), with a cron that names no zone evaluated in `after`'s zone.
 
 The pause, who made it, the source, and the history are columns of `job_periodics`, and a scheduler
-refuses to start without them (`ErrSchemaOutdated`): `Migrate` adds them to an existing database, and
-[Upgrading an existing database](docs/INTEGRATING.md#upgrading-an-existing-database) has the statements
-for a host-owned schema on each dialect.
+refuses to start without them (`ErrSchemaOutdated`): `Migrate` adds them to an existing database, and a
+host-owned schema gets them from the schema files
+([Upgrading an existing database](docs/INTEGRATING.md#upgrading-an-existing-database)).
 
 **While it runs, the reconcile only inserts.** A definition that exists — deactivated, paused, or edited by
 hand — is left exactly as it is until the next start, and one this host does not declare is never

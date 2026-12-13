@@ -39,29 +39,32 @@ type Index struct {
 }
 
 // IndexSet returns every index the runtime relies on for the given GORM dialect
-// name (db.Name()), classified, in application order. A host that installs the
-// schema itself — versioned SQL, an external migration tool — creates the tables
-// from Models and then applies these; Migrate applies exactly this set.
+// name (db.Name()), classified, in application order. A host whose migration
+// tool applies the schema files (Migrations) installs these after them with
+// InstallIndexes; Migrate applies exactly this set.
 //
 // Omitting an IndexCorrectness entry does not degrade performance, it removes a
 // guarantee: without jobs_unique_key and jobs_unique_active_key the database
 // accepts duplicate enqueues and ErrAlreadyEnqueued is never returned.
 //
-// # This is an install-time step, not a source for generated migration SQL
+// # This is an install-time step, not a source for migration files
 //
 // Apply these statements from a host's install or deploy path — the same place
-// it applies its migrations — not by pasting them into a generated migration. A
-// GORM schema loader (atlas-provider-gorm and friends) reads the row structs,
-// and the row structs carry no index tags for these: every statement here has a
-// WHERE predicate or spans columns a struct tag cannot express. So a migration
-// that creates them describes indexes the loader still does not, and the *next*
-// diff sees indexes in the migration directory that are absent from the desired
-// state and proposes dropping them back out.
+// it applies its migrations — through InstallIndexes, not by copying them into a
+// migration file. InstallIndexes compares each installed definition with the
+// runtime's, where CREATE INDEX IF NOT EXISTS matches on the name alone and
+// keeps a stale definition; builds an absent index with CREATE INDEX
+// CONCURRENTLY on request, which cannot run inside the transaction a migration
+// tool wraps a file in; and repairs a concurrent build an interruption left
+// invalid. That is why the schema files leave the indexes out.
 //
 // Applied outside the migration directory they are invisible to a versioned
-// diff, which compares the directory against the loader and never inspects the
-// live database. (A declarative `schema apply`, which does inspect the database,
-// would drop them — one more reason a shared database wants versioned mode.)
+// diff against the schema files, which compares the directory with a desired
+// state and never inspects the live database. SchemaSQL, the full desired state,
+// includes them, for a tool that compares a database with every object the
+// runtime expects. (A declarative `schema apply` against a desired state without
+// them would drop them — one more reason a shared database wants versioned
+// mode.)
 //
 // An unsupported dialect returns ErrUnsupportedDialect, the same error Migrate
 // returns for it.
@@ -81,7 +84,8 @@ func IndexSet(dialect string) ([]Index, error) {
 // one-line form for a host that wants every index and no classification.
 //
 // The install-time caveat on IndexSet applies here unchanged: these statements
-// are run against a database, not pasted into a generated migration.
+// are run against a database, through InstallIndexes, not copied into a
+// migration file.
 func Indexes(dialect string) ([]string, error) {
 	set, err := IndexSet(dialect)
 	if err != nil {
@@ -254,9 +258,11 @@ func checkExtraIndexes(set, extras []Index) error {
 // IndexOpts{}) — the safe default that never takes a lock the caller did not ask
 // for.
 //
-// It is the host-owned install step: a host whose migration tool created the
-// runtime's tables from Models calls this once per install or deploy to reach
-// index parity with Migrate, which applies the same set through the same path.
+// It is the host-owned install step: a host whose migration tool applied the
+// schema files (Migrations) calls this once per install or deploy, after them,
+// to reach index parity with Migrate, which applies the same set through the
+// same path. On a live PostgreSQL database, InstallIndexesWithOptions with
+// Concurrently builds a new index without blocking the table's writers.
 //
 // It is idempotent and safe to run on every deploy: an absent index is created,
 // a matching index is left untouched, and a re-run over an up-to-date schema does

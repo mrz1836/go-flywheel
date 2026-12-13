@@ -14,12 +14,14 @@ import (
 	"gorm.io/gorm"
 )
 
-// integratingDoc is the guide whose upgrade DDL these tests execute.
-const integratingDoc = "../../docs/INTEGRATING.md"
+// upgradeDoc is the page whose per-release upgrade DDL these tests execute: the
+// statements earlier releases documented for a database from before the schema
+// files.
+const upgradeDoc = "../../docs/UPGRADING-LEGACY.md"
 
 // documentedUpgradeDDL extracts the statements of the SQL block that follows
-// the guide's `<!-- upgrade-ddl:<block> -->` marker, split on the semicolons
-// that end its lines. A block is named by its dialect — this release's upgrade
+// the page's `<!-- upgrade-ddl:<block> -->` marker, split on the semicolons
+// that end its lines. A block is named by its dialect — the run logs' upgrade
 // — or by its dialect and the older release it upgrades from: ":progress", a
 // release before the progress and limit columns, ":schedules", a release
 // before the schedule columns, ":nodes", a release before the node
@@ -29,12 +31,12 @@ const integratingDoc = "../../docs/INTEGRATING.md"
 // ":stats", a release before the stats tables.
 func documentedUpgradeDDL(t *testing.T, block string) []string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Clean(integratingDoc))
+	raw, err := os.ReadFile(filepath.Clean(upgradeDoc))
 	require.NoError(t, err)
 	doc := string(raw)
 	marker := "<!-- upgrade-ddl:" + block + " -->"
 	at := strings.Index(doc, marker)
-	require.GreaterOrEqual(t, at, 0, "the guide must carry the %s upgrade block", block)
+	require.GreaterOrEqual(t, at, 0, "the page must carry the %s upgrade block", block)
 	rest := doc[at+len(marker):]
 	open := strings.Index(rest, "```sql\n")
 	require.GreaterOrEqual(t, open, 0)

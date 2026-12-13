@@ -17,10 +17,11 @@ import (
 // from Run. The wrapping error names every missing table and column.
 //
 // The fix is to migrate before deploying: run Migrate (the `flywheel migrate`
-// command) on a library-owned install, or apply the upgrade DDL from
-// docs/INTEGRATING.md on a host-owned one. The order is the contract — a schema
-// newer than the binary is always safe, because every column the runtime adds
-// is defaulted or nullable and an older binary simply never writes it.
+// command) on a library-owned install, or, on a host-owned one, apply the new
+// schema files (Migrations) with the host's migration tool. The order is the
+// contract — a schema newer than the binary is always safe, because every column
+// the runtime adds is defaulted or nullable and an older binary simply never
+// writes it.
 var ErrSchemaOutdated = errors.New("flywheel: database schema is older than this binary")
 
 // SchemaDriftKind classifies one SchemaDrift: what about a table or column
@@ -177,7 +178,7 @@ func schemaOutdatedError(drift []SchemaDrift) error {
 	}
 	return fmt.Errorf(
 		"%w: missing %s; migrate before deploying this binary: run Migrate (`flywheel migrate`) "+
-			"on a library-owned install, or apply the upgrade DDL in docs/INTEGRATING.md on a host-owned one",
+			"on a library-owned install, or apply the new schema files with your migration tool on a host-owned one",
 		ErrSchemaOutdated, strings.Join(names, ", "),
 	)
 }

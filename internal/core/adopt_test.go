@@ -201,12 +201,13 @@ func TestSchemaVersion(t *testing.T) {
 }
 
 // installEarlierReleaseByAutoMigrate builds db the way every earlier release's
-// Migrate did: AutoMigrate over the row structs, then the storage parameters and
-// the index set. It has every table and column and no job_schema_migrations.
+// Migrate did: the tables AutoMigrate built over the row structs, frozen in
+// testdata, then the storage parameters and the index set. It has every table
+// and column and no job_schema_migrations.
 func installEarlierReleaseByAutoMigrate(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := t.Context()
-	require.NoError(t, db.AutoMigrate(Models()...))
+	installFrozenTables(t, db, "automigrate")
 	require.NoError(t, applyStorageParameters(ctx, db, 0))
 	require.NoError(t, applyIndexes(ctx, db, IndexOpts{}))
 }

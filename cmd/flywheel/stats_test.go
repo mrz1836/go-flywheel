@@ -488,12 +488,9 @@ func TestDescribeDoctorHelpers(t *testing.T) {
 	assert.Equal(t, "adopted (version 1)", describeSchemaChange(nil, 0, 1))
 	assert.Equal(t, "adopted (version 1; added job_runs.kind, job_stats_hourly (table))",
 		describeSchemaChange(someGaps, 0, 1))
-	var everyTable []flywheel.SchemaDrift
-	for range flywheel.Models() {
-		everyTable = append(everyTable, flywheel.SchemaDrift{Table: "t"})
-	}
-	assert.True(t, strings.HasPrefix(describeSchemaChange(everyTable, 0, 1), "upgraded (added t (table)"),
-		"a fresh install is installed, not adopted")
+	fresh := []flywheel.SchemaDrift{{Table: "jobs"}, {Table: "job_runs"}}
+	assert.True(t, strings.HasPrefix(describeSchemaChange(fresh, 0, 1), "upgraded (added jobs (table)"),
+		"a database without the jobs table is installed, not adopted")
 	assert.Equal(t, "none", describeDifferences(nil))
 	assert.Equal(t, "1 compatible, which the runtime works with unchanged:",
 		describeDifferences([]flywheel.SchemaDrift{{Table: "jobs", Column: "id", Compatible: true}}))

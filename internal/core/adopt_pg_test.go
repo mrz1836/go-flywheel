@@ -106,6 +106,33 @@ func TestAdoptHostOwnedUUIDSchemaPostgres(t *testing.T) {
 	t.Parallel()
 	db := newBarePostgres(t)
 	ctx := t.Context()
+	wantDrift := installUUIDHostSchema(t, db)
+
+	require.NoError(t, Migrate(db))
+	version, err := SchemaVersion(ctx, db)
+	require.NoError(t, err)
+	assert.Equal(t, 1, version)
+	found, err := readTableColumns(ctx, bridgeOf(t, db), []string{"job_run_logs"})
+	require.NoError(t, err)
+	for _, name := range []string{"run_id", "job_id"} {
+		c, ok := found["job_run_logs"].column(name)
+		require.True(t, ok)
+		assert.Equal(t, "uuid", c.Type, "job_run_logs.%s is added as uuid, like the host's other ids", name)
+	}
+	drift, err := InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})
+	require.NoError(t, err)
+	assert.Equal(t, wantDrift, drift, "every id column is a compatible difference, and nothing else differs")
+
+	uuidSmokeRun(t, db)
+}
+
+// installUUIDHostSchema builds on db what a host's own migration tool might: the
+// first schema file's tables with every id column declared uuid, but no
+// job_run_logs, which a release before it lacked, and the runtime's indexes but
+// that table's. It returns what a strict inspection reports once job_run_logs is
+// added with uuid ids too: each id column, as a compatible difference.
+func installUUIDHostSchema(t *testing.T, db *gorm.DB) []SchemaDrift {
+	t.Helper()
 	want, err := expectedSchemaAt(DialectPostgres, 1)
 	require.NoError(t, err)
 	uuidIDs := func(table string, c expectedColumn) expectedColumn {
@@ -135,23 +162,7 @@ func TestAdoptHostOwnedUUIDSchemaPostgres(t *testing.T) {
 			require.NoError(t, db.Exec(idx.DDL).Error, idx.Name)
 		}
 	}
-
-	require.NoError(t, Migrate(db))
-	version, err := SchemaVersion(ctx, db)
-	require.NoError(t, err)
-	assert.Equal(t, 1, version)
-	found, err := readTableColumns(ctx, bridgeOf(t, db), []string{"job_run_logs"})
-	require.NoError(t, err)
-	for _, name := range []string{"run_id", "job_id"} {
-		c, ok := found["job_run_logs"].column(name)
-		require.True(t, ok)
-		assert.Equal(t, "uuid", c.Type, "job_run_logs.%s is added as uuid, like the host's other ids", name)
-	}
-	drift, err := InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})
-	require.NoError(t, err)
-	assert.Equal(t, wantDrift, drift, "every id column is a compatible difference, and nothing else differs")
-
-	uuidSmokeRun(t, db)
+	return wantDrift
 }
 
 // uuidSmokeRun runs the runtime's main paths on db, whose ids are uuid: insert,

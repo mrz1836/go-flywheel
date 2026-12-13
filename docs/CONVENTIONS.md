@@ -215,6 +215,18 @@ nullable or has a default, so the previous release's binaries keep working on th
 `TestMigrationTreesMatchAcrossDialects` holds the two directories to one list of names. Indexes still go in
 `IndexSet`.
 
+**The files are published to hosts' own tools, byte for byte** (`Migrations`, `flywheel schema export`), so
+write each one to run under any of them:
+
+- **End every statement at a semicolon that ends its line, and keep comments between statements.** goose,
+  without annotations, splits a file only at such a semicolon and drops comment lines, and
+  `TestSchemaFilesSplitAtLineEnds` fails on a file it would split differently from the runtime.
+- **Nothing that refuses a transaction.** goose and golang-migrate run each file in one, so `CREATE INDEX
+  CONCURRENTLY`, `VACUUM` and the like stay out; an index goes in `IndexSet`.
+- **Clean under squawk.** The contract-checks workflow lints the PostgreSQL files with
+  [squawk](https://github.com/sbdchd/squawk) (`magex migrations:lint`), so a statement that would lock a
+  live table longer than it must fails the pull request that adds it.
+
 Each schema file has an expected catalog beside it, `internal/core/catalogs/<dialect>/NNNN_slug.json`: what
 the database's catalog reads back once the files up to that one are applied, which `InspectSchema`, the
 startup check and adoption compare a database with. Generate the new file's on both dialects, never by hand:

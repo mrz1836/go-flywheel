@@ -12,21 +12,20 @@ import (
 )
 
 // TestCLIMigrateReportsAnAdoption proves `flywheel migrate` says when it adopts
-// a database an earlier release installed: one built by AutoMigrate, as every
-// earlier release built it, and missing a column. The first run adds the column
-// and records version 1; the second reports neither.
+// a database with the runtime's tables and no recorded schema version, as an
+// earlier release or a host's own migration tool leaves one: here the schema
+// files applied without Migrate, and missing a column. The first run adds the
+// column and records version 1; the second reports neither.
 func TestCLIMigrateReportsAnAdoption(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	cfg := writeCLIConfig(t, dir, "")
+	cfg := writeCLIConfig(t, t.TempDir(), "")
 	ctx := context.Background()
-	loaded, err := LoadConfig(cfg)
-	require.NoError(t, err)
-	db, _, err := openDB(loaded)
-	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(flywheel.Models()...))
-	require.NoError(t, db.Exec(`ALTER TABLE job_runs DROP COLUMN queue_wait_ms`).Error)
-	closeDB(db)
+	withDB(t, cfg, func(db *gorm.DB) {
+		for _, f := range publishedSchemaFiles(t, "sqlite") {
+			require.NoError(t, db.Exec(f.body).Error, f.name)
+		}
+		require.NoError(t, db.Exec(`ALTER TABLE job_runs DROP COLUMN queue_wait_ms`).Error)
+	})
 
 	out, err := runRoot(ctx, "--config", cfg, "migrate")
 	require.NoError(t, err)

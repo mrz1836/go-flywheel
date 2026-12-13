@@ -1,0 +1,10 @@
+# squawk settings for the runtime's PostgreSQL schema files (internal/core/migrations/postgres),
+# linted by `magex migrations:lint` in the contract-checks workflow.
+#
+# Every schema file runs in one transaction: Migrate applies each file in a transaction of its
+# own, goose wraps each file in one, and golang-migrate sends a file as one multi-statement query,
+# which PostgreSQL runs as one implicit transaction. A file that fails part way leaves nothing
+# behind, so the rules for statements outside a transaction (prefer-robust-stmts: IF NOT EXISTS
+# on every CREATE) don't apply, and the rules for statements inside one (an ACCESS EXCLUSIVE lock
+# held until commit) do.
+assume_in_transaction = true

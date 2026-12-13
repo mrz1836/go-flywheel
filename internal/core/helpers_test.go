@@ -81,9 +81,9 @@ func newDB(t testing.TB) *gorm.DB {
 }
 
 // newDBWithIndexKinds builds an in-memory SQLite database whose schema carries
-// only the named index kinds — the tables from Models, then the IndexSet entries
-// matching kinds and nothing else. Passing no kinds yields a schema with no
-// indexes at all.
+// only the named index kinds — the tables from the schema files, then the
+// IndexSet entries matching kinds and nothing else. Passing no kinds yields a
+// schema with no indexes at all.
 //
 // It exists to quantify what a kind is worth, and it is derived from IndexSet so
 // it cannot drift from the real set. No functional test may use it: a test that
@@ -91,9 +91,7 @@ func newDB(t testing.TB) *gorm.DB {
 func newDBWithIndexKinds(t testing.TB, kinds ...IndexKind) *gorm.DB {
 	t.Helper()
 	db := newBareSQLite(t)
-	if err := db.AutoMigrate(Models()...); err != nil {
-		t.Fatalf("newDBWithIndexKinds: automigrate: %v", err)
-	}
+	installTablesFromMigrations(t, db)
 	applyIndexKinds(t, db, kinds...)
 	return db
 }

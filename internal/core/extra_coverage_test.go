@@ -320,7 +320,7 @@ func TestRecentFailuresSurfacesRunsQueryError(t *testing.T) {
 // --- migrate.go error branches ----------------------------------------------
 
 // TestMigrateSurfacesErrorsOnClosedDB proves Migrate surfaces the failure of its
-// first step (AutoMigrate) against a closed connection.
+// first step (reading which tables exist) against a closed connection.
 func TestMigrateSurfacesErrorsOnClosedDB(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)

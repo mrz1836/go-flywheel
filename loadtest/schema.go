@@ -5,6 +5,7 @@ package loadtest
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"slices"
 	"strconv"
@@ -62,7 +63,7 @@ func validSchemaName(name string) bool {
 
 // withSearchPath appends a search_path runtime parameter to a Postgres DSN so
 // every connection on the resulting pool resolves unqualified names to the given
-// schema first. It is how a run gets its own copy of the runtime's three tables
+// schema first. It is how a run gets its own copy of the runtime's tables
 // inside a shared database without qualifying a single query.
 func withSearchPath(dsn, schema string) string {
 	sep := "?"
@@ -110,16 +111,17 @@ func retryDrop(ctx context.Context, drop func(context.Context) error) error {
 // installSchema brings up the runtime's tables and the index set the condition
 // selects.
 //
-// Both conditions run the same two steps in the same order — AutoMigrate over
-// the runtime's own Models, then the runtime's own IndexSet — and differ only in
-// which entries of that set are applied. That is what makes a delta between the
-// two conditions attributable to the indexes: there is exactly one variable, and
+// Both conditions run the same two steps in the same order — the runtime's own
+// schema files, then the runtime's own IndexSet — and differ only in which
+// entries of that set are applied. That is what makes a delta between the two
+// conditions attributable to the indexes: there is exactly one variable, and
 // neither arm hand-writes a line of DDL.
 //
 // It deliberately does not call Migrate. Migrate would install the full set
 // unconditionally, so the correctness-only condition would be unbuildable
-// through it, and its pre-1.0 column reconciliation is a no-op on a schema
-// created seconds earlier.
+// through it, and it would set the storage parameters the default storage
+// condition leaves off. Applying the files the way a host's migration tool does
+// builds the same tables and nothing else.
 //
 // explorer names the opt-in explorer indexes to install after the condition's
 // (Config.ExplorerIndexes), from the runtime's own ExplorerIndexSet; none
@@ -137,8 +139,8 @@ func installSchema(
 		return fmt.Errorf("loadtest: unknown storage condition %q: %w", storage, ErrInvalidConfig)
 	}
 
-	if err := db.WithContext(ctx).AutoMigrate(flywheel.Models()...); err != nil {
-		return fmt.Errorf("loadtest: automigrate: %w", err)
+	if err := installTables(ctx, db); err != nil {
+		return err
 	}
 
 	// Storage parameters go on between the tables and the indexes, and the order
@@ -162,6 +164,32 @@ func installSchema(
 		}
 	}
 	return installExplorerIndexes(ctx, db, explorer)
+}
+
+// installTables applies the runtime's schema files to the run's fresh schema,
+// each whole and in a transaction of its own, as a host's migration tool applies
+// them. It records no schema version: nothing in a run reads one.
+func installTables(ctx context.Context, db *gorm.DB) error {
+	fsys, err := flywheel.Migrations(db.Name())
+	if err != nil {
+		return fmt.Errorf("loadtest: schema files: %w", err)
+	}
+	entries, err := fs.ReadDir(fsys, ".")
+	if err != nil {
+		return fmt.Errorf("loadtest: schema files: %w", err)
+	}
+	for _, entry := range entries {
+		raw, err := fs.ReadFile(fsys, entry.Name())
+		if err != nil {
+			return fmt.Errorf("loadtest: schema files: %w", err)
+		}
+		if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			return tx.Exec(string(raw)).Error
+		}); err != nil {
+			return fmt.Errorf("loadtest: apply %s: %w", entry.Name(), err)
+		}
+	}
+	return nil
 }
 
 // installExplorerIndexes creates the named explorer indexes, sourcing their DDL
@@ -203,8 +231,8 @@ func installExplorerIndexes(ctx context.Context, db *gorm.DB, names []string) er
 // then the published comparison would describe a configuration nobody runs.
 //
 // The default arm applies nothing at all rather than explicitly resetting to
-// PostgreSQL's defaults. installSchema builds its tables with AutoMigrate, not
-// Migrate, so they arrive with no reloptions and there is nothing to strip —
+// PostgreSQL's defaults. installSchema builds its tables from the schema files,
+// not with Migrate, so they arrive with no reloptions and there is nothing to strip —
 // and an ALTER that wrote reloptions would leave a fingerprint in pg_class,
 // which is exactly what the report reads back to tell the two arms apart.
 func applyStorage(ctx context.Context, db *gorm.DB, storage StorageCondition) error {

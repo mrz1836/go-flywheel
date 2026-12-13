@@ -162,7 +162,7 @@ func TestInspectIndexesReportsNoDriftOnAFreshInstall(t *testing.T) {
 func TestInspectIndexesReportsAbsentIndexes(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)
-	require.NoError(t, db.AutoMigrate(Models()...), "the host's loader owns the tables, not the indexes")
+	installTablesFromMigrations(t, db)
 
 	drift, err := InspectIndexes(context.Background(), db)
 	require.NoError(t, err)

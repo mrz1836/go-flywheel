@@ -87,21 +87,21 @@ func TestMigrateSQLite(t *testing.T) {
 		}
 	}
 
-	// Idempotent: a second Migrate must not error (AutoMigrate no-op + IF NOT
-	// EXISTS indexes).
+	// Idempotent: a second Migrate must not error (every file recorded, every
+	// index matching).
 	if err := Migrate(db); err != nil {
 		t.Fatalf("Migrate (second call): %v", err)
 	}
 }
 
-// TestModelsCarryJobColumns proves the host-owned install mode delivers the
-// same jobs columns the library-owned one does.
+// TestModelsCarryJobColumns proves a loader reading the deprecated Models
+// still gets the jobs columns the schema files create.
 //
-// The two modes are separate delivery paths for one schema (see Migrate's
-// contract), and only one of them is exercised by the rest of this package. A
-// host whose loader reads Models() gets whatever the row structs declare, so a
-// column added to the runtime's SQL but not to jobRow would pass every test
-// here and fail at the first claim against a host-owned database.
+// A host whose loader reads Models() gets whatever the row structs declare, so a
+// column added to the schema files but not to jobRow would pass every other
+// test here and fail at the first claim against that host's database. It stays
+// on AutoMigrate on purpose, with TestBaselineMatchesAutoMigrate, until Models
+// and the row structs are removed.
 func TestModelsCarryJobColumns(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)

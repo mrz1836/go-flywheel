@@ -9,20 +9,15 @@ import (
 	"gorm.io/gorm"
 )
 
-// Models returns the runtime's row structs so a consumer can drive schema
-// generation from them. They declare the same tables and columns as the schema
-// files Migrate applies; a test holds the two equal on both dialects.
+// Models returns the runtime's row structs, for a GORM-based schema loader. They
+// declare the same tables and columns as the schema files Migrate applies; a
+// test holds the two equal on both dialects.
 //
-// This is the table half of the host-owned install mode: a host that prefers
-// versioned SQL (e.g. an Atlas/atlas-provider-gorm flow) points its loader at
-// these models instead of re-declaring the columns. The runtime keeps the row
-// structs unexported on purpose; Models exposes them as a stable []any without
-// widening the package's typed API surface.
-//
-// It is not the whole install. Pair it with [InstallIndexes] for the index half:
-// the indexes are not expressible as struct tags, so they are not in what a
-// loader reads from these models, and four of them are correctness-bearing. See
-// [Migrate] for the contract that decides between the two modes.
+// Deprecated: a host whose migration tool owns the schema applies the schema
+// files instead: Migrations returns them for any tool that reads SQL files, and
+// SchemaSQL the whole schema for a tool that compares a desired state. A
+// database a loader built from Models reaches the files with SchemaDiff. Models
+// is removed with the GORM-based API.
 func Models() []any {
 	return []any{
 		&jobRow{}, &jobRunRow{}, &jobPeriodicRow{},
@@ -46,7 +41,7 @@ func Models() []any {
 // registering Node heartbeats, job_queues, the queues an operator paused, and
 // job_run_logs, the lines a Runner with CaptureLogs captures — with their
 // NOT-NULL constraints, column defaults, and the jobs soft-delete
-// column, plus the partial/unique indexes GORM AutoMigrate cannot express. A
+// column, plus the partial and unique indexes and the storage parameters. A
 // host in this mode calls Migrate(db) and nothing else. The limiter tables are
 // additive: a host that never constructs a DBLimiter simply leaves them empty.
 //
@@ -58,13 +53,14 @@ func Models() []any {
 //
 //	Question                      Library-owned            Host-owned
 //	----------------------------  -----------------------  -------------------------------
-//	Who creates the tables?       Migrate(db)              your loader, from Models
-//	Who creates the indexes?      Migrate(db)              you, from IndexSet/InstallIndexes
-//	Who owns migration history?   Migrate, in              your migration tool
-//	                              job_schema_migrations
+//	Who creates the tables?       Migrate(db)              your migration tool, from
+//	                                                       Migrations or SchemaSQL
+//	Who creates the indexes?      Migrate(db)              you, with InstallIndexes
+//	Who owns migration history?   Migrate, in              your migration tool, in its
+//	                              job_schema_migrations    own table
 //	Runtime runs DDL at startup?  yes, every start         no
 //	Co-located host schema safe?  only if the host's       yes — the tables are in
-//	                              tooling excludes the     your loader
+//	                              tooling excludes the     your migrations
 //	                              runtime tables and
 //	                              job_schema_migrations
 //	Pick this when                the database is the      the runtime's tables share a
@@ -73,13 +69,19 @@ func Models() []any {
 // The last row is the rule: a shared database means host-owned. A migration tool
 // that cannot see the runtime tables will propose dropping them, and a runtime
 // that runs its own DDL inside a versioned schema is a second migration
-// authority with no coordination.
+// authority with no coordination. A host-owned database never has
+// job_schema_migrations, and nothing in the runtime reads it there: the startup
+// checks and InspectSchema read the catalog. Moving from host-owned to
+// library-owned takes one Migrate, which adopts the database; the reverse takes
+// a step of the host's, recording the applied files in its tool, which
+// docs/INTEGRATING.md ("Switching modes") describes.
 //
-// The half a host most often misses is the indexes. Models yields tables and
-// columns; it does not yield indexes, because every one of them carries a WHERE
-// predicate or spans columns a GORM struct tag cannot express. Four are
-// correctness-bearing (see [IndexSet]), so a host-owned schema installed without
-// [InstallIndexes] is one in which idempotent enqueue silently does not work.
+// The half a host most often misses is the indexes. The schema files create
+// tables and columns only: the indexes are applied at every deploy by
+// [InstallIndexes], because the runtime compares each one's definition with the
+// catalog and can build it concurrently. Four are correctness-bearing (see
+// [IndexSet]), so a host-owned schema installed without [InstallIndexes] is one
+// in which idempotent enqueue silently does not work.
 //
 // # Using Migrate
 //
@@ -87,14 +89,14 @@ func Models() []any {
 // writer of.
 //
 // It creates the tables from versioned SQL files embedded in the module, one set
-// per dialect, and records each file it applies in job_schema_migrations: its
-// version, its name, the SHA-256 of its bytes, and when it was applied, in UTC.
-// Each file runs in its own transaction with its record. On a database that
-// already has job_schema_migrations, Migrate first checks each recorded file this
-// release carries against its own copy: if one was edited, it fails naming the
-// file and changes nothing. Then it applies the files not yet recorded. A
-// database an earlier release installed, which has the tables but no
-// job_schema_migrations, is adopted: see MigrateWithOptions.
+// per dialect (the files Migrations returns), and records each file it applies
+// in job_schema_migrations: its version, its name, the SHA-256 of its bytes, and
+// when it was applied, in UTC. Each file runs in its own transaction with its
+// record. On a database that already has job_schema_migrations, Migrate first
+// checks each recorded file this release carries against its own copy: if one
+// was edited, it fails naming the file and changes nothing. Then it applies the
+// files not yet recorded. A database an earlier release installed, which has the
+// tables but no job_schema_migrations, is adopted: see MigrateWithOptions.
 //
 // The indexes it applies are IndexSet(db.Name()), in that order, through the
 // same apply path [InstallIndexes] uses, and the storage parameters are
@@ -173,9 +175,9 @@ type MigrateOpts struct {
 // then StorageParameterSet's statements, then IndexSet's statements in order,
 // then opts.ExtraIndexes.
 //
-// A host whose migration tool already created the tables wants InstallIndexes
-// and InstallStorageParameters instead: together they apply everything Migrate
-// does except the tables themselves.
+// A host whose migration tool applies the schema files (Migrations) wants
+// InstallIndexes and InstallStorageParameters instead: together they apply
+// everything Migrate does except the tables themselves and their record.
 //
 // The index step reconciles by definition, not by name: it creates an absent
 // index, leaves a matching one alone, and — with opts.Reconcile unset — fails

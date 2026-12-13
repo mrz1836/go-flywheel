@@ -48,7 +48,7 @@ func TestExplorerIndexesAreNeverInstalledByDefault(t *testing.T) {
 	}
 
 	bare := newBareSQLite(t)
-	require.NoError(t, bare.AutoMigrate(Models()...))
+	installTablesFromMigrations(t, bare)
 	require.NoError(t, InstallIndexes(ctx, bare))
 	for _, name := range explorerIndexNames {
 		assert.False(t, sqliteHasIndex(t, bare, name), "a plain InstallIndexes installs no %s", name)
