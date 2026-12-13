@@ -35,6 +35,11 @@ type Worker[A Args] = core.Worker[A]
 // args before Registry.Validate and Registry.Enqueue accept them.
 type ArgsValidator[A Args] = core.ArgsValidator[A]
 
+// SchemaIncompatibleError is returned by Migrate when the runtime's tables differ
+// from what it declares in a way it does not change in place. It names every
+// difference and unwraps to ErrSchemaIncompatible.
+type SchemaIncompatibleError = core.SchemaIncompatibleError
+
 type (
 	ActiveCount           = core.ActiveCount
 	Actor                 = core.Actor
@@ -117,6 +122,7 @@ type (
 	InsertOpts            = core.InsertOpts
 	InsertSource          = core.InsertSource
 	InspectIndexOpts      = core.InspectIndexOpts
+	InspectSchemaOpts     = core.InspectSchemaOpts
 	JobArgsView           = core.JobArgsView
 	JobCount              = core.JobCount
 	JobDetail             = core.JobDetail
@@ -201,6 +207,7 @@ type (
 	Scheduler             = core.Scheduler
 	SchedulerConfig       = core.SchedulerConfig
 	SchemaDrift           = core.SchemaDrift
+	SchemaDriftKind       = core.SchemaDriftKind
 	ScopeOpts             = core.ScopeOpts
 	ScopeResult           = core.ScopeResult
 	SeriesInterval        = core.SeriesInterval
@@ -317,6 +324,11 @@ const (
 	PeriodicDeclared         = core.PeriodicDeclared
 	PeriodicHistorySize      = core.PeriodicHistorySize
 	PeriodicUpserted         = core.PeriodicUpserted
+	SchemaDriftDefault       = core.SchemaDriftDefault
+	SchemaDriftMissing       = core.SchemaDriftMissing
+	SchemaDriftNullability   = core.SchemaDriftNullability
+	SchemaDriftPrimaryKey    = core.SchemaDriftPrimaryKey
+	SchemaDriftType          = core.SchemaDriftType
 	SignalDurationRegression = core.SignalDurationRegression
 	SignalFailureSpike       = core.SignalFailureSpike
 	StateAvailable           = core.StateAvailable
@@ -357,6 +369,7 @@ var (
 	ErrRunnerStopped      = core.ErrRunnerStopped
 	ErrSQLiteConcurrency  = core.ErrSQLiteConcurrency
 	ErrSQLitePragma       = core.ErrSQLitePragma
+	ErrSchemaIncompatible = core.ErrSchemaIncompatible
 	ErrSchemaOutdated     = core.ErrSchemaOutdated
 	ErrStatsNotRolledUp   = core.ErrStatsNotRolledUp
 	ErrUnknownKind        = core.ErrUnknownKind
@@ -510,6 +523,10 @@ func InspectIndexesWithOptions(ctx context.Context, db *gorm.DB, opts InspectInd
 
 func InspectSchema(ctx context.Context, db *gorm.DB) ([]SchemaDrift, error) {
 	return core.InspectSchema(ctx, db)
+}
+
+func InspectSchemaWithOptions(ctx context.Context, db *gorm.DB, opts InspectSchemaOpts) ([]SchemaDrift, error) {
+	return core.InspectSchemaWithOptions(ctx, db, opts)
 }
 
 func InspectStorageParameters(ctx context.Context, db *gorm.DB) ([]StorageParameterDrift, error) {
@@ -817,6 +834,10 @@ func RetryJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts Retry
 
 func SampleQueueHealth(ctx context.Context, db *gorm.DB) (QueueHealth, error) {
 	return core.SampleQueueHealth(ctx, db)
+}
+
+func SchemaVersion(ctx context.Context, db *gorm.DB) (int, error) {
+	return core.SchemaVersion(ctx, db)
 }
 
 // SeedRun writes one job_runs row and returns its id, on RunSeed.Exec or

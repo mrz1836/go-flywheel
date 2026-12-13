@@ -257,11 +257,6 @@ func TestMigrateAcceptsAVersionALaterReleaseApplied(t *testing.T) {
 	assertMigrateAcceptsALaterVersion(t, db, log)
 }
 
-func TestMigrateLeavesAnEarlierInstallUnversioned(t *testing.T) {
-	t.Parallel()
-	assertMigrateLeavesAnEarlierInstallUnversioned(t, newBareSQLite(t))
-}
-
 // assertBaselineMatchesAutoMigrate builds auto the way every earlier release
 // did, with AutoMigrate over the row structs, and files from the schema files
 // alone; finishes both with the storage parameters and the index set, as
@@ -271,7 +266,7 @@ func TestMigrateLeavesAnEarlierInstallUnversioned(t *testing.T) {
 func assertBaselineMatchesAutoMigrate(t *testing.T, auto, files *gorm.DB) {
 	t.Helper()
 	ctx := t.Context()
-	require.NoError(t, autoMigrateGaps(ctx, auto, 0))
+	require.NoError(t, auto.AutoMigrate(Models()...))
 	filesEx := bridgeOf(t, files)
 	require.NoError(t, applySchemaFiles(ctx, filesEx, gormEach(files), 0))
 	for _, db := range []*gorm.DB{auto, files} {
@@ -384,21 +379,6 @@ func assertMigrateAcceptsALaterVersion(t *testing.T, db *gorm.DB, log *boundLog)
 	assert.Empty(t, queriesOf(statementsLike(log.take(), schemaWriteRe)), "nothing applied for the later version")
 }
 
-// assertMigrateLeavesAnEarlierInstallUnversioned migrates the previous
-// release's schema and checks Migrate upgraded it the way it always has, with
-// no version table: adopting such a database is a separate step.
-func assertMigrateLeavesAnEarlierInstallUnversioned(t *testing.T, db *gorm.DB) {
-	t.Helper()
-	installPreviousReleaseSchema(t, db)
-	require.NoError(t, Migrate(db))
-	gaps, err := InspectSchema(t.Context(), db)
-	require.NoError(t, err)
-	assert.Empty(t, gaps, "the gap step upgraded it")
-	exists, err := tableExists(t.Context(), db, schemaVersionTable)
-	require.NoError(t, err)
-	assert.False(t, exists, "an earlier release's database gets no version table")
-}
-
 // bridgeOf is bridgeGORM for a test: the executor over db's pool.
 func bridgeOf(t *testing.T, db *gorm.DB) Executor {
 	t.Helper()
@@ -457,8 +437,10 @@ type recordingConnPool struct {
 	boundConnPool
 }
 
-// BeginTx implements gorm.ConnPoolBeginner.
+// BeginTx implements gorm.ConnPoolBeginner. It logs the BEGIN itself, so a test
+// can tell a transaction that ran no statement from no transaction at all.
 func (p *recordingConnPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	p.log.add("BEGIN", nil, true)
 	tx, err := p.DB.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err

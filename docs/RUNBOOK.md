@@ -887,6 +887,51 @@ matter.
 
 <br>
 
+## Symptom: `Migrate` refuses an incompatible schema
+
+The first `Migrate` on a database an earlier release installed adopts it: it compares the runtime's tables
+with what the schema files build and records the first file as applied
+([Adopting an existing database](DATABASE.md#adopting-an-existing-database)). When a column differs in a way
+that changes how the runtime behaves, it stops instead, with `flywheel: N difference(s) between the database
+schema and the runtime's that Migrate does not change in place:` and one line per column, such as
+`jobs.metadata: type json, expected jsonb`. The error is a `SchemaIncompatibleError`; match it with
+`errors.Is(err, flywheel.ErrSchemaIncompatible)`. `flywheel doctor` fails the same way when such a column
+appears on a database that is already versioned.
+
+**Nothing has changed.** `Migrate` refuses before its first statement, so no column was added and no version
+recorded; a `flywheel serve` that runs it at start doesn't start. Fix every listed column, then run
+`flywheel migrate` again: it adopts the database and prints `adopted: version 1`. There is no option to
+accept the difference, because each one is a real change in behavior. On PostgreSQL, run each fix in a
+quiet moment, or with a `lock_timeout`: `ALTER COLUMN … TYPE` rewrites the table under an `ACCESS
+EXCLUSIVE` lock.
+
+| Found | Fix (PostgreSQL) |
+|---|---|
+| `type json, expected jsonb` | `ALTER TABLE jobs ALTER COLUMN metadata DROP DEFAULT; ALTER TABLE jobs ALTER COLUMN metadata TYPE jsonb USING metadata::jsonb; ALTER TABLE jobs ALTER COLUMN metadata SET DEFAULT '{}';` (keep the column's own default, if it has one) |
+| `type timestamp, expected timestamptz` | `ALTER TABLE jobs ALTER COLUMN scheduled_at TYPE timestamptz USING scheduled_at AT TIME ZONE 'UTC';`, naming the zone the stored values were written in |
+| `type timestamptz(3), expected timestamptz` | `ALTER TABLE … ALTER COLUMN … TYPE timestamptz;` |
+| `type int4, expected int8` | `ALTER TABLE … ALTER COLUMN … TYPE bigint;` |
+| `type varchar(n), expected text` | `ALTER TABLE … ALTER COLUMN … TYPE text;` |
+| `type uuid, expected text` on one of `jobs.id`, `job_runs.id`, `job_runs.job_id`, `job_run_finishes.run_id` | make all four `uuid`, or all four `text` (`ALTER … TYPE text`): the runtime joins them to one another |
+| `default …, expected …` | `ALTER TABLE … ALTER COLUMN … SET DEFAULT <expected>;`, or `DROP DEFAULT` where the expected is `none` |
+| `nullability NULL, expected NOT NULL` | backfill the `NULL`s, then `ALTER TABLE … ALTER COLUMN … SET NOT NULL;` |
+| `nullability NOT NULL, expected NULL` | `ALTER TABLE … ALTER COLUMN … DROP NOT NULL;` |
+| `primary key …, expected (…)` | restore the expected primary key; keep yours as a unique index if you need it |
+| `jobs.kind: missing (…)` | add the column with a default, fill it, and drop the default only if the expected definition has none |
+
+**On SQLite**, a column's type can't be changed in place. Rebuild the table: create it under a new name with
+the expected definition (the first expected catalog, `internal/core/catalogs/sqlite/0001_baseline.json`,
+lists it), copy the rows, drop the old table, rename the new one, and re-run `Migrate` to restore its
+indexes. Do it with every process stopped.
+
+**What is safe to leave.** A difference the runtime works with unchanged never stops `Migrate`: a `uuid` id
+column, `varchar` where the runtime declares `text`, a default on a column the runtime always writes, and on
+SQLite a type with the same affinity, such as `BOOLEAN`. `flywheel doctor` lists them under `differences:`
+as information, and `InspectSchemaWithOptions` with `Strict` reports them with `Compatible` set. Columns,
+indexes and constraints of your own on the runtime's tables are never reported.
+
+<br>
+
 ## Embedder SQLite checklist
 
 SQLite is a supported dialect, but the connection must be opened correctly or the serialized claim can

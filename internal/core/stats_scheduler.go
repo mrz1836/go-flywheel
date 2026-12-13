@@ -89,12 +89,12 @@ func (s *Scheduler) configureStats(cfg SchedulerConfig) error {
 	return nil
 }
 
-// runPathModels are the tables the run path writes: a claim and a finalize
+// runPathTables are the tables the run path writes: a claim and a finalize
 // write jobs, the stub insert and the finalize job_runs, and the finalize logs
 // to job_run_finishes in the same transaction. The lease sweep writes the same
 // three when it crashes a stub.
-func runPathModels() []any {
-	return []any{&jobRow{}, &jobRunRow{}, &jobRunFinishRow{}}
+func runPathTables() []string {
+	return []string{"jobs", "job_runs", "job_run_finishes"}
 }
 
 // checkSchema is the Scheduler's startup schema probe. Its lease sweep writes
@@ -111,20 +111,20 @@ func runPathModels() []any {
 // failure every tick. See probeSchema for why an unreachable database is not a
 // failure here.
 func (s *Scheduler) checkSchema(ctx context.Context) error {
-	models := append(runPathModels(), &jobPeriodicRow{})
+	tables := append(runPathTables(), "job_periodics")
 	if s.statsInterval > 0 {
-		models = append(models, &jobStatsHourlyRow{}, &jobStatsProgressRow{}, &jobErrorGroupHourlyRow{})
+		tables = append(tables, "job_stats_hourly", "job_stats_progress", "job_error_groups_hourly")
 	}
 	if s.retentionMaxAge > 0 {
-		models = append(models, &jobRunLogRow{})
+		tables = append(tables, "job_run_logs")
 	}
 	if s.auditRetention > 0 {
-		models = append(models, &jobAuditRow{})
+		tables = append(tables, "job_audit")
 	}
 	if s.queueSampleInterval > 0 {
-		models = append(models, &jobQueueSampleRow{})
+		tables = append(tables, "job_queue_samples")
 	}
-	if _, err := probeSchema(ctx, s.db, models...); err != nil {
+	if _, err := probeSchema(ctx, s.db, tables...); err != nil {
 		return fmt.Errorf("jobs: scheduler schema check: %w", err)
 	}
 	return nil

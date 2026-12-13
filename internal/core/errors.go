@@ -249,6 +249,59 @@ func indexKindOf(name string) IndexKind {
 // Unwrap exposes ErrIndexDrift for errors.Is.
 func (e *IndexDriftError) Unwrap() error { return ErrIndexDrift }
 
+// ErrSchemaIncompatible is the sentinel a SchemaIncompatibleError unwraps to, so
+// a caller can branch on errors.Is(err, ErrSchemaIncompatible) without depending
+// on the error's concrete type. Migrate returns it when the runtime's tables
+// differ from what it declares in a way it does not change in place.
+var ErrSchemaIncompatible = errors.New("flywheel: database schema is incompatible with the runtime")
+
+// SchemaIncompatibleError is returned by Migrate when the database's copy of the
+// runtime's tables differs from what the runtime declares in a way Migrate does
+// not change in place: a column whose type, default, nullability or primary key
+// would change how the runtime's SQL behaves, or a missing column it cannot add
+// (NOT NULL without a default, or part of a primary key). It carries every such
+// difference, so a host fixes them all at once rather than one failed start at a
+// time, and it unwraps to ErrSchemaIncompatible.
+//
+// Migrate returns it before it changes anything, so the database is as it was.
+// There is no option to accept the differences: each one is a change in behavior
+// (a filter that fails, times that sort wrong, a number that overflows, an
+// insert that fails), and the fix is the host's own DDL, which docs/RUNBOOK.md
+// gives for each type. A difference the runtime works with unchanged, such as a
+// uuid id column where it declares text, is accepted and never reported here.
+type SchemaIncompatibleError struct {
+	// Drift is every difference Migrate does not change in place, each naming
+	// the table and column, the kind of difference, and what was expected and
+	// found.
+	Drift []SchemaDrift
+}
+
+// Error names each difference, what was expected and what was found, and the
+// fix, so a host can act without reading library source.
+func (e *SchemaIncompatibleError) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "flywheel: %d difference(s) between the database schema and the runtime's that Migrate does not change in place:",
+		len(e.Drift))
+	for _, d := range e.Drift {
+		b.WriteString("\n  " + d.String())
+		if d.Kind != SchemaDriftMissing {
+			continue
+		}
+		if d.Column == "" {
+			b.WriteString(": missing")
+			continue
+		}
+		fmt.Fprintf(&b, ": missing (%s), and a column that is NOT NULL without a default, or part of the primary key, "+
+			"can't be added to an existing table", d.Expected)
+	}
+	b.WriteString("\nchange each column to what is expected with your own DDL, then run Migrate again " +
+		"(docs/RUNBOOK.md, \"Migrate refuses an incompatible schema\")")
+	return b.String()
+}
+
+// Unwrap exposes ErrSchemaIncompatible for errors.Is.
+func (e *SchemaIncompatibleError) Unwrap() error { return ErrSchemaIncompatible }
+
 // ErrSQLiteConcurrency is returned by NewRunner when a SQLite driver is wired
 // with a concurrency greater than 1 — SQLite serializes writers and a second
 // concurrent dequeue would deadlock.

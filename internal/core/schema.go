@@ -23,126 +23,148 @@ import (
 // is defaulted or nullable and an older binary simply never writes it.
 var ErrSchemaOutdated = errors.New("flywheel: database schema is older than this binary")
 
-// SchemaDrift is one table or column the runtime's models declare that a
-// database lacks.
+// SchemaDriftKind classifies one SchemaDrift: what about a table or column
+// differs from what the runtime declares.
+type SchemaDriftKind string
+
+// The kinds of SchemaDrift. InspectSchema reports SchemaDriftMissing alone;
+// InspectSchemaWithOptions with Strict reports every kind.
+const (
+	// SchemaDriftMissing is a table or column the database lacks. Migrate adds
+	// it.
+	SchemaDriftMissing SchemaDriftKind = "missing"
+	// SchemaDriftType is a column whose type differs from the runtime's.
+	SchemaDriftType SchemaDriftKind = "type"
+	// SchemaDriftNullability is a column whose NOT NULL differs from the
+	// runtime's.
+	SchemaDriftNullability SchemaDriftKind = "nullability"
+	// SchemaDriftDefault is a column whose default differs from the runtime's.
+	SchemaDriftDefault SchemaDriftKind = "default"
+	// SchemaDriftPrimaryKey is a table whose primary key differs from the
+	// runtime's. Its Column is empty.
+	SchemaDriftPrimaryKey SchemaDriftKind = "primary_key"
+)
+
+// SchemaDrift is one way a database's copy of the runtime's tables differs from
+// what the runtime declares: a missing table or column, or, from a strict
+// inspection, a column whose type, default or nullability differs, or a table
+// whose primary key does.
 type SchemaDrift struct {
-	// Table is the runtime table the gap is in.
+	// Table is the runtime table the difference is in.
 	Table string `json:"table"`
-	// Column is the missing column, or empty when the whole table is missing.
+	// Column is the column that differs, or empty for a whole table: a missing
+	// one, or one whose primary key differs.
 	Column string `json:"column,omitempty"`
+	// Kind is what differs.
+	Kind SchemaDriftKind `json:"kind"`
+	// Expected is what the runtime declares, spelled as the database's catalog
+	// spells it: for a missing column its definition (int8 NOT NULL DEFAULT 0),
+	// for a type the type (jsonb, timestamptz), for nullability NOT NULL or NULL,
+	// for a default the default, and for a primary key its columns. It is empty
+	// for a missing table, and for a default when the runtime declares none.
+	Expected string `json:"expected,omitempty"`
+	// Found is what the database has, in the same form, empty when it has
+	// nothing (no default, no primary key, or a missing table or column).
+	Found string `json:"found,omitempty"`
+	// Compatible reports a difference the runtime works with unchanged, such as
+	// a uuid id column where it declares text (see docs/DATABASE.md, "Adopting
+	// an existing database"). Migrate accepts such a database; an incompatible
+	// difference stops it with a SchemaIncompatibleError. A missing table or
+	// column is never compatible: Migrate adds it.
+	Compatible bool `json:"compatible,omitempty"`
 }
 
-// String renders the gap as table or table.column.
+// String renders a missing table as "table (table)" and a missing column as
+// table.column, and any other difference as what was found and what was
+// expected, such as "jobs.metadata: type json, expected jsonb".
 func (d SchemaDrift) String() string {
-	if d.Column == "" {
-		return d.Table + " (table)"
+	name := d.Table + "." + d.Column
+	switch {
+	case d.Kind == SchemaDriftMissing || d.Kind == "":
+		if d.Column == "" {
+			return d.Table + " (table)"
+		}
+		return name
+	case d.Column == "":
+		name = d.Table
 	}
-	return d.Table + "." + d.Column
+	return fmt.Sprintf("%s: %s %s, expected %s",
+		name, strings.ReplaceAll(string(d.Kind), "_", " "), orNone(d.Found), orNone(d.Expected))
 }
 
-// InspectSchema reports every table and column the runtime's models declare that
-// db lacks. It reads and writes nothing else: it is the column-level counterpart
-// of InspectIndexes, the parity check a host-owned install runs in CI to assert
-// its migrations keep up with the runtime's Models.
+// orNone renders an empty side of a SchemaDrift as "none".
+func orNone(s string) string {
+	if s == "" {
+		return "none"
+	}
+	return s
+}
+
+// InspectSchema reports every table and column the runtime declares that db
+// lacks, each a SchemaDriftMissing, in table and then column order. It reads
+// the database catalog in one query and writes nothing: it is the column-level
+// counterpart of InspectIndexes, the parity check a host-owned install runs in
+// CI to assert its migrations keep up with the runtime.
 //
-// An empty slice means every table in Models is present with every column the
-// runtime reads or writes. It reports gaps only — a host's own extra columns on
-// the runtime's tables, or a column whose type differs, are not drift: the
-// runtime never reads the first, and a type difference is the host's schema to
-// own.
+// An empty slice means every runtime table is present with every column the
+// runtime reads or writes. It reports gaps only: a host's own extra columns on
+// the runtime's tables are never drift, since the runtime never reads them, and
+// a column whose type, default or nullability differs is reported only by
+// InspectSchemaWithOptions with Strict.
+//
+// InspectSchema is InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{}).
 func InspectSchema(ctx context.Context, db *gorm.DB) ([]SchemaDrift, error) {
+	return InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{})
+}
+
+// InspectSchemaOpts configures InspectSchemaWithOptions. The zero value is
+// InspectSchema: missing tables and columns only.
+type InspectSchemaOpts struct {
+	// Strict also reports every column whose type, default or nullability
+	// differs from the runtime's, and every table whose primary key does, each
+	// marked Compatible when the runtime works with it unchanged. A
+	// compatible difference needs no action; an incompatible one stops Migrate
+	// from adopting a database an earlier release installed (see
+	// SchemaIncompatibleError).
+	Strict bool
+}
+
+// InspectSchemaWithOptions reports how db's copy of the runtime's tables differs
+// from what this release declares: it reads the database catalog in one query
+// and compares it with the catalog this release's schema files build, by the
+// rules in docs/DATABASE.md ("Adopting an existing database"). It reads and
+// writes nothing else, and needs no job_schema_migrations, so it serves a
+// host-owned schema as well as one Migrate installed.
+//
+// Missing tables and columns come first by table, then by column, in the order
+// the schema files create them; with opts.Strict, each column's other
+// differences follow it, and a table's primary key ends its entries. What is
+// never reported: a table, column, index or constraint the runtime does not
+// declare; the order of the columns; whether a primary-key column is declared
+// NOT NULL, which SQLite records either way; and the case of a SQLite type's
+// name, which SQLite ignores.
+func InspectSchemaWithOptions(ctx context.Context, db *gorm.DB, opts InspectSchemaOpts) ([]SchemaDrift, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: InspectSchema: db is nil")
 	}
-	drift, err := inspectSchema(ctx, db, Models()...)
+	ex, err := schemaExecutor(db.WithContext(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: InspectSchema: %w", err)
 	}
-	return drift, nil
-}
-
-// inspectSchema compares the given models' declared columns against what db's
-// tables hold, returning one SchemaDrift per missing table or column, in model
-// and then field order. It is the shared core of InspectSchema and the runtime's
-// startup probe, which checks only the tables the runtime itself writes.
-func inspectSchema(ctx context.Context, db *gorm.DB, models ...any) ([]SchemaDrift, error) {
-	var drift []SchemaDrift
-	for _, model := range models {
-		stmt := &gorm.Statement{DB: db}
-		if err := stmt.Parse(model); err != nil {
-			return nil, fmt.Errorf("parse model %T: %w", model, err)
-		}
-		table := stmt.Schema.Table
-		have, exists, err := tableColumns(ctx, db, table)
-		if err != nil {
-			return nil, err
-		}
-		if !exists {
-			drift = append(drift, SchemaDrift{Table: table})
-			continue
-		}
-		for _, column := range stmt.Schema.DBNames {
-			if !have[column] {
-				drift = append(drift, SchemaDrift{Table: table, Column: column})
-			}
-		}
+	d := dialectOf(ex)
+	want, err := latestExpectedSchema(d)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: InspectSchema: %w", err)
+	}
+	found, err := readTableColumns(ctx, ex, want.tableNames())
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: InspectSchema: %w", err)
+	}
+	drift := compareSchema(d, want, found)
+	if !opts.Strict {
+		drift = onlyGaps(drift)
 	}
 	return drift, nil
-}
-
-// tableColumns reads table's column names from a zero-row SELECT, which both
-// dialects answer with the full column list at the cost of one round trip and no
-// catalog query. exists is false when the table is absent; any other failure is
-// returned as an error.
-func tableColumns(ctx context.Context, db *gorm.DB, table string) (map[string]bool, bool, error) {
-	rows, err := db.WithContext(ctx).Raw(`SELECT * FROM ` + quoteIndexIdent(table) + ` WHERE 1 = 0`).Rows()
-	if err != nil {
-		// The SELECT fails for a missing table and for a dead connection alike;
-		// the catalog tells the two apart. GORM's Migrator.HasTable is no use
-		// here: it swallows its own error and answers false, which would turn an
-		// outage into a "table missing" verdict.
-		exists, catalogErr := tableExists(ctx, db, table)
-		if catalogErr != nil {
-			return nil, false, catalogErr
-		}
-		if !exists {
-			return nil, false, nil
-		}
-		return nil, false, fmt.Errorf("read columns of %s: %w", table, err)
-	}
-	defer func() { _ = rows.Close() }()
-	columns, err := rows.Columns()
-	if err != nil {
-		return nil, false, fmt.Errorf("read columns of %s: %w", table, err)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, fmt.Errorf("read columns of %s: %w", table, err)
-	}
-	have := make(map[string]bool, len(columns))
-	for _, c := range columns {
-		have[strings.ToLower(c)] = true
-	}
-	return have, true, nil
-}
-
-// tableExists asks the catalog whether table exists, returning the catalog
-// read's own error rather than a guess.
-func tableExists(ctx context.Context, db *gorm.DB, table string) (bool, error) {
-	var query string
-	switch db.Name() {
-	case "postgres":
-		query = `SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?`
-	case "sqlite":
-		query = `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?`
-	default:
-		return false, fmt.Errorf("flywheel: %w: %q: schema inspection requires postgres or sqlite",
-			ErrUnsupportedDialect, db.Name())
-	}
-	var n int64
-	if err := db.WithContext(ctx).Raw(query, table).Scan(&n).Error; err != nil {
-		return false, fmt.Errorf("look up table %s: %w", table, err)
-	}
-	return n > 0, nil
 }
 
 // schemaOutdatedError renders a non-empty drift list as ErrSchemaOutdated,
@@ -160,9 +182,12 @@ func schemaOutdatedError(drift []SchemaDrift) error {
 	)
 }
 
-// probeSchema is the runtime's startup check that db carries every column the
-// given models declare. It distinguishes the two ways the check can fail, because
-// they want opposite treatment:
+// probeSchema is the runtime's startup check that db carries every column of
+// the named tables the runtime declares, read from the catalog in one query and
+// compared with this release's expected catalog. It never needs
+// job_schema_migrations, which a host-owned schema does not have. It
+// distinguishes the two ways the check can fail, because they want opposite
+// treatment:
 //
 //   - A definite gap — a missing table or column — returns ErrSchemaOutdated.
 //     Proceeding would fail every write the runtime makes; the lease sweep would
@@ -172,13 +197,22 @@ func schemaOutdatedError(drift []SchemaDrift) error {
 //     is down when it starts — its poll backoff is built for exactly that — and a
 //     schema check must not turn an outage into a crash. The caller probes again
 //     on its next start.
-func probeSchema(ctx context.Context, db *gorm.DB, models ...any) (bool, error) {
-	drift, err := inspectSchema(ctx, db, models...)
+func probeSchema(ctx context.Context, db *gorm.DB, tables ...string) (bool, error) {
+	ex, err := schemaExecutor(db.WithContext(ctx))
+	if err != nil {
+		return false, nil //nolint:nilerr // no schema verdict without a way to read the catalog; see the doc comment
+	}
+	d := dialectOf(ex)
+	want, err := latestExpectedSchema(d)
+	if err != nil {
+		return false, nil //nolint:nilerr // no schema verdict without the expected catalog; see the doc comment
+	}
+	found, err := readTableColumns(ctx, ex, tables)
 	if err != nil {
 		return false, nil //nolint:nilerr // an unreachable database is not a schema verdict; see the doc comment
 	}
-	if len(drift) > 0 {
-		return true, schemaOutdatedError(drift)
+	if gaps := onlyGaps(compareSchema(d, want.only(tables), found)); len(gaps) > 0 {
+		return true, schemaOutdatedError(gaps)
 	}
 	return true, nil
 }

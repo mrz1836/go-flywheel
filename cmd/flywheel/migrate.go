@@ -16,7 +16,9 @@ import (
 // migrating a database an older release installed adds what is missing and
 // leaves the rest — and binaries still running the older release keep working
 // against the result. The report says what was added, so an operator upgrading a
-// live system sees the change rather than inferring it.
+// live system sees the change rather than inferring it, and says "adopted" when
+// the migration first recorded a schema version on a database an earlier
+// release installed.
 //
 // For a live PostgreSQL database with workers attached, --concurrently builds
 // new indexes without blocking writers and --lock-timeout bounds how long a
@@ -38,7 +40,12 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 			}
 			defer closeDB(db)
 
-			gaps, err := flywheel.InspectSchema(cmd.Context(), db)
+			ctx := cmd.Context()
+			before, err := flywheel.SchemaVersion(ctx, db)
+			if err != nil {
+				return fmt.Errorf("migrate: inspect schema: %w", err)
+			}
+			gaps, err := flywheel.InspectSchema(ctx, db)
 			if err != nil {
 				return fmt.Errorf("migrate: inspect schema: %w", err)
 			}
@@ -47,7 +54,14 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 			}); err != nil {
 				return fmt.Errorf("migrate: %w", err)
 			}
+			after, err := flywheel.SchemaVersion(ctx, db)
+			if err != nil {
+				return fmt.Errorf("migrate: read the schema version: %w", err)
+			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "schema up to date (%s)\n", dbLabel(cfg))
+			if adopted(gaps, before, after) {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "adopted: version %d\n", after)
+			}
 			if added := describeAdded(gaps); added != "" {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "added: %s\n", added)
 			}
@@ -80,6 +94,23 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 // migrate --lock-timeout` before the deploy, as the upgrade runbook says.
 func migrateOnStart(db *gorm.DB) error {
 	return flywheel.MigrateWithOptions(db, flywheel.MigrateOpts{Concurrently: true})
+}
+
+// adopted reports whether a migration adopted a database an earlier release
+// installed: one that had the runtime's tables, all or some, and no recorded
+// schema version before (before is 0), and has one after. A fresh database,
+// which lacked every table, was installed rather than adopted.
+func adopted(gaps []flywheel.SchemaDrift, before, after int) bool {
+	if before != 0 || after == 0 {
+		return false
+	}
+	missingTables := 0
+	for _, g := range gaps {
+		if g.Column == "" {
+			missingTables++
+		}
+	}
+	return missingTables < len(flywheel.Models())
 }
 
 // describeAdded lists the tables and columns a migration brought, or the empty
