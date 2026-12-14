@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -235,9 +234,7 @@ func TestListAuditRefusesABadCursorOrFilter(t *testing.T) {
 	require.NoError(t, err, "a cursor reads the next page in its own order")
 	require.Len(t, page.Entries, 1)
 
-	var queries atomic.Int32
-	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:count_queries",
-		func(*gorm.DB) { queries.Add(1) }))
+	recorded, rec := recordStatements(t, db)
 
 	at := auditBase.Format(time.RFC3339Nano)
 	for _, tc := range []struct {
@@ -259,13 +256,13 @@ func TestListAuditRefusesABadCursorOrFilter(t *testing.T) {
 		{"an until equal to since", ListAuditParams{Since: auditBase, Until: auditBase}, "until"},
 		{"an until before since", ListAuditParams{Since: auditBase, Until: auditBase.Add(-time.Second)}, "until"},
 	} {
-		_, err := ListAudit(ctx, db, tc.p)
+		_, err := ListAudit(ctx, recorded, tc.p)
 		var ve *ValidationError
 		require.ErrorAs(t, err, &ve, tc.name)
 		require.ErrorIs(t, err, ErrValidation, tc.name)
 		assert.Equal(t, tc.field, ve.Field, tc.name)
 	}
-	assert.Zero(t, queries.Load(), "every refusal comes before any query")
+	assert.Empty(t, rec.stmt, "every refusal comes before any query")
 
 	_, err = ListAudit(ctx, nil, ListAuditParams{})
 	require.EqualError(t, err, "flywheel: ListAudit: db is nil")
