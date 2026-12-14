@@ -322,7 +322,9 @@ func maintenanceSQLSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		db := open(t)
 		base := maintenanceBase()
-		seedOldTerminalJobs(t, db, DefaultCountCap+1, base)
+		// Half again the cap, so a planner's estimate shows above the floor of
+		// cap plus one the count raises it to.
+		seedOldTerminalJobs(t, db, DefaultCountCap*3/2, base)
 		if db.Name() == "postgres" {
 			require.NoError(t, db.Exec(`ANALYZE jobs`).Error)
 		}
@@ -333,7 +335,7 @@ func maintenanceSQLSuite(t *testing.T, open dbOpener) {
 		assert.True(t, rows[0].Due.Capped)
 		assert.EqualValues(t, DefaultCountCap, rows[0].Due.N)
 		if db.Name() == "postgres" {
-			assert.GreaterOrEqual(t, rows[0].Due.Estimate, int64(DefaultCountCap+1))
+			assert.Greater(t, rows[0].Due.Estimate, int64(DefaultCountCap+1), "the planner's estimate, read from EXPLAIN")
 		} else {
 			assert.Zero(t, rows[0].Due.Estimate, "SQLite has no estimate")
 		}
