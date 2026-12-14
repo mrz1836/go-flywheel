@@ -356,135 +356,17 @@ func cursorAfter(sortBy JobSort, job jobRow) queryCursor {
 	return c
 }
 
-// applyJobFilter narrows stmt, a statement on jobs, to the jobs q matches. Every
-// column is qualified with jobs., so a statement that joins another table, or
-// selects from one in a subquery, never resolves a name to it. q must have
-// passed validateJobFilter.
-//
-// States, and the predicates a partial index carries, are spelled as SQL
-// literals rather than bound: a planner may use a partial index only when it can
-// prove the query's predicate implies the index's, which it cannot through a
-// bound value (see liveStatesSQL). The states are validated JobState values, so
-// inlining them carries no injection risk. Every value a caller supplies
-// otherwise is bound, and the created window is bound as id values, so a host
-// whose id column is a uuid compares it as one.
+// applyJobFilter narrows stmt, a GORM statement on jobs, to the jobs q matches:
+// jobFilterConds' conditions as one Where, with GORM's ? placeholders and the
+// same values in the same order. It is the job filter for a statement still
+// built with GORM. q must have passed validateJobFilter.
 func applyJobFilter(stmt *gorm.DB, q JobQuery, dialect string) *gorm.DB {
-	if states := distinctStates(q.States); len(states) == 1 {
-		stmt = stmt.Where("jobs.state = '" + string(states[0]) + "'")
-	} else if len(states) > 1 {
-		quoted := make([]string, len(states))
-		for i, s := range states {
-			quoted[i] = "'" + string(s) + "'"
-		}
-		stmt = stmt.Where("jobs.state IN (" + strings.Join(quoted, ", ") + ")")
+	var a sqlArgs
+	conds := jobFilterConds(&a, q, Dialect(dialect))
+	if len(conds) == 0 {
+		return stmt
 	}
-	if len(q.IDs) > 0 {
-		stmt = stmt.Where("jobs.id IN ?", q.IDs)
-	}
-	if len(q.Kinds) > 0 {
-		stmt = stmt.Where("jobs.kind IN ?", q.Kinds)
-	}
-	if len(q.Queues) > 0 {
-		stmt = stmt.Where("jobs.queue IN ?", q.Queues)
-	}
-	if q.ParentJobID != "" {
-		stmt = stmt.Where("jobs.parent_job_id = ?", q.ParentJobID)
-	}
-	if q.PriorityMin != nil {
-		stmt = stmt.Where("jobs.priority >= ?", *q.PriorityMin)
-	}
-	if q.PriorityMax != nil {
-		stmt = stmt.Where("jobs.priority <= ?", *q.PriorityMax)
-	}
-	if q.AttemptMin != nil {
-		stmt = stmt.Where("jobs.attempt >= ?", *q.AttemptMin)
-	}
-	if q.AttemptMax != nil {
-		stmt = stmt.Where("jobs.attempt <= ?", *q.AttemptMax)
-	}
-	if !q.CreatedFrom.IsZero() {
-		stmt = stmt.Where("jobs.id >= ?", idFloor(q.CreatedFrom))
-	}
-	if !q.CreatedTo.IsZero() {
-		stmt = stmt.Where("jobs.id < ?", idFloor(q.CreatedTo))
-	}
-	if !q.ScheduledFrom.IsZero() {
-		stmt = stmt.Where("jobs.scheduled_at >= ?", q.ScheduledFrom)
-	}
-	if !q.ScheduledTo.IsZero() {
-		stmt = stmt.Where("jobs.scheduled_at < ?", q.ScheduledTo)
-	}
-	if !q.FinalizedFrom.IsZero() {
-		stmt = stmt.Where("jobs.finalized_at >= ?", q.FinalizedFrom)
-	}
-	if !q.FinalizedTo.IsZero() {
-		stmt = stmt.Where("jobs.finalized_at < ?", q.FinalizedTo)
-	}
-	if len(q.Tags) > 0 {
-		stmt = applyTagFilter(stmt, q.Tags, dialect)
-	}
-	if len(q.ArgsContains) > 0 {
-		stmt = stmt.Where("jobs.args @> CAST(? AS jsonb)", string(q.ArgsContains))
-	}
-	if len(q.MetadataContains) > 0 {
-		stmt = stmt.Where("jobs.metadata @> CAST(? AS jsonb)", string(q.MetadataContains))
-	}
-	if len(q.ErrorClasses) > 0 || q.Fingerprint != "" || q.ErrorContains != "" {
-		stmt = applyLatestRunFilter(stmt, q)
-	}
-	return stmt
-}
-
-// likeEscaper escapes the characters LIKE treats as special, so a text search
-// matches the text as written under ESCAPE '\'.
-//
-//nolint:gochecknoglobals // a stateless replacer, built once
-var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-
-// applyLatestRunFilter matches a job by the run of the attempt it names: one
-// EXISTS whose every condition applies to that one row, found through
-// job_runs_job_attempt, so a candidate costs one index probe and a job with no
-// run matches nothing. Its alias, lr, is its own: a page's statement already
-// joins the same run as r.
-func applyLatestRunFilter(stmt *gorm.DB, q JobQuery) *gorm.DB {
-	conds := []string{"lr.job_id = jobs.id", "lr.attempt = jobs.attempt"}
-	var args []any
-	if len(q.ErrorClasses) > 0 {
-		classes := make([]string, len(q.ErrorClasses))
-		for i, c := range q.ErrorClasses {
-			classes[i] = string(c)
-		}
-		conds = append(conds, "lr.error_class IN ?")
-		args = append(args, classes)
-	}
-	if q.Fingerprint != "" {
-		conds = append(conds, "lr.error_fingerprint = ?")
-		args = append(args, q.Fingerprint)
-	}
-	if q.ErrorContains != "" {
-		conds = append(conds, `lr.error_message ILIKE ? ESCAPE '\'`)
-		args = append(args, "%"+likeEscaper.Replace(q.ErrorContains)+"%")
-	}
-	return stmt.Where("EXISTS (SELECT 1 FROM job_runs lr WHERE "+strings.Join(conds, " AND ")+")", args...)
-}
-
-// applyTagFilter matches a job carrying any of tags. On PostgreSQL each tag is a
-// one-element containment, the operator jobs_explore_tags' jsonb_path_ops serves,
-// beside the index's own predicate as a literal. SQLite has no such index: it
-// reads each candidate's tags with json_each.
-func applyTagFilter(stmt *gorm.DB, tags []string, dialect string) *gorm.DB {
-	if dialect == "postgres" {
-		conds := make([]string, len(tags))
-		args := make([]any, len(tags))
-		for i, tag := range tags {
-			one, _ := json.Marshal([]string{tag}) // a []string always encodes
-			conds[i] = "jobs.tags @> CAST(? AS jsonb)"
-			args[i] = string(one)
-		}
-		return stmt.Where("jobs.tags <> '[]'::jsonb").Where("("+strings.Join(conds, " OR ")+")", args...)
-	}
-	return stmt.Where("jobs.tags <> '[]'").
-		Where("EXISTS (SELECT 1 FROM json_each(jobs.tags) WHERE json_each.value IN ?)", tags)
+	return stmt.Where(rebindQuestion(strings.Join(conds, " AND ")), a.vals...)
 }
 
 // distinctStates returns states with each repeat dropped, in order.
