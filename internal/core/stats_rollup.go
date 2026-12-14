@@ -272,17 +272,23 @@ func aggregateWindow(ctx context.Context, db *gorm.DB, from, to time.Time, f sta
 		return out, fmt.Errorf("aggregate runs: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
+	var (
+		kind, queue, id, outcome    string
+		sup                         int64
+		jobState                    *string
+		duration, wait, cost        *int64
+		finished                    any
+		class, fingerprint, message *string
+	)
+	// One destination list for the whole window: built per row, the variadic
+	// slice an interface's Scan takes escapes, an allocation for every run. Scan
+	// sets each destination afresh, a nullable one to nil or a new value.
+	dest := []any{
+		&kind, &queue, &id, &outcome, &sup, &jobState, &duration, &wait, &cost,
+		&finished, &class, &fingerprint, &message,
+	}
 	for rows.Next() {
-		var (
-			kind, queue, id, outcome    string
-			sup                         int64
-			jobState                    *string
-			duration, wait, cost        *int64
-			finished                    any
-			class, fingerprint, message *string
-		)
-		if err := rows.Scan(&kind, &queue, &id, &outcome, &sup, &jobState, &duration, &wait, &cost,
-			&finished, &class, &fingerprint, &message); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return out, fmt.Errorf("aggregate runs: scan: %w", err)
 		}
 		g := statsGroup{Kind: kind, Queue: queue}
@@ -1309,13 +1315,14 @@ func unloggedRunsIn(ctx context.Context, ex Executor, first, last string, hours 
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	var ids []string
+	var (
+		ids      []string
+		id       string
+		finished time.Time
+	)
+	dest := []any{&id, &finished} // one list for every row (see queryStrings)
 	for rows.Next() {
-		var (
-			id       string
-			finished time.Time
-		)
-		if err := rows.Scan(&id, &finished); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		ids = append(ids, id)
@@ -1465,10 +1472,15 @@ func readRunTimes(ctx context.Context, ex Executor, query string, args ...any) (
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	var out []runTimes
+	var (
+		out []runTimes
+		r   runTimes
+	)
+	// One list for every row (see queryStrings); Scan sets FinishedAt to nil or
+	// to a new time each row, so each appended copy keeps its own.
+	dest := []any{&r.ID, &r.StartedAt, &r.FinishedAt, &r.CreatedAt}
 	for rows.Next() {
-		var r runTimes
-		if err := rows.Scan(&r.ID, &r.StartedAt, &r.FinishedAt, &r.CreatedAt); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

@@ -449,10 +449,13 @@ func runFinishKeys(ctx context.Context, ex Executor, jobIDs []string) ([]runFini
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	var keys []runFinishKey
+	var (
+		keys []runFinishKey
+		k    runFinishKey
+	)
+	dest := []any{&k.FinishedAt, &k.ID} // one list for every row (see queryStrings)
 	for rows.Next() {
-		var k runFinishKey
-		if err := rows.Scan(&k.FinishedAt, &k.ID); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		keys = append(keys, k)
