@@ -158,7 +158,11 @@ type JobTreeResult struct {
 // served by jobs_parent_state, so a fan-out of any width costs what the bounds
 // allow and never more.
 func JobTree(ctx context.Context, db *gorm.DB, rootJobID string, p JobTreeParams) (JobTreeResult, error) {
-	root, err := findJobView(ctx, db, rootJobID)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return JobTreeResult{}, fmt.Errorf("flywheel: job tree: %w", err)
+	}
+	root, err := findJobView(ctx, ex, rootJobID)
 	if errors.Is(err, ErrJobNotFound) {
 		return JobTreeResult{}, ErrJobNotFound
 	}

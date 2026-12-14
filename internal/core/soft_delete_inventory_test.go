@@ -65,6 +65,11 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"periodic_controls.go historyJobsSQL": {
 			unscoped: "a fire of a soft-deleted job still happened; its state is reported",
 		},
+		"read.go CountActiveJobs":  {filters: true},
+		"read.go ListActiveByKind": {filters: true},
+		"read.go ListJobs":         {filters: true},
+		"read.go Overview":         {filters: true},
+		"read.go findJobViewSQL":   {filters: true},
 		"replay.go activeKeyHeld": {
 			unscoped: "jobs_unique_active_key has no deleted_at condition, so a soft-deleted holder still blocks",
 		},
