@@ -18,7 +18,10 @@ import (
 // from internal/core or internal/node must be reachable through the facade.
 //
 //nolint:gochecknoglobals // shared expectation fixture
-var facadeExempt = map[string]string{}
+var facadeExempt = map[string]string{
+	"BridgeGORM": "the bridge from a GORM handle to an executor that the node registry runs its statements " +
+		"through; it is for go-flywheel's own packages, not a host's",
+}
 
 // exportedDecls returns the exported top-level names declared in dir's non-test
 // Go files: functions (not methods), types, constants, and variables.

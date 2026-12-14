@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -231,17 +233,26 @@ func insertCompetingPeriodic(t *testing.T, db *gorm.DB, slug string) {
 	).Error)
 }
 
-// afterPeriodicLookupMiss runs fn once, right after the first job_periodics read
-// that finds nothing. It is the deterministic form of a race: a second host's
-// insert lands in the window between UpsertPeriodic's lookup and its own insert.
+// periodicInsertPrefix is how an insert into job_periodics begins, as
+// normalizeSQL renders it.
+const periodicInsertPrefix = "INSERT INTO job_periodics"
+
+// periodicReadSQL matches a read of job_periodics, as normalizeSQL renders it.
+var periodicReadSQL = regexp.MustCompile(`^SELECT .* FROM job_periodics\b`)
+
+// afterPeriodicLookupMiss runs fn once, right before the first insert into
+// job_periodics: the moment after UpsertPeriodic's lookup found nothing. It is
+// the deterministic form of a race: a second host's insert lands in the window
+// between UpsertPeriodic's lookup and its own insert.
 func afterPeriodicLookupMiss(t *testing.T, db *gorm.DB, fn func()) {
 	t.Helper()
 	var fired atomic.Bool
-	require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:after_periodic_miss", func(tx *gorm.DB) {
-		if tx.Statement.Table == "job_periodics" && errors.Is(tx.Error, gorm.ErrRecordNotFound) && fired.CompareAndSwap(false, true) {
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if strings.HasPrefix(normalizeSQL(query), periodicInsertPrefix) && fired.CompareAndSwap(false, true) {
 			fn()
 		}
-	}))
+		return nil
+	}})
 }
 
 // TestUpsertPeriodicAdoptsARowInsertedConcurrently proves an upsert that loses
@@ -279,11 +290,12 @@ func TestUpsertPeriodicReportsARowRemovedMidUpsert(t *testing.T) {
 	ctx := context.Background()
 
 	var deleteNext atomic.Bool
-	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:delete_before_reread", func(tx *gorm.DB) {
-		if tx.Statement.Table == "job_periodics" && deleteNext.CompareAndSwap(true, false) {
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if periodicReadSQL.MatchString(normalizeSQL(query)) && deleteNext.CompareAndSwap(true, false) {
 			require.NoError(t, db.Exec(`DELETE FROM job_periodics WHERE slug = ?`, "p").Error)
 		}
-	}))
+		return nil
+	}})
 	afterPeriodicLookupMiss(t, db, func() {
 		insertCompetingPeriodic(t, db, "p")
 		deleteNext.Store(true)
@@ -297,20 +309,22 @@ func TestUpsertPeriodicReportsARowRemovedMidUpsert(t *testing.T) {
 // TestInsertPeriodicReportsWhetherItLanded and its PostgreSQL mirror: the first
 // insert of a slug lands and the second is skipped, and each says which. The
 // fixes that rely on the flag — UpsertPeriodic's adopt path and the reconcile's
-// warn-once — rest on GORM counting a single-struct conflict insert exactly.
+// warn-once — rest on the insert's affected-row count being exact.
 func assertInsertPeriodicReportsWhetherItLanded(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	spec := PeriodicSpec{Slug: "landed", Kind: "test.landed", Every: time.Minute, Active: true}
+	ex, err := bridgeGORM(db)
+	require.NoError(t, err)
 
-	first, inserted, err := insertPeriodic(ctx, db, spec, PeriodicDeclared, now)
+	first, inserted, err := insertPeriodic(ctx, ex, spec, PeriodicDeclared, now)
 	require.NoError(t, err)
 	assert.True(t, inserted, "the first insert of a slug lands")
 	assert.NotEmpty(t, first.ID)
 
 	spec.Kind = "test.second"
-	lost, inserted, err := insertPeriodic(ctx, db, spec, PeriodicDeclared, now)
+	lost, inserted, err := insertPeriodic(ctx, ex, spec, PeriodicDeclared, now)
 	require.NoError(t, err, "a skipped insert is not an error")
 	assert.False(t, inserted, "the second insert of the slug is skipped and says so")
 	assert.Equal(t, jobPeriodicRow{}, lost, "a skipped insert returns no row: the one it built does not exist")

@@ -155,9 +155,11 @@ type jobPeriodicRow struct {
 	NextRunAt       time.Time      `gorm:"column:next_run_at;not null"`
 	LastEnqueuedAt  *time.Time     `gorm:"column:last_enqueued_at"`
 	// IsActive is a pointer, not a bool, so a definition can be inserted inactive:
-	// GORM substitutes a tag's parsed default for a zero value on create, so a bool
-	// with default:true could never be written false. A nil IsActive still takes
-	// the default. The column — NOT NULL DEFAULT true — is unchanged.
+	// a nil IsActive is written as the column's default, true, and only a pointer
+	// to false writes false. The runtime's insert (insertPeriodicRow) writes it so,
+	// and so does a GORM create of the row, which substitutes a tag's parsed
+	// default for a zero value: a bool with default:true could never be written
+	// false through it. The column — NOT NULL DEFAULT true — is unchanged.
 	IsActive *bool `gorm:"column:is_active;not null;default:true"`
 	// Source is the path that last wrote the definition: a PeriodicSource, or
 	// empty on a row an older binary wrote.

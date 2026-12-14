@@ -282,6 +282,17 @@ func bridgeGORM(db *gorm.DB) (Executor, error) {
 	return withSQLiteTimes(&gormBridge{sqlExecutor: &sqlExecutor{conn: pool, dialect: d}, db: db}), nil
 }
 
+// BridgeGORM returns the executor the runtime runs a GORM handle's statements
+// on (bridgeGORM): its statements go to db's connection pool, bypassing GORM's
+// callbacks, join db's transaction when db is one, and bind times as text on
+// SQLite. It never begins a transaction of its own.
+//
+// It exists for go-flywheel's own packages outside the core, such as the node
+// registry, which reach the core only through its exported names. Being under
+// internal/, it is out of reach of every other module, and the root package
+// does not forward it.
+func BridgeGORM(db *gorm.DB) (Executor, error) { return bridgeGORM(db) }
+
 // gormBridge is the executor bridgeGORM returns: the database/sql adapter over
 // a GORM handle's connection pool, holding the handle it came from.
 type gormBridge struct {

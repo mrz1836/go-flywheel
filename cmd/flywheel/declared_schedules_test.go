@@ -4,26 +4,33 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/internal/stmthook"
 	"github.com/mrz1836/go-flywheel/workers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
 
+// periodicReadSQL matches a read of job_periodics, as stmthook.Normalize
+// renders it.
+var periodicReadSQL = regexp.MustCompile(`^SELECT .* FROM job_periodics\b`)
+
 // failPeriodicReads makes every read of job_periodics through db fail, leaving
-// every other query alone.
+// every other statement alone.
 func failPeriodicReads(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:fail_periodic_reads", func(tx *gorm.DB) {
-		if tx.Statement.Table == "job_periodics" {
-			_ = tx.AddError(errors.New("injected job_periodics read failure"))
+	stmthook.Install(t, db, stmthook.Hook{Before: func(_ context.Context, query string, _ []any) error {
+		if periodicReadSQL.MatchString(stmthook.Normalize(query)) {
+			return errors.New("injected job_periodics read failure")
 		}
-	}))
+		return nil
+	}})
 }
 
 // cliTestDriver returns a SQLite Driver over db without the pragma check, for a

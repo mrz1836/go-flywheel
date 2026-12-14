@@ -2,16 +2,17 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/robfig/cron/v3"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // PausePeriodic holds a periodic definition by slug: from the next tick it
@@ -57,20 +58,21 @@ func PausePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 		return err
 	}
 	now := models.ClockFrom(ctx).Now(ctx)
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		row, err := lockPeriodic(tx, slug)
+	err = gormTx(ctx, db, func(ex Executor) error {
+		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil || row.PausedAt != nil {
 			return err
 		}
-		if err := tx.Model(&jobPeriodicRow{}).Where("id = ?", row.ID).Updates(map[string]any{
+		if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
 			"paused_at":      now,
 			"paused_by_type": string(actor.Type),
 			"paused_by_id":   actor.ID,
 			"paused_reason":  actor.Reason,
 			"updated_at":     now,
-		}).Error; err != nil {
+		}); err != nil {
 			return err
 		}
+		tx, _ := gormHandleOf(ex)
 		return recordAudit(ctx, tx, actor, now,
 			[]auditChange{{target: AuditTargetPeriodic, targetID: slug, action: AuditPaused}})
 	})
@@ -121,8 +123,8 @@ func ResumePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 		return err
 	}
 	now := models.ClockFrom(ctx).Now(ctx)
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		row, err := lockPeriodic(tx, slug)
+	err = gormTx(ctx, db, func(ex Executor) error {
+		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil || row.PausedAt == nil {
 			return err
 		}
@@ -130,16 +132,17 @@ func ResumePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 		if err != nil {
 			return err
 		}
-		if err := tx.Model(&jobPeriodicRow{}).Where("id = ?", row.ID).Updates(map[string]any{
+		if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
 			"paused_at":      nil,
 			"paused_by_type": "",
 			"paused_by_id":   "",
 			"paused_reason":  "",
 			"next_run_at":    nextRun,
 			"updated_at":     now,
-		}).Error; err != nil {
+		}); err != nil {
 			return err
 		}
+		tx, _ := gormHandleOf(ex)
 		return recordAudit(ctx, tx, actor, now,
 			[]auditChange{{target: AuditTargetPeriodic, targetID: slug, action: AuditResumed}})
 	})
@@ -179,8 +182,8 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 		return "", err
 	}
 	var id string
-	err = c.WriteDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		row, err := lockPeriodic(tx, slug)
+	err = gormTx(ctx, c.WriteDB(), func(ex Executor) error {
+		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil {
 			return err
 		}
@@ -189,6 +192,9 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 			payload = []byte("{}")
 		}
 		now := models.ClockFrom(ctx).Now(ctx)
+		// The job joins the transaction through its GORM handle, which is also
+		// what an InsertHook sees as the insert's InsertOpts.Tx.
+		tx, _ := gormHandleOf(ex)
 		jobID, collided, err := c.insert(ctx, row.Kind, payload, InsertOpts{Tx: tx, Queue: row.Queue, ScheduleAt: &now},
 			insertOrigin{source: InsertSourcePeriodic, periodicSlug: slug})
 		if err != nil {
@@ -201,11 +207,11 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 		if err != nil {
 			return err
 		}
-		if err := tx.Model(&jobPeriodicRow{}).Where("id = ?", row.ID).Updates(map[string]any{
+		if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
 			"last_enqueued_at": now,
 			"updated_at":       now,
-			"recent_jobs":      history,
-		}).Error; err != nil {
+			"recent_jobs":      jsonOrNull(history),
+		}); err != nil {
 			return err
 		}
 		id = jobID
@@ -223,12 +229,12 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 	}
 }
 
-// lockPeriodic reads slug's definition inside tx, under FOR UPDATE on
-// PostgreSQL so a concurrent pause, resume, or fire waits for this one. SQLite
-// has no row lock and needs none: its writers are already serialized, the same
-// idiom lockBucket uses. A missing definition is ErrPeriodicNotFound.
-func lockPeriodic(tx *gorm.DB, slug string) (jobPeriodicRow, error) {
-	row, found, err := lockPeriodicWhere(tx, "slug = ?", slug)
+// lockPeriodic reads slug's definition on ex, a transaction, under FOR UPDATE
+// on PostgreSQL so a concurrent pause, resume, or fire waits for this one.
+// SQLite has no row lock and needs none: its writers are already serialized,
+// the same idiom lockBucket uses. A missing definition is ErrPeriodicNotFound.
+func lockPeriodic(ctx context.Context, ex Executor, slug string) (jobPeriodicRow, error) {
+	row, found, err := lockPeriodicWhere(ctx, ex, periodicBySlugSQL, slug)
 	switch {
 	case err != nil:
 		return jobPeriodicRow{}, err
@@ -239,21 +245,28 @@ func lockPeriodic(tx *gorm.DB, slug string) (jobPeriodicRow, error) {
 	}
 }
 
-// lockPeriodicWhere reads the definition query and arg select inside tx, locked
-// as lockPeriodic locks it, reporting a missing one as found == false.
-func lockPeriodicWhere(tx *gorm.DB, query string, arg any) (jobPeriodicRow, bool, error) {
-	q := quietMissing(tx).Where(query, arg)
-	if tx.Name() == "postgres" {
-		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+// lockPeriodicByID reads the definition id on ex, locked as lockPeriodic locks
+// it, reporting a missing one as found == false.
+func lockPeriodicByID(ctx context.Context, ex Executor, id string) (jobPeriodicRow, bool, error) {
+	return lockPeriodicWhere(ctx, ex, periodicByIDSQL, id)
+}
+
+// lockPeriodicWhere runs query, a read of one definition by arg, on ex, with
+// FOR UPDATE appended on PostgreSQL, reporting a missing definition as
+// found == false.
+func lockPeriodicWhere(ctx context.Context, ex Executor, query string, arg any) (jobPeriodicRow, bool, error) {
+	if dialectOf(ex) == DialectPostgres {
+		query += " FOR UPDATE"
 	}
-	var row jobPeriodicRow
-	if err := q.First(&row).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return jobPeriodicRow{}, false, nil
-		}
+	row, err := scanPeriodicRow(ex.QueryRow(ctx, query, arg).Scan)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return jobPeriodicRow{}, false, nil
+	case err != nil:
 		return jobPeriodicRow{}, false, err
+	default:
+		return row, true, nil
 	}
-	return row, true, nil
 }
 
 // PeriodicHistorySize is how many of its latest fires a periodic definition
@@ -342,7 +355,11 @@ func PeriodicHistory(ctx context.Context, db *gorm.DB, slug string) ([]PeriodicF
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: PeriodicHistory: db is nil")
 	}
-	row, found, err := loadPeriodic(ctx, db, slug)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: periodic history %q: %w", slug, err)
+	}
+	row, found, err := loadPeriodic(ctx, ex, slug)
 	if err != nil {
 		return nil, err
 	}
@@ -360,24 +377,22 @@ func PeriodicHistory(ctx context.Context, db *gorm.DB, slug string) ([]PeriodicF
 		return history, nil
 	}
 
-	var jobs []jobRow
-	if err := db.WithContext(ctx).Unscoped().Model(&jobRow{}).Select("id", "state", "attempt").
-		Where("id IN ?", ids).Find(&jobs).Error; err != nil {
+	jobs, err := historyJobs(ctx, ex, ids)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: periodic history %q: read jobs: %w", slug, err)
 	}
 	byID := make(map[string]jobRow, len(jobs))
-	latest := make([][]any, 0, len(jobs))
+	latest := make([]jobRow, 0, len(jobs))
 	for _, job := range jobs {
 		byID[job.ID] = job
 		if job.Attempt > 0 {
-			latest = append(latest, []any{job.ID, job.Attempt})
+			latest = append(latest, job)
 		}
 	}
 	runs := make(map[string]jobRunRow, len(latest))
 	if len(latest) > 0 {
-		var rows []jobRunRow
-		if err := db.WithContext(ctx).Model(&jobRunRow{}).Select("job_id", "attempt", "outcome", "finished_at").
-			Where("(job_id, attempt) IN ?", latest).Find(&rows).Error; err != nil {
+		rows, err := historyRuns(ctx, ex, latest)
+		if err != nil {
 			return nil, fmt.Errorf("flywheel: periodic history %q: read runs: %w", slug, err)
 		}
 		for _, run := range rows {
@@ -400,6 +415,75 @@ func PeriodicHistory(ctx context.Context, db *gorm.DB, slug string) ([]PeriodicF
 		}
 	}
 	return history, nil
+}
+
+// The reads behind PeriodicHistory, after the definition's own.
+const (
+	// historyJobsSQL reads the state and attempt of the fired jobs: %s is the
+	// parenthesized id list (bindList). It reaches soft-deleted jobs too: a fire
+	// of a job deleted since still happened, and its state is reported.
+	historyJobsSQL = `SELECT id, state, attempt FROM jobs WHERE id IN %s`
+	// historyRunsSQL reads the run of each job's latest attempt: %s is the
+	// parenthesized list of (job_id, attempt) pairs, one placeholder for each
+	// value. job_runs_job_attempt serves the lookup.
+	historyRunsSQL = `SELECT job_id, attempt, outcome, finished_at FROM job_runs WHERE (job_id, attempt) IN %s`
+)
+
+// historyJobs reads the id, state, and attempt of each job of ids that exists,
+// soft-deleted or not, on ex.
+func historyJobs(ctx context.Context, ex Executor, ids []string) ([]jobRow, error) {
+	var args sqlArgs
+	rows, err := ex.Query(ctx, fmt.Sprintf(historyJobsSQL, args.bindList(ids)), args.vals...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []jobRow
+	for rows.Next() {
+		var job jobRow
+		if err := rows.Scan(&job.ID, &job.State, &job.Attempt); err != nil {
+			return nil, err
+		}
+		out = append(out, job)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
+}
+
+// historyRuns reads the job id, attempt, outcome, and finish time of the run at
+// each of jobs' current attempt, on ex.
+func historyRuns(ctx context.Context, ex Executor, jobs []jobRow) ([]jobRunRow, error) {
+	var (
+		args  sqlArgs
+		pairs strings.Builder
+	)
+	pairs.WriteByte('(')
+	for i, job := range jobs {
+		if i > 0 {
+			pairs.WriteByte(',')
+		}
+		pairs.WriteString("(" + args.bind(job.ID) + "," + args.bind(job.Attempt) + ")")
+	}
+	pairs.WriteByte(')')
+	rows, err := ex.Query(ctx, fmt.Sprintf(historyRunsSQL, pairs.String()), args.vals...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []jobRunRow
+	for rows.Next() {
+		var run jobRunRow
+		if err := rows.Scan(&run.JobID, &run.Attempt, &run.Outcome, &run.FinishedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, run)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // resumedNextRun is the next_run_at a resume writes for row at now: row's own

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,7 +47,9 @@ func declaringScheduler(
 // exists.
 func periodicRowBySlug(t testing.TB, db *gorm.DB, slug string) (jobPeriodicRow, bool) {
 	t.Helper()
-	row, found, err := loadPeriodic(context.Background(), db, slug)
+	ex, err := bridgeGORM(db)
+	require.NoError(t, err)
+	row, found, err := loadPeriodic(context.Background(), ex, slug)
 	require.NoError(t, err)
 	return row, found
 }
@@ -61,20 +64,20 @@ func periodicIsActive(t testing.TB, db *gorm.DB, slug string) bool {
 }
 
 // failPeriodicInsert makes inserts of slug's row fail — every one, or only the
-// first when once is set — by adding an error ahead of GORM's create.
+// first when once is set — by failing the statement before it runs. The slug is
+// the insert's second bound value.
 func failPeriodicInsert(t testing.TB, db *gorm.DB, slug string, once bool) {
 	t.Helper()
 	var fired atomic.Bool
-	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:fail_insert_"+slug, func(tx *gorm.DB) {
-		row, ok := tx.Statement.Dest.(*jobPeriodicRow)
-		if !ok || row.Slug != slug {
-			return
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, args []any) error {
+		if !strings.HasPrefix(normalizeSQL(query), periodicInsertPrefix) || len(args) < 2 || args[1] != slug {
+			return nil
 		}
 		if once && !fired.CompareAndSwap(false, true) {
-			return
+			return nil
 		}
-		_ = tx.AddError(fmt.Errorf("injected insert failure for %q", slug))
-	}))
+		return fmt.Errorf("injected insert failure for %q", slug)
+	}})
 }
 
 // activityIntervals maps each activity the Scheduler would run to its cadence.
@@ -627,11 +630,12 @@ func TestReconcilePeriodicsLosingTheInsertRaceStaysSilent(t *testing.T) {
 	s := declaringScheduler(t, db, h, 0, declaredSpec("p"))
 
 	var fired atomic.Bool
-	require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:after_reconcile_read", func(tx *gorm.DB) {
-		if tx.Statement.Table == "job_periodics" && fired.CompareAndSwap(false, true) {
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if strings.HasPrefix(normalizeSQL(query), periodicInsertPrefix) && fired.CompareAndSwap(false, true) {
 			insertCompetingPeriodic(t, db, "p")
 		}
-	}))
+		return nil
+	}})
 
 	n, err := s.ReconcilePeriodics(context.Background())
 	require.NoError(t, err)
