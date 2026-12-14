@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -121,6 +123,10 @@ func ErrorGroups(ctx context.Context, db *gorm.DB, p ErrorGroupsParams) (ErrorGr
 			fmt.Sprintf("requires a window of at most %s", maxHourlyWindow))
 	}
 
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return ErrorGroupsResult{}, fmt.Errorf("flywheel: ErrorGroups: %w", err)
+	}
 	progress, _, err := readStatsProgress(ctx, db)
 	if err != nil {
 		return ErrorGroupsResult{}, fmt.Errorf("flywheel: ErrorGroups: %w", err)
@@ -129,7 +135,7 @@ func ErrorGroups(ctx context.Context, db *gorm.DB, p ErrorGroupsParams) (ErrorGr
 	if err := fitRawSpan(ctx, db, []*windowPlan{&plan}, progress, p.MaxRawSpan); err != nil {
 		return ErrorGroupsResult{}, fmt.Errorf("flywheel: ErrorGroups: %w", err)
 	}
-	merged, err := windowErrorGroups(ctx, db, plan, p)
+	merged, err := windowErrorGroups(ctx, db, ex, plan, p)
 	if err != nil {
 		return ErrorGroupsResult{}, fmt.Errorf("flywheel: ErrorGroups: %w", err)
 	}
@@ -150,7 +156,7 @@ func ErrorGroups(ctx context.Context, db *gorm.DB, p ErrorGroupsParams) (ErrorGr
 	if limit := readLimit(p.Limit, defaultErrorGroupsLimit); len(groups) > limit {
 		groups = groups[:limit]
 	}
-	if err := settleSightings(ctx, db, groups, p.To); err != nil {
+	if err := settleSightings(ctx, ex, groups, p.To); err != nil {
 		return ErrorGroupsResult{}, fmt.Errorf("flywheel: ErrorGroups: %w", err)
 	}
 
@@ -177,10 +183,11 @@ func ErrorGroups(ctx context.Context, db *gorm.DB, p ErrorGroupsParams) (ErrorGr
 }
 
 // windowErrorGroups merges a planned window's error groups: each raw segment
-// aggregated from job_runs, and the rolled hours read from
-// job_error_groups_hourly, filtered by p's kind and fingerprint.
+// aggregated from job_runs on db, and the rolled hours read from
+// job_error_groups_hourly on ex, db's executor, filtered by p's kind and
+// fingerprint.
 func windowErrorGroups(
-	ctx context.Context, db *gorm.DB, plan windowPlan, p ErrorGroupsParams,
+	ctx context.Context, db *gorm.DB, ex Executor, plan windowPlan, p ErrorGroupsParams,
 ) (map[errorGroupKey]*errorGroupAgg, error) {
 	merged := map[errorGroupKey]*errorGroupAgg{}
 	add := func(key errorGroupKey, g *errorGroupAgg) {
@@ -204,7 +211,7 @@ func windowErrorGroups(
 		}
 	}
 	if plan.rolledFrom.Before(plan.rolledTo) {
-		if err := loadErrorGroupHours(ctx, db, plan.rolledFrom, plan.rolledTo, p.Kind, p.Fingerprint, add); err != nil {
+		if err := loadErrorGroupHours(ctx, ex, plan.rolledFrom, plan.rolledTo, p.Kind, p.Fingerprint, add); err != nil {
 			return nil, err
 		}
 	}
@@ -214,38 +221,44 @@ func windowErrorGroups(
 // loadErrorGroupHours reads the stored error groups of the hours in [from, to),
 // filtered, and hands each row to add as a one-hour aggregate whose first and
 // last runs carry the start of the hour until their finish times are read. It
-// scans by hand, as loadRolledHours does, and is one primary-key range read.
+// scans by hand, as loadRolledHours does, and is one primary-key range read, on
+// ex.
 func loadErrorGroupHours(
-	ctx context.Context, db *gorm.DB, from, to time.Time, kind, fingerprint string,
+	ctx context.Context, ex Executor, from, to time.Time, kind, fingerprint string,
 	add func(errorGroupKey, *errorGroupAgg),
 ) error {
+	var a sqlArgs
 	query := `SELECT bucket_start_unix, kind, fingerprint, error_class, failures, discarded, first_run_id, ` +
-		`last_run_id, sample_message FROM job_error_groups_hourly WHERE bucket_start_unix >= ? AND bucket_start_unix < ?`
-	args := []any{from.Unix(), to.Unix()}
+		`last_run_id, sample_message FROM job_error_groups_hourly WHERE bucket_start_unix >= ` + a.bind(from.Unix()) +
+		` AND bucket_start_unix < ` + a.bind(to.Unix())
 	if kind != "" {
-		query += ` AND kind = ?`
-		args = append(args, kind)
+		query += ` AND kind = ` + a.bind(kind)
 	}
 	if fingerprint != "" {
-		query += ` AND fingerprint = ?`
-		args = append(args, fingerprint)
+		query += ` AND fingerprint = ` + a.bind(fingerprint)
 	}
-	rows, err := db.WithContext(ctx).Raw(query+` ORDER BY bucket_start_unix`, args...).Rows()
+	rows, err := ex.Query(ctx, query+` ORDER BY bucket_start_unix`, a.vals...)
 	if err != nil {
 		return fmt.Errorf("read error groups: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
+	var (
+		bucket      int64
+		key         errorGroupKey
+		row         errorGroupAgg
+		first, last *string
+	)
+	// One destination list for the read; each row's aggregate is a copy of the
+	// columns it scanned, its runs and hours set from the row.
+	dest := []any{
+		&bucket, &key.Kind, &key.Fingerprint, &row.ErrorClass, &row.Failures, &row.Discarded,
+		&first, &last, &row.Sample,
+	}
 	for rows.Next() {
-		var (
-			bucket      int64
-			key         errorGroupKey
-			g           errorGroupAgg
-			first, last *string
-		)
-		if err := rows.Scan(&bucket, &key.Kind, &key.Fingerprint, &g.ErrorClass, &g.Failures, &g.Discarded,
-			&first, &last, &g.Sample); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return fmt.Errorf("read error groups: scan: %w", err)
 		}
+		g := row
 		hour := unixHour(bucket)
 		g.Kind, g.Fingerprint = key.Kind, key.Fingerprint
 		g.First, g.Last = runRef{At: hour, ID: deref(first)}, runRef{At: hour, ID: deref(last)}
@@ -255,30 +268,38 @@ func loadErrorGroupHours(
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("read error groups: %w", err)
 	}
-	return nil
+	return rows.Close()
 }
+
+// firstSightingSQL reads the earliest stored hour of one error group before a
+// bound, and that hour's first failing run: one probe of
+// job_error_groups_fingerprint.
+const firstSightingSQL = `SELECT bucket_start_unix, first_run_id FROM job_error_groups_hourly ` +
+	`WHERE kind = $1 AND fingerprint = $2 AND bucket_start_unix < $3 ORDER BY bucket_start_unix LIMIT 1`
 
 // settleSightings finishes each group's first and last sightings: it probes the
 // group's earliest retained rollup hour before to, then reads, in one statement,
 // the finish time of every run named only by its rollup hour, and keeps the
 // probed hour's first run when it is the earlier. A run retention has deleted
-// keeps the start of its hour.
-func settleSightings(ctx context.Context, db *gorm.DB, groups []*errorGroupAgg, to time.Time) error {
+// keeps the start of its hour. Every statement runs on ex.
+func settleSightings(ctx context.Context, ex Executor, groups []*errorGroupAgg, to time.Time) error {
 	probes := make([]runRef, len(groups))
 	probed := make([]bool, len(groups))
 	pending := map[string]struct{}{}
+	var (
+		bucket int64
+		first  *string
+	)
+	dest := []any{&bucket, &first}
 	for i, g := range groups {
-		var rows []struct {
-			BucketStartUnix int64
-			FirstRunID      *string
-		}
-		if err := db.WithContext(ctx).Raw(`SELECT bucket_start_unix, first_run_id FROM job_error_groups_hourly `+
-			`WHERE kind = ? AND fingerprint = ? AND bucket_start_unix < ? ORDER BY bucket_start_unix LIMIT 1`,
-			g.Kind, g.Fingerprint, to.Unix()).Scan(&rows).Error; err != nil {
+		// A group with no stored hour before to has nothing to probe: no row.
+		err := ex.QueryRow(ctx, firstSightingSQL, g.Kind, g.Fingerprint, to.Unix()).Scan(dest...)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
 			return fmt.Errorf("probe first sighting: %w", err)
-		}
-		if len(rows) == 1 && deref(rows[0].FirstRunID) != "" {
-			probes[i], probed[i] = runRef{At: unixHour(rows[0].BucketStartUnix), ID: *rows[0].FirstRunID}, true
+		case deref(first) != "":
+			probes[i], probed[i] = runRef{At: unixHour(bucket), ID: *first}, true
 			pending[probes[i].ID] = struct{}{}
 		}
 		for _, ref := range []runRef{g.First, g.Last} {
@@ -287,7 +308,7 @@ func settleSightings(ctx context.Context, db *gorm.DB, groups []*errorGroupAgg, 
 			}
 		}
 	}
-	finished, err := runFinishTimes(ctx, db, pending)
+	finished, err := runFinishTimes(ctx, ex, pending)
 	if err != nil {
 		return err
 	}
@@ -310,8 +331,8 @@ func settleSightings(ctx context.Context, db *gorm.DB, groups []*errorGroupAgg, 
 }
 
 // runFinishTimes reads the finish time of each run in ids that is still kept,
-// in UTC.
-func runFinishTimes(ctx context.Context, db *gorm.DB, ids map[string]struct{}) (map[string]time.Time, error) {
+// in UTC, on ex: one primary-key read, the ids one placeholder each.
+func runFinishTimes(ctx context.Context, ex Executor, ids map[string]struct{}) (map[string]time.Time, error) {
 	out := make(map[string]time.Time, len(ids))
 	if len(ids) == 0 {
 		return out, nil
@@ -321,17 +342,34 @@ func runFinishTimes(ctx context.Context, db *gorm.DB, ids map[string]struct{}) (
 		list = append(list, id)
 	}
 	sort.Strings(list)
-	var rows []jobRunRow
-	if err := db.WithContext(ctx).Model(&jobRunRow{}).Select("id, finished_at").Where("id IN ?", list).
-		Find(&rows).Error; err != nil {
+	var a sqlArgs
+	rows, err := ex.Query(ctx, `SELECT id, finished_at FROM job_runs WHERE id IN `+a.bindList(list), a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("read sighting times: %w", err)
 	}
-	for _, r := range rows {
-		if r.FinishedAt != nil {
-			out[r.ID] = r.FinishedAt.UTC()
+	defer func() { _ = rows.Close() }()
+	var (
+		id       string
+		finished any
+	)
+	dest := []any{&id, &finished}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, fmt.Errorf("read sighting times: scan: %w", err)
 		}
+		if finished == nil {
+			continue
+		}
+		at, err := scannedTime(finished)
+		if err != nil {
+			return nil, fmt.Errorf("read sighting times: %w", err)
+		}
+		out[id] = at
 	}
-	return out, nil
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read sighting times: %w", err)
+	}
+	return out, rows.Close()
 }
 
 // deref returns *s, or "" for nil.
