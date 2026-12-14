@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -219,12 +220,16 @@ func QueryJobs(ctx context.Context, db *gorm.DB, q JobQuery) (JobPage, error) {
 		return JobPage{}, err
 	}
 	limit := readLimit(q.Limit, defaultQueryLimit)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return JobPage{}, fmt.Errorf("flywheel: query jobs: %w", err)
+	}
 
 	var rows []jobListRow
 	if sortBy == JobSortFinished {
-		rows, err = finishedQueryRows(ctx, db, q, cursor, limit)
+		rows, err = finishedQueryRows(ctx, ex, q, cursor, limit)
 	} else {
-		rows, err = queryRows(ctx, db, q, sortBy, cursor, limit)
+		rows, err = queryRows(ctx, ex, q, sortBy, cursor, limit)
 	}
 	if err != nil {
 		return JobPage{}, fmt.Errorf("flywheel: query jobs: %w", err)
@@ -245,72 +250,119 @@ func QueryJobs(ctx context.Context, db *gorm.DB, q JobQuery) (JobPage, error) {
 	return page, nil
 }
 
-// jobListRow is one row of a QueryJobs page: the job's view columns and its
-// metadata, and its current attempt's run, every run column NULL when the job
-// has none.
+// jobListRow is one row of a page of jobs, read as jobListColumns: the job's
+// view columns and its metadata, and its current attempt's run, every run
+// column NULL when the job has none.
 type jobListRow struct {
-	Job           jobRow     `gorm:"embedded"`
-	RunID         *string    `gorm:"column:run_id"`
-	RunAttempt    *int       `gorm:"column:run_attempt"`
-	RunOutcome    *string    `gorm:"column:run_outcome"`
-	RunErrorClass *string    `gorm:"column:run_error_class"`
-	RunError      *string    `gorm:"column:run_error"`
-	RunStartedAt  *time.Time `gorm:"column:run_started_at"`
-	RunFinishedAt *time.Time `gorm:"column:run_finished_at"`
-	RunDurationMs *int       `gorm:"column:run_duration_ms"`
+	Job           jobRow
+	RunID         *string
+	RunAttempt    *int
+	RunOutcome    *string
+	RunErrorClass *string
+	RunError      *string
+	RunStartedAt  *time.Time
+	RunFinishedAt *time.Time
+	RunDurationMs *int
 }
 
-// jobListColumns is a QueryJobs page's select list: the JobView's columns and
-// the metadata, each qualified with jobs. so the joined run's columns of the same
-// name never capture it, and the run's summary. The error is cut in SQL to
-// maxRunErrorBytes characters, so a page never carries a run's whole message.
-func jobListColumns() []string {
-	view := jobViewColumns()
-	cols := make([]string, 0, len(view)+9)
-	for _, c := range view {
-		cols = append(cols, "jobs."+c)
+// jobListColumns is a page's select list, in the order jobListDest scans it:
+// the JobView's columns and the metadata, each qualified with jobs. so the
+// joined run's columns of the same name never capture it, and the run's
+// summary. The error is cut in SQL to maxRunErrorBytes characters, so a page
+// never carries a run's whole message.
+func jobListColumns() string {
+	var b strings.Builder
+	for _, c := range jobViewColumns() {
+		b.WriteString("jobs.")
+		b.WriteString(c)
+		b.WriteString(", ")
 	}
-	return append(cols, "jobs.metadata",
-		"r.id AS run_id", "r.attempt AS run_attempt", "r.outcome AS run_outcome",
-		"r.error_class AS run_error_class",
-		fmt.Sprintf("substr(r.error_message, 1, %d) AS run_error", maxRunErrorBytes),
-		"r.started_at AS run_started_at", "r.finished_at AS run_finished_at", "r.duration_ms AS run_duration_ms")
+	fmt.Fprintf(&b, "jobs.metadata, r.id AS run_id, r.attempt AS run_attempt, r.outcome AS run_outcome, "+
+		"r.error_class AS run_error_class, substr(r.error_message, 1, %d) AS run_error, "+
+		"r.started_at AS run_started_at, r.finished_at AS run_finished_at, r.duration_ms AS run_duration_ms",
+		maxRunErrorBytes)
+	return b.String()
 }
 
-// listStatement starts a page's statement: the jobs a filter narrows, each
-// joined to the run of the attempt it names, the join ListRunning makes.
-func listStatement(ctx context.Context, db *gorm.DB) *gorm.DB {
-	return db.WithContext(ctx).Model(&jobRow{}).
-		Select(jobListColumns()).
-		Joins("LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt")
+// jobListDest returns where a row selected as jobListColumns scans to: r's
+// fields, in the select list's order.
+func jobListDest(r *jobListRow) []any {
+	return append(jobViewDest(&r.Job), (*[]byte)(&r.Job.Metadata),
+		&r.RunID, &r.RunAttempt, &r.RunOutcome, &r.RunErrorClass, &r.RunError,
+		&r.RunStartedAt, &r.RunFinishedAt, &r.RunDurationMs)
+}
+
+// listPageSQL is a page's statement: the jobs where narrows, soft-deleted ones
+// left out, each joined to the run of the attempt it names (the join
+// ListRunning makes), in order, at most limit of them.
+func listPageSQL(where []string, order string, limit int) string {
+	var b strings.Builder
+	b.WriteString("SELECT ")
+	b.WriteString(jobListColumns())
+	b.WriteString(" FROM jobs LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE ")
+	for _, cond := range where {
+		b.WriteString(cond)
+		b.WriteString(" AND ")
+	}
+	b.WriteString("jobs.deleted_at IS NULL ORDER BY ")
+	b.WriteString(order)
+	b.WriteString(" LIMIT ")
+	b.WriteString(strconv.Itoa(limit))
+	return b.String()
+}
+
+// queryListRows runs query, a statement selecting jobListColumns, on ex and
+// returns every row it reads.
+func queryListRows(ctx context.Context, ex Executor, query string, args []any) ([]jobListRow, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []jobListRow
+		row jobListRow
+	)
+	// One destination list for every row: built in the loop, the variadic
+	// slice an interface's Scan takes escapes, an allocation per row.
+	dest := jobListDest(&row)
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // queryRows reads one page of the newest, oldest, or scheduled sort, and one row
 // more, which tells QueryJobs whether another page follows.
-func queryRows(ctx context.Context, db *gorm.DB, q JobQuery, sortBy JobSort, c *queryCursor, limit int) ([]jobListRow, error) {
-	stmt := applyJobFilter(listStatement(ctx, db), q, db.Name())
+func queryRows(ctx context.Context, ex Executor, q JobQuery, sortBy JobSort, c *queryCursor, limit int) ([]jobListRow, error) {
+	var a sqlArgs
+	where := jobFilterConds(&a, q, dialectOf(ex))
+	var order string
 	switch sortBy {
 	case JobSortOldest:
 		if c != nil {
-			stmt = stmt.Where("jobs.id > ?", c.ID)
+			where = append(where, "jobs.id > "+a.bind(c.ID))
 		}
-		stmt = stmt.Order("jobs.id ASC")
+		order = "jobs.id ASC"
 	case JobSortScheduled:
 		if c != nil {
-			stmt = stmt.Where("(jobs.scheduled_at > ? OR (jobs.scheduled_at = ? AND jobs.id > ?))", *c.Time, *c.Time, c.ID)
+			where = append(where, "(jobs.scheduled_at > "+a.bind(*c.Time)+
+				" OR (jobs.scheduled_at = "+a.bind(*c.Time)+" AND jobs.id > "+a.bind(c.ID)+"))")
 		}
-		stmt = stmt.Order("jobs.scheduled_at ASC, jobs.id ASC")
+		order = "jobs.scheduled_at ASC, jobs.id ASC"
 	default:
 		if c != nil {
-			stmt = stmt.Where("jobs.id < ?", c.ID)
+			where = append(where, "jobs.id < "+a.bind(c.ID))
 		}
-		stmt = stmt.Order("jobs.id DESC")
+		order = "jobs.id DESC"
 	}
-	var rows []jobListRow
-	if err := stmt.Limit(limit + 1).Find(&rows).Error; err != nil {
-		return nil, err
-	}
-	return rows, nil
+	return queryListRows(ctx, ex, listPageSQL(where, order, limit+1), a.vals)
 }
 
 // finishedQueryRows reads the finished sort: one range of jobs_finished per
@@ -318,17 +370,19 @@ func queryRows(ctx context.Context, db *gorm.DB, q JobQuery, sortBy JobSort, c *
 // finalized_at, then id, both descending. A state named twice is read once, or
 // the merge would list its jobs twice. A single state IN (…) ORDER BY
 // finalized_at would sort every terminal job instead.
-func finishedQueryRows(ctx context.Context, db *gorm.DB, q JobQuery, c *queryCursor, limit int) ([]jobListRow, error) {
+func finishedQueryRows(ctx context.Context, ex Executor, q JobQuery, c *queryCursor, limit int) ([]jobListRow, error) {
 	var all []jobListRow
 	for _, s := range distinctStates(q.States) {
 		one := q
 		one.States = []JobState{s}
-		stmt := applyJobFilter(listStatement(ctx, db), one, db.Name()).Where("jobs.finalized_at IS NOT NULL")
+		var a sqlArgs
+		where := append(jobFilterConds(&a, one, dialectOf(ex)), "jobs.finalized_at IS NOT NULL")
 		if c != nil {
-			stmt = stmt.Where("(jobs.finalized_at < ? OR (jobs.finalized_at = ? AND jobs.id < ?))", *c.Time, *c.Time, c.ID)
+			where = append(where, "(jobs.finalized_at < "+a.bind(*c.Time)+
+				" OR (jobs.finalized_at = "+a.bind(*c.Time)+" AND jobs.id < "+a.bind(c.ID)+"))")
 		}
-		var rows []jobListRow
-		if err := stmt.Order("jobs.finalized_at DESC, jobs.id DESC").Limit(limit + 1).Find(&rows).Error; err != nil {
+		rows, err := queryListRows(ctx, ex, listPageSQL(where, "jobs.finalized_at DESC, jobs.id DESC", limit+1), a.vals)
+		if err != nil {
 			return nil, fmt.Errorf("read %s page: %w", s, err)
 		}
 		all = append(all, rows...)

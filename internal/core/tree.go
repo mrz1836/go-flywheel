@@ -54,14 +54,19 @@ func ListChildren(ctx context.Context, db *gorm.DB, parentJobID string, p ListCh
 		after = id
 	}
 	limit := readLimit(p.Limit, defaultChildrenLimit)
-
-	stmt := applyJobFilter(listStatement(ctx, db), JobQuery{States: p.States}, db.Name()).
-		Where("jobs.parent_job_id = ?", parentJobID)
-	if after != "" {
-		stmt = stmt.Where("jobs.id < ?", after)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return JobPage{}, fmt.Errorf("flywheel: list children: %w", err)
 	}
-	var rows []jobListRow
-	if err := stmt.Order("jobs.id DESC").Limit(limit + 1).Find(&rows).Error; err != nil {
+
+	var a sqlArgs
+	where := append(jobFilterConds(&a, JobQuery{States: p.States}, dialectOf(ex)),
+		"jobs.parent_job_id = "+a.bind(parentJobID))
+	if after != "" {
+		where = append(where, "jobs.id < "+a.bind(after))
+	}
+	rows, err := queryListRows(ctx, ex, listPageSQL(where, "jobs.id DESC", limit+1), a.vals)
+	if err != nil {
 		return JobPage{}, fmt.Errorf("flywheel: list children: %w", err)
 	}
 	page := JobPage{Items: make([]JobListItem, 0, min(len(rows), limit))}

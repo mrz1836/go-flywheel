@@ -341,11 +341,23 @@ func findJobView(ctx context.Context, db *gorm.DB, id string) (JobView, error) {
 
 // jobViewColumns is exactly the columns jobViewFromRow reads — every JobView
 // field and nothing else, the args payload in particular — so the reads that
-// return a JobView never load a payload the view deliberately omits.
+// return a JobView never load a payload the view deliberately omits. They are
+// in the order jobViewDest scans them; jobViewSelect is the same list as SQL.
 func jobViewColumns() []string {
-	return []string{
-		"id", "kind", "queue", "state", "parent_job_id", "created_at", "attempt", "max_attempts",
-		"priority", "executor_class", "scheduled_at", "finalized_at", "updated_at", "tags",
+	return strings.Split(jobViewSelect, ", ")
+}
+
+// jobViewSelect is jobViewColumns as a select list.
+const jobViewSelect = "id, kind, queue, state, parent_job_id, created_at, attempt, max_attempts, " +
+	"priority, executor_class, scheduled_at, finalized_at, updated_at, tags"
+
+// jobViewDest returns where a row selected as jobViewColumns scans to: r's
+// fields, in the list's order. An id scans into a string, so a uuid id reads as
+// its text, and the tags as the bytes stored, nil when NULL.
+func jobViewDest(r *jobRow) []any {
+	return []any{
+		&r.ID, &r.Kind, &r.Queue, &r.State, &r.ParentJobID, &r.CreatedAt, &r.Attempt, &r.MaxAttempts,
+		&r.Priority, &r.ExecutorClass, &r.ScheduledAt, &r.FinalizedAt, &r.UpdatedAt, (*[]byte)(&r.Tags),
 	}
 }
 
