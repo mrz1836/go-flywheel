@@ -1,0 +1,109 @@
+# Per-call and stats rounds: odd rounds ran before then after, even rounds after then before. Before = 426319f, the code before this change with its tests; after = this change. Load is the 1, 5 and 15 minute averages.
+2026-12-14T17:03:20Z round 1 before maint-sqlite start load: 9.27 8.70 7.48
+2026-12-14T17:03:27Z round 1 before maint-sqlite end load: 9.41 8.74 7.50
+2026-12-14T17:03:27Z round 1 before maint-pg start load: 9.41 8.74 7.50
+2026-12-14T17:03:45Z round 1 before maint-pg end load: 8.96 8.70 7.52
+2026-12-14T17:03:45Z round 1 before stats-sqlite start load: 8.96 8.70 7.52
+2026-12-14T17:03:57Z round 1 before stats-sqlite end load: 8.29 8.56 7.48
+2026-12-14T17:03:57Z round 1 before stats-pg start load: 8.29 8.56 7.48
+2026-12-14T17:04:16Z round 1 before stats-pg end load: 7.32 8.33 7.42
+2026-12-14T17:04:16Z round 1 after maint-sqlite start load: 7.32 8.33 7.42
+2026-12-14T17:04:25Z round 1 after maint-sqlite end load: 7.45 8.32 7.43
+2026-12-14T17:04:25Z round 1 after maint-pg start load: 7.45 8.32 7.43
+2026-12-14T17:04:42Z round 1 after maint-pg end load: 7.37 8.27 7.42
+2026-12-14T17:04:42Z round 1 after stats-sqlite start load: 7.37 8.27 7.42
+2026-12-14T17:04:55Z round 1 after stats-sqlite end load: 6.33 7.99 7.34
+2026-12-14T17:04:55Z round 1 after stats-pg start load: 6.33 7.99 7.34
+2026-12-14T17:05:13Z round 1 after stats-pg end load: 6.73 7.99 7.35
+2026-12-14T17:05:13Z round 2 after maint-sqlite start load: 6.73 7.99 7.35
+2026-12-14T17:05:19Z round 2 after maint-sqlite end load: 6.59 7.94 7.34
+2026-12-14T17:05:19Z round 2 after maint-pg start load: 6.59 7.94 7.34
+2026-12-14T17:05:35Z round 2 after maint-pg end load: 5.77 7.67 7.25
+2026-12-14T17:05:35Z round 2 after stats-sqlite start load: 5.77 7.67 7.25
+2026-12-14T17:05:47Z round 2 after stats-sqlite end load: 5.42 7.53 7.21
+2026-12-14T17:05:47Z round 2 after stats-pg start load: 5.42 7.53 7.21
+2026-12-14T17:06:05Z round 2 after stats-pg end load: 5.23 7.35 7.15
+2026-12-14T17:06:05Z round 2 before maint-sqlite start load: 5.23 7.35 7.15
+2026-12-14T17:06:12Z round 2 before maint-sqlite end load: 5.77 7.43 7.18
+2026-12-14T17:06:12Z round 2 before maint-pg start load: 5.77 7.43 7.18
+2026-12-14T17:06:28Z round 2 before maint-pg end load: 5.51 7.29 7.13
+2026-12-14T17:06:28Z round 2 before stats-sqlite start load: 5.51 7.29 7.13
+2026-12-14T17:06:40Z round 2 before stats-sqlite end load: 5.14 7.13 7.08
+2026-12-14T17:06:40Z round 2 before stats-pg start load: 5.14 7.13 7.08
+2026-12-14T17:06:58Z round 2 before stats-pg end load: 4.81 6.96 7.02
+2026-12-14T17:06:58Z round 3 before maint-sqlite start load: 4.81 6.96 7.02
+2026-12-14T17:07:05Z round 3 before maint-sqlite end load: 4.85 6.89 6.99
+2026-12-14T17:07:05Z round 3 before maint-pg start load: 4.85 6.89 6.99
+2026-12-14T17:07:22Z round 3 before maint-pg end load: 4.61 6.74 6.94
+2026-12-14T17:07:22Z round 3 before stats-sqlite start load: 4.61 6.74 6.94
+2026-12-14T17:07:34Z round 3 before stats-sqlite end load: 4.52 6.64 6.90
+2026-12-14T17:07:34Z round 3 before stats-pg start load: 4.52 6.64 6.90
+2026-12-14T17:07:53Z round 3 before stats-pg end load: 5.92 6.83 6.96
+2026-12-14T17:07:53Z round 3 after maint-sqlite start load: 5.92 6.83 6.96
+2026-12-14T17:08:00Z round 3 after maint-sqlite end load: 5.55 6.72 6.92
+2026-12-14T17:08:00Z round 3 after maint-pg start load: 5.55 6.72 6.92
+2026-12-14T17:08:17Z round 3 after maint-pg end load: 5.28 6.60 6.87
+2026-12-14T17:08:17Z round 3 after stats-sqlite start load: 5.28 6.60 6.87
+2026-12-14T17:08:30Z round 3 after stats-sqlite end load: 4.99 6.47 6.82
+2026-12-14T17:08:30Z round 3 after stats-pg start load: 4.99 6.47 6.82
+2026-12-14T17:08:49Z round 3 after stats-pg end load: 5.01 6.40 6.79
+2026-12-14T17:08:49Z round 4 after maint-sqlite start load: 5.01 6.40 6.79
+2026-12-14T17:08:55Z round 4 after maint-sqlite end load: 5.83 6.52 6.83
+2026-12-14T17:08:55Z round 4 after maint-pg start load: 5.83 6.52 6.83
+2026-12-14T17:09:11Z round 4 after maint-pg end load: 5.12 6.33 6.75
+2026-12-14T17:09:11Z round 4 after stats-sqlite start load: 5.12 6.33 6.75
+2026-12-14T17:09:24Z round 4 after stats-sqlite end load: 5.02 6.27 6.73
+2026-12-14T17:09:24Z round 4 after stats-pg start load: 5.02 6.27 6.73
+2026-12-14T17:09:43Z round 4 after stats-pg end load: 4.42 6.06 6.64
+2026-12-14T17:09:43Z round 4 before maint-sqlite start load: 4.42 6.06 6.64
+2026-12-14T17:09:50Z round 4 before maint-sqlite end load: 4.59 6.04 6.63
+2026-12-14T17:09:50Z round 4 before maint-pg start load: 4.59 6.04 6.63
+2026-12-14T17:10:06Z round 4 before maint-pg end load: 5.03 6.07 6.63
+2026-12-14T17:10:06Z round 4 before stats-sqlite start load: 5.03 6.07 6.63
+2026-12-14T17:10:19Z round 4 before stats-sqlite end load: 6.02 6.24 6.68
+2026-12-14T17:10:19Z round 4 before stats-pg start load: 6.02 6.24 6.68
+2026-12-14T17:10:38Z round 4 before stats-pg end load: 5.90 6.20 6.65
+2026-12-14T17:10:38Z round 5 before maint-sqlite start load: 5.90 6.20 6.65
+2026-12-14T17:10:45Z round 5 before maint-sqlite end load: 5.69 6.14 6.63
+2026-12-14T17:10:45Z round 5 before maint-pg start load: 5.69 6.14 6.63
+2026-12-14T17:11:01Z round 5 before maint-pg end load: 5.62 6.10 6.61
+2026-12-14T17:11:01Z round 5 before stats-sqlite start load: 5.62 6.10 6.61
+2026-12-14T17:11:14Z round 5 before stats-sqlite end load: 5.07 5.97 6.55
+2026-12-14T17:11:14Z round 5 before stats-pg start load: 5.07 5.97 6.55
+2026-12-14T17:11:32Z round 5 before stats-pg end load: 5.97 6.10 6.58
+2026-12-14T17:11:32Z round 5 after maint-sqlite start load: 5.97 6.10 6.58
+2026-12-14T17:11:39Z round 5 after maint-sqlite end load: 5.97 6.10 6.58
+2026-12-14T17:11:39Z round 5 after maint-pg start load: 5.97 6.10 6.58
+2026-12-14T17:11:55Z round 5 after maint-pg end load: 10.90 7.17 6.95
+2026-12-14T17:11:55Z round 5 after stats-sqlite start load: 10.90 7.17 6.95
+2026-12-14T17:12:08Z round 5 after stats-sqlite end load: 10.01 7.10 6.93
+2026-12-14T17:12:08Z round 5 after stats-pg start load: 10.01 7.10 6.93
+2026-12-14T17:12:25Z round 5 after stats-pg end load: 10.09 7.29 7.00
+2026-12-14T17:12:25Z round 6 after maint-sqlite start load: 10.09 7.29 7.00
+2026-12-14T17:12:32Z round 6 after maint-sqlite end load: 10.49 7.42 7.05
+2026-12-14T17:12:32Z round 6 after maint-pg start load: 10.49 7.42 7.05
+2026-12-14T17:12:48Z round 6 after maint-pg end load: 9.96 7.45 7.06
+2026-12-14T17:12:48Z round 6 after stats-sqlite start load: 9.96 7.45 7.06
+2026-12-14T17:13:01Z round 6 after stats-sqlite end load: 9.32 7.44 7.06
+2026-12-14T17:13:01Z round 6 after stats-pg start load: 9.32 7.44 7.06
+2026-12-14T17:13:19Z round 6 after stats-pg end load: 8.79 7.42 7.06
+2026-12-14T17:13:19Z round 6 before maint-sqlite start load: 8.79 7.42 7.06
+2026-12-14T17:13:26Z round 6 before maint-sqlite end load: 8.53 7.40 7.06
+2026-12-14T17:13:26Z round 6 before maint-pg start load: 8.53 7.40 7.06
+2026-12-14T17:13:42Z round 6 before maint-pg end load: 9.00 7.56 7.12
+2026-12-14T17:13:42Z round 6 before stats-sqlite start load: 9.00 7.56 7.12
+2026-12-14T17:13:55Z round 6 before stats-sqlite end load: 7.98 7.40 7.08
+2026-12-14T17:13:55Z round 6 before stats-pg start load: 7.98 7.40 7.08
+2026-12-14T17:14:13Z round 6 before stats-pg end load: 7.86 7.40 7.08
+2026-12-14T17:14:13Z done
+
+# Retention under load and the stats explain at 1M, once per side, after the rounds.
+2026-12-14T17:14:13Z before retention-under-load start load: 7.86 7.40 7.08
+2026-12-14T17:20:48Z before retention-under-load end load: 27.83 28.95 17.72
+2026-12-14T17:20:48Z after retention-under-load start load: 27.83 28.95 17.72
+2026-12-14T17:27:13Z after retention-under-load end load: 19.53 19.87 16.81
+2026-12-14T17:27:13Z before stats-explain-1m start load: 19.53 19.87 16.81
+2026-12-14T17:28:15Z before stats-explain-1m end load: 9.67 16.76 15.86
+2026-12-14T17:28:15Z after stats-explain-1m start load: 9.67 16.76 15.86
+2026-12-14T17:29:10Z after stats-explain-1m end load: 5.99 14.67 15.13
+2026-12-14T17:29:10Z done load: 5.99 14.67 15.13

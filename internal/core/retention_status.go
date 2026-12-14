@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -62,10 +64,15 @@ func RetentionStatus(
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: retention status: %w", err)
 	}
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: retention status: %w", err)
+	}
 	// The row each job falls to, as the pass's CASE picks its cutoff.
-	rowOf, rowArgs := retentionCase(rules, func(i int) (string, []any) {
-		return strconv.Itoa(i), nil
-	}, strconv.Itoa(len(rules)))
+	rowOf := func(a *sqlArgs) string {
+		return retentionCase(a, rules, func(_ *sqlArgs, i int) string { return strconv.Itoa(i) },
+			func(*sqlArgs) string { return strconv.Itoa(len(rules)) })
+	}
 
 	out := make([]RetentionStatusRow, 0, len(rules)+1)
 	for i := range len(rules) + 1 {
@@ -81,11 +88,11 @@ func RetentionStatus(
 		if holds && held.Before(row.Cutoff) {
 			row.Cutoff = held.In(now.Location())
 		}
-		decides := rowOf + " = " + strconv.Itoa(i)
-		if row.Oldest, err = retentionOldest(ctx, db, states, decides, rowArgs); err != nil {
+		decides := func(a *sqlArgs) string { return rowOf(a) + " = " + strconv.Itoa(i) }
+		if row.Oldest, err = retentionOldest(ctx, ex, states, decides); err != nil {
 			return nil, fmt.Errorf("flywheel: retention status: %w", err)
 		}
-		if row.Due, err = retentionDue(ctx, db, states, row.Cutoff, decides, rowArgs); err != nil {
+		if row.Due, err = retentionDue(ctx, db, ex, states, row.Cutoff, decides); err != nil {
 			return nil, fmt.Errorf("flywheel: retention status: %w", err)
 		}
 		out = append(out, row)
@@ -95,21 +102,26 @@ func RetentionStatus(
 
 // retentionOldest returns when the oldest finished job in states that decides
 // selects finalized, or nil: one jobs_finished range read per state, the least
-// of them.
+// of them. It reads every finished job, soft-deleted ones included, as the pass
+// deletes them.
 func retentionOldest(
-	ctx context.Context, db *gorm.DB, states []JobState, decides string, args []any,
+	ctx context.Context, ex Executor, states []JobState, decides func(a *sqlArgs) string,
 ) (*time.Time, error) {
 	var oldest *time.Time
 	for _, state := range states {
-		var row struct{ FinalizedAt *time.Time }
-		err := db.WithContext(ctx).Unscoped().Model(&jobRow{}).Select("finalized_at").
-			Where("state = ? AND finalized_at IS NOT NULL", string(state)).Where(decides, args...).
-			Order("finalized_at").Limit(1).Scan(&row).Error
+		var a sqlArgs
+		query := `SELECT finalized_at FROM jobs WHERE state = ` + a.bind(string(state)) +
+			` AND finalized_at IS NOT NULL AND ` + decides(&a) + ` ORDER BY finalized_at LIMIT 1`
+		var at time.Time
+		err := ex.QueryRow(ctx, query, a.vals...).Scan(&at)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("read the oldest %s job: %w", state, err)
 		}
-		if row.FinalizedAt != nil && (oldest == nil || row.FinalizedAt.Before(*oldest)) {
-			at := row.FinalizedAt.UTC()
+		if oldest == nil || at.Before(*oldest) {
+			at = at.UTC()
 			oldest = &at
 		}
 	}
@@ -117,28 +129,30 @@ func retentionOldest(
 }
 
 // retentionDue counts the finished jobs in states that decides selects and that
-// finalized before cutoff, as CountJobs counts: exactly to DefaultCountCap, then
-// capped, with the planner's estimate on PostgreSQL.
+// finalized before cutoff, soft-deleted ones included, as CountJobs counts:
+// exactly to DefaultCountCap, then capped, with the planner's estimate on
+// PostgreSQL. The count runs on ex; the estimate is estimateRows', which reads
+// through db, and is handed the same statement.
 func retentionDue(
-	ctx context.Context, db *gorm.DB, states []JobState, cutoff time.Time, decides string, args []any,
+	ctx context.Context, db *gorm.DB, ex Executor, states []JobState, cutoff time.Time, decides func(a *sqlArgs) string,
 ) (JobCount, error) {
-	// A GORM chain mutates its statement, so the limited and the unlimited forms
-	// are each built afresh.
-	matching := func() *gorm.DB {
-		return db.WithContext(ctx).Unscoped().Model(&jobRow{}).Select("1").
-			Where("state IN ? AND finalized_at IS NOT NULL AND finalized_at < ?", stateStrings(states), cutoff).
-			Where(decides, args...)
-	}
+	var a sqlArgs
+	matching := `SELECT 1 FROM jobs WHERE state IN ` + a.bindList(stateStrings(states)) +
+		` AND finalized_at IS NOT NULL AND finalized_at < ` + a.bind(cutoff) + ` AND ` + decides(&a)
 	var n int64
-	if err := db.WithContext(ctx).Table("(?) AS capped", matching().Limit(DefaultCountCap+1)).Count(&n).Error; err != nil {
+	if err := ex.QueryRow(ctx, `SELECT count(*) FROM (`+matching+` LIMIT `+strconv.Itoa(DefaultCountCap+1)+
+		`) AS capped`, a.vals...).Scan(&n); err != nil {
 		return JobCount{}, fmt.Errorf("count the due jobs: %w", err)
 	}
 	if n <= DefaultCountCap {
 		return JobCount{N: n}, nil
 	}
 	out := JobCount{N: DefaultCountCap, Capped: true}
-	if db.Name() == "postgres" {
-		out.Estimate = max(estimateRows(db.WithContext(ctx), matching()), DefaultCountCap+1)
+	if dialectOf(ex) == DialectPostgres {
+		// A GORM statement with GORM's ? placeholders, the same values in the same
+		// order: estimateRows explains it as a subquery.
+		uncapped := db.WithContext(ctx).Raw(rebindQuestion(matching), a.vals...)
+		out.Estimate = max(estimateRows(db.WithContext(ctx), uncapped), DefaultCountCap+1)
 	}
 	return out, nil
 }

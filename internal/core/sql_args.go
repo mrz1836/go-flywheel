@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
@@ -27,15 +28,29 @@ func (a *sqlArgs) bind(v any) string {
 // planner sees the list it can match an index against. The list is spelled as
 // GORM spelled an expanded slice, ($2,$3), and an empty one is (NULL), which
 // matches nothing, so a statement moved off GORM keeps its exact text.
+//
+// The placeholders are written straight into the list, so a list of a thousand
+// ids costs no allocation per placeholder.
 func (a *sqlArgs) bindList(vs []string) string {
 	if len(vs) == 0 {
 		return "(NULL)"
 	}
-	holders := make([]string, len(vs))
+	var (
+		b      strings.Builder
+		digits [20]byte
+	)
+	b.Grow(2 + len(vs)*7)
+	b.WriteByte('(')
 	for i, v := range vs {
-		holders[i] = a.bind(v)
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		a.vals = append(a.vals, v)
+		b.WriteByte('$')
+		b.Write(strconv.AppendInt(digits[:0], int64(len(a.vals)), 10))
 	}
-	return "(" + strings.Join(holders, ",") + ")"
+	b.WriteByte(')')
+	return b.String()
 }
 
 // sqlExpr is a column value written as SQL around one bound value, such as
@@ -61,4 +76,55 @@ func setList(a *sqlArgs, upd map[string]any) string {
 		parts[i] = col + " = " + a.bind(upd[col])
 	}
 	return strings.Join(parts, ", ")
+}
+
+// queryStrings runs a statement that returns one text column, an id walk or a
+// probe, and reads every row of it. It returns nil when there is none.
+func queryStrings(ctx context.Context, ex Executor, query string, args ...any) ([]string, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []string
+		s   string
+	)
+	// One destination list for every row: built in the loop, the variadic
+	// slice an interface's Scan takes escapes, an allocation per row.
+	dest := []any{&s}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
+}
+
+// writeValueRows writes rows parenthesized tuples of cols placeholders each,
+// comma-separated and numbered $1 onward row after row: a multi-row insert's
+// VALUES list, or the list of a row-value IN. The placeholders are written
+// straight into b, so the list costs no allocation of its own whatever its size.
+func writeValueRows(b *strings.Builder, rows, cols int) {
+	var digits [20]byte
+	p := 0
+	for r := range rows {
+		if r > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteByte('(')
+		for c := range cols {
+			if c > 0 {
+				b.WriteString(", ")
+			}
+			p++
+			b.WriteByte('$')
+			b.Write(strconv.AppendInt(digits[:0], int64(p), 10))
+		}
+		b.WriteByte(')')
+	}
 }

@@ -1,0 +1,93 @@
+# benchstat before=maintenance-sql-calls-before.txt after=maintenance-sql-calls-after.txt
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+                                                    │    before     │                after                │
+                                                    │    sec/op     │    sec/op     vs base               │
+MaintenanceCalls/retentionBatch1000-10                 25.06m ±  6%   24.76m ±  9%        ~ (p=0.485 n=6)
+MaintenanceCalls/auditBatch1000-10                     4.080m ±  4%   4.022m ± 55%        ~ (p=0.394 n=6)
+MaintenanceCalls/rollupHour1000-10                     2.939m ±  3%   2.847m ± 21%        ~ (p=0.589 n=6)
+MaintenanceCalls/rollupPassCaughtUp-10                 50.23µ ± 14%   28.37µ ± 16%  -43.51% (p=0.002 n=6)
+MaintenanceCalls/retentionStatusTwoRules-10            1.809m ±  4%   1.792m ± 75%        ~ (p=0.818 n=6)
+MaintenanceCalls/sampleQueues20-10                    1086.0µ ±  4%   867.1µ ± 24%  -20.15% (p=0.009 n=6)
+MaintenanceCallsPostgres/retentionBatch1000-10         24.13m ± 10%   21.94m ±  7%   -9.06% (p=0.015 n=6)
+MaintenanceCallsPostgres/auditBatch1000-10             4.100m ± 19%   3.190m ±  9%  -22.20% (p=0.004 n=6)
+MaintenanceCallsPostgres/rollupHour1000-10             9.807m ±  4%   9.973m ±  4%        ~ (p=0.394 n=6)
+MaintenanceCallsPostgres/rollupPassCaughtUp-10         423.2µ ±  8%   267.5µ ± 10%  -36.79% (p=0.002 n=6)
+MaintenanceCallsPostgres/retentionStatusTwoRules-10    2.984m ±  5%   2.251m ± 10%  -24.57% (p=0.002 n=6)
+MaintenanceCallsPostgres/sampleQueues20-10             2.309m ± 11%   2.238m ± 58%        ~ (p=0.937 n=6)
+geomean                                                2.572m         2.184m        -15.11%
+
+                                                    │    before     │                after                │
+                                                    │     B/op      │     B/op      vs base               │
+MaintenanceCalls/retentionBatch1000-10                 1.707Mi ± 0%   1.289Mi ± 0%  -24.50% (p=0.002 n=6)
+MaintenanceCalls/auditBatch1000-10                     272.0Ki ± 0%   214.7Ki ± 0%  -21.05% (p=0.002 n=6)
+MaintenanceCalls/rollupHour1000-10                     618.4Ki ± 0%   445.7Ki ± 0%  -27.93% (p=0.002 n=6)
+MaintenanceCalls/rollupPassCaughtUp-10                18.119Ki ± 1%   2.320Ki ± 0%  -87.19% (p=0.002 n=6)
+MaintenanceCalls/retentionStatusTwoRules-10            87.52Ki ± 0%   17.57Ki ± 0%  -79.92% (p=0.002 n=6)
+MaintenanceCalls/sampleQueues20-10                     205.1Ki ± 0%   190.9Ki ± 0%   -6.93% (p=0.002 n=6)
+MaintenanceCallsPostgres/retentionBatch1000-10         3.132Mi ± 0%   2.422Mi ± 0%  -22.68% (p=0.002 n=6)
+MaintenanceCallsPostgres/auditBatch1000-10             549.1Ki ± 0%   473.9Ki ± 0%  -13.69% (p=0.002 n=6)
+MaintenanceCallsPostgres/rollupHour1000-10             441.1Ki ± 0%   263.3Ki ± 0%  -40.31% (p=0.002 n=6)
+MaintenanceCallsPostgres/rollupPassCaughtUp-10        19.078Ki ± 0%   2.812Ki ± 0%  -85.26% (p=0.002 n=6)
+MaintenanceCallsPostgres/retentionStatusTwoRules-10    98.20Ki ± 3%   18.04Ki ± 0%  -81.63% (p=0.002 n=6)
+MaintenanceCallsPostgres/sampleQueues20-10             242.1Ki ± 1%   221.2Ki ± 1%   -8.62% (p=0.002 n=6)
+geomean                                                238.4Ki        110.8Ki       -53.53%
+
+                                                    │   before    │               after                │
+                                                    │  allocs/op  │  allocs/op   vs base               │
+MaintenanceCalls/retentionBatch1000-10                35.56k ± 0%   22.27k ± 0%  -37.39% (p=0.002 n=6)
+MaintenanceCalls/auditBatch1000-10                    7.174k ± 0%   4.095k ± 0%  -42.92% (p=0.002 n=6)
+MaintenanceCalls/rollupHour1000-10                    38.16k ± 0%   24.82k ± 0%  -34.94% (p=0.002 n=6)
+MaintenanceCalls/rollupPassCaughtUp-10                208.00 ± 0%    73.00 ± 0%  -64.90% (p=0.002 n=6)
+MaintenanceCalls/retentionStatusTwoRules-10           1113.0 ± 0%    435.0 ± 0%  -60.92% (p=0.002 n=6)
+MaintenanceCalls/sampleQueues20-10                    2.845k ± 0%   2.650k ± 0%   -6.85% (p=0.002 n=6)
+MaintenanceCallsPostgres/retentionBatch1000-10        33.24k ± 0%   12.39k ± 0%  -62.71% (p=0.002 n=6)
+MaintenanceCallsPostgres/auditBatch1000-10            7.112k ± 0%   3.120k ± 0%  -56.13% (p=0.002 n=6)
+MaintenanceCallsPostgres/rollupHour1000-10            29.20k ± 0%   15.84k ± 0%  -45.76% (p=0.002 n=6)
+MaintenanceCallsPostgres/rollupPassCaughtUp-10        224.00 ± 0%    76.00 ± 0%  -66.07% (p=0.002 n=6)
+MaintenanceCallsPostgres/retentionStatusTwoRules-10   1138.0 ± 0%    370.0 ± 0%  -67.49% (p=0.002 n=6)
+MaintenanceCallsPostgres/sampleQueues20-10            2.747k ± 0%   2.485k ± 0%   -9.54% (p=0.002 n=6)
+geomean                                               4.210k        2.118k       -49.69%
+
+# benchstat before=maintenance-sql-stats-before.txt after=maintenance-sql-stats-after.txt
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+                                           │    before    │                after                │
+                                           │    sec/op    │    sec/op      vs base              │
+Stats24hSQLite-10                            1.316m ±  8%   1.345m ±   4%       ~ (p=0.589 n=6)
+RollupHourSQLite-10                          1.611m ±  6%   1.539m ±   5%       ~ (p=0.132 n=6)
+StatsReadsPostgres/Stats24h-10               2.324m ± 15%   2.363m ±   5%       ~ (p=0.589 n=6)
+StatsReadsPostgres/Stats30d-10               13.53m ±  9%   13.76m ±  11%       ~ (p=0.699 n=6)
+StatsReadsPostgres/StatsSeries30dHourly-10   8.176m ± 10%   8.374m ±   4%       ~ (p=0.485 n=6)
+StatsReadsPostgres/RollupHour-10             3.366m ±  5%   3.335m ±  18%       ~ (p=0.818 n=6)
+StatsReadsPostgres/AggregateRawHour-10       1.901m ±  4%   1.941m ±  10%       ~ (p=0.394 n=6)
+StatsReadsPostgres/ListRunning-10            102.4µ ±  3%   103.5µ ± 146%       ~ (p=0.818 n=6)
+geomean                                      2.085m         2.100m         +0.72%
+
+                                           │    before     │                after                │
+                                           │     B/op      │     B/op      vs base               │
+Stats24hSQLite-10                             511.0Ki ± 0%   484.3Ki ± 0%   -5.21% (p=0.002 n=6)
+RollupHourSQLite-10                           323.6Ki ± 0%   270.3Ki ± 0%  -16.47% (p=0.002 n=6)
+StatsReadsPostgres/Stats24h-10                453.0Ki ± 0%   425.6Ki ± 0%   -6.04% (p=0.002 n=6)
+StatsReadsPostgres/Stats30d-10                8.822Mi ± 0%   8.795Mi ± 0%   -0.30% (p=0.002 n=6)
+StatsReadsPostgres/StatsSeries30dHourly-10    4.551Mi ± 0%   4.526Mi ± 0%   -0.54% (p=0.002 n=6)
+StatsReadsPostgres/RollupHour-10              414.8Ki ± 0%   332.1Ki ± 0%  -19.93% (p=0.002 n=6)
+StatsReadsPostgres/AggregateRawHour-10       127.01Ki ± 0%   99.08Ki ± 0%  -22.00% (p=0.002 n=6)
+StatsReadsPostgres/ListRunning-10             13.50Ki ± 0%   11.52Ki ± 1%  -14.66% (p=0.002 n=6)
+geomean                                       466.5Ki        415.1Ki       -11.01%
+
+                                           │   before    │               after                │
+                                           │  allocs/op  │  allocs/op   vs base               │
+Stats24hSQLite-10                            9.961k ± 0%   8.179k ± 0%  -17.89% (p=0.002 n=6)
+RollupHourSQLite-10                          8.684k ± 0%   6.102k ± 0%  -29.73% (p=0.002 n=6)
+StatsReadsPostgres/Stats24h-10               7.692k ± 0%   5.902k ± 0%  -23.27% (p=0.002 n=6)
+StatsReadsPostgres/Stats30d-10               78.68k ± 0%   76.89k ± 0%   -2.27% (p=0.002 n=6)
+StatsReadsPostgres/StatsSeries30dHourly-10   24.75k ± 0%   22.95k ± 0%   -7.23% (p=0.002 n=6)
+StatsReadsPostgres/RollupHour-10             7.447k ± 0%   4.400k ± 0%  -40.92% (p=0.002 n=6)
+StatsReadsPostgres/AggregateRawHour-10       5.539k ± 0%   3.608k ± 0%  -34.86% (p=0.002 n=6)
+StatsReadsPostgres/ListRunning-10             129.0 ± 0%    114.0 ± 2%  -11.63% (p=0.002 n=6)
+geomean                                      7.158k        5.581k       -22.04%

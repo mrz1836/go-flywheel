@@ -95,9 +95,9 @@ type statsRead struct {
 // twenty kinds, with a month of queue samples, rolls every closed hour up — the
 // stats rows, their enqueue counts, and the error groups — seeds a job tree, and
 // then — for every read API the
-// analytics surface exposes — captures the SQL it emits through a recording
-// logger, explains each statement with EXPLAIN (ANALYZE, BUFFERS), and times the
-// call. The artifact is docs/benchmarks/stats-plans-1m.txt.
+// analytics surface exposes — captures the SQL it sends at the connection pool
+// (measureStatsRead), explains each statement with EXPLAIN (ANALYZE, BUFFERS),
+// and times the call. The artifact is docs/benchmarks/stats-plans-1m.txt.
 //
 // It provisions and drops its own schema, like ExplainClaim. The clock the reads
 // see is fixed at the end of the seeded range, so every window is deterministic.
@@ -416,16 +416,28 @@ func statsReads(now, typicalHour, denseHour time.Time, treeRoot string, sched *f
 
 // measureStatsRead captures one read's statements, explains each, and times the
 // call: one warm-up, then statsTimingRuns timed calls.
+//
+// The statements are recorded where they leave for the database, on a session
+// whose connection pool is a statementLog, so a statement the runtime runs as
+// plain SQL on the handle's pool is captured as well as one GORM builds, and so
+// is every statement of a transaction the call begins. The dialector then
+// interpolates each one's bound values, the rendering GORM's logger gives a
+// statement, so what is explained is directly re-executable.
 func measureStatsRead(ctx context.Context, db *gorm.DB, r statsRead) (StatsExplainRead, error) {
 	out := StatsExplainRead{Name: r.name}
-	rec := &claimSQLRecorder{}
-	if err := r.call(ctx, db.Session(&gorm.Session{Logger: rec})); err != nil {
+	// A session with a context of its own has a statement of its own, so the
+	// log stays off db.
+	session := db.Session(&gorm.Session{Context: ctx})
+	log := newStatementLog(session.Statement.ConnPool)
+	session.Statement.ConnPool = log
+	if err := r.call(ctx, session); err != nil {
 		return out, fmt.Errorf("loadtest: %s: %w", r.name, err)
 	}
-	for _, sql := range rec.all {
-		if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(sql)), "SELECT") {
+	for _, stmt := range log.statements() {
+		if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt.query)), "SELECT") {
 			continue
 		}
+		sql := db.Explain(stmt.query, stmt.args...)
 		var lines []string
 		if err := db.WithContext(ctx).Raw("EXPLAIN (ANALYZE, BUFFERS) " + sql).Scan(&lines).Error; err != nil {
 			return out, fmt.Errorf("loadtest: explain %s: %w", r.name, err)
@@ -654,8 +666,10 @@ func (r StatsExplainReport) Text() string {
 	fmt.Fprintf(&b, "job_error_groups_hourly: %d rows, %.1f MB; job_queue_samples: %d rows, %.1f MB\n",
 		r.GroupRows, mb(r.GroupBytes), r.SampleRows, mb(r.SampleBytes))
 	b.WriteString(
-		"\nEvery statement was captured from the flywheel read API named above it through a recording GORM\n" +
-			"logger and explained verbatim with EXPLAIN (ANALYZE, BUFFERS), after VACUUM (ANALYZE); the seed is\n" +
+		"\nEvery statement was captured from the flywheel read API named above it where it left for the\n" +
+			"database, on the handle's connection pool (those GORM builds and those the runtime runs as plain\n" +
+			"SQL alike), with its bound values interpolated by the dialector, and explained verbatim with\n" +
+			"EXPLAIN (ANALYZE, BUFFERS), after VACUUM (ANALYZE); the seed is\n" +
 			"analyzed before the rollup too, so the rollup plans with statistics. The clock is\n" +
 			"fixed at the end of the seeded range: the rollups cover every closed hour, and the hour in\n" +
 			"progress is read raw. Latency is the wall time of the whole API call — every statement plus the\n" +

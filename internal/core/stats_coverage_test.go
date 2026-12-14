@@ -184,7 +184,7 @@ func coverageSuite(t *testing.T, open dbOpener) {
 		})
 		require.NoError(t, err, "a logged orphan seed has an empty kind, and must not look unlogged")
 
-		sqls, counted := countStatements(db)
+		sqls, counted := recordPoolStatements(t, db)
 		n, err := BackfillRunFinishes(context.Background(), counted)
 		require.NoError(t, err)
 		assert.Zero(t, n)
@@ -260,7 +260,7 @@ func coverageSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 
 		// The rollup's next tick, a minute later: no hour has closed since.
-		sqls, counted := countStatements(db)
+		sqls, counted := recordPoolStatements(t, db)
 		later := now.Add(time.Minute)
 		res, err := rollupPass(fixedClockCtx(later), counted, later, rollupConfig{
 			grace: defaultStatsRollupGrace, maxHours: 24, retention: defaultStatsRetention,
@@ -486,6 +486,27 @@ func seedJobAt(t *testing.T, db *gorm.DB, kind string, state JobState, attempt i
 func countStatements(db *gorm.DB) (*[]string, *gorm.DB) {
 	rec := &statementRecorder{Interface: logger.Discard}
 	return &rec.sqls, db.Session(&gorm.Session{Logger: rec})
+}
+
+// recordPoolStatements returns a session of db whose connection pool records
+// the SQL of every statement sent through it, GORM's and the runtime's plain
+// SQL alike, those of the transactions begun on it included (hookStatements),
+// each with its bound values interpolated and its whitespace collapsed, as
+// countStatements renders a statement GORM's logger traces. The SQLite version
+// check the executor runs once per process is left out: it is no call's own.
+func recordPoolStatements(t *testing.T, db *gorm.DB) (*[]string, *gorm.DB) {
+	t.Helper()
+	rec := &statementRecorder{}
+	session := db.Session(&gorm.Session{Context: context.Background()})
+	hookStatements(t, session, stmtHook{before: func(_ context.Context, query string, args []any) error {
+		if normalizeSQL(query) != "SELECT sqlite_version()" {
+			rec.mu.Lock()
+			rec.sqls = append(rec.sqls, strings.Join(strings.Fields(db.Explain(query, args...)), " "))
+			rec.mu.Unlock()
+		}
+		return nil
+	}})
+	return &rec.sqls, session
 }
 
 // statementRecorder is a GORM logger that keeps the SQL it traces.

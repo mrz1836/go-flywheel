@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1051,8 +1052,11 @@ func TestBulkAppliesEveryJobQueryFilter(t *testing.T) {
 			{target: AuditTargetJob, targetID: targets[1], action: AuditRetried},
 		}))
 		var tables []string
-		require.NoError(t, db.Callback().Delete().After("gorm:delete").Register("test:delete_order",
-			func(tx *gorm.DB) { tables = append(tables, tx.Statement.Table) }))
+		hookStatements(t, db, stmtHook{executed: func(_ context.Context, query string, _ []any, _ int64) {
+			if q := normalizeSQL(query); strings.HasPrefix(q, "DELETE FROM ") {
+				tables = append(tables, strings.Fields(q)[2])
+			}
+		}})
 
 		res, err := BulkJobs(ctx, db, BulkSpec{Query: byKind, Action: BulkDelete})
 		require.NoError(t, err)

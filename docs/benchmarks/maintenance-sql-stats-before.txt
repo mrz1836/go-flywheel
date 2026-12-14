@@ -1,0 +1,108 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkStats24hSQLite-10      	     918	   1290400 ns/op	  523391 B/op	    9961 allocs/op
+BenchmarkRollupHourSQLite-10    	     792	   1519291 ns/op	  331040 B/op	    8683 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkStatsReadsPostgres/Stats24h-10         	     504	   2368903 ns/op	  463739 B/op	    7692 allocs/op
+BenchmarkStatsReadsPostgres/Stats30d-10         	      85	  13382693 ns/op	 9251185 B/op	   78683 allocs/op
+BenchmarkStatsReadsPostgres/StatsSeries30dHourly-10         	     148	   8048492 ns/op	 4777482 B/op	   24746 allocs/op
+BenchmarkStatsReadsPostgres/RollupHour-10                   	     363	   3447021 ns/op	  425815 B/op	    7447 allocs/op
+BenchmarkStatsReadsPostgres/AggregateRawHour-10             	     620	   1930341 ns/op	  130411 B/op	    5539 allocs/op
+BenchmarkStatsReadsPostgres/ListRunning-10                  	   11314	    103883 ns/op	   13838 B/op	     129 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkStats24hSQLite-10      	     922	   1312449 ns/op	  522961 B/op	    9961 allocs/op
+BenchmarkRollupHourSQLite-10    	     757	   1554201 ns/op	  331914 B/op	    8684 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkStatsReadsPostgres/Stats24h-10         	     518	   2269857 ns/op	  464685 B/op	    7693 allocs/op
+BenchmarkStatsReadsPostgres/Stats30d-10         	      85	  13528439 ns/op	 9250317 B/op	   78683 allocs/op
+BenchmarkStatsReadsPostgres/StatsSeries30dHourly-10         	     144	   8210447 ns/op	 4774495 B/op	   24745 allocs/op
+BenchmarkStatsReadsPostgres/RollupHour-10                   	     382	   3327601 ns/op	  423194 B/op	    7446 allocs/op
+BenchmarkStatsReadsPostgres/AggregateRawHour-10             	     643	   1822274 ns/op	  129783 B/op	    5539 allocs/op
+BenchmarkStatsReadsPostgres/ListRunning-10                  	   11917	    100907 ns/op	   13809 B/op	     129 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkStats24hSQLite-10      	     902	   1315502 ns/op	  522838 B/op	    9961 allocs/op
+BenchmarkRollupHourSQLite-10    	     772	   1560703 ns/op	  331449 B/op	    8684 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkStatsReadsPostgres/Stats24h-10         	     532	   2229786 ns/op	  463970 B/op	    7692 allocs/op
+BenchmarkStatsReadsPostgres/Stats30d-10         	      86	  13351261 ns/op	 9250818 B/op	   78683 allocs/op
+BenchmarkStatsReadsPostgres/StatsSeries30dHourly-10         	     147	   8076768 ns/op	 4772058 B/op	   24745 allocs/op
+BenchmarkStatsReadsPostgres/RollupHour-10                   	     379	   3384830 ns/op	  424484 B/op	    7447 allocs/op
+BenchmarkStatsReadsPostgres/AggregateRawHour-10             	     661	   1815887 ns/op	  130116 B/op	    5539 allocs/op
+BenchmarkStatsReadsPostgres/ListRunning-10                  	   11836	    100111 ns/op	   13770 B/op	     129 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkStats24hSQLite-10      	     894	   1315764 ns/op	  523072 B/op	    9961 allocs/op
+BenchmarkRollupHourSQLite-10    	     739	   1661913 ns/op	  330428 B/op	    8683 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkStatsReadsPostgres/Stats24h-10         	     518	   2295799 ns/op	  463757 B/op	    7692 allocs/op
+BenchmarkStatsReadsPostgres/Stats30d-10         	      84	  13528987 ns/op	 9250302 B/op	   78683 allocs/op
+BenchmarkStatsReadsPostgres/StatsSeries30dHourly-10         	     146	   8142106 ns/op	 4771263 B/op	   24745 allocs/op
+BenchmarkStatsReadsPostgres/RollupHour-10                   	     367	   3331210 ns/op	  423886 B/op	    7447 allocs/op
+BenchmarkStatsReadsPostgres/AggregateRawHour-10             	     627	   1872425 ns/op	  130315 B/op	    5539 allocs/op
+BenchmarkStatsReadsPostgres/ListRunning-10                  	   11614	    100098 ns/op	   13831 B/op	     129 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkStats24hSQLite-10      	     847	   1385182 ns/op	  523764 B/op	    9961 allocs/op
+BenchmarkRollupHourSQLite-10    	     642	   1710438 ns/op	  331201 B/op	    8683 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkStatsReadsPostgres/Stats24h-10         	     444	   2663143 ns/op	  464684 B/op	    7693 allocs/op
+BenchmarkStatsReadsPostgres/Stats30d-10         	      82	  14780417 ns/op	 9249770 B/op	   78683 allocs/op
+BenchmarkStatsReadsPostgres/StatsSeries30dHourly-10         	     130	   9024322 ns/op	 4771502 B/op	   24745 allocs/op
+BenchmarkStatsReadsPostgres/RollupHour-10                   	     355	   3528506 ns/op	  425055 B/op	    7447 allocs/op
+BenchmarkStatsReadsPostgres/AggregateRawHour-10             	     612	   1962696 ns/op	  129901 B/op	    5539 allocs/op
+BenchmarkStatsReadsPostgres/ListRunning-10                  	   11524	    105098 ns/op	   13773 B/op	     129 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkStats24hSQLite-10      	     889	   1415377 ns/op	  523420 B/op	    9961 allocs/op
+BenchmarkRollupHourSQLite-10    	     697	   1704697 ns/op	  331641 B/op	    8684 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkStatsReadsPostgres/Stats24h-10         	     500	   2351987 ns/op	  463636 B/op	    7692 allocs/op
+BenchmarkStatsReadsPostgres/Stats30d-10         	      82	  13914476 ns/op	 9248925 B/op	   78683 allocs/op
+BenchmarkStatsReadsPostgres/StatsSeries30dHourly-10         	     144	   8285773 ns/op	 4771292 B/op	   24744 allocs/op
+BenchmarkStatsReadsPostgres/RollupHour-10                   	     357	   3347168 ns/op	  426707 B/op	    7448 allocs/op
+BenchmarkStatsReadsPostgres/AggregateRawHour-10             	     631	   1950375 ns/op	  130006 B/op	    5539 allocs/op
+BenchmarkStatsReadsPostgres/ListRunning-10                  	   11257	    105344 ns/op	   13829 B/op	     129 allocs/op
+PASS

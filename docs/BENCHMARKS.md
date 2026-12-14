@@ -2099,6 +2099,121 @@ load of each run, [`sweep-limiter-sql-rounds.txt`](benchmarks/sweep-limiter-sql-
 
 <br/>
 
+## Retention, the stats rollup and queue sampling as plain SQL
+
+Maintenance moved the same way: retention's batches and the control history's prune, `RetentionStatus`, the
+hourly stats rollup (its window aggregate, the replace of a rolled hour under its advisory lock, coverage
+progress, the prune, the rebuild, backfill and normalize), and queue sampling
+([What maintenance runs](DATABASE.md#what-maintenance-runs)). The statements are GORM's, so the measurable
+difference is again what building them cost: **allocations fell by a third to two thirds on every
+maintenance call but a queue sample, a retention batch's transaction got 9 % shorter on PostgreSQL, a stats
+rollup pass with nothing to roll costs 37–44 % less time, and no call got slower.** At 1,000,000 runs every
+maintenance statement keeps its plan.
+
+**Statements per call** are unchanged, with five exceptions. `TestMaintenanceStatementCounts` pins them on both
+dialects, transactions included. The progress row's creation, the rollup's prune of each of its two tables,
+and a queue sample's insert and its prune were each a GORM `Create` or `Delete` on a pool, which sent
+`BEGIN`, the statement, `COMMIT`; each now sends the statement alone. A retention batch is the same
+transaction of the same statements as before, so the longest transaction retention holds is still one batch.
+
+**Per call.** `BenchmarkMaintenanceCalls` times a retention batch of 1,000 finished jobs with their runs,
+finish entries and log lines (one transaction, so its time is the transaction's length); a control-history
+prune batch of 1,000 entries; the replace of an hour of 1,000 runs; a rollup pass with nothing to roll;
+`RetentionStatus` with two rules over 5,000 finished jobs; and a sample of 20 queues. Each call works on rows
+seeded before the timer, the PostgreSQL schema analyzed after seeding, 100 calls per sample, six samples per
+side, through `benchstat` (medians; `~` is no significant difference):
+
+| SQLite (file, WAL, `_txlock=immediate`) | Time before → after | Bytes before → after | Allocations before → after |
+|---|---|---|---|
+| Retention batch of 1,000 jobs | 25.06 → 24.76 ms (~) | 1.71 → 1.29 MiB | 35,562 → 22,266 |
+| Control-history prune of 1,000 | 4.08 → 4.02 ms (~) | 272.0 → 214.7 KiB | 7,174 → 4,095 |
+| Replace of an hour of 1,000 runs | 2.94 → 2.85 ms (~) | 618.4 → 445.7 KiB | 38,155 → 24,825 |
+| Rollup pass, nothing to roll | 50.2 → 28.4 µs (−44 %) | 18.1 → 2.3 KiB | 208 → 73 |
+| `RetentionStatus`, two rules | 1.81 → 1.79 ms (~) | 87.5 → 17.6 KiB | 1,113 → 435 |
+| Sample of 20 queues | 1.09 ms → 867.1 µs (−20 %) | 205.1 → 190.9 KiB | 2,845 → 2,650 |
+
+| PostgreSQL | Time before → after | Bytes before → after | Allocations before → after |
+|---|---|---|---|
+| Retention batch of 1,000 jobs | 24.13 → 21.94 ms (−9 %) | 3.13 → 2.42 MiB | 33,240 → 12,394 |
+| Control-history prune of 1,000 | 4.10 → 3.19 ms (−22 %) | 549.1 → 473.9 KiB | 7,112 → 3,120 |
+| Replace of an hour of 1,000 runs | 9.81 → 9.97 ms (~) | 441.1 → 263.3 KiB | 29,196 → 15,837 |
+| Rollup pass, nothing to roll | 423.2 → 267.5 µs (−37 %) | 19.1 → 2.8 KiB | 224 → 76 |
+| `RetentionStatus`, two rules | 2.98 → 2.25 ms (−25 %) | 98.2 → 18.0 KiB | 1,138 → 370 |
+| Sample of 20 queues | 2.31 → 2.24 ms (~) | 242.1 → 221.2 KiB | 2,747 → 2,485 |
+
+A queue sample's statements were few to begin with; the time it saves on SQLite is GORM's transaction around
+its insert and its prune. A first run of these benchmarks found the replace of an hour allocating more than
+GORM had: a `Scan` through the executor's row interface takes its destinations as a slice that escaped to the
+heap once per row, where GORM's `*sql.Rows` kept it on the stack, and a list of 1,000 ids wrote each
+placeholder as a string of its own. Both were fixed before the numbers above were taken.
+
+**The stats benchmarks** read through the same window aggregate: `BenchmarkStats24hSQLite` and
+`BenchmarkRollupHourSQLite`, and `BenchmarkStatsReadsPostgres`, over a 100,000-run history. Their time did not
+move (every difference `~`); their allocations fell by 2–41 %, the most where the aggregate's raw read is the
+whole call: a rolled hour 8,684 → 6,102 on SQLite and 7,447 → 4,400 on PostgreSQL, the raw aggregate of an
+hour 5,539 → 3,608.
+
+**Under load.** The retention scenario of [Bounded maintenance](#bounded-maintenance) (200,000 jobs of steady
+churn with a 500,000-job terminal backlog, a 2-minute window, a pass every 30 seconds in batches of 1,000), run
+for 5 minutes rather than 20, once per side. Both passes cleared the backlog in their first tick, with no lock
+waits and no concurrent executions. The peak client-backend transaction age was 1.22 s before and 0.55 s
+after. One run each, on a shared machine, with a 10-second sampler that under-reports short transactions:
+read it as no regression, not as an improvement.
+
+**At 1,000,000 runs.** `explain -query stats -jobs 1000000`, once per side. Both rebuilt the 30-day history
+into the same 58,245 stats rows and 40,271 error groups over 719 hours (10.8 s before, 10.3 s after). Each
+maintenance read sent the same number of statements, and every statement kept its plan's shape: a retention
+batch's select is still the walk of `jobs_pkey` that stops at its `LIMIT`, 41 buffers and 0.32 ms on both
+sides. Medians of seven calls:
+
+| Read at 1M | Before → after |
+|---|---|
+| `RetentionStatus`, two rules (11 statements) | 55.0 → 57.1 ms |
+| A retention pass with two rules, 3 batches, rolled back | 70.0 → 55.8 ms |
+| `BackfillRunFinishes`, nothing to log | 39.3 → 39.7 ms |
+| The replace of an hour of ~1,400 runs | 19.2 → 20.2 ms |
+| The replace of an hour of 100,000 runs | 200.4 → 188.6 ms |
+
+**Environment.** Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3 (arm64); Go 1.27.5; PostgreSQL 17.12
+(Homebrew) on the same machine, with the parameters of [Environment](#environment). Before is `426319f`, the
+code before this change with its tests and `BenchmarkMaintenanceCalls` added; after is this change. Each side
+was built once, and the rounds alternated, before then after, then after then before. The machine was
+shared: the rounds ran at a one-minute load average between 4.4 and 10.9, and the scenario runs, which load it
+themselves, ended at 20–28. The round log records the load before and after every run.
+
+```bash
+# Build each side once, at its commit, from the module root:
+go test -c -o core.test ./internal/core
+go test -c -tags=integration -o core-pg.test ./internal/core
+go build -tags=loadtest -o scenario ./loadtest/cmd/scenario
+go build -tags=loadtest -o explain ./loadtest/cmd/explain
+# Then, per round and side (the test binaries run from their package's directory):
+./core.test -test.run '^$' -test.bench 'BenchmarkMaintenanceCalls$' -test.benchtime 100x -test.benchmem
+FLYWHEEL_TEST_DATABASE_URL=... ./core-pg.test -test.run '^$' \
+  -test.bench 'BenchmarkMaintenanceCallsPostgres$' -test.benchtime 100x -test.benchmem
+./core.test -test.run '^$' -test.bench 'RollupHourSQLite|Stats24hSQLite' -test.benchmem
+FLYWHEEL_TEST_DATABASE_URL=... ./core-pg.test -test.run '^$' -test.bench 'BenchmarkStatsReadsPostgres' -test.benchmem
+benchstat before=<before outputs> after=<after outputs>
+# Once per side:
+./scenario -dsn ... -jobs 200000 -mix steady -duration 5m -timeout 90m -work 2ms \
+  -retention 2m -retention-interval 30s -retention-batch 1000 -terminal-seed 500000 -sample-interval 10s \
+  -out <report.json>
+./explain -dsn ... -query stats -jobs 1000000 -out <plans.txt>
+```
+
+Raw outputs: [`maintenance-sql-calls-before.txt`](benchmarks/maintenance-sql-calls-before.txt),
+[`maintenance-sql-calls-after.txt`](benchmarks/maintenance-sql-calls-after.txt),
+[`maintenance-sql-stats-before.txt`](benchmarks/maintenance-sql-stats-before.txt),
+[`maintenance-sql-stats-after.txt`](benchmarks/maintenance-sql-stats-after.txt), the `benchstat` comparisons,
+[`maintenance-sql-benchstat.txt`](benchmarks/maintenance-sql-benchstat.txt), the scenario reports,
+[`maintenance-sql-retention-under-load-before.json`](benchmarks/maintenance-sql-retention-under-load-before.json)
+and [`maintenance-sql-retention-under-load-after.json`](benchmarks/maintenance-sql-retention-under-load-after.json),
+an excerpt of both 1M explains with every maintenance statement's plan,
+[`maintenance-sql-plans-1m.txt`](benchmarks/maintenance-sql-plans-1m.txt), and the round log with the load of each
+run, [`maintenance-sql-rounds.txt`](benchmarks/maintenance-sql-rounds.txt).
+
+<br/>
+
 ## Running the harness yourself
 
 The harness lives behind its own build tag and is excluded from the default test matrix, so it never

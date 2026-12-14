@@ -2,15 +2,16 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // Stats rollup defaults, applied when the SchedulerConfig field is left zero.
@@ -192,24 +193,22 @@ const runWindowSQL = `SELECT ` +
 	`f.finished_at AS finished_at, r.error_class AS error_class, r.error_fingerprint AS error_fingerprint, ` +
 	`CASE WHEN r.outcome IN ('error', 'timeout') THEN r.error_message END AS error_message ` +
 	`FROM job_run_finishes f JOIN job_runs r ON r.id = f.run_id ` +
-	`WHERE f.finished_at >= ? AND f.finished_at < ?`
+	`WHERE f.finished_at >= $1 AND f.finished_at < $2`
 
-// filterSQL renders f as a WHERE over the derived table's resolved columns.
-func filterSQL(f statsFilter) (string, []any) {
+// filterSQL renders f as a WHERE over the derived table's resolved columns,
+// binding its values on a.
+func filterSQL(a *sqlArgs, f statsFilter) string {
 	var conds []string
-	var args []any
 	if f.Kind != "" {
-		conds = append(conds, `t.kind = ?`)
-		args = append(args, f.Kind)
+		conds = append(conds, `t.kind = `+a.bind(f.Kind))
 	}
 	if f.Queue != "" {
-		conds = append(conds, `t.queue = ?`)
-		args = append(args, f.Queue)
+		conds = append(conds, `t.queue = `+a.bind(f.Queue))
 	}
 	if len(conds) == 0 {
-		return "", nil
+		return ""
 	}
-	return ` WHERE ` + strings.Join(conds, " AND "), args
+	return ` WHERE ` + strings.Join(conds, " AND ")
 }
 
 // aggregateRuns is aggregateWindow's per-(kind, queue) half: the runs finished
@@ -252,32 +251,44 @@ type windowAgg struct {
 // histogram uses.
 //
 // Bounds are bound in UTC, the zone every job_runs timestamp is stamped in, so
-// the comparison is right on SQLite, where it is textual.
+// the comparison is right on SQLite, where it is textual. Both reads run on
+// db's connection.
 func aggregateWindow(ctx context.Context, db *gorm.DB, from, to time.Time, f statsFilter) (windowAgg, error) {
 	out := windowAgg{runs: map[statsGroup]*runAgg{}, groups: map[errorGroupKey]*errorGroupAgg{}}
 	if !from.Before(to) {
 		return out, nil
 	}
-	where, filterArgs := filterSQL(f)
-	rows, err := db.WithContext(ctx).Raw(`SELECT t.kind, t.queue, t.id, t.outcome, t.sup, t.job_state, `+
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return out, fmt.Errorf("aggregate runs: %w", err)
+	}
+	// runWindowSQL's $1 and $2.
+	a := sqlArgs{vals: []any{from.UTC(), to.UTC()}}
+	where := filterSQL(&a, f)
+	rows, err := ex.Query(ctx, `SELECT t.kind, t.queue, t.id, t.outcome, t.sup, t.job_state, `+
 		`t.duration_ms, t.queue_wait_ms, t.cost_micros, t.finished_at, t.error_class, t.error_fingerprint, `+
-		`t.error_message FROM (`+runWindowSQL+`) t`+where,
-		append([]any{from.UTC(), to.UTC()}, filterArgs...)...).Rows()
+		`t.error_message FROM (`+runWindowSQL+`) t`+where, a.vals...)
 	if err != nil {
 		return out, fmt.Errorf("aggregate runs: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
+	var (
+		kind, queue, id, outcome    string
+		sup                         int64
+		jobState                    *string
+		duration, wait, cost        *int64
+		finished                    any
+		class, fingerprint, message *string
+	)
+	// One destination list for the whole window: built per row, the variadic
+	// slice an interface's Scan takes escapes, an allocation for every run. Scan
+	// sets each destination afresh, a nullable one to nil or a new value.
+	dest := []any{
+		&kind, &queue, &id, &outcome, &sup, &jobState, &duration, &wait, &cost,
+		&finished, &class, &fingerprint, &message,
+	}
 	for rows.Next() {
-		var (
-			kind, queue, id, outcome    string
-			sup                         int64
-			jobState                    *string
-			duration, wait, cost        *int64
-			finished                    any
-			class, fingerprint, message *string
-		)
-		if err := rows.Scan(&kind, &queue, &id, &outcome, &sup, &jobState, &duration, &wait, &cost,
-			&finished, &class, &fingerprint, &message); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return out, fmt.Errorf("aggregate runs: scan: %w", err)
 		}
 		g := statsGroup{Kind: kind, Queue: queue}
@@ -298,7 +309,7 @@ func aggregateWindow(ctx context.Context, db *gorm.DB, from, to time.Time, f sta
 	if err := rows.Err(); err != nil {
 		return out, fmt.Errorf("aggregate runs: %w", err)
 	}
-	counts, err := countEnqueued(ctx, db, from, to, f)
+	counts, err := countEnqueued(ctx, ex, from, to, f)
 	if err != nil {
 		return out, err
 	}
@@ -361,23 +372,21 @@ func (w windowAgg) observeFailure(
 // time, and counts soft-deleted jobs too — the insert happened. A job a host
 // inserted with an id of its own counts in the hour its leading 48 bits name.
 func countEnqueued(
-	ctx context.Context, db *gorm.DB, from, to time.Time, f statsFilter,
+	ctx context.Context, ex Executor, from, to time.Time, f statsFilter,
 ) (map[statsGroup]int64, error) {
 	out := map[statsGroup]int64{}
 	if !from.Before(to) {
 		return out, nil
 	}
-	query := `SELECT kind, queue, count(*) FROM jobs WHERE id >= ? AND id < ?`
-	args := []any{idFloor(from), idFloor(to)}
+	var a sqlArgs
+	query := `SELECT kind, queue, count(*) FROM jobs WHERE id >= ` + a.bind(idFloor(from)) + ` AND id < ` + a.bind(idFloor(to))
 	if f.Kind != "" {
-		query += ` AND kind = ?`
-		args = append(args, f.Kind)
+		query += ` AND kind = ` + a.bind(f.Kind)
 	}
 	if f.Queue != "" {
-		query += ` AND queue = ?`
-		args = append(args, f.Queue)
+		query += ` AND queue = ` + a.bind(f.Queue)
 	}
-	rows, err := db.WithContext(ctx).Raw(query+` GROUP BY kind, queue`, args...).Rows()
+	rows, err := ex.Query(ctx, query+` GROUP BY kind, queue`, a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("count enqueued jobs: %w", err)
 	}
@@ -575,7 +584,9 @@ var errRollupWouldShrink = errors.New("recompute counts fewer than the stored ro
 // transaction, after its stats rows, so the two tables always hold the same
 // hours.
 //
-// It reports the number of (kind, queue) groups written.
+// The recompute reads on db's connection; the transaction is one GORM begins on
+// db (gormTx), or a savepoint inside db's own. It reports the number of (kind,
+// queue) groups written.
 func rollupHour(
 	ctx context.Context, db *gorm.DB, hour, rolledAt time.Time, guard bool, step coverageStep,
 ) (int, error) {
@@ -585,37 +596,139 @@ func rollupHour(
 	}
 	rows := hourRows(hour, win.runs, rolledAt)
 	groups := errorGroupHourRows(hour, win.groups, rolledAt)
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockStatsHour(tx, hour); err != nil {
+	err = gormTx(ctx, db, func(ex Executor) error {
+		if err := lockStatsHour(ctx, ex, hour); err != nil {
 			return err
 		}
 		if guard {
-			if err := refuseShrink(tx, hour, win.runs); err != nil {
+			if err := refuseShrink(ctx, ex, hour, win.runs); err != nil {
 				return err
 			}
 		}
-		if err := tx.Where("bucket_start_unix = ?", hour.Unix()).Delete(&jobStatsHourlyRow{}).Error; err != nil {
+		if _, err := ex.Exec(ctx, `DELETE FROM job_stats_hourly WHERE bucket_start_unix = $1`, hour.Unix()); err != nil {
 			return fmt.Errorf("clear hour: %w", err)
 		}
-		if len(rows) > 0 {
-			if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&rows).Error; err != nil {
-				return fmt.Errorf("write hour: %w", err)
-			}
+		if err := statsHourlyTable.upsert(ctx, ex, len(rows), statsHourlyArgs(rows)); err != nil {
+			return fmt.Errorf("write hour: %w", err)
 		}
-		if err := tx.Where("bucket_start_unix = ?", hour.Unix()).Delete(&jobErrorGroupHourlyRow{}).Error; err != nil {
+		if _, err := ex.Exec(ctx, `DELETE FROM job_error_groups_hourly WHERE bucket_start_unix = $1`, hour.Unix()); err != nil {
 			return fmt.Errorf("clear hour's error groups: %w", err)
 		}
-		if len(groups) > 0 {
-			if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&groups).Error; err != nil {
-				return fmt.Errorf("write hour's error groups: %w", err)
-			}
+		if err := errorGroupHourlyTable.upsert(ctx, ex, len(groups), errorGroupHourlyArgs(groups)); err != nil {
+			return fmt.Errorf("write hour's error groups: %w", err)
 		}
-		return applyCoverageStep(tx, step, rolledAt)
+		return applyCoverageStep(ctx, ex, step, rolledAt)
 	})
 	if err != nil {
 		return 0, fmt.Errorf("roll up hour %s: %w", hour.UTC().Format(time.RFC3339), err)
 	}
 	return len(win.runs), nil
+}
+
+// rollupTable is one of the hourly rollup tables, with the columns an upsert
+// of a rolled hour's rows names: the primary key, which is the conflict target,
+// then every column the upsert overwrites when the key is stored already.
+// TestRollupUpsertColumns holds both lists to the migrated table, so a column
+// added to the table and the row but not to the upsert fails it.
+type rollupTable struct {
+	name    string
+	key     []string
+	updated []string
+}
+
+// The two hourly rollup tables. Every column outside the key is overwritten,
+// enqueued included: its column default exists only for the release that added
+// it to populated tables, and the upsert always writes it.
+//
+//nolint:gochecknoglobals // fixed column lists
+var (
+	statsHourlyTable = rollupTable{
+		name: "job_stats_hourly",
+		key:  []string{"bucket_start_unix", "kind", "queue"},
+		updated: []string{
+			"attempts", "success", "error", "timeout", "snooze", "cancelled", "crashed", "superseded", "discarded",
+			"enqueued", "dur_count", "dur_sum_ms", "dur_max_ms", "dur_p50_ms", "dur_p95_ms", "dur_p99_ms", "dur_hist",
+			"slowest_run_id", "wait_count", "wait_sum_ms", "wait_max_ms", "wait_p95_ms", "wait_hist",
+			"cost_micros_sum", "hist_version", "rolled_at",
+		},
+	}
+	errorGroupHourlyTable = rollupTable{
+		name: "job_error_groups_hourly",
+		key:  []string{"bucket_start_unix", "kind", "fingerprint"},
+		updated: []string{
+			"error_class", "failures", "discarded", "first_run_id", "last_run_id", "sample_message", "rolled_at",
+		},
+	}
+)
+
+// upsertSQL returns the statement that writes rows rows of t, each binding its
+// key then its updated columns, in that order, numbered $1 onward row after
+// row:
+//
+//	INSERT INTO t (key…, updated…) VALUES ($1, …), …
+//	ON CONFLICT (key…) DO UPDATE SET c = excluded.c, …
+func (t rollupTable) upsertSQL(rows int) string {
+	var b strings.Builder
+	b.WriteString(`INSERT INTO ` + t.name + ` (`)
+	b.WriteString(strings.Join(t.key, ", "))
+	for _, c := range t.updated {
+		b.WriteString(", " + c)
+	}
+	b.WriteString(`) VALUES `)
+	writeValueRows(&b, rows, len(t.key)+len(t.updated))
+	b.WriteString(` ON CONFLICT (` + strings.Join(t.key, ", ") + `) DO UPDATE SET `)
+	for i, c := range t.updated {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(c + " = excluded." + c)
+	}
+	return b.String()
+}
+
+// upsert writes rows rows of t on ex, as one statement, binding args: nothing
+// when rows is zero.
+func (t rollupTable) upsert(ctx context.Context, ex Executor, rows int, args []any) error {
+	if rows == 0 {
+		return nil
+	}
+	_, err := ex.Exec(ctx, t.upsertSQL(rows), args...)
+	return err
+}
+
+// statsHourlyArgs binds rows in statsHourlyTable's column order. JSON travels as
+// text, which PostgreSQL parses as jsonb and SQLite stores as written.
+func statsHourlyArgs(rows []jobStatsHourlyRow) []any {
+	args := make([]any, 0, len(rows)*(len(statsHourlyTable.key)+len(statsHourlyTable.updated)))
+	for i := range rows {
+		r := &rows[i]
+		args = append(args, r.BucketStartUnix, r.Kind, r.Queue,
+			r.Attempts, r.Success, r.Error, r.Timeout, r.Snooze, r.Cancelled, r.Crashed, r.Superseded, r.Discarded,
+			r.Enqueued, r.DurCount, r.DurSumMs, r.DurMaxMs, r.DurP50Ms, r.DurP95Ms, r.DurP99Ms, jsonOrNull(r.DurHist),
+			stringOrNull(r.SlowestRunID), r.WaitCount, r.WaitSumMs, r.WaitMaxMs, r.WaitP95Ms, jsonOrNull(r.WaitHist),
+			r.CostMicrosSum, r.HistVersion, r.RolledAt)
+	}
+	return args
+}
+
+// errorGroupHourlyArgs binds rows in errorGroupHourlyTable's column order.
+func errorGroupHourlyArgs(rows []jobErrorGroupHourlyRow) []any {
+	args := make([]any, 0, len(rows)*(len(errorGroupHourlyTable.key)+len(errorGroupHourlyTable.updated)))
+	for i := range rows {
+		r := &rows[i]
+		args = append(args, r.BucketStartUnix, r.Kind, r.Fingerprint,
+			r.ErrorClass, r.Failures, r.Discarded, stringOrNull(r.FirstRunID), stringOrNull(r.LastRunID),
+			r.SampleMessage, r.RolledAt)
+	}
+	return args
+}
+
+// stringOrNull binds an optional text or id column: its value, or NULL.
+func stringOrNull(s *string) any {
+	if s == nil {
+		return nil
+	}
+	return *s
 }
 
 // statsLockClass is the first key of the advisory lock that serializes writers
@@ -624,34 +737,34 @@ func rollupHour(
 const statsLockClass = 0x666c7977
 
 // lockStatsHour serializes, on PostgreSQL, every transaction replacing the same
-// hour: a transaction-scoped advisory lock keyed on it, released at commit.
+// hour: a transaction-scoped advisory lock keyed on it, taken on ex, the
+// replacing transaction, and released at its commit.
 //
 // Without it two replaces of one hour — a duplicate Scheduler, or RebuildStats
 // overlapping the rollup — delete and re-insert the same keys concurrently, and
 // each can end up waiting on a key the other inserted: a deadlock PostgreSQL
 // breaks by failing one of them. Serialized, the second replace simply runs after
 // the first and writes the same rows. SQLite needs no lock: it has one writer.
-func lockStatsHour(tx *gorm.DB, hour time.Time) error {
-	if tx.Name() != "postgres" {
+func lockStatsHour(ctx context.Context, ex Executor, hour time.Time) error {
+	if dialectOf(ex) != DialectPostgres {
 		return nil
 	}
-	if err := tx.Exec(`SELECT pg_advisory_xact_lock(?, ?)`,
-		statsLockClass, int32(hour.Unix()/3600)).Error; err != nil { //nolint:gosec // hours since 1970 fit an int32 until the year 246,000
+	if _, err := ex.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`,
+		statsLockClass, int32(hour.Unix()/3600)); err != nil { //nolint:gosec // hours since 1970 fit an int32 until the year 246,000
 		return fmt.Errorf("lock hour: %w", err)
 	}
 	return nil
 }
 
 // refuseShrink compares a recompute's run count and enqueue count for hour
-// against what the stored hour-total row counts, inside the replacing
+// against what the stored hour-total row counts, on ex inside the replacing
 // transaction, and refuses when either is fewer.
-func refuseShrink(tx *gorm.DB, hour time.Time, aggs map[statsGroup]*runAgg) error {
-	var stored struct{ Runs, Enqueued int64 }
-	if err := tx.Model(&jobStatsHourlyRow{}).
-		Select("CAST(COALESCE(SUM(attempts + superseded), 0) AS BIGINT) AS runs, "+
-			"CAST(COALESCE(SUM(enqueued), 0) AS BIGINT) AS enqueued").
-		Where("bucket_start_unix = ? AND kind = ? AND queue = ?", hour.Unix(), statsTotalKey, statsTotalKey).
-		Scan(&stored).Error; err != nil {
+func refuseShrink(ctx context.Context, ex Executor, hour time.Time, aggs map[statsGroup]*runAgg) error {
+	var storedRuns, storedEnqueued int64
+	if err := ex.QueryRow(ctx, `SELECT CAST(COALESCE(SUM(attempts + superseded), 0) AS BIGINT) AS runs, `+
+		`CAST(COALESCE(SUM(enqueued), 0) AS BIGINT) AS enqueued FROM job_stats_hourly `+
+		`WHERE bucket_start_unix = $1 AND kind = $2 AND queue = $3`, hour.Unix(), statsTotalKey, statsTotalKey).
+		Scan(&storedRuns, &storedEnqueued); err != nil {
 		return fmt.Errorf("read stored hour: %w", err)
 	}
 	var runs, enqueued int64
@@ -659,11 +772,11 @@ func refuseShrink(tx *gorm.DB, hour time.Time, aggs map[statsGroup]*runAgg) erro
 		runs += a.Attempts + a.Superseded
 		enqueued += a.Enqueued
 	}
-	if runs < stored.Runs {
-		return fmt.Errorf("%w: runs (%d stored, %d recomputed)", errRollupWouldShrink, stored.Runs, runs)
+	if runs < storedRuns {
+		return fmt.Errorf("%w: runs (%d stored, %d recomputed)", errRollupWouldShrink, storedRuns, runs)
 	}
-	if enqueued < stored.Enqueued {
-		return fmt.Errorf("%w: enqueued jobs (%d stored, %d recomputed)", errRollupWouldShrink, stored.Enqueued, enqueued)
+	if enqueued < storedEnqueued {
+		return fmt.Errorf("%w: enqueued jobs (%d stored, %d recomputed)", errRollupWouldShrink, storedEnqueued, enqueued)
 	}
 	return nil
 }
@@ -686,17 +799,17 @@ func ceilHour(t time.Time) time.Time {
 // prevFinishedAt returns the latest finish in [lo, hi), or ok false when there
 // is none: nextFinishedAt's mirror, one descending probe of job_run_finishes'
 // primary key.
-func prevFinishedAt(ctx context.Context, db *gorm.DB, lo, hi time.Time) (time.Time, bool, error) {
-	var at []time.Time
-	if err := db.WithContext(ctx).Model(&jobRunFinishRow{}).
-		Where("finished_at >= ? AND finished_at < ?", lo.UTC(), hi.UTC()).
-		Order("finished_at DESC").Limit(1).Pluck("finished_at", &at).Error; err != nil {
-		return time.Time{}, false, fmt.Errorf("probe previous finished run: %w", err)
-	}
-	if len(at) == 0 {
+func prevFinishedAt(ctx context.Context, ex Executor, lo, hi time.Time) (time.Time, bool, error) {
+	var at time.Time
+	err := ex.QueryRow(ctx, `SELECT finished_at FROM job_run_finishes WHERE finished_at >= $1 AND finished_at < $2 `+
+		`ORDER BY finished_at DESC LIMIT 1`, lo.UTC(), hi.UTC()).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, false, nil
 	}
-	return at[0].UTC(), true, nil
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("probe previous finished run: %w", err)
+	}
+	return at.UTC(), true, nil
 }
 
 // nextActivityAt returns the earliest activity at or after from: the earlier of
@@ -705,9 +818,14 @@ func prevFinishedAt(ctx context.Context, db *gorm.DB, lo, hi time.Time) (time.Ti
 // and the raw-span trim skip a quiet stretch, now that an hour holding only
 // inserts has rows to roll: one more ordered probe, of the jobs primary key. A
 // next id whose time idTime cannot read returns from itself, so a walk rolls the
-// hour it is at and advances an hour at a time.
+// hour it is at and advances an hour at a time. Both probes run on db's
+// connection.
 func nextActivityAt(ctx context.Context, db *gorm.DB, from, hi time.Time) (time.Time, bool, error) {
-	next, found, err := nextFinishedAt(ctx, db, from)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("probe next activity: %w", err)
+	}
+	next, found, err := nextFinishedAt(ctx, ex, from)
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -715,7 +833,7 @@ func nextActivityAt(ctx context.Context, db *gorm.DB, from, hi time.Time) (time.
 	if found && next.Before(bound) {
 		bound = next
 	}
-	ids, err := probeJobIDs(ctx, db, from, bound, "id")
+	ids, err := probeJobIDs(ctx, ex, from, bound, "id")
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -734,7 +852,11 @@ func nextActivityAt(ctx context.Context, db *gorm.DB, from, hi time.Time) (time.
 // there is neither. A last id whose time idTime cannot read returns an instant
 // of the hour just below hi.
 func prevActivityAt(ctx context.Context, db *gorm.DB, lo, hi time.Time) (time.Time, bool, error) {
-	prev, found, err := prevFinishedAt(ctx, db, lo, hi)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("probe previous activity: %w", err)
+	}
+	prev, found, err := prevFinishedAt(ctx, ex, lo, hi)
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -742,7 +864,7 @@ func prevActivityAt(ctx context.Context, db *gorm.DB, lo, hi time.Time) (time.Ti
 	if found && prev.After(floor) {
 		floor = prev
 	}
-	ids, err := probeJobIDs(ctx, db, floor, hi, "id DESC")
+	ids, err := probeJobIDs(ctx, ex, floor, hi, "id DESC")
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -759,13 +881,13 @@ func prevActivityAt(ctx context.Context, db *gorm.DB, lo, hi time.Time) (time.Ti
 // probeJobIDs reads at most one id of a job inserted in [from, to), in order, by
 // the ids' range (see countEnqueued) — one ordered probe of the jobs primary key,
 // soft-deleted jobs included.
-func probeJobIDs(ctx context.Context, db *gorm.DB, from, to time.Time, order string) ([]string, error) {
-	var ids []string
+func probeJobIDs(ctx context.Context, ex Executor, from, to time.Time, order string) ([]string, error) {
 	if !from.Before(to) {
-		return ids, nil
+		return nil, nil
 	}
-	if err := db.WithContext(ctx).Raw(`SELECT id FROM jobs WHERE id >= ? AND id < ? ORDER BY `+order+` LIMIT 1`,
-		idFloor(from), idFloor(to)).Scan(&ids).Error; err != nil {
+	ids, err := queryStrings(ctx, ex, `SELECT id FROM jobs WHERE id >= $1 AND id < $2 ORDER BY `+order+` LIMIT 1`,
+		idFloor(from), idFloor(to))
+	if err != nil {
 		return nil, fmt.Errorf("probe inserted jobs: %w", err)
 	}
 	return ids, nil
@@ -776,17 +898,17 @@ func probeJobIDs(ctx context.Context, db *gorm.DB, from, to time.Time, order str
 // key — an ordered read of the typed column rather than MIN(), which SQLite
 // returns as text — and it is how the rollup skips a quiet stretch in one step
 // instead of visiting every empty hour.
-func nextFinishedAt(ctx context.Context, db *gorm.DB, from time.Time) (time.Time, bool, error) {
-	var at []time.Time
-	if err := db.WithContext(ctx).Model(&jobRunFinishRow{}).
-		Where("finished_at >= ?", from.UTC()).
-		Order("finished_at").Limit(1).Pluck("finished_at", &at).Error; err != nil {
-		return time.Time{}, false, fmt.Errorf("probe next finished run: %w", err)
-	}
-	if len(at) == 0 {
+func nextFinishedAt(ctx context.Context, ex Executor, from time.Time) (time.Time, bool, error) {
+	var at time.Time
+	err := ex.QueryRow(ctx, `SELECT finished_at FROM job_run_finishes WHERE finished_at >= $1 `+
+		`ORDER BY finished_at LIMIT 1`, from.UTC()).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, false, nil
 	}
-	return at[0].UTC(), true, nil
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("probe next finished run: %w", err)
+	}
+	return at.UTC(), true, nil
 }
 
 // rollupConfig is one rollup pass's parameters, resolved from SchedulerConfig.
@@ -867,13 +989,17 @@ func rollupPass(ctx context.Context, db *gorm.DB, now time.Time, cfg rollupConfi
 	res.RolledFrom, res.Watermark = p.From, p.To
 
 	// Prune by primary-key range: the hours below the retention boundary, which
-	// the range was raised past above, in both tables.
-	for _, model := range []any{&jobStatsHourlyRow{}, &jobErrorGroupHourlyRow{}} {
-		pruned := db.WithContext(ctx).Where("bucket_start_unix < ?", earliest.Unix()).Delete(model)
-		if pruned.Error != nil {
-			return res, fmt.Errorf("prune stats rollups: %w", pruned.Error)
+	// the range was raised past above, in both tables, one statement each.
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return res, fmt.Errorf("prune stats rollups: %w", err)
+	}
+	for _, table := range []rollupTable{statsHourlyTable, errorGroupHourlyTable} {
+		n, err := ex.Exec(ctx, `DELETE FROM `+table.name+` WHERE bucket_start_unix < $1`, earliest.Unix())
+		if err != nil {
+			return res, fmt.Errorf("prune stats rollups: %w", err)
 		}
-		res.Pruned += pruned.RowsAffected
+		res.Pruned += n
 	}
 	return res, nil
 }
@@ -1109,13 +1235,17 @@ func BackfillRunFinishes(ctx context.Context, db *gorm.DB) (int64, error) {
 	if _, err := NormalizeRunTimestamps(ctx, db); err != nil {
 		return 0, fmt.Errorf("flywheel: BackfillRunFinishes: %w", err)
 	}
-	var probe []string
-	if err := db.WithContext(ctx).Raw(`SELECT r.id FROM job_runs r WHERE ` + unloggedLegacyRunPredicate +
-		` LIMIT 1`).Scan(&probe).Error; err != nil {
-		return 0, fmt.Errorf("flywheel: BackfillRunFinishes: probe: %w", err)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: BackfillRunFinishes: %w", err)
 	}
-	if len(probe) == 0 {
+	var probe string
+	err = ex.QueryRow(ctx, `SELECT r.id FROM job_runs r WHERE `+unloggedLegacyRunPredicate+` LIMIT 1`).Scan(&probe)
+	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: BackfillRunFinishes: probe: %w", err)
 	}
 	written, hours, err := backfillWalk(ctx, db)
 	if err != nil {
@@ -1132,50 +1262,76 @@ func BackfillRunFinishes(ctx context.Context, db *gorm.DB) (int64, error) {
 // A batch's unlogged runs are read, then exactly those are logged, so the hours
 // returned are the hours of the entries written: a run an older binary
 // finalizes between the read and the write is not logged now, and the next
-// backfill finds it.
+// backfill finds it. Every statement runs on db's connection, each committed on
+// its own unless db is a transaction.
 func backfillWalk(ctx context.Context, db *gorm.DB) (int64, map[int64]struct{}, error) {
 	var (
 		written int64
 		cursor  string
 	)
 	hours := map[int64]struct{}{}
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return written, hours, err
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return written, hours, fmt.Errorf("cancelled after %d entries: %w", written, err)
 		}
-		query := db.WithContext(ctx).Model(&jobRunRow{})
+		var a sqlArgs
+		query := `SELECT id FROM job_runs`
 		if cursor != "" {
-			query = query.Where("id > ?", cursor)
+			query += ` WHERE id > ` + a.bind(cursor)
 		}
-		var ids []string
-		if err := query.Order("id").Limit(backfillBatchSize).Pluck("id", &ids).Error; err != nil {
+		ids, err := queryStrings(ctx, ex, query+` ORDER BY id LIMIT `+strconv.Itoa(backfillBatchSize), a.vals...)
+		if err != nil {
 			return written, hours, fmt.Errorf("read batch: %w", err)
 		}
 		if len(ids) == 0 {
 			return written, hours, nil
 		}
-		var found []struct {
-			ID         string
-			FinishedAt time.Time
-		}
-		if err := db.WithContext(ctx).Raw(`SELECT r.id, r.finished_at FROM job_runs r WHERE r.id >= ? AND r.id <= ? AND `+
-			unloggedLegacyRunPredicate, ids[0], ids[len(ids)-1]).Scan(&found).Error; err != nil {
+		logged, err := unloggedRunsIn(ctx, ex, ids[0], ids[len(ids)-1], hours)
+		if err != nil {
 			return written, hours, fmt.Errorf("read unlogged runs: %w", err)
 		}
-		if len(found) > 0 {
-			logged := make([]string, len(found))
-			for i := range found {
-				logged[i] = found[i].ID
-				hours[floorHour(found[i].FinishedAt).Unix()] = struct{}{}
+		if len(logged) > 0 {
+			var in sqlArgs
+			n, err := ex.Exec(ctx, fmt.Sprintf(finishLogInsert, "job_runs", " AND id IN "+in.bindList(logged)), in.vals...)
+			if err != nil {
+				return written, hours, fmt.Errorf("write batch: %w", err)
 			}
-			res := db.WithContext(ctx).Exec(fmt.Sprintf(finishLogInsert, "job_runs", " AND id IN ?"), logged)
-			if res.Error != nil {
-				return written, hours, fmt.Errorf("write batch: %w", res.Error)
-			}
-			written += res.RowsAffected
+			written += n
 		}
 		cursor = ids[len(ids)-1]
 	}
+}
+
+// unloggedRunsIn returns the ids of the unlogged legacy runs whose ids are in
+// [first, last], and adds the hour each finished in to hours.
+func unloggedRunsIn(ctx context.Context, ex Executor, first, last string, hours map[int64]struct{}) ([]string, error) {
+	rows, err := ex.Query(ctx, `SELECT r.id, r.finished_at FROM job_runs r WHERE r.id >= $1 AND r.id <= $2 AND `+
+		unloggedLegacyRunPredicate, first, last)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		ids      []string
+		id       string
+		finished time.Time
+	)
+	dest := []any{&id, &finished} // one list for every row (see queryStrings)
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+		hours[floorHour(finished).Unix()] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, rows.Close()
 }
 
 // rerollCoveredHours re-rolls each hour in hours that the rollups already
@@ -1245,6 +1401,10 @@ func NormalizeRunTimestamps(ctx context.Context, db *gorm.DB) (int64, error) {
 	if db.Name() != "sqlite" {
 		return 0, nil
 	}
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: NormalizeRunTimestamps: %w", err)
+	}
 	var (
 		changed int64
 		cursor  string
@@ -1253,35 +1413,30 @@ func NormalizeRunTimestamps(ctx context.Context, db *gorm.DB) (int64, error) {
 		if err := ctx.Err(); err != nil {
 			return changed, fmt.Errorf("flywheel: NormalizeRunTimestamps: cancelled after %d rows: %w", changed, err)
 		}
-		var rows []jobRunRow
-		query := db.WithContext(ctx).Model(&jobRunRow{}).
-			Select("id, started_at, finished_at, created_at").Where(nonUTCRunPredicate)
+		var a sqlArgs
+		query := `SELECT id, started_at, finished_at, created_at FROM job_runs WHERE ` + nonUTCRunPredicate
 		if cursor != "" {
-			query = query.Where("id > ?", cursor)
+			query += ` AND id > ` + a.bind(cursor)
 		}
-		if err := query.Order("id").Limit(normalizeBatchSize).Find(&rows).Error; err != nil {
+		rows, err := readRunTimes(ctx, ex, query+` ORDER BY id LIMIT `+strconv.Itoa(normalizeBatchSize), a.vals...)
+		if err != nil {
 			return changed, fmt.Errorf("flywheel: NormalizeRunTimestamps: read: %w", err)
 		}
 		if len(rows) == 0 {
 			return changed, nil
 		}
-		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		err = gormTx(ctx, db, func(tx Executor) error {
 			for i := range rows {
 				var finished any
 				if rows[i].FinishedAt != nil {
 					finished = rows[i].FinishedAt.UTC()
 				}
-				res := tx.Exec(`UPDATE job_runs SET `+
-					`started_at = CASE WHEN substr(started_at, -6) <> '+00:00' THEN ? ELSE started_at END, `+
-					`created_at = CASE WHEN substr(created_at, -6) <> '+00:00' THEN ? ELSE created_at END, `+
-					`finished_at = CASE WHEN finished_at IS NOT NULL AND substr(finished_at, -6) <> '+00:00' `+
-					`THEN COALESCE(?, finished_at) ELSE finished_at END `+
-					`WHERE id = ?`,
+				n, err := tx.Exec(ctx, normalizeRunSQL,
 					rows[i].StartedAt.UTC(), rows[i].CreatedAt.UTC(), finished, rows[i].ID)
-				if res.Error != nil {
-					return res.Error
+				if err != nil {
+					return err
 				}
-				changed += res.RowsAffected
+				changed += n
 			}
 			return nil
 		})
@@ -1290,4 +1445,48 @@ func NormalizeRunTimestamps(ctx context.Context, db *gorm.DB) (int64, error) {
 		}
 		cursor = rows[len(rows)-1].ID
 	}
+}
+
+// normalizeRunSQL re-stamps one job_runs row's times in UTC, each column only
+// while it still holds a non-UTC value.
+const normalizeRunSQL = `UPDATE job_runs SET ` +
+	`started_at = CASE WHEN substr(started_at, -6) <> '+00:00' THEN $1 ELSE started_at END, ` +
+	`created_at = CASE WHEN substr(created_at, -6) <> '+00:00' THEN $2 ELSE created_at END, ` +
+	`finished_at = CASE WHEN finished_at IS NOT NULL AND substr(finished_at, -6) <> '+00:00' ` +
+	`THEN COALESCE($3, finished_at) ELSE finished_at END ` +
+	`WHERE id = $4`
+
+// runTimes is one job_runs row's id and times, as NormalizeRunTimestamps reads
+// them.
+type runTimes struct {
+	ID                   string
+	StartedAt, CreatedAt time.Time
+	FinishedAt           *time.Time
+}
+
+// readRunTimes reads the rows query selects as runTimes, its columns id,
+// started_at, finished_at, created_at.
+func readRunTimes(ctx context.Context, ex Executor, query string, args ...any) ([]runTimes, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []runTimes
+		r   runTimes
+	)
+	// One list for every row (see queryStrings); Scan sets FinishedAt to nil or
+	// to a new time each row, so each appended copy keeps its own.
+	dest := []any{&r.ID, &r.StartedAt, &r.FinishedAt, &r.CreatedAt}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
