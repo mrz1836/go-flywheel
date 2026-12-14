@@ -11,7 +11,6 @@ import (
 
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // Stats rollup defaults, applied when the SchedulerConfig field is left zero.
@@ -578,7 +577,9 @@ var errRollupWouldShrink = errors.New("recompute counts fewer than the stored ro
 // transaction, after its stats rows, so the two tables always hold the same
 // hours.
 //
-// It reports the number of (kind, queue) groups written.
+// The recompute reads on db's connection; the transaction is one GORM begins on
+// db (gormTx), or a savepoint inside db's own. It reports the number of (kind,
+// queue) groups written.
 func rollupHour(
 	ctx context.Context, db *gorm.DB, hour, rolledAt time.Time, guard bool, step coverageStep,
 ) (int, error) {
@@ -588,34 +589,26 @@ func rollupHour(
 	}
 	rows := hourRows(hour, win.runs, rolledAt)
 	groups := errorGroupHourRows(hour, win.groups, rolledAt)
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockStatsHour(tx, hour); err != nil {
+	err = gormTx(ctx, db, func(ex Executor) error {
+		if err := lockStatsHour(ctx, ex, hour); err != nil {
 			return err
 		}
 		if guard {
-			if err := refuseShrink(tx, hour, win.runs); err != nil {
+			if err := refuseShrink(ctx, ex, hour, win.runs); err != nil {
 				return err
 			}
 		}
-		if err := tx.Where("bucket_start_unix = ?", hour.Unix()).Delete(&jobStatsHourlyRow{}).Error; err != nil {
+		if _, err := ex.Exec(ctx, `DELETE FROM job_stats_hourly WHERE bucket_start_unix = $1`, hour.Unix()); err != nil {
 			return fmt.Errorf("clear hour: %w", err)
 		}
-		if len(rows) > 0 {
-			if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&rows).Error; err != nil {
-				return fmt.Errorf("write hour: %w", err)
-			}
+		if err := statsHourlyTable.upsert(ctx, ex, len(rows), statsHourlyArgs(rows)); err != nil {
+			return fmt.Errorf("write hour: %w", err)
 		}
-		if err := tx.Where("bucket_start_unix = ?", hour.Unix()).Delete(&jobErrorGroupHourlyRow{}).Error; err != nil {
+		if _, err := ex.Exec(ctx, `DELETE FROM job_error_groups_hourly WHERE bucket_start_unix = $1`, hour.Unix()); err != nil {
 			return fmt.Errorf("clear hour's error groups: %w", err)
 		}
-		if len(groups) > 0 {
-			if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&groups).Error; err != nil {
-				return fmt.Errorf("write hour's error groups: %w", err)
-			}
-		}
-		ex, err := bridgeGORM(tx)
-		if err != nil {
-			return err
+		if err := errorGroupHourlyTable.upsert(ctx, ex, len(groups), errorGroupHourlyArgs(groups)); err != nil {
+			return fmt.Errorf("write hour's error groups: %w", err)
 		}
 		return applyCoverageStep(ctx, ex, step, rolledAt)
 	})
@@ -625,40 +618,146 @@ func rollupHour(
 	return len(win.runs), nil
 }
 
+// rollupTable is one of the hourly rollup tables, with the columns an upsert
+// of a rolled hour's rows names: the primary key, which is the conflict target,
+// then every column the upsert overwrites when the key is stored already.
+// TestRollupUpsertColumns holds both lists to the migrated table, so a column
+// added to the table and the row but not to the upsert fails it.
+type rollupTable struct {
+	name    string
+	key     []string
+	updated []string
+}
+
+// The two hourly rollup tables. Every column outside the key is overwritten,
+// enqueued included: its column default exists only for the release that added
+// it to populated tables, and the upsert always writes it.
+//
+//nolint:gochecknoglobals // fixed column lists
+var (
+	statsHourlyTable = rollupTable{
+		name: "job_stats_hourly",
+		key:  []string{"bucket_start_unix", "kind", "queue"},
+		updated: []string{
+			"attempts", "success", "error", "timeout", "snooze", "cancelled", "crashed", "superseded", "discarded",
+			"enqueued", "dur_count", "dur_sum_ms", "dur_max_ms", "dur_p50_ms", "dur_p95_ms", "dur_p99_ms", "dur_hist",
+			"slowest_run_id", "wait_count", "wait_sum_ms", "wait_max_ms", "wait_p95_ms", "wait_hist",
+			"cost_micros_sum", "hist_version", "rolled_at",
+		},
+	}
+	errorGroupHourlyTable = rollupTable{
+		name: "job_error_groups_hourly",
+		key:  []string{"bucket_start_unix", "kind", "fingerprint"},
+		updated: []string{
+			"error_class", "failures", "discarded", "first_run_id", "last_run_id", "sample_message", "rolled_at",
+		},
+	}
+)
+
+// upsertSQL returns the statement that writes rows rows of t, each binding its
+// key then its updated columns, in that order, numbered $1 onward row after
+// row:
+//
+//	INSERT INTO t (key…, updated…) VALUES ($1, …), …
+//	ON CONFLICT (key…) DO UPDATE SET c = excluded.c, …
+func (t rollupTable) upsertSQL(rows int) string {
+	var b strings.Builder
+	b.WriteString(`INSERT INTO ` + t.name + ` (`)
+	b.WriteString(strings.Join(t.key, ", "))
+	for _, c := range t.updated {
+		b.WriteString(", " + c)
+	}
+	b.WriteString(`) VALUES `)
+	writeValueRows(&b, rows, len(t.key)+len(t.updated))
+	b.WriteString(` ON CONFLICT (` + strings.Join(t.key, ", ") + `) DO UPDATE SET `)
+	for i, c := range t.updated {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(c + " = excluded." + c)
+	}
+	return b.String()
+}
+
+// upsert writes rows rows of t on ex, as one statement, binding args: nothing
+// when rows is zero.
+func (t rollupTable) upsert(ctx context.Context, ex Executor, rows int, args []any) error {
+	if rows == 0 {
+		return nil
+	}
+	_, err := ex.Exec(ctx, t.upsertSQL(rows), args...)
+	return err
+}
+
+// statsHourlyArgs binds rows in statsHourlyTable's column order. JSON travels as
+// text, which PostgreSQL parses as jsonb and SQLite stores as written.
+func statsHourlyArgs(rows []jobStatsHourlyRow) []any {
+	args := make([]any, 0, len(rows)*(len(statsHourlyTable.key)+len(statsHourlyTable.updated)))
+	for i := range rows {
+		r := &rows[i]
+		args = append(args, r.BucketStartUnix, r.Kind, r.Queue,
+			r.Attempts, r.Success, r.Error, r.Timeout, r.Snooze, r.Cancelled, r.Crashed, r.Superseded, r.Discarded,
+			r.Enqueued, r.DurCount, r.DurSumMs, r.DurMaxMs, r.DurP50Ms, r.DurP95Ms, r.DurP99Ms, jsonOrNull(r.DurHist),
+			stringOrNull(r.SlowestRunID), r.WaitCount, r.WaitSumMs, r.WaitMaxMs, r.WaitP95Ms, jsonOrNull(r.WaitHist),
+			r.CostMicrosSum, r.HistVersion, r.RolledAt)
+	}
+	return args
+}
+
+// errorGroupHourlyArgs binds rows in errorGroupHourlyTable's column order.
+func errorGroupHourlyArgs(rows []jobErrorGroupHourlyRow) []any {
+	args := make([]any, 0, len(rows)*(len(errorGroupHourlyTable.key)+len(errorGroupHourlyTable.updated)))
+	for i := range rows {
+		r := &rows[i]
+		args = append(args, r.BucketStartUnix, r.Kind, r.Fingerprint,
+			r.ErrorClass, r.Failures, r.Discarded, stringOrNull(r.FirstRunID), stringOrNull(r.LastRunID),
+			r.SampleMessage, r.RolledAt)
+	}
+	return args
+}
+
+// stringOrNull binds an optional text or id column: its value, or NULL.
+func stringOrNull(s *string) any {
+	if s == nil {
+		return nil
+	}
+	return *s
+}
+
 // statsLockClass is the first key of the advisory lock that serializes writers
 // of one rollup hour on PostgreSQL: "flyw" as an int32, a namespace no host
 // lock is likely to share. The second key is the hour.
 const statsLockClass = 0x666c7977
 
 // lockStatsHour serializes, on PostgreSQL, every transaction replacing the same
-// hour: a transaction-scoped advisory lock keyed on it, released at commit.
+// hour: a transaction-scoped advisory lock keyed on it, taken on ex, the
+// replacing transaction, and released at its commit.
 //
 // Without it two replaces of one hour — a duplicate Scheduler, or RebuildStats
 // overlapping the rollup — delete and re-insert the same keys concurrently, and
 // each can end up waiting on a key the other inserted: a deadlock PostgreSQL
 // breaks by failing one of them. Serialized, the second replace simply runs after
 // the first and writes the same rows. SQLite needs no lock: it has one writer.
-func lockStatsHour(tx *gorm.DB, hour time.Time) error {
-	if tx.Name() != "postgres" {
+func lockStatsHour(ctx context.Context, ex Executor, hour time.Time) error {
+	if dialectOf(ex) != DialectPostgres {
 		return nil
 	}
-	if err := tx.Exec(`SELECT pg_advisory_xact_lock(?, ?)`,
-		statsLockClass, int32(hour.Unix()/3600)).Error; err != nil { //nolint:gosec // hours since 1970 fit an int32 until the year 246,000
+	if _, err := ex.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`,
+		statsLockClass, int32(hour.Unix()/3600)); err != nil { //nolint:gosec // hours since 1970 fit an int32 until the year 246,000
 		return fmt.Errorf("lock hour: %w", err)
 	}
 	return nil
 }
 
 // refuseShrink compares a recompute's run count and enqueue count for hour
-// against what the stored hour-total row counts, inside the replacing
+// against what the stored hour-total row counts, on ex inside the replacing
 // transaction, and refuses when either is fewer.
-func refuseShrink(tx *gorm.DB, hour time.Time, aggs map[statsGroup]*runAgg) error {
-	var stored struct{ Runs, Enqueued int64 }
-	if err := tx.Model(&jobStatsHourlyRow{}).
-		Select("CAST(COALESCE(SUM(attempts + superseded), 0) AS BIGINT) AS runs, "+
-			"CAST(COALESCE(SUM(enqueued), 0) AS BIGINT) AS enqueued").
-		Where("bucket_start_unix = ? AND kind = ? AND queue = ?", hour.Unix(), statsTotalKey, statsTotalKey).
-		Scan(&stored).Error; err != nil {
+func refuseShrink(ctx context.Context, ex Executor, hour time.Time, aggs map[statsGroup]*runAgg) error {
+	var storedRuns, storedEnqueued int64
+	if err := ex.QueryRow(ctx, `SELECT CAST(COALESCE(SUM(attempts + superseded), 0) AS BIGINT) AS runs, `+
+		`CAST(COALESCE(SUM(enqueued), 0) AS BIGINT) AS enqueued FROM job_stats_hourly `+
+		`WHERE bucket_start_unix = $1 AND kind = $2 AND queue = $3`, hour.Unix(), statsTotalKey, statsTotalKey).
+		Scan(&storedRuns, &storedEnqueued); err != nil {
 		return fmt.Errorf("read stored hour: %w", err)
 	}
 	var runs, enqueued int64
@@ -666,11 +765,11 @@ func refuseShrink(tx *gorm.DB, hour time.Time, aggs map[statsGroup]*runAgg) erro
 		runs += a.Attempts + a.Superseded
 		enqueued += a.Enqueued
 	}
-	if runs < stored.Runs {
-		return fmt.Errorf("%w: runs (%d stored, %d recomputed)", errRollupWouldShrink, stored.Runs, runs)
+	if runs < storedRuns {
+		return fmt.Errorf("%w: runs (%d stored, %d recomputed)", errRollupWouldShrink, storedRuns, runs)
 	}
-	if enqueued < stored.Enqueued {
-		return fmt.Errorf("%w: enqueued jobs (%d stored, %d recomputed)", errRollupWouldShrink, stored.Enqueued, enqueued)
+	if enqueued < storedEnqueued {
+		return fmt.Errorf("%w: enqueued jobs (%d stored, %d recomputed)", errRollupWouldShrink, storedEnqueued, enqueued)
 	}
 	return nil
 }
@@ -883,13 +982,17 @@ func rollupPass(ctx context.Context, db *gorm.DB, now time.Time, cfg rollupConfi
 	res.RolledFrom, res.Watermark = p.From, p.To
 
 	// Prune by primary-key range: the hours below the retention boundary, which
-	// the range was raised past above, in both tables.
-	for _, model := range []any{&jobStatsHourlyRow{}, &jobErrorGroupHourlyRow{}} {
-		pruned := db.WithContext(ctx).Where("bucket_start_unix < ?", earliest.Unix()).Delete(model)
-		if pruned.Error != nil {
-			return res, fmt.Errorf("prune stats rollups: %w", pruned.Error)
+	// the range was raised past above, in both tables, one statement each.
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return res, fmt.Errorf("prune stats rollups: %w", err)
+	}
+	for _, table := range []rollupTable{statsHourlyTable, errorGroupHourlyTable} {
+		n, err := ex.Exec(ctx, `DELETE FROM `+table.name+` WHERE bucket_start_unix < $1`, earliest.Unix())
+		if err != nil {
+			return res, fmt.Errorf("prune stats rollups: %w", err)
 		}
-		res.Pruned += pruned.RowsAffected
+		res.Pruned += n
 	}
 	return res, nil
 }

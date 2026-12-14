@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // The tests in this file pin what the maintenance statements do with the rows:
@@ -28,6 +30,11 @@ func TestMaintenanceStatements(t *testing.T) {
 func TestMaintenanceStatementCounts(t *testing.T) {
 	t.Parallel()
 	maintenanceStatementSuite(t, sqliteOpener)
+}
+
+func TestRollupUpsertColumns(t *testing.T) {
+	t.Parallel()
+	rollupUpsertSuite(t, sqliteOpener)
 }
 
 // maintenanceBase is the whole UTC hour the suite's fixtures are placed around.
@@ -599,4 +606,118 @@ func maintenanceStatementSuite(t *testing.T, open dbOpener) {
 	require.EqualValues(t, 1, changed)
 	assert.Equal(t, []string{"SELECT", "BEGIN", "UPDATE", "COMMIT", "SELECT"}, log.take(),
 		"NormalizeRunTimestamps: a batch's read and its transaction, then the empty read")
+}
+
+// statsRowOf is a job_stats_hourly row of bucket whose every column outside the
+// key is set, each to its own value derived from v, so an upsert that left one
+// out would show.
+func statsRowOf(bucket, v int64, slowest *string) jobStatsHourlyRow {
+	return jobStatsHourlyRow{
+		BucketStartUnix: bucket, Kind: "upsert.kind", Queue: defaultQueue,
+		Attempts: v + 1, Success: v + 2, Error: v + 3, Timeout: v + 4, Snooze: v + 5, Cancelled: v + 6, Crashed: v + 7,
+		Superseded: v + 8, Discarded: v + 9, Enqueued: v + 10, DurCount: v + 11, DurSumMs: v + 12, DurMaxMs: v + 13,
+		DurP50Ms: v + 14, DurP95Ms: v + 15, DurP99Ms: v + 16, DurHist: datatypes.JSON(fmt.Sprintf(`[[1,%d]]`, v)),
+		SlowestRunID: slowest, WaitCount: v + 17, WaitSumMs: v + 18, WaitMaxMs: v + 19, WaitP95Ms: v + 20,
+		WaitHist: datatypes.JSON(fmt.Sprintf(`[[2,%d]]`, v)), CostMicrosSum: v + 21, HistVersion: int(v + 22),
+		RolledAt: maintenanceBase().Add(time.Duration(v) * time.Minute),
+	}
+}
+
+// errorGroupRowOf is statsRowOf for job_error_groups_hourly.
+func errorGroupRowOf(bucket, v int64, first, last *string) jobErrorGroupHourlyRow {
+	return jobErrorGroupHourlyRow{
+		BucketStartUnix: bucket, Kind: "upsert.kind", Fingerprint: "fp",
+		ErrorClass: fmt.Sprintf("class-%d", v), Failures: v + 1, Discarded: v + 2, FirstRunID: first, LastRunID: last,
+		SampleMessage: fmt.Sprintf("message %d", v), RolledAt: maintenanceBase().Add(time.Duration(v) * time.Minute),
+	}
+}
+
+// rollupColumns reads every column of table's row in bucket by name, the key's
+// bucket left out.
+func rollupColumns(t *testing.T, db *gorm.DB, table string, bucket int64) map[string]any {
+	t.Helper()
+	row := map[string]any{}
+	require.NoError(t, db.Table(table).Where("bucket_start_unix = ?", bucket).Take(&row).Error)
+	delete(row, "bucket_start_unix")
+	return row
+}
+
+// rollupUpsertSuite holds the rollup's upserts to their tables: each names the
+// table's primary key and then every other column, binds one value for each,
+// and on a key stored already overwrites every column but the key, exactly as
+// GORM's OnConflict{UpdateAll} did.
+//
+//nolint:gocognit // two subtests, each over both rollup tables
+func rollupUpsertSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+
+	t.Run("each upsert names its table's key, then every other column, with one value for each", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		ex, err := bridgeGORM(db)
+		require.NoError(t, err)
+		tables, err := readTableColumns(context.Background(), ex, []string{statsHourlyTable.name, errorGroupHourlyTable.name})
+		require.NoError(t, err)
+		for _, c := range []struct {
+			table  rollupTable
+			perRow int
+		}{
+			{statsHourlyTable, len(statsHourlyArgs(make([]jobStatsHourlyRow, 1)))},
+			{errorGroupHourlyTable, len(errorGroupHourlyArgs(make([]jobErrorGroupHourlyRow, 1)))},
+		} {
+			got, ok := tables[c.table.name]
+			require.True(t, ok, c.table.name)
+			assert.Equal(t, got.PrimaryKey, c.table.key, "%s: the conflict target is the primary key", c.table.name)
+			var rest []string
+			for _, col := range got.Columns {
+				if !slices.Contains(got.PrimaryKey, col.Name) {
+					rest = append(rest, col.Name)
+				}
+			}
+			assert.Equal(t, rest, c.table.updated, "%s: every other column is overwritten, in the table's order", c.table.name)
+			assert.Equal(t, len(c.table.key)+len(c.table.updated), c.perRow, "%s: one value per column", c.table.name)
+		}
+	})
+
+	t.Run("a second upsert of a key overwrites every other column, as GORM's UpdateAll did", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		ctx := context.Background()
+		ex, err := bridgeGORM(db)
+		require.NoError(t, err)
+		first, last := models.NewID(), models.NewID()
+		const plain, reference = 1_000_000, 2_000_000
+		for _, bucket := range []int64{plain, reference} {
+			stats := [][]jobStatsHourlyRow{{statsRowOf(bucket, 10, &first)}, {statsRowOf(bucket, 20, nil)}}
+			groups := [][]jobErrorGroupHourlyRow{{errorGroupRowOf(bucket, 10, &first, &first)}, {errorGroupRowOf(bucket, 20, nil, &last)}}
+			for i := range stats {
+				if bucket == plain {
+					require.NoError(t, statsHourlyTable.upsert(ctx, ex, 1, statsHourlyArgs(stats[i])))
+					require.NoError(t, errorGroupHourlyTable.upsert(ctx, ex, 1, errorGroupHourlyArgs(groups[i])))
+					continue
+				}
+				require.NoError(t, db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&stats[i]).Error)
+				require.NoError(t, db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&groups[i]).Error)
+			}
+		}
+
+		for _, table := range []string{statsHourlyTable.name, errorGroupHourlyTable.name} {
+			assert.Equal(t, rollupColumns(t, db, table, reference), rollupColumns(t, db, table, plain),
+				"%s: the plain upsert leaves what GORM's left", table)
+		}
+		var stored jobStatsHourlyRow
+		require.NoError(t, db.Where("bucket_start_unix = ?", plain).Take(&stored).Error)
+		want := statsRowOf(plain, 20, nil)
+		assert.True(t, want.RolledAt.Equal(stored.RolledAt))
+		assert.JSONEq(t, string(want.DurHist), string(stored.DurHist))
+		assert.JSONEq(t, string(want.WaitHist), string(stored.WaitHist))
+		stored.RolledAt, stored.DurHist, stored.WaitHist = want.RolledAt, want.DurHist, want.WaitHist
+		assert.Equal(t, want, stored, "every column took the second upsert's value, slowest_run_id's NULL included")
+		var group jobErrorGroupHourlyRow
+		require.NoError(t, db.Where("bucket_start_unix = ?", plain).Take(&group).Error)
+		wantGroup := errorGroupRowOf(plain, 20, nil, &last)
+		assert.True(t, wantGroup.RolledAt.Equal(group.RolledAt))
+		group.RolledAt = wantGroup.RolledAt
+		assert.Equal(t, wantGroup, group)
+	})
 }

@@ -85,3 +85,27 @@ func queryStrings(ctx context.Context, ex Executor, query string, args ...any) (
 	}
 	return out, rows.Close()
 }
+
+// writeValueRows writes rows parenthesized tuples of cols placeholders each,
+// comma-separated and numbered $1 onward row after row: a multi-row insert's
+// VALUES list, or the list of a row-value IN. The placeholders are written
+// straight into b, so the list costs no allocation of its own whatever its size.
+func writeValueRows(b *strings.Builder, rows, cols int) {
+	var digits [20]byte
+	p := 0
+	for r := range rows {
+		if r > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteByte('(')
+		for c := range cols {
+			if c > 0 {
+				b.WriteString(", ")
+			}
+			p++
+			b.WriteByte('$')
+			b.Write(strconv.AppendInt(digits[:0], int64(p), 10))
+		}
+		b.WriteByte(')')
+	}
+}

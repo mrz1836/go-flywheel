@@ -33,6 +33,16 @@ func TestMaintenanceStatementCountsPostgres(t *testing.T) {
 	}
 }
 
+func TestRollupUpsertColumnsPostgres(t *testing.T) {
+	t.Parallel()
+	for _, schema := range postgresIDSchemas() {
+		t.Run(schema.name, func(t *testing.T) {
+			t.Parallel()
+			rollupUpsertSuite(t, schema.open)
+		})
+	}
+}
+
 // lockTestHour returns an hour no other test rolls: the advisory lock that
 // serializes a rollup hour is keyed on the hour alone, and advisory locks are
 // held database-wide, so a test that holds one must not share its hour with a
