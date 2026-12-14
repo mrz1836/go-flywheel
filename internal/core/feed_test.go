@@ -260,7 +260,7 @@ func TestFinishFeedRefusesABadRequest(t *testing.T) {
 	}
 	for _, c := range refused {
 		t.Run(c.name, func(t *testing.T) {
-			session, rec := recordStatements(db)
+			session, rec := recordStatements(t, db)
 			_, err := ListRunFinishes(ctx, session, c.p)
 			requireFieldRefusal(t, err, c.field)
 			assert.Empty(t, rec.stmt, "a refusal runs no statement")

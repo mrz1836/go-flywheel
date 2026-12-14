@@ -11,28 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
-
-// sqlRecorder is a GORM logger that records every statement it is shown, with
-// its values interpolated, so a plan test can EXPLAIN exactly what an API
-// emitted rather than a hand-written copy that drifts from it.
-type sqlRecorder struct {
-	logger.Interface
-	mu   sync.Mutex
-	stmt []string
-}
-
-// Trace records the statement.
-func (r *sqlRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
-	sql, _ := fc()
-	r.mu.Lock()
-	r.stmt = append(r.stmt, sql)
-	r.mu.Unlock()
-}
-
-// LogMode keeps the recorder installed whatever level a caller asks for.
-func (r *sqlRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
 
 // captureSQL runs fn against a session of db that records its statements, and
 // returns the SELECTs it issued.

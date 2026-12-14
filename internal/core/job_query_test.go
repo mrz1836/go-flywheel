@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -17,7 +18,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // queryDay0 is the first of the query fixture's three created days.
@@ -36,11 +36,46 @@ func idAt(t time.Time, seq int) string {
 	return fmt.Sprintf("%s-%s-7000-8000-%012x", h[:8], h[8:], seq)
 }
 
-// recordStatements returns a session of db that records every statement it runs,
-// so a test can prove a refusal ran none.
-func recordStatements(db *gorm.DB) (*gorm.DB, *sqlRecorder) {
-	rec := &sqlRecorder{Interface: logger.Discard}
-	return db.Session(&gorm.Session{Logger: rec}), rec
+// sqlRecorder keeps the statements a recordStatements session sent, in order.
+type sqlRecorder struct {
+	mu   sync.Mutex
+	stmt []string
+}
+
+// recordStatements returns a session of db that records every statement sent
+// through its connection pool, so a test can prove a refusal ran none. The
+// statements are recorded where they leave for the database (hookStatements):
+// those GORM builds, those the runtime writes as plain SQL, and those of every
+// transaction begun on the session.
+func recordStatements(t *testing.T, db *gorm.DB) (*gorm.DB, *sqlRecorder) {
+	t.Helper()
+	rec := &sqlRecorder{}
+	// A GORM session with a context of its own has a statement of its own, so
+	// the hook stays off db.
+	session := db.Session(&gorm.Session{Context: context.Background()})
+	hookStatements(t, session, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		rec.mu.Lock()
+		rec.stmt = append(rec.stmt, query)
+		rec.mu.Unlock()
+		return nil
+	}})
+	return session, rec
+}
+
+// TestRecordStatementsSeesPlainSQL proves recordStatements records a statement
+// the runtime writes as plain SQL on the session's pool as well as one GORM
+// builds, so a refusal test that finds nothing recorded proves nothing ran.
+func TestRecordStatementsSeesPlainSQL(t *testing.T) {
+	t.Parallel()
+	session, rec := recordStatements(t, newDB(t))
+	var n int
+	require.NoError(t, session.Raw("SELECT 1").Scan(&n).Error)
+	ex, err := bridgeGORM(session)
+	require.NoError(t, err)
+	require.NoError(t, ex.QueryRow(context.Background(), "SELECT 2").Scan(&n))
+
+	assert.Contains(t, rec.stmt, "SELECT 1", "a statement GORM sent")
+	assert.Contains(t, rec.stmt, "SELECT 2", "a plain statement on the session's pool")
 }
 
 // queryJob is one job of the filter fixture. Its id and created_at are its
@@ -722,7 +757,7 @@ func TestQueryJobsRefusesACursorFromAnotherSort(t *testing.T) {
 	}
 	for _, c := range refused {
 		t.Run(c.name, func(t *testing.T) {
-			recorded, rec := recordStatements(db)
+			recorded, rec := recordStatements(t, db)
 			_, err := QueryJobs(ctx, recorded, c.q)
 			requireFieldRefusal(t, err, "cursor")
 			assert.Empty(t, rec.stmt, "a refused cursor runs no statement")
@@ -768,7 +803,7 @@ func TestQueryJobsRefusesAnInvalidQueryNamingTheField(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			recorded, rec := recordStatements(db)
+			recorded, rec := recordStatements(t, db)
 			_, err := QueryJobs(ctx, recorded, c.q)
 			requireFieldRefusal(t, err, c.field)
 			if c.filter {
@@ -856,7 +891,7 @@ func TestContainmentIsRefusedOnSQLite(t *testing.T) {
 		ArgsContains: json.RawMessage(`{"person_id":"p1"}`),
 		CreatedFrom:  queryDay(0), CreatedTo: queryDay(1),
 	}
-	recorded, rec := recordStatements(db)
+	recorded, rec := recordStatements(t, db)
 	_, err := QueryJobs(ctx, recorded, q)
 	require.ErrorIs(t, err, ErrUnsupportedDialect)
 	require.NotErrorIs(t, err, ErrValidation)
@@ -1040,7 +1075,7 @@ func TestErrorContainsNeedsABoundedWindowAndIsRefusedOnSQLite(t *testing.T) {
 	}
 	for name, q := range refused {
 		t.Run(name, func(t *testing.T) {
-			session, rec := recordStatements(db)
+			session, rec := recordStatements(t, db)
 			_, err := QueryJobs(ctx, session, q)
 			requireFieldRefusal(t, err, "error_contains")
 			_, err = CountJobs(ctx, session, q)
@@ -1054,7 +1089,7 @@ func TestErrorContainsNeedsABoundedWindowAndIsRefusedOnSQLite(t *testing.T) {
 		"an_open_end":      {ErrorContains: "refused", CreatedFrom: now.Add(-MaxContainmentWindow)},
 	} {
 		t.Run("sqlite_refuses_"+name, func(t *testing.T) {
-			session, rec := recordStatements(db)
+			session, rec := recordStatements(t, db)
 			_, err := QueryJobs(ctx, session, q)
 			require.ErrorIs(t, err, ErrUnsupportedDialect)
 			assert.NotErrorIs(t, err, ErrValidation, "the window is valid; only the dialect is refused")
@@ -1085,7 +1120,7 @@ func TestLatestRunFiltersRefuseABadRequest(t *testing.T) {
 		"a_class_beside_valid_ones": {JobQuery{Kinds: []string{"latest"}, ErrorClasses: []ErrorClass{"Permanent"}}, "error_classes"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			session, rec := recordStatements(db)
+			session, rec := recordStatements(t, db)
 			_, err := QueryJobs(ctx, session, c.q)
 			requireFieldRefusal(t, err, c.field)
 			_, err = CountJobs(ctx, session, c.q)

@@ -154,9 +154,9 @@ func NonTerminalStates() []JobState {
 	return []JobState{StateAvailable, StateRunning, StateRetryable, StateScheduled, StatePaused}
 }
 
-// nonTerminalStateStrings returns NonTerminalStates as the []string a GORM
-// "state IN ?" clause binds against, so the inspection queries share one
-// conversion instead of each re-deriving it.
+// nonTerminalStateStrings returns NonTerminalStates as strings, the values a
+// state IN list binds, so the inspection queries share one conversion instead
+// of each re-deriving it.
 func nonTerminalStateStrings() []string {
 	return stateStrings(NonTerminalStates())
 }
@@ -190,13 +190,14 @@ func TerminalStates() []JobState {
 	return []JobState{StateSucceeded, StateCancelled, StateDiscarded}
 }
 
-// terminalStateStrings returns TerminalStates as the []string a GORM
-// "state IN ?" clause binds against.
+// terminalStateStrings returns TerminalStates as strings, the values a state IN
+// list binds.
 func terminalStateStrings() []string {
 	return stateStrings(TerminalStates())
 }
 
-// stateStrings converts a JobState slice to the []string a GORM bind expects.
+// stateStrings converts a JobState slice to strings, the values a state IN list
+// binds.
 func stateStrings(states []JobState) []string {
 	out := make([]string, len(states))
 	for i, s := range states {
@@ -288,22 +289,30 @@ const defaultListJobsLimit = 50
 // clock at insert: a job inserted under a models.SimulatedClock or FixedClock, or
 // seeded with an explicit CreatedAt. Such a job is listed where its id puts it.
 func ListJobs(ctx context.Context, db *gorm.DB, p ListJobsParams) ([]JobView, error) {
-	query := db.WithContext(ctx).Model(&jobRow{})
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: list jobs: %w", err)
+	}
+	var (
+		a     sqlArgs
+		query strings.Builder
+	)
+	query.WriteString("SELECT " + jobViewSelect + " FROM jobs WHERE ")
 	if p.State != "" {
-		query = query.Where("state = ?", p.State)
+		query.WriteString("state = " + a.bind(p.State) + " AND ")
 	}
 	if p.Kind != "" {
-		query = query.Where("kind = ?", p.Kind)
+		query.WriteString("kind = " + a.bind(p.Kind) + " AND ")
 	}
 	if p.Queue != "" {
-		query = query.Where("queue = ?", p.Queue)
+		query.WriteString("queue = " + a.bind(p.Queue) + " AND ")
 	}
 	if p.BeforeID != "" {
-		query = query.Where("id < ?", p.BeforeID)
+		query.WriteString("id < " + a.bind(p.BeforeID) + " AND ")
 	}
-	limit := readLimit(p.Limit, defaultListJobsLimit)
-	var rows []jobRow
-	if err := query.Select(jobViewColumns()).Order("id desc").Limit(limit).Find(&rows).Error; err != nil {
+	query.WriteString("deleted_at IS NULL ORDER BY id desc " + limitSQL(&a, dialectOf(ex), readLimit(p.Limit, defaultListJobsLimit)))
+	rows, err := queryJobRows(ctx, ex, query.String(), a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: list jobs: %w", err)
 	}
 	views := make([]JobView, len(rows))
@@ -313,39 +322,86 @@ func ListJobs(ctx context.Context, db *gorm.DB, p ListJobsParams) ([]JobView, er
 	return views, nil
 }
 
-// FindJob returns the JobView for id, reading through the host-provided db. A
-// soft-deleted job is excluded (gorm scopes deleted_at IS NULL). A miss returns
+// FindJob returns the JobView for id, reading through the host-provided db: one
+// primary-key read. A soft-deleted job is excluded. A miss returns
 // ErrJobNotFound so the caller can map it to a 404.
 func FindJob(ctx context.Context, db *gorm.DB, id string) (JobView, error) {
-	view, err := findJobView(ctx, db, id)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return JobView{}, fmt.Errorf("flywheel: find job: %w", err)
+	}
+	view, err := findJobView(ctx, ex, id)
 	if err != nil && !errors.Is(err, ErrJobNotFound) {
 		return JobView{}, fmt.Errorf("flywheel: find job: %w", err)
 	}
 	return view, err
 }
 
-// findJobView reads one job's JobView through db, soft-deleted excluded. A miss
-// returns ErrJobNotFound and any other failure the raw error, so FindJob and
-// WaitForJobWithOptions each wrap a failure in their own words.
-func findJobView(ctx context.Context, db *gorm.DB, id string) (JobView, error) {
-	var row jobRow
-	err := quietMissing(db).WithContext(ctx).Select(jobViewColumns()).Where("id = ?", id).First(&row).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return JobView{}, ErrJobNotFound
-	}
+// findJobViewSQL reads one job's JobView columns by id, soft-deleted excluded.
+const findJobViewSQL = "SELECT " + jobViewSelect + " FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1"
+
+// findJobView reads one job's JobView on ex, soft-deleted excluded. A miss
+// returns ErrJobNotFound and any other failure the raw error, so FindJob,
+// JobTree and WaitForJobWithOptions each wrap a failure in their own words. It
+// reads through Query, as GORM's First did, so an error from the statement is
+// the one returned.
+func findJobView(ctx context.Context, ex Executor, id string) (JobView, error) {
+	rows, err := queryJobRows(ctx, ex, findJobViewSQL, id)
 	if err != nil {
 		return JobView{}, err
 	}
-	return jobViewFromRow(row), nil
+	if len(rows) == 0 {
+		return JobView{}, ErrJobNotFound
+	}
+	return jobViewFromRow(rows[0]), nil
+}
+
+// queryJobRows runs query, a statement selecting jobViewColumns from jobs, on ex
+// and returns every row it reads.
+func queryJobRows(ctx context.Context, ex Executor, query string, args ...any) ([]jobRow, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []jobRow
+		row jobRow
+	)
+	// One destination list for every row: built in the loop, the variadic
+	// slice an interface's Scan takes escapes, an allocation per row.
+	dest := jobViewDest(&row)
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // jobViewColumns is exactly the columns jobViewFromRow reads — every JobView
 // field and nothing else, the args payload in particular — so the reads that
-// return a JobView never load a payload the view deliberately omits.
+// return a JobView never load a payload the view deliberately omits. They are
+// in the order jobViewDest scans them; jobViewSelect is the same list as SQL.
 func jobViewColumns() []string {
-	return []string{
-		"id", "kind", "queue", "state", "parent_job_id", "created_at", "attempt", "max_attempts",
-		"priority", "executor_class", "scheduled_at", "finalized_at", "updated_at", "tags",
+	return strings.Split(jobViewSelect, ", ")
+}
+
+// jobViewSelect is jobViewColumns as a select list.
+const jobViewSelect = "id, kind, queue, state, parent_job_id, created_at, attempt, max_attempts, " +
+	"priority, executor_class, scheduled_at, finalized_at, updated_at, tags"
+
+// jobViewDest returns where a row selected as jobViewColumns scans to: r's
+// fields, in the list's order. An id scans into a string, so a uuid id reads as
+// its text, and the tags as the bytes stored, nil when NULL.
+func jobViewDest(r *jobRow) []any {
+	return []any{
+		&r.ID, &r.Kind, &r.Queue, &r.State, &r.ParentJobID, &r.CreatedAt, &r.Attempt, &r.MaxAttempts,
+		&r.Priority, &r.ExecutorClass, &r.ScheduledAt, &r.FinalizedAt, &r.UpdatedAt, (*[]byte)(&r.Tags),
 	}
 }
 
@@ -366,21 +422,27 @@ func jobViewColumns() []string {
 // against a row stamped in UTC (exact to the nanosecond) and through julianday —
 // which reads the zone suffix, to the millisecond — against any other.
 func ListRuns(ctx context.Context, db *gorm.DB, jobID string, p ListRunsParams) ([]JobRunView, error) {
-	query := db.WithContext(ctx).Model(&jobRunRow{}).Where("job_id = ?", jobID)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: list runs: %w", err)
+	}
+	var a sqlArgs
+	query := "SELECT " + jobRunColumns + " FROM job_runs WHERE job_id = " + a.bind(jobID)
 	if p.BeforeAttempt > 0 {
-		query = query.Where("attempt < ?", p.BeforeAttempt)
+		query += " AND attempt < " + a.bind(p.BeforeAttempt)
 	}
 	if !p.Before.IsZero() {
 		before := p.Before.UTC()
-		if db.Name() == "sqlite" {
-			query = query.Where(`CASE WHEN substr(created_at, -6) = '+00:00' THEN created_at < ? `+
-				`ELSE julianday(created_at) < julianday(?) END`, before, before)
+		if dialectOf(ex) == DialectSQLite {
+			query += " AND CASE WHEN substr(created_at, -6) = '+00:00' THEN created_at < " + a.bind(before) +
+				" ELSE julianday(created_at) < julianday(" + a.bind(before) + ") END"
 		} else {
-			query = query.Where("created_at < ?", before)
+			query += " AND created_at < " + a.bind(before)
 		}
 	}
-	var rows []jobRunRow
-	if err := query.Order("attempt desc, id desc").Limit(readLimit(p.Limit, MaxReadLimit)).Find(&rows).Error; err != nil {
+	query += " ORDER BY attempt desc, id desc " + limitSQL(&a, dialectOf(ex), readLimit(p.Limit, MaxReadLimit))
+	rows, err := queryRunRows(ctx, ex, query, a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: list runs: %w", err)
 	}
 	views := make([]JobRunView, len(rows))
@@ -417,24 +479,50 @@ func LatestRun(ctx context.Context, db *gorm.DB, jobID string) (JobRunView, bool
 // queue's live depth), CountActiveByKind (in-flight jobs per kind, on
 // jobs_state), or Stats (outcomes over a window, from the hourly rollups).
 func Overview(ctx context.Context, db *gorm.DB, p OverviewParams) (JobsOverview, error) {
-	query := db.WithContext(ctx).Model(&jobRow{})
-	if p.Kind != "" {
-		query = query.Where("kind = ?", p.Kind)
-	}
-	var rows []struct {
-		State string
-		N     int
-	}
-	if err := query.Select("state, count(*) as n").Group("state").Scan(&rows).Error; err != nil {
+	ex, err := bridgeGORM(db)
+	if err != nil {
 		return JobsOverview{}, fmt.Errorf("flywheel: overview: %w", err)
 	}
-	counts := make(map[string]int, len(rows))
+	var a sqlArgs
+	query := "SELECT state, count(*) AS n FROM jobs WHERE "
+	if p.Kind != "" {
+		query += "kind = " + a.bind(p.Kind) + " AND "
+	}
+	counts, err := queryStateCounts(ctx, ex, query+"deleted_at IS NULL GROUP BY state", a.vals...)
+	if err != nil {
+		return JobsOverview{}, fmt.Errorf("flywheel: overview: %w", err)
+	}
 	total := 0
-	for _, row := range rows {
-		counts[row.State] = row.N
-		total += row.N
+	for _, n := range counts {
+		total += n
 	}
 	return JobsOverview{CountsByState: counts, Total: total}, nil
+}
+
+// queryStateCounts runs query, a statement selecting a state and a count per
+// row, on ex and returns the counts by state.
+func queryStateCounts(ctx context.Context, ex Executor, query string, args ...any) (map[string]int, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]int{}
+	var (
+		state string
+		n     int
+	)
+	dest := []any{&state, &n}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out[state] = n
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // ListActiveByKind returns the non-terminal jobs of the given kind, each with
@@ -451,22 +539,40 @@ func Overview(ctx context.Context, db *gorm.DB, p OverviewParams) (JobsOverview,
 // InsertOpts.UniqueActiveKey, which answers the same question with one index
 // probe.
 func ListActiveByKind(ctx context.Context, db *gorm.DB, kind string) ([]JobArgsView, error) {
-	var rows []jobRow
-	err := db.WithContext(ctx).
-		Where("kind = ? AND state IN ?", kind, nonTerminalStateStrings()).
-		Find(&rows).Error
+	ex, err := bridgeGORM(db)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: list active by kind: %w", err)
 	}
-	views := make([]JobArgsView, len(rows))
-	for i := range rows {
-		views[i] = JobArgsView{
-			ID:   rows[i].ID,
-			Kind: rows[i].Kind,
-			Args: []byte(rows[i].Args),
-		}
+	var a sqlArgs
+	views, err := queryArgsViews(ctx, ex, "SELECT id, kind, args FROM jobs WHERE kind = "+a.bind(kind)+
+		" AND state IN "+a.bindList(nonTerminalStateStrings())+" AND deleted_at IS NULL", a.vals...)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: list active by kind: %w", err)
 	}
 	return views, nil
+}
+
+// queryArgsViews runs query, a statement selecting a job's id, kind and args, on
+// ex and returns a view of every row it reads; never nil.
+func queryArgsViews(ctx context.Context, ex Executor, query string, args ...any) ([]JobArgsView, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []JobArgsView{}
+	var v JobArgsView
+	dest := []any{&v.ID, &v.Kind, &v.Args}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // CountRuns returns the total number of recorded job attempts (job_runs rows),
@@ -478,8 +584,12 @@ func ListActiveByKind(ctx context.Context, db *gorm.DB, kind string) ([]JobArgsV
 // hourly rollups; QueueDepths and CountActiveByKind are the bounded reads of
 // the live queue.
 func CountRuns(ctx context.Context, db *gorm.DB) (int64, error) {
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: count runs: %w", err)
+	}
 	var n int64
-	if err := db.WithContext(ctx).Model(&jobRunRow{}).Count(&n).Error; err != nil {
+	if err := ex.QueryRow(ctx, "SELECT count(*) FROM job_runs").Scan(&n); err != nil {
 		return 0, fmt.Errorf("flywheel: count runs: %w", err)
 	}
 	return n, nil
@@ -489,11 +599,64 @@ func CountRuns(ctx context.Context, db *gorm.DB) (int64, error) {
 // reading through db (soft-deleted excluded). It is the inspection seam for
 // "pending work remaining" telemetry.
 func CountActiveJobs(ctx context.Context, db *gorm.DB) (int64, error) {
-	var n int64
-	if err := db.WithContext(ctx).Model(&jobRow{}).Where("state IN ?", nonTerminalStateStrings()).Count(&n).Error; err != nil {
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: count active jobs: %w", err)
+	}
+	var (
+		a sqlArgs
+		n int64
+	)
+	if err := ex.QueryRow(ctx, "SELECT count(*) FROM jobs WHERE state IN "+a.bindList(nonTerminalStateStrings())+
+		" AND deleted_at IS NULL", a.vals...).Scan(&n); err != nil {
 		return 0, fmt.Errorf("flywheel: count active jobs: %w", err)
 	}
 	return n, nil
+}
+
+// jobRunColumns are every column of job_runs, in the order jobRunDest scans
+// them. They are named rather than selected with *, so a read of a database
+// whose schema is older than the binary fails naming the column it lacks
+// instead of leaving a field at its zero value.
+const jobRunColumns = "id, job_id, attempt, kind, queue, executor_class, executor_id, started_at, finished_at, " +
+	"outcome, error_class, error_message, error_payload, output, duration_ms, queue_wait_ms, cost_micros, " +
+	"enqueued_children, error_fingerprint, job_state, superseded, progress, progress_at, created_at"
+
+// jobRunDest returns where a row selected as jobRunColumns scans to: r's
+// fields, in the list's order. Ids scan into strings, so a uuid id reads as its
+// text, and each JSON column as the bytes stored, nil when NULL.
+func jobRunDest(r *jobRunRow) []any {
+	return []any{
+		&r.ID, &r.JobID, &r.Attempt, &r.Kind, &r.Queue, &r.ExecutorClass, &r.ExecutorID, &r.StartedAt, &r.FinishedAt,
+		&r.Outcome, &r.ErrorClass, &r.ErrorMessage, (*[]byte)(&r.ErrorPayload), (*[]byte)(&r.Output),
+		&r.DurationMs, &r.QueueWaitMs, &r.CostMicros, &r.EnqueuedChildren, &r.ErrorFingerprint, &r.JobState,
+		&r.Superseded, (*[]byte)(&r.Progress), &r.ProgressAt, &r.CreatedAt,
+	}
+}
+
+// queryRunRows runs query, a statement selecting jobRunColumns, on ex and
+// returns every row it reads.
+func queryRunRows(ctx context.Context, ex Executor, query string, args ...any) ([]jobRunRow, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []jobRunRow
+		row jobRunRow
+	)
+	dest := jobRunDest(&row)
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // jobViewFromRow projects an unexported jobRow into the public JobView.

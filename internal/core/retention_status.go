@@ -92,7 +92,7 @@ func RetentionStatus(
 		if row.Oldest, err = retentionOldest(ctx, ex, states, decides); err != nil {
 			return nil, fmt.Errorf("flywheel: retention status: %w", err)
 		}
-		if row.Due, err = retentionDue(ctx, db, ex, states, row.Cutoff, decides); err != nil {
+		if row.Due, err = retentionDue(ctx, ex, states, row.Cutoff, decides); err != nil {
 			return nil, fmt.Errorf("flywheel: retention status: %w", err)
 		}
 		out = append(out, row)
@@ -131,10 +131,9 @@ func retentionOldest(
 // retentionDue counts the finished jobs in states that decides selects and that
 // finalized before cutoff, soft-deleted ones included, as CountJobs counts:
 // exactly to DefaultCountCap, then capped, with the planner's estimate on
-// PostgreSQL. The count runs on ex; the estimate is estimateRows', which reads
-// through db, and is handed the same statement.
+// PostgreSQL. The count and the estimate run on ex, over the same statement.
 func retentionDue(
-	ctx context.Context, db *gorm.DB, ex Executor, states []JobState, cutoff time.Time, decides func(a *sqlArgs) string,
+	ctx context.Context, ex Executor, states []JobState, cutoff time.Time, decides func(a *sqlArgs) string,
 ) (JobCount, error) {
 	var a sqlArgs
 	matching := `SELECT 1 FROM jobs WHERE state IN ` + a.bindList(stateStrings(states)) +
@@ -149,10 +148,7 @@ func retentionDue(
 	}
 	out := JobCount{N: DefaultCountCap, Capped: true}
 	if dialectOf(ex) == DialectPostgres {
-		// A GORM statement with GORM's ? placeholders, the same values in the same
-		// order: estimateRows explains it as a subquery.
-		uncapped := db.WithContext(ctx).Raw(rebindQuestion(matching), a.vals...)
-		out.Estimate = max(estimateRows(db.WithContext(ctx), uncapped), DefaultCountCap+1)
+		out.Estimate = max(estimateRows(ctx, ex, matching, a.vals...), DefaultCountCap+1)
 	}
 	return out, nil
 }

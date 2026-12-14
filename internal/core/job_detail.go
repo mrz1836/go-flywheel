@@ -2,10 +2,10 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -101,19 +101,23 @@ func GetJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts GetJobO
 	if bound == 0 {
 		bound = defaultMaxArgsBytes
 	}
-	length := argsLengthSQL(db.Name())
-	cols := append(jobViewColumns(),
-		"metadata", "unique_key", "unique_active_key", "timeout_ms", "leased_until", "barrier_kind", "barrier_spec",
-		length+" AS args_bytes")
-	query := quietMissing(db).WithContext(ctx).Model(&jobRow{})
-	if bound < 0 {
-		query = query.Select(strings.Join(append(cols, "args"), ", "))
-	} else {
-		query = query.Select(strings.Join(cols, ", ")+", CASE WHEN "+length+" <= ? THEN args END AS args", bound)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return JobDetail{}, fmt.Errorf("flywheel: get job: %w", err)
 	}
+	var a sqlArgs
+	length := argsLengthSQL(dialectOf(ex))
+	query := "SELECT " + jobViewSelect + ", metadata, unique_key, unique_active_key, timeout_ms, leased_until, " +
+		"barrier_kind, barrier_spec, " + length + " AS args_bytes, "
+	if bound < 0 {
+		query += "args"
+	} else {
+		query += "CASE WHEN " + length + " <= " + a.bind(bound) + " THEN args END AS args"
+	}
+	query += " FROM jobs WHERE id = " + a.bind(id) + " AND deleted_at IS NULL LIMIT 1"
 	var row jobDetailRow
-	if err := query.Where("id = ?", id).Take(&row).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := ex.QueryRow(ctx, query, a.vals...).Scan(jobDetailDest(&row)...); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			return JobDetail{}, ErrJobNotFound
 		}
 		return JobDetail{}, fmt.Errorf("flywheel: get job: %w", err)
@@ -122,12 +126,12 @@ func GetJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts GetJobO
 	detail := jobDetailFromRow(row, bound)
 	if row.Job.Attempt > 0 {
 		var run jobRunRow
-		err := quietMissing(db).WithContext(ctx).Where("job_id = ? AND attempt = ?", id, row.Job.Attempt).Take(&run).Error
+		err := ex.QueryRow(ctx, jobRunByAttemptSQL, id, row.Job.Attempt).Scan(jobRunDest(&run)...)
 		switch {
 		case err == nil:
 			view := jobRunViewFromRow(run)
 			detail.LatestRun = &view
-		case !errors.Is(err, gorm.ErrRecordNotFound):
+		case !errors.Is(err, sql.ErrNoRows):
 			return JobDetail{}, fmt.Errorf("flywheel: get job: %w", err)
 		}
 	}
@@ -137,18 +141,30 @@ func GetJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts GetJobO
 }
 
 // jobDetailRow is GetJob's read of one jobs row: the columns it selects, and
-// the args' length the database measured. The row is a named, exported field:
-// GORM does not scan into an unexported embedded struct.
+// the args' length the database measured.
 type jobDetailRow struct {
-	Job       jobRow `gorm:"embedded"`
-	ArgsBytes int    `gorm:"column:args_bytes"`
+	Job       jobRow
+	ArgsBytes int
 }
+
+// jobDetailDest returns where GetJob's row scans to, in its select list's
+// order: the JobView's columns, then the metadata, the unique keys, the
+// timeout, the lease, the barrier, the args' length and the args. Each JSON
+// column scans as the bytes stored, nil when NULL or, for args, not selected.
+func jobDetailDest(r *jobDetailRow) []any {
+	return append(jobViewDest(&r.Job), (*[]byte)(&r.Job.Metadata), &r.Job.UniqueKey, &r.Job.UniqueActiveKey,
+		&r.Job.TimeoutMs, &r.Job.LeasedUntil, &r.Job.BarrierKind, (*[]byte)(&r.Job.BarrierSpec), &r.ArgsBytes,
+		(*[]byte)(&r.Job.Args))
+}
+
+// jobRunByAttemptSQL reads one job's run of one attempt, by job_runs_job_attempt.
+const jobRunByAttemptSQL = "SELECT " + jobRunColumns + " FROM job_runs WHERE job_id = $1 AND attempt = $2 LIMIT 1"
 
 // argsLengthSQL is the SQL expression for the stored args' length in bytes: on
 // PostgreSQL the jsonb value's text rendering, the bytes a read of the column
 // sends; on SQLite the stored text.
-func argsLengthSQL(dialect string) string {
-	if dialect == "postgres" {
+func argsLengthSQL(d Dialect) string {
+	if d == DialectPostgres {
 		return "octet_length(args::text)"
 	}
 	return "length(CAST(args AS BLOB))"

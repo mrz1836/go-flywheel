@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,9 +52,9 @@ type BatchProgress struct {
 
 // Progress returns the rollup for one parent, reading through db. It is up to
 // three index-backed reads: the parent's own state (a primary-key lookup), the
-// grouped child-count read (GROUP BY state, served index-only by jobs_parent_state
-// with GORM's deleted_at IS NULL soft-delete scope), and — only when there is
-// pending work — the oldest pending child's scheduled_at.
+// grouped child-count read (GROUP BY state, served index-only by the partial index
+// jobs_parent_state, which its deleted_at IS NULL condition lets the planner use),
+// and — only when there is pending work — the oldest pending child's scheduled_at.
 //
 // An unknown or already-pruned parent is not an error: the children can outlive
 // the parent row, so Progress returns the children's rollup with an empty
@@ -62,47 +63,50 @@ type BatchProgress struct {
 func Progress(ctx context.Context, db *gorm.DB, parentJobID string) (BatchProgress, error) {
 	now := models.ClockFrom(ctx).Now(ctx)
 	bp := BatchProgress{ParentJobID: parentJobID, CountsByState: map[string]int{}}
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return BatchProgress{}, fmt.Errorf("flywheel: progress: %w", err)
+	}
 
 	// The parent's own state, best-effort: a parent pruned by retention or
 	// soft-deleted leaves its children pointing at an id no live row has, and that
 	// is a reportable state (empty ParentState), not a failure.
-	var parent jobRow
-	switch err := quietMissing(db).WithContext(ctx).Select("state").Where("id = ?", parentJobID).First(&parent).Error; {
+	var state string
+	switch err := ex.QueryRow(ctx, liveJobStateSQL, parentJobID).Scan(&state); {
 	case err == nil:
-		bp.ParentState = JobState(parent.State)
-	case errors.Is(err, gorm.ErrRecordNotFound):
+		bp.ParentState = JobState(state)
+	case errors.Is(err, sql.ErrNoRows):
 		// Leave ParentState empty: the parent row is gone or the id is unknown.
 	default:
 		return BatchProgress{}, fmt.Errorf("flywheel: progress parent state: %w", err)
 	}
 
-	// Grouped child counts. Model(&jobRow{}) applies the deleted_at IS NULL scope,
-	// which is both correct (a soft-deleted child is not part of the batch) and what
-	// keeps the read on the jobs_parent_state partial index.
-	var rows []struct {
-		State string
-		N     int
-	}
-	if err := db.WithContext(ctx).Model(&jobRow{}).
-		Where("parent_job_id = ?", parentJobID).
-		Select("state, count(*) as n").Group("state").Scan(&rows).Error; err != nil {
+	// Grouped child counts. Leaving soft-deleted children out is both correct (a
+	// soft-deleted child is not part of the batch) and what keeps the read on the
+	// jobs_parent_state partial index.
+	counts, err := queryStateCounts(ctx, ex, progressCountsSQL, parentJobID)
+	if err != nil {
 		return BatchProgress{}, fmt.Errorf("flywheel: progress counts: %w", err)
 	}
-	foldStateCounts(&bp, rows)
+	foldStateCounts(&bp, counts)
 
 	// The age of the oldest pending child, read only when something is pending. It
 	// copies SampleQueueHealth's oldest-ready pattern exactly: an ordered single-row
 	// read of the real typed scheduled_at column, never MIN(scheduled_at), because
 	// SQLite returns a bare aggregate as text and drops the column's datetime
-	// affinity — which would fail the time scan on that dialect alone.
+	// affinity — which would fail the time scan on that dialect alone. A child that
+	// stopped pending between the two reads leaves no row and the zero time, whose
+	// age is the longest a duration holds.
 	if bp.Pending > 0 {
-		var oldest time.Time
-		res := db.WithContext(ctx).Model(&jobRow{}).
-			Select("scheduled_at").
-			Where("parent_job_id = ? AND state IN ?", parentJobID, nonTerminalStateStrings()).
-			Order("scheduled_at asc").Limit(1).Scan(&oldest)
-		if res.Error != nil {
-			return BatchProgress{}, fmt.Errorf("flywheel: progress oldest pending: %w", res.Error)
+		var (
+			a      sqlArgs
+			oldest time.Time
+		)
+		err := ex.QueryRow(ctx, "SELECT scheduled_at FROM jobs WHERE parent_job_id = "+a.bind(parentJobID)+
+			" AND state IN "+a.bindList(nonTerminalStateStrings())+
+			" AND deleted_at IS NULL ORDER BY scheduled_at asc LIMIT 1", a.vals...).Scan(&oldest)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return BatchProgress{}, fmt.Errorf("flywheel: progress oldest pending: %w", err)
 		}
 		if age := now.Sub(oldest); age > 0 {
 			bp.OldestPendingAge = age
@@ -111,6 +115,11 @@ func Progress(ctx context.Context, db *gorm.DB, parentJobID string) (BatchProgre
 
 	return bp, nil
 }
+
+// progressCountsSQL counts one parent's children by state, soft-deleted ones
+// aside.
+const progressCountsSQL = "SELECT state, count(*) AS n FROM jobs WHERE parent_job_id = $1 AND deleted_at IS NULL " +
+	"GROUP BY state"
 
 // ProgressMany returns rollups for several parents in a fixed number of reads —
 // two, not one per parent — so a dashboard listing N batches does not issue N
@@ -129,50 +138,100 @@ func ProgressMany(ctx context.Context, db *gorm.DB, parentJobIDs []string) (map[
 	if len(parentJobIDs) == 0 {
 		return out, nil
 	}
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: progress-many: %w", err)
+	}
 
 	// The parents' own states, in one lookup. A parent absent from the result is
 	// gone or unknown and keeps its empty ParentState.
-	var parents []struct {
-		ID    string
-		State string
-	}
-	if err := db.WithContext(ctx).Model(&jobRow{}).
-		Where("id IN ?", parentJobIDs).
-		Select("id, state").Scan(&parents).Error; err != nil {
+	states, err := readParentStates(ctx, ex, parentJobIDs)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: progress-many parent states: %w", err)
 	}
-	for _, p := range parents {
-		bp := out[p.ID]
-		bp.ParentState = JobState(p.State)
-		out[p.ID] = bp
+	for id, state := range states {
+		bp := out[id]
+		bp.ParentState = state
+		out[id] = bp
 	}
 
 	// The children's counts across every requested parent, in one GROUP BY.
-	var rows []struct {
-		ParentJobID string
-		State       string
-		N           int
-	}
-	if err := db.WithContext(ctx).Model(&jobRow{}).
-		Where("parent_job_id IN ?", parentJobIDs).
-		Select("parent_job_id, state, count(*) as n").
-		Group("parent_job_id, state").Scan(&rows).Error; err != nil {
+	var a sqlArgs
+	rows, err := queryGroupCounts(ctx, ex, "SELECT parent_job_id, state, count(*) AS n FROM jobs WHERE parent_job_id IN "+
+		a.bindList(parentJobIDs)+" AND deleted_at IS NULL GROUP BY parent_job_id, state", a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: progress-many counts: %w", err)
 	}
 	for _, r := range rows {
-		bp := out[r.ParentJobID]
-		bp.CountsByState[r.State] = r.N
-		bp.Total += r.N
-		if isTerminalStateString(r.State) {
-			bp.Terminal += r.N
+		bp := out[r.group]
+		bp.CountsByState[r.state] = r.n
+		bp.Total += r.n
+		if isTerminalStateString(r.state) {
+			bp.Terminal += r.n
 		}
-		out[r.ParentJobID] = bp
+		out[r.group] = bp
 	}
 	for id, bp := range out {
 		bp.Pending = bp.Total - bp.Terminal
 		out[id] = bp
 	}
 	return out, nil
+}
+
+// readParentStates reads the state of each of ids that is a live job, in one
+// statement; an id with no live row is absent.
+func readParentStates(ctx context.Context, ex Executor, ids []string) (map[string]JobState, error) {
+	var a sqlArgs
+	rows, err := ex.Query(ctx, "SELECT id, state FROM jobs WHERE id IN "+a.bindList(ids)+" AND deleted_at IS NULL",
+		a.vals...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]JobState, len(ids))
+	var id, state string
+	dest := []any{&id, &state}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out[id] = JobState(state)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
+}
+
+// groupCount is one row of a count grouped by something and a state.
+type groupCount struct {
+	group, state string
+	n            int
+}
+
+// queryGroupCounts runs query, a statement selecting a group, a state and a
+// count per row, on ex and returns every row it reads.
+func queryGroupCounts(ctx context.Context, ex Executor, query string, args ...any) ([]groupCount, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []groupCount
+		row groupCount
+	)
+	dest := []any{&row.group, &row.state, &row.n}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // ProgressByKind returns counts-by-state grouped by job kind — the parentless
@@ -199,25 +258,24 @@ func ProgressByKind(ctx context.Context, db *gorm.DB, kinds []string) (map[strin
 		return out, nil
 	}
 
-	var rows []struct {
-		Kind  string
-		State string
-		N     int
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: progress-by-kind: %w", err)
 	}
-	if err := db.WithContext(ctx).Model(&jobRow{}).
-		Where("kind IN ?", kinds).
-		Select("kind, state, count(*) as n").
-		Group("kind, state").Scan(&rows).Error; err != nil {
+	var a sqlArgs
+	rows, err := queryGroupCounts(ctx, ex, "SELECT kind, state, count(*) AS n FROM jobs WHERE kind IN "+
+		a.bindList(kinds)+" AND deleted_at IS NULL GROUP BY kind, state", a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: progress-by-kind counts: %w", err)
 	}
 	for _, r := range rows {
-		bp := out[r.Kind]
-		bp.CountsByState[r.State] = r.N
-		bp.Total += r.N
-		if isTerminalStateString(r.State) {
-			bp.Terminal += r.N
+		bp := out[r.group]
+		bp.CountsByState[r.state] = r.n
+		bp.Total += r.n
+		if isTerminalStateString(r.state) {
+			bp.Terminal += r.n
 		}
-		out[r.Kind] = bp
+		out[r.group] = bp
 	}
 	for k, bp := range out {
 		bp.Pending = bp.Total - bp.Terminal
@@ -229,16 +287,12 @@ func ProgressByKind(ctx context.Context, db *gorm.DB, kinds []string) (map[strin
 // foldStateCounts folds a state→count grouping into bp: it fills CountsByState and
 // accumulates Total, Terminal, and Pending. It is the shared reduction behind the
 // single-parent Progress read.
-func foldStateCounts(bp *BatchProgress, rows []struct {
-	State string
-	N     int
-},
-) {
-	for _, r := range rows {
-		bp.CountsByState[r.State] = r.N
-		bp.Total += r.N
-		if isTerminalStateString(r.State) {
-			bp.Terminal += r.N
+func foldStateCounts(bp *BatchProgress, counts map[string]int) {
+	for state, n := range counts {
+		bp.CountsByState[state] = n
+		bp.Total += n
+		if isTerminalStateString(state) {
+			bp.Terminal += n
 		}
 	}
 	bp.Pending = bp.Total - bp.Terminal
@@ -341,16 +395,22 @@ func ChildOutputsWithOptions(ctx context.Context, db *gorm.DB, parentJobID strin
 		}
 		states = stateStrings(opts.States)
 	}
-	query := db.WithContext(ctx).Model(&jobRow{}).
-		Where("parent_job_id = ? AND state IN ?", parentJobID, states)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: child outputs: %w", err)
+	}
+	var a sqlArgs
+	query := "SELECT id, state FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) + " AND state IN " +
+		a.bindList(states)
 	if !opts.Before.IsZero() {
-		query = query.Where("created_at < ?", opts.Before)
+		query += " AND created_at < " + a.bind(opts.Before)
 	}
+	query += " AND deleted_at IS NULL ORDER BY created_at desc, id desc"
 	if opts.Limit > 0 {
-		query = query.Limit(opts.Limit)
+		query += " " + limitSQL(&a, dialectOf(ex), opts.Limit)
 	}
-	var children []jobRow
-	if err := query.Order("created_at desc, id desc").Find(&children).Error; err != nil {
+	children, err := queryChildStates(ctx, ex, query, a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: child outputs: %w", err)
 	}
 	if len(children) == 0 {
@@ -359,30 +419,78 @@ func ChildOutputsWithOptions(ctx context.Context, db *gorm.DB, parentJobID strin
 
 	ids := make([]string, len(children))
 	for i := range children {
-		ids[i] = children[i].ID
+		ids[i] = children[i].JobID
 	}
-	var runs []jobRunRow
-	if err := db.WithContext(ctx).Model(&jobRunRow{}).
-		Where("job_id IN ?", ids).
-		Order("attempt asc").Find(&runs).Error; err != nil {
+	// attempt asc means the last row read per child is the highest (final)
+	// attempt.
+	latest, err := readLatestOutputs(ctx, ex, ids)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: child outputs runs: %w", err)
 	}
-	// attempt asc means the last write per child is the highest (final) attempt.
-	latest := make(map[string]jobRunRow, len(runs))
-	for i := range runs {
-		latest[runs[i].JobID] = runs[i]
-	}
 
-	out := make([]ChildOutput, len(children))
 	for i := range children {
-		co := ChildOutput{JobID: children[i].ID, State: JobState(children[i].State)}
-		if run, ok := latest[children[i].ID]; ok {
-			co.Attempt = run.Attempt
+		if run, ok := latest[children[i].JobID]; ok {
+			children[i].Attempt = run.Attempt
 			if len(run.Output) > 0 {
-				co.Output = json.RawMessage(run.Output)
+				children[i].Output = run.Output
 			}
 		}
-		out[i] = co
 	}
-	return out, nil
+	return children, nil
+}
+
+// queryChildStates runs query, a statement selecting a child's id and state, on
+// ex and returns an output entry for every row it reads, its run not yet read.
+func queryChildStates(ctx context.Context, ex Executor, query string, args ...any) ([]ChildOutput, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out   []ChildOutput
+		id    string
+		state string
+	)
+	dest := []any{&id, &state}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, ChildOutput{JobID: id, State: JobState(state)})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
+}
+
+// readLatestOutputs reads the runs of ids, each child's attempts in ascending
+// order, and returns the last one read per child: its highest attempt, with its
+// output as stored, nil when NULL.
+func readLatestOutputs(ctx context.Context, ex Executor, ids []string) (map[string]ChildOutput, error) {
+	var a sqlArgs
+	rows, err := ex.Query(ctx, "SELECT job_id, attempt, output FROM job_runs WHERE job_id IN "+a.bindList(ids)+
+		" ORDER BY attempt asc", a.vals...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]ChildOutput, len(ids))
+	var (
+		jobID   string
+		attempt int
+		output  []byte
+	)
+	dest := []any{&jobID, &attempt, &output}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out[jobID] = ChildOutput{Attempt: attempt, Output: output}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }

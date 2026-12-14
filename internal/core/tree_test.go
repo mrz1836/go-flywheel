@@ -156,7 +156,7 @@ func TestListChildrenPagesNewestFirst(t *testing.T) {
 		"a_query_cursor":  {ListChildrenParams{Cursor: "jq1.eyJzIjoibmV3ZXN0IiwiaWQiOiJ4In0"}, "cursor"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			session, rec := recordStatements(db)
+			session, rec := recordStatements(t, db)
 			_, err := ListChildren(ctx, session, ids["p"], c.p)
 			requireFieldRefusal(t, err, c.field)
 			assert.Empty(t, rec.stmt, "a refusal runs no statement")

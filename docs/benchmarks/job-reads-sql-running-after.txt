@@ -1,0 +1,36 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkListRunningSQLite-10    	    8354	    143806 ns/op	   38124 B/op	     574 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkListRunningSQLite-10    	    8397	    144836 ns/op	   38122 B/op	     574 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkListRunningSQLite-10    	    8314	    144123 ns/op	   38124 B/op	     574 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkListRunningSQLite-10    	    8338	    144128 ns/op	   38124 B/op	     574 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkListRunningSQLite-10    	    8320	    143759 ns/op	   38124 B/op	     574 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkListRunningSQLite-10    	    7110	    141512 ns/op	   38171 B/op	     575 allocs/op
+PASS

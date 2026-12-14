@@ -59,10 +59,29 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"health.go RecentFailures": {
 			unscoped: "the job ids come from a read of failed jobs scoped to live ones",
 		},
-		"inspect.go listRunning": {filters: true},
+		"inspect.go CountActiveByKind":      {filters: true},
+		"inspect.go QueueDepths":            {filters: true},
+		"inspect.go claimableCountsSQL":     {filters: true},
+		"inspect.go finishedPage":           {filters: true},
+		"inspect.go heldCountsSQL":          {filters: true},
+		"inspect.go listRunning":            {filters: true},
+		"job_detail.go GetJobWithOptions":   {filters: true},
+		"job_count.go CountJobsWithOptions": {filters: true},
+		"job_query.go listPageSQL":          {filters: true},
 		"periodic_controls.go historyJobsSQL": {
 			unscoped: "a fire of a soft-deleted job still happened; its state is reported",
 		},
+		"progress.go ChildOutputsWithOptions": {filters: true},
+		"progress.go Progress":                {filters: true},
+		"progress.go ProgressByKind":          {filters: true},
+		"progress.go ProgressMany":            {filters: true},
+		"progress.go progressCountsSQL":       {filters: true},
+		"progress.go readParentStates":        {filters: true},
+		"read.go CountActiveJobs":             {filters: true},
+		"read.go ListActiveByKind":            {filters: true},
+		"read.go ListJobs":                    {filters: true},
+		"read.go Overview":                    {filters: true},
+		"read.go findJobViewSQL":              {filters: true},
 		"replay.go activeKeyHeld": {
 			unscoped: "jobs_unique_active_key has no deleted_at condition, so a soft-deleted holder still blocks",
 		},
@@ -97,6 +116,9 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"stats_rollup.go probeJobIDs": {
 			unscoped: "an ordered probe of inserted ids, soft-deleted jobs included, to match countEnqueued",
 		},
+		"tree.go countChildren":     {filters: true},
+		"tree.go newestChildrenSQL": {filters: true},
+		"tree.go readChildren":      {filters: true},
 	}
 }
 

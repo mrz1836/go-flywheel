@@ -16,7 +16,6 @@ import (
 	flywheel "github.com/mrz1836/go-flywheel"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // ErrClaimSQLUnrecognized reports that the statement the PostgreSQL driver
@@ -343,34 +342,6 @@ type ExplainReport struct {
 	Statements []ExplainStatement `json:"statements"`
 	Cells      []ExplainCell      `json:"cells"`
 	Notes      []string           `json:"notes,omitempty"`
-}
-
-// claimSQLRecorder is a gorm logger that keeps every statement it traced.
-//
-// GORM hands Trace a closure returning the final SQL with bind values already
-// interpolated by Dialector.Explain, which is directly re-executable — so this
-// is how the tool explains a read the runtime still builds through GORM (the
-// progress rollup's, the stats reads) without the runtime growing a seam to
-// expose it. Those statements live once, inside unexported functions; re-typing
-// them here would be the same class of mistake as a hand-copied index list.
-type claimSQLRecorder struct {
-	// all accumulates every statement, in order: a capture can run several.
-	all []string
-}
-
-// LogMode is part of logger.Interface. The recorder has one mode.
-func (r *claimSQLRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
-
-// Info, Warn, and Error are discarded: this logger exists to capture SQL, and a
-// harness that printed GORM's chatter would bury the artifact it is writing.
-func (r *claimSQLRecorder) Info(context.Context, string, ...any)  {}
-func (r *claimSQLRecorder) Warn(context.Context, string, ...any)  {}
-func (r *claimSQLRecorder) Error(context.Context, string, ...any) {}
-
-// Trace records the statement.
-func (r *claimSQLRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
-	sql, _ := fc()
-	r.all = append(r.all, sql)
 }
 
 // captureClaimSQL runs one Dequeue through the real PostgreSQL driver and

@@ -13,9 +13,12 @@ do **the scheduler's own statements**: the periodic tick and the history of each
 with their pause, resume and manual trigger, the reconcile of declared periodics, the kind catalog and the node
 registry ([What the scheduler runs](#what-the-scheduler-runs)). So does **maintenance**: retention and the
 control history's prune, the retention status read, the hourly stats rollup with its rebuild, backfill and
-normalize, and queue sampling ([What maintenance runs](#what-maintenance-runs)). **The rest of the runtime**,
-the reads and the job controls, still goes through GORM, and is moving onto the same interface one area at a
-time, with its SQL written out. When every
+normalize, and queue sampling ([What maintenance runs](#what-maintenance-runs)). So do **the job reads**:
+the job query and its count, a job, its detail and its runs, children and trees, a batch's progress, the
+running, finished, slow-run and depth views, the overview and the active counts
+([What the job reads run](#what-the-job-reads-run)). **The rest of the runtime**, the other reads (the stats,
+the run feed, error groups and the control history among them) and the job controls, still goes through GORM,
+and is moving onto the same interface one area at a time, with its SQL written out. When every
 path is on it, one release changes the remaining `*gorm.DB` parameters to the executor, and GORM leaves the
 module's dependencies ([Where this is going](#where-this-is-going)). SQLite stays a first-class dialect
 throughout.
@@ -31,6 +34,7 @@ throughout.
 - [What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)
 - [What the scheduler runs](#what-the-scheduler-runs)
 - [What maintenance runs](#what-maintenance-runs)
+- [What the job reads run](#what-the-job-reads-run)
 - [How the core writes SQL](#how-the-core-writes-sql)
 - [Dialect rules](#dialect-rules)
 - [Soft delete](#soft-delete)
@@ -294,6 +298,39 @@ upsert names every column it overwrites, every column outside the table's primar
 `TestRollupUpsertColumns` holds those lists to the migrated tables, so a column added to a table but not to
 its upsert fails. `TestMaintenanceStatementCounts` pins these statements on both dialects.
 
+## What the job reads run
+
+The reads behind a job list, a job's page, a batch view and the operator's views run plain SQL on the pool of
+the GORM handle they were given, or on the transaction the handle is, so a caller's transaction, a read-only
+one with a statement timeout for instance, holds them. None opens a transaction of its own, and none writes:
+
+| Call | Statements | PostgreSQL | SQLite |
+|---|---|---|---|
+| `QueryJobs` | the page: the job filter's conditions, the sort's keyset condition, `deleted_at IS NULL`, each job `LEFT JOIN`ed to the run of the attempt it names, `ORDER BY` the sort, `LIMIT` the page plus one; the finished sort reads one such page per state and merges them | 1, or 1 per state | the same |
+| `CountJobs` | `SELECT count(*) FROM (SELECT 1 FROM jobs WHERE … LIMIT` the cap plus one`) AS capped`; past the cap, `EXPLAIN (FORMAT JSON)` of the same sub-select without its limit, for the estimate | 1, or 2 past the cap | 1 |
+| `FindJob`, `WaitForJob` (each poll) | the job's view columns by primary key, `LIMIT 1` | 1 | 1 |
+| `GetJob` | the job by primary key, its args measured in SQL and selected only within the bound; the run of its current attempt by `(job_id, attempt)`, when it has one | 1 or 2 | 1 or 2 |
+| `ListJobs`, `ListFinished` | one ordered, limited page of view columns; `ListFinished` reads one per terminal state and merges them | 1, or 1 per state | the same |
+| `ListRuns`, `LatestRun` | every column of `job_runs` for one job, `ORDER BY attempt desc, id desc` | 1 | 1, its `created_at` cursor compared through `julianday` against a row not stamped in UTC |
+| `ListChildren` | the page of `QueryJobs`, by parent | 1 | 1 |
+| `JobTree` | the root by primary key; for each level, a grouped count of its children, then the children the node budget leaves room for, in one statement for the parents taken whole and one for a parent taken in part | 1 + up to 3 a level | the same |
+| `Progress` | the parent's state by primary key; the children's grouped counts; the oldest pending child's `scheduled_at`, when one is pending | 2 or 3 | the same |
+| `ProgressMany`, `ProgressByKind`, `ChildOutputs` | the parents' states and the grouped counts; the grouped counts; the children's ids and states, then their runs' attempts and outputs | 2, 1, 2 | the same |
+| `ListRunning` | the running jobs, each `LEFT JOIN`ed to its current attempt's run, starting jobs last | 1 | 1 |
+| `SlowRuns` | a range of `job_run_finishes` joined to `job_runs` | 1 | 1 |
+| `QueueDepths` | the ready and scheduled-ahead counts by queue, the running and paused counts by queue and state, and the oldest ready job of each queue with one | 3 + 1 a ready queue | the same |
+| `Overview`, `CountActiveByKind`, `CountActiveJobs`, `CountRuns`, `ListActiveByKind` | one grouped count, one count, or one read | 1 | 1 |
+
+Every statement on `jobs` leaves soft-deleted jobs out, as these reads always have; the reads of `job_runs`
+alone (`ListRuns`, `SlowRuns`, `CountRuns`) count and list a soft-deleted job's runs, as they always have. A
+primary-key lookup is `LIMIT 1`. A page's limit, and a count's cap, is bound on PostgreSQL and written into
+the text on SQLite, as GORM wrote it: PostgreSQL caches the plan of a prepared statement, and it plans a bound
+limit differently from one in the text, which on a small table made a page of a parent's children three times
+slower. The reads name their columns (`SlowRuns`, `ListRuns` and `GetJob`'s run every column of `job_runs`,
+where they once selected `*`), so on a database whose schema is older than the binary they fail naming the
+column it lacks. A JSON column reads as the bytes stored, and a NULL one as nothing.
+`TestJobReadStatementCounts` pins these statements on both dialects.
+
 ## How the core writes SQL
 
 Every statement the runtime runs on the executor is written out by hand, next to the code that runs it: a Go
@@ -327,6 +364,12 @@ The rules every statement follows:
   the same way.
 - **What an ORM would do implicitly is written explicitly:** `deleted_at IS NULL` ([Soft delete](#soft-delete)),
   `updated_at`, column defaults, `LIMIT 1`, `FOR UPDATE`, `ON CONFLICT`.
+
+The statement assembled from the most parts is the job query's. Its filter is a list of conditions written
+from a `JobQuery`, one for each field it sets, each binding its values on the statement's own list as it is
+written, so the placeholders stay in text order wherever the statement puts the filter; `QueryJobs`,
+`CountJobs`, `ListChildren` and `BulkJobs` select through the same conditions. States are written as literals,
+so a partial index can match them, and every other value is bound.
 
 ## Dialect rules
 
@@ -433,7 +476,10 @@ fire's history's, and every statement bypasses it, so a plugin that routes reads
 handle it was given. The same holds for maintenance ([What maintenance runs](#what-maintenance-runs)): GORM
 begins each retention batch's transaction, each prune batch's, each rolled hour's and each normalize batch's,
 and every statement bypasses it, so a plugin that routes reads to a replica doesn't route `RetentionStatus` or
-the rollup's reads either.
+the rollup's reads either. The same holds for the job reads ([What the job reads run](#what-the-job-reads-run)):
+a plugin that routes reads to a replica no longer routes `QueryJobs`, `GetJob`, `Progress` or any other of
+them; each reads through the pool of the handle it was given, so a handle opened on the replica itself still
+reads from the replica.
 
 ## Writing an adapter
 

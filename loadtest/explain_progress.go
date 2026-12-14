@@ -40,7 +40,7 @@ type ProgressExplainStatement struct {
 }
 
 // ExplainProgress seeds a 1M table with a 100k-child parent, captures the SQL the
-// runtime's Progress rollup emits through a recording logger, and explains each
+// runtime's Progress rollup sends at the connection pool, and explains each
 // statement — so the published plan describes the query the runtime actually runs,
 // not one this tool retyped.
 //
@@ -158,11 +158,13 @@ func seedProgressTable(ctx context.Context, db *gorm.DB, jobs int) error {
 	return nil
 }
 
-// captureProgressSQL runs the runtime's Progress against the seeded parent through
-// a recording logger and returns every jobs statement it emitted, in order. It
-// reuses claimSQLRecorder — the recorder is a generic gorm logger, nothing about it
-// is claim-specific — and takes the statements from the code under test rather than
-// retyping the rollup's SQL here.
+// captureProgressSQL runs the runtime's Progress against the seeded parent and
+// returns every SELECT on jobs it sent, in order, each with its bound values
+// rendered into it, so it can be explained as it ran. The statements are
+// recorded where they leave for the database, at the connection pool
+// (statementLog), so a statement the runtime writes as plain SQL is captured as
+// well as one GORM builds, and they come from the code under test rather than a
+// copy of the rollup's SQL kept here.
 func captureProgressSQL(ctx context.Context, cfg ExplainConfig, schema string) ([]string, error) {
 	capture, err := openPool(withSearchPath(cfg.DSN, schema), 1)
 	if err != nil {
@@ -170,22 +172,23 @@ func captureProgressSQL(ctx context.Context, cfg ExplainConfig, schema string) (
 	}
 	defer closePool(capture)
 
-	rec := &claimSQLRecorder{}
-	prev := capture.Logger
-	capture.Logger = rec
-	defer func() { capture.Logger = prev }()
+	// A session with a context of its own has a statement of its own, so the
+	// log stays off capture.
+	session := capture.Session(&gorm.Session{Context: ctx})
+	log := newStatementLog(session.Statement.ConnPool)
+	session.Statement.ConnPool = log
 
-	if _, err := flywheel.Progress(ctx, capture, progressParentID); err != nil {
+	if _, err := flywheel.Progress(ctx, session, progressParentID); err != nil {
 		return nil, fmt.Errorf("loadtest: capture progress SQL: %w", err)
 	}
 	var out []string
-	for _, sql := range rec.all {
-		if strings.Contains(sql, "jobs") && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(sql)), "SELECT") {
-			out = append(out, sql)
+	for _, stmt := range log.statements() {
+		if strings.Contains(stmt.query, "jobs") && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt.query)), "SELECT") {
+			out = append(out, capture.Explain(stmt.query, stmt.args...))
 		}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("loadtest: %w: Progress traced no statement", ErrClaimSQLUnrecognized)
+		return nil, fmt.Errorf("loadtest: %w: Progress sent no statement", ErrClaimSQLUnrecognized)
 	}
 	return out, nil
 }
@@ -213,9 +216,9 @@ func (r ProgressExplainReport) Text() string {
 	fmt.Fprintf(&b, "jobs: %d (one parent with %d children, the rest leaves)\n", r.Jobs, r.ParentChildren)
 	fmt.Fprintf(&b, "table size: %d bytes\n", r.TableBytes)
 	b.WriteString(
-		"\nEvery statement was captured from flywheel.Progress through a recording GORM logger and\n" +
-			"explained verbatim. The grouped counts read is the rollup's hot path; on jobs_parent_state\n" +
-			"it is an Index Only Scan with no heap fetches at this selectivity.\n",
+		"\nEvery statement was captured from flywheel.Progress at the connection pool, where it leaves for\n" +
+			"the database, and explained verbatim. The grouped counts read is the rollup's hot path; on\n" +
+			"jobs_parent_state it is an Index Only Scan with no heap fetches at this selectivity.\n",
 	)
 	for i, stmt := range r.Statements {
 		fmt.Fprintf(&b, "\n--- statement %d ---\n%s\n\nplan:\n", i+1, strings.TrimSpace(stmt.SQL))

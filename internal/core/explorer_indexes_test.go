@@ -193,7 +193,7 @@ func TestExtraIndexesRefuseANameIndexSetDeclares(t *testing.T) {
 				},
 			}
 			for call, run := range calls {
-				recorded, rec := recordStatements(db)
+				recorded, rec := recordStatements(t, db)
 				requireFieldRefusal(t, run(recorded), "extra_indexes")
 				assert.Empty(t, rec.stmt, "%s refuses before any statement", call)
 			}

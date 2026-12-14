@@ -1,0 +1,25 @@
+round 1 before sqlite 14:36  1 user, load averages: 5.85 5.95 6.07
+round 1 before postgres 14:36  1 user, load averages: 5.58 5.88 6.05
+round 1 after sqlite 14:37  1 user, load averages: 5.32 5.81 6.02
+round 1 after postgres 14:37  1 user, load averages: 5.88 5.92 6.05
+round 2 after sqlite 14:37  1 user, load averages: 6.04 5.95 6.06
+round 2 after postgres 14:38  1 user, load averages: 5.06 5.73 5.97
+round 2 before sqlite 14:38  1 user, load averages: 4.47 5.56 5.91
+round 2 before postgres 14:38  1 user, load averages: 4.98 5.59 5.91
+round 3 before sqlite 14:39  1 user, load averages: 4.88 5.54 5.88
+round 3 before postgres 14:39  1 user, load averages: 5.13 5.55 5.88
+round 3 after sqlite 14:39  1 user, load averages: 5.98 5.72 5.93
+round 3 after postgres 14:40  1 user, load averages: 5.53 5.63 5.89
+round 4 after sqlite 14:40  1 user, load averages: 5.60 5.63 5.89
+round 4 after postgres 14:40  1 user, load averages: 4.96 5.49 5.83
+round 4 before sqlite 14:41  1 user, load averages: 4.82 5.43 5.80
+round 4 before postgres 14:41  1 user, load averages: 5.40 5.51 5.82
+round 5 before sqlite 14:41  1 user, load averages: 5.58 5.55 5.83
+round 5 before postgres 14:42  1 user, load averages: 24.85 10.02 7.43
+round 5 after sqlite 14:42  1 user, load averages: 20.08 9.69 7.35
+round 5 after postgres 14:43  1 user, load averages: 14.49 9.21 7.24
+round 6 after sqlite 14:43  1 user, load averages: 14.00 9.34 7.33
+round 6 after postgres 14:43  1 user, load averages: 10.39 8.91 7.24
+round 6 before sqlite 14:43  1 user, load averages: 8.77 8.62 7.16
+round 6 before postgres 14:44  1 user, load averages: 6.88 8.19 7.05
+done 14:44  1 user, load averages: 6.23 7.98 6.99

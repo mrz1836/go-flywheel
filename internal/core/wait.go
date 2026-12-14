@@ -74,6 +74,10 @@ func WaitForJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts Wai
 		}
 	}
 	o := opts.resolved()
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return JobView{}, fmt.Errorf("flywheel: wait for job %q: %w", id, err)
+	}
 	var (
 		last  JobView
 		reads int
@@ -82,7 +86,7 @@ func WaitForJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts Wai
 		if err := ctx.Err(); err != nil {
 			return last, waitContextError(id, last, reads > 0, err)
 		}
-		view, err := findJobView(ctx, db, id)
+		view, err := findJobView(ctx, ex, id)
 		switch {
 		case errors.Is(err, ErrJobNotFound):
 			return last, ErrJobNotFound

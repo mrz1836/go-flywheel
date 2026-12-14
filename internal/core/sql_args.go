@@ -53,6 +53,19 @@ func (a *sqlArgs) bindList(vs []string) string {
 	return b.String()
 }
 
+// limitSQL is the LIMIT clause of a page of up to n rows, written as GORM wrote
+// it: bound on PostgreSQL, in the text on SQLite. A read's statement is prepared
+// and its plan cached, and PostgreSQL plans a bound limit differently from one in
+// the text: with the limit in the text, the cached plan for a parent's children
+// on a small table changed to one three times slower. Bound, a page reads with
+// the plans it always had, under one statement text whatever its size.
+func limitSQL(a *sqlArgs, d Dialect, n int) string {
+	if d == DialectPostgres {
+		return "LIMIT " + a.bind(n)
+	}
+	return "LIMIT " + strconv.Itoa(n)
+}
+
 // sqlExpr is a column value written as SQL around one bound value, such as
 // max_attempts + $3: sql holds %s where the value's placeholder goes.
 type sqlExpr struct {
