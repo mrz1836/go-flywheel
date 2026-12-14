@@ -2,8 +2,12 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mrz1836/go-foundation/models"
@@ -137,35 +141,27 @@ func listRunning(
 	if limit <= 0 {
 		limit = defaultListRunningLimit
 	}
-	query := db.WithContext(ctx).Table("jobs AS j").
-		Select(`j.id AS job_id, j.kind, j.queue, j.attempt, j.max_attempts, j.parent_job_id, j.leased_until, `+
-			`r.id AS run_id, r.executor_class, r.executor_id, r.started_at, r.progress`).
-		Joins(`LEFT JOIN job_runs r ON r.job_id = j.id AND r.attempt = j.attempt`).
-		Where("j.state = ? AND j.deleted_at IS NULL", string(StateRunning))
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("read running jobs: %w", err)
+	}
+	var a sqlArgs
+	query := `SELECT j.id AS job_id, j.kind, j.queue, j.attempt, j.max_attempts, j.parent_job_id, j.leased_until, ` +
+		`r.id AS run_id, r.executor_class, r.executor_id, r.started_at, r.progress ` +
+		`FROM jobs AS j LEFT JOIN job_runs r ON r.job_id = j.id AND r.attempt = j.attempt ` +
+		`WHERE j.state = ` + a.bind(string(StateRunning)) + ` AND j.deleted_at IS NULL`
 	if p.Kind != "" {
-		query = query.Where("j.kind = ?", p.Kind)
+		query += " AND j.kind = " + a.bind(p.Kind)
 	}
 	if p.Queue != "" {
-		query = query.Where("j.queue = ?", p.Queue)
-	}
-	var rows []struct {
-		JobID         string
-		Kind          string
-		Queue         string
-		Attempt       int
-		MaxAttempts   int
-		ParentJobID   *string
-		LeasedUntil   *time.Time
-		RunID         *string
-		ExecutorClass *string
-		ExecutorID    *string
-		StartedAt     *time.Time
-		Progress      []byte
+		query += " AND j.queue = " + a.bind(p.Queue)
 	}
 	// Longest-running first, starting jobs last: the CASE spells NULLS LAST
 	// portably, since the two dialects default to opposite ends.
-	if err := query.Order("CASE WHEN r.started_at IS NULL THEN 1 ELSE 0 END, r.started_at ASC, j.id ASC").
-		Limit(limit).Scan(&rows).Error; err != nil {
+	query += " ORDER BY CASE WHEN r.started_at IS NULL THEN 1 ELSE 0 END, r.started_at ASC, j.id ASC LIMIT " +
+		strconv.Itoa(limit)
+	rows, err := queryRunningRows(ctx, ex, query, a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("read running jobs: %w", err)
 	}
 
@@ -206,6 +202,51 @@ func listRunning(
 		out[i] = rj
 	}
 	return out, nil
+}
+
+// runningRow is one row of listRunning's read: a running job and its current
+// attempt's run, every run column NULL while it is starting.
+type runningRow struct {
+	JobID         string
+	Kind          string
+	Queue         string
+	Attempt       int
+	MaxAttempts   int
+	ParentJobID   *string
+	LeasedUntil   *time.Time
+	RunID         *string
+	ExecutorClass *string
+	ExecutorID    *string
+	StartedAt     *time.Time
+	Progress      []byte
+}
+
+// queryRunningRows runs query, listRunning's read, on ex and returns every row
+// it reads, its columns scanned in the select list's order.
+func queryRunningRows(ctx context.Context, ex Executor, query string, args ...any) ([]runningRow, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []runningRow
+		r   runningRow
+	)
+	dest := []any{
+		&r.JobID, &r.Kind, &r.Queue, &r.Attempt, &r.MaxAttempts, &r.ParentJobID, &r.LeasedUntil,
+		&r.RunID, &r.ExecutorClass, &r.ExecutorID, &r.StartedAt, &r.Progress,
+	}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // slowRunThreshold is the elapsed time past which a run of a kind with baseline
@@ -276,10 +317,14 @@ func ListFinished(ctx context.Context, db *gorm.DB, p ListFinishedParams) ([]Job
 	}
 	states = unique
 	limit := readLimit(p.Limit, defaultListFinishedLimit)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: ListFinished: %w", err)
+	}
 
 	var all []jobRow
 	for _, s := range states {
-		rows, err := finishedPage(ctx, db, s, p, limit)
+		rows, err := finishedPage(ctx, ex, s, p, limit)
 		if err != nil {
 			return nil, fmt.Errorf("flywheel: ListFinished: %w", err)
 		}
@@ -304,24 +349,26 @@ func ListFinished(ctx context.Context, db *gorm.DB, p ListFinishedParams) ([]Job
 
 // finishedPage reads one state's page off jobs_finished, newest first, loading
 // only the columns a JobView carries.
-func finishedPage(ctx context.Context, db *gorm.DB, state JobState, p ListFinishedParams, limit int) ([]jobRow, error) {
-	query := db.WithContext(ctx).Model(&jobRow{}).
-		Where("state = ? AND finalized_at IS NOT NULL", string(state))
+func finishedPage(ctx context.Context, ex Executor, state JobState, p ListFinishedParams, limit int) ([]jobRow, error) {
+	var a sqlArgs
+	query := "SELECT " + jobViewSelect + " FROM jobs WHERE state = " + a.bind(string(state)) +
+		" AND finalized_at IS NOT NULL"
 	if p.Kind != "" {
-		query = query.Where("kind = ?", p.Kind)
+		query += " AND kind = " + a.bind(p.Kind)
 	}
 	if p.Queue != "" {
-		query = query.Where("queue = ?", p.Queue)
+		query += " AND queue = " + a.bind(p.Queue)
 	}
 	if !p.Since.IsZero() {
-		query = query.Where("finalized_at >= ?", p.Since)
+		query += " AND finalized_at >= " + a.bind(p.Since)
 	}
 	if p.Before != nil {
-		query = query.Where("(finalized_at < ? OR (finalized_at = ? AND id < ?))",
-			p.Before.FinalizedAt, p.Before.FinalizedAt, p.Before.ID)
+		query += " AND (finalized_at < " + a.bind(p.Before.FinalizedAt) + " OR (finalized_at = " +
+			a.bind(p.Before.FinalizedAt) + " AND id < " + a.bind(p.Before.ID) + "))"
 	}
-	var rows []jobRow
-	if err := query.Select(jobViewColumns()).Order("finalized_at DESC, id DESC").Limit(limit).Find(&rows).Error; err != nil {
+	query += " AND deleted_at IS NULL ORDER BY finalized_at DESC, id DESC LIMIT " + strconv.Itoa(limit)
+	rows, err := queryJobRows(ctx, ex, query, a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("read %s page: %w", state, err)
 	}
 	return rows, nil
@@ -356,17 +403,23 @@ func SlowRuns(ctx context.Context, db *gorm.DB, p SlowRunsParams) ([]JobRunView,
 	if since.IsZero() {
 		since = models.ClockFrom(ctx).Now(ctx).Add(-defaultSlowRunsWindow)
 	}
-	query := db.WithContext(ctx).Table("job_run_finishes AS f").Select("r.*").
-		Joins("JOIN job_runs r ON r.id = f.run_id").
-		Where("f.finished_at >= ? AND r.duration_ms IS NOT NULL", since.UTC())
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: SlowRuns: %w", err)
+	}
+	var a sqlArgs
+	query := "SELECT r." + strings.ReplaceAll(jobRunColumns, ", ", ", r.") +
+		" FROM job_run_finishes AS f JOIN job_runs r ON r.id = f.run_id WHERE f.finished_at >= " + a.bind(since.UTC()) +
+		" AND r.duration_ms IS NOT NULL"
 	if p.Kind != "" {
-		query = query.Where(resolvedKindExpr+" = ?", p.Kind)
+		query += " AND " + resolvedKindExpr + " = " + a.bind(p.Kind)
 	}
 	if p.MinDuration > 0 {
-		query = query.Where("r.duration_ms >= ?", p.MinDuration.Milliseconds())
+		query += " AND r.duration_ms >= " + a.bind(p.MinDuration.Milliseconds())
 	}
-	var rows []jobRunRow
-	if err := query.Order("r.duration_ms DESC, r.id DESC").Limit(limit).Scan(&rows).Error; err != nil {
+	query += " ORDER BY r.duration_ms DESC, r.id DESC LIMIT " + strconv.Itoa(limit)
+	rows, err := queryRunRows(ctx, ex, query, a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: SlowRuns: %w", err)
 	}
 	views := make([]JobRunView, len(rows))
@@ -404,6 +457,10 @@ func QueueDepths(ctx context.Context, db *gorm.DB) ([]QueueDepth, error) {
 		return nil, fmt.Errorf("flywheel: QueueDepths: db is nil")
 	}
 	now := models.ClockFrom(ctx).Now(ctx)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: QueueDepths: %w", err)
+	}
 	depths := map[string]*QueueDepth{}
 	get := func(q string) *QueueDepth {
 		d, ok := depths[q]
@@ -414,59 +471,51 @@ func QueueDepths(ctx context.Context, db *gorm.DB) ([]QueueDepth, error) {
 		return d
 	}
 
-	type queueCount struct {
-		Queue string
-		N     int64
-	}
-	var ready, ahead []queueCount
-	if err := db.WithContext(ctx).Model(&jobRow{}).Select("queue, count(*) AS n").
-		Where("state IN ? AND scheduled_at <= ?", claimableStates, now).
-		Group("queue").Scan(&ready).Error; err != nil {
+	var readyArgs, aheadArgs sqlArgs
+	ready, err := queryQueueCounts(ctx, ex, claimableCountsSQL(&readyArgs, "<=", now), readyArgs.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: QueueDepths: ready: %w", err)
 	}
-	if err := db.WithContext(ctx).Model(&jobRow{}).Select("queue, count(*) AS n").
-		Where("state IN ? AND scheduled_at > ?", claimableStates, now).
-		Group("queue").Scan(&ahead).Error; err != nil {
+	ahead, err := queryQueueCounts(ctx, ex, claimableCountsSQL(&aheadArgs, ">", now), aheadArgs.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: QueueDepths: scheduled-ahead: %w", err)
 	}
-	var held []struct {
-		Queue string
-		State string
-		N     int64
-	}
-	if err := db.WithContext(ctx).Model(&jobRow{}).Select("queue, state, count(*) AS n").
-		Where("state IN ?", []string{string(StateRunning), string(StatePaused)}).
-		Group("queue, state").Scan(&held).Error; err != nil {
+	held, err := queryGroupCounts(ctx, ex, heldCountsSQL, string(StateRunning), string(StatePaused))
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: QueueDepths: running: %w", err)
 	}
 	for _, c := range ready {
-		get(c.Queue).Ready = c.N
+		get(c.queue).Ready = c.n
 	}
 	for _, c := range ahead {
-		get(c.Queue).ScheduledAhead = c.N
+		get(c.queue).ScheduledAhead = c.n
 	}
 	for _, c := range held {
-		if c.State == string(StateRunning) {
-			get(c.Queue).Running = c.N
+		if c.state == string(StateRunning) {
+			get(c.group).Running = int64(c.n)
 		} else {
-			get(c.Queue).Paused = c.N
+			get(c.group).Paused = int64(c.n)
 		}
 	}
 
 	for _, c := range ready {
-		if c.N == 0 {
+		if c.n == 0 {
 			continue
 		}
 		// Ordered rather than MIN(scheduled_at): SQLite returns a bare aggregate
 		// of a time column as text. See SampleQueueHealth.
-		var oldest []time.Time
-		if err := db.WithContext(ctx).Model(&jobRow{}).
-			Where("queue = ? AND state IN ? AND scheduled_at <= ?", c.Queue, claimableStates, now).
-			Order("scheduled_at ASC").Limit(1).Pluck("scheduled_at", &oldest).Error; err != nil {
+		var (
+			a      sqlArgs
+			oldest time.Time
+		)
+		err := ex.QueryRow(ctx, "SELECT scheduled_at FROM jobs WHERE queue = "+a.bind(c.queue)+
+			" AND state IN "+a.bindList(claimableStates)+" AND scheduled_at <= "+a.bind(now)+
+			" AND deleted_at IS NULL ORDER BY scheduled_at ASC LIMIT 1", a.vals...).Scan(&oldest)
+		switch {
+		case err == nil:
+			get(c.queue).OldestReadyAge = max(now.Sub(oldest), 0)
+		case !errors.Is(err, sql.ErrNoRows):
 			return nil, fmt.Errorf("flywheel: QueueDepths: oldest-ready: %w", err)
-		}
-		if len(oldest) > 0 {
-			get(c.Queue).OldestReadyAge = max(now.Sub(oldest[0]), 0)
 		}
 	}
 
@@ -477,6 +526,51 @@ func QueueDepths(ctx context.Context, db *gorm.DB) ([]QueueDepth, error) {
 	sort.Slice(out, func(i, j int) bool { return out[i].Queue < out[j].Queue })
 	return out, nil
 }
+
+// claimableCountsSQL counts each queue's claimable jobs whose scheduled_at
+// compares to now by op, <= for the ready ones and > for those scheduled ahead,
+// soft-deleted ones aside, binding on a. The states are bound, as these counts
+// have always bound them.
+func claimableCountsSQL(a *sqlArgs, op string, now time.Time) string {
+	return "SELECT queue, count(*) AS n FROM jobs WHERE state IN " + a.bindList(claimableStates) +
+		" AND scheduled_at " + op + " " + a.bind(now) + " AND deleted_at IS NULL GROUP BY queue"
+}
+
+// queueCount is one queue's row of a count grouped by queue.
+type queueCount struct {
+	queue string
+	n     int64
+}
+
+// queryQueueCounts runs query, a statement selecting a queue and a count per
+// row, on ex and returns every row it reads.
+func queryQueueCounts(ctx context.Context, ex Executor, query string, args ...any) ([]queueCount, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []queueCount
+		c   queueCount
+	)
+	dest := []any{&c.queue, &c.n}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
+}
+
+// heldCountsSQL counts each queue's jobs in either of two states, running and
+// paused, by state, soft-deleted ones aside.
+const heldCountsSQL = "SELECT queue, state, count(*) AS n FROM jobs WHERE state IN ($1,$2) AND deleted_at IS NULL " +
+	"GROUP BY queue, state"
 
 // ActiveCount is the number of jobs of one kind, on one queue, in one
 // non-terminal state.
@@ -496,16 +590,32 @@ func CountActiveByKind(ctx context.Context, db *gorm.DB) ([]ActiveCount, error) 
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: CountActiveByKind: db is nil")
 	}
-	var out []ActiveCount
-	if err := db.WithContext(ctx).Model(&jobRow{}).
-		Select("kind, queue, state, count(*) AS count").
-		Where("state IN ?", nonTerminalStateStrings()).
-		Group("kind, queue, state").Order("kind, queue, state").
-		Scan(&out).Error; err != nil {
+	ex, err := bridgeGORM(db)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: CountActiveByKind: %w", err)
 	}
-	if out == nil {
-		out = []ActiveCount{}
+	var a sqlArgs
+	rows, err := ex.Query(ctx, "SELECT kind, queue, state, count(*) AS count FROM jobs WHERE state IN "+
+		a.bindList(nonTerminalStateStrings())+" AND deleted_at IS NULL GROUP BY kind, queue, state "+
+		"ORDER BY kind, queue, state", a.vals...)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: CountActiveByKind: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := []ActiveCount{}
+	var c ActiveCount
+	dest := []any{&c.Kind, &c.Queue, &c.State, &c.Count}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, fmt.Errorf("flywheel: CountActiveByKind: %w", err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("flywheel: CountActiveByKind: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("flywheel: CountActiveByKind: %w", err)
 	}
 	return out, nil
 }

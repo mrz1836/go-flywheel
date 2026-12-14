@@ -59,6 +59,11 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"health.go RecentFailures": {
 			unscoped: "the job ids come from a read of failed jobs scoped to live ones",
 		},
+		"inspect.go CountActiveByKind":      {filters: true},
+		"inspect.go QueueDepths":            {filters: true},
+		"inspect.go claimableCountsSQL":     {filters: true},
+		"inspect.go finishedPage":           {filters: true},
+		"inspect.go heldCountsSQL":          {filters: true},
 		"inspect.go listRunning":            {filters: true},
 		"job_detail.go GetJobWithOptions":   {filters: true},
 		"job_count.go CountJobsWithOptions": {filters: true},
