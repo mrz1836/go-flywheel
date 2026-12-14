@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"sort"
@@ -192,24 +193,22 @@ const runWindowSQL = `SELECT ` +
 	`f.finished_at AS finished_at, r.error_class AS error_class, r.error_fingerprint AS error_fingerprint, ` +
 	`CASE WHEN r.outcome IN ('error', 'timeout') THEN r.error_message END AS error_message ` +
 	`FROM job_run_finishes f JOIN job_runs r ON r.id = f.run_id ` +
-	`WHERE f.finished_at >= ? AND f.finished_at < ?`
+	`WHERE f.finished_at >= $1 AND f.finished_at < $2`
 
-// filterSQL renders f as a WHERE over the derived table's resolved columns.
-func filterSQL(f statsFilter) (string, []any) {
+// filterSQL renders f as a WHERE over the derived table's resolved columns,
+// binding its values on a.
+func filterSQL(a *sqlArgs, f statsFilter) string {
 	var conds []string
-	var args []any
 	if f.Kind != "" {
-		conds = append(conds, `t.kind = ?`)
-		args = append(args, f.Kind)
+		conds = append(conds, `t.kind = `+a.bind(f.Kind))
 	}
 	if f.Queue != "" {
-		conds = append(conds, `t.queue = ?`)
-		args = append(args, f.Queue)
+		conds = append(conds, `t.queue = `+a.bind(f.Queue))
 	}
 	if len(conds) == 0 {
-		return "", nil
+		return ""
 	}
-	return ` WHERE ` + strings.Join(conds, " AND "), args
+	return ` WHERE ` + strings.Join(conds, " AND ")
 }
 
 // aggregateRuns is aggregateWindow's per-(kind, queue) half: the runs finished
@@ -252,17 +251,23 @@ type windowAgg struct {
 // histogram uses.
 //
 // Bounds are bound in UTC, the zone every job_runs timestamp is stamped in, so
-// the comparison is right on SQLite, where it is textual.
+// the comparison is right on SQLite, where it is textual. Both reads run on
+// db's connection.
 func aggregateWindow(ctx context.Context, db *gorm.DB, from, to time.Time, f statsFilter) (windowAgg, error) {
 	out := windowAgg{runs: map[statsGroup]*runAgg{}, groups: map[errorGroupKey]*errorGroupAgg{}}
 	if !from.Before(to) {
 		return out, nil
 	}
-	where, filterArgs := filterSQL(f)
-	rows, err := db.WithContext(ctx).Raw(`SELECT t.kind, t.queue, t.id, t.outcome, t.sup, t.job_state, `+
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return out, fmt.Errorf("aggregate runs: %w", err)
+	}
+	// runWindowSQL's $1 and $2.
+	a := sqlArgs{vals: []any{from.UTC(), to.UTC()}}
+	where := filterSQL(&a, f)
+	rows, err := ex.Query(ctx, `SELECT t.kind, t.queue, t.id, t.outcome, t.sup, t.job_state, `+
 		`t.duration_ms, t.queue_wait_ms, t.cost_micros, t.finished_at, t.error_class, t.error_fingerprint, `+
-		`t.error_message FROM (`+runWindowSQL+`) t`+where,
-		append([]any{from.UTC(), to.UTC()}, filterArgs...)...).Rows()
+		`t.error_message FROM (`+runWindowSQL+`) t`+where, a.vals...)
 	if err != nil {
 		return out, fmt.Errorf("aggregate runs: %w", err)
 	}
@@ -298,7 +303,7 @@ func aggregateWindow(ctx context.Context, db *gorm.DB, from, to time.Time, f sta
 	if err := rows.Err(); err != nil {
 		return out, fmt.Errorf("aggregate runs: %w", err)
 	}
-	counts, err := countEnqueued(ctx, db, from, to, f)
+	counts, err := countEnqueued(ctx, ex, from, to, f)
 	if err != nil {
 		return out, err
 	}
@@ -361,23 +366,21 @@ func (w windowAgg) observeFailure(
 // time, and counts soft-deleted jobs too — the insert happened. A job a host
 // inserted with an id of its own counts in the hour its leading 48 bits name.
 func countEnqueued(
-	ctx context.Context, db *gorm.DB, from, to time.Time, f statsFilter,
+	ctx context.Context, ex Executor, from, to time.Time, f statsFilter,
 ) (map[statsGroup]int64, error) {
 	out := map[statsGroup]int64{}
 	if !from.Before(to) {
 		return out, nil
 	}
-	query := `SELECT kind, queue, count(*) FROM jobs WHERE id >= ? AND id < ?`
-	args := []any{idFloor(from), idFloor(to)}
+	var a sqlArgs
+	query := `SELECT kind, queue, count(*) FROM jobs WHERE id >= ` + a.bind(idFloor(from)) + ` AND id < ` + a.bind(idFloor(to))
 	if f.Kind != "" {
-		query += ` AND kind = ?`
-		args = append(args, f.Kind)
+		query += ` AND kind = ` + a.bind(f.Kind)
 	}
 	if f.Queue != "" {
-		query += ` AND queue = ?`
-		args = append(args, f.Queue)
+		query += ` AND queue = ` + a.bind(f.Queue)
 	}
-	rows, err := db.WithContext(ctx).Raw(query+` GROUP BY kind, queue`, args...).Rows()
+	rows, err := ex.Query(ctx, query+` GROUP BY kind, queue`, a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("count enqueued jobs: %w", err)
 	}
@@ -690,17 +693,17 @@ func ceilHour(t time.Time) time.Time {
 // prevFinishedAt returns the latest finish in [lo, hi), or ok false when there
 // is none: nextFinishedAt's mirror, one descending probe of job_run_finishes'
 // primary key.
-func prevFinishedAt(ctx context.Context, db *gorm.DB, lo, hi time.Time) (time.Time, bool, error) {
-	var at []time.Time
-	if err := db.WithContext(ctx).Model(&jobRunFinishRow{}).
-		Where("finished_at >= ? AND finished_at < ?", lo.UTC(), hi.UTC()).
-		Order("finished_at DESC").Limit(1).Pluck("finished_at", &at).Error; err != nil {
-		return time.Time{}, false, fmt.Errorf("probe previous finished run: %w", err)
-	}
-	if len(at) == 0 {
+func prevFinishedAt(ctx context.Context, ex Executor, lo, hi time.Time) (time.Time, bool, error) {
+	var at time.Time
+	err := ex.QueryRow(ctx, `SELECT finished_at FROM job_run_finishes WHERE finished_at >= $1 AND finished_at < $2 `+
+		`ORDER BY finished_at DESC LIMIT 1`, lo.UTC(), hi.UTC()).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, false, nil
 	}
-	return at[0].UTC(), true, nil
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("probe previous finished run: %w", err)
+	}
+	return at.UTC(), true, nil
 }
 
 // nextActivityAt returns the earliest activity at or after from: the earlier of
@@ -709,9 +712,14 @@ func prevFinishedAt(ctx context.Context, db *gorm.DB, lo, hi time.Time) (time.Ti
 // and the raw-span trim skip a quiet stretch, now that an hour holding only
 // inserts has rows to roll: one more ordered probe, of the jobs primary key. A
 // next id whose time idTime cannot read returns from itself, so a walk rolls the
-// hour it is at and advances an hour at a time.
+// hour it is at and advances an hour at a time. Both probes run on db's
+// connection.
 func nextActivityAt(ctx context.Context, db *gorm.DB, from, hi time.Time) (time.Time, bool, error) {
-	next, found, err := nextFinishedAt(ctx, db, from)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("probe next activity: %w", err)
+	}
+	next, found, err := nextFinishedAt(ctx, ex, from)
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -719,7 +727,7 @@ func nextActivityAt(ctx context.Context, db *gorm.DB, from, hi time.Time) (time.
 	if found && next.Before(bound) {
 		bound = next
 	}
-	ids, err := probeJobIDs(ctx, db, from, bound, "id")
+	ids, err := probeJobIDs(ctx, ex, from, bound, "id")
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -738,7 +746,11 @@ func nextActivityAt(ctx context.Context, db *gorm.DB, from, hi time.Time) (time.
 // there is neither. A last id whose time idTime cannot read returns an instant
 // of the hour just below hi.
 func prevActivityAt(ctx context.Context, db *gorm.DB, lo, hi time.Time) (time.Time, bool, error) {
-	prev, found, err := prevFinishedAt(ctx, db, lo, hi)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("probe previous activity: %w", err)
+	}
+	prev, found, err := prevFinishedAt(ctx, ex, lo, hi)
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -746,7 +758,7 @@ func prevActivityAt(ctx context.Context, db *gorm.DB, lo, hi time.Time) (time.Ti
 	if found && prev.After(floor) {
 		floor = prev
 	}
-	ids, err := probeJobIDs(ctx, db, floor, hi, "id DESC")
+	ids, err := probeJobIDs(ctx, ex, floor, hi, "id DESC")
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -763,13 +775,13 @@ func prevActivityAt(ctx context.Context, db *gorm.DB, lo, hi time.Time) (time.Ti
 // probeJobIDs reads at most one id of a job inserted in [from, to), in order, by
 // the ids' range (see countEnqueued) — one ordered probe of the jobs primary key,
 // soft-deleted jobs included.
-func probeJobIDs(ctx context.Context, db *gorm.DB, from, to time.Time, order string) ([]string, error) {
-	var ids []string
+func probeJobIDs(ctx context.Context, ex Executor, from, to time.Time, order string) ([]string, error) {
 	if !from.Before(to) {
-		return ids, nil
+		return nil, nil
 	}
-	if err := db.WithContext(ctx).Raw(`SELECT id FROM jobs WHERE id >= ? AND id < ? ORDER BY `+order+` LIMIT 1`,
-		idFloor(from), idFloor(to)).Scan(&ids).Error; err != nil {
+	ids, err := queryStrings(ctx, ex, `SELECT id FROM jobs WHERE id >= $1 AND id < $2 ORDER BY `+order+` LIMIT 1`,
+		idFloor(from), idFloor(to))
+	if err != nil {
 		return nil, fmt.Errorf("probe inserted jobs: %w", err)
 	}
 	return ids, nil
@@ -780,17 +792,17 @@ func probeJobIDs(ctx context.Context, db *gorm.DB, from, to time.Time, order str
 // key — an ordered read of the typed column rather than MIN(), which SQLite
 // returns as text — and it is how the rollup skips a quiet stretch in one step
 // instead of visiting every empty hour.
-func nextFinishedAt(ctx context.Context, db *gorm.DB, from time.Time) (time.Time, bool, error) {
-	var at []time.Time
-	if err := db.WithContext(ctx).Model(&jobRunFinishRow{}).
-		Where("finished_at >= ?", from.UTC()).
-		Order("finished_at").Limit(1).Pluck("finished_at", &at).Error; err != nil {
-		return time.Time{}, false, fmt.Errorf("probe next finished run: %w", err)
-	}
-	if len(at) == 0 {
+func nextFinishedAt(ctx context.Context, ex Executor, from time.Time) (time.Time, bool, error) {
+	var at time.Time
+	err := ex.QueryRow(ctx, `SELECT finished_at FROM job_run_finishes WHERE finished_at >= $1 `+
+		`ORDER BY finished_at LIMIT 1`, from.UTC()).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, false, nil
 	}
-	return at[0].UTC(), true, nil
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("probe next finished run: %w", err)
+	}
+	return at.UTC(), true, nil
 }
 
 // rollupConfig is one rollup pass's parameters, resolved from SchedulerConfig.

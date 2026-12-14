@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
@@ -61,4 +62,26 @@ func setList(a *sqlArgs, upd map[string]any) string {
 		parts[i] = col + " = " + a.bind(upd[col])
 	}
 	return strings.Join(parts, ", ")
+}
+
+// queryStrings runs a statement that returns one text column, an id walk or a
+// probe, and reads every row of it. It returns nil when there is none.
+func queryStrings(ctx context.Context, ex Executor, query string, args ...any) ([]string, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
