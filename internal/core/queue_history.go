@@ -3,11 +3,11 @@ package core
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // MaxHistoryPoints is the most buckets QueueDepthHistory returns: a day of
@@ -171,27 +171,60 @@ func (s *Scheduler) sampleQueuesOnce(ctx context.Context) {
 	}
 }
 
-// sampleQueues is sampleQueuesOnce's work, returning its error.
+// queueSampleColumns is the column list of a queue-sample insert, in the order
+// sampleQueues binds them, and queueSampleColumnCount the values one sample
+// binds.
+const (
+	queueSampleColumns     = `queue, sampled_at, ready, scheduled_ahead, running, paused, oldest_ready_ms`
+	queueSampleColumnCount = 7
+)
+
+// insertQueueSamplesSQL is the statement that writes n samples, one VALUES
+// tuple each, numbered $1 onward row after row, keeping a sample already
+// written at the same instant:
+//
+//	INSERT INTO job_queue_samples (queue, sampled_at, …) VALUES ($1, $2, …), …
+//	ON CONFLICT DO NOTHING
+//
+// At seven values a queue, a statement fits 4,680 queues under SQLite's limit
+// of 32,766 values and 9,362 under PostgreSQL's 65,535, so a sample of every
+// queue is one statement.
+func insertQueueSamplesSQL(n int) string {
+	const head = `INSERT INTO job_queue_samples (` + queueSampleColumns + `) VALUES `
+	const tail = ` ON CONFLICT DO NOTHING`
+	var b strings.Builder
+	b.Grow(len(head) + len(tail) + n*(queueSampleColumnCount*6+4))
+	b.WriteString(head)
+	writeValueRows(&b, n, queueSampleColumnCount)
+	b.WriteString(tail)
+	return b.String()
+}
+
+// sampleQueues is sampleQueuesOnce's work, returning its error. The insert and
+// the prune are a statement each, on the connection of the Scheduler's handle,
+// each committed on its own.
 func (s *Scheduler) sampleQueues(ctx context.Context) error {
 	now := models.ClockFrom(ctx).Now(ctx).UTC()
 	depths, err := QueueDepths(ctx, s.db)
 	if err != nil {
 		return err
 	}
+	ex, err := bridgeGORM(s.db)
+	if err != nil {
+		return fmt.Errorf("write queue samples: %w", err)
+	}
 	if len(depths) > 0 {
-		rows := make([]jobQueueSampleRow, len(depths))
-		for i, d := range depths {
-			rows[i] = jobQueueSampleRow{
-				Queue: d.Queue, SampledAt: now, Ready: d.Ready, ScheduledAhead: d.ScheduledAhead,
-				Running: d.Running, Paused: d.Paused, OldestReadyMs: d.OldestReadyAge.Milliseconds(),
-			}
+		args := make([]any, 0, len(depths)*queueSampleColumnCount)
+		for _, d := range depths {
+			args = append(args, d.Queue, now, d.Ready, d.ScheduledAhead, d.Running, d.Paused,
+				d.OldestReadyAge.Milliseconds())
 		}
-		if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&rows).Error; err != nil {
+		if _, err := ex.Exec(ctx, insertQueueSamplesSQL(len(depths)), args...); err != nil {
 			return fmt.Errorf("write queue samples: %w", err)
 		}
 	}
-	if err := s.db.WithContext(ctx).Where("sampled_at < ?", now.Add(-s.queueSampleRetention)).
-		Delete(&jobQueueSampleRow{}).Error; err != nil {
+	if _, err := ex.Exec(ctx, `DELETE FROM job_queue_samples WHERE sampled_at < $1`,
+		now.Add(-s.queueSampleRetention)); err != nil {
 		return fmt.Errorf("prune queue samples: %w", err)
 	}
 	return nil
