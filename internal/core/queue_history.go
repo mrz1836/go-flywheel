@@ -88,19 +88,24 @@ func QueueDepthHistory(ctx context.Context, db *gorm.DB, p QueueHistoryParams) (
 	for b := start; b.Before(to); b = b.Add(step) {
 		points = append(points, QueueDepthPoint{Start: b})
 	}
-	rows, err := db.WithContext(ctx).Raw(`SELECT sampled_at, ready, scheduled_ahead, running, paused, oldest_ready_ms `+
-		`FROM job_queue_samples WHERE queue = ? AND sampled_at >= ? AND sampled_at < ? ORDER BY sampled_at`,
-		p.Queue, from, to).Rows()
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: QueueDepthHistory: %w", err)
+	}
+	rows, err := ex.Query(ctx, queueHistorySQL, p.Queue, from, to)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: QueueDepthHistory: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
+	var (
+		s       jobQueueSampleRow
+		sampled any
+	)
+	// One destination list for the whole history: a day of minute samples is
+	// 1,440 rows.
+	dest := []any{&sampled, &s.Ready, &s.ScheduledAhead, &s.Running, &s.Paused, &s.OldestReadyMs}
 	for rows.Next() {
-		var (
-			s       jobQueueSampleRow
-			sampled any
-		)
-		if err := rows.Scan(&sampled, &s.Ready, &s.ScheduledAhead, &s.Running, &s.Paused, &s.OldestReadyMs); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, fmt.Errorf("flywheel: QueueDepthHistory: scan: %w", err)
 		}
 		if s.SampledAt, err = scannedTime(sampled); err != nil {
@@ -123,6 +128,11 @@ func QueueDepthHistory(ctx context.Context, db *gorm.DB, p QueueHistoryParams) (
 	}
 	return points, nil
 }
+
+// queueHistorySQL reads one queue's samples in [$2, $3), oldest first: one
+// range of job_queue_samples' primary key, (queue, sampled_at).
+const queueHistorySQL = `SELECT sampled_at, ready, scheduled_ahead, running, paused, oldest_ready_ms ` +
+	`FROM job_queue_samples WHERE queue = $1 AND sampled_at >= $2 AND sampled_at < $3 ORDER BY sampled_at`
 
 // historyStep resolves a history's bucket width for [from, to): a positive
 // step must be a whole number of minutes, and a zero one is the smallest whole
