@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1228,13 +1229,17 @@ func BackfillRunFinishes(ctx context.Context, db *gorm.DB) (int64, error) {
 	if _, err := NormalizeRunTimestamps(ctx, db); err != nil {
 		return 0, fmt.Errorf("flywheel: BackfillRunFinishes: %w", err)
 	}
-	var probe []string
-	if err := db.WithContext(ctx).Raw(`SELECT r.id FROM job_runs r WHERE ` + unloggedLegacyRunPredicate +
-		` LIMIT 1`).Scan(&probe).Error; err != nil {
-		return 0, fmt.Errorf("flywheel: BackfillRunFinishes: probe: %w", err)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: BackfillRunFinishes: %w", err)
 	}
-	if len(probe) == 0 {
+	var probe string
+	err = ex.QueryRow(ctx, `SELECT r.id FROM job_runs r WHERE `+unloggedLegacyRunPredicate+` LIMIT 1`).Scan(&probe)
+	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: BackfillRunFinishes: probe: %w", err)
 	}
 	written, hours, err := backfillWalk(ctx, db)
 	if err != nil {
@@ -1251,50 +1256,75 @@ func BackfillRunFinishes(ctx context.Context, db *gorm.DB) (int64, error) {
 // A batch's unlogged runs are read, then exactly those are logged, so the hours
 // returned are the hours of the entries written: a run an older binary
 // finalizes between the read and the write is not logged now, and the next
-// backfill finds it.
+// backfill finds it. Every statement runs on db's connection, each committed on
+// its own unless db is a transaction.
 func backfillWalk(ctx context.Context, db *gorm.DB) (int64, map[int64]struct{}, error) {
 	var (
 		written int64
 		cursor  string
 	)
 	hours := map[int64]struct{}{}
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return written, hours, err
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return written, hours, fmt.Errorf("cancelled after %d entries: %w", written, err)
 		}
-		query := db.WithContext(ctx).Model(&jobRunRow{})
+		var a sqlArgs
+		query := `SELECT id FROM job_runs`
 		if cursor != "" {
-			query = query.Where("id > ?", cursor)
+			query += ` WHERE id > ` + a.bind(cursor)
 		}
-		var ids []string
-		if err := query.Order("id").Limit(backfillBatchSize).Pluck("id", &ids).Error; err != nil {
+		ids, err := queryStrings(ctx, ex, query+` ORDER BY id LIMIT `+strconv.Itoa(backfillBatchSize), a.vals...)
+		if err != nil {
 			return written, hours, fmt.Errorf("read batch: %w", err)
 		}
 		if len(ids) == 0 {
 			return written, hours, nil
 		}
-		var found []struct {
-			ID         string
-			FinishedAt time.Time
-		}
-		if err := db.WithContext(ctx).Raw(`SELECT r.id, r.finished_at FROM job_runs r WHERE r.id >= ? AND r.id <= ? AND `+
-			unloggedLegacyRunPredicate, ids[0], ids[len(ids)-1]).Scan(&found).Error; err != nil {
+		logged, err := unloggedRunsIn(ctx, ex, ids[0], ids[len(ids)-1], hours)
+		if err != nil {
 			return written, hours, fmt.Errorf("read unlogged runs: %w", err)
 		}
-		if len(found) > 0 {
-			logged := make([]string, len(found))
-			for i := range found {
-				logged[i] = found[i].ID
-				hours[floorHour(found[i].FinishedAt).Unix()] = struct{}{}
+		if len(logged) > 0 {
+			var in sqlArgs
+			n, err := ex.Exec(ctx, fmt.Sprintf(finishLogInsert, "job_runs", " AND id IN "+in.bindList(logged)), in.vals...)
+			if err != nil {
+				return written, hours, fmt.Errorf("write batch: %w", err)
 			}
-			res := db.WithContext(ctx).Exec(fmt.Sprintf(finishLogInsert, "job_runs", " AND id IN ?"), logged)
-			if res.Error != nil {
-				return written, hours, fmt.Errorf("write batch: %w", res.Error)
-			}
-			written += res.RowsAffected
+			written += n
 		}
 		cursor = ids[len(ids)-1]
 	}
+}
+
+// unloggedRunsIn returns the ids of the unlogged legacy runs whose ids are in
+// [first, last], and adds the hour each finished in to hours.
+func unloggedRunsIn(ctx context.Context, ex Executor, first, last string, hours map[int64]struct{}) ([]string, error) {
+	rows, err := ex.Query(ctx, `SELECT r.id, r.finished_at FROM job_runs r WHERE r.id >= $1 AND r.id <= $2 AND `+
+		unloggedLegacyRunPredicate, first, last)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var (
+			id       string
+			finished time.Time
+		)
+		if err := rows.Scan(&id, &finished); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+		hours[floorHour(finished).Unix()] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, rows.Close()
 }
 
 // rerollCoveredHours re-rolls each hour in hours that the rollups already
@@ -1364,6 +1394,10 @@ func NormalizeRunTimestamps(ctx context.Context, db *gorm.DB) (int64, error) {
 	if db.Name() != "sqlite" {
 		return 0, nil
 	}
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: NormalizeRunTimestamps: %w", err)
+	}
 	var (
 		changed int64
 		cursor  string
@@ -1372,35 +1406,30 @@ func NormalizeRunTimestamps(ctx context.Context, db *gorm.DB) (int64, error) {
 		if err := ctx.Err(); err != nil {
 			return changed, fmt.Errorf("flywheel: NormalizeRunTimestamps: cancelled after %d rows: %w", changed, err)
 		}
-		var rows []jobRunRow
-		query := db.WithContext(ctx).Model(&jobRunRow{}).
-			Select("id, started_at, finished_at, created_at").Where(nonUTCRunPredicate)
+		var a sqlArgs
+		query := `SELECT id, started_at, finished_at, created_at FROM job_runs WHERE ` + nonUTCRunPredicate
 		if cursor != "" {
-			query = query.Where("id > ?", cursor)
+			query += ` AND id > ` + a.bind(cursor)
 		}
-		if err := query.Order("id").Limit(normalizeBatchSize).Find(&rows).Error; err != nil {
+		rows, err := readRunTimes(ctx, ex, query+` ORDER BY id LIMIT `+strconv.Itoa(normalizeBatchSize), a.vals...)
+		if err != nil {
 			return changed, fmt.Errorf("flywheel: NormalizeRunTimestamps: read: %w", err)
 		}
 		if len(rows) == 0 {
 			return changed, nil
 		}
-		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		err = gormTx(ctx, db, func(tx Executor) error {
 			for i := range rows {
 				var finished any
 				if rows[i].FinishedAt != nil {
 					finished = rows[i].FinishedAt.UTC()
 				}
-				res := tx.Exec(`UPDATE job_runs SET `+
-					`started_at = CASE WHEN substr(started_at, -6) <> '+00:00' THEN ? ELSE started_at END, `+
-					`created_at = CASE WHEN substr(created_at, -6) <> '+00:00' THEN ? ELSE created_at END, `+
-					`finished_at = CASE WHEN finished_at IS NOT NULL AND substr(finished_at, -6) <> '+00:00' `+
-					`THEN COALESCE(?, finished_at) ELSE finished_at END `+
-					`WHERE id = ?`,
+				n, err := tx.Exec(ctx, normalizeRunSQL,
 					rows[i].StartedAt.UTC(), rows[i].CreatedAt.UTC(), finished, rows[i].ID)
-				if res.Error != nil {
-					return res.Error
+				if err != nil {
+					return err
 				}
-				changed += res.RowsAffected
+				changed += n
 			}
 			return nil
 		})
@@ -1409,4 +1438,43 @@ func NormalizeRunTimestamps(ctx context.Context, db *gorm.DB) (int64, error) {
 		}
 		cursor = rows[len(rows)-1].ID
 	}
+}
+
+// normalizeRunSQL re-stamps one job_runs row's times in UTC, each column only
+// while it still holds a non-UTC value.
+const normalizeRunSQL = `UPDATE job_runs SET ` +
+	`started_at = CASE WHEN substr(started_at, -6) <> '+00:00' THEN $1 ELSE started_at END, ` +
+	`created_at = CASE WHEN substr(created_at, -6) <> '+00:00' THEN $2 ELSE created_at END, ` +
+	`finished_at = CASE WHEN finished_at IS NOT NULL AND substr(finished_at, -6) <> '+00:00' ` +
+	`THEN COALESCE($3, finished_at) ELSE finished_at END ` +
+	`WHERE id = $4`
+
+// runTimes is one job_runs row's id and times, as NormalizeRunTimestamps reads
+// them.
+type runTimes struct {
+	ID                   string
+	StartedAt, CreatedAt time.Time
+	FinishedAt           *time.Time
+}
+
+// readRunTimes reads the rows query selects as runTimes, its columns id,
+// started_at, finished_at, created_at.
+func readRunTimes(ctx context.Context, ex Executor, query string, args ...any) ([]runTimes, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []runTimes
+	for rows.Next() {
+		var r runTimes
+		if err := rows.Scan(&r.ID, &r.StartedAt, &r.FinishedAt, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
