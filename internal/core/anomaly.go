@@ -188,7 +188,11 @@ func Anomalies(ctx context.Context, db *gorm.DB, p AnomalyParams) ([]Anomaly, er
 	// behind them.
 	span := time.Duration(t.Hours*t.PoolHours+1) * time.Hour
 	from := hour.Add(-time.Hour - span - window)
-	hours, err := loadRolledHours(ctx, db, from, hour.Add(time.Hour), statsFilter{}, kindRows)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: Anomalies: %w", err)
+	}
+	hours, err := loadRolledHours(ctx, ex, from, hour.Add(time.Hour), statsFilter{}, kindRows)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: Anomalies: %w", err)
 	}
