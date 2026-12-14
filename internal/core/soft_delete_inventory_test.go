@@ -56,7 +56,12 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"driver_sqlite.go leaseClaimed":                    {filters: true},
 		"driver_sqlite.go reclaimJobsSQL":                  {filters: true},
 		"driver_sqlite.go selectClaimable":                 {filters: true},
-		"health.go RecentFailures": {
+		"health.go RecentFailures":                         {filters: true},
+		"health.go SampleQueueHealth #1":                   {filters: true},
+		"health.go SampleQueueHealth #2":                   {filters: true},
+		"health.go SampleQueueHealth #3":                   {filters: true},
+		"health.go SampleQueueHealth #4":                   {filters: true},
+		"health.go finalAttemptErrorsSQL": {
 			unscoped: "the job ids come from a read of failed jobs scoped to live ones",
 		},
 		"inspect.go CountActiveByKind":      {filters: true},

@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -71,50 +73,49 @@ type QueueHealth struct {
 func SampleQueueHealth(ctx context.Context, db *gorm.DB) (QueueHealth, error) {
 	now := models.ClockFrom(ctx).Now(ctx)
 	qh := QueueHealth{CountsByState: map[string]int64{}, SampledAt: now}
-
-	// Counts by state, succeeded aside (soft-deleted excluded via the gorm
-	// DeletedAt scope). The running count doubles as InFlight, so no separate
-	// query is needed.
-	var stateRows []struct {
-		State string
-		N     int64
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return QueueHealth{}, fmt.Errorf("flywheel: queue health: %w", err)
 	}
-	if err := db.WithContext(ctx).Model(&jobRow{}).
-		Select("state, count(*) as n").Where("state IN ?", queueHealthStates()).
-		Group("state").Scan(&stateRows).Error; err != nil {
+
+	// Counts by state, succeeded aside, soft-deleted jobs left out. The running
+	// count doubles as InFlight, so no separate query is needed.
+	var a sqlArgs
+	rows, err := ex.Query(ctx, "SELECT state, count(*) AS n FROM jobs WHERE state IN "+a.bindList(queueHealthStates())+
+		" AND deleted_at IS NULL GROUP BY state", a.vals...)
+	if err != nil {
 		return QueueHealth{}, fmt.Errorf("flywheel: queue health counts: %w", err)
 	}
-	for _, r := range stateRows {
-		qh.CountsByState[r.State] = r.N
-		if r.State == string(StateRunning) {
-			qh.InFlight = r.N
-		}
+	if err := scanStateCounts(rows, &qh); err != nil {
+		return QueueHealth{}, fmt.Errorf("flywheel: queue health counts: %w", err)
 	}
 
 	// Ready now: claimable and due.
-	if err := db.WithContext(ctx).Model(&jobRow{}).
-		Where("state IN ? AND scheduled_at <= ?", claimableStates, now).
-		Count(&qh.Ready).Error; err != nil {
+	a = sqlArgs{}
+	if err := ex.QueryRow(ctx, "SELECT count(*) FROM jobs WHERE state IN "+a.bindList(claimableStates)+
+		" AND scheduled_at <= "+a.bind(now)+" AND deleted_at IS NULL", a.vals...).Scan(&qh.Ready); err != nil {
 		return QueueHealth{}, fmt.Errorf("flywheel: queue health ready: %w", err)
 	}
 
 	// Scheduled ahead: claimable but not yet due.
-	if err := db.WithContext(ctx).Model(&jobRow{}).
-		Where("state IN ? AND scheduled_at > ?", claimableStates, now).
-		Count(&qh.ScheduledAhead).Error; err != nil {
+	a = sqlArgs{}
+	if err := ex.QueryRow(ctx, "SELECT count(*) FROM jobs WHERE state IN "+a.bindList(claimableStates)+
+		" AND scheduled_at > "+a.bind(now)+" AND deleted_at IS NULL", a.vals...).Scan(&qh.ScheduledAhead); err != nil {
 		return QueueHealth{}, fmt.Errorf("flywheel: queue health scheduled-ahead: %w", err)
 	}
 
 	// Lag: age of the oldest ready job. Read the real typed scheduled_at column of
 	// the earliest-scheduled ready job (ordered, not MIN — see the doc comment).
+	// A job claimed since the ready count can leave no row, and the zero time
+	// then stands, as it always has.
 	if qh.Ready > 0 {
 		var oldest time.Time
-		res := db.WithContext(ctx).Model(&jobRow{}).
-			Select("scheduled_at").
-			Where("state IN ? AND scheduled_at <= ?", claimableStates, now).
-			Order("scheduled_at asc").Limit(1).Scan(&oldest)
-		if res.Error != nil {
-			return QueueHealth{}, fmt.Errorf("flywheel: queue health oldest-ready: %w", res.Error)
+		a = sqlArgs{}
+		err := ex.QueryRow(ctx, "SELECT scheduled_at FROM jobs WHERE state IN "+a.bindList(claimableStates)+
+			" AND scheduled_at <= "+a.bind(now)+" AND deleted_at IS NULL ORDER BY scheduled_at asc LIMIT 1",
+			a.vals...).Scan(&oldest)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return QueueHealth{}, fmt.Errorf("flywheel: queue health oldest-ready: %w", err)
 		}
 		if age := now.Sub(oldest); age > 0 {
 			qh.OldestReadyAge = age
@@ -122,6 +123,30 @@ func SampleQueueHealth(ctx context.Context, db *gorm.DB) (QueueHealth, error) {
 	}
 
 	return qh, nil
+}
+
+// scanStateCounts reads a (state, count) row per state into qh's
+// CountsByState, and the running count into InFlight.
+func scanStateCounts(rows Rows, qh *QueueHealth) error {
+	defer func() { _ = rows.Close() }()
+	var (
+		state string
+		n     int64
+	)
+	dest := []any{&state, &n}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return err
+		}
+		qh.CountsByState[state] = n
+		if state == string(StateRunning) {
+			qh.InFlight = n
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return rows.Close()
 }
 
 // queueHealthStates is every job state SampleQueueHealth counts: all of them but
@@ -184,15 +209,20 @@ type failureRun struct {
 // and no error payloads.
 func RecentFailures(ctx context.Context, db *gorm.DB, p RecentFailuresParams) ([]FailureView, error) {
 	limit := readLimit(p.Limit, defaultRecentFailuresLimit)
-
-	query := db.WithContext(ctx).Model(&jobRow{}).
-		Select("id, kind, queue, attempt, finalized_at").
-		Where("state = ? AND finalized_at IS NOT NULL", string(StateDiscarded))
-	if !p.Since.IsZero() {
-		query = query.Where("finalized_at >= ?", p.Since)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: recent failures: %w", err)
 	}
-	var jobs []jobRow
-	if err := query.Order("finalized_at desc, id desc").Limit(limit).Find(&jobs).Error; err != nil {
+
+	var a sqlArgs
+	query := "SELECT id, kind, queue, attempt, finalized_at FROM jobs WHERE state = " + a.bind(string(StateDiscarded)) +
+		" AND finalized_at IS NOT NULL"
+	if !p.Since.IsZero() {
+		query += " AND finalized_at >= " + a.bind(p.Since)
+	}
+	query += " AND deleted_at IS NULL ORDER BY finalized_at desc, id desc " + limitSQL(&a, dialectOf(ex), limit)
+	jobs, err := queryFailedJobs(ctx, ex, query, a.vals)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: recent failures: %w", err)
 	}
 	if len(jobs) == 0 {
@@ -203,12 +233,9 @@ func RecentFailures(ctx context.Context, db *gorm.DB, p RecentFailuresParams) ([
 	for i := range jobs {
 		ids[i] = jobs[i].ID
 	}
-	var runs []failureRun
-	if err := db.WithContext(ctx).Table("job_runs AS r").
-		Select("r.job_id, r.attempt, r.error_class, r.error_message").
-		Joins("JOIN jobs j ON r.job_id = j.id AND r.attempt = j.attempt").
-		Where("j.id IN ?", ids).
-		Scan(&runs).Error; err != nil {
+	a = sqlArgs{}
+	runs, err := queryFailureRuns(ctx, ex, finalAttemptErrorsSQL+a.bindList(ids), a.vals)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: recent failures runs: %w", err)
 	}
 	// (job_id, attempt) is unique, so each job has at most one final attempt.
@@ -240,4 +267,62 @@ func RecentFailures(ctx context.Context, db *gorm.DB, p RecentFailuresParams) ([
 		views[i] = v
 	}
 	return views, nil
+}
+
+// finalAttemptErrorsSQL reads the error of each listed job's own final
+// attempt: its job_runs row, joined on (job_id, attempt) through the
+// job_runs_job_attempt unique index. The job ids follow, a parenthesized list of
+// one placeholder each. It is not scoped to live jobs: the ids come from a page
+// that already left soft-deleted jobs out.
+const finalAttemptErrorsSQL = `SELECT r.job_id, r.attempt, r.error_class, r.error_message FROM job_runs AS r ` +
+	`JOIN jobs j ON r.job_id = j.id AND r.attempt = j.attempt WHERE j.id IN `
+
+// queryFailedJobs runs query, a page of failed jobs selecting id, kind, queue,
+// attempt and finalized_at, on ex and returns its rows.
+func queryFailedJobs(ctx context.Context, ex Executor, query string, args []any) ([]jobRow, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []jobRow
+		row jobRow
+	)
+	dest := []any{&row.ID, &row.Kind, &row.Queue, &row.Attempt, &row.FinalizedAt}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
+}
+
+// queryFailureRuns runs query, a read of final attempts' errors selecting
+// job_id, attempt, error_class and error_message, on ex and returns its rows.
+func queryFailureRuns(ctx context.Context, ex Executor, query string, args []any) ([]failureRun, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []failureRun
+		run failureRun
+	)
+	dest := []any{&run.JobID, &run.Attempt, &run.ErrorClass, &run.ErrorMessage}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, run)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
