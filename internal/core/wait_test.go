@@ -15,31 +15,44 @@ import (
 	"gorm.io/gorm"
 )
 
-// countReads returns a counter of the reads issued through db.
+// isRead reports whether query, a statement seen at a connection pool, is a
+// read: a SELECT, other than the SQLite version check the executor runs once
+// per process, which no wait issues itself.
+func isRead(query string) bool {
+	return sqlVerb(query) == "SELECT" && normalizeSQL(query) != "SELECT sqlite_version()"
+}
+
+// countReads returns a counter of the reads sent through db's connection pool
+// (hookStatements), whether GORM built them or the runtime wrote them as plain
+// SQL. The test's own writes are not reads, so they are not counted.
 func countReads(t *testing.T, db *gorm.DB) *atomic.Int32 {
 	t.Helper()
 	var n atomic.Int32
-	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:count_reads",
-		func(*gorm.DB) { n.Add(1) }))
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if isRead(query) {
+			n.Add(1)
+		}
+		return nil
+	}})
 	return &n
 }
 
-// pauseAfterRead holds the n-th read through db once it has returned its rows:
-// reached is closed at that point, and the reader blocks until release is called.
-// A test changes the row between two reads of a wait at a known point this way,
-// with no sleeps. The test's own writes run through the Update and Delete
-// callbacks, so they are not counted.
+// pauseAfterRead holds the reader once its n-th read through db has run: as
+// its next read starts, before it reaches the database, reached is closed, and
+// the reader blocks until release is called. A test changes the row between
+// two reads of a wait at a known point this way, with no sleeps. The test's own
+// writes are not reads, so they pass.
 func pauseAfterRead(t *testing.T, db *gorm.DB, n int32) (reached <-chan struct{}, release func()) {
 	t.Helper()
 	var reads atomic.Int32
 	hit, gate := make(chan struct{}), make(chan struct{})
-	require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:pause_after_read",
-		func(*gorm.DB) {
-			if reads.Add(1) == n {
-				close(hit)
-				<-gate
-			}
-		}))
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if isRead(query) && reads.Add(1) == n+1 {
+			close(hit)
+			<-gate
+		}
+		return nil
+	}})
 	var once sync.Once
 	release = func() { once.Do(func() { close(gate) }) }
 	t.Cleanup(release)
@@ -294,13 +307,13 @@ func TestWaitForJobReadInterruptedByContextReportsTheContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var reads atomic.Int32
-	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:cancel_second_read",
-		func(tx *gorm.DB) {
-			if reads.Add(1) == 2 {
-				cancel()
-				_ = tx.AddError(fmt.Errorf("driver: %w", context.Canceled))
-			}
-		}))
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if isRead(query) && reads.Add(1) == 2 {
+			cancel()
+			return fmt.Errorf("driver: %w", context.Canceled)
+		}
+		return nil
+	}})
 
 	view, err := WaitForJobWithOptions(ctx, db, "j", fastPoll)
 	require.ErrorIs(t, err, context.Canceled)
@@ -356,8 +369,12 @@ func TestWaitForJobSurfacesAReadError(t *testing.T) {
 	seedJob(t, db, jobRow{ID: "j", Kind: "k", State: string(StateAvailable)})
 	reads := countReads(t, db)
 	errRead := errors.New("read failed")
-	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:fail_reads",
-		func(tx *gorm.DB) { _ = tx.AddError(errRead) }))
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if isRead(query) {
+			return errRead
+		}
+		return nil
+	}})
 
 	view, err := WaitForJob(context.Background(), db, "j")
 	require.ErrorIs(t, err, errRead)
@@ -373,7 +390,7 @@ func TestWaitForJobOnlyReads(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	seedJob(t, db, jobRow{ID: "j", Kind: "k", State: string(StateAvailable)})
-	sqls, rec := countStatements(db)
+	sqls, rec := recordPoolStatements(t, db)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 

@@ -214,7 +214,7 @@ func TestBulkRefusesAnUnboundedSpec(t *testing.T) {
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			recorded, rec := recordStatements(db)
+			recorded, rec := recordStatements(t, db)
 			res, err := BulkJobs(ctx, recorded, c.spec)
 			if c.field != "" {
 				requireFieldRefusal(t, err, c.field)

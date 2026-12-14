@@ -183,10 +183,17 @@ func TestProgressManyIssuesConstantQueryCount(t *testing.T) {
 
 	countFor := func(ids []string) int {
 		rec := &stmtRecorder{}
-		prev := db.Logger
-		db.Logger = rec
-		defer func() { db.Logger = prev }()
-		_, err := ProgressMany(ctx, db, ids)
+		// The statements are counted where they leave for the database, on a
+		// session's pool, so the hook stays off db. The SQLite version check the
+		// executor runs once per process is no call's own.
+		session := db.Session(&gorm.Session{Context: ctx})
+		hookStatements(t, session, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+			if normalizeSQL(query) != "SELECT sqlite_version()" {
+				rec.record(query)
+			}
+			return nil
+		}})
+		_, err := ProgressMany(ctx, session, ids)
 		require.NoError(t, err)
 		return rec.countSelects()
 	}
