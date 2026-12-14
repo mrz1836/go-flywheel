@@ -972,10 +972,13 @@ where the HOT ratios above come from.
 ## The job query and its opt-in indexes
 
 `QueryJobs` and `CountJobs` read `jobs` by any filter, and `ExplorerIndexSet` holds four indexes a host may
-add for their common shapes. Measured on **Apple M1 Max, 10 cores, 32 GB, macOS 15.7, PostgreSQL 17.10** in
-the `postgres:17-alpine` container on the same machine (`shared_buffers` 128MB, `max_wal_size` 1GB,
-`work_mem` 4MB), Go 1.27.2. The plans and each call's spread are in
-[`benchmarks/explorer-plans-1m.txt`](benchmarks/explorer-plans-1m.txt).
+add for their common shapes. The reads were measured on **Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3,
+PostgreSQL 17.12** (Homebrew) on the same machine, Go 1.27.5, with the reads as plain SQL
+([The job reads as plain SQL](#the-job-reads-as-plain-sql) compares them with the GORM reads before them); the
+plans and each call's spread are in [`benchmarks/explorer-plans-1m.txt`](benchmarks/explorer-plans-1m.txt).
+The write costs were measured on macOS 15.7, PostgreSQL 17.10 in the `postgres:17-alpine` container on the
+same machine (`shared_buffers` 128MB, `max_wal_size` 1GB, `work_mem` 4MB), Go 1.27.2; a read's statement does
+not change what a write costs, so they were not re-run.
 
 ### Reads at 1,000,000 jobs
 
@@ -989,48 +992,50 @@ for (dropped, analyzed, measured, rebuilt, with a `CHECKPOINT` before each block
 
 | Shape | Index meant for it | With | Without | Plan with → without |
 |---|---|---|---|---|
-| A kind, newest first: 1% of jobs | `jobs_explore_kind` | 3.3 ms | 2.7 ms | the index → `jobs_pkey` |
-| A kind: 5% of jobs | `jobs_explore_kind` | 2.6 ms | 2.4 ms | `jobs_pkey` → `jobs_pkey` |
-| **A kind last run a month ago: 0.2%** | `jobs_explore_kind` | **2.3 ms** | **233 ms** | the index → `jobs_pkey` |
-| A queue: 1% of jobs | `jobs_explore_queue` | 2.4 ms | 6.3 ms | the index → `jobs_pkey` |
-| A queue: 30% of jobs | `jobs_explore_queue` | 2.3 ms | 2.3 ms | `jobs_pkey` → `jobs_pkey` |
-| One state: 2% of jobs | `jobs_explore_state` | 2.2 ms | 2.6 ms | the index → `jobs_pkey` |
-| One state: 60% of jobs | `jobs_explore_state` | 2.2 ms | 2.4 ms | `jobs_pkey` → `jobs_pkey` |
-| **A tag on 0.1% of jobs** | `jobs_explore_tags` | **8.9 ms** | **70 ms** | the index → a sequential scan |
-| A tag on 10% of jobs | `jobs_explore_tags` | 2.3 ms | 16.3 ms | `jobs_pkey` → `jobs_pkey` (bound: a generic plan) |
-| Finished, three terminal states | `jobs_finished` | 6.8 ms | | `jobs_finished`, one range per state |
-| Scheduled, claimable states in one queue | `jobs_ready` | 95.2 ms | | `jobs_state`, then a sort |
-| A parent's children | `jobs_parent_state` | 4.7 ms | | `jobs_parent_state` |
-| A created window, one hour | the primary key | 2.3 ms | | `jobs_pkey` |
-| `CountJobs` below the cap: one kind and one state, ~1,000 | | 14.2 ms | | `jobs_state` |
-| `CountJobs` at the cap: 10,000 of one kind | | 1.2 ms | | `jobs_explore_kind` |
-| `CountJobs` past the cap: every job, with the estimate | | 1.9 ms | | `jobs_state` |
-| `GetJob`: a running job and its run | | 1.2 ms | | `jobs_pkey`, `job_runs_job_attempt` |
+| A kind, newest first: 1% of jobs | `jobs_explore_kind` | 0.88 ms | 1.7 ms | the index → `jobs_pkey` |
+| A kind: 5% of jobs | `jobs_explore_kind` | 1.05 ms | 1.1 ms | `jobs_pkey` → `jobs_pkey` |
+| **A kind last run a month ago: 0.2%** | `jobs_explore_kind` | **0.98 ms** | **203 ms** | the index → `jobs_pkey` |
+| A queue: 1% of jobs | `jobs_explore_queue` | 1.10 ms | 1.9 ms | the index → `jobs_pkey` |
+| A queue: 30% of jobs | `jobs_explore_queue` | 0.88 ms | 1.0 ms | `jobs_pkey` → `jobs_pkey` |
+| One state: 2% of jobs | `jobs_explore_state` | 0.97 ms | 1.5 ms | the index → `jobs_pkey` |
+| One state: 60% of jobs | `jobs_explore_state` | 0.87 ms | 0.87 ms | `jobs_pkey` → `jobs_pkey` |
+| **A tag on 0.1% of jobs** | `jobs_explore_tags` | **12.8 ms** | **19.7 ms** | the index → `jobs_pkey` |
+| A tag on 10% of jobs | `jobs_explore_tags` | 0.93 ms | 3.3 ms | `jobs_pkey` → `jobs_pkey` (bound: a generic plan) |
+| Finished, three terminal states | `jobs_finished` | 2.6 ms | | `jobs_finished`, one range per state |
+| Scheduled, claimable states in one queue | `jobs_ready` | 79.7 ms | | `jobs_state`, then a sort |
+| A parent's children | `jobs_parent_state` | 6.9 ms | | `jobs_parent_state` |
+| A created window, one hour | the primary key | 1.1 ms | | `jobs_pkey` |
+| `CountJobs` below the cap: one kind and one state, ~1,000 | | 8.4 ms | | `jobs_state` |
+| `CountJobs` at the cap: 10,000 of one kind | | 0.69 ms | | `jobs_explore_kind` |
+| `CountJobs` past the cap: every job, with the estimate | | 0.70 ms | | `jobs_state` |
+| `GetJob`: a running job and its run | | 0.29 ms | | `jobs_pkey`, `job_runs_job_attempt` |
 
 What it says:
 
 - **A newest-first page is cheap whenever its matches are common among the newest jobs.** The primary
   key's backward walk fills the page from the last few thousand rows, index or not: the kind, queue, and
-  state rows at 1–60% are all 2–3 ms either way, within the run's noise. An explorer index pays where the
-  matches are scarce in that recent stretch. A kind that last ran a month ago walked 29 days of jobs
-  without `jobs_explore_kind`, 233 ms, and read its page straight off the index with it, 2.3 ms; a tag a
-  thousandth of the jobs carry was a sequential scan without `jobs_explore_tags`, 70 ms, against 8.9 ms with
-  it. The walk's cost is how far back it must go, so the lens over a quiet kind, queue, or tag is the one
-  that needs its index.
+  state rows at 1–60% are all 0.9–1.9 ms either way. An explorer index pays where the matches are scarce in
+  that recent stretch. A kind that last ran a month ago walked 29 days of jobs without `jobs_explore_kind`,
+  203 ms, and read its page straight off the index with it, 0.98 ms; a tag a thousandth of the jobs carry
+  walked the primary key without `jobs_explore_tags`, 19.7 ms, against 12.8 ms with it. Without the index,
+  that tag's two plans cost about the same to the planner: another run of the same fixture scanned the
+  table instead, 35 ms, and an earlier one 70 ms. The walk's cost is how far back it must go, so the lens
+  over a quiet kind, queue, or tag is the one that needs its index.
 - **Bound values can plan differently.** The plans are of each statement with its values inlined; the timed
   calls bind them, as an application does, so after five executions PostgreSQL may switch to a generic
   plan that does not know how common a value is. The 10% tag without its index is that: its inlined plan
-  runs in 0.3 ms, and the generic one scanned the table, 16.3 ms.
+  runs in 0.5 ms, and the timed call, bound, in 3.3 ms; an earlier run's generic plan scanned the table,
+  16.3 ms.
 - **The scheduled sort is the expensive shape.** It sorts every job its states and filter select — here
-  about 124,000 claimable jobs in one queue, spilling the sort to disk at the default `work_mem` — so its
-  cost grows with the queue's backlog: 95 ms. `jobs_ready` narrows the read to the claimable jobs of a
+  about 125,000 claimable jobs in one queue, spilling the sort to disk at the default `work_mem` — so its
+  cost grows with the queue's backlog: 80 ms. `jobs_ready` narrows the read to the claimable jobs of a
   queue (the plan test proves the statement reaches it), but `priority` sits between `queue` and
   `scheduled_at` in its key, so neither it nor `jobs_state`, which the planner chose, hands back
   `scheduled_at` order.
 - **A count never reads past its cap.** At the cap — 10,000 jobs of one kind — the count read 10,001 index
-  entries in 1.2 ms; past it, over every job, it read the cap plus one and asked the planner for the rest,
-  1.9 ms. Below the cap with a filter no index matches closely, one kind and one state (~1,000 jobs), it
-  read the 20,000 `jobs_state` entries of that state: 14 ms.
+  entries in 0.69 ms; past it, over every job, it read the cap plus one and asked the planner for the rest,
+  0.70 ms. Below the cap with a filter no index matches closely, one kind and one state (~1,000 jobs), it
+  read the 20,000 `jobs_state` entries of that state: 8.4 ms.
 - **Sizes at a million jobs.** `jobs_explore_kind`, `jobs_explore_queue`, and `jobs_explore_state` are 65 MB
   each; `jobs_explore_tags` holds only tagged jobs, 0.8 MB with a tenth of them tagged. `jobs` is 545 MB,
   341 MB of it the runtime's indexes.
@@ -2211,6 +2216,133 @@ and [`maintenance-sql-retention-under-load-after.json`](benchmarks/maintenance-s
 an excerpt of both 1M explains with every maintenance statement's plan,
 [`maintenance-sql-plans-1m.txt`](benchmarks/maintenance-sql-plans-1m.txt), and the round log with the load of each
 run, [`maintenance-sql-rounds.txt`](benchmarks/maintenance-sql-rounds.txt).
+
+<br/>
+
+## The job reads as plain SQL
+
+The reads a dashboard, the CLI or an operator calls moved the same way: the job query and its count, `FindJob`,
+`GetJob` and `ListJobs`, a job's runs, children and trees, a batch's progress and its children's outputs, the
+running, finished, slow-run and depth views, the overview and the active counts
+([What the job reads run](DATABASE.md#what-the-job-reads-run)). Each sends the statements GORM sent, so what
+changed is the cost of building them and of reading their rows: **every read but one got faster, by 2–43 %, the
+one other (`JobTree` on PostgreSQL) showed no significant difference, and every read allocates 17–73 % fewer
+times and 21–90 % fewer bytes.** A first run found the one way this could go wrong, a page's limit, below.
+
+**Statements per call** are unchanged: every one a `SELECT` (and, for a count past its cap on PostgreSQL, the
+same `EXPLAIN` of the uncapped count), none in a transaction. `TestJobReadStatementCounts` pins them on both
+dialects.
+
+**Per call.** `BenchmarkJobReadCalls` times each read on one seeded database: a running parent with 200
+children, 1,000 other jobs over four queues in every waiting and finished state, each claimed job with its run,
+and nine more parents of one child each. A page is 50 items, `JobTree` lists 201 nodes, `ProgressMany` reads ten
+parents, `ListRuns` reads a job's three runs. The PostgreSQL schema is analyzed after seeding. Six samples per
+side, through `benchstat` (medians; `~` is no significant difference):
+
+| SQLite (file, WAL) | Time before → after | Bytes before → after | Allocations before → after |
+|---|---|---|---|
+| `QueryJobs`, a page of 50 | 465.5 → 315.7 µs (−32 %) | 207.2 → 155.2 KiB | 4,580 → 3,499 |
+| `CountJobs`, 1,000 jobs | 387.6 → 376.1 µs (−3 %) | 10.4 → 1.0 KiB | 108 → 31 |
+| `GetJob`, a running job and its run | 69.1 → 54.0 µs (−22 %) | 21.7 → 9.2 KiB | 321 → 198 |
+| `ListChildren`, a page of 50 | 767.4 → 620.3 µs (−19 %) | 224.4 → 172.3 KiB | 5,277 → 4,197 |
+| `JobTree`, 201 nodes | 1.67 → 1.26 ms (−24 %) | 1,190.8 → 940.9 KiB | 15,060 → 11,350 |
+| `Progress` | 122.7 → 101.9 µs (−17 %) | 20.5 → 3.5 KiB | 309 → 99 |
+| `ProgressMany`, 10 parents | 111.3 → 89.0 µs (−20 %) | 29.5 → 13.7 KiB | 540 → 274 |
+| `ListRunning` | 670.5 → 539.2 µs (−20 %) | 190.8 → 150.1 KiB | 5,053 → 4,195 |
+| `QueueDepths` | 1.76 → 1.71 ms (−3 %) | 60.5 → 13.5 KiB | 893 → 347 |
+| `ListFinished` | 1.01 ms → 752.4 µs (−26 %) | 616.8 → 477.2 KiB | 10,776 → 8,333 |
+| `ListRuns`, 3 runs | 44.7 → 36.2 µs (−19 %) | 19.7 → 9.9 KiB | 294 → 212 |
+| `Overview` | 128.3 → 119.6 µs (−7 %) | 6.9 → 1.1 KiB | 127 → 48 |
+
+| PostgreSQL | Time before → after | Bytes before → after | Allocations before → after |
+|---|---|---|---|
+| `QueryJobs`, a page of 50 | 489.3 → 356.8 µs (−27 %) | 165.8 → 113.8 KiB | 2,635 → 1,553 |
+| `CountJobs`, 1,000 jobs | 229.7 → 221.4 µs (−4 %) | 10.9 → 1.3 KiB | 112 → 33 |
+| `GetJob`, a running job and its run | 139.2 → 115.8 µs (−17 %) | 24.9 → 11.3 KiB | 324 → 194 |
+| `ListChildren`, a page of 50 | 631.2 → 555.0 µs (−12 %) | 174.5 → 122.0 KiB | 2,974 → 1,893 |
+| `JobTree`, 201 nodes | 3.84 → 4.34 ms (~) | 1,163.3 → 869.2 KiB | 8,698 → 4,670 |
+| `Progress` | 223.3 → 194.7 µs (−13 %) | 24.2 → 4.0 KiB | 319 → 86 |
+| `ProgressMany`, 10 parents | 264.1 → 228.2 µs (−14 %) | 34.1 → 14.3 KiB | 501 → 204 |
+| `ListRunning` | 1.35 ms → 763.3 µs (−43 %) | 141.7 → 99.7 KiB | 2,771 → 1,908 |
+| `QueueDepths` | 1.07 ms → 987.7 µs (−8 %) | 66.3 → 13.4 KiB | 868 → 273 |
+| `ListFinished` | 748.5 → 490.2 µs (−35 %) | 498.7 → 359.1 KiB | 5,466 → 3,020 |
+| `ListRuns`, 3 runs | 75.2 → 64.0 µs (−15 %) | 19.9 → 9.7 KiB | 232 → 148 |
+| `Overview` | 275.3 → 270.7 µs (−2 %) | 7.6 → 1.4 KiB | 125 → 43 |
+
+`BenchmarkListRunningSQLite`, the running-now panel with its baselines over a seeded history: 210.1 → 144.0 µs
+(−31 %), 59.5 → 37.2 KiB, 1,033 → 574 allocations. `JobTree` on PostgreSQL is four statements, one of them an
+`IN` list of 200 ids, and its samples spread from 3.0 to 7.1 ms on both sides; four more alternating runs of 300
+calls each read 2.8–4.6 ms after against 4.3–7.0 ms before. `ListRunning` on PostgreSQL spread as widely (its
+before samples ±44 %), so read its 43 % as faster, not as that much faster.
+
+**A page's limit stays bound on PostgreSQL.** The first run of these benchmarks wrote every `LIMIT` into the
+statement's text, as the maintenance statements do. On PostgreSQL that made a page of a parent's children
+3.4 times slower (613 µs → 2.06 ms) and a page of the job query by kind 13 % slower. A read's statement is
+prepared and its plan cached, and PostgreSQL plans the cached, generic form differently when it knows the
+limit: for the children it hashed every run to join them (0.95 ms an execution) where, with the limit a
+parameter, it walks the primary key and probes each job's run (0.44 ms). GORM bound a limit on PostgreSQL and
+wrote it into the text on SQLite; the reads now do the same, and both pages read faster than with GORM. The
+first run's comparison is
+[`job-reads-sql-limit-in-text-benchstat.txt`](benchmarks/job-reads-sql-limit-in-text-benchstat.txt).
+
+**At 1,000,000 jobs.** `explain -query explorer -jobs 1000000`, once per side, each seeding the fixture of
+[The job query and its opt-in indexes](#the-job-query-and-its-opt-in-indexes). Every shape read `jobs` through
+the same index on both sides, with every explorer index installed and without the one meant for it, but one:
+a tag on 0.1 % of jobs without `jobs_explore_tags` was a sequential scan before and a walk of `jobs_pkey` after
+(34.8 → 19.7 ms), a choice between two plans of close cost that each run's own sampled statistics decided. A
+count past its cap asks the planner for its estimate with the count's own sub-select, so the estimate's plan is
+the count's. Medians of seven calls, every explorer index installed:
+
+| Read at 1M | Before → after |
+|---|---|
+| A kind, newest first: 1 % of jobs | 1.14 → 0.88 ms |
+| A kind last run a month ago: 0.2 % | 0.93 → 0.98 ms |
+| A queue, newest first: 1 % | 0.90 → 1.10 ms |
+| One state, newest first: 2 % | 0.89 → 0.97 ms |
+| A tag on 0.1 % of jobs | 13.5 → 12.8 ms |
+| Finished, three terminal states | 3.35 → 2.65 ms |
+| Scheduled, claimable states in one queue | 89.6 → 79.7 ms |
+| A parent's children | 7.87 → 6.90 ms |
+| A created window, one hour | 1.47 → 1.14 ms |
+| `CountJobs` below the cap: one kind and one state | 8.45 → 8.42 ms |
+| `CountJobs` at the cap: 10,000 of one kind | 0.74 → 0.69 ms |
+| `CountJobs` past the cap: every job, with the estimate | 1.36 → 0.70 ms |
+| `GetJob`: a running job and its run | 0.28 → 0.29 ms |
+
+The sub-millisecond pages move by a tenth of a millisecond either way between two runs on a shared machine;
+the reads whose statements do more, the finished and scheduled sorts, a parent's children and a count past its
+cap, read faster.
+
+**Environment.** Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3 (arm64); Go 1.27.5; PostgreSQL 17.12 (Homebrew)
+on the same machine, with the parameters of [Environment](#environment). Before is `e1034c8`, the code before
+this change with its tests and `BenchmarkJobReadCalls` added; after is this change. Each side was built once;
+the rounds alternated, before then after, then after then before. The machine was shared: the rounds ran at a
+one-minute load average between 4.5 and 24.9 (one other job's burst in round five, which both sides met), and
+the round log records the load before every run.
+
+```bash
+# Build each side once, at its commit, from the module root:
+go test -c -o core.test ./internal/core
+go test -c -tags=integration -o core-pg.test ./internal/core
+go build -tags=loadtest -o explain ./loadtest/cmd/explain
+# Then, per round and side (the test binaries run from their package's directory):
+./core.test -test.run '^$' -test.bench 'BenchmarkJobReadCalls$' -test.benchmem
+./core.test -test.run '^$' -test.bench 'BenchmarkListRunningSQLite$' -test.benchmem
+FLYWHEEL_TEST_DATABASE_URL=... ./core-pg.test -test.run '^$' -test.bench 'BenchmarkJobReadCallsPostgres$' -test.benchmem
+benchstat before=<before outputs> after=<after outputs>
+# Once per side:
+./explain -dsn ... -query explorer -jobs 1000000 -timeout 90m -out <plans.txt>
+```
+
+Raw outputs: [`job-reads-sql-calls-before.txt`](benchmarks/job-reads-sql-calls-before.txt),
+[`job-reads-sql-calls-after.txt`](benchmarks/job-reads-sql-calls-after.txt),
+[`job-reads-sql-running-before.txt`](benchmarks/job-reads-sql-running-before.txt),
+[`job-reads-sql-running-after.txt`](benchmarks/job-reads-sql-running-after.txt), the `benchstat` comparisons with
+the `JobTree` re-run, [`job-reads-sql-benchstat.txt`](benchmarks/job-reads-sql-benchstat.txt), the first run's,
+[`job-reads-sql-limit-in-text-benchstat.txt`](benchmarks/job-reads-sql-limit-in-text-benchstat.txt), the 1M
+explain before this change, [`job-reads-sql-explorer-before-1m.txt`](benchmarks/job-reads-sql-explorer-before-1m.txt),
+and after it, [`explorer-plans-1m.txt`](benchmarks/explorer-plans-1m.txt), and the round log with the load of
+each run, [`job-reads-sql-rounds.txt`](benchmarks/job-reads-sql-rounds.txt).
 
 <br/>
 

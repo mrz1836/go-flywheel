@@ -1,0 +1,204 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkJobReadCalls/QueryJobsPage50-10         	    2446	    479493 ns/op	  212122 B/op	    4580 allocs/op
+BenchmarkJobReadCalls/CountJobs-10               	    2985	    400925 ns/op	   10648 B/op	     108 allocs/op
+BenchmarkJobReadCalls/GetJob-10                  	   16742	     71025 ns/op	   22166 B/op	     321 allocs/op
+BenchmarkJobReadCalls/ListChildrenPage50-10      	    1516	    810827 ns/op	  229762 B/op	    5277 allocs/op
+BenchmarkJobReadCalls/JobTree201-10              	     698	   1708552 ns/op	 1219402 B/op	   15057 allocs/op
+BenchmarkJobReadCalls/Progress-10                	    9242	    123814 ns/op	   21035 B/op	     309 allocs/op
+BenchmarkJobReadCalls/ProgressMany10-10          	   10000	    115662 ns/op	   30204 B/op	     540 allocs/op
+BenchmarkJobReadCalls/ListRunning-10             	    1742	    673085 ns/op	  195504 B/op	    5053 allocs/op
+BenchmarkJobReadCalls/QueueDepths-10             	     679	   1751186 ns/op	   61881 B/op	     893 allocs/op
+BenchmarkJobReadCalls/ListFinished-10            	    1186	   1025548 ns/op	  631601 B/op	   10776 allocs/op
+BenchmarkJobReadCalls/ListRuns3-10               	   26492	     45962 ns/op	   20195 B/op	     294 allocs/op
+BenchmarkJobReadCalls/Overview-10                	    9104	    130851 ns/op	    7088 B/op	     127 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkJobReadCallsPostgres/QueryJobsPage50-10         	    2191	    472705 ns/op	  169765 B/op	    2635 allocs/op
+BenchmarkJobReadCallsPostgres/CountJobs-10               	    5205	    231696 ns/op	   11172 B/op	     112 allocs/op
+BenchmarkJobReadCallsPostgres/GetJob-10                  	    7803	    147613 ns/op	   25466 B/op	     324 allocs/op
+BenchmarkJobReadCallsPostgres/ListChildrenPage50-10      	    1845	    629377 ns/op	  178651 B/op	    2974 allocs/op
+BenchmarkJobReadCallsPostgres/JobTree201-10              	     382	   3972156 ns/op	 1190920 B/op	    8698 allocs/op
+BenchmarkJobReadCallsPostgres/Progress-10                	    5218	    227497 ns/op	   24776 B/op	     319 allocs/op
+BenchmarkJobReadCallsPostgres/ProgressMany10-10          	    4322	    262061 ns/op	   34924 B/op	     501 allocs/op
+BenchmarkJobReadCallsPostgres/ListRunning-10             	    1543	   1729962 ns/op	  145119 B/op	    2771 allocs/op
+BenchmarkJobReadCallsPostgres/QueueDepths-10             	    1086	   1068914 ns/op	   67742 B/op	     868 allocs/op
+BenchmarkJobReadCallsPostgres/ListFinished-10            	    1602	    746672 ns/op	  510635 B/op	    5466 allocs/op
+BenchmarkJobReadCallsPostgres/ListRuns3-10               	   15274	     77809 ns/op	   20387 B/op	     232 allocs/op
+BenchmarkJobReadCallsPostgres/Overview-10                	    4392	    270753 ns/op	    7848 B/op	     125 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkJobReadCalls/QueryJobsPage50-10         	    2582	    459682 ns/op	  212171 B/op	    4580 allocs/op
+BenchmarkJobReadCalls/CountJobs-10               	    3182	    381447 ns/op	   10696 B/op	     108 allocs/op
+BenchmarkJobReadCalls/GetJob-10                  	   17258	     69264 ns/op	   22194 B/op	     321 allocs/op
+BenchmarkJobReadCalls/ListChildrenPage50-10      	    1575	    764241 ns/op	  229778 B/op	    5277 allocs/op
+BenchmarkJobReadCalls/JobTree201-10              	     732	   1658822 ns/op	 1219268 B/op	   15056 allocs/op
+BenchmarkJobReadCalls/Progress-10                	    9556	    122725 ns/op	   21039 B/op	     309 allocs/op
+BenchmarkJobReadCalls/ProgressMany10-10          	   10000	    111797 ns/op	   30206 B/op	     540 allocs/op
+BenchmarkJobReadCalls/ListRunning-10             	    1754	    668851 ns/op	  195194 B/op	    5053 allocs/op
+BenchmarkJobReadCalls/QueueDepths-10             	     682	   1768953 ns/op	   61935 B/op	     893 allocs/op
+BenchmarkJobReadCalls/ListFinished-10            	    1186	   1017294 ns/op	  631587 B/op	   10776 allocs/op
+BenchmarkJobReadCalls/ListRuns3-10               	   26926	     44671 ns/op	   20198 B/op	     294 allocs/op
+BenchmarkJobReadCalls/Overview-10                	    9180	    128099 ns/op	    7088 B/op	     127 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkJobReadCallsPostgres/QueryJobsPage50-10         	    2360	    507241 ns/op	  169743 B/op	    2635 allocs/op
+BenchmarkJobReadCallsPostgres/CountJobs-10               	    5156	    224980 ns/op	   11168 B/op	     112 allocs/op
+BenchmarkJobReadCallsPostgres/GetJob-10                  	    8919	    134099 ns/op	   25481 B/op	     324 allocs/op
+BenchmarkJobReadCallsPostgres/ListChildrenPage50-10      	    1881	    627529 ns/op	  178675 B/op	    2974 allocs/op
+BenchmarkJobReadCallsPostgres/JobTree201-10              	     309	   7070023 ns/op	 1191534 B/op	    8697 allocs/op
+BenchmarkJobReadCallsPostgres/Progress-10                	    5298	    221518 ns/op	   24705 B/op	     319 allocs/op
+BenchmarkJobReadCallsPostgres/ProgressMany10-10          	    4237	    266138 ns/op	   34999 B/op	     501 allocs/op
+BenchmarkJobReadCallsPostgres/ListRunning-10             	    1555	   1938111 ns/op	  145159 B/op	    2772 allocs/op
+BenchmarkJobReadCallsPostgres/QueueDepths-10             	    1101	   1076579 ns/op	   67679 B/op	     868 allocs/op
+BenchmarkJobReadCallsPostgres/ListFinished-10            	    1549	    750334 ns/op	  510649 B/op	    5466 allocs/op
+BenchmarkJobReadCallsPostgres/ListRuns3-10               	   16482	     74507 ns/op	   20384 B/op	     232 allocs/op
+BenchmarkJobReadCallsPostgres/Overview-10                	    4431	    272931 ns/op	    7771 B/op	     125 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkJobReadCalls/QueryJobsPage50-10         	    2518	    461492 ns/op	  212239 B/op	    4580 allocs/op
+BenchmarkJobReadCalls/CountJobs-10               	    3207	    376227 ns/op	   10612 B/op	     108 allocs/op
+BenchmarkJobReadCalls/GetJob-10                  	   17694	     68090 ns/op	   22188 B/op	     321 allocs/op
+BenchmarkJobReadCalls/ListChildrenPage50-10      	    1575	    757136 ns/op	  229724 B/op	    5277 allocs/op
+BenchmarkJobReadCalls/JobTree201-10              	     750	   1595327 ns/op	 1219246 B/op	   15056 allocs/op
+BenchmarkJobReadCalls/Progress-10                	    9703	    120491 ns/op	   21039 B/op	     309 allocs/op
+BenchmarkJobReadCalls/ProgressMany10-10          	   10000	    110513 ns/op	   30206 B/op	     540 allocs/op
+BenchmarkJobReadCalls/ListRunning-10             	    1765	    658604 ns/op	  195335 B/op	    5053 allocs/op
+BenchmarkJobReadCalls/QueueDepths-10             	     699	   1716272 ns/op	   61936 B/op	     893 allocs/op
+BenchmarkJobReadCalls/ListFinished-10            	    1200	   1006482 ns/op	  631589 B/op	   10776 allocs/op
+BenchmarkJobReadCalls/ListRuns3-10               	   26752	     44431 ns/op	   20200 B/op	     294 allocs/op
+BenchmarkJobReadCalls/Overview-10                	    9459	    125829 ns/op	    7088 B/op	     127 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkJobReadCallsPostgres/QueryJobsPage50-10         	    2181	    525535 ns/op	  169758 B/op	    2635 allocs/op
+BenchmarkJobReadCallsPostgres/CountJobs-10               	    4912	    233443 ns/op	   11165 B/op	     112 allocs/op
+BenchmarkJobReadCallsPostgres/GetJob-10                  	    7540	    138963 ns/op	   25473 B/op	     324 allocs/op
+BenchmarkJobReadCallsPostgres/ListChildrenPage50-10      	    1861	    632930 ns/op	  178625 B/op	    2974 allocs/op
+BenchmarkJobReadCallsPostgres/JobTree201-10              	     390	   3457585 ns/op	 1191184 B/op	    8698 allocs/op
+BenchmarkJobReadCallsPostgres/Progress-10                	    5143	    227537 ns/op	   24849 B/op	     319 allocs/op
+BenchmarkJobReadCallsPostgres/ProgressMany10-10          	    4402	    261030 ns/op	   34826 B/op	     501 allocs/op
+BenchmarkJobReadCallsPostgres/ListRunning-10             	    1599	   1255733 ns/op	  145052 B/op	    2771 allocs/op
+BenchmarkJobReadCallsPostgres/QueueDepths-10             	     997	   1086388 ns/op	   68337 B/op	     868 allocs/op
+BenchmarkJobReadCallsPostgres/ListFinished-10            	    1592	    746063 ns/op	  510594 B/op	    5466 allocs/op
+BenchmarkJobReadCallsPostgres/ListRuns3-10               	   15609	     77195 ns/op	   20382 B/op	     232 allocs/op
+BenchmarkJobReadCallsPostgres/Overview-10                	    4292	    275733 ns/op	    7811 B/op	     125 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkJobReadCalls/QueryJobsPage50-10         	    2530	    475515 ns/op	  212205 B/op	    4580 allocs/op
+BenchmarkJobReadCalls/CountJobs-10               	    3001	    389538 ns/op	   10622 B/op	     108 allocs/op
+BenchmarkJobReadCalls/GetJob-10                  	   17367	     68919 ns/op	   22191 B/op	     321 allocs/op
+BenchmarkJobReadCalls/ListChildrenPage50-10      	    1555	    774198 ns/op	  229840 B/op	    5277 allocs/op
+BenchmarkJobReadCalls/JobTree201-10              	     715	   1679923 ns/op	 1219380 B/op	   15057 allocs/op
+BenchmarkJobReadCalls/Progress-10                	    8980	    122699 ns/op	   21040 B/op	     309 allocs/op
+BenchmarkJobReadCalls/ProgressMany10-10          	   10000	    110786 ns/op	   30207 B/op	     540 allocs/op
+BenchmarkJobReadCalls/ListRunning-10             	    1789	    668215 ns/op	  195768 B/op	    5053 allocs/op
+BenchmarkJobReadCalls/QueueDepths-10             	     678	   1761474 ns/op	   61881 B/op	     893 allocs/op
+BenchmarkJobReadCalls/ListFinished-10            	    1177	   1007607 ns/op	  631657 B/op	   10776 allocs/op
+BenchmarkJobReadCalls/ListRuns3-10               	   26758	     44813 ns/op	   20198 B/op	     294 allocs/op
+BenchmarkJobReadCalls/Overview-10                	    9117	    128597 ns/op	    7088 B/op	     127 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkJobReadCallsPostgres/QueryJobsPage50-10         	    2286	    505823 ns/op	  169715 B/op	    2635 allocs/op
+BenchmarkJobReadCallsPostgres/CountJobs-10               	    5064	    236846 ns/op	   11135 B/op	     112 allocs/op
+BenchmarkJobReadCallsPostgres/GetJob-10                  	    8191	    139662 ns/op	   25466 B/op	     324 allocs/op
+BenchmarkJobReadCallsPostgres/ListChildrenPage50-10      	    1807	    643908 ns/op	  178654 B/op	    2974 allocs/op
+BenchmarkJobReadCallsPostgres/JobTree201-10              	     366	   3714359 ns/op	 1191804 B/op	    8698 allocs/op
+BenchmarkJobReadCallsPostgres/Progress-10                	    5360	    225140 ns/op	   24744 B/op	     319 allocs/op
+BenchmarkJobReadCallsPostgres/ProgressMany10-10          	    4191	    273996 ns/op	   34860 B/op	     501 allocs/op
+BenchmarkJobReadCallsPostgres/ListRunning-10             	    1434	   1032632 ns/op	  144998 B/op	    2771 allocs/op
+BenchmarkJobReadCallsPostgres/QueueDepths-10             	    1071	   1049606 ns/op	   68079 B/op	     868 allocs/op
+BenchmarkJobReadCallsPostgres/ListFinished-10            	    1524	    778500 ns/op	  510711 B/op	    5466 allocs/op
+BenchmarkJobReadCallsPostgres/ListRuns3-10               	   15877	     75371 ns/op	   20383 B/op	     232 allocs/op
+BenchmarkJobReadCallsPostgres/Overview-10                	    4185	    274803 ns/op	    7798 B/op	     125 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkJobReadCalls/QueryJobsPage50-10         	    2601	    469576 ns/op	  212186 B/op	    4580 allocs/op
+BenchmarkJobReadCalls/CountJobs-10               	    3074	    386277 ns/op	   10644 B/op	     108 allocs/op
+BenchmarkJobReadCalls/GetJob-10                  	   17331	     69605 ns/op	   22188 B/op	     321 allocs/op
+BenchmarkJobReadCalls/ListChildrenPage50-10      	    1551	    770545 ns/op	  229782 B/op	    5277 allocs/op
+BenchmarkJobReadCalls/JobTree201-10              	     710	   1703208 ns/op	 1219604 B/op	   15057 allocs/op
+BenchmarkJobReadCalls/Progress-10                	    8970	    122614 ns/op	   21039 B/op	     309 allocs/op
+BenchmarkJobReadCalls/ProgressMany10-10          	   10000	    112816 ns/op	   30206 B/op	     540 allocs/op
+BenchmarkJobReadCalls/ListRunning-10             	    1696	   1615843 ns/op	  194800 B/op	    5053 allocs/op
+BenchmarkJobReadCalls/QueueDepths-10             	     446	   2955767 ns/op	   61981 B/op	     893 allocs/op
+BenchmarkJobReadCalls/ListFinished-10            	    1147	   1029666 ns/op	  631615 B/op	   10776 allocs/op
+BenchmarkJobReadCalls/ListRuns3-10               	   26756	     44742 ns/op	   20199 B/op	     294 allocs/op
+BenchmarkJobReadCalls/Overview-10                	    9314	    146069 ns/op	    7088 B/op	     127 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkJobReadCallsPostgres/QueryJobsPage50-10         	    2234	    469378 ns/op	  169688 B/op	    2635 allocs/op
+BenchmarkJobReadCallsPostgres/CountJobs-10               	    5248	    225722 ns/op	   11141 B/op	     112 allocs/op
+BenchmarkJobReadCallsPostgres/GetJob-10                  	    7869	    139405 ns/op	   25487 B/op	     324 allocs/op
+BenchmarkJobReadCallsPostgres/ListChildrenPage50-10      	    1755	    656563 ns/op	  178575 B/op	    2974 allocs/op
+BenchmarkJobReadCallsPostgres/JobTree201-10              	     361	   4717426 ns/op	 1190181 B/op	    8698 allocs/op
+BenchmarkJobReadCallsPostgres/Progress-10                	    5449	    221558 ns/op	   24736 B/op	     319 allocs/op
+BenchmarkJobReadCallsPostgres/ProgressMany10-10          	    4216	    267520 ns/op	   34980 B/op	     501 allocs/op
+BenchmarkJobReadCallsPostgres/ListRunning-10             	    1507	   1444299 ns/op	  145207 B/op	    2771 allocs/op
+BenchmarkJobReadCallsPostgres/QueueDepths-10             	     978	   1118536 ns/op	   68041 B/op	     868 allocs/op
+BenchmarkJobReadCallsPostgres/ListFinished-10            	    1508	    772529 ns/op	  510583 B/op	    5466 allocs/op
+BenchmarkJobReadCallsPostgres/ListRuns3-10               	   15898	     75042 ns/op	   20386 B/op	     232 allocs/op
+BenchmarkJobReadCallsPostgres/Overview-10                	    4114	    288348 ns/op	    7839 B/op	     125 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkJobReadCalls/QueryJobsPage50-10         	    2637	    452811 ns/op	  212185 B/op	    4580 allocs/op
+BenchmarkJobReadCalls/CountJobs-10               	    3189	    388940 ns/op	   10636 B/op	     108 allocs/op
+BenchmarkJobReadCalls/GetJob-10                  	   17385	     68795 ns/op	   22195 B/op	     321 allocs/op
+BenchmarkJobReadCalls/ListChildrenPage50-10      	    1588	    757027 ns/op	  229765 B/op	    5277 allocs/op
+BenchmarkJobReadCalls/JobTree201-10              	     747	   1603369 ns/op	 1219294 B/op	   15056 allocs/op
+BenchmarkJobReadCalls/Progress-10                	    9673	    118976 ns/op	   21038 B/op	     309 allocs/op
+BenchmarkJobReadCalls/ProgressMany10-10          	   10000	    109182 ns/op	   30206 B/op	     540 allocs/op
+BenchmarkJobReadCalls/ListRunning-10             	    1810	    672197 ns/op	  195759 B/op	    5053 allocs/op
+BenchmarkJobReadCalls/QueueDepths-10             	     674	   1726928 ns/op	   61936 B/op	     893 allocs/op
+BenchmarkJobReadCalls/ListFinished-10            	    1198	    992947 ns/op	  631626 B/op	   10776 allocs/op
+BenchmarkJobReadCalls/ListRuns3-10               	   27015	     44374 ns/op	   20201 B/op	     294 allocs/op
+BenchmarkJobReadCalls/Overview-10                	    9495	    125303 ns/op	    7088 B/op	     127 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkJobReadCallsPostgres/QueryJobsPage50-10         	    2347	    448904 ns/op	  169716 B/op	    2635 allocs/op
+BenchmarkJobReadCallsPostgres/CountJobs-10               	    5043	    227618 ns/op	   11165 B/op	     112 allocs/op
+BenchmarkJobReadCallsPostgres/GetJob-10                  	    8662	    134898 ns/op	   25458 B/op	     324 allocs/op
+BenchmarkJobReadCallsPostgres/ListChildrenPage50-10      	    1902	    609673 ns/op	  178619 B/op	    2974 allocs/op
+BenchmarkJobReadCallsPostgres/JobTree201-10              	     409	   3154123 ns/op	 1191175 B/op	    8697 allocs/op
+BenchmarkJobReadCallsPostgres/Progress-10                	    5709	    210651 ns/op	   24872 B/op	     319 allocs/op
+BenchmarkJobReadCallsPostgres/ProgressMany10-10          	    4552	    256033 ns/op	   34995 B/op	     501 allocs/op
+BenchmarkJobReadCallsPostgres/ListRunning-10             	    1590	    792464 ns/op	  144880 B/op	    2771 allocs/op
+BenchmarkJobReadCallsPostgres/QueueDepths-10             	    1080	   1033530 ns/op	   67369 B/op	     868 allocs/op
+BenchmarkJobReadCallsPostgres/ListFinished-10            	    1716	    697042 ns/op	  510622 B/op	    5465 allocs/op
+BenchmarkJobReadCallsPostgres/ListRuns3-10               	   16987	     71666 ns/op	   20384 B/op	     232 allocs/op
+BenchmarkJobReadCallsPostgres/Overview-10                	    4375	    276758 ns/op	    7739 B/op	     125 allocs/op
+PASS

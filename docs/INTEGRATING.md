@@ -1380,16 +1380,16 @@ shape without its index, are in [`benchmarks/explorer-plans-1m.txt`](benchmarks/
 
 | Read | Median |
 |---|---|
-| `QueryJobs`, newest first, a kind, a queue, or a state | 2.2–3.3 ms |
-| `QueryJobs`, a kind last run a month ago (233 ms without `jobs_explore_kind`) | 2.3 ms |
-| `QueryJobs`, a tag on 0.1% of jobs (70 ms without `jobs_explore_tags`) | 8.9 ms |
-| `QueryJobs`, the finished sort over three terminal states | 6.8 ms |
-| `QueryJobs`, the scheduled sort over ~124,000 claimable jobs in one queue | 95 ms |
-| `QueryJobs`, a parent's children | 4.7 ms |
-| `QueryJobs`, a one-hour created window | 2.3 ms |
-| `CountJobs` at the cap (10,000) and past it | 1.2–1.9 ms |
-| `CountJobs` below the cap, one kind and one state | 14.2 ms |
-| `GetJob`, a running job and its run | 1.2 ms |
+| `QueryJobs`, newest first, a kind, a queue, or a state | 0.9–1.1 ms |
+| `QueryJobs`, a kind last run a month ago (203 ms without `jobs_explore_kind`) | 1.0 ms |
+| `QueryJobs`, a tag on 0.1% of jobs (20–70 ms without `jobs_explore_tags`) | 12.8 ms |
+| `QueryJobs`, the finished sort over three terminal states | 2.6 ms |
+| `QueryJobs`, the scheduled sort over ~125,000 claimable jobs in one queue | 80 ms |
+| `QueryJobs`, a parent's children | 6.9 ms |
+| `QueryJobs`, a one-hour created window | 1.1 ms |
+| `CountJobs` at the cap (10,000) and past it | 0.7 ms |
+| `CountJobs` below the cap, one kind and one state | 8.4 ms |
+| `GetJob`, a running job and its run | 0.3 ms |
 
 ### Writes
 

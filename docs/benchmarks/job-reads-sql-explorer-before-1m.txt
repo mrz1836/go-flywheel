@@ -1,0 +1,686 @@
+explorer read plans — postgres://localhost:5432/flywheel_test
+server: PostgreSQL 17.12 (Homebrew) on aarch64-apple-darwin24.6.0, compiled by Apple clang version 17.0.0 (clang-1700.6.4.2), 64-bit
+schema: lt_dnkpphap46aw_x22_1
+fixture: 1000000 jobs over 30 days across 20 kinds, a dedicated kind of 10000, and a retired kind whose jobs all ran on the first day;
+  queues default 69%, bulk 30%, urgent 1%; states succeeded 60%, discarded 10%, cancelled 5%, available 12%,
+  retryable 6%, running 5%, paused 2%; two tags on 10% (common, and one of a hundred at 0.1% each);
+  5% the children of 100 parents; one run per claimed job
+jobs: 544.6 MB total, 341.0 MB of indexes; jobs_explore_kind 64.8 MB; jobs_explore_queue 64.7 MB; jobs_explore_state 64.7 MB; jobs_explore_tags 0.8 MB
+
+Every statement was captured from the flywheel call named above it at the connection pool, where it
+leaves for the database, and explained verbatim with EXPLAIN (ANALYZE, BUFFERS), after VACUUM
+(ANALYZE). Latency is the wall time of the whole call as the median of 7 after a warm-up. "with" is
+measured with all four explorer indexes installed; "without" drops the one the shape is meant for,
+analyzes jobs, measures, and rebuilds it. A page is QueryJobs' default 50 items; access is the index
+each plan reads jobs through. The plans explain each statement with its values inlined. The timed
+calls bind them, as an application's driver does, so after five executions PostgreSQL may run a
+generic plan that does not know how common a value is: where a latency is far above its plan's
+execution time, that is the generic plan.
+
+read                                           index                     with     without  access with                      access without
+kind, newest first: 1% of jobs                 jobs_explore_kind      1.139ms     1.982ms  jobs_explore_kind                jobs_pkey
+kind, newest first: 5% of jobs                 jobs_explore_kind      1.066ms     1.055ms  jobs_pkey                        jobs_pkey
+kind, newest first: 0.2%, all a month old      jobs_explore_kind      0.928ms   204.915ms  jobs_explore_kind                jobs_pkey
+queue, newest first: 1% of jobs                jobs_explore_queue     0.895ms     2.262ms  jobs_explore_queue               jobs_pkey
+queue, newest first: 30% of jobs               jobs_explore_queue     0.922ms     0.849ms  jobs_pkey                        jobs_pkey
+one state, newest first: 2% of jobs            jobs_explore_state     0.888ms     1.283ms  jobs_explore_state               jobs_pkey
+one state, newest first: 60% of jobs           jobs_explore_state     0.923ms     1.396ms  jobs_pkey                        jobs_pkey
+tag, newest first: 0.1% of jobs                jobs_explore_tags     13.548ms    34.803ms  jobs_explore_tags                Seq Scan
+tag, newest first: 10% of jobs                 jobs_explore_tags      0.971ms     3.295ms  jobs_pkey                        jobs_pkey
+finished, three terminal states                jobs_finished          3.347ms           -  jobs_finished                    -
+scheduled, claimable states in one queue       jobs_ready            89.562ms           -  jobs_state                       -
+a parent's children                            jobs_parent_state      7.872ms           -  jobs_parent_state                -
+created window, one hour                       jobs_pkey              1.468ms           -  jobs_pkey                        -
+CountJobs below the cap: one kind, one state   -                      8.447ms           -  jobs_state                       -
+CountJobs at the cap: 10,000 of one kind       -                      0.735ms           -  jobs_explore_kind                -
+CountJobs past the cap: every job              -                      1.357ms           -  jobs_state                       -
+GetJob, a running job and its run              -                      0.282ms           -  jobs_pkey                        -
+
+=== kind, newest first: 1% of jobs (with every explorer index): median 1.139ms, min 0.987ms, max 1.247ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.kind IN ('kind-cap') AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..492.78 rows=51 width=258) (actual time=0.018..0.427 rows=51 loops=1)
+    Buffers: shared hit=252
+    ->  Nested Loop Left Join  (cost=0.85..104492.30 rows=10833 width=258) (actual time=0.018..0.424 rows=51 loops=1)
+          Buffers: shared hit=252
+          ->  Index Scan Backward using jobs_explore_kind on jobs  (cost=0.42..36404.54 rows=10833 width=137) (actual time=0.008..0.032 rows=51 loops=1)
+                Index Cond: (kind = 'kind-cap'::text)
+                Buffers: shared hit=56
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..6.28 rows=1 width=1189) (actual time=0.007..0.007 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=196
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.296 ms
+  Execution Time: 0.439 ms
+
+=== kind, newest first: 1% of jobs (without jobs_explore_kind): median 1.982ms, min 1.554ms, max 2.299ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.kind IN ('kind-cap') AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..696.10 rows=51 width=259) (actual time=0.031..1.078 rows=51 loops=1)
+    Buffers: shared hit=415
+    ->  Nested Loop Left Join  (cost=0.85..136324.43 rows=10000 width=259) (actual time=0.030..1.076 rows=51 loops=1)
+          Buffers: shared hit=415
+          ->  Index Scan Backward using jobs_pkey on jobs  (cost=0.42..72389.43 rows=10000 width=138) (actual time=0.018..0.692 rows=51 loops=1)
+                Filter: ((deleted_at IS NULL) AND (kind = 'kind-cap'::text))
+                Rows Removed by Filter: 5049
+                Buffers: shared hit=219
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..6.39 rows=1 width=1189) (actual time=0.007..0.007 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=196
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.230 ms
+  Execution Time: 1.091 ms
+
+=== kind, newest first: 5% of jobs (with every explorer index): median 1.066ms, min 1.031ms, max 1.213ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.kind IN ('kind-3') AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..255.86 rows=51 width=258) (actual time=0.012..0.537 rows=51 loops=1)
+    Buffers: shared hit=245
+    ->  Nested Loop Left Join  (cost=0.85..251005.93 rows=50200 width=258) (actual time=0.012..0.535 rows=51 loops=1)
+          Buffers: shared hit=245
+          ->  Index Scan Backward using jobs_pkey on jobs  (cost=0.42..72389.43 rows=50200 width=137) (actual time=0.003..0.148 rows=51 loops=1)
+                Filter: ((deleted_at IS NULL) AND (kind = 'kind-3'::text))
+                Rows Removed by Filter: 930
+                Buffers: shared hit=47
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..3.56 rows=1 width=1189) (actual time=0.007..0.007 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=198
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.223 ms
+  Execution Time: 0.547 ms
+
+=== kind, newest first: 5% of jobs (without jobs_explore_kind): median 1.055ms, min 0.976ms, max 1.162ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.kind IN ('kind-3') AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..256.76 rows=51 width=259) (actual time=0.022..0.554 rows=51 loops=1)
+    Buffers: shared hit=245
+    ->  Nested Loop Left Join  (cost=0.85..250387.68 rows=49900 width=259) (actual time=0.022..0.551 rows=51 loops=1)
+          Buffers: shared hit=245
+          ->  Index Scan Backward using jobs_pkey on jobs  (cost=0.42..72389.43 rows=49900 width=138) (actual time=0.003..0.148 rows=51 loops=1)
+                Filter: ((deleted_at IS NULL) AND (kind = 'kind-3'::text))
+                Rows Removed by Filter: 930
+                Buffers: shared hit=47
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..3.56 rows=1 width=1189) (actual time=0.008..0.008 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=198
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.221 ms
+  Execution Time: 0.565 ms
+
+=== kind, newest first: 0.2%, all a month old (with every explorer index): median 0.928ms, min 0.892ms, max 1.046ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.kind IN ('kind-retired') AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..609.42 rows=51 width=258) (actual time=0.029..0.431 rows=51 loops=1)
+    Buffers: shared hit=225
+    ->  Nested Loop Left Join  (cost=0.85..18293.70 rows=1533 width=258) (actual time=0.029..0.429 rows=51 loops=1)
+          Buffers: shared hit=225
+          ->  Index Scan Backward using jobs_explore_kind on jobs  (cost=0.42..6035.68 rows=1533 width=137) (actual time=0.005..0.011 rows=51 loops=1)
+                Index Cond: (kind = 'kind-retired'::text)
+                Buffers: shared hit=30
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..7.99 rows=1 width=1189) (actual time=0.008..0.008 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=195
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.209 ms
+  Execution Time: 0.441 ms
+
+=== kind, newest first: 0.2%, all a month old (without jobs_explore_kind): median 204.915ms, min 190.989ms, max 206.868ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.kind IN ('kind-retired') AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..3489.83 rows=51 width=259) (actual time=204.607..205.305 rows=51 loops=1)
+    Buffers: shared hit=9188 read=32146
+    ->  Nested Loop Left Join  (cost=0.85..82094.43 rows=1200 width=259) (actual time=204.607..205.301 rows=51 loops=1)
+          Buffers: shared hit=9188 read=32146
+          ->  Index Scan Backward using jobs_pkey on jobs  (cost=0.42..72389.43 rows=1200 width=138) (actual time=204.582..204.801 rows=51 loops=1)
+                Filter: ((deleted_at IS NULL) AND (kind = 'kind-retired'::text))
+                Rows Removed by Filter: 967636
+                Buffers: shared hit=9023 read=32116
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..8.09 rows=1 width=1189) (actual time=0.009..0.009 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=165 read=30
+  Planning:
+    Buffers: shared hit=20 read=15
+  Planning Time: 0.398 ms
+  Execution Time: 205.320 ms
+
+=== queue, newest first: 1% of jobs (with every explorer index): median 0.895ms, min 0.862ms, max 2.063ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.queue IN ('urgent') AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..475.47 rows=51 width=258) (actual time=0.014..0.393 rows=51 loops=1)
+    Buffers: shared hit=249
+    ->  Nested Loop Left Join  (cost=0.85..88102.48 rows=9467 width=258) (actual time=0.014..0.391 rows=51 loops=1)
+          Buffers: shared hit=249
+          ->  Index Scan Backward using jobs_explore_queue on jobs  (cost=0.42..26886.00 rows=9467 width=137) (actual time=0.005..0.012 rows=51 loops=1)
+                Index Cond: (queue = 'urgent'::text)
+                Buffers: shared hit=49
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..6.46 rows=1 width=1189) (actual time=0.007..0.007 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=200
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.186 ms
+  Execution Time: 0.402 ms
+
+=== queue, newest first: 1% of jobs (without jobs_explore_queue): median 2.262ms, min 1.630ms, max 6.233ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.queue IN ('urgent') AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..681.95 rows=51 width=258) (actual time=0.013..1.044 rows=51 loops=1)
+    Buffers: shared hit=424
+    ->  Nested Loop Left Join  (cost=0.85..137997.44 rows=10333 width=258) (actual time=0.013..1.041 rows=51 loops=1)
+          Buffers: shared hit=424
+          ->  Index Scan Backward using jobs_pkey on jobs  (cost=0.42..72389.43 rows=10333 width=137) (actual time=0.004..0.680 rows=51 loops=1)
+                Filter: ((deleted_at IS NULL) AND (queue = 'urgent'::text))
+                Rows Removed by Filter: 5153
+                Buffers: shared hit=224
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..6.35 rows=1 width=1189) (actual time=0.007..0.007 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=200
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.195 ms
+  Execution Time: 1.056 ms
+
+=== queue, newest first: 30% of jobs (with every explorer index): median 0.922ms, min 0.881ms, max 1.243ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.queue IN ('bulk') AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..70.83 rows=51 width=258) (actual time=0.011..0.385 rows=51 loops=1)
+    Buffers: shared hit=210
+    ->  Nested Loop Left Join  (cost=0.85..408904.43 rows=298000 width=258) (actual time=0.011..0.382 rows=51 loops=1)
+          Buffers: shared hit=210
+          ->  Index Scan Backward using jobs_pkey on jobs  (cost=0.42..72389.43 rows=298000 width=137) (actual time=0.003..0.029 rows=51 loops=1)
+                Filter: ((deleted_at IS NULL) AND (queue = 'bulk'::text))
+                Rows Removed by Filter: 141
+                Buffers: shared hit=12
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..1.13 rows=1 width=1189) (actual time=0.007..0.007 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=198
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.195 ms
+  Execution Time: 0.393 ms
+
+=== queue, newest first: 30% of jobs (without jobs_explore_queue): median 0.849ms, min 0.836ms, max 1.462ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.queue IN ('bulk') AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..70.53 rows=51 width=258) (actual time=0.015..0.406 rows=51 loops=1)
+    Buffers: shared hit=210
+    ->  Nested Loop Left Join  (cost=0.85..409754.68 rows=299900 width=258) (actual time=0.015..0.400 rows=51 loops=1)
+          Buffers: shared hit=210
+          ->  Index Scan Backward using jobs_pkey on jobs  (cost=0.42..72389.43 rows=299900 width=137) (actual time=0.005..0.037 rows=51 loops=1)
+                Filter: ((deleted_at IS NULL) AND (queue = 'bulk'::text))
+                Rows Removed by Filter: 141
+                Buffers: shared hit=12
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..1.12 rows=1 width=1189) (actual time=0.007..0.007 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=198
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.194 ms
+  Execution Time: 0.414 ms
+
+=== one state, newest first: 2% of jobs (with every explorer index): median 0.888ms, min 0.847ms, max 1.904ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.state = 'paused' AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..398.98 rows=51 width=258) (actual time=0.023..0.392 rows=51 loops=1)
+    Buffers: shared hit=189
+    ->  Nested Loop Left Join  (cost=0.85..157433.81 rows=20167 width=258) (actual time=0.023..0.390 rows=51 loops=1)
+          Buffers: shared hit=189
+          ->  Index Scan Backward using jobs_explore_state on jobs  (cost=0.42..54189.07 rows=20167 width=137) (actual time=0.008..0.014 rows=51 loops=1)
+                Index Cond: (state = 'paused'::text)
+                Buffers: shared hit=36
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..5.12 rows=1 width=1189) (actual time=0.007..0.007 rows=0 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=153
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.231 ms
+  Execution Time: 0.406 ms
+
+=== one state, newest first: 2% of jobs (without jobs_explore_state): median 1.283ms, min 1.201ms, max 1.377ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.state = 'paused' AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..452.79 rows=51 width=259) (actual time=0.025..0.752 rows=51 loops=1)
+    Buffers: shared hit=267
+    ->  Nested Loop Left Join  (cost=0.85..173979.19 rows=19633 width=259) (actual time=0.025..0.750 rows=51 loops=1)
+          Buffers: shared hit=267
+          ->  Index Scan Backward using jobs_pkey on jobs  (cost=0.42..72389.43 rows=19633 width=138) (actual time=0.015..0.368 rows=51 loops=1)
+                Filter: ((deleted_at IS NULL) AND (state = 'paused'::text))
+                Rows Removed by Filter: 2543
+                Buffers: shared hit=114
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..5.17 rows=1 width=1189) (actual time=0.007..0.007 rows=0 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=153
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.263 ms
+  Execution Time: 0.766 ms
+
+=== one state, newest first: 60% of jobs (with every explorer index): median 0.923ms, min 0.875ms, max 2.892ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.state = 'succeeded' AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..47.18 rows=51 width=258) (actual time=0.014..0.361 rows=51 loops=1)
+    Buffers: shared hit=211
+    ->  Nested Loop Left Join  (cost=0.85..543064.57 rows=597800 width=258) (actual time=0.014..0.359 rows=51 loops=1)
+          Buffers: shared hit=211
+          ->  Index Scan Backward using jobs_pkey on jobs  (cost=0.42..72389.43 rows=597800 width=137) (actual time=0.005..0.018 rows=51 loops=1)
+                Filter: ((deleted_at IS NULL) AND (state = 'succeeded'::text))
+                Rows Removed by Filter: 39
+                Buffers: shared hit=7
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..0.78 rows=1 width=1189) (actual time=0.006..0.006 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=204
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.207 ms
+  Execution Time: 0.372 ms
+
+=== one state, newest first: 60% of jobs (without jobs_explore_state): median 1.396ms, min 0.978ms, max 3.545ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.state = 'succeeded' AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..47.11 rows=51 width=259) (actual time=0.011..0.358 rows=51 loops=1)
+    Buffers: shared hit=211
+    ->  Nested Loop Left Join  (cost=0.85..543870.07 rows=599600 width=259) (actual time=0.011..0.356 rows=51 loops=1)
+          Buffers: shared hit=211
+          ->  Index Scan Backward using jobs_pkey on jobs  (cost=0.42..72389.43 rows=599600 width=138) (actual time=0.002..0.016 rows=51 loops=1)
+                Filter: ((deleted_at IS NULL) AND (state = 'succeeded'::text))
+                Rows Removed by Filter: 39
+                Buffers: shared hit=7
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..0.78 rows=1 width=1189) (actual time=0.006..0.006 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=204
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.209 ms
+  Execution Time: 0.368 ms
+
+=== tag, newest first: 0.1% of jobs (with every explorer index): median 13.548ms, min 12.504ms, max 19.058ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.tags <> '[]'::jsonb AND (jobs.tags @> CAST('["tag-7"]' AS jsonb)) AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=2330.46..2330.59 rows=51 width=258) (actual time=13.330..13.333 rows=51 loops=1)
+    Buffers: shared hit=4609
+    ->  Sort  (cost=2330.46..2330.93 rows=190 width=258) (actual time=13.330..13.331 rows=51 loops=1)
+          Sort Key: jobs.id DESC
+          Sort Method: top-N heapsort  Memory: 76kB
+          Buffers: shared hit=4609
+          ->  Nested Loop Left Join  (cost=13.35..2324.12 rows=190 width=258) (actual time=0.171..10.042 rows=953 loops=1)
+                Buffers: shared hit=4609
+                ->  Bitmap Heap Scan on jobs  (cost=12.93..727.09 rows=190 width=137) (actual time=0.159..1.142 rows=953 loops=1)
+                      Recheck Cond: ((tags @> '["tag-7"]'::jsonb) AND (tags <> '[]'::jsonb) AND (deleted_at IS NULL))
+                      Heap Blocks: exact=942
+                      Buffers: shared hit=945
+                      ->  Bitmap Index Scan on jobs_explore_tags  (cost=0.00..12.88 rows=190 width=0) (actual time=0.086..0.086 rows=953 loops=1)
+                            Index Cond: (tags @> '["tag-7"]'::jsonb)
+                            Buffers: shared hit=3
+                ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..8.40 rows=1 width=1189) (actual time=0.009..0.009 rows=1 loops=953)
+                      Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                      Buffers: shared hit=3664
+  Planning:
+    Buffers: shared hit=36
+  Planning Time: 0.316 ms
+  Execution Time: 13.356 ms
+
+=== tag, newest first: 0.1% of jobs (without jobs_explore_tags): median 34.803ms, min 19.098ms, max 69.728ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.tags <> '[]'::jsonb AND (jobs.tags @> CAST('["tag-7"]' AS jsonb)) AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=33297.55..33734.09 rows=51 width=258) (actual time=66.234..67.212 rows=51 loops=1)
+    Buffers: shared hit=13700 read=12628
+    ->  Nested Loop Left Join  (cost=33297.55..34136.39 rows=98 width=258) (actual time=66.233..67.209 rows=51 loops=1)
+          Buffers: shared hit=13700 read=12628
+          ->  Gather Merge  (cost=33297.12..33308.54 rows=98 width=137) (actual time=66.184..66.691 rows=51 loops=1)
+                Workers Planned: 2
+                Workers Launched: 2
+                Buffers: shared hit=13504 read=12628
+                ->  Sort  (cost=32297.10..32297.20 rows=41 width=137) (actual time=64.496..64.501 rows=207 loops=3)
+                      Sort Key: jobs.id DESC
+                      Sort Method: quicksort  Memory: 86kB
+                      Buffers: shared hit=13504 read=12628
+                      Worker 0:  Sort Method: quicksort  Memory: 78kB
+                      Worker 1:  Sort Method: quicksort  Memory: 78kB
+                      ->  Parallel Seq Scan on jobs  (cost=0.00..32296.00 rows=41 width=137) (actual time=0.151..63.157 rows=318 loops=3)
+                            Filter: ((deleted_at IS NULL) AND (tags <> '[]'::jsonb) AND (tags @> '["tag-7"]'::jsonb))
+                            Rows Removed by Filter: 333016
+                            Buffers: shared hit=13418 read=12628
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..8.45 rows=1 width=1189) (actual time=0.010..0.010 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=196
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.290 ms
+  Execution Time: 67.230 ms
+
+=== tag, newest first: 10% of jobs (with every explorer index): median 0.971ms, min 0.938ms, max 1.058ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.tags <> '[]'::jsonb AND (jobs.tags @> CAST('["common"]' AS jsonb)) AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..741.61 rows=51 width=258) (actual time=0.037..0.496 rows=51 loops=1)
+    Buffers: shared hit=224
+    ->  Nested Loop Left Join  (cost=0.85..135326.78 rows=9317 width=258) (actual time=0.037..0.494 rows=51 loops=1)
+          Buffers: shared hit=224
+          ->  Index Scan Backward using jobs_pkey on jobs  (cost=0.42..74889.43 rows=9317 width=137) (actual time=0.006..0.106 rows=51 loops=1)
+                Filter: ((deleted_at IS NULL) AND (tags <> '[]'::jsonb) AND (tags @> '["common"]'::jsonb))
+                Rows Removed by Filter: 481
+                Buffers: shared hit=25
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..6.48 rows=1 width=1189) (actual time=0.007..0.007 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=199
+  Planning:
+    Buffers: shared hit=36
+  Planning Time: 0.224 ms
+  Execution Time: 0.506 ms
+
+=== tag, newest first: 10% of jobs (without jobs_explore_tags): median 3.295ms, min 3.015ms, max 3.811ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.tags <> '[]'::jsonb AND (jobs.tags @> CAST('["common"]' AS jsonb)) AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..731.33 rows=51 width=258) (actual time=0.017..0.492 rows=51 loops=1)
+    Buffers: shared hit=224
+    ->  Nested Loop Left Join  (cost=0.85..136386.52 rows=9522 width=258) (actual time=0.017..0.489 rows=51 loops=1)
+          Buffers: shared hit=224
+          ->  Index Scan Backward using jobs_pkey on jobs  (cost=0.42..74889.43 rows=9522 width=137) (actual time=0.007..0.107 rows=51 loops=1)
+                Filter: ((deleted_at IS NULL) AND (tags <> '[]'::jsonb) AND (tags @> '["common"]'::jsonb))
+                Rows Removed by Filter: 481
+                Buffers: shared hit=25
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..6.46 rows=1 width=1189) (actual time=0.007..0.007 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=199
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.299 ms
+  Execution Time: 0.503 ms
+
+=== finished, three terminal states (with every explorer index): median 3.347ms, min 2.621ms, max 8.905ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.state = 'succeeded' AND jobs.finalized_at IS NOT NULL AND "jobs"."deleted_at" IS NULL ORDER BY jobs.finalized_at DESC, jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..61.10 rows=51 width=258) (actual time=0.010..0.335 rows=51 loops=1)
+    Buffers: shared hit=212
+    ->  Nested Loop Left Join  (cost=0.85..529646.88 rows=448310 width=258) (actual time=0.010..0.333 rows=51 loops=1)
+          Buffers: shared hit=212
+          ->  Index Scan Backward using jobs_finished on jobs  (cost=0.42..125868.15 rows=448310 width=137) (actual time=0.003..0.010 rows=51 loops=1)
+                Index Cond: (state = 'succeeded'::text)
+                Filter: (deleted_at IS NULL)
+                Buffers: shared hit=8
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..0.90 rows=1 width=1189) (actual time=0.006..0.006 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=204
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.208 ms
+  Execution Time: 0.346 ms
+
+--- statement 2 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.state = 'cancelled' AND jobs.finalized_at IS NOT NULL AND "jobs"."deleted_at" IS NULL ORDER BY jobs.finalized_at DESC, jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..317.04 rows=51 width=258) (actual time=0.017..0.373 rows=51 loops=1)
+    Buffers: shared hit=228
+    ->  Nested Loop Left Join  (cost=0.85..232787.63 rows=37547 width=258) (actual time=0.017..0.371 rows=51 loops=1)
+          Buffers: shared hit=228
+          ->  Index Scan Backward using jobs_finished on jobs  (cost=0.42..82293.34 rows=37547 width=137) (actual time=0.008..0.018 rows=51 loops=1)
+                Index Cond: (state = 'cancelled'::text)
+                Filter: (deleted_at IS NULL)
+                Buffers: shared hit=24
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..4.01 rows=1 width=1189) (actual time=0.007..0.007 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=204
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.225 ms
+  Execution Time: 0.383 ms
+
+--- statement 3 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.state = 'discarded' AND jobs.finalized_at IS NOT NULL AND "jobs"."deleted_at" IS NULL ORDER BY jobs.finalized_at DESC, jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..218.35 rows=51 width=258) (actual time=0.017..0.415 rows=51 loops=1)
+    Buffers: shared hit=222
+    ->  Nested Loop Left Join  (cost=0.85..326432.38 rows=76543 width=258) (actual time=0.017..0.413 rows=51 loops=1)
+          Buffers: shared hit=222
+          ->  Index Scan Backward using jobs_finished on jobs  (cost=0.42..100403.38 rows=76543 width=137) (actual time=0.007..0.016 rows=51 loops=1)
+                Index Cond: (state = 'discarded'::text)
+                Filter: (deleted_at IS NULL)
+                Buffers: shared hit=18
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..2.95 rows=1 width=1189) (actual time=0.007..0.007 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=204
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.205 ms
+  Execution Time: 0.425 ms
+
+=== scheduled, claimable states in one queue (with every explorer index): median 89.562ms, min 87.520ms, max 92.600ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.state IN ('available', 'retryable', 'scheduled') AND jobs.queue IN ('default') AND "jobs"."deleted_at" IS NULL ORDER BY jobs.scheduled_at ASC, jobs.id ASC LIMIT 51
+
+plan:
+  Limit  (cost=37970.06..38082.00 rows=51 width=258) (actual time=74.780..79.345 rows=51 loops=1)
+    Buffers: shared hit=802 read=25593 written=5, temp read=1482 written=2294
+    ->  Nested Loop Left Join  (cost=37970.06..311379.56 rows=124564 width=258) (actual time=74.779..79.342 rows=51 loops=1)
+          Buffers: shared hit=802 read=25593 written=5, temp read=1482 written=2294
+          ->  Gather Merge  (cost=37969.63..52477.17 rows=124564 width=137) (actual time=74.741..78.834 rows=51 loops=1)
+                Workers Planned: 2
+                Workers Launched: 2
+                Buffers: shared hit=637 read=25577 written=5, temp read=1482 written=2294
+                ->  Sort  (cost=36969.61..37099.37 rows=51902 width=137) (actual time=72.366..72.387 rows=271 loops=3)
+                      Sort Key: jobs.scheduled_at, jobs.id
+                      Sort Method: external merge  Disk: 6416kB
+                      Buffers: shared hit=637 read=25577 written=5, temp read=1482 written=2294
+                      Worker 0:  Sort Method: external merge  Disk: 5952kB
+                      Worker 1:  Sort Method: external merge  Disk: 5960kB
+                      ->  Parallel Bitmap Heap Scan on jobs  (cost=1913.43..29177.28 rows=51902 width=137) (actual time=4.920..51.143 rows=41422 loops=3)
+                            Recheck Cond: ((state = ANY ('{available,retryable,scheduled}'::text[])) AND (deleted_at IS NULL))
+                            Filter: (queue = 'default'::text)
+                            Rows Removed by Filter: 18688
+                            Heap Blocks: exact=9071
+                            Buffers: shared hit=605 read=25577 written=5
+                            ->  Bitmap Index Scan on jobs_state  (cost=0.00..1882.29 rows=179867 width=0) (actual time=4.493..4.493 rows=180330 loops=1)
+                                  Index Cond: (state = ANY ('{available,retryable,scheduled}'::text[]))
+                                  Buffers: shared hit=3 read=147
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..2.08 rows=1 width=1189) (actual time=0.009..0.009 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=165 read=16
+  Planning:
+    Buffers: shared hit=19
+  Planning Time: 0.282 ms
+  Execution Time: 80.449 ms
+
+=== a parent's children (with every explorer index): median 7.872ms, min 7.198ms, max 8.947ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.parent_job_id = 'parent-7' AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=4801.69..4801.82 rows=51 width=258) (actual time=6.375..6.378 rows=51 loops=1)
+    Buffers: shared hit=2482
+    ->  Sort  (cost=4801.69..4802.69 rows=400 width=258) (actual time=6.374..6.375 rows=51 loops=1)
+          Sort Key: jobs.id DESC
+          Sort Method: top-N heapsort  Memory: 67kB
+          Buffers: shared hit=2482
+          ->  Nested Loop Left Join  (cost=7.81..4788.35 rows=400 width=258) (actual time=0.096..4.673 rows=509 loops=1)
+                Buffers: shared hit=2482
+                ->  Bitmap Heap Scan on jobs  (cost=7.39..1453.35 rows=400 width=137) (actual time=0.069..0.297 rows=509 loops=1)
+                      Recheck Cond: ((parent_job_id = 'parent-7'::text) AND (deleted_at IS NULL))
+                      Heap Blocks: exact=509
+                      Buffers: shared hit=511
+                      ->  Bitmap Index Scan on jobs_parent_state  (cost=0.00..7.29 rows=400 width=0) (actual time=0.032..0.033 rows=509 loops=1)
+                            Index Cond: (parent_job_id = 'parent-7'::text)
+                            Buffers: shared hit=2
+                ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..8.33 rows=1 width=1189) (actual time=0.008..0.008 rows=1 loops=509)
+                      Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                      Buffers: shared hit=1971
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.329 ms
+  Execution Time: 6.408 ms
+
+=== created window, one hour (with every explorer index): median 1.468ms, min 1.001ms, max 1.898ms ===
+
+--- statement 1 ---
+SELECT jobs.id,jobs.kind,jobs.queue,jobs.state,jobs.parent_job_id,jobs.created_at,jobs.attempt,jobs.max_attempts,jobs.priority,jobs.executor_class,jobs.scheduled_at,jobs.finalized_at,jobs.updated_at,jobs.tags,jobs.metadata,r.id AS run_id,r.attempt AS run_attempt,r.outcome AS run_outcome,r.error_class AS run_error_class,substr(r.error_message, 1, 256) AS run_error,r.started_at AS run_started_at,r.finished_at AS run_finished_at,r.duration_ms AS run_duration_ms FROM "jobs" LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt WHERE jobs.id >= '019bc41a-0c00-0000-0000-000000000000' AND jobs.id < '019bc450-fa80-0000-0000-000000000000' AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id DESC LIMIT 51
+
+plan:
+  Limit  (cost=0.85..33.83 rows=3 width=258) (actual time=0.052..0.477 rows=51 loops=1)
+    Buffers: shared hit=203
+    ->  Nested Loop Left Join  (cost=0.85..33.83 rows=3 width=258) (actual time=0.052..0.475 rows=51 loops=1)
+          Buffers: shared hit=203
+          ->  Index Scan Backward using jobs_pkey on jobs  (cost=0.42..8.49 rows=3 width=137) (actual time=0.041..0.050 rows=51 loops=1)
+                Index Cond: ((id >= '019bc41a-0c00-0000-0000-000000000000'::text) AND (id < '019bc450-fa80-0000-0000-000000000000'::text))
+                Filter: (deleted_at IS NULL)
+                Buffers: shared hit=7
+          ->  Index Scan using job_runs_job_attempt on job_runs r  (cost=0.42..8.45 rows=1 width=1189) (actual time=0.008..0.008 rows=1 loops=51)
+                Index Cond: ((job_id = jobs.id) AND (attempt = jobs.attempt))
+                Buffers: shared hit=196
+  Planning:
+    Buffers: shared hit=35
+  Planning Time: 0.212 ms
+  Execution Time: 0.486 ms
+
+=== CountJobs below the cap: one kind, one state (with every explorer index): median 8.447ms, min 8.147ms, max 9.405ms ===
+
+--- statement 1 ---
+SELECT count(*) FROM (SELECT 1 FROM "jobs" WHERE jobs.state = 'paused' AND jobs.kind IN ('kind-3') AND "jobs"."deleted_at" IS NULL LIMIT 10001) AS capped
+
+plan:
+  Aggregate  (cost=26103.47..26103.48 rows=1 width=8) (actual time=9.246..9.246 rows=1 loops=1)
+    Buffers: shared hit=13948
+    ->  Limit  (cost=219.93..26090.82 rows=1012 width=4) (actual time=2.501..9.221 rows=980 loops=1)
+          Buffers: shared hit=13948
+          ->  Bitmap Heap Scan on jobs  (cost=219.93..26090.82 rows=1012 width=4) (actual time=2.501..9.182 rows=980 loops=1)
+                Recheck Cond: ((state = 'paused'::text) AND (deleted_at IS NULL))
+                Filter: (kind = 'kind-3'::text)
+                Rows Removed by Filter: 18981
+                Heap Blocks: exact=13930
+                Buffers: shared hit=13948
+                ->  Bitmap Index Scan on jobs_state  (cost=0.00..219.68 rows=20167 width=0) (actual time=1.269..1.269 rows=19961 loops=1)
+                      Index Cond: (state = 'paused'::text)
+                      Buffers: shared hit=18
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.113 ms
+  Execution Time: 9.473 ms
+
+=== CountJobs at the cap: 10,000 of one kind (with every explorer index): median 0.735ms, min 0.664ms, max 1.782ms ===
+
+--- statement 1 ---
+SELECT count(*) FROM (SELECT 1 FROM "jobs" WHERE jobs.kind IN ('kind-cap') AND "jobs"."deleted_at" IS NULL LIMIT 10001) AS capped
+
+plan:
+  Aggregate  (cost=632.81..632.82 rows=1 width=8) (actual time=1.090..1.090 rows=1 loops=1)
+    Buffers: shared hit=86
+    ->  Limit  (cost=0.42..507.79 rows=10001 width=4) (actual time=0.007..0.851 rows=10000 loops=1)
+          Buffers: shared hit=86
+          ->  Index Only Scan using jobs_explore_kind on jobs  (cost=0.42..550.00 rows=10833 width=4) (actual time=0.007..0.457 rows=10000 loops=1)
+                Index Cond: (kind = 'kind-cap'::text)
+                Heap Fetches: 0
+                Buffers: shared hit=86
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.032 ms
+  Execution Time: 1.094 ms
+
+=== CountJobs past the cap: every job (with every explorer index): median 1.357ms, min 0.659ms, max 6.321ms ===
+
+--- statement 1 ---
+SELECT count(*) FROM (SELECT 1 FROM "jobs" WHERE "jobs"."deleted_at" IS NULL LIMIT 10001) AS capped
+
+plan:
+  Aggregate  (cost=307.38..307.39 rows=1 width=8) (actual time=0.965..0.965 rows=1 loops=1)
+    Buffers: shared hit=11
+    ->  Limit  (cost=0.42..182.36 rows=10001 width=4) (actual time=0.003..0.725 rows=10001 loops=1)
+          Buffers: shared hit=11
+          ->  Index Only Scan using jobs_state on jobs  (cost=0.42..18192.42 rows=1000000 width=4) (actual time=0.003..0.333 rows=10001 loops=1)
+                Heap Fetches: 0
+                Buffers: shared hit=11
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.023 ms
+  Execution Time: 0.968 ms
+
+=== GetJob, a running job and its run (with every explorer index): median 0.282ms, min 0.220ms, max 0.340ms ===
+
+--- statement 1 ---
+SELECT id, kind, queue, state, parent_job_id, created_at, attempt, max_attempts, priority, executor_class, scheduled_at, finalized_at, updated_at, tags, metadata, unique_key, unique_active_key, timeout_ms, leased_until, barrier_kind, barrier_spec, octet_length(args::text) AS args_bytes, CASE WHEN octet_length(args::text) <= 1048576 THEN args END AS args FROM "jobs" WHERE id = '019b76db-86c0-7000-8000-000000000016' AND "jobs"."deleted_at" IS NULL LIMIT 1
+
+plan:
+  Limit  (cost=0.42..8.46 rows=1 width=317) (actual time=0.013..0.014 rows=1 loops=1)
+    Buffers: shared hit=4
+    ->  Index Scan using jobs_pkey on jobs  (cost=0.42..8.46 rows=1 width=317) (actual time=0.013..0.013 rows=1 loops=1)
+          Index Cond: (id = '019b76db-86c0-7000-8000-000000000016'::text)
+          Filter: (deleted_at IS NULL)
+          Buffers: shared hit=4
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.034 ms
+  Execution Time: 0.032 ms
+
+--- statement 2 ---
+SELECT * FROM "job_runs" WHERE job_id = '019b76db-86c0-7000-8000-000000000016' AND attempt = 1 LIMIT 1
+
+plan:
+  Limit  (cost=0.42..8.45 rows=1 width=1388) (actual time=0.469..0.469 rows=1 loops=1)
+    Buffers: shared hit=4 read=3
+    ->  Index Scan using job_runs_job_attempt on job_runs  (cost=0.42..8.45 rows=1 width=1388) (actual time=0.469..0.469 rows=1 loops=1)
+          Index Cond: ((job_id = '019b76db-86c0-7000-8000-000000000016'::text) AND (attempt = 1))
+          Buffers: shared hit=4 read=3
+  Planning Time: 0.016 ms
+  Execution Time: 0.474 ms
