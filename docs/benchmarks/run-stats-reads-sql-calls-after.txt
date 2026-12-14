@@ -1,0 +1,240 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkRunStatsReadCalls/ListRunFinishesPage100-10         	     235	   5127894 ns/op	 1470342 B/op	   40393 allocs/op
+BenchmarkRunStatsReadCalls/QueueDepthHistoryDay-10           	     782	   1547502 ns/op	  418777 B/op	   12970 allocs/op
+BenchmarkRunStatsReadCalls/Stats24h-10                       	     153	   7754200 ns/op	 1148604 B/op	   33299 allocs/op
+BenchmarkRunStatsReadCalls/Stats24hByQueue-10                	     147	   8077829 ns/op	 1390516 B/op	   36105 allocs/op
+BenchmarkRunStatsReadCalls/StatsSeries24hHourly-10           	     157	   7640884 ns/op	  989949 B/op	   31767 allocs/op
+BenchmarkRunStatsReadCalls/BaselinesMemoized-10              	  157125	      7460 ns/op	    1372 B/op	      27 allocs/op
+BenchmarkRunStatsReadCalls/Anomalies-10                      	    1069	   1108783 ns/op	 1079123 B/op	    6187 allocs/op
+BenchmarkRunStatsReadCalls/ErrorGroups24h-10                 	     100	  10824889 ns/op	 1961524 B/op	   62117 allocs/op
+BenchmarkRunStatsReadCalls/SampleQueueHealth-10              	    1371	    859089 ns/op	    6120 B/op	     159 allocs/op
+BenchmarkRunStatsReadCalls/RecentFailures-10                 	    7852	    145046 ns/op	   52152 B/op	     712 allocs/op
+BenchmarkRunStatsReadCalls/ListAuditPage50-10                	    9069	    137159 ns/op	   76940 B/op	    1828 allocs/op
+BenchmarkRunStatsReadCalls/ListNodeStartsPage-10             	    8362	    141779 ns/op	   70968 B/op	    1291 allocs/op
+BenchmarkRunStatsReadCalls/ListNodes-10                      	    7249	    165256 ns/op	   74448 B/op	    1623 allocs/op
+BenchmarkRunStatsReadCalls/ListLimiters-10                   	    4060	    292030 ns/op	   42136 B/op	     996 allocs/op
+BenchmarkRunStatsReadCalls/ListRunLogs200-10                 	    3373	    360899 ns/op	  173800 B/op	    4843 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkRunStatsReadCallsPostgres/ListRunFinishesPage100-10         	     133	   9043871 ns/op	 1035984 B/op	   24282 allocs/op
+BenchmarkRunStatsReadCallsPostgres/QueueDepthHistoryDay-10           	    1603	    733345 ns/op	  153985 B/op	    2890 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Stats24h-10                       	     130	   9093247 ns/op	  829623 B/op	   22564 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Stats24hByQueue-10                	     129	   9239276 ns/op	 1057299 B/op	   24666 allocs/op
+BenchmarkRunStatsReadCallsPostgres/StatsSeries24hHourly-10           	     130	   9067389 ns/op	  680814 B/op	   21553 allocs/op
+BenchmarkRunStatsReadCallsPostgres/BaselinesMemoized-10              	   26560	     45131 ns/op	    1647 B/op	      30 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Anomalies-10                      	     757	   1538456 ns/op	 1042508 B/op	    4693 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ErrorGroups24h-10                 	      75	  13937884 ns/op	 1491398 B/op	   42028 allocs/op
+BenchmarkRunStatsReadCallsPostgres/SampleQueueHealth-10              	    1806	    641529 ns/op	    6561 B/op	     133 allocs/op
+BenchmarkRunStatsReadCallsPostgres/RecentFailures-10                 	    2352	    601667 ns/op	   45616 B/op	     394 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListAuditPage50-10                	    8626	    139022 ns/op	   61587 B/op	     873 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListNodeStartsPage-10             	    7578	    159524 ns/op	   54511 B/op	     644 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListNodes-10                      	    6636	    186013 ns/op	   54340 B/op	     816 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListLimiters-10                   	     969	   1204806 ns/op	   38804 B/op	     658 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListRunLogs200-10                 	    4788	    244066 ns/op	  116706 B/op	    2250 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkRunStatsReadCalls/ListRunFinishesPage100-10         	     231	   5197789 ns/op	 1470366 B/op	   40393 allocs/op
+BenchmarkRunStatsReadCalls/QueueDepthHistoryDay-10           	     788	   1539456 ns/op	  418770 B/op	   12970 allocs/op
+BenchmarkRunStatsReadCalls/Stats24h-10                       	     154	   7608392 ns/op	 1145804 B/op	   33298 allocs/op
+BenchmarkRunStatsReadCalls/Stats24hByQueue-10                	     152	   7899337 ns/op	 1388193 B/op	   36105 allocs/op
+BenchmarkRunStatsReadCalls/StatsSeries24hHourly-10           	     158	   7615613 ns/op	  988206 B/op	   31767 allocs/op
+BenchmarkRunStatsReadCalls/BaselinesMemoized-10              	  155785	      7531 ns/op	    1372 B/op	      27 allocs/op
+BenchmarkRunStatsReadCalls/Anomalies-10                      	    1098	   1141517 ns/op	 1079123 B/op	    6187 allocs/op
+BenchmarkRunStatsReadCalls/ErrorGroups24h-10                 	     100	  10783300 ns/op	 1957764 B/op	   62116 allocs/op
+BenchmarkRunStatsReadCalls/SampleQueueHealth-10              	    1407	    848543 ns/op	    6120 B/op	     159 allocs/op
+BenchmarkRunStatsReadCalls/RecentFailures-10                 	    8476	    143411 ns/op	   52152 B/op	     712 allocs/op
+BenchmarkRunStatsReadCalls/ListAuditPage50-10                	    8890	    134234 ns/op	   76938 B/op	    1828 allocs/op
+BenchmarkRunStatsReadCalls/ListNodeStartsPage-10             	    8671	    139859 ns/op	   70935 B/op	    1291 allocs/op
+BenchmarkRunStatsReadCalls/ListNodes-10                      	    7240	    162336 ns/op	   74436 B/op	    1623 allocs/op
+BenchmarkRunStatsReadCalls/ListLimiters-10                   	    4208	    283047 ns/op	   42136 B/op	     996 allocs/op
+BenchmarkRunStatsReadCalls/ListRunLogs200-10                 	    3399	    355257 ns/op	  173798 B/op	    4843 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkRunStatsReadCallsPostgres/ListRunFinishesPage100-10         	     136	   8738834 ns/op	 1035987 B/op	   24282 allocs/op
+BenchmarkRunStatsReadCallsPostgres/QueueDepthHistoryDay-10           	    1545	    703539 ns/op	  153985 B/op	    2890 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Stats24h-10                       	     136	   8777878 ns/op	  829161 B/op	   22564 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Stats24hByQueue-10                	     127	   9375948 ns/op	 1059574 B/op	   24667 allocs/op
+BenchmarkRunStatsReadCallsPostgres/StatsSeries24hHourly-10           	     129	   9251248 ns/op	  685876 B/op	   21554 allocs/op
+BenchmarkRunStatsReadCallsPostgres/BaselinesMemoized-10              	   26499	     45363 ns/op	    1647 B/op	      30 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Anomalies-10                      	     799	   1487579 ns/op	 1042508 B/op	    4693 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ErrorGroups24h-10                 	      81	  13998475 ns/op	 1490932 B/op	   42028 allocs/op
+BenchmarkRunStatsReadCallsPostgres/SampleQueueHealth-10              	    1051	   1457604 ns/op	    6562 B/op	     133 allocs/op
+BenchmarkRunStatsReadCallsPostgres/RecentFailures-10                 	    1654	    712236 ns/op	   45617 B/op	     394 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListAuditPage50-10                	    8353	    142202 ns/op	   61588 B/op	     873 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListNodeStartsPage-10             	    7652	    153179 ns/op	   54518 B/op	     644 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListNodes-10                      	    6268	    188640 ns/op	   54347 B/op	     816 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListLimiters-10                   	    1015	   1180412 ns/op	   38804 B/op	     658 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListRunLogs200-10                 	    4761	    253892 ns/op	  116706 B/op	    2250 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkRunStatsReadCalls/ListRunFinishesPage100-10         	     225	   5225158 ns/op	 1470345 B/op	   40393 allocs/op
+BenchmarkRunStatsReadCalls/QueueDepthHistoryDay-10           	     792	   1532253 ns/op	  418770 B/op	   12970 allocs/op
+BenchmarkRunStatsReadCalls/Stats24h-10                       	     157	   7609448 ns/op	 1147834 B/op	   33299 allocs/op
+BenchmarkRunStatsReadCalls/Stats24hByQueue-10                	     148	   7979762 ns/op	 1391103 B/op	   36105 allocs/op
+BenchmarkRunStatsReadCalls/StatsSeries24hHourly-10           	     159	   7518380 ns/op	  988550 B/op	   31767 allocs/op
+BenchmarkRunStatsReadCalls/BaselinesMemoized-10              	  157165	      7556 ns/op	    1372 B/op	      27 allocs/op
+BenchmarkRunStatsReadCalls/Anomalies-10                      	    1056	   1151731 ns/op	 1079128 B/op	    6187 allocs/op
+BenchmarkRunStatsReadCalls/ErrorGroups24h-10                 	     100	  10857769 ns/op	 1959252 B/op	   62116 allocs/op
+BenchmarkRunStatsReadCalls/SampleQueueHealth-10              	    1364	    857316 ns/op	    6120 B/op	     159 allocs/op
+BenchmarkRunStatsReadCalls/RecentFailures-10                 	    8244	    144565 ns/op	   52152 B/op	     712 allocs/op
+BenchmarkRunStatsReadCalls/ListAuditPage50-10                	    8085	    134543 ns/op	   76936 B/op	    1828 allocs/op
+BenchmarkRunStatsReadCalls/ListNodeStartsPage-10             	    8638	    138489 ns/op	   70934 B/op	    1291 allocs/op
+BenchmarkRunStatsReadCalls/ListNodes-10                      	    7540	    159909 ns/op	   74438 B/op	    1623 allocs/op
+BenchmarkRunStatsReadCalls/ListLimiters-10                   	    4270	    277257 ns/op	   42136 B/op	     996 allocs/op
+BenchmarkRunStatsReadCalls/ListRunLogs200-10                 	    3410	    354790 ns/op	  173796 B/op	    4843 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkRunStatsReadCallsPostgres/ListRunFinishesPage100-10         	     140	   8542851 ns/op	 1035986 B/op	   24282 allocs/op
+BenchmarkRunStatsReadCallsPostgres/QueueDepthHistoryDay-10           	    1623	    709238 ns/op	  153985 B/op	    2890 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Stats24h-10                       	     138	   8675532 ns/op	  826838 B/op	   22564 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Stats24hByQueue-10                	     128	   9275513 ns/op	 1053294 B/op	   24665 allocs/op
+BenchmarkRunStatsReadCallsPostgres/StatsSeries24hHourly-10           	     128	   9313544 ns/op	  682205 B/op	   21553 allocs/op
+BenchmarkRunStatsReadCallsPostgres/BaselinesMemoized-10              	   25116	     42288 ns/op	    1649 B/op	      30 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Anomalies-10                      	     801	   1583862 ns/op	 1042509 B/op	    4693 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ErrorGroups24h-10                 	      36	  44481372 ns/op	 1491358 B/op	   42028 allocs/op
+BenchmarkRunStatsReadCallsPostgres/SampleQueueHealth-10              	     594	   1854358 ns/op	    6563 B/op	     133 allocs/op
+BenchmarkRunStatsReadCallsPostgres/RecentFailures-10                 	    1752	    885686 ns/op	   45616 B/op	     394 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListAuditPage50-10                	    4346	    250711 ns/op	   61584 B/op	     873 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListNodeStartsPage-10             	    7453	   1984589 ns/op	   54505 B/op	     644 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListNodes-10                      	    2569	   1110111 ns/op	   54346 B/op	     816 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListLimiters-10                   	     127	   8043357 ns/op	   38840 B/op	     658 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListRunLogs200-10                 	    4306	    513848 ns/op	  116699 B/op	    2250 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkRunStatsReadCalls/ListRunFinishesPage100-10         	     226	   5234292 ns/op	 1470344 B/op	   40393 allocs/op
+BenchmarkRunStatsReadCalls/QueueDepthHistoryDay-10           	     783	   1605491 ns/op	  418770 B/op	   12970 allocs/op
+BenchmarkRunStatsReadCalls/Stats24h-10                       	     152	   8188232 ns/op	 1147753 B/op	   33299 allocs/op
+BenchmarkRunStatsReadCalls/Stats24hByQueue-10                	     147	   8107228 ns/op	 1390764 B/op	   36105 allocs/op
+BenchmarkRunStatsReadCalls/StatsSeries24hHourly-10           	     157	   7586976 ns/op	  991879 B/op	   31767 allocs/op
+BenchmarkRunStatsReadCalls/BaselinesMemoized-10              	  151780	      7698 ns/op	    1372 B/op	      27 allocs/op
+BenchmarkRunStatsReadCalls/Anomalies-10                      	    1050	   1117286 ns/op	 1079128 B/op	    6187 allocs/op
+BenchmarkRunStatsReadCalls/ErrorGroups24h-10                 	     100	  10687145 ns/op	 1961898 B/op	   62117 allocs/op
+BenchmarkRunStatsReadCalls/SampleQueueHealth-10              	    1380	    859570 ns/op	    6120 B/op	     159 allocs/op
+BenchmarkRunStatsReadCalls/RecentFailures-10                 	    7978	    146268 ns/op	   52152 B/op	     712 allocs/op
+BenchmarkRunStatsReadCalls/ListAuditPage50-10                	    8985	    137838 ns/op	   76939 B/op	    1828 allocs/op
+BenchmarkRunStatsReadCalls/ListNodeStartsPage-10             	    8565	    143852 ns/op	   70952 B/op	    1291 allocs/op
+BenchmarkRunStatsReadCalls/ListNodes-10                      	    7095	    167556 ns/op	   74432 B/op	    1623 allocs/op
+BenchmarkRunStatsReadCalls/ListLimiters-10                   	    4258	    286640 ns/op	   42136 B/op	     996 allocs/op
+BenchmarkRunStatsReadCalls/ListRunLogs200-10                 	    3187	    364056 ns/op	  173805 B/op	    4843 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkRunStatsReadCallsPostgres/ListRunFinishesPage100-10         	     135	   8767364 ns/op	 1035988 B/op	   24282 allocs/op
+BenchmarkRunStatsReadCallsPostgres/QueueDepthHistoryDay-10           	    1671	    694344 ns/op	  153985 B/op	    2890 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Stats24h-10                       	     133	   8963050 ns/op	  823880 B/op	   22563 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Stats24hByQueue-10                	     129	   9348377 ns/op	 1054321 B/op	   24666 allocs/op
+BenchmarkRunStatsReadCallsPostgres/StatsSeries24hHourly-10           	     129	   9270399 ns/op	  682682 B/op	   21553 allocs/op
+BenchmarkRunStatsReadCallsPostgres/BaselinesMemoized-10              	   25465	     46415 ns/op	    1648 B/op	      30 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Anomalies-10                      	     794	   1514866 ns/op	 1042508 B/op	    4693 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ErrorGroups24h-10                 	      79	  13958581 ns/op	 1492873 B/op	   42028 allocs/op
+BenchmarkRunStatsReadCallsPostgres/SampleQueueHealth-10              	     723	   1497838 ns/op	    6563 B/op	     133 allocs/op
+BenchmarkRunStatsReadCallsPostgres/RecentFailures-10                 	    1861	    614331 ns/op	   45616 B/op	     394 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListAuditPage50-10                	    8204	    144949 ns/op	   61588 B/op	     873 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListNodeStartsPage-10             	    7416	    158910 ns/op	   54534 B/op	     644 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListNodes-10                      	    6500	    181721 ns/op	   54338 B/op	     816 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListLimiters-10                   	    1000	   1158614 ns/op	   38804 B/op	     658 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListRunLogs200-10                 	    4639	    248219 ns/op	  116707 B/op	    2250 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkRunStatsReadCalls/ListRunFinishesPage100-10         	     231	   5113662 ns/op	 1470343 B/op	   40393 allocs/op
+BenchmarkRunStatsReadCalls/QueueDepthHistoryDay-10           	     782	   1532951 ns/op	  418770 B/op	   12970 allocs/op
+BenchmarkRunStatsReadCalls/Stats24h-10                       	     153	   7723212 ns/op	 1148846 B/op	   33299 allocs/op
+BenchmarkRunStatsReadCalls/Stats24hByQueue-10                	     147	   8103567 ns/op	 1388549 B/op	   36105 allocs/op
+BenchmarkRunStatsReadCalls/StatsSeries24hHourly-10           	     162	   7399782 ns/op	  991226 B/op	   31767 allocs/op
+BenchmarkRunStatsReadCalls/BaselinesMemoized-10              	  160820	      7353 ns/op	    1372 B/op	      27 allocs/op
+BenchmarkRunStatsReadCalls/Anomalies-10                      	    1074	   1119639 ns/op	 1079124 B/op	    6187 allocs/op
+BenchmarkRunStatsReadCalls/ErrorGroups24h-10                 	     100	  10821432 ns/op	 1960722 B/op	   62117 allocs/op
+BenchmarkRunStatsReadCalls/SampleQueueHealth-10              	    1356	    864902 ns/op	    6120 B/op	     159 allocs/op
+BenchmarkRunStatsReadCalls/RecentFailures-10                 	    7820	    144405 ns/op	   52152 B/op	     712 allocs/op
+BenchmarkRunStatsReadCalls/ListAuditPage50-10                	    8635	    135851 ns/op	   76937 B/op	    1828 allocs/op
+BenchmarkRunStatsReadCalls/ListNodeStartsPage-10             	    8564	    140382 ns/op	   70954 B/op	    1291 allocs/op
+BenchmarkRunStatsReadCalls/ListNodes-10                      	    7412	    165348 ns/op	   74455 B/op	    1623 allocs/op
+BenchmarkRunStatsReadCalls/ListLimiters-10                   	    4118	    292812 ns/op	   42136 B/op	     996 allocs/op
+BenchmarkRunStatsReadCalls/ListRunLogs200-10                 	    3313	    361637 ns/op	  173799 B/op	    4843 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkRunStatsReadCallsPostgres/ListRunFinishesPage100-10         	     141	   8433650 ns/op	 1035987 B/op	   24282 allocs/op
+BenchmarkRunStatsReadCallsPostgres/QueueDepthHistoryDay-10           	    1599	    712589 ns/op	  153985 B/op	    2890 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Stats24h-10                       	     138	   8712806 ns/op	  826763 B/op	   22563 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Stats24hByQueue-10                	     130	   9086309 ns/op	 1054517 B/op	   24666 allocs/op
+BenchmarkRunStatsReadCallsPostgres/StatsSeries24hHourly-10           	     132	   9153085 ns/op	  681262 B/op	   21553 allocs/op
+BenchmarkRunStatsReadCallsPostgres/BaselinesMemoized-10              	   25896	     43634 ns/op	    1648 B/op	      30 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Anomalies-10                      	     811	   1474522 ns/op	 1042508 B/op	    4693 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ErrorGroups24h-10                 	      80	  13913827 ns/op	 1494940 B/op	   42028 allocs/op
+BenchmarkRunStatsReadCallsPostgres/SampleQueueHealth-10              	    1030	   1717634 ns/op	    6562 B/op	     133 allocs/op
+BenchmarkRunStatsReadCallsPostgres/RecentFailures-10                 	    1902	    626063 ns/op	   45617 B/op	     394 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListAuditPage50-10                	    8653	    138617 ns/op	   61590 B/op	     873 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListNodeStartsPage-10             	    7298	    156364 ns/op	   54506 B/op	     644 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListNodes-10                      	    6229	    182220 ns/op	   54316 B/op	     816 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListLimiters-10                   	    1050	   1162011 ns/op	   38803 B/op	     658 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListRunLogs200-10                 	    5113	    246740 ns/op	  116708 B/op	    2250 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkRunStatsReadCalls/ListRunFinishesPage100-10         	     231	   5158097 ns/op	 1470344 B/op	   40393 allocs/op
+BenchmarkRunStatsReadCalls/QueueDepthHistoryDay-10           	     766	   1574492 ns/op	  418777 B/op	   12970 allocs/op
+BenchmarkRunStatsReadCalls/Stats24h-10                       	     154	   8261659 ns/op	 1146775 B/op	   33299 allocs/op
+BenchmarkRunStatsReadCalls/Stats24hByQueue-10                	     135	   8704437 ns/op	 1387286 B/op	   36105 allocs/op
+BenchmarkRunStatsReadCalls/StatsSeries24hHourly-10           	     153	   7708514 ns/op	  989923 B/op	   31767 allocs/op
+BenchmarkRunStatsReadCalls/BaselinesMemoized-10              	  159910	      7379 ns/op	    1372 B/op	      27 allocs/op
+BenchmarkRunStatsReadCalls/Anomalies-10                      	    1018	   1160992 ns/op	 1079123 B/op	    6187 allocs/op
+BenchmarkRunStatsReadCalls/ErrorGroups24h-10                 	     100	  10759807 ns/op	 1957809 B/op	   62116 allocs/op
+BenchmarkRunStatsReadCalls/SampleQueueHealth-10              	    1396	    864012 ns/op	    6120 B/op	     159 allocs/op
+BenchmarkRunStatsReadCalls/RecentFailures-10                 	    7701	    148043 ns/op	   52152 B/op	     712 allocs/op
+BenchmarkRunStatsReadCalls/ListAuditPage50-10                	    8557	    140048 ns/op	   76937 B/op	    1828 allocs/op
+BenchmarkRunStatsReadCalls/ListNodeStartsPage-10             	    6584	    179687 ns/op	   70922 B/op	    1291 allocs/op
+BenchmarkRunStatsReadCalls/ListNodes-10                      	    7014	    180292 ns/op	   74436 B/op	    1623 allocs/op
+BenchmarkRunStatsReadCalls/ListLimiters-10                   	    3985	    287239 ns/op	   42136 B/op	     996 allocs/op
+BenchmarkRunStatsReadCalls/ListRunLogs200-10                 	    3322	    368268 ns/op	  173795 B/op	    4843 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkRunStatsReadCallsPostgres/ListRunFinishesPage100-10         	     139	   8563999 ns/op	 1035986 B/op	   24282 allocs/op
+BenchmarkRunStatsReadCallsPostgres/QueueDepthHistoryDay-10           	    1672	    708263 ns/op	  153985 B/op	    2890 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Stats24h-10                       	     134	   8835505 ns/op	  830778 B/op	   22564 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Stats24hByQueue-10                	     127	   9371739 ns/op	 1057517 B/op	   24666 allocs/op
+BenchmarkRunStatsReadCallsPostgres/StatsSeries24hHourly-10           	     123	   9549756 ns/op	  680252 B/op	   21553 allocs/op
+BenchmarkRunStatsReadCallsPostgres/BaselinesMemoized-10              	   26390	     45189 ns/op	    1647 B/op	      30 allocs/op
+BenchmarkRunStatsReadCallsPostgres/Anomalies-10                      	     765	   1590251 ns/op	 1042508 B/op	    4693 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ErrorGroups24h-10                 	      78	  13802610 ns/op	 1494662 B/op	   42028 allocs/op
+BenchmarkRunStatsReadCallsPostgres/SampleQueueHealth-10              	    1070	   1379458 ns/op	    6562 B/op	     133 allocs/op
+BenchmarkRunStatsReadCallsPostgres/RecentFailures-10                 	    1904	    617636 ns/op	   45617 B/op	     394 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListAuditPage50-10                	    8350	    144693 ns/op	   61587 B/op	     873 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListNodeStartsPage-10             	    7576	    160213 ns/op	   54502 B/op	     644 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListNodes-10                      	    6538	    178777 ns/op	   54347 B/op	     816 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListLimiters-10                   	     943	   1158906 ns/op	   38804 B/op	     658 allocs/op
+BenchmarkRunStatsReadCallsPostgres/ListRunLogs200-10                 	    4512	    250982 ns/op	  116706 B/op	    2250 allocs/op
+PASS

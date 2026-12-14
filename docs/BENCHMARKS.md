@@ -933,6 +933,53 @@ numbers with each other, not with the table. Reports of the first pair:
   of `jobs` each (105 buffers against 26); the time saved is the columns not transferred or decoded. A
   job retried `n` times returned `n` runs with their outputs, and returns one.
 
+**The reads as plain SQL, measured.** When the run and stats reads moved off GORM
+([The run and stats reads as plain SQL](#the-run-and-stats-reads-as-plain-sql)), this characterization ran again,
+once before that change and once after, on an Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3, with PostgreSQL
+17.12 installed on the machine itself (Homebrew) rather than in Docker, and Go 1.27.5. The report,
+[`benchmarks/stats-plans-1m.txt`](benchmarks/stats-plans-1m.txt), is that after run; the tables above record
+the runs that measured each release, on their own machines. Every read of the report, in that run:
+
+| Read | Median |
+|---|---|
+| `Stats`, 24 h, every kind | 16.6 ms |
+| `Stats`, 24 h, one kind | 12.1 ms |
+| `Stats`, 30 d, every kind | 87.2 ms |
+| `Stats`, 24 h, by queue | 20.1 ms |
+| `Stats`, 30 d, by queue | 174.3 ms |
+| `StatsSeries`, 30 d hourly | 25.1 ms |
+| `StatsSeries`, 30 d daily | 25.3 ms |
+| `Baselines`, 7 d (memoized) | 0.05 ms |
+| `Anomalies`, latest hour | 22.7 ms |
+| `ErrorGroups`, 24 h | 20.1 ms |
+| `ErrorGroups`, 7 d, with hourly counts | 28.9 ms |
+| `ErrorGroups`, 30 d | 60.3 ms |
+| `ListRunning` with baselines | 1.9 ms |
+| `ListFinished` | 0.61 ms |
+| `RecentFailures` | 0.69 ms |
+| `SlowRuns`, 24 h | 84.2 ms |
+| `QueueDepths` | 2.1 ms |
+| `QueueDepthHistory`, 30 d of minute samples | 23.9 ms |
+| `SampleQueueHealth` | 2.9 ms |
+| `CountActiveByKind` | 1.6 ms |
+| `ListJobs` | 0.17 ms |
+| `ListRunFinishes`, a page from mid-history | 8.9 ms |
+| `ListRunFinishes`, one kind in twenty (1,000 entries scanned) | 8.9 ms |
+| `JobTree`, 2,000 nodes of a 2,051-node tree | 45.4 ms |
+| `QueryJobs`, a fingerprint; with a kind | 6.2 ms; 8.2 ms |
+| `QueryJobs`, an error class; with a state | 4.2 ms; 2.9 ms |
+| `QueryJobs`, error text over 7 days; with a kind | 6.2 ms; 26.0 ms |
+| `RetentionStatus`, two rules | 60.0 ms |
+| Rollup pass, caught up | 0.31 ms |
+| `BackfillRunFinishes`, nothing to log | 43.0 ms |
+| Roll up one hour of ~1.4k runs | 19.2 ms |
+| Roll up one hour of 100,000 runs | 203 ms |
+| Roll up all 719 closed hours from scratch | 11.4 s |
+
+A feed page reads its 1,000 entries in about 9 ms here, where the run that added it measured 3.5 ms in Docker.
+The plan is the same, down to its 4,012 buffer hits, but each of its 1,000 probes of `job_runs` took about
+8 µs on this server against 2 µs on that one: the server's cost, not the statement's.
+
 ### The retention prune, with `jobs_finished` in place
 
 `jobs_finished` carries `finalized_at`, so it was worth checking whether the planner would now prefer it
@@ -2343,6 +2390,146 @@ the `JobTree` re-run, [`job-reads-sql-benchstat.txt`](benchmarks/job-reads-sql-b
 explain before this change, [`job-reads-sql-explorer-before-1m.txt`](benchmarks/job-reads-sql-explorer-before-1m.txt),
 and after it, [`explorer-plans-1m.txt`](benchmarks/explorer-plans-1m.txt), and the round log with the load of
 each run, [`job-reads-sql-rounds.txt`](benchmarks/job-reads-sql-rounds.txt).
+
+<br/>
+
+## The run and stats reads as plain SQL
+
+The reads behind a dashboard's history and an operator's incident work moved the same way: the finish feed
+and a run's log lines, the stats with their series, baselines, anomalies and error groups, queue health,
+recent failures and queue-depth history, the control history, and the node, node-start and limiter listings
+([What the run and stats reads run](DATABASE.md#what-the-run-and-stats-reads-run)). Each sends the statements
+GORM sent, and a stats read spends most of its time in the raw aggregate it shares with the rollup, which had
+already moved, so what changed is again the cost of building the statements and reading their rows: **every
+read but a memoized `Baselines` allocates less, up to 68 % fewer times and 78 % fewer bytes; the control
+history, recent failures and the node, limiter and run-log listings read 17–42 % faster wherever the
+difference is significant; the stats reads take the time they took; and no read got slower.**
+
+**Statements per call** are unchanged: every one a `SELECT`, none in a transaction.
+`TestRunStatsReadStatementCounts` pins them on both dialects; it passed on the GORM code before any read moved.
+
+**Per call.** `BenchmarkRunStatsReadCalls` times each read on one seeded database: 20,000 runs over two days
+across four kinds and two queues, rolled up but for the last two hours, so each stats read serves rolled hours
+and a raw tail; 500 live jobs over four queues; 1,000 control-history entries; 50 node rows, a third of them
+stopped; 20 limiter buckets with three holds each; a day of minute samples for one queue; and 200 log lines of
+one run. The PostgreSQL schema is analyzed after seeding. Through `benchstat` (medians; `~` is no significant
+difference), six samples per side on SQLite and ten on PostgreSQL:
+
+| SQLite (file, WAL) | Time before → after | Bytes before → after | Allocations before → after |
+|---|---|---|---|
+| `ListRunFinishes`, a page of 100 | 5.36 → 5.18 ms (−3 %) | 1.51 → 1.40 MiB | 52,398 → 40,393 |
+| `QueueDepthHistory`, a day of minute samples | 1.61 → 1.54 ms (−4 %) | 545.9 → 409.0 KiB | 15,865 → 12,970 |
+| `Stats`, 24 h | 7.71 → 7.74 ms (~) | 1.12 → 1.09 MiB | 33,749 → 33,299 |
+| `Stats`, 24 h by queue | 8.10 → 8.09 ms (~) | 1.38 → 1.33 MiB | 36,995 → 36,105 |
+| `StatsSeries`, 24 h hourly | 7.64 → 7.60 ms (~) | 974.5 → 966.7 KiB | 31,887 → 31,767 |
+| `Baselines`, memoized | 7.5 → 7.5 µs (~) | 1.3 → 1.3 KiB | 27 → 27 |
+| `Anomalies`, the latest hour | 1.18 → 1.13 ms (−4 %) | 1.09 → 1.03 MiB | 7,177 → 6,187 |
+| `ErrorGroups`, 24 h | 11.09 → 10.80 ms (−3 %) | 2.25 → 1.87 MiB | 68,904 → 62,116 |
+| `SampleQueueHealth` | 879.4 → 859.3 µs (−2 %) | 26.0 → 6.0 KiB | 411 → 159 |
+| `RecentFailures`, a page of 20 | 175.2 → 144.8 µs (−17 %) | 59.2 → 50.9 KiB | 1,049 → 712 |
+| `ListAudit`, a page of 50 | 194.7 → 136.5 µs (−30 %) | 97.3 → 75.1 KiB | 2,568 → 1,828 |
+| `ListNodeStarts`, 50 starts | 178.5 → 141.1 µs (−21 %) | 91.3 → 69.3 KiB | 1,729 → 1,291 |
+| `ListNodes`, 33 live nodes | 211.6 → 165.3 µs (−22 %) | 90.3 → 72.7 KiB | 2,152 → 1,623 |
+| `ListLimiters`, 20 buckets | 418.1 → 286.9 µs (−31 %) | 159.3 → 41.1 KiB | 2,267 → 996 |
+| `ListRunLogs`, 200 lines | 532.9 → 361.3 µs (−32 %) | 273.7 → 169.7 KiB | 6,876 → 4,843 |
+
+| PostgreSQL | Time before → after | Bytes before → after | Allocations before → after |
+|---|---|---|---|
+| `ListRunFinishes`, a page of 100 | 8.66 → 8.55 ms (~) | 1.10 → 0.99 MiB | 36,292 → 24,282 |
+| `QueueDepthHistory`, a day of minute samples | 797.3 → 707.2 µs (−11 %) | 287.5 → 150.4 KiB | 5,790 → 2,890 |
+| `Stats`, 24 h | 8.85 → 8.82 ms (~) | 837.0 → 808.7 KiB | 23,016 → 22,564 |
+| `Stats`, 24 h by queue | 9.26 → 9.32 ms (~) | 1.06 → 1.01 MiB | 25,558 → 24,666 |
+| `StatsSeries`, 24 h hourly | 9.28 → 9.29 ms (~) | 675.4 → 666.4 KiB | 21,675 → 21,553 |
+| `Baselines`, memoized | 44.2 → 44.8 µs (~) | 1.6 → 1.6 KiB | 30 → 30 |
+| `Anomalies`, the latest hour | 1.49 → 1.51 ms (~) | 1.05 → 0.99 MiB | 5,685 → 4,693 |
+| `ErrorGroups`, 24 h | 14.55 → 13.98 ms (−4 %) | 1.87 → 1.42 MiB | 49,170 → 42,028 |
+| `SampleQueueHealth` | 1.47 → 1.47 ms (~) | 30.0 → 6.4 KiB | 418 → 133 |
+| `RecentFailures`, a page of 20 | 658.2 → 616.0 µs (~) | 54.2 → 44.5 KiB | 755 → 394 |
+| `ListAudit`, a page of 50 | 210.9 → 144.0 µs (−32 %) | 82.5 → 60.1 KiB | 1,615 → 873 |
+| `ListNodeStarts`, 50 starts | 197.9 → 159.2 µs (−20 %) | 75.4 → 53.2 KiB | 1,086 → 644 |
+| `ListNodes`, 33 live nodes | 237.5 → 184.1 µs (−22 %) | 70.8 → 53.1 KiB | 1,347 → 816 |
+| `ListLimiters`, 20 buckets | 1.38 → 1.17 ms (~) | 168.9 → 37.9 KiB | 2,060 → 658 |
+| `ListRunLogs`, 200 lines | 429.9 → 248.4 µs (−42 %) | 217.9 → 114.0 KiB | 4,284 → 2,250 |
+
+The six interleaved rounds met a burst of load from another process (a one-minute load average of 24) during
+one PostgreSQL run after the change, which gave six of its reads one slow sample each and left their
+comparisons short of significance, so four more alternating rounds of the PostgreSQL benchmark alone make ten
+samples a side. `ListLimiters` still reads `~`: eight of its ten samples after (1.05–1.20 ms) are below every
+sample before (1.34–1.43 ms), and one ran in the burst (8.0 ms). `SampleQueueHealth`'s samples fall near
+0.64 ms or near 1.5 ms on both sides, so its medians compare which of the two each side met more often.
+
+**The stats benchmarks,** over a seeded 100,000-run month (`Stats24hSQLite`, `Stats30dSQLite`,
+`StatsSeries30dHourlySQLite`, `AggregateRawHourSQLite` and `BenchmarkStatsReadsPostgres`), six samples per
+side: `Stats` over 30 days on SQLite 14.23 → 13.57 ms (−5 %) and `StatsSeries` over 30 days hourly 7.14 →
+7.02 ms (−2 %), every other time unchanged (`~`). `Stats` over 30 days allocates 14 % fewer times on SQLite and
+19 % on PostgreSQL, the 30-day series 12 % and 16 %, `Stats` over 24 hours 6 % and 8 %. The raw aggregate and the
+rollup of an hour, which this change doesn't touch, allocate as many times as before.
+
+**At 1,000,000 runs.** `explain -query stats -jobs 1000000`, once per side, each seeding the fixture of
+[Reads at 1,000,000 runs](#reads-at-1000000-runs). Every statement this change moved kept its plan. So did every
+other read's but three, whose statements are the same on both sides: one terminal state's page of `ListFinished` read
+`jobs_state` before and `jobs_finished` after, two levels of `JobTree` a bitmap scan of `jobs_parent_state`
+before and an index scan of it after, and the one-row `job_stats_progress` its primary key before and a
+sequential scan after, choices each run's sampled statistics made between plans of close cost. Every read
+sent as many statements as before. Medians of seven calls:
+
+| Read at 1M | Before → after |
+|---|---|
+| `Stats`, 24 h, every kind | 17.7 → 16.6 ms |
+| `Stats`, 24 h, one kind | 12.5 → 12.1 ms |
+| `Stats`, 30 d, every kind | 130.3 → 87.2 ms |
+| `Stats`, 24 h, by queue | 19.5 → 20.1 ms |
+| `Stats`, 30 d, by queue | 185.6 → 174.3 ms |
+| `StatsSeries`, 30 d hourly | 25.4 → 25.1 ms |
+| `StatsSeries`, 30 d daily | 24.2 → 25.3 ms |
+| `Baselines`, 7 d (memoized) | 0.06 → 0.05 ms |
+| `Anomalies`, latest hour | 22.4 → 22.7 ms |
+| `ErrorGroups`, 24 h | 20.6 → 20.1 ms |
+| `ErrorGroups`, 7 d, with hourly counts | 29.2 → 28.9 ms |
+| `ErrorGroups`, 30 d | 64.6 → 60.3 ms |
+| `SampleQueueHealth` | 2.95 → 2.94 ms |
+| `RecentFailures` | 0.75 → 0.69 ms |
+| `QueueDepthHistory`, 30 d of minute samples | 26.5 → 23.9 ms |
+| `ListRunFinishes`, a page from mid-history | 9.46 → 8.93 ms |
+| `ListRunFinishes`, one kind in twenty (1,000 entries scanned) | 9.04 → 8.89 ms |
+
+A stats read spends most of its time in the open hour of 100,000 runs, which it aggregates raw through the
+rollup's own function, unchanged here; its rolled hours, the statement this change moved, are one primary-key
+range. `Stats` over 30 days is the exception the table seems to show: its seven calls before spread from 92 to
+151 ms, against 85 to 89 ms after, so read its 130 → 87 ms as one run's spread, not as the change's effect.
+The others moved by a tenth or less either way, within what one run on a shared machine spreads.
+
+**Environment.** Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3 (arm64); Go 1.27.5; PostgreSQL 17.12 (Homebrew)
+on the same machine, with the parameters of [Environment](#environment). Before is `2956487`, the code before
+this change with its tests and `BenchmarkRunStatsReadCalls` added; after is this change. Each side was built
+once; the rounds alternated, before then after, then after then before. The machine was shared: the rounds ran
+at a one-minute load average between 4.3 and 24.1, and the round log records the load before every run.
+
+```bash
+# Build each side once, at its commit, from the module root:
+go test -c -o core.test ./internal/core
+go test -c -tags=integration -o core-pg.test ./internal/core
+go build -tags=loadtest -o explain ./loadtest/cmd/explain
+# Then, per round and side (the test binaries run from their package's directory):
+./core.test -test.run '^$' -test.bench 'BenchmarkRunStatsReadCalls$' -test.benchmem
+./core.test -test.run '^$' -test.bench 'Stats24hSQLite|Stats30dSQLite|StatsSeries30dHourlySQLite|AggregateRawHourSQLite' -test.benchmem
+FLYWHEEL_TEST_DATABASE_URL=... ./core-pg.test -test.run '^$' -test.bench 'BenchmarkRunStatsReadCallsPostgres$' -test.benchmem
+FLYWHEEL_TEST_DATABASE_URL=... ./core-pg.test -test.run '^$' -test.bench 'BenchmarkStatsReadsPostgres' -test.benchmem
+benchstat before=<before outputs> after=<after outputs>
+# Once per side:
+./explain -dsn ... -query stats -jobs 1000000 -timeout 90m -out <plans.txt>
+```
+
+Raw outputs: [`run-stats-reads-sql-calls-before.txt`](benchmarks/run-stats-reads-sql-calls-before.txt) and
+[`run-stats-reads-sql-calls-after.txt`](benchmarks/run-stats-reads-sql-calls-after.txt) (the six rounds),
+[`run-stats-reads-sql-calls-pg-extra-before.txt`](benchmarks/run-stats-reads-sql-calls-pg-extra-before.txt) and
+[`run-stats-reads-sql-calls-pg-extra-after.txt`](benchmarks/run-stats-reads-sql-calls-pg-extra-after.txt) (the
+four PostgreSQL rounds more), [`run-stats-reads-sql-stats-before.txt`](benchmarks/run-stats-reads-sql-stats-before.txt)
+and [`run-stats-reads-sql-stats-after.txt`](benchmarks/run-stats-reads-sql-stats-after.txt), the `benchstat`
+comparisons, [`run-stats-reads-sql-benchstat.txt`](benchmarks/run-stats-reads-sql-benchstat.txt), the 1M
+explain before this change, [`run-stats-reads-sql-stats-before-1m.txt`](benchmarks/run-stats-reads-sql-stats-before-1m.txt),
+and after it, [`stats-plans-1m.txt`](benchmarks/stats-plans-1m.txt), and the round log with the load of each
+run, [`run-stats-reads-sql-rounds.txt`](benchmarks/run-stats-reads-sql-rounds.txt).
 
 <br/>
 
