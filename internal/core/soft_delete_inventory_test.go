@@ -105,6 +105,9 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"stats_rollup.go probeJobIDs": {
 			unscoped: "an ordered probe of inserted ids, soft-deleted jobs included, to match countEnqueued",
 		},
+		"tree.go countChildren":     {filters: true},
+		"tree.go newestChildrenSQL": {filters: true},
+		"tree.go readChildren":      {filters: true},
 	}
 }
 

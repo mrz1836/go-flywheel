@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"gorm.io/gorm"
@@ -175,7 +176,7 @@ func JobTree(ctx context.Context, db *gorm.DB, rootJobID string, p JobTreeParams
 	w := treeWalk{nodes: []treeWalkNode{{view: root}}, listed: map[string]bool{root.ID: true}}
 	level := []int{0}
 	for depth := 0; len(level) > 0; depth++ {
-		if level, err = w.descend(ctx, db, level, depth == maxDepth, maxNodes); err != nil {
+		if level, err = w.descend(ctx, ex, level, depth == maxDepth, maxNodes); err != nil {
 			return JobTreeResult{}, fmt.Errorf("flywheel: job tree: %w", err)
 		}
 	}
@@ -210,12 +211,12 @@ type treeWalkNode struct {
 
 // descend counts the children of level's nodes and, unless last, lists the
 // ones the node budget leaves room for, returning them as the next level.
-func (w *treeWalk) descend(ctx context.Context, db *gorm.DB, level []int, last bool, maxNodes int) ([]int, error) {
+func (w *treeWalk) descend(ctx context.Context, ex Executor, level []int, last bool, maxNodes int) ([]int, error) {
 	ids := make([]string, len(level))
 	for i, n := range level {
 		ids[i] = w.nodes[n].view.ID
 	}
-	counts, err := countChildren(ctx, db, ids)
+	counts, err := countChildren(ctx, ex, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -252,7 +253,7 @@ func (w *treeWalk) descend(ctx context.Context, db *gorm.DB, level []int, last b
 	if len(take) == 0 {
 		return nil, nil
 	}
-	children, err := readChildren(ctx, db, whole, partial, partialTake)
+	children, err := readChildren(ctx, ex, whole, partial, partialTake)
 	if err != nil {
 		return nil, err
 	}
@@ -276,26 +277,44 @@ func (w *treeWalk) descend(ctx context.Context, db *gorm.DB, level []int, last b
 
 // countChildren counts the children of each of parents, soft-deleted ones
 // aside, in one grouped statement over jobs_parent_state.
-func countChildren(ctx context.Context, db *gorm.DB, parents []string) (map[string]int64, error) {
-	var rows []struct {
-		ParentJobID string `gorm:"column:parent_job_id"`
-		N           int64  `gorm:"column:n"`
-	}
-	if err := db.WithContext(ctx).Model(&jobRow{}).Select("parent_job_id, count(*) AS n").
-		Where("parent_job_id IN ?", parents).Group("parent_job_id").Scan(&rows).Error; err != nil {
+func countChildren(ctx context.Context, ex Executor, parents []string) (map[string]int64, error) {
+	var a sqlArgs
+	rows, err := ex.Query(ctx, "SELECT parent_job_id, count(*) AS n FROM jobs WHERE parent_job_id IN "+
+		a.bindList(parents)+" AND deleted_at IS NULL GROUP BY parent_job_id", a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("count children: %w", err)
 	}
-	out := make(map[string]int64, len(rows))
-	for _, r := range rows {
-		out[r.ParentJobID] = r.N
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]int64, len(parents))
+	var (
+		parent string
+		n      int64
+	)
+	dest := []any{&parent, &n}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, fmt.Errorf("count children: %w", err)
+		}
+		out[parent] = n
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("count children: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("count children: %w", err)
 	}
 	return out, nil
 }
 
+// newestChildrenSQL reads one parent's newest children, soft-deleted ones
+// aside, from jobs_parent_state; the caller appends how many.
+const newestChildrenSQL = "SELECT " + jobViewSelect +
+	" FROM jobs WHERE parent_job_id = $1 AND deleted_at IS NULL ORDER BY id DESC LIMIT "
+
 // readChildren reads the children of the parents taken whole in one statement,
 // and the newest n children of the one taken in part, if any, in another, each
 // parent's newest first.
-func readChildren(ctx context.Context, db *gorm.DB, whole []string, partial string, n int64) (map[string][]JobView, error) {
+func readChildren(ctx context.Context, ex Executor, whole []string, partial string, n int64) (map[string][]JobView, error) {
 	out := make(map[string][]JobView, len(whole)+1)
 	add := func(rows []jobRow) {
 		for i := range rows {
@@ -304,17 +323,17 @@ func readChildren(ctx context.Context, db *gorm.DB, whole []string, partial stri
 		}
 	}
 	if len(whole) > 0 {
-		var rows []jobRow
-		if err := db.WithContext(ctx).Model(&jobRow{}).Select(jobViewColumns()).
-			Where("parent_job_id IN ?", whole).Order("parent_job_id, id DESC").Find(&rows).Error; err != nil {
+		var a sqlArgs
+		rows, err := queryJobRows(ctx, ex, "SELECT "+jobViewSelect+" FROM jobs WHERE parent_job_id IN "+
+			a.bindList(whole)+" AND deleted_at IS NULL ORDER BY parent_job_id, id DESC", a.vals...)
+		if err != nil {
 			return nil, fmt.Errorf("read children: %w", err)
 		}
 		add(rows)
 	}
 	if partial != "" {
-		var rows []jobRow
-		if err := db.WithContext(ctx).Model(&jobRow{}).Select(jobViewColumns()).
-			Where("parent_job_id = ?", partial).Order("id DESC").Limit(int(n)).Find(&rows).Error; err != nil {
+		rows, err := queryJobRows(ctx, ex, newestChildrenSQL+strconv.FormatInt(n, 10), partial)
+		if err != nil {
 			return nil, fmt.Errorf("read children: %w", err)
 		}
 		add(rows)
