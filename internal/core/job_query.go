@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -294,8 +293,9 @@ func jobListDest(r *jobListRow) []any {
 
 // listPageSQL is a page's statement: the jobs where narrows, soft-deleted ones
 // left out, each joined to the run of the attempt it names (the join
-// ListRunning makes), in order, at most limit of them.
-func listPageSQL(where []string, order string, limit int) string {
+// ListRunning makes), in order, at most limit of them. The limit binds on a,
+// after the values of where's conditions.
+func listPageSQL(a *sqlArgs, d Dialect, where []string, order string, limit int) string {
 	var b strings.Builder
 	b.WriteString("SELECT ")
 	b.WriteString(jobListColumns())
@@ -306,8 +306,8 @@ func listPageSQL(where []string, order string, limit int) string {
 	}
 	b.WriteString("jobs.deleted_at IS NULL ORDER BY ")
 	b.WriteString(order)
-	b.WriteString(" LIMIT ")
-	b.WriteString(strconv.Itoa(limit))
+	b.WriteString(" ")
+	b.WriteString(limitSQL(a, d, limit))
 	return b.String()
 }
 
@@ -362,7 +362,8 @@ func queryRows(ctx context.Context, ex Executor, q JobQuery, sortBy JobSort, c *
 		}
 		order = "jobs.id DESC"
 	}
-	return queryListRows(ctx, ex, listPageSQL(where, order, limit+1), a.vals)
+	query := listPageSQL(&a, dialectOf(ex), where, order, limit+1)
+	return queryListRows(ctx, ex, query, a.vals)
 }
 
 // finishedQueryRows reads the finished sort: one range of jobs_finished per
@@ -381,7 +382,8 @@ func finishedQueryRows(ctx context.Context, ex Executor, q JobQuery, c *queryCur
 			where = append(where, "(jobs.finalized_at < "+a.bind(*c.Time)+
 				" OR (jobs.finalized_at = "+a.bind(*c.Time)+" AND jobs.id < "+a.bind(c.ID)+"))")
 		}
-		rows, err := queryListRows(ctx, ex, listPageSQL(where, "jobs.finalized_at DESC, jobs.id DESC", limit+1), a.vals)
+		query := listPageSQL(&a, dialectOf(ex), where, "jobs.finalized_at DESC, jobs.id DESC", limit+1)
+		rows, err := queryListRows(ctx, ex, query, a.vals)
 		if err != nil {
 			return nil, fmt.Errorf("read %s page: %w", s, err)
 		}

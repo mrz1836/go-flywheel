@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -158,8 +157,8 @@ func listRunning(
 	}
 	// Longest-running first, starting jobs last: the CASE spells NULLS LAST
 	// portably, since the two dialects default to opposite ends.
-	query += " ORDER BY CASE WHEN r.started_at IS NULL THEN 1 ELSE 0 END, r.started_at ASC, j.id ASC LIMIT " +
-		strconv.Itoa(limit)
+	query += " ORDER BY CASE WHEN r.started_at IS NULL THEN 1 ELSE 0 END, r.started_at ASC, j.id ASC " +
+		limitSQL(&a, dialectOf(ex), limit)
 	rows, err := queryRunningRows(ctx, ex, query, a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("read running jobs: %w", err)
@@ -366,7 +365,7 @@ func finishedPage(ctx context.Context, ex Executor, state JobState, p ListFinish
 		query += " AND (finalized_at < " + a.bind(p.Before.FinalizedAt) + " OR (finalized_at = " +
 			a.bind(p.Before.FinalizedAt) + " AND id < " + a.bind(p.Before.ID) + "))"
 	}
-	query += " AND deleted_at IS NULL ORDER BY finalized_at DESC, id DESC LIMIT " + strconv.Itoa(limit)
+	query += " AND deleted_at IS NULL ORDER BY finalized_at DESC, id DESC " + limitSQL(&a, dialectOf(ex), limit)
 	rows, err := queryJobRows(ctx, ex, query, a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("read %s page: %w", state, err)
@@ -417,7 +416,7 @@ func SlowRuns(ctx context.Context, db *gorm.DB, p SlowRunsParams) ([]JobRunView,
 	if p.MinDuration > 0 {
 		query += " AND r.duration_ms >= " + a.bind(p.MinDuration.Milliseconds())
 	}
-	query += " ORDER BY r.duration_ms DESC, r.id DESC LIMIT " + strconv.Itoa(limit)
+	query += " ORDER BY r.duration_ms DESC, r.id DESC " + limitSQL(&a, dialectOf(ex), limit)
 	rows, err := queryRunRows(ctx, ex, query, a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: SlowRuns: %w", err)

@@ -37,3 +37,19 @@ func TestWriteValueRowsText(t *testing.T) {
 	writeValueRows(&b, 1, 1)
 	assert.Equal(t, "($1)", b.String())
 }
+
+// TestLimitSQLBindsOnPostgresOnly pins a page's LIMIT as GORM wrote it: a bound
+// value on PostgreSQL, after the statement's own, and the number itself on
+// SQLite, which binds nothing.
+func TestLimitSQLBindsOnPostgresOnly(t *testing.T) {
+	t.Parallel()
+	var pg sqlArgs
+	pg.bind("before")
+	assert.Equal(t, "LIMIT $2", limitSQL(&pg, DialectPostgres, 51))
+	assert.Equal(t, []any{"before", 51}, pg.vals)
+
+	var lite sqlArgs
+	lite.bind("before")
+	assert.Equal(t, "LIMIT 51", limitSQL(&lite, DialectSQLite, 51))
+	assert.Equal(t, []any{"before"}, lite.vals)
+}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"gorm.io/gorm"
@@ -76,9 +75,10 @@ func CountJobsWithOptions(ctx context.Context, db *gorm.DB, q JobQuery, opts Cou
 	var a sqlArgs
 	matching := "SELECT 1 FROM jobs WHERE " +
 		strings.Join(append(jobFilterConds(&a, q, dialectOf(ex)), "jobs.deleted_at IS NULL"), " AND ")
+	filterVals := len(a.vals)
+	capped := "SELECT count(*) FROM (" + matching + " " + limitSQL(&a, dialectOf(ex), int(countCap+1)) + ") AS capped"
 	var n int64
-	if err := ex.QueryRow(ctx, "SELECT count(*) FROM ("+matching+" LIMIT "+strconv.FormatInt(countCap+1, 10)+
-		") AS capped", a.vals...).Scan(&n); err != nil {
+	if err := ex.QueryRow(ctx, capped, a.vals...).Scan(&n); err != nil {
 		return JobCount{}, fmt.Errorf("flywheel: count jobs: %w", err)
 	}
 	if n <= countCap {
@@ -86,7 +86,7 @@ func CountJobsWithOptions(ctx context.Context, db *gorm.DB, q JobQuery, opts Cou
 	}
 	out := JobCount{N: countCap, Capped: true}
 	if dialectOf(ex) == DialectPostgres {
-		out.Estimate = max(estimateRows(ctx, ex, matching, a.vals...), countCap+1)
+		out.Estimate = max(estimateRows(ctx, ex, matching, a.vals[:filterVals]...), countCap+1)
 	}
 	return out, nil
 }

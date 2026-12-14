@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"gorm.io/gorm"
@@ -66,7 +65,8 @@ func ListChildren(ctx context.Context, db *gorm.DB, parentJobID string, p ListCh
 	if after != "" {
 		where = append(where, "jobs.id < "+a.bind(after))
 	}
-	rows, err := queryListRows(ctx, ex, listPageSQL(where, "jobs.id DESC", limit+1), a.vals)
+	query := listPageSQL(&a, dialectOf(ex), where, "jobs.id DESC", limit+1)
+	rows, err := queryListRows(ctx, ex, query, a.vals)
 	if err != nil {
 		return JobPage{}, fmt.Errorf("flywheel: list children: %w", err)
 	}
@@ -307,9 +307,9 @@ func countChildren(ctx context.Context, ex Executor, parents []string) (map[stri
 }
 
 // newestChildrenSQL reads one parent's newest children, soft-deleted ones
-// aside, from jobs_parent_state; the caller appends how many.
+// aside, from jobs_parent_state; the caller appends the LIMIT.
 const newestChildrenSQL = "SELECT " + jobViewSelect +
-	" FROM jobs WHERE parent_job_id = $1 AND deleted_at IS NULL ORDER BY id DESC LIMIT "
+	" FROM jobs WHERE parent_job_id = $1 AND deleted_at IS NULL ORDER BY id DESC "
 
 // readChildren reads the children of the parents taken whole in one statement,
 // and the newest n children of the one taken in part, if any, in another, each
@@ -332,7 +332,8 @@ func readChildren(ctx context.Context, ex Executor, whole []string, partial stri
 		add(rows)
 	}
 	if partial != "" {
-		rows, err := queryJobRows(ctx, ex, newestChildrenSQL+strconv.FormatInt(n, 10), partial)
+		a := sqlArgs{vals: []any{partial}}
+		rows, err := queryJobRows(ctx, ex, newestChildrenSQL+limitSQL(&a, dialectOf(ex), int(n)), a.vals...)
 		if err != nil {
 			return nil, fmt.Errorf("read children: %w", err)
 		}

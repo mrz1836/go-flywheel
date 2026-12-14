@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -311,7 +310,7 @@ func ListJobs(ctx context.Context, db *gorm.DB, p ListJobsParams) ([]JobView, er
 	if p.BeforeID != "" {
 		query.WriteString("id < " + a.bind(p.BeforeID) + " AND ")
 	}
-	query.WriteString("deleted_at IS NULL ORDER BY id desc LIMIT " + strconv.Itoa(readLimit(p.Limit, defaultListJobsLimit)))
+	query.WriteString("deleted_at IS NULL ORDER BY id desc " + limitSQL(&a, dialectOf(ex), readLimit(p.Limit, defaultListJobsLimit)))
 	rows, err := queryJobRows(ctx, ex, query.String(), a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: list jobs: %w", err)
@@ -441,7 +440,7 @@ func ListRuns(ctx context.Context, db *gorm.DB, jobID string, p ListRunsParams) 
 			query += " AND created_at < " + a.bind(before)
 		}
 	}
-	query += " ORDER BY attempt desc, id desc LIMIT " + strconv.Itoa(readLimit(p.Limit, MaxReadLimit))
+	query += " ORDER BY attempt desc, id desc " + limitSQL(&a, dialectOf(ex), readLimit(p.Limit, MaxReadLimit))
 	rows, err := queryRunRows(ctx, ex, query, a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: list runs: %w", err)

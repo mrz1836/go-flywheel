@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/mrz1836/go-foundation/models"
@@ -408,7 +407,7 @@ func ChildOutputsWithOptions(ctx context.Context, db *gorm.DB, parentJobID strin
 	}
 	query += " AND deleted_at IS NULL ORDER BY created_at desc, id desc"
 	if opts.Limit > 0 {
-		query += " LIMIT " + strconv.Itoa(opts.Limit)
+		query += " " + limitSQL(&a, dialectOf(ex), opts.Limit)
 	}
 	children, err := queryChildStates(ctx, ex, query, a.vals...)
 	if err != nil {
