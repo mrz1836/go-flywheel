@@ -11,9 +11,11 @@ database limiter**: reclaiming expired leases, crashing their run stubs, the cra
 acquire, release and hold sweep ([What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)). So
 do **the scheduler's own statements**: the periodic tick and the history of each fire, the periodic definitions
 with their pause, resume and manual trigger, the reconcile of declared periodics, the kind catalog and the node
-registry ([What the scheduler runs](#what-the-scheduler-runs)). **The rest of the runtime**, maintenance
-(retention and the stats rollup), the reads and the job controls, still goes through GORM, and is moving onto
-the same interface one area at a time, with its SQL written out. When every
+registry ([What the scheduler runs](#what-the-scheduler-runs)). So does **maintenance**: retention and the
+control history's prune, the retention status read, the hourly stats rollup with its rebuild, backfill and
+normalize, and queue sampling ([What maintenance runs](#what-maintenance-runs)). **The rest of the runtime**,
+the reads and the job controls, still goes through GORM, and is moving onto the same interface one area at a
+time, with its SQL written out. When every
 path is on it, one release changes the remaining `*gorm.DB` parameters to the executor, and GORM leaves the
 module's dependencies ([Where this is going](#where-this-is-going)). SQLite stays a first-class dialect
 throughout.
@@ -28,6 +30,7 @@ throughout.
 - [What a runner runs](#what-a-runner-runs)
 - [What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)
 - [What the scheduler runs](#what-the-scheduler-runs)
+- [What maintenance runs](#what-maintenance-runs)
 - [How the core writes SQL](#how-the-core-writes-sql)
 - [Dialect rules](#dialect-rules)
 - [Soft delete](#soft-delete)
@@ -261,6 +264,36 @@ older than the binary they fail naming the column it lacks; a `Scheduler` alread
 (`ErrSchemaOutdated`). `TestSchedulerStatementCounts` and `TestNodeRegistryStatementCounts` pin these
 statements on both dialects.
 
+## What maintenance runs
+
+Retention (`DeleteFinishedJobsWithOptions`, a `Scheduler`'s retention sweep, `flywheel prune`), the control
+history's prune (`DeleteAuditEntriesWithOptions`), `RetentionStatus`, the hourly stats rollup (a `Scheduler`
+with `StatsRollupInterval` set, `RebuildStats`, `BackfillRunFinishes`, `NormalizeRunTimestamps`) and queue
+sampling run plain SQL on the pool of the GORM handle they were given. Each retention batch, each prune batch,
+each rolled hour and each normalize batch is one transaction GORM begins, or a savepoint when the call is
+handed a caller's transaction:
+
+| Call | PostgreSQL | SQLite |
+|---|---|---|
+| A retention batch | `BEGIN`; the batch's ids, `SELECT id FROM jobs WHERE state IN (…) AND finalized_at IS NOT NULL AND …`, after the previous batch's last id, `ORDER BY id LIMIT` the batch size; its runs' finish keys; `DELETE FROM job_run_finishes WHERE (finished_at, run_id) IN (($1, $2), …)`, 1,000 keys a statement; the `DELETE` of the batch's run-log lines, runs and jobs, each by `IN (…)`; `COMMIT`. With retention rules, the cutoff is a `CASE` over kind and state that compares `finalized_at` with the most specific rule's cutoff | the same |
+| A control-history prune batch | `BEGIN`; up to a batch of ids created before the cutoff, oldest first by `(created_at, id)`; their `DELETE`; `COMMIT` | the same |
+| `RetentionStatus` | the rollup progress read; for each row, the oldest finished job of each state it decides, `ORDER BY finalized_at LIMIT 1`, and its due jobs counted in a subquery capped at the cap plus one; past the cap, the planner's estimate from `EXPLAIN (FORMAT JSON)` | the same, with no estimate |
+| A rolled hour | the window's `SELECT` over `job_run_finishes` and the hour's enqueue counts over the jobs primary key; `BEGIN`; `SELECT pg_advisory_xact_lock($1, $2)`, keyed on the hour; with the guard (`RebuildStats`, a backfill's re-roll), the stored total's `SELECT`; the hour's `DELETE` and, when the recompute has rows, one multi-row `INSERT … ON CONFLICT (key) DO UPDATE` in `job_stats_hourly`, then the same in `job_error_groups_hourly`; the progress `UPDATE`; `COMMIT` | the same, without the lock: SQLite has one writer |
+| A rollup pass | the progress `SELECT`; on a first pass, the progress row's `INSERT … ON CONFLICT DO NOTHING`; the retention boundary's `UPDATE` when it moved, and the progress `SELECT` after it; for each stretch, an ordered probe of `job_run_finishes` and one of the jobs primary key, then a rolled hour for an hour with activity or the progress `UPDATE` across a quiet stretch; the progress `SELECT`; one `DELETE` per rollup table below the retention | the same |
+| `BackfillRunFinishes` | a `LIMIT 1` probe for a run with no finish entry; when there is one, a walk of `job_runs` 1,000 ids at a time, each batch's unlogged runs, and their entries' `INSERT … ON CONFLICT DO NOTHING`; a guarded re-roll of each covered hour it added runs to | the same, after `NormalizeRunTimestamps` |
+| `NormalizeRunTimestamps` | nothing | each batch of up to 500 runs stamped in another zone; `BEGIN`; one `UPDATE` per run; `COMMIT` |
+| A queue sample | `QueueDepths`' reads; one `INSERT … ON CONFLICT DO NOTHING` of a row for every queue; the `DELETE` of the samples older than `QueueSampleRetention` | the same |
+
+Every write outside those transactions commits on its own, one statement each: the progress row's creation and
+its updates across a quiet stretch or to the retention boundary, the rollup's prune of each table, a sample's
+insert and its prune, and the backfill's inserts. GORM sent five of them inside a transaction of their own,
+`BEGIN`, the statement, `COMMIT`: the progress row's creation, the two prunes, and a sample's two statements.
+Every delete is a hard delete, and retention and its status read reach soft-deleted jobs on purpose
+([Soft delete](#soft-delete)). A rolled hour's
+upsert names every column it overwrites, every column outside the table's primary key;
+`TestRollupUpsertColumns` holds those lists to the migrated tables, so a column added to a table but not to
+its upsert fails. `TestMaintenanceStatementCounts` pins these statements on both dialects.
+
 ## How the core writes SQL
 
 Every statement the runtime runs on the executor is written out by hand, next to the code that runs it: a Go
@@ -312,7 +345,9 @@ The rules every statement follows:
 `jobs` carries a `deleted_at` column, so a host can retire a job without losing its history. The runtime
 leaves soft-deleted jobs out of claims, counts, pages and controls. A few statements reach them on purpose:
 the lookup of who holds a unique key (the unique indexes don't exclude a soft-deleted row, so it still holds
-its key), the stats history (a run of a soft-deleted job still happened), and seeding a run's history.
+its key), the stats history (a run of a soft-deleted job still happened), seeding a run's history, and
+retention: its batches select soft-deleted finished jobs too and delete them hard, so their runs don't orphan,
+and `RetentionStatus` counts them as due.
 
 GORM added `deleted_at IS NULL` to any statement built on the job model by itself; plain SQL adds nothing by
 itself. So every SQL string in the core that names the `jobs` table is listed, with its decision, in
@@ -395,7 +430,10 @@ in them bypass it. The same holds for the scheduler's statements
 ([What the scheduler runs](#what-the-scheduler-runs)): GORM begins each schedule control's transaction and each
 fire's history's, and every statement bypasses it, so a plugin that routes reads to a replica doesn't route
 `Tick`'s scan, `PeriodicHistory`, `ListPeriodics` or `ListKinds` either: each reads through the pool of the
-handle it was given.
+handle it was given. The same holds for maintenance ([What maintenance runs](#what-maintenance-runs)): GORM
+begins each retention batch's transaction, each prune batch's, each rolled hour's and each normalize batch's,
+and every statement bypasses it, so a plugin that routes reads to a replica doesn't route `RetentionStatus` or
+the rollup's reads either.
 
 ## Writing an adapter
 

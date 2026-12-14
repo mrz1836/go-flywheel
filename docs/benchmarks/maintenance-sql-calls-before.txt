@@ -1,0 +1,132 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkMaintenanceCalls/retentionBatch1000-10         	     100	  24351055 ns/op	 1789952 B/op	   35562 allocs/op
+BenchmarkMaintenanceCalls/auditBatch1000-10             	     100	   4069920 ns/op	  278471 B/op	    7174 allocs/op
+BenchmarkMaintenanceCalls/rollupHour1000-10             	     100	   2864321 ns/op	  633222 B/op	   38155 allocs/op
+BenchmarkMaintenanceCalls/rollupPassCaughtUp-10         	     100	     57031 ns/op	   18531 B/op	     208 allocs/op
+BenchmarkMaintenanceCalls/retentionStatusTwoRules-10    	     100	   1796171 ns/op	   89667 B/op	    1113 allocs/op
+BenchmarkMaintenanceCalls/sampleQueues20-10             	     100	   1061032 ns/op	  210036 B/op	    2845 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkMaintenanceCallsPostgres/retentionBatch1000-10         	     100	  24191790 ns/op	 3283649 B/op	   33240 allocs/op
+BenchmarkMaintenanceCallsPostgres/auditBatch1000-10             	     100	   4064890 ns/op	  562272 B/op	    7112 allocs/op
+BenchmarkMaintenanceCallsPostgres/rollupHour1000-10             	     100	   9662336 ns/op	  451628 B/op	   29196 allocs/op
+BenchmarkMaintenanceCallsPostgres/rollupPassCaughtUp-10         	     100	    418577 ns/op	   19518 B/op	     224 allocs/op
+BenchmarkMaintenanceCallsPostgres/retentionStatusTwoRules-10    	     100	   2961714 ns/op	  100741 B/op	    1138 allocs/op
+BenchmarkMaintenanceCallsPostgres/sampleQueues20-10             	     100	   2147718 ns/op	  249037 B/op	    2748 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkMaintenanceCalls/retentionBatch1000-10         	     100	  25157769 ns/op	 1789863 B/op	   35562 allocs/op
+BenchmarkMaintenanceCalls/auditBatch1000-10             	     100	   4018385 ns/op	  278636 B/op	    7175 allocs/op
+BenchmarkMaintenanceCalls/rollupHour1000-10             	     100	   2937182 ns/op	  633285 B/op	   38155 allocs/op
+BenchmarkMaintenanceCalls/rollupPassCaughtUp-10         	     100	     51610 ns/op	   18605 B/op	     208 allocs/op
+BenchmarkMaintenanceCalls/retentionStatusTwoRules-10    	     100	   1767665 ns/op	   89994 B/op	    1113 allocs/op
+BenchmarkMaintenanceCalls/sampleQueues20-10             	     100	   1043892 ns/op	  209904 B/op	    2844 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkMaintenanceCallsPostgres/retentionBatch1000-10         	     100	  24095048 ns/op	 3283284 B/op	   33240 allocs/op
+BenchmarkMaintenanceCallsPostgres/auditBatch1000-10             	     100	   4367698 ns/op	  562344 B/op	    7113 allocs/op
+BenchmarkMaintenanceCallsPostgres/rollupHour1000-10             	     100	   9788277 ns/op	  451634 B/op	   29196 allocs/op
+BenchmarkMaintenanceCallsPostgres/rollupPassCaughtUp-10         	     100	    413195 ns/op	   19535 B/op	     224 allocs/op
+BenchmarkMaintenanceCallsPostgres/retentionStatusTwoRules-10    	     100	   2836215 ns/op	   98829 B/op	    1138 allocs/op
+BenchmarkMaintenanceCallsPostgres/sampleQueues20-10             	     100	   2055607 ns/op	  247474 B/op	    2747 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkMaintenanceCalls/retentionBatch1000-10         	     100	  24484599 ns/op	 1789808 B/op	   35562 allocs/op
+BenchmarkMaintenanceCalls/auditBatch1000-10             	     100	   4044590 ns/op	  278525 B/op	    7174 allocs/op
+BenchmarkMaintenanceCalls/rollupHour1000-10             	     100	   2872817 ns/op	  633366 B/op	   38155 allocs/op
+BenchmarkMaintenanceCalls/rollupPassCaughtUp-10         	     100	     51268 ns/op	   18601 B/op	     208 allocs/op
+BenchmarkMaintenanceCalls/retentionStatusTwoRules-10    	     100	   1795080 ns/op	   89622 B/op	    1113 allocs/op
+BenchmarkMaintenanceCalls/sampleQueues20-10             	     100	   1072781 ns/op	  210028 B/op	    2844 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkMaintenanceCallsPostgres/retentionBatch1000-10         	     100	  23588977 ns/op	 3285406 B/op	   33240 allocs/op
+BenchmarkMaintenanceCallsPostgres/auditBatch1000-10             	     100	   3339884 ns/op	  562315 B/op	    7112 allocs/op
+BenchmarkMaintenanceCallsPostgres/rollupHour1000-10             	     100	   9625274 ns/op	  451556 B/op	   29196 allocs/op
+BenchmarkMaintenanceCallsPostgres/rollupPassCaughtUp-10         	     100	    427790 ns/op	   19580 B/op	     224 allocs/op
+BenchmarkMaintenanceCallsPostgres/retentionStatusTwoRules-10    	     100	   2981177 ns/op	  101857 B/op	    1139 allocs/op
+BenchmarkMaintenanceCallsPostgres/sampleQueues20-10             	     100	   2169508 ns/op	  249482 B/op	    2748 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkMaintenanceCalls/retentionBatch1000-10         	     100	  26637597 ns/op	 1789849 B/op	   35562 allocs/op
+BenchmarkMaintenanceCalls/auditBatch1000-10             	     100	   4246115 ns/op	  278695 B/op	    7175 allocs/op
+BenchmarkMaintenanceCalls/rollupHour1000-10             	     100	   2995170 ns/op	  633248 B/op	   38155 allocs/op
+BenchmarkMaintenanceCalls/rollupPassCaughtUp-10         	     100	     49182 ns/op	   18445 B/op	     208 allocs/op
+BenchmarkMaintenanceCalls/retentionStatusTwoRules-10    	     100	   1825070 ns/op	   89623 B/op	    1113 allocs/op
+BenchmarkMaintenanceCalls/sampleQueues20-10             	     100	   1099200 ns/op	  209948 B/op	    2845 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkMaintenanceCallsPostgres/retentionBatch1000-10         	     100	  24155781 ns/op	 3285796 B/op	   33241 allocs/op
+BenchmarkMaintenanceCallsPostgres/auditBatch1000-10             	     100	   3683817 ns/op	  562183 B/op	    7112 allocs/op
+BenchmarkMaintenanceCallsPostgres/rollupHour1000-10             	     100	  10156958 ns/op	  451805 B/op	   29197 allocs/op
+BenchmarkMaintenanceCallsPostgres/rollupPassCaughtUp-10         	     100	    456471 ns/op	   19550 B/op	     224 allocs/op
+BenchmarkMaintenanceCallsPostgres/retentionStatusTwoRules-10    	     100	   3132685 ns/op	  103348 B/op	    1139 allocs/op
+BenchmarkMaintenanceCallsPostgres/sampleQueues20-10             	     100	   2448436 ns/op	  248294 B/op	    2747 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkMaintenanceCalls/retentionBatch1000-10         	     100	  24970948 ns/op	 1789852 B/op	   35561 allocs/op
+BenchmarkMaintenanceCalls/auditBatch1000-10             	     100	   4089617 ns/op	  278536 B/op	    7174 allocs/op
+BenchmarkMaintenanceCalls/rollupHour1000-10             	     100	   2941638 ns/op	  633292 B/op	   38155 allocs/op
+BenchmarkMaintenanceCalls/rollupPassCaughtUp-10         	     100	     47189 ns/op	   18434 B/op	     208 allocs/op
+BenchmarkMaintenanceCalls/retentionStatusTwoRules-10    	     100	   1822065 ns/op	   89623 B/op	    1113 allocs/op
+BenchmarkMaintenanceCalls/sampleQueues20-10             	     100	   1134354 ns/op	  210054 B/op	    2845 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkMaintenanceCallsPostgres/retentionBatch1000-10         	     100	  24718108 ns/op	 3283502 B/op	   33241 allocs/op
+BenchmarkMaintenanceCallsPostgres/auditBatch1000-10             	     100	   4135848 ns/op	  562296 B/op	    7112 allocs/op
+BenchmarkMaintenanceCallsPostgres/rollupHour1000-10             	     100	   9825180 ns/op	  451653 B/op	   29196 allocs/op
+BenchmarkMaintenanceCallsPostgres/rollupPassCaughtUp-10         	     100	    455197 ns/op	   19509 B/op	     224 allocs/op
+BenchmarkMaintenanceCallsPostgres/retentionStatusTwoRules-10    	     100	   3148053 ns/op	  100372 B/op	    1138 allocs/op
+BenchmarkMaintenanceCallsPostgres/sampleQueues20-10             	     100	   2508340 ns/op	  247220 B/op	    2747 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkMaintenanceCalls/retentionBatch1000-10         	     100	  26143022 ns/op	 1790057 B/op	   35562 allocs/op
+BenchmarkMaintenanceCalls/auditBatch1000-10             	     100	   4236136 ns/op	  278398 B/op	    7174 allocs/op
+BenchmarkMaintenanceCalls/rollupHour1000-10             	     100	   3012711 ns/op	  633278 B/op	   38155 allocs/op
+BenchmarkMaintenanceCalls/rollupPassCaughtUp-10         	     100	     47321 ns/op	   18576 B/op	     208 allocs/op
+BenchmarkMaintenanceCalls/retentionStatusTwoRules-10    	     100	   1890426 ns/op	   89250 B/op	    1113 allocs/op
+BenchmarkMaintenanceCalls/sampleQueues20-10             	     100	   1132285 ns/op	  210152 B/op	    2845 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkMaintenanceCallsPostgres/retentionBatch1000-10         	     100	  21738776 ns/op	 3285361 B/op	   33240 allocs/op
+BenchmarkMaintenanceCallsPostgres/auditBatch1000-10             	     100	   4161740 ns/op	  562249 B/op	    7112 allocs/op
+BenchmarkMaintenanceCallsPostgres/rollupHour1000-10             	     100	   9948748 ns/op	  451669 B/op	   29196 allocs/op
+BenchmarkMaintenanceCallsPostgres/rollupPassCaughtUp-10         	     100	    410518 ns/op	   19537 B/op	     224 allocs/op
+BenchmarkMaintenanceCallsPostgres/retentionStatusTwoRules-10    	     100	   2987462 ns/op	  100322 B/op	    1138 allocs/op
+BenchmarkMaintenanceCallsPostgres/sampleQueues20-10             	     100	   2504018 ns/op	  245857 B/op	    2747 allocs/op
+PASS

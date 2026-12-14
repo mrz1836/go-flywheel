@@ -1,0 +1,1063 @@
+Excerpt of `explain -query stats -jobs 1000000` (loadtest/cmd/explain), once with the code before the change
+and once after: each side's fixture, its latency table, and every statement and plan of the maintenance
+reads. A statement longer than 300 characters, and a plan line longer than 1,000 (each an IN list of 1,000
+ids), is cut, with its length noted; every other line is as the tool wrote it. The full output reproduces
+with the command in docs/BENCHMARKS.md.
+
+
+################ before (426319f) ################
+
+stats read plans — postgres://localhost:5432/flywheel_test
+server: PostgreSQL 17.12 (Homebrew) on aarch64-apple-darwin24.6.0, compiled by Apple clang version 17.0.0 (clang-1700.6.4.2), 64-bit
+fixture: 1000000 runs over 30 days across 20 kinds, plus one hour of 100000 runs; 200 running, 5000 ready; UUIDv7 job ids; failures with messages and fingerprints; a queue sample a minute for 3 queues; a job tree of 50 children with 40 children each
+job_runs: 394.3 MB total, 143.4 MB of indexes; job_run_finishes: 156.7 MB; jobs: 434.6 MB total
+job_stats_hourly: 58245 rows, 67.1 MB, rolled up from scratch in 10.816s (719 hours)
+job_error_groups_hourly: 40271 rows, 15.0 MB; job_queue_samples: 129600 rows, 17.9 MB
+
+Every statement was captured from the flywheel read API named above it where it left for the
+database, on the handle's connection pool (those GORM builds and those the runtime runs as plain
+SQL alike), with its bound values interpolated by the dialector, and explained verbatim with
+EXPLAIN (ANALYZE, BUFFERS), after VACUUM (ANALYZE); the seed is
+analyzed before the rollup too, so the rollup plans with statistics. The clock is
+fixed at the end of the seeded range: the rollups cover every closed hour, and the hour in
+progress is read raw. Latency is the wall time of the whole API call — every statement plus the
+Go-side merge — as the median of 7 calls after a warm-up. The rollup pass runs through a Scheduler
+that has made its start-up pass, on its own handle, so its statements (primary-key reads of
+job_stats_progress and an empty range delete of each rollup table) are not captured.
+
+read                                     median        min        max  stmts
+Stats 24h                              15.816ms   15.565ms   17.275ms      4
+Stats 30d                              85.010ms   83.752ms   91.679ms      4
+Stats 24h, one kind                    11.390ms   11.229ms   11.478ms      4
+Stats 24h by queue                     18.813ms   18.661ms   19.137ms      4
+Stats 30d by queue                    167.890ms  167.077ms  170.398ms      4
+StatsSeries 30d hourly                 24.167ms   23.659ms   24.742ms      4
+StatsSeries 30d daily                  23.229ms   22.201ms   38.881ms      4
+Baselines 7d                            0.055ms    0.048ms    0.068ms      2
+Anomalies (latest hour)                21.468ms   20.936ms   22.428ms      2
+ErrorGroups 24h                        19.322ms   18.865ms   19.503ms     55
+ErrorGroups 7d hourly                  27.155ms   26.688ms   48.685ms     55
+ErrorGroups 30d                        62.675ms   61.268ms   67.010ms     55
+ListRunning (with baseline)             1.831ms    1.792ms    1.981ms      2
+ListFinished                            0.765ms    0.721ms    1.156ms      3
+RecentFailures                          0.717ms    0.595ms    0.754ms      2
+SlowRuns 24h                           79.969ms   75.508ms   85.012ms      1
+QueueDepths                             1.959ms    1.856ms    2.976ms      6
+QueueDepthHistory 30d                  24.917ms   18.945ms   26.124ms      1
+SampleQueueHealth                       3.002ms    2.824ms    3.188ms      4
+CountActiveByKind                       1.848ms    1.780ms    2.077ms      1
+ListJobs                                0.353ms    0.304ms    0.619ms      1
+ListRunFinishes mid-history page        8.892ms    8.756ms    9.816ms      1
+ListRunFinishes kind filter (1,000 scanned)    8.946ms    8.602ms    9.065ms      1
+JobTree 2,000 nodes                    44.469ms   44.083ms   46.206ms      7
+QueryJobs fingerprint                   5.575ms    5.498ms    5.867ms      1
+QueryJobs fingerprint and kind          7.625ms    5.365ms   58.322ms      1
+QueryJobs error class                   3.709ms    3.306ms    5.296ms      1
+QueryJobs error class and state         3.334ms    2.820ms    5.266ms      1
+QueryJobs error contains 7d             5.788ms    5.487ms    6.800ms      1
+QueryJobs error contains 7d and kind   24.451ms   22.826ms   31.979ms      1
+RetentionStatus, two rules             55.009ms   39.224ms   60.688ms     11
+Retention pass with two rules, 3 batches (rolled back)   70.039ms   65.782ms   76.822ms      6
+Rollup pass, caught up                  0.327ms    0.308ms    0.361ms      0
+BackfillRunFinishes, none to log       39.278ms   38.933ms   41.520ms      1
+Roll up one hour (~1.4k runs)          19.247ms   17.707ms   20.757ms      5
+Roll up one hour of 100k runs         200.352ms  198.152ms  204.043ms      5
+
+
+=== RetentionStatus, two rules ===
+
+--- statement 1 ---
+SELECT covered_from_unix, covered_to_unix, retain_from_unix, version FROM job_stats_progress WHERE id = 1
+
+plan:
+  Index Scan using job_stats_progress_pkey on job_stats_progress  (cost=0.15..8.17 rows=1 width=32) (actual time=0.009..0.010 rows=1 loops=1)
+    Index Cond: (id = 1)
+    Buffers: shared read=2
+  Planning Time: 0.012 ms
+  Execution Time: 0.012 ms
+
+--- statement 2 ---
+SELECT "finalized_at" FROM "jobs" WHERE (state = 'discarded' AND finalized_at IS NOT NULL) AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 0 ORDER BY finalized_at LIMIT 1
+
+plan:
+  Limit  (cost=0.43..326.19 rows=1 width=8) (actual time=0.012..0.012 rows=1 loops=1)
+    Buffers: shared hit=3 read=1
+    ->  Index Scan using jobs_finished on jobs  (cost=0.43..34530.76 rows=106 width=8) (actual time=0.012..0.012 rows=1 loops=1)
+          Index Cond: (state = 'discarded'::text)
+          Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 0)
+          Buffers: shared hit=3 read=1
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.031 ms
+  Execution Time: 0.015 ms
+
+--- statement 3 ---
+SELECT count(*) FROM (SELECT 1 FROM "jobs" WHERE (state IN ('discarded') AND finalized_at IS NOT NULL AND finalized_at < '2025-11-02 00:00:00') AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 0 LIMIT 10001) AS capped
+
+plan:
+  Aggregate  (cost=10.53..10.54 rows=1 width=8) (actual time=0.004..0.004 rows=1 loops=1)
+    Buffers: shared hit=3
+    ->  Limit  (cost=0.43..10.51 rows=1 width=4) (actual time=0.004..0.004 rows=0 loops=1)
+          Buffers: shared hit=3
+          ->  Index Scan using jobs_finished on jobs  (cost=0.43..10.51 rows=1 width=4) (actual time=0.004..0.004 rows=0 loops=1)
+                Index Cond: ((state = 'discarded'::text) AND (finalized_at < '2025-11-02 00:00:00+00'::timestamp with time zone))
+                Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 0)
+                Buffers: shared hit=3
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.040 ms
+  Execution Time: 0.009 ms
+
+--- statement 4 ---
+SELECT "finalized_at" FROM "jobs" WHERE (state = 'succeeded' AND finalized_at IS NOT NULL) AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 1 ORDER BY finalized_at LIMIT 1
+
+plan:
+  Limit  (cost=0.43..30.20 rows=1 width=8) (actual time=0.012..0.013 rows=1 loops=1)
+    Buffers: shared hit=2 read=2
+    ->  Index Scan using jobs_finished on jobs  (cost=0.43..160167.63 rows=5380 width=8) (actual time=0.012..0.012 rows=1 loops=1)
+          Index Cond: (state = 'succeeded'::text)
+          Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 1)
+          Rows Removed by Filter: 6
+          Buffers: shared hit=2 read=2
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.029 ms
+  Execution Time: 0.015 ms
+
+--- statement 5 ---
+SELECT "finalized_at" FROM "jobs" WHERE (state = 'cancelled' AND finalized_at IS NOT NULL) AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 1 ORDER BY finalized_at LIMIT 1
+
+plan:
+  Limit  (cost=0.43..8.45 rows=1 width=8) (actual time=0.006..0.006 rows=0 loops=1)
+    Buffers: shared hit=3
+    ->  Index Scan using jobs_finished on jobs  (cost=0.43..8.45 rows=1 width=8) (actual time=0.006..0.006 rows=0 loops=1)
+          Index Cond: (state = 'cancelled'::text)
+          Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 1)
+          Buffers: shared hit=3
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.036 ms
+  Execution Time: 0.010 ms
+
+--- statement 6 ---
+SELECT "finalized_at" FROM "jobs" WHERE (state = 'discarded' AND finalized_at IS NOT NULL) AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 1 ORDER BY finalized_at LIMIT 1
+
+plan:
+  Limit  (cost=0.43..326.19 rows=1 width=8) (actual time=11.031..11.031 rows=0 loops=1)
+    Buffers: shared hit=10121 read=1644 written=279
+    ->  Index Scan using jobs_finished on jobs  (cost=0.43..34530.76 rows=106 width=8) (actual time=11.031..11.031 rows=0 loops=1)
+          Index Cond: (state = 'discarded'::text)
+          Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 1)
+          Rows Removed by Filter: 22000
+          Buffers: shared hit=10121 read=1644 written=279
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.039 ms
+  Execution Time: 11.037 ms
+
+--- statement 7 ---
+SELECT count(*) FROM (SELECT 1 FROM "jobs" WHERE (state IN ('succeeded','cancelled','discarded') AND finalized_at IS NOT NULL AND finalized_at < '2026-01-24 00:00:00') AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 1 LIMIT 10001) AS capped
+
+plan:
+  Aggregate  (cost=45972.06..45972.07 rows=1 width=8) (actual time=17.951..18.651 rows=1 loops=1)
+    Buffers: shared hit=2216 read=4284 written=35
+    ->  Limit  (cost=1000.00..45918.26 rows=4304 width=4) (actual time=0.116..18.395 rows=10001 loops=1)
+          Buffers: shared hit=2216 read=4284 written=35
+          ->  Gather  (cost=1000.00..45918.26 rows=4304 width=4) (actual time=0.116..17.977 rows=10001 loops=1)
+                Workers Planned: 2
+                Workers Launched: 2
+                Buffers: shared hit=2216 read=4284 written=35
+                ->  Parallel Seq Scan on jobs  (cost=0.00..44487.86 rows=1793 width=4) (actual time=0.035..15.995 rows=3568 loops=3)
+                      Filter: ((finalized_at IS NOT NULL) AND (finalized_at < '2026-01-24 00:00:00+00'::timestamp with time zone) AND (state = ANY ('{succeeded,cancelled,discarded}'::text[])) AND (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 1))
+                      Rows Removed by Filter: 67782
+                      Buffers: shared hit=2216 read=4284 written=35
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.084 ms
+  Execution Time: 18.665 ms
+
+--- statement 8 ---
+SELECT "finalized_at" FROM "jobs" WHERE (state = 'succeeded' AND finalized_at IS NOT NULL) AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 2 ORDER BY finalized_at LIMIT 1
+
+plan:
+  Limit  (cost=0.43..30.20 rows=1 width=8) (actual time=0.012..0.013 rows=1 loops=1)
+    Buffers: shared hit=4
+    ->  Index Scan using jobs_finished on jobs  (cost=0.43..160167.63 rows=5380 width=8) (actual time=0.012..0.012 rows=1 loops=1)
+          Index Cond: (state = 'succeeded'::text)
+          Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 2)
+          Buffers: shared hit=4
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.074 ms
+  Execution Time: 0.017 ms
+
+--- statement 9 ---
+SELECT "finalized_at" FROM "jobs" WHERE (state = 'cancelled' AND finalized_at IS NOT NULL) AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 2 ORDER BY finalized_at LIMIT 1
+
+plan:
+  Limit  (cost=0.43..8.45 rows=1 width=8) (actual time=0.007..0.007 rows=0 loops=1)
+    Buffers: shared hit=3
+    ->  Index Scan using jobs_finished on jobs  (cost=0.43..8.45 rows=1 width=8) (actual time=0.007..0.007 rows=0 loops=1)
+          Index Cond: (state = 'cancelled'::text)
+          Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 2)
+          Buffers: shared hit=3
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.027 ms
+  Execution Time: 0.009 ms
+
+--- statement 10 ---
+SELECT "finalized_at" FROM "jobs" WHERE (state = 'discarded' AND finalized_at IS NOT NULL) AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 2 ORDER BY finalized_at LIMIT 1
+
+plan:
+  Limit  (cost=0.43..326.19 rows=1 width=8) (actual time=8.115..8.116 rows=0 loops=1)
+    Buffers: shared hit=11765
+    ->  Index Scan using jobs_finished on jobs  (cost=0.43..34530.76 rows=106 width=8) (actual time=8.115..8.115 rows=0 loops=1)
+          Index Cond: (state = 'discarded'::text)
+          Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 2)
+          Rows Removed by Filter: 22000
+          Buffers: shared hit=11765
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.026 ms
+  Execution Time: 8.121 ms
+
+--- statement 11 ---
+SELECT count(*) FROM (SELECT 1 FROM "jobs" WHERE (state IN ('succeeded','cancelled','discarded') AND finalized_at IS NOT NULL AND finalized_at < '2026-01-17 00:00:00') AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 2 LIMIT 10001) AS capped
+
+plan:
+  Aggregate  (cost=45842.91..45842.92 rows=1 width=8) (actual time=3.236..3.761 rows=1 loops=1)
+    Buffers: shared hit=132 read=239 written=4
+    ->  Limit  (cost=1000.00..45803.46 rows=3156 width=4) (actual time=0.094..3.509 rows=10001 loops=1)
+          Buffers: shared hit=132 read=239 written=4
+          ->  Gather  (cost=1000.00..45803.46 rows=3156 width=4) (actual time=0.094..3.116 rows=10001 loops=1)
+                Workers Planned: 2
+                Workers Launched: 2
+                Buffers: shared hit=132 read=239 written=4
+                ->  Parallel Seq Scan on jobs  (cost=0.00..44487.86 rows=1315 width=4) (actual time=0.031..1.043 rows=3649 loops=3)
+                      Filter: ((finalized_at IS NOT NULL) AND (finalized_at < '2026-01-17 00:00:00+00'::timestamp with time zone) AND (state = ANY ('{succeeded,cancelled,discarded}'::text[])) AND (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 2))
+                      Rows Removed by Filter: 275
+                      Buffers: shared hit=132 read=239 written=4
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.102 ms
+  Execution Time: 3.789 ms
+
+
+=== Retention pass with two rules, 3 batches (rolled back) ===
+
+--- statement 1 ---
+SELECT "id" FROM "jobs" WHERE state IN ('succeeded','cancelled','discarded') AND finalized_at IS NOT NULL AND CASE WHEN kind = 'kind-7' THEN finalized_at < '2026-01-24 00:00:00' WHEN state = 'discarded' THEN finalized_at < '2025-11-02 00:00:00' ELSE finalized_at < '2026-01-17 00:00:00' END ORDER BY … (313 characters)
+
+plan:
+  Limit  (cost=0.43..231.84 rows=1000 width=36) (actual time=0.007..0.299 rows=1000 loops=1)
+    Buffers: shared hit=41
+    ->  Index Scan using jobs_pkey on jobs  (cost=0.43..126947.67 rows=548565 width=36) (actual time=0.006..0.256 rows=1000 loops=1)
+          Filter: ((finalized_at IS NOT NULL) AND (state = ANY ('{succeeded,cancelled,discarded}'::text[])) AND CASE WHEN (kind = 'kind-7'::text) THEN (finalized_at < '2026-01-24 00:00:00+00'::timestamp with time zone) WHEN (state = 'discarded'::text) THEN (finalized_at < '2025-11-02 00:00:00+00'::timestamp with time zone) ELSE (finalized_at < '2026-01-17 00:00:00+00'::timestamp with time zone) END)
+          Rows Removed by Filter: 20
+          Buffers: shared hit=41
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.053 ms
+  Execution Time: 0.326 ms
+
+--- statement 2 ---
+SELECT finished_at, id FROM "job_runs" WHERE job_id IN ('019b76d9-c7c0-7000-8000-000000000001','019b76d9-d1e0-7000-8000-000000000002','019b76d9-dc00-7000-8000-000000000003','019b76d9-e620-7000-8000-000000000004','019b76d9-f040-7000-8000-000000000005','019b76d9-fa60-7000-8000-000000000006','019b76da-… (39084 characters)
+
+plan:
+  Index Scan using job_runs_job_attempt on job_runs  (cost=0.43..6508.22 rows=1000 width=46) (actual time=0.770..1.311 rows=1000 loops=1)
+    Index Cond: (job_id = ANY ('{019b76d9-c7c0-7000-8000-000000000001,019b76d9-d1e0-7000-8000-000000000002,019b76d9-dc00-7000-8000-000000000003,019b76d9-e620-7000-8000-000000000004,019b76d9-f040-7000-8000-000000000005,019b76d9-fa60-7000-8000-000000000006,019b76da-0480-7000-8000-000000000007,019b76da… (37044 characters)
+    Filter: (finished_at IS NOT NULL)
+    Buffers: shared hit=41
+  Planning Time: 0.210 ms
+  Execution Time: 1.334 ms
+
+--- statement 3 ---
+SELECT "id" FROM "jobs" WHERE (state IN ('succeeded','cancelled','discarded') AND finalized_at IS NOT NULL AND CASE WHEN kind = 'kind-7' THEN finalized_at < '2026-01-24 00:00:00' WHEN state = 'discarded' THEN finalized_at < '2025-11-02 00:00:00' ELSE finalized_at < '2026-01-17 00:00:00' END) AND id … (363 characters)
+
+plan:
+  Limit  (cost=0.43..237.19 rows=1000 width=36) (actual time=0.014..0.308 rows=1000 loops=1)
+    Buffers: shared hit=42
+    ->  Index Scan using jobs_pkey on jobs  (cost=0.43..129236.41 rows=545838 width=36) (actual time=0.014..0.270 rows=1000 loops=1)
+          Index Cond: (id > '019b7702-1520-7000-8000-0000000003fc'::text)
+          Filter: ((finalized_at IS NOT NULL) AND (state = ANY ('{succeeded,cancelled,discarded}'::text[])) AND CASE WHEN (kind = 'kind-7'::text) THEN (finalized_at < '2026-01-24 00:00:00+00'::timestamp with time zone) WHEN (state = 'discarded'::text) THEN (finalized_at < '2025-11-02 00:00:00+00'::timestamp with time zone) ELSE (finalized_at < '2026-01-17 00:00:00+00'::timestamp with time zone) END)
+          Rows Removed by Filter: 20
+          Buffers: shared hit=42
+  Planning:
+    Buffers: shared hit=8
+  Planning Time: 0.071 ms
+  Execution Time: 0.334 ms
+
+--- statement 4 ---
+SELECT finished_at, id FROM "job_runs" WHERE job_id IN ('019b7702-1f40-7000-8000-0000000003fd','019b7702-2960-7000-8000-0000000003fe','019b7702-3380-7000-8000-0000000003ff','019b7702-3da0-7000-8000-000000000400','019b7702-47c0-7000-8000-000000000401','019b7702-51e0-7000-8000-000000000402','019b7702-… (39084 characters)
+
+plan:
+  Index Scan using job_runs_job_attempt on job_runs  (cost=0.43..6508.22 rows=1000 width=46) (actual time=0.745..1.294 rows=1000 loops=1)
+    Index Cond: (job_id = ANY ('{019b7702-1f40-7000-8000-0000000003fd,019b7702-2960-7000-8000-0000000003fe,019b7702-3380-7000-8000-0000000003ff,019b7702-3da0-7000-8000-000000000400,019b7702-47c0-7000-8000-000000000401,019b7702-51e0-7000-8000-000000000402,019b7702-5c00-7000-8000-000000000403,019b7702… (37044 characters)
+    Filter: (finished_at IS NOT NULL)
+    Buffers: shared hit=44
+  Planning Time: 0.207 ms
+  Execution Time: 1.317 ms
+
+--- statement 5 ---
+SELECT "id" FROM "jobs" WHERE (state IN ('succeeded','cancelled','discarded') AND finalized_at IS NOT NULL AND CASE WHEN kind = 'kind-7' THEN finalized_at < '2026-01-24 00:00:00' WHEN state = 'discarded' THEN finalized_at < '2025-11-02 00:00:00' ELSE finalized_at < '2026-01-17 00:00:00' END) AND id … (363 characters)
+
+plan:
+  Limit  (cost=0.43..237.19 rows=1000 width=36) (actual time=0.011..0.283 rows=1000 loops=1)
+    Buffers: shared hit=42
+    ->  Index Scan using jobs_pkey on jobs  (cost=0.43..129236.35 rows=545837 width=36) (actual time=0.011..0.242 rows=1000 loops=1)
+          Index Cond: (id > '019b772a-6ca0-7000-8000-0000000007f8'::text)
+          Filter: ((finalized_at IS NOT NULL) AND (state = ANY ('{succeeded,cancelled,discarded}'::text[])) AND CASE WHEN (kind = 'kind-7'::text) THEN (finalized_at < '2026-01-24 00:00:00+00'::timestamp with time zone) WHEN (state = 'discarded'::text) THEN (finalized_at < '2025-11-02 00:00:00+00'::timestamp with time zone) ELSE (finalized_at < '2026-01-17 00:00:00+00'::timestamp with time zone) END)
+          Rows Removed by Filter: 20
+          Buffers: shared hit=42
+  Planning:
+    Buffers: shared hit=8
+  Planning Time: 0.058 ms
+  Execution Time: 0.307 ms
+
+--- statement 6 ---
+SELECT finished_at, id FROM "job_runs" WHERE job_id IN ('019b772a-76c0-7000-8000-0000000007f9','019b772a-80e0-7000-8000-0000000007fa','019b772a-8b00-7000-8000-0000000007fb','019b772a-9520-7000-8000-0000000007fc','019b772a-9f40-7000-8000-0000000007fd','019b772a-a960-7000-8000-0000000007fe','019b772a-… (39084 characters)
+
+plan:
+  Index Scan using job_runs_job_attempt on job_runs  (cost=0.43..6508.22 rows=1000 width=46) (actual time=0.721..1.260 rows=1000 loops=1)
+    Index Cond: (job_id = ANY ('{019b772a-76c0-7000-8000-0000000007f9,019b772a-80e0-7000-8000-0000000007fa,019b772a-8b00-7000-8000-0000000007fb,019b772a-9520-7000-8000-0000000007fc,019b772a-9f40-7000-8000-0000000007fd,019b772a-a960-7000-8000-0000000007fe,019b772a-b380-7000-8000-0000000007ff,019b772a… (37044 characters)
+    Filter: (finished_at IS NOT NULL)
+    Buffers: shared hit=43
+  Planning Time: 0.204 ms
+  Execution Time: 1.283 ms
+
+
+=== Rollup pass, caught up ===
+
+
+=== BackfillRunFinishes, none to log ===
+
+--- statement 1 ---
+SELECT r.id FROM job_runs r WHERE r.kind = '' AND r.finished_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM job_run_finishes f WHERE f.finished_at = r.finished_at AND f.run_id = r.id) LIMIT 1
+
+plan:
+  Limit  (cost=1000.43..38842.75 rows=1 width=38) (actual time=39.618..40.195 rows=0 loops=1)
+    Buffers: shared hit=935 read=31173
+    ->  Nested Loop Anti Join  (cost=1000.43..38842.75 rows=1 width=38) (actual time=39.618..40.195 rows=0 loops=1)
+          Buffers: shared hit=935 read=31173
+          ->  Gather  (cost=1000.00..38838.29 rows=1 width=46) (actual time=39.617..40.194 rows=0 loops=1)
+                Workers Planned: 2
+                Workers Launched: 2
+                Buffers: shared hit=935 read=31173
+                ->  Parallel Seq Scan on job_runs r  (cost=0.00..37838.19 rows=1 width=46) (actual time=38.010..38.010 rows=0 loops=3)
+                      Filter: ((finished_at IS NOT NULL) AND (kind = ''::text))
+                      Rows Removed by Filter: 366733
+                      Buffers: shared hit=935 read=31173
+          ->  Index Only Scan using job_run_finishes_pkey on job_run_finishes f  (cost=0.43..4.45 rows=1 width=47) (never executed)
+                Index Cond: ((finished_at = r.finished_at) AND (run_id = r.id))
+                Heap Fetches: 0
+  Planning:
+    Buffers: shared hit=11 read=7
+  Planning Time: 0.191 ms
+  Execution Time: 40.205 ms
+
+
+=== Roll up one hour (~1.4k runs) ===
+
+--- statement 1 ---
+SELECT covered_from_unix, covered_to_unix, retain_from_unix, version FROM job_stats_progress WHERE id = 1
+
+plan:
+  Index Scan using job_stats_progress_pkey on job_stats_progress  (cost=0.15..8.17 rows=1 width=32) (actual time=0.003..0.003 rows=1 loops=1)
+    Index Cond: (id = 1)
+    Buffers: shared hit=2
+  Planning Time: 0.013 ms
+  Execution Time: 0.009 ms
+
+--- statement 2 ---
+SELECT t.kind, t.queue, t.id, t.outcome, t.sup, t.job_state, t.duration_ms, t.queue_wait_ms, t.cost_micros, t.finished_at, t.error_class, t.error_fingerprint, t.error_message FROM (SELECT CASE WHEN r.kind = '' THEN COALESCE((SELECT j.kind FROM jobs j WHERE j.id = r.job_id), '(unknown)') ELSE r.kind … (1211 characters)
+
+plan:
+  Nested Loop  (cost=0.85..48372.92 rows=1446 width=236) (actual time=0.021..11.029 rows=1389 loops=1)
+    Buffers: shared hit=5572
+    ->  Index Only Scan using job_run_finishes_pkey on job_run_finishes f  (cost=0.43..81.35 rows=1446 width=47) (actual time=0.004..0.096 rows=1389 loops=1)
+          Index Cond: ((finished_at >= '2026-01-21 09:00:00+00'::timestamp with time zone) AND (finished_at < '2026-01-21 10:00:00+00'::timestamp with time zone))
+          Heap Fetches: 0
+          Buffers: shared hit=16
+    ->  Index Scan using job_runs_pkey on job_runs r  (cost=0.43..8.05 rows=1 width=208) (actual time=0.008..0.008 rows=1 loops=1389)
+          Index Cond: (id = f.run_id)
+          Buffers: shared hit=5556
+    SubPlan 1
+      ->  Index Scan using jobs_pkey on jobs j  (cost=0.43..8.45 rows=1 width=7) (never executed)
+            Index Cond: (id = r.job_id)
+    SubPlan 2
+      ->  Index Scan using jobs_pkey on jobs j_1  (cost=0.43..8.45 rows=1 width=7) (never executed)
+            Index Cond: (id = r.job_id)
+    SubPlan 3
+      ->  Index Scan using jobs_pkey on jobs j_2  (cost=0.43..8.45 rows=1 width=32) (never executed)
+            Index Cond: (id = r.job_id)
+  Planning:
+    Buffers: shared hit=18
+  Planning Time: 0.211 ms
+  Execution Time: 11.075 ms
+
+--- statement 3 ---
+SELECT kind, queue, count(*) FROM jobs WHERE id >= '019bdfc8-3a80-0000-0000-000000000000' AND id < '019bdfff-2900-0000-0000-000000000000' GROUP BY kind, queue
+
+plan:
+  GroupAggregate  (cost=8.46..8.48 rows=1 width=22) (actual time=1.541..1.681 rows=60 loops=1)
+    Group Key: kind, queue
+    Buffers: shared hit=56
+    ->  Sort  (cost=8.46..8.46 rows=1 width=14) (actual time=1.534..1.564 rows=1389 loops=1)
+          Sort Key: kind, queue
+          Sort Method: quicksort  Memory: 94kB
+          Buffers: shared hit=56
+          ->  Index Scan using jobs_pkey on jobs  (cost=0.43..8.45 rows=1 width=14) (actual time=0.042..0.221 rows=1389 loops=1)
+                Index Cond: ((id >= '019bdfc8-3a80-0000-0000-000000000000'::text) AND (id < '019bdfff-2900-0000-0000-000000000000'::text))
+                Buffers: shared hit=56
+  Planning:
+    Buffers: shared hit=6
+  Planning Time: 0.064 ms
+  Execution Time: 1.688 ms
+
+--- statement 4 ---
+SELECT pg_advisory_xact_lock(1718385015, 491385)
+
+plan:
+  Result  (cost=0.00..0.01 rows=1 width=4) (actual time=0.003..0.003 rows=1 loops=1)
+  Planning Time: 0.003 ms
+  Execution Time: 0.005 ms
+
+--- statement 5 ---
+SELECT covered_from_unix, covered_to_unix, retain_from_unix, version FROM job_stats_progress WHERE id = 1
+
+plan:
+  Index Scan using job_stats_progress_pkey on job_stats_progress  (cost=0.15..8.17 rows=1 width=32) (actual time=0.003..0.003 rows=1 loops=1)
+    Index Cond: (id = 1)
+    Buffers: shared hit=2
+  Planning Time: 0.009 ms
+  Execution Time: 0.005 ms
+
+
+=== Roll up one hour of 100k runs ===
+
+--- statement 1 ---
+SELECT covered_from_unix, covered_to_unix, retain_from_unix, version FROM job_stats_progress WHERE id = 1
+
+plan:
+  Index Scan using job_stats_progress_pkey on job_stats_progress  (cost=0.15..8.17 rows=1 width=32) (actual time=0.003..0.003 rows=1 loops=1)
+    Index Cond: (id = 1)
+    Buffers: shared hit=2
+  Planning Time: 0.016 ms
+  Execution Time: 0.006 ms
+
+--- statement 2 ---
+SELECT t.kind, t.queue, t.id, t.outcome, t.sup, t.job_state, t.duration_ms, t.queue_wait_ms, t.cost_micros, t.finished_at, t.error_class, t.error_fingerprint, t.error_message FROM (SELECT CASE WHEN r.kind = '' THEN COALESCE((SELECT j.kind FROM jobs j WHERE j.id = r.job_id), '(unknown)') ELSE r.kind … (1211 characters)
+
+plan:
+  Gather  (cost=5875.90..2303052.33 rows=88747 width=236) (actual time=54.112..112.797 rows=101388 loops=1)
+    Workers Planned: 2
+    Workers Launched: 2
+    Buffers: shared hit=252 read=33459
+    ->  Parallel Hash Join  (cost=4875.90..43441.18 rows=36978 width=216) (actual time=52.218..99.914 rows=33796 loops=3)
+          Hash Cond: (r.id = f.run_id)
+          Buffers: shared hit=252 read=33459
+          ->  Parallel Seq Scan on job_runs r  (cost=0.00..36692.15 rows=458415 width=208) (actual time=0.007..24.434 rows=366733 loops=3)
+                Buffers: shared hit=132 read=31976
+          ->  Parallel Hash  (cost=4413.68..4413.68 rows=36978 width=47) (actual time=13.047..13.047 rows=33796 loops=3)
+                Buckets: 131072  Batches: 1  Memory Usage: 8992kB
+                Buffers: shared hit=4 read=1483
+                ->  Parallel Index Only Scan using job_run_finishes_pkey on job_run_finishes f  (cost=0.43..4413.68 rows=36978 width=47) (actual time=0.041..7.573 rows=33796 loops=3)
+                      Index Cond: ((finished_at >= '2026-01-16 12:00:00+00'::timestamp with time zone) AND (finished_at < '2026-01-16 13:00:00+00'::timestamp with time zone))
+                      Heap Fetches: 0
+                      Buffers: shared hit=4 read=1483
+    SubPlan 1
+      ->  Index Scan using jobs_pkey on jobs j  (cost=0.43..8.45 rows=1 width=7) (never executed)
+            Index Cond: (id = r.job_id)
+    SubPlan 2
+      ->  Index Scan using jobs_pkey on jobs j_1  (cost=0.43..8.45 rows=1 width=7) (never executed)
+            Index Cond: (id = r.job_id)
+    SubPlan 3
+      ->  Index Scan using jobs_pkey on jobs j_2  (cost=0.43..8.45 rows=1 width=32) (never executed)
+            Index Cond: (id = r.job_id)
+  Planning:
+    Buffers: shared hit=18
+  Planning Time: 0.254 ms
+  Execution Time: 115.021 ms
+
+--- statement 3 ---
+SELECT kind, queue, count(*) FROM jobs WHERE id >= '019bc6ad-3a00-0000-0000-000000000000' AND id < '019bc6e4-2880-0000-0000-000000000000' GROUP BY kind, queue
+
+plan:
+  Finalize GroupAggregate  (cost=39577.71..39594.77 rows=66 width=22) (actual time=16.231..16.991 rows=61 loops=1)
+    Group Key: kind, queue
+    Buffers: shared hit=2255 read=2066 written=1
+    ->  Gather Merge  (cost=39577.71..39593.12 rows=132 width=22) (actual time=16.225..16.944 rows=183 loops=1)
+          Workers Planned: 2
+          Workers Launched: 2
+          Buffers: shared hit=2255 read=2066 written=1
+          ->  Sort  (cost=38577.69..38577.86 rows=66 width=22) (actual time=14.399..14.401 rows=61 loops=3)
+                Sort Key: kind, queue
+                Sort Method: quicksort  Memory: 27kB
+                Buffers: shared hit=2255 read=2066 written=1
+                Worker 0:  Sort Method: quicksort  Memory: 27kB
+                Worker 1:  Sort Method: quicksort  Memory: 27kB
+                ->  Partial HashAggregate  (cost=38575.04..38575.70 rows=66 width=22) (actual time=14.286..14.291 rows=61 loops=3)
+                      Group Key: kind, queue
+                      Batches: 1  Memory Usage: 24kB
+                      Buffers: shared hit=2239 read=2066 written=1
+                      Worker 0:  Batches: 1  Memory Usage: 24kB
+                      Worker 1:  Batches: 1  Memory Usage: 24kB
+                      ->  Parallel Bitmap Heap Scan on jobs  (cost=4109.83..38263.64 rows=41520 width=14) (actual time=5.443..9.331 rows=33241 loops=3)
+                            Recheck Cond: ((id >= '019bc6ad-3a00-0000-0000-000000000000'::text) AND (id < '019bc6e4-2880-0000-0000-000000000000'::text))
+                            Heap Blocks: exact=1080
+                            Buffers: shared hit=2239 read=2066 written=1
+                            ->  Bitmap Index Scan on jobs_pkey  (cost=0.00..4084.92 rows=99649 width=0) (actual time=6.845..6.846 rows=99723 loops=1)
+                                  Index Cond: ((id >= '019bc6ad-3a00-0000-0000-000000000000'::text) AND (id < '019bc6e4-2880-0000-0000-000000000000'::text))
+                                  Buffers: shared hit=1 read=1280
+  Planning:
+    Buffers: shared hit=6
+  Planning Time: 0.138 ms
+  Execution Time: 17.014 ms
+
+--- statement 4 ---
+SELECT pg_advisory_xact_lock(1718385015, 491268)
+
+plan:
+  Result  (cost=0.00..0.01 rows=1 width=4) (actual time=0.002..0.002 rows=1 loops=1)
+  Planning Time: 0.014 ms
+  Execution Time: 0.006 ms
+
+--- statement 5 ---
+SELECT covered_from_unix, covered_to_unix, retain_from_unix, version FROM job_stats_progress WHERE id = 1
+
+plan:
+  Index Scan using job_stats_progress_pkey on job_stats_progress  (cost=0.15..8.17 rows=1 width=32) (actual time=0.007..0.007 rows=1 loops=1)
+    Index Cond: (id = 1)
+    Buffers: shared hit=2
+  Planning Time: 0.034 ms
+  Execution Time: 0.015 ms
+
+
+################ after (this change) ################
+
+stats read plans — postgres://localhost:5432/flywheel_test
+server: PostgreSQL 17.12 (Homebrew) on aarch64-apple-darwin24.6.0, compiled by Apple clang version 17.0.0 (clang-1700.6.4.2), 64-bit
+fixture: 1000000 runs over 30 days across 20 kinds, plus one hour of 100000 runs; 200 running, 5000 ready; UUIDv7 job ids; failures with messages and fingerprints; a queue sample a minute for 3 queues; a job tree of 50 children with 40 children each
+job_runs: 394.3 MB total, 143.4 MB of indexes; job_run_finishes: 156.7 MB; jobs: 434.6 MB total
+job_stats_hourly: 58245 rows, 67.1 MB, rolled up from scratch in 10.325s (719 hours)
+job_error_groups_hourly: 40271 rows, 15.0 MB; job_queue_samples: 129600 rows, 17.9 MB
+
+Every statement was captured from the flywheel read API named above it where it left for the
+database, on the handle's connection pool (those GORM builds and those the runtime runs as plain
+SQL alike), with its bound values interpolated by the dialector, and explained verbatim with
+EXPLAIN (ANALYZE, BUFFERS), after VACUUM (ANALYZE); the seed is
+analyzed before the rollup too, so the rollup plans with statistics. The clock is
+fixed at the end of the seeded range: the rollups cover every closed hour, and the hour in
+progress is read raw. Latency is the wall time of the whole API call — every statement plus the
+Go-side merge — as the median of 7 calls after a warm-up. The rollup pass runs through a Scheduler
+that has made its start-up pass, on its own handle, so its statements (primary-key reads of
+job_stats_progress and an empty range delete of each rollup table) are not captured.
+
+read                                     median        min        max  stmts
+Stats 24h                              16.067ms   15.715ms   16.139ms      4
+Stats 30d                              85.181ms   83.922ms   85.676ms      4
+Stats 24h, one kind                    11.359ms   11.289ms   12.084ms      4
+Stats 24h by queue                     19.045ms   18.300ms   20.007ms      4
+Stats 30d by queue                    167.923ms  166.786ms  170.999ms      4
+StatsSeries 30d hourly                 24.425ms   23.687ms   25.614ms      4
+StatsSeries 30d daily                  22.970ms   22.461ms   23.547ms      4
+Baselines 7d                            0.065ms    0.050ms    0.109ms      2
+Anomalies (latest hour)                21.019ms   20.668ms   21.587ms      2
+ErrorGroups 24h                        20.735ms   20.126ms   21.358ms     55
+ErrorGroups 7d hourly                  28.673ms   28.301ms   29.311ms     55
+ErrorGroups 30d                        63.180ms   60.662ms   64.902ms     55
+ListRunning (with baseline)             1.900ms    1.841ms    2.286ms      2
+ListFinished                            0.766ms    0.742ms    0.958ms      3
+RecentFailures                          0.760ms    0.600ms    0.872ms      2
+SlowRuns 24h                           75.517ms   74.373ms   80.189ms      1
+QueueDepths                             1.952ms    1.722ms    2.191ms      6
+QueueDepthHistory 30d                  25.443ms   18.621ms   26.671ms      1
+SampleQueueHealth                       2.760ms    2.685ms    3.039ms      4
+CountActiveByKind                       1.523ms    1.488ms    1.564ms      1
+ListJobs                                0.285ms    0.272ms    0.316ms      1
+ListRunFinishes mid-history page        8.896ms    8.627ms    9.212ms      1
+ListRunFinishes kind filter (1,000 scanned)    8.781ms    8.571ms    9.244ms      1
+JobTree 2,000 nodes                    44.715ms   44.058ms   45.577ms      7
+QueryJobs fingerprint                   6.121ms    5.582ms    6.725ms      1
+QueryJobs fingerprint and kind          7.826ms    6.526ms   58.856ms      1
+QueryJobs error class                   3.755ms    3.284ms    5.013ms      1
+QueryJobs error class and state         3.186ms    2.628ms    3.902ms      1
+QueryJobs error contains 7d             5.904ms    5.603ms    6.514ms      1
+QueryJobs error contains 7d and kind   25.569ms   23.774ms   29.714ms      1
+RetentionStatus, two rules             57.090ms   41.467ms   67.072ms     11
+Retention pass with two rules, 3 batches (rolled back)   55.834ms   51.674ms   63.362ms      6
+Rollup pass, caught up                  0.316ms    0.286ms    0.346ms      0
+BackfillRunFinishes, none to log       39.702ms   38.299ms   41.274ms      1
+Roll up one hour (~1.4k runs)          20.183ms   18.283ms   20.856ms      5
+Roll up one hour of 100k runs         188.572ms  186.835ms  194.802ms      5
+
+
+=== RetentionStatus, two rules ===
+
+--- statement 1 ---
+SELECT covered_from_unix, covered_to_unix, retain_from_unix, version FROM job_stats_progress WHERE id = 1
+
+plan:
+  Index Scan using job_stats_progress_pkey on job_stats_progress  (cost=0.15..8.17 rows=1 width=32) (actual time=0.009..0.010 rows=1 loops=1)
+    Index Cond: (id = 1)
+    Buffers: shared read=2
+  Planning Time: 0.012 ms
+  Execution Time: 0.013 ms
+
+--- statement 2 ---
+SELECT finalized_at FROM jobs WHERE state = 'discarded' AND finalized_at IS NOT NULL AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 0 ORDER BY finalized_at LIMIT 1
+
+plan:
+  Limit  (cost=0.43..323.16 rows=1 width=8) (actual time=0.021..0.021 rows=1 loops=1)
+    Buffers: shared hit=3 read=1
+    ->  Index Scan using jobs_finished on jobs  (cost=0.43..36791.39 rows=114 width=8) (actual time=0.021..0.021 rows=1 loops=1)
+          Index Cond: (state = 'discarded'::text)
+          Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 0)
+          Buffers: shared hit=3 read=1
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.034 ms
+  Execution Time: 0.024 ms
+
+--- statement 3 ---
+SELECT count(*) FROM (SELECT 1 FROM jobs WHERE state IN ('discarded') AND finalized_at IS NOT NULL AND finalized_at < '2025-11-02 00:00:00' AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 0 LIMIT 10001) AS capped
+
+plan:
+  Aggregate  (cost=10.54..10.55 rows=1 width=8) (actual time=0.008..0.008 rows=1 loops=1)
+    Buffers: shared hit=3
+    ->  Limit  (cost=0.43..10.52 rows=1 width=4) (actual time=0.007..0.007 rows=0 loops=1)
+          Buffers: shared hit=3
+          ->  Index Scan using jobs_finished on jobs  (cost=0.43..10.52 rows=1 width=4) (actual time=0.007..0.007 rows=0 loops=1)
+                Index Cond: ((state = 'discarded'::text) AND (finalized_at < '2025-11-02 00:00:00+00'::timestamp with time zone))
+                Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 0)
+                Buffers: shared hit=3
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.038 ms
+  Execution Time: 0.014 ms
+
+--- statement 4 ---
+SELECT finalized_at FROM jobs WHERE state = 'succeeded' AND finalized_at IS NOT NULL AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 1 ORDER BY finalized_at LIMIT 1
+
+plan:
+  Limit  (cost=0.43..30.27 rows=1 width=8) (actual time=0.013..0.014 rows=1 loops=1)
+    Buffers: shared hit=2 read=2
+    ->  Index Scan using jobs_finished on jobs  (cost=0.43..160268.68 rows=5371 width=8) (actual time=0.013..0.013 rows=1 loops=1)
+          Index Cond: (state = 'succeeded'::text)
+          Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 1)
+          Rows Removed by Filter: 6
+          Buffers: shared hit=2 read=2
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.033 ms
+  Execution Time: 0.017 ms
+
+--- statement 5 ---
+SELECT finalized_at FROM jobs WHERE state = 'cancelled' AND finalized_at IS NOT NULL AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 1 ORDER BY finalized_at LIMIT 1
+
+plan:
+  Limit  (cost=0.43..6.49 rows=1 width=8) (actual time=0.006..0.006 rows=0 loops=1)
+    Buffers: shared hit=3
+    ->  Index Scan using jobs_finished on jobs  (cost=0.43..6.49 rows=1 width=8) (actual time=0.006..0.006 rows=0 loops=1)
+          Index Cond: (state = 'cancelled'::text)
+          Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 1)
+          Buffers: shared hit=3
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.030 ms
+  Execution Time: 0.008 ms
+
+--- statement 6 ---
+SELECT finalized_at FROM jobs WHERE state = 'discarded' AND finalized_at IS NOT NULL AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 1 ORDER BY finalized_at LIMIT 1
+
+plan:
+  Limit  (cost=0.43..323.16 rows=1 width=8) (actual time=11.245..11.246 rows=0 loops=1)
+    Buffers: shared hit=10132 read=1633 written=292
+    ->  Index Scan using jobs_finished on jobs  (cost=0.43..36791.39 rows=114 width=8) (actual time=11.245..11.245 rows=0 loops=1)
+          Index Cond: (state = 'discarded'::text)
+          Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 1)
+          Rows Removed by Filter: 22000
+          Buffers: shared hit=10132 read=1633 written=292
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.029 ms
+  Execution Time: 11.251 ms
+
+--- statement 7 ---
+SELECT count(*) FROM (SELECT 1 FROM jobs WHERE state IN ('succeeded','cancelled','discarded') AND finalized_at IS NOT NULL AND finalized_at < '2026-01-24 00:00:00' AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 1 LIMIT 10001) AS capped
+
+plan:
+  Aggregate  (cost=45971.44..45971.45 rows=1 width=8) (actual time=18.169..18.878 rows=1 loops=1)
+    Buffers: shared hit=2232 read=4316 written=18
+    ->  Limit  (cost=1000.00..45917.71 rows=4298 width=4) (actual time=0.095..18.619 rows=10001 loops=1)
+          Buffers: shared hit=2232 read=4316 written=18
+          ->  Gather  (cost=1000.00..45917.71 rows=4298 width=4) (actual time=0.095..18.211 rows=10001 loops=1)
+                Workers Planned: 2
+                Workers Launched: 2
+                Buffers: shared hit=2232 read=4316 written=18
+                ->  Parallel Seq Scan on jobs  (cost=0.00..44487.91 rows=1791 width=4) (actual time=0.020..15.994 rows=3596 loops=3)
+                      Filter: ((finalized_at IS NOT NULL) AND (finalized_at < '2026-01-24 00:00:00+00'::timestamp with time zone) AND (state = ANY ('{succeeded,cancelled,discarded}'::text[])) AND (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 1))
+                      Rows Removed by Filter: 68323
+                      Buffers: shared hit=2232 read=4316 written=18
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.085 ms
+  Execution Time: 18.904 ms
+
+--- statement 8 ---
+SELECT finalized_at FROM jobs WHERE state = 'succeeded' AND finalized_at IS NOT NULL AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 2 ORDER BY finalized_at LIMIT 1
+
+plan:
+  Limit  (cost=0.43..30.27 rows=1 width=8) (actual time=0.015..0.015 rows=1 loops=1)
+    Buffers: shared hit=4
+    ->  Index Scan using jobs_finished on jobs  (cost=0.43..160268.68 rows=5371 width=8) (actual time=0.014..0.014 rows=1 loops=1)
+          Index Cond: (state = 'succeeded'::text)
+          Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 2)
+          Buffers: shared hit=4
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.133 ms
+  Execution Time: 0.024 ms
+
+--- statement 9 ---
+SELECT finalized_at FROM jobs WHERE state = 'cancelled' AND finalized_at IS NOT NULL AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 2 ORDER BY finalized_at LIMIT 1
+
+plan:
+  Limit  (cost=0.43..6.49 rows=1 width=8) (actual time=0.011..0.011 rows=0 loops=1)
+    Buffers: shared hit=3
+    ->  Index Scan using jobs_finished on jobs  (cost=0.43..6.49 rows=1 width=8) (actual time=0.011..0.011 rows=0 loops=1)
+          Index Cond: (state = 'cancelled'::text)
+          Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 2)
+          Buffers: shared hit=3
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.051 ms
+  Execution Time: 0.016 ms
+
+--- statement 10 ---
+SELECT finalized_at FROM jobs WHERE state = 'discarded' AND finalized_at IS NOT NULL AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 2 ORDER BY finalized_at LIMIT 1
+
+plan:
+  Limit  (cost=0.43..323.16 rows=1 width=8) (actual time=7.838..7.838 rows=0 loops=1)
+    Buffers: shared hit=11765
+    ->  Index Scan using jobs_finished on jobs  (cost=0.43..36791.39 rows=114 width=8) (actual time=7.838..7.838 rows=0 loops=1)
+          Index Cond: (state = 'discarded'::text)
+          Filter: (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 2)
+          Rows Removed by Filter: 22000
+          Buffers: shared hit=11765
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.030 ms
+  Execution Time: 7.841 ms
+
+--- statement 11 ---
+SELECT count(*) FROM (SELECT 1 FROM jobs WHERE state IN ('succeeded','cancelled','discarded') AND finalized_at IS NOT NULL AND finalized_at < '2026-01-17 00:00:00' AND CASE WHEN kind = 'kind-7' THEN 1 WHEN state = 'discarded' THEN 0 ELSE 2 END = 2 LIMIT 10001) AS capped
+
+plan:
+  Aggregate  (cost=45843.41..45843.42 rows=1 width=8) (actual time=3.054..3.644 rows=1 loops=1)
+    Buffers: shared hit=130 read=234 written=22
+    ->  Limit  (cost=1000.00..45803.91 rows=3160 width=4) (actual time=0.091..3.388 rows=10001 loops=1)
+          Buffers: shared hit=130 read=234 written=22
+          ->  Gather  (cost=1000.00..45803.91 rows=3160 width=4) (actual time=0.090..2.979 rows=10001 loops=1)
+                Workers Planned: 2
+                Workers Launched: 2
+                Buffers: shared hit=130 read=234 written=22
+                ->  Parallel Seq Scan on jobs  (cost=0.00..44487.91 rows=1317 width=4) (actual time=0.026..1.040 rows=3586 loops=3)
+                      Filter: ((finalized_at IS NOT NULL) AND (finalized_at < '2026-01-17 00:00:00+00'::timestamp with time zone) AND (state = ANY ('{succeeded,cancelled,discarded}'::text[])) AND (CASE WHEN (kind = 'kind-7'::text) THEN 1 WHEN (state = 'discarded'::text) THEN 0 ELSE 2 END = 2))
+                      Rows Removed by Filter: 270
+                      Buffers: shared hit=130 read=234 written=22
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.096 ms
+  Execution Time: 3.664 ms
+
+
+=== Retention pass with two rules, 3 batches (rolled back) ===
+
+--- statement 1 ---
+SELECT id FROM jobs WHERE state IN ('succeeded','cancelled','discarded') AND finalized_at IS NOT NULL AND CASE WHEN kind = 'kind-7' THEN finalized_at < '2026-01-24 00:00:00' WHEN state = 'discarded' THEN finalized_at < '2025-11-02 00:00:00' ELSE finalized_at < '2026-01-17 00:00:00' END ORDER BY id L… (309 characters)
+
+plan:
+  Limit  (cost=0.43..231.34 rows=1000 width=36) (actual time=0.008..0.295 rows=1000 loops=1)
+    Buffers: shared hit=41
+    ->  Index Scan using jobs_pkey on jobs  (cost=0.43..126662.13 rows=548531 width=36) (actual time=0.007..0.254 rows=1000 loops=1)
+          Filter: ((finalized_at IS NOT NULL) AND (state = ANY ('{succeeded,cancelled,discarded}'::text[])) AND CASE WHEN (kind = 'kind-7'::text) THEN (finalized_at < '2026-01-24 00:00:00+00'::timestamp with time zone) WHEN (state = 'discarded'::text) THEN (finalized_at < '2025-11-02 00:00:00+00'::timestamp with time zone) ELSE (finalized_at < '2026-01-17 00:00:00+00'::timestamp with time zone) END)
+          Rows Removed by Filter: 20
+          Buffers: shared hit=41
+  Planning:
+    Buffers: shared hit=3
+  Planning Time: 0.091 ms
+  Execution Time: 0.323 ms
+
+--- statement 2 ---
+SELECT finished_at, id FROM job_runs WHERE job_id IN ('019b76d9-c7c0-7000-8000-000000000001','019b76d9-d1e0-7000-8000-000000000002','019b76d9-dc00-7000-8000-000000000003','019b76d9-e620-7000-8000-000000000004','019b76d9-f040-7000-8000-000000000005','019b76d9-fa60-7000-8000-000000000006','019b76da-04… (39082 characters)
+
+plan:
+  Index Scan using job_runs_job_attempt on job_runs  (cost=0.43..6488.27 rows=1000 width=46) (actual time=0.762..1.296 rows=1000 loops=1)
+    Index Cond: (job_id = ANY ('{019b76d9-c7c0-7000-8000-000000000001,019b76d9-d1e0-7000-8000-000000000002,019b76d9-dc00-7000-8000-000000000003,019b76d9-e620-7000-8000-000000000004,019b76d9-f040-7000-8000-000000000005,019b76d9-fa60-7000-8000-000000000006,019b76da-0480-7000-8000-000000000007,019b76da… (37044 characters)
+    Filter: (finished_at IS NOT NULL)
+    Buffers: shared hit=41
+  Planning Time: 0.219 ms
+  Execution Time: 1.320 ms
+
+--- statement 3 ---
+SELECT id FROM jobs WHERE state IN ('succeeded','cancelled','discarded') AND finalized_at IS NOT NULL AND CASE WHEN kind = 'kind-7' THEN finalized_at < '2026-01-24 00:00:00' WHEN state = 'discarded' THEN finalized_at < '2025-11-02 00:00:00' ELSE finalized_at < '2026-01-17 00:00:00' END AND id > '019… (357 characters)
+
+plan:
+  Limit  (cost=0.43..236.68 rows=1000 width=36) (actual time=0.012..0.301 rows=1000 loops=1)
+    Buffers: shared hit=42
+    ->  Index Scan using jobs_pkey on jobs  (cost=0.43..128950.35 rows=545803 width=36) (actual time=0.012..0.264 rows=1000 loops=1)
+          Index Cond: (id > '019b7702-1520-7000-8000-0000000003fc'::text)
+          Filter: ((finalized_at IS NOT NULL) AND (state = ANY ('{succeeded,cancelled,discarded}'::text[])) AND CASE WHEN (kind = 'kind-7'::text) THEN (finalized_at < '2026-01-24 00:00:00+00'::timestamp with time zone) WHEN (state = 'discarded'::text) THEN (finalized_at < '2025-11-02 00:00:00+00'::timestamp with time zone) ELSE (finalized_at < '2026-01-17 00:00:00+00'::timestamp with time zone) END)
+          Rows Removed by Filter: 20
+          Buffers: shared hit=42
+  Planning:
+    Buffers: shared hit=8
+  Planning Time: 0.084 ms
+  Execution Time: 0.327 ms
+
+--- statement 4 ---
+SELECT finished_at, id FROM job_runs WHERE job_id IN ('019b7702-1f40-7000-8000-0000000003fd','019b7702-2960-7000-8000-0000000003fe','019b7702-3380-7000-8000-0000000003ff','019b7702-3da0-7000-8000-000000000400','019b7702-47c0-7000-8000-000000000401','019b7702-51e0-7000-8000-000000000402','019b7702-5c… (39082 characters)
+
+plan:
+  Index Scan using job_runs_job_attempt on job_runs  (cost=0.43..6488.27 rows=1000 width=46) (actual time=0.761..1.375 rows=1000 loops=1)
+    Index Cond: (job_id = ANY ('{019b7702-1f40-7000-8000-0000000003fd,019b7702-2960-7000-8000-0000000003fe,019b7702-3380-7000-8000-0000000003ff,019b7702-3da0-7000-8000-000000000400,019b7702-47c0-7000-8000-000000000401,019b7702-51e0-7000-8000-000000000402,019b7702-5c00-7000-8000-000000000403,019b7702… (37044 characters)
+    Filter: (finished_at IS NOT NULL)
+    Buffers: shared hit=44
+  Planning Time: 0.227 ms
+  Execution Time: 1.405 ms
+
+--- statement 5 ---
+SELECT id FROM jobs WHERE state IN ('succeeded','cancelled','discarded') AND finalized_at IS NOT NULL AND CASE WHEN kind = 'kind-7' THEN finalized_at < '2026-01-24 00:00:00' WHEN state = 'discarded' THEN finalized_at < '2025-11-02 00:00:00' ELSE finalized_at < '2026-01-17 00:00:00' END AND id > '019… (357 characters)
+
+plan:
+  Limit  (cost=0.43..236.69 rows=1000 width=36) (actual time=0.015..0.303 rows=1000 loops=1)
+    Buffers: shared hit=42
+    ->  Index Scan using jobs_pkey on jobs  (cost=0.43..128950.28 rows=545802 width=36) (actual time=0.015..0.264 rows=1000 loops=1)
+          Index Cond: (id > '019b772a-6ca0-7000-8000-0000000007f8'::text)
+          Filter: ((finalized_at IS NOT NULL) AND (state = ANY ('{succeeded,cancelled,discarded}'::text[])) AND CASE WHEN (kind = 'kind-7'::text) THEN (finalized_at < '2026-01-24 00:00:00+00'::timestamp with time zone) WHEN (state = 'discarded'::text) THEN (finalized_at < '2025-11-02 00:00:00+00'::timestamp with time zone) ELSE (finalized_at < '2026-01-17 00:00:00+00'::timestamp with time zone) END)
+          Rows Removed by Filter: 20
+          Buffers: shared hit=42
+  Planning:
+    Buffers: shared hit=8
+  Planning Time: 0.102 ms
+  Execution Time: 0.330 ms
+
+--- statement 6 ---
+SELECT finished_at, id FROM job_runs WHERE job_id IN ('019b772a-76c0-7000-8000-0000000007f9','019b772a-80e0-7000-8000-0000000007fa','019b772a-8b00-7000-8000-0000000007fb','019b772a-9520-7000-8000-0000000007fc','019b772a-9f40-7000-8000-0000000007fd','019b772a-a960-7000-8000-0000000007fe','019b772a-b3… (39082 characters)
+
+plan:
+  Index Scan using job_runs_job_attempt on job_runs  (cost=0.43..6488.27 rows=1000 width=46) (actual time=0.699..1.287 rows=1000 loops=1)
+    Index Cond: (job_id = ANY ('{019b772a-76c0-7000-8000-0000000007f9,019b772a-80e0-7000-8000-0000000007fa,019b772a-8b00-7000-8000-0000000007fb,019b772a-9520-7000-8000-0000000007fc,019b772a-9f40-7000-8000-0000000007fd,019b772a-a960-7000-8000-0000000007fe,019b772a-b380-7000-8000-0000000007ff,019b772a… (37044 characters)
+    Filter: (finished_at IS NOT NULL)
+    Buffers: shared hit=43
+  Planning Time: 0.213 ms
+  Execution Time: 1.310 ms
+
+
+=== Rollup pass, caught up ===
+
+
+=== BackfillRunFinishes, none to log ===
+
+--- statement 1 ---
+SELECT r.id FROM job_runs r WHERE r.kind = '' AND r.finished_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM job_run_finishes f WHERE f.finished_at = r.finished_at AND f.run_id = r.id) LIMIT 1
+
+plan:
+  Limit  (cost=1000.43..38842.63 rows=1 width=38) (actual time=39.629..40.238 rows=0 loops=1)
+    Buffers: shared hit=939 read=31169
+    ->  Nested Loop Anti Join  (cost=1000.43..38842.63 rows=1 width=38) (actual time=39.628..40.238 rows=0 loops=1)
+          Buffers: shared hit=939 read=31169
+          ->  Gather  (cost=1000.00..38838.17 rows=1 width=46) (actual time=39.628..40.237 rows=0 loops=1)
+                Workers Planned: 2
+                Workers Launched: 2
+                Buffers: shared hit=939 read=31169
+                ->  Parallel Seq Scan on job_runs r  (cost=0.00..37838.07 rows=1 width=46) (actual time=38.026..38.026 rows=0 loops=3)
+                      Filter: ((finished_at IS NOT NULL) AND (kind = ''::text))
+                      Rows Removed by Filter: 366733
+                      Buffers: shared hit=939 read=31169
+          ->  Index Only Scan using job_run_finishes_pkey on job_run_finishes f  (cost=0.43..4.45 rows=1 width=47) (never executed)
+                Index Cond: ((finished_at = r.finished_at) AND (run_id = r.id))
+                Heap Fetches: 0
+  Planning:
+    Buffers: shared hit=11 read=7
+  Planning Time: 0.186 ms
+  Execution Time: 40.251 ms
+
+
+=== Roll up one hour (~1.4k runs) ===
+
+--- statement 1 ---
+SELECT covered_from_unix, covered_to_unix, retain_from_unix, version FROM job_stats_progress WHERE id = 1
+
+plan:
+  Index Scan using job_stats_progress_pkey on job_stats_progress  (cost=0.15..8.17 rows=1 width=32) (actual time=0.003..0.003 rows=1 loops=1)
+    Index Cond: (id = 1)
+    Buffers: shared hit=2
+  Planning Time: 0.018 ms
+  Execution Time: 0.006 ms
+
+--- statement 2 ---
+SELECT t.kind, t.queue, t.id, t.outcome, t.sup, t.job_state, t.duration_ms, t.queue_wait_ms, t.cost_micros, t.finished_at, t.error_class, t.error_fingerprint, t.error_message FROM (SELECT CASE WHEN r.kind = '' THEN COALESCE((SELECT j.kind FROM jobs j WHERE j.id = r.job_id), '(unknown)') ELSE r.kind … (1211 characters)
+
+plan:
+  Nested Loop  (cost=0.85..46620.72 rows=1393 width=236) (actual time=0.019..11.038 rows=1389 loops=1)
+    Buffers: shared hit=5572
+    ->  Index Only Scan using job_run_finishes_pkey on job_run_finishes f  (cost=0.43..80.29 rows=1393 width=47) (actual time=0.005..0.074 rows=1389 loops=1)
+          Index Cond: ((finished_at >= '2026-01-21 09:00:00+00'::timestamp with time zone) AND (finished_at < '2026-01-21 10:00:00+00'::timestamp with time zone))
+          Heap Fetches: 0
+          Buffers: shared hit=16
+    ->  Index Scan using job_runs_pkey on job_runs r  (cost=0.43..8.06 rows=1 width=208) (actual time=0.008..0.008 rows=1 loops=1389)
+          Index Cond: (id = f.run_id)
+          Buffers: shared hit=5556
+    SubPlan 1
+      ->  Index Scan using jobs_pkey on jobs j  (cost=0.43..8.45 rows=1 width=7) (never executed)
+            Index Cond: (id = r.job_id)
+    SubPlan 2
+      ->  Index Scan using jobs_pkey on jobs j_1  (cost=0.43..8.45 rows=1 width=7) (never executed)
+            Index Cond: (id = r.job_id)
+    SubPlan 3
+      ->  Index Scan using jobs_pkey on jobs j_2  (cost=0.43..8.45 rows=1 width=32) (never executed)
+            Index Cond: (id = r.job_id)
+  Planning:
+    Buffers: shared hit=18
+  Planning Time: 0.198 ms
+  Execution Time: 11.080 ms
+
+--- statement 3 ---
+SELECT kind, queue, count(*) FROM jobs WHERE id >= '019bdfc8-3a80-0000-0000-000000000000' AND id < '019bdfff-2900-0000-0000-000000000000' GROUP BY kind, queue
+
+plan:
+  GroupAggregate  (cost=8.46..8.48 rows=1 width=22) (actual time=1.539..1.674 rows=60 loops=1)
+    Group Key: kind, queue
+    Buffers: shared hit=56
+    ->  Sort  (cost=8.46..8.46 rows=1 width=14) (actual time=1.534..1.564 rows=1389 loops=1)
+          Sort Key: kind, queue
+          Sort Method: quicksort  Memory: 94kB
+          Buffers: shared hit=56
+          ->  Index Scan using jobs_pkey on jobs  (cost=0.43..8.45 rows=1 width=14) (actual time=0.042..0.216 rows=1389 loops=1)
+                Index Cond: ((id >= '019bdfc8-3a80-0000-0000-000000000000'::text) AND (id < '019bdfff-2900-0000-0000-000000000000'::text))
+                Buffers: shared hit=56
+  Planning:
+    Buffers: shared hit=6
+  Planning Time: 0.071 ms
+  Execution Time: 1.682 ms
+
+--- statement 4 ---
+SELECT pg_advisory_xact_lock(1718385015, 491385)
+
+plan:
+  Result  (cost=0.00..0.01 rows=1 width=4) (actual time=0.001..0.001 rows=1 loops=1)
+  Planning Time: 0.003 ms
+  Execution Time: 0.002 ms
+
+--- statement 5 ---
+SELECT covered_from_unix, covered_to_unix, retain_from_unix, version FROM job_stats_progress WHERE id = 1
+
+plan:
+  Index Scan using job_stats_progress_pkey on job_stats_progress  (cost=0.15..8.17 rows=1 width=32) (actual time=0.003..0.003 rows=1 loops=1)
+    Index Cond: (id = 1)
+    Buffers: shared hit=2
+  Planning Time: 0.009 ms
+  Execution Time: 0.006 ms
+
+
+=== Roll up one hour of 100k runs ===
+
+--- statement 1 ---
+SELECT covered_from_unix, covered_to_unix, retain_from_unix, version FROM job_stats_progress WHERE id = 1
+
+plan:
+  Index Scan using job_stats_progress_pkey on job_stats_progress  (cost=0.15..8.17 rows=1 width=32) (actual time=0.003..0.003 rows=1 loops=1)
+    Index Cond: (id = 1)
+    Buffers: shared hit=2
+  Planning Time: 0.014 ms
+  Execution Time: 0.006 ms
+
+--- statement 2 ---
+SELECT t.kind, t.queue, t.id, t.outcome, t.sup, t.job_state, t.duration_ms, t.queue_wait_ms, t.cost_micros, t.finished_at, t.error_class, t.error_fingerprint, t.error_message FROM (SELECT CASE WHEN r.kind = '' THEN COALESCE((SELECT j.kind FROM jobs j WHERE j.id = r.job_id), '(unknown)') ELSE r.kind … (1211 characters)
+
+plan:
+  Gather  (cost=5870.51..2301214.28 rows=88675 width=236) (actual time=47.530..104.158 rows=101388 loops=1)
+    Workers Planned: 2
+    Workers Launched: 2
+    Buffers: shared hit=252 read=33458
+    ->  Parallel Hash Join  (cost=4870.51..43435.53 rows=36948 width=216) (actual time=45.959..91.538 rows=33796 loops=3)
+          Hash Cond: (r.id = f.run_id)
+          Buffers: shared hit=252 read=33458
+          ->  Parallel Seq Scan on job_runs r  (cost=0.00..36692.05 rows=458405 width=208) (actual time=0.006..23.669 rows=366733 loops=3)
+                Buffers: shared hit=132 read=31976
+          ->  Parallel Hash  (cost=4408.66..4408.66 rows=36948 width=47) (actual time=11.406..11.406 rows=33796 loops=3)
+                Buckets: 131072  Batches: 1  Memory Usage: 9024kB
+                Buffers: shared hit=4 read=1482
+                ->  Parallel Index Only Scan using job_run_finishes_pkey on job_run_finishes f  (cost=0.43..4408.66 rows=36948 width=47) (actual time=0.050..7.273 rows=33796 loops=3)
+                      Index Cond: ((finished_at >= '2026-01-16 12:00:00+00'::timestamp with time zone) AND (finished_at < '2026-01-16 13:00:00+00'::timestamp with time zone))
+                      Heap Fetches: 0
+                      Buffers: shared hit=4 read=1482
+    SubPlan 1
+      ->  Index Scan using jobs_pkey on jobs j  (cost=0.43..8.45 rows=1 width=7) (never executed)
+            Index Cond: (id = r.job_id)
+    SubPlan 2
+      ->  Index Scan using jobs_pkey on jobs j_1  (cost=0.43..8.45 rows=1 width=7) (never executed)
+            Index Cond: (id = r.job_id)
+    SubPlan 3
+      ->  Index Scan using jobs_pkey on jobs j_2  (cost=0.43..8.45 rows=1 width=32) (never executed)
+            Index Cond: (id = r.job_id)
+  Planning:
+    Buffers: shared hit=18
+  Planning Time: 0.223 ms
+  Execution Time: 106.366 ms
+
+--- statement 3 ---
+SELECT kind, queue, count(*) FROM jobs WHERE id >= '019bc6ad-3a00-0000-0000-000000000000' AND id < '019bc6e4-2880-0000-0000-000000000000' GROUP BY kind, queue
+
+plan:
+  Finalize GroupAggregate  (cost=39557.91..39574.96 rows=66 width=22) (actual time=15.819..16.554 rows=61 loops=1)
+    Group Key: kind, queue
+    Buffers: shared hit=2155 read=2166 written=1
+    ->  Gather Merge  (cost=39557.91..39573.31 rows=132 width=22) (actual time=15.813..16.522 rows=183 loops=1)
+          Workers Planned: 2
+          Workers Launched: 2
+          Buffers: shared hit=2155 read=2166 written=1
+          ->  Sort  (cost=38557.89..38558.05 rows=66 width=22) (actual time=14.067..14.069 rows=61 loops=3)
+                Sort Key: kind, queue
+                Sort Method: quicksort  Memory: 27kB
+                Buffers: shared hit=2155 read=2166 written=1
+                Worker 0:  Sort Method: quicksort  Memory: 27kB
+                Worker 1:  Sort Method: quicksort  Memory: 27kB
+                ->  Partial HashAggregate  (cost=38555.23..38555.89 rows=66 width=22) (actual time=13.959..13.963 rows=61 loops=3)
+                      Group Key: kind, queue
+                      Batches: 1  Memory Usage: 24kB
+                      Buffers: shared hit=2139 read=2166 written=1
+                      Worker 0:  Batches: 1  Memory Usage: 24kB
+                      Worker 1:  Batches: 1  Memory Usage: 24kB
+                      ->  Parallel Bitmap Heap Scan on jobs  (cost=4093.75..38245.07 rows=41355 width=14) (actual time=5.841..9.083 rows=33241 loops=3)
+                            Recheck Cond: ((id >= '019bc6ad-3a00-0000-0000-000000000000'::text) AND (id < '019bc6e4-2880-0000-0000-000000000000'::text))
+                            Heap Blocks: exact=1074
+                            Buffers: shared hit=2139 read=2166 written=1
+                            ->  Bitmap Index Scan on jobs_pkey  (cost=0.00..4068.94 rows=99251 width=0) (actual time=7.165..7.165 rows=99723 loops=1)
+                                  Index Cond: ((id >= '019bc6ad-3a00-0000-0000-000000000000'::text) AND (id < '019bc6e4-2880-0000-0000-000000000000'::text))
+                                  Buffers: shared hit=1 read=1280
+  Planning:
+    Buffers: shared hit=6
+  Planning Time: 0.124 ms
+  Execution Time: 16.573 ms
+
+--- statement 4 ---
+SELECT pg_advisory_xact_lock(1718385015, 491268)
+
+plan:
+  Result  (cost=0.00..0.01 rows=1 width=4) (actual time=0.001..0.001 rows=1 loops=1)
+  Planning Time: 0.010 ms
+  Execution Time: 0.005 ms
+
+--- statement 5 ---
+SELECT covered_from_unix, covered_to_unix, retain_from_unix, version FROM job_stats_progress WHERE id = 1
+
+plan:
+  Index Scan using job_stats_progress_pkey on job_stats_progress  (cost=0.15..8.17 rows=1 width=32) (actual time=0.006..0.007 rows=1 loops=1)
+    Index Cond: (id = 1)
+    Buffers: shared hit=2
+  Planning Time: 0.027 ms
+  Execution Time: 0.016 ms
