@@ -66,6 +66,18 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"replay.go activeKeyHeld": {
 			unscoped: "jobs_unique_active_key has no deleted_at condition, so a soft-deleted holder still blocks",
 		},
+		"retention.go deleteFinishedBatch": {
+			unscoped: "retention reclaims storage: a soft-deleted finished job is pruned too, so its history does not orphan",
+		},
+		"retention.go deleteJobRowsOn": {
+			unscoped: "a hard delete of jobs already chosen, soft-deleted ones included; never a soft delete",
+		},
+		"retention_status.go retentionDue": {
+			unscoped: "it counts what a retention pass would delete, which includes soft-deleted jobs",
+		},
+		"retention_status.go retentionOldest": {
+			unscoped: "it reports what a retention pass would delete, which includes soft-deleted jobs",
+		},
 		"runner.go Runner.pendingCount": {filters: true},
 		"seed.go seedJobSQL": {
 			unscoped: "a soft-deleted job's history can still be seeded, as before the executor path",

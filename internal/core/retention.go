@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -126,44 +127,37 @@ func retentionRuleOrder(rules []RetentionRule) []int {
 	return out
 }
 
-// retentionCase builds a CASE over a job's kind and state that yields then(i)
-// for the most specific rule i matching the job (retentionRuleOrder), and
-// otherwise for a job no rule matches. Each branch is SQL with its bound
-// values. Without rules it is otherwise alone, since a CASE needs a WHEN.
+// retentionCase writes, binding its values on a in text order, a CASE over a
+// job's kind and state that yields then(a, i) for the most specific rule i
+// matching the job (retentionRuleOrder), and otherwise(a) for a job no rule
+// matches. Without rules it is otherwise(a) alone, since a CASE needs a WHEN.
 func retentionCase(
-	rules []RetentionRule, then func(i int) (string, []any), otherwise string, otherwiseArgs ...any,
-) (string, []any) {
+	a *sqlArgs, rules []RetentionRule, then func(a *sqlArgs, i int) string, otherwise func(a *sqlArgs) string,
+) string {
 	if len(rules) == 0 {
-		return otherwise, otherwiseArgs
+		return otherwise(a)
 	}
-	var (
-		b    strings.Builder
-		args []any
-	)
+	var b strings.Builder
 	b.WriteString("CASE")
 	for _, i := range retentionRuleOrder(rules) {
 		r := rules[i]
 		switch {
 		case r.Kind != "" && r.State != "":
-			b.WriteString(" WHEN kind = ? AND state = ?")
-			args = append(args, r.Kind, string(r.State))
+			b.WriteString(" WHEN kind = " + a.bind(r.Kind) + " AND state = " + a.bind(string(r.State)))
 		case r.Kind != "":
-			b.WriteString(" WHEN kind = ?")
-			args = append(args, r.Kind)
+			b.WriteString(" WHEN kind = " + a.bind(r.Kind))
 		default:
-			b.WriteString(" WHEN state = ?")
-			args = append(args, string(r.State))
+			b.WriteString(" WHEN state = " + a.bind(string(r.State)))
 		}
-		sql, thenArgs := then(i)
-		b.WriteString(" THEN " + sql)
-		args = append(args, thenArgs...)
+		b.WriteString(" THEN " + then(a, i))
 	}
-	b.WriteString(" ELSE " + otherwise + " END")
-	return b.String(), append(args, otherwiseArgs...)
+	b.WriteString(" ELSE " + otherwise(a) + " END")
+	return b.String()
 }
 
 // retentionCutoff returns the predicate a retention batch selects terminal
-// jobs with: finalized before olderThan, or, with rules, before the cutoff the
+// jobs with, as a function that writes it binding its values on a statement's
+// arguments: finalized before olderThan, or, with rules, before the cutoff the
 // most specific matching rule gives, each rule's cutoff now minus its MaxAge
 // and capped by capAt. Without rules it is exactly the single comparison.
 //
@@ -174,13 +168,13 @@ func retentionCase(
 // either dialect.
 func retentionCutoff(
 	now, olderThan time.Time, rules []RetentionRule, capAt func(time.Time) time.Time,
-) (string, []any) {
-	if len(rules) == 0 {
-		return "finalized_at < ?", []any{olderThan}
+) func(a *sqlArgs) string {
+	otherwise := func(a *sqlArgs) string { return "finalized_at < " + a.bind(olderThan) }
+	return func(a *sqlArgs) string {
+		return retentionCase(a, rules, func(a *sqlArgs, i int) string {
+			return "finalized_at < " + a.bind(capAt(now.Add(-rules[i].MaxAge)))
+		}, otherwise)
 	}
-	return retentionCase(rules, func(i int) (string, []any) {
-		return "finalized_at < ?", []any{capAt(now.Add(-rules[i].MaxAge))}
-	}, "finalized_at < ?", olderThan)
 }
 
 // batchSize resolves the configured batch size, applying the default for a
@@ -212,8 +206,9 @@ func DeleteFinishedJobs(ctx context.Context, db *gorm.DB, olderThan time.Time) (
 // across every batch.
 //
 // The delete is hard, not soft: jobs is soft-deletable, but retention reclaims
-// storage, so it bypasses the soft-delete scope (Unscoped). Soft-deleted
-// terminal jobs are purged too, so their audit rows do not orphan.
+// storage, so its statements reach past the soft-delete scope: soft-deleted
+// terminal jobs are selected and purged too, so their audit rows do not
+// orphan.
 //
 // # Delete order is contractual
 //
@@ -281,7 +276,7 @@ func DeleteFinishedJobsWithOptions(
 	if len(opts.Rules) > 0 {
 		now = models.ClockFrom(ctx).Now(ctx).In(olderThan.Location())
 	}
-	cutoff, cutoffArgs := retentionCutoff(now, olderThan, opts.Rules, capAt)
+	cutoff := retentionCutoff(now, olderThan, opts.Rules, capAt)
 	batchSize := opts.batchSize()
 	var (
 		deleted int64
@@ -296,7 +291,7 @@ func DeleteFinishedJobsWithOptions(
 				"flywheel: delete finished jobs cancelled after %d deleted: %w", deleted, err,
 			)
 		}
-		n, last, err := deleteFinishedBatch(ctx, db, cutoff, cutoffArgs, cursor, batchSize)
+		n, last, err := deleteFinishedBatch(ctx, db, cutoff, cursor, batchSize)
 		deleted += n
 		if err != nil {
 			return deleted, err
@@ -312,8 +307,11 @@ func DeleteFinishedJobsWithOptions(
 
 // deleteFinishedBatch removes one bounded batch inside a single transaction,
 // reporting how many jobs it deleted and the last id it saw — the cursor for the
-// next batch. cutoff, with its bound values, is the finalized_at predicate
-// retentionCutoff built.
+// next batch. cutoff writes the finalized_at predicate retentionCutoff built.
+//
+// The transaction is one GORM begins on db (gormTx), so a SQLite DSN's
+// _txlock=immediate takes the write lock at its BEGIN, or a savepoint when db is
+// a transaction already. Its statements run on the executor.
 //
 // An empty last id means the batch selected no rows, which is how the caller
 // detects exhaustion. It is distinct from a zero count: a batch can select rows
@@ -326,36 +324,34 @@ func DeleteFinishedJobsWithOptions(
 // create it as text, so a sentinel comparison would work everywhere the library
 // tests itself and fail on a schema it never builds.
 func deleteFinishedBatch(
-	ctx context.Context, db *gorm.DB, cutoff string, cutoffArgs []any, cursor string, limit int,
+	ctx context.Context, db *gorm.DB, cutoff func(a *sqlArgs) string, cursor string, limit int,
 ) (int64, string, error) {
 	var (
 		deleted int64
 		last    string
 	)
-	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		query := tx.Unscoped().Model(&jobRow{}).
-			Where(
-				"state IN ? AND finalized_at IS NOT NULL AND "+cutoff,
-				append([]any{terminalStateStrings()}, cutoffArgs...)...,
-			)
+	err := gormTx(ctx, db, func(ex Executor) error {
+		// Every terminal job, soft-deleted ones included: retention reclaims
+		// storage.
+		var a sqlArgs
+		query := `SELECT id FROM jobs WHERE state IN ` + a.bindList(terminalStateStrings()) +
+			` AND finalized_at IS NOT NULL AND ` + cutoff(&a)
 		if cursor != "" {
-			query = query.Where("id > ?", cursor)
+			query += ` AND id > ` + a.bind(cursor)
 		}
-
-		var ids []string
-		if err := query.Order("id").Limit(limit).
-			Pluck("id", &ids).Error; err != nil {
+		ids, err := queryStrings(ctx, ex, query+` ORDER BY id LIMIT `+strconv.Itoa(limit), a.vals...)
+		if err != nil {
 			return fmt.Errorf("flywheel: find finished jobs: %w", err)
 		}
 		if len(ids) == 0 {
 			return nil
 		}
-		n, err := deleteJobRows(tx, ids)
+		n, err := deleteJobRowsOn(ctx, ex, ids)
 		if err != nil {
 			return err
 		}
 		deleted = n
-		// Pluck ordered by id, so the last element is the batch's high-water mark.
+		// The ids came ordered by id, so the last is the batch's high-water mark.
 		last = ids[len(ids)-1]
 		return nil
 	})
@@ -365,28 +361,43 @@ func deleteFinishedBatch(
 	return deleted, last, nil
 }
 
-// deleteJobRows hard-deletes the jobs in ids with their runs, on tx, in the
+// deleteJobRows is deleteJobRowsOn on tx's connection, for the callers that
+// still hold a GORM transaction: DeleteJob and a BulkJobs delete. Its
+// statements join tx and run on its context.
+func deleteJobRows(tx *gorm.DB, ids []string) (int64, error) {
+	ex, err := bridgeGORM(tx)
+	if err != nil {
+		return 0, err
+	}
+	return deleteJobRowsOn(tx.Statement.Context, ex, ids)
+}
+
+// deleteJobRowsOn hard-deletes the jobs in ids with their runs, on ex, in the
 // order DeleteFinishedJobsWithOptions' doc comment makes contractual: the runs'
 // job_run_finishes entries first, then the runs' captured lines, by job_id
 // (which job_run_logs_job serves), then the job_runs rows, then the jobs rows,
-// past the soft-delete scope (Unscoped). It reports how many jobs it deleted.
-// Retention, DeleteJob, and a BulkJobs delete all delete through it, so the
-// order lives in one place.
-func deleteJobRows(tx *gorm.DB, ids []string) (int64, error) {
-	if err := deleteRunFinishes(tx, ids); err != nil {
+// soft-deleted ones included. It reports how many jobs it deleted. Retention,
+// DeleteJob, and a BulkJobs delete all delete through it, so the order lives
+// in one place.
+func deleteJobRowsOn(ctx context.Context, ex Executor, ids []string) (int64, error) {
+	if err := deleteRunFinishes(ctx, ex, ids); err != nil {
 		return 0, err
 	}
-	if err := tx.Where("job_id IN ?", ids).Delete(&jobRunLogRow{}).Error; err != nil {
+	var a sqlArgs
+	if _, err := ex.Exec(ctx, `DELETE FROM job_run_logs WHERE job_id IN `+a.bindList(ids), a.vals...); err != nil {
 		return 0, fmt.Errorf("flywheel: delete finished job run logs: %w", err)
 	}
-	if err := tx.Where("job_id IN ?", ids).Delete(&jobRunRow{}).Error; err != nil {
+	a = sqlArgs{}
+	if _, err := ex.Exec(ctx, `DELETE FROM job_runs WHERE job_id IN `+a.bindList(ids), a.vals...); err != nil {
 		return 0, fmt.Errorf("flywheel: delete finished job runs: %w", err)
 	}
-	res := tx.Unscoped().Where("id IN ?", ids).Delete(&jobRow{})
-	if res.Error != nil {
-		return 0, fmt.Errorf("flywheel: delete finished jobs: %w", res.Error)
+	// Past the soft-delete scope: a soft-deleted job goes too, hard.
+	a = sqlArgs{}
+	n, err := ex.Exec(ctx, `DELETE FROM jobs WHERE id IN `+a.bindList(ids), a.vals...)
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: delete finished jobs: %w", err)
 	}
-	return res.RowsAffected, nil
+	return n, nil
 }
 
 // deleteRunFinishes deletes the job_run_finishes entries of the given jobs'
@@ -398,13 +409,9 @@ func deleteJobRows(tx *gorm.DB, ids []string) (int64, error) {
 // uuid, and PostgreSQL has no uuid = text operator for a log whose run_id came
 // from the runtime's text-typed model; a bound value takes whichever type the
 // column it is compared to has.
-func deleteRunFinishes(tx *gorm.DB, jobIDs []string) error {
-	var keys []struct {
-		FinishedAt time.Time
-		ID         string
-	}
-	if err := tx.Model(&jobRunRow{}).Select("finished_at, id").
-		Where("job_id IN ? AND finished_at IS NOT NULL", jobIDs).Scan(&keys).Error; err != nil {
+func deleteRunFinishes(ctx context.Context, ex Executor, jobIDs []string) error {
+	keys, err := runFinishKeys(ctx, ex, jobIDs)
+	if err != nil {
 		return fmt.Errorf("flywheel: read finished job run finishes: %w", err)
 	}
 	// Chunked, because a batch bounds jobs, not runs: a job snoozed or retried
@@ -412,15 +419,48 @@ func deleteRunFinishes(tx *gorm.DB, jobIDs []string) error {
 	// bind-parameter ceiling however many runs a batch's jobs carry.
 	for start := 0; start < len(keys); start += finishDeleteChunk {
 		chunk := keys[start:min(start+finishDeleteChunk, len(keys))]
-		tuples := make([][]any, len(chunk))
-		for i, k := range chunk {
-			tuples[i] = []any{k.FinishedAt, k.ID}
+		var b strings.Builder
+		b.WriteString(`DELETE FROM job_run_finishes WHERE (finished_at, run_id) IN (`)
+		writeValueRows(&b, len(chunk), 2)
+		b.WriteByte(')')
+		args := make([]any, 0, 2*len(chunk))
+		for _, k := range chunk {
+			args = append(args, k.FinishedAt, k.ID)
 		}
-		if err := tx.Where("(finished_at, run_id) IN ?", tuples).Delete(&jobRunFinishRow{}).Error; err != nil {
+		if _, err := ex.Exec(ctx, b.String(), args...); err != nil {
 			return fmt.Errorf("flywheel: delete finished job run finishes: %w", err)
 		}
 	}
 	return nil
+}
+
+// runFinishKey is one finished run's job_run_finishes key.
+type runFinishKey struct {
+	FinishedAt time.Time
+	ID         string
+}
+
+// runFinishKeys reads the finish-log keys of the finished runs of jobIDs.
+func runFinishKeys(ctx context.Context, ex Executor, jobIDs []string) ([]runFinishKey, error) {
+	var a sqlArgs
+	rows, err := ex.Query(ctx, `SELECT finished_at, id FROM job_runs WHERE job_id IN `+a.bindList(jobIDs)+
+		` AND finished_at IS NOT NULL`, a.vals...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var keys []runFinishKey
+	for rows.Next() {
+		var k runFinishKey
+		if err := rows.Scan(&k.FinishedAt, &k.ID); err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return keys, rows.Close()
 }
 
 // finishDeleteChunk is the number of finish-log keys deleted per statement:
