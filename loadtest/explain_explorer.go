@@ -396,14 +396,15 @@ func (r ExplorerExplainReport) Text() string {
 	}
 	b.WriteString("\n")
 	b.WriteString(
-		"\nEvery statement was captured from the flywheel call named above it through a recording GORM logger\n" +
-			"and explained verbatim with EXPLAIN (ANALYZE, BUFFERS), after VACUUM (ANALYZE). Latency is the wall\n" +
-			"time of the whole call as the median of 7 after a warm-up. \"with\" is measured with all four explorer\n" +
-			"indexes installed; \"without\" drops the one the shape is meant for, analyzes jobs, measures, and\n" +
-			"rebuilds it. A page is QueryJobs' default 50 items; access is the index each plan reads jobs through.\n" +
-			"The plans explain each statement with its values inlined. The timed calls bind them, as an application's\n" +
-			"driver does, so after five executions PostgreSQL may run a generic plan that does not know how common a\n" +
-			"value is: where a latency is far above its plan's execution time, that is the generic plan.\n\n",
+		"\nEvery statement was captured from the flywheel call named above it at the connection pool, where it\n" +
+			"leaves for the database, and explained verbatim with EXPLAIN (ANALYZE, BUFFERS), after VACUUM\n" +
+			"(ANALYZE). Latency is the wall time of the whole call as the median of 7 after a warm-up. \"with\" is\n" +
+			"measured with all four explorer indexes installed; \"without\" drops the one the shape is meant for,\n" +
+			"analyzes jobs, measures, and rebuilds it. A page is QueryJobs' default 50 items; access is the index\n" +
+			"each plan reads jobs through. The plans explain each statement with its values inlined. The timed\n" +
+			"calls bind them, as an application's driver does, so after five executions PostgreSQL may run a\n" +
+			"generic plan that does not know how common a value is: where a latency is far above its plan's\n" +
+			"execution time, that is the generic plan.\n\n",
 	)
 	fmt.Fprintf(&b, "%-46s %-18s %11s %11s  %-32s %s\n", "read", "index", "with", "without", "access with", "access without")
 	for _, read := range r.Reads {

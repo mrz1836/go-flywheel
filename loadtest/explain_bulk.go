@@ -243,7 +243,8 @@ type bulkRecorder struct {
 // LogMode is part of logger.Interface. The recorder has one mode.
 func (r *bulkRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
 
-// Info, Warn, and Error are discarded, as claimSQLRecorder discards them.
+// Info, Warn, and Error are discarded: this logger exists to capture SQL, and a
+// harness that printed GORM's chatter would bury the artifact it is writing.
 func (r *bulkRecorder) Info(context.Context, string, ...any)  {}
 func (r *bulkRecorder) Warn(context.Context, string, ...any)  {}
 func (r *bulkRecorder) Error(context.Context, string, ...any) {}
