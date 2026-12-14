@@ -510,27 +510,28 @@ func DeleteAuditEntriesWithOptions(
 	return deleted, nil
 }
 
-// deleteAuditBatch deletes, in one transaction, up to batchSize of the oldest
-// entries created before cutoff, reporting how many it deleted and how many it
-// selected, which tells the caller whether any are left.
+// deleteAuditBatch deletes, in one transaction GORM begins on db (gormTx), up
+// to batchSize of the oldest entries created before cutoff, reporting how many
+// it deleted and how many it selected, which tells the caller whether any are
+// left.
 func deleteAuditBatch(ctx context.Context, db *gorm.DB, cutoff time.Time, batchSize int) (int64, int, error) {
 	var (
 		deleted  int64
 		selected int
 	)
-	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var ids []string
-		if err := tx.Model(&jobAuditRow{}).Where("created_at < ?", cutoff).
-			Order("created_at, id").Limit(batchSize).Pluck("id", &ids).Error; err != nil {
+	err := gormTx(ctx, db, func(ex Executor) error {
+		ids, err := queryStrings(ctx, ex, `SELECT id FROM job_audit WHERE created_at < $1 ORDER BY created_at, id LIMIT `+
+			strconv.Itoa(batchSize), cutoff)
+		if err != nil {
 			return err
 		}
 		selected = len(ids)
 		if selected == 0 {
 			return nil
 		}
-		res := tx.Where("id IN ?", ids).Delete(&jobAuditRow{})
-		deleted = res.RowsAffected
-		return res.Error
+		var a sqlArgs
+		deleted, err = ex.Exec(ctx, `DELETE FROM job_audit WHERE id IN `+a.bindList(ids), a.vals...)
+		return err
 	})
 	if err != nil {
 		return 0, selected, err
