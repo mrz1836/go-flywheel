@@ -20,3 +20,16 @@ func TestJobTreeIsTheSameOnBothDialectsPostgres(t *testing.T) {
 		assert.Equal(t, liteWalks[w.name], pgWalks[w.name], w.name)
 	}
 }
+
+// TestJobTreeIsTheSameOnBothDialectsUUIDPostgres is the same comparison on a
+// PostgreSQL schema whose job id columns are uuid.
+func TestJobTreeIsTheSameOnBothDialectsUUIDPostgres(t *testing.T) {
+	t.Parallel()
+	pg := newPostgresUUIDDB(t)
+	lite := newDB(t)
+	pgWalks := walkTreeDialectFixture(t, pg, seedTreeDialectFixture(t, pg))
+	liteWalks := walkTreeDialectFixture(t, lite, seedTreeDialectFixture(t, lite))
+	for _, w := range treeDialectWalks {
+		assert.Equal(t, liteWalks[w.name], pgWalks[w.name], w.name)
+	}
+}
