@@ -2,11 +2,12 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // statsProgress is job_stats_progress's row in times (see jobStatsProgressRow):
@@ -27,39 +28,48 @@ func (p statsProgress) covers(h time.Time) bool { return !h.Before(p.From) && h.
 // unixHour turns a stored epoch-seconds hour back into a UTC time.
 func unixHour(sec int64) time.Time { return time.Unix(sec, 0).UTC() }
 
+// readStatsProgressSQL reads job_stats_progress's one row.
+const readStatsProgressSQL = `SELECT covered_from_unix, covered_to_unix, retain_from_unix, version ` +
+	`FROM job_stats_progress WHERE id = $1`
+
 // readStatsProgress reads job_stats_progress. ok is false when nothing has ever
 // written it — no rollup pass and no RebuildStats has run — and then nothing is
-// covered. It is one primary-key read.
+// covered. It is one primary-key read, on db's connection.
 func readStatsProgress(ctx context.Context, db *gorm.DB) (statsProgress, bool, error) {
-	rows, err := db.WithContext(ctx).Raw(`SELECT covered_from_unix, covered_to_unix, retain_from_unix, version `+
-		`FROM job_stats_progress WHERE id = ?`, statsProgressID).Rows()
+	ex, err := bridgeGORM(db)
 	if err != nil {
 		return statsProgress{}, false, fmt.Errorf("read stats progress: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return statsProgress{}, false, fmt.Errorf("read stats progress: %w", err)
-		}
+	var from, to, retain, version int64
+	err = ex.QueryRow(ctx, readStatsProgressSQL, statsProgressID).Scan(&from, &to, &retain, &version)
+	if errors.Is(err, sql.ErrNoRows) {
 		return statsProgress{}, false, nil
 	}
-	var from, to, retain, version int64
-	if err := rows.Scan(&from, &to, &retain, &version); err != nil {
+	if err != nil {
 		return statsProgress{}, false, fmt.Errorf("read stats progress: %w", err)
 	}
 	return statsProgress{From: unixHour(from), To: unixHour(to), RetainFrom: unixHour(retain), Version: version},
 		true, nil
 }
 
+// ensureStatsProgressSQL creates job_stats_progress's row, version 1, unless it
+// exists.
+const ensureStatsProgressSQL = `INSERT INTO job_stats_progress ` +
+	`(id, covered_from_unix, covered_to_unix, retain_from_unix, version, updated_at) ` +
+	`VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`
+
 // ensureStatsProgress creates job_stats_progress's row, covering nothing and
-// anchored at hour, unless it exists. Every writer that extends the range calls
-// it first: a range step is an UPDATE, which needs the row to be there.
+// anchored at hour, unless it exists; an existing row, its updated_at included,
+// is left as it is. Every writer that extends the range calls it first: a range
+// step is an UPDATE, which needs the row to be there. It is one statement,
+// committed on its own unless db is a transaction.
 func ensureStatsProgress(ctx context.Context, db *gorm.DB, hour, now time.Time) error {
-	row := jobStatsProgressRow{
-		ID: statsProgressID, CoveredFromUnix: hour.Unix(), CoveredToUnix: hour.Unix(), RetainFromUnix: hour.Unix(),
-		Version: 1, UpdatedAt: now.UTC(),
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return fmt.Errorf("create stats progress: %w", err)
 	}
-	if err := db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+	h := hour.Unix()
+	if _, err := ex.Exec(ctx, ensureStatsProgressSQL, statsProgressID, h, h, h, 1, now.UTC()); err != nil {
 		return fmt.Errorf("create stats progress: %w", err)
 	}
 	return nil
@@ -88,18 +98,23 @@ func stepUp(from, to time.Time) coverageStep { return coverageStep{upFrom: from,
 // stepDown is the step that extends the lower edge across [from, to).
 func stepDown(from, to time.Time) coverageStep { return coverageStep{downFrom: from, downTo: to} }
 
-// applyCoverageStep applies step in tx and bumps the version. It is also the
-// version bump alone, for a write inside the range, with a zero step: a zero
-// step's spans are empty, so neither edge can match it. When the row does not
-// exist it changes nothing.
-func applyCoverageStep(tx *gorm.DB, step coverageStep, now time.Time) error {
-	err := tx.Exec(`UPDATE job_stats_progress SET `+
-		`covered_to_unix = CASE WHEN covered_to_unix >= ? AND covered_to_unix < ? THEN ? ELSE covered_to_unix END, `+
-		`covered_from_unix = CASE WHEN covered_from_unix > ? AND covered_from_unix <= ? THEN ? ELSE covered_from_unix END, `+
-		`version = version + 1, updated_at = ? WHERE id = ?`,
+// applyCoverageStepSQL extends either edge of the covered range across a step
+// (coverageStep) and bumps the version.
+const applyCoverageStepSQL = `UPDATE job_stats_progress SET ` +
+	`covered_to_unix = CASE WHEN covered_to_unix >= $1 AND covered_to_unix < $2 THEN $3 ELSE covered_to_unix END, ` +
+	`covered_from_unix = CASE WHEN covered_from_unix > $4 AND covered_from_unix <= $5 THEN $6 ELSE covered_from_unix END, ` +
+	`version = version + 1, updated_at = $7 WHERE id = $8`
+
+// applyCoverageStep applies step on ex — the transaction of the rollup write
+// that justifies it — and bumps the version. It is also the version bump alone,
+// for a write inside the range, with a zero step: a zero step's spans are
+// empty, so neither edge can match it. When the row does not exist it changes
+// nothing.
+func applyCoverageStep(ctx context.Context, ex Executor, step coverageStep, now time.Time) error {
+	_, err := ex.Exec(ctx, applyCoverageStepSQL,
 		step.upFrom.Unix(), step.upTo.Unix(), step.upTo.Unix(),
 		step.downFrom.Unix(), step.downTo.Unix(), step.downFrom.Unix(),
-		now.UTC(), statsProgressID).Error
+		now.UTC(), statsProgressID)
 	if err != nil {
 		return fmt.Errorf("record stats progress: %w", err)
 	}
@@ -107,10 +122,24 @@ func applyCoverageStep(tx *gorm.DB, step coverageStep, now time.Time) error {
 }
 
 // markCovered applies a range step that no rollup row accompanies: the stretch
-// it extends across had no runs.
+// it extends across had no runs. It is one statement on db's connection.
 func markCovered(ctx context.Context, db *gorm.DB, step coverageStep, now time.Time) error {
-	return applyCoverageStep(db.WithContext(ctx), step, now)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return fmt.Errorf("record stats progress: %w", err)
+	}
+	return applyCoverageStep(ctx, ex, step, now)
 }
+
+// advanceStatsFloorSQL raises either edge of the covered range below the
+// retention boundary to it, records the boundary, and bumps the version when an
+// edge moved; it changes nothing when neither edge nor the boundary would.
+const advanceStatsFloorSQL = `UPDATE job_stats_progress SET ` +
+	`version = version + CASE WHEN covered_from_unix < $1 OR covered_to_unix < $2 THEN 1 ELSE 0 END, ` +
+	`covered_from_unix = CASE WHEN covered_from_unix < $3 THEN $4 ELSE covered_from_unix END, ` +
+	`covered_to_unix = CASE WHEN covered_to_unix < $5 THEN $6 ELSE covered_to_unix END, ` +
+	`retain_from_unix = $7, updated_at = $8 ` +
+	`WHERE id = $9 AND (covered_from_unix < $10 OR covered_to_unix < $11 OR retain_from_unix <> $12)`
 
 // advanceStatsFloor records the rollup's retention boundary for a pass: the
 // row is created at earliest when absent, either edge below earliest is raised
@@ -135,14 +164,12 @@ func advanceStatsFloor(ctx context.Context, db *gorm.DB, earliest, now time.Time
 			return statsProgress{}, err
 		}
 	}
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return statsProgress{}, fmt.Errorf("record stats retention: %w", err)
+	}
 	e := earliest.Unix()
-	if err := db.WithContext(ctx).Exec(`UPDATE job_stats_progress SET `+
-		`version = version + CASE WHEN covered_from_unix < ? OR covered_to_unix < ? THEN 1 ELSE 0 END, `+
-		`covered_from_unix = CASE WHEN covered_from_unix < ? THEN ? ELSE covered_from_unix END, `+
-		`covered_to_unix = CASE WHEN covered_to_unix < ? THEN ? ELSE covered_to_unix END, `+
-		`retain_from_unix = ?, updated_at = ? `+
-		`WHERE id = ? AND (covered_from_unix < ? OR covered_to_unix < ? OR retain_from_unix <> ?)`,
-		e, e, e, e, e, e, e, now.UTC(), statsProgressID, e, e, e).Error; err != nil {
+	if _, err := ex.Exec(ctx, advanceStatsFloorSQL, e, e, e, e, e, e, e, now.UTC(), statsProgressID, e, e, e); err != nil {
 		return statsProgress{}, fmt.Errorf("record stats retention: %w", err)
 	}
 	p, _, err = readStatsProgress(ctx, db)

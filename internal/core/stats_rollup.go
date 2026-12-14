@@ -610,7 +610,11 @@ func rollupHour(
 				return fmt.Errorf("write hour's error groups: %w", err)
 			}
 		}
-		return applyCoverageStep(tx, step, rolledAt)
+		ex, err := bridgeGORM(tx)
+		if err != nil {
+			return err
+		}
+		return applyCoverageStep(ctx, ex, step, rolledAt)
 	})
 	if err != nil {
 		return 0, fmt.Errorf("roll up hour %s: %w", hour.UTC().Format(time.RFC3339), err)
