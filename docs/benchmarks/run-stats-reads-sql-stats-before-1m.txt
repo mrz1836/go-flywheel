@@ -1,0 +1,58 @@
+stats read plans — postgres://localhost:5432/flywheel_test
+server: PostgreSQL 17.12 (Homebrew) on aarch64-apple-darwin24.6.0, compiled by Apple clang version 17.0.0 (clang-1700.6.4.2), 64-bit
+schema: lt_dnkt5cc9m5w8_y71_1
+fixture: 1000000 runs over 30 days across 20 kinds, plus one hour of 100000 runs; 200 running, 5000 ready; UUIDv7 job ids; failures with messages and fingerprints; a queue sample a minute for 3 queues; a job tree of 50 children with 40 children each
+job_runs: 394.3 MB total, 143.4 MB of indexes; job_run_finishes: 156.7 MB; jobs: 434.6 MB total
+job_stats_hourly: 58245 rows, 67.1 MB, rolled up from scratch in 11.656s (719 hours)
+job_error_groups_hourly: 40271 rows, 15.0 MB; job_queue_samples: 129600 rows, 17.9 MB
+
+Every statement was captured from the flywheel read API named above it where it left for the
+database, on the handle's connection pool (those GORM builds and those the runtime runs as plain
+SQL alike), with its bound values interpolated by the dialector, and explained verbatim with
+EXPLAIN (ANALYZE, BUFFERS), after VACUUM (ANALYZE); the seed is
+analyzed before the rollup too, so the rollup plans with statistics. The clock is
+fixed at the end of the seeded range: the rollups cover every closed hour, and the hour in
+progress is read raw. Latency is the wall time of the whole API call — every statement plus the
+Go-side merge — as the median of 7 calls after a warm-up. The rollup pass runs through a Scheduler
+that has made its start-up pass, on its own handle, so its statements (primary-key reads of
+job_stats_progress and an empty range delete of each rollup table) are not captured.
+
+read                                     median        min        max  stmts
+Stats 24h                              17.675ms   17.165ms   18.386ms      4
+Stats 30d                             130.319ms   92.423ms  150.579ms      4
+Stats 24h, one kind                    12.496ms   12.187ms   13.490ms      4
+Stats 24h by queue                     19.496ms   19.001ms   20.034ms      4
+Stats 30d by queue                    185.631ms  175.121ms  189.330ms      4
+StatsSeries 30d hourly                 25.405ms   25.021ms   26.182ms      4
+StatsSeries 30d daily                  24.217ms   23.892ms   24.920ms      4
+Baselines 7d                            0.059ms    0.044ms    0.087ms      2
+Anomalies (latest hour)                22.375ms   21.389ms   24.185ms      2
+ErrorGroups 24h                        20.645ms   20.134ms   21.219ms     55
+ErrorGroups 7d hourly                  29.155ms   28.984ms   29.446ms     55
+ErrorGroups 30d                        64.617ms   62.963ms   65.202ms     55
+ListRunning (with baseline)             1.848ms    1.717ms    2.248ms      2
+ListFinished                            0.572ms    0.550ms    1.017ms      3
+RecentFailures                          0.748ms    0.717ms    0.803ms      2
+SlowRuns 24h                           83.212ms   81.736ms   85.715ms      1
+QueueDepths                             1.981ms    1.831ms    2.226ms      6
+QueueDepthHistory 30d                  26.517ms   19.578ms   27.496ms      1
+SampleQueueHealth                       2.953ms    2.808ms    3.067ms      4
+CountActiveByKind                       1.644ms    1.576ms    1.833ms      1
+ListJobs                                0.287ms    0.243ms    0.366ms      1
+ListRunFinishes mid-history page        9.458ms    8.792ms    9.697ms      1
+ListRunFinishes kind filter (1,000 scanned)    9.037ms    8.787ms   10.065ms      1
+JobTree 2,000 nodes                    42.506ms   42.027ms   50.314ms      7
+QueryJobs fingerprint                   6.319ms    6.034ms    7.834ms      1
+QueryJobs fingerprint and kind          8.086ms    6.095ms   62.571ms      1
+QueryJobs error class                   4.671ms    3.685ms    6.773ms      1
+QueryJobs error class and state         2.852ms    2.758ms    4.090ms      1
+QueryJobs error contains 7d             6.523ms    6.153ms   10.273ms      1
+QueryJobs error contains 7d and kind   24.912ms   23.821ms   32.213ms      1
+RetentionStatus, two rules             60.250ms   45.083ms   66.612ms     11
+Retention pass with two rules, 3 batches (rolled back)   72.043ms   63.810ms   83.030ms      6
+Rollup pass, caught up                  0.410ms    0.354ms    0.488ms      0
+BackfillRunFinishes, none to log       42.921ms   41.799ms   43.950ms      1
+Roll up one hour (~1.4k runs)          19.127ms   18.587ms   19.936ms      5
+Roll up one hour of 100k runs         214.596ms  205.763ms  216.253ms      5
+(The report's header and latency table only; its plans match the report after the change,
+stats-plans-1m.txt, statement for statement, but for the three noted in BENCHMARKS.md.)

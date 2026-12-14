@@ -96,48 +96,59 @@ func ListAudit(ctx context.Context, db *gorm.DB, p ListAuditParams) (AuditPage, 
 		limit = MaxReadLimit
 	}
 
-	q := db.WithContext(ctx).Model(&jobAuditRow{})
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return AuditPage{}, fmt.Errorf("flywheel: list audit: %w", err)
+	}
+	var (
+		a     sqlArgs
+		conds []string
+	)
 	if p.TargetType != "" {
-		q = q.Where("target_type = ?", string(p.TargetType))
+		conds = append(conds, "target_type = "+a.bind(string(p.TargetType)))
 	}
 	if p.TargetID != "" {
-		q = q.Where("target_id = ?", p.TargetID)
+		conds = append(conds, "target_id = "+a.bind(p.TargetID))
 	}
 	if len(p.Actions) > 0 {
 		actions := make([]string, len(p.Actions))
-		for i, a := range p.Actions {
-			actions[i] = string(a)
+		for i, action := range p.Actions {
+			actions[i] = string(action)
 		}
-		q = q.Where("action IN ?", actions)
+		conds = append(conds, "action IN "+a.bindList(actions))
 	}
 	if p.ActorType != "" {
-		q = q.Where("actor_type = ?", string(p.ActorType))
+		conds = append(conds, "actor_type = "+a.bind(string(p.ActorType)))
 	}
 	if p.ActorID != "" {
-		q = q.Where("actor_id = ?", p.ActorID)
+		conds = append(conds, "actor_id = "+a.bind(p.ActorID))
 	}
 	// Entries are stamped in UTC, and on SQLite created_at compares as text, so a
 	// bound is compared in UTC whatever zone it carries.
 	if !p.Since.IsZero() {
-		q = q.Where("created_at >= ?", p.Since.UTC())
+		conds = append(conds, "created_at >= "+a.bind(p.Since.UTC()))
 	}
 	if !p.Until.IsZero() {
-		q = q.Where("created_at < ?", p.Until.UTC())
+		conds = append(conds, "created_at < "+a.bind(p.Until.UTC()))
 	}
-	dir := "DESC"
+	// The direction is one of two literals, chosen by the order
+	// validateListAudit accepted: never text a caller passed.
+	dir, past := "DESC", "<"
 	if order == AuditOldest {
-		dir = "ASC"
+		dir, past = "ASC", ">"
 	}
 	if cursor != nil {
-		after := "(created_at < ? OR (created_at = ? AND id < ?))"
-		if order == AuditOldest {
-			after = "(created_at > ? OR (created_at = ? AND id > ?))"
-		}
-		q = q.Where(after, cursor.At, cursor.At, cursor.ID)
+		conds = append(conds, "(created_at "+past+" "+a.bind(cursor.At)+" OR (created_at = "+a.bind(cursor.At)+
+			" AND id "+past+" "+a.bind(cursor.ID)+"))")
+	}
+	query := "SELECT " + auditColumns + " FROM job_audit"
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
 	}
 	// One row past the page says whether another page follows.
-	var rows []jobAuditRow
-	if err := q.Order("created_at " + dir + ", id " + dir).Limit(limit + 1).Find(&rows).Error; err != nil {
+	query += " ORDER BY created_at " + dir + ", id " + dir + " " + limitSQL(&a, dialectOf(ex), limit+1)
+	rows, err := queryAuditRows(ctx, ex, query, a.vals)
+	if err != nil {
 		return AuditPage{}, fmt.Errorf("flywheel: list audit: %w", err)
 	}
 
@@ -154,6 +165,45 @@ func ListAudit(ctx context.Context, db *gorm.DB, p ListAuditParams) (AuditPage, 
 		page.NextCursor = next
 	}
 	return page, nil
+}
+
+// auditColumns are every column of job_audit, in the order auditDest scans
+// them.
+const auditColumns = "id, created_at, target_type, target_id, action, actor_type, actor_id, reason, source, " +
+	"request_id, details"
+
+// auditDest returns where a row selected as auditColumns scans to: r's fields,
+// in the list's order, the details as the bytes stored.
+func auditDest(r *jobAuditRow) []any {
+	return []any{
+		&r.ID, &r.CreatedAt, &r.TargetType, &r.TargetID, &r.Action, &r.ActorType, &r.ActorID, &r.Reason, &r.Source,
+		&r.RequestID, (*[]byte)(&r.Details),
+	}
+}
+
+// queryAuditRows runs query, a statement selecting auditColumns, on ex and
+// returns every row it reads.
+func queryAuditRows(ctx context.Context, ex Executor, query string, args []any) ([]jobAuditRow, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []jobAuditRow
+		row jobAuditRow
+	)
+	dest := auditDest(&row)
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // validateListAudit refuses p's malformed fields, returning the order it reads

@@ -283,7 +283,8 @@ func writeRunLogRows(ctx context.Context, db *gorm.DB, rows []jobRunLogRow) erro
 }
 
 // runLogColumns is the column list of a run-log insert, in writeRunLogRows'
-// order, and runLogColumnCount the values one row binds.
+// order, and of ListRunLogs' read, in queryRunLogLines' scan order;
+// runLogColumnCount is the values one row binds.
 const (
 	runLogColumns     = `run_id, seq, job_id, logged_at, level, message, attrs`
 	runLogColumnCount = 7
@@ -418,22 +419,51 @@ func ListRunLogs(ctx context.Context, db *gorm.DB, runID string, p ListRunLogsPa
 	if p.AfterSeq < 0 {
 		return nil, newValidationError("after_seq", "must not be negative")
 	}
-	q := db.WithContext(ctx).Model(&jobRunLogRow{}).Where("run_id = ? AND seq > ?", runID, p.AfterSeq)
-	if p.MinLevel != nil {
-		q = q.Where("level >= ?", int64(*p.MinLevel))
-	}
-	var rows []jobRunLogRow
-	if err := q.Order("seq").Limit(readLimit(p.Limit, MaxReadLimit)).Find(&rows).Error; err != nil {
+	ex, err := bridgeGORM(db)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: list run logs: %w", err)
 	}
-	out := make([]RunLogLine, len(rows))
-	for i, r := range rows {
-		out[i] = RunLogLine{
-			Seq: int(r.Seq), LoggedAt: r.LoggedAt.UTC(), Level: slog.Level(r.Level).String(), Message: r.Message,
-			Attrs: runLogAttrs(r.Attrs),
-		}
+	var a sqlArgs
+	query := "SELECT " + runLogColumns + " FROM job_run_logs WHERE run_id = " + a.bind(runID) +
+		" AND seq > " + a.bind(p.AfterSeq)
+	if p.MinLevel != nil {
+		query += " AND level >= " + a.bind(int64(*p.MinLevel))
+	}
+	query += " ORDER BY seq " + limitSQL(&a, dialectOf(ex), readLimit(p.Limit, MaxReadLimit))
+	out, err := queryRunLogLines(ctx, ex, query, a.vals)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: list run logs: %w", err)
 	}
 	return out, nil
+}
+
+// queryRunLogLines runs query, a statement selecting runLogColumns, on ex and
+// returns each row it reads as a RunLogLine: an empty slice, not nil, when
+// there is none.
+func queryRunLogLines(ctx context.Context, ex Executor, query string, args []any) ([]RunLogLine, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		r   jobRunLogRow
+		out = []RunLogLine{}
+	)
+	dest := []any{&r.RunID, &r.Seq, &r.JobID, &r.LoggedAt, &r.Level, &r.Message, (*[]byte)(&r.Attrs)}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, RunLogLine{
+			Seq: int(r.Seq), LoggedAt: r.LoggedAt.UTC(), Level: slog.Level(r.Level).String(), Message: r.Message,
+			Attrs: runLogAttrs(r.Attrs),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // runLogAttrs returns a stored line's attributes, compacted, or nil when it has

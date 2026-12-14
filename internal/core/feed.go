@@ -133,7 +133,11 @@ func ListRunFinishes(ctx context.Context, db *gorm.DB, p ListRunFinishesParams) 
 	}
 	limit := readLimit(p.Limit, defaultFeedLimit)
 
-	entries, err := scanFinishes(ctx, db, start, horizon)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return RunFinishPage{}, fmt.Errorf("flywheel: list run finishes: %w", err)
+	}
+	entries, err := scanFinishes(ctx, ex, start, horizon)
 	if err != nil {
 		return RunFinishPage{}, fmt.Errorf("flywheel: list run finishes: %w", err)
 	}
@@ -175,56 +179,64 @@ type feedEntry struct {
 // key alone: finished_at >= the position's time starts the range, which the OR
 // that follows cannot do on its own, and the OR drops the entries at that time
 // up to the position's run id. The LEFT JOIN keeps an entry whose run is gone,
-// so the cursor can pass it.
+// so the cursor can pass it. Its values are the position's time three times,
+// its run id, the horizon and the scan's limit, in that order.
 const feedScanSQL = `SELECT f.finished_at, f.run_id, r.id, r.job_id, ` +
 	resolvedKindExpr + ` AS kind, ` + resolvedQueueExpr + ` AS queue, ` +
 	`r.attempt, r.outcome, r.job_state, r.error_class, r.duration_ms, ` +
 	`CASE WHEN r.superseded THEN 1 ELSE 0 END AS sup ` +
 	`FROM (SELECT finished_at, run_id FROM job_run_finishes ` +
-	`WHERE finished_at >= ? AND (finished_at > ? OR (finished_at = ? AND run_id > ?)) AND finished_at <= ? ` +
-	`ORDER BY finished_at, run_id LIMIT ?) f ` +
+	`WHERE finished_at >= $1 AND (finished_at > $2 OR (finished_at = $3 AND run_id > $4)) AND finished_at <= $5 ` +
+	`ORDER BY finished_at, run_id LIMIT $6) f ` +
 	`LEFT JOIN job_runs r ON r.id = f.run_id ` +
 	`ORDER BY f.finished_at, f.run_id`
 
 // feedScanFromTimeSQL is feedScanSQL for a position with no run id, a first
 // poll's: every entry at or after the position's time. A run id is never empty,
 // so this is what feedScanSQL would read, without comparing run_id with an empty
-// string, which fails on a host's schema that declares run_id uuid.
+// string, which fails on a host's schema that declares run_id uuid. Its values
+// are the position's time, the horizon and the scan's limit.
 const feedScanFromTimeSQL = `SELECT f.finished_at, f.run_id, r.id, r.job_id, ` +
 	resolvedKindExpr + ` AS kind, ` + resolvedQueueExpr + ` AS queue, ` +
 	`r.attempt, r.outcome, r.job_state, r.error_class, r.duration_ms, ` +
 	`CASE WHEN r.superseded THEN 1 ELSE 0 END AS sup ` +
 	`FROM (SELECT finished_at, run_id FROM job_run_finishes ` +
-	`WHERE finished_at >= ? AND finished_at <= ? ` +
-	`ORDER BY finished_at, run_id LIMIT ?) f ` +
+	`WHERE finished_at >= $1 AND finished_at <= $2 ` +
+	`ORDER BY finished_at, run_id LIMIT $3) f ` +
 	`LEFT JOIN job_runs r ON r.id = f.run_id ` +
 	`ORDER BY f.finished_at, f.run_id`
 
-// scanFinishes runs feedScanSQL from start to horizon, or feedScanFromTimeSQL
-// when start has no run id, both bound in UTC: the zone the finish log is
-// written in, which SQLite compares as text.
-func scanFinishes(ctx context.Context, db *gorm.DB, start feedPos, horizon time.Time) ([]feedEntry, error) {
+// scanFinishes runs feedScanSQL from start to horizon on ex, or
+// feedScanFromTimeSQL when start has no run id, both bound in UTC: the zone the
+// finish log is written in, which SQLite compares as text. The limit is bound on
+// both dialects.
+func scanFinishes(ctx context.Context, ex Executor, start feedPos, horizon time.Time) ([]feedEntry, error) {
 	query, args := feedScanSQL, []any{start.At, start.At, start.At, start.RunID, horizon, feedScanLimit}
 	if start.RunID == "" {
 		query, args = feedScanFromTimeSQL, []any{start.At, horizon, feedScanLimit}
 	}
-	rows, err := db.WithContext(ctx).Raw(query, args...).Rows()
+	rows, err := ex.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	var out []feedEntry
+	var (
+		out                             []feedEntry
+		finished                        any
+		runID                           string
+		id, jobID, kind, queue, outcome *string
+		jobState, errorClass            *string
+		attempt, duration               *int
+		superseded                      int64
+	)
+	// One destination list for the page: Scan sets each nullable destination
+	// afresh, to nil or a new value, so an entry keeps its own.
+	dest := []any{
+		&finished, &runID, &id, &jobID, &kind, &queue, &attempt, &outcome,
+		&jobState, &errorClass, &duration, &superseded,
+	}
 	for rows.Next() {
-		var (
-			finished                        any
-			runID                           string
-			id, jobID, kind, queue, outcome *string
-			jobState, errorClass            *string
-			attempt, duration               *int
-			superseded                      int64
-		)
-		if err := rows.Scan(&finished, &runID, &id, &jobID, &kind, &queue, &attempt, &outcome,
-			&jobState, &errorClass, &duration, &superseded); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, fmt.Errorf("scan: %w", err)
 		}
 		at, err := scannedTime(finished)
@@ -245,7 +257,10 @@ func scanFinishes(ctx context.Context, db *gorm.DB, start feedPos, horizon time.
 		}
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // feedPos is a position in the finish log: the entries after it are those with

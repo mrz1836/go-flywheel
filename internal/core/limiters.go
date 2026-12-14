@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -46,11 +48,16 @@ func ListLimiters(ctx context.Context, db *gorm.DB) ([]LimiterInfo, error) {
 		return nil, fmt.Errorf("flywheel: ListLimiters: db is nil")
 	}
 	now := models.ClockFrom(ctx).Now(ctx)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: ListLimiters: %w", err)
+	}
 
-	var buckets []limiterBucketRow
-	if err := db.WithContext(ctx).Model(&limiterBucketRow{}).
-		Select("resource, tokens, updated_at, max_concurrent_override, rate_override, burst_override").
-		Order("resource").Limit(MaxReadLimit).Find(&buckets).Error; err != nil {
+	var a sqlArgs
+	buckets, err := queryLimiterBuckets(ctx, ex, "SELECT resource, tokens, updated_at, max_concurrent_override, "+
+		"rate_override, burst_override FROM limiter_buckets ORDER BY resource "+limitSQL(&a, dialectOf(ex), MaxReadLimit),
+		a.vals)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: ListLimiters: read buckets: %w", models.WrapDBError(err))
 	}
 	out := make([]LimiterInfo, len(buckets))
@@ -64,18 +71,11 @@ func ListLimiters(ctx context.Context, db *gorm.DB) ([]LimiterInfo, error) {
 	}
 
 	// Live holds are the complement of Acquire's reclaim (expires_at < now).
-	var sums []struct {
-		Resource string
-		Held     int64
-	}
-	if err := db.WithContext(ctx).Model(&limiterHoldRow{}).Select("resource, COALESCE(SUM(n), 0) AS held").
-		Where("resource IN ? AND expires_at >= ?", resources, now).Group("resource").
-		Scan(&sums).Error; err != nil {
+	a = sqlArgs{}
+	held, err := sumLiveHolds(ctx, ex, "SELECT resource, COALESCE(SUM(n), 0) AS held FROM limiter_holds "+
+		"WHERE resource IN "+a.bindList(resources)+" AND expires_at >= "+a.bind(now)+" GROUP BY resource", a.vals)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: ListLimiters: sum holds: %w", models.WrapDBError(err))
-	}
-	held := make(map[string]int64, len(sums))
-	for _, s := range sums {
-		held[s.Resource] = s.Held
 	}
 
 	for i := range out {
@@ -84,17 +84,74 @@ func ListLimiters(ctx context.Context, db *gorm.DB) ([]LimiterInfo, error) {
 		}
 		out[i].Held = held[out[i].Resource]
 		// An ordered single-row read, not MIN: SQLite returns a bare aggregate over
-		// a time column as text.
-		var soonest []limiterHoldRow
-		if err := db.WithContext(ctx).Model(&limiterHoldRow{}).Select("expires_at").
-			Where("resource = ? AND expires_at >= ?", out[i].Resource, now).
-			Order("expires_at").Limit(1).Find(&soonest).Error; err != nil {
+		// a time column as text. A hold that lapsed since the sum leaves no row.
+		var at time.Time
+		err := ex.QueryRow(ctx, nextHoldExpirySQL, out[i].Resource, now).Scan(&at)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
 			return nil, fmt.Errorf("flywheel: ListLimiters: read next expiry: %w", models.WrapDBError(err))
-		}
-		if len(soonest) == 1 {
-			at := soonest[0].ExpiresAt
+		default:
 			out[i].NextHoldExpiry = &at
 		}
 	}
 	return out, nil
+}
+
+// nextHoldExpirySQL reads the soonest expiry among one resource's holds that
+// have not lapsed by $2.
+const nextHoldExpirySQL = `SELECT expires_at FROM limiter_holds WHERE resource = $1 AND expires_at >= $2 ` +
+	`ORDER BY expires_at LIMIT 1`
+
+// queryLimiterBuckets runs query, a read of limiter_buckets selecting resource,
+// tokens, updated_at and the three overrides, on ex and returns its rows.
+func queryLimiterBuckets(ctx context.Context, ex Executor, query string, args []any) ([]limiterBucketRow, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []limiterBucketRow
+		row limiterBucketRow
+	)
+	dest := []any{
+		&row.Resource, &row.Tokens, &row.UpdatedAt, &row.MaxConcurrentOverride, &row.RateOverride, &row.BurstOverride,
+	}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
+}
+
+// sumLiveHolds runs query, a (resource, held) sum per resource, on ex and
+// returns the sums by resource.
+func sumLiveHolds(ctx context.Context, ex Executor, query string, args []any) (map[string]int64, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		resource string
+		n        int64
+	)
+	out := map[string]int64{}
+	dest := []any{&resource, &n}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out[resource] = n
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }

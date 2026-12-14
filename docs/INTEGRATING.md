@@ -33,32 +33,31 @@ until it is done.
 
 | Question | API | Served by | Median at 1M runs |
 |---|---|---|---|
-| What is running now, for how long, is it stuck? | `ListRunning` | `jobs_running_leased` + `job_runs` PK | 2.4 ms |
-| How deep is each queue, how far behind? | `QueueDepths` | `jobs_ready`, `jobs_state` | 2.4 ms |
-| What is in flight, per kind? | `CountActiveByKind` | `jobs_state` | 1.8 ms |
-| What just finished, and how? | `ListFinished`, `RecentFailures` | `jobs_finished` | 1–2.5 ms |
-| What finished since the last poll? | `ListRunFinishes` | `job_run_finishes` PK + `job_runs` PK | 3.5 ms¹ |
-| How did each kind do today? | `Stats` (24 h) | `job_stats_hourly` + the raw tail | 12.5 ms |
-| How did each kind do this month? | `Stats` (30 d) | `job_stats_hourly` + the raw tail | 78 ms |
-| How did each queue do today, and did it keep up? | `Stats` (24 h, `GroupBy: StatsByQueue`; `Enqueued` beside `Attempts`) | `job_stats_hourly` group rows + the raw tail | 14 ms¹ |
-| What is failing, grouped by cause? | `ErrorGroups` (24 h) | `job_error_groups_hourly` + the raw tail | 28 ms¹ |
-| How has a queue's depth moved this month? | `QueueDepthHistory` (30 d) | `job_queue_samples` | 34 ms¹ |
-| How is it trending over weeks? | `StatsSeries` (30 d, hourly or daily) | `job_stats_hourly` | 19–21 ms |
+| What is running now, for how long, is it stuck? | `ListRunning` | `jobs_running_leased` + `job_runs` PK | 1.9 ms |
+| How deep is each queue, how far behind? | `QueueDepths` | `jobs_ready`, `jobs_state` | 2.1 ms |
+| What is in flight, per kind? | `CountActiveByKind` | `jobs_state` | 1.6 ms |
+| What just finished, and how? | `ListFinished`, `RecentFailures` | `jobs_finished` | 0.6–0.7 ms |
+| What finished since the last poll? | `ListRunFinishes` | `job_run_finishes` PK + `job_runs` PK | 9 ms |
+| How did each kind do today? | `Stats` (24 h) | `job_stats_hourly` + the raw tail | 17 ms |
+| How did each kind do this month? | `Stats` (30 d) | `job_stats_hourly` + the raw tail | 87 ms |
+| How did each queue do today, and did it keep up? | `Stats` (24 h, `GroupBy: StatsByQueue`; `Enqueued` beside `Attempts`) | `job_stats_hourly` group rows + the raw tail | 20 ms |
+| What is failing, grouped by cause? | `ErrorGroups` (24 h) | `job_error_groups_hourly` + the raw tail | 20 ms |
+| How has a queue's depth moved this month? | `QueueDepthHistory` (30 d) | `job_queue_samples` | 24 ms |
+| How is it trending over weeks? | `StatsSeries` (30 d, hourly or daily) | `job_stats_hourly` | 25 ms |
 | What is normal for kind X? | `Baselines` | `job_stats_hourly` | sub-ms, memoized |
-| Is anything regressing? | `Anomalies` | `job_stats_hourly` | 21 ms |
-| What were the slowest runs today? | `SlowRuns` | `job_run_finishes` + `job_runs` PK | 71 ms |
+| Is anything regressing? | `Anomalies` | `job_stats_hourly` | 23 ms |
+| What were the slowest runs today? | `SlowRuns` | `job_run_finishes` + `job_runs` PK | 84 ms |
 | One job's attempts | `ListRuns` | `job_runs_job_attempt` | sub-ms |
 | One job's latest attempt and its output | `LatestRun` | `job_runs_job_attempt` | sub-ms |
 | One job in full: args (bounded), metadata, keys, barrier, latest run | `GetJob` | `jobs` primary key + `job_runs_job_attempt` | 1.2 ms |
 | Which jobs match a filter, a page at a time? | `QueryJobs` | the primary key (newest, oldest, a created window); `jobs_finished`, `jobs_ready`, `jobs_parent_state`; an [explorer index](#the-explorer-index-set-opt-in) for a kind, queue, state, or tag | 2–9 ms; 95 ms for the scheduled sort over a deep queue |
 | How many match, honestly? | `CountJobs` | the filter's index; exact to 10,000, then the cap and an estimate | 1–14 ms |
-| Which jobs' latest attempt failed this way? | `QueryJobs` with `ErrorClasses`, `Fingerprint`, or `ErrorContains` | each candidate's latest run, by `job_runs_job_attempt` | 4–19 ms¹ |
-| A fan-out's children, or its whole tree? | `ListChildren`, `JobTree` | `jobs_parent_state` | 48 ms for a 2,000-node tree¹ |
+| Which jobs' latest attempt failed this way? | `QueryJobs` with `ErrorClasses`, `Fingerprint`, or `ErrorContains` | each candidate's latest run, by `job_runs_job_attempt` | 3–26 ms |
+| A fan-out's children, or its whole tree? | `ListChildren`, `JobTree` | `jobs_parent_state` | 45 ms for a 2,000-node tree |
 | Has this job finished yet? | `WaitForJob` | `jobs` primary key | sub-ms per poll |
 
 The [measured latencies](#measured-cost) are at the end. Everything above is bounded — by a window, a
-`LIMIT`, or both — so no read's cost grows with the history the database holds. ¹ Measured on a different
-machine from the other rows; see [Measured cost](#reads).
+`LIMIT`, or both — so no read's cost grows with the history the database holds.
 
 <br>
 
@@ -1323,57 +1322,45 @@ whole API call; the plans behind them are in
 <!-- measured-reads -->
 | Read | Median |
 |---|---|
-| `Stats`, last 24 h, every kind | 12.5 ms |
-| `Stats`, last 24 h, one kind | 9.3 ms |
-| `Stats`, last 30 d, every kind | 78.5 ms |
-| `StatsSeries`, 30 d hourly | 21.1 ms |
-| `StatsSeries`, 30 d daily | 19.0 ms |
+| `Stats`, last 24 h, every kind | 16.6 ms |
+| `Stats`, last 24 h, one kind | 12.1 ms |
+| `Stats`, last 30 d, every kind | 87 ms |
+| `Stats`, last 24 h, by queue | 20.1 ms |
+| `Stats`, last 30 d, by queue | 174 ms |
+| `StatsSeries`, 30 d hourly | 25.1 ms |
+| `StatsSeries`, 30 d daily | 25.3 ms |
 | `Baselines`, 7 d (memoized; first call ~20 ms) | 0.05 ms |
-| `Anomalies`, latest hour | 20.8 ms |
-| `ListRunning` with baselines | 2.4 ms |
-| `ListFinished` | 2.5 ms |
-| `RecentFailures` | 1.1 ms |
-| `SlowRuns`, 24 h | 71.2 ms |
-| `QueueDepths` | 2.4 ms |
-| `CountActiveByKind` | 1.8 ms |
-| `ListJobs` | 1.2 ms |
-| A caught-up rollup pass (each `StatsRollupInterval`) | 0.25 ms |
-| The backfill check (each Scheduler start, twice) | 40 ms |
-| Rolling up one hour of ~1.4k runs | 16.3 ms |
-| Rolling up one hour of 100k runs | 262 ms |
-| Rolling up all 30 days from scratch (719 closed hours, 58k rollup rows) | 7.3 s |
+| `Anomalies`, latest hour | 22.7 ms |
+| `ErrorGroups`, last 24 h | 20.1 ms |
+| `ErrorGroups`, last 7 d, with hourly counts | 28.9 ms |
+| `ErrorGroups`, last 30 d | 60.3 ms |
+| `ListRunning` with baselines | 1.9 ms |
+| `ListFinished` | 0.6 ms |
+| `RecentFailures` | 0.7 ms |
+| `SlowRuns`, 24 h | 84 ms |
+| `QueueDepths` | 2.1 ms |
+| `QueueDepthHistory`, 30 d of minute samples | 23.9 ms |
+| `CountActiveByKind` | 1.6 ms |
+| `ListJobs` | 0.2 ms |
+| `ListRunFinishes`, a page from mid-history | 8.9 ms |
+| `ListRunFinishes`, one kind in twenty (1,000 entries scanned) | 8.9 ms |
+| `JobTree`, 2,000 nodes | 45.4 ms |
+| `QueryJobs`, a fingerprint; with a kind | 6.2 ms; 8.2 ms |
+| `QueryJobs`, an error class; with a state | 4.2 ms; 2.9 ms |
+| `QueryJobs`, error text over 7 days; with a kind | 6.2 ms; 26.0 ms |
+| A caught-up rollup pass (each `StatsRollupInterval`) | 0.3 ms |
+| The backfill check (each Scheduler start, twice) | 43 ms |
+| Rolling up one hour of ~1.4k runs | 19.2 ms |
+| Rolling up one hour of 100k runs | 203 ms |
+| Rolling up all 30 days from scratch (719 closed hours, 58k rollup rows) | 11.4 s |
 
 On SQLite, the same reads over a 100k-run month (`go test -bench SQLite ./internal/core`) are all under
 15 ms; `Stats` for the last day is about 1 ms.
 
-The reads by queue, the error groups, and the queue history were measured at the same scale on a
-different machine, with the previous release beside them ([BENCHMARKS.md](BENCHMARKS.md#reads-at-1000000-runs)):
-
-| Read | Median |
-|---|---|
-| `Stats`, last 24 h, by queue | 14.2 ms |
-| `Stats`, last 30 d, by queue | 228 ms |
-| `ErrorGroups`, last 24 h | 27.7 ms |
-| `ErrorGroups`, last 7 d, with hourly counts | 41.9 ms |
-| `ErrorGroups`, last 30 d | 90.3 ms |
-| `QueueDepthHistory`, 30 d of minute samples | 33.8 ms |
-
-On that machine, rolling up an hour of ~1.4k runs, with its enqueue counts and error groups, went from
-14.2 to 20.4 ms, and an hour of 100k runs from 330 to 434 ms.
-
-The finish feed, the tree walk, and the latest-run filters were measured on the same machine, at the same
-scale:
-
-| Read | Median |
-|---|---|
-| `ListRunFinishes`, a page from mid-history | 3.5 ms |
-| `ListRunFinishes`, one kind in twenty (1,000 entries scanned) | 3.4 ms |
-| `JobTree`, 2,000 nodes | 47.6 ms |
-| `QueryJobs`, a fingerprint; with a kind | 6.4 ms; 9.6 ms |
-| `QueryJobs`, an error class; with a state | 4.0 ms; 3.7 ms |
-| `QueryJobs`, error text over 7 days; with a kind | 6.7 ms; 18.9 ms |
-
-A fingerprint that matches no job reads every run to learn so: 137 ms there.
+Counting each hour's inserts and error groups made the rollup's work per hour larger: on the machine that
+measured that release, an hour of ~1.4k runs went from 14.2 to 20.4 ms to roll up, and an hour of 100k runs
+from 330 to 434 ms ([BENCHMARKS.md](BENCHMARKS.md#reads-at-1000000-runs)). A fingerprint that matches no job
+reads every run to learn so: 137 ms in that run.
 
 The job query, at 1,000,000 jobs over 30 days with every explorer index installed — the plans, and each
 shape without its index, are in [`benchmarks/explorer-plans-1m.txt`](benchmarks/explorer-plans-1m.txt):

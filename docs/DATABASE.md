@@ -16,9 +16,13 @@ control history's prune, the retention status read, the hourly stats rollup with
 normalize, and queue sampling ([What maintenance runs](#what-maintenance-runs)). So do **the job reads**:
 the job query and its count, a job, its detail and its runs, children and trees, a batch's progress, the
 running, finished, slow-run and depth views, the overview and the active counts
-([What the job reads run](#what-the-job-reads-run)). **The rest of the runtime**, the other reads (the stats,
-the run feed, error groups and the control history among them) and the job controls, still goes through GORM,
-and is moving onto the same interface one area at a time, with its SQL written out. When every
+([What the job reads run](#what-the-job-reads-run)). So do **the run and stats reads**: the finish feed and
+a run's log lines, the stats with their series, baselines, anomalies and error groups, queue health, recent
+failures and queue-depth history, the control history, and the node, node-start and limiter listings
+([What the run and stats reads run](#what-the-run-and-stats-reads-run)). **The rest of the runtime**, the
+controls (retrying, cancelling, replaying and changing jobs in bulk, and pausing queues, schedules, nodes and
+limiters) and the queue listing beside them, still goes through GORM, and is moving onto the same interface,
+with its SQL written out. When every
 path is on it, one release changes the remaining `*gorm.DB` parameters to the executor, and GORM leaves the
 module's dependencies ([Where this is going](#where-this-is-going)). SQLite stays a first-class dialect
 throughout.
@@ -35,6 +39,7 @@ throughout.
 - [What the scheduler runs](#what-the-scheduler-runs)
 - [What maintenance runs](#what-maintenance-runs)
 - [What the job reads run](#what-the-job-reads-run)
+- [What the run and stats reads run](#what-the-run-and-stats-reads-run)
 - [How the core writes SQL](#how-the-core-writes-sql)
 - [Dialect rules](#dialect-rules)
 - [Soft delete](#soft-delete)
@@ -331,6 +336,38 @@ where they once selected `*`), so on a database whose schema is older than the b
 column it lacks. A JSON column reads as the bytes stored, and a NULL one as nothing.
 `TestJobReadStatementCounts` pins these statements on both dialects.
 
+## What the run and stats reads run
+
+The reads behind a dashboard's history and an operator's incident views run plain SQL on the pool of the
+GORM handle they were given, or on the transaction the handle is, in the same way: none opens a transaction
+of its own, and none writes.
+
+| Call | Statements | PostgreSQL | SQLite |
+|---|---|---|---|
+| `ListRunFinishes` | one range of `job_run_finishes`' primary key, at most 1,000 entries, each `LEFT JOIN`ed to its run | 1 | 1 |
+| `ListRunLogs` | one range of `job_run_logs`' primary key, `ORDER BY seq` | 1 | 1 |
+| `Stats`, `StatsSeries` | the rollup's progress by primary key; one range of `job_stats_hourly` for every rolled hour the window or series covers; for each raw part of it, its runs through `job_run_finishes` and its inserts by id | 2 + 2 a raw part | the same |
+| `Baselines`, `Anomalies` | the rollup's progress, unless `Anomalies` is given its hour; one range of `job_stats_hourly`, unless `Baselines` has its answer memoized | 1 or 2 | the same |
+| `ErrorGroups` | the rollup's progress; each raw part's runs and inserts; one range of `job_error_groups_hourly`; for each group returned, its earliest stored hour before the window's end, `LIMIT 1`; one primary-key read of the finish times of the runs those name | 3 + 2 a raw part + 1 a group | the same |
+| `SampleQueueHealth` | the counts by state, every state but succeeded; the ready and scheduled-ahead counts; when a job is ready, the oldest ready `scheduled_at`, `ORDER BY scheduled_at LIMIT 1` | 3 or 4 | the same |
+| `RecentFailures` | a page of discarded jobs on `jobs_finished`; the error of each one's final attempt, joined on `(job_id, attempt)` | 1 or 2 | the same |
+| `QueueDepthHistory` | one range of `job_queue_samples`' primary key | 1 | 1 |
+| `ListAudit` | one page of `job_audit` by `(created_at, id)`, one row past the page | 1 | 1 |
+| `ListNodes`, `ListNodeStarts` | one page of `job_nodes` | 1 | 1 |
+| `ListLimiters` | the buckets; one grouped sum of their live holds; each held resource's soonest expiry, `LIMIT 1` | 2 + 1 a held resource | the same |
+
+A stats read whose raw parts would exceed its `MaxRawSpan` first probes for the first activity in them, two
+statements more. The progress read, the raw aggregate and those probes are the rollup's own, and bridge the
+handle the same way. Every statement on `jobs` leaves soft-deleted jobs out but one: the read of each failed
+job's final attempt behind `RecentFailures`, whose ids come from its page, which already left them out, so a
+job deleted between the two reads still gets its error. A page's limit is bound on PostgreSQL and written into
+the text on SQLite, as GORM wrote it; the feed's scan limit is bound on both, as its statement always had it.
+`ListAudit`'s direction is one of two literals, chosen by the `Order` it accepted. The reads name their
+columns (`ListAudit`, `ListNodes` and `ListRunLogs` once selected `*`), so on a database whose schema is older
+than the binary they fail naming the column it lacks, and read a JSON column (an entry's details, a node's
+runners and kinds, a line's attributes) as the bytes stored. `TestRunStatsReadStatementCounts` pins these
+statements on both dialects.
+
 ## How the core writes SQL
 
 Every statement the runtime runs on the executor is written out by hand, next to the code that runs it: a Go
@@ -388,9 +425,10 @@ so a partial index can match them, and every other value is bound.
 `jobs` carries a `deleted_at` column, so a host can retire a job without losing its history. The runtime
 leaves soft-deleted jobs out of claims, counts, pages and controls. A few statements reach them on purpose:
 the lookup of who holds a unique key (the unique indexes don't exclude a soft-deleted row, so it still holds
-its key), the stats history (a run of a soft-deleted job still happened), seeding a run's history, and
-retention: its batches select soft-deleted finished jobs too and delete them hard, so their runs don't orphan,
-and `RetentionStatus` counts them as due.
+its key), the stats history (a run of a soft-deleted job still happened), seeding a run's history, the read of
+each failed job's final attempt behind `RecentFailures` (its ids come from a page that already left
+soft-deleted jobs out), and retention: its batches select soft-deleted finished jobs too and delete them hard,
+so their runs don't orphan, and `RetentionStatus` counts them as due.
 
 GORM added `deleted_at IS NULL` to any statement built on the job model by itself; plain SQL adds nothing by
 itself. So every SQL string in the core that names the `jobs` table is listed, with its decision, in
@@ -476,10 +514,11 @@ fire's history's, and every statement bypasses it, so a plugin that routes reads
 handle it was given. The same holds for maintenance ([What maintenance runs](#what-maintenance-runs)): GORM
 begins each retention batch's transaction, each prune batch's, each rolled hour's and each normalize batch's,
 and every statement bypasses it, so a plugin that routes reads to a replica doesn't route `RetentionStatus` or
-the rollup's reads either. The same holds for the job reads ([What the job reads run](#what-the-job-reads-run)):
-a plugin that routes reads to a replica no longer routes `QueryJobs`, `GetJob`, `Progress` or any other of
-them; each reads through the pool of the handle it was given, so a handle opened on the replica itself still
-reads from the replica.
+the rollup's reads either. The same holds for the job reads ([What the job reads run](#what-the-job-reads-run))
+and the run and stats reads ([What the run and stats reads run](#what-the-run-and-stats-reads-run)): a plugin
+that routes reads to a replica no longer routes `QueryJobs`, `GetJob`, `Progress`, `Stats`, `ListRunFinishes`,
+`ListAudit` or any other of them; each reads through the pool of the handle it was given, so a handle opened on
+the replica itself still reads from the replica.
 
 ## Writing an adapter
 

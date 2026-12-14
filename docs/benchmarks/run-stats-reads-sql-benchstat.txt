@@ -1,0 +1,222 @@
+# Per call, the six interleaved rounds, both dialects
+
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+                                                    │    before    │                 after                 │
+                                                    │    sec/op    │     sec/op      vs base               │
+RunStatsReadCalls/ListRunFinishesPage100-10           5.363m ±  3%   5.178m ±    1%   -3.44% (p=0.009 n=6)
+RunStatsReadCalls/QueueDepthHistoryDay-10             1.612m ±  3%   1.543m ±    4%   -4.28% (p=0.015 n=6)
+RunStatsReadCalls/Stats24h-10                         7.712m ±  5%   7.739m ±    7%        ~ (p=0.485 n=6)
+RunStatsReadCalls/Stats24hByQueue-10                  8.102m ±  3%   8.091m ±    8%        ~ (p=1.000 n=6)
+RunStatsReadCalls/StatsSeries24hHourly-10             7.636m ±  2%   7.601m ±    3%        ~ (p=0.485 n=6)
+RunStatsReadCalls/BaselinesMemoized-10                7.481µ ±  1%   7.496µ ±    3%        ~ (p=0.818 n=6)
+RunStatsReadCalls/Anomalies-10                        1.176m ±  3%   1.131m ±    3%   -3.90% (p=0.009 n=6)
+RunStatsReadCalls/ErrorGroups24h-10                   11.09m ±  3%   10.80m ±    1%   -2.55% (p=0.015 n=6)
+RunStatsReadCalls/SampleQueueHealth-10                879.4µ ±  2%   859.3µ ±    1%   -2.28% (p=0.002 n=6)
+RunStatsReadCalls/RecentFailures-10                   175.2µ ±  1%   144.8µ ±    2%  -17.36% (p=0.002 n=6)
+RunStatsReadCalls/ListAuditPage50-10                  194.7µ ±  2%   136.5µ ±    3%  -29.88% (p=0.002 n=6)
+RunStatsReadCalls/ListNodeStartsPage-10               178.5µ ±  3%   141.1µ ±   27%  -20.98% (p=0.041 n=6)
+RunStatsReadCalls/ListNodes-10                        211.6µ ±  3%   165.3µ ±    9%  -21.88% (p=0.002 n=6)
+RunStatsReadCalls/ListLimiters-10                     418.1µ ±  3%   286.9µ ±    3%  -31.37% (p=0.002 n=6)
+RunStatsReadCalls/ListRunLogs200-10                   532.9µ ±  3%   361.3µ ±    2%  -32.21% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ListRunFinishesPage100-10   8.628m ±  3%   8.651m ±    5%        ~ (p=0.699 n=6)
+RunStatsReadCallsPostgres/QueueDepthHistoryDay-10     786.8µ ±  8%   708.8µ ±    3%   -9.91% (p=0.002 n=6)
+RunStatsReadCallsPostgres/Stats24h-10                 8.821m ±  2%   8.807m ±    3%        ~ (p=0.937 n=6)
+RunStatsReadCallsPostgres/Stats24hByQueue-10          9.198m ±  4%   9.312m ±    2%        ~ (p=0.485 n=6)
+RunStatsReadCallsPostgres/StatsSeries24hHourly-10     9.213m ±  3%   9.261m ±    3%        ~ (p=0.699 n=6)
+RunStatsReadCallsPostgres/BaselinesMemoized-10        43.07µ ±  6%   45.16µ ±    6%        ~ (p=0.240 n=6)
+RunStatsReadCallsPostgres/Anomalies-10                1.497m ±  4%   1.527m ±    4%        ~ (p=0.240 n=6)
+RunStatsReadCallsPostgres/ErrorGroups24h-10           14.76m ±  4%   13.95m ±  219%        ~ (p=0.065 n=6)
+RunStatsReadCallsPostgres/SampleQueueHealth-10        1.475m ± 57%   1.478m ±   57%        ~ (p=0.937 n=6)
+RunStatsReadCallsPostgres/RecentFailures-10           658.2µ ± 29%   621.8µ ±   42%        ~ (p=0.240 n=6)
+RunStatsReadCallsPostgres/ListAuditPage50-10          210.3µ ±  3%   143.4µ ±   75%        ~ (p=0.065 n=6)
+RunStatsReadCallsPostgres/ListNodeStartsPage-10       195.7µ ±  3%   159.2µ ± 1146%        ~ (p=0.065 n=6)
+RunStatsReadCallsPostgres/ListNodes-10                237.5µ ±  4%   184.1µ ±  503%        ~ (p=0.065 n=6)
+RunStatsReadCallsPostgres/ListLimiters-10             1.398m ±  3%   1.171m ±  587%        ~ (p=0.065 n=6)
+RunStatsReadCallsPostgres/ListRunLogs200-10           428.4µ ±  2%   249.6µ ±  106%        ~ (p=0.065 n=6)
+geomean                                               1.035m         916.2µ          -11.46%
+
+                                                    │    before     │                 after                  │
+                                                    │     B/op      │     B/op       vs base                 │
+RunStatsReadCalls/ListRunFinishesPage100-10            1.513Mi ± 0%    1.402Mi ± 0%   -7.33% (p=0.002 n=6)
+RunStatsReadCalls/QueueDepthHistoryDay-10              545.9Ki ± 0%    409.0Ki ± 0%  -25.08% (p=0.002 n=6)
+RunStatsReadCalls/Stats24h-10                          1.123Mi ± 0%    1.095Mi ± 0%   -2.51% (p=0.002 n=6)
+RunStatsReadCalls/Stats24hByQueue-10                   1.378Mi ± 0%    1.325Mi ± 0%   -3.86% (p=0.002 n=6)
+RunStatsReadCalls/StatsSeries24hHourly-10              974.5Ki ± 0%    966.7Ki ± 0%   -0.80% (p=0.002 n=6)
+RunStatsReadCalls/BaselinesMemoized-10                 1.340Ki ± 0%    1.340Ki ± 0%        ~ (p=1.000 n=6) ¹
+RunStatsReadCalls/Anomalies-10                         1.089Mi ± 0%    1.029Mi ± 0%   -5.48% (p=0.002 n=6)
+RunStatsReadCalls/ErrorGroups24h-10                    2.252Mi ± 0%    1.869Mi ± 0%  -16.99% (p=0.002 n=6)
+RunStatsReadCalls/SampleQueueHealth-10                26.033Ki ± 0%    5.977Ki ± 0%  -77.04% (p=0.002 n=6)
+RunStatsReadCalls/RecentFailures-10                    59.15Ki ± 0%    50.93Ki ± 0%  -13.90% (p=0.002 n=6)
+RunStatsReadCalls/ListAuditPage50-10                   97.30Ki ± 0%    75.13Ki ± 0%  -22.78% (p=0.002 n=6)
+RunStatsReadCalls/ListNodeStartsPage-10                91.30Ki ± 0%    69.28Ki ± 0%  -24.12% (p=0.002 n=6)
+RunStatsReadCalls/ListNodes-10                         90.26Ki ± 0%    72.69Ki ± 0%  -19.46% (p=0.002 n=6)
+RunStatsReadCalls/ListLimiters-10                     159.29Ki ± 0%    41.15Ki ± 0%  -74.17% (p=0.002 n=6)
+RunStatsReadCalls/ListRunLogs200-10                    273.7Ki ± 0%    169.7Ki ± 0%  -37.99% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ListRunFinishesPage100-10   1129.0Ki ± 0%   1011.7Ki ± 0%  -10.39% (p=0.002 n=6)
+RunStatsReadCallsPostgres/QueueDepthHistoryDay-10      287.5Ki ± 0%    150.4Ki ± 0%  -47.70% (p=0.002 n=6)
+RunStatsReadCallsPostgres/Stats24h-10                  837.3Ki ± 0%    808.6Ki ± 0%   -3.43% (p=0.002 n=6)
+RunStatsReadCallsPostgres/Stats24hByQueue-10           1.060Mi ± 0%    1.007Mi ± 0%   -4.98% (p=0.002 n=6)
+RunStatsReadCallsPostgres/StatsSeries24hHourly-10      675.6Ki ± 0%    665.8Ki ± 1%   -1.45% (p=0.002 n=6)
+RunStatsReadCallsPostgres/BaselinesMemoized-10         1.610Ki ± 0%    1.609Ki ± 0%   -0.09% (p=0.028 n=6)
+RunStatsReadCallsPostgres/Anomalies-10                1079.6Ki ± 0%   1018.1Ki ± 0%   -5.70% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ErrorGroups24h-10            1.873Mi ± 1%    1.423Mi ± 0%  -24.04% (p=0.002 n=6)
+RunStatsReadCallsPostgres/SampleQueueHealth-10        29.987Ki ± 1%    6.408Ki ± 0%  -78.63% (p=0.002 n=6)
+RunStatsReadCallsPostgres/RecentFailures-10            54.23Ki ± 1%    44.55Ki ± 0%  -17.85% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ListAuditPage50-10           82.46Ki ± 0%    60.14Ki ± 0%  -27.06% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ListNodeStartsPage-10        75.39Ki ± 0%    53.23Ki ± 0%  -29.39% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ListNodes-10                 70.83Ki ± 0%    53.07Ki ± 0%  -25.08% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ListLimiters-10             169.12Ki ± 0%    37.89Ki ± 0%  -77.59% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ListRunLogs200-10            217.9Ki ± 0%    114.0Ki ± 0%  -47.69% (p=0.002 n=6)
+geomean                                                209.5Ki         145.6Ki       -30.49%
+¹ all samples are equal
+
+                                                    │   before    │                after                 │
+                                                    │  allocs/op  │  allocs/op   vs base                 │
+RunStatsReadCalls/ListRunFinishesPage100-10           52.40k ± 0%   40.39k ± 0%  -22.91% (p=0.002 n=6)
+RunStatsReadCalls/QueueDepthHistoryDay-10             15.87k ± 0%   12.97k ± 0%  -18.25% (p=0.002 n=6)
+RunStatsReadCalls/Stats24h-10                         33.75k ± 0%   33.30k ± 0%   -1.33% (p=0.002 n=6)
+RunStatsReadCalls/Stats24hByQueue-10                  36.99k ± 0%   36.10k ± 0%   -2.41% (p=0.002 n=6)
+RunStatsReadCalls/StatsSeries24hHourly-10             31.89k ± 0%   31.77k ± 0%   -0.38% (p=0.002 n=6)
+RunStatsReadCalls/BaselinesMemoized-10                 27.00 ± 0%    27.00 ± 0%        ~ (p=1.000 n=6) ¹
+RunStatsReadCalls/Anomalies-10                        7.177k ± 0%   6.187k ± 0%  -13.79% (p=0.002 n=6)
+RunStatsReadCalls/ErrorGroups24h-10                   68.90k ± 0%   62.12k ± 0%   -9.85% (p=0.002 n=6)
+RunStatsReadCalls/SampleQueueHealth-10                 411.0 ± 0%    159.0 ± 0%  -61.31% (p=0.002 n=6)
+RunStatsReadCalls/RecentFailures-10                   1049.0 ± 0%    712.0 ± 0%  -32.13% (p=0.002 n=6)
+RunStatsReadCalls/ListAuditPage50-10                  2.568k ± 0%   1.828k ± 0%  -28.82% (p=0.002 n=6)
+RunStatsReadCalls/ListNodeStartsPage-10               1.729k ± 0%   1.291k ± 0%  -25.33% (p=0.002 n=6)
+RunStatsReadCalls/ListNodes-10                        2.152k ± 0%   1.623k ± 0%  -24.58% (p=0.002 n=6)
+RunStatsReadCalls/ListLimiters-10                     2267.0 ± 0%    996.0 ± 0%  -56.07% (p=0.002 n=6)
+RunStatsReadCalls/ListRunLogs200-10                   6.876k ± 0%   4.843k ± 0%  -29.57% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ListRunFinishesPage100-10   36.29k ± 0%   24.28k ± 0%  -33.09% (p=0.002 n=6)
+RunStatsReadCallsPostgres/QueueDepthHistoryDay-10     5.790k ± 0%   2.890k ± 0%  -50.09% (p=0.002 n=6)
+RunStatsReadCallsPostgres/Stats24h-10                 23.02k ± 0%   22.56k ± 0%   -1.96% (p=0.002 n=6)
+RunStatsReadCallsPostgres/Stats24hByQueue-10          25.56k ± 0%   24.67k ± 0%   -3.49% (p=0.002 n=6)
+RunStatsReadCallsPostgres/StatsSeries24hHourly-10     21.68k ± 0%   21.55k ± 0%   -0.57% (p=0.002 n=6)
+RunStatsReadCallsPostgres/BaselinesMemoized-10         30.00 ± 0%    30.00 ± 0%        ~ (p=1.000 n=6) ¹
+RunStatsReadCallsPostgres/Anomalies-10                5.685k ± 0%   4.693k ± 0%  -17.45% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ErrorGroups24h-10           49.17k ± 0%   42.03k ± 0%  -14.53% (p=0.002 n=6)
+RunStatsReadCallsPostgres/SampleQueueHealth-10         418.0 ± 0%    133.0 ± 0%  -68.18% (p=0.002 n=6)
+RunStatsReadCallsPostgres/RecentFailures-10            755.0 ± 0%    394.0 ± 0%  -47.81% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ListAuditPage50-10          1615.0 ± 0%    873.0 ± 0%  -45.94% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ListNodeStartsPage-10       1086.0 ± 0%    644.0 ± 0%  -40.70% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ListNodes-10                1347.0 ± 0%    816.0 ± 0%  -39.42% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ListLimiters-10             2060.0 ± 0%    658.0 ± 0%  -68.06% (p=0.002 n=6)
+RunStatsReadCallsPostgres/ListRunLogs200-10           4.284k ± 0%   2.250k ± 0%  -47.48% (p=0.002 n=6)
+geomean                                               4.176k        2.903k       -30.48%
+¹ all samples are equal
+
+# PostgreSQL per call, ten samples a side (the six rounds and four more)
+
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+                                                    │    before    │                after                 │
+                                                    │    sec/op    │    sec/op     vs base                │
+RunStatsReadCallsPostgres/ListRunFinishesPage100-10   8.658m ±  7%   8.555m ±  4%        ~ (p=0.353 n=10)
+RunStatsReadCallsPostgres/QueueDepthHistoryDay-10     797.3µ ±  7%   707.2µ ±  2%  -11.30% (p=0.000 n=10)
+RunStatsReadCallsPostgres/Stats24h-10                 8.854m ± 15%   8.819m ±  2%        ~ (p=0.796 n=10)
+RunStatsReadCallsPostgres/Stats24hByQueue-10          9.256m ±  3%   9.316m ±  2%        ~ (p=0.971 n=10)
+RunStatsReadCallsPostgres/StatsSeries24hHourly-10     9.281m ±  2%   9.292m ±  3%        ~ (p=0.529 n=10)
+RunStatsReadCallsPostgres/BaselinesMemoized-10        44.16µ ± 19%   44.85µ ±  6%        ~ (p=0.912 n=10)
+RunStatsReadCallsPostgres/Anomalies-10                1.493m ±  4%   1.508m ±  5%        ~ (p=0.393 n=10)
+RunStatsReadCallsPostgres/ErrorGroups24h-10           14.55m ±  5%   13.98m ± 69%   -3.92% (p=0.043 n=10)
+RunStatsReadCallsPostgres/SampleQueueHealth-10        1.475m ± 56%   1.466m ± 27%        ~ (p=0.684 n=10)
+RunStatsReadCallsPostgres/RecentFailures-10           658.2µ ± 21%   616.0µ ± 33%        ~ (p=0.123 n=10)
+RunStatsReadCallsPostgres/ListAuditPage50-10          210.9µ ±  3%   144.0µ ±  6%  -31.74% (p=0.001 n=10)
+RunStatsReadCallsPostgres/ListNodeStartsPage-10       197.9µ ±  4%   159.2µ ± 24%  -19.55% (p=0.007 n=10)
+RunStatsReadCallsPostgres/ListNodes-10                237.5µ ±  5%   184.1µ ± 59%  -22.48% (p=0.019 n=10)
+RunStatsReadCallsPostgres/ListLimiters-10             1.379m ±  3%   1.171m ± 37%        ~ (p=0.143 n=10)
+RunStatsReadCallsPostgres/ListRunLogs200-10           429.9µ ±  3%   248.4µ ±  5%  -42.23% (p=0.002 n=10)
+geomean                                               1.251m         1.111m        -11.20%
+
+                                                    │    before     │                 after                 │
+                                                    │     B/op      │     B/op       vs base                │
+RunStatsReadCallsPostgres/ListRunFinishesPage100-10   1129.0Ki ± 0%   1011.7Ki ± 0%  -10.39% (p=0.000 n=10)
+RunStatsReadCallsPostgres/QueueDepthHistoryDay-10      287.5Ki ± 0%    150.4Ki ± 0%  -47.70% (p=0.000 n=10)
+RunStatsReadCallsPostgres/Stats24h-10                  837.0Ki ± 0%    808.7Ki ± 0%   -3.39% (p=0.000 n=10)
+RunStatsReadCallsPostgres/Stats24hByQueue-10           1.059Mi ± 0%    1.006Mi ± 0%   -5.00% (p=0.000 n=10)
+RunStatsReadCallsPostgres/StatsSeries24hHourly-10      675.4Ki ± 0%    666.4Ki ± 0%   -1.32% (p=0.000 n=10)
+RunStatsReadCallsPostgres/BaselinesMemoized-10         1.610Ki ± 0%    1.608Ki ± 0%   -0.12% (p=0.001 n=10)
+RunStatsReadCallsPostgres/Anomalies-10                1079.6Ki ± 0%   1018.1Ki ± 0%   -5.70% (p=0.000 n=10)
+RunStatsReadCallsPostgres/ErrorGroups24h-10            1.871Mi ± 0%    1.424Mi ± 0%  -23.91% (p=0.000 n=10)
+RunStatsReadCallsPostgres/SampleQueueHealth-10        29.958Ki ± 1%    6.408Ki ± 0%  -78.61% (p=0.000 n=10)
+RunStatsReadCallsPostgres/RecentFailures-10            54.21Ki ± 0%    44.55Ki ± 0%  -17.82% (p=0.000 n=10)
+RunStatsReadCallsPostgres/ListAuditPage50-10           82.46Ki ± 0%    60.14Ki ± 0%  -27.06% (p=0.000 n=10)
+RunStatsReadCallsPostgres/ListNodeStartsPage-10        75.39Ki ± 0%    53.23Ki ± 0%  -29.39% (p=0.000 n=10)
+RunStatsReadCallsPostgres/ListNodes-10                 70.84Ki ± 0%    53.06Ki ± 0%  -25.10% (p=0.000 n=10)
+RunStatsReadCallsPostgres/ListLimiters-10             168.94Ki ± 0%    37.89Ki ± 0%  -77.57% (p=0.000 n=10)
+RunStatsReadCallsPostgres/ListRunLogs200-10            217.9Ki ± 0%    114.0Ki ± 0%  -47.69% (p=0.000 n=10)
+geomean                                                191.8Ki         128.3Ki       -33.07%
+
+                                                    │   before    │                 after                 │
+                                                    │  allocs/op  │  allocs/op   vs base                  │
+RunStatsReadCallsPostgres/ListRunFinishesPage100-10   36.29k ± 0%   24.28k ± 0%  -33.09% (p=0.000 n=10)
+RunStatsReadCallsPostgres/QueueDepthHistoryDay-10     5.790k ± 0%   2.890k ± 0%  -50.09% (p=0.000 n=10)
+RunStatsReadCallsPostgres/Stats24h-10                 23.02k ± 0%   22.56k ± 0%   -1.96% (p=0.000 n=10)
+RunStatsReadCallsPostgres/Stats24hByQueue-10          25.56k ± 0%   24.67k ± 0%   -3.49% (p=0.000 n=10)
+RunStatsReadCallsPostgres/StatsSeries24hHourly-10     21.68k ± 0%   21.55k ± 0%   -0.56% (p=0.000 n=10)
+RunStatsReadCallsPostgres/BaselinesMemoized-10         30.00 ± 0%    30.00 ± 0%        ~ (p=1.000 n=10) ¹
+RunStatsReadCallsPostgres/Anomalies-10                5.685k ± 0%   4.693k ± 0%  -17.45% (p=0.000 n=10)
+RunStatsReadCallsPostgres/ErrorGroups24h-10           49.17k ± 0%   42.03k ± 0%  -14.52% (p=0.000 n=10)
+RunStatsReadCallsPostgres/SampleQueueHealth-10         418.0 ± 0%    133.0 ± 0%  -68.18% (p=0.000 n=10)
+RunStatsReadCallsPostgres/RecentFailures-10            755.0 ± 0%    394.0 ± 0%  -47.81% (p=0.000 n=10)
+RunStatsReadCallsPostgres/ListAuditPage50-10          1615.0 ± 0%    873.0 ± 0%  -45.94% (p=0.000 n=10)
+RunStatsReadCallsPostgres/ListNodeStartsPage-10       1086.0 ± 0%    644.0 ± 0%  -40.70% (p=0.000 n=10)
+RunStatsReadCallsPostgres/ListNodes-10                1347.0 ± 0%    816.0 ± 0%  -39.42% (p=0.000 n=10)
+RunStatsReadCallsPostgres/ListLimiters-10             2059.5 ± 0%    658.0 ± 0%  -68.05% (p=0.000 n=10)
+RunStatsReadCallsPostgres/ListRunLogs200-10           4.284k ± 0%   2.250k ± 0%  -47.48% (p=0.000 n=10)
+geomean                                               3.505k        2.238k       -36.13%
+¹ all samples are equal
+
+# The stats benchmarks, six samples a side
+
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+                                           │     before     │                after                │
+                                           │     sec/op     │    sec/op      vs base              │
+Stats24hSQLite-10                             1.372m ±   2%   1.348m ±   6%       ~ (p=0.485 n=6)
+Stats30dSQLite-10                             14.23m ±   1%   13.57m ±   2%  -4.63% (p=0.002 n=6)
+StatsSeries30dHourlySQLite-10                 7.141m ±   2%   7.024m ±   2%  -1.63% (p=0.015 n=6)
+AggregateRawHourSQLite-10                     1.023m ±   2%   1.011m ±   4%       ~ (p=0.394 n=6)
+StatsReadsPostgres/Stats24h-10                2.516m ±   5%   2.502m ±   3%       ~ (p=0.818 n=6)
+StatsReadsPostgres/Stats30d-10                14.13m ±  11%   14.28m ±   9%       ~ (p=0.240 n=6)
+StatsReadsPostgres/StatsSeries30dHourly-10    8.886m ±   7%   8.665m ±  26%       ~ (p=0.485 n=6)
+StatsReadsPostgres/RollupHour-10              3.742m ±   8%   3.643m ±  62%       ~ (p=0.240 n=6)
+StatsReadsPostgres/AggregateRawHour-10        2.177m ±  40%   2.148m ±  67%       ~ (p=1.000 n=6)
+StatsReadsPostgres/ListRunning-10            108.15µ ± 114%   99.41µ ± 262%       ~ (p=0.240 n=6)
+geomean                                       2.883m          2.815m         -2.36%
+
+                                           │    before    │               after                │
+                                           │     B/op     │     B/op      vs base              │
+Stats24hSQLite-10                            484.4Ki ± 0%   455.4Ki ± 0%  -5.99% (p=0.002 n=6)
+Stats30dSQLite-10                            9.250Mi ± 0%   8.392Mi ± 0%  -9.28% (p=0.002 n=6)
+StatsSeries30dHourlySQLite-10                4.724Mi ± 0%   4.513Mi ± 0%  -4.46% (p=0.002 n=6)
+AggregateRawHourSQLite-10                    149.4Ki ± 0%   149.4Ki ± 0%       ~ (p=0.699 n=6)
+StatsReadsPostgres/Stats24h-10               426.1Ki ± 0%   395.6Ki ± 0%  -7.15% (p=0.002 n=6)
+StatsReadsPostgres/Stats30d-10               8.795Mi ± 0%   7.936Mi ± 0%  -9.77% (p=0.002 n=6)
+StatsReadsPostgres/StatsSeries30dHourly-10   4.525Mi ± 0%   4.305Mi ± 0%  -4.86% (p=0.002 n=6)
+StatsReadsPostgres/RollupHour-10             332.8Ki ± 0%   333.3Ki ± 1%  +0.17% (p=0.009 n=6)
+StatsReadsPostgres/AggregateRawHour-10       99.79Ki ± 1%   99.16Ki ± 0%  -0.64% (p=0.015 n=6)
+StatsReadsPostgres/ListRunning-10            3.859Ki ± 6%   3.827Ki ± 0%  -0.84% (p=0.002 n=6)
+geomean                                      613.5Ki        586.8Ki       -4.35%
+
+                                           │    before    │                after                 │
+                                           │  allocs/op   │  allocs/op   vs base                 │
+Stats24hSQLite-10                             8.179k ± 0%   7.709k ± 0%   -5.75% (p=0.002 n=6)
+Stats30dSQLite-10                            101.43k ± 0%   87.04k ± 0%  -14.19% (p=0.002 n=6)
+StatsSeries30dHourlySQLite-10                 30.25k ± 0%   26.64k ± 0%  -11.92% (p=0.002 n=6)
+AggregateRawHourSQLite-10                     5.307k ± 0%   5.307k ± 0%        ~ (p=1.000 n=6) ¹
+StatsReadsPostgres/Stats24h-10                5.902k ± 0%   5.430k ± 0%   -8.00% (p=0.002 n=6)
+StatsReadsPostgres/Stats30d-10                76.89k ± 0%   62.50k ± 0%  -18.72% (p=0.002 n=6)
+StatsReadsPostgres/StatsSeries30dHourly-10    22.95k ± 0%   19.35k ± 0%  -15.72% (p=0.002 n=6)
+StatsReadsPostgres/RollupHour-10              4.400k ± 0%   4.400k ± 0%        ~ (p=1.000 n=6)
+StatsReadsPostgres/AggregateRawHour-10        3.608k ± 0%   3.608k ± 0%        ~ (p=1.000 n=6) ¹
+StatsReadsPostgres/ListRunning-10              54.00 ± 4%    54.00 ± 0%        ~ (p=1.000 n=6)
+geomean                                       8.082k        7.460k        -7.70%
+¹ all samples are equal

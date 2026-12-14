@@ -77,7 +77,7 @@ func assertRecentFailuresLoadsNoArgsOrOutput(t *testing.T, db *gorm.DB) {
 		}
 	}
 
-	sqls, recorded := countStatements(db)
+	sqls, recorded := recordPoolStatements(t, db)
 	got, err := RecentFailures(ctx, recorded, RecentFailuresParams{Limit: 10})
 	require.NoError(t, err)
 

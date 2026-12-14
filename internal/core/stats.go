@@ -198,12 +198,16 @@ func Stats(ctx context.Context, db *gorm.DB, p StatsParams) (StatsResult, error)
 	if p.From.IsZero() || p.To.IsZero() || !p.From.Before(p.To) {
 		return StatsResult{}, newValidationError("stats window", "requires From before To")
 	}
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return StatsResult{}, fmt.Errorf("flywheel: Stats: %w", err)
+	}
 	f := statsFilter{Kind: p.Kind, Queue: p.Queue}
 	class := rowsFor(f, true)
 	if groupBy != StatsByKind {
 		class = groupRows
 	}
-	merged, cov, err := windowAggs(ctx, db, p.From, p.To, f, class, p.MaxRawSpan)
+	merged, cov, err := windowAggs(ctx, db, ex, p.From, p.To, f, class, p.MaxRawSpan)
 	if err != nil {
 		return StatsResult{}, fmt.Errorf("flywheel: Stats: %w", err)
 	}
@@ -251,9 +255,12 @@ func groupKindStats(aggs map[statsGroup]*runAgg, groupBy StatsGroupBy) ([]KindSt
 
 // windowAggs aggregates [from, to) per (kind, queue), serving whole rolled hours
 // from rollups and the rest raw. It is the shared core of Stats and of every
-// series bucket that straddles the watermark.
+// series bucket that straddles the watermark. It reads the rolled hours on ex,
+// db's executor; the progress, the raw-span trim and the raw aggregates run on
+// db, which their own functions bridge.
 func windowAggs(
-	ctx context.Context, db *gorm.DB, from, to time.Time, f statsFilter, class rollupRows, maxRaw time.Duration,
+	ctx context.Context, db *gorm.DB, ex Executor, from, to time.Time, f statsFilter, class rollupRows,
+	maxRaw time.Duration,
 ) (map[statsGroup]*runAgg, StatsCoverage, error) {
 	p, _, err := readStatsProgress(ctx, db)
 	if err != nil {
@@ -266,7 +273,7 @@ func windowAggs(
 
 	merged := map[statsGroup]*runAgg{}
 	if plan.rolledFrom.Before(plan.rolledTo) {
-		hours, err := loadRolledHours(ctx, db, plan.rolledFrom, plan.rolledTo, f, class)
+		hours, err := loadRolledHours(ctx, ex, plan.rolledFrom, plan.rolledTo, f, class)
 		if err != nil {
 			return nil, StatsCoverage{}, err
 		}
@@ -420,57 +427,59 @@ const rolledColumns = `bucket_start_unix, kind, queue, attempts, success, error,
 	`wait_count, wait_sum_ms, wait_max_ms, wait_hist, cost_micros_sum, hist_version, enqueued`
 
 // loadRolledHours reads one class of rollup rows for hours in [from, to),
-// filtered, in hour order. It is one primary-key range read.
+// filtered, in hour order, on ex. It is one primary-key range read.
 //
-// It scans by hand rather than through GORM's struct mapping, and parses the
+// It scans by hand, into one destination list for every row, and parses the
 // histograms with parseSparseHist rather than encoding/json: a month of hourly
-// rows across twenty kinds is tens of thousands of rows, and reflection per
-// field per row was most of what a 30-day Stats call cost.
+// rows across twenty kinds is tens of thousands of rows, and decoding each row
+// by reflection was most of what a 30-day Stats call once cost.
 func loadRolledHours(
-	ctx context.Context, db *gorm.DB, from, to time.Time, f statsFilter, class rollupRows,
+	ctx context.Context, ex Executor, from, to time.Time, f statsFilter, class rollupRows,
 ) ([]rolledHour, error) {
-	query := `SELECT ` + rolledColumns + ` FROM job_stats_hourly WHERE bucket_start_unix >= ? AND bucket_start_unix < ?`
-	args := []any{from.Unix(), to.Unix()}
+	var a sqlArgs
+	query := `SELECT ` + rolledColumns + ` FROM job_stats_hourly WHERE bucket_start_unix >= ` + a.bind(from.Unix()) +
+		` AND bucket_start_unix < ` + a.bind(to.Unix())
 	switch class {
 	case groupRows:
-		query += ` AND kind <> ? AND queue <> ?`
-		args = append(args, statsTotalKey, statsTotalKey)
+		query += ` AND kind <> ` + a.bind(statsTotalKey) + ` AND queue <> ` + a.bind(statsTotalKey)
 	case kindRows:
-		query += ` AND kind <> ? AND queue = ?`
-		args = append(args, statsTotalKey, statsTotalKey)
+		query += ` AND kind <> ` + a.bind(statsTotalKey) + ` AND queue = ` + a.bind(statsTotalKey)
 	case totalRows:
-		query += ` AND kind = ? AND queue = ?`
-		args = append(args, statsTotalKey, statsTotalKey)
+		query += ` AND kind = ` + a.bind(statsTotalKey) + ` AND queue = ` + a.bind(statsTotalKey)
 	}
 	if f.Kind != "" && class != totalRows {
-		query += ` AND kind = ?`
-		args = append(args, f.Kind)
+		query += ` AND kind = ` + a.bind(f.Kind)
 	}
 	if f.Queue != "" && class == groupRows {
-		query += ` AND queue = ?`
-		args = append(args, f.Queue)
+		query += ` AND queue = ` + a.bind(f.Queue)
 	}
-	rows, err := db.WithContext(ctx).Raw(query+` ORDER BY bucket_start_unix`, args...).Rows()
+	rows, err := ex.Query(ctx, query+` ORDER BY bucket_start_unix`, a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("read stats rollups: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 
-	var out []rolledHour
+	var (
+		out               []rolledHour
+		bucket            int64
+		agg               runAgg
+		durHist, waitHist []byte
+		slowest           *string
+		version           int64
+	)
+	// Every field of agg but the histograms and the slowest run is scanned
+	// afresh for each row, and those three are set from the row below.
+	dest := []any{
+		&bucket, &agg.Kind, &agg.Queue, &agg.Attempts, &agg.Success, &agg.Error, &agg.Timeout,
+		&agg.Snooze, &agg.Cancelled, &agg.Crashed, &agg.Superseded, &agg.Discarded,
+		&agg.DurCount, &agg.DurSumMs, &agg.DurMaxMs, &durHist, &slowest,
+		&agg.WaitCount, &agg.WaitSumMs, &agg.WaitMaxMs, &waitHist, &agg.CostMicrosSum, &version, &agg.Enqueued,
+	}
 	for rows.Next() {
-		var (
-			bucket            int64
-			a                 runAgg
-			durHist, waitHist []byte
-			slowest           *string
-			version           int64
-		)
-		if err := rows.Scan(&bucket, &a.Kind, &a.Queue, &a.Attempts, &a.Success, &a.Error, &a.Timeout,
-			&a.Snooze, &a.Cancelled, &a.Crashed, &a.Superseded, &a.Discarded,
-			&a.DurCount, &a.DurSumMs, &a.DurMaxMs, &durHist, &slowest,
-			&a.WaitCount, &a.WaitSumMs, &a.WaitMaxMs, &waitHist, &a.CostMicrosSum, &version, &a.Enqueued); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, fmt.Errorf("read stats rollups: scan: %w", err)
 		}
+		a := agg
 		if version != histVersion {
 			return nil, fmt.Errorf("stats row %d/%s/%s: unsupported hist_version %d", bucket, a.Kind, a.Queue, version)
 		}
@@ -480,19 +489,16 @@ func loadRolledHours(
 		if a.WaitHist, err = parseSparseHist(waitHist); err != nil {
 			return nil, err
 		}
-		if slowest != nil {
-			a.SlowestRunID = *slowest
-		}
+		a.SlowestRunID = deref(slowest)
 		if len(out) == 0 || out[len(out)-1].start.Unix() != bucket {
 			out = append(out, rolledHour{start: time.Unix(bucket, 0).UTC(), aggs: map[statsGroup]*runAgg{}})
 		}
-		agg := a
-		out[len(out)-1].aggs[statsGroup{Kind: a.Kind, Queue: a.Queue}] = &agg
+		out[len(out)-1].aggs[statsGroup{Kind: a.Kind, Queue: a.Queue}] = &a
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read stats rollups: %w", err)
 	}
-	return out, nil
+	return out, rows.Close()
 }
 
 // kindStatsFromAgg projects an aggregate into the public KindStats.
@@ -608,6 +614,10 @@ func StatsSeries(ctx context.Context, db *gorm.DB, p SeriesParams) ([]StatsPoint
 	if err != nil {
 		return nil, err
 	}
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: StatsSeries: %w", err)
+	}
 
 	progress, _, err := readStatsProgress(ctx, db)
 	if err != nil {
@@ -629,7 +639,7 @@ func StatsSeries(ctx context.Context, db *gorm.DB, p SeriesParams) ([]StatsPoint
 		start := maxTime(buckets[0][0], progress.From)
 		end := minTime(buckets[len(buckets)-1][1], progress.To)
 		if start.Before(end) {
-			hours, err := loadRolledHours(ctx, db, start, end, f, rowsFor(f, false))
+			hours, err := loadRolledHours(ctx, ex, start, end, f, rowsFor(f, false))
 			if err != nil {
 				return nil, fmt.Errorf("flywheel: StatsSeries: %w", err)
 			}
@@ -753,8 +763,13 @@ func Baselines(ctx context.Context, db *gorm.DB, window time.Duration) ([]Baseli
 			return cached, nil
 		}
 	}
+	// Bridged only past the memo, so a memoized read stays one primary-key read.
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: Baselines: %w", err)
+	}
 	from := maxTime(floorHour(p.To.Add(-window)), p.From)
-	hours, err := loadRolledHours(ctx, db, from, p.To, statsFilter{}, kindRows)
+	hours, err := loadRolledHours(ctx, ex, from, p.To, statsFilter{}, kindRows)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: Baselines: %w", err)
 	}

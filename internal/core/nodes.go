@@ -128,16 +128,20 @@ func ListNodes(ctx context.Context, db *gorm.DB, p ListNodesParams) ([]NodeInfo,
 		staleAfter = defaultNodeStaleAfter
 	}
 	now := models.ClockFrom(ctx).Now(ctx)
-
-	q := db.WithContext(ctx).Model(&jobNodeRow{})
-	if p.StoppedSince.IsZero() {
-		q = q.Where("stopped_at IS NULL")
-	} else {
-		q = q.Where("stopped_at IS NULL OR stopped_at >= ?", p.StoppedSince.UTC())
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: ListNodes: %w", err)
 	}
-	var rows []jobNodeRow
-	if err := q.Order("CASE WHEN stopped_at IS NULL THEN 0 ELSE 1 END, started_at DESC, id DESC").
-		Limit(limit).Find(&rows).Error; err != nil {
+
+	var a sqlArgs
+	query := "SELECT " + jobNodeColumns + " FROM job_nodes WHERE stopped_at IS NULL"
+	if !p.StoppedSince.IsZero() {
+		query += " OR stopped_at >= " + a.bind(p.StoppedSince.UTC())
+	}
+	query += " ORDER BY CASE WHEN stopped_at IS NULL THEN 0 ELSE 1 END, started_at DESC, id DESC " +
+		limitSQL(&a, dialectOf(ex), limit)
+	rows, err := scanNodeRows(ctx, ex, query, a.vals, jobNodeDest)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: ListNodes: %w", err)
 	}
 
@@ -151,6 +155,50 @@ func ListNodes(ctx context.Context, db *gorm.DB, p ListNodesParams) ([]NodeInfo,
 		out[i] = info
 	}
 	return out, nil
+}
+
+// jobNodeColumns are every column of job_nodes, in the order jobNodeDest scans
+// them.
+const jobNodeColumns = "id, executor_id, host, version, commit_hash, started_at, heartbeat_at, stopped_at, " +
+	"scheduler, draining, drain_requested_at, runners, kinds"
+
+// jobNodeDest returns where a row selected as jobNodeColumns scans to: r's
+// fields, in the list's order. The id scans into a string, so a uuid id reads as
+// its text, and the runners and kinds as the bytes stored.
+func jobNodeDest(r *jobNodeRow) []any {
+	return []any{
+		&r.ID, &r.ExecutorID, &r.Host, &r.Version, &r.CommitHash, &r.StartedAt, &r.HeartbeatAt, &r.StoppedAt,
+		&r.Scheduler, &r.Draining, &r.DrainRequestedAt, (*[]byte)(&r.Runners), (*[]byte)(&r.Kinds),
+	}
+}
+
+// scanNodeRows runs query on ex and scans every row it reads into a jobNodeRow
+// through the destinations dest returns for it, built once for the read:
+// jobNodeDest for a statement selecting jobNodeColumns, nodeStartDest for one
+// selecting nodeStartColumns.
+func scanNodeRows(
+	ctx context.Context, ex Executor, query string, args []any, dest func(*jobNodeRow) []any,
+) ([]jobNodeRow, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []jobNodeRow
+		row jobNodeRow
+	)
+	to := dest(&row)
+	for rows.Next() {
+		if err := rows.Scan(to...); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // nodeInfoFromRow maps a job_nodes row to its NodeInfo, decoding its runners

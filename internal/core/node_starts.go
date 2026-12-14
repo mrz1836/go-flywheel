@@ -106,18 +106,25 @@ func ListNodeStarts(ctx context.Context, db *gorm.DB, p NodeStartsParams) (NodeS
 		until = models.ClockFrom(ctx).Now(ctx)
 	}
 
-	q := db.WithContext(ctx).Model(&jobNodeRow{}).Select("id, version, commit_hash, runners, started_at").
-		Where("started_at < ?", until.UTC())
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return NodeStartsPage{}, fmt.Errorf("flywheel: list node starts: %w", err)
+	}
+	var a sqlArgs
+	query := "SELECT " + nodeStartColumns + " FROM job_nodes WHERE started_at < " + a.bind(until.UTC())
 	if !p.Since.IsZero() {
-		q = q.Where("started_at >= ?", p.Since.UTC())
+		query += " AND started_at >= " + a.bind(p.Since.UTC())
 	}
 	if after != nil {
 		at, _ := time.Parse(time.RFC3339Nano, after.StartedAt) // decodeNodeStartsCursor parsed it
 		at = at.UTC()
-		q = q.Where("(started_at > ? OR (started_at = ? AND id > ?))", at, at, after.ID)
+		query += " AND (started_at > " + a.bind(at) + " OR (started_at = " + a.bind(at) + " AND id > " +
+			a.bind(after.ID) + "))"
 	}
-	var rows []jobNodeRow
-	if err := q.Order("started_at, id").Limit(limit + 1).Find(&rows).Error; err != nil {
+	// One row past the page says whether another page follows.
+	query += " ORDER BY started_at, id " + limitSQL(&a, dialectOf(ex), limit+1)
+	rows, err := scanNodeRows(ctx, ex, query, a.vals, nodeStartDest)
+	if err != nil {
 		return NodeStartsPage{}, fmt.Errorf("flywheel: list node starts: %w", err)
 	}
 
@@ -134,6 +141,16 @@ func ListNodeStarts(ctx context.Context, db *gorm.DB, p NodeStartsParams) (NodeS
 		page.Starts = append(page.Starts, start)
 	}
 	return page, nil
+}
+
+// nodeStartColumns are the job_nodes columns a NodeStart is read from, in the
+// order nodeStartDest scans them.
+const nodeStartColumns = "id, version, commit_hash, runners, started_at"
+
+// nodeStartDest returns where a row selected as nodeStartColumns scans to: r's
+// fields, in the list's order, the runners as the bytes stored.
+func nodeStartDest(r *jobNodeRow) []any {
+	return []any{&r.ID, &r.Version, &r.CommitHash, (*[]byte)(&r.Runners), &r.StartedAt}
 }
 
 // nodeStartFromRow maps a job_nodes row to its NodeStart, taking the executor
