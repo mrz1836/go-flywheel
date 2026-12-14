@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -63,6 +64,17 @@ func remainingAuditIDs(t testing.TB, db *gorm.DB) []string {
 	return ids
 }
 
+// afterAuditDeletes calls fn after each delete of job_audit entries that ran,
+// seen at db's connection pool (hookStatements), however it was built.
+func afterAuditDeletes(t *testing.T, db *gorm.DB, fn func()) {
+	t.Helper()
+	hookStatements(t, db, stmtHook{executed: func(_ context.Context, query string, _ []any, _ int64) {
+		if strings.HasPrefix(normalizeSQL(query), "DELETE FROM job_audit ") {
+			fn()
+		}
+	}})
+}
+
 // cancelAfterContext is a context whose Err reports cancellation once cancel
 // is called, while Done never closes: a statement already running is not cut
 // short, and the cancellation shows at the next check between batches.
@@ -93,8 +105,7 @@ func TestDeleteAuditEntriesPrunesOnlyOlderEntriesInBatches(t *testing.T) {
 		db := newDB(t)
 		seedAgedAuditEntries(t, db, cutoff)
 		var deletes atomic.Int32
-		require.NoError(t, db.Callback().Delete().After("gorm:delete").Register("test:count_deletes",
-			func(*gorm.DB) { deletes.Add(1) }))
+		afterAuditDeletes(t, db, func() { deletes.Add(1) })
 
 		n, err := DeleteAuditEntriesWithOptions(context.Background(), db, cutoff, RetentionOpts{BatchSize: 2})
 		require.NoError(t, err)
@@ -120,8 +131,7 @@ func TestDeleteAuditEntriesPrunesOnlyOlderEntriesInBatches(t *testing.T) {
 		db := newDB(t)
 		seedAgedAuditEntries(t, db, cutoff)
 		ctx := &cancelAfterContext{Context: context.Background()}
-		require.NoError(t, db.Callback().Delete().After("gorm:delete").Register("test:cancel_after_first",
-			func(*gorm.DB) { ctx.cancel() }))
+		afterAuditDeletes(t, db, ctx.cancel)
 
 		n, err := DeleteAuditEntriesWithOptions(ctx, db, cutoff, RetentionOpts{BatchSize: 2})
 		require.ErrorIs(t, err, context.Canceled)

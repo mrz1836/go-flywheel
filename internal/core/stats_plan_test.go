@@ -36,18 +36,38 @@ func (r *sqlRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
 
 // captureSQL runs fn against a session of db that records its statements, and
 // returns the SELECTs it issued.
+//
+// The statements are recorded where they leave for the database, at the
+// session's connection pool (hookStatements), so a statement the runtime runs as
+// plain SQL is captured as well as one GORM builds, and the dialector
+// interpolates each one's bound values, as GORM's logger renders a statement,
+// so what comes back is directly EXPLAIN-able. The SQLite version check the
+// executor runs once per process is not the API's, and is left out.
 func captureSQL(t *testing.T, db *gorm.DB, fn func(db *gorm.DB)) []string {
 	t.Helper()
-	rec := &sqlRecorder{Interface: logger.Discard}
-	fn(db.Session(&gorm.Session{Logger: rec}))
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	var out []string
-	for _, s := range rec.stmt {
-		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(s)), "SELECT") {
-			out = append(out, s)
-		}
+	var (
+		mu  sync.Mutex
+		out []string
+	)
+	// A GORM session with a context of its own has a statement of its own, so the
+	// hook stays off db. It keeps db's context.
+	ctx := db.Statement.Context
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	capture := db.Session(&gorm.Session{Context: ctx})
+	hookStatements(t, capture, stmtHook{before: func(_ context.Context, query string, args []any) error {
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "SELECT") &&
+			normalizeSQL(query) != "SELECT sqlite_version()" {
+			mu.Lock()
+			out = append(out, db.Explain(query, args...))
+			mu.Unlock()
+		}
+		return nil
+	}})
+	fn(capture)
+	mu.Lock()
+	defer mu.Unlock()
 	require.NotEmpty(t, out, "the API issued no SELECT")
 	return out
 }

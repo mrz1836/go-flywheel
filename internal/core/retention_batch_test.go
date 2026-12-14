@@ -184,11 +184,12 @@ func TestDeleteFinishedJobsCancelledReportsPartialProgress(t *testing.T) {
 	assert.EqualValues(t, 40, countRows(t, db, &jobRow{}), "nothing was touched")
 }
 
-// stmtRecorder captures every statement GORM sends, in order.
+// stmtRecorder captures every statement it is shown, in order: as a GORM
+// logger, every statement GORM sends, or, installed on a connection pool
+// (recordPool), every statement sent through it, however it was built.
 //
-// It is the same recording-logger pattern claim_plan_pg_test.go uses, for the
-// same reason: the statements are built inside unexported code, so there is
-// nothing to import and a copy kept here would drift.
+// The statements are built inside unexported code, so there is nothing to
+// import and a copy kept here would drift.
 type stmtRecorder struct {
 	mu   sync.Mutex
 	sqls []string
@@ -201,9 +202,24 @@ func (r *stmtRecorder) Error(context.Context, string, ...any)    {}
 
 func (r *stmtRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
 	sql, _ := fc()
+	r.record(sql)
+}
+
+// record keeps one statement.
+func (r *stmtRecorder) record(sql string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.sqls = append(r.sqls, sql)
+}
+
+// recordPool records every statement sent through db's connection pool, those
+// of the transactions begun from it included (hookStatements).
+func (r *stmtRecorder) recordPool(t testing.TB, db *gorm.DB) {
+	t.Helper()
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		r.record(query)
+		return nil
+	}})
 }
 
 // deletes returns the recorded DELETE statements, in order, labelled by table.
@@ -246,9 +262,7 @@ func TestDeleteFinishedJobsDeletesRunsBeforeJobsInEveryBatch(t *testing.T) {
 	seedTerminalJobs(t, db, 25, old)
 
 	rec := &stmtRecorder{}
-	prev := db.Logger
-	db.Logger = rec
-	t.Cleanup(func() { db.Logger = prev })
+	rec.recordPool(t, db)
 
 	deleted, err := DeleteFinishedJobsWithOptions(
 		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 10},
