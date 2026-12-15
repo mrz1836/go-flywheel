@@ -176,6 +176,7 @@ type (
 	QueueDepth            = core.QueueDepth
 	QueueDepthPoint       = core.QueueDepthPoint
 	QueueHealth           = core.QueueHealth
+	QueueHealthOpts       = core.QueueHealthOpts
 	QueueHistoryParams    = core.QueueHistoryParams
 	QueueInfo             = core.QueueInfo
 	RawJob                = core.RawJob
@@ -849,6 +850,10 @@ func RetryJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts Retry
 
 func SampleQueueHealth(ctx context.Context, db *gorm.DB) (QueueHealth, error) {
 	return core.SampleQueueHealth(ctx, db)
+}
+
+func SampleQueueHealthWithOptions(ctx context.Context, db *gorm.DB, opts QueueHealthOpts) (QueueHealth, error) {
+	return core.SampleQueueHealthWithOptions(ctx, db, opts)
 }
 
 // SchemaDiff returns the statements that bring db's copy of the runtime's tables

@@ -46,6 +46,12 @@ cardinality limit.
 nothing is ready). Point a log-metric filter at that field and you have the lag signal the symptoms
 below read, ready to alarm on.
 
+A pulse scoped with `SchedulerConfig.HealthQueues` reads only those queues: its `oldest_ready_seconds`,
+`ready`, and the rest are theirs alone, so a bulk queue paced on purpose can't raise it, and a backlog
+there doesn't show on it. `slow_running` stays counted across every queue. A scrape that samples with
+`SampleQueueHealth` still reads every queue, so the gauge and a scoped pulse can disagree; read each
+queue's own depth with `QueueDepths` or `flywheel queues` when they do.
+
 <br>
 
 ## Symptom: the queue is deep

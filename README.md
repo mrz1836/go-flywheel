@@ -2142,7 +2142,11 @@ and the [`observers/`](observers) package ships ready adapters that plug straigh
 `SampleQueueHealth` ([health.go](internal/core/health.go)) reads a point-in-time gauge snapshot — depth by state
 for every state but `succeeded` (most of a retained table, which each sample would otherwise read in full),
 ready / in-flight counts, and the **oldest-ready age (lag)**, the canonical "are the runners falling
-behind?" signal — and `RecentFailures` lists what was discarded recently and why. Give a `Node` a
+behind?" signal — and `RecentFailures` lists what was discarded recently and why.
+`SampleQueueHealthWithOptions` reads the same snapshot for chosen queues only
+(`flywheel.QueueHealthOpts{Queues: []string{"email"}}`), every figure and the lag included, so a host that
+runs interactive queues beside bulk queues it paces on purpose reads the interactive ones' lag without the
+bulk backlog in it. Give a `Node` a
 metrics handler and its health server also serves Prometheus text at `/metrics` (recorder counters
 plus the queue-health gauges, sampled fresh per scrape) alongside `/healthz` and `/readyz`:
 
@@ -2609,6 +2613,13 @@ The number is for a deployment that derives metrics from its logs instead of scr
 is the same value the `flywheel_queue_oldest_ready_seconds` gauge reports, and it is on every pulse,
 zero when nothing is ready, so a log-metric filter gets a datapoint each interval and can alarm on lag
 directly.
+
+Set `HealthQueues` to have the pulse read only the queues whose lag matters. A host that runs a
+sign-up email queue beside a nightly import it paces on purpose would otherwise see the import's backlog
+as lag on every pulse, and an alarm on `oldest_ready_seconds` would fire for a queue that is behind by
+design. Every figure on the line then reads only those queues, and so does `Scheduler.SampleHealth`; the
+message and the field names stay the same, so a filter on the line keeps working. `slow_running` is
+still counted across every queue, since a stalled attempt matters wherever it runs.
 
 ### Declared periodics
 

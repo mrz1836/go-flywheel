@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/mrz1836/go-foundation/models"
@@ -42,6 +43,18 @@ type QueueHealth struct {
 	SampledAt time.Time `json:"sampled_at"`
 }
 
+// QueueHealthOpts narrows a queue-health sample to the jobs on chosen queues.
+// The zero value reads every queue, as SampleQueueHealth does.
+type QueueHealthOpts struct {
+	// Queues, when set, limits every figure of the sample to the jobs on these
+	// queues: the counts by state, the ready, in-flight, and scheduled-ahead
+	// counts, and the oldest-ready lag. A host that runs interactive queues
+	// beside bulk queues it paces on purpose samples the interactive ones, so a
+	// deliberately slow queue's backlog doesn't read as lag on the queues
+	// whose lag matters. Empty reads every queue; an empty name is refused.
+	Queues []string
+}
+
 // SampleQueueHealth reads a QueueHealth gauge snapshot through db. "Now" comes
 // from the context Clock (models.ClockFrom), so a test drives it deterministically with
 // a models.FixedClock and production uses the wall clock.
@@ -70,7 +83,31 @@ type QueueHealth struct {
 // against concurrent claims, so a busy queue's numbers may not be mutually
 // consistent to the single job. That is the right trade for a gauge an operator
 // scrapes infrequently — correctness of each number, not a frozen global view.
+//
+// It is SampleQueueHealthWithOptions with the zero QueueHealthOpts.
 func SampleQueueHealth(ctx context.Context, db *gorm.DB) (QueueHealth, error) {
+	return SampleQueueHealthWithOptions(ctx, db, QueueHealthOpts{})
+}
+
+// SampleQueueHealthWithOptions reads a QueueHealth gauge snapshot through db as
+// SampleQueueHealth does, narrowed by opts.
+//
+// With opts.Queues set, each of the four reads counts only the jobs on those
+// queues, so every figure, the lag included, is theirs alone: a bulk queue's
+// oldest ready job, however old, leaves a scoped sample's lag alone. The
+// ready, scheduled-ahead, and oldest-ready reads stay on the jobs_ready index,
+// whose key leads with the queue. No index is keyed by both state and queue,
+// so the count by state reads jobs_state's ranges and checks each job's queue,
+// or, where ExplorerIndexSet's jobs_explore_queue is installed, may read the
+// queues' jobs through it and check each one's state. Without queues, the
+// statements are exactly SampleQueueHealth's.
+//
+// An empty queue name is refused with a *ValidationError naming "queues",
+// before anything is read.
+func SampleQueueHealthWithOptions(ctx context.Context, db *gorm.DB, opts QueueHealthOpts) (QueueHealth, error) {
+	if slices.Contains(opts.Queues, "") {
+		return QueueHealth{}, newValidationError("queues", "must not name an empty queue")
+	}
 	now := models.ClockFrom(ctx).Now(ctx)
 	qh := QueueHealth{CountsByState: map[string]int64{}, SampledAt: now}
 	ex, err := bridgeGORM(db)
@@ -82,7 +119,7 @@ func SampleQueueHealth(ctx context.Context, db *gorm.DB) (QueueHealth, error) {
 	// count doubles as InFlight, so no separate query is needed.
 	var a sqlArgs
 	rows, err := ex.Query(ctx, "SELECT state, count(*) AS n FROM jobs WHERE state IN "+a.bindList(queueHealthStates())+
-		" AND deleted_at IS NULL GROUP BY state", a.vals...)
+		queueScopeSQL(&a, opts.Queues)+" AND deleted_at IS NULL GROUP BY state", a.vals...)
 	if err != nil {
 		return QueueHealth{}, fmt.Errorf("flywheel: queue health counts: %w", err)
 	}
@@ -93,14 +130,16 @@ func SampleQueueHealth(ctx context.Context, db *gorm.DB) (QueueHealth, error) {
 	// Ready now: claimable and due.
 	a = sqlArgs{}
 	if err := ex.QueryRow(ctx, "SELECT count(*) FROM jobs WHERE state IN "+a.bindList(claimableStates)+
-		" AND scheduled_at <= "+a.bind(now)+" AND deleted_at IS NULL", a.vals...).Scan(&qh.Ready); err != nil {
+		queueScopeSQL(&a, opts.Queues)+" AND scheduled_at <= "+a.bind(now)+" AND deleted_at IS NULL",
+		a.vals...).Scan(&qh.Ready); err != nil {
 		return QueueHealth{}, fmt.Errorf("flywheel: queue health ready: %w", err)
 	}
 
 	// Scheduled ahead: claimable but not yet due.
 	a = sqlArgs{}
 	if err := ex.QueryRow(ctx, "SELECT count(*) FROM jobs WHERE state IN "+a.bindList(claimableStates)+
-		" AND scheduled_at > "+a.bind(now)+" AND deleted_at IS NULL", a.vals...).Scan(&qh.ScheduledAhead); err != nil {
+		queueScopeSQL(&a, opts.Queues)+" AND scheduled_at > "+a.bind(now)+" AND deleted_at IS NULL",
+		a.vals...).Scan(&qh.ScheduledAhead); err != nil {
 		return QueueHealth{}, fmt.Errorf("flywheel: queue health scheduled-ahead: %w", err)
 	}
 
@@ -112,8 +151,8 @@ func SampleQueueHealth(ctx context.Context, db *gorm.DB) (QueueHealth, error) {
 		var oldest time.Time
 		a = sqlArgs{}
 		err := ex.QueryRow(ctx, "SELECT scheduled_at FROM jobs WHERE state IN "+a.bindList(claimableStates)+
-			" AND scheduled_at <= "+a.bind(now)+" AND deleted_at IS NULL ORDER BY scheduled_at asc LIMIT 1",
-			a.vals...).Scan(&oldest)
+			queueScopeSQL(&a, opts.Queues)+" AND scheduled_at <= "+a.bind(now)+
+			" AND deleted_at IS NULL ORDER BY scheduled_at asc LIMIT 1", a.vals...).Scan(&oldest)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return QueueHealth{}, fmt.Errorf("flywheel: queue health oldest-ready: %w", err)
 		}
@@ -123,6 +162,16 @@ func SampleQueueHealth(ctx context.Context, db *gorm.DB) (QueueHealth, error) {
 	}
 
 	return qh, nil
+}
+
+// queueScopeSQL is the predicate that limits a queue-health read to queues,
+// binding each on a. With no queues it is empty, so an unscoped read's
+// statement is unchanged.
+func queueScopeSQL(a *sqlArgs, queues []string) string {
+	if len(queues) == 0 {
+		return ""
+	}
+	return " AND queue IN " + a.bindList(queues)
 }
 
 // scanStateCounts reads a (state, count) row per state into qh's

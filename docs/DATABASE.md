@@ -350,6 +350,7 @@ of its own, and none writes.
 | `Baselines`, `Anomalies` | the rollup's progress, unless `Anomalies` is given its hour; one range of `job_stats_hourly`, unless `Baselines` has its answer memoized | 1 or 2 | the same |
 | `ErrorGroups` | the rollup's progress; each raw part's runs and inserts; one range of `job_error_groups_hourly`; for each group returned, its earliest stored hour before the window's end, `LIMIT 1`; one primary-key read of the finish times of the runs those name | 3 + 2 a raw part + 1 a group | the same |
 | `SampleQueueHealth` | the counts by state, every state but succeeded; the ready and scheduled-ahead counts; when a job is ready, the oldest ready `scheduled_at`, `ORDER BY scheduled_at LIMIT 1` | 3 or 4 | the same |
+| `SampleQueueHealthWithOptions` | `SampleQueueHealth`'s statements; with `Queues` set, each also `AND queue IN (…)` | 3 or 4 | the same |
 | `RecentFailures` | a page of discarded jobs on `jobs_finished`; the error of each one's final attempt, joined on `(job_id, attempt)` | 1 or 2 | the same |
 | `QueueDepthHistory` | one range of `job_queue_samples`' primary key | 1 | 1 |
 | `ListAudit` | one page of `job_audit` by `(created_at, id)`, one row past the page | 1 | 1 |
