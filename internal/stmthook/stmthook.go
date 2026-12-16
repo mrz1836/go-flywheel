@@ -36,6 +36,30 @@ type Hook struct {
 	Executed func(ctx context.Context, query string, args []any, rowsAffected int64)
 }
 
+// Querier is what a *sql.DB and a *sql.Tx share for running a statement:
+// what Conn returns.
+type Querier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// connKey is the context key Conn reads.
+type connKey struct{}
+
+// Conn returns the connection a hooked statement runs on, without the hook: the
+// *sql.DB of a statement sent on the pool, or the *sql.Tx of one sent in a
+// transaction the pool began. The pool puts it on the context Before and
+// Executed receive, so a hook can run a statement of its own in the hooked
+// statement's transaction. That is the only way to change a row the
+// transaction holds: on SQLite's in-memory shared cache another connection
+// waits on the transaction's write lock, and on PostgreSQL on its row locks. A
+// statement run on it reaches no hook. Conn returns nil for any other context.
+func Conn(ctx context.Context) Querier {
+	q, _ := ctx.Value(connKey{}).(Querier)
+	return q
+}
+
 // InjectedFailureSQL is the statement a hooked QueryRowContext runs in place of
 // one its hook fails: a *sql.Row can't be built with an error, so the failure
 // comes from a statement that fails on both dialects. Inside a PostgreSQL
@@ -122,35 +146,37 @@ type conn interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func (h Hook) check(ctx context.Context, query string, args []any) error {
+// check runs h.Before on a statement about to run on c, with c on its context
+// (Conn).
+func (h Hook) check(ctx context.Context, c Querier, query string, args []any) error {
 	if h.Before == nil {
 		return nil
 	}
-	return h.Before(ctx, query, args)
+	return h.Before(context.WithValue(ctx, connKey{}, c), query, args)
 }
 
 func hookedExec(ctx context.Context, c conn, h Hook, query string, args []any) (sql.Result, error) {
-	if err := h.check(ctx, query, args); err != nil {
+	if err := h.check(ctx, c, query, args); err != nil {
 		return nil, err
 	}
 	res, err := c.ExecContext(ctx, query, args...)
 	if err == nil && h.Executed != nil {
 		if n, nErr := res.RowsAffected(); nErr == nil {
-			h.Executed(ctx, query, args, n)
+			h.Executed(context.WithValue(ctx, connKey{}, Querier(c)), query, args, n)
 		}
 	}
 	return res, err
 }
 
 func hookedQuery(ctx context.Context, c conn, h Hook, query string, args []any) (*sql.Rows, error) {
-	if err := h.check(ctx, query, args); err != nil {
+	if err := h.check(ctx, c, query, args); err != nil {
 		return nil, err
 	}
 	return c.QueryContext(ctx, query, args...)
 }
 
 func hookedQueryRow(ctx context.Context, c conn, h Hook, query string, args []any) *sql.Row {
-	if err := h.check(ctx, query, args); err != nil {
+	if err := h.check(ctx, c, query, args); err != nil {
 		return c.QueryRowContext(ctx, InjectedFailureSQL)
 	}
 	return c.QueryRowContext(ctx, query, args...)
@@ -180,7 +206,7 @@ func (p *pool) QueryRowContext(ctx context.Context, query string, args ...any) *
 // BeginTx implements gorm.ConnPoolBeginner: GORM begins its transactions
 // through it, and so does the runtime when it opens one through GORM.
 func (p *pool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
-	if err := p.hook.check(ctx, "BEGIN", nil); err != nil {
+	if err := p.hook.check(ctx, p.db, "BEGIN", nil); err != nil {
 		return nil, err
 	}
 	t, err := p.db.BeginTx(ctx, opts)
@@ -215,7 +241,7 @@ func (t *tx) QueryRowContext(ctx context.Context, query string, args ...any) *sq
 
 // Commit implements gorm.TxCommitter.
 func (t *tx) Commit() error {
-	if err := t.hook.check(context.Background(), "COMMIT", nil); err != nil {
+	if err := t.hook.check(context.Background(), t.tx, "COMMIT", nil); err != nil {
 		return err
 	}
 	return t.tx.Commit()
@@ -223,6 +249,6 @@ func (t *tx) Commit() error {
 
 // Rollback implements gorm.TxCommitter.
 func (t *tx) Rollback() error {
-	_ = t.hook.check(context.Background(), "ROLLBACK", nil)
+	_ = t.hook.check(context.Background(), t.tx, "ROLLBACK", nil)
 	return t.tx.Rollback()
 }
