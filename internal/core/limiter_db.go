@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,7 +10,6 @@ import (
 
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // defaultLimiterSweepBatch bounds how many expired holds one Sweep transaction
@@ -540,13 +540,14 @@ func (b limiterBucketRow) overrides() LimiterBudget {
 // limiter uses is almost always a misspelling.
 //
 // It locks the resource's bucket row (on PostgreSQL; SQLite serializes
-// writers) and writes the three override columns. In the same transaction — a
-// savepoint when db is a caller's transaction — it writes one AuditLimitsSet
-// entry for the resource (AuditTargetLimiter) to the control history, with the
-// overrides before and after as "from" and "to", attributed to the context's
-// actor (WithActor; the system when there is none), and runs the context's
-// audit hook; a hook that fails rolls the change back. A call that sets the
-// overrides already set changes nothing and records nothing.
+// writers) and writes the three override columns, with updated_at stamped from
+// db's NowFunc. In the same transaction — a savepoint when db is a caller's
+// transaction — it writes one AuditLimitsSet entry for the resource
+// (AuditTargetLimiter) to the control history, with the overrides before and
+// after as "from" and "to", attributed to the context's actor (WithActor; the
+// system when there is none), and runs the context's audit hook; a hook that
+// fails rolls the change back. A call that sets the overrides already set
+// changes nothing and records nothing.
 //
 // An empty resource is refused with a *ValidationError naming "resource", a
 // field set below 1 with one naming "max_concurrent", "rate", or "burst", and
@@ -574,35 +575,39 @@ func SetLimiterBudget(ctx context.Context, db *gorm.DB, resource string, b Limit
 	}
 
 	var refused error
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		q := quietMissing(tx).Model(&limiterBucketRow{}).Where("resource = ?", resource)
-		if tx.Name() == "postgres" {
-			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+	err = gormTx(ctx, db, func(ex Executor) error {
+		q := lockBucketSQL
+		if dialectOf(ex) == DialectPostgres {
+			q += " FOR UPDATE"
 		}
 		var row limiterBucketRow
-		if err := q.Take(&row).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				refused = newValidationError("resource", "has no limiter state: a DBLimiter creates it on its first Acquire")
-				return nil
-			}
+		switch err := ex.QueryRow(ctx, q, resource).Scan(
+			&row.Resource, &row.Tokens, &row.RefilledAt, &row.UpdatedAt,
+			&row.MaxConcurrentOverride, &row.RateOverride, &row.BurstOverride,
+		); {
+		case errors.Is(err, sql.ErrNoRows):
+			refused = newValidationError("resource", "has no limiter state: a DBLimiter creates it on its first Acquire")
+			return nil
+		case err != nil:
 			return err
 		}
 		before := row.overrides()
 		if before.equal(b) {
 			return nil
 		}
-		if err := tx.Model(&limiterBucketRow{}).Where("resource = ?", resource).Updates(map[string]any{
+		var a sqlArgs
+		set := setList(&a, map[string]any{
 			"max_concurrent_override": b.MaxConcurrent,
 			"rate_override":           b.Rate,
 			"burst_override":          b.Burst,
-		}).Error; err != nil {
+			// The stamp GORM's Updates added to a column map that left it out:
+			// the handle's NowFunc, not the context's clock.
+			"updated_at": gormNow(ex),
+		})
+		if _, err := ex.Exec(ctx, fmt.Sprintf(updateBucketSQL, set, a.bind(resource)), a.vals...); err != nil {
 			return err
 		}
 		now := models.ClockFrom(ctx).Now(ctx)
-		ex, err := bridgeGORM(tx)
-		if err != nil {
-			return err
-		}
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
 			target: AuditTargetLimiter, targetID: resource, action: AuditLimitsSet,
 			details: map[string]any{"from": before, "to": b},
