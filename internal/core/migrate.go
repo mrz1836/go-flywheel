@@ -251,10 +251,10 @@ func migrateSchema(ctx context.Context, db *gorm.DB, opts MigrateOpts) error {
 	if err != nil {
 		return err
 	}
-	if err := applySchemaFiles(ctx, ex, gormEach(db), opts.LockTimeout); err != nil {
+	if err := applySchemaFiles(ctx, ex, txEach(ex), opts.LockTimeout); err != nil {
 		return err
 	}
-	if err := fillSchemaGaps(ctx, ex, gormEach(db), opts.LockTimeout); err != nil {
+	if err := fillSchemaGaps(ctx, ex, txEach(ex), opts.LockTimeout); err != nil {
 		return err
 	}
 	if err := applyStorageParameters(ctx, db, opts.LockTimeout); err != nil {

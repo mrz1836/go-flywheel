@@ -266,10 +266,11 @@ func (r errRow) Scan(...any) error { return r.err }
 // GORM's callbacks, so they join the handle's transaction exactly as GORM's own
 // would. It fails when the handle's pool is not one database/sql can drive.
 //
-// It is never a Beginner, even on a pool: a caller that needs a transaction on a
-// GORM handle opens it through GORM (gormTx), so GORM's own bookkeeping for it
-// stays right. On SQLite it comes wrapped by withSQLiteTimes, as every executor
-// the core receives does. It remembers db, which gormHandleOf returns.
+// Over a pool it is a Beginner whose transactions GORM begins, so GORM's own
+// bookkeeping for them stays right, and the statements in them still bypass
+// it; over a transaction it is not one, so inTx opens a savepoint in it. On
+// SQLite it comes wrapped by withSQLiteTimes, as every executor the core
+// receives does. It remembers db, which gormHandleOf returns.
 func bridgeGORM(db *gorm.DB) (Executor, error) {
 	pool, ok := db.Statement.ConnPool.(SQLConn)
 	if !ok {
@@ -279,13 +280,17 @@ func bridgeGORM(db *gorm.DB) (Executor, error) {
 	if db.Name() == "sqlite" {
 		d = DialectSQLite
 	}
-	return withSQLiteTimes(&gormBridge{sqlExecutor: &sqlExecutor{conn: pool, dialect: d}, db: db}), nil
+	bridge := gormBridge{sqlExecutor: &sqlExecutor{conn: pool, dialect: d}, db: db}
+	if _, inTx := db.Statement.ConnPool.(gorm.TxCommitter); inTx {
+		return withSQLiteTimes(&bridge), nil
+	}
+	return withSQLiteTimes(&gormBridgePool{gormBridge: bridge}), nil
 }
 
 // BridgeGORM returns the executor the runtime runs a GORM handle's statements
 // on (bridgeGORM): its statements go to db's connection pool, bypassing GORM's
 // callbacks, join db's transaction when db is one, and bind times as text on
-// SQLite. It never begins a transaction of its own.
+// SQLite. Over a pool it can begin a transaction, which GORM begins.
 //
 // It exists for go-flywheel's own packages outside the core, such as the node
 // registry, which reach the core only through its exported names. Being under
@@ -301,21 +306,66 @@ type gormBridge struct {
 	db *gorm.DB
 }
 
+// gormBridgePool is the bridge over a GORM handle's pool: a Beginner whose
+// transactions GORM begins.
+type gormBridgePool struct {
+	gormBridge
+}
+
+// Begin implements Beginner: it begins a transaction through GORM, on the
+// handle's own pool, and bridges it.
+func (p *gormBridgePool) Begin(ctx context.Context) (TxExecutor, error) {
+	tx := p.db.WithContext(ctx).Begin()
+	if tx.Error != nil {
+		return nil, tx.Error
+	}
+	conn, ok := tx.Statement.ConnPool.(SQLConn)
+	if !ok {
+		_ = tx.Rollback().Error
+		return nil, fmt.Errorf("jobs: the gorm transaction's connection (%T) cannot run plain statements", tx.Statement.ConnPool)
+	}
+	return &gormBridgeTx{gormBridge: gormBridge{sqlExecutor: &sqlExecutor{conn: conn, dialect: p.dialect}, db: tx}}, nil
+}
+
+// gormBridgeTx is a transaction a gormBridgePool began, ended through GORM.
+type gormBridgeTx struct {
+	gormBridge
+}
+
+// Commit implements TxExecutor.
+func (t *gormBridgeTx) Commit(context.Context) error { return t.db.Commit().Error }
+
+// Rollback implements TxExecutor.
+func (t *gormBridgeTx) Rollback(context.Context) error { return t.db.Rollback().Error }
+
 // gormHandleOf returns the GORM handle an executor from bridgeGORM runs on, and
-// false for any other executor. It looks through the SQLite time wrapper.
+// false for any other executor. It looks through the SQLite time wrappers and
+// the executor inTx hands out.
 //
-// Inside gormTx the handle is the transaction's own, so a statement GORM runs on
+// Inside inTx the handle is the transaction's own, so a statement GORM runs on
 // it joins the executor's transaction, commits with it and rolls back with it.
 // Code that runs plain SQL uses it to call code that still takes a *gorm.DB.
 func gormHandleOf(ex Executor) (*gorm.DB, bool) {
-	if s, ok := ex.(*sqliteTimes); ok {
-		ex = s.ex
+	for {
+		switch e := ex.(type) {
+		case *txScope:
+			ex = e.ex
+		case *sqliteTimes:
+			ex = e.ex
+		case *sqliteTimesPool:
+			ex = e.ex
+		case *sqliteTimesTx:
+			ex = e.ex
+		case *gormBridge:
+			return e.db, true
+		case *gormBridgePool:
+			return e.db, true
+		case *gormBridgeTx:
+			return e.db, true
+		default:
+			return nil, false
+		}
 	}
-	b, ok := ex.(*gormBridge)
-	if !ok {
-		return nil, false
-	}
-	return b.db, true
 }
 
 // gormNow returns the time GORM stamps updated_at with when a column set on a
@@ -331,23 +381,22 @@ func gormNow(ex Executor) time.Time {
 	return time.Now().Local()
 }
 
-// gormTx runs fn in a transaction GORM opens on db, handing fn an executor on
-// that transaction, and commits when fn returns nil or rolls back when it
-// returns an error.
+// gormTx runs fn in a transaction on db (inTx over its bridge), handing fn an
+// executor on that transaction, and commits when fn returns nil or rolls back
+// when it returns an error.
 //
-// On a pool it is a BEGIN through the pool's own BeginTx, so a SQLite DSN's
-// _txlock=immediate applies as it does to any GORM transaction. Inside a
-// caller's transaction it is a SAVEPOINT, so a failing fn rolls back only its
-// own statements and leaves the caller's transaction usable. Every statement
-// runs on ctx: pass a context without cancellation for work that must finish.
+// On a pool GORM begins the transaction, through the pool's own BeginTx, so a
+// SQLite DSN's _txlock=immediate applies as it does to any GORM transaction.
+// Inside a caller's transaction it is a SAVEPOINT, so a failing fn rolls back
+// only its own statements and leaves the caller's transaction usable. Every
+// statement runs on ctx: pass a context without cancellation for work that
+// must finish.
 func gormTx(ctx context.Context, db *gorm.DB, fn func(Executor) error) error {
-	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		ex, err := bridgeGORM(tx)
-		if err != nil {
-			return err
-		}
-		return fn(ex)
-	})
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return err
+	}
+	return inTx(ctx, ex, fn)
 }
 
 // The oldest SQLite with RETURNING.

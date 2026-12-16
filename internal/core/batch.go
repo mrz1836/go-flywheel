@@ -253,12 +253,12 @@ func (w writeTarget) run(ctx context.Context, fn func(Executor) error) error {
 // gets a transaction per call, and any other executor — the caller's
 // transaction — is written on directly. Else tx, the caller's GORM handle, is
 // written on directly through the bridge. Else db, the client's connection, gets
-// a GORM transaction per call. Refusing both exec and tx is the caller's job.
+// a transaction per call (inTx). Refusing both exec and tx is the caller's job.
 func writeTargetFor(exec Executor, tx, db *gorm.DB) (writeTarget, error) {
 	if exec != nil {
 		exec = withSQLiteTimes(exec)
-		if b, ok := exec.(Beginner); ok {
-			return writeTarget{ex: exec, inTx: beginEach(b)}, nil
+		if _, ok := exec.(Beginner); ok {
+			return writeTarget{ex: exec, inTx: txEach(exec)}, nil
 		}
 		return writeTarget{ex: exec}, nil
 	}
@@ -273,40 +273,7 @@ func writeTargetFor(exec Executor, tx, db *gorm.DB) (writeTarget, error) {
 	if err != nil {
 		return writeTarget{}, err
 	}
-	return writeTarget{ex: ex, inTx: gormEach(db)}, nil
-}
-
-// beginEach runs each call in a transaction b begins. A failed call is rolled
-// back under a context that cannot be cancelled, so a cancelled ctx — often the
-// reason the call failed — still releases the transaction.
-func beginEach(b Beginner) func(ctx context.Context, fn func(Executor) error) error {
-	return func(ctx context.Context, fn func(Executor) error) error {
-		tx, err := b.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		committed := false
-		defer func() {
-			if !committed {
-				_ = tx.Rollback(context.WithoutCancel(ctx))
-			}
-		}()
-		if err := fn(tx); err != nil {
-			return err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return err
-		}
-		committed = true
-		return nil
-	}
-}
-
-// gormEach runs each call in a GORM transaction on db, bridged to an Executor.
-func gormEach(db *gorm.DB) func(ctx context.Context, fn func(Executor) error) error {
-	return func(ctx context.Context, fn func(Executor) error) error {
-		return gormTx(ctx, db, fn)
-	}
+	return writeTarget{ex: ex, inTx: txEach(ex)}, nil
 }
 
 // nameHolders fills existing[i], for each skipped row i, with the id of the job

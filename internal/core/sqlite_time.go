@@ -61,21 +61,30 @@ func sqliteTimeArgs(args []any) []any {
 // host's adapter receives the same text as WrapSQL and the GORM bridge.
 //
 // It returns ex itself when ex is not SQLite, since a PostgreSQL timestamptz
-// takes a time value, and when ex is already wrapped. The wrapper keeps what the
+// takes a time value, and when ex already formats them (formatsSQLiteTimes). The wrapper keeps what the
 // runtime asks of an executor: it reports SQLite, and over a Beginner it is one,
 // whose transactions are wrapped too.
 func withSQLiteTimes(ex Executor) Executor {
-	if dialectOf(ex) != DialectSQLite {
-		return ex
-	}
-	switch ex.(type) {
-	case *sqliteTimes, *sqliteTimesPool, *sqliteTimesTx:
+	if dialectOf(ex) != DialectSQLite || formatsSQLiteTimes(ex) {
 		return ex
 	}
 	if b, ok := ex.(Beginner); ok {
 		return &sqliteTimesPool{sqliteTimes: sqliteTimes{ex: ex}, beginner: b}
 	}
 	return &sqliteTimes{ex: ex}
+}
+
+// formatsSQLiteTimes reports whether ex already binds times as the text the
+// core formats: one of the wrappers withSQLiteTimes returns, or the executor
+// inTx hands out over one.
+func formatsSQLiteTimes(ex Executor) bool {
+	switch e := ex.(type) {
+	case *sqliteTimes, *sqliteTimesPool, *sqliteTimesTx:
+		return true
+	case *txScope:
+		return formatsSQLiteTimes(e.ex)
+	}
+	return false
 }
 
 // sqliteTimes is a SQLite executor whose statements bind times as text.

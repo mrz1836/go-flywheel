@@ -56,7 +56,7 @@ func assertExpectedCatalogsMatchTheSchemaFiles(t *testing.T, db *gorm.DB, d Dial
 
 	ex := bridgeOf(t, db)
 	for i, f := range files {
-		require.NoError(t, gormEach(db)(ctx, func(tx Executor) error {
+		require.NoError(t, txEach(ex)(ctx, func(tx Executor) error {
 			return applySchemaFile(ctx, tx, f, i == 0, 0)
 		}))
 		full, err := readSchemaCatalog(ctx, ex, runtimeTables())
@@ -104,7 +104,7 @@ func assertCatalogDDLRebuildsTheBaseline(t *testing.T, files, generated *gorm.DB
 	d := dialectOf(filesEx)
 	baseline, err := schemaFiles(d)
 	require.NoError(t, err)
-	require.NoError(t, gormEach(files)(ctx, func(tx Executor) error {
+	require.NoError(t, txEach(filesEx)(ctx, func(tx Executor) error {
 		return applySchemaFile(ctx, tx, baseline[0], true, 0)
 	}))
 	want, err := expectedSchemaAt(d, 1)

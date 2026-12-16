@@ -271,7 +271,7 @@ func assertBaselineMatchesAutoMigrate(t *testing.T, auto, files *gorm.DB) {
 	ctx := t.Context()
 	require.NoError(t, auto.AutoMigrate(Models()...))
 	filesEx := bridgeOf(t, files)
-	require.NoError(t, applySchemaFiles(ctx, filesEx, gormEach(files), 0))
+	require.NoError(t, applySchemaFiles(ctx, filesEx, txEach(filesEx), 0))
 	for _, db := range []*gorm.DB{auto, files} {
 		require.NoError(t, applyStorageParameters(ctx, db, 0))
 		require.NoError(t, applyIndexes(ctx, db, IndexOpts{}))
