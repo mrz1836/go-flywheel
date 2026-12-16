@@ -54,8 +54,8 @@ func hostOwnedInstall(t *testing.T, db *gorm.DB) {
 			return tx.Exec(string(raw)).Error
 		}), "apply %s", entry.Name())
 	}
-	require.NoError(t, flywheel.InstallStorageParameters(ctx, db))
-	require.NoError(t, flywheel.InstallIndexes(ctx, db))
+	require.NoError(t, flywheel.InstallStorageParameters(ctx, flywheeltest.ExecutorOf(db)))
+	require.NoError(t, flywheel.InstallIndexes(ctx, flywheeltest.ExecutorOf(db)))
 }
 
 // hostOwnedInstallSuite installs db as a host-owned schema and checks it: no
@@ -68,36 +68,36 @@ func hostOwnedInstallSuite(t *testing.T, db *gorm.DB) {
 	hostOwnedInstall(t, db)
 
 	assertNoVersionTable(t, db)
-	drift, err := flywheel.InspectSchemaWithOptions(ctx, db, flywheel.InspectSchemaOpts{Strict: true})
+	drift, err := flywheel.InspectSchemaWithOptions(ctx, flywheeltest.ExecutorOf(db), flywheel.InspectSchemaOpts{Strict: true})
 	require.NoError(t, err)
 	assert.Empty(t, drift, "the files build exactly what the runtime declares")
-	idx, err := flywheel.InspectIndexes(ctx, db)
+	idx, err := flywheel.InspectIndexes(ctx, flywheeltest.ExecutorOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, idx)
-	storage, err := flywheel.InspectStorageParameters(ctx, db)
+	storage, err := flywheel.InspectStorageParameters(ctx, flywheeltest.ExecutorOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, storage)
 
 	var driver flywheel.Driver
 	if db.Name() == "postgres" {
-		driver = flywheel.NewPostgresDriver(db)
+		driver = flywheel.NewPostgresDriver(flywheeltest.ExecutorOf(db))
 	} else {
-		driver, err = flywheel.NewSQLiteDriverWithOptions(db, flywheel.SQLiteOpts{})
+		driver, err = flywheel.NewSQLiteDriverWithOptions(flywheeltest.ExecutorOf(db), flywheel.SQLiteOpts{})
 		require.NoError(t, err)
 	}
 	reg := flywheel.NewRegistry()
 	flywheel.Register[flywheeltest.SuccessArgs](reg, &flywheeltest.SuccessWorker{})
-	client := flywheel.NewClient(db)
+	client := flywheel.NewClient(flywheeltest.ExecutorOf(db))
 	id, err := flywheel.Insert(ctx, client, flywheeltest.SuccessArgs{V: "host-owned"}, flywheel.InsertOpts{})
 	require.NoError(t, err)
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
-			DB: db, Driver: driver, Registry: reg, Queues: []string{"default"}, ClaimAnyClass: true,
+			DB: flywheeltest.ExecutorOf(db), Driver: driver, Registry: reg, Queues: []string{"default"}, ClaimAnyClass: true,
 			PollInterval: 10 * time.Millisecond, CaptureLogs: &flywheel.RunLogCapture{},
 		}},
 		Scheduler: &flywheel.SchedulerConfig{
-			DB: db, Client: client, Driver: driver,
+			DB: flywheeltest.ExecutorOf(db), Client: client, Driver: driver,
 			RetentionMaxAge: 24 * time.Hour, AuditRetention: 24 * time.Hour,
 			QueueSampleInterval: time.Minute, StatsRollupInterval: time.Minute,
 		},
@@ -109,7 +109,7 @@ func hostOwnedInstallSuite(t *testing.T, db *gorm.DB) {
 	go func() { done <- node.Run(runCtx) }()
 	flywheeltest.WaitForJobState(t, db, id, string(flywheel.StateSucceeded), 30*time.Second)
 	require.Eventually(t, func() bool {
-		nodes, err := flywheel.ListNodes(ctx, db, flywheel.ListNodesParams{})
+		nodes, err := flywheel.ListNodes(ctx, flywheeltest.ExecutorOf(db), flywheel.ListNodesParams{})
 		return err == nil && len(nodes) == 1
 	}, 30*time.Second, 10*time.Millisecond, "the node registered")
 	cancel()
@@ -123,7 +123,7 @@ func hostOwnedInstallSuite(t *testing.T, db *gorm.DB) {
 // SchemaVersion to read 0.
 func assertNoVersionTable(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	version, err := flywheel.SchemaVersion(t.Context(), db)
+	version, err := flywheel.SchemaVersion(t.Context(), flywheeltest.ExecutorOf(db))
 	require.NoError(t, err)
 	assert.Zero(t, version)
 	assert.False(t, db.Migrator().HasTable("job_schema_migrations"), "a host-owned install has no version table")

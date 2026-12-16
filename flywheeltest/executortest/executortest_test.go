@@ -26,7 +26,7 @@ type openDB func(t *testing.T) *gorm.DB
 func withIndexes(t *testing.T, open openDB) *gorm.DB {
 	t.Helper()
 	db := open(t)
-	require.NoError(t, flywheel.InstallIndexes(context.Background(), db))
+	require.NoError(t, flywheel.InstallIndexes(context.Background(), flywheeltest.ExecutorOf(db)))
 	return db
 }
 
@@ -39,15 +39,16 @@ func sqlFactory(open openDB) executortest.Factory {
 		require.NoError(t, err)
 		return executortest.DB{
 			Dialect: flywheel.DialectOfDB(sqlDB),
-			Client:  flywheel.NewClient(db),
+			Client:  flywheel.NewClient(flywheeltest.ExecutorOf(db)),
 			Pool:    executortest.Handle{Exec: flywheel.WrapSQL(sqlDB)},
 		}
 	}
 }
 
-// gormBinder routes the runtime's writes through the GORM options: the
-// transaction's own fields, or, on the pool, the Client's connection for
-// inserts and the pool handle for a seed (SeedRun takes no Client).
+// gormBinder routes the runtime's writes to a GORM handle the way a GORM host
+// does: an insert or a batch on the handle's transaction through its wrapped
+// connection, and, on the pool, through the Client's connection. A seed always
+// goes through the handle's executor, as SeedRun's database.
 type gormBinder struct {
 	db   *gorm.DB
 	pool bool
@@ -56,22 +57,24 @@ type gormBinder struct {
 // BindInsert implements executortest.Binder.
 func (b gormBinder) BindInsert(opts *flywheel.InsertOpts) {
 	if !b.pool {
-		opts.Tx = b.db
+		opts.Exec = flywheeltest.ExecutorOf(b.db)
 	}
 }
 
 // BindBatch implements executortest.Binder.
 func (b gormBinder) BindBatch(opts *flywheel.BatchOpts) {
 	if !b.pool {
-		opts.Tx = b.db
+		opts.Exec = flywheeltest.ExecutorOf(b.db)
 	}
 }
 
-// BindSeed implements executortest.Binder.
-func (b gormBinder) BindSeed(seed *flywheel.RunSeed) { seed.Tx = b.db }
+// BindSeed implements executortest.Binder: a seed's database is the handle's
+// executor, so there is nothing to set.
+func (gormBinder) BindSeed(*flywheel.RunSeed) {}
 
-// gormFactory runs GORM: the runtime's writes go through the Tx options, and
-// the suite reads through the same connection or transaction with WrapSQL.
+// gormFactory runs GORM: the runtime's writes go through the handle's wrapped
+// connection, and the suite reads through the same connection or transaction
+// with WrapSQL.
 func gormFactory(open openDB) executortest.Factory {
 	return func(t *testing.T) executortest.DB {
 		db := withIndexes(t, open)
@@ -80,7 +83,7 @@ func gormFactory(open openDB) executortest.Factory {
 		dialect := flywheel.DialectOfDB(sqlDB)
 		return executortest.DB{
 			Dialect: dialect,
-			Client:  flywheel.NewClient(db),
+			Client:  flywheel.NewClient(flywheeltest.ExecutorOf(db)),
 			Pool:    executortest.Handle{Exec: flywheel.WrapSQL(sqlDB), Bind: gormBinder{db: db, pool: true}},
 			Begin: func(t *testing.T) executortest.Tx {
 				tx := db.Begin()

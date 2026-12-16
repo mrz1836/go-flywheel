@@ -95,7 +95,7 @@ func onlyNode(t *testing.T, db *gorm.DB) core.NodeInfo {
 	var nodes []core.NodeInfo
 	require.Eventually(t, func() bool {
 		var err error
-		nodes, err = core.ListNodes(context.Background(), db, core.ListNodesParams{})
+		nodes, err = core.ListNodes(context.Background(), ft.ExecutorOf(db), core.ListNodesParams{})
 		return err == nil && len(nodes) == 1
 	}, 5*time.Second, 5*time.Millisecond, "the node registers")
 	return nodes[0]
@@ -122,7 +122,7 @@ func TestANodeHeartbeatsAndStopsCleanly(t *testing.T) {
 	var logs bytes.Buffer
 	n, err := NewNode(NodeConfig{
 		Runners:          []core.RunnerConfig{sqliteRunner(db, success), mailRunner},
-		Scheduler:        &core.SchedulerConfig{DB: db, Client: core.NewClient(db), Driver: core.NewSQLiteDriver(db)},
+		Scheduler:        &core.SchedulerConfig{DB: ft.ExecutorOf(db), Client: core.NewClient(ft.ExecutorOf(db)), Driver: core.NewSQLiteDriver(ft.ExecutorOf(db))},
 		Version:          "1.4.0",
 		Commit:           "abc1234",
 		RegistryInterval: registryTestInterval,
@@ -153,7 +153,7 @@ func TestANodeHeartbeatsAndStopsCleanly(t *testing.T) {
 	require.Eventually(t, func() bool { return onlyNode(t, db).HeartbeatAt.After(first) }, 5*time.Second,
 		5*time.Millisecond, "the heartbeat advances")
 
-	_, err = core.Insert(context.Background(), core.NewClient(db), mailArgs{}, core.InsertOpts{Queue: "mail"})
+	_, err = core.Insert(context.Background(), core.NewClient(ft.ExecutorOf(db)), mailArgs{}, core.InsertOpts{Queue: "mail"})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return onlyNode(t, db).Runners[1].InFlight == 1 }, 5*time.Second,
 		5*time.Millisecond, "a heartbeat reports the runner's job in flight")
@@ -164,10 +164,10 @@ func TestANodeHeartbeatsAndStopsCleanly(t *testing.T) {
 	cancel()
 	require.NoError(t, awaitRun(t, done))
 	assert.NotContains(t, logs.String(), "flywheel: node registry", "a healthy node's registry writes all succeed")
-	nodes, err := core.ListNodes(context.Background(), db, core.ListNodesParams{})
+	nodes, err := core.ListNodes(context.Background(), ft.ExecutorOf(db), core.ListNodesParams{})
 	require.NoError(t, err)
 	assert.Empty(t, nodes, "a stopped node is not listed by default")
-	nodes, err = core.ListNodes(context.Background(), db, core.ListNodesParams{StoppedSince: before})
+	nodes, err = core.ListNodes(context.Background(), ft.ExecutorOf(db), core.ListNodesParams{StoppedSince: before})
 	require.NoError(t, err)
 	require.Len(t, nodes, 1, "and is listed back to a StoppedSince before its stop")
 	assert.Equal(t, node.ID, nodes[0].ID)
@@ -190,7 +190,7 @@ func TestANodeRefusesToStartWithoutTheNodeTable(t *testing.T) {
 	n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(quiet, reg)}})
 	require.NoError(t, err)
 	cancel, done := startNode(t, n)
-	id, err := core.Insert(context.Background(), core.NewClient(quiet), ft.SuccessArgs{V: "x"}, core.InsertOpts{})
+	id, err := core.Insert(context.Background(), core.NewClient(ft.ExecutorOf(quiet)), ft.SuccessArgs{V: "x"}, core.InsertOpts{})
 	require.NoError(t, err)
 	ft.WaitForJobState(t, quiet, id, string(core.StateSucceeded), 5*time.Second)
 	cancel()
@@ -201,7 +201,7 @@ func TestANodeRefusesToStartWithoutTheNodeTable(t *testing.T) {
 
 	db := ft.NewDB(t)
 	require.NoError(t, db.Exec("DROP TABLE job_nodes").Error)
-	held, err := core.Insert(context.Background(), core.NewClient(db), ft.SuccessArgs{V: "y"}, core.InsertOpts{})
+	held, err := core.Insert(context.Background(), core.NewClient(ft.ExecutorOf(db)), ft.SuccessArgs{V: "y"}, core.InsertOpts{})
 	require.NoError(t, err)
 	registering, err := NewNode(NodeConfig{
 		Runners: []core.RunnerConfig{sqliteRunner(db, reg)}, RegistryInterval: registryTestInterval,
@@ -243,7 +243,7 @@ func TestTheNodeWritesEveryColumnTheRuntimeDeclares(t *testing.T) {
 
 	bare := ft.NewBareSQLite(t)
 	require.NoError(t, bare.AutoMigrate(&nodeRow{}))
-	drift, err := core.InspectSchema(context.Background(), bare)
+	drift, err := core.InspectSchema(context.Background(), ft.ExecutorOf(bare))
 	require.NoError(t, err)
 	for _, d := range drift {
 		assert.NotEqual(t, "job_nodes", d.Table, "the node's model lacks %s", d)
@@ -272,17 +272,17 @@ func TestRunsJoinTheirNodeByExecutorAndLifetime(t *testing.T) {
 	require.NoError(t, err)
 	_, _ = startNode(t, n)
 	current := onlyNode(t, db)
-	id, err := core.Insert(context.Background(), core.NewClient(db), ft.SuccessArgs{V: "x"}, core.InsertOpts{})
+	id, err := core.Insert(context.Background(), core.NewClient(ft.ExecutorOf(db)), ft.SuccessArgs{V: "x"}, core.InsertOpts{})
 	require.NoError(t, err)
 	ft.WaitForJobState(t, db, id, string(core.StateSucceeded), 5*time.Second)
-	runs, err := core.ListRuns(context.Background(), db, id, core.ListRunsParams{})
+	runs, err := core.ListRuns(context.Background(), ft.ExecutorOf(db), id, core.ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	run := runs[0]
 	require.Eventually(t, func() bool { return !onlyNode(t, db).HeartbeatAt.Before(run.StartedAt) }, 5*time.Second,
 		5*time.Millisecond, "a heartbeat after the run started")
 
-	nodes, err := core.ListNodes(context.Background(), db, core.ListNodesParams{StoppedSince: oldStart})
+	nodes, err := core.ListNodes(context.Background(), ft.ExecutorOf(db), core.ListNodesParams{StoppedSince: oldStart})
 	require.NoError(t, err)
 	var owners []string
 	for _, node := range nodes {
@@ -322,20 +322,20 @@ func TestRequestDrainStopsClaimsWithinOneHeartbeat(t *testing.T) {
 	cancel, run := startNode(t, n)
 	node := onlyNode(t, db)
 
-	_, err = core.Insert(context.Background(), core.NewClient(db), mailArgs{}, core.InsertOpts{Queue: "mail"})
+	_, err = core.Insert(context.Background(), core.NewClient(ft.ExecutorOf(db)), mailArgs{}, core.InsertOpts{Queue: "mail"})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return onlyNode(t, db).Runners[0].InFlight == 1 }, 5*time.Second,
 		5*time.Millisecond, "a job is in flight when the drain is requested")
 
 	retire := core.WithActor(context.Background(), core.Actor{Type: core.ActorUser, ID: "u1", Reason: "retire host"})
-	require.NoError(t, core.RequestDrain(retire, db, node.ID))
+	require.NoError(t, core.RequestDrain(retire, ft.ExecutorOf(db), node.ID))
 	require.Eventually(t, func() bool { return onlyNode(t, db).Draining }, 5*time.Second, 5*time.Millisecond,
 		"the node reports draining within a heartbeat")
 	draining := onlyNode(t, db)
 	assert.False(t, draining.Drained, "not drained while its job is in flight")
 	require.NotNil(t, draining.DrainRequestedAt)
 
-	late, err := core.Insert(context.Background(), core.NewClient(db), ft.SuccessArgs{V: "late"}, core.InsertOpts{})
+	late, err := core.Insert(context.Background(), core.NewClient(ft.ExecutorOf(db)), ft.SuccessArgs{V: "late"}, core.InsertOpts{})
 	require.NoError(t, err)
 	close(mw.release)
 	require.Eventually(t, func() bool { return onlyNode(t, db).Drained }, 5*time.Second, 5*time.Millisecond,
@@ -347,7 +347,7 @@ func TestRequestDrainStopsClaimsWithinOneHeartbeat(t *testing.T) {
 	assert.Equal(t, string(core.StateAvailable), ft.JobState(t, db, late), "no attempt starts after the drain")
 	assert.Zero(t, success.Calls.Load())
 
-	page, err := core.ListAudit(context.Background(), db, core.ListAuditParams{
+	page, err := core.ListAudit(context.Background(), ft.ExecutorOf(db), core.ListAuditParams{
 		TargetType: core.AuditTargetNode, TargetID: node.ID,
 	})
 	require.NoError(t, err)
@@ -358,7 +358,7 @@ func TestRequestDrainStopsClaimsWithinOneHeartbeat(t *testing.T) {
 
 	cancel()
 	require.NoError(t, awaitRun(t, run))
-	nodes, err := core.ListNodes(context.Background(), db, core.ListNodesParams{StoppedSince: node.StartedAt})
+	nodes, err := core.ListNodes(context.Background(), ft.ExecutorOf(db), core.ListNodesParams{StoppedSince: node.StartedAt})
 	require.NoError(t, err)
 	require.Len(t, nodes, 1)
 	assert.NotNil(t, nodes[0].StoppedAt, "a drained node still stamps its stop")
@@ -389,7 +389,7 @@ func TestNodeRowsArePrunedOnlyPastNodeRetention(t *testing.T) {
 	}
 	scheduler := func(db *gorm.DB, retention time.Duration) *core.SchedulerConfig {
 		return &core.SchedulerConfig{
-			DB: db, Client: core.NewClient(db), Driver: core.NewSQLiteDriver(db), NodeRetention: retention,
+			DB: ft.ExecutorOf(db), Client: core.NewClient(ft.ExecutorOf(db)), Driver: core.NewSQLiteDriver(ft.ExecutorOf(db)), NodeRetention: retention,
 		}
 	}
 	for _, tc := range []struct {
@@ -420,7 +420,7 @@ func TestNodeRowsArePrunedOnlyPastNodeRetention(t *testing.T) {
 			// The seeded rows never stopped, so the running node is the one that
 			// is not theirs.
 			heartbeat := func() time.Time {
-				nodes, err := core.ListNodes(context.Background(), db, core.ListNodesParams{})
+				nodes, err := core.ListNodes(context.Background(), ft.ExecutorOf(db), core.ListNodesParams{})
 				require.NoError(t, err)
 				for _, node := range nodes {
 					if node.ID != "eight-days" && node.ID != "six-days" {

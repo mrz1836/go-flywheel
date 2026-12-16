@@ -119,14 +119,14 @@ func killAfterTheEffect(t *testing.T, db *gorm.DB, dsn, keyMode string) (request
 	ctx := context.Background()
 	p, url := newProvider(t)
 
-	id, err := flywheel.Insert(ctx, flywheel.NewClient(db), chargeArgs{URL: url, Key: keyMode}, flywheel.InsertOpts{})
+	id, err := flywheel.Insert(ctx, flywheel.NewClient(flywheeltest.ExecutorOf(db)), chargeArgs{URL: url, Key: keyMode}, flywheel.InsertOpts{})
 	require.NoError(t, err)
 
 	child := crashtest.Start(t, "charge-then-hold", crashtest.Input{"dsn": dsn})
 	child.WaitFor(t, "called", crashStartTimeout)
 	child.Kill(t)
 
-	sched, err := newCrashScheduler(db, flywheel.NewClient(db))
+	sched, err := newCrashScheduler(db, flywheel.NewClient(flywheeltest.ExecutorOf(db)))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		n, sweepErr := sched.Sweep(ctx)
@@ -149,7 +149,7 @@ func killAfterTheEffect(t *testing.T, db *gorm.DB, dsn, keyMode string) (request
 	})
 	flywheeltest.WaitForJobState(t, db, id, string(flywheel.StateSucceeded), 30*time.Second)
 
-	runs, err := flywheel.ListRuns(ctx, db, id, flywheel.ListRunsParams{})
+	runs, err := flywheel.ListRuns(ctx, flywheeltest.ExecutorOf(db), id, flywheel.ListRunsParams{})
 	require.NoError(t, err)
 	for _, r := range runs {
 		runIDs = append(runIDs, r.ID)
@@ -194,7 +194,7 @@ func TestEffectKeyIsStableAcrossAttempts(t *testing.T) {
 				_ = sqlDB.Close()
 			}
 		})
-		require.NoError(t, flywheel.Migrate(db))
+		require.NoError(t, flywheel.Migrate(flywheeltest.ExecutorOf(db)))
 		return db, dsn
 	})
 }

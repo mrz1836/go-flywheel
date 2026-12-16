@@ -38,7 +38,7 @@ func requireEventually200(t *testing.T, url string, timeout time.Duration) {
 // sqliteRunner is a one-line core.RunnerConfig for a Node test over db.
 func sqliteRunner(db *gorm.DB, reg *core.Registry) core.RunnerConfig {
 	return core.RunnerConfig{
-		DB: db, Driver: core.NewSQLiteDriver(db), Registry: reg,
+		DB: ft.ExecutorOf(db), Driver: core.NewSQLiteDriver(ft.ExecutorOf(db)), Registry: reg,
 		Queues: []string{"default", "periodic"}, ClaimAnyClass: true,
 		PollInterval: 5 * time.Millisecond,
 	}
@@ -80,7 +80,7 @@ func TestNewNodePropagatesASchedulerConstructionError(t *testing.T) {
 	reg := core.NewRegistry()
 	_, err := NewNode(NodeConfig{
 		Runners:   []core.RunnerConfig{sqliteRunner(db, reg)},
-		Scheduler: &core.SchedulerConfig{DB: db, Client: core.NewClient(db)}, // nil Driver
+		Scheduler: &core.SchedulerConfig{DB: ft.ExecutorOf(db), Client: core.NewClient(ft.ExecutorOf(db))}, // nil Driver
 	})
 	require.ErrorContains(t, err, "scheduler config requires Driver")
 }
@@ -95,7 +95,7 @@ func TestNodeRunDrainsRunnerOnContextCancel(t *testing.T) {
 	node, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(db, reg)}})
 	require.NoError(t, err)
 
-	id, err := core.Insert(context.Background(), core.NewClient(db), ft.SuccessArgs{V: "x"}, core.InsertOpts{})
+	id, err := core.Insert(context.Background(), core.NewClient(ft.ExecutorOf(db)), ft.SuccessArgs{V: "x"}, core.InsertOpts{})
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -124,7 +124,7 @@ func TestNodeProcessesEnqueuedBatch(t *testing.T) {
 	const jobs = 20
 	ids := make([]string, jobs)
 	for i := range ids {
-		id, err := core.Insert(context.Background(), core.NewClient(db), ft.SuccessArgs{V: fmt.Sprintf("v%d", i)}, core.InsertOpts{})
+		id, err := core.Insert(context.Background(), core.NewClient(ft.ExecutorOf(db)), ft.SuccessArgs{V: fmt.Sprintf("v%d", i)}, core.InsertOpts{})
 		require.NoError(t, err)
 		ids[i] = id
 	}
@@ -161,7 +161,7 @@ func TestNodeRunsSchedulerEnqueuesPeriodic(t *testing.T) {
 	node, err := NewNode(NodeConfig{
 		Runners: []core.RunnerConfig{sqliteRunner(db, reg)},
 		Scheduler: &core.SchedulerConfig{
-			DB: db, Client: core.NewClient(db), Driver: core.NewSQLiteDriver(db),
+			DB: ft.ExecutorOf(db), Client: core.NewClient(ft.ExecutorOf(db)), Driver: core.NewSQLiteDriver(ft.ExecutorOf(db)),
 			TickInterval: 5 * time.Millisecond, SweepInterval: 50 * time.Millisecond,
 		},
 	})
@@ -213,7 +213,7 @@ func TestNodeRunHonorsDrainTimeout(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = core.Insert(context.Background(), core.NewClient(db), blockingArgs{}, core.InsertOpts{})
+	_, err = core.Insert(context.Background(), core.NewClient(ft.ExecutorOf(db)), blockingArgs{}, core.InsertOpts{})
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -378,12 +378,12 @@ func TestDBPingerReadiness(t *testing.T) {
 	require.NoError(t, dbPinger(nil)(context.Background()), "a nil db is always ready")
 
 	db := ft.NewDB(t)
-	require.NoError(t, dbPinger(db)(context.Background()), "an open db pings ready")
+	require.NoError(t, dbPinger(ft.ExecutorOf(db))(context.Background()), "an open db pings ready")
 
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	require.NoError(t, sqlDB.Close())
-	require.Error(t, dbPinger(db)(context.Background()), "a closed db fails readiness")
+	require.Error(t, dbPinger(ft.ExecutorOf(db))(context.Background()), "a closed db fails readiness")
 }
 
 // TestNodeRunSurfacesHealthListenError proves a Node whose health server cannot
@@ -398,7 +398,7 @@ func TestNodeRunSurfacesHealthListenError(t *testing.T) {
 
 	node, err := NewNode(NodeConfig{
 		Runners: []core.RunnerConfig{{
-			DB: db, Driver: core.NewSQLiteDriver(db), Registry: reg,
+			DB: ft.ExecutorOf(db), Driver: core.NewSQLiteDriver(ft.ExecutorOf(db)), Registry: reg,
 			Queues: []string{"default"}, ExecutorClass: "local", Concurrency: 1,
 			PollInterval: time.Hour, // keep the runner quiet so the health error is the first
 		}},

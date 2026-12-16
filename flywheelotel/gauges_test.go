@@ -88,14 +88,14 @@ func TestQueueGaugesReportTheSample(t *testing.T) {
 	t.Parallel()
 	db := flywheeltest.NewDB(t)
 	t0 := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
-	client := flywheel.NewClient(db)
+	client := flywheel.NewClient(flywheeltest.ExecutorOf(db))
 	later := t0.Add(time.Hour)
 	for _, opts := range []flywheel.InsertOpts{{}, {}, {ScheduleAt: &later}} {
 		enqueue(t, atClock(t0), client, "report", opts)
 	}
 	mp, reader := newMetrics(t)
 	registration, err := RegisterQueueGaugesWithOptions(func(ctx context.Context) (flywheel.QueueHealth, error) {
-		return flywheel.SampleQueueHealth(ctx, db)
+		return flywheel.SampleQueueHealth(ctx, flywheeltest.ExecutorOf(db))
 	}, QueueGaugeOpts{MeterProvider: mp})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = registration.Unregister() })

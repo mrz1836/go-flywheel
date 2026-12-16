@@ -54,7 +54,7 @@ func TestHookInjectsOnlyForClientInserts(t *testing.T) {
 		t.Parallel()
 		db := flywheeltest.NewDB(t)
 		id := enqueue(t, ctx, hookedClient(db), "report", flywheel.InsertOpts{Metadata: map[string]any{"tenant": "t1"}})
-		job, err := flywheel.GetJob(context.Background(), db, id)
+		job, err := flywheel.GetJob(context.Background(), flywheeltest.ExecutorOf(db), id)
 		require.NoError(t, err)
 		assert.JSONEq(t,
 			`{"tenant":"t1","traceparent":"`+testTraceParent+`","tracestate":"vendor=opaque"}`,

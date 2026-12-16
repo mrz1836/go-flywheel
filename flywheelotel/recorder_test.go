@@ -90,11 +90,11 @@ func TestMetricsMatchObserverEvents(t *testing.T) {
 		}
 		return flywheel.Result{}, nil
 	}})
-	client := flywheel.NewClient(db)
+	client := flywheel.NewClient(flywheeltest.ExecutorOf(db))
 	for _, kind := range []string{"ok", "ok", "flaky", "broken", "later"} {
 		enqueue(t, context.Background(), client, kind, flywheel.InsertOpts{})
 	}
-	runWith(t, context.Background(), flywheel.RunnerConfig{DB: db, Registry: reg, Observer: obs})
+	runWith(t, context.Background(), flywheel.RunnerConfig{DB: flywheeltest.ExecutorOf(db), Registry: reg, Observer: obs})
 
 	// The events no run above produces, and the two recorder methods
 	// MetricsObserver never calls, with names no table entry covers.

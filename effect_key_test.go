@@ -84,14 +84,14 @@ func startKeyNode(t *testing.T, db *gorm.DB, w *keyWorker) {
 	t.Helper()
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, w)
-	driver := flywheel.NewSQLiteDriver(db)
+	driver := flywheel.NewSQLiteDriver(flywheeltest.ExecutorOf(db))
 	if db.Name() == "postgres" {
-		driver = flywheel.NewPostgresDriver(db)
+		driver = flywheel.NewPostgresDriver(flywheeltest.ExecutorOf(db))
 	}
 	// Two runners, so a second slot is free while one attempt blocks. The SQLite
 	// driver runs one job at a time per runner.
 	runner := flywheel.RunnerConfig{
-		DB:                db,
+		DB:                flywheeltest.ExecutorOf(db),
 		Driver:            driver,
 		Registry:          reg,
 		Queues:            []string{"default"},
@@ -127,7 +127,7 @@ func waitForCalls(t *testing.T, w *keyWorker, id string, n int) {
 func effectKeyStability(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := context.Background()
-	client := flywheel.NewClient(db)
+	client := flywheel.NewClient(flywheeltest.ExecutorOf(db))
 
 	release := make(chan struct{})
 	w := &keyWorker{script: []func(context.Context) (flywheel.Result, error){
@@ -171,7 +171,7 @@ func effectKeyStability(t *testing.T, db *gorm.DB) {
 	close(release)
 
 	// A forced retry of the succeeded job.
-	require.NoError(t, flywheel.RetryJobWithOptions(ctx, db, id, flywheel.RetryOpts{Force: true}))
+	require.NoError(t, flywheel.RetryJobWithOptions(ctx, flywheeltest.ExecutorOf(db), id, flywheel.RetryOpts{Force: true}))
 	waitForCalls(t, w, id, 5)
 	flywheeltest.WaitForJobState(t, db, id, string(flywheel.StateSucceeded), 30*time.Second)
 
@@ -189,7 +189,7 @@ func effectKeyStability(t *testing.T, db *gorm.DB) {
 	discardID, err := flywheel.Insert(ctx, client, keyArgs{}, flywheel.InsertOpts{MaxAttempts: 1})
 	require.NoError(t, err)
 	flywheeltest.WaitForJobState(t, db, discardID, string(flywheel.StateDiscarded), 30*time.Second)
-	_, err = flywheel.Replay(ctx, db, flywheel.ReplayOpts{Kinds: []string{"effectkey.record"}})
+	_, err = flywheel.Replay(ctx, flywheeltest.ExecutorOf(db), flywheel.ReplayOpts{Kinds: []string{"effectkey.record"}})
 	require.NoError(t, err)
 	waitForCalls(t, w, discardID, 2)
 	replayed := w.callsFor(discardID)

@@ -85,7 +85,7 @@ func runRecorded(t *testing.T, fn func(tb testing.TB)) *recordingTB {
 // enqueue writes one available job and returns its id.
 func enqueue(t *testing.T, db *gorm.DB) string {
 	t.Helper()
-	id, err := flywheel.Enqueue(context.Background(), flywheel.NewClient(db), "k", []byte(`{}`), flywheel.InsertOpts{})
+	id, err := flywheel.Enqueue(context.Background(), flywheel.NewClient(flywheeltest.ExecutorOf(db)), "k", []byte(`{}`), flywheel.InsertOpts{})
 	require.NoError(t, err)
 	return id
 }
@@ -101,7 +101,7 @@ func TestWaitForJobStateReturnsAtTheState(t *testing.T) {
 	}{
 		{"a terminal state", func(t *testing.T, db *gorm.DB, id string) {
 			t.Helper()
-			require.NoError(t, flywheel.CancelJob(context.Background(), db, id))
+			require.NoError(t, flywheel.CancelJob(context.Background(), flywheeltest.ExecutorOf(db), id))
 		}, flywheel.StateCancelled},
 		{"the state the job starts in", func(*testing.T, *gorm.DB, string) {}, flywheel.StateAvailable},
 		{"a live state the job was moved to", func(t *testing.T, db *gorm.DB, id string) {
@@ -138,7 +138,7 @@ func TestWaitForJobStateFailsFast(t *testing.T) {
 		{"a different terminal state", func(t *testing.T, db *gorm.DB) string {
 			t.Helper()
 			id := enqueue(t, db)
-			require.NoError(t, flywheel.CancelJob(context.Background(), db, id))
+			require.NoError(t, flywheel.CancelJob(context.Background(), flywheeltest.ExecutorOf(db), id))
 			return id
 		}, `reached terminal state "cancelled" while waiting for "succeeded"`},
 		{

@@ -42,7 +42,7 @@ func TestInsertJoinsAPgxTransaction(t *testing.T) {
 	db := flywheeltest.NewPostgresIsolatedDB(t)
 	require.NoError(t, db.Exec("CREATE TABLE domain_rows (id TEXT PRIMARY KEY)").Error)
 	conn := connect(t, db)
-	c := flywheel.NewClient(db)
+	c := flywheel.NewClient(flywheeltest.ExecutorOf(db))
 
 	for _, commit := range []bool{true, false} {
 		tx, err := conn.Begin(ctx)
@@ -71,7 +71,7 @@ func TestInsertCollisionOnAPgxTransactionLeavesItUsable(t *testing.T) {
 	db := flywheeltest.NewPostgresIsolatedDB(t)
 	require.NoError(t, db.Exec("CREATE TABLE domain_rows (id TEXT PRIMARY KEY)").Error)
 	conn := connect(t, db)
-	c := flywheel.NewClient(db)
+	c := flywheel.NewClient(flywheeltest.ExecutorOf(db))
 
 	for i, tc := range []struct {
 		name        string
@@ -112,7 +112,7 @@ func TestInsertManyJoinsAPgxTransaction(t *testing.T) {
 	db := flywheeltest.NewPostgresIsolatedDB(t)
 	require.NoError(t, db.Exec("CREATE TABLE domain_rows (id TEXT PRIMARY KEY)").Error)
 	conn := connect(t, db)
-	c := flywheel.NewClient(db)
+	c := flywheel.NewClient(flywheeltest.ExecutorOf(db))
 
 	for _, commit := range []bool{true, false} {
 		kind := fmt.Sprintf("pgx.many.%v", commit)
@@ -140,10 +140,10 @@ func TestSeedRunJoinsAPgxTransaction(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := flywheeltest.NewPostgresIsolatedDB(t)
-	require.NoError(t, flywheel.InstallIndexes(ctx, db))
+	require.NoError(t, flywheel.InstallIndexes(ctx, flywheeltest.ExecutorOf(db)))
 	require.NoError(t, db.Exec("CREATE TABLE host_runs (id TEXT PRIMARY KEY, job_run_id TEXT REFERENCES job_runs (id))").Error)
 	conn := connect(t, db)
-	c := flywheel.NewClient(db)
+	c := flywheel.NewClient(flywheeltest.ExecutorOf(db))
 
 	for _, commit := range []bool{true, false} {
 		tx, err := conn.Begin(ctx)
@@ -152,9 +152,9 @@ func TestSeedRunJoinsAPgxTransaction(t *testing.T) {
 		jobID, err := flywheel.Enqueue(ctx, c, "pgx.seed", []byte(`{}`), flywheel.InsertOpts{Exec: ex})
 		require.NoError(t, err)
 		finished := time.Now()
-		runID, err := flywheel.SeedRun(ctx, nil, flywheel.RunSeed{
+		runID, err := flywheel.SeedRun(ctx, ex, flywheel.RunSeed{
 			JobID: jobID, Attempt: 1, ExecutorID: "exec-1", Outcome: flywheel.OutcomeSuccess,
-			StartedAt: finished.Add(-time.Second), FinishedAt: &finished, Exec: ex,
+			StartedAt: finished.Add(-time.Second), FinishedAt: &finished,
 		})
 		require.NoError(t, err)
 		_, err = tx.Exec(ctx, "INSERT INTO host_runs (id, job_run_id) VALUES ($1, $2)", fmt.Sprintf("in-tx-%v", commit), runID)
@@ -172,7 +172,7 @@ func TestSeedRunJoinsAPgxTransaction(t *testing.T) {
 
 		again, err := conn.Begin(ctx)
 		require.NoError(t, err)
-		_, err = flywheel.SeedRun(ctx, nil, flywheel.RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-2", Exec: pgxexec.Wrap(again)})
+		_, err = flywheel.SeedRun(ctx, pgxexec.Wrap(again), flywheel.RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-2"})
 		require.NoError(t, again.Rollback(ctx))
 		assert.ErrorIs(t, err, flywheel.ErrRunAlreadyRecorded)
 	}
