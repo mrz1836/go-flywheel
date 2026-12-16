@@ -166,7 +166,7 @@ func TestSchemaDiffCommand(t *testing.T) {
 	assert.True(t, strings.HasSuffix(statements[0], ";"), "a statement a SQL client runs as written")
 	assert.Contains(t, out, "0001_baseline.sql", "the output names the file it reaches")
 
-	withDB(t, cfg, func(db *gorm.DB) { require.NoError(t, flywheel.Migrate(db)) })
+	withDB(t, cfg, func(db *gorm.DB) { require.NoError(t, flywheel.Migrate(executorOf(db))) })
 	out, err = runRoot(ctx, "--config", cfg, "schema", "diff")
 	require.NoError(t, err)
 	assert.Contains(t, out, "nothing to add")

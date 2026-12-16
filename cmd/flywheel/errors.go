@@ -69,7 +69,7 @@ func newErrorsCmd(configPath *string) *cobra.Command {
 // JSON or a table. A window past what the rollups cover returns
 // ErrStatsNotRolledUp unchanged: its message already names the fix.
 func runErrors(ctx context.Context, w io.Writer, db *gorm.DB, p flywheel.ErrorGroupsParams, asJSON bool) error {
-	res, err := flywheel.ErrorGroups(ctx, db, p)
+	res, err := flywheel.ErrorGroups(ctx, executorOf(db), p)
 	if err != nil {
 		return err
 	}

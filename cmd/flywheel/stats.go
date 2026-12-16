@@ -75,7 +75,7 @@ func newStatsCmd(configPath *string) *cobra.Command {
 // or a table. A window past what the rollups cover returns ErrStatsNotRolledUp
 // unchanged: its message already names the fix.
 func runStats(ctx context.Context, w io.Writer, db *gorm.DB, p flywheel.StatsParams, asJSON bool) error {
-	res, err := flywheel.Stats(ctx, db, p)
+	res, err := flywheel.Stats(ctx, executorOf(db), p)
 	if err != nil {
 		return err
 	}
@@ -234,14 +234,14 @@ func newStatsRebuildCmd(configPath *string) *cobra.Command {
 // backfill reads all of job_runs once, which a manual repair can afford and the
 // library's targeted RebuildStats does not pay.
 func runStatsRebuild(ctx context.Context, w io.Writer, db *gorm.DB, opts flywheel.RebuildOpts) error {
-	added, err := flywheel.BackfillRunFinishes(ctx, db)
+	added, err := flywheel.BackfillRunFinishes(ctx, executorOf(db))
 	if err != nil {
 		return err
 	}
 	if added > 0 {
 		_, _ = fmt.Fprintf(w, "backfilled %d finish-log entr(ies) for runs an older release finalized\n", added)
 	}
-	res, err := flywheel.RebuildStats(ctx, db, opts)
+	res, err := flywheel.RebuildStats(ctx, executorOf(db), opts)
 	if err != nil {
 		if errors.Is(err, flywheel.ErrValidation) && res.Hours > 0 {
 			_, _ = fmt.Fprintf(w, "rebuilt %d hour(s) before stopping\n", res.Hours)

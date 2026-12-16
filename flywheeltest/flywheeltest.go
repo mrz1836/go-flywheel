@@ -41,7 +41,7 @@ func NewBareSQLite(t testing.TB) *gorm.DB {
 func NewDB(t testing.TB) *gorm.DB {
 	t.Helper()
 	db := NewBareSQLite(t)
-	require.NoError(t, core.Migrate(db))
+	require.NoError(t, core.Migrate(executorOf(db)))
 	return db
 }
 
@@ -57,8 +57,18 @@ func NewWALFileDB(t testing.TB) *gorm.DB {
 			_ = sqlDB.Close()
 		}
 	})
-	require.NoError(t, core.Migrate(db))
+	require.NoError(t, core.Migrate(executorOf(db)))
 	return db
+}
+
+// executorOf adapts a GORM handle to the executor the library takes: the
+// handle's own connection pool, or the transaction it is in.
+func executorOf(db *gorm.DB) core.Executor {
+	dialect := core.DialectPostgres
+	if db.Name() == "sqlite" {
+		dialect = core.DialectSQLite
+	}
+	return core.WrapSQL(db.Statement.ConnPool, core.WithDialect(dialect))
 }
 
 // JobState reads the state column for jobID.
@@ -88,7 +98,7 @@ func WaitForJobState(t testing.TB, db *gorm.DB, jobID, state string, timeout tim
 	if !slices.Contains(core.TerminalStates(), core.JobState(state)) {
 		opts.States = []core.JobState{core.JobState(state)}
 	}
-	view, err := core.WaitForJobWithOptions(ctx, db, jobID, opts)
+	view, err := core.WaitForJobWithOptions(ctx, executorOf(db), jobID, opts)
 	switch {
 	case errors.Is(err, core.ErrJobNotFound):
 		t.Fatalf("job %s not found while waiting for state %q", jobID, state)

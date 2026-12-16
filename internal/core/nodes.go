@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
-	"gorm.io/gorm"
 )
 
 // ErrNodeNotFound is returned by RequestDrain when no node that has not stopped
@@ -113,7 +112,7 @@ type ListNodesParams struct {
 // lifetime within node retention; the stale flag is computed from the rows it
 // returns. A node pruned by retention is gone, so StoppedSince reaches no
 // further back than SchedulerConfig.NodeRetention.
-func ListNodes(ctx context.Context, db *gorm.DB, p ListNodesParams) ([]NodeInfo, error) {
+func ListNodes(ctx context.Context, db Executor, p ListNodesParams) ([]NodeInfo, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: ListNodes: db is nil")
 	}
@@ -129,10 +128,7 @@ func ListNodes(ctx context.Context, db *gorm.DB, p ListNodesParams) ([]NodeInfo,
 		staleAfter = defaultNodeStaleAfter
 	}
 	now := clock.ClockFrom(ctx).Now(ctx)
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: ListNodes: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 
 	var a sqlArgs
 	query := "SELECT " + jobNodeColumns + " FROM job_nodes WHERE stopped_at IS NULL"
@@ -260,7 +256,7 @@ func utcPtr(t *time.Time) *time.Time {
 // An empty id is refused with a *ValidationError naming "node_id", and an actor
 // the history can't record with a *ValidationError naming its field, each
 // before anything is written.
-func RequestDrain(ctx context.Context, db *gorm.DB, nodeID string) error {
+func RequestDrain(ctx context.Context, db Executor, nodeID string) error {
 	if db == nil {
 		return fmt.Errorf("flywheel: RequestDrain: db is nil")
 	}
@@ -271,7 +267,7 @@ func RequestDrain(ctx context.Context, db *gorm.DB, nodeID string) error {
 	if nodeID == "" {
 		return newValidationError("node_id", "is required")
 	}
-	err = gormTx(ctx, db, func(ex Executor) error {
+	err = inTx(ctx, db, func(ex Executor) error {
 		now := clock.ClockFrom(ctx).Now(ctx).UTC()
 		changed, err := ex.Exec(ctx, requestDrainSQL, now, nodeID)
 		if err != nil {

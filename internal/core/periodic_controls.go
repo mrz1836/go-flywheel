@@ -12,7 +12,6 @@ import (
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/robfig/cron/v3"
 	"gorm.io/datatypes"
-	"gorm.io/gorm"
 )
 
 // PausePeriodic holds a periodic definition by slug: from the next tick it
@@ -52,13 +51,13 @@ import (
 // Notes: a fire a tick has already begun when the pause commits completes. The
 // row keeps the pause, so DeletePeriodic removes it with the row, and a
 // definition the reconcile re-creates after a delete is not paused.
-func PausePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
+func PausePeriodic(ctx context.Context, db Executor, slug string) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
 		return err
 	}
 	now := clock.ClockFrom(ctx).Now(ctx)
-	err = gormTx(ctx, db, func(ex Executor) error {
+	err = inTx(ctx, db, func(ex Executor) error {
 		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil || row.PausedAt != nil {
 			return err
@@ -116,13 +115,13 @@ func PausePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 // Notes: resuming leaves the Active flag alone, so a definition that is also
 // inactive stays off; and a cron with no CRON_TZ= zone takes its next match in
 // the clock's zone, as on its creation (see PeriodicSpec.Cron).
-func ResumePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
+func ResumePeriodic(ctx context.Context, db Executor, slug string) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
 		return err
 	}
 	now := clock.ClockFrom(ctx).Now(ctx)
-	err = gormTx(ctx, db, func(ex Executor) error {
+	err = inTx(ctx, db, func(ex Executor) error {
 		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil || row.PausedAt == nil {
 			return err
@@ -179,8 +178,11 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 	if err != nil {
 		return "", err
 	}
+	if c.writeDB == nil {
+		return "", fmt.Errorf("flywheel: TriggerPeriodic: %w", errClientWithoutDB)
+	}
 	var id string
-	err = gormTx(ctx, c.WriteDB(), func(ex Executor) error {
+	err = inTx(ctx, c.writeDB, func(ex Executor) error {
 		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil {
 			return err
@@ -190,10 +192,8 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 			payload = []byte("{}")
 		}
 		now := clock.ClockFrom(ctx).Now(ctx)
-		// The job joins the transaction through its GORM handle, which is also
-		// what an InsertHook sees as the insert's InsertOpts.Tx.
-		tx, _ := gormHandleOf(ex)
-		jobID, collided, err := c.insert(ctx, row.Kind, payload, InsertOpts{Tx: tx, Queue: row.Queue, ScheduleAt: &now},
+		// The job joins the definition's transaction.
+		jobID, collided, err := c.insert(ctx, row.Kind, payload, InsertOpts{Exec: ex, Queue: row.Queue, ScheduleAt: &now},
 			insertOrigin{source: InsertSourcePeriodic, periodicSlug: slug})
 		if err != nil {
 			return err
@@ -349,14 +349,11 @@ func prependFires(stored datatypes.JSON, fires []periodicFireEntry) (datatypes.J
 // It costs three bounded reads: the definition by its slug, the fired jobs by
 // primary key (soft-deleted ones included), and their latest runs through
 // job_runs_job_attempt. An unknown slug is ErrPeriodicNotFound.
-func PeriodicHistory(ctx context.Context, db *gorm.DB, slug string) ([]PeriodicFire, error) {
+func PeriodicHistory(ctx context.Context, db Executor, slug string) ([]PeriodicFire, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: PeriodicHistory: db is nil")
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: periodic history %q: %w", slug, err)
-	}
+	ex := withSQLiteTimes(db)
 	row, found, err := loadPeriodic(ctx, ex, slug)
 	if err != nil {
 		return nil, err

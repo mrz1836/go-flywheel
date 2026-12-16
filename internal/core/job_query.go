@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
-	"gorm.io/gorm"
 )
 
 // JobSort is the order QueryJobs lists jobs in. Every sort is broken by the job
@@ -210,8 +209,8 @@ const maxRunErrorBytes = 256
 // time sorts, and their cursors compare as text, in the zone the jobs rows were
 // written in, as ListFinished's do: rows written in another offset can order out
 // of time order. PostgreSQL compares instants.
-func QueryJobs(ctx context.Context, db *gorm.DB, q JobQuery) (JobPage, error) {
-	if err := validateJobFilter(ctx, q, db.Name()); err != nil {
+func QueryJobs(ctx context.Context, db Executor, q JobQuery) (JobPage, error) {
+	if err := validateJobFilter(ctx, q, string(dialectOf(db))); err != nil {
 		return JobPage{}, err
 	}
 	sortBy, cursor, err := validateJobSort(q)
@@ -219,10 +218,7 @@ func QueryJobs(ctx context.Context, db *gorm.DB, q JobQuery) (JobPage, error) {
 		return JobPage{}, err
 	}
 	limit := readLimit(q.Limit, defaultQueryLimit)
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return JobPage{}, fmt.Errorf("flywheel: query jobs: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 
 	var rows []jobListRow
 	if sortBy == JobSortFinished {

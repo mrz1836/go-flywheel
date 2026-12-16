@@ -219,13 +219,13 @@ func disableOrphanSchedules(ctx context.Context, db *gorm.DB, cfg *Config) error
 	for i := range cfg.Schedules {
 		configured[cfg.Schedules[i].Slug] = true
 	}
-	existing, err := flywheel.ListPeriodics(ctx, db)
+	existing, err := flywheel.ListPeriodics(ctx, executorOf(db))
 	if err != nil {
 		return fmt.Errorf("reconcile schedules: %w", err)
 	}
 	for _, v := range existing {
 		if v.Active && !configured[v.Slug] {
-			if derr := flywheel.SetPeriodicActive(ctx, db, v.Slug, false); derr != nil {
+			if derr := flywheel.SetPeriodicActive(ctx, executorOf(db), v.Slug, false); derr != nil {
 				return fmt.Errorf("disable orphan schedule %q: %w", v.Slug, derr)
 			}
 		}

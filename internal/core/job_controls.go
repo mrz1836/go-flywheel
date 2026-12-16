@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
-	"gorm.io/gorm"
 )
 
 // RescheduleJob moves a waiting job — available, retryable, scheduled, or
@@ -30,7 +29,7 @@ import (
 // nothing, and a caller's rollback removes the entry with the change. An actor
 // the history can't record is refused with a *ValidationError before anything
 // is read.
-func RescheduleJob(ctx context.Context, db *gorm.DB, id string, at time.Time) error {
+func RescheduleJob(ctx context.Context, db Executor, id string, at time.Time) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
 		return err
@@ -65,7 +64,7 @@ func RescheduleJob(ctx context.Context, db *gorm.DB, id string, at time.Time) er
 // It reads the job under a row lock in a transaction of its own, as
 // RescheduleJob does, and writes one AuditReprioritized entry, with the state
 // the job was in (from_state) and its old and new priority (from, to).
-func SetJobPriority(ctx context.Context, db *gorm.DB, id string, priority int) error {
+func SetJobPriority(ctx context.Context, db Executor, id string, priority int) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
 		return err
@@ -98,7 +97,7 @@ func SetJobPriority(ctx context.Context, db *gorm.DB, id string, priority int) e
 // It reads the job under a row lock in a transaction of its own, as
 // RescheduleJob does, and writes one AuditPaused entry, with the state the job
 // was in (from_state).
-func PauseJob(ctx context.Context, db *gorm.DB, id string) error {
+func PauseJob(ctx context.Context, db Executor, id string) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
 		return err
@@ -128,7 +127,7 @@ func PauseJob(ctx context.Context, db *gorm.DB, id string) error {
 // It reads the job under a row lock in a transaction of its own, as
 // RescheduleJob does, and writes one AuditResumed entry, with the state the job
 // was in (from_state).
-func ResumeJob(ctx context.Context, db *gorm.DB, id string) error {
+func ResumeJob(ctx context.Context, db Executor, id string) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
 		return err
@@ -163,7 +162,7 @@ func ResumeJob(ctx context.Context, db *gorm.DB, id string) error {
 // transaction of its own. Only the job's own rows go. Its children keep their
 // parent_job_id, and a barrier it declared and had not fired goes with its row,
 // so that barrier never fires.
-func DeleteJob(ctx context.Context, db *gorm.DB, id string) error {
+func DeleteJob(ctx context.Context, db Executor, id string) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
 		return err
@@ -200,10 +199,10 @@ type jobChange func(ex Executor, job jobRow, now time.Time) (details map[string]
 // refusal returns its sentinel as it is, and any other failure names op and
 // the job.
 func controlJob(
-	ctx context.Context, db *gorm.DB, actor Actor, op string, action AuditAction, id string, acts []JobState,
+	ctx context.Context, db Executor, actor Actor, op string, action AuditAction, id string, acts []JobState,
 	change jobChange,
 ) error {
-	err := gormTx(ctx, db, func(ex Executor) error {
+	err := inTx(ctx, db, func(ex Executor) error {
 		job, err := lockJob(ctx, ex, id)
 		if err != nil {
 			return err

@@ -19,7 +19,6 @@ import (
 	"github.com/mrz1836/go-foundation/ids"
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/datatypes"
-	"gorm.io/gorm"
 )
 
 // maxErrorMessage is the byte cap on a stored JobRun.error_message.
@@ -77,9 +76,9 @@ type Driver interface {
 	// would get it wrong.
 	RenewLease(ctx context.Context, jobID, leaseToken string, until time.Time) (held bool, err error)
 
-	// InsertChild writes one follow-up job on tx, skipping a unique_key
+	// InsertChild writes one follow-up job through ex, skipping a unique_key
 	// collision without error.
-	InsertChild(ctx context.Context, tx *gorm.DB, fu FollowUp, parentID string) error
+	InsertChild(ctx context.Context, ex Executor, fu FollowUp, parentID string) error
 
 	// Sweep reclaims jobs whose lease has expired (state running, leased_until
 	// older than now by DriverOpts.ReclaimGrace, which the built-in drivers
@@ -572,7 +571,7 @@ func truncate(s string, n int) string {
 // against PostgreSQL. Each dialect declares Sweep and drives the shared loop
 // below, so the compiler is the enforcement.
 type baseDriver struct {
-	db   *gorm.DB
+	db   Executor
 	opts DriverOpts
 }
 
@@ -610,10 +609,7 @@ func (d *baseDriver) InsertRunStub(
 	if err != nil {
 		return fmt.Errorf("jobs: insert run stub: %w", models.WrapDBError(err))
 	}
-	ex, err := bridgeGORM(d.db)
-	if err != nil {
-		return fmt.Errorf("jobs: insert run stub: %w", err)
-	}
+	ex := withSQLiteTimes(d.db)
 	if _, err := ex.Exec(ctx, insertRunStubSQL,
 		row.ID, row.JobID, row.Attempt, row.Kind, row.Queue, row.ExecutorClass, row.ExecutorID,
 		row.StartedAt, row.Outcome, row.QueueWaitMs, row.CreatedAt,
@@ -853,7 +849,7 @@ func (d *baseDriver) Finalize(
 	// its values, so the clock and request id InsertChild reads still resolve.
 	txCtx := context.WithoutCancel(ctx)
 
-	err := gormTx(txCtx, d.db, func(ex Executor) error {
+	err := inTx(txCtx, d.db, func(ex Executor) error {
 		var startedAt time.Time
 		if err := ex.QueryRow(txCtx, runStartedSQL, runID).Scan(&startedAt); err != nil {
 			return fmt.Errorf("jobs: load run stub: %w", err)
@@ -993,10 +989,7 @@ const liveJobStateSQL = `SELECT state FROM jobs WHERE id = $1 AND deleted_at IS 
 func (d *baseDriver) RenewLease(
 	ctx context.Context, jobID, leaseToken string, until time.Time,
 ) (bool, error) {
-	ex, err := bridgeGORM(d.db)
-	if err != nil {
-		return false, fmt.Errorf("jobs: renew lease: %w", err)
-	}
+	ex := withSQLiteTimes(d.db)
 	n, err := ex.Exec(ctx, renewLeaseSQL, until, clock.ClockFrom(ctx).Now(ctx), jobID, leaseToken)
 	if err != nil {
 		return false, fmt.Errorf("jobs: renew lease: %w", err)
@@ -1083,7 +1076,7 @@ func buildChildRow(
 	return row, nil
 }
 
-// InsertChild writes one follow-up job on tx. A unique_key collision is
+// InsertChild writes one follow-up job through ex. A unique_key collision is
 // surfaced as ErrAlreadyEnqueued so Finalize can skip it without aborting.
 //
 // It remains on the Driver interface as a single-row public seam, but production
@@ -1096,22 +1089,19 @@ func buildChildRow(
 // id, not its metadata, so the child inherits no trace context.
 //
 // The row gets the defaults every insert gets (completeRow) and is written by
-// insertChildSQL, one statement on the executor over tx: it joins tx when tx is
-// a transaction, and commits on its own when tx is a pool. The statement has no
-// conflict clause, so a collision is the database's own unique violation, which
-// on PostgreSQL aborts a transaction tx is in.
+// insertChildSQL, one statement on ex: it joins ex's transaction when ex is one,
+// and commits on its own when ex is a pool. The statement has no conflict
+// clause, so a collision is the database's own unique violation, which on
+// PostgreSQL aborts a transaction ex is in.
 func (d *baseDriver) InsertChild(
-	ctx context.Context, tx *gorm.DB, fu FollowUp, parentID string,
+	ctx context.Context, ex Executor, fu FollowUp, parentID string,
 ) error {
 	row, err := buildChildRow(ctx, fu, parentID, parentID, InsertSourceFollowUp,
 		kindDefaultsFrom(ctx, fu.Kind), traceContext{})
 	if err != nil {
 		return err
 	}
-	ex, err := bridgeGORM(tx)
-	if err != nil {
-		return fmt.Errorf("jobs: insert child: %w", err)
-	}
+	ex = withSQLiteTimes(ex)
 	err = completeRow(&row)
 	if err == nil {
 		_, err = ex.Exec(ctx, insertChildSQL, insertArgs(&row)...)
@@ -1187,7 +1177,7 @@ func (d *baseDriver) sweepBatch(
 	ctx context.Context, now, cutoff time.Time, limit int, reclaim reclaimFunc,
 ) ([]SweptJob, error) {
 	var swept []SweptJob
-	err := gormTx(ctx, d.db, func(ex Executor) error {
+	err := inTx(ctx, d.db, func(ex Executor) error {
 		jobs, err := reclaim(ctx, ex, now, cutoff, limit)
 		if err != nil {
 			return err
@@ -1656,8 +1646,8 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 // on a soft-deleted parent: the gate (barrierGateSQL), the locked re-read
 // (barrierLockSQL, with FOR UPDATE on PostgreSQL), the count of the pending
 // children (barrierSiblingsSQL), the continuation's insert (conflictInsertChunk),
-// and the clear (clearBarrierSQL). The clear stamps updated_at with gormNow: the
-// GORM handle's NowFunc, not the context's clock.
+// and the clear (clearBarrierSQL). The clear stamps updated_at with the local
+// wall clock, as GORM's default NowFunc did, not the context's clock.
 //
 // spawnedBy is the child whose terminal transition this check follows, which an
 // InsertHook on ctx's Client sees as the continuation's InsertInfo.SpawnedBy; a
@@ -1741,7 +1731,7 @@ func fireBarrierIfCompleteOn(
 		return false, fmt.Errorf("jobs: enqueue barrier continuation: %w", err)
 	}
 	var c sqlArgs
-	set := setList(&c, map[string]any{"barrier_kind": nil, "barrier_spec": nil, "updated_at": gormNow(ex)})
+	set := setList(&c, map[string]any{"barrier_kind": nil, "barrier_spec": nil, "updated_at": time.Now().Local()})
 	if _, err := ex.Exec(ctx, fmt.Sprintf(clearBarrierSQL, set, c.bind(parentID)), c.vals...); err != nil {
 		return false, fmt.Errorf("jobs: clear fired barrier: %w", err)
 	}

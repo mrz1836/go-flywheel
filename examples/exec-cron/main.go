@@ -30,14 +30,18 @@ import (
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	db, err := gorm.Open(sqlite.Open("file:flywheel-cron.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate"), &gorm.Config{})
+	gdb, err := gorm.Open(sqlite.Open("file:flywheel-cron.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate"), &gorm.Config{})
 	if err != nil {
 		logger.Error("open db", "error", err)
 		os.Exit(1)
 	}
-	if sqlDB, derr := db.DB(); derr == nil {
-		sqlDB.SetMaxOpenConns(1)
+	sqlDB, err := gdb.DB()
+	if err != nil {
+		logger.Error("open db", "error", err)
+		os.Exit(1)
 	}
+	sqlDB.SetMaxOpenConns(1)
+	db := flywheel.WrapSQL(sqlDB)
 	if err := flywheel.Migrate(db); err != nil {
 		logger.Error("migrate", "error", err)
 		os.Exit(1)

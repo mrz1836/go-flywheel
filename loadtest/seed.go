@@ -75,7 +75,7 @@ func (bulkJobRow) TableName() string { return "jobs" }
 // replacing it with something reproducible would mean measuring something other
 // than what a host runs.
 func seedAPI(ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec, onInsert func()) error {
-	client := flywheel.NewClient(db)
+	client := flywheel.NewClient(executorOf(db))
 
 	for i, spec := range specs {
 		if err := ctx.Err(); err != nil {
@@ -176,13 +176,13 @@ func seedInsertManyWith(
 	ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec, chunkSize int, stamp seedStamp, keyed bool,
 	onInsert func(int),
 ) error {
-	client := flywheel.NewClient(db)
+	client := flywheel.NewClient(executorOf(db))
 	var (
 		tags     []string
 		metadata map[string]any
 	)
 	if stamp == seedStampHookTagsMetadata {
-		client = flywheel.NewClientWithOptions(db, flywheel.ClientOpts{
+		client = flywheel.NewClientWithOptions(executorOf(db), flywheel.ClientOpts{
 			InsertHook: func(_ context.Context, in flywheel.InsertInfo) map[string]any {
 				return map[string]any{"enqueued_by": "loadtest", "via": string(in.Source), "host": "bench"}
 			},

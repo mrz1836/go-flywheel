@@ -19,8 +19,8 @@ import (
 //
 //nolint:gochecknoglobals // shared expectation fixture
 var facadeExempt = map[string]string{
-	"BridgeGORM": "the bridge from a GORM handle to an executor that the node registry runs its statements " +
-		"through; it is for go-flywheel's own packages, not a host's",
+	"WithSQLiteTimes": "makes an executor bind times as text on SQLite, for go-flywheel's own packages that " +
+		"run statements outside the core, such as the node registry; every public entry point already applies it",
 }
 
 // exportedDecls returns the exported top-level names declared in dir's non-test

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"gorm.io/gorm"
 )
 
 // timingDriver wraps a Driver and records the wall time of every claim,
@@ -128,9 +127,9 @@ func (d *timingDriver) RenewLease(
 // measured, because a zero that looks like a measurement is worse than no
 // measurement.
 func (d *timingDriver) InsertChild(
-	ctx context.Context, tx *gorm.DB, fu flywheel.FollowUp, parentID string,
+	ctx context.Context, ex flywheel.Executor, fu flywheel.FollowUp, parentID string,
 ) error {
-	return d.inner.InsertChild(ctx, tx, fu, parentID)
+	return d.inner.InsertChild(ctx, ex, fu, parentID)
 }
 
 // Sweep times the lease sweep and counts what it reclaimed.

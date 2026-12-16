@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // Models returns the runtime's row structs, for a GORM-based schema loader. They
@@ -116,7 +114,7 @@ func Models() []any {
 // MigrateOpts.Reconcile for the lock that takes.
 //
 // Migrate is MigrateWithOptions(db, MigrateOpts{}).
-func Migrate(db *gorm.DB) error {
+func Migrate(db Executor) error {
 	return MigrateWithOptions(db, MigrateOpts{})
 }
 
@@ -216,7 +214,7 @@ type MigrateOpts struct {
 // has a single writer and takes no lock: two processes installing or adopting
 // one database at the same moment can fail one of them on a table or column the
 // other just added, and its retry finds the work done.
-func MigrateWithOptions(db *gorm.DB, opts MigrateOpts) error {
+func MigrateWithOptions(db Executor, opts MigrateOpts) error {
 	if db == nil {
 		return fmt.Errorf("flywheel: Migrate: db is nil")
 	}
@@ -226,10 +224,7 @@ func MigrateWithOptions(db *gorm.DB, opts MigrateOpts) error {
 		return fmt.Errorf("flywheel: Migrate: %w", err)
 	}
 	ctx := context.Background()
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return fmt.Errorf("flywheel: Migrate: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	if err := withMigrationLock(ctx, ex, func(conn Executor) error {
 		return migrateSchema(ctx, conn, opts)
 	}); err != nil {

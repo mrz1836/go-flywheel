@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
-	"gorm.io/gorm"
 )
 
 // BatchProgress is the aggregate state of one parent's children, plus the
@@ -60,13 +59,10 @@ type BatchProgress struct {
 // the parent row, so Progress returns the children's rollup with an empty
 // ParentState rather than refusing. A caller distinguishing "unknown parent" from
 // "known parent, no children" checks ParentState against Total.
-func Progress(ctx context.Context, db *gorm.DB, parentJobID string) (BatchProgress, error) {
+func Progress(ctx context.Context, db Executor, parentJobID string) (BatchProgress, error) {
 	now := clock.ClockFrom(ctx).Now(ctx)
 	bp := BatchProgress{ParentJobID: parentJobID, CountsByState: map[string]int{}}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return BatchProgress{}, fmt.Errorf("flywheel: progress: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 
 	// The parent's own state, best-effort: a parent pruned by retention or
 	// soft-deleted leaves its children pointing at an id no live row has, and that
@@ -130,7 +126,7 @@ const progressCountsSQL = "SELECT state, count(*) AS n FROM jobs WHERE parent_jo
 // rather than being absent: that is what lets a caller distinguish "no children"
 // (Total zero, ParentState set) from "unknown parent" (Total zero, ParentState
 // empty). OldestPendingAge is left zero on every entry — see BatchProgress.
-func ProgressMany(ctx context.Context, db *gorm.DB, parentJobIDs []string) (map[string]BatchProgress, error) {
+func ProgressMany(ctx context.Context, db Executor, parentJobIDs []string) (map[string]BatchProgress, error) {
 	out := make(map[string]BatchProgress, len(parentJobIDs))
 	for _, id := range parentJobIDs {
 		out[id] = BatchProgress{ParentJobID: id, CountsByState: map[string]int{}}
@@ -138,10 +134,7 @@ func ProgressMany(ctx context.Context, db *gorm.DB, parentJobIDs []string) (map[
 	if len(parentJobIDs) == 0 {
 		return out, nil
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: progress-many: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 
 	// The parents' own states, in one lookup. A parent absent from the result is
 	// gone or unknown and keeps its empty ParentState.
@@ -249,7 +242,7 @@ func queryGroupCounts(ctx context.Context, ex Executor, query string, args ...an
 // or a dashboard runs on demand, not a hot path a runner polls, so it does not
 // justify widening the heavily-used jobs_state index or carrying a bespoke index
 // for a single reader.
-func ProgressByKind(ctx context.Context, db *gorm.DB, kinds []string) (map[string]BatchProgress, error) {
+func ProgressByKind(ctx context.Context, db Executor, kinds []string) (map[string]BatchProgress, error) {
 	out := make(map[string]BatchProgress, len(kinds))
 	for _, k := range kinds {
 		out[k] = BatchProgress{CountsByState: map[string]int{}}
@@ -258,10 +251,7 @@ func ProgressByKind(ctx context.Context, db *gorm.DB, kinds []string) (map[strin
 		return out, nil
 	}
 
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: progress-by-kind: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	rows, err := queryGroupCounts(ctx, ex, "SELECT kind, state, count(*) AS n FROM jobs WHERE kind IN "+
 		a.bindList(kinds)+" AND deleted_at IS NULL GROUP BY kind, state", a.vals...)
@@ -368,7 +358,7 @@ type ChildOutputsOpts struct {
 //
 // It is ChildOutputsWithOptions with the terminal states and p's Before and
 // Limit.
-func ChildOutputs(ctx context.Context, db *gorm.DB, parentJobID string, p ListRunsParams) ([]ChildOutput, error) {
+func ChildOutputs(ctx context.Context, db Executor, parentJobID string, p ListRunsParams) ([]ChildOutput, error) {
 	return ChildOutputsWithOptions(ctx, db, parentJobID, ChildOutputsOpts{Before: p.Before, Limit: p.Limit})
 }
 
@@ -385,7 +375,7 @@ func ChildOutputs(ctx context.Context, db *gorm.DB, parentJobID string, p ListRu
 // MaxReadLimit does not cap; a caller listing children for display passes a
 // Limit. An unknown state is a *ValidationError naming states, returned before
 // any statement runs.
-func ChildOutputsWithOptions(ctx context.Context, db *gorm.DB, parentJobID string, opts ChildOutputsOpts) ([]ChildOutput, error) {
+func ChildOutputsWithOptions(ctx context.Context, db Executor, parentJobID string, opts ChildOutputsOpts) ([]ChildOutput, error) {
 	states := terminalStateStrings()
 	if len(opts.States) > 0 {
 		for _, s := range opts.States {
@@ -395,10 +385,7 @@ func ChildOutputsWithOptions(ctx context.Context, db *gorm.DB, parentJobID strin
 		}
 		states = stateStrings(opts.States)
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: child outputs: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	query := "SELECT id, state FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) + " AND state IN " +
 		a.bindList(states)

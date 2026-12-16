@@ -12,8 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // catalogFS holds the expected catalogs: catalogs/postgres and catalogs/sqlite,
@@ -746,14 +744,14 @@ func fillSchemaGaps(ctx context.Context, ex Executor, inTx func(context.Context,
 
 // schemaExecutor returns the executor schema inspection reads db through,
 // refusing a dialect the runtime has no schema for.
-func schemaExecutor(db *gorm.DB) (Executor, error) {
-	switch db.Name() {
-	case "postgres", "sqlite":
+func schemaExecutor(db Executor) (Executor, error) {
+	switch d := dialectOf(db); d {
+	case DialectPostgres, DialectSQLite:
 	default:
 		return nil, fmt.Errorf("flywheel: %w: %q: schema inspection requires postgres or sqlite",
-			ErrUnsupportedDialect, db.Name())
+			ErrUnsupportedDialect, d)
 	}
-	return bridgeGORM(db)
+	return withSQLiteTimes(db), nil
 }
 
 // SchemaVersion returns the highest schema version recorded in db's
@@ -764,11 +762,11 @@ func schemaExecutor(db *gorm.DB) (Executor, error) {
 // It reads and writes nothing else. A version above the number of schema files
 // this release carries means a later release migrated db, which this release
 // accepts (see Migrate).
-func SchemaVersion(ctx context.Context, db *gorm.DB) (int, error) {
+func SchemaVersion(ctx context.Context, db Executor) (int, error) {
 	if db == nil {
 		return 0, fmt.Errorf("flywheel: SchemaVersion: db is nil")
 	}
-	ex, err := schemaExecutor(db.WithContext(ctx))
+	ex, err := schemaExecutor(db)
 	if err != nil {
 		return 0, fmt.Errorf("flywheel: SchemaVersion: %w", err)
 	}

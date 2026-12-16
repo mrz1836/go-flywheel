@@ -17,7 +17,6 @@ import (
 	"time"
 
 	core "github.com/mrz1836/go-flywheel/internal/core"
-	"gorm.io/gorm"
 )
 
 // errNodeNeedsRunner is returned by New for a config with no runners.
@@ -444,18 +443,15 @@ func healthMux(readiness func(ctx context.Context) error, metricsHandler http.Ha
 	return mux
 }
 
-// dbPinger returns a readiness check that pings db. A nil db yields a check that
-// always reports ready — there is nothing to probe.
-func dbPinger(db *gorm.DB) func(context.Context) error {
+// dbPinger returns a readiness check that runs SELECT 1 through db. A nil db
+// yields a check that always reports ready — there is nothing to probe.
+func dbPinger(db core.Executor) func(context.Context) error {
 	return func(ctx context.Context) error {
 		if db == nil {
 			return nil
 		}
-		sqlDB, err := db.DB()
-		if err != nil {
-			return fmt.Errorf("flywheel: readiness: %w", err)
-		}
-		if err := sqlDB.PingContext(ctx); err != nil {
+		var one int
+		if err := db.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
 			return fmt.Errorf("flywheel: readiness ping: %w", err)
 		}
 		return nil

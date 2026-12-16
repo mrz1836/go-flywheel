@@ -128,7 +128,7 @@ func newJobsLsCmd(configPath *string) *cobra.Command {
 			}
 			defer closeDB(db)
 
-			page, err := flywheel.QueryJobs(cmd.Context(), db, q)
+			page, err := flywheel.QueryJobs(cmd.Context(), executorOf(db), q)
 			if err != nil {
 				return err
 			}
@@ -183,7 +183,7 @@ func newJobsCountCmd(configPath *string) *cobra.Command {
 			}
 			defer closeDB(db)
 
-			n, err := flywheel.CountJobsWithOptions(cmd.Context(), db, q, flywheel.CountOpts{Cap: countCap})
+			n, err := flywheel.CountJobsWithOptions(cmd.Context(), executorOf(db), q, flywheel.CountOpts{Cap: countCap})
 			if err != nil {
 				return err
 			}
@@ -234,7 +234,7 @@ func newJobsRunningCmd(configPath *string) *cobra.Command {
 // runJobsRunning reads the running jobs through db and writes them to w, as JSON
 // or a table. It is the testable core of `jobs running`.
 func runJobsRunning(ctx context.Context, w io.Writer, db *gorm.DB, p flywheel.ListRunningParams, asJSON bool) error {
-	running, err := flywheel.ListRunning(ctx, db, p)
+	running, err := flywheel.ListRunning(ctx, executorOf(db), p)
 	if err != nil {
 		return err
 	}
@@ -289,11 +289,11 @@ func newJobsInspectCmd(configPath *string) *cobra.Command {
 			defer closeDB(db)
 
 			ctx := cmd.Context()
-			job, err := flywheel.GetJobWithOptions(ctx, db, args[0], flywheel.GetJobOpts{MaxArgsBytes: maxArgsBytes})
+			job, err := flywheel.GetJobWithOptions(ctx, executorOf(db), args[0], flywheel.GetJobOpts{MaxArgsBytes: maxArgsBytes})
 			if err != nil {
 				return err
 			}
-			runs, err := flywheel.ListRuns(ctx, db, args[0], flywheel.ListRunsParams{Limit: 50})
+			runs, err := flywheel.ListRuns(ctx, executorOf(db), args[0], flywheel.ListRunsParams{Limit: 50})
 			if err != nil {
 				return err
 			}
@@ -327,7 +327,7 @@ func newJobsTreeCmd(configPath *string) *cobra.Command {
 			}
 			defer closeDB(db)
 
-			res, err := flywheel.JobTree(cmd.Context(), db, args[0], flywheel.JobTreeParams{MaxDepth: depth, MaxNodes: nodes})
+			res, err := flywheel.JobTree(cmd.Context(), executorOf(db), args[0], flywheel.JobTreeParams{MaxDepth: depth, MaxNodes: nodes})
 			if err != nil {
 				return err
 			}
@@ -379,7 +379,7 @@ which source, and the reason they gave. The history outlives the job.`,
 			}
 			defer closeDB(db)
 
-			page, err := flywheel.ListAudit(cmd.Context(), db, flywheel.ListAuditParams{
+			page, err := flywheel.ListAudit(cmd.Context(), executorOf(db), flywheel.ListAuditParams{
 				TargetType: flywheel.AuditTargetJob, TargetID: args[0], Cursor: cursor, Limit: limit,
 			})
 			if err != nil {
@@ -443,7 +443,7 @@ sequence number printed.`,
 			}
 			defer closeDB(db)
 
-			lines, err := flywheel.ListRunLogs(cmd.Context(), db, args[0], p)
+			lines, err := flywheel.ListRunLogs(cmd.Context(), executorOf(db), args[0], p)
 			if err != nil {
 				return err
 			}
@@ -574,7 +574,7 @@ runs twice.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts := flywheel.RetryOpts{Force: force, AllowRunning: allowRunning}
-			retry := func(ctx context.Context, db *gorm.DB, id string) error {
+			retry := func(ctx context.Context, db flywheel.Executor, id string) error {
 				return flywheel.RetryJobWithOptions(ctx, db, id, opts)
 			}
 			return mutateJob(cmd, *configPath, args[0], reason, retry, "retried")
@@ -611,14 +611,14 @@ func addReasonFlag(cmd *cobra.Command, reason *string) {
 // resume, delete) as the operating-system user, with reason, and reports the
 // result.
 func mutateJob(
-	cmd *cobra.Command, configPath, id, reason string, mutate func(context.Context, *gorm.DB, string) error, verb string,
+	cmd *cobra.Command, configPath, id, reason string, mutate func(context.Context, flywheel.Executor, string) error, verb string,
 ) error {
 	_, db, _, err := loadAndOpen(configPath)
 	if err != nil {
 		return err
 	}
 	defer closeDB(db)
-	if err := mutate(flywheel.WithActor(cmd.Context(), operatorActor(reason)), db, id); err != nil {
+	if err := mutate(flywheel.WithActor(cmd.Context(), operatorActor(reason)), executorOf(db), id); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", verb, id)

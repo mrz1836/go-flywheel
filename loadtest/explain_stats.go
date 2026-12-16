@@ -158,7 +158,7 @@ func ExplainStats(ctx context.Context, cfg ExplainConfig) (StatsExplainReport, e
 	clockCtx := models.WithClock(ctx, models.NewFixedClock(end))
 
 	start := time.Now()
-	rebuilt, err := flywheel.RebuildStats(clockCtx, db, flywheel.RebuildOpts{
+	rebuilt, err := flywheel.RebuildStats(clockCtx, executorOf(db), flywheel.RebuildOpts{
 		From: seedEpoch, To: end, Force: true,
 	})
 	if err != nil {
@@ -197,7 +197,7 @@ func ExplainStats(ctx context.Context, cfg ExplainConfig) (StatsExplainReport, e
 	// backfill check and the retention boundary — so what it times is the pass
 	// a caught-up rollup runs every StatsRollupInterval.
 	sched, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
-		DB: db, Client: flywheel.NewClient(db), Driver: flywheel.NewPostgresDriver(db),
+		DB: executorOf(db), Client: flywheel.NewClient(executorOf(db)), Driver: flywheel.NewPostgresDriver(executorOf(db)),
 		StatsRollupInterval: time.Minute,
 	})
 	if err != nil {
@@ -237,146 +237,146 @@ func statsReads(now, typicalHour, denseHour time.Time, treeRoot string, sched *f
 	fingerprint := hex.EncodeToString(sum[:])[:16]
 	return []statsRead{
 		{"Stats 24h", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.Stats(ctx, db, flywheel.StatsParams{From: now.Add(-day), To: now})
+			_, err := flywheel.Stats(ctx, executorOf(db), flywheel.StatsParams{From: now.Add(-day), To: now})
 			return err
 		}},
 		{"Stats 30d", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.Stats(ctx, db, flywheel.StatsParams{From: now.Add(-statsExplainDays * day), To: now})
+			_, err := flywheel.Stats(ctx, executorOf(db), flywheel.StatsParams{From: now.Add(-statsExplainDays * day), To: now})
 			return err
 		}},
 		{"Stats 24h, one kind", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.Stats(ctx, db, flywheel.StatsParams{From: now.Add(-day), To: now, Kind: "kind-7"})
+			_, err := flywheel.Stats(ctx, executorOf(db), flywheel.StatsParams{From: now.Add(-day), To: now, Kind: "kind-7"})
 			return err
 		}},
 		{"Stats 24h by queue", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.Stats(ctx, db, flywheel.StatsParams{From: now.Add(-day), To: now, GroupBy: flywheel.StatsByQueue})
+			_, err := flywheel.Stats(ctx, executorOf(db), flywheel.StatsParams{From: now.Add(-day), To: now, GroupBy: flywheel.StatsByQueue})
 			return err
 		}},
 		{"Stats 30d by queue", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.Stats(ctx, db, flywheel.StatsParams{
+			_, err := flywheel.Stats(ctx, executorOf(db), flywheel.StatsParams{
 				From: now.Add(-statsExplainDays * day), To: now, GroupBy: flywheel.StatsByQueue,
 			})
 			return err
 		}},
 		{"StatsSeries 30d hourly", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.StatsSeries(ctx, db, flywheel.SeriesParams{From: now.Add(-statsExplainDays * day), To: now})
+			_, err := flywheel.StatsSeries(ctx, executorOf(db), flywheel.SeriesParams{From: now.Add(-statsExplainDays * day), To: now})
 			return err
 		}},
 		{"StatsSeries 30d daily", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.StatsSeries(ctx, db, flywheel.SeriesParams{
+			_, err := flywheel.StatsSeries(ctx, executorOf(db), flywheel.SeriesParams{
 				From: now.Add(-statsExplainDays * day), To: now, Interval: flywheel.IntervalDay,
 			})
 			return err
 		}},
 		{"Baselines 7d", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.Baselines(ctx, db, 7*day)
+			_, err := flywheel.Baselines(ctx, executorOf(db), 7*day)
 			return err
 		}},
 		{"Anomalies (latest hour)", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.Anomalies(ctx, db, flywheel.AnomalyParams{})
+			_, err := flywheel.Anomalies(ctx, executorOf(db), flywheel.AnomalyParams{})
 			return err
 		}},
 		{"ErrorGroups 24h", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.ErrorGroups(ctx, db, flywheel.ErrorGroupsParams{From: now.Add(-day), To: now})
+			_, err := flywheel.ErrorGroups(ctx, executorOf(db), flywheel.ErrorGroupsParams{From: now.Add(-day), To: now})
 			return err
 		}},
 		{"ErrorGroups 7d hourly", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.ErrorGroups(ctx, db, flywheel.ErrorGroupsParams{
+			_, err := flywheel.ErrorGroups(ctx, executorOf(db), flywheel.ErrorGroupsParams{
 				From: now.Add(-7 * day), To: now, WithHourly: true,
 			})
 			return err
 		}},
 		{"ErrorGroups 30d", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.ErrorGroups(ctx, db, flywheel.ErrorGroupsParams{From: now.Add(-statsExplainDays * day), To: now})
+			_, err := flywheel.ErrorGroups(ctx, executorOf(db), flywheel.ErrorGroupsParams{From: now.Add(-statsExplainDays * day), To: now})
 			return err
 		}},
 		{"ListRunning (with baseline)", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.ListRunning(ctx, db, flywheel.ListRunningParams{WithBaseline: true})
+			_, err := flywheel.ListRunning(ctx, executorOf(db), flywheel.ListRunningParams{WithBaseline: true})
 			return err
 		}},
 		{"ListFinished", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.ListFinished(ctx, db, flywheel.ListFinishedParams{})
+			_, err := flywheel.ListFinished(ctx, executorOf(db), flywheel.ListFinishedParams{})
 			return err
 		}},
 		{"RecentFailures", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.RecentFailures(ctx, db, flywheel.RecentFailuresParams{})
+			_, err := flywheel.RecentFailures(ctx, executorOf(db), flywheel.RecentFailuresParams{})
 			return err
 		}},
 		{"SlowRuns 24h", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.SlowRuns(ctx, db, flywheel.SlowRunsParams{})
+			_, err := flywheel.SlowRuns(ctx, executorOf(db), flywheel.SlowRunsParams{})
 			return err
 		}},
 		{"QueueDepths", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueueDepths(ctx, db)
+			_, err := flywheel.QueueDepths(ctx, executorOf(db))
 			return err
 		}},
 		{"QueueDepthHistory 30d", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueueDepthHistory(ctx, db, flywheel.QueueHistoryParams{
+			_, err := flywheel.QueueDepthHistory(ctx, executorOf(db), flywheel.QueueHistoryParams{
 				Queue: "default", From: now.Add(-statsExplainDays * day), To: now,
 			})
 			return err
 		}},
 		{"SampleQueueHealth", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.SampleQueueHealth(ctx, db)
+			_, err := flywheel.SampleQueueHealth(ctx, executorOf(db))
 			return err
 		}},
 		{"CountActiveByKind", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.CountActiveByKind(ctx, db)
+			_, err := flywheel.CountActiveByKind(ctx, executorOf(db))
 			return err
 		}},
 		{"ListJobs", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.ListJobs(ctx, db, flywheel.ListJobsParams{})
+			_, err := flywheel.ListJobs(ctx, executorOf(db), flywheel.ListJobsParams{})
 			return err
 		}},
 		{"ListRunFinishes mid-history page", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.ListRunFinishes(ctx, db, flywheel.ListRunFinishesParams{Since: midHistory})
+			_, err := flywheel.ListRunFinishes(ctx, executorOf(db), flywheel.ListRunFinishesParams{Since: midHistory})
 			return err
 		}},
 		{"ListRunFinishes kind filter (1,000 scanned)", func(ctx context.Context, db *gorm.DB) error {
 			// One kind in twenty fills no 100-finish page in 1,000 entries.
-			_, err := flywheel.ListRunFinishes(ctx, db, flywheel.ListRunFinishesParams{
+			_, err := flywheel.ListRunFinishes(ctx, executorOf(db), flywheel.ListRunFinishesParams{
 				Since: midHistory, Kinds: []string{failingKind},
 			})
 			return err
 		}},
 		{"JobTree 2,000 nodes", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.JobTree(ctx, db, treeRoot, flywheel.JobTreeParams{
+			_, err := flywheel.JobTree(ctx, executorOf(db), treeRoot, flywheel.JobTreeParams{
 				MaxDepth: flywheel.MaxTreeDepth, MaxNodes: flywheel.MaxTreeNodes,
 			})
 			return err
 		}},
 		{"QueryJobs fingerprint", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{Fingerprint: fingerprint})
+			_, err := flywheel.QueryJobs(ctx, executorOf(db), flywheel.JobQuery{Fingerprint: fingerprint})
 			return err
 		}},
 		{"QueryJobs fingerprint and kind", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{Fingerprint: fingerprint, Kinds: []string{failingKind}})
+			_, err := flywheel.QueryJobs(ctx, executorOf(db), flywheel.JobQuery{Fingerprint: fingerprint, Kinds: []string{failingKind}})
 			return err
 		}},
 		{"QueryJobs error class", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{ErrorClasses: []flywheel.ErrorClass{flywheel.ErrorTransient}})
+			_, err := flywheel.QueryJobs(ctx, executorOf(db), flywheel.JobQuery{ErrorClasses: []flywheel.ErrorClass{flywheel.ErrorTransient}})
 			return err
 		}},
 		{"QueryJobs error class and state", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{
+			_, err := flywheel.QueryJobs(ctx, executorOf(db), flywheel.JobQuery{
 				ErrorClasses: []flywheel.ErrorClass{flywheel.ErrorTransient}, States: []flywheel.JobState{flywheel.StateDiscarded},
 			})
 			return err
 		}},
 		{"QueryJobs error contains 7d", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{
+			_, err := flywheel.QueryJobs(ctx, executorOf(db), flywheel.JobQuery{
 				ErrorContains: "connection refused", CreatedFrom: now.Add(-7 * day),
 			})
 			return err
 		}},
 		{"QueryJobs error contains 7d and kind", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{
+			_, err := flywheel.QueryJobs(ctx, executorOf(db), flywheel.JobQuery{
 				ErrorContains: "connection refused", CreatedFrom: now.Add(-7 * day), Kinds: []string{failingKind},
 			})
 			return err
 		}},
 		{"RetentionStatus, two rules", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.RetentionStatus(ctx, db, statsExplainRetention, statsExplainRetentionRules())
+			_, err := flywheel.RetentionStatus(ctx, executorOf(db), statsExplainRetention, statsExplainRetentionRules())
 			return err
 		}},
 		{"Retention pass with two rules, 3 batches (rolled back)", func(ctx context.Context, db *gorm.DB) error {
@@ -387,7 +387,7 @@ func statsReads(now, typicalHour, denseHour time.Time, treeRoot string, sched *f
 				return tx.Error
 			}
 			defer tx.Rollback()
-			_, err := flywheel.DeleteFinishedJobsWithOptions(ctx, tx, now.Add(-statsExplainRetention),
+			_, err := flywheel.DeleteFinishedJobsWithOptions(ctx, executorOf(tx), now.Add(-statsExplainRetention),
 				flywheel.RetentionOpts{MaxBatches: 3, Rules: statsExplainRetentionRules()})
 			return err
 		}},
@@ -396,17 +396,17 @@ func statsReads(now, typicalHour, denseHour time.Time, treeRoot string, sched *f
 			return err
 		}},
 		{"BackfillRunFinishes, none to log", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.BackfillRunFinishes(ctx, db)
+			_, err := flywheel.BackfillRunFinishes(ctx, executorOf(db))
 			return err
 		}},
 		{"Roll up one hour (~1.4k runs)", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.RebuildStats(ctx, db, flywheel.RebuildOpts{
+			_, err := flywheel.RebuildStats(ctx, executorOf(db), flywheel.RebuildOpts{
 				From: typicalHour, To: typicalHour.Add(time.Hour), Force: true,
 			})
 			return err
 		}},
 		{"Roll up one hour of 100k runs", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.RebuildStats(ctx, db, flywheel.RebuildOpts{
+			_, err := flywheel.RebuildStats(ctx, executorOf(db), flywheel.RebuildOpts{
 				From: denseHour, To: denseHour.Add(time.Hour), Force: true,
 			})
 			return err

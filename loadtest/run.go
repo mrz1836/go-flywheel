@@ -238,7 +238,7 @@ func (h *Harness) holdSteady(ctx context.Context, specs []jobSpec) error {
 // drifts would make the population drift with it, which is the one thing this
 // loop exists to prevent.
 func (h *Harness) replenish(ctx context.Context, specs []jobSpec) error {
-	active, err := flywheel.CountActiveJobs(ctx, h.probe)
+	active, err := flywheel.CountActiveJobs(ctx, executorOf(h.probe))
 	if err != nil {
 		return fmt.Errorf("loadtest: replenish: count active: %w", err)
 	}
@@ -342,7 +342,7 @@ func (h *Harness) replayAndReconverge(ctx context.Context) error {
 
 	rep := &ReplayReport{Parents: len(parents), SucceededBeforeReplay: succeededBefore}
 	for _, parent := range parents {
-		res, replayErr := flywheel.ReplayByParent(ctx, h.work, parent, flywheel.ReplayOpts{
+		res, replayErr := flywheel.ReplayByParent(ctx, executorOf(h.work), parent, flywheel.ReplayOpts{
 			RetryOpts: flywheel.RetryOpts{ResetAttempts: true, Budget: h.cfg.ReplayBudget},
 			Stagger:   h.cfg.ReplayStagger,
 		})
@@ -447,7 +447,7 @@ func (h *Harness) awaitDrain(ctx context.Context) error {
 	defer ticker.Stop()
 
 	for {
-		active, err := flywheel.CountActiveJobs(ctx, h.probe)
+		active, err := flywheel.CountActiveJobs(ctx, executorOf(h.probe))
 		if err != nil {
 			if ctx.Err() != nil {
 				break

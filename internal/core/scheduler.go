@@ -12,7 +12,6 @@ import (
 
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/robfig/cron/v3"
-	"gorm.io/gorm"
 )
 
 // Scheduler defaults.
@@ -27,7 +26,7 @@ const (
 // SchedulerConfig.Periodics set it also applies the definitions the host declares
 // and keeps them present.
 type Scheduler struct {
-	db                   *gorm.DB
+	db                   Executor
 	client               *Client
 	driver               Driver
 	logger               *slog.Logger
@@ -73,8 +72,10 @@ type Scheduler struct {
 // Node composes; NewScheduler is the two-argument shorthand for the common case.
 type SchedulerConfig struct {
 	// DB is the database the Scheduler reads periodic definitions from and runs
-	// the stuck-lease sweep against.
-	DB *gorm.DB
+	// the stuck-lease sweep against. It must be able to begin a transaction (a
+	// Beginner, such as a wrapped pool): NewSchedulerWithConfig refuses a
+	// transaction with a *ValidationError naming DB.
+	DB Executor
 	// Client is the producer the Scheduler enqueues periodic jobs through. One
 	// built with ClientOpts.Registry gives each fire its kind's Defaults under
 	// the periodic's queue. Its ClientOpts.InsertHook stamps each fire, and also
@@ -304,7 +305,7 @@ type SchedulerConfig struct {
 // because a Driver this constructor builds is one nothing else can see.
 //
 // An unsupported dialect returns ErrUnsupportedDialect.
-func NewScheduler(db *gorm.DB, client *Client) (*Scheduler, error) {
+func NewScheduler(db Executor, client *Client) (*Scheduler, error) {
 	driver, err := driverFor(db)
 	if err != nil {
 		return nil, err
@@ -313,11 +314,11 @@ func NewScheduler(db *gorm.DB, client *Client) (*Scheduler, error) {
 }
 
 // driverFor selects the Driver implementation for db's dialect.
-func driverFor(db *gorm.DB) (Driver, error) {
+func driverFor(db Executor) (Driver, error) {
 	if db == nil {
 		return nil, errSchedulerNeedsDB
 	}
-	return driverForDialect(db.Name(), db)
+	return driverForDialect(string(dialectOf(db)), db)
 }
 
 // driverForDialect is the one place the runtime maps a dialect name onto a
@@ -328,7 +329,7 @@ func driverFor(db *gorm.DB) (Driver, error) {
 // a scheduler over an unsupported dialect fails the same way Migrate, IndexSet,
 // and InstallIndexes already do for it — the dialect gate has one answer, given
 // in one vocabulary.
-func driverForDialect(dialect string, db *gorm.DB) (Driver, error) {
+func driverForDialect(dialect string, db Executor) (Driver, error) {
 	switch dialect {
 	case "postgres":
 		return NewPostgresDriver(db), nil
@@ -348,7 +349,10 @@ func driverForDialect(dialect string, db *gorm.DB) (Driver, error) {
 // It is the single authority on SchedulerConfig validity: DB, Client, and
 // Driver are all required here rather than being re-checked by each caller, so
 // a Node and a directly-constructed Scheduler reject the same configurations
-// with the same errors.
+// with the same errors. The Scheduler begins transactions of its own on cfg.DB
+// and on its Driver's executor (each fire's history, the lease sweep), so both
+// must be able to begin one: an executor on a transaction is refused with a
+// *ValidationError naming DB, or Driver.
 func NewSchedulerWithConfig(cfg SchedulerConfig) (*Scheduler, error) {
 	switch {
 	case cfg.DB == nil:
@@ -357,6 +361,13 @@ func NewSchedulerWithConfig(cfg SchedulerConfig) (*Scheduler, error) {
 		return nil, errSchedulerNeedsClient
 	case cfg.Driver == nil:
 		return nil, errSchedulerNeedsDriver
+	}
+	cfg.DB = withSQLiteTimes(cfg.DB)
+	if err := requireBeginner("DB", cfg.DB); err != nil {
+		return nil, err
+	}
+	if err := requireDriverBeginner(cfg.Driver); err != nil {
+		return nil, err
 	}
 	if slices.Contains(cfg.HealthQueues, "") {
 		return nil, fmt.Errorf("jobs: scheduler config: %w",
@@ -737,10 +748,7 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 func (s *Scheduler) Tick(ctx context.Context) (int, error) {
 	now := clock.ClockFrom(ctx).Now(ctx)
 
-	ex, err := bridgeGORM(s.db)
-	if err != nil {
-		return 0, fmt.Errorf("jobs: load due periodics: %w", err)
-	}
+	ex := withSQLiteTimes(s.db)
 	defs, err := queryPeriodics(ctx, ex, duePeriodicsSQL, true, now)
 	if err != nil {
 		return 0, fmt.Errorf("jobs: load due periodics: %w", err)
@@ -876,10 +884,7 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 	}
 
 	if len(fires) == 0 {
-		ex, err := bridgeGORM(s.db)
-		if err == nil {
-			err = updatePeriodicColumns(ctx, ex, def.ID, map[string]any{"next_run_at": nextRun, "updated_at": now})
-		}
+		err := updatePeriodicColumns(ctx, s.db, def.ID, map[string]any{"next_run_at": nextRun, "updated_at": now})
 		if err != nil {
 			return 0, fmt.Errorf("jobs: advance periodic %q: %w", def.Slug, err)
 		}
@@ -900,7 +905,7 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 func (s *Scheduler) advanceWithFires(
 	ctx context.Context, def jobPeriodicRow, fires []periodicFireEntry, nextRun, now time.Time,
 ) error {
-	return gormTx(ctx, s.db, func(ex Executor) error {
+	return inTx(ctx, s.db, func(ex Executor) error {
 		row, found, err := lockPeriodicByID(ctx, ex, def.ID)
 		if err != nil || !found {
 			return err

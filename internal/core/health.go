@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
-	"gorm.io/gorm"
 )
 
 // QueueHealth is a point-in-time gauge snapshot of the queue: how much work is
@@ -85,7 +84,7 @@ type QueueHealthOpts struct {
 // scrapes infrequently — correctness of each number, not a frozen global view.
 //
 // It is SampleQueueHealthWithOptions with the zero QueueHealthOpts.
-func SampleQueueHealth(ctx context.Context, db *gorm.DB) (QueueHealth, error) {
+func SampleQueueHealth(ctx context.Context, db Executor) (QueueHealth, error) {
 	return SampleQueueHealthWithOptions(ctx, db, QueueHealthOpts{})
 }
 
@@ -104,16 +103,13 @@ func SampleQueueHealth(ctx context.Context, db *gorm.DB) (QueueHealth, error) {
 //
 // An empty queue name is refused with a *ValidationError naming "queues",
 // before anything is read.
-func SampleQueueHealthWithOptions(ctx context.Context, db *gorm.DB, opts QueueHealthOpts) (QueueHealth, error) {
+func SampleQueueHealthWithOptions(ctx context.Context, db Executor, opts QueueHealthOpts) (QueueHealth, error) {
 	if slices.Contains(opts.Queues, "") {
 		return QueueHealth{}, newValidationError("queues", "must not name an empty queue")
 	}
 	now := clock.ClockFrom(ctx).Now(ctx)
 	qh := QueueHealth{CountsByState: map[string]int64{}, SampledAt: now}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return QueueHealth{}, fmt.Errorf("flywheel: queue health: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 
 	// Counts by state, succeeded aside, soft-deleted jobs left out. The running
 	// count doubles as InFlight, so no separate query is needed.
@@ -256,12 +252,9 @@ type failureRun struct {
 // attempt that discarded it — so it reads one run per job, not every attempt.
 // Both reads select only the columns a FailureView reports: no args, no outputs,
 // and no error payloads.
-func RecentFailures(ctx context.Context, db *gorm.DB, p RecentFailuresParams) ([]FailureView, error) {
+func RecentFailures(ctx context.Context, db Executor, p RecentFailuresParams) ([]FailureView, error) {
 	limit := readLimit(p.Limit, defaultRecentFailuresLimit)
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: recent failures: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 
 	var a sqlArgs
 	query := "SELECT id, kind, queue, attempt, finalized_at FROM jobs WHERE state = " + a.bind(string(StateDiscarded)) +

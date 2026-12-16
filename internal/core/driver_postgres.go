@@ -7,7 +7,6 @@ import (
 
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
-	"gorm.io/gorm"
 )
 
 // postgresDriver is the PostgreSQL Driver implementation. It claims jobs with a
@@ -20,15 +19,15 @@ type postgresDriver struct {
 
 // NewPostgresDriver returns a Driver backed by a PostgreSQL connection, with the
 // default batching options.
-func NewPostgresDriver(db *gorm.DB) Driver {
+func NewPostgresDriver(db Executor) Driver {
 	return NewPostgresDriverWithOptions(db, DriverOpts{})
 }
 
 // NewPostgresDriverWithOptions returns a Driver backed by a PostgreSQL
 // connection, with opts controlling its batching. A zero opts is exactly
 // NewPostgresDriver.
-func NewPostgresDriverWithOptions(db *gorm.DB, opts DriverOpts) Driver {
-	return &postgresDriver{baseDriver{db: db, opts: opts}}
+func NewPostgresDriverWithOptions(db Executor, opts DriverOpts) Driver {
+	return &postgresDriver{baseDriver{db: withSQLiteTimes(db), opts: opts}}
 }
 
 // Sweep reclaims expired leases in bounded batches, each taken with
@@ -175,10 +174,7 @@ FROM claimed
 WHERE jobs.id = claimed.id
 RETURNING %[7]s`, at, queueIn, classFilter, a.bind(limit), a.bind(now.Add(lease)), a.bind(token), claimedColumns)
 
-	ex, err := bridgeGORM(d.db)
-	if err != nil {
-		return nil, fmt.Errorf("jobs: postgres dequeue: %w", err)
-	}
+	ex := withSQLiteTimes(d.db)
 	rows, err := ex.Query(ctx, sql, a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: postgres dequeue: %w", err)

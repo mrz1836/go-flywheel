@@ -188,11 +188,11 @@ func (s *soak) setUp(ctx context.Context) error {
 	}
 
 	s.checker = newSoakChecker(s)
-	s.producer = newSoakProducer(s.cfg, flywheel.NewClient(s.h.work), s.prodPool, s.ledger)
+	s.producer = newSoakProducer(s.cfg, flywheel.NewClient(executorOf(s.h.work)), s.prodPool, s.ledger)
 	s.producer.track = s.checker.track
 	s.producer.rolledBack = s.addRolledBack
 	s.producer.countActive = func(ctx context.Context) (int64, error) {
-		return flywheel.CountActiveJobs(ctx, s.h.work) //nolint:wrapcheck // the producer wraps it
+		return flywheel.CountActiveJobs(ctx, executorOf(s.h.work)) //nolint:wrapcheck // the producer wraps it
 	}
 	return nil
 }
@@ -491,7 +491,7 @@ func (s *soak) stopProcesses() {
 func (s *soak) pausePeriodic(ctx context.Context) {
 	for range 10 {
 		pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := flywheel.PausePeriodic(pctx, s.h.work, soakPeriodicSlug)
+		err := flywheel.PausePeriodic(pctx, executorOf(s.h.work), soakPeriodicSlug)
 		cancel()
 		if err == nil || errors.Is(err, flywheel.ErrPeriodicNotFound) {
 			return
@@ -505,7 +505,7 @@ func (s *soak) pausePeriodic(ctx context.Context) {
 func (s *soak) awaitDrain(ctx context.Context, deadline time.Time) error {
 	for {
 		qctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		n, err := flywheel.CountActiveJobs(qctx, s.h.work)
+		n, err := flywheel.CountActiveJobs(qctx, executorOf(s.h.work))
 		cancel()
 		if err == nil && n == 0 {
 			return nil

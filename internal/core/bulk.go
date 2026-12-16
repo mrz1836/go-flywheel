@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
-	"gorm.io/gorm"
 )
 
 // BulkAction is what BulkJobs does to each job its spec selects. Each action
@@ -247,11 +246,8 @@ const (
 // cancelled, so the continuation is enqueued once, from the spec the barrier
 // stored, with the context's request id; the run never cancels a continuation
 // it enqueued.
-func BulkJobs(ctx context.Context, db *gorm.DB, spec BulkSpec) (BulkResult, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return BulkResult{}, fmt.Errorf("flywheel: bulk %s: %w", spec.Action, err)
-	}
+func BulkJobs(ctx context.Context, db Executor, spec BulkSpec) (BulkResult, error) {
+	ex := withSQLiteTimes(db)
 	run, err := newBulkRun(ctx, dialectOf(ex), spec)
 	if err != nil {
 		return BulkResult{}, err
@@ -361,7 +357,7 @@ type bulkBatch struct {
 // run reading and classifying each, an apply changing each in a transaction of
 // its own. Its reads run on ex, db's executor; each apply batch's transaction
 // is opened on db (gormTx).
-func (r *bulkRun) walk(ctx context.Context, db *gorm.DB, ex Executor) (BulkResult, error) {
+func (r *bulkRun) walk(ctx context.Context, db Executor, ex Executor) (BulkResult, error) {
 	r.result = BulkResult{
 		Skipped: map[BulkSkipReason]int64{}, ByState: map[JobState]int64{}, ByKind: map[string]int64{},
 	}
@@ -638,7 +634,7 @@ type bulkApplied struct {
 // back whole and counts nothing; one that lost a race for a key, or a deadlock
 // or serialization failure (retryableBatchError), runs again, at most
 // replayBatchRetries times, and the rerun reads the new holder under its lock.
-func (r *bulkRun) apply(ctx context.Context, db *gorm.DB, read []bulkCandidate) error {
+func (r *bulkRun) apply(ctx context.Context, db Executor, read []bulkCandidate) error {
 	ids := make([]string, len(read))
 	for i, c := range read {
 		ids[i] = c.ID
@@ -648,7 +644,7 @@ func (r *bulkRun) apply(ctx context.Context, db *gorm.DB, read []bulkCandidate) 
 	}
 	var out bulkApplied
 	for races := 0; ; races++ {
-		err := gormTx(ctx, db, func(ex Executor) error {
+		err := inTx(ctx, db, func(ex Executor) error {
 			var err error
 			out, err = r.applyBatch(ctx, ex, ids)
 			return err

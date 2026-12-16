@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // ErrJobNotFound is returned by FindJob when no job matches the requested id. A
@@ -288,11 +286,8 @@ const defaultListJobsLimit = 50
 // The one place the two orders differ is a job whose created_at was not the wall
 // clock at insert: a job inserted under a clock.SimulatedClock or FixedClock, or
 // seeded with an explicit CreatedAt. Such a job is listed where its id puts it.
-func ListJobs(ctx context.Context, db *gorm.DB, p ListJobsParams) ([]JobView, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: list jobs: %w", err)
-	}
+func ListJobs(ctx context.Context, db Executor, p ListJobsParams) ([]JobView, error) {
+	ex := withSQLiteTimes(db)
 	var (
 		a     sqlArgs
 		query strings.Builder
@@ -325,11 +320,8 @@ func ListJobs(ctx context.Context, db *gorm.DB, p ListJobsParams) ([]JobView, er
 // FindJob returns the JobView for id, reading through the host-provided db: one
 // primary-key read. A soft-deleted job is excluded. A miss returns
 // ErrJobNotFound so the caller can map it to a 404.
-func FindJob(ctx context.Context, db *gorm.DB, id string) (JobView, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return JobView{}, fmt.Errorf("flywheel: find job: %w", err)
-	}
+func FindJob(ctx context.Context, db Executor, id string) (JobView, error) {
+	ex := withSQLiteTimes(db)
 	view, err := findJobView(ctx, ex, id)
 	if err != nil && !errors.Is(err, ErrJobNotFound) {
 		return JobView{}, fmt.Errorf("flywheel: find job: %w", err)
@@ -421,11 +413,8 @@ func jobViewDest(r *jobRow) []any {
 // run. So BeforeAttempt is exact everywhere, and Before is compared as text only
 // against a row stamped in UTC (exact to the nanosecond) and through julianday —
 // which reads the zone suffix, to the millisecond — against any other.
-func ListRuns(ctx context.Context, db *gorm.DB, jobID string, p ListRunsParams) ([]JobRunView, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: list runs: %w", err)
-	}
+func ListRuns(ctx context.Context, db Executor, jobID string, p ListRunsParams) ([]JobRunView, error) {
+	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	query := "SELECT " + jobRunColumns + " FROM job_runs WHERE job_id = " + a.bind(jobID)
 	if p.BeforeAttempt > 0 {
@@ -458,7 +447,7 @@ func ListRuns(ctx context.Context, db *gorm.DB, jobID string, p ListRunsParams) 
 // that does not exist reads like one that has not started. Once WaitForJob
 // reports a job succeeded, LatestRun is the attempt that succeeded, and its Output
 // is what the worker returned.
-func LatestRun(ctx context.Context, db *gorm.DB, jobID string) (JobRunView, bool, error) {
+func LatestRun(ctx context.Context, db Executor, jobID string) (JobRunView, bool, error) {
 	runs, err := ListRuns(ctx, db, jobID, ListRunsParams{Limit: 1})
 	if err != nil {
 		return JobRunView{}, false, err
@@ -478,11 +467,8 @@ func LatestRun(ctx context.Context, db *gorm.DB, jobID string) (JobRunView, bool
 // For a number polled on a timer, use the bounded reads: QueueDepths (each
 // queue's live depth), CountActiveByKind (in-flight jobs per kind, on
 // jobs_state), or Stats (outcomes over a window, from the hourly rollups).
-func Overview(ctx context.Context, db *gorm.DB, p OverviewParams) (JobsOverview, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return JobsOverview{}, fmt.Errorf("flywheel: overview: %w", err)
-	}
+func Overview(ctx context.Context, db Executor, p OverviewParams) (JobsOverview, error) {
+	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	query := "SELECT state, count(*) AS n FROM jobs WHERE "
 	if p.Kind != "" {
@@ -538,11 +524,8 @@ func queryStateCounts(ctx context.Context, ex Executor, query string, args ...an
 // Deprecated: ListActiveByKind is unbounded by contract and returns args; use
 // InsertOpts.UniqueActiveKey, which answers the same question with one index
 // probe.
-func ListActiveByKind(ctx context.Context, db *gorm.DB, kind string) ([]JobArgsView, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: list active by kind: %w", err)
-	}
+func ListActiveByKind(ctx context.Context, db Executor, kind string) ([]JobArgsView, error) {
+	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	views, err := queryArgsViews(ctx, ex, "SELECT id, kind, args FROM jobs WHERE kind = "+a.bind(kind)+
 		" AND state IN "+a.bindList(nonTerminalStateStrings())+" AND deleted_at IS NULL", a.vals...)
@@ -583,11 +566,8 @@ func queryArgsViews(ctx context.Context, ex Executor, query string, args ...any)
 // polled on a timer, read Stats, which counts a window's attempts from the
 // hourly rollups; QueueDepths and CountActiveByKind are the bounded reads of
 // the live queue.
-func CountRuns(ctx context.Context, db *gorm.DB) (int64, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return 0, fmt.Errorf("flywheel: count runs: %w", err)
-	}
+func CountRuns(ctx context.Context, db Executor) (int64, error) {
+	ex := withSQLiteTimes(db)
 	var n int64
 	if err := ex.QueryRow(ctx, "SELECT count(*) FROM job_runs").Scan(&n); err != nil {
 		return 0, fmt.Errorf("flywheel: count runs: %w", err)
@@ -598,11 +578,8 @@ func CountRuns(ctx context.Context, db *gorm.DB) (int64, error) {
 // CountActiveJobs returns how many jobs are still in a non-terminal state,
 // reading through db (soft-deleted excluded). It is the inspection seam for
 // "pending work remaining" telemetry.
-func CountActiveJobs(ctx context.Context, db *gorm.DB) (int64, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return 0, fmt.Errorf("flywheel: count active jobs: %w", err)
-	}
+func CountActiveJobs(ctx context.Context, db Executor) (int64, error) {
+	ex := withSQLiteTimes(db)
 	var (
 		a sqlArgs
 		n int64

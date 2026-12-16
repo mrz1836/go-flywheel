@@ -88,11 +88,22 @@ func open(dialect, dsn string) (*gorm.DB, error) {
 	}
 }
 
-// NewHandler returns the dashboard's routes over db. It is the embeddable part:
+// executorOf adapts a GORM handle to the executor the library takes: the
+// handle's own connection pool, or the transaction it is in.
+func executorOf(db *gorm.DB) flywheel.Executor {
+	dialect := flywheel.DialectPostgres
+	if db.Name() == "sqlite" {
+		dialect = flywheel.DialectSQLite
+	}
+	return flywheel.WrapSQL(db.Statement.ConnPool, flywheel.WithDialect(dialect))
+}
+
+// NewHandler returns the dashboard's routes over gdb. It is the embeddable part:
 // a host mounts it under its own mux, behind its own authentication — the
 // endpoints expose job metadata and error messages, so they are not for the
 // open internet.
-func NewHandler(db *gorm.DB) http.Handler {
+func NewHandler(gdb *gorm.DB) http.Handler {
+	db := executorOf(gdb)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /running", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, r, func(ctx context.Context) (any, error) {

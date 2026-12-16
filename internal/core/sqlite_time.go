@@ -87,6 +87,17 @@ func formatsSQLiteTimes(ex Executor) bool {
 	return false
 }
 
+// WithSQLiteTimes returns ex so that, on SQLite, each time a statement binds
+// reaches ex as text the core formatted, exactly as every public entry point
+// treats the executor it receives (withSQLiteTimes). It returns ex itself on
+// PostgreSQL and when ex already formats them.
+//
+// It exists for go-flywheel's own packages outside the core, such as the node
+// registry, which reach the core only through its exported names. Being under
+// internal/, it is out of reach of every other module, and the root package
+// does not forward it.
+func WithSQLiteTimes(ex Executor) Executor { return withSQLiteTimes(ex) }
+
 // sqliteTimes is a SQLite executor whose statements bind times as text.
 type sqliteTimes struct {
 	ex Executor

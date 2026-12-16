@@ -6,8 +6,6 @@ import (
 	"io/fs"
 	"path"
 	"strings"
-
-	"gorm.io/gorm"
 )
 
 // checkSchemaDialect refuses a dialect the runtime has no schema files for, with
@@ -136,11 +134,11 @@ func SchemaSQL(dialect string) (string, error) {
 // declares jsonb, returns a *SchemaIncompatibleError naming every one, and no
 // statements: no statement would make such a database work. SchemaDiff reads the
 // catalog in one query and writes nothing.
-func SchemaDiff(ctx context.Context, db *gorm.DB) ([]string, error) {
+func SchemaDiff(ctx context.Context, db Executor) ([]string, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: SchemaDiff: db is nil")
 	}
-	ex, err := schemaExecutor(db.WithContext(ctx))
+	ex, err := schemaExecutor(db)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: SchemaDiff: %w", err)
 	}

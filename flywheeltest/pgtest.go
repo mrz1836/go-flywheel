@@ -103,7 +103,7 @@ func newIsolatedSchema(t *testing.T) (string, *gorm.DB) {
 		_ = base.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`).Error
 	})
 
-	if err := core.Migrate(db); err != nil {
+	if err := core.Migrate(executorOf(db)); err != nil {
 		t.Fatalf("migrate schema %s: %v", schema, err)
 	}
 	return scoped, db

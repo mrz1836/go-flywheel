@@ -67,7 +67,7 @@ func TestCLIControlsRecordTheOperatorAndReason(t *testing.T) {
 	_, db, _, err := loadAndOpen(cfg)
 	require.NoError(t, err)
 	defer closeDB(db)
-	schedule, err := flywheel.ListAudit(ctx, db, flywheel.ListAuditParams{
+	schedule, err := flywheel.ListAudit(ctx, executorOf(db), flywheel.ListAuditParams{
 		TargetType: flywheel.AuditTargetPeriodic, TargetID: "nightly", Order: flywheel.AuditOldest,
 	})
 	require.NoError(t, err)

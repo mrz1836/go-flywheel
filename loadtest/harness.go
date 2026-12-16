@@ -386,7 +386,7 @@ func newHarness(ctx context.Context, cfg Config) (*Harness, error) {
 		h.fairness = &fairnessRecorder{}
 	}
 
-	h.inner = flywheel.NewPostgresDriverWithOptions(h.work, workDriverOpts(cfg))
+	h.inner = flywheel.NewPostgresDriverWithOptions(executorOf(h.work), workDriverOpts(cfg))
 	h.timings = newTimings(cfg.Runners)
 	h.registry = flywheel.NewRegistry()
 	// The worker carries the seed and fail fraction so a runtime-fanned child's
@@ -461,7 +461,7 @@ func (h *Harness) buildLimiter(scopedDSN string) error {
 		if h.cfg.MaxConcurrent > 0 {
 			holdTTL = leaseFor(h.cfg) * 4 // comfortably longer than any job, per HoldTTL's rule
 		}
-		lim, err := flywheel.NewDBLimiter(db, flywheel.DBLimiterConfig{
+		lim, err := flywheel.NewDBLimiter(executorOf(db), flywheel.DBLimiterConfig{
 			Rate: h.cfg.Rate, Interval: time.Second, Burst: h.cfg.Burst,
 			MaxConcurrent: h.cfg.MaxConcurrent, HoldTTL: holdTTL,
 		})
@@ -520,6 +520,65 @@ func openPool(dsn string, maxOpen int) (*gorm.DB, error) {
 	return db, nil
 }
 
+// executorOf adapts a GORM handle to the executor the library takes: the
+// handle's own connection pool, or the transaction it is in.
+func executorOf(db *gorm.DB) flywheel.Executor {
+	dialect := flywheel.DialectPostgres
+	if db.Name() == "sqlite" {
+		dialect = flywheel.DialectSQLite
+	}
+	ex := flywheel.WrapSQL(db.Statement.ConnPool, flywheel.WithDialect(dialect))
+	if b, ok := db.Statement.ConnPool.(gorm.ConnPoolBeginner); ok {
+		return &gormPool{Executor: ex, beginner: b, dialect: dialect}
+	}
+	return ex
+}
+
+// gormPool is the executor over a GORM connection pool that begins its
+// transactions the way GORM asks rather than the way database/sql does, such
+// as one that records or hooks each statement. WrapSQL runs its statements but
+// cannot begin a transaction on it, so gormPool begins one through the pool,
+// and that transaction's statements pass through the pool's wrapper too.
+type gormPool struct {
+	flywheel.Executor
+
+	beginner gorm.ConnPoolBeginner
+	dialect  flywheel.Dialect
+}
+
+// Dialect implements flywheel.DialectProvider.
+func (p *gormPool) Dialect() flywheel.Dialect { return p.dialect }
+
+// Begin implements flywheel.Beginner.
+func (p *gormPool) Begin(ctx context.Context) (flywheel.TxExecutor, error) {
+	conn, err := p.beginner.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	tx, ok := conn.(gorm.TxCommitter)
+	if !ok {
+		return nil, gorm.ErrInvalidTransaction
+	}
+	return &gormTx{Executor: flywheel.WrapSQL(conn, flywheel.WithDialect(p.dialect)), tx: tx, dialect: p.dialect}, nil
+}
+
+// gormTx is a transaction a gormPool began.
+type gormTx struct {
+	flywheel.Executor
+
+	tx      gorm.TxCommitter
+	dialect flywheel.Dialect
+}
+
+// Dialect implements flywheel.DialectProvider.
+func (t *gormTx) Dialect() flywheel.Dialect { return t.dialect }
+
+// Commit implements flywheel.TxExecutor.
+func (t *gormTx) Commit(context.Context) error { return t.tx.Commit() }
+
+// Rollback implements flywheel.TxExecutor.
+func (t *gormTx) Rollback(context.Context) error { return t.tx.Rollback() }
+
 // Runners reports how many runner loops the run is driving with. It is a method
 // rather than an exported field so a fault cannot reach past it into the slice.
 func (h *Harness) Runners() int { return len(h.runners) }
@@ -540,7 +599,7 @@ func (h *Harness) startMetricsServer(addr string) error {
 	h.metricsObs = observers.NewMetrics(h.metricsRec)
 
 	sample := func(ctx context.Context) (flywheel.QueueHealth, error) {
-		return flywheel.SampleQueueHealth(ctx, h.probe)
+		return flywheel.SampleQueueHealth(ctx, executorOf(h.probe))
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", observers.MetricsHandler(h.metricsRec, sample))
@@ -652,7 +711,7 @@ func (h *Harness) startRunners(ctx context.Context) error {
 
 	for i := range h.cfg.Runners {
 		runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
-			DB: h.work,
+			DB: executorOf(h.work),
 			// Runner i writes histogram shard i and sits behind gate i. Both
 			// bindings happen here, once, so the hot path never selects either.
 			// The chain is gateDriver -> timingDriver -> the real driver: gating
@@ -712,7 +771,7 @@ func (h *Harness) startRunners(ctx context.Context) error {
 	sweepCtx, cancelSweep := context.WithCancel(ctx)
 	h.cancelSweeper = cancelSweep
 
-	inner := flywheel.NewPostgresDriverWithOptions(h.sched, flywheel.DriverOpts{
+	inner := flywheel.NewPostgresDriverWithOptions(executorOf(h.sched), flywheel.DriverOpts{
 		SweepBatchSize: h.cfg.SweepBatchSize,
 		// The chaos scenarios kill runners and expect the next sweep to reclaim
 		// their jobs as soon as the lease runs out, so the grace is off here.
@@ -721,8 +780,8 @@ func (h *Harness) startRunners(ctx context.Context) error {
 	sweeper := newTimingDriver(inner, h.timings, h.cfg.Runners).
 		countingReclaims(&h.prog.reclaimed)
 	scheduler, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
-		DB:     h.sched,
-		Client: flywheel.NewClient(h.sched),
+		DB:     executorOf(h.sched),
+		Client: flywheel.NewClient(executorOf(h.sched)),
 		Driver: sweeper,
 		// The same MetricsObserver the runners hold, so the sweep's duration lands
 		// in the one recorder /metrics renders. Nil (no-op) when /metrics is off.

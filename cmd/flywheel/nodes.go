@@ -38,7 +38,7 @@ func newNodesCmd(configPath *string) *cobra.Command {
 			if stoppedSince > 0 {
 				p.StoppedSince = time.Now().Add(-stoppedSince)
 			}
-			nodes, err := flywheel.ListNodes(cmd.Context(), db, p)
+			nodes, err := flywheel.ListNodes(cmd.Context(), executorOf(db), p)
 			if err != nil {
 				return err
 			}
@@ -81,7 +81,7 @@ func newNodesDrainCmd(configPath *string) *cobra.Command {
 				return err
 			}
 			defer closeDB(db)
-			if err := flywheel.RequestDrain(flywheel.WithActor(cmd.Context(), operatorActor(reason)), db, args[0]); err != nil {
+			if err := flywheel.RequestDrain(flywheel.WithActor(cmd.Context(), operatorActor(reason)), executorOf(db), args[0]); err != nil {
 				return err
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "drain requested %s\n", args[0])

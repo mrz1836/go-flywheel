@@ -7,8 +7,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // IndexKind classifies an index by what the runtime loses without it.
@@ -271,7 +269,7 @@ func checkExtraIndexes(set, extras []Index) error {
 // index whose definition has drifted it returns an IndexDriftError rather than
 // silently leaving the stale index in place — see InstallIndexesWithOptions to
 // reconcile instead.
-func InstallIndexes(ctx context.Context, db *gorm.DB) error {
+func InstallIndexes(ctx context.Context, db Executor) error {
 	return InstallIndexesWithOptions(ctx, db, IndexOpts{})
 }
 
@@ -285,14 +283,11 @@ func InstallIndexes(ctx context.Context, db *gorm.DB) error {
 //
 // It creates no tables and alters no columns: on a database that lacks the
 // runtime's tables it fails on the first statement.
-func InstallIndexesWithOptions(ctx context.Context, db *gorm.DB, opts IndexOpts) error {
+func InstallIndexesWithOptions(ctx context.Context, db Executor, opts IndexOpts) error {
 	if db == nil {
 		return fmt.Errorf("flywheel: InstallIndexes: db is nil")
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return fmt.Errorf("flywheel: InstallIndexes: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	if err := applyIndexes(ctx, ex, opts); err != nil {
 		return fmt.Errorf("flywheel: InstallIndexes: %w", err)
 	}
@@ -522,7 +517,7 @@ type IndexDrift struct {
 // A host's own indexes, and an explorer index it installed (ExplorerIndexSet),
 // are reported only when passed as InspectIndexOpts.ExtraIndexes. InspectIndexes
 // is InspectIndexesWithOptions with the zero InspectIndexOpts.
-func InspectIndexes(ctx context.Context, db *gorm.DB) ([]IndexDrift, error) {
+func InspectIndexes(ctx context.Context, db Executor) ([]IndexDrift, error) {
 	return InspectIndexesWithOptions(ctx, db, InspectIndexOpts{})
 }
 
@@ -534,14 +529,11 @@ func InspectIndexes(ctx context.Context, db *gorm.DB) ([]IndexDrift, error) {
 // An extra index is read back by name, whatever table it is on. An entry whose
 // name IndexSet declares, or a name given twice, returns a *ValidationError
 // (field extra_indexes) before the catalog is read.
-func InspectIndexesWithOptions(ctx context.Context, db *gorm.DB, opts InspectIndexOpts) ([]IndexDrift, error) {
+func InspectIndexesWithOptions(ctx context.Context, db Executor, opts InspectIndexOpts) ([]IndexDrift, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: InspectIndexes: db is nil")
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: InspectIndexes: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	set, err := IndexSet(string(dialectOf(ex)))
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: InspectIndexes: %w", err)

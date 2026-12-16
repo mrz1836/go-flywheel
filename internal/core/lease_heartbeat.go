@@ -271,7 +271,7 @@ func (r *Runner) renewLeaseBounded(
 	ctx context.Context, raw RawJob, expiresAt time.Time, interval time.Duration,
 ) (bool, error) {
 	_, isSQLiteDriver := r.cfg.Driver.(*sqliteDriver)
-	isSQLite := isSQLiteDriver || (r.cfg.DB != nil && r.cfg.DB.Name() == "sqlite")
+	isSQLite := isSQLiteDriver || (r.cfg.DB != nil && dialectOf(r.cfg.DB) == DialectSQLite)
 	if !isSQLite && interval > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, interval-interval/10)
@@ -294,10 +294,7 @@ func (r *Runner) writeProgress(ctx context.Context, raw RawJob, runID string, si
 	if !ok {
 		return
 	}
-	ex, err := bridgeGORM(r.cfg.DB)
-	if err == nil {
-		_, err = ex.Exec(ctx, writeProgressSQL, jsonOrNull(value), at.UTC(), runID)
-	}
+	_, err := r.cfg.DB.Exec(ctx, writeProgressSQL, jsonOrNull(value), at.UTC(), runID)
 	if err != nil {
 		r.cfg.Logger.WarnContext(ctx, "jobs: progress write failed",
 			slog.String("job_id", raw.ID), slog.String("run_id", runID), slog.String("error", err.Error()))
@@ -327,10 +324,7 @@ func (r *Runner) cancelIfJobCancelled(
 	ctx context.Context, raw RawJob, runID string, cancelWork context.CancelCauseFunc, warn bool,
 ) (answered, cancelled bool) {
 	var state string
-	ex, err := bridgeGORM(r.cfg.DB)
-	if err == nil {
-		err = ex.QueryRow(ctx, liveJobStateSQL, raw.ID).Scan(&state)
-	}
+	err := r.cfg.DB.QueryRow(ctx, liveJobStateSQL, raw.ID).Scan(&state)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return true, false

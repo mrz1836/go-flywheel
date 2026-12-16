@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"sort"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // maxSampleMessage is the most bytes of a failure's message an error group
@@ -107,7 +105,7 @@ type ErrorGroupsResult struct {
 // Fingerprint that is not 16 lowercase hex characters are refused with a
 // ValidationError naming window, with_hourly, or fingerprint, before anything
 // is read.
-func ErrorGroups(ctx context.Context, db *gorm.DB, p ErrorGroupsParams) (ErrorGroupsResult, error) {
+func ErrorGroups(ctx context.Context, db Executor, p ErrorGroupsParams) (ErrorGroupsResult, error) {
 	if db == nil {
 		return ErrorGroupsResult{}, fmt.Errorf("flywheel: ErrorGroups: db is nil")
 	}
@@ -123,10 +121,7 @@ func ErrorGroups(ctx context.Context, db *gorm.DB, p ErrorGroupsParams) (ErrorGr
 			fmt.Sprintf("requires a window of at most %s", maxHourlyWindow))
 	}
 
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return ErrorGroupsResult{}, fmt.Errorf("flywheel: ErrorGroups: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	progress, _, err := readStatsProgress(ctx, db)
 	if err != nil {
 		return ErrorGroupsResult{}, fmt.Errorf("flywheel: ErrorGroups: %w", err)
@@ -187,7 +182,7 @@ func ErrorGroups(ctx context.Context, db *gorm.DB, p ErrorGroupsParams) (ErrorGr
 // job_error_groups_hourly on ex, db's executor, filtered by p's kind and
 // fingerprint.
 func windowErrorGroups(
-	ctx context.Context, db *gorm.DB, ex Executor, plan windowPlan, p ErrorGroupsParams,
+	ctx context.Context, db Executor, ex Executor, plan windowPlan, p ErrorGroupsParams,
 ) (map[errorGroupKey]*errorGroupAgg, error) {
 	merged := map[errorGroupKey]*errorGroupAgg{}
 	add := func(key errorGroupKey, g *errorGroupAgg) {

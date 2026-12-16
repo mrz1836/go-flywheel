@@ -42,7 +42,7 @@ func newTestDB(t *testing.T) *gorm.DB {
 			_ = sqlDB.Close()
 		}
 	})
-	require.NoError(t, flywheel.Migrate(db))
+	require.NoError(t, flywheel.Migrate(executorOf(db)))
 	return db
 }
 
@@ -64,9 +64,9 @@ func TestFinishedCursorKeepsAPositiveOffset(t *testing.T) {
 	at := time.Date(2026, 10, 3, 12, 0, 0, 0, time.FixedZone("CEST", 2*3600))
 	ctx := models.WithClock(context.Background(), models.NewFixedClock(at))
 	for range 2 {
-		id, err := flywheel.Insert(ctx, flywheel.NewClient(db), testArgs{}, flywheel.InsertOpts{})
+		id, err := flywheel.Insert(ctx, flywheel.NewClient(executorOf(db)), testArgs{}, flywheel.InsertOpts{})
 		require.NoError(t, err)
-		require.NoError(t, flywheel.CancelJob(ctx, db, id))
+		require.NoError(t, flywheel.CancelJob(ctx, executorOf(db), id))
 	}
 	h := NewHandler(db)
 

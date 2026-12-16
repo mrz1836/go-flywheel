@@ -217,7 +217,7 @@ func runSoakWorker(ctx context.Context, cfg soakChildConfig, out *protocolWriter
 		return fmt.Errorf("loadtest: reach the database: %w", err)
 	}
 
-	driver := flywheel.NewPostgresDriverWithOptions(work, flywheel.DriverOpts{ReclaimGrace: cfg.ReclaimGrace})
+	driver := flywheel.NewPostgresDriverWithOptions(executorOf(work), flywheel.DriverOpts{ReclaimGrace: cfg.ReclaimGrace})
 	registry := flywheel.NewRegistry()
 	flywheel.Register(registry, soakWorker{
 		ledger:  newLedgerWriter(ledgerPool, cfg.LedgerSchema, cfg.Incarnation, logger),
@@ -228,7 +228,7 @@ func runSoakWorker(ctx context.Context, cfg soakChildConfig, out *protocolWriter
 	for i := range runners {
 		runners[i] = flywheel.RunnerConfig{
 			Name:              fmt.Sprintf("soak-%d", i),
-			DB:                work,
+			DB:                executorOf(work),
 			Driver:            driver,
 			Registry:          registry,
 			Queues:            []string{cfg.Queue},
@@ -276,7 +276,7 @@ func runSoakScheduler(ctx context.Context, cfg soakChildConfig, out *protocolWri
 		return fmt.Errorf("loadtest: reach the database: %w", err)
 	}
 
-	inner := flywheel.NewPostgresDriverWithOptions(db, flywheel.DriverOpts{
+	inner := flywheel.NewPostgresDriverWithOptions(executorOf(db), flywheel.DriverOpts{
 		ReclaimGrace: cfg.ReclaimGrace, SweepBatchSize: cfg.SweepBatchSize,
 	})
 	args, err := json.Marshal(soakArgs{B: behaviorPeriodic, W: fastWorkMillis, I: noChildIndex})
@@ -284,8 +284,8 @@ func runSoakScheduler(ctx context.Context, cfg soakChildConfig, out *protocolWri
 		return fmt.Errorf("loadtest: encode the periodic's args: %w", err)
 	}
 	sched, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
-		DB:                 db,
-		Client:             flywheel.NewClient(db),
+		DB:                 executorOf(db),
+		Client:             flywheel.NewClient(executorOf(db)),
 		Driver:             &sweepReporter{Driver: inner, out: out},
 		Logger:             logger,
 		SweepInterval:      cfg.SweepInterval,

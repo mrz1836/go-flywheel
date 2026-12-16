@@ -202,7 +202,7 @@ func TestCLIPruneHoldsForTheStatsRollup(t *testing.T) {
 		loaded := seed(t, cfg)
 		db, _, err := openDB(loaded)
 		require.NoError(t, err)
-		_, err = flywheel.RebuildStats(ctx, db, flywheel.RebuildOpts{From: old.Add(-time.Hour), To: time.Now()})
+		_, err = flywheel.RebuildStats(ctx, executorOf(db), flywheel.RebuildOpts{From: old.Add(-time.Hour), To: time.Now()})
 		require.NoError(t, err)
 		closeDB(db)
 

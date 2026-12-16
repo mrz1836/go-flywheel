@@ -126,41 +126,14 @@ func TestAdoptHostOwnedUUIDSchemaPostgres(t *testing.T) {
 	uuidSmokeRun(t, db)
 }
 
-// installUUIDHostSchema builds on db what a host's own migration tool might: the
-// first schema file's tables with every id column declared uuid, but no
-// job_run_logs, which a release before it lacked, and the runtime's indexes but
-// that table's. It returns what a strict inspection reports once job_run_logs is
-// added with uuid ids too: each id column, as a compatible difference.
+// installUUIDHostSchema runs uuidHostSchemaStatements on db, building what a
+// host's own migration tool might, and returns the drift a strict inspection
+// reports once job_run_logs is added with uuid ids too.
 func installUUIDHostSchema(t *testing.T, db *gorm.DB) []SchemaDrift {
 	t.Helper()
-	want, err := expectedSchemaAt(DialectPostgres, 1)
-	require.NoError(t, err)
-	uuidIDs := func(table string, c expectedColumn) expectedColumn {
-		if idColumns[table+"."+c.Name] {
-			c.Type = "uuid"
-		}
-		return c
-	}
-	var wantDrift []SchemaDrift
-	for _, table := range want.Tables {
-		for _, c := range table.Columns {
-			if idColumns[table.Name+"."+c.Name] {
-				wantDrift = append(wantDrift, SchemaDrift{
-					Table: table.Name, Column: c.Name, Kind: SchemaDriftType, Expected: "text", Found: "uuid", Compatible: true,
-				})
-			}
-		}
-		if table.Name == "job_run_logs" {
-			continue
-		}
-		require.NoError(t, db.Exec(createTableDDL(DialectPostgres, table, uuidIDs)).Error, "create %s", table.Name)
-	}
-	set, err := IndexSet(db.Name())
-	require.NoError(t, err)
-	for _, idx := range set {
-		if idx.Name != "job_run_logs_job" {
-			require.NoError(t, db.Exec(idx.DDL).Error, idx.Name)
-		}
+	statements, wantDrift := uuidHostSchemaStatements(t)
+	for _, stmt := range statements {
+		require.NoError(t, db.Exec(stmt).Error, stmt)
 	}
 	return wantDrift
 }

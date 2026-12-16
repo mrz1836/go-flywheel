@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
-	"gorm.io/gorm"
 )
 
 // DefaultFeedSettle is how much of the newest finish log ListRunFinishes holds
@@ -111,7 +110,7 @@ type RunFinishPage struct {
 //
 // Before any statement runs, it returns a *ValidationError for a cursor that is
 // not one this function issued (after) and for a negative Settle (settle).
-func ListRunFinishes(ctx context.Context, db *gorm.DB, p ListRunFinishesParams) (RunFinishPage, error) {
+func ListRunFinishes(ctx context.Context, db Executor, p ListRunFinishesParams) (RunFinishPage, error) {
 	if p.Settle < 0 {
 		return RunFinishPage{}, newValidationError("settle", "must not be negative")
 	}
@@ -133,10 +132,7 @@ func ListRunFinishes(ctx context.Context, db *gorm.DB, p ListRunFinishesParams) 
 	}
 	limit := readLimit(p.Limit, defaultFeedLimit)
 
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return RunFinishPage{}, fmt.Errorf("flywheel: list run finishes: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	entries, err := scanFinishes(ctx, ex, start, horizon)
 	if err != nil {
 		return RunFinishPage{}, fmt.Errorf("flywheel: list run finishes: %w", err)

@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // StorageParameter is one per-table storage setting the runtime relies on, as
@@ -102,14 +100,11 @@ func StorageParameters(dialect string) ([]string, error) {
 // the indexes.
 //
 // Setting a storage parameter is idempotent, so this is safe on every deploy.
-func InstallStorageParameters(ctx context.Context, db *gorm.DB) error {
+func InstallStorageParameters(ctx context.Context, db Executor) error {
 	if db == nil {
 		return fmt.Errorf("flywheel: InstallStorageParameters: db is nil")
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return fmt.Errorf("flywheel: InstallStorageParameters: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	if err := applyStorageParameters(ctx, ex, 0); err != nil {
 		return fmt.Errorf("flywheel: InstallStorageParameters: %w", err)
 	}
@@ -149,14 +144,11 @@ type StorageParameterDrift struct {
 //
 // On SQLite it returns no drift: there are no storage parameters to compare. An
 // unsupported dialect returns ErrUnsupportedDialect.
-func InspectStorageParameters(ctx context.Context, db *gorm.DB) ([]StorageParameterDrift, error) {
+func InspectStorageParameters(ctx context.Context, db Executor) ([]StorageParameterDrift, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: InspectStorageParameters: db is nil")
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: InspectStorageParameters: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	set, err := StorageParameterSet(string(dialectOf(ex)))
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: InspectStorageParameters: %w", err)

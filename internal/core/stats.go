@@ -7,8 +7,6 @@ import (
 	"sort"
 	"sync"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // defaultMaxRawSpan bounds how much raw job_runs history one stats read
@@ -182,7 +180,7 @@ type StatsResult struct {
 // hours outlive retention, which is what makes month-over-month trends possible.
 // A window older than the rollups is read raw, so it answers with what
 // retention left, or ErrStatsNotRolledUp when that is more than MaxRawSpan.
-func Stats(ctx context.Context, db *gorm.DB, p StatsParams) (StatsResult, error) {
+func Stats(ctx context.Context, db Executor, p StatsParams) (StatsResult, error) {
 	if db == nil {
 		return StatsResult{}, fmt.Errorf("flywheel: Stats: db is nil")
 	}
@@ -198,10 +196,7 @@ func Stats(ctx context.Context, db *gorm.DB, p StatsParams) (StatsResult, error)
 	if p.From.IsZero() || p.To.IsZero() || !p.From.Before(p.To) {
 		return StatsResult{}, newValidationError("stats window", "requires From before To")
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return StatsResult{}, fmt.Errorf("flywheel: Stats: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	f := statsFilter{Kind: p.Kind, Queue: p.Queue}
 	class := rowsFor(f, true)
 	if groupBy != StatsByKind {
@@ -259,7 +254,7 @@ func groupKindStats(aggs map[statsGroup]*runAgg, groupBy StatsGroupBy) ([]KindSt
 // db's executor; the progress, the raw-span trim and the raw aggregates run on
 // db, which their own functions bridge.
 func windowAggs(
-	ctx context.Context, db *gorm.DB, ex Executor, from, to time.Time, f statsFilter, class rollupRows,
+	ctx context.Context, db Executor, ex Executor, from, to time.Time, f statsFilter, class rollupRows,
 	maxRaw time.Duration,
 ) (map[statsGroup]*runAgg, StatsCoverage, error) {
 	p, _, err := readStatsProgress(ctx, db)
@@ -353,7 +348,7 @@ func planWindow(from, to time.Time, p statsProgress) windowPlan {
 // oldest run, or past the rollups' coverage into hours with no runs, is then
 // served; one that would really read more than the cap of raw runs fails with
 // ErrStatsNotRolledUp.
-func fitRawSpan(ctx context.Context, db *gorm.DB, plans []*windowPlan, p statsProgress, maxRaw time.Duration) error {
+func fitRawSpan(ctx context.Context, db Executor, plans []*windowPlan, p statsProgress, maxRaw time.Duration) error {
 	if maxRaw == 0 {
 		maxRaw = defaultMaxRawSpan
 	}
@@ -599,7 +594,7 @@ const maxSeriesPoints = 400 * 24
 // A raw bucket costs one indexed aggregate, so a series reaching past the
 // watermark costs one query per raw hour (or per raw day part) on top of the one
 // rollup read for everything the rollups cover.
-func StatsSeries(ctx context.Context, db *gorm.DB, p SeriesParams) ([]StatsPoint, error) {
+func StatsSeries(ctx context.Context, db Executor, p SeriesParams) ([]StatsPoint, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: StatsSeries: db is nil")
 	}
@@ -614,10 +609,7 @@ func StatsSeries(ctx context.Context, db *gorm.DB, p SeriesParams) ([]StatsPoint
 	if err != nil {
 		return nil, err
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: StatsSeries: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 
 	progress, _, err := readStatsProgress(ctx, db)
 	if err != nil {
@@ -743,7 +735,7 @@ type Baseline struct {
 // dashboard polling ListRunning(WithBaseline) every few seconds pays one
 // primary-key read per call rather than a week of rollup rows, and a rollup pass
 // or a RebuildStats in any process invalidates the memo on the next call.
-func Baselines(ctx context.Context, db *gorm.DB, window time.Duration) ([]Baseline, error) {
+func Baselines(ctx context.Context, db Executor, window time.Duration) ([]Baseline, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: Baselines: db is nil")
 	}
@@ -764,10 +756,7 @@ func Baselines(ctx context.Context, db *gorm.DB, window time.Duration) ([]Baseli
 		}
 	}
 	// Bridged only past the memo, so a memoized read stays one primary-key read.
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: Baselines: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	from := maxTime(floorHour(p.To.Add(-window)), p.From)
 	hours, err := loadRolledHours(ctx, ex, from, p.To, statsFilter{}, kindRows)
 	if err != nil {
@@ -782,30 +771,51 @@ func Baselines(ctx context.Context, db *gorm.DB, window time.Duration) ([]Baseli
 
 // baselineKey identifies a memoized baseline: the database and the window.
 //
-// The database is identified by its connection pool, which every handle opened
-// from one gorm.Open shares — sessions, WithContext copies, and transactions
-// alike (a transaction runs on a connection from the pool, but its Config still
-// names the pool). The *gorm.Config is no key: Session, and so WithContext,
-// copies it, so a caller passing db.WithContext(r.Context()) would miss on every
-// call.
+// The database is identified by the pool the executor runs on (poolIdentity),
+// so every executor over one pool shares an entry: two WrapSQL calls on one
+// *sql.DB, or two pgxexec.Wrap calls on one *pgxpool.Pool.
 type baselineKey struct {
-	pool   gorm.ConnPool
+	pool   any
 	window time.Duration
 }
 
-// newBaselineKey builds db's memo key, unwrapping a prepared-statement
-// session's pool to the pool it wraps. memoize is false for a pool that cannot
-// be a map key — a host's own ConnPool implementation that is not comparable —
-// and such a read is simply not memoized.
-func newBaselineKey(db *gorm.DB, window time.Duration) (baselineKey, bool) {
-	pool := db.ConnPool
-	if prepared, ok := pool.(*gorm.PreparedStmtDB); ok {
-		pool = prepared.ConnPool
-	}
-	if pool == nil || !reflect.TypeOf(pool).Comparable() {
+// newBaselineKey builds db's memo key. memoize is false for an executor whose
+// pool cannot be named (poolIdentity), and such a read is simply not memoized.
+func newBaselineKey(db Executor, window time.Duration) (baselineKey, bool) {
+	pool, ok := poolIdentity(db)
+	if !ok {
 		return baselineKey{}, false
 	}
 	return baselineKey{pool: pool, window: window}, true
+}
+
+// poolIdentity names the pool ex runs on, for a memo keyed by database: the
+// *sql.DB or *sql.Conn WrapSQL adapts, looking through the SQLite time
+// wrapper, or else ex itself. It reports false for an executor that cannot
+// begin a transaction, a caller's transaction, whose pool it cannot see and
+// which ends long before a memo entry would; and for one whose type cannot be
+// a map key, such as a host's adapter that is not comparable.
+func poolIdentity(ex Executor) (any, bool) {
+	if ex == nil {
+		return nil, false
+	}
+	if _, ok := ex.(Beginner); !ok {
+		return nil, false
+	}
+	if wrapped, ok := ex.(*sqliteTimesPool); ok {
+		ex = wrapped.ex
+	}
+	var id any = ex
+	switch e := ex.(type) {
+	case *sqlDBPool:
+		id = e.db
+	case *sqlPool:
+		id = e.conn
+	}
+	if !reflect.TypeOf(id).Comparable() {
+		return nil, false
+	}
+	return id, true
 }
 
 // baselineMemoLimit bounds the memo. A process reads baselines from one or two

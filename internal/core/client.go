@@ -36,7 +36,7 @@ const (
 // no worker defaults: an insert takes the caller's options and the runtime's
 // defaults alone.
 type Client struct {
-	writeDB  *gorm.DB
+	writeDB  Executor
 	registry *Registry
 	hook     InsertHook
 }
@@ -56,24 +56,21 @@ type ClientOpts struct {
 	InsertHook InsertHook
 }
 
-// NewClient returns a Client that enqueues onto writeDB, applies no worker
-// defaults, and stamps nothing. It is NewClientWithOptions with the zero
-// ClientOpts.
-func NewClient(writeDB *gorm.DB) *Client {
-	return NewClientWithOptions(writeDB, ClientOpts{})
+// NewClient returns a Client that enqueues onto db, applies no worker defaults,
+// and stamps nothing. It is NewClientWithOptions with the zero ClientOpts.
+func NewClient(db Executor) *Client {
+	return NewClientWithOptions(db, ClientOpts{})
 }
 
-// NewClientWithOptions returns a Client that enqueues onto writeDB, configured
-// by opts. With opts.Registry set, every insert through the Client fills the
+// NewClientWithOptions returns a Client that enqueues onto db, configured by
+// opts. With opts.Registry set, every insert through the Client fills the
 // fields it leaves zero from its kind's Defaults (see Defaults); with
 // opts.InsertHook set, every insert is stamped by the hook (see InsertHook).
-func NewClientWithOptions(writeDB *gorm.DB, opts ClientOpts) *Client {
-	return &Client{writeDB: writeDB, registry: opts.Registry, hook: opts.InsertHook}
-}
-
-// WriteDB returns the client's write connection. The Scheduler reuses it.
-func (c *Client) WriteDB() *gorm.DB {
-	return c.writeDB
+//
+// db may be a pool or a transaction. On a pool, each chunk of InsertMany is
+// written in a transaction of its own; on a transaction, every insert joins it.
+func NewClientWithOptions(db Executor, opts ClientOpts) *Client {
+	return &Client{writeDB: withSQLiteTimes(db), registry: opts.Registry, hook: opts.InsertHook}
 }
 
 // withKindDefaults fills each field of opts the call leaves zero from kind's
@@ -123,26 +120,26 @@ func Enqueue(ctx context.Context, c *Client, kind string, args []byte, opts Inse
 	return c.enqueue(ctx, kind, args, opts)
 }
 
-// handle returns the handle one insert runs on: the caller's transaction when
-// opts.Tx is set, otherwise the client's write connection.
-func (c *Client) handle(opts InsertOpts) *gorm.DB {
-	if opts.Tx != nil {
-		return opts.Tx
-	}
-	return c.writeDB
-}
+// errClientWithoutDB reports an insert through a Client built on no database,
+// with no executor of its own.
+var errClientWithoutDB = errors.New("the client has no database: build it on one, or set InsertOpts.Exec")
 
 // executor returns the Executor one insert runs on: opts.Exec, else opts.Tx
-// through the GORM bridge, else the client's write connection through it. Setting
-// both Exec and Tx is refused rather than resolved silently.
+// through the GORM bridge, else the client's write connection. Setting both
+// Exec and Tx is refused rather than resolved silently.
 func (c *Client) executor(opts InsertOpts) (Executor, error) {
 	if opts.Exec != nil && opts.Tx != nil {
 		return nil, newValidationError("Exec", "InsertOpts.Exec and InsertOpts.Tx are both set; set only one")
 	}
-	if opts.Exec != nil {
+	switch {
+	case opts.Exec != nil:
 		return withSQLiteTimes(opts.Exec), nil
+	case opts.Tx != nil:
+		return bridgeGORM(opts.Tx)
+	case c.writeDB == nil:
+		return nil, errClientWithoutDB
 	}
-	return bridgeGORM(c.handle(opts))
+	return c.writeDB, nil
 }
 
 // enqueue is insert plus what Insert and Enqueue owe a caller on a collision: an

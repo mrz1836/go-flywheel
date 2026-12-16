@@ -24,7 +24,7 @@ var nextCursorLine = regexp.MustCompile(`(?m)^next: --cursor (\S+)$`)
 // state, returning its id.
 func enqueueInState(t *testing.T, db *gorm.DB, kind, state string, tags ...string) string {
 	t.Helper()
-	id, err := flywheel.Enqueue(context.Background(), flywheel.NewClient(db), kind, []byte(`{}`),
+	id, err := flywheel.Enqueue(context.Background(), flywheel.NewClient(executorOf(db)), kind, []byte(`{}`),
 		flywheel.InsertOpts{Tags: tags})
 	require.NoError(t, err)
 	require.NoError(t, db.Exec(`UPDATE jobs SET state = ? WHERE id = ?`, state, id).Error)

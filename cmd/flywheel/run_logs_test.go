@@ -40,16 +40,16 @@ func TestJobsLogsCommandPrintsAnAttemptsLines(t *testing.T) {
 	require.NoError(t, err)
 	reg := flywheel.NewRegistry()
 	flywheel.Register[cliLogArgs](reg, cliLogWorker{})
-	id, err := flywheel.Insert(ctx, flywheel.NewClient(db), cliLogArgs{}, flywheel.InsertOpts{})
+	id, err := flywheel.Insert(ctx, flywheel.NewClient(executorOf(db)), cliLogArgs{}, flywheel.InsertOpts{})
 	require.NoError(t, err)
 	r, err := flywheel.NewRunner(flywheel.RunnerConfig{
-		DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg, Queues: []string{"default"},
+		DB: executorOf(db), Driver: flywheel.NewSQLiteDriver(executorOf(db)), Registry: reg, Queues: []string{"default"},
 		ClaimAnyClass: true, QueueStateRefresh: -1, CaptureLogs: &flywheel.RunLogCapture{},
 		Logger: slog.New(slog.DiscardHandler),
 	})
 	require.NoError(t, err)
 	require.NoError(t, r.RunUntilIdle(ctx))
-	run, ok, err := flywheel.LatestRun(ctx, db, id)
+	run, ok, err := flywheel.LatestRun(ctx, executorOf(db), id)
 	require.NoError(t, err)
 	require.True(t, ok)
 	closeDB(db)

@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"gorm.io/gorm"
 )
@@ -362,17 +361,6 @@ func bridgeGORM(db *gorm.DB) (Executor, error) {
 	return withSQLiteTimes(&gormBridgePool{gormBridge: bridge}), nil
 }
 
-// BridgeGORM returns the executor the runtime runs a GORM handle's statements
-// on (bridgeGORM): its statements go to db's connection pool, bypassing GORM's
-// callbacks, join db's transaction when db is one, and bind times as text on
-// SQLite. Over a pool it can begin a transaction, which GORM begins.
-//
-// It exists for go-flywheel's own packages outside the core, such as the node
-// registry, which reach the core only through its exported names. Being under
-// internal/, it is out of reach of every other module, and the root package
-// does not forward it.
-func BridgeGORM(db *gorm.DB) (Executor, error) { return bridgeGORM(db) }
-
 // gormBridge is the executor bridgeGORM returns: the database/sql adapter over
 // a GORM handle's connection pool, holding the handle it came from.
 type gormBridge struct {
@@ -422,67 +410,6 @@ func (t *gormBridgeTx) Commit(context.Context) error { return t.db.Commit().Erro
 
 // Rollback implements TxExecutor.
 func (t *gormBridgeTx) Rollback(context.Context) error { return t.db.Rollback().Error }
-
-// gormHandleOf returns the GORM handle an executor from bridgeGORM runs on, and
-// false for any other executor. It looks through the SQLite time wrappers and
-// the executor inTx hands out.
-//
-// Inside inTx the handle is the transaction's own, so a statement GORM runs on
-// it joins the executor's transaction, commits with it and rolls back with it.
-// Code that runs plain SQL uses it to call code that still takes a *gorm.DB.
-func gormHandleOf(ex Executor) (*gorm.DB, bool) {
-	for {
-		switch e := ex.(type) {
-		case *txScope:
-			ex = e.ex
-		case *sqliteTimes:
-			ex = e.ex
-		case *sqliteTimesPool:
-			ex = e.ex
-		case *sqliteTimesTx:
-			ex = e.ex
-		case *gormBridge:
-			return e.db, true
-		case *gormBridgePool:
-			return e.db, true
-		case *gormBridgeTx:
-			return e.db, true
-		default:
-			return nil, false
-		}
-	}
-}
-
-// gormNow returns the time GORM stamps updated_at with when a column set on a
-// model that has the column leaves it out: the NowFunc of the handle ex runs on
-// (gormHandleOf), or, for an executor that is not a GORM bridge, the local wall
-// clock, which is GORM's own default NowFunc. A statement moved off GORM that
-// relied on that stamp writes it explicitly with this value, so the stamp keeps
-// its source of time, which is not the context's clock.
-func gormNow(ex Executor) time.Time {
-	if db, ok := gormHandleOf(ex); ok && db.NowFunc != nil {
-		return db.NowFunc()
-	}
-	return time.Now().Local()
-}
-
-// gormTx runs fn in a transaction on db (inTx over its bridge), handing fn an
-// executor on that transaction, and commits when fn returns nil or rolls back
-// when it returns an error.
-//
-// On a pool GORM begins the transaction, through the pool's own BeginTx, so a
-// SQLite DSN's _txlock=immediate applies as it does to any GORM transaction.
-// Inside a caller's transaction it is a SAVEPOINT, so a failing fn rolls back
-// only its own statements and leaves the caller's transaction usable. Every
-// statement runs on ctx: pass a context without cancellation for work that
-// must finish.
-func gormTx(ctx context.Context, db *gorm.DB, fn func(Executor) error) error {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return err
-	}
-	return inTx(ctx, ex, fn)
-}
 
 // The oldest SQLite with RETURNING.
 const sqliteMinMajor, sqliteMinMinor = 3, 35

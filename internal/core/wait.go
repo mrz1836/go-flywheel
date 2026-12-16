@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // Default WaitOpts cadence: the first delay, and the ceiling it doubles to.
@@ -40,7 +38,7 @@ type WaitOpts struct {
 // *AlreadyEnqueuedError naming the in-flight job, and waiting on that id joins it
 // instead of running the work twice. Read what a succeeded job produced with
 // LatestRun.
-func WaitForJob(ctx context.Context, db *gorm.DB, id string) (JobView, error) {
+func WaitForJob(ctx context.Context, db Executor, id string) (JobView, error) {
 	return WaitForJobWithOptions(ctx, db, id, WaitOpts{})
 }
 
@@ -67,17 +65,14 @@ func WaitForJob(ctx context.Context, db *gorm.DB, id string) (JobView, error) {
 // read error ends the wait at once, wrapped as `flywheel: wait for job "<id>": …`;
 // it is not retried. The returned view is always the last one read, and zero when
 // none was.
-func WaitForJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts WaitOpts) (JobView, error) {
+func WaitForJobWithOptions(ctx context.Context, db Executor, id string, opts WaitOpts) (JobView, error) {
 	for _, s := range opts.States {
 		if !s.Valid() {
 			return JobView{}, newValidationError("states", fmt.Sprintf("%q is not a job state", s))
 		}
 	}
 	o := opts.resolved()
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return JobView{}, fmt.Errorf("flywheel: wait for job %q: %w", id, err)
-	}
+	ex := withSQLiteTimes(db)
 	var (
 		last  JobView
 		reads int

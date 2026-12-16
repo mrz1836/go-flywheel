@@ -31,7 +31,7 @@ func newLimitsCmd(configPath *string) *cobra.Command {
 			}
 			defer closeDB(db)
 
-			infos, err := flywheel.ListLimiters(cmd.Context(), db)
+			infos, err := flywheel.ListLimiters(cmd.Context(), executorOf(db))
 			if err != nil {
 				return err
 			}
@@ -99,7 +99,7 @@ func newLimitsSetCmd(configPath *string) *cobra.Command {
 				return err
 			}
 			defer closeDB(db)
-			infos, err := flywheel.ListLimiters(cmd.Context(), db)
+			infos, err := flywheel.ListLimiters(cmd.Context(), executorOf(db))
 			if err != nil {
 				return err
 			}
@@ -121,7 +121,7 @@ func newLimitsSetCmd(configPath *string) *cobra.Command {
 				}
 			}
 			if err := flywheel.SetLimiterBudget(
-				flywheel.WithActor(cmd.Context(), operatorActor(reason)), db, resource, budget,
+				flywheel.WithActor(cmd.Context(), operatorActor(reason)), executorOf(db), resource, budget,
 			); err != nil {
 				return err
 			}

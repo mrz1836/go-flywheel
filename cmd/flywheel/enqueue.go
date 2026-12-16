@@ -47,7 +47,7 @@ func newEnqueueCmd(configPath *string) *cobra.Command {
 				opts.ScheduleAt = &ts
 			}
 
-			id, err := flywheel.Enqueue(cmd.Context(), flywheel.NewClient(db), kind, payload, opts)
+			id, err := flywheel.Enqueue(cmd.Context(), flywheel.NewClient(executorOf(db)), kind, payload, opts)
 			if err != nil {
 				return describeCollision(err)
 			}

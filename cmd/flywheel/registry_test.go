@@ -91,7 +91,7 @@ func TestDisableOrphanSchedulesDisablesUndeclared(t *testing.T) {
 	db := newCLITestDB(t)
 	ctx := context.Background()
 	for _, slug := range []string{"a", "b", "c"} {
-		require.NoError(t, flywheel.UpsertPeriodic(ctx, db, flywheel.PeriodicSpec{
+		require.NoError(t, flywheel.UpsertPeriodic(ctx, executorOf(db), flywheel.PeriodicSpec{
 			Slug: slug, Kind: workers.ExecKind, Every: time.Minute, Active: slug != "c",
 		}))
 	}
@@ -102,7 +102,7 @@ func TestDisableOrphanSchedulesDisablesUndeclared(t *testing.T) {
 
 	require.NoError(t, disableOrphanSchedules(ctx, db, cfg))
 
-	views, err := flywheel.ListPeriodics(ctx, db)
+	views, err := flywheel.ListPeriodics(ctx, executorOf(db))
 	require.NoError(t, err)
 	active := map[string]bool{}
 	for _, v := range views {

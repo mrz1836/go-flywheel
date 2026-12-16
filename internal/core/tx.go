@@ -17,13 +17,14 @@ import (
 // and only a savepoint around it keeps the rest. inTx on the executor an outer
 // inTx handed out opens the next savepoint inside it, named by its depth.
 //
-// The executor fn receives speaks ex's dialect, binds times as ex does on
-// SQLite, and is neither a Beginner nor a TxExecutor: nothing fn calls can
-// begin a transaction of its own or end this one early. A rollback runs on a
-// context without ctx's cancellation, so a call cancelled part-way, often the
-// reason it failed, still ends what it opened. The commit, or a savepoint's
-// release, runs on ctx.
+// The executor fn receives speaks ex's dialect, binds times as text on SQLite
+// (withSQLiteTimes, which inTx applies to ex when it does not already), and is
+// neither a Beginner nor a TxExecutor: nothing fn calls can begin a transaction
+// of its own or end this one early. A rollback runs on a context without ctx's
+// cancellation, so a call cancelled part-way, often the reason it failed, still
+// ends what it opened. The commit, or a savepoint's release, runs on ctx.
 func inTx(ctx context.Context, ex Executor, fn func(Executor) error) error {
+	ex = withSQLiteTimes(ex)
 	if b, ok := ex.(Beginner); ok {
 		return inBegunTx(ctx, b, fn)
 	}
@@ -121,4 +122,35 @@ func (s *txScope) Query(ctx context.Context, sql string, args ...any) (Rows, err
 // QueryRow implements Executor.
 func (s *txScope) QueryRow(ctx context.Context, sql string, args ...any) Row {
 	return s.ex.QueryRow(ctx, sql, args...)
+}
+
+// requireBeginner refuses ex, the executor a component begins transactions of
+// its own on, when it cannot begin one: a caller's transaction, say, rather than
+// a pool. field names the field or parameter that holds it.
+func requireBeginner(field string, ex Executor) error {
+	if _, ok := ex.(Beginner); ok {
+		return nil
+	}
+	return newValidationError(field, "cannot begin a transaction: pass a pool, such as WrapSQL over a *sql.DB "+
+		"or pgxexec.Wrap over a *pgxpool.Pool, not a transaction")
+}
+
+// requireDriverBeginner refuses a built-in Driver built on an executor that
+// cannot begin a transaction: its claim, finalize and sweep each begin one. A
+// Driver of the host's own is not checked.
+func requireDriverBeginner(d Driver) error {
+	var ex Executor
+	switch drv := d.(type) {
+	case *postgresDriver:
+		ex = drv.db
+	case *sqliteDriver:
+		ex = drv.db
+	default:
+		return nil
+	}
+	if _, ok := ex.(Beginner); ok {
+		return nil
+	}
+	return newValidationError("Driver", "is built on an executor that cannot begin a transaction: "+
+		"build it on a pool, not a transaction")
 }

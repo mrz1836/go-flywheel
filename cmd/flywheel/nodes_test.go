@@ -32,7 +32,7 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 	_, db, _, err := loadAndOpen(cfg)
 	require.NoError(t, err)
 	defer closeDB(db)
-	_, err = flywheel.Enqueue(ctx, flywheel.NewClient(db), "report.daily", []byte(`{}`), flywheel.InsertOpts{})
+	_, err = flywheel.Enqueue(ctx, flywheel.NewClient(executorOf(db)), "report.daily", []byte(`{}`), flywheel.InsertOpts{})
 	require.NoError(t, err)
 
 	out, err := runRoot(ctx, "--config", cfg, "queues", "pause", "mail", "--reason", "provider outage")
@@ -48,7 +48,7 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 	assert.Equal(t, []string{"mail", "0", "0", "0", "0", "yes", cliActorLabel(), "provider", "outage"},
 		strings.Fields(lines[2]))
 
-	page, err := flywheel.ListAudit(ctx, db, flywheel.ListAuditParams{
+	page, err := flywheel.ListAudit(ctx, executorOf(db), flywheel.ListAuditParams{
 		TargetType: flywheel.AuditTargetQueue, TargetID: "mail",
 	})
 	require.NoError(t, err)
@@ -78,7 +78,7 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
-			DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: flywheel.NewRegistry(),
+			DB: executorOf(db), Driver: flywheel.NewSQLiteDriver(executorOf(db)), Registry: flywheel.NewRegistry(),
 			Queues: []string{"idle"}, Concurrency: 1, // a queue with no job, so nothing is ever in flight
 		}},
 		Version: "1.4.0", RegistryInterval: 20 * time.Millisecond,
@@ -89,7 +89,7 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 	go func() { stopped <- node.Run(nodeCtx) }()
 	var nodes []flywheel.NodeInfo
 	require.Eventually(t, func() bool {
-		nodes, err = flywheel.ListNodes(ctx, db, flywheel.ListNodesParams{})
+		nodes, err = flywheel.ListNodes(ctx, executorOf(db), flywheel.ListNodesParams{})
 		return err == nil && len(nodes) == 1
 	}, 5*time.Second, 5*time.Millisecond)
 	id := nodes[0].ID
@@ -108,7 +108,7 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 	out, err = runRoot(ctx, "--config", cfg, "nodes", "drain", id, "--reason", "retire host")
 	require.NoError(t, err)
 	assert.Equal(t, "drain requested "+id+"\n", out)
-	page, err = flywheel.ListAudit(ctx, db, flywheel.ListAuditParams{TargetType: flywheel.AuditTargetNode, TargetID: id})
+	page, err = flywheel.ListAudit(ctx, executorOf(db), flywheel.ListAuditParams{TargetType: flywheel.AuditTargetNode, TargetID: id})
 	require.NoError(t, err)
 	require.Len(t, page.Entries, 1)
 	assert.Equal(t, flywheel.AuditDrainRequested, page.Entries[0].Action)

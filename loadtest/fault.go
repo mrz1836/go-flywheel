@@ -10,7 +10,6 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"gorm.io/gorm"
 )
 
 // ErrGated is what a gated driver returns instead of reaching the database. It
@@ -202,9 +201,9 @@ func (d *gateDriver) RenewLease(
 // InsertChild delegates. It is unreachable through a decorator — see
 // timingDriver.InsertChild — so gating it would gate nothing.
 func (d *gateDriver) InsertChild(
-	ctx context.Context, tx *gorm.DB, fu flywheel.FollowUp, parentID string,
+	ctx context.Context, ex flywheel.Executor, fu flywheel.FollowUp, parentID string,
 ) error {
-	return d.inner.InsertChild(ctx, tx, fu, parentID)
+	return d.inner.InsertChild(ctx, ex, fu, parentID)
 }
 
 // Sweep reclaims expired leases unless gated.

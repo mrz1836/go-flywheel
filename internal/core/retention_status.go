@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
-	"gorm.io/gorm"
 )
 
 // RetentionStatusRow is what one retention rule, or the default age, keeps and
@@ -51,7 +50,7 @@ type RetentionStatusRow struct {
 // terminal state's range of jobs_finished that each row needs, twice: an
 // operator's read, not one to poll.
 func RetentionStatus(
-	ctx context.Context, db *gorm.DB, maxAge time.Duration, rules []RetentionRule,
+	ctx context.Context, db Executor, maxAge time.Duration, rules []RetentionRule,
 ) ([]RetentionStatusRow, error) {
 	if maxAge <= 0 {
 		return nil, newValidationError("max_age", "must be positive")
@@ -64,10 +63,7 @@ func RetentionStatus(
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: retention status: %w", err)
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: retention status: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	// The row each job falls to, as the pass's CASE picks its cutoff.
 	rowOf := func(a *sqlArgs) string {
 		return retentionCase(a, rules, func(_ *sqlArgs, i int) string { return strconv.Itoa(i) },

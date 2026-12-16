@@ -1,6 +1,27 @@
 // Package flywheel is a durable, transactional background-job runtime for
 // Postgres and SQLite.
 //
+// # The database
+//
+// Every call that reaches the database takes an Executor: a small interface
+// over a connection pool or a transaction, which docs/DATABASE.md describes.
+// Wrap the handle you already have:
+//
+//   - pgx: pgxexec.Wrap(pool), or pgxexec.Wrap(tx) inside a pgx transaction.
+//   - database/sql: WrapSQL(db), or, inside a transaction, WrapSQL(tx) with
+//     WithDialect(DialectOfDB(db)) on SQLite, since a *sql.Tx cannot report its
+//     driver.
+//   - GORM: its connection pool, WrapSQL(sqlDB) with sqlDB, _ := gdb.DB(); inside
+//     a GORM transaction, WrapSQL(tx.Statement.ConnPool), with
+//     WithDialect(DialectSQLite) on SQLite. The statements go to GORM's pool,
+//     not through GORM, so its logger, callbacks and plugins do not see them.
+//
+// Handed your transaction, a call joins it: a job inserted on it exists if and
+// only if your transaction commits, and a control that needs a transaction of
+// its own opens a savepoint in yours. A Runner, a Scheduler, a Node and a
+// DBLimiter begin transactions of their own on every claim, sweep or acquire,
+// so they take a pool, and refuse a transaction when they are built.
+//
 // This package is a thin, API-stable facade over the implementation in
 // internal/core. Every exported symbol below is a type alias, a re-exported
 // sentinel, or a forwarding function, so a consumer imports
@@ -19,7 +40,6 @@ import (
 	core "github.com/mrz1836/go-flywheel/internal/core"
 	node "github.com/mrz1836/go-flywheel/internal/node"
 	"github.com/mrz1836/go-foundation/testutil/httpfake"
-	"gorm.io/gorm"
 )
 
 // Generic type aliases. Go 1.24+ generic aliases make a consumer's Job[A] and
@@ -387,19 +407,19 @@ func ActorFrom(ctx context.Context) (Actor, bool) {
 	return core.ActorFrom(ctx)
 }
 
-func Anomalies(ctx context.Context, db *gorm.DB, p AnomalyParams) ([]Anomaly, error) {
+func Anomalies(ctx context.Context, db Executor, p AnomalyParams) ([]Anomaly, error) {
 	return core.Anomalies(ctx, db, p)
 }
 
-func BackfillRunFinishes(ctx context.Context, db *gorm.DB) (int64, error) {
+func BackfillRunFinishes(ctx context.Context, db Executor) (int64, error) {
 	return core.BackfillRunFinishes(ctx, db)
 }
 
-func Baselines(ctx context.Context, db *gorm.DB, window time.Duration) ([]Baseline, error) {
+func Baselines(ctx context.Context, db Executor, window time.Duration) ([]Baseline, error) {
 	return core.Baselines(ctx, db, window)
 }
 
-func BulkJobs(ctx context.Context, db *gorm.DB, spec BulkSpec) (BulkResult, error) {
+func BulkJobs(ctx context.Context, db Executor, spec BulkSpec) (BulkResult, error) {
 	return core.BulkJobs(ctx, db, spec)
 }
 
@@ -407,39 +427,39 @@ func Cancel(err error) error {
 	return core.Cancel(err)
 }
 
-func CancelByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
+func CancelByParent(ctx context.Context, db Executor, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
 	return core.CancelByParent(ctx, db, parentJobID, opts)
 }
 
-func CancelJob(ctx context.Context, db *gorm.DB, id string) error {
+func CancelJob(ctx context.Context, db Executor, id string) error {
 	return core.CancelJob(ctx, db, id)
 }
 
-func ChildOutputs(ctx context.Context, db *gorm.DB, parentJobID string, p ListRunsParams) ([]ChildOutput, error) {
+func ChildOutputs(ctx context.Context, db Executor, parentJobID string, p ListRunsParams) ([]ChildOutput, error) {
 	return core.ChildOutputs(ctx, db, parentJobID, p)
 }
 
-func ChildOutputsWithOptions(ctx context.Context, db *gorm.DB, parentJobID string, opts ChildOutputsOpts) ([]ChildOutput, error) {
+func ChildOutputsWithOptions(ctx context.Context, db Executor, parentJobID string, opts ChildOutputsOpts) ([]ChildOutput, error) {
 	return core.ChildOutputsWithOptions(ctx, db, parentJobID, opts)
 }
 
-func CountActiveByKind(ctx context.Context, db *gorm.DB) ([]ActiveCount, error) {
+func CountActiveByKind(ctx context.Context, db Executor) ([]ActiveCount, error) {
 	return core.CountActiveByKind(ctx, db)
 }
 
-func CountActiveJobs(ctx context.Context, db *gorm.DB) (int64, error) {
+func CountActiveJobs(ctx context.Context, db Executor) (int64, error) {
 	return core.CountActiveJobs(ctx, db)
 }
 
-func CountJobs(ctx context.Context, db *gorm.DB, q JobQuery) (JobCount, error) {
+func CountJobs(ctx context.Context, db Executor, q JobQuery) (JobCount, error) {
 	return core.CountJobs(ctx, db, q)
 }
 
-func CountJobsWithOptions(ctx context.Context, db *gorm.DB, q JobQuery, opts CountOpts) (JobCount, error) {
+func CountJobsWithOptions(ctx context.Context, db Executor, q JobQuery, opts CountOpts) (JobCount, error) {
 	return core.CountJobsWithOptions(ctx, db, q, opts)
 }
 
-func CountRuns(ctx context.Context, db *gorm.DB) (int64, error) {
+func CountRuns(ctx context.Context, db Executor) (int64, error) {
 	return core.CountRuns(ctx, db)
 }
 
@@ -447,27 +467,27 @@ func DefaultHTTPDoer() HTTPDoer {
 	return core.DefaultHTTPDoer()
 }
 
-func DeleteAuditEntries(ctx context.Context, db *gorm.DB, olderThan time.Time) (int64, error) {
+func DeleteAuditEntries(ctx context.Context, db Executor, olderThan time.Time) (int64, error) {
 	return core.DeleteAuditEntries(ctx, db, olderThan)
 }
 
-func DeleteAuditEntriesWithOptions(ctx context.Context, db *gorm.DB, olderThan time.Time, opts RetentionOpts) (int64, error) {
+func DeleteAuditEntriesWithOptions(ctx context.Context, db Executor, olderThan time.Time, opts RetentionOpts) (int64, error) {
 	return core.DeleteAuditEntriesWithOptions(ctx, db, olderThan, opts)
 }
 
-func DeleteFinishedJobs(ctx context.Context, db *gorm.DB, olderThan time.Time) (int64, error) {
+func DeleteFinishedJobs(ctx context.Context, db Executor, olderThan time.Time) (int64, error) {
 	return core.DeleteFinishedJobs(ctx, db, olderThan)
 }
 
-func DeleteFinishedJobsWithOptions(ctx context.Context, db *gorm.DB, olderThan time.Time, opts RetentionOpts) (int64, error) {
+func DeleteFinishedJobsWithOptions(ctx context.Context, db Executor, olderThan time.Time, opts RetentionOpts) (int64, error) {
 	return core.DeleteFinishedJobsWithOptions(ctx, db, olderThan, opts)
 }
 
-func DeleteJob(ctx context.Context, db *gorm.DB, id string) error {
+func DeleteJob(ctx context.Context, db Executor, id string) error {
 	return core.DeleteJob(ctx, db, id)
 }
 
-func DeletePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
+func DeletePeriodic(ctx context.Context, db Executor, slug string) error {
 	return core.DeletePeriodic(ctx, db, slug)
 }
 
@@ -479,7 +499,7 @@ func ErrorFingerprint(kind string, class ErrorClass, message string) string {
 	return core.ErrorFingerprint(kind, class, message)
 }
 
-func ErrorGroups(ctx context.Context, db *gorm.DB, p ErrorGroupsParams) (ErrorGroupsResult, error) {
+func ErrorGroups(ctx context.Context, db Executor, p ErrorGroupsParams) (ErrorGroupsResult, error) {
 	return core.ErrorGroups(ctx, db, p)
 }
 
@@ -487,15 +507,15 @@ func ExplorerIndexSet(dialect string) ([]Index, error) {
 	return core.ExplorerIndexSet(dialect)
 }
 
-func FindJob(ctx context.Context, db *gorm.DB, id string) (JobView, error) {
+func FindJob(ctx context.Context, db Executor, id string) (JobView, error) {
 	return core.FindJob(ctx, db, id)
 }
 
-func GetJob(ctx context.Context, db *gorm.DB, id string) (JobDetail, error) {
+func GetJob(ctx context.Context, db Executor, id string) (JobDetail, error) {
 	return core.GetJob(ctx, db, id)
 }
 
-func GetJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts GetJobOpts) (JobDetail, error) {
+func GetJobWithOptions(ctx context.Context, db Executor, id string, opts GetJobOpts) (JobDetail, error) {
 	return core.GetJobWithOptions(ctx, db, id, opts)
 }
 
@@ -517,43 +537,43 @@ func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpt
 	return core.InsertMany(ctx, c, items, opts)
 }
 
-func InspectIndexes(ctx context.Context, db *gorm.DB) ([]IndexDrift, error) {
+func InspectIndexes(ctx context.Context, db Executor) ([]IndexDrift, error) {
 	return core.InspectIndexes(ctx, db)
 }
 
-func InspectIndexesWithOptions(ctx context.Context, db *gorm.DB, opts InspectIndexOpts) ([]IndexDrift, error) {
+func InspectIndexesWithOptions(ctx context.Context, db Executor, opts InspectIndexOpts) ([]IndexDrift, error) {
 	return core.InspectIndexesWithOptions(ctx, db, opts)
 }
 
-func InspectSchema(ctx context.Context, db *gorm.DB) ([]SchemaDrift, error) {
+func InspectSchema(ctx context.Context, db Executor) ([]SchemaDrift, error) {
 	return core.InspectSchema(ctx, db)
 }
 
-func InspectSchemaWithOptions(ctx context.Context, db *gorm.DB, opts InspectSchemaOpts) ([]SchemaDrift, error) {
+func InspectSchemaWithOptions(ctx context.Context, db Executor, opts InspectSchemaOpts) ([]SchemaDrift, error) {
 	return core.InspectSchemaWithOptions(ctx, db, opts)
 }
 
-func InspectStorageParameters(ctx context.Context, db *gorm.DB) ([]StorageParameterDrift, error) {
+func InspectStorageParameters(ctx context.Context, db Executor) ([]StorageParameterDrift, error) {
 	return core.InspectStorageParameters(ctx, db)
 }
 
-func InstallIndexes(ctx context.Context, db *gorm.DB) error {
+func InstallIndexes(ctx context.Context, db Executor) error {
 	return core.InstallIndexes(ctx, db)
 }
 
-func InstallIndexesWithOptions(ctx context.Context, db *gorm.DB, opts IndexOpts) error {
+func InstallIndexesWithOptions(ctx context.Context, db Executor, opts IndexOpts) error {
 	return core.InstallIndexesWithOptions(ctx, db, opts)
 }
 
-func InstallStorageParameters(ctx context.Context, db *gorm.DB) error {
+func InstallStorageParameters(ctx context.Context, db Executor) error {
 	return core.InstallStorageParameters(ctx, db)
 }
 
-func JobTree(ctx context.Context, db *gorm.DB, rootJobID string, p JobTreeParams) (JobTreeResult, error) {
+func JobTree(ctx context.Context, db Executor, rootJobID string, p JobTreeParams) (JobTreeResult, error) {
 	return core.JobTree(ctx, db, rootJobID, p)
 }
 
-func LatestRun(ctx context.Context, db *gorm.DB, jobID string) (JobRunView, bool, error) {
+func LatestRun(ctx context.Context, db Executor, jobID string) (JobRunView, bool, error) {
 	return core.LatestRun(ctx, db, jobID)
 }
 
@@ -562,67 +582,67 @@ func LatestRun(ctx context.Context, db *gorm.DB, jobID string) (JobRunView, bool
 // Deprecated: ListActiveByKind is unbounded by contract and returns args; use
 // InsertOpts.UniqueActiveKey, which answers the same question with one index
 // probe.
-func ListActiveByKind(ctx context.Context, db *gorm.DB, kind string) ([]JobArgsView, error) {
+func ListActiveByKind(ctx context.Context, db Executor, kind string) ([]JobArgsView, error) {
 	return core.ListActiveByKind(ctx, db, kind) //nolint:staticcheck // forwards a deprecated function under its own deprecation
 }
 
-func ListAudit(ctx context.Context, db *gorm.DB, p ListAuditParams) (AuditPage, error) {
+func ListAudit(ctx context.Context, db Executor, p ListAuditParams) (AuditPage, error) {
 	return core.ListAudit(ctx, db, p)
 }
 
-func ListChildren(ctx context.Context, db *gorm.DB, parentJobID string, p ListChildrenParams) (JobPage, error) {
+func ListChildren(ctx context.Context, db Executor, parentJobID string, p ListChildrenParams) (JobPage, error) {
 	return core.ListChildren(ctx, db, parentJobID, p)
 }
 
-func ListFinished(ctx context.Context, db *gorm.DB, p ListFinishedParams) ([]JobView, error) {
+func ListFinished(ctx context.Context, db Executor, p ListFinishedParams) ([]JobView, error) {
 	return core.ListFinished(ctx, db, p)
 }
 
-func ListJobs(ctx context.Context, db *gorm.DB, p ListJobsParams) ([]JobView, error) {
+func ListJobs(ctx context.Context, db Executor, p ListJobsParams) ([]JobView, error) {
 	return core.ListJobs(ctx, db, p)
 }
 
-func ListKinds(ctx context.Context, db *gorm.DB) ([]KindRecord, error) {
+func ListKinds(ctx context.Context, db Executor) ([]KindRecord, error) {
 	return core.ListKinds(ctx, db)
 }
 
-func ListLimiters(ctx context.Context, db *gorm.DB) ([]LimiterInfo, error) {
+func ListLimiters(ctx context.Context, db Executor) ([]LimiterInfo, error) {
 	return core.ListLimiters(ctx, db)
 }
 
-func ListNodeStarts(ctx context.Context, db *gorm.DB, p NodeStartsParams) (NodeStartsPage, error) {
+func ListNodeStarts(ctx context.Context, db Executor, p NodeStartsParams) (NodeStartsPage, error) {
 	return core.ListNodeStarts(ctx, db, p)
 }
 
-func ListNodes(ctx context.Context, db *gorm.DB, p ListNodesParams) ([]NodeInfo, error) {
+func ListNodes(ctx context.Context, db Executor, p ListNodesParams) ([]NodeInfo, error) {
 	return core.ListNodes(ctx, db, p)
 }
 
-func ListPeriodics(ctx context.Context, db *gorm.DB) ([]PeriodicView, error) {
+func ListPeriodics(ctx context.Context, db Executor) ([]PeriodicView, error) {
 	return core.ListPeriodics(ctx, db)
 }
 
-func ListQueues(ctx context.Context, db *gorm.DB) ([]QueueInfo, error) {
+func ListQueues(ctx context.Context, db Executor) ([]QueueInfo, error) {
 	return core.ListQueues(ctx, db)
 }
 
-func ListRunFinishes(ctx context.Context, db *gorm.DB, p ListRunFinishesParams) (RunFinishPage, error) {
+func ListRunFinishes(ctx context.Context, db Executor, p ListRunFinishesParams) (RunFinishPage, error) {
 	return core.ListRunFinishes(ctx, db, p)
 }
 
-func ListRunLogs(ctx context.Context, db *gorm.DB, runID string, p ListRunLogsParams) ([]RunLogLine, error) {
+func ListRunLogs(ctx context.Context, db Executor, runID string, p ListRunLogsParams) ([]RunLogLine, error) {
 	return core.ListRunLogs(ctx, db, runID, p)
 }
 
-func ListRunning(ctx context.Context, db *gorm.DB, p ListRunningParams) ([]RunningJob, error) {
+func ListRunning(ctx context.Context, db Executor, p ListRunningParams) ([]RunningJob, error) {
 	return core.ListRunning(ctx, db, p)
 }
 
-func ListRuns(ctx context.Context, db *gorm.DB, jobID string, p ListRunsParams) ([]JobRunView, error) {
+func ListRuns(ctx context.Context, db Executor, jobID string, p ListRunsParams) ([]JobRunView, error) {
 	return core.ListRuns(ctx, db, jobID, p)
 }
 
-func Migrate(db *gorm.DB) error {
+func Migrate(db Executor) error {
 	return core.Migrate(db)
 }
 
@@ -633,7 +653,7 @@ func Migrations(dialect string) (fs.FS, error) {
 	return core.Migrations(dialect)
 }
 
-func MigrateWithOptions(db *gorm.DB, opts MigrateOpts) error {
+func MigrateWithOptions(db Executor, opts MigrateOpts) error {
 	return core.MigrateWithOptions(db, opts)
 }
 
@@ -648,15 +668,15 @@ func Models() []any {
 	return core.Models() //nolint:staticcheck // forwards a deprecated function under its own deprecation
 }
 
-func NewClient(writeDB *gorm.DB) *Client {
-	return core.NewClient(writeDB)
+func NewClient(db Executor) *Client {
+	return core.NewClient(db)
 }
 
-func NewClientWithOptions(writeDB *gorm.DB, opts ClientOpts) *Client {
-	return core.NewClientWithOptions(writeDB, opts)
+func NewClientWithOptions(db Executor, opts ClientOpts) *Client {
+	return core.NewClientWithOptions(db, opts)
 }
 
-func NewDBLimiter(db *gorm.DB, cfg DBLimiterConfig) (*DBLimiter, error) {
+func NewDBLimiter(db Executor, cfg DBLimiterConfig) (*DBLimiter, error) {
 	return core.NewDBLimiter(db, cfg)
 }
 
@@ -668,11 +688,11 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	return node.NewNode(cfg)
 }
 
-func NewPostgresDriver(db *gorm.DB) Driver {
+func NewPostgresDriver(db Executor) Driver {
 	return core.NewPostgresDriver(db)
 }
 
-func NewPostgresDriverWithOptions(db *gorm.DB, opts DriverOpts) Driver {
+func NewPostgresDriverWithOptions(db Executor, opts DriverOpts) Driver {
 	return core.NewPostgresDriverWithOptions(db, opts)
 }
 
@@ -684,15 +704,15 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	return core.NewRunner(cfg)
 }
 
-func NewSQLiteDriver(db *gorm.DB) Driver {
+func NewSQLiteDriver(db Executor) Driver {
 	return core.NewSQLiteDriver(db)
 }
 
-func NewSQLiteDriverWithOptions(db *gorm.DB, opts SQLiteOpts) (Driver, error) {
+func NewSQLiteDriverWithOptions(db Executor, opts SQLiteOpts) (Driver, error) {
 	return core.NewSQLiteDriverWithOptions(db, opts)
 }
 
-func NewScheduler(db *gorm.DB, client *Client) (*Scheduler, error) {
+func NewScheduler(db Executor, client *Client) (*Scheduler, error) {
 	return core.NewScheduler(db, client)
 }
 
@@ -716,31 +736,31 @@ func NormalizeErrorMessage(message string) string {
 	return core.NormalizeErrorMessage(message)
 }
 
-func NormalizeRunTimestamps(ctx context.Context, db *gorm.DB) (int64, error) {
+func NormalizeRunTimestamps(ctx context.Context, db Executor) (int64, error) {
 	return core.NormalizeRunTimestamps(ctx, db)
 }
 
-func Overview(ctx context.Context, db *gorm.DB, p OverviewParams) (JobsOverview, error) {
+func Overview(ctx context.Context, db Executor, p OverviewParams) (JobsOverview, error) {
 	return core.Overview(ctx, db, p)
 }
 
-func PauseByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
+func PauseByParent(ctx context.Context, db Executor, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
 	return core.PauseByParent(ctx, db, parentJobID, opts)
 }
 
-func PauseJob(ctx context.Context, db *gorm.DB, id string) error {
+func PauseJob(ctx context.Context, db Executor, id string) error {
 	return core.PauseJob(ctx, db, id)
 }
 
-func PausePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
+func PausePeriodic(ctx context.Context, db Executor, slug string) error {
 	return core.PausePeriodic(ctx, db, slug)
 }
 
-func PauseQueue(ctx context.Context, db *gorm.DB, queue string) error {
+func PauseQueue(ctx context.Context, db Executor, queue string) error {
 	return core.PauseQueue(ctx, db, queue)
 }
 
-func PeriodicHistory(ctx context.Context, db *gorm.DB, slug string) ([]PeriodicFire, error) {
+func PeriodicHistory(ctx context.Context, db Executor, slug string) ([]PeriodicFire, error) {
 	return core.PeriodicHistory(ctx, db, slug)
 }
 
@@ -766,101 +786,101 @@ func Permanent(err error) error {
 	return core.Permanent(err)
 }
 
-func Progress(ctx context.Context, db *gorm.DB, parentJobID string) (BatchProgress, error) {
+func Progress(ctx context.Context, db Executor, parentJobID string) (BatchProgress, error) {
 	return core.Progress(ctx, db, parentJobID)
 }
 
-func ProgressByKind(ctx context.Context, db *gorm.DB, kinds []string) (map[string]BatchProgress, error) {
+func ProgressByKind(ctx context.Context, db Executor, kinds []string) (map[string]BatchProgress, error) {
 	return core.ProgressByKind(ctx, db, kinds)
 }
 
-func ProgressMany(ctx context.Context, db *gorm.DB, parentJobIDs []string) (map[string]BatchProgress, error) {
+func ProgressMany(ctx context.Context, db Executor, parentJobIDs []string) (map[string]BatchProgress, error) {
 	return core.ProgressMany(ctx, db, parentJobIDs)
 }
 
-func PublishKinds(ctx context.Context, db *gorm.DB, reg *Registry) error {
+func PublishKinds(ctx context.Context, db Executor, reg *Registry) error {
 	return core.PublishKinds(ctx, db, reg)
 }
 
-func PublishKindsWithOptions(ctx context.Context, db *gorm.DB, reg *Registry, opts PublishKindsOpts) error {
+func PublishKindsWithOptions(ctx context.Context, db Executor, reg *Registry, opts PublishKindsOpts) error {
 	return core.PublishKindsWithOptions(ctx, db, reg, opts)
 }
 
-func QueryJobs(ctx context.Context, db *gorm.DB, q JobQuery) (JobPage, error) {
+func QueryJobs(ctx context.Context, db Executor, q JobQuery) (JobPage, error) {
 	return core.QueryJobs(ctx, db, q)
 }
 
-func QueueDepthHistory(ctx context.Context, db *gorm.DB, p QueueHistoryParams) ([]QueueDepthPoint, error) {
+func QueueDepthHistory(ctx context.Context, db Executor, p QueueHistoryParams) ([]QueueDepthPoint, error) {
 	return core.QueueDepthHistory(ctx, db, p)
 }
 
-func QueueDepths(ctx context.Context, db *gorm.DB) ([]QueueDepth, error) {
+func QueueDepths(ctx context.Context, db Executor) ([]QueueDepth, error) {
 	return core.QueueDepths(ctx, db)
 }
 
-func RebuildStats(ctx context.Context, db *gorm.DB, opts RebuildOpts) (RebuildResult, error) {
+func RebuildStats(ctx context.Context, db Executor, opts RebuildOpts) (RebuildResult, error) {
 	return core.RebuildStats(ctx, db, opts)
 }
 
-func RecentFailures(ctx context.Context, db *gorm.DB, p RecentFailuresParams) ([]FailureView, error) {
+func RecentFailures(ctx context.Context, db Executor, p RecentFailuresParams) ([]FailureView, error) {
 	return core.RecentFailures(ctx, db, p)
 }
 
-func Replay(ctx context.Context, db *gorm.DB, opts ReplayOpts) (ScopeResult, error) {
+func Replay(ctx context.Context, db Executor, opts ReplayOpts) (ScopeResult, error) {
 	return core.Replay(ctx, db, opts)
 }
 
-func ReplayByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts ReplayOpts) (ScopeResult, error) {
+func ReplayByParent(ctx context.Context, db Executor, parentJobID string, opts ReplayOpts) (ScopeResult, error) {
 	return core.ReplayByParent(ctx, db, parentJobID, opts)
 }
 
-func RequestDrain(ctx context.Context, db *gorm.DB, nodeID string) error {
+func RequestDrain(ctx context.Context, db Executor, nodeID string) error {
 	return core.RequestDrain(ctx, db, nodeID)
 }
 
-func RescheduleJob(ctx context.Context, db *gorm.DB, id string, at time.Time) error {
+func RescheduleJob(ctx context.Context, db Executor, id string, at time.Time) error {
 	return core.RescheduleJob(ctx, db, id, at)
 }
 
-func ResumeByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
+func ResumeByParent(ctx context.Context, db Executor, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
 	return core.ResumeByParent(ctx, db, parentJobID, opts)
 }
 
-func ResumeJob(ctx context.Context, db *gorm.DB, id string) error {
+func ResumeJob(ctx context.Context, db Executor, id string) error {
 	return core.ResumeJob(ctx, db, id)
 }
 
-func ResumePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
+func ResumePeriodic(ctx context.Context, db Executor, slug string) error {
 	return core.ResumePeriodic(ctx, db, slug)
 }
 
-func ResumeQueue(ctx context.Context, db *gorm.DB, queue string) error {
+func ResumeQueue(ctx context.Context, db Executor, queue string) error {
 	return core.ResumeQueue(ctx, db, queue)
 }
 
-func RetentionStatus(ctx context.Context, db *gorm.DB, maxAge time.Duration, rules []RetentionRule) ([]RetentionStatusRow, error) {
+func RetentionStatus(ctx context.Context, db Executor, maxAge time.Duration, rules []RetentionRule) ([]RetentionStatusRow, error) {
 	return core.RetentionStatus(ctx, db, maxAge, rules)
 }
 
-func RetryJob(ctx context.Context, db *gorm.DB, id string) error {
+func RetryJob(ctx context.Context, db Executor, id string) error {
 	return core.RetryJob(ctx, db, id)
 }
 
-func RetryJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts RetryOpts) error {
+func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts RetryOpts) error {
 	return core.RetryJobWithOptions(ctx, db, id, opts)
 }
 
-func SampleQueueHealth(ctx context.Context, db *gorm.DB) (QueueHealth, error) {
+func SampleQueueHealth(ctx context.Context, db Executor) (QueueHealth, error) {
 	return core.SampleQueueHealth(ctx, db)
 }
 
-func SampleQueueHealthWithOptions(ctx context.Context, db *gorm.DB, opts QueueHealthOpts) (QueueHealth, error) {
+func SampleQueueHealthWithOptions(ctx context.Context, db Executor, opts QueueHealthOpts) (QueueHealth, error) {
 	return core.SampleQueueHealthWithOptions(ctx, db, opts)
 }
 
 // SchemaDiff returns the statements that bring db's copy of the runtime's tables
 // to what the first schema file builds, without running them.
-func SchemaDiff(ctx context.Context, db *gorm.DB) ([]string, error) {
+func SchemaDiff(ctx context.Context, db Executor) ([]string, error) {
 	return core.SchemaDiff(ctx, db)
 }
 
@@ -870,33 +890,33 @@ func SchemaSQL(dialect string) (string, error) {
 	return core.SchemaSQL(dialect)
 }
 
-func SchemaVersion(ctx context.Context, db *gorm.DB) (int, error) {
+func SchemaVersion(ctx context.Context, db Executor) (int, error) {
 	return core.SchemaVersion(ctx, db)
 }
 
 // SeedRun writes one job_runs row and returns its id, on RunSeed.Exec or
 // RunSeed.Tx when set (db may then be nil), else on db.
-func SeedRun(ctx context.Context, db *gorm.DB, seed RunSeed) (string, error) {
+func SeedRun(ctx context.Context, db Executor, seed RunSeed) (string, error) {
 	return core.SeedRun(ctx, db, seed)
 }
 
-func SetJobPriority(ctx context.Context, db *gorm.DB, id string, priority int) error {
+func SetJobPriority(ctx context.Context, db Executor, id string, priority int) error {
 	return core.SetJobPriority(ctx, db, id, priority)
 }
 
-func SetLimiterBudget(ctx context.Context, db *gorm.DB, resource string, b LimiterBudget) error {
+func SetLimiterBudget(ctx context.Context, db Executor, resource string, b LimiterBudget) error {
 	return core.SetLimiterBudget(ctx, db, resource, b)
 }
 
-func SetPeriodicActive(ctx context.Context, db *gorm.DB, slug string, active bool) error {
+func SetPeriodicActive(ctx context.Context, db Executor, slug string, active bool) error {
 	return core.SetPeriodicActive(ctx, db, slug, active)
 }
 
-func SetQueueConcurrency(ctx context.Context, db *gorm.DB, queue string, n *int) error {
+func SetQueueConcurrency(ctx context.Context, db Executor, queue string, n *int) error {
 	return core.SetQueueConcurrency(ctx, db, queue, n)
 }
 
-func SlowRuns(ctx context.Context, db *gorm.DB, p SlowRunsParams) ([]JobRunView, error) {
+func SlowRuns(ctx context.Context, db Executor, p SlowRunsParams) ([]JobRunView, error) {
 	return core.SlowRuns(ctx, db, p)
 }
 
@@ -904,11 +924,11 @@ func Snooze(d time.Duration) error {
 	return core.Snooze(d)
 }
 
-func Stats(ctx context.Context, db *gorm.DB, p StatsParams) (StatsResult, error) {
+func Stats(ctx context.Context, db Executor, p StatsParams) (StatsResult, error) {
 	return core.Stats(ctx, db, p)
 }
 
-func StatsSeries(ctx context.Context, db *gorm.DB, p SeriesParams) ([]StatsPoint, error) {
+func StatsSeries(ctx context.Context, db Executor, p SeriesParams) ([]StatsPoint, error) {
 	return core.StatsSeries(ctx, db, p)
 }
 
@@ -928,15 +948,15 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 	return core.TriggerPeriodic(ctx, c, slug)
 }
 
-func UpsertPeriodic(ctx context.Context, db *gorm.DB, spec PeriodicSpec) error {
+func UpsertPeriodic(ctx context.Context, db Executor, spec PeriodicSpec) error {
 	return core.UpsertPeriodic(ctx, db, spec)
 }
 
-func WaitForJob(ctx context.Context, db *gorm.DB, id string) (JobView, error) {
+func WaitForJob(ctx context.Context, db Executor, id string) (JobView, error) {
 	return core.WaitForJob(ctx, db, id)
 }
 
-func WaitForJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts WaitOpts) (JobView, error) {
+func WaitForJobWithOptions(ctx context.Context, db Executor, id string, opts WaitOpts) (JobView, error) {
 	return core.WaitForJobWithOptions(ctx, db, id, opts)
 }
 

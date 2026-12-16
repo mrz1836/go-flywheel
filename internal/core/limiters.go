@@ -9,7 +9,6 @@ import (
 
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
 )
 
 // LimiterInfo is one shared limiter resource's state, read from the tables a
@@ -44,15 +43,12 @@ type LimiterInfo struct {
 // no bucket, so it is not listed.
 // It costs three reads: the buckets, one grouped sum of their live holds, and
 // one ordered single-row read per held resource for its soonest expiry.
-func ListLimiters(ctx context.Context, db *gorm.DB) ([]LimiterInfo, error) {
+func ListLimiters(ctx context.Context, db Executor) ([]LimiterInfo, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: ListLimiters: db is nil")
 	}
 	now := clock.ClockFrom(ctx).Now(ctx)
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: ListLimiters: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 
 	var a sqlArgs
 	buckets, err := queryLimiterBuckets(ctx, ex, "SELECT resource, tokens, updated_at, max_concurrent_override, "+

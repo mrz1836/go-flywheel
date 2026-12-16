@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // defaultMaxArgsBytes is the args bound of the zero GetJobOpts.
@@ -79,7 +77,7 @@ type GetJobOpts struct {
 
 // GetJob returns one job in full: GetJobWithOptions with the zero GetJobOpts,
 // which loads args of up to 1 MiB.
-func GetJob(ctx context.Context, db *gorm.DB, id string) (JobDetail, error) {
+func GetJob(ctx context.Context, db Executor, id string) (JobDetail, error) {
 	return GetJobWithOptions(ctx, db, id, GetJobOpts{})
 }
 
@@ -96,15 +94,12 @@ func GetJob(ctx context.Context, db *gorm.DB, id string) (JobDetail, error) {
 // It is two keyed reads through db as given, with no transaction of its own:
 // the job by primary key, then its run by (job_id, attempt). A host that needs
 // the two consistent on a lagging replica passes a transaction.
-func GetJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts GetJobOpts) (JobDetail, error) {
+func GetJobWithOptions(ctx context.Context, db Executor, id string, opts GetJobOpts) (JobDetail, error) {
 	bound := opts.MaxArgsBytes
 	if bound == 0 {
 		bound = defaultMaxArgsBytes
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return JobDetail{}, fmt.Errorf("flywheel: get job: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	length := argsLengthSQL(dialectOf(ex))
 	query := "SELECT " + jobViewSelect + ", metadata, unique_key, unique_active_key, timeout_ms, leased_until, " +

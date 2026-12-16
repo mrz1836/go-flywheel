@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // AuditOrder is the order ListAudit reads entries in.
@@ -80,7 +78,7 @@ const defaultAuditLimit = 50
 // Cursor that is malformed or was issued for the other order (cursor). It reads
 // with one statement on db: a target's history is served by the job_audit_target
 // index, and the feed by job_audit_created.
-func ListAudit(ctx context.Context, db *gorm.DB, p ListAuditParams) (AuditPage, error) {
+func ListAudit(ctx context.Context, db Executor, p ListAuditParams) (AuditPage, error) {
 	if db == nil {
 		return AuditPage{}, errors.New("flywheel: ListAudit: db is nil")
 	}
@@ -96,10 +94,7 @@ func ListAudit(ctx context.Context, db *gorm.DB, p ListAuditParams) (AuditPage, 
 		limit = MaxReadLimit
 	}
 
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return AuditPage{}, fmt.Errorf("flywheel: list audit: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	var (
 		a     sqlArgs
 		conds []string

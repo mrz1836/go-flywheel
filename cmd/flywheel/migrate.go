@@ -41,20 +41,20 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 			defer closeDB(db)
 
 			ctx := cmd.Context()
-			before, err := flywheel.SchemaVersion(ctx, db)
+			before, err := flywheel.SchemaVersion(ctx, executorOf(db))
 			if err != nil {
 				return fmt.Errorf("migrate: inspect schema: %w", err)
 			}
-			gaps, err := flywheel.InspectSchema(ctx, db)
+			gaps, err := flywheel.InspectSchema(ctx, executorOf(db))
 			if err != nil {
 				return fmt.Errorf("migrate: inspect schema: %w", err)
 			}
-			if err := flywheel.MigrateWithOptions(db, flywheel.MigrateOpts{
+			if err := flywheel.MigrateWithOptions(executorOf(db), flywheel.MigrateOpts{
 				Concurrently: concurrently, LockTimeout: lockTimeout,
 			}); err != nil {
 				return fmt.Errorf("migrate: %w", err)
 			}
-			after, err := flywheel.SchemaVersion(ctx, db)
+			after, err := flywheel.SchemaVersion(ctx, executorOf(db))
 			if err != nil {
 				return fmt.Errorf("migrate: read the schema version: %w", err)
 			}
@@ -93,7 +93,7 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 // moments a database is busiest. An operator who wants the bound runs `flywheel
 // migrate --lock-timeout` before the deploy, as the upgrade runbook says.
 func migrateOnStart(db *gorm.DB) error {
-	return flywheel.MigrateWithOptions(db, flywheel.MigrateOpts{Concurrently: true})
+	return flywheel.MigrateWithOptions(executorOf(db), flywheel.MigrateOpts{Concurrently: true})
 }
 
 // adopted reports whether a migration adopted a database an earlier release

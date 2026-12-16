@@ -253,8 +253,9 @@ func (w writeTarget) run(ctx context.Context, fn func(Executor) error) error {
 // gets a transaction per call, and any other executor — the caller's
 // transaction — is written on directly. Else tx, the caller's GORM handle, is
 // written on directly through the bridge. Else db, the client's connection, gets
-// a transaction per call (inTx). Refusing both exec and tx is the caller's job.
-func writeTargetFor(exec Executor, tx, db *gorm.DB) (writeTarget, error) {
+// a transaction per call (inTx: a savepoint when db is a transaction). Refusing
+// both exec and tx is the caller's job.
+func writeTargetFor(exec Executor, tx *gorm.DB, db Executor) (writeTarget, error) {
 	if exec != nil {
 		exec = withSQLiteTimes(exec)
 		if _, ok := exec.(Beginner); ok {
@@ -269,11 +270,8 @@ func writeTargetFor(exec Executor, tx, db *gorm.DB) (writeTarget, error) {
 		}
 		return writeTarget{ex: ex}, nil
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return writeTarget{}, err
-	}
-	return writeTarget{ex: ex, inTx: txEach(ex)}, nil
+	db = withSQLiteTimes(db)
+	return writeTarget{ex: db, inTx: txEach(db)}, nil
 }
 
 // nameHolders fills existing[i], for each skipped row i, with the id of the job

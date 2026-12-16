@@ -105,7 +105,7 @@ type RunSeed struct {
 //
 // A seeded run that finishes in an hour the stats rollup has already closed is
 // not in that hour's rollup until RebuildStats covers it.
-func SeedRun(ctx context.Context, db *gorm.DB, seed RunSeed) (string, error) {
+func SeedRun(ctx context.Context, db Executor, seed RunSeed) (string, error) {
 	if seed.JobID == "" {
 		return "", newValidationError("job_id", "is required")
 	}
