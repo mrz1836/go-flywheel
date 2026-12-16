@@ -134,8 +134,8 @@ func (o ReplayOpts) replayStates() []JobState {
 // exactly the children it changed. An actor the history can't record is refused
 // with a *ValidationError before anything is read.
 func ReplayByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts ReplayOpts) (ScopeResult, error) {
-	scope := func(q *gorm.DB) *gorm.DB {
-		return applyKindFilter(q.Where("parent_job_id = ?", parentJobID), opts.Kinds)
+	scope := func(a *sqlArgs) []string {
+		return applyKindFilter(a, []string{"parent_job_id = " + a.bind(parentJobID)}, opts.Kinds)
 	}
 	return replay(ctx, db, scope, "replay by parent", auditScope{via: "parent", parentJobID: parentJobID}, opts)
 }
@@ -158,28 +158,32 @@ func Replay(ctx context.Context, db *gorm.DB, opts ReplayOpts) (ScopeResult, err
 	if len(opts.Kinds) == 0 && opts.FailedSince.IsZero() {
 		return ScopeResult{}, ErrReplayUnbounded
 	}
-	scope := func(q *gorm.DB) *gorm.DB {
-		return applyKindFilter(q, opts.Kinds)
+	scope := func(a *sqlArgs) []string {
+		return applyKindFilter(a, nil, opts.Kinds)
 	}
 	return replay(ctx, db, scope, "replay", auditScope{via: "replay"}, opts)
 }
 
-// applyKindFilter narrows q to the given kinds when any are named, and leaves it
-// untouched otherwise. It is shared by both entry points so a kind bound reads the
-// same whether it scopes an unscoped Replay or narrows a ReplayByParent.
-func applyKindFilter(q *gorm.DB, kinds []string) *gorm.DB {
+// replayScope writes the conditions that bound a replay's cohort, its lineage
+// and its kinds, binding each value on a, for a statement on jobs to join with
+// AND into its own.
+type replayScope func(a *sqlArgs) []string
+
+// applyKindFilter adds the kind bound to conds when kinds names any, binding
+// each kind on a, and returns conds as they were otherwise. It is shared by both
+// entry points so a kind bound reads the same whether it scopes an unscoped
+// Replay or narrows a ReplayByParent.
+func applyKindFilter(a *sqlArgs, conds, kinds []string) []string {
 	if len(kinds) > 0 {
-		q = q.Where("kind IN ?", kinds)
+		conds = append(conds, "kind IN "+a.bindList(kinds))
 	}
-	return q
+	return conds
 }
 
-// replay is the shared engine behind ReplayByParent and Replay. scope applies the
-// caller's lineage and/or kind predicate to a fresh query — it is re-applied to
-// each pre-loop count on db and to each batch's SELECT and UPDATE on that batch's
-// own transaction, so the engine stays agnostic to which entry point invoked it (a
-// *gorm.DB base bound to the outer handle could not run inside a batch's tx).
-// label names the operation in errors.
+// replay is the shared engine behind ReplayByParent and Replay. scope writes the
+// caller's lineage and/or kind conditions into each statement — each pre-loop
+// count and each batch's SELECT — so the engine stays agnostic to which entry
+// point invoked it. label names the operation in errors.
 //
 // # Accounting
 //
@@ -201,7 +205,7 @@ func applyKindFilter(q *gorm.DB, kinds []string) *gorm.DB {
 // UPDATE is skipped by the UPDATE's re-guard and counted in no bucket: Changed
 // counts only real transitions.
 func replay(
-	ctx context.Context, db *gorm.DB, scope func(*gorm.DB) *gorm.DB, label string, audit auditScope, opts ReplayOpts,
+	ctx context.Context, db *gorm.DB, scope replayScope, label string, audit auditScope, opts ReplayOpts,
 ) (ScopeResult, error) {
 	if db == nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s: db is nil", label)
@@ -237,31 +241,40 @@ func replay(
 	if err := ctx.Err(); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s cancelled after 0 changed: %w", label, err)
 	}
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return ScopeResult{}, fmt.Errorf("flywheel: %s: %w", label, err)
+	}
+	// since narrows a statement to the jobs finalized within FailedSince's window.
+	since := func(a *sqlArgs, conds []string) []string {
+		if !opts.FailedSince.IsZero() {
+			conds = append(conds, "finalized_at >= "+a.bind(opts.FailedSince))
+		}
+		return conds
+	}
 
 	// Count what the replay leaves alone, before it runs — the scoped controls'
 	// shape. Counting the untargeted terminal children before the loop is what keeps
 	// the replay's own freshly-available rows out of SkippedTerminal: after the loop
 	// those rows are available, and a post-hoc count could not tell them from ones
 	// that were never targeted.
-	if err := scope(db.WithContext(ctx).Model(&jobRow{})).
-		Where("state = ?", string(StateRunning)).
-		Count(&result.SkippedRunning).Error; err != nil {
+	if result.SkippedRunning, err = countReplayScope(ctx, ex, scope, func(a *sqlArgs) []string {
+		return []string{"state = " + a.bind(string(StateRunning))}
+	}); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s: count running: %w", label, err)
 	}
-	if err := scope(db.WithContext(ctx).Model(&jobRow{})).
-		Where("state IN ? AND state NOT IN ?", terminalStateStrings(), stateStrs).
-		Count(&result.SkippedTerminal).Error; err != nil {
+	if result.SkippedTerminal, err = countReplayScope(ctx, ex, scope, func(a *sqlArgs) []string {
+		return []string{"state IN " + a.bindList(terminalStateStrings()), "state NOT IN " + a.bindList(stateStrs)}
+	}); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s: count terminal: %w", label, err)
 	}
 	// A targeted cancelled job whose attempt is still running is left as it is, and
 	// counted with the running attempts the replay never interrupts.
 	if namesCancelled(stateStrs) {
-		q := scope(db.WithContext(ctx).Model(&jobRow{})).Where(cancelledAttemptStillRuns("jobs"))
-		if !opts.FailedSince.IsZero() {
-			q = q.Where("finalized_at >= ?", opts.FailedSince)
-		}
-		var running int64
-		if err := q.Count(&running).Error; err != nil {
+		running, err := countReplayScope(ctx, ex, scope, func(a *sqlArgs) []string {
+			return since(a, []string{cancelledAttemptStillRuns("jobs")})
+		})
+		if err != nil {
 			return ScopeResult{}, fmt.Errorf("flywheel: %s: count cancelled attempts still running: %w", label, err)
 		}
 		result.SkippedRunning += running
@@ -272,13 +285,11 @@ func replay(
 	// per batch. Only counted when staggering — the common uniform replay skips it.
 	total := 0
 	if opts.Stagger > 0 {
-		q := scope(db.WithContext(ctx).Model(&jobRow{})).Where("state IN ?", stateStrs)
-		q = skipAttemptsStillRunning(q, stateStrs)
-		if !opts.FailedSince.IsZero() {
-			q = q.Where("finalized_at >= ?", opts.FailedSince)
-		}
-		var n int64
-		if err := q.Count(&n).Error; err != nil {
+		n, err := countReplayScope(ctx, ex, scope, func(a *sqlArgs) []string {
+			conds := skipAttemptsStillRunning([]string{"state IN " + a.bindList(stateStrs)}, stateStrs)
+			return since(a, conds)
+		})
+		if err != nil {
 			return ScopeResult{}, fmt.Errorf("flywheel: %s: count changeable: %w", label, err)
 		}
 		total = int(n)
@@ -331,16 +342,29 @@ func namesCancelled(stateStrs []string) bool {
 	return slices.Contains(stateStrs, string(StateCancelled))
 }
 
-// skipAttemptsStillRunning narrows a replay's query over jobs to the jobs whose
-// attempt is not still running, when the replay targets cancelled jobs: a cancel
-// fences a running attempt without awaiting it, and replaying the job then would
-// start a second attempt beside the first. A replay that targets no cancelled job
-// gets q back unchanged and pays nothing for the probe.
-func skipAttemptsStillRunning(q *gorm.DB, stateStrs []string) *gorm.DB {
+// skipAttemptsStillRunning narrows a replay's conditions over jobs to the jobs
+// whose attempt is not still running, when the replay targets cancelled jobs: a
+// cancel fences a running attempt without awaiting it, and replaying the job then
+// would start a second attempt beside the first. A replay that targets no
+// cancelled job gets conds back unchanged and pays nothing for the probe.
+func skipAttemptsStillRunning(conds, stateStrs []string) []string {
 	if !namesCancelled(stateStrs) {
-		return q
+		return conds
 	}
-	return q.Where("NOT " + cancelledAttemptStillRuns("jobs"))
+	return append(conds, "NOT "+cancelledAttemptStillRuns("jobs"))
+}
+
+// countReplayScope counts, on ex, the live jobs in scope that also match the
+// conditions more writes. The values bind in the order the conditions are
+// written: the scope's, then more's.
+func countReplayScope(ctx context.Context, ex Executor, scope replayScope, more func(a *sqlArgs) []string) (int64, error) {
+	var a sqlArgs
+	conds := scope(&a)
+	conds = append(conds, more(&a)...)
+	var n int64
+	err := ex.QueryRow(ctx, "SELECT count(*) FROM jobs WHERE "+strings.Join(conds, " AND ")+" AND deleted_at IS NULL",
+		a.vals...).Scan(&n)
+	return n, err
 }
 
 // replayBatchRetries bounds how many times in a row a replay reruns a batch that
@@ -402,9 +426,9 @@ type replayBatchResult struct {
 // replayCandidate is one row a replay batch selected, with whether another job
 // held its UniqueActiveKey live when the batch read it.
 type replayCandidate struct {
-	ID              string  `gorm:"column:id"`
-	UniqueActiveKey *string `gorm:"column:unique_active_key"`
-	Held            bool    `gorm:"column:held"`
+	ID              string
+	UniqueActiveKey *string
+	Held            bool
 }
 
 // replayBatch selects and replays one bounded batch inside a single transaction,
@@ -430,31 +454,13 @@ type replayCandidate struct {
 // when that write then waits on a key the UPDATE already took, with a deadlock;
 // either way the batch rolls back whole and the caller reruns it.
 func replayBatch(
-	ctx context.Context, db *gorm.DB, scope func(*gorm.DB) *gorm.DB, stateStrs []string,
+	ctx context.Context, db *gorm.DB, scope replayScope, stateStrs []string,
 	opts ReplayOpts, cursor string, batchSize int, now, base time.Time, total, placed int,
 	actor Actor, audit auditScope,
 ) (b replayBatchResult, err error) {
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		ex, e := bridgeGORM(tx)
+	err = gormTx(ctx, db, func(ex Executor) error {
+		rows, e := readReplayBatch(ctx, ex, scope, stateStrs, opts, cursor, batchSize)
 		if e != nil {
-			return e
-		}
-		q := skipAttemptsStillRunning(scope(tx.Model(&jobRow{})).Where("state IN ?", stateStrs), stateStrs)
-		if !opts.FailedSince.IsZero() {
-			q = q.Where("finalized_at >= ?", opts.FailedSince)
-		}
-		if cursor != "" {
-			q = q.Where("id > ?", cursor)
-		}
-		// The key check runs over a derived table already cut to the batch. In a
-		// single SELECT, SQLite evaluates the select list for every row that enters
-		// its top-N sorter, and when the scan visits rows out of id order that is
-		// most of the rows left in the cohort, on every batch.
-		batch := q.Select("id", "unique_active_key").Order("id").Limit(batchSize)
-		var rows []replayCandidate
-		if e := tx.Table("(?) AS batch", batch).
-			Select("batch.id, batch.unique_active_key, " + activeKeyHeld("batch") + " AS held").
-			Order("batch.id").Find(&rows).Error; e != nil {
 			return e
 		}
 		b.selected = len(rows)
@@ -503,6 +509,53 @@ func replayBatch(
 		return recordAudit(ctx, ex, actor, models.ClockFrom(ctx).Now(ctx), replayChanges(replayed, states, opts, audit))
 	})
 	return b, err
+}
+
+// readReplayBatch reads, on ex, the next batch of at most batchSize targeted jobs
+// past cursor, in id order, each with whether another job holds its
+// UniqueActiveKey live.
+//
+// The key check runs over a derived table already cut to the batch. In a single
+// SELECT, SQLite evaluates the select list for every row that enters its top-N
+// sorter, and when the scan visits rows out of id order that is most of the rows
+// left in the cohort, on every batch. The inner read takes live jobs only; the
+// derived table, as GORM's builder left it, has no scope of its own.
+func readReplayBatch(
+	ctx context.Context, ex Executor, scope replayScope, stateStrs []string, opts ReplayOpts, cursor string,
+	batchSize int,
+) ([]replayCandidate, error) {
+	var a sqlArgs
+	conds := skipAttemptsStillRunning(append(scope(&a), "state IN "+a.bindList(stateStrs)), stateStrs)
+	if !opts.FailedSince.IsZero() {
+		conds = append(conds, "finalized_at >= "+a.bind(opts.FailedSince))
+	}
+	if cursor != "" {
+		conds = append(conds, "id > "+a.bind(cursor))
+	}
+	inner := "SELECT id, unique_active_key FROM jobs WHERE " + strings.Join(conds, " AND ") +
+		" AND deleted_at IS NULL ORDER BY id " + limitSQL(&a, dialectOf(ex), batchSize)
+	rows, err := ex.Query(ctx, "SELECT batch.id, batch.unique_active_key, "+activeKeyHeld("batch")+
+		" AS held FROM ("+inner+") AS batch ORDER BY batch.id", a.vals...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []replayCandidate
+		c   replayCandidate
+	)
+	dest := []any{&c.ID, &c.UniqueActiveKey, &c.Held}
+	for rows.Next() {
+		c = replayCandidate{}
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // replayChanges is one AuditReplayed change per replayed id: the state it

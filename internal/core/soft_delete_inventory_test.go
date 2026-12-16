@@ -92,6 +92,8 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"read.go ListJobs":                    {filters: true},
 		"read.go Overview":                    {filters: true},
 		"read.go findJobViewSQL":              {filters: true},
+		"replay.go countReplayScope":          {filters: true},
+		"replay.go readReplayBatch":           {filters: true},
 		"replay.go activeKeyHeld": {
 			unscoped: "jobs_unique_active_key has no deleted_at condition, so a soft-deleted holder still blocks",
 		},
