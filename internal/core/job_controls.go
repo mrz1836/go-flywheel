@@ -170,8 +170,7 @@ func DeleteJob(ctx context.Context, db *gorm.DB, id string) error {
 	}
 	return controlJob(ctx, db, actor, "delete", AuditDeleted, id, TerminalStates(),
 		func(ex Executor, job jobRow, _ time.Time) (map[string]any, bool, error) {
-			tx, _ := gormHandleOf(ex)
-			deleted, err := deleteJobRows(tx, []string{job.ID})
+			deleted, err := deleteJobRowsOn(ctx, ex, []string{job.ID})
 			if err != nil {
 				return nil, false, err
 			}
@@ -204,11 +203,7 @@ func controlJob(
 	ctx context.Context, db *gorm.DB, actor Actor, op string, action AuditAction, id string, acts []JobState,
 	change jobChange,
 ) error {
-	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		ex, err := bridgeGORM(tx)
-		if err != nil {
-			return err
-		}
+	err := gormTx(ctx, db, func(ex Executor) error {
 		job, err := lockJob(ctx, ex, id)
 		if err != nil {
 			return err
