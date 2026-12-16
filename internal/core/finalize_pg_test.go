@@ -18,7 +18,7 @@ import (
 func TestFinalizeChunksLargeFollowUpFanOutPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -48,7 +48,7 @@ func TestFinalizeChunksLargeFollowUpFanOutPostgres(t *testing.T) {
 func TestFinalizeFailsLoudlyOverFollowUpLimitPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	d := baseDriver{db: db, opts: DriverOpts{FollowUpLimit: 3}}
+	d := baseDriver{db: execOf(db), opts: DriverOpts{FollowUpLimit: 3}}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -78,11 +78,11 @@ func TestFinalizeFailsLoudlyOverFollowUpLimitPostgres(t *testing.T) {
 func TestFinalizeSkipsCollidingFollowUpPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
-	_, err := Enqueue(ctx, NewClient(db), "child", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
+	_, err := Enqueue(ctx, NewClient(execOf(db)), "child", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
 	require.NoError(t, err)
 
 	raw, runID := seedRunningJob(t, db, d, "job-collide", now)

@@ -93,7 +93,7 @@ func reclaimGraceSuite(t *testing.T, open dbOpener, newDriver func(*gorm.DB, Dri
 func TestReclaimGraceDelaysTheSweep(t *testing.T) {
 	t.Parallel()
 	reclaimGraceSuite(t, walFileOpener, func(db *gorm.DB, opts DriverOpts) Driver {
-		d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: opts, SkipPragmaCheck: true})
+		d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: opts, SkipPragmaCheck: true})
 		require.NoError(t, err)
 		return d
 	})
@@ -105,7 +105,7 @@ func TestReclaimGraceDelaysTheSweep(t *testing.T) {
 func TestARenewalInsideTheGraceStillHoldsTheClaim(t *testing.T) {
 	t.Parallel()
 	db := walFileOpener(t)
-	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{SkipPragmaCheck: true})
+	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{SkipPragmaCheck: true})
 	require.NoError(t, err)
 	now := time.Now().UTC()
 	seedLeaseExpiredAt(t, db, "late-renewal", now.Add(-20*time.Second))

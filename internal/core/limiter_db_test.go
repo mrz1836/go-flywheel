@@ -35,12 +35,12 @@ func TestDBLimiterConstructorValidation(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			_, err := NewDBLimiter(db, cfg)
+			_, err := NewDBLimiter(execOf(db), cfg)
 			require.Error(t, err)
 		})
 	}
 
-	_, err = NewDBLimiter(db, DBLimiterConfig{Rate: 10, Interval: time.Second, MaxConcurrent: 5, HoldTTL: time.Minute})
+	_, err = NewDBLimiter(execOf(db), DBLimiterConfig{Rate: 10, Interval: time.Second, MaxConcurrent: 5, HoldTTL: time.Minute})
 	require.NoError(t, err, "a complete config constructs")
 }
 
@@ -49,7 +49,7 @@ func TestDBLimiterConstructorValidation(t *testing.T) {
 func TestDBLimiterShortCircuitsWhenUnbounded(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	lim, err := NewDBLimiter(db, DBLimiterConfig{})
+	lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{})
 	require.NoError(t, err)
 
 	g, err := lim.Acquire(context.Background(), "r", 7)
@@ -73,7 +73,7 @@ func TestDBLimiterRateBudgetOnSQLite(t *testing.T) {
 	clk := newManualClock(time.Unix(1_000_000, 0))
 	ctx := dbLimiterCtx(clk)
 
-	lim, err := NewDBLimiter(db, DBLimiterConfig{Rate: 3, Interval: time.Second, Burst: 3})
+	lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{Rate: 3, Interval: time.Second, Burst: 3})
 	require.NoError(t, err)
 
 	g, err := lim.Acquire(ctx, "provider:x", 10)
@@ -97,7 +97,7 @@ func TestDBLimiterConcurrencyBudgetOnSQLite(t *testing.T) {
 	t.Parallel()
 	db := newSingleConnMemoryDB(t)
 	ctx := context.Background()
-	lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 3, HoldTTL: time.Minute})
+	lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 3, HoldTTL: time.Minute})
 	require.NoError(t, err)
 
 	g1, err := lim.Acquire(ctx, "r", 2)
@@ -129,7 +129,7 @@ func TestDBLimiterInlineReclaimSelfHeals(t *testing.T) {
 	db := newSingleConnMemoryDB(t)
 	clk := newManualClock(time.Unix(1_000_000, 0))
 	ctx := dbLimiterCtx(clk)
-	lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 2, HoldTTL: time.Second})
+	lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 2, HoldTTL: time.Second})
 	require.NoError(t, err)
 
 	// Take the whole ceiling and then abandon the grant (a crashed holder).
@@ -161,7 +161,7 @@ func TestDBLimiterReleaseIsIdempotent(t *testing.T) {
 	t.Parallel()
 	db := newSingleConnMemoryDB(t)
 	ctx := context.Background()
-	lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 5, HoldTTL: time.Minute})
+	lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 5, HoldTTL: time.Minute})
 	require.NoError(t, err)
 
 	g, err := lim.Acquire(ctx, "r", 4)
@@ -189,7 +189,7 @@ func TestDBLimiterSweepReapsExpiredAndDrained(t *testing.T) {
 	db := newSingleConnMemoryDB(t)
 	anchor := time.Unix(1_000_000, 0)
 	ctx := dbLimiterCtx(newManualClock(anchor))
-	lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 100, HoldTTL: time.Hour})
+	lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 100, HoldTTL: time.Hour})
 	require.NoError(t, err)
 
 	live, err := lim.Acquire(ctx, "r", 1)
@@ -227,7 +227,7 @@ func TestDBLimiterRefillBranches(t *testing.T) {
 
 	t.Run("rate off is a no-op", func(t *testing.T) {
 		t.Parallel()
-		lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 1, HoldTTL: time.Minute}) // rate 0
+		lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 1, HoldTTL: time.Minute}) // rate 0
 		require.NoError(t, err)
 		b := limiterBucketRow{Tokens: 2, RefilledAt: anchor}
 		lim.refill(&b, anchor.Add(time.Hour))
@@ -237,7 +237,7 @@ func TestDBLimiterRefillBranches(t *testing.T) {
 
 	t.Run("no elapsed time is a no-op", func(t *testing.T) {
 		t.Parallel()
-		lim, err := NewDBLimiter(db, DBLimiterConfig{Rate: 1, Interval: time.Second, Burst: 10})
+		lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{Rate: 1, Interval: time.Second, Burst: 10})
 		require.NoError(t, err)
 		b := limiterBucketRow{Tokens: 2, RefilledAt: anchor}
 		lim.refill(&b, anchor)
@@ -247,7 +247,7 @@ func TestDBLimiterRefillBranches(t *testing.T) {
 
 	t.Run("a sub-token elapse carries the fraction", func(t *testing.T) {
 		t.Parallel()
-		lim, err := NewDBLimiter(db, DBLimiterConfig{Rate: 1, Interval: time.Second, Burst: 10})
+		lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{Rate: 1, Interval: time.Second, Burst: 10})
 		require.NoError(t, err)
 		b := limiterBucketRow{Tokens: 3, RefilledAt: anchor}
 		lim.refill(&b, anchor.Add(100*time.Millisecond)) // < 1 token's worth
@@ -257,7 +257,7 @@ func TestDBLimiterRefillBranches(t *testing.T) {
 
 	t.Run("a partial refill advances refilled_at by the tokens' exact cost", func(t *testing.T) {
 		t.Parallel()
-		lim, err := NewDBLimiter(db, DBLimiterConfig{Rate: 2, Interval: time.Second, Burst: 10})
+		lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{Rate: 2, Interval: time.Second, Burst: 10})
 		require.NoError(t, err)
 		b := limiterBucketRow{Tokens: 0, RefilledAt: anchor}
 		// 1.5s at 2/s => 3 whole tokens; refilled_at advances by exactly their cost (1.5s).
@@ -268,7 +268,7 @@ func TestDBLimiterRefillBranches(t *testing.T) {
 
 	t.Run("reaching burst on a partial elapse snaps refilled_at", func(t *testing.T) {
 		t.Parallel()
-		lim, err := NewDBLimiter(db, DBLimiterConfig{Rate: 1, Interval: time.Second, Burst: 5})
+		lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{Rate: 1, Interval: time.Second, Burst: 5})
 		require.NoError(t, err)
 		b := limiterBucketRow{Tokens: 4, RefilledAt: anchor}
 		now := anchor.Add(time.Second) // one token accrues, reaching burst below burstTime
@@ -279,7 +279,7 @@ func TestDBLimiterRefillBranches(t *testing.T) {
 
 	t.Run("a top-out past burstTime fills the bucket", func(t *testing.T) {
 		t.Parallel()
-		lim, err := NewDBLimiter(db, DBLimiterConfig{Rate: 1, Interval: time.Second, Burst: 5})
+		lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{Rate: 1, Interval: time.Second, Burst: 5})
 		require.NoError(t, err)
 		b := limiterBucketRow{Tokens: 0, RefilledAt: anchor}
 		now := anchor.Add(time.Hour) // well past burstTime
@@ -297,7 +297,7 @@ func TestDBLimiterRefillBranches(t *testing.T) {
 func TestDBLimiterReleaseGuardsAndLogsFailure(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 2, HoldTTL: time.Minute})
+	lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 2, HoldTTL: time.Minute})
 	require.NoError(t, err)
 	ctx := context.Background()
 
@@ -327,11 +327,10 @@ func TestDBLimiterReleaseGuardsAndLogsFailure(t *testing.T) {
 func TestDBLimiterLockBucketSurfacesMissingRow(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 1, HoldTTL: time.Minute})
+	lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 1, HoldTTL: time.Minute})
 	require.NoError(t, err)
 
-	ex, err := bridgeGORM(db)
-	require.NoError(t, err)
+	ex := execOf(db)
 	_, err = lim.lockBucket(context.Background(), ex, "no-such-resource")
 	require.ErrorContains(t, err, "lock bucket")
 }
@@ -349,7 +348,7 @@ func TestDBLimiterSweepBatchBranches(t *testing.T) {
 	t.Run("an empty batch reaps nothing", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 1, HoldTTL: time.Minute})
+		lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 1, HoldTTL: time.Minute})
 		require.NoError(t, err)
 		n, err := lim.sweepBatch(ctx, anchor, 100)
 		require.NoError(t, err)
@@ -359,7 +358,7 @@ func TestDBLimiterSweepBatchBranches(t *testing.T) {
 	t.Run("a failed find is surfaced", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 1, HoldTTL: time.Minute})
+		lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 1, HoldTTL: time.Minute})
 		require.NoError(t, err)
 		require.NoError(t, db.Migrator().DropTable(&limiterHoldRow{}), "drop the holds table so the find fails")
 		_, err = lim.sweepBatch(ctx, anchor, 100)
@@ -369,7 +368,7 @@ func TestDBLimiterSweepBatchBranches(t *testing.T) {
 	t.Run("a failed delete is surfaced", func(t *testing.T) {
 		t.Parallel()
 		db := newSingleConnMemoryDB(t)
-		lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 5, HoldTTL: time.Minute})
+		lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 5, HoldTTL: time.Minute})
 		require.NoError(t, err)
 
 		g, err := lim.Acquire(dbLimiterCtx(newManualClock(anchor)), "r", 1)
@@ -393,7 +392,7 @@ func TestDBLimiterSweepBatchBranches(t *testing.T) {
 func TestDBLimiterAcquireSurfacesDBError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 2, HoldTTL: time.Minute})
+	lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 2, HoldTTL: time.Minute})
 	require.NoError(t, err)
 	closeDB(t, db)
 
@@ -407,7 +406,7 @@ func TestDBLimiterAcquireSurfacesDBError(t *testing.T) {
 func TestDBLimiterSweepHonorsCancellation(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 1, HoldTTL: time.Minute})
+	lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 1, HoldTTL: time.Minute})
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -421,7 +420,7 @@ func TestDBLimiterSweepHonorsCancellation(t *testing.T) {
 func TestDBLimiterRunSweeperStopsOnContextCancel(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	lim, err := NewDBLimiter(db, DBLimiterConfig{
+	lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{
 		MaxConcurrent: 1, HoldTTL: time.Minute, SweepInterval: time.Millisecond,
 	})
 	require.NoError(t, err)

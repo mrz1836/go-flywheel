@@ -27,7 +27,7 @@ var dbSeq atomic.Uint64
 func newBareSQLite(t testing.TB) *gorm.DB {
 	t.Helper()
 	dsn := fmt.Sprintf("file:flywheel-test-%d?mode=memory&cache=shared", dbSeq.Add(1))
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	db, err := openGORM(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		t.Fatalf("newBareSQLite: open: %v", err)
 	}
@@ -74,7 +74,7 @@ func newBareSQLite(t testing.TB) *gorm.DB {
 func newDB(t testing.TB) *gorm.DB {
 	t.Helper()
 	db := newBareSQLite(t)
-	if err := Migrate(db); err != nil {
+	if err := Migrate(execOf(db)); err != nil {
 		t.Fatalf("newDB: migrate: %v", err)
 	}
 	return db
@@ -131,7 +131,7 @@ func applyIndexKinds(t testing.TB, db *gorm.DB, kinds ...IndexKind) int {
 func newRunner(t testing.TB, db *gorm.DB, reg *Registry) *Runner {
 	t.Helper()
 	runner, err := NewRunner(RunnerConfig{
-		DB:            db,
+		DB:            execOf(db),
 		Driver:        noGraceSQLiteDriver(db),
 		Registry:      reg,
 		Queues:        []string{"default", "periodic"},
@@ -170,7 +170,7 @@ func clockCtx(ctx context.Context, clk models.Clock) context.Context {
 // which is where a reader should look for it.
 func newScheduler(t testing.TB, db *gorm.DB) *Scheduler {
 	t.Helper()
-	s, err := NewSchedulerWithConfig(SchedulerConfig{DB: db, Client: NewClient(db), Driver: noGraceSQLiteDriver(db)})
+	s, err := NewSchedulerWithConfig(SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: noGraceSQLiteDriver(db)})
 	if err != nil {
 		t.Fatalf("newScheduler: %v", err)
 	}
@@ -187,7 +187,7 @@ func newScheduler(t testing.TB, db *gorm.DB) *Scheduler {
 func newSchedulerCfg(t testing.TB, cfg SchedulerConfig) *Scheduler {
 	t.Helper()
 	if cfg.Driver == nil && cfg.DB != nil {
-		cfg.Driver = noGraceSQLiteDriver(cfg.DB)
+		cfg.Driver = noGraceSQLiteDriverOn(cfg.DB)
 	}
 	s, err := NewSchedulerWithConfig(cfg)
 	if err != nil {
@@ -202,13 +202,13 @@ func newSchedulerCfg(t testing.TB, cfg SchedulerConfig) *Scheduler {
 // database, so the cap is not a tuning choice but a correctness requirement.
 func newSingleConnMemoryDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	db, err := openGORM(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(execOf(db)))
 	return db
 }
 
@@ -219,14 +219,14 @@ func newSingleConnMemoryDB(t *testing.T) *gorm.DB {
 func newWALFileDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	dsn := "file:" + t.TempDir() + "/flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	db, err := openGORM(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		if sqlDB, derr := db.DB(); derr == nil {
 			_ = sqlDB.Close()
 		}
 	})
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(execOf(db)))
 	return db
 }
 
@@ -239,7 +239,7 @@ func newWALFileDB(t *testing.T) *gorm.DB {
 func rwRunner(t testing.TB, db *gorm.DB, reg *Registry, mutators ...func(*RunnerConfig)) *Runner {
 	t.Helper()
 	cfg := RunnerConfig{
-		DB:            db,
+		DB:            execOf(db),
 		Driver:        noGraceSQLiteDriver(db),
 		Registry:      reg,
 		Queues:        []string{"default", "periodic"},
@@ -261,8 +261,11 @@ func rwRunner(t testing.TB, db *gorm.DB, reg *Registry, mutators ...func(*Runner
 // noGraceSQLiteDriver is a SQLite driver whose sweep reclaims a lease the moment
 // it expires, for the many tests that expire a lease by a second or a minute and
 // sweep at once. The grace itself is tested in reclaim_grace_test.go.
-func noGraceSQLiteDriver(db *gorm.DB) Driver {
-	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: DriverOpts{ReclaimGrace: -1}, SkipPragmaCheck: true})
+func noGraceSQLiteDriver(db *gorm.DB) Driver { return noGraceSQLiteDriverOn(execOf(db)) }
+
+// noGraceSQLiteDriverOn is noGraceSQLiteDriver on an executor.
+func noGraceSQLiteDriverOn(ex Executor) Driver {
+	d, err := NewSQLiteDriverWithOptions(ex, SQLiteOpts{DriverOpts: DriverOpts{ReclaimGrace: -1}, SkipPragmaCheck: true})
 	if err != nil {
 		panic(err)
 	}

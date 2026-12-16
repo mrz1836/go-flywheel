@@ -80,7 +80,7 @@ func (d *countingRenewDriver) RenewLease(
 func heartbeatRunner(t *testing.T, db *gorm.DB, driver Driver, reg *Registry, tune func(*RunnerConfig)) *Runner {
 	t.Helper()
 	cfg := RunnerConfig{
-		DB: db, Driver: driver, Registry: reg,
+		DB: execOf(db), Driver: driver, Registry: reg,
 		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1,
 		LeaseDuration:     150 * time.Millisecond,
 		HeartbeatInterval: 15 * time.Millisecond,
@@ -128,7 +128,7 @@ func runSweeps(t *testing.T, ctx context.Context, driver Driver) { //nolint:revi
 func TestLeaseHeartbeatPreventsReclaim(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := NewSQLiteDriver(db)
+	driver := NewSQLiteDriver(execOf(db))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -137,7 +137,7 @@ func TestLeaseHeartbeatPreventsReclaim(t *testing.T) {
 	Register(reg, worker)
 	r := heartbeatRunner(t, db, driver, reg, nil)
 
-	id, err := Insert(ctx, NewClient(db), leaseArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), leaseArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runSweeps(t, ctx, driver)
@@ -200,14 +200,14 @@ func TestLeaseHeartbeatStopsWhenTheAttemptEnds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
-			driver := &countingRenewDriver{Driver: NewSQLiteDriver(db)}
+			driver := &countingRenewDriver{Driver: NewSQLiteDriver(execOf(db))}
 			ctx := context.Background()
 
 			reg := NewRegistry()
 			Register(reg, tc.worker)
 			r := heartbeatRunner(t, db, driver, reg, tc.tune)
 
-			_, err := Insert(ctx, NewClient(db), leaseArgs{V: "x"}, InsertOpts{})
+			_, err := Insert(ctx, NewClient(execOf(db)), leaseArgs{V: "x"}, InsertOpts{})
 			require.NoError(t, err)
 
 			// One poll: claim, dispatch, finish. The attempt is over by the time
@@ -252,7 +252,7 @@ func TestLeaseHeartbeatStopsOnClaimLoss(t *testing.T) {
 	// the same writers instead of failing them, removing the flake without weakening
 	// what the test exercises.
 	db := newWALFileDB(t)
-	driver := &countingRenewDriver{Driver: NewSQLiteDriver(db)}
+	driver := &countingRenewDriver{Driver: NewSQLiteDriver(execOf(db))}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -261,7 +261,7 @@ func TestLeaseHeartbeatStopsOnClaimLoss(t *testing.T) {
 	Register(reg, worker)
 	r := heartbeatRunner(t, db, driver, reg, nil)
 
-	id, err := Insert(ctx, NewClient(db), leaseArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), leaseArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	dispatched := make(chan struct{})
@@ -274,7 +274,7 @@ func TestLeaseHeartbeatStopsOnClaimLoss(t *testing.T) {
 	// running job's claim only when the caller opts in with AllowRunning.
 	require.Eventually(t, func() bool { return worker.entries.Load() == 1 },
 		5*time.Second, 5*time.Millisecond, "the worker must be running before its claim is revoked")
-	require.NoError(t, RetryJobWithOptions(ctx, db, id, RetryOpts{AllowRunning: true}))
+	require.NoError(t, RetryJobWithOptions(ctx, execOf(db), id, RetryOpts{AllowRunning: true}))
 
 	// A fresh claim, under a fresh token, with its own lease.
 	stolen, err := driver.Dequeue(ctx, []string{"default"}, AnyClass, true, 1, time.Hour)
@@ -318,7 +318,7 @@ func TestLeaseHeartbeatStopsOnClaimLoss(t *testing.T) {
 func TestLeaseHeartbeatCallsOnLeaseRenewed(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := NewSQLiteDriver(db)
+	driver := NewSQLiteDriver(execOf(db))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -337,7 +337,7 @@ func TestLeaseHeartbeatCallsOnLeaseRenewed(t *testing.T) {
 		}
 	})
 
-	id, err := Insert(ctx, NewClient(db), leaseArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), leaseArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	dispatched := make(chan struct{})
@@ -410,7 +410,7 @@ func TestHeartbeatIntervalResolution(t *testing.T) {
 func TestLeaseHeartbeatOnSingleConnectionSQLite(t *testing.T) {
 	t.Parallel()
 	db := newSingleConnMemoryDB(t)
-	driver := &countingRenewDriver{Driver: NewSQLiteDriver(db)}
+	driver := &countingRenewDriver{Driver: NewSQLiteDriver(execOf(db))}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -419,7 +419,7 @@ func TestLeaseHeartbeatOnSingleConnectionSQLite(t *testing.T) {
 	Register(reg, worker)
 	r := heartbeatRunner(t, db, driver, reg, nil)
 
-	id, err := Insert(ctx, NewClient(db), leaseArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), leaseArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	dispatched := make(chan struct{})
@@ -450,7 +450,7 @@ func TestNewRunnerStillRejectsSQLiteConcurrency(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	_, err := NewRunner(RunnerConfig{
-		DB: db, Driver: NewSQLiteDriver(db), Registry: NewRegistry(),
+		DB: execOf(db), Driver: NewSQLiteDriver(execOf(db)), Registry: NewRegistry(),
 		Queues: []string{"default"}, Concurrency: 2,
 	})
 	require.ErrorIs(t, err, ErrSQLiteConcurrency)
@@ -462,7 +462,7 @@ func TestNewRunnerStillRejectsSQLiteConcurrency(t *testing.T) {
 func TestLeaseHeartbeatDisabledMakesNoRenewals(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := &countingRenewDriver{Driver: NewSQLiteDriver(db)}
+	driver := &countingRenewDriver{Driver: NewSQLiteDriver(execOf(db))}
 	ctx := context.Background()
 
 	worker := &leaseWorker{release: closedChan()}
@@ -470,7 +470,7 @@ func TestLeaseHeartbeatDisabledMakesNoRenewals(t *testing.T) {
 	Register(reg, worker)
 	r := heartbeatRunner(t, db, driver, reg, func(c *RunnerConfig) { c.HeartbeatInterval = -1 })
 
-	_, err := Insert(ctx, NewClient(db), leaseArgs{V: "x"}, InsertOpts{})
+	_, err := Insert(ctx, NewClient(execOf(db)), leaseArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 	_, err = r.pollOnce(ctx)
 	require.NoError(t, err)

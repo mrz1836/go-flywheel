@@ -3,15 +3,13 @@ package core
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/mrz1836/go-foundation/ctxutil"
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // ActorType is the kind of principal that ran a control.
@@ -178,9 +176,11 @@ type AuditEntry struct {
 
 // AuditHook is a host's function run in a control's transaction, after the
 // control has written its entries, with those entries. It writes a host's own
-// record of the change on tx, so that record commits or rolls back with the
-// change. Its error rolls the transaction back, and the control returns it.
-type AuditHook func(ctx context.Context, tx *gorm.DB, entries []AuditEntry) error
+// record of the change through tx, an executor on that transaction (a savepoint
+// in yours, when you called the control inside your own transaction), so that
+// record commits or rolls back with the change. Its error rolls the
+// transaction back, and the control returns it.
+type AuditHook func(ctx context.Context, tx Executor, entries []AuditEntry) error
 
 // auditHookKey is the context key WithAuditHook stores the hook under.
 type auditHookKey struct{}
@@ -253,31 +253,22 @@ type auditChange struct {
 // it wrote. With no change it writes nothing and runs no hook.
 //
 // The rows go in inserts of up to auditInsertChunk rows each, every column
-// named, in ex's transaction. The hook receives the GORM handle ex runs on
-// (gormHandleOf): inside gormTx, the control's own transaction, or its
-// savepoint in a caller's, so a row the hook writes commits and rolls back
-// with the entries. A hook on ctx with no GORM handle to give it fails the
-// call before anything is written.
+// named, in ex's transaction. The hook receives ex itself: inside inTx, the
+// control's own transaction, or its savepoint in a caller's, so a row the hook
+// writes commits and rolls back with the entries.
 //
-// A zero at is stamped with the handle's NowFunc (gormNow), as GORM filled a
-// zero CreatedAt; the entries handed to the hook keep at as given.
+// A zero at is stamped with the local wall clock, which is what GORM filled a
+// zero CreatedAt with by default; the entries handed to the hook keep at as
+// given.
 func recordAudit(ctx context.Context, ex Executor, actor Actor, at time.Time, changes []auditChange) error {
 	if len(changes) == 0 {
 		return nil
 	}
 	hook := auditHookFrom(ctx)
-	var hookTx *gorm.DB
-	if hook != nil {
-		tx, ok := gormHandleOf(ex)
-		if !ok {
-			return errors.New("flywheel: audit hook: the control's transaction has no GORM handle to hand it")
-		}
-		hookTx = tx
-	}
 	at = at.UTC()
 	stamp := at
 	if stamp.IsZero() {
-		stamp = gormNow(ex)
+		stamp = time.Now().Local()
 	}
 	entries := make([]AuditEntry, len(changes))
 	for i, c := range changes {
@@ -290,7 +281,7 @@ func recordAudit(ctx context.Context, ex Executor, actor Actor, at time.Time, ch
 			details = raw
 		}
 		entries[i] = AuditEntry{
-			ID: models.NewID(), CreatedAt: at, TargetType: c.target, TargetID: c.targetID, Action: c.action,
+			ID: ids.NewID(), CreatedAt: at, TargetType: c.target, TargetID: c.targetID, Action: c.action,
 			Actor: actor, Details: json.RawMessage(details),
 		}
 	}
@@ -302,8 +293,8 @@ func recordAudit(ctx context.Context, ex Executor, actor Actor, at time.Time, ch
 		writeValueRows(&b, len(chunk), auditInsertColumns)
 		args = args[:0]
 		for _, e := range chunk {
-			// details binds as the text of its JSON, as datatypes.JSON did:
-			// jsonb takes it on PostgreSQL, and SQLite stores it.
+			// details binds as the text of its JSON, as every JSON column
+			// does: jsonb takes it on PostgreSQL, and SQLite stores it.
 			args = append(args, e.ID, stamp, string(e.TargetType), e.TargetID, string(e.Action), string(actor.Type),
 				actor.ID, actor.Reason, actor.Source, actor.RequestID, string(e.Details))
 		}
@@ -312,7 +303,7 @@ func recordAudit(ctx context.Context, ex Executor, actor Actor, at time.Time, ch
 		}
 	}
 	if hook != nil {
-		if err := hook(ctx, hookTx, entries); err != nil {
+		if err := hook(ctx, ex, entries); err != nil {
 			return fmt.Errorf("flywheel: audit hook: %w", err)
 		}
 	}

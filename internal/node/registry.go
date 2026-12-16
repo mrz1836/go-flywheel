@@ -15,9 +15,8 @@ import (
 	"time"
 
 	core "github.com/mrz1836/go-flywheel/internal/core"
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/datatypes"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // writeTimeout bounds a write made outside the heartbeat: the one that stamps
@@ -36,31 +35,27 @@ const (
 	nodePruneBatch = 1000
 )
 
-// nodeRow is job_nodes as a registering Node writes it. It is the node's own
-// model of the runtime's table, kept column for column with the one Models
-// returns, which TestTheNodeWritesEveryColumnTheRuntimeDeclares holds it to;
-// insertNodeSQL names every one of its columns. Its times are UTC.
+// nodeRow is job_nodes as a registering Node writes it: one field per column,
+// each named by insertNodeSQL. Its times are UTC, and Runners and Kinds hold
+// JSON arrays as text, which PostgreSQL parses as jsonb.
 type nodeRow struct {
-	ID               string         `gorm:"column:id;primaryKey"`
-	ExecutorID       string         `gorm:"column:executor_id;not null"`
-	Host             string         `gorm:"column:host;not null;default:''"`
-	Version          string         `gorm:"column:version;not null;default:''"`
-	CommitHash       string         `gorm:"column:commit_hash;not null;default:''"`
-	StartedAt        time.Time      `gorm:"column:started_at;not null"`
-	HeartbeatAt      time.Time      `gorm:"column:heartbeat_at;not null"`
-	StoppedAt        *time.Time     `gorm:"column:stopped_at"`
-	Scheduler        bool           `gorm:"column:scheduler;not null;default:false"`
-	Draining         bool           `gorm:"column:draining;not null;default:false"`
-	DrainRequestedAt *time.Time     `gorm:"column:drain_requested_at"`
-	Runners          datatypes.JSON `gorm:"column:runners;type:jsonb;not null;default:'[]'"`
-	Kinds            datatypes.JSON `gorm:"column:kinds;type:jsonb;not null;default:'[]'"`
+	ID               string
+	ExecutorID       string
+	Host             string
+	Version          string
+	CommitHash       string
+	StartedAt        time.Time
+	HeartbeatAt      time.Time
+	StoppedAt        *time.Time
+	Scheduler        bool
+	Draining         bool
+	DrainRequestedAt *time.Time
+	Runners          string
+	Kinds            string
 }
 
-// TableName binds nodeRow to the job_nodes table.
-func (nodeRow) TableName() string { return "job_nodes" }
-
-// The statements a registering Node runs, as plain SQL on its GORM handle's
-// pool (core.BridgeGORM), each committing on its own. job_nodes has no soft
+// The statements a registering Node runs, as plain SQL on its first runner's
+// executor (RunnerConfig.DB), each committing on its own. job_nodes has no soft
 // delete: a prune deletes the rows.
 const (
 	// insertNodeSQL writes the node's row, every column of nodeRow named.
@@ -87,7 +82,7 @@ const (
 // runs a Scheduler, and the stop time when Run returns. A failed write is
 // logged and retried at the next beat; it never stops the node or its runners.
 type registration struct {
-	db       *gorm.DB
+	db       core.Executor
 	logger   *slog.Logger
 	interval time.Duration
 	// runners returns the runners the node hosts now, and drain stops them all
@@ -140,9 +135,9 @@ func newRegistration(cfg NodeConfig, logger *slog.Logger, runners func() []*host
 		}
 	}
 	return &registration{
-		db: cfg.Runners[0].DB, logger: logger, interval: cfg.RegistryInterval,
+		db: core.WithSQLiteTimes(cfg.Runners[0].DB), logger: logger, interval: cfg.RegistryInterval,
 		runners: runners, drain: drain,
-		id: models.NewID(), executor: host + ":" + strconv.Itoa(os.Getpid()), host: host,
+		id: ids.NewID(), executor: host + ":" + strconv.Itoa(os.Getpid()), host: host,
 		version: cfg.Version, commit: cfg.Commit, scheduler: cfg.Scheduler != nil,
 		retention: retention,
 	}
@@ -176,7 +171,7 @@ func (g *registration) checkSchema(ctx context.Context) error {
 
 // start writes the node's row: started and heartbeating now.
 func (g *registration) start(ctx context.Context) {
-	now := models.ClockFrom(ctx).Now(ctx).UTC()
+	now := clock.ClockFrom(ctx).Now(ctx).UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.started, g.stopped = true, false
@@ -193,12 +188,9 @@ func (g *registration) insert(ctx context.Context, now time.Time) {
 		StartedAt: g.startedAt, HeartbeatAt: now, Scheduler: g.scheduler, Draining: g.draining,
 		Runners: runners, Kinds: kinds,
 	}
-	ex, err := core.BridgeGORM(g.db)
-	if err == nil {
-		_, err = ex.Exec(ctx, insertNodeSQL,
-			row.ID, row.ExecutorID, row.Host, row.Version, row.CommitHash, row.StartedAt, row.HeartbeatAt,
-			row.StoppedAt, row.Scheduler, row.Draining, row.DrainRequestedAt, string(row.Runners), string(row.Kinds))
-	}
+	_, err := g.db.Exec(ctx, insertNodeSQL,
+		row.ID, row.ExecutorID, row.Host, row.Version, row.CommitHash, row.StartedAt, row.HeartbeatAt,
+		row.StoppedAt, row.Scheduler, row.Draining, row.DrainRequestedAt, row.Runners, row.Kinds)
 	if err != nil {
 		g.logger.WarnContext(ctx, "flywheel: node registry heartbeat failed", "node_id", g.id, "error", err)
 		return
@@ -231,7 +223,7 @@ func (g *registration) run(ctx context.Context) error {
 func (g *registration) beat(ctx context.Context) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	now := models.ClockFrom(ctx).Now(ctx).UTC()
+	now := clock.ClockFrom(ctx).Now(ctx).UTC()
 	if !g.inserted {
 		g.insert(ctx, now)
 		return
@@ -258,7 +250,7 @@ func (g *registration) refresh(ctx context.Context) {
 	if !g.started || g.stopped {
 		return
 	}
-	now := models.ClockFrom(ctx).Now(ctx).UTC()
+	now := clock.ClockFrom(ctx).Now(ctx).UTC()
 	if !g.inserted {
 		g.insert(writeCtx, now)
 		return
@@ -271,11 +263,7 @@ func (g *registration) refresh(ctx context.Context) {
 // The caller holds mu.
 func (g *registration) update(ctx context.Context, now time.Time) {
 	runners, kinds := g.rowRunners()
-	var updated int64
-	ex, err := core.BridgeGORM(g.db)
-	if err == nil {
-		updated, err = ex.Exec(ctx, heartbeatNodeSQL, g.draining, now, string(kinds), string(runners), g.id)
-	}
+	updated, err := g.db.Exec(ctx, heartbeatNodeSQL, g.draining, now, kinds, runners, g.id)
 	switch {
 	case err != nil:
 		if ctx.Err() == nil {
@@ -295,10 +283,7 @@ func (g *registration) update(ctx context.Context, now time.Time) {
 // re-inserts the row.
 func (g *registration) answerDrain(ctx context.Context) {
 	var requested *time.Time
-	ex, err := core.BridgeGORM(g.db)
-	if err == nil {
-		err = ex.QueryRow(ctx, drainRequestedSQL, g.id).Scan(&requested)
-	}
+	err := g.db.QueryRow(ctx, drainRequestedSQL, g.id).Scan(&requested)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return
@@ -325,15 +310,10 @@ func (g *registration) prune(ctx context.Context) {
 		return
 	}
 	g.lastPrune = time.Now()
-	cutoff := models.ClockFrom(ctx).Now(ctx).UTC().Add(-g.retention)
-	ex, err := core.BridgeGORM(g.db)
-	if err != nil {
-		g.logger.WarnContext(ctx, "flywheel: node registry prune failed", "node_id", g.id, "error", err)
-		return
-	}
+	cutoff := clock.ClockFrom(ctx).Now(ctx).UTC().Add(-g.retention)
 	stmt := fmt.Sprintf(pruneNodesSQL, nodePruneBatch)
 	for ctx.Err() == nil {
-		deleted, err := ex.Exec(ctx, stmt, cutoff, g.id)
+		deleted, err := g.db.Exec(ctx, stmt, cutoff, g.id)
 		if err != nil {
 			if ctx.Err() == nil {
 				g.logger.WarnContext(ctx, "flywheel: node registry prune failed", "node_id", g.id, "error", err)
@@ -352,15 +332,12 @@ func (g *registration) prune(ctx context.Context) {
 func (g *registration) stop(ctx context.Context) {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
 	defer cancel()
-	now := models.ClockFrom(ctx).Now(ctx).UTC()
+	now := clock.ClockFrom(ctx).Now(ctx).UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.stopped = true
 	runners, kinds := g.rowRunners()
-	ex, err := core.BridgeGORM(g.db)
-	if err == nil {
-		_, err = ex.Exec(writeCtx, stopNodeSQL, g.draining, now, string(kinds), string(runners), now, g.id)
-	}
+	_, err := g.db.Exec(writeCtx, stopNodeSQL, g.draining, now, kinds, runners, now, g.id)
 	if err != nil {
 		g.logger.WarnContext(ctx, "flywheel: node registry stop failed", "node_id", g.id, "error", err)
 	}
@@ -370,7 +347,7 @@ func (g *registration) stop(ctx context.Context) {
 // they joined the node: each one's name, queues, executor class, slot count,
 // and the jobs it has in flight now. It also reports the sorted union of the
 // kinds their registries register.
-func (g *registration) rowRunners() (runners, kinds datatypes.JSON) {
+func (g *registration) rowRunners() (runners, kinds string) {
 	hosted := g.runners()
 	out := make([]core.NodeRunner, len(hosted))
 	names := []string{}
@@ -390,10 +367,10 @@ func (g *registration) rowRunners() (runners, kinds datatypes.JSON) {
 }
 
 // encodeJSON encodes v for a jsonb column, as an empty array should it fail.
-func encodeJSON(v any) datatypes.JSON {
+func encodeJSON(v any) string {
 	raw, err := json.Marshal(v)
 	if err != nil {
-		return datatypes.JSON("[]")
+		return "[]"
 	}
-	return datatypes.JSON(raw)
+	return string(raw)
 }

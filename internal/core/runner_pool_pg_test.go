@@ -72,7 +72,7 @@ func (w *pgPoolWorker) Work(_ context.Context, job *Job[pgPoolArgs]) (Result, er
 // assertion would pass against the very behavior it exists to reject.
 func seedStraggler(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	_, err := Insert(context.Background(), NewClient(db), pgPoolArgs{Slow: true},
+	_, err := Insert(context.Background(), NewClient(execOf(db)), pgPoolArgs{Slow: true},
 		InsertOpts{Priority: -1})
 	require.NoError(t, err)
 }
@@ -81,7 +81,7 @@ func seedStraggler(t *testing.T, db *gorm.DB) {
 func seedFastJobs(t *testing.T, db *gorm.DB, n int) {
 	t.Helper()
 	ctx := context.Background()
-	client := NewClient(db)
+	client := NewClient(execOf(db))
 	for range n {
 		_, err := Insert(ctx, client, pgPoolArgs{}, InsertOpts{})
 		require.NoError(t, err)
@@ -128,8 +128,8 @@ func TestRunnerPGKeepsClaimingAroundAStragglerPostgres(t *testing.T) {
 	seedFastJobs(t, db, fastJobs)
 
 	r, err := NewRunner(RunnerConfig{
-		DB:            db,
-		Driver:        NewPostgresDriver(db),
+		DB:            execOf(db),
+		Driver:        NewPostgresDriver(execOf(db)),
 		Registry:      reg,
 		Queues:        []string{"default"},
 		ClaimAnyClass: true,
@@ -195,9 +195,9 @@ func TestRunnerPGDrainStrandsNothingTheSweepCannotReclaim(t *testing.T) {
 	Register(reg, blocked)
 	seedFastJobs(t, db, jobs)
 
-	driver := NewPostgresDriverWithOptions(db, DriverOpts{ReclaimGrace: -1})
+	driver := NewPostgresDriverWithOptions(execOf(db), DriverOpts{ReclaimGrace: -1})
 	r, err := NewRunner(RunnerConfig{
-		DB:            db,
+		DB:            execOf(db),
 		Driver:        driver,
 		Registry:      reg,
 		Queues:        []string{"default"},

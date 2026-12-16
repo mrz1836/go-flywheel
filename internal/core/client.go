@@ -12,10 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ctxutil"
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/datatypes"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // Default values applied to an Insert without an explicit choice.
@@ -34,7 +33,7 @@ const (
 // no worker defaults: an insert takes the caller's options and the runtime's
 // defaults alone.
 type Client struct {
-	writeDB  *gorm.DB
+	writeDB  Executor
 	registry *Registry
 	hook     InsertHook
 }
@@ -54,24 +53,21 @@ type ClientOpts struct {
 	InsertHook InsertHook
 }
 
-// NewClient returns a Client that enqueues onto writeDB, applies no worker
-// defaults, and stamps nothing. It is NewClientWithOptions with the zero
-// ClientOpts.
-func NewClient(writeDB *gorm.DB) *Client {
-	return NewClientWithOptions(writeDB, ClientOpts{})
+// NewClient returns a Client that enqueues onto db, applies no worker defaults,
+// and stamps nothing. It is NewClientWithOptions with the zero ClientOpts.
+func NewClient(db Executor) *Client {
+	return NewClientWithOptions(db, ClientOpts{})
 }
 
-// NewClientWithOptions returns a Client that enqueues onto writeDB, configured
-// by opts. With opts.Registry set, every insert through the Client fills the
+// NewClientWithOptions returns a Client that enqueues onto db, configured by
+// opts. With opts.Registry set, every insert through the Client fills the
 // fields it leaves zero from its kind's Defaults (see Defaults); with
 // opts.InsertHook set, every insert is stamped by the hook (see InsertHook).
-func NewClientWithOptions(writeDB *gorm.DB, opts ClientOpts) *Client {
-	return &Client{writeDB: writeDB, registry: opts.Registry, hook: opts.InsertHook}
-}
-
-// WriteDB returns the client's write connection. The Scheduler reuses it.
-func (c *Client) WriteDB() *gorm.DB {
-	return c.writeDB
+//
+// db may be a pool or a transaction. On a pool, each chunk of InsertMany is
+// written in a transaction of its own; on a transaction, every insert joins it.
+func NewClientWithOptions(db Executor, opts ClientOpts) *Client {
+	return &Client{writeDB: withSQLiteTimes(db), registry: opts.Registry, hook: opts.InsertHook}
 }
 
 // withKindDefaults fills each field of opts the call leaves zero from kind's
@@ -90,8 +86,8 @@ type kindNamer interface {
 // value, which must implement Kind() string. On a Client built with
 // ClientOpts.Registry, each field opts leaves zero takes the kind's Defaults.
 //
-// When opts.Exec or opts.Tx is set the row is written on that transaction, so enqueuing is
-// atomic with the caller's own writes — the outbox pattern, without an outbox
+// When opts.Exec is set the row is written through it, on the caller's
+// transaction when it is one, so enqueuing is atomic with the caller's own writes — the outbox pattern, without an outbox
 // table. A unique-key collision returns an *AlreadyEnqueuedError naming the job
 // that holds the key (it unwraps to ErrAlreadyEnqueued) rather than a raw driver
 // error, so a caller can treat "already submitted" as a normal outcome — or join
@@ -121,26 +117,20 @@ func Enqueue(ctx context.Context, c *Client, kind string, args []byte, opts Inse
 	return c.enqueue(ctx, kind, args, opts)
 }
 
-// handle returns the handle one insert runs on: the caller's transaction when
-// opts.Tx is set, otherwise the client's write connection.
-func (c *Client) handle(opts InsertOpts) *gorm.DB {
-	if opts.Tx != nil {
-		return opts.Tx
-	}
-	return c.writeDB
-}
+// errClientWithoutDB reports an insert through a Client built on no database,
+// with no executor of its own.
+var errClientWithoutDB = errors.New("the client has no database: build it on one, or set InsertOpts.Exec")
 
-// executor returns the Executor one insert runs on: opts.Exec, else opts.Tx
-// through the GORM bridge, else the client's write connection through it. Setting
-// both Exec and Tx is refused rather than resolved silently.
+// executor returns the Executor one insert runs on: opts.Exec, else the
+// client's write connection.
 func (c *Client) executor(opts InsertOpts) (Executor, error) {
-	if opts.Exec != nil && opts.Tx != nil {
-		return nil, newValidationError("Exec", "InsertOpts.Exec and InsertOpts.Tx are both set; set only one")
-	}
-	if opts.Exec != nil {
+	switch {
+	case opts.Exec != nil:
 		return withSQLiteTimes(opts.Exec), nil
+	case c.writeDB == nil:
+		return nil, errClientWithoutDB
 	}
-	return bridgeGORM(c.handle(opts))
+	return c.writeDB, nil
 }
 
 // enqueue is insert plus what Insert and Enqueue owe a caller on a collision: an
@@ -190,7 +180,6 @@ func (c *Client) insert(
 func (c *Client) insertOn(
 	ctx context.Context, ex Executor, kind string, payload []byte, opts InsertOpts, origin insertOrigin,
 ) (id string, collided bool, err error) {
-	ctx = withHandleClock(ctx, opts.Tx)
 	opts = c.withKindDefaults(kind, opts)
 	st, err := c.stampFor(ctx, kind, opts, origin)
 	if err != nil {
@@ -207,10 +196,10 @@ func (c *Client) insertOn(
 	switch {
 	case err == nil:
 		return got, false, nil
-	case errors.Is(err, sql.ErrNoRows), isDuplicateKey(err):
+	case errors.Is(err, sql.ErrNoRows), isUniqueViolation(err):
 		return "", true, nil
 	default:
-		return "", false, fmt.Errorf("jobs: insert: %w", models.WrapDBError(err))
+		return "", false, fmt.Errorf("jobs: insert: %w", err)
 	}
 }
 
@@ -271,56 +260,22 @@ func insertArgs(row *jobRow) []any {
 	}
 }
 
-// completeRow applies the defaults and validation buildRow leaves to the insert,
-// the same ones jobRow.BeforeCreate applies on GORM's paths: a kind is required,
-// and tags, args and metadata are never empty.
+// completeRow applies the defaults and validation buildRow leaves to the insert:
+// a kind is required, and tags, args and metadata are never empty.
 func completeRow(row *jobRow) error {
 	if row.Kind == "" {
 		return newValidationError("kind", "is required")
 	}
 	if len(row.Tags) == 0 {
-		row.Tags = datatypes.JSON("[]")
+		row.Tags = jsonText("[]")
 	}
 	if len(row.Args) == 0 {
-		row.Args = datatypes.JSON("{}")
+		row.Args = jsonText("{}")
 	}
 	if len(row.Metadata) == 0 {
-		row.Metadata = datatypes.JSON("{}")
+		row.Metadata = jsonText("{}")
 	}
 	return nil
-}
-
-// withHandleClock keeps a clock set on a caller's GORM handle (db.WithContext) in
-// force when ctx carries none: the call's ctx wins, then the handle's.
-func withHandleClock(ctx context.Context, tx *gorm.DB) context.Context {
-	if tx == nil || tx.Statement == nil || tx.Statement.Context == nil || !isDefaultClock(models.ClockFrom(ctx)) {
-		return ctx
-	}
-	if clk := models.ClockFrom(tx.Statement.Context); !isDefaultClock(clk) {
-		return models.WithClock(ctx, clk)
-	}
-	return ctx
-}
-
-// isDefaultClock reports whether clk is the real-time default ClockFrom returns
-// when none is attached. A clock whose type cannot be compared is not the default.
-func isDefaultClock(clk models.Clock) (isDefault bool) {
-	defer func() {
-		if recover() != nil {
-			isDefault = false
-		}
-	}()
-	return clk == models.ClockFrom(context.Background())
-}
-
-// isDuplicateKey reports whether err is a unique violation: the driver's own
-// error, which models.WrapDBError classifies, or gorm.ErrDuplicatedKey, which
-// replaces it when the host opened its database with gorm.Config.TranslateError.
-// Every collision mapping in the runtime goes through it, so a host's GORM
-// configuration cannot turn a collision into a database failure.
-func isDuplicateKey(err error) bool {
-	return errors.Is(err, gorm.ErrDuplicatedKey) || errors.Is(models.WrapDBError(err), models.ErrDuplicateKey) ||
-		isUniqueViolation(err)
 }
 
 // keyHolders maps each held key to its holder's id, one map per unique index.
@@ -329,100 +284,21 @@ type keyHolders struct {
 	byActiveKey map[string]string
 }
 
-// readKeyHolders reads, on db, the jobs holding any of keys or activeKeys. Its
-// predicate mirrors the two partial unique indexes exactly — unique_key with no
-// state or deleted_at condition, unique_active_key only in a live state — and it
-// reads Unscoped, because neither index excludes a soft-deleted row. An empty
-// list drops its half of the predicate; with both empty it reads nothing.
-//
-// The read must run on the handle the colliding write ran on. On a caller's
-// transaction that is the only handle that sees a holder written earlier in it,
-// and on SQLite a read on the write connection would wait for the transaction's
-// own lock.
-func readKeyHolders(ctx context.Context, db *gorm.DB, keys, activeKeys []string) (keyHolders, error) {
+// readKeyHolders reads, on ex, the jobs holding any of keys or activeKeys
+// (keyHoldersSQL), soft-deleted ones included, since a soft-deleted job still
+// holds its key.
+func readKeyHolders(ctx context.Context, ex Executor, keys, activeKeys []string) (keyHolders, error) {
 	h := keyHolders{byKey: map[string]string{}, byActiveKey: map[string]string{}}
-	keySet, activeSet := keySetOf(keys), keySetOf(activeKeys)
-	q := keyHoldersQuery(db.WithContext(ctx),
-		slices.Sorted(maps.Keys(keySet)), slices.Sorted(maps.Keys(activeSet)))
-	if q == nil {
+	query, args, ok := keyHoldersSQL(keys, activeKeys)
+	if !ok {
 		return h, nil
 	}
-	live := nonTerminalStateStrings()
-
-	var rows []jobRow
-	if err := q.Find(&rows).Error; err != nil {
-		return keyHolders{}, err
-	}
-	for _, r := range rows {
-		if r.UniqueKey != nil && keySet[*r.UniqueKey] {
-			h.byKey[*r.UniqueKey] = r.ID
-		}
-		// A row the unique_key half matched may also carry a UniqueActiveKey it no
-		// longer holds; it counts only in a live state, as the index's predicate
-		// says — membership in the live states, not "not terminal", so a state the
-		// index does not name never counts.
-		if r.UniqueActiveKey != nil && activeSet[*r.UniqueActiveKey] && slices.Contains(live, r.State) {
-			h.byActiveKey[*r.UniqueActiveKey] = r.ID
-		}
-	}
-	return h, nil
-}
-
-// keyHoldersQuery builds readKeyHolders' read on db for the given (deduplicated,
-// non-empty) keys, or returns nil when both lists are empty. The live states are
-// SQL literals (liveStatesSQL), not a bound list, so the active-key half can be
-// served by jobs_unique_active_key: each half is an index lookup, OR-ed when
-// both are present, rather than a scan of jobs.
-func keyHoldersQuery(db *gorm.DB, keys, activeKeys []string) *gorm.DB {
-	activeHeld := "unique_active_key IN ? AND state IN " + liveStatesSQL()
-	q := db.Unscoped().Model(&jobRow{}).Select("id", "unique_key", "unique_active_key", "state")
-	switch {
-	case len(keys) > 0 && len(activeKeys) > 0:
-		return q.Where("unique_key IN ? OR ("+activeHeld+")", keys, activeKeys)
-	case len(keys) > 0:
-		return q.Where("unique_key IN ?", keys)
-	case len(activeKeys) > 0:
-		return q.Where(activeHeld, activeKeys)
-	default:
-		return nil
-	}
-}
-
-// readKeyHoldersOn is readKeyHolders on an Executor: the same predicate, as plain
-// SQL, unscoped. The live states are SQL literals, not bound values, so
-// jobs_unique_active_key can serve the active-key half.
-func readKeyHoldersOn(ctx context.Context, ex Executor, keys, activeKeys []string) (keyHolders, error) {
-	h := keyHolders{byKey: map[string]string{}, byActiveKey: map[string]string{}}
-	keySet, activeSet := keySetOf(keys), keySetOf(activeKeys)
-	ks, aks := slices.Sorted(maps.Keys(keySet)), slices.Sorted(maps.Keys(activeSet))
-
-	var args []any
-	placeholders := func(vals []string) string {
-		ph := make([]string, len(vals))
-		for i, v := range vals {
-			args = append(args, v)
-			ph[i] = "$" + strconv.Itoa(len(args))
-		}
-		return "(" + strings.Join(ph, ", ") + ")"
-	}
-	var where string
-	switch {
-	case len(ks) > 0 && len(aks) > 0:
-		keyIn := placeholders(ks)
-		where = "unique_key IN " + keyIn + " OR (unique_active_key IN " + placeholders(aks) + " AND state IN " + liveStatesSQL() + ")"
-	case len(ks) > 0:
-		where = "unique_key IN " + placeholders(ks)
-	case len(aks) > 0:
-		where = "unique_active_key IN " + placeholders(aks) + " AND state IN " + liveStatesSQL()
-	default:
-		return h, nil
-	}
-
-	rows, err := ex.Query(ctx, "SELECT id, unique_key, unique_active_key, state FROM jobs WHERE "+where, args...)
+	rows, err := ex.Query(ctx, query, args...)
 	if err != nil {
 		return keyHolders{}, err
 	}
 	defer func() { _ = rows.Close() }()
+	keySet, activeSet := keySetOf(keys), keySetOf(activeKeys)
 	live := nonTerminalStateStrings()
 	for rows.Next() {
 		var id, state string
@@ -443,6 +319,36 @@ func readKeyHoldersOn(ctx context.Context, ex Executor, keys, activeKeys []strin
 	return h, nil
 }
 
+// keyHoldersSQL returns the read of the jobs holding any of keys or
+// activeKeys, with its arguments, one placeholder per distinct key in sorted
+// order, and false when both lists are empty and there is nothing to read. The
+// live states are SQL literals, not bound values, so jobs_unique_active_key, a
+// partial index over them, can serve the active-key half.
+func keyHoldersSQL(keys, activeKeys []string) (query string, args []any, ok bool) {
+	ks, aks := slices.Sorted(maps.Keys(keySetOf(keys))), slices.Sorted(maps.Keys(keySetOf(activeKeys)))
+	placeholders := func(vals []string) string {
+		ph := make([]string, len(vals))
+		for i, v := range vals {
+			args = append(args, v)
+			ph[i] = "$" + strconv.Itoa(len(args))
+		}
+		return "(" + strings.Join(ph, ", ") + ")"
+	}
+	var where string
+	switch {
+	case len(ks) > 0 && len(aks) > 0:
+		keyIn := placeholders(ks)
+		where = "unique_key IN " + keyIn + " OR (unique_active_key IN " + placeholders(aks) + " AND state IN " + liveStatesSQL() + ")"
+	case len(ks) > 0:
+		where = "unique_key IN " + placeholders(ks)
+	case len(aks) > 0:
+		where = "unique_active_key IN " + placeholders(aks) + " AND state IN " + liveStatesSQL()
+	default:
+		return "", nil, false
+	}
+	return "SELECT id, unique_key, unique_active_key, state FROM jobs WHERE " + where, args, true
+}
+
 // alreadyEnqueuedOn builds the collision error for one insert, naming the holder
 // when the read on ex finds one. A failed read yields the error with ExistingID
 // empty and the first key set, UniqueKey before UniqueActiveKey, since nothing
@@ -456,7 +362,7 @@ func alreadyEnqueuedOn(ctx context.Context, ex Executor, uniqueKey, activeKey st
 	if activeKey != "" {
 		activeKeys = []string{activeKey}
 	}
-	h, err := readKeyHoldersOn(ctx, ex, keys, activeKeys)
+	h, err := readKeyHolders(ctx, ex, keys, activeKeys)
 	if err != nil {
 		return &AlreadyEnqueuedError{Key: orString(uniqueKey, activeKey)}
 	}
@@ -520,19 +426,18 @@ func (c *Client) stampFor(ctx context.Context, kind string, opts InsertOpts, ori
 // and metadata are the stamp's (stampFor, then stamp.apply); a row inserted
 // without one takes the columns' defaults, [] and {}.
 //
-// It is a free function and never reads opts.Tx — picking the handle is the
+// It is a free function and never reads opts.Exec — picking the executor is the
 // caller's job — so the single insert and the bulk InsertMany path share one row
-// builder and land byte-identical rows. BeforeCreate re-defaults any field left
-// zero here, so the two paths cannot drift on a producer default either.
+// builder and land byte-identical rows.
 func buildRow(ctx context.Context, kind string, payload []byte, opts InsertOpts) jobRow {
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	row := jobRow{
-		ID:            models.NewID(),
+		ID:            ids.NewID(),
 		CreatedAt:     now,
 		UpdatedAt:     now,
 		Kind:          kind,
 		Queue:         orString(opts.Queue, defaultQueue),
-		Args:          datatypes.JSON(payload),
+		Args:          jsonText(payload),
 		Priority:      orInt(opts.Priority, defaultPriority),
 		State:         string(StateAvailable),
 		MaxAttempts:   orInt(opts.MaxAttempts, defaultMaxAttempts),

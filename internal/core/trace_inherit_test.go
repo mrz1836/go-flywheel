@@ -28,7 +28,7 @@ const (
 func traceRunner(t *testing.T, db *gorm.DB, reg *Registry, client *Client) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
-		DB:               db,
+		DB:               execOf(db),
 		Driver:           driverForTest(t, db),
 		Registry:         reg,
 		Client:           client,
@@ -47,7 +47,7 @@ func traceRunner(t *testing.T, db *gorm.DB, reg *Registry, client *Client) *Runn
 // enqueueTraced enqueues a job of kind whose metadata is meta, under requestID.
 func enqueueTraced(t *testing.T, db *gorm.DB, kind, requestID string, meta map[string]any) string {
 	t.Helper()
-	id, err := Enqueue(context.Background(), NewClient(db), kind, []byte(`{}`), InsertOpts{
+	id, err := Enqueue(context.Background(), NewClient(execOf(db)), kind, []byte(`{}`), InsertOpts{
 		RequestID: requestID, Metadata: meta,
 	})
 	require.NoError(t, err)
@@ -79,7 +79,7 @@ func followUpInheritsTraceContextCase(t *testing.T, db *gorm.DB) {
 		}
 		return nil
 	}
-	client := NewClientWithOptions(db, ClientOpts{InsertHook: hook})
+	client := NewClientWithOptions(execOf(db), ClientOpts{InsertHook: hook})
 	enqueueTraced(t, db, "trace.parent", "req-trace", map[string]any{
 		"traceparent": testTraceParent, "tracestate": testTraceState, "tenant": "parent-only",
 	})
@@ -252,10 +252,10 @@ func TestPeriodicFireInheritsNoTraceContext(t *testing.T) {
 	db := newDB(t)
 	_, client := hookedClient(db)
 	t0 := time.Now().UTC().Truncate(time.Second)
-	require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), models.NewFixedClock(t0)), db, PeriodicSpec{
+	require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), models.NewFixedClock(t0)), execOf(db), PeriodicSpec{
 		Slug: "trace-every-minute", Kind: "trace.periodic", Every: time.Minute, Active: true,
 	}))
-	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: client})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: client})
 	n, err := s.Tick(clockCtx(context.Background(), models.NewFixedClock(t0.Add(90*time.Second))))
 	require.NoError(t, err)
 	require.Equal(t, 1, n)

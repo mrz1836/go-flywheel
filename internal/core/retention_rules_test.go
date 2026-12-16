@@ -36,7 +36,7 @@ func seedAged(t testing.TB, db *gorm.DB, id, kind string, state JobState, age ti
 // opts, and returns how many jobs it deleted.
 func pruneAt(t *testing.T, db *gorm.DB, opts RetentionOpts) int64 {
 	t.Helper()
-	n, err := DeleteFinishedJobsWithOptions(fixedClockCtx(retentionNow), db, retentionNow.Add(-30*retentionDay), opts)
+	n, err := DeleteFinishedJobsWithOptions(fixedClockCtx(retentionNow), execOf(db), retentionNow.Add(-30*retentionDay), opts)
 	require.NoError(t, err)
 	return n
 }
@@ -171,7 +171,7 @@ func TestRetentionRulesAreValidatedBeforeAnyDelete(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			seedAged(t, db, "old", "k", StateSucceeded, 100*retentionDay)
-			n, err := DeleteFinishedJobsWithOptions(fixedClockCtx(retentionNow), db,
+			n, err := DeleteFinishedJobsWithOptions(fixedClockCtx(retentionNow), execOf(db),
 				retentionNow.Add(-30*retentionDay), RetentionOpts{Rules: tc.rules})
 			var verr *ValidationError
 			require.ErrorAs(t, err, &verr)
@@ -223,7 +223,7 @@ func TestNewSchedulerRefusesBadRetentionRules(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	build := func(cfg SchedulerConfig) error {
-		cfg.DB, cfg.Client, cfg.Driver = db, NewClient(db), NewSQLiteDriver(db)
+		cfg.DB, cfg.Client, cfg.Driver = execOf(db), NewClient(execOf(db)), NewSQLiteDriver(execOf(db))
 		_, err := NewSchedulerWithConfig(cfg)
 		return err
 	}
@@ -266,7 +266,7 @@ func TestSchedulerPrunesByRetentionRule(t *testing.T) {
 	seedAged(t, db, "discarded-40d", "k", StateDiscarded, 40*retentionDay)
 	seedAged(t, db, "discarded-100d", "k", StateDiscarded, 100*retentionDay)
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db), RetentionMaxAge: 30 * retentionDay,
+		DB: execOf(db), Client: NewClient(execOf(db)), RetentionMaxAge: 30 * retentionDay,
 		RetentionRules: []RetentionRule{{State: StateDiscarded, MaxAge: 90 * retentionDay}},
 	})
 

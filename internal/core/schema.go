@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-
-	"gorm.io/gorm"
 )
 
 // ErrSchemaOutdated is returned when the database lacks a table or column this
@@ -114,7 +112,7 @@ func orNone(s string) string {
 // InspectSchemaWithOptions with Strict.
 //
 // InspectSchema is InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{}).
-func InspectSchema(ctx context.Context, db *gorm.DB) ([]SchemaDrift, error) {
+func InspectSchema(ctx context.Context, db Executor) ([]SchemaDrift, error) {
 	return InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{})
 }
 
@@ -144,11 +142,11 @@ type InspectSchemaOpts struct {
 // declare; the order of the columns; whether a primary-key column is declared
 // NOT NULL, which SQLite records either way; and the case of a SQLite type's
 // name, which SQLite ignores.
-func InspectSchemaWithOptions(ctx context.Context, db *gorm.DB, opts InspectSchemaOpts) ([]SchemaDrift, error) {
+func InspectSchemaWithOptions(ctx context.Context, db Executor, opts InspectSchemaOpts) ([]SchemaDrift, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: InspectSchema: db is nil")
 	}
-	ex, err := schemaExecutor(db.WithContext(ctx))
+	ex, err := schemaExecutor(db)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: InspectSchema: %w", err)
 	}
@@ -198,8 +196,8 @@ func schemaOutdatedError(drift []SchemaDrift) error {
 //     is down when it starts — its poll backoff is built for exactly that — and a
 //     schema check must not turn an outage into a crash. The caller probes again
 //     on its next start.
-func probeSchema(ctx context.Context, db *gorm.DB, tables ...string) (bool, error) {
-	ex, err := schemaExecutor(db.WithContext(ctx))
+func probeSchema(ctx context.Context, db Executor, tables ...string) (bool, error) {
+	ex, err := schemaExecutor(db)
 	if err != nil {
 		return false, nil //nolint:nilerr // no schema verdict without a way to read the catalog; see the doc comment
 	}

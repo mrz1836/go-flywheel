@@ -38,35 +38,35 @@ func BenchmarkStatsReadsPostgres(b *testing.B) {
 
 	b.Run("Stats24h", func(b *testing.B) {
 		for b.Loop() {
-			if _, err := Stats(ctx, db, StatsParams{From: now.Add(-24 * time.Hour), To: now}); err != nil {
+			if _, err := Stats(ctx, execOf(db), StatsParams{From: now.Add(-24 * time.Hour), To: now}); err != nil {
 				b.Fatal(err)
 			}
 		}
 	})
 	b.Run("Stats30d", func(b *testing.B) {
 		for b.Loop() {
-			if _, err := Stats(ctx, db, StatsParams{From: now.Add(-span), To: now}); err != nil {
+			if _, err := Stats(ctx, execOf(db), StatsParams{From: now.Add(-span), To: now}); err != nil {
 				b.Fatal(err)
 			}
 		}
 	})
 	b.Run("StatsSeries30dHourly", func(b *testing.B) {
 		for b.Loop() {
-			if _, err := StatsSeries(ctx, db, SeriesParams{From: now.Add(-span), To: now}); err != nil {
+			if _, err := StatsSeries(ctx, execOf(db), SeriesParams{From: now.Add(-span), To: now}); err != nil {
 				b.Fatal(err)
 			}
 		}
 	})
 	b.Run("RollupHour", func(b *testing.B) {
 		for b.Loop() {
-			if _, err := rollupHour(ctx, db, hour, now, false, coverageStep{}); err != nil {
+			if _, err := rollupHour(ctx, execOf(db), hour, now, false, coverageStep{}); err != nil {
 				b.Fatal(err)
 			}
 		}
 	})
 	b.Run("AggregateRawHour", func(b *testing.B) {
 		for b.Loop() {
-			if _, err := aggregateRuns(ctx, db, hour, hour.Add(time.Hour), statsFilter{}); err != nil {
+			if _, err := aggregateRuns(ctx, execOf(db), hour, hour.Add(time.Hour), statsFilter{}); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -74,7 +74,7 @@ func BenchmarkStatsReadsPostgres(b *testing.B) {
 	b.Run("ListRunning", func(b *testing.B) {
 		clock := fixedClockCtx(now)
 		for b.Loop() {
-			if _, err := ListRunning(clock, db, ListRunningParams{WithBaseline: true}); err != nil {
+			if _, err := ListRunning(clock, execOf(db), ListRunningParams{WithBaseline: true}); err != nil {
 				b.Fatal(err)
 			}
 		}

@@ -61,15 +61,15 @@ func registryRunner(t *testing.T, db *gorm.DB) *hostedRunner {
 	t.Helper()
 	reg := core.NewRegistry()
 	core.Register(reg, &mailWorker{release: make(chan struct{})})
-	driver, concurrency := core.NewPostgresDriver(db), 3
+	driver, concurrency := core.NewPostgresDriver(ft.ExecutorOf(db)), 3
 	if db.Name() == "sqlite" {
 		var err error
-		driver, err = core.NewSQLiteDriverWithOptions(db, core.SQLiteOpts{SkipPragmaCheck: true})
+		driver, err = core.NewSQLiteDriverWithOptions(ft.ExecutorOf(db), core.SQLiteOpts{SkipPragmaCheck: true})
 		require.NoError(t, err)
 		concurrency = 1
 	}
 	hr, err := newHostedRunner(core.RunnerConfig{
-		Name: "mailer", DB: db, Driver: driver, Registry: reg, Queues: []string{"mail"},
+		Name: "mailer", DB: ft.ExecutorOf(db), Driver: driver, Registry: reg, Queues: []string{"mail"},
 		ClaimAnyClass: true, Concurrency: concurrency,
 	})
 	require.NoError(t, err)
@@ -84,7 +84,7 @@ func testRegistration(
 ) (*registration, *atomic.Int32) {
 	drains := &atomic.Int32{}
 	return &registration{
-		db: db, logger: slog.New(slog.NewTextHandler(logs, nil)), interval: time.Hour,
+		db: ft.ExecutorOf(db), logger: slog.New(slog.NewTextHandler(logs, nil)), interval: time.Hour,
 		runners: func() []*hostedRunner { return hosted }, drain: func() { drains.Add(1) },
 		id: models.NewID(), executor: "host-a:41", host: "host-a", version: "v1.2.3", commit: "abc123",
 		scheduler: retention > 0, retention: retention,
@@ -151,7 +151,7 @@ func seedNodeRows(t *testing.T, db *gorm.DB, beat time.Time, ids ...string) {
 	for i, id := range ids {
 		rows[i] = nodeRow{
 			ID: id, ExecutorID: "gone:1", Host: "gone", StartedAt: beat.Add(-time.Hour), HeartbeatAt: beat,
-			Runners: []byte(`[]`), Kinds: []byte(`[]`),
+			Runners: "[]", Kinds: "[]",
 		}
 	}
 	require.NoError(t, db.CreateInBatches(rows, 100).Error)
@@ -222,7 +222,7 @@ func registrySQLSuite(t *testing.T, open registryOpener) {
 		assert.Nil(t, row.DrainRequestedAt)
 		assert.True(t, row.Scheduler)
 		var hosted []core.NodeRunner
-		require.NoError(t, json.Unmarshal(row.Runners, &hosted))
+		require.NoError(t, json.Unmarshal([]byte(row.Runners), &hosted))
 		require.Len(t, hosted, 1)
 		assert.Equal(t, "mailer", hosted[0].Name)
 		assert.Equal(t, []string{"mail"}, hosted[0].Queues)

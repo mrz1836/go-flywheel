@@ -7,8 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // LimiterInfo is one shared limiter resource's state, read from the tables a
@@ -43,22 +42,19 @@ type LimiterInfo struct {
 // no bucket, so it is not listed.
 // It costs three reads: the buckets, one grouped sum of their live holds, and
 // one ordered single-row read per held resource for its soonest expiry.
-func ListLimiters(ctx context.Context, db *gorm.DB) ([]LimiterInfo, error) {
+func ListLimiters(ctx context.Context, db Executor) ([]LimiterInfo, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: ListLimiters: db is nil")
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: ListLimiters: %w", err)
-	}
+	now := clock.ClockFrom(ctx).Now(ctx)
+	ex := withSQLiteTimes(db)
 
 	var a sqlArgs
 	buckets, err := queryLimiterBuckets(ctx, ex, "SELECT resource, tokens, updated_at, max_concurrent_override, "+
 		"rate_override, burst_override FROM limiter_buckets ORDER BY resource "+limitSQL(&a, dialectOf(ex), MaxReadLimit),
 		a.vals)
 	if err != nil {
-		return nil, fmt.Errorf("flywheel: ListLimiters: read buckets: %w", models.WrapDBError(err))
+		return nil, fmt.Errorf("flywheel: ListLimiters: read buckets: %w", err)
 	}
 	out := make([]LimiterInfo, len(buckets))
 	if len(buckets) == 0 {
@@ -75,7 +71,7 @@ func ListLimiters(ctx context.Context, db *gorm.DB) ([]LimiterInfo, error) {
 	held, err := sumLiveHolds(ctx, ex, "SELECT resource, COALESCE(SUM(n), 0) AS held FROM limiter_holds "+
 		"WHERE resource IN "+a.bindList(resources)+" AND expires_at >= "+a.bind(now)+" GROUP BY resource", a.vals)
 	if err != nil {
-		return nil, fmt.Errorf("flywheel: ListLimiters: sum holds: %w", models.WrapDBError(err))
+		return nil, fmt.Errorf("flywheel: ListLimiters: sum holds: %w", err)
 	}
 
 	for i := range out {
@@ -90,7 +86,7 @@ func ListLimiters(ctx context.Context, db *gorm.DB) ([]LimiterInfo, error) {
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 		case err != nil:
-			return nil, fmt.Errorf("flywheel: ListLimiters: read next expiry: %w", models.WrapDBError(err))
+			return nil, fmt.Errorf("flywheel: ListLimiters: read next expiry: %w", err)
 		default:
 			out[i].NextHoldExpiry = &at
 		}

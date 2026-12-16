@@ -16,7 +16,7 @@ func fastPostgresRunner(t *testing.T, db *gorm.DB) func(*Registry) *Runner {
 	t.Helper()
 	return func(reg *Registry) *Runner {
 		r, err := NewRunner(RunnerConfig{
-			DB: db, Driver: NewPostgresDriver(db), Registry: reg,
+			DB: execOf(db), Driver: NewPostgresDriver(execOf(db)), Registry: reg,
 			Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 4,
 			PollInterval: 5 * time.Millisecond,
 		})

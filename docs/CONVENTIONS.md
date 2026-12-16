@@ -87,10 +87,10 @@ it, and a re-keyed index updates every test that asserts on it for free.
 An exported symbol the runtime no longer routes through in production is **kept and justified, not
 silently left to rot**. Removing it from a public interface is a breaking change; keeping it without a
 note leaves the next reader to guess whether it is load-bearing or dead. `InsertChild` on the `Driver`
-interface is the archetype: production's finalize fan-out uses the shared chunk primitive, but the
-single-row method stays on the interface with a comment saying so and why. When you supersede a public
-seam, leave the same: a comment stating that production routes around it and what replaced it, so the
-decision to keep it reads as a decision.
+interface, which writes one follow-up on the executor it is handed, is the archetype: production's finalize
+fan-out uses the shared chunk primitive, but the single-row method stays on the interface with a comment
+saying so and why. When you supersede a public seam, leave the same: a comment stating that production
+routes around it and what replaced it, so the decision to keep it reads as a decision.
 
 The same discipline covers the rest of the seams a change leaves behind. A `//nolint` directive carries
 a site-specific reason after the `//` — never a bare suppression — and is removed when the reason no
@@ -106,8 +106,8 @@ keeps this honest, so nothing dead survives a green lint.
 - **A deprecation is a pair.** The core symbol and its root forwarder each carry a `// Deprecated:`
   paragraph naming the replacement, since godoc shows only the forwarder's. The forwarder's call is itself
   a use of a deprecated symbol, so it carries
-  `//nolint:staticcheck // forwards a deprecated function under its own deprecation`, as
-  `ListActiveByKind`'s does. The forwarder stays until the removal, which deletes both.
+  `//nolint:staticcheck // forwards a deprecated function under its own deprecation`. The forwarder stays
+  until the removal, which deletes both.
 - **An interface never gains a method.** Every exported interface is one a host implements or satisfies,
   so a new method breaks it. Add an optional interface and detect it with a type assertion, as
   `DialectProvider` extends `Executor`.
@@ -199,8 +199,8 @@ driver name as glebarez, so the two can't share a test binary.
 
 `TestCoreImportsNoSQLiteDriver`, at the root, holds the line. It fails when any other package of the
 module comes to depend on a known SQLite driver, directly or through a dependency, and names the import
-that brings it in. Code that needs something from a SQLite connection asks the connection itself
-(`db.Name() == "sqlite"`, a `PRAGMA` query), never a driver's types.
+that brings it in. Code that needs something from a SQLite connection asks the executor itself (its dialect,
+`dialectOf`, through `DialectProvider`; a `PRAGMA` query), never a driver's types.
 
 <br>
 
@@ -210,10 +210,11 @@ A schema change is a new numbered file in both `internal/core/migrations/postgre
 `internal/core/migrations/sqlite`, under the same name, together with the field on the row struct. It is
 never an edit to a released file: every database that applied the file would refuse the next `Migrate`
 ([`DATABASE.md`](DATABASE.md#the-schema-in-sql-files)). Keep it additive, a new table or a column that is
-nullable or has a default, so the previous release's binaries keep working on the migrated database.
-`TestBaselineMatchesAutoMigrate` holds the files to the row structs on both dialects, and
-`TestMigrationTreesMatchAcrossDialects` holds the two directories to one list of names. Indexes still go in
-`IndexSet`.
+nullable or has a default, so the previous release's binaries keep working on the migrated database. The
+expected catalogs generated from the files (below) are what the schema is held to:
+`TestExpectedCatalogsMatchTheSchemaFiles` and its PostgreSQL mirror fail when what the files build differs
+from them, and `TestMigrationTreesMatchAcrossDialects` holds the two directories to one list of names.
+Indexes still go in `IndexSet`.
 
 **The files are published to hosts' own tools, byte for byte** (`Migrations`, `flywheel schema export`), so
 write each one to run under any of them:
@@ -244,12 +245,13 @@ any more than its file does.
 
 ## Changing the core's SQL
 
-The runtime is moving from GORM onto the executor one area at a time, with its SQL written out by hand.
-[`DATABASE.md`](DATABASE.md#changing-the-cores-sql) has the rules each change follows: behavior-preserving,
-tests unchanged, one area per pull request, and everything GORM did implicitly reproduced statement by
-statement. Two tests hold the line across every change: `TestSoftDeleteInventory`, which lists every SQL
-string naming the `jobs` table with its soft-delete decision, and `TestSQLiteTimestampsGolden`, which pins the
-stored text of every SQLite time column.
+The runtime's SQL is written out by hand and runs on the executor the caller passes; no ORM builds a
+statement or begins a transaction. [`DATABASE.md`](DATABASE.md#changing-the-cores-sql) has the rules each
+change follows: behavior-preserving, tests unchanged, everything a statement relies on written out in it,
+transactions opened through `inTx`, and the statements counted and explained. Two tests hold the line across
+every change: `TestSoftDeleteInventory`, which lists every SQL string naming the `jobs` table with its
+soft-delete decision, and `TestSQLiteTimestampsGolden`, which pins the stored text of every SQLite time
+column.
 
 <br>
 

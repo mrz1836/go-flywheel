@@ -7,7 +7,6 @@ import (
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/spf13/cobra"
-	"gorm.io/gorm"
 )
 
 // newQueuesCmd builds `flywheel queues`, which lists every queue with its depth
@@ -28,7 +27,7 @@ func newQueuesCmd(configPath *string) *cobra.Command {
 			}
 			defer closeDB(db)
 
-			queues, err := flywheel.ListQueues(cmd.Context(), db)
+			queues, err := flywheel.ListQueues(cmd.Context(), executorOf(db))
 			if err != nil {
 				return err
 			}
@@ -79,7 +78,7 @@ func newQueuesConcurrencyCmd(configPath *string) *cobra.Command {
 			}
 			defer closeDB(db)
 			if err := flywheel.SetQueueConcurrency(
-				flywheel.WithActor(cmd.Context(), operatorActor(reason)), db, queue, n,
+				flywheel.WithActor(cmd.Context(), operatorActor(reason)), executorOf(db), queue, n,
 			); err != nil {
 				return err
 			}
@@ -131,14 +130,14 @@ func newQueuesResumeCmd(configPath *string) *cobra.Command {
 // operating-system user, with reason, and reports the result, mirroring
 // mutateJob.
 func mutateQueue(
-	cmd *cobra.Command, configPath, queue, reason string, mutate func(context.Context, *gorm.DB, string) error, verb string,
+	cmd *cobra.Command, configPath, queue, reason string, mutate func(context.Context, flywheel.Executor, string) error, verb string,
 ) error {
 	_, db, _, err := loadAndOpen(configPath)
 	if err != nil {
 		return err
 	}
 	defer closeDB(db)
-	if err := mutate(flywheel.WithActor(cmd.Context(), operatorActor(reason)), db, queue); err != nil {
+	if err := mutate(flywheel.WithActor(cmd.Context(), operatorActor(reason)), executorOf(db), queue); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", verb, queue)

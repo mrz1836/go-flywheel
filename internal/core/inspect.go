@@ -9,8 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // Read-API page defaults, applied when a Limit is not positive.
@@ -96,7 +95,7 @@ type ListRunningParams struct {
 // later: in that gap the job is reported as Starting rather than dropped.
 // Elapsed, LeaseExpired, and Slow are computed in Go against the context clock.
 // It returns at most MaxReadLimit jobs, whatever p.Limit asks for.
-func ListRunning(ctx context.Context, db *gorm.DB, p ListRunningParams) ([]RunningJob, error) {
+func ListRunning(ctx context.Context, db Executor, p ListRunningParams) ([]RunningJob, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: ListRunning: db is nil")
 	}
@@ -134,16 +133,13 @@ func baselineMap(list []Baseline) map[string]Baseline {
 // compare running attempts with their baselines, and returns none of them to a
 // caller, so a smaller page would only hide a slow attempt behind longer ones.
 func listRunning(
-	ctx context.Context, db *gorm.DB, p ListRunningParams, baselines map[string]Baseline,
+	ctx context.Context, db Executor, p ListRunningParams, baselines map[string]Baseline,
 ) ([]RunningJob, error) {
 	limit := p.Limit
 	if limit <= 0 {
 		limit = defaultListRunningLimit
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("read running jobs: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	query := `SELECT j.id AS job_id, j.kind, j.queue, j.attempt, j.max_attempts, j.parent_job_id, j.leased_until, ` +
 		`r.id AS run_id, r.executor_class, r.executor_id, r.started_at, r.progress ` +
@@ -164,7 +160,7 @@ func listRunning(
 		return nil, fmt.Errorf("read running jobs: %w", err)
 	}
 
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	out := make([]RunningJob, len(rows))
 	for i := range rows {
 		r := rows[i]
@@ -293,7 +289,7 @@ type ListFinishedParams struct {
 //
 // finalized_at bounds and cursors compare in the zone the jobs table was written
 // in. A cursor taken from a previous page's job round-trips exactly.
-func ListFinished(ctx context.Context, db *gorm.DB, p ListFinishedParams) ([]JobView, error) {
+func ListFinished(ctx context.Context, db Executor, p ListFinishedParams) ([]JobView, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: ListFinished: db is nil")
 	}
@@ -316,10 +312,7 @@ func ListFinished(ctx context.Context, db *gorm.DB, p ListFinishedParams) ([]Job
 	}
 	states = unique
 	limit := readLimit(p.Limit, defaultListFinishedLimit)
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: ListFinished: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 
 	var all []jobRow
 	for _, s := range states {
@@ -393,19 +386,16 @@ type SlowRunsParams struct {
 // see. Superseded runs are included and flagged. Crashed runs have no duration
 // and are not ranked. It returns at most MaxReadLimit runs, whatever p.Limit asks
 // for.
-func SlowRuns(ctx context.Context, db *gorm.DB, p SlowRunsParams) ([]JobRunView, error) {
+func SlowRuns(ctx context.Context, db Executor, p SlowRunsParams) ([]JobRunView, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: SlowRuns: db is nil")
 	}
 	limit := readLimit(p.Limit, defaultSlowRunsLimit)
 	since := p.Since
 	if since.IsZero() {
-		since = models.ClockFrom(ctx).Now(ctx).Add(-defaultSlowRunsWindow)
+		since = clock.ClockFrom(ctx).Now(ctx).Add(-defaultSlowRunsWindow)
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: SlowRuns: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	query := "SELECT r." + strings.ReplaceAll(jobRunColumns, ", ", ", r.") +
 		" FROM job_run_finishes AS f JOIN job_runs r ON r.id = f.run_id WHERE f.finished_at >= " + a.bind(since.UTC()) +
@@ -451,15 +441,12 @@ type QueueDepth struct {
 //
 // A queue appears once it holds any non-terminal job. It is a sample, not a
 // transaction — see SampleQueueHealth.
-func QueueDepths(ctx context.Context, db *gorm.DB) ([]QueueDepth, error) {
+func QueueDepths(ctx context.Context, db Executor) ([]QueueDepth, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: QueueDepths: db is nil")
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: QueueDepths: %w", err)
-	}
+	now := clock.ClockFrom(ctx).Now(ctx)
+	ex := withSQLiteTimes(db)
 	depths := map[string]*QueueDepth{}
 	get := func(q string) *QueueDepth {
 		d, ok := depths[q]
@@ -585,14 +572,11 @@ type ActiveCount struct {
 // The state predicate is the jobs_state index's access path, so the read visits
 // only in-flight rows however much finished history the table holds — which is
 // why it, and not a GROUP BY kind over all of jobs, is the per-kind backlog read.
-func CountActiveByKind(ctx context.Context, db *gorm.DB) ([]ActiveCount, error) {
+func CountActiveByKind(ctx context.Context, db Executor) ([]ActiveCount, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: CountActiveByKind: db is nil")
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: CountActiveByKind: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	rows, err := ex.Query(ctx, "SELECT kind, queue, state, count(*) AS count FROM jobs WHERE state IN "+
 		a.bindList(nonTerminalStateStrings())+" AND deleted_at IS NULL GROUP BY kind, queue, state "+

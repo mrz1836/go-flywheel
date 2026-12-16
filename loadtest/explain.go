@@ -366,7 +366,7 @@ func captureClaimSQL(
 	}
 	capture := &statementCapture{ConnPool: tx.Statement.ConnPool}
 	tx.Statement.ConnPool = capture
-	_, dequeueErr := flywheel.NewPostgresDriver(tx).Dequeue(
+	_, dequeueErr := flywheel.NewPostgresDriver(executorOf(tx)).Dequeue(
 		ctx, queues, flywheel.ExecutorClass(class), claimAny, limit, lease,
 	)
 	tx.Statement.ConnPool = capture.ConnPool

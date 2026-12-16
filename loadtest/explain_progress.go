@@ -178,7 +178,7 @@ func captureProgressSQL(ctx context.Context, cfg ExplainConfig, schema string) (
 	log := newStatementLog(session.Statement.ConnPool)
 	session.Statement.ConnPool = log
 
-	if _, err := flywheel.Progress(ctx, session, progressParentID); err != nil {
+	if _, err := flywheel.Progress(ctx, executorOf(session), progressParentID); err != nil {
 		return nil, fmt.Errorf("loadtest: capture progress SQL: %w", err)
 	}
 	var out []string

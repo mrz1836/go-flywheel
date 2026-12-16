@@ -159,14 +159,17 @@ func main() {
 // library-owned install: one SQLite file, no other writer, no migration tool. A
 // host whose application schema shares this database installs the tables from
 // its own loader and calls flywheel.InstallIndexes instead.
-func openDB() (*gorm.DB, error) {
-	db, err := gorm.Open(sqlite.Open(dbFile), &gorm.Config{})
+func openDB() (flywheel.Executor, error) {
+	gdb, err := gorm.Open(sqlite.Open(dbFile), &gorm.Config{})
 	if err != nil {
 		return nil, fmt.Errorf("open: %w", err)
 	}
-	if sqlDB, derr := db.DB(); derr == nil {
-		sqlDB.SetMaxOpenConns(1)
+	sqlDB, err := gdb.DB()
+	if err != nil {
+		return nil, fmt.Errorf("open: %w", err)
 	}
+	sqlDB.SetMaxOpenConns(1)
+	db := flywheel.WrapSQL(sqlDB)
 	if err := flywheel.Migrate(db); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
@@ -175,7 +178,7 @@ func openDB() (*gorm.DB, error) {
 
 // enqueueWork produces one job for each routing case, which is the clearest way
 // to see what ExecutorClass decides.
-func enqueueWork(ctx context.Context, db *gorm.DB, logger *slog.Logger) error {
+func enqueueWork(ctx context.Context, db flywheel.Executor, logger *slog.Logger) error {
 	client := flywheel.NewClient(db)
 
 	// Pinned to the long-running pool: only a runner whose ExecutorClass is
@@ -219,7 +222,7 @@ func enqueueWork(ctx context.Context, db *gorm.DB, logger *slog.Logger) error {
 // the stuck-lease sweep that reclaims jobs whose executor died — running a
 // second one in the burst process would double every tick and race every sweep.
 // One process, one scheduler; every other process leaves SchedulerConfig nil.
-func runWorkerProcess(ctx context.Context, db *gorm.DB, logger *slog.Logger) error {
+func runWorkerProcess(ctx context.Context, db flywheel.Executor, logger *slog.Logger) error {
 	// One driver, shared by this process's runner and its scheduler.
 	driver := flywheel.NewSQLiteDriver(db)
 
@@ -249,7 +252,7 @@ func runWorkerProcess(ctx context.Context, db *gorm.DB, logger *slog.Logger) err
 
 // runBurstProcess is the bounded deployment: no Node, no scheduler, one bare
 // Runner drained under a deadline.
-func runBurstProcess(ctx context.Context, db *gorm.DB, logger *slog.Logger) error {
+func runBurstProcess(ctx context.Context, db flywheel.Executor, logger *slog.Logger) error {
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
 		DB:            db,
 		Driver:        flywheel.NewSQLiteDriver(db),

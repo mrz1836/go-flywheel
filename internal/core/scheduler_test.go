@@ -180,7 +180,7 @@ func TestSchedulerSweepFiresOnSweep(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	obs := &recordingObserver{}
-	sched := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Observer: obs})
+	sched := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Observer: obs})
 
 	now := time.Now().UTC()
 	jobID := models.NewID()

@@ -219,10 +219,10 @@ func TestFenceOperatorActionsClearTheToken(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		act  func(ctx context.Context, db *gorm.DB, id string) error
+		act  func(ctx context.Context, db Executor, id string) error
 	}{
 		{"cancel", CancelJob},
-		{"retry", func(ctx context.Context, db *gorm.DB, id string) error {
+		{"retry", func(ctx context.Context, db Executor, id string) error {
 			return RetryJobWithOptions(ctx, db, id, RetryOpts{AllowRunning: true})
 		}},
 	} {
@@ -237,7 +237,7 @@ func TestFenceOperatorActionsClearTheToken(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, batch, 1)
 
-			require.NoError(t, tc.act(ctx, db, batch[0].ID))
+			require.NoError(t, tc.act(ctx, execOf(db), batch[0].ID))
 			assert.Nil(t, leaseToken(t, db, batch[0].ID), "the operator action releases the claim")
 
 			// And the running attempt's finalize is now a true no-op.

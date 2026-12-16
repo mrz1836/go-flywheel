@@ -38,7 +38,7 @@ func TestRunnerResolveTimeoutPrecedence(t *testing.T) {
 func TestClientPersistsTimeoutMs(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	id, err := Insert(context.Background(), NewClient(db), successArgs{V: "x"}, InsertOpts{Timeout: 250 * time.Millisecond})
+	id, err := Insert(context.Background(), NewClient(execOf(db)), successArgs{V: "x"}, InsertOpts{Timeout: 250 * time.Millisecond})
 	require.NoError(t, err)
 
 	var row struct{ TimeoutMs *int }
@@ -75,7 +75,7 @@ func TestRunnerWorkerTimeoutRetriesAndRecordsTimeoutOutcome(t *testing.T) {
 	r := newRunner(t, db, reg)
 	ctx := context.Background()
 
-	id, err := Insert(ctx, NewClient(db), timeoutArgs{}, InsertOpts{Timeout: 20 * time.Millisecond})
+	id, err := Insert(ctx, NewClient(execOf(db)), timeoutArgs{}, InsertOpts{Timeout: 20 * time.Millisecond})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)
@@ -104,14 +104,14 @@ func TestRunnerDefaultTimeoutAppliesWhenNoPerJobTimeout(t *testing.T) {
 	Register(reg, w)
 
 	r, err := NewRunner(RunnerConfig{
-		DB: db, Driver: NewSQLiteDriver(db), Registry: reg,
+		DB: execOf(db), Driver: NewSQLiteDriver(execOf(db)), Registry: reg,
 		Queues: []string{"default", "periodic"}, ClaimAnyClass: true, Concurrency: 1,
 		DefaultTimeout: 20 * time.Millisecond,
 	})
 	require.NoError(t, err)
 
 	ctx := context.Background()
-	id, err := Insert(ctx, NewClient(db), timeoutArgs{}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), timeoutArgs{}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)

@@ -10,39 +10,39 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestGormTx(t *testing.T) {
+func TestInTxOnADatabase(t *testing.T) {
 	t.Parallel()
-	gormTxSuite(t, sqliteOpener)
+	inTxDBSuite(t, sqliteOpener)
 }
 
-// gormTxSuite proves the way back from plain SQL to GORM: inside gormTx, the
-// handle gormHandleOf returns is the transaction's own, so what GORM writes on
-// it commits and rolls back with what the executor writes; and a gormTx inside
-// a caller's transaction rolls back only itself.
-func gormTxSuite(t *testing.T, open dbOpener) {
+// inTxDBSuite proves inTx on a database: what is written on the transaction it
+// hands out commits when the block succeeds and rolls back when it fails, and
+// inside a caller's transaction a failing block rolls back only itself, leaving
+// the caller's transaction usable on PostgreSQL too.
+func inTxDBSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 
-	t.Run("a GORM write on the handle commits with the executor's transaction", func(t *testing.T) {
+	t.Run("the block's writes commit with its transaction", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		ctx := context.Background()
 		var id string
-		require.NoError(t, gormTx(ctx, db, func(ex Executor) error {
+		require.NoError(t, inTx(ctx, execOf(db), func(ex Executor) error {
 			id = writeThroughBoth(ctx, t, ex)
 			return nil
 		}))
 		row := jobRowByID(t, db, id)
 		assert.Equal(t, 7, row.Priority, "the executor's update committed")
-		assert.Equal(t, "tx.handle", row.Kind, "the GORM insert committed")
+		assert.Equal(t, "tx.handle", row.Kind, "the insert committed")
 	})
 
-	t.Run("a GORM write on the handle rolls back with the executor's transaction", func(t *testing.T) {
+	t.Run("the block's writes roll back with its transaction", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		ctx := context.Background()
 		errRollBack := errors.New("roll back")
 		var id string
-		err := gormTx(ctx, db, func(ex Executor) error {
+		err := inTx(ctx, execOf(db), func(ex Executor) error {
 			id = writeThroughBoth(ctx, t, ex)
 			return errRollBack
 		})
@@ -52,7 +52,7 @@ func gormTxSuite(t *testing.T, open dbOpener) {
 		assert.Zero(t, n, "neither write survived the rollback")
 	})
 
-	t.Run("inside a caller's transaction a failing gormTx rolls back only itself", func(t *testing.T) {
+	t.Run("inside a caller's transaction a failing block rolls back only itself", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		ctx := context.Background()
@@ -61,7 +61,7 @@ func gormTxSuite(t *testing.T, open dbOpener) {
 		var after, inner string
 		require.NoError(t, db.Transaction(func(outer *gorm.DB) error {
 			require.NoError(t, outer.Model(&jobRow{}).Where("id = ?", before).Update("priority", 3).Error)
-			err := gormTx(ctx, outer, func(ex Executor) error {
+			err := inTx(ctx, execOf(outer), func(ex Executor) error {
 				inner = writeThroughBoth(ctx, t, ex)
 				// A statement that fails: on PostgreSQL it aborts the transaction it
 				// runs in, so the caller's next statement works only if this block
@@ -81,34 +81,21 @@ func gormTxSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, db.Model(&jobRow{}).Where("id = ?", inner).Count(&n).Error)
 		assert.Zero(t, n, "the block's own writes rolled back")
 	})
-
-	t.Run("gormHandleOf knows only bridged executors", func(t *testing.T) {
-		t.Parallel()
-		db := open(t)
-		ex, err := bridgeGORM(db)
-		require.NoError(t, err)
-		h, ok := gormHandleOf(ex)
-		require.True(t, ok)
-		assert.Same(t, db, h)
-		sqlDB, err := db.DB()
-		require.NoError(t, err)
-		_, ok = gormHandleOf(WrapSQL(sqlDB, WithDialect(dialectOfGorm(db))))
-		assert.False(t, ok, "an executor bridgeGORM did not return has no handle")
-	})
 }
 
-// writeThroughBoth inserts a job through the GORM handle behind ex, then raises
-// its priority to 7 with plain SQL on ex, and returns its id. Each half fails
-// the test on its own error.
+// writeThroughBoth inserts a job of kind tx.handle on ex, then raises its
+// priority to 7 on ex, and returns its id. The update finding the uncommitted
+// insert proves both statements ran in one transaction.
 func writeThroughBoth(ctx context.Context, t *testing.T, ex Executor) string {
 	t.Helper()
-	h, ok := gormHandleOf(ex)
-	require.True(t, ok, "an executor gormTx hands out has a GORM handle")
-	id := seedTxJob(t, h, "tx.handle")
-	n, err := ex.Exec(ctx, `UPDATE jobs SET priority = $1 WHERE id = $2`, 7, id)
+	row := buildRow(ctx, "tx.handle", []byte(`{}`), InsertOpts{})
+	require.NoError(t, completeRow(&row))
+	_, err := ex.Exec(ctx, insertChildSQL, insertArgs(&row)...)
 	require.NoError(t, err)
-	require.EqualValues(t, 1, n, "the executor sees the handle's uncommitted row: one transaction")
-	return id
+	n, err := ex.Exec(ctx, `UPDATE jobs SET priority = $1 WHERE id = $2`, 7, row.ID)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n, "the update sees the uncommitted insert: one transaction")
+	return row.ID
 }
 
 // seedTxJob inserts an available job of kind through db and returns its id,
@@ -120,22 +107,14 @@ func seedTxJob(t *testing.T, db *gorm.DB, kind string) string {
 	return row.ID
 }
 
-// dialectOfGorm is the dialect of a GORM handle, as bridgeGORM reads it.
-func dialectOfGorm(db *gorm.DB) Dialect {
-	if db.Name() == "sqlite" {
-		return DialectSQLite
-	}
-	return DialectPostgres
-}
-
-// TestGormTxTakesTheWriteLockTheDSNAsksFor proves gormTx begins its transaction
+// TestInTxTakesTheWriteLockTheDSNAsksFor proves inTx begins its transaction
 // the way the connection's DSN says: with _txlock=immediate, SQLite's write
 // lock is held from BEGIN, before any statement, so the serialized claim never
 // has to upgrade a read lock. A second connection that asks for the write lock
 // while the transaction is open, and does not wait, is refused. On a DSN
 // without the parameter the same request succeeds, which is what shows the test
 // can tell the two apart.
-func TestGormTxTakesTheWriteLockTheDSNAsksFor(t *testing.T) {
+func TestInTxTakesTheWriteLockTheDSNAsksFor(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name    string
@@ -149,13 +128,13 @@ func TestGormTxTakesTheWriteLockTheDSNAsksFor(t *testing.T) {
 			t.Parallel()
 			dsn := fileDSN(t, "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
 			db := openSQLiteRaw(t, dsn+tc.txlock, 0)
-			require.NoError(t, Migrate(db))
+			require.NoError(t, Migrate(execOf(db)))
 			other := openSQLiteRaw(t, dsn+"&_pragma=busy_timeout(0)", 1)
 			otherDB, err := other.DB()
 			require.NoError(t, err)
 
 			ctx := context.Background()
-			require.NoError(t, gormTx(ctx, db, func(Executor) error {
+			require.NoError(t, inTx(ctx, execOf(db), func(Executor) error {
 				conn, err := otherDB.Conn(ctx)
 				require.NoError(t, err)
 				defer func() { _ = conn.Close() }()

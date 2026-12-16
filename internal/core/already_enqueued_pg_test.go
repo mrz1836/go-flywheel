@@ -68,7 +68,7 @@ func TestInsertUniqueKeyRaceNamesTheWinnerPostgres(t *testing.T) {
 			sqlDB, err := db.DB()
 			require.NoError(t, err)
 			sqlDB.SetMaxOpenConns(20)
-			c := NewClient(db)
+			c := NewClient(execOf(db))
 			ctx := context.Background()
 
 			ids := make([]string, racers)
@@ -86,7 +86,7 @@ func TestInsertUniqueKeyRaceNamesTheWinnerPostgres(t *testing.T) {
 					}
 					txErr := db.Transaction(func(tx *gorm.DB) error {
 						opts := tc.opts
-						opts.Tx = tx
+						opts.Exec = execOf(tx)
 						ids[i], errs[i] = Enqueue(ctx, c, "race", []byte(`{}`), opts)
 						return nil
 					})
@@ -201,7 +201,7 @@ func TestInsertTxCollisionUnderRepeatableReadPostgres(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			db := NewPostgresIsolatedDB(t)
-			c := NewClient(db)
+			c := NewClient(execOf(db))
 			ctx := context.Background()
 			opts := tc.opts("rr")
 
@@ -214,7 +214,7 @@ func TestInsertTxCollisionUnderRepeatableReadPostgres(t *testing.T) {
 			require.NoError(t, err)
 
 			txOpts := opts
-			txOpts.Tx = tx
+			txOpts.Exec = execOf(tx)
 			_, err = Enqueue(ctx, c, "dup", []byte(`{}`), txOpts)
 			require.ErrorContains(t, err, "(SQLSTATE 40001)", "a serialization failure, not a collision")
 			assert.NotErrorIs(t, err, ErrAlreadyEnqueued)
@@ -223,9 +223,9 @@ func TestInsertTxCollisionUnderRepeatableReadPostgres(t *testing.T) {
 			// The retry sees the holder.
 			var collision error
 			require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-				txOpts.Tx = tx
+				txOpts.Exec = execOf(tx)
 				_, collision = Enqueue(ctx, c, "dup", []byte(`{}`), txOpts)
-				_, e := Enqueue(ctx, c, "after", []byte(`{}`), InsertOpts{Tx: tx})
+				_, e := Enqueue(ctx, c, "after", []byte(`{}`), InsertOpts{Exec: execOf(tx)})
 				return e
 			}, repeatableRead), "the retried transaction commits")
 			requireHolder(t, collision, holder, tc.key("rr"))

@@ -204,13 +204,13 @@ func settle(ctx context.Context, db *gorm.DB) {
 func explorerShapes(now time.Time, running string) []explorerShape {
 	page := func(q flywheel.JobQuery) func(ctx context.Context, db *gorm.DB) error {
 		return func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueryJobs(ctx, db, q)
+			_, err := flywheel.QueryJobs(ctx, executorOf(db), q)
 			return err
 		}
 	}
 	count := func(q flywheel.JobQuery) func(ctx context.Context, db *gorm.DB) error {
 		return func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.CountJobs(ctx, db, q)
+			_, err := flywheel.CountJobs(ctx, executorOf(db), q)
 			return err
 		}
 	}
@@ -254,7 +254,7 @@ func explorerShapes(now time.Time, running string) []explorerShape {
 		{"CountJobs at the cap: 10,000 of one kind", "", false, count(flywheel.JobQuery{Kinds: []string{"kind-cap"}})},
 		{"CountJobs past the cap: every job", "", false, count(flywheel.JobQuery{})},
 		{"GetJob, a running job and its run", "", false, func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.GetJob(ctx, db, running)
+			_, err := flywheel.GetJob(ctx, executorOf(db), running)
 			return err
 		}},
 	}

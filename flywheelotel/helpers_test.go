@@ -8,6 +8,7 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -76,7 +77,7 @@ func runAll(
 ) {
 	t.Helper()
 	runWith(t, ctx, flywheel.RunnerConfig{
-		DB:       db,
+		DB:       flywheeltest.ExecutorOf(db),
 		Registry: reg,
 		Client:   client,
 		Middleware: append([]flywheel.Middleware{
@@ -106,7 +107,7 @@ func runWith(t *testing.T, ctx context.Context, cfg flywheel.RunnerConfig) {
 
 // hookedClient returns a Client whose inserts carry the caller's trace context.
 func hookedClient(db *gorm.DB) *flywheel.Client {
-	return flywheel.NewClientWithOptions(db, flywheel.ClientOpts{InsertHook: NewInsertHook()})
+	return flywheel.NewClientWithOptions(flywheeltest.ExecutorOf(db), flywheel.ClientOpts{InsertHook: NewInsertHook()})
 }
 
 // enqueue inserts a job of kind through c on ctx.

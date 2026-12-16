@@ -25,7 +25,7 @@ type middlewareKey string
 func middlewareRunner(t *testing.T, db *gorm.DB, reg *Registry, mws ...Middleware) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
-		DB:            db,
+		DB:            execOf(db),
 		Driver:        driverForTest(t, db),
 		Registry:      reg,
 		Queues:        []string{"default"},
@@ -44,7 +44,7 @@ func middlewareRunner(t *testing.T, db *gorm.DB, reg *Registry, mws ...Middlewar
 func enqueueOnce(t *testing.T, db *gorm.DB, kind string, opts InsertOpts) string {
 	t.Helper()
 	opts.MaxAttempts = 1
-	id, err := Enqueue(context.Background(), NewClient(db), kind, []byte(`{}`), opts)
+	id, err := Enqueue(context.Background(), NewClient(execOf(db)), kind, []byte(`{}`), opts)
 	require.NoError(t, err)
 	return id
 }
@@ -276,7 +276,7 @@ func TestNewRunnerRefusesANilMiddleware(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			r, err := NewRunner(RunnerConfig{
-				DB: db, Driver: driverForTest(t, db), Registry: NewRegistry(), Queues: []string{"default"},
+				DB: execOf(db), Driver: driverForTest(t, db), Registry: NewRegistry(), Queues: []string{"default"},
 				Middleware: mws,
 			})
 			require.Error(t, err)
@@ -405,7 +405,7 @@ func TestAttemptOutcomeMatchesTheRecordedVerdict(t *testing.T) {
 			}},
 			fixedClassifier: fixedClassifier{ErrorPermanent},
 		})
-		id, err := Enqueue(context.Background(), NewClient(db), "mw.classified", []byte(`{}`), InsertOpts{})
+		id, err := Enqueue(context.Background(), NewClient(execOf(db)), "mw.classified", []byte(`{}`), InsertOpts{})
 		require.NoError(t, err)
 		require.NoError(t, drainWithin(middlewareRunner(t, db, reg, mw)))
 

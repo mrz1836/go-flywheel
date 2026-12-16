@@ -39,7 +39,7 @@ func TestRollupLogsEachAnomalyOnsetOnce(t *testing.T) {
 
 	h := &captureHandler{}
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db), Logger: slog.New(h),
+		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(h),
 		StatsRollupInterval: time.Minute, StatsAnomalyLog: true,
 	})
 	ctx := fixedClockCtx(hourAt(rollupBase, 13).Add(10 * time.Minute))
@@ -76,7 +76,7 @@ func TestRollupDoesNotWarnAboutOldHistory(t *testing.T) {
 	seedHistory(t, db, runs)
 	h := &captureHandler{}
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db), Logger: slog.New(h),
+		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(h),
 		StatsRollupInterval: time.Minute, StatsAnomalyLog: true,
 	})
 	s.rollupOnce(fixedClockCtx(hourAt(rollupBase, 13+24)))
@@ -97,7 +97,7 @@ func TestHeartbeatCountsSlowRunsAndWarnsOnce(t *testing.T) {
 	seedHistory(t, db, hist)
 	h := &captureHandler{}
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db), Logger: slog.New(h),
+		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(h),
 		StatsRollupInterval: time.Minute, HealthSampleInterval: time.Minute,
 	})
 	ctx := fixedClockCtx(inspectT0)
@@ -130,7 +130,7 @@ func TestHeartbeatOmitsSlowRunningWithoutTheRollup(t *testing.T) {
 	db := newDB(t)
 	h := &captureHandler{}
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db), Logger: slog.New(h), HealthSampleInterval: time.Minute,
+		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(h), HealthSampleInterval: time.Minute,
 	})
 	s.logHealth(context.Background())
 	pulses := h.recordsFor(healthLogMsg)
@@ -151,7 +151,7 @@ func TestRollupOnceLogsCatchUp(t *testing.T) {
 	seedHistory(t, db, runs)
 	h := &captureHandler{}
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db), Logger: slog.New(h),
+		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(h),
 		StatsRollupInterval: time.Minute, StatsMaxHoursPerPass: 2,
 	})
 	s.rollupOnce(fixedClockCtx(hourAt(rollupBase, 6)))

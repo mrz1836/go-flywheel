@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-
-	"gorm.io/datatypes"
 )
 
 // histVersion names the bucket bounds a stored histogram was counted against.
@@ -140,7 +138,7 @@ func (h histogram) quantile(q float64, maxMs int64) int64 {
 // pairs in bucket order, omitting empty buckets. An hour of one kind touches a
 // handful of the ~100 buckets, so the sparse form is a few dozen bytes where the
 // dense one would be several hundred.
-func (h histogram) marshal() datatypes.JSON {
+func (h histogram) marshal() jsonText {
 	pairs := make([][2]int64, 0, 8)
 	for i, c := range h {
 		if c != 0 {
@@ -150,9 +148,9 @@ func (h histogram) marshal() datatypes.JSON {
 	out, err := json.Marshal(pairs)
 	if err != nil {
 		// Marshaling a slice of integer pairs cannot fail.
-		return datatypes.JSON("[]")
+		return jsonText("[]")
 	}
-	return datatypes.JSON(out)
+	return jsonText(out)
 }
 
 // parseSparseHist parses the stored sparse form — [[bucket, count], …] — without

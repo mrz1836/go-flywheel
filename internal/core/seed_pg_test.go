@@ -22,7 +22,7 @@ import (
 func newSeedPostgresDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db := NewPostgresIsolatedDB(t)
-	require.NoError(t, InstallIndexes(context.Background(), db))
+	require.NoError(t, InstallIndexes(context.Background(), execOf(db)))
 	return db
 }
 
@@ -45,10 +45,10 @@ func TestSeedRunIsAStableForeignKeyTargetPostgres(t *testing.T) {
 		job_run_id text REFERENCES job_runs(id) ON DELETE SET NULL
 	)`).Error)
 
-	jobID, err := Enqueue(ctx, NewClient(db), "test.kind", []byte(`{}`), InsertOpts{})
+	jobID, err := Enqueue(ctx, NewClient(execOf(db)), "test.kind", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
 
-	runID, err := SeedRun(ctx, db, RunSeed{
+	runID, err := SeedRun(ctx, execOf(db), RunSeed{
 		JobID:         jobID,
 		Attempt:       1,
 		ExecutorClass: "worker",
@@ -95,16 +95,16 @@ func TestSeedRunRejectsAttemptCollisionPostgres(t *testing.T) {
 	ctx := context.Background()
 	db := newSeedPostgresDB(t)
 
-	jobID, err := Enqueue(ctx, NewClient(db), "test.kind", []byte(`{}`), InsertOpts{})
+	jobID, err := Enqueue(ctx, NewClient(execOf(db)), "test.kind", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
 
-	_, err = SeedRun(ctx, db, RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1"})
+	_, err = SeedRun(ctx, execOf(db), RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1"})
 	require.NoError(t, err)
 
-	_, err = SeedRun(ctx, db, RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-2"})
+	_, err = SeedRun(ctx, execOf(db), RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-2"})
 	assert.ErrorIs(t, err, ErrRunAlreadyRecorded)
 
-	_, err = SeedRun(ctx, db, RunSeed{JobID: jobID, Attempt: 2, ExecutorID: "exec-1"})
+	_, err = SeedRun(ctx, execOf(db), RunSeed{JobID: jobID, Attempt: 2, ExecutorID: "exec-1"})
 	assert.NoError(t, err, "a distinct attempt is a new record, not a duplicate")
 }
 
@@ -114,13 +114,13 @@ func TestSeedRunHonorsTxPostgres(t *testing.T) {
 	ctx := context.Background()
 	db := newSeedPostgresDB(t)
 
-	jobID, err := Enqueue(ctx, NewClient(db), "test.kind", []byte(`{}`), InsertOpts{})
+	jobID, err := Enqueue(ctx, NewClient(execOf(db)), "test.kind", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
 
 	var runID string
 	require.Error(t, db.Transaction(func(tx *gorm.DB) error {
 		var seedErr error
-		runID, seedErr = SeedRun(ctx, db, RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1", Tx: tx})
+		runID, seedErr = SeedRun(ctx, execOf(tx), RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1"})
 		require.NoError(t, seedErr)
 		return assert.AnError
 	}))

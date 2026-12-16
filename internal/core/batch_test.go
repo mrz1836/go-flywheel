@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // batchItems builds n plain BatchItems whose args carry their input index, so a
@@ -52,40 +51,6 @@ func TestChunkSizeFor(t *testing.T) {
 	}
 }
 
-// TestConflictChunkRowsAffectedIsUnusableForCounting is a characterization gate:
-// it pins why a chunk is not written with GORM's Create. A conflicting []jobRow
-// chunk created through GORM reports RowsAffected == len(chunk), because GORM
-// appends RETURNING for the defaulted JSON columns, so the count cannot say which
-// rows landed. The chunk is plain SQL ending in RETURNING id instead, whose
-// returned ids are the landed rows; anyone who moves it back to GORM's Create and
-// counts with RowsAffected breaks the count — and this test fails to say so.
-func TestConflictChunkRowsAffectedIsUnusableForCounting(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	ctx := context.Background()
-
-	// A pre-existing row whose unique_key the middle batch row collides with.
-	existing := buildRow(ctx, "k", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
-	require.NoError(t, db.Create(&existing).Error)
-
-	rows := []jobRow{
-		buildRow(ctx, "k", []byte(`{}`), InsertOpts{}),
-		buildRow(ctx, "k", []byte(`{}`), InsertOpts{UniqueKey: "dup"}),
-		buildRow(ctx, "k", []byte(`{}`), InsertOpts{}),
-	}
-	res := db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&rows)
-	require.NoError(t, res.Error)
-
-	assert.EqualValues(t, len(rows), res.RowsAffected,
-		"RowsAffected is pinned to len(chunk) by GORM's RETURNING write-back, so a chunk written through "+
-			"GORM's Create could not tell a skipped row from a landed one")
-
-	// Ground truth: only two of the three landed.
-	var count int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "k").Count(&count).Error)
-	assert.EqualValues(t, 3, count) // existing + 2 that landed
-}
-
 // TestConflictChunkSkipsIntraBatchDuplicate is the second characterization gate:
 // two rows sharing a unique_key in ONE statement. The old one-by-one loop got
 // intra-batch dedup for free; the batch relies on the DB's conflict semantics, so
@@ -95,8 +60,7 @@ func TestConflictChunkSkipsIntraBatchDuplicate(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	ex, err := bridgeGORM(db)
-	require.NoError(t, err)
+	ex := execOf(db)
 
 	rows := []jobRow{
 		buildRow(ctx, "k", []byte(`{}`), InsertOpts{UniqueKey: "same"}),
@@ -116,7 +80,7 @@ func TestConflictChunkSkipsIntraBatchDuplicate(t *testing.T) {
 func TestInsertManyInsertsAllRowsInInputOrder(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	ctx := context.Background()
 
 	const n = 2500
@@ -152,7 +116,7 @@ func TestInsertManyInsertsAllRowsInInputOrder(t *testing.T) {
 func TestInsertManyDefaultChunkSizeIsDialectDefault(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	items := batchItems(defaultSQLiteChunk*2 + 10)
 	res, err := InsertMany(context.Background(), c, items, BatchOpts{})
@@ -168,7 +132,7 @@ func TestInsertManyDefaultChunkSizeIsDialectDefault(t *testing.T) {
 func TestInsertManySkipsDuplicatesPerRow(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	ctx := context.Background()
 
 	const (
@@ -242,7 +206,7 @@ func TestInsertManySkipDuplicatesFlag(t *testing.T) {
 			db := newDB(t)
 			ctx := context.Background()
 
-			holder, err := Enqueue(ctx, NewClient(db), "pre", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
+			holder, err := Enqueue(ctx, NewClient(execOf(db)), "pre", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
 			require.NoError(t, err)
 
 			items := []BatchItem{
@@ -251,7 +215,7 @@ func TestInsertManySkipDuplicatesFlag(t *testing.T) {
 				{Kind: "b", Args: []byte(`{}`)},
 			}
 			hooked, pool := withHookPool(t, db, nil)
-			res, err := InsertMany(ctx, NewClient(hooked), items, BatchOpts{SkipDuplicates: tc.skip})
+			res, err := InsertMany(ctx, NewClient(execOf(hooked)), items, BatchOpts{SkipDuplicates: tc.skip})
 			require.NoError(t, err)
 			assert.Equal(t, 2, res.Inserted)
 			assert.Equal(t, tc.wantSkipped, res.Skipped)
@@ -292,7 +256,7 @@ func assertInsertManyIntraBatchDuplicatesNameTheSibling(t *testing.T, db *gorm.D
 		{Kind: "b", Args: []byte(`{}`), Opts: InsertOpts{UniqueActiveKey: "B"}},
 		{Kind: "b", Args: []byte(`{}`), Opts: InsertOpts{UniqueActiveKey: "B"}},
 	}
-	res, err := InsertMany(context.Background(), NewClient(db), items, BatchOpts{})
+	res, err := InsertMany(context.Background(), NewClient(execOf(db)), items, BatchOpts{})
 	require.NoError(t, err)
 	assert.Equal(t, 2, res.Inserted)
 	assert.Equal(t, 2, res.Skipped)
@@ -316,7 +280,7 @@ func TestInsertManyNamesHoldersAcrossChunks(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	pre, err := Enqueue(ctx, NewClient(db), "pre", []byte(`{}`), InsertOpts{UniqueActiveKey: "held"})
+	pre, err := Enqueue(ctx, NewClient(execOf(db)), "pre", []byte(`{}`), InsertOpts{UniqueActiveKey: "held"})
 	require.NoError(t, err)
 
 	plain := BatchItem{Kind: "b", Args: []byte(`{}`)}
@@ -328,7 +292,7 @@ func TestInsertManyNamesHoldersAcrossChunks(t *testing.T) {
 		plain, {Kind: "b", Args: []byte(`{}`), Opts: InsertOpts{UniqueActiveKey: "held"}}, // chunk 4: pre-existing holder
 	}
 	hooked, pool := withHookPool(t, db, nil)
-	res, err := InsertMany(ctx, NewClient(hooked), items, BatchOpts{ChunkSize: 2})
+	res, err := InsertMany(ctx, NewClient(execOf(hooked)), items, BatchOpts{ChunkSize: 2})
 	require.NoError(t, err)
 	assert.Equal(t, 5, res.Chunks)
 	assert.Equal(t, 8, res.Inserted)
@@ -350,17 +314,17 @@ func assertInsertManyTxNamesHolders(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		holder, err := Enqueue(ctx, c, "holder", []byte(`{}`), InsertOpts{UniqueKey: "x", Tx: tx})
+		holder, err := Enqueue(ctx, c, "holder", []byte(`{}`), InsertOpts{UniqueKey: "x", Exec: execOf(tx)})
 		require.NoError(t, err)
 
 		items := []BatchItem{
 			{Kind: "b", Args: []byte(`{}`), Opts: InsertOpts{UniqueKey: "x"}},
 			{Kind: "b", Args: []byte(`{}`)},
 		}
-		res, err := InsertMany(ctx, c, items, BatchOpts{Tx: tx})
+		res, err := InsertMany(ctx, c, items, BatchOpts{Exec: execOf(tx)})
 		require.NoError(t, err)
 		assert.Equal(t, []string{holder, ""}, res.ExistingIDs, "the holder written earlier on the transaction is named")
 		return nil
@@ -383,7 +347,7 @@ func TestInsertManyHolderReadFailureLeavesTheRowsLanded(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	_, err := Enqueue(ctx, NewClient(db), "pre", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
+	_, err := Enqueue(ctx, NewClient(execOf(db)), "pre", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
 	require.NoError(t, err)
 	hooked, pool := withHookPool(t, db, func(query string) error {
 		if strings.Contains(query, "unique_active_key") {
@@ -396,7 +360,7 @@ func TestInsertManyHolderReadFailureLeavesTheRowsLanded(t *testing.T) {
 		{Kind: "b", Args: []byte(`{}`)},
 		{Kind: "b", Args: []byte(`{}`), Opts: InsertOpts{UniqueKey: "dup"}},
 	}
-	res, err := InsertMany(ctx, NewClient(hooked), items, BatchOpts{})
+	res, err := InsertMany(ctx, NewClient(execOf(hooked)), items, BatchOpts{})
 	require.Len(t, holderReads(pool.recorded()), 1, "the holder read ran, and failed")
 	require.NoError(t, err, "a failed holder read is not a failed batch")
 	assert.Equal(t, 1, res.Inserted)
@@ -415,7 +379,7 @@ func TestInsertManyHolderReadFailureLeavesTheRowsLanded(t *testing.T) {
 func TestInsertManyReportsPartialProgress(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	ctx := context.Background()
 
 	items := batchItems(250) // chunks of 100: [0,99] [100,199] [200,249]
@@ -451,11 +415,11 @@ func TestInsertManyHonorsCallerTransaction(t *testing.T) {
 	t.Run("rollback leaves nothing", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		c := NewClient(db)
+		c := NewClient(execOf(db))
 
 		errRollback := errors.New("roll back the domain txn")
 		err := db.Transaction(func(tx *gorm.DB) error {
-			res, e := InsertMany(ctx, c, items, BatchOpts{Tx: tx})
+			res, e := InsertMany(ctx, c, items, BatchOpts{Exec: execOf(tx)})
 			require.NoError(t, e)
 			require.Equal(t, 2, res.Inserted)
 			return errRollback
@@ -470,10 +434,10 @@ func TestInsertManyHonorsCallerTransaction(t *testing.T) {
 	t.Run("commit lands every row", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		c := NewClient(db)
+		c := NewClient(execOf(db))
 
 		err := db.Transaction(func(tx *gorm.DB) error {
-			_, e := InsertMany(ctx, c, items, BatchOpts{Tx: tx})
+			_, e := InsertMany(ctx, c, items, BatchOpts{Exec: execOf(tx)})
 			return e
 		})
 		require.NoError(t, err)
@@ -489,7 +453,7 @@ func TestInsertManyHonorsCallerTransaction(t *testing.T) {
 func TestInsertManyTypedReadsKindAndMarshals(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	ctx := context.Background()
 
 	args := []typedArgs{{Value: "a"}, {Value: "b"}, {Value: "c"}}
@@ -510,7 +474,7 @@ func TestInsertManyTypedReadsKindAndMarshals(t *testing.T) {
 func TestInsertManyTypedRejectsKindlessArgs(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	_, err := InsertManyTyped(context.Background(), c, []kindlessArgs{{Value: "x"}}, InsertOpts{}, BatchOpts{})
 	require.ErrorIs(t, err, ErrMissingKind)
 }
@@ -519,7 +483,7 @@ func TestInsertManyTypedRejectsKindlessArgs(t *testing.T) {
 func TestInsertManyEmptyInputIsNoop(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	res, err := InsertMany(context.Background(), c, nil, BatchOpts{})
 	require.NoError(t, err)
 	assert.Equal(t, BatchResult{}, res)

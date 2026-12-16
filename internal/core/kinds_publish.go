@@ -9,9 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/datatypes"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // KindRecord is one kind of the published catalog in the job_kinds table: the
@@ -106,7 +104,7 @@ func scanKindRow(scan func(dest ...any) error) (jobKindRow, error) {
 // PublishKinds writes reg's catalog to the job_kinds table, so a process
 // without the registry (an API, the CLI) reads it with ListKinds. It is
 // PublishKindsWithOptions with the zero PublishKindsOpts.
-func PublishKinds(ctx context.Context, db *gorm.DB, reg *Registry) error {
+func PublishKinds(ctx context.Context, db Executor, reg *Registry) error {
 	return PublishKindsWithOptions(ctx, db, reg, PublishKindsOpts{})
 }
 
@@ -122,7 +120,7 @@ func PublishKinds(ctx context.Context, db *gorm.DB, reg *Registry) error {
 // kinds; for a kind both register, the last writer's KindInfo wins. A database
 // without the job_kinds table fails the call, naming the table; nothing at
 // startup reads it.
-func PublishKindsWithOptions(ctx context.Context, db *gorm.DB, reg *Registry, opts PublishKindsOpts) error {
+func PublishKindsWithOptions(ctx context.Context, db Executor, reg *Registry, opts PublishKindsOpts) error {
 	if db == nil {
 		return fmt.Errorf("flywheel: PublishKinds: db is nil")
 	}
@@ -133,7 +131,7 @@ func PublishKindsWithOptions(ctx context.Context, db *gorm.DB, reg *Registry, op
 	if len(kinds) == 0 {
 		return nil
 	}
-	now := models.ClockFrom(ctx).Now(ctx).UTC()
+	now := clock.ClockFrom(ctx).Now(ctx).UTC()
 	publisher := opts.Publisher
 	if publisher == "" {
 		publisher = executorIdentity()
@@ -146,16 +144,13 @@ func PublishKindsWithOptions(ctx context.Context, db *gorm.DB, reg *Registry, op
 			timeoutMs = &ms
 		}
 		args = append(args,
-			k.Kind, k.Description, jsonOrNull(datatypes.JSON(k.ArgsSchema)), jsonOrNull(datatypes.JSON(k.ExampleArgs)),
+			k.Kind, k.Description, jsonOrNull(jsonText(k.ArgsSchema)), jsonOrNull(jsonText(k.ExampleArgs)),
 			k.Queue, k.Priority, k.MaxAttempts, timeoutMs, string(k.ExecutorClass), k.ValidatesArgs, k.CustomBackoff,
 			k.ClassifiesErrors, publisher, now, now)
 	}
-	ex, err := bridgeGORM(db)
-	if err == nil {
-		_, err = ex.Exec(ctx, publishKindsSQL(len(kinds)), args...)
-	}
+	_, err := withSQLiteTimes(db).Exec(ctx, publishKindsSQL(len(kinds)), args...)
 	if err != nil {
-		return fmt.Errorf("flywheel: PublishKinds: %w", models.WrapDBError(err))
+		return fmt.Errorf("flywheel: PublishKinds: %w", err)
 	}
 	return nil
 }
@@ -164,13 +159,13 @@ func PublishKindsWithOptions(ctx context.Context, db *gorm.DB, reg *Registry, op
 // returns every row, not MaxReadLimit of them: the catalog lists a host's
 // kinds, which its code bounds, and a cut catalog would hide a kind. A database
 // without the job_kinds table fails the call.
-func ListKinds(ctx context.Context, db *gorm.DB) ([]KindRecord, error) {
+func ListKinds(ctx context.Context, db Executor) ([]KindRecord, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: ListKinds: db is nil")
 	}
 	rows, err := readKinds(ctx, db)
 	if err != nil {
-		return nil, fmt.Errorf("flywheel: ListKinds: %w", models.WrapDBError(err))
+		return nil, fmt.Errorf("flywheel: ListKinds: %w", err)
 	}
 	out := make([]KindRecord, len(rows))
 	for i, row := range rows {
@@ -201,11 +196,8 @@ func ListKinds(ctx context.Context, db *gorm.DB) ([]KindRecord, error) {
 
 // readKinds reads every catalog row on db's pool, or in db's transaction when db
 // is one, ordered by kind.
-func readKinds(ctx context.Context, db *gorm.DB) ([]jobKindRow, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, err
-	}
+func readKinds(ctx context.Context, db Executor) ([]jobKindRow, error) {
+	ex := withSQLiteTimes(db)
 	rows, err := ex.Query(ctx, listKindsSQL)
 	if err != nil {
 		return nil, err
@@ -227,7 +219,7 @@ func readKinds(ctx context.Context, db *gorm.DB) ([]jobKindRow, error) {
 
 // storedJSON returns a nullable JSON column as the raw message it holds, nil for
 // SQL NULL, which the column scans as the text null.
-func storedJSON(j datatypes.JSON) json.RawMessage {
+func storedJSON(j jsonText) json.RawMessage {
 	if len(j) == 0 || bytes.Equal(j, []byte("null")) {
 		return nil
 	}

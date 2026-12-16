@@ -49,17 +49,17 @@ func TestExplorerIndexesAreNeverInstalledByDefault(t *testing.T) {
 
 	bare := newBareSQLite(t)
 	installTablesFromMigrations(t, bare)
-	require.NoError(t, InstallIndexes(ctx, bare))
+	require.NoError(t, InstallIndexes(ctx, execOf(bare)))
 	for _, name := range explorerIndexNames {
 		assert.False(t, sqliteHasIndex(t, bare, name), "a plain InstallIndexes installs no %s", name)
 	}
 
-	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: explorerSet(t, "sqlite")}))
+	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: explorerSet(t, "sqlite")}))
 	require.True(t, sqliteHasIndex(t, db, "jobs_explore_kind"))
-	drift, err := InspectIndexes(ctx, db)
+	drift, err := InspectIndexes(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "InspectIndexes reports nothing about an explorer index a host installed")
-	require.NoError(t, Migrate(db), "a plain Migrate leaves a host's explorer indexes alone")
+	require.NoError(t, Migrate(execOf(db)), "a plain Migrate leaves a host's explorer indexes alone")
 	assert.True(t, sqliteHasIndex(t, db, "jobs_explore_kind"))
 }
 
@@ -98,7 +98,7 @@ func TestInstalledExplorerIndexesInspectClean(t *testing.T) {
 	t.Run("install_and_inspect", func(t *testing.T) {
 		db := newDB(t)
 		set := explorerSet(t, "sqlite")
-		drift, err := InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: set})
+		drift, err := InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: set})
 		require.NoError(t, err)
 		require.Len(t, drift, 3, "an extra index not yet installed is reported absent")
 		for i, d := range drift {
@@ -107,18 +107,18 @@ func TestInstalledExplorerIndexesInspectClean(t *testing.T) {
 			assert.Equal(t, set[i].DDL, d.Expected)
 		}
 
-		require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: set}))
+		require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: set}))
 		for _, idx := range set {
 			assert.True(t, sqliteHasIndex(t, db, idx.Name), "%s is created", idx.Name)
 		}
-		drift, err = InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: set})
+		drift, err = InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: set})
 		require.NoError(t, err)
 		assert.Empty(t, drift, "installed extras inspect clean")
-		require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: set}), "a re-install is a no-op")
+		require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: set}), "a re-install is a no-op")
 
-		plain, err := InspectIndexesWithOptions(ctx, db, InspectIndexOpts{})
+		plain, err := InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{})
 		require.NoError(t, err)
-		zero, err := InspectIndexes(ctx, db)
+		zero, err := InspectIndexes(ctx, execOf(db))
 		require.NoError(t, err)
 		assert.Equal(t, zero, plain, "InspectIndexes is the zero-options call")
 	})
@@ -126,11 +126,11 @@ func TestInstalledExplorerIndexesInspectClean(t *testing.T) {
 	t.Run("migrate", func(t *testing.T) {
 		db := newBareSQLite(t)
 		set := explorerSet(t, "sqlite")
-		require.NoError(t, MigrateWithOptions(db, MigrateOpts{ExtraIndexes: set}))
+		require.NoError(t, MigrateWithOptions(execOf(db), MigrateOpts{ExtraIndexes: set}))
 		for _, idx := range set {
 			assert.True(t, sqliteHasIndex(t, db, idx.Name), "Migrate creates %s when asked", idx.Name)
 		}
-		drift, err := InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: set})
+		drift, err := InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: set})
 		require.NoError(t, err)
 		assert.Empty(t, drift)
 	})
@@ -141,14 +141,14 @@ func TestInstalledExplorerIndexesInspectClean(t *testing.T) {
 		require.NoError(t, db.Exec(`CREATE INDEX jobs_explore_kind ON jobs (kind)`).Error,
 			"a jobs_explore_kind without its id or predicate drifts from the set's")
 
-		drift, err := InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: set})
+		drift, err := InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: set})
 		require.NoError(t, err)
 		require.Len(t, drift, 3, "the drifted one and the two absent ones")
 		assert.Equal(t, "jobs_explore_kind", drift[0].Name)
 		assert.NotEmpty(t, drift[0].Installed)
 		assert.Equal(t, set[0].DDL, drift[0].Expected)
 
-		err = InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: set})
+		err = InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: set})
 		require.ErrorIs(t, err, ErrIndexDrift)
 		var de *IndexDriftError
 		require.ErrorAs(t, err, &de)
@@ -156,8 +156,8 @@ func TestInstalledExplorerIndexesInspectClean(t *testing.T) {
 		assert.Equal(t, "jobs_explore_kind", de.Drift[0].Name)
 		assert.True(t, sqliteHasIndex(t, db, "jobs_explore_queue"), "the absent extras were still created")
 
-		require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: set, Reconcile: true}))
-		drift, err = InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: set})
+		require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: set, Reconcile: true}))
+		drift, err = InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: set})
 		require.NoError(t, err)
 		assert.Empty(t, drift, "Reconcile rebuilt the drifted extra")
 	})
@@ -182,13 +182,13 @@ func TestExtraIndexesRefuseANameIndexSetDeclares(t *testing.T) {
 			db := newDB(t)
 			calls := map[string]func(db *gorm.DB) error{
 				"install": func(db *gorm.DB) error {
-					return InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: extras})
+					return InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: extras})
 				},
 				"migrate": func(db *gorm.DB) error {
-					return MigrateWithOptions(db, MigrateOpts{ExtraIndexes: extras})
+					return MigrateWithOptions(execOf(db), MigrateOpts{ExtraIndexes: extras})
 				},
 				"inspect": func(db *gorm.DB) error {
-					_, err := InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: extras})
+					_, err := InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: extras})
 					return err
 				},
 			}

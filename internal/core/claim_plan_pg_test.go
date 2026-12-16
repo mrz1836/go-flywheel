@@ -72,7 +72,7 @@ func captureClaimSQL(
 
 	tx := capture.Begin()
 	require.NoError(t, tx.Error)
-	_, err := NewPostgresDriver(tx).Dequeue(ctx, queues, class, claimAny, planProbeLimit, time.Minute)
+	_, err := NewPostgresDriver(execOf(tx)).Dequeue(ctx, queues, class, claimAny, planProbeLimit, time.Minute)
 	require.NoError(t, tx.Rollback().Error)
 	require.NoError(t, err)
 	require.NotEmpty(t, strings.TrimSpace(claim.sql), "the driver sent no claim")

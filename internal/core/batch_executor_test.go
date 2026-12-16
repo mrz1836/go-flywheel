@@ -66,7 +66,7 @@ func TestInsertManyKeyedChunkIsOneStatement(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	_, err := Enqueue(ctx, c, "pre", []byte(`{}`), InsertOpts{UniqueKey: "held"})
 	require.NoError(t, err)
 
@@ -97,30 +97,10 @@ func TestInsertManyKeyedChunkIsOneStatement(t *testing.T) {
 		}, true, 1},
 	} {
 		before := pool.jobs
-		_, err := InsertMany(ctx, c, step.items, BatchOpts{Tx: tx, SkipDuplicates: step.skip})
+		_, err := InsertMany(ctx, c, step.items, BatchOpts{Exec: execOf(tx), SkipDuplicates: step.skip})
 		require.NoError(t, err, step.what)
 		assert.Equal(t, step.want, pool.jobs-before, step.what)
 	}
-}
-
-func TestBatchOptsExecAndTxBothSetIsRefused(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	tx := db.Begin()
-	require.NoError(t, tx.Error)
-	defer func() { _ = tx.Rollback() }()
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-
-	_, err = InsertMany(context.Background(), NewClient(db), kindItems("k", 2), BatchOpts{Tx: tx, Exec: WrapSQL(sqlDB)})
-	require.ErrorIs(t, err, ErrValidation)
-	var ve *ValidationError
-	require.ErrorAs(t, err, &ve)
-	assert.Contains(t, ve.Message, "BatchOpts.Exec")
-	assert.Contains(t, ve.Message, "BatchOpts.Tx")
-	var n int64
-	require.NoError(t, tx.Model(&jobRow{}).Where("kind = ?", "k").Count(&n).Error)
-	assert.Zero(t, n, "nothing was written")
 }
 
 // beginRecorder is a pool executor that records the transactions it begins and
@@ -186,7 +166,7 @@ func TestInsertManyOnAPoolExecutorCommitsEachChunk(t *testing.T) {
 
 	items := kindItems("per.chunk", 250) // chunks of 100: [0,99] [100,199] [200,249]
 	items[210].Kind = ""                 // a refused row, in chunk 2
-	res, err := InsertMany(context.Background(), NewClient(db), items, BatchOpts{ChunkSize: 100, Exec: pool})
+	res, err := InsertMany(context.Background(), NewClient(execOf(db)), items, BatchOpts{ChunkSize: 100, Exec: pool})
 	require.ErrorIs(t, err, ErrValidation)
 	assert.ErrorContains(t, err, "chunk 2")
 	assert.Equal(t, 2, res.Chunks)
@@ -216,7 +196,7 @@ func TestWrapSQLBeginsOnAPoolOnly(t *testing.T) {
 	assert.False(t, ok, "a *sql.Tx cannot: a write handed it must never commit on its own")
 	require.NoError(t, sqlTx.Rollback())
 
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	for _, commit := range []bool{true, false} {
 		tx, err := pool.Begin(ctx)
 		require.NoError(t, err)
@@ -301,7 +281,7 @@ func assertInsertManyResultIsTheSameAtEveryChunkSize(t *testing.T, dialect Diale
 		for _, size := range []int{1, 0, hardMax + 1} {
 			t.Run(fmt.Sprintf("ChunkSize %d, SkipDuplicates %v", size, skip), func(t *testing.T) {
 				db := open(t)
-				c := NewClient(db)
+				c := NewClient(execOf(db))
 				label := map[string]string{}
 				for name, opts := range map[string]InsertOpts{
 					"held": {UniqueKey: "held"}, "held-active": {UniqueActiveKey: "held-active"}, "deleted": {UniqueKey: "deleted"},

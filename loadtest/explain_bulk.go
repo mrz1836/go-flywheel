@@ -211,7 +211,7 @@ func measureBulk(
 	log := newStatementLog(session.Statement.ConnPool)
 	session.Statement.ConnPool = log
 	start := time.Now()
-	res, err := flywheel.BulkJobs(ctx, session, spec)
+	res, err := flywheel.BulkJobs(ctx, executorOf(session), spec)
 	end := time.Now()
 	if err != nil {
 		return run, bulkStatement{}, fmt.Errorf("loadtest: %s: %w", run.Name(), err)

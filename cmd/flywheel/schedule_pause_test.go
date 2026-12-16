@@ -41,7 +41,7 @@ func scheduleAudit(t *testing.T, cfg, slug string) []flywheel.AuditEntry {
 	_, db, _, err := loadAndOpen(cfg)
 	require.NoError(t, err)
 	defer closeDB(db)
-	page, err := flywheel.ListAudit(context.Background(), db, flywheel.ListAuditParams{
+	page, err := flywheel.ListAudit(context.Background(), executorOf(db), flywheel.ListAuditParams{
 		TargetType: flywheel.AuditTargetPeriodic, TargetID: slug, Order: flywheel.AuditOldest,
 	})
 	require.NoError(t, err)

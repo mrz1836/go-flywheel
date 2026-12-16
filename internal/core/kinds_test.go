@@ -271,7 +271,7 @@ func TestRegistryEnqueueRefusesAnUnknownKind(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 	reg := catalogRegistry()
-	c := NewClientWithOptions(db, ClientOpts{InsertHook: func(context.Context, InsertInfo) map[string]any {
+	c := NewClientWithOptions(execOf(db), ClientOpts{InsertHook: func(context.Context, InsertInfo) map[string]any {
 		return map[string]any{"enqueued_by": "operator"}
 	}})
 

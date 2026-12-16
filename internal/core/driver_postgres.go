@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // postgresDriver is the PostgreSQL Driver implementation. It claims jobs with a
@@ -19,15 +19,15 @@ type postgresDriver struct {
 
 // NewPostgresDriver returns a Driver backed by a PostgreSQL connection, with the
 // default batching options.
-func NewPostgresDriver(db *gorm.DB) Driver {
+func NewPostgresDriver(db Executor) Driver {
 	return NewPostgresDriverWithOptions(db, DriverOpts{})
 }
 
 // NewPostgresDriverWithOptions returns a Driver backed by a PostgreSQL
 // connection, with opts controlling its batching. A zero opts is exactly
 // NewPostgresDriver.
-func NewPostgresDriverWithOptions(db *gorm.DB, opts DriverOpts) Driver {
-	return &postgresDriver{baseDriver{db: db, opts: opts}}
+func NewPostgresDriverWithOptions(db Executor, opts DriverOpts) Driver {
+	return &postgresDriver{baseDriver{db: withSQLiteTimes(db), opts: opts}}
 }
 
 // Sweep reclaims expired leases in bounded batches, each taken with
@@ -144,10 +144,10 @@ func (d *postgresDriver) Dequeue(
 	if limit <= 0 || len(queues) == 0 {
 		return nil, nil
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	// One token per claim call, stamped on every row in the batch. See
 	// RawJob.LeaseToken for why per-row generation would buy nothing.
-	token := models.NewID()
+	token := ids.NewID()
 
 	var a sqlArgs
 	at := a.bind(now)
@@ -174,10 +174,7 @@ FROM claimed
 WHERE jobs.id = claimed.id
 RETURNING %[7]s`, at, queueIn, classFilter, a.bind(limit), a.bind(now.Add(lease)), a.bind(token), claimedColumns)
 
-	ex, err := bridgeGORM(d.db)
-	if err != nil {
-		return nil, fmt.Errorf("jobs: postgres dequeue: %w", err)
-	}
+	ex := withSQLiteTimes(d.db)
 	rows, err := ex.Query(ctx, sql, a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: postgres dequeue: %w", err)

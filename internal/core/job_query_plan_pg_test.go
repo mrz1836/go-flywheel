@@ -58,14 +58,14 @@ func TestQueryJobsShapesReachTheirIndexesPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	set, err := ExplorerIndexSet("postgres")
 	require.NoError(t, err)
-	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: set}))
+	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: set}))
 	base := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	seedQueryShapesPG(t, db, base, 5_000)
 	require.NoError(t, db.Exec(`ANALYZE jobs; ANALYZE job_runs`).Error)
 
 	query := func(q JobQuery) func(db *gorm.DB) {
 		return func(db *gorm.DB) {
-			_, err := QueryJobs(ctx, db, q)
+			_, err := QueryJobs(ctx, execOf(db), q)
 			require.NoError(t, err)
 		}
 	}
@@ -76,7 +76,7 @@ func TestQueryJobsShapesReachTheirIndexesPostgres(t *testing.T) {
 	}{
 		{"a_kind_newest_first", query(JobQuery{Kinds: []string{"plan.rare"}}), "jobs_explore_kind"},
 		{"a_kind_counted", func(db *gorm.DB) {
-			_, err := CountJobs(ctx, db, JobQuery{Kinds: []string{"plan.rare"}})
+			_, err := CountJobs(ctx, execOf(db), JobQuery{Kinds: []string{"plan.rare"}})
 			require.NoError(t, err)
 		}, "jobs_explore_kind"},
 		{"a_queue", query(JobQuery{Queues: []string{"q-rare"}}), "jobs_explore_queue"},

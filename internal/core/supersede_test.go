@@ -21,7 +21,7 @@ import (
 func TestSupersedeReplacesFinishForALostClaim(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := NewSQLiteDriver(db)
+	driver := NewSQLiteDriver(execOf(db))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -31,7 +31,7 @@ func TestSupersedeReplacesFinishForALostClaim(t *testing.T) {
 	obs := &recordingObserver{}
 	r := heartbeatRunner(t, db, driver, reg, func(c *RunnerConfig) { c.Observer = obs })
 
-	id, err := Insert(ctx, NewClient(db), leaseArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), leaseArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	dispatched := make(chan struct{})
@@ -44,7 +44,7 @@ func TestSupersedeReplacesFinishForALostClaim(t *testing.T) {
 	// successfully. Its finalize will match no row.
 	require.Eventually(t, func() bool { return worker.entries.Load() == 1 },
 		5*time.Second, 5*time.Millisecond, "the worker must be running before its claim is revoked")
-	require.NoError(t, CancelJob(ctx, db, id))
+	require.NoError(t, CancelJob(ctx, execOf(db), id))
 	close(worker.release)
 	<-dispatched
 
@@ -89,7 +89,7 @@ func TestSupersedeIsNotEmittedForAHeldClaim(t *testing.T) {
 	r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.Observer = obs })
 	ctx := context.Background()
 
-	_, err := Insert(ctx, NewClient(db), successArgs{V: "x"}, InsertOpts{})
+	_, err := Insert(ctx, NewClient(execOf(db)), successArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 	runToIdle(t, ctx, r)
 
@@ -117,7 +117,7 @@ func TestSupersedeOnFinishReportsThePersistedOutcome(t *testing.T) {
 	r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.Observer = obs })
 	ctx := context.Background()
 
-	id, err := Insert(ctx, NewClient(db), retryArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), retryArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 	runToIdle(t, ctx, r)
 
@@ -130,7 +130,7 @@ func TestSupersedeOnFinishReportsThePersistedOutcome(t *testing.T) {
 	assert.Empty(t, obs.snapshotSupersedes())
 
 	// What the observer reported is what the audit trail holds.
-	runs, err := ListRuns(ctx, db, id, ListRunsParams{})
+	runs, err := ListRuns(ctx, execOf(db), id, ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 2)
 	got := []string{runs[0].Outcome, runs[1].Outcome}

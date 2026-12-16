@@ -61,8 +61,8 @@ func TestInstallStorageParametersIsIdempotentPostgres(t *testing.T) {
 	ctx := context.Background()
 
 	before := reloptionsFor(t, db, "jobs")
-	require.NoError(t, InstallStorageParameters(ctx, db))
-	require.NoError(t, InstallStorageParameters(ctx, db))
+	require.NoError(t, InstallStorageParameters(ctx, execOf(db)))
+	require.NoError(t, InstallStorageParameters(ctx, execOf(db)))
 
 	assert.Equal(t, before, reloptionsFor(t, db, "jobs"),
 		"re-applying the parameters leaves the same reloptions")
@@ -87,7 +87,7 @@ func TestInstallStorageParametersReachesAHostOwnedSchemaPostgres(t *testing.T) {
 	).Error)
 	require.Empty(t, reloptionsFor(t, db, "jobs"), "the reset left a bare table")
 
-	require.NoError(t, InstallStorageParameters(ctx, db))
+	require.NoError(t, InstallStorageParameters(ctx, execOf(db)))
 
 	opts := strings.ToLower(reloptionsFor(t, db, "jobs"))
 	assert.Contains(t, opts, "fillfactor=80")

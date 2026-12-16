@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"strings"
@@ -12,7 +13,6 @@ import (
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -35,18 +35,18 @@ func coverageSuite(t *testing.T, open dbOpener) {
 		ctx := fixedClockCtx(now)
 
 		// The rollup is catching up: five hours in.
-		res, err := rollupPass(ctx, db, now, rollupConfig{grace: defaultStatsRollupGrace, maxHours: 5, retention: defaultStatsRetention})
+		res, err := rollupPass(ctx, execOf(db), now, rollupConfig{grace: defaultStatsRollupGrace, maxHours: 5, retention: defaultStatsRetention})
 		require.NoError(t, err)
 		require.Equal(t, hourAt(rollupBase, 5), res.Watermark)
 
 		// An operator rebuilds the last few hours to see them now.
-		rb, err := RebuildStats(ctx, db, RebuildOpts{From: hourAt(rollupBase, 25), To: hourAt(rollupBase, 30)})
+		rb, err := RebuildStats(ctx, execOf(db), RebuildOpts{From: hourAt(rollupBase, 25), To: hourAt(rollupBase, 30)})
 		require.NoError(t, err)
 		assert.Equal(t, 25, rb.Hours, "the five requested hours, and the twenty with runs between the watermark and them")
 		assert.Equal(t, hourAt(rollupBase, 30), rb.RolledThrough)
 		assertCoveredHoursExact(t, db)
 
-		got, err := Stats(ctx, db, StatsParams{From: rollupBase, To: hourAt(rollupBase, 30)})
+		got, err := Stats(ctx, execOf(db), StatsParams{From: rollupBase, To: hourAt(rollupBase, 30)})
 		require.NoError(t, err)
 		assert.EqualValues(t, 30, got.Total.Attempts, "no hour between the watermark and the rebuild was skipped")
 		assert.Zero(t, got.Coverage.RawSpan, "and every one of them is served from rollups")
@@ -63,12 +63,12 @@ func coverageSuite(t *testing.T, open dbOpener) {
 		now := hourAt(rollupBase, 31)
 		ctx := fixedClockCtx(now)
 
-		rb, err := RebuildStats(ctx, db, RebuildOpts{From: hourAt(rollupBase, 10), To: hourAt(rollupBase, 20)})
+		rb, err := RebuildStats(ctx, execOf(db), RebuildOpts{From: hourAt(rollupBase, 10), To: hourAt(rollupBase, 20)})
 		require.NoError(t, err)
 		assert.Equal(t, hourAt(rollupBase, 10), rb.RolledFrom)
 		assert.Equal(t, hourAt(rollupBase, 20), rb.RolledThrough)
 
-		got, err := Stats(ctx, db, StatsParams{From: rollupBase, To: hourAt(rollupBase, 30), MaxRawSpan: -1})
+		got, err := Stats(ctx, execOf(db), StatsParams{From: rollupBase, To: hourAt(rollupBase, 30), MaxRawSpan: -1})
 		require.NoError(t, err)
 		assert.EqualValues(t, 30, got.Total.Attempts, "hours outside the rebuilt range are read raw, not as zeros")
 		assert.Equal(t, 20*time.Hour, got.Coverage.RawSpan)
@@ -90,10 +90,10 @@ func coverageSuite(t *testing.T, open dbOpener) {
 		seedHistory(t, db, runs)
 		now := hourAt(rollupBase, 31)
 		ctx := fixedClockCtx(now)
-		_, err := RebuildStats(ctx, db, RebuildOpts{From: hourAt(rollupBase, 20), To: hourAt(rollupBase, 25)})
+		_, err := RebuildStats(ctx, execOf(db), RebuildOpts{From: hourAt(rollupBase, 20), To: hourAt(rollupBase, 25)})
 		require.NoError(t, err)
 
-		rb, err := RebuildStats(ctx, db, RebuildOpts{From: hourAt(rollupBase, 2), To: hourAt(rollupBase, 5)})
+		rb, err := RebuildStats(ctx, execOf(db), RebuildOpts{From: hourAt(rollupBase, 2), To: hourAt(rollupBase, 5)})
 		require.NoError(t, err)
 		assert.Equal(t, hourAt(rollupBase, 2), rb.RolledFrom, "the range reaches down to the rebuilt hours")
 		assert.Equal(t, hourAt(rollupBase, 25), rb.RolledThrough)
@@ -110,29 +110,29 @@ func coverageSuite(t *testing.T, open dbOpener) {
 			okRun("recent", now.Add(-10*24*time.Hour), 100),
 		})
 		ctx := fixedClockCtx(now)
-		res, err := rollupPass(ctx, db, now, rollupConfig{
+		res, err := rollupPass(ctx, execOf(db), now, rollupConfig{
 			grace: defaultStatsRollupGrace, maxHours: 1000, retention: 30 * 24 * time.Hour,
 		})
 		require.NoError(t, err)
 		require.Equal(t, now.Add(-30*24*time.Hour), res.RolledFrom)
 
-		got, err := Stats(ctx, db, StatsParams{From: now.Add(-61 * 24 * time.Hour), To: now.Add(-59 * 24 * time.Hour)})
+		got, err := Stats(ctx, execOf(db), StatsParams{From: now.Add(-61 * 24 * time.Hour), To: now.Add(-59 * 24 * time.Hour)})
 		require.NoError(t, err)
 		assert.EqualValues(t, 1, got.Total.Attempts, "the run older than the rollups' retention is still counted")
 
-		got, err = Stats(ctx, db, StatsParams{From: now.Add(-40 * 24 * time.Hour), To: now})
+		got, err = Stats(ctx, execOf(db), StatsParams{From: now.Add(-40 * 24 * time.Hour), To: now})
 		require.NoError(t, err, "the ten days before the rollups' reach hold no run, so cost nothing")
 		assert.EqualValues(t, 1, got.Total.Attempts)
 		assert.Equal(t, now.Add(-30*24*time.Hour), got.Coverage.RolledFrom)
 
-		_, err = Stats(ctx, db, StatsParams{From: now.Add(-90 * 24 * time.Hour), To: now})
+		_, err = Stats(ctx, execOf(db), StatsParams{From: now.Add(-90 * 24 * time.Hour), To: now})
 		require.ErrorIs(t, err, ErrStatsNotRolledUp, "thirty days of raw history before the rollups' reach is over the cap")
 		assert.Contains(t, err.Error(), "StatsRetention")
-		got, err = Stats(ctx, db, StatsParams{From: now.Add(-90 * 24 * time.Hour), To: now, MaxRawSpan: -1})
+		got, err = Stats(ctx, execOf(db), StatsParams{From: now.Add(-90 * 24 * time.Hour), To: now, MaxRawSpan: -1})
 		require.NoError(t, err)
 		assert.EqualValues(t, 2, got.Total.Attempts)
 
-		points, err := StatsSeries(ctx, db, SeriesParams{
+		points, err := StatsSeries(ctx, execOf(db), SeriesParams{
 			From: now.Add(-61 * 24 * time.Hour), To: now, Interval: IntervalDay, MaxRawSpan: -1,
 		})
 		require.NoError(t, err)
@@ -158,12 +158,12 @@ func coverageSuite(t *testing.T, open dbOpener) {
 			{Kind: "a", Outcome: OutcomeSuccess, FinishedAt: h.Add(30 * time.Minute), DurationMs: 200, WaitMs: 5},
 			{Kind: "b", Outcome: OutcomeError, JobState: StateDiscarded, FinishedAt: hourAt(rollupBase, 2).Add(time.Minute), DurationMs: 50, WaitMs: 5},
 		})
-		n, err := BackfillRunFinishes(fixedClockCtx(now), db)
+		n, err := BackfillRunFinishes(fixedClockCtx(now), execOf(db))
 		require.NoError(t, err)
 		assert.EqualValues(t, 2, n)
 		assertCoveredHoursExact(t, db)
 
-		got, err := Stats(context.Background(), db, StatsParams{From: h, To: hourAt(rollupBase, 6)})
+		got, err := Stats(context.Background(), execOf(db), StatsParams{From: h, To: hourAt(rollupBase, 6)})
 		require.NoError(t, err)
 		assert.Zero(t, got.Coverage.RawSpan)
 		assert.EqualValues(t, 4, got.Total.Attempts, "both stragglers are in their hours' rollups")
@@ -178,14 +178,14 @@ func coverageSuite(t *testing.T, open dbOpener) {
 			runs = append(runs, okRun("a", hourAt(rollupBase, i%5).Add(time.Duration(i)*time.Second), 100))
 		}
 		seedHistory(t, db, runs)
-		_, err := SeedRun(context.Background(), db, RunSeed{
+		_, err := SeedRun(context.Background(), execOf(db), RunSeed{
 			JobID: "no-such-job", Attempt: 1, ExecutorID: "importer", Outcome: OutcomeSuccess,
 			StartedAt: rollupBase, FinishedAt: &rollupBase,
 		})
 		require.NoError(t, err, "a logged orphan seed has an empty kind, and must not look unlogged")
 
 		sqls, counted := recordPoolStatements(t, db)
-		n, err := BackfillRunFinishes(context.Background(), counted)
+		n, err := BackfillRunFinishes(context.Background(), execOf(counted))
 		require.NoError(t, err)
 		assert.Zero(t, n)
 		for _, q := range *sqls {
@@ -212,40 +212,40 @@ func coverageSuite(t *testing.T, open dbOpener) {
 			return n
 		}
 
-		n, err := DeleteFinishedJobsWithOptions(ctx, db, now, hold)
+		n, err := DeleteFinishedJobsWithOptions(ctx, execOf(db), now, hold)
 		require.NoError(t, err)
 		assert.Zero(t, n, "nothing is covered, so nothing may go")
 
 		// A rebuild covers hours 30–39, then the rollup arrives with a retention
 		// reaching back to hour 8 and a budget of one hour: it closes the quiet
 		// hours after 39 and rolls hour 29, working back toward hour 8.
-		_, err = RebuildStats(ctx, db, RebuildOpts{From: hourAt(rollupBase, 30), To: hourAt(rollupBase, 40)})
+		_, err = RebuildStats(ctx, execOf(db), RebuildOpts{From: hourAt(rollupBase, 30), To: hourAt(rollupBase, 40)})
 		require.NoError(t, err)
 		cfg := rollupConfig{grace: defaultStatsRollupGrace, maxHours: 1, retention: 40 * time.Hour}
-		res, err := rollupPass(ctx, db, now, cfg)
+		res, err := rollupPass(ctx, execOf(db), now, cfg)
 		require.NoError(t, err)
 		assert.Equal(t, []time.Time{hourAt(rollupBase, 29)}, res.Rolled)
 		assert.False(t, res.CaughtUp)
 		assert.Equal(t, hourAt(rollupBase, 29), res.RolledFrom)
 
-		cut, ok, err := statsRetentionCap(ctx, db)
+		cut, ok, err := statsRetentionCap(ctx, execOf(db))
 		require.NoError(t, err)
 		require.True(t, ok)
 		assert.Equal(t, hourAt(rollupBase, 8), cut, "the runs between hour 8 and the range are not counted yet")
-		n, err = DeleteFinishedJobsWithOptions(ctx, db, hourAt(rollupBase, 35), hold)
+		n, err = DeleteFinishedJobsWithOptions(ctx, execOf(db), hourAt(rollupBase, 35), hold)
 		require.NoError(t, err)
 		assert.EqualValues(t, 8, n, "only the jobs older than the rollup's retention go")
 
 		cfg.maxHours = 1000
-		res, err = rollupPass(ctx, db, now, cfg)
+		res, err = rollupPass(ctx, execOf(db), now, cfg)
 		require.NoError(t, err)
 		require.True(t, res.CaughtUp)
-		n, err = DeleteFinishedJobsWithOptions(ctx, db, hourAt(rollupBase, 35), hold)
+		n, err = DeleteFinishedJobsWithOptions(ctx, execOf(db), hourAt(rollupBase, 35), hold)
 		require.NoError(t, err)
 		assert.EqualValues(t, 27, n, "once the history is counted, the cutoff is the caller's")
 		assert.EqualValues(t, 5, jobsLeft())
 
-		got, err := Stats(ctx, db, StatsParams{From: hourAt(rollupBase, 8), To: hourAt(rollupBase, 40)})
+		got, err := Stats(ctx, execOf(db), StatsParams{From: hourAt(rollupBase, 8), To: hourAt(rollupBase, 40)})
 		require.NoError(t, err)
 		assert.EqualValues(t, 32, got.Total.Attempts, "the rollups outlive the runs retention took")
 	})
@@ -256,13 +256,13 @@ func coverageSuite(t *testing.T, open dbOpener) {
 		seedHistory(t, db, []histRun{okRun("a", hourAt(rollupBase, 0).Add(time.Minute), 100)})
 		now := hourAt(rollupBase, 3).Add(10 * time.Minute)
 		rollupAll(t, db, now)
-		before, _, err := readStatsProgress(context.Background(), db)
+		before, _, err := readStatsProgress(context.Background(), execOf(db))
 		require.NoError(t, err)
 
 		// The rollup's next tick, a minute later: no hour has closed since.
 		sqls, counted := recordPoolStatements(t, db)
 		later := now.Add(time.Minute)
-		res, err := rollupPass(fixedClockCtx(later), counted, later, rollupConfig{
+		res, err := rollupPass(fixedClockCtx(later), execOf(counted), later, rollupConfig{
 			grace: defaultStatsRollupGrace, maxHours: 24, retention: defaultStatsRetention,
 		})
 		require.NoError(t, err)
@@ -271,7 +271,7 @@ func coverageSuite(t *testing.T, open dbOpener) {
 			assert.NotContains(t, q, "UPDATE", "an idle pass rewrites nothing: %s", q)
 			assert.NotContains(t, q, "INSERT", "an idle pass inserts nothing: %s", q)
 		}
-		after, _, err := readStatsProgress(context.Background(), db)
+		after, _, err := readStatsProgress(context.Background(), execOf(db))
 		require.NoError(t, err)
 		assert.Equal(t, before, after, "so the baselines memo stays valid across idle passes")
 	})
@@ -283,12 +283,12 @@ func coverageSuite(t *testing.T, open dbOpener) {
 		seedHistory(t, db, []histRun{okRun("a", h.Add(time.Minute), 100)})
 		now := hourAt(rollupBase, 3)
 		rollupAll(t, db, now)
-		before, _, err := readStatsProgress(context.Background(), db)
+		before, _, err := readStatsProgress(context.Background(), execOf(db))
 		require.NoError(t, err)
 
-		_, err = RebuildStats(fixedClockCtx(now), db, RebuildOpts{From: h, To: h.Add(time.Hour)})
+		_, err = RebuildStats(fixedClockCtx(now), execOf(db), RebuildOpts{From: h, To: h.Add(time.Hour)})
 		require.NoError(t, err)
-		after, _, err := readStatsProgress(context.Background(), db)
+		after, _, err := readStatsProgress(context.Background(), execOf(db))
 		require.NoError(t, err)
 		assert.Equal(t, before.From, after.From)
 		assert.Equal(t, before.To, after.To, "a rebuild inside the range does not move it")
@@ -310,18 +310,18 @@ func coverageSuite(t *testing.T, open dbOpener) {
 			{JobID: "gone", Attempt: 1, Outcome: OutcomeError, FinishedAt: at(4)},
 		} {
 			s.ExecutorID, s.StartedAt = "importer", h
-			_, err := SeedRun(ctx, db, s)
+			_, err := SeedRun(ctx, execOf(db), s)
 			require.NoError(t, err)
 		}
-		got, err := Stats(ctx, db, StatsParams{From: h, To: h.Add(time.Hour)})
+		got, err := Stats(ctx, execOf(db), StatsParams{From: h, To: h.Add(time.Hour)})
 		require.NoError(t, err)
 		assert.EqualValues(t, 1, got.Total.Discarded, "the attempt that discarded its job")
 		assert.EqualValues(t, 3, got.Total.Retries, "every other failed attempt was retried, or its job is gone")
 		assert.Zero(t, got.Total.SuccessRate)
 
-		_, err = RebuildStats(fixedClockCtx(h.Add(2*time.Hour)), db, RebuildOpts{From: h, To: h.Add(time.Hour)})
+		_, err = RebuildStats(fixedClockCtx(h.Add(2*time.Hour)), execOf(db), RebuildOpts{From: h, To: h.Add(time.Hour)})
 		require.NoError(t, err)
-		rolled, err := Stats(ctx, db, StatsParams{From: h, To: h.Add(time.Hour)})
+		rolled, err := Stats(ctx, execOf(db), StatsParams{From: h, To: h.Add(time.Hour)})
 		require.NoError(t, err)
 		assert.Zero(t, rolled.Coverage.RawSpan)
 		assert.Equal(t, got.Total, rolled.Total, "the rollup counts it the same way")
@@ -363,7 +363,7 @@ func randomMaintenance(t *testing.T, db *gorm.DB, seed uint64) {
 				retention = time.Duration(10+rng.IntN(40)) * time.Hour
 			}
 			op = fmt.Sprintf("rollupPass(retention %s)", retention)
-			_, err := rollupPass(ctx, db, now, rollupConfig{
+			_, err := rollupPass(ctx, execOf(db), now, rollupConfig{
 				grace: defaultStatsRollupGrace, maxHours: 1 + rng.IntN(6), retention: retention,
 			})
 			require.NoError(t, err, "seed %d step %d %s", seed, step, op)
@@ -371,7 +371,7 @@ func randomMaintenance(t *testing.T, db *gorm.DB, seed uint64) {
 			from := randHour(-4, 100)
 			to := from.Add(time.Duration(1+rng.IntN(30)) * time.Hour)
 			op = fmt.Sprintf("RebuildStats(%s, %s)", from.Format(time.RFC3339), to.Format(time.RFC3339))
-			_, err := RebuildStats(ctx, db, RebuildOpts{From: from, To: to})
+			_, err := RebuildStats(ctx, execOf(db), RebuildOpts{From: from, To: to})
 			require.NoError(t, err, "seed %d step %d %s", seed, step, op)
 		case r < 80:
 			at := rollupBase.Add(time.Duration(rng.Int64N(int64(now.Sub(rollupBase)))))
@@ -379,7 +379,7 @@ func randomMaintenance(t *testing.T, db *gorm.DB, seed uint64) {
 			writeUnloggedLegacyRuns(t, db, []histRun{{
 				Kind: "straggler", Outcome: OutcomeSuccess, FinishedAt: at, DurationMs: 10 + rng.IntN(1000), WaitMs: 1,
 			}})
-			_, err := BackfillRunFinishes(ctx, db)
+			_, err := BackfillRunFinishes(ctx, execOf(db))
 			require.NoError(t, err, "seed %d step %d %s", seed, step, op)
 		default:
 			now = now.Add(time.Duration(rng.IntN(8)) * time.Hour)
@@ -390,7 +390,7 @@ func randomMaintenance(t *testing.T, db *gorm.DB, seed uint64) {
 			for range 3 {
 				from := rollupBase.Add(time.Duration(rng.IntN(100*60)-120) * time.Minute)
 				to := from.Add(time.Duration(1+rng.IntN(48*60)) * time.Minute)
-				got, err := Stats(context.Background(), db, StatsParams{From: from, To: to, MaxRawSpan: -1})
+				got, err := Stats(context.Background(), execOf(db), StatsParams{From: from, To: to, MaxRawSpan: -1})
 				require.NoError(t, err)
 				_, want := rawKindStats(t, db, from, to, statsFilter{})
 				require.Equal(t, want, got.Total, "seed %d step %d window %s..%s", seed, step, from, to)
@@ -404,7 +404,7 @@ func randomMaintenance(t *testing.T, db *gorm.DB, seed uint64) {
 // for an hour without runs — and no rollup row exists past its upper edge.
 func assertCoveredHoursExact(t *testing.T, db *gorm.DB, msgAndArgs ...any) {
 	t.Helper()
-	p, ok, err := readStatsProgress(context.Background(), db)
+	p, ok, err := readStatsProgress(context.Background(), execOf(db))
 	require.NoError(t, err)
 	if !ok || !p.covered() {
 		return
@@ -413,7 +413,7 @@ func assertCoveredHoursExact(t *testing.T, db *gorm.DB, msgAndArgs ...any) {
 	// stored text.
 	canonical := func(rows []jobStatsHourlyRow) []jobStatsHourlyRow {
 		for i := range rows {
-			for _, h := range []*datatypes.JSON{&rows[i].DurHist, &rows[i].WaitHist} {
+			for _, h := range []*jsonText{&rows[i].DurHist, &rows[i].WaitHist} {
 				parsed, err := parseSparseHist(*h)
 				require.NoError(t, err)
 				*h = parsed.marshal()
@@ -445,7 +445,7 @@ func assertCoveredHoursExact(t *testing.T, db *gorm.DB, msgAndArgs ...any) {
 	}
 	for sec := range hours {
 		h := unixHour(sec)
-		aggs, err := aggregateRuns(context.Background(), db, h, h.Add(time.Hour), statsFilter{})
+		aggs, err := aggregateRuns(context.Background(), execOf(db), h, h.Add(time.Hour), statsFilter{})
 		require.NoError(t, err)
 		want := canonical(hourRows(h, aggs, time.Time{}))
 		require.Equal(t, want, stored[h.Unix()], "covered hour %s: %v", h.Format(time.RFC3339), msgAndArgs)
@@ -474,7 +474,7 @@ func writeUnloggedLegacyRuns(t *testing.T, db *gorm.DB, runs []histRun) {
 // runs to.
 func seedJobAt(t *testing.T, db *gorm.DB, kind string, state JobState, attempt int) string {
 	t.Helper()
-	id, err := Enqueue(context.Background(), NewClient(db), kind, []byte(`{}`), InsertOpts{MaxAttempts: 5})
+	id, err := Enqueue(context.Background(), NewClient(execOf(db)), kind, []byte(`{}`), InsertOpts{MaxAttempts: 5})
 	require.NoError(t, err)
 	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", id).
 		Updates(map[string]any{"state": string(state), "attempt": attempt}).Error)
@@ -528,35 +528,49 @@ func (r *statementRecorder) Trace(_ context.Context, _ time.Time, fc func() (str
 // LogMode keeps the recorder when GORM asks for a different level.
 func (r *statementRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
 
-// TestBaselineMemoKeyIsThePool pins the memo's database identity: a
-// WithContext copy, a session, and a transaction of one handle share a key, so a
-// dashboard passing db.WithContext(r.Context()) hits the memo; another database
-// does not.
+// TestBaselineMemoKeyIsThePool pins the memo's database identity: the pool an
+// executor runs on, so two executors over one *sql.DB share a key and a
+// dashboard that wraps its pool on every request still hits the memo. A
+// transaction, whose pool the core cannot see, is not memoized, nor is an
+// executor whose type cannot be a map key; another database has a key of its
+// own.
 func TestBaselineMemoKeyIsThePool(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
-	key, ok := newBaselineKey(db, time.Hour)
+	sqlDB, err := newDB(t).DB()
+	require.NoError(t, err)
+	key, ok := newBaselineKey(WrapSQL(sqlDB), time.Hour)
 	require.True(t, ok)
-	for name, h := range map[string]*gorm.DB{
-		"WithContext": db.WithContext(context.Background()),
-		"Session":     db.Session(&gorm.Session{}),
-		"Prepared":    db.Session(&gorm.Session{PrepareStmt: true}),
-	} {
-		got, ok := newBaselineKey(h, time.Hour)
-		require.True(t, ok, name)
-		assert.Equal(t, key, got, name)
-	}
-	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		got, ok := newBaselineKey(tx, time.Hour)
-		require.True(t, ok)
-		assert.Equal(t, key, got, "a transaction reads the same database")
-		return nil
-	}))
-	other, ok := newBaselineKey(newDB(t), time.Hour)
+	again, ok := newBaselineKey(withSQLiteTimes(WrapSQL(sqlDB)), time.Hour)
+	require.True(t, ok)
+	assert.Equal(t, key, again, "two wraps of one pool share a key, the SQLite time format applied or not")
+
+	tx, err := sqlDB.Begin()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	_, ok = newBaselineKey(WrapSQL(tx, WithDialect(DialectSQLite)), time.Hour)
+	assert.False(t, ok, "a transaction is not memoized")
+	_, ok = newBaselineKey(uncomparablePool{Executor: WrapSQL(sqlDB)}, time.Hour)
+	assert.False(t, ok, "an executor that cannot be a map key is not memoized")
+
+	otherDB, err := newDB(t).DB()
+	require.NoError(t, err)
+	other, ok := newBaselineKey(WrapSQL(otherDB), time.Hour)
 	require.True(t, ok)
 	assert.NotEqual(t, key, other)
-	wider, _ := newBaselineKey(db, 2*time.Hour)
+	wider, _ := newBaselineKey(WrapSQL(sqlDB), 2*time.Hour)
 	assert.NotEqual(t, key, wider, "and the window is part of the key")
+}
+
+// uncomparablePool is an executor over a pool whose type cannot be a map key, as
+// a host's adapter carrying a slice might be: the blank slice field makes it so.
+type uncomparablePool struct {
+	Executor
+	_ []string
+}
+
+// Begin implements Beginner.
+func (uncomparablePool) Begin(context.Context) (TxExecutor, error) {
+	return nil, errors.New("not used")
 }
 
 // TestBaselineMemoInvalidatesOnProgress pins the memo's validity: an entry
@@ -595,7 +609,7 @@ func TestRunnerAndSchedulerRefuseAMissingFinishLog(t *testing.T) {
 	db := newDB(t)
 	require.NoError(t, db.Exec(`DROP TABLE job_run_finishes`).Error)
 	ctx := context.Background()
-	id, err := Enqueue(ctx, NewClient(db), "stats.write", []byte(`{}`), InsertOpts{})
+	id, err := Enqueue(ctx, NewClient(execOf(db)), "stats.write", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
 
 	err = rwRunner(t, db, NewRegistry()).RunUntilIdle(ctx)
@@ -603,7 +617,7 @@ func TestRunnerAndSchedulerRefuseAMissingFinishLog(t *testing.T) {
 	assert.Contains(t, err.Error(), "job_run_finishes (table)")
 	assert.Equal(t, string(StateAvailable), jobState(t, db, id), "nothing was claimed")
 
-	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db)})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db))})
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	err = s.Run(runCtx)

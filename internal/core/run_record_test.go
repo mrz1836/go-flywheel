@@ -59,12 +59,12 @@ func runRecordJob(t *testing.T, db *gorm.DB, driver Driver, args recordArgs) (st
 	reg := NewRegistry()
 	Register[recordArgs](reg, recordWorker{})
 	r, err := NewRunner(RunnerConfig{
-		DB: db, Driver: driver, Registry: reg, Queues: []string{"default"},
+		DB: execOf(db), Driver: driver, Registry: reg, Queues: []string{"default"},
 		ExecutorClass: "local", ClaimAnyClass: true, Concurrency: 1, PollInterval: 2 * time.Millisecond,
 	})
 	require.NoError(t, err)
 
-	id, err := Insert(ctx, NewClient(db), args, InsertOpts{MaxAttempts: 1})
+	id, err := Insert(ctx, NewClient(execOf(db)), args, InsertOpts{MaxAttempts: 1})
 	require.NoError(t, err)
 	runToIdle(t, ctx, r)
 
@@ -193,7 +193,7 @@ func assertJobRunViewCarriesTheStoredErrorPayload(t *testing.T, db *gorm.DB, dri
 // latestRunView reads a job's newest run through the public view.
 func latestRunView(t *testing.T, db *gorm.DB, jobID string) JobRunView {
 	t.Helper()
-	view, ok, err := LatestRun(context.Background(), db, jobID)
+	view, ok, err := LatestRun(context.Background(), execOf(db), jobID)
 	require.NoError(t, err)
 	require.True(t, ok, "the job has a run")
 	return view
@@ -241,7 +241,7 @@ func TestMaxOutputBytesSetsTheCap(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	assertMaxOutputBytesSetsTheCap(t, db, func(o DriverOpts) Driver {
-		d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: o})
+		d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: o})
 		require.NoError(t, err)
 		return d
 	})
@@ -256,7 +256,7 @@ func TestSeedRunRecordsOutputAndErrorsLikeAFinalize(t *testing.T) {
 	ctx := context.Background()
 	seedJob(t, db, jobRow{ID: "seeded-record", Kind: "k", State: string(StateDiscarded), ScheduledAt: runRecordAnchor})
 
-	_, err := SeedRun(ctx, db, RunSeed{
+	_, err := SeedRun(ctx, execOf(db), RunSeed{
 		JobID: "seeded-record", Attempt: 1, ExecutorID: "import", Outcome: OutcomeError,
 		StartedAt: runRecordAnchor, Output: strings.Repeat("s", 70_000), ErrorMessage: strings.Repeat("m", 5_000),
 	})
@@ -305,7 +305,7 @@ func TestJobRunViewReportsTruncationAndStack(t *testing.T) {
 		seedRun(t, db, run)
 	}
 
-	views, err := ListRuns(ctx, db, job, ListRunsParams{})
+	views, err := ListRuns(ctx, execOf(db), job, ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, views, len(rows))
 	for _, v := range views {
@@ -319,7 +319,7 @@ func TestJobRunViewReportsTruncationAndStack(t *testing.T) {
 // sqliteRecordDriver is the SQLite driver the run-record tests run on.
 func sqliteRecordDriver(t *testing.T, db *gorm.DB) Driver {
 	t.Helper()
-	return NewSQLiteDriver(db)
+	return NewSQLiteDriver(execOf(db))
 }
 
 func TestOversizedOutputIsStoredAsATruncationMarker(t *testing.T) {

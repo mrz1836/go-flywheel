@@ -68,22 +68,22 @@ func runDoctor(
 	if err := pingDB(ctx, db); err != nil {
 		return fmt.Errorf("database unreachable: %w", err)
 	}
-	before, err := flywheel.SchemaVersion(ctx, db)
+	before, err := flywheel.SchemaVersion(ctx, executorOf(db))
 	if err != nil {
 		return fmt.Errorf("schema inspection failed: %w", err)
 	}
-	gaps, err := flywheel.InspectSchema(ctx, db)
+	gaps, err := flywheel.InspectSchema(ctx, executorOf(db))
 	if err != nil {
 		return fmt.Errorf("schema inspection failed: %w", err)
 	}
 	if err := migrateOnStart(db); err != nil {
 		return fmt.Errorf("schema check failed: %w", err)
 	}
-	after, err := flywheel.SchemaVersion(ctx, db)
+	after, err := flywheel.SchemaVersion(ctx, executorOf(db))
 	if err != nil {
 		return fmt.Errorf("schema check failed: %w", err)
 	}
-	differences, err := flywheel.InspectSchemaWithOptions(ctx, db, flywheel.InspectSchemaOpts{Strict: true})
+	differences, err := flywheel.InspectSchemaWithOptions(ctx, executorOf(db), flywheel.InspectSchemaOpts{Strict: true})
 	if err != nil {
 		return fmt.Errorf("schema check failed: %w", err)
 	}
@@ -91,7 +91,7 @@ func runDoctor(
 	if len(incompatible) > 0 {
 		return fmt.Errorf("schema check failed: %w", &flywheel.SchemaIncompatibleError{Drift: incompatible})
 	}
-	indexDrift, err := flywheel.InspectIndexes(ctx, db)
+	indexDrift, err := flywheel.InspectIndexes(ctx, executorOf(db))
 	if err != nil {
 		return fmt.Errorf("index check failed: %w", err)
 	}
@@ -99,7 +99,7 @@ func runDoctor(
 	if err != nil {
 		return fmt.Errorf("schedule check failed: %w", err)
 	}
-	periodics, err := flywheel.ListPeriodics(ctx, db)
+	periodics, err := flywheel.ListPeriodics(ctx, executorOf(db))
 	if err != nil {
 		return fmt.Errorf("schedule check failed: %w", err)
 	}
@@ -146,7 +146,7 @@ func runDoctor(
 			n, strings.Join(schedules.undeclared, ", "), pronoun)
 	}
 
-	health, err := flywheel.SampleQueueHealth(ctx, db)
+	health, err := flywheel.SampleQueueHealth(ctx, executorOf(db))
 	if err != nil {
 		return fmt.Errorf("queue health check failed: %w", err)
 	}
@@ -338,7 +338,7 @@ func describeRollupSetting(interval time.Duration) string {
 // aggregate.
 func describeRollupLag(ctx context.Context, db *gorm.DB) (string, error) {
 	now := models.ClockFrom(ctx).Now(ctx)
-	res, err := flywheel.Stats(ctx, db, flywheel.StatsParams{From: now.Add(-time.Hour), To: now, MaxRawSpan: -1})
+	res, err := flywheel.Stats(ctx, executorOf(db), flywheel.StatsParams{From: now.Add(-time.Hour), To: now, MaxRawSpan: -1})
 	if err != nil {
 		return "", err
 	}

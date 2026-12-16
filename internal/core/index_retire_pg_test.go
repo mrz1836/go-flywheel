@@ -32,7 +32,7 @@ func TestInstallIndexesLeavesAForeignIndexAlonePostgres(t *testing.T) {
 	).Scan(&before).Error)
 	require.EqualValues(t, 1, before, "precondition: the foreign index is present")
 
-	require.NoError(t, InstallIndexes(ctx, db), "a foreign index is left alone, not an error")
+	require.NoError(t, InstallIndexes(ctx, execOf(db)), "a foreign index is left alone, not an error")
 
 	var after, covering int64
 	require.NoError(t, db.Raw(
@@ -44,7 +44,7 @@ func TestInstallIndexesLeavesAForeignIndexAlonePostgres(t *testing.T) {
 	assert.EqualValues(t, 1, after, "the foreign index survives on PostgreSQL")
 	assert.EqualValues(t, 1, covering, "the runtime's own jobs_parent_state is present")
 
-	drift, err := InspectIndexes(ctx, db)
+	drift, err := InspectIndexes(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "a foreign index is neither drift nor a straggler")
 }

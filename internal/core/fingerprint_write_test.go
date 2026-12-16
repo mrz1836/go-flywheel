@@ -50,7 +50,7 @@ func TestAWorkerSuppliedFingerprintWins(t *testing.T) {
 	Register[mailArgs](reg, mailWorker{})
 	var jobs []string
 	for _, to := range []string{"billing", "support"} {
-		id, err := Insert(ctx, NewClient(db), mailArgs{To: to}, InsertOpts{MaxAttempts: 1})
+		id, err := Insert(ctx, NewClient(execOf(db)), mailArgs{To: to}, InsertOpts{MaxAttempts: 1})
 		require.NoError(t, err)
 		jobs = append(jobs, id)
 	}
@@ -135,7 +135,7 @@ func finalizeFingerprintsSuite(t *testing.T, db *gorm.DB) {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, runID := seedFingerprintJob(t, db, d, "fp-"+strings.ReplaceAll(tc.name, " ", "-"), now)
 			if tc.supersede {
-				require.NoError(t, CancelJob(ctx, db, raw.ID))
+				require.NoError(t, CancelJob(ctx, execOf(db), raw.ID))
 			}
 			out, err := d.Finalize(ctx, raw, runID, tc.result, tc.workErr, now.Add(time.Second))
 			require.NoError(t, err)
@@ -176,7 +176,7 @@ func TestSeedRunFingerprintsAFailedRun(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	jobID, err := Enqueue(ctx, NewClient(db), "import", []byte(`{}`), InsertOpts{})
+	jobID, err := Enqueue(ctx, NewClient(execOf(db)), "import", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
 	finished := time.Now().UTC().Truncate(time.Second)
 
@@ -190,7 +190,7 @@ func TestSeedRunFingerprintsAFailedRun(t *testing.T) {
 		{outcome: OutcomeSuccess, message: "", want: ""},
 		{outcome: OutcomeSnooze, message: "deferred", want: ""},
 	} {
-		runID, err := SeedRun(ctx, db, RunSeed{
+		runID, err := SeedRun(ctx, execOf(db), RunSeed{
 			JobID: jobID, Attempt: i + 1, ExecutorID: "seed", Outcome: tc.outcome,
 			StartedAt: finished.Add(-time.Second), FinishedAt: &finished, ErrorMessage: tc.message,
 		})
@@ -213,7 +213,7 @@ func TestRunViewFingerprintsAnOlderRunOnRead(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	jobID, err := Enqueue(ctx, NewClient(db), "sync", []byte(`{}`), InsertOpts{})
+	jobID, err := Enqueue(ctx, NewClient(execOf(db)), "sync", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
 	at := time.Now().UTC().Truncate(time.Second)
 	class := string(ErrorPermanent)
@@ -236,7 +236,7 @@ func TestRunViewFingerprintsAnOlderRunOnRead(t *testing.T) {
 	write(3, "sync", string(OutcomeTimeout), &stored)
 	write(4, "sync", string(OutcomeSuccess), nil)
 
-	views, err := ListRuns(ctx, db, jobID, ListRunsParams{})
+	views, err := ListRuns(ctx, execOf(db), jobID, ListRunsParams{})
 	require.NoError(t, err)
 	byAttempt := map[int]string{}
 	for _, v := range views {

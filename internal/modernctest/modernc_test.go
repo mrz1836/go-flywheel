@@ -178,8 +178,8 @@ func TestModerncWritesTheCanonicalTimeText(t *testing.T) {
 		ex := flywheel.WrapSQL(db)
 		jobID, err := flywheel.Insert(ctx, client, sendReport{}, flywheel.InsertOpts{Exec: ex})
 		require.NoError(t, err)
-		runID, err := flywheel.SeedRun(ctx, nil, flywheel.RunSeed{
-			JobID: jobID, Attempt: 1, ExecutorID: "exec-1", Outcome: flywheel.OutcomeSuccess, FinishedAt: &finished, Exec: ex,
+		runID, err := flywheel.SeedRun(ctx, ex, flywheel.RunSeed{
+			JobID: jobID, Attempt: 1, ExecutorID: "exec-1", Outcome: flywheel.OutcomeSuccess, FinishedAt: &finished,
 		})
 		require.NoError(t, err)
 		assertStored(t, db, "job_runs", "id", runID, append(started, ended)...)
@@ -191,7 +191,7 @@ func TestModerncWritesTheCanonicalTimeText(t *testing.T) {
 		ex := flywheel.WrapSQL(db)
 		jobID, err := flywheel.Insert(ctx, client, sendReport{}, flywheel.InsertOpts{Exec: ex})
 		require.NoError(t, err)
-		runID, err := flywheel.SeedRun(ctx, nil, flywheel.RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1", Exec: ex})
+		runID, err := flywheel.SeedRun(ctx, ex, flywheel.RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1"})
 		require.NoError(t, err)
 		assertStored(t, db, "job_runs", "id", runID, started...)
 		var unset bool

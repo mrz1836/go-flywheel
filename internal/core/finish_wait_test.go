@@ -60,7 +60,7 @@ func runFinishWaitJob(t *testing.T, wrap func(Driver) Driver) (FinishEvent, JobR
 		cfg.Observer = obs
 	})
 
-	id, err := Insert(ctx, NewClient(db), finishWaitArgs{}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), finishWaitArgs{}, InsertOpts{})
 	require.NoError(t, err)
 	clk.Advance(3 * time.Second)
 	n, err := r.pollOnce(ctx)

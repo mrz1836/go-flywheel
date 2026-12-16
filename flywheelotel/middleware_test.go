@@ -150,7 +150,7 @@ func TestConsumerSpanAttributes(t *testing.T) {
 	id := enqueue(t, context.Background(), hookedClient(db), "invoice", flywheel.InsertOpts{})
 	runAll(t, context.Background(), db, reg, nil, tr)
 
-	run, ok, err := flywheel.LatestRun(context.Background(), db, id)
+	run, ok, err := flywheel.LatestRun(context.Background(), flywheeltest.ExecutorOf(db), id)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.NotNil(t, run.QueueWaitMs)
@@ -214,7 +214,7 @@ func TestPanicEndsTheSpanAndReachesTheRunner(t *testing.T) {
 	assert.Equal(t, "panic: boom", s.Status().Description)
 	require.NotEmpty(t, s.Events())
 	assert.Equal(t, "exception", s.Events()[0].Name)
-	run, ok, err := flywheel.LatestRun(context.Background(), db, id)
+	run, ok, err := flywheel.LatestRun(context.Background(), flywheeltest.ExecutorOf(db), id)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.NotNil(t, run.Error)

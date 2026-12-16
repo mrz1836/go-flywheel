@@ -65,7 +65,7 @@ func cancelBarrierCases() []cancelBarrierCase {
 			children: 3,
 			act: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB, parentID string) {
 				finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil) // one child succeeds first
-				res, err := CancelByParent(ctx, db, parentID, ScopeOpts{})
+				res, err := CancelByParent(ctx, execOf(db), parentID, ScopeOpts{})
 				require.NoError(t, err)
 				assert.EqualValues(t, 2, res.Changed, "the two pending children are cancelled")
 				assert.EqualValues(t, 1, res.SkippedTerminal, "the succeeded child is left as it was")
@@ -76,7 +76,7 @@ func cancelBarrierCases() []cancelBarrierCase {
 			name:     "CancelByParent whose last batch is full",
 			children: 2,
 			act: func(t *testing.T, ctx context.Context, _ Driver, db *gorm.DB, parentID string) {
-				res, err := CancelByParent(ctx, db, parentID, ScopeOpts{BatchSize: 2})
+				res, err := CancelByParent(ctx, execOf(db), parentID, ScopeOpts{BatchSize: 2})
 				require.NoError(t, err)
 				assert.EqualValues(t, 2, res.Changed,
 					"the call cancels the two children and never the continuation it enqueued")
@@ -92,7 +92,7 @@ func cancelBarrierCases() []cancelBarrierCase {
 				finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, permanentErr())
 				last := pendingChildIDs(t, db, parentID, StateAvailable)
 				require.Len(t, last, 1)
-				require.NoError(t, CancelJob(ctx, db, last[0]))
+				require.NoError(t, CancelJob(ctx, execOf(db), last[0]))
 			},
 			want: 1,
 		},
@@ -106,7 +106,7 @@ func cancelBarrierCases() []cancelBarrierCase {
 				runID := models.NewID()
 				require.NoError(t, d.InsertRunStub(ctx, runID, running, time.Now(), "local", "exec"))
 
-				require.NoError(t, CancelJob(ctx, db, running.ID))
+				require.NoError(t, CancelJob(ctx, execOf(db), running.ID))
 				assertBarrierContinuations(t, db, parentID, 1)
 
 				// The cancelled attempt finishes afterwards. Its finalize is
@@ -124,7 +124,7 @@ func cancelBarrierCases() []cancelBarrierCase {
 			act: func(t *testing.T, ctx context.Context, _ Driver, db *gorm.DB, parentID string) {
 				ids := pendingChildIDs(t, db, parentID, StateAvailable)
 				require.Len(t, ids, 2)
-				require.NoError(t, CancelJob(ctx, db, ids[0]))
+				require.NoError(t, CancelJob(ctx, execOf(db), ids[0]))
 			},
 			want: 0,
 		},

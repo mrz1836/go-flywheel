@@ -169,14 +169,14 @@ func TestInstallIndexesCreatesEveryIndex(t *testing.T) {
 	db := newBareSQLite(t)
 	installTablesFromMigrations(t, db)
 
-	require.NoError(t, InstallIndexes(context.Background(), db))
+	require.NoError(t, InstallIndexes(context.Background(), execOf(db)))
 	for _, name := range migrateIndexes {
 		assert.True(t, sqliteHasIndex(t, db, name), "expected index %q after InstallIndexes", name)
 	}
 
 	// Idempotent: every statement carries IF NOT EXISTS, so a redeploy that runs
 	// the install step again is a no-op rather than an error.
-	require.NoError(t, InstallIndexes(context.Background(), db), "InstallIndexes must be re-runnable")
+	require.NoError(t, InstallIndexes(context.Background(), execOf(db)), "InstallIndexes must be re-runnable")
 }
 
 // TestInstallIndexesNilDB guards the nil-db precondition.
@@ -190,7 +190,7 @@ func TestInstallIndexesNilDB(t *testing.T) {
 // rather than reporting success on a schema that does not exist.
 func TestInstallIndexesRequiresTheTables(t *testing.T) {
 	t.Parallel()
-	require.Error(t, InstallIndexes(context.Background(), newBareSQLite(t)))
+	require.Error(t, InstallIndexes(context.Background(), execOf(newBareSQLite(t))))
 }
 
 // TestCorrectnessIndexesAreWhatEnforceIdempotency is the honesty check on the
@@ -208,7 +208,7 @@ func TestCorrectnessIndexesAreWhatEnforceIdempotency(t *testing.T) {
 
 	enqueueTwice := func(t *testing.T, db *gorm.DB) error {
 		t.Helper()
-		client := NewClient(db)
+		client := NewClient(execOf(db))
 		_, err := Enqueue(ctx, client, "test.kind", []byte(`{}`), InsertOpts{UniqueKey: uniqueKey})
 		require.NoError(t, err, "the first enqueue always succeeds")
 		_, err = Enqueue(ctx, client, "test.kind", []byte(`{}`), InsertOpts{UniqueKey: uniqueKey})
@@ -219,7 +219,7 @@ func TestCorrectnessIndexesAreWhatEnforceIdempotency(t *testing.T) {
 		t.Parallel()
 		db := newBareSQLite(t)
 		installTablesFromMigrations(t, db)
-		require.NoError(t, InstallIndexes(ctx, db))
+		require.NoError(t, InstallIndexes(ctx, execOf(db)))
 
 		assert.ErrorIs(t, enqueueTwice(t, db), ErrAlreadyEnqueued,
 			"a complete host-owned install rejects the duplicate")

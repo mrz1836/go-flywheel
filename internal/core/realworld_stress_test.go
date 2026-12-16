@@ -76,7 +76,7 @@ func TestRealWorldStressBacklogDrainExactlyOnce(t *testing.T) {
 	Register(reg, &drainWorker{tracker: tracker})
 	r := newRunner(t, db, reg)
 
-	client := NewClient(db)
+	client := NewClient(execOf(db))
 	for i := range total {
 		_, err := Insert(ctx, client, drainArgs{N: i}, InsertOpts{})
 		require.NoError(t, err)
@@ -88,12 +88,12 @@ func TestRealWorldStressBacklogDrainExactlyOnce(t *testing.T) {
 	assert.Equal(t, total, tracker.distinct(), "every job is distinct")
 	assert.EqualValues(t, 0, tracker.dups.Load(), "no job ran twice")
 
-	overview, err := Overview(ctx, db, OverviewParams{})
+	overview, err := Overview(ctx, execOf(db), OverviewParams{})
 	require.NoError(t, err)
 	assert.Equal(t, total, overview.CountsByState[string(StateSucceeded)], "the whole backlog succeeded")
 	assert.Equal(t, total, overview.Total)
 
-	runs, err := CountRuns(ctx, db)
+	runs, err := CountRuns(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.EqualValues(t, total, runs, "one audit row per job — no duplicate attempts")
 }
@@ -175,7 +175,7 @@ func TestRealWorldStressMixedOutcomeStorm(t *testing.T) {
 	Register(reg, &stormSnoozeWorker{})
 	r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.RetryBackoffBase = time.Millisecond })
 
-	client := NewClient(db)
+	client := NewClient(execOf(db))
 	for i := range each {
 		// Interleave the kinds so the runner sees a churned queue, not blocks.
 		_, err := Insert(ctx, client, stormSuccessArgs{I: i}, InsertOpts{})
@@ -190,7 +190,7 @@ func TestRealWorldStressMixedOutcomeStorm(t *testing.T) {
 
 	runToIdle(t, ctx, r)
 
-	overview, err := Overview(ctx, db, OverviewParams{})
+	overview, err := Overview(ctx, execOf(db), OverviewParams{})
 	require.NoError(t, err)
 	assert.Equal(t, 4*each, overview.Total, "every enqueued job reached a terminal state")
 	// success + retry + snooze all end succeeded; permanent ends discarded.
@@ -208,7 +208,7 @@ func TestRealWorldStressMixedOutcomeStorm(t *testing.T) {
 // kindStateCount counts jobs of a kind in a given state.
 func kindStateCount(t *testing.T, db *gorm.DB, kind string, state JobState) int {
 	t.Helper()
-	overview, err := Overview(context.Background(), db, OverviewParams{Kind: kind})
+	overview, err := Overview(context.Background(), execOf(db), OverviewParams{Kind: kind})
 	require.NoError(t, err)
 	return overview.CountsByState[string(state)]
 }
@@ -221,7 +221,7 @@ func kindStateCount(t *testing.T, db *gorm.DB, kind string, state JobState) int 
 func TestRealWorldStressChaosLeaseExpiry(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := NewSQLiteDriver(db)
+	driver := NewSQLiteDriver(execOf(db))
 	base := time.Now().UTC().Truncate(time.Second)
 
 	const total = 300
@@ -235,7 +235,7 @@ func TestRealWorldStressChaosLeaseExpiry(t *testing.T) {
 	// exactly base and the claim is deterministic regardless of wall-clock drift
 	// or stored-time precision.
 	claimCtx := clockCtx(context.Background(), models.NewFixedClock(base))
-	client := NewClient(db)
+	client := NewClient(execOf(db))
 	for i := range total {
 		_, err := Insert(claimCtx, client, drainArgs{N: i}, InsertOpts{})
 		require.NoError(t, err)
@@ -275,7 +275,7 @@ func TestRealWorldStressChaosLeaseExpiry(t *testing.T) {
 	assert.Equal(t, total, tracker.distinct(), "every job ran")
 	assert.EqualValues(t, 0, tracker.dups.Load(), "no job ran twice despite the crash and reclaim")
 
-	overview, err := Overview(context.Background(), db, OverviewParams{})
+	overview, err := Overview(context.Background(), execOf(db), OverviewParams{})
 	require.NoError(t, err)
 	assert.Equal(t, total, overview.CountsByState[string(StateSucceeded)], "the whole backlog completed")
 
@@ -332,7 +332,7 @@ func TestRealWorldStressRunnerRestartResumesCleanly(t *testing.T) {
 	reg := NewRegistry()
 	Register(reg, &restartWorker{tracker: tracker, cancel: cancel, stopAt: stopAfter})
 
-	client := NewClient(db)
+	client := NewClient(execOf(db))
 	for i := range total {
 		_, insErr := Insert(ctx, client, drainArgs{N: i}, InsertOpts{})
 		require.NoError(t, insErr)
@@ -350,7 +350,7 @@ func TestRealWorldStressRunnerRestartResumesCleanly(t *testing.T) {
 
 	assert.Equal(t, total, tracker.distinct(), "every job ran across the restart")
 	assert.EqualValues(t, 0, tracker.dups.Load(), "no job ran twice across the restart")
-	overview, err := Overview(ctx, db, OverviewParams{})
+	overview, err := Overview(ctx, execOf(db), OverviewParams{})
 	require.NoError(t, err)
 	assert.Equal(t, total, overview.CountsByState[string(StateSucceeded)], "the backlog completed after restart")
 }

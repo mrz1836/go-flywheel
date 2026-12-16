@@ -77,7 +77,7 @@ func (f *unknownKindFixture) now() time.Time { return f.clk.Now(context.Backgrou
 // enqueue inserts one job of kind at the clock's current instant.
 func (f *unknownKindFixture) enqueue(t *testing.T, kind string, opts InsertOpts) string {
 	t.Helper()
-	id, err := Enqueue(f.ctx(), NewClient(f.db), kind, []byte(`{}`), opts)
+	id, err := Enqueue(f.ctx(), NewClient(execOf(f.db)), kind, []byte(`{}`), opts)
 	require.NoError(t, err)
 	return id
 }
@@ -347,7 +347,7 @@ func TestRunnerDeferralCostIgnoresRetrySettings(t *testing.T) {
 func TestRunnerRollingDeployNewRunnerRunsAJobAnOldRunnerDeferred(t *testing.T) {
 	t.Parallel()
 	f := newUnknownKindFixture(t)
-	id, err := Insert(f.ctx(), NewClient(f.db), successArgs{V: "new"}, InsertOpts{})
+	id, err := Insert(f.ctx(), NewClient(execOf(f.db)), successArgs{V: "new"}, InsertOpts{})
 	require.NoError(t, err)
 
 	old := f.runner(t, NewRegistry())
@@ -437,7 +437,7 @@ func TestRunnerWarnsOncePerKindUnderConcurrentDispatch(t *testing.T) {
 	fd := &fakeDriver{batch: batch}
 	logs := &recordingHandler{}
 	r, err := NewRunner(RunnerConfig{
-		DB: newDB(t), Driver: fd, Registry: NewRegistry(), Queues: []string{"default"},
+		DB: execOf(newDB(t)), Driver: fd, Registry: NewRegistry(), Queues: []string{"default"},
 		ExecutorClass: "local", Concurrency: n, Logger: slog.New(logs),
 	})
 	require.NoError(t, err)
@@ -494,7 +494,7 @@ func TestDispatchUnknownKindFinalizeErrorPropagates(t *testing.T) {
 	logs := &recordingHandler{}
 	obs := &recordingObserver{}
 	r, err := NewRunner(RunnerConfig{
-		DB: newDB(t), Driver: fd, Registry: NewRegistry(), Queues: []string{"default"},
+		DB: execOf(newDB(t)), Driver: fd, Registry: NewRegistry(), Queues: []string{"default"},
 		ExecutorClass: "local", Observer: obs, Logger: slog.New(logs),
 	})
 	require.NoError(t, err)
@@ -548,7 +548,7 @@ func TestObserverSupersededUnknownKindDeferralFiresOnSupersede(t *testing.T) {
 	logs := &recordingHandler{}
 	obs := &recordingObserver{}
 	r, err := NewRunner(RunnerConfig{
-		DB: newDB(t), Driver: pd, Registry: NewRegistry(), Queues: []string{"default"},
+		DB: execOf(newDB(t)), Driver: pd, Registry: NewRegistry(), Queues: []string{"default"},
 		ExecutorClass: "local", Observer: obs, Logger: slog.New(logs),
 	})
 	require.NoError(t, err)
@@ -694,7 +694,7 @@ func TestRunUntilIdleWaitsOutTheWindowThenDiscards(t *testing.T) {
 	// The startup schema probe runs now rather than inside the window.
 	require.NoError(t, r.checkSchema(ctx))
 	before := time.Now()
-	id, err := Enqueue(ctx, NewClient(db), orphanKind, []byte(`{}`), InsertOpts{})
+	id, err := Enqueue(ctx, NewClient(execOf(db)), orphanKind, []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
 
 	require.NoError(t, r.RunUntilIdle(ctx))

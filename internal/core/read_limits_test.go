@@ -9,7 +9,6 @@ import (
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -37,13 +36,13 @@ func seedListReadFixture(t *testing.T, db *gorm.DB) string {
 		at := readLimitAnchor.Add(-time.Duration(i+1) * time.Minute)
 		finished[i] = jobRow{
 			ID: fmt.Sprintf("lim-done-%03d", i), Kind: "lim", Queue: "default", State: string(StateDiscarded),
-			Args: datatypes.JSON("{}"), Metadata: datatypes.JSON("{}"), Tags: datatypes.JSON("[]"),
+			Args: jsonText("{}"), Metadata: jsonText("{}"), Tags: jsonText("[]"),
 			Attempt: 1, MaxAttempts: 1,
 			ScheduledAt: at, FinalizedAt: ptrTime(at), CreatedAt: at, UpdatedAt: at,
 		}
 		running[i] = jobRow{
 			ID: fmt.Sprintf("lim-run-%03d", i), Kind: "lim", Queue: "default", State: string(StateRunning),
-			Args: datatypes.JSON("{}"), Metadata: datatypes.JSON("{}"), Tags: datatypes.JSON("[]"),
+			Args: jsonText("{}"), Metadata: jsonText("{}"), Tags: jsonText("[]"),
 			Attempt: 1, MaxAttempts: 3,
 			ScheduledAt: at, LeasedUntil: ptrTime(readLimitAnchor.Add(time.Hour)), CreatedAt: at, UpdatedAt: at,
 		}
@@ -53,7 +52,7 @@ func seedListReadFixture(t *testing.T, db *gorm.DB) string {
 
 	for i := range readLimitRows {
 		finishedAt := finished[i].ScheduledAt
-		_, err := SeedRun(ctx, db, RunSeed{
+		_, err := SeedRun(ctx, execOf(db), RunSeed{
 			JobID: finished[i].ID, Attempt: 1, ExecutorID: "lim", Outcome: OutcomeError,
 			StartedAt: finishedAt.Add(-time.Duration(i+1) * time.Second), FinishedAt: &finishedAt,
 			ErrorMessage: "boom",
@@ -93,27 +92,27 @@ func assertEveryListReadReturnsAtMost200(t *testing.T, db *gorm.DB) {
 		read func() (int, error)
 	}{
 		{"ListJobs", func() (int, error) {
-			out, err := ListJobs(ctx, db, ListJobsParams{Limit: oversized})
+			out, err := ListJobs(ctx, execOf(db), ListJobsParams{Limit: oversized})
 			return len(out), err
 		}},
 		{"ListFinished", func() (int, error) {
-			out, err := ListFinished(ctx, db, ListFinishedParams{Limit: oversized})
+			out, err := ListFinished(ctx, execOf(db), ListFinishedParams{Limit: oversized})
 			return len(out), err
 		}},
 		{"ListRunning", func() (int, error) {
-			out, err := ListRunning(ctx, db, ListRunningParams{Limit: oversized})
+			out, err := ListRunning(ctx, execOf(db), ListRunningParams{Limit: oversized})
 			return len(out), err
 		}},
 		{"SlowRuns", func() (int, error) {
-			out, err := SlowRuns(ctx, db, SlowRunsParams{Limit: oversized})
+			out, err := SlowRuns(ctx, execOf(db), SlowRunsParams{Limit: oversized})
 			return len(out), err
 		}},
 		{"RecentFailures", func() (int, error) {
-			out, err := RecentFailures(ctx, db, RecentFailuresParams{Limit: oversized})
+			out, err := RecentFailures(ctx, execOf(db), RecentFailuresParams{Limit: oversized})
 			return len(out), err
 		}},
 		{"ListRuns", func() (int, error) {
-			out, err := ListRuns(ctx, db, manyRuns, ListRunsParams{Limit: oversized})
+			out, err := ListRuns(ctx, execOf(db), manyRuns, ListRunsParams{Limit: oversized})
 			return len(out), err
 		}},
 	}
@@ -135,14 +134,14 @@ func assertListRunsWithoutALimitReadsAtMost200(t *testing.T, db *gorm.DB) {
 	ctx := context.Background()
 
 	for _, limit := range []int{0, -1} {
-		runs, err := ListRuns(ctx, db, manyRuns, ListRunsParams{Limit: limit})
+		runs, err := ListRuns(ctx, execOf(db), manyRuns, ListRunsParams{Limit: limit})
 		require.NoError(t, err)
 		require.Equal(t, MaxReadLimit, len(runs), "a limit of %d reads the newest page of MaxReadLimit runs, not every attempt", limit)
 		assert.Equal(t, readLimitRows, runs[0].Attempt, "the page starts at the newest attempt")
 		assert.Equal(t, readLimitRows-MaxReadLimit+1, runs[len(runs)-1].Attempt, "and ends MaxReadLimit attempts later")
 	}
 
-	next, err := ListRuns(ctx, db, manyRuns, ListRunsParams{BeforeAttempt: readLimitRows - MaxReadLimit + 1})
+	next, err := ListRuns(ctx, execOf(db), manyRuns, ListRunsParams{BeforeAttempt: readLimitRows - MaxReadLimit + 1})
 	require.NoError(t, err)
 	assert.Equal(t, readLimitRows-MaxReadLimit, len(next), "BeforeAttempt pages past the default page to the rest")
 }
@@ -173,14 +172,14 @@ func TestChildOutputsWithoutALimitStillReadsEveryTerminalChild(t *testing.T) {
 		p := parent
 		children[i] = jobRow{
 			ID: fmt.Sprintf("lim-child-%03d", i), Kind: "lim", Queue: "default", State: string(StateSucceeded),
-			Args: datatypes.JSON("{}"), Metadata: datatypes.JSON("{}"), Tags: datatypes.JSON("[]"),
+			Args: jsonText("{}"), Metadata: jsonText("{}"), Tags: jsonText("[]"),
 			ParentJobID: &p, Attempt: 1, MaxAttempts: 1,
 			ScheduledAt: at, FinalizedAt: ptrTime(at), CreatedAt: at, UpdatedAt: at,
 		}
 	}
 	require.NoError(t, db.CreateInBatches(children, 50).Error)
 
-	outs, err := ChildOutputs(ctx, db, parent, ListRunsParams{})
+	outs, err := ChildOutputs(ctx, execOf(db), parent, ListRunsParams{})
 	require.NoError(t, err)
 	assert.Equal(t, readLimitRows, len(outs), "a zero limit reads every terminal child of the generation")
 }

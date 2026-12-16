@@ -11,9 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/datatypes"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // The bounds of one attempt's captured run log (RunLogCapture).
@@ -94,7 +92,7 @@ type runLogBuffer struct {
 	minLevel           slog.Level
 	maxLines, maxBytes int
 	// clock stamps a record that carries no time of its own.
-	clock models.Clock
+	clock clock.Clock
 
 	// encMu serializes the attribute encoders, which all write into scratch.
 	encMu   sync.Mutex
@@ -114,7 +112,7 @@ func newRunLogBuffer(ctx context.Context, c RunLogCapture, jobID, runID string) 
 	return &runLogBuffer{
 		runID: runID, jobID: jobID, minLevel: c.MinLevel,
 		maxLines: c.lines(), maxBytes: c.bytes(),
-		clock: models.ClockFrom(ctx),
+		clock: clock.ClockFrom(ctx),
 	}
 }
 
@@ -209,7 +207,7 @@ func (b *runLogBuffer) add(level slog.Level, msg string, attrs []byte, at time.T
 	b.nextSeq++
 	b.pending = append(b.pending, jobRunLogRow{
 		RunID: b.runID, Seq: b.nextSeq, JobID: b.jobID, LoggedAt: at,
-		Level: int64(level), Message: msg, Attrs: datatypes.JSON(attrs),
+		Level: int64(level), Message: msg, Attrs: jsonText(attrs),
 	})
 }
 
@@ -224,7 +222,7 @@ func (b *runLogBuffer) add(level slog.Level, msg string, attrs []byte, at time.T
 // heartbeat's last write, which adds the truncation line when any line was
 // dropped. A failed write keeps its lines for the next one and is logged to
 // logger, the Runner's own, never the worker's. A nil buffer writes nothing.
-func (b *runLogBuffer) flush(ctx context.Context, db *gorm.DB, logger *slog.Logger, final bool) {
+func (b *runLogBuffer) flush(ctx context.Context, db Executor, logger *slog.Logger, final bool) {
 	if b == nil {
 		return
 	}
@@ -236,7 +234,7 @@ func (b *runLogBuffer) flush(ctx context.Context, db *gorm.DB, logger *slog.Logg
 		rows = append(rows, jobRunLogRow{
 			RunID: b.runID, Seq: b.nextSeq, JobID: b.jobID, LoggedAt: b.clock.Now(ctx).UTC(),
 			Level: int64(slog.LevelWarn), Message: runLogTruncated,
-			Attrs: datatypes.JSON(fmt.Sprintf(`{"dropped_lines":%d}`, b.dropped)),
+			Attrs: jsonText(fmt.Sprintf(`{"dropped_lines":%d}`, b.dropped)),
 		})
 	}
 	b.mu.Unlock()
@@ -259,11 +257,8 @@ func (b *runLogBuffer) flush(ctx context.Context, db *gorm.DB, logger *slog.Logg
 // stops at the first that fails, leaving the ones before it written. The
 // attributes are bound as JSON text; a row with none is written as {}, the
 // column's default.
-func writeRunLogRows(ctx context.Context, db *gorm.DB, rows []jobRunLogRow) error {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return err
-	}
+func writeRunLogRows(ctx context.Context, db Executor, rows []jobRunLogRow) error {
+	ex := withSQLiteTimes(db)
 	for start := 0; start < len(rows); start += runLogWriteBatch {
 		batch := rows[start:min(start+runLogWriteBatch, len(rows))]
 		args := make([]any, 0, len(batch)*runLogColumnCount)
@@ -412,17 +407,14 @@ type ListRunLogsParams struct {
 //
 // Lines reach the table on the attempt's heartbeat and after its finalize, so a
 // running attempt's page grows; page on with AfterSeq set to the last Seq read.
-func ListRunLogs(ctx context.Context, db *gorm.DB, runID string, p ListRunLogsParams) ([]RunLogLine, error) {
+func ListRunLogs(ctx context.Context, db Executor, runID string, p ListRunLogsParams) ([]RunLogLine, error) {
 	if runID == "" {
 		return nil, newValidationError("run_id", "is required")
 	}
 	if p.AfterSeq < 0 {
 		return nil, newValidationError("after_seq", "must not be negative")
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: list run logs: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	query := "SELECT " + runLogColumns + " FROM job_run_logs WHERE run_id = " + a.bind(runID) +
 		" AND seq > " + a.bind(p.AfterSeq)
@@ -468,7 +460,7 @@ func queryRunLogLines(ctx context.Context, ex Executor, query string, args []any
 
 // runLogAttrs returns a stored line's attributes, compacted, or nil when it has
 // none.
-func runLogAttrs(stored datatypes.JSON) json.RawMessage {
+func runLogAttrs(stored jsonText) json.RawMessage {
 	var compact bytes.Buffer
 	if err := json.Compact(&compact, stored); err != nil || compact.String() == "{}" || compact.Len() == 0 {
 		return nil

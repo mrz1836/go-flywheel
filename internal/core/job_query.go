@@ -11,8 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // JobSort is the order QueryJobs lists jobs in. Every sort is broken by the job
@@ -210,8 +209,8 @@ const maxRunErrorBytes = 256
 // time sorts, and their cursors compare as text, in the zone the jobs rows were
 // written in, as ListFinished's do: rows written in another offset can order out
 // of time order. PostgreSQL compares instants.
-func QueryJobs(ctx context.Context, db *gorm.DB, q JobQuery) (JobPage, error) {
-	if err := validateJobFilter(ctx, q, db.Name()); err != nil {
+func QueryJobs(ctx context.Context, db Executor, q JobQuery) (JobPage, error) {
+	if err := validateJobFilter(ctx, q, string(dialectOf(db))); err != nil {
 		return JobPage{}, err
 	}
 	sortBy, cursor, err := validateJobSort(q)
@@ -219,10 +218,7 @@ func QueryJobs(ctx context.Context, db *gorm.DB, q JobQuery) (JobPage, error) {
 		return JobPage{}, err
 	}
 	limit := readLimit(q.Limit, defaultQueryLimit)
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return JobPage{}, fmt.Errorf("flywheel: query jobs: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 
 	var rows []jobListRow
 	if sortBy == JobSortFinished {
@@ -552,7 +548,7 @@ func validateSearchWindow(ctx context.Context, field string, q JobQuery) error {
 	}
 	to := q.CreatedTo
 	if to.IsZero() {
-		to = models.ClockFrom(ctx).Now(ctx)
+		to = clock.ClockFrom(ctx).Now(ctx)
 	}
 	if to.Sub(q.CreatedFrom) > MaxContainmentWindow {
 		return newValidationError(field, "searches a created window wider than 7 days")

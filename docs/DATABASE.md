@@ -1,32 +1,34 @@
 # Database layers
 
-go-flywheel reaches the database in two ways today. **Its writes on your behalf**, an insert, a batch of
-inserts and a seeded run, go through a small executor interface, so they can join a transaction from pgx,
-`database/sql` or GORM, and a service on pgx or `database/sql` enqueues atomically with its own writes without
-opening a second, GORM-shaped handle. **A runner's work on each job** runs on the same interface, as plain SQL
-over the pool of the GORM handle it was given: the claim, the run stub, lease renewals and progress, the
-finalize with the follow-ups and barriers it writes, the run-log lines it captured, the queue-state read and
-`RunUntilIdle`'s pending count ([What a runner runs](#what-a-runner-runs)). So do **the lease sweep and the
-database limiter**: reclaiming expired leases, crashing their run stubs, the crash budget, and `DBLimiter`'s
-acquire, release and hold sweep ([What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)). So
-do **the scheduler's own statements**: the periodic tick and the history of each fire, the periodic definitions
-with their pause, resume and manual trigger, the reconcile of declared periodics, the kind catalog and the node
-registry ([What the scheduler runs](#what-the-scheduler-runs)). So does **maintenance**: retention and the
-control history's prune, the retention status read, the hourly stats rollup with its rebuild, backfill and
-normalize, and queue sampling ([What maintenance runs](#what-maintenance-runs)). So do **the job reads**:
-the job query and its count, a job, its detail and its runs, children and trees, a batch's progress, the
-running, finished, slow-run and depth views, the overview and the active counts
-([What the job reads run](#what-the-job-reads-run)). So do **the run and stats reads**: the finish feed and
-a run's log lines, the stats with their series, baselines, anomalies and error groups, queue health, recent
-failures and queue-depth history, the control history, and the node, node-start and limiter listings
+go-flywheel runs every statement on the executor its caller passes: a small interface over a pgx pool or
+transaction, a `database/sql` pool or transaction, the pool under a GORM handle, or an adapter of your own
+([The executor](#the-executor)). **Its writes on your behalf**, an insert, a batch of inserts and a seeded
+run, join your transaction when you hand them one, so a service enqueues atomically with its own writes.
+**A runner's work on each job** runs on the executor it was given: the claim, the run stub, lease renewals and
+progress, the finalize with the follow-ups and barriers it writes, the run-log lines it captured, the
+queue-state read and `RunUntilIdle`'s pending count ([What a runner runs](#what-a-runner-runs)). So do **the
+lease sweep and the database limiter**: reclaiming expired leases, crashing their run stubs, the crash budget,
+and `DBLimiter`'s acquire, release and hold sweep
+([What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)). So do **the scheduler's own
+statements**: the periodic tick and the history of each fire, the periodic definitions with their pause,
+resume and manual trigger, the reconcile of declared periodics, the kind catalog and the node registry
+([What the scheduler runs](#what-the-scheduler-runs)). So does **maintenance**: retention and the control
+history's prune, the retention status read, the hourly stats rollup with its rebuild, backfill and normalize,
+and queue sampling ([What maintenance runs](#what-maintenance-runs)). So do **the job reads**: the job query
+and its count, a job, its detail and its runs, children and trees, a batch's progress, the running, finished,
+slow-run and depth views, the overview and the active counts ([What the job reads run](#what-the-job-reads-run)).
+So do **the run and stats reads**: the finish feed and a run's log lines, the stats with their series,
+baselines, anomalies and error groups, queue health, recent failures and queue-depth history, the control
+history, and the node, node-start and limiter listings
 ([What the run and stats reads run](#what-the-run-and-stats-reads-run)). So do **the controls**: retrying,
 cancelling, pausing, rescheduling and deleting a job, the same by parent, replays, bulk actions by filter,
 pausing and capping queues, limiter budgets and drain requests, with the control history each writes, and the
-queue listing beside them ([What the controls run](#what-the-controls-run)). With them, GORM builds none of
-the runtime's statements any more: it still begins the transactions the core opens on a GORM handle, and runs
-the schema tooling's few catalog reads. The next step is one release that changes the remaining `*gorm.DB`
-parameters to the executor, after which GORM leaves the module's dependencies
-([Where this is going](#where-this-is-going)). SQLite stays a first-class dialect throughout.
+queue listing beside them ([What the controls run](#what-the-controls-run)). And so does **the schema
+tooling**: `Migrate`, adoption and the schema checks ([The schema in SQL files](#the-schema-in-sql-files)).
+Every statement is plain SQL, written by hand ([How the core writes SQL](#how-the-core-writes-sql)). A
+transaction the core needs, it begins on the executor you passed, or opens as a savepoint in your transaction
+when you passed one ([Pools and transactions](#pools-and-transactions)). SQLite is a first-class dialect
+throughout.
 
 ## Contents
 
@@ -53,28 +55,28 @@ parameters to the executor, after which GORM leaves the module's dependencies
 - [The schema in SQL files](#the-schema-in-sql-files)
 - [Adopting an existing database](#adopting-an-existing-database)
 - [How the schema ships](#how-the-schema-ships)
-- [Where this is going](#where-this-is-going)
 
 ## Enqueueing in your transaction
 
 | Your transaction | Single insert | Bulk (`InsertMany`) | Seeded run (`SeedRun`) | Adapter |
 |---|---|---|---|---|
-| `pgx.Tx`, `*pgx.Conn`, `*pgxpool.Pool` | `InsertOpts.Exec` | `BatchOpts.Exec` | `RunSeed.Exec` | `pgxexec.Wrap(tx)` |
-| `*sql.Tx`, `*sql.DB`, `*sql.Conn` | `InsertOpts.Exec` | `BatchOpts.Exec` | `RunSeed.Exec` | `flywheel.WrapSQL(tx)` |
-| `*gorm.DB` (a pool or a transaction) | `InsertOpts.Tx` | `BatchOpts.Tx` | `RunSeed.Tx` | none: wrapped internally |
+| `pgx.Tx`, `*pgx.Conn`, `*pgxpool.Pool` | `InsertOpts.Exec` | `BatchOpts.Exec` | its `db` argument | `pgxexec.Wrap(tx)` |
+| `*sql.Tx`, `*sql.DB`, `*sql.Conn` | `InsertOpts.Exec` | `BatchOpts.Exec` | its `db` argument | `flywheel.WrapSQL(tx)` |
 
-Setting both `Exec` and `Tx` on the same options returns a `*ValidationError`. The `Tx` fields work as they
-always have; the release that moves the rest of the API onto the executor removes them, since `Exec` covers a
-GORM transaction too ([Using a GORM handle](#using-a-gorm-handle)). `SeedRun`'s `db` argument may be nil when
-the seed sets `Exec` or `Tx`.
+A GORM transaction is a `database/sql` transaction underneath: wrap its connection with `WrapSQL`
+([Using a GORM handle](#using-a-gorm-handle)).
+
+`SeedRun`'s `db` argument is the only way to say where a seed writes, and it is required: when `db` can begin
+a transaction (a pool), the run and its finish entry are written in a transaction of their own; when `db` is
+your transaction, they are two statements on it.
 
 In a batch, where the rows go is chosen once, by `BatchOpts`: an item whose own `InsertOpts.Exec` is set is
-refused with a `*ValidationError` rather than written outside your transaction, and an item's
-`InsertOpts.Tx` is ignored.
+refused with a `*ValidationError` rather than written outside your transaction.
 
 ## The executor
 
-The `Exec` fields take a `flywheel.Executor`, the three calls these writes need:
+Every call that reaches the database takes a `flywheel.Executor`: as its `db` argument, a config's `DB` field,
+or an `Exec` option. It is three calls:
 
 ```go
 type Executor interface {
@@ -109,27 +111,58 @@ type TxExecutor interface {
 
 `WrapSQL` over a `*sql.DB` or `*sql.Conn`, and `pgxexec.Wrap` over a `*pgxpool.Pool` or `*pgx.Conn`, are
 Beginners; over a `*sql.Tx` or a `pgx.Tx` they are not, so a write handed your transaction can never commit
-on its own. What each call opens:
+on its own. Over a `*sql.DB` or a `*pgxpool.Pool` they are also `ConnPinner`s, which lend `Migrate` one
+connection to hold its lock on ([Writing an adapter](#writing-an-adapter)). What each write opens, by what it
+is handed (its `Exec` option, or `SeedRun`'s `db`):
 
 | Handed | Single insert | `InsertMany` | `SeedRun` |
 |---|---|---|---|
-| Your transaction (`Exec` or `Tx`) | nothing: one statement on it | nothing: every chunk on it | nothing: the run and its finish entry on it |
+| Your transaction | nothing: one statement on it | nothing: every chunk on it | nothing: the run and its finish entry on it |
 | A pool that is a `Beginner` | nothing: one statement | one transaction per chunk, committed before the next | one transaction for the run and its finish entry |
 | Any other executor | nothing: one statement | nothing: each chunk directly | nothing: two statements directly |
-| Neither option | the client's connection | one GORM transaction per chunk on the client's connection | `db`, in one GORM transaction |
+| No `Exec`: the client's executor | nothing: one statement on it | on a pool, one transaction per chunk; on a transaction, one savepoint per chunk | not an option: `db` is required |
 
-Whichever row of that table applies, a chunk lands whole or not at all: in a transaction of its own, on
-yours, or, with nothing opened, because a chunk is one statement. On your transaction the batch opens
-nothing, so your commit is the only durability boundary for all of it; otherwise a mid-batch failure leaves
-the chunks before it committed, and the error names the failing chunk. Roll your transaction back after a
-failed `InsertMany` or `SeedRun`: on PostgreSQL the failed statement has aborted it already.
+Whichever row of that table applies, a chunk lands whole or not at all: in a transaction or savepoint of its
+own, on yours, or, with nothing opened, because a chunk is one statement. On your transaction your commit is
+the only durability boundary for all of it; on a pool a mid-batch failure leaves the chunks before it
+committed, and the error names the failing chunk. Roll your transaction back after an `InsertMany` or
+`SeedRun` that failed on it: on PostgreSQL the failed statement has aborted it already. Only a batch written
+through savepoints, on a client built on your transaction, leaves it usable.
 
-A call that needs a transaction of its own, handed your transaction instead, opens a savepoint inside it, so
-a failure rolls back only that call and leaves your transaction usable on PostgreSQL. On a GORM handle that
-is GORM's nested transaction (unless the handle turned nested transactions off): a retry refused by a unique
-index works this way today.
+**Transactions the core opens.** A call that needs a transaction of its own (a chunk, a control, a fire's
+history, a retention batch, a schema file) opens it on the executor it was handed:
+
+- **On a pool** (a `Beginner`), it begins a transaction through the executor's `Begin`, and commits it when
+  the call succeeds. On SQLite, `WrapSQL`'s `Begin` is `database/sql`'s `BeginTx`, so a DSN's
+  `_txlock=immediate` takes the write lock at its `BEGIN`.
+- **On your transaction**, it opens a savepoint inside it, `flywheel_sp_1` (and `flywheel_sp_2` for one inside
+  that, and so on), released when the call succeeds, rolled back to and released when it fails. A failure
+  rolls back only that call and leaves your transaction usable on PostgreSQL: a control a unique index
+  refuses, for one, returns its error and your other writes still commit.
+
+Either way the rollback runs without the call's cancellation, so a call cancelled part-way still ends what it
+opened.
+
+**Components that open transactions of their own need a pool.** A runner's claim and finalize, a
+scheduler's fires and sweeps, and each limiter call must commit when they finish, for other processes to see
+them; built on a transaction, they would commit only when it did. So `NewRunner`, `NewSchedulerWithConfig` and
+`NewScheduler`, `NewDBLimiter`, `NewNode` (through its runners and its scheduler) and
+`NewSQLiteDriverWithOptions` refuse an executor on a transaction with a `*ValidationError` naming `DB`, and a
+runner and a scheduler also refuse a built-in driver built on one, naming `Driver`. `NewClient` takes either:
+a client built on your transaction enqueues on it.
 
 ## Examples
+
+A pool, wrapped once at start, goes to everything that doesn't join your transaction:
+
+```go
+pool, err := pgxpool.New(ctx, dsn)
+if err != nil { return err }
+db := pgxexec.Wrap(pool) // a Beginner and a ConnPinner; or flywheel.WrapSQL(sqlDB) for a *sql.DB
+if err := flywheel.Migrate(db); err != nil { return err }
+client := flywheel.NewClient(db)
+// db is also RunnerConfig.DB, SchedulerConfig.DB, the driver's, and the db of every read and control.
+```
 
 pgx:
 
@@ -146,7 +179,7 @@ return tx.Commit(ctx) // the job exists if and only if this commits
 `database/sql`:
 
 ```go
-tx, _ := db.BeginTx(ctx, nil)
+tx, _ := sqlDB.BeginTx(ctx, nil)
 defer tx.Rollback()
 _, err := flywheel.Insert(ctx, client, SendEmail{To: "a@example.com"},
     flywheel.InsertOpts{Exec: flywheel.WrapSQL(tx)})
@@ -158,12 +191,20 @@ A batch and a seeded run take the same executor:
 ex := pgxexec.Wrap(tx) // or flywheel.WrapSQL(tx)
 res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Exec: ex})
 // ...
-runID, err := flywheel.SeedRun(ctx, nil, flywheel.RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "import", Exec: ex})
+runID, err := flywheel.SeedRun(ctx, ex, flywheel.RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "import"})
+```
+
+A control joins your transaction the same way, as a savepoint in it
+([Pools and transactions](#pools-and-transactions)):
+
+```go
+err := flywheel.CancelJob(ctx, pgxexec.Wrap(tx), jobID)
 ```
 
 On SQLite, `WrapSQL` needs to be told the dialect for a `*sql.Tx` or `*sql.Conn`, which cannot report their
-driver: `flywheel.WrapSQL(tx, flywheel.WithDialect(flywheel.DialectOfDB(db)))`. A `*sql.DB` is detected from
-its driver, once, when it is wrapped.
+driver: `flywheel.WrapSQL(tx, flywheel.WithDialect(flywheel.DialectOfDB(sqlDB)))`, or
+`flywheel.WithDialect(flywheel.DialectSQLite)`. A `*sql.DB` is detected from its driver, once, when it is
+wrapped.
 
 ## What the insert runs
 
@@ -197,13 +238,13 @@ for a finished run, the `job_run_finishes` entry a finalize writes. The run's in
 so a duplicate `(job_id, attempt)` is a real error, mapped to `ErrRunAlreadyRecorded`; on PostgreSQL it
 aborts your transaction like any failed statement.
 
-These statements are plain SQL on whatever connection or transaction they are handed, through GORM's too:
-they bypass GORM's callbacks, hooks and logger, which see none of them.
+These statements are plain SQL on whatever connection or transaction they are handed.
 
 ## What a runner runs
 
-Each job a runner executes meets the same statements, all plain SQL on the pool of the runner's GORM handle
-(`RunnerConfig.DB`, and the one its driver was built on):
+Each job a runner executes meets the same statements, all plain SQL on the runner's executor
+(`RunnerConfig.DB`, and the one its driver was built on), a pool; each transaction below is one the core
+begins on it:
 
 | Step | Statement | PostgreSQL | SQLite |
 |---|---|---|---|
@@ -222,18 +263,17 @@ The fence is `id = $1 AND state = 'running' AND lease_token = $2 AND deleted_at 
 finalize touch a job only while it is running under the attempt's own claim ([the contract](CONTRACT.md)). A
 finalize whose claim was lost reads the job's state once more, and writes no follow-up and checks no barrier.
 Every barrier statement reads and writes the parent's row by its id, and none touches a soft-deleted parent;
-the clear sets `updated_at` from the GORM handle's `NowFunc`, the clock GORM stamped it with, not the call's
-clock. `RunUntilIdle` counts the pending jobs after each claim that comes back empty, and every
-`RunnerConfig.QueueStateRefresh` a runner reads its queues' pauses and caps from `job_queues`, one statement
-each. `TestHotPathStatementCounts` and `TestSweepAndChildrenStatementCounts` pin these counts on both
-dialects.
+the clear sets `updated_at` from the local wall clock, not the call's clock ([Time](#time)). `RunUntilIdle`
+counts the pending jobs after each claim that comes back empty, and every `RunnerConfig.QueueStateRefresh` a
+runner reads its queues' pauses and caps from `job_queues`, one statement each. `TestHotPathStatementCounts`
+and `TestSweepAndChildrenStatementCounts` pin these counts on both dialects.
 
 ## What the sweep and the limiter run
 
 The lease sweep (`Scheduler.Sweep`, through the driver's `Sweep`) reclaims the jobs whose lease expired, in
 batches of `DriverOpts.SweepBatchSize`, and `DBLimiter` admits work against budgets every process sharing the
-database sees. Both run plain SQL on the pool of the GORM handle they were built on, each batch and each call in
-one transaction GORM begins, so a SQLite DSN's `_txlock=immediate` takes the write lock at its `BEGIN`:
+database sees. Both run plain SQL on the executor they were built on, a pool, each batch and each call in one
+transaction the core begins on it, so a SQLite DSN's `_txlock=immediate` takes the write lock at its `BEGIN`:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
@@ -251,9 +291,10 @@ finish. `TestSweepAndChildrenStatementCounts` pins these statements on both dial
 ## What the scheduler runs
 
 A `Scheduler`'s periodics, the schedule controls, the kind catalog and a `Node`'s row in the node registry run
-plain SQL on the pool of the GORM handle they were given: `SchedulerConfig.DB` for the scheduler, the handle
-passed to each call, and a node's first runner's `RunnerConfig.DB` for its row. Each schedule control and each
-fire's history is one transaction GORM begins, or a savepoint when a control is handed a caller's transaction:
+plain SQL on the executor they were given: `SchedulerConfig.DB` for the scheduler, the `db` passed to each
+call, and a node's first runner's `RunnerConfig.DB` for its row. Each schedule control and each fire's history
+is one transaction the core begins on the executor, or a savepoint in yours when a control is handed your
+transaction:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
@@ -261,7 +302,7 @@ fire's history is one transaction GORM begins, or a savepoint when a control is 
 | `UpsertPeriodic`, and a `Scheduler`'s start-up apply | the definition's `SELECT` by slug, then an `INSERT … ON CONFLICT DO NOTHING` for a new slug or an `UPDATE` by id; an insert that lost to a concurrent one reads the slug again and updates the row that won | the same |
 | `Scheduler.ReconcilePeriodics` | one `SELECT slug … WHERE slug IN (…)` of the declared slugs; one `INSERT … ON CONFLICT DO NOTHING` for each missing one | the same |
 | `PausePeriodic`, `ResumePeriodic`, `SetPeriodicActive`, `DeletePeriodic` | `BEGIN`; the definition's `SELECT … FOR UPDATE`; its `UPDATE`, or its `DELETE`; the control history's `INSERT`; `COMMIT`. A pause of a paused definition, or a resume of one that isn't, stops after the `SELECT`, and setting the active flag it already has records no entry | the same, without `FOR UPDATE` |
-| `TriggerPeriodic` | the same, on the client's write connection, with the job's `INSERT` before the definition's `UPDATE` | the same, without `FOR UPDATE` |
+| `TriggerPeriodic` | the same, on the client's executor, with the job's `INSERT` before the definition's `UPDATE` | the same, without `FOR UPDATE` |
 | `PeriodicHistory` | the definition's `SELECT` by slug; its fired jobs' `SELECT` by id, soft-deleted jobs included; their latest runs' `SELECT … WHERE (job_id, attempt) IN (($1,$2), …)` | the same |
 | `ListPeriodics`, `ListKinds` | one `SELECT`, ordered by slug, or by kind | the same |
 | `PublishKinds` | one `INSERT … ON CONFLICT (kind) DO UPDATE` of every kind the registry registers | the same |
@@ -280,9 +321,9 @@ statements on both dialects.
 Retention (`DeleteFinishedJobsWithOptions`, a `Scheduler`'s retention sweep, `flywheel prune`), the control
 history's prune (`DeleteAuditEntriesWithOptions`), `RetentionStatus`, the hourly stats rollup (a `Scheduler`
 with `StatsRollupInterval` set, `RebuildStats`, `BackfillRunFinishes`, `NormalizeRunTimestamps`) and queue
-sampling run plain SQL on the pool of the GORM handle they were given. Each retention batch, each prune batch,
-each rolled hour and each normalize batch is one transaction GORM begins, or a savepoint when the call is
-handed a caller's transaction:
+sampling run plain SQL on the executor they were given. Each retention batch, each prune batch, each rolled
+hour and each normalize batch is one transaction the core begins on the executor, or a savepoint in yours when
+the call is handed your transaction:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
@@ -307,9 +348,9 @@ its upsert fails. `TestMaintenanceStatementCounts` pins these statements on both
 
 ## What the job reads run
 
-The reads behind a job list, a job's page, a batch view and the operator's views run plain SQL on the pool of
-the GORM handle they were given, or on the transaction the handle is, so a caller's transaction, a read-only
-one with a statement timeout for instance, holds them. None opens a transaction of its own, and none writes:
+The reads behind a job list, a job's page, a batch view and the operator's views run plain SQL on the executor
+they are given: a pool, or your transaction, which then holds them (a read-only one with a statement timeout,
+for instance). None opens a transaction of its own, and none writes:
 
 | Call | Statements | PostgreSQL | SQLite |
 |---|---|---|---|
@@ -326,7 +367,7 @@ one with a statement timeout for instance, holds them. None opens a transaction 
 | `ListRunning` | the running jobs, each `LEFT JOIN`ed to its current attempt's run, starting jobs last | 1 | 1 |
 | `SlowRuns` | a range of `job_run_finishes` joined to `job_runs` | 1 | 1 |
 | `QueueDepths` | the ready and scheduled-ahead counts by queue, the running and paused counts by queue and state, and the oldest ready job of each queue with one | 3 + 1 a ready queue | the same |
-| `Overview`, `CountActiveByKind`, `CountActiveJobs`, `CountRuns`, `ListActiveByKind` | one grouped count, one count, or one read | 1 | 1 |
+| `Overview`, `CountActiveByKind`, `CountActiveJobs`, `CountRuns` | one grouped count, or one count | 1 | 1 |
 
 Every statement on `jobs` leaves soft-deleted jobs out, as these reads always have; the reads of `job_runs`
 alone (`ListRuns`, `SlowRuns`, `CountRuns`) count and list a soft-deleted job's runs, as they always have. A
@@ -340,9 +381,8 @@ column it lacks. A JSON column reads as the bytes stored, and a NULL one as noth
 
 ## What the run and stats reads run
 
-The reads behind a dashboard's history and an operator's incident views run plain SQL on the pool of the
-GORM handle they were given, or on the transaction the handle is, in the same way: none opens a transaction
-of its own, and none writes.
+The reads behind a dashboard's history and an operator's incident views run plain SQL on the executor they
+are given, a pool or your transaction, in the same way: none opens a transaction of its own, and none writes.
 
 | Call | Statements | PostgreSQL | SQLite |
 |---|---|---|---|
@@ -360,8 +400,8 @@ of its own, and none writes.
 | `ListLimiters` | the buckets; one grouped sum of their live holds; each held resource's soonest expiry, `LIMIT 1` | 2 + 1 a held resource | the same |
 
 A stats read whose raw parts would exceed its `MaxRawSpan` first probes for the first activity in them, two
-statements more. The progress read, the raw aggregate and those probes are the rollup's own, and bridge the
-handle the same way. Every statement on `jobs` leaves soft-deleted jobs out but one: the read of each failed
+statements more. The progress read, the raw aggregate and those probes are the rollup's own, and run on the
+same executor. Every statement on `jobs` leaves soft-deleted jobs out but one: the read of each failed
 job's final attempt behind `RecentFailures`, whose ids come from its page, which already left them out, so a
 job deleted between the two reads still gets its error. A page's limit is bound on PostgreSQL and written into
 the text on SQLite, as GORM wrote it; the feed's scan limit is bound on both, as its statement always had it.
@@ -373,16 +413,17 @@ statements on both dialects.
 
 ## What the controls run
 
-The controls run plain SQL on the pool of the GORM handle they were given. Each change is one transaction GORM
-begins (`BEGIN` on a pool, so a SQLite DSN's `_txlock=immediate` applies), or a savepoint when a control is
-handed a caller's transaction, so a refused control leaves that transaction usable on PostgreSQL; a batched
-control opens one per batch. The counts below leave out the `BEGIN` and `COMMIT`:
+The controls run plain SQL on the executor they were given. Each change is one transaction the core begins on
+it (`BEGIN` on a pool, so a SQLite DSN's `_txlock=immediate` applies), or a savepoint in yours when a control
+is handed your transaction, so a refused control leaves that transaction usable on PostgreSQL; a batched
+control opens one per batch. The counts below leave out the `BEGIN` and `COMMIT`, or the savepoint's own
+statements:
 
 | Call | In each transaction | Statements |
 |---|---|---|
 | `RescheduleJob`, `SetJobPriority`, `PauseJob`, `ResumeJob` | the job's `SELECT … LIMIT 1` (`FOR UPDATE` on PostgreSQL); its `UPDATE`, guarded on the state it read; the control history's `INSERT`. A change that is already made (the priority it has, a pause of a paused job) stops after the `SELECT` | 3, or 1 |
 | `DeleteJob` | the job's locked `SELECT`; its runs' finish keys; the finish entries (when there are any), run-log lines, runs and the job's row, each a `DELETE`, the row's hard; the `INSERT` | 6 or more |
-| `RetryJob`, `RetryJobWithOptions` | the locked `SELECT`; with `Force` on a cancelled job, unless `AllowRunning`, a count of its attempt's runs still `started`; the guarded `UPDATE`; the `INSERT`. An `UPDATE` a newer live job's `UniqueActiveKey` refuses rolls the savepoint back, then the job's key and its holder are read on the handle the retry was given | 3 or 4; refused by a key, 2 or 3, then 2 |
+| `RetryJob`, `RetryJobWithOptions` | the locked `SELECT`; with `Force` on a cancelled job, unless `AllowRunning`, a count of its attempt's runs still `started`; the guarded `UPDATE`; the `INSERT`. An `UPDATE` a newer live job's `UniqueActiveKey` refuses rolls the savepoint back, then the job's key and its holder are read on the executor the retry was given | 3 or 4; refused by a key, 2 or 3, then 2 |
 | `CancelJob` | the locked `SELECT`; the guarded `UPDATE`; for a child, its parent's barrier check, as a finalize runs it ([What a runner runs](#what-a-runner-runs)); the `INSERT` | 3, or 4 and up |
 | `PauseByParent`, `ResumeByParent`, `CancelByParent` | before the first batch and outside any transaction, the running and the terminal children counted; then each batch: up to `BatchSize` source-state children's ids, `LIMIT` bound on PostgreSQL; their states, `ORDER BY id` (`FOR UPDATE` on PostgreSQL); the `UPDATE` guarded on the source states, `RETURNING id`; for a cancel, the parent's barrier check; one `INSERT` of an entry per changed child | 2, then 4 a batch, 5 a cancel's |
 | `ReplayByParent`, `Replay` | before the first batch, the running and the untargeted terminal jobs counted; with cancelled jobs targeted, those whose attempt still runs; with `Stagger`, the jobs it can change; then each batch: a read of the next batch past the cursor, cut to the batch in a derived table and read back with whether another live job holds each one's key; the replayable rows locked in id order; the `UPDATE` guarded on the states and the key, `RETURNING id`; the entries. A batch that loses a key race, deadlocks or fails to serialize runs again, at most three times | 2 to 4, then 4 a batch |
@@ -402,22 +443,22 @@ parent's children at once. On SQLite there is no `FOR UPDATE`: the transaction s
 
 **The control history** is written in the change's transaction: multi-row `INSERT`s of up to 500 entries,
 every column named, so a batch of more is two statements or more in it. The context's `AuditHook` runs after
-them, with a `*gorm.DB` bound to that transaction (the control's own, or its savepoint in yours), so a row the
-hook writes commits and rolls back with the change, and its error rolls the change back.
+them, with an executor on that transaction (the control's own, or its savepoint in yours), so a row the hook
+writes commits and rolls back with the change, and its error rolls the change back.
 
 **Soft delete and implicit values, as GORM had them.** Every statement on `jobs` leaves soft-deleted jobs out,
 the `UPDATE`s included, but two: `DeleteJob`'s and a bulk delete's hard delete (`deleteJobRowsOn`), and the
 check whether another job holds a key, since `jobs_unique_active_key` has no `deleted_at` condition. A batch's
 limit is bound on PostgreSQL and written into the text on SQLite, as GORM wrote it. `SetLimiterBudget` stamps
-`updated_at` from the handle's `NowFunc`, as GORM stamped a column its map left out; a new queue row or entry
-whose clock reads zero takes it too, as GORM's `Create` filled a zero time. `TestControlStatementCounts` pins
-these statements on both dialects.
+`updated_at` from the local wall clock, as GORM's default `NowFunc` stamped a column its map left out; a new
+queue row or control-history entry whose clock reads zero takes the wall clock too, as GORM's `Create` filled
+a zero time. `TestControlStatementCounts` pins these statements on both dialects.
 
 **Where they differ from GORM's.** A batch's entries beyond 500 were written inside a savepoint
 `CreateInBatches` opened; they are now plain statements of the control's transaction, and a failure still
 rolls the control back. The entries' `INSERT` no longer reads back `details` with `RETURNING`, which nothing
-used, and a single-row read writes `LIMIT 1` where GORM bound the 1 on PostgreSQL. And two settings of a GORM
-handle no longer reach the controls ([Using a GORM handle](#using-a-gorm-handle)).
+used, and a single-row read writes `LIMIT 1` where GORM bound the 1 on PostgreSQL. What a GORM handle's own
+settings no longer change is under [Using a GORM handle](#using-a-gorm-handle).
 
 ## How the core writes SQL
 
@@ -489,9 +530,11 @@ until it is listed.
 
 ## Time
 
-- **The clock comes from the call's `ctx`** (`clock.WithClock`, or `models.WithClock`, which shares its key).
-  An insert on a GORM transaction (`InsertOpts.Tx`) also reads it from that handle's own context when `ctx`
-  carries none.
+- **The clock comes from the call's `ctx`** (`clock.WithClock`, or `models.WithClock`, which shares its key),
+  and from nowhere else: an executor carries no context of its own.
+- **A few stamps read the local wall clock instead:** a barrier's clear of `updated_at`, `SetLimiterBudget`'s
+  `updated_at`, and a control-history entry or new queue row whose time reads zero. They are the stamps GORM
+  once filled from its `NowFunc`, whose default is that clock.
 - **Each column keeps the zone it has always been written in.** The run history and everything read by time
   range is stamped in UTC: `job_runs`, `job_run_finishes`, `job_run_logs`, `job_audit`, the stats rollups,
   queue samples, nodes, kinds and queue pauses. On SQLite only a single zone makes text order agree with time
@@ -502,8 +545,8 @@ until it is listed.
 - **The stored text on SQLite** is `2006-01-02 15:04:05.999999999-07:00`, in the column's zone: the
   format GORM's SQLite driver (`github.com/glebarez/go-sqlite`) has always written. Trailing zeros of the
   fraction are dropped, a whole second has none, and UTC is `+00:00`. The core formats each time it binds
-  before the statement reaches the executor, so `WrapSQL` on any driver and DSN, a GORM handle and an
-  adapter of your own all receive the same text, and the database holds the same bytes.
+  before the statement reaches the executor, so `WrapSQL` on any driver and DSN (a GORM handle's pool
+  included) and an adapter of your own all receive the same text, and the database holds the same bytes.
   `TestSQLiteTimestampsGolden` (`internal/core/sqlite_timestamps_golden_test.go`) pins the exact text of
   every time column of every table, so a change that writes a different byte fails it.
 - **Rows an earlier release wrote through `WrapSQL` over modernc.org/sqlite,** at that driver's default
@@ -522,93 +565,115 @@ insert does raise one on a duplicate `(job_id, attempt)`, and that is a real map
 `ErrRunAlreadyRecorded`. It needs the `job_runs_job_attempt` unique index (`InstallIndexes`); without it the
 duplicate is accepted.
 
-An empty result is `sql.ErrNoRows` on every adapter (`pgxexec` maps pgx's own). Match go-flywheel's sentinels
-(`ErrJobNotFound`, `ErrAlreadyEnqueued`, `ErrRunAlreadyRecorded`, …) with `errors.Is`, and a driver's own
-codes with `errors.As`.
+An empty result is `sql.ErrNoRows` on every adapter (`pgxexec` maps pgx's own). Every other database error is
+returned as the driver reported it, wrapped with `%w` under a `jobs:` or `flywheel:` prefix that names the
+call. Apart from the cases above, which become go-flywheel's own sentinels, nothing translates or classifies
+one, so go-foundation's `models.ErrDuplicateKey` and the other sentinels of its `models.WrapDBError` never
+match. Match go-flywheel's own sentinels (`ErrJobNotFound`, `ErrAlreadyEnqueued`, `ErrRunAlreadyRecorded`, …)
+with `errors.Is`, and a driver's own error and its code with `errors.As` (`*pgconn.PgError` and its `Code` on
+pgx).
 
 ## Using a GORM handle
 
-GORM's connection pool is `database/sql` underneath, so a `*gorm.DB` becomes an executor through `WrapSQL`,
-which is how the runtime already bridges a GORM handle internally:
+GORM's connection pool is `database/sql` underneath, so a GORM handle becomes an executor through `WrapSQL`.
+Wrap its pool once, at start, and wrap a transaction's connection wherever a call should join it:
 
 ```go
-sqlDB, err := gdb.DB() // the pool: a Beginner, its dialect detected from the driver
-ex := flywheel.WrapSQL(sqlDB)
+sqlDB, err := gdb.DB() // the pool: a Beginner and a ConnPinner, its dialect detected from the driver
+if err != nil { return err }
+db := flywheel.WrapSQL(sqlDB) // Migrate, NewClient, RunnerConfig.DB, SchedulerConfig.DB, reads, controls
 
 err = gdb.Transaction(func(tx *gorm.DB) error {
     // ... your own writes on tx ...
-    _, err := flywheel.Insert(ctx, client, SendInvoice{ID: id}, flywheel.InsertOpts{
-        // The statements join tx. On SQLite, add flywheel.WithDialect(flywheel.DialectSQLite).
-        Exec: flywheel.WrapSQL(tx.Statement.ConnPool),
-    })
-    return err
+    // The statements join tx. On SQLite, add flywheel.WithDialect(flywheel.DialectSQLite).
+    ex := flywheel.WrapSQL(tx.Statement.ConnPool)
+    if _, err := flywheel.Insert(ctx, client, SendInvoice{ID: id}, flywheel.InsertOpts{Exec: ex}); err != nil {
+        return err
+    }
+    return flywheel.CancelJob(ctx, ex, staleID) // a savepoint in tx
 })
 ```
 
-Statements run this way go to the database through GORM's pool, not through GORM itself, so GORM's logger,
-callbacks and plugins don't see them. To trace them, use a driver-level tracer (pgx's `QueryTracer` sees every
-statement, GORM's PostgreSQL driver included), and go-flywheel's observers or `flywheelotel` for jobs. A
-handle opened with `PrepareStmt` wraps its pool in a GORM type of its own: take the pool from `gdb.DB()`.
+A handle opened with `PrepareStmt` wraps its pool in a GORM type of its own: take the pool from `gdb.DB()`. On
+SQLite, the pool is the one GORM's dialector opened, with its DSN, so `_txlock=immediate` in that DSN still
+takes the write lock at each `BEGIN` the core sends.
 
-**A runner's handle is used the same way.** The statements of [What a runner runs](#what-a-runner-runs) go
-to the pool of the handle in `RunnerConfig.DB` and of the one the driver was built on, not through GORM, so
-GORM's logger, callbacks and plugins see none of them: a plugin that routes reads to a replica, for one,
-doesn't route the heartbeat's read, which goes to the handle's own pool. The claim's and the finalize's
-transactions are still begun through GORM, so a SQLite DSN's `_txlock=immediate` applies to them. The same
-holds for the lease sweep, on the handle its driver was built on, and for a `DBLimiter`, on the handle
-`NewDBLimiter` was given ([What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)): GORM
-begins each sweep batch's transaction and each `Acquire`, `Release` and hold-sweep batch's, and the statements
-in them bypass it. The same holds for the scheduler's statements
-([What the scheduler runs](#what-the-scheduler-runs)): GORM begins each schedule control's transaction and each
-fire's history's, and every statement bypasses it, so a plugin that routes reads to a replica doesn't route
-`Tick`'s scan, `PeriodicHistory`, `ListPeriodics` or `ListKinds` either: each reads through the pool of the
-handle it was given. The same holds for maintenance ([What maintenance runs](#what-maintenance-runs)): GORM
-begins each retention batch's transaction, each prune batch's, each rolled hour's and each normalize batch's,
-and every statement bypasses it, so a plugin that routes reads to a replica doesn't route `RetentionStatus` or
-the rollup's reads either. The same holds for the job reads ([What the job reads run](#what-the-job-reads-run))
-and the run and stats reads ([What the run and stats reads run](#what-the-run-and-stats-reads-run)): a plugin
-that routes reads to a replica no longer routes `QueryJobs`, `GetJob`, `Progress`, `Stats`, `ListRunFinishes`,
-`ListAudit` or any other of them; each reads through the pool of the handle it was given, so a handle opened on
-the replica itself still reads from the replica.
+**What GORM no longer sees or shapes.** In every area of the runtime, from an insert to a runner's claim, a
+schedule's fire, a rollup, a read and a control, the statements go to the database through the pool, not
+through GORM, and GORM begins none of their transactions. So nothing set on the handle reaches them:
 
-**The controls are used the same way** ([What the controls run](#what-the-controls-run)). GORM begins each
-control's transaction, or its savepoint in yours, and every statement in it bypasses GORM; the audit hook
-still receives a `*gorm.DB`, the handle of that transaction. Two settings of the handle no longer reach the
-controls' statements:
+- **The logger, callbacks and plugins** see none of the statements. To trace them, use a driver-level tracer
+  (pgx's `QueryTracer` sees every statement, GORM's PostgreSQL driver included), and go-flywheel's observers
+  or `flywheelotel` for jobs.
+- **A plugin that routes reads to a replica routes nothing.** A read goes to the executor you pass it: to read
+  from a replica, wrap a pool opened on the replica and pass that. Keep `WaitForJob` and every write on the
+  primary.
+- **`TranslateError`** turns no error into GORM's sentinels: a database error is the driver's
+  ([Errors and supported drivers](#errors-and-supported-drivers)). A replay or bulk batch that loses a race for
+  a `UniqueActiveKey` and runs out of reruns returns the driver's unique violation, not
+  `gorm.ErrDuplicatedKey`; a forced retry still returns `ErrAlreadyEnqueued`.
+- **`NowFunc`** stamps nothing: a time comes from the call's clock, or for a few stamps from the local wall
+  clock ([Time](#time)).
+- **`DisableNestedTransaction`** changes nothing: a call handed your transaction opens a savepoint of its own
+  ([Pools and transactions](#pools-and-transactions)).
+- **A clock set on the handle's context** (`gdb.WithContext`) is not read: put it on the `ctx` you pass each
+  call.
+- **A dialector configured `WithoutReturning`** fails no batch control: each batch's `UPDATE` carries its own
+  `RETURNING id`.
 
-- **`TranslateError`** doesn't turn a control's database error into GORM's sentinel. A replay or bulk batch that
-  loses a race for a `UniqueActiveKey` and runs out of reruns returns the driver's unique violation, not
-  `gorm.ErrDuplicatedKey`: match it with `errors.As` on the driver's error, as for any other statement in this
-  file. A forced retry still returns `ErrAlreadyEnqueued`.
-- **A dialector configured `WithoutReturning`** no longer fails a batch control. Each batch's `UPDATE` carries
-  its own `RETURNING id`, so it changes and records every job, where it used to refuse a batch it couldn't
-  read back.
+**The audit hook** receives an executor on the control's transaction, not a GORM handle: write your own row
+with its `Exec`, and it commits and rolls back with the change.
 
 ## Writing an adapter
 
-An adapter is any value with the three `Executor` methods, plus `DialectProvider` on SQLite and `Beginner`
-over a pool. The [`flywheeltest/executortest`](../flywheeltest/executortest) package is a conformance suite
-for one: transactions that commit and roll back, collisions and their holders, every chunk size, JSON,
-NULLs, timestamps to the microsecond, error mapping, cancellation, and the statement count. Run it from
-your adapter's tests with a factory that opens a fresh database:
+An adapter is any value with the three `Executor` methods, plus three optional capabilities: `DialectProvider`
+on SQLite, `Beginner` over a pool, and `ConnPinner` over a pool that can lend one of its connections:
+
+```go
+type ConnPinner interface {
+    PinConn(ctx context.Context) (PinnedConn, error)
+}
+
+type PinnedConn interface {
+    Executor
+    Beginner
+    Close(ctx context.Context) error
+}
+```
+
+**Implement `ConnPinner` if `Migrate` will run on your adapter against PostgreSQL.** `Migrate` takes a
+session-level advisory lock on the connection `PinConn` lends and runs the whole migration there, so two
+processes migrating one schema run one after the other. Handed an executor without it, `Migrate` runs without
+the lock, and two processes migrating at once can race the same `CREATE TABLE`. Every statement run through
+the `PinnedConn`, and every transaction it begins, must use that one connection. `Close` must end the
+connection rather than return it to the pool, so nothing the migration left on its session (the lock, should
+its release fail; a setting; a statement plan cached before a column was added) reaches another caller, and a
+second `Close` must do nothing. `WrapSQL` over a `*sql.DB` and `pgxexec.Wrap` over a `*pgxpool.Pool` work this
+way. An adapter over a transaction implements neither `Beginner` nor `ConnPinner`.
+
+The [`flywheeltest/executortest`](../flywheeltest/executortest) package is a conformance suite for an adapter:
+transactions that commit and roll back, collisions and their holders, every chunk size, JSON, NULLs,
+timestamps to the microsecond, error mapping, cancellation, and the statement count. Run it from your
+adapter's tests with a factory that opens a fresh database:
 
 ```go
 func TestMyAdapter(t *testing.T) {
     executortest.Run(t, func(t *testing.T) executortest.DB {
-        db := flywheeltest.NewPostgresIsolatedDB(t) // a fresh, migrated schema (-tags=integration)
-        require.NoError(t, flywheel.InstallIndexes(context.Background(), db))
+        pool := openEmptyDatabase(t) // yours: your driver's pool on a fresh database or schema
+        ex := myadapter.Wrap(pool)   // a Beginner
+        require.NoError(t, flywheel.Migrate(ex))
         return executortest.DB{
             Dialect: flywheel.DialectPostgres,
-            Client:  flywheel.NewClient(db),
-            Pool:    executortest.Handle{Exec: myadapter.Wrap(openPoolOn(t, db))}, // a Beginner
+            Client:  flywheel.NewClient(ex),
+            Pool:    executortest.Handle{Exec: ex},
         }
     })
 }
 ```
 
-The suite package imports only the standard library, `flywheel` and testify. Your factory still opens the
-database with `flywheeltest`, which uses GORM, because a `Client` is built on a GORM handle today; the suite
-writes through your adapter and reads back through it.
+The suite package imports only the standard library, `flywheel` and testify. Your factory opens the database
+with your own driver, migrates it, and builds the `Client` on an executor; the suite writes through your
+adapter and reads back through it.
 
 On SQLite, each time a statement binds reaches your adapter as text the runtime already formatted
 ([Time](#time)), and an unset one as `nil`. Pass the values to your driver as they are: the stored text is
@@ -616,39 +681,38 @@ then the same as every other adapter's, whatever the driver's own time format.
 
 ## Changing the core's SQL
 
-Moving a path from GORM to the executor follows these rules, so each change is a refactor a reviewer can
+Every statement the core runs is written by hand ([How the core writes SQL](#how-the-core-writes-sql)), so a
+change to one changes exactly what reaches the database. These rules keep each change one a reviewer can
 verify, not a behavior change hidden in a rewrite:
 
-- **Behavior-preserving.** Same statements, same results, same errors. A bug found on the way is fixed in a
-  pull request of its own.
-- **The tests are unchanged.** Only test helpers may change. A test that needs editing means the change
-  altered behavior: stop and find out why.
-- **One area per pull request:** the claim and finalize, the scheduler, maintenance, a family of reads, or the
-  controls; never the whole runtime at once.
-- **Reproduce what GORM did implicitly, statement by statement:**
-  - **soft delete:** a statement on the job model got `deleted_at IS NULL`, `Updates` included; `Unscoped()`,
-    `Table("jobs")` and raw SQL didn't. List each new statement in `TestSoftDeleteInventory`;
-  - **timestamps:** `Updates` on a model with an `UpdatedAt` field set `updated_at` when the column map left it
-    out, and `Create` filled a zero `CreatedAt` or `UpdatedAt`, both from GORM's clock (`NowFunc`), not the
-    context's; the row hooks read the context's clock. Keep each value's source and zone;
-  - **defaults:** `Create` left a zero field with a `default:` tag out of the `INSERT`, so the column default
-    applied;
-  - **row limits:** `First` added `ORDER BY` the primary key and `LIMIT 1`; `Take` added only `LIMIT 1`;
-  - **lists:** GORM expanded a slice bound to `IN ?` into one placeholder per element, which is the rule above;
-  - **locking and conflicts:** `clause.Locking` became `FOR UPDATE` on PostgreSQL only; each `OnConflict`
-    becomes the matching `ON CONFLICT` clause;
-  - **not found:** a branch on `gorm.ErrRecordNotFound` keeps its meaning through `sql.ErrNoRows`;
-  - **transactions:** `Transaction` inside a caller's transaction opened a savepoint, so a failed inner block
-    rolled back only itself. Keep that;
+- **Behavior-preserving.** A refactor sends the same statements and returns the same results and errors. A
+  bug found on the way is fixed in a change of its own.
+- **The tests are unchanged.** Only test helpers may change in a refactor. A test that needs editing means the
+  change altered behavior: stop and find out why.
+- **Write out everything a statement relies on; nothing adds it for you:**
+  - **soft delete:** a statement that names the `jobs` table spells `deleted_at IS NULL`, or reaches
+    soft-deleted jobs on purpose. List each new statement in `TestSoftDeleteInventory`
+    ([Soft delete](#soft-delete));
+  - **timestamps:** a write states every time it stamps, `updated_at` included, and keeps each value's source
+    and zone: the call's clock, read once; the local wall clock for the few stamps [Time](#time) lists; UTC for
+    the run history;
+  - **defaults:** an `INSERT` that relies on a column default leaves the column out;
+  - **row limits:** a read of one row writes `LIMIT 1`, and an `ORDER BY` when which row matters;
+  - **lists:** one placeholder per element, the rule above;
+  - **locking and conflicts:** `FOR UPDATE` on PostgreSQL only; each `ON CONFLICT` names its target;
+  - **not found:** an empty result is `sql.ErrNoRows` on every adapter, and a branch on it keeps its meaning;
+  - **transactions:** open one with `inTx`, on the executor the call received. On a pool it begins a
+    transaction; inside a caller's transaction it opens a savepoint (`flywheel_sp_1`, then `flywheel_sp_2`
+    inside that), so a failed call rolls back only itself and leaves the caller's transaction usable;
   - **SQLite:** keep every statement's SQLite form, and its timestamp text (`TestSQLiteTimestampsGolden`).
     Bind a time as `time.Time` or `*time.Time`, and run the statement on an executor the core received:
     every one passes through a wrapper that formats those two types on SQLite, and only those (a
     `sql.NullTime` would reach the driver unformatted), while PostgreSQL gets the time value its
     `timestamptz` needs.
 - **Count and explain.** Compare the statements each call sends before and after. A counting wrapper around
-  the handle's connection pool sees GORM's statements and the executor's alike, transactions included, on
-  both dialects (`TestHotPathStatementCounts` is one); pgx's `QueryTracer` counts both on PostgreSQL. `EXPLAIN`
-  any statement on the claim, lease or finalize path.
+  the database connection sees every statement, `BEGIN`, `COMMIT` and savepoints included, on both dialects
+  (`TestHotPathStatementCounts` is one); pgx's `QueryTracer` counts them on PostgreSQL. `EXPLAIN` any statement
+  on the claim, lease or finalize path.
 
 ## The schema in SQL files
 
@@ -661,9 +725,9 @@ internal/core/migrations/
 ```
 
 `0001_baseline.sql` creates the fifteen tables exactly as `AutoMigrate` did in every earlier release: the
-same columns in the same order, with the same types, defaults, nullability and primary keys.
-`TestBaselineMatchesAutoMigrate` and its PostgreSQL mirror build one database each way and require their
-catalogs to be equal, down to the table text SQLite stores.
+same columns in the same order, with the same types, defaults, nullability and primary keys. What the files
+build is held to the expected catalogs generated from them (below): the first one records the tables every
+earlier release built, and adoption compares a database with it.
 
 **The rules for a schema file:**
 
@@ -723,7 +787,15 @@ the files to a scratch database, read its catalog, and require the JSON to match
 `FLYWHEEL_UPDATE_GOLDEN=1` they write it instead. They sit outside `migrations/`, so that directory holds
 SQL alone.
 
-**What `Migrate` runs, in order,** on one connection, which holds the migration lock on PostgreSQL:
+**The migration lock.** On PostgreSQL, handed an executor that is a `ConnPinner` (`WrapSQL` over a `*sql.DB`,
+`pgxexec.Wrap` over a `*pgxpool.Pool`), `Migrate` runs on one connection the pool lends, which holds a
+session-level advisory lock for the current schema throughout, so two processes migrating one schema run one
+after the other and the second finds nothing to do. It then ends that connection rather than return it to the
+pool ([Writing an adapter](#writing-an-adapter)). Handed any other executor, a transaction or an adapter
+without `ConnPinner`, it migrates without the lock: on your transaction, each file is a savepoint in it, and
+serializing the callers is yours. SQLite takes no lock: it has one writer.
+
+**What `Migrate` runs, in order:**
 
 1. **The schema files.** A fresh database, one with neither `job_schema_migrations` nor any of the fifteen
    tables (tables of your own don't count), gets every file. A versioned one gets the checksum check, then
@@ -746,7 +818,7 @@ command that migrates on every run never waits on a long-running process writing
 Every database an earlier release installed has the fifteen tables but no `job_schema_migrations`. Some
 were built by `Migrate` through GORM's `AutoMigrate`, some by a host's own migration tool, and some are a
 few releases behind. The first `Migrate` that meets one adopts it in place, under the migration lock on
-PostgreSQL:
+PostgreSQL ([above](#the-schema-in-sql-files)):
 
 1. It reads the tables' columns and primary keys from the catalog, in one query, and compares them with the
    first expected catalog, which is what `0001_baseline.sql` builds and what `AutoMigrate` built.
@@ -766,8 +838,8 @@ PostgreSQL:
 It never changes a column's type or default (no `ALTER TYPE`, no `SET DEFAULT`), never rewrites a row, and
 never rebuilds a table. Every step is safe to repeat: a run cut short leaves columns behind and no record,
 and the next `Migrate` compares again, finds them, and finishes. A catalog read that fails is an error, never
-a verdict that the tables are missing. Two concurrent adoptions on PostgreSQL run one after the other, and
-the second finds the database versioned.
+a verdict that the tables are missing. Two concurrent adoptions on PostgreSQL, each under the lock, run one
+after the other, and the second finds the database versioned.
 
 **What counts as a difference.** Never: a table, column, index or constraint the runtime doesn't declare;
 the order of the columns, since a column a later release added comes last; whether a primary-key column is
@@ -844,18 +916,3 @@ generated by the same code, so a host whose tool owns a database from before the
 `Migrate` would add, and then records the first file as applied in its tool
 ([Moving an existing database onto the files](INTEGRATING.md#moving-an-existing-database-onto-the-files)).
 A difference adoption would refuse fails it with a `SchemaIncompatibleError`.
-
-## Where this is going
-
-When every path runs on the executor, one minor release changes the public API in a single step:
-
-- every function, config field and interface method that takes a `*gorm.DB` takes a `flywheel.Executor`
-  instead, so `flywheel.RetryJob(ctx, db, id)` keeps its name and its godoc, with `db` an executor;
-- a component that opens transactions of its own (a runner, a scheduler, a node, the database limiter) needs
-  an executor that can begin one, a pool rather than a transaction, and says so when it is built;
-- `InsertOpts.Tx`, `BatchOpts.Tx`, `RunSeed.Tx`, `Client.WriteDB()` and `Models()` go: `Exec` and
-  [a wrapped GORM handle](#using-a-gorm-handle) cover the first four, and host schema tools read the schema
-  files ([How the schema ships](#how-the-schema-ships)), which is why `Models()` is already deprecated;
-- GORM leaves the module's dependencies.
-
-That release is breaking, and comes with a migration guide.

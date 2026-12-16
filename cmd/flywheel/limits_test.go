@@ -23,7 +23,7 @@ func TestLimitsCommandListsAndSetsOverrides(t *testing.T) {
 	_, db, _, err := loadAndOpen(cfg)
 	require.NoError(t, err)
 	defer closeDB(db)
-	limiter, err := flywheel.NewDBLimiter(db, flywheel.DBLimiterConfig{MaxConcurrent: 4, HoldTTL: time.Minute})
+	limiter, err := flywheel.NewDBLimiter(executorOf(db), flywheel.DBLimiterConfig{MaxConcurrent: 4, HoldTTL: time.Minute})
 	require.NoError(t, err)
 	g, err := limiter.Acquire(ctx, "vendor", 1)
 	require.NoError(t, err)
@@ -61,7 +61,7 @@ func TestLimitsCommandListsAndSetsOverrides(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "limits set vendor: max_concurrent=none, rate=5, burst=none\n", out, "none clears an override")
 
-	page, err := flywheel.ListAudit(ctx, db, flywheel.ListAuditParams{
+	page, err := flywheel.ListAudit(ctx, executorOf(db), flywheel.ListAuditParams{
 		TargetType: flywheel.AuditTargetLimiter, TargetID: "vendor",
 	})
 	require.NoError(t, err)
@@ -104,7 +104,7 @@ func TestQueuesConcurrencyCommandSetsAndClearsTheCap(t *testing.T) {
 	require.NotNil(t, queues[0].MaxConcurrency)
 	assert.Equal(t, 3, *queues[0].MaxConcurrency)
 
-	page, err := flywheel.ListAudit(ctx, db, flywheel.ListAuditParams{TargetType: flywheel.AuditTargetQueue, TargetID: "mail"})
+	page, err := flywheel.ListAudit(ctx, executorOf(db), flywheel.ListAuditParams{TargetType: flywheel.AuditTargetQueue, TargetID: "mail"})
 	require.NoError(t, err)
 	require.Len(t, page.Entries, 1)
 	assert.Equal(t, flywheel.AuditLimitsSet, page.Entries[0].Action)

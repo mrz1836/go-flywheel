@@ -28,7 +28,7 @@ func TestDeleteFinishedJobsPrunesADeepBacklogPostgres(t *testing.T) {
 	seedTerminalJobsBulkPG(t, db, backlog, time.Now().UTC().Add(-90*24*time.Hour))
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 1000},
+		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 1000},
 	)
 	require.NoError(t, err, "a backlog past the 65,535-parameter limit must still prune")
 	assert.EqualValues(t, backlog, deleted)
@@ -64,7 +64,7 @@ func TestDeleteFinishedJobsHonorsAHostCascadePostgres(t *testing.T) {
 	seedTerminalJobsBulkPG(t, db, 5_000, time.Now().UTC().Add(-90*24*time.Hour))
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 500},
+		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 500},
 	)
 	require.NoError(t, err, "the delete order must not violate the host's constraint")
 	assert.EqualValues(t, 5_000, deleted)
@@ -91,7 +91,7 @@ func TestDeleteFinishedJobsKeysetCoversEveryRowPostgres(t *testing.T) {
 	seedTerminalJobsBulkPG(t, db, backlog, time.Now().UTC().Add(-90*24*time.Hour))
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 512},
+		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 512},
 	)
 	require.NoError(t, err)
 	assert.EqualValues(t, backlog, deleted, "no row is skipped and none is counted twice")
@@ -111,7 +111,7 @@ func TestDeleteFinishedJobsPurgesSoftDeletedTerminalJobsPostgres(t *testing.T) {
 	require.NoError(t, db.Where("id = ?", "bulk-terminal-0").Delete(&jobRow{}).Error)
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 4},
+		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 4},
 	)
 	require.NoError(t, err)
 	assert.EqualValues(t, 10, deleted, "a soft-deleted terminal job is purged, not skipped")
@@ -184,7 +184,7 @@ func TestDeleteFinishedJobsOnAUUIDKeyedSchemaPostgres(t *testing.T) {
 	// Several batches, so the cursor is exercised rather than just the first
 	// batch's absent predicate.
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 250},
+		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 250},
 	)
 	require.NoError(t, err, "a uuid-keyed jobs table must prune like any other")
 	assert.EqualValues(t, backlog, deleted)

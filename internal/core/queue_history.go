@@ -6,8 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // MaxHistoryPoints is the most buckets QueueDepthHistory returns: a day of
@@ -61,7 +60,7 @@ type QueueDepthPoint struct {
 // positive whole number of minutes, and a Step that gives more than
 // MaxHistoryPoints buckets are refused with a ValidationError naming queue,
 // from, window, or step, before anything is read.
-func QueueDepthHistory(ctx context.Context, db *gorm.DB, p QueueHistoryParams) ([]QueueDepthPoint, error) {
+func QueueDepthHistory(ctx context.Context, db Executor, p QueueHistoryParams) ([]QueueDepthPoint, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: QueueDepthHistory: db is nil")
 	}
@@ -73,7 +72,7 @@ func QueueDepthHistory(ctx context.Context, db *gorm.DB, p QueueHistoryParams) (
 	}
 	from, to := p.From.UTC(), p.To.UTC()
 	if p.To.IsZero() {
-		to = models.ClockFrom(ctx).Now(ctx).UTC()
+		to = clock.ClockFrom(ctx).Now(ctx).UTC()
 	}
 	if !from.Before(to) {
 		return nil, newValidationError("window", "requires From before To")
@@ -88,10 +87,7 @@ func QueueDepthHistory(ctx context.Context, db *gorm.DB, p QueueHistoryParams) (
 	for b := start; b.Before(to); b = b.Add(step) {
 		points = append(points, QueueDepthPoint{Start: b})
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: QueueDepthHistory: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	rows, err := ex.Query(ctx, queueHistorySQL, p.Queue, from, to)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: QueueDepthHistory: %w", err)
@@ -214,15 +210,12 @@ func insertQueueSamplesSQL(n int) string {
 // the prune are a statement each, on the connection of the Scheduler's handle,
 // each committed on its own.
 func (s *Scheduler) sampleQueues(ctx context.Context) error {
-	now := models.ClockFrom(ctx).Now(ctx).UTC()
+	now := clock.ClockFrom(ctx).Now(ctx).UTC()
 	depths, err := QueueDepths(ctx, s.db)
 	if err != nil {
 		return err
 	}
-	ex, err := bridgeGORM(s.db)
-	if err != nil {
-		return fmt.Errorf("write queue samples: %w", err)
-	}
+	ex := withSQLiteTimes(s.db)
 	if len(depths) > 0 {
 		args := make([]any, 0, len(depths)*queueSampleColumnCount)
 		for _, d := range depths {

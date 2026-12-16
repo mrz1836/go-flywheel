@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -67,7 +66,7 @@ func TestMigrateSQLite(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)
 
-	if err := Migrate(db); err != nil {
+	if err := Migrate(execOf(db)); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
@@ -89,58 +88,8 @@ func TestMigrateSQLite(t *testing.T) {
 
 	// Idempotent: a second Migrate must not error (every file recorded, every
 	// index matching).
-	if err := Migrate(db); err != nil {
+	if err := Migrate(execOf(db)); err != nil {
 		t.Fatalf("Migrate (second call): %v", err)
-	}
-}
-
-// TestModelsCarryJobColumns proves a loader reading the deprecated Models
-// still gets the jobs columns the schema files create.
-//
-// A host whose loader reads Models() gets whatever the row structs declare, so a
-// column added to the schema files but not to jobRow would pass every other
-// test here and fail at the first claim against that host's database. It stays
-// on AutoMigrate on purpose, with TestBaselineMatchesAutoMigrate, until Models
-// and the row structs are removed.
-func TestModelsCarryJobColumns(t *testing.T) {
-	t.Parallel()
-	db := newBareSQLite(t)
-
-	// AutoMigrate over Models is what a host's loader does, minus the index half.
-	if err := db.AutoMigrate(Models()...); err != nil {
-		t.Fatalf("AutoMigrate(Models()): %v", err)
-	}
-	for _, col := range migrateJobColumns {
-		if !db.Migrator().HasColumn("jobs", col) {
-			t.Errorf("expected column jobs.%s to reach a host-owned schema through Models()", col)
-		}
-	}
-}
-
-// TestModelsListsEveryTableInOrder pins Models to the fifteen tables, in the
-// order a host's loader creates them: the job tables, the limiter tables, the
-// stats tables, the audit history, the kind catalog, the error groups and the
-// queue samples, the node registry and the queue state, then the run logs. The
-// list is literal, not derived from the package.
-func TestModelsListsEveryTableInOrder(t *testing.T) {
-	t.Parallel()
-	want := []string{
-		"jobs", "job_runs", "job_periodics", "limiter_buckets", "limiter_holds",
-		"job_run_finishes", "job_stats_hourly", "job_stats_progress", "job_audit", "job_kinds",
-		"job_error_groups_hourly", "job_queue_samples", "job_nodes", "job_queues", "job_run_logs",
-	}
-	models := Models()
-	if len(models) != len(want) {
-		t.Fatalf("Models() returns %d tables, want %d", len(models), len(want))
-	}
-	for i, m := range models {
-		named, ok := m.(interface{ TableName() string })
-		if !ok {
-			t.Fatalf("Models()[%d] (%T) does not name its table", i, m)
-		}
-		if named.TableName() != want[i] {
-			t.Errorf("Models()[%d] = %q, want %q", i, named.TableName(), want[i])
-		}
 	}
 }
 
@@ -151,7 +100,7 @@ func TestModelsListsEveryTableInOrder(t *testing.T) {
 func TestMigrateSQLiteIdempotencyEnforced(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)
-	if err := Migrate(db); err != nil {
+	if err := Migrate(execOf(db)); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
@@ -227,15 +176,15 @@ func newJobRowWithUniqueKey(id string, uniqueKey *string) jobRow {
 		ID:          id,
 		CreatedAt:   now,
 		UpdatedAt:   now,
-		Metadata:    datatypes.JSON("{}"),
+		Metadata:    jsonText("{}"),
 		Kind:        "test.kind",
 		Queue:       "default",
-		Args:        datatypes.JSON("{}"),
+		Args:        jsonText("{}"),
 		Priority:    100,
 		State:       "available",
 		MaxAttempts: 25,
 		ScheduledAt: now,
 		UniqueKey:   uniqueKey,
-		Tags:        datatypes.JSON("[]"),
+		Tags:        jsonText("[]"),
 	}
 }

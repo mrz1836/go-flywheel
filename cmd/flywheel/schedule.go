@@ -9,7 +9,6 @@ import (
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/spf13/cobra"
-	"gorm.io/gorm"
 )
 
 // newScheduleCmd builds the `flywheel schedule` group: ls, add, rm, enable,
@@ -44,7 +43,7 @@ func newScheduleLsCmd(configPath *string) *cobra.Command {
 			}
 			defer closeDB(db)
 
-			views, err := flywheel.ListPeriodics(cmd.Context(), db)
+			views, err := flywheel.ListPeriodics(cmd.Context(), executorOf(db))
 			if err != nil {
 				return err
 			}
@@ -112,7 +111,7 @@ func newScheduleAddCmd(configPath *string) *cobra.Command {
 			}
 			defer closeDB(db)
 
-			if err := flywheel.UpsertPeriodic(cmd.Context(), db, flywheel.PeriodicSpec{
+			if err := flywheel.UpsertPeriodic(cmd.Context(), executorOf(db), flywheel.PeriodicSpec{
 				Slug:         slug,
 				Kind:         kind,
 				Queue:        queue,
@@ -263,7 +262,7 @@ func newScheduleTriggerCmd(configPath *string) *cobra.Command {
 			}
 			defer closeDB(db)
 			ctx := flywheel.WithActor(cmd.Context(), operatorActor(reason))
-			id, err := flywheel.TriggerPeriodic(ctx, flywheel.NewClient(db), args[0])
+			id, err := flywheel.TriggerPeriodic(ctx, flywheel.NewClient(executorOf(db)), args[0])
 			if err != nil {
 				return err
 			}
@@ -293,7 +292,7 @@ func newScheduleHistoryCmd(configPath *string) *cobra.Command {
 			}
 			defer closeDB(db)
 
-			history, err := flywheel.PeriodicHistory(cmd.Context(), db, args[0])
+			history, err := flywheel.PeriodicHistory(cmd.Context(), executorOf(db), args[0])
 			if err != nil {
 				return err
 			}
@@ -322,8 +321,8 @@ func newScheduleHistoryCmd(configPath *string) *cobra.Command {
 
 // setPeriodicActive adapts SetPeriodicActive to the slug-mutator shape so the
 // enable/disable commands share mutateSchedule.
-func setPeriodicActive(active bool) func(context.Context, *gorm.DB, string) error {
-	return func(ctx context.Context, db *gorm.DB, slug string) error {
+func setPeriodicActive(active bool) func(context.Context, flywheel.Executor, string) error {
+	return func(ctx context.Context, db flywheel.Executor, slug string) error {
 		return flywheel.SetPeriodicActive(ctx, db, slug, active)
 	}
 }
@@ -333,14 +332,14 @@ func setPeriodicActive(active bool) func(context.Context, *gorm.DB, string) erro
 // jobs.go's mutateJob. It returns the loaded config, so a caller can relate the
 // slug to what the config declares.
 func mutateSchedule(
-	cmd *cobra.Command, configPath, slug, reason string, mutate func(context.Context, *gorm.DB, string) error, verb string,
+	cmd *cobra.Command, configPath, slug, reason string, mutate func(context.Context, flywheel.Executor, string) error, verb string,
 ) (*Config, error) {
 	cfg, db, _, err := loadAndOpen(configPath)
 	if err != nil {
 		return nil, err
 	}
 	defer closeDB(db)
-	if err := mutate(flywheel.WithActor(cmd.Context(), operatorActor(reason)), db, slug); err != nil {
+	if err := mutate(flywheel.WithActor(cmd.Context(), operatorActor(reason)), executorOf(db), slug); err != nil {
 		return nil, err
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", verb, slug)

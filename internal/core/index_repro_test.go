@@ -86,21 +86,21 @@ func TestInstallerCatchesTheHistoricalDrift(t *testing.T) {
 		"the stale idx_jobs_deleted_at exists by name — a presence check passes against it")
 
 	// The definition check is not blind: it reports exactly the two stale indexes.
-	drift, err := InspectIndexes(ctx, db)
+	drift, err := InspectIndexes(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"jobs_ready", "idx_jobs_deleted_at"}, driftNames(drift),
 		"the definition check reports exactly the two historically-drifted indexes and no others")
 
 	// And the default install refuses to report success over them.
-	err = InstallIndexes(ctx, db)
+	err = InstallIndexes(ctx, execOf(db))
 	require.ErrorIs(t, err, ErrIndexDrift,
 		"the installer no longer reports success on the historical drift")
 	assert.Contains(t, err.Error(), "jobs_ready")
 	assert.Contains(t, err.Error(), "idx_jobs_deleted_at")
 
 	// Reconcile heals both to the runtime's definitions.
-	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Reconcile: true}))
-	after, err := InspectIndexes(ctx, db)
+	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Reconcile: true}))
+	after, err := InspectIndexes(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, after, "reconcile brings the historical drift to the runtime's definitions")
 }

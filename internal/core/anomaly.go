@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"sort"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // AnomalySignal names what an Anomaly detected.
@@ -162,7 +160,7 @@ type Anomaly struct {
 //
 // Durations are successful runs only, so failures cannot muddy the regression
 // signal. Every threshold is an AnomalyThresholds field.
-func Anomalies(ctx context.Context, db *gorm.DB, p AnomalyParams) ([]Anomaly, error) {
+func Anomalies(ctx context.Context, db Executor, p AnomalyParams) ([]Anomaly, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: Anomalies: db is nil")
 	}
@@ -188,10 +186,7 @@ func Anomalies(ctx context.Context, db *gorm.DB, p AnomalyParams) ([]Anomaly, er
 	// behind them.
 	span := time.Duration(t.Hours*t.PoolHours+1) * time.Hour
 	from := hour.Add(-time.Hour - span - window)
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: Anomalies: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	hours, err := loadRolledHours(ctx, ex, from, hour.Add(time.Hour), statsFilter{}, kindRows)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: Anomalies: %w", err)

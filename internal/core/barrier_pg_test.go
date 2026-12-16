@@ -44,7 +44,7 @@ func runBarrierChaosRep(t *testing.T, db *gorm.DB, rep, children, workers int) {
 	ctx := context.Background()
 	require.NoError(t, db.Exec(`DELETE FROM job_runs`).Error)
 	require.NoError(t, db.Exec(`DELETE FROM jobs`).Error)
-	d := NewPostgresDriver(db)
+	d := NewPostgresDriver(execOf(db))
 
 	// Declare the barrier: a parent on the default queue fanning out `children`
 	// children, with the continuation routed to its own queue.

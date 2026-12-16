@@ -65,11 +65,7 @@ func (r *Runner) claimable(ctx context.Context) []string {
 	defer s.mu.Unlock()
 	if now := time.Now(); s.lastTry.IsZero() || now.Sub(s.lastTry) >= refresh {
 		s.lastTry = now
-		ex, err := bridgeGORM(r.cfg.DB)
-		var rows []jobQueueRow
-		if err == nil {
-			rows, err = readQueueStates(ctx, ex, r.cfg.Queues)
-		}
+		rows, err := readQueueStates(ctx, r.cfg.DB, r.cfg.Queues)
 		switch {
 		case err != nil && ctx.Err() == nil:
 			if !s.failing {

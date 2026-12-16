@@ -16,8 +16,6 @@ import (
 	"github.com/mrz1836/go-foundation/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/datatypes"
-	"gorm.io/gorm"
 )
 
 // --- pure unit tests (no database) -----------------------------------------
@@ -38,13 +36,13 @@ func TestTruncateCapsAtNBytes(t *testing.T) {
 
 func TestRawFromRowMalformedTagsErrors(t *testing.T) {
 	t.Parallel()
-	_, err := rawFromRow(jobRow{Tags: datatypes.JSON("not json")}, 1, "tok")
+	_, err := rawFromRow(jobRow{Tags: jsonText("not json")}, 1, "tok")
 	require.Error(t, err, "an undecodable tags blob is surfaced as an error")
 }
 
 func TestRawFromRowDecodesTags(t *testing.T) {
 	t.Parallel()
-	rj, err := rawFromRow(jobRow{ID: "x", Tags: datatypes.JSON(`["a","b"]`)}, 3, "tok")
+	rj, err := rawFromRow(jobRow{ID: "x", Tags: jsonText(`["a","b"]`)}, 3, "tok")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"a", "b"}, rj.Tags)
 	assert.Equal(t, 3, rj.Attempt)
@@ -92,12 +90,6 @@ func TestCronBucketsInvalidExprErrors(t *testing.T) {
 
 // --- client -----------------------------------------------------------------
 
-func TestClientWriteDBReturnsConnection(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	assert.Same(t, db, NewClient(db).WriteDB())
-}
-
 type badMarshalArgs struct{ Ch chan int }
 
 func (badMarshalArgs) Kind() string { return "cov.badmarshal" }
@@ -105,7 +97,7 @@ func (badMarshalArgs) Kind() string { return "cov.badmarshal" }
 func TestInsertMarshalErrorReturns(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	_, err := Insert(context.Background(), NewClient(db), badMarshalArgs{Ch: make(chan int)}, InsertOpts{})
+	_, err := Insert(context.Background(), NewClient(execOf(db)), badMarshalArgs{Ch: make(chan int)}, InsertOpts{})
 	require.Error(t, err, "args that cannot be JSON-marshaled surface an error")
 }
 
@@ -159,8 +151,8 @@ func TestNewRunnerAppliesZeroValueDefaults(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	r, err := NewRunner(RunnerConfig{
-		DB:       db,
-		Driver:   NewSQLiteDriver(db),
+		DB:       execOf(db),
+		Driver:   NewSQLiteDriver(execOf(db)),
 		Registry: NewRegistry(),
 		Queues:   []string{"default"},
 		// ExecutorClass, Concurrency, durations and Logger left zero.
@@ -178,16 +170,16 @@ func TestNewRunnerRejectsMissingDependencies(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	reg := NewRegistry()
-	driver := NewSQLiteDriver(db)
+	driver := NewSQLiteDriver(execOf(db))
 
 	tests := map[string]struct {
 		cfg  RunnerConfig
 		want error
 	}{
 		"no db":       {RunnerConfig{Driver: driver, Registry: reg, Queues: []string{"default"}}, errRunnerNeedsDB},
-		"no driver":   {RunnerConfig{DB: db, Registry: reg, Queues: []string{"default"}}, errRunnerNeedsDriver},
-		"no registry": {RunnerConfig{DB: db, Driver: driver, Queues: []string{"default"}}, errRunnerNeedsRegistry},
-		"no queue":    {RunnerConfig{DB: db, Driver: driver, Registry: reg}, errRunnerNeedsQueue},
+		"no driver":   {RunnerConfig{DB: execOf(db), Registry: reg, Queues: []string{"default"}}, errRunnerNeedsDriver},
+		"no registry": {RunnerConfig{DB: execOf(db), Driver: driver, Queues: []string{"default"}}, errRunnerNeedsRegistry},
+		"no queue":    {RunnerConfig{DB: execOf(db), Driver: driver, Registry: reg}, errRunnerNeedsQueue},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -305,7 +297,7 @@ func (f *fakeDriver) RenewLease(context.Context, string, string, time.Time) (boo
 	return !f.claimLost, nil
 }
 
-func (f *fakeDriver) InsertChild(context.Context, *gorm.DB, FollowUp, string) error { return nil }
+func (f *fakeDriver) InsertChild(context.Context, Executor, FollowUp, string) error { return nil }
 
 func (f *fakeDriver) Sweep(context.Context, time.Time) (int, error) { return 0, nil }
 
@@ -314,7 +306,7 @@ func newFakeRunner(t *testing.T, fd *fakeDriver, concurrency int) *Runner {
 	reg := NewRegistry()
 	Register(reg, &successWorker{})
 	r, err := NewRunner(RunnerConfig{
-		DB:            newDB(t),
+		DB:            execOf(newDB(t)),
 		Driver:        fd,
 		Registry:      reg,
 		Queues:        []string{"default"},
@@ -382,7 +374,7 @@ func TestRunnerRunStopsOnContextCancel(t *testing.T) {
 	r := newRunner(t, db, reg)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	_, err := Insert(ctx, NewClient(db), successArgs{V: "x"}, InsertOpts{})
+	_, err := Insert(ctx, NewClient(execOf(db)), successArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	done := make(chan error, 1)
@@ -448,7 +440,7 @@ func TestSchedulerFirePeriodicWithoutScheduleErrors(t *testing.T) {
 func TestSQLiteDequeueExecutorClassFilterAndEarlyReturns(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	ctx := context.Background()
 
 	out, err := d.Dequeue(ctx, []string{"default"}, AnyClass, true, 0, time.Second)
@@ -459,7 +451,7 @@ func TestSQLiteDequeueExecutorClassFilterAndEarlyReturns(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, out, "no queues claims nothing")
 
-	id, err := Insert(ctx, NewClient(db), successArgs{V: "x"}, InsertOpts{ExecutorClass: "gpu"})
+	id, err := Insert(ctx, NewClient(execOf(db)), successArgs{V: "x"}, InsertOpts{ExecutorClass: "gpu"})
 	require.NoError(t, err)
 
 	// A runner serving a different, non-wildcard class does not claim the
@@ -484,7 +476,7 @@ func TestSQLiteDequeueExecutorClassFilterAndEarlyReturns(t *testing.T) {
 func TestInsertRunStubDuplicateIDErrors(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	ctx := context.Background()
 	runID := models.NewID()
 
@@ -504,7 +496,7 @@ func TestInsertRunStubDuplicateIDErrors(t *testing.T) {
 func TestInsertRunStubDuplicateAttemptErrors(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	ctx := context.Background()
 	raw := RawJob{ID: "job-1", Attempt: 1}
 
@@ -517,7 +509,7 @@ func TestInsertRunStubDuplicateAttemptErrors(t *testing.T) {
 func TestFinalizeOutputMarshalErrors(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	ctx := context.Background()
 
 	raw := RawJob{ID: "job-x", Attempt: 1, MaxAttempts: 5}
@@ -567,7 +559,7 @@ func TestRunnerFollowUpsInsertChildSkipCollisionAndRecordOutput(t *testing.T) {
 	Register(reg, fanoutChildWorker{})
 	r := newRunner(t, db, reg)
 	ctx := context.Background()
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	// Pre-seed a job holding the unique_key one follow-up will collide with, so
 	// that follow-up is skipped (not enqueued) rather than aborting finalize.
@@ -622,7 +614,7 @@ func TestRunnerTruncatesLongErrorMessage(t *testing.T) {
 	r := newRunner(t, db, reg)
 	ctx := context.Background()
 
-	id, err := Insert(ctx, NewClient(db), longErrArgs{}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), longErrArgs{}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)
@@ -659,7 +651,7 @@ func TestRunnerCancelResultMovesJobToCancelled(t *testing.T) {
 	r := newRunner(t, db, reg)
 	ctx := context.Background()
 
-	id, err := Insert(ctx, NewClient(db), cancelArgs{}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), cancelArgs{}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)
@@ -688,7 +680,7 @@ func TestRunnerThreadsRequestIDFromMetadataToWorkerCtx(t *testing.T) {
 	r := newRunner(t, db, reg)
 	ctx := context.Background()
 
-	_, err := Insert(ctx, NewClient(db), reqIDArgs{}, InsertOpts{RequestID: "req-runner"})
+	_, err := Insert(ctx, NewClient(execOf(db)), reqIDArgs{}, InsertOpts{RequestID: "req-runner"})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)
@@ -717,17 +709,15 @@ func TestReadPathsSurfaceDBErrors(t *testing.T) {
 	require.NoError(t, sqlDB.Close()) // force every subsequent query to error
 
 	ctx := context.Background()
-	_, err = FindJob(ctx, db, "x")
+	_, err = FindJob(ctx, execOf(db), "x")
 	assert.Error(t, err)
-	_, err = ListRuns(ctx, db, "x", ListRunsParams{Before: time.Now(), Limit: 5})
+	_, err = ListRuns(ctx, execOf(db), "x", ListRunsParams{Before: time.Now(), Limit: 5})
 	assert.Error(t, err)
-	_, err = Overview(ctx, db, OverviewParams{Kind: "k"})
+	_, err = Overview(ctx, execOf(db), OverviewParams{Kind: "k"})
 	assert.Error(t, err)
-	_, err = ListActiveByKind(ctx, db, "k")
+	_, err = CountRuns(ctx, execOf(db))
 	assert.Error(t, err)
-	_, err = CountRuns(ctx, db)
-	assert.Error(t, err)
-	_, err = CountActiveJobs(ctx, db)
+	_, err = CountActiveJobs(ctx, execOf(db))
 	assert.Error(t, err)
 }
 
@@ -746,7 +736,7 @@ func TestPendingCountSurfacesDBError(t *testing.T) {
 func TestSweepSurfacesDBError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	require.NoError(t, sqlDB.Close())

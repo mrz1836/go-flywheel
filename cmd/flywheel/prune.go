@@ -51,7 +51,7 @@ func newPruneCmd(configPath *string) *cobra.Command {
 
 			cutoff := time.Now().Add(-age)
 			hold := cfg.Runtime.statsRollupInterval() > 0 && !ignoreRollup
-			deleted, err := flywheel.DeleteFinishedJobsWithOptions(cmd.Context(), db, cutoff,
+			deleted, err := flywheel.DeleteFinishedJobsWithOptions(cmd.Context(), executorOf(db), cutoff,
 				flywheel.RetentionOpts{HoldForStatsRollup: hold, Rules: rules})
 			if err != nil {
 				return err

@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // anomalyRecencyWindow bounds which newly rolled hours the anomaly log
@@ -163,7 +163,7 @@ func (s *Scheduler) RollupStats(ctx context.Context) (RollupResult, error) {
 	if cfg.retention <= 0 {
 		cfg.retention = defaultStatsRetention
 	}
-	res, err := rollupPass(ctx, s.db, models.ClockFrom(ctx).Now(ctx), cfg)
+	res, err := rollupPass(ctx, s.db, clock.ClockFrom(ctx).Now(ctx), cfg)
 	if err != nil {
 		return res, fmt.Errorf("jobs: stats rollup: %w", err)
 	}
@@ -280,7 +280,7 @@ func (s *Scheduler) countSlowRunning(ctx context.Context) int {
 // anomaly's onset. Each hour is rolled once, so each (kind, signal, hour) is
 // evaluated once, which is what deduplicates the warnings.
 func (s *Scheduler) logAnomalies(ctx context.Context, rolled []time.Time) {
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	for _, hour := range rolled {
 		if now.Sub(hour.Add(time.Hour)) > anomalyRecencyWindow {
 			continue

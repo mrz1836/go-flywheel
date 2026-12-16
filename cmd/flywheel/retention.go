@@ -47,7 +47,7 @@ func newRetentionCmd(configPath *string) *cobra.Command {
 					return fmt.Errorf("invalid --older-than %q: %w", olderThan, err)
 				}
 			}
-			rows, err := flywheel.RetentionStatus(cmd.Context(), db, age, rules)
+			rows, err := flywheel.RetentionStatus(cmd.Context(), executorOf(db), age, rules)
 			if err != nil {
 				return err
 			}

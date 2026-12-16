@@ -42,7 +42,7 @@ func TestSchemaDiffPostgres(t *testing.T) {
 	// too, as adoption would add them.
 	uuidIDs := newBarePostgres(t)
 	installUUIDHostSchema(t, uuidIDs)
-	stmts, err := SchemaDiff(t.Context(), uuidIDs)
+	stmts, err := SchemaDiff(t.Context(), execOf(uuidIDs))
 	require.NoError(t, err)
 	require.Len(t, stmts, 1, "only job_run_logs is missing")
 	assert.True(t, strings.HasPrefix(stmts[0], "CREATE TABLE job_run_logs ("), stmts[0])

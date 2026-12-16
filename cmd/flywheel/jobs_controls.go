@@ -8,7 +8,6 @@ import (
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/spf13/cobra"
-	"gorm.io/gorm"
 )
 
 // newJobsRescheduleCmd moves a waiting job to another time through
@@ -27,7 +26,7 @@ and a finished one are refused.`,
 			if err != nil {
 				return fmt.Errorf("invalid --at (want RFC3339): %w", err)
 			}
-			reschedule := func(ctx context.Context, db *gorm.DB, id string) error {
+			reschedule := func(ctx context.Context, db flywheel.Executor, id string) error {
 				return flywheel.RescheduleJob(ctx, db, id, ts)
 			}
 			return mutateJob(cmd, *configPath, args[0], reason, reschedule, "rescheduled")
@@ -54,7 +53,7 @@ are refused.`,
 			if err != nil {
 				return fmt.Errorf("invalid priority %q (want an integer)", args[1])
 			}
-			reprioritize := func(ctx context.Context, db *gorm.DB, id string) error {
+			reprioritize := func(ctx context.Context, db flywheel.Executor, id string) error {
 				return flywheel.SetJobPriority(ctx, db, id, priority)
 			}
 			return mutateJob(cmd, *configPath, args[0], reason, reprioritize, "reprioritized")

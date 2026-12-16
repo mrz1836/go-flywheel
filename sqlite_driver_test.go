@@ -7,6 +7,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -47,7 +48,7 @@ func TestSQLitePragmaFailureIsErrSQLitePragma(t *testing.T) {
 				}
 			})
 
-			d, err := flywheel.NewSQLiteDriverWithOptions(db, flywheel.SQLiteOpts{})
+			d, err := flywheel.NewSQLiteDriverWithOptions(flywheeltest.ExecutorOf(db), flywheel.SQLiteOpts{})
 			require.ErrorIs(t, err, flywheel.ErrSQLitePragma)
 			assert.Nil(t, d)
 			assert.True(t, strings.HasPrefix(err.Error(), "flywheel: "), "the error carries the flywheel: prefix: %q", err)

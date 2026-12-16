@@ -33,7 +33,7 @@ func queueSamplesSuite(t *testing.T, open dbOpener, bare func(*testing.T) *gorm.
 	db := open(t)
 	at := rollupBase.Add(10 * time.Hour)
 	for range 3 {
-		_, err := Enqueue(fixedClockCtx(at.Add(-90*time.Second)), NewClient(db), "sample.kind", []byte(`{}`), InsertOpts{})
+		_, err := Enqueue(fixedClockCtx(at.Add(-90*time.Second)), NewClient(execOf(db)), "sample.kind", []byte(`{}`), InsertOpts{})
 		require.NoError(t, err)
 	}
 	seedJob(t, db, jobRow{
@@ -45,7 +45,7 @@ func queueSamplesSuite(t *testing.T, open dbOpener, bare func(*testing.T) *gorm.
 	require.NoError(t, db.Create(&[]jobQueueSampleRow{old, kept}).Error)
 
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db), Driver: driverForTest(t, db), QueueSampleInterval: time.Minute,
+		DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db), QueueSampleInterval: time.Minute,
 	})
 	assert.Contains(t, activityNames(s), "queue samples")
 	s.sampleQueuesOnce(fixedClockCtx(at))
@@ -57,7 +57,7 @@ func queueSamplesSuite(t *testing.T, open dbOpener, bare func(*testing.T) *gorm.
 	}, queueSampleRows(t, db), "one row per queue at the pass's instant, once; the 31-day-old sample pruned")
 
 	short := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db), Driver: driverForTest(t, db), QueueSampleInterval: time.Minute,
+		DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db), QueueSampleInterval: time.Minute,
 		QueueSampleRetention: time.Hour,
 	})
 	next := at.Add(time.Hour + time.Minute)
@@ -68,16 +68,16 @@ func queueSamplesSuite(t *testing.T, open dbOpener, bare func(*testing.T) *gorm.
 		assert.True(t, next.Equal(r.SampledAt), "%s sampled at %s", r.Queue, r.SampledAt)
 	}
 
-	off := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: driverForTest(t, db)})
+	off := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db)})
 	assert.NotContains(t, activityNames(off), "queue samples", "off, the activity does not exist")
 	legacy := bare(t)
 	installLegacySchema(t, legacy)
-	err := newSchedulerCfg(t, SchedulerConfig{DB: legacy, Client: NewClient(legacy), Driver: driverForTest(t, legacy)}).
+	err := newSchedulerCfg(t, SchedulerConfig{DB: execOf(legacy), Client: NewClient(execOf(legacy)), Driver: driverForTest(t, legacy)}).
 		checkSchema(context.Background())
 	require.ErrorIs(t, err, ErrSchemaOutdated)
 	assert.NotContains(t, err.Error(), "job_queue_samples", "off, the Scheduler does not need the table")
 	err = newSchedulerCfg(t, SchedulerConfig{
-		DB: legacy, Client: NewClient(legacy), Driver: driverForTest(t, legacy), QueueSampleInterval: time.Minute,
+		DB: execOf(legacy), Client: NewClient(execOf(legacy)), Driver: driverForTest(t, legacy), QueueSampleInterval: time.Minute,
 	}).checkSchema(context.Background())
 	require.ErrorIs(t, err, ErrSchemaOutdated)
 	assert.Contains(t, err.Error(), "job_queue_samples (table)", "on, it refuses a schema without it")
@@ -116,7 +116,7 @@ func TestQueueDepthHistoryKeepsEachBucketsMaximum(t *testing.T) {
 	samples = append(samples, jobQueueSampleRow{Queue: "other", SampledAt: base, Ready: 500})
 	require.NoError(t, db.CreateInBatches(samples, 100).Error)
 
-	points, err := QueueDepthHistory(ctx, db, QueueHistoryParams{
+	points, err := QueueDepthHistory(ctx, execOf(db), QueueHistoryParams{
 		Queue: defaultQueue, From: base, To: base.Add(3 * time.Hour), Step: 15 * time.Minute,
 	})
 	require.NoError(t, err)
@@ -137,7 +137,7 @@ func TestQueueDepthHistoryKeepsEachBucketsMaximum(t *testing.T) {
 		assert.Equal(t, 14*time.Second, p.OldestReadyAge)
 	}
 
-	points, err = QueueDepthHistory(ctx, db, QueueHistoryParams{
+	points, err = QueueDepthHistory(ctx, execOf(db), QueueHistoryParams{
 		Queue: defaultQueue, From: base.Add(7 * time.Minute), To: base.Add(30 * time.Minute), Step: 15 * time.Minute,
 	})
 	require.NoError(t, err)
@@ -146,33 +146,33 @@ func TestQueueDepthHistoryKeepsEachBucketsMaximum(t *testing.T) {
 	assert.Equal(t, 8, points[0].Samples, "and holds only the samples from From on")
 	assert.EqualValues(t, 14, points[0].Ready)
 
-	points, err = QueueDepthHistory(ctx, db, QueueHistoryParams{
+	points, err = QueueDepthHistory(ctx, execOf(db), QueueHistoryParams{
 		Queue: defaultQueue, From: base.Add(5 * time.Minute), To: base.Add(40 * time.Minute), Step: 7 * time.Minute,
 	})
 	require.NoError(t, err)
 	require.NotEmpty(t, points)
 	assert.Zero(t, points[0].Start.Unix()%(7*60), "a step that does not divide a day still sits on the epoch's boundaries")
 
-	points, err = QueueDepthHistory(ctx, db, QueueHistoryParams{Queue: defaultQueue, From: base, To: base.Add(24 * time.Hour)})
+	points, err = QueueDepthHistory(ctx, execOf(db), QueueHistoryParams{Queue: defaultQueue, From: base, To: base.Add(24 * time.Hour)})
 	require.NoError(t, err)
 	require.Len(t, points, MaxHistoryPoints, "a day reads one-minute buckets")
 	assert.Equal(t, time.Minute, points[1].Start.Sub(points[0].Start))
 
-	points, err = QueueDepthHistory(ctx, db, QueueHistoryParams{
+	points, err = QueueDepthHistory(ctx, execOf(db), QueueHistoryParams{
 		Queue: defaultQueue, From: base, To: base.Add(30 * 24 * time.Hour),
 	})
 	require.NoError(t, err)
 	require.Len(t, points, MaxHistoryPoints, "thirty days read thirty-minute buckets")
 	assert.Equal(t, 30*time.Minute, points[1].Start.Sub(points[0].Start))
 
-	points, err = QueueDepthHistory(ctx, db, QueueHistoryParams{
+	points, err = QueueDepthHistory(ctx, execOf(db), QueueHistoryParams{
 		Queue: defaultQueue, From: base.Add(time.Minute + time.Second), To: base.Add(24*time.Hour + time.Minute + time.Second),
 	})
 	require.NoError(t, err)
 	assert.LessOrEqual(t, len(points), MaxHistoryPoints, "an unaligned day takes a wider step rather than 1,441 points")
 	assert.Equal(t, 2*time.Minute, points[1].Start.Sub(points[0].Start))
 
-	ago, err := QueueDepthHistory(fixedClockCtx(base.Add(time.Hour)), db, QueueHistoryParams{
+	ago, err := QueueDepthHistory(fixedClockCtx(base.Add(time.Hour)), execOf(db), QueueHistoryParams{
 		Queue: defaultQueue, From: base, Step: 15 * time.Minute,
 	})
 	require.NoError(t, err)
@@ -212,7 +212,7 @@ func TestQueueDepthHistoryRefusesAnUnboundedRequest(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := QueueDepthHistory(context.Background(), bare, tc.p)
+			_, err := QueueDepthHistory(context.Background(), execOf(bare), tc.p)
 			require.ErrorIs(t, err, ErrValidation)
 			var ve *ValidationError
 			require.True(t, errors.As(err, &ve))

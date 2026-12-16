@@ -25,7 +25,7 @@ func TestRetentionStatusReportsTheOldestRetainedJobPostgres(t *testing.T) {
 		db := NewPostgresIsolatedDB(t)
 		seedTerminalJobsBulkPG(t, db, DefaultCountCap+1, retentionNow.Add(-100*retentionDay))
 		require.NoError(t, db.Exec("ANALYZE jobs").Error)
-		rows, err := RetentionStatus(fixedClockCtx(retentionNow), db, 30*retentionDay, nil)
+		rows, err := RetentionStatus(fixedClockCtx(retentionNow), execOf(db), 30*retentionDay, nil)
 		require.NoError(t, err)
 		require.Len(t, rows, 1)
 		assert.EqualValues(t, DefaultCountCap, rows[0].Due.N)

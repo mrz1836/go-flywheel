@@ -11,7 +11,6 @@ import (
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // --- limiter test doubles ----------------------------------------------------
@@ -179,7 +178,7 @@ func (d *permitDriver) finalizedResults() []Result {
 func (*permitDriver) RenewLease(context.Context, string, string, time.Time) (bool, error) {
 	return true, nil
 }
-func (*permitDriver) InsertChild(context.Context, *gorm.DB, FollowUp, string) error { return nil }
+func (*permitDriver) InsertChild(context.Context, Executor, FollowUp, string) error { return nil }
 func (*permitDriver) Sweep(context.Context, time.Time) (int, error)                 { return 0, nil }
 
 // newGatedRunner builds a Runner over a fake Driver with a Limiter, defaulting the
@@ -188,7 +187,7 @@ func (*permitDriver) Sweep(context.Context, time.Time) (int, error)             
 func newGatedRunner(t testing.TB, cfg RunnerConfig) *Runner {
 	t.Helper()
 	if cfg.DB == nil {
-		cfg.DB = newDB(t)
+		cfg.DB = execOf(newDB(t))
 	}
 	if len(cfg.Queues) == 0 {
 		cfg.Queues = []string{"default"}
@@ -222,14 +221,14 @@ func TestNewRunnerRequiresResourceWithLimiter(t *testing.T) {
 	Register(reg, &successWorker{})
 
 	_, err := NewRunner(RunnerConfig{
-		DB: db, Driver: NewSQLiteDriver(db), Registry: reg,
+		DB: execOf(db), Driver: NewSQLiteDriver(execOf(db)), Registry: reg,
 		Queues: []string{"default"}, Concurrency: 1,
 		Limiter: &countingLimiter{next: grantAll()},
 	})
 	require.ErrorIs(t, err, errRunnerNeedsResource, "a Limiter without a Resource is rejected")
 
 	_, err = NewRunner(RunnerConfig{
-		DB: db, Driver: NewSQLiteDriver(db), Registry: reg,
+		DB: execOf(db), Driver: NewSQLiteDriver(execOf(db)), Registry: reg,
 		Queues: []string{"default"}, Concurrency: 1,
 		Limiter: &countingLimiter{next: grantAll()}, Resource: "provider:x",
 	})

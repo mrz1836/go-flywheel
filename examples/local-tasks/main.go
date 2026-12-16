@@ -39,7 +39,7 @@ func main() {
 
 	// WAL mode + a single writer connection is the robust local-SQLite setup. The
 	// silent GORM logger keeps the demo output to flywheel's own structured logs.
-	db, err := gorm.Open(
+	gdb, err := gorm.Open(
 		sqlite.Open("file:local-tasks.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate"),
 		&gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)},
 	)
@@ -47,9 +47,13 @@ func main() {
 		logger.Error("open db", "error", err)
 		os.Exit(1)
 	}
-	if sqlDB, derr := db.DB(); derr == nil {
-		sqlDB.SetMaxOpenConns(1)
+	sqlDB, err := gdb.DB()
+	if err != nil {
+		logger.Error("open db", "error", err)
+		os.Exit(1)
 	}
+	sqlDB.SetMaxOpenConns(1)
+	db := flywheel.WrapSQL(sqlDB)
 	if err := flywheel.Migrate(db); err != nil {
 		logger.Error("migrate", "error", err)
 		os.Exit(1)

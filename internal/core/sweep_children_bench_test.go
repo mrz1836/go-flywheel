@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -98,7 +97,7 @@ func benchSweepAndChildrenCalls(b *testing.B, open func(*testing.B) *gorm.DB, wi
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := range b.N {
-			buffers[i].flush(ctx, db, logger, false)
+			buffers[i].flush(ctx, execOf(db), logger, false)
 		}
 	})
 
@@ -107,7 +106,7 @@ func benchSweepAndChildrenCalls(b *testing.B, open func(*testing.B) *gorm.DB, wi
 	}
 	b.Run("limiterAcquireRelease", func(b *testing.B) {
 		db := open(b)
-		lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 16, HoldTTL: time.Minute})
+		lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 16, HoldTTL: time.Minute})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -129,9 +128,9 @@ func benchSweepDriver(b *testing.B, db *gorm.DB) Driver {
 	b.Helper()
 	opts := DriverOpts{ReclaimGrace: -1}
 	if db.Name() == "postgres" {
-		return NewPostgresDriverWithOptions(db, opts)
+		return NewPostgresDriverWithOptions(execOf(db), opts)
 	}
-	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: opts, SkipPragmaCheck: true})
+	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: opts, SkipPragmaCheck: true})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -206,7 +205,7 @@ func seedBenchBarrierChildren(ctx context.Context, b *testing.B, db *gorm.DB, n 
 	b.Helper()
 	now := time.Now()
 	kind := "bench.continuation"
-	spec := datatypes.JSON(`{"args":{},"queue":"default","executor_class":"","priority":100}`)
+	spec := jsonText(`{"args":{},"queue":"default","executor_class":"","priority":100}`)
 	parents := make([]jobRow, n)
 	for i := range parents {
 		parents[i] = jobRow{

@@ -110,7 +110,7 @@ func TestStartupApplyAcrossSchedulersPostgres(t *testing.T) {
 		assert.False(t, h.has(applyFailedMessage), "scheduler %d applied every declaration", i)
 		assert.False(t, fleet[i].hasPendingPeriodics(), "scheduler %d has nothing left to retry", i)
 	}
-	views, err := ListPeriodics(ctx, db)
+	views, err := ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Len(t, views, len(specs))
 }
@@ -129,8 +129,8 @@ func TestReconcilePeriodicsRecreatesADeletedDefinitionPostgres(t *testing.T) {
 	t1 := t0.Add(time.Hour)
 
 	s.applyDeclaredPeriodics(clockCtx(context.Background(), models.NewFixedClock(t0)))
-	require.NoError(t, DeletePeriodic(context.Background(), db, "a"))
-	require.NoError(t, DeletePeriodic(context.Background(), db, "off"))
+	require.NoError(t, DeletePeriodic(context.Background(), execOf(db), "a"))
+	require.NoError(t, DeletePeriodic(context.Background(), execOf(db), "off"))
 
 	ctx := clockCtx(context.Background(), models.NewFixedClock(t1))
 	n, err := s.ReconcilePeriodics(ctx)
@@ -169,7 +169,7 @@ func TestReconcileRecreatesOthersWhileOneDeclarationKeepsFailingPostgres(t *test
 
 	s.applyDeclaredPeriodics(ctx)
 	require.Len(t, h.recordsFor(applyFailedMessage), 1, "jsonb refuses bad's template")
-	require.NoError(t, DeletePeriodic(ctx, db, "good"))
+	require.NoError(t, DeletePeriodic(ctx, execOf(db), "good"))
 
 	s.reconcileOnce(ctx)
 	_, found := periodicRowBySlug(t, db, "good")

@@ -8,8 +8,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // RetentionStatusRow is what one retention rule, or the default age, keeps and
@@ -42,7 +41,7 @@ type RetentionStatusRow struct {
 // Each job is decided by one row, the most specific rule that matches it or
 // else the default, exactly as the pass decides it, so a job a more specific
 // rule decides is neither counted nor reported as the oldest by a less specific
-// row. A cutoff is the clock's now (from the context, as models.ClockFrom reads
+// row. A cutoff is the clock's now (from the context, as clock.ClockFrom reads
 // it) minus the row's MaxAge, capped by the stats-rollup hold when the rollup
 // covers any hour, as a pass that holds for it is.
 //
@@ -51,7 +50,7 @@ type RetentionStatusRow struct {
 // terminal state's range of jobs_finished that each row needs, twice: an
 // operator's read, not one to poll.
 func RetentionStatus(
-	ctx context.Context, db *gorm.DB, maxAge time.Duration, rules []RetentionRule,
+	ctx context.Context, db Executor, maxAge time.Duration, rules []RetentionRule,
 ) ([]RetentionStatusRow, error) {
 	if maxAge <= 0 {
 		return nil, newValidationError("max_age", "must be positive")
@@ -59,15 +58,12 @@ func RetentionStatus(
 	if err := validateRetentionRules(rules); err != nil {
 		return nil, err
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	held, holds, err := statsRetentionCap(ctx, db)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: retention status: %w", err)
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: retention status: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	// The row each job falls to, as the pass's CASE picks its cutoff.
 	rowOf := func(a *sqlArgs) string {
 		return retentionCase(a, rules, func(_ *sqlArgs, i int) string { return strconv.Itoa(i) },

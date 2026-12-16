@@ -46,14 +46,14 @@ func TestFinishFeedNeverSkipsALateCommitWithinTheSettleWindowPostgres(t *testing
 		"finished_at": feedNow.Add(-3 * time.Second).UTC(), "outcome": string(OutcomeSuccess), "duration_ms": 1000,
 	}))
 
-	first, err := ListRunFinishes(feedCtx(feedNow), db, ListRunFinishesParams{Since: feedNow.Add(-time.Hour)})
+	first, err := ListRunFinishes(feedCtx(feedNow), execOf(db), ListRunFinishesParams{Since: feedNow.Add(-time.Hour)})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"run-a"}, feedRunIDs(first), "run-b waits inside the settle window; run-x is uncommitted")
 
 	require.NoError(t, tx.Commit().Error)
 	committed = true
 
-	later, err := ListRunFinishes(feedCtx(feedNow.Add(10*time.Second)), db, ListRunFinishesParams{After: first.NextCursor})
+	later, err := ListRunFinishes(feedCtx(feedNow.Add(10*time.Second)), execOf(db), ListRunFinishesParams{After: first.NextCursor})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"run-x", "run-b"}, feedRunIDs(later), "the late commit is read, in finish order")
 }

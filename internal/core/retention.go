@@ -7,8 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // defaultRetentionBatchSize is the number of jobs deleted per transaction when
@@ -56,7 +55,7 @@ type RetentionOpts struct {
 	// default. Nil applies the default to every job, as a pass always has.
 	//
 	// A rule's cutoff is the clock's now (from the context, as
-	// models.ClockFrom reads it) minus its MaxAge, in olderThan's zone. The rules
+	// clock.ClockFrom reads it) minus its MaxAge, in olderThan's zone. The rules
 	// are validated before any statement runs: a rule naming a state that is not
 	// terminal, a MaxAge of zero or less, a rule naming neither a kind nor a
 	// state, or a second rule with the same kind and state is a
@@ -197,7 +196,7 @@ func (o RetentionOpts) batchSize() int {
 //
 // Deleting a job frees its InsertOpts.UniqueKey: the key collides only with a
 // job whose row exists, so an insert with it afterwards runs the work again.
-func DeleteFinishedJobs(ctx context.Context, db *gorm.DB, olderThan time.Time) (int64, error) {
+func DeleteFinishedJobs(ctx context.Context, db Executor, olderThan time.Time) (int64, error) {
 	return DeleteFinishedJobsWithOptions(ctx, db, olderThan, RetentionOpts{})
 }
 
@@ -247,7 +246,7 @@ func DeleteFinishedJobs(ctx context.Context, db *gorm.DB, olderThan time.Time) (
 // returns the rows committed by batches 1..k-1, which are not rolled back. A
 // caller that treats a non-nil error as "nothing happened" would be wrong.
 func DeleteFinishedJobsWithOptions(
-	ctx context.Context, db *gorm.DB, olderThan time.Time, opts RetentionOpts,
+	ctx context.Context, db Executor, olderThan time.Time, opts RetentionOpts,
 ) (int64, error) {
 	if err := validateRetentionRules(opts.Rules); err != nil {
 		return 0, err
@@ -274,7 +273,7 @@ func DeleteFinishedJobsWithOptions(
 	olderThan = capAt(olderThan)
 	var now time.Time
 	if len(opts.Rules) > 0 {
-		now = models.ClockFrom(ctx).Now(ctx).In(olderThan.Location())
+		now = clock.ClockFrom(ctx).Now(ctx).In(olderThan.Location())
 	}
 	cutoff := retentionCutoff(now, olderThan, opts.Rules, capAt)
 	batchSize := opts.batchSize()
@@ -309,9 +308,9 @@ func DeleteFinishedJobsWithOptions(
 // reporting how many jobs it deleted and the last id it saw — the cursor for the
 // next batch. cutoff writes the finalized_at predicate retentionCutoff built.
 //
-// The transaction is one GORM begins on db (gormTx), so a SQLite DSN's
-// _txlock=immediate takes the write lock at its BEGIN, or a savepoint when db is
-// a transaction already. Its statements run on the executor.
+// The transaction is one inTx begins on db, so a SQLite DSN's _txlock=immediate
+// takes the write lock at its BEGIN, or a savepoint when db is a transaction
+// already. Its statements run on the executor.
 //
 // An empty last id means the batch selected no rows, which is how the caller
 // detects exhaustion. It is distinct from a zero count: a batch can select rows
@@ -324,13 +323,13 @@ func DeleteFinishedJobsWithOptions(
 // create it as text, so a sentinel comparison would work everywhere the library
 // tests itself and fail on a schema it never builds.
 func deleteFinishedBatch(
-	ctx context.Context, db *gorm.DB, cutoff func(a *sqlArgs) string, cursor string, limit int,
+	ctx context.Context, db Executor, cutoff func(a *sqlArgs) string, cursor string, limit int,
 ) (int64, string, error) {
 	var (
 		deleted int64
 		last    string
 	)
-	err := gormTx(ctx, db, func(ex Executor) error {
+	err := inTx(ctx, db, func(ex Executor) error {
 		// Every terminal job, soft-deleted ones included: retention reclaims
 		// storage.
 		var a sqlArgs
@@ -462,7 +461,7 @@ const finishDeleteChunk = 1000
 // DeleteAuditEntries deletes the control history's entries created before
 // olderThan and reports how many it deleted. It is DeleteAuditEntriesWithOptions
 // with default options.
-func DeleteAuditEntries(ctx context.Context, db *gorm.DB, olderThan time.Time) (int64, error) {
+func DeleteAuditEntries(ctx context.Context, db Executor, olderThan time.Time) (int64, error) {
 	return DeleteAuditEntriesWithOptions(ctx, db, olderThan, RetentionOpts{})
 }
 
@@ -481,7 +480,7 @@ func DeleteAuditEntries(ctx context.Context, db *gorm.DB, olderThan time.Time) (
 // and the returned count is meaningful alongside a non-nil error: committed
 // batches are not rolled back by a later one's failure.
 func DeleteAuditEntriesWithOptions(
-	ctx context.Context, db *gorm.DB, olderThan time.Time, opts RetentionOpts,
+	ctx context.Context, db Executor, olderThan time.Time, opts RetentionOpts,
 ) (int64, error) {
 	cutoff := olderThan.UTC()
 	batchSize := opts.batchSize()
@@ -502,16 +501,16 @@ func DeleteAuditEntriesWithOptions(
 	return deleted, nil
 }
 
-// deleteAuditBatch deletes, in one transaction GORM begins on db (gormTx), up
+// deleteAuditBatch deletes, in one transaction inTx begins on db, up
 // to batchSize of the oldest entries created before cutoff, reporting how many
 // it deleted and how many it selected, which tells the caller whether any are
 // left.
-func deleteAuditBatch(ctx context.Context, db *gorm.DB, cutoff time.Time, batchSize int) (int64, int, error) {
+func deleteAuditBatch(ctx context.Context, db Executor, cutoff time.Time, batchSize int) (int64, int, error) {
 	var (
 		deleted  int64
 		selected int
 	)
-	err := gormTx(ctx, db, func(ex Executor) error {
+	err := inTx(ctx, db, func(ex Executor) error {
 		ids, err := queryStrings(ctx, ex, `SELECT id FROM job_audit WHERE created_at < $1 ORDER BY created_at, id LIMIT `+
 			strconv.Itoa(batchSize), cutoff)
 		if err != nil {

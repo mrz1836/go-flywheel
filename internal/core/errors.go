@@ -13,8 +13,8 @@ import (
 // imports a foundation/base-model error type.
 var ErrValidation = errors.New("flywheel: validation failed")
 
-// ValidationError is a single field's validation failure raised by a row's
-// lifecycle hook (BeforeCreate/BeforeSave). It unwraps to ErrValidation.
+// ValidationError is a single field's validation failure: a row's, an option's
+// or a constructor's argument's. It unwraps to ErrValidation.
 type ValidationError struct {
 	Field   string
 	Message string
@@ -51,8 +51,8 @@ var ErrAlreadyEnqueued = errors.New("jobs: already enqueued")
 // its message is that sentinel's, so errors.Is(err, ErrAlreadyEnqueued) and every
 // match on the text keep working.
 //
-// The holder is read after the collision, on the handle the write ran on — the
-// caller's transaction when InsertOpts.Tx is set. ExistingID is empty only when the
+// The holder is read after the collision, on the executor the write ran on — the
+// caller's transaction when InsertOpts.Exec is one. ExistingID is empty only when the
 // holder could not be identified: it left the key's scope before the read (a
 // UniqueActiveKey holder reached a terminal state, which frees the key, or
 // retention hard-deleted a UniqueKey holder), or the read itself failed. A failed

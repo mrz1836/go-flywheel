@@ -5,11 +5,10 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
-	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // sqliteDriver is the SQLite Driver implementation. It claims jobs with a
@@ -40,10 +39,11 @@ type SQLiteOpts struct {
 // The connection should be opened with the _txlock=immediate DSN parameter so the
 // write lock is taken up front: a transaction that starts deferred and upgrades
 // to a write mid-claim can fail with SQLITE_BUSY even against a single writer.
-// _txlock is a DSN parameter PRAGMA cannot report, so the check warns about it
-// rather than failing. A host that wants a missing pragma to be fatal should call
-// NewSQLiteDriverWithOptions.
-func NewSQLiteDriver(db *gorm.DB) Driver {
+// _txlock is a DSN parameter no PRAGMA reports, so the check cannot see it:
+// confirm it in the DSN (docs/RUNBOOK.md has the embedder checklist). A host that
+// wants a missing pragma to be fatal should call NewSQLiteDriverWithOptions.
+func NewSQLiteDriver(db Executor) Driver {
+	db = withSQLiteTimes(db)
 	if err := checkSQLitePragmas(db, slog.Default()); err != nil {
 		slog.Default().Error(
 			"flywheel: sqlite connection check failed; the serialized claim can deadlock under load — "+
@@ -65,7 +65,18 @@ func NewSQLiteDriver(db *gorm.DB) Driver {
 // can hold a shared lock the claim then cannot upgrade, deadlocking under exactly
 // the load the runtime is for. The check reports a misconfigured connection at
 // construction rather than as an intermittent failure later.
-func NewSQLiteDriverWithOptions(db *gorm.DB, opts SQLiteOpts) (Driver, error) {
+//
+// The claim and the sweep each begin a transaction on db, so db must be able to
+// begin one: a pool, not a transaction. One that cannot is refused with a
+// *ValidationError naming DB.
+func NewSQLiteDriverWithOptions(db Executor, opts SQLiteOpts) (Driver, error) {
+	if db == nil {
+		return nil, newValidationError("DB", "is nil")
+	}
+	db = withSQLiteTimes(db)
+	if err := requireBeginner("DB", db); err != nil {
+		return nil, err
+	}
 	if !opts.SkipPragmaCheck {
 		if err := checkSQLitePragmas(db, slog.Default()); err != nil {
 			return nil, err
@@ -78,42 +89,30 @@ func NewSQLiteDriverWithOptions(db *gorm.DB, opts SQLiteOpts) (Driver, error) {
 // on, returning ErrSQLitePragma (naming the pragma) on a hard failure. The fatal
 // checks — WAL for a file database (an in-memory database, which cannot use WAL,
 // is exempt), a positive busy_timeout, and a safe synchronous level — are
-// verifySQLitePragmas; on success this adds the non-fatal warnings for a file
-// database. foreign_keys and _txlock are warned about (file databases only),
-// never fatal, through logger.
-func checkSQLitePragmas(db *gorm.DB, logger *slog.Logger) error {
-	inMemory, err := verifySQLitePragmas(db)
+// verifySQLitePragmas; on success this adds the non-fatal warning for a file
+// database: foreign_keys off is warned about, never fatal, through logger.
+func checkSQLitePragmas(ex Executor, logger *slog.Logger) error {
+	inMemory, err := verifySQLitePragmas(ex)
 	if err != nil {
 		return err
 	}
-	// An in-memory database is exempt from the warnings: a single writer makes
-	// foreign_keys and _txlock moot.
+	// An in-memory database is exempt from the warning: a single writer makes
+	// foreign_keys moot.
 	if !inMemory {
-		warnSQLitePragmas(db, logger)
+		warnSQLitePragmas(ex, logger)
 	}
 	return nil
 }
 
-// warnSQLitePragmas logs the non-fatal connection concerns for a file database:
+// warnSQLitePragmas logs the non-fatal connection concern for a file database:
 // foreign_keys off (a host FK onto job_runs would be unenforced; the runtime
-// declares none) and a DSN missing _txlock=immediate (the claim's write lock is
-// taken lazily and can hit SQLITE_BUSY under load). Neither refuses the
-// connection — a false negative that rejects a working connection is a worse
-// failure than a documented requirement — and neither fires for an in-memory
-// database, where a single writer makes both moot.
-func warnSQLitePragmas(db *gorm.DB, logger *slog.Logger) {
-	if foreignKeys, err := sqlitePragma[int](db, "foreign_keys"); err == nil && foreignKeys == 0 {
+// declares none). It does not refuse the connection — a false negative that
+// rejects a working connection is a worse failure than a documented
+// requirement — and does not fire for an in-memory database.
+func warnSQLitePragmas(ex Executor, logger *slog.Logger) {
+	if foreignKeys, err := sqlitePragma[int](ex, "foreign_keys"); err == nil && foreignKeys == 0 {
 		logger.Warn(
 			"flywheel: sqlite foreign_keys is off; a host FK onto job_runs will be unenforced (the runtime declares none)",
-		)
-	}
-
-	// _txlock is a DSN parameter PRAGMA cannot report, so it is read off the
-	// dialector when its DSN can be read (sqliteDSN) and skipped otherwise.
-	if dsn, ok := sqliteDSN(db.Dialector); ok && !strings.Contains(strings.ToLower(dsn), "_txlock=immediate") {
-		logger.Warn(
-			"flywheel: sqlite DSN lacks _txlock=immediate; the claim's write lock is taken lazily and can " +
-				"hit SQLITE_BUSY under load — see the embedder checklist in docs/RUNBOOK.md",
 		)
 	}
 }
@@ -147,8 +146,8 @@ func (d *sqliteDriver) Sweep(ctx context.Context, now time.Time) (int, error) {
 // DriverOpts.ReclaimGrace, the same cutoff the PostgreSQL path applies; now stamps
 // what the reclaim writes.
 //
-// Its statements are plain SQL on ex, the batch's transaction, which GORM
-// opened, so a DSN's _txlock=immediate holds the write lock from the read on:
+// Its statements are plain SQL on ex, the batch's transaction, which inTx
+// began, so a DSN's _txlock=immediate holds the write lock from the read on:
 // expiredLeasesSQL, then reclaimJobsSQL once per state. Both spell deleted_at IS
 // NULL out, as the PostgreSQL path does, so a soft-deleted running job is left
 // alone.
@@ -268,10 +267,10 @@ func (d *sqliteDriver) earlierCrashes(ctx context.Context, ex Executor, rows []r
 
 // Dequeue claims up to limit ready jobs. SQLite has no SKIP LOCKED, so the
 // claim is a SELECT of the highest-priority rows (selectClaimable) followed by
-// an UPDATE of their ids (leaseClaimed), both inside one transaction. GORM
-// opens it (gormTx), so a connection opened with _txlock=immediate takes the
-// write lock at BEGIN, before the SELECT, and the claim never has to upgrade a
-// read lock another connection could be holding.
+// an UPDATE of their ids (leaseClaimed), both inside one transaction. inTx
+// begins it on the driver's executor, so a connection opened with
+// _txlock=immediate takes the write lock at BEGIN, before the SELECT, and the
+// claim never has to upgrade a read lock another connection could be holding.
 func (d *sqliteDriver) Dequeue(
 	ctx context.Context, queues []string, class ExecutorClass, claimAny bool, limit int, lease time.Duration,
 ) ([]RawJob, error) {
@@ -280,11 +279,11 @@ func (d *sqliteDriver) Dequeue(
 	}
 
 	var claimed []RawJob
-	err := gormTx(ctx, d.db, func(ex Executor) error {
-		now := models.ClockFrom(ctx).Now(ctx)
+	err := inTx(ctx, d.db, func(ex Executor) error {
+		now := clock.ClockFrom(ctx).Now(ctx)
 		// One token per claim call, stamped on every row in the batch. See
 		// RawJob.LeaseToken for why per-row generation would buy nothing.
-		token := models.NewID()
+		token := ids.NewID()
 
 		rows, err := selectClaimable(ctx, ex, queues, class, claimAny, limit, now)
 		if err != nil {

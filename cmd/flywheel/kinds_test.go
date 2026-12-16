@@ -61,7 +61,7 @@ func TestKindsCommandListsThePublishedCatalog(t *testing.T) {
 	_, db, _, err := loadAndOpen(cfg)
 	require.NoError(t, err)
 	at := time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)
-	err = flywheel.PublishKindsWithOptions(models.WithClock(ctx, models.NewFixedClock(at)), db, reg,
+	err = flywheel.PublishKindsWithOptions(models.WithClock(ctx, models.NewFixedClock(at)), executorOf(db), reg,
 		flywheel.PublishKindsOpts{Publisher: "worker-v1"})
 	closeDB(db)
 	require.NoError(t, err)

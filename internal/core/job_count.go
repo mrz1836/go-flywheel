@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-
-	"gorm.io/gorm"
 )
 
 const (
@@ -39,7 +37,7 @@ type CountOpts struct {
 
 // CountJobs counts the jobs q matches up to DefaultCountCap: it is
 // CountJobsWithOptions with the zero CountOpts.
-func CountJobs(ctx context.Context, db *gorm.DB, q JobQuery) (JobCount, error) {
+func CountJobs(ctx context.Context, db Executor, q JobQuery) (JobCount, error) {
 	return CountJobsWithOptions(ctx, db, q, CountOpts{})
 }
 
@@ -56,8 +54,8 @@ func CountJobs(ctx context.Context, db *gorm.DB, q JobQuery) (JobCount, error) {
 // least the cap plus one; an EXPLAIN that fails leaves it there rather than
 // failing a count that succeeded. SQLite has no estimate. A count's speed rests
 // on the same indexes QueryJobs' does.
-func CountJobsWithOptions(ctx context.Context, db *gorm.DB, q JobQuery, opts CountOpts) (JobCount, error) {
-	if err := validateJobFilter(ctx, q, db.Name()); err != nil {
+func CountJobsWithOptions(ctx context.Context, db Executor, q JobQuery, opts CountOpts) (JobCount, error) {
+	if err := validateJobFilter(ctx, q, string(dialectOf(db))); err != nil {
 		return JobCount{}, err
 	}
 	countCap := opts.Cap
@@ -65,10 +63,7 @@ func CountJobsWithOptions(ctx context.Context, db *gorm.DB, q JobQuery, opts Cou
 		countCap = DefaultCountCap
 	}
 	countCap = min(countCap, MaxCountCap)
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return JobCount{}, fmt.Errorf("flywheel: count jobs: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 
 	// One statement text serves the capped count and the estimate, so the
 	// planner estimates exactly what was counted.

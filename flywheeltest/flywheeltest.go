@@ -41,7 +41,7 @@ func NewBareSQLite(t testing.TB) *gorm.DB {
 func NewDB(t testing.TB) *gorm.DB {
 	t.Helper()
 	db := NewBareSQLite(t)
-	require.NoError(t, core.Migrate(db))
+	require.NoError(t, core.Migrate(ExecutorOf(db)))
 	return db
 }
 
@@ -57,7 +57,7 @@ func NewWALFileDB(t testing.TB) *gorm.DB {
 			_ = sqlDB.Close()
 		}
 	})
-	require.NoError(t, core.Migrate(db))
+	require.NoError(t, core.Migrate(ExecutorOf(db)))
 	return db
 }
 
@@ -88,7 +88,7 @@ func WaitForJobState(t testing.TB, db *gorm.DB, jobID, state string, timeout tim
 	if !slices.Contains(core.TerminalStates(), core.JobState(state)) {
 		opts.States = []core.JobState{core.JobState(state)}
 	}
-	view, err := core.WaitForJobWithOptions(ctx, db, jobID, opts)
+	view, err := core.WaitForJobWithOptions(ctx, ExecutorOf(db), jobID, opts)
 	switch {
 	case errors.Is(err, core.ErrJobNotFound):
 		t.Fatalf("job %s not found while waiting for state %q", jobID, state)

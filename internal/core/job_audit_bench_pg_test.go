@@ -29,7 +29,7 @@ func BenchmarkScopedControlsPostgres(b *testing.B) {
 			b.StopTimer()
 			parent := seedScopedBenchChildren(b, db, StateAvailable)
 			b.StartTimer()
-			res, err := CancelByParent(ctx, db, parent, ScopeOpts{})
+			res, err := CancelByParent(ctx, execOf(db), parent, ScopeOpts{})
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -43,7 +43,7 @@ func BenchmarkScopedControlsPostgres(b *testing.B) {
 			b.StopTimer()
 			parent := seedScopedBenchChildren(b, db, StateDiscarded)
 			b.StartTimer()
-			res, err := ReplayByParent(ctx, db, parent, ReplayOpts{})
+			res, err := ReplayByParent(ctx, execOf(db), parent, ReplayOpts{})
 			if err != nil {
 				b.Fatal(err)
 			}

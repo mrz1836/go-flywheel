@@ -8,8 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // ReplayOpts configures a bulk replay. It embeds RetryOpts, so the budget
@@ -130,10 +129,10 @@ func (o ReplayOpts) replayStates() []JobState {
 // (WithActor; the system when there is none), with via "parent" and the parent's
 // id. A child left terminal for its key gets no entry, and a batch rerun after a
 // lost race writes its entries once. A batch reads back the ids its update changed
-// with RETURNING id, which its statement carries on any GORM handle, so it records
+// with RETURNING id, which its statement carries on every executor, so it records
 // exactly the children it changed. An actor the history can't record is refused
 // with a *ValidationError before anything is read.
-func ReplayByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts ReplayOpts) (ScopeResult, error) {
+func ReplayByParent(ctx context.Context, db Executor, parentJobID string, opts ReplayOpts) (ScopeResult, error) {
 	scope := func(a *sqlArgs) []string {
 		return applyKindFilter(a, []string{"parent_job_id = " + a.bind(parentJobID)}, opts.Kinds)
 	}
@@ -154,7 +153,7 @@ func ReplayByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts R
 // attempt is still running, is never replayed), UniqueActiveKey rule, batching,
 // cancellation contract, and control history as ReplayByParent; its entries record
 // via "replay".
-func Replay(ctx context.Context, db *gorm.DB, opts ReplayOpts) (ScopeResult, error) {
+func Replay(ctx context.Context, db Executor, opts ReplayOpts) (ScopeResult, error) {
 	if len(opts.Kinds) == 0 && opts.FailedSince.IsZero() {
 		return ScopeResult{}, ErrReplayUnbounded
 	}
@@ -205,7 +204,7 @@ func applyKindFilter(a *sqlArgs, conds, kinds []string) []string {
 // UPDATE is skipped by the UPDATE's re-guard and counted in no bucket: Changed
 // counts only real transitions.
 func replay(
-	ctx context.Context, db *gorm.DB, scope replayScope, label string, audit auditScope, opts ReplayOpts,
+	ctx context.Context, db Executor, scope replayScope, label string, audit auditScope, opts ReplayOpts,
 ) (ScopeResult, error) {
 	if db == nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s: db is nil", label)
@@ -229,7 +228,7 @@ func replay(
 	}
 	stateStrs := stateStrings(states)
 	batchSize := opts.batchSize()
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	// base is the cohort's un-staggered arrival: Delay 0 makes it immediately
 	// claimable, a positive Delay defers it, and a Stagger spreads arrivals from base.
 	base := now.Add(opts.Delay)
@@ -241,10 +240,7 @@ func replay(
 	if err := ctx.Err(); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s cancelled after 0 changed: %w", label, err)
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return ScopeResult{}, fmt.Errorf("flywheel: %s: %w", label, err)
-	}
+	ex := withSQLiteTimes(db)
 	// since narrows a statement to the jobs finalized within FailedSince's window.
 	since := func(a *sqlArgs, conds []string) []string {
 		if !opts.FailedSince.IsZero() {
@@ -390,7 +386,7 @@ const replayBatchRetries = 3
 // The SQLSTATE is read through the SQLState method pgconn.PgError carries, so the
 // runtime does not import the driver for it.
 func retryableBatchError(err error) bool {
-	if isDuplicateKey(err) {
+	if isUniqueViolation(err) {
 		return true
 	}
 	var coded interface{ SQLState() string }
@@ -454,11 +450,11 @@ type replayCandidate struct {
 // when that write then waits on a key the UPDATE already took, with a deadlock;
 // either way the batch rolls back whole and the caller reruns it.
 func replayBatch(
-	ctx context.Context, db *gorm.DB, scope replayScope, stateStrs []string,
+	ctx context.Context, db Executor, scope replayScope, stateStrs []string,
 	opts ReplayOpts, cursor string, batchSize int, now, base time.Time, total, placed int,
 	actor Actor, audit auditScope,
 ) (b replayBatchResult, err error) {
-	err = gormTx(ctx, db, func(ex Executor) error {
+	err = inTx(ctx, db, func(ex Executor) error {
 		rows, e := readReplayBatch(ctx, ex, scope, stateStrs, opts, cursor, batchSize)
 		if e != nil {
 			return e
@@ -506,7 +502,7 @@ func replayBatch(
 			return e
 		}
 		b.changed = int64(len(replayed))
-		return recordAudit(ctx, ex, actor, models.ClockFrom(ctx).Now(ctx), replayChanges(replayed, states, opts, audit))
+		return recordAudit(ctx, ex, actor, clock.ClockFrom(ctx).Now(ctx), replayChanges(replayed, states, opts, audit))
 	})
 	return b, err
 }

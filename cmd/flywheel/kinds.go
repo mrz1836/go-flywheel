@@ -27,7 +27,7 @@ func newKindsCmd(configPath *string) *cobra.Command {
 			}
 			defer closeDB(db)
 
-			records, err := flywheel.ListKinds(cmd.Context(), db)
+			records, err := flywheel.ListKinds(cmd.Context(), executorOf(db))
 			if err != nil {
 				return err
 			}

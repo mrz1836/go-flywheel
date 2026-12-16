@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,7 +25,7 @@ func openDB(cfg *Config) (*gorm.DB, flywheel.Driver, error) {
 		if err != nil {
 			return nil, nil, fmt.Errorf("open postgres: %w", err)
 		}
-		return gdb, flywheel.NewPostgresDriver(gdb), nil
+		return gdb, flywheel.NewPostgresDriver(executorOf(gdb)), nil
 	}
 
 	path, err := sqlitePath(cfg)
@@ -45,8 +46,67 @@ func openDB(cfg *Config) (*gorm.DB, flywheel.Driver, error) {
 	// SQLite is a single writer; one connection serializes writes cleanly and
 	// pairs with the enforced Concurrency 1.
 	sqlDB.SetMaxOpenConns(1)
-	return gdb, flywheel.NewSQLiteDriver(gdb), nil
+	return gdb, flywheel.NewSQLiteDriver(executorOf(gdb)), nil
 }
+
+// executorOf adapts a GORM handle to the executor the library takes: the
+// handle's own connection pool, or the transaction it is in.
+func executorOf(db *gorm.DB) flywheel.Executor {
+	dialect := flywheel.DialectPostgres
+	if db.Name() == "sqlite" {
+		dialect = flywheel.DialectSQLite
+	}
+	ex := flywheel.WrapSQL(db.Statement.ConnPool, flywheel.WithDialect(dialect))
+	if b, ok := db.Statement.ConnPool.(gorm.ConnPoolBeginner); ok {
+		return &gormPool{Executor: ex, beginner: b, dialect: dialect}
+	}
+	return ex
+}
+
+// gormPool is the executor over a GORM connection pool that begins its
+// transactions the way GORM asks rather than the way database/sql does, such
+// as one that records or hooks each statement. WrapSQL runs its statements but
+// cannot begin a transaction on it, so gormPool begins one through the pool,
+// and that transaction's statements pass through the pool's wrapper too.
+type gormPool struct {
+	flywheel.Executor
+
+	beginner gorm.ConnPoolBeginner
+	dialect  flywheel.Dialect
+}
+
+// Dialect implements flywheel.DialectProvider.
+func (p *gormPool) Dialect() flywheel.Dialect { return p.dialect }
+
+// Begin implements flywheel.Beginner.
+func (p *gormPool) Begin(ctx context.Context) (flywheel.TxExecutor, error) {
+	conn, err := p.beginner.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	tx, ok := conn.(gorm.TxCommitter)
+	if !ok {
+		return nil, gorm.ErrInvalidTransaction
+	}
+	return &gormTx{Executor: flywheel.WrapSQL(conn, flywheel.WithDialect(p.dialect)), tx: tx, dialect: p.dialect}, nil
+}
+
+// gormTx is a transaction a gormPool began.
+type gormTx struct {
+	flywheel.Executor
+
+	tx      gorm.TxCommitter
+	dialect flywheel.Dialect
+}
+
+// Dialect implements flywheel.DialectProvider.
+func (t *gormTx) Dialect() flywheel.Dialect { return t.dialect }
+
+// Commit implements flywheel.TxExecutor.
+func (t *gormTx) Commit(context.Context) error { return t.tx.Commit() }
+
+// Rollback implements flywheel.TxExecutor.
+func (t *gormTx) Rollback(context.Context) error { return t.tx.Rollback() }
 
 // sqlitePath resolves the configured SQLite file path, expanding a leading ~ and
 // defaulting to a per-user state file.

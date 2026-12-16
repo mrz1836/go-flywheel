@@ -62,7 +62,7 @@ func TestSweepReclaimsEveryExpiredLeaseAcrossBatches(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	seedExpiredLeases(t, db, 250, now)
 
-	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 40}})
+	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 40}})
 	require.NoError(t, err)
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err)
@@ -85,7 +85,7 @@ func TestSweepReclaimsABacklogThatIsAnExactMultipleOfTheBatch(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	seedExpiredLeases(t, db, 100, now)
 
-	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 25}})
+	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 25}})
 	require.NoError(t, err)
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err)
@@ -112,11 +112,11 @@ func TestSweepCommitsEachBatchIndependently(t *testing.T) {
 		if calls > 2 {
 			return nil, errors.New("reclaim exploded")
 		}
-		lite := &sqliteDriver{baseDriver{db: db}}
+		lite := &sqliteDriver{baseDriver{db: execOf(db)}}
 		return lite.reclaimExpired(ctx, ex, at, cutoff, limit)
 	}
 
-	d := &sqliteDriver{baseDriver{db: db, opts: DriverOpts{SweepBatchSize: 10}}}
+	d := &sqliteDriver{baseDriver{db: execOf(db), opts: DriverOpts{SweepBatchSize: 10}}}
 	reclaimed, err := d.sweep(context.Background(), now, failing)
 
 	require.Error(t, err)
@@ -137,7 +137,7 @@ func TestSweepDrainsTheBacklogOnSQLiteWithoutSkipLocked(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	seedExpiredLeases(t, db, 75, now)
 
-	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 10}})
+	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 10}})
 	require.NoError(t, err)
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err)
@@ -160,7 +160,7 @@ func TestSweepLeavesSoftDeletedJobsAlone(t *testing.T) {
 	seedExpiredLeases(t, db, 3, now)
 	require.NoError(t, db.Delete(&jobRow{}, "id = ?", "expired-0000").Error)
 
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err)
 
@@ -210,11 +210,11 @@ func TestSweepCancelledReportsPartialProgress(t *testing.T) {
 		if batches == 2 {
 			cancel()
 		}
-		lite := &sqliteDriver{baseDriver{db: db}}
+		lite := &sqliteDriver{baseDriver{db: execOf(db)}}
 		return lite.reclaimExpired(rctx, ex, at, cutoff, limit)
 	}
 
-	d := &sqliteDriver{baseDriver{db: db, opts: DriverOpts{SweepBatchSize: 10}}}
+	d := &sqliteDriver{baseDriver{db: execOf(db), opts: DriverOpts{SweepBatchSize: 10}}}
 	reclaimed, err := d.sweep(ctx, now, counting)
 
 	require.ErrorIs(t, err, context.Canceled, "a cancelled sweep wraps the context error")
@@ -247,11 +247,11 @@ func TestSweepWithACancelledContextDoesNoWork(t *testing.T) {
 	batches := 0
 	counting := func(rctx context.Context, ex Executor, at, cutoff time.Time, limit int) ([]reclaimedJob, error) {
 		batches++
-		lite := &sqliteDriver{baseDriver{db: db}}
+		lite := &sqliteDriver{baseDriver{db: execOf(db)}}
 		return lite.reclaimExpired(rctx, ex, at, cutoff, limit)
 	}
 
-	d := &sqliteDriver{baseDriver{db: db, opts: DriverOpts{SweepBatchSize: 10}}}
+	d := &sqliteDriver{baseDriver{db: execOf(db), opts: DriverOpts{SweepBatchSize: 10}}}
 	reclaimed, err := d.sweep(ctx, now, counting)
 
 	require.ErrorIs(t, err, context.Canceled)
@@ -273,11 +273,11 @@ func TestSweepOnAnEmptyQueueRunsExactlyOneBatch(t *testing.T) {
 	batches := 0
 	counting := func(ctx context.Context, ex Executor, at, cutoff time.Time, limit int) ([]reclaimedJob, error) {
 		batches++
-		lite := &sqliteDriver{baseDriver{db: db}}
+		lite := &sqliteDriver{baseDriver{db: execOf(db)}}
 		return lite.reclaimExpired(ctx, ex, at, cutoff, limit)
 	}
 
-	d := &sqliteDriver{baseDriver{db: db, opts: DriverOpts{SweepBatchSize: 10}}}
+	d := &sqliteDriver{baseDriver{db: execOf(db), opts: DriverOpts{SweepBatchSize: 10}}}
 	reclaimed, err := d.sweep(context.Background(), time.Now(), counting)
 	require.NoError(t, err)
 

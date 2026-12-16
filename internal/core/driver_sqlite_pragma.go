@@ -1,11 +1,9 @@
 package core
 
 import (
+	"context"
 	"fmt"
-	"reflect"
 	"strings"
-
-	"gorm.io/gorm"
 )
 
 // verifySQLitePragmas checks the connection pragmas the serialized claim cannot
@@ -21,8 +19,8 @@ import (
 //
 // It reads pragmas only, so it makes no assumption about the driver or how the
 // connection was opened.
-func verifySQLitePragmas(db *gorm.DB) (inMemory bool, err error) {
-	journalMode, err := sqlitePragma[string](db, "journal_mode")
+func verifySQLitePragmas(ex Executor) (inMemory bool, err error) {
+	journalMode, err := sqlitePragma[string](ex, "journal_mode")
 	if err != nil {
 		return false, fmt.Errorf("%w: reading journal_mode: %w", ErrSQLitePragma, err)
 	}
@@ -34,7 +32,7 @@ func verifySQLitePragmas(db *gorm.DB) (inMemory bool, err error) {
 		)
 	}
 
-	busyTimeout, err := sqlitePragma[int](db, "busy_timeout")
+	busyTimeout, err := sqlitePragma[int](ex, "busy_timeout")
 	if err != nil {
 		return false, fmt.Errorf("%w: reading busy_timeout: %w", ErrSQLitePragma, err)
 	}
@@ -45,7 +43,7 @@ func verifySQLitePragmas(db *gorm.DB) (inMemory bool, err error) {
 		)
 	}
 
-	synchronous, err := sqlitePragma[int](db, "synchronous")
+	synchronous, err := sqlitePragma[int](ex, "synchronous")
 	if err != nil {
 		return false, fmt.Errorf("%w: reading synchronous: %w", ErrSQLitePragma, err)
 	}
@@ -62,43 +60,10 @@ func verifySQLitePragmas(db *gorm.DB) (inMemory bool, err error) {
 }
 
 // sqlitePragma reads a single-valued PRAGMA into a T. name is a constant chosen
-// by the caller, never user input.
-func sqlitePragma[T any](db *gorm.DB, name string) (T, error) {
+// by the caller, never user input. The constructors that check pragmas take no
+// context, so the read runs on a background one.
+func sqlitePragma[T any](ex Executor, name string) (T, error) {
 	var v T
-	err := db.Raw("PRAGMA " + name).Row().Scan(&v)
+	err := ex.QueryRow(context.Background(), "PRAGMA "+name).Scan(&v)
 	return v, err
-}
-
-// sqliteDSN returns the DSN a SQLite dialector was opened with, and whether it
-// could be read. It reads the exported string field DSN, which the dialectors of
-// github.com/glebarez/sqlite and gorm.io/driver/sqlite both declare, through
-// reflection, so the core imports neither driver: a program that uses only
-// PostgreSQL links no SQLite engine.
-//
-// A dialector not named "sqlite", a nil one, or one without such a field (a
-// host's wrapper, say) reports false, and the caller skips the check rather than
-// guess.
-func sqliteDSN(d gorm.Dialector) (string, bool) {
-	if d == nil {
-		return "", false
-	}
-	v := reflect.ValueOf(d)
-	for v.Kind() == reflect.Pointer {
-		if v.IsNil() {
-			return "", false
-		}
-		v = v.Elem()
-	}
-	if v.Kind() != reflect.Struct || d.Name() != "sqlite" {
-		return "", false
-	}
-	field, ok := v.Type().FieldByName("DSN")
-	if !ok || !field.IsExported() || field.Type.Kind() != reflect.String {
-		return "", false
-	}
-	dsn, err := v.FieldByIndexErr(field.Index)
-	if err != nil {
-		return "", false
-	}
-	return dsn.String(), true
 }

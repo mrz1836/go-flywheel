@@ -8,8 +8,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // QueueInfo is one queue's depth, whether an operator has paused it, and its
@@ -49,7 +48,7 @@ type QueueInfo struct {
 // An empty queue name is refused with a *ValidationError naming "queue", and an
 // actor the history can't record with a *ValidationError naming its field, each
 // before anything is written.
-func PauseQueue(ctx context.Context, db *gorm.DB, queue string) error {
+func PauseQueue(ctx context.Context, db Executor, queue string) error {
 	if db == nil {
 		return fmt.Errorf("flywheel: PauseQueue: db is nil")
 	}
@@ -60,8 +59,8 @@ func PauseQueue(ctx context.Context, db *gorm.DB, queue string) error {
 	if queue == "" {
 		return newValidationError("queue", "is required")
 	}
-	err = gormTx(ctx, db, func(ex Executor) error {
-		now := models.ClockFrom(ctx).Now(ctx).UTC()
+	err = inTx(ctx, db, func(ex Executor) error {
+		now := clock.ClockFrom(ctx).Now(ctx).UTC()
 		if err := insertQueueRow(ctx, ex, queue, now); err != nil {
 			return err
 		}
@@ -95,7 +94,7 @@ func PauseQueue(ctx context.Context, db *gorm.DB, queue string) error {
 // Resuming a queue that isn't paused, or that has no row, changes nothing and
 // records nothing. It refuses an empty name and an actor the history can't
 // record as PauseQueue does.
-func ResumeQueue(ctx context.Context, db *gorm.DB, queue string) error {
+func ResumeQueue(ctx context.Context, db Executor, queue string) error {
 	if db == nil {
 		return fmt.Errorf("flywheel: ResumeQueue: db is nil")
 	}
@@ -106,8 +105,8 @@ func ResumeQueue(ctx context.Context, db *gorm.DB, queue string) error {
 	if queue == "" {
 		return newValidationError("queue", "is required")
 	}
-	err = gormTx(ctx, db, func(ex Executor) error {
-		now := models.ClockFrom(ctx).Now(ctx).UTC()
+	err = inTx(ctx, db, func(ex Executor) error {
+		now := clock.ClockFrom(ctx).Now(ctx).UTC()
 		changed, err := updateQueueRow(ctx, ex, queue, "paused_at IS NOT NULL", map[string]any{
 			"paused_at":      nil,
 			"paused_by_type": "",
@@ -153,7 +152,7 @@ func ResumeQueue(ctx context.Context, db *gorm.DB, queue string) error {
 // An empty queue name is refused with a *ValidationError naming "queue", an n
 // below 1 with one naming "max_concurrency", and an actor the history can't
 // record with one naming its field, each before anything is written.
-func SetQueueConcurrency(ctx context.Context, db *gorm.DB, queue string, n *int) error {
+func SetQueueConcurrency(ctx context.Context, db Executor, queue string, n *int) error {
 	if db == nil {
 		return fmt.Errorf("flywheel: SetQueueConcurrency: db is nil")
 	}
@@ -167,8 +166,8 @@ func SetQueueConcurrency(ctx context.Context, db *gorm.DB, queue string, n *int)
 	if n != nil && *n < 1 {
 		return newValidationError("max_concurrency", "must be at least 1")
 	}
-	err = gormTx(ctx, db, func(ex Executor) error {
-		now := models.ClockFrom(ctx).Now(ctx).UTC()
+	err = inTx(ctx, db, func(ex Executor) error {
+		now := clock.ClockFrom(ctx).Now(ctx).UTC()
 		if n != nil {
 			if err := insertQueueRow(ctx, ex, queue, now); err != nil {
 				return err
@@ -214,7 +213,7 @@ func SetQueueConcurrency(ctx context.Context, db *gorm.DB, queue string, n *int)
 // It costs what QueueDepths costs, plus one read of job_queues, which holds a
 // row per queue ever paused. Like QueueDepths it is a sample, not a
 // transaction.
-func ListQueues(ctx context.Context, db *gorm.DB) ([]QueueInfo, error) {
+func ListQueues(ctx context.Context, db Executor) ([]QueueInfo, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: ListQueues: db is nil")
 	}
@@ -222,10 +221,7 @@ func ListQueues(ctx context.Context, db *gorm.DB) ([]QueueInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: ListQueues: %w", err)
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: ListQueues: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	rows, err := queryQueueRows(ctx, ex)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: ListQueues: queue state: %w", err)
@@ -274,11 +270,11 @@ const (
 )
 
 // insertQueueRow creates queue's job_queues row, on ex, unless it has one. A
-// zero now is stamped with the handle's NowFunc (gormNow), as GORM's Create
-// filled a zero UpdatedAt.
+// zero now is stamped with the local wall clock, which is what GORM's Create
+// filled a zero UpdatedAt with by default.
 func insertQueueRow(ctx context.Context, ex Executor, queue string, now time.Time) error {
 	if now.IsZero() {
-		now = gormNow(ex)
+		now = time.Now().Local()
 	}
 	_, err := ex.Exec(ctx, insertQueueRowSQL, queue, now)
 	return err

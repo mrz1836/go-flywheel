@@ -41,11 +41,12 @@ type DB struct {
 type Handle struct {
 	// Exec runs the suite's own statements: its reads, and the caller's writes.
 	// Unless Bind is set, the runtime's writes go through it as well, as
-	// InsertOpts.Exec, BatchOpts.Exec and RunSeed.Exec.
+	// InsertOpts.Exec and BatchOpts.Exec. A seeded run always goes through it,
+	// as SeedRun's database.
 	Exec flywheel.Executor
 	// Bind, when set, routes the runtime's writes instead of Exec. It is for an
-	// adapter the runtime reaches through other options, such as GORM's
-	// InsertOpts.Tx; Exec must then reach the same connection or transaction.
+	// adapter the runtime reaches through other options; Exec must then reach
+	// the same connection or transaction.
 	Bind Binder
 }
 
@@ -166,12 +167,11 @@ func (h Handle) batchOpts(opts flywheel.BatchOpts) flywheel.BatchOpts {
 	return opts
 }
 
-// runSeed routes a seeded run to h.
+// runSeed sets the options of a seeded run on h, through its Binder when it has
+// one. The run itself is written through h.Exec, SeedRun's database.
 func (h Handle) runSeed(seed flywheel.RunSeed) flywheel.RunSeed {
 	if h.Bind != nil {
 		h.Bind.BindSeed(&seed)
-	} else {
-		seed.Exec = h.Exec
 	}
 	return seed
 }
@@ -194,10 +194,9 @@ func (s *suite) insertMany(h Handle, items []flywheel.BatchItem, opts flywheel.B
 	return flywheel.InsertMany(s.ctx, s.Client, items, h.batchOpts(opts))
 }
 
-// seedRun writes one run on h. SeedRun's database argument is nil: the run is
-// routed by the seed's own options.
+// seedRun writes one run on h, through h.Exec.
 func (s *suite) seedRun(h Handle, seed flywheel.RunSeed) (string, error) {
-	return flywheel.SeedRun(s.ctx, nil, h.runSeed(seed))
+	return flywheel.SeedRun(s.ctx, h.Exec, h.runSeed(seed))
 }
 
 // reference inserts a job through the Client with no executor: the row the

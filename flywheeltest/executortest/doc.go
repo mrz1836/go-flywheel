@@ -2,8 +2,8 @@
 //
 // An executor adapter (flywheel.Executor) lets the runtime write jobs and runs
 // through a database layer of the caller's choosing: pgx (pgxexec.Wrap),
-// database/sql (flywheel.WrapSQL), GORM (InsertOpts.Tx and its siblings), or one
-// of your own. [Run] drives an adapter through every behavior the runtime relies
+// database/sql (flywheel.WrapSQL, which a GORM handle's connection pool goes
+// through too), or one of your own. [Run] drives an adapter through every behavior the runtime relies
 // on and fails, naming the behavior, where the adapter differs:
 //
 //   - a job, a batch and a seeded run commit and roll back with the caller's

@@ -20,7 +20,7 @@ func TestExecutorConformancePGXPostgres(t *testing.T) {
 	t.Parallel()
 	executortest.Run(t, func(t *testing.T) executortest.DB {
 		db := flywheeltest.NewPostgresIsolatedDB(t)
-		require.NoError(t, flywheel.InstallIndexes(context.Background(), db))
+		require.NoError(t, flywheel.InstallIndexes(context.Background(), flywheeltest.ExecutorOf(db)))
 		var schema string
 		require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
 		pool, err := pgxpool.New(context.Background(), flywheeltest.WithSearchPath(flywheeltest.RequirePostgresDSN(t), schema))
@@ -28,7 +28,7 @@ func TestExecutorConformancePGXPostgres(t *testing.T) {
 		t.Cleanup(pool.Close)
 		return executortest.DB{
 			Dialect: flywheel.DialectPostgres,
-			Client:  flywheel.NewClient(db),
+			Client:  flywheel.NewClient(flywheeltest.ExecutorOf(db)),
 			Pool:    executortest.Handle{Exec: pgxexec.Wrap(pool)},
 		}
 	})

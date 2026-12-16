@@ -35,9 +35,9 @@ func pgAdapters(t *testing.T, db *gorm.DB) []adapter {
 			require.NoError(t, err)
 			ex := WrapSQL(tx)
 			return adapterTx{
-				opts:  InsertOpts{Exec: ex},
-				batch: BatchOpts{Exec: ex},
-				seed:  RunSeed{Exec: ex},
+				opts:   InsertOpts{Exec: ex},
+				batch:  BatchOpts{Exec: ex},
+				seedDB: ex,
 				write: func(ctx context.Context, id string) error {
 					_, err := tx.ExecContext(ctx, "INSERT INTO "+domainTable+" (id) VALUES ($1)", id)
 					return err
@@ -48,9 +48,9 @@ func pgAdapters(t *testing.T, db *gorm.DB) []adapter {
 		{"pgx stdlib pool", func(t *testing.T) adapterTx {
 			ex := WrapSQL(std)
 			return adapterTx{
-				opts:  InsertOpts{Exec: ex},
-				batch: BatchOpts{Exec: ex},
-				seed:  RunSeed{Exec: ex},
+				opts:   InsertOpts{Exec: ex},
+				batch:  BatchOpts{Exec: ex},
+				seedDB: ex,
 				write: func(ctx context.Context, id string) error {
 					_, err := std.ExecContext(ctx, "INSERT INTO "+domainTable+" (id) VALUES ($1)", id)
 					return err

@@ -223,9 +223,10 @@ migrate, against it: that makes `Migrate` a second migration authority beside yo
 
 ### Moving an existing database onto the files
 
-A database your tool built before the schema files existed — from `Models()`, or from the statements
-earlier releases documented — has the runtime's tables but none of the files recorded in your tool. Move it
-onto them once:
+A database your tool built before the schema files existed — from the runtime's GORM models, or from the
+statements earlier releases documented — has the runtime's tables but none of the files recorded in your
+tool. Your tool takes the schema from those files (`Migrations`, `flywheel schema export`, or `SchemaSQL`
+for a desired state), so move the database onto them once:
 
 1. **Print what it lacks.** `flywheel schema diff`, with a config that points at the database, prints the
    `CREATE TABLE` and `ALTER TABLE … ADD COLUMN` statements that bring its tables to `0001_baseline.sql`,
@@ -593,8 +594,10 @@ without them. The finalize decodes them only when it inserts a row.
 
 ## The read APIs
 
-Every read takes a `context.Context` and the `*gorm.DB` to read through — a replica is fine, except for
-`WaitForJob` — and returns JSON-tagged values. None writes.
+Every read takes a `context.Context` and the `flywheel.Executor` to read through — a pool, or a transaction
+of yours; one on a replica is fine, except for `WaitForJob` — and returns JSON-tagged values. None writes.
+Wrap the pool once ([`DATABASE.md`](DATABASE.md#the-executor) has the adapters for pgx, `database/sql` and
+GORM) and pass the same executor to every read.
 
 Every list read returns at most `MaxReadLimit` (200) rows: `QueryJobs`, `ListChildren`, `ListRunFinishes`,
 `ListJobs`, `ListFinished`, `ListRunning`, `SlowRuns`, `RecentFailures`, `ListRuns`, `ListAudit`,
@@ -648,7 +651,7 @@ paused or inactive schedule is listed as if it ran.
 one primary-key read at once, then every 500 ms doubling to 5 s. `ctx` is the only bound; at the deadline
 it returns the last view and an error naming the state the job was still in. A missing job returns
 `ErrJobNotFound` at once. `WaitForJobWithOptions` takes `WaitOpts{PollInterval, MaxPollInterval, States}`.
-Wait on the primary, or the handle the job was written through: a lagging replica reads a job enqueued
+Wait on the primary, or the executor the job was written through: a lagging replica reads a job enqueued
 (or named by a collision) a moment ago as missing, and the wait returns `ErrJobNotFound` for work that
 exists — which breaks enqueue-or-join.
 
@@ -967,9 +970,10 @@ repeats an entry. An entry is stamped in the transaction that writes it, so a fe
 few seconds from now (`Until`) never misses a late batch's entries.
 
 **`WithAuditHook(ctx, hook)`** — runs your function on the control's transaction after it writes its
-entries, with those entries, so a record of your own (an application audit log) commits or rolls back
-with the change; the hook's error rolls the control back and is returned. A host that already wraps each
-control in a transaction of its own and writes its record there needs no hook.
+entries, with those entries and an executor on that transaction, so a record of your own (an application
+audit log) written through it commits or rolls back with the change; the hook's error rolls the control back
+and is returned. A host that already wraps each control in a transaction of its own, and hands the control
+that transaction, writes its record there and needs no hook.
 
 **Retention.** Entries outlive the jobs they name: retention and deletes of jobs keep them.
 `SchedulerConfig.AuditRetention` prunes entries older than it on the retention cadence, and

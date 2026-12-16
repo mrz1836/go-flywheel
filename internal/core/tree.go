@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-
-	"gorm.io/gorm"
 )
 
 // defaultChildrenLimit is a ListChildren page when Limit is not positive.
@@ -39,7 +37,7 @@ type ListChildrenParams struct {
 // when another page exists, continues the same parent's listing. Before any
 // statement runs, it returns a *ValidationError for an unknown state (states)
 // and for a cursor it did not issue (cursor).
-func ListChildren(ctx context.Context, db *gorm.DB, parentJobID string, p ListChildrenParams) (JobPage, error) {
+func ListChildren(ctx context.Context, db Executor, parentJobID string, p ListChildrenParams) (JobPage, error) {
 	for _, s := range p.States {
 		if !s.Valid() {
 			return JobPage{}, newValidationError("states", fmt.Sprintf("%q is not a job state", s))
@@ -54,10 +52,7 @@ func ListChildren(ctx context.Context, db *gorm.DB, parentJobID string, p ListCh
 		after = id
 	}
 	limit := readLimit(p.Limit, defaultChildrenLimit)
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return JobPage{}, fmt.Errorf("flywheel: list children: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 
 	var a sqlArgs
 	where := append(jobFilterConds(&a, JobQuery{States: p.States}, dialectOf(ex)),
@@ -158,11 +153,8 @@ type JobTreeResult struct {
 // That is at most three statements a level, each bounded by the budget and
 // served by jobs_parent_state, so a fan-out of any width costs what the bounds
 // allow and never more.
-func JobTree(ctx context.Context, db *gorm.DB, rootJobID string, p JobTreeParams) (JobTreeResult, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return JobTreeResult{}, fmt.Errorf("flywheel: job tree: %w", err)
-	}
+func JobTree(ctx context.Context, db Executor, rootJobID string, p JobTreeParams) (JobTreeResult, error) {
+	ex := withSQLiteTimes(db)
 	root, err := findJobView(ctx, ex, rootJobID)
 	if errors.Is(err, ErrJobNotFound) {
 		return JobTreeResult{}, ErrJobNotFound

@@ -2,33 +2,9 @@ package core
 
 import (
 	"context"
-	"database/sql/driver"
 	"fmt"
 	"time"
-
-	"gorm.io/gorm"
 )
-
-// Models returns the runtime's row structs, for a GORM-based schema loader. They
-// declare the same tables and columns as the schema files Migrate applies; a
-// test holds the two equal on both dialects.
-//
-// Deprecated: a host whose migration tool owns the schema applies the schema
-// files instead: Migrations returns them for any tool that reads SQL files, and
-// SchemaSQL the whole schema for a tool that compares a desired state. A
-// database a loader built from Models reaches the files with SchemaDiff. Models
-// is removed with the GORM-based API.
-func Models() []any {
-	return []any{
-		&jobRow{}, &jobRunRow{}, &jobPeriodicRow{},
-		&limiterBucketRow{}, &limiterHoldRow{},
-		&jobRunFinishRow{}, &jobStatsHourlyRow{}, &jobStatsProgressRow{},
-		&jobAuditRow{}, &jobKindRow{},
-		&jobErrorGroupHourlyRow{}, &jobQueueSampleRow{},
-		&jobNodeRow{}, &jobQueueRow{},
-		&jobRunLogRow{},
-	}
-}
 
 // Migrate is the library-owned install: it brings up the runtime's tables — the
 // three job tables (jobs, job_runs, job_periodics), the two limiter tables
@@ -98,9 +74,9 @@ func Models() []any {
 // files not yet recorded. A database an earlier release installed, which has the
 // tables but no job_schema_migrations, is adopted: see MigrateWithOptions.
 //
-// The indexes it applies are IndexSet(db.Name()), in that order, through the
-// same apply path [InstallIndexes] uses, and the storage parameters are
-// StorageParameterSet(db.Name()) through the path [InstallStorageParameters]
+// The indexes it applies are IndexSet for db's dialect, in that order, through
+// the same apply path [InstallIndexes] uses, and the storage parameters are
+// StorageParameterSet for it, through the path [InstallStorageParameters]
 // uses. On PostgreSQL those tune the jobs table for its update rate; on SQLite
 // there are none to apply.
 //
@@ -117,7 +93,7 @@ func Models() []any {
 // MigrateOpts.Reconcile for the lock that takes.
 //
 // Migrate is MigrateWithOptions(db, MigrateOpts{}).
-func Migrate(db *gorm.DB) error {
+func Migrate(db Executor) error {
 	return MigrateWithOptions(db, MigrateOpts{})
 }
 
@@ -208,16 +184,20 @@ type MigrateOpts struct {
 //
 // # Concurrent callers
 //
-// On PostgreSQL the whole migration runs on one connection holding a
+// On PostgreSQL, handed an executor that can lend it a connection (a
+// ConnPinner, as WrapSQL over a *sql.DB and pgxexec.Wrap over a *pgxpool.Pool
+// are), the whole migration runs on one pinned connection holding a
 // session-level advisory lock scoped to the target schema (see
 // withMigrationLock), so two processes migrating the same schema at once — two
 // `flywheel serve` instances starting together — run one after the other: the
 // second finds the schema current and does nothing. Without it both would race
-// the same CREATE TABLE and one would fail with a duplicate-object error. SQLite
+// the same CREATE TABLE and one would fail with a duplicate-object error. Handed
+// any other executor, such as a transaction, Migrate runs without the lock, and
+// serializing concurrent migrations is the caller's to arrange. SQLite
 // has a single writer and takes no lock: two processes installing or adopting
 // one database at the same moment can fail one of them on a table or column the
 // other just added, and its retry finds the work done.
-func MigrateWithOptions(db *gorm.DB, opts MigrateOpts) error {
+func MigrateWithOptions(db Executor, opts MigrateOpts) error {
 	if db == nil {
 		return fmt.Errorf("flywheel: Migrate: db is nil")
 	}
@@ -227,7 +207,8 @@ func MigrateWithOptions(db *gorm.DB, opts MigrateOpts) error {
 		return fmt.Errorf("flywheel: Migrate: %w", err)
 	}
 	ctx := context.Background()
-	if err := withMigrationLock(ctx, db, func(conn *gorm.DB) error {
+	ex := withSQLiteTimes(db)
+	if err := withMigrationLock(ctx, ex, func(conn Executor) error {
 		return migrateSchema(ctx, conn, opts)
 	}); err != nil {
 		return fmt.Errorf("flywheel: Migrate: %w", err)
@@ -245,22 +226,18 @@ func MigrateWithOptions(db *gorm.DB, opts MigrateOpts) error {
 // table or column that was dropped by hand, which is what ErrSchemaOutdated
 // tells an operator to run Migrate for. On an up-to-date database it is one
 // catalog read: no transaction, no DDL and no write. Every statement runs on
-// db, the connection the caller pinned and locked.
-func migrateSchema(ctx context.Context, db *gorm.DB, opts MigrateOpts) error {
-	ex, err := bridgeGORM(db)
-	if err != nil {
+// ex, the connection the caller pinned and locked.
+func migrateSchema(ctx context.Context, ex Executor, opts MigrateOpts) error {
+	if err := applySchemaFiles(ctx, ex, txEach(ex), opts.LockTimeout); err != nil {
 		return err
 	}
-	if err := applySchemaFiles(ctx, ex, gormEach(db), opts.LockTimeout); err != nil {
+	if err := fillSchemaGaps(ctx, ex, txEach(ex), opts.LockTimeout); err != nil {
 		return err
 	}
-	if err := fillSchemaGaps(ctx, ex, gormEach(db), opts.LockTimeout); err != nil {
+	if err := applyStorageParameters(ctx, ex, opts.LockTimeout); err != nil {
 		return err
 	}
-	if err := applyStorageParameters(ctx, db, opts.LockTimeout); err != nil {
-		return err
-	}
-	return applyIndexes(ctx, db, IndexOpts(opts))
+	return applyIndexes(ctx, ex, IndexOpts(opts))
 }
 
 // migrationLockClass is the first key of the advisory lock that serializes
@@ -276,9 +253,10 @@ const migrationLockClass = 0x666c796d
 const migrationLockPoll = 100 * time.Millisecond
 
 // withMigrationLock runs fn on one pinned connection while holding the
-// migration advisory lock for db's current schema, on PostgreSQL. SQLite, and a
-// db that is already a transaction (its caller owns the serialization), run fn
-// against db directly.
+// migration advisory lock for ex's current schema, on PostgreSQL, when ex is a
+// ConnPinner. SQLite, and any other executor (a transaction, whose caller owns
+// the serialization, or one that cannot lend a connection), run fn against ex
+// directly.
 //
 // Three details make it safe:
 //
@@ -292,65 +270,49 @@ const migrationLockPoll = 100 * time.Millisecond
 //     and the owner would wait on each other until PostgreSQL broke the deadlock
 //     by failing one. Between attempts the waiter holds no snapshot at all.
 //   - The lock is session-scoped, so it outlives fn's own transactions. It is
-//     released explicitly, and then the connection is discarded rather than
-//     returned to the pool, which ends the session — so even a failed release
-//     cannot leave a pooled connection holding the lock and blocking every later
-//     migration of the schema. Discarding it matters for a second reason: the
-//     driver caches each statement's plan per connection, and a `SELECT *` this
-//     connection prepared before an ALTER TABLE added columns would fail the next
-//     time it ran there ("cached plan must not change result type").
-func withMigrationLock(ctx context.Context, db *gorm.DB, fn func(conn *gorm.DB) error) (err error) {
-	if db.Name() != "postgres" {
-		return fn(db)
+//     released explicitly, and then the connection is closed rather than
+//     returned to the pool (PinnedConn.Close), which ends the session — so even
+//     a failed release cannot leave a pooled connection holding the lock and
+//     blocking every later migration of the schema. Closing it matters for a
+//     second reason: the driver caches each statement's plan per connection, and
+//     a `SELECT *` this connection prepared before an ALTER TABLE added columns
+//     would fail the next time it ran there ("cached plan must not change result
+//     type").
+func withMigrationLock(ctx context.Context, ex Executor, fn func(conn Executor) error) (err error) {
+	pinner, ok := ex.(ConnPinner)
+	if !ok || dialectOf(ex) != DialectPostgres {
+		return fn(ex)
 	}
-	if _, inTx := db.Statement.ConnPool.(gorm.TxCommitter); inTx {
-		return fn(db)
-	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		return fmt.Errorf("migration lock: %w", err)
-	}
-	conn, err := sqlDB.Conn(ctx)
+	conn, err := pinner.PinConn(ctx)
 	if err != nil {
 		return fmt.Errorf("migration lock: pin connection: %w", err)
 	}
-	defer func() {
-		// Discard, never pool: see the doc comment. Returning driver.ErrBadConn
-		// from Raw is database/sql's way to close a connection instead of reusing it.
-		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		_ = conn.Close()
-	}()
+	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
 
-	// A fresh session whose statements all go to the pinned connection. NewDB
-	// gives every call from it a clean statement, and Context clones the
-	// statement first, so the caller's handle is never touched.
-	pinned := db.Session(&gorm.Session{NewDB: true, Context: ctx})
-	pinned.Statement.ConnPool = conn
-
-	if err := acquireMigrationLock(ctx, pinned); err != nil {
+	if err := acquireMigrationLock(ctx, conn); err != nil {
 		return err
 	}
 	defer func() {
-		// Release before the connection is discarded, so the next migration can
-		// take the lock at once rather than when the server notices the session
-		// ended. A failed release is no leak — the discard ends the session — so
-		// it fails the migration only when nothing else did.
-		unlockErr := pinned.Exec(`SELECT pg_advisory_unlock(?, hashtext(COALESCE(current_schema(), '')))`,
-			migrationLockClass).Error
+		// Release before the connection is closed, so the next migration can take
+		// the lock at once rather than when the server notices the session ended.
+		// A failed release is no leak — closing the connection ends the session —
+		// so it fails the migration only when nothing else did.
+		_, unlockErr := conn.Exec(context.WithoutCancel(ctx),
+			`SELECT pg_advisory_unlock($1, hashtext(COALESCE(current_schema(), '')))`, migrationLockClass)
 		if err == nil && unlockErr != nil {
 			err = fmt.Errorf("migration lock: release: %w", unlockErr)
 		}
 	}()
-	return fn(pinned)
+	return fn(conn)
 }
 
 // acquireMigrationLock polls pg_try_advisory_lock until it takes the migration
 // lock or ctx ends. See withMigrationLock for why it never blocks in the server.
-func acquireMigrationLock(ctx context.Context, conn *gorm.DB) error {
+func acquireMigrationLock(ctx context.Context, conn Executor) error {
 	for {
 		var got bool
-		if err := conn.Raw(`SELECT pg_try_advisory_lock(?, hashtext(COALESCE(current_schema(), '')))`,
-			migrationLockClass).Scan(&got).Error; err != nil {
+		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1, hashtext(COALESCE(current_schema(), '')))`,
+			migrationLockClass).Scan(&got); err != nil {
 			return fmt.Errorf("migration lock: acquire: %w", err)
 		}
 		if got {
@@ -364,15 +326,15 @@ func acquireMigrationLock(ctx context.Context, conn *gorm.DB) error {
 	}
 }
 
-// withLockTimeout runs fn against db directly, or — on PostgreSQL with a positive
-// timeout — inside a transaction that scopes the timeout with SET LOCAL, so it
-// can never leak onto a pooled connection another caller reuses.
-func withLockTimeout(db *gorm.DB, timeout time.Duration, fn func(tx *gorm.DB) error) error {
-	if timeout <= 0 || db.Name() != "postgres" {
-		return fn(db)
+// withLockTimeout runs fn against ex directly, or — on PostgreSQL with a positive
+// timeout — inside a transaction (inTx) that scopes the timeout with SET LOCAL,
+// so it can never leak onto a pooled connection another caller reuses.
+func withLockTimeout(ctx context.Context, ex Executor, timeout time.Duration, fn func(tx Executor) error) error {
+	if timeout <= 0 || dialectOf(ex) != DialectPostgres {
+		return fn(ex)
 	}
-	return db.Transaction(func(tx *gorm.DB) error {
-		if err := setLocalLockTimeout(tx, timeout); err != nil {
+	return inTx(ctx, ex, func(tx Executor) error {
+		if err := setLocalLockTimeout(ctx, tx, timeout); err != nil {
 			return err
 		}
 		return fn(tx)

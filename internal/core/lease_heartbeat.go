@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // attemptHooks are what one attempt hands its heartbeat beside the claim.
@@ -222,7 +222,7 @@ func retryInterval(interval time.Duration) time.Duration {
 // a job whose worker is perfectly healthy. A *lost* claim is — there is nothing
 // left to renew, and retrying would only repeat the warning.
 func (r *Runner) renewOnce(ctx context.Context, raw RawJob, runID string, interval time.Duration) (renewal, time.Time) {
-	renewedAt := models.ClockFrom(ctx).Now(ctx)
+	renewedAt := clock.ClockFrom(ctx).Now(ctx)
 	// Renew to now+lease rather than leased_until+lease: a heartbeat that stalled
 	// and then caught up must not be able to bank a lease far into the future.
 	expiresAt := renewedAt.Add(r.cfg.LeaseDuration)
@@ -271,7 +271,7 @@ func (r *Runner) renewLeaseBounded(
 	ctx context.Context, raw RawJob, expiresAt time.Time, interval time.Duration,
 ) (bool, error) {
 	_, isSQLiteDriver := r.cfg.Driver.(*sqliteDriver)
-	isSQLite := isSQLiteDriver || (r.cfg.DB != nil && r.cfg.DB.Name() == "sqlite")
+	isSQLite := isSQLiteDriver || (r.cfg.DB != nil && dialectOf(r.cfg.DB) == DialectSQLite)
 	if !isSQLite && interval > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, interval-interval/10)
@@ -294,10 +294,7 @@ func (r *Runner) writeProgress(ctx context.Context, raw RawJob, runID string, si
 	if !ok {
 		return
 	}
-	ex, err := bridgeGORM(r.cfg.DB)
-	if err == nil {
-		_, err = ex.Exec(ctx, writeProgressSQL, jsonOrNull(value), at.UTC(), runID)
-	}
+	_, err := r.cfg.DB.Exec(ctx, writeProgressSQL, jsonOrNull(value), at.UTC(), runID)
 	if err != nil {
 		r.cfg.Logger.WarnContext(ctx, "jobs: progress write failed",
 			slog.String("job_id", raw.ID), slog.String("run_id", runID), slog.String("error", err.Error()))
@@ -327,10 +324,7 @@ func (r *Runner) cancelIfJobCancelled(
 	ctx context.Context, raw RawJob, runID string, cancelWork context.CancelCauseFunc, warn bool,
 ) (answered, cancelled bool) {
 	var state string
-	ex, err := bridgeGORM(r.cfg.DB)
-	if err == nil {
-		err = ex.QueryRow(ctx, liveJobStateSQL, raw.ID).Scan(&state)
-	}
+	err := r.cfg.DB.QueryRow(ctx, liveJobStateSQL, raw.ID).Scan(&state)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return true, false

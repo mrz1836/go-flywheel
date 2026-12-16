@@ -964,12 +964,9 @@ file:/path/to/app.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragm
 | `busy_timeout(5000)` | Absorbs the brief claim lock instead of failing immediately with `SQLITE_BUSY`. **Required.** |
 | `synchronous(NORMAL)` | A committed outcome survives a crash. `OFF` risks losing committed job state on power loss and is **rejected**; `NORMAL` or `FULL` are safe. |
 | `foreign_keys(1)` | A host foreign key onto `job_runs` is unenforced without it. The runtime declares none, so this is **warned about, not required** — set it if your schema has such an FK. |
-| `_txlock=immediate` | The claim's write lock is taken up front. Without it the transaction starts deferred and can hit `SQLITE_BUSY` upgrading to a write mid-claim, even against a single writer. It is a DSN parameter `PRAGMA` cannot report, so the check **warns** when the DSN lacks it rather than failing. |
+| `_txlock=immediate` | The claim's write lock is taken up front. Without it the transaction starts deferred and can hit `SQLITE_BUSY` upgrading to a write mid-claim, even against a single writer. **Required.** It is a DSN parameter no `PRAGMA` reports, and the check runs through the executor, which can't read the DSN, so it neither sees the parameter nor warns when it is missing. |
 
-**Where the `_txlock` warning reads the DSN.** The check reads it from the `DSN` field of the dialector
-the connection was opened with, which `github.com/glebarez/sqlite` and `gorm.io/driver/sqlite` both
-have. With a dialector it can't read, such as one your code wraps around the driver's, the check stays
-silent, so confirm `_txlock=immediate` in that DSN yourself.
+**Confirm `_txlock=immediate` in your DSN yourself:** nothing checks it for you.
 
 **The single-writer constraint.** SQLite serializes writers and has no `SKIP LOCKED`, so the runtime's
 SQLite driver is correct only at `Concurrency: 1` — `NewRunner` enforces this with

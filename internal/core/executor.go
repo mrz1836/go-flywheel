@@ -3,14 +3,12 @@ package core
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
-
-	"gorm.io/gorm"
 )
 
 // Dialect names the SQL dialect an Executor speaks.
@@ -100,6 +98,33 @@ type TxExecutor interface {
 	Rollback(ctx context.Context) error
 }
 
+// ConnPinner is the optional Executor capability of a connection pool that can
+// lend one of its connections for a caller's sole use.
+//
+// Migrate uses it on PostgreSQL: it holds the migration's session-level advisory
+// lock on the lent connection and runs every statement there, so two processes
+// migrating one schema at once run one after the other. WrapSQL over a *sql.DB
+// and pgxexec.Wrap over a *pgxpool.Pool implement it. Handed any other executor,
+// Migrate runs without the lock: on a transaction, its caller serializes; on an
+// adapter of your own, implement ConnPinner to get the lock.
+type ConnPinner interface {
+	// PinConn takes one connection from the pool. The caller must Close it.
+	PinConn(ctx context.Context) (PinnedConn, error)
+}
+
+// PinnedConn is one connection a ConnPinner lent. Every statement run through
+// it, and every transaction it begins, uses that connection.
+//
+// Close ends the connection instead of returning it to the pool, so nothing the
+// caller left on its session (a lock, a setting, a cached statement plan)
+// reaches another caller.
+type PinnedConn interface {
+	Executor
+	Beginner
+	// Close ends the connection. Calling it again does nothing.
+	Close(ctx context.Context) error
+}
+
 // dialectOf returns the dialect an executor speaks: its own, else PostgreSQL.
 func dialectOf(e Executor) Dialect {
 	if p, ok := e.(DialectProvider); ok {
@@ -151,7 +176,9 @@ func dialectFromDriverName(name string) Dialect {
 //
 // A *sql.DB or *sql.Conn — anything that can begin a transaction — is also a
 // Beginner, so InsertMany and SeedRun handed one write each chunk, or a run and
-// its finish entry, in a transaction of their own. A *sql.Tx is not.
+// its finish entry, in a transaction of their own. A *sql.Tx is not. Over a
+// *sql.DB it is also a ConnPinner, so Migrate can hold its PostgreSQL lock on
+// one of the pool's connections.
 //
 // The dialect is detected once, here, from the driver of a *sql.DB; any other
 // conn is PostgreSQL unless WithDialect says otherwise. A transaction a Beginner
@@ -171,7 +198,11 @@ func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
 		e.dialect = DialectPostgres
 	}
 	if b, ok := conn.(sqlBeginner); ok {
-		return &sqlPool{sqlExecutor: e, beginner: b}
+		pool := &sqlPool{sqlExecutor: e, beginner: b}
+		if db, ok := conn.(*sql.DB); ok {
+			return &sqlDBPool{sqlPool: pool, db: db}
+		}
+		return pool
 	}
 	return e
 }
@@ -202,6 +233,47 @@ func (p *sqlPool) Begin(ctx context.Context) (TxExecutor, error) {
 		return nil, err
 	}
 	return &sqlTx{sqlExecutor: &sqlExecutor{conn: tx, dialect: p.dialect}, tx: tx}, nil
+}
+
+// sqlDBPool is the database/sql adapter over a *sql.DB: a Beginner that can
+// also lend one of its connections.
+type sqlDBPool struct {
+	*sqlPool
+
+	db *sql.DB
+}
+
+// PinConn implements ConnPinner.
+func (p *sqlDBPool) PinConn(ctx context.Context) (PinnedConn, error) {
+	return pinSQLConn(ctx, p.db, p.dialect)
+}
+
+// pinSQLConn takes one connection from db and wraps it in the dialect d.
+func pinSQLConn(ctx context.Context, db *sql.DB, d Dialect) (PinnedConn, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pool := &sqlPool{sqlExecutor: &sqlExecutor{conn: conn, dialect: d}, beginner: conn}
+	return &sqlPinnedConn{sqlPool: pool, conn: conn}, nil
+}
+
+// sqlPinnedConn is one connection a *sql.DB lent.
+type sqlPinnedConn struct {
+	*sqlPool
+
+	conn *sql.Conn
+}
+
+// Close implements PinnedConn. Returning driver.ErrBadConn from Raw is
+// database/sql's way to close a connection instead of returning it to the
+// pool; a connection already closed has nothing left to do.
+func (p *sqlPinnedConn) Close(context.Context) error {
+	err := p.conn.Raw(func(any) error { return driver.ErrBadConn })
+	if err == nil || errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) {
+		return nil
+	}
+	return err
 }
 
 // sqlTx is a transaction a sqlPool began.
@@ -260,95 +332,6 @@ type errRow struct{ err error }
 
 // Scan returns the error.
 func (r errRow) Scan(...any) error { return r.err }
-
-// bridgeGORM is the internal bridge from a *gorm.DB — a pool or a transaction —
-// to an Executor. It runs statements on the handle's connection pool, bypassing
-// GORM's callbacks, so they join the handle's transaction exactly as GORM's own
-// would. It fails when the handle's pool is not one database/sql can drive.
-//
-// It is never a Beginner, even on a pool: a caller that needs a transaction on a
-// GORM handle opens it through GORM (gormTx), so GORM's own bookkeeping for it
-// stays right. On SQLite it comes wrapped by withSQLiteTimes, as every executor
-// the core receives does. It remembers db, which gormHandleOf returns.
-func bridgeGORM(db *gorm.DB) (Executor, error) {
-	pool, ok := db.Statement.ConnPool.(SQLConn)
-	if !ok {
-		return nil, fmt.Errorf("jobs: the gorm handle's connection pool (%T) cannot run plain statements", db.Statement.ConnPool)
-	}
-	d := DialectPostgres
-	if db.Name() == "sqlite" {
-		d = DialectSQLite
-	}
-	return withSQLiteTimes(&gormBridge{sqlExecutor: &sqlExecutor{conn: pool, dialect: d}, db: db}), nil
-}
-
-// BridgeGORM returns the executor the runtime runs a GORM handle's statements
-// on (bridgeGORM): its statements go to db's connection pool, bypassing GORM's
-// callbacks, join db's transaction when db is one, and bind times as text on
-// SQLite. It never begins a transaction of its own.
-//
-// It exists for go-flywheel's own packages outside the core, such as the node
-// registry, which reach the core only through its exported names. Being under
-// internal/, it is out of reach of every other module, and the root package
-// does not forward it.
-func BridgeGORM(db *gorm.DB) (Executor, error) { return bridgeGORM(db) }
-
-// gormBridge is the executor bridgeGORM returns: the database/sql adapter over
-// a GORM handle's connection pool, holding the handle it came from.
-type gormBridge struct {
-	*sqlExecutor
-
-	db *gorm.DB
-}
-
-// gormHandleOf returns the GORM handle an executor from bridgeGORM runs on, and
-// false for any other executor. It looks through the SQLite time wrapper.
-//
-// Inside gormTx the handle is the transaction's own, so a statement GORM runs on
-// it joins the executor's transaction, commits with it and rolls back with it.
-// Code that runs plain SQL uses it to call code that still takes a *gorm.DB.
-func gormHandleOf(ex Executor) (*gorm.DB, bool) {
-	if s, ok := ex.(*sqliteTimes); ok {
-		ex = s.ex
-	}
-	b, ok := ex.(*gormBridge)
-	if !ok {
-		return nil, false
-	}
-	return b.db, true
-}
-
-// gormNow returns the time GORM stamps updated_at with when a column set on a
-// model that has the column leaves it out: the NowFunc of the handle ex runs on
-// (gormHandleOf), or, for an executor that is not a GORM bridge, the local wall
-// clock, which is GORM's own default NowFunc. A statement moved off GORM that
-// relied on that stamp writes it explicitly with this value, so the stamp keeps
-// its source of time, which is not the context's clock.
-func gormNow(ex Executor) time.Time {
-	if db, ok := gormHandleOf(ex); ok && db.NowFunc != nil {
-		return db.NowFunc()
-	}
-	return time.Now().Local()
-}
-
-// gormTx runs fn in a transaction GORM opens on db, handing fn an executor on
-// that transaction, and commits when fn returns nil or rolls back when it
-// returns an error.
-//
-// On a pool it is a BEGIN through the pool's own BeginTx, so a SQLite DSN's
-// _txlock=immediate applies as it does to any GORM transaction. Inside a
-// caller's transaction it is a SAVEPOINT, so a failing fn rolls back only its
-// own statements and leaves the caller's transaction usable. Every statement
-// runs on ctx: pass a context without cancellation for work that must finish.
-func gormTx(ctx context.Context, db *gorm.DB, fn func(Executor) error) error {
-	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		ex, err := bridgeGORM(tx)
-		if err != nil {
-			return err
-		}
-		return fn(ex)
-	})
-}
 
 // The oldest SQLite with RETURNING.
 const sqliteMinMajor, sqliteMinMinor = 3, 35

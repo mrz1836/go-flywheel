@@ -51,7 +51,7 @@ func assertMigrateOfACurrentSchemaRunsNoDDL(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	rec := &ddlRecorder{Interface: logger.Default.LogMode(logger.Silent)}
 	session := db.Session(&gorm.Session{Logger: rec})
-	require.NoError(t, MigrateWithOptions(session, MigrateOpts{Concurrently: true}))
+	require.NoError(t, MigrateWithOptions(execOf(session), MigrateOpts{Concurrently: true}))
 	assert.Empty(t, rec.statements(), "a Migrate of an up-to-date schema issues no DDL")
 }
 
@@ -60,6 +60,6 @@ func assertMigrateOfACurrentSchemaRunsNoDDL(t *testing.T, db *gorm.DB) {
 func TestMigrateOfACurrentSchemaRunsNoDDL(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(execOf(db)))
 	assertMigrateOfACurrentSchemaRunsNoDDL(t, db)
 }

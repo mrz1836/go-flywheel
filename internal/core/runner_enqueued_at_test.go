@@ -81,11 +81,11 @@ func assertEnqueuedAtIsInsertTime(t *testing.T, db *gorm.DB, tc enqueuedAtCase, 
 	reg := NewRegistry()
 	Register(reg, w)
 
-	id, err := Insert(ctx, NewClient(db), enqueuedAtArgs{V: tc.name}, tc.opts())
+	id, err := Insert(ctx, NewClient(execOf(db)), enqueuedAtArgs{V: tc.name}, tc.opts())
 	require.NoError(t, err)
 	runToIdle(t, ctx, build(reg))
 
-	view, err := FindJob(ctx, db, id)
+	view, err := FindJob(ctx, execOf(db), id)
 	require.NoError(t, err)
 	var row jobRow
 	require.NoError(t, db.Where("id = ?", id).First(&row).Error)

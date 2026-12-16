@@ -36,8 +36,8 @@ func (w *pgConcurrentWorker) Work(_ context.Context, _ *Job[pgConcurrentArgs]) (
 func newPostgresRunner(t *testing.T, db *gorm.DB, reg *Registry, concurrency int) *Runner {
 	t.Helper()
 	runner, err := NewRunner(RunnerConfig{
-		DB:            db,
-		Driver:        NewPostgresDriver(db),
+		DB:            execOf(db),
+		Driver:        NewPostgresDriver(execOf(db)),
 		Registry:      reg,
 		Queues:        []string{"default", "periodic"},
 		ExecutorClass: "local",
@@ -68,7 +68,7 @@ func TestRunnerPGSkipLockedConcurrency(t *testing.T) {
 
 	const totalJobs = 100
 	for i := range totalJobs {
-		_, err := Insert(context.Background(), NewClient(db),
+		_, err := Insert(context.Background(), NewClient(execOf(db)),
 			pgConcurrentArgs{V: fmt.Sprintf("v%d", i)}, InsertOpts{})
 		require.NoError(t, err)
 	}
@@ -110,7 +110,7 @@ func TestRunnerPGUniqueKeyRaceOneWins(t *testing.T) {
 	for range goroutines {
 		go func() {
 			defer wg.Done()
-			_, err := Insert(context.Background(), NewClient(db),
+			_, err := Insert(context.Background(), NewClient(execOf(db)),
 				pgConcurrentArgs{V: "race"}, InsertOpts{UniqueKey: "racing"})
 			switch {
 			case err == nil:
@@ -144,7 +144,7 @@ func TestRunnerPGLeaseExpiryReclaimsJob(t *testing.T) {
 	Register(reg, worker)
 	runner := newPostgresRunner(t, db, reg, 1)
 
-	id, err := Insert(context.Background(), NewClient(db),
+	id, err := Insert(context.Background(), NewClient(execOf(db)),
 		pgConcurrentArgs{V: "stuck"}, InsertOpts{})
 	require.NoError(t, err)
 
@@ -166,8 +166,8 @@ func TestRunnerPGLeaseExpiryReclaimsJob(t *testing.T) {
 	// The sweep's reclaim grace is off: the lease expired a minute ago and the
 	// test wants the reclaim itself, not the grace's wait.
 	sched, err := NewSchedulerWithConfig(SchedulerConfig{
-		DB: db, Client: NewClient(db),
-		Driver: NewPostgresDriverWithOptions(db, DriverOpts{ReclaimGrace: -1}),
+		DB: execOf(db), Client: NewClient(execOf(db)),
+		Driver: NewPostgresDriverWithOptions(execOf(db), DriverOpts{ReclaimGrace: -1}),
 	})
 	require.NoError(t, err)
 	reclaimed, err := sched.Sweep(context.Background())
@@ -241,7 +241,7 @@ func TestRunnerPGFanOutAtomicityNoDoubleDispatch(t *testing.T) {
 	Register(reg, parent)
 	Register(reg, child)
 
-	_, err := Insert(context.Background(), NewClient(db),
+	_, err := Insert(context.Background(), NewClient(execOf(db)),
 		pgFanOutArgs{Children: children}, InsertOpts{})
 	require.NoError(t, err)
 

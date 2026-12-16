@@ -8,7 +8,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // defaultReconcileInterval is the cadence of the declared-periodic reconcile when
@@ -253,10 +253,7 @@ func (s *Scheduler) reconcilePeriodics(ctx context.Context, skip map[string]stru
 	if len(slugs) == 0 {
 		return 0, nil
 	}
-	ex, err := bridgeGORM(s.db)
-	if err != nil {
-		return 0, fmt.Errorf("jobs: reconcile periodics: %w", err)
-	}
+	ex := withSQLiteTimes(s.db)
 	present, err := presentPeriodicSlugs(ctx, ex, slugs)
 	if err != nil {
 		return 0, fmt.Errorf("jobs: reconcile periodics: %w", err)
@@ -266,7 +263,7 @@ func (s *Scheduler) reconcilePeriodics(ctx context.Context, skip map[string]stru
 		exists[slug] = struct{}{}
 	}
 
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	created := 0
 	var errs []error
 	for _, spec := range specs {

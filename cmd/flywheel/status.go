@@ -118,19 +118,19 @@ func renderStatusOnce(ctx context.Context, w io.Writer, db *gorm.DB, cfg *Config
 // by-state overview, the schedules, and the recent failures within the window
 // ending at now.
 func gatherStatus(ctx context.Context, db *gorm.DB, cfg *Config, now time.Time) (statusReport, error) {
-	health, err := flywheel.SampleQueueHealth(ctx, db)
+	health, err := flywheel.SampleQueueHealth(ctx, executorOf(db))
 	if err != nil {
 		return statusReport{}, err
 	}
-	overview, err := flywheel.Overview(ctx, db, flywheel.OverviewParams{})
+	overview, err := flywheel.Overview(ctx, executorOf(db), flywheel.OverviewParams{})
 	if err != nil {
 		return statusReport{}, err
 	}
-	schedules, err := flywheel.ListPeriodics(ctx, db)
+	schedules, err := flywheel.ListPeriodics(ctx, executorOf(db))
 	if err != nil {
 		return statusReport{}, err
 	}
-	failures, err := flywheel.RecentFailures(ctx, db, flywheel.RecentFailuresParams{Since: now.Add(-statusFailureWindow)})
+	failures, err := flywheel.RecentFailures(ctx, executorOf(db), flywheel.RecentFailuresParams{Since: now.Add(-statusFailureWindow)})
 	if err != nil {
 		return statusReport{}, err
 	}

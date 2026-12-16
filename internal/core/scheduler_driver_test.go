@@ -32,10 +32,10 @@ func (d *countingDriver) Sweep(ctx context.Context, now time.Time) (int, error) 
 func TestSchedulerSweepRoutesThroughTheInjectedDriver(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	counting := &countingDriver{Driver: NewSQLiteDriver(db)}
+	counting := &countingDriver{Driver: NewSQLiteDriver(execOf(db))}
 
 	sched, err := NewSchedulerWithConfig(SchedulerConfig{
-		DB: db, Client: NewClient(db), Driver: counting,
+		DB: execOf(db), Client: NewClient(execOf(db)), Driver: counting,
 	})
 	require.NoError(t, err)
 
@@ -55,9 +55,9 @@ func TestSchedulerSweepReclaimsThroughTheInjectedDriver(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	seedExpiredLease(t, db, "expired-1", now.Add(-time.Hour))
 
-	counting := &countingDriver{Driver: NewSQLiteDriver(db)}
+	counting := &countingDriver{Driver: NewSQLiteDriver(execOf(db))}
 	sched, err := NewSchedulerWithConfig(SchedulerConfig{
-		DB: db, Client: NewClient(db), Driver: counting,
+		DB: execOf(db), Client: NewClient(execOf(db)), Driver: counting,
 	})
 	require.NoError(t, err)
 
@@ -74,7 +74,7 @@ func TestNewSchedulerWithConfigRequiresADriver(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	_, err := NewSchedulerWithConfig(SchedulerConfig{DB: db, Client: NewClient(db)})
+	_, err := NewSchedulerWithConfig(SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db))})
 	require.ErrorIs(t, err, errSchedulerNeedsDriver)
 }
 
@@ -84,10 +84,10 @@ func TestNewSchedulerWithConfigRequiresDBAndClient(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	_, err := NewSchedulerWithConfig(SchedulerConfig{Client: NewClient(db), Driver: NewSQLiteDriver(db)})
+	_, err := NewSchedulerWithConfig(SchedulerConfig{Client: NewClient(execOf(db)), Driver: NewSQLiteDriver(execOf(db))})
 	require.ErrorIs(t, err, errSchedulerNeedsDB)
 
-	_, err = NewSchedulerWithConfig(SchedulerConfig{DB: db, Driver: NewSQLiteDriver(db)})
+	_, err = NewSchedulerWithConfig(SchedulerConfig{DB: execOf(db), Driver: NewSQLiteDriver(execOf(db))})
 	require.ErrorIs(t, err, errSchedulerNeedsClient)
 }
 
@@ -97,7 +97,7 @@ func TestNewSchedulerSelectsTheDriverFromTheDialect(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	sched, err := NewScheduler(db, NewClient(db))
+	sched, err := NewScheduler(execOf(db), NewClient(execOf(db)))
 	require.NoError(t, err)
 	require.NotNil(t, sched)
 
@@ -115,7 +115,7 @@ func TestNewSchedulerRejectsAnUnsupportedDialect(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	_, err := driverForDialect("mysql", db)
+	_, err := driverForDialect("mysql", execOf(db))
 	require.ErrorIs(t, err, ErrUnsupportedDialect)
 	assert.Contains(t, err.Error(), "mysql", "the error names the offending dialect")
 }
@@ -127,11 +127,11 @@ func TestDriverForDialectSelectsBothSupportedDialects(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	pg, err := driverForDialect("postgres", db)
+	pg, err := driverForDialect("postgres", execOf(db))
 	require.NoError(t, err)
 	assert.IsType(t, &postgresDriver{}, pg)
 
-	lite, err := driverForDialect("sqlite", db)
+	lite, err := driverForDialect("sqlite", execOf(db))
 	require.NoError(t, err)
 	assert.IsType(t, &sqliteDriver{}, lite)
 }

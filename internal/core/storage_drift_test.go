@@ -15,7 +15,7 @@ func TestInspectStorageParametersReturnsNoDriftOnSQLite(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	drift, err := InspectStorageParameters(context.Background(), db)
+	drift, err := InspectStorageParameters(context.Background(), execOf(db))
 	require.NoError(t, err, "SQLite has no storage parameters and that is not drift")
 	assert.Empty(t, drift)
 }

@@ -8,8 +8,8 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // defaultLimiterSweepBatch bounds how many expired holds one Sweep transaction
@@ -61,7 +61,7 @@ type DBLimiterConfig struct {
 // NewDBLimiter starts no goroutine. The sweeper is host-driven: call RunSweeper to
 // run it, or leave it off and rely on Acquire's inline reclaim.
 type DBLimiter struct {
-	db            *gorm.DB
+	db            Executor
 	rate          int
 	interval      time.Duration
 	burst         int
@@ -74,10 +74,17 @@ type DBLimiter struct {
 // NewDBLimiter returns a DBLimiter over db. It returns an error for a
 // configuration that could never admit work — a negative field, a positive Rate
 // with a non-positive Interval, or MaxConcurrent without the HoldTTL that bounds
-// its reservations.
-func NewDBLimiter(db *gorm.DB, cfg DBLimiterConfig) (*DBLimiter, error) {
+// its reservations. Every Acquire, Release and hold-sweep batch begins a
+// transaction on db, so db must be able to begin one (a Beginner, such as a
+// wrapped pool): an executor on a transaction is refused with a
+// *ValidationError naming DB.
+func NewDBLimiter(db Executor, cfg DBLimiterConfig) (*DBLimiter, error) {
 	if db == nil {
 		return nil, errors.New("flywheel: NewDBLimiter: db is nil")
+	}
+	db = withSQLiteTimes(db)
+	if err := requireBeginner("DB", db); err != nil {
+		return nil, err
 	}
 	switch {
 	case cfg.Rate < 0 || cfg.Burst < 0 || cfg.MaxConcurrent < 0:
@@ -125,9 +132,9 @@ var _ Limiter = (*DBLimiter)(nil)
 // grants nothing until enough holds are released or expire; it never revokes
 // one.
 //
-// The transaction is GORM's (gormTx), so a SQLite DSN's _txlock=immediate takes
-// the write lock at its BEGIN, and its statements are plain SQL on that
-// transaction: seedBucketSQL, lockBucket, then, with a cap in force,
+// The transaction is one inTx begins on the limiter's executor, so a SQLite
+// DSN's _txlock=immediate takes the write lock at its BEGIN, and its statements
+// are plain SQL on that transaction: seedBucketSQL, lockBucket, then, with a cap in force,
 // reclaimHoldsSQL and heldPermitsSQL, updateBucketSQL, and insertHoldSQL for a
 // positive grant under a concurrency cap. Every time they write is now, the
 // context clock's.
@@ -140,10 +147,10 @@ func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant,
 	if !l.readsBucket() {
 		return Grant{Resource: resource, N: n}, nil
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 
 	var g Grant
-	err := gormTx(ctx, l.db, func(ex Executor) error {
+	err := inTx(ctx, l.db, func(ex Executor) error {
 		// (1) Insert-first, then lock. The bucket row is the per-resource mutex, held
 		// even when Rate is zero, so reclaim + count + grant serialize per resource.
 		if _, err := ex.Exec(ctx, seedBucketSQL, resource, l.burst, now, now); err != nil {
@@ -212,7 +219,7 @@ func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant,
 			return nil
 		}
 		if c.maxConcurrent > 0 {
-			token := models.NewID()
+			token := ids.NewID()
 			expiresAt := now.Add(l.holdTTL)
 			if _, err := ex.Exec(ctx, insertHoldSQL, token, resource, granted, expiresAt); err != nil {
 				return fmt.Errorf("record hold: %w", err)
@@ -294,13 +301,13 @@ const (
 // is logged, and the stranded capacity self-heals via the TTL.
 //
 // Its two statements, releaseHoldSQL and deleteDrainedHoldSQL, are plain SQL in
-// a transaction GORM opens (gormTx). Neither writes a time: the hold has no
+// a transaction inTx opens. Neither writes a time: the hold has no
 // updated_at, and the bucket is not touched.
 func (l *DBLimiter) Release(ctx context.Context, g Grant) {
 	if g.N <= 0 || g.Token == "" {
 		return
 	}
-	err := gormTx(ctx, l.db, func(ex Executor) error {
+	err := inTx(ctx, l.db, func(ex Executor) error {
 		if _, err := ex.Exec(ctx, releaseHoldSQL, g.N, g.Token); err != nil {
 			return err
 		}
@@ -415,7 +422,7 @@ func (l *DBLimiter) retryAfter(tokens int, now, refilledAt time.Time, c limiterC
 // a deep backlog never becomes one lock-holding statement; a short batch ends the
 // pass.
 func (l *DBLimiter) Sweep(ctx context.Context) (int, error) {
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	total := 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -435,11 +442,11 @@ func (l *DBLimiter) Sweep(ctx context.Context) (int, error) {
 // sweepBatch reclaims one bounded batch inside a single transaction, selecting the
 // tokens to reap then deleting by id — the retention shape, not DELETE ... LIMIT,
 // which SQLite does not accept without a compile-time option. The transaction is
-// GORM's (gormTx); its two statements, expiredHoldsSQL and deleteHoldsSQL, are
+// one inTx opens; its two statements, expiredHoldsSQL and deleteHoldsSQL, are
 // plain SQL on it, and the count is the rows the delete affected.
 func (l *DBLimiter) sweepBatch(ctx context.Context, now time.Time, limit int) (int, error) {
 	var deleted int
-	err := gormTx(ctx, l.db, func(ex Executor) error {
+	err := inTx(ctx, l.db, func(ex Executor) error {
 		tokens, err := expiredHoldTokens(ctx, ex, now, limit)
 		if err != nil {
 			return fmt.Errorf("find expired holds: %w", err)
@@ -541,7 +548,7 @@ func (b limiterBucketRow) overrides() LimiterBudget {
 //
 // It locks the resource's bucket row (on PostgreSQL; SQLite serializes
 // writers) and writes the three override columns, with updated_at stamped from
-// db's NowFunc. In the same transaction — a savepoint when db is a caller's
+// the local wall clock. In the same transaction — a savepoint when db is a caller's
 // transaction — it writes one AuditLimitsSet entry for the resource
 // (AuditTargetLimiter) to the control history, with the overrides before and
 // after as "from" and "to", attributed to the context's actor (WithActor; the
@@ -554,7 +561,7 @@ func (b limiterBucketRow) overrides() LimiterBudget {
 // an actor the history can't record with one naming its field, each before
 // anything is read or written; a resource with no limiter state is refused with
 // one naming "resource", and nothing is written.
-func SetLimiterBudget(ctx context.Context, db *gorm.DB, resource string, b LimiterBudget) error {
+func SetLimiterBudget(ctx context.Context, db Executor, resource string, b LimiterBudget) error {
 	if db == nil {
 		return errors.New("flywheel: SetLimiterBudget: db is nil")
 	}
@@ -575,7 +582,7 @@ func SetLimiterBudget(ctx context.Context, db *gorm.DB, resource string, b Limit
 	}
 
 	var refused error
-	err = gormTx(ctx, db, func(ex Executor) error {
+	err = inTx(ctx, db, func(ex Executor) error {
 		q := lockBucketSQL
 		if dialectOf(ex) == DialectPostgres {
 			q += " FOR UPDATE"
@@ -601,13 +608,14 @@ func SetLimiterBudget(ctx context.Context, db *gorm.DB, resource string, b Limit
 			"rate_override":           b.Rate,
 			"burst_override":          b.Burst,
 			// The stamp GORM's Updates added to a column map that left it out:
-			// the handle's NowFunc, not the context's clock.
-			"updated_at": gormNow(ex),
+			// the local wall clock, GORM's default NowFunc, not the context's
+			// clock.
+			"updated_at": time.Now().Local(),
 		})
 		if _, err := ex.Exec(ctx, fmt.Sprintf(updateBucketSQL, set, a.bind(resource)), a.vals...); err != nil {
 			return err
 		}
-		now := models.ClockFrom(ctx).Now(ctx)
+		now := clock.ClockFrom(ctx).Now(ctx)
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
 			target: AuditTargetLimiter, targetID: resource, action: AuditLimitsSet,
 			details: map[string]any{"from": before, "to": b},

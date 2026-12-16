@@ -68,7 +68,7 @@ func TestRetryResetAttemptsKeepsJobRunsContinuousPostgres(t *testing.T) {
 		})
 		// Its two recorded failures, byte-identical in shape to what the runtime writes.
 		for attempt := 1; attempt <= 2; attempt++ {
-			_, err := SeedRun(seedCtx, db, RunSeed{
+			_, err := SeedRun(seedCtx, execOf(db), RunSeed{
 				JobID: id, Attempt: attempt, ExecutorID: "seed",
 				Outcome: OutcomeError, ErrorMessage: "boom",
 			})
@@ -78,7 +78,7 @@ func TestRetryResetAttemptsKeepsJobRunsContinuousPostgres(t *testing.T) {
 
 	// Replay each: restore the budget as headroom (max_attempts -> attempt + old max).
 	for _, id := range ids {
-		require.NoError(t, RetryJobWithOptions(context.Background(), db, id,
+		require.NoError(t, RetryJobWithOptions(context.Background(), execOf(db), id,
 			RetryOpts{Force: true, ResetAttempts: true}))
 	}
 
@@ -91,7 +91,7 @@ func TestRetryResetAttemptsKeepsJobRunsContinuousPostgres(t *testing.T) {
 	runners := make([]*Runner, 4)
 	for i := range runners {
 		r, err := NewRunner(RunnerConfig{
-			DB: db, Driver: NewPostgresDriver(db), Registry: reg,
+			DB: execOf(db), Driver: NewPostgresDriver(execOf(db)), Registry: reg,
 			Queues: []string{"default", "periodic"}, ExecutorClass: "local", Concurrency: 4,
 		})
 		require.NoError(t, err)
@@ -145,10 +145,10 @@ func TestUpsertPeriodicInsertHonorsActivePostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	ctx := context.Background()
 
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "on", Kind: "k", Every: time.Minute, Active: true}))
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "off", Kind: "k", Every: time.Minute, Active: false}))
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "on", Kind: "k", Every: time.Minute, Active: true}))
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "off", Kind: "k", Every: time.Minute, Active: false}))
 
-	views, err := ListPeriodics(ctx, db)
+	views, err := ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	require.Len(t, views, 2)
 	active := map[string]bool{}
@@ -180,7 +180,7 @@ func TestUpsertPeriodicConcurrentInsertOfOneSlugPostgres(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				errs[i] = UpsertPeriodic(ctx, db, PeriodicSpec{
+				errs[i] = UpsertPeriodic(ctx, execOf(db), PeriodicSpec{
 					Slug: slug, Kind: "test.race", Every: time.Duration(i+1) * time.Minute, Active: true,
 				})
 			}()

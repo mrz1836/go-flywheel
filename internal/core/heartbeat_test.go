@@ -105,7 +105,7 @@ func TestSchedulerRunEmitsHealthHeartbeatOnCadence(t *testing.T) {
 
 	handler := &captureHandler{}
 	sched := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db),
+		DB: execOf(db), Client: NewClient(execOf(db)),
 		Logger:               slog.New(handler),
 		TickInterval:         time.Hour, // keep the periodic and lease sweeps quiet
 		SweepInterval:        time.Hour,
@@ -130,7 +130,7 @@ func TestSchedulerLogHealthLogsSampleError(t *testing.T) {
 
 	handler := &captureHandler{}
 	sched := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db), Logger: slog.New(handler),
+		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(handler),
 	})
 	// A failing sample is logged and swallowed — it must not panic or stop the loop.
 	assert.NotPanics(t, func() { sched.logHealth(context.Background()) })
@@ -166,7 +166,7 @@ func TestSchedulerLogHealthLogsLagAsNumber(t *testing.T) {
 
 			var buf bytes.Buffer
 			sched := newSchedulerCfg(t, SchedulerConfig{
-				DB: db, Client: NewClient(db),
+				DB: execOf(db), Client: NewClient(execOf(db)),
 				Logger: slog.New(slog.NewJSONHandler(&buf, nil)),
 			})
 			sched.logHealth(ctx)
@@ -197,7 +197,7 @@ func TestTheHealthPulseReadsOnlyItsHealthQueues(t *testing.T) {
 	seedHistory(t, db, hist)
 	h := &captureHandler{}
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db), Logger: slog.New(h),
+		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(h),
 		StatsRollupInterval: time.Minute, HealthSampleInterval: time.Minute,
 		HealthQueues: []string{"mail"},
 	})
@@ -248,7 +248,7 @@ func TestNewSchedulerRefusesAnEmptyHealthQueue(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	s, err := NewSchedulerWithConfig(SchedulerConfig{
-		DB: db, Client: NewClient(db), Driver: noGraceSQLiteDriver(db),
+		DB: execOf(db), Client: NewClient(execOf(db)), Driver: noGraceSQLiteDriver(db),
 		HealthQueues: []string{"mail", ""},
 	})
 	require.ErrorIs(t, err, ErrValidation)
@@ -268,7 +268,7 @@ func TestSchedulerRunNoHeartbeatWhenIntervalZero(t *testing.T) {
 
 	handler := &captureHandler{}
 	sched := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db),
+		DB: execOf(db), Client: NewClient(execOf(db)),
 		Logger:        slog.New(handler),
 		TickInterval:  time.Hour,
 		SweepInterval: time.Hour,

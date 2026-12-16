@@ -9,7 +9,6 @@ import (
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -85,12 +84,12 @@ func permanentErr() error {
 func TestBarrierFiresWhenLastChildCompletes(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	ctx := context.Background()
 
 	parent := declareBarrierParent(t, d, db, ctx, "child", "finalize", 3)
 
-	bp, err := Progress(ctx, db, parent)
+	bp, err := Progress(ctx, execOf(db), parent)
 	require.NoError(t, err)
 	assert.Equal(t, 3, bp.Total, "the parent has three children")
 	assert.EqualValues(t, 0, countJobsOfKind(t, db, "finalize"), "no continuation before the children finish")
@@ -125,7 +124,7 @@ func TestBarrierFiresWhenLastChildCompletes(t *testing.T) {
 func TestBarrierFiresOnAnyTerminalState(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	ctx := context.Background()
 
 	declareBarrierParent(t, d, db, ctx, "child", "finalize", 3)
@@ -145,7 +144,7 @@ func TestBarrierFiresOnAnyTerminalState(t *testing.T) {
 func TestBarrierWaitsForARetryingChild(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	ctx := context.Background()
 
 	declareBarrierParent(t, d, db, ctx, "child", "finalize", 2)
@@ -179,7 +178,7 @@ func TestBarrierWaitsForARetryingChild(t *testing.T) {
 func TestBarrierEnqueuesAtMostOneContinuation(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	ctx := context.Background()
 
 	declareBarrierParent(t, d, db, ctx, "child", "finalize", 2)
@@ -196,7 +195,7 @@ func TestBarrierEnqueuesAtMostOneContinuation(t *testing.T) {
 func TestBarrierContinuationInheritsParentRouting(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	ctx := context.Background()
 
 	// A parent on a bespoke queue/class/priority, with a barrier that overrides none.
@@ -224,7 +223,7 @@ func TestBarrierContinuationInheritsParentRouting(t *testing.T) {
 func TestBarrierRejectsTooWide(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: DriverOpts{BarrierMaxChildren: 2}})
+	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: DriverOpts{BarrierMaxChildren: 2}})
 	require.NoError(t, err)
 	ctx := context.Background()
 
@@ -245,7 +244,7 @@ func TestBarrierRejectsTooWide(t *testing.T) {
 func TestBarrierRejectsNoChildren(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	ctx := context.Background()
 
 	seedClaimable(t, db, 1)
@@ -263,7 +262,7 @@ func TestBarrierRejectsNoChildren(t *testing.T) {
 func TestBarrierRejectsNoKind(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	ctx := context.Background()
 
 	seedClaimable(t, db, 1)
@@ -285,7 +284,7 @@ func TestBarrierExactlyOnceDeterministic(t *testing.T) {
 	t.Parallel()
 	for rep := range 50 {
 		db := newDB(t)
-		d := NewSQLiteDriver(db)
+		d := NewSQLiteDriver(execOf(db))
 		ctx := context.Background()
 
 		declareBarrierParent(t, d, db, ctx, "child", "finalize", 6)
@@ -313,7 +312,7 @@ func TestBarrierExactlyOnceDeterministic(t *testing.T) {
 // continuation.
 func TestFollowUpFromBarrierSpecRejectsBadJSON(t *testing.T) {
 	t.Parallel()
-	_, err := followUpFromBarrierSpec("cont", datatypes.JSON("not json"), "parent-id")
+	_, err := followUpFromBarrierSpec("cont", jsonText("not json"), "parent-id")
 	require.ErrorContains(t, err, "unmarshal barrier spec")
 }
 
@@ -324,8 +323,7 @@ func TestResolveBarrierColumnsSurfacesErrors(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	ex, err := bridgeGORM(db)
-	require.NoError(t, err)
+	ex := execOf(db)
 
 	t.Run("a missing parent row is surfaced", func(t *testing.T) {
 		t.Parallel()
@@ -354,14 +352,14 @@ func TestResolveBarrierColumnsSurfacesErrors(t *testing.T) {
 func TestFireBarrierIfCompleteToleratesPrunedParent(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	ctx := context.Background()
 
 	ghost := "pruned-parent"
 	seedJob(t, db, jobRow{
 		ID: "orphan", Kind: "child", Queue: "default", ExecutorClass: "local",
 		State: string(StateAvailable), MaxAttempts: 5, ScheduledAt: time.Now().Add(-time.Minute),
-		ParentJobID: &ghost, Args: datatypes.JSON("{}"),
+		ParentJobID: &ghost, Args: jsonText("{}"),
 	})
 
 	raw := claimOne(t, d, ctx)

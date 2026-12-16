@@ -18,7 +18,7 @@ func TestRunServeFailsToMigrateOnClosedDB(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, sqlDB.Close())
 
-	err = runServe(context.Background(), &Config{Runtime: defaultConfig().Runtime}, db, flywheel.NewSQLiteDriver(db))
+	err = runServe(context.Background(), &Config{Runtime: defaultConfig().Runtime}, db, flywheel.NewSQLiteDriver(executorOf(db)))
 	require.Error(t, err, "serve fails to migrate against a closed database")
 	assert.Contains(t, err.Error(), "migrate")
 }
@@ -35,7 +35,7 @@ func TestRunServeFailsToDisableOrphansOnAListFailure(t *testing.T) {
 		Schedules: []ScheduleEntry{{Slug: "x", Worker: "exec", Every: Duration(time.Minute), Exec: &execSpec{Command: "true"}}},
 	}
 
-	err := runServe(context.Background(), cfg, db, flywheel.NewSQLiteDriver(db))
+	err := runServe(context.Background(), cfg, db, flywheel.NewSQLiteDriver(executorOf(db)))
 	require.Error(t, err, "serve fails when it cannot disable the orphaned schedules")
 	assert.Contains(t, err.Error(), "reconcile schedules: ")
 }
@@ -46,7 +46,7 @@ func TestRunServeFailsToBuildNodeWithNoQueues(t *testing.T) {
 	// makes NewNode reject the runner, exercising serve's node-build error branch.
 	db := newCLITestDB(t)
 	cfg := &Config{Runtime: RuntimeConfig{Queues: nil, Concurrency: 1}}
-	err := runServe(context.Background(), cfg, db, flywheel.NewSQLiteDriver(db))
+	err := runServe(context.Background(), cfg, db, flywheel.NewSQLiteDriver(executorOf(db)))
 	require.Error(t, err, "a runtime with no queues cannot build a node")
 }
 

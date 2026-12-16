@@ -7,6 +7,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/mrz1836/go-flywheel/workers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -25,7 +26,7 @@ func newRunnerDB(t *testing.T) *gorm.DB {
 			_ = sqlDB.Close()
 		}
 	})
-	require.NoError(t, flywheel.Migrate(db))
+	require.NoError(t, flywheel.Migrate(flywheeltest.ExecutorOf(db)))
 	return db
 }
 
@@ -38,23 +39,23 @@ func TestExecWorkerThroughRunnerRecordsAudit(t *testing.T) {
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, workers.ExecWorker{})
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
-		DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg,
+		DB: flywheeltest.ExecutorOf(db), Driver: flywheel.NewSQLiteDriver(flywheeltest.ExecutorOf(db)), Registry: reg,
 		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1,
 	})
 	require.NoError(t, err)
 
 	args, err := json.Marshal(workers.ExecArgs{Command: "sh", Args: []string{"-c", "printf done"}})
 	require.NoError(t, err)
-	id, err := flywheel.Enqueue(context.Background(), flywheel.NewClient(db), workers.ExecKind, args, flywheel.InsertOpts{})
+	id, err := flywheel.Enqueue(context.Background(), flywheel.NewClient(flywheeltest.ExecutorOf(db)), workers.ExecKind, args, flywheel.InsertOpts{})
 	require.NoError(t, err)
 
 	require.NoError(t, runner.RunUntilIdle(context.Background()))
 
-	view, err := flywheel.FindJob(context.Background(), db, id)
+	view, err := flywheel.FindJob(context.Background(), flywheeltest.ExecutorOf(db), id)
 	require.NoError(t, err)
 	assert.Equal(t, string(flywheel.StateSucceeded), view.State)
 
-	runs, err := flywheel.ListRuns(context.Background(), db, id, flywheel.ListRunsParams{})
+	runs, err := flywheel.ListRuns(context.Background(), flywheeltest.ExecutorOf(db), id, flywheel.ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	assert.Equal(t, string(flywheel.OutcomeSuccess), runs[0].Outcome, "the exec run is recorded as a success")
@@ -69,7 +70,7 @@ func TestExecWorkerThroughRunnerRetriesOnNonZeroExit(t *testing.T) {
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, workers.ExecWorker{})
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
-		DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg,
+		DB: flywheeltest.ExecutorOf(db), Driver: flywheel.NewSQLiteDriver(flywheeltest.ExecutorOf(db)), Registry: reg,
 		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1,
 		RetryBackoffBase: 1, // 1ns base keeps the retry loop fast
 	})
@@ -77,17 +78,17 @@ func TestExecWorkerThroughRunnerRetriesOnNonZeroExit(t *testing.T) {
 
 	args, err := json.Marshal(workers.ExecArgs{Command: "sh", Args: []string{"-c", "exit 1"}})
 	require.NoError(t, err)
-	id, err := flywheel.Enqueue(context.Background(), flywheel.NewClient(db), workers.ExecKind, args,
+	id, err := flywheel.Enqueue(context.Background(), flywheel.NewClient(flywheeltest.ExecutorOf(db)), workers.ExecKind, args,
 		flywheel.InsertOpts{MaxAttempts: 3})
 	require.NoError(t, err)
 
 	require.NoError(t, runner.RunUntilIdle(context.Background()))
 
-	view, err := flywheel.FindJob(context.Background(), db, id)
+	view, err := flywheel.FindJob(context.Background(), flywheeltest.ExecutorOf(db), id)
 	require.NoError(t, err)
 	assert.Equal(t, string(flywheel.StateDiscarded), view.State, "a persistently failing command is discarded after its attempts")
 
-	runs, err := flywheel.ListRuns(context.Background(), db, id, flywheel.ListRunsParams{})
+	runs, err := flywheel.ListRuns(context.Background(), flywheeltest.ExecutorOf(db), id, flywheel.ListRunsParams{})
 	require.NoError(t, err)
 	assert.Len(t, runs, 3, "each retry is an audited attempt")
 }

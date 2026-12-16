@@ -10,8 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // Stats rollup defaults, applied when the SchedulerConfig field is left zero.
@@ -214,7 +213,7 @@ func filterSQL(a *sqlArgs, f statsFilter) string {
 // aggregateRuns is aggregateWindow's per-(kind, queue) half: the runs finished
 // in [from, to) and the jobs inserted in it. The stats reads call it for the
 // part of a window the rollups do not cover yet.
-func aggregateRuns(ctx context.Context, db *gorm.DB, from, to time.Time, f statsFilter) (map[statsGroup]*runAgg, error) {
+func aggregateRuns(ctx context.Context, db Executor, from, to time.Time, f statsFilter) (map[statsGroup]*runAgg, error) {
 	win, err := aggregateWindow(ctx, db, from, to, f)
 	if err != nil {
 		return nil, err
@@ -253,15 +252,12 @@ type windowAgg struct {
 // Bounds are bound in UTC, the zone every job_runs timestamp is stamped in, so
 // the comparison is right on SQLite, where it is textual. Both reads run on
 // db's connection.
-func aggregateWindow(ctx context.Context, db *gorm.DB, from, to time.Time, f statsFilter) (windowAgg, error) {
+func aggregateWindow(ctx context.Context, db Executor, from, to time.Time, f statsFilter) (windowAgg, error) {
 	out := windowAgg{runs: map[statsGroup]*runAgg{}, groups: map[errorGroupKey]*errorGroupAgg{}}
 	if !from.Before(to) {
 		return out, nil
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return out, fmt.Errorf("aggregate runs: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	// runWindowSQL's $1 and $2.
 	a := sqlArgs{vals: []any{from.UTC(), to.UTC()}}
 	where := filterSQL(&a, f)
@@ -584,11 +580,11 @@ var errRollupWouldShrink = errors.New("recompute counts fewer than the stored ro
 // transaction, after its stats rows, so the two tables always hold the same
 // hours.
 //
-// The recompute reads on db's connection; the transaction is one GORM begins on
-// db (gormTx), or a savepoint inside db's own. It reports the number of (kind,
+// The recompute reads on db's connection; the transaction is one inTx begins on
+// db, or a savepoint inside db's own. It reports the number of (kind,
 // queue) groups written.
 func rollupHour(
-	ctx context.Context, db *gorm.DB, hour, rolledAt time.Time, guard bool, step coverageStep,
+	ctx context.Context, db Executor, hour, rolledAt time.Time, guard bool, step coverageStep,
 ) (int, error) {
 	win, err := aggregateWindow(ctx, db, hour, hour.Add(time.Hour), statsFilter{})
 	if err != nil {
@@ -596,7 +592,7 @@ func rollupHour(
 	}
 	rows := hourRows(hour, win.runs, rolledAt)
 	groups := errorGroupHourRows(hour, win.groups, rolledAt)
-	err = gormTx(ctx, db, func(ex Executor) error {
+	err = inTx(ctx, db, func(ex Executor) error {
 		if err := lockStatsHour(ctx, ex, hour); err != nil {
 			return err
 		}
@@ -820,11 +816,8 @@ func prevFinishedAt(ctx context.Context, ex Executor, lo, hi time.Time) (time.Ti
 // next id whose time idTime cannot read returns from itself, so a walk rolls the
 // hour it is at and advances an hour at a time. Both probes run on db's
 // connection.
-func nextActivityAt(ctx context.Context, db *gorm.DB, from, hi time.Time) (time.Time, bool, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return time.Time{}, false, fmt.Errorf("probe next activity: %w", err)
-	}
+func nextActivityAt(ctx context.Context, db Executor, from, hi time.Time) (time.Time, bool, error) {
+	ex := withSQLiteTimes(db)
 	next, found, err := nextFinishedAt(ctx, ex, from)
 	if err != nil {
 		return time.Time{}, false, err
@@ -851,11 +844,8 @@ func nextActivityAt(ctx context.Context, db *gorm.DB, from, hi time.Time) (time.
 // [lo, hi) and the insert time of the last job inserted in it, or ok false when
 // there is neither. A last id whose time idTime cannot read returns an instant
 // of the hour just below hi.
-func prevActivityAt(ctx context.Context, db *gorm.DB, lo, hi time.Time) (time.Time, bool, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return time.Time{}, false, fmt.Errorf("probe previous activity: %w", err)
-	}
+func prevActivityAt(ctx context.Context, db Executor, lo, hi time.Time) (time.Time, bool, error) {
+	ex := withSQLiteTimes(db)
 	prev, found, err := prevFinishedAt(ctx, ex, lo, hi)
 	if err != nil {
 		return time.Time{}, false, err
@@ -952,7 +942,7 @@ type RollupResult struct {
 // RebuildStats created it, or the retention grew). So enabling the rollup on a
 // long-lived database backfills its history a bounded pass at a time, and a
 // stretch with no runs costs one indexed probe, however long.
-func rollupPass(ctx context.Context, db *gorm.DB, now time.Time, cfg rollupConfig) (RollupResult, error) {
+func rollupPass(ctx context.Context, db Executor, now time.Time, cfg rollupConfig) (RollupResult, error) {
 	var res RollupResult
 	closedBefore := floorHour(now.Add(-cfg.grace))
 	earliest := floorHour(now.Add(-cfg.retention))
@@ -990,10 +980,7 @@ func rollupPass(ctx context.Context, db *gorm.DB, now time.Time, cfg rollupConfi
 
 	// Prune by primary-key range: the hours below the retention boundary, which
 	// the range was raised past above, in both tables, one statement each.
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return res, fmt.Errorf("prune stats rollups: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	for _, table := range []rollupTable{statsHourlyTable, errorGroupHourlyTable} {
 		n, err := ex.Exec(ctx, `DELETE FROM `+table.name+` WHERE bucket_start_unix < $1`, earliest.Unix())
 		if err != nil {
@@ -1073,14 +1060,14 @@ type RebuildResult struct {
 // yet reached as they were. Raw history is what retention prunes; the rollup is
 // what outlives it. An hour rolled before the rollup counted inserts stores
 // zero enqueued jobs, so a rebuild fills it in.
-func RebuildStats(ctx context.Context, db *gorm.DB, opts RebuildOpts) (RebuildResult, error) {
+func RebuildStats(ctx context.Context, db Executor, opts RebuildOpts) (RebuildResult, error) {
 	if db == nil {
 		return RebuildResult{}, fmt.Errorf("flywheel: RebuildStats: db is nil")
 	}
 	if opts.From.IsZero() || opts.To.IsZero() {
 		return RebuildResult{}, newValidationError("rebuild range", "requires both From and To")
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	grace := opts.Grace
 	if grace <= 0 {
 		grace = defaultStatsRollupGrace
@@ -1117,7 +1104,7 @@ func RebuildStats(ctx context.Context, db *gorm.DB, opts RebuildOpts) (RebuildRe
 // above them — newest first, so every hour that extends the range is adjacent to
 // it when it commits.
 func rebuildRange(
-	ctx context.Context, db *gorm.DB, from, end, now time.Time, guard bool, res *RebuildResult,
+	ctx context.Context, db Executor, from, end, now time.Time, guard bool, res *RebuildResult,
 ) error {
 	if err := ensureStatsProgress(ctx, db, from, now); err != nil {
 		return err
@@ -1228,19 +1215,16 @@ const unloggedLegacyRunPredicate = `r.kind = '' AND r.finished_at IS NOT NULL AN
 // finalized it after the rollup closed its hour — is counted by re-rolling that
 // hour, guarded like a RebuildStats: an hour whose recompute would count fewer
 // runs than its stored rollup is left as it was.
-func BackfillRunFinishes(ctx context.Context, db *gorm.DB) (int64, error) {
+func BackfillRunFinishes(ctx context.Context, db Executor) (int64, error) {
 	if db == nil {
 		return 0, fmt.Errorf("flywheel: BackfillRunFinishes: db is nil")
 	}
 	if _, err := NormalizeRunTimestamps(ctx, db); err != nil {
 		return 0, fmt.Errorf("flywheel: BackfillRunFinishes: %w", err)
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return 0, fmt.Errorf("flywheel: BackfillRunFinishes: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	var probe string
-	err = ex.QueryRow(ctx, `SELECT r.id FROM job_runs r WHERE `+unloggedLegacyRunPredicate+` LIMIT 1`).Scan(&probe)
+	err := ex.QueryRow(ctx, `SELECT r.id FROM job_runs r WHERE `+unloggedLegacyRunPredicate+` LIMIT 1`).Scan(&probe)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -1264,16 +1248,13 @@ func BackfillRunFinishes(ctx context.Context, db *gorm.DB) (int64, error) {
 // finalizes between the read and the write is not logged now, and the next
 // backfill finds it. Every statement runs on db's connection, each committed on
 // its own unless db is a transaction.
-func backfillWalk(ctx context.Context, db *gorm.DB) (int64, map[int64]struct{}, error) {
+func backfillWalk(ctx context.Context, db Executor) (int64, map[int64]struct{}, error) {
 	var (
 		written int64
 		cursor  string
 	)
 	hours := map[int64]struct{}{}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return written, hours, err
-	}
+	ex := withSQLiteTimes(db)
 	for {
 		if err := ctx.Err(); err != nil {
 			return written, hours, fmt.Errorf("cancelled after %d entries: %w", written, err)
@@ -1339,7 +1320,7 @@ func unloggedRunsIn(ctx context.Context, ex Executor, first, last string, hours 
 // whose recompute would shrink its stored rollup — retention pruned some of its
 // runs after it was rolled — keeps its rollup: it counted more than a recompute
 // can.
-func rerollCoveredHours(ctx context.Context, db *gorm.DB, hours map[int64]struct{}) error {
+func rerollCoveredHours(ctx context.Context, db Executor, hours map[int64]struct{}) error {
 	if len(hours) == 0 {
 		return nil
 	}
@@ -1352,7 +1333,7 @@ func rerollCoveredHours(ctx context.Context, db *gorm.DB, hours map[int64]struct
 		sorted = append(sorted, h)
 	}
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	for _, sec := range sorted {
 		hour := unixHour(sec)
 		if !p.covers(hour) {
@@ -1394,17 +1375,14 @@ const nonUTCRunPredicate = `(substr(started_at, -6) <> '+00:00' OR substr(create
 // non-UTC value, so a finalize that stamps a fresh UTC finished_at between the
 // read and the write is never overwritten. It is idempotent: once a database is
 // normalized, a re-run reads the table once and changes nothing.
-func NormalizeRunTimestamps(ctx context.Context, db *gorm.DB) (int64, error) {
+func NormalizeRunTimestamps(ctx context.Context, db Executor) (int64, error) {
 	if db == nil {
 		return 0, fmt.Errorf("flywheel: NormalizeRunTimestamps: db is nil")
 	}
-	if db.Name() != "sqlite" {
+	if dialectOf(db) != DialectSQLite {
 		return 0, nil
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return 0, fmt.Errorf("flywheel: NormalizeRunTimestamps: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	var (
 		changed int64
 		cursor  string
@@ -1425,7 +1403,7 @@ func NormalizeRunTimestamps(ctx context.Context, db *gorm.DB) (int64, error) {
 		if len(rows) == 0 {
 			return changed, nil
 		}
-		err = gormTx(ctx, db, func(tx Executor) error {
+		err = inTx(ctx, ex, func(tx Executor) error {
 			for i := range rows {
 				var finished any
 				if rows[i].FinishedAt != nil {

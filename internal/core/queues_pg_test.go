@@ -9,7 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestConcurrentPausesOfOneQueueWriteOneEntryPostgres races pauses of one queue,
@@ -20,14 +19,14 @@ func TestConcurrentPausesOfOneQueueWriteOneEntryPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	ctx := WithActor(context.Background(), queueOperator)
 
-	race := func(call func(context.Context, *gorm.DB, string) error) {
+	race := func(call func(context.Context, Executor, string) error) {
 		var wg sync.WaitGroup
 		errs := make(chan error, 8)
 		for range 8 {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				errs <- call(ctx, db, "race")
+				errs <- call(ctx, execOf(db), "race")
 			}()
 		}
 		wg.Wait()

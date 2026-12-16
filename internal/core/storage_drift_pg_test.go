@@ -27,7 +27,7 @@ func TestInspectStorageParametersReportsNoDriftOnAFreshInstallPostgres(t *testin
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 
-	drift, err := InspectStorageParameters(context.Background(), db)
+	drift, err := InspectStorageParameters(context.Background(), execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "a freshly migrated jobs table carries exactly the runtime's parameters")
 }
@@ -47,7 +47,7 @@ func TestInspectStorageParametersReportsDriftPostgres(t *testing.T) {
 	).Error)
 	require.NoError(t, db.Exec(`ALTER TABLE jobs SET (fillfactor = 100)`).Error)
 
-	drift, err := InspectStorageParameters(ctx, db)
+	drift, err := InspectStorageParameters(ctx, execOf(db))
 	require.NoError(t, err)
 
 	byParam := driftByParam(drift)
@@ -81,10 +81,10 @@ func TestInstallStorageParametersConvergesFillfactorPostgres(t *testing.T) {
 	requireFillfactor(t, db, "100")
 
 	// The plain install self-heals: no reconcile flag, no error.
-	require.NoError(t, InstallStorageParameters(ctx, db))
+	require.NoError(t, InstallStorageParameters(ctx, execOf(db)))
 	requireFillfactor(t, db, "80")
 
-	drift, err := InspectStorageParameters(ctx, db)
+	drift, err := InspectStorageParameters(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "after the convergent install the table is at parity")
 }
@@ -92,7 +92,7 @@ func TestInstallStorageParametersConvergesFillfactorPostgres(t *testing.T) {
 // requireFillfactor asserts jobs currently carries the given fillfactor.
 func requireFillfactor(t *testing.T, db *gorm.DB, want string) {
 	t.Helper()
-	opts, err := readReloptions(context.Background(), db, "jobs")
+	opts, err := readReloptions(context.Background(), bridgeOf(t, db), "jobs")
 	require.NoError(t, err)
 	assert.Equal(t, want, opts["fillfactor"])
 }

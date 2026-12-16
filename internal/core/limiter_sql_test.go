@@ -136,7 +136,7 @@ func dbLimiterSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 		require.Equal(t, 1, first.N)
 		one := 1
-		require.NoError(t, SetLimiterBudget(context.Background(), db, "seeded", LimiterBudget{MaxConcurrent: &one}))
+		require.NoError(t, SetLimiterBudget(context.Background(), execOf(db), "seeded", LimiterBudget{MaxConcurrent: &one}))
 
 		second, err := lim.Acquire(atLimiterTime(time.Second), "seeded", 1)
 		require.NoError(t, err)

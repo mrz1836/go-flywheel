@@ -1,0 +1,156 @@
+package core
+
+import (
+	"context"
+	"strconv"
+)
+
+// inTx runs fn in a transaction on ex, handing fn an executor on it, and
+// commits when fn returns nil or rolls back when it returns an error or panics.
+//
+// On a Beginner (a pool, or a connection) it is a transaction of its own,
+// opened with Begin; on SQLite that is database/sql's BeginTx, so a DSN's
+// _txlock=immediate takes the write lock at BEGIN. On any other executor (the
+// caller's transaction) it is a savepoint in that transaction, so a failing fn
+// rolls back only its own statements and leaves the caller's transaction
+// usable: on PostgreSQL a failed statement aborts the transaction it runs in,
+// and only a savepoint around it keeps the rest. inTx on the executor an outer
+// inTx handed out opens the next savepoint inside it, named by its depth.
+//
+// The executor fn receives speaks ex's dialect, binds times as text on SQLite
+// (withSQLiteTimes, which inTx applies to ex when it does not already), and is
+// neither a Beginner nor a TxExecutor: nothing fn calls can begin a transaction
+// of its own or end this one early. A rollback runs on a context without ctx's
+// cancellation, so a call cancelled part-way, often the reason it failed, still
+// ends what it opened. The commit, or a savepoint's release, runs on ctx.
+func inTx(ctx context.Context, ex Executor, fn func(Executor) error) error {
+	ex = withSQLiteTimes(ex)
+	if b, ok := ex.(Beginner); ok {
+		return inBegunTx(ctx, b, fn)
+	}
+	return inSavepoint(ctx, ex, fn)
+}
+
+// txEach returns inTx on ex as a function that runs each call in a transaction,
+// or a savepoint, of its own: the form a batch's chunks, a seeded run and the
+// schema files are written in, one transaction each.
+func txEach(ex Executor) func(ctx context.Context, fn func(Executor) error) error {
+	return func(ctx context.Context, fn func(Executor) error) error {
+		return inTx(ctx, ex, fn)
+	}
+}
+
+// inBegunTx runs fn in a transaction b begins.
+func inBegunTx(ctx context.Context, b Beginner, fn func(Executor) error) error {
+	tx, err := b.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(context.WithoutCancel(ctx))
+		}
+	}()
+	if err := fn(&txScope{ex: tx}); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// savepointPrefix names inTx's savepoints: flywheel_sp_1 for the first inside a
+// transaction, flywheel_sp_2 for one inside that, and so on.
+const savepointPrefix = "flywheel_sp_"
+
+// inSavepoint runs fn in a savepoint of the transaction ex runs on.
+func inSavepoint(ctx context.Context, ex Executor, fn func(Executor) error) error {
+	conn, depth := ex, 1
+	if scope, ok := ex.(*txScope); ok {
+		conn, depth = scope.ex, scope.depth+1
+	}
+	name := savepointPrefix + strconv.Itoa(depth)
+	if _, err := conn.Exec(ctx, "SAVEPOINT "+name); err != nil {
+		return err
+	}
+	released := false
+	defer func() {
+		if !released {
+			// ROLLBACK TO keeps the savepoint open, so it is released after: the
+			// caller's transaction is left as it was before inSavepoint.
+			end := context.WithoutCancel(ctx)
+			_, _ = conn.Exec(end, "ROLLBACK TO SAVEPOINT "+name)
+			_, _ = conn.Exec(end, "RELEASE SAVEPOINT "+name)
+		}
+	}()
+	if err := fn(&txScope{ex: conn, depth: depth}); err != nil {
+		return err
+	}
+	if _, err := conn.Exec(ctx, "RELEASE SAVEPOINT "+name); err != nil {
+		return err
+	}
+	released = true
+	return nil
+}
+
+// txScope is the executor inTx hands its function: the statements of a
+// transaction inTx began (depth 0), or of the savepoint at depth inside one. It
+// exposes only the statements, so nothing inside can end the transaction early,
+// and it carries the depth a savepoint opened inside it takes the next of.
+type txScope struct {
+	ex    Executor
+	depth int
+}
+
+// Dialect implements DialectProvider: the dialect of the transaction's
+// connection.
+func (s *txScope) Dialect() Dialect { return dialectOf(s.ex) }
+
+// Exec implements Executor.
+func (s *txScope) Exec(ctx context.Context, sql string, args ...any) (int64, error) {
+	return s.ex.Exec(ctx, sql, args...)
+}
+
+// Query implements Executor.
+func (s *txScope) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
+	return s.ex.Query(ctx, sql, args...)
+}
+
+// QueryRow implements Executor.
+func (s *txScope) QueryRow(ctx context.Context, sql string, args ...any) Row {
+	return s.ex.QueryRow(ctx, sql, args...)
+}
+
+// requireBeginner refuses ex, the executor a component begins transactions of
+// its own on, when it cannot begin one: a caller's transaction, say, rather than
+// a pool. field names the field or parameter that holds it.
+func requireBeginner(field string, ex Executor) error {
+	if _, ok := ex.(Beginner); ok {
+		return nil
+	}
+	return newValidationError(field, "cannot begin a transaction: pass a pool, such as WrapSQL over a *sql.DB "+
+		"or pgxexec.Wrap over a *pgxpool.Pool, not a transaction")
+}
+
+// requireDriverBeginner refuses a built-in Driver built on an executor that
+// cannot begin a transaction: its claim, finalize and sweep each begin one. A
+// Driver of the host's own is not checked.
+func requireDriverBeginner(d Driver) error {
+	var ex Executor
+	switch drv := d.(type) {
+	case *postgresDriver:
+		ex = drv.db
+	case *sqliteDriver:
+		ex = drv.db
+	default:
+		return nil
+	}
+	if _, ok := ex.(Beginner); ok {
+		return nil
+	}
+	return newValidationError("Driver", "is built on an executor that cannot begin a transaction: "+
+		"build it on a pool, not a transaction")
+}

@@ -36,7 +36,7 @@ func TestReplayByParentAccountingPostgres(t *testing.T) {
 	seedChildrenBulk(t, db, p, 50, StateRunning, base)
 	seedChildrenBulk(t, db, p, 100, StateAvailable, base) // neither terminal nor running
 
-	res, err := ReplayByParent(ctx, db, p, ReplayOpts{
+	res, err := ReplayByParent(ctx, execOf(db), p, ReplayOpts{
 		RetryOpts: RetryOpts{ResetAttempts: true, Budget: 3}, BatchSize: 500,
 	})
 	require.NoError(t, err)
@@ -71,7 +71,7 @@ func TestReplayByParentTouchesOnlyItsOwnChildrenPostgres(t *testing.T) {
 	seedTerminalChildrenBulk(t, db, "P", 100, StateDiscarded, 3, fin)
 	seedTerminalChildrenBulk(t, db, "Q", 100, StateDiscarded, 3, fin)
 
-	res, err := ReplayByParent(ctx, db, "P", ReplayOpts{})
+	res, err := ReplayByParent(ctx, execOf(db), "P", ReplayOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 100, res.Changed)
 	assert.EqualValues(t, 0, countChildrenInState(t, db, "P", StateDiscarded), "P's children were replayed")
@@ -105,7 +105,7 @@ func TestReplayUnscopedByKindAndWindowPostgres(t *testing.T) {
 		seed(fmt.Sprintf("weather-in-%d", i), "weather", within)
 	}
 
-	res, err := Replay(ctx, db, ReplayOpts{
+	res, err := Replay(ctx, execOf(db), ReplayOpts{
 		RetryOpts:   RetryOpts{ResetAttempts: true},
 		Kinds:       []string{"scout"},
 		FailedSince: base.Add(-time.Hour),
@@ -193,7 +193,7 @@ func newTranslateErrorPostgresDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	var schema string
 	require.NoError(t, NewPostgresIsolatedDB(t).Raw("SELECT current_schema()").Scan(&schema).Error)
-	db, err := gorm.Open(postgres.Open(withSearchPath(requirePostgresDSN(t), schema)), &gorm.Config{
+	db, err := openGORM(postgres.Open(withSearchPath(requirePostgresDSN(t), schema)), &gorm.Config{
 		TranslateError: true,
 		Logger:         logger.Default.LogMode(logger.Silent),
 	})
@@ -250,7 +250,7 @@ type replayOutcome struct {
 func replayInBackground(ctx context.Context, db *gorm.DB) <-chan replayOutcome {
 	done := make(chan replayOutcome, 1)
 	go func() {
-		res, err := ReplayByParent(ctx, db, "P", ReplayOpts{})
+		res, err := ReplayByParent(ctx, execOf(db), "P", ReplayOpts{})
 		done <- replayOutcome{res: res, err: err}
 	}()
 	return done
@@ -327,8 +327,8 @@ func TestReplayRetriesABatchAConcurrentEnqueueRacesPostgres(t *testing.T) {
 			require.NoError(t, enqueue.Error)
 			t.Cleanup(func() { enqueue.Rollback() }) // releases a waiting replay if the test fails first
 			pid := backendPID(t, enqueue)
-			holder, err := Enqueue(ctx, NewClient(db), "other", []byte(`{}`),
-				InsertOpts{UniqueActiveKey: "K", Tx: enqueue})
+			holder, err := Enqueue(ctx, NewClient(execOf(db)), "other", []byte(`{}`),
+				InsertOpts{UniqueActiveKey: "K", Exec: execOf(enqueue)})
 			require.NoError(t, err)
 
 			done := replayInBackground(ctx, db)
@@ -387,7 +387,7 @@ func replayLosesAKeyDeadlock(t *testing.T) bool {
 	t.Helper()
 	db := NewPostgresIsolatedDB(t)
 	ctx := context.Background()
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	seedKeyedJob(t, db, "P-1", "leaf", "P", StateDiscarded, "K1")
 	seedKeyedJob(t, db, "P-2", "leaf", "P", StateDiscarded, "K2")
 
@@ -395,7 +395,7 @@ func replayLosesAKeyDeadlock(t *testing.T) bool {
 	require.NoError(t, host.Error)
 	t.Cleanup(func() { host.Rollback() }) // releases a waiting replay if the test fails first
 	pid := backendPID(t, host)
-	k2, err := Enqueue(ctx, c, "other", []byte(`{}`), InsertOpts{UniqueActiveKey: "K2", Tx: host})
+	k2, err := Enqueue(ctx, c, "other", []byte(`{}`), InsertOpts{UniqueActiveKey: "K2", Exec: execOf(host)})
 	require.NoError(t, err)
 
 	done := replayInBackground(ctx, db)
@@ -409,7 +409,7 @@ func replayLosesAKeyDeadlock(t *testing.T) bool {
 	}
 	hostDone := make(chan enqueued, 1)
 	go func() {
-		id, enqErr := Enqueue(ctx, c, "other", []byte(`{}`), InsertOpts{UniqueActiveKey: "K1", Tx: host})
+		id, enqErr := Enqueue(ctx, c, "other", []byte(`{}`), InsertOpts{UniqueActiveKey: "K1", Exec: execOf(host)})
 		hostDone <- enqueued{id: id, err: enqErr}
 	}()
 	var k1 enqueued
@@ -455,7 +455,7 @@ func TestReplayHolderLookupReachesTheActiveKeyIndexPostgres(t *testing.T) {
 	seedKeyedJob(t, db, "P-1", "leaf", "P", StateDiscarded, "K")
 	issued := recordHolderLookups(t, db)
 
-	_, err := ReplayByParent(context.Background(), db, "P", ReplayOpts{})
+	_, err := ReplayByParent(context.Background(), execOf(db), "P", ReplayOpts{})
 	require.NoError(t, err)
 	require.Len(t, *issued, 2, "the batch's SELECT and its UPDATE carry the holder lookup")
 	for i, st := range *issued {

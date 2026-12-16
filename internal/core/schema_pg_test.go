@@ -20,7 +20,7 @@ import (
 func TestMigrateUpgradesALegacySchemaInPlacePostgres(t *testing.T) {
 	t.Parallel()
 	upgradeSuite(t, newBarePostgres, func(db *gorm.DB) error {
-		return MigrateWithOptions(db, MigrateOpts{Concurrently: true, LockTimeout: 5 * time.Second})
+		return MigrateWithOptions(execOf(db), MigrateOpts{Concurrently: true, LockTimeout: 5 * time.Second})
 	})
 }
 
@@ -36,16 +36,16 @@ func TestHostOwnedUpgradePostgres(t *testing.T) {
 		if err := applySchemaDiff(ctx, db); err != nil {
 			return err
 		}
-		if err := InstallIndexesWithOptions(ctx, db, IndexOpts{Concurrently: true, LockTimeout: 5 * time.Second}); err != nil {
+		if err := InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Concurrently: true, LockTimeout: 5 * time.Second}); err != nil {
 			return err
 		}
-		return InstallStorageParameters(ctx, db)
+		return InstallStorageParameters(ctx, execOf(db))
 	})
 }
 
 // applySchemaDiff runs SchemaDiff's statements on db, as a host runs them.
 func applySchemaDiff(ctx context.Context, db *gorm.DB) error {
-	stmts, err := SchemaDiff(ctx, db)
+	stmts, err := SchemaDiff(ctx, execOf(db))
 	if err != nil {
 		return err
 	}
@@ -63,11 +63,11 @@ func TestInspectSchemaReportsWhatAnOlderSchemaLacksPostgres(t *testing.T) {
 	t.Parallel()
 	db := newBarePostgres(t)
 	installLegacySchema(t, db)
-	drift, err := InspectSchema(context.Background(), db)
+	drift, err := InspectSchema(context.Background(), execOf(db))
 	require.NoError(t, err)
 	assert.ElementsMatch(t, olderSchemaGaps, schemaDriftNames(drift))
 
-	current, err := InspectSchema(context.Background(), NewPostgresIsolatedDB(t))
+	current, err := InspectSchema(context.Background(), execOf(NewPostgresIsolatedDB(t)))
 	require.NoError(t, err)
 	assert.Empty(t, current)
 }
@@ -79,7 +79,7 @@ func TestRunnerFailsFastOnAnOutdatedSchemaPostgres(t *testing.T) {
 	db := newBarePostgres(t)
 	installLegacySchema(t, db)
 	r, err := NewRunner(RunnerConfig{
-		DB: db, Driver: NewPostgresDriver(db), Registry: NewRegistry(), Queues: []string{defaultQueue},
+		DB: execOf(db), Driver: NewPostgresDriver(execOf(db)), Registry: NewRegistry(), Queues: []string{defaultQueue},
 	})
 	require.NoError(t, err)
 	err = r.RunUntilIdle(context.Background())
@@ -117,7 +117,7 @@ func TestAHandRunConcurrentIndexPassesInspectIndexesPostgres(t *testing.T) {
 		require.NoError(t, db.Exec(`DROP INDEX `+idx.Name).Error)
 		require.NoError(t, db.Exec(concurrentIndexDDL(idx.DDL)).Error, "the CONCURRENTLY form runs outside a transaction")
 	}
-	drift, err := InspectIndexes(ctx, db)
+	drift, err := InspectIndexes(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "an index built concurrently has the same definition")
 }
@@ -137,18 +137,18 @@ func TestAnInvalidIndexIsDriftAndConcurrentlyRepairsItPostgres(t *testing.T) {
 		WHERE indexrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		                    WHERE n.nspname = current_schema() AND c.relname = 'jobs_finished')`).Error)
 
-	drift, err := InspectIndexes(ctx, db)
+	drift, err := InspectIndexes(ctx, execOf(db))
 	require.NoError(t, err)
 	require.Len(t, drift, 1)
 	assert.Equal(t, "jobs_finished", drift[0].Name)
 	assert.True(t, drift[0].Invalid)
 
-	err = InstallIndexes(ctx, db)
+	err = InstallIndexes(ctx, execOf(db))
 	var de *IndexDriftError
 	require.True(t, errors.As(err, &de), "without Concurrently an invalid index is reported, not touched")
 
-	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Concurrently: true}))
-	drift, err = InspectIndexes(ctx, db)
+	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Concurrently: true}))
+	drift, err = InspectIndexes(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "the concurrent re-install rebuilt it valid")
 }
@@ -164,10 +164,10 @@ func TestAnInvalidCorrectnessIndexIsNotRepairedUninvitedPostgres(t *testing.T) {
 		WHERE indexrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		                    WHERE n.nspname = current_schema() AND c.relname = 'jobs_unique_key')`).Error)
 
-	err := InstallIndexesWithOptions(ctx, db, IndexOpts{Concurrently: true})
+	err := InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Concurrently: true})
 	require.ErrorIs(t, err, ErrIndexDrift)
-	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Reconcile: true}))
-	drift, err := InspectIndexes(ctx, db)
+	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Reconcile: true}))
+	drift, err := InspectIndexes(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift)
 }
@@ -191,7 +191,7 @@ func TestLockTimeoutBoundsTheWaitPostgres(t *testing.T) {
 	require.NoError(t, holder.Exec(`LOCK TABLE jobs IN ROW EXCLUSIVE MODE`).Error)
 
 	start := time.Now()
-	err := InstallIndexesWithOptions(ctx, db, IndexOpts{LockTimeout: 200 * time.Millisecond})
+	err := InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{LockTimeout: 200 * time.Millisecond})
 	require.Error(t, err, "the build cannot take its lock while another transaction holds the table")
 	assert.Contains(t, err.Error(), "lock timeout")
 	assert.Less(t, time.Since(start), 5*time.Second, "and it gave up promptly")

@@ -33,7 +33,7 @@ func openBenchSQLite(b *testing.B) *gorm.DB {
 	b.Helper()
 	dsn := "file:" + filepath.Join(b.TempDir(), "bench.db") +
 		"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	db, err := openGORM(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func openBenchSQLite(b *testing.B) *gorm.DB {
 			_ = sqlDB.Close()
 		}
 	})
-	if err := Migrate(db); err != nil {
+	if err := Migrate(execOf(db)); err != nil {
 		b.Fatal(err)
 	}
 	return db
@@ -138,9 +138,9 @@ func benchHotPathCalls(b *testing.B, open func(*testing.B) *gorm.DB) {
 func benchDriver(b *testing.B, db *gorm.DB) Driver {
 	b.Helper()
 	if db.Name() == "postgres" {
-		return NewPostgresDriver(db)
+		return NewPostgresDriver(execOf(db))
 	}
-	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{SkipPragmaCheck: true})
+	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{SkipPragmaCheck: true})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func seedBenchJobs(ctx context.Context, b *testing.B, db *gorm.DB, n int) {
 	for i := range items {
 		items[i] = BatchItem{Kind: "bench.hot", Args: []byte(`{"n":1}`)}
 	}
-	if _, err := InsertMany(ctx, NewClient(db), items, BatchOpts{}); err != nil {
+	if _, err := InsertMany(ctx, NewClient(execOf(db)), items, BatchOpts{}); err != nil {
 		b.Fatal(err)
 	}
 }

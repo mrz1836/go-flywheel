@@ -10,7 +10,6 @@ import (
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -30,10 +29,10 @@ func seedNode(t testing.TB, db *gorm.DB, row jobNodeRow) {
 		row.Host = "host-" + row.ID
 	}
 	if len(row.Runners) == 0 {
-		row.Runners = datatypes.JSON(`[{"queues":["default"],"executor_class":"","concurrency":4,"in_flight":0}]`)
+		row.Runners = jsonText(`[{"queues":["default"],"executor_class":"","concurrency":4,"in_flight":0}]`)
 	}
 	if len(row.Kinds) == 0 {
-		row.Kinds = datatypes.JSON(`["mail.welcome","report.daily"]`)
+		row.Kinds = jsonText(`["mail.welcome","report.daily"]`)
 	}
 	require.NoError(t, db.Create(&row).Error)
 }
@@ -75,7 +74,7 @@ func TestListNodesFlagsAStaleNode(t *testing.T) {
 	seedNode(t, db, jobNodeRow{
 		ID: "beating", StartedAt: started, HeartbeatAt: nodesNow.Add(-30 * time.Second),
 		Version: "1.4.0", CommitHash: "abc1234", Scheduler: true,
-		Runners: datatypes.JSON(`[{"queues":["default"],"executor_class":"","concurrency":4,"in_flight":3},` +
+		Runners: jsonText(`[{"queues":["default"],"executor_class":"","concurrency":4,"in_flight":3},` +
 			`{"queues":["mail"],"executor_class":"ecs","concurrency":2,"in_flight":0}]`),
 	})
 	seedNode(t, db, jobNodeRow{
@@ -83,13 +82,13 @@ func TestListNodesFlagsAStaleNode(t *testing.T) {
 	})
 	seedNode(t, db, jobNodeRow{
 		ID: "draining-busy", StartedAt: started, HeartbeatAt: nodesNow, Draining: true, DrainRequestedAt: &requested,
-		Runners: datatypes.JSON(`[{"queues":["a"],"executor_class":"","concurrency":1,"in_flight":1}]`),
+		Runners: jsonText(`[{"queues":["a"],"executor_class":"","concurrency":1,"in_flight":1}]`),
 	})
 	seedNode(t, db, jobNodeRow{
 		ID: "draining-idle", StartedAt: started, HeartbeatAt: nodesNow, Draining: true, DrainRequestedAt: &requested,
 	})
 
-	nodes, err := ListNodes(ctx, db, ListNodesParams{})
+	nodes, err := ListNodes(ctx, execOf(db), ListNodesParams{})
 	require.NoError(t, err)
 	assert.True(t, nodeByID(t, nodes, "silent").Stale, "two minutes without a heartbeat is stale by default")
 	beating := nodeByID(t, nodes, "beating")
@@ -111,12 +110,12 @@ func TestListNodesFlagsAStaleNode(t *testing.T) {
 	assert.True(t, nodeByID(t, nodes, "draining-idle").Drained, "with nothing in flight it is")
 	assert.False(t, beating.Drained, "a node that is not draining is not drained")
 
-	nodes, err = ListNodes(ctx, db, ListNodesParams{StaleAfter: 10 * time.Second})
+	nodes, err = ListNodes(ctx, execOf(db), ListNodesParams{StaleAfter: 10 * time.Second})
 	require.NoError(t, err)
 	assert.True(t, nodeByID(t, nodes, "beating").Stale, "a shorter StaleAfter flags it")
 	assert.False(t, nodeByID(t, nodes, "draining-idle").Stale, "a heartbeat at now is never stale")
 
-	nodes, err = ListNodes(ctx, db, ListNodesParams{StoppedSince: stoppedAt.Add(-time.Minute), StaleAfter: time.Second})
+	nodes, err = ListNodes(ctx, execOf(db), ListNodesParams{StoppedSince: stoppedAt.Add(-time.Minute), StaleAfter: time.Second})
 	require.NoError(t, err)
 	stopped := nodeByID(t, nodes, "stopped")
 	assert.False(t, stopped.Stale, "a stopped node is never stale, however old its heartbeat")
@@ -143,16 +142,16 @@ func TestListNodesListsStoppedNodesBackToStoppedSince(t *testing.T) {
 		ID: "gone-lately", StartedAt: nodesNow.Add(-2 * time.Hour), HeartbeatAt: stoppedLately, StoppedAt: &stoppedLately,
 	})
 
-	nodes, err := ListNodes(ctx, db, ListNodesParams{})
+	nodes, err := ListNodes(ctx, execOf(db), ListNodesParams{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"live-newer", "live-older"}, nodeIDs(nodes), "a zero StoppedSince lists no stopped node")
 
-	nodes, err = ListNodes(ctx, db, ListNodesParams{StoppedSince: nodesNow.Add(-time.Hour)})
+	nodes, err = ListNodes(ctx, execOf(db), ListNodesParams{StoppedSince: nodesNow.Add(-time.Hour)})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"live-newer", "live-older", "gone-lately"}, nodeIDs(nodes),
 		"stopped nodes come after the nodes that have not stopped")
 
-	nodes, err = ListNodes(ctx, db, ListNodesParams{StoppedSince: stoppedLong})
+	nodes, err = ListNodes(ctx, execOf(db), ListNodesParams{StoppedSince: stoppedLong})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"live-newer", "live-older", "gone-lately", "gone-long"}, nodeIDs(nodes),
 		"a node that stopped exactly at StoppedSince is listed")
@@ -166,7 +165,7 @@ func TestListNodesListsStoppedNodesBackToStoppedSince(t *testing.T) {
 	for _, tc := range []struct {
 		limit, want int
 	}{{0, 100}, {-1, 100}, {3, 3}, {MaxReadLimit + 1, MaxReadLimit}} {
-		nodes, err := ListNodes(ctx, many, ListNodesParams{Limit: tc.limit})
+		nodes, err := ListNodes(ctx, execOf(many), ListNodesParams{Limit: tc.limit})
 		require.NoError(t, err)
 		assert.Len(t, nodes, tc.want, "Limit %d", tc.limit)
 	}
@@ -197,7 +196,7 @@ func TestRequestDrainRefusesAStoppedOrUnknownNode(t *testing.T) {
 		return row.DrainRequestedAt
 	}
 
-	require.NoError(t, RequestDrain(ctx, db, "live"))
+	require.NoError(t, RequestDrain(ctx, execOf(db), "live"))
 	got := drainRequested("live")
 	require.NotNil(t, got)
 	assert.True(t, at.Equal(*got))
@@ -209,26 +208,26 @@ func TestRequestDrainRefusesAStoppedOrUnknownNode(t *testing.T) {
 	assert.Equal(t, "retire host", entry.Reason)
 
 	later := clockCtx(WithActor(context.Background(), retire), models.NewFixedClock(at.Add(time.Hour)))
-	require.NoError(t, RequestDrain(later, db, "live"), "a repeated request is not an error")
+	require.NoError(t, RequestDrain(later, execOf(db), "live"), "a repeated request is not an error")
 	assert.True(t, at.Equal(*drainRequested("live")), "and keeps the first request's time")
 	assert.Len(t, auditRows(t, db, "live"), 1, "and records nothing")
 
-	require.ErrorIs(t, RequestDrain(ctx, db, "stopped"), ErrNodeNotFound, "a stopped node cannot drain")
+	require.ErrorIs(t, RequestDrain(ctx, execOf(db), "stopped"), ErrNodeNotFound, "a stopped node cannot drain")
 	assert.Nil(t, drainRequested("stopped"))
-	require.ErrorIs(t, RequestDrain(ctx, db, "no-such-node"), ErrNodeNotFound)
+	require.ErrorIs(t, RequestDrain(ctx, execOf(db), "no-such-node"), ErrNodeNotFound)
 	assert.Empty(t, auditRows(t, db, "stopped"))
 	assert.Empty(t, auditRows(t, db, "no-such-node"))
 
 	var ve *ValidationError
-	require.ErrorAs(t, RequestDrain(ctx, db, ""), &ve)
+	require.ErrorAs(t, RequestDrain(ctx, execOf(db), ""), &ve)
 	assert.Equal(t, "node_id", ve.Field)
 	seedNode(t, db, jobNodeRow{ID: "kept", StartedAt: nodesNow.Add(-time.Hour), HeartbeatAt: nodesNow})
 	for _, bad := range invalidActors() {
-		assertRefusedActor(t, RequestDrain(WithActor(context.Background(), bad.actor), db, "kept"), bad)
+		assertRefusedActor(t, RequestDrain(WithActor(context.Background(), bad.actor), execOf(db), "kept"), bad)
 	}
 	hookErr := errors.New("host record failed")
-	failing := WithAuditHook(ctx, func(context.Context, *gorm.DB, []AuditEntry) error { return hookErr })
-	require.ErrorIs(t, RequestDrain(failing, db, "kept"), hookErr)
+	failing := WithAuditHook(ctx, func(context.Context, Executor, []AuditEntry) error { return hookErr })
+	require.ErrorIs(t, RequestDrain(failing, execOf(db), "kept"), hookErr)
 	assert.Nil(t, drainRequested("kept"), "neither a refused actor nor a failed hook requests the drain")
 	assert.Empty(t, auditRows(t, db, "kept"))
 

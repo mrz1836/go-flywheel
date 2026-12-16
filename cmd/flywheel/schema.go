@@ -178,7 +178,7 @@ func newSchemaDiffCmd(configPath *string) *cobra.Command {
 				return err
 			}
 			defer closeDB(db)
-			statements, err := flywheel.SchemaDiff(cmd.Context(), db)
+			statements, err := flywheel.SchemaDiff(cmd.Context(), executorOf(db))
 			if err != nil {
 				return fmt.Errorf("schema diff: %w", err)
 			}

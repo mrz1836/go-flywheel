@@ -78,7 +78,7 @@ func TestMigrateOnStartRepairsAnInvalidIndexPostgres(t *testing.T) {
 	invalidateIndex(t, db, "jobs_finished")
 
 	require.NoError(t, migrateOnStart(db))
-	drift, err := flywheel.InspectIndexes(ctx, db)
+	drift, err := flywheel.InspectIndexes(ctx, executorOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "the invalid index was rebuilt valid")
 }
@@ -94,7 +94,7 @@ func TestRunDoctorRepairsAnInvalidIndexPostgres(t *testing.T) {
 
 	var out bytes.Buffer
 	cfg := &Config{DB: DBConfig{Postgres: "postgres://unused"}, Runtime: defaultConfig().Runtime}
-	require.NoError(t, runDoctor(context.Background(), &out, "cfg.yaml", cfg, db, flywheel.NewPostgresDriver(db)))
+	require.NoError(t, runDoctor(context.Background(), &out, "cfg.yaml", cfg, db, flywheel.NewPostgresDriver(executorOf(db))))
 	assert.Contains(t, out.String(), "indexes:      in sync")
 	assert.Contains(t, out.String(), "status:       OK")
 }

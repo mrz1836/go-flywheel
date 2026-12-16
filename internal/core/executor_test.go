@@ -28,25 +28,6 @@ func TestInsertCollisionIsIdenticalOnEveryAdapter(t *testing.T) {
 	assertCollisionIsIdenticalOnEveryAdapter(t, db, sqliteAdapters(db))
 }
 
-func TestInsertOptsExecAndTxBothSetIsRefused(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	tx := db.Begin()
-	require.NoError(t, tx.Error)
-	defer func() { _ = tx.Rollback() }()
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-
-	_, err = Enqueue(context.Background(), NewClient(db), "k", []byte(`{}`),
-		InsertOpts{Tx: tx, Exec: WrapSQL(sqlDB)})
-	require.ErrorIs(t, err, ErrValidation)
-	var ve *ValidationError
-	require.ErrorAs(t, err, &ve)
-	assert.Contains(t, ve.Message, "Exec")
-	assert.Contains(t, ve.Message, "Tx")
-	assert.Zero(t, countWhere(t, db, "jobs", "kind = ?", "k"), "nothing was written")
-}
-
 // TestInsertRowsAreByteIdentical writes the same row through GORM's Create (the
 // path every other insert and BeforeCreate still serve) and through the plain-SQL
 // insert, then compares every column the two stored.
@@ -68,7 +49,7 @@ func TestInsertRowsAreByteIdentical(t *testing.T) {
 	}
 	for name, opts := range cases {
 		t.Run(name, func(t *testing.T) {
-			c := NewClient(db)
+			c := NewClient(execOf(db))
 			st, err := c.stampFor(ctx, "same.kind", opts, insertOrigin{source: InsertSourceClient})
 			require.NoError(t, err)
 			old := buildRow(ctx, "same.kind", []byte(`{"n":1}`), opts)
@@ -146,63 +127,13 @@ func TestIsUniqueViolationReadsDriverErrorsByInterface(t *testing.T) {
 	assert.False(t, isUniqueViolation(errors.New("other")))
 }
 
-func TestReadKeyHoldersOnMatchesTheGormRead(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	ctx := context.Background()
-	c := NewClient(db)
-	old, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueKey: "uk", UniqueActiveKey: "uak"})
-	require.NoError(t, err)
-	require.NoError(t, CancelJob(ctx, db, old))
-	live, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueActiveKey: "uak"})
-	require.NoError(t, err)
-	require.NoError(t, db.Delete(&jobRow{ID: old}).Error)
-
-	ex, err := bridgeGORM(db)
-	require.NoError(t, err)
-	for _, tc := range []struct{ keys, active []string }{
-		{[]string{"uk"}, nil}, {nil, []string{"uak"}}, {[]string{"uk", "uk", ""}, []string{"uak"}}, {nil, []string{""}},
-	} {
-		want, err := readKeyHolders(ctx, db, tc.keys, tc.active)
-		require.NoError(t, err)
-		got, err := readKeyHoldersOn(ctx, ex, tc.keys, tc.active)
-		require.NoError(t, err)
-		assert.Equal(t, want, got, "%v / %v", tc.keys, tc.active)
-	}
-	h, err := readKeyHoldersOn(ctx, ex, []string{"uk"}, []string{"uak"})
-	require.NoError(t, err)
-	assert.Equal(t, old, h.byKey["uk"], "a soft-deleted holder still holds its key")
-	assert.Equal(t, live, h.byActiveKey["uak"])
-}
-
-func TestHandleClockKeepsAGormContextClock(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	fixed := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
-	tx := db.Begin().WithContext(models.WithClock(context.Background(), models.NewFixedClock(fixed)))
-	defer func() { _ = tx.Rollback() }()
-
-	id, err := Enqueue(context.Background(), NewClient(db), "k", []byte(`{}`), InsertOpts{Tx: tx})
-	require.NoError(t, err)
-	var row jobRow
-	require.NoError(t, tx.First(&row, "id = ?", id).Error)
-	assert.True(t, row.CreatedAt.Equal(fixed), "created_at %v", row.CreatedAt)
-
-	other := time.Date(2031, 1, 1, 0, 0, 0, 0, time.UTC)
-	id2, err := Enqueue(models.WithClock(context.Background(), models.NewFixedClock(other)), NewClient(db), "k", []byte(`{}`), InsertOpts{Tx: tx})
-	require.NoError(t, err)
-	row = jobRow{}
-	require.NoError(t, tx.First(&row, "id = ?", id2).Error)
-	assert.True(t, row.CreatedAt.Equal(other), "the call's ctx clock wins: %v", row.CreatedAt)
-}
-
 func TestInsertManyRefusesAnExecOnAnItem(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 
-	_, err = InsertMany(context.Background(), NewClient(db),
+	_, err = InsertMany(context.Background(), NewClient(execOf(db)),
 		[]BatchItem{{Kind: "k", Args: []byte(`{}`), Opts: InsertOpts{Exec: WrapSQL(sqlDB)}}}, BatchOpts{})
 	require.ErrorIs(t, err, ErrValidation)
 	var ve *ValidationError

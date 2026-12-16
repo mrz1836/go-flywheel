@@ -14,10 +14,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/mrz1836/go-foundation/backoff"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ctxutil"
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/datatypes"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // maxErrorMessage is the byte cap on a stored JobRun.error_message.
@@ -75,9 +74,9 @@ type Driver interface {
 	// would get it wrong.
 	RenewLease(ctx context.Context, jobID, leaseToken string, until time.Time) (held bool, err error)
 
-	// InsertChild writes one follow-up job on tx, skipping a unique_key
+	// InsertChild writes one follow-up job through ex, skipping a unique_key
 	// collision without error.
-	InsertChild(ctx context.Context, tx *gorm.DB, fu FollowUp, parentID string) error
+	InsertChild(ctx context.Context, ex Executor, fu FollowUp, parentID string) error
 
 	// Sweep reclaims jobs whose lease has expired (state running, leased_until
 	// older than now by DriverOpts.ReclaimGrace, which the built-in drivers
@@ -534,10 +533,9 @@ const claimedColumns = `jobs.id, jobs.kind, jobs.queue, jobs.args, jobs.attempt,
     jobs.timeout_ms, jobs.parent_job_id, jobs.tags, jobs.created_at, jobs.scheduled_at, jobs.metadata`
 
 // scanClaimedRow scans one row of claimedColumns into a jobRow, by position,
-// with scan, a Rows' or a Row's Scan. The JSON columns go through
-// datatypes.JSON's own Scan, which copies the value whether the driver hands
-// it over as bytes or as text; ids scan into strings, so a uuid id reads as
-// its text.
+// with scan, a Rows' or a Row's Scan. The JSON columns go through jsonText's
+// Scan, which copies the value whether the driver hands it over as bytes or as
+// text; ids scan into strings, so a uuid id reads as its text.
 func scanClaimedRow(scan func(dest ...any) error) (jobRow, error) {
 	var r jobRow
 	err := scan(&r.ID, &r.Kind, &r.Queue, &r.Args, &r.Attempt, &r.MaxAttempts,
@@ -570,7 +568,7 @@ func truncate(s string, n int) string {
 // against PostgreSQL. Each dialect declares Sweep and drives the shared loop
 // below, so the compiler is the enforcement.
 type baseDriver struct {
-	db   *gorm.DB
+	db   Executor
 	opts DriverOpts
 }
 
@@ -606,17 +604,14 @@ func (d *baseDriver) InsertRunStub(
 		CreatedAt:     startedAt,
 	})
 	if err != nil {
-		return fmt.Errorf("jobs: insert run stub: %w", models.WrapDBError(err))
-	}
-	ex, err := bridgeGORM(d.db)
-	if err != nil {
 		return fmt.Errorf("jobs: insert run stub: %w", err)
 	}
+	ex := withSQLiteTimes(d.db)
 	if _, err := ex.Exec(ctx, insertRunStubSQL,
 		row.ID, row.JobID, row.Attempt, row.Kind, row.Queue, row.ExecutorClass, row.ExecutorID,
 		row.StartedAt, row.Outcome, row.QueueWaitMs, row.CreatedAt,
 	); err != nil {
-		return fmt.Errorf("jobs: insert run stub: %w", models.WrapDBError(err))
+		return fmt.Errorf("jobs: insert run stub: %w", err)
 	}
 	return nil
 }
@@ -755,7 +750,7 @@ func runFinalizeUpdate(
 // cut, so a reader can tell a cut message from a whole one; error_message itself
 // stays a plain prefix of what the worker returned. A recovered panic's stack,
 // when given, is kept as "stack", at most 16 KiB.
-func runErrorFields(message, stack string) (string, datatypes.JSON, error) {
+func runErrorFields(message, stack string) (string, jsonText, error) {
 	stored := truncate(message, maxErrorMessage)
 	fields := map[string]any{"message": stored}
 	if len(stored) < len(message) {
@@ -769,7 +764,7 @@ func runErrorFields(message, stack string) (string, datatypes.JSON, error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("jobs: marshal error payload: %w", err)
 	}
-	return stored, datatypes.JSON(payload), nil
+	return stored, jsonText(payload), nil
 }
 
 // TruncatedOutput is what a run stores in place of a Result.Output whose JSON
@@ -792,7 +787,7 @@ type TruncatedOutput struct {
 // whose JSON is larger than maxBytes stores a TruncatedOutput instead. It is
 // shared by the finalize path and SeedRun so both land the same bytes in the
 // column ListRuns reads back.
-func marshalRunOutput(output any, maxBytes int) (datatypes.JSON, error) {
+func marshalRunOutput(output any, maxBytes int) (jsonText, error) {
 	if output == nil {
 		return nil, nil
 	}
@@ -801,7 +796,7 @@ func marshalRunOutput(output any, maxBytes int) (datatypes.JSON, error) {
 		return nil, fmt.Errorf("jobs: marshal output: %w", err)
 	}
 	if len(out) <= maxBytes {
-		return datatypes.JSON(out), nil
+		return jsonText(out), nil
 	}
 	marker, err := json.Marshal(TruncatedOutput{
 		Truncated: true,
@@ -811,7 +806,7 @@ func marshalRunOutput(output any, maxBytes int) (datatypes.JSON, error) {
 	if err != nil {
 		return nil, fmt.Errorf("jobs: marshal truncated output: %w", err)
 	}
-	return datatypes.JSON(marker), nil
+	return jsonText(marker), nil
 }
 
 // Finalize applies one attempt's outcome — the run-row update, the jobs.state
@@ -824,7 +819,7 @@ func marshalRunOutput(output any, maxBytes int) (datatypes.JSON, error) {
 // to tell: re-deriving the plan on the far side would produce the outcome the
 // attempt *would* have had, which is exactly the wrong answer.
 //
-// Its own statements are plain SQL on the transaction gormTx opens: the stub's
+// Its own statements are plain SQL on the transaction inTx opens: the stub's
 // start (runStartedSQL), the fenced state advance (finalizeFenceSQL), the state
 // a superseding claim left (liveJobStateSQL), and the run row with its finish
 // entry (finalizeRunRow), the follow-up inserts (insertFollowUps), and the
@@ -851,7 +846,7 @@ func (d *baseDriver) Finalize(
 	// its values, so the clock and request id InsertChild reads still resolve.
 	txCtx := context.WithoutCancel(ctx)
 
-	err := gormTx(txCtx, d.db, func(ex Executor) error {
+	err := inTx(txCtx, d.db, func(ex Executor) error {
 		var startedAt time.Time
 		if err := ex.QueryRow(txCtx, runStartedSQL, runID).Scan(&startedAt); err != nil {
 			return fmt.Errorf("jobs: load run stub: %w", err)
@@ -991,11 +986,8 @@ const liveJobStateSQL = `SELECT state FROM jobs WHERE id = $1 AND deleted_at IS 
 func (d *baseDriver) RenewLease(
 	ctx context.Context, jobID, leaseToken string, until time.Time,
 ) (bool, error) {
-	ex, err := bridgeGORM(d.db)
-	if err != nil {
-		return false, fmt.Errorf("jobs: renew lease: %w", err)
-	}
-	n, err := ex.Exec(ctx, renewLeaseSQL, until, models.ClockFrom(ctx).Now(ctx), jobID, leaseToken)
+	ex := withSQLiteTimes(d.db)
+	n, err := ex.Exec(ctx, renewLeaseSQL, until, clock.ClockFrom(ctx).Now(ctx), jobID, leaseToken)
 	if err != nil {
 		return false, fmt.Errorf("jobs: renew lease: %w", err)
 	}
@@ -1048,15 +1040,15 @@ func buildChildRow(
 	if err != nil {
 		return jobRow{}, fmt.Errorf("jobs: build follow-up %q: %w", fu.Kind, err)
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	row := jobRow{
-		ID:            models.NewID(),
+		ID:            ids.NewID(),
 		CreatedAt:     now,
 		UpdatedAt:     now,
 		Metadata:      st.metadata,
 		Kind:          fu.Kind,
 		Queue:         queue,
-		Args:          datatypes.JSON(payload),
+		Args:          jsonText(payload),
 		Priority:      orInt(routed.Priority, defaultPriority),
 		State:         string(StateAvailable),
 		MaxAttempts:   orInt(routed.MaxAttempts, defaultMaxAttempts),
@@ -1081,7 +1073,7 @@ func buildChildRow(
 	return row, nil
 }
 
-// InsertChild writes one follow-up job on tx. A unique_key collision is
+// InsertChild writes one follow-up job through ex. A unique_key collision is
 // surfaced as ErrAlreadyEnqueued so Finalize can skip it without aborting.
 //
 // It remains on the Driver interface as a single-row public seam, but production
@@ -1094,22 +1086,19 @@ func buildChildRow(
 // id, not its metadata, so the child inherits no trace context.
 //
 // The row gets the defaults every insert gets (completeRow) and is written by
-// insertChildSQL, one statement on the executor over tx: it joins tx when tx is
-// a transaction, and commits on its own when tx is a pool. The statement has no
-// conflict clause, so a collision is the database's own unique violation, which
-// on PostgreSQL aborts a transaction tx is in.
+// insertChildSQL, one statement on ex: it joins ex's transaction when ex is one,
+// and commits on its own when ex is a pool. The statement has no conflict
+// clause, so a collision is the database's own unique violation, which on
+// PostgreSQL aborts a transaction ex is in.
 func (d *baseDriver) InsertChild(
-	ctx context.Context, tx *gorm.DB, fu FollowUp, parentID string,
+	ctx context.Context, ex Executor, fu FollowUp, parentID string,
 ) error {
 	row, err := buildChildRow(ctx, fu, parentID, parentID, InsertSourceFollowUp,
 		kindDefaultsFrom(ctx, fu.Kind), traceContext{})
 	if err != nil {
 		return err
 	}
-	ex, err := bridgeGORM(tx)
-	if err != nil {
-		return fmt.Errorf("jobs: insert child: %w", err)
-	}
+	ex = withSQLiteTimes(ex)
 	err = completeRow(&row)
 	if err == nil {
 		_, err = ex.Exec(ctx, insertChildSQL, insertArgs(&row)...)
@@ -1117,10 +1106,10 @@ func (d *baseDriver) InsertChild(
 	switch {
 	case err == nil:
 		return nil
-	case isDuplicateKey(err):
+	case isUniqueViolation(err):
 		return ErrAlreadyEnqueued
 	default:
-		return fmt.Errorf("jobs: insert child: %w", models.WrapDBError(err))
+		return fmt.Errorf("jobs: insert child: %w", err)
 	}
 }
 
@@ -1179,13 +1168,14 @@ func (d *baseDriver) sweep(ctx context.Context, now time.Time, reclaim reclaimFu
 // It returns the batch's jobs in reclaim order, each with its crashed run and the
 // state the reclaim applied.
 //
-// GORM opens the transaction (gormTx), so a SQLite DSN's _txlock=immediate
-// applies to it, and every statement in it is plain SQL on its executor.
+// inTx opens the transaction on the driver's executor, so a SQLite DSN's
+// _txlock=immediate applies to it, and every statement in it is plain SQL on its
+// executor.
 func (d *baseDriver) sweepBatch(
 	ctx context.Context, now, cutoff time.Time, limit int, reclaim reclaimFunc,
 ) ([]SweptJob, error) {
 	var swept []SweptJob
-	err := gormTx(ctx, d.db, func(ex Executor) error {
+	err := inTx(ctx, d.db, func(ex Executor) error {
 		jobs, err := reclaim(ctx, ex, now, cutoff, limit)
 		if err != nil {
 			return err
@@ -1604,7 +1594,7 @@ func validateBarrier(result Result, maxChildren int) error {
 // there are none. queue is on the RawJob; executor_class and priority are read
 // from the parent row on ex (barrierRoutingSQL), which is the rare declaration
 // path rather than a per-finalize cost.
-func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barrier) (string, datatypes.JSON, error) {
+func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barrier) (string, jsonText, error) {
 	var parentClass string
 	var parentPriority int
 	if err := ex.QueryRow(ctx, barrierRoutingSQL, raw.ID).Scan(&parentClass, &parentPriority); err != nil {
@@ -1632,7 +1622,7 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 	if err != nil {
 		return "", nil, fmt.Errorf("jobs: marshal barrier spec: %w", err)
 	}
-	return b.Kind, datatypes.JSON(specJSON), nil
+	return b.Kind, jsonText(specJSON), nil
 }
 
 // fireBarrierIfCompleteOn enqueues a parent's barrier continuation when the
@@ -1654,8 +1644,8 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 // on a soft-deleted parent: the gate (barrierGateSQL), the locked re-read
 // (barrierLockSQL, with FOR UPDATE on PostgreSQL), the count of the pending
 // children (barrierSiblingsSQL), the continuation's insert (conflictInsertChunk),
-// and the clear (clearBarrierSQL). The clear stamps updated_at with gormNow: the
-// GORM handle's NowFunc, not the context's clock.
+// and the clear (clearBarrierSQL). The clear stamps updated_at with the local
+// wall clock, as GORM's default NowFunc did, not the context's clock.
 //
 // spawnedBy is the child whose terminal transition this check follows, which an
 // InsertHook on ctx's Client sees as the continuation's InsertInfo.SpawnedBy; a
@@ -1739,7 +1729,7 @@ func fireBarrierIfCompleteOn(
 		return false, fmt.Errorf("jobs: enqueue barrier continuation: %w", err)
 	}
 	var c sqlArgs
-	set := setList(&c, map[string]any{"barrier_kind": nil, "barrier_spec": nil, "updated_at": gormNow(ex)})
+	set := setList(&c, map[string]any{"barrier_kind": nil, "barrier_spec": nil, "updated_at": time.Now().Local()})
 	if _, err := ex.Exec(ctx, fmt.Sprintf(clearBarrierSQL, set, c.bind(parentID)), c.vals...); err != nil {
 		return false, fmt.Errorf("jobs: clear fired barrier: %w", err)
 	}
@@ -1792,7 +1782,7 @@ func fireDiscardedParentsBarriers(ctx context.Context, ex Executor, jobs []recla
 // stored for its continuation. A spec that stored none of them, as one declared
 // without the continuation kind's Defaults, yields zero values, which leave the
 // runtime's max attempts, no timeout, and no tags.
-func barrierSpecDefaults(specJSON datatypes.JSON) (*kindDefaults, error) {
+func barrierSpecDefaults(specJSON jsonText) (*kindDefaults, error) {
 	var spec barrierSpec
 	if err := json.Unmarshal(specJSON, &spec); err != nil {
 		return nil, fmt.Errorf("jobs: unmarshal barrier spec: %w", err)
@@ -1809,7 +1799,7 @@ func barrierSpecDefaults(specJSON datatypes.JSON) (*kindDefaults, error) {
 // generation (and shows up in the parent's own Progress rollup), and the unique key
 // is the parent id, so the barrier enqueues at most one continuation ever — even
 // under a torn retry, where ON CONFLICT DO NOTHING absorbs the second insert.
-func followUpFromBarrierSpec(kind string, specJSON datatypes.JSON, parentID string) (FollowUp, error) {
+func followUpFromBarrierSpec(kind string, specJSON jsonText, parentID string) (FollowUp, error) {
 	var spec barrierSpec
 	if err := json.Unmarshal(specJSON, &spec); err != nil {
 		return FollowUp{}, fmt.Errorf("jobs: unmarshal barrier spec: %w", err)

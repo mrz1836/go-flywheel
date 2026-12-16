@@ -38,7 +38,7 @@ func (w stampTestWorker) Work(ctx context.Context, job *Job[json.RawMessage]) (R
 func stampRunner(t *testing.T, db *gorm.DB, reg *Registry, client *Client, queues ...string) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
-		DB:            db,
+		DB:            execOf(db),
 		Driver:        driverForTest(t, db),
 		Registry:      reg,
 		Client:        client,
@@ -91,14 +91,14 @@ func TestInsertRefusesOversizedMetadataAndBadTags(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			ctx := ctxutil.WithRequestID(context.Background(), "req-tags")
-			id, err := Enqueue(ctx, NewClient(db), "stamp.tags", []byte(`{}`), InsertOpts{
+			id, err := Enqueue(ctx, NewClient(execOf(db)), "stamp.tags", []byte(`{}`), InsertOpts{
 				Tags: []string{"b", "a", "b"}, Metadata: map[string]any{"k": "v"},
 			})
 			require.NoError(t, err)
 			row := jobRowByID(t, db, id)
 			assert.JSONEq(t, `["b","a"]`, string(row.Tags))
 			assert.JSONEq(t, `{"k":"v","request_id":"req-tags"}`, string(row.Metadata))
-			view, err := FindJob(ctx, db, id)
+			view, err := FindJob(ctx, execOf(db), id)
 			require.NoError(t, err)
 			assert.Equal(t, []string{"b", "a"}, view.Tags)
 		})
@@ -117,9 +117,9 @@ func TestInsertRefusesOversizedMetadataAndBadTags(t *testing.T) {
 				{[]string{longest}, []string{longest}},
 				{[]string{"ünïcode"}, []string{"ünïcode"}},
 			} {
-				id, err := Enqueue(context.Background(), NewClient(db), "stamp.tags", []byte(`{}`), InsertOpts{Tags: tc.tags})
+				id, err := Enqueue(context.Background(), NewClient(execOf(db)), "stamp.tags", []byte(`{}`), InsertOpts{Tags: tc.tags})
 				require.NoError(t, err)
-				view, err := FindJob(context.Background(), db, id)
+				view, err := FindJob(context.Background(), execOf(db), id)
 				require.NoError(t, err)
 				assert.Equal(t, tc.want, view.Tags)
 			}
@@ -140,7 +140,7 @@ func TestInsertRefusesOversizedMetadataAndBadTags(t *testing.T) {
 			t.Run("refused_"+name, func(t *testing.T) {
 				t.Parallel()
 				db := newDB(t)
-				_, err := Enqueue(context.Background(), NewClient(db), "stamp.tags", []byte(`{}`), InsertOpts{Tags: tags})
+				_, err := Enqueue(context.Background(), NewClient(execOf(db)), "stamp.tags", []byte(`{}`), InsertOpts{Tags: tags})
 				requireValidation(t, err, "tags")
 				for _, tag := range tags {
 					if tag != "" {
@@ -160,7 +160,7 @@ func TestInsertRefusesOversizedMetadataAndBadTags(t *testing.T) {
 		t.Run("kept_at_the_limit", func(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
-			id, err := Enqueue(context.Background(), NewClient(db), "stamp.meta", []byte(`{}`),
+			id, err := Enqueue(context.Background(), NewClient(execOf(db)), "stamp.meta", []byte(`{}`),
 				InsertOpts{Metadata: pad(MaxMetadataBytes)})
 			require.NoError(t, err)
 			assert.Len(t, jobRowByID(t, db, id).Metadata, MaxMetadataBytes)
@@ -169,17 +169,17 @@ func TestInsertRefusesOversizedMetadataAndBadTags(t *testing.T) {
 		hookPad := func(context.Context, InsertInfo) map[string]any { return pad(MaxMetadataBytes + 1) }
 		for name, insert := range map[string]func(db *gorm.DB) error{
 			"merged_8193_bytes": func(db *gorm.DB) error {
-				_, err := Enqueue(context.Background(), NewClient(db), "stamp.meta", []byte(`{}`),
+				_, err := Enqueue(context.Background(), NewClient(execOf(db)), "stamp.meta", []byte(`{}`),
 					InsertOpts{Metadata: pad(MaxMetadataBytes + 1)})
 				return err
 			},
 			"unencodable": func(db *gorm.DB) error {
-				_, err := Enqueue(context.Background(), NewClient(db), "stamp.meta", []byte(`{}`),
+				_, err := Enqueue(context.Background(), NewClient(execOf(db)), "stamp.meta", []byte(`{}`),
 					InsertOpts{Metadata: map[string]any{"ch": make(chan int)}})
 				return err
 			},
 			"a_hook_result_past_the_limit": func(db *gorm.DB) error {
-				c := NewClientWithOptions(db, ClientOpts{InsertHook: hookPad})
+				c := NewClientWithOptions(execOf(db), ClientOpts{InsertHook: hookPad})
 				_, err := Enqueue(context.Background(), c, "stamp.meta", []byte(`{}`), InsertOpts{})
 				return err
 			},
@@ -202,13 +202,13 @@ func TestInsertRefusesOversizedMetadataAndBadTags(t *testing.T) {
 			items[i] = BatchItem{Kind: "stamp.many", Args: []byte(`{}`), Opts: InsertOpts{Tags: []string{"ok"}}}
 		}
 		items[6].Opts.Tags = []string{""}
-		res, err := InsertMany(ctx, NewClient(db), items, BatchOpts{ChunkSize: 2})
+		res, err := InsertMany(ctx, NewClient(execOf(db)), items, BatchOpts{ChunkSize: 2})
 		requireValidation(t, err, "tags")
 		assert.Contains(t, err.Error(), "item 6")
 		assert.Zero(t, res.Inserted)
 		assert.Zero(t, countJobsOfKind(t, db, "stamp.many"), "no chunk is written before every item is checked")
 
-		_, err = InsertManyTyped(ctx, NewClient(db), []stampArgs{{N: 1}, {N: 2}},
+		_, err = InsertManyTyped(ctx, NewClient(execOf(db)), []stampArgs{{N: 1}, {N: 2}},
 			InsertOpts{Metadata: map[string]any{"ch": make(chan int)}}, BatchOpts{})
 		requireValidation(t, err, "metadata")
 		assert.Zero(t, countJobsOfKind(t, db, stampArgs{}.Kind()))
@@ -228,7 +228,7 @@ func TestInsertRefusesOversizedMetadataAndBadTags(t *testing.T) {
 				}}}, nil
 			}})
 			Register(reg, stampTestWorker{kind: "stamp.child"})
-			_, err := Enqueue(ctx, NewClient(db), "stamp.spawner", []byte(`{}`), InsertOpts{RequestID: "req-spawner"})
+			_, err := Enqueue(ctx, NewClient(execOf(db)), "stamp.spawner", []byte(`{}`), InsertOpts{RequestID: "req-spawner"})
 			require.NoError(t, err)
 			require.NoError(t, drainWithin(stampRunner(t, db, reg, nil, "default")))
 
@@ -246,7 +246,7 @@ func TestInsertRefusesOversizedMetadataAndBadTags(t *testing.T) {
 				return Result{FollowUps: []FollowUp{{Kind: "stamp.child", Tags: []string{strings.Repeat("x", MaxTagBytes+1)}}}}, nil
 			}})
 			Register(reg, stampTestWorker{kind: "stamp.child"})
-			id, err := Enqueue(ctx, NewClient(db), "stamp.spawner", []byte(`{}`), InsertOpts{})
+			id, err := Enqueue(ctx, NewClient(execOf(db)), "stamp.spawner", []byte(`{}`), InsertOpts{})
 			require.NoError(t, err)
 			err = drainWithin(stampRunner(t, db, reg, nil, "default"))
 			requireValidation(t, err, "tags")
@@ -271,7 +271,7 @@ func TestNeitherHookNorCallerReplacesTheRequestID(t *testing.T) {
 	hook := func(context.Context, InsertInfo) map[string]any {
 		return map[string]any{"request_id": "y", "k": "hook", "h": 1}
 	}
-	c := NewClientWithOptions(db, ClientOpts{InsertHook: hook})
+	c := NewClientWithOptions(execOf(db), ClientOpts{InsertHook: hook})
 	caller := map[string]any{"request_id": "x", "k": "caller"}
 	withID := ctxutil.WithRequestID(context.Background(), "ctx-id")
 
@@ -325,7 +325,7 @@ func (r *hookRecorder) bySource(src InsertSource) []InsertInfo {
 // hookedClient returns a recorder and a Client whose InsertHook it is.
 func hookedClient(db *gorm.DB) (*hookRecorder, *Client) {
 	rec := &hookRecorder{}
-	return rec, NewClientWithOptions(db, ClientOpts{InsertHook: rec.hook})
+	return rec, NewClientWithOptions(execOf(db), ClientOpts{InsertHook: rec.hook})
 }
 
 // assertStamped asserts the job's metadata carries the hook's keys for src.
@@ -420,7 +420,7 @@ func runSpawningJob(t *testing.T, db *gorm.DB) (*hookRecorder, string) {
 	for _, kind := range []string{"stamp.child", "stamp.loose", "stamp.cont"} {
 		Register(reg, stampTestWorker{kind: kind})
 	}
-	parentID, err := Enqueue(ctx, NewClient(db), "stamp.parent", []byte(`{}`), InsertOpts{RequestID: "req-parent"})
+	parentID, err := Enqueue(ctx, NewClient(execOf(db)), "stamp.parent", []byte(`{}`), InsertOpts{RequestID: "req-parent"})
 	require.NoError(t, err)
 	require.NoError(t, drainWithin(stampRunner(t, db, reg, client, "default")))
 	require.Equal(t, string(StateSucceeded), jobRowOfKind(t, db, "stamp.cont").State)
@@ -464,10 +464,10 @@ func hookFinalizeBarrierCase(t *testing.T, db *gorm.DB) {
 func hookPeriodicCase(t *testing.T, db *gorm.DB) {
 	rec, client := hookedClient(db)
 	t0 := time.Now().UTC().Truncate(time.Second)
-	require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), models.NewFixedClock(t0)), db, PeriodicSpec{
+	require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), models.NewFixedClock(t0)), execOf(db), PeriodicSpec{
 		Slug: "stamp-every-minute", Kind: "stamp.periodic", Every: time.Minute, Active: true,
 	}))
-	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: client})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: client})
 	n, err := s.Tick(clockCtx(context.Background(), models.NewFixedClock(t0.Add(90*time.Second))))
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
@@ -483,7 +483,7 @@ func hookPeriodicCase(t *testing.T, db *gorm.DB) {
 func hookSweepBarrierCase(t *testing.T, db *gorm.DB) {
 	rec, client := hookedClient(db)
 	d := driverForTest(t, db)
-	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: client, Driver: d})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: client, Driver: d})
 	ctx := context.Background()
 	parentID := declareBarrierParent(t, d, db, ctx, "stamp.child", "stamp.cont", 2)
 	require.NoError(t, db.Model(&jobRow{}).Where("parent_job_id = ?", parentID).Update("max_attempts", 1).Error)
@@ -533,12 +533,12 @@ func hookControlCases() []hookPathCase {
 	return []hookPathCase{
 		{"CancelJob", func(t *testing.T, db *gorm.DB) {
 			_, childID := controlBarrierParent(t, db)
-			require.NoError(t, CancelJob(ctxutil.WithRequestID(context.Background(), "req-control"), db, childID))
+			require.NoError(t, CancelJob(ctxutil.WithRequestID(context.Background(), "req-control"), execOf(db), childID))
 			assertUnstampedContinuation(t, db, "req-control")
 		}},
 		{"CancelByParent", func(t *testing.T, db *gorm.DB) {
 			parentID, _ := controlBarrierParent(t, db)
-			_, err := CancelByParent(ctxutil.WithRequestID(context.Background(), "req-control"), db, parentID, ScopeOpts{})
+			_, err := CancelByParent(ctxutil.WithRequestID(context.Background(), "req-control"), execOf(db), parentID, ScopeOpts{})
 			require.NoError(t, err)
 			assertUnstampedContinuation(t, db, "req-control")
 		}},
@@ -551,10 +551,10 @@ func hookControlCases() []hookPathCase {
 				if err := json.Unmarshal(job.Args, &target); err != nil {
 					return Result{}, err
 				}
-				return Result{}, CancelJob(ctx, db, target.Child)
+				return Result{}, CancelJob(ctx, execOf(db), target.Child)
 			}})
 			Register(reg, stampTestWorker{kind: "stamp.cont"})
-			_, err := Enqueue(context.Background(), NewClient(db), "stamp.canceller",
+			_, err := Enqueue(context.Background(), NewClient(execOf(db)), "stamp.canceller",
 				[]byte(fmt.Sprintf(`{"Child":%q}`, childID)), InsertOpts{RequestID: "req-worker"})
 			require.NoError(t, err)
 			require.NoError(t, drainWithin(stampRunner(t, db, reg, client, "default")))

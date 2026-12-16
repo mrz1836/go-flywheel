@@ -81,12 +81,12 @@ func TestJobLoggerCarriesQueueAndAttempt(t *testing.T) {
 		cfg.Logger = slog.New(slog.NewJSONHandler(logs, nil))
 	})
 
-	id, err := Insert(ctx, NewClient(db), loggerArgs{}, InsertOpts{Queue: "periodic", MaxAttempts: 2})
+	id, err := Insert(ctx, NewClient(execOf(db)), loggerArgs{}, InsertOpts{Queue: "periodic", MaxAttempts: 2})
 	require.NoError(t, err)
 	runToIdle(t, ctx, r)
 	require.Equal(t, string(StateSucceeded), jobState(t, db, id))
 
-	runs, err := ListRuns(ctx, db, id, ListRunsParams{})
+	runs, err := ListRuns(ctx, execOf(db), id, ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 2)
 	runIDs := map[float64]string{}

@@ -58,18 +58,14 @@ func sqliteTimeArgs(args []any) []any {
 // never depend on the driver or its settings: modernc.org/sqlite, for one,
 // formats a bound time.Time differently by default, and cannot read its own
 // text back. The core applies it wherever it receives an executor, so a
-// host's adapter receives the same text as WrapSQL and the GORM bridge.
+// host's adapter receives the same text as WrapSQL.
 //
 // It returns ex itself when ex is not SQLite, since a PostgreSQL timestamptz
-// takes a time value, and when ex is already wrapped. The wrapper keeps what the
+// takes a time value, and when ex already formats them (formatsSQLiteTimes). The wrapper keeps what the
 // runtime asks of an executor: it reports SQLite, and over a Beginner it is one,
 // whose transactions are wrapped too.
 func withSQLiteTimes(ex Executor) Executor {
-	if dialectOf(ex) != DialectSQLite {
-		return ex
-	}
-	switch ex.(type) {
-	case *sqliteTimes, *sqliteTimesPool, *sqliteTimesTx:
+	if dialectOf(ex) != DialectSQLite || formatsSQLiteTimes(ex) {
 		return ex
 	}
 	if b, ok := ex.(Beginner); ok {
@@ -77,6 +73,30 @@ func withSQLiteTimes(ex Executor) Executor {
 	}
 	return &sqliteTimes{ex: ex}
 }
+
+// formatsSQLiteTimes reports whether ex already binds times as the text the
+// core formats: one of the wrappers withSQLiteTimes returns, or the executor
+// inTx hands out over one.
+func formatsSQLiteTimes(ex Executor) bool {
+	switch e := ex.(type) {
+	case *sqliteTimes, *sqliteTimesPool, *sqliteTimesTx:
+		return true
+	case *txScope:
+		return formatsSQLiteTimes(e.ex)
+	}
+	return false
+}
+
+// WithSQLiteTimes returns ex so that, on SQLite, each time a statement binds
+// reaches ex as text the core formatted, exactly as every public entry point
+// treats the executor it receives (withSQLiteTimes). It returns ex itself on
+// PostgreSQL and when ex already formats them.
+//
+// It exists for go-flywheel's own packages outside the core, such as the node
+// registry, which reach the core only through its exported names. Being under
+// internal/, it is out of reach of every other module, and the root package
+// does not forward it.
+func WithSQLiteTimes(ex Executor) Executor { return withSQLiteTimes(ex) }
 
 // sqliteTimes is a SQLite executor whose statements bind times as text.
 type sqliteTimes struct {

@@ -126,7 +126,7 @@ func TestRunnerSuccessfulJobReachesSucceededState(t *testing.T) {
 	Register(reg, w)
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(db), successArgs{V: "ok"}, InsertOpts{})
+	id, err := Insert(context.Background(), NewClient(execOf(db)), successArgs{V: "ok"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
@@ -144,7 +144,7 @@ func TestRunnerTransientErrorRetriesThenSucceeds(t *testing.T) {
 	Register(reg, w)
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(db), retryArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(context.Background(), NewClient(execOf(db)), retryArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
@@ -162,7 +162,7 @@ func TestRunnerPermanentErrorDiscardsImmediately(t *testing.T) {
 	Register(reg, w)
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(db), permanentArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(context.Background(), NewClient(execOf(db)), permanentArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
@@ -179,7 +179,7 @@ func TestRunnerExceedsMaxAttemptsDiscards(t *testing.T) {
 	Register(reg, w)
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(db),
+	id, err := Insert(context.Background(), NewClient(execOf(db)),
 		retryArgs{V: "x"}, InsertOpts{MaxAttempts: 3})
 	require.NoError(t, err)
 
@@ -197,7 +197,7 @@ func TestRunnerPanicRecoveryClassifiesAsTransientByDefault(t *testing.T) {
 	Register(reg, w)
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(db), panicArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(context.Background(), NewClient(execOf(db)), panicArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
@@ -215,7 +215,7 @@ func TestRunnerSnoozeReschedulesWithoutConsumingAttempt(t *testing.T) {
 	Register(reg, w)
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(db), snoozeArgs{V: "x"}, InsertOpts{MaxAttempts: 2})
+	id, err := Insert(context.Background(), NewClient(execOf(db)), snoozeArgs{V: "x"}, InsertOpts{MaxAttempts: 2})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
@@ -245,7 +245,7 @@ func TestRunnerUnknownKindDiscardedAtOnceWithGraceDisabled(t *testing.T) {
 		c.Logger = slog.New(logs)
 	})
 
-	id, err := Insert(context.Background(), NewClient(db), successArgs{V: "orphan"}, InsertOpts{})
+	id, err := Insert(context.Background(), NewClient(execOf(db)), successArgs{V: "orphan"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
@@ -270,7 +270,7 @@ func TestRunnerCtxCancelStopsRunUntilIdle(t *testing.T) {
 
 	// Enqueue one job with ScheduleAt in the far future so it never claims.
 	future := time.Now().Add(time.Hour)
-	_, err := Insert(context.Background(), NewClient(db), successArgs{V: "later"},
+	_, err := Insert(context.Background(), NewClient(execOf(db)), successArgs{V: "later"},
 		InsertOpts{ScheduleAt: &future})
 	require.NoError(t, err)
 
@@ -288,8 +288,8 @@ func TestRunnerSqliteDriverRejectsConcurrencyGreaterThanOne(t *testing.T) {
 	Register(reg, &successWorker{})
 
 	_, err := NewRunner(RunnerConfig{
-		DB:            db,
-		Driver:        NewSQLiteDriver(db),
+		DB:            execOf(db),
+		Driver:        NewSQLiteDriver(execOf(db)),
 		Registry:      reg,
 		Queues:        []string{"default"},
 		ExecutorClass: "local",

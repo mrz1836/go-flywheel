@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // migrationFS holds the schema files: migrations/postgres and migrations/sqlite,
@@ -308,7 +308,7 @@ func applySchemaFile(ctx context.Context, tx Executor, f schemaFile, createVersi
 // recordSchemaFile records f in job_schema_migrations as applied now, by the
 // context's clock, in UTC.
 func recordSchemaFile(ctx context.Context, tx Executor, f schemaFile) error {
-	appliedAt := models.ClockFrom(ctx).Now(ctx).UTC()
+	appliedAt := clock.ClockFrom(ctx).Now(ctx).UTC()
 	if _, err := tx.Exec(ctx, `INSERT INTO `+schemaVersionTable+` (version, name, checksum, applied_at)
 		VALUES ($1, $2, $3, $4)`, f.version, f.name, f.checksum, appliedAt); err != nil {
 		return fmt.Errorf("record version %d: %w", f.version, err)
@@ -386,7 +386,7 @@ func appliedSchemaFiles(ctx context.Context, ex Executor) (map[int]string, error
 	return applied, nil
 }
 
-// runtimeTables returns the fifteen tables the runtime owns, in Models order.
+// runtimeTables returns the fifteen tables the runtime owns, in a fixed order.
 func runtimeTables() []string {
 	return []string{
 		"jobs", "job_runs", "job_periodics",

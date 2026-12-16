@@ -45,11 +45,16 @@ func ExampleNewMiddleware() {
 	defer func() { _ = tp.Shutdown(context.Background()) }()
 	tracer := tp.Tracer("example")
 
-	db, err := gorm.Open(sqlite.Open("file:example-otel?mode=memory&cache=shared"),
+	gdb, err := gorm.Open(sqlite.Open("file:example-otel?mode=memory&cache=shared"),
 		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		panic(err)
 	}
+	sqlDB, err := gdb.DB()
+	if err != nil {
+		panic(err)
+	}
+	db := flywheel.WrapSQL(sqlDB)
 	if err = flywheel.Migrate(db); err != nil {
 		panic(err)
 	}

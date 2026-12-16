@@ -16,6 +16,6 @@ func TestRunLogsArePrunedWithTheirRunsPostgres(t *testing.T) {
 	runLogsPruneSuite(t, func(t *testing.T) (*gorm.DB, Driver) {
 		t.Helper()
 		db := NewPostgresIsolatedDB(t)
-		return db, NewPostgresDriver(db)
+		return db, NewPostgresDriver(execOf(db))
 	}, true)
 }

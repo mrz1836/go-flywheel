@@ -54,7 +54,7 @@ func TestDeleteFinishedJobsReportsTheTotalAcrossBatches(t *testing.T) {
 	seedTerminalJobs(t, db, 250, old)
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 40},
+		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 40},
 	)
 	require.NoError(t, err)
 
@@ -73,7 +73,7 @@ func TestDeleteFinishedJobsHonorsTheBatchCeiling(t *testing.T) {
 	seedTerminalJobs(t, db, 100, old)
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 10, MaxBatches: 3},
+		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 10, MaxBatches: 3},
 	)
 	require.NoError(t, err)
 
@@ -94,7 +94,7 @@ func TestDeleteFinishedJobsResumesWhereTheCeilingStoppedIt(t *testing.T) {
 	total := int64(0)
 	for range 5 {
 		n, err := DeleteFinishedJobsWithOptions(
-			context.Background(), db, time.Now(), RetentionOpts{BatchSize: 10, MaxBatches: 1},
+			context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 10, MaxBatches: 1},
 		)
 		require.NoError(t, err)
 		total += n
@@ -123,7 +123,7 @@ func TestDeleteFinishedJobsLeavesJobsInsideTheWindow(t *testing.T) {
 	}).Error)
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), db, now.Add(-time.Hour), RetentionOpts{BatchSize: 3},
+		context.Background(), execOf(db), now.Add(-time.Hour), RetentionOpts{BatchSize: 3},
 	)
 	require.NoError(t, err)
 
@@ -142,7 +142,7 @@ func TestDeleteFinishedJobsLeavesNonTerminalJobsAlone(t *testing.T) {
 	seedExpiredLeases(t, db, 3, time.Now().UTC())
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 2},
+		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 2},
 	)
 	require.NoError(t, err)
 
@@ -176,7 +176,7 @@ func TestDeleteFinishedJobsCancelledReportsPartialProgress(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	deleted, err := DeleteFinishedJobsWithOptions(ctx, db, time.Now(), RetentionOpts{BatchSize: 10})
+	deleted, err := DeleteFinishedJobsWithOptions(ctx, execOf(db), time.Now(), RetentionOpts{BatchSize: 10})
 
 	require.ErrorIs(t, err, context.Canceled, "a cancelled pass wraps the context error")
 	assert.EqualValues(t, 0, deleted)
@@ -265,7 +265,7 @@ func TestDeleteFinishedJobsDeletesRunsBeforeJobsInEveryBatch(t *testing.T) {
 	rec.recordPool(t, db)
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 10},
+		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 10},
 	)
 	require.NoError(t, err)
 	require.EqualValues(t, 25, deleted)

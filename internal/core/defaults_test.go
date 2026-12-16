@@ -10,7 +10,6 @@ import (
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -136,13 +135,12 @@ func defaultsInsertPaths() []insertPath {
 			return id
 		}},
 		{name: "Enqueue on a transaction", insert: func(t *testing.T, ctx context.Context, c *Client, kind string, opts InsertOpts) string {
-			var id string
-			require.NoError(t, c.WriteDB().Transaction(func(tx *gorm.DB) error {
-				opts.Tx = tx
-				var err error
-				id, err = Enqueue(ctx, c, kind, payload, opts)
-				return err
-			}))
+			tx, err := c.writeDB.(Beginner).Begin(ctx)
+			require.NoError(t, err)
+			opts.Exec = tx
+			id, err := Enqueue(ctx, c, kind, payload, opts)
+			require.NoError(t, err)
+			require.NoError(t, tx.Commit(ctx))
 			return id
 		}},
 		{name: "InsertMany", insert: func(t *testing.T, ctx context.Context, c *Client, kind string, opts InsertOpts) string {
@@ -230,9 +228,9 @@ func defaultsInsertSuite(t *testing.T, open dbOpener) {
 			ctx := context.Background()
 			for _, tc := range defaultsInsertCases() {
 				t.Run(tc.name, func(t *testing.T) {
-					c := NewClient(db)
+					c := NewClient(execOf(db))
 					if tc.registry {
-						c = NewClientWithOptions(db, ClientOpts{Registry: welcomeRegistry()})
+						c = NewClientWithOptions(execOf(db), ClientOpts{Registry: welcomeRegistry()})
 					}
 					first := path.insert(t, ctx, c, tc.kind, tc.opts)
 					second := path.insert(t, ctx, c, tc.kind, tc.opts)
@@ -263,8 +261,8 @@ func registryEnqueueDefaultsSuite(t *testing.T, db *gorm.DB) {
 		name string
 		c    *Client
 	}{
-		{name: "a client without a registry", c: NewClient(db)},
-		{name: "a client with the registry", c: NewClientWithOptions(db, ClientOpts{Registry: reg})},
+		{name: "a client without a registry", c: NewClient(execOf(db))},
+		{name: "a client with the registry", c: NewClientWithOptions(execOf(db), ClientOpts{Registry: reg})},
 	}
 	cases := []struct {
 		name string
@@ -334,7 +332,7 @@ func TestRegisterReadsAWorkersDefaultsOnce(t *testing.T) {
 	calls := &atomic.Int32{}
 	reg := NewRegistry()
 	Register(reg, countingDefaultsWorker{calls: calls})
-	c := NewClientWithOptions(db, ClientOpts{Registry: reg})
+	c := NewClientWithOptions(execOf(db), ClientOpts{Registry: reg})
 
 	for range 3 {
 		id, err := Enqueue(context.Background(), c, "mail.counted", []byte(`{}`), InsertOpts{})
@@ -372,14 +370,14 @@ func defaultsPeriodicSuite(t *testing.T, open dbOpener) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			db := open(t)
-			c := NewClient(db)
+			c := NewClient(execOf(db))
 			if tc.registry {
-				c = NewClientWithOptions(db, ClientOpts{Registry: welcomeRegistry()})
+				c = NewClientWithOptions(execOf(db), ClientOpts{Registry: welcomeRegistry()})
 			}
-			s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: c, Driver: driverForTest(t, db)})
+			s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: c, Driver: driverForTest(t, db)})
 
 			declared := time.Now().UTC().Truncate(time.Second)
-			require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), models.NewFixedClock(declared)), db, PeriodicSpec{
+			require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), models.NewFixedClock(declared)), execOf(db), PeriodicSpec{
 				Slug: "welcome-digest", Kind: "mail.welcome", Queue: "periodic", Every: time.Minute, Active: true,
 			}))
 			enqueued, err := s.Tick(clockCtx(context.Background(), models.NewFixedClock(declared.Add(90*time.Second))))
@@ -455,7 +453,7 @@ func defaultsFollowUpSuite(t *testing.T, db *gorm.DB) {
 	ctx := context.Background()
 	reg := welcomeRegistry()
 	Register(reg, fanOutWorker{})
-	parentID, err := Enqueue(ctx, NewClient(db), "defaults.fan_out", []byte(`{}`), InsertOpts{Queue: "fan-out"})
+	parentID, err := Enqueue(ctx, NewClient(execOf(db)), "defaults.fan_out", []byte(`{}`), InsertOpts{Queue: "fan-out"})
 	require.NoError(t, err)
 
 	pollOneOn(t, db, reg, "fan-out")
@@ -480,9 +478,9 @@ func defaultsFollowUpSuite(t *testing.T, db *gorm.DB) {
 	// registry its context carries, and none without one.
 	d := driverForTest(t, db)
 	fu := FollowUp{Kind: "mail.welcome", Args: map[string]string{"case": "seam"}, Parent: true}
-	require.NoError(t, d.InsertChild(withKindRegistry(ctx, reg), db, fu, "seam-parent"))
+	require.NoError(t, d.InsertChild(withKindRegistry(ctx, reg), execOf(db), fu, "seam-parent"))
 	fu.Args = map[string]string{"case": "bare-seam"}
-	require.NoError(t, d.InsertChild(ctx, db, fu, "seam-parent"))
+	require.NoError(t, d.InsertChild(ctx, execOf(db), fu, "seam-parent"))
 	assert.Equal(t, welcomeRouting(), routingOfRow(childByCase(t, db, "seam-parent", "seam")))
 	assert.Equal(t, runtimeRouting(), routingOfRow(childByCase(t, db, "seam-parent", "bare-seam")))
 }
@@ -550,7 +548,7 @@ func coordinatorRouting() routing {
 func declareBarrierThroughARunner(t *testing.T, db *gorm.DB, b Barrier) string {
 	t.Helper()
 	cr := coordinatorRouting()
-	parentID, err := Enqueue(context.Background(), NewClient(db), "defaults.coordinator", []byte(`{}`), InsertOpts{
+	parentID, err := Enqueue(context.Background(), NewClient(execOf(db)), "defaults.coordinator", []byte(`{}`), InsertOpts{
 		Queue: cr.Queue, Priority: cr.Priority, ExecutorClass: ExecutorClass(cr.ExecutorClass),
 	})
 	require.NoError(t, err)
@@ -580,12 +578,12 @@ func barrierFiringPaths() []barrierFiringPath {
 			finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 		}},
 		{name: "CancelByParent", fire: func(t *testing.T, ctx context.Context, _ Driver, db *gorm.DB, parentID string) {
-			_, err := CancelByParent(ctx, db, parentID, ScopeOpts{})
+			_, err := CancelByParent(ctx, execOf(db), parentID, ScopeOpts{})
 			require.NoError(t, err)
 		}},
 		{name: "CancelJob", fire: func(t *testing.T, ctx context.Context, _ Driver, db *gorm.DB, parentID string) {
 			for _, id := range pendingChildIDs(t, db, parentID, StateAvailable) {
-				require.NoError(t, CancelJob(ctx, db, id))
+				require.NoError(t, CancelJob(ctx, execOf(db), id))
 			}
 		}},
 		{name: "the sweep's discard", fire: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB, parentID string) {
@@ -688,7 +686,7 @@ func seedLegacyBarrier(t *testing.T, db *gorm.DB) string {
 	seedJob(t, db, jobRow{
 		ID: parentID, Kind: "defaults.coordinator", Queue: "coord", State: string(StateSucceeded),
 		MaxAttempts: defaultMaxAttempts, CreatedAt: at, UpdatedAt: at, ScheduledAt: at, FinalizedAt: &at,
-		BarrierKind: &contKind, BarrierSpec: datatypes.JSON(legacyBarrierSpec),
+		BarrierKind: &contKind, BarrierSpec: jsonText(legacyBarrierSpec),
 	})
 	seedJob(t, db, jobRow{
 		ID: childID, Kind: "child", Queue: defaultQueue, State: string(StateAvailable), ParentJobID: &parentID,
@@ -715,7 +713,7 @@ func legacyBarrierSuite(t *testing.T, open dbOpener) {
 			pollOneOn(t, db, reg, defaultQueue)
 		}},
 		{name: "CancelByParent", fire: func(t *testing.T, db *gorm.DB, parentID string) {
-			_, err := CancelByParent(context.Background(), db, parentID, ScopeOpts{})
+			_, err := CancelByParent(context.Background(), execOf(db), parentID, ScopeOpts{})
 			require.NoError(t, err)
 		}},
 	}

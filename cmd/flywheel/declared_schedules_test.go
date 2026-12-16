@@ -38,7 +38,7 @@ func failPeriodicReads(t *testing.T, db *gorm.DB) {
 // or one whose schema doctor has yet to create.
 func cliTestDriver(t *testing.T, db *gorm.DB) flywheel.Driver {
 	t.Helper()
-	driver, err := flywheel.NewSQLiteDriverWithOptions(db, flywheel.SQLiteOpts{SkipPragmaCheck: true})
+	driver, err := flywheel.NewSQLiteDriverWithOptions(executorOf(db), flywheel.SQLiteOpts{SkipPragmaCheck: true})
 	require.NoError(t, err)
 	return driver
 }
@@ -92,7 +92,7 @@ func TestServeSchedulerConfigDeclaresTheConfiguredSchedules(t *testing.T) {
 		"negative passes through": {Duration(-time.Second), -time.Second},
 	} {
 		cfg.Runtime.ScheduleReconcile = tt.knob
-		sc, err := serveSchedulerConfig(cfg, db, flywheel.NewSQLiteDriver(db), logger, nil, time.Minute)
+		sc, err := serveSchedulerConfig(cfg, db, flywheel.NewSQLiteDriver(executorOf(db)), logger, nil, time.Minute)
 		require.NoError(t, err, name)
 		assert.Same(t, logger, sc.Logger, "the scheduler logs through the daemon's logger")
 		assert.Equal(t, tt.want, sc.ReconcileInterval, name)
@@ -132,7 +132,7 @@ func TestRunServeRejectsAnInvalidScheduleBeforeWritingAnything(t *testing.T) {
 	t.Run("a fresh database gets no schema", func(t *testing.T) {
 		t.Parallel()
 		db := newBareCLITestDB(t)
-		assertRefused(t, runServe(ctx, cfg, db, flywheel.NewSQLiteDriver(db)))
+		assertRefused(t, runServe(ctx, cfg, db, flywheel.NewSQLiteDriver(executorOf(db))))
 
 		var tables int64
 		require.NoError(t, db.Raw(`SELECT count(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables).Error)
@@ -142,12 +142,12 @@ func TestRunServeRejectsAnInvalidScheduleBeforeWritingAnything(t *testing.T) {
 	t.Run("an existing database is left as it was", func(t *testing.T) {
 		t.Parallel()
 		db := newCLITestDB(t)
-		require.NoError(t, flywheel.UpsertPeriodic(ctx, db, flywheel.PeriodicSpec{
+		require.NoError(t, flywheel.UpsertPeriodic(ctx, executorOf(db), flywheel.PeriodicSpec{
 			Slug: "legacy", Kind: workers.ExecKind, Every: time.Minute, Active: true,
 		}))
-		assertRefused(t, runServe(ctx, cfg, db, flywheel.NewSQLiteDriver(db)))
+		assertRefused(t, runServe(ctx, cfg, db, flywheel.NewSQLiteDriver(executorOf(db))))
 
-		views, err := flywheel.ListPeriodics(ctx, db)
+		views, err := flywheel.ListPeriodics(ctx, executorOf(db))
 		require.NoError(t, err)
 		require.Len(t, views, 1, "neither declared schedule was created")
 		assert.Equal(t, "legacy", views[0].Slug)
@@ -254,16 +254,16 @@ func seedDoctorSchedules(t *testing.T, db *gorm.DB, cfg *Config) {
 	specs, err := scheduleSpecs(cfg)
 	require.NoError(t, err)
 	for _, spec := range specs {
-		require.NoError(t, flywheel.UpsertPeriodic(ctx, db, spec))
+		require.NoError(t, flywheel.UpsertPeriodic(ctx, executorOf(db), spec))
 	}
-	require.NoError(t, flywheel.DeletePeriodic(ctx, db, "ping"))
-	require.NoError(t, flywheel.SetPeriodicActive(ctx, db, "sync", false))
+	require.NoError(t, flywheel.DeletePeriodic(ctx, executorOf(db), "ping"))
+	require.NoError(t, flywheel.SetPeriodicActive(ctx, executorOf(db), "sync", false))
 	deps := specs[3]
 	deps.Every = 12 * time.Hour
 	deps.Queue = "elsewhere"
-	require.NoError(t, flywheel.UpsertPeriodic(ctx, db, deps))
+	require.NoError(t, flywheel.UpsertPeriodic(ctx, executorOf(db), deps))
 	for _, slug := range []string{"legacy", "retired"} {
-		require.NoError(t, flywheel.UpsertPeriodic(ctx, db, flywheel.PeriodicSpec{
+		require.NoError(t, flywheel.UpsertPeriodic(ctx, executorOf(db), flywheel.PeriodicSpec{
 			Slug: slug, Kind: workers.ExecKind, Every: time.Hour, Active: slug == "legacy",
 		}))
 	}
@@ -310,7 +310,7 @@ func TestRunDoctorReportsSchedulesInSync(t *testing.T) {
 	specs, err := scheduleSpecs(cfg)
 	require.NoError(t, err)
 	for _, spec := range specs {
-		require.NoError(t, flywheel.UpsertPeriodic(ctx, db, spec))
+		require.NoError(t, flywheel.UpsertPeriodic(ctx, executorOf(db), spec))
 	}
 
 	var buf bytes.Buffer

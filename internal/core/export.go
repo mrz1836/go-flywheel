@@ -6,8 +6,6 @@ import (
 	"io/fs"
 	"path"
 	"strings"
-
-	"gorm.io/gorm"
 )
 
 // checkSchemaDialect refuses a dialect the runtime has no schema files for, with
@@ -20,7 +18,7 @@ func checkSchemaDialect(dialect string) error {
 	return fmt.Errorf("flywheel: %w: %q: the schema files are for postgres or sqlite", ErrUnsupportedDialect, dialect)
 }
 
-// Migrations returns the schema files for dialect (db.Name(): "postgres" or
+// Migrations returns the schema files for dialect ("postgres" or
 // "sqlite") as a flat fs.FS of NNNN_slug.sql files, in apply order by name. They
 // are the files Migrate applies, byte for byte: the SHA-256 of each is the
 // checksum Migrate records for it in job_schema_migrations.
@@ -53,8 +51,8 @@ func Migrations(dialect string) (fs.FS, error) {
 	return sub, nil
 }
 
-// SchemaSQL returns the schema Migrate builds for dialect (db.Name(): "postgres"
-// or "sqlite") as one SQL script: every schema file in order, each under a
+// SchemaSQL returns the schema Migrate builds for dialect ("postgres" or
+// "sqlite") as one SQL script: every schema file in order, each under a
 // comment naming it, then StorageParameterSet's statements, then IndexSet's, each
 // ending with a semicolon. The files are copied verbatim and the two sets are
 // rendered from the runtime's own declarations, so the script cannot drift from
@@ -136,11 +134,11 @@ func SchemaSQL(dialect string) (string, error) {
 // declares jsonb, returns a *SchemaIncompatibleError naming every one, and no
 // statements: no statement would make such a database work. SchemaDiff reads the
 // catalog in one query and writes nothing.
-func SchemaDiff(ctx context.Context, db *gorm.DB) ([]string, error) {
+func SchemaDiff(ctx context.Context, db Executor) ([]string, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: SchemaDiff: db is nil")
 	}
-	ex, err := schemaExecutor(db.WithContext(ctx))
+	ex, err := schemaExecutor(db)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: SchemaDiff: %w", err)
 	}

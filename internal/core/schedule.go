@@ -10,10 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/robfig/cron/v3"
-	"gorm.io/datatypes"
-	"gorm.io/gorm"
 )
 
 // PeriodicSpec declares a periodic (cron or fixed-interval) job. It is the
@@ -152,7 +150,7 @@ func nextFireAfter(spec PeriodicSpec, now time.Time) (time.Time, error) {
 // host declaring its schedules in code will usually rather set
 // SchedulerConfig.Periodics, which applies them this way when the Scheduler starts
 // and re-creates any that go missing while it runs.
-func UpsertPeriodic(ctx context.Context, db *gorm.DB, spec PeriodicSpec) error {
+func UpsertPeriodic(ctx context.Context, db Executor, spec PeriodicSpec) error {
 	_, err := upsertPeriodic(ctx, db, spec, PeriodicUpserted)
 	return err
 }
@@ -165,15 +163,12 @@ func UpsertPeriodic(ctx context.Context, db *gorm.DB, spec PeriodicSpec) error {
 // Its statements (the lookup, the insert or the update, and the re-read after a
 // lost insert) each commit on their own on db's pool, or join db's transaction
 // when db is one.
-func upsertPeriodic(ctx context.Context, db *gorm.DB, spec PeriodicSpec, source PeriodicSource) (jobPeriodicRow, error) {
+func upsertPeriodic(ctx context.Context, db Executor, spec PeriodicSpec, source PeriodicSource) (jobPeriodicRow, error) {
 	if err := spec.validate(); err != nil {
 		return jobPeriodicRow{}, err
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return jobPeriodicRow{}, err
-	}
+	now := clock.ClockFrom(ctx).Now(ctx)
+	ex := withSQLiteTimes(db)
 
 	existing, found, err := loadPeriodic(ctx, ex, spec.Slug)
 	if err != nil {
@@ -265,7 +260,7 @@ func loadPeriodic(ctx context.Context, ex Executor, slug string) (jobPeriodicRow
 
 // periodicQueueAndArgs resolves spec's queue and args template, applying the
 // defaults an empty value selects.
-func periodicQueueAndArgs(spec PeriodicSpec) (string, datatypes.JSON) {
+func periodicQueueAndArgs(spec PeriodicSpec) (string, jsonText) {
 	queue := spec.Queue
 	if queue == "" {
 		queue = defaultPeriodicQueue
@@ -274,7 +269,7 @@ func periodicQueueAndArgs(spec PeriodicSpec) (string, datatypes.JSON) {
 	if len(args) == 0 {
 		args = []byte("{}")
 	}
-	return queue, datatypes.JSON(args)
+	return queue, jsonText(args)
 }
 
 // periodicRow builds the job_periodics row spec declares, written by source, with
@@ -330,14 +325,13 @@ func insertPeriodic(
 	}
 	row, inserted, err := insertPeriodicRow(ctx, ex, row)
 	if err != nil {
-		return jobPeriodicRow{}, false, fmt.Errorf("flywheel: insert periodic %q: %w", spec.Slug, models.WrapDBError(err))
+		return jobPeriodicRow{}, false, fmt.Errorf("flywheel: insert periodic %q: %w", spec.Slug, err)
 	}
 	return row, inserted, nil
 }
 
 // insertPeriodicRow inserts row unless its slug exists, after checking and
-// defaulting it as jobPeriodicRow's BeforeSave and BeforeCreate hooks do, in
-// that order (checkPeriodicRow, then newPeriodicRow). It returns the row as
+// defaulting it (checkPeriodicRow, then newPeriodicRow). It returns the row as
 // written and whether it landed; a row that did not land is the zero row. A nil
 // IsActive is written as true, the column's default: a row is inserted inactive
 // only through a pointer to false.
@@ -394,7 +388,7 @@ func updatePeriodic(
 		updates["next_run_at"] = nextRun
 	}
 	if err := updatePeriodicColumns(ctx, ex, existing.ID, updates); err != nil {
-		return fmt.Errorf("flywheel: update periodic %q: %w", spec.Slug, models.WrapDBError(err))
+		return fmt.Errorf("flywheel: update periodic %q: %w", spec.Slug, err)
 	}
 	return nil
 }
@@ -429,17 +423,17 @@ func scheduleChanged(existing jobPeriodicRow, spec PeriodicSpec) bool {
 // there is none). Setting the flag it already has writes no entry. An actor the
 // history can't record is refused with a *ValidationError before anything is
 // read.
-func SetPeriodicActive(ctx context.Context, db *gorm.DB, slug string, active bool) error {
+func SetPeriodicActive(ctx context.Context, db Executor, slug string, active bool) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
 		return err
 	}
-	err = gormTx(ctx, db, func(ex Executor) error {
+	err = inTx(ctx, db, func(ex Executor) error {
 		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil {
 			return err
 		}
-		now := models.ClockFrom(ctx).Now(ctx)
+		now := clock.ClockFrom(ctx).Now(ctx)
 		if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
 			"is_active":  active,
 			"updated_at": now,
@@ -473,12 +467,12 @@ func SetPeriodicActive(ctx context.Context, db *gorm.DB, slug string, active boo
 // definition: a definition declared again under the slug continues it. An actor
 // the history can't record is refused with a *ValidationError before anything is
 // read.
-func DeletePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
+func DeletePeriodic(ctx context.Context, db Executor, slug string) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
 		return err
 	}
-	err = gormTx(ctx, db, func(ex Executor) error {
+	err = inTx(ctx, db, func(ex Executor) error {
 		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil {
 			return err
@@ -486,7 +480,7 @@ func DeletePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 		if _, err := ex.Exec(ctx, deletePeriodicSQL, row.ID); err != nil {
 			return err
 		}
-		return recordAudit(ctx, ex, actor, models.ClockFrom(ctx).Now(ctx),
+		return recordAudit(ctx, ex, actor, clock.ClockFrom(ctx).Now(ctx),
 			[]auditChange{{target: AuditTargetPeriodic, targetID: slug, action: AuditDeleted}})
 	})
 	if err != nil && !errors.Is(err, ErrPeriodicNotFound) {
@@ -529,11 +523,8 @@ type PeriodicView struct {
 }
 
 // ListPeriodics returns every periodic definition, ordered by slug.
-func ListPeriodics(ctx context.Context, db *gorm.DB) ([]PeriodicView, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: list periodics: %w", err)
-	}
+func ListPeriodics(ctx context.Context, db Executor) ([]PeriodicView, error) {
+	ex := withSQLiteTimes(db)
 	rows, err := queryPeriodics(ctx, ex, listPeriodicsSQL)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: list periodics: %w", err)
@@ -738,7 +729,7 @@ type RetryOpts struct {
 //
 // It records one AuditRetried entry under the context's actor (WithActor), as
 // RetryJobWithOptions does.
-func RetryJob(ctx context.Context, db *gorm.DB, id string) error {
+func RetryJob(ctx context.Context, db Executor, id string) error {
 	return RetryJobWithOptions(ctx, db, id, RetryOpts{})
 }
 
@@ -757,9 +748,8 @@ func RetryJob(ctx context.Context, db *gorm.DB, id string) error {
 // cannot return to a live state: the index allows one live holder per key. The
 // call then returns an error wrapping an *AlreadyEnqueuedError that names that
 // job, and leaves the retried job as it was. The UPDATE runs in a transaction of
-// its own — a savepoint when db is a caller's transaction, unless the host turned
-// off GORM's nested transactions — so that refusal leaves a caller's PostgreSQL
-// transaction usable, for the read that names the holder and for the caller's
+// its own — a savepoint when db is a caller's transaction — so that refusal
+// leaves a caller's PostgreSQL transaction usable, for the read that names the holder and for the caller's
 // own writes after it.
 //
 // In that transaction it reads the job under a row lock (FOR UPDATE on
@@ -770,17 +760,17 @@ func RetryJob(ctx context.Context, db *gorm.DB, id string) error {
 // call writes nothing, and a caller's rollback removes the entry with the change.
 // An actor the history can't record is refused with a *ValidationError before
 // anything is read.
-func RetryJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts RetryOpts) error {
+func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts RetryOpts) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
 		return err
 	}
 	// A refused UPDATE aborts the PostgreSQL transaction it runs in. Running it in
-	// a transaction of its own — GORM makes that a savepoint on a caller's
-	// transaction handle — confines the abort to this call, so the holder read
+	// a transaction of its own — inTx makes that a savepoint on a caller's
+	// transaction — confines the abort to this call, so the holder read
 	// below and the caller's own work after this call still run. Retry is an
 	// operator action, so the extra statements cost nothing that matters.
-	err = gormTx(ctx, db, func(ex Executor) error {
+	err = inTx(ctx, db, func(ex Executor) error {
 		job, err := lockJob(ctx, ex, id)
 		if err != nil {
 			return err
@@ -804,7 +794,7 @@ func RetryJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts Retry
 				return ErrJobRunning
 			}
 		}
-		now := models.ClockFrom(ctx).Now(ctx)
+		now := clock.ClockFrom(ctx).Now(ctx)
 		if err := updateLockedJob(ctx, ex, job, retryUpdates(now, opts)); err != nil {
 			return err
 		}
@@ -815,7 +805,7 @@ func RetryJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts Retry
 	switch {
 	case err == nil:
 		return nil
-	case isDuplicateKey(err):
+	case isUniqueViolation(err):
 		return fmt.Errorf("flywheel: retry job %q: %w", id, retryHolder(ctx, db, id))
 	case errors.Is(err, ErrJobNotFound), errors.Is(err, ErrJobTerminal), errors.Is(err, ErrJobRunning):
 		return err
@@ -914,11 +904,8 @@ func cancelledAttemptStillRuns(outer string) string {
 //
 // It reads on db, the handle the retry was given, after the retry's own
 // transaction or savepoint rolled back, so a caller's transaction answers it.
-func retryHolder(ctx context.Context, db *gorm.DB, id string) *AlreadyEnqueuedError {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return &AlreadyEnqueuedError{}
-	}
+func retryHolder(ctx context.Context, db Executor, id string) *AlreadyEnqueuedError {
+	ex := withSQLiteTimes(db)
 	var key *string
 	if err := ex.QueryRow(ctx, retryActiveKeySQL, id).Scan(&key); err != nil || key == nil {
 		return &AlreadyEnqueuedError{}
@@ -970,8 +957,7 @@ func applyRetryBudget(upd map[string]any, opts RetryOpts) {
 // ErrJobNotFound when no live job has the id.
 //
 // The update and the barrier check run in a transaction of their own — a
-// savepoint when db is a caller's transaction, unless the host turned off GORM's
-// nested transactions. In it the cancel reads the job under a row lock (FOR
+// savepoint when db is a caller's transaction. In it the cancel reads the job under a row lock (FOR
 // UPDATE on PostgreSQL), so a concurrent change commits first, refuses from the
 // state it read, and writes one AuditCancelled entry to the control history:
 // attributed to the context's actor (WithActor; the system when there is none),
@@ -979,12 +965,12 @@ func applyRetryBudget(upd map[string]any, opts RetryOpts) {
 // running. A caller's rollback removes the entry with the cancel. An actor the
 // history can't record is refused with a *ValidationError before anything is
 // read.
-func CancelJob(ctx context.Context, db *gorm.DB, id string) error {
+func CancelJob(ctx context.Context, db Executor, id string) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
 		return err
 	}
-	err = gormTx(ctx, db, func(ex Executor) error {
+	err = inTx(ctx, db, func(ex Executor) error {
 		job, err := lockJob(ctx, ex, id)
 		if err != nil {
 			return err
@@ -997,7 +983,7 @@ func CancelJob(ctx context.Context, db *gorm.DB, id string) error {
 		if !slices.Contains(nonTerminalStateStrings(), job.State) {
 			return controlMiss(from)
 		}
-		now := models.ClockFrom(ctx).Now(ctx)
+		now := clock.ClockFrom(ctx).Now(ctx)
 		if err := updateLockedJob(ctx, ex, job, map[string]any{
 			"state":        string(StateCancelled),
 			"leased_until": nil,
@@ -1122,10 +1108,10 @@ type scopeTransition struct {
 // transaction: attributed to the context's actor (WithActor; the system when
 // there is none), with the state the child changed from, via "parent", and the
 // parent's id. A batch reads back the ids its update changed with RETURNING id,
-// which its statement carries on any GORM handle, so a child it skipped gets no
+// which its statement carries on every executor, so a child it skipped gets no
 // entry. An actor the history can't record is refused with a *ValidationError
 // before anything is read.
-func PauseByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
+func PauseByParent(ctx context.Context, db Executor, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
 	return scopeByParent(ctx, db, parentJobID, opts, scopeTransition{
 		op:     "pause",
 		action: AuditPaused,
@@ -1145,7 +1131,7 @@ func PauseByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts Sc
 // It is bounded and cancellable on the same terms as PauseByParent, and records
 // one AuditResumed entry per child it changed the way PauseByParent records its
 // pauses.
-func ResumeByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
+func ResumeByParent(ctx context.Context, db Executor, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
 	return scopeByParent(ctx, db, parentJobID, opts, scopeTransition{
 		op:     "resume",
 		action: AuditResumed,
@@ -1176,10 +1162,10 @@ func ResumeByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts S
 // attributed to the context's actor (WithActor; the system when there is none),
 // with the state the child changed from as it read it under the lock,
 // was_running false, via "parent", and the parent's id. A batch reads back the
-// ids its update changed with RETURNING id, which its statement carries on any
-// GORM handle, so a child it skipped gets no entry. An actor the history can't
+// ids its update changed with RETURNING id, which its statement carries on every
+// executor, so a child it skipped gets no entry. An actor the history can't
 // record is refused with a *ValidationError before anything is read.
-func CancelByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
+func CancelByParent(ctx context.Context, db Executor, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
 	return scopeByParent(ctx, db, parentJobID, opts, scopeTransition{
 		op:     "cancel",
 		action: AuditCancelled,
@@ -1200,7 +1186,7 @@ func CancelByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts S
 // leaves alone, then moves the source-state children to the target in bounded,
 // per-transaction batches. It is the shared engine behind Pause/Resume/CancelByParent.
 func scopeByParent(
-	ctx context.Context, db *gorm.DB, parentJobID string, opts ScopeOpts, t scopeTransition,
+	ctx context.Context, db Executor, parentJobID string, opts ScopeOpts, t scopeTransition,
 ) (ScopeResult, error) {
 	if db == nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: db is nil", t.op)
@@ -1210,7 +1196,7 @@ func scopeByParent(
 		return ScopeResult{}, err
 	}
 	batchSize := opts.batchSize()
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	var result ScopeResult
 
 	// A dead context on entry does no work at all — not even the counting reads —
@@ -1219,10 +1205,7 @@ func scopeByParent(
 		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent cancelled after 0 changed: %w", t.op, err)
 	}
 
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: %w", t.op, err)
-	}
+	ex := withSQLiteTimes(db)
 
 	// Count what the operation deliberately leaves alone, before it runs. Counting
 	// terminal children first is what keeps a cancel's own freshly-cancelled rows out
@@ -1288,9 +1271,9 @@ func scopeByParent(
 // from; the UPDATE returns the ids it changed, so a child the re-guard skipped gets
 // no entry.
 func scopeBatch(
-	ctx context.Context, db *gorm.DB, parentJobID string, t scopeTransition, batchSize int, now time.Time, actor Actor,
+	ctx context.Context, db Executor, parentJobID string, t scopeTransition, batchSize int, now time.Time, actor Actor,
 ) (selected int, changed int64, fired bool, err error) {
-	err = gormTx(ctx, db, func(ex Executor) error {
+	err = inTx(ctx, db, func(ex Executor) error {
 		// The batch is any batchSize of the source-state children, in no order:
 		// the lock below takes them in id order.
 		var a sqlArgs
@@ -1331,7 +1314,7 @@ func scopeBatch(
 			}
 			changes[i] = auditChange{target: AuditTargetJob, targetID: id, action: t.action, details: details}
 		}
-		return recordAudit(ctx, ex, actor, models.ClockFrom(ctx).Now(ctx), changes)
+		return recordAudit(ctx, ex, actor, clock.ClockFrom(ctx).Now(ctx), changes)
 	})
 	return selected, changed, fired, err
 }

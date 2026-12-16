@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // statsProgress is job_stats_progress's row in times (see jobStatsProgressRow):
@@ -35,13 +33,10 @@ const readStatsProgressSQL = `SELECT covered_from_unix, covered_to_unix, retain_
 // readStatsProgress reads job_stats_progress. ok is false when nothing has ever
 // written it — no rollup pass and no RebuildStats has run — and then nothing is
 // covered. It is one primary-key read, on db's connection.
-func readStatsProgress(ctx context.Context, db *gorm.DB) (statsProgress, bool, error) {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return statsProgress{}, false, fmt.Errorf("read stats progress: %w", err)
-	}
+func readStatsProgress(ctx context.Context, db Executor) (statsProgress, bool, error) {
+	ex := withSQLiteTimes(db)
 	var from, to, retain, version int64
-	err = ex.QueryRow(ctx, readStatsProgressSQL, statsProgressID).Scan(&from, &to, &retain, &version)
+	err := ex.QueryRow(ctx, readStatsProgressSQL, statsProgressID).Scan(&from, &to, &retain, &version)
 	if errors.Is(err, sql.ErrNoRows) {
 		return statsProgress{}, false, nil
 	}
@@ -63,11 +58,8 @@ const ensureStatsProgressSQL = `INSERT INTO job_stats_progress ` +
 // is left as it is. Every writer that extends the range calls it first: a range
 // step is an UPDATE, which needs the row to be there. It is one statement,
 // committed on its own unless db is a transaction.
-func ensureStatsProgress(ctx context.Context, db *gorm.DB, hour, now time.Time) error {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return fmt.Errorf("create stats progress: %w", err)
-	}
+func ensureStatsProgress(ctx context.Context, db Executor, hour, now time.Time) error {
+	ex := withSQLiteTimes(db)
 	h := hour.Unix()
 	if _, err := ex.Exec(ctx, ensureStatsProgressSQL, statsProgressID, h, h, h, 1, now.UTC()); err != nil {
 		return fmt.Errorf("create stats progress: %w", err)
@@ -123,11 +115,8 @@ func applyCoverageStep(ctx context.Context, ex Executor, step coverageStep, now 
 
 // markCovered applies a range step that no rollup row accompanies: the stretch
 // it extends across had no runs. It is one statement on db's connection.
-func markCovered(ctx context.Context, db *gorm.DB, step coverageStep, now time.Time) error {
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return fmt.Errorf("record stats progress: %w", err)
-	}
+func markCovered(ctx context.Context, db Executor, step coverageStep, now time.Time) error {
+	ex := withSQLiteTimes(db)
 	return applyCoverageStep(ctx, ex, step, now)
 }
 
@@ -151,7 +140,7 @@ const advanceStatsFloorSQL = `UPDATE job_stats_progress SET ` +
 // The boundary moves once an hour and the rollup passes once a minute, so it
 // reads first and writes only when something changes: a pass with nothing to
 // do leaves the row, and its version, alone.
-func advanceStatsFloor(ctx context.Context, db *gorm.DB, earliest, now time.Time) (statsProgress, error) {
+func advanceStatsFloor(ctx context.Context, db Executor, earliest, now time.Time) (statsProgress, error) {
 	p, ok, err := readStatsProgress(ctx, db)
 	if err != nil {
 		return statsProgress{}, err
@@ -164,10 +153,7 @@ func advanceStatsFloor(ctx context.Context, db *gorm.DB, earliest, now time.Time
 			return statsProgress{}, err
 		}
 	}
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return statsProgress{}, fmt.Errorf("record stats retention: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	e := earliest.Unix()
 	if _, err := ex.Exec(ctx, advanceStatsFloorSQL, e, e, e, e, e, e, e, now.UTC(), statsProgressID, e, e, e); err != nil {
 		return statsProgress{}, fmt.Errorf("record stats retention: %w", err)
@@ -199,7 +185,7 @@ type rollWalk struct {
 // budget caps the hours rolled (zero is no cap); a walk that stops on it
 // reports done false with the range extended as far as it got.
 func rollForward(
-	ctx context.Context, db *gorm.DB, lo, hi, now time.Time, guard bool, budget int,
+	ctx context.Context, db Executor, lo, hi, now time.Time, guard bool, budget int,
 ) (rollWalk, error) {
 	w := rollWalk{reached: lo}
 	for w.reached.Before(hi) {
@@ -240,7 +226,7 @@ func rollForward(
 // It is how the range reaches back to the retention when it starts above it —
 // after a RebuildStats created it, or a longer StatsRetention.
 func rollBackward(
-	ctx context.Context, db *gorm.DB, lo, hi, now time.Time, guard bool, budget int,
+	ctx context.Context, db Executor, lo, hi, now time.Time, guard bool, budget int,
 ) (rollWalk, error) {
 	w := rollWalk{reached: hi}
 	for lo.Before(w.reached) {
@@ -283,7 +269,7 @@ func rollBackward(
 // keeps, the runs between the two are uncounted too — the rollup is working back
 // through them — so the cap drops to that oldest hour until it gets there. Runs
 // older than it are outside the rollup's reach and retention's to take.
-func statsRetentionCap(ctx context.Context, db *gorm.DB) (time.Time, bool, error) {
+func statsRetentionCap(ctx context.Context, db Executor) (time.Time, bool, error) {
 	p, ok, err := readStatsProgress(ctx, db)
 	if err != nil || !ok || !p.covered() {
 		return time.Time{}, false, err

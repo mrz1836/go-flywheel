@@ -12,6 +12,6 @@ import (
 func TestReclaimGraceDelaysTheSweepPostgres(t *testing.T) {
 	t.Parallel()
 	reclaimGraceSuite(t, postgresOpener, func(db *gorm.DB, opts DriverOpts) Driver {
-		return NewPostgresDriverWithOptions(db, opts)
+		return NewPostgresDriverWithOptions(execOf(db), opts)
 	})
 }

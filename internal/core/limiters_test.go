@@ -20,7 +20,7 @@ func limiterStateSuite(t *testing.T, db *gorm.DB) {
 	ctx := context.Background()
 	t0 := time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
 
-	holds, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 4, HoldTTL: time.Minute})
+	holds, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 4, HoldTTL: time.Minute})
 	require.NoError(t, err)
 	first, err := holds.Acquire(publishedAt(ctx, t0), "source:a", 2)
 	require.NoError(t, err)
@@ -37,7 +37,7 @@ func limiterStateSuite(t *testing.T, db *gorm.DB) {
 	_, err = holds.Acquire(publishedAt(ctx, t0.Add(-2*time.Minute)), "source:b", 1)
 	require.NoError(t, err)
 
-	rate, err := NewDBLimiter(db, DBLimiterConfig{Rate: 10, Interval: time.Minute})
+	rate, err := NewDBLimiter(execOf(db), DBLimiterConfig{Rate: 10, Interval: time.Minute})
 	require.NoError(t, err)
 	spent, err := rate.Acquire(publishedAt(ctx, t0), "source:rate", 3)
 	require.NoError(t, err)
@@ -46,7 +46,7 @@ func limiterStateSuite(t *testing.T, db *gorm.DB) {
 	var before int64
 	require.NoError(t, db.Model(&limiterHoldRow{}).Count(&before).Error)
 
-	infos, err := ListLimiters(publishedAt(ctx, t0.Add(20*time.Second)), db)
+	infos, err := ListLimiters(publishedAt(ctx, t0.Add(20*time.Second)), execOf(db))
 	require.NoError(t, err)
 	require.Len(t, infos, 3)
 
@@ -101,7 +101,7 @@ func TestListLimitersReportsLiveHoldsAndTheNextExpiry(t *testing.T) {
 		}
 		require.NoError(t, db.Create(&rows).Error)
 
-		infos, err := ListLimiters(context.Background(), db)
+		infos, err := ListLimiters(context.Background(), execOf(db))
 		require.NoError(t, err)
 		require.Len(t, infos, MaxReadLimit)
 		for i, info := range infos {

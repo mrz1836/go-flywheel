@@ -8,8 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // defaultNodeStartsLimit is a ListNodeStarts page's size when its Limit is zero.
@@ -79,7 +78,7 @@ type nodeStartsCursor struct {
 // An Until at or before a non-zero Since is refused with a *ValidationError
 // naming "until", and a cursor this read did not issue with one naming
 // "after".
-func ListNodeStarts(ctx context.Context, db *gorm.DB, p NodeStartsParams) (NodeStartsPage, error) {
+func ListNodeStarts(ctx context.Context, db Executor, p NodeStartsParams) (NodeStartsPage, error) {
 	if db == nil {
 		return NodeStartsPage{}, fmt.Errorf("flywheel: ListNodeStarts: db is nil")
 	}
@@ -103,13 +102,10 @@ func ListNodeStarts(ctx context.Context, db *gorm.DB, p NodeStartsParams) (NodeS
 	}
 	until := p.Until
 	if until.IsZero() {
-		until = models.ClockFrom(ctx).Now(ctx)
+		until = clock.ClockFrom(ctx).Now(ctx)
 	}
 
-	ex, err := bridgeGORM(db)
-	if err != nil {
-		return NodeStartsPage{}, fmt.Errorf("flywheel: list node starts: %w", err)
-	}
+	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	query := "SELECT " + nodeStartColumns + " FROM job_nodes WHERE started_at < " + a.bind(until.UTC())
 	if !p.Since.IsZero() {

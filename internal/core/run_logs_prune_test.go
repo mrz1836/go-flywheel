@@ -31,9 +31,9 @@ func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*gorm.DB, Driver),
 		}
 		ctx := context.Background()
 		var err error
-		gone, err = Insert(ctx, NewClient(db), runLogArgs{V: "gone"}, InsertOpts{})
+		gone, err = Insert(ctx, NewClient(execOf(db)), runLogArgs{V: "gone"}, InsertOpts{})
 		require.NoError(t, err)
-		kept, err = Insert(ctx, NewClient(db), runLogArgs{V: "kept"}, InsertOpts{})
+		kept, err = Insert(ctx, NewClient(execOf(db)), runLogArgs{V: "kept"}, InsertOpts{})
 		require.NoError(t, err)
 		require.NoError(t, runLogRunner(t, db, d, logging(func(l *slog.Logger) {
 			l.Info("one")
@@ -58,7 +58,7 @@ func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*gorm.DB, Driver),
 		now := time.Now()
 		require.NoError(t, db.Model(&jobRow{}).Where("id = ?", gone).
 			Update("finalized_at", now.Add(-40*24*time.Hour)).Error)
-		n, err := DeleteFinishedJobs(context.Background(), db, now.Add(-30*24*time.Hour))
+		n, err := DeleteFinishedJobs(context.Background(), execOf(db), now.Add(-30*24*time.Hour))
 		require.NoError(t, err)
 		assert.EqualValues(t, 1, n)
 		assertPruned(t, db, gone, kept)
@@ -67,14 +67,14 @@ func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*gorm.DB, Driver),
 	t.Run("DeleteJob", func(t *testing.T) {
 		t.Parallel()
 		db, gone, kept := seed(t)
-		require.NoError(t, DeleteJob(context.Background(), db, gone))
+		require.NoError(t, DeleteJob(context.Background(), execOf(db), gone))
 		assertPruned(t, db, gone, kept)
 	})
 
 	t.Run("a bulk delete", func(t *testing.T) {
 		t.Parallel()
 		db, gone, kept := seed(t)
-		_, err := BulkJobs(context.Background(), db, BulkSpec{IDs: []string{gone}, Action: BulkDelete})
+		_, err := BulkJobs(context.Background(), execOf(db), BulkSpec{IDs: []string{gone}, Action: BulkDelete})
 		require.NoError(t, err)
 		assertPruned(t, db, gone, kept)
 	})
@@ -94,6 +94,6 @@ func TestRunLogsArePrunedWithTheirRuns(t *testing.T) {
 	runLogsPruneSuite(t, func(t *testing.T) (*gorm.DB, Driver) {
 		t.Helper()
 		db := newDB(t)
-		return db, NewSQLiteDriver(db)
+		return db, NewSQLiteDriver(execOf(db))
 	}, false)
 }

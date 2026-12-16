@@ -56,9 +56,9 @@ func TestProgressWritesKeepTheRunUpdateHOTPostgres(t *testing.T) {
 			}
 		}
 	}}
-	_, err := Insert(ctx, NewClient(db), progressArgs{}, InsertOpts{})
+	_, err := Insert(ctx, NewClient(execOf(db)), progressArgs{}, InsertOpts{})
 	require.NoError(t, err)
-	wait := drainInBackground(t, ctx, progressRunnerEvery(t, db, NewPostgresDriver(db), w, progressHOTHeartbeat))
+	wait := drainInBackground(t, ctx, progressRunnerEvery(t, db, NewPostgresDriver(execOf(db)), w, progressHOTHeartbeat))
 
 	require.Eventually(t, func() bool { return writes.Load() >= progressHOTWrites },
 		60*time.Second, 10*time.Millisecond, "the heartbeat writes the changing progress")
