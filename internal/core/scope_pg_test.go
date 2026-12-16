@@ -30,7 +30,7 @@ func TestParentScopedControlsPostgres(t *testing.T) {
 	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", "done").Update("finalized_at", finalized).Error)
 
 	// Pause holds the 40 claimable children in bounded batches.
-	paused, err := PauseByParent(ctx, db, p, ScopeOpts{BatchSize: 10})
+	paused, err := PauseByParent(ctx, execOf(db), p, ScopeOpts{BatchSize: 10})
 	require.NoError(t, err)
 	assert.EqualValues(t, 40, paused.Changed)
 	assert.EqualValues(t, 5, paused.SkippedRunning)
@@ -39,13 +39,13 @@ func TestParentScopedControlsPostgres(t *testing.T) {
 	assert.EqualValues(t, 40, countChildrenInState(t, db, p, StatePaused))
 
 	// Resume returns them to available.
-	resumed, err := ResumeByParent(ctx, db, p, ScopeOpts{})
+	resumed, err := ResumeByParent(ctx, execOf(db), p, ScopeOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 40, resumed.Changed)
 	assert.EqualValues(t, 40, countChildrenInState(t, db, p, StateAvailable))
 
 	// Cancel terminates the 40 and leaves the running and succeeded children alone.
-	cancelled, err := CancelByParent(ctx, db, p, ScopeOpts{})
+	cancelled, err := CancelByParent(ctx, execOf(db), p, ScopeOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 40, cancelled.Changed)
 	assert.EqualValues(t, 5, cancelled.SkippedRunning)

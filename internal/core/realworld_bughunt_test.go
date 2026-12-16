@@ -66,13 +66,13 @@ func TestBugHuntB1TruncateIsRuneAware(t *testing.T) {
 	Register(reg, &b1Worker{msg: msg})
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(db), b1Args{V: "x"}, InsertOpts{MaxAttempts: 1})
+	id, err := Insert(context.Background(), NewClient(execOf(db)), b1Args{V: "x"}, InsertOpts{MaxAttempts: 1})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
 	require.Equal(t, string(StateDiscarded), jobState(t, db, id), "a permanent error discards immediately")
 
-	runs, err := ListRuns(context.Background(), db, id, ListRunsParams{})
+	runs, err := ListRuns(context.Background(), execOf(db), id, ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	require.NotNil(t, runs[0].Error, "the failed attempt records its error message")
@@ -160,7 +160,7 @@ func TestBugHuntB3UpsertRejectsInvalidCron(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 
-	err := UpsertPeriodic(ctx, db, PeriodicSpec{
+	err := UpsertPeriodic(ctx, execOf(db), PeriodicSpec{
 		Slug:   "b3-bad",
 		Kind:   "rw.b3",
 		Cron:   "not a valid cron",
@@ -168,12 +168,12 @@ func TestBugHuntB3UpsertRejectsInvalidCron(t *testing.T) {
 	})
 	require.Error(t, err, "an invalid cron must be rejected at upsert, not persisted")
 
-	views, listErr := ListPeriodics(ctx, db)
+	views, listErr := ListPeriodics(ctx, execOf(db))
 	require.NoError(t, listErr)
 	assert.Empty(t, views, "no periodic row is persisted when validation fails")
 
 	// A well-formed cron on the same slug is accepted.
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{
 		Slug:   "b3-good",
 		Kind:   "rw.b3",
 		Cron:   "*/5 * * * *",
@@ -218,7 +218,7 @@ func TestBugHuntB4SnoozeNeverDiscards(t *testing.T) {
 	Register(reg, w)
 	r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.RetryBackoffBase = time.Millisecond })
 
-	id, err := Insert(context.Background(), NewClient(db), b4Args{V: "x"},
+	id, err := Insert(context.Background(), NewClient(execOf(db)), b4Args{V: "x"},
 		InsertOpts{MaxAttempts: startMaxAttempts})
 	require.NoError(t, err)
 
@@ -330,11 +330,11 @@ func TestBugHuntB6LargeArgsAndOutputRoundTrip(t *testing.T) {
 	// The output marshals to about 110 KB, over the default 64 KiB output cap,
 	// so the driver is given room for it: what this probes is that a large
 	// output round-trips faithfully where the cap allows it.
-	driver, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: DriverOpts{MaxOutputBytes: 1 << 20}})
+	driver, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: DriverOpts{MaxOutputBytes: 1 << 20}})
 	require.NoError(t, err)
 	r := rwRunner(t, db, reg, func(cfg *RunnerConfig) { cfg.Driver = driver })
 
-	id, err := Insert(context.Background(), NewClient(db), args, InsertOpts{})
+	id, err := Insert(context.Background(), NewClient(execOf(db)), args, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
@@ -343,7 +343,7 @@ func TestBugHuntB6LargeArgsAndOutputRoundTrip(t *testing.T) {
 	assert.Equal(t, blobLen, w.gotBlobLen, "the worker received the full args blob")
 	assert.Equal(t, itemCount, w.gotItemsLen, "the worker received every args item")
 
-	runs, err := ListRuns(context.Background(), db, id, ListRunsParams{})
+	runs, err := ListRuns(context.Background(), execOf(db), id, ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	require.NotEmpty(t, runs[0].Output, "the structured output is stored")
@@ -389,14 +389,14 @@ func TestBugHuntB6DeepFollowUpChain(t *testing.T) {
 	Register(reg, w)
 	r := newRunner(t, db, reg)
 
-	_, err := Insert(context.Background(), NewClient(db), chainArgs{Depth: depth}, InsertOpts{})
+	_, err := Insert(context.Background(), NewClient(execOf(db)), chainArgs{Depth: depth}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
 
 	assert.EqualValues(t, depth+1, w.ran.Load(), "every level of the chain ran exactly once")
 
-	overview, err := Overview(context.Background(), db, OverviewParams{Kind: "rw.bughunt.chain"})
+	overview, err := Overview(context.Background(), execOf(db), OverviewParams{Kind: "rw.bughunt.chain"})
 	require.NoError(t, err)
 	assert.Equal(t, depth+1, overview.CountsByState[string(StateSucceeded)], "every chained job succeeded")
 	assert.Equal(t, depth+1, overview.Total, "the chain produced exactly depth+1 jobs")

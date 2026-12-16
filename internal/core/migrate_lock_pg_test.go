@@ -21,7 +21,7 @@ func reopenSchema(t *testing.T, db *gorm.DB) *gorm.DB {
 	t.Helper()
 	var schema string
 	require.NoError(t, db.Raw(`SELECT current_schema()`).Scan(&schema).Error)
-	other, err := gorm.Open(postgres.Open(withSearchPath(requirePostgresDSN(t), schema)),
+	other, err := openGORM(postgres.Open(withSearchPath(requirePostgresDSN(t), schema)),
 		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -49,7 +49,7 @@ func migrationLockFree(t *testing.T, db *gorm.DB) bool {
 func migrateWithin(t *testing.T, db *gorm.DB, opts MigrateOpts, limit time.Duration) error {
 	t.Helper()
 	done := make(chan error, 1)
-	go func() { done <- MigrateWithOptions(db, opts) }()
+	go func() { done <- MigrateWithOptions(execOf(db), opts) }()
 	select {
 	case err := <-done:
 		return err
@@ -78,7 +78,7 @@ func TestMigrateLockTimeoutHoldsNoLockPastItsOwnStepPostgres(t *testing.T) {
 	require.NoError(t, holder.Exec(`LOCK TABLE jobs IN SHARE UPDATE EXCLUSIVE MODE`).Error)
 
 	done := make(chan error, 1)
-	go func() { done <- MigrateWithOptions(db, MigrateOpts{LockTimeout: 3 * time.Second}) }()
+	go func() { done <- MigrateWithOptions(execOf(db), MigrateOpts{LockTimeout: 3 * time.Second}) }()
 
 	require.Eventually(t, func() bool {
 		var waiting int64
@@ -105,9 +105,9 @@ func TestMigrateLockTimeoutHoldsNoLockPastItsOwnStepPostgres(t *testing.T) {
 	assert.Contains(t, err.Error(), "SQLSTATE 55P03", "a lock_not_available failure")
 
 	require.NoError(t, holder.Rollback().Error)
-	require.NoError(t, MigrateWithOptions(db, MigrateOpts{LockTimeout: 3 * time.Second}),
+	require.NoError(t, MigrateWithOptions(execOf(db), MigrateOpts{LockTimeout: 3 * time.Second}),
 		"the retry completes what the failed run left undone")
-	gaps, err := InspectSchema(context.Background(), db)
+	gaps, err := InspectSchema(context.Background(), execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, gaps)
 	assert.True(t, migrationLockFree(t, db), "the failed and the retried migration both released the lock")
@@ -140,7 +140,7 @@ func TestConcurrentMigrationsOfOneSchemaBothSucceedPostgres(t *testing.T) {
 		for _, db := range []*gorm.DB{first, second} {
 			go func() {
 				<-start
-				errs <- MigrateWithOptions(db, MigrateOpts{Concurrently: true})
+				errs <- MigrateWithOptions(execOf(db), MigrateOpts{Concurrently: true})
 			}()
 		}
 		close(start)
@@ -153,10 +153,10 @@ func TestConcurrentMigrationsOfOneSchemaBothSucceedPostgres(t *testing.T) {
 			}
 		}
 
-		gaps, err := InspectSchema(context.Background(), first)
+		gaps, err := InspectSchema(context.Background(), execOf(first))
 		require.NoError(t, err)
 		assert.Empty(t, gaps, "round %d", round)
-		drift, err := InspectIndexes(context.Background(), first)
+		drift, err := InspectIndexes(context.Background(), execOf(first))
 		require.NoError(t, err)
 		assert.Empty(t, drift, "round %d", round)
 		var recorded []int
@@ -183,7 +183,7 @@ func TestMigrationWaitsForTheLockHolderPostgres(t *testing.T) {
 	require.NoError(t, err)
 
 	done := make(chan error, 1)
-	go func() { done <- MigrateWithOptions(db, MigrateOpts{}) }()
+	go func() { done <- MigrateWithOptions(execOf(db), MigrateOpts{}) }()
 	select {
 	case err := <-done:
 		t.Fatalf("Migrate ran while another session held the migration lock: %v", err)
@@ -214,7 +214,7 @@ func TestMigrationLockIsReleasedWhenTheMigrationFailsPostgres(t *testing.T) {
 		WHERE indexrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		                    WHERE n.nspname = current_schema() AND c.relname = 'jobs_unique_key')`).Error)
 
-	err := MigrateWithOptions(db, MigrateOpts{Concurrently: true})
+	err := MigrateWithOptions(execOf(db), MigrateOpts{Concurrently: true})
 	require.ErrorIs(t, err, ErrIndexDrift)
 	assert.True(t, migrationLockFree(t, db), "a failed migration released the lock")
 }
@@ -230,14 +230,14 @@ func TestMigrateConcurrentlyRepairsAnInvalidIndexPostgres(t *testing.T) {
 		WHERE indexrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		                    WHERE n.nspname = current_schema() AND c.relname = 'jobs_finished')`).Error)
 
-	err := Migrate(db)
+	err := Migrate(execOf(db))
 	var de *IndexDriftError
 	require.True(t, errors.As(err, &de), "a plain Migrate reports the invalid index")
 	assert.Contains(t, err.Error(), "invalid")
 	assert.Contains(t, err.Error(), "flywheel migrate --concurrently")
 
-	require.NoError(t, MigrateWithOptions(db, MigrateOpts{Concurrently: true}))
-	drift, err := InspectIndexes(context.Background(), db)
+	require.NoError(t, MigrateWithOptions(execOf(db), MigrateOpts{Concurrently: true}))
+	drift, err := InspectIndexes(context.Background(), execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "the concurrent migrate rebuilt it valid")
 }
@@ -264,10 +264,10 @@ func TestMigrateRunsOnAPoolOfOneConnectionPostgres(t *testing.T) {
 
 	require.NoError(t, migrateWithin(t, db,
 		MigrateOpts{Concurrently: true, LockTimeout: 5 * time.Second}, time.Minute))
-	gaps, err := InspectSchema(context.Background(), db)
+	gaps, err := InspectSchema(context.Background(), execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, gaps)
-	drift, err := InspectIndexes(context.Background(), db)
+	drift, err := InspectIndexes(context.Background(), execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift)
 }

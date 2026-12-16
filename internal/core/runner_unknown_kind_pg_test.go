@@ -35,8 +35,8 @@ func (w *pgNewKindWorker) Work(_ context.Context, job *Job[pgNewKindArgs]) (Resu
 func mixedFleetRunner(t *testing.T, db *gorm.DB, reg *Registry, class ExecutorClass, logs *recordingHandler) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
-		DB:            db,
-		Driver:        NewPostgresDriver(db),
+		DB:            execOf(db),
+		Driver:        NewPostgresDriver(execOf(db)),
 		Registry:      reg,
 		Queues:        []string{"default"},
 		ExecutorClass: class,
@@ -63,7 +63,7 @@ func TestRunnerMixedFleetRunsNewKindJobsPostgres(t *testing.T) {
 
 	const total = 100
 	for i := range total {
-		_, err := Insert(ctx, NewClient(db), pgNewKindArgs{N: i}, InsertOpts{})
+		_, err := Insert(ctx, NewClient(execOf(db)), pgNewKindArgs{N: i}, InsertOpts{})
 		require.NoError(t, err)
 	}
 

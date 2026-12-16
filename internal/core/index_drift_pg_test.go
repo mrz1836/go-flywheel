@@ -18,7 +18,7 @@ func TestInspectIndexesReportsNoDriftOnAFreshInstallPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 
-	drift, err := InspectIndexes(context.Background(), db)
+	drift, err := InspectIndexes(context.Background(), execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "a freshly migrated PostgreSQL schema is at parity with the runtime")
 }

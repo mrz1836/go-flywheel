@@ -49,7 +49,7 @@ func countOnce(t *testing.T, db *gorm.DB, q JobQuery, opts CountOpts) (JobCount,
 	var got JobCount
 	stmts := captureSQL(t, db, func(db *gorm.DB) {
 		var err error
-		got, err = CountJobsWithOptions(context.Background(), db, q, opts)
+		got, err = CountJobsWithOptions(context.Background(), execOf(db), q, opts)
 		require.NoError(t, err)
 	})
 	for _, s := range stmts {
@@ -78,7 +78,7 @@ func countSuite(t *testing.T, open dbOpener) {
 	assert.Equal(t, JobCount{N: 10_000}, got, "a count of exactly the cap is exact")
 	assert.Equal(t, "10001", limit)
 
-	plain, err := CountJobs(context.Background(), db, big)
+	plain, err := CountJobs(context.Background(), execOf(db), big)
 	require.NoError(t, err)
 	assert.Equal(t, got, plain, "CountJobs is the zero-options call")
 
@@ -145,7 +145,7 @@ func listAllPages(t *testing.T, db *gorm.DB, ids queryIDs, q JobQuery) []string 
 	out := []string{}
 	q.Limit = 2
 	for range len(ids.id) + 1 {
-		page, err := QueryJobs(context.Background(), db, q)
+		page, err := QueryJobs(context.Background(), execOf(db), q)
 		require.NoError(t, err)
 		out = append(out, ids.keys(t, page)...)
 		if page.NextCursor == "" {
@@ -167,7 +167,7 @@ func requireCountsWhatItLists(t *testing.T, db *gorm.DB, ids queryIDs, cases []q
 			q := c.q(ids)
 			listed := listAllPages(t, db, ids, q)
 			assert.Equal(t, c.want, listed)
-			n, err := CountJobs(context.Background(), db, q)
+			n, err := CountJobs(context.Background(), execOf(db), q)
 			require.NoError(t, err)
 			assert.Equal(t, JobCount{N: int64(len(listed))}, n)
 		})

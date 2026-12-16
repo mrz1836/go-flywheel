@@ -42,8 +42,8 @@ func publishKindsSuite(t *testing.T, db *gorm.DB) {
 	t1 := time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)
 	t2 := t1.Add(36 * time.Hour)
 
-	require.NoError(t, PublishKinds(publishedAt(ctx, t1), db, catalogRegistry()))
-	records, err := ListKinds(ctx, db)
+	require.NoError(t, PublishKinds(publishedAt(ctx, t1), execOf(db), catalogRegistry()))
+	records, err := ListKinds(ctx, execOf(db))
 	require.NoError(t, err)
 	require.Len(t, records, 2)
 	for i, info := range catalogRegistry().Kinds() {
@@ -66,8 +66,8 @@ func publishKindsSuite(t *testing.T, db *gorm.DB) {
 
 	later := NewRegistry()
 	Register(later, rewordedWorker{})
-	require.NoError(t, PublishKindsWithOptions(publishedAt(ctx, t2), db, later, PublishKindsOpts{Publisher: "worker-v2"}))
-	records, err = ListKinds(ctx, db)
+	require.NoError(t, PublishKindsWithOptions(publishedAt(ctx, t2), execOf(db), later, PublishKindsOpts{Publisher: "worker-v2"}))
+	records, err = ListKinds(ctx, execOf(db))
 	require.NoError(t, err)
 	require.Len(t, records, 2, "a republish never deletes a kind")
 
@@ -100,14 +100,14 @@ func TestPublishKindsNeverDeletesAKind(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 	t1 := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
-	require.NoError(t, PublishKindsWithOptions(publishedAt(ctx, t1), db, catalogRegistry(), PublishKindsOpts{Publisher: "v1"}))
+	require.NoError(t, PublishKindsWithOptions(publishedAt(ctx, t1), execOf(db), catalogRegistry(), PublishKindsOpts{Publisher: "v1"}))
 
 	only := NewRegistry()
 	Register(only, describedWorker{})
-	require.NoError(t, PublishKindsWithOptions(publishedAt(ctx, t1.Add(time.Hour)), db, only, PublishKindsOpts{Publisher: "v2"}))
-	require.NoError(t, PublishKinds(publishedAt(ctx, t1.Add(2*time.Hour)), db, NewRegistry()))
+	require.NoError(t, PublishKindsWithOptions(publishedAt(ctx, t1.Add(time.Hour)), execOf(db), only, PublishKindsOpts{Publisher: "v2"}))
+	require.NoError(t, PublishKinds(publishedAt(ctx, t1.Add(2*time.Hour)), execOf(db), NewRegistry()))
 
-	records, err := ListKinds(ctx, db)
+	records, err := ListKinds(ctx, execOf(db))
 	require.NoError(t, err)
 	require.Len(t, records, 2)
 	assert.Equal(t, "report.daily", records[1].Kind)
@@ -116,7 +116,7 @@ func TestPublishKindsNeverDeletesAKind(t *testing.T) {
 	assert.Equal(t, "v2", records[0].PublishedBy)
 
 	require.Error(t, PublishKinds(ctx, nil, catalogRegistry()), "a nil database is refused")
-	require.Error(t, PublishKinds(ctx, db, nil), "a nil registry is refused")
+	require.Error(t, PublishKinds(ctx, execOf(db), nil), "a nil registry is refused")
 }
 
 // numberedWorker is a worker whose kind is set per value, so one type
@@ -139,9 +139,9 @@ func TestListKindsReturnsEveryKindSortedByKind(t *testing.T) {
 	for i := total - 1; i >= 0; i-- {
 		Register(reg, numberedWorker{kind: fmt.Sprintf("catalog.kind_%03d", i)})
 	}
-	require.NoError(t, PublishKinds(ctx, db, reg))
+	require.NoError(t, PublishKinds(ctx, execOf(db), reg))
 
-	records, err := ListKinds(ctx, db)
+	records, err := ListKinds(ctx, execOf(db))
 	require.NoError(t, err)
 	require.Len(t, records, total, "every kind, past MaxReadLimit")
 	for i, rec := range records {
@@ -165,10 +165,10 @@ func TestTheRuntimeStartsWithoutTheKindTable(t *testing.T) {
 
 	reg := NewRegistry()
 	Register[statsWriteArgs](reg, statsWriteWorker{})
-	id, err := Insert(ctx, NewClient(db), statsWriteArgs{}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), statsWriteArgs{}, InsertOpts{})
 	require.NoError(t, err)
 	r, err := NewRunner(RunnerConfig{
-		DB: db, Driver: driverForTest(t, db), Registry: reg, Queues: []string{defaultQueue}, ClaimAnyClass: true,
+		DB: execOf(db), Driver: driverForTest(t, db), Registry: reg, Queues: []string{defaultQueue}, ClaimAnyClass: true,
 	})
 	require.NoError(t, err)
 	require.NoError(t, r.RunUntilIdle(ctx), "a Runner starts")
@@ -177,16 +177,16 @@ func TestTheRuntimeStartsWithoutTheKindTable(t *testing.T) {
 	runFor, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer cancel()
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db), Driver: driverForTest(t, db), StatsRollupInterval: time.Minute,
+		DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db), StatsRollupInterval: time.Minute,
 	})
 	err = s.Run(runFor)
 	require.ErrorIs(t, err, context.DeadlineExceeded, "a Scheduler with the stats on runs until its context ends")
 	require.NotErrorIs(t, err, ErrSchemaOutdated)
 
-	err = PublishKinds(ctx, db, catalogRegistry())
+	err = PublishKinds(ctx, execOf(db), catalogRegistry())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "job_kinds", "a publish names the missing table")
-	_, err = ListKinds(ctx, db)
+	_, err = ListKinds(ctx, execOf(db))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "job_kinds", "and so does a read")
 }

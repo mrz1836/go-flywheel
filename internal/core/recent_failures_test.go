@@ -9,7 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -52,7 +51,7 @@ func selectedColumns(sql string) (table string, cols []string, ok bool) {
 func assertRecentFailuresLoadsNoArgsOrOutput(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := context.Background()
-	big := datatypes.JSON(`{"blob":"` + strings.Repeat("x", 4096) + `"}`)
+	big := jsonText(`{"blob":"` + strings.Repeat("x", 4096) + `"}`)
 
 	// Two discarded jobs with heavy args; the first failed twice, and only its
 	// second attempt (the job's own) ended it.
@@ -78,7 +77,7 @@ func assertRecentFailuresLoadsNoArgsOrOutput(t *testing.T, db *gorm.DB) {
 	}
 
 	sqls, recorded := recordPoolStatements(t, db)
-	got, err := RecentFailures(ctx, recorded, RecentFailuresParams{Limit: 10})
+	got, err := RecentFailures(ctx, execOf(recorded), RecentFailuresParams{Limit: 10})
 	require.NoError(t, err)
 
 	require.Len(t, got, 2)

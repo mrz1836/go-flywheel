@@ -109,7 +109,7 @@ func TestQueueHealthCountsAreCorrectWithTheStateIndex(t *testing.T) {
 	seedStateMix(t, db)
 
 	now := time.Now().UTC().Add(time.Hour)
-	qh, err := SampleQueueHealth(clockCtx(context.Background(), models.NewFixedClock(now)), db)
+	qh, err := SampleQueueHealth(clockCtx(context.Background(), models.NewFixedClock(now)), execOf(db))
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 2, qh.CountsByState[string(StateAvailable)])

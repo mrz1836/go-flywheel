@@ -22,13 +22,13 @@ func reclaimedRunSuite(t *testing.T, db *gorm.DB) {
 	ctx := context.Background()
 	d := driverForTest(t, db)
 	rec := &sweepRecorder{}
-	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: d, Observer: rec})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: d, Observer: rec})
 	from := floorHour(time.Now()).Add(-time.Hour)
 	to := from.Add(4 * time.Hour)
 
 	id := seedCrashJob(t, db, "reclaimed-run", "reclaimed-run", 2)
 	first, firstRun := crashAttempt(t, ctx, d, "reclaimed-run")
-	require.NoError(t, RetryJobWithOptions(ctx, db, id, RetryOpts{AllowRunning: true}))
+	require.NoError(t, RetryJobWithOptions(ctx, execOf(db), id, RetryOpts{AllowRunning: true}))
 	_, secondRun := crashAttempt(t, ctx, d, "reclaimed-run")
 	sweepPastTheLease(t, s)
 
@@ -72,11 +72,11 @@ func reclaimedRunWithoutAStubSuite(t *testing.T, db *gorm.DB) {
 	ctx := context.Background()
 	d := driverForTest(t, db)
 	rec := &sweepRecorder{}
-	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: d, Observer: rec})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: d, Observer: rec})
 
 	id := seedCrashJob(t, db, "reclaimed-bare", "reclaimed-bare", 2)
 	_, firstRun := crashAttempt(t, ctx, d, "reclaimed-bare")
-	require.NoError(t, RetryJobWithOptions(ctx, db, id, RetryOpts{AllowRunning: true}))
+	require.NoError(t, RetryJobWithOptions(ctx, execOf(db), id, RetryOpts{AllowRunning: true}))
 	batch, err := d.Dequeue(ctx, []string{"reclaimed-bare"}, AnyClass, true, 1, crashLease)
 	require.NoError(t, err)
 	require.Len(t, batch, 1, "the second attempt is claimed, and dies before it writes its run")
@@ -99,7 +99,7 @@ func reclaimedRunWithoutAStubSuite(t *testing.T, db *gorm.DB) {
 // attempts beside them and nothing counted as a retry.
 func assertOneCrashDiscard(t *testing.T, db *gorm.DB, from, to time.Time, superseded int, served string) {
 	t.Helper()
-	res, err := Stats(context.Background(), db, StatsParams{From: from, To: to})
+	res, err := Stats(context.Background(), execOf(db), StatsParams{From: from, To: to})
 	require.NoError(t, err)
 	ks := mustKind(t, res, "crash.loop")
 	assert.EqualValues(t, 1, ks.Outcomes.Crashed, "%s: one reclaim is one crashed attempt", served)

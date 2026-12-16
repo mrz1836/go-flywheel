@@ -39,9 +39,9 @@ func TestSweepAndChildrenStatementCounts(t *testing.T) {
 func driverWithOptions(t *testing.T, db *gorm.DB, opts DriverOpts) Driver {
 	t.Helper()
 	if db.Name() == "postgres" {
-		return NewPostgresDriverWithOptions(db, opts)
+		return NewPostgresDriverWithOptions(execOf(db), opts)
 	}
-	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: opts, SkipPragmaCheck: true})
+	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: opts, SkipPragmaCheck: true})
 	require.NoError(t, err)
 	return d
 }
@@ -84,7 +84,7 @@ func seedEarlierStub(t *testing.T, d Driver, raw RawJob, attempt int, startedAt 
 //nolint:revive // ctx-as-second-arg matches the testing.TB-first helper convention
 func declareBarrierOn(t *testing.T, ctx context.Context, d Driver, db *gorm.DB, queue string, n int) string {
 	t.Helper()
-	parentID, err := Enqueue(ctx, NewClient(db), "barrier.parent", []byte(`{}`), InsertOpts{Queue: queue})
+	parentID, err := Enqueue(ctx, NewClient(execOf(db)), "barrier.parent", []byte(`{}`), InsertOpts{Queue: queue})
 	require.NoError(t, err)
 	parent := claimOneFrom(t, d, ctx, queue)
 	require.Equal(t, parentID, parent.ID)
@@ -133,14 +133,25 @@ func jobColumns(t *testing.T, db *gorm.DB, id string) map[string]any {
 }
 
 // fixedNowFunc is the instant a handle's NowFunc returns in the tests that tell
-// it apart from the context's clock: a whole second, years from any clock the
-// suite sets.
+// it apart from the stamp the runtime writes: a whole second, years from any
+// clock the suite sets.
 func fixedNowFunc() time.Time { return time.Date(2031, 1, 2, 3, 4, 5, 0, time.UTC) }
 
-// withNowFunc returns a session of db whose NowFunc reads fixedNowFunc: the
-// source GORM stamps an updated_at a column map leaves out with.
+// withNowFunc returns a session of db whose NowFunc reads fixedNowFunc, the
+// source GORM stamped an updated_at a column map left out with. The runtime no
+// longer reads it: the tests that use it prove so.
 func withNowFunc(db *gorm.DB) *gorm.DB {
 	return db.Session(&gorm.Session{NowFunc: fixedNowFunc})
+}
+
+// assertWallClockStamp checks that at, a stamp the runtime wrote, came from the
+// local wall clock while the call ran, between before and after, and neither
+// from a handle's NowFunc nor from the context's clock.
+func assertWallClockStamp(t *testing.T, at, before, after time.Time, what string) {
+	t.Helper()
+	assert.False(t, at.Equal(fixedNowFunc()), "%s is not the handle's NowFunc", what)
+	assert.False(t, at.Before(before.Truncate(time.Microsecond)), "%s %v is not before the call began (%v)", what, at, before)
+	assert.False(t, at.After(after), "%s %v is not after the call returned (%v)", what, at, after)
 }
 
 // fillRunLog adds n lines, numbered from 1, to a fresh buffer for one attempt,
@@ -286,8 +297,10 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		child, childRun := crashAttempt(t, ctx, d, "sweep-barrier")
 		sweepCtx, report := withSweepReport(ctx)
 
+		before := time.Now()
 		_, err := d.Sweep(sweepCtx, time.Now().Add(2*crashLease))
 		require.NoError(t, err)
+		after := time.Now()
 
 		swept := report.list()
 		require.Len(t, swept, 1)
@@ -295,11 +308,10 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, childRun, swept[0].RunID)
 		assert.Equal(t, StateDiscarded, swept[0].State)
 		parent := assertBarrierFired(t, db, parentID)
-		assert.True(t, fixedNowFunc().Equal(parent.UpdatedAt),
-			"the clear stamps updated_at from the handle's NowFunc: %v", parent.UpdatedAt)
+		assertWallClockStamp(t, parent.UpdatedAt, before, after, "the clear's updated_at")
 	})
 
-	t.Run("the last child's finalize fires the barrier, stamped by the handle's NowFunc", func(t *testing.T) {
+	t.Run("the last child's finalize fires the barrier, stamped by the wall clock", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		d := driverForTest(t, withNowFunc(db))
@@ -309,11 +321,13 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 
 		finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "finalize-barrier"), Result{}, nil)
 		assert.NotNil(t, jobRowByID(t, db, parentID).BarrierKind, "a pending sibling holds the barrier")
-		finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "finalize-barrier"), Result{}, nil)
+		last := claimOneFrom(t, d, ctx, "finalize-barrier")
+		before := time.Now()
+		finalizeJob(t, d, ctx, last, Result{}, nil)
+		after := time.Now()
 
 		parent := assertBarrierFired(t, db, parentID)
-		assert.True(t, fixedNowFunc().Equal(parent.UpdatedAt),
-			"the clear stamps updated_at from the handle's NowFunc, not the context's clock: %v", parent.UpdatedAt)
+		assertWallClockStamp(t, parent.UpdatedAt, before, after, "the clear's updated_at")
 	})
 
 	t.Run("a soft-deleted unfinished child does not hold the barrier open", func(t *testing.T) {
@@ -381,7 +395,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		reg := NewRegistry()
 		Register(reg, rollupWorker{})
 		ctx := withKindRegistry(context.Background(), reg)
-		parentID, err := Enqueue(ctx, NewClient(db), "barrier.parent", []byte(`{}`), InsertOpts{Queue: "registry"})
+		parentID, err := Enqueue(ctx, NewClient(execOf(db)), "barrier.parent", []byte(`{}`), InsertOpts{Queue: "registry"})
 		require.NoError(t, err)
 
 		finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "registry"), Result{
@@ -406,9 +420,9 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		d := driverForTest(t, db)
 		ctx := context.Background()
-		_, err := Enqueue(ctx, NewClient(db), "follow.holder", []byte(`{}`), InsertOpts{UniqueKey: "follow-taken"})
+		_, err := Enqueue(ctx, NewClient(execOf(db)), "follow.holder", []byte(`{}`), InsertOpts{UniqueKey: "follow-taken"})
 		require.NoError(t, err)
-		parentID, err := Enqueue(ctx, NewClient(db), "follow.parent", []byte(`{}`), InsertOpts{Queue: "follow"})
+		parentID, err := Enqueue(ctx, NewClient(execOf(db)), "follow.parent", []byte(`{}`), InsertOpts{Queue: "follow"})
 		require.NoError(t, err)
 		raw := claimOneFrom(t, d, ctx, "follow")
 		runID := models.NewID()
@@ -440,7 +454,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 			Tags: []string{"seam"}, UniqueKey: "seam-key", Parent: true, ScheduleAt: &later,
 			Metadata: map[string]any{"source": "test"},
 		}
-		require.NoError(t, d.InsertChild(ctx, db, fu, parentID))
+		require.NoError(t, d.InsertChild(ctx, execOf(db), fu, parentID))
 		var child jobRow
 		require.NoError(t, db.Where("unique_key = ?", "seam-key").First(&child).Error)
 
@@ -463,14 +477,14 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 			assert.Equal(t, w, got[col], "column %s", col)
 		}
 
-		err = d.InsertChild(ctx, db, fu, parentID)
+		err = d.InsertChild(ctx, execOf(db), fu, parentID)
 		require.ErrorIs(t, err, ErrAlreadyEnqueued, "a duplicate is already enqueued")
 
 		// Inside a caller's transaction the collision is still the database's own
 		// error: on PostgreSQL it aborts the transaction, as GORM's insert did.
 		rollback := errors.New("roll back")
 		err = db.Transaction(func(tx *gorm.DB) error {
-			require.ErrorIs(t, d.InsertChild(ctx, tx, fu, parentID), ErrAlreadyEnqueued)
+			require.ErrorIs(t, d.InsertChild(ctx, execOf(tx), fu, parentID), ErrAlreadyEnqueued)
 			var n int64
 			readErr := tx.Model(&jobRow{}).Count(&n).Error
 			if db.Name() == "postgres" {
@@ -489,7 +503,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		at := hotPathClock().UTC()
 		buf := fillRunLog(2*runLogWriteBatch+1, at)
 
-		buf.flush(context.Background(), db, slog.New(slog.NewTextHandler(io.Discard, nil)), false)
+		buf.flush(context.Background(), execOf(db), slog.New(slog.NewTextHandler(io.Discard, nil)), false)
 
 		rows := storedRunLog(t, db, buf.runID)
 		require.Len(t, rows, 2*runLogWriteBatch+1)
@@ -512,11 +526,11 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		logger := slog.New(slog.NewTextHandler(&logged, nil))
 		buf := fillRunLog(2*runLogWriteBatch+1, hotPathClock().UTC())
 
-		buf.flush(context.Background(), db, logger, false)
+		buf.flush(context.Background(), execOf(db), logger, false)
 		assert.Len(t, storedRunLog(t, db, buf.runID), runLogWriteBatch, "the first statement committed on its own")
 		assert.Contains(t, logged.String(), "jobs: run log write failed")
 
-		buf.flush(context.Background(), db, logger, false)
+		buf.flush(context.Background(), execOf(db), logger, false)
 		rows := storedRunLog(t, db, buf.runID)
 		require.Len(t, rows, 2*runLogWriteBatch+1)
 		for i, r := range rows {
@@ -617,7 +631,7 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 		"the continuation and the clear")
 
 	// A finalize's follow-ups and barrier checks.
-	_, err = Enqueue(ctx, NewClient(db), "count.parent", []byte(`{}`), InsertOpts{Queue: "count-declare"})
+	_, err = Enqueue(ctx, NewClient(execOf(db)), "count.parent", []byte(`{}`), InsertOpts{Queue: "count-declare"})
 	require.NoError(t, err)
 	children := []FollowUp{
 		{Kind: "child", Queue: "count-barrier", Parent: true},
@@ -627,7 +641,7 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 	assert.Equal(t, tx(seq([]string{"SELECT", "SELECT", "UPDATE", "INSERT"}, runRow)...), log.take(),
 		"a finalize declaring a barrier: the stub's start, the parent's routing, the fence, the children")
 
-	_, err = Enqueue(ctx, NewClient(db), "count.parent", []byte(`{}`), InsertOpts{Queue: "count-follow"})
+	_, err = Enqueue(ctx, NewClient(execOf(db)), "count.parent", []byte(`{}`), InsertOpts{Queue: "count-follow"})
 	require.NoError(t, err)
 	finalize(claimOneFrom(t, d, ctx, "count-follow"), Result{FollowUps: []FollowUp{
 		{Kind: "child", Queue: "count-gate", Parent: true},
@@ -649,14 +663,14 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 		"the last child of a barrier: it fires")
 
 	// The single-row child insert, on a pool.
-	require.NoError(t, d.InsertChild(ctx, db, FollowUp{Kind: "child.seam", UniqueKey: "count-seam"}, models.NewID()))
+	require.NoError(t, d.InsertChild(ctx, execOf(db), FollowUp{Kind: "child.seam", UniqueKey: "count-seam"}, models.NewID()))
 	assert.Equal(t, []string{"INSERT"}, log.take(), "InsertChild on a pool: one statement")
 
 	// The database limiter.
 	clockCtxAt := func(at time.Time) context.Context {
 		return models.WithClock(context.Background(), models.NewFixedClock(at))
 	}
-	lim, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 4, HoldTTL: time.Minute})
+	lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 4, HoldTTL: time.Minute})
 	require.NoError(t, err)
 	g, err := lim.Acquire(clockCtxAt(now), "count", 2)
 	require.NoError(t, err)
@@ -673,6 +687,6 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 	// The run-log flush.
 	buf := fillRunLog(2*runLogWriteBatch+1, now.UTC())
 	log.take()
-	buf.flush(ctx, db, slog.New(slog.NewTextHandler(io.Discard, nil)), false)
+	buf.flush(ctx, execOf(db), slog.New(slog.NewTextHandler(io.Discard, nil)), false)
 	assert.Equal(t, []string{"INSERT", "INSERT", "INSERT"}, log.take(), "one insert per batch, each on its own")
 }

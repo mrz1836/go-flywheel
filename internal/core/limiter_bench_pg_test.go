@@ -15,7 +15,7 @@ import (
 func BenchmarkDBLimiterAcquirePostgres(b *testing.B) {
 	db := NewPostgresIsolatedDB(b)
 	ctx := context.Background()
-	limiter, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 16, HoldTTL: time.Minute})
+	limiter, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 16, HoldTTL: time.Minute})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func BenchmarkDBLimiterAcquirePostgres(b *testing.B) {
 		}
 		limiter.Release(ctx, g)
 	}
-	if err := SetLimiterBudget(ctx, db, "with-overrides", LimiterBudget{MaxConcurrent: &eight}); err != nil {
+	if err := SetLimiterBudget(ctx, execOf(db), "with-overrides", LimiterBudget{MaxConcurrent: &eight}); err != nil {
 		b.Fatal(err)
 	}
 

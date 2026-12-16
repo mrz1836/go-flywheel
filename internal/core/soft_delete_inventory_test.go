@@ -41,7 +41,7 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"bulk.go bulkRun.readSample":     {filters: true},
 		"bulk.go bulkRun.write":          {filters: true},
 		"client.go insertJobsSQL":        {unscoped: "an insert: there is no row yet to have been deleted"},
-		"client.go readKeyHoldersOn": {
+		"client.go keyHoldersSQL": {
 			unscoped: "the unique indexes have no deleted_at condition, so a soft-deleted job still holds its key",
 		},
 		"driver.go barrierGateSQL":     {filters: true},
@@ -93,7 +93,6 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"progress.go progressCountsSQL":       {filters: true},
 		"progress.go readParentStates":        {filters: true},
 		"read.go CountActiveJobs":             {filters: true},
-		"read.go ListActiveByKind":            {filters: true},
 		"read.go ListJobs":                    {filters: true},
 		"read.go Overview":                    {filters: true},
 		"read.go findJobViewSQL":              {filters: true},

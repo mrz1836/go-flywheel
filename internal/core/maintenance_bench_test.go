@@ -52,7 +52,7 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *gorm.DB) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			n, err := DeleteFinishedJobsWithOptions(ctx, db, base.Add(1000*time.Hour), RetentionOpts{MaxBatches: 1})
+			n, err := DeleteFinishedJobsWithOptions(ctx, execOf(db), base.Add(1000*time.Hour), RetentionOpts{MaxBatches: 1})
 			if err != nil || n != benchMaintenanceBatch {
 				b.Fatalf("deleted %d: %v", n, err)
 			}
@@ -72,7 +72,7 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *gorm.DB) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			n, err := DeleteAuditEntriesWithOptions(ctx, db, base.Add(24*time.Hour), RetentionOpts{MaxBatches: 1})
+			n, err := DeleteAuditEntriesWithOptions(ctx, execOf(db), base.Add(24*time.Hour), RetentionOpts{MaxBatches: 1})
 			if err != nil || n != benchMaintenanceBatch {
 				b.Fatalf("deleted %d: %v", n, err)
 			}
@@ -86,7 +86,7 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *gorm.DB) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := range b.N {
-			n, err := rollupHour(ctx, db, base.Add(time.Duration(i)*time.Hour), rolledAt, false, coverageStep{})
+			n, err := rollupHour(ctx, execOf(db), base.Add(time.Duration(i)*time.Hour), rolledAt, false, coverageStep{})
 			if err != nil || n != 1 {
 				b.Fatalf("rolled %d groups: %v", n, err)
 			}
@@ -98,13 +98,13 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *gorm.DB) {
 		seedBenchHourlyRuns(b, db, 3, base)
 		now := base.Add(6 * time.Hour)
 		cfg := rollupConfig{grace: defaultStatsRollupGrace, maxHours: 24, retention: defaultStatsRetention}
-		if _, err := rollupPass(fixedClockCtx(now), db, now, cfg); err != nil {
+		if _, err := rollupPass(fixedClockCtx(now), execOf(db), now, cfg); err != nil {
 			b.Fatal(err)
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			res, err := rollupPass(ctx, db, now, cfg)
+			res, err := rollupPass(ctx, execOf(db), now, cfg)
 			if err != nil || res.Hours != 0 || !res.CaughtUp {
 				b.Fatalf("rolled %d hours, caught up %v: %v", res.Hours, res.CaughtUp, err)
 			}
@@ -119,7 +119,7 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *gorm.DB) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			rows, err := RetentionStatus(statusCtx, db, 30*24*time.Hour, rules)
+			rows, err := RetentionStatus(statusCtx, execOf(db), 30*24*time.Hour, rules)
 			if err != nil || len(rows) != 3 {
 				b.Fatalf("%d rows: %v", len(rows), err)
 			}
@@ -129,13 +129,13 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *gorm.DB) {
 	b.Run("sampleQueues20", func(b *testing.B) {
 		db := open(b)
 		for q := range 20 {
-			if _, err := Enqueue(fixedClockCtx(base), NewClient(db), "bench.kind", []byte(`{}`),
+			if _, err := Enqueue(fixedClockCtx(base), NewClient(execOf(db)), "bench.kind", []byte(`{}`),
 				InsertOpts{Queue: "bench-" + strconv.Itoa(q)}); err != nil {
 				b.Fatal(err)
 			}
 		}
 		s, err := NewSchedulerWithConfig(SchedulerConfig{
-			DB: db, Client: NewClient(db), Driver: noGraceSQLiteDriverOrPostgres(db), QueueSampleInterval: time.Minute,
+			DB: execOf(db), Client: NewClient(execOf(db)), Driver: noGraceSQLiteDriverOrPostgres(db), QueueSampleInterval: time.Minute,
 		})
 		if err != nil {
 			b.Fatal(err)
@@ -158,7 +158,7 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *gorm.DB) {
 // noGraceSQLiteDriverOrPostgres is a Driver for db on its own dialect.
 func noGraceSQLiteDriverOrPostgres(db *gorm.DB) Driver {
 	if db.Name() == "postgres" {
-		return NewPostgresDriver(db)
+		return NewPostgresDriver(execOf(db))
 	}
 	return noGraceSQLiteDriver(db)
 }

@@ -17,7 +17,7 @@ import (
 func TestFinalizePersistsThroughCancelledContext(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	now := time.Now().UTC().Truncate(time.Second)
 
 	token := models.NewID()
@@ -52,7 +52,7 @@ func TestFinalizePersistsThroughCancelledContext(t *testing.T) {
 func TestFinalizeSkipsSupersededCancel(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -66,7 +66,7 @@ func TestFinalizeSkipsSupersededCancel(t *testing.T) {
 	require.NoError(t, d.InsertRunStub(ctx, runID, raw, now, ExecutorClass("local"), "h1"))
 
 	// The job is cancelled out from under the running attempt.
-	require.NoError(t, CancelJob(ctx, db, raw.ID))
+	require.NoError(t, CancelJob(ctx, execOf(db), raw.ID))
 
 	// The worker then returns success, with a follow-up.
 	result := Result{
@@ -97,7 +97,7 @@ func TestFinalizeSkipsSupersededCancel(t *testing.T) {
 func TestFinalizeSuccessPathEnqueuesFollowUps(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -150,7 +150,7 @@ func seedRunningJob(t *testing.T, db *gorm.DB, d baseDriver, id string, now time
 func TestFinalizeChunksLargeFollowUpFanOut(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -181,7 +181,7 @@ func TestFinalizeChunksLargeFollowUpFanOut(t *testing.T) {
 func TestFinalizeFailsLoudlyOverFollowUpLimit(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db, opts: DriverOpts{FollowUpLimit: 3}}
+	d := baseDriver{db: execOf(db), opts: DriverOpts{FollowUpLimit: 3}}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -211,7 +211,7 @@ func TestFinalizeFailsLoudlyOverFollowUpLimit(t *testing.T) {
 func TestFinalizeAllowsFollowUpsAtLimit(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db, opts: DriverOpts{FollowUpLimit: 3, FollowUpChunkSize: 2}}
+	d := baseDriver{db: execOf(db), opts: DriverOpts{FollowUpLimit: 3, FollowUpChunkSize: 2}}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -236,12 +236,12 @@ func TestFinalizeAllowsFollowUpsAtLimit(t *testing.T) {
 func TestFinalizeSkipsCollidingFollowUp(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
 	// A child with this unique_key is already enqueued.
-	_, err := Enqueue(ctx, NewClient(db), "child", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
+	_, err := Enqueue(ctx, NewClient(execOf(db)), "child", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
 	require.NoError(t, err)
 
 	raw, runID := seedRunningJob(t, db, d, "job-collide", now)

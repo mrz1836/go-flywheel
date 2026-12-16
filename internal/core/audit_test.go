@@ -35,7 +35,7 @@ func TestRunnerAuditOneRunRowPerAttempt(t *testing.T) {
 	Register(reg, auditErrorWorker{})
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(db), auditErrorClassArgs{V: "x"},
+	id, err := Insert(context.Background(), NewClient(execOf(db)), auditErrorClassArgs{V: "x"},
 		InsertOpts{MaxAttempts: 1})
 	require.NoError(t, err)
 
@@ -67,7 +67,7 @@ func TestRunnerAuditRowsAreAppendOnlyAcrossAttempts(t *testing.T) {
 	Register(reg, w)
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(db), retryArgs{V: "x"}, InsertOpts{MaxAttempts: 5})
+	id, err := Insert(context.Background(), NewClient(execOf(db)), retryArgs{V: "x"}, InsertOpts{MaxAttempts: 5})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)

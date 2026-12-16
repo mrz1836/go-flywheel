@@ -7,7 +7,6 @@ import (
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/datatypes"
 )
 
 // TestNewDBInstallsEveryProductionIndex makes the test fixture itself the
@@ -150,7 +149,7 @@ func newJobPeriodicRow(id, slug string) jobPeriodicRow {
 		ID:              id,
 		Slug:            slug,
 		Kind:            "test.kind",
-		ArgsTemplate:    datatypes.JSON("{}"),
+		ArgsTemplate:    jsonText("{}"),
 		Queue:           "periodic",
 		IntervalSeconds: &every,
 		NextRunAt:       now,

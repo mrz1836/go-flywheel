@@ -86,7 +86,7 @@ func TestRetryInterval(t *testing.T) {
 func newRunnerWith(t *testing.T, db *gorm.DB, d Driver) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
-		DB: db, Driver: d, Registry: NewRegistry(), Queues: []string{"default"},
+		DB: execOf(db), Driver: d, Registry: NewRegistry(), Queues: []string{"default"},
 	})
 	require.NoError(t, err)
 	return r

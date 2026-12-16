@@ -24,7 +24,7 @@ func newBarePostgres(t *testing.T) *gorm.DB {
 
 	dsn := requirePostgresDSN(t)
 
-	base, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	base, err := openGORM(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		t.Fatalf("connect to the Postgres test database: %v", err)
 	}
@@ -42,7 +42,7 @@ func newBarePostgres(t *testing.T) *gorm.DB {
 		t.Fatalf("create schema %s: %v", schema, err)
 	}
 
-	db, err := gorm.Open(postgres.Open(withSearchPath(dsn, schema)), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	db, err := openGORM(postgres.Open(withSearchPath(dsn, schema)), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		t.Fatalf("open schema-scoped connection for %s: %v", schema, err)
 	}
@@ -72,7 +72,7 @@ func pgHasIndex(t *testing.T, db *gorm.DB, name string) bool {
 func TestMigratePostgres(t *testing.T) {
 	db := newBarePostgres(t)
 
-	if err := Migrate(db); err != nil {
+	if err := Migrate(execOf(db)); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
@@ -92,7 +92,7 @@ func TestMigratePostgres(t *testing.T) {
 		}
 	}
 
-	if err := Migrate(db); err != nil {
+	if err := Migrate(execOf(db)); err != nil {
 		t.Fatalf("Migrate (second call): %v", err)
 	}
 }
@@ -102,7 +102,7 @@ func TestMigratePostgres(t *testing.T) {
 // is rejected and classifies as models.ErrDuplicateKey.
 func TestMigratePostgresIdempotencyEnforced(t *testing.T) {
 	db := newBarePostgres(t)
-	if err := Migrate(db); err != nil {
+	if err := Migrate(execOf(db)); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 

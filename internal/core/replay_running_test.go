@@ -66,7 +66,7 @@ func replayRunningCases() []struct {
 			run: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB) {
 				seedRunningCandidate(t, db, "replay-run-a", "run-a", false)
 				raw, _ := crashAttempt(t, ctx, d, "run-a")
-				_, err := Replay(ctx, db, ReplayOpts{
+				_, err := Replay(ctx, execOf(db), ReplayOpts{
 					Kinds: []string{"replay.running"}, States: []JobState{StateRunning},
 				})
 				requireStatesRefusal(t, err)
@@ -78,7 +78,7 @@ func replayRunningCases() []struct {
 			run: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB) {
 				seedRunningCandidate(t, db, "replay-run-b", "run-b", true)
 				raw, _ := crashAttempt(t, ctx, d, "run-b")
-				_, err := ReplayByParent(ctx, db, replayRunningParent, ReplayOpts{
+				_, err := ReplayByParent(ctx, execOf(db), replayRunningParent, ReplayOpts{
 					States: []JobState{StateRunning},
 				})
 				requireStatesRefusal(t, err)
@@ -93,10 +93,10 @@ func replayRunningCases() []struct {
 				seedRunningCandidate(t, db, "replay-run-c1", "run-c1", true)
 				seedRunningCandidate(t, db, "replay-run-c2", "run-c2", true)
 				raw, _ := crashAttempt(t, ctx, d, "run-c1")
-				require.NoError(t, CancelJob(ctx, db, raw.ID))
-				require.NoError(t, CancelJob(ctx, db, "replay-run-c2"))
+				require.NoError(t, CancelJob(ctx, execOf(db), raw.ID))
+				require.NoError(t, CancelJob(ctx, execOf(db), "replay-run-c2"))
 
-				res, err := ReplayByParent(ctx, db, replayRunningParent, ReplayOpts{
+				res, err := ReplayByParent(ctx, execOf(db), replayRunningParent, ReplayOpts{
 					States: []JobState{StateCancelled},
 				})
 				require.NoError(t, err)
@@ -141,10 +141,10 @@ func TestReplayLeavesARunningJobAloneEvenWithAllowRunning(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	raw, _ := runningJob(t, ctx, d, db, "replay-allowed")
 
-	_, err := Replay(ctx, db, ReplayOpts{
+	_, err := Replay(ctx, execOf(db), ReplayOpts{
 		RetryOpts: RetryOpts{AllowRunning: true, Force: true},
 		Kinds:     []string{"crash.loop"},
 		States:    []JobState{StateRunning},

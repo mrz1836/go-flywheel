@@ -68,7 +68,7 @@ func assertConcurrentCancelsDoNotDeadlock(t *testing.T, db *gorm.DB, round int) 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i], errs[i] = CancelByParent(ctlCtx(), db, parent, ScopeOpts{BatchSize: 15})
+			results[i], errs[i] = CancelByParent(ctlCtx(), execOf(db), parent, ScopeOpts{BatchSize: 15})
 		}()
 	}
 	wg.Wait()

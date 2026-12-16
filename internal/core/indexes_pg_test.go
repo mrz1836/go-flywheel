@@ -18,12 +18,12 @@ func TestInstallIndexesCreatesEveryIndexPostgres(t *testing.T) {
 	db := newBarePostgres(t)
 	installTablesFromMigrations(t, db)
 
-	require.NoError(t, InstallIndexes(context.Background(), db))
+	require.NoError(t, InstallIndexes(context.Background(), execOf(db)))
 	for _, name := range migrateIndexes {
 		assert.True(t, pgHasIndex(t, db, name), "expected index %q after InstallIndexes", name)
 	}
 
-	require.NoError(t, InstallIndexes(context.Background(), db), "InstallIndexes must be re-runnable")
+	require.NoError(t, InstallIndexes(context.Background(), execOf(db)), "InstallIndexes must be re-runnable")
 }
 
 // TestCorrectnessIndexesAreWhatEnforceIdempotencyPostgres is the Postgres half
@@ -36,7 +36,7 @@ func TestCorrectnessIndexesAreWhatEnforceIdempotencyPostgres(t *testing.T) {
 
 	enqueueTwice := func(t *testing.T, db *gorm.DB) error {
 		t.Helper()
-		client := NewClient(db)
+		client := NewClient(execOf(db))
 		_, err := Enqueue(ctx, client, "test.kind", []byte(`{}`), InsertOpts{UniqueKey: uniqueKey})
 		require.NoError(t, err, "the first enqueue always succeeds")
 		_, err = Enqueue(ctx, client, "test.kind", []byte(`{}`), InsertOpts{UniqueKey: uniqueKey})
@@ -46,7 +46,7 @@ func TestCorrectnessIndexesAreWhatEnforceIdempotencyPostgres(t *testing.T) {
 	t.Run("every index", func(t *testing.T) {
 		db := newBarePostgres(t)
 		installTablesFromMigrations(t, db)
-		require.NoError(t, InstallIndexes(ctx, db))
+		require.NoError(t, InstallIndexes(ctx, execOf(db)))
 
 		assert.ErrorIs(t, enqueueTwice(t, db), ErrAlreadyEnqueued,
 			"a complete host-owned install rejects the duplicate")

@@ -15,7 +15,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
-	"gorm.io/gorm/schema"
 )
 
 // The statements the schema-file tests look for in what a Migrate sent.
@@ -182,17 +181,6 @@ func TestMigrationTreesMatchAcrossDialects(t *testing.T) {
 	}
 }
 
-func TestRuntimeTablesMatchModels(t *testing.T) {
-	t.Parallel()
-	var want []string
-	for _, model := range Models() {
-		named, ok := model.(schema.Tabler)
-		require.True(t, ok, "%T names its table", model)
-		want = append(want, named.TableName())
-	}
-	assert.Equal(t, want, runtimeTables())
-}
-
 func TestNormalizeSQLiteTableSQL(t *testing.T) {
 	t.Parallel()
 	tests := []struct{ name, in, want string }{
@@ -231,17 +219,6 @@ func TestNormalizeSQLiteTableSQL(t *testing.T) {
 	}
 }
 
-// TestBaselineMatchesAutoMigrate is the SQLite half of the proof that the schema
-// files build the schema every earlier release built; see
-// assertBaselineMatchesAutoMigrate. It, its PostgreSQL mirror and
-// TestModelsCarryJobColumns are the tests that still call AutoMigrate, on
-// purpose: they hold the row structs, which GORM still reads and writes through,
-// to the files, until the structs are removed.
-func TestBaselineMatchesAutoMigrate(t *testing.T) {
-	t.Parallel()
-	assertBaselineMatchesAutoMigrate(t, newBareSQLite(t), newBareSQLite(t))
-}
-
 func TestMigrateFreshInstallRecordsVersions(t *testing.T) {
 	t.Parallel()
 	db, log := recordedSQLite(t)
@@ -260,34 +237,6 @@ func TestMigrateAcceptsAVersionALaterReleaseApplied(t *testing.T) {
 	assertMigrateAcceptsALaterVersion(t, db, log)
 }
 
-// assertBaselineMatchesAutoMigrate builds auto the way every earlier release
-// did, with AutoMigrate over the row structs, and files from the schema files
-// alone; finishes both with the storage parameters and the index set, as
-// Migrate does; and requires their catalogs to be equal. Building files without
-// the gap step is what makes this a proof: Migrate's gap step would otherwise
-// fill in whatever the files left out.
-func assertBaselineMatchesAutoMigrate(t *testing.T, auto, files *gorm.DB) {
-	t.Helper()
-	ctx := t.Context()
-	require.NoError(t, auto.AutoMigrate(Models()...))
-	filesEx := bridgeOf(t, files)
-	require.NoError(t, applySchemaFiles(ctx, filesEx, txEach(filesEx), 0))
-	for _, db := range []*gorm.DB{auto, files} {
-		require.NoError(t, applyStorageParameters(ctx, bridgeOf(t, db), 0))
-		require.NoError(t, applyIndexes(ctx, bridgeOf(t, db), IndexOpts{}))
-	}
-
-	want, err := readSchemaCatalog(ctx, bridgeOf(t, auto), runtimeTables())
-	require.NoError(t, err)
-	require.Len(t, want.Tables, len(Models()))
-	for _, table := range want.Tables {
-		require.NotEmpty(t, table.Columns, "the catalog reads %s's columns", table.Name)
-	}
-	got, err := readSchemaCatalog(ctx, filesEx, runtimeTables())
-	require.NoError(t, err)
-	assert.Equal(t, want, got, "the schema files build what AutoMigrate builds")
-}
-
 // assertFreshInstallRecordsVersions migrates db, a bare database whose
 // statements reach log, and checks what the schema files did: every table
 // statement Migrate sent is the files' own, in a transaction, and nothing
@@ -303,7 +252,7 @@ func assertFreshInstallRecordsVersions(t *testing.T, db *gorm.DB, log *boundLog,
 	}
 
 	before := time.Now()
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(execOf(db)))
 	after := time.Now()
 
 	sent := log.take()
@@ -315,7 +264,7 @@ func assertFreshInstallRecordsVersions(t *testing.T, db *gorm.DB, log *boundLog,
 	assert.Empty(t, queriesOf(statementsLike(sent, addColumnRe)), "the gap step found nothing to add")
 	assertSchemaVersions(t, db, d, files, before, after)
 
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(execOf(db)))
 	assert.Empty(t, queriesOf(statementsLike(log.take(), schemaWriteRe)), "a second Migrate sends no DDL and no write")
 }
 
@@ -353,13 +302,13 @@ func assertSchemaVersions(t *testing.T, db *gorm.DB, d Dialect, files []schemaFi
 // applied, and checks the next Migrate fails naming it before it sends any DDL.
 func assertMigrateRefusesAnEditedAppliedFile(t *testing.T, db *gorm.DB, log *boundLog, d Dialect) {
 	t.Helper()
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(execOf(db)))
 	files, err := schemaFiles(d)
 	require.NoError(t, err)
 	require.NoError(t, db.Exec(`UPDATE job_schema_migrations SET checksum = ? WHERE version = 1`, "0123abcd").Error)
 	log.take()
 
-	err = Migrate(db)
+	err = Migrate(execOf(db))
 	require.ErrorIs(t, err, errSchemaFileChanged)
 	require.EqualError(t, err, "flywheel: Migrate: schema file 0001_baseline.sql was applied with checksum 0123abcd, "+
 		"but this release's copy has "+files[0].checksum+": an applied schema file must never change; add a new file instead")
@@ -373,20 +322,19 @@ func assertMigrateRefusesAnEditedAppliedFile(t *testing.T, db *gorm.DB, log *bou
 // deploy must not crash-loop on it.
 func assertMigrateAcceptsALaterVersion(t *testing.T, db *gorm.DB, log *boundLog) {
 	t.Helper()
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(execOf(db)))
 	require.NoError(t, db.Exec(`INSERT INTO job_schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`,
 		9999, "9999_a_later_release.sql", strings.Repeat("0", 64), time.Now().UTC()).Error)
 	log.take()
 
-	require.NoError(t, Migrate(db), "a database a later release migrated still migrates")
+	require.NoError(t, Migrate(execOf(db)), "a database a later release migrated still migrates")
 	assert.Empty(t, queriesOf(statementsLike(log.take(), schemaWriteRe)), "nothing applied for the later version")
 }
 
 // bridgeOf is bridgeGORM for a test: the executor over db's pool.
 func bridgeOf(t *testing.T, db *gorm.DB) Executor {
 	t.Helper()
-	ex, err := bridgeGORM(db)
-	require.NoError(t, err)
+	ex := execOf(db)
 	return ex
 }
 

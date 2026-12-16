@@ -42,7 +42,7 @@ func mustPeriodic(t testing.TB, db *gorm.DB, slug string) jobPeriodicRow {
 // selects, for a test that drives Tick directly.
 func tickingScheduler(t *testing.T, db *gorm.DB) *Scheduler {
 	t.Helper()
-	return newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: driverForTest(t, db)})
+	return newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db)})
 }
 
 // pausedRedeclaredSuite is the issue's scenario: a schedule a host declares in
@@ -57,7 +57,7 @@ func pausedRedeclaredSuite(t *testing.T, db *gorm.DB) {
 	spec := PeriodicSpec{Slug: "nightly", Kind: "test.nightly", Every: time.Hour, Active: true}
 
 	declaringScheduler(t, db, &captureHandler{}, 0, spec).applyDeclaredPeriodics(at(0))
-	require.NoError(t, PausePeriodic(at(time.Minute), db, "nightly"))
+	require.NoError(t, PausePeriodic(at(time.Minute), execOf(db), "nightly"))
 
 	restart := declaringScheduler(t, db, &captureHandler{}, 0, spec)
 	restart.applyDeclaredPeriodics(at(2 * time.Minute))
@@ -102,8 +102,8 @@ func pausedDoesNotFireSuite(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	t0 := time.Now().UTC().Truncate(time.Second)
 	at := pauseClock(t0)
-	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: "tick", Kind: "test.tick", Every: time.Minute, Active: true}))
-	require.NoError(t, PausePeriodic(at(0), db, "tick"))
+	require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: "tick", Kind: "test.tick", Every: time.Minute, Active: true}))
+	require.NoError(t, PausePeriodic(at(0), execOf(db), "tick"))
 
 	n, err := tickingScheduler(t, db).Tick(at(5 * time.Minute))
 	require.NoError(t, err)
@@ -130,9 +130,9 @@ func resumeNoBackfillSuite(t *testing.T, db *gorm.DB) {
 	at := pauseClock(t0)
 	s := tickingScheduler(t, db)
 
-	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: "every", Kind: "test.every", Every: time.Minute, Active: true}))
-	require.NoError(t, PausePeriodic(at(30*time.Second), db, "every"))
-	require.NoError(t, ResumePeriodic(at(3*time.Minute+30*time.Second), db, "every"))
+	require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: "every", Kind: "test.every", Every: time.Minute, Active: true}))
+	require.NoError(t, PausePeriodic(at(30*time.Second), execOf(db), "every"))
+	require.NoError(t, ResumePeriodic(at(3*time.Minute+30*time.Second), execOf(db), "every"))
 	row := mustPeriodic(t, db, "every")
 	assert.Nil(t, row.PausedAt, "the resume clears the pause")
 	assert.True(t, row.NextRunAt.Equal(t0.Add(4*time.Minute)),
@@ -146,9 +146,9 @@ func resumeNoBackfillSuite(t *testing.T, db *gorm.DB) {
 	assert.EqualValues(t, 1, jobCount(t, db, "test.every"))
 
 	const expr = "*/5 * * * *"
-	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: "cron", Kind: "test.cron", Cron: expr, Active: true}))
-	require.NoError(t, PausePeriodic(at(time.Minute), db, "cron"))
-	require.NoError(t, ResumePeriodic(at(22*time.Minute), db, "cron"))
+	require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: "cron", Kind: "test.cron", Cron: expr, Active: true}))
+	require.NoError(t, PausePeriodic(at(time.Minute), execOf(db), "cron"))
+	require.NoError(t, ResumePeriodic(at(22*time.Minute), execOf(db), "cron"))
 	sched, err := cron.ParseStandard(expr)
 	require.NoError(t, err)
 	assert.True(t, mustPeriodic(t, db, "cron").NextRunAt.Equal(sched.Next(t0.Add(22*time.Minute))),
@@ -157,9 +157,9 @@ func resumeNoBackfillSuite(t *testing.T, db *gorm.DB) {
 	require.NoError(t, err)
 	assert.Zero(t, jobCount(t, db, "test.cron"), "none of the matches the pause skipped is enqueued")
 
-	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: "later", Kind: "test.later", Every: time.Hour, Active: true}))
-	require.NoError(t, PausePeriodic(at(time.Minute), db, "later"))
-	require.NoError(t, ResumePeriodic(at(2*time.Minute), db, "later"))
+	require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: "later", Kind: "test.later", Every: time.Hour, Active: true}))
+	require.NoError(t, PausePeriodic(at(time.Minute), execOf(db), "later"))
+	require.NoError(t, ResumePeriodic(at(2*time.Minute), execOf(db), "later"))
 	assert.True(t, mustPeriodic(t, db, "later").NextRunAt.Equal(t0.Add(time.Hour)),
 		"a cursor still in the future when resumed is kept")
 }
@@ -177,24 +177,24 @@ func pauseIdempotentSuite(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	t0 := time.Now().UTC().Truncate(time.Second)
 	at := pauseClock(t0)
-	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: "twice", Kind: "test.twice", Every: time.Minute, Active: true}))
+	require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: "twice", Kind: "test.twice", Every: time.Minute, Active: true}))
 	before := mustPeriodic(t, db, "twice")
 
-	require.NoError(t, ResumePeriodic(at(5*time.Minute), db, "twice"), "resuming a schedule that is not paused is not an error")
+	require.NoError(t, ResumePeriodic(at(5*time.Minute), execOf(db), "twice"), "resuming a schedule that is not paused is not an error")
 	row := mustPeriodic(t, db, "twice")
 	assert.Nil(t, row.PausedAt)
 	assert.True(t, row.NextRunAt.Equal(t0.Add(time.Minute)), "and it moves nothing, a cursor in the past included")
 	assert.True(t, row.UpdatedAt.Equal(before.UpdatedAt), "nor writes anything")
 
-	require.NoError(t, PausePeriodic(at(6*time.Minute), db, "twice"))
-	require.NoError(t, PausePeriodic(at(7*time.Minute), db, "twice"), "pausing a paused schedule is not an error")
+	require.NoError(t, PausePeriodic(at(6*time.Minute), execOf(db), "twice"))
+	require.NoError(t, PausePeriodic(at(7*time.Minute), execOf(db), "twice"), "pausing a paused schedule is not an error")
 	row = mustPeriodic(t, db, "twice")
 	require.NotNil(t, row.PausedAt)
 	assert.True(t, row.PausedAt.Equal(t0.Add(6*time.Minute)), "the first pause's time stands")
 	assert.True(t, row.UpdatedAt.Equal(t0.Add(6*time.Minute)), "the second pause wrote nothing")
 
-	require.ErrorIs(t, PausePeriodic(at(0), db, "ghost"), ErrPeriodicNotFound)
-	require.ErrorIs(t, ResumePeriodic(at(0), db, "ghost"), ErrPeriodicNotFound)
+	require.ErrorIs(t, PausePeriodic(at(0), execOf(db), "ghost"), ErrPeriodicNotFound)
+	require.ErrorIs(t, ResumePeriodic(at(0), execOf(db), "ghost"), ErrPeriodicNotFound)
 }
 
 // TestPausingAndResumingAreIdempotent runs the no-op cases on SQLite.
@@ -219,9 +219,9 @@ func pauseAttributedSuite(t *testing.T, db *gorm.DB) {
 	t0 := time.Now().UTC().Truncate(time.Second)
 	at := pauseClock(t0)
 	as := func(a Actor, d time.Duration) context.Context { return WithActor(at(d), a) }
-	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: "nightly", Kind: "test.nightly", Every: time.Hour, Active: true}))
+	require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: "nightly", Kind: "test.nightly", Every: time.Hour, Active: true}))
 
-	require.NoError(t, PausePeriodic(as(scheduleOperator, time.Minute), db, "nightly"))
+	require.NoError(t, PausePeriodic(as(scheduleOperator, time.Minute), execOf(db), "nightly"))
 	row := mustPeriodic(t, db, "nightly")
 	require.NotNil(t, row.PausedAt)
 	assert.True(t, row.PausedAt.Equal(t0.Add(time.Minute)))
@@ -242,11 +242,11 @@ func pauseAttributedSuite(t *testing.T, db *gorm.DB) {
 	assert.Zero(t, n, "a paused schedule does not fire at its due time")
 
 	bot := Actor{Type: ActorAgent, ID: "bot", Reason: "provider back"}
-	require.NoError(t, PausePeriodic(as(bot, 2*time.Minute), db, "nightly"), "pausing a paused schedule is not an error")
+	require.NoError(t, PausePeriodic(as(bot, 2*time.Minute), execOf(db), "nightly"), "pausing a paused schedule is not an error")
 	assert.Equal(t, row, mustPeriodic(t, db, "nightly"), "and changes nothing: the first pause's time and actor stand")
 	assert.Len(t, auditRows(t, db, "nightly"), 1, "and records nothing")
 
-	require.NoError(t, ResumePeriodic(as(bot, 3*time.Hour+30*time.Minute), db, "nightly"))
+	require.NoError(t, ResumePeriodic(as(bot, 3*time.Hour+30*time.Minute), execOf(db), "nightly"))
 	row = mustPeriodic(t, db, "nightly")
 	assert.Nil(t, row.PausedAt)
 	assert.Empty(t, row.PausedByType)
@@ -258,10 +258,10 @@ func pauseAttributedSuite(t *testing.T, db *gorm.DB) {
 	assert.Equal(t, string(AuditResumed), entries[1].Action)
 	assert.Equal(t, "bot", entries[1].ActorID)
 	assert.Equal(t, "provider back", entries[1].Reason)
-	require.NoError(t, ResumePeriodic(as(bot, 4*time.Hour), db, "nightly"), "resuming a schedule that isn't paused is not an error")
+	require.NoError(t, ResumePeriodic(as(bot, 4*time.Hour), execOf(db), "nightly"), "resuming a schedule that isn't paused is not an error")
 	assert.Len(t, auditRows(t, db, "nightly"), 2, "and records nothing")
 
-	require.NoError(t, PausePeriodic(at(4*time.Hour), db, "nightly"))
+	require.NoError(t, PausePeriodic(at(4*time.Hour), execOf(db), "nightly"))
 	row = mustPeriodic(t, db, "nightly")
 	assert.Equal(t, string(ActorSystem), row.PausedByType, "a pause with no actor is the system's")
 	assert.Empty(t, row.PausedByID)
@@ -269,30 +269,30 @@ func pauseAttributedSuite(t *testing.T, db *gorm.DB) {
 	require.Len(t, entries, 3)
 	assert.Equal(t, string(ActorSystem), entries[2].ActorType)
 
-	require.ErrorIs(t, PausePeriodic(as(scheduleOperator, 0), db, "ghost"), ErrPeriodicNotFound)
-	require.ErrorIs(t, ResumePeriodic(as(scheduleOperator, 0), db, "ghost"), ErrPeriodicNotFound)
+	require.ErrorIs(t, PausePeriodic(as(scheduleOperator, 0), execOf(db), "ghost"), ErrPeriodicNotFound)
+	require.ErrorIs(t, ResumePeriodic(as(scheduleOperator, 0), execOf(db), "ghost"), ErrPeriodicNotFound)
 	assert.Empty(t, auditRows(t, db, "ghost"))
 
-	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: "guarded", Kind: "test.guarded", Every: time.Hour, Active: true}))
-	for _, call := range []func(context.Context, *gorm.DB, string) error{PausePeriodic, ResumePeriodic} {
+	require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: "guarded", Kind: "test.guarded", Every: time.Hour, Active: true}))
+	for _, call := range []func(context.Context, Executor, string) error{PausePeriodic, ResumePeriodic} {
 		for _, bad := range invalidActors() {
-			assertRefusedActor(t, call(WithActor(at(0), bad.actor), db, "guarded"), bad)
+			assertRefusedActor(t, call(WithActor(at(0), bad.actor), execOf(db), "guarded"), bad)
 		}
 	}
 	assert.Nil(t, mustPeriodic(t, db, "guarded").PausedAt, "a refused actor writes nothing")
 	assert.Empty(t, auditRows(t, db, "guarded"))
 
 	hookErr := errors.New("host record failed")
-	failing := WithAuditHook(as(scheduleOperator, 0), func(context.Context, *gorm.DB, []AuditEntry) error { return hookErr })
-	require.ErrorIs(t, PausePeriodic(failing, db, "guarded"), hookErr)
+	failing := WithAuditHook(as(scheduleOperator, 0), func(context.Context, Executor, []AuditEntry) error { return hookErr })
+	require.ErrorIs(t, PausePeriodic(failing, execOf(db), "guarded"), hookErr)
 	assert.Nil(t, mustPeriodic(t, db, "guarded").PausedAt, "the hook's error rolls the pause back")
 	assert.Empty(t, auditRows(t, db, "guarded"))
 	var seen []AuditEntry
-	recording := WithAuditHook(as(scheduleOperator, 0), func(_ context.Context, _ *gorm.DB, e []AuditEntry) error {
+	recording := WithAuditHook(as(scheduleOperator, 0), func(_ context.Context, _ Executor, e []AuditEntry) error {
 		seen = append(seen, e...)
 		return nil
 	})
-	require.NoError(t, PausePeriodic(recording, db, "guarded"))
+	require.NoError(t, PausePeriodic(recording, execOf(db), "guarded"))
 	require.Len(t, seen, 1, "the hook runs with the pause's entry")
 	assert.Equal(t, AuditTargetPeriodic, seen[0].TargetType)
 	assert.Equal(t, "guarded", seen[0].TargetID)
@@ -320,8 +320,8 @@ func TestAPauseAndActiveAreSeparateSwitches(t *testing.T) {
 	off := PeriodicSpec{Slug: "off", Kind: "test.off", Every: time.Minute, Active: false}
 
 	declaringScheduler(t, db, &captureHandler{}, 0, off).applyDeclaredPeriodics(at(0))
-	require.NoError(t, PausePeriodic(at(10*time.Second), db, "off"))
-	require.NoError(t, ResumePeriodic(at(20*time.Second), db, "off"))
+	require.NoError(t, PausePeriodic(at(10*time.Second), execOf(db), "off"))
+	require.NoError(t, ResumePeriodic(at(20*time.Second), execOf(db), "off"))
 	row := mustPeriodic(t, db, "off")
 	assert.False(t, *row.IsActive, "resuming a schedule declared off leaves it off")
 	assert.Nil(t, row.PausedAt)
@@ -329,7 +329,7 @@ func TestAPauseAndActiveAreSeparateSwitches(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, n)
 
-	require.NoError(t, PausePeriodic(at(11*time.Minute), db, "off"))
+	require.NoError(t, PausePeriodic(at(11*time.Minute), execOf(db), "off"))
 	declaringScheduler(t, db, &captureHandler{}, 0, off).applyDeclaredPeriodics(at(12 * time.Minute))
 	row = mustPeriodic(t, db, "off")
 	assert.False(t, *row.IsActive, "a restart keeps it off")
@@ -341,14 +341,14 @@ func TestAPauseAndActiveAreSeparateSwitches(t *testing.T) {
 	row = mustPeriodic(t, db, "off")
 	assert.True(t, *row.IsActive, "declaring it on applies Active")
 	assert.NotNil(t, row.PausedAt, "and does not lift the pause")
-	require.NoError(t, SetPeriodicActive(at(14*time.Minute), db, "off", true))
+	require.NoError(t, SetPeriodicActive(at(14*time.Minute), execOf(db), "off", true))
 	assert.NotNil(t, mustPeriodic(t, db, "off").PausedAt, "nor does SetPeriodicActive")
 	n, err = s.Tick(at(20 * time.Minute))
 	require.NoError(t, err)
 	assert.Zero(t, n, "an active, paused schedule does not fire")
 	assert.Zero(t, jobCount(t, db, "test.off"))
 
-	require.NoError(t, ResumePeriodic(at(20*time.Minute), db, "off"))
+	require.NoError(t, ResumePeriodic(at(20*time.Minute), execOf(db), "off"))
 	n, err = s.Tick(at(21 * time.Minute))
 	require.NoError(t, err)
 	assert.Equal(t, 1, n, "active and not paused, it fires")
@@ -364,7 +364,7 @@ func TestReconcileLeavesAPauseAlone(t *testing.T) {
 	ctx := context.Background()
 	s := declaringScheduler(t, db, h, 0, declaredSpec("a"))
 	s.applyDeclaredPeriodics(ctx)
-	require.NoError(t, PausePeriodic(ctx, db, "a"))
+	require.NoError(t, PausePeriodic(ctx, execOf(db), "a"))
 
 	n, err := s.ReconcilePeriodics(ctx)
 	require.NoError(t, err)
@@ -388,7 +388,7 @@ func TestDeclaredApplyLogsAPausedScheduleOnce(t *testing.T) {
 	first := &captureHandler{}
 	declaringScheduler(t, db, first, 0, specs...).applyDeclaredPeriodics(at(0))
 	assert.Empty(t, first.recordsFor(pausedMessage), "nothing is paused yet")
-	require.NoError(t, PausePeriodic(WithActor(at(time.Minute), scheduleOperator), db, "a"))
+	require.NoError(t, PausePeriodic(WithActor(at(time.Minute), scheduleOperator), execOf(db), "a"))
 
 	// The second start also declares c, whose first insert fails, so the start
 	// leaves it pending and its retry lands it.
@@ -408,7 +408,7 @@ func TestDeclaredApplyLogsAPausedScheduleOnce(t *testing.T) {
 
 	var buf bytes.Buffer
 	third := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db), Logger: slog.New(slog.NewTextHandler(&buf, nil)), Periodics: specs,
+		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(slog.NewTextHandler(&buf, nil)), Periodics: specs,
 	})
 	third.applyDeclaredPeriodics(at(4 * time.Minute))
 	assert.Equal(t, 1, strings.Count(buf.String(), `level=INFO msg="`+pausedMessage+`" slug=a paused_at=`),
@@ -424,10 +424,10 @@ func TestPeriodicViewReportsThePause(t *testing.T) {
 	db := newDB(t)
 	t0 := time.Now().UTC().Truncate(time.Second)
 	at := pauseClock(t0)
-	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: "view", Kind: "test.view", Every: time.Minute, Active: true}))
-	require.NoError(t, PausePeriodic(at(time.Minute), db, "view"))
+	require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: "view", Kind: "test.view", Every: time.Minute, Active: true}))
+	require.NoError(t, PausePeriodic(at(time.Minute), execOf(db), "view"))
 
-	views, err := ListPeriodics(context.Background(), db)
+	views, err := ListPeriodics(context.Background(), execOf(db))
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	assert.True(t, views[0].Paused)
@@ -438,8 +438,8 @@ func TestPeriodicViewReportsThePause(t *testing.T) {
 	assert.Contains(t, string(raw), `"paused":true`)
 	assert.Contains(t, string(raw), `"paused_at":`)
 
-	require.NoError(t, ResumePeriodic(at(2*time.Minute), db, "view"))
-	views, err = ListPeriodics(context.Background(), db)
+	require.NoError(t, ResumePeriodic(at(2*time.Minute), execOf(db), "view"))
+	views, err = ListPeriodics(context.Background(), execOf(db))
 	require.NoError(t, err)
 	assert.False(t, views[0].Paused)
 	assert.Nil(t, views[0].PausedAt)
@@ -463,7 +463,7 @@ func firedJobID(t *testing.T, db *gorm.DB, slug string, bucket time.Time) string
 // mustHistory reads slug's history, failing on an error.
 func mustHistory(t *testing.T, db *gorm.DB, slug string) []PeriodicFire {
 	t.Helper()
-	history, err := PeriodicHistory(context.Background(), db, slug)
+	history, err := PeriodicHistory(context.Background(), execOf(db), slug)
 	require.NoError(t, err)
 	return history
 }
@@ -478,7 +478,7 @@ func fireHistorySuite(t *testing.T, db *gorm.DB) {
 	t0 := time.Now().UTC().Truncate(time.Minute)
 	at := pauseClock(t0)
 	s := tickingScheduler(t, db)
-	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: "minutely", Kind: "test.minutely", Every: time.Minute, Active: true}))
+	require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: "minutely", Kind: "test.minutely", Every: time.Minute, Active: true}))
 	history := mustHistory(t, db, "minutely")
 	assert.NotNil(t, history)
 	assert.Empty(t, history, "a schedule that has not fired has no history")
@@ -551,7 +551,7 @@ func historyOutcomeSuite(t *testing.T, db *gorm.DB) {
 	ctx := context.Background()
 	t0 := time.Now().UTC().Truncate(time.Minute)
 	at := pauseClock(t0)
-	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: "report", Kind: "test.report", Every: time.Minute, Active: true}))
+	require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: "report", Kind: "test.report", Every: time.Minute, Active: true}))
 	n, err := tickingScheduler(t, db).Tick(at(5 * time.Minute))
 	require.NoError(t, err)
 	require.Equal(t, 5, n)
@@ -581,7 +581,7 @@ func historyOutcomeSuite(t *testing.T, db *gorm.DB) {
 	setState(softDeleted, StateCancelled, 0)
 	require.NoError(t, db.Where("id = ?", softDeleted).Delete(&jobRow{}).Error)
 
-	history, err := PeriodicHistory(ctx, db, "report")
+	history, err := PeriodicHistory(ctx, execOf(db), "report")
 	require.NoError(t, err)
 	require.Len(t, history, 5)
 	for i, f := range history {
@@ -612,7 +612,7 @@ func historyOutcomeSuite(t *testing.T, db *gorm.DB) {
 	assert.JSONEq(t, fmt.Sprintf(`{"job_id":%q,"fired_at":%q,"manual":false}`, gone,
 		t0.Add(3*time.Minute).Format(time.RFC3339Nano)), string(raw))
 
-	_, err = PeriodicHistory(ctx, db, "ghost")
+	_, err = PeriodicHistory(ctx, execOf(db), "ghost")
 	require.ErrorIs(t, err, ErrPeriodicNotFound)
 }
 
@@ -635,11 +635,11 @@ func triggerSuite(t *testing.T, db *gorm.DB) {
 	t0 := time.Now().UTC().Truncate(time.Second)
 	at := pauseClock(t0)
 	rec, client := hookedClient(db)
-	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{
+	require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{
 		Slug: "nightly", Kind: "test.nightly", Queue: "reports", ArgsTemplate: []byte(`{"region":"eu"}`),
 		Every: time.Hour, Active: true,
 	}))
-	require.NoError(t, PausePeriodic(WithActor(at(time.Minute), scheduleOperator), db, "nightly"))
+	require.NoError(t, PausePeriodic(WithActor(at(time.Minute), scheduleOperator), execOf(db), "nightly"))
 
 	rerun := Actor{Type: ActorUser, ID: "ops-2", Reason: "re-run last night's report", Source: "api"}
 	id, err := TriggerPeriodic(WithActor(at(2*time.Minute), rerun), client, "nightly")
@@ -685,7 +685,7 @@ func triggerSuite(t *testing.T, db *gorm.DB) {
 	require.NoError(t, err)
 	assert.Zero(t, n, "the paused schedule still does not fire")
 
-	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: "off", Kind: "test.off", Every: time.Hour, Active: false}))
+	require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: "off", Kind: "test.off", Every: time.Hour, Active: false}))
 	_, err = TriggerPeriodic(at(3*time.Minute), client, "off")
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, jobCount(t, db, "test.off"), "an inactive schedule runs on demand too")
@@ -698,7 +698,7 @@ func triggerSuite(t *testing.T, db *gorm.DB) {
 		assertRefusedActor(t, err, bad)
 	}
 	hookErr := errors.New("host record failed")
-	_, err = TriggerPeriodic(WithAuditHook(at(4*time.Minute), func(context.Context, *gorm.DB, []AuditEntry) error {
+	_, err = TriggerPeriodic(WithAuditHook(at(4*time.Minute), func(context.Context, Executor, []AuditEntry) error {
 		return hookErr
 	}), client, "off")
 	require.ErrorIs(t, err, hookErr)
@@ -719,7 +719,7 @@ func TestTriggerEnqueuesOnceAndRecordsTheFire(t *testing.T) {
 // slug.
 func periodicSources(t *testing.T, db *gorm.DB) map[string]PeriodicSource {
 	t.Helper()
-	views, err := ListPeriodics(context.Background(), db)
+	views, err := ListPeriodics(context.Background(), execOf(db))
 	require.NoError(t, err)
 	out := make(map[string]PeriodicSource, len(views))
 	for _, v := range views {
@@ -738,24 +738,24 @@ func TestSourceRecordsTheLastWriter(t *testing.T) {
 	ctx := context.Background()
 	s := declaringScheduler(t, db, &captureHandler{}, 0, declaredSpec("declared"), declaredSpec("recreated"))
 	s.applyDeclaredPeriodics(ctx)
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "upserted", Kind: "test.upserted", Every: time.Minute, Active: true}))
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "upserted", Kind: "test.upserted", Every: time.Minute, Active: true}))
 	writeLegacyPeriodic(t, db, "legacy", "test.legacy", time.Now().UTC().Add(time.Hour))
 	assert.Equal(t, map[string]PeriodicSource{
 		"declared": PeriodicDeclared, "recreated": PeriodicDeclared, "upserted": PeriodicUpserted, "legacy": "",
 	}, periodicSources(t, db))
 
-	require.NoError(t, UpsertPeriodic(ctx, db, declaredSpec("declared")))
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), declaredSpec("declared")))
 	assert.Equal(t, PeriodicUpserted, periodicSources(t, db)["declared"], "an upsert of a declared definition is the last writer")
 	declaringScheduler(t, db, &captureHandler{}, 0, declaredSpec("declared")).applyDeclaredPeriodics(ctx)
 	assert.Equal(t, PeriodicDeclared, periodicSources(t, db)["declared"], "and the next start declares it again")
 
-	require.NoError(t, DeletePeriodic(ctx, db, "recreated"))
+	require.NoError(t, DeletePeriodic(ctx, execOf(db), "recreated"))
 	n, err := s.ReconcilePeriodics(ctx)
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
 	assert.Equal(t, PeriodicDeclared, periodicSources(t, db)["recreated"], "the reconcile re-creates it as declared")
 
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "legacy", Kind: "test.legacy", Every: time.Minute, Active: true}))
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "legacy", Kind: "test.legacy", Every: time.Minute, Active: true}))
 	assert.Equal(t, PeriodicUpserted, periodicSources(t, db)["legacy"], "an older row takes its source at its next write")
 
 	raw, err := json.Marshal(PeriodicView{Slug: "legacy"})
@@ -775,7 +775,7 @@ func TestSchedulerRunKeepsAPausedScheduleFromFiring(t *testing.T) {
 	start := func(h *captureHandler) func() {
 		t.Helper()
 		s := newSchedulerCfg(t, SchedulerConfig{
-			DB: db, Client: NewClient(db), Logger: slog.New(h),
+			DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(h),
 			TickInterval: 10 * time.Millisecond, SweepInterval: time.Hour,
 			Periodics: []PeriodicSpec{{Slug: "nightly", Kind: "test.nightly", Every: time.Minute, Active: true}},
 		})
@@ -799,7 +799,7 @@ func TestSchedulerRunKeepsAPausedScheduleFromFiring(t *testing.T) {
 		_, found := periodicRowBySlug(t, db, "nightly")
 		return found
 	}, 5*time.Second, 5*time.Millisecond, "Run applied the declaration")
-	require.NoError(t, PausePeriodic(operator, db, "nightly"))
+	require.NoError(t, PausePeriodic(operator, execOf(db), "nightly"))
 	stop()
 
 	h := &captureHandler{}
@@ -813,7 +813,7 @@ func TestSchedulerRunKeepsAPausedScheduleFromFiring(t *testing.T) {
 	assert.Len(t, h.recordsFor(pausedMessage), 1)
 	assert.NotNil(t, mustPeriodic(t, db, "nightly").PausedAt, "the pause outlived the restart")
 
-	require.NoError(t, ResumePeriodic(operator, db, "nightly"))
+	require.NoError(t, ResumePeriodic(operator, execOf(db), "nightly"))
 	stop = start(&captureHandler{})
 	defer stop()
 	clock.Advance(61 * time.Second)

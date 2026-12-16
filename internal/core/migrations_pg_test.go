@@ -17,14 +17,6 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// TestBaselineMatchesAutoMigratePostgres is the PostgreSQL half of the proof
-// that the schema files build the schema every earlier release built; see
-// assertBaselineMatchesAutoMigrate.
-func TestBaselineMatchesAutoMigratePostgres(t *testing.T) {
-	t.Parallel()
-	assertBaselineMatchesAutoMigrate(t, newBarePostgres(t), newBarePostgres(t))
-}
-
 func TestMigrateFreshInstallRecordsVersionsPostgres(t *testing.T) {
 	t.Parallel()
 	db, log := tracedPostgres(t)
@@ -60,7 +52,7 @@ func tracedPostgres(t *testing.T) (*gorm.DB, *boundLog) {
 	cfg.Tracer = &statementTracer{log: log, inTx: map[*pgx.Conn]bool{}}
 	sqlDB := stdlib.OpenDB(*cfg)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	db, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}),
+	db, err := openGORM(postgres.New(postgres.Config{Conn: sqlDB}),
 		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	return db, log

@@ -151,7 +151,7 @@ func TestInspectIndexesReportsNoDriftOnAFreshInstall(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	drift, err := InspectIndexes(context.Background(), db)
+	drift, err := InspectIndexes(context.Background(), execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "a freshly migrated schema is at parity with the runtime")
 }
@@ -164,7 +164,7 @@ func TestInspectIndexesReportsAbsentIndexes(t *testing.T) {
 	db := newBareSQLite(t)
 	installTablesFromMigrations(t, db)
 
-	drift, err := InspectIndexes(context.Background(), db)
+	drift, err := InspectIndexes(context.Background(), execOf(db))
 	require.NoError(t, err)
 
 	set, err := IndexSet(db.Name())
@@ -192,6 +192,6 @@ func TestInspectIndexesSurfacesReadError(t *testing.T) {
 	db := newDB(t)
 	closeDB(t, db)
 
-	_, err := InspectIndexes(context.Background(), db)
+	_, err := InspectIndexes(context.Background(), execOf(db))
 	require.ErrorContains(t, err, "InspectIndexes", "a failed catalog read is surfaced, not swallowed as parity")
 }

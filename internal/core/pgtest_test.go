@@ -41,7 +41,7 @@ func NewPostgresIsolatedDB(t testing.TB) *gorm.DB {
 
 	dsn := requirePostgresDSN(t)
 
-	base, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
+	base, err := openGORM(postgres.Open(dsn), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
@@ -61,7 +61,7 @@ func NewPostgresIsolatedDB(t testing.TB) *gorm.DB {
 		t.Fatalf("create schema %s: %v", schema, err)
 	}
 
-	db, err := gorm.Open(postgres.Open(withSearchPath(dsn, schema)), &gorm.Config{
+	db, err := openGORM(postgres.Open(withSearchPath(dsn, schema)), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
@@ -74,7 +74,7 @@ func NewPostgresIsolatedDB(t testing.TB) *gorm.DB {
 		_ = base.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`).Error
 	})
 
-	if err := Migrate(db); err != nil {
+	if err := Migrate(execOf(db)); err != nil {
 		t.Fatalf("migrate schema %s: %v", schema, err)
 	}
 	return db
@@ -129,7 +129,7 @@ func newPostgresUUIDDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db := newBarePostgres(t)
 	installUUIDHostSchema(t, db)
-	if err := Migrate(db); err != nil {
+	if err := Migrate(execOf(db)); err != nil {
 		t.Fatalf("migrate the uuid schema: %v", err)
 	}
 	return db

@@ -47,12 +47,12 @@ var parityFixtures = []struct {
 		"job_queues.max_concurrency", "job_run_logs (table)",
 	}},
 	{name: "current with three gaps", install: func(t *testing.T, db *gorm.DB) {
-		require.NoError(t, Migrate(db))
+		require.NoError(t, Migrate(execOf(db)))
 		require.NoError(t, db.Exec("ALTER TABLE job_runs DROP COLUMN error_fingerprint").Error)
 		require.NoError(t, db.Exec("ALTER TABLE job_stats_hourly DROP COLUMN enqueued").Error)
 		require.NoError(t, db.Exec("DROP TABLE job_error_groups_hourly").Error)
 	}, want: []string{"job_runs.error_fingerprint", "job_stats_hourly.enqueued", "job_error_groups_hourly (table)"}},
-	{name: "current", install: func(t *testing.T, db *gorm.DB) { require.NoError(t, Migrate(db)) }, want: []string{}},
+	{name: "current", install: func(t *testing.T, db *gorm.DB) { require.NoError(t, Migrate(execOf(db))) }, want: []string{}},
 }
 
 // TestInspectSchemaParity is the SQLite half of the proof that InspectSchema,
@@ -74,7 +74,7 @@ func assertInspectSchemaParity(t *testing.T, bare func(*testing.T) *gorm.DB) {
 	for _, fx := range parityFixtures {
 		db := bare(t)
 		fx.install(t, db)
-		got, err := InspectSchema(t.Context(), db)
+		got, err := InspectSchema(t.Context(), execOf(db))
 		require.NoError(t, err, fx.name)
 		assert.Equal(t, fx.want, schemaDriftNames(got), fx.name)
 		for _, d := range got {

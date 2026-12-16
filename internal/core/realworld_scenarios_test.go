@@ -106,14 +106,14 @@ func TestRealWorldIngestionFanOutDAG(t *testing.T) {
 	r := newRunner(t, db, reg)
 
 	ctx := context.Background()
-	slateID, err := Insert(ctx, NewClient(db), slateArgs{Games: games}, InsertOpts{})
+	slateID, err := Insert(ctx, NewClient(execOf(db)), slateArgs{Games: games}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)
 
 	// The whole DAG succeeded.
 	const wantTotal = 1 + games + games*playersPerGame
-	overview, err := Overview(ctx, db, OverviewParams{})
+	overview, err := Overview(ctx, execOf(db), OverviewParams{})
 	require.NoError(t, err)
 	assert.Equal(t, wantTotal, overview.Total, "every node of the DAG exists")
 	assert.Equal(t, wantTotal, overview.CountsByState[string(StateSucceeded)], "every node succeeded")
@@ -121,7 +121,7 @@ func TestRealWorldIngestionFanOutDAG(t *testing.T) {
 
 	// Parent linkage: each boxscore points at the slate; each player-stat points
 	// at a boxscore.
-	boxscores, err := ListJobs(ctx, db, ListJobsParams{Kind: "rw.fetch-boxscore", Limit: 100})
+	boxscores, err := ListJobs(ctx, execOf(db), ListJobsParams{Kind: "rw.fetch-boxscore", Limit: 100})
 	require.NoError(t, err)
 	require.Len(t, boxscores, games)
 	for _, b := range boxscores {
@@ -132,7 +132,7 @@ func TestRealWorldIngestionFanOutDAG(t *testing.T) {
 		boxscoreIDs[b.ID] = true
 	}
 
-	stats, err := ListJobs(ctx, db, ListJobsParams{Kind: "rw.extract-player-stat", Limit: 100})
+	stats, err := ListJobs(ctx, execOf(db), ListJobsParams{Kind: "rw.extract-player-stat", Limit: 100})
 	require.NoError(t, err)
 	require.Len(t, stats, games*playersPerGame)
 	for _, s := range stats {
@@ -141,12 +141,12 @@ func TestRealWorldIngestionFanOutDAG(t *testing.T) {
 
 	// enqueued_children audit: the slate enqueued `games`, each boxscore enqueued
 	// `playersPerGame`.
-	slateRuns, err := ListRuns(ctx, db, slateID, ListRunsParams{})
+	slateRuns, err := ListRuns(ctx, execOf(db), slateID, ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, slateRuns, 1)
 	assert.Equal(t, games, enqueuedChildren(t, db, slateRuns[0].ID), "the slate run records its fan-out width")
 	for _, b := range boxscores {
-		runs, runErr := ListRuns(ctx, db, b.ID, ListRunsParams{})
+		runs, runErr := ListRuns(ctx, execOf(db), b.ID, ListRunsParams{})
 		require.NoError(t, runErr)
 		require.Len(t, runs, 1)
 		assert.Equal(t, playersPerGame, enqueuedChildren(t, db, runs[0].ID), "each boxscore run records its fan-out width")
@@ -178,7 +178,7 @@ func TestRealWorldPeriodicPolling(t *testing.T) {
 		// A fresh schedule seeds next_run_at = base + Every, so it does not fire
 		// immediately at base.
 		require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), models.NewFixedClock(base)),
-			db, PeriodicSpec{Slug: "ingest", Kind: "rw.periodic.interval", Every: time.Minute, Active: true}))
+			execOf(db), PeriodicSpec{Slug: "ingest", Kind: "rw.periodic.interval", Every: time.Minute, Active: true}))
 
 		atBase, err := sched.Tick(clockCtx(context.Background(), models.NewFixedClock(base)))
 		require.NoError(t, err)
@@ -205,7 +205,7 @@ func TestRealWorldPeriodicPolling(t *testing.T) {
 		base := time.Now().UTC().Truncate(time.Minute)
 
 		require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), models.NewFixedClock(base)),
-			db, PeriodicSpec{Slug: "cron-ingest", Kind: "rw.periodic.cron", Cron: "*/1 * * * *", Active: true}))
+			execOf(db), PeriodicSpec{Slug: "cron-ingest", Kind: "rw.periodic.cron", Cron: "*/1 * * * *", Active: true}))
 
 		due := clockCtx(context.Background(), models.NewFixedClock(base.Add(150*time.Second)))
 		fired, err := sched.Tick(due)
@@ -217,11 +217,11 @@ func TestRealWorldPeriodicPolling(t *testing.T) {
 	t.Run("backfill-cap-bounds-catchup", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		sched := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), BackfillCap: 10})
+		sched := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), BackfillCap: 10})
 		base := time.Now().UTC().Truncate(time.Second)
 
 		require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), models.NewFixedClock(base)),
-			db, PeriodicSpec{Slug: "lagging", Kind: "rw.periodic.backfill", Every: time.Minute, Active: true}))
+			execOf(db), PeriodicSpec{Slug: "lagging", Kind: "rw.periodic.backfill", Every: time.Minute, Active: true}))
 
 		// Tick an hour later: ~60 missed buckets, capped at 10.
 		fired, err := sched.Tick(clockCtx(context.Background(), models.NewFixedClock(base.Add(time.Hour))))
@@ -269,7 +269,7 @@ func TestRealWorldRateLimitSnooze(t *testing.T) {
 	Register(reg, w)
 	r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.Observer = obs })
 
-	id, err := Insert(context.Background(), NewClient(db), rateLimitArgs{V: "x"},
+	id, err := Insert(context.Background(), NewClient(execOf(db)), rateLimitArgs{V: "x"},
 		InsertOpts{MaxAttempts: startMaxAttempts})
 	require.NoError(t, err)
 
@@ -333,7 +333,7 @@ func TestRealWorldTransientBackoff(t *testing.T) {
 		c.RetryBackoffBase = 5 * time.Millisecond
 	})
 
-	id, err := Insert(context.Background(), NewClient(db), transientArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(context.Background(), NewClient(execOf(db)), transientArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
@@ -412,7 +412,7 @@ func TestRealWorldPermanentAndValidationErrorsDiscard(t *testing.T) {
 			r := newRunner(t, db, reg)
 
 			ctx := context.Background()
-			id, err := Insert(ctx, NewClient(db), classifiedArgs{Subject: tc.name}, InsertOpts{})
+			id, err := Insert(ctx, NewClient(execOf(db)), classifiedArgs{Subject: tc.name}, InsertOpts{})
 			require.NoError(t, err)
 
 			runToIdle(t, ctx, r)
@@ -420,7 +420,7 @@ func TestRealWorldPermanentAndValidationErrorsDiscard(t *testing.T) {
 			assert.Equal(t, string(StateDiscarded), jobState(t, db, id), "a %s error discards immediately", tc.name)
 			assert.EqualValues(t, 1, runCount(t, db, id), "no retries for a terminal error class")
 
-			failures, err := RecentFailures(ctx, db, RecentFailuresParams{})
+			failures, err := RecentFailures(ctx, execOf(db), RecentFailuresParams{})
 			require.NoError(t, err)
 			require.Len(t, failures, 1)
 			assert.Equal(t, id, failures[0].JobID)
@@ -467,7 +467,7 @@ func TestRealWorldTimeoutPrecedence(t *testing.T) {
 	r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.DefaultTimeout = 10 * time.Second })
 
 	ctx := context.Background()
-	id, err := Insert(ctx, NewClient(db), timeoutPrecedenceArgs{}, InsertOpts{Timeout: 20 * time.Millisecond})
+	id, err := Insert(ctx, NewClient(execOf(db)), timeoutPrecedenceArgs{}, InsertOpts{Timeout: 20 * time.Millisecond})
 	require.NoError(t, err)
 
 	done := make(chan struct{})
@@ -512,7 +512,7 @@ func (w *recoverWorker) Work(_ context.Context, _ *Job[recoverArgs]) (Result, er
 func TestRealWorldCrashRecoveryLeaseExpiry(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := NewSQLiteDriver(db)
+	driver := NewSQLiteDriver(execOf(db))
 	base := time.Now().UTC().Truncate(time.Second)
 
 	reg := NewRegistry()
@@ -524,7 +524,7 @@ func TestRealWorldCrashRecoveryLeaseExpiry(t *testing.T) {
 	// or stored-time precision.
 	ctx := context.Background()
 	claimCtx := clockCtx(ctx, models.NewFixedClock(base))
-	id, err := Insert(claimCtx, NewClient(db), recoverArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(claimCtx, NewClient(execOf(db)), recoverArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	// A "crashed" executor: claim the job and write its run stub, then never
@@ -566,11 +566,11 @@ func TestRealWorldCrashRecoveryLeaseExpiry(t *testing.T) {
 func TestRealWorldSupersededFinalizeIsNoDoubleFinalize(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := NewSQLiteDriver(db)
+	driver := NewSQLiteDriver(execOf(db))
 	base := time.Now().UTC().Truncate(time.Second)
 	ctx := clockCtx(context.Background(), models.NewFixedClock(base))
 
-	id, err := Insert(ctx, NewClient(db), recoverArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), recoverArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	batch, err := driver.Dequeue(ctx, []string{"default"}, "local", true, 1, 30*time.Second)
@@ -580,7 +580,7 @@ func TestRealWorldSupersededFinalizeIsNoDoubleFinalize(t *testing.T) {
 	require.NoError(t, driver.InsertRunStub(ctx, runID, batch[0], base, "local", "exec-1"))
 
 	// The job is cancelled out from under the running attempt.
-	require.NoError(t, CancelJob(ctx, db, id))
+	require.NoError(t, CancelJob(ctx, execOf(db), id))
 
 	// The worker finishes successfully with a follow-up, but the finalize is
 	// superseded by the cancel.
@@ -617,7 +617,7 @@ func TestRealWorldIdempotentEnqueue(t *testing.T) {
 	db := newDB(t)
 	reg := NewRegistry()
 	Register(reg, &successWorker{})
-	client := NewClient(db)
+	client := NewClient(execOf(db))
 	ctx := context.Background()
 
 	// UniqueKey: the first insert wins; every duplicate resolves to
@@ -657,26 +657,26 @@ func TestRealWorldOutboxPattern(t *testing.T) {
 	db := newDB(t)
 	reg := NewRegistry()
 	Register(reg, &successWorker{})
-	client := NewClient(db)
+	client := NewClient(execOf(db))
 	ctx := context.Background()
 
 	// Rollback: the job never appears.
 	rolledBack := db.Begin()
 	require.NoError(t, rolledBack.Error)
-	rollbackID, err := Insert(ctx, client, successArgs{V: "rollback"}, InsertOpts{Tx: rolledBack})
+	rollbackID, err := Insert(ctx, client, successArgs{V: "rollback"}, InsertOpts{Exec: execOf(rolledBack)})
 	require.NoError(t, err)
 	require.NoError(t, rolledBack.Rollback().Error)
-	_, err = FindJob(ctx, db, rollbackID)
+	_, err = FindJob(ctx, execOf(db), rollbackID)
 	assert.ErrorIs(t, err, ErrJobNotFound, "a rolled-back outbox insert leaves no job")
 
 	// Commit: the job appears and runs.
 	committed := db.Begin()
 	require.NoError(t, committed.Error)
-	commitID, err := Insert(ctx, client, successArgs{V: "commit"}, InsertOpts{Tx: committed})
+	commitID, err := Insert(ctx, client, successArgs{V: "commit"}, InsertOpts{Exec: execOf(committed)})
 	require.NoError(t, err)
 	require.NoError(t, committed.Commit().Error)
 
-	view, err := FindJob(ctx, db, commitID)
+	view, err := FindJob(ctx, execOf(db), commitID)
 	require.NoError(t, err, "a committed outbox insert is visible")
 	assert.Equal(t, string(StateAvailable), view.State)
 
@@ -705,7 +705,7 @@ func TestRealWorldObservabilityCountersReconcile(t *testing.T) {
 		c.RetryBackoffBase = time.Millisecond
 	})
 
-	client := NewClient(db)
+	client := NewClient(execOf(db))
 	_, err := Insert(ctx, client, successArgs{V: "a"}, InsertOpts{})
 	require.NoError(t, err)
 	_, err = Insert(ctx, client, transientArgs{V: "b"}, InsertOpts{})
@@ -729,12 +729,12 @@ func TestRealWorldObservabilityCountersReconcile(t *testing.T) {
 	assert.Equal(t, 3, obs.outcomeCount(OutcomeError), "two transient + one permanent error outcomes")
 
 	// The observer's view reconciles with the persisted overview.
-	overview, err := Overview(ctx, db, OverviewParams{})
+	overview, err := Overview(ctx, execOf(db), OverviewParams{})
 	require.NoError(t, err)
 	assert.Equal(t, 2, overview.CountsByState[string(StateSucceeded)])
 	assert.Equal(t, 1, overview.CountsByState[string(StateDiscarded)])
 
-	runs, err := CountRuns(ctx, db)
+	runs, err := CountRuns(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.EqualValues(t, wantAttempts, runs, "the audit log has one row per attempt")
 }
@@ -745,7 +745,7 @@ func TestRealWorldObservabilityCountersReconcile(t *testing.T) {
 func TestRealWorldQueueHealthGauges(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	client := NewClient(db)
+	client := NewClient(execOf(db))
 	base := time.Now().UTC().Truncate(time.Second)
 	ctx := clockCtx(context.Background(), models.NewFixedClock(base))
 
@@ -766,7 +766,7 @@ func TestRealWorldQueueHealthGauges(t *testing.T) {
 		Attempt: 1, MaxAttempts: 25, CreatedAt: base, UpdatedAt: base, ScheduledAt: base, LeasedUntil: &future,
 	})
 
-	qh, err := SampleQueueHealth(ctx, db)
+	qh, err := SampleQueueHealth(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.EqualValues(t, ready, qh.Ready, "three jobs are claimable and due")
 	assert.EqualValues(t, 1, qh.InFlight, "one job is running")
@@ -774,7 +774,7 @@ func TestRealWorldQueueHealthGauges(t *testing.T) {
 	assert.Equal(t, 3*time.Minute, qh.OldestReadyAge, "the oldest ready job has been claimable for three minutes")
 	assert.Equal(t, base, qh.SampledAt)
 
-	overview, err := Overview(ctx, db, OverviewParams{})
+	overview, err := Overview(ctx, execOf(db), OverviewParams{})
 	require.NoError(t, err)
 	assert.Equal(t, ready+2, overview.Total, "overview counts every live job")
 	assert.Equal(t, ready+1, overview.CountsByState[string(StateAvailable)])
@@ -790,7 +790,7 @@ func TestRealWorldRetentionRemovesTerminalJobs(t *testing.T) {
 	db := newDB(t)
 	reg := NewRegistry()
 	Register(reg, &successWorker{})
-	client := NewClient(db)
+	client := NewClient(execOf(db))
 	base := time.Now().UTC().Truncate(time.Second)
 	ctx := clockCtx(context.Background(), models.NewFixedClock(base))
 
@@ -808,15 +808,15 @@ func TestRealWorldRetentionRemovesTerminalJobs(t *testing.T) {
 	require.NoError(t, err)
 
 	// Prune everything finalized before base+1m.
-	deleted, err := DeleteFinishedJobs(ctx, db, base.Add(time.Minute))
+	deleted, err := DeleteFinishedJobs(ctx, execOf(db), base.Add(time.Minute))
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, deleted, "exactly the one terminal job is pruned")
 
-	_, err = FindJob(ctx, db, finishedID)
+	_, err = FindJob(ctx, execOf(db), finishedID)
 	assert.ErrorIs(t, err, ErrJobNotFound, "the terminal job is gone")
 	assert.EqualValues(t, 0, runCount(t, db, finishedID), "its audit rows are gone too")
 
-	view, err := FindJob(ctx, db, pendingID)
+	view, err := FindJob(ctx, execOf(db), pendingID)
 	require.NoError(t, err, "the non-terminal job is untouched")
 	assert.Equal(t, string(StateAvailable), view.State)
 }
@@ -835,7 +835,7 @@ func TestRealWorldWorkerPanicIsRecovered(t *testing.T) {
 	r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.RetryBackoffBase = time.Millisecond })
 
 	ctx := context.Background()
-	id, err := Insert(ctx, NewClient(db), panicArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), panicArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)

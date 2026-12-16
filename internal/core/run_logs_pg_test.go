@@ -15,6 +15,6 @@ func TestRunLogsCaptureTheWorkersLinesAndAttrsPostgres(t *testing.T) {
 	runLogsCaptureSuite(t, func(t *testing.T) (*gorm.DB, Driver) {
 		t.Helper()
 		db := NewPostgresIsolatedDB(t)
-		return db, NewPostgresDriver(db)
+		return db, NewPostgresDriver(execOf(db))
 	})
 }

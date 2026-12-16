@@ -12,7 +12,6 @@ import (
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -45,7 +44,7 @@ func hotPathClock() time.Time {
 func hotPathRunner(t *testing.T, db *gorm.DB, d Driver) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
-		DB: db, Driver: d, Registry: NewRegistry(),
+		DB: execOf(db), Driver: d, Registry: NewRegistry(),
 		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -64,7 +63,7 @@ func unscopedJob(t *testing.T, db *gorm.DB, id string) jobRow {
 // softDeleteJob soft-deletes a job, as a host retiring it would.
 func softDeleteJob(t *testing.T, db *gorm.DB, id string) {
 	t.Helper()
-	require.NoError(t, db.Where("id = ?", id).Delete(&jobRow{}).Error)
+	softDeleteJobAt(t, db, id, time.Now())
 }
 
 // seedLeasedJob seeds a running job holding a fresh token, and its run stub
@@ -100,7 +99,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		db := open(t)
 		ctx := context.Background()
-		client := NewClient(db)
+		client := NewClient(execOf(db))
 		live, err := Enqueue(ctx, client, "hot.path", []byte(`{}`), InsertOpts{Queue: "claim-deleted"})
 		require.NoError(t, err)
 		deleted, err := Enqueue(ctx, client, "hot.path", []byte(`{}`), InsertOpts{Queue: "claim-deleted", Priority: 1})
@@ -171,9 +170,9 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		parent := models.NewID()
 		timeout := 4321
 		row := jobRow{
-			Kind: "hot.fields", Queue: "claim-fields", Args: datatypes.JSON(`{"to":"a@example.com","n":7}`),
+			Kind: "hot.fields", Queue: "claim-fields", Args: jsonText(`{"to":"a@example.com","n":7}`),
 			Attempt: 4, MaxAttempts: 9, TimeoutMs: &timeout, ParentJobID: &parent,
-			Tags: datatypes.JSON(`["billing","urgent"]`), Metadata: datatypes.JSON(`{"trace":"abc"}`),
+			Tags: jsonText(`["billing","urgent"]`), Metadata: jsonText(`{"trace":"abc"}`),
 			CreatedAt: created, UpdatedAt: created, ScheduledAt: scheduled,
 		}
 		require.NoError(t, db.Create(&row).Error)
@@ -307,7 +306,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		_, _, pending := sink.pending()
 		assert.False(t, pending, "the write succeeded")
 
-		run, ok, err := LatestRun(context.Background(), db, raw.ID)
+		run, ok, err := LatestRun(context.Background(), execOf(db), raw.ID)
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.NotNil(t, run.Progress)
@@ -349,7 +348,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		db := open(t)
 		ctx := context.Background()
-		client := NewClient(db)
+		client := NewClient(execOf(db))
 		var ids []string
 		for range 3 {
 			id, err := Enqueue(ctx, client, "hot.path", []byte(`{}`), InsertOpts{})
@@ -417,7 +416,7 @@ func hotPathStatementSuite(t *testing.T, open dbOpener) {
 	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
 	d := driverForTest(t, db)
 	r := hotPathRunner(t, db, d)
-	_, err := Enqueue(ctx, NewClient(db), "hot.path", []byte(`{}`), InsertOpts{})
+	_, err := Enqueue(ctx, NewClient(execOf(db)), "hot.path", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
 	log.take()
 

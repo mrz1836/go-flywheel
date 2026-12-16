@@ -44,7 +44,7 @@ func TestAdoptReportsIncompatibleDifferencesPostgres(t *testing.T) {
 		{Table: "jobs", Column: "metadata", Kind: SchemaDriftType, Expected: "jsonb", Found: "json"},
 		{Table: "jobs", Column: "scheduled_at", Kind: SchemaDriftType, Expected: "timestamptz", Found: "timestamp"},
 	})
-	version, err := SchemaVersion(t.Context(), db)
+	version, err := SchemaVersion(t.Context(), execOf(db))
 	require.NoError(t, err)
 	assert.Zero(t, version, "nothing is stamped")
 	assert.True(t, migrationLockFree(t, db), "the refused migration released the lock")
@@ -75,7 +75,7 @@ func TestConcurrentAdoptionPostgres(t *testing.T) {
 		for _, db := range []*gorm.DB{first, second} {
 			go func() {
 				<-start
-				errs <- Migrate(db)
+				errs <- Migrate(execOf(db))
 			}()
 		}
 		close(start)
@@ -90,7 +90,7 @@ func TestConcurrentAdoptionPostgres(t *testing.T) {
 		var recorded []int
 		require.NoError(t, first.Raw(`SELECT version FROM job_schema_migrations`).Scan(&recorded).Error)
 		assert.Equal(t, []int{1}, recorded, "round %d: the version is recorded once", round)
-		drift, err := InspectSchemaWithOptions(ctx, first, InspectSchemaOpts{Strict: true})
+		drift, err := InspectSchemaWithOptions(ctx, execOf(first), InspectSchemaOpts{Strict: true})
 		require.NoError(t, err)
 		assert.Empty(t, drift, "round %d", round)
 		assert.True(t, migrationLockFree(t, first), "round %d: the lock was released", round)
@@ -108,8 +108,8 @@ func TestAdoptHostOwnedUUIDSchemaPostgres(t *testing.T) {
 	ctx := t.Context()
 	wantDrift := installUUIDHostSchema(t, db)
 
-	require.NoError(t, Migrate(db))
-	version, err := SchemaVersion(ctx, db)
+	require.NoError(t, Migrate(execOf(db)))
+	version, err := SchemaVersion(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Equal(t, 1, version)
 	found, err := readTableColumns(ctx, bridgeOf(t, db), []string{"job_run_logs"})
@@ -119,7 +119,7 @@ func TestAdoptHostOwnedUUIDSchemaPostgres(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, "uuid", c.Type, "job_run_logs.%s is added as uuid, like the host's other ids", name)
 	}
-	drift, err := InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})
+	drift, err := InspectSchemaWithOptions(ctx, execOf(db), InspectSchemaOpts{Strict: true})
 	require.NoError(t, err)
 	assert.Equal(t, wantDrift, drift, "every id column is a compatible difference, and nothing else differs")
 
@@ -145,7 +145,7 @@ func uuidSmokeRun(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := t.Context()
 	d := driverForTest(t, db)
-	client := NewClient(db)
+	client := NewClient(execOf(db))
 	enqueue := func(queue string, parent *string) string {
 		id, err := Enqueue(ctx, client, "smoke.kind", []byte(`{}`), InsertOpts{Queue: queue, Parent: parent, MaxAttempts: 1})
 		require.NoError(t, err)
@@ -160,17 +160,17 @@ func uuidSmokeRun(t *testing.T, db *gorm.DB) {
 	finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "smoke-lone"), Result{}, errors.New("boom"))
 	assert.Equal(t, string(StateDiscarded), jobState(t, db, lone))
 
-	require.NoError(t, RetryJobWithOptions(ctx, db, lone, RetryOpts{Force: true}))
+	require.NoError(t, RetryJobWithOptions(ctx, execOf(db), lone, RetryOpts{Force: true}))
 	finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "smoke-lone"), Result{}, nil)
 	assert.Equal(t, string(StateSucceeded), jobState(t, db, lone))
 
-	replayed, err := ReplayByParent(ctx, db, parent, ReplayOpts{})
+	replayed, err := ReplayByParent(ctx, execOf(db), parent, ReplayOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, replayed.Changed)
 	finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "smoke-child"), Result{}, nil)
 	assert.Equal(t, string(StateSucceeded), jobState(t, db, child))
 
-	tree, err := JobTree(ctx, db, parent, JobTreeParams{})
+	tree, err := JobTree(ctx, execOf(db), parent, JobTreeParams{})
 	require.NoError(t, err)
 	assert.Equal(t, 2, tree.Nodes, "the tree lists the parent and its child")
 
@@ -180,18 +180,18 @@ func uuidSmokeRun(t *testing.T, db *gorm.DB) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, swept, "the expired lease is reclaimed")
 
-	page, err := ListRunFinishes(ctx, db, ListRunFinishesParams{Since: time.Now().Add(-time.Hour), Settle: time.Nanosecond})
+	page, err := ListRunFinishes(ctx, execOf(db), ListRunFinishesParams{Since: time.Now().Add(-time.Hour), Settle: time.Nanosecond})
 	require.NoError(t, err, "the feed's first poll binds no run id")
 	assert.Len(t, page.Finishes, 5)
 
-	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: client, Driver: d, StatsRollupInterval: time.Minute})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: client, Driver: d, StatsRollupInterval: time.Minute})
 	rolled, err := s.RollupStats(clockCtx(ctx, models.NewFixedClock(time.Now().Add(2*time.Hour))))
 	require.NoError(t, err)
 	assert.Positive(t, rolled.Hours)
 
-	_, err = GetJob(ctx, db, "not-a-uuid")
+	_, err = GetJob(ctx, execOf(db), "not-a-uuid")
 	require.Error(t, err, "on uuid ids a malformed id is the database's error")
 	assert.NotErrorIs(t, err, ErrJobNotFound)
-	_, err = GetJob(context.Background(), db, child)
+	_, err = GetJob(context.Background(), execOf(db), child)
 	require.NoError(t, err)
 }

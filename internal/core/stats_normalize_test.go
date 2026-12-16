@@ -55,7 +55,7 @@ func TestNormalizeRunTimestampsRestampsLegacyRowsSQLite(t *testing.T) {
 	start, _, _ := storedRunText(t, db, "edt-run")
 	assert.Regexp(t, `-04:00$`, start, "the fixture stores the old local stamp")
 
-	n, err := NormalizeRunTimestamps(ctx, db)
+	n, err := NormalizeRunTimestamps(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.EqualValues(t, 3, n)
 
@@ -74,14 +74,14 @@ func TestNormalizeRunTimestampsRestampsLegacyRowsSQLite(t *testing.T) {
 	require.NotNil(t, row.FinishedAt)
 	assert.True(t, row.FinishedAt.Equal(est), "the instant is unchanged; only its spelling is")
 
-	again, err := NormalizeRunTimestamps(ctx, db)
+	again, err := NormalizeRunTimestamps(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Zero(t, again, "idempotent")
 
-	_, err = BackfillRunFinishes(ctx, db)
+	_, err = BackfillRunFinishes(ctx, execOf(db))
 	require.NoError(t, err)
 
-	res, err := Stats(ctx, db, StatsParams{From: edt.Add(10 * time.Minute), To: est.Add(time.Minute)})
+	res, err := Stats(ctx, execOf(db), StatsParams{From: edt.Add(10 * time.Minute), To: est.Add(time.Minute)})
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, res.Total.Attempts,
 		"only the EST run is in a window that starts after the EDT one — as instants, not as text")
@@ -104,7 +104,7 @@ func TestNormalizeKeepsAFreshUTCValueSQLite(t *testing.T) {
 	fresh := time.Date(2026, 9, 1, 13, 30, 0, 0, time.UTC)
 	require.NoError(t, db.Exec(`UPDATE job_runs SET finished_at = ? WHERE id = 'r'`, fresh).Error)
 
-	_, err = NormalizeRunTimestamps(context.Background(), db)
+	_, err = NormalizeRunTimestamps(context.Background(), execOf(db))
 	require.NoError(t, err)
 	_, f, _ := storedRunText(t, db, "r")
 	assert.Equal(t, "2026-09-01 13:30:00+00:00", f)
@@ -119,7 +119,7 @@ func TestRollupNormalizesOnceSQLite(t *testing.T) {
 	require.NoError(t, err)
 	at := time.Date(2026, 9, 1, 9, 0, 0, 0, ny)
 	writeLegacyHistory(t, db, "old", "k", StateSucceeded, at)
-	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), StatsRollupInterval: time.Minute})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), StatsRollupInterval: time.Minute})
 
 	_, err = s.RollupStats(fixedClockCtx(at.Add(3 * time.Hour)))
 	require.NoError(t, err)

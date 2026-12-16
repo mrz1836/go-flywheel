@@ -216,7 +216,7 @@ func TestBulkRefusesAnUnboundedSpec(t *testing.T) {
 				ctx = context.Background()
 			}
 			recorded, rec := recordStatements(t, db)
-			res, err := BulkJobs(ctx, recorded, c.spec)
+			res, err := BulkJobs(ctx, execOf(recorded), c.spec)
 			if c.field != "" {
 				requireFieldRefusal(t, err, c.field)
 			} else {
@@ -332,7 +332,7 @@ func TestBulkDryRunChangesNothing(t *testing.T) {
 		t.Run(fmt.Sprintf("a_forced_retry_in_batches_of_%d", size), func(t *testing.T) {
 			spec := forced
 			spec.BatchSize = size
-			res, err := BulkJobs(ctx, db, spec)
+			res, err := BulkJobs(ctx, execOf(db), spec)
 			require.NoError(t, err)
 			assert.EqualValues(t, 30, res.Matched)
 			assert.False(t, res.MatchedCapped)
@@ -342,7 +342,7 @@ func TestBulkDryRunChangesNothing(t *testing.T) {
 			assert.Equal(t, map[string]int64{"k": 30}, res.ByKind)
 			assert.Equal(t, newestFirst(changeable, 20), viewIDs(res.Sample), "the 20 newest it would change")
 			for _, view := range res.Sample {
-				want, err := FindJob(ctx, db, view.ID)
+				want, err := FindJob(ctx, execOf(db), view.ID)
 				require.NoError(t, err)
 				assert.Equal(t, want, view, "a sample job is its view")
 			}
@@ -355,7 +355,7 @@ func TestBulkDryRunChangesNothing(t *testing.T) {
 	t.Run("a_retry_without_force", func(t *testing.T) {
 		spec := forced
 		spec.Retry = RetryOpts{}
-		res, err := BulkJobs(ctx, db, spec)
+		res, err := BulkJobs(ctx, execOf(db), spec)
 		require.NoError(t, err)
 		assert.EqualValues(t, 30, res.Matched)
 		assert.Zero(t, res.Changed)
@@ -369,7 +369,7 @@ func TestBulkDryRunChangesNothing(t *testing.T) {
 		spec := forced
 		spec.MaxJobs = 10
 		spec.BatchSize = 4
-		res, err := BulkJobs(ctx, db, spec)
+		res, err := BulkJobs(ctx, execOf(db), spec)
 		require.NoError(t, err)
 		assert.EqualValues(t, 10, res.Matched)
 		assert.True(t, res.MatchedCapped)
@@ -486,12 +486,12 @@ func TestBulkSkipsEachJobForItsReason(t *testing.T) {
 			spec := c.spec
 			spec.Query = byKind
 			spec.DryRun = true
-			dry, err := BulkJobs(ctx, db, spec)
+			dry, err := BulkJobs(ctx, execOf(db), spec)
 			require.NoError(t, err)
 			assert.Equal(t, before, jobsSnapshot(t, db), "the dry run changes nothing")
 
 			spec.DryRun = false
-			res, err := BulkJobs(ctx, db, spec)
+			res, err := BulkJobs(ctx, execOf(db), spec)
 			require.NoError(t, err)
 			for _, r := range []BulkResult{dry, res} {
 				assert.EqualValues(t, len(everyState()), r.Matched)
@@ -527,7 +527,7 @@ func TestBulkApplyRefusesMoreThanMaxJobs(t *testing.T) {
 		db := newDB(t)
 		seedBulkJobs(t, db, 0, 12, StateAvailable)
 		before := jobsSnapshot(t, db)
-		res, err := BulkJobs(ctx, db, BulkSpec{Query: byKind, Action: BulkCancel, MaxJobs: 10})
+		res, err := BulkJobs(ctx, execOf(db), BulkSpec{Query: byKind, Action: BulkCancel, MaxJobs: 10})
 		require.ErrorIs(t, err, ErrBulkTooLarge)
 		assert.EqualValues(t, 10, res.Matched)
 		assert.True(t, res.MatchedCapped)
@@ -558,7 +558,7 @@ func TestBulkApplyRefusesMoreThanMaxJobs(t *testing.T) {
 			return err
 		}})
 
-		res, err := BulkJobs(ctx, db, BulkSpec{Query: byKind, Action: BulkCancel, MaxJobs: 10, BatchSize: 5})
+		res, err := BulkJobs(ctx, execOf(db), BulkSpec{Query: byKind, Action: BulkCancel, MaxJobs: 10, BatchSize: 5})
 		require.ErrorIs(t, err, ErrBulkTooLarge)
 		require.True(t, grown.Load())
 		assert.EqualValues(t, 10, res.Matched)
@@ -576,7 +576,7 @@ func TestBulkApplyRefusesMoreThanMaxJobs(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		seedBulkJobs(t, db, 0, 10, StateAvailable)
-		res, err := BulkJobs(ctx, db, BulkSpec{Query: byKind, Action: BulkCancel, MaxJobs: 10, BatchSize: 5})
+		res, err := BulkJobs(ctx, execOf(db), BulkSpec{Query: byKind, Action: BulkCancel, MaxJobs: 10, BatchSize: 5})
 		require.NoError(t, err)
 		assert.EqualValues(t, 10, res.Matched)
 		assert.False(t, res.MatchedCapped)
@@ -608,7 +608,7 @@ func bulkMaxIDSuite(t *testing.T, open dbOpener) {
 	}
 	preview := func(t *testing.T, db *gorm.DB, maxID string) BulkResult {
 		t.Helper()
-		res, err := BulkJobs(ctx, db, BulkSpec{Query: query, Action: BulkCancel, DryRun: true, MaxID: maxID})
+		res, err := BulkJobs(ctx, execOf(db), BulkSpec{Query: query, Action: BulkCancel, DryRun: true, MaxID: maxID})
 		require.NoError(t, err)
 		return res
 	}
@@ -623,7 +623,7 @@ func bulkMaxIDSuite(t *testing.T, open dbOpener) {
 
 		late := seedBulkJob(t, db, bulkJob{i: 21, state: StateAvailable})
 		assert.EqualValues(t, 20, preview(t, db, seen.ResumeAfter).Matched, "MaxID bounds a dry run too")
-		res, err := BulkJobs(ctx, db, BulkSpec{
+		res, err := BulkJobs(ctx, execOf(db), BulkSpec{
 			Query: query, Action: BulkCancel, MaxID: seen.ResumeAfter, MaxJobs: int(seen.Matched), BatchSize: 6,
 		})
 		require.NoError(t, err)
@@ -646,7 +646,7 @@ func bulkMaxIDSuite(t *testing.T, open dbOpener) {
 
 		require.NoError(t, db.Model(&jobRow{}).Where("id = ?", paused).Update("state", string(StateAvailable)).Error)
 		before := jobsSnapshot(t, db)
-		res, err := BulkJobs(ctx, db, BulkSpec{
+		res, err := BulkJobs(ctx, execOf(db), BulkSpec{
 			Query: query, Action: BulkCancel, MaxID: seen.ResumeAfter, MaxJobs: int(seen.Matched),
 		})
 		require.ErrorIs(t, err, ErrBulkTooLarge, "the selection grew since the preview")
@@ -730,7 +730,7 @@ func TestBulkNeverActsOnARunningJob(t *testing.T) {
 			spec.Query = byKind
 			for _, dry := range []bool{true, false} {
 				spec.DryRun = dry
-				res, err := BulkJobs(ctx, db, spec)
+				res, err := BulkJobs(ctx, execOf(db), spec)
 				require.NoError(t, err)
 				assert.Equal(t, map[BulkSkipReason]int64{BulkSkipRunning: 2}, res.Skipped, "dry run %v", dry)
 				assert.EqualValues(t, 1, res.Changed, "dry run %v", dry)
@@ -746,7 +746,7 @@ func TestBulkNeverActsOnARunningJob(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		fenced := seedRunningBulkJob(t, db, 0)
-		require.NoError(t, CancelJob(ctx, db, fenced))
+		require.NoError(t, CancelJob(ctx, execOf(db), fenced))
 		require.Equal(t, string(StateCancelled), jobState(t, db, fenced))
 		returned := seedBulkJob(t, db, bulkJob{i: 1, state: StateCancelled})
 		seedBulkRun(t, db, returned, 1, OutcomeCancelled)
@@ -757,7 +757,7 @@ func TestBulkNeverActsOnARunningJob(t *testing.T) {
 		spec := BulkSpec{Query: byKind, Action: BulkRetry, Retry: RetryOpts{Force: true, AllowRunning: true}}
 		for _, dry := range []bool{true, false} {
 			spec.DryRun = dry
-			res, err := BulkJobs(ctx, db, spec)
+			res, err := BulkJobs(ctx, execOf(db), spec)
 			require.NoError(t, err)
 			assert.Equal(t, map[BulkSkipReason]int64{BulkSkipRunning: 1}, res.Skipped,
 				"the job whose attempt still runs counts as running, dry run %v", dry)
@@ -791,7 +791,7 @@ func TestBulkForcedRetryNeverRevivesAJobThatLeftTheSelection(t *testing.T) {
 			Updates(map[string]any{"state": string(StateSucceeded), "finalized_at": finished}).Error)
 	}})
 
-	res, err := BulkJobs(ctx, db, BulkSpec{
+	res, err := BulkJobs(ctx, execOf(db), BulkSpec{
 		Query:  JobQuery{Kinds: []string{"k"}, States: []JobState{StateDiscarded}},
 		Action: BulkRetry, Retry: RetryOpts{Force: true},
 	})
@@ -831,7 +831,7 @@ func bulkResumeSuite(t *testing.T, open dbOpener) {
 	}})
 
 	spec := BulkSpec{Query: byKind, Action: BulkCancel, BatchSize: 100}
-	res, err := BulkJobs(hooked, db, spec)
+	res, err := BulkJobs(hooked, execOf(db), spec)
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Contains(t, err.Error(), "flywheel: bulk cancel cancelled after 300 changed")
 	assert.EqualValues(t, 1000, res.Matched)
@@ -845,7 +845,7 @@ func bulkResumeSuite(t *testing.T, open dbOpener) {
 	assert.EqualValues(t, 300, cancelled, "the committed batches stay")
 
 	spec.After = res.ResumeAfter
-	rest, err := BulkJobs(context.Background(), db, spec)
+	rest, err := BulkJobs(context.Background(), execOf(db), spec)
 	require.NoError(t, err)
 	assert.EqualValues(t, 700, rest.Matched, "the jobs past After")
 	assert.EqualValues(t, 700, rest.Changed)
@@ -858,7 +858,7 @@ func bulkResumeSuite(t *testing.T, open dbOpener) {
 	}
 
 	spec.After = rest.ResumeAfter
-	end, err := BulkJobs(context.Background(), db, spec)
+	end, err := BulkJobs(context.Background(), execOf(db), spec)
 	require.NoError(t, err)
 	assert.Zero(t, end.Matched)
 	assert.True(t, end.Done)
@@ -875,7 +875,7 @@ func assertBulkActsOnWhatQueryJobsLists(t *testing.T, db *gorm.DB, q JobQuery) {
 	ctx := context.Background()
 	listQuery := q
 	listQuery.Limit = MaxReadLimit
-	page, err := QueryJobs(ctx, db, listQuery)
+	page, err := QueryJobs(ctx, execOf(db), listQuery)
 	require.NoError(t, err)
 	require.Empty(t, page.NextCursor, "one page lists every match")
 	var changeable []string
@@ -893,7 +893,7 @@ func assertBulkActsOnWhatQueryJobsLists(t *testing.T, db *gorm.DB, q JobQuery) {
 	}
 
 	spec := BulkSpec{Query: q, Action: BulkRetry, Retry: RetryOpts{Force: true}, DryRun: true, BatchSize: 3}
-	dry, err := BulkJobs(ctx, db, spec)
+	dry, err := BulkJobs(ctx, execOf(db), spec)
 	require.NoError(t, err)
 	assert.EqualValues(t, len(page.Items), dry.Matched, "it matches what QueryJobs lists")
 	assert.EqualValues(t, len(changeable), dry.Changed)
@@ -905,7 +905,7 @@ func assertBulkActsOnWhatQueryJobsLists(t *testing.T, db *gorm.DB, q JobQuery) {
 
 	stamp := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	spec.DryRun = false
-	res, err := BulkJobs(clockCtx(ctx, models.NewFixedClock(stamp)), db, spec)
+	res, err := BulkJobs(clockCtx(ctx, models.NewFixedClock(stamp)), execOf(db), spec)
 	require.NoError(t, err)
 	assert.EqualValues(t, len(changeable), res.Changed)
 	var rows []jobRow
@@ -941,7 +941,7 @@ func TestBulkRetryNeverPutsASecondLiveJobOnAKey(t *testing.T) {
 			spec := BulkSpec{Query: byKind, Action: BulkRetry, Retry: RetryOpts{Force: true}, BatchSize: size}
 			for _, dry := range []bool{true, false} {
 				spec.DryRun = dry
-				res, err := BulkJobs(ctx, db, spec)
+				res, err := BulkJobs(ctx, execOf(db), spec)
 				require.NoError(t, err, "dry run %v: no duplicate-key error escapes", dry)
 				assert.EqualValues(t, 2, res.Changed, "dry run %v", dry)
 				assert.Equal(t, map[BulkSkipReason]int64{BulkSkipActiveKey: 2}, res.Skipped, "dry run %v", dry)
@@ -991,7 +991,7 @@ func TestBulkStaggerSpreadsDueTimesAcrossTheWindow(t *testing.T) {
 			spec := c.spec
 			spec.Query = byKind
 			spec.BatchSize = 3
-			res, err := BulkJobs(clockCtx(context.Background(), models.NewFixedClock(now)), db, spec)
+			res, err := BulkJobs(clockCtx(context.Background(), models.NewFixedClock(now)), execOf(db), spec)
 			require.NoError(t, err)
 			require.EqualValues(t, 10, res.Changed)
 			for i, id := range ids {
@@ -1058,7 +1058,7 @@ func TestBulkAppliesEveryJobQueryFilter(t *testing.T) {
 			}
 		}})
 
-		res, err := BulkJobs(ctx, db, BulkSpec{Query: byKind, Action: BulkDelete})
+		res, err := BulkJobs(ctx, execOf(db), BulkSpec{Query: byKind, Action: BulkDelete})
 		require.NoError(t, err)
 		assert.EqualValues(t, 2, res.Changed)
 		assert.Equal(t, []string{"job_run_finishes", "job_run_logs", "job_runs", "jobs"}, tables,
@@ -1167,7 +1167,7 @@ func TestBulkAuditsEveryChangedJobWithItsOperation(t *testing.T) {
 			spec.Query = byKind
 			spec.OperationID = "op-1"
 			spec.BatchSize = 2
-			res, err := BulkJobs(ctx, db, spec)
+			res, err := BulkJobs(ctx, execOf(db), spec)
 			require.NoError(t, err)
 			require.EqualValues(t, 3, res.Changed)
 			assert.Equal(t, 2, res.Batches)
@@ -1195,14 +1195,14 @@ func TestBulkAuditsEveryChangedJobWithItsOperation(t *testing.T) {
 		errHook := errors.New("the host's record failed")
 		var calls int
 		var first []AuditEntry
-		hooked := WithAuditHook(ctx, func(_ context.Context, tx *gorm.DB, entries []AuditEntry) error {
+		hooked := WithAuditHook(ctx, func(_ context.Context, tx Executor, entries []AuditEntry) error {
 			if calls++; calls == 2 {
 				return errHook
 			}
 			first = entries
 			return nil
 		})
-		res, err := BulkJobs(hooked, db, BulkSpec{Query: byKind, Action: BulkCancel, OperationID: "op-1", BatchSize: 2})
+		res, err := BulkJobs(hooked, execOf(db), BulkSpec{Query: byKind, Action: BulkCancel, OperationID: "op-1", BatchSize: 2})
 		require.ErrorIs(t, err, errHook)
 		assert.Equal(t, 2, calls, "the hook runs once per batch")
 		assert.EqualValues(t, 2, res.Changed, "the first batch's result")
@@ -1261,7 +1261,7 @@ func TestBulkCancelOfTheLastPendingChildrenFiresTheirParentsBarrier(t *testing.T
 		db := newDB(t)
 		children := seedBarrierFamily(t, db, "parent-a", 0, StateAvailable, StateScheduled, StatePaused)
 		other := seedBarrierFamily(t, db, "parent-b", 3, StateAvailable, StateRunning)
-		res, err := BulkJobs(ctx, db, BulkSpec{Query: work, Action: BulkCancel, MaxID: other[1], BatchSize: 2})
+		res, err := BulkJobs(ctx, execOf(db), BulkSpec{Query: work, Action: BulkCancel, MaxID: other[1], BatchSize: 2})
 		require.NoError(t, err)
 		assert.EqualValues(t, 4, res.Changed)
 		assert.Equal(t, map[BulkSkipReason]int64{BulkSkipRunning: 1}, res.Skipped)
@@ -1290,7 +1290,7 @@ func TestBulkCancelOfTheLastPendingChildrenFiresTheirParentsBarrier(t *testing.T
 		t.Parallel()
 		db := newDB(t)
 		seedBarrierFamily(t, db, "parent-a", 0, StateAvailable, StateAvailable, StateAvailable)
-		res, err := BulkJobs(ctx, db, BulkSpec{Query: work, Action: BulkCancel, BatchSize: 3})
+		res, err := BulkJobs(ctx, execOf(db), BulkSpec{Query: work, Action: BulkCancel, BatchSize: 3})
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, res.Changed)
 		assert.Empty(t, res.Skipped)
@@ -1304,7 +1304,7 @@ func TestBulkCancelOfTheLastPendingChildrenFiresTheirParentsBarrier(t *testing.T
 		t.Parallel()
 		db := newDB(t)
 		seedBarrierFamily(t, db, "parent-a", 0, StateAvailable, StateAvailable, StateAvailable)
-		res, err := BulkJobs(ctx, db, BulkSpec{Query: work, Action: BulkCancel, MaxJobs: 3, BatchSize: 3})
+		res, err := BulkJobs(ctx, execOf(db), BulkSpec{Query: work, Action: BulkCancel, MaxJobs: 3, BatchSize: 3})
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, res.Changed)
 		assert.True(t, res.Done)
@@ -1329,7 +1329,7 @@ func TestBulkActsOnExactlyTheGivenIDs(t *testing.T) {
 	spec := BulkSpec{IDs: named, Action: BulkPause, BatchSize: 2, After: ids[0], MaxID: ids[6]}
 	for _, dry := range []bool{true, false} {
 		spec.DryRun = dry
-		res, err := BulkJobs(ctx, db, spec)
+		res, err := BulkJobs(ctx, execOf(db), spec)
 		require.NoError(t, err)
 		assert.EqualValues(t, 4, res.Matched, "ids 1, 3, 5, and 6: past After, at or below MaxID, once each")
 		assert.EqualValues(t, 4, res.Changed, "dry run %v", dry)

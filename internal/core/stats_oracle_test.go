@@ -59,7 +59,7 @@ func checkOracle(t *testing.T, db *gorm.DB, rng *rand.Rand, n int) {
 		f := oracleFilters[i%len(oracleFilters)]
 
 		for _, groupBy := range []StatsGroupBy{"", StatsByQueue, StatsByKindQueue} {
-			got, err := Stats(ctx, db, StatsParams{
+			got, err := Stats(ctx, execOf(db), StatsParams{
 				From: from, To: to, Kind: f.Kind, Queue: f.Queue, MaxRawSpan: -1, GroupBy: groupBy,
 			})
 			require.NoError(t, err)
@@ -92,7 +92,7 @@ func checkSeriesOracle(
 	t *testing.T, db *gorm.DB, from, to time.Time, f statsFilter, interval SeriesInterval, loc *time.Location,
 ) {
 	t.Helper()
-	points, err := StatsSeries(context.Background(), db, SeriesParams{
+	points, err := StatsSeries(context.Background(), execOf(db), SeriesParams{
 		From: from, To: to, Kind: f.Kind, Queue: f.Queue, Interval: interval, Location: loc, MaxRawSpan: -1,
 	})
 	require.NoError(t, err)
@@ -121,7 +121,7 @@ func TestStatsCoverageDescribesTheSplit(t *testing.T) {
 
 	from := hourAt(rollupBase, 0).Add(30 * time.Minute)
 	to := hourAt(rollupBase, 7)
-	got, err := Stats(context.Background(), db, StatsParams{From: from, To: to})
+	got, err := Stats(context.Background(), execOf(db), StatsParams{From: from, To: to})
 	require.NoError(t, err)
 	assert.Equal(t, res.Watermark, got.Coverage.RolledThrough)
 	assert.Equal(t, hourAt(rollupBase, 4), got.Coverage.RawFrom)
@@ -140,20 +140,20 @@ func TestStatsRefusesAnUnrolledLongWindow(t *testing.T) {
 	seedHistory(t, db, []histRun{okRun("a", rollupBase.Add(-20*24*time.Hour), 100), okRun("a", rollupBase, 100)})
 	ctx := context.Background()
 
-	_, err := Stats(ctx, db, StatsParams{From: rollupBase.Add(-30 * 24 * time.Hour), To: rollupBase.Add(time.Hour)})
+	_, err := Stats(ctx, execOf(db), StatsParams{From: rollupBase.Add(-30 * 24 * time.Hour), To: rollupBase.Add(time.Hour)})
 	require.ErrorIs(t, err, ErrStatsNotRolledUp)
 	assert.Contains(t, err.Error(), "StatsRollupInterval")
 	assert.Contains(t, err.Error(), "RebuildStats")
 
-	_, err = StatsSeries(ctx, db, SeriesParams{From: rollupBase.Add(-30 * 24 * time.Hour), To: rollupBase})
+	_, err = StatsSeries(ctx, execOf(db), SeriesParams{From: rollupBase.Add(-30 * 24 * time.Hour), To: rollupBase})
 	require.ErrorIs(t, err, ErrStatsNotRolledUp)
 
-	got, err := Stats(ctx, db, StatsParams{From: rollupBase.Add(-24 * time.Hour), To: rollupBase.Add(time.Hour)})
+	got, err := Stats(ctx, execOf(db), StatsParams{From: rollupBase.Add(-24 * time.Hour), To: rollupBase.Add(time.Hour)})
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, got.Total.Attempts, "with the rollup off a short window is read raw — correct, only slower")
 	assert.True(t, got.Coverage.RolledThrough.IsZero())
 
-	got, err = Stats(ctx, db, StatsParams{
+	got, err = Stats(ctx, execOf(db), StatsParams{
 		From: rollupBase.Add(-30 * 24 * time.Hour), To: rollupBase.Add(time.Hour), MaxRawSpan: -1,
 	})
 	require.NoError(t, err)
@@ -161,11 +161,11 @@ func TestStatsRefusesAnUnrolledLongWindow(t *testing.T) {
 
 	// The cap measures raw runs, not the clock: a window reaching back past the
 	// oldest run reads only from that run on.
-	got, err = Stats(ctx, db, StatsParams{From: rollupBase.Add(-10 * 24 * time.Hour), To: rollupBase.Add(time.Hour)})
+	got, err = Stats(ctx, execOf(db), StatsParams{From: rollupBase.Add(-10 * 24 * time.Hour), To: rollupBase.Add(time.Hour)})
 	require.NoError(t, err, "ten days back, but the only run in the window is an hour old")
 	assert.EqualValues(t, 1, got.Total.Attempts)
 	assert.Equal(t, time.Hour, got.Coverage.RawSpan, "measured from the first run in the window")
-	points, err := StatsSeries(ctx, db, SeriesParams{
+	points, err := StatsSeries(ctx, execOf(db), SeriesParams{
 		From: rollupBase.Add(-10 * 24 * time.Hour), To: rollupBase.Add(time.Hour), Interval: IntervalDay,
 	})
 	require.NoError(t, err, "and so does a series")
@@ -174,7 +174,7 @@ func TestStatsRefusesAnUnrolledLongWindow(t *testing.T) {
 		total += p.Stats.Attempts
 	}
 	assert.EqualValues(t, 1, total)
-	got, err = Stats(ctx, db, StatsParams{
+	got, err = Stats(ctx, execOf(db), StatsParams{
 		From: rollupBase.Add(-60 * 24 * time.Hour), To: rollupBase.Add(-30 * 24 * time.Hour),
 	})
 	require.NoError(t, err, "a window with no runs at all reads nothing")
@@ -187,15 +187,15 @@ func TestStatsValidatesItsWindow(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	_, err := Stats(ctx, db, StatsParams{From: rollupBase, To: rollupBase})
+	_, err := Stats(ctx, execOf(db), StatsParams{From: rollupBase, To: rollupBase})
 	require.ErrorIs(t, err, ErrValidation)
-	_, err = Stats(ctx, db, StatsParams{To: rollupBase})
+	_, err = Stats(ctx, execOf(db), StatsParams{To: rollupBase})
 	require.ErrorIs(t, err, ErrValidation)
 	_, err = Stats(ctx, nil, StatsParams{From: rollupBase, To: rollupBase.Add(time.Hour)})
 	require.Error(t, err)
-	_, err = StatsSeries(ctx, db, SeriesParams{From: rollupBase, To: rollupBase.Add(time.Hour), Interval: "week"})
+	_, err = StatsSeries(ctx, execOf(db), SeriesParams{From: rollupBase, To: rollupBase.Add(time.Hour), Interval: "week"})
 	require.ErrorIs(t, err, ErrValidation)
-	_, err = StatsSeries(ctx, db, SeriesParams{From: rollupBase, To: rollupBase.Add(time.Hour * 24 * 500), MaxRawSpan: -1})
+	_, err = StatsSeries(ctx, execOf(db), SeriesParams{From: rollupBase, To: rollupBase.Add(time.Hour * 24 * 500), MaxRawSpan: -1})
 	require.ErrorIs(t, err, ErrValidation, "a series is bounded in points")
 }
 
@@ -214,7 +214,7 @@ func TestStatsKindStatsDerivedFields(t *testing.T) {
 		okRun("k", h.Add(time.Minute), 100), okRun("k", h.Add(2*time.Minute), 200), slow,
 		discardRun("k", h.Add(3*time.Minute)), retried, crashed, superseded,
 	})
-	got, err := Stats(context.Background(), db, StatsParams{From: h, To: h.Add(time.Hour)})
+	got, err := Stats(context.Background(), execOf(db), StatsParams{From: h, To: h.Add(time.Hour)})
 	require.NoError(t, err)
 	k := mustKind(t, got, "k")
 	assert.EqualValues(t, 6, k.Attempts, "the superseded attempt is not an attempt outcome")
@@ -237,7 +237,7 @@ func TestStatsSeriesBuckets(t *testing.T) {
 	ctx := context.Background()
 	seedHistory(t, db, []histRun{okRun("a", hourAt(rollupBase, 2).Add(time.Minute), 100)})
 
-	points, err := StatsSeries(ctx, db, SeriesParams{From: hourAt(rollupBase, 0), To: hourAt(rollupBase, 5)})
+	points, err := StatsSeries(ctx, execOf(db), SeriesParams{From: hourAt(rollupBase, 0), To: hourAt(rollupBase, 5)})
 	require.NoError(t, err)
 	require.Len(t, points, 5, "every hour is a point, empty or not")
 	assert.Zero(t, points[0].Stats.Attempts)
@@ -246,7 +246,7 @@ func TestStatsSeriesBuckets(t *testing.T) {
 	ny, err := time.LoadLocation("America/New_York")
 	require.NoError(t, err)
 	dst := time.Date(2026, 3, 8, 12, 0, 0, 0, ny) // the spring-forward day
-	points, err = StatsSeries(ctx, db, SeriesParams{
+	points, err = StatsSeries(ctx, execOf(db), SeriesParams{
 		From: dst, To: dst.Add(time.Hour), Interval: IntervalDay, Location: ny,
 	})
 	require.NoError(t, err)
@@ -256,11 +256,11 @@ func TestStatsSeriesBuckets(t *testing.T) {
 
 	kolkata, err := time.LoadLocation("Asia/Kolkata")
 	require.NoError(t, err)
-	_, err = StatsSeries(ctx, db, SeriesParams{
+	_, err = StatsSeries(ctx, execOf(db), SeriesParams{
 		From: rollupBase, To: rollupBase.Add(time.Hour), Interval: IntervalDay, Location: kolkata,
 	})
 	require.ErrorIs(t, err, ErrValidation, "a +05:30 day cannot be summed from hourly rollups")
-	_, err = StatsSeries(ctx, db, SeriesParams{
+	_, err = StatsSeries(ctx, execOf(db), SeriesParams{
 		From: rollupBase, To: rollupBase.Add(time.Hour), Interval: IntervalHour, Location: kolkata,
 	})
 	require.NoError(t, err, "hour buckets are UTC hours, valid in any zone")
@@ -280,7 +280,7 @@ func TestStatsWindowAcrossADSTChangeSQLite(t *testing.T) {
 	after := time.Date(2026, 3, 8, 3, 30, 0, 0, ny)
 	for _, at := range []time.Time{before, after} {
 		ctx := fixedClockCtx(at)
-		_, err := Enqueue(ctx, NewClient(db), "dst.kind", []byte(`{}`), InsertOpts{Queue: "dq"})
+		_, err := Enqueue(ctx, NewClient(execOf(db)), "dst.kind", []byte(`{}`), InsertOpts{Queue: "dq"})
 		require.NoError(t, err)
 		jobs, err := d.Dequeue(ctx, []string{"dq"}, AnyClass, true, 1, time.Minute)
 		require.NoError(t, err)
@@ -289,11 +289,11 @@ func TestStatsWindowAcrossADSTChangeSQLite(t *testing.T) {
 		_, err = d.Finalize(ctx, jobs[0], "run-"+at.Format("1504"), Result{}, nil, at.Add(time.Second))
 		require.NoError(t, err)
 	}
-	got, err := Stats(context.Background(), db, StatsParams{From: before, To: after.Add(time.Minute)})
+	got, err := Stats(context.Background(), execOf(db), StatsParams{From: before, To: after.Add(time.Minute)})
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, got.Total.Attempts, "both sides of the gap are in the window")
 
-	got, err = Stats(context.Background(), db, StatsParams{From: before.Add(5 * time.Second), To: after})
+	got, err = Stats(context.Background(), execOf(db), StatsParams{From: before.Add(5 * time.Second), To: after})
 	require.NoError(t, err)
 	assert.Zero(t, got.Total.Attempts, "and neither is in the hour between them")
 }
@@ -326,7 +326,7 @@ func errorGroupsOracleSuite(t *testing.T, open dbOpener) {
 func checkErrorGroupsOracle(t *testing.T, db *gorm.DB, rng *rand.Rand, n int) {
 	t.Helper()
 	ctx := context.Background()
-	p, _, err := readStatsProgress(ctx, db)
+	p, _, err := readStatsProgress(ctx, execOf(db))
 	require.NoError(t, err)
 	spanMin := int64(oracleSpan / time.Minute)
 	groups, lookedBack := 0, 0
@@ -334,7 +334,7 @@ func checkErrorGroupsOracle(t *testing.T, db *gorm.DB, rng *rand.Rand, n int) {
 		from := rollupBase.Add(time.Duration(rng.Int64N(spanMin+240)-120) * time.Minute)
 		to := from.Add(time.Duration(1+rng.Int64N(spanMin)) * time.Minute)
 		kind := []string{"", "", "beta"}[i%3]
-		got, err := ErrorGroups(ctx, db, ErrorGroupsParams{
+		got, err := ErrorGroups(ctx, execOf(db), ErrorGroupsParams{
 			From: from, To: to, Kind: kind, Limit: MaxReadLimit, WithHourly: true, MaxRawSpan: -1,
 		})
 		require.NoError(t, err)
@@ -357,11 +357,11 @@ func checkErrorGroupsOracle(t *testing.T, db *gorm.DB, rng *rand.Rand, n int) {
 func rawErrorGroups(t *testing.T, db *gorm.DB, from, to time.Time, kind string, p statsProgress) []ErrorGroup {
 	t.Helper()
 	ctx := context.Background()
-	win, err := aggregateWindow(ctx, db, from, to, statsFilter{Kind: kind})
+	win, err := aggregateWindow(ctx, execOf(db), from, to, statsFilter{Kind: kind})
 	require.NoError(t, err)
 	rolled := windowAgg{groups: map[errorGroupKey]*errorGroupAgg{}}
 	if p.covered() {
-		rolled, err = aggregateWindow(ctx, db, p.From, minTime(p.To, ceilHour(to)), statsFilter{Kind: kind})
+		rolled, err = aggregateWindow(ctx, execOf(db), p.From, minTime(p.To, ceilHour(to)), statsFilter{Kind: kind})
 		require.NoError(t, err)
 	}
 	out := make([]ErrorGroup, 0, len(win.groups))

@@ -56,7 +56,7 @@ func inspectSuite(t *testing.T, open dbOpener) {
 		seedRunning(t, db, "run-starting", "k", "q1", -1, time.Minute)
 		seedJob(t, db, jobRow{ID: "not-running", Kind: "k", State: string(StateAvailable)})
 
-		got, err := ListRunning(fixedClockCtx(inspectT0), db, ListRunningParams{})
+		got, err := ListRunning(fixedClockCtx(inspectT0), execOf(db), ListRunningParams{})
 		require.NoError(t, err)
 		require.Len(t, got, 3)
 		assert.Equal(t, []string{"run-long", "run-short", "run-starting"},
@@ -77,11 +77,11 @@ func inspectSuite(t *testing.T, open dbOpener) {
 		assert.Nil(t, starting.StartedAt, "never inferred from updated_at")
 		assert.Zero(t, starting.Elapsed)
 
-		filtered, err := ListRunning(fixedClockCtx(inspectT0), db, ListRunningParams{Queue: "q1", Limit: 1})
+		filtered, err := ListRunning(fixedClockCtx(inspectT0), execOf(db), ListRunningParams{Queue: "q1", Limit: 1})
 		require.NoError(t, err)
 		require.Len(t, filtered, 1)
 		assert.Equal(t, "run-short", filtered[0].JobID)
-		none, err := ListRunning(fixedClockCtx(inspectT0), db, ListRunningParams{Kind: "other"})
+		none, err := ListRunning(fixedClockCtx(inspectT0), execOf(db), ListRunningParams{Kind: "other"})
 		require.NoError(t, err)
 		assert.Empty(t, none)
 	})
@@ -101,7 +101,7 @@ func inspectSuite(t *testing.T, open dbOpener) {
 		seedRunning(t, db, "fine", "k", "q", 30*time.Second, time.Minute)
 		seedRunning(t, db, "nobase", "unseen", "q", time.Hour, time.Minute)
 
-		got, err := ListRunning(fixedClockCtx(inspectT0), db, ListRunningParams{WithBaseline: true})
+		got, err := ListRunning(fixedClockCtx(inspectT0), execOf(db), ListRunningParams{WithBaseline: true})
 		require.NoError(t, err)
 		byID := map[string]RunningJob{}
 		for _, r := range got {
@@ -128,48 +128,48 @@ func inspectSuite(t *testing.T, open dbOpener) {
 		}
 		seedJob(t, db, jobRow{ID: "in-flight", Kind: "x", State: string(StateRunning)})
 
-		page, err := ListFinished(context.Background(), db, ListFinishedParams{Limit: 4})
+		page, err := ListFinished(context.Background(), execOf(db), ListFinishedParams{Limit: 4})
 		require.NoError(t, err)
 		require.Len(t, page, 4)
 		assert.Equal(t, []string{"fin-i", "fin-h", "fin-g", "fin-f"}, viewIDs(page))
 		require.NotNil(t, page[0].FinalizedAt)
 
 		last := page[len(page)-1]
-		next, err := ListFinished(context.Background(), db, ListFinishedParams{
+		next, err := ListFinished(context.Background(), execOf(db), ListFinishedParams{
 			Limit: 4, Before: &FinishedCursor{FinalizedAt: *last.FinalizedAt, ID: last.ID},
 		})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"fin-e", "fin-d", "fin-c", "fin-b"}, viewIDs(next), "the cursor continues exactly")
 
-		failed, err := ListFinished(context.Background(), db, ListFinishedParams{States: []JobState{StateDiscarded}})
+		failed, err := ListFinished(context.Background(), execOf(db), ListFinishedParams{States: []JobState{StateDiscarded}})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"fin-h", "fin-e", "fin-b"}, viewIDs(failed))
 
 		// A repeated state is read once: it must not list a job twice or spend
 		// half the page on duplicates.
-		repeated, err := ListFinished(context.Background(), db, ListFinishedParams{
+		repeated, err := ListFinished(context.Background(), execOf(db), ListFinishedParams{
 			States: []JobState{StateDiscarded, StateDiscarded}, Limit: 10,
 		})
 		require.NoError(t, err)
 		assert.Equal(t, viewIDs(failed), viewIDs(repeated))
-		pair, err := ListFinished(context.Background(), db, ListFinishedParams{
+		pair, err := ListFinished(context.Background(), execOf(db), ListFinishedParams{
 			States: []JobState{StateDiscarded, StateSucceeded}, Limit: 4,
 		})
 		require.NoError(t, err)
-		mixed, err := ListFinished(context.Background(), db, ListFinishedParams{
+		mixed, err := ListFinished(context.Background(), execOf(db), ListFinishedParams{
 			States: []JobState{StateDiscarded, StateSucceeded, StateDiscarded}, Limit: 4,
 		})
 		require.NoError(t, err)
 		assert.Equal(t, viewIDs(pair), viewIDs(mixed))
 		assert.Equal(t, []string{"fin-h", "fin-g", "fin-e", "fin-d"}, viewIDs(mixed))
 
-		since, err := ListFinished(context.Background(), db, ListFinishedParams{
+		since, err := ListFinished(context.Background(), execOf(db), ListFinishedParams{
 			Kind: "y", Since: inspectT0.Add(4 * time.Minute),
 		})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"fin-h", "fin-f"}, viewIDs(since))
 
-		_, err = ListFinished(context.Background(), db, ListFinishedParams{States: []JobState{StateRunning}})
+		_, err = ListFinished(context.Background(), execOf(db), ListFinishedParams{States: []JobState{StateRunning}})
 		require.ErrorIs(t, err, ErrValidation)
 	})
 
@@ -182,13 +182,13 @@ func inspectSuite(t *testing.T, open dbOpener) {
 			ids = append(ids, id)
 			seedJob(t, db, jobRow{ID: id, Kind: "k", Queue: []string{"a", "b"}[i%2], State: string(StateAvailable)})
 		}
-		page, err := ListJobs(context.Background(), db, ListJobsParams{Limit: 2})
+		page, err := ListJobs(context.Background(), execOf(db), ListJobsParams{Limit: 2})
 		require.NoError(t, err)
 		assert.Equal(t, []string{ids[4], ids[3]}, viewIDs(page), "newest id first")
-		next, err := ListJobs(context.Background(), db, ListJobsParams{Limit: 2, BeforeID: ids[3]})
+		next, err := ListJobs(context.Background(), execOf(db), ListJobsParams{Limit: 2, BeforeID: ids[3]})
 		require.NoError(t, err)
 		assert.Equal(t, []string{ids[2], ids[1]}, viewIDs(next))
-		qa, err := ListJobs(context.Background(), db, ListJobsParams{Queue: "a"})
+		qa, err := ListJobs(context.Background(), execOf(db), ListJobsParams{Queue: "a"})
 		require.NoError(t, err)
 		assert.Equal(t, []string{ids[4], ids[2], ids[0]}, viewIDs(qa))
 		assert.Equal(t, "a", qa[0].Queue)
@@ -210,16 +210,16 @@ func inspectSuite(t *testing.T, open dbOpener) {
 			okRun("k", inspectT0.Add(-time.Hour), 100), okRun("other", inspectT0.Add(-time.Hour), 8000),
 			timeout, old, crash, legacy,
 		})
-		got, err := SlowRuns(fixedClockCtx(inspectT0), db, SlowRunsParams{})
+		got, err := SlowRuns(fixedClockCtx(inspectT0), execOf(db), SlowRunsParams{})
 		require.NoError(t, err)
 		require.Len(t, got, 4, "crashed runs have no duration to rank; the old one is outside the day")
 		assert.Equal(t, 9000, *got[0].DurationMs)
 		assert.Equal(t, string(OutcomeTimeout), got[0].Outcome, "a timeout is a slow run")
 
-		k, err := SlowRuns(fixedClockCtx(inspectT0), db, SlowRunsParams{Kind: "legacy"})
+		k, err := SlowRuns(fixedClockCtx(inspectT0), execOf(db), SlowRunsParams{Kind: "legacy"})
 		require.NoError(t, err)
 		require.Len(t, k, 1, "the kind filter resolves an old row's kind through its job")
-		minDur, err := SlowRuns(fixedClockCtx(inspectT0), db, SlowRunsParams{MinDuration: 6 * time.Second, Limit: 1})
+		minDur, err := SlowRuns(fixedClockCtx(inspectT0), execOf(db), SlowRunsParams{MinDuration: 6 * time.Second, Limit: 1})
 		require.NoError(t, err)
 		require.Len(t, minDur, 1)
 		assert.Equal(t, 9000, *minDur[0].DurationMs)
@@ -236,13 +236,13 @@ func inspectSuite(t *testing.T, open dbOpener) {
 		seedJob(t, db, jobRow{ID: "p1", Kind: "k2", Queue: "b", State: string(StatePaused), ScheduledAt: past})
 		seedJob(t, db, jobRow{ID: "done", Kind: "k1", Queue: "c", State: string(StateSucceeded), ScheduledAt: past})
 
-		depths, err := QueueDepths(fixedClockCtx(inspectT0), db)
+		depths, err := QueueDepths(fixedClockCtx(inspectT0), execOf(db))
 		require.NoError(t, err)
 		require.Len(t, depths, 2, "a queue with only finished work has no depth")
 		assert.Equal(t, QueueDepth{Queue: "a", Ready: 2, ScheduledAhead: 1, OldestReadyAge: 10 * time.Minute}, depths[0])
 		assert.Equal(t, QueueDepth{Queue: "b", Running: 1, Paused: 1}, depths[1])
 
-		counts, err := CountActiveByKind(context.Background(), db)
+		counts, err := CountActiveByKind(context.Background(), execOf(db))
 		require.NoError(t, err)
 		assert.Equal(t, []ActiveCount{
 			{Kind: "k1", Queue: "a", State: StateAvailable, Count: 1},
@@ -257,7 +257,7 @@ func inspectSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		db := open(t)
 		seedRunning(t, db, "j", "k", "q", time.Minute, time.Minute)
-		runs, err := ListRuns(context.Background(), db, "j", ListRunsParams{})
+		runs, err := ListRuns(context.Background(), execOf(db), "j", ListRunsParams{})
 		require.NoError(t, err)
 		require.Len(t, runs, 2)
 		assert.Equal(t, "j-run", runs[0].ID, "newest first")
@@ -267,16 +267,16 @@ func inspectSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, "host-1", runs[0].ExecutorID)
 		assert.Equal(t, "j", runs[0].JobID)
 
-		older, err := ListRuns(context.Background(), db, "j", ListRunsParams{Before: runs[0].StartedAt.In(time.FixedZone("x", 7200))})
+		older, err := ListRuns(context.Background(), execOf(db), "j", ListRunsParams{Before: runs[0].StartedAt.In(time.FixedZone("x", 7200))})
 		require.NoError(t, err)
 		require.Len(t, older, 1, "a cursor in any zone compares as the instant it is")
 		assert.Equal(t, "j-run-1", older[0].ID)
 
-		byAttempt, err := ListRuns(context.Background(), db, "j", ListRunsParams{BeforeAttempt: runs[0].Attempt})
+		byAttempt, err := ListRuns(context.Background(), execOf(db), "j", ListRunsParams{BeforeAttempt: runs[0].Attempt})
 		require.NoError(t, err)
 		require.Len(t, byAttempt, 1, "the attempt cursor continues after the previous page's last attempt")
 		assert.Equal(t, "j-run-1", byAttempt[0].ID)
-		none, err := ListRuns(context.Background(), db, "j", ListRunsParams{BeforeAttempt: 1})
+		none, err := ListRuns(context.Background(), execOf(db), "j", ListRunsParams{BeforeAttempt: 1})
 		require.NoError(t, err)
 		assert.Empty(t, none)
 	})
@@ -339,28 +339,28 @@ func TestBaselinesMemoTracksTheWatermark(t *testing.T) {
 	rollupAll(t, db, rollupBase.Add(2*time.Hour))
 	ctx := context.Background()
 
-	first, err := Baselines(ctx, db, 0)
+	first, err := Baselines(ctx, execOf(db), 0)
 	require.NoError(t, err)
 	require.Len(t, first, 1)
 	assert.EqualValues(t, 250, first[0].Samples)
 	first[0].Samples = -1 // a caller mutating its copy must not reach the memo
-	again, err := Baselines(ctx, db, 0)
+	again, err := Baselines(ctx, execOf(db), 0)
 	require.NoError(t, err)
 	assert.EqualValues(t, 250, again[0].Samples)
 
 	// A later hour moves the watermark: the memo is not consulted.
 	seedHistory(t, db, []histRun{okRun("k", rollupBase.Add(2*time.Hour+time.Minute), 1000)})
 	rollupAll(t, db, rollupBase.Add(4*time.Hour))
-	moved, err := Baselines(ctx, db, 0)
+	moved, err := Baselines(ctx, execOf(db), 0)
 	require.NoError(t, err)
 	assert.EqualValues(t, 251, moved[0].Samples)
 
 	// A rebuild rewrites hours under an unchanged watermark, and clears the memo.
 	require.NoError(t, db.Where("id = ?", "memo-first").Delete(&jobRunRow{}).Error)
-	_, err = RebuildStats(fixedClockCtx(rollupBase.Add(4*time.Hour)), db,
+	_, err = RebuildStats(fixedClockCtx(rollupBase.Add(4*time.Hour)), execOf(db),
 		RebuildOpts{From: rollupBase, To: rollupBase.Add(time.Hour), Force: true})
 	require.NoError(t, err)
-	rebuilt, err := Baselines(ctx, db, 0)
+	rebuilt, err := Baselines(ctx, execOf(db), 0)
 	require.NoError(t, err)
 	assert.EqualValues(t, 250, rebuilt[0].Samples)
 }

@@ -29,5 +29,7 @@ func TestSweepDiscardsAJobOnItsMaxCrashesCrashPostgres(t *testing.T) {
 	t.Parallel()
 	maxCrashesSuite(t,
 		func(t *testing.T) *gorm.DB { return NewPostgresIsolatedDB(t) },
-		func(_ *testing.T, db *gorm.DB, opts DriverOpts) Driver { return NewPostgresDriverWithOptions(db, opts) })
+		func(_ *testing.T, db *gorm.DB, opts DriverOpts) Driver {
+			return NewPostgresDriverWithOptions(execOf(db), opts)
+		})
 }

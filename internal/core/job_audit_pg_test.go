@@ -34,10 +34,10 @@ func TestAControlRecordsTheStateTheJobWasInWhenItChangedPostgres(t *testing.T) {
 	holder := db.Begin()
 	require.NoError(t, holder.Error)
 	t.Cleanup(func() { holder.Rollback() })
-	require.NoError(t, RetryJob(ctx, holder, "race-1"), "the retry's change is held uncommitted")
+	require.NoError(t, RetryJob(ctx, execOf(holder), "race-1"), "the retry's change is held uncommitted")
 
 	done := make(chan error, 1)
-	go func() { done <- CancelJob(ctx, db, "race-1") }()
+	go func() { done <- CancelJob(ctx, execOf(db), "race-1") }()
 	awaitBlockedBy(t, db, backendPID(t, holder), "the cancel waits on the retry's row lock")
 	require.NoError(t, holder.Commit().Error)
 
@@ -65,7 +65,7 @@ func TestBatchControlsRunOnAHandleWithoutReturningPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	var schema string
 	require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
-	plain, err := gorm.Open(postgres.New(postgres.Config{
+	plain, err := openGORM(postgres.New(postgres.Config{
 		DSN: withSearchPath(requirePostgresDSN(t), schema), WithoutReturning: true,
 	}), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
@@ -76,7 +76,7 @@ func TestBatchControlsRunOnAHandleWithoutReturningPostgres(t *testing.T) {
 	})
 	seedChildrenBulk(t, db, "NR", 3, StateAvailable, time.Now().UTC())
 
-	res, err := CancelByParent(context.Background(), plain, "NR", ScopeOpts{})
+	res, err := CancelByParent(context.Background(), execOf(plain), "NR", ScopeOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 3, res.Changed)
 	assert.EqualValues(t, 3, countChildrenInState(t, db, "NR", StateCancelled), "every child changed")

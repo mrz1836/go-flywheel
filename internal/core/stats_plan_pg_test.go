@@ -86,7 +86,7 @@ func TestWindowAggregateRangeScansTheFinishedIndexPostgres(t *testing.T) {
 	seedPlanData(t, db)
 	require.NoError(t, db.Exec(`ANALYZE job_runs; ANALYZE job_run_finishes`).Error)
 	stmts := captureSQL(t, db, func(db *gorm.DB) {
-		_, err := aggregateRuns(fixedClockCtx(rollupBase), db, rollupBase, rollupBase.Add(time.Hour), statsFilter{})
+		_, err := aggregateRuns(fixedClockCtx(rollupBase), execOf(db), rollupBase, rollupBase.Add(time.Hour), statsFilter{})
 		require.NoError(t, err)
 	})
 	plan := forcedIndexPlan(t, db, stmts[0])

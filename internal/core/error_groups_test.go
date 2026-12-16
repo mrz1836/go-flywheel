@@ -90,7 +90,7 @@ func TestTheRollupWritesErrorGroupsWithTheStatsHour(t *testing.T) {
 	now := hourAt(rollupBase, 3).Add(10 * time.Minute)
 	ctx := fixedClockCtx(now)
 
-	_, err := rollupHour(ctx, db, h, now, false, coverageStep{})
+	_, err := rollupHour(ctx, execOf(db), h, now, false, coverageStep{})
 	require.NoError(t, err)
 	want := []jobErrorGroupHourlyRow{
 		groupRow(h, "alpha", storedFingerprintF, ErrorTransient, 3, 1, "eg-a1", "eg-a3", "upstream returned 503 for item 3"),
@@ -111,7 +111,7 @@ func TestTheRollupWritesErrorGroupsWithTheStatsHour(t *testing.T) {
 	// and a refused group insert takes them with it.
 	require.NoError(t, db.Exec(`CREATE TRIGGER refuse_error_groups BEFORE INSERT ON job_error_groups_hourly `+
 		`BEGIN SELECT RAISE(ABORT, 'refused'); END`).Error)
-	_, err = rollupHour(ctx, db, h2, now, false, coverageStep{})
+	_, err = rollupHour(ctx, execOf(db), h2, now, false, coverageStep{})
 	require.Error(t, err, "the group insert is refused")
 	assert.Empty(t, hourStatsRows(t, db, h2), "the hour keeps no stats rows")
 	require.NoError(t, db.Exec(`DROP TRIGGER refuse_error_groups`).Error)
@@ -125,7 +125,7 @@ func TestTheRollupWritesErrorGroupsWithTheStatsHour(t *testing.T) {
 	oldStats := int64(len(hourStatsRows(t, db, old)))
 	require.Positive(t, oldStats)
 
-	res, err := rollupPass(ctx, db, now, rollupConfig{
+	res, err := rollupPass(ctx, execOf(db), now, rollupConfig{
 		grace: defaultStatsRollupGrace, maxHours: 100_000, retention: 48 * time.Hour,
 	})
 	require.NoError(t, err)
@@ -140,7 +140,7 @@ func TestTheRollupWritesErrorGroupsWithTheStatsHour(t *testing.T) {
 // the test when there is not exactly one.
 func onlyGroup(t *testing.T, db *gorm.DB, p ErrorGroupsParams) ErrorGroup {
 	t.Helper()
-	res, err := ErrorGroups(context.Background(), db, p)
+	res, err := ErrorGroups(context.Background(), execOf(db), p)
 	require.NoError(t, err)
 	require.Len(t, res.Groups, 1)
 	return res.Groups[0]
@@ -225,7 +225,7 @@ func TestErrorGroupsCountOnlyFinalizedFailures(t *testing.T) {
 	rollupAll(t, db, hourAt(rollupBase, 4).Add(10*time.Minute))
 	window := ErrorGroupsParams{From: hourAt(rollupBase, 0), To: hourAt(rollupBase, 5)}
 
-	res, err := ErrorGroups(context.Background(), db, window)
+	res, err := ErrorGroups(context.Background(), execOf(db), window)
 	require.NoError(t, err)
 	require.Len(t, res.Groups, 1)
 	g := res.Groups[0]
@@ -238,7 +238,7 @@ func TestErrorGroupsCountOnlyFinalizedFailures(t *testing.T) {
 	assert.Equal(t, "upstream returned 503 for item 10", g.SampleMessage, "the latest failure's message")
 	assert.Equal(t, hourAt(rollupBase, 4), res.Coverage.RolledThrough, "four hours rolled, the fifth read raw")
 
-	stats, err := Stats(context.Background(), db, StatsParams{From: window.From, To: window.To})
+	stats, err := Stats(context.Background(), execOf(db), StatsParams{From: window.From, To: window.To})
 	require.NoError(t, err)
 	assert.Equal(t, stats.Total.Outcomes.Error+stats.Total.Outcomes.Timeout, g.Failures,
 		"a group counts what the stats count as errors and timeouts")
@@ -311,7 +311,7 @@ func TestErrorGroupsOrderFilterAndLimit(t *testing.T) {
 		seedHistory(t, db, runs)
 		window := ErrorGroupsParams{From: h.Add(30 * time.Minute), To: h.Add(3*time.Hour + 15*time.Minute)}
 
-		res, err := ErrorGroups(ctx, db, window)
+		res, err := ErrorGroups(ctx, execOf(db), window)
 		require.NoError(t, err)
 		var keys []string
 		for _, g := range res.Groups {
@@ -326,24 +326,24 @@ func TestErrorGroupsOrderFilterAndLimit(t *testing.T) {
 		}
 
 		window.Kind = "alpha"
-		res, err = ErrorGroups(ctx, db, window)
+		res, err = ErrorGroups(ctx, execOf(db), window)
 		require.NoError(t, err)
 		assert.Len(t, res.Groups, 2, "one kind's groups")
 
 		window.Kind, window.Fingerprint = "", fp(3)
-		res, err = ErrorGroups(ctx, db, window)
+		res, err = ErrorGroups(ctx, execOf(db), window)
 		require.NoError(t, err)
 		require.Len(t, res.Groups, 1, "one group")
 		assert.Equal(t, "beta", res.Groups[0].Kind)
 
 		window.Fingerprint, window.Limit = "", 2
-		res, err = ErrorGroups(ctx, db, window)
+		res, err = ErrorGroups(ctx, execOf(db), window)
 		require.NoError(t, err)
 		assert.Len(t, res.Groups, 2, "the limit keeps the largest")
 		assert.Equal(t, "beta", res.Groups[0].Kind)
 
 		window.Limit, window.WithHourly, window.Kind = 0, true, "delta"
-		res, err = ErrorGroups(ctx, db, window)
+		res, err = ErrorGroups(ctx, execOf(db), window)
 		require.NoError(t, err)
 		require.Len(t, res.Groups, 1)
 		assert.Equal(t, []int64{1, 2, 0, 1}, res.Groups[0].Hourly,
@@ -359,11 +359,11 @@ func TestErrorGroupsOrderFilterAndLimit(t *testing.T) {
 		}
 		seedHistory(t, db, runs)
 		window := ErrorGroupsParams{From: h, To: h.Add(time.Hour)}
-		res, err := ErrorGroups(ctx, db, window)
+		res, err := ErrorGroups(ctx, execOf(db), window)
 		require.NoError(t, err)
 		assert.Len(t, res.Groups, 50, "zero reads 50")
 		window.Limit = 1000
-		res, err = ErrorGroups(ctx, db, window)
+		res, err = ErrorGroups(ctx, execOf(db), window)
 		require.NoError(t, err)
 		assert.Len(t, res.Groups, MaxReadLimit, "and above the cap reads the cap")
 	})
@@ -400,7 +400,7 @@ func TestErrorGroupsRefuseABadRequest(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := ErrorGroups(ctx, bare, tc.p)
+			_, err := ErrorGroups(ctx, execOf(bare), tc.p)
 			require.ErrorIs(t, err, ErrValidation)
 			var ve *ValidationError
 			require.True(t, errors.As(err, &ve))
@@ -413,9 +413,9 @@ func TestErrorGroupsRefuseABadRequest(t *testing.T) {
 		failRun("rr-1", "alpha", rollupBase.Add(-20*day), ErrorTransient, "boom", "", false),
 		failRun("rr-2", "alpha", rollupBase, ErrorTransient, "boom", "", false),
 	})
-	_, err := ErrorGroups(ctx, db, ErrorGroupsParams{From: rollupBase.Add(-30 * day), To: rollupBase.Add(time.Hour)})
+	_, err := ErrorGroups(ctx, execOf(db), ErrorGroupsParams{From: rollupBase.Add(-30 * day), To: rollupBase.Add(time.Hour)})
 	require.ErrorIs(t, err, ErrStatsNotRolledUp)
-	res, err := ErrorGroups(ctx, db, ErrorGroupsParams{
+	res, err := ErrorGroups(ctx, execOf(db), ErrorGroupsParams{
 		From: rollupBase.Add(-30 * day), To: rollupBase.Add(time.Hour), WithHourly: false, MaxRawSpan: -1,
 	})
 	require.NoError(t, err, "a negative MaxRawSpan lifts the cap")

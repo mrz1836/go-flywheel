@@ -12,7 +12,7 @@ import (
 func postgresWritePath(t *testing.T) (*gorm.DB, Driver) {
 	t.Helper()
 	db := NewPostgresIsolatedDB(t)
-	return db, NewPostgresDriverWithOptions(db, DriverOpts{ReclaimGrace: -1})
+	return db, NewPostgresDriverWithOptions(execOf(db), DriverOpts{ReclaimGrace: -1})
 }
 
 // TestRunRowsStampAnalyticsColumnsPostgres is the PostgreSQL half of the

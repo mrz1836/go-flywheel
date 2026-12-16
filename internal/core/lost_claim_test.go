@@ -72,7 +72,7 @@ func lostClaimSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		w := newCoopWorker[coopArgs]("test.coop")
 		a := startCoopAttempt(t, open(t), true, w, InsertOpts{}, cancelOnLost)
-		require.NoError(t, CancelJob(context.Background(), a.db, a.jobID))
+		require.NoError(t, CancelJob(context.Background(), execOf(a.db), a.jobID))
 
 		w.waitContextDone(t, 2*coopHeartbeat+coopSlack, "the worker was never told the job was cancelled")
 		require.ErrorIs(t, w.contextCause(), ErrJobCancelled)
@@ -93,7 +93,7 @@ func TestCancelOnLostClaimNeedsTheHeartbeat(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	_, err := NewRunner(RunnerConfig{
-		DB: db, Driver: noGraceSQLiteDriver(db), Registry: NewRegistry(), Queues: []string{"default"},
+		DB: execOf(db), Driver: noGraceSQLiteDriver(db), Registry: NewRegistry(), Queues: []string{"default"},
 		HeartbeatInterval: -1, CancelOnLostClaim: true,
 	})
 	require.ErrorIs(t, err, errRunnerCancelOnLostClaimNeedsHeartbeat)

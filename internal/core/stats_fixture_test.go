@@ -11,7 +11,6 @@ import (
 
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/require"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -63,7 +62,7 @@ func seedHistory(t testing.TB, db *gorm.DB, runs []histRun) {
 	writeHistory(t, db, runs)
 	for i := range runs {
 		if runs[i].Legacy {
-			_, err := BackfillRunFinishes(context.Background(), db)
+			_, err := BackfillRunFinishes(context.Background(), execOf(db))
 			require.NoError(t, err)
 			break
 		}
@@ -97,7 +96,7 @@ func writeHistory(t testing.TB, db *gorm.DB, runs []histRun) {
 		}
 		finalized := r.FinishedAt
 		jobs = append(jobs, jobRow{
-			ID: r.JobID, Kind: r.Kind, Queue: r.Queue, Args: datatypes.JSON("{}"), State: string(state),
+			ID: r.JobID, Kind: r.Kind, Queue: r.Queue, Args: jsonText("{}"), State: string(state),
 			Attempt: 1, MaxAttempts: 1, CreatedAt: r.FinishedAt.Add(-time.Hour), UpdatedAt: r.FinishedAt,
 			ScheduledAt: r.FinishedAt.Add(-time.Hour), FinalizedAt: &finalized,
 		})
@@ -301,7 +300,7 @@ func rawGroupedStats(
 	t *testing.T, db *gorm.DB, from, to time.Time, f statsFilter, groupBy StatsGroupBy,
 ) ([]KindStats, KindStats) {
 	t.Helper()
-	aggs, err := aggregateRuns(fixedClockCtx(to), db, from, to, f)
+	aggs, err := aggregateRuns(fixedClockCtx(to), execOf(db), from, to, f)
 	require.NoError(t, err)
 	byGroup := map[[2]string]*runAgg{}
 	total := newRunAgg("", "")
@@ -339,7 +338,7 @@ func rawGroupedStats(
 // rollupAll rolls every closed hour as of now, however many there are.
 func rollupAll(t testing.TB, db *gorm.DB, now time.Time) RollupResult {
 	t.Helper()
-	res, err := rollupPass(fixedClockCtx(now), db, now, rollupConfig{
+	res, err := rollupPass(fixedClockCtx(now), execOf(db), now, rollupConfig{
 		grace: defaultStatsRollupGrace, maxHours: 100_000, retention: defaultStatsRetention,
 	})
 	require.NoError(t, err)

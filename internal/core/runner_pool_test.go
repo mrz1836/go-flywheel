@@ -14,7 +14,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // --- doubles ----------------------------------------------------------------
@@ -89,7 +88,7 @@ func (*poolDriver) RenewLease(context.Context, string, string, time.Time) (bool,
 	return true, nil
 }
 
-func (*poolDriver) InsertChild(context.Context, *gorm.DB, FollowUp, string) error { return nil }
+func (*poolDriver) InsertChild(context.Context, Executor, FollowUp, string) error { return nil }
 
 func (*poolDriver) Sweep(context.Context, time.Time) (int, error) { return 0, nil }
 
@@ -143,7 +142,7 @@ func newPoolRunner(t testing.TB, d Driver, w *peakWorker, concurrency, batch int
 	reg := NewRegistry()
 	Register(reg, w)
 	r, err := NewRunner(RunnerConfig{
-		DB:             newDB(t),
+		DB:             execOf(newDB(t)),
 		Driver:         d,
 		Registry:       reg,
 		Queues:         []string{"default"},
@@ -485,7 +484,7 @@ func TestRunUntilIdleDoesNotReturnWhileAJobIsStillRunning(t *testing.T) {
 	// where the worker's counter is only incremented once the worker body has
 	// been entered — a marker that arrives too late to catch the window.
 	var busyAtCount, counts atomic.Int32
-	hookStatements(t, r.cfg.DB, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+	hookStatements(t, gormOf(r.cfg.DB), stmtHook{before: func(_ context.Context, query string, _ []any) error {
 		if strings.HasPrefix(normalizeSQL(query), pendingCountPrefix) {
 			counts.Add(1)
 			if n := r.pool.inFlight(); n > 0 {
@@ -603,8 +602,8 @@ func TestNewRunnerRejectsSQLiteConcurrencyRegardlessOfClaimBatchSize(t *testing.
 			t.Parallel()
 			db := newDB(t)
 			_, err := NewRunner(RunnerConfig{
-				DB:             db,
-				Driver:         NewSQLiteDriver(db),
+				DB:             execOf(db),
+				Driver:         NewSQLiteDriver(execOf(db)),
 				Registry:       NewRegistry(),
 				Queues:         []string{"default"},
 				Concurrency:    2,

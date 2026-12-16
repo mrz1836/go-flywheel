@@ -65,12 +65,12 @@ func enqueuedCountsSuite(t *testing.T, open dbOpener) {
 		runs = append(runs, r)
 	}
 	seedHistory(t, db, runs)
-	clocked, err := Enqueue(fixedClockCtx(h1.Add(30*time.Minute)), NewClient(db), "clocked", []byte(`{}`),
+	clocked, err := Enqueue(fixedClockCtx(h1.Add(30*time.Minute)), NewClient(execOf(db)), "clocked", []byte(`{}`),
 		InsertOpts{Queue: "bulk"})
 	require.NoError(t, err)
 	window := StatsParams{From: h1, To: h2.Add(time.Hour), MaxRawSpan: -1}
 
-	raw, err := Stats(ctx, db, window)
+	raw, err := Stats(ctx, execOf(db), window)
 	require.NoError(t, err)
 	assert.True(t, raw.Coverage.RolledThrough.IsZero(), "nothing is rolled up yet")
 	require.Len(t, raw.Kinds, 1, "the fixed-clock job is not in its created_at's hours")
@@ -90,7 +90,7 @@ func enqueuedCountsSuite(t *testing.T, open dbOpener) {
 	}
 	assert.Equal(t, want(0), enqueuedByRow(hourStatsRows(t, db, h3)), "the hour the runs finished in counts no insert")
 
-	rolled, err := Stats(ctx, db, window)
+	rolled, err := Stats(ctx, execOf(db), window)
 	require.NoError(t, err)
 	assert.False(t, rolled.Coverage.RolledThrough.Before(window.To), "the window is served from rollups")
 	assert.Equal(t, raw.Kinds, rolled.Kinds, "raw and rolled reads agree")
@@ -100,7 +100,7 @@ func enqueuedCountsSuite(t *testing.T, open dbOpener) {
 	require.True(t, ok)
 	hour := floorHour(at)
 	require.False(t, hour.Equal(h1), "the id was minted by the wall clock")
-	own, err := Stats(ctx, db, StatsParams{From: hour, To: hour.Add(time.Hour), Kind: "clocked", MaxRawSpan: -1})
+	own, err := Stats(ctx, execOf(db), StatsParams{From: hour, To: hour.Add(time.Hour), Kind: "clocked", MaxRawSpan: -1})
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, own.Total.Enqueued, "the job counts in the hour its id names")
 }
@@ -134,7 +134,7 @@ func TestTheRollupWalkRollsAnHourWithOnlyEnqueues(t *testing.T) {
 			assert.EqualValues(t, 4, r.Enqueued)
 			assert.Zero(t, r.Attempts)
 		}
-		p, _, err := readStatsProgress(context.Background(), db)
+		p, _, err := readStatsProgress(context.Background(), execOf(db))
 		require.NoError(t, err)
 		assert.True(t, p.covers(h1), "the covered range reaches past it")
 	}
@@ -150,7 +150,7 @@ func TestTheRollupWalkRollsAnHourWithOnlyEnqueues(t *testing.T) {
 		t.Parallel()
 		db := seed(t)
 		ctx := fixedClockCtx(now)
-		_, err := RebuildStats(ctx, db, RebuildOpts{From: h5, To: h5.Add(time.Hour)})
+		_, err := RebuildStats(ctx, execOf(db), RebuildOpts{From: h5, To: h5.Add(time.Hour)})
 		require.NoError(t, err, "a rebuild starts the covered range above the insert hour")
 		res := rollupAll(t, db, now)
 		assert.Contains(t, res.Rolled, h1, "the walk back to the retention finds it")
@@ -173,7 +173,7 @@ func TestRebuildRefusesAnHourWhoseEnqueuesShrank(t *testing.T) {
 	rollupAll(t, db, now)
 	enqueued := func() int64 {
 		t.Helper()
-		got, err := Stats(ctx, db, StatsParams{From: h1, To: h1.Add(time.Hour)})
+		got, err := Stats(ctx, execOf(db), StatsParams{From: h1, To: h1.Add(time.Hour)})
 		require.NoError(t, err)
 		require.False(t, got.Coverage.RolledThrough.Before(h1.Add(time.Hour)), "served from the rollup")
 		return got.Total.Enqueued
@@ -183,17 +183,17 @@ func TestRebuildRefusesAnHourWhoseEnqueuesShrank(t *testing.T) {
 	require.NoError(t, db.Model(&jobStatsHourlyRow{}).Where("bucket_start_unix = ?", h1.Unix()).
 		Update("enqueued", 0).Error)
 	assert.Zero(t, enqueued(), "an hour rolled before enqueue counts reads zero")
-	_, err := RebuildStats(ctx, db, RebuildOpts{From: h1, To: h1.Add(time.Hour)})
+	_, err := RebuildStats(ctx, execOf(db), RebuildOpts{From: h1, To: h1.Add(time.Hour)})
 	require.NoError(t, err, "a rebuild that counts more is no shrink")
 	assert.EqualValues(t, 3, enqueued(), "and stores the count")
 
 	require.NoError(t, db.Exec("DELETE FROM jobs WHERE id = ?", ids[0]).Error)
-	_, err = RebuildStats(ctx, db, RebuildOpts{From: h1, To: h1.Add(time.Hour)})
+	_, err = RebuildStats(ctx, execOf(db), RebuildOpts{From: h1, To: h1.Add(time.Hour)})
 	require.ErrorIs(t, err, ErrValidation)
 	assert.Contains(t, err.Error(), "enqueued", "the refusal says what shrank")
 	assert.EqualValues(t, 3, enqueued(), "the hour is unchanged")
 
-	_, err = RebuildStats(ctx, db, RebuildOpts{From: h1, To: h1.Add(time.Hour), Force: true})
+	_, err = RebuildStats(ctx, execOf(db), RebuildOpts{From: h1, To: h1.Add(time.Hour), Force: true})
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, enqueued(), "Force replaces it")
 }
@@ -219,7 +219,7 @@ func TestBaselinesIgnoreHoursWithOnlyEnqueues(t *testing.T) {
 			seedEnqueued(t, db, "alpha", defaultQueue, hourAt(rollupBase, 6), hourAt(rollupBase, 7))
 		}
 		rollupAll(t, db, now)
-		got, err := Baselines(fixedClockCtx(now), db, 7*24*time.Hour)
+		got, err := Baselines(fixedClockCtx(now), execOf(db), 7*24*time.Hour)
 		require.NoError(t, err)
 		return got
 	}

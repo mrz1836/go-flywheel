@@ -24,7 +24,7 @@ type kindlessArgs struct {
 func TestInsertTypedArgsWritesRowAndReturnsID(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	id, err := Insert(context.Background(), c, typedArgs{Value: "hello"}, InsertOpts{})
 	require.NoError(t, err)
@@ -38,7 +38,7 @@ func TestInsertTypedArgsWritesRowAndReturnsID(t *testing.T) {
 func TestInsertWithoutKindFunctionReturnsErrMissingKind(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	_, err := Insert(context.Background(), c, kindlessArgs{Value: "x"}, InsertOpts{})
 	require.ErrorIs(t, err, ErrMissingKind)
@@ -47,7 +47,7 @@ func TestInsertWithoutKindFunctionReturnsErrMissingKind(t *testing.T) {
 func TestInsertUniqueKeyCollisionReturnsErrAlreadyEnqueued(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	_, err := Insert(context.Background(), c, typedArgs{Value: "a"}, InsertOpts{UniqueKey: "k"})
 	require.NoError(t, err)
@@ -59,7 +59,7 @@ func TestInsertUniqueKeyCollisionReturnsErrAlreadyEnqueued(t *testing.T) {
 func TestEnqueueArbitraryKindWritesAvailableRowWithDefaults(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	id, err := Enqueue(context.Background(), c, "seed.kind", []byte(`{"k":"v"}`), InsertOpts{})
 	require.NoError(t, err)
@@ -78,7 +78,7 @@ func TestEnqueueArbitraryKindWritesAvailableRowWithDefaults(t *testing.T) {
 func TestEnqueueHonorsUniqueKeyAndQueueOpts(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	id, err := Enqueue(context.Background(), c, "seed.kind", []byte(`{}`), InsertOpts{UniqueKey: "uk-1", Queue: "custom"})
 	require.NoError(t, err)
@@ -96,10 +96,10 @@ func TestEnqueueHonorsUniqueKeyAndQueueOpts(t *testing.T) {
 func TestInsertTxOverrideWritesOnSuppliedConnection(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	err := db.Transaction(func(tx *gorm.DB) error {
-		_, e := Insert(context.Background(), c, typedArgs{Value: "in-tx"}, InsertOpts{Tx: tx})
+		_, e := Insert(context.Background(), c, typedArgs{Value: "in-tx"}, InsertOpts{Exec: execOf(tx)})
 		return e
 	})
 	require.NoError(t, err)

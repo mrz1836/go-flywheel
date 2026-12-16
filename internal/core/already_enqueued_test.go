@@ -12,7 +12,6 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -115,7 +114,7 @@ func enqueueHolder(opts InsertOpts, shape func(t *testing.T, ctx context.Context
 func holderCases() []holderCase {
 	cancel := func(t *testing.T, ctx context.Context, db *gorm.DB, id string) {
 		t.Helper()
-		require.NoError(t, CancelJob(ctx, db, id))
+		require.NoError(t, CancelJob(ctx, execOf(db), id))
 	}
 	softDelete := func(t *testing.T, _ context.Context, db *gorm.DB, id string) {
 		t.Helper()
@@ -179,7 +178,7 @@ func holderCases() []holderCase {
 func assertCollisionNamesTheHolder(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := context.Background()
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	for _, tc := range holderCases() {
 		holder := tc.hold(t, ctx, db, c)
 
@@ -205,8 +204,7 @@ func TestInsertCollisionNamesTheHolder(t *testing.T) {
 func failingHolderExecutor(t *testing.T, db *gorm.DB) (Executor, error) {
 	t.Helper()
 	errRead := errors.New("holder read failed")
-	inner, err := bridgeGORM(db)
-	require.NoError(t, err)
+	inner := execOf(db)
 	return &hookExecutor{Executor: inner, onQuery: func(string) error { return errRead }}, errRead
 }
 
@@ -222,7 +220,7 @@ func TestInsertCollisionLookupFailureStillReportsTheCollision(t *testing.T) {
 	t.Run("write connection", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		c := NewClient(db)
+		c := NewClient(execOf(db))
 		_, err := Enqueue(ctx, c, "holder", []byte(`{}`), InsertOpts{UniqueKey: "k"})
 		require.NoError(t, err)
 		failing, errRead := failingHolderExecutor(t, db)
@@ -235,7 +233,7 @@ func TestInsertCollisionLookupFailureStillReportsTheCollision(t *testing.T) {
 	t.Run("caller transaction", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		c := NewClient(db)
+		c := NewClient(execOf(db))
 		_, err := Enqueue(ctx, c, "holder", []byte(`{}`), InsertOpts{UniqueActiveKey: "k"})
 		require.NoError(t, err)
 
@@ -251,7 +249,7 @@ func TestInsertCollisionLookupFailureStillReportsTheCollision(t *testing.T) {
 	t.Run("both keys set: the first key set is reported", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		c := NewClient(db)
+		c := NewClient(execOf(db))
 		_, err := Enqueue(ctx, c, "holder", []byte(`{}`), InsertOpts{UniqueActiveKey: "active"})
 		require.NoError(t, err)
 		failing, _ := failingHolderExecutor(t, db)
@@ -270,7 +268,7 @@ func TestInsertCollisionLookupFailureStillReportsTheCollision(t *testing.T) {
 func assertTxCollisionLeavesTheTransactionUsable(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := context.Background()
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	for i, tc := range keyCases() {
 		suffix := string(rune('a' + i))
@@ -279,13 +277,13 @@ func assertTxCollisionLeavesTheTransactionUsable(t *testing.T, db *gorm.DB) {
 
 		var collision error
 		err = db.Transaction(func(tx *gorm.DB) error {
-			if _, e := Enqueue(ctx, c, "before."+suffix, []byte(`{}`), InsertOpts{Tx: tx}); e != nil {
+			if _, e := Enqueue(ctx, c, "before."+suffix, []byte(`{}`), InsertOpts{Exec: execOf(tx)}); e != nil {
 				return e
 			}
 			opts := tc.opts(suffix)
-			opts.Tx = tx
+			opts.Exec = execOf(tx)
 			_, collision = Enqueue(ctx, c, "dup", []byte(`{}`), opts)
-			if _, e := Enqueue(ctx, c, "after."+suffix, []byte(`{}`), InsertOpts{Tx: tx}); e != nil {
+			if _, e := Enqueue(ctx, c, "after."+suffix, []byte(`{}`), InsertOpts{Exec: execOf(tx)}); e != nil {
 				return e
 			}
 			return nil
@@ -317,13 +315,13 @@ func TestInsertTxCollisionLeavesTheTransactionUsable(t *testing.T) {
 func assertTxCollisionNamesASibling(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := context.Background()
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	for i, tc := range keyCases() {
 		suffix := fmt.Sprintf("sibling-%d", i)
 		require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
 			opts := tc.opts(suffix)
-			opts.Tx = tx
+			opts.Exec = execOf(tx)
 			sibling, err := Enqueue(ctx, c, "sibling", []byte(`{}`), opts)
 			require.NoError(t, err)
 
@@ -350,7 +348,7 @@ func TestInsertTxCollisionNamesASiblingInTheSameTransaction(t *testing.T) {
 func TestInsertTxCollisionReadsOnTheTransaction(t *testing.T) {
 	t.Parallel()
 	db := newSingleConnMemoryDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -358,7 +356,7 @@ func TestInsertTxCollisionReadsOnTheTransaction(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		_, err := Enqueue(ctx, c, "dup", []byte(`{}`), InsertOpts{UniqueKey: "k", Tx: tx})
+		_, err := Enqueue(ctx, c, "dup", []byte(`{}`), InsertOpts{UniqueKey: "k", Exec: execOf(tx)})
 		requireHolder(t, err, holder, "k")
 		return nil
 	}))
@@ -382,12 +380,11 @@ func TestInsertCostsOneStatement(t *testing.T) {
 			rec := &recordingExecutor{}
 
 			require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-				inner, err := bridgeGORM(tx)
-				require.NoError(t, err)
+				inner := execOf(tx)
 				rec.Executor = inner
 				opts := tc.opts
 				opts.Exec = rec
-				id, err := Enqueue(context.Background(), NewClient(db), "k", []byte(`{}`), opts)
+				id, err := Enqueue(context.Background(), NewClient(execOf(db)), "k", []byte(`{}`), opts)
 				require.NotEmpty(t, id)
 				return err
 			}))
@@ -405,11 +402,11 @@ func TestInsertCostsOneStatement(t *testing.T) {
 func TestInsertTxKeyedSurfacesNonDuplicateError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	var insertErr error
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		_, insertErr = Enqueue(context.Background(), c, "", []byte(`{}`), InsertOpts{UniqueKey: "k", Tx: tx})
+		_, insertErr = Enqueue(context.Background(), c, "", []byte(`{}`), InsertOpts{UniqueKey: "k", Exec: execOf(tx)})
 		return nil
 	}))
 	require.ErrorIs(t, insertErr, ErrValidation, "the empty kind is rejected before any SQL")
@@ -427,15 +424,14 @@ func TestInsertStatementFailureNamesTheInsert(t *testing.T) {
 
 	var insertErr error
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		inner, err := bridgeGORM(tx)
-		require.NoError(t, err)
+		inner := execOf(tx)
 		failing := &hookExecutor{Executor: inner, onQueryRow: func(string) error { return errRun }}
-		_, insertErr = Enqueue(context.Background(), NewClient(db), "k", []byte(`{}`), InsertOpts{UniqueKey: "k", Exec: failing})
+		_, insertErr = Enqueue(context.Background(), NewClient(execOf(db)), "k", []byte(`{}`), InsertOpts{UniqueKey: "k", Exec: failing})
 		return nil
 	}))
 	require.ErrorIs(t, insertErr, errRun)
 	assert.NotErrorIs(t, insertErr, ErrAlreadyEnqueued)
-	assert.EqualError(t, insertErr, "jobs: insert: database operation failed: statement failed")
+	assert.EqualError(t, insertErr, "jobs: insert: statement failed")
 }
 
 // TestEnqueueBucketCollisionReadsNothing proves the Scheduler never pays for a
@@ -445,7 +441,7 @@ func TestEnqueueBucketCollisionReadsNothing(t *testing.T) {
 	db := newDB(t)
 	sched := newScheduler(t, db)
 	ctx := context.Background()
-	def := jobPeriodicRow{Slug: "tick", Kind: "tick.k", Queue: "periodic", ArgsTemplate: datatypes.JSON("{}")}
+	def := jobPeriodicRow{Slug: "tick", Kind: "tick.k", Queue: "periodic", ArgsTemplate: jsonText("{}")}
 	bucket := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
 	_, ok, err := sched.enqueueBucket(ctx, def, bucket)
@@ -503,26 +499,26 @@ func TestReadKeyHoldersCountsAnActiveKeyOnlyOnALiveHolder(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	old, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueKey: "uk", UniqueActiveKey: "uak"})
 	require.NoError(t, err)
-	require.NoError(t, CancelJob(ctx, db, old))
+	require.NoError(t, CancelJob(ctx, execOf(db), old))
 
-	h, err := readKeyHolders(ctx, db, []string{"uk"}, []string{"uak"})
+	h, err := readKeyHolders(ctx, execOf(db), []string{"uk"}, []string{"uak"})
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"uk": old}, h.byKey)
 	assert.Empty(t, h.byActiveKey, "a cancelled job does not hold its active key")
 
 	live, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueActiveKey: "uak"})
 	require.NoError(t, err)
-	h, err = readKeyHolders(ctx, db, []string{"uk", "uk", ""}, []string{"uak"})
+	h, err = readKeyHolders(ctx, execOf(db), []string{"uk", "uk", ""}, []string{"uak"})
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"uk": old}, h.byKey)
 	assert.Equal(t, map[string]string{"uak": live}, h.byActiveKey)
 
 	sqls, rec := countStatements(db)
-	h, err = readKeyHolders(ctx, rec, nil, []string{""})
+	h, err = readKeyHolders(ctx, execOf(rec), nil, []string{""})
 	require.NoError(t, err)
 	assert.Empty(t, h.byKey)
 	assert.Empty(t, h.byActiveKey)
@@ -547,7 +543,7 @@ func seedHolderPlanFixture(t *testing.T, db *gorm.DB) {
 		}
 		items[i] = BatchItem{Kind: "plan", Args: []byte(`{}`), Opts: opts}
 	}
-	_, err := InsertMany(context.Background(), NewClient(db), items, BatchOpts{})
+	_, err := InsertMany(context.Background(), NewClient(execOf(db)), items, BatchOpts{})
 	require.NoError(t, err)
 	require.NoError(t, db.Model(&jobRow{}).Where("unique_active_key LIKE ?", "%7").
 		Update("state", string(StateCancelled)).Error)
@@ -558,16 +554,18 @@ func seedHolderPlanFixture(t *testing.T, db *gorm.DB) {
 }
 
 // holderReadStatement returns the statement readKeyHolders sends for keys and
-// activeKeys with its bind variables still separate, so the planner sees the
-// placeholders the driver sends rather than values a logger inlined. Which
-// predicates are bound and which are literal is exactly what decides whether a
-// partial index is usable.
+// activeKeys on db's dialect, with its bind variables still separate, so the
+// planner sees the placeholders the driver sends rather than values a logger
+// inlined. Which predicates are bound and which are literal is exactly what
+// decides whether a partial index is usable.
 func holderReadStatement(t *testing.T, db *gorm.DB, keys, activeKeys []string) (string, []any) {
 	t.Helper()
-	var rows []jobRow
-	stmt := keyHoldersQuery(db.Session(&gorm.Session{DryRun: true}), keys, activeKeys).Find(&rows).Statement
-	require.NoError(t, stmt.Error)
-	return stmt.SQL.String(), stmt.Vars
+	query, args, ok := keyHoldersSQL(keys, activeKeys)
+	require.True(t, ok, "a read needs a key")
+	if db.Name() == "sqlite" {
+		query = rebindQuestion(query)
+	}
+	return query, args
 }
 
 // holderPlanCase is one shape of the holder read and the indexes its plan must
@@ -616,7 +614,7 @@ func TestHolderReadReachesTheUniqueIndexes(t *testing.T) {
 func newTranslateErrorDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	dsn := fmt.Sprintf("file:flywheel-translate-%d?mode=memory&cache=shared", dbSeq.Add(1))
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+	db, err := openGORM(sqlite.Open(dsn), &gorm.Config{
 		TranslateError: true,
 		Logger:         logger.Default.LogMode(logger.Silent),
 	})
@@ -626,7 +624,7 @@ func newTranslateErrorDB(t *testing.T) *gorm.DB {
 			_ = sqlDB.Close()
 		}
 	})
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(execOf(db)))
 	return db
 }
 
@@ -641,7 +639,7 @@ func TestCollisionsAreRecognizedUnderTranslateError(t *testing.T) {
 	t.Run("enqueue", func(t *testing.T) {
 		t.Parallel()
 		db := newTranslateErrorDB(t)
-		c := NewClient(db)
+		c := NewClient(execOf(db))
 		holder, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueKey: "k"})
 		require.NoError(t, err)
 		_, err = Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueKey: "k"})
@@ -651,31 +649,31 @@ func TestCollisionsAreRecognizedUnderTranslateError(t *testing.T) {
 	t.Run("forced retry", func(t *testing.T) {
 		t.Parallel()
 		db := newTranslateErrorDB(t)
-		c := NewClient(db)
+		c := NewClient(execOf(db))
 		first, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueActiveKey: "subject"})
 		require.NoError(t, err)
-		require.NoError(t, CancelJob(ctx, db, first))
+		require.NoError(t, CancelJob(ctx, execOf(db), first))
 		holder, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueActiveKey: "subject"})
 		require.NoError(t, err)
-		requireHolder(t, RetryJobWithOptions(ctx, db, first, RetryOpts{Force: true}), holder, "subject")
+		requireHolder(t, RetryJobWithOptions(ctx, execOf(db), first, RetryOpts{Force: true}), holder, "subject")
 	})
 
 	t.Run("insert child", func(t *testing.T) {
 		t.Parallel()
 		db := newTranslateErrorDB(t)
-		d := NewSQLiteDriver(db)
+		d := NewSQLiteDriver(execOf(db))
 		fu := FollowUp{Kind: "child", Args: map[string]int{"i": 1}, UniqueKey: "child-key"}
-		require.NoError(t, d.InsertChild(ctx, db, fu, "parent"))
-		require.ErrorIs(t, d.InsertChild(ctx, db, fu, "parent"), ErrAlreadyEnqueued)
+		require.NoError(t, d.InsertChild(ctx, execOf(db), fu, "parent"))
+		require.ErrorIs(t, d.InsertChild(ctx, execOf(db), fu, "parent"), ErrAlreadyEnqueued)
 	})
 
 	t.Run("seed run", func(t *testing.T) {
 		t.Parallel()
 		db := newTranslateErrorDB(t)
 		seed := RunSeed{JobID: "j", Attempt: 1, ExecutorID: "e"}
-		_, err := SeedRun(ctx, db, seed)
+		_, err := SeedRun(ctx, execOf(db), seed)
 		require.NoError(t, err)
-		_, err = SeedRun(ctx, db, seed)
+		_, err = SeedRun(ctx, execOf(db), seed)
 		require.ErrorIs(t, err, ErrRunAlreadyRecorded)
 	})
 }
@@ -699,13 +697,12 @@ func TestInsertCollisionWithAHolderThatFinishesBeforeTheRead(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			ctx := context.Background()
-			c := NewClient(db)
+			c := NewClient(execOf(db))
 			holder, err := Enqueue(ctx, c, "holder", []byte(`{}`), InsertOpts{UniqueActiveKey: "subject"})
 			require.NoError(t, err)
 
 			var finished atomic.Bool
-			inner, err := bridgeGORM(db)
-			require.NoError(t, err)
+			inner := execOf(db)
 			finishing := &hookExecutor{Executor: inner, onQuery: func(string) error {
 				if finished.CompareAndSwap(false, true) {
 					_ = db.Exec("UPDATE jobs SET state = ? WHERE id = ?", string(StateSucceeded), holder).Error

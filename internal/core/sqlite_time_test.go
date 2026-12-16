@@ -99,7 +99,7 @@ func TestSQLiteTimeWrapperKeepsCapabilities(t *testing.T) {
 	assert.False(t, ok, "a wrapped transaction cannot begin another")
 	require.NoError(t, sqlTx.Rollback())
 
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	for _, commit := range []bool{true, false} {
 		tx, err := beginner.Begin(ctx)
 		require.NoError(t, err)
@@ -266,7 +266,7 @@ func assertTimesReachTheExecutor(t *testing.T, db *gorm.DB, dialect Dialect) {
 	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	// A job's times are in the clock's zone, or in ScheduleAt's own; a run's are
 	// in UTC.
@@ -314,13 +314,13 @@ func assertTimesReachTheExecutor(t *testing.T, db *gorm.DB, dialect Dialect) {
 	})
 	t.Run("RunSeed.Exec, finished", func(t *testing.T) {
 		log := &boundLog{}
-		_, err := SeedRun(ctx, nil, RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1", FinishedAt: &finished, Exec: recorder(log)})
+		_, err := SeedRun(ctx, recorder(log), RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1", FinishedAt: &finished})
 		require.NoError(t, err)
 		assertBoundTimes(t, dialect, log.first(t, insertRunPrefix).args, started, ended)
 	})
 	t.Run("RunSeed.Exec, unfinished", func(t *testing.T) {
 		log := &boundLog{}
-		_, err := SeedRun(ctx, nil, RunSeed{JobID: jobID, Attempt: 2, ExecutorID: "exec-1", Exec: recorder(log)})
+		_, err := SeedRun(ctx, recorder(log), RunSeed{JobID: jobID, Attempt: 2, ExecutorID: "exec-1"})
 		require.NoError(t, err)
 		args := log.first(t, insertRunPrefix).args
 		assertBoundTimes(t, dialect, args, started)
@@ -337,7 +337,7 @@ func assertTimesReachTheExecutor(t *testing.T, db *gorm.DB, dialect Dialect) {
 		log := &boundLog{}
 		hooked := db.WithContext(context.Background())
 		hooked.Statement.ConnPool = &boundConnPool{DB: sqlDB, log: log}
-		_, err := Enqueue(ctx, NewClient(hooked), "times.gorm", []byte(`{}`), InsertOpts{ScheduleAt: &scheduleAt})
+		_, err := Enqueue(ctx, NewClient(execOf(hooked)), "times.gorm", []byte(`{}`), InsertOpts{ScheduleAt: &scheduleAt})
 		require.NoError(t, err)
 		assertBoundTimes(t, dialect, log.first(t, insertJobsPrefix).args, jobTimes...)
 	})

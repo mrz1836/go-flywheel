@@ -18,7 +18,7 @@ import (
 func assertUniqueActiveKeyEnforced(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := context.Background()
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	id, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueActiveKey: "subject-1"})
 	require.NoError(t, err)
@@ -34,7 +34,7 @@ func assertUniqueActiveKeyEnforced(t *testing.T, db *gorm.DB) {
 	require.NoError(t, err, "a different active key is unaffected")
 
 	// Once the holder reaches a terminal state the key frees up.
-	require.NoError(t, CancelJob(ctx, db, id))
+	require.NoError(t, CancelJob(ctx, execOf(db), id))
 	_, err = Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueActiveKey: "subject-1"})
 	require.NoError(t, err, "a terminal job no longer holds the active key")
 }
@@ -50,11 +50,11 @@ func TestUniqueKeyRemainsForever(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	id, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueKey: "forever-1"})
 	require.NoError(t, err)
-	require.NoError(t, CancelJob(ctx, db, id))
+	require.NoError(t, CancelJob(ctx, execOf(db), id))
 
 	_, err = Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueKey: "forever-1"})
 	require.ErrorIs(t, err, ErrAlreadyEnqueued, "unique_key collides forever, even after the job is terminal")
@@ -67,7 +67,7 @@ func TestUniqueActiveAndForeverKeysAreIndependent(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	_, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueActiveKey: "shared"})
 	require.NoError(t, err)

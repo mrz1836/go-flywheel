@@ -13,7 +13,6 @@ import (
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -42,7 +41,7 @@ func readAllAudit(t testing.TB, db *gorm.DB, p ListAuditParams) []string {
 	var ids []string
 	for pages := 0; ; pages++ {
 		require.Less(t, pages, 20, "the pages end")
-		page, err := ListAudit(context.Background(), db, p)
+		page, err := ListAudit(context.Background(), execOf(db), p)
 		require.NoError(t, err)
 		require.NotNil(t, page.Entries)
 		require.LessOrEqual(t, len(page.Entries), p.Limit)
@@ -121,7 +120,7 @@ func TestListAuditReadsOneTargetOrTheWholeFeed(t *testing.T) {
 	seedAuditEntry(t, db, jobAuditRow{
 		ID: "a-cancelled", CreatedAt: at(1), TargetType: job, TargetID: "job-a", Action: string(AuditCancelled),
 		ActorType: string(ActorUser), ActorID: "u-7", Reason: "stuck", Source: "api", RequestID: "req-1",
-		Details: datatypes.JSON(`{"from_state": "available", "was_running": false}`),
+		Details: jsonText(`{"from_state": "available", "was_running": false}`),
 	})
 	seedAuditEntry(t, db, jobAuditRow{
 		ID: "a-retried", CreatedAt: at(2), TargetType: job, TargetID: "job-a", Action: string(AuditRetried),
@@ -144,7 +143,7 @@ func TestListAuditReadsOneTargetOrTheWholeFeed(t *testing.T) {
 	})
 	read := func(p ListAuditParams) []string {
 		t.Helper()
-		page, err := ListAudit(ctx, db, p)
+		page, err := ListAudit(ctx, execOf(db), p)
 		require.NoError(t, err)
 		require.NotNil(t, page.Entries)
 		ids := make([]string, len(page.Entries))
@@ -171,7 +170,7 @@ func TestListAuditReadsOneTargetOrTheWholeFeed(t *testing.T) {
 	assert.Empty(t, read(ListAuditParams{TargetType: AuditTargetJob, TargetID: "nobody"}),
 		"a read that matches nothing is an empty, non-nil page")
 
-	page, err := ListAudit(ctx, db, ListAuditParams{TargetType: AuditTargetJob, TargetID: "job-a", Order: AuditOldest, Limit: 1})
+	page, err := ListAudit(ctx, execOf(db), ListAuditParams{TargetType: AuditTargetJob, TargetID: "job-a", Order: AuditOldest, Limit: 1})
 	require.NoError(t, err)
 	require.Len(t, page.Entries, 1)
 	e := page.Entries[0]
@@ -185,7 +184,7 @@ func TestListAuditReadsOneTargetOrTheWholeFeed(t *testing.T) {
 	assert.JSONEq(t, `{"from_state": "available", "was_running": false}`, string(e.Details))
 	assert.NotEmpty(t, page.NextCursor, "more entries follow")
 
-	page, err = ListAudit(ctx, db, ListAuditParams{TargetType: AuditTargetPeriodic, TargetID: "nightly"})
+	page, err = ListAudit(ctx, execOf(db), ListAuditParams{TargetType: AuditTargetPeriodic, TargetID: "nightly"})
 	require.NoError(t, err)
 	require.Len(t, page.Entries, 1)
 	assert.JSONEq(t, `{}`, string(page.Entries[0].Details), "an entry stored without details reads {}")
@@ -195,7 +194,7 @@ func TestListAuditReadsOneTargetOrTheWholeFeed(t *testing.T) {
 	for i := range rows {
 		rows[i] = jobAuditRow{
 			ID: fmt.Sprintf("bulk-%03d", i), CreatedAt: at(100 + i), TargetType: job, TargetID: "bulk-job",
-			Action: string(AuditRetried), ActorType: string(ActorSystem), Details: datatypes.JSON(`{}`),
+			Action: string(AuditRetried), ActorType: string(ActorSystem), Details: jsonText(`{}`),
 		}
 	}
 	require.NoError(t, db.CreateInBatches(&rows, 50).Error)
@@ -225,10 +224,10 @@ func TestListAuditRefusesABadCursorOrFilter(t *testing.T) {
 			TargetID: "job-c", Action: string(AuditRetried),
 		})
 	}
-	first, err := ListAudit(ctx, db, ListAuditParams{TargetType: AuditTargetJob, TargetID: "job-c", Limit: 1})
+	first, err := ListAudit(ctx, execOf(db), ListAuditParams{TargetType: AuditTargetJob, TargetID: "job-c", Limit: 1})
 	require.NoError(t, err)
 	require.NotEmpty(t, first.NextCursor)
-	page, err := ListAudit(ctx, db, ListAuditParams{
+	page, err := ListAudit(ctx, execOf(db), ListAuditParams{
 		TargetType: AuditTargetJob, TargetID: "job-c", Limit: 1, Cursor: first.NextCursor,
 	})
 	require.NoError(t, err, "a cursor reads the next page in its own order")
@@ -256,7 +255,7 @@ func TestListAuditRefusesABadCursorOrFilter(t *testing.T) {
 		{"an until equal to since", ListAuditParams{Since: auditBase, Until: auditBase}, "until"},
 		{"an until before since", ListAuditParams{Since: auditBase, Until: auditBase.Add(-time.Second)}, "until"},
 	} {
-		_, err := ListAudit(ctx, recorded, tc.p)
+		_, err := ListAudit(ctx, execOf(recorded), tc.p)
 		var ve *ValidationError
 		require.ErrorAs(t, err, &ve, tc.name)
 		require.ErrorIs(t, err, ErrValidation, tc.name)

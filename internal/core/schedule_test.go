@@ -23,11 +23,11 @@ func TestUpsertPeriodicInsertsIntervalDefinition(t *testing.T) {
 	base := time.Now().UTC().Truncate(time.Second)
 	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
 
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{
 		Slug: "p-interval", Kind: "test.k", Every: time.Minute, Active: true,
 	}))
 
-	views, err := ListPeriodics(ctx, db)
+	views, err := ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	assert.Equal(t, "p-interval", views[0].Slug)
@@ -44,12 +44,12 @@ func TestUpsertPeriodicInsertsCronDefinition(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{
 		Slug: "p-cron", Kind: "test.k", Cron: "*/5 * * * *", Queue: "q", Active: true,
 		ArgsTemplate: []byte(`{"x":1}`),
 	}))
 
-	views, err := ListPeriodics(ctx, db)
+	views, err := ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	assert.Equal(t, "*/5 * * * *", views[0].Cron)
@@ -62,10 +62,10 @@ func TestUpsertPeriodicUpdatesExistingBySlug(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "p", Kind: "k1", Every: time.Minute, Active: true}))
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "p", Kind: "k2", Every: time.Minute, Active: false}))
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "p", Kind: "k1", Every: time.Minute, Active: true}))
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "p", Kind: "k2", Every: time.Minute, Active: false}))
 
-	views, err := ListPeriodics(ctx, db)
+	views, err := ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	require.Len(t, views, 1, "re-upserting the same slug updates rather than duplicates")
 	assert.Equal(t, "k2", views[0].Kind, "the kind is updated")
@@ -94,11 +94,11 @@ func TestUpsertPeriodicInsertHonorsActive(t *testing.T) {
 			base := time.Now().UTC().Truncate(time.Second)
 			ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
 
-			require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{
+			require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{
 				Slug: "p-" + name, Kind: "test.honors", Every: time.Minute, Active: tt.active,
 			}))
 
-			views, err := ListPeriodics(ctx, db)
+			views, err := ListPeriodics(ctx, execOf(db))
 			require.NoError(t, err)
 			require.Len(t, views, 1)
 			assert.Equal(t, tt.active, views[0].Active, "the row is stored with the Active it was upserted with")
@@ -133,7 +133,7 @@ func TestJobPeriodicsIsActiveStillDefaultsTrue(t *testing.T) {
 		Slug: "gorm", Kind: "k", NextRunAt: now, IntervalSeconds: &interval,
 	}).Error)
 
-	views, err := ListPeriodics(ctx, db)
+	views, err := ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	require.Len(t, views, 2)
 	for _, v := range views {
@@ -146,10 +146,10 @@ func TestUpsertPeriodicSwitchesScheduleType(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "p", Kind: "k", Every: time.Minute, Active: true}))
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "p", Kind: "k", Cron: "0 * * * *", Active: true}))
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "p", Kind: "k", Every: time.Minute, Active: true}))
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "p", Kind: "k", Cron: "0 * * * *", Active: true}))
 
-	views, err := ListPeriodics(ctx, db)
+	views, err := ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	assert.Equal(t, "0 * * * *", views[0].Cron, "the cron expression replaces the interval")
@@ -175,7 +175,7 @@ func TestUpsertPeriodicRejectsInvalidSpecs(t *testing.T) {
 			t.Parallel()
 			// Every rejection is a validation failure, so a caller can tell a spec
 			// it must fix from a database it must retry with one errors.Is.
-			require.ErrorIs(t, UpsertPeriodic(ctx, db, spec), ErrValidation)
+			require.ErrorIs(t, UpsertPeriodic(ctx, execOf(db), spec), ErrValidation)
 		})
 	}
 }
@@ -190,17 +190,17 @@ func TestUpsertPeriodicRejectsAnArgsTemplateThatIsNotJSON(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 
-	err := UpsertPeriodic(ctx, db, PeriodicSpec{
+	err := UpsertPeriodic(ctx, execOf(db), PeriodicSpec{
 		Slug: "bad-args", Kind: "k", Every: time.Minute, Active: true, ArgsTemplate: []byte("{not json"),
 	})
 	require.ErrorIs(t, err, ErrValidation)
 	assert.EqualError(t, err, "flywheel: args_template must be valid JSON")
 
-	views, err := ListPeriodics(ctx, db)
+	views, err := ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, views, "nothing is written for a rejected spec")
 
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{
 		Slug: "good-args", Kind: "k", Every: time.Minute, Active: true, ArgsTemplate: []byte(`{"n":1}`),
 	}), "a JSON template is accepted")
 }
@@ -266,11 +266,11 @@ func TestUpsertPeriodicAdoptsARowInsertedConcurrently(t *testing.T) {
 	ctx := context.Background()
 	afterPeriodicLookupMiss(t, db, func() { insertCompetingPeriodic(t, db, "p") })
 
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{
 		Slug: "p", Kind: "test.mine", Every: time.Minute, Queue: "mine", Active: true,
 	}))
 
-	views, err := ListPeriodics(ctx, db)
+	views, err := ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	require.Len(t, views, 1, "the losing insert adopted the row rather than duplicating it")
 	assert.Equal(t, "test.mine", views[0].Kind, "the caller's spec is applied to the adopted row")
@@ -301,7 +301,7 @@ func TestUpsertPeriodicReportsARowRemovedMidUpsert(t *testing.T) {
 		deleteNext.Store(true)
 	})
 
-	err := UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "p", Kind: "test.mine", Every: time.Minute, Active: true})
+	err := UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "p", Kind: "test.mine", Every: time.Minute, Active: true})
 	require.ErrorContains(t, err, `flywheel: upsert periodic "p": inserted and removed concurrently`)
 }
 
@@ -315,8 +315,7 @@ func assertInsertPeriodicReportsWhetherItLanded(t *testing.T, db *gorm.DB) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	spec := PeriodicSpec{Slug: "landed", Kind: "test.landed", Every: time.Minute, Active: true}
-	ex, err := bridgeGORM(db)
-	require.NoError(t, err)
+	ex := execOf(db)
 
 	first, inserted, err := insertPeriodic(ctx, ex, spec, PeriodicDeclared, now)
 	require.NoError(t, err)
@@ -329,7 +328,7 @@ func assertInsertPeriodicReportsWhetherItLanded(t *testing.T, db *gorm.DB) {
 	assert.False(t, inserted, "the second insert of the slug is skipped and says so")
 	assert.Equal(t, jobPeriodicRow{}, lost, "a skipped insert returns no row: the one it built does not exist")
 
-	views, err := ListPeriodics(ctx, db)
+	views, err := ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	assert.Equal(t, "test.landed", views[0].Kind, "the skipped insert changed nothing")
@@ -347,7 +346,7 @@ func TestUpsertPeriodicThenSchedulerFiresWhenDue(t *testing.T) {
 
 	// Upsert at base: next_run_at becomes base + 60s.
 	require.NoError(t, UpsertPeriodic(
-		models.WithClock(context.Background(), models.NewFixedClock(base)), db,
+		models.WithClock(context.Background(), models.NewFixedClock(base)), execOf(db),
 		PeriodicSpec{Slug: "fires", Kind: "test.success", Every: time.Minute, Active: true},
 	))
 
@@ -387,7 +386,7 @@ func TestRetryJobActiveJobReturnsToAvailable(t *testing.T) {
 				LeasedUntil: &leased, LeaseToken: &token, FinalizedAt: &finalized,
 			})
 
-			require.NoError(t, RetryJob(ctx, db, "j"))
+			require.NoError(t, RetryJob(ctx, execOf(db), "j"))
 
 			row := jobRowByID(t, db, "j")
 			assert.Equal(t, string(StateAvailable), row.State)
@@ -424,7 +423,7 @@ func TestRetryJobTerminalJobIsRefused(t *testing.T) {
 				ID: "j-terminal", Kind: "k", State: string(state), FinalizedAt: &finalized,
 			})
 
-			require.ErrorIs(t, RetryJob(ctx, db, "j-terminal"), ErrJobTerminal)
+			require.ErrorIs(t, RetryJob(ctx, execOf(db), "j-terminal"), ErrJobTerminal)
 
 			row := jobRowByID(t, db, "j-terminal")
 			assert.Equal(t, string(state), row.State, "a terminal job keeps its recorded outcome")
@@ -442,7 +441,7 @@ func TestRetryJobForceRerunsTerminalJob(t *testing.T) {
 	ctx := context.Background()
 
 	seedJob(t, db, jobRow{ID: "j-done", Kind: "k", State: string(StateSucceeded)})
-	require.NoError(t, RetryJobWithOptions(ctx, db, "j-done", RetryOpts{Force: true}))
+	require.NoError(t, RetryJobWithOptions(ctx, execOf(db), "j-done", RetryOpts{Force: true}))
 	assert.Equal(t, string(StateAvailable), jobState(t, db, "j-done"),
 		"Force re-runs a succeeded job")
 }
@@ -481,7 +480,7 @@ func TestRetryJobResetAttemptsRestoresBudgetAsHeadroom(t *testing.T) {
 				Attempt: 25, MaxAttempts: 25, FinalizedAt: &finalized,
 			})
 
-			require.NoError(t, RetryJobWithOptions(ctx, db, "j", RetryOpts{
+			require.NoError(t, RetryJobWithOptions(ctx, execOf(db), "j", RetryOpts{
 				Force: true, ResetAttempts: true, Budget: tt.budget,
 			}))
 
@@ -505,7 +504,7 @@ func TestRetryJobResetAttemptsWithoutForceOnANonTerminalJob(t *testing.T) {
 	ctx := context.Background()
 
 	seedJob(t, db, jobRow{ID: "j", Kind: "k", State: string(StateRetryable), Attempt: 3, MaxAttempts: 5})
-	require.NoError(t, RetryJobWithOptions(ctx, db, "j", RetryOpts{ResetAttempts: true, Budget: 10}))
+	require.NoError(t, RetryJobWithOptions(ctx, execOf(db), "j", RetryOpts{ResetAttempts: true, Budget: 10}))
 
 	row := jobRowByID(t, db, "j")
 	assert.Equal(t, string(StateAvailable), row.State)
@@ -522,7 +521,7 @@ func TestRetryJobDelaySchedulesIntoTheFuture(t *testing.T) {
 	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
 
 	seedJob(t, db, jobRow{ID: "j", Kind: "k", State: string(StateRetryable)})
-	require.NoError(t, RetryJobWithOptions(ctx, db, "j", RetryOpts{Delay: 10 * time.Minute}))
+	require.NoError(t, RetryJobWithOptions(ctx, execOf(db), "j", RetryOpts{Delay: 10 * time.Minute}))
 
 	row := jobRowByID(t, db, "j")
 	assert.Equal(t, string(StateAvailable), row.State, "the state advances to available")
@@ -542,7 +541,7 @@ func TestRetryJobWithoutResetAttemptsLeavesTheBudgetAlone(t *testing.T) {
 	seedJob(t, db, jobRow{
 		ID: "j", Kind: "k", State: string(StateDiscarded), Attempt: 25, MaxAttempts: 25,
 	})
-	require.NoError(t, RetryJobWithOptions(ctx, db, "j", RetryOpts{Force: true}))
+	require.NoError(t, RetryJobWithOptions(ctx, execOf(db), "j", RetryOpts{Force: true}))
 
 	row := jobRowByID(t, db, "j")
 	assert.Equal(t, 25, row.Attempt, "attempt is untouched")
@@ -552,8 +551,8 @@ func TestRetryJobWithoutResetAttemptsLeavesTheBudgetAlone(t *testing.T) {
 func TestRetryJobMissingReturnsErrJobNotFound(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	require.ErrorIs(t, RetryJob(context.Background(), db, "nope"), ErrJobNotFound)
-	require.ErrorIs(t, RetryJobWithOptions(context.Background(), db, "nope", RetryOpts{Force: true}), ErrJobNotFound,
+	require.ErrorIs(t, RetryJob(context.Background(), execOf(db), "nope"), ErrJobNotFound)
+	require.ErrorIs(t, RetryJobWithOptions(context.Background(), execOf(db), "nope", RetryOpts{Force: true}), ErrJobNotFound,
 		"Force skips the state guard, so a miss is a missing job, never a terminal one")
 }
 
@@ -567,8 +566,8 @@ func TestRetryJobSoftDeletedReturnsErrJobNotFound(t *testing.T) {
 
 	// A soft-deleted job is invisible to the guarded update and the classifying
 	// count alike, so it reads as missing rather than terminal — even under Force.
-	require.ErrorIs(t, RetryJob(ctx, db, "j-gone"), ErrJobNotFound)
-	require.ErrorIs(t, RetryJobWithOptions(ctx, db, "j-gone", RetryOpts{Force: true}), ErrJobNotFound)
+	require.ErrorIs(t, RetryJob(ctx, execOf(db), "j-gone"), ErrJobNotFound)
+	require.ErrorIs(t, RetryJobWithOptions(ctx, execOf(db), "j-gone", RetryOpts{Force: true}), ErrJobNotFound)
 }
 
 // assertRetryForceOnAHeldActiveKeyNamesTheHolder proves a forced retry that
@@ -579,15 +578,15 @@ func TestRetryJobSoftDeletedReturnsErrJobNotFound(t *testing.T) {
 func assertRetryForceOnAHeldActiveKeyNamesTheHolder(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := context.Background()
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	first, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueActiveKey: "subject"})
 	require.NoError(t, err)
-	require.NoError(t, CancelJob(ctx, db, first))
+	require.NoError(t, CancelJob(ctx, execOf(db), first))
 	holder, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueActiveKey: "subject"})
 	require.NoError(t, err, "a terminal job no longer holds the active key")
 
-	err = RetryJobWithOptions(ctx, db, first, RetryOpts{Force: true})
+	err = RetryJobWithOptions(ctx, execOf(db), first, RetryOpts{Force: true})
 	require.ErrorIs(t, err, ErrAlreadyEnqueued, "the live holder blocks the retry as a collision, not a driver error")
 	assert.EqualError(t, err, `flywheel: retry job "`+first+`": jobs: already enqueued`)
 	var dup *AlreadyEnqueuedError
@@ -612,18 +611,18 @@ func TestRetryJobForceOnAHeldActiveKeyNamesTheHolder(t *testing.T) {
 func assertRetryForceOnACallerTransactionLeavesItUsable(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := context.Background()
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	first, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueActiveKey: "subject"})
 	require.NoError(t, err)
-	require.NoError(t, CancelJob(ctx, db, first))
+	require.NoError(t, CancelJob(ctx, execOf(db), first))
 	holder, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueActiveKey: "subject"})
 	require.NoError(t, err)
 
 	var retryErr error
 	err = db.Transaction(func(tx *gorm.DB) error {
-		retryErr = RetryJobWithOptions(ctx, tx, first, RetryOpts{Force: true})
-		_, e := Enqueue(ctx, c, "after", []byte(`{}`), InsertOpts{Tx: tx})
+		retryErr = RetryJobWithOptions(ctx, execOf(tx), first, RetryOpts{Force: true})
+		_, e := Enqueue(ctx, c, "after", []byte(`{}`), InsertOpts{Exec: execOf(tx)})
 		return e
 	})
 	requireHolder(t, retryErr, holder, "subject")
@@ -649,11 +648,11 @@ func TestRetryJobForceCollisionLookupFailureStillReportsTheCollision(t *testing.
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	first, err := Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueActiveKey: "subject"})
 	require.NoError(t, err)
-	require.NoError(t, CancelJob(ctx, db, first))
+	require.NoError(t, CancelJob(ctx, execOf(db), first))
 	_, err = Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueActiveKey: "subject"})
 	require.NoError(t, err)
 
@@ -669,7 +668,7 @@ func TestRetryJobForceCollisionLookupFailureStillReportsTheCollision(t *testing.
 		return nil
 	}})
 
-	err = RetryJobWithOptions(ctx, db, first, RetryOpts{Force: true})
+	err = RetryJobWithOptions(ctx, execOf(db), first, RetryOpts{Force: true})
 	require.ErrorIs(t, err, ErrAlreadyEnqueued)
 	var dup *AlreadyEnqueuedError
 	require.ErrorAs(t, err, &dup)
@@ -684,14 +683,14 @@ func TestCancelJobMovesToCancelled(t *testing.T) {
 	ctx := context.Background()
 
 	seedJob(t, db, jobRow{ID: "j-active", Kind: "k", State: string(StateAvailable)})
-	require.NoError(t, CancelJob(ctx, db, "j-active"))
+	require.NoError(t, CancelJob(ctx, execOf(db), "j-active"))
 	assert.Equal(t, string(StateCancelled), jobState(t, db, "j-active"))
 }
 
 func TestCancelJobMissingReturnsErrJobNotFound(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	require.ErrorIs(t, CancelJob(context.Background(), db, "nope"), ErrJobNotFound)
+	require.ErrorIs(t, CancelJob(context.Background(), execOf(db), "nope"), ErrJobNotFound)
 }
 
 // jobRowByID reads a whole jobs row. The cancel tests assert on nullable time
@@ -725,7 +724,7 @@ func TestCancelJobTerminalJobIsRefused(t *testing.T) {
 				ID: "j-terminal", Kind: "k", State: string(state), FinalizedAt: &finalized,
 			})
 
-			require.ErrorIs(t, CancelJob(ctx, db, "j-terminal"), ErrJobTerminal)
+			require.ErrorIs(t, CancelJob(ctx, execOf(db), "j-terminal"), ErrJobTerminal)
 
 			row := jobRowByID(t, db, "j-terminal")
 			assert.Equal(t, string(state), row.State, "a terminal job keeps its recorded outcome")
@@ -757,7 +756,7 @@ func TestCancelJobActiveJobMovesToCancelled(t *testing.T) {
 				ID: "j-active", Kind: "k", State: string(state), LeasedUntil: &leased,
 			})
 
-			require.NoError(t, CancelJob(ctx, db, "j-active"))
+			require.NoError(t, CancelJob(ctx, execOf(db), "j-active"))
 
 			row := jobRowByID(t, db, "j-active")
 			assert.Equal(t, string(StateCancelled), row.State)
@@ -778,7 +777,7 @@ func TestCancelJobSoftDeletedReturnsErrJobNotFound(t *testing.T) {
 
 	// A soft-deleted job is invisible to the guarded update and to the classifying
 	// count alike, so it reads as missing rather than terminal.
-	require.ErrorIs(t, CancelJob(ctx, db, "j-gone"), ErrJobNotFound)
+	require.ErrorIs(t, CancelJob(ctx, execOf(db), "j-gone"), ErrJobNotFound)
 }
 
 func TestSetPeriodicActiveToggles(t *testing.T) {
@@ -786,16 +785,16 @@ func TestSetPeriodicActiveToggles(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "p", Kind: "k", Every: time.Minute, Active: true}))
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "p", Kind: "k", Every: time.Minute, Active: true}))
 
-	require.NoError(t, SetPeriodicActive(ctx, db, "p", false))
-	views, err := ListPeriodics(ctx, db)
+	require.NoError(t, SetPeriodicActive(ctx, execOf(db), "p", false))
+	views, err := ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	assert.False(t, views[0].Active, "the schedule is deactivated but preserved")
 
-	require.NoError(t, SetPeriodicActive(ctx, db, "p", true))
-	views, err = ListPeriodics(ctx, db)
+	require.NoError(t, SetPeriodicActive(ctx, execOf(db), "p", true))
+	views, err = ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.True(t, views[0].Active, "the schedule is reactivated")
 }
@@ -803,7 +802,7 @@ func TestSetPeriodicActiveToggles(t *testing.T) {
 func TestSetPeriodicActiveMissingReturnsErrPeriodicNotFound(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	require.ErrorIs(t, SetPeriodicActive(context.Background(), db, "nope", false), ErrPeriodicNotFound)
+	require.ErrorIs(t, SetPeriodicActive(context.Background(), execOf(db), "nope", false), ErrPeriodicNotFound)
 }
 
 func TestDeletePeriodicRemoves(t *testing.T) {
@@ -811,10 +810,10 @@ func TestDeletePeriodicRemoves(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "p", Kind: "k", Every: time.Minute, Active: true}))
-	require.NoError(t, DeletePeriodic(ctx, db, "p"))
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "p", Kind: "k", Every: time.Minute, Active: true}))
+	require.NoError(t, DeletePeriodic(ctx, execOf(db), "p"))
 
-	views, err := ListPeriodics(ctx, db)
+	views, err := ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, views, "the schedule is removed")
 }
@@ -822,7 +821,7 @@ func TestDeletePeriodicRemoves(t *testing.T) {
 func TestDeletePeriodicMissingReturnsErrPeriodicNotFound(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	require.ErrorIs(t, DeletePeriodic(context.Background(), db, "nope"), ErrPeriodicNotFound)
+	require.ErrorIs(t, DeletePeriodic(context.Background(), execOf(db), "nope"), ErrPeriodicNotFound)
 }
 
 // utcHours returns each time's hour in UTC.
@@ -931,17 +930,17 @@ func TestPeriodicViewReportsPauseZoneAndLastJob(t *testing.T) {
 		{Slug: "plain", Kind: "test.plain", Cron: "0 6 * * *", Active: true},
 		{Slug: "every", Kind: "test.every", Every: time.Minute, Active: true},
 	} {
-		require.NoError(t, UpsertPeriodic(ctx, db, spec))
+		require.NoError(t, UpsertPeriodic(ctx, execOf(db), spec))
 	}
 	operator := Actor{Type: ActorUser, ID: "ops-1", Reason: "provider outage", Source: "api"}
-	require.NoError(t, PausePeriodic(WithActor(ctx, operator), db, "zoned"))
-	jobID, err := TriggerPeriodic(ctx, NewClient(db), "zoned")
+	require.NoError(t, PausePeriodic(WithActor(ctx, operator), execOf(db), "zoned"))
+	jobID, err := TriggerPeriodic(ctx, NewClient(execOf(db)), "zoned")
 	require.NoError(t, err)
-	n, err := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db)}).Tick(clockCtx(context.Background(), models.NewFixedClock(t0.Add(time.Minute))))
+	n, err := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db))}).Tick(clockCtx(context.Background(), models.NewFixedClock(t0.Add(time.Minute))))
 	require.NoError(t, err)
 	require.Equal(t, 1, n, "every fires")
 
-	views, err := ListPeriodics(ctx, db)
+	views, err := ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	bySlug := make(map[string]PeriodicView, len(views))
 	for _, v := range views {
@@ -974,8 +973,8 @@ func TestPeriodicViewReportsPauseZoneAndLastJob(t *testing.T) {
 		assert.NotContains(t, string(raw), `"`+key+`"`)
 	}
 
-	require.NoError(t, ResumePeriodic(ctx, db, "zoned"))
-	views, err = ListPeriodics(ctx, db)
+	require.NoError(t, ResumePeriodic(ctx, execOf(db), "zoned"))
+	views, err = ListPeriodics(ctx, execOf(db))
 	require.NoError(t, err)
 	for _, v := range views {
 		assert.Nil(t, v.PausedBy, "%s: a resumed schedule names no one", v.Slug)

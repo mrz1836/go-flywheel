@@ -30,7 +30,7 @@ func TestInstallIndexesReportsDriftByDefaultPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	driftRuntimeIndexPG(t, db, "jobs_state", `CREATE INDEX jobs_state ON jobs (state)`)
 
-	err := InstallIndexes(ctx, db)
+	err := InstallIndexes(ctx, execOf(db))
 	require.ErrorIs(t, err, ErrIndexDrift)
 
 	var drift *IndexDriftError
@@ -49,10 +49,10 @@ func TestInstallIndexesReconcilesDriftPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	driftRuntimeIndexPG(t, db, "jobs_state", `CREATE INDEX jobs_state ON jobs (state)`)
 
-	require.ErrorIs(t, InstallIndexes(ctx, db), ErrIndexDrift)
-	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Reconcile: true}))
+	require.ErrorIs(t, InstallIndexes(ctx, execOf(db)), ErrIndexDrift)
+	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Reconcile: true}))
 
-	drift, err := InspectIndexes(ctx, db)
+	drift, err := InspectIndexes(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "reconcile brings jobs_state back to the runtime's partial definition")
 }
@@ -71,10 +71,10 @@ func TestReconcileKeepsAUniqueIndexEnforcingPostgres(t *testing.T) {
 	// runtime declares it partial on unique_key IS NOT NULL).
 	driftRuntimeIndexPG(t, db, "jobs_unique_key",
 		`CREATE UNIQUE INDEX jobs_unique_key ON jobs (unique_key) WHERE unique_key IS NOT NULL AND state IS NOT NULL`)
-	require.ErrorIs(t, InstallIndexes(ctx, db), ErrIndexDrift)
+	require.ErrorIs(t, InstallIndexes(ctx, execOf(db)), ErrIndexDrift)
 
-	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Reconcile: true}))
-	drift, err := InspectIndexes(ctx, db)
+	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Reconcile: true}))
+	drift, err := InspectIndexes(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift)
 

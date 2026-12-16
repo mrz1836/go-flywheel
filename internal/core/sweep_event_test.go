@@ -45,7 +45,7 @@ func sweepEventSuite(t *testing.T, db *gorm.DB, wrap func(Driver) Driver) {
 	t.Helper()
 	d := driverForTest(t, db)
 	rec := &sweepRecorder{}
-	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: wrap(d), Observer: rec})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: wrap(d), Observer: rec})
 	ctx := context.Background()
 
 	seedCrashJob(t, db, "swept-last", "sweep-last", 1)
@@ -114,7 +114,7 @@ func TestSweepEventNamesEachReclaimedJob(t *testing.T) {
 		db := newDB(t)
 		rec := &sweepRecorder{}
 		s := newSchedulerCfg(t, SchedulerConfig{
-			DB: db, Client: NewClient(db), Driver: &opaqueSweepDriver{Driver: noGraceSQLiteDriver(db), reclaimed: 2}, Observer: rec,
+			DB: execOf(db), Client: NewClient(execOf(db)), Driver: &opaqueSweepDriver{Driver: noGraceSQLiteDriver(db), reclaimed: 2}, Observer: rec,
 		})
 		n, err := s.Sweep(context.Background())
 		require.NoError(t, err)

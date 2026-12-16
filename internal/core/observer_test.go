@@ -132,7 +132,7 @@ func TestObserverReceivesClaimStartFinishOnSuccess(t *testing.T) {
 	r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.Observer = obs })
 	ctx := context.Background()
 
-	id, err := Insert(ctx, NewClient(db), successArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), successArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)
@@ -166,7 +166,7 @@ func TestObserverOnRetryFiresForTransientError(t *testing.T) {
 	r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.Observer = obs })
 	ctx := context.Background()
 
-	id, err := Insert(ctx, NewClient(db), retryArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), retryArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)
@@ -198,7 +198,7 @@ func TestObserverOnFinishReportsADiscardWhenTheBudgetIsSpent(t *testing.T) {
 	r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.Observer = obs })
 	ctx := context.Background()
 
-	id, err := Insert(ctx, NewClient(db), retryArgs{V: "x"}, InsertOpts{MaxAttempts: 2})
+	id, err := Insert(ctx, NewClient(execOf(db)), retryArgs{V: "x"}, InsertOpts{MaxAttempts: 2})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)
@@ -233,7 +233,7 @@ func TestObserverOnFinishForADiscardedUnknownKindHasNoStart(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	id, err := Insert(ctx, NewClient(db), successArgs{V: "orphan"}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(execOf(db)), successArgs{V: "orphan"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)

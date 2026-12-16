@@ -66,7 +66,7 @@ func TestAdoptReportsIncompatibleDifferences(t *testing.T) {
 		{Table: "jobs", Column: "kind", Kind: SchemaDriftNullability, Expected: "NOT NULL", Found: "NULL"},
 		{Table: "jobs", Column: "priority", Kind: SchemaDriftType, Expected: "INTEGER", Found: "TEXT"},
 	})
-	version, err := SchemaVersion(ctx, db)
+	version, err := SchemaVersion(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Zero(t, version, "nothing is stamped")
 }
@@ -90,11 +90,11 @@ func TestAdoptionConvergesAfterAPartialRun(t *testing.T) {
 	finishes, _ := want.table("job_run_finishes")
 	require.NoError(t, db.Exec(createTableDDL(DialectSQLite, finishes, gapTypes(DialectSQLite, nil))).Error)
 
-	require.NoError(t, Migrate(db))
-	version, err := SchemaVersion(ctx, db)
+	require.NoError(t, Migrate(execOf(db)))
+	version, err := SchemaVersion(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Equal(t, 1, version)
-	drift, err := InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})
+	drift, err := InspectSchemaWithOptions(ctx, execOf(db), InspectSchemaOpts{Strict: true})
 	require.NoError(t, err)
 	assert.Empty(t, drift, "the second run added what the first left out, exactly as the files declare it")
 }
@@ -117,7 +117,7 @@ func TestMigrateWhileRunnerDrainsSQLite(t *testing.T) {
 	open := func() *gorm.DB {
 		dsn := "file:" + dir + "/flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)" +
 			"&_pragma=synchronous(NORMAL)&_txlock=immediate"
-		db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+		db, err := openGORM(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 		require.NoError(t, err)
 		t.Cleanup(func() {
 			if sqlDB, err := db.DB(); err == nil {
@@ -129,7 +129,7 @@ func TestMigrateWhileRunnerDrainsSQLite(t *testing.T) {
 	runnerDB, migrateDB := open(), open()
 	ctx := t.Context()
 	installEarlierReleaseByAutoMigrate(t, runnerDB)
-	version, err := SchemaVersion(ctx, runnerDB)
+	version, err := SchemaVersion(ctx, execOf(runnerDB))
 	require.NoError(t, err)
 	require.Zero(t, version, "the database starts unversioned")
 
@@ -138,7 +138,7 @@ func TestMigrateWhileRunnerDrainsSQLite(t *testing.T) {
 	for i := range items {
 		items[i] = BatchItem{Kind: "adopt.drain", Args: fmt.Appendf(nil, `{"n":%d}`, i)}
 	}
-	res, err := InsertMany(ctx, NewClient(runnerDB), items, BatchOpts{})
+	res, err := InsertMany(ctx, NewClient(execOf(runnerDB)), items, BatchOpts{})
 	require.NoError(t, err)
 	require.Len(t, res.IDs, jobs)
 
@@ -151,7 +151,7 @@ func TestMigrateWhileRunnerDrainsSQLite(t *testing.T) {
 	go func() {
 		var errs []error
 		for range 50 {
-			if err := Migrate(migrateDB); err != nil {
+			if err := Migrate(execOf(migrateDB)); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -179,20 +179,20 @@ func TestSchemaVersion(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db := newBareSQLite(t)
-	version, err := SchemaVersion(ctx, db)
+	version, err := SchemaVersion(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Zero(t, version, "no version table")
 
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(execOf(db)))
 	files, err := schemaFiles(DialectSQLite)
 	require.NoError(t, err)
-	version, err = SchemaVersion(ctx, db)
+	version, err = SchemaVersion(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Equal(t, len(files), version)
 
 	require.NoError(t, db.Exec(`INSERT INTO job_schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`,
 		9999, "9999_a_later_release.sql", strings.Repeat("0", 64), time.Now().UTC()).Error)
-	version, err = SchemaVersion(ctx, db)
+	version, err = SchemaVersion(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Equal(t, 9999, version)
 
@@ -221,7 +221,7 @@ func assertAdoptAutoMigrateDatabase(t *testing.T, db *gorm.DB, log *boundLog, fi
 	t.Helper()
 	ctx := t.Context()
 	installEarlierReleaseByAutoMigrate(t, db)
-	_, err := Enqueue(ctx, NewClient(db), "adopt.kind", []byte(`{"n":1}`), InsertOpts{})
+	_, err := Enqueue(ctx, NewClient(execOf(db)), "adopt.kind", []byte(`{"n":1}`), InsertOpts{})
 	require.NoError(t, err)
 	writeLegacyHistory(t, db, "adopt-old", "adopt.kind", StateSucceeded, time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC))
 	rowsBefore := tableSnapshot(t, db)
@@ -230,7 +230,7 @@ func assertAdoptAutoMigrateDatabase(t *testing.T, db *gorm.DB, log *boundLog, fi
 	log.take()
 
 	before := time.Now()
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(execOf(db)))
 	after := time.Now()
 
 	writes := statementsLike(log.take(), schemaWriteRe)
@@ -242,7 +242,7 @@ func assertAdoptAutoMigrateDatabase(t *testing.T, db *gorm.DB, log *boundLog, fi
 	}
 	assertSchemaVersions(t, db, d, baseline, before, after)
 
-	require.NoError(t, Migrate(files))
+	require.NoError(t, Migrate(execOf(files)))
 	want, err := readSchemaCatalog(ctx, bridgeOf(t, files), runtimeTables())
 	require.NoError(t, err)
 	got, err := readSchemaCatalog(ctx, bridgeOf(t, db), runtimeTables())
@@ -270,15 +270,15 @@ func assertAdoptOlderReleaseDatabase(t *testing.T, db, documented *gorm.DB, dial
 	due := time.Now().UTC().Truncate(time.Second).Add(-30 * time.Second)
 	writeLegacyPeriodic(t, db, "legacy-schedule", "legacy.periodic", due)
 
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(execOf(db)))
 
-	version, err := SchemaVersion(ctx, db)
+	version, err := SchemaVersion(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Equal(t, 1, version)
-	drift, err := InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})
+	drift, err := InspectSchemaWithOptions(ctx, execOf(db), InspectSchemaOpts{Strict: true})
 	require.NoError(t, err)
 	assert.Empty(t, drift, "adoption added every column exactly as the files declare it")
-	idx, err := InspectIndexes(ctx, db)
+	idx, err := InspectIndexes(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, idx)
 
@@ -299,17 +299,17 @@ func assertAdoptOlderReleaseDatabase(t *testing.T, db, documented *gorm.DB, dial
 		canonicalTables(d, tablesOf(want.tableNames(), adopted)),
 		"adoption adds what the guide's upgrade DDL adds")
 
-	n, err := BackfillRunFinishes(ctx, db)
+	n, err := BackfillRunFinishes(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, n, "one finish-log entry per old finished run")
-	res, err := Stats(ctx, db, StatsParams{From: at.Add(-time.Hour), To: at.Add(time.Hour)})
+	res, err := Stats(ctx, execOf(db), StatsParams{From: at.Add(-time.Hour), To: at.Add(time.Hour)})
 	require.NoError(t, err)
 	require.Len(t, res.Kinds, 1)
 	assert.EqualValues(t, 2, res.Kinds[0].Attempts)
 	assert.EqualValues(t, 1, res.Kinds[0].Succeeded)
 	assert.EqualValues(t, 1, res.Kinds[0].Discarded)
 
-	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: driverForTest(t, db)})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db)})
 	require.NoError(t, s.checkSchema(ctx))
 	fired, err := s.Tick(clockCtx(ctx, models.NewFixedClock(due.Add(time.Second))))
 	require.NoError(t, err)
@@ -322,7 +322,7 @@ func assertAdoptOlderReleaseDatabase(t *testing.T, db, documented *gorm.DB, dial
 // changes anything.
 func assertMigrateRefuses(t *testing.T, db *gorm.DB, log *boundLog, want []SchemaDrift) {
 	t.Helper()
-	err := Migrate(db)
+	err := Migrate(execOf(db))
 	require.ErrorIs(t, err, ErrSchemaIncompatible)
 	var incompatible *SchemaIncompatibleError
 	require.ErrorAs(t, err, &incompatible)
@@ -339,10 +339,10 @@ func assertMigrateRefuses(t *testing.T, db *gorm.DB, log *boundLog, want []Schem
 // probes the column check once sent per table.
 func assertMigrateFastPathIsReadOnly(t *testing.T, db *gorm.DB, log *boundLog) {
 	t.Helper()
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(execOf(db)))
 	log.take()
 
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(execOf(db)))
 	sent := log.take()
 	require.NotEmpty(t, sent, "the recorder sees the second Migrate")
 	assert.Empty(t, queriesOf(statementsLike(sent, schemaWriteRe)), "no DDL and no write")

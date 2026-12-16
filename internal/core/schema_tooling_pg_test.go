@@ -24,14 +24,14 @@ func TestNestedLockTimeoutLastsUntilTheOuterCommitPostgres(t *testing.T) {
 
 	// A storage parameter that drifted gives Migrate a step to run.
 	require.NoError(t, db.Exec(`ALTER TABLE jobs RESET (fillfactor)`).Error)
-	drift, err := InspectStorageParameters(ctx, db)
+	drift, err := InspectStorageParameters(ctx, execOf(db))
 	require.NoError(t, err)
 	require.NotEmpty(t, drift, "the reset is drift")
 
 	tx := db.Begin()
 	require.NoError(t, tx.Error)
 	t.Cleanup(func() { tx.Rollback() })
-	require.NoError(t, MigrateWithOptions(tx, MigrateOpts{LockTimeout: 1500 * time.Millisecond}))
+	require.NoError(t, MigrateWithOptions(execOf(tx), MigrateOpts{LockTimeout: 1500 * time.Millisecond}))
 
 	var inside string
 	require.NoError(t, tx.Raw(`SHOW lock_timeout`).Scan(&inside).Error)
@@ -47,7 +47,7 @@ func TestNestedLockTimeoutLastsUntilTheOuterCommitPostgres(t *testing.T) {
 	require.NoError(t, conn.QueryRowContext(ctx, `SHOW lock_timeout`).Scan(&after))
 	assert.Equal(t, "0", after, "nothing of it reaches a connection after the commit")
 
-	drift, err = InspectStorageParameters(ctx, db)
+	drift, err = InspectStorageParameters(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "the step committed with the caller's transaction")
 }
@@ -67,7 +67,7 @@ func TestInspectIndexesReadsExtraIndexesByNamePostgres(t *testing.T) {
 	pick := extras[:2]
 	opts := InspectIndexOpts{ExtraIndexes: pick}
 
-	drift, err := InspectIndexesWithOptions(ctx, db, opts)
+	drift, err := InspectIndexesWithOptions(ctx, execOf(db), opts)
 	require.NoError(t, err)
 	require.Len(t, drift, 2, "both extras are absent")
 	for i, d := range drift {
@@ -75,13 +75,13 @@ func TestInspectIndexesReadsExtraIndexesByNamePostgres(t *testing.T) {
 		assert.Empty(t, d.Installed, "an absent index has no installed definition")
 	}
 
-	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: pick}))
-	drift, err = InspectIndexesWithOptions(ctx, db, opts)
+	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: pick}))
+	drift, err = InspectIndexesWithOptions(ctx, execOf(db), opts)
 	require.NoError(t, err)
 	assert.Empty(t, drift, "both extras are installed as declared")
 
 	require.NoError(t, db.Exec(`DROP INDEX `+pick[1].Name).Error)
-	drift, err = InspectIndexesWithOptions(ctx, db, opts)
+	drift, err = InspectIndexesWithOptions(ctx, execOf(db), opts)
 	require.NoError(t, err)
 	require.Len(t, drift, 1)
 	assert.Equal(t, pick[1].Name, drift[0].Name)
@@ -111,7 +111,7 @@ func TestInspectStorageParametersOnATableWithoutOptionsPostgres(t *testing.T) {
 			WHERE n.nspname = current_schema() AND c.relname = 'jobs'`).Scan(&raw).Error)
 		require.Nil(t, raw, "the table has no reloptions at all")
 
-		drift, err := InspectStorageParameters(ctx, db)
+		drift, err := InspectStorageParameters(ctx, execOf(db))
 		require.NoError(t, err)
 		require.NotEmpty(t, drift)
 		for _, d := range drift {
@@ -124,7 +124,7 @@ func TestInspectStorageParametersOnATableWithoutOptionsPostgres(t *testing.T) {
 		t.Parallel()
 		db := NewPostgresIsolatedDB(t)
 		require.NoError(t, db.Exec(`DROP TABLE jobs CASCADE`).Error)
-		drift, err := InspectStorageParameters(ctx, db)
+		drift, err := InspectStorageParameters(ctx, execOf(db))
 		require.NoError(t, err)
 		require.NotEmpty(t, drift)
 		for _, d := range drift {

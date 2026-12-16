@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // TestInsertManyInsertsAllRowsInInputOrderPostgres is A1 on Postgres: every row
@@ -20,7 +19,7 @@ import (
 func TestInsertManyInsertsAllRowsInInputOrderPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	ctx := context.Background()
 
 	const n = 2500
@@ -65,14 +64,14 @@ func TestInsertManyHonorsCallerTransactionPostgres(t *testing.T) {
 	t.Run("uncommitted rows are invisible to another connection, then commit reveals all", func(t *testing.T) {
 		t.Parallel()
 		db := NewPostgresIsolatedDB(t)
-		c := NewClient(db)
+		c := NewClient(execOf(db))
 
 		// Read from a second pool connection while the domain transaction is still
 		// open. Under READ COMMITTED it sees only committed rows, so the batch's
 		// uncommitted rows must not appear — this is the orphaned-job check.
 		var seenMidTx int64 = -1
 		err := db.Transaction(func(tx *gorm.DB) error {
-			res, e := InsertMany(ctx, c, items, BatchOpts{Tx: tx})
+			res, e := InsertMany(ctx, c, items, BatchOpts{Exec: execOf(tx)})
 			if e != nil {
 				return e
 			}
@@ -90,11 +89,11 @@ func TestInsertManyHonorsCallerTransactionPostgres(t *testing.T) {
 	t.Run("rolled-back caller transaction leaves nothing", func(t *testing.T) {
 		t.Parallel()
 		db := NewPostgresIsolatedDB(t)
-		c := NewClient(db)
+		c := NewClient(execOf(db))
 
 		errRollback := errors.New("roll back the domain txn")
 		err := db.Transaction(func(tx *gorm.DB) error {
-			res, e := InsertMany(ctx, c, items, BatchOpts{Tx: tx})
+			res, e := InsertMany(ctx, c, items, BatchOpts{Exec: execOf(tx)})
 			require.NoError(t, e)
 			require.Equal(t, len(items), res.Inserted)
 			return errRollback
@@ -113,7 +112,7 @@ func TestInsertManyHonorsCallerTransactionPostgres(t *testing.T) {
 func TestInsertManyReportsPartialProgressPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	ctx := context.Background()
 
 	items := batchItems(250) // chunks of 100: [0,99] [100,199] [200,249]
@@ -144,7 +143,7 @@ func TestInsertManyReportsPartialProgressPostgres(t *testing.T) {
 func TestInsertManySkipsDuplicatesPerRowPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 	ctx := context.Background()
 
 	const (
@@ -211,33 +210,4 @@ func TestInsertManyIntraBatchDuplicatesNameTheSiblingThatLandedPostgres(t *testi
 func TestInsertManyTxNamesHoldersOnTheCallersTransactionPostgres(t *testing.T) {
 	t.Parallel()
 	assertInsertManyTxNamesHolders(t, NewPostgresIsolatedDB(t))
-}
-
-// TestConflictChunkRowsAffectedIsUnusableForCountingPostgres is the RowsAffected
-// characterization gate on Postgres — the second dialect where a chunk written
-// through GORM's Create could not say which rows landed, which is why the chunk
-// reads its RETURNING ids instead.
-func TestConflictChunkRowsAffectedIsUnusableForCountingPostgres(t *testing.T) {
-	t.Parallel()
-	db := NewPostgresIsolatedDB(t)
-	ctx := context.Background()
-
-	existing := buildRow(ctx, "k", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
-	require.NoError(t, db.Create(&existing).Error)
-
-	rows := []jobRow{
-		buildRow(ctx, "k", []byte(`{}`), InsertOpts{}),
-		buildRow(ctx, "k", []byte(`{}`), InsertOpts{UniqueKey: "dup"}),
-		buildRow(ctx, "k", []byte(`{}`), InsertOpts{}),
-	}
-	res := db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&rows)
-	require.NoError(t, res.Error)
-
-	assert.EqualValues(t, len(rows), res.RowsAffected,
-		"RowsAffected is pinned to len(chunk) by GORM's RETURNING write-back on Postgres too, so it cannot "+
-			"tell a skipped row from a landed one")
-
-	var count int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "k").Count(&count).Error)
-	assert.EqualValues(t, 3, count) // existing + 2 that landed
 }

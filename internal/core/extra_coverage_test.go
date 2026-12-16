@@ -10,7 +10,6 @@ import (
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -94,7 +93,7 @@ func TestInsertSurfacesNonDuplicateDBError(t *testing.T) {
 	db := newDB(t)
 	closeDB(t, db)
 
-	_, err := Insert(context.Background(), NewClient(db), successArgs{V: "x"}, InsertOpts{})
+	_, err := Insert(context.Background(), NewClient(execOf(db)), successArgs{V: "x"}, InsertOpts{})
 	require.Error(t, err, "a non-duplicate insert failure is surfaced")
 	assert.NotErrorIs(t, err, ErrAlreadyEnqueued)
 }
@@ -106,7 +105,7 @@ func TestInsertSurfacesNonDuplicateDBError(t *testing.T) {
 func TestSQLiteDequeueSurfacesSelectError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	closeDB(t, db)
 
 	_, err := d.Dequeue(context.Background(), []string{"default"}, AnyClass, true, 5, time.Second)
@@ -119,13 +118,13 @@ func TestSQLiteDequeueSurfacesSelectError(t *testing.T) {
 func TestSQLiteDequeueSurfacesRowConversionError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	ctx := context.Background()
 
 	// Seed a claimable row whose tags blob cannot decode to []string.
 	seedJob(t, db, jobRow{
 		ID: "bad-tags", Kind: "k", State: string(StateAvailable),
-		ScheduledAt: time.Now().Add(-time.Minute), Tags: datatypes.JSON(`"not-an-array"`),
+		ScheduledAt: time.Now().Add(-time.Minute), Tags: jsonText(`"not-an-array"`),
 	})
 
 	_, err := d.Dequeue(ctx, []string{"default"}, AnyClass, true, 5, time.Second)
@@ -142,7 +141,7 @@ func TestSQLiteDequeueSurfacesRowConversionError(t *testing.T) {
 func TestFinalizeSurfacesLoadStubError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	require.NoError(t, db.Migrator().DropTable(&jobRunRow{}), "drop job_runs so the stub load fails")
 
 	raw := RawJob{ID: "job-x", Attempt: 1, MaxAttempts: 5}
@@ -156,7 +155,7 @@ func TestFinalizeSurfacesLoadStubError(t *testing.T) {
 func TestFinalizeSurfacesAdvanceError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	ctx := context.Background()
 
 	raw := RawJob{ID: "job-a", Attempt: 1, MaxAttempts: 5}
@@ -175,7 +174,7 @@ func TestFinalizeSurfacesAdvanceError(t *testing.T) {
 func TestFinalizeRecordsErrorPayload(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	ctx := context.Background()
 
 	// The token matches the seeded row's, so this exercises the finalize that
@@ -203,12 +202,12 @@ func TestFinalizeRecordsErrorPayload(t *testing.T) {
 func TestInsertChildSurfacesMarshalError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	ctx := context.Background()
 
 	fu := FollowUp{Kind: "k", Args: make(chan int)} // a channel cannot marshal
-	err := d.db.Transaction(func(tx *gorm.DB) error {
-		return d.InsertChild(ctx, tx, fu, "parent")
+	err := db.Transaction(func(tx *gorm.DB) error {
+		return d.InsertChild(ctx, execOf(tx), fu, "parent")
 	})
 	require.Error(t, err, "an unmarshalable follow-up arg surfaces an error")
 }
@@ -219,11 +218,11 @@ func TestInsertChildSurfacesMarshalError(t *testing.T) {
 func TestInsertChildSurfacesNonDuplicateError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	closeDB(t, db)
 
 	fu := FollowUp{Kind: "k", Args: map[string]any{"n": 1}}
-	err := d.InsertChild(context.Background(), db, fu, "parent")
+	err := d.InsertChild(context.Background(), execOf(db), fu, "parent")
 	require.Error(t, err, "a non-duplicate child insert failure is surfaced")
 	assert.NotErrorIs(t, err, ErrAlreadyEnqueued)
 }
@@ -233,12 +232,11 @@ func TestInsertChildSurfacesNonDuplicateError(t *testing.T) {
 func TestInsertFollowUpsPropagatesError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
+	d := baseDriver{db: execOf(db)}
 	closeDB(t, db)
-	ex, err := bridgeGORM(db)
-	require.NoError(t, err)
+	ex := execOf(db)
 
-	_, err = d.insertFollowUps(context.Background(), ex,
+	_, err := d.insertFollowUps(context.Background(), ex,
 		[]FollowUp{{Kind: "k", Args: map[string]any{}}}, "parent", nil)
 	require.Error(t, err, "a follow-up insert failure aborts and is returned")
 }
@@ -251,7 +249,7 @@ func TestInsertFollowUpsPropagatesError(t *testing.T) {
 func TestSweepSurfacesCrashStubError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 
 	past := time.Now().Add(-time.Hour)
 	seedJob(t, db, jobRow{
@@ -274,7 +272,7 @@ func TestSampleQueueHealthSurfacesError(t *testing.T) {
 	db := newDB(t)
 	closeDB(t, db)
 
-	_, err := SampleQueueHealth(context.Background(), db)
+	_, err := SampleQueueHealth(context.Background(), execOf(db))
 	require.Error(t, err, "a closed DB surfaces a queue-health read error")
 }
 
@@ -292,7 +290,7 @@ func TestSampleQueueHealthOldestReadyAge(t *testing.T) {
 		ScheduledAt: now.Add(-10 * time.Minute),
 	})
 
-	qh, err := SampleQueueHealth(ctx, db)
+	qh, err := SampleQueueHealth(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, qh.Ready)
 	assert.Equal(t, 10*time.Minute, qh.OldestReadyAge, "the lag is the age of the oldest ready job")
@@ -315,7 +313,7 @@ func TestRecentFailuresSurfacesRunsQueryError(t *testing.T) {
 	})
 	require.NoError(t, db.Migrator().DropTable(&jobRunRow{}), "drop job_runs so only the runs read fails")
 
-	_, err := RecentFailures(context.Background(), db, RecentFailuresParams{Since: now.Add(-time.Hour)})
+	_, err := RecentFailures(context.Background(), execOf(db), RecentFailuresParams{Since: now.Add(-time.Hour)})
 	require.ErrorContains(t, err, "recent failures runs", "the runs read failure is surfaced")
 }
 
@@ -328,7 +326,7 @@ func TestMigrateSurfacesErrorsOnClosedDB(t *testing.T) {
 	db := newBareSQLite(t)
 	closeDB(t, db)
 
-	require.Error(t, Migrate(db), "Migrate against a closed DB surfaces an error")
+	require.Error(t, Migrate(execOf(db)), "Migrate against a closed DB surfaces an error")
 }
 
 // --- read.go ListJobs error branch ------------------------------------------
@@ -339,7 +337,7 @@ func TestListJobsSurfacesDBError(t *testing.T) {
 	db := newDB(t)
 	closeDB(t, db)
 
-	_, err := ListJobs(context.Background(), db, ListJobsParams{State: "available", Kind: "k", Limit: 5})
+	_, err := ListJobs(context.Background(), execOf(db), ListJobsParams{State: "available", Kind: "k", Limit: 5})
 	require.Error(t, err, "a closed DB surfaces a list-jobs error")
 }
 
@@ -385,7 +383,7 @@ func TestDeleteFinishedJobsSurfacesFindError(t *testing.T) {
 	db := newDB(t)
 	require.NoError(t, db.Migrator().DropTable(&jobRow{}), "drop jobs so the id find fails")
 
-	_, err := DeleteFinishedJobs(context.Background(), db, time.Now())
+	_, err := DeleteFinishedJobs(context.Background(), execOf(db), time.Now())
 	require.ErrorContains(t, err, "find finished jobs", "a find failure surfaces a retention error")
 }
 
@@ -402,7 +400,7 @@ func TestDeleteFinishedJobsSurfacesRunDeleteError(t *testing.T) {
 	seedFinished(t, db, "old-done", StateSucceeded, fin)
 	require.NoError(t, db.Migrator().DropTable(&jobRunRow{}), "drop job_runs so the run delete fails")
 
-	_, err := DeleteFinishedJobs(context.Background(), db, now)
+	_, err := DeleteFinishedJobs(context.Background(), execOf(db), now)
 	require.Error(t, err, "a failed run delete after ids are found surfaces an error")
 }
 
@@ -432,7 +430,7 @@ func TestUpsertPeriodicSurfacesLoadError(t *testing.T) {
 	db := newDB(t)
 	closeDB(t, db)
 
-	err := UpsertPeriodic(context.Background(), db, PeriodicSpec{Slug: "s", Kind: "k", Every: time.Minute})
+	err := UpsertPeriodic(context.Background(), execOf(db), PeriodicSpec{Slug: "s", Kind: "k", Every: time.Minute})
 	require.Error(t, err, "a closed DB surfaces the periodic load error")
 }
 
@@ -450,7 +448,7 @@ func TestInsertPeriodicSurfacesCreateError(t *testing.T) {
 	sqlDB.SetMaxOpenConns(1)
 	require.NoError(t, db.Exec(`PRAGMA query_only = ON`).Error)
 
-	err = UpsertPeriodic(context.Background(), db, PeriodicSpec{Slug: "s", Kind: "k", Every: time.Minute})
+	err = UpsertPeriodic(context.Background(), execOf(db), PeriodicSpec{Slug: "s", Kind: "k", Every: time.Minute})
 	require.ErrorContains(t, err, "insert periodic", "a create failure on a fresh slug is surfaced")
 }
 
@@ -466,10 +464,10 @@ func TestUpdatePeriodicSurfacesUpdateError(t *testing.T) {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "s", Kind: "k", Every: time.Minute, Active: true}))
+	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "s", Kind: "k", Every: time.Minute, Active: true}))
 	require.NoError(t, db.Exec(`PRAGMA query_only = ON`).Error)
 
-	err = UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "s", Kind: "k2", Every: 2 * time.Minute, Active: true})
+	err = UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "s", Kind: "k2", Every: 2 * time.Minute, Active: true})
 	require.ErrorContains(t, err, "update periodic", "a failed reconcile UPDATE is surfaced")
 }
 
@@ -481,12 +479,12 @@ func TestPeriodicWritersSurfaceDBErrors(t *testing.T) {
 	closeDB(t, db)
 	ctx := context.Background()
 
-	assert.Error(t, SetPeriodicActive(ctx, db, "s", true), "SetPeriodicActive surfaces a DB error")
-	assert.Error(t, DeletePeriodic(ctx, db, "s"), "DeletePeriodic surfaces a DB error")
-	_, listErr := ListPeriodics(ctx, db)
+	assert.Error(t, SetPeriodicActive(ctx, execOf(db), "s", true), "SetPeriodicActive surfaces a DB error")
+	assert.Error(t, DeletePeriodic(ctx, execOf(db), "s"), "DeletePeriodic surfaces a DB error")
+	_, listErr := ListPeriodics(ctx, execOf(db))
 	assert.Error(t, listErr, "ListPeriodics surfaces a DB error")
-	assert.Error(t, RetryJob(ctx, db, "id"), "RetryJob surfaces a DB error")
-	assert.Error(t, CancelJob(ctx, db, "id"), "CancelJob surfaces a DB error")
+	assert.Error(t, RetryJob(ctx, execOf(db), "id"), "RetryJob surfaces a DB error")
+	assert.Error(t, CancelJob(ctx, execOf(db), "id"), "CancelJob surfaces a DB error")
 }
 
 // TestPeriodicWritersReturnNotFound proves the by-slug/id writers return their
@@ -496,10 +494,10 @@ func TestPeriodicWritersReturnNotFound(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 
-	assert.ErrorIs(t, SetPeriodicActive(ctx, db, "missing", true), ErrPeriodicNotFound)
-	assert.ErrorIs(t, DeletePeriodic(ctx, db, "missing"), ErrPeriodicNotFound)
-	assert.ErrorIs(t, RetryJob(ctx, db, "missing"), ErrJobNotFound)
-	assert.ErrorIs(t, CancelJob(ctx, db, "missing"), ErrJobNotFound)
+	assert.ErrorIs(t, SetPeriodicActive(ctx, execOf(db), "missing", true), ErrPeriodicNotFound)
+	assert.ErrorIs(t, DeletePeriodic(ctx, execOf(db), "missing"), ErrPeriodicNotFound)
+	assert.ErrorIs(t, RetryJob(ctx, execOf(db), "missing"), ErrJobNotFound)
+	assert.ErrorIs(t, CancelJob(ctx, execOf(db), "missing"), ErrJobNotFound)
 }
 
 // TestCancelJobSurfacesClassificationReadError drives the error branch of the
@@ -525,12 +523,12 @@ func TestCancelJobSurfacesClassificationReadError(t *testing.T) {
 
 	// Assert the write still works first, so a passing result cannot come from the
 	// UPDATE failing instead of the classifying read.
-	require.NoError(t, CancelJob(ctx, db, "j-active"))
+	require.NoError(t, CancelJob(ctx, execOf(db), "j-active"))
 
 	// The job is now terminal, so the second cancel must classify its miss from
 	// the lock read — which is the read that now fails.
 	failLockRead.Store(true)
-	err := CancelJob(ctx, db, "j-active")
+	err := CancelJob(ctx, execOf(db), "j-active")
 	require.ErrorIs(t, err, errQuery)
 	assert.NotErrorIs(t, err, ErrJobTerminal, "a failed classification is not a verdict")
 }
@@ -565,7 +563,7 @@ func TestSchedulerFireSurfacesAdvanceError(t *testing.T) {
 	secs := 60
 	def := jobPeriodicRow{
 		ID: models.NewID(), Slug: "due", Kind: "cov.k", Queue: "periodic",
-		ArgsTemplate: datatypes.JSON("{}"), NextRunAt: now.Add(-time.Hour),
+		ArgsTemplate: jsonText("{}"), NextRunAt: now.Add(-time.Hour),
 		IntervalSeconds: &secs, IsActive: new(true),
 	}
 	_, err := sched.fire(ctx, def, now)
@@ -584,7 +582,7 @@ func TestSchedulerFireSurfacesCronBucketError(t *testing.T) {
 	bad := "not a cron"
 	def := jobPeriodicRow{
 		ID: models.NewID(), Slug: "c", Kind: "cov.k", Queue: "periodic",
-		ArgsTemplate: datatypes.JSON("{}"), NextRunAt: now.Add(-time.Hour),
+		ArgsTemplate: jsonText("{}"), NextRunAt: now.Add(-time.Hour),
 		CronExpr: &bad, IsActive: new(true),
 	}
 	_, err := sched.fire(ctx, def, now)
@@ -609,7 +607,7 @@ func TestSchedulerFireSurfacesEnqueueError(t *testing.T) {
 	secs := 60
 	def := jobPeriodicRow{
 		ID: models.NewID(), Slug: "due", Kind: "cov.k", Queue: "periodic",
-		ArgsTemplate: datatypes.JSON("{}"), NextRunAt: now.Add(-time.Hour),
+		ArgsTemplate: jsonText("{}"), NextRunAt: now.Add(-time.Hour),
 		IntervalSeconds: &secs, IsActive: new(true),
 	}
 	_, err = sched.fire(ctx, def, now)
@@ -644,7 +642,7 @@ func TestEnqueueBucketCollisionIsNoOp(t *testing.T) {
 
 	def := jobPeriodicRow{
 		Slug: "dup", Kind: "cov.k", Queue: "periodic",
-		ArgsTemplate: datatypes.JSON("{}"), NextRunAt: now,
+		ArgsTemplate: jsonText("{}"), NextRunAt: now,
 	}
 	bucket := now.Truncate(time.Second)
 
@@ -669,7 +667,7 @@ func TestEnqueueBucketSurfacesInsertError(t *testing.T) {
 	sched := newScheduler(t, db)
 	closeDB(t, db)
 
-	def := jobPeriodicRow{Slug: "s", Kind: "cov.k", Queue: "periodic", ArgsTemplate: datatypes.JSON("{}")}
+	def := jobPeriodicRow{Slug: "s", Kind: "cov.k", Queue: "periodic", ArgsTemplate: jsonText("{}")}
 	_, _, err := sched.enqueueBucket(ctx, def, now)
 	require.Error(t, err, "a non-collision insert failure is surfaced")
 }
@@ -701,7 +699,7 @@ func TestRunUntilIdleSurfacesPendingCountError(t *testing.T) {
 	fd := &fakeDriver{} // serves an empty batch, claims nothing
 	r := newFakeRunner(t, fd, 1)
 	tightenPollLadder(r)
-	closeDB(t, r.cfg.DB)
+	closeDB(t, gormOf(r.cfg.DB))
 
 	err := r.RunUntilIdle(context.Background())
 	require.Error(t, err, "a persistently failing pendingCount stops the drain loop")
@@ -721,7 +719,7 @@ func TestRunUntilIdleStopsWhenContextCancelledDuringWait(t *testing.T) {
 	// A pending job scheduled an hour out is never claimable, so RunUntilIdle
 	// enters its wait-and-retry branch where the cancel lands.
 	future := time.Now().Add(time.Hour)
-	_, err := Insert(context.Background(), NewClient(db), successArgs{V: "x"}, InsertOpts{ScheduleAt: &future})
+	_, err := Insert(context.Background(), NewClient(execOf(db)), successArgs{V: "x"}, InsertOpts{ScheduleAt: &future})
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -756,16 +754,16 @@ func TestNoopObserverMethodsAreInert(t *testing.T) {
 func TestInsertChildInsertsAndDeduplicates(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := NewSQLiteDriver(execOf(db))
 	ctx := context.Background()
 
 	fu := FollowUp{Kind: "child", Args: map[string]int{"i": 1}, UniqueKey: "child-key"}
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		return d.InsertChild(ctx, tx, fu, "parent")
+		return d.InsertChild(ctx, execOf(tx), fu, "parent")
 	}), "the first child inserts cleanly")
 
 	err := db.Transaction(func(tx *gorm.DB) error {
-		return d.InsertChild(ctx, tx, fu, "parent")
+		return d.InsertChild(ctx, execOf(tx), fu, "parent")
 	})
 	require.ErrorIs(t, err, ErrAlreadyEnqueued, "a unique_key collision reads as already-enqueued, not a raw db error")
 

@@ -17,7 +17,7 @@ import (
 type adapterTx struct {
 	opts          InsertOpts
 	batch         BatchOpts
-	seed          RunSeed
+	seedDB        Executor
 	write         func(ctx context.Context, id string) error
 	commit        func() error
 	rollback      func() error
@@ -39,15 +39,15 @@ func createDomainTable(t *testing.T, db *gorm.DB) {
 	require.NoError(t, db.Exec("CREATE TABLE IF NOT EXISTS "+domainTable+" (id TEXT PRIMARY KEY)").Error)
 }
 
-// gormAdapter joins a GORM transaction through InsertOpts.Tx.
+// gormAdapter joins a GORM transaction through its wrapped connection (execOf).
 func gormAdapter(db *gorm.DB) adapter {
 	return adapter{"gorm tx", func(t *testing.T) adapterTx {
 		tx := db.Begin()
 		require.NoError(t, tx.Error)
 		return adapterTx{
-			opts:  InsertOpts{Tx: tx},
-			batch: BatchOpts{Tx: tx},
-			seed:  RunSeed{Tx: tx},
+			opts:   InsertOpts{Exec: execOf(tx)},
+			batch:  BatchOpts{Exec: execOf(tx)},
+			seedDB: execOf(tx),
 			write: func(ctx context.Context, id string) error {
 				return tx.WithContext(ctx).Exec("INSERT INTO "+domainTable+" (id) VALUES (?)", id).Error
 			},
@@ -67,9 +67,9 @@ func sqlAdapter(db *gorm.DB) adapter {
 		require.NoError(t, err)
 		ex := WrapSQL(tx, WithDialect(DialectOfDB(sqlDB)))
 		return adapterTx{
-			opts:  InsertOpts{Exec: ex},
-			batch: BatchOpts{Exec: ex},
-			seed:  RunSeed{Exec: ex},
+			opts:   InsertOpts{Exec: ex},
+			batch:  BatchOpts{Exec: ex},
+			seedDB: ex,
 			write: func(ctx context.Context, id string) error {
 				_, err := tx.ExecContext(ctx, rebindFor(DialectOfDB(sqlDB), "INSERT INTO "+domainTable+" (id) VALUES ($1)"), id)
 				return err
@@ -88,9 +88,9 @@ func sqlPoolAdapter(db *gorm.DB) adapter {
 		require.NoError(t, err)
 		ex := WrapSQL(sqlDB)
 		return adapterTx{
-			opts:  InsertOpts{Exec: ex},
-			batch: BatchOpts{Exec: ex},
-			seed:  RunSeed{Exec: ex},
+			opts:   InsertOpts{Exec: ex},
+			batch:  BatchOpts{Exec: ex},
+			seedDB: ex,
 			write: func(ctx context.Context, id string) error {
 				_, err := sqlDB.ExecContext(ctx, rebindFor(DialectOfDB(sqlDB), "INSERT INTO "+domainTable+" (id) VALUES ($1)"), id)
 				return err
@@ -123,7 +123,7 @@ func assertInsertJoinsCallerTransaction(t *testing.T, db *gorm.DB, adapters []ad
 	t.Helper()
 	ctx := context.Background()
 	createDomainTable(t, db)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	for _, a := range adapters {
 		t.Run(a.name+"/commit", func(t *testing.T) {
@@ -161,7 +161,7 @@ func assertCollisionIsIdenticalOnEveryAdapter(t *testing.T, db *gorm.DB, adapter
 	t.Helper()
 	ctx := context.Background()
 	createDomainTable(t, db)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	n := 0
 	for _, a := range adapters {
@@ -182,7 +182,7 @@ func assertCollisionIsIdenticalOnEveryAdapter(t *testing.T, db *gorm.DB, adapter
 
 					tx := a.begin(t)
 					opts := kc.opts(suffix)
-					opts.Exec, opts.Tx = tx.opts.Exec, tx.opts.Tx
+					opts.Exec = tx.opts.Exec
 					_, collision := Enqueue(ctx, c, "dup", []byte(`{}`), opts)
 					requireHolder(t, collision, holder, kc.key(suffix))
 
@@ -212,7 +212,7 @@ func assertInsertManyJoinsCallerTransaction(t *testing.T, db *gorm.DB, adapters 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	createDomainTable(t, db)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	for _, a := range adapters {
 		for _, commit := range []bool{true, false} {
@@ -261,7 +261,7 @@ func assertSeedRunOnExecutor(t *testing.T, db *gorm.DB, adapters []adapter) {
 	defer cancel()
 	createDomainTable(t, db)
 	require.NoError(t, db.Exec("CREATE TABLE "+hostRunsTable+" (id TEXT PRIMARY KEY, job_run_id TEXT REFERENCES job_runs (id))").Error)
-	c := NewClient(db)
+	c := NewClient(execOf(db))
 
 	for _, a := range adapters {
 		t.Run(a.name, func(t *testing.T) {
@@ -273,14 +273,13 @@ func assertSeedRunOnExecutor(t *testing.T, db *gorm.DB, adapters []adapter) {
 			jobID, err := Enqueue(ctx, c, kind, []byte(`{}`), tx.opts)
 			require.NoError(t, err)
 			finished := time.Now().UTC()
-			seed := tx.seed
-			seed.JobID, seed.Attempt, seed.ExecutorID = jobID, 1, "exec-1"
+			seed := RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1"}
 			seed.StartedAt, seed.FinishedAt = finished.Add(-time.Second), &finished
-			runID, err := SeedRun(ctx, nil, seed)
+			runID, err := SeedRun(ctx, tx.seedDB, seed)
 			if err != nil {
 				_ = tx.rollback()
 			}
-			require.NoError(t, err, "SeedRun needs no db when the seed names its executor or transaction")
+			require.NoError(t, err, "SeedRun writes on the transaction it is handed as its db")
 			require.NoError(t, tx.write(ctx, runID))
 			require.NoError(t, tx.commit())
 
@@ -295,9 +294,8 @@ func assertSeedRunOnExecutor(t *testing.T, db *gorm.DB, adapters []adapter) {
 			}
 
 			again := a.begin(t)
-			dup := again.seed
-			dup.JobID, dup.Attempt, dup.ExecutorID = jobID, 1, "exec-2"
-			_, err = SeedRun(ctx, nil, dup)
+			dup := RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-2"}
+			_, err = SeedRun(ctx, again.seedDB, dup)
 			require.NoError(t, again.rollback())
 			assert.ErrorIs(t, err, ErrRunAlreadyRecorded)
 		})

@@ -36,7 +36,7 @@ func TestRunLogsRequireTheirTable(t *testing.T) {
 		db := newDB(t)
 		require.NoError(t, db.Exec("DROP TABLE job_run_logs").Error)
 		ctx := context.Background()
-		id, err := Enqueue(ctx, NewClient(db), "stats.write", []byte(`{}`), InsertOpts{})
+		id, err := Enqueue(ctx, NewClient(execOf(db)), "stats.write", []byte(`{}`), InsertOpts{})
 		require.NoError(t, err)
 
 		err = rwRunner(t, db, NewRegistry(), func(c *RunnerConfig) {
@@ -56,7 +56,7 @@ func TestRunLogsRequireTheirTable(t *testing.T) {
 		defer cancel()
 
 		err := newSchedulerCfg(t, SchedulerConfig{
-			DB: db, Client: NewClient(db), RetentionMaxAge: 30 * 24 * time.Hour,
+			DB: execOf(db), Client: NewClient(execOf(db)), RetentionMaxAge: 30 * 24 * time.Hour,
 		}).Run(ctx)
 		require.ErrorIs(t, err, ErrSchemaOutdated)
 		assert.Contains(t, err.Error(), "job_run_logs (table)", "its retention deletes a job's lines with its runs")
@@ -70,12 +70,12 @@ func TestRunLogsRequireTheirTable(t *testing.T) {
 		reg := NewRegistry()
 		Register[statsWriteArgs](reg, statsWriteWorker{})
 		ctx := context.Background()
-		id, err := Insert(ctx, NewClient(db), statsWriteArgs{}, InsertOpts{})
+		id, err := Insert(ctx, NewClient(execOf(db)), statsWriteArgs{}, InsertOpts{})
 		require.NoError(t, err)
 
 		require.NoError(t, rwRunner(t, db, reg).RunUntilIdle(ctx), "no capture: the table is never written")
 		assert.Equal(t, string(StateSucceeded), jobState(t, db, id))
-		s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), AuditRetention: time.Hour})
+		s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), AuditRetention: time.Hour})
 		require.NoError(t, s.checkSchema(ctx), "no RetentionMaxAge: no job is deleted, so no line is either")
 	})
 }
