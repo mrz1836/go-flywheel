@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"sort"
@@ -9,7 +10,6 @@ import (
 
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // QueueInfo is one queue's depth, whether an operator has paused it, and its
@@ -60,27 +60,19 @@ func PauseQueue(ctx context.Context, db *gorm.DB, queue string) error {
 	if queue == "" {
 		return newValidationError("queue", "is required")
 	}
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = gormTx(ctx, db, func(ex Executor) error {
 		now := models.ClockFrom(ctx).Now(ctx).UTC()
-		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "queue"}}, DoNothing: true}).
-			Create(&jobQueueRow{Queue: queue, UpdatedAt: now}).Error; err != nil {
+		if err := insertQueueRow(ctx, ex, queue, now); err != nil {
 			return err
 		}
-		res := tx.Model(&jobQueueRow{}).Where("queue = ? AND paused_at IS NULL", queue).Updates(map[string]any{
+		changed, err := updateQueueRow(ctx, ex, queue, "paused_at IS NULL", map[string]any{
 			"paused_at":      now,
 			"paused_by_type": string(actor.Type),
 			"paused_by_id":   actor.ID,
 			"paused_reason":  actor.Reason,
 			"updated_at":     now,
 		})
-		if res.Error != nil {
-			return res.Error
-		}
-		if res.RowsAffected == 0 {
-			return nil
-		}
-		ex, err := bridgeGORM(tx)
-		if err != nil {
+		if err != nil || changed == 0 {
 			return err
 		}
 		return recordAudit(ctx, ex, actor, now,
@@ -114,23 +106,16 @@ func ResumeQueue(ctx context.Context, db *gorm.DB, queue string) error {
 	if queue == "" {
 		return newValidationError("queue", "is required")
 	}
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = gormTx(ctx, db, func(ex Executor) error {
 		now := models.ClockFrom(ctx).Now(ctx).UTC()
-		res := tx.Model(&jobQueueRow{}).Where("queue = ? AND paused_at IS NOT NULL", queue).Updates(map[string]any{
+		changed, err := updateQueueRow(ctx, ex, queue, "paused_at IS NOT NULL", map[string]any{
 			"paused_at":      nil,
 			"paused_by_type": "",
 			"paused_by_id":   "",
 			"paused_reason":  "",
 			"updated_at":     now,
 		})
-		if res.Error != nil {
-			return res.Error
-		}
-		if res.RowsAffected == 0 {
-			return nil
-		}
-		ex, err := bridgeGORM(tx)
-		if err != nil {
+		if err != nil || changed == 0 {
 			return err
 		}
 		return recordAudit(ctx, ex, actor, now,
@@ -182,35 +167,31 @@ func SetQueueConcurrency(ctx context.Context, db *gorm.DB, queue string, n *int)
 	if n != nil && *n < 1 {
 		return newValidationError("max_concurrency", "must be at least 1")
 	}
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = gormTx(ctx, db, func(ex Executor) error {
 		now := models.ClockFrom(ctx).Now(ctx).UTC()
 		if n != nil {
-			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "queue"}}, DoNothing: true}).
-				Create(&jobQueueRow{Queue: queue, UpdatedAt: now}).Error; err != nil {
+			if err := insertQueueRow(ctx, ex, queue, now); err != nil {
 				return err
 			}
 		}
-		q := quietMissing(tx).Model(&jobQueueRow{}).Select("queue", "max_concurrency").Where("queue = ?", queue)
-		if tx.Name() == "postgres" {
-			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		q := lockQueueCapSQL
+		if dialectOf(ex) == DialectPostgres {
+			q += " FOR UPDATE"
 		}
-		var row jobQueueRow
-		if err := q.Take(&row).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil // no row and no cap to set: nothing to clear
-			}
+		var (
+			name   string
+			before *int
+		)
+		switch err := ex.QueryRow(ctx, q, queue).Scan(&name, &before); {
+		case errors.Is(err, sql.ErrNoRows):
+			return nil // no row and no cap to set: nothing to clear
+		case err != nil:
 			return err
 		}
-		before := row.MaxConcurrency
 		if (before == nil) == (n == nil) && (n == nil || *before == *n) {
 			return nil
 		}
-		if err := tx.Model(&jobQueueRow{}).Where("queue = ?", queue).
-			Updates(map[string]any{"max_concurrency": n, "updated_at": now}).Error; err != nil {
-			return err
-		}
-		ex, err := bridgeGORM(tx)
-		if err != nil {
+		if _, err := updateQueueRow(ctx, ex, queue, "", map[string]any{"max_concurrency": n, "updated_at": now}); err != nil {
 			return err
 		}
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
@@ -241,8 +222,12 @@ func ListQueues(ctx context.Context, db *gorm.DB) ([]QueueInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: ListQueues: %w", err)
 	}
-	var rows []jobQueueRow
-	if err := db.WithContext(ctx).Order("queue").Find(&rows).Error; err != nil {
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: ListQueues: %w", err)
+	}
+	rows, err := queryQueueRows(ctx, ex)
+	if err != nil {
 		return nil, fmt.Errorf("flywheel: ListQueues: queue state: %w", err)
 	}
 
@@ -272,4 +257,66 @@ func ListQueues(ctx context.Context, db *gorm.DB) ([]QueueInfo, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Queue < out[j].Queue })
 	return out, nil
+}
+
+// The statements on job_queues. The table has no soft delete.
+const (
+	// insertQueueRowSQL creates a queue's row unless it has one, with the
+	// values GORM's Create wrote for a new row: no pause, no cap, the actor
+	// columns empty, and updated_at $2.
+	insertQueueRowSQL = `INSERT INTO job_queues (queue, paused_at, paused_by_type, paused_by_id, paused_reason, ` +
+		`updated_at, max_concurrency) VALUES ($1, NULL, '', '', '', $2, NULL) ON CONFLICT (queue) DO NOTHING`
+	// lockQueueCapSQL reads a queue's cap; PostgreSQL appends FOR UPDATE.
+	lockQueueCapSQL = `SELECT queue, max_concurrency FROM job_queues WHERE queue = $1 LIMIT 1`
+	// listQueuesSQL reads every queue row, every column named, by name.
+	listQueuesSQL = `SELECT queue, paused_at, paused_by_type, paused_by_id, paused_reason, updated_at, ` +
+		`max_concurrency FROM job_queues ORDER BY queue`
+)
+
+// insertQueueRow creates queue's job_queues row, on ex, unless it has one. A
+// zero now is stamped with the handle's NowFunc (gormNow), as GORM's Create
+// filled a zero UpdatedAt.
+func insertQueueRow(ctx context.Context, ex Executor, queue string, now time.Time) error {
+	if now.IsZero() {
+		now = gormNow(ex)
+	}
+	_, err := ex.Exec(ctx, insertQueueRowSQL, queue, now)
+	return err
+}
+
+// updateQueueRow writes upd to queue's row, on ex, when it also matches guard
+// (none when empty), and reports how many rows it changed. Every caller's upd
+// sets updated_at itself.
+func updateQueueRow(ctx context.Context, ex Executor, queue, guard string, upd map[string]any) (int64, error) {
+	var a sqlArgs
+	q := "UPDATE job_queues SET " + setList(&a, upd) + " WHERE queue = " + a.bind(queue)
+	if guard != "" {
+		q += " AND " + guard
+	}
+	return ex.Exec(ctx, q, a.vals...)
+}
+
+// queryQueueRows reads every job_queues row, by name, on ex.
+func queryQueueRows(ctx context.Context, ex Executor) ([]jobQueueRow, error) {
+	rows, err := ex.Query(ctx, listQueuesSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		out []jobQueueRow
+		r   jobQueueRow
+	)
+	dest := []any{&r.Queue, &r.PausedAt, &r.PausedByType, &r.PausedByID, &r.PausedReason, &r.UpdatedAt, &r.MaxConcurrency}
+	for rows.Next() {
+		r = jobQueueRow{}
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
