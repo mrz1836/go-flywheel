@@ -50,7 +50,7 @@ func TestSearchPathIsolatesTwoInstallsPostgres(t *testing.T) {
 
 	// While a migration of one schema holds its lock, a migration of the other
 	// runs at once.
-	require.NoError(t, withMigrationLock(ctx, a, func(*gorm.DB) error {
+	require.NoError(t, withMigrationLock(ctx, bridgeOf(t, a), func(Executor) error {
 		assert.False(t, migrationLockFree(t, a), "the first schema's lock is held")
 		return migrateWithin(t, b, MigrateOpts{}, 30*time.Second)
 	}), "a migration of the second schema does not wait for the first's lock")

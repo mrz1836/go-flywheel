@@ -289,7 +289,11 @@ func InstallIndexesWithOptions(ctx context.Context, db *gorm.DB, opts IndexOpts)
 	if db == nil {
 		return fmt.Errorf("flywheel: InstallIndexes: db is nil")
 	}
-	if err := applyIndexes(ctx, db, opts); err != nil {
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return fmt.Errorf("flywheel: InstallIndexes: %w", err)
+	}
+	if err := applyIndexes(ctx, ex, opts); err != nil {
 		return fmt.Errorf("flywheel: InstallIndexes: %w", err)
 	}
 	return nil
@@ -311,19 +315,20 @@ func InstallIndexesWithOptions(ctx context.Context, db *gorm.DB, opts IndexOpts)
 // opts.ExtraIndexes follow IndexSet's entries through the same steps, so a
 // host's extra index is created, repaired, and reconciled by the same rules; a
 // name that collides is refused before any statement runs.
-func applyIndexes(ctx context.Context, db *gorm.DB, opts IndexOpts) error {
-	set, err := IndexSet(db.Name())
+func applyIndexes(ctx context.Context, ex Executor, opts IndexOpts) error {
+	dialect := dialectOf(ex)
+	set, err := IndexSet(string(dialect))
 	if err != nil {
 		return err
 	}
 	if err := checkExtraIndexes(set, opts.ExtraIndexes); err != nil {
 		return err
 	}
-	drift, err := inspectIndexes(ctx, db, set, opts.ExtraIndexes)
+	drift, err := inspectIndexes(ctx, ex, set, opts.ExtraIndexes)
 	if err != nil {
 		return err
 	}
-	concurrent := opts.Concurrently && db.Name() == "postgres"
+	concurrent := opts.Concurrently && dialect == DialectPostgres
 	kinds := make(map[string]IndexKind, len(set)+len(opts.ExtraIndexes))
 	for _, idx := range append(slices.Clone(set), opts.ExtraIndexes...) {
 		kinds[idx.Name] = idx.Kind
@@ -337,23 +342,23 @@ func applyIndexes(ctx context.Context, db *gorm.DB, opts IndexOpts) error {
 			// and loses no data, so unlike a drift rebuild it needs no opt-in. It runs
 			// after the desired-set entries above, so any covering replacement is
 			// created before its predecessor is dropped.
-			if err := db.WithContext(ctx).Exec(`DROP INDEX IF EXISTS ` + quoteIndexIdent(d.Name)).Error; err != nil {
+			if _, err := ex.Exec(ctx, `DROP INDEX IF EXISTS `+quoteIndexIdent(d.Name)); err != nil {
 				return fmt.Errorf("drop retired index %s: %w", d.Name, err)
 			}
 		case d.Installed == "":
 			// Absent: a first install, not drift. Create it. inspectIndexes preserves
 			// IndexSet order, so absent indexes are created in that order.
-			if err := createIndex(ctx, db, d.Expected, concurrent, opts.LockTimeout); err != nil {
+			if err := createIndex(ctx, ex, d.Expected, concurrent, opts.LockTimeout); err != nil {
 				return fmt.Errorf("create index %s: %w", d.Name, err)
 			}
 		case d.Invalid && concurrent && kinds[d.Name] == IndexPerformance:
 			// The leftover of a failed concurrent build. It serves no query, so
 			// replacing it concurrently gives up nothing and blocks no writer.
-			if err := repairInvalidIndex(ctx, db, d); err != nil {
+			if err := repairInvalidIndex(ctx, ex, d); err != nil {
 				return err
 			}
 		case opts.Reconcile:
-			if err := reconcileIndex(ctx, db, d, opts.LockTimeout); err != nil {
+			if err := reconcileIndex(ctx, ex, d, opts.LockTimeout); err != nil {
 				return err
 			}
 		default:
@@ -372,15 +377,15 @@ func applyIndexes(ctx context.Context, db *gorm.DB, opts IndexOpts) error {
 // keeps the lock for the whole rebuild — so a correctness-bearing unique index is
 // never briefly absent and no duplicate slips through the window between drop and
 // create.
-func reconcileIndex(ctx context.Context, db *gorm.DB, d IndexDrift, lockTimeout time.Duration) error {
-	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := setLocalLockTimeout(tx, lockTimeout); err != nil {
+func reconcileIndex(ctx context.Context, ex Executor, d IndexDrift, lockTimeout time.Duration) error {
+	return inTx(ctx, ex, func(tx Executor) error {
+		if err := setLocalLockTimeout(ctx, tx, lockTimeout); err != nil {
 			return fmt.Errorf("reconcile index %s: %w", d.Name, err)
 		}
-		if err := tx.Exec(`DROP INDEX ` + quoteIndexIdent(d.Name)).Error; err != nil {
+		if _, err := tx.Exec(ctx, `DROP INDEX `+quoteIndexIdent(d.Name)); err != nil {
 			return fmt.Errorf("reconcile index %s: drop: %w", d.Name, err)
 		}
-		if err := tx.Exec(d.Expected).Error; err != nil {
+		if _, err := tx.Exec(ctx, d.Expected); err != nil {
 			return fmt.Errorf("reconcile index %s: create: %w", d.Name, err)
 		}
 		return nil
@@ -391,18 +396,21 @@ func reconcileIndex(ctx context.Context, db *gorm.DB, d IndexDrift, lockTimeout 
 // statement, because CREATE INDEX CONCURRENTLY refuses to run inside a
 // transaction block; a plain build runs inside a transaction only when a lock
 // timeout must be scoped to it with SET LOCAL.
-func createIndex(ctx context.Context, db *gorm.DB, ddl string, concurrent bool, lockTimeout time.Duration) error {
+func createIndex(ctx context.Context, ex Executor, ddl string, concurrent bool, lockTimeout time.Duration) error {
 	if concurrent {
-		return db.WithContext(ctx).Exec(concurrentIndexDDL(ddl)).Error
+		_, err := ex.Exec(ctx, concurrentIndexDDL(ddl))
+		return err
 	}
-	if lockTimeout <= 0 || db.Name() != "postgres" {
-		return db.WithContext(ctx).Exec(ddl).Error
+	if lockTimeout <= 0 || dialectOf(ex) != DialectPostgres {
+		_, err := ex.Exec(ctx, ddl)
+		return err
 	}
-	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := setLocalLockTimeout(tx, lockTimeout); err != nil {
+	return inTx(ctx, ex, func(tx Executor) error {
+		if err := setLocalLockTimeout(ctx, tx, lockTimeout); err != nil {
 			return err
 		}
-		return tx.Exec(ddl).Error
+		_, err := tx.Exec(ctx, ddl)
+		return err
 	})
 }
 
@@ -411,11 +419,11 @@ func createIndex(ctx context.Context, db *gorm.DB, ddl string, concurrent bool, 
 // build. Neither statement may run inside a transaction, so the two are not
 // atomic — which is acceptable only because the caller restricts it to
 // performance indexes, whose brief absence costs plans and no guarantee.
-func repairInvalidIndex(ctx context.Context, db *gorm.DB, d IndexDrift) error {
-	if err := db.WithContext(ctx).Exec(`DROP INDEX CONCURRENTLY IF EXISTS ` + quoteIndexIdent(d.Name)).Error; err != nil {
+func repairInvalidIndex(ctx context.Context, ex Executor, d IndexDrift) error {
+	if _, err := ex.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+quoteIndexIdent(d.Name)); err != nil {
 		return fmt.Errorf("repair invalid index %s: drop: %w", d.Name, err)
 	}
-	if err := db.WithContext(ctx).Exec(concurrentIndexDDL(d.Expected)).Error; err != nil {
+	if _, err := ex.Exec(ctx, concurrentIndexDDL(d.Expected)); err != nil {
 		return fmt.Errorf("repair invalid index %s: create: %w", d.Name, err)
 	}
 	return nil
@@ -438,11 +446,11 @@ func concurrentIndexDDL(ddl string) string {
 // SET cannot take a bind parameter, so the value is formatted in — it is an
 // integer the caller cannot inject through. A non-positive timeout, or SQLite,
 // sets nothing.
-func setLocalLockTimeout(tx *gorm.DB, timeout time.Duration) error {
-	if timeout <= 0 || tx.Name() != "postgres" {
+func setLocalLockTimeout(ctx context.Context, tx Executor, timeout time.Duration) error {
+	if timeout <= 0 || dialectOf(tx) != DialectPostgres {
 		return nil
 	}
-	if err := tx.Exec(lockTimeoutStatement(timeout)).Error; err != nil {
+	if _, err := tx.Exec(ctx, lockTimeoutStatement(timeout)); err != nil {
 		return fmt.Errorf("set lock_timeout: %w", err)
 	}
 	return nil
@@ -530,14 +538,18 @@ func InspectIndexesWithOptions(ctx context.Context, db *gorm.DB, opts InspectInd
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: InspectIndexes: db is nil")
 	}
-	set, err := IndexSet(db.Name())
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: InspectIndexes: %w", err)
+	}
+	set, err := IndexSet(string(dialectOf(ex)))
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: InspectIndexes: %w", err)
 	}
 	if err := checkExtraIndexes(set, opts.ExtraIndexes); err != nil {
 		return nil, fmt.Errorf("flywheel: InspectIndexes: %w", err)
 	}
-	drift, err := inspectIndexes(ctx, db, set, opts.ExtraIndexes)
+	drift, err := inspectIndexes(ctx, ex, set, opts.ExtraIndexes)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: InspectIndexes: %w", err)
 	}
@@ -556,12 +568,12 @@ func InspectIndexesWithOptions(ctx context.Context, db *gorm.DB, opts InspectInd
 //
 // extras are compared after set by the same rules, so their entries follow
 // set's; the caller has refused a colliding name.
-func inspectIndexes(ctx context.Context, db *gorm.DB, set, extras []Index) ([]IndexDrift, error) {
+func inspectIndexes(ctx context.Context, ex Executor, set, extras []Index) ([]IndexDrift, error) {
 	extraNames := make([]string, len(extras))
 	for i, idx := range extras {
 		extraNames[i] = idx.Name
 	}
-	installed, err := readInstalledIndexDefs(ctx, db, extraNames)
+	installed, err := readInstalledIndexDefs(ctx, ex, extraNames)
 	if err != nil {
 		return nil, err
 	}
@@ -609,60 +621,76 @@ type installedIndex struct {
 // perpetually absent; the SQLite branch reads every index and needs no change.
 // It also reads each of extraNames, a host's extra indexes, by name, whatever
 // table it is on.
-func readInstalledIndexDefs(ctx context.Context, db *gorm.DB, extraNames []string) (map[string]installedIndex, error) {
+func readInstalledIndexDefs(ctx context.Context, ex Executor, extraNames []string) (map[string]installedIndex, error) {
 	out := map[string]installedIndex{}
-	switch db.Name() {
-	case "postgres":
-		var rows []struct {
-			Indexname  string
-			Indexdef   string
-			Indisvalid bool
-		}
+	switch d := dialectOf(ex); d {
+	case DialectPostgres:
+		var a sqlArgs
 		tables := `i.tablename IN ('jobs', 'job_runs', 'job_periodics', 'limiter_buckets', 'limiter_holds',
 			                      'job_run_finishes', 'job_stats_hourly', 'job_audit', 'job_error_groups_hourly',
 			                      'job_queue_samples', 'job_nodes', 'job_run_logs')`
-		var args []any
 		if len(extraNames) > 0 {
-			tables = "(" + tables + " OR i.indexname IN ?)"
-			args = append(args, extraNames)
+			tables = "(" + tables + " OR i.indexname IN " + a.bindList(extraNames) + ")"
 		}
-		if err := db.WithContext(ctx).Raw(`
+		err := scanIndexDefs(ctx, ex, out, true, `
 			SELECT i.indexname, i.indexdef, x.indisvalid
 			FROM pg_indexes i
 			JOIN pg_namespace n ON n.nspname = i.schemaname
 			JOIN pg_class c ON c.relname = i.indexname AND c.relnamespace = n.oid
 			JOIN pg_index x ON x.indexrelid = c.oid
 			WHERE i.schemaname = current_schema()
-			  AND `+tables, args...).Scan(&rows).Error; err != nil {
+			  AND `+tables, a.vals...)
+		if err != nil {
 			return nil, fmt.Errorf("read installed index definitions: %w", err)
 		}
-		for _, r := range rows {
-			out[r.Indexname] = installedIndex{def: r.Indexdef, valid: r.Indisvalid}
-		}
-	case "sqlite":
+	case DialectSQLite:
 		// sqlite_master.sql is NULL for the indexes SQLite creates implicitly for a
 		// UNIQUE/PRIMARY KEY constraint; the runtime's are all explicit CREATE
 		// statements, so the IS NOT NULL guard keeps the implicit ones out of the map
 		// rather than mapping a runtime name to an empty definition.
-		var rows []struct {
-			Name string
-			Sql  string
-		}
-		if err := db.WithContext(ctx).Raw(`
+		err := scanIndexDefs(ctx, ex, out, false, `
 			SELECT name, sql FROM sqlite_master
-			WHERE type = 'index' AND sql IS NOT NULL`).Scan(&rows).Error; err != nil {
+			WHERE type = 'index' AND sql IS NOT NULL`)
+		if err != nil {
 			return nil, fmt.Errorf("read installed index definitions: %w", err)
-		}
-		for _, r := range rows {
-			out[r.Name] = installedIndex{def: r.Sql, valid: true}
 		}
 	default:
 		return nil, fmt.Errorf(
 			"flywheel: %w: %q: index inspection requires postgres or sqlite",
-			ErrUnsupportedDialect, db.Name(),
+			ErrUnsupportedDialect, d,
 		)
 	}
 	return out, nil
+}
+
+// scanIndexDefs runs query, whose rows are an index's name and its definition,
+// followed, when readsValid is set, by whether it is valid, and adds each to
+// out. An index whose validity is not read is valid: SQLite has no invalid
+// state.
+func scanIndexDefs(
+	ctx context.Context, ex Executor, out map[string]installedIndex, readsValid bool, query string, args ...any,
+) error {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var name string
+		idx := installedIndex{valid: true}
+		dest := []any{&name, &idx.def}
+		if readsValid {
+			dest = append(dest, &idx.valid)
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return err
+		}
+		out[name] = idx
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return rows.Close()
 }
 
 // index-definition normalization regexes, compiled once.

@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -104,7 +106,11 @@ func InstallStorageParameters(ctx context.Context, db *gorm.DB) error {
 	if db == nil {
 		return fmt.Errorf("flywheel: InstallStorageParameters: db is nil")
 	}
-	if err := applyStorageParameters(ctx, db, 0); err != nil {
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return fmt.Errorf("flywheel: InstallStorageParameters: %w", err)
+	}
+	if err := applyStorageParameters(ctx, ex, 0); err != nil {
 		return fmt.Errorf("flywheel: InstallStorageParameters: %w", err)
 	}
 	return nil
@@ -147,7 +153,11 @@ func InspectStorageParameters(ctx context.Context, db *gorm.DB) ([]StorageParame
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: InspectStorageParameters: db is nil")
 	}
-	set, err := StorageParameterSet(db.Name())
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: InspectStorageParameters: %w", err)
+	}
+	set, err := StorageParameterSet(string(dialectOf(ex)))
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: InspectStorageParameters: %w", err)
 	}
@@ -161,7 +171,7 @@ func InspectStorageParameters(ctx context.Context, db *gorm.DB) ([]StorageParame
 	for _, exp := range storageParameterExpectations(set) {
 		opts, ok := installed[exp.table]
 		if !ok {
-			opts, err = readReloptions(ctx, db, exp.table)
+			opts, err = readReloptions(ctx, ex, exp.table)
 			if err != nil {
 				return nil, fmt.Errorf("flywheel: InspectStorageParameters: %w", err)
 			}
@@ -182,8 +192,8 @@ func InspectStorageParameters(ctx context.Context, db *gorm.DB) ([]StorageParame
 
 // storageParameterCurrent reports whether every setting p declares already holds
 // on its table, by one read of pg_class.
-func storageParameterCurrent(ctx context.Context, db *gorm.DB, p StorageParameter) (bool, error) {
-	installed, err := readReloptions(ctx, db, p.Table)
+func storageParameterCurrent(ctx context.Context, ex Executor, p StorageParameter) (bool, error) {
+	installed, err := readReloptions(ctx, ex, p.Table)
 	if err != nil {
 		return false, err
 	}
@@ -232,14 +242,16 @@ func storageParameterExpectations(set []StorageParameter) []storageParamExpectat
 }
 
 // readReloptions reads a table's storage parameters from pg_class into a
-// name→value map, lower-casing the names. An unset table yields an empty map, so
-// every declared parameter reads as absent rather than as an error.
-func readReloptions(ctx context.Context, db *gorm.DB, table string) (map[string]string, error) {
+// name→value map, lower-casing the names. A table with none set, or no table of
+// that name (no row at all), yields an empty map, so every declared parameter
+// reads as absent rather than as an error.
+func readReloptions(ctx context.Context, ex Executor, table string) (map[string]string, error) {
 	var joined string
-	if err := db.WithContext(ctx).Raw(`
+	err := ex.QueryRow(ctx, `
 		SELECT coalesce(array_to_string(c.reloptions, ','), '')
 		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = current_schema() AND c.relname = ?`, table).Scan(&joined).Error; err != nil {
+		WHERE n.nspname = current_schema() AND c.relname = $1`, table).Scan(&joined)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("read storage parameters on %s: %w", table, err)
 	}
 	out := map[string]string{}
@@ -277,21 +289,22 @@ func normalizeStorageValue(v string) string {
 // running vacuum, and Migrate runs on every `flywheel serve` start: re-applying
 // current values there would queue the start behind autovacuum for no effect.
 // Skipping is still convergent — a drifted value is set, as before.
-func applyStorageParameters(ctx context.Context, db *gorm.DB, lockTimeout time.Duration) error {
-	set, err := StorageParameterSet(db.Name())
+func applyStorageParameters(ctx context.Context, ex Executor, lockTimeout time.Duration) error {
+	set, err := StorageParameterSet(string(dialectOf(ex)))
 	if err != nil {
 		return err
 	}
 	for _, p := range set {
-		current, err := storageParameterCurrent(ctx, db, p)
+		current, err := storageParameterCurrent(ctx, ex, p)
 		if err != nil {
 			return err
 		}
 		if current {
 			continue
 		}
-		if err := withLockTimeout(db.WithContext(ctx), lockTimeout, func(tx *gorm.DB) error {
-			return tx.Exec(p.DDL).Error
+		if err := withLockTimeout(ctx, ex, lockTimeout, func(tx Executor) error {
+			_, err := tx.Exec(ctx, p.DDL)
+			return err
 		}); err != nil {
 			return fmt.Errorf("set storage parameters on %s: %w", p.Table, err)
 		}

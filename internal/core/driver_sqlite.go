@@ -83,14 +83,18 @@ func NewSQLiteDriverWithOptions(db *gorm.DB, opts SQLiteOpts) (Driver, error) {
 // database. foreign_keys and _txlock are warned about (file databases only),
 // never fatal, through logger.
 func checkSQLitePragmas(db *gorm.DB, logger *slog.Logger) error {
-	inMemory, err := verifySQLitePragmas(db)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrSQLitePragma, err)
+	}
+	inMemory, err := verifySQLitePragmas(ex)
 	if err != nil {
 		return err
 	}
 	// An in-memory database is exempt from the warnings: a single writer makes
 	// foreign_keys and _txlock moot.
 	if !inMemory {
-		warnSQLitePragmas(db, logger)
+		warnSQLitePragmas(ex, db.Dialector, logger)
 	}
 	return nil
 }
@@ -102,8 +106,8 @@ func checkSQLitePragmas(db *gorm.DB, logger *slog.Logger) error {
 // connection — a false negative that rejects a working connection is a worse
 // failure than a documented requirement — and neither fires for an in-memory
 // database, where a single writer makes both moot.
-func warnSQLitePragmas(db *gorm.DB, logger *slog.Logger) {
-	if foreignKeys, err := sqlitePragma[int](db, "foreign_keys"); err == nil && foreignKeys == 0 {
+func warnSQLitePragmas(ex Executor, dialector gorm.Dialector, logger *slog.Logger) {
+	if foreignKeys, err := sqlitePragma[int](ex, "foreign_keys"); err == nil && foreignKeys == 0 {
 		logger.Warn(
 			"flywheel: sqlite foreign_keys is off; a host FK onto job_runs will be unenforced (the runtime declares none)",
 		)
@@ -111,7 +115,7 @@ func warnSQLitePragmas(db *gorm.DB, logger *slog.Logger) {
 
 	// _txlock is a DSN parameter PRAGMA cannot report, so it is read off the
 	// dialector when its DSN can be read (sqliteDSN) and skipped otherwise.
-	if dsn, ok := sqliteDSN(db.Dialector); ok && !strings.Contains(strings.ToLower(dsn), "_txlock=immediate") {
+	if dsn, ok := sqliteDSN(dialector); ok && !strings.Contains(strings.ToLower(dsn), "_txlock=immediate") {
 		logger.Warn(
 			"flywheel: sqlite DSN lacks _txlock=immediate; the claim's write lock is taken lazily and can " +
 				"hit SQLITE_BUSY under load — see the embedder checklist in docs/RUNBOOK.md",

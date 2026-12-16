@@ -47,6 +47,8 @@ type (
 	ActorType             = core.ActorType
 	AlreadyEnqueuedError  = core.AlreadyEnqueuedError
 	Beginner              = core.Beginner
+	ConnPinner            = core.ConnPinner
+	PinnedConn            = core.PinnedConn
 	Dialect               = core.Dialect
 	DialectProvider       = core.DialectProvider
 	Executor              = core.Executor

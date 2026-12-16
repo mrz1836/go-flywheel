@@ -1425,7 +1425,7 @@ func NormalizeRunTimestamps(ctx context.Context, db *gorm.DB) (int64, error) {
 		if len(rows) == 0 {
 			return changed, nil
 		}
-		err = gormTx(ctx, db, func(tx Executor) error {
+		err = inTx(ctx, ex, func(tx Executor) error {
 			for i := range rows {
 				var finished any
 				if rows[i].FinishedAt != nil {

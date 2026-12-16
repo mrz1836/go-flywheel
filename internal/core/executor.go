@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strconv"
@@ -100,6 +101,33 @@ type TxExecutor interface {
 	Rollback(ctx context.Context) error
 }
 
+// ConnPinner is the optional Executor capability of a connection pool that can
+// lend one of its connections for a caller's sole use.
+//
+// Migrate uses it on PostgreSQL: it holds the migration's session-level advisory
+// lock on the lent connection and runs every statement there, so two processes
+// migrating one schema at once run one after the other. WrapSQL over a *sql.DB
+// and pgxexec.Wrap over a *pgxpool.Pool implement it. Handed any other executor,
+// Migrate runs without the lock: on a transaction, its caller serializes; on an
+// adapter of your own, implement ConnPinner to get the lock.
+type ConnPinner interface {
+	// PinConn takes one connection from the pool. The caller must Close it.
+	PinConn(ctx context.Context) (PinnedConn, error)
+}
+
+// PinnedConn is one connection a ConnPinner lent. Every statement run through
+// it, and every transaction it begins, uses that connection.
+//
+// Close ends the connection instead of returning it to the pool, so nothing the
+// caller left on its session (a lock, a setting, a cached statement plan)
+// reaches another caller.
+type PinnedConn interface {
+	Executor
+	Beginner
+	// Close ends the connection. Calling it again does nothing.
+	Close(ctx context.Context) error
+}
+
 // dialectOf returns the dialect an executor speaks: its own, else PostgreSQL.
 func dialectOf(e Executor) Dialect {
 	if p, ok := e.(DialectProvider); ok {
@@ -151,7 +179,9 @@ func dialectFromDriverName(name string) Dialect {
 //
 // A *sql.DB or *sql.Conn — anything that can begin a transaction — is also a
 // Beginner, so InsertMany and SeedRun handed one write each chunk, or a run and
-// its finish entry, in a transaction of their own. A *sql.Tx is not.
+// its finish entry, in a transaction of their own. A *sql.Tx is not. Over a
+// *sql.DB it is also a ConnPinner, so Migrate can hold its PostgreSQL lock on
+// one of the pool's connections.
 //
 // The dialect is detected once, here, from the driver of a *sql.DB; any other
 // conn is PostgreSQL unless WithDialect says otherwise. A transaction a Beginner
@@ -171,7 +201,11 @@ func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
 		e.dialect = DialectPostgres
 	}
 	if b, ok := conn.(sqlBeginner); ok {
-		return &sqlPool{sqlExecutor: e, beginner: b}
+		pool := &sqlPool{sqlExecutor: e, beginner: b}
+		if db, ok := conn.(*sql.DB); ok {
+			return &sqlDBPool{sqlPool: pool, db: db}
+		}
+		return pool
 	}
 	return e
 }
@@ -202,6 +236,47 @@ func (p *sqlPool) Begin(ctx context.Context) (TxExecutor, error) {
 		return nil, err
 	}
 	return &sqlTx{sqlExecutor: &sqlExecutor{conn: tx, dialect: p.dialect}, tx: tx}, nil
+}
+
+// sqlDBPool is the database/sql adapter over a *sql.DB: a Beginner that can
+// also lend one of its connections.
+type sqlDBPool struct {
+	*sqlPool
+
+	db *sql.DB
+}
+
+// PinConn implements ConnPinner.
+func (p *sqlDBPool) PinConn(ctx context.Context) (PinnedConn, error) {
+	return pinSQLConn(ctx, p.db, p.dialect)
+}
+
+// pinSQLConn takes one connection from db and wraps it in the dialect d.
+func pinSQLConn(ctx context.Context, db *sql.DB, d Dialect) (PinnedConn, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pool := &sqlPool{sqlExecutor: &sqlExecutor{conn: conn, dialect: d}, beginner: conn}
+	return &sqlPinnedConn{sqlPool: pool, conn: conn}, nil
+}
+
+// sqlPinnedConn is one connection a *sql.DB lent.
+type sqlPinnedConn struct {
+	*sqlPool
+
+	conn *sql.Conn
+}
+
+// Close implements PinnedConn. Returning driver.ErrBadConn from Raw is
+// database/sql's way to close a connection instead of returning it to the
+// pool; a connection already closed has nothing left to do.
+func (p *sqlPinnedConn) Close(context.Context) error {
+	err := p.conn.Raw(func(any) error { return driver.ErrBadConn })
+	if err == nil || errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) {
+		return nil
+	}
+	return err
 }
 
 // sqlTx is a transaction a sqlPool began.
@@ -325,6 +400,16 @@ func (p *gormBridgePool) Begin(ctx context.Context) (TxExecutor, error) {
 		return nil, fmt.Errorf("jobs: the gorm transaction's connection (%T) cannot run plain statements", tx.Statement.ConnPool)
 	}
 	return &gormBridgeTx{gormBridge: gormBridge{sqlExecutor: &sqlExecutor{conn: conn, dialect: p.dialect}, db: tx}}, nil
+}
+
+// PinConn implements ConnPinner: it lends one connection of the handle's
+// database/sql pool, as WrapSQL over that pool does.
+func (p *gormBridgePool) PinConn(ctx context.Context) (PinnedConn, error) {
+	sqlDB, err := p.db.DB()
+	if err != nil {
+		return nil, err
+	}
+	return pinSQLConn(ctx, sqlDB, p.dialect)
 }
 
 // gormBridgeTx is a transaction a gormBridgePool began, ended through GORM.

@@ -208,8 +208,8 @@ func installEarlierReleaseByAutoMigrate(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := t.Context()
 	installFrozenTables(t, db, "automigrate")
-	require.NoError(t, applyStorageParameters(ctx, db, 0))
-	require.NoError(t, applyIndexes(ctx, db, IndexOpts{}))
+	require.NoError(t, applyStorageParameters(ctx, bridgeOf(t, db), 0))
+	require.NoError(t, applyIndexes(ctx, bridgeOf(t, db), IndexOpts{}))
 }
 
 // assertAdoptAutoMigrateDatabase adopts db, built the way earlier releases built
