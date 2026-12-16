@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"slices"
 	"sync"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -44,10 +45,12 @@ func (c *statementCapture) QueryRowContext(ctx context.Context, query string, ar
 	return c.ConnPool.QueryRowContext(ctx, query, args...)
 }
 
-// recordedStatement is one statement a statementLog saw, with its bind values.
+// recordedStatement is one statement a statementLog saw, with its bind values
+// and when it was sent.
 type recordedStatement struct {
 	query string
 	args  []any
+	at    time.Time
 }
 
 // statementRecord is the statements a statementLog and the transactions it
@@ -61,7 +64,7 @@ type statementRecord struct {
 func (r *statementRecord) add(query string, args []any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.statements = append(r.statements, recordedStatement{query: query, args: args})
+	r.statements = append(r.statements, recordedStatement{query: query, args: args, at: time.Now()})
 }
 
 // all returns every statement recorded, in order.
