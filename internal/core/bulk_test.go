@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mrz1836/go-flywheel/internal/stmthook"
 	"github.com/mrz1836/go-foundation/ctxutil"
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/assert"
@@ -544,19 +545,18 @@ func TestBulkApplyRefusesMoreThanMaxJobs(t *testing.T) {
 		// changes, as a concurrent enqueue would.
 		var grown atomic.Bool
 		late := bulkID(50)
-		require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:grow_selection",
-			func(tx *gorm.DB) {
-				if grown.Swap(true) {
-					return
-				}
-				row := jobRow{
-					ID: late, Kind: "k", Queue: "q", State: string(StateAvailable), MaxAttempts: 5,
-					CreatedAt: bulkDay, UpdatedAt: bulkDay, ScheduledAt: bulkDay, Args: []byte("{}"),
-				}
-				if err := tx.Session(&gorm.Session{NewDB: true}).Create(&row).Error; err != nil {
-					_ = tx.AddError(err)
-				}
-			}))
+		hookStatements(t, db, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
+			if sqlVerb(query) != "UPDATE" || grown.Swap(true) {
+				return nil
+			}
+			row := jobRow{
+				ID: late, Kind: "k", Queue: "q", State: string(StateAvailable), MaxAttempts: 5,
+				CreatedAt: bulkDay, UpdatedAt: bulkDay, ScheduledAt: bulkDay, Args: []byte("{}"),
+			}
+			insert := db.Session(&gorm.Session{DryRun: true}).Create(&row).Statement
+			_, err := stmthook.Conn(ctx).ExecContext(ctx, insert.SQL.String(), insert.Vars...)
+			return err
+		}})
 
 		res, err := BulkJobs(ctx, db, BulkSpec{Query: byKind, Action: BulkCancel, MaxJobs: 10, BatchSize: 5})
 		require.ErrorIs(t, err, ErrBulkTooLarge)

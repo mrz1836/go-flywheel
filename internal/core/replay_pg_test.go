@@ -449,7 +449,7 @@ func replayLosesAKeyDeadlock(t *testing.T) bool {
 // can probe jobs_unique_active_key under a generic plan, the plan a cached
 // prepared statement settles on, where only literals prove a partial index's
 // predicate. It explains the two statements the replay actually sends, recorded
-// as GORM built them, with the sequential scan disabled.
+// as they were sent, with the sequential scan disabled.
 func TestReplayHolderLookupReachesTheActiveKeyIndexPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)

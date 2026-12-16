@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/mrz1836/go-flywheel/internal/stmthook"
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -694,17 +696,7 @@ func assertReplayUpdateRechecksTheActiveKey(t *testing.T, db *gorm.DB) {
 	seedKeyedJob(t, db, "P-1", "leaf", "P", StateDiscarded, "K")
 	seedKeyedJob(t, db, "P-2", "leaf", "P", StateDiscarded, "")
 
-	var fired atomic.Bool
-	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:take_key",
-		func(tx *gorm.DB) {
-			if fired.Swap(true) {
-				return
-			}
-			if _, err := tx.Statement.ConnPool.ExecContext(tx.Statement.Context,
-				`UPDATE jobs SET state = 'available', finalized_at = NULL WHERE id = 'Q-1'`); err != nil {
-				_ = tx.AddError(err)
-			}
-		}))
+	fired := beforeFirstUpdate(t, db, `UPDATE jobs SET state = 'available', finalized_at = NULL WHERE id = 'Q-1'`)
 
 	res, err := ReplayByParent(context.Background(), db, "P", ReplayOpts{})
 	require.NoError(t, err, "the guard skips the job rather than failing the batch")
@@ -720,30 +712,29 @@ func TestReplayUpdateRechecksTheActiveKey(t *testing.T) {
 	assertReplayUpdateRechecksTheActiveKey(t, newDB(t))
 }
 
-// loseKeyRaces makes each replay UPDATE on db whose 1-based attempt number lose
+// loseKeyRaces makes each UPDATE on db whose 1-based attempt number lose
 // reports fail as an UPDATE that loses a key race does: with a real unique
-// violation of jobs_unique_active_key. Just before it, a statement on the batch's
-// own transaction tries to put two jobs outside the cohort live on one key, and
-// the UPDATE fails with the driver's error, or with gorm.ErrDuplicatedKey on a
-// database opened with TranslateError, which GORM substitutes for any error it
-// records. It returns a counter of the UPDATEs attempted.
+// violation of jobs_unique_active_key. Just before it, a statement on the
+// UPDATE's own transaction (stmthook.Conn) tries to put two jobs outside the
+// cohort live on one key, and the UPDATE fails with that statement's error, the
+// driver's. On PostgreSQL the failed statement aborts the transaction, as a lost
+// race would. It returns a counter of the UPDATEs attempted.
 func loseKeyRaces(t *testing.T, db *gorm.DB, lose func(attempt int32) bool) *atomic.Int32 {
 	t.Helper()
 	seedKeyedJob(t, db, "Q-race-1", "other", "Q", StateSucceeded, "race")
 	seedKeyedJob(t, db, "Q-race-2", "other", "Q", StateSucceeded, "race")
 	var updates atomic.Int32
-	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:lose_key_race",
-		func(tx *gorm.DB) {
-			if !lose(updates.Add(1)) {
-				return
-			}
-			_, err := tx.Statement.ConnPool.ExecContext(tx.Statement.Context,
-				`UPDATE jobs SET state = 'available' WHERE id IN ('Q-race-1', 'Q-race-2')`)
-			if err == nil {
-				err = errors.New("test: two live jobs on one key did not violate the index")
-			}
-			_ = tx.AddError(err)
-		}))
+	hookStatements(t, db, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
+		if sqlVerb(query) != "UPDATE" || !lose(updates.Add(1)) {
+			return nil
+		}
+		_, err := stmthook.Conn(ctx).ExecContext(ctx,
+			`UPDATE jobs SET state = 'available' WHERE id IN ('Q-race-1', 'Q-race-2')`)
+		if err == nil {
+			err = errors.New("test: two live jobs on one key did not violate the index")
+		}
+		return err
+	}})
 	return &updates
 }
 
@@ -876,25 +867,30 @@ func TestReplayResetsTheRaceBudgetPerBatch(t *testing.T) {
 }
 
 // holderLookup is one statement a replay issued that carries the holder lookup,
-// as GORM sent it, with its bound values.
+// as it was sent, with its bound values.
 type holderLookup struct {
 	sql  string
 	vars []any
 }
 
 // recordHolderLookups records every statement on db that carries the holder
-// lookup — the batch's SELECT and its UPDATE — so a plan test explains exactly
-// what the runtime runs rather than SQL written to resemble it.
+// lookup — the batch's SELECT and its UPDATE — where it leaves for the database
+// (hookStatements), so a plan test explains exactly what the runtime runs rather
+// than SQL written to resemble it.
 func recordHolderLookups(t *testing.T, db *gorm.DB) *[]holderLookup {
 	t.Helper()
-	var issued []holderLookup
-	record := func(tx *gorm.DB) {
-		if sql := tx.Statement.SQL.String(); strings.Contains(sql, " AS holder ") {
-			issued = append(issued, holderLookup{sql: sql, vars: slices.Clone(tx.Statement.Vars)})
+	var (
+		mu     sync.Mutex
+		issued []holderLookup
+	)
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, args []any) error {
+		if verb := sqlVerb(query); (verb == "SELECT" || verb == "UPDATE") && strings.Contains(query, " AS holder ") {
+			mu.Lock()
+			issued = append(issued, holderLookup{sql: query, vars: slices.Clone(args)})
+			mu.Unlock()
 		}
-	}
-	require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:record_select", record))
-	require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:record_update", record))
+		return nil
+	}})
 	return &issued
 }
 
