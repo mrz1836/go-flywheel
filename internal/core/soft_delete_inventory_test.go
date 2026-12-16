@@ -108,6 +108,7 @@ func softDeleteInventory() map[string]softDeleteHandling {
 			unscoped: "it reports what a retention pass would delete, which includes soft-deleted jobs",
 		},
 		"runner.go Runner.pendingCount": {filters: true},
+		"schedule.go retryActiveKeySQL": {filters: true},
 		"seed.go seedJobSQL": {
 			unscoped: "a soft-deleted job's history can still be seeded, as before the executor path",
 		},

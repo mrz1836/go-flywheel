@@ -780,11 +780,7 @@ func RetryJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts Retry
 	// transaction handle — confines the abort to this call, so the holder read
 	// below and the caller's own work after this call still run. Retry is an
 	// operator action, so the extra statements cost nothing that matters.
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		ex, err := bridgeGORM(tx)
-		if err != nil {
-			return err
-		}
+	err = gormTx(ctx, db, func(ex Executor) error {
 		job, err := lockJob(ctx, ex, id)
 		if err != nil {
 			return err
@@ -800,7 +796,7 @@ func RetryJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts Retry
 		if from == StateCancelled && opts.Force && !opts.AllowRunning {
 			// A cancelled job is terminal by state while its attempt may still be
 			// running; re-queueing it then would run its work twice at once.
-			running, err := attemptStillRuns(tx, job)
+			running, err := attemptStillRuns(ctx, ex, job)
 			if err != nil {
 				return err
 			}
@@ -860,14 +856,22 @@ func retryDetails(from JobState, opts RetryOpts) map[string]any {
 	}
 }
 
+// The statements a retry reads besides the job it locks.
+const (
+	// attemptStartedSQL counts the runs of a job's attempt that still read
+	// started. job_runs has no soft delete.
+	attemptStartedSQL = `SELECT count(*) FROM job_runs WHERE job_id = $1 AND attempt = $2 AND outcome = $3`
+	// retryActiveKeySQL reads a live job's UniqueActiveKey, for the holder a
+	// forced retry's collision names.
+	retryActiveKeySQL = `SELECT unique_active_key FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+)
+
 // attemptStillRuns reports whether job's run at its attempt still reads started:
 // a cancel fences a running attempt without awaiting it, and the run is recorded
-// only when its worker returns. It is one probe of job_runs_job_attempt, on tx.
-func attemptStillRuns(tx *gorm.DB, job jobRow) (bool, error) {
+// only when its worker returns. It is one probe of job_runs_job_attempt, on ex.
+func attemptStillRuns(ctx context.Context, ex Executor, job jobRow) (bool, error) {
 	var started int64
-	if err := tx.Model(&jobRunRow{}).
-		Where("job_id = ? AND attempt = ? AND outcome = ?", job.ID, job.Attempt, string(OutcomeStarted)).
-		Count(&started).Error; err != nil {
+	if err := ex.QueryRow(ctx, attemptStartedSQL, job.ID, job.Attempt, string(OutcomeStarted)).Scan(&started); err != nil {
 		return false, err
 	}
 	return started > 0, nil
@@ -907,14 +911,19 @@ func cancelledAttemptStillRuns(outer string) string {
 // UniqueActiveKey, so the holder is read through the same predicate an insert's
 // collision uses; the retried job, still terminal, cannot match it. Either read
 // failing leaves the holder unnamed rather than masking the collision.
+//
+// It reads on db, the handle the retry was given, after the retry's own
+// transaction or savepoint rolled back, so a caller's transaction answers it.
 func retryHolder(ctx context.Context, db *gorm.DB, id string) *AlreadyEnqueuedError {
-	var rows []jobRow
-	err := db.WithContext(ctx).Model(&jobRow{}).Select("unique_active_key").
-		Where("id = ?", id).Limit(1).Find(&rows).Error
-	if err != nil || len(rows) == 0 || rows[0].UniqueActiveKey == nil {
+	ex, err := bridgeGORM(db)
+	if err != nil {
 		return &AlreadyEnqueuedError{}
 	}
-	return alreadyEnqueued(ctx, db, "", *rows[0].UniqueActiveKey)
+	var key *string
+	if err := ex.QueryRow(ctx, retryActiveKeySQL, id).Scan(&key); err != nil || key == nil {
+		return &AlreadyEnqueuedError{}
+	}
+	return alreadyEnqueuedOn(ctx, ex, "", *key)
 }
 
 // applyRetryBudget adds the max_attempts reset to a retry's column map when
@@ -975,11 +984,7 @@ func CancelJob(ctx context.Context, db *gorm.DB, id string) error {
 	if err != nil {
 		return err
 	}
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		ex, err := bridgeGORM(tx)
-		if err != nil {
-			return err
-		}
+	err = gormTx(ctx, db, func(ex Executor) error {
 		job, err := lockJob(ctx, ex, id)
 		if err != nil {
 			return err
@@ -1006,7 +1011,7 @@ func CancelJob(ctx context.Context, db *gorm.DB, id string) error {
 			return err
 		}
 		if job.ParentJobID != nil {
-			if _, err := fireBarrierIfComplete(ctx, tx, *job.ParentJobID, id, nil); err != nil {
+			if _, err := fireBarrierIfCompleteOn(ctx, ex, *job.ParentJobID, id, nil); err != nil {
 				return err
 			}
 		}
