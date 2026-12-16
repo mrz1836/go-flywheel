@@ -130,9 +130,9 @@ func (o ReplayOpts) replayStates() []JobState {
 // (WithActor; the system when there is none), with via "parent" and the parent's
 // id. A child left terminal for its key gets no entry, and a batch rerun after a
 // lost race writes its entries once. A batch reads back the ids its update changed
-// (RETURNING id), so a GORM handle configured without RETURNING fails the batch
-// rather than record less than it changed. An actor the history can't record is
-// refused with a *ValidationError before anything is read.
+// with RETURNING id, which its statement carries on any GORM handle, so it records
+// exactly the children it changed. An actor the history can't record is refused
+// with a *ValidationError before anything is read.
 func ReplayByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts ReplayOpts) (ScopeResult, error) {
 	scope := func(q *gorm.DB) *gorm.DB {
 		return applyKindFilter(q.Where("parent_job_id = ?", parentJobID), opts.Kinds)
@@ -354,8 +354,9 @@ const replayBatchRetries = 3
 // it committed and a rerun is safe; these are the failures a rerun gets past:
 //
 //   - a duplicate key: a concurrent write took one of the batch's keys while its
-//     UPDATE ran, after the NOT EXISTS guard had read the key as free. isDuplicateKey
-//     also matches the gorm.ErrDuplicatedKey a host's TranslateError substitutes.
+//     UPDATE ran, after the NOT EXISTS guard had read the key as free. The batch's
+//     statements are the runtime's own SQL, so this is the driver's error, on a
+//     handle opened with TranslateError too.
 //   - a deadlock (40P01): that write then waited on a key the UPDATE had already
 //     taken, and PostgreSQL broke the cycle by failing the UPDATE. Two replays
 //     whose cohorts share keys can meet the same way.
@@ -434,6 +435,10 @@ func replayBatch(
 	actor Actor, audit auditScope,
 ) (b replayBatchResult, err error) {
 	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		ex, e := bridgeGORM(tx)
+		if e != nil {
+			return e
+		}
 		q := skipAttemptsStillRunning(scope(tx.Model(&jobRow{})).Where("state IN ?", stateStrs), stateStrs)
 		if !opts.FailedSince.IsZero() {
 			q = q.Where("finalized_at >= ?", opts.FailedSince)
@@ -480,20 +485,22 @@ func replayBatch(
 		}
 		applyRetryBudget(upd, opts.RetryOpts)
 
-		states, e := lockJobStates(ctx, tx, live)
+		states, e := lockJobStates(ctx, ex, live)
 		if e != nil {
 			return e
 		}
-		guard := "id IN ? AND state IN ? AND NOT " + activeKeyHeld("jobs")
-		if namesCancelled(stateStrs) {
-			guard += " AND NOT " + cancelledAttemptStillRuns("jobs")
-		}
-		replayed, e := updateJobsReturningIDs(tx, guard, []any{live, stateStrs}, upd)
+		replayed, e := updateJobsReturningIDs(ctx, ex, upd, func(a *sqlArgs) string {
+			guard := "id IN " + a.bindList(live) + " AND state IN " + a.bindList(stateStrs) + " AND NOT " + activeKeyHeld("jobs")
+			if namesCancelled(stateStrs) {
+				guard += " AND NOT " + cancelledAttemptStillRuns("jobs")
+			}
+			return guard
+		})
 		if e != nil {
 			return e
 		}
 		b.changed = int64(len(replayed))
-		return recordAudit(ctx, tx, actor, models.ClockFrom(ctx).Now(ctx), replayChanges(replayed, states, opts, audit))
+		return recordAudit(ctx, ex, actor, models.ClockFrom(ctx).Now(ctx), replayChanges(replayed, states, opts, audit))
 	})
 	return b, err
 }
@@ -558,10 +565,12 @@ func activeKeyHeld(outer string) string {
 // window every replayed job lands at base — one uniform value, the fast path and the
 // common case. With a window, job at global index placed+k lands at
 // base + Stagger*(placed+k)/total, expressed as a portable CASE id WHEN … THEN …
-// ELSE scheduled_at END so a single UPDATE places the whole batch at once. The CASE
-// binds two parameters per row, bounded by the batch size, and reads identically on
-// PostgreSQL and SQLite. The placement is deterministic: an operator can predict
-// when the last job lands, and a test can assert exact per-decile counts.
+// ELSE scheduled_at END (an sqlFragment setList writes) so a single UPDATE places
+// the whole batch at once. The CASE binds two parameters per row, bounded by the
+// batch size, the id untyped, so it compares as the column's type, text or uuid,
+// and reads identically on PostgreSQL and SQLite. The placement is deterministic:
+// an operator can predict when the last job lands, and a test can assert exact
+// per-decile counts.
 //
 // The ELSE scheduled_at branch is never reached — every id in the batch matches a
 // WHEN — but it gives the CASE a concrete timestamp type. Without it PostgreSQL
@@ -573,13 +582,14 @@ func scheduledAtValue(ids []string, base time.Time, window time.Duration, total,
 		return base
 	}
 	var b strings.Builder
+	b.Grow(len("CASE id ELSE scheduled_at END") + len(ids)*len(" WHEN %s THEN %s"))
 	b.WriteString("CASE id")
 	args := make([]any, 0, len(ids)*2)
 	for k, id := range ids {
-		b.WriteString(" WHEN ? THEN ?")
+		b.WriteString(" WHEN %s THEN %s")
 		offset := time.Duration(int64(window) * int64(placed+k) / int64(total))
 		args = append(args, id, base.Add(offset))
 	}
 	b.WriteString(" ELSE scheduled_at END")
-	return gorm.Expr(b.String(), args...)
+	return sqlFragment{sql: b.String(), args: args}
 }

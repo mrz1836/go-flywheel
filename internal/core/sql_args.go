@@ -73,20 +73,35 @@ type sqlExpr struct {
 	arg any
 }
 
+// sqlFragment is a column value written as SQL around any number of bound
+// values, args, in order: sql holds one %s for each, where its placeholder goes.
+// One with no args is SQL alone, such as attempt + max_attempts.
+type sqlFragment struct {
+	sql  string
+	args []any
+}
+
 // setList renders a column set as an UPDATE's SET list, binding each value on
 // a: "c1 = $1, c2 = $2", in column order, so the statement's text is the same on
-// every call with the same columns. An sqlExpr is written as its SQL around its
-// value's placeholder; every other value, nil included, is bound as it is. The
-// columns are the runtime's own fixed names, never input.
+// every call with the same columns. An sqlExpr or an sqlFragment is written as
+// its SQL around its values' placeholders; every other value, nil included, is
+// bound as it is. The columns are the runtime's own fixed names, never input.
 func setList(a *sqlArgs, upd map[string]any) string {
 	cols := slices.Sorted(maps.Keys(upd))
 	parts := make([]string, len(cols))
 	for i, col := range cols {
-		if e, ok := upd[col].(sqlExpr); ok {
+		switch e := upd[col].(type) {
+		case sqlExpr:
 			parts[i] = col + " = " + fmt.Sprintf(e.sql, a.bind(e.arg))
-			continue
+		case sqlFragment:
+			placeholders := make([]any, len(e.args))
+			for k, v := range e.args {
+				placeholders[k] = a.bind(v)
+			}
+			parts[i] = col + " = " + fmt.Sprintf(e.sql, placeholders...)
+		default:
+			parts[i] = col + " = " + a.bind(e)
 		}
-		parts[i] = col + " = " + a.bind(upd[col])
 	}
 	return strings.Join(parts, ", ")
 }

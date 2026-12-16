@@ -279,7 +279,11 @@ func RequestDrain(ctx context.Context, db *gorm.DB, nodeID string) error {
 			return res.Error
 		}
 		if res.RowsAffected == 1 {
-			return recordAudit(ctx, tx, actor, now,
+			ex, err := bridgeGORM(tx)
+			if err != nil {
+				return err
+			}
+			return recordAudit(ctx, ex, actor, now,
 				[]auditChange{{target: AuditTargetNode, targetID: nodeID, action: AuditDrainRequested}})
 		}
 		var rows []jobNodeRow

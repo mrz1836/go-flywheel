@@ -6,13 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/mrz1836/go-foundation/ctxutil"
 	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // ActorType is the kind of principal that ran a control.
@@ -210,6 +209,13 @@ func auditHookFrom(ctx context.Context) AuditHook {
 // batch size a caller chose.
 const auditInsertChunk = 500
 
+// insertAuditSQL is the head of the audit insert, every column of job_audit
+// named (auditColumns); writeValueRows writes its rows.
+const insertAuditSQL = `INSERT INTO job_audit (` + auditColumns + `) VALUES `
+
+// auditInsertColumns is how many values one entry binds: auditColumns' count.
+const auditInsertColumns = 11
+
 // resolveActor returns the actor a control records: the context's, or
 // ActorSystem when it carries none, an empty RequestID replaced by the
 // context's request id. It refuses an actor the history can't record with a
@@ -242,15 +248,37 @@ type auditChange struct {
 	details  map[string]any // nil is written as {}
 }
 
-// recordAudit writes one job_audit row per change on tx, attributed to actor
-// and stamped at (in UTC), then runs the context's audit hook on tx with the
-// entries it wrote. With no change it writes nothing and runs no hook.
-func recordAudit(ctx context.Context, tx *gorm.DB, actor Actor, at time.Time, changes []auditChange) error {
+// recordAudit writes one job_audit row per change on ex, attributed to actor
+// and stamped at (in UTC), then runs the context's audit hook with the entries
+// it wrote. With no change it writes nothing and runs no hook.
+//
+// The rows go in inserts of up to auditInsertChunk rows each, every column
+// named, in ex's transaction. The hook receives the GORM handle ex runs on
+// (gormHandleOf): inside gormTx, the control's own transaction, or its
+// savepoint in a caller's, so a row the hook writes commits and rolls back
+// with the entries. A hook on ctx with no GORM handle to give it fails the
+// call before anything is written.
+//
+// A zero at is stamped with the handle's NowFunc (gormNow), as GORM filled a
+// zero CreatedAt; the entries handed to the hook keep at as given.
+func recordAudit(ctx context.Context, ex Executor, actor Actor, at time.Time, changes []auditChange) error {
 	if len(changes) == 0 {
 		return nil
 	}
+	hook := auditHookFrom(ctx)
+	var hookTx *gorm.DB
+	if hook != nil {
+		tx, ok := gormHandleOf(ex)
+		if !ok {
+			return errors.New("flywheel: audit hook: the control's transaction has no GORM handle to hand it")
+		}
+		hookTx = tx
+	}
 	at = at.UTC()
-	rows := make([]jobAuditRow, len(changes))
+	stamp := at
+	if stamp.IsZero() {
+		stamp = gormNow(ex)
+	}
 	entries := make([]AuditEntry, len(changes))
 	for i, c := range changes {
 		details := []byte("{}")
@@ -261,105 +289,149 @@ func recordAudit(ctx context.Context, tx *gorm.DB, actor Actor, at time.Time, ch
 			}
 			details = raw
 		}
-		rows[i] = jobAuditRow{
-			ID: models.NewID(), CreatedAt: at, TargetType: string(c.target), TargetID: c.targetID,
-			Action: string(c.action), ActorType: string(actor.Type), ActorID: actor.ID, Reason: actor.Reason,
-			Source: actor.Source, RequestID: actor.RequestID, Details: datatypes.JSON(details),
-		}
 		entries[i] = AuditEntry{
-			ID: rows[i].ID, CreatedAt: at, TargetType: c.target, TargetID: c.targetID, Action: c.action,
+			ID: models.NewID(), CreatedAt: at, TargetType: c.target, TargetID: c.targetID, Action: c.action,
 			Actor: actor, Details: json.RawMessage(details),
 		}
 	}
-	if err := tx.WithContext(ctx).CreateInBatches(&rows, auditInsertChunk).Error; err != nil {
-		return fmt.Errorf("flywheel: record audit entries: %w", err)
+	args := make([]any, 0, auditInsertColumns*min(len(entries), auditInsertChunk))
+	for start := 0; start < len(entries); start += auditInsertChunk {
+		chunk := entries[start:min(start+auditInsertChunk, len(entries))]
+		var b strings.Builder
+		b.WriteString(insertAuditSQL)
+		writeValueRows(&b, len(chunk), auditInsertColumns)
+		args = args[:0]
+		for _, e := range chunk {
+			// details binds as the text of its JSON, as datatypes.JSON did:
+			// jsonb takes it on PostgreSQL, and SQLite stores it.
+			args = append(args, e.ID, stamp, string(e.TargetType), e.TargetID, string(e.Action), string(actor.Type),
+				actor.ID, actor.Reason, actor.Source, actor.RequestID, string(e.Details))
+		}
+		if _, err := ex.Exec(ctx, b.String(), args...); err != nil {
+			return fmt.Errorf("flywheel: record audit entries: %w", err)
+		}
 	}
-	if hook := auditHookFrom(ctx); hook != nil {
-		if err := hook(ctx, tx, entries); err != nil {
+	if hook != nil {
+		if err := hook(ctx, hookTx, entries); err != nil {
 			return fmt.Errorf("flywheel: audit hook: %w", err)
 		}
 	}
 	return nil
 }
 
-// lockJob reads the job a control is about to change, on tx, locking its row on
+// The statements that lock the jobs a control changes. Each reads live jobs
+// only; PostgreSQL appends FOR UPDATE, after the ORDER BY and LIMIT.
+const (
+	// lockJobSQL reads the columns a single-job control decides from.
+	lockJobSQL = `SELECT id, state, kind, parent_job_id, priority, scheduled_at, attempt FROM jobs ` +
+		`WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+	// lockJobStatesSQL reads the states of a batch's jobs, in id order: %s is
+	// the id list (bindList).
+	lockJobStatesSQL = `SELECT id, state FROM jobs WHERE id IN %s AND deleted_at IS NULL ORDER BY id`
+)
+
+// lockJob reads the job a control is about to change, on ex, locking its row on
 // PostgreSQL (SQLite serializes writers). A concurrent change therefore commits
 // first, and the control decides and records from what it then reads. A missing
 // or soft-deleted job is ErrJobNotFound.
-func lockJob(ctx context.Context, tx *gorm.DB, id string) (jobRow, error) {
-	q := quietMissing(tx).WithContext(ctx).Model(&jobRow{}).
-		Select("id", "state", "kind", "parent_job_id", "priority", "scheduled_at", "attempt").
-		Where("id = ?", id)
-	if tx.Name() == "postgres" {
-		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+//
+// It reads through Query rather than QueryRow: a connection pool that wraps
+// another, a tracer's or a test's, can fail a query with an error of its own,
+// but can't build a *sql.Row that carries one, so a failed QueryRow would
+// surface as some other statement's error.
+func lockJob(ctx context.Context, ex Executor, id string) (jobRow, error) {
+	q := lockJobSQL
+	if dialectOf(ex) == DialectPostgres {
+		q += " FOR UPDATE"
+	}
+	rows, err := ex.Query(ctx, q, id)
+	if err != nil {
+		return jobRow{}, fmt.Errorf("flywheel: read job %q: %w", id, err)
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return jobRow{}, fmt.Errorf("flywheel: read job %q: %w", id, err)
+		}
+		return jobRow{}, ErrJobNotFound
 	}
 	var job jobRow
-	if err := q.Take(&job).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return jobRow{}, ErrJobNotFound
-		}
+	if err := rows.Scan(
+		&job.ID, &job.State, &job.Kind, &job.ParentJobID, &job.Priority, &job.ScheduledAt, &job.Attempt,
+	); err != nil {
+		return jobRow{}, fmt.Errorf("flywheel: read job %q: %w", id, err)
+	}
+	if err := rows.Close(); err != nil {
 		return jobRow{}, fmt.Errorf("flywheel: read job %q: %w", id, err)
 	}
 	return job, nil
 }
 
-// updateLockedJob applies upd to job, on tx, guarded on the state lockJob read.
+// updateLockedJob applies upd to job, on ex, guarded on the state lockJob read.
 // The row is locked, so the guard always matches; a miss means the row changed
 // under the lock, and the control fails rather than record a change it didn't
-// make.
-func updateLockedJob(tx *gorm.DB, job jobRow, upd map[string]any) error {
-	res := tx.Model(&jobRow{}).Where("id = ? AND state = ?", job.ID, job.State).Updates(upd)
-	if res.Error != nil {
-		return res.Error
+// make. Every caller's upd sets updated_at itself.
+func updateLockedJob(ctx context.Context, ex Executor, job jobRow, upd map[string]any) error {
+	var a sqlArgs
+	set := setList(&a, upd)
+	n, err := ex.Exec(ctx, "UPDATE jobs SET "+set+" WHERE id = "+a.bind(job.ID)+" AND state = "+a.bind(job.State)+
+		" AND deleted_at IS NULL", a.vals...)
+	if err != nil {
+		return err
 	}
-	if res.RowsAffected != 1 {
+	if n != 1 {
 		return fmt.Errorf("flywheel: job %q changed while it was locked", job.ID)
 	}
 	return nil
 }
 
-// lockJobStates reads, on tx, the state of each job in ids, in id order, locking
+// lockJobStates reads, on ex, the state of each job in ids, in id order, locking
 // the rows the same way lockJob does, for a batch about to update them. The id
 // order is the lock order, so two batches never lock in opposite orders. A job
 // that is gone or soft-deleted is absent from the map.
-func lockJobStates(ctx context.Context, tx *gorm.DB, ids []string) (map[string]JobState, error) {
-	q := tx.WithContext(ctx).Model(&jobRow{}).Select("id", "state").Where("id IN ?", ids).Order("id")
-	if tx.Name() == "postgres" {
-		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+func lockJobStates(ctx context.Context, ex Executor, ids []string) (map[string]JobState, error) {
+	var a sqlArgs
+	q := fmt.Sprintf(lockJobStatesSQL, a.bindList(ids))
+	if dialectOf(ex) == DialectPostgres {
+		q += " FOR UPDATE"
 	}
-	var rows []jobRow
-	if err := q.Find(&rows).Error; err != nil {
+	rows, err := ex.Query(ctx, q, a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("lock jobs: %w", err)
 	}
-	states := make(map[string]JobState, len(rows))
-	for _, r := range rows {
-		states[r.ID] = JobState(r.State)
+	defer func() { _ = rows.Close() }()
+	states := make(map[string]JobState, len(ids))
+	var id, state string
+	dest := []any{&id, &state}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, fmt.Errorf("lock jobs: %w", err)
+		}
+		states[id] = JobState(state)
 	}
-	return states, nil
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("lock jobs: %w", err)
+	}
+	return states, rows.Close()
 }
 
-// updateJobsReturningIDs runs upd on the jobs rows where and args select, on tx,
-// and returns the ids it changed, in id order, read back with RETURNING id. Its
-// error is the update's own, unwrapped, so a caller still recognizes a duplicate
-// key or a deadlock. A database that reports changed rows but returns no ids (a
-// GORM handle configured without RETURNING) fails the call, so a batch never
-// records less than it changed.
-func updateJobsReturningIDs(tx *gorm.DB, where string, args []any, upd map[string]any) ([]string, error) {
-	var changed []jobRow
-	res := tx.Model(&changed).Clauses(clause.Returning{Columns: []clause.Column{{Name: "id"}}}).
-		Where(where, args...).Updates(upd)
-	if res.Error != nil {
-		return nil, res.Error
-	}
-	if res.RowsAffected > int64(len(changed)) {
-		return nil, fmt.Errorf(
-			"flywheel: the database changed %d jobs but returned none of their ids; its GORM dialector must render RETURNING",
-			res.RowsAffected,
-		)
-	}
-	ids := make([]string, len(changed))
-	for i, r := range changed {
-		ids[i] = r.ID
+// updateJobsReturningIDs runs upd on the live jobs rows where selects, on ex,
+// and returns the ids it changed, in id order, read back with RETURNING id.
+// where writes the statement's conditions, joined by AND, binding their values
+// on a after the SET list's, so the placeholders follow in the order their
+// values were bound. Every caller's upd sets updated_at itself.
+//
+// Its error is the update's own, unwrapped, so a caller still recognizes a
+// duplicate key or a deadlock.
+func updateJobsReturningIDs(
+	ctx context.Context, ex Executor, upd map[string]any, where func(a *sqlArgs) string,
+) ([]string, error) {
+	var a sqlArgs
+	set := setList(&a, upd)
+	ids, err := queryStrings(ctx, ex, "UPDATE jobs SET "+set+" WHERE "+where(&a)+" AND deleted_at IS NULL RETURNING id",
+		a.vals...)
+	if err != nil {
+		return nil, err
 	}
 	slices.Sort(ids)
 	return ids, nil

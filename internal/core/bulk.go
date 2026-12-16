@@ -541,6 +541,34 @@ func (r *bulkRun) probe(ctx context.Context, db *gorm.DB) (bool, error) {
 	}
 }
 
+// selectionConds writes the conditions that narrow a statement on jobs to the
+// jobs the spec selects, as selection does, binding each value on a: the
+// query's filter (jobFilterConds) or the given chunk of IDs, then After and
+// MaxID.
+func (r *bulkRun) selectionConds(a *sqlArgs, chunk []string) []string {
+	var conds []string
+	if r.ids != nil {
+		conds = append(conds, "jobs.id IN "+a.bindList(chunk))
+	} else {
+		conds = jobFilterConds(a, r.spec.Query, Dialect(r.dialect))
+	}
+	if r.spec.After != "" {
+		conds = append(conds, "jobs.id > "+a.bind(r.spec.After))
+	}
+	if r.spec.MaxID != "" {
+		conds = append(conds, "jobs.id <= "+a.bind(r.spec.MaxID))
+	}
+	return conds
+}
+
+// candidateConds is candidates' conditions: the selection's, narrowed to ids.
+func (r *bulkRun) candidateConds(a *sqlArgs, ids []string) []string {
+	if r.ids != nil {
+		return r.selectionConds(a, ids)
+	}
+	return append(r.selectionConds(a, nil), "jobs.id IN "+a.bindList(ids))
+}
+
 // candidates narrows stmt, a statement on jobs, to the jobs in ids that the
 // selection still selects: a batch's locked re-read and its update both go
 // through it, so a job that left the selection since the batch read it is
@@ -615,8 +643,12 @@ func (r *bulkRun) applyBatch(ctx context.Context, tx *gorm.DB, ids []string) (bu
 	if len(change) == 0 {
 		return out, nil
 	}
+	ex, err := bridgeGORM(tx)
+	if err != nil {
+		return bulkApplied{}, err
+	}
 	now := models.ClockFrom(ctx).Now(ctx)
-	moved, err := r.write(tx, change, ids, now)
+	moved, err := r.write(ctx, tx, ex, change, ids, now)
 	if err != nil {
 		return bulkApplied{}, err
 	}
@@ -626,7 +658,7 @@ func (r *bulkRun) applyBatch(ctx context.Context, tx *gorm.DB, ids []string) (bu
 			return bulkApplied{}, err
 		}
 	}
-	if err := recordAudit(ctx, tx, r.actor, now, r.auditChanges(out.changed, ids)); err != nil {
+	if err := recordAudit(ctx, ex, r.actor, now, r.auditChanges(out.changed, ids)); err != nil {
 		return bulkApplied{}, err
 	}
 	return out, nil
@@ -776,7 +808,9 @@ func (r *bulkRun) lockCandidates(ctx context.Context, tx *gorm.DB, ids []string)
 // live job on a key nor a cancelled job whose attempt still runs back to
 // available; a delete removes each job's finish-log entries, runs, and row, in
 // retention's order.
-func (r *bulkRun) write(tx *gorm.DB, change []bulkCandidate, slots []string, now time.Time) ([]string, error) {
+func (r *bulkRun) write(
+	ctx context.Context, tx *gorm.DB, ex Executor, change []bulkCandidate, slots []string, now time.Time,
+) ([]string, error) {
 	ids := make([]string, len(change))
 	for i, c := range change {
 		ids[i] = c.ID
@@ -791,12 +825,14 @@ func (r *bulkRun) write(tx *gorm.DB, change []bulkCandidate, slots []string, now
 		}
 		return ids, nil
 	}
-	guard := "id IN (?) AND state IN ?"
-	if r.forced() {
-		guard += " AND NOT " + activeKeyHeld("jobs") + " AND NOT " + cancelledAttemptStillRuns("jobs")
-	}
-	selected := r.candidates(tx.Model(&jobRow{}), ids).Select("jobs.id")
-	return updateJobsReturningIDs(tx, guard, []any{selected, r.sources}, r.updates(slots, now))
+	return updateJobsReturningIDs(ctx, ex, r.updates(slots, now), func(a *sqlArgs) string {
+		guard := "id IN (SELECT jobs.id FROM jobs WHERE " + strings.Join(r.candidateConds(a, ids), " AND ") +
+			" AND jobs.deleted_at IS NULL) AND state IN " + a.bindList(r.sources)
+		if r.forced() {
+			guard += " AND NOT " + activeKeyHeld("jobs") + " AND NOT " + cancelledAttemptStillRuns("jobs")
+		}
+		return guard
+	})
 }
 
 // updates is the column map the action writes at now, the single-job

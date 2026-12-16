@@ -599,7 +599,11 @@ func SetLimiterBudget(ctx context.Context, db *gorm.DB, resource string, b Limit
 			return err
 		}
 		now := models.ClockFrom(ctx).Now(ctx)
-		return recordAudit(ctx, tx, actor, now, []auditChange{{
+		ex, err := bridgeGORM(tx)
+		if err != nil {
+			return err
+		}
+		return recordAudit(ctx, ex, actor, now, []auditChange{{
 			target: AuditTargetLimiter, targetID: resource, action: AuditLimitsSet,
 			details: map[string]any{"from": before, "to": b},
 		}})

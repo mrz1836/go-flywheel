@@ -746,20 +746,20 @@ func failUpdatesWithAKeyRace(t *testing.T, db *gorm.DB, a, b string, lose func(a
 	return &updates
 }
 
-// keyRaceDB opens a database a lost key race reaches the replay on, in one of
-// two forms: the driver's own unique violation, or gorm.ErrDuplicatedKey when
-// translated is set, because the handle was opened with TranslateError.
+// keyRaceDB opens a database a lost key race reaches the replay on: a plain
+// handle, or one opened with TranslateError. The replay's statements are its
+// own SQL, so GORM translates none of their errors: on both, the lost race is
+// the driver's unique violation.
 type keyRaceDB struct {
-	name       string
-	open       func(*testing.T) *gorm.DB
-	translated bool
+	name string
+	open func(*testing.T) *gorm.DB
 }
 
-// keyRaceDBs returns both forms on SQLite.
+// keyRaceDBs returns both handles on SQLite.
 func keyRaceDBs() []keyRaceDB {
 	return []keyRaceDB{
 		{name: "driver error", open: func(t *testing.T) *gorm.DB { return newDB(t) }},
-		{name: "TranslateError", open: newTranslateErrorDB, translated: true},
+		{name: "TranslateError", open: newTranslateErrorDB},
 	}
 }
 
@@ -781,10 +781,9 @@ func assertReplayRetriesALostKeyRace(t *testing.T, db *gorm.DB) {
 
 // assertReplayStopsRetryingALostKeyRace proves the retry is bounded: when every
 // rerun loses too, the replay returns the duplicate-key error after
-// replayBatchRetries reruns, with nothing changed. translated says the handle
-// has TranslateError, so the error is gorm.ErrDuplicatedKey rather than the
-// driver's.
-func assertReplayStopsRetryingALostKeyRace(t *testing.T, db *gorm.DB, translated bool) {
+// replayBatchRetries reruns, with nothing changed. The error is the driver's
+// own, on a handle opened with TranslateError too.
+func assertReplayStopsRetryingALostKeyRace(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	seedTerminalChildrenBulk(t, db, "P", 5, StateDiscarded, 3, time.Now().UTC())
 	updates := loseKeyRaces(t, db, func(int32) bool { return true })
@@ -792,11 +791,8 @@ func assertReplayStopsRetryingALostKeyRace(t *testing.T, db *gorm.DB, translated
 	res, err := ReplayByParent(context.Background(), db, "P", ReplayOpts{})
 	require.Error(t, err)
 	assert.True(t, isDuplicateKey(err), "the last lost race is returned: %v", err)
-	if translated {
-		assert.ErrorIs(t, err, gorm.ErrDuplicatedKey, "TranslateError substituted GORM's sentinel")
-	} else {
-		assert.NotErrorIs(t, err, gorm.ErrDuplicatedKey, "the driver's own error")
-	}
+	assert.True(t, isUniqueViolation(err), "the driver's own error: %v", err)
+	assert.NotErrorIs(t, err, gorm.ErrDuplicatedKey, "which GORM did not translate")
 	assert.ErrorContains(t, err, "flywheel: replay by parent: ")
 	assert.EqualValues(t, replayBatchRetries+1, updates.Load())
 	assert.Equal(t, ScopeResult{}, res)
@@ -818,7 +814,7 @@ func TestReplayStopsRetryingAKeyRaceItKeepsLosing(t *testing.T) {
 	for _, tc := range keyRaceDBs() {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			assertReplayStopsRetryingALostKeyRace(t, tc.open(t), tc.translated)
+			assertReplayStopsRetryingALostKeyRace(t, tc.open(t))
 		})
 	}
 }

@@ -79,7 +79,11 @@ func PauseQueue(ctx context.Context, db *gorm.DB, queue string) error {
 		if res.RowsAffected == 0 {
 			return nil
 		}
-		return recordAudit(ctx, tx, actor, now,
+		ex, err := bridgeGORM(tx)
+		if err != nil {
+			return err
+		}
+		return recordAudit(ctx, ex, actor, now,
 			[]auditChange{{target: AuditTargetQueue, targetID: queue, action: AuditPaused}})
 	})
 	if err != nil {
@@ -125,7 +129,11 @@ func ResumeQueue(ctx context.Context, db *gorm.DB, queue string) error {
 		if res.RowsAffected == 0 {
 			return nil
 		}
-		return recordAudit(ctx, tx, actor, now,
+		ex, err := bridgeGORM(tx)
+		if err != nil {
+			return err
+		}
+		return recordAudit(ctx, ex, actor, now,
 			[]auditChange{{target: AuditTargetQueue, targetID: queue, action: AuditResumed}})
 	})
 	if err != nil {
@@ -201,7 +209,11 @@ func SetQueueConcurrency(ctx context.Context, db *gorm.DB, queue string, n *int)
 			Updates(map[string]any{"max_concurrency": n, "updated_at": now}).Error; err != nil {
 			return err
 		}
-		return recordAudit(ctx, tx, actor, now, []auditChange{{
+		ex, err := bridgeGORM(tx)
+		if err != nil {
+			return err
+		}
+		return recordAudit(ctx, ex, actor, now, []auditChange{{
 			target: AuditTargetQueue, targetID: queue, action: AuditLimitsSet,
 			details: map[string]any{"from": before, "to": n},
 		}})
