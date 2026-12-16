@@ -723,13 +723,21 @@ func loseKeyRaces(t *testing.T, db *gorm.DB, lose func(attempt int32) bool) *ato
 	t.Helper()
 	seedKeyedJob(t, db, "Q-race-1", "other", "Q", StateSucceeded, "race")
 	seedKeyedJob(t, db, "Q-race-2", "other", "Q", StateSucceeded, "race")
+	return failUpdatesWithAKeyRace(t, db, "Q-race-1", "Q-race-2", lose)
+}
+
+// failUpdatesWithAKeyRace is loseKeyRaces over two terminal jobs the caller
+// seeded on one UniqueActiveKey, a and b: the statement that fails an UPDATE
+// tries to put both live.
+func failUpdatesWithAKeyRace(t *testing.T, db *gorm.DB, a, b string, lose func(attempt int32) bool) *atomic.Int32 {
+	t.Helper()
 	var updates atomic.Int32
+	race := "UPDATE jobs SET state = 'available' WHERE id IN ('" + a + "', '" + b + "')"
 	hookStatements(t, db, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
 		if sqlVerb(query) != "UPDATE" || !lose(updates.Add(1)) {
 			return nil
 		}
-		_, err := stmthook.Conn(ctx).ExecContext(ctx,
-			`UPDATE jobs SET state = 'available' WHERE id IN ('Q-race-1', 'Q-race-2')`)
+		_, err := stmthook.Conn(ctx).ExecContext(ctx, race)
 		if err == nil {
 			err = errors.New("test: two live jobs on one key did not violate the index")
 		}
