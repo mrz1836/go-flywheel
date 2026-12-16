@@ -253,12 +253,12 @@ func TestScopeByParentSurfacesErrors(t *testing.T) {
 		// Fail the second query only: the running count (query 1) succeeds, the
 		// terminal count (query 2) fails.
 		var seen atomic.Int32
-		require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:fail_second_query",
-			func(tx *gorm.DB) {
-				if seen.Add(1) == 2 {
-					_ = tx.AddError(errors.New("terminal count failed"))
-				}
-			}))
+		hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+			if sqlVerb(query) == "SELECT" && !isSQLiteVersionProbe(query) && seen.Add(1) == 2 {
+				return errors.New("terminal count failed")
+			}
+			return nil
+		}})
 		_, err := CancelByParent(context.Background(), db, "P", ScopeOpts{})
 		require.ErrorContains(t, err, "count terminal")
 	})
@@ -290,17 +290,7 @@ func TestScopedBatchThatChangesNothingIsNotCounted(t *testing.T) {
 	db := newDB(t)
 	seedChildrenBulk(t, db, "P", 3, StateAvailable, time.Now().UTC())
 
-	var fired atomic.Bool
-	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:finish_first",
-		func(tx *gorm.DB) {
-			if fired.Swap(true) {
-				return
-			}
-			if _, err := tx.Statement.ConnPool.ExecContext(tx.Statement.Context,
-				`UPDATE jobs SET state = 'succeeded' WHERE parent_job_id = 'P'`); err != nil {
-				_ = tx.AddError(err)
-			}
-		}))
+	fired := beforeFirstUpdate(t, db, `UPDATE jobs SET state = 'succeeded' WHERE parent_job_id = 'P'`)
 
 	res, err := CancelByParent(context.Background(), db, "P", ScopeOpts{})
 	require.NoError(t, err)

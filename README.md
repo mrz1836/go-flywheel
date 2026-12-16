@@ -1625,10 +1625,9 @@ job** above). Neither does the lease sweep: its crashes are recorded in `job_run
 each batch's, for the batched calls — so it exists exactly when the change committed, and a caller's
 rollback removes both. A control reads the job under a row lock (`FOR UPDATE` on PostgreSQL) and records
 the state it found there, so a concurrent change commits first and the entry names the state the job
-really changed from. A batch reads back the ids its update changed (`RETURNING id`), so a job a concurrent
-call moved, or one a replay left terminal for its key, gets no entry; a GORM handle configured without
-`RETURNING` fails the batched controls rather than record less than they changed. A call that changes
-nothing writes nothing.
+really changed from. A batch reads back the ids its update changed (`RETURNING id`, which its statement
+carries on any GORM handle), so a job a concurrent call moved, or one a replay left terminal for its key,
+gets no entry. A call that changes nothing writes nothing.
 
 **Your own record, in the same transaction.** `WithAuditHook` runs your function on the control's
 transaction after the entries are written, with those entries, so an audit row of your own commits or

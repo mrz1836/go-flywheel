@@ -12,7 +12,6 @@ import (
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // Bulk-explain fixture shape: a month of jobs across five kinds, two of them
@@ -198,20 +197,27 @@ func measureBulk(
 	ctx context.Context, db *gorm.DB, kind string, size int64, dry, index bool,
 ) (BulkExplainRun, bulkStatement, error) {
 	run := BulkExplainRun{Cohort: kind, Size: size, DryRun: dry, Index: index}
-	rec := &bulkRecorder{}
 	spec := flywheel.BulkSpec{
 		Query:  flywheel.JobQuery{Kinds: []string{kind}, States: []flywheel.JobState{flywheel.StateDiscarded}},
 		Action: flywheel.BulkRetry, Retry: flywheel.RetryOpts{Force: true},
 		DryRun: dry, BatchSize: bulkExplainBatchSize, MaxJobs: int(size),
 	}
+	// The statements are recorded where they leave for the database, on a
+	// session whose connection pool is a statementLog, so a statement the
+	// runtime runs as plain SQL is timed as well as one GORM builds, and so is
+	// every statement of each batch's transaction. A session with a context of
+	// its own has a statement of its own, so the log stays off db.
+	session := db.Session(&gorm.Session{Context: ctx})
+	log := newStatementLog(session.Statement.ConnPool)
+	session.Statement.ConnPool = log
 	start := time.Now()
-	res, err := flywheel.BulkJobs(ctx, db.Session(&gorm.Session{Logger: rec}), spec)
+	res, err := flywheel.BulkJobs(ctx, session, spec)
 	end := time.Now()
 	if err != nil {
 		return run, bulkStatement{}, fmt.Errorf("loadtest: %s: %w", run.Name(), err)
 	}
 	run.Wall, run.Matched, run.Changed = end.Sub(start), res.Matched, res.Changed
-	spans, reads := bulkBatchSpans(rec.statements, end)
+	spans, reads := bulkBatchSpans(bulkStatements(log.statements()), end)
 	run.Batches = len(spans)
 	run.P50, run.P95, run.Max = percentile(spans, 0.50), percentile(spans, 0.95), percentile(spans, 1)
 	if len(reads) == 0 {
@@ -228,48 +234,28 @@ type bulkStatement struct {
 	begin time.Time
 }
 
-// bulkRecorder records each statement a bulk run issues, with when it began,
-// without rendering its values into its text: a batch's audit insert binds
-// thousands, and rendering them would time the logger rather than the batch.
-// GORM calls ParamsFilter inside the closure Trace runs, so Trace learns the
-// statement before it is rendered, and keeps its values for the batch reads
-// alone, which are the statements the artifact explains.
-type bulkRecorder struct {
-	sql        string
-	vars       []any
-	statements []bulkStatement
-}
-
-// LogMode is part of logger.Interface. The recorder has one mode.
-func (r *bulkRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
-
-// Info, Warn, and Error are discarded: this logger exists to capture SQL, and a
-// harness that printed GORM's chatter would bury the artifact it is writing.
-func (r *bulkRecorder) Info(context.Context, string, ...any)  {}
-func (r *bulkRecorder) Warn(context.Context, string, ...any)  {}
-func (r *bulkRecorder) Error(context.Context, string, ...any) {}
-
-// ParamsFilter keeps the statement's text and values, and hands GORM none to
-// render.
-func (r *bulkRecorder) ParamsFilter(_ context.Context, sql string, params ...any) (string, []any) {
-	r.sql, r.vars = sql, nil
-	if isBulkBatchRead(sql) {
-		r.vars = slices.Clone(params)
+// bulkStatements is a run's recorded statements as bulkBatchSpans reads them.
+// The log keeps each statement's values without rendering them into its text:
+// a batch's audit insert binds thousands, and rendering them would time the
+// recorder rather than the batch.
+func bulkStatements(recorded []recordedStatement) []bulkStatement {
+	out := make([]bulkStatement, len(recorded))
+	for i, s := range recorded {
+		out[i] = bulkStatement{sql: s.query, vars: s.args, begin: s.at}
 	}
-	return sql, nil
-}
-
-// Trace records the statement and when it began.
-func (r *bulkRecorder) Trace(_ context.Context, begin time.Time, fc func() (string, int64), _ error) {
-	fc()
-	r.statements = append(r.statements, bulkStatement{sql: r.sql, vars: r.vars, begin: begin})
+	return out
 }
 
 // isBulkBatchRead reports whether sql is a bulk walk's batch read, the
 // statement each batch starts with: an apply's plain read, or a forced dry
-// run's read with its flags over the batch.
+// run's read with its flags over the batch. The plain read and a batch's
+// locked re-read select the same columns; only the batch read has a LIMIT.
+// The columns are matched with or without a space after each comma, as GORM's
+// builder and a hand-written statement spell them.
 func isBulkBatchRead(sql string) bool {
-	return strings.HasPrefix(sql, "SELECT jobs.id,jobs.state,") || strings.HasPrefix(sql, "SELECT batch.*")
+	s := strings.ReplaceAll(sql, ", ", ",")
+	return strings.HasPrefix(s, "SELECT batch.*") ||
+		(strings.HasPrefix(s, "SELECT jobs.id,jobs.state,") && strings.Contains(s, " LIMIT "))
 }
 
 // bulkBatchSpans splits a run's statements into its batches' times: each from

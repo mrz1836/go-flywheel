@@ -453,8 +453,7 @@ func SetPeriodicActive(ctx context.Context, db *gorm.DB, slug string, active boo
 		if active {
 			action = AuditActivated
 		}
-		tx, _ := gormHandleOf(ex)
-		return recordAudit(ctx, tx, actor, now, []auditChange{{target: AuditTargetPeriodic, targetID: slug, action: action}})
+		return recordAudit(ctx, ex, actor, now, []auditChange{{target: AuditTargetPeriodic, targetID: slug, action: action}})
 	})
 	if err != nil && !errors.Is(err, ErrPeriodicNotFound) {
 		return fmt.Errorf("flywheel: set periodic %q active: %w", slug, err)
@@ -487,8 +486,7 @@ func DeletePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 		if _, err := ex.Exec(ctx, deletePeriodicSQL, row.ID); err != nil {
 			return err
 		}
-		tx, _ := gormHandleOf(ex)
-		return recordAudit(ctx, tx, actor, models.ClockFrom(ctx).Now(ctx),
+		return recordAudit(ctx, ex, actor, models.ClockFrom(ctx).Now(ctx),
 			[]auditChange{{target: AuditTargetPeriodic, targetID: slug, action: AuditDeleted}})
 	})
 	if err != nil && !errors.Is(err, ErrPeriodicNotFound) {
@@ -782,8 +780,8 @@ func RetryJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts Retry
 	// transaction handle — confines the abort to this call, so the holder read
 	// below and the caller's own work after this call still run. Retry is an
 	// operator action, so the extra statements cost nothing that matters.
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		job, err := lockJob(ctx, tx, id)
+	err = gormTx(ctx, db, func(ex Executor) error {
+		job, err := lockJob(ctx, ex, id)
 		if err != nil {
 			return err
 		}
@@ -798,7 +796,7 @@ func RetryJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts Retry
 		if from == StateCancelled && opts.Force && !opts.AllowRunning {
 			// A cancelled job is terminal by state while its attempt may still be
 			// running; re-queueing it then would run its work twice at once.
-			running, err := attemptStillRuns(tx, job)
+			running, err := attemptStillRuns(ctx, ex, job)
 			if err != nil {
 				return err
 			}
@@ -807,10 +805,10 @@ func RetryJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts Retry
 			}
 		}
 		now := models.ClockFrom(ctx).Now(ctx)
-		if err := updateLockedJob(tx, job, retryUpdates(now, opts)); err != nil {
+		if err := updateLockedJob(ctx, ex, job, retryUpdates(now, opts)); err != nil {
 			return err
 		}
-		return recordAudit(ctx, tx, actor, now, []auditChange{{
+		return recordAudit(ctx, ex, actor, now, []auditChange{{
 			target: AuditTargetJob, targetID: id, action: AuditRetried, details: retryDetails(from, opts),
 		}})
 	})
@@ -858,14 +856,22 @@ func retryDetails(from JobState, opts RetryOpts) map[string]any {
 	}
 }
 
+// The statements a retry reads besides the job it locks.
+const (
+	// attemptStartedSQL counts the runs of a job's attempt that still read
+	// started. job_runs has no soft delete.
+	attemptStartedSQL = `SELECT count(*) FROM job_runs WHERE job_id = $1 AND attempt = $2 AND outcome = $3`
+	// retryActiveKeySQL reads a live job's UniqueActiveKey, for the holder a
+	// forced retry's collision names.
+	retryActiveKeySQL = `SELECT unique_active_key FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+)
+
 // attemptStillRuns reports whether job's run at its attempt still reads started:
 // a cancel fences a running attempt without awaiting it, and the run is recorded
-// only when its worker returns. It is one probe of job_runs_job_attempt, on tx.
-func attemptStillRuns(tx *gorm.DB, job jobRow) (bool, error) {
+// only when its worker returns. It is one probe of job_runs_job_attempt, on ex.
+func attemptStillRuns(ctx context.Context, ex Executor, job jobRow) (bool, error) {
 	var started int64
-	if err := tx.Model(&jobRunRow{}).
-		Where("job_id = ? AND attempt = ? AND outcome = ?", job.ID, job.Attempt, string(OutcomeStarted)).
-		Count(&started).Error; err != nil {
+	if err := ex.QueryRow(ctx, attemptStartedSQL, job.ID, job.Attempt, string(OutcomeStarted)).Scan(&started); err != nil {
 		return false, err
 	}
 	return started > 0, nil
@@ -905,14 +911,19 @@ func cancelledAttemptStillRuns(outer string) string {
 // UniqueActiveKey, so the holder is read through the same predicate an insert's
 // collision uses; the retried job, still terminal, cannot match it. Either read
 // failing leaves the holder unnamed rather than masking the collision.
+//
+// It reads on db, the handle the retry was given, after the retry's own
+// transaction or savepoint rolled back, so a caller's transaction answers it.
 func retryHolder(ctx context.Context, db *gorm.DB, id string) *AlreadyEnqueuedError {
-	var rows []jobRow
-	err := db.WithContext(ctx).Model(&jobRow{}).Select("unique_active_key").
-		Where("id = ?", id).Limit(1).Find(&rows).Error
-	if err != nil || len(rows) == 0 || rows[0].UniqueActiveKey == nil {
+	ex, err := bridgeGORM(db)
+	if err != nil {
 		return &AlreadyEnqueuedError{}
 	}
-	return alreadyEnqueued(ctx, db, "", *rows[0].UniqueActiveKey)
+	var key *string
+	if err := ex.QueryRow(ctx, retryActiveKeySQL, id).Scan(&key); err != nil || key == nil {
+		return &AlreadyEnqueuedError{}
+	}
+	return alreadyEnqueuedOn(ctx, ex, "", *key)
 }
 
 // applyRetryBudget adds the max_attempts reset to a retry's column map when
@@ -929,9 +940,9 @@ func applyRetryBudget(upd map[string]any, opts RetryOpts) {
 		return
 	}
 	if opts.Budget <= 0 {
-		upd["max_attempts"] = gorm.Expr("attempt + max_attempts")
+		upd["max_attempts"] = sqlFragment{sql: "attempt + max_attempts"}
 	} else {
-		upd["max_attempts"] = gorm.Expr("attempt + ?", opts.Budget)
+		upd["max_attempts"] = sqlExpr{sql: "attempt + %s", arg: opts.Budget}
 	}
 }
 
@@ -973,8 +984,8 @@ func CancelJob(ctx context.Context, db *gorm.DB, id string) error {
 	if err != nil {
 		return err
 	}
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		job, err := lockJob(ctx, tx, id)
+	err = gormTx(ctx, db, func(ex Executor) error {
+		job, err := lockJob(ctx, ex, id)
 		if err != nil {
 			return err
 		}
@@ -987,7 +998,7 @@ func CancelJob(ctx context.Context, db *gorm.DB, id string) error {
 			return controlMiss(from)
 		}
 		now := models.ClockFrom(ctx).Now(ctx)
-		if err := updateLockedJob(tx, job, map[string]any{
+		if err := updateLockedJob(ctx, ex, job, map[string]any{
 			"state":        string(StateCancelled),
 			"leased_until": nil,
 			// The running attempt is not interrupted here, but its claim is:
@@ -1000,11 +1011,11 @@ func CancelJob(ctx context.Context, db *gorm.DB, id string) error {
 			return err
 		}
 		if job.ParentJobID != nil {
-			if _, err := fireBarrierIfComplete(ctx, tx, *job.ParentJobID, id, nil); err != nil {
+			if _, err := fireBarrierIfCompleteOn(ctx, ex, *job.ParentJobID, id, nil); err != nil {
 				return err
 			}
 		}
-		return recordAudit(ctx, tx, actor, now, []auditChange{{
+		return recordAudit(ctx, ex, actor, now, []auditChange{{
 			target: AuditTargetJob, targetID: id, action: AuditCancelled,
 			details: map[string]any{"from_state": string(from), "was_running": from == StateRunning},
 		}})
@@ -1110,10 +1121,10 @@ type scopeTransition struct {
 // PostgreSQL), and writes one AuditPaused entry per child it changed, in its own
 // transaction: attributed to the context's actor (WithActor; the system when
 // there is none), with the state the child changed from, via "parent", and the
-// parent's id. A batch reads back the ids its update changed (RETURNING id), so a
-// child it skipped gets no entry, and a GORM handle configured without RETURNING
-// fails the batch rather than record less than it changed. An actor the history
-// can't record is refused with a *ValidationError before anything is read.
+// parent's id. A batch reads back the ids its update changed with RETURNING id,
+// which its statement carries on any GORM handle, so a child it skipped gets no
+// entry. An actor the history can't record is refused with a *ValidationError
+// before anything is read.
 func PauseByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
 	return scopeByParent(ctx, db, parentJobID, opts, scopeTransition{
 		op:     "pause",
@@ -1165,10 +1176,9 @@ func ResumeByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts S
 // attributed to the context's actor (WithActor; the system when there is none),
 // with the state the child changed from as it read it under the lock,
 // was_running false, via "parent", and the parent's id. A batch reads back the
-// ids its update changed (RETURNING id), so a child it skipped gets no entry, and
-// a GORM handle configured without RETURNING fails the batch rather than record
-// less than it changed. An actor the history can't record is refused with a
-// *ValidationError before anything is read.
+// ids its update changed with RETURNING id, which its statement carries on any
+// GORM handle, so a child it skipped gets no entry. An actor the history can't
+// record is refused with a *ValidationError before anything is read.
 func CancelByParent(ctx context.Context, db *gorm.DB, parentJobID string, opts ScopeOpts) (ScopeResult, error) {
 	return scopeByParent(ctx, db, parentJobID, opts, scopeTransition{
 		op:     "cancel",
@@ -1209,18 +1219,26 @@ func scopeByParent(
 		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent cancelled after 0 changed: %w", t.op, err)
 	}
 
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: %w", t.op, err)
+	}
+
 	// Count what the operation deliberately leaves alone, before it runs. Counting
 	// terminal children first is what keeps a cancel's own freshly-cancelled rows out
 	// of SkippedTerminal: after the loop those rows are terminal too, and a post-hoc
-	// count could not tell them from ones that were terminal all along.
-	if err := db.WithContext(ctx).Model(&jobRow{}).
-		Where("parent_job_id = ? AND state = ?", parentJobID, string(StateRunning)).
-		Count(&result.SkippedRunning).Error; err != nil {
+	// count could not tell them from ones that were terminal all along. The states
+	// are bound, as they always were.
+	if err := ex.QueryRow(ctx,
+		`SELECT count(*) FROM jobs WHERE parent_job_id = $1 AND state = $2 AND deleted_at IS NULL`,
+		parentJobID, string(StateRunning),
+	).Scan(&result.SkippedRunning); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: count running: %w", t.op, err)
 	}
-	if err := db.WithContext(ctx).Model(&jobRow{}).
-		Where("parent_job_id = ? AND state IN ?", parentJobID, terminalStateStrings()).
-		Count(&result.SkippedTerminal).Error; err != nil {
+	var a sqlArgs
+	terminal := "SELECT count(*) FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) +
+		" AND state IN " + a.bindList(terminalStateStrings()) + " AND deleted_at IS NULL"
+	if err := ex.QueryRow(ctx, terminal, a.vals...).Scan(&result.SkippedTerminal); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: count terminal: %w", t.op, err)
 	}
 
@@ -1272,22 +1290,27 @@ func scopeByParent(
 func scopeBatch(
 	ctx context.Context, db *gorm.DB, parentJobID string, t scopeTransition, batchSize int, now time.Time, actor Actor,
 ) (selected int, changed int64, fired bool, err error) {
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var ids []string
-		if e := tx.Model(&jobRow{}).
-			Where("parent_job_id = ? AND state IN ?", parentJobID, t.source).
-			Limit(batchSize).Pluck("id", &ids).Error; e != nil {
+	err = gormTx(ctx, db, func(ex Executor) error {
+		// The batch is any batchSize of the source-state children, in no order:
+		// the lock below takes them in id order.
+		var a sqlArgs
+		q := "SELECT id FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) + " AND state IN " +
+			a.bindList(t.source) + " AND deleted_at IS NULL " + limitSQL(&a, dialectOf(ex), batchSize)
+		ids, e := queryStrings(ctx, ex, q, a.vals...)
+		if e != nil {
 			return e
 		}
 		selected = len(ids)
 		if selected == 0 {
 			return nil
 		}
-		states, e := lockJobStates(ctx, tx, ids)
+		states, e := lockJobStates(ctx, ex, ids)
 		if e != nil {
 			return e
 		}
-		moved, e := updateJobsReturningIDs(tx, "id IN ? AND state IN ?", []any{ids, t.source}, t.updates(now))
+		moved, e := updateJobsReturningIDs(ctx, ex, t.updates(now), func(a *sqlArgs) string {
+			return "id IN " + a.bindList(ids) + " AND state IN " + a.bindList(t.source)
+		})
 		if e != nil {
 			return e
 		}
@@ -1296,7 +1319,7 @@ func scopeBatch(
 			return nil
 		}
 		if t.fireBarrier {
-			if fired, e = fireBarrierIfComplete(ctx, tx, parentJobID, "", nil); e != nil {
+			if fired, e = fireBarrierIfCompleteOn(ctx, ex, parentJobID, "", nil); e != nil {
 				return e
 			}
 		}
@@ -1308,7 +1331,7 @@ func scopeBatch(
 			}
 			changes[i] = auditChange{target: AuditTargetJob, targetID: id, action: t.action, details: details}
 		}
-		return recordAudit(ctx, tx, actor, models.ClockFrom(ctx).Now(ctx), changes)
+		return recordAudit(ctx, ex, actor, models.ClockFrom(ctx).Now(ctx), changes)
 	})
 	return selected, changed, fired, err
 }

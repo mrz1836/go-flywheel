@@ -301,17 +301,7 @@ func TestABatchRecordsOnlyTheJobsItChanged(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		seedChildrenBulk(t, db, "P", 3, StateAvailable, time.Now().UTC())
-		var fired atomic.Bool
-		require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:finish_first",
-			func(tx *gorm.DB) {
-				if fired.Swap(true) {
-					return
-				}
-				if _, err := tx.Statement.ConnPool.ExecContext(tx.Statement.Context,
-					`UPDATE jobs SET state = 'succeeded' WHERE parent_job_id = 'P'`); err != nil {
-					_ = tx.AddError(err)
-				}
-			}))
+		fired := beforeFirstUpdate(t, db, `UPDATE jobs SET state = 'succeeded' WHERE parent_job_id = 'P'`)
 
 		res, err := CancelByParent(context.Background(), db, "P", ScopeOpts{})
 		require.NoError(t, err)
@@ -324,17 +314,7 @@ func TestABatchRecordsOnlyTheJobsItChanged(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		seedChildrenBulk(t, db, "Q", 3, StateAvailable, time.Now().UTC())
-		var fired atomic.Bool
-		require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:finish_one_first",
-			func(tx *gorm.DB) {
-				if fired.Swap(true) {
-					return
-				}
-				if _, err := tx.Statement.ConnPool.ExecContext(tx.Statement.Context,
-					`UPDATE jobs SET state = 'succeeded' WHERE id = 'Q-available-1'`); err != nil {
-					_ = tx.AddError(err)
-				}
-			}))
+		fired := beforeFirstUpdate(t, db, `UPDATE jobs SET state = 'succeeded' WHERE id = 'Q-available-1'`)
 
 		res, err := CancelByParent(context.Background(), db, "Q", ScopeOpts{})
 		require.NoError(t, err)

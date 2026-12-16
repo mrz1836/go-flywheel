@@ -97,6 +97,50 @@ func TestInstallChainsAndFails(t *testing.T) {
 	require.NoError(t, sqlDB.Ping(), "the pool itself is untouched")
 }
 
+// TestConnRunsOnTheHookedStatementsTransaction proves a hook reaches the
+// connection its statement runs on through Conn: inside a transaction, a
+// statement the hook runs on it joins the transaction, is seen by the hooked
+// statement, rolls back with it, and reaches no hook itself. Outside one, Conn
+// is the pool, and on any other context it is nil.
+func TestConnRunsOnTheHookedStatementsTransaction(t *testing.T) {
+	t.Parallel()
+	db := ft.NewBareSQLite(t)
+	require.NoError(t, db.Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)`).Error)
+	require.NoError(t, db.Exec(`INSERT INTO notes (id, body) VALUES (1, 'a')`).Error)
+	assert.Nil(t, stmthook.Conn(t.Context()))
+
+	rec := &recorder{}
+	var conns []stmthook.Querier
+	stmthook.Install(t, db, stmthook.Hook{Before: func(ctx context.Context, query string, args []any) error {
+		conns = append(conns, stmthook.Conn(ctx))
+		if stmthook.Normalize(query) != "SELECT body FROM notes WHERE id = ?" {
+			return rec.before(ctx, query, args)
+		}
+		_, err := stmthook.Conn(ctx).ExecContext(ctx, `UPDATE notes SET body = 'b' WHERE id = 1`)
+		return err
+	}})
+
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	var body string
+	require.NoError(t, db.Raw(`SELECT count(*) FROM notes`).Scan(new(int)).Error)
+	require.Len(t, conns, 1)
+	assert.Same(t, sqlDB, conns[0], "outside a transaction, the pool")
+
+	refused := errors.New("roll back")
+	err = db.Transaction(func(tx *gorm.DB) error {
+		require.NoError(t, tx.Raw(`SELECT body FROM notes WHERE id = ?`, 1).Scan(&body).Error)
+		return refused
+	})
+	require.ErrorIs(t, err, refused)
+	assert.Equal(t, "b", body, "the hook's update ran in the transaction, before the read")
+	assert.Equal(t, []string{"SELECT count(*) FROM notes", "BEGIN", "ROLLBACK"}, rec.take(),
+		"the hook's own statement reached no hook")
+
+	require.NoError(t, db.Raw(`SELECT body FROM notes WHERE id = 1`).Scan(&body).Error)
+	assert.Equal(t, "a", body, "and rolled back with it")
+}
+
 // TestNormalizeAndVerb proves the matching helpers: whitespace collapses,
 // GORM's identifier quotes drop, and the verb is the first word in upper case.
 func TestNormalizeAndVerb(t *testing.T) {

@@ -13,15 +13,16 @@ import (
 // gorm.ErrRecordNotFound, for a single lookup whose caller treats a missing row as
 // an expected outcome rather than a failure.
 //
-// The internal reads still built with GORM branch on ErrRecordNotFound as ordinary
-// control flow: a control's locking read of the job it changes, whose miss is
-// ErrJobNotFound, and the reads of a limiter's bucket and of a queue's cap, which may
-// not exist yet. GORM reports a First or Take that finds nothing as an error by
-// default — Config's IgnoreRecordNotFoundError is false — so each of those lookups
-// would otherwise emit a spurious "record not found" line through the host's logger.
-// The host cannot silence that without also disabling the signal for its own
-// queries, because flywheel runs on the host-provided *gorm.DB and never owns its
-// logger.
+// GORM reports a First or Take that finds nothing as an error by default —
+// Config's IgnoreRecordNotFoundError is false — so a lookup built with GORM whose
+// miss is ordinary control flow would otherwise emit a spurious "record not found"
+// line through the host's logger. The host cannot silence that without also
+// disabling the signal for its own queries, because flywheel runs on the
+// host-provided *gorm.DB and never owns its logger. The runtime's own such lookups
+// (a control's locking read of its job, and the reads of a limiter's bucket and of
+// a queue's cap) now run as plain SQL, whose miss is sql.ErrNoRows and reaches no
+// GORM logger, so the runtime no longer calls it; it goes when GORM leaves the
+// module.
 //
 // The override is scoped to the returned session, so it applies only to the query it
 // is chained onto and leaves the host's connection logger untouched. Real errors and

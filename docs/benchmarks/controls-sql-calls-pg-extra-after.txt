@@ -1,0 +1,88 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkControlCallsPostgres/PauseJob+ResumeJob-10         	    3079	    392809 ns/op	    8474 B/op	     131 allocs/op
+BenchmarkControlCallsPostgres/RescheduleJob-10              	    2942	    401748 ns/op	    8854 B/op	     142 allocs/op
+BenchmarkControlCallsPostgres/SetJobPriority-10             	    3330	    366424 ns/op	    8600 B/op	     137 allocs/op
+BenchmarkControlCallsPostgres/RetryJob-10                   	    3399	    358546 ns/op	   10179 B/op	     162 allocs/op
+BenchmarkControlCallsPostgres/RetryJobWithOptions/Force-10  	    3103	    406268 ns/op	   10841 B/op	     168 allocs/op
+BenchmarkControlCallsPostgres/CancelJob-10                  	    2707	    392045 ns/op	    9376 B/op	     146 allocs/op
+BenchmarkControlCallsPostgres/DeleteJob-10                  	    2506	    515839 ns/op	    9903 B/op	     163 allocs/op
+BenchmarkControlCallsPostgres/CancelByParent/20-10          	     580	   2817702 ns/op	  133707 B/op	    1117 allocs/op
+BenchmarkControlCallsPostgres/PauseByParent+ResumeByParent/20-10         	     568	   2153639 ns/op	  127436 B/op	    1042 allocs/op
+BenchmarkControlCallsPostgres/ReplayByParent/20-10                       	     475	   2996652 ns/op	  155477 B/op	    1368 allocs/op
+BenchmarkControlCallsPostgres/BulkJobs/DryRun/200-10                     	     746	   1734374 ns/op	  261258 B/op	    1916 allocs/op
+BenchmarkControlCallsPostgres/BulkJobs/Cancel/20-10                      	     475	   2481099 ns/op	  178822 B/op	    1330 allocs/op
+BenchmarkControlCallsPostgres/PauseQueue+ResumeQueue-10                  	    4063	    300323 ns/op	    6851 B/op	      96 allocs/op
+BenchmarkControlCallsPostgres/SetQueueConcurrency-10                     	    3326	    357234 ns/op	    7828 B/op	     131 allocs/op
+BenchmarkControlCallsPostgres/ListQueues-10                              	     372	   3206388 ns/op	   63326 B/op	    1026 allocs/op
+BenchmarkControlCallsPostgres/SetLimiterBudget-10                        	    3556	    337133 ns/op	    8937 B/op	     145 allocs/op
+BenchmarkControlCallsPostgres/RequestDrain-10                            	    4250	    289381 ns/op	    5298 B/op	      64 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkControlCallsPostgres/PauseJob+ResumeJob-10         	    2928	    390606 ns/op	    8481 B/op	     131 allocs/op
+BenchmarkControlCallsPostgres/RescheduleJob-10              	    3002	    392849 ns/op	    8853 B/op	     142 allocs/op
+BenchmarkControlCallsPostgres/SetJobPriority-10             	    3070	    365450 ns/op	    8605 B/op	     137 allocs/op
+BenchmarkControlCallsPostgres/RetryJob-10                   	    3319	    350359 ns/op	   10175 B/op	     162 allocs/op
+BenchmarkControlCallsPostgres/RetryJobWithOptions/Force-10  	    3060	    364784 ns/op	   10829 B/op	     168 allocs/op
+BenchmarkControlCallsPostgres/CancelJob-10                  	    3241	    373083 ns/op	    9372 B/op	     146 allocs/op
+BenchmarkControlCallsPostgres/DeleteJob-10                  	    2660	    463635 ns/op	    9905 B/op	     163 allocs/op
+BenchmarkControlCallsPostgres/CancelByParent/20-10          	     722	   2446623 ns/op	  133728 B/op	    1117 allocs/op
+BenchmarkControlCallsPostgres/PauseByParent+ResumeByParent/20-10         	     649	   2002666 ns/op	  127425 B/op	    1042 allocs/op
+BenchmarkControlCallsPostgres/ReplayByParent/20-10                       	     514	   2576510 ns/op	  155509 B/op	    1368 allocs/op
+BenchmarkControlCallsPostgres/BulkJobs/DryRun/200-10                     	     717	   1582104 ns/op	  261261 B/op	    1916 allocs/op
+BenchmarkControlCallsPostgres/BulkJobs/Cancel/20-10                      	     475	   2535982 ns/op	  178811 B/op	    1330 allocs/op
+BenchmarkControlCallsPostgres/PauseQueue+ResumeQueue-10                  	    4033	    293676 ns/op	    6846 B/op	      96 allocs/op
+BenchmarkControlCallsPostgres/SetQueueConcurrency-10                     	    3156	    382318 ns/op	    7829 B/op	     131 allocs/op
+BenchmarkControlCallsPostgres/ListQueues-10                              	     272	   4821881 ns/op	   63312 B/op	    1026 allocs/op
+BenchmarkControlCallsPostgres/SetLimiterBudget-10                        	    3397	    325548 ns/op	    8930 B/op	     145 allocs/op
+BenchmarkControlCallsPostgres/RequestDrain-10                            	    4351	    273160 ns/op	    5300 B/op	      64 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkControlCallsPostgres/PauseJob+ResumeJob-10         	    2799	    412762 ns/op	    8481 B/op	     131 allocs/op
+BenchmarkControlCallsPostgres/RescheduleJob-10              	    2911	    403751 ns/op	    8851 B/op	     142 allocs/op
+BenchmarkControlCallsPostgres/SetJobPriority-10             	    3154	    407157 ns/op	    8597 B/op	     137 allocs/op
+BenchmarkControlCallsPostgres/RetryJob-10                   	    3139	    387252 ns/op	   10178 B/op	     162 allocs/op
+BenchmarkControlCallsPostgres/RetryJobWithOptions/Force-10  	    2829	    403799 ns/op	   10847 B/op	     168 allocs/op
+BenchmarkControlCallsPostgres/CancelJob-10                  	    2703	    435376 ns/op	    9376 B/op	     146 allocs/op
+BenchmarkControlCallsPostgres/DeleteJob-10                  	    2445	    474682 ns/op	    9907 B/op	     163 allocs/op
+BenchmarkControlCallsPostgres/CancelByParent/20-10          	     584	   2831418 ns/op	  133704 B/op	    1117 allocs/op
+BenchmarkControlCallsPostgres/PauseByParent+ResumeByParent/20-10         	     519	   2162559 ns/op	  127408 B/op	    1042 allocs/op
+BenchmarkControlCallsPostgres/ReplayByParent/20-10                       	     429	   2957508 ns/op	  155548 B/op	    1368 allocs/op
+BenchmarkControlCallsPostgres/BulkJobs/DryRun/200-10                     	     778	   1442997 ns/op	  261257 B/op	    1916 allocs/op
+BenchmarkControlCallsPostgres/BulkJobs/Cancel/20-10                      	     547	   2292819 ns/op	  178810 B/op	    1330 allocs/op
+BenchmarkControlCallsPostgres/PauseQueue+ResumeQueue-10                  	    3955	    302904 ns/op	    6848 B/op	      96 allocs/op
+BenchmarkControlCallsPostgres/SetQueueConcurrency-10                     	    3062	    402908 ns/op	    7828 B/op	     131 allocs/op
+BenchmarkControlCallsPostgres/ListQueues-10                              	     370	   3267755 ns/op	   63312 B/op	    1026 allocs/op
+BenchmarkControlCallsPostgres/SetLimiterBudget-10                        	    3399	    341551 ns/op	    8933 B/op	     145 allocs/op
+BenchmarkControlCallsPostgres/RequestDrain-10                            	    4279	    275648 ns/op	    5300 B/op	      64 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkControlCallsPostgres/PauseJob+ResumeJob-10         	    2965	    385332 ns/op	    8475 B/op	     131 allocs/op
+BenchmarkControlCallsPostgres/RescheduleJob-10              	    3046	    378846 ns/op	    8865 B/op	     142 allocs/op
+BenchmarkControlCallsPostgres/SetJobPriority-10             	    3033	    387162 ns/op	    8598 B/op	     137 allocs/op
+BenchmarkControlCallsPostgres/RetryJob-10                   	    3493	    357556 ns/op	   10180 B/op	     162 allocs/op
+BenchmarkControlCallsPostgres/RetryJobWithOptions/Force-10  	    3056	    390891 ns/op	   10837 B/op	     168 allocs/op
+BenchmarkControlCallsPostgres/CancelJob-10                  	    2811	    394167 ns/op	    9374 B/op	     146 allocs/op
+BenchmarkControlCallsPostgres/DeleteJob-10                  	    2415	    507026 ns/op	    9897 B/op	     163 allocs/op
+BenchmarkControlCallsPostgres/CancelByParent/20-10          	     640	   3154524 ns/op	  133709 B/op	    1117 allocs/op
+BenchmarkControlCallsPostgres/PauseByParent+ResumeByParent/20-10         	     589	   2096707 ns/op	  127391 B/op	    1042 allocs/op
+BenchmarkControlCallsPostgres/ReplayByParent/20-10                       	     508	   3026263 ns/op	  155446 B/op	    1367 allocs/op
+BenchmarkControlCallsPostgres/BulkJobs/DryRun/200-10                     	     716	   1549683 ns/op	  261256 B/op	    1916 allocs/op
+BenchmarkControlCallsPostgres/BulkJobs/Cancel/20-10                      	     403	   2744804 ns/op	  178793 B/op	    1329 allocs/op
+BenchmarkControlCallsPostgres/PauseQueue+ResumeQueue-10                  	    3902	    322735 ns/op	    6849 B/op	      96 allocs/op
+BenchmarkControlCallsPostgres/SetQueueConcurrency-10                     	    2744	    426888 ns/op	    7827 B/op	     131 allocs/op
+BenchmarkControlCallsPostgres/ListQueues-10                              	     291	   3895880 ns/op	   63087 B/op	    1016 allocs/op
+BenchmarkControlCallsPostgres/SetLimiterBudget-10                        	    3610	    350007 ns/op	    8932 B/op	     145 allocs/op
+BenchmarkControlCallsPostgres/RequestDrain-10                            	    4131	    274800 ns/op	    5299 B/op	      64 allocs/op
+PASS

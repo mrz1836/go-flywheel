@@ -207,19 +207,18 @@ func newTranslateErrorPostgresDB(t *testing.T) *gorm.DB {
 }
 
 // keyRaceDBsPostgres mirrors keyRaceDBs on PostgreSQL: a lost key race reaches
-// the replay as the driver's 23505, or as gorm.ErrDuplicatedKey under
+// the replay as the driver's 23505, on a plain handle and on one opened with
 // TranslateError.
 func keyRaceDBsPostgres() []keyRaceDB {
 	return []keyRaceDB{
 		{name: "driver error", open: func(t *testing.T) *gorm.DB { return NewPostgresIsolatedDB(t) }},
-		{name: "TranslateError", open: newTranslateErrorPostgresDB, translated: true},
+		{name: "TranslateError", open: newTranslateErrorPostgresDB},
 	}
 }
 
 // TestReplayRetriesABatchThatLosesAKeyRacePostgres and its bounded twin run the
 // SQLite retry tests' forced key race on PostgreSQL, where the forcing statement
-// aborts the batch's transaction and the error is 23505, or gorm.ErrDuplicatedKey
-// under TranslateError.
+// aborts the batch's transaction and the error is 23505, on either handle.
 func TestReplayRetriesABatchThatLosesAKeyRacePostgres(t *testing.T) {
 	t.Parallel()
 	for _, tc := range keyRaceDBsPostgres() {
@@ -235,7 +234,7 @@ func TestReplayStopsRetryingAKeyRaceItKeepsLosingPostgres(t *testing.T) {
 	for _, tc := range keyRaceDBsPostgres() {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			assertReplayStopsRetryingALostKeyRace(t, tc.open(t), tc.translated)
+			assertReplayStopsRetryingALostKeyRace(t, tc.open(t))
 		})
 	}
 }
@@ -310,8 +309,8 @@ func awaitBlockedBy(t *testing.T, db *gorm.DB, pid int64, msg string) {
 // against a replay's UPDATE, the one window the UPDATE's guard cannot close. The
 // enqueue's row is written but not committed, so the replay's SELECT and its
 // guard both read the key as free; the UPDATE then waits on the index entry, and
-// the enqueue's commit fails it with 23505 — gorm.ErrDuplicatedKey when the
-// replay's handle has TranslateError. The replay reruns the batch, reads the
+// the enqueue's commit fails it with 23505, on a handle with TranslateError
+// too. The replay reruns the batch, reads the
 // committed holder, and leaves the job terminal, so the caller sees only the
 // outcome.
 func TestReplayRetriesABatchAConcurrentEnqueueRacesPostgres(t *testing.T) {
@@ -449,7 +448,7 @@ func replayLosesAKeyDeadlock(t *testing.T) bool {
 // can probe jobs_unique_active_key under a generic plan, the plan a cached
 // prepared statement settles on, where only literals prove a partial index's
 // predicate. It explains the two statements the replay actually sends, recorded
-// as GORM built them, with the sequential scan disabled.
+// as they were sent, with the sequential scan disabled.
 func TestReplayHolderLookupReachesTheActiveKeyIndexPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)

@@ -1635,19 +1635,6 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 	return b.Kind, datatypes.JSON(specJSON), nil
 }
 
-// fireBarrierIfComplete is fireBarrierIfCompleteOn for a caller that holds a
-// GORM handle: the controls (CancelJob, CancelByParent, and a bulk cancel). Its
-// statements run on tx's own connection, so they join tx's transaction.
-func fireBarrierIfComplete(
-	ctx context.Context, tx *gorm.DB, parentID, spawnedBy string, spawnedByMetadata []byte,
-) (fired bool, err error) {
-	ex, err := bridgeGORM(tx)
-	if err != nil {
-		return false, fmt.Errorf("jobs: barrier check: %w", err)
-	}
-	return fireBarrierIfCompleteOn(ctx, ex, parentID, spawnedBy, spawnedByMetadata)
-}
-
 // fireBarrierIfCompleteOn enqueues a parent's barrier continuation when the
 // child that just became terminal in ex's transaction was the last of the
 // generation still pending, and reports whether it did. Every path that makes a

@@ -34,7 +34,13 @@ type softDeleteHandling struct {
 // listed here with the decision behind it.
 func softDeleteInventory() map[string]softDeleteHandling {
 	return map[string]softDeleteHandling{
-		"client.go insertJobsSQL": {unscoped: "an insert: there is no row yet to have been deleted"},
+		"bulk.go bulkRun.countSelection": {filters: true},
+		"bulk.go bulkRun.lockCandidates": {filters: true},
+		"bulk.go bulkRun.probe":          {filters: true},
+		"bulk.go bulkRun.readBatch":      {filters: true},
+		"bulk.go bulkRun.readSample":     {filters: true},
+		"bulk.go bulkRun.write":          {filters: true},
+		"client.go insertJobsSQL":        {unscoped: "an insert: there is no row yet to have been deleted"},
 		"client.go readKeyHoldersOn": {
 			unscoped: "the unique indexes have no deleted_at condition, so a soft-deleted job still holds its key",
 		},
@@ -64,15 +70,19 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"health.go finalAttemptErrorsSQL": {
 			unscoped: "the job ids come from a read of failed jobs scoped to live ones",
 		},
-		"inspect.go CountActiveByKind":      {filters: true},
-		"inspect.go QueueDepths":            {filters: true},
-		"inspect.go claimableCountsSQL":     {filters: true},
-		"inspect.go finishedPage":           {filters: true},
-		"inspect.go heldCountsSQL":          {filters: true},
-		"inspect.go listRunning":            {filters: true},
-		"job_detail.go GetJobWithOptions":   {filters: true},
-		"job_count.go CountJobsWithOptions": {filters: true},
-		"job_query.go listPageSQL":          {filters: true},
+		"inspect.go CountActiveByKind":        {filters: true},
+		"inspect.go QueueDepths":              {filters: true},
+		"inspect.go claimableCountsSQL":       {filters: true},
+		"inspect.go finishedPage":             {filters: true},
+		"inspect.go heldCountsSQL":            {filters: true},
+		"inspect.go listRunning":              {filters: true},
+		"job_audit.go lockJobSQL":             {filters: true},
+		"job_audit.go lockJobStatesSQL":       {filters: true},
+		"job_audit.go updateJobsReturningIDs": {filters: true},
+		"job_audit.go updateLockedJob":        {filters: true},
+		"job_detail.go GetJobWithOptions":     {filters: true},
+		"job_count.go CountJobsWithOptions":   {filters: true},
+		"job_query.go listPageSQL":            {filters: true},
 		"periodic_controls.go historyJobsSQL": {
 			unscoped: "a fire of a soft-deleted job still happened; its state is reported",
 		},
@@ -87,6 +97,8 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"read.go ListJobs":                    {filters: true},
 		"read.go Overview":                    {filters: true},
 		"read.go findJobViewSQL":              {filters: true},
+		"replay.go countReplayScope":          {filters: true},
+		"replay.go readReplayBatch":           {filters: true},
 		"replay.go activeKeyHeld": {
 			unscoped: "jobs_unique_active_key has no deleted_at condition, so a soft-deleted holder still blocks",
 		},
@@ -103,6 +115,10 @@ func softDeleteInventory() map[string]softDeleteHandling {
 			unscoped: "it reports what a retention pass would delete, which includes soft-deleted jobs",
 		},
 		"runner.go Runner.pendingCount": {filters: true},
+		"schedule.go retryActiveKeySQL": {filters: true},
+		"schedule.go scopeBatch":        {filters: true},
+		"schedule.go scopeByParent #1":  {filters: true},
+		"schedule.go scopeByParent #2":  {filters: true},
 		"seed.go seedJobSQL": {
 			unscoped: "a soft-deleted job's history can still be seeded, as before the executor path",
 		},

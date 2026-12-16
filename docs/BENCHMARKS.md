@@ -1214,6 +1214,9 @@ What it says:
 
 ### Reproducing
 
+The same runs, before and after the controls moved to plain SQL, are measured on another machine in
+[The controls as plain SQL](#the-controls-as-plain-sql): the same plans, and times within one run's spread.
+
 ```bash
 export FLYWHEEL_LOADTEST_DATABASE_URL="postgres://localhost:5432/flywheel_test?sslmode=disable"
 
@@ -1850,7 +1853,8 @@ primary key and the entries go to their own table.
 
 The 30,000-job replay [above](#replaying-a-failed-cohort-re-convergence-and-the-one-more-try-defect-it-replaces)
 was measured before the history existed; at this cost its replay writes 30,000 entries in a little over
-a second more.
+a second more. Both calls run as plain SQL now, measured on Homebrew PostgreSQL in
+[The controls as plain SQL](#the-controls-as-plain-sql): 7–9 % faster, with half the allocations.
 
 ```bash
 # Run on the commit before the change (the benchmark uses only the controls' existing API), then on the change.
@@ -2530,6 +2534,139 @@ comparisons, [`run-stats-reads-sql-benchstat.txt`](benchmarks/run-stats-reads-sq
 explain before this change, [`run-stats-reads-sql-stats-before-1m.txt`](benchmarks/run-stats-reads-sql-stats-before-1m.txt),
 and after it, [`stats-plans-1m.txt`](benchmarks/stats-plans-1m.txt), and the round log with the load of each
 run, [`run-stats-reads-sql-rounds.txt`](benchmarks/run-stats-reads-sql-rounds.txt).
+
+<br/>
+
+## The controls as plain SQL
+
+The operator controls moved last: the single-job controls, retry and cancel, the parent-scoped controls,
+replay, bulk actions, the queue controls and the queue listing, limiter budgets and drain requests, with the
+control history each writes ([What the controls run](DATABASE.md#what-the-controls-run)). Each sends the
+statements GORM sent, in the same transactions and the same lock order, so what changed is the cost of
+building them and reading their rows: **every call allocates less, 15–67 % fewer times and 11–76 % fewer bytes;
+the single-job and queue, limiter and drain controls run 6–34 % faster wherever the difference is significant;
+a bulk dry run runs 18 % faster on SQLite and in half the time on PostgreSQL; and no call got significantly
+slower.**
+
+**Statements per call** are unchanged, the audit trail's included. `TestControlStatementCounts` pins each call's
+statements by verb on both dialects; it passed on the GORM code before any control moved.
+
+**Per call.** `BenchmarkControlCalls` times each control on one database: 2,000 jobs across six states, ten
+kinds, 20 queues with a queue row each and 50 parents, and beside them the rows each control acts on. A call
+that changes its rows for good (a cancel, a forced retry, a replay, a drain) has them put back by primary key
+outside the timer, and a delete gets a fresh job there, so `jobs` keeps its size whatever the run's iteration
+count. A parent-scoped call and a bulk apply change 20 jobs, a bulk dry run walks 200. The PostgreSQL schema
+is analyzed after seeding. Through `benchstat` (medians; `~` is no significant difference), ten samples a side:
+
+| SQLite (file, WAL) | Time before → after | Bytes before → after | Allocations before → after |
+|---|---|---|---|
+| `PauseJob`, then `ResumeJob` | 152.3 → 123.7 µs (~) | 28.2 → 8.4 KiB | 333 → 146 |
+| `RescheduleJob` | 133.9 → 107.0 µs (~) | 28.8 → 8.8 KiB | 345 → 158 |
+| `SetJobPriority` | 134.1 → 105.0 µs (~) | 28.4 → 8.6 KiB | 340 → 152 |
+| `RetryJob` | 145.3 → 117.7 µs (−19 %) | 30.3 → 10.2 KiB | 365 → 179 |
+| `RetryJobWithOptions`, `Force` with a budget | 178.8 → 147.7 µs (~) | 31.5 → 10.9 KiB | 372 → 185 |
+| `CancelJob` | 173.9 → 140.2 µs (−19 %) | 29.6 → 9.4 KiB | 351 → 163 |
+| `DeleteJob` | 171.3 → 138.9 µs (−19 %) | 24.1 → 9.5 KiB | 334 → 182 |
+| `CancelByParent`, 20 children | 2.00 → 1.92 ms (~) | 165.7 → 80.5 KiB | 2,058 → 1,291 |
+| `PauseByParent`, then `ResumeByParent`, 20 | 1.86 → 1.72 ms (~) | 159.3 → 76.7 KiB | 1,972 → 1,210 |
+| `ReplayByParent`, 20 | 1.98 → 1.77 ms (~) | 188.8 → 88.9 KiB | 2,396 → 1,535 |
+| `BulkJobs`, a dry run over 200 | 1.67 → 1.37 ms (−18 %) | 406.9 → 311.4 KiB | 6,617 → 4,648 |
+| `BulkJobs`, a cancel of 20 | 2.15 → 1.87 ms (−13 %) | 205.1 → 129.2 KiB | 2,886 → 1,821 |
+| `PauseQueue`, then `ResumeQueue` | 107.9 → 73.2 µs (−32 %) | 23.7 → 7.4 KiB | 244 → 112 |
+| `SetQueueConcurrency` | 129.1 → 85.8 µs (−34 %) | 30.3 → 7.9 KiB | 340 → 146 |
+| `ListQueues`, 20 queues | 1.52 → 1.47 ms (~) | 40.8 → 33.1 KiB | 841 → 668 |
+| `SetLimiterBudget` | 113.9 → 87.1 µs (−23 %) | 25.7 → 9.0 KiB | 308 → 162 |
+| `RequestDrain` | 108.9 → 81.6 µs (−25 %) | 19.1 → 5.6 KiB | 197 → 75 |
+
+| PostgreSQL | Time before → after | Bytes before → after | Allocations before → after |
+|---|---|---|---|
+| `PauseJob`, then `ResumeJob` | 428.2 → 396.4 µs (−7 %) | 29.2 → 8.3 KiB | 330 → 131 |
+| `RescheduleJob` | 416.3 → 397.3 µs (~) | 29.6 → 8.6 KiB | 341 → 142 |
+| `SetJobPriority` | 437.6 → 384.1 µs (−12 %) | 29.3 → 8.4 KiB | 336 → 137 |
+| `RetryJob` | 414.4 → 365.4 µs (−12 %) | 31.2 → 9.9 KiB | 360 → 162 |
+| `RetryJobWithOptions`, `Force` with a budget | 450.1 → 411.6 µs (~) | 32.4 → 10.6 KiB | 367 → 168 |
+| `CancelJob` | 444.0 → 406.0 µs (~) | 30.5 → 9.2 KiB | 346 → 146 |
+| `DeleteJob` | 521.7 → 492.0 µs (−6 %) | 25.1 → 9.7 KiB | 322 → 163 |
+| `CancelByParent`, 20 children | 2.70 → 2.98 ms (~) | 224.0 → 130.6 KiB | 2,002 → 1,117 |
+| `PauseByParent`, then `ResumeByParent`, 20 | 2.34 → 2.16 ms (~) | 216.8 → 124.4 KiB | 1,923 → 1,042 |
+| `ReplayByParent`, 20 | 3.52 → 2.98 ms (~) | 261.0 → 151.9 KiB | 2,349 → 1,368 |
+| `BulkJobs`, a dry run over 200 | 3.01 → 1.50 ms (−50 %) | 349.0 → 255.1 KiB | 3,888 → 1,916 |
+| `BulkJobs`, a cancel of 20 | 3.71 → 2.44 ms (~) | 262.4 → 174.6 KiB | 2,515 → 1,330 |
+| `PauseQueue`, then `ResumeQueue` | 332.9 → 304.3 µs (−9 %) | 24.1 → 6.7 KiB | 237 → 96 |
+| `SetQueueConcurrency` | 431.0 → 396.4 µs (−8 %) | 31.4 → 7.6 KiB | 338 → 131 |
+| `ListQueues`, 20 queues | 3.43 → 3.28 ms (~) | 69.5 → 61.6 KiB | 1,191 → 1,016 |
+| `SetLimiterBudget` | 393.0 → 343.7 µs (−13 %) | 26.5 → 8.7 KiB | 302 → 145 |
+| `RequestDrain` | 319.2 → 288.7 µs (−10 %) | 19.5 → 5.2 KiB | 194 → 64 |
+
+The six interleaved rounds met stalls from other processes: in rounds 4 and 5 most PostgreSQL calls after the
+change had a slow sample (`CancelJob` 14.3 ms and 3.0 ms, against about 0.4 ms in every other run), and in
+rounds 5 and 6 the SQLite ones did (`CancelByParent` 8.2 and 11.1 ms, against 1.7–1.9 ms). Four more
+alternating rounds of each dialect make ten samples a side; the SQLite four ran through a load spike of their
+own (a one-minute load average up to 123, on both sides), which widened both sides' spread. So read the `~`
+rows by their medians and samples: five of `PauseJob`'s six SQLite samples after are below every sample
+before, and a bulk dry run on PostgreSQL took 1.77–5.94 ms before against 1.38–1.73 ms after, but for two
+samples in the stall. The batched calls spend most of their time in the database: their rows' locks, the
+guarded update and an entry per job.
+
+**The scoped controls over 10,000 children** (`BenchmarkScopedControlsPostgres`, two passes of `-count=3`
+in alternating order, six samples a side): `CancelByParent` 851.1 → 776.2 ms (−9 %), `ReplayByParent` 872.4 →
+807.8 ms (−7 %), each with half the allocations (784,300 → 384,900 and 915,200 → 495,100) and a third fewer
+bytes. Each changes 10,000 children in ten batches and writes 10,000 entries, 20 inserts of 500.
+
+**At 1,000,000 jobs.** `explain -query bulk -jobs 1000000`, once per side, on the fixture of
+[Bulk controls by filter](#bulk-controls-by-filter-a-dry-run-and-an-apply-at-1000000-jobs). Every run read the
+same batches with the same statement but for spacing, quoting and GORM's parentheses, and every plan but one
+is the same: the 10,000-job cohort's dry run without `jobs_explore_kind` walked `jobs_pkey` before and took a
+bitmap scan of `jobs_state` with a top-500 sort after, the choice each run's fresh `ANALYZE` made between
+plans of close cost. One run a side, so read the times as one run's spread:
+
+| Run at 1M | Index | Wall before → after | p50 batch before → after |
+|---|---|---|---|
+| 10,000-job cohort, dry run | with | 114.0 → 108.6 ms | 2.41 → 2.57 ms |
+| 10,000-job cohort, apply | with | 2.88 → 2.35 s | 142.1 → 119.1 ms |
+| 100,000-job cohort, dry run | with | 499.5 → 483.0 ms | 1.99 → 1.95 ms |
+| 100,000-job cohort, apply | with | 9.13 → 9.30 s | 42.5 → 41.5 ms |
+| 10,000-job cohort, dry run | without | 1.74 → 1.58 s | 80.1 → 79.2 ms |
+| 10,000-job cohort, apply | without | 1.33 → 1.41 s | 58.7 → 59.0 ms |
+| 100,000-job cohort, dry run | without | 693.1 → 675.5 ms | 2.14 → 2.08 ms |
+| 100,000-job cohort, apply | without | 10.63 → 7.97 s | 35.9 → 33.1 ms |
+
+The largest apply's wall time before carries a 455 ms batch and a 109 ms p95, against 240 and 78 ms after, the
+spread a shared machine gives a write-heavy run; its median batch moved by under a tenth.
+
+**Environment.** Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3 (arm64); Go 1.27.5; PostgreSQL 17.12 (Homebrew)
+on the same machine, with the parameters of [Environment](#environment). Before is `1c16da8`, the code before
+this change with its tests and `BenchmarkControlCalls` added; after is this change. Each side was built once;
+the rounds alternated, before then after, then after then before. The machine was shared, and the round log
+records the load before every run.
+
+```bash
+# Build each side once, at its commit, from the module root:
+go test -c -o core.test ./internal/core
+go test -c -tags=integration -o core-pg.test ./internal/core
+go build -tags=loadtest -o explain ./loadtest/cmd/explain
+# Then, per round and side (the test binaries run from their package's directory):
+./core.test -test.run '^$' -test.bench 'BenchmarkControlCalls$' -test.benchmem
+FLYWHEEL_TEST_DATABASE_URL=... ./core-pg.test -test.run '^$' -test.bench 'BenchmarkControlCallsPostgres$' -test.benchmem
+FLYWHEEL_TEST_DATABASE_URL=... ./core-pg.test -test.run '^$' -test.bench BenchmarkScopedControlsPostgres \
+  -test.benchtime=5x -test.count=3 -test.benchmem
+benchstat before=<before outputs> after=<after outputs>
+# Once per side:
+./explain -dsn ... -query bulk -jobs 1000000 -timeout 90m -out <report.txt>
+```
+
+Raw outputs: [`controls-sql-calls-before.txt`](benchmarks/controls-sql-calls-before.txt) and
+[`controls-sql-calls-after.txt`](benchmarks/controls-sql-calls-after.txt) (the six rounds),
+[`controls-sql-calls-sqlite-extra-before.txt`](benchmarks/controls-sql-calls-sqlite-extra-before.txt),
+[`controls-sql-calls-sqlite-extra-after.txt`](benchmarks/controls-sql-calls-sqlite-extra-after.txt),
+[`controls-sql-calls-pg-extra-before.txt`](benchmarks/controls-sql-calls-pg-extra-before.txt) and
+[`controls-sql-calls-pg-extra-after.txt`](benchmarks/controls-sql-calls-pg-extra-after.txt) (the four rounds
+more of each), [`controls-sql-scoped-before.txt`](benchmarks/controls-sql-scoped-before.txt) and
+[`controls-sql-scoped-after.txt`](benchmarks/controls-sql-scoped-after.txt), the `benchstat` comparisons,
+[`controls-sql-benchstat.txt`](benchmarks/controls-sql-benchstat.txt), the 1M reports,
+[`controls-sql-bulk-1m-before.txt`](benchmarks/controls-sql-bulk-1m-before.txt) and
+[`controls-sql-bulk-1m-after.txt`](benchmarks/controls-sql-bulk-1m-after.txt), and the round log with the load
+of each run, [`controls-sql-rounds.txt`](benchmarks/controls-sql-rounds.txt).
 
 <br/>
 

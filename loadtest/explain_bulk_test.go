@@ -34,6 +34,14 @@ func TestBulkBatchSpansSplitsARunAtEachBatchRead(t *testing.T) {
 	if len(reads) != 3 || !reads[2].begin.Equal(at(40)) {
 		t.Fatalf("reads = %v, want the three batch reads", reads)
 	}
+	// A batch read written by hand, with a space after each comma, is one too;
+	// the locked re-read, with the same columns and no LIMIT, is not.
+	if !isBulkBatchRead(`SELECT jobs.id, jobs.state, jobs.kind FROM jobs WHERE jobs.id > $1 ORDER BY jobs.id LIMIT $2`) {
+		t.Error("a hand-written batch read is not recognized")
+	}
+	if isBulkBatchRead(`SELECT jobs.id, jobs.state, jobs.kind FROM jobs WHERE jobs.id IN ($1) ORDER BY jobs.id FOR UPDATE`) {
+		t.Error("a locked re-read is taken for a batch read")
+	}
 }
 
 // TestPercentileIsNearestRank pins the batch percentiles: nearest rank, over

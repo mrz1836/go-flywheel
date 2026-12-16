@@ -504,9 +504,9 @@ func TestPeriodicWritersReturnNotFound(t *testing.T) {
 
 // TestCancelJobSurfacesClassificationReadError drives the error branch of the
 // read CancelJob classifies a miss from: its lock read of the job. The read is
-// failed on its own — gorm routes it through the Query callbacks while Updates
-// goes through the Update callbacks — and only for the second cancel, so the
-// first proves the cancel itself still works.
+// failed on its own, recognized by its text where it leaves for the database,
+// and only for the second cancel, so the first proves the cancel itself still
+// works.
 func TestCancelJobSurfacesClassificationReadError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -514,14 +514,14 @@ func TestCancelJobSurfacesClassificationReadError(t *testing.T) {
 
 	seedJob(t, db, jobRow{ID: "j-active", Kind: "k", State: string(StateAvailable)})
 
-	errQuery := errors.New("query callback failed")
+	errQuery := errors.New("lock read failed")
 	var failLockRead atomic.Bool
-	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:fail_query",
-		func(tx *gorm.DB) {
-			if _, isLockRead := tx.Statement.Dest.(*jobRow); isLockRead && failLockRead.Load() {
-				_ = tx.AddError(errQuery)
-			}
-		}))
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if isLockJobRead(query) && failLockRead.Load() {
+			return errQuery
+		}
+		return nil
+	}})
 
 	// Assert the write still works first, so a passing result cannot come from the
 	// UPDATE failing instead of the classifying read.

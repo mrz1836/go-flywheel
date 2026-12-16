@@ -1,0 +1,206 @@
+bulk controls by filter — postgres://localhost:5432/flywheel_test
+server: PostgreSQL 17.12 (Homebrew) on aarch64-apple-darwin24.6.0, compiled by Apple clang version 17.0.0 (clang-1700.6.4.2), 64-bit
+schema: lt_dnmd2knyj1sw_1p5f_1
+fixture: 1000000 jobs over 30 days across five kinds: cohort.small (every 100th job) and cohort.large
+  (every 10th), each discarded on its last attempt and spread evenly across the ids; and mail.send,
+  report.build, and sync.pull: succeeded 75%, discarded 5%, available 10%, retryable 5%, running 5%;
+  queues default 69%, bulk 30%, urgent 1%
+jobs: 427.2 MB total, 218.5 MB of indexes; jobs_explore_kind 68.5 MB
+
+Each run is one BulkJobs call: a forced retry (Retry.Force) of one cohort's discarded jobs,
+Query{Kinds: [cohort], States: [discarded]}, in batches of 500 with MaxJobs at the cohort's size,
+timed whole by the wall clock. A batch's time runs from the start of its read to the start of the
+next batch's read, or to the call's return for the last, so it holds the read and, for an apply, the
+batch's transaction: the locked re-read, the update, the audit entries, and the commit. After an
+apply, its cohort is reset to discarded, job_audit truncated, and jobs vacuumed, so every run starts
+from the same table. "with" runs with jobs_explore_kind installed from ExplorerIndexSet; "without"
+drops it and analyzes jobs. Each plan is one batch's read past the first batch's cursor, explained
+with EXPLAIN (ANALYZE, BUFFERS) against the cohort as the run read it.
+
+run                            index     matched  changed  batches          wall    p50 batch    p95 batch    max batch
+cohort.small (10000), dry run  with        10000    10000       20     114.034ms      2.410ms      9.237ms     10.060ms
+cohort.small (10000), apply    with        10000    10000       20    2877.636ms    142.085ms    178.588ms    186.878ms
+cohort.large (100000), dry run with       100000   100000      200     499.529ms      1.992ms      2.452ms     10.469ms
+cohort.large (100000), apply   with       100000   100000      200    9133.223ms     42.470ms     66.007ms     90.336ms
+cohort.small (10000), dry run  without     10000    10000       20    1739.906ms     80.051ms    120.818ms    313.570ms
+cohort.small (10000), apply    without     10000    10000       20    1325.214ms     58.706ms     62.901ms     67.376ms
+cohort.large (100000), dry run without    100000   100000      200     693.091ms      2.137ms      4.487ms     18.148ms
+cohort.large (100000), apply   without    100000   100000      200   10634.843ms     35.876ms    108.556ms    455.151ms
+
+=== cohort.small (10000), dry run, with jobs_explore_kind: one batch's read ===
+
+SELECT batch.*, EXISTS (SELECT 1 FROM jobs AS holder WHERE holder.unique_active_key = batch.unique_active_key AND holder.state IN ('available', 'running', 'retryable', 'scheduled', 'paused') AND holder.id <> batch.id) AS held, (batch.state = 'cancelled' AND EXISTS (SELECT 1 FROM job_runs AS r WHERE r.job_id = batch.id AND r.attempt = batch.attempt AND r.outcome = 'started')) AS attempt_runs FROM (SELECT jobs.id,jobs.state,jobs.kind,jobs.parent_job_id,jobs.unique_key,jobs.unique_active_key,jobs.scheduled_at,jobs.attempt FROM "jobs" WHERE (jobs.state = 'discarded' AND jobs.kind IN ('cohort.small')) AND jobs.id > '019b7e90-3d80-7000-8000-00000000c2ec' AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id LIMIT 500) AS batch ORDER BY batch.id
+
+plan:
+  Subquery Scan on batch  (cost=0.55..18547.10 rows=500 width=171) (actual time=0.022..0.485 rows=500 loops=1)
+    Buffers: shared hit=508
+    ->  Limit  (cost=0.55..10389.60 rows=500 width=169) (actual time=0.020..0.398 rows=500 loops=1)
+          Buffers: shared hit=508
+          ->  Index Scan using jobs_explore_kind on jobs  (cost=0.55..32227.37 rows=1551 width=169) (actual time=0.020..0.376 rows=500 loops=1)
+                Index Cond: ((kind = 'cohort.small'::text) AND (id > '019b7e90-3d80-7000-8000-00000000c2ec'::text))
+                Filter: (state = 'discarded'::text)
+                Buffers: shared hit=508
+    SubPlan 1
+      ->  Index Scan using jobs_unique_active_key on jobs holder  (cost=0.12..8.14 rows=1 width=0) (actual time=0.000..0.000 rows=0 loops=500)
+            Index Cond: (unique_active_key = batch.unique_active_key)
+            Filter: (id <> batch.id)
+    SubPlan 3
+      ->  Seq Scan on job_runs r  (cost=0.00..11.75 rows=1 width=40) (never executed)
+            Filter: (outcome = 'started'::text)
+  Planning:
+    Buffers: shared hit=12
+  Planning Time: 0.196 ms
+  Execution Time: 0.511 ms
+
+=== cohort.small (10000), apply, with jobs_explore_kind: one batch's read ===
+
+SELECT jobs.id,jobs.state,jobs.kind,jobs.parent_job_id,jobs.unique_key,jobs.unique_active_key,jobs.scheduled_at,jobs.attempt FROM "jobs" WHERE (jobs.state = 'discarded' AND jobs.kind IN ('cohort.small')) AND jobs.id > '019b7e90-3d80-7000-8000-00000000c2ec' AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id LIMIT 500
+
+plan:
+  Limit  (cost=0.55..10974.07 rows=500 width=169) (actual time=0.016..0.175 rows=500 loops=1)
+    Buffers: shared hit=70 read=12
+    ->  Index Scan using jobs_explore_kind on jobs  (cost=0.55..29694.91 rows=1353 width=169) (actual time=0.016..0.155 rows=500 loops=1)
+          Index Cond: ((kind = 'cohort.small'::text) AND (id > '019b7e90-3d80-7000-8000-00000000c2ec'::text))
+          Filter: (state = 'discarded'::text)
+          Buffers: shared hit=70 read=12
+  Planning:
+    Buffers: shared hit=73 dirtied=5
+  Planning Time: 0.225 ms
+  Execution Time: 0.191 ms
+
+=== cohort.large (100000), dry run, with jobs_explore_kind: one batch's read ===
+
+SELECT batch.*, EXISTS (SELECT 1 FROM jobs AS holder WHERE holder.unique_active_key = batch.unique_active_key AND holder.state IN ('available', 'running', 'retryable', 'scheduled', 'paused') AND holder.id <> batch.id) AS held, (batch.state = 'cancelled' AND EXISTS (SELECT 1 FROM job_runs AS r WHERE r.job_id = batch.id AND r.attempt = batch.attempt AND r.outcome = 'started')) AS attempt_runs FROM (SELECT jobs.id,jobs.state,jobs.kind,jobs.parent_job_id,jobs.unique_key,jobs.unique_active_key,jobs.scheduled_at,jobs.attempt FROM "jobs" WHERE (jobs.state = 'discarded' AND jobs.kind IN ('cohort.large')) AND jobs.id > '019b77a0-3660-7000-8000-000000001383' AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id LIMIT 500) AS batch ORDER BY batch.id
+
+plan:
+  Subquery Scan on batch  (cost=0.42..10775.42 rows=500 width=171) (actual time=0.022..1.452 rows=500 loops=1)
+    Buffers: shared hit=109 read=172
+    ->  Limit  (cost=0.42..2617.92 rows=500 width=169) (actual time=0.021..1.361 rows=500 loops=1)
+          Buffers: shared hit=109 read=172
+          ->  Index Scan using jobs_pkey on jobs  (cost=0.42..81116.69 rows=15495 width=169) (actual time=0.020..1.340 rows=500 loops=1)
+                Index Cond: (id > '019b77a0-3660-7000-8000-000000001383'::text)
+                Filter: ((deleted_at IS NULL) AND (state = 'discarded'::text) AND (kind = 'cohort.large'::text))
+                Rows Removed by Filter: 4500
+                Buffers: shared hit=109 read=172
+    SubPlan 1
+      ->  Index Scan using jobs_unique_active_key on jobs holder  (cost=0.12..8.14 rows=1 width=0) (actual time=0.000..0.000 rows=0 loops=500)
+            Index Cond: (unique_active_key = batch.unique_active_key)
+            Filter: (id <> batch.id)
+    SubPlan 3
+      ->  Seq Scan on job_runs r  (cost=0.00..11.75 rows=1 width=40) (never executed)
+            Filter: (outcome = 'started'::text)
+  Planning:
+    Buffers: shared hit=15 read=1
+  Planning Time: 0.151 ms
+  Execution Time: 1.471 ms
+
+=== cohort.large (100000), apply, with jobs_explore_kind: one batch's read ===
+
+SELECT jobs.id,jobs.state,jobs.kind,jobs.parent_job_id,jobs.unique_key,jobs.unique_active_key,jobs.scheduled_at,jobs.attempt FROM "jobs" WHERE (jobs.state = 'discarded' AND jobs.kind IN ('cohort.large')) AND jobs.id > '019b77a0-3660-7000-8000-000000001383' AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id LIMIT 500
+
+plan:
+  Limit  (cost=0.42..3685.25 rows=500 width=169) (actual time=0.029..2.143 rows=500 loops=1)
+    Buffers: shared hit=652 read=596
+    ->  Index Scan using jobs_pkey on jobs  (cost=0.42..109668.29 rows=14881 width=169) (actual time=0.029..2.122 rows=500 loops=1)
+          Index Cond: (id > '019b77a0-3660-7000-8000-000000001383'::text)
+          Filter: ((deleted_at IS NULL) AND (state = 'discarded'::text) AND (kind = 'cohort.large'::text))
+          Rows Removed by Filter: 4500
+          Buffers: shared hit=652 read=596
+  Planning:
+    Buffers: shared hit=102 read=2 dirtied=6
+  Planning Time: 0.419 ms
+  Execution Time: 2.161 ms
+
+=== cohort.small (10000), dry run, without jobs_explore_kind: one batch's read ===
+
+SELECT batch.*, EXISTS (SELECT 1 FROM jobs AS holder WHERE holder.unique_active_key = batch.unique_active_key AND holder.state IN ('available', 'running', 'retryable', 'scheduled', 'paused') AND holder.id <> batch.id) AS held, (batch.state = 'cancelled' AND EXISTS (SELECT 1 FROM job_runs AS r WHERE r.job_id = batch.id AND r.attempt = batch.attempt AND r.outcome = 'started')) AS attempt_runs FROM (SELECT jobs.id,jobs.state,jobs.kind,jobs.parent_job_id,jobs.unique_key,jobs.unique_active_key,jobs.scheduled_at,jobs.attempt FROM "jobs" WHERE (jobs.state = 'discarded' AND jobs.kind IN ('cohort.small')) AND jobs.id > '019b7e90-3d80-7000-8000-00000000c2ec' AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id LIMIT 500) AS batch ORDER BY batch.id
+
+plan:
+  Subquery Scan on batch  (cost=1000.45..43249.51 rows=500 width=171) (actual time=10.082..17.632 rows=500 loops=1)
+    Buffers: shared hit=14061 read=2389
+    ->  Limit  (cost=1000.45..35092.01 rows=500 width=169) (actual time=10.075..17.517 rows=500 loops=1)
+          Buffers: shared hit=14061 read=2389
+          ->  Gather Merge  (cost=1000.45..99456.89 rows=1444 width=169) (actual time=10.074..17.495 rows=500 loops=1)
+                Workers Planned: 2
+                Workers Launched: 2
+                Buffers: shared hit=14061 read=2389
+                ->  Parallel Index Scan using jobs_pkey on jobs  (cost=0.42..98290.19 rows=602 width=169) (actual time=0.084..9.277 rows=220 loops=3)
+                      Index Cond: (id > '019b7e90-3d80-7000-8000-00000000c2ec'::text)
+                      Filter: ((deleted_at IS NULL) AND (state = 'discarded'::text) AND (kind = 'cohort.small'::text))
+                      Rows Removed by Filter: 21761
+                      Buffers: shared hit=14061 read=2389
+    SubPlan 1
+      ->  Index Scan using jobs_unique_active_key on jobs holder  (cost=0.12..8.14 rows=1 width=0) (actual time=0.000..0.000 rows=0 loops=500)
+            Index Cond: (unique_active_key = batch.unique_active_key)
+            Filter: (id <> batch.id)
+    SubPlan 3
+      ->  Seq Scan on job_runs r  (cost=0.00..11.75 rows=1 width=40) (never executed)
+            Filter: (outcome = 'started'::text)
+  Planning:
+    Buffers: shared hit=12
+  Planning Time: 0.145 ms
+  Execution Time: 17.658 ms
+
+=== cohort.small (10000), apply, without jobs_explore_kind: one batch's read ===
+
+SELECT jobs.id,jobs.state,jobs.kind,jobs.parent_job_id,jobs.unique_key,jobs.unique_active_key,jobs.scheduled_at,jobs.attempt FROM "jobs" WHERE (jobs.state = 'discarded' AND jobs.kind IN ('cohort.small')) AND jobs.id > '019b7e90-3d80-7000-8000-00000000c2ec' AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id LIMIT 500
+
+plan:
+  Limit  (cost=1000.45..35598.33 rows=500 width=169) (actual time=13.452..20.842 rows=500 loops=1)
+    Buffers: shared hit=13114 read=3508
+    ->  Gather Merge  (cost=1000.45..99050.84 rows=1417 width=169) (actual time=13.452..20.821 rows=500 loops=1)
+          Workers Planned: 2
+          Workers Launched: 2
+          Buffers: shared hit=13114 read=3508
+          ->  Parallel Index Scan using jobs_pkey on jobs  (cost=0.42..97887.25 rows=590 width=169) (actual time=0.106..11.499 rows=223 loops=3)
+                Index Cond: (id > '019b7e90-3d80-7000-8000-00000000c2ec'::text)
+                Filter: ((deleted_at IS NULL) AND (state = 'discarded'::text) AND (kind = 'cohort.small'::text))
+                Rows Removed by Filter: 22018
+                Buffers: shared hit=13114 read=3508
+  Planning:
+    Buffers: shared hit=89 dirtied=7
+  Planning Time: 0.285 ms
+  Execution Time: 20.866 ms
+
+=== cohort.large (100000), dry run, without jobs_explore_kind: one batch's read ===
+
+SELECT batch.*, EXISTS (SELECT 1 FROM jobs AS holder WHERE holder.unique_active_key = batch.unique_active_key AND holder.state IN ('available', 'running', 'retryable', 'scheduled', 'paused') AND holder.id <> batch.id) AS held, (batch.state = 'cancelled' AND EXISTS (SELECT 1 FROM job_runs AS r WHERE r.job_id = batch.id AND r.attempt = batch.attempt AND r.outcome = 'started')) AS attempt_runs FROM (SELECT jobs.id,jobs.state,jobs.kind,jobs.parent_job_id,jobs.unique_key,jobs.unique_active_key,jobs.scheduled_at,jobs.attempt FROM "jobs" WHERE (jobs.state = 'discarded' AND jobs.kind IN ('cohort.large')) AND jobs.id > '019b77a0-3660-7000-8000-000000001383' AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id LIMIT 500) AS batch ORDER BY batch.id
+
+plan:
+  Subquery Scan on batch  (cost=0.42..11690.20 rows=500 width=171) (actual time=0.030..2.365 rows=500 loops=1)
+    Buffers: shared hit=646 read=602
+    ->  Limit  (cost=0.42..3532.70 rows=500 width=169) (actual time=0.029..2.271 rows=500 loops=1)
+          Buffers: shared hit=646 read=602
+          ->  Index Scan using jobs_pkey on jobs  (cost=0.42..109529.17 rows=15504 width=169) (actual time=0.028..2.250 rows=500 loops=1)
+                Index Cond: (id > '019b77a0-3660-7000-8000-000000001383'::text)
+                Filter: ((deleted_at IS NULL) AND (state = 'discarded'::text) AND (kind = 'cohort.large'::text))
+                Rows Removed by Filter: 4500
+                Buffers: shared hit=646 read=602
+    SubPlan 1
+      ->  Index Scan using jobs_unique_active_key on jobs holder  (cost=0.12..8.14 rows=1 width=0) (actual time=0.000..0.000 rows=0 loops=500)
+            Index Cond: (unique_active_key = batch.unique_active_key)
+            Filter: (id <> batch.id)
+    SubPlan 3
+      ->  Seq Scan on job_runs r  (cost=0.00..11.75 rows=1 width=40) (never executed)
+            Filter: (outcome = 'started'::text)
+  Planning:
+    Buffers: shared hit=14 read=2
+  Planning Time: 0.239 ms
+  Execution Time: 2.389 ms
+
+=== cohort.large (100000), apply, without jobs_explore_kind: one batch's read ===
+
+SELECT jobs.id,jobs.state,jobs.kind,jobs.parent_job_id,jobs.unique_key,jobs.unique_active_key,jobs.scheduled_at,jobs.attempt FROM "jobs" WHERE (jobs.state = 'discarded' AND jobs.kind IN ('cohort.large')) AND jobs.id > '019b77a0-3660-7000-8000-000000001383' AND "jobs"."deleted_at" IS NULL ORDER BY jobs.id LIMIT 500
+
+plan:
+  Limit  (cost=0.42..3810.35 rows=500 width=169) (actual time=0.028..1.834 rows=500 loops=1)
+    Buffers: shared hit=859 read=389
+    ->  Index Scan using jobs_pkey on jobs  (cost=0.42..112865.78 rows=14812 width=169) (actual time=0.027..1.813 rows=500 loops=1)
+          Index Cond: (id > '019b77a0-3660-7000-8000-000000001383'::text)
+          Filter: ((deleted_at IS NULL) AND (state = 'discarded'::text) AND (kind = 'cohort.large'::text))
+          Rows Removed by Filter: 4500
+          Buffers: shared hit=859 read=389
+  Planning:
+    Buffers: shared hit=83 read=2 dirtied=7
+  Planning Time: 0.311 ms
+  Execution Time: 1.854 ms

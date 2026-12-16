@@ -56,10 +56,11 @@ func TestAControlRecordsTheStateTheJobWasInWhenItChangedPostgres(t *testing.T) {
 		"the cancel records the state it changed the job from")
 }
 
-// TestBatchControlsRefuseADialectorWithoutReturningPostgres proves a batch that
-// can't read back the ids its update changed fails and rolls back rather than
-// record less than it changed.
-func TestBatchControlsRefuseADialectorWithoutReturningPostgres(t *testing.T) {
+// TestBatchControlsRunOnAHandleWithoutReturningPostgres proves a batch reads
+// back the ids its update changed through its own RETURNING id, whatever the
+// GORM handle it is given renders: on a handle whose dialector is configured
+// without RETURNING, a batch cancels every child and records one entry each.
+func TestBatchControlsRunOnAHandleWithoutReturningPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	var schema string
@@ -75,10 +76,13 @@ func TestBatchControlsRefuseADialectorWithoutReturningPostgres(t *testing.T) {
 	})
 	seedChildrenBulk(t, db, "NR", 3, StateAvailable, time.Now().UTC())
 
-	_, err = CancelByParent(context.Background(), plain, "NR", ScopeOpts{})
-	require.ErrorContains(t, err, "returned none of their ids")
-	assert.EqualValues(t, 3, countChildrenInState(t, db, "NR", StateAvailable), "no child changed")
-	assert.Zero(t, countRows(t, db, &jobAuditRow{}), "and no entry was written")
+	res, err := CancelByParent(context.Background(), plain, "NR", ScopeOpts{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, res.Changed)
+	assert.EqualValues(t, 3, countChildrenInState(t, db, "NR", StateCancelled), "every child changed")
+	for _, id := range []string{"NR-available-0", "NR-available-1", "NR-available-2"} {
+		assert.Equal(t, string(AuditCancelled), onlyAuditRow(t, db, id).Action, "and has one entry")
+	}
 }
 
 // TestListAuditPagesNeverSkipOrRepeatPostgres mirrors the keyset paging on

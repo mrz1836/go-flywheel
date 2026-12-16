@@ -412,19 +412,6 @@ func cursorAfter(sortBy JobSort, job jobRow) queryCursor {
 	return c
 }
 
-// applyJobFilter narrows stmt, a GORM statement on jobs, to the jobs q matches:
-// jobFilterConds' conditions as one Where, with GORM's ? placeholders and the
-// same values in the same order. It is the job filter for a statement still
-// built with GORM. q must have passed validateJobFilter.
-func applyJobFilter(stmt *gorm.DB, q JobQuery, dialect string) *gorm.DB {
-	var a sqlArgs
-	conds := jobFilterConds(&a, q, Dialect(dialect))
-	if len(conds) == 0 {
-		return stmt
-	}
-	return stmt.Where(rebindQuestion(strings.Join(conds, " AND ")), a.vals...)
-}
-
 // distinctStates returns states with each repeat dropped, in order.
 func distinctStates(states []JobState) []JobState {
 	out := make([]JobState, 0, len(states))

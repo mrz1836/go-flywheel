@@ -1,0 +1,22 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkScopedControlsPostgres/CancelByParent10k-10         	       5	 793367000 ns/op	76324185 B/op	  384921 allocs/op
+BenchmarkScopedControlsPostgres/CancelByParent10k-10         	       5	 789765683 ns/op	76320478 B/op	  384911 allocs/op
+BenchmarkScopedControlsPostgres/CancelByParent10k-10         	       5	 746416133 ns/op	76319867 B/op	  384909 allocs/op
+BenchmarkScopedControlsPostgres/ReplayByParent10k-10         	       5	 816440867 ns/op	86278256 B/op	  495074 allocs/op
+BenchmarkScopedControlsPostgres/ReplayByParent10k-10         	       5	 777186417 ns/op	86275248 B/op	  495073 allocs/op
+BenchmarkScopedControlsPostgres/ReplayByParent10k-10         	       5	 783184817 ns/op	86276369 B/op	  495072 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkScopedControlsPostgres/CancelByParent10k-10         	       5	 782893925 ns/op	76322752 B/op	  384917 allocs/op
+BenchmarkScopedControlsPostgres/CancelByParent10k-10         	       5	 769518909 ns/op	76325473 B/op	  384924 allocs/op
+BenchmarkScopedControlsPostgres/CancelByParent10k-10         	       5	 752960141 ns/op	76318947 B/op	  384905 allocs/op
+BenchmarkScopedControlsPostgres/ReplayByParent10k-10         	       5	 808596108 ns/op	86278065 B/op	  495082 allocs/op
+BenchmarkScopedControlsPostgres/ReplayByParent10k-10         	       5	 807067383 ns/op	86275563 B/op	  495073 allocs/op
+BenchmarkScopedControlsPostgres/ReplayByParent10k-10         	       5	 824866567 ns/op	86277467 B/op	  495070 allocs/op
+PASS

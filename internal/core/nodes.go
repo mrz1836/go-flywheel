@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -270,23 +271,28 @@ func RequestDrain(ctx context.Context, db *gorm.DB, nodeID string) error {
 	if nodeID == "" {
 		return newValidationError("node_id", "is required")
 	}
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = gormTx(ctx, db, func(ex Executor) error {
 		now := models.ClockFrom(ctx).Now(ctx).UTC()
-		res := tx.Model(&jobNodeRow{}).
-			Where("id = ? AND stopped_at IS NULL AND drain_requested_at IS NULL", nodeID).
-			Update("drain_requested_at", now)
-		if res.Error != nil {
-			return res.Error
-		}
-		if res.RowsAffected == 1 {
-			return recordAudit(ctx, tx, actor, now,
-				[]auditChange{{target: AuditTargetNode, targetID: nodeID, action: AuditDrainRequested}})
-		}
-		var rows []jobNodeRow
-		if err := tx.Select("id", "stopped_at").Where("id = ?", nodeID).Limit(1).Find(&rows).Error; err != nil {
+		changed, err := ex.Exec(ctx, requestDrainSQL, now, nodeID)
+		if err != nil {
 			return err
 		}
-		if len(rows) == 0 || rows[0].StoppedAt != nil {
+		if changed == 1 {
+			return recordAudit(ctx, ex, actor, now,
+				[]auditChange{{target: AuditTargetNode, targetID: nodeID, action: AuditDrainRequested}})
+		}
+		// Nothing changed: a drain already requested, or no node to drain.
+		var (
+			id        string
+			stoppedAt *time.Time
+		)
+		switch err := ex.QueryRow(ctx, drainedNodeSQL, nodeID).Scan(&id, &stoppedAt); {
+		case errors.Is(err, sql.ErrNoRows):
+			return ErrNodeNotFound
+		case err != nil:
+			return err
+		}
+		if stoppedAt != nil {
 			return ErrNodeNotFound
 		}
 		return nil
@@ -296,3 +302,13 @@ func RequestDrain(ctx context.Context, db *gorm.DB, nodeID string) error {
 	}
 	return err
 }
+
+// The statements of a drain request. job_nodes has no soft delete.
+const (
+	// requestDrainSQL stamps a running node's drain request, unless it has one.
+	requestDrainSQL = `UPDATE job_nodes SET drain_requested_at = $1 ` +
+		`WHERE id = $2 AND stopped_at IS NULL AND drain_requested_at IS NULL`
+	// drainedNodeSQL reads whether a node a drain request changed nothing on
+	// has stopped.
+	drainedNodeSQL = `SELECT id, stopped_at FROM job_nodes WHERE id = $1 LIMIT 1`
+)

@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"regexp"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mrz1836/go-flywheel/internal/stmthook"
@@ -31,6 +33,37 @@ type stmtHook struct {
 func hookStatements(t testing.TB, db *gorm.DB, hook stmtHook) {
 	t.Helper()
 	stmthook.Install(t, db, stmthook.Hook{Before: hook.before, Executed: hook.executed})
+}
+
+// beforeFirstUpdate runs query just before the first UPDATE db sends, on that
+// UPDATE's own connection (stmthook.Conn), so it joins the UPDATE's transaction
+// as a concurrent write that committed first would look to it. A failure fails
+// the UPDATE. It reports whether it has run.
+func beforeFirstUpdate(t testing.TB, db *gorm.DB, query string) *atomic.Bool {
+	t.Helper()
+	var fired atomic.Bool
+	hookStatements(t, db, stmtHook{before: func(ctx context.Context, q string, _ []any) error {
+		if sqlVerb(q) != "UPDATE" || fired.Swap(true) {
+			return nil
+		}
+		_, err := stmthook.Conn(ctx).ExecContext(ctx, query)
+		return err
+	}})
+	return &fired
+}
+
+// isSQLiteVersionProbe reports whether query is the executor's one-time SQLite
+// version read, which a test counting a call's statements leaves out: it runs
+// once per process, on whichever statement reaches the executor first.
+func isSQLiteVersionProbe(query string) bool {
+	return normalizeSQL(query) == "SELECT sqlite_version()"
+}
+
+// isLockJobRead reports whether query is a single-job control's read of the
+// job under its lock, as GORM's builder or a hand-written statement spells it.
+func isLockJobRead(query string) bool {
+	return strings.HasPrefix(strings.ReplaceAll(normalizeSQL(query), ", ", ","),
+		"SELECT id,state,kind,parent_job_id,priority,scheduled_at,attempt FROM jobs ")
 }
 
 // sqlVerb is a statement's first word in upper case: SELECT, UPDATE, WITH,

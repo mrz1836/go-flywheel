@@ -368,7 +368,7 @@ func TestFireBarrierIfCompleteToleratesPrunedParent(t *testing.T) {
 	require.Equal(t, "orphan", raw.ID)
 	require.NotNil(t, raw.ParentJobID, "the claimed child carries its dangling parent id")
 
-	// The finalize invokes fireBarrierIfComplete against the missing parent; the
+	// The finalize invokes fireBarrierIfCompleteOn against the missing parent; the
 	// gate read misses and returns nil, so the child still finalizes cleanly.
 	finalizeJob(t, d, ctx, raw, Result{}, nil)
 	assert.Equal(t, string(StateSucceeded), jobState(t, db, "orphan"),

@@ -19,13 +19,14 @@ running, finished, slow-run and depth views, the overview and the active counts
 ([What the job reads run](#what-the-job-reads-run)). So do **the run and stats reads**: the finish feed and
 a run's log lines, the stats with their series, baselines, anomalies and error groups, queue health, recent
 failures and queue-depth history, the control history, and the node, node-start and limiter listings
-([What the run and stats reads run](#what-the-run-and-stats-reads-run)). **The rest of the runtime**, the
-controls (retrying, cancelling, replaying and changing jobs in bulk, and pausing queues, schedules, nodes and
-limiters) and the queue listing beside them, still goes through GORM, and is moving onto the same interface,
-with its SQL written out. When every
-path is on it, one release changes the remaining `*gorm.DB` parameters to the executor, and GORM leaves the
-module's dependencies ([Where this is going](#where-this-is-going)). SQLite stays a first-class dialect
-throughout.
+([What the run and stats reads run](#what-the-run-and-stats-reads-run)). So do **the controls**: retrying,
+cancelling, pausing, rescheduling and deleting a job, the same by parent, replays, bulk actions by filter,
+pausing and capping queues, limiter budgets and drain requests, with the control history each writes, and the
+queue listing beside them ([What the controls run](#what-the-controls-run)). With them, GORM builds none of
+the runtime's statements any more: it still begins the transactions the core opens on a GORM handle, and runs
+the schema tooling's few catalog reads. The next step is one release that changes the remaining `*gorm.DB`
+parameters to the executor, after which GORM leaves the module's dependencies
+([Where this is going](#where-this-is-going)). SQLite stays a first-class dialect throughout.
 
 ## Contents
 
@@ -40,6 +41,7 @@ throughout.
 - [What maintenance runs](#what-maintenance-runs)
 - [What the job reads run](#what-the-job-reads-run)
 - [What the run and stats reads run](#what-the-run-and-stats-reads-run)
+- [What the controls run](#what-the-controls-run)
 - [How the core writes SQL](#how-the-core-writes-sql)
 - [Dialect rules](#dialect-rules)
 - [Soft delete](#soft-delete)
@@ -369,6 +371,54 @@ than the binary they fail naming the column it lacks, and read a JSON column (an
 runners and kinds, a line's attributes) as the bytes stored. `TestRunStatsReadStatementCounts` pins these
 statements on both dialects.
 
+## What the controls run
+
+The controls run plain SQL on the pool of the GORM handle they were given. Each change is one transaction GORM
+begins (`BEGIN` on a pool, so a SQLite DSN's `_txlock=immediate` applies), or a savepoint when a control is
+handed a caller's transaction, so a refused control leaves that transaction usable on PostgreSQL; a batched
+control opens one per batch. The counts below leave out the `BEGIN` and `COMMIT`:
+
+| Call | In each transaction | Statements |
+|---|---|---|
+| `RescheduleJob`, `SetJobPriority`, `PauseJob`, `ResumeJob` | the job's `SELECT … LIMIT 1` (`FOR UPDATE` on PostgreSQL); its `UPDATE`, guarded on the state it read; the control history's `INSERT`. A change that is already made (the priority it has, a pause of a paused job) stops after the `SELECT` | 3, or 1 |
+| `DeleteJob` | the job's locked `SELECT`; its runs' finish keys; the finish entries (when there are any), run-log lines, runs and the job's row, each a `DELETE`, the row's hard; the `INSERT` | 6 or more |
+| `RetryJob`, `RetryJobWithOptions` | the locked `SELECT`; with `Force` on a cancelled job, unless `AllowRunning`, a count of its attempt's runs still `started`; the guarded `UPDATE`; the `INSERT`. An `UPDATE` a newer live job's `UniqueActiveKey` refuses rolls the savepoint back, then the job's key and its holder are read on the handle the retry was given | 3 or 4; refused by a key, 2 or 3, then 2 |
+| `CancelJob` | the locked `SELECT`; the guarded `UPDATE`; for a child, its parent's barrier check, as a finalize runs it ([What a runner runs](#what-a-runner-runs)); the `INSERT` | 3, or 4 and up |
+| `PauseByParent`, `ResumeByParent`, `CancelByParent` | before the first batch and outside any transaction, the running and the terminal children counted; then each batch: up to `BatchSize` source-state children's ids, `LIMIT` bound on PostgreSQL; their states, `ORDER BY id` (`FOR UPDATE` on PostgreSQL); the `UPDATE` guarded on the source states, `RETURNING id`; for a cancel, the parent's barrier check; one `INSERT` of an entry per changed child | 2, then 4 a batch, 5 a cancel's |
+| `ReplayByParent`, `Replay` | before the first batch, the running and the untargeted terminal jobs counted; with cancelled jobs targeted, those whose attempt still runs; with `Stagger`, the jobs it can change; then each batch: a read of the next batch past the cursor, cut to the batch in a derived table and read back with whether another live job holds each one's key; the replayable rows locked in id order; the `UPDATE` guarded on the states and the key, `RETURNING id`; the entries. A batch that loses a key race, deadlocks or fails to serialize runs again, at most three times | 2 to 4, then 4 a batch |
+| `BulkJobs` | the selection counted up to `MaxJobs + 1`; each batch read in id order past the cursor (a forced dry run's with its two flags over a derived table); in each apply batch's transaction, the batch re-read through the selection in id order, `FOR UPDATE` on PostgreSQL; the `UPDATE` guarded through the selection again, `RETURNING id`, or a delete's `DELETE`s; a cancel's barrier checks; the entries; past `MaxJobs`, a probe for one more match; a dry run's sample. A dry run opens no transaction and takes no lock: it sends only `SELECT`s | 1, then 1 a batch read and 3 an apply batch |
+| `PauseQueue` | the queue's row `INSERT … ON CONFLICT (queue) DO NOTHING`; the pause's `UPDATE`, guarded on `paused_at IS NULL`; the `INSERT` | 3, or 2 |
+| `ResumeQueue` | the `UPDATE`, guarded on `paused_at IS NOT NULL`; the `INSERT` | 2, or 1 |
+| `SetQueueConcurrency` | with a cap, the row's `INSERT … ON CONFLICT (queue) DO NOTHING`; the cap's `SELECT … LIMIT 1` (`FOR UPDATE` on PostgreSQL); the `UPDATE`; the `INSERT` | 4, or 3 to clear |
+| `SetLimiterBudget` | the bucket's `SELECT … LIMIT 1`, as an `Acquire` reads it (`FOR UPDATE` on PostgreSQL); the `UPDATE` of the three overrides and `updated_at`; the `INSERT` | 3, or 1 |
+| `RequestDrain` | the drain request's `UPDATE`, guarded on a running node with none; the `INSERT`, or, when it changed nothing, the node's `SELECT … LIMIT 1` | 2 |
+| `ListQueues` | `QueueDepths`' four reads, then every `job_queues` row by name, no transaction | 5 |
+
+**The lock order is the one GORM's statements took.** A single-job control locks its job's row before it
+changes anything, and a cancel locks the child before its parent. A batch locks its rows in id order, every
+batch of every control, so two operators acting at once on overlapping jobs wait for each other rather than
+deadlock: `TestConcurrentCancelByParentDoesNotDeadlockPostgres` runs two `CancelByParent` calls on one
+parent's children at once. On SQLite there is no `FOR UPDATE`: the transaction serializes writers.
+
+**The control history** is written in the change's transaction: multi-row `INSERT`s of up to 500 entries,
+every column named, so a batch of more is two statements or more in it. The context's `AuditHook` runs after
+them, with a `*gorm.DB` bound to that transaction (the control's own, or its savepoint in yours), so a row the
+hook writes commits and rolls back with the change, and its error rolls the change back.
+
+**Soft delete and implicit values, as GORM had them.** Every statement on `jobs` leaves soft-deleted jobs out,
+the `UPDATE`s included, but two: `DeleteJob`'s and a bulk delete's hard delete (`deleteJobRowsOn`), and the
+check whether another job holds a key, since `jobs_unique_active_key` has no `deleted_at` condition. A batch's
+limit is bound on PostgreSQL and written into the text on SQLite, as GORM wrote it. `SetLimiterBudget` stamps
+`updated_at` from the handle's `NowFunc`, as GORM stamped a column its map left out; a new queue row or entry
+whose clock reads zero takes it too, as GORM's `Create` filled a zero time. `TestControlStatementCounts` pins
+these statements on both dialects.
+
+**Where they differ from GORM's.** A batch's entries beyond 500 were written inside a savepoint
+`CreateInBatches` opened; they are now plain statements of the control's transaction, and a failure still
+rolls the control back. The entries' `INSERT` no longer reads back `details` with `RETURNING`, which nothing
+used, and a single-row read writes `LIMIT 1` where GORM bound the 1 on PostgreSQL. And two settings of a GORM
+handle no longer reach the controls ([Using a GORM handle](#using-a-gorm-handle)).
+
 ## How the core writes SQL
 
 Every statement the runtime runs on the executor is written out by hand, next to the code that runs it: a Go
@@ -520,6 +570,19 @@ and the run and stats reads ([What the run and stats reads run](#what-the-run-an
 that routes reads to a replica no longer routes `QueryJobs`, `GetJob`, `Progress`, `Stats`, `ListRunFinishes`,
 `ListAudit` or any other of them; each reads through the pool of the handle it was given, so a handle opened on
 the replica itself still reads from the replica.
+
+**The controls are used the same way** ([What the controls run](#what-the-controls-run)). GORM begins each
+control's transaction, or its savepoint in yours, and every statement in it bypasses GORM; the audit hook
+still receives a `*gorm.DB`, the handle of that transaction. Two settings of the handle no longer reach the
+controls' statements:
+
+- **`TranslateError`** doesn't turn a control's database error into GORM's sentinel. A replay or bulk batch that
+  loses a race for a `UniqueActiveKey` and runs out of reruns returns the driver's unique violation, not
+  `gorm.ErrDuplicatedKey`: match it with `errors.As` on the driver's error, as for any other statement in this
+  file. A forced retry still returns `ErrAlreadyEnqueued`.
+- **A dialector configured `WithoutReturning`** no longer fails a batch control. Each batch's `UPDATE` carries
+  its own `RETURNING id`, so it changes and records every job, where it used to refuse a batch it couldn't
+  read back.
 
 ## Writing an adapter
 

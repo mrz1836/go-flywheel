@@ -72,8 +72,7 @@ func PausePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 		}); err != nil {
 			return err
 		}
-		tx, _ := gormHandleOf(ex)
-		return recordAudit(ctx, tx, actor, now,
+		return recordAudit(ctx, ex, actor, now,
 			[]auditChange{{target: AuditTargetPeriodic, targetID: slug, action: AuditPaused}})
 	})
 	if err != nil && !errors.Is(err, ErrPeriodicNotFound) {
@@ -142,8 +141,7 @@ func ResumePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 		}); err != nil {
 			return err
 		}
-		tx, _ := gormHandleOf(ex)
-		return recordAudit(ctx, tx, actor, now,
+		return recordAudit(ctx, ex, actor, now,
 			[]auditChange{{target: AuditTargetPeriodic, targetID: slug, action: AuditResumed}})
 	})
 	if err != nil && !errors.Is(err, ErrPeriodicNotFound) {
@@ -215,7 +213,7 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 			return err
 		}
 		id = jobID
-		return recordAudit(ctx, tx, actor, now, []auditChange{{
+		return recordAudit(ctx, ex, actor, now, []auditChange{{
 			target: AuditTargetPeriodic, targetID: slug, action: AuditTriggered, details: map[string]any{"job_id": jobID},
 		}})
 	})

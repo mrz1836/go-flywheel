@@ -39,8 +39,8 @@ func RescheduleJob(ctx context.Context, db *gorm.DB, id string, at time.Time) er
 		return newValidationError("at", "is required")
 	}
 	return controlJob(ctx, db, actor, "reschedule", AuditRescheduled, id, waitingStates(),
-		func(tx *gorm.DB, job jobRow, now time.Time) (map[string]any, bool, error) {
-			if err := updateLockedJob(tx, job, map[string]any{"scheduled_at": at, "updated_at": now}); err != nil {
+		func(ex Executor, job jobRow, now time.Time) (map[string]any, bool, error) {
+			if err := updateLockedJob(ctx, ex, job, map[string]any{"scheduled_at": at, "updated_at": now}); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{
@@ -74,11 +74,11 @@ func SetJobPriority(ctx context.Context, db *gorm.DB, id string, priority int) e
 		return newValidationError("priority", "must be at least 1")
 	}
 	return controlJob(ctx, db, actor, "reprioritize", AuditReprioritized, id, waitingStates(),
-		func(tx *gorm.DB, job jobRow, now time.Time) (map[string]any, bool, error) {
+		func(ex Executor, job jobRow, now time.Time) (map[string]any, bool, error) {
 			if job.Priority == priority {
 				return nil, false, nil
 			}
-			if err := updateLockedJob(tx, job, map[string]any{"priority": priority, "updated_at": now}); err != nil {
+			if err := updateLockedJob(ctx, ex, job, map[string]any{"priority": priority, "updated_at": now}); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{"from_state": job.State, "from": job.Priority, "to": priority}, true, nil
@@ -104,11 +104,11 @@ func PauseJob(ctx context.Context, db *gorm.DB, id string) error {
 		return err
 	}
 	return controlJob(ctx, db, actor, "pause", AuditPaused, id, waitingStates(),
-		func(tx *gorm.DB, job jobRow, now time.Time) (map[string]any, bool, error) {
+		func(ex Executor, job jobRow, now time.Time) (map[string]any, bool, error) {
 			if JobState(job.State) == StatePaused {
 				return nil, false, nil
 			}
-			if err := updateLockedJob(tx, job, map[string]any{"state": string(StatePaused), "updated_at": now}); err != nil {
+			if err := updateLockedJob(ctx, ex, job, map[string]any{"state": string(StatePaused), "updated_at": now}); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{"from_state": job.State}, true, nil
@@ -134,11 +134,11 @@ func ResumeJob(ctx context.Context, db *gorm.DB, id string) error {
 		return err
 	}
 	return controlJob(ctx, db, actor, "resume", AuditResumed, id, waitingStates(),
-		func(tx *gorm.DB, job jobRow, now time.Time) (map[string]any, bool, error) {
+		func(ex Executor, job jobRow, now time.Time) (map[string]any, bool, error) {
 			if JobState(job.State) != StatePaused {
 				return nil, false, nil
 			}
-			if err := updateLockedJob(tx, job, map[string]any{"state": string(StateAvailable), "updated_at": now}); err != nil {
+			if err := updateLockedJob(ctx, ex, job, map[string]any{"state": string(StateAvailable), "updated_at": now}); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{"from_state": job.State}, true, nil
@@ -169,8 +169,8 @@ func DeleteJob(ctx context.Context, db *gorm.DB, id string) error {
 		return err
 	}
 	return controlJob(ctx, db, actor, "delete", AuditDeleted, id, TerminalStates(),
-		func(tx *gorm.DB, job jobRow, _ time.Time) (map[string]any, bool, error) {
-			deleted, err := deleteJobRows(tx, []string{job.ID})
+		func(ex Executor, job jobRow, _ time.Time) (map[string]any, bool, error) {
+			deleted, err := deleteJobRowsOn(ctx, ex, []string{job.ID})
 			if err != nil {
 				return nil, false, err
 			}
@@ -187,10 +187,10 @@ func waitingStates() []JobState {
 	return []JobState{StateAvailable, StateRetryable, StateScheduled, StatePaused}
 }
 
-// jobChange makes a single-job control's change to job, on tx, at now, the
+// jobChange makes a single-job control's change to job, on ex, at now, the
 // clock reading the control took after its lock. It returns the details the
 // change's entry records, or false for a no-op that wrote nothing.
-type jobChange func(tx *gorm.DB, job jobRow, now time.Time) (details map[string]any, changed bool, err error)
+type jobChange func(ex Executor, job jobRow, now time.Time) (details map[string]any, changed bool, err error)
 
 // controlJob runs a single-job control in a transaction of its own (a
 // savepoint when db is a caller's transaction): it reads the job under a row
@@ -203,8 +203,8 @@ func controlJob(
 	ctx context.Context, db *gorm.DB, actor Actor, op string, action AuditAction, id string, acts []JobState,
 	change jobChange,
 ) error {
-	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		job, err := lockJob(ctx, tx, id)
+	err := gormTx(ctx, db, func(ex Executor) error {
+		job, err := lockJob(ctx, ex, id)
 		if err != nil {
 			return err
 		}
@@ -215,11 +215,11 @@ func controlJob(
 			return controlMiss(JobState(job.State))
 		}
 		now := models.ClockFrom(ctx).Now(ctx)
-		details, changed, err := change(tx, job, now)
+		details, changed, err := change(ex, job, now)
 		if err != nil || !changed {
 			return err
 		}
-		return recordAudit(ctx, tx, actor, now, []auditChange{{
+		return recordAudit(ctx, ex, actor, now, []auditChange{{
 			target: AuditTargetJob, targetID: id, action: action, details: details,
 		}})
 	})

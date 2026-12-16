@@ -657,31 +657,25 @@ func TestRetryJobForceCollisionLookupFailureStillReportsTheCollision(t *testing.
 	_, err = Enqueue(ctx, c, "k", []byte(`{}`), InsertOpts{UniqueActiveKey: "subject"})
 	require.NoError(t, err)
 
-	var updated atomic.Bool
-	require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:mark_update",
-		func(*gorm.DB) { updated.Store(true) }))
-	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:fail_reads",
-		func(tx *gorm.DB) {
-			if updated.Load() {
-				_ = tx.AddError(errors.New("read failed"))
-			}
-		}))
+	var updated, failing atomic.Bool
+	failing.Store(true)
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		switch verb := sqlVerb(query); {
+		case verb == "UPDATE":
+			updated.Store(true)
+		case verb == "SELECT" && updated.Load() && failing.Load():
+			return errors.New("read failed")
+		}
+		return nil
+	}})
 
 	err = RetryJobWithOptions(ctx, db, first, RetryOpts{Force: true})
 	require.ErrorIs(t, err, ErrAlreadyEnqueued)
 	var dup *AlreadyEnqueuedError
 	require.ErrorAs(t, err, &dup)
 	assert.Empty(t, dup.ExistingID)
-	assert.Equal(t, string(StateCancelled), rawJobState(t, db, first))
-}
-
-// rawJobState reads a job's state with a raw query, which runs through the
-// Row callbacks rather than the Query callbacks a test may have failed.
-func rawJobState(t *testing.T, db *gorm.DB, id string) string {
-	t.Helper()
-	var state string
-	require.NoError(t, db.Raw("SELECT state FROM jobs WHERE id = ?", id).Row().Scan(&state))
-	return state
+	failing.Store(false)
+	assert.Equal(t, string(StateCancelled), jobState(t, db, first))
 }
 
 func TestCancelJobMovesToCancelled(t *testing.T) {

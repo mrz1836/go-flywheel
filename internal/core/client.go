@@ -443,7 +443,11 @@ func readKeyHoldersOn(ctx context.Context, ex Executor, keys, activeKeys []strin
 	return h, nil
 }
 
-// alreadyEnqueuedOn is alreadyEnqueued on an Executor.
+// alreadyEnqueuedOn builds the collision error for one insert, naming the holder
+// when the read on ex finds one. A failed read yields the error with ExistingID
+// empty and the first key set, UniqueKey before UniqueActiveKey, since nothing
+// says which one collided: the collision already happened, and a lookup failure
+// must not turn it into a different error.
 func alreadyEnqueuedOn(ctx context.Context, ex Executor, uniqueKey, activeKey string) *AlreadyEnqueuedError {
 	var keys, activeKeys []string
 	if uniqueKey != "" {
@@ -491,27 +495,6 @@ func (h keyHolders) holderOf(uniqueKey, activeKey string) (id, key string) {
 		return "", activeKey
 	}
 	return "", uniqueKey
-}
-
-// alreadyEnqueued builds the collision error for one insert, naming the holder
-// when the read on db finds one. A failed read yields the error with ExistingID
-// empty and the first key set, UniqueKey before UniqueActiveKey, since nothing
-// says which one collided: the collision already happened, and a lookup failure
-// must not turn it into a different error.
-func alreadyEnqueued(ctx context.Context, db *gorm.DB, uniqueKey, activeKey string) *AlreadyEnqueuedError {
-	var keys, activeKeys []string
-	if uniqueKey != "" {
-		keys = []string{uniqueKey}
-	}
-	if activeKey != "" {
-		activeKeys = []string{activeKey}
-	}
-	h, err := readKeyHolders(ctx, db, keys, activeKeys)
-	if err != nil {
-		return &AlreadyEnqueuedError{Key: orString(uniqueKey, activeKey)}
-	}
-	id, key := h.holderOf(uniqueKey, activeKey)
-	return &AlreadyEnqueuedError{ExistingID: id, Key: key}
 }
 
 // stampFor stamps the row of one insert through c: it resolves the request id
