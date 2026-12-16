@@ -1219,18 +1219,26 @@ func scopeByParent(
 		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent cancelled after 0 changed: %w", t.op, err)
 	}
 
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: %w", t.op, err)
+	}
+
 	// Count what the operation deliberately leaves alone, before it runs. Counting
 	// terminal children first is what keeps a cancel's own freshly-cancelled rows out
 	// of SkippedTerminal: after the loop those rows are terminal too, and a post-hoc
-	// count could not tell them from ones that were terminal all along.
-	if err := db.WithContext(ctx).Model(&jobRow{}).
-		Where("parent_job_id = ? AND state = ?", parentJobID, string(StateRunning)).
-		Count(&result.SkippedRunning).Error; err != nil {
+	// count could not tell them from ones that were terminal all along. The states
+	// are bound, as they always were.
+	if err := ex.QueryRow(ctx,
+		`SELECT count(*) FROM jobs WHERE parent_job_id = $1 AND state = $2 AND deleted_at IS NULL`,
+		parentJobID, string(StateRunning),
+	).Scan(&result.SkippedRunning); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: count running: %w", t.op, err)
 	}
-	if err := db.WithContext(ctx).Model(&jobRow{}).
-		Where("parent_job_id = ? AND state IN ?", parentJobID, terminalStateStrings()).
-		Count(&result.SkippedTerminal).Error; err != nil {
+	var a sqlArgs
+	terminal := "SELECT count(*) FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) +
+		" AND state IN " + a.bindList(terminalStateStrings()) + " AND deleted_at IS NULL"
+	if err := ex.QueryRow(ctx, terminal, a.vals...).Scan(&result.SkippedTerminal); err != nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s by parent: count terminal: %w", t.op, err)
 	}
 
@@ -1282,15 +1290,14 @@ func scopeByParent(
 func scopeBatch(
 	ctx context.Context, db *gorm.DB, parentJobID string, t scopeTransition, batchSize int, now time.Time, actor Actor,
 ) (selected int, changed int64, fired bool, err error) {
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		ex, e := bridgeGORM(tx)
+	err = gormTx(ctx, db, func(ex Executor) error {
+		// The batch is any batchSize of the source-state children, in no order:
+		// the lock below takes them in id order.
+		var a sqlArgs
+		q := "SELECT id FROM jobs WHERE parent_job_id = " + a.bind(parentJobID) + " AND state IN " +
+			a.bindList(t.source) + " AND deleted_at IS NULL " + limitSQL(&a, dialectOf(ex), batchSize)
+		ids, e := queryStrings(ctx, ex, q, a.vals...)
 		if e != nil {
-			return e
-		}
-		var ids []string
-		if e := tx.Model(&jobRow{}).
-			Where("parent_job_id = ? AND state IN ?", parentJobID, t.source).
-			Limit(batchSize).Pluck("id", &ids).Error; e != nil {
 			return e
 		}
 		selected = len(ids)
@@ -1312,7 +1319,7 @@ func scopeBatch(
 			return nil
 		}
 		if t.fireBarrier {
-			if fired, e = fireBarrierIfComplete(ctx, tx, parentJobID, "", nil); e != nil {
+			if fired, e = fireBarrierIfCompleteOn(ctx, ex, parentJobID, "", nil); e != nil {
 				return e
 			}
 		}

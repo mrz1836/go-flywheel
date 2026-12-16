@@ -109,6 +109,9 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		},
 		"runner.go Runner.pendingCount": {filters: true},
 		"schedule.go retryActiveKeySQL": {filters: true},
+		"schedule.go scopeBatch":        {filters: true},
+		"schedule.go scopeByParent #1":  {filters: true},
+		"schedule.go scopeByParent #2":  {filters: true},
 		"seed.go seedJobSQL": {
 			unscoped: "a soft-deleted job's history can still be seeded, as before the executor path",
 		},
