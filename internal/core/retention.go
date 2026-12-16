@@ -361,17 +361,6 @@ func deleteFinishedBatch(
 	return deleted, last, nil
 }
 
-// deleteJobRows is deleteJobRowsOn on tx's connection, for the callers that
-// still hold a GORM transaction: DeleteJob and a BulkJobs delete. Its
-// statements join tx and run on its context.
-func deleteJobRows(tx *gorm.DB, ids []string) (int64, error) {
-	ex, err := bridgeGORM(tx)
-	if err != nil {
-		return 0, err
-	}
-	return deleteJobRowsOn(tx.Statement.Context, ex, ids)
-}
-
 // deleteJobRowsOn hard-deletes the jobs in ids with their runs, on ex, in the
 // order DeleteFinishedJobsWithOptions' doc comment makes contractual: the runs'
 // job_run_finishes entries first, then the runs' captured lines, by job_id

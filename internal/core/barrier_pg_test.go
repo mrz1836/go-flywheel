@@ -18,7 +18,7 @@ import (
 // 100 children where 20 retry once, 5 are discarded, 3 are cancelled, and one
 // attempt is superseded — the whole generation drained by concurrent workers —
 // enqueues the continuation exactly once, keyed on the parent, across 50
-// repetitions. It is the test the FOR UPDATE serialization in fireBarrierIfComplete
+// repetitions. It is the test the FOR UPDATE serialization in fireBarrierIfCompleteOn
 // exists for: without it, two children finalizing at once could each count the
 // other as pending and the barrier would never fire.
 func TestBarrierFiresExactlyOnceUnderConcurrentChaosPostgres(t *testing.T) {

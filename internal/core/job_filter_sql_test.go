@@ -3,13 +3,10 @@ package core
 import (
 	"encoding/json"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // filterCase is one JobQuery and the conditions and values jobFilterConds
@@ -225,37 +222,4 @@ func TestJobFilterCondsNumberAfterTheStatementsOwnValues(t *testing.T) {
 	assert.Equal(t, []string{"jobs.kind IN ($2)", "jobs.parent_job_id = $3"}, conds)
 	assert.Equal(t, "$4", last)
 	assert.Equal(t, []any{"before", "mail", "p1", "after"}, a.vals)
-}
-
-// TestApplyJobFilterIsTheBuilderOnGORM proves the bridge for statements still
-// built with GORM narrows by the builder's conditions, with the same values in
-// the same order: GORM renders a statement on jobs whose WHERE is the
-// conditions, then the soft-delete scope.
-func TestApplyJobFilterIsTheBuilderOnGORM(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	for _, c := range filterCases() {
-		t.Run(c.name, func(t *testing.T) {
-			stmt := applyJobFilter(db.Session(&gorm.Session{DryRun: true}).Model(&jobRow{}).Select("1"), c.q, "sqlite")
-			var rows []int
-			stmt = stmt.Find(&rows)
-			require.NoError(t, stmt.Error)
-
-			var a sqlArgs
-			conds := jobFilterConds(&a, c.q, DialectSQLite)
-			sql := normalizeSQL(stmt.Statement.SQL.String())
-			if len(conds) == 0 {
-				assert.Equal(t, "SELECT 1 FROM jobs WHERE jobs.deleted_at IS NULL", sql)
-				assert.Empty(t, stmt.Statement.Vars)
-				return
-			}
-			// GORM parenthesizes a condition holding AND or OR beside another.
-			where := rebindQuestion(strings.Join(conds, " AND "))
-			if strings.Contains(where, " AND ") || strings.Contains(where, " OR ") {
-				where = "(" + where + ")"
-			}
-			assert.Equal(t, "SELECT 1 FROM jobs WHERE "+where+" AND jobs.deleted_at IS NULL", sql)
-			assert.Equal(t, a.vals, stmt.Statement.Vars)
-		})
-	}
 }

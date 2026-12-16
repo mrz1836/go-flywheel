@@ -10,7 +10,6 @@ import (
 
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // BulkAction is what BulkJobs does to each job its spec selects. Each action
@@ -249,11 +248,15 @@ const (
 // stored, with the context's request id; the run never cancels a continuation
 // it enqueued.
 func BulkJobs(ctx context.Context, db *gorm.DB, spec BulkSpec) (BulkResult, error) {
-	run, err := newBulkRun(ctx, db, spec)
+	ex, err := bridgeGORM(db)
+	if err != nil {
+		return BulkResult{}, fmt.Errorf("flywheel: bulk %s: %w", spec.Action, err)
+	}
+	run, err := newBulkRun(ctx, dialectOf(ex), spec)
 	if err != nil {
 		return BulkResult{}, err
 	}
-	return run.walk(ctx, db)
+	return run.walk(ctx, db, ex)
 }
 
 // bulkSampleSize is the most jobs a dry run's sample holds.
@@ -263,7 +266,7 @@ const bulkSampleSize = 20
 type bulkRun struct {
 	spec      BulkSpec
 	actor     Actor
-	dialect   string
+	dialect   Dialect
 	maxJobs   int
 	batchSize int
 	// ids is the selection when spec.Query is empty: spec.IDs sorted, without
@@ -291,28 +294,57 @@ type bulkRun struct {
 
 // bulkCandidate is one job a batch read.
 type bulkCandidate struct {
-	ID              string    `gorm:"column:id"`
-	State           string    `gorm:"column:state"`
-	Kind            string    `gorm:"column:kind"`
-	ParentJobID     *string   `gorm:"column:parent_job_id"`
-	UniqueKey       *string   `gorm:"column:unique_key"`
-	UniqueActiveKey *string   `gorm:"column:unique_active_key"`
-	ScheduledAt     time.Time `gorm:"column:scheduled_at"`
-	Attempt         int       `gorm:"column:attempt"`
+	ID              string
+	State           string
+	Kind            string
+	ParentJobID     *string
+	UniqueKey       *string
+	UniqueActiveKey *string
+	ScheduledAt     time.Time
+	Attempt         int
 	// Held and AttemptRuns are read for a forced retry alone: whether another
 	// live job holds the job's UniqueActiveKey, and whether it is cancelled
 	// while its attempt still runs.
-	Held        bool `gorm:"column:held"`
-	AttemptRuns bool `gorm:"column:attempt_runs"`
+	Held        bool
+	AttemptRuns bool
 }
 
-// bulkReadColumns is what a batch reads of each job: what it classifies by and
-// what the writes and their entries need, never the args.
-func bulkReadColumns() []string {
-	return []string{
-		"jobs.id", "jobs.state", "jobs.kind", "jobs.parent_job_id", "jobs.unique_key", "jobs.unique_active_key",
-		"jobs.scheduled_at", "jobs.attempt",
+// bulkReadSelect is what a batch reads of each job, in the order
+// scanBulkCandidates scans it: what it classifies by and what the writes and
+// their entries need, never the args.
+const bulkReadSelect = "jobs.id, jobs.state, jobs.kind, jobs.parent_job_id, jobs.unique_key, " +
+	"jobs.unique_active_key, jobs.scheduled_at, jobs.attempt"
+
+// bulkFlagsSelect is a forced retry's two flags over the jobs row outer names,
+// read after bulkReadSelect's columns: whether another live job holds the row's
+// key, and whether it is cancelled while its attempt still runs.
+func bulkFlagsSelect(outer string) string {
+	return activeKeyHeld(outer) + " AS held, " + cancelledAttemptStillRuns(outer) + " AS attempt_runs"
+}
+
+// scanBulkCandidates reads rows selected as bulkReadSelect, followed by the two
+// flags when flags is set.
+func scanBulkCandidates(rows Rows, flags bool) ([]bulkCandidate, error) {
+	defer func() { _ = rows.Close() }()
+	var (
+		out []bulkCandidate
+		c   bulkCandidate
+	)
+	dest := []any{&c.ID, &c.State, &c.Kind, &c.ParentJobID, &c.UniqueKey, &c.UniqueActiveKey, &c.ScheduledAt, &c.Attempt}
+	if flags {
+		dest = append(dest, &c.Held, &c.AttemptRuns)
 	}
+	for rows.Next() {
+		c = bulkCandidate{}
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // bulkBatch is one batch the walk read.
@@ -327,8 +359,9 @@ type bulkBatch struct {
 // walk runs the call: it counts the selection up to MaxJobs + 1, refuses an
 // apply over more than MaxJobs, then walks the matches by id in batches, a dry
 // run reading and classifying each, an apply changing each in a transaction of
-// its own.
-func (r *bulkRun) walk(ctx context.Context, db *gorm.DB) (BulkResult, error) {
+// its own. Its reads run on ex, db's executor; each apply batch's transaction
+// is opened on db (gormTx).
+func (r *bulkRun) walk(ctx context.Context, db *gorm.DB, ex Executor) (BulkResult, error) {
 	r.result = BulkResult{
 		Skipped: map[BulkSkipReason]int64{}, ByState: map[JobState]int64{}, ByKind: map[string]int64{},
 	}
@@ -337,7 +370,7 @@ func (r *bulkRun) walk(ctx context.Context, db *gorm.DB) (BulkResult, error) {
 	if err := ctx.Err(); err != nil {
 		return r.stopped(err)
 	}
-	matched, err := r.countSelection(ctx, db)
+	matched, err := r.countSelection(ctx, ex)
 	if err != nil {
 		return r.failed(fmt.Errorf("count the selection: %w", err))
 	}
@@ -359,7 +392,7 @@ func (r *bulkRun) walk(ctx context.Context, db *gorm.DB) (BulkResult, error) {
 			}
 			// The walk passed MaxJobs matches: one more past the cursor means the
 			// selection grew while it walked.
-			more, err := r.probe(ctx, db)
+			more, err := r.probe(ctx, ex)
 			if err != nil {
 				return r.failed(err)
 			}
@@ -369,7 +402,7 @@ func (r *bulkRun) walk(ctx context.Context, db *gorm.DB) (BulkResult, error) {
 			r.result.Done = true
 			break
 		}
-		b, err := r.readBatch(ctx, db, limit, r.spec.DryRun && r.forced())
+		b, err := r.readBatch(ctx, ex, limit, r.spec.DryRun && r.forced())
 		if err != nil {
 			return r.failed(err)
 		}
@@ -393,7 +426,7 @@ func (r *bulkRun) walk(ctx context.Context, db *gorm.DB) (BulkResult, error) {
 			break
 		}
 	}
-	sample, err := r.readSample(ctx, db)
+	sample, err := r.readSample(ctx, ex)
 	if err != nil {
 		return r.failed(err)
 	}
@@ -425,41 +458,25 @@ func (r *bulkRun) forced() bool {
 	return r.spec.Action == BulkRetry && r.spec.Retry.Force
 }
 
-// selection narrows stmt, a statement on jobs, to the jobs the spec selects:
-// the query's filter, through QueryJobs' own code, or the given chunk of IDs;
-// past After and at or below MaxID, each a bound value. Every statement the run
-// issues selects through it.
-func (r *bulkRun) selection(stmt *gorm.DB, chunk []string) *gorm.DB {
-	if r.ids != nil {
-		stmt = stmt.Where("jobs.id IN ?", chunk)
-	} else {
-		stmt = applyJobFilter(stmt, r.spec.Query, r.dialect)
-	}
-	if r.spec.After != "" {
-		stmt = stmt.Where("jobs.id > ?", r.spec.After)
-	}
-	if r.spec.MaxID != "" {
-		stmt = stmt.Where("jobs.id <= ?", r.spec.MaxID)
-	}
-	return stmt
-}
-
 // countSelection counts the selection up to MaxJobs + 1, which is all an
 // apply's refusal needs: one subquery limited to that many rows, or with IDs,
 // one per chunk until the count passes it.
-func (r *bulkRun) countSelection(ctx context.Context, db *gorm.DB) (int64, error) {
+func (r *bulkRun) countSelection(ctx context.Context, ex Executor) (int64, error) {
 	limit := r.maxJobs + 1
-	upTo := func(sel *gorm.DB) (int64, error) {
+	upTo := func(chunk []string) (int64, error) {
+		var a sqlArgs
+		conds := r.selectionConds(&a, chunk)
 		var n int64
-		err := db.WithContext(ctx).Table("(?) AS s", sel.Select("1").Limit(limit)).Count(&n).Error
+		err := ex.QueryRow(ctx, "SELECT count(*) FROM (SELECT 1 FROM jobs WHERE "+strings.Join(conds, " AND ")+
+			" AND jobs.deleted_at IS NULL "+limitSQL(&a, r.dialect, limit)+") AS s", a.vals...).Scan(&n)
 		return n, err
 	}
 	if r.ids == nil {
-		return upTo(r.selection(db.WithContext(ctx).Model(&jobRow{}), nil))
+		return upTo(nil)
 	}
 	var total int64
 	for start := 0; start < len(r.ids) && total < int64(limit); start += r.batchSize {
-		n, err := upTo(r.selection(db.WithContext(ctx).Model(&jobRow{}), r.ids[start:min(start+r.batchSize, len(r.ids))]))
+		n, err := upTo(r.ids[start:min(start+r.batchSize, len(r.ids))])
 		if err != nil {
 			return 0, err
 		}
@@ -472,26 +489,32 @@ func (r *bulkRun) countSelection(ctx context.Context, db *gorm.DB) (int64, error
 // id order, with the key and running-attempt flags when flags is set. The
 // flags are read over a derived table already cut to the batch, as a replay
 // batch reads them, so SQLite evaluates them for the batch's rows alone.
-func (r *bulkRun) readBatch(ctx context.Context, db *gorm.DB, limit int, flags bool) (bulkBatch, error) {
-	var chunk []string
-	stmt := db.WithContext(ctx).Model(&jobRow{})
+func (r *bulkRun) readBatch(ctx context.Context, ex Executor, limit int, flags bool) (bulkBatch, error) {
+	var (
+		chunk []string
+		a     sqlArgs
+		conds []string
+	)
 	if r.ids != nil {
 		chunk = r.ids[r.next:min(r.next+limit, len(r.ids))]
-		stmt = r.selection(stmt, chunk)
+		conds = r.selectionConds(&a, chunk)
 	} else {
-		stmt = r.selection(stmt, nil)
+		conds = r.selectionConds(&a, nil)
 		if r.cursor != "" {
-			stmt = stmt.Where("jobs.id > ?", r.cursor)
+			conds = append(conds, "jobs.id > "+a.bind(r.cursor))
 		}
 	}
-	stmt = stmt.Select(bulkReadColumns()).Order("jobs.id").Limit(limit)
+	q := "SELECT " + bulkReadSelect + " FROM jobs WHERE " + strings.Join(conds, " AND ") +
+		" AND jobs.deleted_at IS NULL ORDER BY jobs.id " + limitSQL(&a, r.dialect, limit)
 	if flags {
-		stmt = db.WithContext(ctx).Table("(?) AS batch", stmt).
-			Select("batch.*, " + activeKeyHeld("batch") + " AS held, " + cancelledAttemptStillRuns("batch") + " AS attempt_runs").
-			Order("batch.id")
+		q = "SELECT batch.*, " + bulkFlagsSelect("batch") + " FROM (" + q + ") AS batch ORDER BY batch.id"
 	}
-	var rows []bulkCandidate
-	if err := stmt.Find(&rows).Error; err != nil {
+	read, err := ex.Query(ctx, q, a.vals...)
+	if err != nil {
+		return bulkBatch{}, fmt.Errorf("read a batch: %w", err)
+	}
+	rows, err := scanBulkCandidates(read, flags)
+	if err != nil {
 		return bulkBatch{}, fmt.Errorf("read a batch: %w", err)
 	}
 	b := bulkBatch{last: r.cursor}
@@ -519,38 +542,66 @@ func (r *bulkRun) readBatch(ctx context.Context, db *gorm.DB, limit int, flags b
 // than a continuation the run enqueued, reading past those a batch at a time.
 // With IDs it never does: the walk reads every id, and there are at most
 // MaxJobs.
-func (r *bulkRun) probe(ctx context.Context, db *gorm.DB) (bool, error) {
+func (r *bulkRun) probe(ctx context.Context, ex Executor) (bool, error) {
 	if r.ids != nil {
 		return false, nil
 	}
 	for after := r.cursor; ; {
-		var rows []bulkCandidate
-		if err := r.selection(db.WithContext(ctx).Model(&jobRow{}), nil).Where("jobs.id > ?", after).
-			Select("jobs.id", "jobs.unique_key").Order("jobs.id").Limit(r.batchSize).Find(&rows).Error; err != nil {
+		var a sqlArgs
+		conds := append(r.selectionConds(&a, nil), "jobs.id > "+a.bind(after))
+		rows, err := ex.Query(ctx, "SELECT jobs.id, jobs.unique_key FROM jobs WHERE "+strings.Join(conds, " AND ")+
+			" AND jobs.deleted_at IS NULL ORDER BY jobs.id "+limitSQL(&a, r.dialect, r.batchSize), a.vals...)
+		if err != nil {
 			return false, fmt.Errorf("probe past MaxJobs: %w", err)
 		}
-		for _, c := range rows {
+		read, err := scanProbe(rows)
+		if err != nil {
+			return false, fmt.Errorf("probe past MaxJobs: %w", err)
+		}
+		for _, c := range read {
 			if !r.continuation(c) {
 				return true, nil
 			}
 		}
-		if len(rows) < r.batchSize {
+		if len(read) < r.batchSize {
 			return false, nil
 		}
-		after = rows[len(rows)-1].ID
+		after = read[len(read)-1].ID
 	}
 }
 
+// scanProbe reads a probe's rows: each job's id and unique key.
+func scanProbe(rows Rows) ([]bulkCandidate, error) {
+	defer func() { _ = rows.Close() }()
+	var (
+		out []bulkCandidate
+		c   bulkCandidate
+	)
+	dest := []any{&c.ID, &c.UniqueKey}
+	for rows.Next() {
+		c = bulkCandidate{}
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
+}
+
 // selectionConds writes the conditions that narrow a statement on jobs to the
-// jobs the spec selects, as selection does, binding each value on a: the
-// query's filter (jobFilterConds) or the given chunk of IDs, then After and
-// MaxID.
+// jobs the spec selects, binding each value on a: the query's filter, through
+// QueryJobs' own code (jobFilterConds), or the given chunk of IDs; then past
+// After and at or below MaxID, each a bound value. Every statement the run
+// issues selects through it, and adds the soft-delete scope itself.
 func (r *bulkRun) selectionConds(a *sqlArgs, chunk []string) []string {
 	var conds []string
 	if r.ids != nil {
 		conds = append(conds, "jobs.id IN "+a.bindList(chunk))
 	} else {
-		conds = jobFilterConds(a, r.spec.Query, Dialect(r.dialect))
+		conds = jobFilterConds(a, r.spec.Query, r.dialect)
 	}
 	if r.spec.After != "" {
 		conds = append(conds, "jobs.id > "+a.bind(r.spec.After))
@@ -561,23 +612,15 @@ func (r *bulkRun) selectionConds(a *sqlArgs, chunk []string) []string {
 	return conds
 }
 
-// candidateConds is candidates' conditions: the selection's, narrowed to ids.
+// candidateConds narrows a statement on jobs to the jobs in ids that the
+// selection still selects: a batch's locked re-read and its update both go
+// through it, so a job that left the selection since the batch read it is
+// neither re-read nor changed.
 func (r *bulkRun) candidateConds(a *sqlArgs, ids []string) []string {
 	if r.ids != nil {
 		return r.selectionConds(a, ids)
 	}
 	return append(r.selectionConds(a, nil), "jobs.id IN "+a.bindList(ids))
-}
-
-// candidates narrows stmt, a statement on jobs, to the jobs in ids that the
-// selection still selects: a batch's locked re-read and its update both go
-// through it, so a job that left the selection since the batch read it is
-// neither re-read nor changed.
-func (r *bulkRun) candidates(stmt *gorm.DB, ids []string) *gorm.DB {
-	if r.ids != nil {
-		return r.selection(stmt, ids)
-	}
-	return r.selection(stmt, nil).Where("jobs.id IN ?", ids)
 }
 
 // bulkApplied is what one apply batch's transaction did, merged into the
@@ -605,9 +648,9 @@ func (r *bulkRun) apply(ctx context.Context, db *gorm.DB, read []bulkCandidate) 
 	}
 	var out bulkApplied
 	for races := 0; ; races++ {
-		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		err := gormTx(ctx, db, func(ex Executor) error {
 			var err error
-			out, err = r.applyBatch(ctx, tx, ids)
+			out, err = r.applyBatch(ctx, ex, ids)
 			return err
 		})
 		if err == nil {
@@ -632,9 +675,9 @@ func (r *bulkRun) apply(ctx context.Context, db *gorm.DB, read []bulkCandidate) 
 
 // applyBatch re-reads ids, the batch's read, through the selection under a
 // lock, classifies them by the states it reads, and changes the ones the action
-// changes, on tx.
-func (r *bulkRun) applyBatch(ctx context.Context, tx *gorm.DB, ids []string) (bulkApplied, error) {
-	locked, err := r.lockCandidates(ctx, tx, ids)
+// changes, on ex, the batch's transaction.
+func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bulkApplied, error) {
+	locked, err := r.lockCandidates(ctx, ex, ids)
 	if err != nil {
 		return bulkApplied{}, err
 	}
@@ -643,18 +686,14 @@ func (r *bulkRun) applyBatch(ctx context.Context, tx *gorm.DB, ids []string) (bu
 	if len(change) == 0 {
 		return out, nil
 	}
-	ex, err := bridgeGORM(tx)
-	if err != nil {
-		return bulkApplied{}, err
-	}
 	now := models.ClockFrom(ctx).Now(ctx)
-	moved, err := r.write(ctx, tx, ex, change, ids, now)
+	moved, err := r.write(ctx, ex, change, ids, now)
 	if err != nil {
 		return bulkApplied{}, err
 	}
 	out.changed = rowsIn(locked, moved)
 	if r.spec.Action == BulkCancel {
-		if out.fired, err = fireParentsBarriers(ctx, tx, out.changed); err != nil {
+		if out.fired, err = fireParentsBarriers(ctx, ex, out.changed); err != nil {
 			return bulkApplied{}, err
 		}
 	}
@@ -679,12 +718,12 @@ func rowsIn(rows []bulkCandidate, ids []string) []bulkCandidate {
 	return out
 }
 
-// fireParentsBarriers runs the barrier check, on tx, once for each distinct
+// fireParentsBarriers runs the barrier check, on ex, once for each distinct
 // parent of the jobs a cancel batch cancelled, in id order, as each
 // CancelByParent batch does, so a batch that ends a generation's last pending
 // children enqueues its continuation from the spec the barrier stored. It
 // returns the parents whose barrier fired.
-func fireParentsBarriers(ctx context.Context, tx *gorm.DB, cancelled []bulkCandidate) ([]string, error) {
+func fireParentsBarriers(ctx context.Context, ex Executor, cancelled []bulkCandidate) ([]string, error) {
 	seen := map[string]bool{}
 	var parents []string
 	for _, c := range cancelled {
@@ -696,7 +735,7 @@ func fireParentsBarriers(ctx context.Context, tx *gorm.DB, cancelled []bulkCandi
 	slices.Sort(parents)
 	var fired []string
 	for _, parent := range parents {
-		ok, err := fireBarrierIfComplete(ctx, tx, parent, "", nil)
+		ok, err := fireBarrierIfCompleteOn(ctx, ex, parent, "", nil)
 		if err != nil {
 			return nil, err
 		}
@@ -782,26 +821,32 @@ func (r *bulkRun) dueAt(i int) time.Time {
 }
 
 // lockCandidates re-reads the jobs in ids the selection still selects, in id
-// order, locking their rows on PostgreSQL (FOR UPDATE; SQLite serializes
-// writers), with a forced retry's key and running-attempt flags read under the
-// lock.
-func (r *bulkRun) lockCandidates(ctx context.Context, tx *gorm.DB, ids []string) ([]bulkCandidate, error) {
-	cols := bulkReadColumns()
+// order, on ex, locking their rows on PostgreSQL (FOR UPDATE, after the ORDER
+// BY; SQLite serializes writers), with a forced retry's key and running-attempt
+// flags read under the lock.
+func (r *bulkRun) lockCandidates(ctx context.Context, ex Executor, ids []string) ([]bulkCandidate, error) {
+	cols := bulkReadSelect
 	if r.forced() {
-		cols = append(cols, activeKeyHeld("jobs")+" AS held", cancelledAttemptStillRuns("jobs")+" AS attempt_runs")
+		cols += ", " + bulkFlagsSelect("jobs")
 	}
-	q := r.candidates(tx.WithContext(ctx).Model(&jobRow{}), ids).Select(strings.Join(cols, ", ")).Order("jobs.id")
-	if tx.Name() == "postgres" {
-		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+	var a sqlArgs
+	q := "SELECT " + cols + " FROM jobs WHERE " + strings.Join(r.candidateConds(&a, ids), " AND ") +
+		" AND jobs.deleted_at IS NULL ORDER BY jobs.id"
+	if r.dialect == DialectPostgres {
+		q += " FOR UPDATE"
 	}
-	var rows []bulkCandidate
-	if err := q.Find(&rows).Error; err != nil {
+	rows, err := ex.Query(ctx, q, a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("lock a batch: %w", err)
 	}
-	return rows, nil
+	locked, err := scanBulkCandidates(rows, r.forced())
+	if err != nil {
+		return nil, fmt.Errorf("lock a batch: %w", err)
+	}
+	return locked, nil
 }
 
-// write makes the action's change to change, on tx, at now, and returns the
+// write makes the action's change to change, on ex, at now, and returns the
 // ids it changed, in id order; slots is the batch's read, every job of which
 // keeps its stagger slot. An update goes through the selection again, guarded
 // on the action's source states, and under a forced retry never puts a second
@@ -809,14 +854,14 @@ func (r *bulkRun) lockCandidates(ctx context.Context, tx *gorm.DB, ids []string)
 // available; a delete removes each job's finish-log entries, runs, and row, in
 // retention's order.
 func (r *bulkRun) write(
-	ctx context.Context, tx *gorm.DB, ex Executor, change []bulkCandidate, slots []string, now time.Time,
+	ctx context.Context, ex Executor, change []bulkCandidate, slots []string, now time.Time,
 ) ([]string, error) {
 	ids := make([]string, len(change))
 	for i, c := range change {
 		ids[i] = c.ID
 	}
 	if r.spec.Action == BulkDelete {
-		deleted, err := deleteJobRows(tx, ids)
+		deleted, err := deleteJobRowsOn(ctx, ex, ids)
 		if err != nil {
 			return nil, err
 		}
@@ -985,19 +1030,38 @@ func (r *bulkRun) skipReason(c bulkCandidate) BulkSkipReason {
 	}
 }
 
-// readSample reads a dry run's sample as views, the newest first.
-func (r *bulkRun) readSample(ctx context.Context, db *gorm.DB) ([]JobView, error) {
+// readSample reads a dry run's sample as views, the newest first, on ex.
+func (r *bulkRun) readSample(ctx context.Context, ex Executor) ([]JobView, error) {
 	if len(r.sample) == 0 {
 		return nil, nil
 	}
-	var rows []jobRow
-	if err := db.WithContext(ctx).Model(&jobRow{}).Select(jobViewColumns()).
-		Where("id IN ?", r.sample).Order("id DESC").Find(&rows).Error; err != nil {
+	var a sqlArgs
+	rows, err := ex.Query(ctx, "SELECT "+jobViewSelect+" FROM jobs WHERE id IN "+a.bindList(r.sample)+
+		" AND deleted_at IS NULL ORDER BY id DESC", a.vals...)
+	if err != nil {
 		return nil, fmt.Errorf("read the sample: %w", err)
 	}
-	views := make([]JobView, len(rows))
-	for i := range rows {
-		views[i] = jobViewFromRow(rows[i])
+	defer func() { _ = rows.Close() }()
+	var (
+		views []JobView
+		row   jobRow
+	)
+	dest := jobViewDest(&row)
+	for rows.Next() {
+		row = jobRow{}
+		if err := rows.Scan(dest...); err != nil {
+			return nil, fmt.Errorf("read the sample: %w", err)
+		}
+		views = append(views, jobViewFromRow(row))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read the sample: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("read the sample: %w", err)
+	}
+	if views == nil {
+		views = []JobView{}
 	}
 	return views, nil
 }
@@ -1007,8 +1071,9 @@ func (r *bulkRun) readSample(ctx context.Context, db *gorm.DB) ([]JobView, error
 // action; a MaxJobs outside 0 to MaxBulkJobs; more IDs than MaxJobs, or IDs
 // beside a query that filters; an option the action doesn't read, or a
 // reschedule with no time; a query QueryJobs refuses, with its error; and
-// last, a spec bounded by neither a filter nor ids (ErrBulkUnbounded).
-func newBulkRun(ctx context.Context, db *gorm.DB, spec BulkSpec) (*bulkRun, error) {
+// last, a spec bounded by neither a filter nor ids (ErrBulkUnbounded). dialect
+// is the database's, which decides what QueryJobs refuses.
+func newBulkRun(ctx context.Context, dialect Dialect, spec BulkSpec) (*bulkRun, error) {
 	actor, err := resolveActor(ctx)
 	if err != nil {
 		return nil, err
@@ -1035,7 +1100,7 @@ func newBulkRun(ctx context.Context, db *gorm.DB, spec BulkSpec) (*bulkRun, erro
 	if err := validateBulkOptions(spec); err != nil {
 		return nil, err
 	}
-	if err := validateJobFilter(ctx, spec.Query, db.Name()); err != nil {
+	if err := validateJobFilter(ctx, spec.Query, string(dialect)); err != nil {
 		return nil, err
 	}
 	if !filtered && len(ids) == 0 {
@@ -1049,7 +1114,7 @@ func newBulkRun(ctx context.Context, db *gorm.DB, spec BulkSpec) (*bulkRun, erro
 		batchSize = maxBulkBatchSize
 	}
 	return &bulkRun{
-		spec: spec, actor: actor, dialect: db.Name(), maxJobs: maxJobs, batchSize: batchSize, ids: ids,
+		spec: spec, actor: actor, dialect: dialect, maxJobs: maxJobs, batchSize: batchSize, ids: ids,
 		sources: bulkSources(spec), taken: map[string]bool{}, fired: map[string]bool{},
 	}, nil
 }

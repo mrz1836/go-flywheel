@@ -482,7 +482,7 @@ func (jobQueueRow) TableName() string { return "job_queues" }
 // belongs to, when it was logged (UTC), its slog level, its message, and its
 // attributes as a JSON object. The Runner inserts it, by the heartbeat and once
 // after the finalize, and never updates it; it is deleted with its job's runs
-// (see deleteJobRows), by job_id, which job_run_logs_job serves.
+// (see deleteJobRowsOn), by job_id, which job_run_logs_job serves.
 type jobRunLogRow struct {
 	RunID    string         `gorm:"column:run_id;primaryKey"`
 	Seq      int64          `gorm:"column:seq;primaryKey;autoIncrement:false"`
