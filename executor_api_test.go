@@ -9,10 +9,9 @@ import (
 	"time"
 
 	_ "github.com/glebarez/go-sqlite" // the "sqlite" database/sql driver
+	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	flywheel "github.com/mrz1836/go-flywheel"
 )
 
 // openSQLitePool opens a migrated SQLite file database through database/sql,

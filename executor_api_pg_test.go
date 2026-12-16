@@ -13,12 +13,11 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib" // the "pgx" database/sql driver
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/mrz1836/go-flywheel/pgxexec"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // executorSchemaSeq disambiguates the schemas newPostgresSchemaDSN mints.

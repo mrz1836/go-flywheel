@@ -357,7 +357,7 @@ type bulkBatch struct {
 // run reading and classifying each, an apply changing each in a transaction of
 // its own. Its reads run on ex, db's executor; each apply batch's transaction
 // is opened on db (inTx).
-func (r *bulkRun) walk(ctx context.Context, db Executor, ex Executor) (BulkResult, error) {
+func (r *bulkRun) walk(ctx context.Context, db, ex Executor) (BulkResult, error) {
 	r.result = BulkResult{
 		Skipped: map[BulkSkipReason]int64{}, ByState: map[JobState]int64{}, ByKind: map[string]int64{},
 	}

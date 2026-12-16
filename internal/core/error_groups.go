@@ -182,7 +182,7 @@ func ErrorGroups(ctx context.Context, db Executor, p ErrorGroupsParams) (ErrorGr
 // job_error_groups_hourly on ex, db's executor, filtered by p's kind and
 // fingerprint.
 func windowErrorGroups(
-	ctx context.Context, db Executor, ex Executor, plan windowPlan, p ErrorGroupsParams,
+	ctx context.Context, db, ex Executor, plan windowPlan, p ErrorGroupsParams,
 ) (map[errorGroupKey]*errorGroupAgg, error) {
 	merged := map[errorGroupKey]*errorGroupAgg{}
 	add := func(key errorGroupKey, g *errorGroupAgg) {

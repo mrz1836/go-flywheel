@@ -251,10 +251,10 @@ func groupKindStats(aggs map[statsGroup]*runAgg, groupBy StatsGroupBy) ([]KindSt
 // windowAggs aggregates [from, to) per (kind, queue), serving whole rolled hours
 // from rollups and the rest raw. It is the shared core of Stats and of every
 // series bucket that straddles the watermark. It reads the rolled hours on ex,
-// db's executor; the progress, the raw-span trim and the raw aggregates run on
-// db, which their own functions bridge.
+// db with the SQLite time format applied; the progress, the raw-span trim and
+// the raw aggregates run on db, which their own functions wrap the same way.
 func windowAggs(
-	ctx context.Context, db Executor, ex Executor, from, to time.Time, f statsFilter, class rollupRows,
+	ctx context.Context, db, ex Executor, from, to time.Time, f statsFilter, class rollupRows,
 	maxRaw time.Duration,
 ) (map[statsGroup]*runAgg, StatsCoverage, error) {
 	p, _, err := readStatsProgress(ctx, db)
@@ -755,7 +755,6 @@ func Baselines(ctx context.Context, db Executor, window time.Duration) ([]Baseli
 			return cached, nil
 		}
 	}
-	// Bridged only past the memo, so a memoized read stays one primary-key read.
 	ex := withSQLiteTimes(db)
 	from := maxTime(floorHour(p.To.Add(-window)), p.From)
 	hours, err := loadRolledHours(ctx, ex, from, p.To, statsFilter{}, kindRows)
