@@ -60,8 +60,8 @@ github.com/mrz1836/go-foundation v0.16.0 h1:Go2MQQ5u7ZgBVTIUBg+XZ2y5BFHNFZcZlVQD
 github.com/mrz1836/go-foundation v0.16.0/go.mod h1:qNxzUsDO1yHrx9y+5vysJ1j90F+McWf7c8HvnUqzG18=
 github.com/mrz1836/go-sanitize v1.6.2 h1:kYGZzEhEKtwXOpfItA27S3VF2ZZqrE4LhKVB8/eO8VA=
 github.com/mrz1836/go-sanitize v1.6.2/go.mod h1:pvfxDJrk2WZZyNcWQ25OqRJxkiohPc9/0f3BQHcpHRY=
-github.com/mrz1836/go-selfupdate v0.1.7 h1:COjQpTXPrnnwRw5l4w+qhJzuGT+805wcadQ+wT/b3BI=
-github.com/mrz1836/go-selfupdate v0.1.7/go.mod h1:k3xpASWnOANv+f3o0w13u7ej68EJ7rniCH7kU1tikns=
+github.com/mrz1836/go-selfupdate v0.1.8 h1:E/xElk/BJVp0Y1KTJzaztSdVX/eaZdFv0dViZqAURBo=
+github.com/mrz1836/go-selfupdate v0.1.8/go.mod h1:k3xpASWnOANv+f3o0w13u7ej68EJ7rniCH7kU1tikns=
 github.com/ncruces/go-strftime v1.2.0 h1:YoXY6lZj7fKOGvyMS1pMFKFURdu6wXvnx5LYjyqTScQ=
 github.com/ncruces/go-strftime v1.2.0/go.mod h1:yVaq7iwCN09vHRrKBrrflXT0M9tTMG2KmZ9Fj7xeG/g=
 github.com/nyaruka/phonenumbers v1.8.1 h1:2K9YMQuv1dCGqjjzB1DwmdCe89khT4KPBQb2CxAMMlU=
