@@ -284,41 +284,21 @@ type keyHolders struct {
 	byActiveKey map[string]string
 }
 
-// readKeyHolders reads, on ex, the jobs holding any of keys or activeKeys: the same predicate, as plain
-// SQL, unscoped. The live states are SQL literals, not bound values, so
-// jobs_unique_active_key can serve the active-key half.
+// readKeyHolders reads, on ex, the jobs holding any of keys or activeKeys
+// (keyHoldersSQL), soft-deleted ones included, since a soft-deleted job still
+// holds its key.
 func readKeyHolders(ctx context.Context, ex Executor, keys, activeKeys []string) (keyHolders, error) {
 	h := keyHolders{byKey: map[string]string{}, byActiveKey: map[string]string{}}
-	keySet, activeSet := keySetOf(keys), keySetOf(activeKeys)
-	ks, aks := slices.Sorted(maps.Keys(keySet)), slices.Sorted(maps.Keys(activeSet))
-
-	var args []any
-	placeholders := func(vals []string) string {
-		ph := make([]string, len(vals))
-		for i, v := range vals {
-			args = append(args, v)
-			ph[i] = "$" + strconv.Itoa(len(args))
-		}
-		return "(" + strings.Join(ph, ", ") + ")"
-	}
-	var where string
-	switch {
-	case len(ks) > 0 && len(aks) > 0:
-		keyIn := placeholders(ks)
-		where = "unique_key IN " + keyIn + " OR (unique_active_key IN " + placeholders(aks) + " AND state IN " + liveStatesSQL() + ")"
-	case len(ks) > 0:
-		where = "unique_key IN " + placeholders(ks)
-	case len(aks) > 0:
-		where = "unique_active_key IN " + placeholders(aks) + " AND state IN " + liveStatesSQL()
-	default:
+	query, args, ok := keyHoldersSQL(keys, activeKeys)
+	if !ok {
 		return h, nil
 	}
-
-	rows, err := ex.Query(ctx, "SELECT id, unique_key, unique_active_key, state FROM jobs WHERE "+where, args...)
+	rows, err := ex.Query(ctx, query, args...)
 	if err != nil {
 		return keyHolders{}, err
 	}
 	defer func() { _ = rows.Close() }()
+	keySet, activeSet := keySetOf(keys), keySetOf(activeKeys)
 	live := nonTerminalStateStrings()
 	for rows.Next() {
 		var id, state string
@@ -337,6 +317,36 @@ func readKeyHolders(ctx context.Context, ex Executor, keys, activeKeys []string)
 		return keyHolders{}, err
 	}
 	return h, nil
+}
+
+// keyHoldersSQL returns the read of the jobs holding any of keys or
+// activeKeys, with its arguments, one placeholder per distinct key in sorted
+// order, and false when both lists are empty and there is nothing to read. The
+// live states are SQL literals, not bound values, so jobs_unique_active_key, a
+// partial index over them, can serve the active-key half.
+func keyHoldersSQL(keys, activeKeys []string) (query string, args []any, ok bool) {
+	ks, aks := slices.Sorted(maps.Keys(keySetOf(keys))), slices.Sorted(maps.Keys(keySetOf(activeKeys)))
+	placeholders := func(vals []string) string {
+		ph := make([]string, len(vals))
+		for i, v := range vals {
+			args = append(args, v)
+			ph[i] = "$" + strconv.Itoa(len(args))
+		}
+		return "(" + strings.Join(ph, ", ") + ")"
+	}
+	var where string
+	switch {
+	case len(ks) > 0 && len(aks) > 0:
+		keyIn := placeholders(ks)
+		where = "unique_key IN " + keyIn + " OR (unique_active_key IN " + placeholders(aks) + " AND state IN " + liveStatesSQL() + ")"
+	case len(ks) > 0:
+		where = "unique_key IN " + placeholders(ks)
+	case len(aks) > 0:
+		where = "unique_active_key IN " + placeholders(aks) + " AND state IN " + liveStatesSQL()
+	default:
+		return "", nil, false
+	}
+	return "SELECT id, unique_key, unique_active_key, state FROM jobs WHERE " + where, args, true
 }
 
 // alreadyEnqueuedOn builds the collision error for one insert, naming the holder
