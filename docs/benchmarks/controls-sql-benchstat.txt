@@ -1,0 +1,158 @@
+# The per-call benchmarks, SQLite, ten samples a side (the six interleaved rounds and four more)
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+                                                │     before     │                 after                 │
+                                                │     sec/op     │    sec/op      vs base                │
+ControlCalls/PauseJob+ResumeJob-10                 152.3µ ±  24%   123.7µ ±  60%        ~ (p=0.089 n=10)
+ControlCalls/RescheduleJob-10                      133.9µ ±  49%   107.0µ ±  71%        ~ (p=0.075 n=10)
+ControlCalls/SetJobPriority-10                     134.1µ ±  28%   105.0µ ±  78%        ~ (p=0.105 n=10)
+ControlCalls/RetryJob-10                           145.3µ ±  29%   117.7µ ±  87%  -19.05% (p=0.023 n=10)
+ControlCalls/RetryJobWithOptions/Force-10          178.8µ ± 116%   147.7µ ± 292%        ~ (p=0.143 n=10)
+ControlCalls/CancelJob-10                          173.9µ ± 116%   140.2µ ± 146%  -19.40% (p=0.043 n=10)
+ControlCalls/DeleteJob-10                          171.3µ ± 107%   138.9µ ± 158%  -18.91% (p=0.023 n=10)
+ControlCalls/CancelByParent/20-10                  1.996m ±  37%   1.916m ± 329%        ~ (p=0.971 n=10)
+ControlCalls/PauseByParent+ResumeByParent/20-10    1.863m ±  29%   1.725m ± 110%        ~ (p=0.353 n=10)
+ControlCalls/ReplayByParent/20-10                  1.979m ±  28%   1.774m ±  88%        ~ (p=0.218 n=10)
+ControlCalls/BulkJobs/DryRun/200-10                1.672m ±  24%   1.372m ±  86%  -17.91% (p=0.035 n=10)
+ControlCalls/BulkJobs/Cancel/20-10                 2.153m ±  37%   1.866m ±  53%  -13.32% (p=0.043 n=10)
+ControlCalls/PauseQueue+ResumeQueue-10            107.88µ ±  22%   73.19µ ±  44%  -32.16% (p=0.007 n=10)
+ControlCalls/SetQueueConcurrency-10               129.14µ ±  23%   85.83µ ±  35%  -33.54% (p=0.002 n=10)
+ControlCalls/ListQueues-10                         1.522m ±  27%   1.469m ±  29%        ~ (p=0.123 n=10)
+ControlCalls/SetLimiterBudget-10                  113.90µ ±  25%   87.15µ ±  42%  -23.49% (p=0.015 n=10)
+ControlCalls/RequestDrain-10                      108.93µ ±  46%   81.60µ ±  98%  -25.09% (p=0.029 n=10)
+geomean                                            346.2µ          282.4µ         -18.42%
+
+                                                │    before     │                after                 │
+                                                │     B/op      │     B/op      vs base                │
+ControlCalls/PauseJob+ResumeJob-10                28.166Ki ± 0%   8.398Ki ± 0%  -70.18% (p=0.000 n=10)
+ControlCalls/RescheduleJob-10                     28.765Ki ± 0%   8.834Ki ± 0%  -69.29% (p=0.000 n=10)
+ControlCalls/SetJobPriority-10                    28.389Ki ± 0%   8.566Ki ± 0%  -69.83% (p=0.000 n=10)
+ControlCalls/RetryJob-10                           30.32Ki ± 0%   10.24Ki ± 0%  -66.23% (p=0.000 n=10)
+ControlCalls/RetryJobWithOptions/Force-10          31.50Ki ± 0%   10.93Ki ± 0%  -65.31% (p=0.000 n=10)
+ControlCalls/CancelJob-10                         29.605Ki ± 0%   9.450Ki ± 0%  -68.08% (p=0.000 n=10)
+ControlCalls/DeleteJob-10                         24.118Ki ± 0%   9.493Ki ± 0%  -60.64% (p=0.000 n=10)
+ControlCalls/CancelByParent/20-10                 165.72Ki ± 0%   80.45Ki ± 0%  -51.45% (p=0.000 n=10)
+ControlCalls/PauseByParent+ResumeByParent/20-10   159.34Ki ± 0%   76.67Ki ± 0%  -51.88% (p=0.000 n=10)
+ControlCalls/ReplayByParent/20-10                 188.82Ki ± 0%   88.86Ki ± 0%  -52.94% (p=0.000 n=10)
+ControlCalls/BulkJobs/DryRun/200-10                406.9Ki ± 0%   311.4Ki ± 0%  -23.46% (p=0.000 n=10)
+ControlCalls/BulkJobs/Cancel/20-10                 205.1Ki ± 1%   129.2Ki ± 0%  -37.02% (p=0.000 n=10)
+ControlCalls/PauseQueue+ResumeQueue-10            23.667Ki ± 0%   7.364Ki ± 0%  -68.89% (p=0.000 n=10)
+ControlCalls/SetQueueConcurrency-10               30.334Ki ± 0%   7.865Ki ± 0%  -74.07% (p=0.000 n=10)
+ControlCalls/ListQueues-10                         40.79Ki ± 1%   33.13Ki ± 1%  -18.79% (p=0.000 n=10)
+ControlCalls/SetLimiterBudget-10                  25.748Ki ± 0%   9.037Ki ± 0%  -64.90% (p=0.000 n=10)
+ControlCalls/RequestDrain-10                      19.129Ki ± 0%   5.611Ki ± 0%  -70.67% (p=0.000 n=10)
+geomean                                            50.62Ki        20.05Ki       -60.39%
+
+                                                │   before    │                after                │
+                                                │  allocs/op  │  allocs/op   vs base                │
+ControlCalls/PauseJob+ResumeJob-10                 333.0 ± 0%    146.0 ± 0%  -56.16% (p=0.000 n=10)
+ControlCalls/RescheduleJob-10                      345.0 ± 0%    158.0 ± 0%  -54.20% (p=0.000 n=10)
+ControlCalls/SetJobPriority-10                     340.0 ± 0%    152.0 ± 0%  -55.29% (p=0.000 n=10)
+ControlCalls/RetryJob-10                           365.0 ± 0%    179.0 ± 0%  -50.96% (p=0.000 n=10)
+ControlCalls/RetryJobWithOptions/Force-10          372.0 ± 0%    185.0 ± 0%  -50.27% (p=0.000 n=10)
+ControlCalls/CancelJob-10                          351.0 ± 0%    163.0 ± 0%  -53.56% (p=0.000 n=10)
+ControlCalls/DeleteJob-10                          334.0 ± 0%    182.0 ± 0%  -45.51% (p=0.000 n=10)
+ControlCalls/CancelByParent/20-10                 2.058k ± 0%   1.291k ± 0%  -37.27% (p=0.000 n=10)
+ControlCalls/PauseByParent+ResumeByParent/20-10   1.972k ± 0%   1.210k ± 0%  -38.64% (p=0.000 n=10)
+ControlCalls/ReplayByParent/20-10                 2.396k ± 0%   1.535k ± 0%  -35.93% (p=0.000 n=10)
+ControlCalls/BulkJobs/DryRun/200-10               6.617k ± 0%   4.648k ± 0%  -29.76% (p=0.000 n=10)
+ControlCalls/BulkJobs/Cancel/20-10                2.886k ± 0%   1.821k ± 0%  -36.90% (p=0.000 n=10)
+ControlCalls/PauseQueue+ResumeQueue-10             244.0 ± 0%    112.0 ± 0%  -54.10% (p=0.000 n=10)
+ControlCalls/SetQueueConcurrency-10                340.0 ± 0%    146.0 ± 0%  -57.06% (p=0.000 n=10)
+ControlCalls/ListQueues-10                         841.0 ± 2%    668.0 ± 2%  -20.57% (p=0.000 n=10)
+ControlCalls/SetLimiterBudget-10                   308.0 ± 0%    162.0 ± 0%  -47.40% (p=0.000 n=10)
+ControlCalls/RequestDrain-10                      197.00 ± 0%    75.00 ± 0%  -61.93% (p=0.000 n=10)
+geomean                                            638.6         336.9       -47.25%
+
+# The per-call benchmarks, PostgreSQL, ten samples a side (the six interleaved rounds and four more)
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+                                                        │    before    │                 after                 │
+                                                        │    sec/op    │    sec/op      vs base                │
+ControlCallsPostgres/PauseJob+ResumeJob-10                428.2µ ±  9%   396.4µ ±   4%   -7.42% (p=0.023 n=10)
+ControlCallsPostgres/RescheduleJob-10                     416.3µ ± 13%   397.3µ ±   3%        ~ (p=0.089 n=10)
+ControlCallsPostgres/SetJobPriority-10                    437.6µ ±  9%   384.1µ ±   8%  -12.22% (p=0.015 n=10)
+ControlCallsPostgres/RetryJob-10                          414.4µ ± 10%   365.4µ ±   6%  -11.84% (p=0.003 n=10)
+ControlCallsPostgres/RetryJobWithOptions/Force-10         450.1µ ± 14%   411.6µ ±  53%        ~ (p=0.190 n=10)
+ControlCallsPostgres/CancelJob-10                         444.0µ ±  8%   406.0µ ± 645%        ~ (p=0.143 n=10)
+ControlCallsPostgres/DeleteJob-10                         521.7µ ±  7%   492.0µ ±  14%   -5.69% (p=0.043 n=10)
+ControlCallsPostgres/CancelByParent/20-10                 2.695m ± 17%   2.981m ±  12%        ~ (p=0.436 n=10)
+ControlCallsPostgres/PauseByParent+ResumeByParent/20-10   2.339m ± 19%   2.158m ±  13%        ~ (p=0.123 n=10)
+ControlCallsPostgres/ReplayByParent/20-10                 3.517m ± 90%   2.977m ± 113%        ~ (p=0.353 n=10)
+ControlCallsPostgres/BulkJobs/DryRun/200-10               3.005m ± 69%   1.504m ± 109%  -49.95% (p=0.004 n=10)
+ControlCallsPostgres/BulkJobs/Cancel/20-10                3.710m ± 44%   2.435m ± 154%        ~ (p=0.190 n=10)
+ControlCallsPostgres/PauseQueue+ResumeQueue-10            332.9µ ±  5%   304.3µ ±   7%   -8.61% (p=0.043 n=10)
+ControlCallsPostgres/SetQueueConcurrency-10               431.0µ ±  7%   396.4µ ±   8%   -8.03% (p=0.009 n=10)
+ControlCallsPostgres/ListQueues-10                        3.429m ± 49%   3.276m ±  19%        ~ (p=0.280 n=10)
+ControlCallsPostgres/SetLimiterBudget-10                  393.0µ ±  6%   343.7µ ±   6%  -12.53% (p=0.000 n=10)
+ControlCallsPostgres/RequestDrain-10                      319.2µ ±  5%   288.7µ ±   8%   -9.56% (p=0.005 n=10)
+geomean                                                   839.8µ         732.2µ         -12.81%
+
+                                                        │    before     │                after                 │
+                                                        │     B/op      │     B/op      vs base                │
+ControlCallsPostgres/PauseJob+ResumeJob-10                29.156Ki ± 0%   8.279Ki ± 0%  -71.60% (p=0.000 n=10)
+ControlCallsPostgres/RescheduleJob-10                     29.645Ki ± 0%   8.645Ki ± 0%  -70.84% (p=0.000 n=10)
+ControlCallsPostgres/SetJobPriority-10                    29.305Ki ± 0%   8.396Ki ± 0%  -71.35% (p=0.000 n=10)
+ControlCallsPostgres/RetryJob-10                          31.208Ki ± 0%   9.940Ki ± 0%  -68.15% (p=0.000 n=10)
+ControlCallsPostgres/RetryJobWithOptions/Force-10          32.36Ki ± 0%   10.59Ki ± 0%  -67.29% (p=0.000 n=10)
+ControlCallsPostgres/CancelJob-10                         30.500Ki ± 0%   9.155Ki ± 0%  -69.98% (p=0.000 n=10)
+ControlCallsPostgres/DeleteJob-10                         25.128Ki ± 0%   9.673Ki ± 0%  -61.50% (p=0.000 n=10)
+ControlCallsPostgres/CancelByParent/20-10                  224.0Ki ± 0%   130.6Ki ± 0%  -41.71% (p=0.000 n=10)
+ControlCallsPostgres/PauseByParent+ResumeByParent/20-10    216.8Ki ± 0%   124.4Ki ± 0%  -42.61% (p=0.000 n=10)
+ControlCallsPostgres/ReplayByParent/20-10                  261.0Ki ± 0%   151.9Ki ± 0%  -41.81% (p=0.000 n=10)
+ControlCallsPostgres/BulkJobs/DryRun/200-10                349.0Ki ± 0%   255.1Ki ± 0%  -26.89% (p=0.000 n=10)
+ControlCallsPostgres/BulkJobs/Cancel/20-10                 262.4Ki ± 0%   174.6Ki ± 0%  -33.45% (p=0.000 n=10)
+ControlCallsPostgres/PauseQueue+ResumeQueue-10            24.072Ki ± 0%   6.687Ki ± 0%  -72.22% (p=0.000 n=10)
+ControlCallsPostgres/SetQueueConcurrency-10               31.438Ki ± 0%   7.646Ki ± 0%  -75.68% (p=0.000 n=10)
+ControlCallsPostgres/ListQueues-10                         69.46Ki ± 0%   61.61Ki ± 0%  -11.31% (p=0.000 n=10)
+ControlCallsPostgres/SetLimiterBudget-10                  26.544Ki ± 0%   8.722Ki ± 0%  -67.14% (p=0.000 n=10)
+ControlCallsPostgres/RequestDrain-10                      19.495Ki ± 0%   5.176Ki ± 0%  -73.45% (p=0.000 n=10)
+geomean                                                    56.55Ki        22.36Ki       -60.46%
+
+                                                        │   before    │                after                │
+                                                        │  allocs/op  │  allocs/op   vs base                │
+ControlCallsPostgres/PauseJob+ResumeJob-10                 330.0 ± 0%    131.0 ± 0%  -60.30% (p=0.000 n=10)
+ControlCallsPostgres/RescheduleJob-10                      341.0 ± 0%    142.0 ± 0%  -58.36% (p=0.000 n=10)
+ControlCallsPostgres/SetJobPriority-10                     336.0 ± 0%    137.0 ± 0%  -59.23% (p=0.000 n=10)
+ControlCallsPostgres/RetryJob-10                           360.0 ± 0%    162.0 ± 0%  -55.00% (p=0.000 n=10)
+ControlCallsPostgres/RetryJobWithOptions/Force-10          367.0 ± 0%    168.0 ± 0%  -54.22% (p=0.000 n=10)
+ControlCallsPostgres/CancelJob-10                          346.0 ± 0%    146.0 ± 0%  -57.80% (p=0.000 n=10)
+ControlCallsPostgres/DeleteJob-10                          322.0 ± 0%    163.0 ± 0%  -49.38% (p=0.000 n=10)
+ControlCallsPostgres/CancelByParent/20-10                 2.002k ± 0%   1.117k ± 0%  -44.22% (p=0.000 n=10)
+ControlCallsPostgres/PauseByParent+ResumeByParent/20-10   1.923k ± 0%   1.042k ± 0%  -45.81% (p=0.000 n=10)
+ControlCallsPostgres/ReplayByParent/20-10                 2.349k ± 0%   1.368k ± 0%  -41.76% (p=0.000 n=10)
+ControlCallsPostgres/BulkJobs/DryRun/200-10               3.889k ± 0%   1.916k ± 0%  -50.73% (p=0.000 n=10)
+ControlCallsPostgres/BulkJobs/Cancel/20-10                2.515k ± 0%   1.330k ± 0%  -47.12% (p=0.000 n=10)
+ControlCallsPostgres/PauseQueue+ResumeQueue-10            237.00 ± 0%    96.00 ± 0%  -59.49% (p=0.000 n=10)
+ControlCallsPostgres/SetQueueConcurrency-10                338.0 ± 0%    131.0 ± 0%  -61.24% (p=0.000 n=10)
+ControlCallsPostgres/ListQueues-10                        1.191k ± 1%   1.016k ± 1%  -14.69% (p=0.000 n=10)
+ControlCallsPostgres/SetLimiterBudget-10                   302.0 ± 0%    145.0 ± 0%  -51.99% (p=0.000 n=10)
+ControlCallsPostgres/RequestDrain-10                      194.00 ± 0%    64.00 ± 0%  -67.01% (p=0.000 n=10)
+geomean                                                    617.4         291.5       -52.78%
+
+# The scoped controls over 10,000 children, PostgreSQL, two passes of -count=3
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+                                            │    before    │               after               │
+                                            │    sec/op    │   sec/op     vs base              │
+ScopedControlsPostgres/CancelByParent10k-10   851.1m ± 16%   776.2m ± 4%  -8.80% (p=0.026 n=6)
+ScopedControlsPostgres/ReplayByParent10k-10   872.4m ±  5%   807.8m ± 4%  -7.40% (p=0.002 n=6)
+geomean                                       861.7m         791.9m       -8.10%
+
+                                            │    before     │                after                │
+                                            │     B/op      │     B/op      vs base               │
+ScopedControlsPostgres/CancelByParent10k-10   112.70Mi ± 0%   72.79Mi ± 0%  -35.42% (p=0.002 n=6)
+ScopedControlsPostgres/ReplayByParent10k-10   124.63Mi ± 0%   82.28Mi ± 0%  -33.98% (p=0.002 n=6)
+geomean                                        118.5Mi        77.39Mi       -34.70%
+
+                                            │   before    │               after                │
+                                            │  allocs/op  │  allocs/op   vs base               │
+ScopedControlsPostgres/CancelByParent10k-10   784.3k ± 0%   384.9k ± 0%  -50.92% (p=0.002 n=6)
+ScopedControlsPostgres/ReplayByParent10k-10   915.2k ± 0%   495.1k ± 0%  -45.90% (p=0.002 n=6)
+geomean                                       847.2k        436.5k       -48.48%

@@ -1,0 +1,88 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkControlCalls/PauseJob+ResumeJob-10         	    6705	    198249 ns/op	    8604 B/op	     146 allocs/op
+BenchmarkControlCalls/RescheduleJob-10              	    7723	    179019 ns/op	    9053 B/op	     158 allocs/op
+BenchmarkControlCalls/SetJobPriority-10             	    7572	    178628 ns/op	    8772 B/op	     152 allocs/op
+BenchmarkControlCalls/RetryJob-10                   	    8157	    219865 ns/op	   10487 B/op	     179 allocs/op
+BenchmarkControlCalls/RetryJobWithOptions/Force-10  	    1912	    578249 ns/op	   11199 B/op	     185 allocs/op
+BenchmarkControlCalls/CancelJob-10                  	    4502	    345140 ns/op	    9680 B/op	     163 allocs/op
+BenchmarkControlCalls/DeleteJob-10                  	    4113	    513463 ns/op	    9736 B/op	     182 allocs/op
+BenchmarkControlCalls/CancelByParent/20-10          	     337	   4457157 ns/op	   82160 B/op	    1289 allocs/op
+BenchmarkControlCalls/PauseByParent+ResumeByParent/20-10         	     408	   3618683 ns/op	   78258 B/op	    1209 allocs/op
+BenchmarkControlCalls/ReplayByParent/20-10                       	     372	   4350866 ns/op	   90749 B/op	    1532 allocs/op
+BenchmarkControlCalls/BulkJobs/DryRun/200-10                     	     213	   7549668 ns/op	  318826 B/op	    4648 allocs/op
+BenchmarkControlCalls/BulkJobs/Cancel/20-10                      	     235	   5929191 ns/op	  132160 B/op	    1819 allocs/op
+BenchmarkControlCalls/PauseQueue+ResumeQueue-10                  	   10000	    161333 ns/op	    7536 B/op	     112 allocs/op
+BenchmarkControlCalls/SetQueueConcurrency-10                     	    8490	    213721 ns/op	    8058 B/op	     146 allocs/op
+BenchmarkControlCalls/ListQueues-10                              	     274	   5000734 ns/op	   33920 B/op	     668 allocs/op
+BenchmarkControlCalls/SetLimiterBudget-10                        	    9387	    209505 ns/op	    9247 B/op	     162 allocs/op
+BenchmarkControlCalls/RequestDrain-10                            	    4945	    270487 ns/op	    5739 B/op	      75 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkControlCalls/PauseJob+ResumeJob-10         	    3876	    338624 ns/op	    8646 B/op	     146 allocs/op
+BenchmarkControlCalls/RescheduleJob-10              	    5956	    255444 ns/op	    9051 B/op	     158 allocs/op
+BenchmarkControlCalls/SetJobPriority-10             	   10000	    270080 ns/op	    8778 B/op	     152 allocs/op
+BenchmarkControlCalls/RetryJob-10                   	    5961	    380499 ns/op	   10485 B/op	     179 allocs/op
+BenchmarkControlCalls/RetryJobWithOptions/Force-10  	    2090	    765739 ns/op	   11193 B/op	     185 allocs/op
+BenchmarkControlCalls/CancelJob-10                  	    3411	    419443 ns/op	    9676 B/op	     163 allocs/op
+BenchmarkControlCalls/DeleteJob-10                  	    4758	    358231 ns/op	    9733 B/op	     182 allocs/op
+BenchmarkControlCalls/CancelByParent/20-10          	     442	   2787830 ns/op	   82147 B/op	    1289 allocs/op
+BenchmarkControlCalls/PauseByParent+ResumeByParent/20-10         	     613	   2373283 ns/op	   78257 B/op	    1209 allocs/op
+BenchmarkControlCalls/ReplayByParent/20-10                       	     528	   2876234 ns/op	   90751 B/op	    1532 allocs/op
+BenchmarkControlCalls/BulkJobs/DryRun/200-10                     	     444	   2552469 ns/op	  318818 B/op	    4648 allocs/op
+BenchmarkControlCalls/BulkJobs/Cancel/20-10                      	     576	   2850567 ns/op	  132135 B/op	    1819 allocs/op
+BenchmarkControlCalls/PauseQueue+ResumeQueue-10                  	   10000	    105634 ns/op	    7536 B/op	     112 allocs/op
+BenchmarkControlCalls/SetQueueConcurrency-10                     	   10000	    116135 ns/op	    8059 B/op	     146 allocs/op
+BenchmarkControlCalls/ListQueues-10                              	     619	   1898014 ns/op	   33921 B/op	     668 allocs/op
+BenchmarkControlCalls/SetLimiterBudget-10                        	   10000	    124100 ns/op	    9250 B/op	     162 allocs/op
+BenchmarkControlCalls/RequestDrain-10                            	    6843	    161957 ns/op	    5739 B/op	      75 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkControlCalls/PauseJob+ResumeJob-10         	    9966	    121037 ns/op	    8597 B/op	     146 allocs/op
+BenchmarkControlCalls/RescheduleJob-10              	   10000	    103896 ns/op	    9046 B/op	     158 allocs/op
+BenchmarkControlCalls/SetJobPriority-10             	   10000	    103828 ns/op	    8770 B/op	     152 allocs/op
+BenchmarkControlCalls/RetryJob-10                   	    9886	    114041 ns/op	   10489 B/op	     179 allocs/op
+BenchmarkControlCalls/RetryJobWithOptions/Force-10  	    8869	    142280 ns/op	   11192 B/op	     185 allocs/op
+BenchmarkControlCalls/CancelJob-10                  	    8040	    137007 ns/op	    9676 B/op	     163 allocs/op
+BenchmarkControlCalls/DeleteJob-10                  	    8775	    134122 ns/op	    9721 B/op	     182 allocs/op
+BenchmarkControlCalls/CancelByParent/20-10          	     740	   1806011 ns/op	   82395 B/op	    1291 allocs/op
+BenchmarkControlCalls/PauseByParent+ResumeByParent/20-10         	     884	   1770511 ns/op	   78516 B/op	    1210 allocs/op
+BenchmarkControlCalls/ReplayByParent/20-10                       	     766	   1671203 ns/op	   91009 B/op	    1535 allocs/op
+BenchmarkControlCalls/BulkJobs/DryRun/200-10                     	     885	   1357878 ns/op	  318869 B/op	    4648 allocs/op
+BenchmarkControlCalls/BulkJobs/Cancel/20-10                      	     710	   1871174 ns/op	  132283 B/op	    1820 allocs/op
+BenchmarkControlCalls/PauseQueue+ResumeQueue-10                  	   15675	     76056 ns/op	    7542 B/op	     112 allocs/op
+BenchmarkControlCalls/SetQueueConcurrency-10                     	   13305	     90769 ns/op	    8055 B/op	     146 allocs/op
+BenchmarkControlCalls/ListQueues-10                              	     825	   1462127 ns/op	   34272 B/op	     679 allocs/op
+BenchmarkControlCalls/SetLimiterBudget-10                        	   13857	     89465 ns/op	    9257 B/op	     162 allocs/op
+BenchmarkControlCalls/RequestDrain-10                            	   14608	     82896 ns/op	    5747 B/op	      75 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/internal/core
+cpu: Apple M1 Max
+BenchmarkControlCalls/PauseJob+ResumeJob-10         	    9446	    125073 ns/op	    8601 B/op	     146 allocs/op
+BenchmarkControlCalls/RescheduleJob-10              	   10000	    107404 ns/op	    9046 B/op	     158 allocs/op
+BenchmarkControlCalls/SetJobPriority-10             	   10000	    103814 ns/op	    8770 B/op	     152 allocs/op
+BenchmarkControlCalls/RetryJob-10                   	    9862	    117056 ns/op	   10486 B/op	     179 allocs/op
+BenchmarkControlCalls/RetryJobWithOptions/Force-10  	    8235	    144852 ns/op	   11191 B/op	     185 allocs/op
+BenchmarkControlCalls/CancelJob-10                  	    8164	    143371 ns/op	    9681 B/op	     163 allocs/op
+BenchmarkControlCalls/DeleteJob-10                  	    8660	    151502 ns/op	    9721 B/op	     182 allocs/op
+BenchmarkControlCalls/CancelByParent/20-10          	     679	   1953130 ns/op	   82391 B/op	    1291 allocs/op
+BenchmarkControlCalls/PauseByParent+ResumeByParent/20-10         	     734	   1874704 ns/op	   78512 B/op	    1210 allocs/op
+BenchmarkControlCalls/ReplayByParent/20-10                       	     742	   1806727 ns/op	   91001 B/op	    1535 allocs/op
+BenchmarkControlCalls/BulkJobs/DryRun/200-10                     	     884	   1403292 ns/op	  318864 B/op	    4648 allocs/op
+BenchmarkControlCalls/BulkJobs/Cancel/20-10                      	     714	   1886225 ns/op	  132297 B/op	    1821 allocs/op
+BenchmarkControlCalls/PauseQueue+ResumeQueue-10                  	   15919	     77809 ns/op	    7542 B/op	     112 allocs/op
+BenchmarkControlCalls/SetQueueConcurrency-10                     	   12798	     93284 ns/op	    8054 B/op	     146 allocs/op
+BenchmarkControlCalls/ListQueues-10                              	     787	   1481519 ns/op	   34272 B/op	     679 allocs/op
+BenchmarkControlCalls/SetLimiterBudget-10                        	   13676	     87283 ns/op	    9256 B/op	     162 allocs/op
+BenchmarkControlCalls/RequestDrain-10                            	    9997	    103621 ns/op	    5746 B/op	      75 allocs/op
+PASS
