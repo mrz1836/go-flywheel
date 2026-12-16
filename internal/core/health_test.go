@@ -152,6 +152,150 @@ func assertRecentFailures(t *testing.T, db *gorm.DB) {
 	assert.Equal(t, "d2", limited[0].JobID, "the newest failure is kept under the limit")
 }
 
+// seedQueueHealthOnTwoQueues seeds jobs in every state on two queues, mail and
+// bulk. bulk holds two of each live job to mail's one, and the older ready job,
+// so a sample that read the other queue too would show it in every figure.
+func seedQueueHealthOnTwoQueues(t *testing.T, db *gorm.DB, now time.Time) {
+	t.Helper()
+	seed := func(id, queue string, state JobState, scheduledAt time.Time) {
+		seedJob(t, db, jobRow{ID: id, Kind: "k", Queue: queue, State: string(state), ScheduledAt: scheduledAt})
+	}
+
+	seed("mail-ready", "mail", StateAvailable, now.Add(-time.Minute))
+	seed("mail-retry", "mail", StateRetryable, now.Add(-30*time.Second))
+	seed("mail-ahead", "mail", StateScheduled, now.Add(10*time.Minute))
+	seed("mail-running", "mail", StateRunning, now.Add(-2*time.Minute))
+	seed("mail-paused", "mail", StatePaused, now.Add(-time.Minute))
+	seed("mail-cancelled", "mail", StateCancelled, now.Add(-time.Hour))
+	seed("mail-discarded", "mail", StateDiscarded, now.Add(-time.Hour))
+	seed("mail-done", "mail", StateSucceeded, now.Add(-time.Hour))
+
+	seed("bulk-ready-1", "bulk", StateAvailable, now.Add(-20*time.Minute))
+	seed("bulk-ready-2", "bulk", StateAvailable, now.Add(-5*time.Minute))
+	seed("bulk-retry-1", "bulk", StateRetryable, now.Add(-3*time.Minute))
+	seed("bulk-retry-2", "bulk", StateRetryable, now.Add(-3*time.Minute))
+	seed("bulk-ahead-1", "bulk", StateScheduled, now.Add(time.Hour))
+	seed("bulk-ahead-2", "bulk", StateScheduled, now.Add(time.Hour))
+	seed("bulk-running-1", "bulk", StateRunning, now.Add(-2*time.Minute))
+	seed("bulk-running-2", "bulk", StateRunning, now.Add(-2*time.Minute))
+	seed("bulk-paused-1", "bulk", StatePaused, now.Add(-time.Minute))
+	seed("bulk-paused-2", "bulk", StatePaused, now.Add(-time.Minute))
+	seed("bulk-cancelled-1", "bulk", StateCancelled, now.Add(-time.Hour))
+	seed("bulk-cancelled-2", "bulk", StateCancelled, now.Add(-time.Hour))
+	seed("bulk-discarded-1", "bulk", StateDiscarded, now.Add(-time.Hour))
+	seed("bulk-discarded-2", "bulk", StateDiscarded, now.Add(-time.Hour))
+	seed("bulk-done", "bulk", StateSucceeded, now.Add(-time.Hour))
+}
+
+// liveStateCounts is the CountsByState a sample reports for a queue holding n
+// jobs in each state it counts.
+func liveStateCounts(n int64) map[string]int64 {
+	out := map[string]int64{}
+	for _, s := range queueHealthStates() {
+		out[s] = n
+	}
+	return out
+}
+
+// assertQueueHealthCountsOnlyThoseQueues seeds two queues and asserts that a
+// sample scoped to one counts only that queue's jobs in every figure, and that
+// a sample naming both reads what the unscoped sample reads. Shared by the
+// SQLite and Postgres suites.
+func assertQueueHealthCountsOnlyThoseQueues(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	now := healthAnchor
+	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	seedQueueHealthOnTwoQueues(t, db, now)
+
+	mail, err := SampleQueueHealthWithOptions(ctx, db, QueueHealthOpts{Queues: []string{"mail"}})
+	require.NoError(t, err)
+	assert.Equal(t, liveStateCounts(1), mail.CountsByState, "one of each live job is mail's")
+	assert.EqualValues(t, 2, mail.Ready, "mail's available and retryable jobs are ready")
+	assert.EqualValues(t, 1, mail.InFlight)
+	assert.EqualValues(t, 1, mail.ScheduledAhead)
+	assert.Equal(t, time.Minute, mail.OldestReadyAge, "the lag is mail's oldest ready job, not bulk's")
+	assert.True(t, mail.SampledAt.Equal(now))
+
+	bulk, err := SampleQueueHealthWithOptions(ctx, db, QueueHealthOpts{Queues: []string{"bulk"}})
+	require.NoError(t, err)
+	assert.Equal(t, liveStateCounts(2), bulk.CountsByState)
+	assert.EqualValues(t, 4, bulk.Ready)
+	assert.EqualValues(t, 2, bulk.InFlight)
+	assert.EqualValues(t, 2, bulk.ScheduledAhead)
+	assert.Equal(t, 20*time.Minute, bulk.OldestReadyAge)
+
+	whole, err := SampleQueueHealth(ctx, db)
+	require.NoError(t, err)
+	both, err := SampleQueueHealthWithOptions(ctx, db, QueueHealthOpts{Queues: []string{"mail", "bulk"}})
+	require.NoError(t, err)
+	assert.Equal(t, liveStateCounts(3), both.CountsByState)
+	assert.Equal(t, whole, both, "a sample naming every queue reads what the unscoped sample reads")
+}
+
+// assertQueueHealthIgnoresAnotherQueuesOldestReadyJob asserts that the lag of a
+// scoped sample is its own queue's oldest ready job, however long another
+// queue's has waited. Shared by the SQLite and Postgres suites.
+func assertQueueHealthIgnoresAnotherQueuesOldestReadyJob(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	now := healthAnchor
+	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	seedJob(t, db, jobRow{ID: "bulk-old", Kind: "k", Queue: "bulk", State: string(StateAvailable), ScheduledAt: now.Add(-10 * time.Minute)})
+	seedJob(t, db, jobRow{ID: "mail-new", Kind: "k", Queue: "mail", State: string(StateAvailable), ScheduledAt: now.Add(-time.Second)})
+
+	whole, err := SampleQueueHealth(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, 10*time.Minute, whole.OldestReadyAge, "unscoped, bulk's job sets the lag")
+
+	mail, err := SampleQueueHealthWithOptions(ctx, db, QueueHealthOpts{Queues: []string{"mail"}})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, mail.Ready)
+	assert.Equal(t, time.Second, mail.OldestReadyAge, "scoped to mail, the lag is mail's own")
+}
+
+func TestSampleQueueHealthWithQueuesCountsOnlyThoseQueues(t *testing.T) {
+	t.Parallel()
+	assertQueueHealthCountsOnlyThoseQueues(t, newDB(t))
+}
+
+func TestSampleQueueHealthWithQueuesIgnoresAnotherQueuesOldestReadyJob(t *testing.T) {
+	t.Parallel()
+	assertQueueHealthIgnoresAnotherQueuesOldestReadyJob(t, newDB(t))
+}
+
+func TestSampleQueueHealthWithNoQueuesMatchesSampleQueueHealth(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	ctx := clockCtx(context.Background(), models.NewFixedClock(healthAnchor))
+	seedQueueHealthOnTwoQueues(t, db, healthAnchor)
+
+	whole, err := SampleQueueHealth(ctx, db)
+	require.NoError(t, err)
+	for name, opts := range map[string]QueueHealthOpts{
+		"zero options":  {},
+		"an empty list": {Queues: []string{}},
+	} {
+		got, err := SampleQueueHealthWithOptions(ctx, db, opts)
+		require.NoError(t, err, name)
+		assert.Equal(t, whole, got, "%s reads every queue", name)
+	}
+}
+
+func TestSampleQueueHealthRefusesAnEmptyQueueName(t *testing.T) {
+	t.Parallel()
+	// A closed database fails any read, so a refusal that names the field
+	// proves the options were checked before anything was read.
+	db := newDB(t)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	require.NoError(t, sqlDB.Close())
+
+	_, err = SampleQueueHealthWithOptions(context.Background(), db, QueueHealthOpts{Queues: []string{"mail", ""}})
+	require.ErrorIs(t, err, ErrValidation)
+	var ve *ValidationError
+	require.ErrorAs(t, err, &ve, "the refusal is a *ValidationError, not a failed read")
+	assert.Equal(t, "queues", ve.Field)
+}
+
 func TestSampleQueueHealthSnapshotSQLite(t *testing.T) {
 	t.Parallel()
 	assertQueueHealthSnapshot(t, newDB(t))

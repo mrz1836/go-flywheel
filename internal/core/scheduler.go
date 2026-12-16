@@ -40,6 +40,9 @@ type Scheduler struct {
 	retentionInterval    time.Duration
 	retentionOpts        RetentionOpts
 	healthSampleInterval time.Duration
+	// healthQueues is a copy of SchedulerConfig.HealthQueues: the queues the
+	// pulse and SampleHealth read, or every queue when empty.
+	healthQueues []string
 
 	// The queue-depth history (queue_history.go). queueSampleInterval is zero
 	// when sampling is off.
@@ -176,6 +179,15 @@ type SchedulerConfig struct {
 	// p99 + 1m). The first time an attempt crosses that line it is logged once,
 	// at warn.
 	HealthSampleInterval time.Duration
+	// HealthQueues, when set, makes the queue-health pulse and SampleHealth read
+	// only these queues (QueueHealthOpts.Queues): a host whose queues differ in
+	// latency, interactive work beside bulk work it paces on purpose, alarms on
+	// the lag of the ones that matter, and a slow queue's deliberate backlog
+	// doesn't set it off. The pulse keeps its message and its fields.
+	// slow_running stays counted across every queue: a stalled attempt is worth
+	// knowing about on any of them. Empty (the default) reads every queue.
+	// NewSchedulerWithConfig refuses an empty name.
+	HealthQueues []string
 	// QueueSampleInterval enables the queue-depth history: when > 0 the
 	// Scheduler samples every queue's depth on this cadence — what QueueDepths
 	// reports for each queue with a live job: ready, scheduled ahead, running,
@@ -346,6 +358,10 @@ func NewSchedulerWithConfig(cfg SchedulerConfig) (*Scheduler, error) {
 	case cfg.Driver == nil:
 		return nil, errSchedulerNeedsDriver
 	}
+	if slices.Contains(cfg.HealthQueues, "") {
+		return nil, fmt.Errorf("jobs: scheduler config: %w",
+			newValidationError("health_queues", "must not name an empty queue"))
+	}
 
 	s := &Scheduler{
 		db:                cfg.DB,
@@ -363,6 +379,7 @@ func NewSchedulerWithConfig(cfg SchedulerConfig) (*Scheduler, error) {
 			BatchSize: cfg.RetentionBatchSize, MaxBatches: cfg.RetentionMaxBatches,
 		},
 		healthSampleInterval: cfg.HealthSampleInterval,
+		healthQueues:         slices.Clone(cfg.HealthQueues),
 		queueSampleInterval:  max(cfg.QueueSampleInterval, 0),
 		queueSampleRetention: cfg.QueueSampleRetention,
 	}
@@ -673,9 +690,11 @@ func (s *Scheduler) logMaintenanceError(ctx context.Context, msg string, err err
 // SampleHealth reads a QueueHealth gauge snapshot through the Scheduler's
 // database. It parallels Tick, Sweep, and PruneRetention so the heartbeat cadence
 // is testable directly, and lets a host reuse the Scheduler's db handle as the
-// sampler behind a `/metrics` endpoint.
+// sampler behind a `/metrics` endpoint. With SchedulerConfig.HealthQueues set,
+// it reads only those queues, so gauges sampled through it are scoped as the
+// pulse is.
 func (s *Scheduler) SampleHealth(ctx context.Context) (QueueHealth, error) {
-	return SampleQueueHealth(ctx, s.db)
+	return SampleQueueHealthWithOptions(ctx, s.db, QueueHealthOpts{Queues: s.healthQueues})
 }
 
 // logHealth samples queue health and logs a one-line pulse. A sample failure is

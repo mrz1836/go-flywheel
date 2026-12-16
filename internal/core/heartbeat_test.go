@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -178,6 +179,85 @@ func TestSchedulerLogHealthLogsLagAsNumber(t *testing.T) {
 			assert.Equal(t, tt.wantString, line["oldest_ready"], "the duration string stays for people reading the log")
 		})
 	}
+}
+
+// TestTheHealthPulseReadsOnlyItsHealthQueues proves a scheduler given
+// HealthQueues samples only those queues, for its pulse and for SampleHealth:
+// a bulk queue's ten-minute-old ready job, its discarded job, and its running
+// attempt leave the mail queue's figures alone. The line keeps its message and
+// its fields, and slow_running, which tells whether any attempt has stalled,
+// still counts the slow run on the queue the sample leaves out.
+func TestTheHealthPulseReadsOnlyItsHealthQueues(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	var hist []histRun
+	for i := range 300 {
+		hist = append(hist, okRun("k", inspectT0.Add(-3*time.Hour).Add(time.Duration(i)*time.Second), 1000))
+	}
+	seedHistory(t, db, hist)
+	h := &captureHandler{}
+	s := newSchedulerCfg(t, SchedulerConfig{
+		DB: db, Client: NewClient(db), Logger: slog.New(h),
+		StatsRollupInterval: time.Minute, HealthSampleInterval: time.Minute,
+		HealthQueues: []string{"mail"},
+	})
+	ctx := fixedClockCtx(inspectT0)
+	_, err := s.RollupStats(ctx)
+	require.NoError(t, err)
+	s.refreshBaselines(ctx)
+
+	seedJob(t, db, jobRow{
+		ID: "bulk-ready", Kind: "k", Queue: "bulk", State: string(StateAvailable),
+		ScheduledAt: inspectT0.Add(-10 * time.Minute),
+	})
+	seedJob(t, db, jobRow{
+		ID: "bulk-discarded", Kind: "k", Queue: "bulk", State: string(StateDiscarded),
+		ScheduledAt: inspectT0.Add(-time.Hour),
+	})
+	seedRunning(t, db, "bulk-stuck", "k", "bulk", 5*time.Minute, time.Minute)
+	seedJob(t, db, jobRow{
+		ID: "mail-ready", Kind: "k", Queue: "mail", State: string(StateAvailable),
+		ScheduledAt: inspectT0.Add(-time.Second),
+	})
+
+	qh, err := s.SampleHealth(ctx)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, qh.Ready, "SampleHealth reads the scheduler's queues")
+	assert.Equal(t, time.Second, qh.OldestReadyAge)
+
+	s.logHealth(ctx)
+	pulses := h.recordsFor(healthLogMsg)
+	require.Len(t, pulses, 1, "the pulse keeps its message")
+	pulse := pulses[0].attrs
+	fields := make([]string, 0, len(pulse))
+	for k := range pulse {
+		fields = append(fields, k)
+	}
+	assert.ElementsMatch(t, []string{
+		"ready", "inflight", "scheduled_ahead", "oldest_ready", "oldest_ready_seconds", "discarded", "slow_running",
+	}, fields, "the pulse keeps its fields")
+	assert.EqualValues(t, 1, pulse["ready"].Int64(), "only mail's ready job is counted")
+	assert.EqualValues(t, 0, pulse["inflight"].Int64(), "the running attempt is bulk's")
+	assert.EqualValues(t, 0, pulse["discarded"].Int64(), "the discarded job is bulk's")
+	assert.InDelta(t, 1.0, pulse["oldest_ready_seconds"].Float64(), 1e-9, "the lag is mail's, not bulk's ten minutes")
+	assert.Equal(t, "1s", pulse["oldest_ready"].String())
+	assert.EqualValues(t, 1, pulse["slow_running"].Int64(), "a slow run on any queue is still counted")
+}
+
+func TestNewSchedulerRefusesAnEmptyHealthQueue(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	s, err := NewSchedulerWithConfig(SchedulerConfig{
+		DB: db, Client: NewClient(db), Driver: noGraceSQLiteDriver(db),
+		HealthQueues: []string{"mail", ""},
+	})
+	require.ErrorIs(t, err, ErrValidation)
+	assert.Nil(t, s)
+	var ve *ValidationError
+	require.ErrorAs(t, err, &ve)
+	assert.Equal(t, "health_queues", ve.Field)
+	assert.True(t, strings.HasPrefix(err.Error(), "jobs: scheduler config: "),
+		"a scheduler config refusal keeps its prefix, got %q", err.Error())
 }
 
 func TestSchedulerRunNoHeartbeatWhenIntervalZero(t *testing.T) {
