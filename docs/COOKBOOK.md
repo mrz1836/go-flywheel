@@ -51,7 +51,7 @@ terminal job once it is older than the window, and with the row goes the key: th
 lands and runs the work again. When "at most once" has to outlive retention, hold the key where retention
 cannot reach it. Either keep retention off, or its window longer than the key must hold, or record the key
 in a table of your own under a unique constraint, written in the same transaction as the enqueue
-(`InsertOpts.Exec` or `InsertOpts.Tx`), so your table, not the job row, refuses the second submission.
+(`InsertOpts.Exec`), so your table, not the job row, refuses the second submission.
 
 <br>
 
@@ -82,13 +82,19 @@ the result can join and wait on, as recipe 3 shows.
 ```go
 // ANTI-PATTERN: an N-row scan plus N JSON decodes to answer a question a
 // unique index answers in one insert.
-active, err := flywheel.ListActiveByKind(ctx, db, "sync_repo")
+rows, err := db.Query(ctx, `SELECT args FROM jobs WHERE kind = $1 AND deleted_at IS NULL
+    AND state IN ('available', 'running', 'retryable', 'scheduled', 'paused')`, "sync_repo")
 if err != nil {
     return err
 }
-for _, view := range active {
+defer rows.Close()
+for rows.Next() {
+    var raw []byte
+    if err := rows.Scan(&raw); err != nil {
+        return err
+    }
     var args SyncRepo
-    if err := json.Unmarshal(view.Args, &args); err != nil {
+    if err := json.Unmarshal(raw, &args); err != nil {
         return err
     }
     if args.RepoID == repoID {
@@ -171,7 +177,7 @@ finished starts the next run: the key freed when the job did.
   paused job, or one whose queue no runner serves, would otherwise be waited on forever. At the deadline
   it returns the last view it read and an error wrapping `ctx.Err()` that says what state the job was
   still in.
-- **Wait after an outbox commit.** A job inserted on `InsertOpts.Exec` or `InsertOpts.Tx` is invisible to `db` until your
+- **Wait after an outbox commit.** A job inserted on `InsertOpts.Exec` is invisible to `db` until your
   transaction commits, and waiting on it before then returns `ErrJobNotFound`.
 - **Wait on the primary.** Pass `WaitForJob` the database the job was written through, not a read
   replica: a lagging replica has not seen a job enqueued — or named by a collision — a moment ago, so
@@ -182,9 +188,9 @@ finished starts the next run: the key freed when the job did.
   ceiling. `WaitForJobWithOptions` takes `WaitOpts` to change the cadence, or to return early on a live
   state — `States: []flywheel.JobState{flywheel.StateRunning}` returns once a runner has claimed the job.
 
-**The anti-pattern it replaces:** `ListActiveByKind` plus an args decode to find the job already running
-for this subject (recipe 2's anti-pattern, with its race), then a `FindJob` loop with a fixed sleep and no
-deadline. The collision names the job atomically, and `WaitForJob` is the loop — with backoff, the
+**The anti-pattern it replaces:** a scan of the kind's live jobs plus an args decode to find the job already
+running for this subject (recipe 2's anti-pattern, with its race), then a `FindJob` loop with a fixed sleep
+and no deadline. The collision names the job atomically, and `WaitForJob` is the loop — with backoff, the
 context honored, and a pruned job reported rather than polled forever.
 
 <br>
@@ -297,7 +303,7 @@ func (w *ChargeWorker) Work(ctx context.Context, job *flywheel.Job[ChargeArgs]) 
 | At most one per time window | either, with the bucket in the key | same-bucket job | per the key type above | per the key type above |
 | Correlate an effect to an attempt | *(not a unique key)* — use `Job.RunID` | — | — | — |
 | Make an external call happen once across attempts | *(not a job key)* — use `Job.EffectKey(name)` as the provider's idempotency key or a ledger's unique key | — | — | a new job has new keys |
-| Enqueue atomically with your own write | *(any key)* + `InsertOpts.Exec` (pgx, `database/sql`) or `InsertOpts.Tx` (GORM) | per the key | per the key | the job exists iff your transaction commits; a collision leaves the transaction usable |
+| Enqueue atomically with your own write | *(any key)* + `InsertOpts.Exec` (pgx, `database/sql`, or a GORM transaction wrapped with `WrapSQL`) | per the key | per the key | the job exists iff your transaction commits; a collision leaves the transaction usable |
 
 The distinction that trips people up: **`UniqueKey` colliding with a terminal job is a feature, not a
 bug.** It is what "at most once" means. If you find yourself wanting the key to free up after the
@@ -438,23 +444,24 @@ _, _ = tx.Exec(ctx, "INSERT INTO orders (id) VALUES ($1)", orderID)
 _, err := flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, flywheel.InsertOpts{Exec: pgxexec.Wrap(tx)})
 
 // database/sql
-tx, _ := db.BeginTx(ctx, nil)
+tx, _ := sqlDB.BeginTx(ctx, nil)
 defer tx.Rollback()
 _, err = flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, flywheel.InsertOpts{Exec: flywheel.WrapSQL(tx)})
 
-// GORM
+// GORM: wrap the transaction's connection. On SQLite, add flywheel.WithDialect(flywheel.DialectSQLite).
 err = gdb.Transaction(func(tx *gorm.DB) error {
-    _, err := flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, flywheel.InsertOpts{Tx: tx})
+    _, err := flywheel.Insert(ctx, client, ShipOrder{ID: orderID},
+        flywheel.InsertOpts{Exec: flywheel.WrapSQL(tx.Statement.ConnPool)})
     return err
 })
 ```
 
-A batch and a seeded run join it the same way, through `BatchOpts` and `RunSeed`:
+A batch and a seeded run join it the same way, through `BatchOpts` and `SeedRun`'s `db`:
 
 ```go
-ex := pgxexec.Wrap(tx) // or flywheel.WrapSQL(tx); a GORM caller sets Tx: tx instead
+ex := pgxexec.Wrap(tx) // or flywheel.WrapSQL(tx), or flywheel.WrapSQL(gormTx.Statement.ConnPool)
 res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Exec: ex})
-runID, err := flywheel.SeedRun(ctx, nil, flywheel.RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "import", Exec: ex})
+runID, err := flywheel.SeedRun(ctx, ex, flywheel.RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "import"})
 ```
 
 A unique-key collision comes back as an `*AlreadyEnqueuedError` and leaves your transaction usable, so your

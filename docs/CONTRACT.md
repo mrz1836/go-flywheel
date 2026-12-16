@@ -82,8 +82,9 @@ insert carrying `UniqueKey` collides with any job that bears that key, terminal 
 still live. A `UniqueKey` holds for as long as its job's row exists: retention's hard delete frees it, so
 an "at most once, ever" that must outlive retention needs the key kept somewhere retention does not prune
 (see [`COOKBOOK.md`](COOKBOOK.md)). The error is an `*AlreadyEnqueuedError` that names the job holding the key (`errors.As`), so
-a caller can join that job instead of dropping the request. Passing `InsertOpts.Exec` (a pgx or `database/sql`
-transaction) or `InsertOpts.Tx` (a GORM transaction) writes the job row on your transaction, so the job exists **if and only if** your own state change commits — the
+a caller can join that job instead of dropping the request. Passing `InsertOpts.Exec`, your transaction
+wrapped as an executor (a pgx or `database/sql` one, or a GORM one through its `database/sql` connection),
+writes the job row on your transaction, so the job exists **if and only if** your own state change commits — the
 transactional-outbox pattern, without a separate outbox table. A collision on your transaction leaves
 your transaction usable at READ COMMITTED, PostgreSQL's default: the keyed insert skips the duplicate
 rather than failing, so your own writes still commit. Under REPEATABLE READ or SERIALIZABLE, a collision
