@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-
-	"gorm.io/gorm"
 )
 
 // Dialect names the SQL dialect an Executor speaks.
@@ -334,82 +332,6 @@ type errRow struct{ err error }
 
 // Scan returns the error.
 func (r errRow) Scan(...any) error { return r.err }
-
-// bridgeGORM is the internal bridge from a *gorm.DB — a pool or a transaction —
-// to an Executor. It runs statements on the handle's connection pool, bypassing
-// GORM's callbacks, so they join the handle's transaction exactly as GORM's own
-// would. It fails when the handle's pool is not one database/sql can drive.
-//
-// Over a pool it is a Beginner whose transactions GORM begins, so GORM's own
-// bookkeeping for them stays right, and the statements in them still bypass
-// it; over a transaction it is not one, so inTx opens a savepoint in it. On
-// SQLite it comes wrapped by withSQLiteTimes, as every executor the core
-// receives does. It remembers db, which gormHandleOf returns.
-func bridgeGORM(db *gorm.DB) (Executor, error) {
-	pool, ok := db.Statement.ConnPool.(SQLConn)
-	if !ok {
-		return nil, fmt.Errorf("jobs: the gorm handle's connection pool (%T) cannot run plain statements", db.Statement.ConnPool)
-	}
-	d := DialectPostgres
-	if db.Name() == "sqlite" {
-		d = DialectSQLite
-	}
-	bridge := gormBridge{sqlExecutor: &sqlExecutor{conn: pool, dialect: d}, db: db}
-	if _, inTx := db.Statement.ConnPool.(gorm.TxCommitter); inTx {
-		return withSQLiteTimes(&bridge), nil
-	}
-	return withSQLiteTimes(&gormBridgePool{gormBridge: bridge}), nil
-}
-
-// gormBridge is the executor bridgeGORM returns: the database/sql adapter over
-// a GORM handle's connection pool, holding the handle it came from.
-type gormBridge struct {
-	*sqlExecutor
-
-	db *gorm.DB
-}
-
-// gormBridgePool is the bridge over a GORM handle's pool: a Beginner whose
-// transactions GORM begins.
-type gormBridgePool struct {
-	gormBridge
-}
-
-// Begin implements Beginner: it begins a transaction through GORM, on the
-// handle's own pool, and bridges it.
-func (p *gormBridgePool) Begin(ctx context.Context) (TxExecutor, error) {
-	tx := p.db.WithContext(ctx).Begin()
-	if tx.Error != nil {
-		return nil, tx.Error
-	}
-	conn, ok := tx.Statement.ConnPool.(SQLConn)
-	if !ok {
-		_ = tx.Rollback().Error
-		return nil, fmt.Errorf("jobs: the gorm transaction's connection (%T) cannot run plain statements", tx.Statement.ConnPool)
-	}
-	return &gormBridgeTx{gormBridge: gormBridge{sqlExecutor: &sqlExecutor{conn: conn, dialect: p.dialect}, db: tx}}, nil
-}
-
-// PinConn implements ConnPinner: it lends one connection of the handle's
-// database/sql pool, as WrapSQL over that pool does.
-func (p *gormBridgePool) PinConn(ctx context.Context) (PinnedConn, error) {
-	sqlDB, err := p.db.DB()
-	if err != nil {
-		return nil, err
-	}
-	return pinSQLConn(ctx, sqlDB, p.dialect)
-}
-
-// gormBridgeTx is a transaction a gormBridgePool began, ended through GORM.
-type gormBridgeTx struct {
-	gormBridge
-}
-
-// Commit implements TxExecutor.
-func (t *gormBridgeTx) Commit(context.Context) error { return t.db.Commit().Error }
-
-// Rollback implements TxExecutor.
-func (t *gormBridgeTx) Rollback(context.Context) error { return t.db.Rollback().Error }
 
 // The oldest SQLite with RETURNING.
 const sqliteMinMajor, sqliteMinMinor = 3, 35

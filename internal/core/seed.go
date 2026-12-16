@@ -9,9 +9,6 @@ import (
 
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/datatypes"
-	"gorm.io/gorm"
 )
 
 // RunSeed describes one job_runs row to write directly. It is the audit-side
@@ -52,33 +49,20 @@ type RunSeed struct {
 	// fingerprint a failed attempt does, over its job's kind and the stored
 	// message, with an empty error class: a seed carries none.
 	ErrorMessage string
-	// Exec, when set, writes the row through the caller's database executor — a
-	// pgx or database/sql transaction or pool, adapted by pgxexec.Wrap or WrapSQL.
-	// It is where the row is written, not who ran the attempt: that is
-	// ExecutorClass and ExecutorID. Use it when the caller's data layer is not
-	// GORM; a GORM caller sets Tx. Setting both Exec and Tx is a
-	// *ValidationError.
-	//
-	// On a transaction the run and its finish entry are written on it and commit
-	// or roll back with the caller's own writes. On a pool that can begin a
-	// transaction (a Beginner) they are written in one transaction of their own;
-	// on any other executor, directly, one statement after the other.
-	Exec Executor
-	// Tx, when set, writes the row on the caller's GORM transaction. It behaves
-	// exactly as Exec does on a transaction, through an internal adapter over the
-	// handle's connection pool; use it when the caller's data layer is GORM.
-	Tx *gorm.DB
 }
 
 // SeedRun writes one job_runs row and returns its id.
 //
 // The returned id is a stable foreign-key target. The row is committed before
-// SeedRun returns — or, with Exec or Tx on the caller's transaction, when that
+// SeedRun returns — or, when db is the caller's transaction, when that
 // transaction commits — so a host provenance row may reference it immediately,
 // from a later statement or a separate transaction.
 //
-// The row is written through seed.Exec, else on seed.Tx, else on db in a
-// transaction of its own; db may be nil when seed.Exec or seed.Tx is set.
+// The row is written through db, which is required. On a transaction the run
+// and its finish entry are written on it and commit or roll back with the
+// caller's own writes. On an executor that can begin a transaction (a
+// Beginner, such as a wrapped pool) they are written in one transaction of
+// their own; on any other executor, directly, one statement after the other.
 //
 // JobID and ExecutorID are required and return a ValidationError (wrapping
 // ErrValidation) when empty. Everything else defaults: Outcome to
@@ -112,14 +96,10 @@ func SeedRun(ctx context.Context, db Executor, seed RunSeed) (string, error) {
 	if seed.ExecutorID == "" {
 		return "", newValidationError("executor_id", "is required")
 	}
-	if seed.Exec != nil && seed.Tx != nil {
-		return "", fmt.Errorf("flywheel: SeedRun: %w",
-			newValidationError("Exec", "RunSeed.Exec and RunSeed.Tx are both set; set only one"))
-	}
-	if seed.Exec == nil && seed.Tx == nil && db == nil {
+	if db == nil {
 		return "", fmt.Errorf("flywheel: SeedRun: db is nil")
 	}
-	target, err := writeTargetFor(seed.Exec, seed.Tx, db)
+	target, err := writeTargetFor(db, nil)
 	if err != nil {
 		return "", fmt.Errorf("flywheel: SeedRun: %w", err)
 	}
@@ -208,10 +188,10 @@ func writeSeededRun(ctx context.Context, ex Executor, row *jobRunRow, failed boo
 		row.StartedAt, row.FinishedAt, row.Outcome, row.ErrorMessage, jsonOrNull(row.ErrorPayload),
 		jsonOrNull(row.Output), row.DurationMs, row.ErrorFingerprint, row.CreatedAt,
 	); err != nil {
-		if isDuplicateKey(err) {
+		if isUniqueViolation(err) {
 			return ErrRunAlreadyRecorded
 		}
-		return fmt.Errorf("flywheel: SeedRun: %w", models.WrapDBError(err))
+		return fmt.Errorf("flywheel: SeedRun: %w", err)
 	}
 	if row.FinishedAt == nil {
 		return nil
@@ -222,9 +202,9 @@ func writeSeededRun(ctx context.Context, ex Executor, row *jobRunRow, failed boo
 	return nil
 }
 
-// jsonOrNull binds a JSON column as text, or as NULL when it is empty, as GORM
-// writes an empty datatypes.JSON.
-func jsonOrNull(j datatypes.JSON) any {
+// jsonOrNull binds a JSON column as text, or as NULL when it is empty, as
+// jsonText's Value does.
+func jsonOrNull(j jsonText) any {
 	if len(j) == 0 {
 		return nil
 	}

@@ -132,9 +132,9 @@ var _ Limiter = (*DBLimiter)(nil)
 // grants nothing until enough holds are released or expire; it never revokes
 // one.
 //
-// The transaction is GORM's (gormTx), so a SQLite DSN's _txlock=immediate takes
-// the write lock at its BEGIN, and its statements are plain SQL on that
-// transaction: seedBucketSQL, lockBucket, then, with a cap in force,
+// The transaction is one inTx begins on the limiter's executor, so a SQLite
+// DSN's _txlock=immediate takes the write lock at its BEGIN, and its statements
+// are plain SQL on that transaction: seedBucketSQL, lockBucket, then, with a cap in force,
 // reclaimHoldsSQL and heldPermitsSQL, updateBucketSQL, and insertHoldSQL for a
 // positive grant under a concurrency cap. Every time they write is now, the
 // context clock's.
@@ -301,7 +301,7 @@ const (
 // is logged, and the stranded capacity self-heals via the TTL.
 //
 // Its two statements, releaseHoldSQL and deleteDrainedHoldSQL, are plain SQL in
-// a transaction GORM opens (gormTx). Neither writes a time: the hold has no
+// a transaction inTx opens. Neither writes a time: the hold has no
 // updated_at, and the bucket is not touched.
 func (l *DBLimiter) Release(ctx context.Context, g Grant) {
 	if g.N <= 0 || g.Token == "" {
@@ -442,7 +442,7 @@ func (l *DBLimiter) Sweep(ctx context.Context) (int, error) {
 // sweepBatch reclaims one bounded batch inside a single transaction, selecting the
 // tokens to reap then deleting by id — the retention shape, not DELETE ... LIMIT,
 // which SQLite does not accept without a compile-time option. The transaction is
-// GORM's (gormTx); its two statements, expiredHoldsSQL and deleteHoldsSQL, are
+// one inTx opens; its two statements, expiredHoldsSQL and deleteHoldsSQL, are
 // plain SQL on it, and the count is the rows the delete affected.
 func (l *DBLimiter) sweepBatch(ctx context.Context, now time.Time, limit int) (int, error) {
 	var deleted int

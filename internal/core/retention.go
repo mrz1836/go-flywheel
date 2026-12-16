@@ -308,9 +308,9 @@ func DeleteFinishedJobsWithOptions(
 // reporting how many jobs it deleted and the last id it saw — the cursor for the
 // next batch. cutoff writes the finalized_at predicate retentionCutoff built.
 //
-// The transaction is one GORM begins on db (gormTx), so a SQLite DSN's
-// _txlock=immediate takes the write lock at its BEGIN, or a savepoint when db is
-// a transaction already. Its statements run on the executor.
+// The transaction is one inTx begins on db, so a SQLite DSN's _txlock=immediate
+// takes the write lock at its BEGIN, or a savepoint when db is a transaction
+// already. Its statements run on the executor.
 //
 // An empty last id means the batch selected no rows, which is how the caller
 // detects exhaustion. It is distinct from a zero count: a batch can select rows
@@ -501,7 +501,7 @@ func DeleteAuditEntriesWithOptions(
 	return deleted, nil
 }
 
-// deleteAuditBatch deletes, in one transaction GORM begins on db (gormTx), up
+// deleteAuditBatch deletes, in one transaction inTx begins on db, up
 // to batchSize of the oldest entries created before cutoff, reporting how many
 // it deleted and how many it selected, which tells the caller whether any are
 // left.

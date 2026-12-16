@@ -11,9 +11,7 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
-	"github.com/mrz1836/go-foundation/models"
 	"github.com/robfig/cron/v3"
-	"gorm.io/datatypes"
 )
 
 // PeriodicSpec declares a periodic (cron or fixed-interval) job. It is the
@@ -262,7 +260,7 @@ func loadPeriodic(ctx context.Context, ex Executor, slug string) (jobPeriodicRow
 
 // periodicQueueAndArgs resolves spec's queue and args template, applying the
 // defaults an empty value selects.
-func periodicQueueAndArgs(spec PeriodicSpec) (string, datatypes.JSON) {
+func periodicQueueAndArgs(spec PeriodicSpec) (string, jsonText) {
 	queue := spec.Queue
 	if queue == "" {
 		queue = defaultPeriodicQueue
@@ -271,7 +269,7 @@ func periodicQueueAndArgs(spec PeriodicSpec) (string, datatypes.JSON) {
 	if len(args) == 0 {
 		args = []byte("{}")
 	}
-	return queue, datatypes.JSON(args)
+	return queue, jsonText(args)
 }
 
 // periodicRow builds the job_periodics row spec declares, written by source, with
@@ -327,14 +325,13 @@ func insertPeriodic(
 	}
 	row, inserted, err := insertPeriodicRow(ctx, ex, row)
 	if err != nil {
-		return jobPeriodicRow{}, false, fmt.Errorf("flywheel: insert periodic %q: %w", spec.Slug, models.WrapDBError(err))
+		return jobPeriodicRow{}, false, fmt.Errorf("flywheel: insert periodic %q: %w", spec.Slug, err)
 	}
 	return row, inserted, nil
 }
 
 // insertPeriodicRow inserts row unless its slug exists, after checking and
-// defaulting it as jobPeriodicRow's BeforeSave and BeforeCreate hooks do, in
-// that order (checkPeriodicRow, then newPeriodicRow). It returns the row as
+// defaulting it (checkPeriodicRow, then newPeriodicRow). It returns the row as
 // written and whether it landed; a row that did not land is the zero row. A nil
 // IsActive is written as true, the column's default: a row is inserted inactive
 // only through a pointer to false.
@@ -391,7 +388,7 @@ func updatePeriodic(
 		updates["next_run_at"] = nextRun
 	}
 	if err := updatePeriodicColumns(ctx, ex, existing.ID, updates); err != nil {
-		return fmt.Errorf("flywheel: update periodic %q: %w", spec.Slug, models.WrapDBError(err))
+		return fmt.Errorf("flywheel: update periodic %q: %w", spec.Slug, err)
 	}
 	return nil
 }
@@ -751,9 +748,8 @@ func RetryJob(ctx context.Context, db Executor, id string) error {
 // cannot return to a live state: the index allows one live holder per key. The
 // call then returns an error wrapping an *AlreadyEnqueuedError that names that
 // job, and leaves the retried job as it was. The UPDATE runs in a transaction of
-// its own — a savepoint when db is a caller's transaction, unless the host turned
-// off GORM's nested transactions — so that refusal leaves a caller's PostgreSQL
-// transaction usable, for the read that names the holder and for the caller's
+// its own — a savepoint when db is a caller's transaction — so that refusal
+// leaves a caller's PostgreSQL transaction usable, for the read that names the holder and for the caller's
 // own writes after it.
 //
 // In that transaction it reads the job under a row lock (FOR UPDATE on
@@ -770,8 +766,8 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 		return err
 	}
 	// A refused UPDATE aborts the PostgreSQL transaction it runs in. Running it in
-	// a transaction of its own — GORM makes that a savepoint on a caller's
-	// transaction handle — confines the abort to this call, so the holder read
+	// a transaction of its own — inTx makes that a savepoint on a caller's
+	// transaction — confines the abort to this call, so the holder read
 	// below and the caller's own work after this call still run. Retry is an
 	// operator action, so the extra statements cost nothing that matters.
 	err = inTx(ctx, db, func(ex Executor) error {
@@ -809,7 +805,7 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 	switch {
 	case err == nil:
 		return nil
-	case isDuplicateKey(err):
+	case isUniqueViolation(err):
 		return fmt.Errorf("flywheel: retry job %q: %w", id, retryHolder(ctx, db, id))
 	case errors.Is(err, ErrJobNotFound), errors.Is(err, ErrJobTerminal), errors.Is(err, ErrJobRunning):
 		return err
@@ -961,8 +957,7 @@ func applyRetryBudget(upd map[string]any, opts RetryOpts) {
 // ErrJobNotFound when no live job has the id.
 //
 // The update and the barrier check run in a transaction of their own — a
-// savepoint when db is a caller's transaction, unless the host turned off GORM's
-// nested transactions. In it the cancel reads the job under a row lock (FOR
+// savepoint when db is a caller's transaction. In it the cancel reads the job under a row lock (FOR
 // UPDATE on PostgreSQL), so a concurrent change commits first, refuses from the
 // state it read, and writes one AuditCancelled entry to the control history:
 // attributed to the context's actor (WithActor; the system when there is none),

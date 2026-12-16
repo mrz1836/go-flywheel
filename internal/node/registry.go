@@ -17,7 +17,6 @@ import (
 	core "github.com/mrz1836/go-flywheel/internal/core"
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
-	"gorm.io/datatypes"
 )
 
 // writeTimeout bounds a write made outside the heartbeat: the one that stamps
@@ -36,28 +35,24 @@ const (
 	nodePruneBatch = 1000
 )
 
-// nodeRow is job_nodes as a registering Node writes it. It is the node's own
-// model of the runtime's table, kept column for column with the one Models
-// returns, which TestTheNodeWritesEveryColumnTheRuntimeDeclares holds it to;
-// insertNodeSQL names every one of its columns. Its times are UTC.
+// nodeRow is job_nodes as a registering Node writes it: one field per column,
+// each named by insertNodeSQL. Its times are UTC, and Runners and Kinds hold
+// JSON arrays as text, which PostgreSQL parses as jsonb.
 type nodeRow struct {
-	ID               string         `gorm:"column:id;primaryKey"`
-	ExecutorID       string         `gorm:"column:executor_id;not null"`
-	Host             string         `gorm:"column:host;not null;default:''"`
-	Version          string         `gorm:"column:version;not null;default:''"`
-	CommitHash       string         `gorm:"column:commit_hash;not null;default:''"`
-	StartedAt        time.Time      `gorm:"column:started_at;not null"`
-	HeartbeatAt      time.Time      `gorm:"column:heartbeat_at;not null"`
-	StoppedAt        *time.Time     `gorm:"column:stopped_at"`
-	Scheduler        bool           `gorm:"column:scheduler;not null;default:false"`
-	Draining         bool           `gorm:"column:draining;not null;default:false"`
-	DrainRequestedAt *time.Time     `gorm:"column:drain_requested_at"`
-	Runners          datatypes.JSON `gorm:"column:runners;type:jsonb;not null;default:'[]'"`
-	Kinds            datatypes.JSON `gorm:"column:kinds;type:jsonb;not null;default:'[]'"`
+	ID               string
+	ExecutorID       string
+	Host             string
+	Version          string
+	CommitHash       string
+	StartedAt        time.Time
+	HeartbeatAt      time.Time
+	StoppedAt        *time.Time
+	Scheduler        bool
+	Draining         bool
+	DrainRequestedAt *time.Time
+	Runners          string
+	Kinds            string
 }
-
-// TableName binds nodeRow to the job_nodes table.
-func (nodeRow) TableName() string { return "job_nodes" }
 
 // The statements a registering Node runs, as plain SQL on its first runner's
 // executor (RunnerConfig.DB), each committing on its own. job_nodes has no soft
@@ -195,7 +190,7 @@ func (g *registration) insert(ctx context.Context, now time.Time) {
 	}
 	_, err := g.db.Exec(ctx, insertNodeSQL,
 		row.ID, row.ExecutorID, row.Host, row.Version, row.CommitHash, row.StartedAt, row.HeartbeatAt,
-		row.StoppedAt, row.Scheduler, row.Draining, row.DrainRequestedAt, string(row.Runners), string(row.Kinds))
+		row.StoppedAt, row.Scheduler, row.Draining, row.DrainRequestedAt, row.Runners, row.Kinds)
 	if err != nil {
 		g.logger.WarnContext(ctx, "flywheel: node registry heartbeat failed", "node_id", g.id, "error", err)
 		return
@@ -268,7 +263,7 @@ func (g *registration) refresh(ctx context.Context) {
 // The caller holds mu.
 func (g *registration) update(ctx context.Context, now time.Time) {
 	runners, kinds := g.rowRunners()
-	updated, err := g.db.Exec(ctx, heartbeatNodeSQL, g.draining, now, string(kinds), string(runners), g.id)
+	updated, err := g.db.Exec(ctx, heartbeatNodeSQL, g.draining, now, kinds, runners, g.id)
 	switch {
 	case err != nil:
 		if ctx.Err() == nil {
@@ -342,7 +337,7 @@ func (g *registration) stop(ctx context.Context) {
 	defer g.mu.Unlock()
 	g.stopped = true
 	runners, kinds := g.rowRunners()
-	_, err := g.db.Exec(writeCtx, stopNodeSQL, g.draining, now, string(kinds), string(runners), now, g.id)
+	_, err := g.db.Exec(writeCtx, stopNodeSQL, g.draining, now, kinds, runners, now, g.id)
 	if err != nil {
 		g.logger.WarnContext(ctx, "flywheel: node registry stop failed", "node_id", g.id, "error", err)
 	}
@@ -352,7 +347,7 @@ func (g *registration) stop(ctx context.Context) {
 // they joined the node: each one's name, queues, executor class, slot count,
 // and the jobs it has in flight now. It also reports the sorted union of the
 // kinds their registries register.
-func (g *registration) rowRunners() (runners, kinds datatypes.JSON) {
+func (g *registration) rowRunners() (runners, kinds string) {
 	hosted := g.runners()
 	out := make([]core.NodeRunner, len(hosted))
 	names := []string{}
@@ -372,10 +367,10 @@ func (g *registration) rowRunners() (runners, kinds datatypes.JSON) {
 }
 
 // encodeJSON encodes v for a jsonb column, as an empty array should it fail.
-func encodeJSON(v any) datatypes.JSON {
+func encodeJSON(v any) string {
 	raw, err := json.Marshal(v)
 	if err != nil {
-		return datatypes.JSON("[]")
+		return "[]"
 	}
-	return datatypes.JSON(raw)
+	return string(raw)
 }

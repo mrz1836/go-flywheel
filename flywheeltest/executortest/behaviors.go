@@ -533,7 +533,7 @@ func contextCancellation(t *testing.T, s *suite) {
 		assert.ErrorIsf(t, err, context.Canceled, "Enqueue %s", where)
 		_, err = flywheel.InsertMany(cancelled, s.Client, items("cancel", 2), h.batchOpts(flywheel.BatchOpts{}))
 		assert.ErrorIsf(t, err, context.Canceled, "InsertMany %s", where)
-		_, err = flywheel.SeedRun(cancelled, nil, h.runSeed(flywheel.RunSeed{JobID: job, Attempt: 1, ExecutorID: executorID}))
+		_, err = flywheel.SeedRun(cancelled, h.Exec, h.runSeed(flywheel.RunSeed{JobID: job, Attempt: 1, ExecutorID: executorID}))
 		assert.ErrorIsf(t, err, context.Canceled, "SeedRun %s", where)
 	}
 	check(s.Pool, "on the pool")

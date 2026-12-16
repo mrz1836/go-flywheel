@@ -25,7 +25,7 @@ type StorageParameter struct {
 }
 
 // StorageParameterSet returns the per-table storage parameters the runtime sets
-// for the given GORM dialect name (db.Name()), in application order.
+// for the given dialect name ("postgres" or "sqlite"), in application order.
 //
 // SQLite returns an empty set rather than an error. It has no per-table
 // equivalent of these settings and needs none — it is a single-writer embedded

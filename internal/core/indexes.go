@@ -36,8 +36,8 @@ type Index struct {
 	DDL string
 }
 
-// IndexSet returns every index the runtime relies on for the given GORM dialect
-// name (db.Name()), classified, in application order. A host whose migration
+// IndexSet returns every index the runtime relies on for the given dialect name
+// ("postgres" or "sqlite"), classified, in application order. A host whose migration
 // tool applies the schema files (Migrations) installs these after them with
 // InstallIndexes; Migrate applies exactly this set.
 //
@@ -172,8 +172,8 @@ type InspectIndexOpts struct {
 }
 
 // ExplorerIndexSet returns the opt-in indexes that serve QueryJobs' and
-// CountJobs' common shapes on the jobs table, for the given GORM dialect name,
-// in order: jobs_explore_kind, jobs_explore_queue, jobs_explore_state, and, on
+// CountJobs' common shapes on the jobs table, for the given dialect name, in
+// order: jobs_explore_kind, jobs_explore_queue, jobs_explore_state, and, on
 // PostgreSQL alone, jobs_explore_tags. Each is IndexPerformance.
 //
 //   - jobs_explore_kind (kind, id) serves a kind filter newest or oldest first,

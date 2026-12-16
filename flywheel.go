@@ -146,7 +146,6 @@ type (
 	InsertSource          = core.InsertSource
 	InspectIndexOpts      = core.InspectIndexOpts
 	InspectSchemaOpts     = core.InspectSchemaOpts
-	JobArgsView           = core.JobArgsView
 	JobCount              = core.JobCount
 	JobDetail             = core.JobDetail
 	JobEvent              = core.JobEvent
@@ -577,15 +576,6 @@ func LatestRun(ctx context.Context, db Executor, jobID string) (JobRunView, bool
 	return core.LatestRun(ctx, db, jobID)
 }
 
-// ListActiveByKind returns the non-terminal jobs of a kind, each with its args.
-//
-// Deprecated: ListActiveByKind is unbounded by contract and returns args; use
-// InsertOpts.UniqueActiveKey, which answers the same question with one index
-// probe.
-func ListActiveByKind(ctx context.Context, db Executor, kind string) ([]JobArgsView, error) {
-	return core.ListActiveByKind(ctx, db, kind) //nolint:staticcheck // forwards a deprecated function under its own deprecation
-}
-
 func ListAudit(ctx context.Context, db Executor, p ListAuditParams) (AuditPage, error) {
 	return core.ListAudit(ctx, db, p)
 }
@@ -655,17 +645,6 @@ func Migrations(dialect string) (fs.FS, error) {
 
 func MigrateWithOptions(db Executor, opts MigrateOpts) error {
 	return core.MigrateWithOptions(db, opts)
-}
-
-// Models returns the runtime's row structs, for a GORM-based schema loader.
-//
-// Deprecated: a host whose migration tool owns the schema applies the schema
-// files instead: Migrations returns them for any tool that reads SQL files, and
-// SchemaSQL the whole schema for a tool that compares a desired state. A
-// database a loader built from Models reaches the files with SchemaDiff. Models
-// is removed with the GORM-based API.
-func Models() []any {
-	return core.Models() //nolint:staticcheck // forwards a deprecated function under its own deprecation
 }
 
 func NewClient(db Executor) *Client {

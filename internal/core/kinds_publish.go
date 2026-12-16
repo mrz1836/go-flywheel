@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/datatypes"
 )
 
 // KindRecord is one kind of the published catalog in the job_kinds table: the
@@ -146,13 +144,13 @@ func PublishKindsWithOptions(ctx context.Context, db Executor, reg *Registry, op
 			timeoutMs = &ms
 		}
 		args = append(args,
-			k.Kind, k.Description, jsonOrNull(datatypes.JSON(k.ArgsSchema)), jsonOrNull(datatypes.JSON(k.ExampleArgs)),
+			k.Kind, k.Description, jsonOrNull(jsonText(k.ArgsSchema)), jsonOrNull(jsonText(k.ExampleArgs)),
 			k.Queue, k.Priority, k.MaxAttempts, timeoutMs, string(k.ExecutorClass), k.ValidatesArgs, k.CustomBackoff,
 			k.ClassifiesErrors, publisher, now, now)
 	}
 	_, err := withSQLiteTimes(db).Exec(ctx, publishKindsSQL(len(kinds)), args...)
 	if err != nil {
-		return fmt.Errorf("flywheel: PublishKinds: %w", models.WrapDBError(err))
+		return fmt.Errorf("flywheel: PublishKinds: %w", err)
 	}
 	return nil
 }
@@ -167,7 +165,7 @@ func ListKinds(ctx context.Context, db Executor) ([]KindRecord, error) {
 	}
 	rows, err := readKinds(ctx, db)
 	if err != nil {
-		return nil, fmt.Errorf("flywheel: ListKinds: %w", models.WrapDBError(err))
+		return nil, fmt.Errorf("flywheel: ListKinds: %w", err)
 	}
 	out := make([]KindRecord, len(rows))
 	for i, row := range rows {
@@ -221,7 +219,7 @@ func readKinds(ctx context.Context, db Executor) ([]jobKindRow, error) {
 
 // storedJSON returns a nullable JSON column as the raw message it holds, nil for
 // SQL NULL, which the column scans as the text null.
-func storedJSON(j datatypes.JSON) json.RawMessage {
+func storedJSON(j jsonText) json.RawMessage {
 	if len(j) == 0 || bytes.Equal(j, []byte("null")) {
 		return nil
 	}

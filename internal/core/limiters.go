@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
-	"github.com/mrz1836/go-foundation/models"
 )
 
 // LimiterInfo is one shared limiter resource's state, read from the tables a
@@ -55,7 +54,7 @@ func ListLimiters(ctx context.Context, db Executor) ([]LimiterInfo, error) {
 		"rate_override, burst_override FROM limiter_buckets ORDER BY resource "+limitSQL(&a, dialectOf(ex), MaxReadLimit),
 		a.vals)
 	if err != nil {
-		return nil, fmt.Errorf("flywheel: ListLimiters: read buckets: %w", models.WrapDBError(err))
+		return nil, fmt.Errorf("flywheel: ListLimiters: read buckets: %w", err)
 	}
 	out := make([]LimiterInfo, len(buckets))
 	if len(buckets) == 0 {
@@ -72,7 +71,7 @@ func ListLimiters(ctx context.Context, db Executor) ([]LimiterInfo, error) {
 	held, err := sumLiveHolds(ctx, ex, "SELECT resource, COALESCE(SUM(n), 0) AS held FROM limiter_holds "+
 		"WHERE resource IN "+a.bindList(resources)+" AND expires_at >= "+a.bind(now)+" GROUP BY resource", a.vals)
 	if err != nil {
-		return nil, fmt.Errorf("flywheel: ListLimiters: sum holds: %w", models.WrapDBError(err))
+		return nil, fmt.Errorf("flywheel: ListLimiters: sum holds: %w", err)
 	}
 
 	for i := range out {
@@ -87,7 +86,7 @@ func ListLimiters(ctx context.Context, db Executor) ([]LimiterInfo, error) {
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 		case err != nil:
-			return nil, fmt.Errorf("flywheel: ListLimiters: read next expiry: %w", models.WrapDBError(err))
+			return nil, fmt.Errorf("flywheel: ListLimiters: read next expiry: %w", err)
 		default:
 			out[i].NextHoldExpiry = &at
 		}

@@ -293,8 +293,8 @@ func recordAudit(ctx context.Context, ex Executor, actor Actor, at time.Time, ch
 		writeValueRows(&b, len(chunk), auditInsertColumns)
 		args = args[:0]
 		for _, e := range chunk {
-			// details binds as the text of its JSON, as datatypes.JSON did:
-			// jsonb takes it on PostgreSQL, and SQLite stores it.
+			// details binds as the text of its JSON, as every JSON column
+			// does: jsonb takes it on PostgreSQL, and SQLite stores it.
 			args = append(args, e.ID, stamp, string(e.TargetType), e.TargetID, string(e.Action), string(actor.Type),
 				actor.ID, actor.Reason, actor.Source, actor.RequestID, string(e.Details))
 		}

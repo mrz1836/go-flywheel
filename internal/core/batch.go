@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-
-	"gorm.io/gorm"
 )
 
 // jobRowColumns is the bind-parameter budget of one row in a bulk insert, and
@@ -39,9 +37,9 @@ const (
 // BatchItem is one job in a bulk enqueue. Kind names the worker; Args is the
 // pre-marshaled payload, as Enqueue takes it; Opts carries this row's per-job
 // options. Where the rows are written is chosen once for the whole batch, by
-// BatchOpts.Exec or BatchOpts.Tx: Opts.Tx is ignored here, and an item that sets
-// Opts.Exec is refused with a *ValidationError, so no row can be written outside
-// the transaction the rest of the batch joins.
+// BatchOpts.Exec: an item that sets Opts.Exec is refused with a
+// *ValidationError, so no row can be written outside the transaction the rest of
+// the batch joins.
 type BatchItem struct {
 	Kind string
 	Args []byte
@@ -60,9 +58,8 @@ type BatchOpts struct {
 	// shape.
 	ChunkSize int
 	// Exec, when set, writes every chunk through the caller's executor — a pgx or
-	// database/sql transaction or pool, adapted by pgxexec.Wrap or WrapSQL. Use it
-	// when the caller's data layer is not GORM; a GORM caller sets Tx. Setting
-	// both Exec and Tx is a *ValidationError.
+	// database/sql transaction or pool, adapted by pgxexec.Wrap or WrapSQL. A GORM
+	// caller wraps its transaction's connection: WrapSQL(tx.Statement.ConnPool).
 	//
 	// On a transaction (outbox), every chunk runs on it and the batch opens no
 	// transaction of its own, so the caller's commit is the only durability
@@ -82,15 +79,6 @@ type BatchOpts struct {
 	// effort, so not an error InsertMany returns — also aborts a PostgreSQL
 	// transaction, and the commit then fails.
 	Exec Executor
-	// Tx, when set, writes every chunk on the caller's GORM transaction (outbox).
-	// It behaves exactly as Exec does on a transaction, through an internal
-	// adapter over the handle's connection pool; use it when the caller's data
-	// layer is GORM. Setting both Tx and Exec is a *ValidationError.
-	//
-	// The batch opens no transaction of its own on Tx, whatever handle it is, and
-	// the atomicity, isolation-level and roll-back rules in Exec's comment apply
-	// unchanged.
-	Tx *gorm.DB
 	// SkipDuplicates, when true, drops rows whose unique key collides with an
 	// existing job without reporting them: BatchResult.Skipped stays zero and
 	// BatchResult.ExistingIDs stays empty, because the read that names each
@@ -143,7 +131,7 @@ type BatchResult struct {
 // matches the single-row contract, where a collision is a successful no-op the
 // caller distinguishes by the returned error, which names the holder.
 //
-// When opts.Exec is a transaction, or opts.Tx is set, every chunk runs on the
+// When opts.Exec is a transaction, every chunk runs on the
 // caller's transaction and the batch opens none of its own, so the caller's
 // commit is the only durability boundary — all rows land or none do, and a
 // rolled-back caller transaction leaves no orphaned job. Otherwise each chunk
@@ -153,10 +141,6 @@ type BatchResult struct {
 // how many rows landed and the error wraps the failing chunk's index. A caller
 // that needs all-or-nothing supplies its own transaction.
 func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpts) (BatchResult, error) {
-	if opts.Exec != nil && opts.Tx != nil {
-		return BatchResult{}, fmt.Errorf("jobs: insert many: %w",
-			newValidationError("Exec", "BatchOpts.Exec and BatchOpts.Tx are both set; set only one"))
-	}
 	if len(items) == 0 {
 		return BatchResult{}, nil
 	}
@@ -171,7 +155,7 @@ func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpt
 	// transaction the batch opens NO transaction of its own: committing a chunk
 	// elsewhere while the caller's transaction is still open would orphan a job
 	// row after the caller rolls back.
-	target, err := writeTargetFor(opts.Exec, opts.Tx, c.writeDB)
+	target, err := writeTargetFor(opts.Exec, c.writeDB)
 	if err != nil {
 		return BatchResult{}, fmt.Errorf("jobs: insert many: %w", err)
 	}
@@ -251,11 +235,9 @@ func (w writeTarget) run(ctx context.Context, fn func(Executor) error) error {
 
 // writeTargetFor resolves where a batch or a seed writes. exec wins: a Beginner
 // gets a transaction per call, and any other executor — the caller's
-// transaction — is written on directly. Else tx, the caller's GORM handle, is
-// written on directly through the bridge. Else db, the client's connection, gets
-// a transaction per call (inTx: a savepoint when db is a transaction). Refusing
-// both exec and tx is the caller's job.
-func writeTargetFor(exec Executor, tx *gorm.DB, db Executor) (writeTarget, error) {
+// transaction — is written on directly. Else fallback, the client's connection,
+// gets a transaction per call (inTx: a savepoint when it is a transaction).
+func writeTargetFor(exec, fallback Executor) (writeTarget, error) {
 	if exec != nil {
 		exec = withSQLiteTimes(exec)
 		if _, ok := exec.(Beginner); ok {
@@ -263,15 +245,11 @@ func writeTargetFor(exec Executor, tx *gorm.DB, db Executor) (writeTarget, error
 		}
 		return writeTarget{ex: exec}, nil
 	}
-	if tx != nil {
-		ex, err := bridgeGORM(tx)
-		if err != nil {
-			return writeTarget{}, err
-		}
-		return writeTarget{ex: ex}, nil
+	if fallback == nil {
+		return writeTarget{}, errClientWithoutDB
 	}
-	db = withSQLiteTimes(db)
-	return writeTarget{ex: db, inTx: txEach(db)}, nil
+	fallback = withSQLiteTimes(fallback)
+	return writeTarget{ex: fallback, inTx: txEach(fallback)}, nil
 }
 
 // nameHolders fills existing[i], for each skipped row i, with the id of the job
@@ -295,7 +273,7 @@ func nameHolders(ctx context.Context, ex Executor, rows []jobRow, skipped []int,
 			activeKeys = append(activeKeys, *rows[i].UniqueActiveKey)
 		}
 	}
-	holders, err := readKeyHoldersOn(ctx, ex, keys, activeKeys)
+	holders, err := readKeyHolders(ctx, ex, keys, activeKeys)
 	if err != nil {
 		return
 	}

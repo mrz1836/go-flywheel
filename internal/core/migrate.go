@@ -6,27 +6,6 @@ import (
 	"time"
 )
 
-// Models returns the runtime's row structs, for a GORM-based schema loader. They
-// declare the same tables and columns as the schema files Migrate applies; a
-// test holds the two equal on both dialects.
-//
-// Deprecated: a host whose migration tool owns the schema applies the schema
-// files instead: Migrations returns them for any tool that reads SQL files, and
-// SchemaSQL the whole schema for a tool that compares a desired state. A
-// database a loader built from Models reaches the files with SchemaDiff. Models
-// is removed with the GORM-based API.
-func Models() []any {
-	return []any{
-		&jobRow{}, &jobRunRow{}, &jobPeriodicRow{},
-		&limiterBucketRow{}, &limiterHoldRow{},
-		&jobRunFinishRow{}, &jobStatsHourlyRow{}, &jobStatsProgressRow{},
-		&jobAuditRow{}, &jobKindRow{},
-		&jobErrorGroupHourlyRow{}, &jobQueueSampleRow{},
-		&jobNodeRow{}, &jobQueueRow{},
-		&jobRunLogRow{},
-	}
-}
-
 // Migrate is the library-owned install: it brings up the runtime's tables — the
 // three job tables (jobs, job_runs, job_periodics), the two limiter tables
 // (limiter_buckets, limiter_holds) the DBLimiter uses, the three stats tables
@@ -95,9 +74,9 @@ func Models() []any {
 // files not yet recorded. A database an earlier release installed, which has the
 // tables but no job_schema_migrations, is adopted: see MigrateWithOptions.
 //
-// The indexes it applies are IndexSet(db.Name()), in that order, through the
-// same apply path [InstallIndexes] uses, and the storage parameters are
-// StorageParameterSet(db.Name()) through the path [InstallStorageParameters]
+// The indexes it applies are IndexSet for db's dialect, in that order, through
+// the same apply path [InstallIndexes] uses, and the storage parameters are
+// StorageParameterSet for it, through the path [InstallStorageParameters]
 // uses. On PostgreSQL those tune the jobs table for its update rate; on SQLite
 // there are none to apply.
 //
@@ -205,12 +184,16 @@ type MigrateOpts struct {
 //
 // # Concurrent callers
 //
-// On PostgreSQL the whole migration runs on one connection holding a
+// On PostgreSQL, handed an executor that can lend it a connection (a
+// ConnPinner, as WrapSQL over a *sql.DB and pgxexec.Wrap over a *pgxpool.Pool
+// are), the whole migration runs on one pinned connection holding a
 // session-level advisory lock scoped to the target schema (see
 // withMigrationLock), so two processes migrating the same schema at once — two
 // `flywheel serve` instances starting together — run one after the other: the
 // second finds the schema current and does nothing. Without it both would race
-// the same CREATE TABLE and one would fail with a duplicate-object error. SQLite
+// the same CREATE TABLE and one would fail with a duplicate-object error. Handed
+// any other executor, such as a transaction, Migrate runs without the lock, and
+// serializing concurrent migrations is the caller's to arrange. SQLite
 // has a single writer and takes no lock: two processes installing or adopting
 // one database at the same moment can fail one of them on a table or column the
 // other just added, and its retry finds the work done.

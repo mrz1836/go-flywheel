@@ -58,7 +58,7 @@ func sqliteTimeArgs(args []any) []any {
 // never depend on the driver or its settings: modernc.org/sqlite, for one,
 // formats a bound time.Time differently by default, and cannot read its own
 // text back. The core applies it wherever it receives an executor, so a
-// host's adapter receives the same text as WrapSQL and the GORM bridge.
+// host's adapter receives the same text as WrapSQL.
 //
 // It returns ex itself when ex is not SQLite, since a PostgreSQL timestamptz
 // takes a time value, and when ex already formats them (formatsSQLiteTimes). The wrapper keeps what the

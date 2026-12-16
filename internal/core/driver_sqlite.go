@@ -146,8 +146,8 @@ func (d *sqliteDriver) Sweep(ctx context.Context, now time.Time) (int, error) {
 // DriverOpts.ReclaimGrace, the same cutoff the PostgreSQL path applies; now stamps
 // what the reclaim writes.
 //
-// Its statements are plain SQL on ex, the batch's transaction, which GORM
-// opened, so a DSN's _txlock=immediate holds the write lock from the read on:
+// Its statements are plain SQL on ex, the batch's transaction, which inTx
+// began, so a DSN's _txlock=immediate holds the write lock from the read on:
 // expiredLeasesSQL, then reclaimJobsSQL once per state. Both spell deleted_at IS
 // NULL out, as the PostgreSQL path does, so a soft-deleted running job is left
 // alone.
@@ -267,10 +267,10 @@ func (d *sqliteDriver) earlierCrashes(ctx context.Context, ex Executor, rows []r
 
 // Dequeue claims up to limit ready jobs. SQLite has no SKIP LOCKED, so the
 // claim is a SELECT of the highest-priority rows (selectClaimable) followed by
-// an UPDATE of their ids (leaseClaimed), both inside one transaction. GORM
-// opens it (gormTx), so a connection opened with _txlock=immediate takes the
-// write lock at BEGIN, before the SELECT, and the claim never has to upgrade a
-// read lock another connection could be holding.
+// an UPDATE of their ids (leaseClaimed), both inside one transaction. inTx
+// begins it on the driver's executor, so a connection opened with
+// _txlock=immediate takes the write lock at BEGIN, before the SELECT, and the
+// claim never has to upgrade a read lock another connection could be holding.
 func (d *sqliteDriver) Dequeue(
 	ctx context.Context, queues []string, class ExecutorClass, claimAny bool, limit int, lease time.Duration,
 ) ([]RawJob, error) {

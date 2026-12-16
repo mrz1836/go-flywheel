@@ -10,7 +10,6 @@ import (
 
 	"github.com/mrz1836/go-foundation/constants"
 	"github.com/mrz1836/go-foundation/ctxutil"
-	"gorm.io/datatypes"
 )
 
 // The limits on what an insert stores beside a job's args.
@@ -117,7 +116,7 @@ type InsertHook func(ctx context.Context, in InsertInfo) map[string]any
 
 // stamp is what an insert writes beside a job's args: its tags and its
 // metadata, both validated.
-type stamp struct{ tags, metadata datatypes.JSON }
+type stamp struct{ tags, metadata jsonText }
 
 // stampRow validates tags, calls hook once (when there is one) with in, and
 // merges the job's metadata over requestID and the trace context it inherits,
@@ -219,9 +218,9 @@ func (st stamp) apply(row *jobRow) {
 // of each duplicate kept, "[]" when there are none. The limits apply after the
 // duplicates are dropped. A refusal names the rule a tag broke, never the tag,
 // which may be data the caller did not mean to log.
-func tagsJSON(tags []string) (datatypes.JSON, error) {
+func tagsJSON(tags []string) (jsonText, error) {
 	if len(tags) == 0 {
-		return datatypes.JSON("[]"), nil
+		return jsonText("[]"), nil
 	}
 	kept := make([]string, 0, len(tags))
 	seen := make(map[string]struct{}, len(tags))
@@ -251,7 +250,7 @@ func tagsJSON(tags []string) (datatypes.JSON, error) {
 	if err != nil {
 		return nil, newValidationError("tags", "cannot be encoded as JSON")
 	}
-	return datatypes.JSON(out), nil
+	return jsonText(out), nil
 }
 
 // metadataJSON merges a job's metadata object: the inherited trace context,
@@ -265,9 +264,9 @@ func tagsJSON(tags []string) (datatypes.JSON, error) {
 // The inherited keys count toward MaxMetadataBytes but never fail the insert:
 // when they would push the object past the limit, it is written without them.
 // Only the caller's and the hook's keys can fail it, as they always could.
-func metadataJSON(requestID string, inherited traceContext, caller, hooked map[string]any) (datatypes.JSON, error) {
+func metadataJSON(requestID string, inherited traceContext, caller, hooked map[string]any) (jsonText, error) {
 	if inherited.parent == "" && len(caller) == 0 && len(hooked) == 0 {
-		return datatypes.JSON(ctxutil.RequestIDToMetadata(nil, requestID)), nil
+		return jsonText(ctxutil.RequestIDToMetadata(nil, requestID)), nil
 	}
 	merged := make(map[string]any, len(caller)+len(hooked)+3)
 	for k, v := range caller {
@@ -309,7 +308,7 @@ func metadataJSON(requestID string, inherited traceContext, caller, hooked map[s
 	if len(out) > MaxMetadataBytes {
 		return nil, newValidationError("metadata", fmt.Sprintf("is larger than %d bytes once merged", MaxMetadataBytes))
 	}
-	return datatypes.JSON(out), nil
+	return jsonText(out), nil
 }
 
 // insertOrigin is where a Client insert came from, for its hook.

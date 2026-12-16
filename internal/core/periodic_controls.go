@@ -11,7 +11,6 @@ import (
 
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/robfig/cron/v3"
-	"gorm.io/datatypes"
 )
 
 // PausePeriodic holds a periodic definition by slug: from the next tick it
@@ -302,7 +301,7 @@ type periodicFireEntry struct {
 // decodeFires returns the history stored, newest first. A value that does not
 // decode is an empty history, so a hand-edited row cannot fail a fire or a
 // read.
-func decodeFires(stored datatypes.JSON) []periodicFireEntry {
+func decodeFires(stored jsonText) []periodicFireEntry {
 	var ring []periodicFireEntry
 	if len(stored) == 0 || json.Unmarshal(stored, &ring) != nil {
 		return nil
@@ -315,7 +314,7 @@ func decodeFires(stored datatypes.JSON) []periodicFireEntry {
 // stored entries newest first, with their times in UTC; the result keeps the
 // newest PeriodicHistorySize. A stored value that does not decode starts the
 // history afresh.
-func prependFires(stored datatypes.JSON, fires []periodicFireEntry) (datatypes.JSON, error) {
+func prependFires(stored jsonText, fires []periodicFireEntry) (jsonText, error) {
 	ring := make([]periodicFireEntry, 0, PeriodicHistorySize)
 	for i := len(fires) - 1; i >= 0 && len(ring) < PeriodicHistorySize; i-- {
 		fire := fires[i]
@@ -332,7 +331,7 @@ func prependFires(stored datatypes.JSON, fires []periodicFireEntry) (datatypes.J
 	if err != nil {
 		return nil, fmt.Errorf("encode the periodic history: %w", err)
 	}
-	return datatypes.JSON(raw), nil
+	return jsonText(raw), nil
 }
 
 // PeriodicHistory returns slug's latest fires, newest first — at most

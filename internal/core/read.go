@@ -11,7 +11,7 @@ import (
 )
 
 // ErrJobNotFound is returned by FindJob when no job matches the requested id. A
-// host maps it to a 404 without depending on gorm's record-not-found sentinel.
+// host maps it to a 404 without depending on a driver's own not-found error.
 var ErrJobNotFound = errors.New("flywheel: job not found")
 
 // JobView is the public read projection of a job. The runtime keeps its row
@@ -130,17 +130,6 @@ type JobRunView struct {
 type JobsOverview struct {
 	CountsByState map[string]int `json:"counts_by_state"`
 	Total         int            `json:"total"`
-}
-
-// JobArgsView is a host-internal read projection that carries a job's raw args
-// payload so a host can match jobs on their typed arguments without binding to
-// the unexported row. Unlike JobView it is not a wire contract — it exists so a
-// host (e.g. a "do I already have an active job for this subject?" lookup) can
-// inspect args server-side.
-type JobArgsView struct {
-	ID   string
-	Kind string
-	Args []byte
 }
 
 // NonTerminalStates returns the job states from which a job may still progress.
@@ -504,53 +493,6 @@ func queryStateCounts(ctx context.Context, ex Executor, query string, args ...an
 			return nil, err
 		}
 		out[state] = n
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
-}
-
-// ListActiveByKind returns the non-terminal jobs of the given kind, each with
-// its raw args payload, reading through db. Soft-deleted jobs are excluded. A
-// host uses it to answer "is there already an in-flight job of this kind for
-// some subject?" by inspecting the returned args.
-//
-// It has no limit, by contract: it loads every in-flight job of the kind with
-// its args, so its cost grows with the kind's backlog. A page would make it
-// cheaper and wrong, since a job past the page is one the caller never sees, and
-// a truncated "is there already a job?" answer is worse than a slow one.
-//
-// Deprecated: ListActiveByKind is unbounded by contract and returns args; use
-// InsertOpts.UniqueActiveKey, which answers the same question with one index
-// probe.
-func ListActiveByKind(ctx context.Context, db Executor, kind string) ([]JobArgsView, error) {
-	ex := withSQLiteTimes(db)
-	var a sqlArgs
-	views, err := queryArgsViews(ctx, ex, "SELECT id, kind, args FROM jobs WHERE kind = "+a.bind(kind)+
-		" AND state IN "+a.bindList(nonTerminalStateStrings())+" AND deleted_at IS NULL", a.vals...)
-	if err != nil {
-		return nil, fmt.Errorf("flywheel: list active by kind: %w", err)
-	}
-	return views, nil
-}
-
-// queryArgsViews runs query, a statement selecting a job's id, kind and args, on
-// ex and returns a view of every row it reads; never nil.
-func queryArgsViews(ctx context.Context, ex Executor, query string, args ...any) ([]JobArgsView, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	out := []JobArgsView{}
-	var v JobArgsView
-	dest := []any{&v.ID, &v.Kind, &v.Args}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out = append(out, v)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

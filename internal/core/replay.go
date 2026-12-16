@@ -386,7 +386,7 @@ const replayBatchRetries = 3
 // The SQLSTATE is read through the SQLState method pgconn.PgError carries, so the
 // runtime does not import the driver for it.
 func retryableBatchError(err error) bool {
-	if isDuplicateKey(err) {
+	if isUniqueViolation(err) {
 		return true
 	}
 	var coded interface{ SQLState() string }

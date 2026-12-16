@@ -6,9 +6,9 @@
 //
 // It owns the runtime's row and typed structs (RawJob, Job[A]) and reaches the
 // database through a two-implementation Driver seam, so the runtime code never
-// sees the SQL dialect. It depends only on gorm, the cron parser, and the
-// standard library — no host application packages — which is what lets the whole
-// module ship standalone behind the facade.
+// sees the SQL dialect. It reaches the database only through the Executor
+// interface, and depends on no host application packages, which is what lets
+// the whole module ship standalone behind the facade.
 package core
 
 import (
@@ -16,8 +16,6 @@ import (
 	"encoding/json"
 	"log/slog"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // ExecutorClass is a free-form routing label that pairs a job with the executor
@@ -146,7 +144,7 @@ type Classifier interface {
 // Defaults is an optional worker interface that declares a kind's routing once,
 // on its worker. Register calls Defaults once and keeps six of the fields it
 // returns: Queue, Priority, MaxAttempts, Timeout, ExecutorClass, and Tags. Every
-// other field (UniqueKey, UniqueActiveKey, ScheduleAt, Parent, Tx, RequestID,
+// other field (UniqueKey, UniqueActiveKey, ScheduleAt, Parent, Exec, RequestID,
 // Metadata) is ignored.
 //
 // An insert that knows the worker's Registry fills each of those fields it leaves
@@ -420,7 +418,7 @@ type InsertOpts struct {
 	// work again. When "at most once, ever" must outlive retention, hold the key
 	// where retention cannot reach it: leave retention off or longer than the key
 	// must hold, or insert the key into a table of your own under a unique
-	// constraint, in the same transaction as the enqueue (Tx).
+	// constraint, in the same transaction as the enqueue (Exec).
 	UniqueKey string
 	// UniqueActiveKey enforces idempotency only while a job is active (available,
 	// running, retryable, scheduled, or paused): an insert collides only with a
@@ -442,9 +440,8 @@ type InsertOpts struct {
 	Timeout time.Duration
 	// Exec, when set, writes the job row through the caller's executor — a pgx or
 	// database/sql transaction or pool, adapted by pgxexec.Wrap or WrapSQL — so
-	// the job commits or rolls back with the caller's own writes (outbox). Use it
-	// when the caller's data layer is not GORM; a GORM caller sets Tx. Setting
-	// both Exec and Tx is a *ValidationError.
+	// the job commits or rolls back with the caller's own writes (outbox). A GORM
+	// caller wraps its transaction's connection: WrapSQL(tx.Statement.ConnPool).
 	//
 	// The insert is one INSERT … ON CONFLICT DO NOTHING RETURNING id, which is how
 	// it learns whether the row landed. At READ COMMITTED, PostgreSQL's default,
@@ -458,13 +455,6 @@ type InsertOpts struct {
 	// aborts a PostgreSQL transaction like any failed statement; the collision is
 	// still reported.
 	Exec Executor
-	// Tx, when set, writes the job row on the caller's GORM transaction (outbox).
-	// It behaves exactly as Exec does, through an internal adapter over the
-	// handle's connection pool; use it when the caller's data layer is GORM.
-	// Setting both Tx and Exec is a *ValidationError.
-	//
-	// The isolation-level rules in Exec's comment apply unchanged.
-	Tx *gorm.DB
 	// RequestID, when non-empty, is stamped on the job's metadata so the
 	// Runner can thread it through ctx + slog on dequeue. Falls back to
 	// [ctxutil.RequestIDFrom] on the caller's ctx when this field is empty.

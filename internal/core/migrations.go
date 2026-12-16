@@ -386,7 +386,7 @@ func appliedSchemaFiles(ctx context.Context, ex Executor) (map[int]string, error
 	return applied, nil
 }
 
-// runtimeTables returns the fifteen tables the runtime owns, in Models order.
+// runtimeTables returns the fifteen tables the runtime owns, in a fixed order.
 func runtimeTables() []string {
 	return []string{
 		"jobs", "job_runs", "job_periodics",

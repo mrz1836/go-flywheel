@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
-	"gorm.io/datatypes"
 )
 
 // The bounds of one attempt's captured run log (RunLogCapture).
@@ -208,7 +207,7 @@ func (b *runLogBuffer) add(level slog.Level, msg string, attrs []byte, at time.T
 	b.nextSeq++
 	b.pending = append(b.pending, jobRunLogRow{
 		RunID: b.runID, Seq: b.nextSeq, JobID: b.jobID, LoggedAt: at,
-		Level: int64(level), Message: msg, Attrs: datatypes.JSON(attrs),
+		Level: int64(level), Message: msg, Attrs: jsonText(attrs),
 	})
 }
 
@@ -235,7 +234,7 @@ func (b *runLogBuffer) flush(ctx context.Context, db Executor, logger *slog.Logg
 		rows = append(rows, jobRunLogRow{
 			RunID: b.runID, Seq: b.nextSeq, JobID: b.jobID, LoggedAt: b.clock.Now(ctx).UTC(),
 			Level: int64(slog.LevelWarn), Message: runLogTruncated,
-			Attrs: datatypes.JSON(fmt.Sprintf(`{"dropped_lines":%d}`, b.dropped)),
+			Attrs: jsonText(fmt.Sprintf(`{"dropped_lines":%d}`, b.dropped)),
 		})
 	}
 	b.mu.Unlock()
@@ -461,7 +460,7 @@ func queryRunLogLines(ctx context.Context, ex Executor, query string, args []any
 
 // runLogAttrs returns a stored line's attributes, compacted, or nil when it has
 // none.
-func runLogAttrs(stored datatypes.JSON) json.RawMessage {
+func runLogAttrs(stored jsonText) json.RawMessage {
 	var compact bytes.Buffer
 	if err := json.Compact(&compact, stored); err != nil || compact.String() == "{}" || compact.Len() == 0 {
 		return nil

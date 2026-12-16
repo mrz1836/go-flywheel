@@ -580,8 +580,8 @@ var errRollupWouldShrink = errors.New("recompute counts fewer than the stored ro
 // transaction, after its stats rows, so the two tables always hold the same
 // hours.
 //
-// The recompute reads on db's connection; the transaction is one GORM begins on
-// db (gormTx), or a savepoint inside db's own. It reports the number of (kind,
+// The recompute reads on db's connection; the transaction is one inTx begins on
+// db, or a savepoint inside db's own. It reports the number of (kind,
 // queue) groups written.
 func rollupHour(
 	ctx context.Context, db Executor, hour, rolledAt time.Time, guard bool, step coverageStep,
