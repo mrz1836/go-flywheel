@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"gorm.io/gorm"
 )
 
@@ -42,7 +42,7 @@ type RetentionStatusRow struct {
 // Each job is decided by one row, the most specific rule that matches it or
 // else the default, exactly as the pass decides it, so a job a more specific
 // rule decides is neither counted nor reported as the oldest by a less specific
-// row. A cutoff is the clock's now (from the context, as models.ClockFrom reads
+// row. A cutoff is the clock's now (from the context, as clock.ClockFrom reads
 // it) minus the row's MaxAge, capped by the stats-rollup hold when the rollup
 // covers any hour, as a pass that holds for it is.
 //
@@ -59,7 +59,7 @@ func RetentionStatus(
 	if err := validateRetentionRules(rules); err != nil {
 		return nil, err
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	held, holds, err := statsRetentionCap(ctx, db)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: retention status: %w", err)

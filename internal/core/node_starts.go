@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"gorm.io/gorm"
 )
 
@@ -103,7 +103,7 @@ func ListNodeStarts(ctx context.Context, db *gorm.DB, p NodeStartsParams) (NodeS
 	}
 	until := p.Until
 	if until.IsZero() {
-		until = models.ClockFrom(ctx).Now(ctx)
+		until = clock.ClockFrom(ctx).Now(ctx)
 	}
 
 	ex, err := bridgeGORM(db)

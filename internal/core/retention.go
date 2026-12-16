@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"gorm.io/gorm"
 )
 
@@ -56,7 +56,7 @@ type RetentionOpts struct {
 	// default. Nil applies the default to every job, as a pass always has.
 	//
 	// A rule's cutoff is the clock's now (from the context, as
-	// models.ClockFrom reads it) minus its MaxAge, in olderThan's zone. The rules
+	// clock.ClockFrom reads it) minus its MaxAge, in olderThan's zone. The rules
 	// are validated before any statement runs: a rule naming a state that is not
 	// terminal, a MaxAge of zero or less, a rule naming neither a kind nor a
 	// state, or a second rule with the same kind and state is a
@@ -274,7 +274,7 @@ func DeleteFinishedJobsWithOptions(
 	olderThan = capAt(olderThan)
 	var now time.Time
 	if len(opts.Rules) > 0 {
-		now = models.ClockFrom(ctx).Now(ctx).In(olderThan.Location())
+		now = clock.ClockFrom(ctx).Now(ctx).In(olderThan.Location())
 	}
 	cutoff := retentionCutoff(now, olderThan, opts.Rules, capAt)
 	batchSize := opts.batchSize()

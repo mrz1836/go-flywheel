@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -124,7 +126,7 @@ func SeedRun(ctx context.Context, db *gorm.DB, seed RunSeed) (string, error) {
 
 	startedAt := seed.StartedAt
 	if startedAt.IsZero() {
-		startedAt = models.ClockFrom(ctx).Now(ctx)
+		startedAt = clock.ClockFrom(ctx).Now(ctx)
 	}
 	outcome := seed.Outcome
 	if outcome == "" {
@@ -132,7 +134,7 @@ func SeedRun(ctx context.Context, db *gorm.DB, seed RunSeed) (string, error) {
 	}
 
 	row := jobRunRow{
-		ID:            models.NewID(),
+		ID:            ids.NewID(),
 		JobID:         seed.JobID,
 		Attempt:       seed.Attempt,
 		ExecutorClass: string(seed.ExecutorClass),

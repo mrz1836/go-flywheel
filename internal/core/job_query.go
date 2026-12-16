@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"gorm.io/gorm"
 )
 
@@ -552,7 +552,7 @@ func validateSearchWindow(ctx context.Context, field string, q JobQuery) error {
 	}
 	to := q.CreatedTo
 	if to.IsZero() {
-		to = models.ClockFrom(ctx).Now(ctx)
+		to = clock.ClockFrom(ctx).Now(ctx)
 	}
 	if to.Sub(q.CreatedFrom) > MaxContainmentWindow {
 		return newValidationError(field, "searches a created window wider than 7 days")

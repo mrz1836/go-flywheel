@@ -8,7 +8,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"gorm.io/gorm"
 )
 
@@ -56,8 +56,8 @@ type QueueHealthOpts struct {
 }
 
 // SampleQueueHealth reads a QueueHealth gauge snapshot through db. "Now" comes
-// from the context Clock (models.ClockFrom), so a test drives it deterministically with
-// a models.FixedClock and production uses the wall clock.
+// from the context Clock (clock.ClockFrom), so a test drives it deterministically with
+// a clock.FixedClock and production uses the wall clock.
 //
 // It runs four index-backed reads, none of which mutate: a count per state over
 // every state but succeeded (soft-deleted excluded; one range of the jobs_state
@@ -108,7 +108,7 @@ func SampleQueueHealthWithOptions(ctx context.Context, db *gorm.DB, opts QueueHe
 	if slices.Contains(opts.Queues, "") {
 		return QueueHealth{}, newValidationError("queues", "must not name an empty queue")
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	qh := QueueHealth{CountsByState: map[string]int64{}, SampledAt: now}
 	ex, err := bridgeGORM(db)
 	if err != nil {

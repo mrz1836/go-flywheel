@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/models"
 	"github.com/robfig/cron/v3"
 	"gorm.io/datatypes"
@@ -169,7 +170,7 @@ func upsertPeriodic(ctx context.Context, db *gorm.DB, spec PeriodicSpec, source 
 	if err := spec.validate(); err != nil {
 		return jobPeriodicRow{}, err
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	ex, err := bridgeGORM(db)
 	if err != nil {
 		return jobPeriodicRow{}, err
@@ -439,7 +440,7 @@ func SetPeriodicActive(ctx context.Context, db *gorm.DB, slug string, active boo
 		if err != nil {
 			return err
 		}
-		now := models.ClockFrom(ctx).Now(ctx)
+		now := clock.ClockFrom(ctx).Now(ctx)
 		if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
 			"is_active":  active,
 			"updated_at": now,
@@ -486,7 +487,7 @@ func DeletePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 		if _, err := ex.Exec(ctx, deletePeriodicSQL, row.ID); err != nil {
 			return err
 		}
-		return recordAudit(ctx, ex, actor, models.ClockFrom(ctx).Now(ctx),
+		return recordAudit(ctx, ex, actor, clock.ClockFrom(ctx).Now(ctx),
 			[]auditChange{{target: AuditTargetPeriodic, targetID: slug, action: AuditDeleted}})
 	})
 	if err != nil && !errors.Is(err, ErrPeriodicNotFound) {
@@ -804,7 +805,7 @@ func RetryJobWithOptions(ctx context.Context, db *gorm.DB, id string, opts Retry
 				return ErrJobRunning
 			}
 		}
-		now := models.ClockFrom(ctx).Now(ctx)
+		now := clock.ClockFrom(ctx).Now(ctx)
 		if err := updateLockedJob(ctx, ex, job, retryUpdates(now, opts)); err != nil {
 			return err
 		}
@@ -997,7 +998,7 @@ func CancelJob(ctx context.Context, db *gorm.DB, id string) error {
 		if !slices.Contains(nonTerminalStateStrings(), job.State) {
 			return controlMiss(from)
 		}
-		now := models.ClockFrom(ctx).Now(ctx)
+		now := clock.ClockFrom(ctx).Now(ctx)
 		if err := updateLockedJob(ctx, ex, job, map[string]any{
 			"state":        string(StateCancelled),
 			"leased_until": nil,
@@ -1210,7 +1211,7 @@ func scopeByParent(
 		return ScopeResult{}, err
 	}
 	batchSize := opts.batchSize()
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	var result ScopeResult
 
 	// A dead context on entry does no work at all — not even the counting reads —
@@ -1331,7 +1332,7 @@ func scopeBatch(
 			}
 			changes[i] = auditChange{target: AuditTargetJob, targetID: id, action: t.action, details: details}
 		}
-		return recordAudit(ctx, ex, actor, models.ClockFrom(ctx).Now(ctx), changes)
+		return recordAudit(ctx, ex, actor, clock.ClockFrom(ctx).Now(ctx), changes)
 	})
 	return selected, changed, fired, err
 }

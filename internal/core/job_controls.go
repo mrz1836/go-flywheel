@@ -7,7 +7,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"gorm.io/gorm"
 )
 
@@ -214,7 +214,7 @@ func controlJob(
 		if !slices.Contains(acts, JobState(job.State)) {
 			return controlMiss(JobState(job.State))
 		}
-		now := models.ClockFrom(ctx).Now(ctx)
+		now := clock.ClockFrom(ctx).Now(ctx)
 		details, changed, err := change(ex, job, now)
 		if err != nil || !changed {
 			return err

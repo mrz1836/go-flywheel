@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/ctxutil"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"gorm.io/gorm"
 )
 
@@ -290,7 +290,7 @@ func recordAudit(ctx context.Context, ex Executor, actor Actor, at time.Time, ch
 			details = raw
 		}
 		entries[i] = AuditEntry{
-			ID: models.NewID(), CreatedAt: at, TargetType: c.target, TargetID: c.targetID, Action: c.action,
+			ID: ids.NewID(), CreatedAt: at, TargetType: c.target, TargetID: c.targetID, Action: c.action,
 			Actor: actor, Details: json.RawMessage(details),
 		}
 	}

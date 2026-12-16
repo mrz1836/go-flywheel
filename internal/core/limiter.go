@@ -5,7 +5,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // Limiter admits work before it is claimed. It is consulted by the Runner on
@@ -157,13 +158,13 @@ func NewTokenBucket(cfg TokenBucketConfig) *TokenBucket {
 // Acquire grants up to n permits against resource, bounded by the refilled rate
 // reservoir and the concurrency ceiling. A resource's bucket starts full, so the
 // first Acquire admits an initial burst up to Burst. The clock is read from ctx
-// (models.ClockFrom), the runtime-wide time seam, so a test drives refill
+// (clock.ClockFrom), the runtime-wide time seam, so a test drives refill
 // deterministically by injecting a clock.
 func (b *TokenBucket) Acquire(ctx context.Context, resource string, n int) (Grant, error) {
 	if n <= 0 {
 		return Grant{Resource: resource}, nil
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -197,7 +198,7 @@ func (b *TokenBucket) Acquire(ctx context.Context, resource string, n int) (Gran
 	}
 	g := Grant{Resource: resource, N: granted}
 	if b.maxConcurrent > 0 {
-		token := models.NewID()
+		token := ids.NewID()
 		s.held += granted
 		s.live[token] = granted
 		g.Token = token

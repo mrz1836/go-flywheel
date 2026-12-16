@@ -5,7 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"gorm.io/gorm"
 )
 
@@ -144,10 +145,10 @@ func (d *postgresDriver) Dequeue(
 	if limit <= 0 || len(queues) == 0 {
 		return nil, nil
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	// One token per claim call, stamped on every row in the batch. See
 	// RawJob.LeaseToken for why per-row generation would buy nothing.
-	token := models.NewID()
+	token := ids.NewID()
 
 	var a sqlArgs
 	at := a.bind(now)

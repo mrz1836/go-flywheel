@@ -3,7 +3,8 @@ package core
 import (
 	"context"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
@@ -22,9 +23,9 @@ const defaultPeriodicQueue = "periodic"
 //
 //nolint:gocognit,gocyclo // a flat sequence of independent field defaults and checks
 func (j *jobRow) BeforeCreate(tx *gorm.DB) error {
-	now := models.ClockFrom(tx.Statement.Context).Now(tx.Statement.Context)
+	now := clock.ClockFrom(tx.Statement.Context).Now(tx.Statement.Context)
 	if j.ID == "" {
-		j.ID = models.NewID()
+		j.ID = ids.NewID()
 	}
 	if j.CreatedAt.IsZero() {
 		j.CreatedAt = now
@@ -88,9 +89,9 @@ func (r *jobRunRow) BeforeCreate(tx *gorm.DB) error {
 // order agree with time order, across a DST change included. On PostgreSQL the
 // columns are timestamptz and the conversion is a no-op.
 func newRunRow(ctx context.Context, r jobRunRow) (jobRunRow, error) {
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	if r.ID == "" {
-		r.ID = models.NewID()
+		r.ID = ids.NewID()
 	}
 	if r.JobID == "" {
 		return r, newValidationError("job_id", "is required")
@@ -146,9 +147,9 @@ func (p *jobPeriodicRow) BeforeSave(tx *gorm.DB) error {
 // zone. The insert checks the row with checkPeriodicRow first, as GORM runs
 // BeforeSave before BeforeCreate.
 func newPeriodicRow(ctx context.Context, p jobPeriodicRow) jobPeriodicRow {
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	if p.ID == "" {
-		p.ID = models.NewID()
+		p.ID = ids.NewID()
 	}
 	if p.CreatedAt.IsZero() {
 		p.CreatedAt = now
@@ -185,6 +186,6 @@ func checkPeriodicRow(ctx context.Context, p jobPeriodicRow) (jobPeriodicRow, er
 	if len(p.ArgsTemplate) == 0 {
 		p.ArgsTemplate = datatypes.JSON("{}")
 	}
-	p.UpdatedAt = models.ClockFrom(ctx).Now(ctx)
+	p.UpdatedAt = clock.ClockFrom(ctx).Now(ctx)
 	return p, nil
 }

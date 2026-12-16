@@ -12,7 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ctxutil"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -293,24 +295,24 @@ func completeRow(row *jobRow) error {
 // withHandleClock keeps a clock set on a caller's GORM handle (db.WithContext) in
 // force when ctx carries none: the call's ctx wins, then the handle's.
 func withHandleClock(ctx context.Context, tx *gorm.DB) context.Context {
-	if tx == nil || tx.Statement == nil || tx.Statement.Context == nil || !isDefaultClock(models.ClockFrom(ctx)) {
+	if tx == nil || tx.Statement == nil || tx.Statement.Context == nil || !isDefaultClock(clock.ClockFrom(ctx)) {
 		return ctx
 	}
-	if clk := models.ClockFrom(tx.Statement.Context); !isDefaultClock(clk) {
-		return models.WithClock(ctx, clk)
+	if clk := clock.ClockFrom(tx.Statement.Context); !isDefaultClock(clk) {
+		return clock.WithClock(ctx, clk)
 	}
 	return ctx
 }
 
 // isDefaultClock reports whether clk is the real-time default ClockFrom returns
 // when none is attached. A clock whose type cannot be compared is not the default.
-func isDefaultClock(clk models.Clock) (isDefault bool) {
+func isDefaultClock(clk clock.Clock) (isDefault bool) {
 	defer func() {
 		if recover() != nil {
 			isDefault = false
 		}
 	}()
-	return clk == models.ClockFrom(context.Background())
+	return clk == clock.ClockFrom(context.Background())
 }
 
 // isDuplicateKey reports whether err is a unique violation: the driver's own
@@ -525,9 +527,9 @@ func (c *Client) stampFor(ctx context.Context, kind string, opts InsertOpts, ori
 // builder and land byte-identical rows. BeforeCreate re-defaults any field left
 // zero here, so the two paths cannot drift on a producer default either.
 func buildRow(ctx context.Context, kind string, payload []byte, opts InsertOpts) jobRow {
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	row := jobRow{
-		ID:            models.NewID(),
+		ID:            ids.NewID(),
 		CreatedAt:     now,
 		UpdatedAt:     now,
 		Kind:          kind,

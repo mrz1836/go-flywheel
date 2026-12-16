@@ -8,7 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"gorm.io/gorm"
 )
 
@@ -281,10 +282,10 @@ func (d *sqliteDriver) Dequeue(
 
 	var claimed []RawJob
 	err := gormTx(ctx, d.db, func(ex Executor) error {
-		now := models.ClockFrom(ctx).Now(ctx)
+		now := clock.ClockFrom(ctx).Now(ctx)
 		// One token per claim call, stamped on every row in the batch. See
 		// RawJob.LeaseToken for why per-row generation would buy nothing.
-		token := models.NewID()
+		token := ids.NewID()
 
 		rows, err := selectClaimable(ctx, ex, queues, class, claimAny, limit, now)
 		if err != nil {

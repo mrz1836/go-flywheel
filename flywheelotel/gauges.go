@@ -9,7 +9,7 @@ import (
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/observers"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -59,7 +59,7 @@ func RegisterQueueGauges(sample func(ctx context.Context) (flywheel.QueueHealth,
 // flywheel.SampleQueueHealth on a read replica, since the gauges only read. Each
 // sample is a few index-backed reads, which is why the interval bounds them. The
 // interval is measured on the clock the collection's context carries
-// (models.ClockFrom), the clock SampleQueueHealth reads.
+// (clock.ClockFrom), the clock SampleQueueHealth reads.
 //
 // The gauges carry no kind, queue or job id: one series per state, and one each
 // for the rest. The Scheduler's "jobs: queue health" log line is unchanged, so a
@@ -154,7 +154,7 @@ type healthSampler struct {
 func (s *healthSampler) get(ctx context.Context) (flywheel.QueueHealth, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	if age := now.Sub(s.at); s.taken && age >= 0 && age < s.interval {
 		return s.last, false, s.err
 	}

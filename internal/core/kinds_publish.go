@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -133,7 +134,7 @@ func PublishKindsWithOptions(ctx context.Context, db *gorm.DB, reg *Registry, op
 	if len(kinds) == 0 {
 		return nil
 	}
-	now := models.ClockFrom(ctx).Now(ctx).UTC()
+	now := clock.ClockFrom(ctx).Now(ctx).UTC()
 	publisher := opts.Publisher
 	if publisher == "" {
 		publisher = executorIdentity()

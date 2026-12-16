@@ -15,7 +15,8 @@ import (
 	"time"
 
 	core "github.com/mrz1836/go-flywheel/internal/core"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
@@ -142,7 +143,7 @@ func newRegistration(cfg NodeConfig, logger *slog.Logger, runners func() []*host
 	return &registration{
 		db: cfg.Runners[0].DB, logger: logger, interval: cfg.RegistryInterval,
 		runners: runners, drain: drain,
-		id: models.NewID(), executor: host + ":" + strconv.Itoa(os.Getpid()), host: host,
+		id: ids.NewID(), executor: host + ":" + strconv.Itoa(os.Getpid()), host: host,
 		version: cfg.Version, commit: cfg.Commit, scheduler: cfg.Scheduler != nil,
 		retention: retention,
 	}
@@ -176,7 +177,7 @@ func (g *registration) checkSchema(ctx context.Context) error {
 
 // start writes the node's row: started and heartbeating now.
 func (g *registration) start(ctx context.Context) {
-	now := models.ClockFrom(ctx).Now(ctx).UTC()
+	now := clock.ClockFrom(ctx).Now(ctx).UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.started, g.stopped = true, false
@@ -231,7 +232,7 @@ func (g *registration) run(ctx context.Context) error {
 func (g *registration) beat(ctx context.Context) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	now := models.ClockFrom(ctx).Now(ctx).UTC()
+	now := clock.ClockFrom(ctx).Now(ctx).UTC()
 	if !g.inserted {
 		g.insert(ctx, now)
 		return
@@ -258,7 +259,7 @@ func (g *registration) refresh(ctx context.Context) {
 	if !g.started || g.stopped {
 		return
 	}
-	now := models.ClockFrom(ctx).Now(ctx).UTC()
+	now := clock.ClockFrom(ctx).Now(ctx).UTC()
 	if !g.inserted {
 		g.insert(writeCtx, now)
 		return
@@ -325,7 +326,7 @@ func (g *registration) prune(ctx context.Context) {
 		return
 	}
 	g.lastPrune = time.Now()
-	cutoff := models.ClockFrom(ctx).Now(ctx).UTC().Add(-g.retention)
+	cutoff := clock.ClockFrom(ctx).Now(ctx).UTC().Add(-g.retention)
 	ex, err := core.BridgeGORM(g.db)
 	if err != nil {
 		g.logger.WarnContext(ctx, "flywheel: node registry prune failed", "node_id", g.id, "error", err)
@@ -352,7 +353,7 @@ func (g *registration) prune(ctx context.Context) {
 func (g *registration) stop(ctx context.Context) {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
 	defer cancel()
-	now := models.ClockFrom(ctx).Now(ctx).UTC()
+	now := clock.ClockFrom(ctx).Now(ctx).UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.stopped = true

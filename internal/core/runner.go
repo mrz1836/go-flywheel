@@ -12,8 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ctxutil"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"gorm.io/gorm"
 )
 
@@ -858,7 +859,7 @@ func (r *Runner) Run(ctx context.Context) error { return r.run(ctx, false) }
 // not discarded, for a runner that does register it. A queue holding one keeps
 // RunUntilIdle polling that long, fifteen minutes at the default. The window is
 // read from the context's clock, so it is only the clock moving that ends it:
-// under a frozen clock (a models.FixedClock) a deferred job never ages, and
+// under a frozen clock (a clock.FixedClock) a deferred job never ages, and
 // RunUntilIdle polls until ctx is done. A test that enqueues a kind it
 // deliberately leaves unregistered sets UnknownKindGrace negative.
 func (r *Runner) RunUntilIdle(ctx context.Context) error { return r.run(ctx, true) }
@@ -1236,7 +1237,7 @@ func (s *starvationTracker) denied(ctx context.Context, r *Runner) {
 		s.firstDeniedAt = time.Time{}
 		return
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	if s.firstDeniedAt.IsZero() {
 		s.firstDeniedAt = now
 		return
@@ -1439,11 +1440,11 @@ func (r *Runner) claimAndDispatch(ctx context.Context, queues []string, reserved
 		r.releasePermits(ctx, grant, grant.N)
 		return 0, nil
 	}
-	claimStart := models.ClockFrom(ctx).Now(ctx)
+	claimStart := clock.ClockFrom(ctx).Now(ctx)
 	batch, err := r.cfg.Driver.Dequeue(
 		ctx, queues, r.cfg.ExecutorClass, r.cfg.ClaimAnyClass, reserved, r.cfg.LeaseDuration,
 	)
-	claimDuration := models.ClockFrom(ctx).Now(ctx).Sub(claimStart)
+	claimDuration := clock.ClockFrom(ctx).Now(ctx).Sub(claimStart)
 	if err != nil {
 		r.pool.release(reserved)
 		r.releasePermits(ctx, grant, grant.N)
@@ -1528,8 +1529,8 @@ func (r *Runner) pollOnce(ctx context.Context) (int, error) {
 func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func()) error {
 	defer releasePermit()
 
-	runID := models.NewID()
-	startedAt := models.ClockFrom(ctx).Now(ctx)
+	runID := ids.NewID()
+	startedAt := clock.ClockFrom(ctx).Now(ctx)
 
 	if err := r.cfg.Driver.InsertRunStub(
 		ctx, runID, raw, startedAt, r.cfg.ExecutorClass, r.executorID,
@@ -1621,7 +1622,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	}
 
 	result, workErr := r.runWork(workCtx, entry, in)
-	finishedAt := models.ClockFrom(ctx).Now(ctx)
+	finishedAt := clock.ClockFrom(ctx).Now(ctx)
 
 	result, finalErr := r.settle(workCtx, entry, raw, result, workErr)
 	// Finalize first, then report what was actually persisted. Emitting the
@@ -1641,7 +1642,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 		// here would describe an outcome the database does not hold.
 		return err
 	}
-	finalizeDuration := models.ClockFrom(ctx).Now(ctx).Sub(finishedAt)
+	finalizeDuration := clock.ClockFrom(ctx).Now(ctx).Sub(finishedAt)
 	r.observe(ctx, raw, jobEv, out, finalErr, startedAt, finishedAt, finalizeDuration)
 	return nil
 }
@@ -1666,7 +1667,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 func (r *Runner) finalizeUnknownKind(
 	ctx context.Context, raw RawJob, runID string, ev JobEvent, startedAt time.Time,
 ) error {
-	finishedAt := models.ClockFrom(ctx).Now(ctx)
+	finishedAt := clock.ClockFrom(ctx).Now(ctx)
 	grace := r.unknownKindGrace()
 	delay, deferred := unknownKindDeferral(raw.CreatedAt, finishedAt, raw.Attempt, grace)
 
@@ -1682,7 +1683,7 @@ func (r *Runner) finalizeUnknownKind(
 	if err != nil {
 		return err
 	}
-	finalizeDuration := models.ClockFrom(ctx).Now(ctx).Sub(finishedAt)
+	finalizeDuration := clock.ClockFrom(ctx).Now(ctx).Sub(finishedAt)
 	r.observe(ctx, raw, ev, out, finalErr, startedAt, finishedAt, finalizeDuration)
 	if !out.Superseded {
 		r.logUnknownKind(ctx, raw, deferred, grace, finishedAt)

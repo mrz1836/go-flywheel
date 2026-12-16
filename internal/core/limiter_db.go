@@ -8,7 +8,8 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"gorm.io/gorm"
 )
 
@@ -140,7 +141,7 @@ func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant,
 	if !l.readsBucket() {
 		return Grant{Resource: resource, N: n}, nil
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 
 	var g Grant
 	err := gormTx(ctx, l.db, func(ex Executor) error {
@@ -212,7 +213,7 @@ func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant,
 			return nil
 		}
 		if c.maxConcurrent > 0 {
-			token := models.NewID()
+			token := ids.NewID()
 			expiresAt := now.Add(l.holdTTL)
 			if _, err := ex.Exec(ctx, insertHoldSQL, token, resource, granted, expiresAt); err != nil {
 				return fmt.Errorf("record hold: %w", err)
@@ -415,7 +416,7 @@ func (l *DBLimiter) retryAfter(tokens int, now, refilledAt time.Time, c limiterC
 // a deep backlog never becomes one lock-holding statement; a short batch ends the
 // pass.
 func (l *DBLimiter) Sweep(ctx context.Context) (int, error) {
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	total := 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -607,7 +608,7 @@ func SetLimiterBudget(ctx context.Context, db *gorm.DB, resource string, b Limit
 		if _, err := ex.Exec(ctx, fmt.Sprintf(updateBucketSQL, set, a.bind(resource)), a.vals...); err != nil {
 			return err
 		}
-		now := models.ClockFrom(ctx).Now(ctx)
+		now := clock.ClockFrom(ctx).Now(ctx)
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
 			target: AuditTargetLimiter, targetID: resource, action: AuditLimitsSet,
 			details: map[string]any{"from": before, "to": b},

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"gorm.io/gorm"
 )
 
@@ -73,7 +73,7 @@ func QueueDepthHistory(ctx context.Context, db *gorm.DB, p QueueHistoryParams) (
 	}
 	from, to := p.From.UTC(), p.To.UTC()
 	if p.To.IsZero() {
-		to = models.ClockFrom(ctx).Now(ctx).UTC()
+		to = clock.ClockFrom(ctx).Now(ctx).UTC()
 	}
 	if !from.Before(to) {
 		return nil, newValidationError("window", "requires From before To")
@@ -214,7 +214,7 @@ func insertQueueSamplesSQL(n int) string {
 // the prune are a statement each, on the connection of the Scheduler's handle,
 // each committed on its own.
 func (s *Scheduler) sampleQueues(ctx context.Context) error {
-	now := models.ClockFrom(ctx).Now(ctx).UTC()
+	now := clock.ClockFrom(ctx).Now(ctx).UTC()
 	depths, err := QueueDepths(ctx, s.db)
 	if err != nil {
 		return err

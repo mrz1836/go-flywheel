@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"gorm.io/gorm"
 )
 
@@ -128,7 +128,7 @@ func ListNodes(ctx context.Context, db *gorm.DB, p ListNodesParams) ([]NodeInfo,
 	if staleAfter <= 0 {
 		staleAfter = defaultNodeStaleAfter
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	ex, err := bridgeGORM(db)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: ListNodes: %w", err)
@@ -272,7 +272,7 @@ func RequestDrain(ctx context.Context, db *gorm.DB, nodeID string) error {
 		return newValidationError("node_id", "is required")
 	}
 	err = gormTx(ctx, db, func(ex Executor) error {
-		now := models.ClockFrom(ctx).Now(ctx).UTC()
+		now := clock.ClockFrom(ctx).Now(ctx).UTC()
 		changed, err := ex.Exec(ctx, requestDrainSQL, now, nodeID)
 		if err != nil {
 			return err

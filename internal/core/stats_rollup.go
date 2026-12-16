@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"gorm.io/gorm"
 )
 
@@ -1080,7 +1080,7 @@ func RebuildStats(ctx context.Context, db *gorm.DB, opts RebuildOpts) (RebuildRe
 	if opts.From.IsZero() || opts.To.IsZero() {
 		return RebuildResult{}, newValidationError("rebuild range", "requires both From and To")
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	grace := opts.Grace
 	if grace <= 0 {
 		grace = defaultStatsRollupGrace
@@ -1352,7 +1352,7 @@ func rerollCoveredHours(ctx context.Context, db *gorm.DB, hours map[int64]struct
 		sorted = append(sorted, h)
 	}
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	for _, sec := range sorted {
 		hour := unixHour(sec)
 		if !p.covers(hour) {

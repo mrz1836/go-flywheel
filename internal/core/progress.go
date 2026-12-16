@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"gorm.io/gorm"
 )
 
@@ -61,7 +61,7 @@ type BatchProgress struct {
 // ParentState rather than refusing. A caller distinguishing "unknown parent" from
 // "known parent, no children" checks ParentState against Total.
 func Progress(ctx context.Context, db *gorm.DB, parentJobID string) (BatchProgress, error) {
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	bp := BatchProgress{ParentJobID: parentJobID, CountsByState: map[string]int{}}
 	ex, err := bridgeGORM(db)
 	if err != nil {

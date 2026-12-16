@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/gorm"
 )
@@ -47,7 +48,7 @@ func ListLimiters(ctx context.Context, db *gorm.DB) ([]LimiterInfo, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: ListLimiters: db is nil")
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	ex, err := bridgeGORM(db)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: ListLimiters: %w", err)

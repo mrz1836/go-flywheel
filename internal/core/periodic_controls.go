@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/robfig/cron/v3"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -35,7 +35,7 @@ import (
 //
 // Parameters:
 //   - ctx: carries cancellation, the actor, and the clock whose now is recorded
-//     as the pause's time (models.ClockFrom).
+//     as the pause's time (clock.ClockFrom).
 //   - db: the database, or a caller's transaction.
 //   - slug: the definition to pause.
 //
@@ -57,7 +57,7 @@ func PausePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 	if err != nil {
 		return err
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	err = gormTx(ctx, db, func(ex Executor) error {
 		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil || row.PausedAt != nil {
@@ -102,7 +102,7 @@ func PausePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 //
 // Parameters:
 //   - ctx: carries cancellation, the actor, and the clock whose now the next
-//     fire is computed from (models.ClockFrom).
+//     fire is computed from (clock.ClockFrom).
 //   - db: the database, or a caller's transaction.
 //   - slug: the definition to resume.
 //
@@ -121,7 +121,7 @@ func ResumePeriodic(ctx context.Context, db *gorm.DB, slug string) error {
 	if err != nil {
 		return err
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	err = gormTx(ctx, db, func(ex Executor) error {
 		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil || row.PausedAt == nil {
@@ -189,7 +189,7 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 		if len(payload) == 0 {
 			payload = []byte("{}")
 		}
-		now := models.ClockFrom(ctx).Now(ctx)
+		now := clock.ClockFrom(ctx).Now(ctx)
 		// The job joins the transaction through its GORM handle, which is also
 		// what an InsertHook sees as the insert's InsertOpts.Tx.
 		tx, _ := gormHandleOf(ex)

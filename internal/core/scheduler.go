@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/robfig/cron/v3"
 	"gorm.io/gorm"
 )
@@ -639,7 +639,7 @@ func (s *Scheduler) pruneOnce(ctx context.Context) {
 
 // pruneAudit deletes the control history's entries older than AuditRetention.
 func (s *Scheduler) pruneAudit(ctx context.Context) {
-	cutoff := models.ClockFrom(ctx).Now(ctx).Add(-s.auditRetention)
+	cutoff := clock.ClockFrom(ctx).Now(ctx).Add(-s.auditRetention)
 	n, err := DeleteAuditEntriesWithOptions(ctx, s.db, cutoff, RetentionOpts{
 		BatchSize: s.retentionOpts.BatchSize, MaxBatches: s.retentionOpts.MaxBatches,
 	})
@@ -735,7 +735,7 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 // over and its next_run_at left where the pause found it; ResumePeriodic moves
 // it past now.
 func (s *Scheduler) Tick(ctx context.Context) (int, error) {
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 
 	ex, err := bridgeGORM(s.db)
 	if err != nil {
@@ -786,10 +786,10 @@ const duePeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ` +
 // (see SweepEvent.Jobs), and so does the Client whose InsertHook stamps the
 // barrier continuations a discard fires.
 func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
-	start := models.ClockFrom(ctx).Now(ctx)
+	start := clock.ClockFrom(ctx).Now(ctx)
 	reportCtx, report := withSweepReport(ctx)
 	n, err := s.driver.Sweep(withInsertClient(reportCtx, s.client), start)
-	duration := models.ClockFrom(ctx).Now(ctx).Sub(start)
+	duration := clock.ClockFrom(ctx).Now(ctx).Sub(start)
 	jobs := report.list()
 	discarded := 0
 	for i := range jobs {
@@ -820,7 +820,7 @@ func (s *Scheduler) PruneRetention(ctx context.Context) (int64, error) {
 	}
 	opts := s.retentionOpts
 	opts.HoldForStatsRollup = opts.HoldForStatsRollup || s.statsInterval > 0
-	cutoff := models.ClockFrom(ctx).Now(ctx).Add(-s.retentionMaxAge)
+	cutoff := clock.ClockFrom(ctx).Now(ctx).Add(-s.retentionMaxAge)
 	return DeleteFinishedJobsWithOptions(ctx, s.db, cutoff, opts)
 }
 

@@ -8,7 +8,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"gorm.io/gorm"
 )
 
@@ -61,7 +61,7 @@ func PauseQueue(ctx context.Context, db *gorm.DB, queue string) error {
 		return newValidationError("queue", "is required")
 	}
 	err = gormTx(ctx, db, func(ex Executor) error {
-		now := models.ClockFrom(ctx).Now(ctx).UTC()
+		now := clock.ClockFrom(ctx).Now(ctx).UTC()
 		if err := insertQueueRow(ctx, ex, queue, now); err != nil {
 			return err
 		}
@@ -107,7 +107,7 @@ func ResumeQueue(ctx context.Context, db *gorm.DB, queue string) error {
 		return newValidationError("queue", "is required")
 	}
 	err = gormTx(ctx, db, func(ex Executor) error {
-		now := models.ClockFrom(ctx).Now(ctx).UTC()
+		now := clock.ClockFrom(ctx).Now(ctx).UTC()
 		changed, err := updateQueueRow(ctx, ex, queue, "paused_at IS NOT NULL", map[string]any{
 			"paused_at":      nil,
 			"paused_by_type": "",
@@ -168,7 +168,7 @@ func SetQueueConcurrency(ctx context.Context, db *gorm.DB, queue string, n *int)
 		return newValidationError("max_concurrency", "must be at least 1")
 	}
 	err = gormTx(ctx, db, func(ex Executor) error {
-		now := models.ClockFrom(ctx).Now(ctx).UTC()
+		now := clock.ClockFrom(ctx).Now(ctx).UTC()
 		if n != nil {
 			if err := insertQueueRow(ctx, ex, queue, now); err != nil {
 				return err

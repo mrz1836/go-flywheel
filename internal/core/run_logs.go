@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
@@ -94,7 +94,7 @@ type runLogBuffer struct {
 	minLevel           slog.Level
 	maxLines, maxBytes int
 	// clock stamps a record that carries no time of its own.
-	clock models.Clock
+	clock clock.Clock
 
 	// encMu serializes the attribute encoders, which all write into scratch.
 	encMu   sync.Mutex
@@ -114,7 +114,7 @@ func newRunLogBuffer(ctx context.Context, c RunLogCapture, jobID, runID string) 
 	return &runLogBuffer{
 		runID: runID, jobID: jobID, minLevel: c.MinLevel,
 		maxLines: c.lines(), maxBytes: c.bytes(),
-		clock: models.ClockFrom(ctx),
+		clock: clock.ClockFrom(ctx),
 	}
 }
 

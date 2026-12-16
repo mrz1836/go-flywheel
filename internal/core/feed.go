@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"gorm.io/gorm"
 )
 
@@ -119,7 +119,7 @@ func ListRunFinishes(ctx context.Context, db *gorm.DB, p ListRunFinishesParams) 
 	if settle == 0 {
 		settle = DefaultFeedSettle
 	}
-	horizon := models.ClockFrom(ctx).Now(ctx).Add(-settle).UTC()
+	horizon := clock.ClockFrom(ctx).Now(ctx).Add(-settle).UTC()
 	start := feedPos{At: horizon}
 	switch {
 	case p.After != "":

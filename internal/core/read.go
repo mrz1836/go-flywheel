@@ -286,7 +286,7 @@ const defaultListJobsLimit = 50
 // same key.
 //
 // The one place the two orders differ is a job whose created_at was not the wall
-// clock at insert: a job inserted under a models.SimulatedClock or FixedClock, or
+// clock at insert: a job inserted under a clock.SimulatedClock or FixedClock, or
 // seeded with an explicit CreatedAt. Such a job is listed where its id puts it.
 func ListJobs(ctx context.Context, db *gorm.DB, p ListJobsParams) ([]JobView, error) {
 	ex, err := bridgeGORM(db)

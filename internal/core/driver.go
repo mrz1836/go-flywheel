@@ -14,7 +14,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/mrz1836/go-foundation/backoff"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ctxutil"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/mrz1836/go-foundation/models"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -995,7 +997,7 @@ func (d *baseDriver) RenewLease(
 	if err != nil {
 		return false, fmt.Errorf("jobs: renew lease: %w", err)
 	}
-	n, err := ex.Exec(ctx, renewLeaseSQL, until, models.ClockFrom(ctx).Now(ctx), jobID, leaseToken)
+	n, err := ex.Exec(ctx, renewLeaseSQL, until, clock.ClockFrom(ctx).Now(ctx), jobID, leaseToken)
 	if err != nil {
 		return false, fmt.Errorf("jobs: renew lease: %w", err)
 	}
@@ -1048,9 +1050,9 @@ func buildChildRow(
 	if err != nil {
 		return jobRow{}, fmt.Errorf("jobs: build follow-up %q: %w", fu.Kind, err)
 	}
-	now := models.ClockFrom(ctx).Now(ctx)
+	now := clock.ClockFrom(ctx).Now(ctx)
 	row := jobRow{
-		ID:            models.NewID(),
+		ID:            ids.NewID(),
 		CreatedAt:     now,
 		UpdatedAt:     now,
 		Metadata:      st.metadata,
