@@ -34,6 +34,20 @@ func TestCrashChild(t *testing.T) {
 		crashtest.Mark("done:" + in["tag"])
 		return nil
 	})
+	crashtest.Register("count", func(ctx context.Context, _ crashtest.Input) error {
+		crashtest.Mark("ready")
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for n := 0; ; n++ {
+			select {
+			case <-ctx.Done():
+				crashtest.Mark("stopping")
+				return nil
+			case <-tick.C:
+				fmt.Printf("count %d\n", n)
+			}
+		}
+	})
 	crashtest.Register("with-grandchild", func(ctx context.Context, _ crashtest.Input) error {
 		cmd := exec.Command("sleep", "300")
 		if err := cmd.Start(); err != nil {
@@ -137,4 +151,58 @@ func TestACleanupKillsAChildTheTestLeaked(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) && errors.Is(syscall.Kill(-pid, 0), syscall.ESRCH)
 	}, 10*time.Second, 20*time.Millisecond, "neither the child nor its process group survives the test")
+}
+
+// TestPauseFreezesTheChildUntilResume pauses a child that prints a line every
+// ten milliseconds: while it is paused nothing arrives, and once it resumes the
+// lines do again.
+func TestPauseFreezesTheChildUntilResume(t *testing.T) {
+	t.Parallel()
+	c := crashtest.Start(t, "count", nil)
+	c.WaitFor(t, "ready", 30*time.Second)
+	require.Eventually(t, func() bool { return strings.Contains(c.Output(), "count 3\n") },
+		30*time.Second, 5*time.Millisecond, "the child counts")
+
+	c.Pause(t)
+	// A line the child had written before the signal may still be in the pipe.
+	time.Sleep(100 * time.Millisecond)
+	frozen := c.Output()
+	time.Sleep(300 * time.Millisecond)
+	assert.Equal(t, frozen, c.Output(), "a paused child writes nothing")
+
+	c.Resume(t)
+	require.Eventually(t, func() bool { return len(c.Output()) > len(frozen) },
+		10*time.Second, 5*time.Millisecond, "a resumed child counts again")
+	c.Kill(t)
+}
+
+// TestStopEndsAChildCleanly stops a running child: its scenario sees its
+// context end, returns, and the child exits with status 0.
+func TestStopEndsAChildCleanly(t *testing.T) {
+	t.Parallel()
+	c := crashtest.Start(t, "count", nil)
+	c.WaitFor(t, "ready", 30*time.Second)
+	require.NoError(t, c.Stop(t, 30*time.Second))
+	assert.Contains(t, c.Output(), "CRASHTEST-MARK stopping", "the scenario ran its own shutdown")
+}
+
+// TestStopEndsAPausedChild stops a paused child: Stop resumes it so the SIGTERM
+// is delivered, and it exits cleanly.
+func TestStopEndsAPausedChild(t *testing.T) {
+	t.Parallel()
+	c := crashtest.Start(t, "count", nil)
+	c.WaitFor(t, "ready", 30*time.Second)
+	c.Pause(t)
+	require.NoError(t, c.Stop(t, 30*time.Second))
+	assert.Contains(t, c.Output(), "CRASHTEST-MARK stopping")
+}
+
+// TestPauseOfAChildThatAlreadyExitedFails is Kill's rule for Pause: signalling a
+// process that is gone proves nothing.
+func TestPauseOfAChildThatAlreadyExitedFails(t *testing.T) {
+	t.Parallel()
+	c := crashtest.Start(t, "exit-zero", crashtest.Input{"tag": "p"})
+	require.NoError(t, c.Wait(t, 30*time.Second))
+	msg := capture(t, func(r *recorder) { c.Pause(r) })
+	assert.Contains(t, msg, "before it was paused")
 }
