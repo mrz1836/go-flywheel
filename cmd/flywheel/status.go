@@ -8,7 +8,6 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/spf13/cobra"
 )
 
@@ -100,10 +99,15 @@ func runStatusWatch(cmd *cobra.Command, db flywheel.Executor, cfg *Config, inter
 }
 
 // renderStatusOnce gathers and writes a single status frame, as JSON or text.
-// "Now" comes from the context Clock so the gauge, the lag, and the failure
-// window all agree, and a test drives them deterministically.
+// "Now" is read once (databaseNow) so the gauge, the lag, and the failure
+// window all agree: the database's on PostgreSQL, and the context's clock when
+// one is attached, so a test drives them deterministically.
 func renderStatusOnce(ctx context.Context, w io.Writer, db flywheel.Executor, cfg *Config, asJSON bool) error {
-	report, err := gatherStatus(ctx, db, cfg, clock.ClockFrom(ctx).Now(ctx))
+	now, err := databaseNow(ctx, db)
+	if err != nil {
+		return err
+	}
+	report, err := gatherStatus(ctx, db, cfg, now)
 	if err != nil {
 		return err
 	}
