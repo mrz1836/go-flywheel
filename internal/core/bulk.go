@@ -366,7 +366,7 @@ func (r *bulkRun) walk(ctx context.Context, db, ex Executor) (BulkResult, error)
 	}
 	now, err := clockOf(ctx, ex).read(ctx, ex)
 	if err != nil {
-		return BulkResult{}, err
+		return r.failed(err)
 	}
 	r.now = now
 	matched, err := r.countSelection(ctx, ex)

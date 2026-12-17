@@ -404,10 +404,6 @@ type FinalizeOutcome struct {
 	// EnqueuedChildren is the number of follow-ups enqueued; always zero when
 	// Superseded.
 	EnqueuedChildren int
-
-	// finishedAt is the finish the database's clock stamped, while Finalize hands
-	// it to the call's mark; nil otherwise, and always nil once Finalize returns.
-	finishedAt *time.Time
 }
 
 // finalizePlan is the state-machine decision for one finalization.
@@ -898,6 +894,7 @@ func (d *baseDriver) Finalize(
 	plan := planFinalize(raw, result, workErr, finishedAt)
 	call := runtimeCallFrom(ctx)
 	c := callClock(ctx, d.db, finishedAt)
+	var stamped *time.Time // the finish the database's clock stamped, when it decided
 	out := FinalizeOutcome{
 		State:       plan.jobState,
 		RunOutcome:  plan.runOutcome,
@@ -950,11 +947,12 @@ func (d *baseDriver) Finalize(
 			upd["barrier_kind"] = kind
 			upd["barrier_spec"] = jsonOrNull(specJSON)
 		}
-		advanced, err := advanceFinalized(txCtx, ex, upd, raw, c, &out)
+		advanced, finished, err := advanceFinalized(txCtx, ex, upd, raw, c, &out)
 		if err != nil {
 			return fmt.Errorf("jobs: advance job state: %w", err)
 		}
 		out.Superseded = !advanced
+		stamped = finished
 		if out.Superseded {
 			// Nothing was scheduled, because nothing was written to the job at all.
 			out.ScheduledAt = nil
@@ -1016,10 +1014,9 @@ func (d *baseDriver) Finalize(
 		// outcome to report. The zero value says so.
 		return FinalizeOutcome{}, fmt.Errorf("jobs: finalize: %w", err)
 	}
-	if call != nil && c.server && out.finishedAt != nil {
-		call.server, call.at = true, *out.finishedAt
+	if call != nil && stamped != nil {
+		call.server, call.at = true, *stamped
 	}
-	out.finishedAt = nil
 	return out, nil
 }
 
@@ -1028,35 +1025,36 @@ func (d *baseDriver) Finalize(
 // held the claim: false means the fence matched no row.
 //
 // On PostgreSQL the statement returns the finish and the due time it stored.
-// When the database's clock decided (c.server), they replace the plan's in out:
-// ScheduledAt for a retry or a snooze, and the finish on out's unexported field,
-// for the caller's mark. Elsewhere out keeps the plan's, which are the stored
-// ones.
+// When the database's clock decided (c.server), the stored due time replaces
+// the plan's as out's ScheduledAt for a retry or a snooze, and the stored
+// finish, in UTC, is returned for the caller's mark. Elsewhere out keeps the
+// plan's, which are the stored ones, and the finish is nil.
 func advanceFinalized(
 	ctx context.Context, ex Executor, upd map[string]any, raw RawJob, c dbClock, out *FinalizeOutcome,
-) (bool, error) {
+) (bool, *time.Time, error) {
 	var a sqlArgs
 	set := setList(&a, upd)
 	query := fmt.Sprintf(finalizeFenceSQL, set, a.bind(raw.ID), a.bind(raw.LeaseToken))
 	if !c.postgres {
 		n, err := ex.Exec(ctx, query, a.vals...)
-		return n > 0, err
+		return n > 0, nil, err
 	}
 	var finished, scheduled time.Time
-	switch err := ex.QueryRow(ctx, query+` RETURNING updated_at, scheduled_at`, a.vals...).Scan(&finished, &scheduled); {
+	switch err := ex.QueryRow(ctx, query+` RETURNING updated_at, scheduled_at`, a.vals...).
+		Scan(&finished, &scheduled); {
 	case errors.Is(err, sql.ErrNoRows):
-		return false, nil
+		return false, nil, nil
 	case err != nil:
-		return false, err
+		return false, nil, err
 	}
-	if c.server {
-		finished = finished.UTC()
-		out.finishedAt = &finished
-		if out.ScheduledAt != nil {
-			out.ScheduledAt = &scheduled
-		}
+	if !c.server {
+		return true, nil, nil
 	}
-	return true, nil
+	if out.ScheduledAt != nil {
+		out.ScheduledAt = &scheduled
+	}
+	finished = finished.UTC()
+	return true, &finished, nil
 }
 
 // runStartedSQL reads when a run stub started, by its primary key.
