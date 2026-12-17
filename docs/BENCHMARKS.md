@@ -2884,7 +2884,9 @@ scenario command: `-mix soak`.
   through `-fault-kinds`, and `-failover-cmd` runs at each offset in `-failover-at`. Each fault opens a window
   that closes when recovery is observed. A fault due while a window is open waits, and the delay is
   recorded. After each window the loop waits lease + grace + sweep, one whole crash-recovery cycle, before
-  the next fault.
+  the next fault. Schedulers elect a leader, and a killed one cannot resign, so `kill-scheduler`'s
+  deadline also counts the replacement's wait to lead: the killed one's lease and a poll, 20 s with the
+  defaults. The runs below predate the election.
 
 ### What it checks
 

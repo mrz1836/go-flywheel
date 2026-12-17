@@ -33,6 +33,12 @@ const (
 	// soakWindowSlack is added to every recovery deadline: process start-up, the
 	// first tick of a restarted loop, and a claim that waits for a free slot.
 	soakWindowSlack = 30 * time.Second
+	// soakLeaderTakeover is the longest a restarted scheduler waits before it
+	// leads, sweeps and prunes: the killed one's lease running out
+	// (SchedulerConfig.LeaderLease's default, 15 s), then its next poll
+	// (LeaderPollInterval's, 5 s). Schedulers elect a leader, and a killed one
+	// cannot resign.
+	soakLeaderTakeover = 20 * time.Second
 	// soakTeardownReserve is the time a soak keeps back from its timeout for
 	// stopping its processes, the final checks and the report: the drain waits
 	// only until the timeout less this reserve.
@@ -202,7 +208,10 @@ func (c Config) validateSoak() (Config, error) {
 //
 // A scheduler's activities first fire one interval after it starts, so one killed
 // before its longest interval has passed never sweeps or prunes. Twice that
-// interval leaves every activity at least one pass between kills.
+// interval leaves every activity at least one pass between kills. A restarted
+// scheduler also skips every pass until it leads, which takes up to
+// soakLeaderTakeover, so the kills are also kept that long plus the interval
+// apart.
 func (c Config) checkSchedulerKillCadence(kinds []string) error {
 	if c.FaultEvery <= 0 {
 		return nil
@@ -213,12 +222,14 @@ func (c Config) checkSchedulerKillCadence(kinds []string) error {
 	}
 	spacing := c.FaultEvery * time.Duration(gap)
 	longest := max(c.soakSweepInterval(), c.RetentionInterval)
-	if spacing < 2*longest {
+	if need := max(2*longest, soakLeaderTakeover+longest); spacing < need {
 		return fmt.Errorf(
-			"loadtest: the rotation kills the scheduler every %s (-fault-every %s × %d), less than twice "+
-				"its longest maintenance interval (2 × max(sweep %s, retention interval %s) = %s): a scheduler "+
-				"killed that often never sweeps or prunes: %w",
-			spacing, c.FaultEvery, gap, c.soakSweepInterval(), c.RetentionInterval, 2*longest, ErrInvalidConfig,
+			"loadtest: the rotation kills the scheduler every %s (-fault-every %s × %d), less than its longest "+
+				"maintenance interval (max(sweep %s, retention interval %s)) twice over, or after the %s a "+
+				"restarted scheduler may wait to lead, = %s: a scheduler killed that often never sweeps or "+
+				"prunes: %w",
+			spacing, c.FaultEvery, gap, c.soakSweepInterval(), c.RetentionInterval, soakLeaderTakeover, need,
+			ErrInvalidConfig,
 		)
 	}
 	return nil

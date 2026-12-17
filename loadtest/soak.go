@@ -544,7 +544,7 @@ func (s *soak) deadlines() map[string]time.Duration {
 	return map[string]time.Duration{
 		faultKillWorker:        cycle,
 		faultTerminateBackends: cycle,
-		faultKillScheduler:     s.cfg.soakSweepInterval() + soakWindowSlack,
+		faultKillScheduler:     soakLeaderTakeover + s.cfg.soakSweepInterval() + soakWindowSlack,
 		faultFailover:          s.cfg.RecoverTimeout,
 	}
 }
