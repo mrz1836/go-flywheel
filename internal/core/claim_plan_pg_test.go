@@ -74,7 +74,7 @@ func captureClaimSQL(
 	require.NoError(t, tx.Rollback(ctx))
 	require.NoError(t, err)
 	require.NotEmpty(t, strings.TrimSpace(claim.sql), "the driver sent no claim")
-	return gormOf(db).Explain(claim.sql, claim.args...)
+	return inlineSQL(claim.sql, claim.args)
 }
 
 // explainClaim runs EXPLAIN (ANALYZE) on a captured claim and returns the plan.

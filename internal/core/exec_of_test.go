@@ -221,13 +221,3 @@ func (t gormTxHandle) Commit(context.Context) error { return t.db.Commit().Error
 
 // Rollback implements TxExecutor.
 func (t gormTxHandle) Rollback(context.Context) error { return t.db.Rollback().Error }
-
-// explainedSQL returns query with args written into it, for a test that re-runs
-// a captured statement as it ran. On SQLite the statement is first rebound to
-// the ? placeholders GORM's Explain fills in.
-func explainedSQL(db Executor, query string, args []any) string {
-	if dialectOf(db) == DialectSQLite {
-		query = rebindQuestion(query)
-	}
-	return gormOf(db).Explain(query, args...)
-}

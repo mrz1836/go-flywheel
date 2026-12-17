@@ -33,7 +33,7 @@ func captureSQL(t *testing.T, db Executor, fn func(db Executor)) []string {
 		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "SELECT") &&
 			normalizeSQL(query) != "SELECT sqlite_version()" {
 			mu.Lock()
-			out = append(out, explainedSQL(db, query, args))
+			out = append(out, inlineSQL(query, args))
 			mu.Unlock()
 		}
 		return nil

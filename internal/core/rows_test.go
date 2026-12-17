@@ -2,6 +2,9 @@ package core
 
 import (
 	"context"
+	"database/sql/driver"
+	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -375,4 +378,67 @@ func placeholderList(n int) string {
 		marks[i] = "$" + strconv.Itoa(i+1)
 	}
 	return strings.Join(marks, ", ")
+}
+
+// inlineSQL returns query, a statement as the runtime sends it, with each $n
+// placeholder outside a string literal replaced by args[n-1] written as a SQL
+// literal, so a test can re-run a captured statement as it ran (EXPLAIN it, or
+// read what it read). A string is quoted, with its quotes doubled; a time is
+// quoted in the layout SQLite stores it in, which PostgreSQL reads as a
+// timestamptz; nil and a nil pointer are NULL; a bool is true or false.
+func inlineSQL(query string, args []any) string {
+	var b strings.Builder
+	inString := false
+	for i := 0; i < len(query); i++ {
+		c := query[i]
+		switch {
+		case c == '\'':
+			inString = !inString
+			b.WriteByte(c)
+		case c == '$' && !inString && i+1 < len(query) && query[i+1] >= '0' && query[i+1] <= '9':
+			j := i + 1
+			for j < len(query) && query[j] >= '0' && query[j] <= '9' {
+				j++
+			}
+			n, _ := strconv.Atoi(query[i+1 : j])
+			if n < 1 || n > len(args) {
+				b.WriteString(query[i:j])
+			} else {
+				b.WriteString(sqlLiteral(args[n-1]))
+			}
+			i = j - 1
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// sqlLiteral writes v as a SQL literal (inlineSQL).
+func sqlLiteral(v any) string {
+	if valuer, ok := v.(driver.Valuer); ok {
+		dv, err := valuer.Value()
+		if err != nil {
+			panic(fmt.Sprintf("sqlLiteral: %v", err))
+		}
+		v = dv
+	}
+	rv := reflect.ValueOf(v)
+	if v == nil || (rv.Kind() == reflect.Pointer && rv.IsNil()) {
+		return "NULL"
+	}
+	if rv.Kind() == reflect.Pointer {
+		return sqlLiteral(rv.Elem().Interface())
+	}
+	switch x := v.(type) {
+	case string:
+		return "'" + strings.ReplaceAll(x, "'", "''") + "'"
+	case []byte:
+		return sqlLiteral(string(x))
+	case time.Time:
+		return sqlLiteral(sqliteTimeText(x))
+	case bool:
+		return strconv.FormatBool(x)
+	}
+	return fmt.Sprint(v)
 }

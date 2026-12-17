@@ -501,7 +501,7 @@ func recordPoolStatements(t *testing.T, db Executor) (*[]string, *testDB) {
 	hookStatements(t, session, stmtHook{before: func(_ context.Context, query string, args []any) error {
 		if normalizeSQL(query) != "SELECT sqlite_version()" {
 			rec.mu.Lock()
-			rec.sqls = append(rec.sqls, strings.Join(strings.Fields(explainedSQL(db, query, args)), " "))
+			rec.sqls = append(rec.sqls, strings.Join(strings.Fields(inlineSQL(query, args)), " "))
 			rec.mu.Unlock()
 		}
 		return nil
