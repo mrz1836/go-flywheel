@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
@@ -97,4 +99,29 @@ func TestRunDoctorRepairsAnInvalidIndexPostgres(t *testing.T) {
 	require.NoError(t, runDoctor(context.Background(), &out, "cfg.yaml", cfg, db, flywheel.NewPostgresDriver(executorOf(db))))
 	assert.Contains(t, out.String(), "indexes:      in sync")
 	assert.Contains(t, out.String(), "status:       OK")
+}
+
+// newCLIPostgresDSN creates a fresh, empty PostgreSQL schema, dropped on
+// cleanup, and returns a DSN whose connections resolve to it.
+func newCLIPostgresDSN(t *testing.T) string {
+	t.Helper()
+	dsn := flywheeltest.RequirePostgresDSN(t)
+	ctx := context.Background()
+	base, err := pgxpool.New(ctx, dsn)
+	require.NoError(t, err)
+	schema := fmt.Sprintf("cli_%d_%d", time.Now().UnixNano(), flywheeltest.PGSchemaSeq.Add(1))
+	_, err = base.Exec(ctx, `CREATE SCHEMA `+schema)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = base.Exec(context.Background(), `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
+		base.Close()
+	})
+	return flywheeltest.WithSearchPath(dsn, schema)
+}
+
+// TestCLIMigrateThenServeRunsAJobPostgres proves a fresh PostgreSQL schema goes
+// from nothing to a finished job through the CLI alone.
+func TestCLIMigrateThenServeRunsAJobPostgres(t *testing.T) {
+	t.Parallel()
+	migrateThenServeRunsAJob(t, writeCLIPostgresConfig(t, t.TempDir(), newCLIPostgresDSN(t)))
 }
