@@ -21,13 +21,13 @@ func newQueuesCmd(configPath *string) *cobra.Command {
 			"why. --json also reports each queue's concurrency cap, as max_concurrency.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
-			queues, err := flywheel.ListQueues(cmd.Context(), executorOf(db))
+			queues, err := flywheel.ListQueues(cmd.Context(), db.ex)
 			if err != nil {
 				return err
 			}
@@ -72,13 +72,13 @@ func newQueuesConcurrencyCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 			if err := flywheel.SetQueueConcurrency(
-				flywheel.WithActor(cmd.Context(), operatorActor(reason)), executorOf(db), queue, n,
+				flywheel.WithActor(cmd.Context(), operatorActor(reason)), db.ex, queue, n,
 			); err != nil {
 				return err
 			}
@@ -132,12 +132,12 @@ func newQueuesResumeCmd(configPath *string) *cobra.Command {
 func mutateQueue(
 	cmd *cobra.Command, configPath, queue, reason string, mutate func(context.Context, flywheel.Executor, string) error, verb string,
 ) error {
-	_, db, _, err := loadAndOpen(configPath)
+	_, db, err := loadAndOpen(configPath)
 	if err != nil {
 		return err
 	}
-	defer closeDB(db)
-	if err := mutate(flywheel.WithActor(cmd.Context(), operatorActor(reason)), executorOf(db), queue); err != nil {
+	defer db.close()
+	if err := mutate(flywheel.WithActor(cmd.Context(), operatorActor(reason)), db.ex, queue); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", verb, queue)

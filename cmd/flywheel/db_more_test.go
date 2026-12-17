@@ -10,10 +10,10 @@ import (
 
 func TestOpenDBPostgresParseError(t *testing.T) {
 	t.Parallel()
-	// A malformed Postgres DSN fails at the parse stage inside gorm.Open — before any
-	// dial — so the Postgres branch's error path is covered with no network or socket
-	// connection to a real database.
-	_, _, err := openDB(&Config{DB: DBConfig{Postgres: "://bad"}})
+	// A malformed Postgres DSN fails at the parse stage — before any dial — so the
+	// Postgres branch's error path is covered with no network or socket connection
+	// to a real database.
+	_, err := openDB(&Config{DB: DBConfig{Postgres: "://bad"}})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "open postgres", "the Postgres open error is wrapped")
 }
@@ -23,7 +23,7 @@ func TestOpenDBSQLiteDirCreationError(t *testing.T) {
 	// A SQLite path whose parent is a regular file cannot have its directory created,
 	// hitting openDB's MkdirAll error branch.
 	cfg := unopenableSQLiteConfig(t)
-	_, _, err := openDB(cfg)
+	_, err := openDB(cfg)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "create sqlite dir")
 }

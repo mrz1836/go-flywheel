@@ -6,8 +6,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -16,55 +14,27 @@ import (
 	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
-// newCLIPostgresDB opens a pool bound to a fresh, empty PostgreSQL schema,
-// dropped on cleanup. It follows the core suite's rules: skipped without
-// FLYWHEEL_TEST_DATABASE_URL, and failed instead when FLYWHEEL_REQUIRE_POSTGRES
-// says the suite must not skip.
-func newCLIPostgresDB(t *testing.T) *gorm.DB {
+// newCLIPostgresDB opens the database the CLI would on a fresh, empty
+// PostgreSQL schema, dropped on cleanup. It follows the core suite's rules:
+// skipped without FLYWHEEL_TEST_DATABASE_URL, and failed instead when
+// FLYWHEEL_REQUIRE_POSTGRES says the suite must not skip.
+func newCLIPostgresDB(t *testing.T) *database {
 	t.Helper()
-	dsn := os.Getenv("FLYWHEEL_TEST_DATABASE_URL")
-	if dsn == "" {
-		if os.Getenv("FLYWHEEL_REQUIRE_POSTGRES") != "" {
-			t.Fatal("FLYWHEEL_REQUIRE_POSTGRES is set but FLYWHEEL_TEST_DATABASE_URL is empty")
-		}
-		t.Skip("FLYWHEEL_TEST_DATABASE_URL is not set; skipping the Postgres CLI tests")
-	}
-	quiet := &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)}
-	base, err := gorm.Open(postgres.Open(dsn), quiet)
+	db, err := openDB(&Config{DB: DBConfig{Postgres: newCLIPostgresDSN(t)}, Runtime: defaultConfig().Runtime})
 	require.NoError(t, err)
-	schema := fmt.Sprintf("cli_%d", time.Now().UnixNano())
-	require.NoError(t, base.Exec(`CREATE SCHEMA `+schema).Error)
-
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	db, err := gorm.Open(postgres.Open(dsn+sep+"search_path="+schema), quiet)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if sqlDB, dbErr := db.DB(); dbErr == nil {
-			_ = sqlDB.Close()
-		}
-		_ = base.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`).Error
-		if sqlDB, dbErr := base.DB(); dbErr == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	t.Cleanup(db.close)
 	return db
 }
 
 // invalidateIndex flips an index's catalog flag the way a failed CREATE INDEX
 // CONCURRENTLY leaves it.
-func invalidateIndex(t *testing.T, db *gorm.DB, name string) {
+func invalidateIndex(t *testing.T, db *database, name string) {
 	t.Helper()
-	require.NoError(t, db.Exec(`UPDATE pg_index SET indisvalid = false
+	mustExec(t, db.ex, `UPDATE pg_index SET indisvalid = false
 		WHERE indexrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-		                    WHERE n.nspname = current_schema() AND c.relname = ?)`, name).Error)
+		                    WHERE n.nspname = current_schema() AND c.relname = $1)`, name)
 }
 
 // TestMigrateOnStartRepairsAnInvalidIndexPostgres is the startup path of
@@ -76,11 +46,11 @@ func TestMigrateOnStartRepairsAnInvalidIndexPostgres(t *testing.T) {
 	t.Parallel()
 	db := newCLIPostgresDB(t)
 	ctx := context.Background()
-	require.NoError(t, migrateOnStart(db), "a fresh install")
+	require.NoError(t, migrateOnStart(db.ex), "a fresh install")
 	invalidateIndex(t, db, "jobs_finished")
 
-	require.NoError(t, migrateOnStart(db))
-	drift, err := flywheel.InspectIndexes(ctx, executorOf(db))
+	require.NoError(t, migrateOnStart(db.ex))
+	drift, err := flywheel.InspectIndexes(ctx, db.ex)
 	require.NoError(t, err)
 	assert.Empty(t, drift, "the invalid index was rebuilt valid")
 }
@@ -91,12 +61,12 @@ func TestMigrateOnStartRepairsAnInvalidIndexPostgres(t *testing.T) {
 func TestRunDoctorRepairsAnInvalidIndexPostgres(t *testing.T) {
 	t.Parallel()
 	db := newCLIPostgresDB(t)
-	require.NoError(t, migrateOnStart(db))
+	require.NoError(t, migrateOnStart(db.ex))
 	invalidateIndex(t, db, "jobs_finished")
 
 	var out bytes.Buffer
 	cfg := &Config{DB: DBConfig{Postgres: "postgres://unused"}, Runtime: defaultConfig().Runtime}
-	require.NoError(t, runDoctor(context.Background(), &out, "cfg.yaml", cfg, db, flywheel.NewPostgresDriver(executorOf(db))))
+	require.NoError(t, runDoctor(context.Background(), &out, "cfg.yaml", cfg, db.ex, db.driver))
 	assert.Contains(t, out.String(), "indexes:      in sync")
 	assert.Contains(t, out.String(), "status:       OK")
 }

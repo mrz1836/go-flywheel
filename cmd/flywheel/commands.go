@@ -1,29 +1,18 @@
 package main
 
-import (
-	flywheel "github.com/mrz1836/go-flywheel"
-	"gorm.io/gorm"
-)
-
-// loadAndOpen loads the config at path and opens its database, returning both
-// plus the matching driver — the shared first step of every DB-backed command.
-func loadAndOpen(path string) (*Config, *gorm.DB, flywheel.Driver, error) {
+// loadAndOpen loads the config at path and opens its database, returning both:
+// the shared first step of every DB-backed command. The caller closes the
+// database.
+func loadAndOpen(path string) (*Config, *database, error) {
 	cfg, err := LoadConfig(path)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	db, driver, err := openDB(cfg)
+	db, err := openDB(cfg)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	return cfg, db, driver, nil
-}
-
-// closeDB closes the database handle behind db, ignoring a missing handle.
-func closeDB(db *gorm.DB) {
-	if sqlDB, err := db.DB(); err == nil {
-		_ = sqlDB.Close()
-	}
+	return cfg, db, nil
 }
 
 // dbLabel renders a short, secret-free description of the configured database for

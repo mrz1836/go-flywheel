@@ -40,27 +40,23 @@ func TestStatusTruncateMessage(t *testing.T) {
 func TestGatherStatusErrorsOnClosedDB(t *testing.T) {
 	t.Parallel()
 	db := newCLITestDB(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
+	db.close()
 
 	cfg := &Config{DB: DBConfig{SQLite: "x"}}
-	_, err = gatherStatus(context.Background(), db, cfg, time.Now())
+	_, err := gatherStatus(context.Background(), db.ex, cfg, time.Now())
 	require.Error(t, err, "a broken database surfaces as a gather error, not a panic")
 }
 
 func TestRunStatusWatchReturnsRenderErrorWhenContextLive(t *testing.T) {
 	t.Parallel()
 	db := newCLITestDB(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
+	db.close()
 
 	cmd := &cobra.Command{}
 	cmd.SetContext(context.Background()) // live context: a render error must surface
 	var buf bytes.Buffer
 	cmd.SetOut(&buf)
 
-	err = runStatusWatch(cmd, db, &Config{DB: DBConfig{SQLite: "x"}}, time.Second)
+	err := runStatusWatch(cmd, db.ex, &Config{DB: DBConfig{SQLite: "x"}}, time.Second)
 	require.Error(t, err, "a render failure on a live context returns the error rather than looping")
 }

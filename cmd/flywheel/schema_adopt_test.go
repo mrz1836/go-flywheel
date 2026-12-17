@@ -8,7 +8,6 @@ import (
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestCLIMigrateReportsAnAdoption proves `flywheel migrate` says when it adopts
@@ -20,11 +19,12 @@ func TestCLIMigrateReportsAnAdoption(t *testing.T) {
 	t.Parallel()
 	cfg := writeCLIConfig(t, t.TempDir(), "")
 	ctx := context.Background()
-	withDB(t, cfg, func(db *gorm.DB) {
+	withDB(t, cfg, func(db *database) {
 		for _, f := range publishedSchemaFiles(t, "sqlite") {
-			require.NoError(t, db.Exec(f.body).Error, f.name)
+			_, err := db.ex.Exec(context.Background(), f.body)
+			require.NoError(t, err, f.name)
 		}
-		require.NoError(t, db.Exec(`ALTER TABLE job_runs DROP COLUMN queue_wait_ms`).Error)
+		mustExec(t, db.ex, `ALTER TABLE job_runs DROP COLUMN queue_wait_ms`)
 	})
 
 	out, err := runRoot(ctx, "--config", cfg, "migrate")
@@ -40,13 +40,13 @@ func TestCLIMigrateReportsAnAdoption(t *testing.T) {
 
 // rebuildJobQueues replaces job_queues, empty, with one whose max_concurrency
 // is declared maxConcurrencyType, as a host's own DDL might declare it.
-func rebuildJobQueues(t *testing.T, db *gorm.DB, maxConcurrencyType string) {
+func rebuildJobQueues(t *testing.T, db *database, maxConcurrencyType string) {
 	t.Helper()
-	require.NoError(t, db.Exec(`DROP TABLE job_queues`).Error)
-	require.NoError(t, db.Exec(`CREATE TABLE job_queues (
+	mustExec(t, db.ex, `DROP TABLE job_queues`)
+	mustExec(t, db.ex, `CREATE TABLE job_queues (
 		queue TEXT, paused_at datetime, paused_by_type TEXT NOT NULL DEFAULT '', paused_by_id TEXT NOT NULL DEFAULT '',
 		paused_reason TEXT NOT NULL DEFAULT '', updated_at datetime NOT NULL, max_concurrency `+maxConcurrencyType+`,
-		PRIMARY KEY (queue))`).Error)
+		PRIMARY KEY (queue))`)
 }
 
 // TestRunDoctorReportsCompatibleDifferences proves doctor lists a difference
@@ -58,7 +58,7 @@ func TestRunDoctorReportsCompatibleDifferences(t *testing.T) {
 	cfg := &Config{DB: DBConfig{SQLite: "/x/y.db"}, Runtime: defaultConfig().Runtime}
 
 	var buf bytes.Buffer
-	require.NoError(t, runDoctor(context.Background(), &buf, "cfg.yaml", cfg, db, cliTestDriver(t, db)))
+	require.NoError(t, runDoctor(context.Background(), &buf, "cfg.yaml", cfg, db.ex, cliTestDriver(t, db.ex)))
 	out := buf.String()
 	assert.Contains(t, out, "  version:      1\n")
 	assert.Contains(t, out, "  differences:  1 compatible, which the runtime works with unchanged:\n"+
@@ -75,7 +75,7 @@ func TestRunDoctorFailsOnAnIncompatibleDifference(t *testing.T) {
 	cfg := &Config{DB: DBConfig{SQLite: "/x/y.db"}, Runtime: defaultConfig().Runtime}
 
 	var buf bytes.Buffer
-	err := runDoctor(context.Background(), &buf, "cfg.yaml", cfg, db, cliTestDriver(t, db))
+	err := runDoctor(context.Background(), &buf, "cfg.yaml", cfg, db.ex, cliTestDriver(t, db.ex))
 	require.ErrorIs(t, err, flywheel.ErrSchemaIncompatible)
 	assert.Contains(t, err.Error(), "job_queues.max_concurrency: type TEXT, expected INTEGER")
 }

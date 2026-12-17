@@ -38,10 +38,10 @@ func scheduleCell(t *testing.T, out, slug, column string) string {
 // scheduleAudit reads slug's control history, oldest first.
 func scheduleAudit(t *testing.T, cfg, slug string) []flywheel.AuditEntry {
 	t.Helper()
-	_, db, _, err := loadAndOpen(cfg)
+	_, db, err := loadAndOpen(cfg)
 	require.NoError(t, err)
-	defer closeDB(db)
-	page, err := flywheel.ListAudit(context.Background(), executorOf(db), flywheel.ListAuditParams{
+	defer db.close()
+	page, err := flywheel.ListAudit(context.Background(), db.ex, flywheel.ListAuditParams{
 		TargetType: flywheel.AuditTargetPeriodic, TargetID: slug, Order: flywheel.AuditOldest,
 	})
 	require.NoError(t, err)

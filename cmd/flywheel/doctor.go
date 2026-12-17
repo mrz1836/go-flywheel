@@ -8,9 +8,8 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/spf13/cobra"
-	"gorm.io/gorm"
 )
 
 // newDoctorCmd builds `flywheel doctor`: validate the config as serve would, open
@@ -25,19 +24,19 @@ func newDoctorCmd(configPath *string) *cobra.Command {
 		Short: "Validate config, check and upgrade the database, and print effective settings",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, db, driver, err := loadAndOpen(*configPath)
+			cfg, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
-			return runDoctor(cmd.Context(), cmd.OutOrStdout(), *configPath, cfg, db, driver)
+			defer db.close()
+			return runDoctor(cmd.Context(), cmd.OutOrStdout(), *configPath, cfg, db.ex, db.driver)
 		},
 	}
 }
 
 // runDoctor performs the health check against an already-open db and writes the
 // effective-settings report to out. It is the testable core of the doctor command,
-// so its database-error branches can be driven with an injected handle.
+// so its database-error branches can be driven with an injected executor.
 //
 // It first validates the config exactly as serve does — by building the Node
 // serve would run over db and driver, which does no I/O — so a config serve would
@@ -60,7 +59,7 @@ func newDoctorCmd(configPath *string) *cobra.Command {
 //
 //nolint:gocyclo // a flat sequence of independent checks and report lines
 func runDoctor(
-	ctx context.Context, out io.Writer, configPath string, cfg *Config, db *gorm.DB, driver flywheel.Driver,
+	ctx context.Context, out io.Writer, configPath string, cfg *Config, db flywheel.Executor, driver flywheel.Driver,
 ) error {
 	if err := validateServeConfig(cfg, db, driver); err != nil {
 		return fmt.Errorf("config: %w", err)
@@ -68,22 +67,22 @@ func runDoctor(
 	if err := pingDB(ctx, db); err != nil {
 		return fmt.Errorf("database unreachable: %w", err)
 	}
-	before, err := flywheel.SchemaVersion(ctx, executorOf(db))
+	before, err := flywheel.SchemaVersion(ctx, db)
 	if err != nil {
 		return fmt.Errorf("schema inspection failed: %w", err)
 	}
-	gaps, err := flywheel.InspectSchema(ctx, executorOf(db))
+	gaps, err := flywheel.InspectSchema(ctx, db)
 	if err != nil {
 		return fmt.Errorf("schema inspection failed: %w", err)
 	}
 	if err := migrateOnStart(db); err != nil {
 		return fmt.Errorf("schema check failed: %w", err)
 	}
-	after, err := flywheel.SchemaVersion(ctx, executorOf(db))
+	after, err := flywheel.SchemaVersion(ctx, db)
 	if err != nil {
 		return fmt.Errorf("schema check failed: %w", err)
 	}
-	differences, err := flywheel.InspectSchemaWithOptions(ctx, executorOf(db), flywheel.InspectSchemaOpts{Strict: true})
+	differences, err := flywheel.InspectSchemaWithOptions(ctx, db, flywheel.InspectSchemaOpts{Strict: true})
 	if err != nil {
 		return fmt.Errorf("schema check failed: %w", err)
 	}
@@ -91,7 +90,7 @@ func runDoctor(
 	if len(incompatible) > 0 {
 		return fmt.Errorf("schema check failed: %w", &flywheel.SchemaIncompatibleError{Drift: incompatible})
 	}
-	indexDrift, err := flywheel.InspectIndexes(ctx, executorOf(db))
+	indexDrift, err := flywheel.InspectIndexes(ctx, db)
 	if err != nil {
 		return fmt.Errorf("index check failed: %w", err)
 	}
@@ -99,7 +98,7 @@ func runDoctor(
 	if err != nil {
 		return fmt.Errorf("schedule check failed: %w", err)
 	}
-	periodics, err := flywheel.ListPeriodics(ctx, executorOf(db))
+	periodics, err := flywheel.ListPeriodics(ctx, db)
 	if err != nil {
 		return fmt.Errorf("schedule check failed: %w", err)
 	}
@@ -146,7 +145,7 @@ func runDoctor(
 			n, strings.Join(schedules.undeclared, ", "), pronoun)
 	}
 
-	health, err := flywheel.SampleQueueHealth(ctx, executorOf(db))
+	health, err := flywheel.SampleQueueHealth(ctx, db)
 	if err != nil {
 		return fmt.Errorf("queue health check failed: %w", err)
 	}
@@ -336,9 +335,9 @@ func describeRollupSetting(interval time.Duration) string {
 // the watermark through a one-hour Stats read with no raw cap, which returns it
 // as Coverage.RolledThrough at the cost of one primary-key probe and a short raw
 // aggregate.
-func describeRollupLag(ctx context.Context, db *gorm.DB) (string, error) {
-	now := models.ClockFrom(ctx).Now(ctx)
-	res, err := flywheel.Stats(ctx, executorOf(db), flywheel.StatsParams{From: now.Add(-time.Hour), To: now, MaxRawSpan: -1})
+func describeRollupLag(ctx context.Context, db flywheel.Executor) (string, error) {
+	now := clock.ClockFrom(ctx).Now(ctx)
+	res, err := flywheel.Stats(ctx, db, flywheel.StatsParams{From: now.Add(-time.Hour), To: now, MaxRawSpan: -1})
 	if err != nil {
 		return "", err
 	}
@@ -350,11 +349,9 @@ func describeRollupLag(ctx context.Context, db *gorm.DB) (string, error) {
 	return fmt.Sprintf("rolled up through %s (lag %s)", through.Format(time.RFC3339), lag.Round(time.Second)), nil
 }
 
-// pingDB verifies the database is reachable.
-func pingDB(ctx context.Context, db *gorm.DB) error {
-	sqlDB, err := db.DB()
-	if err != nil {
-		return err
-	}
-	return sqlDB.PingContext(ctx)
+// pingDB verifies the database is reachable by running a trivial statement
+// through the executor, as the node's readiness check does.
+func pingDB(ctx context.Context, db flywheel.Executor) error {
+	var one int
+	return db.QueryRow(ctx, "SELECT 1").Scan(&one)
 }

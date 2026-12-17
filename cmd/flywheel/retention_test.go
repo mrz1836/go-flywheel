@@ -18,9 +18,9 @@ import (
 // finished 10 days ago, and a succeeded job finished 10 days ago.
 func seedRetentionCLIJobs(t *testing.T, cfg string) {
 	t.Helper()
-	_, db, _, err := loadAndOpen(cfg)
+	_, db, err := loadAndOpen(cfg)
 	require.NoError(t, err)
-	defer closeDB(db)
+	defer db.close()
 	now := time.Now()
 	for _, j := range []struct {
 		id, kind, state string
@@ -32,11 +32,10 @@ func seedRetentionCLIJobs(t *testing.T, cfg string) {
 		{"succeeded-10d", "exec", "succeeded", 10 * 24 * time.Hour},
 	} {
 		at := now.Add(-j.age)
-		require.NoError(t, db.Exec(
-			`INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, finalized_at, executor_class, tags, created_at, updated_at, metadata)
-			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		mustExec(t, db.ex, `INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, finalized_at, executor_class, tags, created_at, updated_at, metadata)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 			j.id, j.kind, "default", "{}", 100, j.state, 1, 25, at, at, "", "[]", at, at, "{}",
-		).Error)
+		)
 	}
 }
 

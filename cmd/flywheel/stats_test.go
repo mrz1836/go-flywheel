@@ -13,33 +13,32 @@ import (
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // openCLIConfigDB opens the database a CLI config file points at, for seeding.
-func openCLIConfigDB(t *testing.T, cfgPath string) (*gorm.DB, flywheel.Driver) {
+// It is closed on cleanup.
+func openCLIConfigDB(t *testing.T, cfgPath string) *database {
 	t.Helper()
 	loaded, err := LoadConfig(cfgPath)
 	require.NoError(t, err)
-	db, driver, err := openDB(loaded)
+	db, err := openDB(loaded)
 	require.NoError(t, err)
-	t.Cleanup(func() { closeDB(db) })
-	return db, driver
+	t.Cleanup(db.close)
+	return db
 }
 
 // insertStatsJob writes one jobs row directly.
-func insertStatsJob(t *testing.T, db *gorm.DB, id, kind, queue, state string, at time.Time, leasedUntil any) {
+func insertStatsJob(t *testing.T, ex flywheel.Executor, id, kind, queue, state string, at time.Time, leasedUntil any) {
 	t.Helper()
 	var finalized any
 	switch state {
 	case "succeeded", "discarded", "cancelled":
 		finalized = at
 	}
-	require.NoError(t, db.Exec(
-		`INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, finalized_at, leased_until, executor_class, tags, created_at, updated_at, metadata)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	mustExec(t, ex, `INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, finalized_at, leased_until, executor_class, tags, created_at, updated_at, metadata)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 		id, kind, queue, "{}", 100, state, 1, 25, at, finalized, leasedUntil, "", "[]", at, at, "{}",
-	).Error)
+	)
 }
 
 // insertStatsRun writes one job_runs row directly, timestamps in UTC as the
@@ -47,7 +46,7 @@ func insertStatsJob(t *testing.T, db *gorm.DB, id, kind, queue, state string, at
 // as the finalize does in the same transaction. A nil finishedAt leaves the
 // attempt running.
 func insertStatsRun(
-	t *testing.T, db *gorm.DB, id, jobID, kind, queue, outcome string, jobState any,
+	t *testing.T, ex flywheel.Executor, id, jobID, kind, queue, outcome string, jobState any,
 	startedAt time.Time, finishedAt *time.Time, durationMs any,
 ) {
 	t.Helper()
@@ -55,47 +54,45 @@ func insertStatsRun(
 	if finishedAt != nil {
 		finished = finishedAt.UTC()
 	}
-	require.NoError(t, db.Exec(
-		`INSERT INTO job_runs(id, job_id, attempt, kind, queue, executor_class, executor_id, started_at, finished_at, outcome, duration_ms, queue_wait_ms, job_state, superseded, enqueued_children, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	mustExec(t, ex, `INSERT INTO job_runs(id, job_id, attempt, kind, queue, executor_class, executor_id, started_at, finished_at, outcome, duration_ms, queue_wait_ms, job_state, superseded, enqueued_children, created_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 		id, jobID, 1, kind, queue, "local", "host", startedAt.UTC(), finished, outcome, durationMs, 5, jobState, false, 0, startedAt.UTC(),
-	).Error)
+	)
 	if finishedAt != nil {
-		require.NoError(t, db.Exec(
-			`INSERT INTO job_run_finishes (finished_at, run_id) SELECT finished_at, id FROM job_runs WHERE id = ?`, id,
-		).Error)
+		mustExec(t, ex, `INSERT INTO job_run_finishes (finished_at, run_id) SELECT finished_at, id FROM job_runs WHERE id = $1`, id)
 	}
 }
 
 // seedStatsHistory writes finished history two hours before statusAnchor: n
 // successful "exec" runs of 100ms each and one discarded "exec" job, all on the
 // default queue. It returns the history's hour.
-func seedStatsHistory(t *testing.T, db *gorm.DB, n int) time.Time {
+func seedStatsHistory(t *testing.T, db *database, n int) time.Time {
 	t.Helper()
 	hour := statusAnchor.Add(-2 * time.Hour)
-	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		for i := range n {
-			at := hour.Add(time.Duration(i) * time.Second)
-			id := fmt.Sprintf("hist-%04d", i)
-			insertStatsJob(t, tx, id, "exec", "default", "succeeded", at, nil)
-			fin := at.Add(100 * time.Millisecond)
-			insertStatsRun(t, tx, id+"-r", id, "exec", "default", "success", "succeeded", at, &fin, 100)
-		}
-		at := hour.Add(30 * time.Minute)
-		insertStatsJob(t, tx, "hist-bad", "exec", "default", "discarded", at, nil)
-		fin := at.Add(time.Second)
-		insertStatsRun(t, tx, "hist-bad-r", "hist-bad", "exec", "default", "error", "discarded", at, &fin, 1000)
-		return nil
-	}))
+	ctx := context.Background()
+	tx, err := db.ex.(flywheel.Beginner).Begin(ctx)
+	require.NoError(t, err)
+	for i := range n {
+		at := hour.Add(time.Duration(i) * time.Second)
+		id := fmt.Sprintf("hist-%04d", i)
+		insertStatsJob(t, tx, id, "exec", "default", "succeeded", at, nil)
+		fin := at.Add(100 * time.Millisecond)
+		insertStatsRun(t, tx, id+"-r", id, "exec", "default", "success", "succeeded", at, &fin, 100)
+	}
+	at := hour.Add(30 * time.Minute)
+	insertStatsJob(t, tx, "hist-bad", "exec", "default", "discarded", at, nil)
+	fin := at.Add(time.Second)
+	insertStatsRun(t, tx, "hist-bad-r", "hist-bad", "exec", "default", "error", "discarded", at, &fin, 1000)
+	require.NoError(t, tx.Commit(ctx))
 	return hour
 }
 
 // rollUp runs one stats rollup pass at statusAnchor through a Scheduler built
 // over db, the same pass `serve` runs on its stats_rollup cadence.
-func rollUp(t *testing.T, db *gorm.DB, driver flywheel.Driver) flywheel.RollupResult {
+func rollUp(t *testing.T, db *database, driver flywheel.Driver) flywheel.RollupResult {
 	t.Helper()
 	s, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
-		DB: executorOf(db), Client: flywheel.NewClient(executorOf(db)), Driver: driver, StatsRollupInterval: time.Minute,
+		DB: db.ex, Client: flywheel.NewClient(db.ex), Driver: driver, StatsRollupInterval: time.Minute,
 	})
 	require.NoError(t, err)
 	res, err := s.RollupStats(statusClockCtx())
@@ -106,9 +103,9 @@ func rollUp(t *testing.T, db *gorm.DB, driver flywheel.Driver) flywheel.RollupRe
 func TestCLIStatsReportsRolledUpHistory(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
-	db, driver := openCLIConfigDB(t, cfg)
+	db := openCLIConfigDB(t, cfg)
 	seedStatsHistory(t, db, 40)
-	res := rollUp(t, db, driver)
+	res := rollUp(t, db, db.driver)
 	require.Equal(t, 1, res.Hours, "the one hour of history is rolled up")
 
 	out, err := runRoot(statusClockCtx(), "--config", cfg, "stats")
@@ -150,7 +147,7 @@ func uuidAt(at time.Time, n int) string {
 func TestCLIStatsGroupsByQueue(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
-	db, _ := openCLIConfigDB(t, cfg)
+	db := openCLIConfigDB(t, cfg)
 	hour := statusAnchor.Add(-2 * time.Hour)
 	for i, j := range []struct{ kind, queue, outcome, state string }{
 		{"exec", "default", "success", "succeeded"},
@@ -162,9 +159,9 @@ func TestCLIStatsGroupsByQueue(t *testing.T) {
 	} {
 		at := hour.Add(time.Duration(i) * time.Minute)
 		id := uuidAt(at, i)
-		insertStatsJob(t, db, id, j.kind, j.queue, j.state, at, nil)
+		insertStatsJob(t, db.ex, id, j.kind, j.queue, j.state, at, nil)
 		fin := at.Add(time.Second)
-		insertStatsRun(t, db, id+"-r", id, j.kind, j.queue, j.outcome, j.state, at, &fin, 1000)
+		insertStatsRun(t, db.ex, id+"-r", id, j.kind, j.queue, j.outcome, j.state, at, &fin, 1000)
 	}
 
 	out, err := runRoot(statusClockCtx(), "--config", cfg, "stats")
@@ -216,12 +213,12 @@ func TestCLIStatsWithoutRollupsReadsRawAndCapsTheWindow(t *testing.T) {
 	assert.Contains(t, out, "raw runs")
 
 	// History spread over three weeks: reading it raw is the scan the cap refuses.
-	db, _ := openCLIConfigDB(t, cfg)
+	db := openCLIConfigDB(t, cfg)
 	for i, at := range []time.Time{statusAnchor.Add(-21 * 24 * time.Hour), statusAnchor.Add(-time.Hour)} {
 		id := fmt.Sprintf("spread-%d", i)
-		insertStatsJob(t, db, id, "exec", "default", "succeeded", at, nil)
+		insertStatsJob(t, db.ex, id, "exec", "default", "succeeded", at, nil)
 		fin := at.Add(time.Second)
-		insertStatsRun(t, db, id+"-r", id, "exec", "default", "success", "succeeded", at, &fin, 1000)
+		insertStatsRun(t, db.ex, id+"-r", id, "exec", "default", "success", "succeeded", at, &fin, 1000)
 	}
 	_, err = runRoot(statusClockCtx(), "--config", cfg, "stats", "--since", "30d")
 	require.ErrorIs(t, err, flywheel.ErrStatsNotRolledUp,
@@ -242,9 +239,9 @@ func TestCLIStatsRejectsBadSince(t *testing.T) {
 func TestCLIStatsRebuildRecomputesAndRefusesPrunedHours(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
-	db, driver := openCLIConfigDB(t, cfg)
+	db := openCLIConfigDB(t, cfg)
 	hour := seedStatsHistory(t, db, 5)
-	rollUp(t, db, driver)
+	rollUp(t, db, db.driver)
 
 	from := hour.Format(time.RFC3339)
 	out, err := runRoot(statusClockCtx(), "--config", cfg, "stats", "rebuild", "--from", from, "--to", "2026-06-23")
@@ -255,7 +252,7 @@ func TestCLIStatsRebuildRecomputesAndRefusesPrunedHours(t *testing.T) {
 
 	// Delete the raw history the rollup counted: a rebuild without --force must
 	// refuse to replace the complete rollup with a partial one.
-	require.NoError(t, db.Exec(`DELETE FROM job_runs`).Error)
+	mustExec(t, db.ex, `DELETE FROM job_runs`)
 	_, err = runRoot(statusClockCtx(), "--config", cfg, "stats", "rebuild", "--from", from, "--to", "2026-06-23")
 	require.ErrorIs(t, err, flywheel.ErrValidation)
 	assert.Contains(t, err.Error(), "Force")
@@ -320,21 +317,21 @@ func TestRenderStatsTextSurfacesAWriteFailure(t *testing.T) {
 func TestCLIJobsRunningFlagsSlowAndStartingJobs(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
-	db, driver := openCLIConfigDB(t, cfg)
+	db := openCLIConfigDB(t, cfg)
 	seedStatsHistory(t, db, 250) // a 100ms baseline with enough samples to judge against
-	rollUp(t, db, driver)
+	rollUp(t, db, db.driver)
 
 	now := statusAnchor
 	lease := now.Add(time.Minute)
 	expired := now.Add(-time.Minute)
 	// A run five minutes in on a 100ms kind: slow.
-	insertStatsJob(t, db, "run-slow", "exec", "default", "running", now.Add(-5*time.Minute), lease)
-	insertStatsRun(t, db, "run-slow-r", "run-slow", "exec", "default", "started", nil, now.Add(-5*time.Minute), nil, nil)
+	insertStatsJob(t, db.ex, "run-slow", "exec", "default", "running", now.Add(-5*time.Minute), lease)
+	insertStatsRun(t, db.ex, "run-slow-r", "run-slow", "exec", "default", "started", nil, now.Add(-5*time.Minute), nil, nil)
 	// A kind with no baseline, whose lease has lapsed: never slow, lease expired.
-	insertStatsJob(t, db, "run-new", "fresh", "batch", "running", now.Add(-time.Minute), expired)
-	insertStatsRun(t, db, "run-new-r", "run-new", "fresh", "batch", "started", nil, now.Add(-time.Minute), nil, nil)
+	insertStatsJob(t, db.ex, "run-new", "fresh", "batch", "running", now.Add(-time.Minute), expired)
+	insertStatsRun(t, db.ex, "run-new-r", "run-new", "fresh", "batch", "started", nil, now.Add(-time.Minute), nil, nil)
 	// Claimed, audit row not yet written: starting.
-	insertStatsJob(t, db, "run-starting", "exec", "default", "running", now, lease)
+	insertStatsJob(t, db.ex, "run-starting", "exec", "default", "running", now, lease)
 
 	out, err := runRoot(statusClockCtx(), "--config", cfg, "jobs", "running")
 	require.NoError(t, err)
@@ -358,12 +355,10 @@ func TestCLIJobsRunningFlagsSlowAndStartingJobs(t *testing.T) {
 func TestRunJobsRunningSurfacesAReadFailure(t *testing.T) {
 	t.Parallel()
 	db := newCLITestDB(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
+	db.close()
 
 	var buf bytes.Buffer
-	err = runJobsRunning(context.Background(), &buf, db, flywheel.ListRunningParams{}, false)
+	err := runJobsRunning(context.Background(), &buf, db.ex, flywheel.ListRunningParams{}, false)
 	require.Error(t, err, "a closed database surfaces as an error, not an empty table")
 }
 
@@ -421,8 +416,8 @@ func TestCLIJobsRunningAndStatsFailOnUnopenableDB(t *testing.T) {
 func TestCLIStatusListsPausedJobs(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
-	db, _ := openCLIConfigDB(t, cfg)
-	insertStatsJob(t, db, "held", "exec", "default", "paused", statusAnchor, nil)
+	db := openCLIConfigDB(t, cfg)
+	insertStatsJob(t, db.ex, "held", "exec", "default", "paused", statusAnchor, nil)
 
 	out, err := runRoot(statusClockCtx(), "--config", cfg, "status")
 	require.NoError(t, err)
@@ -433,11 +428,11 @@ func TestCLIStatusListsPausedJobs(t *testing.T) {
 
 // newBareCLITestDB opens a SQLite database through the CLI's own openDB with no
 // schema applied — the database an operator points doctor at before migrating.
-func newBareCLITestDB(t *testing.T) *gorm.DB {
+func newBareCLITestDB(t *testing.T) *database {
 	t.Helper()
-	db, _, err := openDB(&Config{DB: DBConfig{SQLite: filepath.Join(t.TempDir(), "flywheel.db")}})
+	db, err := openDB(&Config{DB: DBConfig{SQLite: filepath.Join(t.TempDir(), "flywheel.db")}})
 	require.NoError(t, err)
-	t.Cleanup(func() { closeDB(db) })
+	t.Cleanup(db.close)
 	return db
 }
 
@@ -447,7 +442,7 @@ func TestRunDoctorReportsTheSchemaUpgradeAndRollupLag(t *testing.T) {
 	cfg := &Config{DB: DBConfig{SQLite: "/x/y.db"}, Runtime: defaultConfig().Runtime}
 
 	var buf bytes.Buffer
-	require.NoError(t, runDoctor(statusClockCtx(), &buf, "cfg.yaml", cfg, db, cliTestDriver(t, db)))
+	require.NoError(t, runDoctor(statusClockCtx(), &buf, "cfg.yaml", cfg, db.ex, cliTestDriver(t, db.ex)))
 	out := buf.String()
 	assert.Contains(t, out, "schema:       upgraded (added jobs (table)", "the first doctor run reports what Migrate created")
 	assert.Contains(t, out, "job_stats_hourly (table)")
@@ -457,10 +452,10 @@ func TestRunDoctorReportsTheSchemaUpgradeAndRollupLag(t *testing.T) {
 
 	// A second run finds nothing to add, and after a rollup pass reports its lag.
 	seedStatsHistory(t, db, 3)
-	rollUp(t, db, flywheel.NewSQLiteDriver(executorOf(db)))
+	rollUp(t, db, flywheel.NewSQLiteDriver(db.ex))
 	buf.Reset()
 	cfg.Runtime.StatsRollup = Duration(-time.Second)
-	require.NoError(t, runDoctor(statusClockCtx(), &buf, "cfg.yaml", cfg, db, cliTestDriver(t, db)))
+	require.NoError(t, runDoctor(statusClockCtx(), &buf, "cfg.yaml", cfg, db.ex, cliTestDriver(t, db.ex)))
 	out = buf.String()
 	assert.Contains(t, out, "schema:       up to date")
 	assert.Contains(t, out, "stats_rollup: off", "a negative stats_rollup disables it")
@@ -476,7 +471,7 @@ func TestRunDoctorSurfacesASchemaInspectionFailure(t *testing.T) {
 	cancel()
 	var buf bytes.Buffer
 	cfg := &Config{DB: DBConfig{SQLite: "x"}, Runtime: defaultConfig().Runtime}
-	err := runDoctor(ctx, &buf, "cfg.yaml", cfg, db, cliTestDriver(t, db))
+	err := runDoctor(ctx, &buf, "cfg.yaml", cfg, db.ex, cliTestDriver(t, db.ex))
 	require.Error(t, err)
 }
 
@@ -532,12 +527,12 @@ func TestRunServeKeepsAShortRetentionConfigStarting(t *testing.T) {
 	// Building the Node is where a refused combination of settings fails; it is
 	// checked directly rather than by running serve against a deadline, which a
 	// slow machine can spend entirely on migrating.
-	node, err := newServeNode(cfg, db, flywheel.NewSQLiteDriver(executorOf(db)), newLogger(cfg), interval)
+	node, err := newServeNode(cfg, db.ex, flywheel.NewSQLiteDriver(db.ex), newLogger(cfg), interval)
 	require.NoError(t, err, "an existing short-retention config keeps working after the upgrade")
 	require.NotNil(t, node)
 
 	cfg.Runtime.StatsRollup = Duration(time.Minute)
-	err = runServe(context.Background(), cfg, db, flywheel.NewSQLiteDriver(executorOf(db)))
+	err = runServe(context.Background(), cfg, db.ex, flywheel.NewSQLiteDriver(db.ex))
 	require.ErrorIs(t, err, flywheel.ErrValidation,
 		"asking for the rollup explicitly with a retention that would delete runs before they are rolled up is refused")
 }
@@ -550,13 +545,13 @@ func TestCLIServeRunsTheStatsRollup(t *testing.T) {
 	loaded, err := LoadConfig(cfg)
 	require.NoError(t, err)
 	loaded.Runtime.StatsRollup = Duration(20 * time.Millisecond)
-	db, driver, err := openDB(loaded)
+	db, err := openDB(loaded)
 	require.NoError(t, err)
-	t.Cleanup(func() { closeDB(db) })
+	t.Cleanup(db.close)
 
 	serveCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- runServe(serveCtx, loaded, db, driver) }()
+	go func() { done <- runServe(serveCtx, loaded, db.ex, db.driver) }()
 
 	// The first pass over an empty history records its watermark, which the doctor
 	// lag report and `flywheel stats` coverage both read.

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"regexp"
 	"strings"
@@ -11,10 +10,10 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/internal/stmthook"
 	"github.com/mrz1836/go-flywheel/workers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // periodicReadSQL matches a read of job_periodics, its whitespace collapsed and
@@ -26,103 +25,27 @@ var periodicReadSQL = regexp.MustCompile(`^SELECT .* FROM job_periodics\b`)
 var errPeriodicRead = errors.New("injected job_periodics read failure")
 
 // failPeriodicReads makes every read of job_periodics through db fail, leaving
-// every other statement alone. It replaces db's connection pool with one that
-// refuses such a read, on the pool and in every transaction the pool begins, so
-// the test keeps passing the same handle.
-func failPeriodicReads(t *testing.T, db *gorm.DB) {
+// every other statement alone. It wraps db's executor in a statement hook that
+// refuses such a read, on the pool and in every transaction the pool begins,
+// and rebuilds db's driver on it, so the test keeps passing the same db.
+func failPeriodicReads(t *testing.T, db *database) {
 	t.Helper()
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	db.Statement.ConnPool = &periodicFailingPool{periodicFailingConn: periodicFailingConn{conn: sqlDB}, db: sqlDB}
+	hooked := stmthook.Wrap(db.ex)
+	stmthook.Install(t, hooked, stmthook.Hook{Before: func(_ context.Context, query string, _ []any) error {
+		if periodicReadSQL.MatchString(stmthook.Normalize(query)) {
+			return errPeriodicRead
+		}
+		return nil
+	}})
+	db.ex, db.driver = hooked, flywheel.NewSQLiteDriver(hooked)
 }
 
-// isPeriodicRead reports whether query reads job_periodics.
-func isPeriodicRead(query string) bool {
-	normalized := strings.NewReplacer(`"`, "", "`", "").Replace(strings.Join(strings.Fields(query), " "))
-	return periodicReadSQL.MatchString(normalized)
-}
-
-// sqlConn is what a *sql.DB and a *sql.Tx share for the statements GORM sends.
-type sqlConn interface {
-	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-// periodicFailingConn runs each statement on conn, except a read of
-// job_periodics, which it fails.
-type periodicFailingConn struct {
-	conn sqlConn
-}
-
-// PrepareContext implements gorm.ConnPool.
-func (c periodicFailingConn) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
-	return c.conn.PrepareContext(ctx, query)
-}
-
-// ExecContext implements gorm.ConnPool.
-func (c periodicFailingConn) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return c.conn.ExecContext(ctx, query, args...)
-}
-
-// QueryContext implements gorm.ConnPool.
-func (c periodicFailingConn) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	if isPeriodicRead(query) {
-		return nil, errPeriodicRead
-	}
-	return c.conn.QueryContext(ctx, query, args...)
-}
-
-// QueryRowContext implements gorm.ConnPool. A *sql.Row cannot carry an error
-// of the caller's, so a refused read runs a statement that fails on SQLite.
-func (c periodicFailingConn) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	if isPeriodicRead(query) {
-		return c.conn.QueryRowContext(ctx, "SELECT injected_job_periodics_read_failure")
-	}
-	return c.conn.QueryRowContext(ctx, query, args...)
-}
-
-// periodicFailingPool is a GORM connection pool over a *sql.DB that fails reads
-// of job_periodics.
-type periodicFailingPool struct {
-	periodicFailingConn
-
-	db *sql.DB
-}
-
-// BeginTx implements gorm.ConnPoolBeginner: the transaction fails the same
-// reads.
-func (p *periodicFailingPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
-	tx, err := p.db.BeginTx(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
-	return &periodicFailingTx{periodicFailingConn: periodicFailingConn{conn: tx}, tx: tx}, nil
-}
-
-// GetDBConn implements gorm.GetDBConnector, for db.DB().
-func (p *periodicFailingPool) GetDBConn() (*sql.DB, error) { return p.db, nil }
-
-// periodicFailingTx is a transaction a periodicFailingPool began.
-type periodicFailingTx struct {
-	periodicFailingConn
-
-	tx *sql.Tx
-}
-
-// Commit implements gorm.TxCommitter.
-func (t *periodicFailingTx) Commit() error { return t.tx.Commit() }
-
-// Rollback implements gorm.TxCommitter.
-func (t *periodicFailingTx) Rollback() error { return t.tx.Rollback() }
-
-// cliTestDriver returns a SQLite Driver over db without the pragma check, for a
-// test that hands doctor a handle the check would complain about — a closed one,
-// or one whose schema doctor has yet to create.
-func cliTestDriver(t *testing.T, db *gorm.DB) flywheel.Driver {
+// cliTestDriver returns a SQLite Driver over ex without the pragma check, for a
+// test that hands doctor an executor the check would complain about — a closed
+// one, or one whose schema doctor has yet to create.
+func cliTestDriver(t *testing.T, ex flywheel.Executor) flywheel.Driver {
 	t.Helper()
-	driver, err := flywheel.NewSQLiteDriverWithOptions(executorOf(db), flywheel.SQLiteOpts{SkipPragmaCheck: true})
+	driver, err := flywheel.NewSQLiteDriverWithOptions(ex, flywheel.SQLiteOpts{SkipPragmaCheck: true})
 	require.NoError(t, err)
 	return driver
 }
@@ -176,7 +99,7 @@ func TestServeSchedulerConfigDeclaresTheConfiguredSchedules(t *testing.T) {
 		"negative passes through": {Duration(-time.Second), -time.Second},
 	} {
 		cfg.Runtime.ScheduleReconcile = tt.knob
-		sc, err := serveSchedulerConfig(cfg, db, flywheel.NewSQLiteDriver(executorOf(db)), logger, nil, time.Minute)
+		sc, err := serveSchedulerConfig(cfg, db.ex, flywheel.NewSQLiteDriver(db.ex), logger, nil, time.Minute)
 		require.NoError(t, err, name)
 		assert.Same(t, logger, sc.Logger, "the scheduler logs through the daemon's logger")
 		assert.Equal(t, tt.want, sc.ReconcileInterval, name)
@@ -216,22 +139,22 @@ func TestRunServeRejectsAnInvalidScheduleBeforeWritingAnything(t *testing.T) {
 	t.Run("a fresh database gets no schema", func(t *testing.T) {
 		t.Parallel()
 		db := newBareCLITestDB(t)
-		assertRefused(t, runServe(ctx, cfg, db, flywheel.NewSQLiteDriver(executorOf(db))))
+		assertRefused(t, runServe(ctx, cfg, db.ex, flywheel.NewSQLiteDriver(db.ex)))
 
 		var tables int64
-		require.NoError(t, db.Raw(`SELECT count(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables).Error)
+		require.NoError(t, db.ex.QueryRow(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables))
 		assert.Zero(t, tables, "serve refused before migrating")
 	})
 
 	t.Run("an existing database is left as it was", func(t *testing.T) {
 		t.Parallel()
 		db := newCLITestDB(t)
-		require.NoError(t, flywheel.UpsertPeriodic(ctx, executorOf(db), flywheel.PeriodicSpec{
+		require.NoError(t, flywheel.UpsertPeriodic(ctx, db.ex, flywheel.PeriodicSpec{
 			Slug: "legacy", Kind: workers.ExecKind, Every: time.Minute, Active: true,
 		}))
-		assertRefused(t, runServe(ctx, cfg, db, flywheel.NewSQLiteDriver(executorOf(db))))
+		assertRefused(t, runServe(ctx, cfg, db.ex, flywheel.NewSQLiteDriver(db.ex)))
 
-		views, err := flywheel.ListPeriodics(ctx, executorOf(db))
+		views, err := flywheel.ListPeriodics(ctx, db.ex)
 		require.NoError(t, err)
 		require.Len(t, views, 1, "neither declared schedule was created")
 		assert.Equal(t, "legacy", views[0].Slug)
@@ -254,13 +177,13 @@ func TestCLIServeRecreatesADeletedSchedule(t *testing.T) {
 	loaded, err := LoadConfig(cfg)
 	require.NoError(t, err)
 	loaded.Runtime.ScheduleReconcile = Duration(20 * time.Millisecond)
-	db, driver, err := openDB(loaded)
+	db, err := openDB(loaded)
 	require.NoError(t, err)
-	t.Cleanup(func() { closeDB(db) })
+	t.Cleanup(db.close)
 
 	serveCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- runServe(serveCtx, loaded, db, driver) }()
+	go func() { done <- runServe(serveCtx, loaded, db.ex, db.driver) }()
 
 	listed := func() bool {
 		out, lerr := runRoot(context.Background(), "--config", cfg, "schedule", "ls", "--json")
@@ -332,22 +255,22 @@ func doctorSchedulesConfig() *Config {
 // deleted, sync deactivated, deps given another cadence and moved off the default
 // queue its config leaves unset, and two schedules the config does not declare
 // are added — legacy active, retired inactive.
-func seedDoctorSchedules(t *testing.T, db *gorm.DB, cfg *Config) {
+func seedDoctorSchedules(t *testing.T, db *database, cfg *Config) {
 	t.Helper()
 	ctx := context.Background()
 	specs, err := scheduleSpecs(cfg)
 	require.NoError(t, err)
 	for _, spec := range specs {
-		require.NoError(t, flywheel.UpsertPeriodic(ctx, executorOf(db), spec))
+		require.NoError(t, flywheel.UpsertPeriodic(ctx, db.ex, spec))
 	}
-	require.NoError(t, flywheel.DeletePeriodic(ctx, executorOf(db), "ping"))
-	require.NoError(t, flywheel.SetPeriodicActive(ctx, executorOf(db), "sync", false))
+	require.NoError(t, flywheel.DeletePeriodic(ctx, db.ex, "ping"))
+	require.NoError(t, flywheel.SetPeriodicActive(ctx, db.ex, "sync", false))
 	deps := specs[3]
 	deps.Every = 12 * time.Hour
 	deps.Queue = "elsewhere"
-	require.NoError(t, flywheel.UpsertPeriodic(ctx, executorOf(db), deps))
+	require.NoError(t, flywheel.UpsertPeriodic(ctx, db.ex, deps))
 	for _, slug := range []string{"legacy", "retired"} {
-		require.NoError(t, flywheel.UpsertPeriodic(ctx, executorOf(db), flywheel.PeriodicSpec{
+		require.NoError(t, flywheel.UpsertPeriodic(ctx, db.ex, flywheel.PeriodicSpec{
 			Slug: slug, Kind: workers.ExecKind, Every: time.Hour, Active: slug == "legacy",
 		}))
 	}
@@ -363,7 +286,7 @@ func TestRunDoctorReportsDeclaredSchedulesAgainstTheDatabase(t *testing.T) {
 	seedDoctorSchedules(t, db, cfg)
 
 	var buf bytes.Buffer
-	require.NoError(t, runDoctor(context.Background(), &buf, "cfg.yaml", cfg, db, cliTestDriver(t, db)))
+	require.NoError(t, runDoctor(context.Background(), &buf, "cfg.yaml", cfg, db.ex, cliTestDriver(t, db.ex)))
 	out := buf.String()
 	assert.Contains(t, out, "  schedules:    4 declared (1 missing, 1 inactive, 1 differs)\n")
 	assert.Contains(t, out, "    - nightly              exec  0 2 * * *\n", "a schedule in sync carries no note")
@@ -394,11 +317,11 @@ func TestRunDoctorReportsSchedulesInSync(t *testing.T) {
 	specs, err := scheduleSpecs(cfg)
 	require.NoError(t, err)
 	for _, spec := range specs {
-		require.NoError(t, flywheel.UpsertPeriodic(ctx, executorOf(db), spec))
+		require.NoError(t, flywheel.UpsertPeriodic(ctx, db.ex, spec))
 	}
 
 	var buf bytes.Buffer
-	require.NoError(t, runDoctor(ctx, &buf, "cfg.yaml", cfg, db, cliTestDriver(t, db)))
+	require.NoError(t, runDoctor(ctx, &buf, "cfg.yaml", cfg, db.ex, cliTestDriver(t, db.ex)))
 	out := buf.String()
 	assert.Contains(t, out, "  schedules:    2 declared, in sync\n"+
 		"    - nightly              exec  0 2 * * *\n"+
@@ -407,7 +330,7 @@ func TestRunDoctorReportsSchedulesInSync(t *testing.T) {
 
 	cfg.Runtime.ScheduleReconcile = Duration(-time.Second)
 	buf.Reset()
-	require.NoError(t, runDoctor(ctx, &buf, "cfg.yaml", cfg, db, cliTestDriver(t, db)))
+	require.NoError(t, runDoctor(ctx, &buf, "cfg.yaml", cfg, db.ex, cliTestDriver(t, db.ex)))
 	assert.Contains(t, buf.String(), "  schedules:    2 declared, in sync; drift repair off\n")
 }
 
@@ -419,7 +342,7 @@ func TestRunDoctorSurfacesAScheduleListFailure(t *testing.T) {
 	failPeriodicReads(t, db)
 
 	var buf bytes.Buffer
-	err := runDoctor(context.Background(), &buf, "cfg.yaml", doctorSchedulesConfig(), db, cliTestDriver(t, db))
+	err := runDoctor(context.Background(), &buf, "cfg.yaml", doctorSchedulesConfig(), db.ex, cliTestDriver(t, db.ex))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "schedule check failed")
 	assert.NotContains(t, buf.String(), "status:")
@@ -489,14 +412,14 @@ func TestRunDoctorRefusesSchedulesServeWouldRefuse(t *testing.T) {
 			}
 
 			var buf bytes.Buffer
-			err := runDoctor(context.Background(), &buf, "cfg.yaml", cfg, db, cliTestDriver(t, db))
+			err := runDoctor(context.Background(), &buf, "cfg.yaml", cfg, db.ex, cliTestDriver(t, db.ex))
 			require.ErrorIs(t, err, flywheel.ErrValidation)
 			assert.Contains(t, err.Error(), `config: `)
 			assert.Contains(t, err.Error(), `periodic "bad"`)
 			assert.NotContains(t, buf.String(), "status:", "an invalid config is not reported OK")
 
 			var tables int64
-			require.NoError(t, db.Raw(`SELECT count(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables).Error)
+			require.NoError(t, db.ex.QueryRow(context.Background(), `SELECT count(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables))
 			assert.Zero(t, tables, "doctor refused before migrating")
 		})
 	}

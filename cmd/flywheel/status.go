@@ -8,9 +8,8 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/spf13/cobra"
-	"gorm.io/gorm"
 )
 
 // statusFailureWindow bounds the "recent failures" section: discarded jobs
@@ -58,16 +57,16 @@ func newStatusCmd(configPath *string) *cobra.Command {
 		Short: "Show queue health, schedules, and recent failures",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, db, _, err := loadAndOpen(*configPath)
+			cfg, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
 			if watch {
-				return runStatusWatch(cmd, db, cfg, interval)
+				return runStatusWatch(cmd, db.ex, cfg, interval)
 			}
-			return renderStatusOnce(cmd.Context(), cmd.OutOrStdout(), db, cfg, asJSON)
+			return renderStatusOnce(cmd.Context(), cmd.OutOrStdout(), db.ex, cfg, asJSON)
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit the combined status as JSON")
@@ -81,7 +80,7 @@ func newStatusCmd(configPath *string) *cobra.Command {
 // detached from cancellation so an in-flight redraw always completes — a Ctrl-C
 // that races the first frame still leaves a full snapshot on screen rather than a
 // blank cleared one. Interruption is honored between frames by the select below.
-func runStatusWatch(cmd *cobra.Command, db *gorm.DB, cfg *Config, interval time.Duration) error {
+func runStatusWatch(cmd *cobra.Command, db flywheel.Executor, cfg *Config, interval time.Duration) error {
 	ctx := cmd.Context()
 	out := cmd.OutOrStdout()
 	ticker := time.NewTicker(interval)
@@ -103,8 +102,8 @@ func runStatusWatch(cmd *cobra.Command, db *gorm.DB, cfg *Config, interval time.
 // renderStatusOnce gathers and writes a single status frame, as JSON or text.
 // "Now" comes from the context Clock so the gauge, the lag, and the failure
 // window all agree, and a test drives them deterministically.
-func renderStatusOnce(ctx context.Context, w io.Writer, db *gorm.DB, cfg *Config, asJSON bool) error {
-	report, err := gatherStatus(ctx, db, cfg, models.ClockFrom(ctx).Now(ctx))
+func renderStatusOnce(ctx context.Context, w io.Writer, db flywheel.Executor, cfg *Config, asJSON bool) error {
+	report, err := gatherStatus(ctx, db, cfg, clock.ClockFrom(ctx).Now(ctx))
 	if err != nil {
 		return err
 	}
@@ -117,20 +116,20 @@ func renderStatusOnce(ctx context.Context, w io.Writer, db *gorm.DB, cfg *Config
 // gatherStatus reads every status input through db: the queue-health gauge, the
 // by-state overview, the schedules, and the recent failures within the window
 // ending at now.
-func gatherStatus(ctx context.Context, db *gorm.DB, cfg *Config, now time.Time) (statusReport, error) {
-	health, err := flywheel.SampleQueueHealth(ctx, executorOf(db))
+func gatherStatus(ctx context.Context, db flywheel.Executor, cfg *Config, now time.Time) (statusReport, error) {
+	health, err := flywheel.SampleQueueHealth(ctx, db)
 	if err != nil {
 		return statusReport{}, err
 	}
-	overview, err := flywheel.Overview(ctx, executorOf(db), flywheel.OverviewParams{})
+	overview, err := flywheel.Overview(ctx, db, flywheel.OverviewParams{})
 	if err != nil {
 		return statusReport{}, err
 	}
-	schedules, err := flywheel.ListPeriodics(ctx, executorOf(db))
+	schedules, err := flywheel.ListPeriodics(ctx, db)
 	if err != nil {
 		return statusReport{}, err
 	}
-	failures, err := flywheel.RecentFailures(ctx, executorOf(db), flywheel.RecentFailuresParams{Since: now.Add(-statusFailureWindow)})
+	failures, err := flywheel.RecentFailures(ctx, db, flywheel.RecentFailuresParams{Since: now.Add(-statusFailureWindow)})
 	if err != nil {
 		return statusReport{}, err
 	}

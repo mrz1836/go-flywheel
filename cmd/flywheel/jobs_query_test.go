@@ -12,7 +12,6 @@ import (
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // nextCursorLine matches the line `jobs ls` prints under a page that has another.
@@ -22,12 +21,12 @@ var nextCursorLine = regexp.MustCompile(`(?m)^next: --cursor (\S+)$`)
 
 // enqueueInState enqueues one job of kind with tags through db and moves it to
 // state, returning its id.
-func enqueueInState(t *testing.T, db *gorm.DB, kind, state string, tags ...string) string {
+func enqueueInState(t *testing.T, db *database, kind, state string, tags ...string) string {
 	t.Helper()
-	id, err := flywheel.Enqueue(context.Background(), flywheel.NewClient(executorOf(db)), kind, []byte(`{}`),
+	id, err := flywheel.Enqueue(context.Background(), flywheel.NewClient(db.ex), kind, []byte(`{}`),
 		flywheel.InsertOpts{Tags: tags})
 	require.NoError(t, err)
-	require.NoError(t, db.Exec(`UPDATE jobs SET state = ? WHERE id = ?`, state, id).Error)
+	mustExec(t, db.ex, `UPDATE jobs SET state = $1 WHERE id = $2`, state, id)
 	return id
 }
 
@@ -37,7 +36,7 @@ func enqueueInState(t *testing.T, db *gorm.DB, kind, state string, tags ...strin
 func TestCLIJobsLsFiltersThroughTheQueryAndPagesByCursor(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
-	db, _ := openCLIConfigDB(t, cfg)
+	db := openCLIConfigDB(t, cfg)
 	ctx := context.Background()
 
 	// Four jobs match --state discarded --state retryable --kind a --tag x; each
@@ -110,7 +109,7 @@ func TestCLIJobsLsFiltersThroughTheQueryAndPagesByCursor(t *testing.T) {
 func TestCLIJobsCountPrintsTheCap(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
-	db, _ := openCLIConfigDB(t, cfg)
+	db := openCLIConfigDB(t, cfg)
 	ctx := context.Background()
 	for range 6 {
 		enqueueInState(t, db, "a", "available")
@@ -141,16 +140,15 @@ func TestCLIJobsCountPrintsTheCap(t *testing.T) {
 
 // failAttempt records attempt n of a job as a failure with class, fingerprint,
 // and message, and makes it the attempt the job names.
-func failAttempt(t *testing.T, db *gorm.DB, jobID string, n int, class, fingerprint, message string) {
+func failAttempt(t *testing.T, db *database, jobID string, n int, class, fingerprint, message string) {
 	t.Helper()
 	at := time.Now().UTC()
-	require.NoError(t, db.Exec(
-		`INSERT INTO job_runs(id, job_id, attempt, kind, queue, executor_class, executor_id, started_at, finished_at, outcome, error_class, error_message, error_fingerprint, superseded, enqueued_children, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	mustExec(t, db.ex, `INSERT INTO job_runs(id, job_id, attempt, kind, queue, executor_class, executor_id, started_at, finished_at, outcome, error_class, error_message, error_fingerprint, superseded, enqueued_children, created_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 		fmt.Sprintf("%s-%d", jobID, n), jobID, n, "a", "default", "", "host", at, at, "error", class, message, fingerprint,
 		false, 0, at,
-	).Error)
-	require.NoError(t, db.Exec(`UPDATE jobs SET attempt = ? WHERE id = ?`, n, jobID).Error)
+	)
+	mustExec(t, db.ex, `UPDATE jobs SET attempt = $1 WHERE id = $2`, n, jobID)
 }
 
 // TestCLIJobsLsFiltersByTheLatestRun proves `jobs ls` and `jobs count` take
@@ -160,7 +158,7 @@ func failAttempt(t *testing.T, db *gorm.DB, jobID string, n int, class, fingerpr
 func TestCLIJobsLsFiltersByTheLatestRun(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
-	db, _ := openCLIConfigDB(t, cfg)
+	db := openCLIConfigDB(t, cfg)
 	ctx := context.Background()
 	const fp, other = "abcdef0123456789", "0123456789abcdef"
 

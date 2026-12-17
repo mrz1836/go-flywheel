@@ -2,111 +2,92 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/glebarez/sqlite"
+	_ "github.com/glebarez/go-sqlite" // the pure-Go SQLite driver, registered as "sqlite"
+	"github.com/jackc/pgx/v5/pgxpool"
 	flywheel "github.com/mrz1836/go-flywheel"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	gormlogger "gorm.io/gorm/logger"
+	"github.com/mrz1836/go-flywheel/pgxexec"
 )
 
-// openDB opens the database the config selects and returns it with the matching
-// flywheel.Driver. A non-empty Postgres DSN wins; otherwise a hardened, WAL-mode
-// SQLite file is opened (single writer, busy-timeout, immediate transactions).
-func openDB(cfg *Config) (*gorm.DB, flywheel.Driver, error) {
-	gcfg := &gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)}
+// database is an open database: the executor the commands hand the library,
+// the driver its runner claims through, the dialect, and how to close the pool
+// under them.
+type database struct {
+	ex      flywheel.Executor
+	driver  flywheel.Driver
+	dialect flywheel.Dialect
+	close   func()
+}
 
+// openDB opens the database the config selects and pings it, so a database
+// that cannot be reached or written fails here, naming it. A non-empty Postgres
+// DSN wins, opened as a pgx pool sized for serve's workers; otherwise a
+// hardened, WAL-mode SQLite file is opened (single writer, busy-timeout,
+// immediate transactions).
+func openDB(cfg *Config) (*database, error) {
+	ctx := context.Background()
 	if cfg.DB.Postgres != "" {
-		gdb, err := gorm.Open(postgres.Open(cfg.DB.Postgres), gcfg)
+		poolCfg, err := postgresPoolConfig(cfg.DB.Postgres, cfg.Runtime.Concurrency)
 		if err != nil {
-			return nil, nil, fmt.Errorf("open postgres: %w", err)
+			return nil, fmt.Errorf("open postgres: %w", err)
 		}
-		return gdb, flywheel.NewPostgresDriver(executorOf(gdb)), nil
+		pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+		if err != nil {
+			return nil, fmt.Errorf("open postgres: %w", err)
+		}
+		if err = pool.Ping(ctx); err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("open postgres: %w", err)
+		}
+		ex := pgxexec.Wrap(pool)
+		return &database{
+			ex: ex, driver: flywheel.NewPostgresDriver(ex), dialect: flywheel.DialectPostgres, close: pool.Close,
+		}, nil
 	}
 
 	path, err := sqlitePath(cfg)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if mkErr := os.MkdirAll(filepath.Dir(path), 0o750); mkErr != nil {
-		return nil, nil, fmt.Errorf("create sqlite dir: %w", mkErr)
+		return nil, fmt.Errorf("create sqlite dir: %w", mkErr)
 	}
-	gdb, err := gorm.Open(sqlite.Open(sqliteDSN(path)), gcfg)
+	sqlDB, err := sql.Open("sqlite", sqliteDSN(path))
 	if err != nil {
-		return nil, nil, fmt.Errorf("open sqlite %s: %w", path, err)
-	}
-	sqlDB, err := gdb.DB()
-	if err != nil {
-		return nil, nil, fmt.Errorf("sqlite handle: %w", err)
+		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
 	}
 	// SQLite is a single writer; one connection serializes writes cleanly and
 	// pairs with the enforced Concurrency 1.
 	sqlDB.SetMaxOpenConns(1)
-	return gdb, flywheel.NewSQLiteDriver(executorOf(gdb)), nil
-}
-
-// executorOf adapts a GORM handle to the executor the library takes: the
-// handle's own connection pool, or the transaction it is in.
-func executorOf(db *gorm.DB) flywheel.Executor {
-	dialect := flywheel.DialectPostgres
-	if db.Name() == "sqlite" {
-		dialect = flywheel.DialectSQLite
+	if err = sqlDB.PingContext(ctx); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
 	}
-	ex := flywheel.WrapSQL(db.Statement.ConnPool, flywheel.WithDialect(dialect))
-	if b, ok := db.Statement.ConnPool.(gorm.ConnPoolBeginner); ok {
-		return &gormPool{Executor: ex, beginner: b, dialect: dialect}
-	}
-	return ex
+	ex := flywheel.WrapSQL(sqlDB)
+	return &database{
+		ex: ex, driver: flywheel.NewSQLiteDriver(ex), dialect: flywheel.DialectSQLite, close: func() { _ = sqlDB.Close() },
+	}, nil
 }
 
-// gormPool is the executor over a GORM connection pool that begins its
-// transactions the way GORM asks rather than the way database/sql does, such
-// as one that records or hooks each statement. WrapSQL runs its statements but
-// cannot begin a transaction on it, so gormPool begins one through the pool,
-// and that transaction's statements pass through the pool's wrapper too.
-type gormPool struct {
-	flywheel.Executor
-
-	beginner gorm.ConnPoolBeginner
-	dialect  flywheel.Dialect
-}
-
-// Dialect implements flywheel.DialectProvider.
-func (p *gormPool) Dialect() flywheel.Dialect { return p.dialect }
-
-// Begin implements flywheel.Beginner.
-func (p *gormPool) Begin(ctx context.Context) (flywheel.TxExecutor, error) {
-	conn, err := p.beginner.BeginTx(ctx, nil)
+// postgresPoolConfig parses dsn into the pool serve runs on. The pool holds at
+// least one connection per worker, plus one for the claim loop and one for the
+// scheduler, so no worker queues for a connection; pgx's default, or a
+// pool_max_conns the DSN sets, is kept when it is larger. pgx caches each
+// statement's plan per connection, as it does by default.
+func postgresPoolConfig(dsn string, concurrency int) (*pgxpool.Config, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse dsn: %w", err)
 	}
-	tx, ok := conn.(gorm.TxCommitter)
-	if !ok {
-		return nil, gorm.ErrInvalidTransaction
-	}
-	return &gormTx{Executor: flywheel.WrapSQL(conn, flywheel.WithDialect(p.dialect)), tx: tx, dialect: p.dialect}, nil
+	cfg.MaxConns = max(cfg.MaxConns, int32(min(concurrency+2, math.MaxInt32))) //nolint:gosec // min bounds it to an int32
+	return cfg, nil
 }
-
-// gormTx is a transaction a gormPool began.
-type gormTx struct {
-	flywheel.Executor
-
-	tx      gorm.TxCommitter
-	dialect flywheel.Dialect
-}
-
-// Dialect implements flywheel.DialectProvider.
-func (t *gormTx) Dialect() flywheel.Dialect { return t.dialect }
-
-// Commit implements flywheel.TxExecutor.
-func (t *gormTx) Commit(context.Context) error { return t.tx.Commit() }
-
-// Rollback implements flywheel.TxExecutor.
-func (t *gormTx) Rollback(context.Context) error { return t.tx.Rollback() }
 
 // sqlitePath resolves the configured SQLite file path, expanding a leading ~ and
 // defaulting to a per-user state file.
@@ -124,8 +105,9 @@ func sqlitePath(cfg *Config) (string, error) {
 
 // sqliteDSN builds the hardened DSN: WAL journaling for concurrent reads, a busy
 // timeout to absorb the brief claim lock, immediate transactions for the
-// serialized claim, and foreign keys on. The pragmas use modernc/glebarez's
-// `_pragma=` query syntax (the pure-Go driver, so the release needs no CGO).
+// serialized claim, and foreign keys on. The pragmas use glebarez/go-sqlite's
+// `_pragma=` query syntax (a pure-Go driver built on modernc.org/sqlite, so the
+// release needs no CGO).
 func sqliteDSN(path string) string {
 	return "file:" + path +
 		"?_pragma=journal_mode(WAL)" +

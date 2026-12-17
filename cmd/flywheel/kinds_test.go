@@ -8,7 +8,7 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -58,12 +58,12 @@ func TestKindsCommandListsThePublishedCatalog(t *testing.T) {
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, dailyKindWorker{})
 	flywheel.Register(reg, welcomeKindWorker{})
-	_, db, _, err := loadAndOpen(cfg)
+	_, db, err := loadAndOpen(cfg)
 	require.NoError(t, err)
 	at := time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)
-	err = flywheel.PublishKindsWithOptions(models.WithClock(ctx, models.NewFixedClock(at)), executorOf(db), reg,
+	err = flywheel.PublishKindsWithOptions(clock.WithClock(ctx, clock.NewFixedClock(at)), db.ex, reg,
 		flywheel.PublishKindsOpts{Publisher: "worker-v1"})
-	closeDB(db)
+	db.close()
 	require.NoError(t, err)
 
 	out, err = runRoot(ctx, "--config", cfg, "kinds")

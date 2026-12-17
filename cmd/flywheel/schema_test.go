@@ -11,7 +11,6 @@ import (
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // schemaFile is one file of flywheel.Migrations: its name and its bytes.
@@ -146,11 +145,12 @@ func TestSchemaDiffCommand(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	cfg := writeCLIConfig(t, t.TempDir(), "")
-	withDB(t, cfg, func(db *gorm.DB) {
+	withDB(t, cfg, func(db *database) {
 		for _, f := range publishedSchemaFiles(t, "sqlite") {
-			require.NoError(t, db.Exec(f.body).Error, f.name)
+			_, err := db.ex.Exec(context.Background(), f.body)
+			require.NoError(t, err, f.name)
 		}
-		require.NoError(t, db.Exec(`ALTER TABLE job_runs DROP COLUMN queue_wait_ms`).Error)
+		mustExec(t, db.ex, `ALTER TABLE job_runs DROP COLUMN queue_wait_ms`)
 	})
 
 	out, err := runRoot(ctx, "--config", cfg, "schema", "diff")
@@ -166,12 +166,12 @@ func TestSchemaDiffCommand(t *testing.T) {
 	assert.True(t, strings.HasSuffix(statements[0], ";"), "a statement a SQL client runs as written")
 	assert.Contains(t, out, "0001_baseline.sql", "the output names the file it reaches")
 
-	withDB(t, cfg, func(db *gorm.DB) { require.NoError(t, flywheel.Migrate(executorOf(db))) })
+	withDB(t, cfg, func(db *database) { require.NoError(t, flywheel.Migrate(db.ex)) })
 	out, err = runRoot(ctx, "--config", cfg, "schema", "diff")
 	require.NoError(t, err)
 	assert.Contains(t, out, "nothing to add")
 
-	withDB(t, cfg, func(db *gorm.DB) { rebuildJobQueues(t, db, "TEXT") })
+	withDB(t, cfg, func(db *database) { rebuildJobQueues(t, db, "TEXT") })
 	_, err = runRoot(ctx, "--config", cfg, "schema", "diff")
 	require.ErrorIs(t, err, flywheel.ErrSchemaIncompatible)
 	assert.Contains(t, err.Error(), "job_queues.max_concurrency")
@@ -179,12 +179,12 @@ func TestSchemaDiffCommand(t *testing.T) {
 
 // withDB opens the database the config at path selects, runs fn on it, and
 // closes it.
-func withDB(t *testing.T, path string, fn func(db *gorm.DB)) {
+func withDB(t *testing.T, path string, fn func(db *database)) {
 	t.Helper()
 	loaded, err := LoadConfig(path)
 	require.NoError(t, err)
-	db, _, err := openDB(loaded)
+	db, err := openDB(loaded)
 	require.NoError(t, err)
-	defer closeDB(db)
+	defer db.close()
 	fn(db)
 }

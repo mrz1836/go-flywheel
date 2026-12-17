@@ -10,9 +10,8 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/spf13/cobra"
-	"gorm.io/gorm"
 )
 
 // errorsMessageWidth is how many characters of a group's normalized message
@@ -43,15 +42,15 @@ func newErrorsCmd(configPath *string) *cobra.Command {
 			if window <= 0 {
 				return fmt.Errorf("invalid --since %q: must be positive", since)
 			}
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
 			ctx := cmd.Context()
-			now := models.ClockFrom(ctx).Now(ctx)
-			return runErrors(ctx, cmd.OutOrStdout(), db, flywheel.ErrorGroupsParams{
+			now := clock.ClockFrom(ctx).Now(ctx)
+			return runErrors(ctx, cmd.OutOrStdout(), db.ex, flywheel.ErrorGroupsParams{
 				From: now.Add(-window), To: now, Kind: kind, Fingerprint: fingerprint, Limit: limit, WithHourly: hourly,
 			}, asJSON)
 		},
@@ -68,8 +67,8 @@ func newErrorsCmd(configPath *string) *cobra.Command {
 // runErrors reads the error groups for p through db and writes them to w, as
 // JSON or a table. A window past what the rollups cover returns
 // ErrStatsNotRolledUp unchanged: its message already names the fix.
-func runErrors(ctx context.Context, w io.Writer, db *gorm.DB, p flywheel.ErrorGroupsParams, asJSON bool) error {
-	res, err := flywheel.ErrorGroups(ctx, executorOf(db), p)
+func runErrors(ctx context.Context, w io.Writer, db flywheel.Executor, p flywheel.ErrorGroupsParams, asJSON bool) error {
+	res, err := flywheel.ErrorGroups(ctx, db, p)
 	if err != nil {
 		return err
 	}

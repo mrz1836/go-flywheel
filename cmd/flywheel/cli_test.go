@@ -145,15 +145,14 @@ func TestCLIPruneDeletesOldFinishedJobs(t *testing.T) {
 	// Seed one old terminal job directly into the daemon's database.
 	loaded, err := LoadConfig(cfg)
 	require.NoError(t, err)
-	db, _, err := openDB(loaded)
+	db, err := openDB(loaded)
 	require.NoError(t, err)
 	old := time.Now().Add(-30 * 24 * time.Hour)
-	require.NoError(t, db.Exec(
-		`INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, finalized_at, executor_class, tags, created_at, updated_at, metadata)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	mustExec(t, db.ex, `INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, finalized_at, executor_class, tags, created_at, updated_at, metadata)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 		"old-done", "exec", "default", "{}", 100, "succeeded", 1, 25, old, old, "", "[]", old, old, "{}",
-	).Error)
-	closeDB(db)
+	)
+	db.close()
 
 	// The stats rollup is on by default and has not run: the prune holds for it
 	// rather than deleting runs it has yet to count.
@@ -185,14 +184,13 @@ func TestCLIPruneHoldsForTheStatsRollup(t *testing.T) {
 		require.NoError(t, err)
 		loaded, err := LoadConfig(cfg)
 		require.NoError(t, err)
-		db, _, err := openDB(loaded)
+		db, err := openDB(loaded)
 		require.NoError(t, err)
-		defer closeDB(db)
-		require.NoError(t, db.Exec(
-			`INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, finalized_at, executor_class, tags, created_at, updated_at, metadata)
-			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		defer db.close()
+		mustExec(t, db.ex, `INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, finalized_at, executor_class, tags, created_at, updated_at, metadata)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 			"old-done", "exec", "default", "{}", 100, "succeeded", 1, 25, old, old, "", "[]", old, old, "{}",
-		).Error)
+		)
 		return loaded
 	}
 
@@ -200,11 +198,11 @@ func TestCLIPruneHoldsForTheStatsRollup(t *testing.T) {
 		t.Parallel()
 		cfg := writeCLIConfig(t, t.TempDir(), "")
 		loaded := seed(t, cfg)
-		db, _, err := openDB(loaded)
+		db, err := openDB(loaded)
 		require.NoError(t, err)
-		_, err = flywheel.RebuildStats(ctx, executorOf(db), flywheel.RebuildOpts{From: old.Add(-time.Hour), To: time.Now()})
+		_, err = flywheel.RebuildStats(ctx, db.ex, flywheel.RebuildOpts{From: old.Add(-time.Hour), To: time.Now()})
 		require.NoError(t, err)
-		closeDB(db)
+		db.close()
 
 		out, err := runRoot(ctx, "--config", cfg, "prune", "--older-than", "14d")
 		require.NoError(t, err)
@@ -290,10 +288,10 @@ func TestCLIMigrateReportsAnUpgradeAndTakesLiveFlags(t *testing.T) {
 	require.NoError(t, err)
 	loaded, err := LoadConfig(cfg)
 	require.NoError(t, err)
-	db, _, err := openDB(loaded)
+	db, err := openDB(loaded)
 	require.NoError(t, err)
-	require.NoError(t, db.Exec(`ALTER TABLE job_runs DROP COLUMN queue_wait_ms`).Error)
-	closeDB(db)
+	mustExec(t, db.ex, `ALTER TABLE job_runs DROP COLUMN queue_wait_ms`)
+	db.close()
 
 	out, err := runRoot(ctx, "--config", cfg, "migrate", "--concurrently", "--lock-timeout", "5s")
 	require.NoError(t, err)
