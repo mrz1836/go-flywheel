@@ -8,8 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // KindRecord is one kind of the published catalog in the job_kinds table: the
@@ -131,7 +129,7 @@ func PublishKindsWithOptions(ctx context.Context, db Executor, reg *Registry, op
 	if len(kinds) == 0 {
 		return nil
 	}
-	now := clock.ClockFrom(ctx).Now(ctx).UTC()
+	now := processNow(ctx).UTC()
 	publisher := opts.Publisher
 	if publisher == "" {
 		publisher = executorIdentity()

@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ctxutil"
 	"github.com/mrz1836/go-foundation/ids"
 )
@@ -1251,7 +1250,7 @@ func (s *starvationTracker) denied(ctx context.Context, r *Runner) {
 		s.firstDeniedAt = time.Time{}
 		return
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	if s.firstDeniedAt.IsZero() {
 		s.firstDeniedAt = now
 		return
@@ -1451,11 +1450,11 @@ func (r *Runner) claimAndDispatch(ctx context.Context, queues []string, reserved
 		r.releasePermits(ctx, grant, grant.N)
 		return 0, nil
 	}
-	claimStart := clock.ClockFrom(ctx).Now(ctx)
+	claimStart := processNow(ctx)
 	batch, err := r.cfg.Driver.Dequeue(
 		ctx, queues, r.cfg.ExecutorClass, r.cfg.ClaimAnyClass, reserved, r.cfg.LeaseDuration,
 	)
-	claimDuration := clock.ClockFrom(ctx).Now(ctx).Sub(claimStart)
+	claimDuration := processNow(ctx).Sub(claimStart)
 	if err != nil {
 		r.pool.release(reserved)
 		r.releasePermits(ctx, grant, grant.N)
@@ -1541,7 +1540,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	defer releasePermit()
 
 	runID := ids.NewID()
-	startedAt := clock.ClockFrom(ctx).Now(ctx)
+	startedAt := processNow(ctx)
 
 	if err := r.cfg.Driver.InsertRunStub(
 		ctx, runID, raw, startedAt, r.cfg.ExecutorClass, r.executorID,
@@ -1633,7 +1632,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	}
 
 	result, workErr := r.runWork(workCtx, entry, in)
-	finishedAt := clock.ClockFrom(ctx).Now(ctx)
+	finishedAt := processNow(ctx)
 
 	result, finalErr := r.settle(workCtx, entry, raw, result, workErr)
 	// Finalize first, then report what was actually persisted. Emitting the
@@ -1653,7 +1652,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 		// here would describe an outcome the database does not hold.
 		return err
 	}
-	finalizeDuration := clock.ClockFrom(ctx).Now(ctx).Sub(finishedAt)
+	finalizeDuration := processNow(ctx).Sub(finishedAt)
 	r.observe(ctx, raw, jobEv, out, finalErr, startedAt, finishedAt, finalizeDuration)
 	return nil
 }
@@ -1678,7 +1677,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 func (r *Runner) finalizeUnknownKind(
 	ctx context.Context, raw RawJob, runID string, ev JobEvent, startedAt time.Time,
 ) error {
-	finishedAt := clock.ClockFrom(ctx).Now(ctx)
+	finishedAt := processNow(ctx)
 	grace := r.unknownKindGrace()
 	delay, deferred := unknownKindDeferral(raw.CreatedAt, finishedAt, raw.Attempt, grace)
 
@@ -1694,7 +1693,7 @@ func (r *Runner) finalizeUnknownKind(
 	if err != nil {
 		return err
 	}
-	finalizeDuration := clock.ClockFrom(ctx).Now(ctx).Sub(finishedAt)
+	finalizeDuration := processNow(ctx).Sub(finishedAt)
 	r.observe(ctx, raw, ev, out, finalErr, startedAt, finishedAt, finalizeDuration)
 	if !out.Superseded {
 		r.logUnknownKind(ctx, raw, deferred, grace, finishedAt)

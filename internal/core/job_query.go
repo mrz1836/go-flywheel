@@ -10,8 +10,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // JobSort is the order QueryJobs lists jobs in. Every sort is broken by the job
@@ -548,7 +546,7 @@ func validateSearchWindow(ctx context.Context, field string, q JobQuery) error {
 	}
 	to := q.CreatedTo
 	if to.IsZero() {
-		to = clock.ClockFrom(ctx).Now(ctx)
+		to = processNow(ctx)
 	}
 	if to.Sub(q.CreatedFrom) > MaxContainmentWindow {
 		return newValidationError(field, "searches a created window wider than 7 days")

@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"strconv"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // RetentionStatusRow is what one retention rule, or the default age, keeps and
@@ -58,7 +56,7 @@ func RetentionStatus(
 	if err := validateRetentionRules(rules); err != nil {
 		return nil, err
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	held, holds, err := statsRetentionCap(ctx, db)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: retention status: %w", err)

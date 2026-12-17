@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/robfig/cron/v3"
 )
 
@@ -55,7 +54,7 @@ func PausePeriodic(ctx context.Context, db Executor, slug string) error {
 	if err != nil {
 		return err
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	err = inTx(ctx, db, func(ex Executor) error {
 		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil || row.PausedAt != nil {
@@ -119,7 +118,7 @@ func ResumePeriodic(ctx context.Context, db Executor, slug string) error {
 	if err != nil {
 		return err
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	err = inTx(ctx, db, func(ex Executor) error {
 		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil || row.PausedAt == nil {
@@ -190,7 +189,7 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 		if len(payload) == 0 {
 			payload = []byte("{}")
 		}
-		now := clock.ClockFrom(ctx).Now(ctx)
+		now := processNow(ctx)
 		// The job joins the definition's transaction.
 		jobID, collided, err := c.insert(ctx, row.Kind, payload, InsertOpts{Exec: ex, Queue: row.Queue, ScheduleAt: &now},
 			insertOrigin{source: InsertSourcePeriodic, periodicSlug: slug})

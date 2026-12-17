@@ -15,7 +15,6 @@ import (
 	"time"
 
 	core "github.com/mrz1836/go-flywheel/internal/core"
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
 )
 
@@ -171,7 +170,7 @@ func (g *registration) checkSchema(ctx context.Context) error {
 
 // start writes the node's row: started and heartbeating now.
 func (g *registration) start(ctx context.Context) {
-	now := clock.ClockFrom(ctx).Now(ctx).UTC()
+	now := core.ProcessNow(ctx).UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.started, g.stopped = true, false
@@ -223,7 +222,7 @@ func (g *registration) run(ctx context.Context) error {
 func (g *registration) beat(ctx context.Context) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	now := clock.ClockFrom(ctx).Now(ctx).UTC()
+	now := core.ProcessNow(ctx).UTC()
 	if !g.inserted {
 		g.insert(ctx, now)
 		return
@@ -250,7 +249,7 @@ func (g *registration) refresh(ctx context.Context) {
 	if !g.started || g.stopped {
 		return
 	}
-	now := clock.ClockFrom(ctx).Now(ctx).UTC()
+	now := core.ProcessNow(ctx).UTC()
 	if !g.inserted {
 		g.insert(writeCtx, now)
 		return
@@ -310,7 +309,7 @@ func (g *registration) prune(ctx context.Context) {
 		return
 	}
 	g.lastPrune = time.Now()
-	cutoff := clock.ClockFrom(ctx).Now(ctx).UTC().Add(-g.retention)
+	cutoff := core.ProcessNow(ctx).UTC().Add(-g.retention)
 	stmt := fmt.Sprintf(pruneNodesSQL, nodePruneBatch)
 	for ctx.Err() == nil {
 		deleted, err := g.db.Exec(ctx, stmt, cutoff, g.id)
@@ -332,7 +331,7 @@ func (g *registration) prune(ctx context.Context) {
 func (g *registration) stop(ctx context.Context) {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
 	defer cancel()
-	now := clock.ClockFrom(ctx).Now(ctx).UTC()
+	now := core.ProcessNow(ctx).UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.stopped = true

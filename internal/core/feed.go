@@ -8,8 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // DefaultFeedSettle is how much of the newest finish log ListRunFinishes holds
@@ -118,7 +116,7 @@ func ListRunFinishes(ctx context.Context, db Executor, p ListRunFinishesParams) 
 	if settle == 0 {
 		settle = DefaultFeedSettle
 	}
-	horizon := clock.ClockFrom(ctx).Now(ctx).Add(-settle).UTC()
+	horizon := processNow(ctx).Add(-settle).UTC()
 	start := feedPos{At: horizon}
 	switch {
 	case p.After != "":

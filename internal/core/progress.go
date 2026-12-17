@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // BatchProgress is the aggregate state of one parent's children, plus the
@@ -60,7 +58,7 @@ type BatchProgress struct {
 // ParentState rather than refusing. A caller distinguishing "unknown parent" from
 // "known parent, no children" checks ParentState against Total.
 func Progress(ctx context.Context, db Executor, parentJobID string) (BatchProgress, error) {
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	bp := BatchProgress{ParentJobID: parentJobID, CountsByState: map[string]int{}}
 	ex := withSQLiteTimes(db)
 

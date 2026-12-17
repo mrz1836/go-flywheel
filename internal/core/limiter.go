@@ -5,7 +5,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
 )
 
@@ -164,7 +163,7 @@ func (b *TokenBucket) Acquire(ctx context.Context, resource string, n int) (Gran
 	if n <= 0 {
 		return Grant{Resource: resource}, nil
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()

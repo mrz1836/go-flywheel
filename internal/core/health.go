@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // QueueHealth is a point-in-time gauge snapshot of the queue: how much work is
@@ -107,7 +105,7 @@ func SampleQueueHealthWithOptions(ctx context.Context, db Executor, opts QueueHe
 	if slices.Contains(opts.Queues, "") {
 		return QueueHealth{}, newValidationError("queues", "must not name an empty queue")
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	qh := QueueHealth{CountsByState: map[string]int64{}, SampledAt: now}
 	ex := withSQLiteTimes(db)
 

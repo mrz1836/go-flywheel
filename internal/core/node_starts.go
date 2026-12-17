@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // defaultNodeStartsLimit is a ListNodeStarts page's size when its Limit is zero.
@@ -102,7 +100,7 @@ func ListNodeStarts(ctx context.Context, db Executor, p NodeStartsParams) (NodeS
 	}
 	until := p.Until
 	if until.IsZero() {
-		until = clock.ClockFrom(ctx).Now(ctx)
+		until = processNow(ctx)
 	}
 
 	ex := withSQLiteTimes(db)

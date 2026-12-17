@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
 )
 
@@ -26,7 +25,7 @@ const defaultPeriodicQueue = "periodic"
 // order agree with time order, across a DST change included. On PostgreSQL the
 // columns are timestamptz and the conversion is a no-op.
 func newRunRow(ctx context.Context, r jobRunRow) (jobRunRow, error) {
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	if r.ID == "" {
 		r.ID = ids.NewID()
 	}
@@ -58,7 +57,7 @@ func newRunRow(ctx context.Context, r jobRunRow) (jobRunRow, error) {
 // and defaults a zero CreatedAt to the context clock's now, in the clock's
 // zone. The insert checks the row with checkPeriodicRow first.
 func newPeriodicRow(ctx context.Context, p jobPeriodicRow) jobPeriodicRow {
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	if p.ID == "" {
 		p.ID = ids.NewID()
 	}
@@ -97,6 +96,6 @@ func checkPeriodicRow(ctx context.Context, p jobPeriodicRow) (jobPeriodicRow, er
 	if len(p.ArgsTemplate) == 0 {
 		p.ArgsTemplate = jsonText("{}")
 	}
-	p.UpdatedAt = clock.ClockFrom(ctx).Now(ctx)
+	p.UpdatedAt = processNow(ctx)
 	return p, nil
 }

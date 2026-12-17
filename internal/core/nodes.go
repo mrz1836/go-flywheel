@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // ErrNodeNotFound is returned by RequestDrain when no node that has not stopped
@@ -127,7 +125,7 @@ func ListNodes(ctx context.Context, db Executor, p ListNodesParams) ([]NodeInfo,
 	if staleAfter <= 0 {
 		staleAfter = defaultNodeStaleAfter
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	ex := withSQLiteTimes(db)
 
 	var a sqlArgs
@@ -268,7 +266,7 @@ func RequestDrain(ctx context.Context, db Executor, nodeID string) error {
 		return newValidationError("node_id", "is required")
 	}
 	err = inTx(ctx, db, func(ex Executor) error {
-		now := clock.ClockFrom(ctx).Now(ctx).UTC()
+		now := processNow(ctx).UTC()
 		changed, err := ex.Exec(ctx, requestDrainSQL, now, nodeID)
 		if err != nil {
 			return err

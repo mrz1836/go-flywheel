@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // defaultReconcileInterval is the cadence of the declared-periodic reconcile when
@@ -263,7 +261,7 @@ func (s *Scheduler) reconcilePeriodics(ctx context.Context, skip map[string]stru
 		exists[slug] = struct{}{}
 	}
 
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	created := 0
 	var errs []error
 	for _, spec := range specs {

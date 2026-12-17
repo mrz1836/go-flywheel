@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
 )
 
@@ -106,7 +105,7 @@ func SeedRun(ctx context.Context, db Executor, seed RunSeed) (string, error) {
 
 	startedAt := seed.StartedAt
 	if startedAt.IsZero() {
-		startedAt = clock.ClockFrom(ctx).Now(ctx)
+		startedAt = processNow(ctx)
 	}
 	outcome := seed.Outcome
 	if outcome == "" {

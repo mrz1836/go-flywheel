@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // RescheduleJob moves a waiting job — available, retryable, scheduled, or
@@ -213,7 +211,7 @@ func controlJob(
 		if !slices.Contains(acts, JobState(job.State)) {
 			return controlMiss(JobState(job.State))
 		}
-		now := clock.ClockFrom(ctx).Now(ctx)
+		now := processNow(ctx)
 		details, changed, err := change(ex, job, now)
 		if err != nil || !changed {
 			return err

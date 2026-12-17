@@ -7,8 +7,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // BulkAction is what BulkJobs does to each job its spec selects. Each action
@@ -362,7 +360,7 @@ func (r *bulkRun) walk(ctx context.Context, db, ex Executor) (BulkResult, error)
 		Skipped: map[BulkSkipReason]int64{}, ByState: map[JobState]int64{}, ByKind: map[string]int64{},
 	}
 	r.cursor = r.spec.After
-	r.now = clock.ClockFrom(ctx).Now(ctx)
+	r.now = processNow(ctx)
 	if err := ctx.Err(); err != nil {
 		return r.stopped(err)
 	}
@@ -682,7 +680,7 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 	if len(change) == 0 {
 		return out, nil
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	moved, err := r.write(ctx, ex, change, ids, now)
 	if err != nil {
 		return bulkApplied{}, err

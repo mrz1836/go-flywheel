@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"sort"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // QueueInfo is one queue's depth, whether an operator has paused it, and its
@@ -60,7 +58,7 @@ func PauseQueue(ctx context.Context, db Executor, queue string) error {
 		return newValidationError("queue", "is required")
 	}
 	err = inTx(ctx, db, func(ex Executor) error {
-		now := clock.ClockFrom(ctx).Now(ctx).UTC()
+		now := processNow(ctx).UTC()
 		if err := insertQueueRow(ctx, ex, queue, now); err != nil {
 			return err
 		}
@@ -106,7 +104,7 @@ func ResumeQueue(ctx context.Context, db Executor, queue string) error {
 		return newValidationError("queue", "is required")
 	}
 	err = inTx(ctx, db, func(ex Executor) error {
-		now := clock.ClockFrom(ctx).Now(ctx).UTC()
+		now := processNow(ctx).UTC()
 		changed, err := updateQueueRow(ctx, ex, queue, "paused_at IS NOT NULL", map[string]any{
 			"paused_at":      nil,
 			"paused_by_type": "",
@@ -167,7 +165,7 @@ func SetQueueConcurrency(ctx context.Context, db Executor, queue string, n *int)
 		return newValidationError("max_concurrency", "must be at least 1")
 	}
 	err = inTx(ctx, db, func(ex Executor) error {
-		now := clock.ClockFrom(ctx).Now(ctx).UTC()
+		now := processNow(ctx).UTC()
 		if n != nil {
 			if err := insertQueueRow(ctx, ex, queue, now); err != nil {
 				return err

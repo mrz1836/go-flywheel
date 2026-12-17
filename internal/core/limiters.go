@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // LimiterInfo is one shared limiter resource's state, read from the tables a
@@ -46,7 +44,7 @@ func ListLimiters(ctx context.Context, db Executor) ([]LimiterInfo, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: ListLimiters: db is nil")
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	ex := withSQLiteTimes(db)
 
 	var a sqlArgs

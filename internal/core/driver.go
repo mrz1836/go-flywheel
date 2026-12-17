@@ -14,7 +14,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/mrz1836/go-foundation/backoff"
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ctxutil"
 	"github.com/mrz1836/go-foundation/ids"
 )
@@ -987,7 +986,7 @@ func (d *baseDriver) RenewLease(
 	ctx context.Context, jobID, leaseToken string, until time.Time,
 ) (bool, error) {
 	ex := withSQLiteTimes(d.db)
-	n, err := ex.Exec(ctx, renewLeaseSQL, until, clock.ClockFrom(ctx).Now(ctx), jobID, leaseToken)
+	n, err := ex.Exec(ctx, renewLeaseSQL, until, processNow(ctx), jobID, leaseToken)
 	if err != nil {
 		return false, fmt.Errorf("jobs: renew lease: %w", err)
 	}
@@ -1040,7 +1039,7 @@ func buildChildRow(
 	if err != nil {
 		return jobRow{}, fmt.Errorf("jobs: build follow-up %q: %w", fu.Kind, err)
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	row := jobRow{
 		ID:            ids.NewID(),
 		CreatedAt:     now,

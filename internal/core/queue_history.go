@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // MaxHistoryPoints is the most buckets QueueDepthHistory returns: a day of
@@ -72,7 +70,7 @@ func QueueDepthHistory(ctx context.Context, db Executor, p QueueHistoryParams) (
 	}
 	from, to := p.From.UTC(), p.To.UTC()
 	if p.To.IsZero() {
-		to = clock.ClockFrom(ctx).Now(ctx).UTC()
+		to = processNow(ctx).UTC()
 	}
 	if !from.Before(to) {
 		return nil, newValidationError("window", "requires From before To")
@@ -210,7 +208,7 @@ func insertQueueSamplesSQL(n int) string {
 // the prune are a statement each, on the connection of the Scheduler's handle,
 // each committed on its own.
 func (s *Scheduler) sampleQueues(ctx context.Context) error {
-	now := clock.ClockFrom(ctx).Now(ctx).UTC()
+	now := processNow(ctx).UTC()
 	depths, err := QueueDepths(ctx, s.db)
 	if err != nil {
 		return err

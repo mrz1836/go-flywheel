@@ -7,8 +7,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // ReplayOpts configures a bulk replay. It embeds RetryOpts, so the budget
@@ -228,7 +226,7 @@ func replay(
 	}
 	stateStrs := stateStrings(states)
 	batchSize := opts.batchSize()
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	// base is the cohort's un-staggered arrival: Delay 0 makes it immediately
 	// claimable, a positive Delay defers it, and a Stagger spreads arrivals from base.
 	base := now.Add(opts.Delay)
@@ -502,7 +500,7 @@ func replayBatch(
 			return e
 		}
 		b.changed = int64(len(replayed))
-		return recordAudit(ctx, ex, actor, clock.ClockFrom(ctx).Now(ctx), replayChanges(replayed, states, opts, audit))
+		return recordAudit(ctx, ex, actor, processNow(ctx), replayChanges(replayed, states, opts, audit))
 	})
 	return b, err
 }

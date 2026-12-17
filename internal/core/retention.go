@@ -6,8 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // defaultRetentionBatchSize is the number of jobs deleted per transaction when
@@ -273,7 +271,7 @@ func DeleteFinishedJobsWithOptions(
 	olderThan = capAt(olderThan)
 	var now time.Time
 	if len(opts.Rules) > 0 {
-		now = clock.ClockFrom(ctx).Now(ctx).In(olderThan.Location())
+		now = processNow(ctx).In(olderThan.Location())
 	}
 	cutoff := retentionCutoff(now, olderThan, opts.Rules, capAt)
 	batchSize := opts.batchSize()

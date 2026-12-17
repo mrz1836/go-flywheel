@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
 )
 
@@ -144,7 +143,7 @@ func (d *postgresDriver) Dequeue(
 	if limit <= 0 || len(queues) == 0 {
 		return nil, nil
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	// One token per claim call, stamped on every row in the batch. See
 	// RawJob.LeaseToken for why per-row generation would buy nothing.
 	token := ids.NewID()

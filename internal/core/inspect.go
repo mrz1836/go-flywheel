@@ -8,8 +8,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // Read-API page defaults, applied when a Limit is not positive.
@@ -160,7 +158,7 @@ func listRunning(
 		return nil, fmt.Errorf("read running jobs: %w", err)
 	}
 
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	out := make([]RunningJob, len(rows))
 	for i := range rows {
 		r := rows[i]
@@ -393,7 +391,7 @@ func SlowRuns(ctx context.Context, db Executor, p SlowRunsParams) ([]JobRunView,
 	limit := readLimit(p.Limit, defaultSlowRunsLimit)
 	since := p.Since
 	if since.IsZero() {
-		since = clock.ClockFrom(ctx).Now(ctx).Add(-defaultSlowRunsWindow)
+		since = processNow(ctx).Add(-defaultSlowRunsWindow)
 	}
 	ex := withSQLiteTimes(db)
 	var a sqlArgs
@@ -445,7 +443,7 @@ func QueueDepths(ctx context.Context, db Executor) ([]QueueDepth, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: QueueDepths: db is nil")
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	ex := withSQLiteTimes(db)
 	depths := map[string]*QueueDepth{}
 	get := func(q string) *QueueDepth {

@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ctxutil"
 	"github.com/mrz1836/go-foundation/ids"
 )
@@ -430,7 +429,7 @@ func (c *Client) stampFor(ctx context.Context, kind string, opts InsertOpts, ori
 // caller's job — so the single insert and the bulk InsertMany path share one row
 // builder and land byte-identical rows.
 func buildRow(ctx context.Context, kind string, payload []byte, opts InsertOpts) jobRow {
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	row := jobRow{
 		ID:            ids.NewID(),
 		CreatedAt:     now,
