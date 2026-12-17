@@ -51,7 +51,7 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *testDB) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			n, err := DeleteFinishedJobsWithOptions(ctx, execOf(db), base.Add(1000*time.Hour), RetentionOpts{MaxBatches: 1})
+			n, err := DeleteFinishedJobsWithOptions(ctx, db, base.Add(1000*time.Hour), RetentionOpts{MaxBatches: 1})
 			if err != nil || n != benchMaintenanceBatch {
 				b.Fatalf("deleted %d: %v", n, err)
 			}
@@ -59,7 +59,7 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *testDB) {
 		b.StopTimer()
 		for _, table := range []string{"jobs", "job_runs", "job_run_finishes", "job_run_logs"} {
 			var left int64
-			if err := gormOf(db).Raw(`SELECT count(*) FROM ` + table).Scan(&left).Error; err != nil || left != 0 {
+			if err := db.QueryRow(ctx, `SELECT count(*) FROM `+table).Scan(&left); err != nil || left != 0 {
 				b.Fatalf("%s holds %d rows after every batch: %v", table, left, err)
 			}
 		}
@@ -71,7 +71,7 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *testDB) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			n, err := DeleteAuditEntriesWithOptions(ctx, execOf(db), base.Add(24*time.Hour), RetentionOpts{MaxBatches: 1})
+			n, err := DeleteAuditEntriesWithOptions(ctx, db, base.Add(24*time.Hour), RetentionOpts{MaxBatches: 1})
 			if err != nil || n != benchMaintenanceBatch {
 				b.Fatalf("deleted %d: %v", n, err)
 			}
@@ -85,7 +85,7 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *testDB) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := range b.N {
-			n, err := rollupHour(ctx, execOf(db), base.Add(time.Duration(i)*time.Hour), rolledAt, false, coverageStep{})
+			n, err := rollupHour(ctx, db, base.Add(time.Duration(i)*time.Hour), rolledAt, false, coverageStep{})
 			if err != nil || n != 1 {
 				b.Fatalf("rolled %d groups: %v", n, err)
 			}
@@ -97,13 +97,13 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *testDB) {
 		seedBenchHourlyRuns(b, db, 3, base)
 		now := base.Add(6 * time.Hour)
 		cfg := rollupConfig{grace: defaultStatsRollupGrace, maxHours: 24, retention: defaultStatsRetention}
-		if _, err := rollupPass(fixedClockCtx(now), execOf(db), now, cfg); err != nil {
+		if _, err := rollupPass(fixedClockCtx(now), db, now, cfg); err != nil {
 			b.Fatal(err)
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			res, err := rollupPass(ctx, execOf(db), now, cfg)
+			res, err := rollupPass(ctx, db, now, cfg)
 			if err != nil || res.Hours != 0 || !res.CaughtUp {
 				b.Fatalf("rolled %d hours, caught up %v: %v", res.Hours, res.CaughtUp, err)
 			}
@@ -118,7 +118,7 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *testDB) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			rows, err := RetentionStatus(statusCtx, execOf(db), 30*24*time.Hour, rules)
+			rows, err := RetentionStatus(statusCtx, db, 30*24*time.Hour, rules)
 			if err != nil || len(rows) != 3 {
 				b.Fatalf("%d rows: %v", len(rows), err)
 			}
@@ -128,13 +128,13 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *testDB) {
 	b.Run("sampleQueues20", func(b *testing.B) {
 		db := open(b)
 		for q := range 20 {
-			if _, err := Enqueue(fixedClockCtx(base), NewClient(execOf(db)), "bench.kind", []byte(`{}`),
+			if _, err := Enqueue(fixedClockCtx(base), NewClient(db), "bench.kind", []byte(`{}`),
 				InsertOpts{Queue: "bench-" + strconv.Itoa(q)}); err != nil {
 				b.Fatal(err)
 			}
 		}
 		s, err := NewSchedulerWithConfig(SchedulerConfig{
-			DB: execOf(db), Client: NewClient(execOf(db)), Driver: noGraceSQLiteDriverOrPostgres(db), QueueSampleInterval: time.Minute,
+			DB: db, Client: NewClient(db), Driver: noGraceSQLiteDriverOrPostgres(db), QueueSampleInterval: time.Minute,
 		})
 		if err != nil {
 			b.Fatal(err)
@@ -156,8 +156,8 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *testDB) {
 
 // noGraceSQLiteDriverOrPostgres is a Driver for db on its own dialect.
 func noGraceSQLiteDriverOrPostgres(db Executor) Driver {
-	if gormOf(db).Name() == "postgres" {
-		return NewPostgresDriver(execOf(db))
+	if dialectOf(db) == DialectPostgres {
+		return NewPostgresDriver(db)
 	}
 	return noGraceSQLiteDriver(db)
 }
@@ -165,7 +165,7 @@ func noGraceSQLiteDriverOrPostgres(db Executor) Driver {
 // benchExec runs one fixture statement, failing the benchmark on an error.
 func benchExec(b *testing.B, db Executor, sql string, args ...any) {
 	b.Helper()
-	if err := gormOf(db).Exec(sql, args...).Error; err != nil {
+	if _, err := db.Exec(context.Background(), sql, args...); err != nil {
 		b.Fatalf("seed: %v\n%s", err, sql)
 	}
 }
@@ -173,7 +173,7 @@ func benchExec(b *testing.B, db Executor, sql string, args ...any) {
 // benchSeries is a row source of n integers from 0, named seq(n), for an
 // INSERT … SELECT: generate_series on PostgreSQL, a recursive CTE on SQLite.
 func benchSeries(db Executor, n int) string {
-	if gormOf(db).Name() == "postgres" {
+	if dialectOf(db) == DialectPostgres {
 		return `(SELECT g AS n FROM generate_series(0, ` + strconv.Itoa(n-1) + `) AS g) AS seq`
 	}
 	return `(WITH RECURSIVE s(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n + 1 < ` + strconv.Itoa(n) +
@@ -183,7 +183,7 @@ func benchSeries(db Executor, n int) string {
 // benchID is the SQL of a fixture id: prefix and the row number, zero-padded so
 // the ids sort in row order.
 func benchID(db Executor, prefix string) string {
-	if gormOf(db).Name() == "postgres" {
+	if dialectOf(db) == DialectPostgres {
 		return `'` + prefix + `' || lpad(seq.n::text, 9, '0')`
 	}
 	return `printf('` + prefix + `%09d', seq.n)`
@@ -193,10 +193,10 @@ func benchID(db Executor, prefix string) string {
 // dialect stores a UTC time (on SQLite, the text the core binds), with the one
 // value it binds.
 func benchTime(db Executor, base time.Time, secs string) (string, any) {
-	if gormOf(db).Name() == "postgres" {
-		return `?::timestamptz + make_interval(secs => ` + secs + `)`, base
+	if dialectOf(db) == DialectPostgres {
+		return `$1::timestamptz + make_interval(secs => ` + secs + `)`, base
 	}
-	return `strftime('%Y-%m-%d %H:%M:%S', ?, '+' || (` + secs + `) || ' seconds') || '+00:00'`,
+	return `strftime('%Y-%m-%d %H:%M:%S', $1, '+' || (` + secs + `) || ' seconds') || '+00:00'`,
 		base.UTC().Format("2006-01-02 15:04:05")
 }
 
@@ -226,7 +226,7 @@ func seedBenchFinishedJobs(b *testing.B, db Executor, n int, at time.Time) {
 func seedBenchAuditEntries(b *testing.B, db Executor, n int, at time.Time) {
 	b.Helper()
 	benchExec(b, db, `INSERT INTO job_audit (id, created_at, target_type, target_id, action, actor_type) `+
-		`SELECT `+benchID(db, "bench-audit-")+`, ?, 'job', 'bench', 'retried', 'system' FROM `+benchSeries(db, n), at)
+		`SELECT `+benchID(db, "bench-audit-")+`, $1, 'job', 'bench', 'retried', 'system' FROM `+benchSeries(db, n), at)
 	analyzeBench(b, db)
 }
 
@@ -255,7 +255,7 @@ func seedBenchHourlyRuns(b *testing.B, db Executor, hours int, base time.Time) {
 // rather than the statement.
 func analyzeBench(b *testing.B, db Executor) {
 	b.Helper()
-	if gormOf(db).Name() == "postgres" {
+	if dialectOf(db) == DialectPostgres {
 		benchExec(b, db, `ANALYZE`)
 	}
 }

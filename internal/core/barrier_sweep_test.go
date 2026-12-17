@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -18,8 +19,9 @@ func crashDiscardBarrierSuite(t *testing.T, db Executor) {
 	s := crashScheduler(t, db, d)
 	ctx := context.Background()
 	parentID := declareBarrierParent(t, d, db, ctx, "child", "finalize", 2)
-	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("parent_job_id = ?", parentID).
-		Update("max_attempts", 1).Error)
+	_, err := db.Exec(ctx, `UPDATE jobs SET max_attempts = $1, updated_at = $2 WHERE parent_job_id = $3 AND deleted_at IS NULL`,
+		1, time.Now(), parentID)
+	require.NoError(t, err)
 
 	finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 	crashed, _ := crashAttempt(t, ctx, d, "default")

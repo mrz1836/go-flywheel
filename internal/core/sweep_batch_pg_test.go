@@ -35,18 +35,19 @@ func TestSweepReclaimsADeepBacklogInBoundedBatchesPostgres(t *testing.T) {
 	const backlog = 200_000
 	seedExpiredLeasesBulkPG(t, db, backlog, now)
 
-	d := NewPostgresDriverWithOptions(execOf(db), DriverOpts{SweepBatchSize: 1000, ReclaimGrace: -1})
+	d := NewPostgresDriverWithOptions(db, DriverOpts{SweepBatchSize: 1000, ReclaimGrace: -1})
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err, "a backlog past the 65,535-parameter limit must still sweep")
 	assert.Equal(t, backlog, reclaimed)
 
 	var running int64
-	require.NoError(t, gormOf(db).Model(&jobRow{}).
-		Where("state = ?", string(StateRunning)).Count(&running).Error)
+	require.NoError(t, db.QueryRow(context.Background(),
+		`SELECT count(*) FROM jobs WHERE state = $1 AND deleted_at IS NULL`, string(StateRunning)).Scan(&running))
 	assert.EqualValues(t, 0, running, "the whole backlog is drained")
 
 	var tokened int64
-	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("lease_token IS NOT NULL").Count(&tokened).Error)
+	require.NoError(t, db.QueryRow(context.Background(),
+		`SELECT count(*) FROM jobs WHERE lease_token IS NOT NULL AND deleted_at IS NULL`).Scan(&tokened))
 	assert.EqualValues(t, 0, tokened, "every reclaimed job released its fence token")
 }
 
@@ -66,8 +67,8 @@ func TestSweepSkipsRowsLockedByAConcurrentSweepPostgres(t *testing.T) {
 	const backlog = 20_000
 	seedExpiredLeasesBulkPG(t, db, backlog, now)
 
-	a := NewPostgresDriverWithOptions(execOf(db), DriverOpts{SweepBatchSize: 500, ReclaimGrace: -1})
-	b := NewPostgresDriverWithOptions(execOf(db), DriverOpts{SweepBatchSize: 500, ReclaimGrace: -1})
+	a := NewPostgresDriverWithOptions(db, DriverOpts{SweepBatchSize: 500, ReclaimGrace: -1})
+	b := NewPostgresDriverWithOptions(db, DriverOpts{SweepBatchSize: 500, ReclaimGrace: -1})
 
 	var wg sync.WaitGroup
 	counts := make([]int, 2)
@@ -95,8 +96,8 @@ func TestSweepSkipsRowsLockedByAConcurrentSweepPostgres(t *testing.T) {
 		"the two sweeps reclaim disjoint sets whose union is the whole backlog")
 
 	var running int64
-	require.NoError(t, gormOf(db).Model(&jobRow{}).
-		Where("state = ?", string(StateRunning)).Count(&running).Error)
+	require.NoError(t, db.QueryRow(context.Background(),
+		`SELECT count(*) FROM jobs WHERE state = $1 AND deleted_at IS NULL`, string(StateRunning)).Scan(&running))
 	assert.EqualValues(t, 0, running, "nothing is left behind by either sweep")
 
 	// Both made progress. A sweep that blocked for the other's whole transaction
@@ -117,7 +118,7 @@ func TestSweepSkipsRowsLockedByAConcurrentSweepPostgres(t *testing.T) {
 func TestFenceSweepClearsTheTokenPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	d := NewPostgresDriverWithOptions(execOf(db), DriverOpts{ReclaimGrace: -1})
+	d := NewPostgresDriverWithOptions(db, DriverOpts{ReclaimGrace: -1})
 	ctx := context.Background()
 
 	seedClaimable(t, db, 1)
@@ -132,8 +133,7 @@ func TestFenceSweepClearsTheTokenPostgres(t *testing.T) {
 	assert.Nil(t, leaseToken(t, db, batch[0].ID), "a reclaimed job holds no token")
 
 	var state string
-	require.NoError(t, gormOf(db).Table("jobs").Select("state").
-		Where("id = ?", batch[0].ID).Scan(&state).Error)
+	require.NoError(t, db.QueryRow(ctx, `SELECT state FROM jobs WHERE id = $1`, batch[0].ID).Scan(&state))
 	assert.Equal(t, string(StateAvailable), state)
 }
 
@@ -149,9 +149,9 @@ func TestSweepLeavesSoftDeletedJobsAlonePostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	seedExpiredLeasesBulkPG(t, db, 3, now)
-	require.NoError(t, gormOf(db).Where("id = ?", "bulk-expired-0").Delete(&jobRow{}).Error)
+	softDeleteJob(t, db, "bulk-expired-0")
 
-	d := NewPostgresDriverWithOptions(execOf(db), DriverOpts{ReclaimGrace: -1})
+	d := NewPostgresDriverWithOptions(db, DriverOpts{ReclaimGrace: -1})
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err)
 	assert.Equal(t, 2, reclaimed, "a soft-deleted running job is not reclaimed")
@@ -161,8 +161,8 @@ func TestSweepLeavesSoftDeletedJobsAlonePostgres(t *testing.T) {
 // started run stubs, generated server-side in slices (execSeriesInSlicesPG says
 // why not one statement per table).
 //
-// A row-at-a-time seed of 200k jobs through GORM would dominate the test's
-// runtime and measure the seeder rather than the sweep.
+// A row-at-a-time seed of 200k jobs would dominate the test's runtime and
+// measure the seeder rather than the sweep.
 func seedExpiredLeasesBulkPG(t *testing.T, db Executor, n int, now time.Time) {
 	t.Helper()
 	expired := now.Add(-time.Hour)

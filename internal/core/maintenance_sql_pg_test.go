@@ -55,9 +55,7 @@ func lockTestHour(offset int) time.Time {
 // and returns its release.
 func holdStatsHourLock(t *testing.T, db Executor, hour time.Time) func() {
 	t.Helper()
-	sqlDB, err := gormOf(db).DB()
-	require.NoError(t, err)
-	conn, err := sqlDB.Conn(t.Context())
+	conn, err := sqlDBOf(t, db).Conn(t.Context())
 	require.NoError(t, err)
 	_, err = conn.ExecContext(t.Context(), `SELECT pg_advisory_lock($1, $2)`, statsLockClass, int32(hour.Unix()/3600)) //nolint:gosec // hours since 1970 fit an int32
 	require.NoError(t, err)
@@ -78,8 +76,8 @@ func holdStatsHourLock(t *testing.T, db Executor, hour time.Time) func() {
 func statsHourLockWaiters(t *testing.T, db Executor, hour time.Time) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, gormOf(db).Raw(`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted `+
-		`AND classid = ? AND objid = ? AND objsubid = 2`, statsLockClass, hour.Unix()/3600).Scan(&n).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' `+
+		`AND NOT granted AND classid = $1 AND objid = $2 AND objsubid = 2`, statsLockClass, hour.Unix()/3600).Scan(&n))
 	return n
 }
 
@@ -98,13 +96,13 @@ func TestRollupHourWaitsForItsHoursLockPostgres(t *testing.T) {
 			ctx := fixedClockCtx(h.Add(3 * time.Hour))
 			release := holdStatsHourLock(t, db, h)
 
-			next, err := rollupHour(ctx, execOf(db), h.Add(time.Hour), h.Add(3*time.Hour), false, coverageStep{})
+			next, err := rollupHour(ctx, db, h.Add(time.Hour), h.Add(3*time.Hour), false, coverageStep{})
 			require.NoError(t, err, "another hour's lock does not stand in the way")
 			assert.Equal(t, 1, next)
 
 			done := make(chan error, 1)
 			go func() {
-				_, err := rollupHour(ctx, execOf(db), h, h.Add(3*time.Hour), false, coverageStep{})
+				_, err := rollupHour(ctx, db, h, h.Add(3*time.Hour), false, coverageStep{})
 				done <- err
 			}()
 			require.Eventually(t, func() bool { return statsHourLockWaiters(t, db, h) == 1 }, 10*time.Second, 10*time.Millisecond,
@@ -143,7 +141,7 @@ func TestConcurrentRollupsOfOneHourAgreePostgres(t *testing.T) {
 				failedRun("lock.mail", h.Add(7*time.Minute)),
 			})
 			ctx := fixedClockCtx(h.Add(3 * time.Hour))
-			_, err := rollupHour(ctx, execOf(db), h, h.Add(2*time.Hour), false, coverageStep{})
+			_, err := rollupHour(ctx, db, h, h.Add(2*time.Hour), false, coverageStep{})
 			require.NoError(t, err)
 			solo, soloGroups := hourStatsRows(t, db, h), hourErrorGroups(t, db, h)
 			require.Len(t, solo, 5)
@@ -153,7 +151,7 @@ func TestConcurrentRollupsOfOneHourAgreePostgres(t *testing.T) {
 			errs := make(chan error, 4)
 			for range 4 {
 				wg.Go(func() {
-					_, err := rollupHour(ctx, execOf(db), h, h.Add(2*time.Hour), false, coverageStep{})
+					_, err := rollupHour(ctx, db, h, h.Add(2*time.Hour), false, coverageStep{})
 					errs <- err
 				})
 			}
