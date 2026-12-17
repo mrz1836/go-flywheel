@@ -181,8 +181,9 @@ that nearly every signature takes. Such a change still ships in a minor release,
 ## Supported versions
 
 - **Go:** the version on `go.mod`'s `go` line, or later.
-- **PostgreSQL:** the major versions the integration suite runs on in CI, 17 and 18
-  (`.github/workflows/integration-postgres.yml`).
+- **PostgreSQL:** the major versions the integration suite runs on in CI, which is 18
+  (`.github/workflows/integration-postgres.yml`). PostgreSQL 17 is deprecated: CI stopped testing it
+  after v0.45.0, v0.46.0's notes announce it, and v0.47.0 removes it from this list.
 - **SQLite:** 3.35 or later, the first with `RETURNING`. An older library is refused with
   `ErrSQLiteTooOld`.
 

@@ -80,14 +80,8 @@ jobs:
   #   ✅ Assert coverage        → prove the exactly-once tests ran rather than skipped
   # ----------------------------------------------------------------------------------
   postgres:
-    name: 🐘 PostgreSQL ${{ matrix.postgres }}
+    name: 🐘 PostgreSQL 18
     runs-on: ubuntu-24.04
-    # Each supported major version runs the whole job on its own runner. fail-fast
-    # stays off so one version's failure never hides the other's result.
-    strategy:
-      fail-fast: false
-      matrix:
-        postgres: ["17", "18"]
     # The integration suite and the short soak share this budget: the soak alone
     # runs for about three minutes, longer under -race on a shared runner.
     timeout-minutes: 30
@@ -97,13 +91,16 @@ jobs:
     # ------------------------------------------------------------------
     # Service container
     #
-    # The image tag follows the matrix, so each leg tests one supported major version.
-    # Swap the tag for a digest pin (postgres@sha256:...) if you want image
-    # immutability too; the cost is a manual bump on every upstream patch release.
+    # One major version, tracked by its floating tag so each patch release is picked
+    # up. docs/COMPATIBILITY.md defines the supported PostgreSQL versions as the ones
+    # this job tests: changing the tag changes that promise, so update both together
+    # (and the job name above). Swap the tag for a digest pin (postgres@sha256:...)
+    # if you want image immutability too; the cost is a manual bump on every upstream
+    # patch release.
     # ------------------------------------------------------------------
     services:
       postgres:
-        image: postgres:${{ matrix.postgres }}-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_USER: flywheel
           POSTGRES_PASSWORD: flywheel
