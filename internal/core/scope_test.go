@@ -25,18 +25,28 @@ func seedChildrenBulk(t testing.TB, db Executor, parent string, count int, state
 			State: string(state), ParentJobID: &p, Args: jsonText("{}"), ScheduledAt: sched,
 		}
 	}
-	// CreateInBatches keeps each INSERT's bind-parameter count under SQLite's ceiling
-	// (jobRow binds ~22 columns per row).
-	require.NoError(t, gormOf(db).CreateInBatches(&rows, 200).Error)
+	insertJobsInOneTx(t, db, rows)
+}
+
+// insertJobsInOneTx inserts rows on db in one transaction, each as createJob
+// writes it, filling each in place.
+func insertJobsInOneTx(t testing.TB, db Executor, rows []jobRow) {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, inTx(ctx, db, func(tx Executor) error {
+		for i := range rows {
+			if err := createJob(ctx, tx, &rows[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}), "insert jobs")
 }
 
 // countChildrenInState counts a parent's children in the given state.
 func countChildrenInState(t testing.TB, db Executor, parent string, state JobState) int64 {
 	t.Helper()
-	var n int64
-	require.NoError(t, gormOf(db).Model(&jobRow{}).
-		Where("parent_job_id = ? AND state = ?", parent, string(state)).Count(&n).Error)
-	return n
+	return countRows(t, db, "jobs WHERE parent_job_id = $1 AND state = $2 AND deleted_at IS NULL", parent, string(state))
 }
 
 // TestCancelByParentGuardsTerminalAndRunning is A3: the charter's own acceptance.
@@ -60,11 +70,11 @@ func TestCancelByParentGuardsTerminalAndRunning(t *testing.T) {
 			ParentJobID: &pid, FinalizedAt: &finalized, Args: jsonText("{}"), ScheduledAt: base,
 		}
 	}
-	require.NoError(t, gormOf(db).CreateInBatches(&succeeded, 200).Error)
+	insertJobsInOneTx(t, db, succeeded)
 	seedChildrenBulk(t, db, p, 100, StateRunning, base)
 	seedChildrenBulk(t, db, p, 500, StateAvailable, base)
 
-	res, err := CancelByParent(ctx, execOf(db), p, ScopeOpts{})
+	res, err := CancelByParent(ctx, db, p, ScopeOpts{})
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 500, res.Changed, "exactly the 500 available children are cancelled")
@@ -76,8 +86,7 @@ func TestCancelByParentGuardsTerminalAndRunning(t *testing.T) {
 	assert.EqualValues(t, 100, countChildrenInState(t, db, p, StateRunning), "no running child was interrupted")
 
 	// No succeeded child's finalized_at was restamped.
-	var s0 jobRow
-	require.NoError(t, gormOf(db).Where("id = ?", "s-0").First(&s0).Error)
+	s0 := loadJob(t, db, "s-0")
 	require.NotNil(t, s0.FinalizedAt)
 	assert.True(t, s0.FinalizedAt.Equal(finalized), "a succeeded child keeps its recorded finalized_at")
 }
@@ -95,7 +104,7 @@ func TestPauseByParentHoldsClaimableChildren(t *testing.T) {
 	seedChild(t, db, "run", p, "leaf", StateRunning, base)
 	seedChild(t, db, "done", p, "leaf", StateSucceeded, base)
 
-	res, err := PauseByParent(ctx, execOf(db), p, ScopeOpts{})
+	res, err := PauseByParent(ctx, db, p, ScopeOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 3, res.Changed, "available, retryable, and scheduled children are held")
 	assert.EqualValues(t, 1, res.SkippedRunning)
@@ -119,13 +128,12 @@ func TestResumeByParentReturnsPausedToAvailable(t *testing.T) {
 	seedChild(t, db, "paused-later", p, "leaf", StatePaused, future)
 	seedChild(t, db, "avail", p, "leaf", StateAvailable, base)
 
-	res, err := ResumeByParent(ctx, execOf(db), p, ScopeOpts{})
+	res, err := ResumeByParent(ctx, db, p, ScopeOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, res.Changed, "only paused children are resumed")
 
 	assert.EqualValues(t, 3, countChildrenInState(t, db, p, StateAvailable), "both paused children joined the one that was available")
-	var later jobRow
-	require.NoError(t, gormOf(db).Where("id = ?", "paused-later").First(&later).Error)
+	later := loadJob(t, db, "paused-later")
 	assert.True(t, later.ScheduledAt.Equal(future),
 		"a child paused while deferred keeps its schedule rather than becoming claimable early")
 }
@@ -139,12 +147,12 @@ func TestPauseThenResumeRoundTrips(t *testing.T) {
 	p := "P"
 	seedChildrenBulk(t, db, p, 5, StateAvailable, base)
 
-	paused, err := PauseByParent(ctx, execOf(db), p, ScopeOpts{})
+	paused, err := PauseByParent(ctx, db, p, ScopeOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 5, paused.Changed)
 	assert.EqualValues(t, 5, countChildrenInState(t, db, p, StatePaused))
 
-	resumed, err := ResumeByParent(ctx, execOf(db), p, ScopeOpts{})
+	resumed, err := ResumeByParent(ctx, db, p, ScopeOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 5, resumed.Changed)
 	assert.EqualValues(t, 5, countChildrenInState(t, db, p, StateAvailable))
@@ -163,7 +171,7 @@ func TestScopeBatchingBoundsEveryTransaction(t *testing.T) {
 	p := "P"
 	seedChildrenBulk(t, db, p, 2500, StateAvailable, time.Now())
 
-	res, err := CancelByParent(ctx, execOf(db), p, ScopeOpts{BatchSize: 1000})
+	res, err := CancelByParent(ctx, db, p, ScopeOpts{BatchSize: 1000})
 	require.NoError(t, err)
 	assert.EqualValues(t, 2500, res.Changed)
 	assert.Equal(t, 3, res.Batches, "2500 children in batches of 1000 is three transactions")
@@ -189,7 +197,7 @@ func TestScopeWithACancelledContextDoesNoWork(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	res, err := CancelByParent(ctx, execOf(db), "P", ScopeOpts{BatchSize: 5})
+	res, err := CancelByParent(ctx, db, "P", ScopeOpts{BatchSize: 5})
 	require.ErrorIs(t, err, context.Canceled)
 	assert.EqualValues(t, 0, res.Changed)
 	assert.Contains(t, err.Error(), "cancelled after 0 changed", "the error names the progress made")
@@ -201,7 +209,7 @@ func TestScopeByParentNoChildrenIsAZeroResult(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 
-	res, err := PauseByParent(ctx, execOf(db), "childless", ScopeOpts{})
+	res, err := PauseByParent(ctx, db, "childless", ScopeOpts{})
 	require.NoError(t, err)
 	assert.Equal(t, ScopeResult{}, res, "a parent with no children yields a zero result, not an error")
 }
@@ -216,7 +224,7 @@ func TestCancelByParentDoesNotCountItsOwnCancellationsAsTerminal(t *testing.T) {
 	ctx := context.Background()
 
 	seedChildrenBulk(t, db, "P", 10, StateAvailable, time.Now())
-	res, err := CancelByParent(ctx, execOf(db), "P", ScopeOpts{})
+	res, err := CancelByParent(ctx, db, "P", ScopeOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 10, res.Changed)
 	assert.EqualValues(t, 0, res.SkippedTerminal, "the rows this cancel just terminated are Changed, not SkippedTerminal")
@@ -241,7 +249,7 @@ func TestScopeByParentSurfacesErrors(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		closeDB(t, db)
-		_, err := CancelByParent(context.Background(), execOf(db), "P", ScopeOpts{})
+		_, err := CancelByParent(context.Background(), db, "P", ScopeOpts{})
 		require.ErrorContains(t, err, "count running")
 	})
 
@@ -252,12 +260,12 @@ func TestScopeByParentSurfacesErrors(t *testing.T) {
 		// terminal count (query 2) fails.
 		var seen atomic.Int32
 		hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-			if sqlVerb(query) == "SELECT" && !isSQLiteVersionProbe(query) && seen.Add(1) == 2 {
+			if sqlVerb(query) == "SELECT" && seen.Add(1) == 2 {
 				return errors.New("terminal count failed")
 			}
 			return nil
 		}})
-		_, err := CancelByParent(context.Background(), execOf(db), "P", ScopeOpts{})
+		_, err := CancelByParent(context.Background(), db, "P", ScopeOpts{})
 		require.ErrorContains(t, err, "count terminal")
 	})
 
@@ -268,12 +276,10 @@ func TestScopeByParentSurfacesErrors(t *testing.T) {
 
 		// The counts are reads and succeed; the batch's UPDATE fails under a
 		// read-only pragma held on the single pinned connection.
-		sqlDB, err := gormOf(db).DB()
-		require.NoError(t, err)
-		sqlDB.SetMaxOpenConns(1)
-		require.NoError(t, gormOf(db).Exec(`PRAGMA query_only = ON`).Error)
+		db.sql.SetMaxOpenConns(1)
+		mustExec(t, db, `PRAGMA query_only = ON`)
 
-		_, err = CancelByParent(context.Background(), execOf(db), "P", ScopeOpts{})
+		_, err := CancelByParent(context.Background(), db, "P", ScopeOpts{})
 		require.ErrorContains(t, err, "cancel by parent", "the batch UPDATE failure is surfaced")
 	})
 }
@@ -290,7 +296,7 @@ func TestScopedBatchThatChangesNothingIsNotCounted(t *testing.T) {
 
 	fired := beforeFirstUpdate(t, db, `UPDATE jobs SET state = 'succeeded' WHERE parent_job_id = 'P'`)
 
-	res, err := CancelByParent(context.Background(), execOf(db), "P", ScopeOpts{})
+	res, err := CancelByParent(context.Background(), db, "P", ScopeOpts{})
 	require.NoError(t, err)
 	require.True(t, fired.Load())
 	assert.Zero(t, res.Changed, "the re-guard leaves the finished children alone")

@@ -56,9 +56,7 @@ func seedControlJob(t testing.TB, db Executor, id string, state JobState, at tim
 // unscopedJobRow reads a whole jobs row, soft-deleted or not.
 func unscopedJobRow(t *testing.T, db Executor, id string) jobRow {
 	t.Helper()
-	var row jobRow
-	require.NoError(t, gormOf(db).Unscoped().Model(&jobRow{}).Where("id = ?", id).First(&row).Error)
-	return row
+	return loadJobIncludingDeleted(t, db, id)
 }
 
 // assertSingleJobControlsRefuseARunningJob runs each single-job control, one
@@ -77,7 +75,7 @@ func assertSingleJobControlsRefuseARunningJob(t *testing.T, db Executor) {
 		t.Run(c.name, func(t *testing.T) {
 			raw, _ := runningJob(t, context.Background(), d, db, "running-"+c.name)
 			before := jobRowByID(t, db, raw.ID)
-			require.ErrorIs(t, c.run(ctx, execOf(db), raw.ID), ErrJobRunning, "a running job is never changed")
+			require.ErrorIs(t, c.run(ctx, db, raw.ID), ErrJobRunning, "a running job is never changed")
 			assert.Equal(t, before, jobRowByID(t, db, raw.ID), "the running job's row is unchanged, column by column")
 			assert.EqualValues(t, 1, runCount(t, db, raw.ID), "the running attempt's run is kept")
 			assert.Empty(t, auditRows(t, db, raw.ID))
@@ -87,18 +85,18 @@ func assertSingleJobControlsRefuseARunningJob(t *testing.T, db Executor) {
 					id := fmt.Sprintf("%s-%s", state, c.name)
 					seedControlJob(t, db, id, state, at)
 					before := jobRowByID(t, db, id)
-					require.ErrorIs(t, c.run(ctx, execOf(db), id), ErrJobTerminal, "a %s job", state)
+					require.ErrorIs(t, c.run(ctx, db, id), ErrJobTerminal, "a %s job", state)
 					assert.Equal(t, before, jobRowByID(t, db, id), "a %s job is unchanged", state)
 					assert.Empty(t, auditRows(t, db, id))
 				}
 			}
 
-			require.ErrorIs(t, c.run(ctx, execOf(db), "no-such-job"), ErrJobNotFound)
+			require.ErrorIs(t, c.run(ctx, db, "no-such-job"), ErrJobNotFound)
 			gone := "soft-deleted-" + c.name
 			seedControlJob(t, db, gone, c.acts, at)
-			require.NoError(t, gormOf(db).Delete(&jobRow{}, "id = ?", gone).Error)
+			softDeleteJob(t, db, gone)
 			before = unscopedJobRow(t, db, gone)
-			require.ErrorIs(t, c.run(ctx, execOf(db), gone), ErrJobNotFound, "a soft-deleted job is not found")
+			require.ErrorIs(t, c.run(ctx, db, gone), ErrJobNotFound, "a soft-deleted job is not found")
 			assert.Equal(t, before, unscopedJobRow(t, db, gone), "the soft-deleted row is left as it was")
 			assert.Empty(t, auditRows(t, db, gone))
 
@@ -107,8 +105,8 @@ func assertSingleJobControlsRefuseARunningJob(t *testing.T, db Executor) {
 			before = jobRowByID(t, db, waiting)
 			for _, bad := range invalidActors() {
 				badCtx := WithActor(context.Background(), bad.actor)
-				assertRefusedActor(t, c.run(badCtx, execOf(db), waiting), bad)
-				assertRefusedActor(t, c.run(badCtx, execOf(db), "no-such-job"), bad)
+				assertRefusedActor(t, c.run(badCtx, db, waiting), bad)
+				assertRefusedActor(t, c.run(badCtx, db, "no-such-job"), bad)
 			}
 			assert.Equal(t, before, jobRowByID(t, db, waiting), "a refused actor changes nothing")
 			assert.Empty(t, auditRows(t, db, waiting))
@@ -139,21 +137,21 @@ func TestDeleteRefusesALiveJob(t *testing.T) {
 		id := "live-" + string(state)
 		seedControlJob(t, db, id, state, at)
 		before := jobRowByID(t, db, id)
-		require.ErrorIs(t, DeleteJob(ctx, execOf(db), id), ErrJobNotTerminal, "a %s job", state)
+		require.ErrorIs(t, DeleteJob(ctx, db, id), ErrJobNotTerminal, "a %s job", state)
 		assert.Equal(t, before, jobRowByID(t, db, id), "a %s job is unchanged", state)
 		assert.Empty(t, auditRows(t, db, id))
 	}
 	assert.EqualError(t, ErrJobNotTerminal, "flywheel: job has not reached a terminal state")
 
 	raw, _ := runningJob(t, context.Background(), driverForTest(t, db), db, "live-running")
-	require.ErrorIs(t, DeleteJob(ctx, execOf(db), raw.ID), ErrJobRunning)
+	require.ErrorIs(t, DeleteJob(ctx, db, raw.ID), ErrJobRunning)
 	assert.Equal(t, string(StateRunning), jobState(t, db, raw.ID))
 	assert.EqualValues(t, 1, runCount(t, db, raw.ID))
 
-	require.ErrorIs(t, DeleteJob(ctx, execOf(db), "no-such-job"), ErrJobNotFound)
+	require.ErrorIs(t, DeleteJob(ctx, db, "no-such-job"), ErrJobNotFound)
 	seedControlJob(t, db, "live-soft-deleted", StateSucceeded, at)
-	require.NoError(t, gormOf(db).Delete(&jobRow{}, "id = ?", "live-soft-deleted").Error)
-	require.ErrorIs(t, DeleteJob(ctx, execOf(db), "live-soft-deleted"), ErrJobNotFound)
+	softDeleteJob(t, db, "live-soft-deleted")
+	require.ErrorIs(t, DeleteJob(ctx, db, "live-soft-deleted"), ErrJobNotFound)
 	assert.Equal(t, string(StateSucceeded), unscopedJobRow(t, db, "live-soft-deleted").State,
 		"a soft-deleted job is not hard-deleted")
 	assert.Zero(t, countRows(t, db, "job_audit"))
@@ -182,27 +180,25 @@ func TestDeleteRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
 				ExecutorID: "x", Outcome: string(OutcomeError), StartedAt: at, FinishedAt: &fin,
 			})
 		}
-		require.NoError(t, RetryJob(clockCtx(ctx, clock.NewFixedClock(at.Add(90*time.Second))), execOf(db), "del-1"))
+		require.NoError(t, RetryJob(clockCtx(ctx, clock.NewFixedClock(at.Add(90*time.Second))), db, "del-1"))
 		for _, id := range []string{"del-1", "del-neighbor"} {
 			fin := at.Add(2 * time.Minute)
 			seedRun(t, db, jobRunRow{
 				ID: id + "-run-2", JobID: id, Attempt: 2, Kind: "report.build", Queue: "default",
 				ExecutorID: "x", Outcome: string(OutcomeError), StartedAt: at, FinishedAt: &fin,
 			})
-			require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", id).Updates(map[string]any{
-				"state": string(StateDiscarded), "attempt": 2, "finalized_at": fin,
-			}).Error)
+			mustExec(t, db, `UPDATE jobs SET state = $1, attempt = $2, finalized_at = $3, updated_at = $4
+				WHERE id = $5 AND deleted_at IS NULL`, string(StateDiscarded), 2, fin, time.Now(), id)
 		}
-		require.NoError(t, gormOf(db).Exec(fmt.Sprintf(finishLogInsert, "job_runs", "")).Error)
+		mustExec(t, db, fmt.Sprintf(finishLogInsert, "job_runs", ""))
 		for _, run := range []string{"del-1-run-1", "del-1-run-2", "del-neighbor-run-1", "del-neighbor-run-2"} {
 			require.Len(t, finishEntries(t, db, run), 1, "the fixture logs %s's finish", run)
 		}
 
 		deletedAt := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
-		require.NoError(t, DeleteJob(clockCtx(ctx, clock.NewFixedClock(deletedAt)), execOf(db), "del-1"))
+		require.NoError(t, DeleteJob(clockCtx(ctx, clock.NewFixedClock(deletedAt)), db, "del-1"))
 
-		var left int64
-		require.NoError(t, gormOf(db).Unscoped().Model(&jobRow{}).Where("id = ?", "del-1").Count(&left).Error)
+		left := countRows(t, db, "jobs WHERE id = $1", "del-1")
 		assert.Zero(t, left, "the job is hard-deleted")
 		assert.Zero(t, runCount(t, db, "del-1"), "both runs are deleted")
 		assert.Empty(t, finishEntries(t, db, "del-1-run-1"), "the first run's finish-log entry is deleted")
@@ -213,7 +209,7 @@ func TestDeleteRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
 		assert.Len(t, finishEntries(t, db, "del-neighbor-run-1"), 1)
 		assert.Len(t, finishEntries(t, db, "del-neighbor-run-2"), 1)
 
-		page, err := ListAudit(context.Background(), execOf(db), ListAuditParams{TargetType: AuditTargetJob, TargetID: "del-1"})
+		page, err := ListAudit(context.Background(), db, ListAuditParams{TargetType: AuditTargetJob, TargetID: "del-1"})
 		require.NoError(t, err)
 		require.Len(t, page.Entries, 2, "the earlier entry is kept, and the delete adds one")
 		deleted, retried := page.Entries[0], page.Entries[1]
@@ -230,17 +226,18 @@ func TestDeleteRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
 	t.Run("a declared barrier goes with the row", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		d := NewSQLiteDriver(execOf(db))
+		d := NewSQLiteDriver(db)
 		ctx := context.Background()
 
 		parent := declareBarrierParent(t, d, db, ctx, "child", "rollup", 1)
 		require.Equal(t, string(StateSucceeded), jobState(t, db, parent))
 		var child jobRow
-		require.NoError(t, gormOf(db).Where("parent_job_id = ?", parent).First(&child).Error)
+		require.NoError(t, db.QueryRow(ctx, `SELECT `+allJobColumns+` FROM jobs
+			WHERE parent_job_id = $1 AND deleted_at IS NULL ORDER BY id LIMIT 1`, parent).Scan(jobRowDest(&child)...))
 
-		require.NoError(t, DeleteJob(ctx, execOf(db), parent))
+		require.NoError(t, DeleteJob(ctx, db, parent))
 		assert.Zero(t, runCount(t, db, parent), "the parent's run is deleted with it")
-		require.NoError(t, CancelJob(ctx, execOf(db), child.ID), "the child's cancel finds no parent")
+		require.NoError(t, CancelJob(ctx, db, child.ID), "the child's cancel finds no parent")
 
 		assert.EqualValues(t, 0, countJobsOfKind(t, db, "rollup"), "no continuation is enqueued")
 		assert.Equal(t, string(StateCancelled), jobState(t, db, child.ID))
@@ -264,7 +261,7 @@ func TestRescheduleMovesOnlyScheduledAt(t *testing.T) {
 		seedControlJob(t, db, id, state, from)
 		before := jobRowByID(t, db, id)
 
-		require.NoError(t, RescheduleJob(ctx, execOf(db), id, to))
+		require.NoError(t, RescheduleJob(ctx, db, id, to))
 		after := jobRowByID(t, db, id)
 		assert.Equal(t, string(state), after.State, "the job keeps its state")
 		assert.True(t, after.ScheduledAt.Equal(to), "scheduled_at is the new time: %s", after.ScheduledAt)
@@ -288,11 +285,11 @@ func TestRescheduleMovesOnlyScheduledAt(t *testing.T) {
 		ID: "resched-later", Kind: "leaf", Queue: "later", State: string(StateAvailable),
 		MaxAttempts: 5, CreatedAt: ahead, UpdatedAt: ahead, ScheduledAt: ahead,
 	})
-	d := NewSQLiteDriver(execOf(db))
+	d := NewSQLiteDriver(db)
 	batch, err := d.Dequeue(context.Background(), []string{"later"}, AnyClass, true, 1, time.Minute)
 	require.NoError(t, err)
 	require.Empty(t, batch, "a job scheduled an hour ahead is not claimable yet")
-	require.NoError(t, RescheduleJob(context.Background(), execOf(db), "resched-later", time.Now().Add(-time.Hour)))
+	require.NoError(t, RescheduleJob(context.Background(), db, "resched-later", time.Now().Add(-time.Hour)))
 	batch, err = d.Dequeue(context.Background(), []string{"later"}, AnyClass, true, 1, time.Minute)
 	require.NoError(t, err)
 	require.Len(t, batch, 1, "rescheduled into the past, the job is claimable at once")
@@ -300,12 +297,12 @@ func TestRescheduleMovesOnlyScheduledAt(t *testing.T) {
 
 	seedControlJob(t, db, "resched-zero", StateAvailable, from)
 	before := jobRowByID(t, db, "resched-zero")
-	err = RescheduleJob(ctx, execOf(db), "resched-zero", time.Time{})
+	err = RescheduleJob(ctx, db, "resched-zero", time.Time{})
 	var ve *ValidationError
 	require.ErrorAs(t, err, &ve)
 	require.ErrorIs(t, err, ErrValidation)
 	assert.Equal(t, "at", ve.Field)
-	require.ErrorAs(t, RescheduleJob(ctx, execOf(db), "no-such-job", time.Time{}), &ve, "refused before the job is read")
+	require.ErrorAs(t, RescheduleJob(ctx, db, "no-such-job", time.Time{}), &ve, "refused before the job is read")
 	assert.Equal(t, before, jobRowByID(t, db, "resched-zero"), "the zero time changes nothing")
 	assert.Empty(t, auditRows(t, db, "resched-zero"))
 }
@@ -326,7 +323,7 @@ func TestSetJobPriorityChangesOnlyThePriority(t *testing.T) {
 		before := jobRowByID(t, db, id)
 		require.Equal(t, 100, before.Priority, "a job's default priority")
 
-		require.NoError(t, SetJobPriority(ctx, execOf(db), id, 5))
+		require.NoError(t, SetJobPriority(ctx, db, id, 5))
 		after := jobRowByID(t, db, id)
 		assert.Equal(t, 5, after.Priority)
 		assert.True(t, after.UpdatedAt.Equal(now), "updated_at is the control's clock reading")
@@ -339,7 +336,7 @@ func TestSetJobPriorityChangesOnlyThePriority(t *testing.T) {
 			auditDetails(t, row))
 
 		later := clockCtx(ctx, clock.NewFixedClock(now.Add(time.Hour)))
-		require.NoError(t, SetJobPriority(later, execOf(db), id, 5), "the same priority")
+		require.NoError(t, SetJobPriority(later, db, id, 5), "the same priority")
 		assert.Equal(t, after, jobRowByID(t, db, id), "the same priority changes nothing, updated_at included")
 		assert.Len(t, auditRows(t, db, id), 1, "and records nothing")
 	}
@@ -347,12 +344,12 @@ func TestSetJobPriorityChangesOnlyThePriority(t *testing.T) {
 	seedControlJob(t, db, "prio-low", StateAvailable, at)
 	before := jobRowByID(t, db, "prio-low")
 	for _, priority := range []int{0, -1} {
-		err := SetJobPriority(ctx, execOf(db), "prio-low", priority)
+		err := SetJobPriority(ctx, db, "prio-low", priority)
 		var ve *ValidationError
 		require.ErrorAs(t, err, &ve, "priority %d", priority)
 		require.ErrorIs(t, err, ErrValidation)
 		assert.Equal(t, "priority", ve.Field)
-		require.ErrorAs(t, SetJobPriority(ctx, execOf(db), "no-such-job", priority), &ve, "refused before the job is read")
+		require.ErrorAs(t, SetJobPriority(ctx, db, "no-such-job", priority), &ve, "refused before the job is read")
 	}
 	assert.Equal(t, before, jobRowByID(t, db, "prio-low"), "a refused priority changes nothing")
 	assert.Empty(t, auditRows(t, db, "prio-low"))
@@ -370,7 +367,7 @@ func TestResumeKeepsScheduledAt(t *testing.T) {
 	seedControlJob(t, db, "resume-1", StatePaused, ahead)
 	before := jobRowByID(t, db, "resume-1")
 
-	require.NoError(t, ResumeJob(ctx, execOf(db), "resume-1"))
+	require.NoError(t, ResumeJob(ctx, db, "resume-1"))
 	after := jobRowByID(t, db, "resume-1")
 	assert.Equal(t, string(StateAvailable), after.State)
 	assert.True(t, after.ScheduledAt.Equal(before.ScheduledAt), "scheduled_at is kept: %s", after.ScheduledAt)
@@ -382,7 +379,7 @@ func TestResumeKeepsScheduledAt(t *testing.T) {
 	assert.Equal(t, string(AuditResumed), row.Action)
 	assert.Equal(t, map[string]any{"from_state": "paused"}, auditDetails(t, row))
 
-	batch, err := NewSQLiteDriver(execOf(db)).Dequeue(context.Background(), []string{"default"}, AnyClass, true, 1, time.Minute)
+	batch, err := NewSQLiteDriver(db).Dequeue(context.Background(), []string{"default"}, AnyClass, true, 1, time.Minute)
 	require.NoError(t, err)
 	assert.Empty(t, batch, "a job resumed an hour before its time is not claimed early")
 }
@@ -404,7 +401,7 @@ func TestPauseAndResumeAreIdempotent(t *testing.T) {
 		seedControlJob(t, db, id, state, at)
 		before := jobRowByID(t, db, id)
 
-		require.NoError(t, PauseJob(ctx, execOf(db), id))
+		require.NoError(t, PauseJob(ctx, db, id))
 		paused := jobRowByID(t, db, id)
 		assert.Equal(t, string(StatePaused), paused.State)
 		assert.True(t, paused.UpdatedAt.Equal(now), "updated_at is the control's clock reading")
@@ -415,22 +412,22 @@ func TestPauseAndResumeAreIdempotent(t *testing.T) {
 		assert.Equal(t, string(AuditPaused), row.Action)
 		assert.Equal(t, map[string]any{"from_state": string(state)}, auditDetails(t, row))
 
-		require.NoError(t, PauseJob(later, execOf(db), id), "pausing a paused job")
+		require.NoError(t, PauseJob(later, db, id), "pausing a paused job")
 		assert.Equal(t, paused, jobRowByID(t, db, id), "a second pause changes nothing, updated_at included")
 		assert.Len(t, auditRows(t, db, id), 1, "and records nothing")
 
 		resumeID := "resume-" + string(state)
 		seedControlJob(t, db, resumeID, state, at)
 		before = jobRowByID(t, db, resumeID)
-		require.NoError(t, ResumeJob(later, execOf(db), resumeID), "resuming a %s job", state)
+		require.NoError(t, ResumeJob(later, db, resumeID), "resuming a %s job", state)
 		assert.Equal(t, before, jobRowByID(t, db, resumeID), "resuming a job that isn't paused changes nothing")
 		assert.Empty(t, auditRows(t, db, resumeID))
 	}
 
 	seedControlJob(t, db, "pause-twice", StatePaused, at)
-	require.NoError(t, ResumeJob(ctx, execOf(db), "pause-twice"))
+	require.NoError(t, ResumeJob(ctx, db, "pause-twice"))
 	resumed := jobRowByID(t, db, "pause-twice")
-	require.NoError(t, ResumeJob(later, execOf(db), "pause-twice"), "resuming a resumed job")
+	require.NoError(t, ResumeJob(later, db, "pause-twice"), "resuming a resumed job")
 	assert.Equal(t, resumed, jobRowByID(t, db, "pause-twice"))
 	assert.Len(t, auditRows(t, db, "pause-twice"), 1)
 }

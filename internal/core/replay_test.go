@@ -34,7 +34,7 @@ func seedTerminalChildrenBulk(
 			ScheduledAt: fin, Attempt: maxAttempts, MaxAttempts: maxAttempts, FinalizedAt: &f,
 		}
 	}
-	require.NoError(t, gormOf(db).CreateInBatches(&rows, 200).Error)
+	insertJobsInOneTx(t, db, rows)
 }
 
 // TestReplayGuardsSucceededWithoutForce is A3: naming StateSucceeded without Force
@@ -48,7 +48,7 @@ func TestReplayGuardsSucceededWithoutForce(t *testing.T) {
 
 	seedTerminalChildrenBulk(t, db, "P", 5, StateSucceeded, 3, base)
 
-	res, err := ReplayByParent(ctx, execOf(db), "P", ReplayOpts{States: []JobState{StateSucceeded}})
+	res, err := ReplayByParent(ctx, db, "P", ReplayOpts{States: []JobState{StateSucceeded}})
 	require.ErrorIs(t, err, ErrJobTerminal)
 	assert.Equal(t, ScopeResult{}, res, "a refused replay reports a zero result")
 	assert.EqualValues(t, 5, countChildrenInState(t, db, "P", StateSucceeded), "the refused replay changed nothing")
@@ -64,7 +64,7 @@ func TestReplayGuardsSucceededWithForce(t *testing.T) {
 
 	seedTerminalChildrenBulk(t, db, "P", 5, StateSucceeded, 3, base)
 
-	res, err := ReplayByParent(ctx, execOf(db), "P", ReplayOpts{
+	res, err := ReplayByParent(ctx, db, "P", ReplayOpts{
 		RetryOpts: RetryOpts{Force: true}, States: []JobState{StateSucceeded},
 	})
 	require.NoError(t, err)
@@ -80,7 +80,7 @@ func TestReplayUnboundedIsRefused(t *testing.T) {
 	ctx := context.Background()
 	seedTerminalChildrenBulk(t, db, "P", 5, StateDiscarded, 3, time.Now().UTC())
 
-	res, err := Replay(ctx, execOf(db), ReplayOpts{})
+	res, err := Replay(ctx, db, ReplayOpts{})
 	require.ErrorIs(t, err, ErrReplayUnbounded)
 	assert.Equal(t, ScopeResult{}, res)
 	assert.EqualValues(t, 5, countChildrenInState(t, db, "P", StateDiscarded), "the refused replay changed nothing")
@@ -103,7 +103,7 @@ func TestReplayByParentAccountsForEveryFinishedOrRunningChild(t *testing.T) {
 	seedChildrenBulk(t, db, p, 10, StateRunning, base)
 	seedChildrenBulk(t, db, p, 15, StateAvailable, base) // neither terminal nor running
 
-	res, err := ReplayByParent(ctx, execOf(db), p, ReplayOpts{RetryOpts: RetryOpts{ResetAttempts: true}})
+	res, err := ReplayByParent(ctx, db, p, ReplayOpts{RetryOpts: RetryOpts{ResetAttempts: true}})
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 300, res.Changed, "only the discarded children are replayed by default")
@@ -138,7 +138,7 @@ func TestReplayByParentDefaultsToDiscardedOnly(t *testing.T) {
 	seedTerminalChildrenBulk(t, db, p, 4, StateDiscarded, 3, base)
 	seedTerminalChildrenBulk(t, db, p, 6, StateSucceeded, 3, base)
 
-	res, err := ReplayByParent(ctx, execOf(db), p, ReplayOpts{})
+	res, err := ReplayByParent(ctx, db, p, ReplayOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 4, res.Changed, "the empty default replays discarded jobs only")
 	assert.EqualValues(t, 6, res.SkippedTerminal)
@@ -171,7 +171,7 @@ func TestReplayFailedSinceWindowsTheCohort(t *testing.T) {
 		})
 	}
 
-	res, err := ReplayByParent(ctx, execOf(db), p, ReplayOpts{FailedSince: base.Add(-time.Hour)})
+	res, err := ReplayByParent(ctx, db, p, ReplayOpts{FailedSince: base.Add(-time.Hour)})
 	require.NoError(t, err)
 	assert.EqualValues(t, 5, res.Changed, "only the failures within the window are replayed")
 	assert.EqualValues(t, 5, countChildrenInState(t, db, p, StateDiscarded), "older failures are left alone")
@@ -197,13 +197,12 @@ func TestReplayKindsBoundsAnUnscopedReplay(t *testing.T) {
 		})
 	}
 
-	res, err := Replay(ctx, execOf(db), ReplayOpts{Kinds: []string{"alpha"}})
+	res, err := Replay(ctx, db, ReplayOpts{Kinds: []string{"alpha"}})
 	require.NoError(t, err)
 	assert.EqualValues(t, 5, res.Changed, "only the alpha kind is replayed")
 
-	var betaDiscarded int64
-	require.NoError(t, gormOf(db).Model(&jobRow{}).
-		Where("kind = ? AND state = ?", "beta", string(StateDiscarded)).Count(&betaDiscarded).Error)
+	betaDiscarded := countRows(t, db, "jobs WHERE kind = $1 AND state = $2 AND deleted_at IS NULL",
+		"beta", string(StateDiscarded))
 	assert.EqualValues(t, 5, betaDiscarded, "the beta kind is untouched")
 }
 
@@ -215,7 +214,7 @@ func TestReplayBatchingBoundsEveryTransaction(t *testing.T) {
 	ctx := context.Background()
 
 	seedTerminalChildrenBulk(t, db, "P", 2500, StateDiscarded, 3, time.Now().UTC())
-	res, err := ReplayByParent(ctx, execOf(db), "P", ReplayOpts{BatchSize: 1000})
+	res, err := ReplayByParent(ctx, db, "P", ReplayOpts{BatchSize: 1000})
 	require.NoError(t, err)
 	assert.EqualValues(t, 2500, res.Changed)
 	assert.Equal(t, 3, res.Batches, "2500 children in batches of 1000 is three transactions")
@@ -239,7 +238,7 @@ func TestReplayWithACancelledContextDoesNoWork(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	res, err := ReplayByParent(ctx, execOf(db), "P", ReplayOpts{BatchSize: 5})
+	res, err := ReplayByParent(ctx, db, "P", ReplayOpts{BatchSize: 5})
 	require.ErrorIs(t, err, context.Canceled)
 	assert.EqualValues(t, 0, res.Changed)
 	assert.Contains(t, err.Error(), "cancelled after 0 changed", "the error names the progress made")
@@ -249,7 +248,7 @@ func TestReplayWithACancelledContextDoesNoWork(t *testing.T) {
 func TestReplayByParentNoMatchIsZeroResult(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	res, err := ReplayByParent(context.Background(), execOf(db), "nobody", ReplayOpts{})
+	res, err := ReplayByParent(context.Background(), db, "nobody", ReplayOpts{})
 	require.NoError(t, err)
 	assert.Equal(t, ScopeResult{}, res, "a parent with no matching children yields a zero result, not an error")
 }
@@ -278,7 +277,7 @@ func assertStaggerDeciles(t *testing.T, db Executor) {
 
 	seedTerminalChildrenBulk(t, db, "P", n, StateDiscarded, 3, base.Add(-time.Hour))
 
-	res, err := ReplayByParent(ctx, execOf(db), "P", ReplayOpts{
+	res, err := ReplayByParent(ctx, db, "P", ReplayOpts{
 		RetryOpts: RetryOpts{ResetAttempts: true}, Stagger: window, BatchSize: 250,
 	})
 	require.NoError(t, err)
@@ -290,8 +289,9 @@ func assertStaggerDeciles(t *testing.T, db Executor) {
 	// that restarted per batch would pile four cohorts into the first 2.5 minutes;
 	// the flat decile counts are what prove it does not.
 	var scheduled []time.Time
-	require.NoError(t, gormOf(db).Model(&jobRow{}).
-		Where("parent_job_id = ?", "P").Pluck("scheduled_at", &scheduled).Error)
+	for _, row := range loadJobs(t, db, "parent_job_id = $1 AND deleted_at IS NULL", "P") {
+		scheduled = append(scheduled, row.ScheduledAt)
+	}
 	require.Len(t, scheduled, n)
 
 	deciles := make([]int, 10)
@@ -322,12 +322,13 @@ func TestStaggerZeroLeavesTheCohortImmediatelyClaimable(t *testing.T) {
 	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	seedTerminalChildrenBulk(t, db, "P", 50, StateDiscarded, 3, base.Add(-time.Hour))
-	_, err := ReplayByParent(ctx, execOf(db), "P", ReplayOpts{})
+	_, err := ReplayByParent(ctx, db, "P", ReplayOpts{})
 	require.NoError(t, err)
 
 	var scheduled []time.Time
-	require.NoError(t, gormOf(db).Model(&jobRow{}).
-		Where("parent_job_id = ?", "P").Pluck("scheduled_at", &scheduled).Error)
+	for _, row := range loadJobs(t, db, "parent_job_id = $1 AND deleted_at IS NULL", "P") {
+		scheduled = append(scheduled, row.ScheduledAt)
+	}
 	for _, s := range scheduled {
 		assert.True(t, s.Equal(base), "every job is immediately claimable at base")
 	}
@@ -353,7 +354,7 @@ func TestReplaySurfacesErrors(t *testing.T) {
 		db := newDB(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		_, err := ReplayByParent(ctx, execOf(db), "P", ReplayOpts{})
+		_, err := ReplayByParent(ctx, db, "P", ReplayOpts{})
 		require.ErrorIs(t, err, context.Canceled)
 		require.ErrorContains(t, err, "cancelled after 0 changed", "the error names the progress made")
 	})
@@ -362,7 +363,7 @@ func TestReplaySurfacesErrors(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		closeDB(t, db)
-		_, err := ReplayByParent(context.Background(), execOf(db), "P", ReplayOpts{})
+		_, err := ReplayByParent(context.Background(), db, "P", ReplayOpts{})
 		require.ErrorContains(t, err, "count running")
 	})
 }
@@ -382,11 +383,11 @@ type replayEntry struct {
 func replayEntries() []replayEntry {
 	return []replayEntry{
 		{name: "ReplayByParent", run: func(ctx context.Context, db Executor, opts ReplayOpts) (ScopeResult, error) {
-			return ReplayByParent(ctx, execOf(db), "P", opts)
+			return ReplayByParent(ctx, db, "P", opts)
 		}},
 		{name: "Replay", run: func(ctx context.Context, db Executor, opts ReplayOpts) (ScopeResult, error) {
 			opts.Kinds = []string{"leaf"}
-			return Replay(ctx, execOf(db), opts)
+			return Replay(ctx, db, opts)
 		}},
 	}
 }
@@ -463,7 +464,7 @@ func assertReplaySkipsAJobWhoseActiveKeyIsHeld(t *testing.T, db Executor, e repl
 		seedKeyedJob(t, db, "P-"+string(s), "leaf", "P", StateDiscarded, "K-"+string(s))
 	}
 	seedKeyedJob(t, db, "Q-deleted", "other", "Q", StateAvailable, "K-deleted")
-	require.NoError(t, gormOf(db).Delete(&jobRow{ID: "Q-deleted"}).Error)
+	softDeleteJob(t, db, "Q-deleted")
 	seedKeyedJob(t, db, "P-deleted", "leaf", "P", StateDiscarded, "K-deleted")
 	seedKeyedJob(t, db, "Q-succeeded", "other", "Q", StateSucceeded, "K-free")
 	seedKeyedJob(t, db, "P-free", "leaf", "P", StateDiscarded, "K-free")
@@ -604,8 +605,8 @@ func assertReplayWindowsAKeyedCohort(t *testing.T, db Executor, e replayEntry) {
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Second)
 	seedKeyedJob(t, db, "P-a0", "leaf", "P", StateDiscarded, "A")
-	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", "P-a0").
-		Update("finalized_at", now.Add(-3*time.Hour)).Error)
+	mustExec(t, db, `UPDATE jobs SET finalized_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`,
+		now.Add(-3*time.Hour), time.Now(), "P-a0")
 	seedKeyedJob(t, db, "P-a1", "leaf", "P", StateDiscarded, "A")
 	seedKeyedJob(t, db, "P-a2", "leaf", "P", StateDiscarded, "A")
 	seedKeyedJob(t, db, "Q-holder", "other", "Q", StateRunning, "H")
@@ -661,8 +662,7 @@ func assertStaggerKeepsSlotsAcrossActiveKeySkips(t *testing.T, db Executor, e re
 	assert.EqualValues(t, n-10, res.Changed)
 	assert.EqualValues(t, 10, res.SkippedActiveKey)
 
-	var rows []jobRow
-	require.NoError(t, gormOf(db).Where("parent_job_id = ?", "P").Order("id").Find(&rows).Error)
+	rows := loadJobs(t, db, "parent_job_id = $1 AND deleted_at IS NULL ORDER BY id", "P")
 	require.Len(t, rows, n)
 	for i, row := range rows {
 		if i%10 == 9 {
@@ -695,7 +695,7 @@ func assertReplayUpdateRechecksTheActiveKey(t *testing.T, db Executor) {
 
 	fired := beforeFirstUpdate(t, db, `UPDATE jobs SET state = 'available', finalized_at = NULL WHERE id = 'Q-1'`)
 
-	res, err := ReplayByParent(context.Background(), execOf(db), "P", ReplayOpts{})
+	res, err := ReplayByParent(context.Background(), db, "P", ReplayOpts{})
 	require.NoError(t, err, "the guard skips the job rather than failing the batch")
 	require.True(t, fired.Load())
 	assert.EqualValues(t, 1, res.Changed, "only the unkeyed job goes live")
@@ -765,7 +765,7 @@ func assertReplayRetriesALostKeyRace(t *testing.T, db Executor) {
 	seedTerminalChildrenBulk(t, db, "P", 5, StateDiscarded, 3, time.Now().UTC())
 	updates := loseKeyRaces(t, db, func(attempt int32) bool { return attempt == 1 })
 
-	res, err := ReplayByParent(context.Background(), execOf(db), "P", ReplayOpts{})
+	res, err := ReplayByParent(context.Background(), db, "P", ReplayOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, updates.Load(), "the batch ran again once")
 	assert.EqualValues(t, 5, res.Changed)
@@ -782,7 +782,7 @@ func assertReplayStopsRetryingALostKeyRace(t *testing.T, db Executor) {
 	seedTerminalChildrenBulk(t, db, "P", 5, StateDiscarded, 3, time.Now().UTC())
 	updates := loseKeyRaces(t, db, func(int32) bool { return true })
 
-	res, err := ReplayByParent(context.Background(), execOf(db), "P", ReplayOpts{})
+	res, err := ReplayByParent(context.Background(), db, "P", ReplayOpts{})
 	require.Error(t, err)
 	assert.True(t, isUniqueViolation(err), "the last lost race is returned: %v", err)
 	assert.True(t, isUniqueViolation(err), "the driver's own error: %v", err)
@@ -856,7 +856,7 @@ func TestReplayResetsTheRaceBudgetPerBatch(t *testing.T) {
 		return attempt <= replayBatchRetries || attempt == replayBatchRetries+2
 	})
 
-	res, err := ReplayByParent(context.Background(), execOf(db), "P", ReplayOpts{BatchSize: 1})
+	res, err := ReplayByParent(context.Background(), db, "P", ReplayOpts{BatchSize: 1})
 	require.NoError(t, err, "the second batch starts with a fresh budget")
 	assert.EqualValues(t, replayBatchRetries+3, updates.Load(), "every failed UPDATE ran again")
 	assert.EqualValues(t, 2, res.Changed)
@@ -903,7 +903,7 @@ func TestReplayHolderLookupReachesTheActiveKeyIndexSQLite(t *testing.T) {
 	seedKeyedJob(t, db, "P-1", "leaf", "P", StateDiscarded, "K")
 	issued := recordHolderLookups(t, db)
 
-	_, err := ReplayByParent(context.Background(), execOf(db), "P", ReplayOpts{})
+	_, err := ReplayByParent(context.Background(), db, "P", ReplayOpts{})
 	require.NoError(t, err)
 	require.Len(t, *issued, 2, "the batch's SELECT and its UPDATE carry the holder lookup")
 	for _, st := range *issued {

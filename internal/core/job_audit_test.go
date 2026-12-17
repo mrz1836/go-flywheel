@@ -19,9 +19,7 @@ import (
 // first, so the control tests prove the writer without depending on ListAudit.
 func auditRows(t testing.TB, db Executor, targetID string) []jobAuditRow {
 	t.Helper()
-	var rows []jobAuditRow
-	require.NoError(t, gormOf(db).Where("target_id = ?", targetID).Order("created_at, id").Find(&rows).Error)
-	return rows
+	return loadAudits(t, db, "target_id = $1 ORDER BY created_at, id", targetID)
 }
 
 // onlyAuditRow reads targetID's one job_audit row, failing unless there is
@@ -107,7 +105,7 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db Executor) {
 
 	t.Run("RetryJob", func(t *testing.T) {
 		seedJob(t, db, jobRow{ID: "retry-1", Kind: "leaf", State: string(StateRetryable), ScheduledAt: now})
-		require.NoError(t, RetryJob(ctx, execOf(db), "retry-1"))
+		require.NoError(t, RetryJob(ctx, db, "retry-1"))
 		row := onlyAuditRow(t, db, "retry-1")
 		assert.Equal(t, string(AuditRetried), row.Action)
 		assert.Equal(t, retryKeys(StateRetryable, false, false, false, 0, 0), auditDetails(t, row))
@@ -115,7 +113,7 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db Executor) {
 
 	t.Run("RetryJobWithOptions", func(t *testing.T) {
 		seedJob(t, db, jobRow{ID: "retry-running", Kind: "leaf", State: string(StateRunning), Attempt: 1, ScheduledAt: now})
-		require.NoError(t, RetryJobWithOptions(ctx, execOf(db), "retry-running", RetryOpts{AllowRunning: true}))
+		require.NoError(t, RetryJobWithOptions(ctx, db, "retry-running", RetryOpts{AllowRunning: true}))
 		row := onlyAuditRow(t, db, "retry-running")
 		assert.Equal(t, string(AuditRetried), row.Action)
 		assert.Equal(t, retryKeys(StateRunning, false, true, false, 0, 0), auditDetails(t, row))
@@ -125,7 +123,7 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db Executor) {
 			ID: "retry-discarded", Kind: "leaf", State: string(StateDiscarded),
 			Attempt: 3, MaxAttempts: 3, ScheduledAt: now, FinalizedAt: &fin,
 		})
-		require.NoError(t, RetryJobWithOptions(ctx, execOf(db), "retry-discarded", RetryOpts{
+		require.NoError(t, RetryJobWithOptions(ctx, db, "retry-discarded", RetryOpts{
 			Force: true, ResetAttempts: true, Budget: 3, Delay: 90 * time.Second,
 		}))
 		row = onlyAuditRow(t, db, "retry-discarded")
@@ -134,7 +132,7 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db Executor) {
 
 	t.Run("CancelJob", func(t *testing.T) {
 		seedJob(t, db, jobRow{ID: "cancel-1", Kind: "leaf", State: string(StateAvailable), ScheduledAt: now})
-		require.NoError(t, CancelJob(ctx, execOf(db), "cancel-1"))
+		require.NoError(t, CancelJob(ctx, db, "cancel-1"))
 		row := onlyAuditRow(t, db, "cancel-1")
 		assert.Equal(t, string(AuditTargetJob), row.TargetType)
 		assert.Equal(t, "cancel-1", row.TargetID)
@@ -143,14 +141,14 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db Executor) {
 			Type: ActorType(row.ActorType), ID: row.ActorID, Reason: row.Reason, Source: row.Source, RequestID: row.RequestID,
 		}, "the actor's five values, exactly")
 		assert.True(t, row.CreatedAt.Equal(at), "stamped with the control's clock reading: %s", row.CreatedAt)
-		if gormOf(db).Name() == "sqlite" {
+		if dialectOf(db) == DialectSQLite {
 			_, offset := row.CreatedAt.Zone()
 			assert.Zero(t, offset, "stored in UTC, so SQLite's text comparison stays a time comparison")
 		}
 		assert.Equal(t, map[string]any{"from_state": "available", "was_running": false}, auditDetails(t, row))
 
 		seedJob(t, db, jobRow{ID: "cancel-running", Kind: "leaf", State: string(StateRunning), Attempt: 1, ScheduledAt: now})
-		require.NoError(t, CancelJob(ctx, execOf(db), "cancel-running"))
+		require.NoError(t, CancelJob(ctx, db, "cancel-running"))
 		row = onlyAuditRow(t, db, "cancel-running")
 		assert.Equal(t, map[string]any{"from_state": "running", "was_running": true}, auditDetails(t, row))
 	})
@@ -158,7 +156,7 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db Executor) {
 	scoped := map[string]any{"via": "parent"}
 	t.Run("PauseByParent", func(t *testing.T) {
 		seedScopedFamily(t, db, "pause-p", StateAvailable)
-		res, err := PauseByParent(ctx, execOf(db), "pause-p", ScopeOpts{BatchSize: 2})
+		res, err := PauseByParent(ctx, db, "pause-p", ScopeOpts{BatchSize: 2})
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, res.Changed)
 		assertScopedEntries(t, db, "pause-p", AuditPaused,
@@ -167,7 +165,7 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db Executor) {
 
 	t.Run("ResumeByParent", func(t *testing.T) {
 		seedScopedFamily(t, db, "resume-p", StatePaused)
-		res, err := ResumeByParent(ctx, execOf(db), "resume-p", ScopeOpts{BatchSize: 2})
+		res, err := ResumeByParent(ctx, db, "resume-p", ScopeOpts{BatchSize: 2})
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, res.Changed)
 		assertScopedEntries(t, db, "resume-p", AuditResumed,
@@ -176,7 +174,7 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db Executor) {
 
 	t.Run("CancelByParent", func(t *testing.T) {
 		seedScopedFamily(t, db, "cancel-p", StateAvailable)
-		res, err := CancelByParent(ctx, execOf(db), "cancel-p", ScopeOpts{BatchSize: 2})
+		res, err := CancelByParent(ctx, db, "cancel-p", ScopeOpts{BatchSize: 2})
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, res.Changed)
 		assertScopedEntries(t, db, "cancel-p", AuditCancelled, withKeys(scoped, map[string]any{
@@ -193,7 +191,7 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db Executor) {
 		seedKeyedJob(t, db, "replay-p-2", "replay.parent", "replay-p", StateDiscarded, "replay-p-key")
 		seedKeyedJob(t, db, "replay-p-3", "replay.parent", "replay-p", StateDiscarded, "")
 		seedKeyedJob(t, db, "replay-p-4", "replay.parent", "replay-p", StateDiscarded, "")
-		res, err := ReplayByParent(ctx, execOf(db), "replay-p", replayOpts)
+		res, err := ReplayByParent(ctx, db, "replay-p", replayOpts)
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, res.Changed)
 		assert.EqualValues(t, 1, res.SkippedActiveKey)
@@ -213,7 +211,7 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db Executor) {
 		seedKeyedJob(t, db, "replay-k-4", "replay.kind", "replay-k", StateDiscarded, "")
 		opts := replayOpts
 		opts.Kinds = []string{"replay.kind"}
-		res, err := Replay(ctx, execOf(db), opts)
+		res, err := Replay(ctx, db, opts)
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, res.Changed)
 		for _, id := range []string{"replay-k-1", "replay-k-3", "replay-k-4"} {
@@ -225,12 +223,12 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db Executor) {
 	})
 
 	t.Run("SetPeriodicActive", func(t *testing.T) {
-		require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{
+		require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{
 			Slug: "nightly-report", Kind: "report", Every: time.Hour, Active: true,
 		}))
 		for i, active := range []bool{false, false, true} {
 			step := clockCtx(ctx, clock.NewFixedClock(at.Add(time.Duration(i+1)*time.Minute)))
-			require.NoError(t, SetPeriodicActive(step, execOf(db), "nightly-report", active))
+			require.NoError(t, SetPeriodicActive(step, db, "nightly-report", active))
 		}
 		rows := auditRows(t, db, "nightly-report")
 		require.Len(t, rows, 2, "only a flip is recorded")
@@ -244,10 +242,10 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db Executor) {
 	})
 
 	t.Run("DeletePeriodic", func(t *testing.T) {
-		require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{
+		require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{
 			Slug: "weekly-report", Kind: "report", Every: time.Hour, Active: true,
 		}))
-		require.NoError(t, DeletePeriodic(ctx, execOf(db), "weekly-report"))
+		require.NoError(t, DeletePeriodic(ctx, db, "weekly-report"))
 		row := onlyAuditRow(t, db, "weekly-report")
 		assert.Equal(t, string(AuditTargetPeriodic), row.TargetType)
 		assert.Equal(t, string(AuditDeleted), row.Action)
@@ -266,15 +264,15 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db Executor) {
 		for name, control := range map[string]func(context.Context, Executor, string, ScopeOpts) (ScopeResult, error){
 			"PauseByParent": PauseByParent, "ResumeByParent": ResumeByParent, "CancelByParent": CancelByParent,
 		} {
-			res, err := control(quiet, execOf(db), "idle-p", ScopeOpts{})
+			res, err := control(quiet, db, "idle-p", ScopeOpts{})
 			require.NoError(t, err, name)
 			assert.Zero(t, res.Changed, name)
 		}
-		res, err := ReplayByParent(quiet, execOf(db), "idle-p", ReplayOpts{})
+		res, err := ReplayByParent(quiet, db, "idle-p", ReplayOpts{})
 		require.NoError(t, err)
 		assert.Zero(t, res.Changed)
-		require.NoError(t, UpsertPeriodic(quiet, execOf(db), PeriodicSpec{Slug: "idle-sched", Kind: "report", Every: time.Hour, Active: true}))
-		require.NoError(t, SetPeriodicActive(quiet, execOf(db), "idle-sched", true), "already active")
+		require.NoError(t, UpsertPeriodic(quiet, db, PeriodicSpec{Slug: "idle-sched", Kind: "report", Every: time.Hour, Active: true}))
+		require.NoError(t, SetPeriodicActive(quiet, db, "idle-sched", true), "already active")
 
 		assert.Equal(t, before, countRows(t, db, "job_audit"), "a call that changes nothing records nothing")
 		assert.Zero(t, hooked.Load(), "and runs no hook")
@@ -302,7 +300,7 @@ func TestABatchRecordsOnlyTheJobsItChanged(t *testing.T) {
 		seedChildrenBulk(t, db, "P", 3, StateAvailable, time.Now().UTC())
 		fired := beforeFirstUpdate(t, db, `UPDATE jobs SET state = 'succeeded' WHERE parent_job_id = 'P'`)
 
-		res, err := CancelByParent(context.Background(), execOf(db), "P", ScopeOpts{})
+		res, err := CancelByParent(context.Background(), db, "P", ScopeOpts{})
 		require.NoError(t, err)
 		require.True(t, fired.Load())
 		assert.Zero(t, res.Changed)
@@ -315,7 +313,7 @@ func TestABatchRecordsOnlyTheJobsItChanged(t *testing.T) {
 		seedChildrenBulk(t, db, "Q", 3, StateAvailable, time.Now().UTC())
 		fired := beforeFirstUpdate(t, db, `UPDATE jobs SET state = 'succeeded' WHERE id = 'Q-available-1'`)
 
-		res, err := CancelByParent(context.Background(), execOf(db), "Q", ScopeOpts{})
+		res, err := CancelByParent(context.Background(), db, "Q", ScopeOpts{})
 		require.NoError(t, err)
 		require.True(t, fired.Load())
 		assert.EqualValues(t, 2, res.Changed)
@@ -337,17 +335,17 @@ func TestABatchRecordsOnlyTheJobsItChanged(t *testing.T) {
 
 		seedChild(t, db, "T-1", "T", "leaf", StateSucceeded, now)
 		seedChild(t, db, "T-2", "T", "leaf", StateDiscarded, now)
-		res, err := CancelByParent(ctx, execOf(db), "T", ScopeOpts{})
+		res, err := CancelByParent(ctx, db, "T", ScopeOpts{})
 		require.NoError(t, err)
 		assert.Zero(t, res.Changed, "every child is terminal")
 
 		fin := now.Add(-time.Minute)
 		seedJob(t, db, jobRow{ID: "done-1", Kind: "leaf", State: string(StateSucceeded), ScheduledAt: now, FinalizedAt: &fin})
-		require.ErrorIs(t, RetryJob(ctx, execOf(db), "done-1"), ErrJobTerminal)
+		require.ErrorIs(t, RetryJob(ctx, db, "done-1"), ErrJobTerminal)
 
 		seedKeyedJob(t, db, "held-old", "leaf", "H", StateDiscarded, "held-key")
 		seedKeyedJob(t, db, "held-new", "leaf", "H", StateAvailable, "held-key")
-		err = RetryJobWithOptions(ctx, execOf(db), "held-old", RetryOpts{Force: true})
+		err = RetryJobWithOptions(ctx, db, "held-old", RetryOpts{Force: true})
 		var held *AlreadyEnqueuedError
 		require.ErrorAs(t, err, &held, "a newer live job holds the key")
 
@@ -368,9 +366,9 @@ func TestARolledBackControlLeavesNoEntry(t *testing.T) {
 	ctx := WithActor(context.Background(), auditOperator)
 
 	errRollback := errors.New("the caller rolls back")
-	err := inTx(context.Background(), execOf(db), func(tx Executor) error {
-		require.NoError(t, CancelJob(ctx, execOf(tx), "rb-cancel"))
-		require.NoError(t, RetryJob(ctx, execOf(tx), "rb-retry"))
+	err := inTx(context.Background(), db, func(tx Executor) error {
+		require.NoError(t, CancelJob(ctx, tx, "rb-cancel"))
+		require.NoError(t, RetryJob(ctx, tx, "rb-retry"))
 		assert.EqualValues(t, 2, countRows(t, tx, "job_audit"), "both entries are on the caller's transaction")
 		return errRollback
 	})
@@ -397,7 +395,7 @@ func TestAuditHookErrorRollsBackTheControl(t *testing.T) {
 			return errHook
 		})
 
-		err := CancelJob(ctx, execOf(db), "hook-1")
+		err := CancelJob(ctx, db, "hook-1")
 		require.ErrorIs(t, err, errHook)
 		assert.Equal(t, string(StateAvailable), jobState(t, db, "hook-1"), "the cancel rolled back")
 		assert.Zero(t, countRows(t, db, "job_audit"), "and its entry with it")
@@ -416,7 +414,7 @@ func TestAuditHookErrorRollsBackTheControl(t *testing.T) {
 			return nil
 		})
 
-		res, err := CancelByParent(ctx, execOf(db), "HB", ScopeOpts{BatchSize: 2})
+		res, err := CancelByParent(ctx, db, "HB", ScopeOpts{BatchSize: 2})
 		require.ErrorIs(t, err, errHook)
 		assert.EqualValues(t, 2, res.Changed, "the first batch committed")
 		assert.EqualValues(t, 2, countChildrenInState(t, db, "HB", StateCancelled))
@@ -427,7 +425,7 @@ func TestAuditHookErrorRollsBackTheControl(t *testing.T) {
 	t.Run("HostRow", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		require.NoError(t, gormOf(db).Exec(`CREATE TABLE host_audit (id text PRIMARY KEY, entry_id text NOT NULL)`).Error)
+		mustExec(t, db, `CREATE TABLE host_audit (id text PRIMARY KEY, entry_id text NOT NULL)`)
 		now := time.Now().UTC()
 		seedJob(t, db, jobRow{ID: "host-ok", Kind: "leaf", State: string(StateAvailable), ScheduledAt: now})
 		seedJob(t, db, jobRow{ID: "host-fail", Kind: "leaf", State: string(StateAvailable), ScheduledAt: now})
@@ -445,16 +443,14 @@ func TestAuditHookErrorRollsBackTheControl(t *testing.T) {
 			}
 		}
 		hostRows := func(id string) []string {
-			var ids []string
-			require.NoError(t, gormOf(db).Raw(`SELECT entry_id FROM host_audit WHERE id = ?`, id).Scan(&ids).Error)
-			return ids
+			return queryStringList(t, db, `SELECT entry_id FROM host_audit WHERE id = $1`, id)
 		}
 
-		require.NoError(t, CancelJob(WithAuditHook(context.Background(), hook(false)), execOf(db), "host-ok"))
+		require.NoError(t, CancelJob(WithAuditHook(context.Background(), hook(false)), db, "host-ok"))
 		entry := onlyAuditRow(t, db, "host-ok")
 		assert.Equal(t, []string{entry.ID}, hostRows("host-ok"), "the host's row commits with the entry it was given")
 
-		err := CancelJob(WithAuditHook(context.Background(), hook(true)), execOf(db), "host-fail")
+		err := CancelJob(WithAuditHook(context.Background(), hook(true)), db, "host-fail")
 		require.ErrorIs(t, err, errHook)
 		assert.Empty(t, hostRows("host-fail"), "the host's row rolls back with the control")
 		assert.Empty(t, auditRows(t, db, "host-fail"))
@@ -475,7 +471,7 @@ func TestAControlWithoutAnActorIsRecordedAsSystem(t *testing.T) {
 
 	_, ok := ActorFrom(ctx)
 	assert.False(t, ok, "no actor on the context")
-	require.NoError(t, CancelJob(ctx, execOf(db), "sys-1"))
+	require.NoError(t, CancelJob(ctx, db, "sys-1"))
 	row := onlyAuditRow(t, db, "sys-1")
 	assert.Equal(t, string(ActorSystem), row.ActorType)
 	assert.Empty(t, row.ActorID)
@@ -488,7 +484,7 @@ func TestAControlWithoutAnActorIsRecordedAsSystem(t *testing.T) {
 	got, ok := ActorFrom(actorCtx)
 	require.True(t, ok)
 	assert.Equal(t, operator, got)
-	require.NoError(t, CancelJob(actorCtx, execOf(db), "sys-2"))
+	require.NoError(t, CancelJob(actorCtx, db, "sys-2"))
 	row = onlyAuditRow(t, db, "sys-2")
 	assert.Equal(t, string(ActorUser), row.ActorType)
 	assert.Equal(t, "u-7", row.ActorID)
@@ -556,13 +552,13 @@ func TestAnInvalidActorRefusesTheControl(t *testing.T) {
 		db := newDB(t)
 		seedJob(t, db, jobRow{ID: "inv-c", Kind: "leaf", State: string(StateAvailable), ScheduledAt: now})
 		for _, bad := range invalidActors() {
-			assertRefusedActor(t, CancelJob(WithActor(context.Background(), bad.actor), execOf(db), "inv-c"), bad)
-			assertRefusedActor(t, CancelJob(WithActor(context.Background(), bad.actor), execOf(db), "no-such-job"), bad)
+			assertRefusedActor(t, CancelJob(WithActor(context.Background(), bad.actor), db, "inv-c"), bad)
+			assertRefusedActor(t, CancelJob(WithActor(context.Background(), bad.actor), db, "no-such-job"), bad)
 		}
 		assert.Equal(t, string(StateAvailable), jobState(t, db, "inv-c"))
 		assert.Zero(t, countRows(t, db, "job_audit"))
 
-		require.NoError(t, CancelJob(WithActor(context.Background(), boundaryActor()), execOf(db), "inv-c"))
+		require.NoError(t, CancelJob(WithActor(context.Background(), boundaryActor()), db, "inv-c"))
 		assertBoundaryStored(t, onlyAuditRow(t, db, "inv-c"))
 	})
 
@@ -571,13 +567,13 @@ func TestAnInvalidActorRefusesTheControl(t *testing.T) {
 		db := newDB(t)
 		seedChildrenBulk(t, db, "inv-p", 2, StateAvailable, now)
 		for _, bad := range invalidActors() {
-			_, err := CancelByParent(WithActor(context.Background(), bad.actor), execOf(db), "inv-p", ScopeOpts{})
+			_, err := CancelByParent(WithActor(context.Background(), bad.actor), db, "inv-p", ScopeOpts{})
 			assertRefusedActor(t, err, bad)
 		}
 		assert.EqualValues(t, 2, countChildrenInState(t, db, "inv-p", StateAvailable))
 		assert.Zero(t, countRows(t, db, "job_audit"))
 
-		res, err := CancelByParent(WithActor(context.Background(), boundaryActor()), execOf(db), "inv-p", ScopeOpts{})
+		res, err := CancelByParent(WithActor(context.Background(), boundaryActor()), db, "inv-p", ScopeOpts{})
 		require.NoError(t, err)
 		assert.EqualValues(t, 2, res.Changed)
 		assertBoundaryStored(t, onlyAuditRow(t, db, "inv-p-available-0"))
@@ -589,13 +585,13 @@ func TestAnInvalidActorRefusesTheControl(t *testing.T) {
 		seedKeyedJob(t, db, "inv-r-1", "leaf", "inv-r", StateDiscarded, "")
 		seedKeyedJob(t, db, "inv-r-2", "leaf", "inv-r", StateDiscarded, "")
 		for _, bad := range invalidActors() {
-			_, err := ReplayByParent(WithActor(context.Background(), bad.actor), execOf(db), "inv-r", ReplayOpts{})
+			_, err := ReplayByParent(WithActor(context.Background(), bad.actor), db, "inv-r", ReplayOpts{})
 			assertRefusedActor(t, err, bad)
 		}
 		assert.EqualValues(t, 2, countChildrenInState(t, db, "inv-r", StateDiscarded))
 		assert.Zero(t, countRows(t, db, "job_audit"))
 
-		res, err := ReplayByParent(WithActor(context.Background(), boundaryActor()), execOf(db), "inv-r", ReplayOpts{})
+		res, err := ReplayByParent(WithActor(context.Background(), boundaryActor()), db, "inv-r", ReplayOpts{})
 		require.NoError(t, err)
 		assert.EqualValues(t, 2, res.Changed)
 		assertBoundaryStored(t, onlyAuditRow(t, db, "inv-r-1"))
@@ -604,19 +600,19 @@ func TestAnInvalidActorRefusesTheControl(t *testing.T) {
 	t.Run("SetPeriodicActive", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		require.NoError(t, UpsertPeriodic(context.Background(), execOf(db), PeriodicSpec{
+		require.NoError(t, UpsertPeriodic(context.Background(), db, PeriodicSpec{
 			Slug: "inv-s", Kind: "report", Every: time.Hour, Active: true,
 		}))
 		for _, bad := range invalidActors() {
-			assertRefusedActor(t, SetPeriodicActive(WithActor(context.Background(), bad.actor), execOf(db), "inv-s", false), bad)
+			assertRefusedActor(t, SetPeriodicActive(WithActor(context.Background(), bad.actor), db, "inv-s", false), bad)
 		}
-		views, err := ListPeriodics(context.Background(), execOf(db))
+		views, err := ListPeriodics(context.Background(), db)
 		require.NoError(t, err)
 		require.Len(t, views, 1)
 		assert.True(t, views[0].Active, "the refused calls changed nothing")
 		assert.Zero(t, countRows(t, db, "job_audit"))
 
-		require.NoError(t, SetPeriodicActive(WithActor(context.Background(), boundaryActor()), execOf(db), "inv-s", false))
+		require.NoError(t, SetPeriodicActive(WithActor(context.Background(), boundaryActor()), db, "inv-s", false))
 		assertBoundaryStored(t, onlyAuditRow(t, db, "inv-s"))
 	})
 }

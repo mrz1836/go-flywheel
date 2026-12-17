@@ -28,7 +28,7 @@ func BenchmarkScopedControlsPostgres(b *testing.B) {
 			b.StopTimer()
 			parent := seedScopedBenchChildren(b, db, StateAvailable)
 			b.StartTimer()
-			res, err := CancelByParent(ctx, execOf(db), parent, ScopeOpts{})
+			res, err := CancelByParent(ctx, db, parent, ScopeOpts{})
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -42,7 +42,7 @@ func BenchmarkScopedControlsPostgres(b *testing.B) {
 			b.StopTimer()
 			parent := seedScopedBenchChildren(b, db, StateDiscarded)
 			b.StartTimer()
-			res, err := ReplayByParent(ctx, execOf(db), parent, ReplayOpts{})
+			res, err := ReplayByParent(ctx, db, parent, ReplayOpts{})
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -74,7 +74,7 @@ func seedScopedBenchChildren(b *testing.B, db Executor, state JobState) string {
 		scopedBenchChildren, parent, at, at, string(state), at, finalized, parent)
 	// Fresh statistics, so every iteration is planned as a settled table is,
 	// rather than as one autovacuum hasn't analyzed yet.
-	if err := gormOf(db).Exec(`ANALYZE jobs`).Error; err != nil {
+	if _, err := db.Exec(context.Background(), `ANALYZE jobs`); err != nil {
 		b.Fatal(err)
 	}
 	return parent

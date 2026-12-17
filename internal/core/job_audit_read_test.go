@@ -25,7 +25,7 @@ func seedAuditEntry(t testing.TB, db Executor, row jobAuditRow) {
 	if row.ActorType == "" {
 		row.ActorType = string(ActorSystem)
 	}
-	require.NoError(t, gormOf(db).Create(&row).Error)
+	insertAudit(t, db, row)
 }
 
 // auditBase is the time the read tests' entries are stamped from.
@@ -40,7 +40,7 @@ func readAllAudit(t testing.TB, db Executor, p ListAuditParams) []string {
 	var ids []string
 	for pages := 0; ; pages++ {
 		require.Less(t, pages, 20, "the pages end")
-		page, err := ListAudit(context.Background(), execOf(db), p)
+		page, err := ListAudit(context.Background(), db, p)
 		require.NoError(t, err)
 		require.NotNil(t, page.Entries)
 		require.LessOrEqual(t, len(page.Entries), p.Limit)
@@ -142,7 +142,7 @@ func TestListAuditReadsOneTargetOrTheWholeFeed(t *testing.T) {
 	})
 	read := func(p ListAuditParams) []string {
 		t.Helper()
-		page, err := ListAudit(ctx, execOf(db), p)
+		page, err := ListAudit(ctx, db, p)
 		require.NoError(t, err)
 		require.NotNil(t, page.Entries)
 		ids := make([]string, len(page.Entries))
@@ -169,7 +169,7 @@ func TestListAuditReadsOneTargetOrTheWholeFeed(t *testing.T) {
 	assert.Empty(t, read(ListAuditParams{TargetType: AuditTargetJob, TargetID: "nobody"}),
 		"a read that matches nothing is an empty, non-nil page")
 
-	page, err := ListAudit(ctx, execOf(db), ListAuditParams{TargetType: AuditTargetJob, TargetID: "job-a", Order: AuditOldest, Limit: 1})
+	page, err := ListAudit(ctx, db, ListAuditParams{TargetType: AuditTargetJob, TargetID: "job-a", Order: AuditOldest, Limit: 1})
 	require.NoError(t, err)
 	require.Len(t, page.Entries, 1)
 	e := page.Entries[0]
@@ -183,7 +183,7 @@ func TestListAuditReadsOneTargetOrTheWholeFeed(t *testing.T) {
 	assert.JSONEq(t, `{"from_state": "available", "was_running": false}`, string(e.Details))
 	assert.NotEmpty(t, page.NextCursor, "more entries follow")
 
-	page, err = ListAudit(ctx, execOf(db), ListAuditParams{TargetType: AuditTargetPeriodic, TargetID: "nightly"})
+	page, err = ListAudit(ctx, db, ListAuditParams{TargetType: AuditTargetPeriodic, TargetID: "nightly"})
 	require.NoError(t, err)
 	require.Len(t, page.Entries, 1)
 	assert.JSONEq(t, `{}`, string(page.Entries[0].Details), "an entry stored without details reads {}")
@@ -196,7 +196,9 @@ func TestListAuditReadsOneTargetOrTheWholeFeed(t *testing.T) {
 			Action: string(AuditRetried), ActorType: string(ActorSystem), Details: jsonText(`{}`),
 		}
 	}
-	require.NoError(t, gormOf(db).CreateInBatches(&rows, 50).Error)
+	for _, row := range rows {
+		insertAudit(t, db, row)
+	}
 	assert.Len(t, read(ListAuditParams{TargetType: AuditTargetJob, TargetID: "bulk-job"}), 50, "a zero Limit reads 50")
 	assert.Len(t, read(ListAuditParams{TargetType: AuditTargetJob, TargetID: "bulk-job", Limit: -1}), 50)
 	assert.Len(t, read(ListAuditParams{TargetType: AuditTargetJob, TargetID: "bulk-job", Limit: 500}), MaxReadLimit,
@@ -223,10 +225,10 @@ func TestListAuditRefusesABadCursorOrFilter(t *testing.T) {
 			TargetID: "job-c", Action: string(AuditRetried),
 		})
 	}
-	first, err := ListAudit(ctx, execOf(db), ListAuditParams{TargetType: AuditTargetJob, TargetID: "job-c", Limit: 1})
+	first, err := ListAudit(ctx, db, ListAuditParams{TargetType: AuditTargetJob, TargetID: "job-c", Limit: 1})
 	require.NoError(t, err)
 	require.NotEmpty(t, first.NextCursor)
-	page, err := ListAudit(ctx, execOf(db), ListAuditParams{
+	page, err := ListAudit(ctx, db, ListAuditParams{
 		TargetType: AuditTargetJob, TargetID: "job-c", Limit: 1, Cursor: first.NextCursor,
 	})
 	require.NoError(t, err, "a cursor reads the next page in its own order")
@@ -254,7 +256,7 @@ func TestListAuditRefusesABadCursorOrFilter(t *testing.T) {
 		{"an until equal to since", ListAuditParams{Since: auditBase, Until: auditBase}, "until"},
 		{"an until before since", ListAuditParams{Since: auditBase, Until: auditBase.Add(-time.Second)}, "until"},
 	} {
-		_, err := ListAudit(ctx, execOf(recorded), tc.p)
+		_, err := ListAudit(ctx, recorded, tc.p)
 		var ve *ValidationError
 		require.ErrorAs(t, err, &ve, tc.name)
 		require.ErrorIs(t, err, ErrValidation, tc.name)
