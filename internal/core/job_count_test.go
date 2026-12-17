@@ -9,31 +9,30 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // seedKindRows writes n available jobs of kind in one statement, their ids
 // prefix-0 through prefix-(n-1).
-func seedKindRows(t *testing.T, db *gorm.DB, kind, prefix string, n int) {
+func seedKindRows(t *testing.T, db Executor, kind, prefix string, n int) {
 	t.Helper()
 	at := time.Now().UTC().Add(-time.Hour)
-	if db.Name() == "postgres" {
-		require.NoError(t, db.Exec(`
+	if dialectOf(db) == DialectPostgres {
+		mustExec(t, db, `
 			INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority,
 			                  state, attempt, max_attempts, scheduled_at, executor_class, tags)
-			SELECT ? || '-' || g, ?, ?, '{}'::jsonb, ?, 'default', '{}'::jsonb, 100,
-			       'available', 0, 25, ?, '', '[]'::jsonb
-			FROM generate_series(0, ?) AS g`,
-			prefix, at, at, kind, at, n-1).Error)
+			SELECT $1 || '-' || g, $2, $3, '{}'::jsonb, $4, 'default', '{}'::jsonb, 100,
+			       'available', 0, 25, $5, '', '[]'::jsonb
+			FROM generate_series(0, $6) AS g`,
+			prefix, at, at, kind, at, n-1)
 		return
 	}
-	require.NoError(t, db.Exec(`
-		WITH RECURSIVE g(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM g WHERE n < ?)
+	mustExec(t, db, `
+		WITH RECURSIVE g(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM g WHERE n < $1)
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority,
 		                  state, attempt, max_attempts, scheduled_at, executor_class, tags)
-		SELECT ? || '-' || n, ?, ?, '{}', ?, 'default', '{}', 100, 'available', 0, 25, ?, '', '[]'
+		SELECT $2 || '-' || n, $3, $4, '{}', $5, 'default', '{}', 100, 'available', 0, 25, $6, '', '[]'
 		FROM g`,
-		n-1, prefix, at, at, kind, at).Error)
+		n-1, prefix, at, at, kind, at)
 }
 
 // countStatementLimit matches the LIMIT a count's capped sub-select carries.
@@ -44,12 +43,12 @@ var countStatementLimit = regexp.MustCompile(`(?i)\bLIMIT (\d+)\b`)
 // countOnce runs CountJobsWithOptions and returns its result and the LIMIT its
 // count statement read under, taken from the statement itself: a count without
 // the bound returns the same numbers, so only the statement tells them apart.
-func countOnce(t *testing.T, db *gorm.DB, q JobQuery, opts CountOpts) (JobCount, string) {
+func countOnce(t *testing.T, db Executor, q JobQuery, opts CountOpts) (JobCount, string) {
 	t.Helper()
 	var got JobCount
-	stmts := captureSQL(t, db, func(db *gorm.DB) {
+	stmts := captureSQL(t, db, func(db Executor) {
 		var err error
-		got, err = CountJobsWithOptions(context.Background(), execOf(db), q, opts)
+		got, err = CountJobsWithOptions(context.Background(), db, q, opts)
 		require.NoError(t, err)
 	})
 	for _, s := range stmts {
@@ -72,13 +71,13 @@ func countSuite(t *testing.T, open dbOpener) {
 	seedKindRows(t, db, "count.small", "small", 6)
 	big := JobQuery{Kinds: []string{"count.big"}}
 	small := JobQuery{Kinds: []string{"count.small"}}
-	postgres := db.Name() == "postgres"
+	postgres := dialectOf(db) == DialectPostgres
 
 	got, limit := countOnce(t, db, big, CountOpts{})
 	assert.Equal(t, JobCount{N: 10_000}, got, "a count of exactly the cap is exact")
 	assert.Equal(t, "10001", limit)
 
-	plain, err := CountJobs(context.Background(), execOf(db), big)
+	plain, err := CountJobs(context.Background(), db, big)
 	require.NoError(t, err)
 	assert.Equal(t, got, plain, "CountJobs is the zero-options call")
 
@@ -102,7 +101,7 @@ func countSuite(t *testing.T, open dbOpener) {
 
 		// Past a small cap the estimate is the planner's, not the cap plus one; the
 		// planner estimates from the table's statistics, which ANALYZE gathers.
-		require.NoError(t, db.Exec(`ANALYZE jobs`).Error)
+		mustExec(t, db, `ANALYZE jobs`)
 		got, _ = countOnce(t, db, big, CountOpts{Cap: 5})
 		assert.Equal(t, int64(5), got.N)
 		assert.Greater(t, got.Estimate, int64(1_000), "the planner's estimate of about 10,001 rows")
@@ -140,12 +139,12 @@ func TestCountJobsIsExactToTheCapThenEstimates(t *testing.T) {
 
 // listAllPages lists every job q matches, two at a time, following each
 // NextCursor, and returns their fixture keys in order.
-func listAllPages(t *testing.T, db *gorm.DB, ids queryIDs, q JobQuery) []string {
+func listAllPages(t *testing.T, db Executor, ids queryIDs, q JobQuery) []string {
 	t.Helper()
 	out := []string{}
 	q.Limit = 2
 	for range len(ids.id) + 1 {
-		page, err := QueryJobs(context.Background(), execOf(db), q)
+		page, err := QueryJobs(context.Background(), db, q)
 		require.NoError(t, err)
 		out = append(out, ids.keys(t, page)...)
 		if page.NextCursor == "" {
@@ -160,14 +159,14 @@ func listAllPages(t *testing.T, db *gorm.DB, ids queryIDs, q JobQuery) []string 
 // requireCountsWhatItLists asserts, for each case, that QueryJobs lists the
 // case's jobs across its pages, read two at a time, and that CountJobs counts
 // exactly them.
-func requireCountsWhatItLists(t *testing.T, db *gorm.DB, ids queryIDs, cases []queryFilterCase) {
+func requireCountsWhatItLists(t *testing.T, db Executor, ids queryIDs, cases []queryFilterCase) {
 	t.Helper()
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			q := c.q(ids)
 			listed := listAllPages(t, db, ids, q)
 			assert.Equal(t, c.want, listed)
-			n, err := CountJobs(context.Background(), execOf(db), q)
+			n, err := CountJobs(context.Background(), db, q)
 			require.NoError(t, err)
 			assert.Equal(t, JobCount{N: int64(len(listed))}, n)
 		})

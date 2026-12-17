@@ -45,7 +45,7 @@ func TestStatsCountACrashDiscardAsADiscardAfterALateFinalize(t *testing.T) {
 
 			check := func(served string) {
 				t.Helper()
-				res, err := Stats(context.Background(), execOf(db), StatsParams{From: h, To: h.Add(time.Hour)})
+				res, err := Stats(context.Background(), db, StatsParams{From: h, To: h.Add(time.Hour)})
 				require.NoError(t, err)
 				ks := mustKind(t, res, "crashy")
 				assert.EqualValues(t, 1, ks.Attempts, "%s: one attempt", served)

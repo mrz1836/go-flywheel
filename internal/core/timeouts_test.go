@@ -38,11 +38,11 @@ func TestRunnerResolveTimeoutPrecedence(t *testing.T) {
 func TestClientPersistsTimeoutMs(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	id, err := Insert(context.Background(), NewClient(execOf(db)), successArgs{V: "x"}, InsertOpts{Timeout: 250 * time.Millisecond})
+	id, err := Insert(context.Background(), NewClient(db), successArgs{V: "x"}, InsertOpts{Timeout: 250 * time.Millisecond})
 	require.NoError(t, err)
 
 	var row struct{ TimeoutMs *int }
-	require.NoError(t, db.Table("jobs").Select("timeout_ms").Where("id = ?", id).Scan(&row).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT timeout_ms FROM jobs WHERE id = $1`, id).Scan(&row.TimeoutMs))
 	require.NotNil(t, row.TimeoutMs, "the per-job timeout is persisted")
 	assert.Equal(t, 250, *row.TimeoutMs)
 }
@@ -75,7 +75,7 @@ func TestRunnerWorkerTimeoutRetriesAndRecordsTimeoutOutcome(t *testing.T) {
 	r := newRunner(t, db, reg)
 	ctx := context.Background()
 
-	id, err := Insert(ctx, NewClient(execOf(db)), timeoutArgs{}, InsertOpts{Timeout: 20 * time.Millisecond})
+	id, err := Insert(ctx, NewClient(db), timeoutArgs{}, InsertOpts{Timeout: 20 * time.Millisecond})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)
@@ -83,15 +83,15 @@ func TestRunnerWorkerTimeoutRetriesAndRecordsTimeoutOutcome(t *testing.T) {
 	assert.Equal(t, string(StateSucceeded), jobState(t, db, id), "the job times out once, then succeeds")
 	assert.EqualValues(t, 2, w.calls.Load())
 
-	var outcomes []string
-	require.NoError(t, db.Table("job_runs").Where("job_id = ?", id).Order("attempt").Pluck("outcome", &outcomes).Error)
+	outcomes, err := queryStrings(context.Background(), db, `SELECT outcome FROM job_runs WHERE job_id = $1 ORDER BY attempt`, id)
+	require.NoError(t, err)
 	require.Len(t, outcomes, 2)
 	assert.Equal(t, string(OutcomeTimeout), outcomes[0], "the timed-out attempt records a timeout outcome")
 	assert.Equal(t, string(OutcomeSuccess), outcomes[1])
 
-	var classes []string
-	require.NoError(t, db.Table("job_runs").
-		Where("job_id = ? AND error_class IS NOT NULL", id).Pluck("error_class", &classes).Error)
+	classes, err := queryStrings(context.Background(), db,
+		`SELECT error_class FROM job_runs WHERE job_id = $1 AND error_class IS NOT NULL`, id)
+	require.NoError(t, err)
 	require.Len(t, classes, 1)
 	assert.Equal(t, string(ErrorTimeout), classes[0], "the timed-out attempt is classified as a timeout")
 }
@@ -104,14 +104,14 @@ func TestRunnerDefaultTimeoutAppliesWhenNoPerJobTimeout(t *testing.T) {
 	Register(reg, w)
 
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: NewSQLiteDriver(execOf(db)), Registry: reg,
+		DB: db, Driver: NewSQLiteDriver(db), Registry: reg,
 		Queues: []string{"default", "periodic"}, ClaimAnyClass: true, Concurrency: 1,
 		DefaultTimeout: 20 * time.Millisecond,
 	})
 	require.NoError(t, err)
 
 	ctx := context.Background()
-	id, err := Insert(ctx, NewClient(execOf(db)), timeoutArgs{}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(db), timeoutArgs{}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)

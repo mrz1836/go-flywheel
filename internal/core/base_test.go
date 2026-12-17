@@ -5,15 +5,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// TestJobRowBeforeCreate proves the jobs-row BeforeCreate hook both applies the
+// TestJobRowBeforeCreate proves a job row's insert (createJob) both applies the
 // producer defaults (queue/priority/state/executor_class/max_attempts and a
-// non-zero scheduled_at, all now living in the row's own lifecycle hook) and
-// rejects invalid rows with a ValidationError.
+// non-zero scheduled_at) and rejects invalid rows with a ValidationError.
 func TestJobRowBeforeCreate(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -57,7 +57,7 @@ func TestJobRowBeforeCreate(t *testing.T) {
 			db := newDB(t)
 
 			row := tt.row
-			err := db.Create(&row).Error
+			err := createJob(context.Background(), db, &row)
 			if tt.wantErr != nil {
 				require.Error(t, err)
 				assert.ErrorIs(t, err, tt.wantErr)
@@ -69,24 +69,28 @@ func TestJobRowBeforeCreate(t *testing.T) {
 	}
 }
 
-// TestJobRowSoftDeleteScopesQueries proves gorm.DeletedAt soft-deletes a job:
-// the default query hides it while Unscoped still sees it.
+// TestJobRowSoftDeleteScopesQueries proves a soft delete keeps a job's row with
+// deleted_at set: a read of live jobs (deleted_at IS NULL) hides it while a read
+// without that scope still sees it.
 func TestJobRowSoftDeleteScopesQueries(t *testing.T) {
 	t.Parallel()
+	ctx := context.Background()
 	db := newDB(t)
 
 	row := jobRow{Kind: "test.softdelete"}
-	require.NoError(t, db.Create(&row).Error)
+	require.NoError(t, createJob(ctx, db, &row))
 
-	require.NoError(t, db.Where("id = ?", row.ID).Delete(&jobRow{}).Error)
+	_, err := db.Exec(ctx, `UPDATE jobs SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL`, time.Now(), row.ID)
+	require.NoError(t, err)
 
 	var visible int64
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", row.ID).Count(&visible).Error)
+	require.NoError(t, db.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE id = $1 AND deleted_at IS NULL`, row.ID).
+		Scan(&visible))
 	assert.EqualValues(t, 0, visible, "a soft-deleted job is hidden from default queries")
 
 	var all int64
-	require.NoError(t, db.Unscoped().Model(&jobRow{}).Where("id = ?", row.ID).Count(&all).Error)
-	assert.EqualValues(t, 1, all, "Unscoped still sees the soft-deleted row")
+	require.NoError(t, db.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE id = $1`, row.ID).Scan(&all))
+	assert.EqualValues(t, 1, all, "a read without the live scope still sees the soft-deleted row")
 }
 
 // TestJobRunRowBeforeCreateRequiresMandatoryFields proves the audit
@@ -96,28 +100,29 @@ func TestJobRunRowBeforeCreateRequiresMandatoryFields(t *testing.T) {
 	db := newDB(t)
 
 	// Missing JobID.
-	err := db.Create(&jobRunRow{ExecutorClass: "local", ExecutorID: "h1", Outcome: "started"}).Error
+	err := createRun(context.Background(), db, &jobRunRow{ExecutorClass: "local", ExecutorID: "h1", Outcome: "started"})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrValidation)
 
 	// A fully specified run row mints its ID and defaults the timestamps.
-	run := jobRunRow{JobID: models.NewID(), Attempt: 1, ExecutorClass: "local", ExecutorID: "h1", Outcome: "started"}
-	require.NoError(t, db.Create(&run).Error)
+	run := jobRunRow{JobID: ids.NewID(), Attempt: 1, ExecutorClass: "local", ExecutorID: "h1", Outcome: "started"}
+	require.NoError(t, createRun(context.Background(), db, &run))
 	assert.NotEmpty(t, run.ID)
 	assert.False(t, run.StartedAt.IsZero())
 	assert.False(t, run.CreatedAt.IsZero())
 }
 
-// TestNewRunRow proves what a run row gets before its insert, through GORM's
-// hook or the run stub's plain insert alike: a minted id unless it has one, the
-// context clock's now for a zero start and creation time, every time in UTC,
-// and a *ValidationError naming each required field it lacks.
+// TestNewRunRow proves what a run row gets before its insert, through a
+// fixture's insert (createRun) or the run stub's plain insert alike: a minted
+// id unless it has one, the context clock's now for a zero start and creation
+// time, every time in UTC, and a *ValidationError naming each required field it
+// lacks.
 func TestNewRunRow(t *testing.T) {
 	t.Parallel()
 	zone := time.FixedZone("UTC+9", 9*3600)
 	now := time.Date(2026, 3, 8, 9, 30, 0, 123456789, zone)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
-	valid := jobRunRow{JobID: models.NewID(), Attempt: 2, ExecutorID: "h1", Outcome: string(OutcomeStarted)}
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
+	valid := jobRunRow{JobID: ids.NewID(), Attempt: 2, ExecutorID: "h1", Outcome: string(OutcomeStarted)}
 
 	t.Run("zero times take the clock's now, in UTC", func(t *testing.T) {
 		t.Parallel()
@@ -166,29 +171,29 @@ func TestNewRunRow(t *testing.T) {
 			assert.Equal(t, tc.field, verr.Field)
 
 			hooked := in
-			require.ErrorIs(t, newDB(t).WithContext(ctx).Create(&hooked).Error, ErrValidation, "the hook refuses it too")
+			require.ErrorIs(t, createRun(ctx, newDB(t), &hooked), ErrValidation, "the insert refuses it too")
 		})
 	}
 
 	t.Run("the run stub refuses a run with no executor", func(t *testing.T) {
 		t.Parallel()
 		d := driverForTest(t, newDB(t))
-		err := d.InsertRunStub(ctx, models.NewID(), RawJob{ID: models.NewID(), Attempt: 1}, now, "", "")
+		err := d.InsertRunStub(ctx, ids.NewID(), RawJob{ID: ids.NewID(), Attempt: 1}, now, "", "")
 		require.ErrorIs(t, err, ErrValidation)
 		assert.ErrorContains(t, err, "jobs: insert run stub")
 	})
 }
 
 // TestCheckPeriodicRow proves what a periodic row gets before a write of the
-// whole row, through GORM's BeforeSave or the runtime's plain insert alike: the
-// queue and args defaults, the context clock's now as updated_at in the clock's
-// zone, and a *ValidationError naming each required field it lacks, with the
-// row returned unchanged.
+// whole row, through a fixture's insert (createPeriodic) or the runtime's plain
+// insert alike: the queue and args defaults, the context clock's now as
+// updated_at in the clock's zone, and a *ValidationError naming each required
+// field it lacks, with the row returned unchanged.
 func TestCheckPeriodicRow(t *testing.T) {
 	t.Parallel()
 	zone := time.FixedZone("UTC+9", 9*3600)
 	now := time.Date(2026, 3, 8, 9, 30, 0, 0, zone)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 	interval := 30
 	valid := jobPeriodicRow{Slug: "checked", Kind: "k", NextRunAt: now, IntervalSeconds: &interval}
 
@@ -232,7 +237,7 @@ func TestCheckPeriodicRow(t *testing.T) {
 			assert.Equal(t, in, row, "a refused row is returned unchanged")
 
 			hooked := in
-			err = newDB(t).WithContext(ctx).Create(&hooked).Error
+			err = createPeriodic(ctx, newDB(t), &hooked)
 			var hookErr *ValidationError
 			require.ErrorAs(t, err, &hookErr)
 			assert.Equal(t, *verr, *hookErr)
@@ -241,14 +246,14 @@ func TestCheckPeriodicRow(t *testing.T) {
 }
 
 // TestNewPeriodicRow proves what a periodic row gets before its insert, through
-// GORM's BeforeCreate or the runtime's plain insert alike: a minted id unless
-// it has one, and the context clock's now for a zero created_at, in the
-// clock's zone.
+// a fixture's insert (createPeriodic) or the runtime's plain insert alike: a
+// minted id unless it has one, and the context clock's now for a zero
+// created_at, in the clock's zone.
 func TestNewPeriodicRow(t *testing.T) {
 	t.Parallel()
 	zone := time.FixedZone("UTC-5", -5*3600)
 	now := time.Date(2026, 3, 8, 9, 30, 0, 0, zone)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 
 	row := newPeriodicRow(ctx, jobPeriodicRow{Slug: "new"})
 	assert.NotEmpty(t, row.ID)
@@ -262,9 +267,9 @@ func TestNewPeriodicRow(t *testing.T) {
 
 	interval := 30
 	hooked := jobPeriodicRow{Slug: "hooked", Kind: "k", NextRunAt: now, IntervalSeconds: &interval}
-	require.NoError(t, newDB(t).WithContext(ctx).Create(&hooked).Error)
+	require.NoError(t, createPeriodic(ctx, newDB(t), &hooked))
 	assert.NotEmpty(t, hooked.ID)
-	assert.Equal(t, now, hooked.CreatedAt, "the hook stamps the same")
+	assert.Equal(t, now, hooked.CreatedAt, "the insert stamps the same")
 	assert.Equal(t, now, hooked.UpdatedAt)
 }
 
@@ -276,10 +281,10 @@ func TestJobPeriodicRowBeforeSaveRejectsBothCronAndInterval(t *testing.T) {
 
 	cron := "*/5 * * * *"
 	interval := 30
-	err := db.Create(&jobPeriodicRow{
+	err := createPeriodic(context.Background(), db, &jobPeriodicRow{
 		Slug: "both", Kind: "k", NextRunAt: time.Now().UTC(),
 		CronExpr: &cron, IntervalSeconds: &interval,
-	}).Error
+	})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrValidation)
 }
@@ -290,7 +295,7 @@ func TestJobPeriodicRowBeforeSaveRejectsNeitherCronNorInterval(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	err := db.Create(&jobPeriodicRow{Slug: "neither", Kind: "k", NextRunAt: time.Now().UTC()}).Error
+	err := createPeriodic(context.Background(), db, &jobPeriodicRow{Slug: "neither", Kind: "k", NextRunAt: time.Now().UTC()})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrValidation)
 }
@@ -301,7 +306,7 @@ func TestJobPeriodicRowBeforeSaveRejectsZeroNextRunAt(t *testing.T) {
 	db := newDB(t)
 
 	interval := 30
-	err := db.Create(&jobPeriodicRow{Slug: "zerot", Kind: "k", IntervalSeconds: &interval}).Error
+	err := createPeriodic(context.Background(), db, &jobPeriodicRow{Slug: "zerot", Kind: "k", IntervalSeconds: &interval})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrValidation)
 }
@@ -313,11 +318,11 @@ func TestJobPeriodicRowBeforeSaveAppliesDefaultsAndStampsUpdatedAt(t *testing.T)
 	db := newDB(t)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 
 	interval := 30
 	row := jobPeriodicRow{Slug: "defaults", Kind: "k", NextRunAt: now, IntervalSeconds: &interval}
-	require.NoError(t, db.WithContext(ctx).Create(&row).Error)
+	require.NoError(t, createPeriodic(ctx, db, &row))
 
 	assert.NotEmpty(t, row.ID)
 	assert.Equal(t, "periodic", row.Queue)
@@ -326,26 +331,26 @@ func TestJobPeriodicRowBeforeSaveAppliesDefaultsAndStampsUpdatedAt(t *testing.T)
 	assert.False(t, row.CreatedAt.IsZero())
 }
 
-// TestJobPeriodicPartialUpdateBypassesValidation proves a bare-model column
-// update (Model(&jobPeriodicRow{}).Updates(...)) is not tripped by the
-// BeforeSave invariant — the guard skips identity-less updates.
+// TestJobPeriodicPartialUpdateBypassesValidation proves a column update of a
+// definition (updatePeriodicColumns) is not tripped by the whole-row invariant
+// (checkPeriodicRow): a column set carries no identity to check.
 func TestJobPeriodicPartialUpdateBypassesValidation(t *testing.T) {
 	t.Parallel()
+	ctx := context.Background()
 	db := newDB(t)
 
 	now := time.Now().UTC()
 	interval := 30
 	row := jobPeriodicRow{Slug: "advance", Kind: "k", NextRunAt: now, IntervalSeconds: &interval}
-	require.NoError(t, db.Create(&row).Error)
+	require.NoError(t, createPeriodic(ctx, db, &row))
 
-	// Advance next_run_at via a column map on a bare model, as a GORM caller's
-	// column set does. This must not raise a validation error.
+	// Advance next_run_at with a column set, as the runtime's own column update
+	// does. This must not raise a validation error.
 	next := now.Add(time.Minute)
-	require.NoError(t, db.Model(&jobPeriodicRow{}).
-		Where("id = ?", row.ID).
-		Updates(map[string]any{"next_run_at": next, "updated_at": now}).Error)
+	require.NoError(t, updatePeriodicColumns(ctx, db, row.ID, map[string]any{"next_run_at": next, "updated_at": now}))
 
-	var got jobPeriodicRow
-	require.NoError(t, db.Where("id = ?", row.ID).First(&got).Error)
+	got, err := scanPeriodicRow(db.QueryRow(ctx,
+		`SELECT `+periodicColumns+` FROM job_periodics WHERE id = $1 ORDER BY id LIMIT 1`, row.ID).Scan)
+	require.NoError(t, err)
 	assert.WithinDuration(t, next, got.NextRunAt, time.Second)
 }

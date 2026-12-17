@@ -6,7 +6,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // retentionNow is the retention-rule tests' clock reading.
@@ -19,7 +18,7 @@ const retentionDay = 24 * time.Hour
 
 // seedAged seeds a terminal job of kind, finalized age before retentionNow,
 // with one run, and returns its id.
-func seedAged(t testing.TB, db *gorm.DB, id, kind string, state JobState, age time.Duration) string {
+func seedAged(t testing.TB, db Executor, id, kind string, state JobState, age time.Duration) string {
 	t.Helper()
 	at := retentionNow.Add(-age)
 	seedJob(t, db, jobRow{
@@ -34,16 +33,16 @@ func seedAged(t testing.TB, db *gorm.DB, id, kind string, state JobState, age ti
 
 // pruneAt runs one retention pass at retentionNow with a 30-day default and
 // opts, and returns how many jobs it deleted.
-func pruneAt(t *testing.T, db *gorm.DB, opts RetentionOpts) int64 {
+func pruneAt(t *testing.T, db Executor, opts RetentionOpts) int64 {
 	t.Helper()
-	n, err := DeleteFinishedJobsWithOptions(fixedClockCtx(retentionNow), execOf(db), retentionNow.Add(-30*retentionDay), opts)
+	n, err := DeleteFinishedJobsWithOptions(fixedClockCtx(retentionNow), db, retentionNow.Add(-30*retentionDay), opts)
 	require.NoError(t, err)
 	return n
 }
 
 // assertJobsLeft asserts each of kept is still there and each of gone is
 // deleted with its run.
-func assertJobsLeft(t *testing.T, db *gorm.DB, kept, gone []string) {
+func assertJobsLeft(t *testing.T, db Executor, kept, gone []string) {
 	t.Helper()
 	for _, id := range kept {
 		assert.True(t, jobExists(t, db, id), "%s is kept", id)
@@ -58,9 +57,9 @@ func assertJobsLeft(t *testing.T, db *gorm.DB, kept, gone []string) {
 // default, through the database open returns: with a discarded rule of 90 days
 // over a 30-day default, discarded jobs outlive the others; without rules,
 // every finished job takes the default, as retention always has.
-func retentionRuleKeepsDiscardedJobsLongerSuite(t *testing.T, open func(t *testing.T) *gorm.DB) {
+func retentionRuleKeepsDiscardedJobsLongerSuite(t *testing.T, open func(t *testing.T) *testDB) {
 	t.Helper()
-	seed := func(t *testing.T) *gorm.DB {
+	seed := func(t *testing.T) *testDB {
 		t.Helper()
 		db := open(t)
 		seedAged(t, db, "succeeded-40d", "k", StateSucceeded, 40*retentionDay)
@@ -94,7 +93,7 @@ func retentionRuleKeepsDiscardedJobsLongerSuite(t *testing.T, open func(t *testi
 // TestARetentionRuleKeepsDiscardedJobsLonger runs the suite on SQLite.
 func TestARetentionRuleKeepsDiscardedJobsLonger(t *testing.T) {
 	t.Parallel()
-	retentionRuleKeepsDiscardedJobsLongerSuite(t, func(t *testing.T) *gorm.DB {
+	retentionRuleKeepsDiscardedJobsLongerSuite(t, func(t *testing.T) *testDB {
 		t.Helper()
 		return newDB(t)
 	})
@@ -171,7 +170,7 @@ func TestRetentionRulesAreValidatedBeforeAnyDelete(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			seedAged(t, db, "old", "k", StateSucceeded, 100*retentionDay)
-			n, err := DeleteFinishedJobsWithOptions(fixedClockCtx(retentionNow), execOf(db),
+			n, err := DeleteFinishedJobsWithOptions(fixedClockCtx(retentionNow), db,
 				retentionNow.Add(-30*retentionDay), RetentionOpts{Rules: tc.rules})
 			var verr *ValidationError
 			require.ErrorAs(t, err, &verr)
@@ -184,13 +183,12 @@ func TestRetentionRulesAreValidatedBeforeAnyDelete(t *testing.T) {
 
 // writeStatsWatermark records that the stats rollup covers the hours up to
 // to, from long before it, as a rollup pass would.
-func writeStatsWatermark(t *testing.T, db *gorm.DB, to time.Time) {
+func writeStatsWatermark(t *testing.T, db Executor, to time.Time) {
 	t.Helper()
 	from := to.Add(-365 * retentionDay).Unix()
-	require.NoError(t, db.Create(&jobStatsProgressRow{
-		ID: statsProgressID, CoveredFromUnix: from, CoveredToUnix: to.Unix(), RetainFromUnix: from,
-		Version: 1, UpdatedAt: retentionNow,
-	}).Error)
+	mustExec(t, db, `INSERT INTO job_stats_progress (id, covered_from_unix, covered_to_unix, retain_from_unix, `+
+		`version, updated_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+		statsProgressID, from, to.Unix(), from, int64(1), retentionNow)
 }
 
 // TestTheStatsHoldCapsEveryRuleCutoff proves the stats-rollup hold binds every
@@ -223,7 +221,7 @@ func TestNewSchedulerRefusesBadRetentionRules(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	build := func(cfg SchedulerConfig) error {
-		cfg.DB, cfg.Client, cfg.Driver = execOf(db), NewClient(execOf(db)), NewSQLiteDriver(execOf(db))
+		cfg.DB, cfg.Client, cfg.Driver = db, NewClient(db), NewSQLiteDriver(db)
 		_, err := NewSchedulerWithConfig(cfg)
 		return err
 	}
@@ -266,7 +264,7 @@ func TestSchedulerPrunesByRetentionRule(t *testing.T) {
 	seedAged(t, db, "discarded-40d", "k", StateDiscarded, 40*retentionDay)
 	seedAged(t, db, "discarded-100d", "k", StateDiscarded, 100*retentionDay)
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), RetentionMaxAge: 30 * retentionDay,
+		DB: db, Client: NewClient(db), RetentionMaxAge: 30 * retentionDay,
 		RetentionRules: []RetentionRule{{State: StateDiscarded, MaxAge: 90 * retentionDay}},
 	})
 

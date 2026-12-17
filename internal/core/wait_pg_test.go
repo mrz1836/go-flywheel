@@ -7,16 +7,15 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // fastPostgresRunner builds a PostgreSQL Runner that claims every class with a
 // tight poll, so a waiting test is not paced by the runner's idle backoff.
-func fastPostgresRunner(t *testing.T, db *gorm.DB) func(*Registry) *Runner {
+func fastPostgresRunner(t *testing.T, db Executor) func(*Registry) *Runner {
 	t.Helper()
 	return func(reg *Registry) *Runner {
 		r, err := NewRunner(RunnerConfig{
-			DB: execOf(db), Driver: NewPostgresDriver(execOf(db)), Registry: reg,
+			DB: db, Driver: NewPostgresDriver(db), Registry: reg,
 			Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 4,
 			PollInterval: 5 * time.Millisecond,
 		})

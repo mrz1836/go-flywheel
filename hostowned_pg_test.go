@@ -3,16 +3,16 @@
 package flywheel_test
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/stretchr/testify/require"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // bareSchemaSeq disambiguates the schemas newBarePostgresSchema mints.
@@ -20,28 +20,24 @@ import (
 //nolint:gochecknoglobals // per-process sequence counter for schema uniqueness
 var bareSchemaSeq atomic.Uint64
 
-// newBarePostgresSchema returns a handle on a fresh, empty PostgreSQL schema,
+// newBarePostgresSchema returns an executor on a fresh, empty PostgreSQL schema,
 // selected by the connection's search_path, and drops it when the test ends.
-func newBarePostgresSchema(t *testing.T) *gorm.DB {
+func newBarePostgresSchema(t *testing.T) flywheel.Executor {
 	t.Helper()
 	dsn := flywheeltest.RequirePostgresDSN(t)
-	config := &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)}
-	base, err := gorm.Open(postgres.Open(dsn), config)
+	base, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
 	schema := fmt.Sprintf("host_%d_%d", time.Now().UnixNano(), bareSchemaSeq.Add(1))
-	require.NoError(t, base.Exec(`CREATE SCHEMA `+schema).Error)
-	db, err := gorm.Open(postgres.Open(flywheeltest.WithSearchPath(dsn, schema)), config)
+	_, err = base.ExecContext(context.Background(), `CREATE SCHEMA `+schema)
+	require.NoError(t, err)
+	db, err := sql.Open("pgx", flywheeltest.WithSearchPath(dsn, schema))
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if sqlDB, derr := db.DB(); derr == nil {
-			_ = sqlDB.Close()
-		}
-		_ = base.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`).Error
-		if sqlDB, derr := base.DB(); derr == nil {
-			_ = sqlDB.Close()
-		}
+		_ = db.Close()
+		_, _ = base.ExecContext(context.Background(), `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
+		_ = base.Close()
 	})
-	return db
+	return flywheel.WrapSQL(db)
 }
 
 // TestHostOwnedInstallNeverNeedsTheVersionTablePostgres is the PostgreSQL

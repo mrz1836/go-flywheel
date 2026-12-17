@@ -4,8 +4,6 @@ package core
 
 import (
 	"testing"
-
-	"gorm.io/gorm"
 )
 
 // BenchmarkMaintenanceCallsPostgres is BenchmarkMaintenanceCalls on
@@ -13,5 +11,5 @@ import (
 //
 //	go test -tags=integration -run '^$' -bench BenchmarkMaintenanceCallsPostgres -benchtime 100x -benchmem ./internal/core/
 func BenchmarkMaintenanceCallsPostgres(b *testing.B) {
-	benchMaintenanceCalls(b, func(b *testing.B) *gorm.DB { return NewPostgresIsolatedDB(b) })
+	benchMaintenanceCalls(b, func(b *testing.B) *testDB { return NewPostgresIsolatedDB(b) })
 }

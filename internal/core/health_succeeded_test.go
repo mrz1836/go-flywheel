@@ -5,20 +5,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // assertQueueHealthDoesNotCountSucceededJobs seeds one job in every state, with
 // most of them succeeded as a retained table's are, and asserts the health
 // sample counts every state but succeeded. Shared by the SQLite and PostgreSQL
 // suites.
-func assertQueueHealthDoesNotCountSucceededJobs(t *testing.T, db *gorm.DB) {
+func assertQueueHealthDoesNotCountSucceededJobs(t *testing.T, db Executor) {
 	t.Helper()
 	now := healthAnchor
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	states := []JobState{
 		StateAvailable, StateRunning, StateRetryable, StateScheduled, StatePaused,
@@ -34,7 +33,7 @@ func assertQueueHealthDoesNotCountSucceededJobs(t *testing.T, db *gorm.DB) {
 		})
 	}
 
-	qh, err := SampleQueueHealth(ctx, execOf(db))
+	qh, err := SampleQueueHealth(ctx, db)
 	require.NoError(t, err)
 
 	assert.NotContains(t, qh.CountsByState, string(StateSucceeded),

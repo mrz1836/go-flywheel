@@ -2,6 +2,7 @@ package flywheeltest
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -9,13 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	_ "github.com/glebarez/go-sqlite" // the database/sql driver the SQLite helpers open, registered as "sqlite"
 	core "github.com/mrz1836/go-flywheel/internal/core"
-	"github.com/mrz1836/go-foundation/models"
-	"github.com/mrz1836/go-foundation/testutil"
+	"github.com/mrz1836/go-foundation/ids"
+	"github.com/mrz1836/go-foundation/testutil/logtest"
+	"github.com/mrz1836/go-foundation/testutil/nettest"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // dbSeq disambiguates the per-test shared-cache in-memory DSN.
@@ -23,49 +23,68 @@ import (
 //nolint:gochecknoglobals // sequence counter for per-test DSN uniqueness
 var dbSeq atomic.Uint64
 
-// NewBareSQLite opens a fresh in-memory SQLite database with no schema applied.
-func NewBareSQLite(t testing.TB) *gorm.DB {
+// NewBareSQLite opens a fresh in-memory SQLite database with no schema applied,
+// and returns the executor over it.
+func NewBareSQLite(t testing.TB) core.Executor {
 	t.Helper()
-	dsn := fmt.Sprintf("file:flywheel-test-%d?mode=memory&cache=shared", dbSeq.Add(1))
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if sqlDB, derr := db.DB(); derr == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	return core.WrapSQL(openSQLite(t, memoryDSN()))
+}
+
+// NewSQLDB opens a fresh in-memory SQLite database carrying the full runtime
+// schema, and returns its connection pool, for a test that needs the pool
+// itself: to close it, cap it, or read its statistics. Wrap it with
+// flywheel.WrapSQL for the executor the runtime takes.
+func NewSQLDB(t testing.TB) *sql.DB {
+	t.Helper()
+	db := openSQLite(t, memoryDSN())
+	require.NoError(t, core.Migrate(core.WrapSQL(db)))
 	return db
 }
 
-// NewDB builds a fresh in-memory SQLite database carrying the full runtime schema.
-func NewDB(t testing.TB) *gorm.DB {
+// NewDB opens a fresh in-memory SQLite database carrying the full runtime
+// schema, and returns the executor over it. It is the usual starting point for
+// a unit test.
+func NewDB(t testing.TB) core.Executor {
 	t.Helper()
-	db := NewBareSQLite(t)
-	require.NoError(t, core.Migrate(ExecutorOf(db)))
-	return db
+	return core.WrapSQL(NewSQLDB(t))
 }
 
-// NewWALFileDB opens a fresh file-backed SQLite database in WAL mode — the shape a
-// Node test needs so the runner can write while the test polls for progress.
-func NewWALFileDB(t testing.TB) *gorm.DB {
+// NewWALFileDB opens a fresh file-backed SQLite database in WAL mode, carrying
+// the full runtime schema, and returns the executor over it: the shape a Node
+// test needs so the runner can write while the test polls for progress.
+func NewWALFileDB(t testing.TB) core.Executor {
 	t.Helper()
 	dsn := "file:" + t.TempDir() + "/flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	ex := core.WrapSQL(openSQLite(t, dsn))
+	require.NoError(t, core.Migrate(ex))
+	return ex
+}
+
+// memoryDSN returns the DSN of a fresh shared-cache in-memory database: every
+// connection of one pool reaches the same database, and no two calls share one.
+func memoryDSN() string {
+	return fmt.Sprintf("file:flywheel-test-%d?mode=memory&cache=shared", dbSeq.Add(1))
+}
+
+// openSQLite opens a database/sql pool on dsn and closes it on cleanup.
+func openSQLite(t testing.TB, dsn string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		if sqlDB, derr := db.DB(); derr == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	require.NoError(t, core.Migrate(ExecutorOf(db)))
+	t.Cleanup(func() { _ = db.Close() })
 	return db
 }
 
-// JobState reads the state column for jobID.
-func JobState(t testing.TB, db *gorm.DB, jobID string) string {
+// JobState reads the state column for jobID, or returns the empty string when
+// no job has that id.
+func JobState(t testing.TB, ex core.Executor, jobID string) string {
 	t.Helper()
 	var s string
-	require.NoError(t, db.Table("jobs").Select("state").Where("id = ?", jobID).Scan(&s).Error)
+	err := ex.QueryRow(context.Background(), `SELECT state FROM jobs WHERE id = $1`, jobID).Scan(&s)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ""
+	}
+	require.NoError(t, err)
 	return s
 }
 
@@ -79,7 +98,7 @@ const waitPollInterval = 5 * time.Millisecond
 // first. It is flywheel's
 // WaitForJobWithOptions with timeout as the deadline, reading every 5ms; a
 // non-terminal state is waited for as one of WaitOpts.States.
-func WaitForJobState(t testing.TB, db *gorm.DB, jobID, state string, timeout time.Duration) {
+func WaitForJobState(t testing.TB, ex core.Executor, jobID, state string, timeout time.Duration) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -88,7 +107,7 @@ func WaitForJobState(t testing.TB, db *gorm.DB, jobID, state string, timeout tim
 	if !slices.Contains(core.TerminalStates(), core.JobState(state)) {
 		opts.States = []core.JobState{core.JobState(state)}
 	}
-	view, err := core.WaitForJobWithOptions(ctx, ExecutorOf(db), jobID, opts)
+	view, err := core.WaitForJobWithOptions(ctx, ex, jobID, opts)
 	switch {
 	case errors.Is(err, core.ErrJobNotFound):
 		t.Fatalf("job %s not found while waiting for state %q", jobID, state)
@@ -102,22 +121,23 @@ func WaitForJobState(t testing.TB, db *gorm.DB, jobID, state string, timeout tim
 }
 
 // FreeAddr reserves and releases an ephemeral loopback port for a server to
-// bind. It delegates to go-foundation/testutil so the internal test packages
-// keep their existing import path.
+// bind. It delegates to go-foundation/testutil/nettest so the internal test
+// packages keep their existing import path.
 func FreeAddr(t testing.TB) string {
-	return testutil.FreeAddr(t)
+	return nettest.FreeAddr(t)
 }
 
 // InstallPeriodic seeds a job_periodics row directly, bypassing the work-context
 // save hook, so a scheduler test has a due definition to fire.
-func InstallPeriodic(t testing.TB, db *gorm.DB, slug, kind string, nextRunAt time.Time, active bool) {
+func InstallPeriodic(t testing.TB, ex core.Executor, slug, kind string, nextRunAt time.Time, active bool) {
 	t.Helper()
-	require.NoError(t, db.Exec(
+	now := time.Now().UTC()
+	_, err := core.WithSQLiteTimes(ex).Exec(context.Background(),
 		`INSERT INTO job_periodics(id, slug, kind, args_template, queue, interval_seconds, next_run_at, is_active, created_at, updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		models.NewID(), slug, kind, "{}", "periodic", 60, nextRunAt, active,
-		time.Now().UTC(), time.Now().UTC(),
-	).Error)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+		ids.NewID(), slug, kind, "{}", "periodic", 60, nextRunAt, active, now, now,
+	)
+	require.NoError(t, err)
 }
 
 // SuccessArgs is the args for a worker that always succeeds.
@@ -140,6 +160,7 @@ func (w *SuccessWorker) Work(_ context.Context, _ *core.Job[SuccessArgs]) (core.
 
 // RecordingHandler captures the structured attributes of every log record, so a
 // test can assert on the log's cadence and content rather than on its absence.
-// It aliases go-foundation/testutil.RecordingHandler so the internal test
-// packages keep their existing import path and the map[string]any record shape.
-type RecordingHandler = testutil.RecordingHandler
+// It aliases go-foundation/testutil/logtest.RecordingHandler so the internal
+// test packages keep their existing import path and the map[string]any record
+// shape.
+type RecordingHandler = logtest.RecordingHandler

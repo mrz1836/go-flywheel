@@ -8,12 +8,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // workerReadsInsertMetadataCase enqueues a job with metadata and a request id,
 // and asserts the worker reads both through Job.Metadata and MetadataValue.
-func workerReadsInsertMetadataCase(t *testing.T, db *gorm.DB) {
+func workerReadsInsertMetadataCase(t *testing.T, db Executor) {
 	reg := NewRegistry()
 	var meta json.RawMessage
 	var tenant, count, absent any

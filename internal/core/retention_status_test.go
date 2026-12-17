@@ -7,7 +7,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // retentionStatusRules are the status tests' rules: discarded jobs kept 90
@@ -25,9 +24,9 @@ var retentionStatusRules = []RetentionRule{
 // each row's cutoff, before and under the stats-rollup hold; the oldest job
 // and the due count of only the jobs the row decides; and the same refusals as
 // retention.
-func retentionStatusSuite(t *testing.T, open func(t *testing.T) *gorm.DB) {
+func retentionStatusSuite(t *testing.T, open func(t *testing.T) *testDB) {
 	t.Helper()
-	seed := func(t *testing.T) *gorm.DB {
+	seed := func(t *testing.T) *testDB {
 		t.Helper()
 		db := open(t)
 		seedAged(t, db, "k-succeeded-40d", "k", StateSucceeded, 40*retentionDay)
@@ -65,7 +64,7 @@ func retentionStatusSuite(t *testing.T, open func(t *testing.T) *gorm.DB) {
 	t.Run("a row per rule in order, then the default", func(t *testing.T) {
 		t.Parallel()
 		db := seed(t)
-		rows, err := RetentionStatus(fixedClockCtx(retentionNow), execOf(db), 30*retentionDay, retentionStatusRules)
+		rows, err := RetentionStatus(fixedClockCtx(retentionNow), db, 30*retentionDay, retentionStatusRules)
 		require.NoError(t, err)
 		require.Len(t, rows, 4)
 		assertRow(t, rows[0], RetentionStatusRow{
@@ -88,7 +87,7 @@ func retentionStatusSuite(t *testing.T, open func(t *testing.T) *gorm.DB) {
 	t.Run("without rules every job falls to the default row", func(t *testing.T) {
 		t.Parallel()
 		db := seed(t)
-		rows, err := RetentionStatus(fixedClockCtx(retentionNow), execOf(db), 30*retentionDay, nil)
+		rows, err := RetentionStatus(fixedClockCtx(retentionNow), db, 30*retentionDay, nil)
 		require.NoError(t, err)
 		require.Len(t, rows, 1)
 		assertRow(t, rows[0], RetentionStatusRow{
@@ -102,7 +101,7 @@ func retentionStatusSuite(t *testing.T, open func(t *testing.T) *gorm.DB) {
 		db := seed(t)
 		watermark := ago(60 * retentionDay).Truncate(time.Hour)
 		writeStatsWatermark(t, db, watermark)
-		rows, err := RetentionStatus(fixedClockCtx(retentionNow), execOf(db), 30*retentionDay, retentionStatusRules)
+		rows, err := RetentionStatus(fixedClockCtx(retentionNow), db, 30*retentionDay, retentionStatusRules)
 		require.NoError(t, err)
 		require.Len(t, rows, 4)
 		assert.True(t, ago(90*retentionDay).Equal(rows[0].Cutoff), "a cutoff before the hold is its own")
@@ -119,13 +118,13 @@ func retentionStatusSuite(t *testing.T, open func(t *testing.T) *gorm.DB) {
 		db := open(t)
 		ctx := context.Background()
 		var verr *ValidationError
-		_, err := RetentionStatus(ctx, execOf(db), 30*retentionDay, []RetentionRule{{State: StateRunning, MaxAge: retentionDay}})
+		_, err := RetentionStatus(ctx, db, 30*retentionDay, []RetentionRule{{State: StateRunning, MaxAge: retentionDay}})
 		require.ErrorAs(t, err, &verr)
 		assert.Equal(t, "rules[0].state", verr.Field)
-		_, err = RetentionStatus(ctx, execOf(db), 0, nil)
+		_, err = RetentionStatus(ctx, db, 0, nil)
 		require.ErrorAs(t, err, &verr)
 		assert.Equal(t, "max_age", verr.Field)
-		_, err = RetentionStatus(ctx, execOf(db), -time.Hour, nil)
+		_, err = RetentionStatus(ctx, db, -time.Hour, nil)
 		require.ErrorAs(t, err, &verr)
 		assert.Equal(t, "max_age", verr.Field)
 	})
@@ -134,7 +133,7 @@ func retentionStatusSuite(t *testing.T, open func(t *testing.T) *gorm.DB) {
 // TestRetentionStatusReportsTheOldestRetainedJob runs the suite on SQLite.
 func TestRetentionStatusReportsTheOldestRetainedJob(t *testing.T) {
 	t.Parallel()
-	retentionStatusSuite(t, func(t *testing.T) *gorm.DB {
+	retentionStatusSuite(t, func(t *testing.T) *testDB {
 		t.Helper()
 		return newDB(t)
 	})

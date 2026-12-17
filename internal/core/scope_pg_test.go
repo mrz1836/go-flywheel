@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -21,16 +21,17 @@ func TestParentScopedControlsPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
 	finalized := base.Add(-time.Hour)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	p := "P"
 	seedChildrenBulk(t, db, p, 40, StateAvailable, base)
 	seedChildrenBulk(t, db, p, 5, StateRunning, base)
 	seedChild(t, db, "done", p, "leaf", StateSucceeded, base)
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", "done").Update("finalized_at", finalized).Error)
+	mustExec(t, db, `UPDATE jobs SET finalized_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`,
+		finalized, time.Now(), "done")
 
 	// Pause holds the 40 claimable children in bounded batches.
-	paused, err := PauseByParent(ctx, execOf(db), p, ScopeOpts{BatchSize: 10})
+	paused, err := PauseByParent(ctx, db, p, ScopeOpts{BatchSize: 10})
 	require.NoError(t, err)
 	assert.EqualValues(t, 40, paused.Changed)
 	assert.EqualValues(t, 5, paused.SkippedRunning)
@@ -39,13 +40,13 @@ func TestParentScopedControlsPostgres(t *testing.T) {
 	assert.EqualValues(t, 40, countChildrenInState(t, db, p, StatePaused))
 
 	// Resume returns them to available.
-	resumed, err := ResumeByParent(ctx, execOf(db), p, ScopeOpts{})
+	resumed, err := ResumeByParent(ctx, db, p, ScopeOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 40, resumed.Changed)
 	assert.EqualValues(t, 40, countChildrenInState(t, db, p, StateAvailable))
 
 	// Cancel terminates the 40 and leaves the running and succeeded children alone.
-	cancelled, err := CancelByParent(ctx, execOf(db), p, ScopeOpts{})
+	cancelled, err := CancelByParent(ctx, db, p, ScopeOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 40, cancelled.Changed)
 	assert.EqualValues(t, 5, cancelled.SkippedRunning)
@@ -53,8 +54,7 @@ func TestParentScopedControlsPostgres(t *testing.T) {
 	assert.EqualValues(t, 40, countChildrenInState(t, db, p, StateCancelled))
 	assert.EqualValues(t, 5, countChildrenInState(t, db, p, StateRunning), "running attempts are not interrupted")
 
-	var done jobRow
-	require.NoError(t, db.Where("id = ?", "done").First(&done).Error)
+	done := loadJob(t, db, "done")
 	assert.Equal(t, string(StateSucceeded), done.State, "a succeeded child is never clobbered")
 	require.NotNil(t, done.FinalizedAt)
 	assert.True(t, done.FinalizedAt.Equal(finalized), "its finalized_at is not restamped")

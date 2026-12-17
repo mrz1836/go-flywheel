@@ -12,20 +12,18 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // isRead reports whether query, a statement seen at a connection pool, is a
-// read: a SELECT, other than the SQLite version check the executor runs once
-// per process, which no wait issues itself.
+// read: a SELECT.
 func isRead(query string) bool {
-	return sqlVerb(query) == "SELECT" && normalizeSQL(query) != "SELECT sqlite_version()"
+	return sqlVerb(query) == "SELECT"
 }
 
 // countReads returns a counter of the reads sent through db's connection pool
-// (hookStatements), whether GORM built them or the runtime wrote them as plain
-// SQL. The test's own writes are not reads, so they are not counted.
-func countReads(t *testing.T, db *gorm.DB) *atomic.Int32 {
+// (hookStatements). The test's own writes are not reads, so they are not
+// counted.
+func countReads(t *testing.T, db Executor) *atomic.Int32 {
 	t.Helper()
 	var n atomic.Int32
 	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
@@ -42,7 +40,7 @@ func countReads(t *testing.T, db *gorm.DB) *atomic.Int32 {
 // the reader blocks until release is called. A test changes the row between
 // two reads of a wait at a known point this way, with no sleeps. The test's own
 // writes are not reads, so they pass.
-func pauseAfterRead(t *testing.T, db *gorm.DB, n int32) (reached <-chan struct{}, release func()) {
+func pauseAfterRead(t *testing.T, db Executor, n int32) (reached <-chan struct{}, release func()) {
 	t.Helper()
 	var reads atomic.Int32
 	hit, gate := make(chan struct{}), make(chan struct{})
@@ -66,19 +64,20 @@ type waitResult struct {
 }
 
 // waitAsync runs WaitForJobWithOptions on its own goroutine.
-func waitAsync(ctx context.Context, db *gorm.DB, id string, opts WaitOpts) <-chan waitResult {
+func waitAsync(ctx context.Context, db Executor, id string, opts WaitOpts) <-chan waitResult {
 	out := make(chan waitResult, 1)
 	go func() {
-		view, err := WaitForJobWithOptions(ctx, execOf(db), id, opts)
+		view, err := WaitForJobWithOptions(ctx, db, id, opts)
 		out <- waitResult{view, err}
 	}()
 	return out
 }
 
 // setState moves a job to state directly.
-func setState(t *testing.T, db *gorm.DB, id string, state JobState) {
+func setState(t *testing.T, db Executor, id string, state JobState) {
 	t.Helper()
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", id).Update("state", string(state)).Error)
+	mustExec(t, db, `UPDATE jobs SET state = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`,
+		string(state), time.Now(), id)
 }
 
 // fastPoll is the cadence the wait tests poll at, so a live job is read many
@@ -148,7 +147,7 @@ func TestWaitForJobRejectsAnUnknownState(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	view, err := WaitForJobWithOptions(ctx, execOf(db), "j", WaitOpts{States: []JobState{StateRunning, "bogus"}})
+	view, err := WaitForJobWithOptions(ctx, db, "j", WaitOpts{States: []JobState{StateRunning, "bogus"}})
 	require.ErrorIs(t, err, ErrValidation)
 	assert.EqualError(t, err, `flywheel: states "bogus" is not a job state`)
 	assert.Equal(t, JobView{}, view)
@@ -166,13 +165,13 @@ func TestWaitForJobReturnsATerminalJobAtOnce(t *testing.T) {
 			seedJob(t, db, jobRow{ID: "j", Kind: "k", State: string(state)})
 			reads := countReads(t, db)
 
-			view, err := WaitForJobWithOptions(context.Background(), execOf(db), "j", WaitOpts{PollInterval: time.Hour})
+			view, err := WaitForJobWithOptions(context.Background(), db, "j", WaitOpts{PollInterval: time.Hour})
 			require.NoError(t, err)
 			assert.Equal(t, string(state), view.State)
 			assert.Equal(t, "j", view.ID)
 			assert.EqualValues(t, 1, reads.Load(), "one read, no initial sleep")
 
-			view, err = WaitForJob(context.Background(), execOf(db), "j")
+			view, err = WaitForJob(context.Background(), db, "j")
 			require.NoError(t, err)
 			assert.Equal(t, string(state), view.State, "WaitForJob is the zero-options wait")
 		})
@@ -209,7 +208,7 @@ func TestWaitForJobStopsOnARequestedState(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		seedJob(t, db, jobRow{ID: "j", Kind: "k", State: string(StateRunning)})
-		view, err := WaitForJobWithOptions(context.Background(), execOf(db), "j", running)
+		view, err := WaitForJobWithOptions(context.Background(), db, "j", running)
 		require.NoError(t, err)
 		assert.Equal(t, string(StateRunning), view.State)
 	})
@@ -233,7 +232,7 @@ func TestWaitForJobStopsOnARequestedState(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		seedJob(t, db, jobRow{ID: "j", Kind: "k", State: string(StateCancelled)})
-		view, err := WaitForJobWithOptions(context.Background(), execOf(db), "j", running)
+		view, err := WaitForJobWithOptions(context.Background(), db, "j", running)
 		require.NoError(t, err)
 		assert.Equal(t, string(StateCancelled), view.State)
 	})
@@ -253,7 +252,7 @@ func TestWaitForJobKeepsWaitingThroughLiveStates(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
 
-			view, err := WaitForJobWithOptions(ctx, execOf(db), "j", fastPoll)
+			view, err := WaitForJobWithOptions(ctx, db, "j", fastPoll)
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			assert.EqualError(t, err, fmt.Sprintf(`flywheel: wait for job "j": still %s: context deadline exceeded`, state))
 			assert.Equal(t, string(state), view.State, "the view is the last one read")
@@ -272,7 +271,7 @@ func TestWaitForJobContextAlreadyDoneReadsNothing(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	view, err := WaitForJob(ctx, execOf(db), "j")
+	view, err := WaitForJob(ctx, db, "j")
 	require.ErrorIs(t, err, context.Canceled)
 	assert.EqualError(t, err, `flywheel: wait for job "j": no state observed: context canceled`)
 	assert.Equal(t, JobView{}, view)
@@ -290,7 +289,7 @@ func TestWaitForJobContextCutsTheIntervalShort(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	view, err := WaitForJobWithOptions(ctx, execOf(db), "j", WaitOpts{PollInterval: time.Hour})
+	view, err := WaitForJobWithOptions(ctx, db, "j", WaitOpts{PollInterval: time.Hour})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(start), 10*time.Second, "the hour-long interval was cut short")
 	assert.Equal(t, string(StateAvailable), view.State)
@@ -315,7 +314,7 @@ func TestWaitForJobReadInterruptedByContextReportsTheContext(t *testing.T) {
 		return nil
 	}})
 
-	view, err := WaitForJobWithOptions(ctx, execOf(db), "j", fastPoll)
+	view, err := WaitForJobWithOptions(ctx, db, "j", fastPoll)
 	require.ErrorIs(t, err, context.Canceled)
 	assert.EqualError(t, err, `flywheel: wait for job "j": still retryable: context canceled`)
 	assert.Equal(t, string(StateRetryable), view.State)
@@ -325,18 +324,18 @@ func TestWaitForJobReadInterruptedByContextReportsTheContext(t *testing.T) {
 // ErrJobNotFound at once, as FindJob does.
 func TestWaitForJobMissingJob(t *testing.T) {
 	t.Parallel()
-	for name, seed := range map[string]func(t *testing.T, db *gorm.DB){
-		"never existed": func(*testing.T, *gorm.DB) {},
-		"soft-deleted": func(t *testing.T, db *gorm.DB) {
+	for name, seed := range map[string]func(t *testing.T, db Executor){
+		"never existed": func(*testing.T, Executor) {},
+		"soft-deleted": func(t *testing.T, db Executor) {
 			seedJob(t, db, jobRow{ID: "j", Kind: "k", State: string(StateAvailable)})
-			require.NoError(t, db.Delete(&jobRow{}, "id = ?", "j").Error)
+			softDeleteJob(t, db, "j")
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			seed(t, db)
-			view, err := WaitForJob(context.Background(), execOf(db), "j")
+			view, err := WaitForJob(context.Background(), db, "j")
 			assert.Same(t, ErrJobNotFound, err, "the bare sentinel")
 			assert.Equal(t, JobView{}, view)
 		})
@@ -353,7 +352,7 @@ func TestWaitForJobDeletedMidWait(t *testing.T) {
 
 	done := waitAsync(context.Background(), db, "j", fastPoll)
 	<-reached
-	require.NoError(t, db.Unscoped().Delete(&jobRow{}, "id = ?", "j").Error)
+	mustExec(t, db, `DELETE FROM jobs WHERE id = $1`, "j")
 	release()
 
 	res := <-done
@@ -376,7 +375,7 @@ func TestWaitForJobSurfacesAReadError(t *testing.T) {
 		return nil
 	}})
 
-	view, err := WaitForJob(context.Background(), execOf(db), "j")
+	view, err := WaitForJob(context.Background(), db, "j")
 	require.ErrorIs(t, err, errRead)
 	assert.NotErrorIs(t, err, ErrJobNotFound)
 	assert.True(t, strings.HasPrefix(err.Error(), `flywheel: wait for job "j": `), err.Error())
@@ -394,7 +393,7 @@ func TestWaitForJobOnlyReads(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 
-	_, err := WaitForJobWithOptions(ctx, execOf(rec), "j", fastPoll)
+	_, err := WaitForJobWithOptions(ctx, rec, "j", fastPoll)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.NotEmpty(t, *sqls)
 	for _, s := range *sqls {
@@ -454,7 +453,7 @@ var waitPoll = WaitOpts{PollInterval: 5 * time.Millisecond, MaxPollInterval: 20 
 // assertWaitFollowsARealRunner enqueues a job, lets a real runner work it, and
 // proves the wait returns its terminal view and LatestRun its output. It is
 // shared by the SQLite and (integration) PostgreSQL suites.
-func assertWaitFollowsARealRunner(t *testing.T, db *gorm.DB, newRunner func(*Registry) *Runner) {
+func assertWaitFollowsARealRunner(t *testing.T, db Executor, newRunner func(*Registry) *Runner) {
 	t.Helper()
 	w := &waitWorker{}
 	reg := NewRegistry()
@@ -462,16 +461,16 @@ func assertWaitFollowsARealRunner(t *testing.T, db *gorm.DB, newRunner func(*Reg
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	id, err := Insert(ctx, NewClient(execOf(db)), waitArgs{Subject: "s-1"}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(db), waitArgs{Subject: "s-1"}, InsertOpts{})
 	require.NoError(t, err)
 	startRunner(t, newRunner(reg))
 
-	view, err := WaitForJobWithOptions(ctx, execOf(db), id, waitPoll)
+	view, err := WaitForJobWithOptions(ctx, db, id, waitPoll)
 	require.NoError(t, err)
 	assert.Equal(t, string(StateSucceeded), view.State)
 	assert.NotNil(t, view.FinalizedAt)
 
-	run, ok, err := LatestRun(ctx, execOf(db), id)
+	run, ok, err := LatestRun(ctx, db, id)
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Equal(t, string(OutcomeSuccess), run.Outcome)
@@ -512,7 +511,7 @@ func enqueueOrJoin(ctx context.Context, c *Client, args waitArgs, key string) (s
 // and legitimately start a second run. Concurrent callers race the insert; the
 // others join one at a time.
 func assertEnqueueOrJoinRunsTheWorkOnce(
-	t *testing.T, db *gorm.DB, newRunner func(*Registry) *Runner, callers int, concurrent bool,
+	t *testing.T, db Executor, newRunner func(*Registry) *Runner, callers int, concurrent bool,
 ) {
 	t.Helper()
 	w := &waitWorker{gate: make(chan struct{})}
@@ -521,7 +520,7 @@ func assertEnqueueOrJoinRunsTheWorkOnce(
 	startRunner(t, newRunner(reg))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	c := NewClient(execOf(db))
+	c := NewClient(db)
 
 	ids := make([]string, callers)
 	views := make([]JobView, callers)
@@ -536,7 +535,7 @@ func assertEnqueueOrJoinRunsTheWorkOnce(
 				ids[i], errs[i] = enqueueOrJoin(ctx, c, waitArgs{Subject: "repo-1"}, "sync:repo-1")
 				joined.Done()
 				if errs[i] == nil {
-					views[i], errs[i] = WaitForJobWithOptions(ctx, execOf(db), ids[i], waitPoll)
+					views[i], errs[i] = WaitForJobWithOptions(ctx, db, ids[i], waitPoll)
 				}
 			}()
 		}
@@ -550,7 +549,7 @@ func assertEnqueueOrJoinRunsTheWorkOnce(
 		}
 		close(w.gate)
 		for i := range callers {
-			views[i], errs[i] = WaitForJobWithOptions(ctx, execOf(db), ids[i], waitPoll)
+			views[i], errs[i] = WaitForJobWithOptions(ctx, db, ids[i], waitPoll)
 		}
 	}
 
@@ -560,7 +559,7 @@ func assertEnqueueOrJoinRunsTheWorkOnce(
 		assert.Equal(t, string(StateSucceeded), views[i].State, "caller %d saw it succeed", i)
 	}
 	assert.EqualValues(t, 1, w.runs.Load(), "the work ran once")
-	run, ok, err := LatestRun(ctx, execOf(db), ids[0])
+	run, ok, err := LatestRun(ctx, db, ids[0])
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.JSONEq(t, `{"subject":"repo-1"}`, string(run.Output))

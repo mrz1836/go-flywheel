@@ -9,7 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // selectedColumns returns the table a SELECT reads from and the bare names of
@@ -48,7 +47,7 @@ func selectedColumns(sql string) (table string, cols []string, ok bool) {
 // FailureView reports, that the runs read takes each job's own final attempt
 // rather than every attempt, and that the rows are what the read has always
 // returned. Shared by the SQLite and PostgreSQL suites.
-func assertRecentFailuresLoadsNoArgsOrOutput(t *testing.T, db *gorm.DB) {
+func assertRecentFailuresLoadsNoArgsOrOutput(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	big := jsonText(`{"blob":"` + strings.Repeat("x", 4096) + `"}`)
@@ -77,7 +76,7 @@ func assertRecentFailuresLoadsNoArgsOrOutput(t *testing.T, db *gorm.DB) {
 	}
 
 	sqls, recorded := recordPoolStatements(t, db)
-	got, err := RecentFailures(ctx, execOf(recorded), RecentFailuresParams{Limit: 10})
+	got, err := RecentFailures(ctx, recorded, RecentFailuresParams{Limit: 10})
 	require.NoError(t, err)
 
 	require.Len(t, got, 2)

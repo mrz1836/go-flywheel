@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -82,7 +82,7 @@ func TestSchedulerSampleHealthReturnsSnapshot(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := healthAnchor
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 	seedJob(t, db, jobRow{ID: "sh1", Kind: "k", State: string(StateAvailable), ScheduledAt: now.Add(-time.Minute)})
 	seedJob(t, db, jobRow{ID: "sh2", Kind: "k", State: string(StateRunning), ScheduledAt: now.Add(-time.Minute)})
 
@@ -98,14 +98,14 @@ func TestSchedulerRunEmitsHealthHeartbeatOnCadence(t *testing.T) {
 	t.Parallel()
 	db := newWALFileDB(t) // file-backed WAL so the Run goroutine and the sampler don't deadlock
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	// A ready job so the heartbeat has something to report.
 	seedJob(t, db, jobRow{ID: "hb1", Kind: "k", State: string(StateAvailable), ScheduledAt: now.Add(-time.Minute)})
 
 	handler := &captureHandler{}
 	sched := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)),
+		DB: db, Client: NewClient(db),
 		Logger:               slog.New(handler),
 		TickInterval:         time.Hour, // keep the periodic and lease sweeps quiet
 		SweepInterval:        time.Hour,
@@ -124,13 +124,11 @@ func TestSchedulerRunEmitsHealthHeartbeatOnCadence(t *testing.T) {
 func TestSchedulerLogHealthLogsSampleError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
+	require.NoError(t, sqlDBOf(t, db).Close())
 
 	handler := &captureHandler{}
 	sched := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(handler),
+		DB: db, Client: NewClient(db), Logger: slog.New(handler),
 	})
 	// A failing sample is logged and swallowed — it must not panic or stop the loop.
 	assert.NotPanics(t, func() { sched.logHealth(context.Background()) })
@@ -156,7 +154,7 @@ func TestSchedulerLogHealthLogsLagAsNumber(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
-			ctx := clockCtx(context.Background(), models.NewFixedClock(healthAnchor))
+			ctx := clockCtx(context.Background(), clock.NewFixedClock(healthAnchor))
 			if tt.seedReady {
 				seedJob(t, db, jobRow{
 					ID: "lag1", Kind: "k", State: string(StateAvailable),
@@ -166,7 +164,7 @@ func TestSchedulerLogHealthLogsLagAsNumber(t *testing.T) {
 
 			var buf bytes.Buffer
 			sched := newSchedulerCfg(t, SchedulerConfig{
-				DB: execOf(db), Client: NewClient(execOf(db)),
+				DB: db, Client: NewClient(db),
 				Logger: slog.New(slog.NewJSONHandler(&buf, nil)),
 			})
 			sched.logHealth(ctx)
@@ -197,7 +195,7 @@ func TestTheHealthPulseReadsOnlyItsHealthQueues(t *testing.T) {
 	seedHistory(t, db, hist)
 	h := &captureHandler{}
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(h),
+		DB: db, Client: NewClient(db), Logger: slog.New(h),
 		StatsRollupInterval: time.Minute, HealthSampleInterval: time.Minute,
 		HealthQueues: []string{"mail"},
 	})
@@ -248,7 +246,7 @@ func TestNewSchedulerRefusesAnEmptyHealthQueue(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	s, err := NewSchedulerWithConfig(SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Driver: noGraceSQLiteDriver(db),
+		DB: db, Client: NewClient(db), Driver: noGraceSQLiteDriver(db),
 		HealthQueues: []string{"mail", ""},
 	})
 	require.ErrorIs(t, err, ErrValidation)
@@ -264,11 +262,11 @@ func TestSchedulerRunNoHeartbeatWhenIntervalZero(t *testing.T) {
 	t.Parallel()
 	db := newWALFileDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	handler := &captureHandler{}
 	sched := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)),
+		DB: db, Client: NewClient(db),
 		Logger:        slog.New(handler),
 		TickInterval:  time.Hour,
 		SweepInterval: time.Hour,

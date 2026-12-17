@@ -63,8 +63,8 @@ break in a release that is compatible by these rules. Avoid them in code that sh
 **Interfaces never gain a method.** Every exported interface in this module is one a host implements, or
 satisfies with a value of its own: `Worker` and the optional interfaces a worker may add (`Retryable`,
 `Classifier`, `Defaults`, `Timeouter`, and the rest), `Observer`, `observers.MetricsRecorder`, `Limiter`,
-`HTTPDoer`, `Driver`, the `Executor` family, `SQLConn`, `pgxexec.Querier`, and `executortest.Binder`. A
-new method would break every implementation, so a new capability goes in a new optional interface, which
+`HTTPDoer`, `Driver`, the `Executor` family, `SQLConn`, and `pgxexec.Querier`. A new method would break
+every implementation, so a new capability goes in a new optional interface, which
 the runtime detects with a type assertion: `DialectProvider` extends `Executor` that way.
 
 **Types from other modules follow their own promise.** Some signatures carry types this module does not

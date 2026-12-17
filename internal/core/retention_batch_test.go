@@ -10,38 +10,28 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // seedTerminalJobs writes n succeeded jobs finalized at finalizedAt, each with a
 // finished run row, which is the shape a long-lived database presents to a
 // retention pass.
-func seedTerminalJobs(t testing.TB, db *gorm.DB, n int, finalizedAt time.Time) {
+func seedTerminalJobs(t testing.TB, db Executor, n int, finalizedAt time.Time) {
 	t.Helper()
 	for i := range n {
 		id := fmt.Sprintf("terminal-%04d", i)
-		require.NoError(t, db.Create(&jobRow{
+		require.NoError(t, createJob(context.Background(), db, &jobRow{
 			ID: id, CreatedAt: finalizedAt, UpdatedAt: finalizedAt,
 			Kind: "retention.batch", Queue: "default", Args: []byte(`{}`),
 			Priority: 100, State: string(StateSucceeded), Attempt: 1, MaxAttempts: 25,
 			ScheduledAt: finalizedAt, FinalizedAt: &finalizedAt,
 			Tags: []byte(`[]`), Metadata: []byte(`{}`),
-		}).Error)
-		require.NoError(t, db.Create(&jobRunRow{
+		}))
+		require.NoError(t, createRun(context.Background(), db, &jobRunRow{
 			ID: "trun-" + id, JobID: id, Attempt: 1, ExecutorClass: "local",
 			ExecutorID: "exec-1", StartedAt: finalizedAt, FinishedAt: &finalizedAt,
 			Outcome: string(OutcomeSuccess), CreatedAt: finalizedAt,
-		}).Error)
+		}))
 	}
-}
-
-// countRows returns how many rows the model currently holds.
-func countRows(t testing.TB, db *gorm.DB, model any) int64 {
-	t.Helper()
-	var n int64
-	require.NoError(t, db.Model(model).Count(&n).Error)
-	return n
 }
 
 // TestDeleteFinishedJobsReportsTheTotalAcrossBatches proves the loop runs to
@@ -54,13 +44,13 @@ func TestDeleteFinishedJobsReportsTheTotalAcrossBatches(t *testing.T) {
 	seedTerminalJobs(t, db, 250, old)
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 40},
+		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 40},
 	)
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 250, deleted, "the count is the total across every batch")
-	assert.EqualValues(t, 0, countRows(t, db, &jobRow{}))
-	assert.EqualValues(t, 0, countRows(t, db, &jobRunRow{}), "audit rows go with their jobs")
+	assert.EqualValues(t, 0, countRows(t, db, "jobs WHERE deleted_at IS NULL"))
+	assert.EqualValues(t, 0, countRows(t, db, "job_runs"), "audit rows go with their jobs")
 }
 
 // TestDeleteFinishedJobsHonorsTheBatchCeiling proves MaxBatches bounds one
@@ -73,12 +63,12 @@ func TestDeleteFinishedJobsHonorsTheBatchCeiling(t *testing.T) {
 	seedTerminalJobs(t, db, 100, old)
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 10, MaxBatches: 3},
+		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 10, MaxBatches: 3},
 	)
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 30, deleted, "the pass stops on its ceiling")
-	assert.EqualValues(t, 70, countRows(t, db, &jobRow{}), "the rest survives for the next pass")
+	assert.EqualValues(t, 70, countRows(t, db, "jobs WHERE deleted_at IS NULL"), "the rest survives for the next pass")
 }
 
 // TestDeleteFinishedJobsResumesWhereTheCeilingStoppedIt proves the cursor is not
@@ -94,14 +84,14 @@ func TestDeleteFinishedJobsResumesWhereTheCeilingStoppedIt(t *testing.T) {
 	total := int64(0)
 	for range 5 {
 		n, err := DeleteFinishedJobsWithOptions(
-			context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 10, MaxBatches: 1},
+			context.Background(), db, time.Now(), RetentionOpts{BatchSize: 10, MaxBatches: 1},
 		)
 		require.NoError(t, err)
 		total += n
 	}
 
 	assert.EqualValues(t, 50, total, "successive bounded passes drain the whole backlog")
-	assert.EqualValues(t, 0, countRows(t, db, &jobRow{}))
+	assert.EqualValues(t, 0, countRows(t, db, "jobs WHERE deleted_at IS NULL"))
 }
 
 // TestDeleteFinishedJobsLeavesJobsInsideTheWindow proves the cutoff still
@@ -114,21 +104,21 @@ func TestDeleteFinishedJobsLeavesJobsInsideTheWindow(t *testing.T) {
 	seedTerminalJobs(t, db, 10, now.Add(-90*24*time.Hour))
 
 	recent := now.Add(-time.Minute)
-	require.NoError(t, db.Create(&jobRow{
+	require.NoError(t, createJob(context.Background(), db, &jobRow{
 		ID: "recent", CreatedAt: recent, UpdatedAt: recent,
 		Kind: "retention.batch", Queue: "default", Args: []byte(`{}`),
 		Priority: 100, State: string(StateSucceeded), Attempt: 1, MaxAttempts: 25,
 		ScheduledAt: recent, FinalizedAt: &recent,
 		Tags: []byte(`[]`), Metadata: []byte(`{}`),
-	}).Error)
+	}))
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), execOf(db), now.Add(-time.Hour), RetentionOpts{BatchSize: 3},
+		context.Background(), db, now.Add(-time.Hour), RetentionOpts{BatchSize: 3},
 	)
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 10, deleted)
-	assert.EqualValues(t, 1, countRows(t, db, &jobRow{}), "a job inside the window survives")
+	assert.EqualValues(t, 1, countRows(t, db, "jobs WHERE deleted_at IS NULL"), "a job inside the window survives")
 }
 
 // TestDeleteFinishedJobsLeavesNonTerminalJobsAlone proves a running or available
@@ -142,12 +132,12 @@ func TestDeleteFinishedJobsLeavesNonTerminalJobsAlone(t *testing.T) {
 	seedExpiredLeases(t, db, 3, time.Now().UTC())
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 2},
+		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 2},
 	)
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 5, deleted)
-	assert.EqualValues(t, 3, countRows(t, db, &jobRow{}), "the running jobs survive")
+	assert.EqualValues(t, 3, countRows(t, db, "jobs WHERE deleted_at IS NULL"), "the running jobs survive")
 }
 
 // TestRetentionBatchSizeIsNeverUnbounded states the bound guarantee
@@ -176,33 +166,23 @@ func TestDeleteFinishedJobsCancelledReportsPartialProgress(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	deleted, err := DeleteFinishedJobsWithOptions(ctx, execOf(db), time.Now(), RetentionOpts{BatchSize: 10})
+	deleted, err := DeleteFinishedJobsWithOptions(ctx, db, time.Now(), RetentionOpts{BatchSize: 10})
 
 	require.ErrorIs(t, err, context.Canceled, "a cancelled pass wraps the context error")
 	assert.EqualValues(t, 0, deleted)
 	assert.Contains(t, err.Error(), "cancelled after 0 deleted", "the error names the progress made")
-	assert.EqualValues(t, 40, countRows(t, db, &jobRow{}), "nothing was touched")
+	assert.EqualValues(t, 40, countRows(t, db, "jobs WHERE deleted_at IS NULL"), "nothing was touched")
 }
 
-// stmtRecorder captures every statement it is shown, in order: as a GORM
-// logger, every statement GORM sends, or, installed on a connection pool
-// (recordPool), every statement sent through it, however it was built.
+// stmtRecorder captures every statement it is shown, in order: installed on a
+// connection pool (recordPool), every statement sent through it, however it
+// was built.
 //
 // The statements are built inside unexported code, so there is nothing to
 // import and a copy kept here would drift.
 type stmtRecorder struct {
 	mu   sync.Mutex
 	sqls []string
-}
-
-func (r *stmtRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
-func (r *stmtRecorder) Info(context.Context, string, ...any)     {}
-func (r *stmtRecorder) Warn(context.Context, string, ...any)     {}
-func (r *stmtRecorder) Error(context.Context, string, ...any)    {}
-
-func (r *stmtRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
-	sql, _ := fc()
-	r.record(sql)
 }
 
 // record keeps one statement.
@@ -214,7 +194,7 @@ func (r *stmtRecorder) record(sql string) {
 
 // recordPool records every statement sent through db's connection pool, those
 // of the transactions begun from it included (hookStatements).
-func (r *stmtRecorder) recordPool(t testing.TB, db *gorm.DB) {
+func (r *stmtRecorder) recordPool(t testing.TB, db Executor) {
 	t.Helper()
 	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
 		r.record(query)
@@ -265,7 +245,7 @@ func TestDeleteFinishedJobsDeletesRunsBeforeJobsInEveryBatch(t *testing.T) {
 	rec.recordPool(t, db)
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 10},
+		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 10},
 	)
 	require.NoError(t, err)
 	require.EqualValues(t, 25, deleted)

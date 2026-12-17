@@ -4,8 +4,6 @@ package core
 
 import (
 	"testing"
-
-	"gorm.io/gorm"
 )
 
 // TestRunLogsArePrunedWithTheirRunsPostgres runs the prune suite on PostgreSQL
@@ -13,9 +11,9 @@ import (
 // cascade: every delete path removes the lines before the runs they reference.
 func TestRunLogsArePrunedWithTheirRunsPostgres(t *testing.T) {
 	t.Parallel()
-	runLogsPruneSuite(t, func(t *testing.T) (*gorm.DB, Driver) {
+	runLogsPruneSuite(t, func(t *testing.T) (*testDB, Driver) {
 		t.Helper()
 		db := NewPostgresIsolatedDB(t)
-		return db, NewPostgresDriver(execOf(db))
+		return db, NewPostgresDriver(db)
 	}, true)
 }

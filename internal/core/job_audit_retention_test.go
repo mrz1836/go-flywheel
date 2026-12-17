@@ -12,10 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestEntriesOutliveTheirJob proves retention deletes a job and keeps its
@@ -25,14 +24,14 @@ func TestEntriesOutliveTheirJob(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 	seedJob(t, db, jobRow{ID: "gone-1", Kind: "leaf", State: string(StateAvailable), ScheduledAt: time.Now().UTC()})
-	require.NoError(t, CancelJob(ctx, execOf(db), "gone-1"))
+	require.NoError(t, CancelJob(ctx, db, "gone-1"))
 
-	n, err := DeleteFinishedJobs(ctx, execOf(db), time.Now().Add(time.Hour))
+	n, err := DeleteFinishedJobs(ctx, db, time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	require.EqualValues(t, 1, n)
-	assert.Zero(t, countRows(t, db.Unscoped(), &jobRow{}), "the job is gone")
+	assert.Zero(t, countRows(t, db, "jobs"), "the job is gone")
 
-	page, err := ListAudit(ctx, execOf(db), ListAuditParams{TargetType: AuditTargetJob, TargetID: "gone-1"})
+	page, err := ListAudit(ctx, db, ListAuditParams{TargetType: AuditTargetJob, TargetID: "gone-1"})
 	require.NoError(t, err)
 	require.Len(t, page.Entries, 1, "its history is not")
 	assert.Equal(t, AuditCancelled, page.Entries[0].Action)
@@ -40,7 +39,7 @@ func TestEntriesOutliveTheirJob(t *testing.T) {
 
 // seedAgedAuditEntries writes five entries older than cutoff, oldest first
 // (old-1 … old-5), and two newer ones.
-func seedAgedAuditEntries(t testing.TB, db *gorm.DB, cutoff time.Time) {
+func seedAgedAuditEntries(t testing.TB, db Executor, cutoff time.Time) {
 	t.Helper()
 	for i, id := range []string{"old-1", "old-2", "old-3", "old-4", "old-5"} {
 		seedAuditEntry(t, db, jobAuditRow{
@@ -57,16 +56,14 @@ func seedAgedAuditEntries(t testing.TB, db *gorm.DB, cutoff time.Time) {
 }
 
 // remainingAuditIDs returns the ids job_audit still holds, oldest first.
-func remainingAuditIDs(t testing.TB, db *gorm.DB) []string {
+func remainingAuditIDs(t testing.TB, db Executor) []string {
 	t.Helper()
-	var ids []string
-	require.NoError(t, db.Model(&jobAuditRow{}).Order("created_at, id").Pluck("id", &ids).Error)
-	return ids
+	return queryStringList(t, db, "SELECT id FROM job_audit ORDER BY created_at, id")
 }
 
 // afterAuditDeletes calls fn after each delete of job_audit entries that ran,
 // seen at db's connection pool (hookStatements), however it was built.
-func afterAuditDeletes(t *testing.T, db *gorm.DB, fn func()) {
+func afterAuditDeletes(t *testing.T, db Executor, fn func()) {
 	t.Helper()
 	hookStatements(t, db, stmtHook{executed: func(_ context.Context, query string, _ []any, _ int64) {
 		if strings.HasPrefix(normalizeSQL(query), "DELETE FROM job_audit ") {
@@ -107,7 +104,7 @@ func TestDeleteAuditEntriesPrunesOnlyOlderEntriesInBatches(t *testing.T) {
 		var deletes atomic.Int32
 		afterAuditDeletes(t, db, func() { deletes.Add(1) })
 
-		n, err := DeleteAuditEntriesWithOptions(context.Background(), execOf(db), cutoff, RetentionOpts{BatchSize: 2})
+		n, err := DeleteAuditEntriesWithOptions(context.Background(), db, cutoff, RetentionOpts{BatchSize: 2})
 		require.NoError(t, err)
 		assert.EqualValues(t, 5, n)
 		assert.EqualValues(t, 3, deletes.Load(), "batches of two: 2, 2, and 1")
@@ -119,7 +116,7 @@ func TestDeleteAuditEntriesPrunesOnlyOlderEntriesInBatches(t *testing.T) {
 		db := newDB(t)
 		seedAgedAuditEntries(t, db, cutoff)
 
-		n, err := DeleteAuditEntriesWithOptions(context.Background(), execOf(db), cutoff,
+		n, err := DeleteAuditEntriesWithOptions(context.Background(), db, cutoff,
 			RetentionOpts{BatchSize: 2, MaxBatches: 1})
 		require.NoError(t, err)
 		assert.EqualValues(t, 2, n)
@@ -133,7 +130,7 @@ func TestDeleteAuditEntriesPrunesOnlyOlderEntriesInBatches(t *testing.T) {
 		ctx := &cancelAfterContext{Context: context.Background()}
 		afterAuditDeletes(t, db, ctx.cancel)
 
-		n, err := DeleteAuditEntriesWithOptions(ctx, execOf(db), cutoff, RetentionOpts{BatchSize: 2})
+		n, err := DeleteAuditEntriesWithOptions(ctx, db, cutoff, RetentionOpts{BatchSize: 2})
 		require.ErrorIs(t, err, context.Canceled)
 		assert.Contains(t, err.Error(), "cancelled after 2 deleted")
 		assert.EqualValues(t, 2, n, "the first batch committed")
@@ -145,7 +142,7 @@ func TestDeleteAuditEntriesPrunesOnlyOlderEntriesInBatches(t *testing.T) {
 		db := newDB(t)
 		seedAgedAuditEntries(t, db, cutoff)
 
-		n, err := DeleteAuditEntries(context.Background(), execOf(db), cutoff)
+		n, err := DeleteAuditEntries(context.Background(), db, cutoff)
 		require.NoError(t, err)
 		assert.EqualValues(t, 5, n)
 		assert.Equal(t, []string{"new-1", "new-2"}, remainingAuditIDs(t, db))
@@ -201,12 +198,12 @@ func TestSchedulerPrunesAuditEntriesOnlyWithAuditRetention(t *testing.T) {
 		seedAgedAuditEntries(t, db, now.Add(-24*time.Hour))
 		logs := &syncBuffer{}
 		s := newSchedulerCfg(t, SchedulerConfig{
-			DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(slog.NewJSONHandler(logs, nil)),
+			DB: db, Client: NewClient(db), Logger: slog.New(slog.NewJSONHandler(logs, nil)),
 			AuditRetention: 24 * time.Hour,
 		})
 		assert.Contains(t, activityNames(s), "retention", "the activity runs without RetentionMaxAge")
 
-		s.pruneOnce(clockCtx(context.Background(), models.NewFixedClock(now)))
+		s.pruneOnce(clockCtx(context.Background(), clock.NewFixedClock(now)))
 		assert.Equal(t, []string{"new-1", "new-2"}, remainingAuditIDs(t, db), "entries older than 24 hours are gone")
 		var pruned []map[string]any
 		for _, line := range logs.lines(t) {
@@ -222,13 +219,13 @@ func TestSchedulerPrunesAuditEntriesOnlyWithAuditRetention(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		seedAgedAuditEntries(t, db, now.Add(-24*time.Hour))
-		ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+		ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
-		plain := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db))})
+		plain := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db)})
 		assert.NotContains(t, activityNames(plain), "retention")
 		plain.pruneOnce(ctx)
 
-		jobsOnly := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), RetentionMaxAge: 48 * time.Hour})
+		jobsOnly := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), RetentionMaxAge: 48 * time.Hour})
 		assert.Contains(t, activityNames(jobsOnly), "retention")
 		jobsOnly.pruneOnce(ctx)
 
@@ -245,12 +242,12 @@ func TestSchedulerWithAuditRetentionRefusesASchemaWithoutTheAuditTable(t *testin
 	t.Parallel()
 	db := newBareSQLite(t)
 	installPreviousReleaseSchema(t, db)
-	require.NoError(t, db.Exec("DROP TABLE job_audit").Error)
+	mustExec(t, db, "DROP TABLE job_audit")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db), AuditRetention: 24 * time.Hour,
+		DB: db, Client: NewClient(db), Driver: driverForTest(t, db), AuditRetention: 24 * time.Hour,
 	})
 	err := s.Run(ctx)
 	require.ErrorIs(t, err, ErrSchemaOutdated)
@@ -266,29 +263,28 @@ func TestSchedulerWithAuditRetentionRefusesASchemaWithoutTheAuditTable(t *testin
 func TestTheRuntimeStartsWithoutTheAuditTable(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	require.NoError(t, db.Exec("DROP TABLE job_audit").Error)
+	mustExec(t, db, "DROP TABLE job_audit")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db)})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: driverForTest(t, db)})
 	require.NoError(t, s.checkSchema(ctx), "a Scheduler without AuditRetention starts")
 	// In the Runner's zone: on SQLite, jobs compares scheduled_at as text in the
 	// zone it was written in.
 	due := time.Now().Truncate(time.Second).Add(-30 * time.Second)
-	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "audit-free", Kind: statsWriteArgs{}.Kind(), Every: time.Minute, Active: true}))
-	require.NoError(t, db.Model(&jobPeriodicRow{}).Where("slug = ?", "audit-free").Update("next_run_at", due).Error)
-	fired, err := s.Tick(clockCtx(ctx, models.NewFixedClock(due.Add(time.Second))))
+	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "audit-free", Kind: statsWriteArgs{}.Kind(), Every: time.Minute, Active: true}))
+	mustExec(t, db, "UPDATE job_periodics SET next_run_at = $1, updated_at = $2 WHERE slug = $3", due, time.Now(), "audit-free")
+	fired, err := s.Tick(clockCtx(ctx, clock.NewFixedClock(due.Add(time.Second))))
 	require.NoError(t, err)
 	require.Equal(t, 1, fired, "the Scheduler fires its schedule")
 
 	reg := NewRegistry()
 	Register[statsWriteArgs](reg, statsWriteWorker{})
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: driverForTest(t, db), Registry: reg, Queues: []string{"periodic"}, ClaimAnyClass: true,
+		DB: db, Driver: driverForTest(t, db), Registry: reg, Queues: []string{"periodic"}, ClaimAnyClass: true,
 	})
 	require.NoError(t, err)
 	require.NoError(t, r.RunUntilIdle(ctx), "a Runner starts")
-	var states []string
-	require.NoError(t, db.Model(&jobRow{}).Where("kind = ?", statsWriteArgs{}.Kind()).Pluck("state", &states).Error)
+	states := queryStringList(t, db, "SELECT state FROM jobs WHERE kind = $1 AND deleted_at IS NULL", statsWriteArgs{}.Kind())
 	assert.Equal(t, []string{string(StateSucceeded)}, states, "and runs the job")
 }

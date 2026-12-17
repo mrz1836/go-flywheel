@@ -3,12 +3,12 @@
 package core
 
 import (
+	"context"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestControlsSQLPostgres runs the controls' suite on PostgreSQL, with text and
@@ -55,7 +55,7 @@ func TestConcurrentCancelByParentDoesNotDeadlockPostgres(t *testing.T) {
 
 // assertConcurrentCancelsDoNotDeadlock is one round of
 // TestConcurrentCancelByParentDoesNotDeadlockPostgres.
-func assertConcurrentCancelsDoNotDeadlock(t *testing.T, db *gorm.DB, round int) {
+func assertConcurrentCancelsDoNotDeadlock(t *testing.T, db Executor, round int) {
 	t.Helper()
 	const children = 200
 	parent, kids := seedCtlChildren(t, db, children, StateAvailable)
@@ -68,7 +68,7 @@ func assertConcurrentCancelsDoNotDeadlock(t *testing.T, db *gorm.DB, round int) 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i], errs[i] = CancelByParent(ctlCtx(), execOf(db), parent, ScopeOpts{BatchSize: 15})
+			results[i], errs[i] = CancelByParent(ctlCtx(), db, parent, ScopeOpts{BatchSize: 15})
 		}()
 	}
 	wg.Wait()
@@ -76,12 +76,25 @@ func assertConcurrentCancelsDoNotDeadlock(t *testing.T, db *gorm.DB, round int) 
 	require.NoError(t, errs[1], "round %d", round)
 	assert.EqualValues(t, children, results[0].Changed+results[1].Changed, "each child cancelled once")
 	assert.EqualValues(t, children, countChildrenInState(t, db, parent, StateCancelled))
-	var entries []struct {
+	type entry struct {
 		TargetID string
 		N        int
 	}
-	require.NoError(t, db.Raw(`SELECT target_id, count(*) AS n FROM job_audit WHERE target_id IN ? GROUP BY target_id`,
-		kids).Scan(&entries).Error)
+	var (
+		entries []entry
+		a       sqlArgs
+	)
+	rows, err := db.Query(context.Background(),
+		`SELECT target_id, count(*) AS n FROM job_audit WHERE target_id IN `+a.bindList(kids)+` GROUP BY target_id`,
+		a.vals...)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var e entry
+		require.NoError(t, rows.Scan(&e.TargetID, &e.N))
+		entries = append(entries, e)
+	}
+	require.NoError(t, rows.Err())
 	require.Len(t, entries, children)
 	for _, e := range entries {
 		assert.Equal(t, 1, e.N, e.TargetID)

@@ -3,6 +3,7 @@
 package flywheeltest
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -10,10 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	core "github.com/mrz1836/go-flywheel/internal/core"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
+	"github.com/mrz1836/go-flywheel/pgxexec"
 )
 
 // testDatabaseURLEnv points NewPostgresIsolatedDB at a running PostgreSQL
@@ -49,7 +49,7 @@ func RequirePostgresDSN(t *testing.T) string {
 
 // NewPostgresIsolatedDSN creates the same kind of schema as NewPostgresIsolatedDB
 // (unique, fully migrated, dropped on cleanup) and returns the DSN that is scoped
-// to it, rather than a handle. It is for a test that hands the database to
+// to it, rather than an executor. It is for a test that hands the database to
 // another process, such as a child runner a crash test kills: parent and child
 // each open the DSN and see the same schema.
 func NewPostgresIsolatedDSN(t *testing.T) string {
@@ -58,55 +58,52 @@ func NewPostgresIsolatedDSN(t *testing.T) string {
 	return dsn
 }
 
-// NewPostgresIsolatedDB returns a *gorm.DB bound to a freshly created Postgres
-// schema carrying the full runtime schema. Each call mints a unique schema and
-// its own pool, so callers can use t.Parallel; the schema is dropped on cleanup.
-func NewPostgresIsolatedDB(t *testing.T) *gorm.DB {
+// NewPostgresIsolatedDB returns an executor on a pgx pool bound to a freshly
+// created PostgreSQL schema carrying the full runtime schema. Each call mints a
+// unique schema and its own pool, so callers can use t.Parallel; the schema is
+// dropped on cleanup.
+func NewPostgresIsolatedDB(t *testing.T) core.Executor {
 	t.Helper()
-	_, db := newIsolatedSchema(t)
-	return db
+	_, ex := newIsolatedSchema(t)
+	return ex
 }
 
 // newIsolatedSchema mints the schema, migrates it, and returns its scoped DSN
-// with a handle open on it.
-func newIsolatedSchema(t *testing.T) (string, *gorm.DB) {
+// with an executor on a pool open on it.
+func newIsolatedSchema(t *testing.T) (string, core.Executor) {
 	t.Helper()
 	dsn := RequirePostgresDSN(t)
+	ctx := context.Background()
 
-	base, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	base, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		t.Fatalf("connect to the Postgres test database: %v", err)
 	}
-	t.Cleanup(func() {
-		if sqlDB, dbErr := base.DB(); dbErr == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	t.Cleanup(base.Close)
 
 	schema := fmt.Sprintf("t_%d_%d", time.Now().UnixNano(), PGSchemaSeq.Add(1))
-	if err := base.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`).Error; err != nil {
+	if _, err := base.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`); err != nil {
 		t.Fatalf("drop schema %s: %v", schema, err)
 	}
-	if err := base.Exec(`CREATE SCHEMA ` + schema).Error; err != nil {
+	if _, err := base.Exec(ctx, `CREATE SCHEMA `+schema); err != nil {
 		t.Fatalf("create schema %s: %v", schema, err)
 	}
 
 	scoped := WithSearchPath(dsn, schema)
-	db, err := gorm.Open(postgres.Open(scoped), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	pool, err := pgxpool.New(ctx, scoped)
 	if err != nil {
 		t.Fatalf("open schema-scoped connection for %s: %v", schema, err)
 	}
 	t.Cleanup(func() {
-		if sqlDB, dbErr := db.DB(); dbErr == nil {
-			_ = sqlDB.Close()
-		}
-		_ = base.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`).Error
+		pool.Close()
+		_, _ = base.Exec(context.Background(), `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
 	})
 
-	if err := core.Migrate(ExecutorOf(db)); err != nil {
+	ex := pgxexec.Wrap(pool)
+	if err := core.Migrate(ex); err != nil {
 		t.Fatalf("migrate schema %s: %v", schema, err)
 	}
-	return scoped, db
+	return scoped, ex
 }
 
 // WithSearchPath appends a search_path runtime parameter to a Postgres URL DSN so

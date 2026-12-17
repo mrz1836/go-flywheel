@@ -10,7 +10,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestInsertManyInsertsAllRowsInInputOrderPostgres is A1 on Postgres: every row
@@ -19,7 +18,7 @@ import (
 func TestInsertManyInsertsAllRowsInInputOrderPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	c := NewClient(execOf(db))
+	c := NewClient(db)
 	ctx := context.Background()
 
 	const n = 2500
@@ -32,12 +31,9 @@ func TestInsertManyInsertsAllRowsInInputOrderPostgres(t *testing.T) {
 	assert.Equal(t, 3, res.Chunks) // ceil(2500/1000)
 	require.Len(t, res.IDs, n)
 
-	var count int64
-	require.NoError(t, db.Table("jobs").Count(&count).Error)
-	assert.EqualValues(t, n, count)
+	assert.EqualValues(t, n, countRows(t, db, "jobs"))
 
-	var rows []jobRow
-	require.NoError(t, db.Find(&rows).Error)
+	rows := loadJobs(t, db, "deleted_at IS NULL")
 	byID := make(map[string]string, len(rows))
 	for _, r := range rows {
 		byID[r.ID] = string(r.Args)
@@ -64,59 +60,55 @@ func TestInsertManyHonorsCallerTransactionPostgres(t *testing.T) {
 	t.Run("uncommitted rows are invisible to another connection, then commit reveals all", func(t *testing.T) {
 		t.Parallel()
 		db := NewPostgresIsolatedDB(t)
-		c := NewClient(execOf(db))
+		c := NewClient(db)
 
 		// Read from a second pool connection while the domain transaction is still
 		// open. Under READ COMMITTED it sees only committed rows, so the batch's
 		// uncommitted rows must not appear — this is the orphaned-job check.
 		var seenMidTx int64 = -1
-		err := db.Transaction(func(tx *gorm.DB) error {
-			res, e := InsertMany(ctx, c, items, BatchOpts{Exec: execOf(tx)})
+		err := inTx(context.Background(), db, func(tx Executor) error {
+			res, e := InsertMany(ctx, c, items, BatchOpts{Exec: tx})
 			if e != nil {
 				return e
 			}
 			require.Equal(t, len(items), res.Inserted)
-			return db.Table("jobs").Count(&seenMidTx).Error
+			return db.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&seenMidTx)
 		})
 		require.NoError(t, err)
 		assert.EqualValues(t, 0, seenMidTx, "another connection must not see uncommitted batch rows")
 
-		var afterCommit int64
-		require.NoError(t, db.Table("jobs").Count(&afterCommit).Error)
-		assert.EqualValues(t, len(items), afterCommit, "commit reveals every row at once")
+		assert.EqualValues(t, len(items), countRows(t, db, "jobs"), "commit reveals every row at once")
 	})
 
 	t.Run("rolled-back caller transaction leaves nothing", func(t *testing.T) {
 		t.Parallel()
 		db := NewPostgresIsolatedDB(t)
-		c := NewClient(execOf(db))
+		c := NewClient(db)
 
 		errRollback := errors.New("roll back the domain txn")
-		err := db.Transaction(func(tx *gorm.DB) error {
-			res, e := InsertMany(ctx, c, items, BatchOpts{Exec: execOf(tx)})
+		err := inTx(context.Background(), db, func(tx Executor) error {
+			res, e := InsertMany(ctx, c, items, BatchOpts{Exec: tx})
 			require.NoError(t, e)
 			require.Equal(t, len(items), res.Inserted)
 			return errRollback
 		})
 		require.ErrorIs(t, err, errRollback)
 
-		var count int64
-		require.NoError(t, db.Table("jobs").Count(&count).Error)
-		assert.EqualValues(t, 0, count, "a rolled-back caller txn must leave no orphaned job")
+		assert.EqualValues(t, 0, countRows(t, db, "jobs"), "a rolled-back caller txn must leave no orphaned job")
 	})
 }
 
-// TestInsertManyReportsPartialProgressPostgres is A3 on Postgres: a row whose
-// BeforeCreate fails in the third chunk leaves chunks 0–1 committed, names chunk 2
+// TestInsertManyReportsPartialProgressPostgres is A3 on Postgres: a row the
+// insert refuses in the third chunk leaves chunks 0–1 committed, names chunk 2
 // in the error, and reports no id for a row that never landed.
 func TestInsertManyReportsPartialProgressPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	c := NewClient(execOf(db))
+	c := NewClient(db)
 	ctx := context.Background()
 
 	items := batchItems(250) // chunks of 100: [0,99] [100,199] [200,249]
-	items[210].Kind = ""     // empty Kind → BeforeCreate ValidationError, in chunk 2
+	items[210].Kind = ""     // empty Kind → completeRow's ValidationError, in chunk 2
 
 	res, err := InsertMany(ctx, c, items, BatchOpts{ChunkSize: 100})
 	require.Error(t, err)
@@ -125,9 +117,7 @@ func TestInsertManyReportsPartialProgressPostgres(t *testing.T) {
 
 	assert.Equal(t, 2, res.Chunks)
 	assert.Equal(t, 200, res.Inserted)
-	var count int64
-	require.NoError(t, db.Table("jobs").Count(&count).Error)
-	assert.EqualValues(t, 200, count, "the failing chunk rolled back whole")
+	assert.EqualValues(t, 200, countRows(t, db, "jobs"), "the failing chunk rolled back whole")
 
 	require.Len(t, res.IDs, len(items), "IDs stays aligned to the input")
 	for i, id := range res.IDs[:200] {
@@ -143,7 +133,7 @@ func TestInsertManyReportsPartialProgressPostgres(t *testing.T) {
 func TestInsertManySkipsDuplicatesPerRowPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	c := NewClient(execOf(db))
+	c := NewClient(db)
 	ctx := context.Background()
 
 	const (

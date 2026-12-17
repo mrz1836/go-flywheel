@@ -6,10 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // sqlitePlan returns the EXPLAIN QUERY PLAN rows for sql as one string.
@@ -17,21 +16,23 @@ import (
 // SQLite names the index it chose in the plan's detail column, which is enough
 // to answer "does this read reach jobs_state" without the visibility-map
 // complications that make the same question awkward on PostgreSQL.
-func sqlitePlan(t testing.TB, db *gorm.DB, sql string, args ...any) string {
+func sqlitePlan(t testing.TB, db Executor, sql string, args ...any) string {
 	t.Helper()
-	var rows []struct {
-		ID     int    `gorm:"column:id"`
-		Parent int    `gorm:"column:parent"`
-		NotUse int    `gorm:"column:notused"`
-		Detail string `gorm:"column:detail"`
-	}
-	require.NoError(t, db.Raw("EXPLAIN QUERY PLAN "+sql, args...).Scan(&rows).Error)
+	rows, err := db.Query(context.Background(), "EXPLAIN QUERY PLAN "+sql, args...)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
 
 	var b strings.Builder
-	for _, r := range rows {
-		b.WriteString(r.Detail)
+	for rows.Next() {
+		var (
+			id, parent, notUsed int
+			detail              string
+		)
+		require.NoError(t, rows.Scan(&id, &parent, &notUsed, &detail))
+		b.WriteString(detail)
 		b.WriteString("\n")
 	}
+	require.NoError(t, rows.Err())
 	return b.String()
 }
 
@@ -39,21 +40,17 @@ func sqlitePlan(t testing.TB, db *gorm.DB, sql string, args ...any) string {
 // behind the queue-health heartbeat uses jobs_state rather than scanning.
 //
 // It asserts against the statement SampleQueueHealth actually issues, built the
-// same way — Model(&jobRow{}) with its state list and a Group("state") — so the
-// plan under test is the plan the runtime produces, soft-delete scope included.
+// same way — its state list bound one placeholder per state, no queue scope, and
+// a GROUP BY state — so the plan under test is the plan the runtime produces,
+// soft-delete scope included.
 func TestQueueHealthCountsReachTheStateIndexSQLite(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	seedStateMix(t, db)
 
-	states := queueHealthStates()
-	args := make([]any, len(states))
-	for i, s := range states {
-		args[i] = s
-	}
-	plan := sqlitePlan(t, db,
-		`SELECT state, count(*) AS n FROM jobs WHERE state IN (?`+strings.Repeat(",?", len(states)-1)+
-			`) AND jobs.deleted_at IS NULL GROUP BY state`, args...)
+	var a sqlArgs
+	plan := sqlitePlan(t, db, "SELECT state, count(*) AS n FROM jobs WHERE state IN "+a.bindList(queueHealthStates())+
+		queueScopeSQL(&a, nil)+" AND deleted_at IS NULL GROUP BY state", a.vals...)
 
 	assert.Contains(t, plan, "jobs_state",
 		"the counts-by-state read must reach the telemetry index")
@@ -70,14 +67,14 @@ func TestOverviewCountsReachTheStateIndexSQLite(t *testing.T) {
 	seedStateMix(t, db)
 
 	plan := sqlitePlan(t, db,
-		`SELECT state, count(*) AS n FROM jobs WHERE jobs.deleted_at IS NULL GROUP BY state`)
+		`SELECT state, count(*) AS n FROM jobs WHERE deleted_at IS NULL GROUP BY state`)
 	assert.Contains(t, plan, "jobs_state")
 
 	// The Kind-filtered form is documented as not covered. Asserting that keeps
 	// the limitation honest: if a later change makes it covered, this fails and
 	// the doc comment gets updated deliberately rather than drifting.
 	kindPlan := sqlitePlan(t, db,
-		`SELECT state, count(*) AS n FROM jobs WHERE kind = ? AND jobs.deleted_at IS NULL GROUP BY state`,
+		`SELECT state, count(*) AS n FROM jobs WHERE kind = $1 AND deleted_at IS NULL GROUP BY state`,
 		"idx.a")
 	assert.NotEqual(t, "", kindPlan, "the kind-filtered form still produces a plan")
 }
@@ -91,9 +88,10 @@ func TestCountActiveJobsReachesTheStateIndexSQLite(t *testing.T) {
 	db := newDB(t)
 	seedStateMix(t, db)
 
+	var a sqlArgs
 	plan := sqlitePlan(t, db,
-		`SELECT count(*) FROM jobs WHERE state IN (?,?,?,?) AND jobs.deleted_at IS NULL`,
-		string(StateAvailable), string(StateRunning), string(StateRetryable), string(StateScheduled))
+		"SELECT count(*) FROM jobs WHERE state IN "+a.bindList(nonTerminalStateStrings())+" AND deleted_at IS NULL",
+		a.vals...)
 
 	assert.Contains(t, plan, "jobs_state",
 		"the active-jobs count shares the telemetry index's access path")
@@ -109,7 +107,7 @@ func TestQueueHealthCountsAreCorrectWithTheStateIndex(t *testing.T) {
 	seedStateMix(t, db)
 
 	now := time.Now().UTC().Add(time.Hour)
-	qh, err := SampleQueueHealth(clockCtx(context.Background(), models.NewFixedClock(now)), execOf(db))
+	qh, err := SampleQueueHealth(clockCtx(context.Background(), clock.NewFixedClock(now)), db)
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 2, qh.CountsByState[string(StateAvailable)])
@@ -141,7 +139,7 @@ func TestStateIndexIsClassifiedAsPerformance(t *testing.T) {
 		assert.Equal(t, "jobs", idx.Table)
 		assert.Contains(t, idx.DDL, "(state)", "the key is state alone")
 		assert.Contains(t, idx.DDL, "deleted_at IS NULL",
-			"the predicate must match GORM's soft-delete scope or the reads cannot use it")
+			"the predicate must match the soft-delete scope or the reads cannot use it")
 	}
 	assert.True(t, found, "jobs_state is part of the runtime index set")
 	assert.NotContains(t, correctnessIndexes, "jobs_state",
@@ -151,7 +149,7 @@ func TestStateIndexIsClassifiedAsPerformance(t *testing.T) {
 // seedStateMix writes one job in each of several states, plus a soft-deleted
 // one, so a counts read has something to group and the soft-delete scope has
 // something to exclude.
-func seedStateMix(t testing.TB, db *gorm.DB) {
+func seedStateMix(t testing.TB, db Executor) {
 	t.Helper()
 	base := time.Now().UTC().Add(-time.Hour)
 	states := []JobState{
@@ -166,5 +164,7 @@ func seedStateMix(t testing.TB, db *gorm.DB) {
 	seedJob(t, db, jobRow{
 		ID: "idx-deleted", Kind: "idx.a", State: string(StateAvailable), ScheduledAt: base,
 	})
-	require.NoError(t, db.Delete(&jobRow{}, "id = ?", "idx-deleted").Error)
+	_, err := db.Exec(context.Background(), `UPDATE jobs SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL`,
+		time.Now(), "idx-deleted")
+	require.NoError(t, err)
 }

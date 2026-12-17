@@ -8,12 +8,10 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
-	"gorm.io/gorm"
 )
 
 // testWorker runs fn for its kind, or succeeds when fn is nil. Its args stay
@@ -72,12 +70,12 @@ func (tr tracing) one(t *testing.T, name string) sdktrace.ReadOnlySpan {
 // inner, inserts follow-ups through client, and retries a failed attempt after
 // a millisecond.
 func runAll(
-	t *testing.T, ctx context.Context, db *gorm.DB, reg *flywheel.Registry, client *flywheel.Client, tr tracing,
+	t *testing.T, ctx context.Context, db flywheel.Executor, reg *flywheel.Registry, client *flywheel.Client, tr tracing,
 	inner ...flywheel.Middleware,
 ) {
 	t.Helper()
 	runWith(t, ctx, flywheel.RunnerConfig{
-		DB:       flywheeltest.ExecutorOf(db),
+		DB:       db,
 		Registry: reg,
 		Client:   client,
 		Middleware: append([]flywheel.Middleware{
@@ -106,8 +104,8 @@ func runWith(t *testing.T, ctx context.Context, cfg flywheel.RunnerConfig) {
 }
 
 // hookedClient returns a Client whose inserts carry the caller's trace context.
-func hookedClient(db *gorm.DB) *flywheel.Client {
-	return flywheel.NewClientWithOptions(flywheeltest.ExecutorOf(db), flywheel.ClientOpts{InsertHook: NewInsertHook()})
+func hookedClient(db flywheel.Executor) *flywheel.Client {
+	return flywheel.NewClientWithOptions(db, flywheel.ClientOpts{InsertHook: NewInsertHook()})
 }
 
 // enqueue inserts a job of kind through c on ctx.

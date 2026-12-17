@@ -9,10 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // The log lines the declared-periodic paths emit, which hosts key alerts on.
@@ -32,29 +31,28 @@ func declaredSpec(slug string) PeriodicSpec {
 // declaringScheduler builds a Scheduler over db that declares specs and logs to h,
 // with the Driver db's dialect selects.
 func declaringScheduler(
-	t testing.TB, db *gorm.DB, h *captureHandler, interval time.Duration, specs ...PeriodicSpec,
+	t testing.TB, db Executor, h *captureHandler, interval time.Duration, specs ...PeriodicSpec,
 ) *Scheduler {
 	t.Helper()
-	driver, err := driverFor(execOf(db))
+	driver, err := driverFor(db)
 	require.NoError(t, err)
 	return newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Driver: driver, Logger: slog.New(h),
+		DB: db, Client: NewClient(db), Driver: driver, Logger: slog.New(h),
 		Periodics: specs, ReconcileInterval: interval,
 	})
 }
 
 // periodicRowBySlug reads the job_periodics row for slug, reporting whether one
 // exists.
-func periodicRowBySlug(t testing.TB, db *gorm.DB, slug string) (jobPeriodicRow, bool) {
+func periodicRowBySlug(t testing.TB, db Executor, slug string) (jobPeriodicRow, bool) {
 	t.Helper()
-	ex := execOf(db)
-	row, found, err := loadPeriodic(context.Background(), ex, slug)
+	row, found, err := loadPeriodic(context.Background(), db, slug)
 	require.NoError(t, err)
 	return row, found
 }
 
 // periodicIsActive reads the active flag of slug's row, failing when there is none.
-func periodicIsActive(t testing.TB, db *gorm.DB, slug string) bool {
+func periodicIsActive(t testing.TB, db Executor, slug string) bool {
 	t.Helper()
 	row, found := periodicRowBySlug(t, db, slug)
 	require.True(t, found, "%s has a row", slug)
@@ -65,7 +63,7 @@ func periodicIsActive(t testing.TB, db *gorm.DB, slug string) bool {
 // failPeriodicInsert makes inserts of slug's row fail — every one, or only the
 // first when once is set — by failing the statement before it runs. The slug is
 // the insert's second bound value.
-func failPeriodicInsert(t testing.TB, db *gorm.DB, slug string, once bool) {
+func failPeriodicInsert(t testing.TB, db Executor, slug string, once bool) {
 	t.Helper()
 	var fired atomic.Bool
 	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, args []any) error {
@@ -121,7 +119,7 @@ func TestNewSchedulerWithConfigRejectsInvalidPeriodics(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			_, err := NewSchedulerWithConfig(SchedulerConfig{
-				DB: execOf(db), Client: NewClient(execOf(db)), Driver: NewSQLiteDriver(execOf(db)), Periodics: tt.periodics,
+				DB: db, Client: NewClient(db), Driver: NewSQLiteDriver(db), Periodics: tt.periodics,
 			})
 			require.ErrorIs(t, err, ErrValidation)
 			assert.Contains(t, err.Error(), "jobs: scheduler config: "+tt.names)
@@ -232,7 +230,7 @@ func TestReconcileActivityRetriesAFailedStartEvenWhenDisabled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	require.NoError(t, db.Exec(`PRAGMA query_only = ON`).Error)
+	mustExec(t, db, `PRAGMA query_only = ON`)
 	s.applyDeclaredPeriodics(ctx)
 	a := reconcileActivity(t, s)
 	assert.Equal(t, time.Minute, a.interval, "a pending apply keeps the activity even with the pass disabled")
@@ -250,7 +248,7 @@ func TestReconcileActivityRetriesAFailedStartEvenWhenDisabled(t *testing.T) {
 	default:
 	}
 
-	require.NoError(t, db.Exec(`PRAGMA query_only = OFF`).Error)
+	mustExec(t, db, `PRAGMA query_only = OFF`)
 	select {
 	case <-exited:
 	case <-time.After(5 * time.Second):
@@ -278,7 +276,7 @@ func TestApplyDeclaredPeriodicsOnStart(t *testing.T) {
 	t0 := time.Now().UTC().Truncate(time.Second)
 	t1 := t0.Add(10 * time.Second)
 	at := func(ts time.Time) context.Context {
-		return clockCtx(context.Background(), models.NewFixedClock(ts))
+		return clockCtx(context.Background(), clock.NewFixedClock(ts))
 	}
 
 	t.Run("creates a missing definition", func(t *testing.T) {
@@ -297,7 +295,7 @@ func TestApplyDeclaredPeriodicsOnStart(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		h := &captureHandler{}
-		require.NoError(t, UpsertPeriodic(at(t0), execOf(db), PeriodicSpec{Slug: "a", Kind: "test.old", Every: time.Hour, Active: true}))
+		require.NoError(t, UpsertPeriodic(at(t0), db, PeriodicSpec{Slug: "a", Kind: "test.old", Every: time.Hour, Active: true}))
 
 		declaringScheduler(t, db, h, 0, declaredSpec("a")).applyDeclaredPeriodics(at(t1))
 
@@ -328,7 +326,7 @@ func TestApplyDeclaredPeriodicsOnStart(t *testing.T) {
 		db := newDB(t)
 		h := &captureHandler{}
 		declaringScheduler(t, db, h, 0, declaredSpec("a")).applyDeclaredPeriodics(at(t0))
-		require.NoError(t, SetPeriodicActive(at(t0), execOf(db), "a", false))
+		require.NoError(t, SetPeriodicActive(at(t0), db, "a", false))
 
 		declaringScheduler(t, db, h, 0, declaredSpec("a")).applyDeclaredPeriodics(at(t1))
 
@@ -348,7 +346,7 @@ func TestStartupApplyFailureIsLoggedThenRetried(t *testing.T) {
 	s := declaringScheduler(t, db, h, 0, declaredSpec("a"), declaredSpec("b"))
 	ctx := context.Background()
 
-	require.NoError(t, db.Exec(`PRAGMA query_only = ON`).Error)
+	mustExec(t, db, `PRAGMA query_only = ON`)
 	s.applyDeclaredPeriodics(ctx)
 	failures := h.recordsFor(applyFailedMessage)
 	require.Len(t, failures, 1)
@@ -362,7 +360,7 @@ func TestStartupApplyFailureIsLoggedThenRetried(t *testing.T) {
 	require.Len(t, h.recordsFor(applyFailedMessage), 2)
 	assert.True(t, s.hasPendingPeriodics())
 
-	require.NoError(t, db.Exec(`PRAGMA query_only = OFF`).Error)
+	mustExec(t, db, `PRAGMA query_only = OFF`)
 	s.reconcileOnce(ctx)
 	for _, slug := range []string{"a", "b"} {
 		_, found := periodicRowBySlug(t, db, slug)
@@ -373,7 +371,7 @@ func TestStartupApplyFailureIsLoggedThenRetried(t *testing.T) {
 	assert.EqualValues(t, 2, applied[0].attrs["periodics"].Int64())
 	assert.False(t, h.has(recreatedMessage), "applying a declaration that never landed is not drift")
 
-	require.NoError(t, DeletePeriodic(ctx, execOf(db), "b"))
+	require.NoError(t, DeletePeriodic(ctx, db, "b"))
 	s.reconcileOnce(ctx)
 	_, found := periodicRowBySlug(t, db, "b")
 	assert.True(t, found, "the pass re-creates what goes missing after the retry landed")
@@ -395,7 +393,7 @@ func TestStartupApplyRetryLeavesAppliedDeclarationsAlone(t *testing.T) {
 	s.applyDeclaredPeriodics(ctx)
 	require.Len(t, h.recordsFor(applyFailedMessage), 1)
 	assert.EqualValues(t, 1, h.recordsFor(applyFailedMessage)[0].attrs["pending"].Int64())
-	require.NoError(t, SetPeriodicActive(ctx, execOf(db), "a", false))
+	require.NoError(t, SetPeriodicActive(ctx, db, "a", false))
 
 	s.reconcileOnce(ctx)
 	_, found := periodicRowBySlug(t, db, "b")
@@ -418,7 +416,7 @@ func TestReconcileRecreatesOthersWhileOneDeclarationKeepsFailing(t *testing.T) {
 
 	s.applyDeclaredPeriodics(ctx)
 	require.Len(t, h.recordsFor(applyFailedMessage), 1)
-	require.NoError(t, DeletePeriodic(ctx, execOf(db), "good"))
+	require.NoError(t, DeletePeriodic(ctx, db, "good"))
 
 	s.reconcileOnce(ctx)
 	_, found := periodicRowBySlug(t, db, "good")
@@ -431,7 +429,7 @@ func TestReconcileRecreatesOthersWhileOneDeclarationKeepsFailing(t *testing.T) {
 
 	// A host calling the pass directly skips the pending declaration too: bad
 	// is the start-up apply's to land, not a missing row to report.
-	require.NoError(t, DeletePeriodic(ctx, execOf(db), "good"))
+	require.NoError(t, DeletePeriodic(ctx, db, "good"))
 	n, err := s.ReconcilePeriodics(ctx)
 	require.NoError(t, err, "the pending declaration is skipped, not attempted")
 	assert.Equal(t, 1, n)
@@ -473,10 +471,10 @@ func TestReconcilePeriodicsRecreatesADeletedDefinition(t *testing.T) {
 	t0 := time.Now().UTC().Truncate(time.Second)
 	t1 := t0.Add(time.Hour)
 
-	s.applyDeclaredPeriodics(clockCtx(context.Background(), models.NewFixedClock(t0)))
-	require.NoError(t, DeletePeriodic(context.Background(), execOf(db), "a"))
+	s.applyDeclaredPeriodics(clockCtx(context.Background(), clock.NewFixedClock(t0)))
+	require.NoError(t, DeletePeriodic(context.Background(), db, "a"))
 
-	ctx := clockCtx(context.Background(), models.NewFixedClock(t1))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(t1))
 	n, err := s.ReconcilePeriodics(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 1, n)
@@ -507,7 +505,7 @@ func TestReconcilePeriodicsLeavesAnInactiveDefinitionInactive(t *testing.T) {
 	s := declaringScheduler(t, db, h, 0, declaredSpec("a"))
 	ctx := context.Background()
 	s.applyDeclaredPeriodics(ctx)
-	require.NoError(t, SetPeriodicActive(ctx, execOf(db), "a", false))
+	require.NoError(t, SetPeriodicActive(ctx, db, "a", false))
 
 	n, err := s.ReconcilePeriodics(ctx)
 	require.NoError(t, err)
@@ -525,14 +523,14 @@ func TestReconcilePeriodicsLeavesAHandEditedDefinitionAlone(t *testing.T) {
 	h := &captureHandler{}
 	s := declaringScheduler(t, db, h, 0, declaredSpec("a"))
 	t0 := time.Now().UTC().Truncate(time.Second)
-	ctx0 := clockCtx(context.Background(), models.NewFixedClock(t0))
+	ctx0 := clockCtx(context.Background(), clock.NewFixedClock(t0))
 	s.applyDeclaredPeriodics(ctx0)
-	require.NoError(t, UpsertPeriodic(ctx0, execOf(db), PeriodicSpec{
+	require.NoError(t, UpsertPeriodic(ctx0, db, PeriodicSpec{
 		Slug: "a", Kind: "test.edited", Cron: "0 4 * * *", Queue: "edited", Active: true,
 	}))
 	before, _ := periodicRowBySlug(t, db, "a")
 
-	n, err := s.ReconcilePeriodics(clockCtx(context.Background(), models.NewFixedClock(t0.Add(time.Hour))))
+	n, err := s.ReconcilePeriodics(clockCtx(context.Background(), clock.NewFixedClock(t0.Add(time.Hour))))
 	require.NoError(t, err)
 	assert.Zero(t, n)
 
@@ -611,7 +609,7 @@ func TestReconcilePeriodicsAcrossTwoSchedulersInsertsOnce(t *testing.T) {
 
 	assert.Equal(t, 1, n1)
 	assert.Zero(t, n2)
-	views, err := ListPeriodics(ctx, execOf(db))
+	views, err := ListPeriodics(ctx, db)
 	require.NoError(t, err)
 	assert.Len(t, views, 1)
 	assert.Len(t, h1.recordsFor(recreatedMessage), 1)
@@ -653,7 +651,7 @@ func TestReconcilePeriodicsKeepsGoingPastAFailure(t *testing.T) {
 	h := &captureHandler{}
 	s := declaringScheduler(t, db, h, 0, declaredSpec("a"), declaredSpec("b"), declaredSpec("c"))
 	ctx := context.Background()
-	require.NoError(t, UpsertPeriodic(ctx, execOf(db), declaredSpec("a")))
+	require.NoError(t, UpsertPeriodic(ctx, db, declaredSpec("a")))
 	failPeriodicInsert(t, db, "b", false)
 
 	n, err := s.ReconcilePeriodics(ctx)
@@ -750,9 +748,9 @@ func TestSchedulerRunRecreatesADeletedPeriodicAndFiresIt(t *testing.T) {
 	t.Parallel()
 	db := newWALFileDB(t)
 	h := &captureHandler{}
-	clock := models.NewSimulatedClock(time.Now().UTC().Truncate(time.Second))
+	clock := clock.NewSimulatedClock(time.Now().UTC().Truncate(time.Second))
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(h),
+		DB: db, Client: NewClient(db), Logger: slog.New(h),
 		TickInterval: 10 * time.Millisecond, SweepInterval: time.Hour,
 		Periodics:         []PeriodicSpec{declaredSpec("a")},
 		ReconcileInterval: 10 * time.Millisecond,
@@ -768,7 +766,7 @@ func TestSchedulerRunRecreatesADeletedPeriodicAndFiresIt(t *testing.T) {
 		return found
 	}, 5*time.Second, 5*time.Millisecond, "Run applied the declaration")
 
-	require.NoError(t, DeletePeriodic(context.Background(), execOf(db), "a"))
+	require.NoError(t, DeletePeriodic(context.Background(), db, "a"))
 	require.Eventually(t, func() bool {
 		_, found := periodicRowBySlug(t, db, "a")
 		return found && h.has(recreatedMessage)

@@ -8,10 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // W3C trace context values the inheritance tests stamp on jobs.
@@ -25,10 +24,10 @@ const (
 // traceRunner builds a single-slot Runner over db whose follow-ups and barrier
 // continuations take client's options, with a one-millisecond retry backoff so a
 // retried attempt is due at once.
-func traceRunner(t *testing.T, db *gorm.DB, reg *Registry, client *Client) *Runner {
+func traceRunner(t *testing.T, db Executor, reg *Registry, client *Client) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
-		DB:               execOf(db),
+		DB:               db,
 		Driver:           driverForTest(t, db),
 		Registry:         reg,
 		Client:           client,
@@ -45,9 +44,9 @@ func traceRunner(t *testing.T, db *gorm.DB, reg *Registry, client *Client) *Runn
 }
 
 // enqueueTraced enqueues a job of kind whose metadata is meta, under requestID.
-func enqueueTraced(t *testing.T, db *gorm.DB, kind, requestID string, meta map[string]any) string {
+func enqueueTraced(t *testing.T, db Executor, kind, requestID string, meta map[string]any) string {
 	t.Helper()
-	id, err := Enqueue(context.Background(), NewClient(execOf(db)), kind, []byte(`{}`), InsertOpts{
+	id, err := Enqueue(context.Background(), NewClient(db), kind, []byte(`{}`), InsertOpts{
 		RequestID: requestID, Metadata: meta,
 	})
 	require.NoError(t, err)
@@ -60,7 +59,7 @@ func enqueueTraced(t *testing.T, db *gorm.DB, kind, requestID string, meta map[s
 // a traceparent. The first and third inherit the finishing job's pair; the
 // second and fourth keep the traceparent they were given and inherit neither
 // key, since the two travel together.
-func followUpInheritsTraceContextCase(t *testing.T, db *gorm.DB) {
+func followUpInheritsTraceContextCase(t *testing.T, db Executor) {
 	reg := NewRegistry()
 	Register(reg, stampTestWorker{kind: "trace.parent", fn: func(context.Context, *Job[json.RawMessage]) (Result, error) {
 		return Result{FollowUps: []FollowUp{
@@ -79,7 +78,7 @@ func followUpInheritsTraceContextCase(t *testing.T, db *gorm.DB) {
 		}
 		return nil
 	}
-	client := NewClientWithOptions(execOf(db), ClientOpts{InsertHook: hook})
+	client := NewClientWithOptions(db, ClientOpts{InsertHook: hook})
 	enqueueTraced(t, db, "trace.parent", "req-trace", map[string]any{
 		"traceparent": testTraceParent, "tracestate": testTraceState, "tenant": "parent-only",
 	})
@@ -101,7 +100,7 @@ func followUpInheritsTraceContextCase(t *testing.T, db *gorm.DB) {
 // barrier over one child carrying a trace context of its own: the continuation
 // the child's finalize fires inherits the child's pair, the finishing job's,
 // not the spawning job's.
-func barrierContinuationInheritsTraceContextCase(t *testing.T, db *gorm.DB) {
+func barrierContinuationInheritsTraceContextCase(t *testing.T, db Executor) {
 	reg := NewRegistry()
 	Register(reg, stampTestWorker{kind: "trace.spawner", fn: func(context.Context, *Job[json.RawMessage]) (Result, error) {
 		return Result{
@@ -252,11 +251,11 @@ func TestPeriodicFireInheritsNoTraceContext(t *testing.T) {
 	db := newDB(t)
 	_, client := hookedClient(db)
 	t0 := time.Now().UTC().Truncate(time.Second)
-	require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), models.NewFixedClock(t0)), execOf(db), PeriodicSpec{
+	require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), clock.NewFixedClock(t0)), db, PeriodicSpec{
 		Slug: "trace-every-minute", Kind: "trace.periodic", Every: time.Minute, Active: true,
 	}))
-	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: client})
-	n, err := s.Tick(clockCtx(context.Background(), models.NewFixedClock(t0.Add(90*time.Second))))
+	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: client})
+	n, err := s.Tick(clockCtx(context.Background(), clock.NewFixedClock(t0.Add(90*time.Second))))
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
 

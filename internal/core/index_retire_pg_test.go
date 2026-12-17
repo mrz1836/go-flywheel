@@ -22,29 +22,30 @@ func TestInstallIndexesLeavesAForeignIndexAlonePostgres(t *testing.T) {
 
 	// A foreign index on a runtime table: the runtime does not own it, so the
 	// installer must leave it strictly alone.
-	require.NoError(t, db.Exec(
+	_, err := db.Exec(ctx,
 		`CREATE INDEX IF NOT EXISTS jobs_parent ON jobs (parent_job_id) WHERE parent_job_id IS NOT NULL`,
-	).Error)
+	)
+	require.NoError(t, err)
 
 	var before int64
-	require.NoError(t, db.Raw(
+	require.NoError(t, db.QueryRow(ctx,
 		`SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'jobs_parent'`,
-	).Scan(&before).Error)
+	).Scan(&before))
 	require.EqualValues(t, 1, before, "precondition: the foreign index is present")
 
-	require.NoError(t, InstallIndexes(ctx, execOf(db)), "a foreign index is left alone, not an error")
+	require.NoError(t, InstallIndexes(ctx, db), "a foreign index is left alone, not an error")
 
 	var after, covering int64
-	require.NoError(t, db.Raw(
+	require.NoError(t, db.QueryRow(ctx,
 		`SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'jobs_parent'`,
-	).Scan(&after).Error)
-	require.NoError(t, db.Raw(
+	).Scan(&after))
+	require.NoError(t, db.QueryRow(ctx,
 		`SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'jobs_parent_state'`,
-	).Scan(&covering).Error)
+	).Scan(&covering))
 	assert.EqualValues(t, 1, after, "the foreign index survives on PostgreSQL")
 	assert.EqualValues(t, 1, covering, "the runtime's own jobs_parent_state is present")
 
-	drift, err := InspectIndexes(ctx, execOf(db))
+	drift, err := InspectIndexes(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, drift, "a foreign index is neither drift nor a straggler")
 }

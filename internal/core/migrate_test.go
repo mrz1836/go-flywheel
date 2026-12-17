@@ -1,12 +1,9 @@
 package core
 
 import (
-	"errors"
+	"context"
 	"testing"
 	"time"
-
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
 )
 
 // migrateTables and migrateIndexes are the schema objects Migrate must create on
@@ -49,15 +46,39 @@ var (
 )
 
 // sqliteHasIndex reports whether a named index exists in a SQLite database.
-func sqliteHasIndex(t *testing.T, db *gorm.DB, name string) bool {
+func sqliteHasIndex(t *testing.T, db Executor, name string) bool {
 	t.Helper()
 	var count int64
-	if err := db.Raw(
-		`SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, name,
-	).Scan(&count).Error; err != nil {
+	if err := db.QueryRow(context.Background(),
+		`SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = $1`, name,
+	).Scan(&count); err != nil {
 		t.Fatalf("sqliteHasIndex(%s): %v", name, err)
 	}
 	return count > 0
+}
+
+// catalogHasTable reports whether db's database has a table named name, in the
+// current schema on PostgreSQL, read from the catalog.
+func catalogHasTable(t testing.TB, db Executor, name string) bool {
+	t.Helper()
+	query := `SELECT count(*) FROM information_schema.tables
+		WHERE table_schema = current_schema() AND table_name = $1 AND table_type = 'BASE TABLE'`
+	if dialectOf(db) == DialectSQLite {
+		query = `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = $1`
+	}
+	return queryInt(t, db, query, name) > 0
+}
+
+// catalogHasColumn reports whether table has a column named column in db's
+// database, in the current schema on PostgreSQL, read from the catalog.
+func catalogHasColumn(t testing.TB, db Executor, table, column string) bool {
+	t.Helper()
+	query := `SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2`
+	if dialectOf(db) == DialectSQLite {
+		query = `SELECT count(*) FROM pragma_table_info($1) WHERE name = $2`
+	}
+	return queryInt(t, db, query, table, column) > 0
 }
 
 // TestMigrateSQLite proves Migrate stands up the full schema on a bare SQLite
@@ -66,17 +87,17 @@ func TestMigrateSQLite(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)
 
-	if err := Migrate(execOf(db)); err != nil {
+	if err := Migrate(db); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
 	for _, table := range migrateTables {
-		if !db.Migrator().HasTable(table) {
+		if !catalogHasTable(t, db, table) {
 			t.Errorf("expected table %q to exist after Migrate", table)
 		}
 	}
 	for _, col := range migrateJobColumns {
-		if !db.Migrator().HasColumn("jobs", col) {
+		if !catalogHasColumn(t, db, "jobs", col) {
 			t.Errorf("expected column jobs.%s to exist after Migrate", col)
 		}
 	}
@@ -88,46 +109,47 @@ func TestMigrateSQLite(t *testing.T) {
 
 	// Idempotent: a second Migrate must not error (every file recorded, every
 	// index matching).
-	if err := Migrate(execOf(db)); err != nil {
+	if err := Migrate(db); err != nil {
 		t.Fatalf("Migrate (second call): %v", err)
 	}
 }
 
 // TestMigrateSQLiteIdempotencyEnforced proves the correctness-bearing
 // jobs_unique_key partial unique index is actually enforced after Migrate: a
-// duplicate non-null unique_key insert is rejected and classifies as
-// models.ErrDuplicateKey via the runtime's models.WrapDBError seam.
+// duplicate non-null unique_key insert is rejected, and the runtime's own
+// collision check (isUniqueViolation) reads the error as a unique violation.
 func TestMigrateSQLiteIdempotencyEnforced(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)
-	if err := Migrate(execOf(db)); err != nil {
+	if err := Migrate(db); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
+	ctx := context.Background()
 	uk := "idempotency-key-1"
 	first := newJobRowWithUniqueKey("job-1", &uk)
-	if err := db.Create(&first).Error; err != nil {
+	if err := createJob(ctx, db, &first); err != nil {
 		t.Fatalf("first insert: %v", err)
 	}
 
 	dupKey := uk
 	second := newJobRowWithUniqueKey("job-2", &dupKey)
-	err := db.Create(&second).Error
+	err := createJob(ctx, db, &second)
 	if err == nil {
 		t.Fatal("expected duplicate unique_key insert to be rejected, got nil error")
 	}
-	if wrapped := models.WrapDBError(err); !errors.Is(wrapped, models.ErrDuplicateKey) {
-		t.Fatalf("expected models.ErrDuplicateKey, got %v", wrapped)
+	if !isUniqueViolation(err) {
+		t.Fatalf("expected a unique violation, got %v", err)
 	}
 
 	// The partial index excludes NULL unique_key: two NULL-key jobs must both
 	// insert (no false idempotency collision).
 	a := newJobRowWithUniqueKey("job-3", nil)
 	b := newJobRowWithUniqueKey("job-4", nil)
-	if err := db.Create(&a).Error; err != nil {
+	if err := createJob(ctx, db, &a); err != nil {
 		t.Fatalf("null-key insert a: %v", err)
 	}
-	if err := db.Create(&b).Error; err != nil {
+	if err := createJob(ctx, db, &b); err != nil {
 		t.Fatalf("null-key insert b: %v", err)
 	}
 }

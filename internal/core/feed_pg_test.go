@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -24,7 +24,7 @@ func TestFinishFeedNeverSkipsALateCommitWithinTheSettleWindowPostgres(t *testing
 		feedRun("run-b", "alpha", feedNow.Add(-2*time.Second)),
 	})
 	started := feedNow.Add(-4 * time.Second)
-	jobID := models.NewID()
+	jobID := ids.NewID()
 	seedJob(t, db, jobRow{
 		ID: jobID, Kind: "alpha", Queue: defaultQueue, State: string(StateRunning), Attempt: 1, MaxAttempts: 1,
 		CreatedAt: started, UpdatedAt: started, ScheduledAt: started,
@@ -34,26 +34,26 @@ func TestFinishFeedNeverSkipsALateCommitWithinTheSettleWindowPostgres(t *testing
 		StartedAt: started, Outcome: string(OutcomeStarted), CreatedAt: started,
 	})
 
-	tx := db.Begin()
-	require.NoError(t, tx.Error)
+	tx, err := db.Begin(context.Background())
+	require.NoError(t, err)
 	committed := false
 	t.Cleanup(func() {
 		if !committed {
-			tx.Rollback()
+			_ = tx.Rollback(context.Background())
 		}
 	})
-	require.NoError(t, finalizeRunRow(context.Background(), bridgeOf(t, tx), "run-x", map[string]any{
+	require.NoError(t, finalizeRunRow(context.Background(), tx, "run-x", map[string]any{
 		"finished_at": feedNow.Add(-3 * time.Second).UTC(), "outcome": string(OutcomeSuccess), "duration_ms": 1000,
 	}))
 
-	first, err := ListRunFinishes(feedCtx(feedNow), execOf(db), ListRunFinishesParams{Since: feedNow.Add(-time.Hour)})
+	first, err := ListRunFinishes(feedCtx(feedNow), db, ListRunFinishesParams{Since: feedNow.Add(-time.Hour)})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"run-a"}, feedRunIDs(first), "run-b waits inside the settle window; run-x is uncommitted")
 
-	require.NoError(t, tx.Commit().Error)
+	require.NoError(t, tx.Commit(context.Background()))
 	committed = true
 
-	later, err := ListRunFinishes(feedCtx(feedNow.Add(10*time.Second)), execOf(db), ListRunFinishesParams{After: first.NextCursor})
+	later, err := ListRunFinishes(feedCtx(feedNow.Add(10*time.Second)), db, ListRunFinishesParams{After: first.NextCursor})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"run-x", "run-b"}, feedRunIDs(later), "the late commit is read, in finish order")
 }

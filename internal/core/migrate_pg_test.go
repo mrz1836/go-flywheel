@@ -3,15 +3,10 @@
 package core
 
 import (
-	"errors"
-	"fmt"
+	"context"
 	"testing"
-	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // newBarePostgres mints a fresh, empty PostgreSQL schema with NO tables, so the
@@ -19,49 +14,18 @@ import (
 // pre-migrates). The schema is dropped on cleanup. Target resolution — including
 // whether a missing database is a skip or a failure — is shared with the rest of
 // the Postgres suite via requirePostgresDSN.
-func newBarePostgres(t *testing.T) *gorm.DB {
+func newBarePostgres(t *testing.T) *testDB {
 	t.Helper()
-
-	dsn := requirePostgresDSN(t)
-
-	base, err := openGORM(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	if err != nil {
-		t.Fatalf("connect to the Postgres test database: %v", err)
-	}
-	t.Cleanup(func() {
-		if sqlDB, dbErr := base.DB(); dbErr == nil {
-			_ = sqlDB.Close()
-		}
-	})
-
-	schema := fmt.Sprintf("m_%d_%d", time.Now().UnixNano(), pgIsolatedSeq.Add(1))
-	if err := base.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`).Error; err != nil {
-		t.Fatalf("drop schema %s: %v", schema, err)
-	}
-	if err := base.Exec(`CREATE SCHEMA ` + schema).Error; err != nil {
-		t.Fatalf("create schema %s: %v", schema, err)
-	}
-
-	db, err := openGORM(postgres.Open(withSearchPath(dsn, schema)), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	if err != nil {
-		t.Fatalf("open schema-scoped connection for %s: %v", schema, err)
-	}
-	t.Cleanup(func() {
-		if sqlDB, dbErr := db.DB(); dbErr == nil {
-			_ = sqlDB.Close()
-		}
-		_ = base.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`).Error
-	})
-	return db
+	return newPostgresSchema(t, "m")
 }
 
 // pgHasIndex reports whether a named index exists in the current schema.
-func pgHasIndex(t *testing.T, db *gorm.DB, name string) bool {
+func pgHasIndex(t *testing.T, db Executor, name string) bool {
 	t.Helper()
 	var count int64
-	if err := db.Raw(
-		`SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?`, name,
-	).Scan(&count).Error; err != nil {
+	if err := db.QueryRow(context.Background(),
+		`SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1`, name,
+	).Scan(&count); err != nil {
 		t.Fatalf("pgHasIndex(%s): %v", name, err)
 	}
 	return count > 0
@@ -72,17 +36,17 @@ func pgHasIndex(t *testing.T, db *gorm.DB, name string) bool {
 func TestMigratePostgres(t *testing.T) {
 	db := newBarePostgres(t)
 
-	if err := Migrate(execOf(db)); err != nil {
+	if err := Migrate(db); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
 	for _, table := range migrateTables {
-		if !db.Migrator().HasTable(table) {
+		if !catalogHasTable(t, db, table) {
 			t.Errorf("expected table %q to exist after Migrate", table)
 		}
 	}
 	for _, col := range migrateJobColumns {
-		if !db.Migrator().HasColumn("jobs", col) {
+		if !catalogHasColumn(t, db, "jobs", col) {
 			t.Errorf("expected column jobs.%s to exist after Migrate", col)
 		}
 	}
@@ -92,42 +56,44 @@ func TestMigratePostgres(t *testing.T) {
 		}
 	}
 
-	if err := Migrate(execOf(db)); err != nil {
+	if err := Migrate(db); err != nil {
 		t.Fatalf("Migrate (second call): %v", err)
 	}
 }
 
 // TestMigratePostgresIdempotencyEnforced proves the jobs_unique_key partial
 // unique index is enforced on Postgres: a duplicate non-null unique_key insert
-// is rejected and classifies as models.ErrDuplicateKey.
+// is rejected with SQLSTATE 23505, which the runtime's own collision check
+// (isUniqueViolation) reads as a unique violation.
 func TestMigratePostgresIdempotencyEnforced(t *testing.T) {
 	db := newBarePostgres(t)
-	if err := Migrate(execOf(db)); err != nil {
+	if err := Migrate(db); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
+	ctx := context.Background()
 	uk := "idempotency-key-1"
-	first := newJobRowWithUniqueKey(models.NewID(), &uk)
-	if err := db.Create(&first).Error; err != nil {
+	first := newJobRowWithUniqueKey(ids.NewID(), &uk)
+	if err := createJob(ctx, db, &first); err != nil {
 		t.Fatalf("first insert: %v", err)
 	}
 
 	dupKey := uk
-	second := newJobRowWithUniqueKey(models.NewID(), &dupKey)
-	err := db.Create(&second).Error
+	second := newJobRowWithUniqueKey(ids.NewID(), &dupKey)
+	err := createJob(ctx, db, &second)
 	if err == nil {
 		t.Fatal("expected duplicate unique_key insert to be rejected, got nil error")
 	}
-	if wrapped := models.WrapDBError(err); !errors.Is(wrapped, models.ErrDuplicateKey) {
-		t.Fatalf("expected models.ErrDuplicateKey, got %v", wrapped)
+	if !isUniqueViolation(err) {
+		t.Fatalf("expected a unique violation, got %v", err)
 	}
 
-	a := newJobRowWithUniqueKey(models.NewID(), nil)
-	b := newJobRowWithUniqueKey(models.NewID(), nil)
-	if err := db.Create(&a).Error; err != nil {
+	a := newJobRowWithUniqueKey(ids.NewID(), nil)
+	b := newJobRowWithUniqueKey(ids.NewID(), nil)
+	if err := createJob(ctx, db, &a); err != nil {
 		t.Fatalf("null-key insert a: %v", err)
 	}
-	if err := db.Create(&b).Error; err != nil {
+	if err := createJob(ctx, db, &b); err != nil {
 		t.Fatalf("null-key insert b: %v", err)
 	}
 }

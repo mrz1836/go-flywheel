@@ -1,17 +1,14 @@
 package flywheel_test
 
 import (
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // TestSQLitePragmaFailureIsErrSQLitePragma proves a SQLite connection the
@@ -40,15 +37,11 @@ func TestSQLitePragmaFailureIsErrSQLitePragma(t *testing.T) {
 			if tc.pragmas != "" {
 				dsn += "?" + tc.pragmas
 			}
-			db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+			db, err := sql.Open("sqlite", dsn)
 			require.NoError(t, err)
-			t.Cleanup(func() {
-				if sqlDB, derr := db.DB(); derr == nil {
-					_ = sqlDB.Close()
-				}
-			})
+			t.Cleanup(func() { _ = db.Close() })
 
-			d, err := flywheel.NewSQLiteDriverWithOptions(flywheeltest.ExecutorOf(db), flywheel.SQLiteOpts{})
+			d, err := flywheel.NewSQLiteDriverWithOptions(flywheel.WrapSQL(db), flywheel.SQLiteOpts{})
 			require.ErrorIs(t, err, flywheel.ErrSQLitePragma)
 			assert.Nil(t, d)
 			assert.True(t, strings.HasPrefix(err.Error(), "flywheel: "), "the error carries the flywheel: prefix: %q", err)

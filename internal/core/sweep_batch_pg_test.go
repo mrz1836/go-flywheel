@@ -10,7 +10,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestSweepReclaimsADeepBacklogInBoundedBatchesPostgres is the bounds half of
@@ -36,18 +35,19 @@ func TestSweepReclaimsADeepBacklogInBoundedBatchesPostgres(t *testing.T) {
 	const backlog = 200_000
 	seedExpiredLeasesBulkPG(t, db, backlog, now)
 
-	d := NewPostgresDriverWithOptions(execOf(db), DriverOpts{SweepBatchSize: 1000, ReclaimGrace: -1})
+	d := NewPostgresDriverWithOptions(db, DriverOpts{SweepBatchSize: 1000, ReclaimGrace: -1})
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err, "a backlog past the 65,535-parameter limit must still sweep")
 	assert.Equal(t, backlog, reclaimed)
 
 	var running int64
-	require.NoError(t, db.Model(&jobRow{}).
-		Where("state = ?", string(StateRunning)).Count(&running).Error)
+	require.NoError(t, db.QueryRow(context.Background(),
+		`SELECT count(*) FROM jobs WHERE state = $1 AND deleted_at IS NULL`, string(StateRunning)).Scan(&running))
 	assert.EqualValues(t, 0, running, "the whole backlog is drained")
 
 	var tokened int64
-	require.NoError(t, db.Model(&jobRow{}).Where("lease_token IS NOT NULL").Count(&tokened).Error)
+	require.NoError(t, db.QueryRow(context.Background(),
+		`SELECT count(*) FROM jobs WHERE lease_token IS NOT NULL AND deleted_at IS NULL`).Scan(&tokened))
 	assert.EqualValues(t, 0, tokened, "every reclaimed job released its fence token")
 }
 
@@ -67,8 +67,8 @@ func TestSweepSkipsRowsLockedByAConcurrentSweepPostgres(t *testing.T) {
 	const backlog = 20_000
 	seedExpiredLeasesBulkPG(t, db, backlog, now)
 
-	a := NewPostgresDriverWithOptions(execOf(db), DriverOpts{SweepBatchSize: 500, ReclaimGrace: -1})
-	b := NewPostgresDriverWithOptions(execOf(db), DriverOpts{SweepBatchSize: 500, ReclaimGrace: -1})
+	a := NewPostgresDriverWithOptions(db, DriverOpts{SweepBatchSize: 500, ReclaimGrace: -1})
+	b := NewPostgresDriverWithOptions(db, DriverOpts{SweepBatchSize: 500, ReclaimGrace: -1})
 
 	var wg sync.WaitGroup
 	counts := make([]int, 2)
@@ -96,8 +96,8 @@ func TestSweepSkipsRowsLockedByAConcurrentSweepPostgres(t *testing.T) {
 		"the two sweeps reclaim disjoint sets whose union is the whole backlog")
 
 	var running int64
-	require.NoError(t, db.Model(&jobRow{}).
-		Where("state = ?", string(StateRunning)).Count(&running).Error)
+	require.NoError(t, db.QueryRow(context.Background(),
+		`SELECT count(*) FROM jobs WHERE state = $1 AND deleted_at IS NULL`, string(StateRunning)).Scan(&running))
 	assert.EqualValues(t, 0, running, "nothing is left behind by either sweep")
 
 	// Both made progress. A sweep that blocked for the other's whole transaction
@@ -118,7 +118,7 @@ func TestSweepSkipsRowsLockedByAConcurrentSweepPostgres(t *testing.T) {
 func TestFenceSweepClearsTheTokenPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	d := NewPostgresDriverWithOptions(execOf(db), DriverOpts{ReclaimGrace: -1})
+	d := NewPostgresDriverWithOptions(db, DriverOpts{ReclaimGrace: -1})
 	ctx := context.Background()
 
 	seedClaimable(t, db, 1)
@@ -133,8 +133,7 @@ func TestFenceSweepClearsTheTokenPostgres(t *testing.T) {
 	assert.Nil(t, leaseToken(t, db, batch[0].ID), "a reclaimed job holds no token")
 
 	var state string
-	require.NoError(t, db.Table("jobs").Select("state").
-		Where("id = ?", batch[0].ID).Scan(&state).Error)
+	require.NoError(t, db.QueryRow(ctx, `SELECT state FROM jobs WHERE id = $1`, batch[0].ID).Scan(&state))
 	assert.Equal(t, string(StateAvailable), state)
 }
 
@@ -150,9 +149,9 @@ func TestSweepLeavesSoftDeletedJobsAlonePostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	seedExpiredLeasesBulkPG(t, db, 3, now)
-	require.NoError(t, db.Where("id = ?", "bulk-expired-0").Delete(&jobRow{}).Error)
+	softDeleteJob(t, db, "bulk-expired-0")
 
-	d := NewPostgresDriverWithOptions(execOf(db), DriverOpts{ReclaimGrace: -1})
+	d := NewPostgresDriverWithOptions(db, DriverOpts{ReclaimGrace: -1})
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err)
 	assert.Equal(t, 2, reclaimed, "a soft-deleted running job is not reclaimed")
@@ -162,9 +161,9 @@ func TestSweepLeavesSoftDeletedJobsAlonePostgres(t *testing.T) {
 // started run stubs, generated server-side in slices (execSeriesInSlicesPG says
 // why not one statement per table).
 //
-// A row-at-a-time seed of 200k jobs through GORM would dominate the test's
-// runtime and measure the seeder rather than the sweep.
-func seedExpiredLeasesBulkPG(t *testing.T, db *gorm.DB, n int, now time.Time) {
+// A row-at-a-time seed of 200k jobs would dominate the test's runtime and
+// measure the seeder rather than the sweep.
+func seedExpiredLeasesBulkPG(t *testing.T, db Executor, n int, now time.Time) {
 	t.Helper()
 	expired := now.Add(-time.Hour)
 
@@ -172,15 +171,15 @@ func seedExpiredLeasesBulkPG(t *testing.T, db *gorm.DB, n int, now time.Time) {
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority,
 		                  state, attempt, max_attempts, scheduled_at, leased_until, lease_token,
 		                  executor_class, tags)
-		SELECT 'bulk-expired-' || g, ?, ?, '{}'::jsonb, 'sweep.batch', 'default', '{}'::jsonb, 100,
-		       'running', 1, 25, ?, ?, 'token-' || g, '', '[]'::jsonb
-		FROM generate_series(?::int, ?::int) AS g`,
+		SELECT 'bulk-expired-' || g, $1, $2, '{}'::jsonb, 'sweep.batch', 'default', '{}'::jsonb, 100,
+		       'running', 1, 25, $3, $4, 'token-' || g, '', '[]'::jsonb
+		FROM generate_series($5::int, $6::int) AS g`,
 		n, expired, expired, expired, expired)
 
 	execSeriesInSlicesPG(t, db, `
 		INSERT INTO job_runs (id, job_id, attempt, executor_class, executor_id, started_at,
 		                      outcome, enqueued_children, created_at)
-		SELECT 'bulk-run-' || g, 'bulk-expired-' || g, 1, 'local', 'exec-1', ?, ?, 0, ?
-		FROM generate_series(?::int, ?::int) AS g`,
+		SELECT 'bulk-run-' || g, 'bulk-expired-' || g, 1, 'local', 'exec-1', $1, $2, 0, $3
+		FROM generate_series($4::int, $5::int) AS g`,
 		n, expired, string(OutcomeStarted), expired)
 }

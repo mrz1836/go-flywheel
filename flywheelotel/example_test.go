@@ -2,16 +2,15 @@ package flywheelotel_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 
-	"github.com/glebarez/sqlite"
+	_ "github.com/glebarez/go-sqlite" // the SQLite database/sql driver, registered as "sqlite"
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheelotel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // WelcomeArgs are the arguments of a job that emails a new account.
@@ -45,15 +44,11 @@ func ExampleNewMiddleware() {
 	defer func() { _ = tp.Shutdown(context.Background()) }()
 	tracer := tp.Tracer("example")
 
-	gdb, err := gorm.Open(sqlite.Open("file:example-otel?mode=memory&cache=shared"),
-		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	sqlDB, err := sql.Open("sqlite", "file:example-otel?mode=memory&cache=shared")
 	if err != nil {
 		panic(err)
 	}
-	sqlDB, err := gdb.DB()
-	if err != nil {
-		panic(err)
-	}
+	defer func() { _ = sqlDB.Close() }()
 	db := flywheel.WrapSQL(sqlDB)
 	if err = flywheel.Migrate(db); err != nil {
 		panic(err)

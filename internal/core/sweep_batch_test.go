@@ -9,46 +9,48 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // seedExpiredLeases writes n running jobs whose leases expired an hour before
 // now, each with the started run stub a live attempt would have committed. It is
 // the shape an executor pool leaves when it dies holding its whole lease set.
-func seedExpiredLeases(t testing.TB, db *gorm.DB, n int, now time.Time) {
+func seedExpiredLeases(t testing.TB, db Executor, n int, now time.Time) {
 	t.Helper()
 	expired := now.Add(-time.Hour)
+	ctx := context.Background()
 	for i := range n {
 		id := fmt.Sprintf("expired-%04d", i)
 		token := "token-" + id
-		require.NoError(t, db.Create(&jobRow{
+		require.NoError(t, createJob(ctx, db, &jobRow{
 			ID: id, CreatedAt: expired, UpdatedAt: expired,
 			Kind: "sweep.batch", Queue: "default", Args: []byte(`{}`),
 			Priority: 100, State: string(StateRunning), Attempt: 1, MaxAttempts: 25,
 			ScheduledAt: expired, LeasedUntil: &expired, LeaseToken: &token,
 			Tags: []byte(`[]`), Metadata: []byte(`{}`),
-		}).Error)
-		require.NoError(t, db.Create(&jobRunRow{
+		}))
+		require.NoError(t, createRun(ctx, db, &jobRunRow{
 			ID: "run-" + id, JobID: id, Attempt: 1, ExecutorClass: "local",
 			ExecutorID: "exec-1", StartedAt: expired,
 			Outcome: string(OutcomeStarted), CreatedAt: expired,
-		}).Error)
+		}))
 	}
 }
 
 // countJobsInState returns how many jobs currently hold the given state.
-func countJobsInState(t testing.TB, db *gorm.DB, state JobState) int64 {
+func countJobsInState(t testing.TB, db Executor, state JobState) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Model(&jobRow{}).Where("state = ?", string(state)).Count(&n).Error)
+	require.NoError(t, db.QueryRow(context.Background(),
+		`SELECT count(*) FROM jobs WHERE state = $1 AND deleted_at IS NULL`, string(state)).Scan(&n))
 	return n
 }
 
 // countRunsWithOutcome returns how many job_runs rows hold the given outcome.
-func countRunsWithOutcome(t testing.TB, db *gorm.DB, outcome RunOutcome) int64 {
+func countRunsWithOutcome(t testing.TB, db Executor, outcome RunOutcome) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Model(&jobRunRow{}).Where("outcome = ?", string(outcome)).Count(&n).Error)
+	require.NoError(t, db.QueryRow(context.Background(),
+		`SELECT count(*) FROM job_runs WHERE outcome = $1`, string(outcome)).Scan(&n))
 	return n
 }
 
@@ -62,7 +64,7 @@ func TestSweepReclaimsEveryExpiredLeaseAcrossBatches(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	seedExpiredLeases(t, db, 250, now)
 
-	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 40}})
+	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 40}})
 	require.NoError(t, err)
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err)
@@ -85,7 +87,7 @@ func TestSweepReclaimsABacklogThatIsAnExactMultipleOfTheBatch(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	seedExpiredLeases(t, db, 100, now)
 
-	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 25}})
+	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 25}})
 	require.NoError(t, err)
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err)
@@ -112,11 +114,11 @@ func TestSweepCommitsEachBatchIndependently(t *testing.T) {
 		if calls > 2 {
 			return nil, errors.New("reclaim exploded")
 		}
-		lite := &sqliteDriver{baseDriver{db: execOf(db)}}
+		lite := &sqliteDriver{baseDriver{db: db}}
 		return lite.reclaimExpired(ctx, ex, at, cutoff, limit)
 	}
 
-	d := &sqliteDriver{baseDriver{db: execOf(db), opts: DriverOpts{SweepBatchSize: 10}}}
+	d := &sqliteDriver{baseDriver{db: db, opts: DriverOpts{SweepBatchSize: 10}}}
 	reclaimed, err := d.sweep(context.Background(), now, failing)
 
 	require.Error(t, err)
@@ -137,15 +139,15 @@ func TestSweepDrainsTheBacklogOnSQLiteWithoutSkipLocked(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	seedExpiredLeases(t, db, 75, now)
 
-	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 10}})
+	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 10}})
 	require.NoError(t, err)
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err)
 	assert.Equal(t, 75, reclaimed)
 
 	var stillTokened int64
-	require.NoError(t, db.Model(&jobRow{}).
-		Where("lease_token IS NOT NULL").Count(&stillTokened).Error)
+	require.NoError(t, db.QueryRow(context.Background(),
+		`SELECT count(*) FROM jobs WHERE lease_token IS NOT NULL AND deleted_at IS NULL`).Scan(&stillTokened))
 	assert.EqualValues(t, 0, stillTokened,
 		"a reclaimed job holds no token, or the expired attempt can finalize over the next claim")
 }
@@ -158,9 +160,9 @@ func TestSweepLeavesSoftDeletedJobsAlone(t *testing.T) {
 	db := newDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	seedExpiredLeases(t, db, 3, now)
-	require.NoError(t, db.Delete(&jobRow{}, "id = ?", "expired-0000").Error)
+	softDeleteJob(t, db, "expired-0000")
 
-	d := NewSQLiteDriver(execOf(db))
+	d := NewSQLiteDriver(db)
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err)
 
@@ -210,11 +212,11 @@ func TestSweepCancelledReportsPartialProgress(t *testing.T) {
 		if batches == 2 {
 			cancel()
 		}
-		lite := &sqliteDriver{baseDriver{db: execOf(db)}}
+		lite := &sqliteDriver{baseDriver{db: db}}
 		return lite.reclaimExpired(rctx, ex, at, cutoff, limit)
 	}
 
-	d := &sqliteDriver{baseDriver{db: execOf(db), opts: DriverOpts{SweepBatchSize: 10}}}
+	d := &sqliteDriver{baseDriver{db: db, opts: DriverOpts{SweepBatchSize: 10}}}
 	reclaimed, err := d.sweep(ctx, now, counting)
 
 	require.ErrorIs(t, err, context.Canceled, "a cancelled sweep wraps the context error")
@@ -247,11 +249,11 @@ func TestSweepWithACancelledContextDoesNoWork(t *testing.T) {
 	batches := 0
 	counting := func(rctx context.Context, ex Executor, at, cutoff time.Time, limit int) ([]reclaimedJob, error) {
 		batches++
-		lite := &sqliteDriver{baseDriver{db: execOf(db)}}
+		lite := &sqliteDriver{baseDriver{db: db}}
 		return lite.reclaimExpired(rctx, ex, at, cutoff, limit)
 	}
 
-	d := &sqliteDriver{baseDriver{db: execOf(db), opts: DriverOpts{SweepBatchSize: 10}}}
+	d := &sqliteDriver{baseDriver{db: db, opts: DriverOpts{SweepBatchSize: 10}}}
 	reclaimed, err := d.sweep(ctx, now, counting)
 
 	require.ErrorIs(t, err, context.Canceled)
@@ -273,11 +275,11 @@ func TestSweepOnAnEmptyQueueRunsExactlyOneBatch(t *testing.T) {
 	batches := 0
 	counting := func(ctx context.Context, ex Executor, at, cutoff time.Time, limit int) ([]reclaimedJob, error) {
 		batches++
-		lite := &sqliteDriver{baseDriver{db: execOf(db)}}
+		lite := &sqliteDriver{baseDriver{db: db}}
 		return lite.reclaimExpired(ctx, ex, at, cutoff, limit)
 	}
 
-	d := &sqliteDriver{baseDriver{db: execOf(db), opts: DriverOpts{SweepBatchSize: 10}}}
+	d := &sqliteDriver{baseDriver{db: db, opts: DriverOpts{SweepBatchSize: 10}}}
 	reclaimed, err := d.sweep(context.Background(), time.Now(), counting)
 	require.NoError(t, err)
 

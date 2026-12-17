@@ -8,8 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // BenchmarkRunStatsReadCalls measures, one call at a time, the reads behind a
@@ -42,7 +41,7 @@ const (
 
 // seedRunStatsBench writes the benchmark's fixture around now, the end of the
 // history, and returns the run whose log lines it wrote.
-func seedRunStatsBench(b *testing.B, db *gorm.DB, now time.Time) string {
+func seedRunStatsBench(b *testing.B, db Executor, now time.Time) string {
 	b.Helper()
 	rng := rand.New(rand.NewPCG(31, 7)) //nolint:gosec // deterministic fixture
 	runs := randomHistory(rng, benchStatsRuns, now.Add(-benchStatsSpan), benchStatsSpan)
@@ -71,7 +70,7 @@ func seedRunStatsBench(b *testing.B, db *gorm.DB, now time.Time) string {
 	audit := make([]jobAuditRow, benchAuditEntries)
 	for i := range audit {
 		audit[i] = jobAuditRow{
-			ID: models.NewID(), CreatedAt: now.Add(-time.Duration(benchAuditEntries-i) * time.Minute),
+			ID: ids.NewID(), CreatedAt: now.Add(-time.Duration(benchAuditEntries-i) * time.Minute),
 			TargetType: string(AuditTargetJob), TargetID: live[i%len(live)].ID, Action: string(AuditRetried),
 			ActorType: string(ActorUser), ActorID: "ops@example.com", Details: jsonText(`{"from_state": "discarded"}`),
 		}
@@ -80,7 +79,7 @@ func seedRunStatsBench(b *testing.B, db *gorm.DB, now time.Time) string {
 
 	nodes := make([]jobNodeRow, benchNodes)
 	for i := range nodes {
-		id := models.NewID()
+		id := ids.NewID()
 		started := now.Add(-time.Duration(benchNodes-i) * time.Hour)
 		nodes[i] = jobNodeRow{
 			ID: id, ExecutorID: "host-" + id + ":42", Host: "host-" + id, Version: "v1.2", CommitHash: "c0ffee",
@@ -104,7 +103,7 @@ func seedRunStatsBench(b *testing.B, db *gorm.DB, now time.Time) string {
 		buckets = append(buckets, limiterBucketRow{Resource: resource, Tokens: i, RefilledAt: now, UpdatedAt: now})
 		for h := range 3 {
 			holds = append(holds, limiterHoldRow{
-				Token: models.NewID(), Resource: resource, N: 1, ExpiresAt: now.Add(time.Duration(h-1) * time.Minute),
+				Token: ids.NewID(), Resource: resource, N: 1, ExpiresAt: now.Add(time.Duration(h-1) * time.Minute),
 			})
 		}
 	}
@@ -120,7 +119,7 @@ func seedRunStatsBench(b *testing.B, db *gorm.DB, now time.Time) string {
 	}
 	benchCreate(b, db, samples)
 
-	runID := models.NewID()
+	runID := ids.NewID()
 	lines := make([]jobRunLogRow, benchLogLines)
 	for i := range lines {
 		lines[i] = jobRunLogRow{
@@ -132,21 +131,45 @@ func seedRunStatsBench(b *testing.B, db *gorm.DB, now time.Time) string {
 	return runID
 }
 
-// benchCreate inserts rows in batches, failing the benchmark on an error.
-func benchCreate[T any](b *testing.B, db *gorm.DB, rows []T) {
+// benchCreate inserts rows, every column written, failing the benchmark on an
+// error.
+func benchCreate[T any](b *testing.B, db Executor, rows []T) {
 	b.Helper()
-	if err := db.CreateInBatches(rows, 200).Error; err != nil {
-		b.Fatalf("seed %T: %v", rows, err)
+	switch rows := any(rows).(type) {
+	case []jobRow:
+		for i := range rows {
+			if err := createJob(context.Background(), db, &rows[i]); err != nil {
+				b.Fatalf("seed %T: %v", rows, err)
+			}
+		}
+	case []jobAuditRow:
+		for _, r := range rows {
+			insertAudit(b, db, r)
+		}
+	case []jobNodeRow:
+		for _, r := range rows {
+			insertNode(b, db, r)
+		}
+	case []limiterBucketRow:
+		insertLimiterBucketRows(b, db, rows...)
+	case []limiterHoldRow:
+		insertLimiterHoldRows(b, db, rows...)
+	case []jobQueueSampleRow:
+		insertQueueSampleRows(b, db, rows...)
+	case []jobRunLogRow:
+		insertRunLogRows(b, db, rows...)
+	default:
+		b.Fatalf("seed %T: no inserter", rows)
 	}
 }
 
 // benchRunStatsReadCalls runs one sub-benchmark per read on db, seeded once.
-func benchRunStatsReadCalls(b *testing.B, db *gorm.DB) {
+func benchRunStatsReadCalls(b *testing.B, db Executor) {
 	b.Helper()
 	now := rollupBase.Add(benchStatsSpan)
 	runID := seedRunStatsBench(b, db, now)
-	if db.Name() == "postgres" {
-		if err := db.Exec(`ANALYZE`).Error; err != nil {
+	if dialectOf(db) == DialectPostgres {
+		if _, err := db.Exec(context.Background(), `ANALYZE`); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -157,44 +180,44 @@ func benchRunStatsReadCalls(b *testing.B, db *gorm.DB) {
 		call func(ctx context.Context) error
 	}{
 		{"ListRunFinishesPage100", func(ctx context.Context) error {
-			_, err := ListRunFinishes(ctx, execOf(db), ListRunFinishesParams{Since: now.Add(-24 * time.Hour)})
+			_, err := ListRunFinishes(ctx, db, ListRunFinishesParams{Since: now.Add(-24 * time.Hour)})
 			return err
 		}},
 		{"QueueDepthHistoryDay", func(ctx context.Context) error {
-			_, err := QueueDepthHistory(ctx, execOf(db), QueueHistoryParams{Queue: "bench-q0", From: now.Add(-24 * time.Hour)})
+			_, err := QueueDepthHistory(ctx, db, QueueHistoryParams{Queue: "bench-q0", From: now.Add(-24 * time.Hour)})
 			return err
 		}},
-		{"Stats24h", func(ctx context.Context) error { _, err := Stats(ctx, execOf(db), day); return err }},
+		{"Stats24h", func(ctx context.Context) error { _, err := Stats(ctx, db, day); return err }},
 		{"Stats24hByQueue", func(ctx context.Context) error {
 			p := day
 			p.GroupBy = StatsByQueue
-			_, err := Stats(ctx, execOf(db), p)
+			_, err := Stats(ctx, db, p)
 			return err
 		}},
 		{"StatsSeries24hHourly", func(ctx context.Context) error {
-			_, err := StatsSeries(ctx, execOf(db), SeriesParams{From: day.From, To: day.To})
+			_, err := StatsSeries(ctx, db, SeriesParams{From: day.From, To: day.To})
 			return err
 		}},
-		{"BaselinesMemoized", func(ctx context.Context) error { _, err := Baselines(ctx, execOf(db), 0); return err }},
-		{"Anomalies", func(ctx context.Context) error { _, err := Anomalies(ctx, execOf(db), AnomalyParams{}); return err }},
+		{"BaselinesMemoized", func(ctx context.Context) error { _, err := Baselines(ctx, db, 0); return err }},
+		{"Anomalies", func(ctx context.Context) error { _, err := Anomalies(ctx, db, AnomalyParams{}); return err }},
 		{"ErrorGroups24h", func(ctx context.Context) error {
-			_, err := ErrorGroups(ctx, execOf(db), ErrorGroupsParams{From: day.From, To: day.To})
+			_, err := ErrorGroups(ctx, db, ErrorGroupsParams{From: day.From, To: day.To})
 			return err
 		}},
-		{"SampleQueueHealth", func(ctx context.Context) error { _, err := SampleQueueHealth(ctx, execOf(db)); return err }},
+		{"SampleQueueHealth", func(ctx context.Context) error { _, err := SampleQueueHealth(ctx, db); return err }},
 		{"RecentFailures", func(ctx context.Context) error {
-			_, err := RecentFailures(ctx, execOf(db), RecentFailuresParams{})
+			_, err := RecentFailures(ctx, db, RecentFailuresParams{})
 			return err
 		}},
-		{"ListAuditPage50", func(ctx context.Context) error { _, err := ListAudit(ctx, execOf(db), ListAuditParams{}); return err }},
+		{"ListAuditPage50", func(ctx context.Context) error { _, err := ListAudit(ctx, db, ListAuditParams{}); return err }},
 		{"ListNodeStartsPage", func(ctx context.Context) error {
-			_, err := ListNodeStarts(ctx, execOf(db), NodeStartsParams{})
+			_, err := ListNodeStarts(ctx, db, NodeStartsParams{})
 			return err
 		}},
-		{"ListNodes", func(ctx context.Context) error { _, err := ListNodes(ctx, execOf(db), ListNodesParams{}); return err }},
-		{"ListLimiters", func(ctx context.Context) error { _, err := ListLimiters(ctx, execOf(db)); return err }},
+		{"ListNodes", func(ctx context.Context) error { _, err := ListNodes(ctx, db, ListNodesParams{}); return err }},
+		{"ListLimiters", func(ctx context.Context) error { _, err := ListLimiters(ctx, db); return err }},
 		{"ListRunLogs200", func(ctx context.Context) error {
-			_, err := ListRunLogs(ctx, execOf(db), runID, ListRunLogsParams{})
+			_, err := ListRunLogs(ctx, db, runID, ListRunLogsParams{})
 			return err
 		}},
 	} {

@@ -8,19 +8,18 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // limiterStateSuite grants concurrency holds and spends a rate bucket through
 // DBLimiters, adds an expired hold behind them, and reads the state back: live
 // holds are summed and their soonest expiry reported, an expired hold counts
 // nothing, a bucket reports its tokens as stored, and nothing is written.
-func limiterStateSuite(t *testing.T, db *gorm.DB) {
+func limiterStateSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	t0 := time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
 
-	holds, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 4, HoldTTL: time.Minute})
+	holds, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 4, HoldTTL: time.Minute})
 	require.NoError(t, err)
 	first, err := holds.Acquire(publishedAt(ctx, t0), "source:a", 2)
 	require.NoError(t, err)
@@ -30,23 +29,21 @@ func limiterStateSuite(t *testing.T, db *gorm.DB) {
 	require.Equal(t, 1, second.N)
 	// Acquire deletes a resource's expired holds, so the expired one is written
 	// after the grants.
-	require.NoError(t, db.Create(&limiterHoldRow{
-		Token: "lapsed-hold", Resource: "source:a", N: 1, ExpiresAt: t0.Add(-time.Second),
-	}).Error)
+	mustExec(t, db, `INSERT INTO limiter_holds (token, resource, n, expires_at) VALUES ($1, $2, $3, $4)`,
+		"lapsed-hold", "source:a", 1, t0.Add(-time.Second))
 	// A resource whose only hold has lapsed holds nothing.
 	_, err = holds.Acquire(publishedAt(ctx, t0.Add(-2*time.Minute)), "source:b", 1)
 	require.NoError(t, err)
 
-	rate, err := NewDBLimiter(execOf(db), DBLimiterConfig{Rate: 10, Interval: time.Minute})
+	rate, err := NewDBLimiter(db, DBLimiterConfig{Rate: 10, Interval: time.Minute})
 	require.NoError(t, err)
 	spent, err := rate.Acquire(publishedAt(ctx, t0), "source:rate", 3)
 	require.NoError(t, err)
 	require.Equal(t, 3, spent.N)
 
-	var before int64
-	require.NoError(t, db.Model(&limiterHoldRow{}).Count(&before).Error)
+	before := countRows(t, db, "limiter_holds")
 
-	infos, err := ListLimiters(publishedAt(ctx, t0.Add(20*time.Second)), execOf(db))
+	infos, err := ListLimiters(publishedAt(ctx, t0.Add(20*time.Second)), db)
 	require.NoError(t, err)
 	require.Len(t, infos, 3)
 
@@ -68,11 +65,9 @@ func limiterStateSuite(t *testing.T, db *gorm.DB) {
 	assert.Zero(t, r.Held)
 	assert.Nil(t, r.NextHoldExpiry)
 
-	var after int64
-	require.NoError(t, db.Model(&limiterHoldRow{}).Count(&after).Error)
+	after := countRows(t, db, "limiter_holds")
 	assert.Equal(t, before, after, "the read deletes no hold, the lapsed ones included")
-	var lapsed int64
-	require.NoError(t, db.Model(&limiterHoldRow{}).Where("token = ?", "lapsed-hold").Count(&lapsed).Error)
+	lapsed := countRows(t, db, "limiter_holds WHERE token = $1", "lapsed-hold")
 	assert.EqualValues(t, 1, lapsed)
 }
 
@@ -93,15 +88,19 @@ func TestListLimitersReportsLiveHoldsAndTheNextExpiry(t *testing.T) {
 		db := newDB(t)
 		at := time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
 		const total = MaxReadLimit + 50
-		rows := make([]limiterBucketRow, total)
+		rows := make([][]any, total)
 		for i := range rows {
-			rows[i] = limiterBucketRow{
+			b := limiterBucketRow{
 				Resource: fmt.Sprintf("bucket-%03d", total-1-i), Tokens: i, RefilledAt: at, UpdatedAt: at,
 			}
+			rows[i] = []any{
+				b.Resource, b.Tokens, b.RefilledAt, b.UpdatedAt, b.MaxConcurrentOverride, b.RateOverride, b.BurstOverride,
+			}
 		}
-		require.NoError(t, db.Create(&rows).Error)
+		insertInBatches(t, db, "limiter_buckets",
+			"resource, tokens, refilled_at, updated_at, max_concurrent_override, rate_override, burst_override", rows)
 
-		infos, err := ListLimiters(context.Background(), execOf(db))
+		infos, err := ListLimiters(context.Background(), db)
 		require.NoError(t, err)
 		require.Len(t, infos, MaxReadLimit)
 		for i, info := range infos {

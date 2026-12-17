@@ -6,14 +6,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
-func sqliteAdapters(db *gorm.DB) []adapter {
-	return []adapter{gormAdapter(db), sqlAdapter(db), sqlPoolAdapter(db)}
+func sqliteAdapters(db Executor) []adapter {
+	return []adapter{executorTxAdapter(db), sqlAdapter(db), sqlPoolAdapter(db)}
 }
 
 func TestInsertJoinsCallerTransaction(t *testing.T) {
@@ -28,14 +27,14 @@ func TestInsertCollisionIsIdenticalOnEveryAdapter(t *testing.T) {
 	assertCollisionIsIdenticalOnEveryAdapter(t, db, sqliteAdapters(db))
 }
 
-// TestInsertRowsAreByteIdentical writes the same row through GORM's Create (the
-// path every other insert and BeforeCreate still serve) and through the plain-SQL
-// insert, then compares every column the two stored.
+// TestInsertRowsAreByteIdentical writes the same row through the tests' own
+// insert (createJob, the path every other fixture's job takes) and through the
+// runtime's insert, then compares every column the two stored.
 func TestInsertRowsAreByteIdentical(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Date(2026, 3, 4, 5, 6, 7, 123456789, time.FixedZone("EST", -5*3600))
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 	later := now.Add(90 * time.Minute)
 	parent := "parent-id"
 
@@ -49,13 +48,13 @@ func TestInsertRowsAreByteIdentical(t *testing.T) {
 	}
 	for name, opts := range cases {
 		t.Run(name, func(t *testing.T) {
-			c := NewClient(execOf(db))
+			c := NewClient(db)
 			st, err := c.stampFor(ctx, "same.kind", opts, insertOrigin{source: InsertSourceClient})
 			require.NoError(t, err)
 			old := buildRow(ctx, "same.kind", []byte(`{"n":1}`), opts)
 			st.apply(&old)
 			old.UniqueKey, old.UniqueActiveKey = suffixed(old.UniqueKey, "-old"), suffixed(old.UniqueActiveKey, "-old")
-			require.NoError(t, db.WithContext(ctx).Create(&old).Error)
+			require.NoError(t, createJob(ctx, db, &old))
 
 			newOpts := opts
 			if opts.UniqueKey != "" {
@@ -85,12 +84,40 @@ func suffixed(p *string, s string) *string {
 
 // rawRow reads one jobs row as the driver returns each column, so a difference in
 // stored text (a timestamp's zone and format, a JSON column's spelling) shows.
-func rawRow(t *testing.T, db *gorm.DB, id string) map[string]any {
+func rawRow(t *testing.T, db Executor, id string) map[string]any {
 	t.Helper()
-	var m map[string]any
-	require.NoError(t, db.Raw("SELECT * FROM jobs WHERE id = ?", id).Scan(&m).Error)
+	m := rowColumnValues(t, db, "SELECT * FROM jobs WHERE id = $1", id)
 	require.NotEmpty(t, m)
 	return m
+}
+
+// rowColumnValues runs query, which selects one row, on ex and returns the row
+// as a map from each column's name to the value the driver returned for it,
+// failing the test when there is no row.
+func rowColumnValues(t testing.TB, ex Executor, query string, args ...any) map[string]any {
+	t.Helper()
+	rows, err := ex.Query(context.Background(), query, args...)
+	require.NoError(t, err, query)
+	defer func() { _ = rows.Close() }()
+	named, ok := rows.(interface{ Columns() ([]string, error) })
+	require.True(t, ok, "%T names no columns", rows)
+	columns, err := named.Columns()
+	require.NoError(t, err)
+	if !rows.Next() {
+		require.NoError(t, rows.Err(), query)
+		require.FailNow(t, "no row", query)
+	}
+	values := make([]any, len(columns))
+	dest := make([]any, len(columns))
+	for i := range values {
+		dest[i] = &values[i]
+	}
+	require.NoError(t, rows.Scan(dest...))
+	out := make(map[string]any, len(columns))
+	for i, column := range columns {
+		out[column] = values[i]
+	}
+	return out
 }
 
 func TestRebindQuestionSkipsStringLiterals(t *testing.T) {
@@ -130,14 +157,13 @@ func TestIsUniqueViolationReadsDriverErrorsByInterface(t *testing.T) {
 func TestInsertManyRefusesAnExecOnAnItem(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
+	sqlDB := sqlDBOf(t, db)
 
-	_, err = InsertMany(context.Background(), NewClient(execOf(db)),
+	_, err := InsertMany(context.Background(), NewClient(db),
 		[]BatchItem{{Kind: "k", Args: []byte(`{}`), Opts: InsertOpts{Exec: WrapSQL(sqlDB)}}}, BatchOpts{})
 	require.ErrorIs(t, err, ErrValidation)
 	var ve *ValidationError
 	require.ErrorAs(t, err, &ve)
 	assert.Contains(t, ve.Message, "BatchOpts.Exec", "the refusal points at the option that routes a batch")
-	assert.Zero(t, countWhere(t, db, "jobs", "kind = ?", "k"), "nothing was written")
+	assert.Zero(t, countWhere(t, db, "jobs", "kind = $1", "k"), "nothing was written")
 }

@@ -4,8 +4,6 @@ package core
 
 import (
 	"testing"
-
-	"gorm.io/gorm"
 )
 
 // TestSweepDiscardsAJobWhoseCrashedAttemptWasItsLastPostgres runs the discard
@@ -28,8 +26,8 @@ func TestCrashedStubRecordsTheStateTheSweepAppliedPostgres(t *testing.T) {
 func TestSweepDiscardsAJobOnItsMaxCrashesCrashPostgres(t *testing.T) {
 	t.Parallel()
 	maxCrashesSuite(t,
-		func(t *testing.T) *gorm.DB { return NewPostgresIsolatedDB(t) },
-		func(_ *testing.T, db *gorm.DB, opts DriverOpts) Driver {
-			return NewPostgresDriverWithOptions(execOf(db), opts)
+		func(t *testing.T) *testDB { return NewPostgresIsolatedDB(t) },
+		func(_ *testing.T, db Executor, opts DriverOpts) Driver {
+			return NewPostgresDriverWithOptions(db, opts)
 		})
 }

@@ -10,7 +10,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 var errOutcomeBoom = errors.New("boom: the upstream said no")
@@ -57,10 +56,10 @@ func resultErr(res Result, err error) func() (Result, error) {
 }
 
 // outcomeRunner builds a Runner over db for one registry.
-func outcomeRunner(t *testing.T, db *gorm.DB, reg *Registry) *Runner {
+func outcomeRunner(t *testing.T, db Executor, reg *Registry) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: driverForTest(t, db), Registry: reg, Queues: []string{defaultQueue},
+		DB: db, Driver: driverForTest(t, db), Registry: reg, Queues: []string{defaultQueue},
 		ExecutorClass: "local", ClaimAnyClass: true, Concurrency: 1,
 	})
 	require.NoError(t, err)
@@ -69,14 +68,14 @@ func outcomeRunner(t *testing.T, db *gorm.DB, reg *Registry) *Runner {
 
 // runOutcomeJob enqueues one job of test.outcome with maxAttempts, runs one
 // attempt of it on db, and returns the job row and its single run.
-func runOutcomeJob(t *testing.T, db *gorm.DB, w Worker[outcomeArgs], maxAttempts int) (jobRow, jobRunRow) {
+func runOutcomeJob(t *testing.T, db Executor, w Worker[outcomeArgs], maxAttempts int) (jobRow, jobRunRow) {
 	t.Helper()
 	ctx := context.Background()
 	reg := NewRegistry()
 	Register(reg, w)
 	r := outcomeRunner(t, db, reg)
 
-	id, err := Insert(ctx, NewClient(execOf(db)), outcomeArgs{V: "x"}, InsertOpts{MaxAttempts: maxAttempts})
+	id, err := Insert(ctx, NewClient(db), outcomeArgs{V: "x"}, InsertOpts{MaxAttempts: maxAttempts})
 	require.NoError(t, err)
 	claimed, err := r.pollOnce(ctx)
 	require.NoError(t, err)

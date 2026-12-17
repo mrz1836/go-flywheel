@@ -6,8 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // BenchmarkJobReadCalls measures, one call at a time, the reads a dashboard,
@@ -47,13 +46,13 @@ type benchReadIDs struct {
 // claimed one with its run and a finished one with its output; solo jobs over
 // four queues in every waiting and finished state, the claimed ones with a run;
 // one job retried twice; and more parents of one child each.
-func seedBenchReads(b *testing.B, db *gorm.DB, now time.Time) benchReadIDs {
+func seedBenchReads(b *testing.B, db Executor, now time.Time) benchReadIDs {
 	b.Helper()
 	var (
-		ids  benchReadIDs
-		jobs []jobRow
-		runs []jobRunRow
-		n    int
+		jobIDs benchReadIDs
+		jobs   []jobRow
+		runs   []jobRunRow
+		n      int
 	)
 	job := func(kind, queue string, state JobState, attempt int, parent *string) jobRow {
 		n++
@@ -73,7 +72,7 @@ func seedBenchReads(b *testing.B, db *gorm.DB, now time.Time) benchReadIDs {
 		jobs = append(jobs, row)
 		for a := 1; a <= attempt; a++ {
 			run := jobRunRow{
-				ID: models.NewID(), JobID: row.ID, Attempt: a, Kind: kind, Queue: queue, ExecutorID: "bench",
+				ID: ids.NewID(), JobID: row.ID, Attempt: a, Kind: kind, Queue: queue, ExecutorID: "bench",
 				StartedAt: at, Outcome: string(OutcomeStarted), CreatedAt: at,
 			}
 			if state != StateRunning || a < attempt {
@@ -87,7 +86,7 @@ func seedBenchReads(b *testing.B, db *gorm.DB, now time.Time) benchReadIDs {
 	}
 
 	parent := job("bench.batch", "bench-main", StateRunning, 1, nil)
-	ids.parent = parent.ID
+	jobIDs.parent = parent.ID
 	childStates := []JobState{StateAvailable, StateRunning, StateSucceeded, StateDiscarded}
 	for i := range benchReadChildren {
 		state := childStates[i%len(childStates)]
@@ -95,9 +94,9 @@ func seedBenchReads(b *testing.B, db *gorm.DB, now time.Time) benchReadIDs {
 		if state == StateAvailable {
 			attempt = 0
 		}
-		child := job("bench.child", "bench-main", state, attempt, &ids.parent)
+		child := job("bench.child", "bench-main", state, attempt, &jobIDs.parent)
 		if state == StateRunning {
-			ids.running = child.ID
+			jobIDs.running = child.ID
 		}
 	}
 	soloStates := []JobState{StateAvailable, StateRetryable, StateScheduled, StateRunning, StateSucceeded, StateCancelled}
@@ -109,30 +108,34 @@ func seedBenchReads(b *testing.B, db *gorm.DB, now time.Time) benchReadIDs {
 		}
 		job("bench.solo", fmt.Sprintf("bench-q%d", i%4), state, attempt, nil)
 	}
-	ids.retried = job("bench.solo", "bench-q0", StateSucceeded, 3, nil).ID
+	jobIDs.retried = job("bench.solo", "bench-q0", StateSucceeded, 3, nil).ID
 	for range benchReadParents {
 		p := job("bench.batch", "bench-main", StateSucceeded, 1, nil)
-		ids.parents = append(ids.parents, p.ID)
+		jobIDs.parents = append(jobIDs.parents, p.ID)
 		job("bench.child", "bench-main", StateSucceeded, 1, &p.ID)
 	}
-	ids.parents = append(ids.parents, ids.parent)
+	jobIDs.parents = append(jobIDs.parents, jobIDs.parent)
 
-	if err := db.CreateInBatches(jobs, 200).Error; err != nil {
-		b.Fatalf("seed jobs: %v", err)
+	for i := range jobs {
+		if err := createJob(context.Background(), db, &jobs[i]); err != nil {
+			b.Fatalf("seed jobs: %v", err)
+		}
 	}
-	if err := db.CreateInBatches(runs, 200).Error; err != nil {
-		b.Fatalf("seed runs: %v", err)
+	for i := range runs {
+		if err := createRun(context.Background(), db, &runs[i]); err != nil {
+			b.Fatalf("seed runs: %v", err)
+		}
 	}
-	return ids
+	return jobIDs
 }
 
 // benchJobReadCalls runs one sub-benchmark per read on db, seeded once.
-func benchJobReadCalls(b *testing.B, db *gorm.DB) {
+func benchJobReadCalls(b *testing.B, db Executor) {
 	b.Helper()
 	now := time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
 	ids := seedBenchReads(b, db, now)
-	if db.Name() == "postgres" {
-		if err := db.Exec(`ANALYZE jobs; ANALYZE job_runs`).Error; err != nil {
+	if dialectOf(db) == DialectPostgres {
+		if _, err := db.Exec(context.Background(), `ANALYZE jobs; ANALYZE job_runs`); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -142,33 +145,33 @@ func benchJobReadCalls(b *testing.B, db *gorm.DB) {
 		name string
 		call func(ctx context.Context) error
 	}{
-		{"QueryJobsPage50", func(ctx context.Context) error { _, err := QueryJobs(ctx, execOf(db), solo); return err }},
-		{"CountJobs", func(ctx context.Context) error { _, err := CountJobs(ctx, execOf(db), solo); return err }},
-		{"GetJob", func(ctx context.Context) error { _, err := GetJob(ctx, execOf(db), ids.running); return err }},
+		{"QueryJobsPage50", func(ctx context.Context) error { _, err := QueryJobs(ctx, db, solo); return err }},
+		{"CountJobs", func(ctx context.Context) error { _, err := CountJobs(ctx, db, solo); return err }},
+		{"GetJob", func(ctx context.Context) error { _, err := GetJob(ctx, db, ids.running); return err }},
 		{"ListChildrenPage50", func(ctx context.Context) error {
-			_, err := ListChildren(ctx, execOf(db), ids.parent, ListChildrenParams{})
+			_, err := ListChildren(ctx, db, ids.parent, ListChildrenParams{})
 			return err
 		}},
 		{"JobTree201", func(ctx context.Context) error {
-			_, err := JobTree(ctx, execOf(db), ids.parent, JobTreeParams{})
+			_, err := JobTree(ctx, db, ids.parent, JobTreeParams{})
 			return err
 		}},
-		{"Progress", func(ctx context.Context) error { _, err := Progress(ctx, execOf(db), ids.parent); return err }},
-		{"ProgressMany10", func(ctx context.Context) error { _, err := ProgressMany(ctx, execOf(db), ids.parents); return err }},
+		{"Progress", func(ctx context.Context) error { _, err := Progress(ctx, db, ids.parent); return err }},
+		{"ProgressMany10", func(ctx context.Context) error { _, err := ProgressMany(ctx, db, ids.parents); return err }},
 		{"ListRunning", func(ctx context.Context) error {
-			_, err := ListRunning(ctx, execOf(db), ListRunningParams{})
+			_, err := ListRunning(ctx, db, ListRunningParams{})
 			return err
 		}},
-		{"QueueDepths", func(ctx context.Context) error { _, err := QueueDepths(ctx, execOf(db)); return err }},
+		{"QueueDepths", func(ctx context.Context) error { _, err := QueueDepths(ctx, db); return err }},
 		{"ListFinished", func(ctx context.Context) error {
-			_, err := ListFinished(ctx, execOf(db), ListFinishedParams{})
+			_, err := ListFinished(ctx, db, ListFinishedParams{})
 			return err
 		}},
 		{"ListRuns3", func(ctx context.Context) error {
-			_, err := ListRuns(ctx, execOf(db), ids.retried, ListRunsParams{})
+			_, err := ListRuns(ctx, db, ids.retried, ListRunsParams{})
 			return err
 		}},
-		{"Overview", func(ctx context.Context) error { _, err := Overview(ctx, execOf(db), OverviewParams{}); return err }},
+		{"Overview", func(ctx context.Context) error { _, err := Overview(ctx, db, OverviewParams{}); return err }},
 	} {
 		b.Run(c.name, func(b *testing.B) {
 			b.ReportAllocs()

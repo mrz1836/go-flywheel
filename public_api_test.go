@@ -18,17 +18,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// gormExempt names the library packages whose exported API may still mention
-// GORM, each with the reason. Every other library package in the module must
-// not.
-//
-//nolint:gochecknoglobals // shared expectation fixture
-var gormExempt = map[string]string{
-	"github.com/mrz1836/go-flywheel/flywheeltest": "its fixtures still hand GORM handles to tests",
-	"github.com/mrz1836/go-flywheel/internal/stmthook": "it still installs its statement hook on a GORM handle, " +
-		"for tests",
-}
-
 // TestNoPublicSymbolMentionsGORM walks the exported API of every library
 // package in the module, as the compiler sees it, and fails on any type from a
 // package under gorm.io/: in a function's signature, a variable's type, a
@@ -43,9 +32,6 @@ func TestNoPublicSymbolMentionsGORM(t *testing.T) {
 
 	var found []string
 	for _, path := range pkgs {
-		if _, exempt := gormExempt[path]; exempt {
-			continue
-		}
 		pkg, err := imp.Import(path)
 		require.NoError(t, err, "load %s", path)
 		found = append(found, gormMentions(pkg)...)

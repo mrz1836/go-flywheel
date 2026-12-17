@@ -10,12 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // TestReplayByParentAccountingPostgres runs the A4 accounting invariant against real
@@ -28,7 +25,7 @@ func TestReplayByParentAccountingPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
 	fin := base.Add(-time.Hour)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	p := "P"
 	seedTerminalChildrenBulk(t, db, p, 2000, StateDiscarded, 5, fin)
@@ -36,7 +33,7 @@ func TestReplayByParentAccountingPostgres(t *testing.T) {
 	seedChildrenBulk(t, db, p, 50, StateRunning, base)
 	seedChildrenBulk(t, db, p, 100, StateAvailable, base) // neither terminal nor running
 
-	res, err := ReplayByParent(ctx, execOf(db), p, ReplayOpts{
+	res, err := ReplayByParent(ctx, db, p, ReplayOpts{
 		RetryOpts: RetryOpts{ResetAttempts: true, Budget: 3}, BatchSize: 500,
 	})
 	require.NoError(t, err)
@@ -71,7 +68,7 @@ func TestReplayByParentTouchesOnlyItsOwnChildrenPostgres(t *testing.T) {
 	seedTerminalChildrenBulk(t, db, "P", 100, StateDiscarded, 3, fin)
 	seedTerminalChildrenBulk(t, db, "Q", 100, StateDiscarded, 3, fin)
 
-	res, err := ReplayByParent(ctx, execOf(db), "P", ReplayOpts{})
+	res, err := ReplayByParent(ctx, db, "P", ReplayOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 100, res.Changed)
 	assert.EqualValues(t, 0, countChildrenInState(t, db, "P", StateDiscarded), "P's children were replayed")
@@ -105,7 +102,7 @@ func TestReplayUnscopedByKindAndWindowPostgres(t *testing.T) {
 		seed(fmt.Sprintf("weather-in-%d", i), "weather", within)
 	}
 
-	res, err := Replay(ctx, execOf(db), ReplayOpts{
+	res, err := Replay(ctx, db, ReplayOpts{
 		RetryOpts:   RetryOpts{ResetAttempts: true},
 		Kinds:       []string{"scout"},
 		FailedSince: base.Add(-time.Hour),
@@ -113,11 +110,10 @@ func TestReplayUnscopedByKindAndWindowPostgres(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 40, res.Changed, "only in-window scout failures are replayed")
 
-	var scoutDiscarded, weatherDiscarded int64
-	require.NoError(t, db.Model(&jobRow{}).
-		Where("kind = ? AND state = ?", "scout", string(StateDiscarded)).Count(&scoutDiscarded).Error)
-	require.NoError(t, db.Model(&jobRow{}).
-		Where("kind = ? AND state = ?", "weather", string(StateDiscarded)).Count(&weatherDiscarded).Error)
+	scoutDiscarded := countRows(t, db, "jobs WHERE kind = $1 AND state = $2 AND deleted_at IS NULL",
+		"scout", string(StateDiscarded))
+	weatherDiscarded := countRows(t, db, "jobs WHERE kind = $1 AND state = $2 AND deleted_at IS NULL",
+		"weather", string(StateDiscarded))
 	assert.EqualValues(t, 10, scoutDiscarded, "out-of-window scout failures are left discarded")
 	assert.EqualValues(t, 25, weatherDiscarded, "the weather kind is untouched")
 }
@@ -186,39 +182,17 @@ func TestReplayUpdateRechecksTheActiveKeyPostgres(t *testing.T) {
 	assertReplayUpdateRechecksTheActiveKey(t, NewPostgresIsolatedDB(t))
 }
 
-// newTranslateErrorPostgresDB is newTranslateErrorDB's PostgreSQL mirror: a
-// second handle on a fresh isolated schema, opened with TranslateError, which
-// substitutes gorm.ErrDuplicatedKey for the driver's 23505.
-func newTranslateErrorPostgresDB(t *testing.T) *gorm.DB {
-	t.Helper()
-	var schema string
-	require.NoError(t, NewPostgresIsolatedDB(t).Raw("SELECT current_schema()").Scan(&schema).Error)
-	db, err := openGORM(postgres.Open(withSearchPath(requirePostgresDSN(t), schema)), &gorm.Config{
-		TranslateError: true,
-		Logger:         logger.Default.LogMode(logger.Silent),
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if sqlDB, dbErr := db.DB(); dbErr == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	return db
-}
-
 // keyRaceDBsPostgres mirrors keyRaceDBs on PostgreSQL: a lost key race reaches
-// the replay as the driver's 23505, on a plain handle and on one opened with
-// TranslateError.
+// the replay as the driver's 23505.
 func keyRaceDBsPostgres() []keyRaceDB {
 	return []keyRaceDB{
-		{name: "driver error", open: func(t *testing.T) *gorm.DB { return NewPostgresIsolatedDB(t) }},
-		{name: "TranslateError", open: newTranslateErrorPostgresDB},
+		{name: "driver error", open: func(t *testing.T) *testDB { return NewPostgresIsolatedDB(t) }},
 	}
 }
 
 // TestReplayRetriesABatchThatLosesAKeyRacePostgres and its bounded twin run the
 // SQLite retry tests' forced key race on PostgreSQL, where the forcing statement
-// aborts the batch's transaction and the error is 23505, on either handle.
+// aborts the batch's transaction and the error is 23505.
 func TestReplayRetriesABatchThatLosesAKeyRacePostgres(t *testing.T) {
 	t.Parallel()
 	for _, tc := range keyRaceDBsPostgres() {
@@ -247,10 +221,10 @@ type replayOutcome struct {
 
 // replayInBackground runs ReplayByParent over parent P on its own goroutine, for
 // a test that must act while the replay waits on a lock.
-func replayInBackground(ctx context.Context, db *gorm.DB) <-chan replayOutcome {
+func replayInBackground(ctx context.Context, db Executor) <-chan replayOutcome {
 	done := make(chan replayOutcome, 1)
 	go func() {
-		res, err := ReplayByParent(ctx, execOf(db), "P", ReplayOpts{})
+		res, err := ReplayByParent(ctx, db, "P", ReplayOpts{})
 		done <- replayOutcome{res: res, err: err}
 	}()
 	return done
@@ -270,10 +244,10 @@ func awaitReplay(t *testing.T, done <-chan replayOutcome) replayOutcome {
 }
 
 // backendPID returns the PostgreSQL backend pid serving tx.
-func backendPID(t *testing.T, tx *gorm.DB) int64 {
+func backendPID(t *testing.T, tx Executor) int64 {
 	t.Helper()
 	var pid int64
-	require.NoError(t, tx.Raw("SELECT pg_backend_pid()").Scan(&pid).Error)
+	require.NoError(t, tx.QueryRow(context.Background(), "SELECT pg_backend_pid()").Scan(&pid))
 	return pid
 }
 
@@ -289,18 +263,18 @@ func backendPID(t *testing.T, tx *gorm.DB) int64 {
 // host's enqueue sits blocked on the replay. The build then waits on pid's
 // virtualxid until pid commits, and counting it as the replay lets a test commit
 // before the replay's UPDATE has even started.
-func awaitBlockedBy(t *testing.T, db *gorm.DB, pid int64, msg string) {
+func awaitBlockedBy(t *testing.T, db Executor, pid int64, msg string) {
 	t.Helper()
 	require.Eventually(t, func() bool {
 		var waiting int64
-		err := db.Raw(`
+		err := db.QueryRow(context.Background(), `
 			SELECT count(*)
 			FROM pg_locks waiter
 			JOIN pg_locks holder
 			  ON holder.locktype = 'transactionid' AND holder.transactionid = waiter.transactionid
 			WHERE waiter.locktype = 'transactionid' AND NOT waiter.granted
-			  AND holder.granted AND holder.pid = ?`, pid).
-			Scan(&waiting).Error
+			  AND holder.granted AND holder.pid = $1`, pid).
+			Scan(&waiting)
 		return err == nil && waiting > 0
 	}, 10*time.Second, 5*time.Millisecond, msg)
 }
@@ -309,8 +283,7 @@ func awaitBlockedBy(t *testing.T, db *gorm.DB, pid int64, msg string) {
 // against a replay's UPDATE, the one window the UPDATE's guard cannot close. The
 // enqueue's row is written but not committed, so the replay's SELECT and its
 // guard both read the key as free; the UPDATE then waits on the index entry, and
-// the enqueue's commit fails it with 23505, on a handle with TranslateError
-// too. The replay reruns the batch, reads the
+// the enqueue's commit fails it with 23505. The replay reruns the batch, reads the
 // committed holder, and leaves the job terminal, so the caller sees only the
 // outcome.
 func TestReplayRetriesABatchAConcurrentEnqueueRacesPostgres(t *testing.T) {
@@ -323,17 +296,17 @@ func TestReplayRetriesABatchAConcurrentEnqueueRacesPostgres(t *testing.T) {
 			seedKeyedJob(t, db, "P-1", "leaf", "P", StateDiscarded, "K")
 			seedKeyedJob(t, db, "P-2", "leaf", "P", StateDiscarded, "")
 
-			enqueue := db.Begin()
-			require.NoError(t, enqueue.Error)
-			t.Cleanup(func() { enqueue.Rollback() }) // releases a waiting replay if the test fails first
+			enqueue, err := db.Begin(ctx)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = enqueue.Rollback(ctx) }) // releases a waiting replay if the test fails first
 			pid := backendPID(t, enqueue)
-			holder, err := Enqueue(ctx, NewClient(execOf(db)), "other", []byte(`{}`),
-				InsertOpts{UniqueActiveKey: "K", Exec: execOf(enqueue)})
+			holder, err := Enqueue(ctx, NewClient(db), "other", []byte(`{}`),
+				InsertOpts{UniqueActiveKey: "K", Exec: enqueue})
 			require.NoError(t, err)
 
 			done := replayInBackground(ctx, db)
 			awaitBlockedBy(t, db, pid, "the replay's UPDATE waits on the uncommitted holder")
-			require.NoError(t, enqueue.Commit().Error)
+			require.NoError(t, enqueue.Commit(ctx))
 
 			out := awaitReplay(t, done)
 			require.NoError(t, out.err, "the lost race is retried, not returned")
@@ -387,15 +360,15 @@ func replayLosesAKeyDeadlock(t *testing.T) bool {
 	t.Helper()
 	db := NewPostgresIsolatedDB(t)
 	ctx := context.Background()
-	c := NewClient(execOf(db))
+	c := NewClient(db)
 	seedKeyedJob(t, db, "P-1", "leaf", "P", StateDiscarded, "K1")
 	seedKeyedJob(t, db, "P-2", "leaf", "P", StateDiscarded, "K2")
 
-	host := db.Begin()
-	require.NoError(t, host.Error)
-	t.Cleanup(func() { host.Rollback() }) // releases a waiting replay if the test fails first
+	host, err := db.Begin(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = host.Rollback(ctx) }) // releases a waiting replay if the test fails first
 	pid := backendPID(t, host)
-	k2, err := Enqueue(ctx, c, "other", []byte(`{}`), InsertOpts{UniqueActiveKey: "K2", Exec: execOf(host)})
+	k2, err := Enqueue(ctx, c, "other", []byte(`{}`), InsertOpts{UniqueActiveKey: "K2", Exec: host})
 	require.NoError(t, err)
 
 	done := replayInBackground(ctx, db)
@@ -409,7 +382,7 @@ func replayLosesAKeyDeadlock(t *testing.T) bool {
 	}
 	hostDone := make(chan enqueued, 1)
 	go func() {
-		id, enqErr := Enqueue(ctx, c, "other", []byte(`{}`), InsertOpts{UniqueActiveKey: "K1", Exec: execOf(host)})
+		id, enqErr := Enqueue(ctx, c, "other", []byte(`{}`), InsertOpts{UniqueActiveKey: "K1", Exec: host})
 		hostDone <- enqueued{id: id, err: enqErr}
 	}()
 	var k1 enqueued
@@ -422,7 +395,7 @@ func replayLosesAKeyDeadlock(t *testing.T) bool {
 	if errors.As(k1.err, &coded) && coded.SQLState() == "40P01" {
 		// The host was the victim. Rolling its transaction back frees K2, so the
 		// replay finishes before the next attempt starts.
-		require.NoError(t, host.Rollback().Error)
+		require.NoError(t, host.Rollback(ctx))
 		awaitReplay(t, done)
 		return false
 	}
@@ -431,7 +404,7 @@ func replayLosesAKeyDeadlock(t *testing.T) bool {
 	// UPDATE waits on the host again; the commit then fails it with 23505, and the
 	// rerun after that reads both holders.
 	awaitBlockedBy(t, db, pid, "the rerun's UPDATE waits on the host's uncommitted keys")
-	require.NoError(t, host.Commit().Error)
+	require.NoError(t, host.Commit(ctx))
 
 	out := awaitReplay(t, done)
 	require.NoError(t, out.err, "the deadlock is retried, not returned")
@@ -455,7 +428,7 @@ func TestReplayHolderLookupReachesTheActiveKeyIndexPostgres(t *testing.T) {
 	seedKeyedJob(t, db, "P-1", "leaf", "P", StateDiscarded, "K")
 	issued := recordHolderLookups(t, db)
 
-	_, err := ReplayByParent(context.Background(), execOf(db), "P", ReplayOpts{})
+	_, err := ReplayByParent(context.Background(), db, "P", ReplayOpts{})
 	require.NoError(t, err)
 	require.Len(t, *issued, 2, "the batch's SELECT and its UPDATE carry the holder lookup")
 	for i, st := range *issued {
@@ -471,30 +444,32 @@ func TestReplayHolderLookupReachesTheActiveKeyIndexPostgres(t *testing.T) {
 // plan_cache_mode forcing the generic plan, so no bound value can reach the
 // planner. The sequential scan is disabled, the transaction rolls back, and the
 // prepared statement is deallocated, so nothing outlives the probe.
-func genericPlan(t *testing.T, db *gorm.DB, name string, st holderLookup) string {
+func genericPlan(t *testing.T, db Executor, name string, st holderLookup) string {
 	t.Helper()
 	args := strings.TrimSuffix(strings.Repeat("NULL, ", len(st.vars)), ", ")
+	ctx := context.Background()
+	errRollBack := errors.New("roll back: neither setting may persist")
 	var plan string
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := inTx(ctx, db, func(tx Executor) error {
 		for _, stmt := range []string{
 			`SET LOCAL enable_seqscan = off`,
 			`SET LOCAL plan_cache_mode = force_generic_plan`,
 			"PREPARE " + name + " AS " + st.sql,
 		} {
-			if err := tx.Exec(stmt).Error; err != nil {
+			if _, err := tx.Exec(ctx, stmt); err != nil {
 				return err
 			}
 		}
-		var lines []string
-		if err := tx.Raw("EXPLAIN EXECUTE " + name + "(" + args + ")").Scan(&lines).Error; err != nil {
+		lines, err := queryStrings(ctx, tx, "EXPLAIN EXECUTE "+name+"("+args+")")
+		if err != nil {
 			return err
 		}
 		plan = strings.Join(lines, "\n")
-		if err := tx.Exec("DEALLOCATE " + name).Error; err != nil {
+		if _, err := tx.Exec(ctx, "DEALLOCATE "+name); err != nil {
 			return err
 		}
-		return gorm.ErrInvalidTransaction // roll back: neither setting may persist
+		return errRollBack
 	})
-	require.ErrorIs(t, err, gorm.ErrInvalidTransaction)
+	require.ErrorIs(t, err, errRollBack)
 	return plan
 }

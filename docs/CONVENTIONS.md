@@ -99,6 +99,32 @@ keeps this honest, so nothing dead survives a green lint.
 
 <br>
 
+## Tests speak SQL, through shared helpers
+
+The core's tests read and write rows the way the runtime does: plain SQL on an `Executor`, never a query
+builder. A builder decides parts of a statement on its own (which rows it scopes, which columns it fills in),
+so a test that seeds or asserts through one can pass while the statement that ran is not the one its reader
+sees. The helpers live in `internal/core/rows_test.go`:
+
+- **Read through the shared loaders.** `loadJob`, `loadJobs`, `loadRun`, `loadRuns`, `loadAudits` and
+  `loadNode` read with the runtime's own column lists and scanners, so a test cannot read a column differently
+  from the runtime. A `find…` form returns `sql.ErrNoRows` for a missing row, which is what a test of the miss
+  asserts.
+- **Write through the shared inserters.** `createJob`, `createRun` and `createPeriodic`, and the `insert…` forms
+  that fail the test on an error, apply the defaults and checks the runtime's own inserts apply and write
+  every column of the row.
+- **State the soft-delete scope in the statement.** A read or a count of live jobs says
+  `deleted_at IS NULL`; nothing adds it for you, as nothing adds it to the runtime's own statements
+  (`TestSoftDeleteInventory`).
+- **Placeholders are `$n`,** as the runtime writes them; the SQLite adapter rebinds them. An `IN` list binds
+  one placeholder per element (`sqlArgs.bindList`).
+- **Watch statements with the hook.** Every test database the fixtures open (`*testDB`) carries a statement
+  hook (`hookStatements`) that sees each statement as the runtime wrote it, a transaction's `BEGIN`, `COMMIT`
+  and `ROLLBACK` included; a session (`testDB.session()`) scopes a hook to the statements sent through it.
+  Outside the core, `internal/stmthook` wraps any executor the same way.
+
+<br>
+
 ## Changing the public API
 
 [`COMPATIBILITY.md`](COMPATIBILITY.md) is the policy; these are the patterns it leans on in the code.

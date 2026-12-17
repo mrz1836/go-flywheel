@@ -13,7 +13,6 @@ import (
 	core "github.com/mrz1836/go-flywheel/internal/core"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestNodePGMultipleRunnersExactlyOnce builds one Node hosting two Postgres
@@ -30,14 +29,14 @@ func TestNodePGMultipleRunnersExactlyOnce(t *testing.T) {
 
 	const totalJobs = 80
 	for i := range totalJobs {
-		_, err := core.Insert(context.Background(), core.NewClient(ft.ExecutorOf(db)),
+		_, err := core.Insert(context.Background(), core.NewClient(db),
 			ft.SuccessArgs{V: fmt.Sprintf("v%d", i)}, core.InsertOpts{})
 		require.NoError(t, err)
 	}
 
 	mkRunner := func() core.RunnerConfig {
 		return core.RunnerConfig{
-			DB: ft.ExecutorOf(db), Driver: core.NewPostgresDriver(ft.ExecutorOf(db)), Registry: reg,
+			DB: db, Driver: core.NewPostgresDriver(db), Registry: reg,
 			Queues: []string{"default", "periodic"}, ClaimAnyClass: true,
 			Concurrency: 4, PollInterval: 5 * time.Millisecond,
 		}
@@ -50,7 +49,7 @@ func TestNodePGMultipleRunnersExactlyOnce(t *testing.T) {
 	go func() { runErr <- node.Run(ctx) }()
 
 	succeeded := func() int {
-		ov, e := core.Overview(context.Background(), ft.ExecutorOf(db), core.OverviewParams{})
+		ov, e := core.Overview(context.Background(), db, core.OverviewParams{})
 		require.NoError(t, e)
 		return ov.CountsByState[string(core.StateSucceeded)]
 	}
@@ -67,18 +66,18 @@ func TestNodePGMultipleRunnersExactlyOnce(t *testing.T) {
 
 // pgGateRunner is a Postgres runner config that claims gateQueue alone, under
 // name, at concurrency slots.
-func pgGateRunner(db *gorm.DB, reg *core.Registry, name string, concurrency int) core.RunnerConfig {
+func pgGateRunner(db core.Executor, reg *core.Registry, name string, concurrency int) core.RunnerConfig {
 	return core.RunnerConfig{
-		Name: name, DB: ft.ExecutorOf(db), Driver: core.NewPostgresDriver(ft.ExecutorOf(db)), Registry: reg,
+		Name: name, DB: db, Driver: core.NewPostgresDriver(db), Registry: reg,
 		Queues: []string{gateQueue}, ClaimAnyClass: true,
 		Concurrency: concurrency, PollInterval: 5 * time.Millisecond,
 	}
 }
 
 // pgBaseRunner is the configured runner the Postgres node tests start with.
-func pgBaseRunner(db *gorm.DB) core.RunnerConfig {
+func pgBaseRunner(db core.Executor) core.RunnerConfig {
 	return core.RunnerConfig{
-		Name: "base", DB: ft.ExecutorOf(db), Driver: core.NewPostgresDriver(ft.ExecutorOf(db)), Registry: successRegistry(),
+		Name: "base", DB: db, Driver: core.NewPostgresDriver(db), Registry: successRegistry(),
 		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 2, PollInterval: 5 * time.Millisecond,
 	}
 }
@@ -190,7 +189,7 @@ func TestNodeRequestedDrainIncludesAddedRunnersPostgres(t *testing.T) {
 	held := insertGate(t, db)
 	awaitEntered(t, w, 1)
 
-	require.NoError(t, core.RequestDrain(context.Background(), ft.ExecutorOf(db), node.ID))
+	require.NoError(t, core.RequestDrain(context.Background(), db, node.ID))
 	require.Eventually(t, func() bool { return onlyNode(t, db).Draining }, 5*time.Second, 5*time.Millisecond)
 	assert.False(t, onlyNode(t, db).Drained, "not drained while the added runner's job is in flight")
 	_, err = n.AddRunner(pgGateRunner(db, gateRegistry(newGateWorker()), "after", 1))
@@ -240,7 +239,7 @@ func TestNodeShutdownDrainsAddedRunnersPostgres(t *testing.T) {
 	require.NoError(t, awaitRun(t, run))
 	assert.Equal(t, string(core.StateSucceeded), ft.JobState(t, db, held))
 	assert.Zero(t, w.cancelled.Load())
-	nodes, err := core.ListNodes(context.Background(), ft.ExecutorOf(db), core.ListNodesParams{StoppedSince: node.StartedAt})
+	nodes, err := core.ListNodes(context.Background(), db, core.ListNodesParams{StoppedSince: node.StartedAt})
 	require.NoError(t, err)
 	require.Len(t, nodes, 1)
 	require.NotNil(t, nodes[0].StoppedAt)

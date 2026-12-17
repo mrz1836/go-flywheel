@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -20,7 +20,7 @@ func TestProgressRollupsPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	seedJob(t, db, jobRow{ID: "P", Kind: "coordinator", State: string(StateRunning)})
 	for i, st := range []JobState{
@@ -29,7 +29,7 @@ func TestProgressRollupsPostgres(t *testing.T) {
 		seedChild(t, db, "c"+string(rune('a'+i)), "P", "leaf", st, base.Add(-time.Duration(i)*time.Minute))
 	}
 
-	bp, err := Progress(ctx, execOf(db), "P")
+	bp, err := Progress(ctx, db, "P")
 	require.NoError(t, err)
 	assert.Equal(t, StateRunning, bp.ParentState)
 	assert.Equal(t, 5, bp.Total)
@@ -37,13 +37,13 @@ func TestProgressRollupsPostgres(t *testing.T) {
 	assert.Equal(t, 2, bp.Pending, "one available plus one running")
 	assert.Positive(t, bp.OldestPendingAge, "the running child was scheduled in the past")
 
-	many, err := ProgressMany(ctx, execOf(db), []string{"P", "unknown"})
+	many, err := ProgressMany(ctx, db, []string{"P", "unknown"})
 	require.NoError(t, err)
 	assert.Equal(t, 5, many["P"].Total)
 	assert.Zero(t, many["unknown"].Total)
 	assert.Empty(t, many["unknown"].ParentState)
 
-	byKind, err := ProgressByKind(ctx, execOf(db), []string{"leaf", "coordinator"})
+	byKind, err := ProgressByKind(ctx, db, []string{"leaf", "coordinator"})
 	require.NoError(t, err)
 	assert.Equal(t, 5, byKind["leaf"].Total)
 	assert.Equal(t, 1, byKind["coordinator"].Total)
@@ -56,7 +56,7 @@ func TestProgressRollupsPostgres(t *testing.T) {
 func TestChildOutputsPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	d := NewPostgresDriver(execOf(db))
+	d := NewPostgresDriver(db)
 	ctx := context.Background()
 
 	parent := declareBarrierParent(t, d, db, ctx, "child", "finalize", 4)
@@ -64,7 +64,7 @@ func TestChildOutputsPostgres(t *testing.T) {
 		finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{Output: map[string]int{"n": i}}, nil)
 	}
 
-	outs, err := ChildOutputs(ctx, execOf(db), parent, ListRunsParams{})
+	outs, err := ChildOutputs(ctx, db, parent, ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, outs, 4, "one entry per terminal child")
 	for _, o := range outs {

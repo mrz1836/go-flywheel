@@ -5,10 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // seedClaimable writes n available jobs on the default queue, ready now, and
@@ -20,7 +19,7 @@ import (
 // normalized to UTC. SQLite compares datetimes as text, so a UTC-rendered
 // timestamp sorts against a locally-rendered one by offset digits rather than by
 // instant — which reads as "not yet due" and claims nothing.
-func seedClaimable(t testing.TB, db *gorm.DB, n int) []string {
+func seedClaimable(t testing.TB, db Executor, n int) []string {
 	t.Helper()
 	now := time.Now().Add(-time.Minute)
 	ids := make([]string, n)
@@ -35,11 +34,12 @@ func seedClaimable(t testing.TB, db *gorm.DB, n int) []string {
 }
 
 // leaseToken reads a job's stored lease token, nil when the column is null.
-func leaseToken(t testing.TB, db *gorm.DB, jobID string) *string {
+func leaseToken(t testing.TB, db Executor, jobID string) *string {
 	t.Helper()
-	var row jobRow
-	require.NoError(t, db.Select("lease_token").Where("id = ?", jobID).First(&row).Error)
-	return row.LeaseToken
+	var token *string
+	require.NoError(t, db.QueryRow(context.Background(),
+		`SELECT lease_token FROM jobs WHERE id = $1 AND deleted_at IS NULL ORDER BY id LIMIT 1`, jobID).Scan(&token))
+	return token
 }
 
 // TestFenceClaimStampsATokenOnEveryRow covers the per-batch half of the token: one
@@ -84,9 +84,9 @@ func TestFenceEachClaimMintsAFreshToken(t *testing.T) {
 	require.Len(t, first, 1)
 
 	// Release the job the way the sweep does, then claim it again.
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", id).Updates(map[string]any{
-		"state": string(StateAvailable), "leased_until": nil, "lease_token": nil,
-	}).Error)
+	_, err = db.Exec(ctx, `UPDATE jobs SET state = $1, leased_until = NULL, lease_token = NULL, updated_at = $2
+		WHERE id = $3 AND deleted_at IS NULL`, string(StateAvailable), time.Now(), id)
+	require.NoError(t, err)
 
 	second, err := d.Dequeue(ctx, []string{"default"}, AnyClass, true, 1, time.Minute)
 	require.NoError(t, err)
@@ -143,7 +143,7 @@ func TestFenceSupersededFinalizeAdvancesNothing(t *testing.T) {
 	first, err := d.Dequeue(ctx, []string{"default"}, AnyClass, true, 1, time.Millisecond)
 	require.NoError(t, err)
 	require.Len(t, first, 1)
-	runID := models.NewID()
+	runID := ids.NewID()
 	startedAt := time.Now()
 	require.NoError(t, d.InsertRunStub(ctx, runID, first[0], startedAt, "local", "exec-1"))
 
@@ -169,21 +169,21 @@ func TestFenceSupersededFinalizeAdvancesNothing(t *testing.T) {
 	assert.Equal(t, OutcomeSuccess, out.RunOutcome, "while still reporting the attempt's real outcome")
 	assert.Zero(t, out.EnqueuedChildren)
 
-	var row jobRow
-	require.NoError(t, db.Where("id = ?", first[0].ID).First(&row).Error)
+	row, err := findJob(ctx, db, first[0].ID)
+	require.NoError(t, err)
 	assert.Equal(t, string(StateRunning), row.State, "the superseded attempt does not advance the job's state")
 	assert.Nil(t, row.FinalizedAt, "nor stamp it finalized")
 	require.NotNil(t, row.LeaseToken)
 	assert.Equal(t, second[0].LeaseToken, *row.LeaseToken, "nor clear the claim it no longer holds")
 
 	var children int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "fence.child").Count(&children).Error)
+	require.NoError(t, db.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE kind = $1`, "fence.child").Scan(&children))
 	assert.Zero(t, children, "a superseded finalize enqueues no follow-ups")
 
 	// The attempt happened, so it is audited with its real outcome — losing the
 	// claim discards the outcome's effect on the job, not the record of the work.
 	var outcome string
-	require.NoError(t, db.Table("job_runs").Select("outcome").Where("id = ?", runID).Scan(&outcome).Error)
+	require.NoError(t, db.QueryRow(ctx, `SELECT outcome FROM job_runs WHERE id = $1`, runID).Scan(&outcome))
 	assert.Equal(t, string(OutcomeSuccess), outcome, "the attempt is audited with the outcome it actually had")
 }
 
@@ -237,11 +237,11 @@ func TestFenceOperatorActionsClearTheToken(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, batch, 1)
 
-			require.NoError(t, tc.act(ctx, execOf(db), batch[0].ID))
+			require.NoError(t, tc.act(ctx, db, batch[0].ID))
 			assert.Nil(t, leaseToken(t, db, batch[0].ID), "the operator action releases the claim")
 
 			// And the running attempt's finalize is now a true no-op.
-			runID := models.NewID()
+			runID := ids.NewID()
 			require.NoError(t, d.InsertRunStub(ctx, runID, batch[0], time.Now(), "local", "exec-1"))
 			out, err := d.Finalize(ctx, batch[0], runID, Result{}, nil, time.Now())
 			require.NoError(t, err)

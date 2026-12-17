@@ -6,10 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // The tests in this file pin what DBLimiter's statements do with the rows: the
@@ -24,22 +23,30 @@ func TestDBLimiterStatements(t *testing.T) {
 }
 
 // limiterBucket reads resource's bucket row.
-func limiterBucket(t *testing.T, db *gorm.DB, resource string) limiterBucketRow {
+func limiterBucket(t *testing.T, db Executor, resource string) limiterBucketRow {
 	t.Helper()
 	var row limiterBucketRow
-	require.NoError(t, db.Where("resource = ?", resource).Take(&row).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT resource, tokens, refilled_at, updated_at, `+
+		`max_concurrent_override, rate_override, burst_override FROM limiter_buckets WHERE resource = $1 LIMIT 1`,
+		resource).Scan(&row.Resource, &row.Tokens, &row.RefilledAt, &row.UpdatedAt,
+		&row.MaxConcurrentOverride, &row.RateOverride, &row.BurstOverride))
 	return row
 }
 
 // limiterHolds reads resource's hold rows, by token.
-func limiterHolds(t *testing.T, db *gorm.DB, resource string) map[string]limiterHoldRow {
+func limiterHolds(t *testing.T, db Executor, resource string) map[string]limiterHoldRow {
 	t.Helper()
-	var rows []limiterHoldRow
-	require.NoError(t, db.Where("resource = ?", resource).Find(&rows).Error)
-	out := make(map[string]limiterHoldRow, len(rows))
-	for _, r := range rows {
+	rows, err := db.Query(context.Background(),
+		`SELECT token, resource, n, expires_at FROM limiter_holds WHERE resource = $1`, resource)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	out := map[string]limiterHoldRow{}
+	for rows.Next() {
+		var r limiterHoldRow
+		require.NoError(t, rows.Scan(&r.Token, &r.Resource, &r.N, &r.ExpiresAt))
 		out[r.Token] = r
 	}
+	require.NoError(t, rows.Err())
 	return out
 }
 
@@ -113,11 +120,9 @@ func dbLimiterSuite(t *testing.T, open dbOpener) {
 			require.NoError(t, err)
 			tokens = append(tokens, g.Token)
 		}
-		require.NoError(t, db.Model(&limiterHoldRow{}).Where("token = ?", tokens[0]).
-			Update("expires_at", limiterBase.Add(-time.Second)).Error)
-		require.NoError(t, db.Model(&limiterHoldRow{}).Where("token = ?", tokens[1]).Update("n", 0).Error)
-		require.NoError(t, db.Model(&limiterHoldRow{}).Where("token = ?", tokens[2]).
-			Update("expires_at", limiterBase).Error)
+		mustExec(t, db, `UPDATE limiter_holds SET expires_at = $1 WHERE token = $2`, limiterBase.Add(-time.Second), tokens[0])
+		mustExec(t, db, `UPDATE limiter_holds SET n = $1 WHERE token = $2`, 0, tokens[1])
+		mustExec(t, db, `UPDATE limiter_holds SET expires_at = $1 WHERE token = $2`, limiterBase, tokens[2])
 
 		reaped, err := lim.Sweep(ctx)
 		require.NoError(t, err)
@@ -136,7 +141,7 @@ func dbLimiterSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 		require.Equal(t, 1, first.N)
 		one := 1
-		require.NoError(t, SetLimiterBudget(context.Background(), execOf(db), "seeded", LimiterBudget{MaxConcurrent: &one}))
+		require.NoError(t, SetLimiterBudget(context.Background(), db, "seeded", LimiterBudget{MaxConcurrent: &one}))
 
 		second, err := lim.Acquire(atLimiterTime(time.Second), "seeded", 1)
 		require.NoError(t, err)
@@ -153,7 +158,7 @@ func dbLimiterSuite(t *testing.T, open dbOpener) {
 			Rate: 10, Interval: time.Second, MaxConcurrent: 5, HoldTTL: time.Minute,
 		})
 		now := hotPathClock()
-		g, err := lim.Acquire(models.WithClock(context.Background(), models.NewFixedClock(now)), "stamped", 2)
+		g, err := lim.Acquire(clock.WithClock(context.Background(), clock.NewFixedClock(now)), "stamped", 2)
 		require.NoError(t, err)
 		require.Equal(t, 2, g.N)
 

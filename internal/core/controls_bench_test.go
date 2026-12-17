@@ -1,12 +1,12 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // BenchmarkControlCalls measures, one call at a time, the operator controls:
@@ -38,19 +38,19 @@ const (
 // seedControlBackdrop writes benchControlBackdrop jobs across states, kinds,
 // queues and parents, and a job_queues row for each of benchControlQueues
 // queues.
-func seedControlBackdrop(b *testing.B, db *gorm.DB) {
+func seedControlBackdrop(b *testing.B, db Executor) {
 	b.Helper()
 	states := []JobState{StateAvailable, StateScheduled, StateRunning, StateSucceeded, StateDiscarded, StateCancelled}
 	parents := make([]string, 50)
 	for i := range parents {
-		parents[i] = models.NewID()
+		parents[i] = ids.NewID()
 	}
 	rows := make([]jobRow, benchControlBackdrop)
 	for i := range rows {
 		state := states[i%len(states)]
 		parent := parents[i%len(parents)]
 		rows[i] = jobRow{
-			ID: models.NewID(), Kind: fmt.Sprintf("bench.kind.%d", i%10), Queue: fmt.Sprintf("bench-q-%d", i%benchControlQueues),
+			ID: ids.NewID(), Kind: fmt.Sprintf("bench.kind.%d", i%10), Queue: fmt.Sprintf("bench-q-%d", i%benchControlQueues),
 			State: string(state), Priority: 100, MaxAttempts: 3, CreatedAt: ctlNow.Add(-2 * time.Hour),
 			UpdatedAt: ctlNow.Add(-2 * time.Hour), ScheduledAt: ctlNow.Add(-time.Minute), Args: jsonText(`{}`),
 			ParentJobID: &parent,
@@ -60,17 +60,20 @@ func seedControlBackdrop(b *testing.B, db *gorm.DB) {
 			rows[i].FinalizedAt = &fin
 		}
 	}
-	if err := db.CreateInBatches(&rows, 200).Error; err != nil {
-		b.Fatal(err)
-	}
+	insertJobsInOneTx(b, db, rows)
+	ctx := context.Background()
 	for i := range benchControlQueues {
 		row := jobQueueRow{Queue: fmt.Sprintf("bench-q-%d", i), UpdatedAt: ctlNow}
-		if err := db.Create(&row).Error; err != nil {
+		if _, err := db.Exec(ctx, `INSERT INTO job_queues
+			(queue, paused_at, paused_by_type, paused_by_id, paused_reason, updated_at, max_concurrency)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			row.Queue, row.PausedAt, row.PausedByType, row.PausedByID, row.PausedReason, row.UpdatedAt,
+			row.MaxConcurrency); err != nil {
 			b.Fatal(err)
 		}
 	}
-	if db.Name() == "postgres" {
-		if err := db.Exec(`ANALYZE`).Error; err != nil {
+	if dialectOf(db) == DialectPostgres {
+		if _, err := db.Exec(ctx, `ANALYZE`); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -78,14 +81,14 @@ func seedControlBackdrop(b *testing.B, db *gorm.DB) {
 
 // seedControlJobs writes n jobs of kind in state, under parent when it is set,
 // and returns their ids.
-func seedControlJobs(b *testing.B, db *gorm.DB, n int, kind, parent string, state JobState) []string {
+func seedControlJobs(b *testing.B, db Executor, n int, kind, parent string, state JobState) []string {
 	b.Helper()
-	ids := make([]string, n)
+	jobIDs := make([]string, n)
 	rows := make([]jobRow, n)
 	for i := range rows {
-		ids[i] = models.NewID()
+		jobIDs[i] = ids.NewID()
 		rows[i] = jobRow{
-			ID: ids[i], Kind: kind, Queue: "bench-ctl", State: string(state), Priority: 100, MaxAttempts: 3,
+			ID: jobIDs[i], Kind: kind, Queue: "bench-ctl", State: string(state), Priority: 100, MaxAttempts: 3,
 			CreatedAt: ctlNow.Add(-time.Hour), UpdatedAt: ctlNow.Add(-time.Hour), ScheduledAt: ctlNow.Add(-time.Minute),
 			Args: jsonText(`{}`),
 		}
@@ -97,14 +100,12 @@ func seedControlJobs(b *testing.B, db *gorm.DB, n int, kind, parent string, stat
 			rows[i].FinalizedAt = &fin
 		}
 	}
-	if err := db.CreateInBatches(&rows, 200).Error; err != nil {
-		b.Fatal(err)
-	}
-	return ids
+	insertJobsInOneTx(b, db, rows)
+	return jobIDs
 }
 
 // benchControlCalls runs every control's sub-benchmark on db.
-func benchControlCalls(b *testing.B, db *gorm.DB) {
+func benchControlCalls(b *testing.B, db Executor) {
 	b.Helper()
 	seedControlBackdrop(b, db)
 	ctx := ctlCtx()
@@ -121,7 +122,7 @@ func benchControlCalls(b *testing.B, db *gorm.DB) {
 		one("bench.priority", StateAvailable)
 	toRetry, toForce := one("bench.retry", StateRetryable), one("bench.force", StateDiscarded)
 	toCancel := one("bench.cancel", StateAvailable)
-	cancelParent, holdParent, replayParent := models.NewID(), models.NewID(), models.NewID()
+	cancelParent, holdParent, replayParent := ids.NewID(), ids.NewID(), ids.NewID()
 	seedControlJobs(b, db, benchControlChildren, "bench.child", cancelParent, StateAvailable)
 	seedControlJobs(b, db, benchControlChildren, "bench.hold", holdParent, StateAvailable)
 	seedControlJobs(b, db, benchControlChildren, "bench.replay", replayParent, StateDiscarded)
@@ -134,28 +135,28 @@ func benchControlCalls(b *testing.B, db *gorm.DB) {
 		b.ReportAllocs()
 		for i := range b.N {
 			if i%2 == 0 {
-				check(b, PauseJob(ctx, execOf(db), toPause))
+				check(b, PauseJob(ctx, db, toPause))
 			} else {
-				check(b, ResumeJob(ctx, execOf(db), toPause))
+				check(b, ResumeJob(ctx, db, toPause))
 			}
 		}
 	})
 	b.Run("RescheduleJob", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := range b.N {
-			check(b, RescheduleJob(ctx, execOf(db), toReschedule, ctlNow.Add(time.Duration(i%2+1)*time.Hour)))
+			check(b, RescheduleJob(ctx, db, toReschedule, ctlNow.Add(time.Duration(i%2+1)*time.Hour)))
 		}
 	})
 	b.Run("SetJobPriority", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := range b.N {
-			check(b, SetJobPriority(ctx, execOf(db), toPrioritize, 5+i%2))
+			check(b, SetJobPriority(ctx, db, toPrioritize, 5+i%2))
 		}
 	})
 	b.Run("RetryJob", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
-			check(b, RetryJob(ctx, execOf(db), toRetry))
+			check(b, RetryJob(ctx, db, toRetry))
 		}
 	})
 	b.Run("RetryJobWithOptions/Force", func(b *testing.B) {
@@ -163,20 +164,20 @@ func benchControlCalls(b *testing.B, db *gorm.DB) {
 		b.ReportAllocs()
 		for range b.N {
 			b.StopTimer()
-			benchExec(b, db, `UPDATE jobs SET state = ?, finalized_at = ? WHERE id = ?`,
+			benchExec(b, db, `UPDATE jobs SET state = $1, finalized_at = $2 WHERE id = $3`,
 				string(StateDiscarded), ctlNow.Add(-time.Minute), toForce)
 			b.StartTimer()
-			check(b, RetryJobWithOptions(ctx, execOf(db), toForce, opts))
+			check(b, RetryJobWithOptions(ctx, db, toForce, opts))
 		}
 	})
 	b.Run("CancelJob", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
 			b.StopTimer()
-			benchExec(b, db, `UPDATE jobs SET state = ?, finalized_at = NULL WHERE id = ?`,
+			benchExec(b, db, `UPDATE jobs SET state = $1, finalized_at = NULL WHERE id = $2`,
 				string(StateAvailable), toCancel)
 			b.StartTimer()
-			check(b, CancelJob(ctx, execOf(db), toCancel))
+			check(b, CancelJob(ctx, db, toCancel))
 		}
 	})
 	b.Run("DeleteJob", func(b *testing.B) {
@@ -185,17 +186,17 @@ func benchControlCalls(b *testing.B, db *gorm.DB) {
 			b.StopTimer()
 			id := one("bench.delete", StateSucceeded)
 			b.StartTimer()
-			check(b, DeleteJob(ctx, execOf(db), id))
+			check(b, DeleteJob(ctx, db, id))
 		}
 	})
 	b.Run("CancelByParent/20", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
 			b.StopTimer()
-			benchExec(b, db, `UPDATE jobs SET state = ?, finalized_at = NULL WHERE parent_job_id = ?`,
+			benchExec(b, db, `UPDATE jobs SET state = $1, finalized_at = NULL WHERE parent_job_id = $2`,
 				string(StateAvailable), cancelParent)
 			b.StartTimer()
-			res, err := CancelByParent(ctx, execOf(db), cancelParent, ScopeOpts{})
+			res, err := CancelByParent(ctx, db, cancelParent, ScopeOpts{})
 			check(b, err)
 			if res.Changed != benchControlChildren {
 				b.Fatalf("cancelled %d", res.Changed)
@@ -207,9 +208,9 @@ func benchControlCalls(b *testing.B, db *gorm.DB) {
 		for i := range b.N {
 			var err error
 			if i%2 == 0 {
-				_, err = PauseByParent(ctx, execOf(db), holdParent, ScopeOpts{})
+				_, err = PauseByParent(ctx, db, holdParent, ScopeOpts{})
 			} else {
-				_, err = ResumeByParent(ctx, execOf(db), holdParent, ScopeOpts{})
+				_, err = ResumeByParent(ctx, db, holdParent, ScopeOpts{})
 			}
 			check(b, err)
 		}
@@ -218,10 +219,10 @@ func benchControlCalls(b *testing.B, db *gorm.DB) {
 		b.ReportAllocs()
 		for range b.N {
 			b.StopTimer()
-			benchExec(b, db, `UPDATE jobs SET state = ?, finalized_at = ? WHERE parent_job_id = ?`,
+			benchExec(b, db, `UPDATE jobs SET state = $1, finalized_at = $2 WHERE parent_job_id = $3`,
 				string(StateDiscarded), ctlNow.Add(-time.Minute), replayParent)
 			b.StartTimer()
-			res, err := ReplayByParent(ctx, execOf(db), replayParent, ReplayOpts{RetryOpts: RetryOpts{ResetAttempts: true}})
+			res, err := ReplayByParent(ctx, db, replayParent, ReplayOpts{RetryOpts: RetryOpts{ResetAttempts: true}})
 			check(b, err)
 			if res.Changed != benchControlChildren {
 				b.Fatalf("replayed %d", res.Changed)
@@ -232,7 +233,7 @@ func benchControlCalls(b *testing.B, db *gorm.DB) {
 		spec := BulkSpec{Query: JobQuery{Kinds: []string{"bench.bulk.dry"}}, Action: BulkCancel, DryRun: true}
 		b.ReportAllocs()
 		for range b.N {
-			res, err := BulkJobs(ctx, execOf(db), spec)
+			res, err := BulkJobs(ctx, db, spec)
 			check(b, err)
 			if res.Changed != benchControlBulk {
 				b.Fatalf("would cancel %d", res.Changed)
@@ -244,10 +245,12 @@ func benchControlCalls(b *testing.B, db *gorm.DB) {
 		b.ReportAllocs()
 		for range b.N {
 			b.StopTimer()
-			benchExec(b, db, `UPDATE jobs SET state = ?, finalized_at = NULL WHERE id IN ?`,
-				string(StateAvailable), bulkIDs)
+			var reset sqlArgs
+			state := reset.bind(string(StateAvailable))
+			benchExec(b, db, `UPDATE jobs SET state = `+state+`, finalized_at = NULL WHERE id IN `+reset.bindList(bulkIDs),
+				reset.vals...)
 			b.StartTimer()
-			res, err := BulkJobs(ctx, execOf(db), spec)
+			res, err := BulkJobs(ctx, db, spec)
 			check(b, err)
 			if res.Changed != benchControlChildren {
 				b.Fatalf("cancelled %d", res.Changed)
@@ -258,9 +261,9 @@ func benchControlCalls(b *testing.B, db *gorm.DB) {
 		b.ReportAllocs()
 		for i := range b.N {
 			if i%2 == 0 {
-				check(b, PauseQueue(ctx, execOf(db), "bench-paused"))
+				check(b, PauseQueue(ctx, db, "bench-paused"))
 			} else {
-				check(b, ResumeQueue(ctx, execOf(db), "bench-paused"))
+				check(b, ResumeQueue(ctx, db, "bench-paused"))
 			}
 		}
 	})
@@ -268,13 +271,13 @@ func benchControlCalls(b *testing.B, db *gorm.DB) {
 		b.ReportAllocs()
 		for i := range b.N {
 			n := 2 + i%2
-			check(b, SetQueueConcurrency(ctx, execOf(db), "bench-capped", &n))
+			check(b, SetQueueConcurrency(ctx, db, "bench-capped", &n))
 		}
 	})
 	b.Run("ListQueues", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
-			if _, err := ListQueues(ctx, execOf(db)); err != nil {
+			if _, err := ListQueues(ctx, db); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -283,16 +286,16 @@ func benchControlCalls(b *testing.B, db *gorm.DB) {
 		b.ReportAllocs()
 		for i := range b.N {
 			n := 2 + i%2
-			check(b, SetLimiterBudget(ctx, execOf(db), "bench-api", LimiterBudget{MaxConcurrent: &n}))
+			check(b, SetLimiterBudget(ctx, db, "bench-api", LimiterBudget{MaxConcurrent: &n}))
 		}
 	})
 	b.Run("RequestDrain", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
 			b.StopTimer()
-			benchExec(b, db, `UPDATE job_nodes SET drain_requested_at = NULL WHERE id = ?`, node)
+			benchExec(b, db, `UPDATE job_nodes SET drain_requested_at = NULL WHERE id = $1`, node)
 			b.StartTimer()
-			check(b, RequestDrain(ctx, execOf(db), node))
+			check(b, RequestDrain(ctx, db, node))
 		}
 	})
 }

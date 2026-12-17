@@ -6,6 +6,7 @@ package core_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"log/slog"
@@ -13,14 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	_ "github.com/glebarez/go-sqlite" // the SQLite database/sql driver, registered as "sqlite"
 	core "github.com/mrz1836/go-flywheel/internal/core"
 	node "github.com/mrz1836/go-flywheel/internal/node"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // goldenArgs is the job kind the golden test runs: it succeeds, reporting
@@ -34,7 +33,7 @@ func (goldenArgs) Kind() string { return "golden.timestamps" }
 // goldenWorker runs goldenArgs. A succeeding attempt holds its slot until a
 // heartbeat has written the progress it reported, so its run carries a
 // progress_at.
-type goldenWorker struct{ db *gorm.DB }
+type goldenWorker struct{ db core.Executor }
 
 func (*goldenWorker) Kind() string { return "golden.timestamps" }
 
@@ -48,8 +47,8 @@ func (w *goldenWorker) Work(ctx context.Context, job *core.Job[goldenArgs]) (cor
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		var written int64
-		if err := w.db.WithContext(ctx).Table("job_runs").
-			Where("id = ? AND progress_at IS NOT NULL", job.RunID).Count(&written).Error; err == nil && written > 0 {
+		if err := w.db.QueryRow(ctx, "SELECT count(*) FROM job_runs WHERE id = $1 AND progress_at IS NOT NULL",
+			job.RunID).Scan(&written); err == nil && written > 0 {
 			return core.Result{}, nil
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -83,10 +82,10 @@ const utcText = `^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,9})?\+00:00$`
 //
 // Every writer reads the context's clock, here fixed at a different second per
 // writer so each column shows which writer stamped it, at a non-UTC offset with
-// nanoseconds, so a lost zone or a truncated fraction shows. GORM's own stamps
-// come from gorm.Config.NowFunc, the wall clock in the process's zone in
-// production; this database fixes it to another instant, at another offset, so
-// a column GORM stamps implicitly is told apart from one the runtime stamps.
+// nanoseconds, so a lost zone or a truncated fraction shows. A host's own write
+// binds the time the host gives it; the host's soft delete here binds another
+// instant, at another offset, so a column a host stamps is told apart from one
+// the runtime stamps.
 // Two columns hold the wall clock: run-log lines keep the time slog gave their
 // record, and Migrate, which takes no context, stamps each schema file it
 // applies with the time it ran. Those two are pinned by format and zone, not
@@ -99,27 +98,21 @@ const utcText = `^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,9})?\+00:00$`
 func TestSQLiteTimestampsGolden(t *testing.T) {
 	zone := time.FixedZone("golden", -5*3600)
 	base := time.Date(2026, 3, 8, 9, 30, 0, 123456789, zone)
-	gormNow := time.Date(2026, 3, 8, 16, 45, 0, 987654321, time.FixedZone("gorm", 2*3600))
+	hostNow := time.Date(2026, 3, 8, 16, 45, 0, 987654321, time.FixedZone("host", 2*3600))
 	at := func(offset time.Duration) context.Context {
-		return models.WithClock(t.Context(), models.NewFixedClock(base.Add(offset)))
+		return clock.WithClock(t.Context(), clock.NewFixedClock(base.Add(offset)))
 	}
 
 	dsn := "file:" + t.TempDir() + "/golden.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)" +
 		"&_pragma=synchronous(NORMAL)&_txlock=immediate"
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
-		Logger:  logger.Default.LogMode(logger.Silent),
-		NowFunc: func() time.Time { return gormNow },
-	})
+	sqlDB, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		if sqlDB, derr := db.DB(); derr == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	require.NoError(t, core.Migrate(executorOf(db)))
-	driver, err := core.NewSQLiteDriverWithOptions(executorOf(db), core.SQLiteOpts{SkipPragmaCheck: true})
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	db := core.WrapSQL(sqlDB, core.WithDialect(core.DialectSQLite))
+	require.NoError(t, core.Migrate(db))
+	driver, err := core.NewSQLiteDriverWithOptions(db, core.SQLiteOpts{SkipPragmaCheck: true})
 	require.NoError(t, err)
-	client := core.NewClient(executorOf(db))
+	client := core.NewClient(db)
 	reg := core.NewRegistry()
 	core.Register(reg, &goldenWorker{db: db})
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -135,8 +128,9 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 		t.Helper()
 		for _, g := range rows {
 			var got string
-			require.NoError(t, db.Raw("SELECT CAST("+g.column+" AS TEXT) FROM "+g.table+" WHERE "+g.where+" LIMIT 1",
-				g.args...).Row().Scan(&got), "%s: %s.%s", stage, g.table, g.column)
+			require.NoError(t, db.QueryRow(t.Context(),
+				"SELECT CAST("+g.column+" AS TEXT) FROM "+g.table+" WHERE "+g.where+" LIMIT 1", g.args...).Scan(&got),
+				"%s: %s.%s", stage, g.table, g.column)
 			if g.pattern != "" {
 				assert.Regexp(t, regexp.MustCompile(g.pattern), got, "%s: %s.%s (%s)", stage, g.table, g.column, g.why)
 			} else {
@@ -150,7 +144,7 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 	}
 
 	pin("after Migrate", goldenRow{
-		"job_schema_migrations", "applied_at", "version = ?",
+		"job_schema_migrations", "applied_at", "version = $1",
 		[]any{1},
 		"", utcText,
 		"Migrate: the time it applied the schema file (the wall clock), in UTC",
@@ -164,7 +158,7 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 	doneID := insert("work", goldenArgs{}, core.InsertOpts{})
 	insert("work", goldenArgs{Fail: true}, core.InsertOpts{MaxAttempts: 1})
 	runner, err := core.NewRunner(core.RunnerConfig{
-		DB: executorOf(db), Driver: driver, Registry: reg, Queues: []string{"work"}, ClaimAnyClass: true,
+		DB: db, Driver: driver, Registry: reg, Queues: []string{"work"}, ClaimAnyClass: true,
 		Concurrency: 1, LeaseDuration: 30 * time.Second, HeartbeatInterval: 10 * time.Millisecond,
 		PollInterval: 5 * time.Millisecond, Logger: quiet, CaptureLogs: &core.RunLogCapture{},
 	})
@@ -172,48 +166,48 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 	require.NoError(t, runner.RunUntilIdle(at(2*time.Second)))
 	runRows := []goldenRow{
 		{
-			"jobs", "finalized_at", "id = ?",
+			"jobs", "finalized_at", "id = $1",
 			[]any{doneID},
 			"2026-03-08 09:30:02.123456789-05:00", "",
 			"the finalize: the attempt's finish time, in the clock's zone",
 		},
 		{
-			"jobs", "updated_at", "id = ?",
+			"jobs", "updated_at", "id = $1",
 			[]any{doneID},
 			"2026-03-08 09:30:02.123456789-05:00", "",
 			"the finalize: the clock",
 		},
 		{
-			"job_runs", "started_at", "job_id = ?",
+			"job_runs", "started_at", "job_id = $1",
 			[]any{doneID},
 			"2026-03-08 14:30:02.123456789+00:00", "",
 			"the run stub: the clock, in UTC (job_runs is UTC throughout)",
 		},
 		{
-			"job_runs", "created_at", "job_id = ?",
+			"job_runs", "created_at", "job_id = $1",
 			[]any{doneID},
 			"2026-03-08 14:30:02.123456789+00:00", "",
 			"the run stub: the clock, in UTC",
 		},
 		{
-			"job_runs", "progress_at", "job_id = ?",
+			"job_runs", "progress_at", "job_id = $1",
 			[]any{doneID},
 			"2026-03-08 14:30:02.123456789+00:00", "",
 			"the heartbeat's progress write: the renewal's clock reading, in UTC",
 		},
 		{
-			"job_runs", "finished_at", "job_id = ?",
+			"job_runs", "finished_at", "job_id = $1",
 			[]any{doneID},
 			"2026-03-08 14:30:02.123456789+00:00", "",
 			"the finalize: the finish time, in UTC",
 		},
 		{
-			"job_run_finishes", "finished_at", "run_id = (SELECT id FROM job_runs WHERE job_id = ?)",
+			"job_run_finishes", "finished_at", "run_id = (SELECT id FROM job_runs WHERE job_id = $1)",
 			[]any{doneID},
 			"2026-03-08 14:30:02.123456789+00:00", "", "the finalize's finish log: copied from job_runs",
 		},
 		{
-			"job_run_logs", "logged_at", "job_id = ?",
+			"job_run_logs", "logged_at", "job_id = $1",
 			[]any{doneID},
 			"", utcText,
 			"the run-log flush: the slog record's own time (the wall clock), in UTC",
@@ -225,19 +219,19 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 	idleID := insert("idle", goldenArgs{}, core.InsertOpts{})
 	pin("after Insert",
 		goldenRow{
-			"jobs", "created_at", "id = ?",
+			"jobs", "created_at", "id = $1",
 			[]any{idleID},
 			"2026-03-08 09:30:00.123456789-05:00", "",
 			"Insert: the clock, in its own zone",
 		},
 		goldenRow{
-			"jobs", "updated_at", "id = ?",
+			"jobs", "updated_at", "id = $1",
 			[]any{idleID},
 			"2026-03-08 09:30:00.123456789-05:00", "",
 			"Insert: the clock, in its own zone",
 		},
 		goldenRow{
-			"jobs", "scheduled_at", "id = ?",
+			"jobs", "scheduled_at", "id = $1",
 			[]any{idleID},
 			"2026-03-08 09:30:00.123456789-05:00", "",
 			"Insert: due now, by the clock",
@@ -252,13 +246,13 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 	require.Equal(t, claimedID, claimed[0].ID)
 	pin("after the claim",
 		goldenRow{
-			"jobs", "leased_until", "id = ?",
+			"jobs", "leased_until", "id = $1",
 			[]any{claimedID},
 			"2026-03-08 09:31:01.123456789-05:00", "",
 			"the claim: the clock plus the lease, in the clock's zone",
 		},
 		goldenRow{
-			"jobs", "updated_at", "id = ?",
+			"jobs", "updated_at", "id = $1",
 			[]any{claimedID},
 			"2026-03-08 09:30:01.123456789-05:00", "",
 			"the claim: the clock",
@@ -267,90 +261,91 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 
 	// A control, at +3s: the job's updated_at and its audit entry.
 	pausedID := insert("idle", goldenArgs{}, core.InsertOpts{})
-	require.NoError(t, core.PauseJob(at(3*time.Second), executorOf(db), pausedID))
+	require.NoError(t, core.PauseJob(at(3*time.Second), db, pausedID))
 	pin("after PauseJob",
 		goldenRow{
-			"jobs", "updated_at", "id = ?",
+			"jobs", "updated_at", "id = $1",
 			[]any{pausedID},
 			"2026-03-08 09:30:03.123456789-05:00", "",
 			"PauseJob: the clock",
 		},
 		goldenRow{
-			"job_audit", "created_at", "target_id = ?",
+			"job_audit", "created_at", "target_id = $1",
 			[]any{pausedID},
 			"2026-03-08 14:30:03.123456789+00:00", "",
 			"the control's audit entry: the clock, in UTC",
 		},
 	)
 
-	// A host's soft delete, through GORM: deleted_at is GORM's NowFunc, bound as a
-	// time through the driver, as GORM's own soft delete binds it.
+	// A host's soft delete, through its own executor: deleted_at is the host's
+	// time, bound as a time through the driver.
 	deletedID := insert("idle", goldenArgs{}, core.InsertOpts{})
-	require.NoError(t, db.Exec(`UPDATE jobs SET deleted_at = ? WHERE id = ?`, db.NowFunc(), deletedID).Error)
+	_, err = db.Exec(t.Context(), `UPDATE jobs SET deleted_at = $1 WHERE id = $2`, hostNow, deletedID)
+	require.NoError(t, err)
 	pin("after a soft delete",
 		goldenRow{
-			"jobs", "deleted_at", "id = ?",
+			"jobs", "deleted_at", "id = $1",
 			[]any{deletedID},
 			"2026-03-08 16:45:00.987654321+02:00", "",
-			"a host's GORM soft delete: GORM's NowFunc",
+			"a host's soft delete: the host's own time",
 		},
 	)
 
 	// A periodic definition upserted at +4s, fired by a tick at +94s (its first
 	// fire is due at +64s), then paused at +95s.
 	const slug = "golden-report"
-	require.NoError(t, core.UpsertPeriodic(at(4*time.Second), executorOf(db), core.PeriodicSpec{
+	require.NoError(t, core.UpsertPeriodic(at(4*time.Second), db, core.PeriodicSpec{
 		Slug: slug, Kind: "golden.timestamps", Queue: "periodic-golden", Every: time.Minute, Active: true,
 	}))
 	pin("after UpsertPeriodic",
 		goldenRow{
-			"job_periodics", "created_at", "slug = ?",
+			"job_periodics", "created_at", "slug = $1",
 			[]any{slug},
 			"2026-03-08 09:30:04.123456789-05:00", "",
-			"UpsertPeriodic: the row's create hook reads the clock",
+			"UpsertPeriodic: the insert's defaults read the clock (newPeriodicRow)",
 		},
 		goldenRow{
-			"job_periodics", "next_run_at", "slug = ?",
+			"job_periodics", "next_run_at", "slug = $1",
 			[]any{slug},
 			"2026-03-08 09:31:04.123456789-05:00", "",
 			"UpsertPeriodic: the first fire, the clock plus the interval",
 		},
 		goldenRow{
-			"job_periodics", "updated_at", "slug = ?",
+			"job_periodics", "updated_at", "slug = $1",
 			[]any{slug},
 			"2026-03-08 09:30:04.123456789-05:00", "",
-			"UpsertPeriodic: the row's save hook reads the clock",
+			"UpsertPeriodic: the insert's check reads the clock (checkPeriodicRow)",
 		},
 	)
-	scheduler, err := core.NewSchedulerWithConfig(core.SchedulerConfig{DB: executorOf(db), Client: client, Driver: driver})
+	scheduler, err := core.NewSchedulerWithConfig(core.SchedulerConfig{DB: db, Client: client, Driver: driver})
 	require.NoError(t, err)
 	fired, err := scheduler.Tick(at(94 * time.Second))
 	require.NoError(t, err)
 	require.Equal(t, 1, fired)
 	pin("after the tick",
 		goldenRow{
-			"job_periodics", "next_run_at", "slug = ?",
+			"job_periodics", "next_run_at", "slug = $1",
 			[]any{slug},
 			"2026-03-08 09:32:04.123456789-05:00", "",
 			"the tick: the fire after the one it took, in the clock's zone",
 		},
 		goldenRow{
-			"job_periodics", "last_enqueued_at", "slug = ?",
+			"job_periodics", "last_enqueued_at", "slug = $1",
 			[]any{slug},
 			"2026-03-08 09:31:34.123456789-05:00", "",
 			"the tick: when it fired, by the clock",
 		},
 	)
-	require.NoError(t, core.PausePeriodic(at(95*time.Second), executorOf(db), slug))
+	require.NoError(t, core.PausePeriodic(at(95*time.Second), db, slug))
 	pin("after PausePeriodic",
 		goldenRow{
-			"job_periodics", "paused_at", "slug = ?",
+			"job_periodics", "paused_at", "slug = $1",
 			[]any{slug},
 			"2026-03-08 09:31:35.123456789-05:00", "",
 			"PausePeriodic: the clock",
 		},
 		goldenRow{
-			"job_periodics", "updated_at", "slug = ?",
+			"job_periodics", "updated_at", "slug = $1",
 			[]any{slug},
 			"2026-03-08 09:31:35.123456789-05:00", "",
 			"PausePeriodic: the clock",
@@ -358,31 +353,31 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 	)
 
 	// The kind catalog, at +5s.
-	require.NoError(t, core.PublishKinds(at(5*time.Second), executorOf(db), reg))
+	require.NoError(t, core.PublishKinds(at(5*time.Second), db, reg))
 	pin("after PublishKinds",
 		goldenRow{
-			"job_kinds", "first_published_at", "kind = ?",
+			"job_kinds", "first_published_at", "kind = $1",
 			[]any{"golden.timestamps"},
 			"2026-03-08 14:30:05.123456789+00:00", "", "PublishKinds: the clock, in UTC",
 		},
 		goldenRow{
-			"job_kinds", "published_at", "kind = ?",
+			"job_kinds", "published_at", "kind = $1",
 			[]any{"golden.timestamps"},
 			"2026-03-08 14:30:05.123456789+00:00", "", "PublishKinds: the clock, in UTC",
 		},
 	)
 
 	// A paused queue, at +6s.
-	require.NoError(t, core.PauseQueue(at(6*time.Second), executorOf(db), "default"))
+	require.NoError(t, core.PauseQueue(at(6*time.Second), db, "default"))
 	pin("after PauseQueue",
 		goldenRow{
-			"job_queues", "paused_at", "queue = ?",
+			"job_queues", "paused_at", "queue = $1",
 			[]any{"default"},
 			"2026-03-08 14:30:06.123456789+00:00", "",
 			"PauseQueue: the clock, in UTC",
 		},
 		goldenRow{
-			"job_queues", "updated_at", "queue = ?",
+			"job_queues", "updated_at", "queue = $1",
 			[]any{"default"},
 			"2026-03-08 14:30:06.123456789+00:00", "",
 			"PauseQueue: the clock, in UTC",
@@ -390,7 +385,7 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 	)
 
 	// A DB limiter's grant with a concurrency hold, at +7s.
-	limiter, err := core.NewDBLimiter(executorOf(db), core.DBLimiterConfig{
+	limiter, err := core.NewDBLimiter(db, core.DBLimiterConfig{
 		Rate: 10, Interval: time.Second, MaxConcurrent: 2, HoldTTL: time.Minute,
 	})
 	require.NoError(t, err)
@@ -399,17 +394,17 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 	require.Equal(t, 1, grant.N)
 	pin("after the limiter's grant",
 		goldenRow{
-			"limiter_buckets", "refilled_at", "resource = ?",
+			"limiter_buckets", "refilled_at", "resource = $1",
 			[]any{"golden-api"},
 			"2026-03-08 09:30:07.123456789-05:00", "", "the limiter's grant: the clock, in its own zone",
 		},
 		goldenRow{
-			"limiter_buckets", "updated_at", "resource = ?",
+			"limiter_buckets", "updated_at", "resource = $1",
 			[]any{"golden-api"},
 			"2026-03-08 09:30:07.123456789-05:00", "", "the limiter's grant: the clock, in its own zone",
 		},
 		goldenRow{
-			"limiter_holds", "expires_at", "resource = ?",
+			"limiter_holds", "expires_at", "resource = $1",
 			[]any{"golden-api"},
 			"2026-03-08 09:31:07.123456789-05:00", "", "the limiter's hold: the clock plus HoldTTL, in the clock's zone",
 		},
@@ -420,25 +415,25 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 	nodeID := runGoldenNode(t, db, driver, reg, quiet, at(8*time.Second))
 	pin("after the node stopped",
 		goldenRow{
-			"job_nodes", "started_at", "id = ?",
+			"job_nodes", "started_at", "id = $1",
 			[]any{nodeID},
 			"2026-03-08 14:30:08.123456789+00:00", "",
 			"the node registry's insert: the clock, in UTC",
 		},
 		goldenRow{
-			"job_nodes", "heartbeat_at", "id = ?",
+			"job_nodes", "heartbeat_at", "id = $1",
 			[]any{nodeID},
 			"2026-03-08 14:30:08.123456789+00:00", "",
 			"the node registry's stop: the clock, in UTC",
 		},
 		goldenRow{
-			"job_nodes", "stopped_at", "id = ?",
+			"job_nodes", "stopped_at", "id = $1",
 			[]any{nodeID},
 			"2026-03-08 14:30:08.123456789+00:00", "",
 			"the node registry's stop: the clock, in UTC",
 		},
 		goldenRow{
-			"job_nodes", "drain_requested_at", "id = ?",
+			"job_nodes", "drain_requested_at", "id = $1",
 			[]any{nodeID},
 			"2026-03-08 14:30:08.123456789+00:00", "",
 			"RequestDrain: the clock, in UTC",
@@ -449,7 +444,7 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 	runGoldenSampler(t, db, client, driver, at(9*time.Second))
 	pin("after the sampler",
 		goldenRow{
-			"job_queue_samples", "sampled_at", "queue = ?",
+			"job_queue_samples", "sampled_at", "queue = $1",
 			[]any{"idle"},
 			"2026-03-08 14:30:09.123456789+00:00", "",
 			"the queue sampler: the clock, in UTC",
@@ -464,12 +459,12 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 	require.NoError(t, err)
 	pin("after the stats rollup",
 		goldenRow{
-			"job_stats_hourly", "rolled_at", "kind = ?",
+			"job_stats_hourly", "rolled_at", "kind = $1",
 			[]any{"golden.timestamps"},
 			"2026-03-08 16:30:00.123456789+00:00", "", "the stats rollup: the clock, in UTC",
 		},
 		goldenRow{
-			"job_error_groups_hourly", "rolled_at", "kind = ?",
+			"job_error_groups_hourly", "rolled_at", "kind = $1",
 			[]any{"golden.timestamps"},
 			"2026-03-08 16:30:00.123456789+00:00", "", "the stats rollup's error groups: the clock, in UTC",
 		},
@@ -487,12 +482,12 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 // and a drain request has been answered, then stops it, and returns the node's
 // id. Its runner claims a queue nothing is enqueued on.
 func runGoldenNode(
-	t *testing.T, db *gorm.DB, driver core.Driver, reg *core.Registry, quiet *slog.Logger, ctx context.Context,
+	t *testing.T, db core.Executor, driver core.Driver, reg *core.Registry, quiet *slog.Logger, ctx context.Context,
 ) string {
 	t.Helper()
 	n, err := node.NewNode(node.NodeConfig{
 		Runners: []core.RunnerConfig{{
-			DB: executorOf(db), Driver: driver, Registry: reg, Queues: []string{"node-idle"}, ClaimAnyClass: true,
+			DB: db, Driver: driver, Registry: reg, Queues: []string{"node-idle"}, ClaimAnyClass: true,
 			PollInterval: 5 * time.Millisecond, Logger: quiet,
 		}},
 		RegistryInterval: 20 * time.Millisecond,
@@ -505,12 +500,12 @@ func runGoldenNode(
 
 	var nodeID string
 	require.Eventually(t, func() bool {
-		return db.Raw("SELECT id FROM job_nodes LIMIT 1").Row().Scan(&nodeID) == nil
+		return db.QueryRow(ctx, "SELECT id FROM job_nodes LIMIT 1").Scan(&nodeID) == nil
 	}, 10*time.Second, 5*time.Millisecond, "the node writes its row")
-	require.NoError(t, core.RequestDrain(ctx, executorOf(db), nodeID))
+	require.NoError(t, core.RequestDrain(ctx, db, nodeID))
 	require.Eventually(t, func() bool {
 		var draining bool
-		return db.Raw("SELECT draining FROM job_nodes WHERE id = ?", nodeID).Row().Scan(&draining) == nil && draining
+		return db.QueryRow(ctx, "SELECT draining FROM job_nodes WHERE id = $1", nodeID).Scan(&draining) == nil && draining
 	}, 10*time.Second, 5*time.Millisecond, "a heartbeat answers the drain request")
 	cancel()
 	select {
@@ -525,10 +520,10 @@ func runGoldenNode(
 // runGoldenSampler runs a Scheduler that samples queue depths, on ctx's clock,
 // until one sample has been written, then stops it. Its other activities run
 // on hour-long cadences or not at all, so none fires meanwhile.
-func runGoldenSampler(t *testing.T, db *gorm.DB, client *core.Client, driver core.Driver, ctx context.Context) {
+func runGoldenSampler(t *testing.T, db core.Executor, client *core.Client, driver core.Driver, ctx context.Context) {
 	t.Helper()
 	s, err := core.NewSchedulerWithConfig(core.SchedulerConfig{
-		DB: executorOf(db), Client: client, Driver: driver, TickInterval: time.Hour, SweepInterval: time.Hour,
+		DB: db, Client: client, Driver: driver, TickInterval: time.Hour, SweepInterval: time.Hour,
 		StatsRollupInterval: -1, QueueSampleInterval: 10 * time.Millisecond,
 	})
 	require.NoError(t, err)
@@ -537,7 +532,7 @@ func runGoldenSampler(t *testing.T, db *gorm.DB, client *core.Client, driver cor
 	go func() { done <- s.Run(runCtx) }()
 	require.Eventually(t, func() bool {
 		var n int64
-		return db.Raw("SELECT count(*) FROM job_queue_samples").Row().Scan(&n) == nil && n > 0
+		return db.QueryRow(ctx, "SELECT count(*) FROM job_queue_samples").Scan(&n) == nil && n > 0
 	}, 10*time.Second, 5*time.Millisecond, "the sampler writes a sample")
 	cancel()
 	select {
@@ -550,7 +545,7 @@ func runGoldenSampler(t *testing.T, db *gorm.DB, client *core.Client, driver cor
 
 // assertEveryTimeColumnCovered fails for any time column of the runtime's
 // tables the golden rows do not pin, so a new time column joins them.
-func assertEveryTimeColumnCovered(t *testing.T, db *gorm.DB, covered map[string]map[string]bool) {
+func assertEveryTimeColumnCovered(t *testing.T, db core.Executor, covered map[string]map[string]bool) {
 	t.Helper()
 	tables := []string{
 		"jobs", "job_runs", "job_periodics", "job_run_finishes", "job_stats_hourly", "job_stats_progress",
@@ -559,7 +554,7 @@ func assertEveryTimeColumnCovered(t *testing.T, db *gorm.DB, covered map[string]
 	}
 	total := 0
 	for _, table := range tables {
-		rows, err := db.Raw("SELECT name, type FROM pragma_table_info(?)", table).Rows()
+		rows, err := db.Query(t.Context(), "SELECT name, type FROM pragma_table_info($1)", table)
 		require.NoError(t, err)
 		for rows.Next() {
 			var name, typ string
@@ -574,11 +569,4 @@ func assertEveryTimeColumnCovered(t *testing.T, db *gorm.DB, covered map[string]
 		require.NoError(t, rows.Close())
 	}
 	assert.Equal(t, 34, total, "the runtime's tables carry 34 time columns")
-}
-
-// executorOf adapts the test's GORM handle to the executor the runtime takes:
-// the handle's own connection pool, as a host that opened its database with
-// GORM wraps it.
-func executorOf(db *gorm.DB) core.Executor {
-	return core.WrapSQL(db.Statement.ConnPool, core.WithDialect(core.DialectSQLite))
 }

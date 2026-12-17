@@ -5,20 +5,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // pendingChildIDs returns a parent's children of kind "child" in state, in id
 // order.
-func pendingChildIDs(t testing.TB, db *gorm.DB, parentID string, state JobState) []string {
+func pendingChildIDs(t testing.TB, db Executor, parentID string, state JobState) []string {
 	t.Helper()
-	var ids []string
-	require.NoError(t, db.Model(&jobRow{}).
-		Where("parent_job_id = ? AND kind = ? AND state = ?", parentID, "child", string(state)).
-		Order("id").Pluck("id", &ids).Error)
+	ids, err := queryStrings(context.Background(), db, `SELECT id FROM jobs
+		WHERE parent_job_id = $1 AND kind = $2 AND state = $3 AND deleted_at IS NULL ORDER BY id`,
+		parentID, "child", string(state))
+	require.NoError(t, err)
 	return ids
 }
 
@@ -26,12 +25,13 @@ func pendingChildIDs(t testing.TB, db *gorm.DB, parentID string, state JobState)
 // the parent's barrier enqueued. One means it fired exactly once: the
 // continuation is keyed on the parent, joins the parent's generation, waits to
 // run, and the parent's barrier is cleared. Zero means it is still armed.
-func assertBarrierContinuations(t testing.TB, db *gorm.DB, parentID string, want int64) {
+func assertBarrierContinuations(t testing.TB, db Executor, parentID string, want int64) {
 	t.Helper()
 	require.EqualValues(t, want, countJobsOfKind(t, db, "finalize"), "continuations enqueued")
 
-	var parent jobRow
-	require.NoError(t, db.Where("id = ?", parentID).First(&parent).Error)
+	ctx := context.Background()
+	parent, err := findJob(ctx, db, parentID)
+	require.NoError(t, err)
 	if want == 0 {
 		assert.NotNil(t, parent.BarrierKind, "a barrier that has not fired stays armed")
 		return
@@ -39,7 +39,8 @@ func assertBarrierContinuations(t testing.TB, db *gorm.DB, parentID string, want
 	assert.Nil(t, parent.BarrierKind, "the barrier is cleared once it fires")
 
 	var cont jobRow
-	require.NoError(t, db.Where("kind = ?", "finalize").First(&cont).Error)
+	require.NoError(t, db.QueryRow(ctx, `SELECT `+allJobColumns+` FROM jobs WHERE kind = $1 AND deleted_at IS NULL
+		ORDER BY id LIMIT 1`, "finalize").Scan(jobRowDest(&cont)...))
 	require.NotNil(t, cont.UniqueKey)
 	assert.Equal(t, "barrier:"+parentID, *cont.UniqueKey)
 	require.NotNil(t, cont.ParentJobID)
@@ -52,7 +53,7 @@ func assertBarrierContinuations(t testing.TB, db *gorm.DB, parentID string, want
 type cancelBarrierCase struct {
 	name     string
 	children int
-	act      func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB, parentID string)
+	act      func(t *testing.T, ctx context.Context, d Driver, db Executor, parentID string)
 	want     int64
 }
 
@@ -63,9 +64,9 @@ func cancelBarrierCases() []cancelBarrierCase {
 		{
 			name:     "CancelByParent with no child running",
 			children: 3,
-			act: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB, parentID string) {
+			act: func(t *testing.T, ctx context.Context, d Driver, db Executor, parentID string) {
 				finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil) // one child succeeds first
-				res, err := CancelByParent(ctx, execOf(db), parentID, ScopeOpts{})
+				res, err := CancelByParent(ctx, db, parentID, ScopeOpts{})
 				require.NoError(t, err)
 				assert.EqualValues(t, 2, res.Changed, "the two pending children are cancelled")
 				assert.EqualValues(t, 1, res.SkippedTerminal, "the succeeded child is left as it was")
@@ -75,8 +76,8 @@ func cancelBarrierCases() []cancelBarrierCase {
 		{
 			name:     "CancelByParent whose last batch is full",
 			children: 2,
-			act: func(t *testing.T, ctx context.Context, _ Driver, db *gorm.DB, parentID string) {
-				res, err := CancelByParent(ctx, execOf(db), parentID, ScopeOpts{BatchSize: 2})
+			act: func(t *testing.T, ctx context.Context, _ Driver, db Executor, parentID string) {
+				res, err := CancelByParent(ctx, db, parentID, ScopeOpts{BatchSize: 2})
 				require.NoError(t, err)
 				assert.EqualValues(t, 2, res.Changed,
 					"the call cancels the two children and never the continuation it enqueued")
@@ -87,26 +88,26 @@ func cancelBarrierCases() []cancelBarrierCase {
 		{
 			name:     "CancelJob on the last pending child",
 			children: 3,
-			act: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB, parentID string) {
+			act: func(t *testing.T, ctx context.Context, d Driver, db Executor, parentID string) {
 				finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 				finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, permanentErr())
 				last := pendingChildIDs(t, db, parentID, StateAvailable)
 				require.Len(t, last, 1)
-				require.NoError(t, CancelJob(ctx, execOf(db), last[0]))
+				require.NoError(t, CancelJob(ctx, db, last[0]))
 			},
 			want: 1,
 		},
 		{
 			name:     "CancelJob on a running child that is the last",
 			children: 3,
-			act: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB, parentID string) {
+			act: func(t *testing.T, ctx context.Context, d Driver, db Executor, parentID string) {
 				finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 				finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 				running := claimOne(t, d, ctx)
-				runID := models.NewID()
+				runID := ids.NewID()
 				require.NoError(t, d.InsertRunStub(ctx, runID, running, time.Now(), "local", "exec"))
 
-				require.NoError(t, CancelJob(ctx, execOf(db), running.ID))
+				require.NoError(t, CancelJob(ctx, db, running.ID))
 				assertBarrierContinuations(t, db, parentID, 1)
 
 				// The cancelled attempt finishes afterwards. Its finalize is
@@ -121,10 +122,10 @@ func cancelBarrierCases() []cancelBarrierCase {
 		{
 			name:     "CancelJob on one of two pending children",
 			children: 2,
-			act: func(t *testing.T, ctx context.Context, _ Driver, db *gorm.DB, parentID string) {
+			act: func(t *testing.T, ctx context.Context, _ Driver, db Executor, parentID string) {
 				ids := pendingChildIDs(t, db, parentID, StateAvailable)
 				require.Len(t, ids, 2)
-				require.NoError(t, CancelJob(ctx, execOf(db), ids[0]))
+				require.NoError(t, CancelJob(ctx, db, ids[0]))
 			},
 			want: 0,
 		},

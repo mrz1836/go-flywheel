@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // runner_unknown_kind_test.go covers what a Runner does with a claimed job of a
@@ -52,8 +52,8 @@ const (
 // unknownKindFixture is one SQLite database, a SimulatedClock starting at
 // unknownKindT0, and a log recorder every runner it builds writes to.
 type unknownKindFixture struct {
-	db   *gorm.DB
-	clk  *models.SimulatedClock
+	db   Executor
+	clk  *clock.SimulatedClock
 	logs *recordingHandler
 }
 
@@ -61,7 +61,7 @@ func newUnknownKindFixture(t *testing.T) *unknownKindFixture {
 	t.Helper()
 	return &unknownKindFixture{
 		db:   newDB(t),
-		clk:  models.NewSimulatedClock(unknownKindT0),
+		clk:  clock.NewSimulatedClock(unknownKindT0),
 		logs: &recordingHandler{},
 	}
 }
@@ -77,7 +77,7 @@ func (f *unknownKindFixture) now() time.Time { return f.clk.Now(context.Backgrou
 // enqueue inserts one job of kind at the clock's current instant.
 func (f *unknownKindFixture) enqueue(t *testing.T, kind string, opts InsertOpts) string {
 	t.Helper()
-	id, err := Enqueue(f.ctx(), NewClient(execOf(f.db)), kind, []byte(`{}`), opts)
+	id, err := Enqueue(f.ctx(), NewClient(f.db), kind, []byte(`{}`), opts)
 	require.NoError(t, err)
 	return id
 }
@@ -100,19 +100,17 @@ func (f *unknownKindFixture) pollOne(t *testing.T, r *Runner) {
 }
 
 // loadJobRow reads one jobs row back.
-func loadJobRow(t *testing.T, db *gorm.DB, id string) jobRow {
+func loadJobRow(t *testing.T, db Executor, id string) jobRow {
 	t.Helper()
-	var row jobRow
-	require.NoError(t, db.Where("id = ?", id).First(&row).Error)
+	row, err := findJob(context.Background(), db, id)
+	require.NoError(t, err)
 	return row
 }
 
 // runsOf returns a job's run rows in attempt order.
-func runsOf(t *testing.T, db *gorm.DB, jobID string) []jobRunRow {
+func runsOf(t *testing.T, db Executor, jobID string) []jobRunRow {
 	t.Helper()
-	var rows []jobRunRow
-	require.NoError(t, db.Where("job_id = ?", jobID).Order("attempt").Find(&rows).Error)
-	return rows
+	return loadRuns(t, db, "job_id = $1 ORDER BY attempt", jobID)
 }
 
 // logsFor returns every record logged at level with msg.
@@ -347,7 +345,7 @@ func TestRunnerDeferralCostIgnoresRetrySettings(t *testing.T) {
 func TestRunnerRollingDeployNewRunnerRunsAJobAnOldRunnerDeferred(t *testing.T) {
 	t.Parallel()
 	f := newUnknownKindFixture(t)
-	id, err := Insert(f.ctx(), NewClient(execOf(f.db)), successArgs{V: "new"}, InsertOpts{})
+	id, err := Insert(f.ctx(), NewClient(f.db), successArgs{V: "new"}, InsertOpts{})
 	require.NoError(t, err)
 
 	old := f.runner(t, NewRegistry())
@@ -432,12 +430,12 @@ func TestRunnerWarnsOncePerKindUnderConcurrentDispatch(t *testing.T) {
 	const n = 8
 	batch := make([]RawJob, n)
 	for i := range batch {
-		batch[i] = youngOrphan(models.NewID())
+		batch[i] = youngOrphan(ids.NewID())
 	}
 	fd := &fakeDriver{batch: batch}
 	logs := &recordingHandler{}
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(newDB(t)), Driver: fd, Registry: NewRegistry(), Queues: []string{"default"},
+		DB: newDB(t), Driver: fd, Registry: NewRegistry(), Queues: []string{"default"},
 		ExecutorClass: "local", Concurrency: n, Logger: slog.New(logs),
 	})
 	require.NoError(t, err)
@@ -494,7 +492,7 @@ func TestDispatchUnknownKindFinalizeErrorPropagates(t *testing.T) {
 	logs := &recordingHandler{}
 	obs := &recordingObserver{}
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(newDB(t)), Driver: fd, Registry: NewRegistry(), Queues: []string{"default"},
+		DB: newDB(t), Driver: fd, Registry: NewRegistry(), Queues: []string{"default"},
 		ExecutorClass: "local", Observer: obs, Logger: slog.New(logs),
 	})
 	require.NoError(t, err)
@@ -548,7 +546,7 @@ func TestObserverSupersededUnknownKindDeferralFiresOnSupersede(t *testing.T) {
 	logs := &recordingHandler{}
 	obs := &recordingObserver{}
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(newDB(t)), Driver: pd, Registry: NewRegistry(), Queues: []string{"default"},
+		DB: newDB(t), Driver: pd, Registry: NewRegistry(), Queues: []string{"default"},
 		ExecutorClass: "local", Observer: obs, Logger: slog.New(logs),
 	})
 	require.NoError(t, err)
@@ -694,7 +692,7 @@ func TestRunUntilIdleWaitsOutTheWindowThenDiscards(t *testing.T) {
 	// The startup schema probe runs now rather than inside the window.
 	require.NoError(t, r.checkSchema(ctx))
 	before := time.Now()
-	id, err := Enqueue(ctx, NewClient(execOf(db)), orphanKind, []byte(`{}`), InsertOpts{})
+	id, err := Enqueue(ctx, NewClient(db), orphanKind, []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
 
 	require.NoError(t, r.RunUntilIdle(ctx))

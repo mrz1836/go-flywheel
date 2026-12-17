@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"io/fs"
 	"regexp"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // The statements the schema-file tests look for in what a Migrate sent.
@@ -242,7 +240,7 @@ func TestMigrateAcceptsAVersionALaterReleaseApplied(t *testing.T) {
 // statement Migrate sent is the files' own, in a transaction, and nothing
 // added a table or column after them; each file is recorded with its checksum;
 // and a second Migrate sends no DDL and no write.
-func assertFreshInstallRecordsVersions(t *testing.T, db *gorm.DB, log *boundLog, d Dialect) {
+func assertFreshInstallRecordsVersions(t *testing.T, db Executor, log *boundLog, d Dialect) {
 	t.Helper()
 	files, err := schemaFiles(d)
 	require.NoError(t, err)
@@ -252,7 +250,7 @@ func assertFreshInstallRecordsVersions(t *testing.T, db *gorm.DB, log *boundLog,
 	}
 
 	before := time.Now()
-	require.NoError(t, Migrate(execOf(db)))
+	require.NoError(t, Migrate(db))
 	after := time.Now()
 
 	sent := log.take()
@@ -264,16 +262,16 @@ func assertFreshInstallRecordsVersions(t *testing.T, db *gorm.DB, log *boundLog,
 	assert.Empty(t, queriesOf(statementsLike(sent, addColumnRe)), "the gap step found nothing to add")
 	assertSchemaVersions(t, db, d, files, before, after)
 
-	require.NoError(t, Migrate(execOf(db)))
+	require.NoError(t, Migrate(db))
 	assert.Empty(t, queriesOf(statementsLike(log.take(), schemaWriteRe)), "a second Migrate sends no DDL and no write")
 }
 
 // assertSchemaVersions checks job_schema_migrations holds one row per schema
 // file: its version, its name, the SHA-256 of the embedded bytes, and a time
 // within [before, after].
-func assertSchemaVersions(t *testing.T, db *gorm.DB, d Dialect, files []schemaFile, before, after time.Time) {
+func assertSchemaVersions(t *testing.T, db Executor, d Dialect, files []schemaFile, before, after time.Time) {
 	t.Helper()
-	rows, err := db.Raw(`SELECT version, name, checksum, applied_at FROM job_schema_migrations ORDER BY version`).Rows()
+	rows, err := db.Query(context.Background(), `SELECT version, name, checksum, applied_at FROM job_schema_migrations ORDER BY version`)
 	require.NoError(t, err)
 	defer func() { _ = rows.Close() }()
 	i := 0
@@ -300,15 +298,16 @@ func assertSchemaVersions(t *testing.T, db *gorm.DB, d Dialect, files []schemaFi
 // assertMigrateRefusesAnEditedAppliedFile migrates db, records a different
 // checksum for the first file, as if the file had been edited after it was
 // applied, and checks the next Migrate fails naming it before it sends any DDL.
-func assertMigrateRefusesAnEditedAppliedFile(t *testing.T, db *gorm.DB, log *boundLog, d Dialect) {
+func assertMigrateRefusesAnEditedAppliedFile(t *testing.T, db Executor, log *boundLog, d Dialect) {
 	t.Helper()
-	require.NoError(t, Migrate(execOf(db)))
+	require.NoError(t, Migrate(db))
 	files, err := schemaFiles(d)
 	require.NoError(t, err)
-	require.NoError(t, db.Exec(`UPDATE job_schema_migrations SET checksum = ? WHERE version = 1`, "0123abcd").Error)
+	_, err = db.Exec(context.Background(), `UPDATE job_schema_migrations SET checksum = $1 WHERE version = 1`, "0123abcd")
+	require.NoError(t, err)
 	log.take()
 
-	err = Migrate(execOf(db))
+	err = Migrate(db)
 	require.ErrorIs(t, err, errSchemaFileChanged)
 	require.EqualError(t, err, "flywheel: Migrate: schema file 0001_baseline.sql was applied with checksum 0123abcd, "+
 		"but this release's copy has "+files[0].checksum+": an applied schema file must never change; add a new file instead")
@@ -320,22 +319,17 @@ func assertMigrateRefusesAnEditedAppliedFile(t *testing.T, db *gorm.DB, log *bou
 // succeeds without a write: under the additive rule a newer schema is a
 // superset of this release's, and an older binary starting during a rolling
 // deploy must not crash-loop on it.
-func assertMigrateAcceptsALaterVersion(t *testing.T, db *gorm.DB, log *boundLog) {
+func assertMigrateAcceptsALaterVersion(t *testing.T, db Executor, log *boundLog) {
 	t.Helper()
-	require.NoError(t, Migrate(execOf(db)))
-	require.NoError(t, db.Exec(`INSERT INTO job_schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`,
-		9999, "9999_a_later_release.sql", strings.Repeat("0", 64), time.Now().UTC()).Error)
+	require.NoError(t, Migrate(db))
+	_, err := db.Exec(context.Background(),
+		`INSERT INTO job_schema_migrations (version, name, checksum, applied_at) VALUES ($1, $2, $3, $4)`,
+		9999, "9999_a_later_release.sql", strings.Repeat("0", 64), time.Now().UTC())
+	require.NoError(t, err)
 	log.take()
 
-	require.NoError(t, Migrate(execOf(db)), "a database a later release migrated still migrates")
+	require.NoError(t, Migrate(db), "a database a later release migrated still migrates")
 	assert.Empty(t, queriesOf(statementsLike(log.take(), schemaWriteRe)), "nothing applied for the later version")
-}
-
-// bridgeOf is bridgeGORM for a test: the executor over db's pool.
-func bridgeOf(t *testing.T, db *gorm.DB) Executor {
-	t.Helper()
-	ex := execOf(db)
-	return ex
 }
 
 // take returns the statements logged so far and empties the log.
@@ -368,64 +362,20 @@ func queriesOf(statements []boundStatement) []string {
 }
 
 // recordedSQLite opens a bare SQLite database whose statements all reach the
-// returned log: those on its pool, and those on every transaction GORM begins
-// from it.
-func recordedSQLite(t *testing.T) (*gorm.DB, *boundLog) {
+// returned log, through the database's statement hook (hookStatements): those
+// on its pool, and those on every transaction it begins, BEGIN, COMMIT and
+// ROLLBACK included. A statement is logged as the runtime wrote it, with $n
+// placeholders, and as on a transaction when it ran on one; BEGIN is logged as
+// on the transaction it opens, so a test can tell a transaction that ran no
+// statement from no transaction at all.
+func recordedSQLite(t *testing.T) (Executor, *boundLog) {
 	t.Helper()
 	db := newBareSQLite(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
 	log := &boundLog{}
-	recorded := db.Session(&gorm.Session{})
-	recorded.Statement.ConnPool = &recordingConnPool{boundConnPool: boundConnPool{DB: sqlDB, log: log}}
-	return recorded, log
+	hookStatements(t, db, stmtHook{before: func(ctx context.Context, query string, args []any) error {
+		_, onTx := stmtConn(ctx).(TxExecutor)
+		log.add(query, args, onTx || query == "BEGIN")
+		return nil
+	}})
+	return db, log
 }
-
-// recordingConnPool is a boundConnPool whose transactions are logged too. Its
-// BeginTx returns a GORM connection pool rather than a *sql.Tx, which is what
-// makes GORM run a transaction's statements through it.
-type recordingConnPool struct {
-	boundConnPool
-}
-
-// BeginTx implements gorm.ConnPoolBeginner. It logs the BEGIN itself, so a test
-// can tell a transaction that ran no statement from no transaction at all.
-func (p *recordingConnPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
-	p.log.add("BEGIN", nil, true)
-	tx, err := p.DB.BeginTx(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
-	return &recordingTx{tx: tx, log: p.log}, nil
-}
-
-// GetDBConn implements gorm.GetDBConnector, for db.DB().
-func (p *recordingConnPool) GetDBConn() (*sql.DB, error) { return p.DB, nil }
-
-// recordingTx is a transaction a recordingConnPool began.
-type recordingTx struct {
-	tx  *sql.Tx
-	log *boundLog
-}
-
-func (r *recordingTx) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
-	return r.tx.PrepareContext(ctx, query)
-}
-
-func (r *recordingTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	r.log.add(query, args, true)
-	return r.tx.ExecContext(ctx, query, args...)
-}
-
-func (r *recordingTx) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	r.log.add(query, args, true)
-	return r.tx.QueryContext(ctx, query, args...)
-}
-
-func (r *recordingTx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	r.log.add(query, args, true)
-	return r.tx.QueryRowContext(ctx, query, args...)
-}
-
-func (r *recordingTx) Commit() error   { return r.tx.Commit() }
-func (r *recordingTx) Rollback() error { return r.tx.Rollback() }

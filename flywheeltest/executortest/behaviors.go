@@ -117,9 +117,6 @@ func poolWrites(t *testing.T, s *suite) {
 // poolBegins: a pool executor that is a Beginner opens a transaction whose
 // commit keeps a row and whose rollback drops it.
 func poolBegins(t *testing.T, s *suite) {
-	if s.Pool.Bind != nil {
-		t.Skip("Pool.Bind routes the runtime's writes, so Pool.Exec never opens a transaction for them")
-	}
 	b, ok := s.Pool.Exec.(flywheel.Beginner)
 	if !ok {
 		t.Skipf("Pool.Exec (%T) is not a flywheel.Beginner: InsertMany and SeedRun write on it directly", s.Pool.Exec)
@@ -533,7 +530,7 @@ func contextCancellation(t *testing.T, s *suite) {
 		assert.ErrorIsf(t, err, context.Canceled, "Enqueue %s", where)
 		_, err = flywheel.InsertMany(cancelled, s.Client, items("cancel", 2), h.batchOpts(flywheel.BatchOpts{}))
 		assert.ErrorIsf(t, err, context.Canceled, "InsertMany %s", where)
-		_, err = flywheel.SeedRun(cancelled, h.Exec, h.runSeed(flywheel.RunSeed{JobID: job, Attempt: 1, ExecutorID: executorID}))
+		_, err = flywheel.SeedRun(cancelled, h.Exec, flywheel.RunSeed{JobID: job, Attempt: 1, ExecutorID: executorID})
 		assert.ErrorIsf(t, err, context.Canceled, "SeedRun %s", where)
 	}
 	check(s.Pool, "on the pool")
@@ -548,14 +545,8 @@ func contextCancellation(t *testing.T, s *suite) {
 // statementCount: on an executor the runtime writes through, a keyed chunk is one
 // statement, plus one read only when a row collided and SkipDuplicates is unset.
 func statementCount(t *testing.T, s *suite) {
-	if s.Pool.Bind != nil {
-		t.Skip("the runtime's writes are routed by a Binder, not through an Executor the suite can count")
-	}
 	s.mustEnqueue(t, s.Pool, "holder", flywheel.InsertOpts{UniqueKey: "count-held"})
 	tx := s.begin(t)
-	if tx.Bind != nil {
-		t.Skip("the runtime's writes are routed by a Binder, not through an Executor the suite can count")
-	}
 	counter := &countingExecutor{Executor: tx.Exec}
 	h := Handle{Exec: counter}
 

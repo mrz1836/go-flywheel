@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // realworld_stress_test.go drives bounded throughput and chaos scenarios sized
@@ -76,7 +76,7 @@ func TestRealWorldStressBacklogDrainExactlyOnce(t *testing.T) {
 	Register(reg, &drainWorker{tracker: tracker})
 	r := newRunner(t, db, reg)
 
-	client := NewClient(execOf(db))
+	client := NewClient(db)
 	for i := range total {
 		_, err := Insert(ctx, client, drainArgs{N: i}, InsertOpts{})
 		require.NoError(t, err)
@@ -88,12 +88,12 @@ func TestRealWorldStressBacklogDrainExactlyOnce(t *testing.T) {
 	assert.Equal(t, total, tracker.distinct(), "every job is distinct")
 	assert.EqualValues(t, 0, tracker.dups.Load(), "no job ran twice")
 
-	overview, err := Overview(ctx, execOf(db), OverviewParams{})
+	overview, err := Overview(ctx, db, OverviewParams{})
 	require.NoError(t, err)
 	assert.Equal(t, total, overview.CountsByState[string(StateSucceeded)], "the whole backlog succeeded")
 	assert.Equal(t, total, overview.Total)
 
-	runs, err := CountRuns(ctx, execOf(db))
+	runs, err := CountRuns(ctx, db)
 	require.NoError(t, err)
 	assert.EqualValues(t, total, runs, "one audit row per job — no duplicate attempts")
 }
@@ -175,7 +175,7 @@ func TestRealWorldStressMixedOutcomeStorm(t *testing.T) {
 	Register(reg, &stormSnoozeWorker{})
 	r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.RetryBackoffBase = time.Millisecond })
 
-	client := NewClient(execOf(db))
+	client := NewClient(db)
 	for i := range each {
 		// Interleave the kinds so the runner sees a churned queue, not blocks.
 		_, err := Insert(ctx, client, stormSuccessArgs{I: i}, InsertOpts{})
@@ -190,7 +190,7 @@ func TestRealWorldStressMixedOutcomeStorm(t *testing.T) {
 
 	runToIdle(t, ctx, r)
 
-	overview, err := Overview(ctx, execOf(db), OverviewParams{})
+	overview, err := Overview(ctx, db, OverviewParams{})
 	require.NoError(t, err)
 	assert.Equal(t, 4*each, overview.Total, "every enqueued job reached a terminal state")
 	// success + retry + snooze all end succeeded; permanent ends discarded.
@@ -206,9 +206,9 @@ func TestRealWorldStressMixedOutcomeStorm(t *testing.T) {
 }
 
 // kindStateCount counts jobs of a kind in a given state.
-func kindStateCount(t *testing.T, db *gorm.DB, kind string, state JobState) int {
+func kindStateCount(t *testing.T, db Executor, kind string, state JobState) int {
 	t.Helper()
-	overview, err := Overview(context.Background(), execOf(db), OverviewParams{Kind: kind})
+	overview, err := Overview(context.Background(), db, OverviewParams{Kind: kind})
 	require.NoError(t, err)
 	return overview.CountsByState[string(state)]
 }
@@ -221,7 +221,7 @@ func kindStateCount(t *testing.T, db *gorm.DB, kind string, state JobState) int 
 func TestRealWorldStressChaosLeaseExpiry(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := NewSQLiteDriver(execOf(db))
+	driver := NewSQLiteDriver(db)
 	base := time.Now().UTC().Truncate(time.Second)
 
 	const total = 300
@@ -234,8 +234,8 @@ func TestRealWorldStressChaosLeaseExpiry(t *testing.T) {
 	// Insert under the same fixed clock the crash-claim uses, so scheduled_at is
 	// exactly base and the claim is deterministic regardless of wall-clock drift
 	// or stored-time precision.
-	claimCtx := clockCtx(context.Background(), models.NewFixedClock(base))
-	client := NewClient(execOf(db))
+	claimCtx := clockCtx(context.Background(), clock.NewFixedClock(base))
+	client := NewClient(db)
 	for i := range total {
 		_, err := Insert(claimCtx, client, drainArgs{N: i}, InsertOpts{})
 		require.NoError(t, err)
@@ -249,17 +249,16 @@ func TestRealWorldStressChaosLeaseExpiry(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, batch, "the crashed executor must be able to claim work")
 		for i := range batch {
-			require.NoError(t, driver.InsertRunStub(claimCtx, models.NewID(), batch[i], base, "local", "deadbeef:1"))
+			require.NoError(t, driver.InsertRunStub(claimCtx, ids.NewID(), batch[i], base, "local", "deadbeef:1"))
 		}
 		claimedTotal += len(batch)
 	}
 
-	var running int64
-	require.NoError(t, db.Table("jobs").Where("state = ?", string(StateRunning)).Count(&running).Error)
+	running := countRows(t, db, "jobs WHERE state = $1", string(StateRunning))
 	assert.EqualValues(t, crashed, running, "the crashed chunk is leased and in flight")
 
 	// The leases expire; one sweep reclaims the whole crashed chunk.
-	sweepCtx := clockCtx(context.Background(), models.NewFixedClock(base.Add(time.Hour)))
+	sweepCtx := clockCtx(context.Background(), clock.NewFixedClock(base.Add(time.Hour)))
 	sched := newScheduler(t, db)
 	reclaimed, err := sched.Sweep(sweepCtx)
 	require.NoError(t, err)
@@ -275,13 +274,12 @@ func TestRealWorldStressChaosLeaseExpiry(t *testing.T) {
 	assert.Equal(t, total, tracker.distinct(), "every job ran")
 	assert.EqualValues(t, 0, tracker.dups.Load(), "no job ran twice despite the crash and reclaim")
 
-	overview, err := Overview(context.Background(), execOf(db), OverviewParams{})
+	overview, err := Overview(context.Background(), db, OverviewParams{})
 	require.NoError(t, err)
 	assert.Equal(t, total, overview.CountsByState[string(StateSucceeded)], "the whole backlog completed")
 
 	// The crashed chunk left exactly `crashed` stale stubs, all marked crashed.
-	var crashedRuns int64
-	require.NoError(t, db.Table("job_runs").Where("outcome = ?", string(OutcomeCrashed)).Count(&crashedRuns).Error)
+	crashedRuns := countRows(t, db, "job_runs WHERE outcome = $1", string(OutcomeCrashed))
 	assert.EqualValues(t, crashed, crashedRuns, "each crashed claim left exactly one crashed stub")
 }
 
@@ -316,8 +314,7 @@ func TestRealWorldStressRunnerRestartResumesCleanly(t *testing.T) {
 	// Pin one connection open so the shared-cache in-memory database survives the
 	// brief idle gap between the two runners (the cache is dropped when its last
 	// connection closes).
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
+	sqlDB := sqlDBOf(t, db)
 	keepAlive, err := sqlDB.Conn(ctx)
 	require.NoError(t, err)
 	defer func() { _ = keepAlive.Close() }()
@@ -332,7 +329,7 @@ func TestRealWorldStressRunnerRestartResumesCleanly(t *testing.T) {
 	reg := NewRegistry()
 	Register(reg, &restartWorker{tracker: tracker, cancel: cancel, stopAt: stopAfter})
 
-	client := NewClient(execOf(db))
+	client := NewClient(db)
 	for i := range total {
 		_, insErr := Insert(ctx, client, drainArgs{N: i}, InsertOpts{})
 		require.NoError(t, insErr)
@@ -350,7 +347,7 @@ func TestRealWorldStressRunnerRestartResumesCleanly(t *testing.T) {
 
 	assert.Equal(t, total, tracker.distinct(), "every job ran across the restart")
 	assert.EqualValues(t, 0, tracker.dups.Load(), "no job ran twice across the restart")
-	overview, err := Overview(ctx, execOf(db), OverviewParams{})
+	overview, err := Overview(ctx, db, OverviewParams{})
 	require.NoError(t, err)
 	assert.Equal(t, total, overview.CountsByState[string(StateSucceeded)], "the backlog completed after restart")
 }

@@ -4,8 +4,6 @@ package core
 
 import (
 	"testing"
-
-	"gorm.io/gorm"
 )
 
 // TestReplayNeverRequeuesAJobWhoseAttemptStillRunsPostgres runs the replay's
@@ -13,5 +11,5 @@ import (
 // job's replay makes.
 func TestReplayNeverRequeuesAJobWhoseAttemptStillRunsPostgres(t *testing.T) {
 	t.Parallel()
-	replayRunningSuite(t, func(t *testing.T) *gorm.DB { return NewPostgresIsolatedDB(t) })
+	replayRunningSuite(t, func(t *testing.T) *testDB { return NewPostgresIsolatedDB(t) })
 }

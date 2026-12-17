@@ -8,10 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // selectList matches a statement's select list: everything between its leading
@@ -53,18 +52,18 @@ func TestJobViewStillCarriesNoArgs(t *testing.T) {
 		seedJob(t, db, row)
 	}
 
-	reads := map[string]func(db *gorm.DB){
-		"FindJob": func(db *gorm.DB) {
-			_, err := FindJob(ctx, execOf(db), "guard-available")
+	reads := map[string]func(db Executor){
+		"FindJob": func(db Executor) {
+			_, err := FindJob(ctx, db, "guard-available")
 			require.NoError(t, err)
 		},
-		"ListJobs": func(db *gorm.DB) {
-			views, err := ListJobs(ctx, execOf(db), ListJobsParams{})
+		"ListJobs": func(db Executor) {
+			views, err := ListJobs(ctx, db, ListJobsParams{})
 			require.NoError(t, err)
 			require.Len(t, views, 4)
 		},
-		"ListFinished": func(db *gorm.DB) {
-			views, err := ListFinished(ctx, execOf(db), ListFinishedParams{})
+		"ListFinished": func(db Executor) {
+			views, err := ListFinished(ctx, db, ListFinishedParams{})
 			require.NoError(t, err)
 			require.Len(t, views, 3)
 		},
@@ -79,8 +78,8 @@ func TestJobViewStillCarriesNoArgs(t *testing.T) {
 	}
 
 	// QueryJobs lists each job's metadata beside its view, and never its args.
-	for _, stmt := range captureSQL(t, db, func(db *gorm.DB) {
-		page, err := QueryJobs(ctx, execOf(db), JobQuery{})
+	for _, stmt := range captureSQL(t, db, func(db Executor) {
+		page, err := QueryJobs(ctx, db, JobQuery{})
 		require.NoError(t, err)
 		require.Len(t, page.Items, 4)
 	}) {
@@ -93,14 +92,14 @@ func TestJobViewStillCarriesNoArgs(t *testing.T) {
 
 // storedArgs reads a job's args as the database renders them, the bytes a read
 // of the column returns.
-func storedArgs(t *testing.T, db *gorm.DB, id string) string {
+func storedArgs(t *testing.T, db Executor, id string) string {
 	t.Helper()
 	expr := "CAST(args AS TEXT)"
-	if db.Name() == "postgres" {
+	if dialectOf(db) == DialectPostgres {
 		expr = "args::text"
 	}
 	var out string
-	require.NoError(t, db.Raw("SELECT "+expr+" FROM jobs WHERE id = ?", id).Scan(&out).Error)
+	require.NoError(t, db.QueryRow(context.Background(), "SELECT "+expr+" FROM jobs WHERE id = $1", id).Scan(&out))
 	require.NotEmpty(t, out)
 	return out
 }
@@ -110,7 +109,7 @@ func storedArgs(t *testing.T, db *gorm.DB, id string) string {
 func claimAndStart(t *testing.T, ctx context.Context, d Driver, queue string) (RawJob, string) { //nolint:revive // testing.T-first helper convention
 	t.Helper()
 	raw := claimOneFrom(t, d, ctx, queue)
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, raw, time.Now(), "local", "exec"))
 	return raw, runID
 }
@@ -125,14 +124,14 @@ func getJobDetailSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		ctx := context.Background()
 		d := driverForTest(t, db)
-		id, err := Enqueue(ctx, NewClient(execOf(db)), "detail.full", []byte(`{"id": 9007199254740993}`), InsertOpts{
+		id, err := Enqueue(ctx, NewClient(db), "detail.full", []byte(`{"id": 9007199254740993}`), InsertOpts{
 			Queue: "detail", Tags: []string{"a"}, Metadata: map[string]any{"source": "test"}, RequestID: "req-1",
 			UniqueKey: "uk-1", UniqueActiveKey: "uak-1", Timeout: 30 * time.Second,
 		})
 		require.NoError(t, err)
 		_, runID := claimAndStart(t, ctx, d, "detail")
 
-		got, err := GetJob(ctx, execOf(db), id)
+		got, err := GetJob(ctx, db, id)
 		require.NoError(t, err)
 		stored := storedArgs(t, db, id)
 		assert.Equal(t, stored, string(got.Args), "args are returned exactly as stored")
@@ -164,10 +163,10 @@ func getJobDetailSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		db := open(t)
 		ctx := context.Background()
-		id, err := Enqueue(ctx, NewClient(execOf(db)), "detail.fresh", []byte(`{}`), InsertOpts{})
+		id, err := Enqueue(ctx, NewClient(db), "detail.fresh", []byte(`{}`), InsertOpts{})
 		require.NoError(t, err)
 
-		got, err := GetJob(ctx, execOf(db), id)
+		got, err := GetJob(ctx, db, id)
 		require.NoError(t, err)
 		assert.Nil(t, got.LatestRun)
 		assert.False(t, got.CancelPending)
@@ -183,17 +182,17 @@ func getJobDetailSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		db := open(t)
 		ctx := context.Background()
-		id, err := Enqueue(ctx, NewClient(execOf(db)), "detail.bare", []byte(`{}`), InsertOpts{RequestID: "req-gone"})
+		id, err := Enqueue(ctx, NewClient(db), "detail.bare", []byte(`{}`), InsertOpts{RequestID: "req-gone"})
 		require.NoError(t, err)
-		if db.Name() == "postgres" {
+		if dialectOf(db) == DialectPostgres {
 			// A host's schema may allow a NULL metadata.
-			require.NoError(t, db.Exec(`ALTER TABLE jobs ALTER COLUMN metadata DROP NOT NULL`).Error)
-			require.NoError(t, db.Exec(`UPDATE jobs SET metadata = NULL WHERE id = ?`, id).Error)
+			mustExec(t, db, `ALTER TABLE jobs ALTER COLUMN metadata DROP NOT NULL`)
+			mustExec(t, db, `UPDATE jobs SET metadata = NULL WHERE id = $1`, id)
 		} else {
-			require.NoError(t, db.Exec(`UPDATE jobs SET metadata = '' WHERE id = ?`, id).Error)
+			mustExec(t, db, `UPDATE jobs SET metadata = '' WHERE id = $1`, id)
 		}
 
-		got, err := GetJob(ctx, execOf(db), id)
+		got, err := GetJob(ctx, db, id)
 		require.NoError(t, err)
 		assert.Equal(t, `{}`, string(got.Metadata))
 	})
@@ -213,7 +212,7 @@ func getJobDetailSuite(t *testing.T, open dbOpener) {
 			},
 		}, nil)
 
-		got, err := GetJob(ctx, execOf(db), parent.ID)
+		got, err := GetJob(ctx, db, parent.ID)
 		require.NoError(t, err)
 		require.NotNil(t, got.Barrier, "a declared barrier that has not fired")
 		assert.Equal(t, "detail.cont", got.Barrier.Kind)
@@ -223,14 +222,13 @@ func getJobDetailSuite(t *testing.T, open dbOpener) {
 		assert.JSONEq(t, `{"x":1}`, string(got.Barrier.Args))
 
 		finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "children"), Result{}, nil)
-		got, err = GetJob(ctx, execOf(db), parent.ID)
+		got, err = GetJob(ctx, db, parent.ID)
 		require.NoError(t, err)
 		assert.Nil(t, got.Barrier, "a fired barrier is cleared")
 
 		// A spec that does not decode reads as the barrier's kind alone.
-		require.NoError(t, db.Exec(`UPDATE jobs SET barrier_kind = 'detail.cont', barrier_spec = '[1]' WHERE id = ?`,
-			parent.ID).Error)
-		got, err = GetJob(ctx, execOf(db), parent.ID)
+		mustExec(t, db, `UPDATE jobs SET barrier_kind = 'detail.cont', barrier_spec = '[1]' WHERE id = $1`, parent.ID)
+		got, err = GetJob(ctx, db, parent.ID)
 		require.NoError(t, err)
 		assert.Equal(t, &BarrierView{Kind: "detail.cont"}, got.Barrier)
 	})
@@ -239,13 +237,13 @@ func getJobDetailSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		db := open(t)
 		ctx := context.Background()
-		_, err := GetJob(ctx, execOf(db), "no-such-job")
+		_, err := GetJob(ctx, db, "no-such-job")
 		require.ErrorIs(t, err, ErrJobNotFound)
 
-		id, err := Enqueue(ctx, NewClient(execOf(db)), "detail.deleted", []byte(`{}`), InsertOpts{})
+		id, err := Enqueue(ctx, NewClient(db), "detail.deleted", []byte(`{}`), InsertOpts{})
 		require.NoError(t, err)
-		require.NoError(t, db.Delete(&jobRow{ID: id}).Error)
-		_, err = GetJobWithOptions(ctx, execOf(db), id, GetJobOpts{MaxArgsBytes: -1})
+		softDeleteJob(t, db, id)
+		_, err = GetJobWithOptions(ctx, db, id, GetJobOpts{MaxArgsBytes: -1})
 		require.ErrorIs(t, err, ErrJobNotFound)
 	})
 }
@@ -267,16 +265,16 @@ func bigArgs(n int) []byte {
 // oversizedArgsSuite proves GetJob measures args in SQL and leaves a payload past
 // its bound in the database: the statement it ran, re-run as captured, returns no
 // args at all.
-func oversizedArgsSuite(t *testing.T, db *gorm.DB) {
+func oversizedArgsSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
-	id, err := Enqueue(ctx, NewClient(execOf(db)), "detail.big", bigArgs(2<<20), InsertOpts{})
+	id, err := Enqueue(ctx, NewClient(db), "detail.big", bigArgs(2<<20), InsertOpts{})
 	require.NoError(t, err)
 	stored := storedArgs(t, db, id)
 
 	var got JobDetail
-	stmts := captureSQL(t, db, func(db *gorm.DB) {
-		got, err = GetJob(ctx, execOf(db), id)
+	stmts := captureSQL(t, db, func(db Executor) {
+		got, err = GetJob(ctx, db, id)
 		require.NoError(t, err)
 	})
 	assert.Nil(t, got.Args, "a payload past the default bound is not loaded")
@@ -290,26 +288,37 @@ func oversizedArgsSuite(t *testing.T, db *gorm.DB) {
 		}
 	}
 	require.NotEmpty(t, read, "GetJob's statement measures args: %v", stmts)
-	var rows []map[string]any
-	require.NoError(t, db.Raw(read).Scan(&rows).Error)
+	// The statement's own args and args_bytes columns, read by name.
+	reread, err := db.Query(ctx, `SELECT args, args_bytes FROM (`+read+`) AS captured`)
+	require.NoError(t, err, "the statement selects an args column")
+	type capturedRow struct {
+		args      any
+		argsBytes int64
+	}
+	var rows []capturedRow
+	for reread.Next() {
+		var r capturedRow
+		require.NoError(t, reread.Scan(&r.args, &r.argsBytes))
+		rows = append(rows, r)
+	}
+	require.NoError(t, reread.Err())
+	require.NoError(t, reread.Close())
 	require.Len(t, rows, 1)
-	args, ok := rows[0]["args"]
-	require.True(t, ok, "the statement selects an args column")
-	assert.Nil(t, args, "the payload never left the database")
-	assert.EqualValues(t, len(stored), rows[0]["args_bytes"])
+	assert.Nil(t, rows[0].args, "the payload never left the database")
+	assert.EqualValues(t, len(stored), rows[0].argsBytes)
 
-	got, err = GetJobWithOptions(ctx, execOf(db), id, GetJobOpts{MaxArgsBytes: len(stored)})
+	got, err = GetJobWithOptions(ctx, db, id, GetJobOpts{MaxArgsBytes: len(stored)})
 	require.NoError(t, err)
 	assert.Equal(t, stored, string(got.Args), "a bound equal to the payload's length loads it")
 	assert.False(t, got.ArgsOmitted)
 
-	got, err = GetJobWithOptions(ctx, execOf(db), id, GetJobOpts{MaxArgsBytes: len(stored) - 1})
+	got, err = GetJobWithOptions(ctx, db, id, GetJobOpts{MaxArgsBytes: len(stored) - 1})
 	require.NoError(t, err)
 	assert.Nil(t, got.Args, "one byte less leaves it")
 	assert.True(t, got.ArgsOmitted)
 	assert.Equal(t, len(stored), got.ArgsBytes)
 
-	got, err = GetJobWithOptions(ctx, execOf(db), id, GetJobOpts{MaxArgsBytes: -1})
+	got, err = GetJobWithOptions(ctx, db, id, GetJobOpts{MaxArgsBytes: -1})
 	require.NoError(t, err)
 	assert.Equal(t, stored, string(got.Args), "a negative bound loads args whatever their size")
 	assert.False(t, got.ArgsOmitted)
@@ -331,12 +340,12 @@ func TestGetJobReportsACancelPendingOnACancelledRunningJob(t *testing.T) {
 	ctx := context.Background()
 	d := driverForTest(t, db)
 
-	id, err := Enqueue(ctx, NewClient(execOf(db)), "detail.cancel", []byte(`{}`), InsertOpts{Queue: "cancel"})
+	id, err := Enqueue(ctx, NewClient(db), "detail.cancel", []byte(`{}`), InsertOpts{Queue: "cancel"})
 	require.NoError(t, err)
 	raw, runID := claimAndStart(t, ctx, d, "cancel")
-	require.NoError(t, CancelJob(ctx, execOf(db), id))
+	require.NoError(t, CancelJob(ctx, db, id))
 
-	got, err := GetJob(ctx, execOf(db), id)
+	got, err := GetJob(ctx, db, id)
 	require.NoError(t, err)
 	assert.Equal(t, string(StateCancelled), got.State)
 	require.NotNil(t, got.LatestRun)
@@ -346,15 +355,15 @@ func TestGetJobReportsACancelPendingOnACancelledRunningJob(t *testing.T) {
 	out, err := d.Finalize(ctx, raw, runID, Result{}, nil, time.Now())
 	require.NoError(t, err)
 	require.True(t, out.Superseded, "the cancel took the claim")
-	got, err = GetJob(ctx, execOf(db), id)
+	got, err = GetJob(ctx, db, id)
 	require.NoError(t, err)
 	assert.Equal(t, string(StateCancelled), got.State)
 	assert.False(t, got.CancelPending, "the attempt finalized")
 
-	early, err := Enqueue(ctx, NewClient(execOf(db)), "detail.cancel", []byte(`{}`), InsertOpts{Queue: "never"})
+	early, err := Enqueue(ctx, NewClient(db), "detail.cancel", []byte(`{}`), InsertOpts{Queue: "never"})
 	require.NoError(t, err)
-	require.NoError(t, CancelJob(ctx, execOf(db), early))
-	got, err = GetJob(ctx, execOf(db), early)
+	require.NoError(t, CancelJob(ctx, db, early))
+	got, err = GetJob(ctx, db, early)
 	require.NoError(t, err)
 	assert.Nil(t, got.LatestRun)
 	assert.False(t, got.CancelPending, "a job cancelled before any claim has no attempt to wait on")

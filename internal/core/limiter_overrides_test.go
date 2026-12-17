@@ -7,10 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // limiterBase is the fixed instant the limiter-override tests start from.
@@ -20,31 +19,28 @@ var limiterBase = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 
 // atLimiterTime is a context whose clock reads limiterBase plus d.
 func atLimiterTime(d time.Duration) context.Context {
-	return clockCtx(context.Background(), models.NewFixedClock(limiterBase.Add(d)))
+	return clockCtx(context.Background(), clock.NewFixedClock(limiterBase.Add(d)))
 }
 
 // newTestDBLimiter builds a DBLimiter, failing the test on a refused config.
-func newTestDBLimiter(t *testing.T, db *gorm.DB, cfg DBLimiterConfig) *DBLimiter {
+func newTestDBLimiter(t *testing.T, db Executor, cfg DBLimiterConfig) *DBLimiter {
 	t.Helper()
-	l, err := NewDBLimiter(execOf(db), cfg)
+	l, err := NewDBLimiter(db, cfg)
 	require.NoError(t, err)
 	return l
 }
 
 // heldPermits sums the permits resource's holds take, expired or not.
-func heldPermits(t *testing.T, db *gorm.DB, resource string) int64 {
+func heldPermits(t *testing.T, db Executor, resource string) int64 {
 	t.Helper()
-	var held int64
-	require.NoError(t, db.Model(&limiterHoldRow{}).Where("resource = ?", resource).
-		Select("COALESCE(SUM(n), 0)").Scan(&held).Error)
-	return held
+	return queryInt(t, db, `SELECT COALESCE(SUM(n), 0) FROM limiter_holds WHERE resource = $1`, resource)
 }
 
 // limiterOverrideSuite proves each override replaces its configured value on
 // the next Acquire: a lower concurrency cap, which never revokes a hold; a
 // lower rate and burst; and, cleared, the configured values again. db carries
 // the current schema.
-func limiterOverrideSuite(t *testing.T, db *gorm.DB) {
+func limiterOverrideSuite(t *testing.T, db Executor) {
 	t.Helper()
 	two, one := 2, 1
 
@@ -53,14 +49,14 @@ func limiterOverrideSuite(t *testing.T, db *gorm.DB) {
 	seed, err := capped.Acquire(atLimiterTime(0), "r", 1)
 	require.NoError(t, err)
 	capped.Release(atLimiterTime(0), seed)
-	require.NoError(t, SetLimiterBudget(atLimiterTime(0), execOf(db), "r", LimiterBudget{MaxConcurrent: &two}))
+	require.NoError(t, SetLimiterBudget(atLimiterTime(0), db, "r", LimiterBudget{MaxConcurrent: &two}))
 	g, err := capped.Acquire(atLimiterTime(0), "r", 4)
 	require.NoError(t, err)
 	assert.Equal(t, 2, g.N, "the override caps the next Acquire")
 
 	// Lowered below what is held: nothing new until holds fall below it, and the
 	// two held permits stay held.
-	require.NoError(t, SetLimiterBudget(atLimiterTime(0), execOf(db), "r", LimiterBudget{MaxConcurrent: &one}))
+	require.NoError(t, SetLimiterBudget(atLimiterTime(0), db, "r", LimiterBudget{MaxConcurrent: &one}))
 	denied, err := capped.Acquire(atLimiterTime(0), "r", 1)
 	require.NoError(t, err)
 	assert.Zero(t, denied.N, "a cap below what is held grants nothing")
@@ -72,7 +68,7 @@ func limiterOverrideSuite(t *testing.T, db *gorm.DB) {
 	capped.Release(atLimiterTime(0), after)
 
 	// Cleared: the configured cap applies on the next Acquire.
-	require.NoError(t, SetLimiterBudget(atLimiterTime(0), execOf(db), "r", LimiterBudget{}))
+	require.NoError(t, SetLimiterBudget(atLimiterTime(0), db, "r", LimiterBudget{}))
 	cleared, err := capped.Acquire(atLimiterTime(0), "r", 4)
 	require.NoError(t, err)
 	assert.Equal(t, 4, cleared.N, "the configured cap is back")
@@ -82,7 +78,7 @@ func limiterOverrideSuite(t *testing.T, db *gorm.DB) {
 	first, err := rated.Acquire(atLimiterTime(0), "rated", 1)
 	require.NoError(t, err)
 	require.Equal(t, 1, first.N)
-	require.NoError(t, SetLimiterBudget(atLimiterTime(0), execOf(db), "rated", LimiterBudget{Rate: &two, Burst: &two}))
+	require.NoError(t, SetLimiterBudget(atLimiterTime(0), db, "rated", LimiterBudget{Rate: &two, Burst: &two}))
 	g, err = rated.Acquire(atLimiterTime(time.Second), "rated", 10)
 	require.NoError(t, err)
 	assert.Equal(t, 2, g.N, "a second later the lower rate and burst grant 2, where 10 would have been granted")
@@ -107,7 +103,7 @@ func TestALimiterOverrideAppliesOnTheNextAcquire(t *testing.T) {
 		g, err := noInterval.Acquire(atLimiterTime(0), "no-interval", 1)
 		require.NoError(t, err)
 		noInterval.Release(atLimiterTime(0), g)
-		require.NoError(t, SetLimiterBudget(atLimiterTime(0), execOf(db), "no-interval", LimiterBudget{Rate: &one}))
+		require.NoError(t, SetLimiterBudget(atLimiterTime(0), db, "no-interval", LimiterBudget{Rate: &one}))
 		g, err = noInterval.Acquire(atLimiterTime(0), "no-interval", 3)
 		require.NoError(t, err)
 		assert.Equal(t, 3, g.N, "without an Interval a rate override is not applied")
@@ -116,7 +112,7 @@ func TestALimiterOverrideAppliesOnTheNextAcquire(t *testing.T) {
 		noTTL := newTestDBLimiter(t, db, DBLimiterConfig{Rate: 5, Interval: time.Second})
 		_, err = noTTL.Acquire(atLimiterTime(0), "no-ttl", 1)
 		require.NoError(t, err)
-		require.NoError(t, SetLimiterBudget(atLimiterTime(0), execOf(db), "no-ttl", LimiterBudget{MaxConcurrent: &one}))
+		require.NoError(t, SetLimiterBudget(atLimiterTime(0), db, "no-ttl", LimiterBudget{MaxConcurrent: &one}))
 		g, err = noTTL.Acquire(atLimiterTime(time.Minute), "no-ttl", 5)
 		require.NoError(t, err)
 		assert.Equal(t, 5, g.N, "without a HoldTTL a concurrency override is not applied")
@@ -132,7 +128,7 @@ func TestALimiterOverrideAppliesOnTheNextAcquire(t *testing.T) {
 		g, err := uncapped.Acquire(atLimiterTime(0), "ttl-only", 5)
 		require.NoError(t, err)
 		assert.Equal(t, 5, g.N, "uncapped, it grants the ask")
-		require.NoError(t, SetLimiterBudget(atLimiterTime(0), execOf(db), "ttl-only", LimiterBudget{MaxConcurrent: &two}))
+		require.NoError(t, SetLimiterBudget(atLimiterTime(0), db, "ttl-only", LimiterBudget{MaxConcurrent: &two}))
 		g, err = uncapped.Acquire(atLimiterTime(0), "ttl-only", 5)
 		require.NoError(t, err)
 		assert.Equal(t, 2, g.N, "the override turns the concurrency cap on")
@@ -175,13 +171,13 @@ func TestSetLimiterBudgetRefusesBadInputBeforeWriting(t *testing.T) {
 			"actor.type",
 		},
 	} {
-		err := SetLimiterBudget(tc.ctx, execOf(db), tc.resource, tc.budget)
+		err := SetLimiterBudget(tc.ctx, db, tc.resource, tc.budget)
 		var verr *ValidationError
 		require.ErrorAs(t, err, &verr, tc.name)
 		assert.Equal(t, tc.field, verr.Field, tc.name)
 	}
 
-	infos, err := ListLimiters(atLimiterTime(0), execOf(db))
+	infos, err := ListLimiters(atLimiterTime(0), db)
 	require.NoError(t, err)
 	require.Len(t, infos, 1, "no refusal created a bucket")
 	assert.Equal(t, LimiterBudget{}, infos[0].Overrides, "and none wrote an override")
@@ -189,9 +185,9 @@ func TestSetLimiterBudgetRefusesBadInputBeforeWriting(t *testing.T) {
 }
 
 // auditEntriesFor reads target's control history.
-func auditEntriesFor(t *testing.T, db *gorm.DB, target AuditTarget, id string) []AuditEntry {
+func auditEntriesFor(t *testing.T, db Executor, target AuditTarget, id string) []AuditEntry {
 	t.Helper()
-	page, err := ListAudit(context.Background(), execOf(db), ListAuditParams{TargetType: target, TargetID: id})
+	page, err := ListAudit(context.Background(), db, ListAuditParams{TargetType: target, TargetID: id})
 	require.NoError(t, err)
 	return page.Entries
 }
@@ -208,7 +204,7 @@ func TestSetLimiterBudgetRecordsOneEntryPerChange(t *testing.T) {
 	operator := WithActor(atLimiterTime(0), Actor{Type: ActorUser, ID: "operator", Reason: "the vendor throttles us"})
 	two, five := 2, 5
 
-	require.NoError(t, SetLimiterBudget(operator, execOf(db), "vendor", LimiterBudget{MaxConcurrent: &two}))
+	require.NoError(t, SetLimiterBudget(operator, db, "vendor", LimiterBudget{MaxConcurrent: &two}))
 	entries := auditEntriesFor(t, db, AuditTargetLimiter, "vendor")
 	require.Len(t, entries, 1)
 	assert.Equal(t, AuditLimitsSet, entries[0].Action)
@@ -216,10 +212,10 @@ func TestSetLimiterBudgetRecordsOneEntryPerChange(t *testing.T) {
 	assert.Equal(t, "the vendor throttles us", entries[0].Actor.Reason)
 	assert.JSONEq(t, `{"from":{},"to":{"max_concurrent":2}}`, string(entries[0].Details))
 
-	require.NoError(t, SetLimiterBudget(operator, execOf(db), "vendor", LimiterBudget{MaxConcurrent: &two}))
+	require.NoError(t, SetLimiterBudget(operator, db, "vendor", LimiterBudget{MaxConcurrent: &two}))
 	assert.Len(t, auditEntriesFor(t, db, AuditTargetLimiter, "vendor"), 1, "the same budget again records nothing")
 
-	require.NoError(t, SetLimiterBudget(operator, execOf(db), "vendor", LimiterBudget{Rate: &five}))
+	require.NoError(t, SetLimiterBudget(operator, db, "vendor", LimiterBudget{Rate: &five}))
 	entries = auditEntriesFor(t, db, AuditTargetLimiter, "vendor")
 	require.Len(t, entries, 2)
 	var details map[string]json.RawMessage
@@ -229,9 +225,9 @@ func TestSetLimiterBudgetRecordsOneEntryPerChange(t *testing.T) {
 
 	errHook := errors.New("the host's audit log is down")
 	failing := WithAuditHook(operator, func(context.Context, Executor, []AuditEntry) error { return errHook })
-	err = SetLimiterBudget(failing, execOf(db), "vendor", LimiterBudget{})
+	err = SetLimiterBudget(failing, db, "vendor", LimiterBudget{})
 	require.ErrorIs(t, err, errHook)
-	infos, err := ListLimiters(atLimiterTime(0), execOf(db))
+	infos, err := ListLimiters(atLimiterTime(0), db)
 	require.NoError(t, err)
 	require.Len(t, infos, 1)
 	require.NotNil(t, infos[0].Overrides.Rate, "the failed hook rolled the change back")
@@ -251,10 +247,10 @@ func TestListLimitersReportsTheOverrides(t *testing.T) {
 		limiter.Release(atLimiterTime(0), g)
 	}
 	two, three, seven := 2, 3, 7
-	require.NoError(t, SetLimiterBudget(atLimiterTime(0), execOf(db), "r",
+	require.NoError(t, SetLimiterBudget(atLimiterTime(0), db, "r",
 		LimiterBudget{MaxConcurrent: &two, Rate: &three, Burst: &seven}))
 
-	infos, err := ListLimiters(atLimiterTime(0), execOf(db))
+	infos, err := ListLimiters(atLimiterTime(0), db)
 	require.NoError(t, err)
 	require.Len(t, infos, 2)
 	assert.Equal(t, "other", infos[0].Resource)

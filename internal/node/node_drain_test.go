@@ -64,7 +64,7 @@ func TestNodeAwaitDrainDrainsEachRunnerBeforeReturning(t *testing.T) {
 	node, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(db, reg)}})
 	require.NoError(t, err)
 
-	id, err := core.Insert(context.Background(), core.NewClient(ft.ExecutorOf(db)), nodeDrainArgs{}, core.InsertOpts{})
+	id, err := core.Insert(context.Background(), core.NewClient(db), nodeDrainArgs{}, core.InsertOpts{})
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -114,7 +114,7 @@ func TestNodeDrainTimeoutWarningNamesTheInFlightCount(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = core.Insert(context.Background(), core.NewClient(ft.ExecutorOf(db)), blockingArgs{}, core.InsertOpts{})
+	_, err = core.Insert(context.Background(), core.NewClient(db), blockingArgs{}, core.InsertOpts{})
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())

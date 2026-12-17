@@ -4,7 +4,6 @@ package core
 
 import (
 	"context"
-	"database/sql"
 	"regexp"
 	"strings"
 	"sync"
@@ -12,12 +11,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestInsertCollisionNamesTheHolderPostgres names every kind of holder on
-// PostgreSQL, where the soft-deleted holder proves the read is Unscoped against
-// the real partial indexes.
+// PostgreSQL, where the soft-deleted holder proves the read includes
+// soft-deleted jobs against the real partial indexes.
 func TestInsertCollisionNamesTheHolderPostgres(t *testing.T) {
 	t.Parallel()
 	assertCollisionNamesTheHolder(t, NewPostgresIsolatedDB(t))
@@ -65,10 +63,8 @@ func TestInsertUniqueKeyRaceNamesTheWinnerPostgres(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := NewPostgresIsolatedDB(t)
-			sqlDB, err := db.DB()
-			require.NoError(t, err)
-			sqlDB.SetMaxOpenConns(20)
-			c := NewClient(execOf(db))
+			db.sql.SetMaxOpenConns(20)
+			c := NewClient(db)
 			ctx := context.Background()
 
 			ids := make([]string, racers)
@@ -84,9 +80,9 @@ func TestInsertUniqueKeyRaceNamesTheWinnerPostgres(t *testing.T) {
 						ids[i], errs[i] = Enqueue(ctx, c, "race", []byte(`{}`), tc.opts)
 						return
 					}
-					txErr := db.Transaction(func(tx *gorm.DB) error {
+					txErr := inTx(context.Background(), db, func(tx Executor) error {
 						opts := tc.opts
-						opts.Exec = execOf(tx)
+						opts.Exec = tx
 						ids[i], errs[i] = Enqueue(ctx, c, "race", []byte(`{}`), opts)
 						return nil
 					})
@@ -126,7 +122,7 @@ func TestInsertUniqueKeyRaceNamesTheWinnerPostgres(t *testing.T) {
 // string parameters, passed to EXECUTE as literals. Sequential scans are switched
 // off so that, on a fixture this small, a usable index is always the one chosen:
 // an index the plan does not name is an index the planner could not prove usable.
-func postgresGenericPlan(t *testing.T, db *gorm.DB, query string, vars []any) string {
+func postgresGenericPlan(t *testing.T, db Executor, query string, vars []any) string {
 	t.Helper()
 	args := make([]string, len(vars))
 	for i, v := range vars {
@@ -135,17 +131,18 @@ func postgresGenericPlan(t *testing.T, db *gorm.DB, query string, vars []any) st
 		args[i] = "'" + strings.ReplaceAll(s, "'", "''") + "'"
 	}
 	var plan strings.Builder
-	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+	ctx := context.Background()
+	require.NoError(t, inTx(ctx, db, func(tx Executor) error {
 		for _, stmt := range []string{
 			"SET LOCAL plan_cache_mode = force_generic_plan",
 			"SET LOCAL enable_seqscan = off",
 			"PREPARE holder_read AS " + query,
 		} {
-			if err := tx.Exec(stmt).Error; err != nil {
+			if _, err := tx.Exec(ctx, stmt); err != nil {
 				return err
 			}
 		}
-		rows, err := tx.Raw("EXPLAIN (COSTS OFF) EXECUTE holder_read(" + strings.Join(args, ", ") + ")").Rows()
+		rows, err := tx.Query(ctx, "EXPLAIN (COSTS OFF) EXECUTE holder_read("+strings.Join(args, ", ")+")")
 		if err != nil {
 			return err
 		}
@@ -160,7 +157,8 @@ func postgresGenericPlan(t *testing.T, db *gorm.DB, query string, vars []any) st
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		return tx.Exec("DEALLOCATE holder_read").Error
+		_, err = tx.Exec(ctx, "DEALLOCATE holder_read")
+		return err
 	}))
 	return plan.String()
 }
@@ -195,39 +193,44 @@ func TestHolderReadReachesTheUniqueIndexesPostgres(t *testing.T) {
 // snapshot sees the holder, so it gets the collision, named, and commits.
 func TestInsertTxCollisionUnderRepeatableReadPostgres(t *testing.T) {
 	t.Parallel()
-	repeatableRead := &sql.TxOptions{Isolation: sql.LevelRepeatableRead}
+	const repeatableRead = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
 
 	for _, tc := range keyCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			db := NewPostgresIsolatedDB(t)
-			c := NewClient(execOf(db))
+			c := NewClient(db)
 			ctx := context.Background()
 			opts := tc.opts("rr")
 
 			// The first attempt takes its snapshot, then the holder commits.
-			tx := db.Begin(repeatableRead)
-			require.NoError(t, tx.Error)
+			tx, err := db.Begin(ctx)
+			require.NoError(t, err)
+			_, err = tx.Exec(ctx, repeatableRead)
+			require.NoError(t, err)
 			var n int64
-			require.NoError(t, tx.Model(&jobRow{}).Count(&n).Error)
+			require.NoError(t, tx.QueryRow(ctx, "SELECT count(*) FROM jobs WHERE deleted_at IS NULL").Scan(&n))
 			holder, err := Enqueue(ctx, c, "holder", []byte(`{}`), opts)
 			require.NoError(t, err)
 
 			txOpts := opts
-			txOpts.Exec = execOf(tx)
+			txOpts.Exec = tx
 			_, err = Enqueue(ctx, c, "dup", []byte(`{}`), txOpts)
 			require.ErrorContains(t, err, "(SQLSTATE 40001)", "a serialization failure, not a collision")
 			assert.NotErrorIs(t, err, ErrAlreadyEnqueued)
-			require.NoError(t, tx.Rollback().Error)
+			require.NoError(t, tx.Rollback(ctx))
 
 			// The retry sees the holder.
 			var collision error
-			require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-				txOpts.Exec = execOf(tx)
+			require.NoError(t, inTx(ctx, db, func(tx Executor) error {
+				if _, e := tx.Exec(ctx, repeatableRead); e != nil {
+					return e
+				}
+				txOpts.Exec = tx
 				_, collision = Enqueue(ctx, c, "dup", []byte(`{}`), txOpts)
-				_, e := Enqueue(ctx, c, "after", []byte(`{}`), InsertOpts{Exec: execOf(tx)})
+				_, e := Enqueue(ctx, c, "after", []byte(`{}`), InsertOpts{Exec: tx})
 				return e
-			}, repeatableRead), "the retried transaction commits")
+			}), "the retried transaction commits")
 			requireHolder(t, collision, holder, tc.key("rr"))
 		})
 	}

@@ -70,11 +70,11 @@ func TestStatsGroupedByQueueSumToTheTotal(t *testing.T) {
 	ctx := context.Background()
 	window := StatsParams{From: hourAt(rollupBase, 0), To: hourAt(rollupBase, 4)}
 
-	byKind, err := Stats(ctx, execOf(db), window)
+	byKind, err := Stats(ctx, db, window)
 	require.NoError(t, err)
 	explicit := window
 	explicit.GroupBy = StatsByKind
-	same, err := Stats(ctx, execOf(db), explicit)
+	same, err := Stats(ctx, db, explicit)
 	require.NoError(t, err)
 	assert.Equal(t, byKind, same, "GroupBy zero is StatsByKind")
 	require.Len(t, byKind.Kinds, 2)
@@ -84,7 +84,7 @@ func TestStatsGroupedByQueueSumToTheTotal(t *testing.T) {
 
 	byQueueParams := window
 	byQueueParams.GroupBy = StatsByQueue
-	byQueue, err := Stats(ctx, execOf(db), byQueueParams)
+	byQueue, err := Stats(ctx, db, byQueueParams)
 	require.NoError(t, err)
 	require.Len(t, byQueue.Kinds, 2)
 	assert.Equal(t, "bulk", byQueue.Kinds[0].Queue, "sorted by queue")
@@ -99,7 +99,7 @@ func TestStatsGroupedByQueueSumToTheTotal(t *testing.T) {
 
 	pairParams := window
 	pairParams.GroupBy = StatsByKindQueue
-	pairs, err := Stats(ctx, execOf(db), pairParams)
+	pairs, err := Stats(ctx, db, pairParams)
 	require.NoError(t, err)
 	var keys [][2]string
 	for _, p := range pairs.Kinds {
@@ -117,7 +117,7 @@ func TestStatsGroupedByQueueSumToTheTotal(t *testing.T) {
 	// A queue filter narrows a grouping to that queue.
 	filtered := byQueueParams
 	filtered.Queue = "bulk"
-	one, err := Stats(ctx, execOf(db), filtered)
+	one, err := Stats(ctx, db, filtered)
 	require.NoError(t, err)
 	require.Len(t, one.Kinds, 1)
 	assert.Equal(t, byQueue.Kinds[0], one.Kinds[0])
@@ -128,7 +128,7 @@ func TestStatsGroupedByQueueSumToTheTotal(t *testing.T) {
 // would fail differently.
 func TestStatsRefusesAnUnknownGroupBy(t *testing.T) {
 	t.Parallel()
-	_, err := Stats(context.Background(), execOf(newBareSQLite(t)), StatsParams{
+	_, err := Stats(context.Background(), newBareSQLite(t), StatsParams{
 		From: rollupBase, To: rollupBase.Add(time.Hour), GroupBy: "lane",
 	})
 	require.ErrorIs(t, err, ErrValidation)

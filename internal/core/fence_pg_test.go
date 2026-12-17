@@ -17,7 +17,7 @@ import (
 // proven on SQLite proves nothing about the statement that runs in production.
 func TestFenceClaimStampsATokenPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
-	d := NewPostgresDriver(execOf(db))
+	d := NewPostgresDriver(db)
 	ctx := context.Background()
 
 	ids := seedClaimable(t, db, 3)

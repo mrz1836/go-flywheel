@@ -6,12 +6,9 @@ import (
 	"slices"
 	"sync"
 	"testing"
-
-	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
-// hookPool is a GORM connection pool over a *sql.DB that records the plain
+// hookPool is a connection pool over a *sql.DB that records the plain
 // statements the runtime sends through it, and can fail its queries. A
 // transaction it begins is the *sql.DB's own, so statements inside one pass it
 // by: on InsertMany's default path it sees the holder reads, which run after each
@@ -58,16 +55,12 @@ func (p *hookPool) QueryRowContext(ctx context.Context, query string, args ...an
 	return p.DB.QueryRowContext(ctx, query, args...)
 }
 
-// withHookPool returns a handle on db whose connection pool is a hookPool over
-// db's own *sql.DB, failing queries with onQuery when it is set.
-func withHookPool(t *testing.T, db *gorm.DB, onQuery func(query string) error) (*gorm.DB, *hookPool) {
+// withHookPool returns an executor on a hookPool over db's own *sql.DB,
+// failing queries with onQuery when it is set.
+func withHookPool(t *testing.T, db Executor, onQuery func(query string) error) (Executor, *hookPool) {
 	t.Helper()
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	pool := &hookPool{DB: sqlDB, onQuery: onQuery}
-	hooked := db.WithContext(context.Background())
-	hooked.Statement.ConnPool = pool
-	return hooked, pool
+	pool := &hookPool{DB: sqlDBOf(t, db), onQuery: onQuery}
+	return WrapSQL(pool, WithDialect(dialectOf(db))), pool
 }
 
 // hookExecutor decorates an Executor so a test can fail or observe the statements

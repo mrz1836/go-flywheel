@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"strings"
@@ -11,7 +12,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 var (
@@ -102,20 +102,22 @@ func (w *snoozeWorker) Work(_ context.Context, _ *Job[snoozeArgs]) (Result, erro
 }
 
 // jobState reads the state column for jobID — a small helper since the
-// runner tests assert lifecycle terminations.
-func jobState(t *testing.T, db *gorm.DB, jobID string) string {
+// runner tests assert lifecycle terminations. A missing job reads as the empty
+// state.
+func jobState(t *testing.T, db Executor, jobID string) string {
 	t.Helper()
 	var s string
-	require.NoError(t, db.Table("jobs").Select("state").Where("id = ?", jobID).Scan(&s).Error)
+	err := db.QueryRow(context.Background(), `SELECT state FROM jobs WHERE id = $1`, jobID).Scan(&s)
+	if !errors.Is(err, sql.ErrNoRows) {
+		require.NoError(t, err)
+	}
 	return s
 }
 
 // runCount returns how many job_runs rows exist for jobID.
-func runCount(t *testing.T, db *gorm.DB, jobID string) int64 {
+func runCount(t *testing.T, db Executor, jobID string) int64 {
 	t.Helper()
-	var n int64
-	require.NoError(t, db.Table("job_runs").Where("job_id = ?", jobID).Count(&n).Error)
-	return n
+	return countRows(t, db, "job_runs WHERE job_id = $1", jobID)
 }
 
 func TestRunnerSuccessfulJobReachesSucceededState(t *testing.T) {
@@ -126,7 +128,7 @@ func TestRunnerSuccessfulJobReachesSucceededState(t *testing.T) {
 	Register(reg, w)
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(execOf(db)), successArgs{V: "ok"}, InsertOpts{})
+	id, err := Insert(context.Background(), NewClient(db), successArgs{V: "ok"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
@@ -144,7 +146,7 @@ func TestRunnerTransientErrorRetriesThenSucceeds(t *testing.T) {
 	Register(reg, w)
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(execOf(db)), retryArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(context.Background(), NewClient(db), retryArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
@@ -162,7 +164,7 @@ func TestRunnerPermanentErrorDiscardsImmediately(t *testing.T) {
 	Register(reg, w)
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(execOf(db)), permanentArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(context.Background(), NewClient(db), permanentArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
@@ -179,7 +181,7 @@ func TestRunnerExceedsMaxAttemptsDiscards(t *testing.T) {
 	Register(reg, w)
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(execOf(db)),
+	id, err := Insert(context.Background(), NewClient(db),
 		retryArgs{V: "x"}, InsertOpts{MaxAttempts: 3})
 	require.NoError(t, err)
 
@@ -197,7 +199,7 @@ func TestRunnerPanicRecoveryClassifiesAsTransientByDefault(t *testing.T) {
 	Register(reg, w)
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(execOf(db)), panicArgs{V: "x"}, InsertOpts{})
+	id, err := Insert(context.Background(), NewClient(db), panicArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
@@ -215,7 +217,7 @@ func TestRunnerSnoozeReschedulesWithoutConsumingAttempt(t *testing.T) {
 	Register(reg, w)
 	r := newRunner(t, db, reg)
 
-	id, err := Insert(context.Background(), NewClient(execOf(db)), snoozeArgs{V: "x"}, InsertOpts{MaxAttempts: 2})
+	id, err := Insert(context.Background(), NewClient(db), snoozeArgs{V: "x"}, InsertOpts{MaxAttempts: 2})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
@@ -224,7 +226,7 @@ func TestRunnerSnoozeReschedulesWithoutConsumingAttempt(t *testing.T) {
 	assert.EqualValues(t, 2, w.calls.Load(), "first snooze + second success")
 	// MaxAttempts was 2; the snooze raised it to 3, so the success on attempt 2 fits.
 	var maxAttempts int
-	require.NoError(t, db.Table("jobs").Select("max_attempts").Where("id = ?", id).Scan(&maxAttempts).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT max_attempts FROM jobs WHERE id = $1`, id).Scan(&maxAttempts))
 	assert.Equal(t, 3, maxAttempts, "snooze raises max_attempts by 1 to preserve retry headroom")
 }
 
@@ -245,7 +247,7 @@ func TestRunnerUnknownKindDiscardedAtOnceWithGraceDisabled(t *testing.T) {
 		c.Logger = slog.New(logs)
 	})
 
-	id, err := Insert(context.Background(), NewClient(execOf(db)), successArgs{V: "orphan"}, InsertOpts{})
+	id, err := Insert(context.Background(), NewClient(db), successArgs{V: "orphan"}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, context.Background(), r)
@@ -270,7 +272,7 @@ func TestRunnerCtxCancelStopsRunUntilIdle(t *testing.T) {
 
 	// Enqueue one job with ScheduleAt in the far future so it never claims.
 	future := time.Now().Add(time.Hour)
-	_, err := Insert(context.Background(), NewClient(execOf(db)), successArgs{V: "later"},
+	_, err := Insert(context.Background(), NewClient(db), successArgs{V: "later"},
 		InsertOpts{ScheduleAt: &future})
 	require.NoError(t, err)
 
@@ -288,8 +290,8 @@ func TestRunnerSqliteDriverRejectsConcurrencyGreaterThanOne(t *testing.T) {
 	Register(reg, &successWorker{})
 
 	_, err := NewRunner(RunnerConfig{
-		DB:            execOf(db),
-		Driver:        NewSQLiteDriver(execOf(db)),
+		DB:            db,
+		Driver:        NewSQLiteDriver(db),
 		Registry:      reg,
 		Queues:        []string{"default"},
 		ExecutorClass: "local",

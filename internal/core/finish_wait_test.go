@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -49,7 +49,7 @@ func (d unscheduledDriver) Dequeue(
 func runFinishWaitJob(t *testing.T, wrap func(Driver) Driver) (FinishEvent, JobRunView) {
 	t.Helper()
 	db := newDB(t)
-	clk := models.NewSimulatedClock(finishWaitT0)
+	clk := clock.NewSimulatedClock(finishWaitT0)
 	ctx := clockCtx(context.Background(), clk)
 
 	reg := NewRegistry()
@@ -60,7 +60,7 @@ func runFinishWaitJob(t *testing.T, wrap func(Driver) Driver) (FinishEvent, JobR
 		cfg.Observer = obs
 	})
 
-	id, err := Insert(ctx, NewClient(execOf(db)), finishWaitArgs{}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(db), finishWaitArgs{}, InsertOpts{})
 	require.NoError(t, err)
 	clk.Advance(3 * time.Second)
 	n, err := r.pollOnce(ctx)

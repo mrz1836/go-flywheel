@@ -142,7 +142,7 @@ func newPoolRunner(t testing.TB, d Driver, w *peakWorker, concurrency, batch int
 	reg := NewRegistry()
 	Register(reg, w)
 	r, err := NewRunner(RunnerConfig{
-		DB:             execOf(newDB(t)),
+		DB:             newDB(t),
 		Driver:         d,
 		Registry:       reg,
 		Queues:         []string{"default"},
@@ -484,7 +484,7 @@ func TestRunUntilIdleDoesNotReturnWhileAJobIsStillRunning(t *testing.T) {
 	// where the worker's counter is only incremented once the worker body has
 	// been entered — a marker that arrives too late to catch the window.
 	var busyAtCount, counts atomic.Int32
-	hookStatements(t, gormOf(r.cfg.DB), stmtHook{before: func(_ context.Context, query string, _ []any) error {
+	hookStatements(t, r.cfg.DB, stmtHook{before: func(_ context.Context, query string, _ []any) error {
 		if strings.HasPrefix(normalizeSQL(query), pendingCountPrefix) {
 			counts.Add(1)
 			if n := r.pool.inFlight(); n > 0 {
@@ -602,8 +602,8 @@ func TestNewRunnerRejectsSQLiteConcurrencyRegardlessOfClaimBatchSize(t *testing.
 			t.Parallel()
 			db := newDB(t)
 			_, err := NewRunner(RunnerConfig{
-				DB:             execOf(db),
-				Driver:         NewSQLiteDriver(execOf(db)),
+				DB:             db,
+				Driver:         NewSQLiteDriver(db),
 				Registry:       NewRegistry(),
 				Queues:         []string{"default"},
 				Concurrency:    2,

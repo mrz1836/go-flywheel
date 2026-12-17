@@ -25,11 +25,12 @@ func TestGetJobLeavesOversizedArgsInTheDatabasePostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	oversizedArgsSuite(t, db)
 
-	id, err := Enqueue(context.Background(), NewClient(execOf(db)), "detail.measured", bigArgs(4096), InsertOpts{})
+	id, err := Enqueue(context.Background(), NewClient(db), "detail.measured", bigArgs(4096), InsertOpts{})
 	require.NoError(t, err)
 	var octets int
-	require.NoError(t, db.Raw(`SELECT octet_length(args::text) FROM jobs WHERE id = ?`, id).Scan(&octets).Error)
-	got, err := GetJob(context.Background(), execOf(db), id)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT octet_length(args::text) FROM jobs WHERE id = $1`, id).
+		Scan(&octets))
+	got, err := GetJob(context.Background(), db, id)
 	require.NoError(t, err)
 	assert.Equal(t, octets, got.ArgsBytes)
 }

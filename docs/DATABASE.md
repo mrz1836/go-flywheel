@@ -673,7 +673,9 @@ func TestMyAdapter(t *testing.T) {
 
 The suite package imports only the standard library, `flywheel` and testify. Your factory opens the database
 with your own driver, migrates it, and builds the `Client` on an executor; the suite writes through your
-adapter and reads back through it.
+adapter and reads back through it. [`flywheeltest`](../flywheeltest) can hand the factory a fresh database to
+open: `NewSQLDB` a migrated in-memory SQLite `*sql.DB`, and, under the `integration` build tag,
+`NewPostgresIsolatedDSN` the DSN of a migrated PostgreSQL schema of its own.
 
 On SQLite, each time a statement binds reaches your adapter as text the runtime already formatted
 ([Time](#time)), and an unset one as `nil`. Pass the values to your driver as they are: the stored text is

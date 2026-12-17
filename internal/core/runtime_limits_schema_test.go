@@ -7,7 +7,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // progressAndLimitColumns are the columns that carry an attempt's progress, a
@@ -25,10 +24,11 @@ var progressAndLimitColumns = []SchemaDrift{
 
 // dropColumns drops each named column from a schema Migrate installed, as a
 // database the previous release installed lacks them.
-func dropColumns(t *testing.T, db *gorm.DB, cols ...SchemaDrift) {
+func dropColumns(t *testing.T, db Executor, cols ...SchemaDrift) {
 	t.Helper()
 	for _, col := range cols {
-		require.NoError(t, db.Exec("ALTER TABLE "+col.Table+" DROP COLUMN "+col.Column).Error, "drop %s", col)
+		_, err := db.Exec(context.Background(), "ALTER TABLE "+col.Table+" DROP COLUMN "+col.Column)
+		require.NoError(t, err, "drop %s", col)
 	}
 }
 
@@ -42,11 +42,11 @@ func TestTheRuntimeRefusesASchemaWithoutTheProgressAndLimitColumns(t *testing.T)
 	t.Run("a migrated schema carries every column", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		drift, err := InspectSchema(context.Background(), execOf(db))
+		drift, err := InspectSchema(context.Background(), db)
 		require.NoError(t, err)
 		assert.Empty(t, drift)
 		for _, col := range progressAndLimitColumns {
-			assert.True(t, db.Migrator().HasColumn(col.Table, col.Column), "%s exists", col)
+			assert.True(t, catalogHasColumn(t, db, col.Table, col.Column), "%s exists", col)
 		}
 	})
 
@@ -55,7 +55,7 @@ func TestTheRuntimeRefusesASchemaWithoutTheProgressAndLimitColumns(t *testing.T)
 		db := newDB(t)
 		dropColumns(t, db, SchemaDrift{Table: "job_runs", Column: "progress"})
 		ctx := context.Background()
-		id, err := Enqueue(ctx, NewClient(execOf(db)), "stats.write", []byte(`{}`), InsertOpts{})
+		id, err := Enqueue(ctx, NewClient(db), "stats.write", []byte(`{}`), InsertOpts{})
 		require.NoError(t, err)
 
 		err = rwRunner(t, db, NewRegistry(), func(c *RunnerConfig) { c.QueueStateRefresh = -1 }).RunUntilIdle(ctx)
@@ -72,7 +72,7 @@ func TestTheRuntimeRefusesASchemaWithoutTheProgressAndLimitColumns(t *testing.T)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		err := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db))}).Run(ctx)
+		err := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db)}).Run(ctx)
 		require.ErrorIs(t, err, ErrSchemaOutdated)
 		assert.Contains(t, err.Error(), "job_runs.progress_at", "its lease sweep writes job_runs")
 		assert.NoError(t, ctx.Err(), "it stopped at once, before any activity")
@@ -92,7 +92,7 @@ func TestTheRuntimeRefusesASchemaWithoutTheProgressAndLimitColumns(t *testing.T)
 		t.Parallel()
 		db := newDB(t)
 		dropColumns(t, db, SchemaDrift{Table: "limiter_buckets", Column: "max_concurrent_override"})
-		limiter, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 2, HoldTTL: time.Minute})
+		limiter, err := NewDBLimiter(db, DBLimiterConfig{MaxConcurrent: 2, HoldTTL: time.Minute})
 		require.NoError(t, err)
 
 		err = rwRunner(t, db, NewRegistry(), func(c *RunnerConfig) {
@@ -111,7 +111,7 @@ func TestTheRuntimeRefusesASchemaWithoutTheProgressAndLimitColumns(t *testing.T)
 		reg := NewRegistry()
 		Register[statsWriteArgs](reg, statsWriteWorker{})
 		ctx := context.Background()
-		_, err := Insert(ctx, NewClient(execOf(db)), statsWriteArgs{}, InsertOpts{})
+		_, err := Insert(ctx, NewClient(db), statsWriteArgs{}, InsertOpts{})
 		require.NoError(t, err)
 
 		r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.QueueStateRefresh = -1 })

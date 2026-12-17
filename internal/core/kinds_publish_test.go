@@ -7,10 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // rewordedWorker is describedWorker as a later release declares it: the same
@@ -21,7 +20,7 @@ func (rewordedWorker) Description() string { return "Send the welcome email, in 
 
 // publishedAt returns ctx carrying a fixed clock at at.
 func publishedAt(ctx context.Context, at time.Time) context.Context {
-	return clockCtx(ctx, models.NewFixedClock(at))
+	return clockCtx(ctx, clock.NewFixedClock(at))
 }
 
 // assertSameInstant asserts want and got are the same instant, whatever zone the
@@ -36,14 +35,14 @@ func assertSameInstant(t testing.TB, want, got time.Time, msg string) {
 // republished kind takes the new metadata, publisher, and publish time and keeps
 // its first publish time, and a kind the later release does not register keeps
 // its row as it was.
-func publishKindsSuite(t *testing.T, db *gorm.DB) {
+func publishKindsSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	t1 := time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)
 	t2 := t1.Add(36 * time.Hour)
 
-	require.NoError(t, PublishKinds(publishedAt(ctx, t1), execOf(db), catalogRegistry()))
-	records, err := ListKinds(ctx, execOf(db))
+	require.NoError(t, PublishKinds(publishedAt(ctx, t1), db, catalogRegistry()))
+	records, err := ListKinds(ctx, db)
 	require.NoError(t, err)
 	require.Len(t, records, 2)
 	for i, info := range catalogRegistry().Kinds() {
@@ -66,8 +65,8 @@ func publishKindsSuite(t *testing.T, db *gorm.DB) {
 
 	later := NewRegistry()
 	Register(later, rewordedWorker{})
-	require.NoError(t, PublishKindsWithOptions(publishedAt(ctx, t2), execOf(db), later, PublishKindsOpts{Publisher: "worker-v2"}))
-	records, err = ListKinds(ctx, execOf(db))
+	require.NoError(t, PublishKindsWithOptions(publishedAt(ctx, t2), db, later, PublishKindsOpts{Publisher: "worker-v2"}))
+	records, err = ListKinds(ctx, db)
 	require.NoError(t, err)
 	require.Len(t, records, 2, "a republish never deletes a kind")
 
@@ -100,14 +99,14 @@ func TestPublishKindsNeverDeletesAKind(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 	t1 := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
-	require.NoError(t, PublishKindsWithOptions(publishedAt(ctx, t1), execOf(db), catalogRegistry(), PublishKindsOpts{Publisher: "v1"}))
+	require.NoError(t, PublishKindsWithOptions(publishedAt(ctx, t1), db, catalogRegistry(), PublishKindsOpts{Publisher: "v1"}))
 
 	only := NewRegistry()
 	Register(only, describedWorker{})
-	require.NoError(t, PublishKindsWithOptions(publishedAt(ctx, t1.Add(time.Hour)), execOf(db), only, PublishKindsOpts{Publisher: "v2"}))
-	require.NoError(t, PublishKinds(publishedAt(ctx, t1.Add(2*time.Hour)), execOf(db), NewRegistry()))
+	require.NoError(t, PublishKindsWithOptions(publishedAt(ctx, t1.Add(time.Hour)), db, only, PublishKindsOpts{Publisher: "v2"}))
+	require.NoError(t, PublishKinds(publishedAt(ctx, t1.Add(2*time.Hour)), db, NewRegistry()))
 
-	records, err := ListKinds(ctx, execOf(db))
+	records, err := ListKinds(ctx, db)
 	require.NoError(t, err)
 	require.Len(t, records, 2)
 	assert.Equal(t, "report.daily", records[1].Kind)
@@ -116,7 +115,7 @@ func TestPublishKindsNeverDeletesAKind(t *testing.T) {
 	assert.Equal(t, "v2", records[0].PublishedBy)
 
 	require.Error(t, PublishKinds(ctx, nil, catalogRegistry()), "a nil database is refused")
-	require.Error(t, PublishKinds(ctx, execOf(db), nil), "a nil registry is refused")
+	require.Error(t, PublishKinds(ctx, db, nil), "a nil registry is refused")
 }
 
 // numberedWorker is a worker whose kind is set per value, so one type
@@ -139,9 +138,9 @@ func TestListKindsReturnsEveryKindSortedByKind(t *testing.T) {
 	for i := total - 1; i >= 0; i-- {
 		Register(reg, numberedWorker{kind: fmt.Sprintf("catalog.kind_%03d", i)})
 	}
-	require.NoError(t, PublishKinds(ctx, execOf(db), reg))
+	require.NoError(t, PublishKinds(ctx, db, reg))
 
-	records, err := ListKinds(ctx, execOf(db))
+	records, err := ListKinds(ctx, db)
 	require.NoError(t, err)
 	require.Len(t, records, total, "every kind, past MaxReadLimit")
 	for i, rec := range records {
@@ -160,15 +159,15 @@ func TestListKindsReturnsEveryKindSortedByKind(t *testing.T) {
 func TestTheRuntimeStartsWithoutTheKindTable(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	require.NoError(t, db.Exec("DROP TABLE job_kinds").Error)
+	mustExec(t, db, "DROP TABLE job_kinds")
 	ctx := context.Background()
 
 	reg := NewRegistry()
 	Register[statsWriteArgs](reg, statsWriteWorker{})
-	id, err := Insert(ctx, NewClient(execOf(db)), statsWriteArgs{}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(db), statsWriteArgs{}, InsertOpts{})
 	require.NoError(t, err)
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: driverForTest(t, db), Registry: reg, Queues: []string{defaultQueue}, ClaimAnyClass: true,
+		DB: db, Driver: driverForTest(t, db), Registry: reg, Queues: []string{defaultQueue}, ClaimAnyClass: true,
 	})
 	require.NoError(t, err)
 	require.NoError(t, r.RunUntilIdle(ctx), "a Runner starts")
@@ -177,16 +176,16 @@ func TestTheRuntimeStartsWithoutTheKindTable(t *testing.T) {
 	runFor, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer cancel()
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db), StatsRollupInterval: time.Minute,
+		DB: db, Client: NewClient(db), Driver: driverForTest(t, db), StatsRollupInterval: time.Minute,
 	})
 	err = s.Run(runFor)
 	require.ErrorIs(t, err, context.DeadlineExceeded, "a Scheduler with the stats on runs until its context ends")
 	require.NotErrorIs(t, err, ErrSchemaOutdated)
 
-	err = PublishKinds(ctx, execOf(db), catalogRegistry())
+	err = PublishKinds(ctx, db, catalogRegistry())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "job_kinds", "a publish names the missing table")
-	_, err = ListKinds(ctx, execOf(db))
+	_, err = ListKinds(ctx, db)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "job_kinds", "and so does a read")
 }

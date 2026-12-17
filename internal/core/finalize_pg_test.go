@@ -18,7 +18,7 @@ import (
 func TestFinalizeChunksLargeFollowUpFanOutPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	d := baseDriver{db: execOf(db)}
+	d := baseDriver{db: db}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -33,12 +33,11 @@ func TestFinalizeChunksLargeFollowUpFanOutPostgres(t *testing.T) {
 	require.NoError(t, finalizeErr)
 	assert.Equal(t, n, out.EnqueuedChildren, "every child is enqueued and counted exactly")
 
-	var children int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	children := countRows(t, db, "jobs WHERE kind = $1", "child")
 	assert.EqualValues(t, n, children)
 
 	var enqueued int
-	require.NoError(t, db.Table("job_runs").Select("enqueued_children").Where("id = ?", runID).Scan(&enqueued).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT enqueued_children FROM job_runs WHERE id = $1`, runID).Scan(&enqueued))
 	assert.Equal(t, n, enqueued, "the audit row records the exact fan-out")
 }
 
@@ -48,7 +47,7 @@ func TestFinalizeChunksLargeFollowUpFanOutPostgres(t *testing.T) {
 func TestFinalizeFailsLoudlyOverFollowUpLimitPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	d := baseDriver{db: execOf(db), opts: DriverOpts{FollowUpLimit: 3}}
+	d := baseDriver{db: db, opts: DriverOpts{FollowUpLimit: 3}}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -62,13 +61,12 @@ func TestFinalizeFailsLoudlyOverFollowUpLimitPostgres(t *testing.T) {
 	require.ErrorIs(t, finalizeErr, ErrFollowUpLimit)
 	assert.Zero(t, out.EnqueuedChildren)
 
-	var children int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	children := countRows(t, db, "jobs WHERE kind = $1", "child")
 	assert.Zero(t, children, "nothing is enqueued when the fan-out exceeds the limit")
 	assert.Equal(t, string(StateRunning), jobState(t, db, raw.ID), "the state advance rolled back with the fan-out")
 
 	var outcome string
-	require.NoError(t, db.Table("job_runs").Select("outcome").Where("id = ?", runID).Scan(&outcome).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT outcome FROM job_runs WHERE id = $1`, runID).Scan(&outcome))
 	assert.Equal(t, string(OutcomeStarted), outcome, "the run row was not advanced")
 }
 
@@ -78,11 +76,11 @@ func TestFinalizeFailsLoudlyOverFollowUpLimitPostgres(t *testing.T) {
 func TestFinalizeSkipsCollidingFollowUpPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	d := baseDriver{db: execOf(db)}
+	d := baseDriver{db: db}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
-	_, err := Enqueue(ctx, NewClient(execOf(db)), "child", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
+	_, err := Enqueue(ctx, NewClient(db), "child", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
 	require.NoError(t, err)
 
 	raw, runID := seedRunningJob(t, db, d, "job-collide", now)
@@ -96,7 +94,6 @@ func TestFinalizeSkipsCollidingFollowUpPostgres(t *testing.T) {
 	require.NoError(t, finalizeErr)
 	assert.Equal(t, 2, out.EnqueuedChildren, "the colliding child is skipped, not counted, not fatal")
 
-	var children int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	children := countRows(t, db, "jobs WHERE kind = $1", "child")
 	assert.EqualValues(t, 3, children, "the pre-existing child plus the two that landed")
 }

@@ -16,7 +16,6 @@ import (
 	"github.com/mrz1836/go-flywheel/internal/crashtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // Which id a worker sends as the provider's idempotency key.
@@ -103,7 +102,7 @@ func registerChargeScenario() {
 		}
 		reg := flywheel.NewRegistry()
 		flywheel.Register(reg, chargeWorker{hold: true})
-		node, err := newCrashNode(db, reg)
+		node, err := newCrashNode(flywheel.WrapSQL(db), reg)
 		if err != nil {
 			return err
 		}
@@ -114,19 +113,19 @@ func registerChargeScenario() {
 // killAfterTheEffect kills a runner between the provider call and the finalize
 // and lets a second attempt finish the job, keying the call on keyMode. It
 // returns what the provider saw and the job's runs.
-func killAfterTheEffect(t *testing.T, db *gorm.DB, dsn, keyMode string) (requests, applied int, runIDs []string) {
+func killAfterTheEffect(t *testing.T, db flywheel.Executor, dsn, keyMode string) (requests, applied int, runIDs []string) {
 	t.Helper()
 	ctx := context.Background()
 	p, url := newProvider(t)
 
-	id, err := flywheel.Insert(ctx, flywheel.NewClient(flywheeltest.ExecutorOf(db)), chargeArgs{URL: url, Key: keyMode}, flywheel.InsertOpts{})
+	id, err := flywheel.Insert(ctx, flywheel.NewClient(db), chargeArgs{URL: url, Key: keyMode}, flywheel.InsertOpts{})
 	require.NoError(t, err)
 
 	child := crashtest.Start(t, "charge-then-hold", crashtest.Input{"dsn": dsn})
 	child.WaitFor(t, "called", crashStartTimeout)
 	child.Kill(t)
 
-	sched, err := newCrashScheduler(db, flywheel.NewClient(flywheeltest.ExecutorOf(db)))
+	sched, err := newCrashScheduler(db, flywheel.NewClient(db))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		n, sweepErr := sched.Sweep(ctx)
@@ -149,7 +148,7 @@ func killAfterTheEffect(t *testing.T, db *gorm.DB, dsn, keyMode string) (request
 	})
 	flywheeltest.WaitForJobState(t, db, id, string(flywheel.StateSucceeded), 30*time.Second)
 
-	runs, err := flywheel.ListRuns(ctx, flywheeltest.ExecutorOf(db), id, flywheel.ListRunsParams{})
+	runs, err := flywheel.ListRuns(ctx, db, id, flywheel.ListRunsParams{})
 	require.NoError(t, err)
 	for _, r := range runs {
 		runIDs = append(runIDs, r.ID)
@@ -159,7 +158,7 @@ func killAfterTheEffect(t *testing.T, db *gorm.DB, dsn, keyMode string) (request
 }
 
 // effectKeyAcrossACrash is the proof both dialects share.
-func effectKeyAcrossACrash(t *testing.T, newDB func(t *testing.T) (*gorm.DB, string)) {
+func effectKeyAcrossACrash(t *testing.T, newDB func(t *testing.T) (flywheel.Executor, string)) {
 	t.Helper()
 	t.Run("keyed on RunID applies the effect twice", func(t *testing.T) {
 		t.Parallel()
@@ -184,17 +183,5 @@ func effectKeyAcrossACrash(t *testing.T, newDB func(t *testing.T) (*gorm.DB, str
 // which parent and child share.
 func TestEffectKeyIsStableAcrossAttempts(t *testing.T) {
 	t.Parallel()
-	effectKeyAcrossACrash(t, func(t *testing.T) (*gorm.DB, string) {
-		t.Helper()
-		dsn := "file:" + t.TempDir() + "/flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
-		db, err := openCrashDB(dsn)
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			if sqlDB, derr := db.DB(); derr == nil {
-				_ = sqlDB.Close()
-			}
-		})
-		require.NoError(t, flywheel.Migrate(flywheeltest.ExecutorOf(db)))
-		return db, dsn
-	})
+	effectKeyAcrossACrash(t, newCrashWALFile)
 }

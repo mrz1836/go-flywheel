@@ -2,7 +2,6 @@ package executortest_test
 
 import (
 	"context"
-	"database/sql"
 	"go/parser"
 	"go/token"
 	"os"
@@ -16,104 +15,51 @@ import (
 	"github.com/mrz1836/go-flywheel/flywheeltest/executortest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
-// openDB opens a fresh, migrated GORM handle on one database.
-type openDB func(t *testing.T) *gorm.DB
-
-// withIndexes opens a database with open and installs every runtime index on it.
-func withIndexes(t *testing.T, open openDB) *gorm.DB {
+// withIndexes installs every runtime index on ex and returns it.
+func withIndexes(t *testing.T, ex flywheel.Executor) flywheel.Executor {
 	t.Helper()
-	db := open(t)
-	require.NoError(t, flywheel.InstallIndexes(context.Background(), flywheeltest.ExecutorOf(db)))
-	return db
+	require.NoError(t, flywheel.InstallIndexes(context.Background(), ex))
+	return ex
 }
 
-// sqlFactory runs the database/sql adapter: WrapSQL over the database's
-// *sql.DB, which begins its own transactions.
-func sqlFactory(open openDB) executortest.Factory {
+// dialectOf returns the dialect ex reports.
+func dialectOf(t *testing.T, ex flywheel.Executor) flywheel.Dialect {
+	t.Helper()
+	p, ok := ex.(flywheel.DialectProvider)
+	require.Truef(t, ok, "%T reports no dialect", ex)
+	return p.Dialect()
+}
+
+// executorFactory runs the executor open returns, as it is: the suite reads and
+// the runtime writes through it, and it begins its own transactions.
+func executorFactory(open func(t *testing.T) flywheel.Executor) executortest.Factory {
 	return func(t *testing.T) executortest.DB {
-		db := withIndexes(t, open)
-		sqlDB, err := db.DB()
-		require.NoError(t, err)
+		ex := withIndexes(t, open(t))
 		return executortest.DB{
-			Dialect: flywheel.DialectOfDB(sqlDB),
-			Client:  flywheel.NewClient(flywheeltest.ExecutorOf(db)),
-			Pool:    executortest.Handle{Exec: flywheel.WrapSQL(sqlDB)},
+			Dialect: dialectOf(t, ex),
+			Client:  flywheel.NewClient(ex),
+			Pool:    executortest.Handle{Exec: ex},
 		}
 	}
 }
 
-// gormBinder routes the runtime's writes to a GORM handle the way a GORM host
-// does: an insert or a batch on the handle's transaction through its wrapped
-// connection, and, on the pool, through the Client's connection. A seed always
-// goes through the handle's executor, as SeedRun's database.
-type gormBinder struct {
-	db   *gorm.DB
-	pool bool
-}
+// sqliteSQL opens the database/sql adapter on a migrated in-memory SQLite
+// database: WrapSQL over its *sql.DB, which begins its own transactions.
+func sqliteSQL(t *testing.T) flywheel.Executor { return flywheel.WrapSQL(flywheeltest.NewSQLDB(t)) }
 
-// BindInsert implements executortest.Binder.
-func (b gormBinder) BindInsert(opts *flywheel.InsertOpts) {
-	if !b.pool {
-		opts.Exec = flywheeltest.ExecutorOf(b.db)
-	}
-}
-
-// BindBatch implements executortest.Binder.
-func (b gormBinder) BindBatch(opts *flywheel.BatchOpts) {
-	if !b.pool {
-		opts.Exec = flywheeltest.ExecutorOf(b.db)
-	}
-}
-
-// BindSeed implements executortest.Binder: a seed's database is the handle's
-// executor, so there is nothing to set.
-func (gormBinder) BindSeed(*flywheel.RunSeed) {}
-
-// gormFactory runs GORM: the runtime's writes go through the handle's wrapped
-// connection, and the suite reads through the same connection or transaction
-// with WrapSQL.
-func gormFactory(open openDB) executortest.Factory {
-	return func(t *testing.T) executortest.DB {
-		db := withIndexes(t, open)
-		sqlDB, err := db.DB()
-		require.NoError(t, err)
-		dialect := flywheel.DialectOfDB(sqlDB)
-		return executortest.DB{
-			Dialect: dialect,
-			Client:  flywheel.NewClient(flywheeltest.ExecutorOf(db)),
-			Pool:    executortest.Handle{Exec: flywheel.WrapSQL(sqlDB), Bind: gormBinder{db: db, pool: true}},
-			Begin: func(t *testing.T) executortest.Tx {
-				tx := db.Begin()
-				require.NoError(t, tx.Error)
-				sqlTx, ok := tx.Statement.ConnPool.(*sql.Tx)
-				require.Truef(t, ok, "a GORM transaction's connection pool is a *sql.Tx, got %T", tx.Statement.ConnPool)
-				return executortest.Tx{
-					Handle: executortest.Handle{
-						Exec: flywheel.WrapSQL(sqlTx, flywheel.WithDialect(dialect)),
-						Bind: gormBinder{db: tx},
-					},
-					Commit:   func(context.Context) error { return tx.Commit().Error },
-					Rollback: func(context.Context) error { return tx.Rollback().Error },
-				}
-			},
-		}
-	}
-}
-
-// newSQLite opens a migrated in-memory SQLite database.
-func newSQLite(t *testing.T) *gorm.DB { return flywheeltest.NewDB(t) }
+// sqliteExecutor opens the executor flywheeltest.NewDB returns.
+func sqliteExecutor(t *testing.T) flywheel.Executor { return flywheeltest.NewDB(t) }
 
 func TestExecutorConformanceSQL(t *testing.T) {
 	t.Parallel()
-	executortest.Run(t, sqlFactory(newSQLite))
+	executortest.Run(t, executorFactory(sqliteSQL))
 }
 
-func TestExecutorConformanceGORM(t *testing.T) {
+func TestExecutorConformanceFlywheeltest(t *testing.T) {
 	t.Parallel()
-	executortest.Run(t, gormFactory(newSQLite))
+	executortest.Run(t, executorFactory(sqliteExecutor))
 }
 
 // TestPackageImportsNoDriverOrGORM holds the suite to its promise: a test that

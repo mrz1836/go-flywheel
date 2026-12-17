@@ -20,9 +20,9 @@ func TestRunLogsRequireTheirTable(t *testing.T) {
 	t.Run("a migrated schema carries the table and its index", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		assert.True(t, db.Migrator().HasTable("job_run_logs"))
+		assert.True(t, countRows(t, db, "sqlite_master WHERE type = 'table' AND name = $1", "job_run_logs") > 0)
 		assert.True(t, sqliteHasIndex(t, db, "job_run_logs_job"))
-		set, err := IndexSet(db.Name())
+		set, err := IndexSet(string(dialectOf(db)))
 		require.NoError(t, err)
 		require.NotEmpty(t, set)
 		last := set[len(set)-1]
@@ -34,9 +34,9 @@ func TestRunLogsRequireTheirTable(t *testing.T) {
 	t.Run("a Runner capturing logs needs the table", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		require.NoError(t, db.Exec("DROP TABLE job_run_logs").Error)
+		mustExec(t, db, "DROP TABLE job_run_logs")
 		ctx := context.Background()
-		id, err := Enqueue(ctx, NewClient(execOf(db)), "stats.write", []byte(`{}`), InsertOpts{})
+		id, err := Enqueue(ctx, NewClient(db), "stats.write", []byte(`{}`), InsertOpts{})
 		require.NoError(t, err)
 
 		err = rwRunner(t, db, NewRegistry(), func(c *RunnerConfig) {
@@ -51,12 +51,12 @@ func TestRunLogsRequireTheirTable(t *testing.T) {
 	t.Run("a Scheduler with retention needs the table", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		require.NoError(t, db.Exec("DROP TABLE job_run_logs").Error)
+		mustExec(t, db, "DROP TABLE job_run_logs")
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
 		err := newSchedulerCfg(t, SchedulerConfig{
-			DB: execOf(db), Client: NewClient(execOf(db)), RetentionMaxAge: 30 * 24 * time.Hour,
+			DB: db, Client: NewClient(db), RetentionMaxAge: 30 * 24 * time.Hour,
 		}).Run(ctx)
 		require.ErrorIs(t, err, ErrSchemaOutdated)
 		assert.Contains(t, err.Error(), "job_run_logs (table)", "its retention deletes a job's lines with its runs")
@@ -66,16 +66,16 @@ func TestRunLogsRequireTheirTable(t *testing.T) {
 	t.Run("a Runner without capture and a Scheduler without retention start", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		require.NoError(t, db.Exec("DROP TABLE job_run_logs").Error)
+		mustExec(t, db, "DROP TABLE job_run_logs")
 		reg := NewRegistry()
 		Register[statsWriteArgs](reg, statsWriteWorker{})
 		ctx := context.Background()
-		id, err := Insert(ctx, NewClient(execOf(db)), statsWriteArgs{}, InsertOpts{})
+		id, err := Insert(ctx, NewClient(db), statsWriteArgs{}, InsertOpts{})
 		require.NoError(t, err)
 
 		require.NoError(t, rwRunner(t, db, reg).RunUntilIdle(ctx), "no capture: the table is never written")
 		assert.Equal(t, string(StateSucceeded), jobState(t, db, id))
-		s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), AuditRetention: time.Hour})
+		s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), AuditRetention: time.Hour})
 		require.NoError(t, s.checkSchema(ctx), "no RetentionMaxAge: no job is deleted, so no line is either")
 	})
 }

@@ -10,7 +10,7 @@ import (
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -18,7 +18,7 @@ import (
 
 // atClock returns a context whose clock reads at.
 func atClock(at time.Time) context.Context {
-	return models.WithClock(context.Background(), models.NewFixedClock(at))
+	return clock.WithClock(context.Background(), clock.NewFixedClock(at))
 }
 
 // TestQueueGaugesSampleAtMostOncePerInterval proves the gauges cost one sample
@@ -88,14 +88,14 @@ func TestQueueGaugesReportTheSample(t *testing.T) {
 	t.Parallel()
 	db := flywheeltest.NewDB(t)
 	t0 := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
-	client := flywheel.NewClient(flywheeltest.ExecutorOf(db))
+	client := flywheel.NewClient(db)
 	later := t0.Add(time.Hour)
 	for _, opts := range []flywheel.InsertOpts{{}, {}, {ScheduleAt: &later}} {
 		enqueue(t, atClock(t0), client, "report", opts)
 	}
 	mp, reader := newMetrics(t)
 	registration, err := RegisterQueueGaugesWithOptions(func(ctx context.Context) (flywheel.QueueHealth, error) {
-		return flywheel.SampleQueueHealth(ctx, flywheeltest.ExecutorOf(db))
+		return flywheel.SampleQueueHealth(ctx, db)
 	}, QueueGaugeOpts{MeterProvider: mp})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = registration.Unregister() })

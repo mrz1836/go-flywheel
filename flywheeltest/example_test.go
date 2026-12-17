@@ -32,8 +32,8 @@ func TestExampleEnqueueAndWait(t *testing.T) {
 	// runner is the supported shape).
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
-			DB:            flywheeltest.ExecutorOf(db),
-			Driver:        flywheel.NewSQLiteDriver(flywheeltest.ExecutorOf(db)),
+			DB:            db,
+			Driver:        flywheel.NewSQLiteDriver(db),
 			Registry:      reg,
 			Queues:        []string{"default"},
 			ClaimAnyClass: true,
@@ -45,7 +45,7 @@ func TestExampleEnqueueAndWait(t *testing.T) {
 	// Enqueue one job through the public API.
 	id, err := flywheel.Insert(
 		context.Background(),
-		flywheel.NewClient(flywheeltest.ExecutorOf(db)),
+		flywheel.NewClient(db),
 		flywheeltest.SuccessArgs{V: "hello"},
 		flywheel.InsertOpts{},
 	)

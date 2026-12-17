@@ -25,7 +25,7 @@ func TestQueueHealthGaugesOmitSucceededJobs(t *testing.T) {
 	t.Parallel()
 	db := flywheeltest.NewDB(t)
 	ctx := context.Background()
-	client := flywheel.NewClient(flywheeltest.ExecutorOf(db))
+	client := flywheel.NewClient(db)
 
 	ids := make([]string, 3)
 	for i := range ids {
@@ -33,9 +33,10 @@ func TestQueueHealthGaugesOmitSucceededJobs(t *testing.T) {
 		require.NoError(t, err)
 		ids[i] = id
 	}
-	require.NoError(t, db.Exec(`UPDATE jobs SET state = 'succeeded' WHERE id IN (?, ?)`, ids[0], ids[1]).Error)
+	_, err := db.Exec(ctx, `UPDATE jobs SET state = 'succeeded' WHERE id IN ($1, $2)`, ids[0], ids[1])
+	require.NoError(t, err)
 
-	qh, err := flywheel.SampleQueueHealth(ctx, flywheeltest.ExecutorOf(db))
+	qh, err := flywheel.SampleQueueHealth(ctx, db)
 	require.NoError(t, err)
 	var out bytes.Buffer
 	require.NoError(t, observers.WritePrometheus(&out, observers.NewMemRecorder(), qh))

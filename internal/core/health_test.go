@@ -5,10 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // healthAnchor is the fixed clock instant the queue-health and failures tests
@@ -21,7 +20,7 @@ var healthAnchor = time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
 func ptrTime(t time.Time) *time.Time { return &t }
 
 // seedDiscarded seeds a terminal discarded job finalized at finalizedAt.
-func seedDiscarded(t *testing.T, db *gorm.DB, id string, finalizedAt time.Time, attempt int) {
+func seedDiscarded(t *testing.T, db Executor, id string, finalizedAt time.Time, attempt int) {
 	t.Helper()
 	seedJob(t, db, jobRow{
 		ID: id, Kind: "k", Queue: "default", State: string(StateDiscarded),
@@ -31,7 +30,7 @@ func seedDiscarded(t *testing.T, db *gorm.DB, id string, finalizedAt time.Time, 
 }
 
 // seedRunErr seeds a failed job_runs row carrying an error class and message.
-func seedRunErr(t *testing.T, db *gorm.DB, id, jobID string, attempt int, class ErrorClass, msg string) {
+func seedRunErr(t *testing.T, db Executor, id, jobID string, attempt int, class ErrorClass, msg string) {
 	t.Helper()
 	c := string(class)
 	m := msg
@@ -47,10 +46,10 @@ func seedRunErr(t *testing.T, db *gorm.DB, id, jobID string, attempt int, class 
 // in-flight, scheduled-ahead, and the oldest-ready lag — plus that a soft-deleted
 // job is excluded from all of them. Shared by the SQLite and Postgres suites so
 // both dialects prove the gauge.
-func assertQueueHealthSnapshot(t *testing.T, db *gorm.DB) {
+func assertQueueHealthSnapshot(t *testing.T, db Executor) {
 	t.Helper()
 	now := healthAnchor
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	// Ready: claimable and due. qh-ready-old is the oldest, so it sets the lag.
 	seedJob(t, db, jobRow{ID: "qh-ready-old", Kind: "k", State: string(StateAvailable), ScheduledAt: now.Add(-10 * time.Minute)})
@@ -65,9 +64,9 @@ func assertQueueHealthSnapshot(t *testing.T, db *gorm.DB) {
 	seedJob(t, db, jobRow{ID: "qh-discarded", Kind: "k", State: string(StateDiscarded), ScheduledAt: now.Add(-time.Hour)})
 	// Soft-deleted but otherwise the oldest ready job: must be excluded everywhere.
 	seedJob(t, db, jobRow{ID: "qh-deleted", Kind: "k", State: string(StateAvailable), ScheduledAt: now.Add(-2 * time.Hour)})
-	require.NoError(t, db.Where("id = ?", "qh-deleted").Delete(&jobRow{}).Error)
+	softDeleteJob(t, db, "qh-deleted")
 
-	qh, err := SampleQueueHealth(ctx, execOf(db))
+	qh, err := SampleQueueHealth(ctx, db)
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 2, qh.Ready, "two claimable-and-due jobs are ready")
@@ -91,12 +90,12 @@ func assertQueueHealthSnapshot(t *testing.T, db *gorm.DB) {
 }
 
 // assertQueueHealthEmpty asserts the zero-value snapshot of an empty queue.
-func assertQueueHealthEmpty(t *testing.T, db *gorm.DB) {
+func assertQueueHealthEmpty(t *testing.T, db Executor) {
 	t.Helper()
 	now := healthAnchor
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
-	qh, err := SampleQueueHealth(ctx, execOf(db))
+	qh, err := SampleQueueHealth(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, qh.CountsByState, "no states present on an empty queue")
 	assert.Zero(t, qh.Ready)
@@ -110,7 +109,7 @@ func assertQueueHealthEmpty(t *testing.T, db *gorm.DB) {
 // asserts RecentFailures returns only the in-window discarded jobs, newest first,
 // each carrying the error from its final attempt, with the limit honored. Shared
 // by the SQLite and Postgres suites.
-func assertRecentFailures(t *testing.T, db *gorm.DB) {
+func assertRecentFailures(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	now := healthAnchor
@@ -129,7 +128,7 @@ func assertRecentFailures(t *testing.T, db *gorm.DB) {
 	seedJob(t, db, jobRow{ID: "s1", Kind: "k", State: string(StateSucceeded), ScheduledAt: now, FinalizedAt: ptrTime(now.Add(-10 * time.Minute))})
 
 	since := now.Add(-24 * time.Hour)
-	fails, err := RecentFailures(ctx, execOf(db), RecentFailuresParams{Since: since, Limit: 50})
+	fails, err := RecentFailures(ctx, db, RecentFailuresParams{Since: since, Limit: 50})
 	require.NoError(t, err)
 	require.Len(t, fails, 2, "only the two in-window discarded jobs are returned")
 
@@ -146,7 +145,7 @@ func assertRecentFailures(t *testing.T, db *gorm.DB) {
 	assert.Equal(t, "boom final", fails[1].ErrorMessage)
 	assert.Equal(t, 2, fails[1].Attempt, "the attempt number is the final recorded attempt")
 
-	limited, err := RecentFailures(ctx, execOf(db), RecentFailuresParams{Since: since, Limit: 1})
+	limited, err := RecentFailures(ctx, db, RecentFailuresParams{Since: since, Limit: 1})
 	require.NoError(t, err)
 	require.Len(t, limited, 1, "the limit caps the page")
 	assert.Equal(t, "d2", limited[0].JobID, "the newest failure is kept under the limit")
@@ -155,7 +154,7 @@ func assertRecentFailures(t *testing.T, db *gorm.DB) {
 // seedQueueHealthOnTwoQueues seeds jobs in every state on two queues, mail and
 // bulk. bulk holds two of each live job to mail's one, and the older ready job,
 // so a sample that read the other queue too would show it in every figure.
-func seedQueueHealthOnTwoQueues(t *testing.T, db *gorm.DB, now time.Time) {
+func seedQueueHealthOnTwoQueues(t *testing.T, db Executor, now time.Time) {
 	t.Helper()
 	seed := func(id, queue string, state JobState, scheduledAt time.Time) {
 		seedJob(t, db, jobRow{ID: id, Kind: "k", Queue: queue, State: string(state), ScheduledAt: scheduledAt})
@@ -201,13 +200,13 @@ func liveStateCounts(n int64) map[string]int64 {
 // sample scoped to one counts only that queue's jobs in every figure, and that
 // a sample naming both reads what the unscoped sample reads. Shared by the
 // SQLite and Postgres suites.
-func assertQueueHealthCountsOnlyThoseQueues(t *testing.T, db *gorm.DB) {
+func assertQueueHealthCountsOnlyThoseQueues(t *testing.T, db Executor) {
 	t.Helper()
 	now := healthAnchor
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 	seedQueueHealthOnTwoQueues(t, db, now)
 
-	mail, err := SampleQueueHealthWithOptions(ctx, execOf(db), QueueHealthOpts{Queues: []string{"mail"}})
+	mail, err := SampleQueueHealthWithOptions(ctx, db, QueueHealthOpts{Queues: []string{"mail"}})
 	require.NoError(t, err)
 	assert.Equal(t, liveStateCounts(1), mail.CountsByState, "one of each live job is mail's")
 	assert.EqualValues(t, 2, mail.Ready, "mail's available and retryable jobs are ready")
@@ -216,7 +215,7 @@ func assertQueueHealthCountsOnlyThoseQueues(t *testing.T, db *gorm.DB) {
 	assert.Equal(t, time.Minute, mail.OldestReadyAge, "the lag is mail's oldest ready job, not bulk's")
 	assert.True(t, mail.SampledAt.Equal(now))
 
-	bulk, err := SampleQueueHealthWithOptions(ctx, execOf(db), QueueHealthOpts{Queues: []string{"bulk"}})
+	bulk, err := SampleQueueHealthWithOptions(ctx, db, QueueHealthOpts{Queues: []string{"bulk"}})
 	require.NoError(t, err)
 	assert.Equal(t, liveStateCounts(2), bulk.CountsByState)
 	assert.EqualValues(t, 4, bulk.Ready)
@@ -224,9 +223,9 @@ func assertQueueHealthCountsOnlyThoseQueues(t *testing.T, db *gorm.DB) {
 	assert.EqualValues(t, 2, bulk.ScheduledAhead)
 	assert.Equal(t, 20*time.Minute, bulk.OldestReadyAge)
 
-	whole, err := SampleQueueHealth(ctx, execOf(db))
+	whole, err := SampleQueueHealth(ctx, db)
 	require.NoError(t, err)
-	both, err := SampleQueueHealthWithOptions(ctx, execOf(db), QueueHealthOpts{Queues: []string{"mail", "bulk"}})
+	both, err := SampleQueueHealthWithOptions(ctx, db, QueueHealthOpts{Queues: []string{"mail", "bulk"}})
 	require.NoError(t, err)
 	assert.Equal(t, liveStateCounts(3), both.CountsByState)
 	assert.Equal(t, whole, both, "a sample naming every queue reads what the unscoped sample reads")
@@ -235,18 +234,18 @@ func assertQueueHealthCountsOnlyThoseQueues(t *testing.T, db *gorm.DB) {
 // assertQueueHealthIgnoresAnotherQueuesOldestReadyJob asserts that the lag of a
 // scoped sample is its own queue's oldest ready job, however long another
 // queue's has waited. Shared by the SQLite and Postgres suites.
-func assertQueueHealthIgnoresAnotherQueuesOldestReadyJob(t *testing.T, db *gorm.DB) {
+func assertQueueHealthIgnoresAnotherQueuesOldestReadyJob(t *testing.T, db Executor) {
 	t.Helper()
 	now := healthAnchor
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 	seedJob(t, db, jobRow{ID: "bulk-old", Kind: "k", Queue: "bulk", State: string(StateAvailable), ScheduledAt: now.Add(-10 * time.Minute)})
 	seedJob(t, db, jobRow{ID: "mail-new", Kind: "k", Queue: "mail", State: string(StateAvailable), ScheduledAt: now.Add(-time.Second)})
 
-	whole, err := SampleQueueHealth(ctx, execOf(db))
+	whole, err := SampleQueueHealth(ctx, db)
 	require.NoError(t, err)
 	require.Equal(t, 10*time.Minute, whole.OldestReadyAge, "unscoped, bulk's job sets the lag")
 
-	mail, err := SampleQueueHealthWithOptions(ctx, execOf(db), QueueHealthOpts{Queues: []string{"mail"}})
+	mail, err := SampleQueueHealthWithOptions(ctx, db, QueueHealthOpts{Queues: []string{"mail"}})
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, mail.Ready)
 	assert.Equal(t, time.Second, mail.OldestReadyAge, "scoped to mail, the lag is mail's own")
@@ -265,16 +264,16 @@ func TestSampleQueueHealthWithQueuesIgnoresAnotherQueuesOldestReadyJob(t *testin
 func TestSampleQueueHealthWithNoQueuesMatchesSampleQueueHealth(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(healthAnchor))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(healthAnchor))
 	seedQueueHealthOnTwoQueues(t, db, healthAnchor)
 
-	whole, err := SampleQueueHealth(ctx, execOf(db))
+	whole, err := SampleQueueHealth(ctx, db)
 	require.NoError(t, err)
 	for name, opts := range map[string]QueueHealthOpts{
 		"zero options":  {},
 		"an empty list": {Queues: []string{}},
 	} {
-		got, err := SampleQueueHealthWithOptions(ctx, execOf(db), opts)
+		got, err := SampleQueueHealthWithOptions(ctx, db, opts)
 		require.NoError(t, err, name)
 		assert.Equal(t, whole, got, "%s reads every queue", name)
 	}
@@ -285,11 +284,9 @@ func TestSampleQueueHealthRefusesAnEmptyQueueName(t *testing.T) {
 	// A closed database fails any read, so a refusal that names the field
 	// proves the options were checked before anything was read.
 	db := newDB(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
+	require.NoError(t, db.sql.Close())
 
-	_, err = SampleQueueHealthWithOptions(context.Background(), execOf(db), QueueHealthOpts{Queues: []string{"mail", ""}})
+	_, err := SampleQueueHealthWithOptions(context.Background(), db, QueueHealthOpts{Queues: []string{"mail", ""}})
 	require.ErrorIs(t, err, ErrValidation)
 	var ve *ValidationError
 	require.ErrorAs(t, err, &ve, "the refusal is a *ValidationError, not a failed read")
@@ -319,7 +316,7 @@ func TestRecentFailuresJobWithoutRunsHasEmptyError(t *testing.T) {
 	// edge) falls back to the job's own attempt and carries no error fields.
 	seedDiscarded(t, db, "no-runs", healthAnchor.Add(-time.Minute), 3)
 
-	fails, err := RecentFailures(ctx, execOf(db), RecentFailuresParams{Since: healthAnchor.Add(-time.Hour), Limit: 10})
+	fails, err := RecentFailures(ctx, db, RecentFailuresParams{Since: healthAnchor.Add(-time.Hour), Limit: 10})
 	require.NoError(t, err)
 	require.Len(t, fails, 1)
 	assert.Equal(t, "no-runs", fails[0].JobID)
@@ -336,7 +333,7 @@ func TestRecentFailuresZeroSinceHasNoLowerBound(t *testing.T) {
 	seedDiscarded(t, db, "ancient", healthAnchor.Add(-365*24*time.Hour), 1)
 	seedDiscarded(t, db, "recent", healthAnchor.Add(-time.Minute), 1)
 
-	fails, err := RecentFailures(ctx, execOf(db), RecentFailuresParams{Limit: 10})
+	fails, err := RecentFailures(ctx, db, RecentFailuresParams{Limit: 10})
 	require.NoError(t, err)
 	require.Len(t, fails, 2, "a zero Since applies no lower bound")
 	assert.Equal(t, "recent", fails[0].JobID, "still newest finalized first")
@@ -346,7 +343,7 @@ func TestRecentFailuresZeroSinceHasNoLowerBound(t *testing.T) {
 func TestRecentFailuresEmptyReturnsEmptySlice(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	fails, err := RecentFailures(context.Background(), execOf(db), RecentFailuresParams{Since: healthAnchor})
+	fails, err := RecentFailures(context.Background(), db, RecentFailuresParams{Since: healthAnchor})
 	require.NoError(t, err)
 	assert.NotNil(t, fails, "an empty result is a non-nil empty slice")
 	assert.Empty(t, fails)
@@ -356,9 +353,9 @@ func TestRecentFailuresExcludesSoftDeleted(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	seedDiscarded(t, db, "soft", healthAnchor.Add(-time.Minute), 1)
-	require.NoError(t, db.Where("id = ?", "soft").Delete(&jobRow{}).Error)
+	softDeleteJob(t, db, "soft")
 
-	fails, err := RecentFailures(context.Background(), execOf(db), RecentFailuresParams{Since: healthAnchor.Add(-time.Hour)})
+	fails, err := RecentFailures(context.Background(), db, RecentFailuresParams{Since: healthAnchor.Add(-time.Hour)})
 	require.NoError(t, err)
 	assert.Empty(t, fails, "a soft-deleted discarded job is excluded")
 }
@@ -367,12 +364,12 @@ func TestSampleQueueHealthJustDueJobHasZeroLag(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := healthAnchor
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 	// A job whose scheduled_at is exactly now is ready, but its lag is zero — it
 	// just became claimable, it has not fallen behind.
 	seedJob(t, db, jobRow{ID: "just-due", Kind: "k", State: string(StateAvailable), ScheduledAt: now})
 
-	qh, err := SampleQueueHealth(ctx, execOf(db))
+	qh, err := SampleQueueHealth(ctx, db)
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, qh.Ready, "a job due exactly now is ready")
 	assert.Zero(t, qh.OldestReadyAge, "a just-due job contributes zero lag, not a negative age")
@@ -381,22 +378,18 @@ func TestSampleQueueHealthJustDueJobHasZeroLag(t *testing.T) {
 func TestSampleQueueHealthErrorsOnClosedDB(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
+	require.NoError(t, db.sql.Close())
 
-	_, err = SampleQueueHealth(context.Background(), execOf(db))
+	_, err := SampleQueueHealth(context.Background(), db)
 	require.Error(t, err, "a broken database surfaces as an error, not a partial snapshot")
 }
 
 func TestRecentFailuresErrorsOnClosedDB(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
+	require.NoError(t, db.sql.Close())
 
-	_, err = RecentFailures(context.Background(), execOf(db), RecentFailuresParams{})
+	_, err := RecentFailures(context.Background(), db, RecentFailuresParams{})
 	require.Error(t, err)
 }
 
@@ -406,13 +399,13 @@ func TestSampleQueueHealthSurfacesReadyQueryError(t *testing.T) {
 	// jobs_ready covers scheduled_at, and SQLite refuses to drop a column an index
 	// still references — so the index goes first. Needed since the fixture gained
 	// the full production schema; before that, jobs_ready did not exist here.
-	require.NoError(t, db.Exec("DROP INDEX jobs_ready").Error)
+	mustExec(t, db, "DROP INDEX jobs_ready")
 	// Drop scheduled_at so the by-state count still succeeds but the ready query —
 	// which filters on scheduled_at — errors, proving a mid-snapshot query failure
 	// is surfaced rather than yielding a half-built gauge.
-	require.NoError(t, db.Exec("ALTER TABLE jobs DROP COLUMN scheduled_at").Error)
+	mustExec(t, db, "ALTER TABLE jobs DROP COLUMN scheduled_at")
 
-	_, err := SampleQueueHealth(context.Background(), execOf(db))
+	_, err := SampleQueueHealth(context.Background(), db)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "ready", "the failing query is named in the error")
 }

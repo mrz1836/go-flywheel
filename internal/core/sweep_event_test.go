@@ -5,10 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // sweepRecorder is an Observer that keeps every SweepEvent it is given.
@@ -41,11 +40,11 @@ func (d *opaqueSweepDriver) Sweep(context.Context, time.Time) (int, error) { ret
 //
 // The leases expire in that order, so that is the reclaim order the event lists
 // them in.
-func sweepEventSuite(t *testing.T, db *gorm.DB, wrap func(Driver) Driver) {
+func sweepEventSuite(t *testing.T, db Executor, wrap func(Driver) Driver) {
 	t.Helper()
 	d := driverForTest(t, db)
 	rec := &sweepRecorder{}
-	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: wrap(d), Observer: rec})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: wrap(d), Observer: rec})
 	ctx := context.Background()
 
 	seedCrashJob(t, db, "swept-last", "sweep-last", 1)
@@ -59,10 +58,10 @@ func sweepEventSuite(t *testing.T, db *gorm.DB, wrap func(Driver) Driver) {
 		return batch[0]
 	}
 	last := claim("sweep-last", 30*time.Second)
-	lastRun := models.NewID()
+	lastRun := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, lastRun, last, time.Now(), "local", "exec"))
 	left := claim("sweep-left", 60*time.Second)
-	leftRun := models.NewID()
+	leftRun := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, leftRun, left, time.Now(), "local", "exec"))
 	claim("sweep-bare", 90*time.Second) // the process died before it wrote a stub
 
@@ -114,7 +113,7 @@ func TestSweepEventNamesEachReclaimedJob(t *testing.T) {
 		db := newDB(t)
 		rec := &sweepRecorder{}
 		s := newSchedulerCfg(t, SchedulerConfig{
-			DB: execOf(db), Client: NewClient(execOf(db)), Driver: &opaqueSweepDriver{Driver: noGraceSQLiteDriver(db), reclaimed: 2}, Observer: rec,
+			DB: db, Client: NewClient(db), Driver: &opaqueSweepDriver{Driver: noGraceSQLiteDriver(db), reclaimed: 2}, Observer: rec,
 		})
 		n, err := s.Sweep(context.Background())
 		require.NoError(t, err)

@@ -6,10 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // BenchmarkHotPathCalls measures, one call at a time, the statements a job meets
@@ -29,20 +26,12 @@ func BenchmarkHotPathCalls(b *testing.B) {
 
 // openBenchSQLite opens a migrated SQLite file database configured as the
 // runbook asks a host to configure one.
-func openBenchSQLite(b *testing.B) *gorm.DB {
+func openBenchSQLite(b *testing.B) *testDB {
 	b.Helper()
 	dsn := "file:" + filepath.Join(b.TempDir(), "bench.db") +
 		"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
-	db, err := openGORM(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() {
-		if sqlDB, derr := db.DB(); derr == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	if err := Migrate(execOf(db)); err != nil {
+	db := openTestDB(b, "sqlite", dsn)
+	if err := Migrate(db); err != nil {
 		b.Fatal(err)
 	}
 	return db
@@ -50,7 +39,7 @@ func openBenchSQLite(b *testing.B) *gorm.DB {
 
 // benchHotPathCalls runs the four sub-benchmarks on databases open returns, a
 // fresh one for each.
-func benchHotPathCalls(b *testing.B, open func(*testing.B) *gorm.DB) {
+func benchHotPathCalls(b *testing.B, open func(*testing.B) *testDB) {
 	b.Helper()
 	const claimBatch = 32
 	ctx := context.Background()
@@ -73,7 +62,7 @@ func benchHotPathCalls(b *testing.B, open func(*testing.B) *gorm.DB) {
 	b.Run("stub", func(b *testing.B) {
 		db := open(b)
 		d := benchDriver(b, db)
-		raw := RawJob{ID: models.NewID(), Kind: "bench.hot", Queue: "default", ScheduledAt: time.Now()}
+		raw := RawJob{ID: ids.NewID(), Kind: "bench.hot", Queue: "default", ScheduledAt: time.Now()}
 		runIDs := benchIDs(b.N)
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -135,12 +124,12 @@ func benchHotPathCalls(b *testing.B, open func(*testing.B) *gorm.DB) {
 
 // benchDriver is the dialect's Driver for db, with the pragma check skipped:
 // the benchmark's database is configured by openBenchSQLite.
-func benchDriver(b *testing.B, db *gorm.DB) Driver {
+func benchDriver(b *testing.B, db Executor) Driver {
 	b.Helper()
-	if db.Name() == "postgres" {
-		return NewPostgresDriver(execOf(db))
+	if dialectOf(db) == DialectPostgres {
+		return NewPostgresDriver(db)
 	}
-	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{SkipPragmaCheck: true})
+	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{SkipPragmaCheck: true})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -148,22 +137,22 @@ func benchDriver(b *testing.B, db *gorm.DB) Driver {
 }
 
 // seedBenchJobs inserts n available jobs on the default queue.
-func seedBenchJobs(ctx context.Context, b *testing.B, db *gorm.DB, n int) {
+func seedBenchJobs(ctx context.Context, b *testing.B, db Executor, n int) {
 	b.Helper()
 	items := make([]BatchItem, n)
 	for i := range items {
 		items[i] = BatchItem{Kind: "bench.hot", Args: []byte(`{"n":1}`)}
 	}
-	if _, err := InsertMany(ctx, NewClient(execOf(db)), items, BatchOpts{}); err != nil {
+	if _, err := InsertMany(ctx, NewClient(db), items, BatchOpts{}); err != nil {
 		b.Fatal(err)
 	}
 }
 
 // benchIDs mints n run ids before the timer starts.
 func benchIDs(n int) []string {
-	ids := make([]string, n)
-	for i := range ids {
-		ids[i] = models.NewID()
+	jobIDs := make([]string, n)
+	for i := range jobIDs {
+		jobIDs[i] = ids.NewID()
 	}
-	return ids
+	return jobIDs
 }

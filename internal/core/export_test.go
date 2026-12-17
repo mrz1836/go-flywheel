@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io/fs"
@@ -11,25 +12,26 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
-// installTablesFromMigrations applies Migrations(db.Name()) the way a host's
+// installTablesFromMigrations applies Migrations(db's dialect) the way a host's
 // migration tool does: each file whole, in name order, in a transaction of its
 // own, with nothing from go-flywheel but the files. It creates no version table,
 // no index and no storage parameter.
-func installTablesFromMigrations(t testing.TB, db *gorm.DB) {
+func installTablesFromMigrations(t testing.TB, db Executor) {
 	t.Helper()
-	fsys, err := Migrations(db.Name())
+	fsys, err := Migrations(string(dialectOf(db)))
 	require.NoError(t, err)
 	entries, err := fs.ReadDir(fsys, ".")
 	require.NoError(t, err)
-	require.NotEmpty(t, entries, "Migrations(%q) has the schema files", db.Name())
+	require.NotEmpty(t, entries, "Migrations(%q) has the schema files", dialectOf(db))
+	ctx := context.Background()
 	for _, entry := range entries {
 		raw, err := fs.ReadFile(fsys, entry.Name())
 		require.NoError(t, err)
-		require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-			return tx.Exec(string(raw)).Error
+		require.NoError(t, inTx(ctx, db, func(tx Executor) error {
+			_, err := tx.Exec(ctx, string(raw))
+			return err
 		}), "apply %s", entry.Name())
 	}
 }
@@ -51,14 +53,16 @@ func TestSchemaDiff(t *testing.T) {
 
 	refused := newBareSQLite(t)
 	installLegacySchema(t, refused)
-	require.NoError(t, refused.Exec(`DROP TABLE limiter_holds`).Error)
-	require.NoError(t, refused.Exec(`CREATE TABLE limiter_holds (token text, resource text NOT NULL, n text NOT NULL,
-		expires_at datetime NOT NULL, PRIMARY KEY (token))`).Error)
+	_, err := refused.Exec(t.Context(), `DROP TABLE limiter_holds`)
+	require.NoError(t, err)
+	_, err = refused.Exec(t.Context(), `CREATE TABLE limiter_holds (token text, resource text NOT NULL, n text NOT NULL,
+		expires_at datetime NOT NULL, PRIMARY KEY (token))`)
+	require.NoError(t, err)
 	assertSchemaDiffRefuses(t, refused, []SchemaDrift{
 		{Table: "limiter_holds", Column: "n", Kind: SchemaDriftType, Expected: "INTEGER", Found: "TEXT"},
 	})
 
-	stmts, err := SchemaDiff(t.Context(), execOf(newDB(t)))
+	stmts, err := SchemaDiff(t.Context(), newDB(t))
 	require.NoError(t, err)
 	assert.Empty(t, stmts, "a migrated database needs nothing")
 	_, err = SchemaDiff(t.Context(), nil)
@@ -69,10 +73,10 @@ func TestSchemaDiff(t *testing.T) {
 // exactly the embedded schema files, byte for byte, and that a host applying
 // them with a plain loop, then InstallStorageParameters and InstallIndexes,
 // builds the database Migrate builds on migrated.
-func assertMigrationsFSMatchesEmbeddedFiles(t *testing.T, host, migrated *gorm.DB) {
+func assertMigrationsFSMatchesEmbeddedFiles(t *testing.T, host, migrated Executor) {
 	t.Helper()
 	ctx := t.Context()
-	d := Dialect(host.Name())
+	d := dialectOf(host)
 	files, err := schemaFiles(d)
 	require.NoError(t, err)
 	fsys, err := Migrations(string(d))
@@ -91,12 +95,12 @@ func assertMigrationsFSMatchesEmbeddedFiles(t *testing.T, host, migrated *gorm.D
 	}
 
 	installTablesFromMigrations(t, host)
-	require.NoError(t, InstallStorageParameters(ctx, execOf(host)))
-	require.NoError(t, InstallIndexes(ctx, execOf(host)))
-	require.NoError(t, Migrate(execOf(migrated)))
-	want, err := readSchemaCatalog(ctx, bridgeOf(t, migrated), runtimeTables())
+	require.NoError(t, InstallStorageParameters(ctx, host))
+	require.NoError(t, InstallIndexes(ctx, host))
+	require.NoError(t, Migrate(migrated))
+	want, err := readSchemaCatalog(ctx, migrated, runtimeTables())
 	require.NoError(t, err)
-	got, err := readSchemaCatalog(ctx, bridgeOf(t, host), runtimeTables())
+	got, err := readSchemaCatalog(ctx, host, runtimeTables())
 	require.NoError(t, err)
 	assert.Equal(t, want, got, "the files, then the storage parameters and indexes, build Migrate's database")
 
@@ -108,24 +112,25 @@ func assertMigrationsFSMatchesEmbeddedFiles(t *testing.T, host, migrated *gorm.D
 // script on db and checks the catalog is the one Migrate builds on migrated, and
 // that the script carries every index and storage parameter statement as the
 // runtime declares it.
-func assertSchemaSQLBuildsTheSameDatabase(t *testing.T, db, migrated *gorm.DB) {
+func assertSchemaSQLBuildsTheSameDatabase(t *testing.T, db, migrated Executor) {
 	t.Helper()
 	ctx := t.Context()
-	script, err := SchemaSQL(db.Name())
+	script, err := SchemaSQL(string(dialectOf(db)))
 	require.NoError(t, err)
-	indexes, err := Indexes(db.Name())
+	indexes, err := Indexes(string(dialectOf(db)))
 	require.NoError(t, err)
-	storage, err := StorageParameters(db.Name())
+	storage, err := StorageParameters(string(dialectOf(db)))
 	require.NoError(t, err)
 	for _, stmt := range append(storage, indexes...) {
 		assert.Contains(t, script, stmt+";\n", "the script renders the runtime's own statement")
 	}
 
-	require.NoError(t, db.Exec(script).Error, "the script runs as one")
-	require.NoError(t, Migrate(execOf(migrated)))
-	want, err := readSchemaCatalog(ctx, bridgeOf(t, migrated), runtimeTables())
+	_, err = db.Exec(ctx, script)
+	require.NoError(t, err, "the script runs as one")
+	require.NoError(t, Migrate(migrated))
+	want, err := readSchemaCatalog(ctx, migrated, runtimeTables())
 	require.NoError(t, err)
-	got, err := readSchemaCatalog(ctx, bridgeOf(t, db), runtimeTables())
+	got, err := readSchemaCatalog(ctx, db, runtimeTables())
 	require.NoError(t, err)
 	assert.Equal(t, want, got, "the script builds Migrate's database")
 	assert.Zero(t, mustSchemaVersion(t, db), "and records no version")
@@ -135,9 +140,9 @@ func assertSchemaSQLBuildsTheSameDatabase(t *testing.T, db, migrated *gorm.DB) {
 }
 
 // mustSchemaVersion is SchemaVersion for a test.
-func mustSchemaVersion(t *testing.T, db *gorm.DB) int {
+func mustSchemaVersion(t *testing.T, db Executor) int {
 	t.Helper()
-	version, err := SchemaVersion(t.Context(), execOf(db))
+	version, err := SchemaVersion(t.Context(), db)
 	require.NoError(t, err)
 	return version
 }
@@ -151,13 +156,13 @@ var diffTargetRe = regexp.MustCompile(`^(?:CREATE TABLE (\w+) \(|ALTER TABLE (\w
 // applied as a host would, with the indexes and storage parameters after them,
 // they leave no difference at all; and a Migrate afterwards adopts the database
 // with nothing but the version table and its row.
-func assertSchemaDiff(t *testing.T, db *gorm.DB, log *boundLog) {
+func assertSchemaDiff(t *testing.T, db Executor, log *boundLog) {
 	t.Helper()
 	ctx := t.Context()
 	installLegacySchema(t, db)
 	log.take()
 
-	stmts, err := SchemaDiff(ctx, execOf(db))
+	stmts, err := SchemaDiff(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, statementsLike(log.take(), schemaWriteRe), "SchemaDiff only reads")
 	require.NotEmpty(t, stmts)
@@ -175,35 +180,36 @@ func assertSchemaDiff(t *testing.T, db *gorm.DB, log *boundLog) {
 	assert.ElementsMatch(t, olderSchemaGaps, added, "the statements add what the older release lacks")
 
 	for _, stmt := range stmts {
-		require.NoError(t, db.Exec(stmt).Error, stmt)
+		_, err := db.Exec(ctx, stmt)
+		require.NoError(t, err, stmt)
 	}
-	require.NoError(t, InstallStorageParameters(ctx, execOf(db)))
-	require.NoError(t, InstallIndexes(ctx, execOf(db)))
-	drift, err := InspectSchemaWithOptions(ctx, execOf(db), InspectSchemaOpts{Strict: true})
+	require.NoError(t, InstallStorageParameters(ctx, db))
+	require.NoError(t, InstallIndexes(ctx, db))
+	drift, err := InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})
 	require.NoError(t, err)
 	assert.Empty(t, drift, "the statements reach the first schema file exactly")
-	again, err := SchemaDiff(ctx, execOf(db))
+	again, err := SchemaDiff(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, again, "and a second diff finds nothing")
 
-	files, err := schemaFiles(Dialect(db.Name()))
+	files, err := schemaFiles(dialectOf(db))
 	require.NoError(t, err)
 	log.take()
 	before := time.Now()
-	require.NoError(t, Migrate(execOf(db)))
+	require.NoError(t, Migrate(db))
 	after := time.Now()
 	writes := statementsLike(log.take(), schemaWriteRe)
 	require.Len(t, writes, 2, "the version table and its row, and nothing else: %v", queriesOf(writes))
-	assert.Equal(t, schemaVersionTableDDL(Dialect(db.Name())), writes[0].query)
+	assert.Equal(t, schemaVersionTableDDL(dialectOf(db)), writes[0].query)
 	assert.Regexp(t, recordVersionRe, writes[1].query)
-	assertSchemaVersions(t, db, Dialect(db.Name()), files, before, after)
+	assertSchemaVersions(t, db, dialectOf(db), files, before, after)
 }
 
 // assertSchemaDiffRefuses requires SchemaDiff on db to fail with a
 // *SchemaIncompatibleError naming exactly want, and to return no statement.
-func assertSchemaDiffRefuses(t *testing.T, db *gorm.DB, want []SchemaDrift) {
+func assertSchemaDiffRefuses(t *testing.T, db Executor, want []SchemaDrift) {
 	t.Helper()
-	stmts, err := SchemaDiff(t.Context(), execOf(db))
+	stmts, err := SchemaDiff(t.Context(), db)
 	require.ErrorIs(t, err, ErrSchemaIncompatible)
 	var incompatible *SchemaIncompatibleError
 	require.ErrorAs(t, err, &incompatible)

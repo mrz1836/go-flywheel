@@ -31,8 +31,8 @@
 //   - the database's dialect;
 //   - a *flywheel.Client on that database, which the suite uses for its
 //     reference rows (an insert with no executor);
-//   - the pool, as a [Handle] whose Exec the suite reads through and, unless
-//     the handle has a [Binder], the runtime writes through;
+//   - the pool, as a [Handle] whose Exec the suite reads and the runtime
+//     writes through;
 //   - optionally, Begin, which opens a transaction. Leave it nil when the pool's
 //     executor is a flywheel.Beginner, and the suite opens one through it.
 //

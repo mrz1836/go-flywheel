@@ -1,11 +1,11 @@
 package core
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // parityFixtures are schemas of every age, each with what InspectSchema reports
@@ -16,10 +16,10 @@ import (
 //nolint:gochecknoglobals // shared fixture
 var parityFixtures = []struct {
 	name    string
-	install func(t *testing.T, db *gorm.DB)
+	install func(t *testing.T, db Executor)
 	want    []string
 }{
-	{name: "bare", install: func(*testing.T, *gorm.DB) {}, want: []string{
+	{name: "bare", install: func(*testing.T, Executor) {}, want: []string{
 		"jobs (table)", "job_runs (table)", "job_periodics (table)", "limiter_buckets (table)",
 		"limiter_holds (table)", "job_run_finishes (table)", "job_stats_hourly (table)", "job_stats_progress (table)",
 		"job_audit (table)", "job_kinds (table)", "job_error_groups_hourly (table)", "job_queue_samples (table)",
@@ -36,7 +36,7 @@ var parityFixtures = []struct {
 		"job_run_logs (table)",
 	}},
 	{name: "previous release", install: installPreviousReleaseSchema, want: []string{"job_run_logs (table)"}},
-	{name: "previous release without the schedule, progress and limit columns", install: func(t *testing.T, db *gorm.DB) {
+	{name: "previous release without the schedule, progress and limit columns", install: func(t *testing.T, db Executor) {
 		installPreviousReleaseSchema(t, db)
 		dropColumns(t, db, scheduleColumns...)
 		dropColumns(t, db, progressAndLimitColumns...)
@@ -46,13 +46,17 @@ var parityFixtures = []struct {
 		"limiter_buckets.max_concurrent_override", "limiter_buckets.rate_override", "limiter_buckets.burst_override",
 		"job_queues.max_concurrency", "job_run_logs (table)",
 	}},
-	{name: "current with three gaps", install: func(t *testing.T, db *gorm.DB) {
-		require.NoError(t, Migrate(execOf(db)))
-		require.NoError(t, db.Exec("ALTER TABLE job_runs DROP COLUMN error_fingerprint").Error)
-		require.NoError(t, db.Exec("ALTER TABLE job_stats_hourly DROP COLUMN enqueued").Error)
-		require.NoError(t, db.Exec("DROP TABLE job_error_groups_hourly").Error)
+	{name: "current with three gaps", install: func(t *testing.T, db Executor) {
+		require.NoError(t, Migrate(db))
+		ctx := context.Background()
+		_, err := db.Exec(ctx, "ALTER TABLE job_runs DROP COLUMN error_fingerprint")
+		require.NoError(t, err)
+		_, err = db.Exec(ctx, "ALTER TABLE job_stats_hourly DROP COLUMN enqueued")
+		require.NoError(t, err)
+		_, err = db.Exec(ctx, "DROP TABLE job_error_groups_hourly")
+		require.NoError(t, err)
 	}, want: []string{"job_runs.error_fingerprint", "job_stats_hourly.enqueued", "job_error_groups_hourly (table)"}},
-	{name: "current", install: func(t *testing.T, db *gorm.DB) { require.NoError(t, Migrate(execOf(db))) }, want: []string{}},
+	{name: "current", install: func(t *testing.T, db Executor) { require.NoError(t, Migrate(db)) }, want: []string{}},
 }
 
 // TestInspectSchemaParity is the SQLite half of the proof that InspectSchema,
@@ -60,7 +64,7 @@ var parityFixtures = []struct {
 // assertInspectSchemaParity.
 func TestInspectSchemaParity(t *testing.T) {
 	t.Parallel()
-	assertInspectSchemaParity(t, func(t *testing.T) *gorm.DB {
+	assertInspectSchemaParity(t, func(t *testing.T) *testDB {
 		t.Helper()
 		return newBareSQLite(t)
 	})
@@ -69,12 +73,12 @@ func TestInspectSchemaParity(t *testing.T) {
 // assertInspectSchemaParity installs each parity fixture on a fresh database
 // from bare and requires InspectSchema to report exactly its gaps, in order,
 // each a SchemaDriftMissing with no compatibility claimed.
-func assertInspectSchemaParity(t *testing.T, bare func(*testing.T) *gorm.DB) {
+func assertInspectSchemaParity(t *testing.T, bare func(*testing.T) *testDB) {
 	t.Helper()
 	for _, fx := range parityFixtures {
 		db := bare(t)
 		fx.install(t, db)
-		got, err := InspectSchema(t.Context(), execOf(db))
+		got, err := InspectSchema(t.Context(), db)
 		require.NoError(t, err, fx.name)
 		assert.Equal(t, fx.want, schemaDriftNames(got), fx.name)
 		for _, d := range got {

@@ -5,10 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // countingDriver counts the Driver calls a Scheduler makes, which is the only
@@ -32,10 +31,10 @@ func (d *countingDriver) Sweep(ctx context.Context, now time.Time) (int, error) 
 func TestSchedulerSweepRoutesThroughTheInjectedDriver(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	counting := &countingDriver{Driver: NewSQLiteDriver(execOf(db))}
+	counting := &countingDriver{Driver: NewSQLiteDriver(db)}
 
 	sched, err := NewSchedulerWithConfig(SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Driver: counting,
+		DB: db, Client: NewClient(db), Driver: counting,
 	})
 	require.NoError(t, err)
 
@@ -55,13 +54,13 @@ func TestSchedulerSweepReclaimsThroughTheInjectedDriver(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	seedExpiredLease(t, db, "expired-1", now.Add(-time.Hour))
 
-	counting := &countingDriver{Driver: NewSQLiteDriver(execOf(db))}
+	counting := &countingDriver{Driver: NewSQLiteDriver(db)}
 	sched, err := NewSchedulerWithConfig(SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Driver: counting,
+		DB: db, Client: NewClient(db), Driver: counting,
 	})
 	require.NoError(t, err)
 
-	reclaimed, err := sched.Sweep(clockCtx(context.Background(), models.NewFixedClock(now)))
+	reclaimed, err := sched.Sweep(clockCtx(context.Background(), clock.NewFixedClock(now)))
 	require.NoError(t, err)
 
 	assert.Equal(t, 1, counting.sweeps)
@@ -74,7 +73,7 @@ func TestNewSchedulerWithConfigRequiresADriver(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	_, err := NewSchedulerWithConfig(SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db))})
+	_, err := NewSchedulerWithConfig(SchedulerConfig{DB: db, Client: NewClient(db)})
 	require.ErrorIs(t, err, errSchedulerNeedsDriver)
 }
 
@@ -84,10 +83,10 @@ func TestNewSchedulerWithConfigRequiresDBAndClient(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	_, err := NewSchedulerWithConfig(SchedulerConfig{Client: NewClient(execOf(db)), Driver: NewSQLiteDriver(execOf(db))})
+	_, err := NewSchedulerWithConfig(SchedulerConfig{Client: NewClient(db), Driver: NewSQLiteDriver(db)})
 	require.ErrorIs(t, err, errSchedulerNeedsDB)
 
-	_, err = NewSchedulerWithConfig(SchedulerConfig{DB: execOf(db), Driver: NewSQLiteDriver(execOf(db))})
+	_, err = NewSchedulerWithConfig(SchedulerConfig{DB: db, Driver: NewSQLiteDriver(db)})
 	require.ErrorIs(t, err, errSchedulerNeedsClient)
 }
 
@@ -97,7 +96,7 @@ func TestNewSchedulerSelectsTheDriverFromTheDialect(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	sched, err := NewScheduler(execOf(db), NewClient(execOf(db)))
+	sched, err := NewScheduler(db, NewClient(db))
 	require.NoError(t, err)
 	require.NotNil(t, sched)
 
@@ -108,14 +107,14 @@ func TestNewSchedulerSelectsTheDriverFromTheDialect(t *testing.T) {
 // runtime's existing sentinel rather than inventing a second one, so a scheduler
 // over an unsupported dialect fails the way Migrate and IndexSet already do.
 //
-// It goes through driverForDialect rather than a fake gorm.Dialector: the
-// interface is eight methods, seven of which would be panics, and a test fixture
-// that large obscures the one line it exists to exercise.
+// It goes through driverForDialect rather than a fake executor that reports
+// another dialect: every method but Dialect would be a panic, and a test fixture
+// like that obscures the one line it exists to exercise.
 func TestNewSchedulerRejectsAnUnsupportedDialect(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	_, err := driverForDialect("mysql", execOf(db))
+	_, err := driverForDialect("mysql", db)
 	require.ErrorIs(t, err, ErrUnsupportedDialect)
 	assert.Contains(t, err.Error(), "mysql", "the error names the offending dialect")
 }
@@ -127,11 +126,11 @@ func TestDriverForDialectSelectsBothSupportedDialects(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	pg, err := driverForDialect("postgres", execOf(db))
+	pg, err := driverForDialect("postgres", db)
 	require.NoError(t, err)
 	assert.IsType(t, &postgresDriver{}, pg)
 
-	lite, err := driverForDialect("sqlite", execOf(db))
+	lite, err := driverForDialect("sqlite", db)
 	require.NoError(t, err)
 	assert.IsType(t, &sqliteDriver{}, lite)
 }
@@ -147,19 +146,19 @@ func TestNewSchedulerRejectsANilDB(t *testing.T) {
 
 // seedExpiredLease writes one running job whose lease expired at expiredAt,
 // together with the started run stub a live attempt would have committed.
-func seedExpiredLease(t testing.TB, db *gorm.DB, id string, expiredAt time.Time) {
+func seedExpiredLease(t testing.TB, db Executor, id string, expiredAt time.Time) {
 	t.Helper()
 	token := "token-" + id
-	require.NoError(t, db.Create(&jobRow{
+	require.NoError(t, createJob(context.Background(), db, &jobRow{
 		ID: id, CreatedAt: expiredAt, UpdatedAt: expiredAt,
 		Kind: "sweep.test", Queue: "default", Args: []byte(`{}`),
 		Priority: 100, State: string(StateRunning), Attempt: 1, MaxAttempts: 25,
 		ScheduledAt: expiredAt, LeasedUntil: &expiredAt, LeaseToken: &token,
 		Tags: []byte(`[]`), Metadata: []byte(`{}`),
-	}).Error)
-	require.NoError(t, db.Create(&jobRunRow{
+	}))
+	require.NoError(t, createRun(context.Background(), db, &jobRunRow{
 		ID: "run-" + id, JobID: id, Attempt: 1, ExecutorClass: "local",
 		ExecutorID: "exec-1", StartedAt: expiredAt,
 		Outcome: string(OutcomeStarted), CreatedAt: expiredAt,
-	}).Error)
+	}))
 }

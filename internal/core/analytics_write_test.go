@@ -7,18 +7,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // writePathOpener builds the database and Driver a write-path case runs
 // against, so one suite proves both dialects.
-type writePathOpener func(t *testing.T) (*gorm.DB, Driver)
+type writePathOpener func(t *testing.T) (*testDB, Driver)
 
 // sqliteWritePath is the SQLite opener.
-func sqliteWritePath(t *testing.T) (*gorm.DB, Driver) {
+func sqliteWritePath(t *testing.T) (*testDB, Driver) {
 	t.Helper()
 	db := newDB(t)
 	return db, noGraceSQLiteDriver(db)
@@ -35,29 +35,21 @@ var writePathT0 = time.Date(2026, 3, 8, 6, 30, 0, 0, time.FixedZone("UTC-5", -5*
 // claimForWritePath enqueues one job (kind "stats.write", queue "wq") at T0,
 // claims it at T0+3s through the real Dequeue, and inserts its run stub — the
 // exact sequence a Runner performs before the worker runs.
-func claimForWritePath(t *testing.T, db *gorm.DB, d Driver, maxAttempts int) (RawJob, string) {
+func claimForWritePath(t *testing.T, db Executor, d Driver, maxAttempts int) (RawJob, string) {
 	t.Helper()
-	ctx := clockCtx(context.Background(), models.NewFixedClock(writePathT0))
-	_, err := Enqueue(ctx, NewClient(execOf(db)), "stats.write", []byte(`{}`),
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(writePathT0))
+	_, err := Enqueue(ctx, NewClient(db), "stats.write", []byte(`{}`),
 		InsertOpts{Queue: "wq", MaxAttempts: maxAttempts})
 	require.NoError(t, err)
 
 	start := writePathT0.Add(3 * time.Second)
-	claimCtx := clockCtx(context.Background(), models.NewFixedClock(start))
+	claimCtx := clockCtx(context.Background(), clock.NewFixedClock(start))
 	jobs, err := d.Dequeue(claimCtx, []string{"wq"}, AnyClass, true, 1, 10*time.Second)
 	require.NoError(t, err)
 	require.Len(t, jobs, 1)
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(claimCtx, runID, jobs[0], start, "local", "exec-1"))
 	return jobs[0], runID
-}
-
-// loadRun reads one run row back.
-func loadRun(t *testing.T, db *gorm.DB, runID string) jobRunRow {
-	t.Helper()
-	var row jobRunRow
-	require.NoError(t, db.Where("id = ?", runID).First(&row).Error)
-	return row
 }
 
 // writePathSuite is every outcome's column stamping, run against one dialect.
@@ -148,7 +140,7 @@ func writePathSuite(t *testing.T, open writePathOpener) {
 		t.Parallel()
 		db, d := open(t)
 		raw, runID := claimForWritePath(t, db, d, 5)
-		require.NoError(t, CancelJob(context.Background(), execOf(db), raw.ID))
+		require.NoError(t, CancelJob(context.Background(), db, raw.ID))
 
 		out, err := d.Finalize(context.Background(), raw, runID, Result{}, nil, finish)
 		require.NoError(t, err)
@@ -188,7 +180,7 @@ func writePathSuite(t *testing.T, open writePathOpener) {
 		hour := floorHour(sweptAt)
 		late := writePathT0.Add(2 * time.Hour)
 		rollupAll(t, db, late)
-		rolled, err := Stats(context.Background(), execOf(db), StatsParams{From: hour, To: hour.Add(time.Hour)})
+		rolled, err := Stats(context.Background(), db, StatsParams{From: hour, To: hour.Add(time.Hour)})
 		require.NoError(t, err)
 		require.Zero(t, rolled.Coverage.RawSpan, "the hour is served from its rollup")
 
@@ -229,7 +221,7 @@ func writePathSuite(t *testing.T, open writePathOpener) {
 		require.NoError(t, err)
 		require.Len(t, finishEntries(t, db, runID), 1)
 
-		n, err := DeleteFinishedJobs(context.Background(), execOf(db), finish.Add(time.Hour))
+		n, err := DeleteFinishedJobs(context.Background(), db, finish.Add(time.Hour))
 		require.NoError(t, err)
 		require.EqualValues(t, 1, n)
 		assert.Empty(t, finishEntries(t, db, runID), "the log never outlives its run")
@@ -239,10 +231,10 @@ func writePathSuite(t *testing.T, open writePathOpener) {
 		t.Parallel()
 		db, _ := open(t)
 		ctx := context.Background()
-		id, err := Enqueue(ctx, NewClient(execOf(db)), "stats.seeded", []byte(`{}`), InsertOpts{Queue: "sq"})
+		id, err := Enqueue(ctx, NewClient(db), "stats.seeded", []byte(`{}`), InsertOpts{Queue: "sq"})
 		require.NoError(t, err)
 		finished := writePathT0.Add(time.Minute)
-		runID, err := SeedRun(ctx, execOf(db), RunSeed{
+		runID, err := SeedRun(ctx, db, RunSeed{
 			JobID: id, Attempt: 1, ExecutorID: "importer", Outcome: OutcomeSuccess,
 			StartedAt: writePathT0, FinishedAt: &finished,
 		})
@@ -255,7 +247,7 @@ func writePathSuite(t *testing.T, open writePathOpener) {
 		assert.Nil(t, row.QueueWaitMs, "a seed cannot know the wait")
 		assert.Nil(t, row.JobState, "nor the state the attempt applied")
 
-		orphan, err := SeedRun(ctx, execOf(db), RunSeed{JobID: "no-such-job", Attempt: 1, ExecutorID: "importer"})
+		orphan, err := SeedRun(ctx, db, RunSeed{JobID: "no-such-job", Attempt: 1, ExecutorID: "importer"})
 		require.NoError(t, err)
 		assert.Empty(t, loadRun(t, db, orphan).Kind, "a missing job leaves the kind for the read path to resolve")
 		assert.Empty(t, finishEntries(t, db, orphan), "an unfinished seed has no finish to log")
@@ -284,8 +276,9 @@ func TestRunTimestampsAreStampedInUTCSQLite(t *testing.T) {
 		FinishedAt string
 		CreatedAt  string
 	}
-	require.NoError(t, db.Raw(`SELECT CAST(started_at AS TEXT) AS started_at, CAST(finished_at AS TEXT) AS finished_at,
-		CAST(created_at AS TEXT) AS created_at FROM job_runs WHERE id = ?`, runID).Scan(&stored).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT CAST(started_at AS TEXT) AS started_at, CAST(finished_at AS TEXT) AS finished_at,
+		CAST(created_at AS TEXT) AS created_at FROM job_runs WHERE id = $1`, runID).
+		Scan(&stored.StartedAt, &stored.FinishedAt, &stored.CreatedAt))
 	for name, v := range map[string]string{
 		"started_at": stored.StartedAt, "finished_at": stored.FinishedAt, "created_at": stored.CreatedAt,
 	} {
@@ -338,16 +331,17 @@ func TestRunnerPathStampsAnalyticsColumns(t *testing.T) {
 	ctx := context.Background()
 	reg := NewRegistry()
 	Register[statsWriteArgs](reg, statsWriteWorker{})
-	okID, err := Insert(ctx, NewClient(execOf(db)), statsWriteArgs{}, InsertOpts{})
+	okID, err := Insert(ctx, NewClient(db), statsWriteArgs{}, InsertOpts{})
 	require.NoError(t, err)
-	failID, err := Insert(ctx, NewClient(execOf(db)), statsWriteArgs{Fail: true}, InsertOpts{MaxAttempts: 1})
+	failID, err := Insert(ctx, NewClient(db), statsWriteArgs{Fail: true}, InsertOpts{MaxAttempts: 1})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, rwRunner(t, db, reg))
 
 	for id, want := range map[string]JobState{okID: StateSucceeded, failID: StateDiscarded} {
 		var row jobRunRow
-		require.NoError(t, db.Where("job_id = ?", id).First(&row).Error)
+		require.NoError(t, db.QueryRow(ctx, `SELECT `+jobRunColumns+` FROM job_runs WHERE job_id = $1 ORDER BY id LIMIT 1`, id).
+			Scan(jobRunDest(&row)...))
 		assert.Equal(t, "stats.runner", row.Kind)
 		assert.Equal(t, defaultQueue, row.Queue)
 		assert.NotNil(t, row.QueueWaitMs)
@@ -372,13 +366,18 @@ func TestRetentionDeletesFinishEntriesInChunks(t *testing.T) {
 			ExecutorID: "x", Outcome: string(OutcomeSnooze), StartedAt: fin, FinishedAt: &fin,
 		}
 	}
-	require.NoError(t, db.CreateInBatches(runs, 200).Error)
-	require.NoError(t, db.Exec(fmt.Sprintf(finishLogInsert, "job_runs", "")).Error)
+	require.NoError(t, inTx(context.Background(), db, func(tx Executor) error {
+		for i := range runs {
+			if err := createRun(context.Background(), tx, &runs[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	mustExec(t, db, fmt.Sprintf(finishLogInsert, "job_runs", ""))
 
-	n, err := DeleteFinishedJobs(context.Background(), execOf(db), at.Add(time.Hour))
+	n, err := DeleteFinishedJobs(context.Background(), db, at.Add(time.Hour))
 	require.NoError(t, err)
 	require.EqualValues(t, 1, n)
-	var left int64
-	require.NoError(t, db.Model(&jobRunFinishRow{}).Count(&left).Error)
-	assert.Zero(t, left, "every entry is gone, across more than one chunk")
+	assert.Zero(t, countRows(t, db, "job_run_finishes"), "every entry is gone, across more than one chunk")
 }

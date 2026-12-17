@@ -11,9 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ctxutil"
-	"github.com/mrz1836/go-foundation/models"
-	"github.com/mrz1836/go-foundation/testutil"
+	"github.com/mrz1836/go-foundation/ids"
+	"github.com/mrz1836/go-foundation/testutil/httpfake"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -97,7 +98,7 @@ func (badMarshalArgs) Kind() string { return "cov.badmarshal" }
 func TestInsertMarshalErrorReturns(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	_, err := Insert(context.Background(), NewClient(execOf(db)), badMarshalArgs{Ch: make(chan int)}, InsertOpts{})
+	_, err := Insert(context.Background(), NewClient(db), badMarshalArgs{Ch: make(chan int)}, InsertOpts{})
 	require.Error(t, err, "args that cannot be JSON-marshaled surface an error")
 }
 
@@ -151,8 +152,8 @@ func TestNewRunnerAppliesZeroValueDefaults(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	r, err := NewRunner(RunnerConfig{
-		DB:       execOf(db),
-		Driver:   NewSQLiteDriver(execOf(db)),
+		DB:       db,
+		Driver:   NewSQLiteDriver(db),
 		Registry: NewRegistry(),
 		Queues:   []string{"default"},
 		// ExecutorClass, Concurrency, durations and Logger left zero.
@@ -170,16 +171,16 @@ func TestNewRunnerRejectsMissingDependencies(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	reg := NewRegistry()
-	driver := NewSQLiteDriver(execOf(db))
+	driver := NewSQLiteDriver(db)
 
 	tests := map[string]struct {
 		cfg  RunnerConfig
 		want error
 	}{
 		"no db":       {RunnerConfig{Driver: driver, Registry: reg, Queues: []string{"default"}}, errRunnerNeedsDB},
-		"no driver":   {RunnerConfig{DB: execOf(db), Registry: reg, Queues: []string{"default"}}, errRunnerNeedsDriver},
-		"no registry": {RunnerConfig{DB: execOf(db), Driver: driver, Queues: []string{"default"}}, errRunnerNeedsRegistry},
-		"no queue":    {RunnerConfig{DB: execOf(db), Driver: driver, Registry: reg}, errRunnerNeedsQueue},
+		"no driver":   {RunnerConfig{DB: db, Registry: reg, Queues: []string{"default"}}, errRunnerNeedsDriver},
+		"no registry": {RunnerConfig{DB: db, Driver: driver, Queues: []string{"default"}}, errRunnerNeedsRegistry},
+		"no queue":    {RunnerConfig{DB: db, Driver: driver, Registry: reg}, errRunnerNeedsQueue},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -306,7 +307,7 @@ func newFakeRunner(t *testing.T, fd *fakeDriver, concurrency int) *Runner {
 	reg := NewRegistry()
 	Register(reg, &successWorker{})
 	r, err := NewRunner(RunnerConfig{
-		DB:            execOf(newDB(t)),
+		DB:            newDB(t),
 		Driver:        fd,
 		Registry:      reg,
 		Queues:        []string{"default"},
@@ -374,7 +375,7 @@ func TestRunnerRunStopsOnContextCancel(t *testing.T) {
 	r := newRunner(t, db, reg)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	_, err := Insert(ctx, NewClient(execOf(db)), successArgs{V: "x"}, InsertOpts{})
+	_, err := Insert(ctx, NewClient(db), successArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	done := make(chan error, 1)
@@ -421,15 +422,15 @@ func TestSchedulerFirePeriodicWithoutScheduleErrors(t *testing.T) {
 	sched := newScheduler(t, db)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	// Seed a row with neither cron_expr nor interval_seconds, bypassing the
-	// BeforeSave validation hook with raw SQL.
-	require.NoError(t, db.Exec(
+	// check the runtime's insert applies (checkPeriodicRow) with raw SQL.
+	mustExec(t, db,
 		`INSERT INTO job_periodics(id, slug, kind, args_template, queue, next_run_at, is_active, created_at, updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?)`,
-		models.NewID(), "cov-noplan", "cov.k", "{}", "periodic", now.Add(-time.Minute), true, now, now,
-	).Error)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		ids.NewID(), "cov-noplan", "cov.k", "{}", "periodic", now.Add(-time.Minute), true, now, now,
+	)
 
 	_, err := sched.Tick(ctx)
 	require.ErrorIs(t, err, errPeriodicNoSchedule)
@@ -440,7 +441,7 @@ func TestSchedulerFirePeriodicWithoutScheduleErrors(t *testing.T) {
 func TestSQLiteDequeueExecutorClassFilterAndEarlyReturns(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(execOf(db))
+	d := NewSQLiteDriver(db)
 	ctx := context.Background()
 
 	out, err := d.Dequeue(ctx, []string{"default"}, AnyClass, true, 0, time.Second)
@@ -451,7 +452,7 @@ func TestSQLiteDequeueExecutorClassFilterAndEarlyReturns(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, out, "no queues claims nothing")
 
-	id, err := Insert(ctx, NewClient(execOf(db)), successArgs{V: "x"}, InsertOpts{ExecutorClass: "gpu"})
+	id, err := Insert(ctx, NewClient(db), successArgs{V: "x"}, InsertOpts{ExecutorClass: "gpu"})
 	require.NoError(t, err)
 
 	// A runner serving a different, non-wildcard class does not claim the
@@ -476,9 +477,9 @@ func TestSQLiteDequeueExecutorClassFilterAndEarlyReturns(t *testing.T) {
 func TestInsertRunStubDuplicateIDErrors(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: execOf(db)}
+	d := baseDriver{db: db}
 	ctx := context.Background()
-	runID := models.NewID()
+	runID := ids.NewID()
 
 	require.NoError(t, d.InsertRunStub(ctx, runID, RawJob{ID: "job-1", Attempt: 1},
 		time.Now(), ExecutorClass("local"), "h1"))
@@ -496,24 +497,24 @@ func TestInsertRunStubDuplicateIDErrors(t *testing.T) {
 func TestInsertRunStubDuplicateAttemptErrors(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: execOf(db)}
+	d := baseDriver{db: db}
 	ctx := context.Background()
 	raw := RawJob{ID: "job-1", Attempt: 1}
 
-	require.NoError(t, d.InsertRunStub(ctx, models.NewID(), raw, time.Now(), ExecutorClass("local"), "h1"))
+	require.NoError(t, d.InsertRunStub(ctx, ids.NewID(), raw, time.Now(), ExecutorClass("local"), "h1"))
 
-	err := d.InsertRunStub(ctx, models.NewID(), raw, time.Now(), ExecutorClass("local"), "h1")
+	err := d.InsertRunStub(ctx, ids.NewID(), raw, time.Now(), ExecutorClass("local"), "h1")
 	require.Error(t, err, "a second audit row for the same (job_id, attempt) surfaces an error")
 }
 
 func TestFinalizeOutputMarshalErrors(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: execOf(db)}
+	d := baseDriver{db: db}
 	ctx := context.Background()
 
 	raw := RawJob{ID: "job-x", Attempt: 1, MaxAttempts: 5}
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, raw, time.Now(), ExecutorClass("local"), "h1"))
 
 	_, err := d.Finalize(ctx, raw, runID, Result{Output: make(chan int)}, nil, time.Now())
@@ -559,7 +560,7 @@ func TestRunnerFollowUpsInsertChildSkipCollisionAndRecordOutput(t *testing.T) {
 	Register(reg, fanoutChildWorker{})
 	r := newRunner(t, db, reg)
 	ctx := context.Background()
-	c := NewClient(execOf(db))
+	c := NewClient(db)
 
 	// Pre-seed a job holding the unique_key one follow-up will collide with, so
 	// that follow-up is skipped (not enqueued) rather than aborting finalize.
@@ -579,18 +580,15 @@ func TestRunnerFollowUpsInsertChildSkipCollisionAndRecordOutput(t *testing.T) {
 		CostMicros       *int64
 		Output           []byte
 	}
-	require.NoError(t, db.Table("job_runs").
-		Select("enqueued_children, cost_micros, output").
-		Where("job_id = ?", parentID).Scan(&run).Error)
+	require.NoError(t, db.QueryRow(ctx, `SELECT enqueued_children, cost_micros, output FROM job_runs WHERE job_id = $1`,
+		parentID).Scan(&run.EnqueuedChildren, &run.CostMicros, &run.Output))
 	assert.Equal(t, 1, run.EnqueuedChildren, "the colliding follow-up is skipped; only one child is enqueued")
 	require.NotNil(t, run.CostMicros)
 	assert.EqualValues(t, 42, *run.CostMicros)
 	assert.NotEmpty(t, run.Output, "the worker Output is persisted")
 
 	// Exactly one child carries the parent link (the Parent:true follow-up).
-	var withParent int64
-	require.NoError(t, db.Table("jobs").
-		Where("kind = ? AND parent_job_id = ?", "cov.child", parentID).Count(&withParent).Error)
+	withParent := countRows(t, db, "jobs WHERE kind = $1 AND parent_job_id = $2", "cov.child", parentID)
 	assert.EqualValues(t, 1, withParent)
 }
 
@@ -614,7 +612,7 @@ func TestRunnerTruncatesLongErrorMessage(t *testing.T) {
 	r := newRunner(t, db, reg)
 	ctx := context.Background()
 
-	id, err := Insert(ctx, NewClient(execOf(db)), longErrArgs{}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(db), longErrArgs{}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)
@@ -622,13 +620,11 @@ func TestRunnerTruncatesLongErrorMessage(t *testing.T) {
 	assert.Equal(t, string(StateDiscarded), jobState(t, db, id))
 
 	var msg string
-	require.NoError(t, db.Table("job_runs").
-		Select("error_message").Where("job_id = ?", id).Scan(&msg).Error)
+	require.NoError(t, db.QueryRow(ctx, `SELECT error_message FROM job_runs WHERE job_id = $1`, id).Scan(&msg))
 	assert.Len(t, msg, maxErrorMessage, "the stored error message is capped at maxErrorMessage bytes")
 
 	var payload string
-	require.NoError(t, db.Table("job_runs").
-		Select("error_payload").Where("job_id = ?", id).Scan(&payload).Error)
+	require.NoError(t, db.QueryRow(ctx, `SELECT error_payload FROM job_runs WHERE job_id = $1`, id).Scan(&payload))
 	assert.NotEmpty(t, payload, "an error payload is recorded alongside the message")
 }
 
@@ -651,7 +647,7 @@ func TestRunnerCancelResultMovesJobToCancelled(t *testing.T) {
 	r := newRunner(t, db, reg)
 	ctx := context.Background()
 
-	id, err := Insert(ctx, NewClient(execOf(db)), cancelArgs{}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(db), cancelArgs{}, InsertOpts{})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)
@@ -680,7 +676,7 @@ func TestRunnerThreadsRequestIDFromMetadataToWorkerCtx(t *testing.T) {
 	r := newRunner(t, db, reg)
 	ctx := context.Background()
 
-	_, err := Insert(ctx, NewClient(execOf(db)), reqIDArgs{}, InsertOpts{RequestID: "req-runner"})
+	_, err := Insert(ctx, NewClient(db), reqIDArgs{}, InsertOpts{RequestID: "req-runner"})
 	require.NoError(t, err)
 
 	runToIdle(t, ctx, r)
@@ -693,7 +689,7 @@ func TestJobRunRowBeforeCreateDefaultsTimestamps(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	row := jobRunRow{JobID: "j", ExecutorClass: "local", ExecutorID: "h", Outcome: string(OutcomeStarted)}
-	require.NoError(t, db.Create(&row).Error)
+	require.NoError(t, createRun(context.Background(), db, &row))
 	assert.NotEmpty(t, row.ID, "the id is minted")
 	assert.False(t, row.StartedAt.IsZero(), "StartedAt defaults to the clock's now")
 	assert.False(t, row.CreatedAt.IsZero(), "CreatedAt defaults to the clock's now")
@@ -704,20 +700,18 @@ func TestJobRunRowBeforeCreateDefaultsTimestamps(t *testing.T) {
 func TestReadPathsSurfaceDBErrors(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close()) // force every subsequent query to error
+	require.NoError(t, sqlDBOf(t, db).Close()) // force every subsequent query to error
 
 	ctx := context.Background()
-	_, err = FindJob(ctx, execOf(db), "x")
+	_, err := FindJob(ctx, db, "x")
 	assert.Error(t, err)
-	_, err = ListRuns(ctx, execOf(db), "x", ListRunsParams{Before: time.Now(), Limit: 5})
+	_, err = ListRuns(ctx, db, "x", ListRunsParams{Before: time.Now(), Limit: 5})
 	assert.Error(t, err)
-	_, err = Overview(ctx, execOf(db), OverviewParams{Kind: "k"})
+	_, err = Overview(ctx, db, OverviewParams{Kind: "k"})
 	assert.Error(t, err)
-	_, err = CountRuns(ctx, execOf(db))
+	_, err = CountRuns(ctx, db)
 	assert.Error(t, err)
-	_, err = CountActiveJobs(ctx, execOf(db))
+	_, err = CountActiveJobs(ctx, db)
 	assert.Error(t, err)
 }
 
@@ -725,23 +719,19 @@ func TestPendingCountSurfacesDBError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	r := newRunner(t, db, NewRegistry())
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
+	require.NoError(t, sqlDBOf(t, db).Close())
 
-	_, err = r.pendingCount(context.Background())
+	_, err := r.pendingCount(context.Background())
 	require.Error(t, err)
 }
 
 func TestSweepSurfacesDBError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(execOf(db))
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
+	d := NewSQLiteDriver(db)
+	require.NoError(t, sqlDBOf(t, db).Close())
 
-	_, err = d.Sweep(context.Background(), time.Now())
+	_, err := d.Sweep(context.Background(), time.Now())
 	require.Error(t, err)
 }
 
@@ -771,7 +761,7 @@ func TestDefaultHTTPDoerPerformsRealRequest(t *testing.T) {
 func TestFakeHTTPDoerStubDefaultBodyReadErrorFailsUnstubbedReads(t *testing.T) {
 	t.Parallel()
 	readErr := errors.New("truncated stream")
-	doer := testutil.NewFakeHTTPDoer().StubDefaultBodyReadError(http.StatusOK, readErr)
+	doer := httpfake.NewFakeHTTPDoer().StubDefaultBodyReadError(http.StatusOK, readErr)
 
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://example.test/x", nil)
 	require.NoError(t, err)

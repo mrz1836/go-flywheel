@@ -9,9 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // TestEveryControlRecordsOneEntryPerChangedJobPostgres mirrors the entries each
@@ -31,15 +28,15 @@ func TestAControlRecordsTheStateTheJobWasInWhenItChangedPostgres(t *testing.T) {
 	ctx := context.Background()
 	seedJob(t, db, jobRow{ID: "race-1", Kind: "leaf", State: string(StateRetryable), ScheduledAt: time.Now().UTC()})
 
-	holder := db.Begin()
-	require.NoError(t, holder.Error)
-	t.Cleanup(func() { holder.Rollback() })
-	require.NoError(t, RetryJob(ctx, execOf(holder), "race-1"), "the retry's change is held uncommitted")
+	holder, err := db.Begin(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = holder.Rollback(ctx) })
+	require.NoError(t, RetryJob(ctx, holder, "race-1"), "the retry's change is held uncommitted")
 
 	done := make(chan error, 1)
-	go func() { done <- CancelJob(ctx, execOf(db), "race-1") }()
+	go func() { done <- CancelJob(ctx, db, "race-1") }()
 	awaitBlockedBy(t, db, backendPID(t, holder), "the cancel waits on the retry's row lock")
-	require.NoError(t, holder.Commit().Error)
+	require.NoError(t, holder.Commit(ctx))
 
 	select {
 	case err := <-done:
@@ -57,26 +54,20 @@ func TestAControlRecordsTheStateTheJobWasInWhenItChangedPostgres(t *testing.T) {
 }
 
 // TestBatchControlsRunOnAHandleWithoutReturningPostgres proves a batch reads
-// back the ids its update changed through its own RETURNING id, whatever the
-// GORM handle it is given renders: on a handle whose dialector is configured
-// without RETURNING, a batch cancels every child and records one entry each.
+// back the ids its update changed through its own RETURNING id, written into
+// its statement rather than added by the executor that runs it: on a second
+// database/sql pool over the same schema, a batch cancels every child and
+// records one entry each.
 func TestBatchControlsRunOnAHandleWithoutReturningPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
+	ctx := context.Background()
 	var schema string
-	require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
-	plain, err := openGORM(postgres.New(postgres.Config{
-		DSN: withSearchPath(requirePostgresDSN(t), schema), WithoutReturning: true,
-	}), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if sqlDB, dbErr := plain.DB(); dbErr == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	require.NoError(t, db.QueryRow(ctx, "SELECT current_schema()").Scan(&schema))
+	plain := openTestDB(t, "pgx", withSearchPath(requirePostgresDSN(t), schema))
 	seedChildrenBulk(t, db, "NR", 3, StateAvailable, time.Now().UTC())
 
-	res, err := CancelByParent(context.Background(), execOf(plain), "NR", ScopeOpts{})
+	res, err := CancelByParent(ctx, plain, "NR", ScopeOpts{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 3, res.Changed)
 	assert.EqualValues(t, 3, countChildrenInState(t, db, "NR", StateCancelled), "every child changed")

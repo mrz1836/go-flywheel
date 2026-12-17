@@ -4,30 +4,19 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
-// openSQLiteRaw opens a SQLite connection at dsn with no schema, silencing the
-// GORM logger and closing the handle at test end. maxOpen, when positive, caps
-// the pool so the :memory: single-writer shape can be reproduced exactly.
-func openSQLiteRaw(t *testing.T, dsn string, maxOpen int) *gorm.DB {
+// openSQLiteRaw opens a SQLite database at dsn with no schema, closing the pool
+// at test end. maxOpen, when positive, caps the pool so the :memory:
+// single-writer shape can be reproduced exactly.
+func openSQLiteRaw(t *testing.T, dsn string, maxOpen int) *testDB {
 	t.Helper()
-	db, err := openGORM(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err, "open %s", dsn)
+	db := openTestDB(t, "sqlite", dsn)
 	if maxOpen > 0 {
-		sqlDB, derr := db.DB()
-		require.NoError(t, derr)
-		sqlDB.SetMaxOpenConns(maxOpen)
+		db.sql.SetMaxOpenConns(maxOpen)
 	}
-	t.Cleanup(func() {
-		if sqlDB, derr := db.DB(); derr == nil {
-			_ = sqlDB.Close()
-		}
-	})
 	return db
 }
 
@@ -48,7 +37,7 @@ func fileDSN(t *testing.T, pragmas string) string {
 func TestSQLitePragmaCheckRejectsFileWithoutWAL(t *testing.T) {
 	db := openSQLiteRaw(t, fileDSN(t, ""), 0)
 
-	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{})
+	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{})
 	require.ErrorIs(t, err, ErrSQLitePragma)
 	assert.Nil(t, d, "a failed check returns no driver")
 	assert.Contains(t, err.Error(), "journal_mode", "the error names the offending pragma")
@@ -60,7 +49,7 @@ func TestSQLitePragmaCheckRejectsFileWithoutWAL(t *testing.T) {
 func TestSQLitePragmaCheckRejectsZeroBusyTimeout(t *testing.T) {
 	db := openSQLiteRaw(t, fileDSN(t, "_pragma=journal_mode(WAL)&_pragma=busy_timeout(0)"), 0)
 
-	_, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{})
+	_, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{})
 	require.ErrorIs(t, err, ErrSQLitePragma)
 	assert.Contains(t, err.Error(), "busy_timeout")
 }
@@ -71,7 +60,7 @@ func TestSQLitePragmaCheckRejectsSynchronousOff(t *testing.T) {
 	db := openSQLiteRaw(t, fileDSN(t,
 		"_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(OFF)"), 0)
 
-	_, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{})
+	_, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{})
 	require.ErrorIs(t, err, ErrSQLitePragma)
 	assert.Contains(t, err.Error(), "synchronous")
 }
@@ -84,7 +73,7 @@ func TestSQLitePragmaCheckAcceptsHardenedFile(t *testing.T) {
 		"_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"+
 			"&_pragma=foreign_keys(1)&_txlock=immediate"), 0)
 
-	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{})
+	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{})
 	require.NoError(t, err)
 	assert.NotNil(t, d)
 }
@@ -105,7 +94,7 @@ func TestSQLitePragmaCheckAcceptsInMemoryShapes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			db := openSQLiteRaw(t, tc.dsn, tc.maxOpen)
-			d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{})
+			d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{})
 			require.NoError(t, err, "an in-memory database must not be rejected")
 			assert.NotNil(t, d)
 		})
@@ -118,7 +107,7 @@ func TestSQLitePragmaCheckAcceptsInMemoryShapes(t *testing.T) {
 func TestSQLitePragmaCheckSkip(t *testing.T) {
 	db := openSQLiteRaw(t, fileDSN(t, ""), 0) // no WAL: would fail the check
 
-	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{SkipPragmaCheck: true})
+	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{SkipPragmaCheck: true})
 	require.NoError(t, err, "SkipPragmaCheck runs no check")
 	assert.NotNil(t, d)
 }
@@ -127,7 +116,7 @@ func TestSQLitePragmaCheckSkip(t *testing.T) {
 // DriverOpts through to the driver, so a host sets both in one value.
 func TestSQLitePragmaCheckEmbedsBatchingOpts(t *testing.T) {
 	db := openSQLiteRaw(t, ":memory:", 1)
-	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 7}})
+	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 7}})
 	require.NoError(t, err)
 	sd, ok := d.(*sqliteDriver)
 	require.True(t, ok)
@@ -140,6 +129,6 @@ func TestSQLitePragmaCheckEmbedsBatchingOpts(t *testing.T) {
 func TestNewSQLiteDriverLogsButReturnsDriver(t *testing.T) {
 	db := openSQLiteRaw(t, fileDSN(t, ""), 0) // no WAL
 
-	d := NewSQLiteDriver(execOf(db))
+	d := NewSQLiteDriver(db)
 	assert.NotNil(t, d, "NewSQLiteDriver returns a driver even when the check fails")
 }

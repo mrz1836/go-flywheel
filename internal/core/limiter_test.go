@@ -8,7 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -71,7 +72,7 @@ func (l *countingLimiter) grantedCount() int {
 	return l.granted
 }
 
-// manualClock is a models.Clock a test advances by hand, so a token bucket's
+// manualClock is a clock.Clock a test advances by hand, so a token bucket's
 // refill and RetryAfter can be asserted exactly rather than raced against the
 // wall clock.
 type manualClock struct {
@@ -96,14 +97,14 @@ func (c *manualClock) advance(d time.Duration) {
 // grantAll grants everything asked, minting a token per grant.
 func grantAll() func(string, int) (Grant, error) {
 	return func(resource string, n int) (Grant, error) {
-		return Grant{Resource: resource, N: n, Token: models.NewID()}, nil
+		return Grant{Resource: resource, N: n, Token: ids.NewID()}, nil
 	}
 }
 
 // grantUpTo grants min(n, cap) each call, so a runner claims at most cap at a time.
 func grantUpTo(capacity int) func(string, int) (Grant, error) {
 	return func(resource string, n int) (Grant, error) {
-		return Grant{Resource: resource, N: min(n, capacity), Token: models.NewID()}, nil
+		return Grant{Resource: resource, N: min(n, capacity), Token: ids.NewID()}, nil
 	}
 }
 
@@ -187,7 +188,7 @@ func (*permitDriver) Sweep(context.Context, time.Time) (int, error)             
 func newGatedRunner(t testing.TB, cfg RunnerConfig) *Runner {
 	t.Helper()
 	if cfg.DB == nil {
-		cfg.DB = execOf(newDB(t))
+		cfg.DB = newDB(t)
 	}
 	if len(cfg.Queues) == 0 {
 		cfg.Queues = []string{"default"}
@@ -221,14 +222,14 @@ func TestNewRunnerRequiresResourceWithLimiter(t *testing.T) {
 	Register(reg, &successWorker{})
 
 	_, err := NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: NewSQLiteDriver(execOf(db)), Registry: reg,
+		DB: db, Driver: NewSQLiteDriver(db), Registry: reg,
 		Queues: []string{"default"}, Concurrency: 1,
 		Limiter: &countingLimiter{next: grantAll()},
 	})
 	require.ErrorIs(t, err, errRunnerNeedsResource, "a Limiter without a Resource is rejected")
 
 	_, err = NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: NewSQLiteDriver(execOf(db)), Registry: reg,
+		DB: db, Driver: NewSQLiteDriver(db), Registry: reg,
 		Queues: []string{"default"}, Concurrency: 1,
 		Limiter: &countingLimiter{next: grantAll()}, Resource: "provider:x",
 	})
@@ -521,7 +522,7 @@ func TestStarvationTrackerThresholdAndReset(t *testing.T) {
 	warnings := func() int { return len(rec.recordsFor(starvedMsg)) }
 
 	clk := newManualClock(time.Unix(1_000_000, 0))
-	ctx := models.WithClock(context.Background(), clk)
+	ctx := clock.WithClock(context.Background(), clk)
 	var s starvationTracker
 	setInFlight(2)
 

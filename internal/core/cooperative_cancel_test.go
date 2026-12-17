@@ -12,7 +12,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // The cooperative-cancel tests run a real Runner against a real database, with a
@@ -31,7 +30,7 @@ const (
 // connection while the test writes on another, which the shared-cache fixture
 // turns into an intermittent "database is locked" (see
 // TestLeaseHeartbeatStopsOnClaimLoss).
-func walFileOpener(t *testing.T) *gorm.DB {
+func walFileOpener(t *testing.T) *testDB {
 	t.Helper()
 	return newWALFileDB(t)
 }
@@ -212,7 +211,7 @@ type stateReadProbe struct {
 	failNext atomic.Int64
 }
 
-func probeStateReads(t *testing.T, db *gorm.DB) *stateReadProbe {
+func probeStateReads(t *testing.T, db Executor) *stateReadProbe {
 	t.Helper()
 	p := &stateReadProbe{}
 	hookStatements(t, db, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
@@ -239,12 +238,12 @@ func probeStateReads(t *testing.T, db *gorm.DB) *stateReadProbe {
 // coopRunner builds a Runner over db and d with the cooperative-cancel tests'
 // heartbeat and lease.
 func coopRunner(
-	t *testing.T, db *gorm.DB, d Driver, reg *Registry, cooperative bool, obs Observer, logs slog.Handler,
+	t *testing.T, db Executor, d Driver, reg *Registry, cooperative bool, obs Observer, logs slog.Handler,
 	mutators ...func(*RunnerConfig),
 ) *Runner {
 	t.Helper()
 	cfg := RunnerConfig{
-		DB: execOf(db), Driver: d, Registry: reg,
+		DB: db, Driver: d, Registry: reg,
 		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1,
 		LeaseDuration:     coopLease,
 		HeartbeatInterval: coopHeartbeat,
@@ -303,7 +302,7 @@ func (cd *coopDispatch) wait(t *testing.T) {
 
 // coopAttempt is one running attempt of a test.coop job.
 type coopAttempt struct {
-	db       *gorm.DB
+	db       Executor
 	driver   *gatedRenewDriver
 	worker   *coopWorker[coopArgs]
 	probe    *stateReadProbe
@@ -316,7 +315,7 @@ type coopAttempt struct {
 // startCoopAttempt enqueues one test.coop job on db and dispatches it on a Runner
 // with or without CooperativeCancel, returning once the worker is running.
 func startCoopAttempt(
-	t *testing.T, db *gorm.DB, cooperative bool, w *coopWorker[coopArgs], opts InsertOpts,
+	t *testing.T, db Executor, cooperative bool, w *coopWorker[coopArgs], opts InsertOpts,
 	mutators ...func(*RunnerConfig),
 ) *coopAttempt {
 	t.Helper()
@@ -332,7 +331,7 @@ func startCoopAttempt(
 	Register(reg, w)
 	r := coopRunner(t, db, a.driver, reg, cooperative, a.obs, a.logs, mutators...)
 
-	id, err := Insert(context.Background(), NewClient(execOf(db)), coopArgs{V: "x"}, opts)
+	id, err := Insert(context.Background(), NewClient(db), coopArgs{V: "x"}, opts)
 	require.NoError(t, err)
 	a.jobID = id
 	a.dispatch = dispatchOne(t, r, a.driver, w.letGo)
@@ -350,7 +349,7 @@ func (a *coopAttempt) finish(t *testing.T) {
 // latestRun reads the job's newest attempt through the public read.
 func (a *coopAttempt) latestRun(t *testing.T) JobRunView {
 	t.Helper()
-	run, ok, err := LatestRun(context.Background(), execOf(a.db), a.jobID)
+	run, ok, err := LatestRun(context.Background(), a.db, a.jobID)
 	require.NoError(t, err)
 	require.True(t, ok, "the job has a run")
 	return run
@@ -387,7 +386,7 @@ func cooperativeCancelSuite(t *testing.T, open dbOpener) {
 		w := newCoopWorker[coopArgs]("test.coop")
 		a := startCoopAttempt(t, open(t), true, w, InsertOpts{})
 
-		require.NoError(t, CancelJob(ctx, execOf(a.db), a.jobID))
+		require.NoError(t, CancelJob(ctx, a.db, a.jobID))
 		afterCancel := a.driver.renewals.Load()
 		w.waitContextDone(t, coopHeartbeat+coopSlack, "the worker's context must end within one heartbeat of the cancel")
 
@@ -442,7 +441,7 @@ func cooperativeCancelSuite(t *testing.T, open dbOpener) {
 		a := startCoopAttempt(t, open(t), true, w, InsertOpts{})
 		a.probe.failNext.Store(2)
 
-		require.NoError(t, CancelJob(ctx, execOf(a.db), a.jobID))
+		require.NoError(t, CancelJob(ctx, a.db, a.jobID))
 		afterCancel := a.driver.renewals.Load()
 		w.waitContextDone(t, 3*coopHeartbeat+coopSlack, "a failed read must not lose the cancel")
 
@@ -467,7 +466,7 @@ func cooperativeCancelSuite(t *testing.T, open dbOpener) {
 		w.finishAnyway = true
 		a := startCoopAttempt(t, open(t), true, w, InsertOpts{})
 
-		require.NoError(t, CancelJob(ctx, execOf(a.db), a.jobID))
+		require.NoError(t, CancelJob(ctx, a.db, a.jobID))
 		w.waitContextDone(t, coopHeartbeat+coopSlack, "the worker's context must end within one heartbeat of the cancel")
 		require.ErrorIs(t, w.contextCause(), ErrJobCancelled)
 		a.finish(t)
@@ -540,7 +539,7 @@ func reclaimNeverCancelsSuite(t *testing.T, open dbOpener) {
 		{
 			name: "a retry with AllowRunning",
 			take: func(t *testing.T, ctx context.Context, a *coopAttempt) {
-				require.NoError(t, RetryJobWithOptions(ctx, execOf(a.db), a.jobID, RetryOpts{AllowRunning: true}))
+				require.NoError(t, RetryJobWithOptions(ctx, a.db, a.jobID, RetryOpts{AllowRunning: true}))
 			},
 			want: StateAvailable,
 		},
@@ -592,13 +591,13 @@ func TestAReclaimNeverCancelsTheWorker(t *testing.T) {
 // behaves as it always has: a cancel takes the attempt's claim, renewal stops,
 // nothing reads the job's state, and the worker runs to its end, its result
 // recorded superseded.
-func withoutCooperativeCancelSuite(t *testing.T, db *gorm.DB) {
+func withoutCooperativeCancelSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	w := newCoopWorker[coopArgs]("test.coop")
 	a := startCoopAttempt(t, db, false, w, InsertOpts{})
 
-	require.NoError(t, CancelJob(ctx, execOf(a.db), a.jobID))
+	require.NoError(t, CancelJob(ctx, a.db, a.jobID))
 	w.assertContextAlive(t, 10*coopHeartbeat, "without the opt-in a cancel never stops the worker")
 	require.Eventually(t, func() bool {
 		before := a.driver.renewals.Load()
@@ -631,7 +630,7 @@ func TestNewRunnerRefusesCooperativeCancelWithoutAHeartbeat(t *testing.T) {
 	db := newDB(t)
 	build := func(cooperative bool, interval time.Duration) error {
 		_, err := NewRunner(RunnerConfig{
-			DB: execOf(db), Driver: noGraceSQLiteDriver(db), Registry: NewRegistry(), Queues: []string{"default"},
+			DB: db, Driver: noGraceSQLiteDriver(db), Registry: NewRegistry(), Queues: []string{"default"},
 			HeartbeatInterval: interval, CooperativeCancel: cooperative,
 		})
 		return err
@@ -650,19 +649,19 @@ func TestNewRunnerRefusesCooperativeCancelWithoutAHeartbeat(t *testing.T) {
 // cancel still waiting on a running attempt is a cancelled job whose run at the
 // job's attempt still reads outcome started. Once that attempt returns, its run
 // is finished and superseded, and the cancel waits on nothing.
-func assertCancelWaiting(t *testing.T, db *gorm.DB, jobID string, waiting bool) {
+func assertCancelWaiting(t *testing.T, db Executor, jobID string, waiting bool) {
 	t.Helper()
 	ctx := context.Background()
-	job, err := FindJob(ctx, execOf(db), jobID)
+	job, err := FindJob(ctx, db, jobID)
 	require.NoError(t, err)
 	assert.Equal(t, string(StateCancelled), job.State)
 	require.NotNil(t, job.FinalizedAt, "the job is terminal from the cancel on")
 
-	run, ok, err := LatestRun(ctx, execOf(db), jobID)
+	run, ok, err := LatestRun(ctx, db, jobID)
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Equal(t, job.Attempt, run.Attempt, "the latest run is the one at the job's attempt")
-	runs, err := ListRuns(ctx, execOf(db), jobID, ListRunsParams{})
+	runs, err := ListRuns(ctx, db, jobID, ListRunsParams{})
 	require.NoError(t, err)
 	require.NotEmpty(t, runs)
 	assert.Equal(t, run, runs[0], "ListRuns reads the same attempt first")
@@ -694,7 +693,7 @@ func cancelWaitingSuite(t *testing.T, open dbOpener) {
 			w := newCoopWorker[coopArgs]("test.coop")
 			a := startCoopAttempt(t, open(t), cooperative, w, InsertOpts{})
 
-			require.NoError(t, CancelJob(ctx, execOf(a.db), a.jobID))
+			require.NoError(t, CancelJob(ctx, a.db, a.jobID))
 			assertCancelWaiting(t, a.db, a.jobID, true)
 			if cooperative {
 				w.waitContextDone(t, coopHeartbeat+coopSlack, "the cooperative cancel reaches the worker")
@@ -724,7 +723,7 @@ func TestACancelWaitingOnARunningAttemptIsVisible(t *testing.T) {
 // generation, under a cooperative Runner. The cancel fires the parent's barrier;
 // the worker stops and its attempt finalizes as cancelled, superseded, and fires
 // nothing more.
-func cooperativeCancelBarrierSuite(t *testing.T, db *gorm.DB) {
+func cooperativeCancelBarrierSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	d := newGatedRenewDriver(driverForTest(t, db))
@@ -741,7 +740,7 @@ func cooperativeCancelBarrierSuite(t *testing.T, db *gorm.DB) {
 
 	running := pendingChildIDs(t, db, parentID, StateRunning)
 	require.Len(t, running, 1, "the last child is running")
-	require.NoError(t, CancelJob(ctx, execOf(db), running[0]))
+	require.NoError(t, CancelJob(ctx, db, running[0]))
 	assertBarrierContinuations(t, db, parentID, 1)
 
 	w.waitContextDone(t, coopHeartbeat+coopSlack, "the cancelled child's worker is asked to stop")
@@ -750,7 +749,7 @@ func cooperativeCancelBarrierSuite(t *testing.T, db *gorm.DB) {
 	cd.wait(t)
 
 	assertBarrierContinuations(t, db, parentID, 1)
-	run, ok, err := LatestRun(ctx, execOf(db), running[0])
+	run, ok, err := LatestRun(ctx, db, running[0])
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Equal(t, string(OutcomeCancelled), run.Outcome)

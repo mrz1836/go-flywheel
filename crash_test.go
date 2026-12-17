@@ -4,20 +4,19 @@ package flywheel_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	_ "github.com/glebarez/go-sqlite"  // the "sqlite" database/sql driver
+	_ "github.com/jackc/pgx/v5/stdlib" // the "pgx" database/sql driver
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/mrz1836/go-flywheel/internal/crashtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // crashLease is the lease the killed runner holds. It is short so the test waits
@@ -54,40 +53,53 @@ func (finishWorker) Work(context.Context, *flywheel.Job[holdArgs]) (flywheel.Res
 	return flywheel.Result{}, nil
 }
 
-// openCrashDB opens the database a DSN names, for the parent and the child alike.
-func openCrashDB(dsn string) (*gorm.DB, error) {
-	var dial gorm.Dialector
+// openCrashDB opens the database a DSN names through database/sql, for the
+// parent and the child alike.
+func openCrashDB(dsn string) (*sql.DB, error) {
+	driver := "sqlite"
 	if strings.HasPrefix(dsn, "postgres") {
-		dial = postgres.Open(dsn)
-	} else {
-		dial = sqlite.Open(dsn)
+		driver = "pgx"
 	}
-	return gorm.Open(dial, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	return sql.Open(driver, dsn)
+}
+
+// newCrashWALFile returns a migrated SQLite WAL file, which parent and child
+// share, and its DSN. In-memory SQLite would give the child a database of its
+// own.
+func newCrashWALFile(t *testing.T) (flywheel.Executor, string) {
+	t.Helper()
+	dsn := "file:" + t.TempDir() + "/flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
+	sqlDB, err := openCrashDB(dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	db := flywheel.WrapSQL(sqlDB)
+	require.NoError(t, flywheel.Migrate(db))
+	return db, dsn
 }
 
 // newCrashNode builds a one-runner node over db whose workers are registered by reg.
-func newCrashNode(db *gorm.DB, reg *flywheel.Registry) (*flywheel.Node, error) {
+func newCrashNode(db flywheel.Executor, reg *flywheel.Registry) (*flywheel.Node, error) {
 	return newCrashNodeLeased(db, reg, crashLease, 0)
 }
 
 // newCrashNodeLeased is newCrashNode with the lease and the heartbeat interval
 // given; a zero heartbeat takes the runner's default of a third of the lease.
-func newCrashNodeLeased(db *gorm.DB, reg *flywheel.Registry, lease, heartbeat time.Duration) (*flywheel.Node, error) {
+func newCrashNodeLeased(db flywheel.Executor, reg *flywheel.Registry, lease, heartbeat time.Duration) (*flywheel.Node, error) {
 	return newCrashNodeLeasedConcurrent(db, reg, lease, heartbeat, 1)
 }
 
 // newCrashNodeLeasedConcurrent is newCrashNodeLeased with the runner's concurrency
 // given, for a child that holds several jobs at once. SQLite allows one.
 func newCrashNodeLeasedConcurrent(
-	db *gorm.DB, reg *flywheel.Registry, lease, heartbeat time.Duration, concurrency int,
+	db flywheel.Executor, reg *flywheel.Registry, lease, heartbeat time.Duration, concurrency int,
 ) (*flywheel.Node, error) {
-	driver := flywheel.NewSQLiteDriver(flywheeltest.ExecutorOf(db))
-	if db.Name() == "postgres" {
-		driver = flywheel.NewPostgresDriver(flywheeltest.ExecutorOf(db))
+	driver := flywheel.NewSQLiteDriver(db)
+	if dialectOf(db) == flywheel.DialectPostgres {
+		driver = flywheel.NewPostgresDriver(db)
 	}
 	return flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
-			DB:                flywheeltest.ExecutorOf(db),
+			DB:                db,
 			Driver:            driver,
 			Registry:          reg,
 			Queues:            []string{"default"},
@@ -103,24 +115,24 @@ func newCrashNodeLeasedConcurrent(
 // newCrashScheduler builds a scheduler over db whose sweep reclaims a lease the
 // moment it expires, so a test that kills a runner waits for the lease alone. The
 // grace is exercised by the outage and grace tests.
-func newCrashScheduler(db *gorm.DB, client *flywheel.Client) (*flywheel.Scheduler, error) {
+func newCrashScheduler(db flywheel.Executor, client *flywheel.Client) (*flywheel.Scheduler, error) {
 	return newCrashSchedulerGrace(db, client, -1)
 }
 
 // newCrashSchedulerGrace is newCrashScheduler with the sweep's reclaim grace
 // given: zero selects the default and a negative value disables it.
-func newCrashSchedulerGrace(db *gorm.DB, client *flywheel.Client, grace time.Duration) (*flywheel.Scheduler, error) {
+func newCrashSchedulerGrace(db flywheel.Executor, client *flywheel.Client, grace time.Duration) (*flywheel.Scheduler, error) {
 	opts := flywheel.DriverOpts{ReclaimGrace: grace}
 	var driver flywheel.Driver
-	if db.Name() == "postgres" {
-		driver = flywheel.NewPostgresDriverWithOptions(flywheeltest.ExecutorOf(db), opts)
+	if dialectOf(db) == flywheel.DialectPostgres {
+		driver = flywheel.NewPostgresDriverWithOptions(db, opts)
 	} else {
 		var err error
-		if driver, err = flywheel.NewSQLiteDriverWithOptions(flywheeltest.ExecutorOf(db), flywheel.SQLiteOpts{DriverOpts: opts, SkipPragmaCheck: true}); err != nil {
+		if driver, err = flywheel.NewSQLiteDriverWithOptions(db, flywheel.SQLiteOpts{DriverOpts: opts, SkipPragmaCheck: true}); err != nil {
 			return nil, err
 		}
 	}
-	return flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{DB: flywheeltest.ExecutorOf(db), Client: client, Driver: driver})
+	return flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{DB: db, Client: client, Driver: driver})
 }
 
 // TestCrashChild is the entry point a child process runs; see crashtest.
@@ -132,18 +144,14 @@ func TestCrashChild(t *testing.T) {
 		}
 		reg := flywheel.NewRegistry()
 		flywheel.Register(reg, holdWorker{})
-		node, err := newCrashNode(db, reg)
+		node, err := newCrashNode(flywheel.WrapSQL(db), reg)
 		if err != nil {
 			return err
 		}
 		return node.Run(ctx)
 	})
 	crashtest.Register("idle-connection", func(ctx context.Context, in crashtest.Input) error {
-		db, err := openCrashDB(in["dsn"])
-		if err != nil {
-			return err
-		}
-		sqlDB, err := db.DB()
+		sqlDB, err := openCrashDB(in["dsn"])
 		if err != nil {
 			return err
 		}
@@ -184,10 +192,11 @@ type crashJob struct {
 	LeaseToken *string
 }
 
-func readCrashJob(t *testing.T, db *gorm.DB, id string) crashJob {
+func readCrashJob(t *testing.T, db flywheel.Executor, id string) crashJob {
 	t.Helper()
 	var j crashJob
-	require.NoError(t, db.Raw(`SELECT state, attempt, lease_token FROM jobs WHERE id = ?`, id).Scan(&j).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT state, attempt, lease_token FROM jobs WHERE id = $1`, id).
+		Scan(&j.State, &j.Attempt, &j.LeaseToken))
 	return j
 }
 
@@ -195,11 +204,11 @@ func readCrashJob(t *testing.T, db *gorm.DB, id string) crashJob {
 // job and blocks inside its worker; the test SIGKILLs it. The claim and the run
 // stub stay committed (nothing ran to release them), the sweep reclaims the job
 // once the lease has run out, and a runner in the test finishes it on attempt two.
-func killARunnerMidAttempt(t *testing.T, db *gorm.DB, dsn string) {
+func killARunnerMidAttempt(t *testing.T, db flywheel.Executor, dsn string) {
 	t.Helper()
 	ctx := context.Background()
 
-	id, err := flywheel.Insert(ctx, flywheel.NewClient(flywheeltest.ExecutorOf(db)), holdArgs{}, flywheel.InsertOpts{})
+	id, err := flywheel.Insert(ctx, flywheel.NewClient(db), holdArgs{}, flywheel.InsertOpts{})
 	require.NoError(t, err)
 
 	child := crashtest.Start(t, "hold-a-job", crashtest.Input{"dsn": dsn})
@@ -213,7 +222,7 @@ func killARunnerMidAttempt(t *testing.T, db *gorm.DB, dsn string) {
 	assert.Equal(t, 1, job.Attempt)
 	require.NotNil(t, job.LeaseToken)
 	assert.NotEmpty(t, *job.LeaseToken)
-	runs, err := flywheel.ListRuns(ctx, flywheeltest.ExecutorOf(db), id, flywheel.ListRunsParams{})
+	runs, err := flywheel.ListRuns(ctx, db, id, flywheel.ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	assert.Equal(t, string(flywheel.OutcomeStarted), runs[0].Outcome)
@@ -221,7 +230,7 @@ func killARunnerMidAttempt(t *testing.T, db *gorm.DB, dsn string) {
 
 	// Nothing renews the lease now, so the sweep reclaims the job as soon as it
 	// has expired. Poll the sweep rather than sleeping out the lease.
-	sched, err := newCrashScheduler(db, flywheel.NewClient(flywheeltest.ExecutorOf(db)))
+	sched, err := newCrashScheduler(db, flywheel.NewClient(db))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		n, sweepErr := sched.Sweep(ctx)
@@ -245,7 +254,7 @@ func killARunnerMidAttempt(t *testing.T, db *gorm.DB, dsn string) {
 	})
 	flywheeltest.WaitForJobState(t, db, id, string(flywheel.StateSucceeded), 30*time.Second)
 
-	runs, err = flywheel.ListRuns(ctx, flywheeltest.ExecutorOf(db), id, flywheel.ListRunsParams{})
+	runs, err = flywheel.ListRuns(ctx, db, id, flywheel.ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 2, "one run for the killed attempt, one for the retry")
 	byAttempt := map[int]string{}
@@ -262,14 +271,6 @@ func killARunnerMidAttempt(t *testing.T, db *gorm.DB, dsn string) {
 // a database of its own.
 func TestSIGKILLLeavesTheClaimAndTheSweepRecoversIt(t *testing.T) {
 	t.Parallel()
-	dsn := "file:" + t.TempDir() + "/flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
-	db, err := openCrashDB(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if sqlDB, derr := db.DB(); derr == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	require.NoError(t, flywheel.Migrate(flywheeltest.ExecutorOf(db)))
+	db, dsn := newCrashWALFile(t)
 	killARunnerMidAttempt(t, db, dsn)
 }

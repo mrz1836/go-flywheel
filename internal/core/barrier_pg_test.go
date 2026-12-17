@@ -11,7 +11,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestBarrierFiresExactlyOnceUnderConcurrentChaosPostgres is A7: a barrier over
@@ -39,12 +38,14 @@ func TestBarrierFiresExactlyOnceUnderConcurrentChaosPostgres(t *testing.T) {
 // barrier over `children` children (continuation on its own queue so the drain
 // never claims it), drains them concurrently through a mix of outcomes, and asserts
 // the continuation landed exactly once.
-func runBarrierChaosRep(t *testing.T, db *gorm.DB, rep, children, workers int) {
+func runBarrierChaosRep(t *testing.T, db Executor, rep, children, workers int) {
 	t.Helper()
 	ctx := context.Background()
-	require.NoError(t, db.Exec(`DELETE FROM job_runs`).Error)
-	require.NoError(t, db.Exec(`DELETE FROM jobs`).Error)
-	d := NewPostgresDriver(execOf(db))
+	_, err := db.Exec(ctx, `DELETE FROM job_runs`)
+	require.NoError(t, err)
+	_, err = db.Exec(ctx, `DELETE FROM jobs`)
+	require.NoError(t, err)
+	d := NewPostgresDriver(db)
 
 	// Declare the barrier: a parent on the default queue fanning out `children`
 	// children, with the continuation routed to its own queue.
@@ -73,19 +74,27 @@ func runBarrierChaosRep(t *testing.T, db *gorm.DB, rep, children, workers int) {
 	wg.Wait()
 
 	// Every child reached a terminal state, and the continuation landed exactly once.
-	var pending int64
-	require.NoError(t, db.Model(&jobRow{}).
-		Where("parent_job_id = ? AND kind = ? AND state NOT IN ?", "P", "child", terminalStateStrings()).
-		Count(&pending).Error)
+	pending, err := countPendingChaosChildren(ctx, db)
+	require.NoError(t, err)
 	require.Zero(t, pending, "rep %d: every child must reach a terminal state", rep)
 
-	var conts []jobRow
-	require.NoError(t, db.Where("kind = ?", "finalize").Find(&conts).Error)
+	conts := loadJobs(t, db, "kind = $1 AND deleted_at IS NULL", "finalize")
 	require.Len(t, conts, 1, "rep %d: the barrier fires exactly once under concurrency", rep)
 	require.NotNil(t, conts[0].UniqueKey)
 	assert.Equal(t, "barrier:P", *conts[0].UniqueKey, "rep %d: the continuation is barrier-keyed", rep)
 	require.NotNil(t, conts[0].ParentJobID)
 	assert.Equal(t, "P", *conts[0].ParentJobID)
+}
+
+// countPendingChaosChildren counts the live children of the chaos parent P
+// that have not reached a terminal state.
+func countPendingChaosChildren(ctx context.Context, db Executor) (int64, error) {
+	var a sqlArgs
+	query := `SELECT count(*) FROM jobs WHERE parent_job_id = ` + a.bind("P") + ` AND kind = ` + a.bind("child") +
+		` AND state NOT IN ` + a.bindList(terminalStateStrings()) + ` AND deleted_at IS NULL`
+	var n int64
+	err := db.QueryRow(ctx, query, a.vals...).Scan(&n)
+	return n, err
 }
 
 // drainBarrierChildren is one worker's loop: it claims children and finalizes each
@@ -95,7 +104,7 @@ func runBarrierChaosRep(t *testing.T, db *gorm.DB, rep, children, workers int) {
 //
 //nolint:revive // ctx-as-second-arg matches the testing.TB-first helper convention
 func drainBarrierChildren(
-	t *testing.T, d Driver, db *gorm.DB, ctx context.Context,
+	t *testing.T, d Driver, db Executor, ctx context.Context,
 	tags []string, nextTag *atomic.Int64, seen *sync.Map,
 ) {
 	t.Helper()
@@ -105,10 +114,8 @@ func drainBarrierChildren(
 		if len(batch) == 0 {
 			// Nothing claimable. If no child is still pending, this worker is done;
 			// otherwise a retrying or just-reset child is briefly out of the ready set.
-			var pending int64
-			require.NoError(t, db.Model(&jobRow{}).
-				Where("parent_job_id = ? AND kind = ? AND state NOT IN ?", "P", "child", terminalStateStrings()).
-				Count(&pending).Error)
+			pending, err := countPendingChaosChildren(ctx, db)
+			require.NoError(t, err)
 			if pending == 0 {
 				return
 			}
@@ -128,7 +135,7 @@ func drainBarrierChildren(
 // applyChaosOutcome finalizes child through the outcome its tag names.
 //
 //nolint:revive // ctx-as-second-arg matches the testing.TB-first helper convention
-func applyChaosOutcome(t *testing.T, d Driver, db *gorm.DB, ctx context.Context, child RawJob, tag string) {
+func applyChaosOutcome(t *testing.T, d Driver, db Executor, ctx context.Context, child RawJob, tag string) {
 	t.Helper()
 	switch tag {
 	case "retry":
@@ -142,13 +149,15 @@ func applyChaosOutcome(t *testing.T, d Driver, db *gorm.DB, ctx context.Context,
 		// Reclaim the child under the attempt: clear its token so the finalize is
 		// superseded (and must not fire the barrier), then return it to available so
 		// the drain re-claims and completes it.
-		require.NoError(t, db.Model(&jobRow{}).Where("id = ?", child.ID).Update("lease_token", nil).Error)
+		_, err := db.Exec(ctx, `UPDATE jobs SET lease_token = NULL, updated_at = $1 WHERE id = $2 AND deleted_at IS NULL`,
+			time.Now(), child.ID)
+		require.NoError(t, err)
 		out := finalizeJob(t, d, ctx, child, Result{}, nil)
 		require.True(t, out.Superseded, "a cleared token supersedes the finalize")
-		require.NoError(t, db.Model(&jobRow{}).Where("id = ?", child.ID).Updates(map[string]any{
-			"state": string(StateAvailable), "leased_until": nil, "lease_token": nil,
-			"scheduled_at": time.Now().Add(-time.Second),
-		}).Error)
+		_, err = db.Exec(ctx, `UPDATE jobs SET state = $1, leased_until = NULL, lease_token = NULL, scheduled_at = $2,
+			updated_at = $3 WHERE id = $4 AND deleted_at IS NULL`,
+			string(StateAvailable), time.Now().Add(-time.Second), time.Now(), child.ID)
+		require.NoError(t, err)
 	default: // "succeed"
 		finalizeJob(t, d, ctx, child, Result{}, nil)
 	}

@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -47,7 +47,7 @@ func TestTokenBucketConstructorRejectsInvalidConfig(t *testing.T) {
 // admits an initial burst up to Burst — then denies with a retry hint once drained.
 func TestTokenBucketInitialBurstThenDenies(t *testing.T) {
 	t.Parallel()
-	ctx := models.WithClock(context.Background(), newManualClock(tbAnchor))
+	ctx := clock.WithClock(context.Background(), newManualClock(tbAnchor))
 	tb := NewTokenBucket(TokenBucketConfig{Rate: 10, Interval: time.Second, Burst: 5})
 
 	g, err := tb.Acquire(ctx, "r", 10)
@@ -65,7 +65,7 @@ func TestTokenBucketInitialBurstThenDenies(t *testing.T) {
 func TestTokenBucketRefillsAtRateCappedAtBurst(t *testing.T) {
 	t.Parallel()
 	clk := newManualClock(tbAnchor)
-	ctx := models.WithClock(context.Background(), clk)
+	ctx := clock.WithClock(context.Background(), clk)
 	tb := NewTokenBucket(TokenBucketConfig{Rate: 10, Interval: time.Second, Burst: 10})
 
 	g, err := tb.Acquire(ctx, "r", 10)
@@ -89,7 +89,7 @@ func TestTokenBucketRefillsAtRateCappedAtBurst(t *testing.T) {
 func TestTokenBucketRetryAfterIsExact(t *testing.T) {
 	t.Parallel()
 	clk := newManualClock(tbAnchor)
-	ctx := models.WithClock(context.Background(), clk)
+	ctx := clock.WithClock(context.Background(), clk)
 	tb := NewTokenBucket(TokenBucketConfig{Rate: 4, Interval: time.Second, Burst: 4})
 
 	_, err := tb.Acquire(ctx, "r", 4) // drain to zero
@@ -161,7 +161,7 @@ func TestTokenBucketMaxConcurrentCapsHoldersAndReleaseIsIdempotent(t *testing.T)
 // resource string and nothing else.
 func TestTokenBucketKeysOnResource(t *testing.T) {
 	t.Parallel()
-	ctx := models.WithClock(context.Background(), newManualClock(tbAnchor))
+	ctx := clock.WithClock(context.Background(), newManualClock(tbAnchor))
 	tb := NewTokenBucket(TokenBucketConfig{Rate: 2, Interval: time.Second, Burst: 2})
 
 	g, err := tb.Acquire(ctx, "provider:a", 2)

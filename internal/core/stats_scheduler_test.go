@@ -39,7 +39,7 @@ func TestRollupLogsEachAnomalyOnsetOnce(t *testing.T) {
 
 	h := &captureHandler{}
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(h),
+		DB: db, Client: NewClient(db), Logger: slog.New(h),
 		StatsRollupInterval: time.Minute, StatsAnomalyLog: true,
 	})
 	ctx := fixedClockCtx(hourAt(rollupBase, 13).Add(10 * time.Minute))
@@ -76,7 +76,7 @@ func TestRollupDoesNotWarnAboutOldHistory(t *testing.T) {
 	seedHistory(t, db, runs)
 	h := &captureHandler{}
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(h),
+		DB: db, Client: NewClient(db), Logger: slog.New(h),
 		StatsRollupInterval: time.Minute, StatsAnomalyLog: true,
 	})
 	s.rollupOnce(fixedClockCtx(hourAt(rollupBase, 13+24)))
@@ -97,7 +97,7 @@ func TestHeartbeatCountsSlowRunsAndWarnsOnce(t *testing.T) {
 	seedHistory(t, db, hist)
 	h := &captureHandler{}
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(h),
+		DB: db, Client: NewClient(db), Logger: slog.New(h),
 		StatsRollupInterval: time.Minute, HealthSampleInterval: time.Minute,
 	})
 	ctx := fixedClockCtx(inspectT0)
@@ -117,7 +117,8 @@ func TestHeartbeatCountsSlowRunsAndWarnsOnce(t *testing.T) {
 	require.Len(t, warns, 1, "warned once, not once per pulse")
 	assert.Equal(t, "stuck", warns[0].attrs["job_id"].String())
 
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", "stuck").Update("state", string(StateSucceeded)).Error)
+	mustExec(t, db, `UPDATE jobs SET state = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`,
+		string(StateSucceeded), time.Now(), "stuck")
 	s.logHealth(ctx)
 	assert.EqualValues(t, 0, h.recordsFor(healthLogMsg)[2].attrs["slow_running"].Int64())
 	assert.Empty(t, s.stats.warned, "a run no longer slow leaves the dedup set")
@@ -130,7 +131,7 @@ func TestHeartbeatOmitsSlowRunningWithoutTheRollup(t *testing.T) {
 	db := newDB(t)
 	h := &captureHandler{}
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(h), HealthSampleInterval: time.Minute,
+		DB: db, Client: NewClient(db), Logger: slog.New(h), HealthSampleInterval: time.Minute,
 	})
 	s.logHealth(context.Background())
 	pulses := h.recordsFor(healthLogMsg)
@@ -151,7 +152,7 @@ func TestRollupOnceLogsCatchUp(t *testing.T) {
 	seedHistory(t, db, runs)
 	h := &captureHandler{}
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Logger: slog.New(h),
+		DB: db, Client: NewClient(db), Logger: slog.New(h),
 		StatsRollupInterval: time.Minute, StatsMaxHoursPerPass: 2,
 	})
 	s.rollupOnce(fixedClockCtx(hourAt(rollupBase, 6)))

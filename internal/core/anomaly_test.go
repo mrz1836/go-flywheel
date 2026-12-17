@@ -11,7 +11,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // noiseKind is one synthetic kind's normal behavior in the noise suite.
@@ -56,7 +55,7 @@ type injection struct {
 // and a 1.5× diurnal swing, a Poisson-ish volume that carries the same diurnal
 // swing and, for a spiky kind, occasional 6× bursts, and a binomial discard
 // count.
-func synthesizeRollups(t testing.TB, db *gorm.DB, rng *rand.Rand, base time.Time, inject ...injection) {
+func synthesizeRollups(t testing.TB, db Executor, rng *rand.Rand, base time.Time, inject ...injection) {
 	t.Helper()
 	var rows []jobStatsHourlyRow
 	for h := range noiseHours {
@@ -106,20 +105,23 @@ func synthesizeRollups(t testing.TB, db *gorm.DB, rng *rand.Rand, base time.Time
 		}
 		rows = append(rows, hourRows(hour, aggs, hour)...)
 	}
-	require.NoError(t, db.CreateInBatches(rows, 500).Error)
+	for lo := 0; lo < len(rows); lo += 500 {
+		batch := rows[lo:min(lo+500, len(rows))]
+		require.NoError(t, statsHourlyTable.upsert(context.Background(), db, len(batch), statsHourlyArgs(batch)))
+	}
 	// Record the synthesized hours as covered, as the rollup that wrote them would.
 	end := base.Add(noiseHours * time.Hour)
-	require.NoError(t, ensureStatsProgress(context.Background(), execOf(db), base, end))
-	require.NoError(t, markCovered(context.Background(), execOf(db), stepUp(base, end), end))
+	require.NoError(t, ensureStatsProgress(context.Background(), db, base, end))
+	require.NoError(t, markCovered(context.Background(), db, stepUp(base, end), end))
 }
 
 // evaluateWeek runs Anomalies for every hour of the evaluated (second) week and
 // returns every anomaly reported, onsets and continuations alike.
-func evaluateWeek(t testing.TB, db *gorm.DB, base time.Time) []Anomaly {
+func evaluateWeek(t testing.TB, db Executor, base time.Time) []Anomaly {
 	t.Helper()
 	var all []Anomaly
 	for h := 7 * 24; h < noiseHours; h++ {
-		got, err := Anomalies(context.Background(), execOf(db), AnomalyParams{Hour: base.Add(time.Duration(h) * time.Hour)})
+		got, err := Anomalies(context.Background(), db, AnomalyParams{Hour: base.Add(time.Duration(h) * time.Hour)})
 		require.NoError(t, err)
 		all = append(all, got...)
 	}
@@ -208,7 +210,7 @@ func TestAnomalyNoiseSuiteFlagsRealRegressionsOnce(t *testing.T) {
 func TestAnomaliesReportContinuationsAndDefaults(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	empty, err := Anomalies(ctx, execOf(newDB(t)), AnomalyParams{})
+	empty, err := Anomalies(ctx, newDB(t), AnomalyParams{})
 	require.NoError(t, err)
 	assert.Empty(t, empty)
 
@@ -217,7 +219,7 @@ func TestAnomaliesReportContinuationsAndDefaults(t *testing.T) {
 	regressAt := noiseHours - 4
 	synthesizeRollups(t, db, rng, rollupBase, injection{kind: "medium", from: regressAt, hours: 4, durationMult: 4})
 
-	latest, err := Anomalies(ctx, execOf(db), AnomalyParams{})
+	latest, err := Anomalies(ctx, db, AnomalyParams{})
 	require.NoError(t, err)
 	require.Len(t, latest, 1, "the zero Hour evaluates the last rolled hour")
 	assert.False(t, latest[0].Onset, "four hours in, it is a continuation")
@@ -225,7 +227,7 @@ func TestAnomaliesReportContinuationsAndDefaults(t *testing.T) {
 
 	var onsetHours []time.Time
 	for h := regressAt - 1; h < noiseHours; h++ {
-		got, err := Anomalies(ctx, execOf(db), AnomalyParams{Hour: rollupBase.Add(time.Duration(h) * time.Hour)})
+		got, err := Anomalies(ctx, db, AnomalyParams{Hour: rollupBase.Add(time.Duration(h) * time.Hour)})
 		require.NoError(t, err)
 		for _, a := range got {
 			if a.Onset {
@@ -235,7 +237,7 @@ func TestAnomaliesReportContinuationsAndDefaults(t *testing.T) {
 	}
 	assert.Len(t, onsetHours, 1, "a sustained anomaly has exactly one onset")
 
-	strict, err := Anomalies(ctx, execOf(db), AnomalyParams{
+	strict, err := Anomalies(ctx, db, AnomalyParams{
 		Thresholds: AnomalyThresholds{DurationRatio: 10},
 	})
 	require.NoError(t, err)

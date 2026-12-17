@@ -5,18 +5,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // leasedUntil reads a job's lease expiry, nil when it holds no lease.
-func leasedUntil(t testing.TB, db *gorm.DB, jobID string) *time.Time {
+func leasedUntil(t testing.TB, db Executor, jobID string) *time.Time {
 	t.Helper()
-	var row jobRow
-	require.NoError(t, db.Select("leased_until").Where("id = ?", jobID).First(&row).Error)
-	return row.LeasedUntil
+	var until *time.Time
+	require.NoError(t, db.QueryRow(context.Background(),
+		`SELECT leased_until FROM jobs WHERE id = $1 AND deleted_at IS NULL`, jobID).Scan(&until))
+	return until
 }
 
 // TestRenewLeaseExtendsAHeldClaim is the happy path: the claim that holds the
@@ -94,7 +94,7 @@ func TestRenewLeaseRejectsANonRunningJob(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 
-	token := models.NewID()
+	token := ids.NewID()
 	seedJob(t, db, jobRow{
 		ID: "renew-terminal", Kind: "k", Queue: "default", State: string(StateSucceeded),
 		LeaseToken: &token, MaxAttempts: 5, CreatedAt: now, UpdatedAt: now, ScheduledAt: now,

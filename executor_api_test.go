@@ -14,6 +14,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// dialectOf returns the dialect ex reports, PostgreSQL when it reports none.
+func dialectOf(ex flywheel.Executor) flywheel.Dialect {
+	if p, ok := ex.(flywheel.DialectProvider); ok {
+		return p.Dialect()
+	}
+	return flywheel.DialectPostgres
+}
+
 // openSQLitePool opens a migrated SQLite file database through database/sql,
 // with the connection settings the runtime requires, and returns the pool and
 // the executor over it.

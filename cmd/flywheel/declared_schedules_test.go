@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"regexp"
 	"strings"
@@ -10,28 +11,111 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-flywheel/internal/stmthook"
 	"github.com/mrz1836/go-flywheel/workers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
 
-// periodicReadSQL matches a read of job_periodics, as stmthook.Normalize
-// renders it.
+// periodicReadSQL matches a read of job_periodics, its whitespace collapsed and
+// its identifier quotes dropped.
 var periodicReadSQL = regexp.MustCompile(`^SELECT .* FROM job_periodics\b`)
 
+// errPeriodicRead is the error a read of job_periodics fails with under
+// failPeriodicReads.
+var errPeriodicRead = errors.New("injected job_periodics read failure")
+
 // failPeriodicReads makes every read of job_periodics through db fail, leaving
-// every other statement alone.
+// every other statement alone. It replaces db's connection pool with one that
+// refuses such a read, on the pool and in every transaction the pool begins, so
+// the test keeps passing the same handle.
 func failPeriodicReads(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	stmthook.Install(t, db, stmthook.Hook{Before: func(_ context.Context, query string, _ []any) error {
-		if periodicReadSQL.MatchString(stmthook.Normalize(query)) {
-			return errors.New("injected job_periodics read failure")
-		}
-		return nil
-	}})
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	db.Statement.ConnPool = &periodicFailingPool{periodicFailingConn: periodicFailingConn{conn: sqlDB}, db: sqlDB}
 }
+
+// isPeriodicRead reports whether query reads job_periodics.
+func isPeriodicRead(query string) bool {
+	normalized := strings.NewReplacer(`"`, "", "`", "").Replace(strings.Join(strings.Fields(query), " "))
+	return periodicReadSQL.MatchString(normalized)
+}
+
+// sqlConn is what a *sql.DB and a *sql.Tx share for the statements GORM sends.
+type sqlConn interface {
+	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// periodicFailingConn runs each statement on conn, except a read of
+// job_periodics, which it fails.
+type periodicFailingConn struct {
+	conn sqlConn
+}
+
+// PrepareContext implements gorm.ConnPool.
+func (c periodicFailingConn) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	return c.conn.PrepareContext(ctx, query)
+}
+
+// ExecContext implements gorm.ConnPool.
+func (c periodicFailingConn) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return c.conn.ExecContext(ctx, query, args...)
+}
+
+// QueryContext implements gorm.ConnPool.
+func (c periodicFailingConn) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if isPeriodicRead(query) {
+		return nil, errPeriodicRead
+	}
+	return c.conn.QueryContext(ctx, query, args...)
+}
+
+// QueryRowContext implements gorm.ConnPool. A *sql.Row cannot carry an error
+// of the caller's, so a refused read runs a statement that fails on SQLite.
+func (c periodicFailingConn) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if isPeriodicRead(query) {
+		return c.conn.QueryRowContext(ctx, "SELECT injected_job_periodics_read_failure")
+	}
+	return c.conn.QueryRowContext(ctx, query, args...)
+}
+
+// periodicFailingPool is a GORM connection pool over a *sql.DB that fails reads
+// of job_periodics.
+type periodicFailingPool struct {
+	periodicFailingConn
+
+	db *sql.DB
+}
+
+// BeginTx implements gorm.ConnPoolBeginner: the transaction fails the same
+// reads.
+func (p *periodicFailingPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	tx, err := p.db.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &periodicFailingTx{periodicFailingConn: periodicFailingConn{conn: tx}, tx: tx}, nil
+}
+
+// GetDBConn implements gorm.GetDBConnector, for db.DB().
+func (p *periodicFailingPool) GetDBConn() (*sql.DB, error) { return p.db, nil }
+
+// periodicFailingTx is a transaction a periodicFailingPool began.
+type periodicFailingTx struct {
+	periodicFailingConn
+
+	tx *sql.Tx
+}
+
+// Commit implements gorm.TxCommitter.
+func (t *periodicFailingTx) Commit() error { return t.tx.Commit() }
+
+// Rollback implements gorm.TxCommitter.
+func (t *periodicFailingTx) Rollback() error { return t.tx.Rollback() }
 
 // cliTestDriver returns a SQLite Driver over db without the pragma check, for a
 // test that hands doctor a handle the check would complain about — a closed one,
