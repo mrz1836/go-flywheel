@@ -14,10 +14,10 @@ import (
 	ft "github.com/mrz1836/go-flywheel/flywheeltest"
 	core "github.com/mrz1836/go-flywheel/internal/core"
 	"github.com/mrz1836/go-flywheel/internal/stmthook"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // The tests in this file pin what a registering Node's statements do with its
@@ -26,12 +26,13 @@ import (
 // a text and a uuid id column, in registry_sql_pg_test.go.
 
 // registryOpener opens a migrated database for the registry tests.
-type registryOpener func(t *testing.T) *gorm.DB
+type registryOpener func(t *testing.T) core.Executor
 
-// sqliteRegistryDB is the SQLite registryOpener.
-func sqliteRegistryDB(t *testing.T) *gorm.DB {
+// sqliteRegistryDB is the SQLite registryOpener: a migrated database a
+// statement hook can be installed on.
+func sqliteRegistryDB(t *testing.T) core.Executor {
 	t.Helper()
-	return ft.NewDB(t)
+	return stmthook.Wrap(ft.NewDB(t))
 }
 
 func TestNodeRegistryStatements(t *testing.T) {
@@ -52,24 +53,24 @@ func registryClock() time.Time {
 
 // clockAt returns a context whose clock reads at.
 func clockAt(at time.Time) context.Context {
-	return models.WithClock(context.Background(), models.NewFixedClock(at))
+	return clock.WithClock(context.Background(), clock.NewFixedClock(at))
 }
 
 // registryRunner builds an unstarted runner over db, named and hosting
 // node.mail, as a node hosts it.
-func registryRunner(t *testing.T, db *gorm.DB) *hostedRunner {
+func registryRunner(t *testing.T, db core.Executor) *hostedRunner {
 	t.Helper()
 	reg := core.NewRegistry()
 	core.Register(reg, &mailWorker{release: make(chan struct{})})
-	driver, concurrency := core.NewPostgresDriver(ft.ExecutorOf(db)), 3
-	if db.Name() == "sqlite" {
+	driver, concurrency := core.NewPostgresDriver(db), 3
+	if isSQLite(db) {
 		var err error
-		driver, err = core.NewSQLiteDriverWithOptions(ft.ExecutorOf(db), core.SQLiteOpts{SkipPragmaCheck: true})
+		driver, err = core.NewSQLiteDriverWithOptions(db, core.SQLiteOpts{SkipPragmaCheck: true})
 		require.NoError(t, err)
 		concurrency = 1
 	}
 	hr, err := newHostedRunner(core.RunnerConfig{
-		Name: "mailer", DB: ft.ExecutorOf(db), Driver: driver, Registry: reg, Queues: []string{"mail"},
+		Name: "mailer", DB: db, Driver: driver, Registry: reg, Queues: []string{"mail"},
 		ClaimAnyClass: true, Concurrency: concurrency,
 	})
 	require.NoError(t, err)
@@ -80,13 +81,13 @@ func registryRunner(t *testing.T, db *gorm.DB) *hostedRunner {
 // hosted, keeping other nodes' rows for retention, and logging to logs. It
 // returns how many times a requested drain was answered.
 func testRegistration(
-	db *gorm.DB, logs *bytes.Buffer, retention time.Duration, hosted ...*hostedRunner,
+	db core.Executor, logs *bytes.Buffer, retention time.Duration, hosted ...*hostedRunner,
 ) (*registration, *atomic.Int32) {
 	drains := &atomic.Int32{}
 	return &registration{
-		db: ft.ExecutorOf(db), logger: slog.New(slog.NewTextHandler(logs, nil)), interval: time.Hour,
+		db: db, logger: slog.New(slog.NewTextHandler(logs, nil)), interval: time.Hour,
 		runners: func() []*hostedRunner { return hosted }, drain: func() { drains.Add(1) },
-		id: models.NewID(), executor: "host-a:41", host: "host-a", version: "v1.2.3", commit: "abc123",
+		id: ids.NewID(), executor: "host-a:41", host: "host-a", version: "v1.2.3", commit: "abc123",
 		scheduler: retention > 0, retention: retention,
 	}, drains
 }
@@ -119,51 +120,27 @@ func pruneAt(g *registration, now time.Time) {
 	g.prune(clockAt(now))
 }
 
-// readNodeRow reads id's job_nodes row.
-func readNodeRow(t *testing.T, db *gorm.DB, id string) nodeRow {
-	t.Helper()
-	var row nodeRow
-	require.NoError(t, db.Where("id = ?", id).First(&row).Error)
-	return row
-}
-
-// nodeColumns reads every column of id's job_nodes row by name.
-func nodeColumns(t *testing.T, db *gorm.DB, id string) map[string]any {
-	t.Helper()
-	row := map[string]any{}
-	require.NoError(t, db.Table("job_nodes").Where("id = ?", id).Take(&row).Error)
-	return row
-}
-
-// nodeRowCount counts the job_nodes rows among ids.
-func nodeRowCount(t *testing.T, db *gorm.DB, ids []string) int64 {
-	t.Helper()
-	var n int64
-	require.NoError(t, db.Model(&nodeRow{}).Where("id IN ?", ids).Count(&n).Error)
-	return n
-}
-
 // seedNodeRows writes a stopped-looking row for each id, last heartbeating at
 // beat.
-func seedNodeRows(t *testing.T, db *gorm.DB, beat time.Time, ids ...string) {
+func seedNodeRows(t *testing.T, db core.Executor, beat time.Time, nodeIDs ...string) {
 	t.Helper()
-	rows := make([]nodeRow, len(ids))
-	for i, id := range ids {
+	rows := make([]nodeRow, len(nodeIDs))
+	for i, id := range nodeIDs {
 		rows[i] = nodeRow{
 			ID: id, ExecutorID: "gone:1", Host: "gone", StartedAt: beat.Add(-time.Hour), HeartbeatAt: beat,
 			Runners: "[]", Kinds: "[]",
 		}
 	}
-	require.NoError(t, db.CreateInBatches(rows, 100).Error)
+	insertNodeRows(t, db, rows...)
 }
 
 // mintedIDs returns n fresh ids.
 func mintedIDs(n int) []string {
-	ids := make([]string, n)
-	for i := range ids {
-		ids[i] = models.NewID()
+	minted := make([]string, n)
+	for i := range minted {
+		minted[i] = ids.NewID()
 	}
-	return ids
+	return minted
 }
 
 // insertColumnList returns the column list of a normalized INSERT statement.
@@ -185,7 +162,7 @@ func insertColumnList(t *testing.T, stmt string) []string {
 func registrySQLSuite(t *testing.T, open registryOpener) {
 	t.Helper()
 
-	t.Run("the insert writes every column, as GORM's insert of the row would", func(t *testing.T) {
+	t.Run("the insert writes every column, as an insert of the whole row would", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		var (
@@ -210,9 +187,7 @@ func registrySQLSuite(t *testing.T, open registryOpener) {
 		require.Len(t, inserts, 1)
 		written := insertColumnList(t, inserts[0])
 		mu.Unlock()
-		stmt := &gorm.Statement{DB: db}
-		require.NoError(t, stmt.Parse(&nodeRow{}))
-		assert.ElementsMatch(t, stmt.Schema.DBNames, written, "the insert names every column of the row")
+		assert.ElementsMatch(t, nodeRowColumns(), written, "the insert names every column of the row")
 
 		row := readNodeRow(t, db, g.id)
 		assert.Equal(t, "host-a:41", row.ExecutorID)
@@ -230,18 +205,18 @@ func registrySQLSuite(t *testing.T, open registryOpener) {
 
 		runners, kinds := g.rowRunners()
 		ref := nodeRow{
-			ID: models.NewID(), ExecutorID: g.executor, Host: g.host, Version: g.version, CommitHash: g.commit,
+			ID: ids.NewID(), ExecutorID: g.executor, Host: g.host, Version: g.version, CommitHash: g.commit,
 			StartedAt: g.startedAt, HeartbeatAt: now, Scheduler: g.scheduler, Draining: g.draining,
 			Runners: runners, Kinds: kinds,
 		}
-		require.NoError(t, db.Create(&ref).Error)
+		insertNodeRows(t, db, ref)
 		got, want := nodeColumns(t, db, g.id), nodeColumns(t, db, ref.ID)
 		require.Len(t, got, len(want))
 		for col, w := range want {
 			if col == "id" {
 				continue
 			}
-			assert.Equal(t, w, got[col], "column %s is what GORM's insert of the row writes", col)
+			assert.Equal(t, w, got[col], "column %s is what an insert of the whole row writes", col)
 		}
 	})
 
@@ -264,7 +239,7 @@ func registrySQLSuite(t *testing.T, open registryOpener) {
 		assert.JSONEq(t, string(kinds), string(row.Kinds))
 		assert.Nil(t, row.StoppedAt)
 
-		require.NoError(t, db.Exec(`DELETE FROM job_nodes WHERE id = ?`, g.id).Error)
+		mustExec(t, db, `DELETE FROM job_nodes WHERE id = $1`, g.id)
 		updateAt(g, start.Add(2*time.Minute))
 		row = readNodeRow(t, db, g.id)
 		assert.True(t, start.Equal(row.StartedAt), "a re-inserted row keeps the node's start")
@@ -289,7 +264,7 @@ func registrySQLSuite(t *testing.T, open registryOpener) {
 		answerDrainAt(g, now)
 		assert.Zero(t, drains.Load(), "no drain requested")
 
-		require.NoError(t, db.Exec(`UPDATE job_nodes SET drain_requested_at = ? WHERE id = ?`, now, g.id).Error)
+		mustExec(t, db, `UPDATE job_nodes SET drain_requested_at = $1 WHERE id = $2`, now, g.id)
 		answerDrainAt(g, now.Add(time.Second))
 		assert.EqualValues(t, 1, drains.Load())
 		assert.True(t, g.draining)
@@ -301,7 +276,7 @@ func registrySQLSuite(t *testing.T, open registryOpener) {
 		db := open(t)
 		g, _ := testRegistration(db, &bytes.Buffer{}, 24*time.Hour)
 		now := registryClock()
-		old, fresh := models.NewID(), models.NewID()
+		old, fresh := ids.NewID(), ids.NewID()
 		seedNodeRows(t, db, now.Add(-48*time.Hour), old, g.id)
 		seedNodeRows(t, db, now.Add(-time.Hour), fresh)
 
@@ -356,7 +331,6 @@ func registrySQLSuite(t *testing.T, open registryOpener) {
 
 // registryStatementSuite pins the statements each of the registry's writes
 // sends, by their leading word, transactions included: one statement each.
-// SQLite's once-per-process version check is left out.
 func registryStatementSuite(t *testing.T, open registryOpener) {
 	t.Helper()
 	db := open(t)
@@ -365,9 +339,6 @@ func registryStatementSuite(t *testing.T, open registryOpener) {
 		verbs []string
 	)
 	stmthook.Install(t, db, stmthook.Hook{Before: func(_ context.Context, query string, _ []any) error {
-		if stmthook.Normalize(query) == "SELECT sqlite_version()" {
-			return nil
-		}
 		mu.Lock()
 		verbs = append(verbs, stmthook.Verb(query))
 		mu.Unlock()
@@ -393,7 +364,7 @@ func registryStatementSuite(t *testing.T, open registryOpener) {
 	assert.Equal(t, []string{"UPDATE"}, take(), "the heartbeat")
 	pruneAt(g, now)
 	assert.Equal(t, []string{"DELETE"}, take(), "a prune with nothing to delete")
-	require.NoError(t, db.Exec(`DELETE FROM job_nodes WHERE id = ?`, g.id).Error)
+	mustExec(t, db, `DELETE FROM job_nodes WHERE id = $1`, g.id)
 	take()
 	updateAt(g, now.Add(2*time.Minute))
 	assert.Equal(t, []string{"UPDATE", "INSERT"}, take(), "a heartbeat that finds no row re-inserts it")

@@ -13,7 +13,6 @@ import (
 	"github.com/mrz1836/go-flywheel/internal/crashtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // The outage tests run a child runner with a short lease and a fast heartbeat
@@ -61,7 +60,7 @@ func registerOutageScenario() {
 		}
 		reg := flywheel.NewRegistry()
 		flywheel.Register(reg, slowWorker{})
-		node, err := newCrashNodeLeasedConcurrent(db, reg, outageLease, outageHeartbeat, outageJobs)
+		node, err := newCrashNodeLeasedConcurrent(flywheel.WrapSQL(db), reg, outageLease, outageHeartbeat, outageJobs)
 		if err != nil {
 			return err
 		}
@@ -72,7 +71,7 @@ func registerOutageScenario() {
 
 // outageRun is what the parent sees of an outage test.
 type outageRun struct {
-	db      *gorm.DB
+	db      flywheel.Executor
 	ids     []string
 	swept   int
 	sweeps  int
@@ -81,12 +80,12 @@ type outageRun struct {
 
 // startInFlightJobs inserts outageJobs jobs and starts the child, returning once
 // every job has a run that started. The child's connections carry appName.
-func startInFlightJobs(t *testing.T, db *gorm.DB, dsn, appName string) *outageRun {
+func startInFlightJobs(t *testing.T, db flywheel.Executor, dsn, appName string) *outageRun {
 	t.Helper()
 	ctx := context.Background()
 	run := &outageRun{db: db}
 	for range outageJobs {
-		id, err := flywheel.Insert(ctx, flywheel.NewClient(flywheeltest.ExecutorOf(db)), slowArgs{}, flywheel.InsertOpts{})
+		id, err := flywheel.Insert(ctx, flywheel.NewClient(db), slowArgs{}, flywheel.InsertOpts{})
 		require.NoError(t, err)
 		run.ids = append(run.ids, id)
 	}
@@ -94,7 +93,8 @@ func startInFlightJobs(t *testing.T, db *gorm.DB, dsn, appName string) *outageRu
 	child.WaitFor(t, "ready", crashStartTimeout)
 	require.Eventually(t, func() bool {
 		var n int64
-		require.NoError(t, db.Table("job_runs").Where("outcome = ?", string(flywheel.OutcomeStarted)).Count(&n).Error)
+		require.NoError(t, db.QueryRow(ctx, `SELECT count(*) FROM job_runs WHERE outcome = $1`,
+			string(flywheel.OutcomeStarted)).Scan(&n))
 		return n == outageJobs
 	}, crashStartTimeout, 50*time.Millisecond, "every job started")
 	run.started = time.Now()
@@ -126,7 +126,7 @@ func (o *outageRun) assertNothingRanTwice(t *testing.T) {
 		flywheeltest.WaitForJobState(t, o.db, id, string(flywheel.StateSucceeded), 2*outageWork)
 	}
 	for _, id := range o.ids {
-		runs, err := flywheel.ListRuns(context.Background(), flywheeltest.ExecutorOf(o.db), id, flywheel.ListRunsParams{})
+		runs, err := flywheel.ListRuns(context.Background(), o.db, id, flywheel.ListRunsParams{})
 		require.NoError(t, err)
 		require.Len(t, runs, 1, "job %s ran once, so no two runs were ever open at once", id)
 		assert.Equal(t, 1, runs[0].Attempt)
@@ -139,37 +139,29 @@ func (o *outageRun) assertNothingRanTwice(t *testing.T) {
 // with a reclaim grace: see realCrashRecoveredAfterTheGrace.
 func TestRealCrashIsStillRecoveredAfterTheGrace(t *testing.T) {
 	t.Parallel()
-	dsn := "file:" + t.TempDir() + "/flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
-	db, err := openCrashDB(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if sqlDB, derr := db.DB(); derr == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	require.NoError(t, flywheel.Migrate(flywheeltest.ExecutorOf(db)))
+	db, dsn := newCrashWALFile(t)
 	realCrashRecoveredAfterTheGrace(t, db, dsn)
 }
 
 // realCrashRecoveredAfterTheGrace is the proof both dialects share: a SIGKILLed
 // runner's job is not reclaimed while the lease plus the grace has not passed,
 // and is reclaimed soon after, and a second attempt finishes it.
-func realCrashRecoveredAfterTheGrace(t *testing.T, db *gorm.DB, dsn string) {
+func realCrashRecoveredAfterTheGrace(t *testing.T, db flywheel.Executor, dsn string) {
 	t.Helper()
 	ctx := context.Background()
 	const grace = 2 * time.Second
 
-	id, err := flywheel.Insert(ctx, flywheel.NewClient(flywheeltest.ExecutorOf(db)), holdArgs{}, flywheel.InsertOpts{})
+	id, err := flywheel.Insert(ctx, flywheel.NewClient(db), holdArgs{}, flywheel.InsertOpts{})
 	require.NoError(t, err)
 	child := crashtest.Start(t, "hold-a-job", crashtest.Input{"dsn": dsn})
 	child.WaitFor(t, "started", crashStartTimeout)
 	child.Kill(t)
 
 	var leasedUntil time.Time
-	require.NoError(t, db.Raw(`SELECT leased_until FROM jobs WHERE id = ?`, id).Scan(&leasedUntil).Error)
+	require.NoError(t, db.QueryRow(ctx, `SELECT leased_until FROM jobs WHERE id = $1`, id).Scan(&leasedUntil))
 	reclaimableAt := leasedUntil.Add(grace)
 
-	sched, err := newCrashSchedulerGrace(db, flywheel.NewClient(flywheeltest.ExecutorOf(db)), grace)
+	sched, err := newCrashSchedulerGrace(db, flywheel.NewClient(db), grace)
 	require.NoError(t, err)
 	var reclaimedAt time.Time
 	require.Eventually(t, func() bool {

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/mrz1836/go-flywheel/internal/crashtest"
 	"github.com/stretchr/testify/require"
 )
@@ -50,15 +49,13 @@ func TestOutageLongerThanLeaseDoesNotRunJobsTwicePostgres(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db, dsn := newCrashPostgres(t)
-			own := &outageHandle{}
-			sqlDB, err := db.DB()
-			require.NoError(t, err)
-			own.sql = sqlDB
+			sqlDB, dsn := newCrashPostgresPool(t)
+			db := flywheel.WrapSQL(sqlDB)
+			own := &outageHandle{sql: sqlDB}
 
 			const appName = "crashtest-outage-child"
 			run := startInFlightJobs(t, db, dsn, appName)
-			sched, err := newCrashSchedulerGrace(db, flywheel.NewClient(flywheeltest.ExecutorOf(db)), outageGrace)
+			sched, err := newCrashSchedulerGrace(db, flywheel.NewClient(db), outageGrace)
 			require.NoError(t, err)
 
 			tc.fault(t, own, appName)

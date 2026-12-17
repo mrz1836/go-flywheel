@@ -13,7 +13,6 @@ import (
 	core "github.com/mrz1836/go-flywheel/internal/core"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // gateQueue is the queue the added runners in these tests claim from.
@@ -76,7 +75,7 @@ func gateRegistry(w *gateWorker) *core.Registry {
 }
 
 // gateRunner is a runner config that claims gateQueue alone, under name.
-func gateRunner(db *gorm.DB, reg *core.Registry, name string) core.RunnerConfig {
+func gateRunner(db core.Executor, reg *core.Registry, name string) core.RunnerConfig {
 	cfg := sqliteRunner(db, reg)
 	cfg.Name = name
 	cfg.Queues = []string{gateQueue}
@@ -84,18 +83,18 @@ func gateRunner(db *gorm.DB, reg *core.Registry, name string) core.RunnerConfig 
 }
 
 // insertGate enqueues one node.gate job.
-func insertGate(t *testing.T, db *gorm.DB) string {
+func insertGate(t *testing.T, db core.Executor) string {
 	t.Helper()
-	id, err := core.Insert(context.Background(), core.NewClient(ft.ExecutorOf(db)), gateArgs{}, core.InsertOpts{Queue: gateQueue})
+	id, err := core.Insert(context.Background(), core.NewClient(db), gateArgs{}, core.InsertOpts{Queue: gateQueue})
 	require.NoError(t, err)
 	return id
 }
 
 // listedNode reads the one node that has not stopped, at once: no wait for a
 // heartbeat, which the tests that use it set an hour apart.
-func listedNode(t *testing.T, db *gorm.DB) core.NodeInfo {
+func listedNode(t *testing.T, db core.Executor) core.NodeInfo {
 	t.Helper()
-	nodes, err := core.ListNodes(context.Background(), ft.ExecutorOf(db), core.ListNodesParams{})
+	nodes, err := core.ListNodes(context.Background(), db, core.ListNodesParams{})
 	require.NoError(t, err)
 	require.Len(t, nodes, 1)
 	return nodes[0]
@@ -393,7 +392,7 @@ func TestARequestedDrainIncludesAddedRunners(t *testing.T) {
 	held := insertGate(t, db)
 	awaitEntered(t, w, 1)
 
-	require.NoError(t, core.RequestDrain(context.Background(), ft.ExecutorOf(db), node.ID))
+	require.NoError(t, core.RequestDrain(context.Background(), db, node.ID))
 	require.Eventually(t, func() bool { return onlyNode(t, db).Draining }, 5*time.Second, 5*time.Millisecond,
 		"the node reports draining within a heartbeat")
 	assert.False(t, onlyNode(t, db).Drained, "not drained while the added runner's job is in flight")

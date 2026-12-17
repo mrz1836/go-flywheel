@@ -15,34 +15,41 @@ import (
 	"github.com/mrz1836/go-flywheel/pgxexec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // connect opens a pgx connection onto db's schema.
-func connect(t *testing.T, db *gorm.DB) *pgx.Conn {
+func connect(t *testing.T, db flywheel.Executor) *pgx.Conn {
 	t.Helper()
 	var schema string
-	require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
+	require.NoError(t, db.QueryRow(context.Background(), "SELECT current_schema()").Scan(&schema))
 	conn, err := pgx.Connect(context.Background(), flywheeltest.WithSearchPath(flywheeltest.RequirePostgresDSN(t), schema))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 	return conn
 }
 
-func count(t *testing.T, db *gorm.DB, table, where string, args ...any) int64 {
+// count counts the rows of table that match where, whose placeholders bind args.
+func count(t *testing.T, db flywheel.Executor, table, where string, args ...any) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Table(table).Where(where, args...).Count(&n).Error)
+	require.NoError(t, db.QueryRow(context.Background(), "SELECT count(*) FROM "+table+" WHERE "+where, args...).Scan(&n))
 	return n
+}
+
+// mustExec runs query on db and fails the test on an error.
+func mustExec(t *testing.T, db flywheel.Executor, query string, args ...any) {
+	t.Helper()
+	_, err := db.Exec(context.Background(), query, args...)
+	require.NoError(t, err, query)
 }
 
 func TestInsertJoinsAPgxTransaction(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := flywheeltest.NewPostgresIsolatedDB(t)
-	require.NoError(t, db.Exec("CREATE TABLE domain_rows (id TEXT PRIMARY KEY)").Error)
+	mustExec(t, db, "CREATE TABLE domain_rows (id TEXT PRIMARY KEY)")
 	conn := connect(t, db)
-	c := flywheel.NewClient(flywheeltest.ExecutorOf(db))
+	c := flywheel.NewClient(db)
 
 	for _, commit := range []bool{true, false} {
 		tx, err := conn.Begin(ctx)
@@ -60,8 +67,8 @@ func TestInsertJoinsAPgxTransaction(t *testing.T) {
 		if commit {
 			want = 1
 		}
-		assert.Equal(t, want, count(t, db, "jobs", "id = ?", id), "commit=%v: the job follows the transaction", commit)
-		assert.Equal(t, want, count(t, db, "domain_rows", "id = ?", id), "commit=%v: so does the caller's row", commit)
+		assert.Equal(t, want, count(t, db, "jobs", "id = $1", id), "commit=%v: the job follows the transaction", commit)
+		assert.Equal(t, want, count(t, db, "domain_rows", "id = $1", id), "commit=%v: so does the caller's row", commit)
 	}
 }
 
@@ -69,9 +76,9 @@ func TestInsertCollisionOnAPgxTransactionLeavesItUsable(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := flywheeltest.NewPostgresIsolatedDB(t)
-	require.NoError(t, db.Exec("CREATE TABLE domain_rows (id TEXT PRIMARY KEY)").Error)
+	mustExec(t, db, "CREATE TABLE domain_rows (id TEXT PRIMARY KEY)")
 	conn := connect(t, db)
-	c := flywheel.NewClient(flywheeltest.ExecutorOf(db))
+	c := flywheel.NewClient(db)
 
 	for i, tc := range []struct {
 		name        string
@@ -85,7 +92,7 @@ func TestInsertCollisionOnAPgxTransactionLeavesItUsable(t *testing.T) {
 		holder, err := flywheel.Enqueue(ctx, c, "holder", []byte(`{}`), tc.opts)
 		require.NoError(t, err, tc.name)
 		if tc.softDeleted {
-			require.NoError(t, db.Exec("UPDATE jobs SET deleted_at = now() WHERE id = ?", holder).Error)
+			mustExec(t, db, "UPDATE jobs SET deleted_at = now() WHERE id = $1", holder)
 		}
 
 		tx, err := conn.Begin(ctx)
@@ -101,18 +108,18 @@ func TestInsertCollisionOnAPgxTransactionLeavesItUsable(t *testing.T) {
 		_, err = tx.Exec(ctx, "INSERT INTO domain_rows (id) VALUES ($1)", row)
 		require.NoError(t, err, "%s: the transaction is usable after the collision", tc.name)
 		require.NoError(t, tx.Commit(ctx), tc.name)
-		assert.EqualValues(t, 1, count(t, db, "domain_rows", "id = ?", row), tc.name)
+		assert.EqualValues(t, 1, count(t, db, "domain_rows", "id = $1", row), tc.name)
 	}
-	assert.Zero(t, count(t, db, "jobs", "kind = ?", "dup"))
+	assert.Zero(t, count(t, db, "jobs", "kind = $1", "dup"))
 }
 
 func TestInsertManyJoinsAPgxTransaction(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := flywheeltest.NewPostgresIsolatedDB(t)
-	require.NoError(t, db.Exec("CREATE TABLE domain_rows (id TEXT PRIMARY KEY)").Error)
+	mustExec(t, db, "CREATE TABLE domain_rows (id TEXT PRIMARY KEY)")
 	conn := connect(t, db)
-	c := flywheel.NewClient(flywheeltest.ExecutorOf(db))
+	c := flywheel.NewClient(db)
 
 	for _, commit := range []bool{true, false} {
 		kind := fmt.Sprintf("pgx.many.%v", commit)
@@ -131,8 +138,8 @@ func TestInsertManyJoinsAPgxTransaction(t *testing.T) {
 		} else {
 			require.NoError(t, tx.Rollback(ctx))
 		}
-		assert.Equal(t, want, count(t, db, "jobs", "kind = ?", kind), "commit=%v: the batch follows the transaction", commit)
-		assert.Equal(t, want/3, count(t, db, "domain_rows", "id = ?", kind), "commit=%v: so does the caller's row", commit)
+		assert.Equal(t, want, count(t, db, "jobs", "kind = $1", kind), "commit=%v: the batch follows the transaction", commit)
+		assert.Equal(t, want/3, count(t, db, "domain_rows", "id = $1", kind), "commit=%v: so does the caller's row", commit)
 	}
 }
 
@@ -140,10 +147,10 @@ func TestSeedRunJoinsAPgxTransaction(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := flywheeltest.NewPostgresIsolatedDB(t)
-	require.NoError(t, flywheel.InstallIndexes(ctx, flywheeltest.ExecutorOf(db)))
-	require.NoError(t, db.Exec("CREATE TABLE host_runs (id TEXT PRIMARY KEY, job_run_id TEXT REFERENCES job_runs (id))").Error)
+	require.NoError(t, flywheel.InstallIndexes(ctx, db))
+	mustExec(t, db, "CREATE TABLE host_runs (id TEXT PRIMARY KEY, job_run_id TEXT REFERENCES job_runs (id))")
 	conn := connect(t, db)
-	c := flywheel.NewClient(flywheeltest.ExecutorOf(db))
+	c := flywheel.NewClient(db)
 
 	for _, commit := range []bool{true, false} {
 		tx, err := conn.Begin(ctx)
@@ -161,14 +168,14 @@ func TestSeedRunJoinsAPgxTransaction(t *testing.T) {
 		require.NoError(t, err, "the run is a foreign-key target inside the transaction that wrote it")
 		if !commit {
 			require.NoError(t, tx.Rollback(ctx))
-			assert.Zero(t, count(t, db, "job_runs", "id = ?", runID), "the run rolled back")
-			assert.Zero(t, count(t, db, "job_run_finishes", "run_id = ?", runID), "so did its finish entry")
+			assert.Zero(t, count(t, db, "job_runs", "id = $1", runID), "the run rolled back")
+			assert.Zero(t, count(t, db, "job_run_finishes", "run_id = $1", runID), "so did its finish entry")
 			continue
 		}
 		require.NoError(t, tx.Commit(ctx))
-		assert.EqualValues(t, 1, count(t, db, "job_run_finishes", "run_id = ?", runID), "the finish entry committed with the run")
-		require.NoError(t, db.Exec("INSERT INTO host_runs (id, job_run_id) VALUES (?, ?)", "later", runID).Error,
-			"a later transaction references the committed run")
+		assert.EqualValues(t, 1, count(t, db, "job_run_finishes", "run_id = $1", runID), "the finish entry committed with the run")
+		_, err = db.Exec(ctx, "INSERT INTO host_runs (id, job_run_id) VALUES ($1, $2)", "later", runID)
+		require.NoError(t, err, "a later transaction references the committed run")
 
 		again, err := conn.Begin(ctx)
 		require.NoError(t, err)

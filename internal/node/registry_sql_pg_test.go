@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	ft "github.com/mrz1836/go-flywheel/flywheeltest"
-	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
+	core "github.com/mrz1836/go-flywheel/internal/core"
+	"github.com/mrz1836/go-flywheel/internal/stmthook"
 )
 
 // registryPostgresSchemas are the id column types the registry's PostgreSQL
@@ -21,18 +21,18 @@ func registryPostgresSchemas() []struct {
 		name string
 		open registryOpener
 	}{
-		{name: "text ids", open: ft.NewPostgresIsolatedDB},
+		{name: "text ids", open: func(t *testing.T) core.Executor { return stmthook.Wrap(ft.NewPostgresIsolatedDB(t)) }},
 		{name: "uuid ids", open: uuidNodeDB},
 	}
 }
 
 // uuidNodeDB is a PostgreSQL database whose job_nodes.id is uuid: the one id
 // column the registry's statements touch.
-func uuidNodeDB(t *testing.T) *gorm.DB {
+func uuidNodeDB(t *testing.T) core.Executor {
 	t.Helper()
 	db := ft.NewPostgresIsolatedDB(t)
-	require.NoError(t, db.Exec(`ALTER TABLE job_nodes ALTER COLUMN id TYPE uuid USING id::uuid`).Error)
-	return db
+	mustExec(t, db, `ALTER TABLE job_nodes ALTER COLUMN id TYPE uuid USING id::uuid`)
+	return stmthook.Wrap(db)
 }
 
 func TestNodeRegistryStatementsPostgres(t *testing.T) {

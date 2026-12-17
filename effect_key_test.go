@@ -11,7 +11,6 @@ import (
 	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // keyArgs is the job whose worker records the keys it is handed.
@@ -80,18 +79,18 @@ func (w *keyWorker) callsFor(id string) []keyCall {
 
 // startKeyNode runs a fast-retrying runner over db for the test's lifetime. The
 // heartbeat is off, so a test decides when a lease counts as expired.
-func startKeyNode(t *testing.T, db *gorm.DB, w *keyWorker) {
+func startKeyNode(t *testing.T, db flywheel.Executor, w *keyWorker) {
 	t.Helper()
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, w)
-	driver := flywheel.NewSQLiteDriver(flywheeltest.ExecutorOf(db))
-	if db.Name() == "postgres" {
-		driver = flywheel.NewPostgresDriver(flywheeltest.ExecutorOf(db))
+	driver := flywheel.NewSQLiteDriver(db)
+	if dialectOf(db) == flywheel.DialectPostgres {
+		driver = flywheel.NewPostgresDriver(db)
 	}
 	// Two runners, so a second slot is free while one attempt blocks. The SQLite
 	// driver runs one job at a time per runner.
 	runner := flywheel.RunnerConfig{
-		DB:                flywheeltest.ExecutorOf(db),
+		DB:                db,
 		Driver:            driver,
 		Registry:          reg,
 		Queues:            []string{"default"},
@@ -124,10 +123,10 @@ func waitForCalls(t *testing.T, w *keyWorker, id string, n int) {
 
 // effectKeyStability drives one job through every way it can run again and
 // checks the key never moves, while the run id does.
-func effectKeyStability(t *testing.T, db *gorm.DB) {
+func effectKeyStability(t *testing.T, db flywheel.Executor) {
 	t.Helper()
 	ctx := context.Background()
-	client := flywheel.NewClient(flywheeltest.ExecutorOf(db))
+	client := flywheel.NewClient(db)
 
 	release := make(chan struct{})
 	w := &keyWorker{script: []func(context.Context) (flywheel.Result, error){
@@ -158,7 +157,8 @@ func effectKeyStability(t *testing.T, db *gorm.DB) {
 	waitForCalls(t, w, id, 3)
 
 	// Expire the blocked attempt's lease and let the sweep reclaim it.
-	require.NoError(t, db.Table("jobs").Where("id = ?", id).Update("leased_until", time.Now().Add(-time.Minute)).Error)
+	_, err = db.Exec(ctx, `UPDATE jobs SET leased_until = $1 WHERE id = $2`, time.Now().Add(-time.Minute), id)
+	require.NoError(t, err)
 	sched, err := newCrashScheduler(db, client)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
@@ -171,7 +171,7 @@ func effectKeyStability(t *testing.T, db *gorm.DB) {
 	close(release)
 
 	// A forced retry of the succeeded job.
-	require.NoError(t, flywheel.RetryJobWithOptions(ctx, flywheeltest.ExecutorOf(db), id, flywheel.RetryOpts{Force: true}))
+	require.NoError(t, flywheel.RetryJobWithOptions(ctx, db, id, flywheel.RetryOpts{Force: true}))
 	waitForCalls(t, w, id, 5)
 	flywheeltest.WaitForJobState(t, db, id, string(flywheel.StateSucceeded), 30*time.Second)
 
@@ -189,7 +189,7 @@ func effectKeyStability(t *testing.T, db *gorm.DB) {
 	discardID, err := flywheel.Insert(ctx, client, keyArgs{}, flywheel.InsertOpts{MaxAttempts: 1})
 	require.NoError(t, err)
 	flywheeltest.WaitForJobState(t, db, discardID, string(flywheel.StateDiscarded), 30*time.Second)
-	_, err = flywheel.Replay(ctx, flywheeltest.ExecutorOf(db), flywheel.ReplayOpts{Kinds: []string{"effectkey.record"}})
+	_, err = flywheel.Replay(ctx, db, flywheel.ReplayOpts{Kinds: []string{"effectkey.record"}})
 	require.NoError(t, err)
 	waitForCalls(t, w, discardID, 2)
 	replayed := w.callsFor(discardID)
