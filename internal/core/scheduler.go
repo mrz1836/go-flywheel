@@ -649,7 +649,12 @@ func (s *Scheduler) pruneOnce(ctx context.Context) {
 
 // pruneAudit deletes the control history's entries older than AuditRetention.
 func (s *Scheduler) pruneAudit(ctx context.Context) {
-	cutoff := processNow(ctx).Add(-s.auditRetention)
+	now, err := clockOf(ctx, s.db).read(ctx, s.db)
+	if err != nil {
+		s.logMaintenanceError(ctx, "jobs: audit retention sweep failed", err)
+		return
+	}
+	cutoff := now.Add(-s.auditRetention)
 	n, err := DeleteAuditEntriesWithOptions(ctx, s.db, cutoff, RetentionOpts{
 		BatchSize: s.retentionOpts.BatchSize, MaxBatches: s.retentionOpts.MaxBatches,
 	})
@@ -834,8 +839,13 @@ func (s *Scheduler) PruneRetention(ctx context.Context) (int64, error) {
 	}
 	opts := s.retentionOpts
 	opts.HoldForStatsRollup = opts.HoldForStatsRollup || s.statsInterval > 0
-	cutoff := processNow(ctx).Add(-s.retentionMaxAge)
-	return DeleteFinishedJobsWithOptions(ctx, s.db, cutoff, opts)
+	// The cutoffs count back from the database's now on PostgreSQL, read once
+	// for the pass and its rules.
+	ctx, now, err := pinNow(ctx, s.db)
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: delete finished jobs: %w", err)
+	}
+	return DeleteFinishedJobsWithOptions(ctx, s.db, now.Add(-s.retentionMaxAge), opts)
 }
 
 // prunedOnItsCeiling reports whether a pass that deleted n rows used every

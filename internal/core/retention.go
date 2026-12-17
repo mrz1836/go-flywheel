@@ -52,8 +52,9 @@ type RetentionOpts struct {
 	// state — whatever order they are given in; a job no rule matches uses the
 	// default. Nil applies the default to every job, as a pass always has.
 	//
-	// A rule's cutoff is the clock's now (from the context, as
-	// clock.ClockFrom reads it) minus its MaxAge, in olderThan's zone. The rules
+	// A rule's cutoff is now minus its MaxAge, in olderThan's zone: the clock
+	// the context carries (clock.WithClock), else the database's now() on
+	// PostgreSQL, read once for the pass, and the process's on SQLite. The rules
 	// are validated before any statement runs: a rule naming a state that is not
 	// terminal, a MaxAge of zero or less, a rule naming neither a kind nor a
 	// state, or a second rule with the same kind and state is a
@@ -271,7 +272,11 @@ func DeleteFinishedJobsWithOptions(
 	olderThan = capAt(olderThan)
 	var now time.Time
 	if len(opts.Rules) > 0 {
-		now = processNow(ctx).In(olderThan.Location())
+		at, err := clockOf(ctx, db).read(ctx, db)
+		if err != nil {
+			return 0, fmt.Errorf("flywheel: delete finished jobs: %w", err)
+		}
+		now = at.In(olderThan.Location())
 	}
 	cutoff := retentionCutoff(now, olderThan, opts.Rules, capAt)
 	batchSize := opts.batchSize()
