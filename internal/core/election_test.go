@@ -342,8 +342,10 @@ func fenceTakeoverSuite(t *testing.T, db Executor) {
 		DB: db, Client: NewClient(db), Driver: driverForTest(t, db), Logger: slog.New(h),
 		QueueSampleInterval: time.Minute, LeaderLease: electionLease, LeaderRenewInterval: electionRenew,
 	})
-	seedJob(t, db, jobRow{ID: ids.NewID(), Kind: "fence.kind", Queue: "fence-depth", State: string(StateAvailable),
-		ScheduledAt: electionAnchor.Add(-time.Minute)})
+	seedJob(t, db, jobRow{
+		ID: ids.NewID(), Kind: "fence.kind", Queue: "fence-depth", State: string(StateAvailable),
+		ScheduledAt: electionAnchor.Add(-time.Minute),
+	})
 
 	s.elector.campaign(ctx)
 	require.NotNil(t, s.elector.current())
@@ -400,6 +402,42 @@ func TestSchedulerLeaderRefusesANilDatabase(t *testing.T) {
 	_, err := SchedulerLeader(t.Context(), nil)
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrNoLeader)
+}
+
+// listNodesLeaderSuite proves ListNodes marks the node whose id holds a live
+// lease, and no node once the lease runs out.
+func listNodesLeaderSuite(t *testing.T, db Executor) {
+	t.Helper()
+	clk := clock.NewSimulatedClock(electionAnchor)
+	ctx := clockCtx(t.Context(), clk)
+	nodeA, nodeB := ids.NewID(), ids.NewID()
+	for _, id := range []string{nodeA, nodeB} {
+		seedNode(t, db, jobNodeRow{ID: id, StartedAt: electionAnchor, HeartbeatAt: electionAnchor, Scheduler: true})
+	}
+	leaders := func() []string {
+		nodes, err := ListNodes(ctx, db, ListNodesParams{StaleAfter: time.Hour})
+		require.NoError(t, err)
+		var out []string
+		for _, n := range nodes {
+			if n.Leader {
+				out = append(out, n.ID)
+			}
+		}
+		return out
+	}
+	assert.Empty(t, leaders(), "no lease, no leader")
+
+	testElector(db, nodeA, nil).campaign(ctx)
+	assert.Equal(t, []string{nodeA}, leaders(), "the node whose id holds the lease leads")
+
+	clk.Advance(electionLease)
+	assert.Empty(t, leaders(), "an expired lease names no leader")
+}
+
+// TestListNodesMarksTheLeader runs the ListNodes proof on SQLite.
+func TestListNodesMarksTheLeader(t *testing.T) {
+	t.Parallel()
+	listNodesLeaderSuite(t, newDB(t))
 }
 
 // TestSchedulerConfigValidatesTheElection proves construction resolves the
@@ -525,8 +563,10 @@ func TestTickAndSweepStayUngated(t *testing.T) {
 	assert.Positive(t, n, "Tick fires on a standby")
 
 	past := time.Now().Add(-time.Hour)
-	seedJob(t, db, jobRow{ID: ids.NewID(), Kind: "ungated.kind", State: string(StateRunning), ScheduledAt: past,
-		LeasedUntil: &past})
+	seedJob(t, db, jobRow{
+		ID: ids.NewID(), Kind: "ungated.kind", State: string(StateRunning), ScheduledAt: past,
+		LeasedUntil: &past,
+	})
 	n, err = standby.Sweep(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 1, n, "Sweep reclaims on a standby")
@@ -539,8 +579,10 @@ func TestTickAndSweepStayUngated(t *testing.T) {
 func TestElectionOffRestoresTodaysBehavior(t *testing.T) {
 	t.Parallel()
 	db := newWALFileDB(t)
-	seedJob(t, db, jobRow{ID: ids.NewID(), Kind: "off.kind", Queue: "off-depth", State: string(StateAvailable),
-		ScheduledAt: time.Now().Add(-time.Minute)})
+	seedJob(t, db, jobRow{
+		ID: ids.NewID(), Kind: "off.kind", Queue: "off-depth", State: string(StateAvailable),
+		ScheduledAt: time.Now().Add(-time.Minute),
+	})
 	var samples [2]atomic.Int64
 	ctx, cancel := context.WithCancel(t.Context())
 	runs := make(chan error, 2)
@@ -576,8 +618,10 @@ func TestElectionOffRestoresTodaysBehavior(t *testing.T) {
 func TestStandbyTakesOverWhenTheLeaderResigns(t *testing.T) {
 	t.Parallel()
 	db := newWALFileDB(t)
-	seedJob(t, db, jobRow{ID: ids.NewID(), Kind: "resign.kind", Queue: "resign-depth", State: string(StateAvailable),
-		ScheduledAt: time.Now().Add(-time.Minute)})
+	seedJob(t, db, jobRow{
+		ID: ids.NewID(), Kind: "resign.kind", Queue: "resign-depth", State: string(StateAvailable),
+		ScheduledAt: time.Now().Add(-time.Minute),
+	})
 	h := &captureHandler{}
 	var samples [2]atomic.Int64
 	scheds := make([]*Scheduler, 2)

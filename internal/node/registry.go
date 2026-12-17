@@ -54,8 +54,8 @@ type nodeRow struct {
 }
 
 // The statements a registering Node runs, as plain SQL on its first runner's
-// executor (RunnerConfig.DB), each committing on its own. job_nodes has no soft
-// delete: a prune deletes the rows.
+// executor (RunnerConfig.DB), or with none its Scheduler's, each committing on
+// its own. job_nodes has no soft delete: a prune deletes the rows.
 const (
 	// insertNodeSQL writes the node's row, every column of nodeRow named. Its
 	// heartbeat ($7) is the %s: now, as core.NowSQL writes it.
@@ -79,9 +79,9 @@ const (
 
 // registration is a registering Node's row and its upkeep: the insert at
 // start, a heartbeat every interval that also answers a drain request, a write
-// at once when the node's runners change, the prune of old rows when the node
-// runs a Scheduler, and the stop time when Run returns. A failed write is
-// logged and retried at the next beat; it never stops the node or its runners.
+// at once when the node's runners change, the prune of old rows when the node's
+// Scheduler leads, and the stop time when Run returns. A failed write is logged
+// and retried at the next beat; it never stops the node or its runners.
 type registration struct {
 	db       core.Executor
 	logger   *slog.Logger
@@ -100,12 +100,15 @@ type registration struct {
 	// retention is how long another node's row is kept after its last
 	// heartbeat; zero when the node runs no Scheduler, which prunes nothing.
 	retention time.Duration
+	// leader is the node's Scheduler, nil when it runs none: the prune runs only
+	// while it leads.
+	leader *core.Scheduler
 
 	// mu guards what the writes change: whether Run has started and stopped
 	// the row's upkeep, whether the row has been written, when the node started
 	// (which a re-inserted row keeps), whether it is draining, and when it last
-	// pruned. It also orders the writes, so each one reports the runners as of
-	// its own moment and none overwrites a later one.
+	// pruned, zero until it first does. It also orders the writes, so each one
+	// reports the runners as of its own moment and none overwrites a later one.
 	mu        sync.Mutex
 	started   bool
 	stopped   bool
@@ -118,9 +121,11 @@ type registration struct {
 // newRegistration builds a Node's registration, or nil when cfg leaves the node
 // unregistered. Its executor identity follows the runtime's rule — host:pid,
 // with "unknown" for a host that cannot be read — so it is the job_runs.executor_id
-// its runners write. runners and drain are the Node's: what it hosts now, and
-// how a requested drain stops it.
-func newRegistration(cfg NodeConfig, logger *slog.Logger, runners func() []*hostedRunner, drain func()) *registration {
+// its runners write. scheduler is the node's, nil without one; runners and drain
+// are the Node's: what it hosts now, and how a requested drain stops it.
+func newRegistration(
+	cfg NodeConfig, logger *slog.Logger, scheduler *core.Scheduler, runners func() []*hostedRunner, drain func(),
+) *registration {
 	if cfg.RegistryInterval <= 0 {
 		return nil
 	}
@@ -136,8 +141,8 @@ func newRegistration(cfg NodeConfig, logger *slog.Logger, runners func() []*host
 		}
 	}
 	return &registration{
-		db: core.WithSQLiteTimes(cfg.Runners[0].DB), logger: logger, interval: cfg.RegistryInterval,
-		runners: runners, drain: drain,
+		db: core.WithSQLiteTimes(nodeDB(cfg)), logger: logger, interval: cfg.RegistryInterval,
+		runners: runners, drain: drain, leader: scheduler,
 		id: ids.NewID(), executor: host + ":" + strconv.Itoa(os.Getpid()), host: host,
 		version: cfg.Version, commit: cfg.Commit, scheduler: cfg.Scheduler != nil,
 		retention: retention,
@@ -208,7 +213,7 @@ func (g *registration) insert(ctx context.Context, now time.Time) {
 	g.inserted = true
 }
 
-// run prunes old rows once, when the node runs a Scheduler, then heartbeats
+// run prunes old rows once, when the node's Scheduler leads, then heartbeats
 // the row every interval until ctx ends.
 func (g *registration) run(ctx context.Context) error {
 	g.mu.Lock()
@@ -229,7 +234,7 @@ func (g *registration) run(ctx context.Context) error {
 // beat writes one heartbeat. It first answers a drain request: once one is
 // recorded on the row, it stops every runner's claims and reports draining
 // from this beat on. Then it writes the row, and prunes old rows when an hour
-// has passed since the last prune.
+// has passed since the last prune, or none has run yet.
 func (g *registration) beat(ctx context.Context) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -317,10 +322,17 @@ func (g *registration) answerDrain(ctx context.Context) {
 // in id-ordered batches of at most nodePruneBatch, until a batch comes up short
 // or ctx ends. The retention counts back from the database's now on PostgreSQL,
 // read once, unless the context carries a clock. A node that runs no Scheduler
-// prunes nothing. A failure is logged, and the prune runs again an hour later.
-// The caller holds mu.
+// prunes nothing, and one whose Scheduler stands by prunes nothing yet: only the
+// leader prunes, so a fleet runs one prune, not one per node. Its deletes are by
+// predicate, so a prune that overlaps a takeover repeats no harm. A failure is
+// logged, and the prune runs again an hour later. The caller holds mu.
 func (g *registration) prune(ctx context.Context) {
 	if g.retention <= 0 {
+		return
+	}
+	ctx, release, leads := core.LeaderScope(ctx, g.leader)
+	defer release()
+	if !leads {
 		return
 	}
 	g.lastPrune = time.Now()

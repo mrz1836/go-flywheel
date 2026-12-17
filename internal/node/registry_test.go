@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -431,10 +432,15 @@ func TestNodeRowsArePrunedOnlyPastNodeRetention(t *testing.T) {
 			}
 			require.Eventually(t, func() bool { return !heartbeat().IsZero() }, 5*time.Second, 5*time.Millisecond,
 				"the node registers")
+			// The prune runs only while the node's Scheduler leads, which its first
+			// campaign decides beside the registry's start: at start, or at the
+			// first heartbeat after it leads.
+			require.Eventually(t, func() bool { return slices.Equal(tc.want, remaining(t, db)) }, 5*time.Second,
+				5*time.Millisecond, "the rows past retention are pruned")
 			beat := heartbeat()
 			require.Eventually(t, func() bool { return heartbeat().After(beat) }, 5*time.Second,
-				5*time.Millisecond, "the node is past its start")
-			assert.Equal(t, tc.want, remaining(t, db))
+				5*time.Millisecond, "the node beats again")
+			assert.Equal(t, tc.want, remaining(t, db), "and prunes nothing more")
 		})
 	}
 }

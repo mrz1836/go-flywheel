@@ -47,6 +47,19 @@ func TestFenceCheckSkipsAPassAfterATakeoverPostgres(t *testing.T) {
 	}
 }
 
+// TestListNodesMarksTheLeaderPostgres runs the ListNodes proof on PostgreSQL,
+// where a host's node ids may be uuid while the lease's holder is text: the
+// two are compared in Go, never in SQL.
+func TestListNodesMarksTheLeaderPostgres(t *testing.T) {
+	t.Parallel()
+	for _, schema := range postgresIDSchemas() {
+		t.Run(schema.name, func(t *testing.T) {
+			t.Parallel()
+			listNodesLeaderSuite(t, schema.open(t))
+		})
+	}
+}
+
 // TestElectionOnTheDatabaseClockPostgres runs the election with no clock on
 // the context, so the database's now() times the lease: the acquire, a
 // renewal, a pass's fence check and the resign each land, and the lease reads
