@@ -77,7 +77,8 @@ func TestInlineSQLRendersEachValueAsALiteral(t *testing.T) {
 		{"a string slice is an array literal", []string{"a", "b"}, `'{"a","b"}'`},
 		{
 			"an array element's quotes and backslashes are escaped",
-			[]string{`o'b`, `c"d\e`}, `'{"o''b","c\"d\\e"}'`,
+			[]string{`o'b`, `c"d\e`},
+			`'{"o''b","c\"d\\e"}'`,
 		},
 		{"an int slice", []int64{1, -2}, `'{1,-2}'`},
 		{"an empty slice is an empty array", []string{}, `'{}'`},
