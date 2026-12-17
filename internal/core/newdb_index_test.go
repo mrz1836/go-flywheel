@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -26,7 +27,7 @@ func TestNewDBInstallsEveryProductionIndex(t *testing.T) {
 	db := newDB(t)
 
 	for _, table := range migrateTables {
-		assert.True(t, gormOf(db).Migrator().HasTable(table),
+		assert.True(t, countRows(t, db, `sqlite_master WHERE type = 'table' AND name = $1`, table) > 0,
 			"newDB must create %q: the fixture is the production schema or it is not the production schema", table)
 	}
 	for _, name := range migrateIndexes {
@@ -83,23 +84,24 @@ func TestNewDBWithIndexKindsInstallsOnlyThatKind(t *testing.T) {
 // reject the second insert is the unique index on (job_id, attempt).
 func TestNewDBEnforcesOneRunPerAttempt(t *testing.T) {
 	t.Parallel()
+	ctx := context.Background()
 	db := newDB(t)
 
 	first := newJobRunRow(ids.NewID(), "job-1", 1)
-	require.NoError(t, gormOf(db).Create(&first).Error, "the first audit row for an attempt always inserts")
+	require.NoError(t, createRun(ctx, db, &first), "the first audit row for an attempt always inserts")
 
 	second := newJobRunRow(ids.NewID(), "job-1", 1)
-	require.Error(t, gormOf(db).Create(&second).Error,
+	require.Error(t, createRun(ctx, db, &second),
 		"a second audit row for the same (job_id, attempt) must be rejected by job_runs_job_attempt")
 
 	// The constraint is scoped to the pair, not to the job: the next attempt on
 	// the same job is a new audit row, which is the whole point of the counter.
 	next := newJobRunRow(ids.NewID(), "job-1", 2)
-	assert.NoError(t, gormOf(db).Create(&next).Error, "attempt 2 on the same job is a distinct audit row")
+	assert.NoError(t, createRun(ctx, db, &next), "attempt 2 on the same job is a distinct audit row")
 
 	// ...and not to the attempt number either: two jobs may both be on attempt 1.
 	other := newJobRunRow(ids.NewID(), "job-2", 1)
-	assert.NoError(t, gormOf(db).Create(&other).Error, "attempt 1 on a different job is a distinct audit row")
+	assert.NoError(t, createRun(ctx, db, &other), "attempt 1 on a different job is a distinct audit row")
 }
 
 // TestNewDBEnforcesOnePeriodicPerSlug proves idx_job_periodics_slug is enforced
@@ -108,17 +110,18 @@ func TestNewDBEnforcesOneRunPerAttempt(t *testing.T) {
 // rows and every one of them enqueues.
 func TestNewDBEnforcesOnePeriodicPerSlug(t *testing.T) {
 	t.Parallel()
+	ctx := context.Background()
 	db := newDB(t)
 
 	first := newJobPeriodicRow(ids.NewID(), "nightly-rollup")
-	require.NoError(t, gormOf(db).Create(&first).Error, "the first schedule for a slug always inserts")
+	require.NoError(t, createPeriodic(ctx, db, &first), "the first schedule for a slug always inserts")
 
 	second := newJobPeriodicRow(ids.NewID(), "nightly-rollup")
-	require.Error(t, gormOf(db).Create(&second).Error,
+	require.Error(t, createPeriodic(ctx, db, &second),
 		"a second schedule for the same slug must be rejected by idx_job_periodics_slug")
 
 	other := newJobPeriodicRow(ids.NewID(), "hourly-sweep")
-	assert.NoError(t, gormOf(db).Create(&other).Error, "a different slug is a different schedule")
+	assert.NoError(t, createPeriodic(ctx, db, &other), "a different slug is a different schedule")
 }
 
 // newJobRunRow builds a minimal valid job_runs row. The caller owns the primary
@@ -140,8 +143,8 @@ func newJobRunRow(id, jobID string, attempt int) jobRunRow {
 
 // newJobPeriodicRow builds a minimal valid job_periodics row with a caller-owned
 // primary key and slug, for the same reason. IntervalSeconds is set because
-// BeforeSave requires exactly one of cron_expr or interval_seconds, and a row
-// rejected by the hook would never reach the index under test.
+// the insert (checkPeriodicRow) requires exactly one of cron_expr or
+// interval_seconds, and a row it rejects would never reach the index under test.
 func newJobPeriodicRow(id, slug string) jobPeriodicRow {
 	now := time.Now()
 	every := 60

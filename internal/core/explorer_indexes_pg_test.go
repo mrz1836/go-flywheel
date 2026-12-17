@@ -22,62 +22,67 @@ func TestInstalledExplorerIndexesInspectCleanPostgres(t *testing.T) {
 	set := explorerSet(t, "postgres")
 	require.Len(t, set, 4)
 
-	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: set, Concurrently: true}))
+	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: set, Concurrently: true}))
 	for _, idx := range set {
 		assert.True(t, pgHasIndex(t, db, idx.Name), "%s is created", idx.Name)
 	}
-	drift, err := InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: set})
+	drift, err := InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: set})
 	require.NoError(t, err)
 	assert.Empty(t, drift, "the catalog's rendering of each, the GIN index's included, matches its DDL")
-	drift, err = InspectIndexes(ctx, execOf(db))
+	drift, err = InspectIndexes(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, drift, "InspectIndexes says nothing about a host's explorer indexes")
 
-	require.NoError(t, gormOf(db).Exec(`DROP INDEX jobs_explore_tags`).Error)
-	drift, err = InspectIndexes(ctx, execOf(db))
+	_, err = db.Exec(ctx, `DROP INDEX jobs_explore_tags`)
+	require.NoError(t, err)
+	drift, err = InspectIndexes(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, drift, "an entry a host did not install is never drift to InspectIndexes")
-	drift, err = InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: set})
+	drift, err = InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: set})
 	require.NoError(t, err)
 	require.Len(t, drift, 1)
 	assert.Equal(t, "jobs_explore_tags", drift[0].Name)
 	assert.Empty(t, drift[0].Installed, "a claimed entry that is absent is reported")
-	require.NoError(t, MigrateWithOptions(execOf(db), MigrateOpts{ExtraIndexes: set, Concurrently: true}))
+	require.NoError(t, MigrateWithOptions(db, MigrateOpts{ExtraIndexes: set, Concurrently: true}))
 	assert.True(t, pgHasIndex(t, db, "jobs_explore_tags"), "MigrateOpts.ExtraIndexes creates it")
 
-	require.NoError(t, gormOf(db).Exec(`DROP INDEX jobs_explore_kind`).Error)
-	require.NoError(t, gormOf(db).Exec(`CREATE INDEX jobs_explore_kind ON jobs (kind)`).Error)
-	drift, err = InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: set})
+	_, err = db.Exec(ctx, `DROP INDEX jobs_explore_kind`)
+	require.NoError(t, err)
+	_, err = db.Exec(ctx, `CREATE INDEX jobs_explore_kind ON jobs (kind)`)
+	require.NoError(t, err)
+	drift, err = InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: set})
 	require.NoError(t, err)
 	require.Len(t, drift, 1)
 	assert.Equal(t, "jobs_explore_kind", drift[0].Name)
 	assert.NotEmpty(t, drift[0].Installed)
-	err = InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: set})
+	err = InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: set})
 	require.ErrorIs(t, err, ErrIndexDrift, "a drifted extra fails the install unless reconciled")
-	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: set, Reconcile: true}))
+	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: set, Reconcile: true}))
 
-	require.NoError(t, gormOf(db).Exec(`UPDATE pg_index SET indisvalid = false
+	_, err = db.Exec(ctx, `UPDATE pg_index SET indisvalid = false
 		WHERE indexrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-		                    WHERE n.nspname = current_schema() AND c.relname = 'jobs_explore_queue')`).Error)
-	drift, err = InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: set})
+		                    WHERE n.nspname = current_schema() AND c.relname = 'jobs_explore_queue')`)
+	require.NoError(t, err)
+	drift, err = InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: set})
 	require.NoError(t, err)
 	require.Len(t, drift, 1)
 	assert.True(t, drift[0].Invalid, "an invalid extra is reported as such")
-	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: set, Concurrently: true}),
+	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: set, Concurrently: true}),
 		"Concurrently rebuilds an invalid performance extra")
-	drift, err = InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: set})
+	drift, err = InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: set})
 	require.NoError(t, err)
 	assert.Empty(t, drift)
 
 	// The catalog read finds an extra index by its name, so a host's index on a
 	// table of its own is installed and inspected like the runtime's.
-	require.NoError(t, gormOf(db).Exec(`CREATE TABLE host_things (id text)`).Error)
+	_, err = db.Exec(ctx, `CREATE TABLE host_things (id text)`)
+	require.NoError(t, err)
 	hostIndex := Index{
 		Name: "host_things_id", Kind: IndexPerformance, Table: "host_things",
 		DDL: `CREATE INDEX IF NOT EXISTS host_things_id ON host_things (id)`,
 	}
-	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: []Index{hostIndex}}))
-	drift, err = InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: []Index{hostIndex}})
+	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: []Index{hostIndex}}))
+	drift, err = InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: []Index{hostIndex}})
 	require.NoError(t, err)
 	assert.Empty(t, drift, "an extra index on another table is read back by name")
 }

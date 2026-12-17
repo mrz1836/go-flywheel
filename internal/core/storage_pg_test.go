@@ -16,10 +16,10 @@ import (
 func reloptionsFor(t *testing.T, db Executor, table string) string {
 	t.Helper()
 	var opts string
-	require.NoError(t, gormOf(db).Raw(`
+	require.NoError(t, db.QueryRow(context.Background(), `
 		SELECT coalesce(array_to_string(c.reloptions, ','), '')
 		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = current_schema() AND c.relname = ?`, table).Scan(&opts).Error)
+		WHERE n.nspname = current_schema() AND c.relname = $1`, table).Scan(&opts))
 	return opts
 }
 
@@ -60,8 +60,8 @@ func TestInstallStorageParametersIsIdempotentPostgres(t *testing.T) {
 	ctx := context.Background()
 
 	before := reloptionsFor(t, db, "jobs")
-	require.NoError(t, InstallStorageParameters(ctx, execOf(db)))
-	require.NoError(t, InstallStorageParameters(ctx, execOf(db)))
+	require.NoError(t, InstallStorageParameters(ctx, db))
+	require.NoError(t, InstallStorageParameters(ctx, db))
 
 	assert.Equal(t, before, reloptionsFor(t, db, "jobs"),
 		"re-applying the parameters leaves the same reloptions")
@@ -81,12 +81,13 @@ func TestInstallStorageParametersReachesAHostOwnedSchemaPostgres(t *testing.T) {
 
 	// Strip the parameters to simulate a host-created table, then install them
 	// the way a host-owned schema would.
-	require.NoError(t, gormOf(db).Exec(
+	_, err := db.Exec(ctx,
 		`ALTER TABLE jobs RESET (autovacuum_vacuum_scale_factor, autovacuum_vacuum_cost_limit, fillfactor)`,
-	).Error)
+	)
+	require.NoError(t, err)
 	require.Empty(t, reloptionsFor(t, db, "jobs"), "the reset left a bare table")
 
-	require.NoError(t, InstallStorageParameters(ctx, execOf(db)))
+	require.NoError(t, InstallStorageParameters(ctx, db))
 
 	opts := strings.ToLower(reloptionsFor(t, db, "jobs"))
 	assert.Contains(t, opts, "fillfactor=80")

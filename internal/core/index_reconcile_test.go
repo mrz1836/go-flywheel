@@ -21,8 +21,8 @@ func hostOwnedSchemaWithDriftedStateIndex(t *testing.T) *testDB {
 	t.Helper()
 	db := newBareSQLite(t)
 	installTablesFromMigrations(t, db)
-	require.NoError(t, gormOf(db).Exec(`CREATE INDEX jobs_state ON jobs (state)`).Error,
-		"a non-partial jobs_state drifts from the runtime's partial declaration")
+	_, err := db.Exec(context.Background(), `CREATE INDEX jobs_state ON jobs (state)`)
+	require.NoError(t, err, "a non-partial jobs_state drifts from the runtime's partial declaration")
 	return db
 }
 
@@ -35,7 +35,7 @@ func TestInstallIndexesReportsDriftByDefault(t *testing.T) {
 	ctx := context.Background()
 	db := hostOwnedSchemaWithDriftedStateIndex(t)
 
-	err := InstallIndexes(ctx, execOf(db))
+	err := InstallIndexes(ctx, db)
 	require.Error(t, err, "a drifted index must not read as a successful install")
 	require.ErrorIs(t, err, ErrIndexDrift)
 
@@ -64,7 +64,7 @@ func TestInstallIndexesReportsDriftByDefault(t *testing.T) {
 	}
 
 	// The drifted index was left exactly as it was — the default never drops.
-	remaining, err := InspectIndexes(ctx, execOf(db))
+	remaining, err := InspectIndexes(ctx, db)
 	require.NoError(t, err)
 	require.Len(t, remaining, 1, "only the drifted index remains unreconciled")
 	assert.Equal(t, "jobs_state", remaining[0].Name)
@@ -79,16 +79,16 @@ func TestInstallIndexesWithReconcileFixesDrift(t *testing.T) {
 
 	// The default reports drift — established so the reconcile below is fixing a
 	// real one, not passing vacuously.
-	require.ErrorIs(t, InstallIndexes(ctx, execOf(db)), ErrIndexDrift)
+	require.ErrorIs(t, InstallIndexes(ctx, db), ErrIndexDrift)
 
-	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Reconcile: true}),
+	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Reconcile: true}),
 		"reconcile drops and recreates the drifted index rather than failing")
 
-	drift, err := InspectIndexes(ctx, execOf(db))
+	drift, err := InspectIndexes(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, drift, "reconcile brings every index to the runtime's definition")
 
-	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Reconcile: true}),
+	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Reconcile: true}),
 		"a second reconcile run finds nothing to do")
 }
 
@@ -101,11 +101,11 @@ func TestInstallIndexesWithReconcileOnAFreshSchema(t *testing.T) {
 	db := newBareSQLite(t)
 	installTablesFromMigrations(t, db)
 
-	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Reconcile: true}))
+	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Reconcile: true}))
 	for _, name := range migrateIndexes {
 		assert.True(t, sqliteHasIndex(t, db, name), "reconcile must still create the absent index %q", name)
 	}
-	drift, err := InspectIndexes(ctx, execOf(db))
+	drift, err := InspectIndexes(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, drift)
 }
@@ -117,12 +117,12 @@ func TestMigrateReportsIndexDriftByDefault(t *testing.T) {
 	t.Parallel()
 	db := hostOwnedSchemaWithDriftedStateIndex(t)
 
-	err := Migrate(execOf(db))
+	err := Migrate(db)
 	require.ErrorIs(t, err, ErrIndexDrift, "Migrate fails loudly on drift by default, like InstallIndexes")
 
-	require.NoError(t, MigrateWithOptions(execOf(db), MigrateOpts{Reconcile: true}),
+	require.NoError(t, MigrateWithOptions(db, MigrateOpts{Reconcile: true}),
 		"MigrateOpts.Reconcile rebuilds the drifted index")
-	drift, err := InspectIndexes(context.Background(), execOf(db))
+	drift, err := InspectIndexes(context.Background(), db)
 	require.NoError(t, err)
 	assert.Empty(t, drift)
 }
@@ -155,9 +155,10 @@ func TestReconcileIndexSurfacesDropAndCreateErrors(t *testing.T) {
 		t.Parallel()
 		db := newBareSQLite(t)
 		installTablesFromMigrations(t, db)
-		require.NoError(t, gormOf(db).Exec(`CREATE INDEX tmp_idx ON jobs (state)`).Error)
+		_, err := db.Exec(ctx, `CREATE INDEX tmp_idx ON jobs (state)`)
+		require.NoError(t, err)
 		// The drop succeeds; the create fails on a table that does not exist.
-		err := reconcileIndex(ctx, bridgeOf(t, db), IndexDrift{Name: "tmp_idx", Expected: `CREATE INDEX tmp_idx ON no_such_table (col)`}, 0)
+		err = reconcileIndex(ctx, bridgeOf(t, db), IndexDrift{Name: "tmp_idx", Expected: `CREATE INDEX tmp_idx ON no_such_table (col)`}, 0)
 		require.ErrorContains(t, err, "create")
 	})
 }
@@ -173,19 +174,18 @@ func TestApplyIndexesSurfacesErrors(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		closeDB(t, db)
-		require.Error(t, InstallIndexes(ctx, execOf(db)), "a catalog read failure aborts before any create")
+		require.Error(t, InstallIndexes(ctx, db), "a catalog read failure aborts before any create")
 	})
 
 	t.Run("a failed create of an absent index is surfaced", func(t *testing.T) {
 		t.Parallel()
 		db := newBareSQLite(t)
 		installTablesFromMigrations(t, db)
-		sqlDB, err := gormOf(db).DB()
+		db.sql.SetMaxOpenConns(1)
+		_, err := db.Exec(ctx, `PRAGMA query_only = ON`)
 		require.NoError(t, err)
-		sqlDB.SetMaxOpenConns(1)
-		require.NoError(t, gormOf(db).Exec(`PRAGMA query_only = ON`).Error)
 
-		require.ErrorContains(t, InstallIndexes(ctx, execOf(db)), "create index",
+		require.ErrorContains(t, InstallIndexes(ctx, db), "create index",
 			"an absent index whose CREATE fails aborts the install")
 	})
 
@@ -194,15 +194,16 @@ func TestApplyIndexesSurfacesErrors(t *testing.T) {
 		db := newDB(t) // full schema: every runtime index present
 		// Re-create jobs_state non-partial so it is the single drifted index, with
 		// every other index already present, so applyIndexes reaches only the reconcile.
-		require.NoError(t, gormOf(db).Exec(`DROP INDEX jobs_state`).Error)
-		require.NoError(t, gormOf(db).Exec(`CREATE INDEX jobs_state ON jobs (state)`).Error)
-
-		sqlDB, err := gormOf(db).DB()
+		_, err := db.Exec(ctx, `DROP INDEX jobs_state`)
 		require.NoError(t, err)
-		sqlDB.SetMaxOpenConns(1)
-		require.NoError(t, gormOf(db).Exec(`PRAGMA query_only = ON`).Error)
+		_, err = db.Exec(ctx, `CREATE INDEX jobs_state ON jobs (state)`)
+		require.NoError(t, err)
 
-		require.Error(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Reconcile: true}),
+		db.sql.SetMaxOpenConns(1)
+		_, err = db.Exec(ctx, `PRAGMA query_only = ON`)
+		require.NoError(t, err)
+
+		require.Error(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Reconcile: true}),
 			"a reconcile that cannot rebuild the drifted index surfaces the failure")
 	})
 }

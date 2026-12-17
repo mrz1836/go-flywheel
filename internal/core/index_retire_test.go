@@ -18,9 +18,10 @@ import (
 func schemaWithForeignJobsIndex(t *testing.T) *testDB {
 	t.Helper()
 	db := newDB(t)
-	require.NoError(t, gormOf(db).Exec(
+	_, err := db.Exec(context.Background(),
 		`CREATE INDEX IF NOT EXISTS jobs_parent ON jobs (parent_job_id) WHERE parent_job_id IS NOT NULL`,
-	).Error, "create a foreign index the runtime neither declares nor retires")
+	)
+	require.NoError(t, err, "create a foreign index the runtime neither declares nor retires")
 	return db
 }
 
@@ -34,13 +35,13 @@ func TestInstallIndexesLeavesAForeignIndexAlone(t *testing.T) {
 	db := schemaWithForeignJobsIndex(t)
 	require.True(t, sqliteHasIndex(t, db, "jobs_parent"), "precondition: the foreign index is present")
 
-	require.NoError(t, InstallIndexes(ctx, execOf(db)), "a foreign index is left alone, not an error")
+	require.NoError(t, InstallIndexes(ctx, db), "a foreign index is left alone, not an error")
 
 	assert.True(t, sqliteHasIndex(t, db, "jobs_parent"), "the foreign index survives — the runtime does not own it")
 	assert.True(t, sqliteHasIndex(t, db, "jobs_parent_state"), "the runtime's own index is present")
 
 	// Idempotent: a second run still leaves the foreign index alone.
-	require.NoError(t, InstallIndexes(ctx, execOf(db)))
+	require.NoError(t, InstallIndexes(ctx, db))
 	assert.True(t, sqliteHasIndex(t, db, "jobs_parent"))
 }
 
@@ -50,7 +51,7 @@ func TestMigrateLeavesAForeignIndexAlone(t *testing.T) {
 	t.Parallel()
 	db := schemaWithForeignJobsIndex(t)
 
-	require.NoError(t, Migrate(execOf(db)))
+	require.NoError(t, Migrate(db))
 	assert.True(t, sqliteHasIndex(t, db, "jobs_parent"), "Migrate leaves a foreign index alone")
 	assert.True(t, sqliteHasIndex(t, db, "jobs_parent_state"))
 }
@@ -62,7 +63,7 @@ func TestMigrateLeavesAForeignIndexAlone(t *testing.T) {
 // the check rather than a false positive.
 func TestInspectIndexesIgnoresAForeignIndex(t *testing.T) {
 	t.Parallel()
-	drift, err := InspectIndexes(context.Background(), execOf(schemaWithForeignJobsIndex(t)))
+	drift, err := InspectIndexes(context.Background(), schemaWithForeignJobsIndex(t))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "a foreign index is neither drift nor a retired straggler")
 }
@@ -72,7 +73,7 @@ func TestInspectIndexesIgnoresAForeignIndex(t *testing.T) {
 // common case.
 func TestInspectIndexesIsCleanOnAFreshInstall(t *testing.T) {
 	t.Parallel()
-	drift, err := InspectIndexes(context.Background(), execOf(newDB(t)))
+	drift, err := InspectIndexes(context.Background(), newDB(t))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "a fresh install is at parity")
 }

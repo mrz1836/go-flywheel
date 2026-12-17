@@ -3,6 +3,7 @@
 package core
 
 import (
+	"context"
 	"testing"
 
 	"github.com/mrz1836/go-foundation/ids"
@@ -19,7 +20,8 @@ func TestPostgresIsolatedDBInstallsEveryProductionIndex(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 
 	for _, table := range migrateTables {
-		assert.True(t, gormOf(db).Migrator().HasTable(table),
+		assert.True(t, countRows(t, db, `information_schema.tables
+			WHERE table_schema = current_schema() AND table_name = $1 AND table_type = 'BASE TABLE'`, table) > 0,
 			"NewPostgresIsolatedDB must create %q", table)
 	}
 	for _, name := range migrateIndexes {
@@ -33,30 +35,32 @@ func TestPostgresIsolatedDBInstallsEveryProductionIndex(t *testing.T) {
 // primary keys, so the unique index on (job_id, attempt) is the only constraint
 // that can reject the second insert.
 func TestPostgresIsolatedDBEnforcesOneRunPerAttempt(t *testing.T) {
+	ctx := context.Background()
 	db := NewPostgresIsolatedDB(t)
 
 	first := newJobRunRow(ids.NewID(), "job-1", 1)
-	require.NoError(t, gormOf(db).Create(&first).Error)
+	require.NoError(t, createRun(ctx, db, &first))
 
 	second := newJobRunRow(ids.NewID(), "job-1", 1)
-	require.Error(t, gormOf(db).Create(&second).Error,
+	require.Error(t, createRun(ctx, db, &second),
 		"a second audit row for the same (job_id, attempt) must be rejected")
 
 	next := newJobRunRow(ids.NewID(), "job-1", 2)
-	assert.NoError(t, gormOf(db).Create(&next).Error, "attempt 2 on the same job is a distinct audit row")
+	assert.NoError(t, createRun(ctx, db, &next), "attempt 2 on the same job is a distinct audit row")
 }
 
 // TestPostgresIsolatedDBEnforcesOnePeriodicPerSlug proves idx_job_periodics_slug
 // rejects on Postgres.
 func TestPostgresIsolatedDBEnforcesOnePeriodicPerSlug(t *testing.T) {
+	ctx := context.Background()
 	db := NewPostgresIsolatedDB(t)
 
 	first := newJobPeriodicRow(ids.NewID(), "nightly-rollup")
-	require.NoError(t, gormOf(db).Create(&first).Error)
+	require.NoError(t, createPeriodic(ctx, db, &first))
 
 	second := newJobPeriodicRow(ids.NewID(), "nightly-rollup")
-	require.Error(t, gormOf(db).Create(&second).Error, "a second schedule for the same slug must be rejected")
+	require.Error(t, createPeriodic(ctx, db, &second), "a second schedule for the same slug must be rejected")
 
 	other := newJobPeriodicRow(ids.NewID(), "hourly-sweep")
-	assert.NoError(t, gormOf(db).Create(&other).Error, "a different slug is a different schedule")
+	assert.NoError(t, createPeriodic(ctx, db, &other), "a different slug is a different schedule")
 }

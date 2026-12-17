@@ -15,14 +15,13 @@ import (
 )
 
 // TestSQLiteTimeFormatMatchesGlebarez pins the core's SQLite time text to the
-// text GORM's SQLite driver (github.com/glebarez/go-sqlite) writes for a bound
+// text the SQLite driver (github.com/glebarez/go-sqlite) writes for a bound
 // time.Time. Every existing SQLite database holds that text, and SQLite compares
 // timestamps as text, so a row the core formats must sort and compare exactly
 // like a row the driver formatted.
 func TestSQLiteTimeFormatMatchesGlebarez(t *testing.T) {
 	t.Parallel()
-	sqlDB, err := gormOf(newBareSQLite(t)).DB()
-	require.NoError(t, err)
+	sqlDB := newBareSQLite(t).sql
 	minus5 := time.FixedZone("UTC-5", -5*3600)
 	for _, tc := range []struct {
 		name string
@@ -78,8 +77,7 @@ func TestSQLiteTimeWrapperKeepsCapabilities(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	sqlDB, err := gormOf(db).DB()
-	require.NoError(t, err)
+	sqlDB := db.sql
 
 	pg := WrapSQL(sqlDB, WithDialect(DialectPostgres))
 	assert.Same(t, pg, withSQLiteTimes(pg), "a PostgreSQL executor binds time values, so it is not wrapped")
@@ -98,7 +96,7 @@ func TestSQLiteTimeWrapperKeepsCapabilities(t *testing.T) {
 	assert.False(t, ok, "a wrapped transaction cannot begin another")
 	require.NoError(t, sqlTx.Rollback())
 
-	c := NewClient(execOf(db))
+	c := NewClient(db)
 	for _, commit := range []bool{true, false} {
 		tx, err := beginner.Begin(ctx)
 		require.NoError(t, err)
@@ -114,7 +112,7 @@ func TestSQLiteTimeWrapperKeepsCapabilities(t *testing.T) {
 			require.NoError(t, tx.Rollback(ctx))
 		}
 	}
-	assert.EqualValues(t, 1, countWhere(t, db, "jobs", "kind = ?", "wrapped.begin"),
+	assert.EqualValues(t, 1, countRows(t, db, "jobs WHERE kind = $1", "wrapped.begin"),
 		"the committed job landed and the rolled-back one did not")
 }
 
@@ -214,8 +212,8 @@ type bindRecordingTx struct {
 func (t *bindRecordingTx) Commit(ctx context.Context) error   { return t.tx.Commit(ctx) }
 func (t *bindRecordingTx) Rollback(ctx context.Context) error { return t.tx.Rollback(ctx) }
 
-// boundConnPool is a GORM connection pool over a *sql.DB that logs the values
-// bound to every plain statement sent through it.
+// boundConnPool is a connection pool over a *sql.DB that logs the values bound
+// to every plain statement sent through it.
 type boundConnPool struct {
 	*sql.DB
 
@@ -252,7 +250,7 @@ const (
 // assertTimesReachTheExecutor writes through every route the core takes to an
 // executor (InsertOpts.Exec; BatchOpts.Exec on an executor, and on a pool it
 // begins transactions on; RunSeed.Exec, for a finished and an unfinished run;
-// the client's own GORM connection) and checks the times each statement binds,
+// the client's own connection) and checks the times each statement binds,
 // as the executor receives them. On SQLite each is text the core formatted, so
 // the stored bytes never depend on the driver; on PostgreSQL each is the time
 // value itself, for a timestamptz column.
@@ -263,9 +261,8 @@ func assertTimesReachTheExecutor(t *testing.T, db Executor, dialect Dialect) {
 	scheduleAt := time.Date(2026, 3, 8, 10, 0, 0, 0, zone)
 	finished := now.Add(1500 * time.Millisecond)
 	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
-	sqlDB, err := gormOf(db).DB()
-	require.NoError(t, err)
-	c := NewClient(execOf(db))
+	sqlDB := sqlDBOf(t, db)
+	c := NewClient(db)
 
 	// A job's times are in the clock's zone, or in ScheduleAt's own; a run's are
 	// in UTC.
@@ -334,9 +331,8 @@ func assertTimesReachTheExecutor(t *testing.T, db Executor, dialect Dialect) {
 	})
 	t.Run("the client's own connection", func(t *testing.T) {
 		log := &boundLog{}
-		hooked := gormOf(db).WithContext(context.Background())
-		gormOf(hooked).Statement.ConnPool = &boundConnPool{DB: sqlDB, log: log}
-		_, err := Enqueue(ctx, NewClient(execOf(hooked)), "times.gorm", []byte(`{}`), InsertOpts{ScheduleAt: &scheduleAt})
+		own := WrapSQL(&boundConnPool{DB: sqlDB, log: log}, WithDialect(dialect))
+		_, err := Enqueue(ctx, NewClient(own), "times.gorm", []byte(`{}`), InsertOpts{ScheduleAt: &scheduleAt})
 		require.NoError(t, err)
 		assertBoundTimes(t, dialect, log.first(t, insertJobsPrefix).args, jobTimes...)
 	})

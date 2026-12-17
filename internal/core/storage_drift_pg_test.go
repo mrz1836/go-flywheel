@@ -26,7 +26,7 @@ func TestInspectStorageParametersReportsNoDriftOnAFreshInstallPostgres(t *testin
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 
-	drift, err := InspectStorageParameters(context.Background(), execOf(db))
+	drift, err := InspectStorageParameters(context.Background(), db)
 	require.NoError(t, err)
 	assert.Empty(t, drift, "a freshly migrated jobs table carries exactly the runtime's parameters")
 }
@@ -41,12 +41,14 @@ func TestInspectStorageParametersReportsDriftPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 
 	// A host-style table: a different fillfactor and none of the autovacuum tuning.
-	require.NoError(t, gormOf(db).Exec(
+	_, err := db.Exec(ctx,
 		`ALTER TABLE jobs RESET (autovacuum_vacuum_scale_factor, autovacuum_vacuum_cost_limit)`,
-	).Error)
-	require.NoError(t, gormOf(db).Exec(`ALTER TABLE jobs SET (fillfactor = 100)`).Error)
+	)
+	require.NoError(t, err)
+	_, err = db.Exec(ctx, `ALTER TABLE jobs SET (fillfactor = 100)`)
+	require.NoError(t, err)
 
-	drift, err := InspectStorageParameters(ctx, execOf(db))
+	drift, err := InspectStorageParameters(ctx, db)
 	require.NoError(t, err)
 
 	byParam := driftByParam(drift)
@@ -76,14 +78,15 @@ func TestInstallStorageParametersConvergesFillfactorPostgres(t *testing.T) {
 	ctx := context.Background()
 	db := NewPostgresIsolatedDB(t)
 
-	require.NoError(t, gormOf(db).Exec(`ALTER TABLE jobs SET (fillfactor = 100)`).Error)
+	_, err := db.Exec(ctx, `ALTER TABLE jobs SET (fillfactor = 100)`)
+	require.NoError(t, err)
 	requireFillfactor(t, db, "100")
 
 	// The plain install self-heals: no reconcile flag, no error.
-	require.NoError(t, InstallStorageParameters(ctx, execOf(db)))
+	require.NoError(t, InstallStorageParameters(ctx, db))
 	requireFillfactor(t, db, "80")
 
-	drift, err := InspectStorageParameters(ctx, execOf(db))
+	drift, err := InspectStorageParameters(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, drift, "after the convergent install the table is at parity")
 }

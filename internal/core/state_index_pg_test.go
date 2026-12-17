@@ -4,13 +4,14 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestStateIndexCoversTheCountsPredicatePostgres asserts the installed index's
@@ -27,10 +28,14 @@ func TestStateIndexCoversTheCountsPredicatePostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 
 	var def string
-	require.NoError(t, gormOf(db).Raw(`
+	err := db.QueryRow(context.Background(), `
 		SELECT indexdef FROM pg_indexes
 		WHERE schemaname = current_schema() AND indexname = 'jobs_state'
-	`).Scan(&def).Error)
+	`).Scan(&def)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil // no such index: def stays empty, which the next assertion reports
+	}
+	require.NoError(t, err)
 	require.NotEmpty(t, def, "jobs_state must be installed by Migrate")
 
 	lower := strings.ToLower(def)
@@ -39,7 +44,7 @@ func TestStateIndexCoversTheCountsPredicatePostgres(t *testing.T) {
 	assert.Contains(t, lower, "(state)",
 		"the key is state alone: no reader of this index constrains a second column")
 	assert.Contains(t, lower, "where (deleted_at is null)",
-		"the predicate must match GORM's soft-delete scope, or the counts reads cannot use it")
+		"the predicate must match the soft-delete scope, or the counts reads cannot use it")
 	assert.NotContains(t, lower, "unique",
 		"a state index must never be unique")
 }
@@ -94,13 +99,15 @@ func TestStateIndexExcludesSoftDeletedRowsPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	seedStateMixPG(t, db, 100)
-	require.NoError(t, gormOf(db).Exec(
+	ctx := context.Background()
+	_, err := db.Exec(ctx,
 		`UPDATE jobs SET deleted_at = now() WHERE state = 'available'`,
-	).Error)
+	)
+	require.NoError(t, err)
 
 	var live int64
-	require.NoError(t, gormOf(db).Model(&jobRow{}).
-		Where("state = ?", string(StateAvailable)).Count(&live).Error)
+	require.NoError(t, db.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE state = $1 AND deleted_at IS NULL`,
+		string(StateAvailable)).Scan(&live))
 	assert.EqualValues(t, 0, live, "soft-deleted rows fall out of the index and out of the count")
 }
 
@@ -109,20 +116,22 @@ func TestStateIndexExcludesSoftDeletedRowsPostgres(t *testing.T) {
 func forcedIndexPlan(t *testing.T, db Executor, sql string) string {
 	t.Helper()
 
+	ctx := context.Background()
+	errRollBack := errors.New("forcedIndexPlan: roll back")
 	var plan string
-	err := inTx(context.Background(), execOf(db), func(tx Executor) error {
-		if err := gormOf(tx).Exec(`SET LOCAL enable_seqscan = off`).Error; err != nil {
+	err := inTx(ctx, db, func(tx Executor) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
 			return err
 		}
-		var lines []string
-		if err := gormOf(tx).Raw("EXPLAIN " + sql).Scan(&lines).Error; err != nil {
+		lines, err := queryStrings(ctx, tx, "EXPLAIN "+sql)
+		if err != nil {
 			return err
 		}
 		plan = strings.Join(lines, "\n")
 		// Roll back: nothing here should persist, least of all the planner setting.
-		return gorm.ErrInvalidTransaction
+		return errRollBack
 	})
-	require.ErrorIs(t, err, gorm.ErrInvalidTransaction)
+	require.ErrorIs(t, err, errRollBack)
 	require.NotEmpty(t, plan)
 	t.Logf("forced plan:\n%s", plan)
 	return plan
@@ -135,19 +144,22 @@ func seedStateMixPG(t *testing.T, db Executor, n int) {
 	t.Helper()
 	base := time.Now().UTC().Add(-time.Hour)
 
-	require.NoError(t, gormOf(db).Exec(`
+	ctx := context.Background()
+	_, err := db.Exec(ctx, `
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority,
 		                  state, attempt, max_attempts, scheduled_at, executor_class, tags)
-		SELECT 'stateidx-' || g, ?, ?, '{}'::jsonb, 'idx.a', 'default', '{}'::jsonb, 100,
+		SELECT 'stateidx-' || g, $1, $2, '{}'::jsonb, 'idx.a', 'default', '{}'::jsonb, 100,
 		       (ARRAY['available','running','succeeded','discarded','retryable'])[1 + (g % 5)],
-		       1, 25, ?, '', '[]'::jsonb
-		FROM generate_series(0, ?) AS g`,
-		base, base, base, n-1).Error)
+		       1, 25, $3, '', '[]'::jsonb
+		FROM generate_series(0, $4) AS g`,
+		base, base, base, n-1)
+	require.NoError(t, err)
 
 	// ANALYZE so the planner has statistics; without them it plans against a
 	// default row estimate and the forced-plan assertion would prove nothing
 	// about the real table.
-	require.NoError(t, gormOf(db).Exec(`ANALYZE jobs`).Error)
+	_, err = db.Exec(ctx, `ANALYZE jobs`)
+	require.NoError(t, err)
 }
 
 // queueHealthStatesSQL renders the states SampleQueueHealth counts as a

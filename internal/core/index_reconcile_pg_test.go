@@ -16,8 +16,10 @@ import (
 // otherwise-migrated schema.
 func driftRuntimeIndexPG(t *testing.T, db Executor, name, wrongDDL string) {
 	t.Helper()
-	require.NoError(t, gormOf(db).Exec(`DROP INDEX `+name).Error, "drop the correct %q", name)
-	require.NoError(t, gormOf(db).Exec(wrongDDL).Error, "install a drifted %q", name)
+	_, err := db.Exec(context.Background(), `DROP INDEX `+name)
+	require.NoError(t, err, "drop the correct %q", name)
+	_, err = db.Exec(context.Background(), wrongDDL)
+	require.NoError(t, err, "install a drifted %q", name)
 }
 
 // TestInstallIndexesReportsDriftByDefaultPostgres is the PostgreSQL half of the
@@ -29,7 +31,7 @@ func TestInstallIndexesReportsDriftByDefaultPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	driftRuntimeIndexPG(t, db, "jobs_state", `CREATE INDEX jobs_state ON jobs (state)`)
 
-	err := InstallIndexes(ctx, execOf(db))
+	err := InstallIndexes(ctx, db)
 	require.ErrorIs(t, err, ErrIndexDrift)
 
 	var drift *IndexDriftError
@@ -48,10 +50,10 @@ func TestInstallIndexesReconcilesDriftPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	driftRuntimeIndexPG(t, db, "jobs_state", `CREATE INDEX jobs_state ON jobs (state)`)
 
-	require.ErrorIs(t, InstallIndexes(ctx, execOf(db)), ErrIndexDrift)
-	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Reconcile: true}))
+	require.ErrorIs(t, InstallIndexes(ctx, db), ErrIndexDrift)
+	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Reconcile: true}))
 
-	drift, err := InspectIndexes(ctx, execOf(db))
+	drift, err := InspectIndexes(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, drift, "reconcile brings jobs_state back to the runtime's partial definition")
 }
@@ -70,19 +72,19 @@ func TestReconcileKeepsAUniqueIndexEnforcingPostgres(t *testing.T) {
 	// runtime declares it partial on unique_key IS NOT NULL).
 	driftRuntimeIndexPG(t, db, "jobs_unique_key",
 		`CREATE UNIQUE INDEX jobs_unique_key ON jobs (unique_key) WHERE unique_key IS NOT NULL AND state IS NOT NULL`)
-	require.ErrorIs(t, InstallIndexes(ctx, execOf(db)), ErrIndexDrift)
+	require.ErrorIs(t, InstallIndexes(ctx, db), ErrIndexDrift)
 
-	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Reconcile: true}))
-	drift, err := InspectIndexes(ctx, execOf(db))
+	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Reconcile: true}))
+	drift, err := InspectIndexes(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, drift)
 
 	// The rebuilt index still rejects a duplicate unique_key.
 	uk := "reconcile-idempotency-probe"
 	first := newJobRowWithUniqueKey(ids.NewID(), &uk)
-	require.NoError(t, gormOf(db).Create(&first).Error, "the first enqueue always succeeds")
+	require.NoError(t, createJob(ctx, db, &first), "the first enqueue always succeeds")
 	dup := uk
 	second := newJobRowWithUniqueKey(ids.NewID(), &dup)
-	require.Error(t, gormOf(db).Create(&second).Error,
+	require.Error(t, createJob(ctx, db, &second),
 		"the reconciled jobs_unique_key must still reject a duplicate")
 }
