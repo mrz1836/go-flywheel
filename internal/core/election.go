@@ -99,7 +99,8 @@ func SchedulerLeader(ctx context.Context, db Executor) (LeaderView, error) {
 		expired int
 	)
 	err := ex.QueryRow(ctx, query, a.vals...).Scan(
-		&v.Name, &v.Holder, &v.ExecutorID, &v.Fence, &v.AcquiredAt, &v.RenewedAt, &v.ExpiresAt, &expired)
+		&v.Name, &v.Holder, &v.ExecutorID, &v.Fence, &v.AcquiredAt, &v.RenewedAt, &v.ExpiresAt, &expired,
+	)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return LeaderView{}, ErrNoLeader
