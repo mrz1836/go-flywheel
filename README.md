@@ -132,7 +132,7 @@ The runtime is built from focused, composable pieces:
 - **Job analytics for dashboards** — what is running now, what just finished, per-kind stats over any window, hourly and daily trends from rollups that outlive retention, and low-noise regression alerts ([docs/INTEGRATING.md](docs/INTEGRATING.md))
 - **Idempotent enqueue** — `jobs_unique_key` partial unique index dedupes work, and a collision names the job holding the key ([client.go](internal/core/client.go))
 - **Waiting on a job** — `WaitForJob` blocks until a job reaches a terminal state, polling with backoff under your deadline; joined with the job a collision names, a unit of work runs once for every caller that asks while it is in flight ([wait.go](internal/core/wait.go))
-- **Outbox pattern** — enqueue on the caller's own pgx, `database/sql` or GORM transaction for exactly-once side effects: set `InsertOpts.Exec` (`pgxexec.Wrap(tx)`, `flywheel.WrapSQL(tx)`) or `InsertOpts.Tx` ([docs/DATABASE.md](docs/DATABASE.md))
+- **Outbox pattern** — enqueue on the caller's own transaction: pgx, `database/sql` or a GORM transaction, for exactly-once side effects: set `InsertOpts.Exec` to it, wrapped (`pgxexec.Wrap(tx)`, `flywheel.WrapSQL(tx)`) ([docs/DATABASE.md](docs/DATABASE.md))
 - **Follow-up jobs (DAG)** — workers return child jobs that are enqueued atomically ([types.go](internal/core/types.go))
 - **Bulk enqueue** — `InsertMany` writes N jobs in bounded, dialect-aware chunks, honoring the outbox transaction and per-row idempotency ([batch.go](internal/core/batch.go))
 - **Free-form routing** — a `ExecutorClass` label routes jobs to executor pools; empty is the wildcard ([types.go](internal/core/types.go))
@@ -174,12 +174,12 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"os/signal"
 	"syscall"
 
-	"github.com/glebarez/sqlite" // pure-Go SQLite: no cgo, no C compiler
+	_ "github.com/glebarez/go-sqlite" // pure-Go SQLite: no cgo, no C compiler
 	flywheel "github.com/mrz1836/go-flywheel"
-	"gorm.io/gorm"
 )
 
 // ① Define the work: typed args + a worker that handles them.
@@ -209,15 +209,17 @@ func (Summarizer) Work(ctx context.Context, job *flywheel.Job[SummarizeDoc]) (fl
 }
 
 func main() {
-	db, _ := gorm.Open(sqlite.Open("file:flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate"), &gorm.Config{})
-	_ = flywheel.Migrate(db) // creates flywheel's tables and indexes
+	sqlDB, _ := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
+	sqlDB.SetMaxOpenConns(1)      // SQLite has one writer
+	db := flywheel.WrapSQL(sqlDB) // the executor every call takes
+	_ = flywheel.Migrate(db)      // creates flywheel's tables and indexes
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, Summarizer{})
 
 	// ② Enqueue work. Returns instantly — the caller never waits on the LLM.
-	//    (Pass InsertOpts.Tx, or InsertOpts.Exec for pgx and database/sql, to
-	//    enqueue inside your own DB transaction.)
+	//    (Set InsertOpts.Exec to your own transaction, wrapped, to enqueue
+	//    inside it.)
 	_, _ = flywheel.Insert(context.Background(), flywheel.NewClient(db),
 		SummarizeDoc{DocID: "42"}, flywheel.InsertOpts{})
 
@@ -247,6 +249,18 @@ in the background, a failed model call retries itself with backoff, and every at
 including what it cost — lands in the `job_runs` audit table. Need periodic or cron-style
 runs too? Add a `Scheduler` to the `Node` and declare them in its `Periodics` (see
 [Declared periodics](#declared-periodics), and [`examples/`](examples) for the full set).
+
+On PostgreSQL, open a pgx pool and wrap it instead: `db := pgxexec.Wrap(pool)`, with `pool` from
+`pgxpool.New` and `NewPostgresDriver(db)` as the runner's driver. Already on GORM? Keep it, and wrap its
+pool:
+
+```go
+sqlDB, _ := gdb.DB()
+db := flywheel.WrapSQL(sqlDB)
+```
+
+Upgrading from a release that took `*gorm.DB`? [`docs/MIGRATING.md`](docs/MIGRATING.md) lists what changed
+and how to move.
 
 `Migrate` above is the right call when the database is the runtime's alone. If flywheel's tables
 will share a database with your own application schema, use the host-owned path instead — see
@@ -296,7 +310,7 @@ PostgreSQL, the tables can also live in a schema of their own, selected with `se
 ```go
 import "github.com/mrz1836/go-flywheel"
 
-if err := flywheel.Migrate(db); err != nil { // db is a *gorm.DB
+if err := flywheel.Migrate(db); err != nil { // db is a flywheel.Executor: flywheel.WrapSQL(sqlDB) or pgxexec.Wrap(pool)
     return err
 }
 ```
@@ -338,7 +352,8 @@ desired state against its migration directory, such as Atlas, needs the runtime'
 state too, or it proposes dropping them: include the exported files there, which create the tables and
 nothing else. `flywheel schema sql` (`flywheel.SchemaSQL`) prints the whole schema as one script, indexes
 and storage parameters included, for comparing a live database with everything the runtime expects. A
-database a loader built from the deprecated `Models()` moves onto the files with `flywheel schema diff`;
+database GORM's `AutoMigrate` built from `Models()`, which earlier releases had, moves onto the files with
+`flywheel schema diff`;
 [Upgrading an existing database](docs/INTEGRATING.md#upgrading-an-existing-database) has the routine for
 each mode.
 
@@ -915,11 +930,12 @@ func (w EnrichWorker) Work(ctx context.Context, job *flywheel.Job[EnrichArgs]) (
     // A side-effect row correlated to the attempt that produced it. RunID is safe
     // to reference: the run row is committed before your worker body starts. A
     // retry has a RunID of its own; key an external call on job.EffectKey instead.
-    w.db.Create(&SourceFetch{
-        ID:       fetch.ID,
-        Provider: fetch.Provider,
-        JobRunID: &job.RunID, // FK → job_runs.id
-    })
+    if _, err := w.db.ExecContext(ctx,
+        `INSERT INTO source_fetches (id, provider, job_run_id) VALUES ($1, $2, $3)`,
+        fetch.ID, fetch.Provider, job.RunID, // job_run_id: FK → job_runs.id
+    ); err != nil {
+        return flywheel.Result{}, err
+    }
 
     // What this attempt did, on the attempt's own audit row.
     return flywheel.Result{
@@ -966,8 +982,8 @@ can store is capped, and a cut record says so:
 | Retention runs | The only thing that removes it. `DeleteFinishedJobs` deletes `job_runs` **before** `jobs`, so a host FK onto `job_runs.id` wants **`ON DELETE SET NULL`** — or leave retention disabled. |
 
 Need run history that no worker produced — fixtures, a backfill, an import? `flywheel.SeedRun` writes a
-`job_runs` row directly, honoring your transaction (`RunSeed.Exec` for pgx or `database/sql`, `RunSeed.Tx`
-for GORM), and returns the same stable id:
+`job_runs` row directly through the executor you pass it (your transaction, wrapped, to write it there),
+and returns the same stable id:
 
 ```go
 runID, err := flywheel.SeedRun(ctx, db, flywheel.RunSeed{
@@ -1136,7 +1152,7 @@ run, _, err := flywheel.LatestRun(ctx, db, id) // the final attempt: Outcome, Er
   wrapping `ctx.Err()` that names the state the job was still in. Without a deadline, a paused job is
   waited on forever.
 - **A job that is gone returns `ErrJobNotFound` at once**, rather than being polled until the deadline.
-  A job enqueued on `InsertOpts.Tx` is invisible until your transaction commits, so wait after the
+  A job enqueued on your transaction (`InsertOpts.Exec`) is invisible until it commits, so wait after the
   commit — and wait on the primary, not a replica: a lagging replica reads a job enqueued or named a
   moment ago as missing.
 - **`LatestRun`** reads a job's newest attempt — once the job succeeded, the attempt that did, with the
@@ -1333,11 +1349,7 @@ the args value, exactly as `Insert` does.
 the batch opens none of its own, so the rows land with your domain writes or not at all:
 
 ```go
-// pgx or database/sql
 res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Exec: pgxexec.Wrap(tx)}) // or flywheel.WrapSQL(tx)
-
-// GORM
-res, err = flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Tx: tx})
 ```
 
 Leave both unset, or hand it a pool (`pgxexec.Wrap(pool)`, `flywheel.WrapSQL(db)`), and each chunk commits
@@ -1585,7 +1597,7 @@ work depends on the intent:
 > original job, an `Insert` with its key lands and the work runs again. When "at most once, ever" has to
 > outlive retention, keep the key where retention cannot reach it — leave retention off or its window
 > longer than the key must hold, or record the key in a table of your own under a unique constraint, in
-> the same transaction as the enqueue (`InsertOpts.Tx`).
+> the same transaction as the enqueue (`InsertOpts.Exec`).
 
 </details>
 
@@ -1625,8 +1637,8 @@ job** above). Neither does the lease sweep: its crashes are recorded in `job_run
 each batch's, for the batched calls — so it exists exactly when the change committed, and a caller's
 rollback removes both. A control reads the job under a row lock (`FOR UPDATE` on PostgreSQL) and records
 the state it found there, so a concurrent change commits first and the entry names the state the job
-really changed from. A batch reads back the ids its update changed (`RETURNING id`, which its statement
-carries on any GORM handle), so a job a concurrent call moved, or one a replay left terminal for its key,
+really changed from. A batch reads back the ids its update changed (`RETURNING id`, which its own statement
+carries), so a job a concurrent call moved, or one a replay left terminal for its key,
 gets no entry. A call that changes nothing writes nothing.
 
 **Your own record, in the same transaction.** `WithAuditHook` runs your function on the control's
@@ -1634,10 +1646,11 @@ transaction after the entries are written, with those entries, so an audit row o
 rolls back with the change; the hook's error rolls the control back and is returned.
 
 ```go
-ctx = flywheel.WithAuditHook(ctx, func(ctx context.Context, tx *gorm.DB, entries []flywheel.AuditEntry) error {
+ctx = flywheel.WithAuditHook(ctx, func(ctx context.Context, tx flywheel.Executor, entries []flywheel.AuditEntry) error {
     for _, e := range entries {
-        row := AppAudit{Target: e.TargetID, Action: string(e.Action), By: e.Actor.ID, Why: e.Actor.Reason}
-        if err := tx.Create(&row).Error; err != nil {
+        _, err := tx.Exec(ctx, `INSERT INTO app_audit (target, action, by, why) VALUES ($1, $2, $3, $4)`,
+            e.TargetID, string(e.Action), e.Actor.ID, e.Actor.Reason)
+        if err != nil {
             return err
         }
     }
@@ -2785,7 +2798,8 @@ command, the config reference, and the macOS launchd setup.
 
 - **API Reference** – Dive into the godocs at [pkg.go.dev/github.com/mrz1836/go-flywheel](https://pkg.go.dev/github.com/mrz1836/go-flywheel)
 - **Contract** – The exactly-once guarantees and their limits in [`docs/CONTRACT.md`](docs/CONTRACT.md)
-- **Database layers** – Enqueueing inside a pgx, `database/sql` or GORM transaction, how the core writes its SQL, and the direction: the whole runtime moving onto the same small interface, with GORM leaving the module's dependencies, in [`docs/DATABASE.md`](docs/DATABASE.md)
+- **Database layers** – The executor every call takes, enqueueing inside a pgx, `database/sql` or GORM transaction, and how the core writes its SQL, in [`docs/DATABASE.md`](docs/DATABASE.md)
+- **Migrating** – Moving code written for the `*gorm.DB` API onto the executor, with an upgrade checklist, in [`docs/MIGRATING.md`](docs/MIGRATING.md)
 - **Cookbook** – Enqueue recipes for deduplication, joining an in-flight job, side-effect correlation, and recording who enqueued a job in [`docs/COOKBOOK.md`](docs/COOKBOOK.md)
 - **Integrating** – Building dashboards and external platforms on the runtime's data, and upgrading an existing database, in [`docs/INTEGRATING.md`](docs/INTEGRATING.md)
 - **Runbook** – Operating the runtime and reading its metrics in [`docs/RUNBOOK.md`](docs/RUNBOOK.md)

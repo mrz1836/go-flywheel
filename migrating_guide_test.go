@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"log"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -171,15 +171,16 @@ func guidePgx(ctx context.Context, dsn string) error {
 }
 
 // guideDatabaseSQLPostgres opens a database/sql pool on PostgreSQL.
-func guideDatabaseSQLPostgres(dsn string) (flywheel.Executor, error) {
+func guideDatabaseSQLPostgres(dsn string) error {
 	// snippet:database-sql-postgres
 	sqlDB, err := sql.Open("pgx", dsn) // import _ "github.com/jackc/pgx/v5/stdlib"
 	if err != nil {
-		return nil, err
+		return err
 	}
 	db := flywheel.WrapSQL(sqlDB) // the dialect is read from the driver
 	// end snippet
-	return db, nil
+	_ = db
+	return sqlDB.Close()
 }
 
 // guideSQLite opens the hardened SQLite pool, migrates it and builds its
@@ -295,14 +296,13 @@ func guideContext(ctx context.Context, client *flywheel.Client, at time.Time, re
 func guideErrors(ctx context.Context, db flywheel.Executor, id string) error {
 	// snippet:errors
 	job, err := flywheel.GetJob(ctx, db, id)
-	if errors.Is(err, flywheel.ErrJobNotFound) {
-		return nil // a domain outcome: go-flywheel's sentinel, as before
-	}
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) { // the driver's own error, wrapped: read its code
-		log.Printf("postgres error %s: %s", pgErr.Code, pgErr.Message)
-	}
-	if err != nil {
+	switch {
+	case errors.Is(err, flywheel.ErrJobNotFound):
+		return nil // a domain outcome: go-flywheel's own sentinel, as before
+	case errors.As(err, &pgErr): // a database failure: the driver's own error, wrapped
+		return fmt.Errorf("postgres %s: %w", pgErr.Code, err)
+	case err != nil:
 		return err
 	}
 	// end snippet

@@ -68,7 +68,7 @@ every implementation, so a new capability goes in a new optional interface, whic
 the runtime detects with a type assertion: `DialectProvider` extends `Executor` that way.
 
 **Types from other modules follow their own promise.** Some signatures carry types this module does not
-own: `*gorm.DB`, pgx's types, and `FakeHTTPDoer`, which is go-foundation's `testutil/httpfake.FakeHTTPDoer`
+own: pgx's types, and `FakeHTTPDoer`, which is go-foundation's `testutil/httpfake.FakeHTTPDoer`
 (also reachable as `testutil.FakeHTTPDoer`) under this module's name. This promise covers which of those types an API takes or returns, not the types'
 own APIs.
 
@@ -111,8 +111,9 @@ nothing to keep can stay.
    symbol has no forwarder, so the removal deletes both in one change.
 4. **Say so in the release notes,** under Deprecated: what, why, and a one-line migration.
 
-**Example: `ListActiveByKind`.** It was deprecated in v0.26.0, so it could be removed from v0.27.0 on. The
-forwarder reads:
+**Example: `ListActiveByKind`.** It was deprecated in v0.26.0, so it could be removed from v0.27.0 on, and it
+was removed with the move from `*gorm.DB` to the executor ([below](#a-change-that-cant-be-staged)). The
+forwarder read:
 
 ```go
 // ListActiveByKind returns the non-terminal jobs of a kind, each with its args.
@@ -175,6 +176,17 @@ that nearly every signature takes. Such a change still ships in a minor release,
 - **a tool that rewrites calling code,** where the change is mechanical;
 - **a migration guide** in `docs/`, linked from the release notes;
 - **an announcement in the previous minor release's notes,** so no host meets it unwarned.
+
+**Before v1, such a change may ship without a shim, a rewriting tool or an announcement release when its
+migration is a uniform, compiler-guided edit at each call site; it always ships with a migration guide and a
+BREAKING release note.**
+
+**Example: the executor.** The first release after v0.45.0 replaced `*gorm.DB` with `flywheel.Executor` in
+every signature that took one, and dropped GORM from the module's dependencies. It shipped under that rule:
+the compiler names every call site, and each one changes the same way (wrap the pool or transaction you
+already hold), so it came with no shim, which would have kept GORM in every host's module graph, no
+rewriting tool and no announcement release, and with [the migration guide](MIGRATING.md) and a BREAKING
+release note.
 
 <br>
 

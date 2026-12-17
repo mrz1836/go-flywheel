@@ -34,8 +34,8 @@ Prefer to grab a specific build yourself? Every release on the [releases page][r
 ships `go-flywheel_<ver>_checksums.txt`, so you can verify it by hand with `shasum -a 256 -c`.
 From here on, `flywheel update` keeps the binary current on its own (see [Updating](#updating)).
 
-No CGO or C toolchain required — SQLite is the pure-Go `modernc` driver, so the binary
-cross-compiles to every platform.
+No CGO or C toolchain required — SQLite is the pure-Go `github.com/glebarez/go-sqlite` driver, built on
+`modernc.org/sqlite`, so the binary cross-compiles to every platform.
 
 > **Skip `go install` for everyday use.** It lands the binary in `~/go/bin`, where the Go
 > toolchain owns it, so `flywheel update` will refuse to replace it and you're back to
@@ -306,3 +306,13 @@ launchctl load ~/Library/LaunchAgents/com.mrz1836.flywheel.plist
 The daemon opens SQLite in WAL mode with `busy_timeout=5000`,
 `_txlock=immediate`, and a single writer connection — so `flywheel jobs ls` can
 read while the daemon writes, and the serialized claim never deadlocks.
+
+## The PostgreSQL pool
+
+On PostgreSQL every command opens a pgx pool (`pgxpool`). It holds at least one
+connection per worker plus one for the claim loop and one for the scheduler
+(`runtime.concurrency + 2`), so `serve`'s workers never wait for a connection;
+pgx's default size, or a `pool_max_conns` in the DSN, wins when it is larger.
+Every other pgx DSN parameter (`search_path`, `sslmode`, `pool_max_conn_lifetime`,
+…) applies as written. A database that can't be reached fails the command at
+open.

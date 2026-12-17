@@ -948,9 +948,9 @@ deadlock under load. The library verifies the pragmas at construction (`NewSQLit
 parameters on the connection you open.
 
 **Import the driver you open the database with.** The library imports no SQLite driver, so a program
-that uses it only with PostgreSQL links no SQLite engine. Your program imports the driver whose dialector
-it passes to `gorm.Open` (the README's quickstart uses `github.com/glebarez/sqlite`), as it already does
-to open the database.
+that uses it only with PostgreSQL links no SQLite engine. Your program imports the driver it passes to
+`sql.Open` (the README's quickstart uses `github.com/glebarez/go-sqlite`), as it already does to open the
+database.
 
 **The exact DSN.** Open the connection with every one of these:
 
