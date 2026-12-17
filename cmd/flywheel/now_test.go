@@ -6,11 +6,10 @@ import (
 	"testing"
 	"time"
 
+	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	flywheel "github.com/mrz1836/go-flywheel"
 )
 
 // clockExecutor is an executor of a given dialect whose only statement is the

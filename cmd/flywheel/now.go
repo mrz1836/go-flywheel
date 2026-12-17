@@ -5,9 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
-
 	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // databaseNow is now as the runtime reads it. On PostgreSQL it is the
