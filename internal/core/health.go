@@ -35,8 +35,10 @@ type QueueHealth struct {
 	// A growing OldestReadyAge is the canonical "the runners are falling behind"
 	// signal.
 	OldestReadyAge time.Duration `json:"oldest_ready_age"`
-	// SampledAt is the clock instant the snapshot was taken (from the context
-	// Clock), so a caller can reason about staleness deterministically.
+	// SampledAt is the instant the snapshot was taken, by the clock its ages are
+	// measured on: the context's when it carries one, else the database's on
+	// PostgreSQL and the process's on SQLite. A caller can reason about
+	// staleness deterministically.
 	SampledAt time.Time `json:"sampled_at"`
 }
 
@@ -52,9 +54,10 @@ type QueueHealthOpts struct {
 	Queues []string
 }
 
-// SampleQueueHealth reads a QueueHealth gauge snapshot through db. "Now" comes
-// from the context Clock (clock.ClockFrom), so a test drives it deterministically with
-// a clock.FixedClock and production uses the wall clock.
+// SampleQueueHealth reads a QueueHealth gauge snapshot through db. "Now" is the
+// clock the context carries (clock.WithClock), so a test drives it
+// deterministically with a clock.FixedClock; without one it is the database's
+// now() on PostgreSQL, read once, and the process's clock on SQLite.
 //
 // It runs four index-backed reads, none of which mutate: a count per state over
 // every state but succeeded (soft-deleted excluded; one range of the jobs_state

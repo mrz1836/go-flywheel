@@ -56,7 +56,9 @@ type ListRunFinishesParams struct {
 	// zero starts at the horizon. It is ignored when After is set.
 	Since time.Time
 	// Settle is how much of the newest finish log a page holds back: a finish
-	// newer than the context clock's now minus Settle waits for a later call.
+	// newer than now minus Settle waits for a later call. Now is the database's
+	// on PostgreSQL, unless the context carries a clock (clock.WithClock), and
+	// the process's on SQLite.
 	// Zero selects DefaultFeedSettle; a negative value is refused.
 	Settle time.Duration
 	// Kinds and Queues keep the finishes of any of these kinds and queues; empty
@@ -75,8 +77,8 @@ type RunFinishPage struct {
 	Finishes []RunFinish `json:"finishes"`
 	// NextCursor is always set: pass it as After to poll for what finishes next.
 	NextCursor string `json:"next_cursor"`
-	// Horizon is the context clock's now minus Settle when the page was read: no
-	// finish newer than it is on the page.
+	// Horizon is now minus Settle when the page was read, by the clock Settle
+	// counts from: no finish newer than it is on the page.
 	Horizon time.Time `json:"horizon"`
 }
 
@@ -89,8 +91,9 @@ type RunFinishPage struct {
 //
 // A finalize stamps its run's finish before it commits, so a commit can land
 // behind a reader that has already read past its finish time. A page therefore
-// stops at the horizon, the context clock's now minus Settle (5 seconds by
-// default): a finish younger than that waits for a later call, and a finalize
+// stops at the horizon, now minus Settle (5 seconds by default), on the clock
+// that stamped the finishes: the database's on PostgreSQL, unless the context
+// carries a clock. A finish younger than that waits for a later call, and a finalize
 // that commits within Settle of its finish time is never passed by the cursor. A
 // host whose commits can lag longer raises Settle.
 //

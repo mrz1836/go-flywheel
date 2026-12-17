@@ -153,6 +153,11 @@ type RunnerConfig struct {
 	// a crashed executor's job stays stranded before the sweep reclaims it — not
 	// a ceiling on how long a worker may take. Size it to how quickly you want a
 	// crash noticed. DefaultTimeout is what bounds a hung run.
+	//
+	// On PostgreSQL a lease runs from the database's now(), and the sweep judges
+	// it expired by the same clock, so clock skew between the runner and the
+	// scheduler neither shortens nor stretches it. On SQLite, which runs on one
+	// host, the process's clock times both.
 	LeaseDuration time.Duration
 	// HeartbeatInterval is how often a running job's lease is renewed. Zero (the
 	// default) derives it from LeaseDuration, renewing at one third of it, so two
@@ -368,7 +373,10 @@ type LeaseRenewal struct {
 	// RenewedAt is when the renewal was applied; ExpiresAt is the lease's new
 	// expiry. A host extending its own resource wants ExpiresAt, not an
 	// interval — the runtime renews to an absolute time so a stalled heartbeat
-	// cannot bank an ever-growing lease.
+	// cannot bank an ever-growing lease. With a built-in driver on PostgreSQL
+	// both are the database's: the now() the renewal was stamped with, and that
+	// plus the lease, as the job's row holds them. Elsewhere they are the
+	// runner's clock.
 	RenewedAt time.Time
 	ExpiresAt time.Time
 }
@@ -871,10 +879,11 @@ func (r *Runner) Run(ctx context.Context) error { return r.run(ctx, false) }
 // RunnerConfig.UnknownKindGrace has passed since its enqueue: it is deferred,
 // not discarded, for a runner that does register it. A queue holding one keeps
 // RunUntilIdle polling that long, fifteen minutes at the default. The window is
-// read from the context's clock, so it is only the clock moving that ends it:
-// under a frozen clock (a clock.FixedClock) a deferred job never ages, and
-// RunUntilIdle polls until ctx is done. A test that enqueues a kind it
-// deliberately leaves unregistered sets UnknownKindGrace negative.
+// measured by the runtime's clock (the database's on PostgreSQL, unless the
+// context carries a clock), so it is only the clock moving that ends it: under
+// a frozen clock attached to the context (a clock.FixedClock) a deferred job
+// never ages, and RunUntilIdle polls until ctx is done. A test that enqueues a
+// kind it deliberately leaves unregistered sets UnknownKindGrace negative.
 func (r *Runner) RunUntilIdle(ctx context.Context) error { return r.run(ctx, true) }
 
 // run is the dispatch loop both entry points share. The untilIdle flag selects

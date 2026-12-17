@@ -68,7 +68,9 @@ type NodeInfo struct {
 	// for a node that died without stopping.
 	StoppedAt *time.Time `json:"stopped_at,omitempty"`
 	// Stale reports a node that has not stopped and whose heartbeat is older
-	// than ListNodesParams.StaleAfter, by the context's clock.
+	// than ListNodesParams.StaleAfter, by the clock ListNodes reads: the
+	// database's on PostgreSQL, which stamped the heartbeat, unless the context
+	// carries a clock.
 	Stale bool `json:"stale"`
 	// Scheduler reports that the node runs a Scheduler.
 	Scheduler bool `json:"scheduler"`

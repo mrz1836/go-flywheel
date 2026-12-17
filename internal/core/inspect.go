@@ -53,8 +53,9 @@ type RunningJob struct {
 	// Elapsed is how long the attempt has been running, zero while Starting.
 	Elapsed time.Duration `json:"elapsed"`
 	// LeasedUntil is the claim's lease expiry. LeaseExpired is true once it has
-	// passed: the worker has stopped renewing — usually because its process died —
-	// and the next lease sweep will reclaim the job.
+	// passed by the clock the sweep uses (see ListRunning): the worker has
+	// stopped renewing — usually because its process died — and the next lease
+	// sweep will reclaim the job.
 	LeasedUntil  *time.Time `json:"leased_until,omitempty"`
 	LeaseExpired bool       `json:"lease_expired"`
 	// BaselineP99 is the kind's baseline p99 success duration, set only with
@@ -91,7 +92,10 @@ type ListRunningParams struct {
 // attempt by the job_runs_job_attempt unique index. The join is a LEFT JOIN
 // because a job is running from its claim, and its audit row lands a moment
 // later: in that gap the job is reported as Starting rather than dropped.
-// Elapsed, LeaseExpired, and Slow are computed in Go against the context clock.
+// Elapsed, LeaseExpired, and Slow are computed in Go against now, read once:
+// the clock the context carries (clock.WithClock), else the database's now() on
+// PostgreSQL, which is the clock the sweep judges a lease by, and the process's
+// clock on SQLite.
 // It returns at most MaxReadLimit jobs, whatever p.Limit asks for.
 func ListRunning(ctx context.Context, db Executor, p ListRunningParams) ([]RunningJob, error) {
 	if db == nil {

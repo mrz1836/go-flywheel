@@ -748,7 +748,9 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 // Tick processes every due periodic definition that is active and not paused
 // once, and reports how many jobs were enqueued. A paused definition is passed
 // over and its next_run_at left where the pause found it; ResumePeriodic moves
-// it past now.
+// it past now. Now is read once for the tick: on PostgreSQL the database's
+// now(), unless the context carries a clock (clock.WithClock), and on SQLite
+// the process's clock.
 func (s *Scheduler) Tick(ctx context.Context) (int, error) {
 	ex := withSQLiteTimes(s.db)
 	// One now for the whole tick: on PostgreSQL the database's, so whether a
@@ -793,7 +795,10 @@ const duePeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ` +
 // process.
 //
 // It runs through the configured Driver, so a host that wrapped its Driver
-// observes the sweep exactly as it observes a claim or a finalize.
+// observes the sweep exactly as it observes a claim or a finalize. A lease is
+// expired by the clock that set it: with a built-in driver on PostgreSQL, the
+// database's now() (see Driver), so a scheduler whose clock runs ahead of the
+// runners' never reclaims a lease they are still renewing.
 //
 // The pass is timed and reported through the configured Observer: OnSweep fires
 // after every pass, carrying the duration, the reclaimed and discarded counts,

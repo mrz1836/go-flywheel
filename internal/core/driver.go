@@ -48,6 +48,13 @@ type Driver interface {
 	// InsertRunStub commits a job_runs row with outcome started before the
 	// worker runs, so a side-effect FK to runID resolves through a crash. class
 	// is recorded as the run's executor_class.
+	//
+	// The four methods that take a time (InsertRunStub, Finalize, RenewLease,
+	// Sweep) take it from their caller. When the Runner or the Scheduler is the
+	// caller, the built-in drivers on PostgreSQL use the database's now() in its
+	// place, unless the context carries a clock (clock.WithClock), so every
+	// process in a fleet stamps and compares on one clock. A direct call uses
+	// the time it passes.
 	InsertRunStub(ctx context.Context, runID string, raw RawJob, startedAt time.Time, class ExecutorClass, execID string) error
 
 	// Finalize runs, in one transaction, the run-row outcome update, the
@@ -391,8 +398,8 @@ type FinalizeOutcome struct {
 	// ErrorClass is the classification written to the audit row, empty when the
 	// attempt carried no error.
 	ErrorClass ErrorClass
-	// ScheduledAt is when the job next becomes claimable — set only for a retry
-	// or a snooze, nil for a terminal state and when Superseded.
+	// ScheduledAt is when the job next becomes claimable, as stored — set only
+	// for a retry or a snooze, nil for a terminal state and when Superseded.
 	ScheduledAt *time.Time
 	// EnqueuedChildren is the number of follow-ups enqueued; always zero when
 	// Superseded.

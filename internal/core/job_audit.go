@@ -158,8 +158,9 @@ const (
 type AuditEntry struct {
 	// ID is the entry's id.
 	ID string `json:"id"`
-	// CreatedAt is when the control made the change, in UTC: a clock reading the
-	// control took in the transaction that made it.
+	// CreatedAt is when the control made the change, in UTC: on PostgreSQL the
+	// now() of the transaction that made it, unless the context carries a clock
+	// (clock.WithClock), whose reading it then is; on SQLite the process's clock.
 	CreatedAt time.Time `json:"created_at"`
 	// TargetType is the kind of thing the change was made to.
 	TargetType AuditTarget `json:"target_type"`

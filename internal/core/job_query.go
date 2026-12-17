@@ -539,7 +539,8 @@ func validateContainment(ctx context.Context, field string, value json.RawMessag
 // validateSearchWindow refuses a filter, named field, that would search more
 // than MaxContainmentWindow of created jobs: it needs CreatedFrom, and reads a
 // zero CreatedTo as the context clock's now. The containment filters and
-// ErrorContains share it.
+// ErrorContains share it. It binds nothing, so it reads the process's clock: a
+// window's width is what it checks, and the query's bounds are the caller's.
 func validateSearchWindow(ctx context.Context, field string, q JobQuery) error {
 	if q.CreatedFrom.IsZero() {
 		return newValidationError(field, "needs CreatedFrom: it searches a bounded created window")

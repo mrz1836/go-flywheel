@@ -109,7 +109,9 @@ func PublishKinds(ctx context.Context, db Executor, reg *Registry) error {
 // PublishKindsWithOptions upserts one job_kinds row per kind reg registers, in
 // one statement: a new kind is inserted, and a listed one takes the registry's
 // KindInfo, the publisher, and the publish time, keeping its first publish
-// time. The publish time is the context clock's, in UTC. It never deletes a
+// time. The publish time is now, in UTC: the database's on PostgreSQL, read
+// once, unless the context carries a clock, and the process's on SQLite. It
+// never deletes a
 // row, so a kind no release registers any more stays listed with an old
 // published_at, and an empty registry publishes nothing. The statement runs on
 // db's pool, committing on its own, or joins db's transaction when db is one.

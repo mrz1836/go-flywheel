@@ -367,10 +367,12 @@ type Barrier struct {
 // runtime's. A kind the Runner's Registry does not register takes the runtime's
 // defaults alone.
 type FollowUp struct {
-	Kind       string
-	Args       any
-	Queue      string
-	UniqueKey  string
+	Kind      string
+	Args      any
+	Queue     string
+	UniqueKey string
+	// ScheduleAt, when set, is when the child becomes claimable, as
+	// InsertOpts.ScheduleAt is for an insert. Nil makes it claimable at once.
 	ScheduleAt *time.Time
 	// Parent, when true, sets the child's parent_job_id to the spawning job.
 	Parent   bool
@@ -400,6 +402,12 @@ type FollowUp struct {
 // For worked recipes and a decision table covering UniqueKey, UniqueActiveKey,
 // the bucketed-key pattern, and correlating side effects to an attempt, see
 // docs/COOKBOOK.md.
+//
+// On PostgreSQL an insert stamps the job's created_at, and its due time when
+// ScheduleAt is nil, with the database's now(): the start of the transaction it
+// runs in, so a job inserted in your transaction (Exec) carries the same time as
+// the rows your transaction stamps with now(). On SQLite they are the process's
+// clock, and a clock attached to the context (clock.WithClock) decides on both.
 type InsertOpts struct {
 	Queue string
 	// UniqueKey enforces idempotency for as long as the job that carries it
@@ -429,11 +437,18 @@ type InsertOpts struct {
 	// For "at most once" across terminal states — colliding even with a terminal
 	// job, until retention deletes it — use UniqueKey instead.
 	UniqueActiveKey string
-	ScheduleAt      *time.Time
-	Parent          *string
-	Priority        int
-	ExecutorClass   ExecutorClass
-	MaxAttempts     int
+	// ScheduleAt, when set, is when the job becomes claimable: an absolute time,
+	// stored as given. On PostgreSQL a claim compares it with the database's
+	// now(), so the job is due once the database's clock reaches it, whatever
+	// the clock of the process that inserted it or the one that claims it reads;
+	// on SQLite it is compared with the claiming process's clock. A time computed
+	// from your own clock (time.Now().Add(d)) carries that clock's error with it.
+	// Nil makes the job claimable at once.
+	ScheduleAt    *time.Time
+	Parent        *string
+	Priority      int
+	ExecutorClass ExecutorClass
+	MaxAttempts   int
 	// Timeout, when > 0, bounds this job's worker execution: the Runner cancels
 	// the worker's ctx after it elapses. It overrides the worker's Timeouter and
 	// the runner's DefaultTimeout.

@@ -17,7 +17,7 @@ type RetentionStatusRow struct {
 	State JobState `json:"state,omitempty"`
 	// MaxAge is how long the row's jobs are kept after finalizing.
 	MaxAge time.Duration `json:"max_age"`
-	// Cutoff is the clock's now minus MaxAge, capped by the stats-rollup hold
+	// Cutoff is now minus MaxAge (see RetentionStatus), capped by the stats-rollup hold
 	// once the rollup covers any hour: a pass now deletes the row's jobs
 	// finalized before it.
 	Cutoff time.Time `json:"cutoff"`

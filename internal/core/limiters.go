@@ -28,7 +28,8 @@ type LimiterInfo struct {
 // ListLimiters returns the state of each resource a DBLimiter has admitted
 // against: one entry per limiter_buckets row, sorted by resource, at most
 // MaxReadLimit of them. Held sums n over the resource's limiter_holds rows whose
-// expires_at has not passed by the context clock, as Acquire counts them, and
+// expires_at has not passed by the clock Acquire judges them by (the database's
+// now() on PostgreSQL, read once, unless the context carries a clock), and
 // NextHoldExpiry is the earliest of those. Tokens and UpdatedAt are as stored,
 // so a rate bucket's tokens are those of its last grant, before any refill since.
 // Overrides are as SetLimiterBudget last set them. The resources listed are

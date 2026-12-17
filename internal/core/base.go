@@ -55,7 +55,9 @@ func newRunRow(ctx context.Context, r jobRunRow) (jobRunRow, error) {
 
 // newPeriodicRow returns p ready to insert: it mints the ID unless p has one,
 // and defaults a zero CreatedAt to the context clock's now, in the clock's
-// zone. The insert checks the row with checkPeriodicRow first.
+// zone. The insert checks the row with checkPeriodicRow first. The periodic
+// writes run on a context whose clock is the database's now when the database
+// decides (pinNow), so on PostgreSQL that now is the database's.
 func newPeriodicRow(ctx context.Context, p jobPeriodicRow) jobPeriodicRow {
 	now := processNow(ctx)
 	if p.ID == "" {
