@@ -18,8 +18,9 @@
 //   - The burst process builds a bare Runner claiming the "burst" class, derives
 //     a deadline that reserves a teardown margin below its own budget, and calls
 //     RunUntilIdle. That is the shape of a Lambda or a Kubernetes Job.
-//   - The trap: the scheduler runs on exactly one process. Two schedulers means
-//     two sweeps.
+//   - The bounded process runs no scheduler. Schedulers elect a leader, so
+//     several long-running processes may each run one; a process that exits
+//     when its work is done would only hand the leadership back and forth.
 //
 // It uses a shared SQLite file so both modes run on one machine with no setup. A
 // real split deployment uses PostgreSQL, whose SKIP LOCKED claim is what makes
@@ -214,10 +215,11 @@ func enqueueWork(ctx context.Context, db flywheel.Executor, logger *slog.Logger)
 // runWorkerProcess is the long-running deployment: a Node with one runner on the
 // worker class, plus the scheduler.
 //
-// The scheduler belongs here and nowhere else. It owns the periodic ticks and
-// the stuck-lease sweep that reclaims jobs whose executor died — running a
-// second one in the burst process would double every tick and race every sweep.
-// One process, one scheduler; every other process leaves SchedulerConfig nil.
+// The scheduler belongs to the long-running processes. It owns the periodic
+// ticks and the stuck-lease sweep that reclaims jobs whose executor died.
+// Schedulers on one database elect a leader that does that work, so every
+// replica of this process may run one; the burst process, which exits when its
+// work is done, leaves SchedulerConfig nil.
 func runWorkerProcess(ctx context.Context, db flywheel.Executor, logger *slog.Logger) error {
 	// One driver, shared by this process's runner and its scheduler.
 	driver := flywheel.NewSQLiteDriver(db)

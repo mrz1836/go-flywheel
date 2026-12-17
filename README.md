@@ -2051,10 +2051,11 @@ Leave a job unpinned unless it genuinely needs one pool's hardware, credentials,
 only the newer binary registers can be claimed by the older one, so **Rolling deploys and new job kinds**
 above applies, its first-rollout caveat included.
 
-> **The trap: the scheduler must run on exactly one process.** It owns the periodic ticks *and* the
-> stuck-lease sweep that reclaims jobs whose executor died. Two schedulers means every tick fires twice
-> and two sweeps race. Every process except one leaves `NodeConfig.Scheduler` nil — and a bounded
-> process, which by definition is not always running, is never the one that has it.
+> **Several schedulers elect one leader.** The scheduler owns the periodic ticks *and* the stuck-lease
+> sweep that reclaims jobs whose executor died. Schedulers on one database elect a leader, and only the
+> leader ticks, sweeps and maintains, so giving every long-running process a scheduler is safe. A bounded
+> process, which by definition is not always running, still leaves `NodeConfig.Scheduler` nil: leading
+> only while it runs, it would hand the work back and forth for nothing.
 
 A complete, runnable version of this is [`examples/split-executors`](examples/split-executors).
 
@@ -2460,6 +2461,31 @@ node, _ := flywheel.NewNode(flywheel.NodeConfig{
 The `Driver` is required, and it should be the **same instance** your runners hold. The lease sweep is
 a database operation like any other: if you wrap your driver for metrics or tracing, the wrapper only
 sees the sweep when it is the wrapper you passed here.
+
+### One leader, however many schedulers
+
+Run a scheduler on every node if you like: two replicas, a rolling deploy's overlap, or a fleet whose
+floor is two. Schedulers on one database elect a leader through a lease in `job_leaders`, timed by the
+database's clock, and only the leader runs these activities; the others stand by. A killed leader is
+replaced within about a lease and a poll (20 s by default), a paused one stands down at its own deadline
+before another could take over, and one that stops cleanly hands over at once. Every transaction a leader's
+pass begins first checks the lease's fence, so a deposed leader cannot finish a pass after a takeover.
+
+```go
+cfg := flywheel.SchedulerConfig{
+    LeaderLease:         15 * time.Second, // the defaults
+    LeaderRenewInterval: 5 * time.Second,
+    LeaderPollInterval:  5 * time.Second,
+}
+view, err := flywheel.SchedulerLeader(ctx, db) // who leads, under which fence, until when
+```
+
+`Tick`, `Sweep`, `PruneRetention` and `RollupStats` still act when you call them yourself, leader or not.
+`Election: flywheel.ElectionOff` makes every scheduler run every activity again, as before the election;
+use it only to compare. The release that brings the election adds `job_leaders`: migrate before you deploy
+it. [`docs/CONTRACT.md`](docs/CONTRACT.md) states the guarantees,
+[the runbook](docs/RUNBOOK.md#the-scheduler-elects-a-leader) the operator's view, and
+[`docs/TUNING.md`](docs/TUNING.md#scheduler-election) the settings.
 
 ### Everything is bounded
 

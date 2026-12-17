@@ -171,10 +171,11 @@ func historyBuckets(start, to time.Time, step time.Duration) int {
 
 // sampleQueuesOnce writes one job_queue_samples row per queue QueueDepths
 // reports, at now in UTC — the database's on PostgreSQL, read once for the
-// sample and its ages, unless the context carries a clock — a repeat at the
-// same instant, from a second Scheduler, is kept once — then deletes the
-// samples older than QueueSampleRetention. A failure is logged and swallowed,
-// like every maintenance pass's.
+// sample and its ages, unless the context carries a clock — then deletes the
+// samples older than QueueSampleRetention. With the election on only the leader
+// samples; with it off, a repeat at the same instant, from a second Scheduler,
+// is kept once. A failure is logged and swallowed, like every maintenance
+// pass's.
 func (s *Scheduler) sampleQueuesOnce(ctx context.Context) {
 	if err := s.sampleQueues(ctx); err != nil {
 		s.logMaintenanceError(ctx, "jobs: queue sample failed", err)

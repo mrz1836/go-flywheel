@@ -20,6 +20,7 @@ runtime:
   # stats_rollup: 1m  # roll finished runs into hourly stats for `flywheel stats`; unset = 1m, negative (-1s) = off
   # schedule_reconcile: 1m  # re-create declared schedules deleted while serve runs; unset = 1m, negative (-1s) = off
   # env_allowlist: [PATH, HOME, SHELL, LANG, TMPDIR]  # host env exec jobs inherit
+  # role: all  # what serve runs: all (a runner and the scheduler), runner, or scheduler; --role overrides it
 
 log:
   level: info # debug | info | warn | error

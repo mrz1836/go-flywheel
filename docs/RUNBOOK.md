@@ -735,38 +735,66 @@ run keeps `error_payload.stack` (`JobRunView.ErrorStack`), the stack at the pani
 
 <br>
 
-## The scheduler is a singleton
+## The scheduler elects a leader
 
-The sweep, the retention prune, and the periodic tick must run on **exactly one process**. The scheduler
-is a singleton by deployment, not by election — the runtime holds no lock to enforce it. Run one, and
-only one.
+Run as many schedulers as your deployment wants: a scheduler on every replica, two `flywheel serve`
+processes, a rolling deploy's overlap. Schedulers on one database elect a leader through a lease, a row of
+`job_leaders` timed by the database's clock, and only the leader runs the periodic tick, the lease sweep,
+retention, the queue-health pulse, the stats rollup, the queue samples, the reconcile of declared
+periodics, and the prune of old node rows. The others stand by and do none of it. Every scheduler still
+applies its declared periodics when it starts. [`CONTRACT.md`](CONTRACT.md) states the guarantees.
 
-**What running two looks like.** It is not catastrophic, but it is wasteful and, for maintenance,
-doubled:
+**Who leads.**
 
-- **Periodic ticks collapse harmlessly.** Two schedulers enqueuing the same due periodic compute the
-  same bucketed unique key for the same time bucket, so the second insert collides on the unique index
-  and is a successful no-op. You get the right number of periodic jobs regardless of how many schedulers
-  tick — this is the one part that is safe to duplicate.
-- **Sweeps and retention double their load.** Two schedulers each run the full sweep and the full
-  retention prune on their own cadence, so the database does twice the maintenance work for no benefit.
-  Under load that doubled scan and delete traffic is exactly the contention you do not want.
-- **The stats rollup stays correct, and doubles its work.** Every pass replaces whole hours inside one
-  transaction, serialized per hour by an advisory lock on PostgreSQL, so two schedulers rolling the same
-  hour leave exactly the rows one would.
-- **Declared periodics are re-created once.** Two schedulers re-creating the same missing declared
-  definition write one row — the insert does nothing when the slug exists — and only the one whose insert
-  landed logs it. Two schedulers applying the same declarations at start end where one would.
+- `flywheel status` prints a `leader:` line, the process's host and pid, the fence, and when the lease
+  runs out, and the JSON form carries it as `scheduler_leader`. `flywheel serve` registers no node, so
+  this is where to look for it.
+- `SchedulerLeader(ctx, db)` returns the same lease from code.
+- `flywheel nodes`, and `ListNodes`, mark the leading node with `leader` (`NodeInfo.Leader`): a
+  registering `Node`'s scheduler campaigns under the node's id.
+- The row itself: `SELECT holder, executor_id, fence, renewed_at, expires_at FROM job_leaders WHERE
+  name = 'scheduler'`.
 
-**Deployment patterns for a single scheduler.**
+**What a takeover looks like in the logs.** Each change of leadership is logged by the scheduler it
+concerns, at warn, carrying the fence and the holder:
 
-- **One process runs the scheduler; the rest are runners only.** Give one deployment a
-  `SchedulerConfig` and leave it off the others. This is the clearest pattern for a horizontally-scaled
-  fleet.
-- **A leader-elected singleton.** If your platform offers leader election (a Kubernetes `Lease`, a
-  singleton `Deployment`/`StatefulSet` with one replica), run the scheduler only on the leader.
-- **A single all-in-one process.** For a small deployment, one process running both runners and the
-  scheduler is correct and simplest.
+| Line | Meaning |
+|---|---|
+| `jobs: scheduler leadership gained` | This scheduler took the lease and leads from its next tick. |
+| `jobs: scheduler leader stood down at its deadline` | Its renewals failed, or the process paused, for a lease less one renewal interval: it stopped acting before another could take over. |
+| `jobs: scheduler leadership lost to another holder` | A renewal found the lease another scheduler's. |
+| `jobs: scheduler leader fence check failed; standing down` | A pass found the lease another scheduler's: it wrote nothing. |
+| `jobs: scheduler leadership resigned` (info) | Its `Run` returned, and it gave the lease up. |
+| `jobs: scheduler lease renewal failed` / `leader election failed` | One renewal or campaign failed, usually the database; the next one retries. |
+
+A stand-down followed by a gain on another process is a takeover working as designed. A stand-down every
+few minutes on a healthy fleet means renewals are slow: check the database's latency, then
+`LeaderRenewInterval`.
+
+**How long a takeover takes** (the defaults: a 15 s lease, renewed and polled every 5 s):
+
+- **A clean stop** (SIGTERM, a deploy): the leader resigns as it stops, and a standby takes over at its
+  next poll, within 5 s.
+- **A crash** (SIGKILL, a lost host): the lease runs out, then the next poll takes it: within about 20 s.
+  The new leader's first sweep follows on its own cadence (30 s by default), so a crashed worker's jobs are
+  reclaimed up to that much later than with a scheduler that never moved.
+- **A frozen leader** (a long pause, a debugger, a starved host): it stands down at its own deadline,
+  10 s after its last renewal, before its lease runs out. If it froze inside a transaction, PostgreSQL ends
+  that session after one lease idle, and the takeover follows.
+
+**Separating load.** Several `all` processes are safe and cost no more maintenance than one. To keep
+scheduling off the nodes that run jobs, run those with `flywheel serve --role runner` (`runtime.role:
+runner`) and one or two processes with `--role scheduler`; in code, leave `NodeConfig.Scheduler` nil on
+the runner nodes, or give a `Node` a `Scheduler` and no runner. The role separates load; the election
+already keeps the work single.
+
+**Turning it off.** `SchedulerConfig.Election: ElectionOff` makes every scheduler run every activity, as
+releases before the election did: two then double the sweep, retention and sampling. It exists to compare
+the two, not for production.
+
+**Before upgrading.** A release with the election needs `job_leaders`: run `flywheel migrate` (or
+`Migrate`), or apply the new schema file with your migration tool, before you deploy it. A scheduler that
+elects refuses to start without the table, with `ErrSchemaOutdated` naming it.
 
 <br>
 
@@ -907,8 +935,9 @@ matter.
 
 ## Symptom: `Migrate` refuses an incompatible schema
 
-The first `Migrate` on a database an earlier release installed adopts it: it compares the runtime's tables
-with what the schema files build and records the first file as applied
+The first `Migrate` on a database an earlier release installed, or one a host's migration tool built,
+adopts it: it compares the runtime's tables with what the schema files build and records the files whose
+tables it already holds as applied, the first at least
 ([Adopting an existing database](DATABASE.md#adopting-an-existing-database)). When a column differs in a way
 that changes how the runtime behaves, it stops instead, with `flywheel: N difference(s) between the database
 schema and the runtime's that Migrate does not change in place:` and one line per column, such as
@@ -918,7 +947,8 @@ appears on a database that is already versioned.
 
 **Nothing has changed.** `Migrate` refuses before its first statement, so no column was added and no version
 recorded; a `flywheel serve` that runs it at start doesn't start. Fix every listed column, then run
-`flywheel migrate` again: it adopts the database and prints `adopted: version 1`. There is no option to
+`flywheel migrate` again: it adopts the database and prints `adopted: version N`, the last file it found
+applied, then applies the rest. There is no option to
 accept the difference, because each one is a real change in behavior. On PostgreSQL, run each fix in a
 quiet moment, or with a `lock_timeout`: `ALTER COLUMN … TYPE` rewrites the table under an `ACCESS
 EXCLUSIVE` lock.

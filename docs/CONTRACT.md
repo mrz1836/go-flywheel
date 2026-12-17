@@ -187,11 +187,49 @@ and a `SetQueueConcurrency` cap below what a runner runs only holds back its cla
 finish. Each lands on the next `Acquire` or within one queue-state refresh, not at the instant it commits,
 and a queue's cap binds each runner on its own: it is not a fleet-wide count.
 
-**The scheduler is a singleton by deployment, not by election.** The runtime holds no lock guaranteeing
-only one scheduler runs. Running two doubles the sweep and retention load (periodic ticks collapse
-harmlessly on the bucketed unique key, the stats rollup replaces whole hours idempotently, and the
-declared-periodic reconcile inserts a missing slug once). Enforce one scheduler in your deployment — see
-[`RUNBOOK.md`](RUNBOOK.md).
+**The scheduler elects a leader.** Any number of Schedulers may run on one database: two replicas, a
+rolling deploy's overlap, or a scheduler on every node. They elect one leader through a lease, a row of
+`job_leaders`, and only the leader runs what `Scheduler.Run` drives:
+
+- the periodic tick, the lease sweep, retention, the queue-health pulse, the stats rollup, the queue
+  samples, and the reconcile of declared periodics, and, inside a registering `Node`, the prune of old
+  node rows;
+- every Scheduler still applies its declared `Periodics` on start, and retries what it could not apply,
+  so each deploy lands its declaration whether or not it leads.
+
+The guarantees, and what each rests on:
+
+- **The database's clock times the lease.** The leader renews it every `LeaderRenewInterval` (5 s) for
+  `LeaderLease` (15 s) from the database's `now()` on PostgreSQL, the process's clock on SQLite. A
+  standby takes a lease that has run out, at its next `LeaderPollInterval` (5 s), so a killed leader is
+  replaced within about a lease and a poll.
+- **A paused leader stands down before anyone could take over.** The leader measures its own deadline, a
+  lease less one renewal interval after the start of its last successful renewal, on its monotonic clock,
+  by a timer of its own, whatever the table says. A renewal stuck on a dead connection does not hold it in
+  office.
+- **Every pass is fenced.** A counter, the fence, grows each time the lease passes to another holder.
+  Every transaction a leader's pass begins (a sweep batch, a retention batch, a rollup hour, a fire's
+  history, a queue sample) first checks that the lease is still its holder's, under its fence, and
+  unexpired. A pass that finds otherwise writes nothing and ends the leader's term at once. On PostgreSQL
+  the check holds the row `FOR KEY SHARE` until the transaction ends, so a takeover waits for a pass in
+  flight, and limits the transaction's idle time to one lease, so a leader frozen inside one has its
+  session ended by the server rather than blocking the takeover until it wakes. On SQLite, a transaction
+  begun with `_txlock=immediate` holds the file's write lock, so a takeover waits for it; a leader frozen
+  inside one holds that lock until it wakes.
+- **What stays unfenced is idempotent.** Writes outside a transaction carry no fence: a fire's job
+  insert collides on its bucket's unique key, a fire's cursor-only advance writes what a duplicate would,
+  the reconcile's inserts do nothing when the slug exists, and the rollup's range prune and the node prune
+  delete by predicate.
+- **A clean shutdown hands over at once.** A Scheduler whose `Run` returns while it leads gives the lease
+  up, and a standby takes it at its next poll.
+
+**`Tick`, `Sweep`, `PruneRetention`, `RollupStats`, `ReconcilePeriodics` and `SampleHealth` act whether
+or not the Scheduler leads.** The election gates only the activities `Run` drives, so a host that drives
+maintenance by hand keeps doing so. Two sweeps take disjoint batches, and fires collapse on their bucket.
+
+**`SchedulerConfig.Election: ElectionOff` restores the behavior before the election:** every Scheduler
+runs every activity, and two double the sweep, retention and sampling load. Turn it off only to compare.
+[`RUNBOOK.md`](RUNBOOK.md#the-scheduler-elects-a-leader) has the operator's side.
 
 <br>
 

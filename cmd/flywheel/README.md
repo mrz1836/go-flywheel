@@ -93,7 +93,7 @@ flywheel serve                        # run the runtime until Ctrl+C
 
 | Command | Purpose |
 |---|---|
-| `flywheel serve` | Validate the config (a malformed schedule is refused before the database is touched), migrate (concurrent index builds on PostgreSQL; an up-to-date schema issues no DDL), disable the schedules the config does not name, then run the runner + scheduler until SIGINT/SIGTERM (drains in-flight work), applying the config's `schedules:` on start and re-creating a declared schedule deleted while it runs |
+| `flywheel serve` | Validate the config (a malformed schedule is refused before the database is touched), migrate (concurrent index builds on PostgreSQL; an up-to-date schema issues no DDL), disable the schedules the config does not name, then run the runner + scheduler until SIGINT/SIGTERM (drains in-flight work), applying the config's `schedules:` on start and re-creating a declared schedule deleted while it runs. `--role runner\|scheduler\|all` (or `runtime.role`) runs the runner alone or the scheduler alone instead; a runner skips the schedules ([Several processes](#several-processes)) |
 | `flywheel migrate` | Create or upgrade the schema, reporting what it added (`--concurrently --lock-timeout 5s` for a live PostgreSQL database) |
 | `flywheel enqueue <kind> <json>` | Enqueue one job and print its id (`--queue --unique --priority --at`); a `--unique` collision fails with the id of the job holding the key. A kind no runner registers, a typo included, waits as `scheduled` for the runner's unknown-kind grace (15 minutes) before it is discarded |
 | `flywheel jobs ls` | List jobs matching a filter, a page at a time: repeat `--state`, `--kind`, `--queue`, or `--tag` for any of several; `--created-after` and `--created-before` (RFC 3339); filters on each job's latest attempt: `--error-class` (repeat for any of several), `--fingerprint` (an error group's, as `flywheel errors` prints it), and `--error-contains` (text in the error message, any case; PostgreSQL, with a `--created-after` at most 7 days back); `--sort newest\|oldest\|finished\|scheduled` (newest by default; `finished` takes terminal `--state`s, `scheduled` waiting ones); `--limit` (50, at most 200). A page with another after it ends with `next: --cursor <cursor>`, which `--cursor` reads; `--json` prints the page (`items`, `next_cursor`) |
@@ -123,11 +123,11 @@ flywheel serve                        # run the runtime until Ctrl+C
 | `flywheel queues concurrency <queue> <n>` | Cap how many of a queue's jobs each runner serving it runs at once, from its next `QueueStateRefresh`; `n` is a positive integer, or `none` to clear the cap (`--reason`, recorded in its history). Running jobs finish; the cap is per runner, and a runner serving several queues runs at most the smallest of their caps. `queues --json` reports each queue's cap as `max_concurrency` |
 | `flywheel limits` | List every resource a shared database limiter has admitted against: its rate tokens as last stored, the permits its live holds take, when the soonest hold lapses, and its runtime overrides (`MAX-CONCURRENT`, `RATE`, `BURST`; `-` where none is set; `--json`) |
 | `flywheel limits set <resource>` | Override a shared limiter's budget without a deploy: `--max-concurrent`, `--rate`, and `--burst`, each a positive integer or `none` to clear, at least one; a flag left out keeps its override (`--reason`, recorded in its history). The override binds each limiter's next acquire, in every process sharing the database, and revokes no permit already held. The resource must be one `flywheel limits` lists |
-| `flywheel nodes` | List the nodes a host's processes registered (`RegistryInterval`), those that have not stopped first, newest first: each node's id, host, version, start, last heartbeat, state (`live`, `stale`, `draining`, `drained`, or `stopped`), and runners, each as its queues and its jobs in flight of its slots (`--stopped-since 24h` also lists those that stopped within that long; `--json`). The CLI registers no node of its own |
+| `flywheel nodes` | List the nodes a host's processes registered (`RegistryInterval`), those that have not stopped first, newest first: each node's id, host, version, start, last heartbeat, state (`live`, `stale`, `draining`, `drained`, or `stopped`, followed by `,leader` for the node whose scheduler leads), and runners, each as its queues and its jobs in flight of its slots (`--stopped-since 24h` also lists those that stopped within that long; `--json`). The CLI registers no node of its own |
 | `flywheel nodes drain <id>` | Ask a node to stop taking work: within one heartbeat it stops its runners' claims and reports `draining`, then `drained` once its jobs in flight finish, and keeps running until it is stopped (`--reason`, recorded in its history). A stopped or unknown node is refused (`flywheel: node not found`) |
 | `flywheel prune` | Delete finished jobs, with their runs and captured log lines, older than a cutoff, holding for the stats rollup when it is on (`--older-than 14d --ignore-stats-rollup`). `--rule kind=<kind>,state=<state>,keep=<duration>` (repeatable; `keep` and a kind or a state required) keeps the finished jobs a rule matches for its own age instead, the most specific matching rule deciding — kind and state, then kind, then state — and the report lists the rules it applied; a malformed rule is refused before anything is deleted |
 | `flywheel retention` | Show what retention keeps and what is due, without deleting anything: one row per `--rule` (as `prune` takes them), in the order given, then the default's, each with the kind and state it matches (`-` for any), how long it keeps them, the cutoff a prune would use now (held for the stats rollup once it has counted any hour), the oldest finished job it keeps, and how many jobs are due (`10000+` past ten thousand). Each job counts once, under the rule that decides it. The default age is `--older-than`, else the config's `runtime.retention`, else 14 days (`--json`) |
-| `flywheel status` | Show queue health, schedules, and recent failures (`--json --watch`) |
+| `flywheel status` | Show queue health, the scheduler's leader, schedules, and recent failures (`--json --watch`) |
 | `flywheel stats` | Outcomes, jobs enqueued, success rate, duration percentiles, and queue wait, per kind, per queue, or per kind and queue (`--since 24h --kind --queue --by queue --json`) |
 | `flywheel errors` | Error groups over a recent window, the most failures first: each group's fingerprint, kind, error class, failures, retried, discarded, first and last seen (UTC), and its normalized message cut to 60 characters, then the coverage line `flywheel stats` prints (`--since 24h --kind --fingerprint --limit 50 --json`; `--hourly` adds each group's failures hour by hour, over a window of at most 7 days) |
 | `flywheel stats rebuild` | Backfill the finish log for runs an older release finalized, then recompute the hourly stats rollups for a range, rolling any hours between it and the rollup's progress too (`--from --to [--force]`) |
@@ -223,12 +223,40 @@ Otherwise `flywheel doctor` shows which declared schedules are missing, inactive
 or different in the database, and which active ones the file does not declare,
 without failing: `serve` repairs all of it on start.
 
+## Several processes
+
+Run as many `serve` processes on one database as you like: their schedulers
+elect a leader, and only the leader fires the schedules and runs the sweep and
+the maintenance, while the others stand by and take over within about twenty
+seconds if it dies, or at once if it stops cleanly. `flywheel status` names the
+leader:
+
+```text
+  leader:       web-2:41377, fence 3, expires in 12s
+```
+
+`runtime.role` (or `serve --role`, which overrides it) separates the load:
+
+```yaml
+runtime:
+  role: all          # all (default): a runner and the scheduler; runner; scheduler
+```
+
+- `runner` claims and runs jobs, and runs no scheduler: it does not apply the
+  `schedules:` list, and does not disable the schedules its file leaves out, so
+  a runner's config need not repeat them.
+- `scheduler` fires the schedules and runs the sweep and the maintenance, and
+  claims no job.
+
+Every role migrates on start. A fleet of `all` processes is correct; roles keep
+the scheduling off the processes that run jobs.
+
 ## Metrics & status
 
 `flywheel status` prints an at-a-glance operator report — queue health (ready /
-in-flight / **lag**), per-state counts, active schedules, and the last day's
-failures — read straight from the database, so it works whether or not a daemon
-is running:
+in-flight / **lag**), the scheduler's leader, per-state counts, active
+schedules, and the last day's failures — read straight from the database, so it
+works whether or not a daemon is running:
 
 ```bash
 flywheel status            # text report
