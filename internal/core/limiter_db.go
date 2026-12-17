@@ -608,14 +608,13 @@ func SetLimiterBudget(ctx context.Context, db Executor, resource string, b Limit
 			"burst_override":          b.Burst,
 			// The stamp GORM's Updates added to a column map that left it out:
 			// the local wall clock, GORM's default NowFunc, not the context's
-			// clock.
-			"updated_at": time.Now().Local(),
+			// clock, unless the database's now() decides.
+			"updated_at": clockAt(ctx, ex, time.Now().Local()).value(),
 		})
 		if _, err := ex.Exec(ctx, fmt.Sprintf(updateBucketSQL, set, a.bind(resource)), a.vals...); err != nil {
 			return err
 		}
-		now := processNow(ctx)
-		return recordAudit(ctx, ex, actor, now, []auditChange{{
+		return recordAudit(ctx, ex, actor, clockOf(ctx, ex), []auditChange{{
 			target: AuditTargetLimiter, targetID: resource, action: AuditLimitsSet,
 			details: map[string]any{"from": before, "to": b},
 		}})

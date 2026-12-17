@@ -58,16 +58,16 @@ func PauseQueue(ctx context.Context, db Executor, queue string) error {
 		return newValidationError("queue", "is required")
 	}
 	err = inTx(ctx, db, func(ex Executor) error {
-		now := processNow(ctx).UTC()
+		now := clockAt(ctx, ex, processNow(ctx).UTC())
 		if err := insertQueueRow(ctx, ex, queue, now); err != nil {
 			return err
 		}
 		changed, err := updateQueueRow(ctx, ex, queue, "paused_at IS NULL", map[string]any{
-			"paused_at":      now,
+			"paused_at":      now.value(),
 			"paused_by_type": string(actor.Type),
 			"paused_by_id":   actor.ID,
 			"paused_reason":  actor.Reason,
-			"updated_at":     now,
+			"updated_at":     now.value(),
 		})
 		if err != nil || changed == 0 {
 			return err
@@ -104,13 +104,13 @@ func ResumeQueue(ctx context.Context, db Executor, queue string) error {
 		return newValidationError("queue", "is required")
 	}
 	err = inTx(ctx, db, func(ex Executor) error {
-		now := processNow(ctx).UTC()
+		now := clockAt(ctx, ex, processNow(ctx).UTC())
 		changed, err := updateQueueRow(ctx, ex, queue, "paused_at IS NOT NULL", map[string]any{
 			"paused_at":      nil,
 			"paused_by_type": "",
 			"paused_by_id":   "",
 			"paused_reason":  "",
-			"updated_at":     now,
+			"updated_at":     now.value(),
 		})
 		if err != nil || changed == 0 {
 			return err
@@ -165,7 +165,7 @@ func SetQueueConcurrency(ctx context.Context, db Executor, queue string, n *int)
 		return newValidationError("max_concurrency", "must be at least 1")
 	}
 	err = inTx(ctx, db, func(ex Executor) error {
-		now := processNow(ctx).UTC()
+		now := clockAt(ctx, ex, processNow(ctx).UTC())
 		if n != nil {
 			if err := insertQueueRow(ctx, ex, queue, now); err != nil {
 				return err
@@ -188,7 +188,7 @@ func SetQueueConcurrency(ctx context.Context, db Executor, queue string, n *int)
 		if (before == nil) == (n == nil) && (n == nil || *before == *n) {
 			return nil
 		}
-		if _, err := updateQueueRow(ctx, ex, queue, "", map[string]any{"max_concurrency": n, "updated_at": now}); err != nil {
+		if _, err := updateQueueRow(ctx, ex, queue, "", map[string]any{"max_concurrency": n, "updated_at": now.value()}); err != nil {
 			return err
 		}
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
@@ -257,9 +257,9 @@ func ListQueues(ctx context.Context, db Executor) ([]QueueInfo, error) {
 const (
 	// insertQueueRowSQL creates a queue's row unless it has one, with the
 	// values GORM's Create wrote for a new row: no pause, no cap, the actor
-	// columns empty, and updated_at $2.
+	// columns empty, and updated_at the second %s: now, as dbClock writes it.
 	insertQueueRowSQL = `INSERT INTO job_queues (queue, paused_at, paused_by_type, paused_by_id, paused_reason, ` +
-		`updated_at, max_concurrency) VALUES ($1, NULL, '', '', '', $2, NULL) ON CONFLICT (queue) DO NOTHING`
+		`updated_at, max_concurrency) VALUES (%s, NULL, '', '', '', %s, NULL) ON CONFLICT (queue) DO NOTHING`
 	// lockQueueCapSQL reads a queue's cap; PostgreSQL appends FOR UPDATE.
 	lockQueueCapSQL = `SELECT queue, max_concurrency FROM job_queues WHERE queue = $1 LIMIT 1`
 	// listQueuesSQL reads every queue row, every column named, by name.
@@ -267,14 +267,15 @@ const (
 		`max_concurrency FROM job_queues ORDER BY queue`
 )
 
-// insertQueueRow creates queue's job_queues row, on ex, unless it has one. A
-// zero now is stamped with the local wall clock, which is what GORM's Create
-// filled a zero UpdatedAt with by default.
-func insertQueueRow(ctx context.Context, ex Executor, queue string, now time.Time) error {
-	if now.IsZero() {
-		now = time.Now().Local()
+// insertQueueRow creates queue's job_queues row, on ex, unless it has one,
+// stamped now. A zero reading is stamped with the local wall clock, which is
+// what GORM's Create filled a zero UpdatedAt with by default.
+func insertQueueRow(ctx context.Context, ex Executor, queue string, now dbClock) error {
+	if now.at.IsZero() {
+		now.at = time.Now().Local()
 	}
-	_, err := ex.Exec(ctx, insertQueueRowSQL, queue, now)
+	var a sqlArgs
+	_, err := ex.Exec(ctx, fmt.Sprintf(insertQueueRowSQL, a.bind(queue), a.now(now)), a.vals...)
 	return err
 }
 

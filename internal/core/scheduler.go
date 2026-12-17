@@ -745,9 +745,14 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 // over and its next_run_at left where the pause found it; ResumePeriodic moves
 // it past now.
 func (s *Scheduler) Tick(ctx context.Context) (int, error) {
-	now := processNow(ctx)
-
 	ex := withSQLiteTimes(s.db)
+	// One now for the whole tick: on PostgreSQL the database's, so whether a
+	// definition is due, its buckets and its next fire follow the database's
+	// clock and not this process's.
+	ctx, now, err := pinNow(ctx, ex)
+	if err != nil {
+		return 0, fmt.Errorf("jobs: load due periodics: %w", err)
+	}
 	defs, err := queryPeriodics(ctx, ex, duePeriodicsSQL, true, now)
 	if err != nil {
 		return 0, fmt.Errorf("jobs: load due periodics: %w", err)

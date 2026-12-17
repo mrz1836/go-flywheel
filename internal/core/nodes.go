@@ -266,8 +266,9 @@ func RequestDrain(ctx context.Context, db Executor, nodeID string) error {
 		return newValidationError("node_id", "is required")
 	}
 	err = inTx(ctx, db, func(ex Executor) error {
-		now := processNow(ctx).UTC()
-		changed, err := ex.Exec(ctx, requestDrainSQL, now, nodeID)
+		now := clockAt(ctx, ex, processNow(ctx).UTC())
+		var a sqlArgs
+		changed, err := ex.Exec(ctx, fmt.Sprintf(requestDrainSQL, a.now(now), a.bind(nodeID)), a.vals...)
 		if err != nil {
 			return err
 		}
@@ -300,8 +301,8 @@ func RequestDrain(ctx context.Context, db Executor, nodeID string) error {
 // The statements of a drain request. job_nodes has no soft delete.
 const (
 	// requestDrainSQL stamps a running node's drain request, unless it has one.
-	requestDrainSQL = `UPDATE job_nodes SET drain_requested_at = $1 ` +
-		`WHERE id = $2 AND stopped_at IS NULL AND drain_requested_at IS NULL`
+	requestDrainSQL = `UPDATE job_nodes SET drain_requested_at = %s ` +
+		`WHERE id = %s AND stopped_at IS NULL AND drain_requested_at IS NULL`
 	// drainedNodeSQL reads whether a node a drain request changed nothing on
 	// has stopped.
 	drainedNodeSQL = `SELECT id, stopped_at FROM job_nodes WHERE id = $1 LIMIT 1`

@@ -151,6 +151,35 @@ func (c dbClock) fragment(format string) any {
 	return sqlFragment{sql: fmt.Sprintf(format, nowSQL), args: []any{c.arg(0)}}
 }
 
+// read returns now as a Go value, for a computation that needs it in Go (a cron's
+// next fire, a retention cutoff, a limiter's refill): at, or, when the database
+// decides, one SELECT now() on ex, in at's zone, so a cron expression that names
+// no zone keeps evaluating in the process's local one.
+func (c dbClock) read(ctx context.Context, ex Executor) (time.Time, error) {
+	if !c.server {
+		return c.at, nil
+	}
+	var now time.Time
+	if err := ex.QueryRow(ctx, `SELECT now()`).Scan(&now); err != nil {
+		return time.Time{}, fmt.Errorf("read the database's clock: %w", err)
+	}
+	return now.In(c.at.Location()), nil
+}
+
+// pinNow returns ctx with its clock fixed at the database's now, read once on ex
+// when the database decides, and that now; otherwise it returns ctx as it is and
+// the context clock's reading. A pass that needs now in Go (a cron's next fire,
+// a tick's buckets) runs on the returned context, so its every reading of the
+// clock and every statement it writes agree on one instant, the database's.
+func pinNow(ctx context.Context, ex Executor) (context.Context, time.Time, error) {
+	c := clockOf(ctx, ex)
+	now, err := c.read(ctx, ex)
+	if err != nil || !c.server {
+		return ctx, now, err
+	}
+	return clock.WithClock(ctx, clock.NewFixedClock(now)), now, nil
+}
+
 // The PostgreSQL spelling of now, with %s where the placeholders go: the time
 // bound when the database does not decide, and the offset in microseconds.
 const (
