@@ -15,7 +15,6 @@ import (
 	"time"
 
 	core "github.com/mrz1836/go-flywheel/internal/core"
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
 )
 
@@ -58,22 +57,24 @@ type nodeRow struct {
 // executor (RunnerConfig.DB), each committing on its own. job_nodes has no soft
 // delete: a prune deletes the rows.
 const (
-	// insertNodeSQL writes the node's row, every column of nodeRow named.
+	// insertNodeSQL writes the node's row, every column of nodeRow named. Its
+	// heartbeat ($7) is the %s: now, as core.NowSQL writes it.
 	insertNodeSQL = `INSERT INTO job_nodes (id, executor_id, host, version, commit_hash, started_at, ` +
 		`heartbeat_at, stopped_at, scheduler, draining, drain_requested_at, runners, kinds) ` +
-		`VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`
-	// heartbeatNodeSQL writes a heartbeat: the drain state, the time, the
-	// runners' kinds, and the runners.
-	heartbeatNodeSQL = `UPDATE job_nodes SET draining = $1, heartbeat_at = $2, kinds = $3, runners = $4 WHERE id = $5`
+		`VALUES ($1, $2, $3, $4, $5, $6, %s, $8, $9, $10, $11, $12, $13)`
+	// heartbeatNodeSQL writes a heartbeat: the drain state, the time ($2, the
+	// %s, as core.NowSQL writes it), the runners' kinds, and the runners.
+	heartbeatNodeSQL = `UPDATE job_nodes SET draining = $1, heartbeat_at = %s, kinds = $3, runners = $4 WHERE id = $5`
 	// drainRequestedSQL reads when a drain was requested for the node, if one was.
 	drainRequestedSQL = `SELECT drain_requested_at FROM job_nodes WHERE id = $1 LIMIT 1`
 	// pruneNodesSQL deletes at most %d rows, lowest ids first, of nodes other
 	// than the pruning one ($2) whose heartbeat is older than $1.
 	pruneNodesSQL = `DELETE FROM job_nodes WHERE id IN ` +
 		`(SELECT id FROM job_nodes WHERE heartbeat_at < $1 AND id <> $2 ORDER BY id LIMIT %d)`
-	// stopNodeSQL writes the last heartbeat with the stop time.
-	stopNodeSQL = `UPDATE job_nodes SET draining = $1, heartbeat_at = $2, kinds = $3, runners = $4, ` +
-		`stopped_at = $5 WHERE id = $6`
+	// stopNodeSQL writes the last heartbeat ($2) with the stop time ($5), each
+	// a %s, as core.NowSQL writes it.
+	stopNodeSQL = `UPDATE job_nodes SET draining = $1, heartbeat_at = %s, kinds = $3, runners = $4, ` +
+		`stopped_at = %s WHERE id = $6`
 )
 
 // registration is a registering Node's row and its upkeep: the insert at
@@ -169,9 +170,16 @@ func (g *registration) checkSchema(ctx context.Context) error {
 	)
 }
 
-// start writes the node's row: started and heartbeating now.
+// start writes the node's row: started and heartbeating now. The start is the
+// database's now on PostgreSQL, read once, so every later re-insert of the row
+// records the same start; when the read fails it is the process's, and the
+// insert, which would fail too, is retried by the next heartbeat.
 func (g *registration) start(ctx context.Context) {
-	now := clock.ClockFrom(ctx).Now(ctx).UTC()
+	now, err := core.DatabaseNow(ctx, g.db)
+	if err != nil {
+		now = core.ProcessNow(ctx)
+	}
+	now = now.UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.started, g.stopped = true, false
@@ -179,8 +187,9 @@ func (g *registration) start(ctx context.Context) {
 	g.insert(ctx, now)
 }
 
-// insert writes the row as of now, recording whether it landed. The caller
-// holds mu.
+// insert writes the row as of now, recording whether it landed: its heartbeat
+// the database's now() on PostgreSQL, unless the context carries a clock
+// (core.NowSQL). The caller holds mu.
 func (g *registration) insert(ctx context.Context, now time.Time) {
 	runners, kinds := g.rowRunners()
 	row := nodeRow{
@@ -188,8 +197,9 @@ func (g *registration) insert(ctx context.Context, now time.Time) {
 		StartedAt: g.startedAt, HeartbeatAt: now, Scheduler: g.scheduler, Draining: g.draining,
 		Runners: runners, Kinds: kinds,
 	}
-	_, err := g.db.Exec(ctx, insertNodeSQL,
-		row.ID, row.ExecutorID, row.Host, row.Version, row.CommitHash, row.StartedAt, row.HeartbeatAt,
+	beat, beatArg := core.NowSQL(ctx, g.db, "$7", row.HeartbeatAt)
+	_, err := g.db.Exec(ctx, fmt.Sprintf(insertNodeSQL, beat),
+		row.ID, row.ExecutorID, row.Host, row.Version, row.CommitHash, row.StartedAt, beatArg,
 		row.StoppedAt, row.Scheduler, row.Draining, row.DrainRequestedAt, row.Runners, row.Kinds)
 	if err != nil {
 		g.logger.WarnContext(ctx, "flywheel: node registry heartbeat failed", "node_id", g.id, "error", err)
@@ -223,7 +233,7 @@ func (g *registration) run(ctx context.Context) error {
 func (g *registration) beat(ctx context.Context) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	now := clock.ClockFrom(ctx).Now(ctx).UTC()
+	now := core.ProcessNow(ctx).UTC()
 	if !g.inserted {
 		g.insert(ctx, now)
 		return
@@ -250,7 +260,7 @@ func (g *registration) refresh(ctx context.Context) {
 	if !g.started || g.stopped {
 		return
 	}
-	now := clock.ClockFrom(ctx).Now(ctx).UTC()
+	now := core.ProcessNow(ctx).UTC()
 	if !g.inserted {
 		g.insert(writeCtx, now)
 		return
@@ -260,10 +270,12 @@ func (g *registration) refresh(ctx context.Context) {
 
 // update writes the time, the runners with their in-flight counts, their
 // kinds, and the drain state, re-inserting the row when the update finds none.
-// The caller holds mu.
+// The time is the database's now() on PostgreSQL, unless the context carries a
+// clock (core.NowSQL). The caller holds mu.
 func (g *registration) update(ctx context.Context, now time.Time) {
 	runners, kinds := g.rowRunners()
-	updated, err := g.db.Exec(ctx, heartbeatNodeSQL, g.draining, now, kinds, runners, g.id)
+	beat, beatArg := core.NowSQL(ctx, g.db, "$2", now)
+	updated, err := g.db.Exec(ctx, fmt.Sprintf(heartbeatNodeSQL, beat), g.draining, beatArg, kinds, runners, g.id)
 	switch {
 	case err != nil:
 		if ctx.Err() == nil {
@@ -303,14 +315,23 @@ func (g *registration) answerDrain(ctx context.Context) {
 
 // prune deletes the rows of nodes whose heartbeat is older than the retention,
 // in id-ordered batches of at most nodePruneBatch, until a batch comes up short
-// or ctx ends. A node that runs no Scheduler prunes nothing. A failure is
-// logged, and the prune runs again an hour later. The caller holds mu.
+// or ctx ends. The retention counts back from the database's now on PostgreSQL,
+// read once, unless the context carries a clock. A node that runs no Scheduler
+// prunes nothing. A failure is logged, and the prune runs again an hour later.
+// The caller holds mu.
 func (g *registration) prune(ctx context.Context) {
 	if g.retention <= 0 {
 		return
 	}
 	g.lastPrune = time.Now()
-	cutoff := clock.ClockFrom(ctx).Now(ctx).UTC().Add(-g.retention)
+	now, err := core.DatabaseNow(ctx, g.db)
+	if err != nil {
+		if ctx.Err() == nil {
+			g.logger.WarnContext(ctx, "flywheel: node registry prune failed", "node_id", g.id, "error", err)
+		}
+		return
+	}
+	cutoff := now.UTC().Add(-g.retention)
 	stmt := fmt.Sprintf(pruneNodesSQL, nodePruneBatch)
 	for ctx.Err() == nil {
 		deleted, err := g.db.Exec(ctx, stmt, cutoff, g.id)
@@ -332,12 +353,15 @@ func (g *registration) prune(ctx context.Context) {
 func (g *registration) stop(ctx context.Context) {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
 	defer cancel()
-	now := clock.ClockFrom(ctx).Now(ctx).UTC()
+	now := core.ProcessNow(ctx).UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.stopped = true
 	runners, kinds := g.rowRunners()
-	_, err := g.db.Exec(writeCtx, stopNodeSQL, g.draining, now, kinds, runners, now, g.id)
+	beat, beatArg := core.NowSQL(ctx, g.db, "$2", now)
+	stopped, stoppedArg := core.NowSQL(ctx, g.db, "$5", now)
+	_, err := g.db.Exec(writeCtx, fmt.Sprintf(stopNodeSQL, beat, stopped), g.draining, beatArg, kinds, runners,
+		stoppedArg, g.id)
 	if err != nil {
 		g.logger.WarnContext(ctx, "flywheel: node registry stop failed", "node_id", g.id, "error", err)
 	}

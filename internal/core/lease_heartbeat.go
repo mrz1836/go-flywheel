@@ -7,8 +7,6 @@ import (
 	"log/slog"
 	"sync"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // attemptHooks are what one attempt hands its heartbeat beside the claim.
@@ -222,12 +220,19 @@ func retryInterval(interval time.Duration) time.Duration {
 // a job whose worker is perfectly healthy. A *lost* claim is — there is nothing
 // left to renew, and retrying would only repeat the warning.
 func (r *Runner) renewOnce(ctx context.Context, raw RawJob, runID string, interval time.Duration) (renewal, time.Time) {
-	renewedAt := clock.ClockFrom(ctx).Now(ctx)
+	renewedAt := processNow(ctx)
 	// Renew to now+lease rather than leased_until+lease: a heartbeat that stalled
 	// and then caught up must not be able to bank a lease far into the future.
 	expiresAt := renewedAt.Add(r.cfg.LeaseDuration)
 
-	held, err := r.renewLeaseBounded(ctx, raw, expiresAt, interval)
+	// The call is marked, so on PostgreSQL a built-in driver extends the lease
+	// from the database's now() and hands back what it stored, which is then
+	// what the renewal reports.
+	call := &runtimeCall{lease: r.cfg.LeaseDuration}
+	held, err := r.renewLeaseBounded(withRuntimeCall(ctx, call), raw, expiresAt, interval)
+	if call.server {
+		renewedAt, expiresAt = call.at, call.until
+	}
 	switch {
 	case err != nil:
 		r.cfg.Logger.WarnContext(ctx, "jobs: lease renewal failed",

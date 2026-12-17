@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
 )
 
@@ -136,8 +135,10 @@ var _ Limiter = (*DBLimiter)(nil)
 // DSN's _txlock=immediate takes the write lock at its BEGIN, and its statements
 // are plain SQL on that transaction: seedBucketSQL, lockBucket, then, with a cap in force,
 // reclaimHoldsSQL and heldPermitsSQL, updateBucketSQL, and insertHoldSQL for a
-// positive grant under a concurrency cap. Every time they write is now, the
-// context clock's.
+// positive grant under a concurrency cap. Every time they write, and every
+// refill and expiry they compute, counts from now: the context's clock when it
+// carries one, else on PostgreSQL the database's now(), which lockBucket reads
+// with the bucket, and on SQLite the process's.
 //
 //nolint:gocognit,gocyclo // one transaction with the cohesive refill/reclaim/grant steps
 func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant, error) {
@@ -147,18 +148,26 @@ func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant,
 	if !l.readsBucket() {
 		return Grant{Resource: resource, N: n}, nil
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
-
 	var g Grant
 	err := inTx(ctx, l.db, func(ex Executor) error {
 		// (1) Insert-first, then lock. The bucket row is the per-resource mutex, held
 		// even when Rate is zero, so reclaim + count + grant serialize per resource.
-		if _, err := ex.Exec(ctx, seedBucketSQL, resource, l.burst, now, now); err != nil {
+		clk := clockOf(ctx, ex)
+		var sa sqlArgs
+		seed := fmt.Sprintf(seedBucketSQL, sa.bind(resource), sa.bind(l.burst), sa.now(clk), sa.now(clk))
+		if _, err := ex.Exec(ctx, seed, sa.vals...); err != nil {
 			return fmt.Errorf("seed bucket: %w", err)
 		}
-		locked, err := l.lockBucket(ctx, ex, resource)
+		locked, dbNow, err := l.lockBucket(ctx, ex, resource)
 		if err != nil {
 			return err
+		}
+		// Every time the grant computes and writes counts from now: on PostgreSQL,
+		// unless the context carries a clock, the database's now(), which the lock
+		// read with the bucket.
+		now := clk.at
+		if clk.server {
+			now = dbNow.In(now.Location())
 		}
 		c := l.capsFor(locked)
 		if c.rate <= 0 && c.maxConcurrent <= 0 {
@@ -247,31 +256,44 @@ func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant,
 // IMMEDIATE that serializes writers — the same idiom the barrier's parent lock
 // uses. A resource with no bucket row fails with an error satisfying
 // errors.Is(err, sql.ErrNoRows).
-func (l *DBLimiter) lockBucket(ctx context.Context, ex Executor, resource string) (limiterBucketRow, error) {
-	q := lockBucketSQL
-	if dialectOf(ex) == DialectPostgres {
-		q += " FOR UPDATE"
-	}
-	var row limiterBucketRow
-	if err := ex.QueryRow(ctx, q, resource).Scan(
+//
+// On PostgreSQL it also reads the transaction's now(), which it returns, so a
+// grant that counts from the database's clock costs no statement of its own; on
+// SQLite the time is zero.
+func (l *DBLimiter) lockBucket(ctx context.Context, ex Executor, resource string) (limiterBucketRow, time.Time, error) {
+	var (
+		row limiterBucketRow
+		now time.Time
+	)
+	dest := []any{
 		&row.Resource, &row.Tokens, &row.RefilledAt, &row.UpdatedAt,
 		&row.MaxConcurrentOverride, &row.RateOverride, &row.BurstOverride,
-	); err != nil {
-		return limiterBucketRow{}, fmt.Errorf("lock bucket: %w", err)
 	}
-	return row, nil
+	q := lockBucketSQL
+	if dialectOf(ex) == DialectPostgres {
+		q, dest = lockBucketNowSQL, append(dest, &now)
+	}
+	if err := ex.QueryRow(ctx, q, resource).Scan(dest...); err != nil {
+		return limiterBucketRow{}, time.Time{}, fmt.Errorf("lock bucket: %w", err)
+	}
+	return row, now, nil
 }
 
 // The statements of an Acquire, a Release and the hold sweep. The bucket and
 // hold tables have no soft delete, so each delete removes its rows.
 const (
 	// seedBucketSQL writes a resource's bucket, full, unless it has one: an
-	// existing bucket keeps its tokens and its overrides.
+	// existing bucket keeps its tokens and its overrides. Its values are the
+	// resource, the tokens, and now twice, as dbClock writes it.
 	seedBucketSQL = `INSERT INTO limiter_buckets (resource, tokens, refilled_at, updated_at) ` +
-		`VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`
+		`VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING`
 	// lockBucketSQL reads a resource's bucket; PostgreSQL appends FOR UPDATE.
 	lockBucketSQL = `SELECT resource, tokens, refilled_at, updated_at, max_concurrent_override, rate_override, ` +
 		`burst_override FROM limiter_buckets WHERE resource = $1 LIMIT 1`
+	// lockBucketNowSQL is lockBucketSQL on PostgreSQL, for update, with the
+	// transaction's now() after the bucket's columns.
+	lockBucketNowSQL = `SELECT resource, tokens, refilled_at, updated_at, max_concurrent_override, rate_override, ` +
+		`burst_override, now() FROM limiter_buckets WHERE resource = $1 LIMIT 1 FOR UPDATE`
 	// reclaimHoldsSQL deletes a resource's holds that expired before $2.
 	reclaimHoldsSQL = `DELETE FROM limiter_holds WHERE resource = $1 AND expires_at < $2`
 	// heldPermitsSQL sums the permits a resource's holds take.
@@ -422,7 +444,12 @@ func (l *DBLimiter) retryAfter(tokens int, now, refilledAt time.Time, c limiterC
 // a deep backlog never becomes one lock-holding statement; a short batch ends the
 // pass.
 func (l *DBLimiter) Sweep(ctx context.Context) (int, error) {
-	now := clock.ClockFrom(ctx).Now(ctx)
+	// One now for every batch: the database's on PostgreSQL, unless the context
+	// carries a clock.
+	now, err := clockOf(ctx, l.db).read(ctx, l.db)
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: limiter sweep: %w", err)
+	}
 	total := 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -609,14 +636,13 @@ func SetLimiterBudget(ctx context.Context, db Executor, resource string, b Limit
 			"burst_override":          b.Burst,
 			// The stamp GORM's Updates added to a column map that left it out:
 			// the local wall clock, GORM's default NowFunc, not the context's
-			// clock.
-			"updated_at": time.Now().Local(),
+			// clock, unless the database's now() decides.
+			"updated_at": clockAt(ctx, ex, time.Now().Local()).value(),
 		})
 		if _, err := ex.Exec(ctx, fmt.Sprintf(updateBucketSQL, set, a.bind(resource)), a.vals...); err != nil {
 			return err
 		}
-		now := clock.ClockFrom(ctx).Now(ctx)
-		return recordAudit(ctx, ex, actor, now, []auditChange{{
+		return recordAudit(ctx, ex, actor, clockOf(ctx, ex), []auditChange{{
 			target: AuditTargetLimiter, targetID: resource, action: AuditLimitsSet,
 			details: map[string]any{"from": before, "to": b},
 		}})

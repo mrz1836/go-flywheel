@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
 )
 
@@ -280,7 +279,7 @@ func (d *sqliteDriver) Dequeue(
 
 	var claimed []RawJob
 	err := inTx(ctx, d.db, func(ex Executor) error {
-		now := clock.ClockFrom(ctx).Now(ctx)
+		now := processNow(ctx)
 		// One token per claim call, stamped on every row in the batch. See
 		// RawJob.LeaseToken for why per-row generation would buy nothing.
 		token := ids.NewID()

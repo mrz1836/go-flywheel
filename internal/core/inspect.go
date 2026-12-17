@@ -8,8 +8,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // Read-API page defaults, applied when a Limit is not positive.
@@ -55,8 +53,9 @@ type RunningJob struct {
 	// Elapsed is how long the attempt has been running, zero while Starting.
 	Elapsed time.Duration `json:"elapsed"`
 	// LeasedUntil is the claim's lease expiry. LeaseExpired is true once it has
-	// passed: the worker has stopped renewing — usually because its process died —
-	// and the next lease sweep will reclaim the job.
+	// passed by the clock the sweep uses (see ListRunning): the worker has
+	// stopped renewing — usually because its process died — and the next lease
+	// sweep will reclaim the job.
 	LeasedUntil  *time.Time `json:"leased_until,omitempty"`
 	LeaseExpired bool       `json:"lease_expired"`
 	// BaselineP99 is the kind's baseline p99 success duration, set only with
@@ -93,7 +92,10 @@ type ListRunningParams struct {
 // attempt by the job_runs_job_attempt unique index. The join is a LEFT JOIN
 // because a job is running from its claim, and its audit row lands a moment
 // later: in that gap the job is reported as Starting rather than dropped.
-// Elapsed, LeaseExpired, and Slow are computed in Go against the context clock.
+// Elapsed, LeaseExpired, and Slow are computed in Go against now, read once:
+// the clock the context carries (clock.WithClock), else the database's now() on
+// PostgreSQL, which is the clock the sweep judges a lease by, and the process's
+// clock on SQLite.
 // It returns at most MaxReadLimit jobs, whatever p.Limit asks for.
 func ListRunning(ctx context.Context, db Executor, p ListRunningParams) ([]RunningJob, error) {
 	if db == nil {
@@ -160,7 +162,13 @@ func listRunning(
 		return nil, fmt.Errorf("read running jobs: %w", err)
 	}
 
-	now := clock.ClockFrom(ctx).Now(ctx)
+	// Elapsed time and an expired lease are judged against the database's now on
+	// PostgreSQL, read once, unless the context carries a clock, so a reader on a
+	// host whose clock is off reports what the sweep will do.
+	now, err := clockOf(ctx, ex).read(ctx, ex)
+	if err != nil {
+		return nil, fmt.Errorf("read running jobs: %w", err)
+	}
 	out := make([]RunningJob, len(rows))
 	for i := range rows {
 		r := rows[i]
@@ -391,11 +399,15 @@ func SlowRuns(ctx context.Context, db Executor, p SlowRunsParams) ([]JobRunView,
 		return nil, fmt.Errorf("flywheel: SlowRuns: db is nil")
 	}
 	limit := readLimit(p.Limit, defaultSlowRunsLimit)
+	ex := withSQLiteTimes(db)
 	since := p.Since
 	if since.IsZero() {
-		since = clock.ClockFrom(ctx).Now(ctx).Add(-defaultSlowRunsWindow)
+		now, err := clockOf(ctx, ex).read(ctx, ex)
+		if err != nil {
+			return nil, fmt.Errorf("flywheel: SlowRuns: %w", err)
+		}
+		since = now.Add(-defaultSlowRunsWindow)
 	}
-	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	query := "SELECT r." + strings.ReplaceAll(jobRunColumns, ", ", ", r.") +
 		" FROM job_run_finishes AS f JOIN job_runs r ON r.id = f.run_id WHERE f.finished_at >= " + a.bind(since.UTC()) +
@@ -445,8 +457,11 @@ func QueueDepths(ctx context.Context, db Executor) ([]QueueDepth, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: QueueDepths: db is nil")
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
 	ex := withSQLiteTimes(db)
+	now, err := clockOf(ctx, ex).read(ctx, ex)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: QueueDepths: %w", err)
+	}
 	depths := map[string]*QueueDepth{}
 	get := func(q string) *QueueDepth {
 		d, ok := depths[q]

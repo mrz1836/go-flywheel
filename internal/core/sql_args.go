@@ -137,7 +137,11 @@ func queryStrings(ctx context.Context, ex Executor, query string, args ...any) (
 // comma-separated and numbered $1 onward row after row: a multi-row insert's
 // VALUES list, or the list of a row-value IN. The placeholders are written
 // straight into b, so the list costs no allocation of its own whatever its size.
-func writeValueRows(b *strings.Builder, rows, cols int) {
+//
+// Each column of stamped (counted from zero) is written as now on PostgreSQL,
+// COALESCE($n::timestamptz, now()) (dbClock), so a NULL bound there is the
+// database's now().
+func writeValueRows(b *strings.Builder, rows, cols int, stamped ...int) {
 	var digits [20]byte
 	p := 0
 	for r := range rows {
@@ -150,8 +154,15 @@ func writeValueRows(b *strings.Builder, rows, cols int) {
 				b.WriteString(", ")
 			}
 			p++
+			wrap := slices.Contains(stamped, c)
+			if wrap {
+				b.WriteString("COALESCE(")
+			}
 			b.WriteByte('$')
 			b.Write(strconv.AppendInt(digits[:0], int64(p), 10))
+			if wrap {
+				b.WriteString("::timestamptz, now())")
+			}
 		}
 		b.WriteByte(')')
 	}

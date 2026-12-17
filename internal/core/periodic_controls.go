@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/robfig/cron/v3"
 )
 
@@ -32,8 +31,9 @@ import (
 // transaction, which also runs the context's audit hook.
 //
 // Parameters:
-//   - ctx: carries cancellation, the actor, and the clock whose now is recorded
-//     as the pause's time (clock.ClockFrom).
+//   - ctx: carries cancellation, the actor, and a clock (clock.WithClock) whose
+//     now is recorded as the pause's time; without one, on PostgreSQL, it is the
+//     database's now(), and on SQLite the process's.
 //   - db: the database, or a caller's transaction.
 //   - slug: the definition to pause.
 //
@@ -55,18 +55,18 @@ func PausePeriodic(ctx context.Context, db Executor, slug string) error {
 	if err != nil {
 		return err
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
 	err = inTx(ctx, db, func(ex Executor) error {
 		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil || row.PausedAt != nil {
 			return err
 		}
+		now := clockOf(ctx, ex)
 		if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
-			"paused_at":      now,
+			"paused_at":      now.value(),
 			"paused_by_type": string(actor.Type),
 			"paused_by_id":   actor.ID,
 			"paused_reason":  actor.Reason,
-			"updated_at":     now,
+			"updated_at":     now.value(),
 		}); err != nil {
 			return err
 		}
@@ -99,8 +99,9 @@ func PausePeriodic(ctx context.Context, db Executor, slug string) error {
 //     runs the context's audit hook.
 //
 // Parameters:
-//   - ctx: carries cancellation, the actor, and the clock whose now the next
-//     fire is computed from (clock.ClockFrom).
+//   - ctx: carries cancellation, the actor, and a clock (clock.WithClock) whose
+//     now the next fire is computed from; without one, on PostgreSQL, it is the
+//     database's now(), and on SQLite the process's.
 //   - db: the database, or a caller's transaction.
 //   - slug: the definition to resume.
 //
@@ -119,10 +120,14 @@ func ResumePeriodic(ctx context.Context, db Executor, slug string) error {
 	if err != nil {
 		return err
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
 	err = inTx(ctx, db, func(ex Executor) error {
 		row, err := lockPeriodic(ctx, ex, slug)
 		if err != nil || row.PausedAt == nil {
+			return err
+		}
+		clk := clockOf(ctx, ex)
+		now, err := clk.read(ctx, ex)
+		if err != nil {
 			return err
 		}
 		nextRun, err := resumedNextRun(row, now)
@@ -139,7 +144,7 @@ func ResumePeriodic(ctx context.Context, db Executor, slug string) error {
 		}); err != nil {
 			return err
 		}
-		return recordAudit(ctx, ex, actor, now,
+		return recordAudit(ctx, ex, actor, clk,
 			[]auditChange{{target: AuditTargetPeriodic, targetID: slug, action: AuditResumed}})
 	})
 	if err != nil && !errors.Is(err, ErrPeriodicNotFound) {
@@ -190,7 +195,11 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 		if len(payload) == 0 {
 			payload = []byte("{}")
 		}
-		now := clock.ClockFrom(ctx).Now(ctx)
+		clk := clockOf(ctx, ex)
+		now, err := clk.read(ctx, ex)
+		if err != nil {
+			return err
+		}
 		// The job joins the definition's transaction.
 		jobID, collided, err := c.insert(ctx, row.Kind, payload, InsertOpts{Exec: ex, Queue: row.Queue, ScheduleAt: &now},
 			insertOrigin{source: InsertSourcePeriodic, periodicSlug: slug})
@@ -212,7 +221,7 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 			return err
 		}
 		id = jobID
-		return recordAudit(ctx, ex, actor, now, []auditChange{{
+		return recordAudit(ctx, ex, actor, clk, []auditChange{{
 			target: AuditTargetPeriodic, targetID: slug, action: AuditTriggered, details: map[string]any{"job_id": jobID},
 		}})
 	})

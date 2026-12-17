@@ -10,7 +10,6 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/spf13/cobra"
 )
 
@@ -49,7 +48,10 @@ func newErrorsCmd(configPath *string) *cobra.Command {
 			defer db.close()
 
 			ctx := cmd.Context()
-			now := clock.ClockFrom(ctx).Now(ctx)
+			now, err := databaseNow(ctx, db.ex)
+			if err != nil {
+				return err
+			}
 			return runErrors(ctx, cmd.OutOrStdout(), db.ex, flywheel.ErrorGroupsParams{
 				From: now.Add(-window), To: now, Kind: kind, Fingerprint: fingerprint, Limit: limit, WithHourly: hourly,
 			}, asJSON)

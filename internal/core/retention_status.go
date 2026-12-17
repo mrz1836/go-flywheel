@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"strconv"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // RetentionStatusRow is what one retention rule, or the default age, keeps and
@@ -19,7 +17,7 @@ type RetentionStatusRow struct {
 	State JobState `json:"state,omitempty"`
 	// MaxAge is how long the row's jobs are kept after finalizing.
 	MaxAge time.Duration `json:"max_age"`
-	// Cutoff is the clock's now minus MaxAge, capped by the stats-rollup hold
+	// Cutoff is now minus MaxAge (see RetentionStatus), capped by the stats-rollup hold
 	// once the rollup covers any hour: a pass now deletes the row's jobs
 	// finalized before it.
 	Cutoff time.Time `json:"cutoff"`
@@ -41,9 +39,10 @@ type RetentionStatusRow struct {
 // Each job is decided by one row, the most specific rule that matches it or
 // else the default, exactly as the pass decides it, so a job a more specific
 // rule decides is neither counted nor reported as the oldest by a less specific
-// row. A cutoff is the clock's now (from the context, as clock.ClockFrom reads
-// it) minus the row's MaxAge, capped by the stats-rollup hold when the rollup
-// covers any hour, as a pass that holds for it is.
+// row. A cutoff is now minus the row's MaxAge, capped by the stats-rollup hold
+// when the rollup covers any hour, as a pass that holds for it is. Now is the
+// clock the context carries (clock.WithClock); without one it is the
+// database's now() on PostgreSQL, read once, and the process's on SQLite.
 //
 // maxAge zero or less is a *ValidationError naming max_age, and rules are
 // refused as RetentionOpts.Rules refuses them, before any read. It reads every
@@ -58,7 +57,10 @@ func RetentionStatus(
 	if err := validateRetentionRules(rules); err != nil {
 		return nil, err
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now, err := clockOf(ctx, db).read(ctx, db)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: retention status: %w", err)
+	}
 	held, holds, err := statsRetentionCap(ctx, db)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: retention status: %w", err)

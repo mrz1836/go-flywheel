@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/robfig/cron/v3"
 )
 
@@ -33,16 +32,17 @@ type PeriodicSpec struct {
 	// Cron is a standard 5-field cron expression. Mutually exclusive with Every.
 	//
 	// An expression that names no zone runs in the zone of the time it is
-	// evaluated against: the Scheduler clock's now when the schedule is created
-	// or changed (the default clock returns time.Now(), the process's local zone),
-	// and on every fire after that the stored next_run_at, as the database driver
-	// returns it. Whether "0 9 * * *" fires at 09:00 UTC or 09:00 local time, and
-	// whether it follows daylight saving, then depends on the host's zone and the
-	// driver. Prefix the expression with CRON_TZ=<IANA zone> to pin it —
-	// "CRON_TZ=UTC 0 9 * * *", or "CRON_TZ=America/New_York 0 9 * * *" for 09:00
-	// New York time across daylight-saving changes — and the schedule runs in that
-	// zone wherever it is evaluated. An unknown zone is refused like any malformed
-	// expression.
+	// evaluated against: now when the schedule is created or changed, in the
+	// process's local zone (on PostgreSQL the database's now(), read in that
+	// zone; with a clock attached to the context, that clock's time, in its own
+	// zone), and on every fire after that the stored next_run_at, as the
+	// database driver returns it. Whether "0 9 * * *" fires at 09:00 UTC or
+	// 09:00 local time, and whether it follows daylight saving, then depends on
+	// the host's zone and the driver. Prefix the expression with
+	// CRON_TZ=<IANA zone> to pin it — "CRON_TZ=UTC 0 9 * * *", or
+	// "CRON_TZ=America/New_York 0 9 * * *" for 09:00 New York time across
+	// daylight-saving changes — and the schedule runs in that zone wherever it
+	// is evaluated. An unknown zone is refused like any malformed expression.
 	Cron string
 	// Every is a fixed interval between fires. Mutually exclusive with Cron.
 	Every time.Duration
@@ -167,8 +167,12 @@ func upsertPeriodic(ctx context.Context, db Executor, spec PeriodicSpec, source 
 	if err := spec.validate(); err != nil {
 		return jobPeriodicRow{}, err
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
 	ex := withSQLiteTimes(db)
+	// On PostgreSQL the next fire counts from the database's now, read once.
+	ctx, now, err := pinNow(ctx, ex)
+	if err != nil {
+		return jobPeriodicRow{}, fmt.Errorf("flywheel: upsert periodic %q: %w", spec.Slug, err)
+	}
 
 	existing, found, err := loadPeriodic(ctx, ex, spec.Slug)
 	if err != nil {
@@ -433,10 +437,10 @@ func SetPeriodicActive(ctx context.Context, db Executor, slug string, active boo
 		if err != nil {
 			return err
 		}
-		now := clock.ClockFrom(ctx).Now(ctx)
+		now := clockOf(ctx, ex)
 		if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
 			"is_active":  active,
-			"updated_at": now,
+			"updated_at": now.value(),
 		}); err != nil {
 			return err
 		}
@@ -480,7 +484,7 @@ func DeletePeriodic(ctx context.Context, db Executor, slug string) error {
 		if _, err := ex.Exec(ctx, deletePeriodicSQL, row.ID); err != nil {
 			return err
 		}
-		return recordAudit(ctx, ex, actor, clock.ClockFrom(ctx).Now(ctx),
+		return recordAudit(ctx, ex, actor, clockOf(ctx, ex),
 			[]auditChange{{target: AuditTargetPeriodic, targetID: slug, action: AuditDeleted}})
 	})
 	if err != nil && !errors.Is(err, ErrPeriodicNotFound) {
@@ -794,7 +798,7 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 				return ErrJobRunning
 			}
 		}
-		now := clock.ClockFrom(ctx).Now(ctx)
+		now := clockOf(ctx, ex)
 		if err := updateLockedJob(ctx, ex, job, retryUpdates(now, opts)); err != nil {
 			return err
 		}
@@ -815,7 +819,7 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 }
 
 // retryUpdates is the column map a retry with opts writes at now.
-func retryUpdates(now time.Time, opts RetryOpts) map[string]any {
+func retryUpdates(now dbClock, opts RetryOpts) map[string]any {
 	upd := map[string]any{
 		"state":        string(StateAvailable),
 		"leased_until": nil,
@@ -826,8 +830,8 @@ func retryUpdates(now time.Time, opts RetryOpts) map[string]any {
 		"finalized_at": nil,
 		// Delay 0 makes the job immediately claimable (scheduled_at == now); a
 		// positive Delay defers the re-run, gated by the claim's scheduled_at <= now.
-		"scheduled_at": now.Add(opts.Delay),
-		"updated_at":   now,
+		"scheduled_at": now.plus(opts.Delay),
+		"updated_at":   now.value(),
 	}
 	applyRetryBudget(upd, opts)
 	return upd
@@ -983,7 +987,7 @@ func CancelJob(ctx context.Context, db Executor, id string) error {
 		if !slices.Contains(nonTerminalStateStrings(), job.State) {
 			return controlMiss(from)
 		}
-		now := clock.ClockFrom(ctx).Now(ctx)
+		now := clockOf(ctx, ex)
 		if err := updateLockedJob(ctx, ex, job, map[string]any{
 			"state":        string(StateCancelled),
 			"leased_until": nil,
@@ -991,8 +995,8 @@ func CancelJob(ctx context.Context, db Executor, id string) error {
 			// clearing the token is what keeps its finalize from overwriting the
 			// cancel, and what a cooperative Runner's heartbeat notices.
 			"lease_token":  nil,
-			"finalized_at": now,
-			"updated_at":   now,
+			"finalized_at": now.value(),
+			"updated_at":   now.value(),
 		}); err != nil {
 			return err
 		}
@@ -1085,7 +1089,7 @@ type scopeTransition struct {
 	op      string
 	action  AuditAction
 	source  []string
-	updates func(now time.Time) map[string]any
+	updates func(now dbClock) map[string]any
 	// fireBarrier runs the parent's barrier check after each batch that changed a
 	// child. Only a transition into a terminal state sets it: the cancel.
 	fireBarrier bool
@@ -1116,8 +1120,8 @@ func PauseByParent(ctx context.Context, db Executor, parentJobID string, opts Sc
 		op:     "pause",
 		action: AuditPaused,
 		source: []string{string(StateAvailable), string(StateRetryable), string(StateScheduled)},
-		updates: func(now time.Time) map[string]any {
-			return map[string]any{"state": string(StatePaused), "updated_at": now}
+		updates: func(now dbClock) map[string]any {
+			return map[string]any{"state": string(StatePaused), "updated_at": now.value()}
 		},
 	})
 }
@@ -1136,8 +1140,8 @@ func ResumeByParent(ctx context.Context, db Executor, parentJobID string, opts S
 		op:     "resume",
 		action: AuditResumed,
 		source: []string{string(StatePaused)},
-		updates: func(now time.Time) map[string]any {
-			return map[string]any{"state": string(StateAvailable), "updated_at": now}
+		updates: func(now dbClock) map[string]any {
+			return map[string]any{"state": string(StateAvailable), "updated_at": now.value()}
 		},
 	})
 }
@@ -1172,10 +1176,10 @@ func CancelByParent(ctx context.Context, db Executor, parentJobID string, opts S
 		source: []string{
 			string(StatePaused), string(StateAvailable), string(StateRetryable), string(StateScheduled),
 		},
-		updates: func(now time.Time) map[string]any {
+		updates: func(now dbClock) map[string]any {
 			return map[string]any{
-				"state": string(StateCancelled), "finalized_at": now,
-				"leased_until": nil, "lease_token": nil, "updated_at": now,
+				"state": string(StateCancelled), "finalized_at": now.value(),
+				"leased_until": nil, "lease_token": nil, "updated_at": now.value(),
 			}
 		},
 		fireBarrier: true,
@@ -1196,7 +1200,7 @@ func scopeByParent(
 		return ScopeResult{}, err
 	}
 	batchSize := opts.batchSize()
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	var result ScopeResult
 
 	// A dead context on entry does no work at all — not even the counting reads —
@@ -1291,7 +1295,7 @@ func scopeBatch(
 		if e != nil {
 			return e
 		}
-		moved, e := updateJobsReturningIDs(ctx, ex, t.updates(now), func(a *sqlArgs) string {
+		moved, e := updateJobsReturningIDs(ctx, ex, t.updates(clockAt(ctx, ex, now)), func(a *sqlArgs) string {
 			return "id IN " + a.bindList(ids) + " AND state IN " + a.bindList(t.source)
 		})
 		if e != nil {
@@ -1314,7 +1318,7 @@ func scopeBatch(
 			}
 			changes[i] = auditChange{target: AuditTargetJob, targetID: id, action: t.action, details: details}
 		}
-		return recordAudit(ctx, ex, actor, clock.ClockFrom(ctx).Now(ctx), changes)
+		return recordAudit(ctx, ex, actor, clockOf(ctx, ex), changes)
 	})
 	return selected, changed, fired, err
 }

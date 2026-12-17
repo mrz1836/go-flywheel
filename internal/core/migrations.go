@@ -13,8 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // migrationFS holds the schema files: migrations/postgres and migrations/sqlite,
@@ -306,9 +304,10 @@ func applySchemaFile(ctx context.Context, tx Executor, f schemaFile, createVersi
 }
 
 // recordSchemaFile records f in job_schema_migrations as applied now, by the
-// context's clock, in UTC.
+// context's clock (processNow), in UTC. It is the schema's bookkeeping, which
+// nothing compares with a job's times, so it keeps the process's clock.
 func recordSchemaFile(ctx context.Context, tx Executor, f schemaFile) error {
-	appliedAt := clock.ClockFrom(ctx).Now(ctx).UTC()
+	appliedAt := processNow(ctx).UTC()
 	if _, err := tx.Exec(ctx, `INSERT INTO `+schemaVersionTable+` (version, name, checksum, applied_at)
 		VALUES ($1, $2, $3, $4)`, f.version, f.name, f.checksum, appliedAt); err != nil {
 		return fmt.Errorf("record version %d: %w", f.version, err)

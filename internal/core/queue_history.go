@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // MaxHistoryPoints is the most buckets QueueDepthHistory returns: a day of
@@ -22,7 +20,8 @@ type QueueHistoryParams struct {
 	// Queue is the queue to read. Required.
 	Queue string
 	// From and To bound the history: samples taken in [From, To). From is
-	// required; a zero To selects the context clock's now.
+	// required; a zero To selects now: the database's on PostgreSQL, unless the
+	// context carries a clock (clock.WithClock), and the process's on SQLite.
 	From, To time.Time
 	// Step is the bucket width, a positive whole number of minutes. Zero selects
 	// the smallest whole minute that keeps the points at or under
@@ -72,7 +71,11 @@ func QueueDepthHistory(ctx context.Context, db Executor, p QueueHistoryParams) (
 	}
 	from, to := p.From.UTC(), p.To.UTC()
 	if p.To.IsZero() {
-		to = clock.ClockFrom(ctx).Now(ctx).UTC()
+		now, err := clockOf(ctx, db).read(ctx, db)
+		if err != nil {
+			return nil, fmt.Errorf("flywheel: queue depth history: %w", err)
+		}
+		to = now.UTC()
 	}
 	if !from.Before(to) {
 		return nil, newValidationError("window", "requires From before To")
@@ -167,10 +170,11 @@ func historyBuckets(start, to time.Time, step time.Duration) int {
 }
 
 // sampleQueuesOnce writes one job_queue_samples row per queue QueueDepths
-// reports, at the context clock's now in UTC — a repeat at the same instant,
-// from a second Scheduler, is kept once — then deletes the samples older than
-// QueueSampleRetention. A failure is logged and swallowed, like every
-// maintenance pass's.
+// reports, at now in UTC — the database's on PostgreSQL, read once for the
+// sample and its ages, unless the context carries a clock — a repeat at the
+// same instant, from a second Scheduler, is kept once — then deletes the
+// samples older than QueueSampleRetention. A failure is logged and swallowed,
+// like every maintenance pass's.
 func (s *Scheduler) sampleQueuesOnce(ctx context.Context) {
 	if err := s.sampleQueues(ctx); err != nil {
 		s.logMaintenanceError(ctx, "jobs: queue sample failed", err)
@@ -210,7 +214,13 @@ func insertQueueSamplesSQL(n int) string {
 // the prune are a statement each, on the connection of the Scheduler's handle,
 // each committed on its own.
 func (s *Scheduler) sampleQueues(ctx context.Context) error {
-	now := clock.ClockFrom(ctx).Now(ctx).UTC()
+	// One now for the sample, its depths' ages and the prune: the database's on
+	// PostgreSQL, read once, unless the context carries a clock.
+	ctx, now, err := pinNow(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	now = now.UTC()
 	depths, err := QueueDepths(ctx, s.db)
 	if err != nil {
 		return err

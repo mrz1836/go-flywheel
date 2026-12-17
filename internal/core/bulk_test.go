@@ -1051,7 +1051,7 @@ func TestBulkAppliesEveryJobQueryFilter(t *testing.T) {
 			seedBulkRun(t, db, id, 1, OutcomeError)
 		}
 		mustExec(t, db, fmt.Sprintf(finishLogInsert, "job_runs", ""))
-		require.NoError(t, recordAudit(ctx, db, auditOperator, bulkDay, []auditChange{
+		require.NoError(t, recordAudit(ctx, db, auditOperator, dbClock{at: bulkDay}, []auditChange{
 			{target: AuditTargetJob, targetID: targets[0], action: AuditRetried},
 			{target: AuditTargetJob, targetID: targets[1], action: AuditRetried},
 		}))

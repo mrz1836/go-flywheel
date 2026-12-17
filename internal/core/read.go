@@ -56,14 +56,20 @@ type JobRunView struct {
 	Attempt int    `json:"attempt"`
 	// Kind and Queue are the job's, recorded on the attempt. They are empty on a
 	// row an older binary wrote before the columns existed.
-	Kind          string     `json:"kind"`
-	Queue         string     `json:"queue"`
-	Outcome       string     `json:"outcome"`
-	ExecutorClass string     `json:"executor_class"`
-	ExecutorID    string     `json:"executor_id"`
-	StartedAt     time.Time  `json:"started_at"`
-	FinishedAt    *time.Time `json:"finished_at"`
-	// DurationMs is the attempt's wall time from start to finalize. It is nil
+	Kind          string `json:"kind"`
+	Queue         string `json:"queue"`
+	Outcome       string `json:"outcome"`
+	ExecutorClass string `json:"executor_class"`
+	ExecutorID    string `json:"executor_id"`
+	// StartedAt and FinishedAt are when the attempt started and finished: the
+	// database's now() on PostgreSQL, the runner's clock on SQLite (or a clock
+	// attached to the runner's context). FinishedAt is nil while the attempt
+	// runs; for an attempt the lease sweep marked crashed it is the sweep's time.
+	StartedAt  time.Time  `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at"`
+	// DurationMs is the attempt's wall time from start to finalize, measured on
+	// the runner's own monotonic clock: it is how long the work took, not
+	// FinishedAt less StartedAt, which two clocks may have stamped. It is nil
 	// while the attempt runs and for an attempt the lease sweep marked crashed,
 	// which never reported a finish of its own.
 	DurationMs *int `json:"duration_ms,omitempty"`

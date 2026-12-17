@@ -158,8 +158,9 @@ const (
 type AuditEntry struct {
 	// ID is the entry's id.
 	ID string `json:"id"`
-	// CreatedAt is when the control made the change, in UTC: a clock reading the
-	// control took in the transaction that made it.
+	// CreatedAt is when the control made the change, in UTC: on PostgreSQL the
+	// now() of the transaction that made it, unless the context carries a clock
+	// (clock.WithClock), whose reading it then is; on SQLite the process's clock.
 	CreatedAt time.Time `json:"created_at"`
 	// TargetType is the kind of thing the change was made to.
 	TargetType AuditTarget `json:"target_type"`
@@ -216,6 +217,34 @@ const insertAuditSQL = `INSERT INTO job_audit (` + auditColumns + `) VALUES `
 // auditInsertColumns is how many values one entry binds: auditColumns' count.
 const auditInsertColumns = 11
 
+// auditCreatedAtColumn is where created_at sits in auditColumns, from zero.
+const auditCreatedAtColumn = 1
+
+// queryAuditStamp runs an audit insert that returns created_at, reads every row
+// it returns, and returns the stamp the first one carries, in UTC: the
+// transaction's now(), the same on every row, when the database decided.
+func queryAuditStamp(ctx context.Context, ex Executor, query string, args []any) (time.Time, error) {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer func() { _ = rows.Close() }()
+	var first time.Time
+	for n := 0; rows.Next(); n++ {
+		var at time.Time
+		if err := rows.Scan(&at); err != nil {
+			return time.Time{}, err
+		}
+		if n == 0 {
+			first = at.UTC()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return time.Time{}, err
+	}
+	return first, rows.Close()
+}
+
 // resolveActor returns the actor a control records: the context's, or
 // ActorSystem when it carries none, an empty RequestID replaced by the
 // context's request id. It refuses an actor the history can't record with a
@@ -249,7 +278,7 @@ type auditChange struct {
 }
 
 // recordAudit writes one job_audit row per change on ex, attributed to actor
-// and stamped at (in UTC), then runs the context's audit hook with the entries
+// and stamped now (in UTC), then runs the context's audit hook with the entries
 // it wrote. With no change it writes nothing and runs no hook.
 //
 // The rows go in inserts of up to auditInsertChunk rows each, every column
@@ -257,17 +286,22 @@ type auditChange struct {
 // control's own transaction, or its savepoint in a caller's, so a row the hook
 // writes commits and rolls back with the entries.
 //
-// A zero at is stamped with the local wall clock, which is what GORM filled a
-// zero CreatedAt with by default; the entries handed to the hook keep at as
-// given.
-func recordAudit(ctx context.Context, ex Executor, actor Actor, at time.Time, changes []auditChange) error {
+// When the database decides, on PostgreSQL, created_at is the transaction's
+// now(), which the insert returns for the entries handed to the hook.
+// Otherwise it is now's reading; a zero one is stamped with the local wall
+// clock, which is what GORM filled a zero CreatedAt with by default, and the
+// entries handed to the hook keep it as given.
+func recordAudit(ctx context.Context, ex Executor, actor Actor, now dbClock, changes []auditChange) error {
 	if len(changes) == 0 {
 		return nil
 	}
 	hook := auditHookFrom(ctx)
-	at = at.UTC()
-	stamp := at
-	if stamp.IsZero() {
+	at := now.at.UTC()
+	var stamp any = at
+	switch {
+	case now.server:
+		stamp = nil
+	case at.IsZero():
 		stamp = time.Now().Local()
 	}
 	entries := make([]AuditEntry, len(changes))
@@ -290,7 +324,11 @@ func recordAudit(ctx context.Context, ex Executor, actor Actor, at time.Time, ch
 		chunk := entries[start:min(start+auditInsertChunk, len(entries))]
 		var b strings.Builder
 		b.WriteString(insertAuditSQL)
-		writeValueRows(&b, len(chunk), auditInsertColumns)
+		if now.postgres {
+			writeValueRows(&b, len(chunk), auditInsertColumns, auditCreatedAtColumn)
+		} else {
+			writeValueRows(&b, len(chunk), auditInsertColumns)
+		}
 		args = args[:0]
 		for _, e := range chunk {
 			// details binds as the text of its JSON, as every JSON column
@@ -298,8 +336,20 @@ func recordAudit(ctx context.Context, ex Executor, actor Actor, at time.Time, ch
 			args = append(args, e.ID, stamp, string(e.TargetType), e.TargetID, string(e.Action), string(actor.Type),
 				actor.ID, actor.Reason, actor.Source, actor.RequestID, string(e.Details))
 		}
-		if _, err := ex.Exec(ctx, b.String(), args...); err != nil {
+		if !now.postgres {
+			if _, err := ex.Exec(ctx, b.String(), args...); err != nil {
+				return fmt.Errorf("flywheel: record audit entries: %w", err)
+			}
+			continue
+		}
+		stamped, err := queryAuditStamp(ctx, ex, b.String()+` RETURNING created_at`, args)
+		if err != nil {
 			return fmt.Errorf("flywheel: record audit entries: %w", err)
+		}
+		if now.server {
+			for i := start; i < start+len(chunk); i++ {
+				entries[i].CreatedAt = stamped
+			}
 		}
 	}
 	if hook != nil {

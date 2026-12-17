@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // LimiterInfo is one shared limiter resource's state, read from the tables a
@@ -30,7 +28,8 @@ type LimiterInfo struct {
 // ListLimiters returns the state of each resource a DBLimiter has admitted
 // against: one entry per limiter_buckets row, sorted by resource, at most
 // MaxReadLimit of them. Held sums n over the resource's limiter_holds rows whose
-// expires_at has not passed by the context clock, as Acquire counts them, and
+// expires_at has not passed by the clock Acquire judges them by (the database's
+// now() on PostgreSQL, read once, unless the context carries a clock), and
 // NextHoldExpiry is the earliest of those. Tokens and UpdatedAt are as stored,
 // so a rate bucket's tokens are those of its last grant, before any refill since.
 // Overrides are as SetLimiterBudget last set them. The resources listed are
@@ -46,8 +45,13 @@ func ListLimiters(ctx context.Context, db Executor) ([]LimiterInfo, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: ListLimiters: db is nil")
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
 	ex := withSQLiteTimes(db)
+	// Whether a hold is live is judged against one now: the database's on
+	// PostgreSQL, read once, unless the context carries a clock.
+	now, err := clockOf(ctx, ex).read(ctx, ex)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: ListLimiters: %w", err)
+	}
 
 	var a sqlArgs
 	buckets, err := queryLimiterBuckets(ctx, ex, "SELECT resource, tokens, updated_at, max_concurrent_override, "+

@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/robfig/cron/v3"
 )
 
@@ -650,7 +649,12 @@ func (s *Scheduler) pruneOnce(ctx context.Context) {
 
 // pruneAudit deletes the control history's entries older than AuditRetention.
 func (s *Scheduler) pruneAudit(ctx context.Context) {
-	cutoff := clock.ClockFrom(ctx).Now(ctx).Add(-s.auditRetention)
+	now, err := clockOf(ctx, s.db).read(ctx, s.db)
+	if err != nil {
+		s.logMaintenanceError(ctx, "jobs: audit retention sweep failed", err)
+		return
+	}
+	cutoff := now.Add(-s.auditRetention)
 	n, err := DeleteAuditEntriesWithOptions(ctx, s.db, cutoff, RetentionOpts{
 		BatchSize: s.retentionOpts.BatchSize, MaxBatches: s.retentionOpts.MaxBatches,
 	})
@@ -744,11 +748,18 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 // Tick processes every due periodic definition that is active and not paused
 // once, and reports how many jobs were enqueued. A paused definition is passed
 // over and its next_run_at left where the pause found it; ResumePeriodic moves
-// it past now.
+// it past now. Now is read once for the tick: on PostgreSQL the database's
+// now(), unless the context carries a clock (clock.WithClock), and on SQLite
+// the process's clock.
 func (s *Scheduler) Tick(ctx context.Context) (int, error) {
-	now := clock.ClockFrom(ctx).Now(ctx)
-
 	ex := withSQLiteTimes(s.db)
+	// One now for the whole tick: on PostgreSQL the database's, so whether a
+	// definition is due, its buckets and its next fire follow the database's
+	// clock and not this process's.
+	ctx, now, err := pinNow(ctx, ex)
+	if err != nil {
+		return 0, fmt.Errorf("jobs: load due periodics: %w", err)
+	}
 	defs, err := queryPeriodics(ctx, ex, duePeriodicsSQL, true, now)
 	if err != nil {
 		return 0, fmt.Errorf("jobs: load due periodics: %w", err)
@@ -784,7 +795,10 @@ const duePeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ` +
 // process.
 //
 // It runs through the configured Driver, so a host that wrapped its Driver
-// observes the sweep exactly as it observes a claim or a finalize.
+// observes the sweep exactly as it observes a claim or a finalize. A lease is
+// expired by the clock that set it: with a built-in driver on PostgreSQL, the
+// database's now() (see Driver), so a scheduler whose clock runs ahead of the
+// runners' never reclaims a lease they are still renewing.
 //
 // The pass is timed and reported through the configured Observer: OnSweep fires
 // after every pass, carrying the duration, the reclaimed and discarded counts,
@@ -794,10 +808,12 @@ const duePeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ` +
 // (see SweepEvent.Jobs), and so does the Client whose InsertHook stamps the
 // barrier continuations a discard fires.
 func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
-	start := clock.ClockFrom(ctx).Now(ctx)
+	start := processNow(ctx)
 	reportCtx, report := withSweepReport(ctx)
-	n, err := s.driver.Sweep(withInsertClient(reportCtx, s.client), start)
-	duration := clock.ClockFrom(ctx).Now(ctx).Sub(start)
+	// The call is marked, so on PostgreSQL a built-in driver judges expiry, and
+	// stamps the reclaim, by the database's now() rather than start.
+	n, err := s.driver.Sweep(withRuntimeCall(withInsertClient(reportCtx, s.client), &runtimeCall{}), start)
+	duration := processNow(ctx).Sub(start)
 	jobs := report.list()
 	discarded := 0
 	for i := range jobs {
@@ -828,8 +844,13 @@ func (s *Scheduler) PruneRetention(ctx context.Context) (int64, error) {
 	}
 	opts := s.retentionOpts
 	opts.HoldForStatsRollup = opts.HoldForStatsRollup || s.statsInterval > 0
-	cutoff := clock.ClockFrom(ctx).Now(ctx).Add(-s.retentionMaxAge)
-	return DeleteFinishedJobsWithOptions(ctx, s.db, cutoff, opts)
+	// The cutoffs count back from the database's now on PostgreSQL, read once
+	// for the pass and its rules.
+	ctx, now, err := pinNow(ctx, s.db)
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: delete finished jobs: %w", err)
+	}
+	return DeleteFinishedJobsWithOptions(ctx, s.db, now.Add(-s.retentionMaxAge), opts)
 }
 
 // prunedOnItsCeiling reports whether a pass that deleted n rows used every

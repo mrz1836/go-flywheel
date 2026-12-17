@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ctxutil"
 	"github.com/mrz1836/go-foundation/ids"
 )
@@ -185,14 +184,19 @@ func (c *Client) insertOn(
 	if err != nil {
 		return "", false, fmt.Errorf("jobs: insert: %w", err)
 	}
-	row := buildRow(ctx, kind, payload, opts)
+	now := clockOf(ctx, ex)
+	row := buildRow(now, kind, payload, opts)
 	st.apply(&row)
 	if err := completeRow(&row); err != nil {
 		return "", false, fmt.Errorf("jobs: insert: %w", err)
 	}
 
+	query := insertJobSQL
+	if now.postgres {
+		query = insertJobPostgresSQL
+	}
 	var got string
-	err = ex.QueryRow(ctx, insertJobSQL, insertArgs(&row)...).Scan(&got)
+	err = ex.QueryRow(ctx, query, insertArgsOn(&row, now)...).Scan(&got)
 	switch {
 	case err == nil:
 		return got, false, nil
@@ -211,11 +215,27 @@ const insertJobColumns = `id, created_at, updated_at, metadata, kind, queue, arg
 // one row binds.
 const insertJobColumnCount = 18
 
-// insertJobSQL is the one statement a single insert runs.
-var insertJobSQL = insertJobsSQL(1)
+// insertJobSQL is the one statement a single insert runs on SQLite, and
+// insertJobPostgresSQL the one it runs on PostgreSQL.
+var (
+	insertJobSQL         = insertJobsSQL(1, DialectSQLite)
+	insertJobPostgresSQL = insertJobsSQL(1, DialectPostgres)
+)
 
-// insertJobsSQL is the statement that inserts n jobs: one VALUES tuple per row,
-// numbered $1 onward in insertArgs' order, row after row.
+// Where the job's times sit in insertJobColumns, from zero: on PostgreSQL each
+// is written COALESCE($n::timestamptz, now()), so a NULL is the database's now.
+const (
+	insertCreatedAtColumn   = 1
+	insertUpdatedAtColumn   = 2
+	insertScheduledAtColumn = 12
+)
+
+// insertJobsSQL is the statement that inserts n jobs on dialect d: one VALUES
+// tuple per row, numbered $1 onward in insertArgs' order, row after row. On
+// PostgreSQL a row's created_at, updated_at and scheduled_at are each
+// COALESCE($n::timestamptz, now()): a value insertArgsOn binds NULL is the
+// database's now(), the transaction's start, so rows written in a caller's
+// transaction are stamped as the caller's own rows are.
 //
 // The conflict clause is targetless because both unique indexes are partial, and
 // a bare-column conflict target cannot name a partial index's arbiter; a
@@ -223,7 +243,7 @@ var insertJobSQL = insertJobsSQL(1)
 // row that repeats the key of one earlier in the same statement. RETURNING id
 // then returns exactly the rows that landed: a skipped row returns nothing. Both
 // PostgreSQL and SQLite (3.35 or later) render it.
-func insertJobsSQL(n int) string {
+func insertJobsSQL(n int, d Dialect) string {
 	const head = `INSERT INTO jobs (` + insertJobColumns + `) VALUES `
 	const tail = ` ON CONFLICT DO NOTHING RETURNING id`
 	var b strings.Builder
@@ -240,8 +260,16 @@ func insertJobsSQL(n int) string {
 				b.WriteString(", ")
 			}
 			p++
+			stamped := d == DialectPostgres &&
+				(c == insertCreatedAtColumn || c == insertUpdatedAtColumn || c == insertScheduledAtColumn)
+			if stamped {
+				b.WriteString("COALESCE(")
+			}
 			b.WriteByte('$')
 			b.WriteString(strconv.Itoa(p))
+			if stamped {
+				b.WriteString("::timestamptz, now())")
+			}
 		}
 		b.WriteByte(')')
 	}
@@ -258,6 +286,22 @@ func insertArgs(row *jobRow) []any {
 		row.Priority, row.State, row.Attempt, row.MaxAttempts, row.TimeoutMs, row.ScheduledAt,
 		row.UniqueKey, row.UniqueActiveKey, row.ParentJobID, row.ExecutorClass, string(row.Tags),
 	}
+}
+
+// insertArgsOn is insertArgs for an insert stamped by now: when the database
+// decides, a zero created_at, updated_at or scheduled_at binds NULL, which
+// insertJobsSQL writes as the database's now(); every value is otherwise as
+// insertArgs binds it.
+func insertArgsOn(row *jobRow, now dbClock) []any {
+	args := insertArgs(row)
+	if now.server {
+		for _, c := range []int{insertCreatedAtColumn, insertUpdatedAtColumn, insertScheduledAtColumn} {
+			if t, ok := args[c].(time.Time); ok && t.IsZero() {
+				args[c] = nil
+			}
+		}
+	}
+	return args
 }
 
 // completeRow applies the defaults and validation buildRow leaves to the insert:
@@ -421,27 +465,30 @@ func (c *Client) stampFor(ctx context.Context, kind string, opts InsertOpts, ori
 }
 
 // buildRow constructs the jobs row for one enqueue from kind, payload, and opts:
-// it reads the context clock, applies the producer defaults, and sets the four
+// it stamps the row with now, applies the producer defaults, and sets the four
 // optional columns (schedule, unique key, unique-active key, timeout). Its tags
 // and metadata are the stamp's (stampFor, then stamp.apply); a row inserted
 // without one takes the columns' defaults, [] and {}.
 //
+// When the database decides, the row's created_at, updated_at and (without
+// opts.ScheduleAt) scheduled_at are left zero for the insert to stamp with the
+// database's now() (insertArgsOn); otherwise they are now's reading.
+//
 // It is a free function and never reads opts.Exec — picking the executor is the
 // caller's job — so the single insert and the bulk InsertMany path share one row
 // builder and land byte-identical rows.
-func buildRow(ctx context.Context, kind string, payload []byte, opts InsertOpts) jobRow {
-	now := clock.ClockFrom(ctx).Now(ctx)
+func buildRow(now dbClock, kind string, payload []byte, opts InsertOpts) jobRow {
 	row := jobRow{
 		ID:            ids.NewID(),
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		CreatedAt:     now.stamp(),
+		UpdatedAt:     now.stamp(),
 		Kind:          kind,
 		Queue:         orString(opts.Queue, defaultQueue),
 		Args:          jsonText(payload),
 		Priority:      orInt(opts.Priority, defaultPriority),
 		State:         string(StateAvailable),
 		MaxAttempts:   orInt(opts.MaxAttempts, defaultMaxAttempts),
-		ScheduledAt:   now,
+		ScheduledAt:   now.stamp(),
 		ParentJobID:   opts.Parent,
 		ExecutorClass: string(opts.ExecutorClass),
 	}

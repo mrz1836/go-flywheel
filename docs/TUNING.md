@@ -298,9 +298,11 @@ The numbers, and the reads each index serves, are in
 - **Interval: a minute is right for almost everyone.** A pass with nothing to roll is two primary-key
   probes; a pass that closes an hour costs one indexed read of that hour's runs — 15 ms at 1.4k runs,
   263 ms at 100k. A longer interval only delays when a closed hour becomes visible.
-- **Grace (`StatsRollupGrace`, 5m): the clock skew you tolerate.** A run finalized after its hour closed is
-  missed until `RebuildStats` covers the hour. Raise it if your nodes' clocks drift further than five
-  minutes; lowering it buys nothing but fresher hours.
+- **Grace (`StatsRollupGrace`, 5m): how late a finish may commit.** A run finalized after its hour closed is
+  missed until `RebuildStats` covers the hour. On PostgreSQL a run's finish and the rollup's hours are both
+  the database's clock, so the grace only has to cover a finalize that commits late, and clock skew between
+  your nodes plays no part. On SQLite, one host, the process's clock times both. Lowering it buys nothing
+  but fresher hours.
 - **`StatsMaxHoursPerPass` (24): the catch-up duty cycle.** Only hours with runs count against it. A first
   pass over a long history, or a catch-up after downtime, spreads across ticks at this many hours each; a
   month at a million runs rolls from scratch in under ten seconds in one `RebuildStats`, so raise it (or

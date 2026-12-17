@@ -27,6 +27,20 @@ last (`attempt >= max_attempts`), the sweep discards the job instead, so a job t
 every attempt ends after `max_attempts` crashes rather than looping. With `DriverOpts.MaxCrashes` set, it
 also discards a job on its `MaxCrashes`-th crash, counted over the job's life, whatever attempts remain.
 
+**One clock decides when a job is due and when a lease expires: on PostgreSQL, the database's.** Every
+time the runtime writes or compares is the database's `now()`: a job's creation and default due time, the
+claim's due check and lease, a renewal, a retry's or a snooze's due time (its delay added to `now()`), the
+sweep's expiry cutoff, a periodic's due check and next fire, the retention cutoffs, the database limiter's
+refills and holds, a node's heartbeat, and the flags and ages the reads report. A host whose clock is off
+therefore cannot claim a job before it is due, nor reclaim a lease another host is still renewing. An
+attempt's duration and its execution timeout are measured on the worker's own monotonic clock, since they
+time the work. Inside your transaction, an insert's `now()` is your transaction's. A clock attached to the
+context with `clock.WithClock` still decides every one of these times, as a test that freezes time
+expects. SQLite runs on one host and keeps that host's clock. Two consequences for your own code: an
+`InsertOpts.ScheduleAt` you compute from your application's clock carries that clock's error, and your own
+SQL that compares go-flywheel's timestamps with your application's clock sees whatever skew your hosts
+have.
+
 **A fence bounds a finalize: only the attempt holding the current claim advances the job's state.** Each
 claim mints a lease token, and the finalize's state update is scoped to the job and that token:
 `id = $1 AND state = 'running' AND lease_token = $2 AND deleted_at IS NULL`. If the job was reclaimed
@@ -209,6 +223,7 @@ reads answer differently from PostgreSQL's.
 
 | Where | PostgreSQL | SQLite |
 |---|---|---|
+| Whose clock stamps and compares times | the database's `now()` | the process's clock: SQLite runs on one host |
 | `JobQuery.ArgsContains`, `JobQuery.MetadataContains` | match with `@>` | refused: `QueryJobs` and `CountJobs` return `ErrUnsupportedDialect` (after the same field checks, so a bad filter is a `*ValidationError` on both) |
 | `JobQuery.ErrorContains` | matches the latest attempt's error message with `ILIKE`, inside a created window of at most `MaxContainmentWindow` | refused the same way: `ErrUnsupportedDialect`, after the window checks |
 | A capped count (`CountJobs` past its cap) | `Estimate` is the planner's estimate of the full count | `Estimate` is 0 |

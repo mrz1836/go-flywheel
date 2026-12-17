@@ -51,7 +51,7 @@ func TestInsertRowsAreByteIdentical(t *testing.T) {
 			c := NewClient(db)
 			st, err := c.stampFor(ctx, "same.kind", opts, insertOrigin{source: InsertSourceClient})
 			require.NoError(t, err)
-			old := buildRow(ctx, "same.kind", []byte(`{"n":1}`), opts)
+			old := buildRow(processClock(ctx), "same.kind", []byte(`{"n":1}`), opts)
 			st.apply(&old)
 			old.UniqueKey, old.UniqueActiveKey = suffixed(old.UniqueKey, "-old"), suffixed(old.UniqueActiveKey, "-old")
 			require.NoError(t, createJob(ctx, db, &old))

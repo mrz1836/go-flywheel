@@ -36,7 +36,11 @@ func newNodesCmd(configPath *string) *cobra.Command {
 
 			var p flywheel.ListNodesParams
 			if stoppedSince > 0 {
-				p.StoppedSince = time.Now().Add(-stoppedSince)
+				now, err := databaseNow(cmd.Context(), db.ex)
+				if err != nil {
+					return err
+				}
+				p.StoppedSince = now.Add(-stoppedSince)
 			}
 			nodes, err := flywheel.ListNodes(cmd.Context(), db.ex, p)
 			if err != nil {

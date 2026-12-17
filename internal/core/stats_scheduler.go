@@ -6,8 +6,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // anomalyRecencyWindow bounds which newly rolled hours the anomaly log
@@ -163,7 +161,14 @@ func (s *Scheduler) RollupStats(ctx context.Context) (RollupResult, error) {
 	if cfg.retention <= 0 {
 		cfg.retention = defaultStatsRetention
 	}
-	res, err := rollupPass(ctx, s.db, clock.ClockFrom(ctx).Now(ctx), cfg)
+	// The hours a pass may close count back from the database's now on
+	// PostgreSQL, read once, unless the context carries a clock: a scheduler
+	// whose clock runs ahead never closes an hour the database is still in.
+	ctx, now, err := pinNow(ctx, s.db)
+	if err != nil {
+		return RollupResult{}, fmt.Errorf("jobs: stats rollup: %w", err)
+	}
+	res, err := rollupPass(ctx, s.db, now, cfg)
 	if err != nil {
 		return res, fmt.Errorf("jobs: stats rollup: %w", err)
 	}
@@ -280,7 +285,7 @@ func (s *Scheduler) countSlowRunning(ctx context.Context) int {
 // anomaly's onset. Each hour is rolled once, so each (kind, signal, hour) is
 // evaluated once, which is what deduplicates the warnings.
 func (s *Scheduler) logAnomalies(ctx context.Context, rolled []time.Time) {
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	for _, hour := range rolled {
 		if now.Sub(hour.Add(time.Hour)) > anomalyRecencyWindow {
 			continue

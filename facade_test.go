@@ -21,6 +21,12 @@ import (
 var facadeExempt = map[string]string{
 	"WithSQLiteTimes": "makes an executor bind times as text on SQLite, for go-flywheel's own packages that " +
 		"run statements outside the core, such as the node registry; every public entry point already applies it",
+	"ProcessNow": "reads the process's clock as the core does, for go-flywheel's own packages outside the core, " +
+		"such as the node registry",
+	"NowSQL": "writes now into a statement as the core does, the database's on PostgreSQL, for go-flywheel's own " +
+		"packages outside the core, such as the node registry",
+	"DatabaseNow": "reads now as the core does, the database's on PostgreSQL, for go-flywheel's own packages " +
+		"outside the core, such as the node registry",
 }
 
 // exportedDecls returns the exported top-level names declared in dir's non-test

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
 )
 
@@ -59,7 +58,9 @@ func (d *postgresDriver) Sweep(ctx context.Context, now time.Time) (int, error) 
 // updates.
 //
 // The lease is expired when leased_until is before cutoff, which is now less
-// DriverOpts.ReclaimGrace; now stamps finalized_at and updated_at.
+// DriverOpts.ReclaimGrace; now stamps finalized_at and updated_at. When the
+// Scheduler swept (callClock), the database's clock stands in for now, and the
+// cutoff is its now() less the grace.
 //
 // The crash count is in the statement only when there is a budget, so the
 // default sweep reads no run before it updates the stubs. When it is there it
@@ -67,21 +68,23 @@ func (d *postgresDriver) Sweep(ctx context.Context, now time.Time) (int, error) 
 // SKIP LOCKED takes covers the jobs rows alone.
 //
 // It is one statement on ex, the batch's transaction. The budget, the cutoff
-// and the limit bind in the order they appear, and now binds once for both of
-// its uses. The predicate carries deleted_at IS NULL, as SQLite's does: plain
+// and the limit bind in the order they appear, and now's placeholder is written
+// for both of its uses. The predicate carries deleted_at IS NULL, as SQLite's does: plain
 // SQL inherits no soft-delete scope, and without it the sweep would reclaim
 // soft-deleted running jobs. RETURNING's columns are read by position into a
 // reclaimRow.
 func (d *postgresDriver) reclaimExpired(
 	ctx context.Context, ex Executor, now, cutoff time.Time, limit int,
 ) ([]reclaimedJob, error) {
+	c := callClock(ctx, ex, now)
 	var a sqlArgs
 	spent := "attempt >= max_attempts"
 	if maxCrashes := d.opts.MaxCrashes; maxCrashes > 0 {
 		spent = "(attempt >= max_attempts OR 1 + (SELECT count(*) FROM job_runs r " +
 			"WHERE r.job_id = jobs.id AND " + crashedRunCondition + ") >= " + a.bind(maxCrashes) + ")"
 	}
-	expiredBefore, batch, at := a.bind(cutoff), a.bind(limit), a.bind(now)
+	expiredBefore := a.nowPlusOr(c, -d.opts.reclaimGrace(), cutoff)
+	batch, at := a.bind(limit), a.now(c)
 	sql := fmt.Sprintf(`
 WITH expired AS (
     SELECT id, leased_until, %[1]s AS spent FROM jobs
@@ -129,28 +132,34 @@ RETURNING jobs.id, jobs.state, jobs.kind, jobs.queue, jobs.attempt, jobs.max_att
 //	WITH claimed AS (
 //	    SELECT id FROM jobs
 //	    WHERE state IN ('available', 'retryable', 'scheduled') AND deleted_at IS NULL
-//	      AND scheduled_at <= $1 AND queue IN ($2,…) [AND (executor_class = $n OR executor_class = '')]
+//	      AND scheduled_at <= COALESCE($1::timestamptz, now()) AND queue IN ($2,…)
+//	      [AND (executor_class = $n OR executor_class = '')]
 //	    ORDER BY priority, scheduled_at LIMIT $n FOR UPDATE SKIP LOCKED)
-//	UPDATE jobs SET state = 'running', attempt = attempt + 1, leased_until = $n, lease_token = $n, updated_at = $1
+//	UPDATE jobs SET state = 'running', attempt = attempt + 1,
+//	    leased_until = COALESCE($n::timestamptz, now() + $n::bigint * interval '1 microsecond'),
+//	    lease_token = $n, updated_at = COALESCE($1::timestamptz, now())
 //	FROM claimed WHERE jobs.id = claimed.id RETURNING <claimedColumns>
 //
-// The queues bind one placeholder each, which is what lets the planner walk
-// jobs_ready (docs/DATABASE.md), and the call's clock reading binds once, as
-// $1, for both of its uses. The class predicate keeps its OR spelling, which the claim-plan tool
-// rewrites to compare it with an IN.
+// The database's clock decides when a job is due and when its lease ends: $1
+// and the lease's expiry bind NULL, unless the context carries a clock of its
+// own, whose reading they bind instead (dbClock). The queues bind one
+// placeholder each, which is what lets the planner walk jobs_ready
+// (docs/DATABASE.md), and now's placeholder is written for both of its uses.
+// The class predicate keeps its OR spelling, which the claim-plan tool rewrites
+// to compare it with an IN.
 func (d *postgresDriver) Dequeue(
 	ctx context.Context, queues []string, class ExecutorClass, claimAny bool, limit int, lease time.Duration,
 ) ([]RawJob, error) {
 	if limit <= 0 || len(queues) == 0 {
 		return nil, nil
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	c := clockOf(ctx, d.db)
 	// One token per claim call, stamped on every row in the batch. See
 	// RawJob.LeaseToken for why per-row generation would buy nothing.
 	token := ids.NewID()
 
 	var a sqlArgs
-	at := a.bind(now)
+	at := a.now(c)
 	queueIn := a.bindList(queues)
 	classFilter := ""
 	if !claimAny {
@@ -172,7 +181,7 @@ UPDATE jobs
 SET state = 'running', attempt = attempt + 1, leased_until = %[5]s, lease_token = %[6]s, updated_at = %[1]s
 FROM claimed
 WHERE jobs.id = claimed.id
-RETURNING %[7]s`, at, queueIn, classFilter, a.bind(limit), a.bind(now.Add(lease)), a.bind(token), claimedColumns)
+RETURNING %[7]s`, at, queueIn, classFilter, a.bind(limit), a.nowPlus(c, lease), a.bind(token), claimedColumns)
 
 	ex := withSQLiteTimes(d.db)
 	rows, err := ex.Query(ctx, sql, a.vals...)

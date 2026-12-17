@@ -7,8 +7,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // BulkAction is what BulkJobs does to each job its spec selects. Each action
@@ -271,7 +269,8 @@ type bulkRun struct {
 	next int
 	// sources is the states the action changes a job from.
 	sources []string
-	// now is the call's clock reading, which a retry's due times count from.
+	// now is the call's clock reading, which a retry's due times count from: the
+	// database's when it decides, read once for the whole run.
 	now time.Time
 
 	result BulkResult
@@ -362,10 +361,14 @@ func (r *bulkRun) walk(ctx context.Context, db, ex Executor) (BulkResult, error)
 		Skipped: map[BulkSkipReason]int64{}, ByState: map[JobState]int64{}, ByKind: map[string]int64{},
 	}
 	r.cursor = r.spec.After
-	r.now = clock.ClockFrom(ctx).Now(ctx)
 	if err := ctx.Err(); err != nil {
 		return r.stopped(err)
 	}
+	now, err := clockOf(ctx, ex).read(ctx, ex)
+	if err != nil {
+		return r.failed(err)
+	}
+	r.now = now
 	matched, err := r.countSelection(ctx, ex)
 	if err != nil {
 		return r.failed(fmt.Errorf("count the selection: %w", err))
@@ -682,7 +685,7 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 	if len(change) == 0 {
 		return out, nil
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := clockOf(ctx, ex)
 	moved, err := r.write(ctx, ex, change, ids, now)
 	if err != nil {
 		return bulkApplied{}, err
@@ -850,7 +853,7 @@ func (r *bulkRun) lockCandidates(ctx context.Context, ex Executor, ids []string)
 // available; a delete removes each job's finish-log entries, runs, and row, in
 // retention's order.
 func (r *bulkRun) write(
-	ctx context.Context, ex Executor, change []bulkCandidate, slots []string, now time.Time,
+	ctx context.Context, ex Executor, change []bulkCandidate, slots []string, now dbClock,
 ) ([]string, error) {
 	ids := make([]string, len(change))
 	for i, c := range change {
@@ -879,7 +882,7 @@ func (r *bulkRun) write(
 // updates is the column map the action writes at now, the single-job
 // control's, with a retry's and a reschedule's due times placed across slots
 // by scheduledAtValue: job k of the batch lands at the run's index passed+k.
-func (r *bulkRun) updates(slots []string, now time.Time) map[string]any {
+func (r *bulkRun) updates(slots []string, now dbClock) map[string]any {
 	due := func(base time.Time) any {
 		return scheduledAtValue(slots, base, r.spec.Stagger, int(r.result.Matched), r.passed)
 	}
@@ -887,18 +890,18 @@ func (r *bulkRun) updates(slots []string, now time.Time) map[string]any {
 	case BulkCancel:
 		return map[string]any{
 			"state": string(StateCancelled), "leased_until": nil, "lease_token": nil,
-			"finalized_at": now, "updated_at": now,
+			"finalized_at": now.value(), "updated_at": now.value(),
 		}
 	case BulkRetry:
 		upd := retryUpdates(now, r.retry())
 		upd["scheduled_at"] = due(r.base())
 		return upd
 	case BulkReschedule:
-		return map[string]any{"scheduled_at": due(r.base()), "updated_at": now}
+		return map[string]any{"scheduled_at": due(r.base()), "updated_at": now.value()}
 	case BulkPause:
-		return map[string]any{"state": string(StatePaused), "updated_at": now}
+		return map[string]any{"state": string(StatePaused), "updated_at": now.value()}
 	default: // BulkResume
-		return map[string]any{"state": string(StateAvailable), "updated_at": now}
+		return map[string]any{"state": string(StateAvailable), "updated_at": now.value()}
 	}
 }
 

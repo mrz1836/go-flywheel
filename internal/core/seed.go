@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
 )
 
@@ -34,7 +33,9 @@ type RunSeed struct {
 	// Outcome is the recorded outcome. Defaults to OutcomeStarted, matching the
 	// stub the runtime writes before a worker body runs.
 	Outcome RunOutcome
-	// StartedAt defaults to the context clock's now.
+	// StartedAt defaults to now: the clock the context carries
+	// (clock.WithClock), else the database's now() on PostgreSQL and the
+	// process's clock on SQLite.
 	StartedAt time.Time
 	// FinishedAt, when set, also fills duration_ms.
 	FinishedAt *time.Time
@@ -67,7 +68,7 @@ type RunSeed struct {
 // JobID and ExecutorID are required and return a ValidationError (wrapping
 // ErrValidation) when empty. Everything else defaults: Outcome to
 // OutcomeStarted, the stub the runtime writes before a worker body runs, and
-// StartedAt to the context clock's now.
+// StartedAt to now, by the runtime's clock (RunSeed.StartedAt).
 //
 // It is the audit-side twin of Enqueue: same shape, same guarantees, and the
 // same mapping of a database rejection onto a sentinel. A (job_id, attempt)
@@ -106,7 +107,9 @@ func SeedRun(ctx context.Context, db Executor, seed RunSeed) (string, error) {
 
 	startedAt := seed.StartedAt
 	if startedAt.IsZero() {
-		startedAt = clock.ClockFrom(ctx).Now(ctx)
+		if startedAt, err = clockOf(ctx, target.ex).read(ctx, target.ex); err != nil {
+			return "", fmt.Errorf("flywheel: SeedRun: %w", err)
+		}
 	}
 	outcome := seed.Outcome
 	if outcome == "" {

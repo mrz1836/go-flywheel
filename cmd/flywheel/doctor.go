@@ -8,7 +8,6 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/spf13/cobra"
 )
 
@@ -336,7 +335,10 @@ func describeRollupSetting(interval time.Duration) string {
 // as Coverage.RolledThrough at the cost of one primary-key probe and a short raw
 // aggregate.
 func describeRollupLag(ctx context.Context, db flywheel.Executor) (string, error) {
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now, err := databaseNow(ctx, db)
+	if err != nil {
+		return "", err
+	}
 	res, err := flywheel.Stats(ctx, db, flywheel.StatsParams{From: now.Add(-time.Hour), To: now, MaxRawSpan: -1})
 	if err != nil {
 		return "", err

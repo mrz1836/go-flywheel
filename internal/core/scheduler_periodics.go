@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // defaultReconcileInterval is the cadence of the declared-periodic reconcile when
@@ -263,7 +261,10 @@ func (s *Scheduler) reconcilePeriodics(ctx context.Context, skip map[string]stru
 		exists[slug] = struct{}{}
 	}
 
-	now := clock.ClockFrom(ctx).Now(ctx)
+	// Now is read once, and only when something is missing: on PostgreSQL the
+	// database's, so every re-created definition's first fire counts from it.
+	var now time.Time
+	pinned := false
 	created := 0
 	var errs []error
 	for _, spec := range specs {
@@ -273,6 +274,12 @@ func (s *Scheduler) reconcilePeriodics(ctx context.Context, skip map[string]stru
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, fmt.Errorf("jobs: reconcile periodics: %w", err))
 			break
+		}
+		if !pinned {
+			if ctx, now, err = pinNow(ctx, ex); err != nil {
+				return created, fmt.Errorf("jobs: reconcile periodics: %w", err)
+			}
+			pinned = true
 		}
 		row, inserted, err := insertPeriodic(ctx, ex, spec, PeriodicDeclared, now)
 		if err != nil {

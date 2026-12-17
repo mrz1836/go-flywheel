@@ -8,8 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // KindRecord is one kind of the published catalog in the job_kinds table: the
@@ -111,7 +109,9 @@ func PublishKinds(ctx context.Context, db Executor, reg *Registry) error {
 // PublishKindsWithOptions upserts one job_kinds row per kind reg registers, in
 // one statement: a new kind is inserted, and a listed one takes the registry's
 // KindInfo, the publisher, and the publish time, keeping its first publish
-// time. The publish time is the context clock's, in UTC. It never deletes a
+// time. The publish time is now, in UTC: the database's on PostgreSQL, read
+// once, unless the context carries a clock, and the process's on SQLite. It
+// never deletes a
 // row, so a kind no release registers any more stays listed with an old
 // published_at, and an empty registry publishes nothing. The statement runs on
 // db's pool, committing on its own, or joins db's transaction when db is one.
@@ -131,7 +131,11 @@ func PublishKindsWithOptions(ctx context.Context, db Executor, reg *Registry, op
 	if len(kinds) == 0 {
 		return nil
 	}
-	now := clock.ClockFrom(ctx).Now(ctx).UTC()
+	now, err := clockOf(ctx, db).read(ctx, db)
+	if err != nil {
+		return fmt.Errorf("flywheel: PublishKinds: %w", err)
+	}
+	now = now.UTC()
 	publisher := opts.Publisher
 	if publisher == "" {
 		publisher = executorIdentity()
@@ -148,7 +152,7 @@ func PublishKindsWithOptions(ctx context.Context, db Executor, reg *Registry, op
 			k.Queue, k.Priority, k.MaxAttempts, timeoutMs, string(k.ExecutorClass), k.ValidatesArgs, k.CustomBackoff,
 			k.ClassifiesErrors, publisher, now, now)
 	}
-	_, err := withSQLiteTimes(db).Exec(ctx, publishKindsSQL(len(kinds)), args...)
+	_, err = withSQLiteTimes(db).Exec(ctx, publishKindsSQL(len(kinds)), args...)
 	if err != nil {
 		return fmt.Errorf("flywheel: PublishKinds: %w", err)
 	}

@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // defaultNodeStartsLimit is a ListNodeStarts page's size when its Limit is zero.
@@ -100,14 +98,17 @@ func ListNodeStarts(ctx context.Context, db Executor, p NodeStartsParams) (NodeS
 	case limit > MaxReadLimit:
 		limit = MaxReadLimit
 	}
-	until := p.Until
-	if until.IsZero() {
-		until = clock.ClockFrom(ctx).Now(ctx)
-	}
-
 	ex := withSQLiteTimes(db)
 	var a sqlArgs
-	query := "SELECT " + nodeStartColumns + " FROM job_nodes WHERE started_at < " + a.bind(until.UTC())
+	// A page without Until reads up to now: on PostgreSQL the database's,
+	// unless the context carries a clock.
+	var until string
+	if p.Until.IsZero() {
+		until = a.now(clockAt(ctx, ex, processNow(ctx).UTC()))
+	} else {
+		until = a.bind(p.Until.UTC())
+	}
+	query := "SELECT " + nodeStartColumns + " FROM job_nodes WHERE started_at < " + until
 	if !p.Since.IsZero() {
 		query += " AND started_at >= " + a.bind(p.Since.UTC())
 	}

@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // ErrNodeNotFound is returned by RequestDrain when no node that has not stopped
@@ -70,7 +68,9 @@ type NodeInfo struct {
 	// for a node that died without stopping.
 	StoppedAt *time.Time `json:"stopped_at,omitempty"`
 	// Stale reports a node that has not stopped and whose heartbeat is older
-	// than ListNodesParams.StaleAfter, by the context's clock.
+	// than ListNodesParams.StaleAfter, by the clock ListNodes reads: the
+	// database's on PostgreSQL, which stamped the heartbeat, unless the context
+	// carries a clock.
 	Stale bool `json:"stale"`
 	// Scheduler reports that the node runs a Scheduler.
 	Scheduler bool `json:"scheduler"`
@@ -106,7 +106,9 @@ type ListNodesParams struct {
 // ListNodes returns the registered nodes that have not stopped, then, with a
 // non-zero StoppedSince, those that stopped at or after it; each group newest
 // start first (then by id), at most Limit. A node is Stale when it has not
-// stopped and its heartbeat is older than StaleAfter by the context's clock.
+// stopped and its heartbeat is older than StaleAfter: by the clock the context
+// carries (clock.WithClock), else by the database's now() on PostgreSQL, read
+// once, and the process's on SQLite.
 //
 // It reads job_nodes alone, which holds one row per registering process
 // lifetime within node retention; the stale flag is computed from the rows it
@@ -127,8 +129,14 @@ func ListNodes(ctx context.Context, db Executor, p ListNodesParams) ([]NodeInfo,
 	if staleAfter <= 0 {
 		staleAfter = defaultNodeStaleAfter
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
 	ex := withSQLiteTimes(db)
+	// Staleness is judged against the database's now on PostgreSQL, read once,
+	// unless the context carries a clock: a reader on a host whose clock is off
+	// then reports what every other reader does.
+	now, err := clockOf(ctx, ex).read(ctx, ex)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: ListNodes: %w", err)
+	}
 
 	var a sqlArgs
 	query := "SELECT " + jobNodeColumns + " FROM job_nodes WHERE stopped_at IS NULL"
@@ -268,8 +276,9 @@ func RequestDrain(ctx context.Context, db Executor, nodeID string) error {
 		return newValidationError("node_id", "is required")
 	}
 	err = inTx(ctx, db, func(ex Executor) error {
-		now := clock.ClockFrom(ctx).Now(ctx).UTC()
-		changed, err := ex.Exec(ctx, requestDrainSQL, now, nodeID)
+		now := clockAt(ctx, ex, processNow(ctx).UTC())
+		var a sqlArgs
+		changed, err := ex.Exec(ctx, fmt.Sprintf(requestDrainSQL, a.now(now), a.bind(nodeID)), a.vals...)
 		if err != nil {
 			return err
 		}
@@ -302,8 +311,8 @@ func RequestDrain(ctx context.Context, db Executor, nodeID string) error {
 // The statements of a drain request. job_nodes has no soft delete.
 const (
 	// requestDrainSQL stamps a running node's drain request, unless it has one.
-	requestDrainSQL = `UPDATE job_nodes SET drain_requested_at = $1 ` +
-		`WHERE id = $2 AND stopped_at IS NULL AND drain_requested_at IS NULL`
+	requestDrainSQL = `UPDATE job_nodes SET drain_requested_at = %s ` +
+		`WHERE id = %s AND stopped_at IS NULL AND drain_requested_at IS NULL`
 	// drainedNodeSQL reads whether a node a drain request changed nothing on
 	// has stopped.
 	drainedNodeSQL = `SELECT id, stopped_at FROM job_nodes WHERE id = $1 LIMIT 1`

@@ -10,8 +10,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // The bounds of one attempt's captured run log (RunLogCapture).
@@ -91,8 +89,9 @@ type runLogBuffer struct {
 	runID, jobID       string
 	minLevel           slog.Level
 	maxLines, maxBytes int
-	// clock stamps a record that carries no time of its own.
-	clock clock.Clock
+	// now stamps a record that carries no time of its own: the process's
+	// reading of now on the attempt's context.
+	now func() time.Time
 
 	// encMu serializes the attribute encoders, which all write into scratch.
 	encMu   sync.Mutex
@@ -107,12 +106,12 @@ type runLogBuffer struct {
 }
 
 // newRunLogBuffer returns an empty buffer for one attempt, bounded by c, with
-// ctx's clock.
+// ctx's clock (processNow).
 func newRunLogBuffer(ctx context.Context, c RunLogCapture, jobID, runID string) *runLogBuffer {
 	return &runLogBuffer{
 		runID: runID, jobID: jobID, minLevel: c.MinLevel,
 		maxLines: c.lines(), maxBytes: c.bytes(),
-		clock: clock.ClockFrom(ctx),
+		now: func() time.Time { return processNow(ctx) },
 	}
 }
 
@@ -155,7 +154,7 @@ func (b *runLogBuffer) capture(ctx context.Context, enc slog.Handler, r slog.Rec
 	}
 	at := r.Time
 	if at.IsZero() {
-		at = b.clock.Now(ctx)
+		at = b.now()
 	}
 	b.add(r.Level, r.Message, b.encode(ctx, enc, r), at.UTC())
 }
@@ -232,7 +231,7 @@ func (b *runLogBuffer) flush(ctx context.Context, db Executor, logger *slog.Logg
 	if final && b.dropped > 0 {
 		b.nextSeq++
 		rows = append(rows, jobRunLogRow{
-			RunID: b.runID, Seq: b.nextSeq, JobID: b.jobID, LoggedAt: b.clock.Now(ctx).UTC(),
+			RunID: b.runID, Seq: b.nextSeq, JobID: b.jobID, LoggedAt: b.now().UTC(),
 			Level: int64(slog.LevelWarn), Message: runLogTruncated,
 			Attrs: jsonText(fmt.Sprintf(`{"dropped_lines":%d}`, b.dropped)),
 		})

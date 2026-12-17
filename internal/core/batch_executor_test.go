@@ -219,7 +219,7 @@ func TestInsertArgsFitTheChunkCeiling(t *testing.T) {
 	t.Parallel()
 	later := time.Now().Add(time.Hour)
 	parent := "parent"
-	row := buildRow(context.Background(), "k", []byte(`{}`), InsertOpts{
+	row := buildRow(processClock(context.Background()), "k", []byte(`{}`), InsertOpts{
 		Queue: "q", Priority: 1, MaxAttempts: 2, Timeout: time.Second, ExecutorClass: "x",
 		ScheduleAt: &later, Parent: &parent, UniqueKey: "uk", UniqueActiveKey: "uak",
 	})

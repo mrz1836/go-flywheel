@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ctxutil"
 	"github.com/mrz1836/go-foundation/ids"
 )
@@ -154,6 +153,11 @@ type RunnerConfig struct {
 	// a crashed executor's job stays stranded before the sweep reclaims it — not
 	// a ceiling on how long a worker may take. Size it to how quickly you want a
 	// crash noticed. DefaultTimeout is what bounds a hung run.
+	//
+	// On PostgreSQL a lease runs from the database's now(), and the sweep judges
+	// it expired by the same clock, so clock skew between the runner and the
+	// scheduler neither shortens nor stretches it. On SQLite, which runs on one
+	// host, the process's clock times both.
 	LeaseDuration time.Duration
 	// HeartbeatInterval is how often a running job's lease is renewed. Zero (the
 	// default) derives it from LeaseDuration, renewing at one third of it, so two
@@ -369,7 +373,10 @@ type LeaseRenewal struct {
 	// RenewedAt is when the renewal was applied; ExpiresAt is the lease's new
 	// expiry. A host extending its own resource wants ExpiresAt, not an
 	// interval — the runtime renews to an absolute time so a stalled heartbeat
-	// cannot bank an ever-growing lease.
+	// cannot bank an ever-growing lease. With a built-in driver on PostgreSQL
+	// both are the database's: the now() the renewal was stamped with, and that
+	// plus the lease, as the job's row holds them. Elsewhere they are the
+	// runner's clock.
 	RenewedAt time.Time
 	ExpiresAt time.Time
 }
@@ -872,10 +879,11 @@ func (r *Runner) Run(ctx context.Context) error { return r.run(ctx, false) }
 // RunnerConfig.UnknownKindGrace has passed since its enqueue: it is deferred,
 // not discarded, for a runner that does register it. A queue holding one keeps
 // RunUntilIdle polling that long, fifteen minutes at the default. The window is
-// read from the context's clock, so it is only the clock moving that ends it:
-// under a frozen clock (a clock.FixedClock) a deferred job never ages, and
-// RunUntilIdle polls until ctx is done. A test that enqueues a kind it
-// deliberately leaves unregistered sets UnknownKindGrace negative.
+// measured by the runtime's clock (the database's on PostgreSQL, unless the
+// context carries a clock), so it is only the clock moving that ends it: under
+// a frozen clock attached to the context (a clock.FixedClock) a deferred job
+// never ages, and RunUntilIdle polls until ctx is done. A test that enqueues a
+// kind it deliberately leaves unregistered sets UnknownKindGrace negative.
 func (r *Runner) RunUntilIdle(ctx context.Context) error { return r.run(ctx, true) }
 
 // run is the dispatch loop both entry points share. The untilIdle flag selects
@@ -1251,7 +1259,7 @@ func (s *starvationTracker) denied(ctx context.Context, r *Runner) {
 		s.firstDeniedAt = time.Time{}
 		return
 	}
-	now := clock.ClockFrom(ctx).Now(ctx)
+	now := processNow(ctx)
 	if s.firstDeniedAt.IsZero() {
 		s.firstDeniedAt = now
 		return
@@ -1451,11 +1459,11 @@ func (r *Runner) claimAndDispatch(ctx context.Context, queues []string, reserved
 		r.releasePermits(ctx, grant, grant.N)
 		return 0, nil
 	}
-	claimStart := clock.ClockFrom(ctx).Now(ctx)
+	claimStart := processNow(ctx)
 	batch, err := r.cfg.Driver.Dequeue(
 		ctx, queues, r.cfg.ExecutorClass, r.cfg.ClaimAnyClass, reserved, r.cfg.LeaseDuration,
 	)
-	claimDuration := clock.ClockFrom(ctx).Now(ctx).Sub(claimStart)
+	claimDuration := processNow(ctx).Sub(claimStart)
 	if err != nil {
 		r.pool.release(reserved)
 		r.releasePermits(ctx, grant, grant.N)
@@ -1541,19 +1549,33 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	defer releasePermit()
 
 	runID := ids.NewID()
-	startedAt := clock.ClockFrom(ctx).Now(ctx)
+	// The stub's call is marked, so on PostgreSQL a built-in driver stamps the
+	// database's now() in place of startedAt, and hands back what it stored: the
+	// attempt's wait is then measured on one clock. startedAt stays the
+	// process's monotonic reading, which times the attempt.
+	stub := &runtimeCall{}
+	startedAt := processNow(ctx)
 
 	if err := r.cfg.Driver.InsertRunStub(
-		ctx, runID, raw, startedAt, r.cfg.ExecutorClass, r.executorID,
+		withRuntimeCall(ctx, stub), runID, raw, startedAt, r.cfg.ExecutorClass, r.executorID,
 	); err != nil {
 		return err
+	}
+	at := attemptTimes{started: startedAt, startedOn: startedAt}
+	at.queueWait, _ = queueWaitOf(raw.ScheduledAt, startedAt)
+	if stub.server {
+		at.startedOn, at.startedByDatabase = stub.at, true
+		at.queueWait = 0
+		if stub.queueWaitMs != nil {
+			at.queueWait = time.Duration(*stub.queueWaitMs) * time.Millisecond
+		}
 	}
 
 	jobEv := JobEvent{JobID: raw.ID, RunID: runID, Kind: raw.Kind, Queue: raw.Queue, Attempt: raw.Attempt}
 
 	entry, known := r.cfg.Registry.lookup(raw.Kind)
 	if !known {
-		return r.finalizeUnknownKind(ctx, raw, runID, jobEv, startedAt)
+		return r.finalizeUnknownKind(ctx, raw, runID, jobEv, at)
 	}
 
 	// The attempt's fields, under the keys the slog observer's own lines use, so
@@ -1580,7 +1602,6 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	// The worker's progress reports reach the heartbeat through the sink, which
 	// the Job carries for SetProgress, and its captured lines through the buffer.
 	hooks := attemptHooks{progress: newProgressSink(), logs: runLogs}
-	queueWait, _ := queueWaitOf(raw.ScheduledAt, startedAt)
 	in := dispatchInput{
 		ID:          raw.ID,
 		Kind:        raw.Kind,
@@ -1592,7 +1613,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 		EnqueuedAt:  raw.CreatedAt,
 		Tags:        raw.Tags,
 		Metadata:    raw.Metadata,
-		QueueWait:   queueWait,
+		QueueWait:   at.queueWait,
 		Logger:      logger,
 		RunID:       runID,
 		Progress:    hooks.progress,
@@ -1633,7 +1654,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	}
 
 	result, workErr := r.runWork(workCtx, entry, in)
-	finishedAt := clock.ClockFrom(ctx).Now(ctx)
+	at.finished = processNow(ctx)
 
 	result, finalErr := r.settle(workCtx, entry, raw, result, workErr)
 	// Finalize first, then report what was actually persisted. Emitting the
@@ -1647,15 +1668,51 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	// the Driver interface. Only this context carries the Client: the worker's
 	// never does.
 	finalizeCtx := withInsertClient(withKindRegistry(ctx, r.cfg.Registry), r.cfg.Client)
-	out, err := r.cfg.Driver.Finalize(finalizeCtx, raw, runID, result, finalErr, finishedAt)
+	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at)
 	if err != nil {
 		// Nothing was persisted, so there is nothing to report. Emitting an event
 		// here would describe an outcome the database does not hold.
 		return err
 	}
-	finalizeDuration := clock.ClockFrom(ctx).Now(ctx).Sub(finishedAt)
-	r.observe(ctx, raw, jobEv, out, finalErr, startedAt, finishedAt, finalizeDuration)
+	r.observe(ctx, raw, jobEv, out, finalErr, at)
 	return nil
+}
+
+// attemptTimes is when one attempt ran, as the Runner reports it.
+type attemptTimes struct {
+	// started and finished are the process's readings around the attempt, on its
+	// monotonic clock: the attempt's duration is finished less started.
+	started, finished time.Time
+	// startedOn and finishedOn are the start and the finish the rows hold: the
+	// database's now() when its clock decided, else started and finished.
+	startedOn, finishedOn time.Time
+	// startedByDatabase is set when the database's clock stamped startedOn.
+	startedByDatabase bool
+	// queueWait is how long the attempt waited for a worker, as its stub records
+	// it.
+	queueWait time.Duration
+	// finalizeDuration is how long the finalize took.
+	finalizeDuration time.Duration
+}
+
+// finalize calls Driver.Finalize for one attempt with its call marked, so on
+// PostgreSQL a built-in driver stamps the database's now() in place of
+// at.finished and measures duration_ms from at.started, and fills in at's
+// finishedOn and finalizeDuration.
+func (r *Runner) finalize(
+	ctx context.Context, raw RawJob, runID string, result Result, finalErr error, at *attemptTimes,
+) (FinalizeOutcome, error) {
+	call := &runtimeCall{started: at.started}
+	out, err := r.cfg.Driver.Finalize(withRuntimeCall(ctx, call), raw, runID, result, finalErr, at.finished)
+	if err != nil {
+		return out, err
+	}
+	at.finalizeDuration = processNow(ctx).Sub(at.finished)
+	at.finishedOn = at.finished
+	if call.server {
+		at.finishedOn = call.at
+	}
+	return out, nil
 }
 
 // finalizeUnknownKind settles a claimed job whose kind this Runner does not
@@ -1675,12 +1732,20 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 //
 // A finalize error returns as it does for any attempt, with no log line and no
 // observer event: nothing was persisted.
+//
+// The job's age is its created_at measured to the stub's start, both on the
+// clock the rows hold, so a runner whose own clock is off neither defers nor
+// discards early.
 func (r *Runner) finalizeUnknownKind(
-	ctx context.Context, raw RawJob, runID string, ev JobEvent, startedAt time.Time,
+	ctx context.Context, raw RawJob, runID string, ev JobEvent, at attemptTimes,
 ) error {
-	finishedAt := clock.ClockFrom(ctx).Now(ctx)
+	at.finished = processNow(ctx)
 	grace := r.unknownKindGrace()
-	delay, deferred := unknownKindDeferral(raw.CreatedAt, finishedAt, raw.Attempt, grace)
+	now := at.finished
+	if at.startedByDatabase {
+		now = at.startedOn
+	}
+	delay, deferred := unknownKindDeferral(raw.CreatedAt, now, raw.Attempt, grace)
 
 	var result Result
 	var finalErr error = &classifiedError{cause: ErrUnknownKind, class: ErrorPermanent}
@@ -1690,14 +1755,13 @@ func (r *Runner) finalizeUnknownKind(
 	}
 	// A discard can end a parent's last pending child, and the Client stamps the
 	// continuation that fires.
-	out, err := r.cfg.Driver.Finalize(withInsertClient(ctx, r.cfg.Client), raw, runID, result, finalErr, finishedAt)
+	out, err := r.finalize(withInsertClient(ctx, r.cfg.Client), raw, runID, result, finalErr, &at)
 	if err != nil {
 		return err
 	}
-	finalizeDuration := clock.ClockFrom(ctx).Now(ctx).Sub(finishedAt)
-	r.observe(ctx, raw, ev, out, finalErr, startedAt, finishedAt, finalizeDuration)
+	r.observe(ctx, raw, ev, out, finalErr, at)
 	if !out.Superseded {
-		r.logUnknownKind(ctx, raw, deferred, grace, finishedAt)
+		r.logUnknownKind(ctx, raw, deferred, grace, now)
 	}
 	return nil
 }
@@ -1764,10 +1828,9 @@ func (r *Runner) claimUnknownKindWarning(kind string, now time.Time, grace time.
 // decision independently and could diverge, and the observer was told an outcome
 // before the driver had agreed to it.
 func (r *Runner) observe(
-	ctx context.Context, raw RawJob, ev JobEvent, out FinalizeOutcome, finalErr error,
-	startedAt, finishedAt time.Time, finalizeDuration time.Duration,
+	ctx context.Context, raw RawJob, ev JobEvent, out FinalizeOutcome, finalErr error, at attemptTimes,
 ) {
-	duration := finishedAt.Sub(startedAt)
+	duration := at.finished.Sub(at.started)
 
 	if out.Superseded {
 		r.cfg.Observer.OnSupersede(ctx, SupersedeEvent{
@@ -1780,9 +1843,8 @@ func (r *Runner) observe(
 		return
 	}
 
-	// The wait the run stub recorded, from the same two instants, so the event
-	// and the row agree to the millisecond.
-	queueWait, _ := queueWaitOf(raw.ScheduledAt, startedAt)
+	// The wait the run stub recorded, so the event and the row agree to the
+	// millisecond.
 	r.cfg.Observer.OnFinish(ctx, FinishEvent{
 		JobEvent:         ev,
 		Outcome:          out.RunOutcome,
@@ -1791,14 +1853,16 @@ func (r *Runner) observe(
 		State:            out.State,
 		MaxAttempts:      raw.MaxAttempts,
 		Duration:         duration,
-		FinalizeDuration: finalizeDuration,
-		QueueWait:        queueWait,
+		FinalizeDuration: at.finalizeDuration,
+		QueueWait:        at.queueWait,
 	})
 
 	if out.State == StateRetryable {
+		// The delay runs from the finish the row holds, on the clock that stamped
+		// the due time.
 		var delay time.Duration
 		if out.ScheduledAt != nil {
-			delay = out.ScheduledAt.Sub(finishedAt)
+			delay = out.ScheduledAt.Sub(at.finishedOn)
 		}
 		r.cfg.Observer.OnRetry(ctx, RetryEvent{
 			JobEvent:    ev,

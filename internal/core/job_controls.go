@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"time"
-
-	"github.com/mrz1836/go-foundation/clock"
 )
 
 // RescheduleJob moves a waiting job — available, retryable, scheduled, or
@@ -38,8 +36,8 @@ func RescheduleJob(ctx context.Context, db Executor, id string, at time.Time) er
 		return newValidationError("at", "is required")
 	}
 	return controlJob(ctx, db, actor, "reschedule", AuditRescheduled, id, waitingStates(),
-		func(ex Executor, job jobRow, now time.Time) (map[string]any, bool, error) {
-			if err := updateLockedJob(ctx, ex, job, map[string]any{"scheduled_at": at, "updated_at": now}); err != nil {
+		func(ex Executor, job jobRow, now dbClock) (map[string]any, bool, error) {
+			if err := updateLockedJob(ctx, ex, job, map[string]any{"scheduled_at": at, "updated_at": now.value()}); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{
@@ -73,11 +71,11 @@ func SetJobPriority(ctx context.Context, db Executor, id string, priority int) e
 		return newValidationError("priority", "must be at least 1")
 	}
 	return controlJob(ctx, db, actor, "reprioritize", AuditReprioritized, id, waitingStates(),
-		func(ex Executor, job jobRow, now time.Time) (map[string]any, bool, error) {
+		func(ex Executor, job jobRow, now dbClock) (map[string]any, bool, error) {
 			if job.Priority == priority {
 				return nil, false, nil
 			}
-			if err := updateLockedJob(ctx, ex, job, map[string]any{"priority": priority, "updated_at": now}); err != nil {
+			if err := updateLockedJob(ctx, ex, job, map[string]any{"priority": priority, "updated_at": now.value()}); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{"from_state": job.State, "from": job.Priority, "to": priority}, true, nil
@@ -103,11 +101,11 @@ func PauseJob(ctx context.Context, db Executor, id string) error {
 		return err
 	}
 	return controlJob(ctx, db, actor, "pause", AuditPaused, id, waitingStates(),
-		func(ex Executor, job jobRow, now time.Time) (map[string]any, bool, error) {
+		func(ex Executor, job jobRow, now dbClock) (map[string]any, bool, error) {
 			if JobState(job.State) == StatePaused {
 				return nil, false, nil
 			}
-			if err := updateLockedJob(ctx, ex, job, map[string]any{"state": string(StatePaused), "updated_at": now}); err != nil {
+			if err := updateLockedJob(ctx, ex, job, map[string]any{"state": string(StatePaused), "updated_at": now.value()}); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{"from_state": job.State}, true, nil
@@ -133,11 +131,11 @@ func ResumeJob(ctx context.Context, db Executor, id string) error {
 		return err
 	}
 	return controlJob(ctx, db, actor, "resume", AuditResumed, id, waitingStates(),
-		func(ex Executor, job jobRow, now time.Time) (map[string]any, bool, error) {
+		func(ex Executor, job jobRow, now dbClock) (map[string]any, bool, error) {
 			if JobState(job.State) != StatePaused {
 				return nil, false, nil
 			}
-			if err := updateLockedJob(ctx, ex, job, map[string]any{"state": string(StateAvailable), "updated_at": now}); err != nil {
+			if err := updateLockedJob(ctx, ex, job, map[string]any{"state": string(StateAvailable), "updated_at": now.value()}); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{"from_state": job.State}, true, nil
@@ -168,7 +166,7 @@ func DeleteJob(ctx context.Context, db Executor, id string) error {
 		return err
 	}
 	return controlJob(ctx, db, actor, "delete", AuditDeleted, id, TerminalStates(),
-		func(ex Executor, job jobRow, _ time.Time) (map[string]any, bool, error) {
+		func(ex Executor, job jobRow, _ dbClock) (map[string]any, bool, error) {
 			deleted, err := deleteJobRowsOn(ctx, ex, []string{job.ID})
 			if err != nil {
 				return nil, false, err
@@ -189,7 +187,7 @@ func waitingStates() []JobState {
 // jobChange makes a single-job control's change to job, on ex, at now, the
 // clock reading the control took after its lock. It returns the details the
 // change's entry records, or false for a no-op that wrote nothing.
-type jobChange func(ex Executor, job jobRow, now time.Time) (details map[string]any, changed bool, err error)
+type jobChange func(ex Executor, job jobRow, now dbClock) (details map[string]any, changed bool, err error)
 
 // controlJob runs a single-job control in a transaction of its own (a
 // savepoint when db is a caller's transaction): it reads the job under a row
@@ -213,7 +211,7 @@ func controlJob(
 		if !slices.Contains(acts, JobState(job.State)) {
 			return controlMiss(JobState(job.State))
 		}
-		now := clock.ClockFrom(ctx).Now(ctx)
+		now := clockOf(ctx, ex)
 		details, changed, err := change(ex, job, now)
 		if err != nil || !changed {
 			return err
