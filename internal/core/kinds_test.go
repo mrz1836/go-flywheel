@@ -271,7 +271,7 @@ func TestRegistryEnqueueRefusesAnUnknownKind(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 	reg := catalogRegistry()
-	c := NewClientWithOptions(execOf(db), ClientOpts{InsertHook: func(context.Context, InsertInfo) map[string]any {
+	c := NewClientWithOptions(db, ClientOpts{InsertHook: func(context.Context, InsertInfo) map[string]any {
 		return map[string]any{"enqueued_by": "operator"}
 	}})
 
@@ -294,8 +294,7 @@ func TestRegistryEnqueueRefusesAnUnknownKind(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, routing{Queue: "mail", Priority: 5, MaxAttempts: 4, TimeoutMs: 30_000}, routingOf(t, db, id),
 		"the kind's defaults fill what the caller leaves zero, and the caller's priority wins")
-	var row jobRow
-	require.NoError(t, gormOf(db).Where("id = ?", id).First(&row).Error)
+	row := loadJob(t, db, id)
 	assert.JSONEq(t, `{"enqueued_by":"operator"}`, string(row.Metadata), "the Client's hook stamps the job")
 
 	_, err = reg.Enqueue(ctx, c, "mail.welcome", []byte(`{"user_id":"u1"}`), InsertOpts{UniqueKey: "welcome-u1"})

@@ -367,7 +367,7 @@ func runQueryFilterCases(t *testing.T, db Executor, ids queryIDs, cases []queryF
 	ctx := context.Background()
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			page, err := QueryJobs(ctx, execOf(db), c.q(ids))
+			page, err := QueryJobs(ctx, db, c.q(ids))
 			require.NoError(t, err)
 			assert.Equal(t, c.want, ids.keys(t, page))
 			assert.Empty(t, page.NextCursor, "one page holds every match")
@@ -387,7 +387,7 @@ func queryFilterSuite(t *testing.T, open dbOpener) {
 	runQueryFilterCases(t, db, ids, queryFilterCases())
 
 	t.Run("each_item_carries_its_view", func(t *testing.T) {
-		page, err := QueryJobs(ctx, execOf(db), JobQuery{IDs: []string{ids.id["b1"]}})
+		page, err := QueryJobs(ctx, db, JobQuery{IDs: []string{ids.id["b1"]}})
 		require.NoError(t, err)
 		require.Len(t, page.Items, 1)
 		item := page.Items[0]
@@ -404,7 +404,7 @@ func queryFilterSuite(t *testing.T, open dbOpener) {
 	})
 
 	t.Run("metadata_as_stored", func(t *testing.T) {
-		page, err := QueryJobs(ctx, execOf(db), JobQuery{IDs: []string{ids.id["a1"], ids.id["p"]}})
+		page, err := QueryJobs(ctx, db, JobQuery{IDs: []string{ids.id["a1"], ids.id["p"]}})
 		require.NoError(t, err)
 		require.Len(t, page.Items, 2)
 		assert.JSONEq(t, `{"source":"fixture"}`, string(page.Items[0].Metadata))
@@ -412,7 +412,7 @@ func queryFilterSuite(t *testing.T, open dbOpener) {
 	})
 
 	t.Run("latest_run_is_the_attempt_the_job_names", func(t *testing.T) {
-		page, err := QueryJobs(ctx, execOf(db), JobQuery{IDs: []string{
+		page, err := QueryJobs(ctx, db, JobQuery{IDs: []string{
 			ids.id["p"], ids.id["a2"], ids.id["b1"], ids.id["b3"], ids.id["c3"],
 		}})
 		require.NoError(t, err)
@@ -452,14 +452,14 @@ func queryFilterSuite(t *testing.T, open dbOpener) {
 	})
 
 	t.Run("metadata_empty_or_null_reads_as_an_empty_object", func(t *testing.T) {
-		if gormOf(db).Name() == "postgres" {
+		if dialectOf(db) == DialectPostgres {
 			// A host's schema may allow a NULL metadata.
-			require.NoError(t, gormOf(db).Exec(`ALTER TABLE jobs ALTER COLUMN metadata DROP NOT NULL`).Error)
-			require.NoError(t, gormOf(db).Exec(`UPDATE jobs SET metadata = NULL WHERE id = ?`, ids.id["a4"]).Error)
+			mustExec(t, db, `ALTER TABLE jobs ALTER COLUMN metadata DROP NOT NULL`)
+			mustExec(t, db, `UPDATE jobs SET metadata = NULL WHERE id = $1`, ids.id["a4"])
 		} else {
-			require.NoError(t, gormOf(db).Exec(`UPDATE jobs SET metadata = '' WHERE id = ?`, ids.id["a4"]).Error)
+			mustExec(t, db, `UPDATE jobs SET metadata = '' WHERE id = $1`, ids.id["a4"])
 		}
-		page, err := QueryJobs(ctx, execOf(db), JobQuery{IDs: []string{ids.id["a4"]}})
+		page, err := QueryJobs(ctx, db, JobQuery{IDs: []string{ids.id["a4"]}})
 		require.NoError(t, err)
 		require.Len(t, page.Items, 1)
 		assert.Equal(t, `{}`, string(page.Items[0].Metadata))
@@ -469,25 +469,25 @@ func queryFilterSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		// A simulated clock writes created_at; the id still carries the wall clock.
 		simulated := clockCtx(context.Background(), clock.NewSimulatedClock(queryDay(1).Add(time.Hour)))
-		id, err := Enqueue(simulated, NewClient(execOf(db)), "query.sim", []byte(`{}`), InsertOpts{})
+		id, err := Enqueue(simulated, NewClient(db), "query.sim", []byte(`{}`), InsertOpts{})
 		require.NoError(t, err)
-		job, err := FindJob(ctx, execOf(db), id)
+		job, err := FindJob(ctx, db, id)
 		require.NoError(t, err)
 		require.True(t, job.EnqueuedAt.Equal(queryDay(1).Add(time.Hour)), "created_at is the simulated clock's")
 
-		page, err := QueryJobs(ctx, execOf(db), JobQuery{CreatedFrom: queryDay(1), CreatedTo: queryDay(2)})
+		page, err := QueryJobs(ctx, db, JobQuery{CreatedFrom: queryDay(1), CreatedTo: queryDay(2)})
 		require.NoError(t, err)
 		assert.Empty(t, page.Items, "the job's id is not in the window its created_at is")
 
-		page, err = QueryJobs(ctx, execOf(db), JobQuery{CreatedFrom: time.Now().Add(-time.Hour)})
+		page, err = QueryJobs(ctx, db, JobQuery{CreatedFrom: time.Now().Add(-time.Hour)})
 		require.NoError(t, err)
 		require.Len(t, page.Items, 1, "its id puts it in the last hour")
 		assert.Equal(t, id, page.Items[0].ID)
 	})
 
 	t.Run("soft_deleted_jobs_never_match", func(t *testing.T) {
-		require.NoError(t, gormOf(db).Delete(&jobRow{ID: ids.id["c2"]}).Error)
-		page, err := QueryJobs(ctx, execOf(db), JobQuery{Kinds: []string{"c"}})
+		softDeleteJob(t, db, ids.id["c2"])
+		page, err := QueryJobs(ctx, db, JobQuery{Kinds: []string{"c"}})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"c3", "c1"}, ids.keys(t, page))
 	})
@@ -588,7 +588,7 @@ func pageAll(t *testing.T, db Executor, q JobQuery, limit, total int) []string {
 	q.Limit = limit
 	var got []string
 	for range total/limit + 2 {
-		page, err := QueryJobs(context.Background(), execOf(db), q)
+		page, err := QueryJobs(context.Background(), db, q)
 		require.NoError(t, err)
 		require.LessOrEqual(t, len(page.Items), limit, "a page never holds more than its limit")
 		for _, item := range page.Items {
@@ -671,13 +671,13 @@ func TestQueryJobsReturnsAtMost200(t *testing.T) {
 	for i := range items {
 		items[i] = BatchItem{Kind: "query.many", Args: []byte(`{}`)}
 	}
-	_, err := InsertMany(ctx, NewClient(execOf(db)), items, BatchOpts{})
+	_, err := InsertMany(ctx, NewClient(db), items, BatchOpts{})
 	require.NoError(t, err)
 
 	for _, c := range []struct {
 		limit, want int
 	}{{0, 50}, {-5, 50}, {7, 7}, {200, 200}, {1000, 200}} {
-		page, err := QueryJobs(ctx, execOf(db), JobQuery{Limit: c.limit})
+		page, err := QueryJobs(ctx, db, JobQuery{Limit: c.limit})
 		require.NoError(t, err)
 		assert.Len(t, page.Items, c.want, "Limit %d", c.limit)
 		assert.NotEmpty(t, page.NextCursor, "Limit %d: more jobs follow", c.limit)
@@ -718,14 +718,14 @@ func TestQueryJobsRefusesACursorFromAnotherSort(t *testing.T) {
 		seedJob(t, db, row)
 	}
 
-	newest, err := QueryJobs(ctx, execOf(db), JobQuery{Limit: 1})
+	newest, err := QueryJobs(ctx, db, JobQuery{Limit: 1})
 	require.NoError(t, err)
 	require.NotEmpty(t, newest.NextCursor)
-	next, err := QueryJobs(ctx, execOf(db), JobQuery{Limit: 1, Cursor: newest.NextCursor})
+	next, err := QueryJobs(ctx, db, JobQuery{Limit: 1, Cursor: newest.NextCursor})
 	require.NoError(t, err, "a cursor reads the next page of its own sort")
 	require.Len(t, next.Items, 1)
 
-	finished, err := QueryJobs(ctx, execOf(db), JobQuery{Sort: JobSortFinished, States: []JobState{StateSucceeded}, Limit: 1})
+	finished, err := QueryJobs(ctx, db, JobQuery{Sort: JobSortFinished, States: []JobState{StateSucceeded}, Limit: 1})
 	require.NoError(t, err)
 	require.NotEmpty(t, finished.NextCursor)
 
@@ -754,7 +754,7 @@ func TestQueryJobsRefusesACursorFromAnotherSort(t *testing.T) {
 	for _, c := range refused {
 		t.Run(c.name, func(t *testing.T) {
 			recorded, rec := recordStatements(t, db)
-			_, err := QueryJobs(ctx, execOf(recorded), c.q)
+			_, err := QueryJobs(ctx, recorded, c.q)
 			requireFieldRefusal(t, err, "cursor")
 			assert.Empty(t, rec.stmt, "a refused cursor runs no statement")
 		})
@@ -800,10 +800,10 @@ func TestQueryJobsRefusesAnInvalidQueryNamingTheField(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			recorded, rec := recordStatements(t, db)
-			_, err := QueryJobs(ctx, execOf(recorded), c.q)
+			_, err := QueryJobs(ctx, recorded, c.q)
 			requireFieldRefusal(t, err, c.field)
 			if c.filter {
-				_, err = CountJobs(ctx, execOf(recorded), c.q)
+				_, err = CountJobs(ctx, recorded, c.q)
 				requireFieldRefusal(t, err, c.field)
 			}
 			assert.Empty(t, rec.stmt, "a refused query runs no statement")
@@ -849,28 +849,28 @@ func TestContainmentNeedsABoundedWindow(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run("args/"+c.name, func(t *testing.T) {
-			_, err := QueryJobs(c.ctx, execOf(db), c.q(c.value))
+			_, err := QueryJobs(c.ctx, db, c.q(c.value))
 			requireFieldRefusal(t, err, "args_contains")
-			_, err = CountJobs(c.ctx, execOf(db), c.q(c.value))
+			_, err = CountJobs(c.ctx, db, c.q(c.value))
 			requireFieldRefusal(t, err, "args_contains")
 		})
 		t.Run("metadata/"+c.name, func(t *testing.T) {
 			q := c.q(c.value)
 			q.MetadataContains, q.ArgsContains = q.ArgsContains, nil
-			_, err := QueryJobs(c.ctx, execOf(db), q)
+			_, err := QueryJobs(c.ctx, db, q)
 			requireFieldRefusal(t, err, "metadata_contains")
 		})
 	}
 
 	t.Run("exactly_the_window_passes", func(t *testing.T) {
-		_, err := QueryJobs(context.Background(), execOf(db), JobQuery{
+		_, err := QueryJobs(context.Background(), db, JobQuery{
 			ArgsContains: object, CreatedFrom: from, CreatedTo: from.Add(MaxContainmentWindow),
 		})
 		require.ErrorIs(t, err, ErrUnsupportedDialect, "the window passes; SQLite then refuses the filter")
 		require.NotErrorIs(t, err, ErrValidation)
 
 		atEdge := clockCtx(context.Background(), clock.NewFixedClock(from.Add(MaxContainmentWindow)))
-		_, err = QueryJobs(atEdge, execOf(db), JobQuery{MetadataContains: object, CreatedFrom: from})
+		_, err = QueryJobs(atEdge, db, JobQuery{MetadataContains: object, CreatedFrom: from})
 		require.ErrorIs(t, err, ErrUnsupportedDialect, "an open end reads the clock's now")
 		require.NotErrorIs(t, err, ErrValidation)
 	})
@@ -888,15 +888,15 @@ func TestContainmentIsRefusedOnSQLite(t *testing.T) {
 		CreatedFrom:  queryDay(0), CreatedTo: queryDay(1),
 	}
 	recorded, rec := recordStatements(t, db)
-	_, err := QueryJobs(ctx, execOf(recorded), q)
+	_, err := QueryJobs(ctx, recorded, q)
 	require.ErrorIs(t, err, ErrUnsupportedDialect)
 	require.NotErrorIs(t, err, ErrValidation)
-	_, err = CountJobs(ctx, execOf(recorded), q)
+	_, err = CountJobs(ctx, recorded, q)
 	require.ErrorIs(t, err, ErrUnsupportedDialect)
 	require.NotErrorIs(t, err, ErrValidation)
 
 	q.ArgsContains, q.MetadataContains = nil, json.RawMessage(`{"source":"x"}`)
-	_, err = CountJobsWithOptions(ctx, execOf(recorded), q, CountOpts{Cap: 5})
+	_, err = CountJobsWithOptions(ctx, recorded, q, CountOpts{Cap: 5})
 	require.ErrorIs(t, err, ErrUnsupportedDialect)
 	assert.Empty(t, rec.stmt, "the refusal runs no statement")
 }
@@ -1072,9 +1072,9 @@ func TestErrorContainsNeedsABoundedWindowAndIsRefusedOnSQLite(t *testing.T) {
 	for name, q := range refused {
 		t.Run(name, func(t *testing.T) {
 			session, rec := recordStatements(t, db)
-			_, err := QueryJobs(ctx, execOf(session), q)
+			_, err := QueryJobs(ctx, session, q)
 			requireFieldRefusal(t, err, "error_contains")
-			_, err = CountJobs(ctx, execOf(session), q)
+			_, err = CountJobs(ctx, session, q)
 			requireFieldRefusal(t, err, "error_contains")
 			assert.Empty(t, rec.stmt, "a refusal runs no statement")
 		})
@@ -1086,10 +1086,10 @@ func TestErrorContainsNeedsABoundedWindowAndIsRefusedOnSQLite(t *testing.T) {
 	} {
 		t.Run("sqlite_refuses_"+name, func(t *testing.T) {
 			session, rec := recordStatements(t, db)
-			_, err := QueryJobs(ctx, execOf(session), q)
+			_, err := QueryJobs(ctx, session, q)
 			require.ErrorIs(t, err, ErrUnsupportedDialect)
 			assert.NotErrorIs(t, err, ErrValidation, "the window is valid; only the dialect is refused")
-			_, err = CountJobs(ctx, execOf(session), q)
+			_, err = CountJobs(ctx, session, q)
 			require.ErrorIs(t, err, ErrUnsupportedDialect)
 			assert.Empty(t, rec.stmt, "a refusal runs no statement")
 		})
@@ -1117,9 +1117,9 @@ func TestLatestRunFiltersRefuseABadRequest(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			session, rec := recordStatements(t, db)
-			_, err := QueryJobs(ctx, execOf(session), c.q)
+			_, err := QueryJobs(ctx, session, c.q)
 			requireFieldRefusal(t, err, c.field)
-			_, err = CountJobs(ctx, execOf(session), c.q)
+			_, err = CountJobs(ctx, session, c.q)
 			requireFieldRefusal(t, err, c.field)
 			assert.Empty(t, rec.stmt, "a refusal runs no statement")
 		})

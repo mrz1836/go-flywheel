@@ -36,7 +36,7 @@ func writeNodeStart(t *testing.T, db Executor, id string, at time.Time, stopped 
 		end := at.Add(24 * time.Hour)
 		row.StoppedAt = &end
 	}
-	require.NoError(t, gormOf(db).Create(&row).Error)
+	insertNode(t, db, row)
 }
 
 // walkNodeStarts pages through ListNodeStarts with p until NextCursor is empty,
@@ -46,7 +46,7 @@ func walkNodeStarts(t *testing.T, ctx context.Context, db Executor, p NodeStarts
 	t.Helper()
 	var all []NodeStart
 	for range 1000 {
-		page, err := ListNodeStarts(ctx, execOf(db), p)
+		page, err := ListNodeStarts(ctx, db, p)
 		require.NoError(t, err)
 		require.LessOrEqual(t, len(page.Starts), max(p.Limit, 1))
 		all = append(all, page.Starts...)
@@ -146,20 +146,20 @@ func TestNodeStartsPageInStartOrderWithoutGapsOrRepeats(t *testing.T) {
 			writeNodeStart(t, db, fmt.Sprintf("node-%03d", i), nodeStartsBase.Add(time.Duration(i)*time.Minute), false)
 		}
 		ctx := clockCtx(context.Background(), clock.NewFixedClock(nodeStartsBase.Add(24*time.Hour)))
-		page, err := ListNodeStarts(ctx, execOf(db), NodeStartsParams{})
+		page, err := ListNodeStarts(ctx, db, NodeStartsParams{})
 		require.NoError(t, err)
 		assert.Len(t, page.Starts, 100)
 		assert.NotEmpty(t, page.NextCursor)
-		page, err = ListNodeStarts(ctx, execOf(db), NodeStartsParams{Limit: 500})
+		page, err = ListNodeStarts(ctx, db, NodeStartsParams{Limit: 500})
 		require.NoError(t, err)
 		assert.Len(t, page.Starts, MaxReadLimit)
-		page, err = ListNodeStarts(ctx, execOf(db), NodeStartsParams{Limit: 50, After: page.NextCursor})
+		page, err = ListNodeStarts(ctx, db, NodeStartsParams{Limit: 50, After: page.NextCursor})
 		require.NoError(t, err)
 		assert.Len(t, page.Starts, 50)
 		assert.Empty(t, page.NextCursor, "the last page has no cursor")
 
 		page, err = ListNodeStarts(clockCtx(context.Background(), clock.NewFixedClock(nodeStartsBase.Add(30*time.Second))),
-			execOf(db), NodeStartsParams{})
+			db, NodeStartsParams{})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"node-000"}, nodeStartIDs(page.Starts), "a zero Until reads to now")
 	})
@@ -173,7 +173,7 @@ func TestNodeStartsPageInStartOrderWithoutGapsOrRepeats(t *testing.T) {
 		writeNodeStart(t, db, "node-b", nodeStartsBase.Add(time.Hour), false)
 		ctx := clockCtx(context.Background(), clock.NewFixedClock(nodeStartsBase.Add(24*time.Hour)))
 
-		page, err := ListNodeStarts(ctx, execOf(db), NodeStartsParams{})
+		page, err := ListNodeStarts(ctx, db, NodeStartsParams{})
 		require.NoError(t, err)
 		require.Len(t, page.Starts, 2)
 		assert.Equal(t, NodeStart{
@@ -202,7 +202,7 @@ func TestListNodeStartsRefusesABadWindowOrCursor(t *testing.T) {
 		{"a cursor that does not decode", NodeStartsParams{After: "ns1.!!!"}, "after"},
 		{"a cursor of the wrong shape", NodeStartsParams{After: "ns1.bm90LWpzb24"}, "after"},
 	} {
-		_, err := ListNodeStarts(ctx, execOf(db), tc.p)
+		_, err := ListNodeStarts(ctx, db, tc.p)
 		var verr *ValidationError
 		require.ErrorAs(t, err, &verr, tc.name)
 		assert.Equal(t, tc.field, verr.Field, tc.name)

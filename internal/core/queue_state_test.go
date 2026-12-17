@@ -69,7 +69,7 @@ func enqueueOn(t *testing.T, db Executor, queues ...string) []string {
 	t.Helper()
 	ids := make([]string, len(queues))
 	for i, q := range queues {
-		id, err := Insert(context.Background(), NewClient(execOf(db)), queueWorkArgs{}, InsertOpts{Queue: q})
+		id, err := Insert(context.Background(), NewClient(db), queueWorkArgs{}, InsertOpts{Queue: q})
 		require.NoError(t, err)
 		ids[i] = id
 	}
@@ -80,7 +80,7 @@ func enqueueOn(t *testing.T, db Executor, queues ...string) []string {
 func queueRunner(t *testing.T, db Executor, reg *Registry, queues []string, mutate ...func(*RunnerConfig)) *Runner {
 	t.Helper()
 	cfg := RunnerConfig{
-		DB: execOf(db), Driver: driverForTest(t, db), Registry: reg, Queues: queues, ClaimAnyClass: true,
+		DB: db, Driver: driverForTest(t, db), Registry: reg, Queues: queues, ClaimAnyClass: true,
 		PollInterval: 2 * time.Millisecond, QueueStateRefresh: queueStateTestRefresh,
 	}
 	for _, m := range mutate {
@@ -119,7 +119,7 @@ func pausedQueueSuite(t *testing.T, db Executor, concurrency int) {
 
 	operator := WithActor(context.Background(), Actor{Type: ActorUser, ID: "u1", Reason: "provider outage"})
 	pausedAt := time.Now()
-	require.NoError(t, PauseQueue(operator, execOf(db), "a"))
+	require.NoError(t, PauseQueue(operator, db, "a"))
 	require.Eventually(t, func() bool { return holdsPause(runners[0], "a") && holdsPause(runners[1], "a") },
 		10*time.Second, time.Millisecond, "every runner reads the pause")
 	assert.Less(t, time.Since(pausedAt), 40*queueStateTestRefresh, "within a refresh or so")
@@ -132,7 +132,7 @@ func pausedQueueSuite(t *testing.T, db Executor, concurrency int) {
 		assert.Equal(t, string(StateAvailable), jobState(t, db, id))
 	}
 
-	queues, err := ListQueues(context.Background(), execOf(db))
+	queues, err := ListQueues(context.Background(), db)
 	require.NoError(t, err)
 	var a QueueInfo
 	for _, q := range queues {
@@ -166,7 +166,7 @@ func TestResumingAQueueResumesClaims(t *testing.T) {
 	db := newWALFileDB(t)
 	w := &queueWorker{}
 	operator := WithActor(context.Background(), queueOperator)
-	require.NoError(t, PauseQueue(operator, execOf(db), "a"))
+	require.NoError(t, PauseQueue(operator, db, "a"))
 	job := enqueueOn(t, db, "a")[0]
 
 	limiter := &countingLimiter{next: func(resource string, n int) (Grant, error) {
@@ -190,7 +190,7 @@ func TestResumingAQueueResumesClaims(t *testing.T) {
 	assert.Zero(t, limiter.acquireCount(), "and asks its limiter for nothing")
 
 	resumedAt := time.Now()
-	require.NoError(t, ResumeQueue(operator, execOf(db), "a"))
+	require.NoError(t, ResumeQueue(operator, db, "a"))
 	select {
 	case err := <-done:
 		require.NoError(t, err, "RunUntilIdle returns once the resumed queue's job is done")
@@ -204,7 +204,7 @@ func TestResumingAQueueResumesClaims(t *testing.T) {
 	require.Len(t, entries, 2)
 	assert.Equal(t, string(AuditResumed), entries[1].Action)
 
-	require.NoError(t, PauseQueue(operator, execOf(db), "idle"))
+	require.NoError(t, PauseQueue(operator, db, "idle"))
 	idle := queueRunner(t, db, queueWorkRegistry(&queueWorker{}), []string{"idle"})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -237,7 +237,7 @@ func TestARunnerKeepsItsLastPausedSetWhenARefreshFails(t *testing.T) {
 		var fail atomic.Bool
 		failQueueStateReads(t, db, &fail)
 		operator := WithActor(context.Background(), queueOperator)
-		require.NoError(t, PauseQueue(operator, execOf(db), "a"))
+		require.NoError(t, PauseQueue(operator, db, "a"))
 		w := &queueWorker{}
 		logs := &captureHandler{}
 		t.Cleanup(runInBackground(t, queueRunner(t, db, queueWorkRegistry(w), []string{"a", "b"}, func(cfg *RunnerConfig) {
@@ -255,7 +255,7 @@ func TestARunnerKeepsItsLastPausedSetWhenARefreshFails(t *testing.T) {
 		assert.Len(t, logs.recordsFor(queueStateRefreshFailedMsg), 1, "one warning for the whole failure streak")
 
 		fail.Store(false)
-		require.NoError(t, ResumeQueue(operator, execOf(db), "a"))
+		require.NoError(t, ResumeQueue(operator, db, "a"))
 		w.waitRan(t, held)
 	})
 	t.Run("before any read succeeds", func(t *testing.T) {
@@ -263,7 +263,7 @@ func TestARunnerKeepsItsLastPausedSetWhenARefreshFails(t *testing.T) {
 		db := newWALFileDB(t)
 		var fail atomic.Bool
 		failQueueStateReads(t, db, &fail)
-		require.NoError(t, PauseQueue(WithActor(context.Background(), queueOperator), execOf(db), "a"))
+		require.NoError(t, PauseQueue(WithActor(context.Background(), queueOperator), db, "a"))
 		fail.Store(true)
 		w := &queueWorker{}
 		logs := &captureHandler{}
@@ -283,7 +283,7 @@ func TestARunnerKeepsItsLastPausedSetWhenARefreshFails(t *testing.T) {
 func TestARunnerRefusesToStartWithoutTheQueueTable(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	require.NoError(t, gormOf(db).Exec("DROP TABLE job_queues").Error)
+	mustExec(t, db, "DROP TABLE job_queues")
 	w := &queueWorker{}
 	id := enqueueOn(t, db, defaultQueue)[0]
 

@@ -340,7 +340,7 @@ func seedReadsFixture(t testing.TB, db Executor, now time.Time) readsFixture {
 		f.runKey[r.ID] = key
 		seedRun(t, db, r)
 		if r.FinishedAt != nil {
-			require.NoError(t, gormOf(db).Exec(fmt.Sprintf(finishLogInsert, "job_runs", " AND id = ?"), r.ID).Error)
+			mustExec(t, db, fmt.Sprintf(finishLogInsert, "job_runs", " AND id = $1"), r.ID)
 		}
 	}
 	return f
@@ -356,7 +356,7 @@ func seedReadsFixture(t testing.TB, db Executor, now time.Time) readsFixture {
 func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)
-	pg := gormOf(db).Name() == "postgres"
+	pg := dialectOf(db) == DialectPostgres
 	now := readsNow()
 	f := seedReadsFixture(t, db, now)
 	ctx := fixedClockCtx(now)
@@ -368,72 +368,72 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 
 	t.Run("soft_deleted_jobs_are_left_out", func(t *testing.T) {
 		for _, key := range []string{"CD", "RD", "FD"} {
-			_, err := FindJob(ctx, execOf(db), f.id(key))
+			_, err := FindJob(ctx, db, f.id(key))
 			require.ErrorIs(t, err, ErrJobNotFound, "FindJob %s", key)
-			_, err = GetJob(ctx, execOf(db), f.id(key))
+			_, err = GetJob(ctx, db, f.id(key))
 			require.ErrorIs(t, err, ErrJobNotFound, "GetJob %s", key)
-			_, err = JobTree(ctx, execOf(db), f.id(key), JobTreeParams{})
+			_, err = JobTree(ctx, db, f.id(key), JobTreeParams{})
 			require.ErrorIs(t, err, ErrJobNotFound, "JobTree %s", key)
-			_, err = WaitForJob(ctx, execOf(db), f.id(key))
+			_, err = WaitForJob(ctx, db, f.id(key))
 			require.ErrorIs(t, err, ErrJobNotFound, "WaitForJob %s", key)
 		}
 
-		views, err := ListJobs(ctx, execOf(db), ListJobsParams{Kind: "reads.item"})
+		views, err := ListJobs(ctx, db, ListJobsParams{Kind: "reads.item"})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"C6", "C5", "C4", "C3", "C2", "C1"}, f.keys(t, views), "ListJobs")
 
-		page, err := QueryJobs(ctx, execOf(db), JobQuery{ParentJobID: f.id("P")})
+		page, err := QueryJobs(ctx, db, JobQuery{ParentJobID: f.id("P")})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"C6", "C5", "C4", "C3", "C2", "C1"}, f.pageKeys(t, page), "QueryJobs")
-		page, err = QueryJobs(ctx, execOf(db), JobQuery{IDs: []string{f.id("CD"), f.id("RD"), f.id("FD"), f.id("C1")}})
+		page, err = QueryJobs(ctx, db, JobQuery{IDs: []string{f.id("CD"), f.id("RD"), f.id("FD"), f.id("C1")}})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"C1"}, f.pageKeys(t, page), "QueryJobs by id")
-		count, err := CountJobs(ctx, execOf(db), JobQuery{Kinds: []string{"reads.item"}})
+		count, err := CountJobs(ctx, db, JobQuery{Kinds: []string{"reads.item"}})
 		require.NoError(t, err)
 		assert.Equal(t, JobCount{N: 6}, count, "CountJobs")
 
-		page, err = ListChildren(ctx, execOf(db), f.id("P"), ListChildrenParams{})
+		page, err = ListChildren(ctx, db, f.id("P"), ListChildrenParams{})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"C6", "C5", "C4", "C3", "C2", "C1"}, f.pageKeys(t, page), "ListChildren")
-		tree, err := JobTree(ctx, execOf(db), f.id("P"), JobTreeParams{MaxDepth: 1})
+		tree, err := JobTree(ctx, db, f.id("P"), JobTreeParams{MaxDepth: 1})
 		require.NoError(t, err)
 		assert.EqualValues(t, 6, tree.Root.ChildCount, "JobTree's count")
 
-		progress, err := Progress(ctx, execOf(db), f.id("P"))
+		progress, err := Progress(ctx, db, f.id("P"))
 		require.NoError(t, err)
 		assert.Equal(t, 6, progress.Total, "Progress")
 		assert.Equal(t, 40*time.Minute, progress.OldestPendingAge, "Progress's oldest pending child is not the deleted one")
-		progress, err = Progress(ctx, execOf(db), f.id("CD"))
+		progress, err = Progress(ctx, db, f.id("CD"))
 		require.NoError(t, err)
 		assert.Empty(t, progress.ParentState, "Progress of a soft-deleted parent")
-		many, err := ProgressMany(ctx, execOf(db), []string{f.id("P"), f.id("CD")})
+		many, err := ProgressMany(ctx, db, []string{f.id("P"), f.id("CD")})
 		require.NoError(t, err)
 		assert.Equal(t, 6, many[f.id("P")].Total, "ProgressMany")
 		assert.Empty(t, many[f.id("CD")].ParentState, "ProgressMany of a soft-deleted parent")
-		byKind, err := ProgressByKind(ctx, execOf(db), []string{"reads.item"})
+		byKind, err := ProgressByKind(ctx, db, []string{"reads.item"})
 		require.NoError(t, err)
 		assert.Equal(t, 6, byKind["reads.item"].Total, "ProgressByKind")
-		outputs, err := ChildOutputsWithOptions(ctx, execOf(db), f.id("P"), ChildOutputsOpts{States: allStates})
+		outputs, err := ChildOutputsWithOptions(ctx, db, f.id("P"), ChildOutputsOpts{States: allStates})
 		require.NoError(t, err)
 		assert.Len(t, outputs, 6, "ChildOutputs")
 
-		running, err := ListRunning(ctx, execOf(db), ListRunningParams{})
+		running, err := ListRunning(ctx, db, ListRunningParams{})
 		require.NoError(t, err)
 		for _, r := range running {
 			assert.NotEqual(t, f.id("RD"), r.JobID, "ListRunning")
 		}
-		finished, err := ListFinished(ctx, execOf(db), ListFinishedParams{})
+		finished, err := ListFinished(ctx, db, ListFinishedParams{})
 		require.NoError(t, err)
 		assert.NotContains(t, f.keys(t, finished), "FD", "ListFinished")
 
 		// The run reads read job_runs alone, a soft-deleted job's runs included.
-		runs, err := ListRuns(ctx, execOf(db), f.id("CD"), ListRunsParams{})
+		runs, err := ListRuns(ctx, db, f.id("CD"), ListRunsParams{})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"CDr1"}, f.runKeys(t, runs), "ListRuns")
-		slow, err := SlowRuns(ctx, execOf(db), SlowRunsParams{Limit: 1})
+		slow, err := SlowRuns(ctx, db, SlowRunsParams{Limit: 1})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"CDr1"}, f.runKeys(t, slow), "SlowRuns")
-		n, err := CountRuns(ctx, execOf(db))
+		n, err := CountRuns(ctx, db)
 		require.NoError(t, err)
 		assert.EqualValues(t, 10, n, "CountRuns")
 	})
@@ -480,11 +480,11 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
-				page, err := QueryJobs(ctx, execOf(db), c.q)
+				page, err := QueryJobs(ctx, db, c.q)
 				require.NoError(t, err)
 				assert.Equal(t, c.want, f.pageKeys(t, page))
 				assert.Empty(t, page.NextCursor)
-				count, err := CountJobs(ctx, execOf(db), c.q)
+				count, err := CountJobs(ctx, db, c.q)
 				require.NoError(t, err)
 				assert.Equal(t, JobCount{N: int64(len(c.want))}, count)
 			})
@@ -506,15 +506,15 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 			q.ArgsContains, q.MetadataContains = json.RawMessage(`{"n":4}`), json.RawMessage(`{"step":4}`)
 			q.ErrorContains = "1000 FULLX"
 		}
-		page, err := QueryJobs(ctx, execOf(db), q)
+		page, err := QueryJobs(ctx, db, q)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"C4"}, f.pageKeys(t, page))
-		count, err := CountJobs(ctx, execOf(db), q)
+		count, err := CountJobs(ctx, db, q)
 		require.NoError(t, err)
 		assert.Equal(t, JobCount{N: 1}, count)
 		for _, s := range []JobSort{JobSortOldest, JobSortFinished} {
 			q.Sort = s
-			page, err = QueryJobs(ctx, execOf(db), q)
+			page, err = QueryJobs(ctx, db, q)
 			require.NoError(t, err)
 			assert.Equal(t, []string{"C4"}, f.pageKeys(t, page), "sorted %s", s)
 		}
@@ -525,7 +525,7 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 			t.Helper()
 			var out [][]string
 			for range 5 {
-				page, err := QueryJobs(ctx, execOf(db), q)
+				page, err := QueryJobs(ctx, db, q)
 				require.NoError(t, err)
 				out = append(out, f.pageKeys(t, page))
 				if page.NextCursor == "" {
@@ -558,13 +558,13 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 
 	t.Run("a_count_under_at_and_past_its_cap", func(t *testing.T) {
 		items := JobQuery{Kinds: []string{"reads.item"}}
-		count, err := CountJobsWithOptions(ctx, execOf(db), items, CountOpts{Cap: 7})
+		count, err := CountJobsWithOptions(ctx, db, items, CountOpts{Cap: 7})
 		require.NoError(t, err)
 		assert.Equal(t, JobCount{N: 6}, count, "under the cap")
-		count, err = CountJobsWithOptions(ctx, execOf(db), items, CountOpts{Cap: 6})
+		count, err = CountJobsWithOptions(ctx, db, items, CountOpts{Cap: 6})
 		require.NoError(t, err)
 		assert.Equal(t, JobCount{N: 6}, count, "at the cap")
-		count, err = CountJobsWithOptions(ctx, execOf(db), items, CountOpts{Cap: 5})
+		count, err = CountJobsWithOptions(ctx, db, items, CountOpts{Cap: 5})
 		require.NoError(t, err)
 		assert.EqualValues(t, 5, count.N, "past the cap")
 		assert.True(t, count.Capped)
@@ -576,17 +576,17 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 	})
 
 	t.Run("every_field_of_a_job_and_its_runs", func(t *testing.T) {
-		view, err := FindJob(ctx, execOf(db), f.id("P"))
+		view, err := FindJob(ctx, db, f.id("P"))
 		require.NoError(t, err)
 		assert.Equal(t, f.view("P"), viewUTC(view), "FindJob")
-		views, err := ListJobs(ctx, execOf(db), ListJobsParams{})
+		views, err := ListJobs(ctx, db, ListJobsParams{})
 		require.NoError(t, err)
 		require.Len(t, views, 16)
 		for _, v := range views {
 			assert.Equal(t, f.view(f.keyOf[v.ID]), viewUTC(v), "ListJobs %s", f.keyOf[v.ID])
 		}
 
-		page, err := QueryJobs(ctx, execOf(db), JobQuery{IDs: []string{f.id("P"), f.id("C2"), f.id("C3"), f.id("S")}})
+		page, err := QueryJobs(ctx, db, JobQuery{IDs: []string{f.id("P"), f.id("C2"), f.id("C3"), f.id("S")}})
 		require.NoError(t, err)
 		items := map[string]JobListItem{}
 		for _, item := range page.Items {
@@ -610,7 +610,7 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 		assert.Nil(t, items["P"].LatestRun.DurationMs)
 		assert.Nil(t, items["S"].LatestRun, "a claim whose run was never written")
 
-		detail, err := GetJob(ctx, execOf(db), f.id("P"))
+		detail, err := GetJob(ctx, db, f.id("P"))
 		require.NoError(t, err)
 		require.NotNil(t, detail.LatestRun)
 		leased := f.jobs["P"].LeasedUntil.UTC()
@@ -629,54 +629,54 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 		assert.False(t, detail.CancelPending)
 		assert.Equal(t, f.runView("P1"), runViewUTC(*detail.LatestRun), "GetJob's run")
 
-		detail, err = GetJob(ctx, execOf(db), f.id("C2"))
+		detail, err = GetJob(ctx, db, f.id("C2"))
 		require.NoError(t, err)
 		require.NotNil(t, detail.LatestRun)
 		assert.Equal(t, f.runView("C2r2"), runViewUTC(*detail.LatestRun), "every column of a run")
 		assert.Nil(t, detail.Barrier)
 		assert.Nil(t, detail.LeasedUntil)
 		assert.Equal(t, json.RawMessage(`{}`), detail.Args)
-		detail, err = GetJobWithOptions(ctx, execOf(db), f.id("P"), GetJobOpts{MaxArgsBytes: 19})
+		detail, err = GetJobWithOptions(ctx, db, f.id("P"), GetJobOpts{MaxArgsBytes: 19})
 		require.NoError(t, err)
 		assert.Nil(t, detail.Args, "args past the bound are not loaded")
 		assert.True(t, detail.ArgsOmitted)
 		assert.Equal(t, 20, detail.ArgsBytes)
-		detail, err = GetJobWithOptions(ctx, execOf(db), f.id("P"), GetJobOpts{MaxArgsBytes: -1})
+		detail, err = GetJobWithOptions(ctx, db, f.id("P"), GetJobOpts{MaxArgsBytes: -1})
 		require.NoError(t, err)
 		assert.Equal(t, json.RawMessage(`{"report": "weekly"}`), detail.Args, "no bound")
-		detail, err = GetJob(ctx, execOf(db), f.id("S"))
+		detail, err = GetJob(ctx, db, f.id("S"))
 		require.NoError(t, err)
 		assert.Nil(t, detail.LatestRun, "a claim whose run was never written")
 
-		runs, err := ListRuns(ctx, execOf(db), f.id("C2"), ListRunsParams{})
+		runs, err := ListRuns(ctx, db, f.id("C2"), ListRunsParams{})
 		require.NoError(t, err)
 		require.Len(t, runs, 2)
 		assert.Equal(t, f.runView("C2r2"), runViewUTC(runs[0]))
 		assert.Equal(t, f.runView("C2r1"), runViewUTC(runs[1]))
-		runs, err = ListRuns(ctx, execOf(db), f.id("C2"), ListRunsParams{BeforeAttempt: 2})
+		runs, err = ListRuns(ctx, db, f.id("C2"), ListRunsParams{BeforeAttempt: 2})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"C2r1"}, f.runKeys(t, runs), "before an attempt")
-		runs, err = ListRuns(ctx, execOf(db), f.id("C2"), ListRunsParams{Before: f.at(-20)})
+		runs, err = ListRuns(ctx, db, f.id("C2"), ListRunsParams{Before: f.at(-20)})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"C2r1"}, f.runKeys(t, runs), "before a created_at")
-		runs, err = ListRuns(ctx, execOf(db), f.id("C2"), ListRunsParams{Limit: 1})
+		runs, err = ListRuns(ctx, db, f.id("C2"), ListRunsParams{Limit: 1})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"C2r2"}, f.runKeys(t, runs), "a limit")
-		latest, ok, err := LatestRun(ctx, execOf(db), f.id("C2"))
+		latest, ok, err := LatestRun(ctx, db, f.id("C2"))
 		require.NoError(t, err)
 		require.True(t, ok)
 		assert.Equal(t, f.runView("C2r2"), runViewUTC(latest))
 
-		slow, err := SlowRuns(ctx, execOf(db), SlowRunsParams{})
+		slow, err := SlowRuns(ctx, db, SlowRunsParams{})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"CDr1", "C2r2", "C4r1", "C3r1", "C2r1", "F1r1"}, f.runKeys(t, slow), "slowest first")
 		for _, r := range slow {
 			assert.Equal(t, f.runView(f.runKey[r.ID]), runViewUTC(r), "SlowRuns %s", f.runKey[r.ID])
 		}
-		slow, err = SlowRuns(ctx, execOf(db), SlowRunsParams{Kind: "reads.item", MinDuration: 5 * time.Second, Limit: 2})
+		slow, err = SlowRuns(ctx, db, SlowRunsParams{Kind: "reads.item", MinDuration: 5 * time.Second, Limit: 2})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"CDr1", "C2r2"}, f.runKeys(t, slow), "a kind, a minimum, a limit")
-		slow, err = SlowRuns(ctx, execOf(db), SlowRunsParams{Since: f.at(-16)})
+		slow, err = SlowRuns(ctx, db, SlowRunsParams{Since: f.at(-16)})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"CDr1", "C4r1", "F1r1"}, f.runKeys(t, slow), "a window")
 	})
@@ -685,7 +685,7 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 		var got [][]string
 		params := ListChildrenParams{Limit: 2}
 		for range 5 {
-			page, err := ListChildren(ctx, execOf(db), f.id("P"), params)
+			page, err := ListChildren(ctx, db, f.id("P"), params)
 			require.NoError(t, err)
 			got = append(got, f.pageKeys(t, page))
 			if page.NextCursor == "" {
@@ -694,12 +694,12 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 			params.Cursor = page.NextCursor
 		}
 		assert.Equal(t, [][]string{{"C6", "C5"}, {"C4", "C3"}, {"C2", "C1"}}, got, "three pages")
-		page, err := ListChildren(ctx, execOf(db), f.id("P"), ListChildrenParams{States: []JobState{StateRetryable, StateAvailable}})
+		page, err := ListChildren(ctx, db, f.id("P"), ListChildrenParams{States: []JobState{StateRetryable, StateAvailable}})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"C2", "C1"}, f.pageKeys(t, page), "by state")
 		require.NotNil(t, page.Items[0].LatestRun)
 		assert.Equal(t, f.runs["C2r2"].ID, page.Items[0].LatestRun.RunID)
-		page, err = ListChildren(ctx, execOf(db), unknown, ListChildrenParams{})
+		page, err = ListChildren(ctx, db, unknown, ListChildrenParams{})
 		require.NoError(t, err)
 		assert.NotNil(t, page.Items)
 		assert.Empty(t, page.Items, "an unknown parent")
@@ -723,22 +723,22 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 			walk(n)
 			return b.String()
 		}
-		tree, err := JobTree(ctx, execOf(db), f.id("P"), JobTreeParams{})
+		tree, err := JobTree(ctx, db, f.id("P"), JobTreeParams{})
 		require.NoError(t, err)
 		assert.Equal(t, "P(6)[C6(0) C5(0) C4(0) C3(1)[G1(1)[GG1(0)]] C2(0) C1(0)]", shape(tree.Root))
 		assert.Equal(t, 9, tree.Nodes)
 		assert.False(t, tree.Truncated)
 		assert.Equal(t, f.view("P"), viewUTC(tree.Root.JobView))
 		assert.Equal(t, f.view("G1"), viewUTC(tree.Root.Children[3].Children[0].JobView))
-		tree, err = JobTree(ctx, execOf(db), f.id("P"), JobTreeParams{MaxDepth: 1})
+		tree, err = JobTree(ctx, db, f.id("P"), JobTreeParams{MaxDepth: 1})
 		require.NoError(t, err)
 		assert.Equal(t, "P(6)[C6(0) C5(0) C4(0) C3(1) C2(0) C1(0)]", shape(tree.Root), "a depth bound")
 		assert.True(t, tree.Truncated)
-		tree, err = JobTree(ctx, execOf(db), f.id("P"), JobTreeParams{MaxNodes: 4})
+		tree, err = JobTree(ctx, db, f.id("P"), JobTreeParams{MaxNodes: 4})
 		require.NoError(t, err)
 		assert.Equal(t, "P(6)[C6(0) C5(0) C4(0)]", shape(tree.Root), "a node bound cuts a level")
 		assert.True(t, tree.Truncated)
-		tree, err = JobTree(ctx, execOf(db), f.id("C3"), JobTreeParams{MaxNodes: 2})
+		tree, err = JobTree(ctx, db, f.id("C3"), JobTreeParams{MaxNodes: 2})
 		require.NoError(t, err)
 		assert.Equal(t, "C3(1)[G1(1)]", shape(tree.Root), "a node bound cuts the next level")
 		assert.True(t, tree.Truncated)
@@ -749,23 +749,23 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 			string(StateAvailable): 1, string(StateRetryable): 1, string(StateSucceeded): 1,
 			string(StateDiscarded): 1, string(StateCancelled): 1, string(StateRunning): 1,
 		}
-		progress, err := Progress(ctx, execOf(db), f.id("P"))
+		progress, err := Progress(ctx, db, f.id("P"))
 		require.NoError(t, err)
 		assert.Equal(t, BatchProgress{
 			ParentJobID: f.id("P"), ParentState: StateRunning, CountsByState: counts, Total: 6, Terminal: 3, Pending: 3,
 			OldestPendingAge: 40 * time.Minute,
 		}, progress)
-		progress, err = Progress(ctx, execOf(db), f.id("C3"))
+		progress, err = Progress(ctx, db, f.id("C3"))
 		require.NoError(t, err)
 		assert.Equal(t, BatchProgress{
 			ParentJobID: f.id("C3"), ParentState: StateSucceeded, CountsByState: map[string]int{string(StateSucceeded): 1},
 			Total: 1, Terminal: 1,
 		}, progress, "nothing pending")
-		progress, err = Progress(ctx, execOf(db), unknown)
+		progress, err = Progress(ctx, db, unknown)
 		require.NoError(t, err)
 		assert.Equal(t, BatchProgress{ParentJobID: unknown, CountsByState: map[string]int{}}, progress, "an unknown parent")
 
-		many, err := ProgressMany(ctx, execOf(db), []string{f.id("P"), f.id("C3"), unknown})
+		many, err := ProgressMany(ctx, db, []string{f.id("P"), f.id("C3"), unknown})
 		require.NoError(t, err)
 		assert.Equal(t, map[string]BatchProgress{
 			f.id("P"): {
@@ -777,21 +777,21 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 			},
 			unknown: {ParentJobID: unknown, CountsByState: map[string]int{}},
 		}, many)
-		byKind, err := ProgressByKind(ctx, execOf(db), []string{"reads.item", "reads.none"})
+		byKind, err := ProgressByKind(ctx, db, []string{"reads.item", "reads.none"})
 		require.NoError(t, err)
 		assert.Equal(t, map[string]BatchProgress{
 			"reads.item": {CountsByState: counts, Total: 6, Terminal: 3, Pending: 3},
 			"reads.none": {CountsByState: map[string]int{}},
 		}, byKind)
 
-		outputs, err := ChildOutputs(ctx, execOf(db), f.id("P"), ListRunsParams{})
+		outputs, err := ChildOutputs(ctx, db, f.id("P"), ListRunsParams{})
 		require.NoError(t, err)
 		assert.Equal(t, []ChildOutput{
 			{JobID: f.id("C5"), State: StateCancelled},
 			{JobID: f.id("C4"), State: StateDiscarded, Attempt: 1},
 			{JobID: f.id("C3"), State: StateSucceeded, Attempt: 1, Output: json.RawMessage(`{"ok": true, "bytes": 42}`)},
 		}, outputs, "the terminal children, newest first, each with its latest attempt's output")
-		outputs, err = ChildOutputsWithOptions(ctx, execOf(db), f.id("P"), ChildOutputsOpts{States: allStates})
+		outputs, err = ChildOutputsWithOptions(ctx, db, f.id("P"), ChildOutputsOpts{States: allStates})
 		require.NoError(t, err)
 		assert.Equal(t, []ChildOutput{
 			{JobID: f.id("C6"), State: StateRunning, Attempt: 1},
@@ -801,20 +801,20 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 			{JobID: f.id("C2"), State: StateRetryable, Attempt: 2, Output: json.RawMessage(`{"partial": 1}`)},
 			{JobID: f.id("C1"), State: StateAvailable},
 		}, outputs, "every state")
-		outputs, err = ChildOutputsWithOptions(ctx, execOf(db), f.id("P"), ChildOutputsOpts{
+		outputs, err = ChildOutputsWithOptions(ctx, db, f.id("P"), ChildOutputsOpts{
 			States: allStates, Before: f.at(-107), Limit: 1,
 		})
 		require.NoError(t, err)
 		assert.Equal(t, []ChildOutput{
 			{JobID: f.id("C3"), State: StateSucceeded, Attempt: 1, Output: json.RawMessage(`{"ok": true, "bytes": 42}`)},
 		}, outputs, "a created_at cursor and a limit")
-		outputs, err = ChildOutputs(ctx, execOf(db), unknown, ListRunsParams{})
+		outputs, err = ChildOutputs(ctx, db, unknown, ListRunsParams{})
 		require.NoError(t, err)
 		assert.Equal(t, []ChildOutput{}, outputs, "an unknown parent")
 	})
 
 	t.Run("running_and_finished_jobs", func(t *testing.T) {
-		running, err := ListRunning(ctx, execOf(db), ListRunningParams{})
+		running, err := ListRunning(ctx, db, ListRunningParams{})
 		require.NoError(t, err)
 		got := make([]string, len(running))
 		for i, r := range running {
@@ -844,26 +844,26 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 			JobID: f.id("S"), Kind: "reads.solo", Queue: "reads-other", Attempt: 1, MaxAttempts: 25, Starting: true,
 			LeasedUntil: timePtrUTC(f.jobs["S"].LeasedUntil),
 		}, utc(running[3]))
-		running, err = ListRunning(ctx, execOf(db), ListRunningParams{Kind: "reads.solo", Queue: "reads-other", Limit: 1})
+		running, err = ListRunning(ctx, db, ListRunningParams{Kind: "reads.solo", Queue: "reads-other", Limit: 1})
 		require.NoError(t, err)
 		require.Len(t, running, 1)
 		assert.Equal(t, f.id("R"), running[0].JobID, "a kind, a queue, a limit")
 
-		finished, err := ListFinished(ctx, execOf(db), ListFinishedParams{})
+		finished, err := ListFinished(ctx, db, ListFinishedParams{})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"F2", "F1", "C4", "C3", "C5", "G1", "GG1"}, f.keys(t, finished), "merged across states")
 		for _, v := range finished {
 			assert.Equal(t, f.view(f.keyOf[v.ID]), viewUTC(v))
 		}
-		finished, err = ListFinished(ctx, execOf(db), ListFinishedParams{
+		finished, err = ListFinished(ctx, db, ListFinishedParams{
 			States: []JobState{StateSucceeded}, Kind: "reads.solo", Queue: "reads-other",
 		})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"F1"}, f.keys(t, finished), "a state, a kind, a queue")
-		finished, err = ListFinished(ctx, execOf(db), ListFinishedParams{Since: f.at(-20)})
+		finished, err = ListFinished(ctx, db, ListFinishedParams{Since: f.at(-20)})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"F2", "F1", "C4", "C3"}, f.keys(t, finished), "since")
-		finished, err = ListFinished(ctx, execOf(db), ListFinishedParams{
+		finished, err = ListFinished(ctx, db, ListFinishedParams{
 			Before: &FinishedCursor{FinalizedAt: f.at(-5), ID: f.id("F1")}, Limit: 2,
 		})
 		require.NoError(t, err)
@@ -871,14 +871,14 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 	})
 
 	t.Run("depths_counts_and_the_overview", func(t *testing.T) {
-		depths, err := QueueDepths(ctx, execOf(db))
+		depths, err := QueueDepths(ctx, db)
 		require.NoError(t, err)
 		assert.Equal(t, []QueueDepth{
 			{Queue: "reads-main", Ready: 1, ScheduledAhead: 1, Running: 2, Paused: 1, OldestReadyAge: 10 * time.Minute},
 			{Queue: "reads-other", Ready: 1, ScheduledAhead: 1, Running: 2, OldestReadyAge: 2 * time.Minute},
 		}, depths)
 
-		active, err := CountActiveByKind(ctx, execOf(db))
+		active, err := CountActiveByKind(ctx, db)
 		require.NoError(t, err)
 		assert.Equal(t, []ActiveCount{
 			{Kind: "reads.batch", Queue: "reads-main", State: StateRunning, Count: 1},
@@ -891,33 +891,33 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 			{Kind: "reads.solo", Queue: "reads-other", State: StateScheduled, Count: 1},
 		}, active)
 
-		overview, err := Overview(ctx, execOf(db), OverviewParams{})
+		overview, err := Overview(ctx, db, OverviewParams{})
 		require.NoError(t, err)
 		assert.Equal(t, JobsOverview{CountsByState: map[string]int{
 			string(StateRunning): 4, string(StateAvailable): 2, string(StateRetryable): 1, string(StateScheduled): 1,
 			string(StatePaused): 1, string(StateSucceeded): 4, string(StateDiscarded): 1, string(StateCancelled): 2,
 		}, Total: 16}, overview)
-		overview, err = Overview(ctx, execOf(db), OverviewParams{Kind: "reads.item"})
+		overview, err = Overview(ctx, db, OverviewParams{Kind: "reads.item"})
 		require.NoError(t, err)
 		assert.Equal(t, JobsOverview{CountsByState: map[string]int{
 			string(StateRunning): 1, string(StateAvailable): 1, string(StateRetryable): 1,
 			string(StateSucceeded): 1, string(StateDiscarded): 1, string(StateCancelled): 1,
 		}, Total: 6}, overview, "a kind")
 
-		n, err := CountActiveJobs(ctx, execOf(db))
+		n, err := CountActiveJobs(ctx, db)
 		require.NoError(t, err)
 		assert.EqualValues(t, 9, n)
 	})
 
 	t.Run("null_json_reads_as_nothing", func(t *testing.T) {
-		runs, err := ListRuns(ctx, execOf(db), f.id("C4"), ListRunsParams{})
+		runs, err := ListRuns(ctx, db, f.id("C4"), ListRunsParams{})
 		require.NoError(t, err)
 		require.Len(t, runs, 1)
 		assert.Nil(t, runs[0].Output, "a NULL output")
 		assert.Nil(t, runs[0].ErrorPayload, "a NULL error payload")
 		assert.Nil(t, runs[0].Progress, "a NULL progress")
 		assert.False(t, runs[0].OutputTruncated)
-		detail, err := GetJob(ctx, execOf(db), f.id("C4"))
+		detail, err := GetJob(ctx, db, f.id("C4"))
 		require.NoError(t, err)
 		assert.Nil(t, detail.Barrier, "a NULL barrier")
 		assert.Equal(t, json.RawMessage(`{"n": 4}`), detail.Args)
@@ -925,64 +925,64 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 	})
 
 	t.Run("not_found", func(t *testing.T) {
-		_, err := FindJob(ctx, execOf(db), unknown)
+		_, err := FindJob(ctx, db, unknown)
 		assert.Same(t, ErrJobNotFound, err, "FindJob returns the bare sentinel")
-		_, err = GetJob(ctx, execOf(db), unknown)
+		_, err = GetJob(ctx, db, unknown)
 		assert.Same(t, ErrJobNotFound, err, "GetJob returns the bare sentinel")
-		_, err = JobTree(ctx, execOf(db), unknown, JobTreeParams{})
+		_, err = JobTree(ctx, db, unknown, JobTreeParams{})
 		assert.Same(t, ErrJobNotFound, err, "JobTree returns the bare sentinel")
-		_, ok, err := LatestRun(ctx, execOf(db), unknown)
+		_, ok, err := LatestRun(ctx, db, unknown)
 		require.NoError(t, err)
 		assert.False(t, ok, "a job that does not exist reads like one never started")
-		runs, err := ListRuns(ctx, execOf(db), unknown, ListRunsParams{})
+		runs, err := ListRuns(ctx, db, unknown, ListRunsParams{})
 		require.NoError(t, err)
 		assert.Empty(t, runs)
-		_, ok, err = LatestRun(ctx, execOf(db), f.id("C1"))
+		_, ok, err = LatestRun(ctx, db, f.id("C1"))
 		require.NoError(t, err)
 		assert.False(t, ok, "a job never claimed")
 	})
 
 	t.Run("a_read_inside_a_callers_transaction", func(t *testing.T) {
-		tx := gormOf(db).Begin()
-		require.NoError(t, gormOf(tx).Error)
-		defer gormOf(tx).Rollback()
+		tx, err := db.Begin(ctx)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback(ctx) }()
 		created := now.Add(-30 * time.Second)
 		parent := f.id("P")
 		id := mintIDAt(created)
-		seedJob(t, execOf(tx), jobRow{
+		seedJob(t, tx, jobRow{
 			ID: id, Kind: "reads.tx", Queue: "reads-main", State: string(StateAvailable), ParentJobID: &parent,
 			CreatedAt: created, UpdatedAt: created, ScheduledAt: created, MaxAttempts: 25, Priority: defaultPriority,
 		})
 
-		view, err := FindJob(ctx, execOf(tx), id)
+		view, err := FindJob(ctx, tx, id)
 		require.NoError(t, err)
 		assert.Equal(t, id, view.ID, "FindJob")
-		_, err = GetJob(ctx, execOf(tx), id)
+		_, err = GetJob(ctx, tx, id)
 		require.NoError(t, err, "GetJob")
-		page, err := QueryJobs(ctx, execOf(tx), JobQuery{Kinds: []string{"reads.tx"}})
+		page, err := QueryJobs(ctx, tx, JobQuery{Kinds: []string{"reads.tx"}})
 		require.NoError(t, err)
 		assert.Len(t, page.Items, 1, "QueryJobs")
-		count, err := CountJobs(ctx, execOf(tx), JobQuery{Kinds: []string{"reads.tx"}})
+		count, err := CountJobs(ctx, tx, JobQuery{Kinds: []string{"reads.tx"}})
 		require.NoError(t, err)
 		assert.Equal(t, JobCount{N: 1}, count, "CountJobs")
-		views, err := ListJobs(ctx, execOf(tx), ListJobsParams{Kind: "reads.tx"})
+		views, err := ListJobs(ctx, tx, ListJobsParams{Kind: "reads.tx"})
 		require.NoError(t, err)
 		assert.Len(t, views, 1, "ListJobs")
-		progress, err := Progress(ctx, execOf(tx), parent)
+		progress, err := Progress(ctx, tx, parent)
 		require.NoError(t, err)
 		assert.Equal(t, 7, progress.Total, "Progress")
-		page, err = ListChildren(ctx, execOf(tx), parent, ListChildrenParams{})
+		page, err = ListChildren(ctx, tx, parent, ListChildrenParams{})
 		require.NoError(t, err)
 		assert.Len(t, page.Items, 7, "ListChildren")
-		depths, err := QueueDepths(ctx, execOf(tx))
+		depths, err := QueueDepths(ctx, tx)
 		require.NoError(t, err)
 		assert.EqualValues(t, 2, depths[0].Ready, "QueueDepths")
-		overview, err := Overview(ctx, execOf(tx), OverviewParams{Kind: "reads.tx"})
+		overview, err := Overview(ctx, tx, OverviewParams{Kind: "reads.tx"})
 		require.NoError(t, err)
 		assert.Equal(t, 1, overview.Total, "Overview")
-		require.NoError(t, gormOf(tx).Rollback().Error)
+		require.NoError(t, tx.Rollback(ctx))
 
-		_, err = FindJob(ctx, execOf(db), id)
+		_, err = FindJob(ctx, db, id)
 		require.ErrorIs(t, err, ErrJobNotFound, "rolled back")
 	})
 }
@@ -994,8 +994,7 @@ func readsNow() time.Time {
 
 // jobReadStatementSuite pins the statements each job read sends, by their
 // leading word: every one a SELECT, none in a transaction, and on PostgreSQL
-// one EXPLAIN more for a count past its cap. SQLite's once-per-process version
-// check is left out.
+// one EXPLAIN more for a count past its cap.
 //
 //nolint:funlen // one assertion per read
 func jobReadStatementSuite(t *testing.T, open dbOpener) {
@@ -1006,9 +1005,6 @@ func jobReadStatementSuite(t *testing.T, open dbOpener) {
 	ctx := fixedClockCtx(now)
 	log := &statementLog{}
 	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-		if normalizeSQL(query) == "SELECT sqlite_version()" {
-			return nil
-		}
 		log.mu.Lock()
 		log.verbs = append(log.verbs, sqlVerb(query))
 		log.mu.Unlock()
@@ -1016,7 +1012,7 @@ func jobReadStatementSuite(t *testing.T, open dbOpener) {
 	}})
 	selects := func(n int) []string { return slices.Repeat([]string{"SELECT"}, n) }
 	estimate := selects(1)
-	if gormOf(db).Name() == "postgres" {
+	if dialectOf(db) == DialectPostgres {
 		estimate = []string{"SELECT", "EXPLAIN"}
 	}
 	terminal := []JobState{StateSucceeded, StateCancelled, StateDiscarded}
@@ -1026,61 +1022,61 @@ func jobReadStatementSuite(t *testing.T, open dbOpener) {
 		call func() error
 		want []string
 	}{
-		{"QueryJobs", func() error { _, err := QueryJobs(ctx, execOf(db), JobQuery{}); return err }, selects(1)},
+		{"QueryJobs", func() error { _, err := QueryJobs(ctx, db, JobQuery{}); return err }, selects(1)},
 		{"QueryJobs, finished: a page per state", func() error {
-			_, err := QueryJobs(ctx, execOf(db), JobQuery{Sort: JobSortFinished, States: terminal})
+			_, err := QueryJobs(ctx, db, JobQuery{Sort: JobSortFinished, States: terminal})
 			return err
 		}, selects(3)},
-		{"CountJobs under the cap", func() error { _, err := CountJobs(ctx, execOf(db), JobQuery{}); return err }, selects(1)},
+		{"CountJobs under the cap", func() error { _, err := CountJobs(ctx, db, JobQuery{}); return err }, selects(1)},
 		{"CountJobs past the cap", func() error {
-			_, err := CountJobsWithOptions(ctx, execOf(db), JobQuery{}, CountOpts{Cap: 2})
+			_, err := CountJobsWithOptions(ctx, db, JobQuery{}, CountOpts{Cap: 2})
 			return err
 		}, estimate},
-		{"FindJob", func() error { _, err := FindJob(ctx, execOf(db), f.id("P")); return err }, selects(1)},
-		{"ListJobs", func() error { _, err := ListJobs(ctx, execOf(db), ListJobsParams{}); return err }, selects(1)},
-		{"GetJob and its run", func() error { _, err := GetJob(ctx, execOf(db), f.id("P")); return err }, selects(2)},
-		{"GetJob, never claimed", func() error { _, err := GetJob(ctx, execOf(db), f.id("C1")); return err }, selects(1)},
-		{"ListRuns", func() error { _, err := ListRuns(ctx, execOf(db), f.id("C2"), ListRunsParams{}); return err }, selects(1)},
-		{"LatestRun", func() error { _, _, err := LatestRun(ctx, execOf(db), f.id("C2")); return err }, selects(1)},
-		{"Overview", func() error { _, err := Overview(ctx, execOf(db), OverviewParams{}); return err }, selects(1)},
-		{"CountRuns", func() error { _, err := CountRuns(ctx, execOf(db)); return err }, selects(1)},
-		{"CountActiveJobs", func() error { _, err := CountActiveJobs(ctx, execOf(db)); return err }, selects(1)},
+		{"FindJob", func() error { _, err := FindJob(ctx, db, f.id("P")); return err }, selects(1)},
+		{"ListJobs", func() error { _, err := ListJobs(ctx, db, ListJobsParams{}); return err }, selects(1)},
+		{"GetJob and its run", func() error { _, err := GetJob(ctx, db, f.id("P")); return err }, selects(2)},
+		{"GetJob, never claimed", func() error { _, err := GetJob(ctx, db, f.id("C1")); return err }, selects(1)},
+		{"ListRuns", func() error { _, err := ListRuns(ctx, db, f.id("C2"), ListRunsParams{}); return err }, selects(1)},
+		{"LatestRun", func() error { _, _, err := LatestRun(ctx, db, f.id("C2")); return err }, selects(1)},
+		{"Overview", func() error { _, err := Overview(ctx, db, OverviewParams{}); return err }, selects(1)},
+		{"CountRuns", func() error { _, err := CountRuns(ctx, db); return err }, selects(1)},
+		{"CountActiveJobs", func() error { _, err := CountActiveJobs(ctx, db); return err }, selects(1)},
 		{"ListChildren", func() error {
-			_, err := ListChildren(ctx, execOf(db), f.id("P"), ListChildrenParams{})
+			_, err := ListChildren(ctx, db, f.id("P"), ListChildrenParams{})
 			return err
 		}, selects(1)},
 		// The root, then a count and the children of each level with children,
 		// and the last level's count.
-		{"JobTree", func() error { _, err := JobTree(ctx, execOf(db), f.id("P"), JobTreeParams{}); return err }, selects(8)},
-		{"Progress", func() error { _, err := Progress(ctx, execOf(db), f.id("P")); return err }, selects(3)},
-		{"Progress, nothing pending", func() error { _, err := Progress(ctx, execOf(db), f.id("C3")); return err }, selects(2)},
+		{"JobTree", func() error { _, err := JobTree(ctx, db, f.id("P"), JobTreeParams{}); return err }, selects(8)},
+		{"Progress", func() error { _, err := Progress(ctx, db, f.id("P")); return err }, selects(3)},
+		{"Progress, nothing pending", func() error { _, err := Progress(ctx, db, f.id("C3")); return err }, selects(2)},
 		{"ProgressMany", func() error {
-			_, err := ProgressMany(ctx, execOf(db), []string{f.id("P"), f.id("C3")})
+			_, err := ProgressMany(ctx, db, []string{f.id("P"), f.id("C3")})
 			return err
 		}, selects(2)},
 		{"ProgressByKind", func() error {
-			_, err := ProgressByKind(ctx, execOf(db), []string{"reads.item"})
+			_, err := ProgressByKind(ctx, db, []string{"reads.item"})
 			return err
 		}, selects(1)},
 		{"ChildOutputs", func() error {
-			_, err := ChildOutputs(ctx, execOf(db), f.id("P"), ListRunsParams{})
+			_, err := ChildOutputs(ctx, db, f.id("P"), ListRunsParams{})
 			return err
 		}, selects(2)},
 		{"ChildOutputs, no children", func() error {
-			_, err := ChildOutputs(ctx, execOf(db), f.id("C1"), ListRunsParams{})
+			_, err := ChildOutputs(ctx, db, f.id("C1"), ListRunsParams{})
 			return err
 		}, selects(1)},
-		{"ListRunning", func() error { _, err := ListRunning(ctx, execOf(db), ListRunningParams{}); return err }, selects(1)},
+		{"ListRunning", func() error { _, err := ListRunning(ctx, db, ListRunningParams{}); return err }, selects(1)},
 		{"ListFinished: a page per state", func() error {
-			_, err := ListFinished(ctx, execOf(db), ListFinishedParams{})
+			_, err := ListFinished(ctx, db, ListFinishedParams{})
 			return err
 		}, selects(3)},
-		{"SlowRuns", func() error { _, err := SlowRuns(ctx, execOf(db), SlowRunsParams{}); return err }, selects(1)},
+		{"SlowRuns", func() error { _, err := SlowRuns(ctx, db, SlowRunsParams{}); return err }, selects(1)},
 		// Three grouped counts, and the oldest ready job of each of the two
 		// queues with one.
-		{"QueueDepths", func() error { _, err := QueueDepths(ctx, execOf(db)); return err }, selects(5)},
-		{"CountActiveByKind", func() error { _, err := CountActiveByKind(ctx, execOf(db)); return err }, selects(1)},
-		{"WaitForJob, terminal", func() error { _, err := WaitForJob(ctx, execOf(db), f.id("C3")); return err }, selects(1)},
+		{"QueueDepths", func() error { _, err := QueueDepths(ctx, db); return err }, selects(5)},
+		{"CountActiveByKind", func() error { _, err := CountActiveByKind(ctx, db); return err }, selects(1)},
+		{"WaitForJob, terminal", func() error { _, err := WaitForJob(ctx, db, f.id("C3")); return err }, selects(1)},
 	} {
 		log.take()
 		require.NoError(t, c.call(), c.name)

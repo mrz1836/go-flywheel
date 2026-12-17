@@ -19,15 +19,15 @@ import (
 // second apart from base, so a created window is a range of them.
 func seedQueryShapesPG(t *testing.T, db Executor, base time.Time, n int) {
 	t.Helper()
-	require.NoError(t, gormOf(db).Exec(`
+	mustExec(t, db, `
 		WITH s AS (
 			SELECT g,
 			       CASE WHEN g % 100 = 3 THEN 'paused'
 			            ELSE (ARRAY['succeeded','succeeded','succeeded','discarded','available','retryable',
 			                        'scheduled','running','cancelled'])[1 + g % 9] END AS state,
-			       lpad(to_hex((extract(epoch FROM ?::timestamptz) * 1000)::bigint + g * 1000), 12, '0') AS ms,
-			       ?::timestamptz + g * interval '1 second' AS at
-			FROM generate_series(0, ?) AS g)
+			       lpad(to_hex((extract(epoch FROM $1::timestamptz) * 1000)::bigint + g * 1000), 12, '0') AS ms,
+			       $2::timestamptz + g * interval '1 second' AS at
+			FROM generate_series(0, $3) AS g)
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority, state, attempt,
 		                  max_attempts, scheduled_at, executor_class, tags, parent_job_id, finalized_at)
 		SELECT substr(ms, 1, 8) || '-' || substr(ms, 9, 4) || '-7000-8000-' || lpad(to_hex(g), 12, '0'),
@@ -38,7 +38,7 @@ func seedQueryShapesPG(t *testing.T, db Executor, base time.Time, n int) {
 		       CASE WHEN g % 10 = 0 THEN '["t1","t2"]' ELSE '[]' END::jsonb,
 		       CASE WHEN g % 20 = 1 THEN 'plan-parent-' || (g % 100) END,
 		       CASE WHEN state IN ('succeeded','discarded','cancelled') THEN at END
-		FROM s`, base, base, n-1).Error)
+		FROM s`, base, base, n-1)
 }
 
 // TestQueryJobsShapesReachTheirIndexesPostgres is the query's plan gate: with the
@@ -57,14 +57,14 @@ func TestQueryJobsShapesReachTheirIndexesPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	set, err := ExplorerIndexSet("postgres")
 	require.NoError(t, err)
-	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: set}))
+	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: set}))
 	base := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	seedQueryShapesPG(t, db, base, 5_000)
-	require.NoError(t, gormOf(db).Exec(`ANALYZE jobs; ANALYZE job_runs`).Error)
+	mustExec(t, db, `ANALYZE jobs; ANALYZE job_runs`)
 
 	query := func(q JobQuery) func(db Executor) {
 		return func(db Executor) {
-			_, err := QueryJobs(ctx, execOf(db), q)
+			_, err := QueryJobs(ctx, db, q)
 			require.NoError(t, err)
 		}
 	}
@@ -75,7 +75,7 @@ func TestQueryJobsShapesReachTheirIndexesPostgres(t *testing.T) {
 	}{
 		{"a_kind_newest_first", query(JobQuery{Kinds: []string{"plan.rare"}}), "jobs_explore_kind"},
 		{"a_kind_counted", func(db Executor) {
-			_, err := CountJobs(ctx, execOf(db), JobQuery{Kinds: []string{"plan.rare"}})
+			_, err := CountJobs(ctx, db, JobQuery{Kinds: []string{"plan.rare"}})
 			require.NoError(t, err)
 		}, "jobs_explore_kind"},
 		{"a_queue", query(JobQuery{Queues: []string{"q-rare"}}), "jobs_explore_queue"},

@@ -42,7 +42,7 @@ func feedRunIDs(page RunFinishPage) []string {
 func runJobID(t *testing.T, db Executor, runID string) string {
 	t.Helper()
 	var jobID string
-	require.NoError(t, gormOf(db).Model(&jobRunRow{}).Where("id = ?", runID).Pluck("job_id", &jobID).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT job_id FROM job_runs WHERE id = $1`, runID).Scan(&jobID))
 	require.NotEmpty(t, jobID)
 	return jobID
 }
@@ -66,7 +66,7 @@ func TestFinishFeedNeverSkipsALateCommitWithinTheSettleWindow(t *testing.T) {
 	}
 	writeHistory(t, db, []histRun{superseded, failed, feedRun("run-b", "alpha", feedNow.Add(-2*time.Second))})
 
-	first, err := ListRunFinishes(feedCtx(feedNow), execOf(db), ListRunFinishesParams{Since: feedNow.Add(-time.Hour)})
+	first, err := ListRunFinishes(feedCtx(feedNow), db, ListRunFinishesParams{Since: feedNow.Add(-time.Hour)})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"run-a", "run-f"}, feedRunIDs(first), "run-b finished inside the settle window, so it waits")
 	assert.True(t, first.Horizon.Equal(feedNow.Add(-DefaultFeedSettle)), "the horizon is now minus the settle: %v", first.Horizon)
@@ -92,25 +92,25 @@ func TestFinishFeedNeverSkipsALateCommitWithinTheSettleWindow(t *testing.T) {
 	// A finalize stamped before run-b's finish commits only now.
 	writeHistory(t, db, []histRun{feedRun("run-x", "alpha", feedNow.Add(-3*time.Second))})
 
-	held, err := ListRunFinishes(feedCtx(feedNow), execOf(db), ListRunFinishesParams{After: first.NextCursor})
+	held, err := ListRunFinishes(feedCtx(feedNow), db, ListRunFinishesParams{After: first.NextCursor})
 	require.NoError(t, err)
 	assert.Empty(t, held.Finishes, "both newer finishes are still inside the settle window")
 	assert.Equal(t, first.NextCursor, held.NextCursor, "a poll that scanned nothing keeps its position")
 
 	later := feedCtx(feedNow.Add(10 * time.Second))
-	settled, err := ListRunFinishes(later, execOf(db), ListRunFinishesParams{After: first.NextCursor})
+	settled, err := ListRunFinishes(later, db, ListRunFinishesParams{After: first.NextCursor})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"run-x", "run-b"}, feedRunIDs(settled), "the late commit is read, in finish order")
 
-	idle, err := ListRunFinishes(later, execOf(db), ListRunFinishesParams{After: settled.NextCursor})
+	idle, err := ListRunFinishes(later, db, ListRunFinishesParams{After: settled.NextCursor})
 	require.NoError(t, err)
 	assert.Empty(t, idle.Finishes, "nothing finished since")
 	assert.Equal(t, settled.NextCursor, idle.NextCursor)
 
-	byQueue, err := ListRunFinishes(later, execOf(db), ListRunFinishesParams{Since: feedNow.Add(-time.Hour), Queues: []string{"bulk"}})
+	byQueue, err := ListRunFinishes(later, db, ListRunFinishesParams{Since: feedNow.Add(-time.Hour), Queues: []string{"bulk"}})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"run-f"}, feedRunIDs(byQueue))
-	byKind, err := ListRunFinishes(later, execOf(db), ListRunFinishesParams{
+	byKind, err := ListRunFinishes(later, db, ListRunFinishesParams{
 		Since: feedNow.Add(-time.Hour), Kinds: []string{"alpha", "gamma"},
 	})
 	require.NoError(t, err)
@@ -135,7 +135,7 @@ func TestFinishFeedResumesExactlyFromItsCursor(t *testing.T) {
 	var got []string
 	p := ListRunFinishesParams{Since: feedNow.Add(-time.Hour), Limit: 2}
 	for range len(runs) + 1 {
-		page, err := ListRunFinishes(ctx, execOf(db), p)
+		page, err := ListRunFinishes(ctx, db, p)
 		require.NoError(t, err)
 		require.NotEmpty(t, page.NextCursor, "a page always has a cursor to poll from")
 		require.LessOrEqual(t, len(page.Finishes), 2)
@@ -168,7 +168,7 @@ func TestFinishFeedScansAtMostOneThousandEntriesAPage(t *testing.T) {
 	seedHistory(t, db, runs)
 
 	ctx := feedCtx(feedNow)
-	first, err := ListRunFinishes(ctx, execOf(db), ListRunFinishesParams{Since: feedNow.Add(-3 * time.Hour), Kinds: []string{"alpha"}})
+	first, err := ListRunFinishes(ctx, db, ListRunFinishesParams{Since: feedNow.Add(-3 * time.Hour), Kinds: []string{"alpha"}})
 	require.NoError(t, err)
 	assert.Empty(t, first.Finishes, "the match lies past the page's scan")
 	pos, err := decodeFeedCursor(first.NextCursor)
@@ -176,7 +176,7 @@ func TestFinishFeedScansAtMostOneThousandEntriesAPage(t *testing.T) {
 	assert.Equal(t, "beta-0999", pos.RunID, "the cursor passes the 1,000th entry scanned")
 	assert.True(t, pos.At.Equal(start.Add(999*time.Millisecond)), "at %v", pos.At)
 
-	second, err := ListRunFinishes(ctx, execOf(db), ListRunFinishesParams{After: first.NextCursor, Kinds: []string{"alpha"}})
+	second, err := ListRunFinishes(ctx, db, ListRunFinishesParams{After: first.NextCursor, Kinds: []string{"alpha"}})
 	require.NoError(t, err)
 	require.Equal(t, []string{"alpha-old"}, feedRunIDs(second))
 	assert.Equal(t, "alpha", second.Finishes[0].Kind, "the kind an older binary left empty is read through the job")
@@ -195,17 +195,17 @@ func TestFinishFeedStartsAtTheHorizon(t *testing.T) {
 		feedRun("run-new", "alpha", feedNow.Add(-4*time.Second)),
 	})
 
-	first, err := ListRunFinishes(feedCtx(feedNow), execOf(db), ListRunFinishesParams{})
+	first, err := ListRunFinishes(feedCtx(feedNow), db, ListRunFinishesParams{})
 	require.NoError(t, err)
 	assert.Empty(t, first.Finishes, "nothing at or before the horizon is new, and run-new has not settled")
 	assert.True(t, first.Horizon.Equal(feedNow.Add(-DefaultFeedSettle)))
 	require.NotEmpty(t, first.NextCursor)
 
-	next, err := ListRunFinishes(feedCtx(feedNow.Add(10*time.Second)), execOf(db), ListRunFinishesParams{After: first.NextCursor})
+	next, err := ListRunFinishes(feedCtx(feedNow.Add(10*time.Second)), db, ListRunFinishesParams{After: first.NextCursor})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"run-new"}, feedRunIDs(next))
 
-	settle, err := ListRunFinishes(feedCtx(feedNow), execOf(db), ListRunFinishesParams{Settle: 30 * time.Second})
+	settle, err := ListRunFinishes(feedCtx(feedNow), db, ListRunFinishesParams{Settle: 30 * time.Second})
 	require.NoError(t, err)
 	assert.True(t, settle.Horizon.Equal(feedNow.Add(-30*time.Second)), "a Settle of its own moves the horizon")
 }
@@ -220,10 +220,10 @@ func TestFinishFeedPassesEntriesWhoseRunIsGone(t *testing.T) {
 		feedRun("run-kept", "alpha", feedNow.Add(-25*time.Second)),
 		feedRun("run-gone-2", "alpha", feedNow.Add(-20*time.Second)),
 	})
-	require.NoError(t, gormOf(db).Exec(`DELETE FROM job_runs WHERE id IN ?`, []string{"run-gone-1", "run-gone-2"}).Error)
+	mustExec(t, db, `DELETE FROM job_runs WHERE id IN ($1, $2)`, "run-gone-1", "run-gone-2")
 
 	ctx := feedCtx(feedNow)
-	first, err := ListRunFinishes(ctx, execOf(db), ListRunFinishesParams{Since: feedNow.Add(-time.Hour)})
+	first, err := ListRunFinishes(ctx, db, ListRunFinishesParams{Since: feedNow.Add(-time.Hour)})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"run-kept"}, feedRunIDs(first))
 	pos, err := decodeFeedCursor(first.NextCursor)
@@ -231,7 +231,7 @@ func TestFinishFeedPassesEntriesWhoseRunIsGone(t *testing.T) {
 	assert.Equal(t, "run-gone-2", pos.RunID, "the cursor passes the last entry scanned, its run gone or not")
 
 	writeHistory(t, db, []histRun{feedRun("run-next", "alpha", feedNow.Add(-10*time.Second))})
-	next, err := ListRunFinishes(ctx, execOf(db), ListRunFinishesParams{After: first.NextCursor})
+	next, err := ListRunFinishes(ctx, db, ListRunFinishesParams{After: first.NextCursor})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"run-next"}, feedRunIDs(next))
 }
@@ -260,7 +260,7 @@ func TestFinishFeedRefusesABadRequest(t *testing.T) {
 	for _, c := range refused {
 		t.Run(c.name, func(t *testing.T) {
 			session, rec := recordStatements(t, db)
-			_, err := ListRunFinishes(ctx, execOf(session), c.p)
+			_, err := ListRunFinishes(ctx, session, c.p)
 			requireFieldRefusal(t, err, c.field)
 			assert.Empty(t, rec.stmt, "a refusal runs no statement")
 		})
@@ -273,7 +273,7 @@ func TestFinishFeedRefusesABadRequest(t *testing.T) {
 		}
 		writeHistory(t, db, runs)
 		for _, c := range []struct{ limit, want int }{{0, 100}, {-3, 100}, {7, 7}, {500, MaxReadLimit}} {
-			page, err := ListRunFinishes(ctx, execOf(db), ListRunFinishesParams{Since: feedNow.Add(-2 * time.Hour), Limit: c.limit})
+			page, err := ListRunFinishes(ctx, db, ListRunFinishesParams{Since: feedNow.Add(-2 * time.Hour), Limit: c.limit})
 			require.NoError(t, err)
 			assert.Len(t, page.Finishes, c.want, "Limit %d", c.limit)
 		}

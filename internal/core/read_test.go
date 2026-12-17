@@ -15,16 +15,13 @@ import (
 // control id/kind/state/parent without going through the producer path.
 func seedJob(t testing.TB, db Executor, row jobRow) {
 	t.Helper()
-	if len(row.Args) == 0 {
-		row.Args = jsonText("{}")
-	}
-	require.NoError(t, gormOf(db).Create(&row).Error)
+	insertJob(t, db, row)
 }
 
 // seedRun writes a job_runs row directly for ListRuns ordering/cursor tests.
 func seedRun(t testing.TB, db Executor, row jobRunRow) {
 	t.Helper()
-	require.NoError(t, gormOf(db).Create(&row).Error)
+	insertRun(t, db, row)
 }
 
 func TestFindJobHitReturnsView(t *testing.T) {
@@ -41,7 +38,7 @@ func TestFindJobHitReturnsView(t *testing.T) {
 		CreatedAt:   enq,
 	})
 
-	view, err := FindJob(context.Background(), execOf(db), "job-1")
+	view, err := FindJob(context.Background(), db, "job-1")
 	require.NoError(t, err)
 	assert.Equal(t, "job-1", view.ID)
 	assert.Equal(t, "test.kind", view.Kind)
@@ -55,7 +52,7 @@ func TestFindJobMissReturnsErrJobNotFound(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	_, err := FindJob(context.Background(), execOf(db), "missing")
+	_, err := FindJob(context.Background(), db, "missing")
 	require.ErrorIs(t, err, ErrJobNotFound)
 }
 
@@ -63,9 +60,9 @@ func TestFindJobSoftDeletedIsExcluded(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	seedJob(t, db, jobRow{ID: "job-del", Kind: "k", State: string(StateAvailable)})
-	require.NoError(t, gormOf(db).Where("id = ?", "job-del").Delete(&jobRow{}).Error)
+	softDeleteJob(t, db, "job-del")
 
-	_, err := FindJob(context.Background(), execOf(db), "job-del")
+	_, err := FindJob(context.Background(), db, "job-del")
 	require.ErrorIs(t, err, ErrJobNotFound)
 }
 
@@ -74,7 +71,7 @@ func TestFindJobNilParentRendersEmptyString(t *testing.T) {
 	db := newDB(t)
 	seedJob(t, db, jobRow{ID: "job-np", Kind: "k", State: string(StateAvailable)})
 
-	view, err := FindJob(context.Background(), execOf(db), "job-np")
+	view, err := FindJob(context.Background(), db, "job-np")
 	require.NoError(t, err)
 	assert.Equal(t, "", view.ParentJobID)
 }
@@ -87,7 +84,7 @@ func TestListRunsNewestFirstOrdering(t *testing.T) {
 	seedRun(t, db, jobRunRow{ID: "r2", JobID: "j", Attempt: 2, ExecutorClass: "local", ExecutorID: "e", Outcome: string(OutcomeSuccess), StartedAt: base.Add(time.Minute), CreatedAt: base.Add(time.Minute)})
 	seedRun(t, db, jobRunRow{ID: "rOther", JobID: "other", Attempt: 1, ExecutorClass: "local", ExecutorID: "e", Outcome: string(OutcomeStarted), StartedAt: base, CreatedAt: base})
 
-	runs, err := ListRuns(context.Background(), execOf(db), "j", ListRunsParams{})
+	runs, err := ListRuns(context.Background(), db, "j", ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 2)
 	assert.Equal(t, "r2", runs[0].ID, "newest run first")
@@ -111,7 +108,7 @@ func TestListRunsSurfacesOutputAndError(t *testing.T) {
 		Outcome: string(OutcomeSuccess), StartedAt: base.Add(time.Minute), CreatedAt: base.Add(time.Minute),
 	})
 
-	runs, err := ListRuns(context.Background(), execOf(db), "j", ListRunsParams{})
+	runs, err := ListRuns(context.Background(), db, "j", ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 2)
 
@@ -139,14 +136,14 @@ func TestListRunsBeforeCursorAndLimit(t *testing.T) {
 	}
 
 	// Cursor strictly excludes rows at/after the newest row's created_at.
-	runs, err := ListRuns(context.Background(), execOf(db), "j", ListRunsParams{Before: base.Add(2 * time.Minute)})
+	runs, err := ListRuns(context.Background(), db, "j", ListRunsParams{Before: base.Add(2 * time.Minute)})
 	require.NoError(t, err)
 	require.Len(t, runs, 2)
 	assert.Equal(t, "b", runs[0].ID)
 	assert.Equal(t, "a", runs[1].ID)
 
 	// Limit caps the page (newest first).
-	limited, err := ListRuns(context.Background(), execOf(db), "j", ListRunsParams{Limit: 1})
+	limited, err := ListRuns(context.Background(), db, "j", ListRunsParams{Limit: 1})
 	require.NoError(t, err)
 	require.Len(t, limited, 1)
 	assert.Equal(t, "c", limited[0].ID)
@@ -177,8 +174,7 @@ func TestListRunsPagesLegacyLocalZoneRows(t *testing.T) {
 			ID: l.id, JobID: "j", Attempt: l.attempt, ExecutorID: "e",
 			Outcome: string(OutcomeError), StartedAt: l.at, CreatedAt: l.at,
 		})
-		require.NoError(t, gormOf(db).Exec(`UPDATE job_runs SET started_at = ?, created_at = ? WHERE id = ?`,
-			l.text, l.text, l.id).Error)
+		mustExec(t, db, `UPDATE job_runs SET started_at = $1, created_at = $2 WHERE id = $3`, l.text, l.text, l.id)
 	}
 	newest := time.Date(2026, 3, 29, 1, 45, 0, 123_456_789, time.UTC)
 	seedRun(t, db, jobRunRow{
@@ -186,7 +182,7 @@ func TestListRunsPagesLegacyLocalZoneRows(t *testing.T) {
 		Outcome: string(OutcomeSuccess), StartedAt: newest, CreatedAt: newest,
 	})
 
-	all, err := ListRuns(ctx, execOf(db), "j", ListRunsParams{})
+	all, err := ListRuns(ctx, db, "j", ListRunsParams{})
 	require.NoError(t, err)
 	require.Equal(t, []string{"r3", "r2", "r1"}, runIDs(all), "newest attempt first, whatever zone each row is in")
 	assert.True(t, all[1].StartedAt.Equal(legacy[1].at), "the legacy text reads back as its instant")
@@ -196,7 +192,7 @@ func TestListRunsPagesLegacyLocalZoneRows(t *testing.T) {
 		var got []string
 		p := ListRunsParams{Limit: 1}
 		for range 4 {
-			page, err := ListRuns(ctx, execOf(db), "j", p)
+			page, err := ListRuns(ctx, db, "j", p)
 			require.NoError(t, err)
 			if len(page) == 0 {
 				break
@@ -212,7 +208,7 @@ func TestListRunsPagesLegacyLocalZoneRows(t *testing.T) {
 		var got []string
 		p := ListRunsParams{Limit: 1}
 		for range 4 {
-			page, err := ListRuns(ctx, execOf(db), "j", p)
+			page, err := ListRuns(ctx, db, "j", p)
 			require.NoError(t, err)
 			if len(page) == 0 {
 				break
@@ -228,7 +224,7 @@ func TestListRunsPagesLegacyLocalZoneRows(t *testing.T) {
 	t.Run("a cursor between two legacy rows", func(t *testing.T) {
 		t.Parallel()
 		// A millisecond after r1, in a third zone: r1 is older, r2 is not.
-		page, err := ListRuns(ctx, execOf(db), "j", ListRunsParams{
+		page, err := ListRuns(ctx, db, "j", ListRunsParams{
 			Before: legacy[0].at.Add(time.Millisecond).In(time.FixedZone("x", -5*3600)),
 		})
 		require.NoError(t, err)
@@ -253,7 +249,7 @@ func TestOverviewGroupsByStateWithTotal(t *testing.T) {
 	seedJob(t, db, jobRow{ID: "o3", Kind: "alpha", State: string(StateSucceeded)})
 	seedJob(t, db, jobRow{ID: "o4", Kind: "beta", State: string(StateRunning)})
 
-	all, err := Overview(context.Background(), execOf(db), OverviewParams{})
+	all, err := Overview(context.Background(), db, OverviewParams{})
 	require.NoError(t, err)
 	assert.Equal(t, 4, all.Total)
 	assert.Equal(t, 2, all.CountsByState[string(StateAvailable)])
@@ -268,7 +264,7 @@ func TestOverviewKindFilter(t *testing.T) {
 	seedJob(t, db, jobRow{ID: "k2", Kind: "alpha", State: string(StateSucceeded)})
 	seedJob(t, db, jobRow{ID: "k3", Kind: "beta", State: string(StateAvailable)})
 
-	view, err := Overview(context.Background(), execOf(db), OverviewParams{Kind: "alpha"})
+	view, err := Overview(context.Background(), db, OverviewParams{Kind: "alpha"})
 	require.NoError(t, err)
 	assert.Equal(t, 2, view.Total)
 	assert.Equal(t, 1, view.CountsByState[string(StateAvailable)])
@@ -281,9 +277,9 @@ func TestOverviewExcludesSoftDeleted(t *testing.T) {
 	db := newDB(t)
 	seedJob(t, db, jobRow{ID: "s1", Kind: "alpha", State: string(StateAvailable)})
 	seedJob(t, db, jobRow{ID: "s2", Kind: "alpha", State: string(StateAvailable)})
-	require.NoError(t, gormOf(db).Where("id = ?", "s2").Delete(&jobRow{}).Error)
+	softDeleteJob(t, db, "s2")
 
-	view, err := Overview(context.Background(), execOf(db), OverviewParams{})
+	view, err := Overview(context.Background(), db, OverviewParams{})
 	require.NoError(t, err)
 	assert.Equal(t, 1, view.Total)
 }
@@ -313,7 +309,7 @@ func TestCountRunsCountsEveryAttempt(t *testing.T) {
 	seedRun(t, db, jobRunRow{ID: "cr1", JobID: "j", Attempt: 1, ExecutorClass: "local", ExecutorID: "e", Outcome: string(OutcomeStarted), StartedAt: base, CreatedAt: base})
 	seedRun(t, db, jobRunRow{ID: "cr2", JobID: "j", Attempt: 2, ExecutorClass: "local", ExecutorID: "e", Outcome: string(OutcomeSuccess), StartedAt: base, CreatedAt: base})
 
-	n, err := CountRuns(context.Background(), execOf(db))
+	n, err := CountRuns(context.Background(), db)
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, n)
 }
@@ -326,7 +322,7 @@ func TestCountActiveJobsCountsOnlyNonTerminal(t *testing.T) {
 	seedJob(t, db, jobRow{ID: "ca3", Kind: "k", State: string(StateSucceeded)})
 	seedJob(t, db, jobRow{ID: "ca4", Kind: "k", State: string(StateDiscarded)})
 
-	n, err := CountActiveJobs(context.Background(), execOf(db))
+	n, err := CountActiveJobs(context.Background(), db)
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, n)
 }
@@ -339,16 +335,16 @@ func TestListJobsFiltersOrdersAndLimits(t *testing.T) {
 	seedJob(t, db, jobRow{ID: "lj2", Kind: "alpha", State: string(StateSucceeded), CreatedAt: base.Add(time.Minute)})
 	seedJob(t, db, jobRow{ID: "lj3", Kind: "beta", State: string(StateAvailable), CreatedAt: base.Add(2 * time.Minute)})
 
-	all, err := ListJobs(context.Background(), execOf(db), ListJobsParams{})
+	all, err := ListJobs(context.Background(), db, ListJobsParams{})
 	require.NoError(t, err)
 	require.Len(t, all, 3)
 	assert.Equal(t, "lj3", all[0].ID, "jobs are returned newest first")
 
-	avail, err := ListJobs(context.Background(), execOf(db), ListJobsParams{State: string(StateAvailable)})
+	avail, err := ListJobs(context.Background(), db, ListJobsParams{State: string(StateAvailable)})
 	require.NoError(t, err)
 	assert.Len(t, avail, 2, "the state filter is applied")
 
-	limited, err := ListJobs(context.Background(), execOf(db), ListJobsParams{Kind: "alpha", Limit: 1})
+	limited, err := ListJobs(context.Background(), db, ListJobsParams{Kind: "alpha", Limit: 1})
 	require.NoError(t, err)
 	require.Len(t, limited, 1, "the kind filter and limit are applied")
 	assert.Equal(t, "lj2", limited[0].ID, "the newest alpha job is returned")
@@ -358,9 +354,9 @@ func TestListJobsExcludesSoftDeleted(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	seedJob(t, db, jobRow{ID: "ljd", Kind: "k", State: string(StateAvailable)})
-	require.NoError(t, gormOf(db).Where("id = ?", "ljd").Delete(&jobRow{}).Error)
+	softDeleteJob(t, db, "ljd")
 
-	got, err := ListJobs(context.Background(), execOf(db), ListJobsParams{})
+	got, err := ListJobs(context.Background(), db, ListJobsParams{})
 	require.NoError(t, err)
 	assert.Empty(t, got)
 }
@@ -419,20 +415,19 @@ func assertJobViewProjectionIsComplete(t *testing.T, db Executor) {
 	}
 	seedJob(t, db, fixture)
 
-	var full jobRow
-	require.NoError(t, gormOf(db).Where("id = ?", fixture.ID).First(&full).Error)
+	full := loadJob(t, db, fixture.ID)
 	want := jobViewFromRow(full)
 	require.Equal(t, []string{"a", "b"}, want.Tags, "the fixture round-trips")
 
-	found, err := FindJob(ctx, execOf(db), fixture.ID)
+	found, err := FindJob(ctx, db, fixture.ID)
 	require.NoError(t, err)
 	assert.Equal(t, want, found, "FindJob")
 
-	listed, err := ListJobs(ctx, execOf(db), ListJobsParams{})
+	listed, err := ListJobs(ctx, db, ListJobsParams{})
 	require.NoError(t, err)
 	assert.Equal(t, []JobView{want}, listed, "ListJobs")
 
-	finished, err := ListFinished(ctx, execOf(db), ListFinishedParams{})
+	finished, err := ListFinished(ctx, db, ListFinishedParams{})
 	require.NoError(t, err)
 	assert.Equal(t, []JobView{want}, finished, "ListFinished")
 }
@@ -451,11 +446,11 @@ func TestJobViewReadsNeverLoadArgs(t *testing.T) {
 	ctx := context.Background()
 
 	reads := captureSQL(t, db, func(db Executor) {
-		_, err := FindJob(ctx, execOf(db), "job-full")
+		_, err := FindJob(ctx, db, "job-full")
 		require.NoError(t, err)
-		_, err = ListJobs(ctx, execOf(db), ListJobsParams{})
+		_, err = ListJobs(ctx, db, ListJobsParams{})
 		require.NoError(t, err)
-		_, err = ListFinished(ctx, execOf(db), ListFinishedParams{})
+		_, err = ListFinished(ctx, db, ListFinishedParams{})
 		require.NoError(t, err)
 	})
 	require.Len(t, reads, 5, "FindJob, ListJobs, and one ListFinished page per terminal state")
@@ -508,7 +503,7 @@ func TestLatestRun(t *testing.T) {
 			for _, r := range tc.runs {
 				seedRun(t, db, r)
 			}
-			got, ok, err := LatestRun(context.Background(), execOf(db), tc.jobID)
+			got, ok, err := LatestRun(context.Background(), db, tc.jobID)
 			require.NoError(t, err)
 			if tc.wantID == "" {
 				assert.False(t, ok)
@@ -529,7 +524,7 @@ func TestLatestRunSurfacesAReadError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	closeDB(t, db)
-	_, ok, err := LatestRun(context.Background(), execOf(db), "j")
+	_, ok, err := LatestRun(context.Background(), db, "j")
 	require.ErrorContains(t, err, "flywheel: list runs")
 	assert.False(t, ok)
 }

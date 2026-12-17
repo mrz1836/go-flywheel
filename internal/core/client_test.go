@@ -23,21 +23,20 @@ type kindlessArgs struct {
 func TestInsertTypedArgsWritesRowAndReturnsID(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(execOf(db))
+	c := NewClient(db)
 
 	id, err := Insert(context.Background(), c, typedArgs{Value: "hello"}, InsertOpts{})
 	require.NoError(t, err)
 	require.NotEmpty(t, id)
 
-	var count int64
-	require.NoError(t, gormOf(db).Table("jobs").Where("id = ?", id).Count(&count).Error)
+	count := countRows(t, db, "jobs WHERE id = $1", id)
 	assert.EqualValues(t, 1, count)
 }
 
 func TestInsertWithoutKindFunctionReturnsErrMissingKind(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(execOf(db))
+	c := NewClient(db)
 
 	_, err := Insert(context.Background(), c, kindlessArgs{Value: "x"}, InsertOpts{})
 	require.ErrorIs(t, err, ErrMissingKind)
@@ -46,7 +45,7 @@ func TestInsertWithoutKindFunctionReturnsErrMissingKind(t *testing.T) {
 func TestInsertUniqueKeyCollisionReturnsErrAlreadyEnqueued(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(execOf(db))
+	c := NewClient(db)
 
 	_, err := Insert(context.Background(), c, typedArgs{Value: "a"}, InsertOpts{UniqueKey: "k"})
 	require.NoError(t, err)
@@ -58,14 +57,13 @@ func TestInsertUniqueKeyCollisionReturnsErrAlreadyEnqueued(t *testing.T) {
 func TestEnqueueArbitraryKindWritesAvailableRowWithDefaults(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(execOf(db))
+	c := NewClient(db)
 
 	id, err := Enqueue(context.Background(), c, "seed.kind", []byte(`{"k":"v"}`), InsertOpts{})
 	require.NoError(t, err)
 	require.NotEmpty(t, id)
 
-	var row jobRow
-	require.NoError(t, gormOf(db).Where("id = ?", id).First(&row).Error)
+	row := loadJob(t, db, id)
 	assert.Equal(t, "seed.kind", row.Kind)
 	assert.Equal(t, string(StateAvailable), row.State)
 	assert.Equal(t, defaultQueue, row.Queue)
@@ -77,13 +75,12 @@ func TestEnqueueArbitraryKindWritesAvailableRowWithDefaults(t *testing.T) {
 func TestEnqueueHonorsUniqueKeyAndQueueOpts(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(execOf(db))
+	c := NewClient(db)
 
 	id, err := Enqueue(context.Background(), c, "seed.kind", []byte(`{}`), InsertOpts{UniqueKey: "uk-1", Queue: "custom"})
 	require.NoError(t, err)
 
-	var row jobRow
-	require.NoError(t, gormOf(db).Where("id = ?", id).First(&row).Error)
+	row := loadJob(t, db, id)
 	require.NotNil(t, row.UniqueKey)
 	assert.Equal(t, "uk-1", *row.UniqueKey)
 	assert.Equal(t, "custom", row.Queue)
@@ -95,15 +92,14 @@ func TestEnqueueHonorsUniqueKeyAndQueueOpts(t *testing.T) {
 func TestInsertTxOverrideWritesOnSuppliedConnection(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	c := NewClient(execOf(db))
+	c := NewClient(db)
 
-	err := inTx(context.Background(), execOf(db), func(tx Executor) error {
-		_, e := Insert(context.Background(), c, typedArgs{Value: "in-tx"}, InsertOpts{Exec: execOf(tx)})
+	err := inTx(context.Background(), db, func(tx Executor) error {
+		_, e := Insert(context.Background(), c, typedArgs{Value: "in-tx"}, InsertOpts{Exec: tx})
 		return e
 	})
 	require.NoError(t, err)
 
-	var count int64
-	require.NoError(t, gormOf(db).Table("jobs").Count(&count).Error)
+	count := countRows(t, db, "jobs")
 	assert.EqualValues(t, 1, count, "Insert with Tx must still land exactly one row")
 }

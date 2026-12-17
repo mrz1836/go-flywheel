@@ -88,10 +88,10 @@ func TestListChildrenPagesNewestFirst(t *testing.T) {
 		{name: "c4", parent: "p", state: StateRunning},
 		{name: "c5", parent: "p", state: StateRetryable},
 	})
-	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", ids["deleted"]).Update("deleted_at", treeDay0).Error)
-	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", ids["c3"]).Updates(map[string]any{
-		"attempt": 2, "metadata": jsonText(`{"batch":"b-1"}`),
-	}).Error)
+	mustExec(t, db, `UPDATE jobs SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`,
+		treeDay0, time.Now(), ids["deleted"])
+	mustExec(t, db, `UPDATE jobs SET attempt = $1, metadata = $2, updated_at = $3 WHERE id = $4 AND deleted_at IS NULL`,
+		2, jsonText(`{"batch":"b-1"}`), time.Now(), ids["c3"])
 	for attempt, msg := range map[int]string{1: "first try", 2: "gave up"} {
 		at := treeDay0.Add(time.Hour)
 		class := string(ErrorPermanent)
@@ -105,7 +105,7 @@ func TestListChildrenPagesNewestFirst(t *testing.T) {
 	var got []string
 	p := ListChildrenParams{Limit: 2}
 	for range 4 {
-		page, err := ListChildren(ctx, execOf(db), ids["p"], p)
+		page, err := ListChildren(ctx, db, ids["p"], p)
 		require.NoError(t, err)
 		require.LessOrEqual(t, len(page.Items), 2)
 		got = append(got, childKeys(t, ids, page)...)
@@ -117,7 +117,7 @@ func TestListChildrenPagesNewestFirst(t *testing.T) {
 	}
 	assert.Equal(t, []string{"c5", "c4", "c3", "c2", "c1"}, got, "newest first, soft-deleted and other parents' children left out")
 
-	all, err := ListChildren(ctx, execOf(db), ids["p"], ListChildrenParams{})
+	all, err := ListChildren(ctx, db, ids["p"], ListChildrenParams{})
 	require.NoError(t, err)
 	require.Len(t, all.Items, 5)
 	assert.Empty(t, all.NextCursor)
@@ -130,16 +130,16 @@ func TestListChildrenPagesNewestFirst(t *testing.T) {
 	assert.JSONEq(t, `{}`, string(all.Items[0].Metadata))
 	assert.Nil(t, all.Items[0].LatestRun, "a child never claimed has no run")
 
-	failed, err := ListChildren(ctx, execOf(db), ids["p"], ListChildrenParams{States: []JobState{StateRetryable, StateDiscarded}})
+	failed, err := ListChildren(ctx, db, ids["p"], ListChildrenParams{States: []JobState{StateRetryable, StateDiscarded}})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"c5", "c3", "c2"}, childKeys(t, ids, failed))
 
-	unknown, err := ListChildren(ctx, execOf(db), "no-such-parent", ListChildrenParams{})
+	unknown, err := ListChildren(ctx, db, "no-such-parent", ListChildrenParams{})
 	require.NoError(t, err)
 	assert.NotNil(t, unknown.Items)
 	assert.Empty(t, unknown.Items)
 	assert.Empty(t, unknown.NextCursor)
-	empty, err := ListChildren(ctx, execOf(db), "", ListChildrenParams{})
+	empty, err := ListChildren(ctx, db, "", ListChildrenParams{})
 	require.NoError(t, err)
 	assert.Empty(t, empty.Items, "an empty parent id names no parent")
 
@@ -155,7 +155,7 @@ func TestListChildrenPagesNewestFirst(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			session, rec := recordStatements(t, db)
-			_, err := ListChildren(ctx, execOf(session), ids["p"], c.p)
+			_, err := ListChildren(ctx, session, ids["p"], c.p)
 			requireFieldRefusal(t, err, c.field)
 			assert.Empty(t, rec.stmt, "a refusal runs no statement")
 		})
@@ -204,7 +204,9 @@ func seedWide(t *testing.T, db Executor, parentID string, n int) {
 			CreatedAt: at, UpdatedAt: at, ScheduledAt: at, ParentJobID: &parent, Args: jsonText("{}"),
 		}
 	}
-	require.NoError(t, gormOf(db).CreateInBatches(rows, 200).Error)
+	for i := range rows {
+		require.NoError(t, createJob(context.Background(), db, &rows[i]))
+	}
 }
 
 // TestJobTreeStopsAtItsDepthAndNodeBounds proves JobTree lists a root and its
@@ -246,7 +248,7 @@ func TestJobTreeStopsAtItsDepthAndNodeBounds(t *testing.T) {
 	})
 	walk := func(root string, p JobTreeParams) JobTreeResult {
 		t.Helper()
-		res, err := JobTree(ctx, execOf(db), ids[root], p)
+		res, err := JobTree(ctx, db, ids[root], p)
 		require.NoError(t, err)
 		return res
 	}
@@ -307,10 +309,11 @@ func TestJobTreeStopsAtItsDepthAndNodeBounds(t *testing.T) {
 	assert.True(t, wide.Truncated)
 	assert.Equal(t, DefaultTreeNodes, walk("wide", JobTreeParams{}).Nodes, "zero lists DefaultTreeNodes")
 
-	_, err := JobTree(ctx, execOf(db), "no-such-job", JobTreeParams{})
+	_, err := JobTree(ctx, db, "no-such-job", JobTreeParams{})
 	require.ErrorIs(t, err, ErrJobNotFound)
-	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", ids["w"]).Update("deleted_at", treeDay0).Error)
-	_, err = JobTree(ctx, execOf(db), ids["w"], JobTreeParams{})
+	mustExec(t, db, `UPDATE jobs SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`,
+		treeDay0, time.Now(), ids["w"])
+	_, err = JobTree(ctx, db, ids["w"], JobTreeParams{})
 	require.ErrorIs(t, err, ErrJobNotFound, "a soft-deleted root is not found")
 }
 
@@ -339,10 +342,10 @@ var treeDialectSeeds = []treeSeed{
 func seedTreeDialectFixture(t *testing.T, db Executor) map[string]string {
 	t.Helper()
 	ids := seedTree(t, db, treeDialectSeeds)
-	// UpdateColumn writes the one column, so updated_at keeps the seeded time and
+	// Each update writes the one column, so updated_at keeps the seeded time and
 	// two databases seeded at different moments hold the same rows.
-	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", ids["gone"]).UpdateColumn("deleted_at", treeDay0).Error)
-	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", ids["x"]).UpdateColumn("parent_job_id", ids["z"]).Error)
+	mustExec(t, db, `UPDATE jobs SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL`, treeDay0, ids["gone"])
+	mustExec(t, db, `UPDATE jobs SET parent_job_id = $1 WHERE id = $2 AND deleted_at IS NULL`, ids["z"], ids["x"])
 	return ids
 }
 
@@ -366,7 +369,7 @@ func walkTreeDialectFixture(t *testing.T, db Executor, ids map[string]string) ma
 	t.Helper()
 	out := make(map[string]JobTreeResult, len(treeDialectWalks))
 	for _, w := range treeDialectWalks {
-		res, err := JobTree(context.Background(), execOf(db), ids[w.root], w.params)
+		res, err := JobTree(context.Background(), db, ids[w.root], w.params)
 		require.NoError(t, err, w.name)
 		res.Root = treeInUTC(res.Root)
 		out[w.name] = res
@@ -462,7 +465,7 @@ func TestChildOutputsCanIncludeUnfinishedChildren(t *testing.T) {
 	seedChildRun(t, db, ids["running"], 1, OutcomeError, `{"try":1}`)
 	seedChildRun(t, db, ids["running"], 2, OutcomeStarted, "")
 
-	outs, err := ChildOutputsWithOptions(ctx, execOf(db), ids["p"], ChildOutputsOpts{
+	outs, err := ChildOutputsWithOptions(ctx, db, ids["p"], ChildOutputsOpts{
 		States: []JobState{StateSucceeded, StateRetryable, StateRunning},
 	})
 	require.NoError(t, err)
@@ -476,18 +479,18 @@ func TestChildOutputsCanIncludeUnfinishedChildren(t *testing.T) {
 	assert.Equal(t, ids["done"], outs[2].JobID)
 	assert.JSONEq(t, `{"n":1}`, string(outs[2].Output))
 
-	waiting, err := ChildOutputsWithOptions(ctx, execOf(db), ids["p"], ChildOutputsOpts{States: []JobState{StateAvailable}})
+	waiting, err := ChildOutputsWithOptions(ctx, db, ids["p"], ChildOutputsOpts{States: []JobState{StateAvailable}})
 	require.NoError(t, err)
 	assert.Equal(t, []ChildOutput{{JobID: ids["waiting"], State: StateAvailable}}, waiting, "a child never claimed has no attempt")
 
-	paged, err := ChildOutputsWithOptions(ctx, execOf(db), ids["p"], ChildOutputsOpts{
+	paged, err := ChildOutputsWithOptions(ctx, db, ids["p"], ChildOutputsOpts{
 		States: []JobState{StateSucceeded, StateRetryable, StateRunning}, Before: treeDay0.Add(5 * time.Minute), Limit: 1,
 	})
 	require.NoError(t, err)
 	require.Len(t, paged, 1)
 	assert.Equal(t, ids["retrying"], paged[0].JobID, "Before and Limit page the chosen states")
 
-	_, err = ChildOutputsWithOptions(ctx, execOf(db), ids["p"], ChildOutputsOpts{States: []JobState{StateRunning, "lost"}})
+	_, err = ChildOutputsWithOptions(ctx, db, ids["p"], ChildOutputsOpts{States: []JobState{StateRunning, "lost"}})
 	requireFieldRefusal(t, err, "states")
 }
 
@@ -512,11 +515,13 @@ func TestChildOutputsKeepsItsContract(t *testing.T) {
 			Args: jsonText("{}"),
 		})
 	}
-	require.NoError(t, gormOf(db).CreateInBatches(rows, 200).Error)
+	for i := range rows {
+		require.NoError(t, createJob(context.Background(), db, &rows[i]))
+	}
 	seedChildRun(t, db, rows[0].ID, 1, OutcomeError, `{"try":1}`)
 	seedChildRun(t, db, rows[0].ID, 2, OutcomeSuccess, `{"try":2}`)
 
-	all, err := ChildOutputs(ctx, execOf(db), parent, ListRunsParams{})
+	all, err := ChildOutputs(ctx, db, parent, ListRunsParams{})
 	require.NoError(t, err)
 	terminal := 0
 	for _, r := range rows {
@@ -545,11 +550,11 @@ func TestChildOutputsKeepsItsContract(t *testing.T) {
 		"an_attempt_mark": {BeforeAttempt: 2, Limit: 5},
 	} {
 		t.Run(name, func(t *testing.T) {
-			legacy, err := ChildOutputs(ctx, execOf(db), parent, p)
+			legacy, err := ChildOutputs(ctx, db, parent, p)
 			require.NoError(t, err)
-			opts, err := ChildOutputsWithOptions(ctx, execOf(db), parent, ChildOutputsOpts{Before: p.Before, Limit: p.Limit})
+			opts, err := ChildOutputsWithOptions(ctx, db, parent, ChildOutputsOpts{Before: p.Before, Limit: p.Limit})
 			require.NoError(t, err)
-			explicit, err := ChildOutputsWithOptions(ctx, execOf(db), parent, ChildOutputsOpts{
+			explicit, err := ChildOutputsWithOptions(ctx, db, parent, ChildOutputsOpts{
 				States: TerminalStates(), Before: p.Before, Limit: p.Limit,
 			})
 			require.NoError(t, err)

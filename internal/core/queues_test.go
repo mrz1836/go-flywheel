@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -19,12 +20,15 @@ var queueOperator = Actor{Type: ActorUser, ID: "u1", Reason: "provider outage", 
 // queueRow reads queue's job_queues row, and false when it has none.
 func queueRow(t testing.TB, db Executor, queue string) (jobQueueRow, bool) {
 	t.Helper()
-	var rows []jobQueueRow
-	require.NoError(t, gormOf(db).Where("queue = ?", queue).Find(&rows).Error)
-	if len(rows) == 0 {
+	var r jobQueueRow
+	err := db.QueryRow(context.Background(), `SELECT queue, paused_at, paused_by_type, paused_by_id, paused_reason, `+
+		`updated_at, max_concurrency FROM job_queues WHERE queue = $1`, queue).
+		Scan(&r.Queue, &r.PausedAt, &r.PausedByType, &r.PausedByID, &r.PausedReason, &r.UpdatedAt, &r.MaxConcurrency)
+	if errors.Is(err, sql.ErrNoRows) {
 		return jobQueueRow{}, false
 	}
-	return rows[0], true
+	require.NoError(t, err)
+	return r, true
 }
 
 // TestPauseQueueRecordsTheActorAndReasonOnce proves a pause and a resume each
@@ -41,7 +45,7 @@ func TestPauseQueueRecordsTheActorAndReasonOnce(t *testing.T) {
 	ctx := clockCtx(WithActor(context.Background(), queueOperator), clock.NewFixedClock(at))
 	seedJob(t, db, jobRow{ID: "queued-1", Kind: "leaf", Queue: "a", State: string(StateAvailable), ScheduledAt: at})
 
-	require.NoError(t, PauseQueue(ctx, execOf(db), "a"))
+	require.NoError(t, PauseQueue(ctx, db, "a"))
 	row, ok := queueRow(t, db, "a")
 	require.True(t, ok, "the pause creates the queue's row")
 	require.NotNil(t, row.PausedAt)
@@ -61,12 +65,12 @@ func TestPauseQueueRecordsTheActorAndReasonOnce(t *testing.T) {
 	assert.Equal(t, string(StateAvailable), jobState(t, db, "queued-1"), "a pause holds the queue, not its jobs")
 
 	later := clockCtx(WithActor(context.Background(), Actor{Type: ActorAgent, ID: "bot"}), clock.NewFixedClock(at.Add(time.Hour)))
-	require.NoError(t, PauseQueue(later, execOf(db), "a"), "re-pausing a paused queue is not an error")
+	require.NoError(t, PauseQueue(later, db, "a"), "re-pausing a paused queue is not an error")
 	again, _ := queueRow(t, db, "a")
 	assert.Equal(t, row, again, "and changes nothing: the first pause's time and actor stay")
 	assert.Len(t, auditRows(t, db, "a"), 1, "and records nothing")
 
-	require.NoError(t, ResumeQueue(later, execOf(db), "a"))
+	require.NoError(t, ResumeQueue(later, db, "a"))
 	resumed, ok := queueRow(t, db, "a")
 	require.True(t, ok, "a resume keeps the row")
 	assert.Nil(t, resumed.PausedAt)
@@ -78,14 +82,14 @@ func TestPauseQueueRecordsTheActorAndReasonOnce(t *testing.T) {
 	assert.Equal(t, string(AuditResumed), entries[1].Action)
 	assert.Equal(t, "bot", entries[1].ActorID)
 
-	require.NoError(t, ResumeQueue(later, execOf(db), "a"), "resuming a queue that isn't paused is not an error")
+	require.NoError(t, ResumeQueue(later, db, "a"), "resuming a queue that isn't paused is not an error")
 	assert.Len(t, auditRows(t, db, "a"), 2, "and records nothing")
-	require.NoError(t, ResumeQueue(later, execOf(db), "never-paused"))
+	require.NoError(t, ResumeQueue(later, db, "never-paused"))
 	_, ok = queueRow(t, db, "never-paused")
 	assert.False(t, ok, "a resume creates no row")
 	assert.Empty(t, auditRows(t, db, "never-paused"))
 
-	require.NoError(t, PauseQueue(ctx, execOf(db), "unused"), "a queue no job has used can be paused")
+	require.NoError(t, PauseQueue(ctx, db, "unused"), "a queue no job has used can be paused")
 	unused, ok := queueRow(t, db, "unused")
 	require.True(t, ok)
 	assert.NotNil(t, unused.PausedAt)
@@ -93,10 +97,10 @@ func TestPauseQueueRecordsTheActorAndReasonOnce(t *testing.T) {
 
 	for _, call := range []func(context.Context, Executor, string) error{PauseQueue, ResumeQueue} {
 		var ve *ValidationError
-		require.ErrorAs(t, call(ctx, execOf(db), ""), &ve)
+		require.ErrorAs(t, call(ctx, db, ""), &ve)
 		assert.Equal(t, "queue", ve.Field)
 		for _, bad := range invalidActors() {
-			assertRefusedActor(t, call(WithActor(context.Background(), bad.actor), execOf(db), "refused"), bad)
+			assertRefusedActor(t, call(WithActor(context.Background(), bad.actor), db, "refused"), bad)
 		}
 	}
 	_, ok = queueRow(t, db, "refused")
@@ -106,7 +110,7 @@ func TestPauseQueueRecordsTheActorAndReasonOnce(t *testing.T) {
 
 	hookErr := errors.New("host record failed")
 	failing := WithAuditHook(ctx, func(context.Context, Executor, []AuditEntry) error { return hookErr })
-	require.ErrorIs(t, PauseQueue(failing, execOf(db), "hooked"), hookErr)
+	require.ErrorIs(t, PauseQueue(failing, db, "hooked"), hookErr)
 	hooked, ok := queueRow(t, db, "hooked")
 	assert.False(t, ok && hooked.PausedAt != nil, "the hook's error rolls the pause back")
 	assert.Empty(t, auditRows(t, db, "hooked"))
@@ -115,7 +119,7 @@ func TestPauseQueueRecordsTheActorAndReasonOnce(t *testing.T) {
 		seen = append(seen, e...)
 		return nil
 	})
-	require.NoError(t, PauseQueue(recording, execOf(db), "hooked"))
+	require.NoError(t, PauseQueue(recording, db, "hooked"))
 	require.Len(t, seen, 1, "the hook runs with the pause's entry")
 	assert.Equal(t, AuditTargetQueue, seen[0].TargetType)
 	assert.Equal(t, "hooked", seen[0].TargetID)
@@ -144,12 +148,12 @@ func TestListQueuesMergesDepthAndPauseState(t *testing.T) {
 		ID: "e-1", Kind: "leaf", Queue: "e", State: string(StateSucceeded), ScheduledAt: past, FinalizedAt: &past,
 	})
 
-	require.NoError(t, PauseQueue(ctx, execOf(db), "a"))
-	require.NoError(t, PauseQueue(ctx, execOf(db), "c"))
-	require.NoError(t, PauseQueue(ctx, execOf(db), "d"))
-	require.NoError(t, ResumeQueue(ctx, execOf(db), "d"))
+	require.NoError(t, PauseQueue(ctx, db, "a"))
+	require.NoError(t, PauseQueue(ctx, db, "c"))
+	require.NoError(t, PauseQueue(ctx, db, "d"))
+	require.NoError(t, ResumeQueue(ctx, db, "d"))
 
-	queues, err := ListQueues(ctx, execOf(db))
+	queues, err := ListQueues(ctx, db)
 	require.NoError(t, err)
 	names := make([]string, len(queues))
 	for i, q := range queues {
