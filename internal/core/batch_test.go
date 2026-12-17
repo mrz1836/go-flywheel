@@ -61,8 +61,8 @@ func TestConflictChunkSkipsIntraBatchDuplicate(t *testing.T) {
 	ctx := context.Background()
 
 	rows := []jobRow{
-		buildRow(ctx, "k", []byte(`{}`), InsertOpts{UniqueKey: "same"}),
-		buildRow(ctx, "k", []byte(`{}`), InsertOpts{UniqueKey: "same"}),
+		buildRow(processClock(ctx), "k", []byte(`{}`), InsertOpts{UniqueKey: "same"}),
+		buildRow(processClock(ctx), "k", []byte(`{}`), InsertOpts{UniqueKey: "same"}),
 	}
 	landed, err := conflictInsertChunk(ctx, db, rows)
 	require.NoError(t, err)

@@ -469,7 +469,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, db.QueryRow(ctx, `SELECT `+allJobColumns+` FROM jobs WHERE unique_key = $1 AND deleted_at IS NULL
 			ORDER BY id LIMIT 1`, "seam-key").Scan(jobRowDest(&child)...))
 
-		reference, err := buildChildRow(ctx, fu, parentID, parentID, InsertSourceFollowUp, nil, traceContext{})
+		reference, err := buildChildRow(ctx, processClock(ctx), fu, parentID, parentID, InsertSourceFollowUp, nil, traceContext{})
 		require.NoError(t, err)
 		referenceKey := "seam-reference"
 		reference.UniqueKey = &referenceKey

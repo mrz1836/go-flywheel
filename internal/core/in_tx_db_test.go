@@ -86,7 +86,7 @@ func inTxDBSuite(t *testing.T, open dbOpener) {
 // insert proves both statements ran in one transaction.
 func writeThroughBoth(ctx context.Context, t *testing.T, ex Executor) string {
 	t.Helper()
-	row := buildRow(ctx, "tx.handle", []byte(`{}`), InsertOpts{})
+	row := buildRow(processClock(ctx), "tx.handle", []byte(`{}`), InsertOpts{})
 	require.NoError(t, completeRow(&row))
 	_, err := ex.Exec(ctx, insertChildSQL, insertArgs(&row)...)
 	require.NoError(t, err)

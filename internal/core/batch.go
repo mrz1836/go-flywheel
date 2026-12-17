@@ -161,6 +161,7 @@ func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpt
 	}
 	chunkSize := chunkSizeFor(dialectOf(target.ex), opts.ChunkSize)
 
+	now := clockOf(ctx, target.ex)
 	rows := make([]jobRow, len(items))
 	ids := make([]string, len(items))
 	for i := range items {
@@ -169,7 +170,7 @@ func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpt
 		if err != nil {
 			return BatchResult{}, fmt.Errorf("jobs: insert many: item %d: %w", i, err)
 		}
-		rows[i] = buildRow(ctx, items[i].Kind, items[i].Args, itemOpts)
+		rows[i] = buildRow(now, items[i].Kind, items[i].Args, itemOpts)
 		st.apply(&rows[i])
 		ids[i] = rows[i].ID
 	}
@@ -317,7 +318,9 @@ func InsertManyTyped[A Args](
 // iteration and the transaction policy wrap it per caller.
 //
 // Every row is completed and checked first (completeRow), so a refused row fails
-// its chunk before any SQL runs. The chunk is then one statement, insertJobsSQL:
+// its chunk before any SQL runs. The chunk is then one statement, insertJobsSQL
+// with insertArgsOn's values, so a time a row leaves zero is the database's
+// now() when the database decides:
 // a targetless ON CONFLICT DO NOTHING skips any row that collides on a unique
 // index — with an existing job, or with a row earlier in the same statement —
 // without raising an error, so a collision never aborts the transaction the chunk
@@ -336,14 +339,15 @@ func conflictInsertChunk(ctx context.Context, ex Executor, rows []jobRow) (map[s
 	if len(rows) == 0 {
 		return map[string]struct{}{}, nil
 	}
+	now := clockOf(ctx, ex)
 	args := make([]any, 0, len(rows)*insertJobColumnCount)
 	for i := range rows {
 		if err := completeRow(&rows[i]); err != nil {
 			return nil, err
 		}
-		args = append(args, insertArgs(&rows[i])...)
+		args = append(args, insertArgsOn(&rows[i], now)...)
 	}
-	returned, err := ex.Query(ctx, insertJobsSQL(len(rows)), args...)
+	returned, err := ex.Query(ctx, insertJobsSQL(len(rows), dialectOf(ex)), args...)
 	if err != nil {
 		return nil, err
 	}

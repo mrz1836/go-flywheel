@@ -1153,8 +1153,12 @@ const renewLeasePostgresSQL = `UPDATE jobs SET ` +
 // UniqueKey and, when fu.Parent, a parent_job_id, but never a UniqueActiveKey. It
 // is shared by InsertChild (one child), insertFollowUps (the chunked fan-out), and
 // the barrier's continuation, so they cannot drift on a child's row shape.
+//
+// Its created_at, updated_at and default due time are now's: left zero for the
+// insert to stamp with the database's now() when the database decides
+// (insertArgsOn), its reading otherwise.
 func buildChildRow(
-	ctx context.Context, fu FollowUp, parentID, spawnedBy string, source InsertSource, d *kindDefaults,
+	ctx context.Context, now dbClock, fu FollowUp, parentID, spawnedBy string, source InsertSource, d *kindDefaults,
 	inherited traceContext,
 ) (jobRow, error) {
 	payload, err := json.Marshal(fu.Args)
@@ -1175,11 +1179,10 @@ func buildChildRow(
 	if err != nil {
 		return jobRow{}, fmt.Errorf("jobs: build follow-up %q: %w", fu.Kind, err)
 	}
-	now := processNow(ctx)
 	row := jobRow{
 		ID:            ids.NewID(),
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		CreatedAt:     now.stamp(),
+		UpdatedAt:     now.stamp(),
 		Metadata:      st.metadata,
 		Kind:          fu.Kind,
 		Queue:         queue,
@@ -1187,7 +1190,7 @@ func buildChildRow(
 		Priority:      orInt(routed.Priority, defaultPriority),
 		State:         string(StateAvailable),
 		MaxAttempts:   orInt(routed.MaxAttempts, defaultMaxAttempts),
-		ScheduledAt:   now,
+		ScheduledAt:   now.stamp(),
 		ExecutorClass: string(routed.ExecutorClass),
 		Tags:          st.tags,
 	}
@@ -1228,15 +1231,20 @@ func buildChildRow(
 func (d *baseDriver) InsertChild(
 	ctx context.Context, ex Executor, fu FollowUp, parentID string,
 ) error {
-	row, err := buildChildRow(ctx, fu, parentID, parentID, InsertSourceFollowUp,
+	ex = withSQLiteTimes(ex)
+	now := clockOf(ctx, ex)
+	row, err := buildChildRow(ctx, now, fu, parentID, parentID, InsertSourceFollowUp,
 		kindDefaultsFrom(ctx, fu.Kind), traceContext{})
 	if err != nil {
 		return err
 	}
-	ex = withSQLiteTimes(ex)
 	err = completeRow(&row)
 	if err == nil {
-		_, err = ex.Exec(ctx, insertChildSQL, insertArgs(&row)...)
+		query := insertChildSQL
+		if now.postgres {
+			query = insertChildPostgresSQL
+		}
+		_, err = ex.Exec(ctx, query, insertArgsOn(&row, now)...)
 	}
 	switch {
 	case err == nil:
@@ -1253,6 +1261,12 @@ func (d *baseDriver) InsertChild(
 // ErrAlreadyEnqueued from the violation itself.
 const insertChildSQL = `INSERT INTO jobs (` + insertJobColumns + `) ` +
 	`VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`
+
+// insertChildPostgresSQL is insertChildSQL on PostgreSQL, where a NULL
+// created_at, updated_at or scheduled_at is the database's now() (insertJobsSQL).
+const insertChildPostgresSQL = `INSERT INTO jobs (` + insertJobColumns + `) ` +
+	`VALUES ($1, COALESCE($2::timestamptz, now()), COALESCE($3::timestamptz, now()), $4, $5, $6, $7, $8, $9, ` +
+	`$10, $11, $12, COALESCE($13::timestamptz, now()), $14, $15, $16, $17, $18)`
 
 // sweep runs reclaim in bounded batches until the backlog is drained or ctx is
 // cancelled, reporting the total reclaimed across every batch.
@@ -1653,9 +1667,10 @@ func (d *baseDriver) insertFollowUps(
 	}
 
 	inherited := traceContextOf(parentMetadata)
+	now := clockOf(ctx, ex)
 	rows := make([]jobRow, len(followUps))
 	for i, fu := range followUps {
-		row, err := buildChildRow(ctx, fu, parentID, parentID, InsertSourceFollowUp,
+		row, err := buildChildRow(ctx, now, fu, parentID, parentID, InsertSourceFollowUp,
 			kindDefaultsFrom(ctx, fu.Kind), inherited)
 		if err != nil {
 			return 0, err
@@ -1857,7 +1872,8 @@ func fireBarrierIfCompleteOn(
 	if err != nil {
 		return false, err
 	}
-	row, err := buildChildRow(ctx, fu, parentID, spawnedBy, InsertSourceBarrier, d, traceContextOf(spawnedByMetadata))
+	row, err := buildChildRow(ctx, clockOf(ctx, ex), fu, parentID, spawnedBy, InsertSourceBarrier, d,
+		traceContextOf(spawnedByMetadata))
 	if err != nil {
 		return false, err
 	}

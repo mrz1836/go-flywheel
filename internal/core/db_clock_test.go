@@ -18,6 +18,13 @@ func withProcessSkew(ctx context.Context, skew time.Duration) context.Context {
 	return context.WithValue(ctx, processSkewKey{}, skew)
 }
 
+// processClock is the process's clock as a dbClock, for a test that builds a
+// row in Go and writes it with every time set, as the runtime does where the
+// database does not decide.
+func processClock(ctx context.Context) dbClock {
+	return dbClock{at: processNow(ctx)}
+}
+
 // TestProcessSkewShiftsOnlyTheWallClock pins the test-only skew: it moves the
 // wall clock's reading, and an attached clock wins over it untouched.
 func TestProcessSkewShiftsOnlyTheWallClock(t *testing.T) {

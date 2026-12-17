@@ -97,6 +97,16 @@ func callClock(ctx context.Context, ex Executor, at time.Time) dbClock {
 	return c
 }
 
+// stamp is the time a row built in Go carries for now: at, or the zero time
+// when the database decides, which the insert binds as NULL for the database to
+// stamp (insertArgsOn).
+func (c dbClock) stamp() time.Time {
+	if c.server {
+		return time.Time{}
+	}
+	return c.at
+}
+
 // utc returns c with at in UTC, for a column the core stores in UTC.
 func (c dbClock) utc() dbClock {
 	c.at = c.at.UTC()
