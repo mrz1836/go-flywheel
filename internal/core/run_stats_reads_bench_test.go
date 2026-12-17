@@ -8,8 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // BenchmarkRunStatsReadCalls measures, one call at a time, the reads behind a
@@ -42,7 +41,7 @@ const (
 
 // seedRunStatsBench writes the benchmark's fixture around now, the end of the
 // history, and returns the run whose log lines it wrote.
-func seedRunStatsBench(b *testing.B, db *gorm.DB, now time.Time) string {
+func seedRunStatsBench(b *testing.B, db Executor, now time.Time) string {
 	b.Helper()
 	rng := rand.New(rand.NewPCG(31, 7)) //nolint:gosec // deterministic fixture
 	runs := randomHistory(rng, benchStatsRuns, now.Add(-benchStatsSpan), benchStatsSpan)
@@ -71,7 +70,7 @@ func seedRunStatsBench(b *testing.B, db *gorm.DB, now time.Time) string {
 	audit := make([]jobAuditRow, benchAuditEntries)
 	for i := range audit {
 		audit[i] = jobAuditRow{
-			ID: models.NewID(), CreatedAt: now.Add(-time.Duration(benchAuditEntries-i) * time.Minute),
+			ID: ids.NewID(), CreatedAt: now.Add(-time.Duration(benchAuditEntries-i) * time.Minute),
 			TargetType: string(AuditTargetJob), TargetID: live[i%len(live)].ID, Action: string(AuditRetried),
 			ActorType: string(ActorUser), ActorID: "ops@example.com", Details: jsonText(`{"from_state": "discarded"}`),
 		}
@@ -80,7 +79,7 @@ func seedRunStatsBench(b *testing.B, db *gorm.DB, now time.Time) string {
 
 	nodes := make([]jobNodeRow, benchNodes)
 	for i := range nodes {
-		id := models.NewID()
+		id := ids.NewID()
 		started := now.Add(-time.Duration(benchNodes-i) * time.Hour)
 		nodes[i] = jobNodeRow{
 			ID: id, ExecutorID: "host-" + id + ":42", Host: "host-" + id, Version: "v1.2", CommitHash: "c0ffee",
@@ -104,7 +103,7 @@ func seedRunStatsBench(b *testing.B, db *gorm.DB, now time.Time) string {
 		buckets = append(buckets, limiterBucketRow{Resource: resource, Tokens: i, RefilledAt: now, UpdatedAt: now})
 		for h := range 3 {
 			holds = append(holds, limiterHoldRow{
-				Token: models.NewID(), Resource: resource, N: 1, ExpiresAt: now.Add(time.Duration(h-1) * time.Minute),
+				Token: ids.NewID(), Resource: resource, N: 1, ExpiresAt: now.Add(time.Duration(h-1) * time.Minute),
 			})
 		}
 	}
@@ -120,7 +119,7 @@ func seedRunStatsBench(b *testing.B, db *gorm.DB, now time.Time) string {
 	}
 	benchCreate(b, db, samples)
 
-	runID := models.NewID()
+	runID := ids.NewID()
 	lines := make([]jobRunLogRow, benchLogLines)
 	for i := range lines {
 		lines[i] = jobRunLogRow{
@@ -133,20 +132,20 @@ func seedRunStatsBench(b *testing.B, db *gorm.DB, now time.Time) string {
 }
 
 // benchCreate inserts rows in batches, failing the benchmark on an error.
-func benchCreate[T any](b *testing.B, db *gorm.DB, rows []T) {
+func benchCreate[T any](b *testing.B, db Executor, rows []T) {
 	b.Helper()
-	if err := db.CreateInBatches(rows, 200).Error; err != nil {
+	if err := gormOf(db).CreateInBatches(rows, 200).Error; err != nil {
 		b.Fatalf("seed %T: %v", rows, err)
 	}
 }
 
 // benchRunStatsReadCalls runs one sub-benchmark per read on db, seeded once.
-func benchRunStatsReadCalls(b *testing.B, db *gorm.DB) {
+func benchRunStatsReadCalls(b *testing.B, db Executor) {
 	b.Helper()
 	now := rollupBase.Add(benchStatsSpan)
 	runID := seedRunStatsBench(b, db, now)
-	if db.Name() == "postgres" {
-		if err := db.Exec(`ANALYZE`).Error; err != nil {
+	if gormOf(db).Name() == "postgres" {
+		if err := gormOf(db).Exec(`ANALYZE`).Error; err != nil {
 			b.Fatal(err)
 		}
 	}

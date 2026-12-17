@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // defaultPeriodicIntervalSeconds is the every-minute cadence the scheduler
@@ -21,30 +21,30 @@ const defaultPeriodicIntervalSeconds = 60
 // installPeriodic seeds a JobPeriodic row directly, bypassing the
 // work-context BeforeSave hook. The scheduler reads job_periodics rows so
 // this is the minimum setup needed.
-func installPeriodic(t *testing.T, db *gorm.DB, slug, kind string, nextRunAt time.Time, active bool) {
+func installPeriodic(t *testing.T, db Executor, slug, kind string, nextRunAt time.Time, active bool) {
 	t.Helper()
-	require.NoError(t, db.Exec(
+	require.NoError(t, gormOf(db).Exec(
 		`INSERT INTO job_periodics(id, slug, kind, args_template, queue, interval_seconds, next_run_at, is_active, created_at, updated_at)
 		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		models.NewID(), slug, kind, "{}", "periodic", defaultPeriodicIntervalSeconds, nextRunAt, active,
+		ids.NewID(), slug, kind, "{}", "periodic", defaultPeriodicIntervalSeconds, nextRunAt, active,
 		time.Now().UTC(), time.Now().UTC(),
 	).Error)
 }
 
-func installPeriodicCron(t *testing.T, db *gorm.DB, slug, kind, cronExpr string, nextRunAt time.Time) {
+func installPeriodicCron(t *testing.T, db Executor, slug, kind, cronExpr string, nextRunAt time.Time) {
 	t.Helper()
-	require.NoError(t, db.Exec(
+	require.NoError(t, gormOf(db).Exec(
 		`INSERT INTO job_periodics(id, slug, kind, args_template, queue, cron_expr, next_run_at, is_active, created_at, updated_at)
 		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		models.NewID(), slug, kind, "{}", "periodic", cronExpr, nextRunAt, true,
+		ids.NewID(), slug, kind, "{}", "periodic", cronExpr, nextRunAt, true,
 		time.Now().UTC(), time.Now().UTC(),
 	).Error)
 }
 
-func jobCount(t *testing.T, db *gorm.DB, kind string) int64 {
+func jobCount(t *testing.T, db Executor, kind string) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", kind).Count(&n).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", kind).Count(&n).Error)
 	return n
 }
 
@@ -56,7 +56,7 @@ func TestSchedulerTickFiresIntervalAndAdvancesNextRunAt(t *testing.T) {
 	// Anchor a fixed clock so the test is unaffected by wall-clock drift /
 	// stored-text-vs-time-Time round-trip subtleties.
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	due := now.Add(-time.Minute)
 	installPeriodic(t, db, "tick-interval", "test.interval", due, true)
@@ -67,7 +67,7 @@ func TestSchedulerTickFiresIntervalAndAdvancesNextRunAt(t *testing.T) {
 	assert.Positive(t, jobCount(t, db, "test.interval"))
 
 	var nextRunAt time.Time
-	require.NoError(t, db.Table("job_periodics").
+	require.NoError(t, gormOf(db).Table("job_periodics").
 		Select("next_run_at").Where("slug = ?", "tick-interval").Scan(&nextRunAt).Error)
 	assert.True(t, nextRunAt.After(now), "NextRunAt must be advanced past now after firing")
 }
@@ -78,7 +78,7 @@ func TestSchedulerTickFiresCron(t *testing.T) {
 	sched := newScheduler(t, db)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	due := now.Add(-2 * time.Minute)
 	installPeriodicCron(t, db, "tick-cron", "test.cron", "*/1 * * * *", due)
@@ -95,7 +95,7 @@ func TestSchedulerTickIdempotentOnRepeatTick(t *testing.T) {
 	sched := newScheduler(t, db)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	due := now.Add(-time.Minute)
 	installPeriodic(t, db, "tick-idem", "test.idem", due, true)
@@ -119,7 +119,7 @@ func TestSchedulerTickSkipsInactiveDefinitions(t *testing.T) {
 	sched := newScheduler(t, db)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	due := now.Add(-time.Minute)
 	installPeriodic(t, db, "tick-inactive", "test.inactive", due, false)
@@ -136,7 +136,7 @@ func TestSchedulerTickBackfillsAtMostBackfillCapJobs(t *testing.T) {
 	sched := newScheduler(t, db)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	// 60s interval, due-time was 1 hour ago = 60 missed buckets. The default
 	// backfill cap is 10.
@@ -156,19 +156,19 @@ func TestSchedulerSweepReclaimsExpiredLeases(t *testing.T) {
 
 	now := time.Now().UTC()
 	pastLease := now.Add(-time.Minute)
-	jobID := models.NewID()
-	require.NoError(t, db.Exec(
+	jobID := ids.NewID()
+	require.NoError(t, gormOf(db).Exec(
 		`INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, executor_class, leased_until, tags, created_at, updated_at, metadata)
 		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		jobID, "test.k", "default", "{}", 100, string(StateRunning), 1, 25, now, string(AnyClass), pastLease, "[]", now, now, "{}",
 	).Error)
-	require.NoError(t, db.Exec(
+	require.NoError(t, gormOf(db).Exec(
 		`INSERT INTO job_runs(id, job_id, attempt, executor_class, executor_id, started_at, outcome, created_at)
 		 VALUES (?,?,?,?,?,?,?,?)`,
-		models.NewID(), jobID, 1, "local", "h1", now.Add(-time.Hour), string(OutcomeStarted), now.Add(-time.Hour),
+		ids.NewID(), jobID, 1, "local", "h1", now.Add(-time.Hour), string(OutcomeStarted), now.Add(-time.Hour),
 	).Error)
 
-	reclaimed, err := sched.Sweep(clockCtx(context.Background(), models.NewFixedClock(now)))
+	reclaimed, err := sched.Sweep(clockCtx(context.Background(), clock.NewFixedClock(now)))
 	require.NoError(t, err)
 	assert.Equal(t, 1, reclaimed)
 }
@@ -183,19 +183,19 @@ func TestSchedulerSweepFiresOnSweep(t *testing.T) {
 	sched := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Observer: obs})
 
 	now := time.Now().UTC()
-	jobID := models.NewID()
-	require.NoError(t, db.Exec(
+	jobID := ids.NewID()
+	require.NoError(t, gormOf(db).Exec(
 		`INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, executor_class, leased_until, tags, created_at, updated_at, metadata)
 		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		jobID, "test.k", "default", "{}", 100, string(StateRunning), 1, 25, now, string(AnyClass), now.Add(-time.Minute), "[]", now, now, "{}",
 	).Error)
-	require.NoError(t, db.Exec(
+	require.NoError(t, gormOf(db).Exec(
 		`INSERT INTO job_runs(id, job_id, attempt, executor_class, executor_id, started_at, outcome, created_at)
 		 VALUES (?,?,?,?,?,?,?,?)`,
-		models.NewID(), jobID, 1, "local", "h1", now.Add(-time.Hour), string(OutcomeStarted), now.Add(-time.Hour),
+		ids.NewID(), jobID, 1, "local", "h1", now.Add(-time.Hour), string(OutcomeStarted), now.Add(-time.Hour),
 	).Error)
 
-	reclaimed, err := sched.Sweep(clockCtx(context.Background(), models.NewFixedClock(now)))
+	reclaimed, err := sched.Sweep(clockCtx(context.Background(), clock.NewFixedClock(now)))
 	require.NoError(t, err)
 	require.Equal(t, 1, reclaimed)
 

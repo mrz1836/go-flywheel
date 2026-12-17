@@ -10,7 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -84,7 +84,7 @@ func TestBugHuntB1TruncateIsRuneAware(t *testing.T) {
 
 	// The error_payload JSON must round-trip and carry the identical message.
 	var rawRun jobRunRow
-	require.NoError(t, db.Table("job_runs").Where("job_id = ?", id).First(&rawRun).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Where("job_id = ?", id).First(&rawRun).Error)
 	require.NotEmpty(t, rawRun.ErrorPayload, "error_payload is written alongside error_message")
 	// The payload holds a boolean and a number beside the message once the
 	// message was cut, so it decodes into map[string]any.
@@ -131,7 +131,7 @@ func TestBugHuntB2TickIsolatesBadDefinition(t *testing.T) {
 	sched := newScheduler(t, db)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 	due := now.Add(-time.Minute)
 
 	// Insertion order is the scan order (rowid). The broken definition is first,
@@ -228,12 +228,12 @@ func TestBugHuntB4SnoozeNeverDiscards(t *testing.T) {
 	assert.EqualValues(t, snoozes+1, w.calls.Load(), "every snooze ran plus the final success")
 
 	var maxAttempts int
-	require.NoError(t, db.Table("jobs").Select("max_attempts").Where("id = ?", id).Scan(&maxAttempts).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Select("max_attempts").Where("id = ?", id).Scan(&maxAttempts).Error)
 	assert.Equal(t, startMaxAttempts+snoozes, maxAttempts, "each snooze raised max_attempts by one")
 
 	// Every snooze attempt recorded a snooze outcome; the final one a success.
 	var snoozeRuns int64
-	require.NoError(t, db.Table("job_runs").
+	require.NoError(t, gormOf(db).Table("job_runs").
 		Where("job_id = ? AND outcome = ?", id, string(OutcomeSnooze)).Count(&snoozeRuns).Error)
 	assert.EqualValues(t, snoozes, snoozeRuns, "one snooze outcome per snooze")
 }

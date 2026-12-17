@@ -6,10 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // barrierFollowUps builds n Parent child follow-ups of the given kind.
@@ -44,7 +43,7 @@ func claimOne(t testing.TB, d Driver, ctx context.Context) RawJob {
 //nolint:revive // ctx-as-second-arg matches the testing.TB-first helper convention
 func finalizeJob(t testing.TB, d Driver, ctx context.Context, raw RawJob, result Result, workErr error) FinalizeOutcome {
 	t.Helper()
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, raw, time.Now(), "local", "exec"))
 	out, err := d.Finalize(ctx, raw, runID, result, workErr, time.Now())
 	require.NoError(t, err)
@@ -56,7 +55,7 @@ func finalizeJob(t testing.TB, d Driver, ctx context.Context, raw RawJob, result
 // afterwards the children are available on the default queue.
 //
 //nolint:revive // ctx-as-second-arg matches the testing.TB-first helper convention
-func declareBarrierParent(t testing.TB, d Driver, db *gorm.DB, ctx context.Context, childKind, contKind string, childCount int) string {
+func declareBarrierParent(t testing.TB, d Driver, db Executor, ctx context.Context, childKind, contKind string, childCount int) string {
 	t.Helper()
 	ids := seedClaimable(t, db, 1)
 	parent := claimOneFrom(t, d, ctx, "default")
@@ -69,10 +68,10 @@ func declareBarrierParent(t testing.TB, d Driver, db *gorm.DB, ctx context.Conte
 }
 
 // countJobsOfKind counts non-deleted jobs of a kind.
-func countJobsOfKind(t testing.TB, db *gorm.DB, kind string) int64 {
+func countJobsOfKind(t testing.TB, db Executor, kind string) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Model(&jobRow{}).Where("kind = ?", kind).Count(&n).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("kind = ?", kind).Count(&n).Error)
 	return n
 }
 
@@ -106,7 +105,7 @@ func TestBarrierFiresWhenLastChildCompletes(t *testing.T) {
 
 	// The continuation is a child of the parent, keyed on the parent id.
 	var cont jobRow
-	require.NoError(t, db.Where("kind = ?", "finalize").First(&cont).Error)
+	require.NoError(t, gormOf(db).Where("kind = ?", "finalize").First(&cont).Error)
 	require.NotNil(t, cont.ParentJobID)
 	assert.Equal(t, parent, *cont.ParentJobID, "the continuation continues the generation, not a sibling")
 	require.NotNil(t, cont.UniqueKey)
@@ -114,7 +113,7 @@ func TestBarrierFiresWhenLastChildCompletes(t *testing.T) {
 
 	// The parent's barrier columns are cleared once fired.
 	var p jobRow
-	require.NoError(t, db.Where("id = ?", parent).First(&p).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", parent).First(&p).Error)
 	assert.Nil(t, p.BarrierKind, "the barrier gate is cleared once it fires")
 }
 
@@ -214,7 +213,7 @@ func TestBarrierContinuationInheritsParentRouting(t *testing.T) {
 	finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 
 	var cont jobRow
-	require.NoError(t, db.Where("kind = ?", "finalize").First(&cont).Error)
+	require.NoError(t, gormOf(db).Where("kind = ?", "finalize").First(&cont).Error)
 	assert.Equal(t, "special", cont.Queue, "the continuation inherits the parent's queue")
 	assert.Equal(t, "gpu", cont.ExecutorClass, "and its executor class")
 	assert.Equal(t, 5, cont.Priority, "and its priority")
@@ -229,7 +228,7 @@ func TestBarrierRejectsTooWide(t *testing.T) {
 
 	seedClaimable(t, db, 1)
 	parent := claimOne(t, d, ctx)
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, parent, time.Now(), "local", "exec"))
 	_, err = d.Finalize(ctx, parent, runID, Result{
 		FollowUps: barrierFollowUps("child", 3),
@@ -249,7 +248,7 @@ func TestBarrierRejectsNoChildren(t *testing.T) {
 
 	seedClaimable(t, db, 1)
 	parent := claimOne(t, d, ctx)
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, parent, time.Now(), "local", "exec"))
 	// FollowUps present, but none is a Parent child — the barrier has nothing to gate.
 	_, err := d.Finalize(ctx, parent, runID, Result{
@@ -267,7 +266,7 @@ func TestBarrierRejectsNoKind(t *testing.T) {
 
 	seedClaimable(t, db, 1)
 	parent := claimOne(t, d, ctx)
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, parent, time.Now(), "local", "exec"))
 	_, err := d.Finalize(ctx, parent, runID, Result{
 		FollowUps: barrierFollowUps("child", 1),

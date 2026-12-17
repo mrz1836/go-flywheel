@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // runLogsPruneSuite proves a job's captured lines leave with its runs, through
@@ -17,16 +16,16 @@ import (
 // other's remain. With hostKey it first declares the foreign key a host may
 // add from the lines to their runs, with no cascade, so a delete that removed
 // the runs before their lines would be refused.
-func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*gorm.DB, Driver), hostKey bool) {
+func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*testDB, Driver), hostKey bool) {
 	t.Helper()
 
 	// seed runs two jobs that each log two lines, and returns the database and
 	// the jobs' ids.
-	seed := func(t *testing.T) (db *gorm.DB, gone, kept string) {
+	seed := func(t *testing.T) (db *testDB, gone, kept string) {
 		t.Helper()
 		db, d := open(t)
 		if hostKey {
-			require.NoError(t, db.Exec(`ALTER TABLE job_run_logs
+			require.NoError(t, gormOf(db).Exec(`ALTER TABLE job_run_logs
 				ADD CONSTRAINT fk_job_run_logs_run FOREIGN KEY (run_id) REFERENCES job_runs(id)`).Error)
 		}
 		ctx := context.Background()
@@ -43,10 +42,10 @@ func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*gorm.DB, Driver),
 		require.EqualValues(t, 2, runLogCount(t, db, kept))
 		return db, gone, kept
 	}
-	assertPruned := func(t *testing.T, db *gorm.DB, gone, kept string) {
+	assertPruned := func(t *testing.T, db Executor, gone, kept string) {
 		t.Helper()
 		var jobs int64
-		require.NoError(t, db.Unscoped().Model(&jobRow{}).Where("id = ?", gone).Count(&jobs).Error)
+		require.NoError(t, gormOf(db).Unscoped().Model(&jobRow{}).Where("id = ?", gone).Count(&jobs).Error)
 		assert.Zero(t, jobs, "the job is deleted")
 		assert.Zero(t, runLogCount(t, db, gone), "and its lines with it")
 		assert.EqualValues(t, 2, runLogCount(t, db, kept), "the other job keeps its lines")
@@ -56,7 +55,7 @@ func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*gorm.DB, Driver),
 		t.Parallel()
 		db, gone, kept := seed(t)
 		now := time.Now()
-		require.NoError(t, db.Model(&jobRow{}).Where("id = ?", gone).
+		require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", gone).
 			Update("finalized_at", now.Add(-40*24*time.Hour)).Error)
 		n, err := DeleteFinishedJobs(context.Background(), execOf(db), now.Add(-30*24*time.Hour))
 		require.NoError(t, err)
@@ -81,17 +80,17 @@ func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*gorm.DB, Driver),
 }
 
 // runLogCount counts the captured lines of jobID's runs.
-func runLogCount(t *testing.T, db *gorm.DB, jobID string) int64 {
+func runLogCount(t *testing.T, db Executor, jobID string) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Model(&jobRunLogRow{}).Where("job_id = ?", jobID).Count(&n).Error)
+	require.NoError(t, gormOf(db).Model(&jobRunLogRow{}).Where("job_id = ?", jobID).Count(&n).Error)
 	return n
 }
 
 // TestRunLogsArePrunedWithTheirRuns runs the prune suite on SQLite.
 func TestRunLogsArePrunedWithTheirRuns(t *testing.T) {
 	t.Parallel()
-	runLogsPruneSuite(t, func(t *testing.T) (*gorm.DB, Driver) {
+	runLogsPruneSuite(t, func(t *testing.T) (*testDB, Driver) {
 		t.Helper()
 		db := newDB(t)
 		return db, NewSQLiteDriver(execOf(db))

@@ -7,18 +7,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // closeDB closes a SQLite DB's underlying connection so every subsequent gorm
 // operation returns an error, the canonical way to drive the runtime's
 // "if err != nil { return ... }" branches without a live database fault.
-func closeDB(t *testing.T, db *gorm.DB) {
+func closeDB(t *testing.T, db Executor) {
 	t.Helper()
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	require.NoError(t, sqlDB.Close())
 }
@@ -48,7 +48,7 @@ func TestJobRunRowBeforeCreateRequiresAuditFields(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			err := db.Create(&tc.row).Error
+			err := gormOf(db).Create(&tc.row).Error
 			require.Error(t, err, "a job_runs row missing %s is rejected by BeforeCreate", tc.field)
 			assert.ErrorIs(t, err, ErrValidation)
 		})
@@ -76,7 +76,7 @@ func TestJobPeriodicRowBeforeSaveRequiresIdentity(t *testing.T) {
 			// so the row carries an identity and is not treated as the scheduler's
 			// bare column-map advance, forcing BeforeSave's required-field check.
 			row := jobPeriodicRow{Slug: tc.slug, Kind: tc.kind, NextRunAt: time.Now()}
-			err := db.Create(&row).Error
+			err := gormOf(db).Create(&row).Error
 			require.Error(t, err, "a periodic row carrying an identity but missing a required field is rejected")
 			assert.ErrorIs(t, err, ErrValidation)
 		})
@@ -142,10 +142,10 @@ func TestFinalizeSurfacesLoadStubError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	d := baseDriver{db: execOf(db)}
-	require.NoError(t, db.Migrator().DropTable(&jobRunRow{}), "drop job_runs so the stub load fails")
+	require.NoError(t, gormOf(db).Migrator().DropTable(&jobRunRow{}), "drop job_runs so the stub load fails")
 
 	raw := RawJob{ID: "job-x", Attempt: 1, MaxAttempts: 5}
-	_, err := d.Finalize(context.Background(), raw, models.NewID(), Result{}, nil, time.Now())
+	_, err := d.Finalize(context.Background(), raw, ids.NewID(), Result{}, nil, time.Now())
 	require.ErrorContains(t, err, "load run stub", "a failed run-stub load surfaces a finalize error")
 }
 
@@ -160,9 +160,9 @@ func TestFinalizeSurfacesAdvanceError(t *testing.T) {
 
 	raw := RawJob{ID: "job-a", Attempt: 1, MaxAttempts: 5}
 	seedJob(t, db, jobRow{ID: raw.ID, Kind: "k", State: string(StateRunning), ScheduledAt: time.Now()})
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, raw, time.Now(), ExecutorClass("local"), "h1"))
-	require.NoError(t, db.Migrator().DropTable(&jobRow{}), "drop jobs so only the state advance fails")
+	require.NoError(t, gormOf(db).Migrator().DropTable(&jobRow{}), "drop jobs so only the state advance fails")
 
 	_, err := d.Finalize(ctx, raw, runID, Result{}, nil, time.Now())
 	require.ErrorContains(t, err, "advance job state", "a failed state advance surfaces a finalize error")
@@ -180,19 +180,19 @@ func TestFinalizeRecordsErrorPayload(t *testing.T) {
 	// The token matches the seeded row's, so this exercises the finalize that
 	// lands rather than the superseded one — which writes the same audit row and
 	// would let the assertion pass for the wrong reason.
-	token := models.NewID()
+	token := ids.NewID()
 	raw := RawJob{ID: "job-e", Attempt: 1, MaxAttempts: 5, LeaseToken: token}
 	seedJob(t, db, jobRow{
 		ID: raw.ID, Kind: "k", State: string(StateRunning), LeaseToken: &token, ScheduledAt: time.Now(),
 	})
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, raw, time.Now(), ExecutorClass("local"), "h1"))
 
 	_, finalizeErr := d.Finalize(ctx, raw, runID, Result{}, errors.New("boom"), time.Now())
 	require.NoError(t, finalizeErr)
 
 	var payload string
-	require.NoError(t, db.Table("job_runs").
+	require.NoError(t, gormOf(db).Table("job_runs").
 		Select("error_payload").Where("id = ?", runID).Scan(&payload).Error)
 	assert.NotEmpty(t, payload, "the error payload is marshaled and stored")
 }
@@ -206,7 +206,7 @@ func TestInsertChildSurfacesMarshalError(t *testing.T) {
 	ctx := context.Background()
 
 	fu := FollowUp{Kind: "k", Args: make(chan int)} // a channel cannot marshal
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := inTx(context.Background(), execOf(db), func(tx Executor) error {
 		return d.InsertChild(ctx, execOf(tx), fu, "parent")
 	})
 	require.Error(t, err, "an unmarshalable follow-up arg surfaces an error")
@@ -256,7 +256,7 @@ func TestSweepSurfacesCrashStubError(t *testing.T) {
 		ID: "stuck", Kind: "k", State: string(StateRunning),
 		ScheduledAt: past, LeasedUntil: &past,
 	})
-	require.NoError(t, db.Migrator().DropTable(&jobRunRow{}), "drop job_runs so the stub-crash update fails")
+	require.NoError(t, gormOf(db).Migrator().DropTable(&jobRunRow{}), "drop job_runs so the stub-crash update fails")
 
 	_, err := d.Sweep(context.Background(), time.Now())
 	require.ErrorContains(t, err, "crash stale stubs", "a failed stub-crash update surfaces a sweep error")
@@ -283,7 +283,7 @@ func TestSampleQueueHealthOldestReadyAge(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	seedJob(t, db, jobRow{
 		ID: "old-ready", Kind: "k", State: string(StateAvailable),
@@ -311,7 +311,7 @@ func TestRecentFailuresSurfacesRunsQueryError(t *testing.T) {
 		ID: "disc-1", Kind: "k", State: string(StateDiscarded),
 		ScheduledAt: now, FinalizedAt: &fin,
 	})
-	require.NoError(t, db.Migrator().DropTable(&jobRunRow{}), "drop job_runs so only the runs read fails")
+	require.NoError(t, gormOf(db).Migrator().DropTable(&jobRunRow{}), "drop job_runs so only the runs read fails")
 
 	_, err := RecentFailures(context.Background(), execOf(db), RecentFailuresParams{Since: now.Add(-time.Hour)})
 	require.ErrorContains(t, err, "recent failures runs", "the runs read failure is surfaced")
@@ -381,7 +381,7 @@ func TestRegisterDispatchSurfacesDecodeError(t *testing.T) {
 func TestDeleteFinishedJobsSurfacesFindError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	require.NoError(t, db.Migrator().DropTable(&jobRow{}), "drop jobs so the id find fails")
+	require.NoError(t, gormOf(db).Migrator().DropTable(&jobRow{}), "drop jobs so the id find fails")
 
 	_, err := DeleteFinishedJobs(context.Background(), execOf(db), time.Now())
 	require.ErrorContains(t, err, "find finished jobs", "a find failure surfaces a retention error")
@@ -398,7 +398,7 @@ func TestDeleteFinishedJobsSurfacesRunDeleteError(t *testing.T) {
 	fin := now.Add(-time.Hour)
 
 	seedFinished(t, db, "old-done", StateSucceeded, fin)
-	require.NoError(t, db.Migrator().DropTable(&jobRunRow{}), "drop job_runs so the run delete fails")
+	require.NoError(t, gormOf(db).Migrator().DropTable(&jobRunRow{}), "drop job_runs so the run delete fails")
 
 	_, err := DeleteFinishedJobs(context.Background(), execOf(db), now)
 	require.Error(t, err, "a failed run delete after ids are found surfaces an error")
@@ -443,10 +443,10 @@ func TestInsertPeriodicSurfacesCreateError(t *testing.T) {
 	// The table stays present so the existing-row load is a clean record-not-found
 	// miss (taking the insert branch), but a read-only PRAGMA makes the Create
 	// fail. Pin a single connection so the PRAGMA holds for the insert.
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.Exec(`PRAGMA query_only = ON`).Error)
+	require.NoError(t, gormOf(db).Exec(`PRAGMA query_only = ON`).Error)
 
 	err = UpsertPeriodic(context.Background(), execOf(db), PeriodicSpec{Slug: "s", Kind: "k", Every: time.Minute})
 	require.ErrorContains(t, err, "insert periodic", "a create failure on a fresh slug is surfaced")
@@ -461,11 +461,11 @@ func TestUpdatePeriodicSurfacesUpdateError(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
 	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "s", Kind: "k", Every: time.Minute, Active: true}))
-	require.NoError(t, db.Exec(`PRAGMA query_only = ON`).Error)
+	require.NoError(t, gormOf(db).Exec(`PRAGMA query_only = ON`).Error)
 
 	err = UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "s", Kind: "k2", Every: 2 * time.Minute, Active: true})
 	require.ErrorContains(t, err, "update periodic", "a failed reconcile UPDATE is surfaced")
@@ -555,14 +555,14 @@ func TestSchedulerFireSurfacesAdvanceError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 	sched := newScheduler(t, db)
 
-	require.NoError(t, db.Migrator().DropTable(&jobPeriodicRow{}), "drop job_periodics so only the advance fails")
+	require.NoError(t, gormOf(db).Migrator().DropTable(&jobPeriodicRow{}), "drop job_periodics so only the advance fails")
 
 	secs := 60
 	def := jobPeriodicRow{
-		ID: models.NewID(), Slug: "due", Kind: "cov.k", Queue: "periodic",
+		ID: ids.NewID(), Slug: "due", Kind: "cov.k", Queue: "periodic",
 		ArgsTemplate: jsonText("{}"), NextRunAt: now.Add(-time.Hour),
 		IntervalSeconds: &secs, IsActive: new(true),
 	}
@@ -576,12 +576,12 @@ func TestSchedulerFireSurfacesCronBucketError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 	sched := newScheduler(t, db)
 
 	bad := "not a cron"
 	def := jobPeriodicRow{
-		ID: models.NewID(), Slug: "c", Kind: "cov.k", Queue: "periodic",
+		ID: ids.NewID(), Slug: "c", Kind: "cov.k", Queue: "periodic",
 		ArgsTemplate: jsonText("{}"), NextRunAt: now.Add(-time.Hour),
 		CronExpr: &bad, IsActive: new(true),
 	}
@@ -596,17 +596,17 @@ func TestSchedulerFireSurfacesEnqueueError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 	sched := newScheduler(t, db)
 
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.Exec(`PRAGMA query_only = ON`).Error)
+	require.NoError(t, gormOf(db).Exec(`PRAGMA query_only = ON`).Error)
 
 	secs := 60
 	def := jobPeriodicRow{
-		ID: models.NewID(), Slug: "due", Kind: "cov.k", Queue: "periodic",
+		ID: ids.NewID(), Slug: "due", Kind: "cov.k", Queue: "periodic",
 		ArgsTemplate: jsonText("{}"), NextRunAt: now.Add(-time.Hour),
 		IntervalSeconds: &secs, IsActive: new(true),
 	}
@@ -621,7 +621,7 @@ func TestEnqueueBucketDefaultsEmptyPayload(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 	sched := newScheduler(t, db)
 
 	def := jobPeriodicRow{Slug: "e", Kind: "cov.k", Queue: "periodic", ArgsTemplate: nil}
@@ -637,7 +637,7 @@ func TestEnqueueBucketCollisionIsNoOp(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 	sched := newScheduler(t, db)
 
 	def := jobPeriodicRow{
@@ -663,7 +663,7 @@ func TestEnqueueBucketSurfacesInsertError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 	sched := newScheduler(t, db)
 	closeDB(t, db)
 
@@ -699,7 +699,7 @@ func TestRunUntilIdleSurfacesPendingCountError(t *testing.T) {
 	fd := &fakeDriver{} // serves an empty batch, claims nothing
 	r := newFakeRunner(t, fd, 1)
 	tightenPollLadder(r)
-	closeDB(t, gormOf(r.cfg.DB))
+	closeDB(t, r.cfg.DB)
 
 	err := r.RunUntilIdle(context.Background())
 	require.Error(t, err, "a persistently failing pendingCount stops the drain loop")
@@ -758,11 +758,11 @@ func TestInsertChildInsertsAndDeduplicates(t *testing.T) {
 	ctx := context.Background()
 
 	fu := FollowUp{Kind: "child", Args: map[string]int{"i": 1}, UniqueKey: "child-key"}
-	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+	require.NoError(t, inTx(context.Background(), execOf(db), func(tx Executor) error {
 		return d.InsertChild(ctx, execOf(tx), fu, "parent")
 	}), "the first child inserts cleanly")
 
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := inTx(context.Background(), execOf(db), func(tx Executor) error {
 		return d.InsertChild(ctx, execOf(tx), fu, "parent")
 	})
 	require.ErrorIs(t, err, ErrAlreadyEnqueued, "a unique_key collision reads as already-enqueued, not a raw db error")

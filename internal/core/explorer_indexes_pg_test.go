@@ -33,7 +33,7 @@ func TestInstalledExplorerIndexesInspectCleanPostgres(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, drift, "InspectIndexes says nothing about a host's explorer indexes")
 
-	require.NoError(t, db.Exec(`DROP INDEX jobs_explore_tags`).Error)
+	require.NoError(t, gormOf(db).Exec(`DROP INDEX jobs_explore_tags`).Error)
 	drift, err = InspectIndexes(ctx, execOf(db))
 	require.NoError(t, err)
 	assert.Empty(t, drift, "an entry a host did not install is never drift to InspectIndexes")
@@ -45,8 +45,8 @@ func TestInstalledExplorerIndexesInspectCleanPostgres(t *testing.T) {
 	require.NoError(t, MigrateWithOptions(execOf(db), MigrateOpts{ExtraIndexes: set, Concurrently: true}))
 	assert.True(t, pgHasIndex(t, db, "jobs_explore_tags"), "MigrateOpts.ExtraIndexes creates it")
 
-	require.NoError(t, db.Exec(`DROP INDEX jobs_explore_kind`).Error)
-	require.NoError(t, db.Exec(`CREATE INDEX jobs_explore_kind ON jobs (kind)`).Error)
+	require.NoError(t, gormOf(db).Exec(`DROP INDEX jobs_explore_kind`).Error)
+	require.NoError(t, gormOf(db).Exec(`CREATE INDEX jobs_explore_kind ON jobs (kind)`).Error)
 	drift, err = InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: set})
 	require.NoError(t, err)
 	require.Len(t, drift, 1)
@@ -56,7 +56,7 @@ func TestInstalledExplorerIndexesInspectCleanPostgres(t *testing.T) {
 	require.ErrorIs(t, err, ErrIndexDrift, "a drifted extra fails the install unless reconciled")
 	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: set, Reconcile: true}))
 
-	require.NoError(t, db.Exec(`UPDATE pg_index SET indisvalid = false
+	require.NoError(t, gormOf(db).Exec(`UPDATE pg_index SET indisvalid = false
 		WHERE indexrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		                    WHERE n.nspname = current_schema() AND c.relname = 'jobs_explore_queue')`).Error)
 	drift, err = InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: set})
@@ -71,7 +71,7 @@ func TestInstalledExplorerIndexesInspectCleanPostgres(t *testing.T) {
 
 	// The catalog read finds an extra index by its name, so a host's index on a
 	// table of its own is installed and inspected like the runtime's.
-	require.NoError(t, db.Exec(`CREATE TABLE host_things (id text)`).Error)
+	require.NoError(t, gormOf(db).Exec(`CREATE TABLE host_things (id text)`).Error)
 	hostIndex := Index{
 		Name: "host_things_id", Kind: IndexPerformance, Table: "host_things",
 		DDL: `CREATE INDEX IF NOT EXISTS host_things_id ON host_things (id)`,

@@ -6,13 +6,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
-func sqliteAdapters(db *gorm.DB) []adapter {
+func sqliteAdapters(db Executor) []adapter {
 	return []adapter{gormAdapter(db), sqlAdapter(db), sqlPoolAdapter(db)}
 }
 
@@ -35,7 +34,7 @@ func TestInsertRowsAreByteIdentical(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Date(2026, 3, 4, 5, 6, 7, 123456789, time.FixedZone("EST", -5*3600))
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 	later := now.Add(90 * time.Minute)
 	parent := "parent-id"
 
@@ -55,7 +54,7 @@ func TestInsertRowsAreByteIdentical(t *testing.T) {
 			old := buildRow(ctx, "same.kind", []byte(`{"n":1}`), opts)
 			st.apply(&old)
 			old.UniqueKey, old.UniqueActiveKey = suffixed(old.UniqueKey, "-old"), suffixed(old.UniqueActiveKey, "-old")
-			require.NoError(t, db.WithContext(ctx).Create(&old).Error)
+			require.NoError(t, gormOf(db).WithContext(ctx).Create(&old).Error)
 
 			newOpts := opts
 			if opts.UniqueKey != "" {
@@ -85,10 +84,10 @@ func suffixed(p *string, s string) *string {
 
 // rawRow reads one jobs row as the driver returns each column, so a difference in
 // stored text (a timestamp's zone and format, a JSON column's spelling) shows.
-func rawRow(t *testing.T, db *gorm.DB, id string) map[string]any {
+func rawRow(t *testing.T, db Executor, id string) map[string]any {
 	t.Helper()
 	var m map[string]any
-	require.NoError(t, db.Raw("SELECT * FROM jobs WHERE id = ?", id).Scan(&m).Error)
+	require.NoError(t, gormOf(db).Raw("SELECT * FROM jobs WHERE id = ?", id).Scan(&m).Error)
 	require.NotEmpty(t, m)
 	return m
 }
@@ -130,7 +129,7 @@ func TestIsUniqueViolationReadsDriverErrorsByInterface(t *testing.T) {
 func TestInsertManyRefusesAnExecOnAnItem(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 
 	_, err = InsertMany(context.Background(), NewClient(execOf(db)),

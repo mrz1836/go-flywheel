@@ -5,10 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestFinalizePersistsThroughCancelledContext covers A1: a finalize whose ctx is
@@ -20,13 +19,13 @@ func TestFinalizePersistsThroughCancelledContext(t *testing.T) {
 	d := baseDriver{db: execOf(db)}
 	now := time.Now().UTC().Truncate(time.Second)
 
-	token := models.NewID()
+	token := ids.NewID()
 	raw := RawJob{ID: "job-cancel-ctx", Kind: "k", Attempt: 1, MaxAttempts: 5, LeaseToken: token}
 	seedJob(t, db, jobRow{
 		ID: raw.ID, Kind: raw.Kind, State: string(StateRunning), LeaseToken: &token,
 		Attempt: 1, MaxAttempts: 5, CreatedAt: now, UpdatedAt: now, ScheduledAt: now,
 	})
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(context.Background(), runID, raw, now, ExecutorClass("local"), "h1"))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -41,7 +40,7 @@ func TestFinalizePersistsThroughCancelledContext(t *testing.T) {
 
 	assert.Equal(t, string(StateSucceeded), jobState(t, db, raw.ID), "the job state persists despite the cancelled ctx")
 	var outcome string
-	require.NoError(t, db.Table("job_runs").Select("outcome").Where("id = ?", runID).Scan(&outcome).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Select("outcome").Where("id = ?", runID).Scan(&outcome).Error)
 	assert.Equal(t, string(OutcomeSuccess), outcome, "the run row persists despite the cancelled ctx")
 }
 
@@ -56,13 +55,13 @@ func TestFinalizeSkipsSupersededCancel(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
-	token := models.NewID()
+	token := ids.NewID()
 	raw := RawJob{ID: "job-superseded", Kind: "k", Attempt: 1, MaxAttempts: 5, LeaseToken: token}
 	seedJob(t, db, jobRow{
 		ID: raw.ID, Kind: raw.Kind, State: string(StateRunning), LeaseToken: &token,
 		Attempt: 1, MaxAttempts: 5, CreatedAt: now, UpdatedAt: now, ScheduledAt: now, LeasedUntil: &now,
 	})
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, raw, now, ExecutorClass("local"), "h1"))
 
 	// The job is cancelled out from under the running attempt.
@@ -84,11 +83,11 @@ func TestFinalizeSkipsSupersededCancel(t *testing.T) {
 	assert.EqualValues(t, 1, runCount(t, db, raw.ID), "the attempt is still audited exactly once")
 
 	var children int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
 	assert.Zero(t, children, "a superseded finalize enqueues no follow-ups")
 
 	var enqueued int
-	require.NoError(t, db.Table("job_runs").Select("enqueued_children").Where("id = ?", runID).Scan(&enqueued).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Select("enqueued_children").Where("id = ?", runID).Scan(&enqueued).Error)
 	assert.Zero(t, enqueued, "the audit row records that no children were enqueued")
 }
 
@@ -101,13 +100,13 @@ func TestFinalizeSuccessPathEnqueuesFollowUps(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
-	token := models.NewID()
+	token := ids.NewID()
 	raw := RawJob{ID: "job-success", Kind: "k", Attempt: 1, MaxAttempts: 5, LeaseToken: token}
 	seedJob(t, db, jobRow{
 		ID: raw.ID, Kind: raw.Kind, State: string(StateRunning), LeaseToken: &token,
 		Attempt: 1, MaxAttempts: 5, CreatedAt: now, UpdatedAt: now, ScheduledAt: now,
 	})
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, raw, now, ExecutorClass("local"), "h1"))
 
 	result := Result{FollowUps: []FollowUp{{Kind: "child", Args: map[string]any{}}}}
@@ -118,26 +117,26 @@ func TestFinalizeSuccessPathEnqueuesFollowUps(t *testing.T) {
 
 	assert.Equal(t, string(StateSucceeded), jobState(t, db, raw.ID))
 	var children int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
 	assert.EqualValues(t, 1, children, "the success path enqueues the follow-up")
 
 	var enqueued int
-	require.NoError(t, db.Table("job_runs").Select("enqueued_children").Where("id = ?", runID).Scan(&enqueued).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Select("enqueued_children").Where("id = ?", runID).Scan(&enqueued).Error)
 	assert.Equal(t, 1, enqueued)
 }
 
 // seedRunningJob seeds a running job holding token and its started run stub, and
 // returns the raw job and run id — the common setup for the follow-up fan-out
 // tests below.
-func seedRunningJob(t *testing.T, db *gorm.DB, d baseDriver, id string, now time.Time) (RawJob, string) {
+func seedRunningJob(t *testing.T, db Executor, d baseDriver, id string, now time.Time) (RawJob, string) {
 	t.Helper()
-	token := models.NewID()
+	token := ids.NewID()
 	raw := RawJob{ID: id, Kind: "k", Attempt: 1, MaxAttempts: 5, LeaseToken: token}
 	seedJob(t, db, jobRow{
 		ID: raw.ID, Kind: raw.Kind, State: string(StateRunning), LeaseToken: &token,
 		Attempt: 1, MaxAttempts: 5, CreatedAt: now, UpdatedAt: now, ScheduledAt: now,
 	})
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(context.Background(), runID, raw, now, ExecutorClass("local"), "h1"))
 	return raw, runID
 }
@@ -166,11 +165,11 @@ func TestFinalizeChunksLargeFollowUpFanOut(t *testing.T) {
 	assert.Equal(t, n, out.EnqueuedChildren, "every child is enqueued and counted exactly")
 
 	var children int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
 	assert.EqualValues(t, n, children)
 
 	var enqueued int
-	require.NoError(t, db.Table("job_runs").Select("enqueued_children").Where("id = ?", runID).Scan(&enqueued).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Select("enqueued_children").Where("id = ?", runID).Scan(&enqueued).Error)
 	assert.Equal(t, n, enqueued, "the audit row records the exact fan-out")
 }
 
@@ -196,12 +195,12 @@ func TestFinalizeFailsLoudlyOverFollowUpLimit(t *testing.T) {
 	assert.Zero(t, out.EnqueuedChildren)
 
 	var children int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
 	assert.Zero(t, children, "nothing is enqueued when the fan-out exceeds the limit")
 	assert.Equal(t, string(StateRunning), jobState(t, db, raw.ID), "the state advance rolled back with the fan-out")
 
 	var outcome string
-	require.NoError(t, db.Table("job_runs").Select("outcome").Where("id = ?", runID).Scan(&outcome).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Select("outcome").Where("id = ?", runID).Scan(&outcome).Error)
 	assert.Equal(t, string(OutcomeStarted), outcome, "the run row was not advanced")
 }
 
@@ -226,7 +225,7 @@ func TestFinalizeAllowsFollowUpsAtLimit(t *testing.T) {
 	assert.Equal(t, 3, out.EnqueuedChildren)
 
 	var children int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
 	assert.EqualValues(t, 3, children)
 }
 
@@ -256,6 +255,6 @@ func TestFinalizeSkipsCollidingFollowUp(t *testing.T) {
 	assert.Equal(t, 2, out.EnqueuedChildren, "the colliding child is skipped, not counted, not fatal")
 
 	var children int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
 	assert.EqualValues(t, 3, children, "the pre-existing child plus the two that landed")
 }

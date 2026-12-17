@@ -9,7 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // This file characterizes how each dialect renders a runtime index definition
@@ -40,10 +39,10 @@ const updateGoldenEnv = "FLYWHEEL_UPDATE_GOLDEN"
 // It reads the catalog directly rather than through inspectIndexes on purpose:
 // the characterization is an independent oracle, so a bug in the production
 // reader must not be able to hide behind a test that shares it.
-func readCatalogIndexDefs(t *testing.T, db *gorm.DB) map[string]string {
+func readCatalogIndexDefs(t *testing.T, db Executor) map[string]string {
 	t.Helper()
 
-	set, err := IndexSet(db.Name())
+	set, err := IndexSet(gormOf(db).Name())
 	require.NoError(t, err)
 	want := make(map[string]bool, len(set))
 	for _, idx := range set {
@@ -51,15 +50,15 @@ func readCatalogIndexDefs(t *testing.T, db *gorm.DB) map[string]string {
 	}
 
 	out := make(map[string]string, len(set))
-	switch db.Name() {
+	switch gormOf(db).Name() {
 	case "postgres":
 		var schema string
-		require.NoError(t, db.Raw(`SELECT current_schema()`).Scan(&schema).Error)
+		require.NoError(t, gormOf(db).Raw(`SELECT current_schema()`).Scan(&schema).Error)
 		var rows []struct {
 			Indexname string
 			Indexdef  string
 		}
-		require.NoError(t, db.Raw(`
+		require.NoError(t, gormOf(db).Raw(`
 			SELECT indexname, indexdef FROM pg_indexes
 			WHERE schemaname = current_schema()
 			  AND tablename IN ('jobs', 'job_runs', 'job_periodics', 'limiter_buckets', 'limiter_holds',
@@ -76,7 +75,7 @@ func readCatalogIndexDefs(t *testing.T, db *gorm.DB) map[string]string {
 			Name string
 			Sql  string
 		}
-		require.NoError(t, db.Raw(`
+		require.NoError(t, gormOf(db).Raw(`
 			SELECT name, sql FROM sqlite_master
 			WHERE type = 'index' AND sql IS NOT NULL`).Scan(&rows).Error)
 		for _, r := range rows {
@@ -86,7 +85,7 @@ func readCatalogIndexDefs(t *testing.T, db *gorm.DB) map[string]string {
 			out[r.Name] = r.Sql
 		}
 	default:
-		t.Fatalf("readCatalogIndexDefs: unsupported dialect %q", db.Name())
+		t.Fatalf("readCatalogIndexDefs: unsupported dialect %q", gormOf(db).Name())
 	}
 	return out
 }
@@ -114,11 +113,11 @@ func canonicalGolden(defs map[string]string) string {
 // assertRuntimeIndexRenderingMatchesGolden reads db's catalog renderings for
 // every runtime index and asserts they equal the committed golden, or rewrites
 // the golden when updateGoldenEnv is set.
-func assertRuntimeIndexRenderingMatchesGolden(t *testing.T, db *gorm.DB, goldenFile string) {
+func assertRuntimeIndexRenderingMatchesGolden(t *testing.T, db Executor, goldenFile string) {
 	t.Helper()
 
 	defs := readCatalogIndexDefs(t, db)
-	set, err := IndexSet(db.Name())
+	set, err := IndexSet(gormOf(db).Name())
 	require.NoError(t, err)
 	require.Len(t, defs, len(set),
 		"every runtime index must render back from the catalog after Migrate")

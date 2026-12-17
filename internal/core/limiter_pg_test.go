@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -73,7 +73,7 @@ func TestDBLimiterInlineReclaimAcrossInstancesPostgres(t *testing.T) {
 
 	anchor := time.Unix(1_000_000, 0)
 	clk := newManualClock(anchor)
-	ctx := models.WithClock(context.Background(), clk)
+	ctx := clock.WithClock(context.Background(), clk)
 
 	// The doomed instance takes four permits, then "crashes" — it never releases.
 	g, err := crashed.Acquire(ctx, "r", 4)

@@ -12,7 +12,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // queueStateTestRefresh is the QueueStateRefresh the queue-pause runner tests
@@ -66,7 +65,7 @@ func queueWorkRegistry(w *queueWorker) *Registry {
 
 // enqueueOn inserts one queue.work job on each named queue, in order, and
 // returns their ids.
-func enqueueOn(t *testing.T, db *gorm.DB, queues ...string) []string {
+func enqueueOn(t *testing.T, db Executor, queues ...string) []string {
 	t.Helper()
 	ids := make([]string, len(queues))
 	for i, q := range queues {
@@ -78,7 +77,7 @@ func enqueueOn(t *testing.T, db *gorm.DB, queues ...string) []string {
 }
 
 // queueRunner builds a Runner on queues with the test refresh and a tight poll.
-func queueRunner(t *testing.T, db *gorm.DB, reg *Registry, queues []string, mutate ...func(*RunnerConfig)) *Runner {
+func queueRunner(t *testing.T, db Executor, reg *Registry, queues []string, mutate ...func(*RunnerConfig)) *Runner {
 	t.Helper()
 	cfg := RunnerConfig{
 		DB: execOf(db), Driver: driverForTest(t, db), Registry: reg, Queues: queues, ClaimAnyClass: true,
@@ -104,7 +103,7 @@ func holdsPause(r *Runner, queue string) bool {
 // slots, over db, and pauses a while they run: each reads the pause within a
 // refresh or so, after which neither claims a job of a while jobs of b keep
 // running, and the queue lists as paused by its actor, with one entry.
-func pausedQueueSuite(t *testing.T, db *gorm.DB, concurrency int) {
+func pausedQueueSuite(t *testing.T, db Executor, concurrency int) {
 	t.Helper()
 	w := &queueWorker{}
 	reg := queueWorkRegistry(w)
@@ -214,7 +213,7 @@ func TestResumingAQueueResumesClaims(t *testing.T) {
 
 // failQueueStateReads makes every read of job_queues on db fail while fail is
 // set, leaving every other statement alone.
-func failQueueStateReads(t *testing.T, db *gorm.DB, fail *atomic.Bool) {
+func failQueueStateReads(t *testing.T, db Executor, fail *atomic.Bool) {
 	t.Helper()
 	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
 		if fail.Load() && strings.HasPrefix(normalizeSQL(query), "SELECT ") &&
@@ -284,7 +283,7 @@ func TestARunnerKeepsItsLastPausedSetWhenARefreshFails(t *testing.T) {
 func TestARunnerRefusesToStartWithoutTheQueueTable(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	require.NoError(t, db.Exec("DROP TABLE job_queues").Error)
+	require.NoError(t, gormOf(db).Exec("DROP TABLE job_queues").Error)
 	w := &queueWorker{}
 	id := enqueueOn(t, db, defaultQueue)[0]
 

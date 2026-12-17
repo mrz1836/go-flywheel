@@ -8,14 +8,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // queueSampleRows reads every stored sample, oldest first, then by queue.
-func queueSampleRows(t testing.TB, db *gorm.DB) []jobQueueSampleRow {
+func queueSampleRows(t testing.TB, db Executor) []jobQueueSampleRow {
 	t.Helper()
 	var rows []jobQueueSampleRow
-	require.NoError(t, db.Order("sampled_at, queue").Find(&rows).Error)
+	require.NoError(t, gormOf(db).Order("sampled_at, queue").Find(&rows).Error)
 	for i := range rows {
 		rows[i].SampledAt = rows[i].SampledAt.UTC()
 	}
@@ -28,7 +27,7 @@ func queueSampleRows(t testing.TB, db *gorm.DB) []jobQueueSampleRow {
 // the next pass, 30 days by default. Off, the activity does not exist and the
 // Scheduler needs no table for it; on, it refuses a schema without one. open
 // gives a current schema, and bare an empty database.
-func queueSamplesSuite(t *testing.T, open dbOpener, bare func(*testing.T) *gorm.DB) {
+func queueSamplesSuite(t *testing.T, open dbOpener, bare func(*testing.T) *testDB) {
 	t.Helper()
 	db := open(t)
 	at := rollupBase.Add(10 * time.Hour)
@@ -42,7 +41,7 @@ func queueSamplesSuite(t *testing.T, open dbOpener, bare func(*testing.T) *gorm.
 	})
 	old := jobQueueSampleRow{Queue: defaultQueue, SampledAt: at.Add(-31 * 24 * time.Hour), Ready: 9}
 	kept := jobQueueSampleRow{Queue: defaultQueue, SampledAt: at.Add(-29 * 24 * time.Hour), Ready: 8}
-	require.NoError(t, db.Create(&[]jobQueueSampleRow{old, kept}).Error)
+	require.NoError(t, gormOf(db).Create(&[]jobQueueSampleRow{old, kept}).Error)
 
 	s := newSchedulerCfg(t, SchedulerConfig{
 		DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db), QueueSampleInterval: time.Minute,
@@ -86,7 +85,7 @@ func queueSamplesSuite(t *testing.T, open dbOpener, bare func(*testing.T) *gorm.
 // TestQueueSamplesAreWrittenAndPruned runs the suite on SQLite.
 func TestQueueSamplesAreWrittenAndPruned(t *testing.T) {
 	t.Parallel()
-	queueSamplesSuite(t, sqliteOpener, func(t *testing.T) *gorm.DB {
+	queueSamplesSuite(t, sqliteOpener, func(t *testing.T) *testDB {
 		t.Helper()
 		return newBareSQLite(t)
 	})
@@ -114,7 +113,7 @@ func TestQueueDepthHistoryKeepsEachBucketsMaximum(t *testing.T) {
 		})
 	}
 	samples = append(samples, jobQueueSampleRow{Queue: "other", SampledAt: base, Ready: 500})
-	require.NoError(t, db.CreateInBatches(samples, 100).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(samples, 100).Error)
 
 	points, err := QueueDepthHistory(ctx, execOf(db), QueueHistoryParams{
 		Queue: defaultQueue, From: base, To: base.Add(3 * time.Hour), Step: 15 * time.Minute,

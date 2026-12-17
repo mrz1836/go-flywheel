@@ -2,15 +2,12 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math/rand/v2"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // benchRuns is the SQLite benchmark fixture's size: the plan's SQLite target is
@@ -23,25 +20,25 @@ const benchRuns = 100_000
 //nolint:gochecknoglobals // per-process benchmark fixture
 var benchDB struct {
 	once sync.Once
-	db   *gorm.DB
+	db   *testDB
 	now  time.Time
 }
 
 // seededBenchDB returns a SQLite database holding benchRuns runs over 30 days
 // across four kinds, rolled up through all but the last hour, plus running jobs
 // for the live reads.
-func seededBenchDB(b *testing.B) (*gorm.DB, time.Time) {
+func seededBenchDB(b *testing.B) (*testDB, time.Time) {
 	b.Helper()
 	benchDB.once.Do(func() {
 		// Not newBareSQLite: that ties the handle to the first benchmark's
 		// cleanup, and every later benchmark would find it closed. A process-wide
 		// fixture lives as long as the process.
-		db, err := openGORM(sqlite.Open(fmt.Sprintf("file:flywheel-bench-%d?mode=memory&cache=shared", dbSeq.Add(1))),
-			&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+		sqlDB, err := sql.Open("sqlite", fmt.Sprintf("file:flywheel-bench-%d?mode=memory&cache=shared", dbSeq.Add(1)))
 		if err != nil {
 			b.Fatalf("open: %v", err)
 		}
-		if err := Migrate(execOf(db)); err != nil {
+		db := newTestDB(sqlDB)
+		if err := Migrate(db); err != nil {
 			b.Fatalf("migrate: %v", err)
 		}
 		rng := rand.New(rand.NewPCG(11, 12)) //nolint:gosec // deterministic fixture
@@ -50,11 +47,11 @@ func seededBenchDB(b *testing.B) (*gorm.DB, time.Time) {
 		for i := range runs {
 			runs[i].Legacy = false
 		}
-		seedHistory(b, db, runs)
+		seedHistory(b, execOf(db), runs)
 		now := rollupBase.Add(span)
-		rollupAll(b, db, now)
+		rollupAll(b, execOf(db), now)
 		for i := range 50 {
-			seedJob(b, db, jobRow{
+			seedJob(b, execOf(db), jobRow{
 				ID: "bench-running-" + string(rune('a'+i%26)) + string(rune('a'+i/26)), Kind: "alpha",
 				State: string(StateRunning), ScheduledAt: now.Add(-time.Hour),
 			})

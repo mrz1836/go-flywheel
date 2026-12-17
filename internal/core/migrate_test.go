@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
 )
 
 // migrateTables and migrateIndexes are the schema objects Migrate must create on
@@ -49,10 +48,10 @@ var (
 )
 
 // sqliteHasIndex reports whether a named index exists in a SQLite database.
-func sqliteHasIndex(t *testing.T, db *gorm.DB, name string) bool {
+func sqliteHasIndex(t *testing.T, db Executor, name string) bool {
 	t.Helper()
 	var count int64
-	if err := db.Raw(
+	if err := gormOf(db).Raw(
 		`SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, name,
 	).Scan(&count).Error; err != nil {
 		t.Fatalf("sqliteHasIndex(%s): %v", name, err)
@@ -71,12 +70,12 @@ func TestMigrateSQLite(t *testing.T) {
 	}
 
 	for _, table := range migrateTables {
-		if !db.Migrator().HasTable(table) {
+		if !gormOf(db).Migrator().HasTable(table) {
 			t.Errorf("expected table %q to exist after Migrate", table)
 		}
 	}
 	for _, col := range migrateJobColumns {
-		if !db.Migrator().HasColumn("jobs", col) {
+		if !gormOf(db).Migrator().HasColumn("jobs", col) {
 			t.Errorf("expected column jobs.%s to exist after Migrate", col)
 		}
 	}
@@ -106,13 +105,13 @@ func TestMigrateSQLiteIdempotencyEnforced(t *testing.T) {
 
 	uk := "idempotency-key-1"
 	first := newJobRowWithUniqueKey("job-1", &uk)
-	if err := db.Create(&first).Error; err != nil {
+	if err := gormOf(db).Create(&first).Error; err != nil {
 		t.Fatalf("first insert: %v", err)
 	}
 
 	dupKey := uk
 	second := newJobRowWithUniqueKey("job-2", &dupKey)
-	err := db.Create(&second).Error
+	err := gormOf(db).Create(&second).Error
 	if err == nil {
 		t.Fatal("expected duplicate unique_key insert to be rejected, got nil error")
 	}
@@ -124,10 +123,10 @@ func TestMigrateSQLiteIdempotencyEnforced(t *testing.T) {
 	// insert (no false idempotency collision).
 	a := newJobRowWithUniqueKey("job-3", nil)
 	b := newJobRowWithUniqueKey("job-4", nil)
-	if err := db.Create(&a).Error; err != nil {
+	if err := gormOf(db).Create(&a).Error; err != nil {
 		t.Fatalf("null-key insert a: %v", err)
 	}
-	if err := db.Create(&b).Error; err != nil {
+	if err := gormOf(db).Create(&b).Error; err != nil {
 		t.Fatalf("null-key insert b: %v", err)
 	}
 }

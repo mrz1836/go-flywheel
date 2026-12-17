@@ -5,10 +5,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // crashLease is the lease the crash tests claim with. Each sweep runs under a
@@ -18,7 +18,7 @@ const crashLease = time.Minute
 // seedCrashJob writes one claimable job on queue with the given attempt budget
 // and returns its id. scheduled_at is backdated in the driver's own zone, as
 // seedClaimable explains, so a Dequeue picks the job up at once.
-func seedCrashJob(t testing.TB, db *gorm.DB, id, queue string, maxAttempts int) string {
+func seedCrashJob(t testing.TB, db Executor, id, queue string, maxAttempts int) string {
 	t.Helper()
 	at := time.Now().Add(-time.Minute)
 	seedJob(t, db, jobRow{
@@ -38,7 +38,7 @@ func crashAttempt(t testing.TB, ctx context.Context, d Driver, queue string) (Ra
 	batch, err := d.Dequeue(ctx, []string{queue}, AnyClass, true, 1, crashLease)
 	require.NoError(t, err)
 	require.Len(t, batch, 1, "a job must be claimable from %q", queue)
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, batch[0], time.Now(), "local", "exec-crash"))
 	return batch[0], runID
 }
@@ -48,14 +48,14 @@ func crashAttempt(t testing.TB, ctx context.Context, d Driver, queue string) (Ra
 func sweepPastTheLease(t testing.TB, s *Scheduler) time.Time {
 	t.Helper()
 	now := time.Now().Add(2 * crashLease)
-	_, err := s.Sweep(clockCtx(context.Background(), models.NewFixedClock(now)))
+	_, err := s.Sweep(clockCtx(context.Background(), clock.NewFixedClock(now)))
 	require.NoError(t, err)
 	return now
 }
 
 // crashScheduler builds a Scheduler over db that sweeps through d, the driver
 // the test claims with.
-func crashScheduler(t testing.TB, db *gorm.DB, d Driver) *Scheduler {
+func crashScheduler(t testing.TB, db Executor, d Driver) *Scheduler {
 	t.Helper()
 	return newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: d})
 }
@@ -64,7 +64,7 @@ func crashScheduler(t testing.TB, db *gorm.DB, d Driver) *Scheduler {
 // to available; the second, which reclaims the attempt that spent its budget,
 // discards it as a finalize would have: finalized at the sweep's instant, with
 // no lease and no claim left.
-func sweepDiscardSuite(t *testing.T, db *gorm.DB) {
+func sweepDiscardSuite(t *testing.T, db Executor) {
 	t.Helper()
 	d := driverForTest(t, db)
 	s := crashScheduler(t, db, d)
@@ -96,7 +96,7 @@ func sweepDiscardSuite(t *testing.T, db *gorm.DB) {
 // crashedStubSuite crashes a two-attempt job twice and reads each crashed run:
 // both carry outcome crashed, and each records the state the sweep applied to the
 // job, available for the first and discarded for the last.
-func crashedStubSuite(t *testing.T, db *gorm.DB) {
+func crashedStubSuite(t *testing.T, db Executor) {
 	t.Helper()
 	d := driverForTest(t, db)
 	s := crashScheduler(t, db, d)
@@ -169,7 +169,7 @@ func TestCrashedStubRecordsTheStateTheSweepApplied(t *testing.T) {
 // crashThreeTimes crashes a job of 25 attempts three times through d, sweeping
 // past the lease after each crash, and returns the job's id and its state after
 // each sweep.
-func crashThreeTimes(t *testing.T, db *gorm.DB, d Driver) (string, []string) {
+func crashThreeTimes(t *testing.T, db Executor, d Driver) (string, []string) {
 	t.Helper()
 	s := crashScheduler(t, db, d)
 	ctx := context.Background()
@@ -189,7 +189,7 @@ func crashThreeTimes(t *testing.T, db *gorm.DB, d Driver) (string, []string) {
 // would, and its crashed run records the discard. Without it, the job is still
 // available after the third crash, its attempts far from spent.
 func maxCrashesSuite(
-	t *testing.T, newDB func(t *testing.T) *gorm.DB, newDriver func(t *testing.T, db *gorm.DB, opts DriverOpts) Driver,
+	t *testing.T, newDB func(t *testing.T) *testDB, newDriver func(t *testing.T, db Executor, opts DriverOpts) Driver,
 ) {
 	t.Helper()
 	available, discarded := string(StateAvailable), string(StateDiscarded)
@@ -226,8 +226,8 @@ func maxCrashesSuite(
 func TestSweepDiscardsAJobOnItsMaxCrashesCrash(t *testing.T) {
 	t.Parallel()
 	maxCrashesSuite(t,
-		func(t *testing.T) *gorm.DB { return newDB(t) },
-		func(t *testing.T, db *gorm.DB, opts DriverOpts) Driver {
+		func(t *testing.T) *testDB { return newDB(t) },
+		func(t *testing.T, db Executor, opts DriverOpts) Driver {
 			d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: opts})
 			require.NoError(t, err)
 			return d

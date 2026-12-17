@@ -11,7 +11,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // recordArgs carries what a run-record worker should do with its attempt.
@@ -53,7 +52,7 @@ func recordPanicInner()  { panic("boom") }
 
 // runRecordJob enqueues one recordArgs job, runs it to idle on a runner over
 // driver, and returns the job's id and its single stored run.
-func runRecordJob(t *testing.T, db *gorm.DB, driver Driver, args recordArgs) (string, jobRunRow) {
+func runRecordJob(t *testing.T, db Executor, driver Driver, args recordArgs) (string, jobRunRow) {
 	t.Helper()
 	ctx := context.Background()
 	reg := NewRegistry()
@@ -69,7 +68,7 @@ func runRecordJob(t *testing.T, db *gorm.DB, driver Driver, args recordArgs) (st
 	runToIdle(t, ctx, r)
 
 	var run jobRunRow
-	require.NoError(t, db.Model(&jobRunRow{}).Where("job_id = ?", id).First(&run).Error)
+	require.NoError(t, gormOf(db).Model(&jobRunRow{}).Where("job_id = ?", id).First(&run).Error)
 	return id, run
 }
 
@@ -85,7 +84,7 @@ func decodeObject(t *testing.T, raw []byte) map[string]any {
 // marshals to more than the default cap and asserts the attempt still finalizes,
 // with a small marker stored in its place that says how big the output was and
 // keeps its head.
-func assertOversizedOutputIsStoredAsATruncationMarker(t *testing.T, db *gorm.DB, driver Driver) {
+func assertOversizedOutputIsStoredAsATruncationMarker(t *testing.T, db Executor, driver Driver) {
 	t.Helper()
 	const size = 100_000
 	id, run := runRecordJob(t, db, driver, recordArgs{OutputBytes: size})
@@ -110,7 +109,7 @@ func assertOversizedOutputIsStoredAsATruncationMarker(t *testing.T, db *gorm.DB,
 // assertLongErrorIsFlaggedTruncated runs a worker that fails with a
 // 10,000-byte message and asserts the stored message is cut at the cap while the
 // payload says it was cut, and how long it was; a short message carries no flag.
-func assertLongErrorIsFlaggedTruncated(t *testing.T, db *gorm.DB, driver Driver) {
+func assertLongErrorIsFlaggedTruncated(t *testing.T, db Executor, driver Driver) {
 	t.Helper()
 	const size = 10_000
 	_, run := runRecordJob(t, db, driver, recordArgs{ErrorBytes: size})
@@ -136,7 +135,7 @@ func assertLongErrorIsFlaggedTruncated(t *testing.T, db *gorm.DB, driver Driver)
 // assertRecoveredPanicKeepsItsStack runs a worker that panics from three calls
 // deep and asserts the message stays the short panic text while the payload
 // carries a bounded stack that names where it panicked.
-func assertRecoveredPanicKeepsItsStack(t *testing.T, db *gorm.DB, driver Driver) {
+func assertRecoveredPanicKeepsItsStack(t *testing.T, db Executor, driver Driver) {
 	t.Helper()
 	_, run := runRecordJob(t, db, driver, recordArgs{Panic: true})
 
@@ -160,7 +159,7 @@ func assertRecoveredPanicKeepsItsStack(t *testing.T, db *gorm.DB, driver Driver)
 // message, a panic, and a success, and expects each run's view to carry its
 // error_payload exactly as stored, so a host can show the whole payload, and no
 // payload at all for the success.
-func assertJobRunViewCarriesTheStoredErrorPayload(t *testing.T, db *gorm.DB, driver Driver) {
+func assertJobRunViewCarriesTheStoredErrorPayload(t *testing.T, db Executor, driver Driver) {
 	t.Helper()
 	viewOf := func(args recordArgs) (jobRunRow, JobRunView, map[string]any) {
 		t.Helper()
@@ -191,7 +190,7 @@ func assertJobRunViewCarriesTheStoredErrorPayload(t *testing.T, db *gorm.DB, dri
 }
 
 // latestRunView reads a job's newest run through the public view.
-func latestRunView(t *testing.T, db *gorm.DB, jobID string) JobRunView {
+func latestRunView(t *testing.T, db Executor, jobID string) JobRunView {
 	t.Helper()
 	view, ok, err := LatestRun(context.Background(), execOf(db), jobID)
 	require.NoError(t, err)
@@ -202,7 +201,7 @@ func latestRunView(t *testing.T, db *gorm.DB, jobID string) JobRunView {
 // assertMaxOutputBytesSetsTheCap runs outputs either side of a configured cap
 // and of the default one, and expects the marker exactly when the marshaled
 // output is larger than the cap in force.
-func assertMaxOutputBytesSetsTheCap(t *testing.T, db *gorm.DB, newDriver func(DriverOpts) Driver) {
+func assertMaxOutputBytesSetsTheCap(t *testing.T, db Executor, newDriver func(DriverOpts) Driver) {
 	t.Helper()
 	cases := []struct {
 		name     string
@@ -317,7 +316,7 @@ func TestJobRunViewReportsTruncationAndStack(t *testing.T) {
 }
 
 // sqliteRecordDriver is the SQLite driver the run-record tests run on.
-func sqliteRecordDriver(t *testing.T, db *gorm.DB) Driver {
+func sqliteRecordDriver(t *testing.T, db Executor) Driver {
 	t.Helper()
 	return NewSQLiteDriver(execOf(db))
 }

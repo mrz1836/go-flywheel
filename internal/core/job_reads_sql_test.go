@@ -9,10 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // The tests in this file pin what the job reads return and which statements
@@ -222,7 +221,7 @@ func timePtrUTC(p *time.Time) *time.Time {
 // so it fits a uuid schema too.
 //
 //nolint:funlen // one fixture, written out
-func seedReadsFixture(t testing.TB, db *gorm.DB, now time.Time) readsFixture {
+func seedReadsFixture(t testing.TB, db Executor, now time.Time) readsFixture {
 	t.Helper()
 	f := readsFixture{
 		now: now, jobs: map[string]jobRow{}, runs: map[string]jobRunRow{},
@@ -263,7 +262,7 @@ func seedReadsFixture(t testing.TB, db *gorm.DB, now time.Time) readsFixture {
 		}
 		if j.state == StateRunning {
 			leased := now.Add(time.Duration(j.leasedForSeconds) * time.Second)
-			token := models.NewID()
+			token := ids.NewID()
 			row.LeasedUntil, row.LeaseToken = &leased, &token
 		}
 		f.jobs[j.key] = row
@@ -288,7 +287,7 @@ func seedReadsFixture(t testing.TB, db *gorm.DB, now time.Time) readsFixture {
 	run := func(key, job string, attempt int, outcome RunOutcome, started int) jobRunRow {
 		j := f.jobs[job]
 		return jobRunRow{
-			ID: models.NewID(), JobID: j.ID, Attempt: attempt, Kind: j.Kind, Queue: j.Queue, ExecutorClass: "cpu",
+			ID: ids.NewID(), JobID: j.ID, Attempt: attempt, Kind: j.Kind, Queue: j.Queue, ExecutorClass: "cpu",
 			ExecutorID: "worker-" + key, StartedAt: f.at(started), Outcome: string(outcome), CreatedAt: f.at(started),
 		}
 	}
@@ -341,7 +340,7 @@ func seedReadsFixture(t testing.TB, db *gorm.DB, now time.Time) readsFixture {
 		f.runKey[r.ID] = key
 		seedRun(t, db, r)
 		if r.FinishedAt != nil {
-			require.NoError(t, db.Exec(fmt.Sprintf(finishLogInsert, "job_runs", " AND id = ?"), r.ID).Error)
+			require.NoError(t, gormOf(db).Exec(fmt.Sprintf(finishLogInsert, "job_runs", " AND id = ?"), r.ID).Error)
 		}
 	}
 	return f
@@ -357,7 +356,7 @@ func seedReadsFixture(t testing.TB, db *gorm.DB, now time.Time) readsFixture {
 func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)
-	pg := db.Name() == "postgres"
+	pg := gormOf(db).Name() == "postgres"
 	now := readsNow()
 	f := seedReadsFixture(t, db, now)
 	ctx := fixedClockCtx(now)
@@ -944,13 +943,13 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 	})
 
 	t.Run("a_read_inside_a_callers_transaction", func(t *testing.T) {
-		tx := db.Begin()
-		require.NoError(t, tx.Error)
-		defer tx.Rollback()
+		tx := gormOf(db).Begin()
+		require.NoError(t, gormOf(tx).Error)
+		defer gormOf(tx).Rollback()
 		created := now.Add(-30 * time.Second)
 		parent := f.id("P")
 		id := mintIDAt(created)
-		seedJob(t, tx, jobRow{
+		seedJob(t, execOf(tx), jobRow{
 			ID: id, Kind: "reads.tx", Queue: "reads-main", State: string(StateAvailable), ParentJobID: &parent,
 			CreatedAt: created, UpdatedAt: created, ScheduledAt: created, MaxAttempts: 25, Priority: defaultPriority,
 		})
@@ -981,7 +980,7 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 		overview, err := Overview(ctx, execOf(tx), OverviewParams{Kind: "reads.tx"})
 		require.NoError(t, err)
 		assert.Equal(t, 1, overview.Total, "Overview")
-		require.NoError(t, tx.Rollback().Error)
+		require.NoError(t, gormOf(tx).Rollback().Error)
 
 		_, err = FindJob(ctx, execOf(db), id)
 		require.ErrorIs(t, err, ErrJobNotFound, "rolled back")
@@ -1017,7 +1016,7 @@ func jobReadStatementSuite(t *testing.T, open dbOpener) {
 	}})
 	selects := func(n int) []string { return slices.Repeat([]string{"SELECT"}, n) }
 	estimate := selects(1)
-	if db.Name() == "postgres" {
+	if gormOf(db).Name() == "postgres" {
 		estimate = []string{"SELECT", "EXPLAIN"}
 	}
 	terminal := []JobState{StateSucceeded, StateCancelled, StateDiscarded}

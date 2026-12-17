@@ -42,7 +42,7 @@ func TestClientPersistsTimeoutMs(t *testing.T) {
 	require.NoError(t, err)
 
 	var row struct{ TimeoutMs *int }
-	require.NoError(t, db.Table("jobs").Select("timeout_ms").Where("id = ?", id).Scan(&row).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Select("timeout_ms").Where("id = ?", id).Scan(&row).Error)
 	require.NotNil(t, row.TimeoutMs, "the per-job timeout is persisted")
 	assert.Equal(t, 250, *row.TimeoutMs)
 }
@@ -84,13 +84,13 @@ func TestRunnerWorkerTimeoutRetriesAndRecordsTimeoutOutcome(t *testing.T) {
 	assert.EqualValues(t, 2, w.calls.Load())
 
 	var outcomes []string
-	require.NoError(t, db.Table("job_runs").Where("job_id = ?", id).Order("attempt").Pluck("outcome", &outcomes).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Where("job_id = ?", id).Order("attempt").Pluck("outcome", &outcomes).Error)
 	require.Len(t, outcomes, 2)
 	assert.Equal(t, string(OutcomeTimeout), outcomes[0], "the timed-out attempt records a timeout outcome")
 	assert.Equal(t, string(OutcomeSuccess), outcomes[1])
 
 	var classes []string
-	require.NoError(t, db.Table("job_runs").
+	require.NoError(t, gormOf(db).Table("job_runs").
 		Where("job_id = ? AND error_class IS NOT NULL", id).Pluck("error_class", &classes).Error)
 	require.Len(t, classes, 1)
 	assert.Equal(t, string(ErrorTimeout), classes[0], "the timed-out attempt is classified as a timeout")

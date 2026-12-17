@@ -9,7 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // oracleSpan is how much history the oracle seeds.
@@ -49,7 +48,7 @@ var oracleFilters = []statsFilter{
 
 // checkOracle compares n random windows (unaligned edges, reaching past both
 // ends of the history) and their hourly and daily series.
-func checkOracle(t *testing.T, db *gorm.DB, rng *rand.Rand, n int) {
+func checkOracle(t *testing.T, db Executor, rng *rand.Rand, n int) {
 	t.Helper()
 	ctx := context.Background()
 	spanMin := int64(oracleSpan / time.Minute)
@@ -89,7 +88,7 @@ func checkOracle(t *testing.T, db *gorm.DB, rng *rand.Rand, n int) {
 // checkSeriesOracle compares every point of a series against the raw
 // aggregate of that point's bucket.
 func checkSeriesOracle(
-	t *testing.T, db *gorm.DB, from, to time.Time, f statsFilter, interval SeriesInterval, loc *time.Location,
+	t *testing.T, db Executor, from, to time.Time, f statsFilter, interval SeriesInterval, loc *time.Location,
 ) {
 	t.Helper()
 	points, err := StatsSeries(context.Background(), execOf(db), SeriesParams{
@@ -323,7 +322,7 @@ func errorGroupsOracleSuite(t *testing.T, open dbOpener) {
 
 // checkErrorGroupsOracle compares n random windows (unaligned edges, reaching
 // past both ends of the history), every third filtered to one kind.
-func checkErrorGroupsOracle(t *testing.T, db *gorm.DB, rng *rand.Rand, n int) {
+func checkErrorGroupsOracle(t *testing.T, db Executor, rng *rand.Rand, n int) {
 	t.Helper()
 	ctx := context.Background()
 	p, _, err := readStatsProgress(ctx, execOf(db))
@@ -354,7 +353,7 @@ func checkErrorGroupsOracle(t *testing.T, db *gorm.DB, rng *rand.Rand, n int) {
 // rawErrorGroups is the oracle: the window's failures aggregated from raw
 // job_runs alone, each group's first sighting the earliest failure in the
 // window or in the rolled hours that start before to.
-func rawErrorGroups(t *testing.T, db *gorm.DB, from, to time.Time, kind string, p statsProgress) []ErrorGroup {
+func rawErrorGroups(t *testing.T, db Executor, from, to time.Time, kind string, p statsProgress) []ErrorGroup {
 	t.Helper()
 	ctx := context.Background()
 	win, err := aggregateWindow(ctx, execOf(db), from, to, statsFilter{Kind: kind})

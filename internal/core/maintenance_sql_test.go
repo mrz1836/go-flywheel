@@ -7,10 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -49,9 +48,9 @@ type finishedJob struct {
 // seedFinishedJob writes a terminal job of kind in state, finalized at at, with
 // one finished run, the run's finish-log entry and one captured log line: what
 // a retention pass deletes. Every id is minted, so it fits a uuid schema too.
-func seedFinishedJob(t testing.TB, db *gorm.DB, kind string, state JobState, at time.Time) finishedJob {
+func seedFinishedJob(t testing.TB, db Executor, kind string, state JobState, at time.Time) finishedJob {
 	t.Helper()
-	j := finishedJob{ID: mintIDAt(at.Add(-time.Minute)), RunID: models.NewID()}
+	j := finishedJob{ID: mintIDAt(at.Add(-time.Minute)), RunID: ids.NewID()}
 	outcome := OutcomeSuccess
 	switch state {
 	case StateDiscarded:
@@ -67,8 +66,8 @@ func seedFinishedJob(t testing.TB, db *gorm.DB, kind string, state JobState, at 
 		ID: j.RunID, JobID: j.ID, Attempt: 1, Kind: kind, Queue: defaultQueue, ExecutorID: "maintenance",
 		StartedAt: at.Add(-time.Second), FinishedAt: &at, Outcome: string(outcome), CreatedAt: at.Add(-time.Second),
 	})
-	require.NoError(t, db.Exec(fmt.Sprintf(finishLogInsert, "job_runs", " AND id = ?"), j.RunID).Error)
-	require.NoError(t, db.Create(&jobRunLogRow{
+	require.NoError(t, gormOf(db).Exec(fmt.Sprintf(finishLogInsert, "job_runs", " AND id = ?"), j.RunID).Error)
+	require.NoError(t, gormOf(db).Create(&jobRunLogRow{
 		RunID: j.RunID, Seq: 1, JobID: j.ID, LoggedAt: at, Message: "done", Attrs: jsonText(`{}`),
 	}).Error)
 	return j
@@ -76,7 +75,7 @@ func seedFinishedJob(t testing.TB, db *gorm.DB, kind string, state JobState, at 
 
 // finishedJobRows counts what is left of j: its job row (soft-deleted or not),
 // its runs, its run's finish-log entries and its log lines.
-func finishedJobRows(t testing.TB, db *gorm.DB, j finishedJob) [4]int64 {
+func finishedJobRows(t testing.TB, db Executor, j finishedJob) [4]int64 {
 	t.Helper()
 	var out [4]int64
 	for i, q := range []string{
@@ -89,14 +88,14 @@ func finishedJobRows(t testing.TB, db *gorm.DB, j finishedJob) [4]int64 {
 		if i == 2 {
 			arg = j.RunID
 		}
-		require.NoError(t, db.Raw(q, arg).Scan(&out[i]).Error)
+		require.NoError(t, gormOf(db).Raw(q, arg).Scan(&out[i]).Error)
 	}
 	return out
 }
 
 // seedOldTerminalJobs writes n succeeded jobs finalized at at, with no runs, in
 // batches: a capped count's fixture.
-func seedOldTerminalJobs(t testing.TB, db *gorm.DB, n int, at time.Time) {
+func seedOldTerminalJobs(t testing.TB, db Executor, n int, at time.Time) {
 	t.Helper()
 	rows := make([]jobRow, n)
 	for i := range rows {
@@ -106,23 +105,23 @@ func seedOldTerminalJobs(t testing.TB, db *gorm.DB, n int, at time.Time) {
 			Args: jsonText(`{}`), Tags: jsonText(`[]`), Metadata: jsonText(`{}`), Priority: defaultPriority,
 		}
 	}
-	require.NoError(t, db.CreateInBatches(rows, 500).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(rows, 500).Error)
 }
 
 // progressRow reads job_stats_progress's one row.
-func progressRow(t testing.TB, db *gorm.DB) jobStatsProgressRow {
+func progressRow(t testing.TB, db Executor) jobStatsProgressRow {
 	t.Helper()
 	var rows []jobStatsProgressRow
-	require.NoError(t, db.Find(&rows).Error)
+	require.NoError(t, gormOf(db).Find(&rows).Error)
 	require.Len(t, rows, 1, "job_stats_progress holds one row")
 	return rows[0]
 }
 
 // hourErrorGroups reads the stored error groups of the hour h, in key order.
-func hourErrorGroups(t testing.TB, db *gorm.DB, h time.Time) []jobErrorGroupHourlyRow {
+func hourErrorGroups(t testing.TB, db Executor, h time.Time) []jobErrorGroupHourlyRow {
 	t.Helper()
 	var rows []jobErrorGroupHourlyRow
-	require.NoError(t, db.Where("bucket_start_unix = ?", h.Unix()).Order("kind, fingerprint").Find(&rows).Error)
+	require.NoError(t, gormOf(db).Where("bucket_start_unix = ?", h.Unix()).Order("kind, fingerprint").Find(&rows).Error)
 	return rows
 }
 
@@ -158,7 +157,7 @@ func maintenanceSQLSuite(t *testing.T, open dbOpener) {
 		retired := seedFinishedJob(t, db, "maint.mail", StateDiscarded, base.Add(time.Minute))
 		softDeleteJob(t, db, retired.ID)
 		recent := seedFinishedJob(t, db, "maint.mail", StateSucceeded, base.Add(48*time.Hour))
-		live := models.NewID()
+		live := ids.NewID()
 		seedJob(t, db, jobRow{ID: live, Kind: "maint.mail", State: string(StateRunning), Attempt: 1, ScheduledAt: base})
 
 		n, err := DeleteFinishedJobsWithOptions(context.Background(), execOf(db), base.Add(24*time.Hour), RetentionOpts{})
@@ -256,7 +255,7 @@ func maintenanceSQLSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, n, "the jobs of the three covered hours, and no later one")
 		var left int64
-		require.NoError(t, db.Unscoped().Model(&jobRow{}).Count(&left).Error)
+		require.NoError(t, gormOf(db).Unscoped().Model(&jobRow{}).Count(&left).Error)
 		assert.EqualValues(t, 3, left)
 	})
 
@@ -324,8 +323,8 @@ func maintenanceSQLSuite(t *testing.T, open dbOpener) {
 		// Half again the cap, so a planner's estimate shows above the floor of
 		// cap plus one the count raises it to.
 		seedOldTerminalJobs(t, db, DefaultCountCap*3/2, base)
-		if db.Name() == "postgres" {
-			require.NoError(t, db.Exec(`ANALYZE jobs`).Error)
+		if gormOf(db).Name() == "postgres" {
+			require.NoError(t, gormOf(db).Exec(`ANALYZE jobs`).Error)
 		}
 
 		rows, err := RetentionStatus(fixedClockCtx(base.Add(48*time.Hour)), execOf(db), 24*time.Hour, nil)
@@ -333,7 +332,7 @@ func maintenanceSQLSuite(t *testing.T, open dbOpener) {
 		require.Len(t, rows, 1)
 		assert.True(t, rows[0].Due.Capped)
 		assert.EqualValues(t, DefaultCountCap, rows[0].Due.N)
-		if db.Name() == "postgres" {
+		if gormOf(db).Name() == "postgres" {
 			assert.Greater(t, rows[0].Due.Estimate, int64(DefaultCountCap+1), "the planner's estimate, read from EXPLAIN")
 		} else {
 			assert.Zero(t, rows[0].Due.Estimate, "SQLite has no estimate")
@@ -345,7 +344,7 @@ func maintenanceSQLSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		h := hourAt(maintenanceBase(), 0)
 		gone := failedRun("maint.report", h.Add(20*time.Minute))
-		gone.ID = models.NewID()
+		gone.ID = ids.NewID()
 		seedHistory(t, db, []histRun{okRun("maint.mail", h.Add(10*time.Minute), 100), gone})
 		ctx := fixedClockCtx(h.Add(3 * time.Hour))
 		_, err := rollupHour(ctx, execOf(db), h, h.Add(2*time.Hour), false, coverageStep{})
@@ -355,8 +354,8 @@ func maintenanceSQLSuite(t *testing.T, open dbOpener) {
 
 		// The failed run's history is gone, and a second run of the other kind
 		// arrived: the hour's recompute has one group.
-		require.NoError(t, db.Exec(`DELETE FROM job_run_finishes WHERE run_id = ?`, gone.ID).Error)
-		require.NoError(t, db.Exec(`DELETE FROM job_runs WHERE id = ?`, gone.ID).Error)
+		require.NoError(t, gormOf(db).Exec(`DELETE FROM job_run_finishes WHERE run_id = ?`, gone.ID).Error)
+		require.NoError(t, gormOf(db).Exec(`DELETE FROM job_runs WHERE id = ?`, gone.ID).Error)
 		seedHistory(t, db, []histRun{okRun("maint.mail", h.Add(30*time.Minute), 300)})
 		n, err := rollupHour(ctx, execOf(db), h, h.Add(2*time.Hour), false, coverageStep{})
 		require.NoError(t, err)
@@ -419,11 +418,11 @@ func maintenanceSQLSuite(t *testing.T, open dbOpener) {
 		now := hourAt(maintenanceBase(), 100).Add(30 * time.Minute)
 		cfg := rollupConfig{grace: defaultStatsRollupGrace, maxHours: 24, retention: 48 * time.Hour}
 		earliest := floorHour(now.Add(-cfg.retention))
-		require.NoError(t, db.Create(&[]jobStatsHourlyRow{
+		require.NoError(t, gormOf(db).Create(&[]jobStatsHourlyRow{
 			rollupRowAt(earliest.Add(-2*time.Hour), "maint.mail"), rollupRowAt(earliest.Add(-time.Hour), "maint.mail"),
 			rollupRowAt(earliest, "maint.mail"),
 		}).Error)
-		require.NoError(t, db.Create(&[]jobErrorGroupHourlyRow{
+		require.NoError(t, gormOf(db).Create(&[]jobErrorGroupHourlyRow{
 			{BucketStartUnix: earliest.Add(-time.Hour).Unix(), Kind: "maint.mail", Fingerprint: "f1", RolledAt: now},
 			{BucketStartUnix: earliest.Unix(), Kind: "maint.mail", Fingerprint: "f1", RolledAt: now},
 		}).Error)
@@ -442,7 +441,7 @@ func maintenanceSQLSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		h := hourAt(maintenanceBase(), 0)
 		legacy := okRun("maint.mail", h.Add(10*time.Minute), 100)
-		legacy.ID, legacy.Legacy = models.NewID(), true
+		legacy.ID, legacy.Legacy = ids.NewID(), true
 		writeHistory(t, db, []histRun{legacy, okRun("maint.mail", h.Add(20*time.Minute), 100)})
 		require.Empty(t, finishEntries(t, db, legacy.ID))
 		ctx := context.Background()
@@ -470,7 +469,7 @@ func maintenanceSQLSuite(t *testing.T, open dbOpener) {
 		}
 		old := jobQueueSampleRow{Queue: "maint.a", SampledAt: at.Add(-25 * time.Hour), Ready: 9}
 		kept := jobQueueSampleRow{Queue: "maint.a", SampledAt: at.Add(-23 * time.Hour), Ready: 8}
-		require.NoError(t, db.Create(&[]jobQueueSampleRow{old, kept}).Error)
+		require.NoError(t, gormOf(db).Create(&[]jobQueueSampleRow{old, kept}).Error)
 		s := newSchedulerCfg(t, SchedulerConfig{
 			DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db), QueueSampleInterval: time.Minute,
 			QueueSampleRetention: 24 * time.Hour,
@@ -503,7 +502,7 @@ func maintenanceStatementSuite(t *testing.T, open dbOpener) {
 		log.mu.Unlock()
 		return nil
 	}})
-	pg := db.Name() == "postgres"
+	pg := gormOf(db).Name() == "postgres"
 	tx := func(stmts ...string) []string { return append(append([]string{"BEGIN"}, stmts...), "COMMIT") }
 	lock := func() []string {
 		if pg {
@@ -597,9 +596,9 @@ func maintenanceStatementSuite(t *testing.T, open dbOpener) {
 	if pg {
 		return
 	}
-	run := models.NewID()
-	require.NoError(t, db.Exec(`INSERT INTO job_runs (id, job_id, attempt, executor_class, executor_id, started_at, `+
-		`finished_at, outcome, created_at) VALUES (?, ?, 1, '', 'count', ?, ?, 'success', ?)`, run, models.NewID(),
+	run := ids.NewID()
+	require.NoError(t, gormOf(db).Exec(`INSERT INTO job_runs (id, job_id, attempt, executor_class, executor_id, started_at, `+
+		`finished_at, outcome, created_at) VALUES (?, ?, 1, '', 'count', ?, ?, 'success', ?)`, run, ids.NewID(),
 		"2026-10-05 09:00:00+09:00", "2026-10-05 09:00:01+09:00", "2026-10-05 09:00:00+09:00").Error)
 	log.take()
 	changed, err := NormalizeRunTimestamps(ctx, execOf(db))
@@ -635,10 +634,10 @@ func errorGroupRowOf(bucket, v int64, first, last *string) jobErrorGroupHourlyRo
 
 // rollupColumns reads every column of table's row in bucket by name, the key's
 // bucket left out.
-func rollupColumns(t *testing.T, db *gorm.DB, table string, bucket int64) map[string]any {
+func rollupColumns(t *testing.T, db Executor, table string, bucket int64) map[string]any {
 	t.Helper()
 	row := map[string]any{}
-	require.NoError(t, db.Table(table).Where("bucket_start_unix = ?", bucket).Take(&row).Error)
+	require.NoError(t, gormOf(db).Table(table).Where("bucket_start_unix = ?", bucket).Take(&row).Error)
 	delete(row, "bucket_start_unix")
 	return row
 }
@@ -684,7 +683,7 @@ func rollupUpsertSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		ctx := context.Background()
 		ex := execOf(db)
-		first, last := models.NewID(), models.NewID()
+		first, last := ids.NewID(), ids.NewID()
 		const plain, reference = 1_000_000, 2_000_000
 		for _, bucket := range []int64{plain, reference} {
 			stats := [][]jobStatsHourlyRow{{statsRowOf(bucket, 10, &first)}, {statsRowOf(bucket, 20, nil)}}
@@ -695,9 +694,9 @@ func rollupUpsertSuite(t *testing.T, open dbOpener) {
 					require.NoError(t, errorGroupHourlyTable.upsert(ctx, ex, 1, errorGroupHourlyArgs(groups[i])))
 					continue
 				}
-				require.NoError(t, db.Clauses(clause.OnConflict{Columns: statsHourlyKeyColumns, UpdateAll: true}).
+				require.NoError(t, gormOf(db).Clauses(clause.OnConflict{Columns: statsHourlyKeyColumns, UpdateAll: true}).
 					Create(&stats[i]).Error)
-				require.NoError(t, db.Clauses(clause.OnConflict{Columns: errorGroupHourlyKeyColumns, UpdateAll: true}).
+				require.NoError(t, gormOf(db).Clauses(clause.OnConflict{Columns: errorGroupHourlyKeyColumns, UpdateAll: true}).
 					Create(&groups[i]).Error)
 			}
 		}
@@ -707,7 +706,7 @@ func rollupUpsertSuite(t *testing.T, open dbOpener) {
 				"%s: the plain upsert leaves what GORM's left", table)
 		}
 		var stored jobStatsHourlyRow
-		require.NoError(t, db.Where("bucket_start_unix = ?", plain).Take(&stored).Error)
+		require.NoError(t, gormOf(db).Where("bucket_start_unix = ?", plain).Take(&stored).Error)
 		want := statsRowOf(plain, 20, nil)
 		assert.True(t, want.RolledAt.Equal(stored.RolledAt))
 		assert.JSONEq(t, string(want.DurHist), string(stored.DurHist))
@@ -715,7 +714,7 @@ func rollupUpsertSuite(t *testing.T, open dbOpener) {
 		stored.RolledAt, stored.DurHist, stored.WaitHist = want.RolledAt, want.DurHist, want.WaitHist
 		assert.Equal(t, want, stored, "every column took the second upsert's value, slowest_run_id's NULL included")
 		var group jobErrorGroupHourlyRow
-		require.NoError(t, db.Where("bucket_start_unix = ?", plain).Take(&group).Error)
+		require.NoError(t, gormOf(db).Where("bucket_start_unix = ?", plain).Take(&group).Error)
 		wantGroup := errorGroupRowOf(plain, 20, nil, &last)
 		assert.True(t, wantGroup.RolledAt.Equal(group.RolledAt))
 		group.RolledAt = wantGroup.RolledAt

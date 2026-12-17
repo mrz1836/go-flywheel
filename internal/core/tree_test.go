@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // treeDay0 is when the tree fixtures' first job was inserted.
@@ -27,7 +26,7 @@ type treeSeed struct {
 // in seeds, a minute apart, so later seeds are newer and sort higher by id. A
 // seed's parent names an earlier seed, or any id the map does not hold, used as
 // written.
-func seedTree(t *testing.T, db *gorm.DB, seeds []treeSeed) map[string]string {
+func seedTree(t *testing.T, db Executor, seeds []treeSeed) map[string]string {
 	t.Helper()
 	ids := make(map[string]string, len(seeds))
 	for i, s := range seeds {
@@ -89,8 +88,8 @@ func TestListChildrenPagesNewestFirst(t *testing.T) {
 		{name: "c4", parent: "p", state: StateRunning},
 		{name: "c5", parent: "p", state: StateRetryable},
 	})
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", ids["deleted"]).Update("deleted_at", treeDay0).Error)
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", ids["c3"]).Updates(map[string]any{
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", ids["deleted"]).Update("deleted_at", treeDay0).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", ids["c3"]).Updates(map[string]any{
 		"attempt": 2, "metadata": jsonText(`{"batch":"b-1"}`),
 	}).Error)
 	for attempt, msg := range map[int]string{1: "first try", 2: "gave up"} {
@@ -194,7 +193,7 @@ func leaf(name string, count int64) treeWant { return treeWant{name: name, count
 
 // seedWide writes n children of parentID in one batch, each a millisecond after
 // the last, so they sort by id in insert order.
-func seedWide(t *testing.T, db *gorm.DB, parentID string, n int) {
+func seedWide(t *testing.T, db Executor, parentID string, n int) {
 	t.Helper()
 	rows := make([]jobRow, n)
 	for i := range rows {
@@ -205,7 +204,7 @@ func seedWide(t *testing.T, db *gorm.DB, parentID string, n int) {
 			CreatedAt: at, UpdatedAt: at, ScheduledAt: at, ParentJobID: &parent, Args: jsonText("{}"),
 		}
 	}
-	require.NoError(t, db.CreateInBatches(rows, 200).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(rows, 200).Error)
 }
 
 // TestJobTreeStopsAtItsDepthAndNodeBounds proves JobTree lists a root and its
@@ -310,7 +309,7 @@ func TestJobTreeStopsAtItsDepthAndNodeBounds(t *testing.T) {
 
 	_, err := JobTree(ctx, execOf(db), "no-such-job", JobTreeParams{})
 	require.ErrorIs(t, err, ErrJobNotFound)
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", ids["w"]).Update("deleted_at", treeDay0).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", ids["w"]).Update("deleted_at", treeDay0).Error)
 	_, err = JobTree(ctx, execOf(db), ids["w"], JobTreeParams{})
 	require.ErrorIs(t, err, ErrJobNotFound, "a soft-deleted root is not found")
 }
@@ -337,13 +336,13 @@ var treeDialectSeeds = []treeSeed{
 
 // seedTreeDialectFixture writes treeDialectSeeds, soft-deletes "gone", and
 // closes the loop: x becomes z's child.
-func seedTreeDialectFixture(t *testing.T, db *gorm.DB) map[string]string {
+func seedTreeDialectFixture(t *testing.T, db Executor) map[string]string {
 	t.Helper()
 	ids := seedTree(t, db, treeDialectSeeds)
 	// UpdateColumn writes the one column, so updated_at keeps the seeded time and
 	// two databases seeded at different moments hold the same rows.
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", ids["gone"]).UpdateColumn("deleted_at", treeDay0).Error)
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", ids["x"]).UpdateColumn("parent_job_id", ids["z"]).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", ids["gone"]).UpdateColumn("deleted_at", treeDay0).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", ids["x"]).UpdateColumn("parent_job_id", ids["z"]).Error)
 	return ids
 }
 
@@ -363,7 +362,7 @@ var treeDialectWalks = []struct {
 
 // walkTreeDialectFixture walks the dialect fixture each way, every time in UTC
 // so two dialects' results compare equal.
-func walkTreeDialectFixture(t *testing.T, db *gorm.DB, ids map[string]string) map[string]JobTreeResult {
+func walkTreeDialectFixture(t *testing.T, db Executor, ids map[string]string) map[string]JobTreeResult {
 	t.Helper()
 	out := make(map[string]JobTreeResult, len(treeDialectWalks))
 	for _, w := range treeDialectWalks {
@@ -430,7 +429,7 @@ func TestJobTreeIsTheSameOnBothDialects(t *testing.T) {
 }
 
 // seedChildRun records one attempt of a fixture job, with output when given.
-func seedChildRun(t *testing.T, db *gorm.DB, jobID string, attempt int, outcome RunOutcome, output string) {
+func seedChildRun(t *testing.T, db Executor, jobID string, attempt int, outcome RunOutcome, output string) {
 	t.Helper()
 	r := jobRunRow{
 		ID: fmt.Sprintf("%s-run-%d", jobID, attempt), JobID: jobID, Attempt: attempt, Kind: "tree.child",
@@ -513,7 +512,7 @@ func TestChildOutputsKeepsItsContract(t *testing.T) {
 			Args: jsonText("{}"),
 		})
 	}
-	require.NoError(t, db.CreateInBatches(rows, 200).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(rows, 200).Error)
 	seedChildRun(t, db, rows[0].ID, 1, OutcomeError, `{"try":1}`)
 	seedChildRun(t, db, rows[0].ID, 2, OutcomeSuccess, `{"try":2}`)
 

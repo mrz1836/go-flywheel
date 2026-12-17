@@ -11,11 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-flywheel/internal/stmthook"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // seedTerminalChildrenBulk bulk-inserts count children of parent in the given
@@ -23,7 +21,7 @@ import (
 // maxAttempts — the shape a discarded-at-the-ceiling cohort has, so a replay test
 // can assert the budget reset as well as the accounting.
 func seedTerminalChildrenBulk(
-	t testing.TB, db *gorm.DB, parent string, count int, state JobState, maxAttempts int, fin time.Time,
+	t testing.TB, db Executor, parent string, count int, state JobState, maxAttempts int, fin time.Time,
 ) {
 	t.Helper()
 	rows := make([]jobRow, count)
@@ -36,7 +34,7 @@ func seedTerminalChildrenBulk(
 			ScheduledAt: fin, Attempt: maxAttempts, MaxAttempts: maxAttempts, FinalizedAt: &f,
 		}
 	}
-	require.NoError(t, db.CreateInBatches(&rows, 200).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(&rows, 200).Error)
 }
 
 // TestReplayGuardsSucceededWithoutForce is A3: naming StateSucceeded without Force
@@ -96,7 +94,7 @@ func TestReplayByParentAccountsForEveryFinishedOrRunningChild(t *testing.T) {
 	db := newDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
 	fin := base.Add(-time.Hour)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	p := "P"
 	seedTerminalChildrenBulk(t, db, p, 300, StateDiscarded, 3, fin)
@@ -204,7 +202,7 @@ func TestReplayKindsBoundsAnUnscopedReplay(t *testing.T) {
 	assert.EqualValues(t, 5, res.Changed, "only the alpha kind is replayed")
 
 	var betaDiscarded int64
-	require.NoError(t, db.Model(&jobRow{}).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).
 		Where("kind = ? AND state = ?", "beta", string(StateDiscarded)).Count(&betaDiscarded).Error)
 	assert.EqualValues(t, 5, betaDiscarded, "the beta kind is untouched")
 }
@@ -269,14 +267,14 @@ func TestReplayNilDBIsAnError(t *testing.T) {
 // lands at base + Stagger*i/n over a global index spanning batches — the assertion
 // is on exact per-decile counts, not a distribution shape. It is shared by the
 // SQLite and Postgres stagger tests so the parity claim is one body run twice.
-func assertStaggerDeciles(t *testing.T, db *gorm.DB) {
+func assertStaggerDeciles(t *testing.T, db Executor) {
 	t.Helper()
 	const (
 		n      = 1000
 		window = 10 * time.Minute
 	)
 	base := time.Now().UTC().Truncate(time.Second)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	seedTerminalChildrenBulk(t, db, "P", n, StateDiscarded, 3, base.Add(-time.Hour))
 
@@ -292,7 +290,7 @@ func assertStaggerDeciles(t *testing.T, db *gorm.DB) {
 	// that restarted per batch would pile four cohorts into the first 2.5 minutes;
 	// the flat decile counts are what prove it does not.
 	var scheduled []time.Time
-	require.NoError(t, db.Model(&jobRow{}).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).
 		Where("parent_job_id = ?", "P").Pluck("scheduled_at", &scheduled).Error)
 	require.Len(t, scheduled, n)
 
@@ -321,14 +319,14 @@ func TestStaggerZeroLeavesTheCohortImmediatelyClaimable(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	seedTerminalChildrenBulk(t, db, "P", 50, StateDiscarded, 3, base.Add(-time.Hour))
 	_, err := ReplayByParent(ctx, execOf(db), "P", ReplayOpts{})
 	require.NoError(t, err)
 
 	var scheduled []time.Time
-	require.NoError(t, db.Model(&jobRow{}).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).
 		Where("parent_job_id = ?", "P").Pluck("scheduled_at", &scheduled).Error)
 	for _, s := range scheduled {
 		assert.True(t, s.Equal(base), "every job is immediately claimable at base")
@@ -376,17 +374,17 @@ func TestReplaySurfacesErrors(t *testing.T) {
 // for both entry points, which is where a test puts a holder it must not replay.
 type replayEntry struct {
 	name string
-	run  func(ctx context.Context, db *gorm.DB, opts ReplayOpts) (ScopeResult, error)
+	run  func(ctx context.Context, db Executor, opts ReplayOpts) (ScopeResult, error)
 }
 
 // replayEntries returns ReplayByParent scoped to P and Replay bounded to the leaf
 // kind, so every keyed-replay case holds both to the same behavior.
 func replayEntries() []replayEntry {
 	return []replayEntry{
-		{name: "ReplayByParent", run: func(ctx context.Context, db *gorm.DB, opts ReplayOpts) (ScopeResult, error) {
+		{name: "ReplayByParent", run: func(ctx context.Context, db Executor, opts ReplayOpts) (ScopeResult, error) {
 			return ReplayByParent(ctx, execOf(db), "P", opts)
 		}},
-		{name: "Replay", run: func(ctx context.Context, db *gorm.DB, opts ReplayOpts) (ScopeResult, error) {
+		{name: "Replay", run: func(ctx context.Context, db Executor, opts ReplayOpts) (ScopeResult, error) {
 			opts.Kinds = []string{"leaf"}
 			return Replay(ctx, execOf(db), opts)
 		}},
@@ -396,7 +394,7 @@ func replayEntries() []replayEntry {
 // runKeyedReplayCase runs check once per entry point, each on a fresh database
 // from open.
 func runKeyedReplayCase(
-	t *testing.T, open func(testing.TB) *gorm.DB, check func(*testing.T, *gorm.DB, replayEntry),
+	t *testing.T, open func(testing.TB) *testDB, check func(*testing.T, Executor, replayEntry),
 ) {
 	t.Helper()
 	for _, e := range replayEntries() {
@@ -410,7 +408,7 @@ func runKeyedReplayCase(
 // seedKeyedJob writes one job of kind under parent in state, carrying key as its
 // UniqueActiveKey (none when key is empty). A terminal job is finalized an hour
 // ago at its attempt ceiling, the shape a discarded job has.
-func seedKeyedJob(t testing.TB, db *gorm.DB, id, kind, parent string, state JobState, key string) {
+func seedKeyedJob(t testing.TB, db Executor, id, kind, parent string, state JobState, key string) {
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Second)
 	p := parent
@@ -433,7 +431,7 @@ func seedKeyedJob(t testing.TB, db *gorm.DB, id, kind, parent string, state JobS
 // share a UniqueActiveKey beside an unkeyed one. The index allows one live job
 // per key, so the first sibling in id order goes live, the other stays
 // discarded, and the replay completes.
-func assertReplayKeepsOneSiblingPerActiveKey(t *testing.T, db *gorm.DB, e replayEntry) {
+func assertReplayKeepsOneSiblingPerActiveKey(t *testing.T, db Executor, e replayEntry) {
 	t.Helper()
 	seedKeyedJob(t, db, "P-1", "leaf", "P", StateDiscarded, "K")
 	seedKeyedJob(t, db, "P-2", "leaf", "P", StateDiscarded, "K")
@@ -458,14 +456,14 @@ func TestReplayKeepsOneSiblingPerActiveKey(t *testing.T) {
 // blocks the replay of a terminal job carrying its key, in every live state the
 // index names, and when that holder is soft-deleted — the index has no
 // deleted_at condition. A terminal job holds nothing, so its key replays.
-func assertReplaySkipsAJobWhoseActiveKeyIsHeld(t *testing.T, db *gorm.DB, e replayEntry) {
+func assertReplaySkipsAJobWhoseActiveKeyIsHeld(t *testing.T, db Executor, e replayEntry) {
 	t.Helper()
 	for _, s := range NonTerminalStates() {
 		seedKeyedJob(t, db, "Q-"+string(s), "other", "Q", s, "K-"+string(s))
 		seedKeyedJob(t, db, "P-"+string(s), "leaf", "P", StateDiscarded, "K-"+string(s))
 	}
 	seedKeyedJob(t, db, "Q-deleted", "other", "Q", StateAvailable, "K-deleted")
-	require.NoError(t, db.Delete(&jobRow{ID: "Q-deleted"}).Error)
+	require.NoError(t, gormOf(db).Delete(&jobRow{ID: "Q-deleted"}).Error)
 	seedKeyedJob(t, db, "P-deleted", "leaf", "P", StateDiscarded, "K-deleted")
 	seedKeyedJob(t, db, "Q-succeeded", "other", "Q", StateSucceeded, "K-free")
 	seedKeyedJob(t, db, "P-free", "leaf", "P", StateDiscarded, "K-free")
@@ -491,7 +489,7 @@ func TestReplaySkipsAJobWhoseActiveKeyIsHeld(t *testing.T) {
 // assertReplayOfALiveJobIsNotBlockedByItsOwnKey replays with States naming a
 // live state. A selected retryable job already holds its key, and must not read
 // as blocked by itself; the discarded job sharing that key is the one held.
-func assertReplayOfALiveJobIsNotBlockedByItsOwnKey(t *testing.T, db *gorm.DB, e replayEntry) {
+func assertReplayOfALiveJobIsNotBlockedByItsOwnKey(t *testing.T, db Executor, e replayEntry) {
 	t.Helper()
 	seedKeyedJob(t, db, "P-1", "leaf", "P", StateDiscarded, "K")
 	seedKeyedJob(t, db, "P-2", "leaf", "P", StateRetryable, "K")
@@ -513,7 +511,7 @@ func TestReplayOfALiveJobIsNotBlockedByItsOwnKey(t *testing.T) {
 // keys span transactions, one job per batch. A job replayed in an earlier batch
 // holds its key once that batch commits, so a later job with the key stays
 // discarded instead of failing the replay part-way.
-func assertReplayKeepsOneJobPerActiveKeyAcrossBatches(t *testing.T, db *gorm.DB, e replayEntry) {
+func assertReplayKeepsOneJobPerActiveKeyAcrossBatches(t *testing.T, db Executor, e replayEntry) {
 	t.Helper()
 	for i, key := range []string{"K", "K", "", "K", "J", "J"} {
 		seedKeyedJob(t, db, fmt.Sprintf("P-%d", i+1), "leaf", "P", StateDiscarded, key)
@@ -542,7 +540,7 @@ func TestReplayKeepsOneJobPerActiveKeyAcrossBatches(t *testing.T) {
 // job holds inside and outside it, untargeted terminal jobs, a running job, and
 // pending ones. Every job that was terminal or running lands in exactly one
 // bucket.
-func assertReplayAccountsForAKeyedCohort(t *testing.T, db *gorm.DB, e replayEntry) {
+func assertReplayAccountsForAKeyedCohort(t *testing.T, db Executor, e replayEntry) {
 	t.Helper()
 	seed := func(id string, state JobState, key string) {
 		seedKeyedJob(t, db, id, "leaf", "P", state, key)
@@ -602,11 +600,11 @@ func TestReplayAccountsForAKeyedCohort(t *testing.T) {
 // targeted: it stays discarded, holds nothing, and is out of the accounting, even
 // though it comes first in id order on a key the window's jobs share. Within the
 // window the first job per key goes live, and a key a live job holds is skipped.
-func assertReplayWindowsAKeyedCohort(t *testing.T, db *gorm.DB, e replayEntry) {
+func assertReplayWindowsAKeyedCohort(t *testing.T, db Executor, e replayEntry) {
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Second)
 	seedKeyedJob(t, db, "P-a0", "leaf", "P", StateDiscarded, "A")
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", "P-a0").
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", "P-a0").
 		Update("finalized_at", now.Add(-3*time.Hour)).Error)
 	seedKeyedJob(t, db, "P-a1", "leaf", "P", StateDiscarded, "A")
 	seedKeyedJob(t, db, "P-a2", "leaf", "P", StateDiscarded, "A")
@@ -642,14 +640,14 @@ func TestReplayWindowsAKeyedCohort(t *testing.T) {
 // tenth job shares its key with the job before it. A skipped job keeps its slot
 // unused, so every replayed job lands exactly where it would have without the
 // skips — base + Stagger*i/n for its index i in the cohort — inside the window.
-func assertStaggerKeepsSlotsAcrossActiveKeySkips(t *testing.T, db *gorm.DB, e replayEntry) {
+func assertStaggerKeepsSlotsAcrossActiveKeySkips(t *testing.T, db Executor, e replayEntry) {
 	t.Helper()
 	const (
 		n      = 100
 		window = 10 * time.Minute
 	)
 	base := time.Now().UTC().Truncate(time.Second)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 	for i := range n {
 		key := fmt.Sprintf("key-%03d", i)
 		if i%10 == 9 {
@@ -664,7 +662,7 @@ func assertStaggerKeepsSlotsAcrossActiveKeySkips(t *testing.T, db *gorm.DB, e re
 	assert.EqualValues(t, 10, res.SkippedActiveKey)
 
 	var rows []jobRow
-	require.NoError(t, db.Where("parent_job_id = ?", "P").Order("id").Find(&rows).Error)
+	require.NoError(t, gormOf(db).Where("parent_job_id = ?", "P").Order("id").Find(&rows).Error)
 	require.Len(t, rows, n)
 	for i, row := range rows {
 		if i%10 == 9 {
@@ -689,7 +687,7 @@ func TestStaggerKeepsSlotsAcrossActiveKeySkips(t *testing.T) {
 // the batch's own transaction. The UPDATE's guard reads the new holder and leaves
 // the job terminal instead of failing the batch. The SELECT had read the key as
 // free, so the job counts in no bucket, like any re-guard skip.
-func assertReplayUpdateRechecksTheActiveKey(t *testing.T, db *gorm.DB) {
+func assertReplayUpdateRechecksTheActiveKey(t *testing.T, db Executor) {
 	t.Helper()
 	seedKeyedJob(t, db, "Q-1", "other", "Q", StateSucceeded, "K")
 	seedKeyedJob(t, db, "P-1", "leaf", "P", StateDiscarded, "K")
@@ -714,11 +712,11 @@ func TestReplayUpdateRechecksTheActiveKey(t *testing.T) {
 // loseKeyRaces makes each UPDATE on db whose 1-based attempt number lose
 // reports fail as an UPDATE that loses a key race does: with a real unique
 // violation of jobs_unique_active_key. Just before it, a statement on the
-// UPDATE's own transaction (stmthook.Conn) tries to put two jobs outside the
+// UPDATE's own transaction (stmtConn) tries to put two jobs outside the
 // cohort live on one key, and the UPDATE fails with that statement's error, the
 // driver's. On PostgreSQL the failed statement aborts the transaction, as a lost
 // race would. It returns a counter of the UPDATEs attempted.
-func loseKeyRaces(t *testing.T, db *gorm.DB, lose func(attempt int32) bool) *atomic.Int32 {
+func loseKeyRaces(t *testing.T, db Executor, lose func(attempt int32) bool) *atomic.Int32 {
 	t.Helper()
 	seedKeyedJob(t, db, "Q-race-1", "other", "Q", StateSucceeded, "race")
 	seedKeyedJob(t, db, "Q-race-2", "other", "Q", StateSucceeded, "race")
@@ -728,7 +726,7 @@ func loseKeyRaces(t *testing.T, db *gorm.DB, lose func(attempt int32) bool) *ato
 // failUpdatesWithAKeyRace is loseKeyRaces over two terminal jobs the caller
 // seeded on one UniqueActiveKey, a and b: the statement that fails an UPDATE
 // tries to put both live.
-func failUpdatesWithAKeyRace(t *testing.T, db *gorm.DB, a, b string, lose func(attempt int32) bool) *atomic.Int32 {
+func failUpdatesWithAKeyRace(t *testing.T, db Executor, a, b string, lose func(attempt int32) bool) *atomic.Int32 {
 	t.Helper()
 	var updates atomic.Int32
 	race := "UPDATE jobs SET state = 'available' WHERE id IN ('" + a + "', '" + b + "')"
@@ -736,7 +734,7 @@ func failUpdatesWithAKeyRace(t *testing.T, db *gorm.DB, a, b string, lose func(a
 		if sqlVerb(query) != "UPDATE" || !lose(updates.Add(1)) {
 			return nil
 		}
-		_, err := stmthook.Conn(ctx).ExecContext(ctx, race)
+		_, err := stmtConn(ctx).Exec(ctx, race)
 		if err == nil {
 			err = errors.New("test: two live jobs on one key did not violate the index")
 		}
@@ -745,27 +743,24 @@ func failUpdatesWithAKeyRace(t *testing.T, db *gorm.DB, a, b string, lose func(a
 	return &updates
 }
 
-// keyRaceDB opens a database a lost key race reaches the replay on: a plain
-// handle, or one opened with TranslateError. The replay's statements are its
-// own SQL, so GORM translates none of their errors: on both, the lost race is
-// the driver's unique violation.
+// keyRaceDB opens a database a lost key race reaches the replay on, where the
+// lost race is the driver's unique violation.
 type keyRaceDB struct {
 	name string
-	open func(*testing.T) *gorm.DB
+	open func(*testing.T) *testDB
 }
 
-// keyRaceDBs returns both handles on SQLite.
+// keyRaceDBs returns the database on SQLite.
 func keyRaceDBs() []keyRaceDB {
 	return []keyRaceDB{
-		{name: "driver error", open: func(t *testing.T) *gorm.DB { return newDB(t) }},
-		{name: "TranslateError", open: newTranslateErrorDB},
+		{name: "driver error", open: func(t *testing.T) *testDB { return newDB(t) }},
 	}
 }
 
 // assertReplayRetriesALostKeyRace proves a batch whose UPDATE lost a key race
 // runs again: it rolled back whole, so the rerun counts each job once. It is
 // shared by the SQLite and (integration) PostgreSQL suites.
-func assertReplayRetriesALostKeyRace(t *testing.T, db *gorm.DB) {
+func assertReplayRetriesALostKeyRace(t *testing.T, db Executor) {
 	t.Helper()
 	seedTerminalChildrenBulk(t, db, "P", 5, StateDiscarded, 3, time.Now().UTC())
 	updates := loseKeyRaces(t, db, func(attempt int32) bool { return attempt == 1 })
@@ -781,8 +776,8 @@ func assertReplayRetriesALostKeyRace(t *testing.T, db *gorm.DB) {
 // assertReplayStopsRetryingALostKeyRace proves the retry is bounded: when every
 // rerun loses too, the replay returns the duplicate-key error after
 // replayBatchRetries reruns, with nothing changed. The error is the driver's
-// own, on a handle opened with TranslateError too.
-func assertReplayStopsRetryingALostKeyRace(t *testing.T, db *gorm.DB) {
+// own.
+func assertReplayStopsRetryingALostKeyRace(t *testing.T, db Executor) {
 	t.Helper()
 	seedTerminalChildrenBulk(t, db, "P", 5, StateDiscarded, 3, time.Now().UTC())
 	updates := loseKeyRaces(t, db, func(int32) bool { return true })
@@ -791,7 +786,6 @@ func assertReplayStopsRetryingALostKeyRace(t *testing.T, db *gorm.DB) {
 	require.Error(t, err)
 	assert.True(t, isUniqueViolation(err), "the last lost race is returned: %v", err)
 	assert.True(t, isUniqueViolation(err), "the driver's own error: %v", err)
-	assert.NotErrorIs(t, err, gorm.ErrDuplicatedKey, "which GORM did not translate")
 	assert.ErrorContains(t, err, "flywheel: replay by parent: ")
 	assert.EqualValues(t, replayBatchRetries+1, updates.Load())
 	assert.Equal(t, ScopeResult{}, res)
@@ -880,7 +874,7 @@ type holderLookup struct {
 // lookup — the batch's SELECT and its UPDATE — where it leaves for the database
 // (hookStatements), so a plan test explains exactly what the runtime runs rather
 // than SQL written to resemble it.
-func recordHolderLookups(t *testing.T, db *gorm.DB) *[]holderLookup {
+func recordHolderLookups(t *testing.T, db Executor) *[]holderLookup {
 	t.Helper()
 	var (
 		mu     sync.Mutex

@@ -7,8 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // scopedBenchChildren is how many children each iteration's parent has.
@@ -57,9 +56,9 @@ func BenchmarkScopedControlsPostgres(b *testing.B) {
 // seedScopedBenchChildren writes a fresh parent id's scopedBenchChildren
 // children in state, server-side, analyzes jobs, and returns the parent id. A
 // discarded child carries finalized_at, as a finalize leaves it.
-func seedScopedBenchChildren(b *testing.B, db *gorm.DB, state JobState) string {
+func seedScopedBenchChildren(b *testing.B, db Executor, state JobState) string {
 	b.Helper()
-	parent := models.NewID()
+	parent := ids.NewID()
 	at := time.Now().UTC()
 	var finalized *time.Time
 	if isTerminalStateString(string(state)) {
@@ -75,7 +74,7 @@ func seedScopedBenchChildren(b *testing.B, db *gorm.DB, state JobState) string {
 		scopedBenchChildren, parent, at, at, string(state), at, finalized, parent)
 	// Fresh statistics, so every iteration is planned as a settled table is,
 	// rather than as one autovacuum hasn't analyzed yet.
-	if err := db.Exec(`ANALYZE jobs`).Error; err != nil {
+	if err := gormOf(db).Exec(`ANALYZE jobs`).Error; err != nil {
 		b.Fatal(err)
 	}
 	return parent

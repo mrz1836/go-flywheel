@@ -6,14 +6,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // seedChild writes one child of parent in the given state, scheduled at sched.
-func seedChild(t testing.TB, db *gorm.DB, id, parent, kind string, state JobState, sched time.Time) {
+func seedChild(t testing.TB, db Executor, id, parent, kind string, state JobState, sched time.Time) {
 	t.Helper()
 	p := parent
 	seedJob(t, db, jobRow{
@@ -45,7 +44,7 @@ func TestProgressRollsUpChildrenByState(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	seedJob(t, db, jobRow{ID: "P", Kind: "coordinator", State: string(StateRunning)})
 	// Four succeeded, one running, two available, one discarded child.
@@ -74,7 +73,7 @@ func TestProgressOldestPendingAge(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	seedJob(t, db, jobRow{ID: "P", Kind: "coordinator", State: string(StateRunning)})
 	// The oldest pending child was scheduled 30m ago; a terminal child scheduled
@@ -89,7 +88,7 @@ func TestProgressOldestPendingAge(t *testing.T) {
 		"the age is measured from the oldest pending child, ignoring terminal ones")
 
 	// With no pending work the age is zero.
-	require.NoError(t, db.Model(&jobRow{}).Where("id IN ?", []string{"old", "new"}).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id IN ?", []string{"old", "new"}).
 		Update("state", string(StateSucceeded)).Error)
 	bp, err = Progress(ctx, execOf(db), "P")
 	require.NoError(t, err)
@@ -132,7 +131,7 @@ func TestProgressExcludesSoftDeletedChildren(t *testing.T) {
 	seedJob(t, db, jobRow{ID: "P", Kind: "coordinator", State: string(StateRunning)})
 	seedChild(t, db, "live", "P", "leaf", StateAvailable, time.Now())
 	seedChild(t, db, "gone", "P", "leaf", StateAvailable, time.Now())
-	require.NoError(t, db.Delete(&jobRow{}, "id = ?", "gone").Error)
+	require.NoError(t, gormOf(db).Delete(&jobRow{}, "id = ?", "gone").Error)
 
 	bp, err := Progress(ctx, execOf(db), "P")
 	require.NoError(t, err)
@@ -186,7 +185,7 @@ func TestProgressManyIssuesConstantQueryCount(t *testing.T) {
 		// The statements are counted where they leave for the database, on a
 		// session's pool, so the hook stays off db. The SQLite version check the
 		// executor runs once per process is no call's own.
-		session := db.Session(&gorm.Session{Context: ctx})
+		session := testDBOf(t, db).session()
 		hookStatements(t, session, stmtHook{before: func(_ context.Context, query string, _ []any) error {
 			if normalizeSQL(query) != "SELECT sqlite_version()" {
 				rec.record(query)

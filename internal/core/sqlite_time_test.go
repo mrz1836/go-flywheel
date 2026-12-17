@@ -9,10 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestSQLiteTimeFormatMatchesGlebarez pins the core's SQLite time text to the
@@ -22,7 +21,7 @@ import (
 // like a row the driver formatted.
 func TestSQLiteTimeFormatMatchesGlebarez(t *testing.T) {
 	t.Parallel()
-	sqlDB, err := newBareSQLite(t).DB()
+	sqlDB, err := gormOf(newBareSQLite(t)).DB()
 	require.NoError(t, err)
 	minus5 := time.FixedZone("UTC-5", -5*3600)
 	for _, tc := range []struct {
@@ -79,7 +78,7 @@ func TestSQLiteTimeWrapperKeepsCapabilities(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 
 	pg := WrapSQL(sqlDB, WithDialect(DialectPostgres))
@@ -257,14 +256,14 @@ const (
 // as the executor receives them. On SQLite each is text the core formatted, so
 // the stored bytes never depend on the driver; on PostgreSQL each is the time
 // value itself, for a timestamptz column.
-func assertTimesReachTheExecutor(t *testing.T, db *gorm.DB, dialect Dialect) {
+func assertTimesReachTheExecutor(t *testing.T, db Executor, dialect Dialect) {
 	t.Helper()
 	zone := time.FixedZone("UTC-5", -5*3600)
 	now := time.Date(2026, 3, 8, 9, 30, 0, 123456789, zone)
 	scheduleAt := time.Date(2026, 3, 8, 10, 0, 0, 0, zone)
 	finished := now.Add(1500 * time.Millisecond)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
-	sqlDB, err := db.DB()
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	c := NewClient(execOf(db))
 
@@ -335,8 +334,8 @@ func assertTimesReachTheExecutor(t *testing.T, db *gorm.DB, dialect Dialect) {
 	})
 	t.Run("the client's own connection", func(t *testing.T) {
 		log := &boundLog{}
-		hooked := db.WithContext(context.Background())
-		hooked.Statement.ConnPool = &boundConnPool{DB: sqlDB, log: log}
+		hooked := gormOf(db).WithContext(context.Background())
+		gormOf(hooked).Statement.ConnPool = &boundConnPool{DB: sqlDB, log: log}
 		_, err := Enqueue(ctx, NewClient(execOf(hooked)), "times.gorm", []byte(`{}`), InsertOpts{ScheduleAt: &scheduleAt})
 		require.NoError(t, err)
 		assertBoundTimes(t, dialect, log.first(t, insertJobsPrefix).args, jobTimes...)

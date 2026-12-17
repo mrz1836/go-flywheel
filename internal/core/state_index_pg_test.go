@@ -3,6 +3,7 @@
 package core
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +27,7 @@ func TestStateIndexCoversTheCountsPredicatePostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 
 	var def string
-	require.NoError(t, db.Raw(`
+	require.NoError(t, gormOf(db).Raw(`
 		SELECT indexdef FROM pg_indexes
 		WHERE schemaname = current_schema() AND indexname = 'jobs_state'
 	`).Scan(&def).Error)
@@ -93,28 +94,28 @@ func TestStateIndexExcludesSoftDeletedRowsPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	seedStateMixPG(t, db, 100)
-	require.NoError(t, db.Exec(
+	require.NoError(t, gormOf(db).Exec(
 		`UPDATE jobs SET deleted_at = now() WHERE state = 'available'`,
 	).Error)
 
 	var live int64
-	require.NoError(t, db.Model(&jobRow{}).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).
 		Where("state = ?", string(StateAvailable)).Count(&live).Error)
 	assert.EqualValues(t, 0, live, "soft-deleted rows fall out of the index and out of the count")
 }
 
 // forcedIndexPlan returns the EXPLAIN output for sql with the sequential scan
 // disabled, inside a rolled-back transaction so the setting cannot leak.
-func forcedIndexPlan(t *testing.T, db *gorm.DB, sql string) string {
+func forcedIndexPlan(t *testing.T, db Executor, sql string) string {
 	t.Helper()
 
 	var plan string
-	err := db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec(`SET LOCAL enable_seqscan = off`).Error; err != nil {
+	err := inTx(context.Background(), execOf(db), func(tx Executor) error {
+		if err := gormOf(tx).Exec(`SET LOCAL enable_seqscan = off`).Error; err != nil {
 			return err
 		}
 		var lines []string
-		if err := tx.Raw("EXPLAIN " + sql).Scan(&lines).Error; err != nil {
+		if err := gormOf(tx).Raw("EXPLAIN " + sql).Scan(&lines).Error; err != nil {
 			return err
 		}
 		plan = strings.Join(lines, "\n")
@@ -130,11 +131,11 @@ func forcedIndexPlan(t *testing.T, db *gorm.DB, sql string) string {
 // seedStateMixPG writes n jobs spread across states in one statement, enough
 // that the planner has a reason to prefer an index over a scan of a trivial
 // table.
-func seedStateMixPG(t *testing.T, db *gorm.DB, n int) {
+func seedStateMixPG(t *testing.T, db Executor, n int) {
 	t.Helper()
 	base := time.Now().UTC().Add(-time.Hour)
 
-	require.NoError(t, db.Exec(`
+	require.NoError(t, gormOf(db).Exec(`
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority,
 		                  state, attempt, max_attempts, scheduled_at, executor_class, tags)
 		SELECT 'stateidx-' || g, ?, ?, '{}'::jsonb, 'idx.a', 'default', '{}'::jsonb, 100,
@@ -146,7 +147,7 @@ func seedStateMixPG(t *testing.T, db *gorm.DB, n int) {
 	// ANALYZE so the planner has statistics; without them it plans against a
 	// default row estimate and the forced-plan assertion would prove nothing
 	// about the real table.
-	require.NoError(t, db.Exec(`ANALYZE jobs`).Error)
+	require.NoError(t, gormOf(db).Exec(`ANALYZE jobs`).Error)
 }
 
 // queueHealthStatesSQL renders the states SampleQueueHealth counts as a

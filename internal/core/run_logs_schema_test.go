@@ -20,9 +20,9 @@ func TestRunLogsRequireTheirTable(t *testing.T) {
 	t.Run("a migrated schema carries the table and its index", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		assert.True(t, db.Migrator().HasTable("job_run_logs"))
+		assert.True(t, gormOf(db).Migrator().HasTable("job_run_logs"))
 		assert.True(t, sqliteHasIndex(t, db, "job_run_logs_job"))
-		set, err := IndexSet(db.Name())
+		set, err := IndexSet(gormOf(db).Name())
 		require.NoError(t, err)
 		require.NotEmpty(t, set)
 		last := set[len(set)-1]
@@ -34,7 +34,7 @@ func TestRunLogsRequireTheirTable(t *testing.T) {
 	t.Run("a Runner capturing logs needs the table", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		require.NoError(t, db.Exec("DROP TABLE job_run_logs").Error)
+		require.NoError(t, gormOf(db).Exec("DROP TABLE job_run_logs").Error)
 		ctx := context.Background()
 		id, err := Enqueue(ctx, NewClient(execOf(db)), "stats.write", []byte(`{}`), InsertOpts{})
 		require.NoError(t, err)
@@ -51,7 +51,7 @@ func TestRunLogsRequireTheirTable(t *testing.T) {
 	t.Run("a Scheduler with retention needs the table", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		require.NoError(t, db.Exec("DROP TABLE job_run_logs").Error)
+		require.NoError(t, gormOf(db).Exec("DROP TABLE job_run_logs").Error)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
@@ -66,7 +66,7 @@ func TestRunLogsRequireTheirTable(t *testing.T) {
 	t.Run("a Runner without capture and a Scheduler without retention start", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		require.NoError(t, db.Exec("DROP TABLE job_run_logs").Error)
+		require.NoError(t, gormOf(db).Exec("DROP TABLE job_run_logs").Error)
 		reg := NewRegistry()
 		Register[statsWriteArgs](reg, statsWriteWorker{})
 		ctx := context.Background()

@@ -4,12 +4,10 @@ package core
 
 import (
 	"testing"
-
-	"gorm.io/gorm"
 )
 
 // postgresWritePath is the PostgreSQL opener for the write-path suite.
-func postgresWritePath(t *testing.T) (*gorm.DB, Driver) {
+func postgresWritePath(t *testing.T) (*testDB, Driver) {
 	t.Helper()
 	db := NewPostgresIsolatedDB(t)
 	return db, NewPostgresDriverWithOptions(execOf(db), DriverOpts{ReclaimGrace: -1})

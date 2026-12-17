@@ -6,10 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // queueOperator is the actor the queue-pause tests pause under.
@@ -18,10 +17,10 @@ import (
 var queueOperator = Actor{Type: ActorUser, ID: "u1", Reason: "provider outage", Source: "api"}
 
 // queueRow reads queue's job_queues row, and false when it has none.
-func queueRow(t testing.TB, db *gorm.DB, queue string) (jobQueueRow, bool) {
+func queueRow(t testing.TB, db Executor, queue string) (jobQueueRow, bool) {
 	t.Helper()
 	var rows []jobQueueRow
-	require.NoError(t, db.Where("queue = ?", queue).Find(&rows).Error)
+	require.NoError(t, gormOf(db).Where("queue = ?", queue).Find(&rows).Error)
 	if len(rows) == 0 {
 		return jobQueueRow{}, false
 	}
@@ -39,7 +38,7 @@ func TestPauseQueueRecordsTheActorAndReasonOnce(t *testing.T) {
 	db := newDB(t)
 	// Five hours behind UTC, so a time stamped in UTC is told apart.
 	at := time.Date(2026, 1, 1, 7, 0, 0, 0, time.FixedZone("UTC-5", -5*60*60))
-	ctx := clockCtx(WithActor(context.Background(), queueOperator), models.NewFixedClock(at))
+	ctx := clockCtx(WithActor(context.Background(), queueOperator), clock.NewFixedClock(at))
 	seedJob(t, db, jobRow{ID: "queued-1", Kind: "leaf", Queue: "a", State: string(StateAvailable), ScheduledAt: at})
 
 	require.NoError(t, PauseQueue(ctx, execOf(db), "a"))
@@ -61,7 +60,7 @@ func TestPauseQueueRecordsTheActorAndReasonOnce(t *testing.T) {
 	assert.True(t, at.Equal(entry.CreatedAt))
 	assert.Equal(t, string(StateAvailable), jobState(t, db, "queued-1"), "a pause holds the queue, not its jobs")
 
-	later := clockCtx(WithActor(context.Background(), Actor{Type: ActorAgent, ID: "bot"}), models.NewFixedClock(at.Add(time.Hour)))
+	later := clockCtx(WithActor(context.Background(), Actor{Type: ActorAgent, ID: "bot"}), clock.NewFixedClock(at.Add(time.Hour)))
 	require.NoError(t, PauseQueue(later, execOf(db), "a"), "re-pausing a paused queue is not an error")
 	again, _ := queueRow(t, db, "a")
 	assert.Equal(t, row, again, "and changes nothing: the first pause's time and actor stay")
@@ -135,7 +134,7 @@ func TestListQueuesMergesDepthAndPauseState(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	ctx := clockCtx(WithActor(context.Background(), queueOperator), models.NewFixedClock(at))
+	ctx := clockCtx(WithActor(context.Background(), queueOperator), clock.NewFixedClock(at))
 	past := at.Add(-time.Minute)
 	seedJob(t, db, jobRow{ID: "a-1", Kind: "leaf", Queue: "a", State: string(StateAvailable), ScheduledAt: past})
 	seedJob(t, db, jobRow{ID: "a-2", Kind: "leaf", Queue: "a", State: string(StateAvailable), ScheduledAt: past})

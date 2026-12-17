@@ -4,30 +4,19 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // openSQLiteRaw opens a SQLite connection at dsn with no schema, silencing the
 // GORM logger and closing the handle at test end. maxOpen, when positive, caps
 // the pool so the :memory: single-writer shape can be reproduced exactly.
-func openSQLiteRaw(t *testing.T, dsn string, maxOpen int) *gorm.DB {
+func openSQLiteRaw(t *testing.T, dsn string, maxOpen int) *testDB {
 	t.Helper()
-	db, err := openGORM(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err, "open %s", dsn)
+	db := openTestDB(t, "sqlite", dsn)
 	if maxOpen > 0 {
-		sqlDB, derr := db.DB()
-		require.NoError(t, derr)
-		sqlDB.SetMaxOpenConns(maxOpen)
+		db.sql.SetMaxOpenConns(maxOpen)
 	}
-	t.Cleanup(func() {
-		if sqlDB, derr := db.DB(); derr == nil {
-			_ = sqlDB.Close()
-		}
-	})
 	return db
 }
 

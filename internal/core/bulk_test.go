@@ -11,9 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-flywheel/internal/stmthook"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ctxutil"
-	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -41,7 +40,7 @@ type bulkJob struct {
 
 // seedBulkJob writes j: created, updated, and scheduled at its id's time, with
 // attempt 1 of 5, finalized then when its state is terminal. It returns the id.
-func seedBulkJob(t testing.TB, db *gorm.DB, j bulkJob) string {
+func seedBulkJob(t testing.TB, db Executor, j bulkJob) string {
 	t.Helper()
 	at := bulkDay.Add(time.Duration(j.i) * time.Millisecond)
 	row := jobRow{
@@ -65,7 +64,7 @@ func seedBulkJob(t testing.TB, db *gorm.DB, j bulkJob) string {
 
 // seedBulkJobs writes n jobs of kind k on queue q in state, at indexes from,
 // from+1, …, and returns their ids in id order.
-func seedBulkJobs(t testing.TB, db *gorm.DB, from, n int, state JobState) []string {
+func seedBulkJobs(t testing.TB, db Executor, from, n int, state JobState) []string {
 	t.Helper()
 	ids := make([]string, n)
 	for k := range n {
@@ -76,10 +75,10 @@ func seedBulkJobs(t testing.TB, db *gorm.DB, from, n int, state JobState) []stri
 
 // jobsSnapshot reads every jobs row, soft-deleted ones too, in id order, so a
 // test proves a call changed none of them.
-func jobsSnapshot(t testing.TB, db *gorm.DB) []jobRow {
+func jobsSnapshot(t testing.TB, db Executor) []jobRow {
 	t.Helper()
 	var rows []jobRow
-	require.NoError(t, db.Unscoped().Model(&jobRow{}).Order("id").Find(&rows).Error)
+	require.NoError(t, gormOf(db).Unscoped().Model(&jobRow{}).Order("id").Find(&rows).Error)
 	return rows
 }
 
@@ -279,7 +278,7 @@ var byKind = JobQuery{Kinds: []string{"k"}}
 // writes three discarded jobs of another kind and a soft-deleted discarded job
 // of kind k, newer than all of them, which a spec selecting kind k never
 // matches. It returns the thirty ids in id order.
-func seedDryRunFixture(t *testing.T, db *gorm.DB) []string {
+func seedDryRunFixture(t *testing.T, db Executor) []string {
 	t.Helper()
 	ids := make([]string, 30)
 	for i := range ids {
@@ -296,7 +295,7 @@ func seedDryRunFixture(t *testing.T, db *gorm.DB) []string {
 		seedBulkJob(t, db, bulkJob{i: i, kind: "other", state: StateDiscarded})
 	}
 	gone := seedBulkJob(t, db, bulkJob{i: 33, state: StateDiscarded})
-	require.NoError(t, db.Delete(&jobRow{}, "id = ?", gone).Error)
+	require.NoError(t, gormOf(db).Delete(&jobRow{}, "id = ?", gone).Error)
 	return ids
 }
 
@@ -427,11 +426,11 @@ func everyState() []JobState {
 
 // assertBulkChanged asserts the job a bulk action changed from before ended as
 // the action leaves it.
-func assertBulkChanged(t *testing.T, db *gorm.DB, spec BulkSpec, before jobRow) {
+func assertBulkChanged(t *testing.T, db Executor, spec BulkSpec, before jobRow) {
 	t.Helper()
 	if spec.Action == BulkDelete {
 		var left int64
-		require.NoError(t, db.Unscoped().Model(&jobRow{}).Where("id = ?", before.ID).Count(&left).Error)
+		require.NoError(t, gormOf(db).Unscoped().Model(&jobRow{}).Where("id = ?", before.ID).Count(&left).Error)
 		assert.Zero(t, left, "a deleted %s job is gone", before.State)
 		return
 	}
@@ -553,8 +552,8 @@ func TestBulkApplyRefusesMoreThanMaxJobs(t *testing.T) {
 				ID: late, Kind: "k", Queue: "q", State: string(StateAvailable), MaxAttempts: 5,
 				CreatedAt: bulkDay, UpdatedAt: bulkDay, ScheduledAt: bulkDay, Args: []byte("{}"),
 			}
-			insert := db.Session(&gorm.Session{DryRun: true}).Create(&row).Statement
-			_, err := stmthook.Conn(ctx).ExecContext(ctx, insert.SQL.String(), insert.Vars...)
+			insert := gormOf(db).Session(&gorm.Session{DryRun: true}).Create(&row).Statement
+			_, err := stmtConn(ctx).Exec(ctx, insert.SQL.String(), insert.Vars...)
 			return err
 		}})
 
@@ -595,7 +594,7 @@ func bulkMaxIDSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	ctx := context.Background()
 	query := JobQuery{Kinds: []string{"k"}, States: []JobState{StateAvailable}}
-	seed := func(t *testing.T, db *gorm.DB) ([]string, string) {
+	seed := func(t *testing.T, db Executor) ([]string, string) {
 		t.Helper()
 		var ids []string
 		for i := range 21 {
@@ -606,7 +605,7 @@ func bulkMaxIDSuite(t *testing.T, open dbOpener) {
 		}
 		return ids, seedBulkJob(t, db, bulkJob{i: 10, state: StatePaused})
 	}
-	preview := func(t *testing.T, db *gorm.DB, maxID string) BulkResult {
+	preview := func(t *testing.T, db Executor, maxID string) BulkResult {
 		t.Helper()
 		res, err := BulkJobs(ctx, execOf(db), BulkSpec{Query: query, Action: BulkCancel, DryRun: true, MaxID: maxID})
 		require.NoError(t, err)
@@ -644,7 +643,7 @@ func bulkMaxIDSuite(t *testing.T, open dbOpener) {
 		seen := preview(t, db, "")
 		require.EqualValues(t, 20, seen.Matched)
 
-		require.NoError(t, db.Model(&jobRow{}).Where("id = ?", paused).Update("state", string(StateAvailable)).Error)
+		require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", paused).Update("state", string(StateAvailable)).Error)
 		before := jobsSnapshot(t, db)
 		res, err := BulkJobs(ctx, execOf(db), BulkSpec{
 			Query: query, Action: BulkCancel, MaxID: seen.ResumeAfter, MaxJobs: int(seen.Matched),
@@ -666,19 +665,19 @@ func TestBulkNeverMatchesAJobAboveMaxID(t *testing.T) {
 
 // seedRunningBulkJob writes job i of kind k running its first attempt, under a
 // lease, with that attempt's run started.
-func seedRunningBulkJob(t testing.TB, db *gorm.DB, i int) string {
+func seedRunningBulkJob(t testing.TB, db Executor, i int) string {
 	t.Helper()
 	id := seedBulkJob(t, db, bulkJob{i: i, state: StateRunning})
 	until := bulkDay.Add(24 * time.Hour)
 	token := "lease-" + id
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", id).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", id).
 		Updates(map[string]any{"leased_until": until, "lease_token": token}).Error)
 	seedBulkRun(t, db, id, 1, OutcomeStarted)
 	return id
 }
 
 // seedBulkRun writes job id's run of attempt with outcome.
-func seedBulkRun(t testing.TB, db *gorm.DB, id string, attempt int, outcome RunOutcome) {
+func seedBulkRun(t testing.TB, db Executor, id string, attempt int, outcome RunOutcome) {
 	t.Helper()
 	at := bulkDay.Add(time.Minute)
 	row := jobRunRow{
@@ -751,7 +750,7 @@ func TestBulkNeverActsOnARunningJob(t *testing.T) {
 		returned := seedBulkJob(t, db, bulkJob{i: 1, state: StateCancelled})
 		seedBulkRun(t, db, returned, 1, OutcomeCancelled)
 		unclaimed := seedBulkJob(t, db, bulkJob{i: 2, state: StateCancelled})
-		require.NoError(t, db.Model(&jobRow{}).Where("id = ?", unclaimed).Update("attempt", 0).Error)
+		require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", unclaimed).Update("attempt", 0).Error)
 		before := jobRowByID(t, db, fenced)
 
 		spec := BulkSpec{Query: byKind, Action: BulkRetry, Retry: RetryOpts{Force: true, AllowRunning: true}}
@@ -787,7 +786,7 @@ func TestBulkForcedRetryNeverRevivesAJobThatLeftTheSelection(t *testing.T) {
 		}
 		assert.Contains(t, batch, left, "the batch read the job before it left")
 		finished := bulkDay.Add(time.Hour)
-		assert.NoError(t, db.Model(&jobRow{}).Where("id = ?", left).
+		assert.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", left).
 			Updates(map[string]any{"state": string(StateSucceeded), "finalized_at": finished}).Error)
 	}})
 
@@ -841,7 +840,7 @@ func bulkResumeSuite(t *testing.T, open dbOpener) {
 	assert.False(t, res.Done)
 	assert.Equal(t, ids[299], res.ResumeAfter, "the last id the run passed")
 	var cancelled int64
-	require.NoError(t, db.Model(&jobRow{}).Where("state = ?", string(StateCancelled)).Count(&cancelled).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("state = ?", string(StateCancelled)).Count(&cancelled).Error)
 	assert.EqualValues(t, 300, cancelled, "the committed batches stay")
 
 	spec.After = res.ResumeAfter
@@ -870,7 +869,7 @@ func bulkResumeSuite(t *testing.T, open dbOpener) {
 // job and would change all but the running ones, its sample those, newest
 // first; and its apply, under a clock that stamps what it changes, retries
 // exactly those.
-func assertBulkActsOnWhatQueryJobsLists(t *testing.T, db *gorm.DB, q JobQuery) {
+func assertBulkActsOnWhatQueryJobsLists(t *testing.T, db Executor, q JobQuery) {
 	t.Helper()
 	ctx := context.Background()
 	listQuery := q
@@ -905,11 +904,11 @@ func assertBulkActsOnWhatQueryJobsLists(t *testing.T, db *gorm.DB, q JobQuery) {
 
 	stamp := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	spec.DryRun = false
-	res, err := BulkJobs(clockCtx(ctx, models.NewFixedClock(stamp)), execOf(db), spec)
+	res, err := BulkJobs(clockCtx(ctx, clock.NewFixedClock(stamp)), execOf(db), spec)
 	require.NoError(t, err)
 	assert.EqualValues(t, len(changeable), res.Changed)
 	var rows []jobRow
-	require.NoError(t, db.Model(&jobRow{}).Select("id", "updated_at").Order("id DESC").Find(&rows).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Select("id", "updated_at").Order("id DESC").Find(&rows).Error)
 	acted := []string{}
 	for _, r := range rows {
 		if r.UpdatedAt.Equal(stamp) {
@@ -991,7 +990,7 @@ func TestBulkStaggerSpreadsDueTimesAcrossTheWindow(t *testing.T) {
 			spec := c.spec
 			spec.Query = byKind
 			spec.BatchSize = 3
-			res, err := BulkJobs(clockCtx(context.Background(), models.NewFixedClock(now)), execOf(db), spec)
+			res, err := BulkJobs(clockCtx(context.Background(), clock.NewFixedClock(now)), execOf(db), spec)
 			require.NoError(t, err)
 			require.EqualValues(t, 10, res.Changed)
 			for i, id := range ids {
@@ -1046,7 +1045,7 @@ func TestBulkAppliesEveryJobQueryFilter(t *testing.T) {
 		for _, id := range append([]string{neighbor}, targets...) {
 			seedBulkRun(t, db, id, 1, OutcomeError)
 		}
-		require.NoError(t, db.Exec(fmt.Sprintf(finishLogInsert, "job_runs", "")).Error)
+		require.NoError(t, gormOf(db).Exec(fmt.Sprintf(finishLogInsert, "job_runs", "")).Error)
 		require.NoError(t, recordAudit(ctx, bridgeOf(t, db), auditOperator, bulkDay, []auditChange{
 			{target: AuditTargetJob, targetID: targets[0], action: AuditRetried},
 			{target: AuditTargetJob, targetID: targets[1], action: AuditRetried},
@@ -1065,7 +1064,7 @@ func TestBulkAppliesEveryJobQueryFilter(t *testing.T) {
 			"finish-log entries, then run-log lines, then runs, then the jobs")
 		for _, id := range targets {
 			var left int64
-			require.NoError(t, db.Unscoped().Model(&jobRow{}).Where("id = ?", id).Count(&left).Error)
+			require.NoError(t, gormOf(db).Unscoped().Model(&jobRow{}).Where("id = ?", id).Count(&left).Error)
 			assert.Zero(t, left, "the job is hard-deleted")
 			assert.Zero(t, runCount(t, db, id), "its runs are deleted")
 			assert.Empty(t, finishEntries(t, db, fmt.Sprintf("run-%s-1", id)), "its finish-log entry is deleted")
@@ -1094,25 +1093,25 @@ var bulkAuditActor = Actor{Type: ActorUser, ID: "u1", Reason: "replay the outage
 func TestBulkAuditsEveryChangedJobWithItsOperation(t *testing.T) {
 	t.Parallel()
 	at := time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC)
-	ctx := clockCtx(WithActor(context.Background(), bulkAuditActor), models.NewFixedClock(at))
+	ctx := clockCtx(WithActor(context.Background(), bulkAuditActor), clock.NewFixedClock(at))
 	op := map[string]any{"via": "bulk", "operation_id": "op-1"}
 	cases := []struct {
 		name    string
 		spec    BulkSpec
 		from    JobState
 		action  AuditAction
-		details func(t *testing.T, db *gorm.DB, before jobRow) map[string]any
+		details func(t *testing.T, db Executor, before jobRow) map[string]any
 	}{
 		{"retry", BulkSpec{Action: BulkRetry, Retry: RetryOpts{
 			Force: true, AllowRunning: true, ResetAttempts: true, Budget: 3, Delay: time.Minute,
-		}}, StateDiscarded, AuditRetried, func(*testing.T, *gorm.DB, jobRow) map[string]any {
+		}}, StateDiscarded, AuditRetried, func(*testing.T, Executor, jobRow) map[string]any {
 			return withKeys(retryKeys(StateDiscarded, true, false, true, 3, 60000), op)
 		}},
 		{
 			"cancel",
 			BulkSpec{Action: BulkCancel},
 			StateAvailable, AuditCancelled,
-			func(*testing.T, *gorm.DB, jobRow) map[string]any {
+			func(*testing.T, Executor, jobRow) map[string]any {
 				return withKeys(map[string]any{"from_state": "available", "was_running": false}, op)
 			},
 		},
@@ -1120,14 +1119,14 @@ func TestBulkAuditsEveryChangedJobWithItsOperation(t *testing.T) {
 			"delete",
 			BulkSpec{Action: BulkDelete},
 			StateSucceeded, AuditDeleted,
-			func(*testing.T, *gorm.DB, jobRow) map[string]any {
+			func(*testing.T, Executor, jobRow) map[string]any {
 				return withKeys(map[string]any{"from_state": "succeeded", "kind": "k", "state": "succeeded"}, op)
 			},
 		},
 		{
 			"reschedule",
 			BulkSpec{Action: BulkReschedule, RescheduleAt: at.Add(time.Hour), Stagger: 9 * time.Minute},
-			StateScheduled, AuditRescheduled, func(t *testing.T, db *gorm.DB, before jobRow) map[string]any {
+			StateScheduled, AuditRescheduled, func(t *testing.T, db Executor, before jobRow) map[string]any {
 				t.Helper()
 				return withKeys(map[string]any{
 					"from_state": "scheduled",
@@ -1140,7 +1139,7 @@ func TestBulkAuditsEveryChangedJobWithItsOperation(t *testing.T) {
 			"pause",
 			BulkSpec{Action: BulkPause},
 			StateRetryable, AuditPaused,
-			func(*testing.T, *gorm.DB, jobRow) map[string]any {
+			func(*testing.T, Executor, jobRow) map[string]any {
 				return withKeys(map[string]any{"from_state": "retryable"}, op)
 			},
 		},
@@ -1148,7 +1147,7 @@ func TestBulkAuditsEveryChangedJobWithItsOperation(t *testing.T) {
 			"resume",
 			BulkSpec{Action: BulkResume},
 			StatePaused, AuditResumed,
-			func(*testing.T, *gorm.DB, jobRow) map[string]any {
+			func(*testing.T, Executor, jobRow) map[string]any {
 				return withKeys(map[string]any{"from_state": "paused"}, op)
 			},
 		},
@@ -1227,7 +1226,7 @@ func TestBulkAuditsEveryChangedJobWithItsOperation(t *testing.T) {
 // queue "work" with priority 50, three attempts, and the tag "rollup"; and its
 // children on queue "work", one per state, at indexes from from. It returns the
 // children's ids.
-func seedBarrierFamily(t *testing.T, db *gorm.DB, parent string, from int, states ...JobState) []string {
+func seedBarrierFamily(t *testing.T, db Executor, parent string, from int, states ...JobState) []string {
 	t.Helper()
 	kind := "rollup"
 	spec := `{"args":{"report":"weekly"},"queue":"work","executor_class":"","priority":50,"max_attempts":3,"tags":["rollup"]}`
@@ -1322,7 +1321,7 @@ func TestBulkActsOnExactlyTheGivenIDs(t *testing.T) {
 	ctx := context.Background()
 	ids := seedBulkJobs(t, db, 0, 8, StateAvailable)
 	gone := seedBulkJob(t, db, bulkJob{i: 8, state: StateAvailable})
-	require.NoError(t, db.Delete(&jobRow{}, "id = ?", gone).Error)
+	require.NoError(t, gormOf(db).Delete(&jobRow{}, "id = ?", gone).Error)
 	untouched := seedBulkJob(t, db, bulkJob{i: 9, state: StateAvailable})
 
 	named := []string{ids[6], ids[1], "missing-000001", ids[1], ids[0], gone, ids[3], ids[7], ids[5]}

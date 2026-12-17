@@ -5,10 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // countingDriver counts the Driver calls a Scheduler makes, which is the only
@@ -61,7 +60,7 @@ func TestSchedulerSweepReclaimsThroughTheInjectedDriver(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	reclaimed, err := sched.Sweep(clockCtx(context.Background(), models.NewFixedClock(now)))
+	reclaimed, err := sched.Sweep(clockCtx(context.Background(), clock.NewFixedClock(now)))
 	require.NoError(t, err)
 
 	assert.Equal(t, 1, counting.sweeps)
@@ -147,17 +146,17 @@ func TestNewSchedulerRejectsANilDB(t *testing.T) {
 
 // seedExpiredLease writes one running job whose lease expired at expiredAt,
 // together with the started run stub a live attempt would have committed.
-func seedExpiredLease(t testing.TB, db *gorm.DB, id string, expiredAt time.Time) {
+func seedExpiredLease(t testing.TB, db Executor, id string, expiredAt time.Time) {
 	t.Helper()
 	token := "token-" + id
-	require.NoError(t, db.Create(&jobRow{
+	require.NoError(t, gormOf(db).Create(&jobRow{
 		ID: id, CreatedAt: expiredAt, UpdatedAt: expiredAt,
 		Kind: "sweep.test", Queue: "default", Args: []byte(`{}`),
 		Priority: 100, State: string(StateRunning), Attempt: 1, MaxAttempts: 25,
 		ScheduledAt: expiredAt, LeasedUntil: &expiredAt, LeaseToken: &token,
 		Tags: []byte(`[]`), Metadata: []byte(`{}`),
 	}).Error)
-	require.NoError(t, db.Create(&jobRunRow{
+	require.NoError(t, gormOf(db).Create(&jobRunRow{
 		ID: "run-" + id, JobID: id, Attempt: 1, ExecutorClass: "local",
 		ExecutorID: "exec-1", StartedAt: expiredAt,
 		Outcome: string(OutcomeStarted), CreatedAt: expiredAt,

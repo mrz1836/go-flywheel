@@ -9,26 +9,25 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // seedExpiredLeases writes n running jobs whose leases expired an hour before
 // now, each with the started run stub a live attempt would have committed. It is
 // the shape an executor pool leaves when it dies holding its whole lease set.
-func seedExpiredLeases(t testing.TB, db *gorm.DB, n int, now time.Time) {
+func seedExpiredLeases(t testing.TB, db Executor, n int, now time.Time) {
 	t.Helper()
 	expired := now.Add(-time.Hour)
 	for i := range n {
 		id := fmt.Sprintf("expired-%04d", i)
 		token := "token-" + id
-		require.NoError(t, db.Create(&jobRow{
+		require.NoError(t, gormOf(db).Create(&jobRow{
 			ID: id, CreatedAt: expired, UpdatedAt: expired,
 			Kind: "sweep.batch", Queue: "default", Args: []byte(`{}`),
 			Priority: 100, State: string(StateRunning), Attempt: 1, MaxAttempts: 25,
 			ScheduledAt: expired, LeasedUntil: &expired, LeaseToken: &token,
 			Tags: []byte(`[]`), Metadata: []byte(`{}`),
 		}).Error)
-		require.NoError(t, db.Create(&jobRunRow{
+		require.NoError(t, gormOf(db).Create(&jobRunRow{
 			ID: "run-" + id, JobID: id, Attempt: 1, ExecutorClass: "local",
 			ExecutorID: "exec-1", StartedAt: expired,
 			Outcome: string(OutcomeStarted), CreatedAt: expired,
@@ -37,18 +36,18 @@ func seedExpiredLeases(t testing.TB, db *gorm.DB, n int, now time.Time) {
 }
 
 // countJobsInState returns how many jobs currently hold the given state.
-func countJobsInState(t testing.TB, db *gorm.DB, state JobState) int64 {
+func countJobsInState(t testing.TB, db Executor, state JobState) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Model(&jobRow{}).Where("state = ?", string(state)).Count(&n).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("state = ?", string(state)).Count(&n).Error)
 	return n
 }
 
 // countRunsWithOutcome returns how many job_runs rows hold the given outcome.
-func countRunsWithOutcome(t testing.TB, db *gorm.DB, outcome RunOutcome) int64 {
+func countRunsWithOutcome(t testing.TB, db Executor, outcome RunOutcome) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Model(&jobRunRow{}).Where("outcome = ?", string(outcome)).Count(&n).Error)
+	require.NoError(t, gormOf(db).Model(&jobRunRow{}).Where("outcome = ?", string(outcome)).Count(&n).Error)
 	return n
 }
 
@@ -144,7 +143,7 @@ func TestSweepDrainsTheBacklogOnSQLiteWithoutSkipLocked(t *testing.T) {
 	assert.Equal(t, 75, reclaimed)
 
 	var stillTokened int64
-	require.NoError(t, db.Model(&jobRow{}).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).
 		Where("lease_token IS NOT NULL").Count(&stillTokened).Error)
 	assert.EqualValues(t, 0, stillTokened,
 		"a reclaimed job holds no token, or the expired attempt can finalize over the next claim")
@@ -158,7 +157,7 @@ func TestSweepLeavesSoftDeletedJobsAlone(t *testing.T) {
 	db := newDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	seedExpiredLeases(t, db, 3, now)
-	require.NoError(t, db.Delete(&jobRow{}, "id = ?", "expired-0000").Error)
+	require.NoError(t, gormOf(db).Delete(&jobRow{}, "id = ?", "expired-0000").Error)
 
 	d := NewSQLiteDriver(execOf(db))
 	reclaimed, err := d.Sweep(context.Background(), now)

@@ -4,8 +4,6 @@ package core
 
 import (
 	"testing"
-
-	"gorm.io/gorm"
 )
 
 func TestInsertManyJoinsCallerTransactionPostgres(t *testing.T) {
@@ -22,5 +20,5 @@ func TestSeedRunOnExecutorPostgres(t *testing.T) {
 
 func TestInsertManyResultIsTheSameAtEveryChunkSizePostgres(t *testing.T) {
 	t.Parallel()
-	assertInsertManyResultIsTheSameAtEveryChunkSize(t, DialectPostgres, func(t *testing.T) *gorm.DB { return NewPostgresIsolatedDB(t) })
+	assertInsertManyResultIsTheSameAtEveryChunkSize(t, DialectPostgres, func(t *testing.T) *testDB { return NewPostgresIsolatedDB(t) })
 }

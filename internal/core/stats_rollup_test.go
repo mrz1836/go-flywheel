@@ -60,7 +60,7 @@ func rollupSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 		require.Len(t, groupStatsRows(t, db), 2)
 
-		require.NoError(t, db.Where("id = ?", "run-gone").Delete(&jobRunRow{}).Error)
+		require.NoError(t, gormOf(db).Where("id = ?", "run-gone").Delete(&jobRunRow{}).Error)
 		_, err = rollupHour(ctx, execOf(db), h, h, false, coverageStep{})
 		require.NoError(t, err)
 		rows := groupStatsRows(t, db)
@@ -184,7 +184,7 @@ func rollupSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, 3, res.Hours)
 
 		// Retention (or a host) deletes a run after its hour was rolled up.
-		require.NoError(t, db.Where("id = ?", "run-pruned").Delete(&jobRunRow{}).Error)
+		require.NoError(t, gormOf(db).Where("id = ?", "run-pruned").Delete(&jobRunRow{}).Error)
 		_, err = RebuildStats(ctx, execOf(db), RebuildOpts{From: h, To: h.Add(time.Hour)})
 		require.ErrorIs(t, err, ErrValidation)
 		assert.Contains(t, err.Error(), "Force")
@@ -246,7 +246,7 @@ func rollupSuite(t *testing.T, open dbOpener) {
 		assert.EqualValues(t, 10, n, "only jobs finalized before the watermark go, not everything older than 2h")
 
 		var left int64
-		require.NoError(t, db.Model(&jobRunRow{}).Count(&left).Error)
+		require.NoError(t, gormOf(db).Model(&jobRunRow{}).Count(&left).Error)
 		assert.EqualValues(t, 30, left, "the runs the rollup has not counted yet are kept")
 	})
 }

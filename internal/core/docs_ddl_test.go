@@ -8,10 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // upgradeDoc is the page whose per-release upgrade DDL these tests execute: the
@@ -56,11 +55,11 @@ func documentedUpgradeDDL(t *testing.T, block string) []string {
 
 // applyDocumentedUpgrade runs the guide's named blocks against db, in order,
 // exactly as written.
-func applyDocumentedUpgrade(t *testing.T, db *gorm.DB, blocks ...string) {
+func applyDocumentedUpgrade(t *testing.T, db Executor, blocks ...string) {
 	t.Helper()
 	for _, block := range blocks {
 		for _, stmt := range documentedUpgradeDDL(t, block) {
-			require.NoError(t, db.Exec(stmt).Error, "documented statement:\n%s", stmt)
+			require.NoError(t, gormOf(db).Exec(stmt).Error, "documented statement:\n%s", stmt)
 		}
 	}
 }
@@ -74,7 +73,7 @@ func applyDocumentedUpgrade(t *testing.T, db *gorm.DB, blocks ...string) {
 // is not paused, fires, and remembers the fire, and a control on the job it
 // fired is recorded in the history. The documented upgrade is the upgrade, not
 // a description of one.
-func documentedUpgradeSuite(t *testing.T, db *gorm.DB, dialect string) {
+func documentedUpgradeSuite(t *testing.T, db Executor, dialect string) {
 	t.Helper()
 	installPreviousReleaseSchema(t, db)
 	dropColumns(t, db, scheduleColumns...)
@@ -94,7 +93,7 @@ func documentedUpgradeSuite(t *testing.T, db *gorm.DB, dialect string) {
 	assert.Empty(t, views[0].Source, "and has no source until its next write")
 	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db)})
 	require.NoError(t, s.checkSchema(ctx))
-	n, err := s.Tick(clockCtx(ctx, models.NewFixedClock(due.Add(time.Second))))
+	n, err := s.Tick(clockCtx(ctx, clock.NewFixedClock(due.Add(time.Second))))
 	require.NoError(t, err)
 	assert.Equal(t, 1, n, "and it fires on its cadence")
 	assertFireRemembered(t, db, "doc-legacy", "doc.periodic")
@@ -102,7 +101,7 @@ func documentedUpgradeSuite(t *testing.T, db *gorm.DB, dialect string) {
 	// A control on the upgraded schema records its entry, and the history reads
 	// it back.
 	var fired []string
-	require.NoError(t, db.Model(&jobRow{}).Where("kind = ?", "doc.periodic").Pluck("id", &fired).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("kind = ?", "doc.periodic").Pluck("id", &fired).Error)
 	require.Len(t, fired, 1)
 	operator := WithActor(ctx, Actor{Type: ActorUser, ID: "operator", Reason: "after the upgrade"})
 	require.NoError(t, RetryJobWithOptions(operator, execOf(db), fired[0], RetryOpts{Force: true}))
@@ -120,7 +119,7 @@ func documentedUpgradeSuite(t *testing.T, db *gorm.DB, dialect string) {
 // limit columns', then this release's, oldest first — to a database such a
 // release installed and wrote history into, then the deploy step, and asserts
 // the result has no drift, runs, and reaches the old history.
-func documentedStatsUpgradeSuite(t *testing.T, db *gorm.DB, dialect string) {
+func documentedStatsUpgradeSuite(t *testing.T, db Executor, dialect string) {
 	t.Helper()
 	installLegacySchema(t, db)
 	writeLegacyHistory(t, db, "doc-legacy", "doc.kind", StateSucceeded, rollupBase)

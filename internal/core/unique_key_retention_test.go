@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -19,7 +19,7 @@ func TestRetentionFreesAUniqueKey(t *testing.T) {
 	db := newDB(t)
 	c := NewClient(execOf(db))
 	finished := time.Now().Add(-48 * time.Hour)
-	past := models.WithClock(context.Background(), models.NewFixedClock(finished))
+	past := clock.WithClock(context.Background(), clock.NewFixedClock(finished))
 
 	first, err := Enqueue(past, c, "k", []byte(`{}`), InsertOpts{UniqueKey: "once"})
 	require.NoError(t, err)

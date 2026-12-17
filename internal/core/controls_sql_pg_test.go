@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestControlsSQLPostgres runs the controls' suite on PostgreSQL, with text and
@@ -55,7 +54,7 @@ func TestConcurrentCancelByParentDoesNotDeadlockPostgres(t *testing.T) {
 
 // assertConcurrentCancelsDoNotDeadlock is one round of
 // TestConcurrentCancelByParentDoesNotDeadlockPostgres.
-func assertConcurrentCancelsDoNotDeadlock(t *testing.T, db *gorm.DB, round int) {
+func assertConcurrentCancelsDoNotDeadlock(t *testing.T, db Executor, round int) {
 	t.Helper()
 	const children = 200
 	parent, kids := seedCtlChildren(t, db, children, StateAvailable)
@@ -80,7 +79,7 @@ func assertConcurrentCancelsDoNotDeadlock(t *testing.T, db *gorm.DB, round int) 
 		TargetID string
 		N        int
 	}
-	require.NoError(t, db.Raw(`SELECT target_id, count(*) AS n FROM job_audit WHERE target_id IN ? GROUP BY target_id`,
+	require.NoError(t, gormOf(db).Raw(`SELECT target_id, count(*) AS n FROM job_audit WHERE target_id IN ? GROUP BY target_id`,
 		kids).Scan(&entries).Error)
 	require.Len(t, entries, children)
 	for _, e := range entries {

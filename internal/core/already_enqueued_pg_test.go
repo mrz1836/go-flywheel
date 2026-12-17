@@ -65,7 +65,7 @@ func TestInsertUniqueKeyRaceNamesTheWinnerPostgres(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := NewPostgresIsolatedDB(t)
-			sqlDB, err := db.DB()
+			sqlDB, err := gormOf(db).DB()
 			require.NoError(t, err)
 			sqlDB.SetMaxOpenConns(20)
 			c := NewClient(execOf(db))
@@ -84,7 +84,7 @@ func TestInsertUniqueKeyRaceNamesTheWinnerPostgres(t *testing.T) {
 						ids[i], errs[i] = Enqueue(ctx, c, "race", []byte(`{}`), tc.opts)
 						return
 					}
-					txErr := db.Transaction(func(tx *gorm.DB) error {
+					txErr := inTx(context.Background(), execOf(db), func(tx Executor) error {
 						opts := tc.opts
 						opts.Exec = execOf(tx)
 						ids[i], errs[i] = Enqueue(ctx, c, "race", []byte(`{}`), opts)
@@ -126,7 +126,7 @@ func TestInsertUniqueKeyRaceNamesTheWinnerPostgres(t *testing.T) {
 // string parameters, passed to EXECUTE as literals. Sequential scans are switched
 // off so that, on a fixture this small, a usable index is always the one chosen:
 // an index the plan does not name is an index the planner could not prove usable.
-func postgresGenericPlan(t *testing.T, db *gorm.DB, query string, vars []any) string {
+func postgresGenericPlan(t *testing.T, db Executor, query string, vars []any) string {
 	t.Helper()
 	args := make([]string, len(vars))
 	for i, v := range vars {
@@ -135,17 +135,17 @@ func postgresGenericPlan(t *testing.T, db *gorm.DB, query string, vars []any) st
 		args[i] = "'" + strings.ReplaceAll(s, "'", "''") + "'"
 	}
 	var plan strings.Builder
-	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+	require.NoError(t, inTx(context.Background(), execOf(db), func(tx Executor) error {
 		for _, stmt := range []string{
 			"SET LOCAL plan_cache_mode = force_generic_plan",
 			"SET LOCAL enable_seqscan = off",
 			"PREPARE holder_read AS " + query,
 		} {
-			if err := tx.Exec(stmt).Error; err != nil {
+			if err := gormOf(tx).Exec(stmt).Error; err != nil {
 				return err
 			}
 		}
-		rows, err := tx.Raw("EXPLAIN (COSTS OFF) EXECUTE holder_read(" + strings.Join(args, ", ") + ")").Rows()
+		rows, err := gormOf(tx).Raw("EXPLAIN (COSTS OFF) EXECUTE holder_read(" + strings.Join(args, ", ") + ")").Rows()
 		if err != nil {
 			return err
 		}
@@ -160,7 +160,7 @@ func postgresGenericPlan(t *testing.T, db *gorm.DB, query string, vars []any) st
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		return tx.Exec("DEALLOCATE holder_read").Error
+		return gormOf(tx).Exec("DEALLOCATE holder_read").Error
 	}))
 	return plan.String()
 }
@@ -206,10 +206,10 @@ func TestInsertTxCollisionUnderRepeatableReadPostgres(t *testing.T) {
 			opts := tc.opts("rr")
 
 			// The first attempt takes its snapshot, then the holder commits.
-			tx := db.Begin(repeatableRead)
-			require.NoError(t, tx.Error)
+			tx := gormOf(db).Begin(repeatableRead)
+			require.NoError(t, gormOf(tx).Error)
 			var n int64
-			require.NoError(t, tx.Model(&jobRow{}).Count(&n).Error)
+			require.NoError(t, gormOf(tx).Model(&jobRow{}).Count(&n).Error)
 			holder, err := Enqueue(ctx, c, "holder", []byte(`{}`), opts)
 			require.NoError(t, err)
 
@@ -218,11 +218,11 @@ func TestInsertTxCollisionUnderRepeatableReadPostgres(t *testing.T) {
 			_, err = Enqueue(ctx, c, "dup", []byte(`{}`), txOpts)
 			require.ErrorContains(t, err, "(SQLSTATE 40001)", "a serialization failure, not a collision")
 			assert.NotErrorIs(t, err, ErrAlreadyEnqueued)
-			require.NoError(t, tx.Rollback().Error)
+			require.NoError(t, gormOf(tx).Rollback().Error)
 
 			// The retry sees the holder.
 			var collision error
-			require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+			require.NoError(t, gormOf(db).Transaction(func(tx *gorm.DB) error {
 				txOpts.Exec = execOf(tx)
 				_, collision = Enqueue(ctx, c, "dup", []byte(`{}`), txOpts)
 				_, e := Enqueue(ctx, c, "after", []byte(`{}`), InsertOpts{Exec: execOf(tx)})

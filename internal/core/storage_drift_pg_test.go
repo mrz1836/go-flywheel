@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // driftByParam indexes a storage-parameter drift slice by parameter name.
@@ -42,10 +41,10 @@ func TestInspectStorageParametersReportsDriftPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 
 	// A host-style table: a different fillfactor and none of the autovacuum tuning.
-	require.NoError(t, db.Exec(
+	require.NoError(t, gormOf(db).Exec(
 		`ALTER TABLE jobs RESET (autovacuum_vacuum_scale_factor, autovacuum_vacuum_cost_limit)`,
 	).Error)
-	require.NoError(t, db.Exec(`ALTER TABLE jobs SET (fillfactor = 100)`).Error)
+	require.NoError(t, gormOf(db).Exec(`ALTER TABLE jobs SET (fillfactor = 100)`).Error)
 
 	drift, err := InspectStorageParameters(ctx, execOf(db))
 	require.NoError(t, err)
@@ -77,7 +76,7 @@ func TestInstallStorageParametersConvergesFillfactorPostgres(t *testing.T) {
 	ctx := context.Background()
 	db := NewPostgresIsolatedDB(t)
 
-	require.NoError(t, db.Exec(`ALTER TABLE jobs SET (fillfactor = 100)`).Error)
+	require.NoError(t, gormOf(db).Exec(`ALTER TABLE jobs SET (fillfactor = 100)`).Error)
 	requireFillfactor(t, db, "100")
 
 	// The plain install self-heals: no reconcile flag, no error.
@@ -90,7 +89,7 @@ func TestInstallStorageParametersConvergesFillfactorPostgres(t *testing.T) {
 }
 
 // requireFillfactor asserts jobs currently carries the given fillfactor.
-func requireFillfactor(t *testing.T, db *gorm.DB, want string) {
+func requireFillfactor(t *testing.T, db Executor, want string) {
 	t.Helper()
 	opts, err := readReloptions(context.Background(), bridgeOf(t, db), "jobs")
 	require.NoError(t, err)

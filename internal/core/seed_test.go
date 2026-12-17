@@ -7,15 +7,15 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // enqueueSeedJob enqueues one job and returns its id, so a seeded run has a real job to
 // belong to.
-func enqueueSeedJob(t *testing.T, ctx context.Context, db *gorm.DB) string { //nolint:revive // ctx-after-t matches the test helper convention
+func enqueueSeedJob(t *testing.T, ctx context.Context, db Executor) string { //nolint:revive // ctx-after-t matches the test helper convention
 	t.Helper()
 	id, err := Enqueue(ctx, NewClient(execOf(db)), "test.kind", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
@@ -23,10 +23,10 @@ func enqueueSeedJob(t *testing.T, ctx context.Context, db *gorm.DB) string { //n
 }
 
 // readRun loads a job_runs row by id.
-func readRun(t *testing.T, db *gorm.DB, runID string) jobRunRow {
+func readRun(t *testing.T, db Executor, runID string) jobRunRow {
 	t.Helper()
 	var row jobRunRow
-	require.NoError(t, db.Where("id = ?", runID).First(&row).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", runID).First(&row).Error)
 	return row
 }
 
@@ -53,7 +53,7 @@ func TestSeedRunMatchesARuntimeWrittenRow(t *testing.T) {
 	// The runtime's own path: a stub committed before the worker body, then a
 	// finalize carrying the worker's output and error.
 	runtimeJob := enqueueSeedJob(t, ctx, db)
-	runtimeRunID := models.NewID()
+	runtimeRunID := ids.NewID()
 	raw := RawJob{ID: runtimeJob, Kind: "test.kind", Queue: "default", Attempt: 1, MaxAttempts: 25}
 	require.NoError(t, driver.InsertRunStub(ctx, runtimeRunID, raw, startedAt, "worker", "exec-1"))
 	_, finalizeErr := driver.Finalize(ctx, raw, runtimeRunID, Result{Output: output}, errors.New(failure), finishedAt)
@@ -104,7 +104,7 @@ func TestSeedRunAppliesDefaults(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 7, 25, 9, 30, 0, 0, time.UTC)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 	db := newDB(t)
 
 	runID, err := SeedRun(ctx, execOf(db), RunSeed{JobID: enqueueSeedJob(t, ctx, db), Attempt: 1, ExecutorID: "exec-1"})
@@ -156,7 +156,7 @@ func TestSeedRunHonorsTx(t *testing.T) {
 	jobID := enqueueSeedJob(t, ctx, db)
 
 	var rolledBackID string
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := inTx(context.Background(), execOf(db), func(tx Executor) error {
 		var seedErr error
 		rolledBackID, seedErr = SeedRun(ctx, execOf(tx), RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1"})
 		require.NoError(t, seedErr)
@@ -165,12 +165,12 @@ func TestSeedRunHonorsTx(t *testing.T) {
 	require.Error(t, err)
 
 	var count int64
-	require.NoError(t, db.Model(&jobRunRow{}).Where("id = ?", rolledBackID).Count(&count).Error)
+	require.NoError(t, gormOf(db).Model(&jobRunRow{}).Where("id = ?", rolledBackID).Count(&count).Error)
 	assert.Zero(t, count, "a rolled-back transaction must leave no run row behind")
 
 	// The same seed on a committed transaction lands.
 	var committedID string
-	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+	require.NoError(t, inTx(context.Background(), execOf(db), func(tx Executor) error {
 		var seedErr error
 		committedID, seedErr = SeedRun(ctx, execOf(tx), RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1"})
 		return seedErr

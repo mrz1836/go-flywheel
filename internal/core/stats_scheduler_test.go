@@ -117,7 +117,7 @@ func TestHeartbeatCountsSlowRunsAndWarnsOnce(t *testing.T) {
 	require.Len(t, warns, 1, "warned once, not once per pulse")
 	assert.Equal(t, "stuck", warns[0].attrs["job_id"].String())
 
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", "stuck").Update("state", string(StateSucceeded)).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", "stuck").Update("state", string(StateSucceeded)).Error)
 	s.logHealth(ctx)
 	assert.EqualValues(t, 0, h.recordsFor(healthLogMsg)[2].attrs["slow_running"].Int64())
 	assert.Empty(t, s.stats.warned, "a run no longer slow leaves the dedup set")

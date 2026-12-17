@@ -12,10 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestEntriesOutliveTheirJob proves retention deletes a job and keeps its
@@ -30,7 +29,7 @@ func TestEntriesOutliveTheirJob(t *testing.T) {
 	n, err := DeleteFinishedJobs(ctx, execOf(db), time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	require.EqualValues(t, 1, n)
-	assert.Zero(t, countRows(t, db.Unscoped(), &jobRow{}), "the job is gone")
+	assert.Zero(t, countRows(t, execOf(gormOf(db).Unscoped()), &jobRow{}), "the job is gone")
 
 	page, err := ListAudit(ctx, execOf(db), ListAuditParams{TargetType: AuditTargetJob, TargetID: "gone-1"})
 	require.NoError(t, err)
@@ -40,7 +39,7 @@ func TestEntriesOutliveTheirJob(t *testing.T) {
 
 // seedAgedAuditEntries writes five entries older than cutoff, oldest first
 // (old-1 … old-5), and two newer ones.
-func seedAgedAuditEntries(t testing.TB, db *gorm.DB, cutoff time.Time) {
+func seedAgedAuditEntries(t testing.TB, db Executor, cutoff time.Time) {
 	t.Helper()
 	for i, id := range []string{"old-1", "old-2", "old-3", "old-4", "old-5"} {
 		seedAuditEntry(t, db, jobAuditRow{
@@ -57,16 +56,16 @@ func seedAgedAuditEntries(t testing.TB, db *gorm.DB, cutoff time.Time) {
 }
 
 // remainingAuditIDs returns the ids job_audit still holds, oldest first.
-func remainingAuditIDs(t testing.TB, db *gorm.DB) []string {
+func remainingAuditIDs(t testing.TB, db Executor) []string {
 	t.Helper()
 	var ids []string
-	require.NoError(t, db.Model(&jobAuditRow{}).Order("created_at, id").Pluck("id", &ids).Error)
+	require.NoError(t, gormOf(db).Model(&jobAuditRow{}).Order("created_at, id").Pluck("id", &ids).Error)
 	return ids
 }
 
 // afterAuditDeletes calls fn after each delete of job_audit entries that ran,
 // seen at db's connection pool (hookStatements), however it was built.
-func afterAuditDeletes(t *testing.T, db *gorm.DB, fn func()) {
+func afterAuditDeletes(t *testing.T, db Executor, fn func()) {
 	t.Helper()
 	hookStatements(t, db, stmtHook{executed: func(_ context.Context, query string, _ []any, _ int64) {
 		if strings.HasPrefix(normalizeSQL(query), "DELETE FROM job_audit ") {
@@ -206,7 +205,7 @@ func TestSchedulerPrunesAuditEntriesOnlyWithAuditRetention(t *testing.T) {
 		})
 		assert.Contains(t, activityNames(s), "retention", "the activity runs without RetentionMaxAge")
 
-		s.pruneOnce(clockCtx(context.Background(), models.NewFixedClock(now)))
+		s.pruneOnce(clockCtx(context.Background(), clock.NewFixedClock(now)))
 		assert.Equal(t, []string{"new-1", "new-2"}, remainingAuditIDs(t, db), "entries older than 24 hours are gone")
 		var pruned []map[string]any
 		for _, line := range logs.lines(t) {
@@ -222,7 +221,7 @@ func TestSchedulerPrunesAuditEntriesOnlyWithAuditRetention(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		seedAgedAuditEntries(t, db, now.Add(-24*time.Hour))
-		ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+		ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 		plain := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db))})
 		assert.NotContains(t, activityNames(plain), "retention")
@@ -245,7 +244,7 @@ func TestSchedulerWithAuditRetentionRefusesASchemaWithoutTheAuditTable(t *testin
 	t.Parallel()
 	db := newBareSQLite(t)
 	installPreviousReleaseSchema(t, db)
-	require.NoError(t, db.Exec("DROP TABLE job_audit").Error)
+	require.NoError(t, gormOf(db).Exec("DROP TABLE job_audit").Error)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -266,7 +265,7 @@ func TestSchedulerWithAuditRetentionRefusesASchemaWithoutTheAuditTable(t *testin
 func TestTheRuntimeStartsWithoutTheAuditTable(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	require.NoError(t, db.Exec("DROP TABLE job_audit").Error)
+	require.NoError(t, gormOf(db).Exec("DROP TABLE job_audit").Error)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -276,8 +275,8 @@ func TestTheRuntimeStartsWithoutTheAuditTable(t *testing.T) {
 	// zone it was written in.
 	due := time.Now().Truncate(time.Second).Add(-30 * time.Second)
 	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "audit-free", Kind: statsWriteArgs{}.Kind(), Every: time.Minute, Active: true}))
-	require.NoError(t, db.Model(&jobPeriodicRow{}).Where("slug = ?", "audit-free").Update("next_run_at", due).Error)
-	fired, err := s.Tick(clockCtx(ctx, models.NewFixedClock(due.Add(time.Second))))
+	require.NoError(t, gormOf(db).Model(&jobPeriodicRow{}).Where("slug = ?", "audit-free").Update("next_run_at", due).Error)
+	fired, err := s.Tick(clockCtx(ctx, clock.NewFixedClock(due.Add(time.Second))))
 	require.NoError(t, err)
 	require.Equal(t, 1, fired, "the Scheduler fires its schedule")
 
@@ -289,6 +288,6 @@ func TestTheRuntimeStartsWithoutTheAuditTable(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, r.RunUntilIdle(ctx), "a Runner starts")
 	var states []string
-	require.NoError(t, db.Model(&jobRow{}).Where("kind = ?", statsWriteArgs{}.Kind()).Pluck("state", &states).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("kind = ?", statsWriteArgs{}.Kind()).Pluck("state", &states).Error)
 	assert.Equal(t, []string{string(StateSucceeded)}, states, "and runs the job")
 }

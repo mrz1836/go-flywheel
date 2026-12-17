@@ -9,7 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestStatsIndexesHaveTheirShapePostgres asserts the two analytics indexes'
@@ -21,7 +20,7 @@ func TestStatsIndexesHaveTheirShapePostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	def := func(name string) string {
 		var d string
-		require.NoError(t, db.Raw(`SELECT indexdef FROM pg_indexes
+		require.NoError(t, gormOf(db).Raw(`SELECT indexdef FROM pg_indexes
 			WHERE schemaname = current_schema() AND indexname = ?`, name).Scan(&d).Error)
 		require.NotEmpty(t, d, "%s must be installed by Migrate", name)
 		return strings.ToLower(d)
@@ -36,7 +35,7 @@ func TestStatsIndexesHaveTheirShapePostgres(t *testing.T) {
 	// The schema and table filters run first, in a materialized CTE: an indexdef
 	// predicate beside them may be evaluated on another schema's index while a
 	// parallel test drops it ("could not open relation with OID").
-	require.NoError(t, db.Raw(`WITH idx AS MATERIALIZED (
+	require.NoError(t, gormOf(db).Raw(`WITH idx AS MATERIALIZED (
 			SELECT x.indexrelid FROM pg_index x
 			JOIN pg_class t ON t.oid = x.indrelid
 			JOIN pg_namespace n ON n.oid = t.relnamespace
@@ -61,10 +60,10 @@ func TestNewReadsReachTheirIndexesPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	seedPlanData(t, db)
-	require.NoError(t, db.Exec(`ANALYZE jobs; ANALYZE job_runs; ANALYZE job_run_finishes; ANALYZE job_stats_hourly`).Error)
+	require.NoError(t, gormOf(db).Exec(`ANALYZE jobs; ANALYZE job_runs; ANALYZE job_run_finishes; ANALYZE job_stats_hourly`).Error)
 	for _, r := range planReaders {
 		t.Run(r.name, func(t *testing.T) {
-			for _, stmt := range captureSQL(t, db, func(db *gorm.DB) { r.run(t, db) }) {
+			for _, stmt := range captureSQL(t, db, func(db Executor) { r.run(t, db) }) {
 				plan := forcedIndexPlan(t, db, stmt)
 				for _, table := range []string{"jobs", "job_runs", "job_run_finishes", "job_stats_hourly"} {
 					assert.NotContains(t, plan, "Seq Scan on "+table+" ",
@@ -84,8 +83,8 @@ func TestWindowAggregateRangeScansTheFinishedIndexPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	seedPlanData(t, db)
-	require.NoError(t, db.Exec(`ANALYZE job_runs; ANALYZE job_run_finishes`).Error)
-	stmts := captureSQL(t, db, func(db *gorm.DB) {
+	require.NoError(t, gormOf(db).Exec(`ANALYZE job_runs; ANALYZE job_run_finishes`).Error)
+	stmts := captureSQL(t, db, func(db Executor) {
 		_, err := aggregateRuns(fixedClockCtx(rollupBase), execOf(db), rollupBase, rollupBase.Add(time.Hour), statsFilter{})
 		require.NoError(t, err)
 	})

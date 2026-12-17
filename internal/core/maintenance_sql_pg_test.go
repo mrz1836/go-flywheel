@@ -10,7 +10,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 func TestMaintenanceStatementsPostgres(t *testing.T) {
@@ -54,9 +53,9 @@ func lockTestHour(offset int) time.Time {
 // holdStatsHourLock takes, on a connection of its own, the session-level
 // advisory lock with the key a rollup of hour takes inside its transaction,
 // and returns its release.
-func holdStatsHourLock(t *testing.T, db *gorm.DB, hour time.Time) func() {
+func holdStatsHourLock(t *testing.T, db Executor, hour time.Time) func() {
 	t.Helper()
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	conn, err := sqlDB.Conn(t.Context())
 	require.NoError(t, err)
@@ -76,10 +75,10 @@ func holdStatsHourLock(t *testing.T, db *gorm.DB, hour time.Time) func() {
 }
 
 // statsHourLockWaiters counts the sessions waiting for hour's rollup lock.
-func statsHourLockWaiters(t *testing.T, db *gorm.DB, hour time.Time) int64 {
+func statsHourLockWaiters(t *testing.T, db Executor, hour time.Time) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Raw(`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted `+
+	require.NoError(t, gormOf(db).Raw(`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted `+
 		`AND classid = ? AND objid = ? AND objsubid = 2`, statsLockClass, hour.Unix()/3600).Scan(&n).Error)
 	return n
 }

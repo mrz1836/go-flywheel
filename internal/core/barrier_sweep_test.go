@@ -6,20 +6,19 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // crashDiscardBarrierSuite gives a barrier parent two single-attempt children:
 // one succeeds, and the other's process dies mid-attempt. The sweep that
 // discards the crashed child makes it the generation's last terminal child, so
 // the sweep fires the barrier, once.
-func crashDiscardBarrierSuite(t *testing.T, db *gorm.DB) {
+func crashDiscardBarrierSuite(t *testing.T, db Executor) {
 	t.Helper()
 	d := driverForTest(t, db)
 	s := crashScheduler(t, db, d)
 	ctx := context.Background()
 	parentID := declareBarrierParent(t, d, db, ctx, "child", "finalize", 2)
-	require.NoError(t, db.Model(&jobRow{}).Where("parent_job_id = ?", parentID).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("parent_job_id = ?", parentID).
 		Update("max_attempts", 1).Error)
 
 	finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)

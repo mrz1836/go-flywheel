@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // The tests in this file pin what the controls change, record and send: the
@@ -48,7 +48,7 @@ var ctlActor = Actor{Type: ActorAgent, ID: "bot-3", Reason: "drain the backlog",
 // told apart.
 func ctlCtx() context.Context {
 	at := ctlNow.In(time.FixedZone("UTC-5", -5*60*60))
-	return WithActor(clockCtx(context.Background(), models.NewFixedClock(at)), ctlActor)
+	return WithActor(clockCtx(context.Background(), clock.NewFixedClock(at)), ctlActor)
 }
 
 // controlsSQLSuite pins what each control changes and records, each check on a
@@ -57,7 +57,7 @@ func controlsSQLSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	for _, c := range []struct {
 		name  string
-		check func(t *testing.T, db *gorm.DB)
+		check func(t *testing.T, db Executor)
 	}{
 		{"one_entry_per_change_with_the_actor", checkControlEntries},
 		{"the_hook_sees_the_entries_and_its_error_rolls_back", checkHookInTheTransaction},
@@ -95,7 +95,7 @@ type ctlJob struct {
 
 // seedCtl writes j and returns its id. A terminal job carries finalized_at, a
 // running one a lease, as the runtime leaves them.
-func seedCtl(t testing.TB, db *gorm.DB, j ctlJob) string {
+func seedCtl(t testing.TB, db Executor, j ctlJob) string {
 	t.Helper()
 	if j.id == "" {
 		j.id = mintIDAt(ctlNow.Add(-time.Hour))
@@ -125,7 +125,7 @@ func seedCtl(t testing.TB, db *gorm.DB, j ctlJob) string {
 		fin := ctlNow.Add(-30 * time.Minute)
 		row.FinalizedAt = &fin
 	case j.state == StateRunning:
-		token, until := models.NewID(), ctlNow.Add(time.Minute)
+		token, until := ids.NewID(), ctlNow.Add(time.Minute)
 		row.LeaseToken, row.LeasedUntil = &token, &until
 	}
 	seedJob(t, db, row)
@@ -143,7 +143,7 @@ func orderedIDs(n int) []string {
 
 // seedCtlChildren writes n children of a fresh parent in state, in id order,
 // and returns the parent's id and theirs.
-func seedCtlChildren(t testing.TB, db *gorm.DB, n int, state JobState) (string, []string) {
+func seedCtlChildren(t testing.TB, db Executor, n int, state JobState) (string, []string) {
 	t.Helper()
 	parent := mintIDAt(ctlNow.Add(-2 * time.Hour))
 	ids := orderedIDs(n)
@@ -166,10 +166,10 @@ type ctlRow struct {
 }
 
 // readCtl reads id's row past the soft-delete scope; Gone when there is none.
-func readCtl(t testing.TB, db *gorm.DB, id string) ctlRow {
+func readCtl(t testing.TB, db Executor, id string) ctlRow {
 	t.Helper()
 	var rows []jobRow
-	require.NoError(t, db.Unscoped().Where("id = ?", id).Find(&rows).Error)
+	require.NoError(t, gormOf(db).Unscoped().Where("id = ?", id).Find(&rows).Error)
 	if len(rows) == 0 {
 		return ctlRow{Gone: true}
 	}
@@ -183,7 +183,7 @@ func readCtl(t testing.TB, db *gorm.DB, id string) ctlRow {
 // assertCtlEntry asserts targetID has exactly one entry: action on target,
 // attributed to ctlActor, stamped at ctlNow in UTC, with details.
 func assertCtlEntry(
-	t *testing.T, db *gorm.DB, target AuditTarget, targetID string, action AuditAction, details map[string]any,
+	t *testing.T, db Executor, target AuditTarget, targetID string, action AuditAction, details map[string]any,
 ) {
 	t.Helper()
 	rows := auditRows(t, db, targetID)
@@ -210,17 +210,17 @@ func rfc(at time.Time) string { return at.UTC().Format(time.RFC3339Nano) }
 
 // seedCtlBucket writes a limiter bucket for resource, last written an hour
 // before ctlNow.
-func seedCtlBucket(t testing.TB, db *gorm.DB, resource string) {
+func seedCtlBucket(t testing.TB, db Executor, resource string) {
 	t.Helper()
 	old := ctlNow.Add(-time.Hour)
-	require.NoError(t, db.Create(&limiterBucketRow{Resource: resource, Tokens: 5, RefilledAt: old, UpdatedAt: old}).Error)
+	require.NoError(t, gormOf(db).Create(&limiterBucketRow{Resource: resource, Tokens: 5, RefilledAt: old, UpdatedAt: old}).Error)
 }
 
 // seedCtlNode writes a registered node, stopped when stopped is set, and
 // returns its id.
-func seedCtlNode(t testing.TB, db *gorm.DB, stopped bool) string {
+func seedCtlNode(t testing.TB, db Executor, stopped bool) string {
 	t.Helper()
-	row := jobNodeRow{ID: models.NewID(), StartedAt: ctlNow.Add(-time.Hour), HeartbeatAt: ctlNow.Add(-time.Second)}
+	row := jobNodeRow{ID: ids.NewID(), StartedAt: ctlNow.Add(-time.Hour), HeartbeatAt: ctlNow.Add(-time.Second)}
 	if stopped {
 		at := ctlNow.Add(-time.Minute)
 		row.StoppedAt = &at
@@ -231,7 +231,7 @@ func seedCtlNode(t testing.TB, db *gorm.DB, stopped bool) string {
 
 // checkControlEntries runs every control once under ctlActor and checks the
 // one entry each change writes, with its details.
-func checkControlEntries(t *testing.T, db *gorm.DB) {
+func checkControlEntries(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := ctlCtx()
 	due := ctlNow.Add(-time.Minute)
@@ -351,7 +351,7 @@ type hookedControl struct {
 }
 
 // hookedControls seeds one change for each kind of control on db.
-func hookedControls(t *testing.T, db *gorm.DB) []hookedControl {
+func hookedControls(t *testing.T, db Executor) []hookedControl {
 	t.Helper()
 	stateIs := func(id string, want JobState) func(t *testing.T) {
 		return func(t *testing.T) {
@@ -450,7 +450,7 @@ func hookedControls(t *testing.T, db *gorm.DB) []hookedControl {
 // the entries on the transaction it is handed: first the hook fails, which
 // rolls the control back with its entries, then it succeeds, and the change
 // and its entries commit.
-func checkHookInTheTransaction(t *testing.T, db *gorm.DB) {
+func checkHookInTheTransaction(t *testing.T, db Executor) {
 	t.Helper()
 	for _, c := range hookedControls(t, db) {
 		var got, visible int
@@ -501,9 +501,9 @@ func checkHookInTheTransaction(t *testing.T, db *gorm.DB) {
 
 // checkHookWritesItsOwnRow proves a hook's own row commits and rolls back with
 // the control: in the control's own transaction, and in a caller's.
-func checkHookWritesItsOwnRow(t *testing.T, db *gorm.DB) {
+func checkHookWritesItsOwnRow(t *testing.T, db Executor) {
 	t.Helper()
-	require.NoError(t, db.Exec(`CREATE TABLE host_notes (entry_id TEXT PRIMARY KEY, action TEXT NOT NULL)`).Error)
+	require.NoError(t, gormOf(db).Exec(`CREATE TABLE host_notes (entry_id TEXT PRIMARY KEY, action TEXT NOT NULL)`).Error)
 	note := func(fail error) context.Context {
 		return WithAuditHook(ctlCtx(), func(ctx context.Context, tx Executor, entries []AuditEntry) error {
 			for _, e := range entries {
@@ -520,7 +520,7 @@ func checkHookWritesItsOwnRow(t *testing.T, db *gorm.DB) {
 			EntryID string
 			Action  string
 		}
-		require.NoError(t, db.Raw(`SELECT entry_id, action FROM host_notes`).Scan(&rows).Error)
+		require.NoError(t, gormOf(db).Raw(`SELECT entry_id, action FROM host_notes`).Scan(&rows).Error)
 		out := map[string]string{}
 		for _, r := range rows {
 			out[r.EntryID] = r.Action
@@ -550,7 +550,7 @@ func checkHookWritesItsOwnRow(t *testing.T, db *gorm.DB) {
 
 	rollback := errors.New("the host rolls back")
 	inHost := seedCtl(t, db, ctlJob{})
-	err = db.Transaction(func(tx *gorm.DB) error {
+	err = inTx(context.Background(), execOf(db), func(tx Executor) error {
 		require.NoError(t, PauseJob(note(nil), execOf(tx), inHost))
 		return rollback
 	})
@@ -559,7 +559,7 @@ func checkHookWritesItsOwnRow(t *testing.T, db *gorm.DB) {
 	assert.Empty(t, auditRows(t, db, inHost))
 	assert.Len(t, notes(), 3, "the host's rollback took the note too")
 
-	require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return PauseJob(note(nil), execOf(tx), inHost) }))
+	require.NoError(t, inTx(context.Background(), execOf(db), func(tx Executor) error { return PauseJob(note(nil), execOf(tx), inHost) }))
 	assert.Equal(t, string(StatePaused), readCtl(t, db, inHost).State)
 	assert.Equal(t, "paused", notes()[onlyAuditRow(t, db, inHost).ID], "and its commit keeps it")
 }
@@ -567,10 +567,10 @@ func checkHookWritesItsOwnRow(t *testing.T, db *gorm.DB) {
 // checkSoftDeletedJobs proves every control treats a soft-deleted job as gone:
 // the single-job controls report ErrJobNotFound, and the batch controls pass
 // it, each leaving it as it was and recording nothing.
-func checkSoftDeletedJobs(t *testing.T, db *gorm.DB) {
+func checkSoftDeletedJobs(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := ctlCtx()
-	softDelete := func(id string) { require.NoError(t, db.Delete(&jobRow{}, "id = ?", id).Error) }
+	softDelete := func(id string) { require.NoError(t, gormOf(db).Delete(&jobRow{}, "id = ?", id).Error) }
 	for _, c := range []struct {
 		name  string
 		state JobState
@@ -624,10 +624,10 @@ func checkSoftDeletedJobs(t *testing.T, db *gorm.DB) {
 
 // seedStartedRun writes the started run of job's attempt: an attempt a cancel
 // fenced and has not returned.
-func seedStartedRun(t testing.TB, db *gorm.DB, jobID string, attempt int) {
+func seedStartedRun(t testing.TB, db Executor, jobID string, attempt int) {
 	t.Helper()
 	seedRun(t, db, jobRunRow{
-		ID: models.NewID(), JobID: jobID, Attempt: attempt, ExecutorID: "ctl-worker", StartedAt: ctlNow.Add(-time.Minute),
+		ID: ids.NewID(), JobID: jobID, Attempt: attempt, ExecutorID: "ctl-worker", StartedAt: ctlNow.Add(-time.Minute),
 		Outcome: string(OutcomeStarted), CreatedAt: ctlNow.Add(-time.Minute),
 	})
 }
@@ -635,7 +635,7 @@ func seedStartedRun(t testing.TB, db *gorm.DB, jobID string, attempt int) {
 // checkRetryOptions pins a retry's guards and options: a running job, a
 // terminal one, a cancelled one whose attempt still runs, the budget and delay,
 // and the holder a forced retry names when another job holds its key.
-func checkRetryOptions(t *testing.T, db *gorm.DB) {
+func checkRetryOptions(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := ctlCtx()
 
@@ -689,7 +689,7 @@ func checkRetryOptions(t *testing.T, db *gorm.DB) {
 
 // checkReplayControls pins a replay's budget, its held-key skips and their
 // accounting, a stagger across batches, and a kind-and-window replay.
-func checkReplayControls(t *testing.T, db *gorm.DB) {
+func checkReplayControls(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := ctlCtx()
 	parent := mintIDAt(ctlNow.Add(-2 * time.Hour))
@@ -730,7 +730,7 @@ func checkReplayControls(t *testing.T, db *gorm.DB) {
 	inWindow := seedCtl(t, db, ctlJob{state: StateDiscarded, kind: "ctl.window"})
 	before := seedCtl(t, db, ctlJob{state: StateDiscarded, kind: "ctl.window"})
 	early := ctlNow.Add(-3 * time.Hour)
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", before).Update("finalized_at", early).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", before).Update("finalized_at", early).Error)
 	res, err = Replay(ctx, execOf(db), ReplayOpts{Kinds: []string{"ctl.window"}, FailedSince: ctlNow.Add(-time.Hour)})
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, res.Changed)
@@ -740,7 +740,7 @@ func checkReplayControls(t *testing.T, db *gorm.DB) {
 
 // checkBulkControls pins a bulk run's dry runs (only reads), its MaxID bound,
 // a resumed run, a delete, a staggered reschedule, and a forced retry's keys.
-func checkBulkControls(t *testing.T, db *gorm.DB) {
+func checkBulkControls(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := ctlCtx()
 	seedKind := func(kind string, n int, state JobState) []string {
@@ -881,7 +881,7 @@ func checkBulkControls(t *testing.T, db *gorm.DB) {
 // checkBulkKeyRace proves a bulk forced retry whose update loses a key race on
 // its own transaction, with the driver's unique violation, runs the batch
 // again, and the rerun changes and records each job once.
-func checkBulkKeyRace(t *testing.T, db *gorm.DB) {
+func checkBulkKeyRace(t *testing.T, db Executor) {
 	t.Helper()
 	a := seedCtl(t, db, ctlJob{state: StateSucceeded, kind: "ctl.other", key: "ctl-race"})
 	b := seedCtl(t, db, ctlJob{state: StateSucceeded, kind: "ctl.other", key: "ctl-race"})
@@ -906,7 +906,7 @@ func checkBulkKeyRace(t *testing.T, db *gorm.DB) {
 }
 
 // queueInfo returns queue's entry of ListQueues.
-func queueInfo(t testing.TB, db *gorm.DB, queue string) (QueueInfo, bool) {
+func queueInfo(t testing.TB, db Executor, queue string) (QueueInfo, bool) {
 	t.Helper()
 	infos, err := ListQueues(context.Background(), execOf(db))
 	require.NoError(t, err)
@@ -920,7 +920,7 @@ func queueInfo(t testing.TB, db *gorm.DB, queue string) (QueueInfo, bool) {
 
 // checkQueueControls pins the queue row PauseQueue creates and the pause it
 // writes, a resume, a cap set and cleared, the no-ops, and the listing.
-func checkQueueControls(t *testing.T, db *gorm.DB) {
+func checkQueueControls(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := ctlCtx()
 	_, ok := queueRow(t, db, "ctl-mail")
@@ -934,7 +934,7 @@ func checkQueueControls(t *testing.T, db *gorm.DB) {
 		[]string{row.PausedByType, row.PausedByID, row.PausedReason})
 	assert.True(t, row.UpdatedAt.Equal(ctlNow))
 	assert.Nil(t, row.MaxConcurrency)
-	later := WithActor(clockCtx(context.Background(), models.NewFixedClock(ctlNow.Add(time.Hour))), ctlActor)
+	later := WithActor(clockCtx(context.Background(), clock.NewFixedClock(ctlNow.Add(time.Hour))), ctlActor)
 	require.NoError(t, PauseQueue(later, execOf(db), "ctl-mail"))
 	again, _ := queueRow(t, db, "ctl-mail")
 	assert.True(t, again.PausedAt.Equal(ctlNow), "a second pause keeps the first")
@@ -992,13 +992,13 @@ func checkQueueControls(t *testing.T, db *gorm.DB) {
 // checkLimiterBudgetControl pins SetLimiterBudget: the overrides it writes,
 // updated_at stamped from the wall clock rather than the context's clock or a
 // handle's NowFunc, its entry, a no-op, a clear, and an unknown resource.
-func checkLimiterBudgetControl(t *testing.T, db *gorm.DB) {
+func checkLimiterBudgetControl(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := ctlCtx()
 	seedCtlBucket(t, db, "ctl-api")
 	readBucket := func() limiterBucketRow {
 		var row limiterBucketRow
-		require.NoError(t, db.Where("resource = ?", "ctl-api").Take(&row).Error)
+		require.NoError(t, gormOf(db).Where("resource = ?", "ctl-api").Take(&row).Error)
 		return row
 	}
 
@@ -1033,13 +1033,13 @@ func checkLimiterBudgetControl(t *testing.T, db *gorm.DB) {
 
 // checkDrainControl pins RequestDrain: the stamp and entry, a repeat that
 // changes nothing, and a stopped or unknown node.
-func checkDrainControl(t *testing.T, db *gorm.DB) {
+func checkDrainControl(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := ctlCtx()
 	node := seedCtlNode(t, db, false)
 	require.NoError(t, RequestDrain(ctx, execOf(db), node))
 	var row jobNodeRow
-	require.NoError(t, db.Where("id = ?", node).Take(&row).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", node).Take(&row).Error)
 	require.NotNil(t, row.DrainRequestedAt)
 	assert.True(t, row.DrainRequestedAt.Equal(ctlNow))
 	require.NoError(t, RequestDrain(ctx, execOf(db), node))
@@ -1048,7 +1048,7 @@ func checkDrainControl(t *testing.T, db *gorm.DB) {
 	stopped := seedCtlNode(t, db, true)
 	require.ErrorIs(t, RequestDrain(ctx, execOf(db), stopped), ErrNodeNotFound)
 	assert.Empty(t, auditRows(t, db, stopped))
-	unknown := models.NewID()
+	unknown := ids.NewID()
 	require.ErrorIs(t, RequestDrain(ctx, execOf(db), unknown), ErrNodeNotFound)
 	assert.Empty(t, auditRows(t, db, unknown))
 }
@@ -1056,7 +1056,7 @@ func checkDrainControl(t *testing.T, db *gorm.DB) {
 // checkControlsInATransaction runs controls on a caller's transaction: a
 // rollback undoes them and their entries, a refused control leaves the
 // transaction usable, and a commit keeps everything.
-func checkControlsInATransaction(t *testing.T, db *gorm.DB) {
+func checkControlsInATransaction(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := ctlCtx()
 	type fixture struct {
@@ -1075,7 +1075,7 @@ func checkControlsInATransaction(t *testing.T, db *gorm.DB) {
 		f.queue = queue
 		return f
 	}
-	run := func(tx *gorm.DB, f fixture) {
+	run := func(tx Executor, f fixture) {
 		require.NoError(t, PauseJob(ctx, execOf(tx), f.job))
 		_, err := CancelByParent(ctx, execOf(tx), f.parent, ScopeOpts{})
 		require.NoError(t, err)
@@ -1099,7 +1099,7 @@ func checkControlsInATransaction(t *testing.T, db *gorm.DB) {
 
 	rollback := errors.New("the host rolls back")
 	rolled := seed("ctl-tx-rolled")
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := inTx(context.Background(), execOf(db), func(tx Executor) error {
 		run(tx, rolled)
 		return rollback
 	})
@@ -1112,7 +1112,7 @@ func checkControlsInATransaction(t *testing.T, db *gorm.DB) {
 	}
 
 	kept := seed("ctl-tx-kept")
-	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+	require.NoError(t, inTx(context.Background(), execOf(db), func(tx Executor) error {
 		run(tx, kept)
 		return nil
 	}))
@@ -1131,7 +1131,7 @@ func checkControlsInATransaction(t *testing.T, db *gorm.DB) {
 // checkLargeAudit proves a batch that writes more entries than one insert
 // holds (auditInsertChunk) writes every one, and hands the hook all of them
 // once.
-func checkLargeAudit(t *testing.T, db *gorm.DB) {
+func checkLargeAudit(t *testing.T, db Executor) {
 	t.Helper()
 	n := auditInsertChunk + 1
 	parent := mintIDAt(ctlNow.Add(-2 * time.Hour))
@@ -1143,7 +1143,7 @@ func checkLargeAudit(t *testing.T, db *gorm.DB) {
 			Args: jsonText(`{}`), ParentJobID: &parent,
 		}
 	}
-	require.NoError(t, db.CreateInBatches(&rows, 200).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(&rows, 200).Error)
 	var calls, entries int
 	ctx := WithAuditHook(ctlCtx(), func(_ context.Context, _ Executor, e []AuditEntry) error {
 		calls++
@@ -1224,7 +1224,7 @@ func controlStatementSuite(t *testing.T, open dbOpener) {
 		},
 		{"RetryJob", func() error { return RetryJob(ctx, execOf(db), toRetry) }, tx("SELECT", "UPDATE", "INSERT")},
 		{"RetryJob, refused", func() error {
-			if err := RetryJob(ctx, execOf(db), models.NewID()); !errors.Is(err, ErrJobNotFound) {
+			if err := RetryJob(ctx, execOf(db), ids.NewID()); !errors.Is(err, ErrJobNotFound) {
 				return fmt.Errorf("want ErrJobNotFound, got %w", err)
 			}
 			return nil

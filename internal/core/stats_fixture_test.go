@@ -9,17 +9,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // dbOpener builds a database carrying the full runtime schema, so a stats
 // suite runs unchanged against either dialect.
-type dbOpener func(t *testing.T) *gorm.DB
+type dbOpener func(t *testing.T) *testDB
 
 // sqliteOpener is the SQLite dbOpener.
-func sqliteOpener(t *testing.T) *gorm.DB {
+func sqliteOpener(t *testing.T) *testDB {
 	t.Helper()
 	return newDB(t)
 }
@@ -57,7 +56,7 @@ type histRun struct {
 // the run discarded it, so a legacy row's discard is resolvable. A legacy run's
 // finish-log entry is written the way an upgraded database gets it: by
 // BackfillRunFinishes.
-func seedHistory(t testing.TB, db *gorm.DB, runs []histRun) {
+func seedHistory(t testing.TB, db Executor, runs []histRun) {
 	t.Helper()
 	writeHistory(t, db, runs)
 	for i := range runs {
@@ -71,21 +70,21 @@ func seedHistory(t testing.TB, db *gorm.DB, runs []histRun) {
 
 // writeHistory is seedHistory without the backfill: a legacy run is left as an
 // older binary left it, with no finish-log entry.
-func writeHistory(t testing.TB, db *gorm.DB, runs []histRun) {
+func writeHistory(t testing.TB, db Executor, runs []histRun) {
 	t.Helper()
 	jobs := make([]jobRow, 0, len(runs))
 	rows := make([]jobRunRow, 0, len(runs))
 	for i := range runs {
 		r := runs[i]
 		if r.ID == "" {
-			r.ID = models.NewID()
+			r.ID = ids.NewID()
 		}
 		switch {
 		case r.JobID != "":
 		case !r.EnqueuedAt.IsZero():
 			r.JobID = mintIDAt(r.EnqueuedAt)
 		default:
-			r.JobID = models.NewID()
+			r.JobID = ids.NewID()
 		}
 		if r.Queue == "" {
 			r.Queue = defaultQueue
@@ -139,18 +138,18 @@ func writeHistory(t testing.TB, db *gorm.DB, runs []histRun) {
 		}
 		rows = append(rows, row)
 	}
-	require.NoError(t, db.CreateInBatches(jobs, 200).Error)
-	require.NoError(t, db.CreateInBatches(rows, 200).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(jobs, 200).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(rows, 200).Error)
 	// The finish log, written the way the runtime writes it — read back off the
 	// run rows — for every run this release would have finalized.
-	require.NoError(t, db.Exec(fmt.Sprintf(finishLogInsert, "job_runs", " AND kind <> ''")).Error)
+	require.NoError(t, gormOf(db).Exec(fmt.Sprintf(finishLogInsert, "job_runs", " AND kind <> ''")).Error)
 }
 
 // finishEntries reads every job_run_finishes entry for a run.
-func finishEntries(t testing.TB, db *gorm.DB, runID string) []jobRunFinishRow {
+func finishEntries(t testing.TB, db Executor, runID string) []jobRunFinishRow {
 	t.Helper()
 	var rows []jobRunFinishRow
-	require.NoError(t, db.Where("run_id = ?", runID).Find(&rows).Error)
+	require.NoError(t, gormOf(db).Where("run_id = ?", runID).Find(&rows).Error)
 	return rows
 }
 
@@ -288,7 +287,7 @@ func legacyState(s JobState) JobState {
 // rawKindStats is the oracle: the window aggregated entirely from raw job_runs
 // by the one aggregate function, merged per kind exactly as Stats merges, with no
 // rollup involved.
-func rawKindStats(t *testing.T, db *gorm.DB, from, to time.Time, f statsFilter) ([]KindStats, KindStats) {
+func rawKindStats(t *testing.T, db Executor, from, to time.Time, f statsFilter) ([]KindStats, KindStats) {
 	t.Helper()
 	return rawGroupedStats(t, db, from, to, f, StatsByKind)
 }
@@ -297,7 +296,7 @@ func rawKindStats(t *testing.T, db *gorm.DB, from, to time.Time, f statsFilter) 
 // kind, per queue, or per kind and queue, each entry naming its group, sorted
 // as Stats sorts.
 func rawGroupedStats(
-	t *testing.T, db *gorm.DB, from, to time.Time, f statsFilter, groupBy StatsGroupBy,
+	t *testing.T, db Executor, from, to time.Time, f statsFilter, groupBy StatsGroupBy,
 ) ([]KindStats, KindStats) {
 	t.Helper()
 	aggs, err := aggregateRuns(fixedClockCtx(to), execOf(db), from, to, f)
@@ -336,7 +335,7 @@ func rawGroupedStats(
 }
 
 // rollupAll rolls every closed hour as of now, however many there are.
-func rollupAll(t testing.TB, db *gorm.DB, now time.Time) RollupResult {
+func rollupAll(t testing.TB, db Executor, now time.Time) RollupResult {
 	t.Helper()
 	res, err := rollupPass(fixedClockCtx(now), execOf(db), now, rollupConfig{
 		grace: defaultStatsRollupGrace, maxHours: 100_000, retention: defaultStatsRetention,
@@ -347,10 +346,10 @@ func rollupAll(t testing.TB, db *gorm.DB, now time.Time) RollupResult {
 
 // statsRows reads every stored rollup row with rolled_at zeroed, for
 // comparisons that should not depend on when a row was written.
-func statsRows(t testing.TB, db *gorm.DB) []jobStatsHourlyRow {
+func statsRows(t testing.TB, db Executor) []jobStatsHourlyRow {
 	t.Helper()
 	var rows []jobStatsHourlyRow
-	require.NoError(t, db.Order("bucket_start_unix, kind, queue").Find(&rows).Error)
+	require.NoError(t, gormOf(db).Order("bucket_start_unix, kind, queue").Find(&rows).Error)
 	for i := range rows {
 		rows[i].RolledAt = time.Time{}
 	}
@@ -359,7 +358,7 @@ func statsRows(t testing.TB, db *gorm.DB) []jobStatsHourlyRow {
 
 // groupStatsRows reads the stored (kind, queue) group rows — the total rows the
 // rollup writes beside them filtered out — with rolled_at zeroed.
-func groupStatsRows(t testing.TB, db *gorm.DB) []jobStatsHourlyRow {
+func groupStatsRows(t testing.TB, db Executor) []jobStatsHourlyRow {
 	t.Helper()
 	var out []jobStatsHourlyRow
 	for _, r := range statsRows(t, db) {

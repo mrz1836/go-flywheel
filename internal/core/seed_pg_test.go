@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // newSeedPostgresDB returns an isolated Postgres schema with the whole index set
@@ -19,7 +18,7 @@ import (
 // rows happily and pass while proving nothing. Topping it up with InstallIndexes
 // is also the host-owned install the docs describe — tables from the host's tool,
 // indexes from the runtime — so the test runs on the shape a real host has.
-func newSeedPostgresDB(t *testing.T) *gorm.DB {
+func newSeedPostgresDB(t *testing.T) *testDB {
 	t.Helper()
 	db := NewPostgresIsolatedDB(t)
 	require.NoError(t, InstallIndexes(context.Background(), execOf(db)))
@@ -39,7 +38,7 @@ func TestSeedRunIsAStableForeignKeyTargetPostgres(t *testing.T) {
 	// its own payload, and a nullable FK back to the attempt that produced it.
 	// ON DELETE SET NULL is what keeps it valid across flywheel's retention pass,
 	// which deletes job_runs before jobs.
-	require.NoError(t, db.Exec(`CREATE TABLE host_source_fetches (
+	require.NoError(t, gormOf(db).Exec(`CREATE TABLE host_source_fetches (
 		id text PRIMARY KEY,
 		provider text NOT NULL,
 		job_run_id text REFERENCES job_runs(id) ON DELETE SET NULL
@@ -60,8 +59,8 @@ func TestSeedRunIsAStableForeignKeyTargetPostgres(t *testing.T) {
 
 	// A separate transaction, opened after SeedRun returned: the FK must resolve
 	// with no coordination between the two writes.
-	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		return tx.Exec(
+	require.NoError(t, inTx(context.Background(), execOf(db), func(tx Executor) error {
+		return gormOf(tx).Exec(
 			`INSERT INTO host_source_fetches (id, provider, job_run_id) VALUES (?, ?, ?)`,
 			"fetch-1", "acme", runID,
 		).Error
@@ -72,7 +71,7 @@ func TestSeedRunIsAStableForeignKeyTargetPostgres(t *testing.T) {
 		Provider string
 		Outcome  string
 	}
-	require.NoError(t, db.Raw(`
+	require.NoError(t, gormOf(db).Raw(`
 		SELECT f.provider, r.outcome
 		FROM host_source_fetches f JOIN job_runs r ON r.id = f.job_run_id
 		WHERE f.id = ?`, "fetch-1").Scan(&joined).Error)
@@ -81,7 +80,7 @@ func TestSeedRunIsAStableForeignKeyTargetPostgres(t *testing.T) {
 
 	// And the database really is enforcing it — a dangling reference is rejected,
 	// so the passing half above is not a table without a constraint.
-	err = db.Exec(
+	err = gormOf(db).Exec(
 		`INSERT INTO host_source_fetches (id, provider, job_run_id) VALUES (?, ?, ?)`,
 		"fetch-2", "acme", "no-such-run",
 	).Error
@@ -118,7 +117,7 @@ func TestSeedRunHonorsTxPostgres(t *testing.T) {
 	require.NoError(t, err)
 
 	var runID string
-	require.Error(t, db.Transaction(func(tx *gorm.DB) error {
+	require.Error(t, inTx(context.Background(), execOf(db), func(tx Executor) error {
 		var seedErr error
 		runID, seedErr = SeedRun(ctx, execOf(tx), RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1"})
 		require.NoError(t, seedErr)
@@ -126,6 +125,6 @@ func TestSeedRunHonorsTxPostgres(t *testing.T) {
 	}))
 
 	var count int64
-	require.NoError(t, db.Model(&jobRunRow{}).Where("id = ?", runID).Count(&count).Error)
+	require.NoError(t, gormOf(db).Model(&jobRunRow{}).Where("id = ?", runID).Count(&count).Error)
 	assert.Zero(t, count, "a rolled-back transaction must leave no run row behind")
 }

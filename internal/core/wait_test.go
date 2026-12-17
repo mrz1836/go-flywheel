@@ -12,7 +12,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // isRead reports whether query, a statement seen at a connection pool, is a
@@ -25,7 +24,7 @@ func isRead(query string) bool {
 // countReads returns a counter of the reads sent through db's connection pool
 // (hookStatements), whether GORM built them or the runtime wrote them as plain
 // SQL. The test's own writes are not reads, so they are not counted.
-func countReads(t *testing.T, db *gorm.DB) *atomic.Int32 {
+func countReads(t *testing.T, db Executor) *atomic.Int32 {
 	t.Helper()
 	var n atomic.Int32
 	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
@@ -42,7 +41,7 @@ func countReads(t *testing.T, db *gorm.DB) *atomic.Int32 {
 // the reader blocks until release is called. A test changes the row between
 // two reads of a wait at a known point this way, with no sleeps. The test's own
 // writes are not reads, so they pass.
-func pauseAfterRead(t *testing.T, db *gorm.DB, n int32) (reached <-chan struct{}, release func()) {
+func pauseAfterRead(t *testing.T, db Executor, n int32) (reached <-chan struct{}, release func()) {
 	t.Helper()
 	var reads atomic.Int32
 	hit, gate := make(chan struct{}), make(chan struct{})
@@ -66,7 +65,7 @@ type waitResult struct {
 }
 
 // waitAsync runs WaitForJobWithOptions on its own goroutine.
-func waitAsync(ctx context.Context, db *gorm.DB, id string, opts WaitOpts) <-chan waitResult {
+func waitAsync(ctx context.Context, db Executor, id string, opts WaitOpts) <-chan waitResult {
 	out := make(chan waitResult, 1)
 	go func() {
 		view, err := WaitForJobWithOptions(ctx, execOf(db), id, opts)
@@ -76,9 +75,9 @@ func waitAsync(ctx context.Context, db *gorm.DB, id string, opts WaitOpts) <-cha
 }
 
 // setState moves a job to state directly.
-func setState(t *testing.T, db *gorm.DB, id string, state JobState) {
+func setState(t *testing.T, db Executor, id string, state JobState) {
 	t.Helper()
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", id).Update("state", string(state)).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", id).Update("state", string(state)).Error)
 }
 
 // fastPoll is the cadence the wait tests poll at, so a live job is read many
@@ -325,11 +324,11 @@ func TestWaitForJobReadInterruptedByContextReportsTheContext(t *testing.T) {
 // ErrJobNotFound at once, as FindJob does.
 func TestWaitForJobMissingJob(t *testing.T) {
 	t.Parallel()
-	for name, seed := range map[string]func(t *testing.T, db *gorm.DB){
-		"never existed": func(*testing.T, *gorm.DB) {},
-		"soft-deleted": func(t *testing.T, db *gorm.DB) {
+	for name, seed := range map[string]func(t *testing.T, db Executor){
+		"never existed": func(*testing.T, Executor) {},
+		"soft-deleted": func(t *testing.T, db Executor) {
 			seedJob(t, db, jobRow{ID: "j", Kind: "k", State: string(StateAvailable)})
-			require.NoError(t, db.Delete(&jobRow{}, "id = ?", "j").Error)
+			require.NoError(t, gormOf(db).Delete(&jobRow{}, "id = ?", "j").Error)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -353,7 +352,7 @@ func TestWaitForJobDeletedMidWait(t *testing.T) {
 
 	done := waitAsync(context.Background(), db, "j", fastPoll)
 	<-reached
-	require.NoError(t, db.Unscoped().Delete(&jobRow{}, "id = ?", "j").Error)
+	require.NoError(t, gormOf(db).Unscoped().Delete(&jobRow{}, "id = ?", "j").Error)
 	release()
 
 	res := <-done
@@ -454,7 +453,7 @@ var waitPoll = WaitOpts{PollInterval: 5 * time.Millisecond, MaxPollInterval: 20 
 // assertWaitFollowsARealRunner enqueues a job, lets a real runner work it, and
 // proves the wait returns its terminal view and LatestRun its output. It is
 // shared by the SQLite and (integration) PostgreSQL suites.
-func assertWaitFollowsARealRunner(t *testing.T, db *gorm.DB, newRunner func(*Registry) *Runner) {
+func assertWaitFollowsARealRunner(t *testing.T, db Executor, newRunner func(*Registry) *Runner) {
 	t.Helper()
 	w := &waitWorker{}
 	reg := NewRegistry()
@@ -512,7 +511,7 @@ func enqueueOrJoin(ctx context.Context, c *Client, args waitArgs, key string) (s
 // and legitimately start a second run. Concurrent callers race the insert; the
 // others join one at a time.
 func assertEnqueueOrJoinRunsTheWorkOnce(
-	t *testing.T, db *gorm.DB, newRunner func(*Registry) *Runner, callers int, concurrent bool,
+	t *testing.T, db Executor, newRunner func(*Registry) *Runner, callers int, concurrent bool,
 ) {
 	t.Helper()
 	w := &waitWorker{gate: make(chan struct{})}

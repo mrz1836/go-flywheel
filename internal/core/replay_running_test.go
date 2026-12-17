@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // replayRunningParent is the parent the replay-running cases hang children on.
@@ -17,7 +16,7 @@ const replayRunningParent = "replay-running-parent"
 // seedRunningCandidate writes an available job of kind "replay.running" on its
 // own queue, as a child of replayRunningParent when child is set, so the test can
 // claim exactly that job.
-func seedRunningCandidate(t testing.TB, db *gorm.DB, id, queue string, child bool) {
+func seedRunningCandidate(t testing.TB, db Executor, id, queue string, child bool) {
 	t.Helper()
 	at := time.Now().Add(-time.Minute)
 	row := jobRow{
@@ -42,10 +41,10 @@ func requireStatesRefusal(t testing.TB, err error) {
 }
 
 // assertStillRunning asserts the job is running under the claim raw holds.
-func assertStillRunning(t testing.TB, db *gorm.DB, raw RawJob) {
+func assertStillRunning(t testing.TB, db Executor, raw RawJob) {
 	t.Helper()
 	var row jobRow
-	require.NoError(t, db.Where("id = ?", raw.ID).First(&row).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", raw.ID).First(&row).Error)
 	assert.Equal(t, string(StateRunning), row.State, "the running attempt is left alone")
 	require.NotNil(t, row.LeaseToken, "the attempt keeps its claim")
 	assert.Equal(t, raw.LeaseToken, *row.LeaseToken)
@@ -55,15 +54,15 @@ func assertStillRunning(t testing.TB, db *gorm.DB, raw RawJob) {
 // still running.
 func replayRunningCases() []struct {
 	name string
-	run  func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB)
+	run  func(t *testing.T, ctx context.Context, d Driver, db Executor)
 } {
 	return []struct {
 		name string
-		run  func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB)
+		run  func(t *testing.T, ctx context.Context, d Driver, db Executor)
 	}{
 		{
 			name: "Replay naming running",
-			run: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB) {
+			run: func(t *testing.T, ctx context.Context, d Driver, db Executor) {
 				seedRunningCandidate(t, db, "replay-run-a", "run-a", false)
 				raw, _ := crashAttempt(t, ctx, d, "run-a")
 				_, err := Replay(ctx, execOf(db), ReplayOpts{
@@ -75,7 +74,7 @@ func replayRunningCases() []struct {
 		},
 		{
 			name: "ReplayByParent naming running",
-			run: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB) {
+			run: func(t *testing.T, ctx context.Context, d Driver, db Executor) {
 				seedRunningCandidate(t, db, "replay-run-b", "run-b", true)
 				raw, _ := crashAttempt(t, ctx, d, "run-b")
 				_, err := ReplayByParent(ctx, execOf(db), replayRunningParent, ReplayOpts{
@@ -87,7 +86,7 @@ func replayRunningCases() []struct {
 		},
 		{
 			name: "ReplayByParent naming cancelled skips a job whose attempt still runs",
-			run: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB) {
+			run: func(t *testing.T, ctx context.Context, d Driver, db Executor) {
 				// One child is cancelled while its claimed attempt runs; its run is
 				// still started. The other is cancelled before anything claimed it.
 				seedRunningCandidate(t, db, "replay-run-c1", "run-c1", true)

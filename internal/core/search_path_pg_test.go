@@ -9,7 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestSearchPathIsolatesTwoInstallsPostgres puts two installs in one database,
@@ -26,7 +25,7 @@ func TestSearchPathIsolatesTwoInstallsPostgres(t *testing.T) {
 	require.NoError(t, Migrate(execOf(a)))
 	require.NoError(t, Migrate(execOf(b)))
 
-	for _, db := range []*gorm.DB{a, b} {
+	for _, db := range []Executor{a, b} {
 		_, err := Insert(ctx, NewClient(execOf(db)), successArgs{V: "report"}, InsertOpts{UniqueKey: "nightly-report"})
 		require.NoError(t, err, "the same unique key enqueues once in each schema")
 	}
@@ -56,7 +55,7 @@ func TestSearchPathIsolatesTwoInstallsPostgres(t *testing.T) {
 	}), "a migration of the second schema does not wait for the first's lock")
 
 	// A schema check reads the schema its connection selects.
-	require.NoError(t, a.Exec(`ALTER TABLE job_runs DROP COLUMN progress_at`).Error)
+	require.NoError(t, gormOf(a).Exec(`ALTER TABLE job_runs DROP COLUMN progress_at`).Error)
 	gaps, err := InspectSchema(ctx, execOf(a))
 	require.NoError(t, err)
 	assert.Equal(t, []string{"job_runs.progress_at"}, schemaDriftNames(gaps))
@@ -66,7 +65,7 @@ func TestSearchPathIsolatesTwoInstallsPostgres(t *testing.T) {
 }
 
 // countsByState returns how many jobs db holds in each state.
-func countsByState(t *testing.T, db *gorm.DB) map[string]int {
+func countsByState(t *testing.T, db Executor) map[string]int {
 	t.Helper()
 	ov, err := Overview(context.Background(), execOf(db), OverviewParams{})
 	require.NoError(t, err)

@@ -10,23 +10,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // seedAuditEntry writes one job_audit row as given, with a fresh id and system
 // actor when they are empty.
-func seedAuditEntry(t testing.TB, db *gorm.DB, row jobAuditRow) {
+func seedAuditEntry(t testing.TB, db Executor, row jobAuditRow) {
 	t.Helper()
 	if row.ID == "" {
-		row.ID = models.NewID()
+		row.ID = ids.NewID()
 	}
 	if row.ActorType == "" {
 		row.ActorType = string(ActorSystem)
 	}
-	require.NoError(t, db.Create(&row).Error)
+	require.NoError(t, gormOf(db).Create(&row).Error)
 }
 
 // auditBase is the time the read tests' entries are stamped from.
@@ -36,7 +35,7 @@ var auditBase = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 
 // readAllAudit follows NextCursor from p's first page to its last, returning
 // the entry ids in the order they were read.
-func readAllAudit(t testing.TB, db *gorm.DB, p ListAuditParams) []string {
+func readAllAudit(t testing.TB, db Executor, p ListAuditParams) []string {
 	t.Helper()
 	var ids []string
 	for pages := 0; ; pages++ {
@@ -58,7 +57,7 @@ func readAllAudit(t testing.TB, db *gorm.DB, p ListAuditParams) []string {
 // assertListAuditPagesNeverSkipOrRepeat pages through one job's ten entries,
 // seven of which share one created_at, three at a time in both orders: every
 // entry appears exactly once, in (created_at, id) order.
-func assertListAuditPagesNeverSkipOrRepeat(t *testing.T, db *gorm.DB) {
+func assertListAuditPagesNeverSkipOrRepeat(t *testing.T, db Executor) {
 	t.Helper()
 	// Ids out of insertion order, so the tie-break is id order and nothing else.
 	ids := []string{"e-07", "e-02", "e-09", "e-04", "e-01", "e-08", "e-03", "e-06", "e-10", "e-05"}
@@ -197,7 +196,7 @@ func TestListAuditReadsOneTargetOrTheWholeFeed(t *testing.T) {
 			Action: string(AuditRetried), ActorType: string(ActorSystem), Details: jsonText(`{}`),
 		}
 	}
-	require.NoError(t, db.CreateInBatches(&rows, 50).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(&rows, 50).Error)
 	assert.Len(t, read(ListAuditParams{TargetType: AuditTargetJob, TargetID: "bulk-job"}), 50, "a zero Limit reads 50")
 	assert.Len(t, read(ListAuditParams{TargetType: AuditTargetJob, TargetID: "bulk-job", Limit: -1}), 50)
 	assert.Len(t, read(ListAuditParams{TargetType: AuditTargetJob, TargetID: "bulk-job", Limit: 500}), MaxReadLimit,

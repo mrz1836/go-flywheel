@@ -9,23 +9,22 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // seedJob writes a jobs row directly through the unexported struct so read tests
 // control id/kind/state/parent without going through the producer path.
-func seedJob(t testing.TB, db *gorm.DB, row jobRow) {
+func seedJob(t testing.TB, db Executor, row jobRow) {
 	t.Helper()
 	if len(row.Args) == 0 {
 		row.Args = jsonText("{}")
 	}
-	require.NoError(t, db.Create(&row).Error)
+	require.NoError(t, gormOf(db).Create(&row).Error)
 }
 
 // seedRun writes a job_runs row directly for ListRuns ordering/cursor tests.
-func seedRun(t testing.TB, db *gorm.DB, row jobRunRow) {
+func seedRun(t testing.TB, db Executor, row jobRunRow) {
 	t.Helper()
-	require.NoError(t, db.Create(&row).Error)
+	require.NoError(t, gormOf(db).Create(&row).Error)
 }
 
 func TestFindJobHitReturnsView(t *testing.T) {
@@ -64,7 +63,7 @@ func TestFindJobSoftDeletedIsExcluded(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	seedJob(t, db, jobRow{ID: "job-del", Kind: "k", State: string(StateAvailable)})
-	require.NoError(t, db.Where("id = ?", "job-del").Delete(&jobRow{}).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", "job-del").Delete(&jobRow{}).Error)
 
 	_, err := FindJob(context.Background(), execOf(db), "job-del")
 	require.ErrorIs(t, err, ErrJobNotFound)
@@ -178,7 +177,7 @@ func TestListRunsPagesLegacyLocalZoneRows(t *testing.T) {
 			ID: l.id, JobID: "j", Attempt: l.attempt, ExecutorID: "e",
 			Outcome: string(OutcomeError), StartedAt: l.at, CreatedAt: l.at,
 		})
-		require.NoError(t, db.Exec(`UPDATE job_runs SET started_at = ?, created_at = ? WHERE id = ?`,
+		require.NoError(t, gormOf(db).Exec(`UPDATE job_runs SET started_at = ?, created_at = ? WHERE id = ?`,
 			l.text, l.text, l.id).Error)
 	}
 	newest := time.Date(2026, 3, 29, 1, 45, 0, 123_456_789, time.UTC)
@@ -282,7 +281,7 @@ func TestOverviewExcludesSoftDeleted(t *testing.T) {
 	db := newDB(t)
 	seedJob(t, db, jobRow{ID: "s1", Kind: "alpha", State: string(StateAvailable)})
 	seedJob(t, db, jobRow{ID: "s2", Kind: "alpha", State: string(StateAvailable)})
-	require.NoError(t, db.Where("id = ?", "s2").Delete(&jobRow{}).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", "s2").Delete(&jobRow{}).Error)
 
 	view, err := Overview(context.Background(), execOf(db), OverviewParams{})
 	require.NoError(t, err)
@@ -359,7 +358,7 @@ func TestListJobsExcludesSoftDeleted(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	seedJob(t, db, jobRow{ID: "ljd", Kind: "k", State: string(StateAvailable)})
-	require.NoError(t, db.Where("id = ?", "ljd").Delete(&jobRow{}).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", "ljd").Delete(&jobRow{}).Error)
 
 	got, err := ListJobs(context.Background(), execOf(db), ListJobsParams{})
 	require.NoError(t, err)
@@ -406,7 +405,7 @@ func fullJobRow() jobRow {
 // ListJobs, and ListFinished each return exactly jobViewFromRow of the same row
 // read with SELECT *. It is shared by the SQLite and (integration) PostgreSQL
 // suites, whose jsonb and timestamptz scans differ.
-func assertJobViewProjectionIsComplete(t *testing.T, db *gorm.DB) {
+func assertJobViewProjectionIsComplete(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	fixture := fullJobRow()
@@ -421,7 +420,7 @@ func assertJobViewProjectionIsComplete(t *testing.T, db *gorm.DB) {
 	seedJob(t, db, fixture)
 
 	var full jobRow
-	require.NoError(t, db.Where("id = ?", fixture.ID).First(&full).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", fixture.ID).First(&full).Error)
 	want := jobViewFromRow(full)
 	require.Equal(t, []string{"a", "b"}, want.Tags, "the fixture round-trips")
 
@@ -451,7 +450,7 @@ func TestJobViewReadsNeverLoadArgs(t *testing.T) {
 	seedJob(t, db, fullJobRow())
 	ctx := context.Background()
 
-	reads := captureSQL(t, db, func(db *gorm.DB) {
+	reads := captureSQL(t, db, func(db Executor) {
 		_, err := FindJob(ctx, execOf(db), "job-full")
 		require.NoError(t, err)
 		_, err = ListJobs(ctx, execOf(db), ListJobsParams{})

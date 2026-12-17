@@ -22,12 +22,12 @@ func TestInstallIndexesLeavesAForeignIndexAlonePostgres(t *testing.T) {
 
 	// A foreign index on a runtime table: the runtime does not own it, so the
 	// installer must leave it strictly alone.
-	require.NoError(t, db.Exec(
+	require.NoError(t, gormOf(db).Exec(
 		`CREATE INDEX IF NOT EXISTS jobs_parent ON jobs (parent_job_id) WHERE parent_job_id IS NOT NULL`,
 	).Error)
 
 	var before int64
-	require.NoError(t, db.Raw(
+	require.NoError(t, gormOf(db).Raw(
 		`SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'jobs_parent'`,
 	).Scan(&before).Error)
 	require.EqualValues(t, 1, before, "precondition: the foreign index is present")
@@ -35,10 +35,10 @@ func TestInstallIndexesLeavesAForeignIndexAlonePostgres(t *testing.T) {
 	require.NoError(t, InstallIndexes(ctx, execOf(db)), "a foreign index is left alone, not an error")
 
 	var after, covering int64
-	require.NoError(t, db.Raw(
+	require.NoError(t, gormOf(db).Raw(
 		`SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'jobs_parent'`,
 	).Scan(&after).Error)
-	require.NoError(t, db.Raw(
+	require.NoError(t, gormOf(db).Raw(
 		`SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'jobs_parent_state'`,
 	).Scan(&covering).Error)
 	assert.EqualValues(t, 1, after, "the foreign index survives on PostgreSQL")

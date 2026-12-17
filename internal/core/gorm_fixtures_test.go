@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -151,9 +152,10 @@ func (n *jobNodeRow) BeforeCreate(*gorm.DB) error {
 
 // softDeleteJobAt marks job id deleted at at, as a host retiring a job does:
 // the row stays, with deleted_at set, and the runtime leaves it out.
-func softDeleteJobAt(t testing.TB, db *gorm.DB, id string, at time.Time) {
+func softDeleteJobAt(t testing.TB, db Executor, id string, at time.Time) {
 	t.Helper()
-	require.NoError(t, db.Exec(`UPDATE jobs SET deleted_at = ? WHERE id = ?`, at, id).Error)
+	_, err := db.Exec(context.Background(), `UPDATE jobs SET deleted_at = $1 WHERE id = $2`, at, id)
+	require.NoError(t, err)
 }
 
 // openGORM opens a GORM handle for these tests, with the soft delete of a job

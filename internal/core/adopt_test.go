@@ -10,12 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // The statements the adoption tests look for in what a Migrate sent.
@@ -58,7 +55,7 @@ func TestAdoptReportsIncompatibleDifferences(t *testing.T) {
 				}
 			}
 		}
-		require.NoError(t, db.Exec(createTableDDL(DialectSQLite, table, gapTypes(DialectSQLite, nil))).Error)
+		require.NoError(t, gormOf(db).Exec(createTableDDL(DialectSQLite, table, gapTypes(DialectSQLite, nil))).Error)
 	}
 	log.take()
 
@@ -85,10 +82,10 @@ func TestAdoptionConvergesAfterAPartialRun(t *testing.T) {
 	for _, name := range []string{"kind", "queue", "superseded"} {
 		c, ok := runs.column(name)
 		require.True(t, ok)
-		require.NoError(t, db.Exec(addColumnDDL(DialectSQLite, "job_runs", c)).Error)
+		require.NoError(t, gormOf(db).Exec(addColumnDDL(DialectSQLite, "job_runs", c)).Error)
 	}
 	finishes, _ := want.table("job_run_finishes")
-	require.NoError(t, db.Exec(createTableDDL(DialectSQLite, finishes, gapTypes(DialectSQLite, nil))).Error)
+	require.NoError(t, gormOf(db).Exec(createTableDDL(DialectSQLite, finishes, gapTypes(DialectSQLite, nil))).Error)
 
 	require.NoError(t, Migrate(execOf(db)))
 	version, err := SchemaVersion(ctx, execOf(db))
@@ -114,17 +111,10 @@ func TestMigrateFastPathIsReadOnly(t *testing.T) {
 func TestMigrateWhileRunnerDrainsSQLite(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	open := func() *gorm.DB {
+	open := func() *testDB {
 		dsn := "file:" + dir + "/flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)" +
 			"&_pragma=synchronous(NORMAL)&_txlock=immediate"
-		db, err := openGORM(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			if sqlDB, err := db.DB(); err == nil {
-				_ = sqlDB.Close()
-			}
-		})
-		return db
+		return openTestDB(t, "sqlite", dsn)
 	}
 	runnerDB, migrateDB := open(), open()
 	ctx := t.Context()
@@ -169,7 +159,7 @@ func TestMigrateWhileRunnerDrainsSQLite(t *testing.T) {
 		assert.Equal(t, 1, n, "job %s ran once", id)
 	}
 	var recorded []int
-	require.NoError(t, runnerDB.Raw(`SELECT version FROM job_schema_migrations`).Scan(&recorded).Error)
+	require.NoError(t, gormOf(runnerDB).Raw(`SELECT version FROM job_schema_migrations`).Scan(&recorded).Error)
 	assert.Equal(t, []int{1}, recorded, "the version is recorded once")
 }
 
@@ -190,7 +180,7 @@ func TestSchemaVersion(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, len(files), version)
 
-	require.NoError(t, db.Exec(`INSERT INTO job_schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`,
+	require.NoError(t, gormOf(db).Exec(`INSERT INTO job_schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`,
 		9999, "9999_a_later_release.sql", strings.Repeat("0", 64), time.Now().UTC()).Error)
 	version, err = SchemaVersion(ctx, execOf(db))
 	require.NoError(t, err)
@@ -204,7 +194,7 @@ func TestSchemaVersion(t *testing.T) {
 // Migrate did: the tables AutoMigrate built over the row structs, frozen in
 // testdata, then the storage parameters and the index set. It has every table
 // and column and no job_schema_migrations.
-func installEarlierReleaseByAutoMigrate(t *testing.T, db *gorm.DB) {
+func installEarlierReleaseByAutoMigrate(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := t.Context()
 	installFrozenTables(t, db, "automigrate")
@@ -217,7 +207,7 @@ func installEarlierReleaseByAutoMigrate(t *testing.T, db *gorm.DB) {
 // anything are the version table's creation and its row, together in one
 // transaction; version 1 is recorded with its checksum; the catalog equals that
 // of files, a database the schema files built; and the rows are as they were.
-func assertAdoptAutoMigrateDatabase(t *testing.T, db *gorm.DB, log *boundLog, files *gorm.DB, d Dialect) {
+func assertAdoptAutoMigrateDatabase(t *testing.T, db Executor, log *boundLog, files Executor, d Dialect) {
 	t.Helper()
 	ctx := t.Context()
 	installEarlierReleaseByAutoMigrate(t, db)
@@ -257,7 +247,7 @@ func assertAdoptAutoMigrateDatabase(t *testing.T, db *gorm.DB, log *boundLog, fi
 // equal the first expected catalog's and those of documented, the same release's
 // schema upgraded by the guide's DDL, column order aside; and the history reads
 // back and the schedule fires.
-func assertAdoptOlderReleaseDatabase(t *testing.T, db, documented *gorm.DB, dialect string) {
+func assertAdoptOlderReleaseDatabase(t *testing.T, db, documented Executor, dialect string) {
 	t.Helper()
 	ctx := t.Context()
 	d := Dialect(dialect)
@@ -311,7 +301,7 @@ func assertAdoptOlderReleaseDatabase(t *testing.T, db, documented *gorm.DB, dial
 
 	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db)})
 	require.NoError(t, s.checkSchema(ctx))
-	fired, err := s.Tick(clockCtx(ctx, models.NewFixedClock(due.Add(time.Second))))
+	fired, err := s.Tick(clockCtx(ctx, clock.NewFixedClock(due.Add(time.Second))))
 	require.NoError(t, err)
 	assert.Equal(t, 1, fired, "the schedule an older release wrote fires")
 	assertFireRemembered(t, db, "legacy-schedule", "legacy.periodic")
@@ -320,7 +310,7 @@ func assertAdoptOlderReleaseDatabase(t *testing.T, db, documented *gorm.DB, dial
 // assertMigrateRefuses runs Migrate on db and requires it to fail with a
 // *SchemaIncompatibleError naming exactly want, having sent no statement that
 // changes anything.
-func assertMigrateRefuses(t *testing.T, db *gorm.DB, log *boundLog, want []SchemaDrift) {
+func assertMigrateRefuses(t *testing.T, db Executor, log *boundLog, want []SchemaDrift) {
 	t.Helper()
 	err := Migrate(execOf(db))
 	require.ErrorIs(t, err, ErrSchemaIncompatible)
@@ -337,7 +327,7 @@ func assertMigrateRefuses(t *testing.T, db *gorm.DB, log *boundLog, want []Schem
 // reach log, then migrates it again and requires the second run to be reads
 // only: no DDL, no write, no transaction, and none of the zero-row SELECT *
 // probes the column check once sent per table.
-func assertMigrateFastPathIsReadOnly(t *testing.T, db *gorm.DB, log *boundLog) {
+func assertMigrateFastPathIsReadOnly(t *testing.T, db Executor, log *boundLog) {
 	t.Helper()
 	require.NoError(t, Migrate(execOf(db)))
 	log.take()
@@ -355,12 +345,12 @@ func assertMigrateFastPathIsReadOnly(t *testing.T, db *gorm.DB, log *boundLog) {
 
 // tableSnapshot reads every row of the tables an earlier release's history
 // lives in, as maps, in id order.
-func tableSnapshot(t *testing.T, db *gorm.DB) map[string][]map[string]any {
+func tableSnapshot(t *testing.T, db Executor) map[string][]map[string]any {
 	t.Helper()
 	out := map[string][]map[string]any{}
 	for _, table := range []string{"jobs", "job_runs"} {
 		var rows []map[string]any
-		require.NoError(t, db.Raw(`SELECT * FROM `+table+` ORDER BY id`).Scan(&rows).Error)
+		require.NoError(t, gormOf(db).Raw(`SELECT * FROM `+table+` ORDER BY id`).Scan(&rows).Error)
 		require.NotEmpty(t, rows, "%s holds rows", table)
 		out[table] = rows
 	}

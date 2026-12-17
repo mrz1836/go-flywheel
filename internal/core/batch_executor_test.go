@@ -12,7 +12,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 func TestInsertManyJoinsCallerTransaction(t *testing.T) {
@@ -70,11 +69,11 @@ func TestInsertManyKeyedChunkIsOneStatement(t *testing.T) {
 	_, err := Enqueue(ctx, c, "pre", []byte(`{}`), InsertOpts{UniqueKey: "held"})
 	require.NoError(t, err)
 
-	tx := db.Begin()
-	require.NoError(t, tx.Error)
-	defer func() { _ = tx.Rollback() }()
-	pool := &countingConnPool{Tx: tx.Statement.ConnPool.(*sql.Tx)}
-	tx.Statement.ConnPool = pool
+	tx := gormOf(db).Begin()
+	require.NoError(t, gormOf(tx).Error)
+	defer func() { _ = gormOf(tx).Rollback() }()
+	pool := &countingConnPool{Tx: gormOf(tx).Statement.ConnPool.(*sql.Tx)}
+	gormOf(tx).Statement.ConnPool = pool
 
 	for _, step := range []struct {
 		what  string
@@ -160,7 +159,7 @@ func (t *recordedTx) Rollback(ctx context.Context) error {
 func TestInsertManyOnAPoolExecutorCommitsEachChunk(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	pool := &beginRecorder{Executor: WrapSQL(sqlDB)}
 
@@ -180,7 +179,7 @@ func TestWrapSQLBeginsOnAPoolOnly(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 
 	pool, ok := WrapSQL(sqlDB).(Beginner)
@@ -269,7 +268,7 @@ func chunkSizeMixWant(n int, skip bool) []string {
 // assertInsertManyResultIsTheSameAtEveryChunkSize runs chunkSizeMix at one row
 // per chunk, the default, and above the maximum (clamped), with and without
 // SkipDuplicates, and checks every run reports the same per-row outcome.
-func assertInsertManyResultIsTheSameAtEveryChunkSize(t *testing.T, dialect Dialect, open func(t *testing.T) *gorm.DB) {
+func assertInsertManyResultIsTheSameAtEveryChunkSize(t *testing.T, dialect Dialect, open func(t *testing.T) *testDB) {
 	t.Helper()
 	ctx := context.Background()
 	def, hardMax := defaultSQLiteChunk, maxSQLiteChunk
@@ -290,7 +289,7 @@ func assertInsertManyResultIsTheSameAtEveryChunkSize(t *testing.T, dialect Diale
 					require.NoError(t, err)
 					label[id] = name
 				}
-				require.NoError(t, db.Where("unique_key = ?", "deleted").Delete(&jobRow{}).Error)
+				require.NoError(t, gormOf(db).Where("unique_key = ?", "deleted").Delete(&jobRow{}).Error)
 
 				res, err := InsertMany(ctx, c, chunkSizeMix(n), BatchOpts{ChunkSize: size, SkipDuplicates: skip})
 				require.NoError(t, err)
@@ -330,5 +329,5 @@ func assertInsertManyResultIsTheSameAtEveryChunkSize(t *testing.T, dialect Diale
 
 func TestInsertManyResultIsTheSameAtEveryChunkSize(t *testing.T) {
 	t.Parallel()
-	assertInsertManyResultIsTheSameAtEveryChunkSize(t, DialectSQLite, func(t *testing.T) *gorm.DB { return newDB(t) })
+	assertInsertManyResultIsTheSameAtEveryChunkSize(t, DialectSQLite, func(t *testing.T) *testDB { return newDB(t) })
 }

@@ -5,10 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // inspectT0 anchors the live-read tests.
@@ -18,10 +17,10 @@ var inspectT0 = time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
 
 // seedRunningJob writes a running job and, when startedAgo is non-negative, the
 // stub of its current attempt started that long before inspectT0.
-func seedRunning(t *testing.T, db *gorm.DB, id, kind, queue string, startedAgo, leaseLeft time.Duration) {
+func seedRunning(t *testing.T, db Executor, id, kind, queue string, startedAgo, leaseLeft time.Duration) {
 	t.Helper()
 	leased := inspectT0.Add(leaseLeft)
-	token := models.NewID()
+	token := ids.NewID()
 	seedJob(t, db, jobRow{
 		ID: id, Kind: kind, Queue: queue, State: string(StateRunning), Attempt: 2, MaxAttempts: 5,
 		LeasedUntil: &leased, LeaseToken: &token, CreatedAt: inspectT0.Add(-time.Hour),
@@ -176,21 +175,21 @@ func inspectSuite(t *testing.T, open dbOpener) {
 	t.Run("ListJobs pages by id with a queue filter", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
-		var ids []string
+		var jobIDs []string
 		for i := range 5 {
-			id := models.NewID()
-			ids = append(ids, id)
+			id := ids.NewID()
+			jobIDs = append(jobIDs, id)
 			seedJob(t, db, jobRow{ID: id, Kind: "k", Queue: []string{"a", "b"}[i%2], State: string(StateAvailable)})
 		}
 		page, err := ListJobs(context.Background(), execOf(db), ListJobsParams{Limit: 2})
 		require.NoError(t, err)
-		assert.Equal(t, []string{ids[4], ids[3]}, viewIDs(page), "newest id first")
-		next, err := ListJobs(context.Background(), execOf(db), ListJobsParams{Limit: 2, BeforeID: ids[3]})
+		assert.Equal(t, []string{jobIDs[4], jobIDs[3]}, viewIDs(page), "newest id first")
+		next, err := ListJobs(context.Background(), execOf(db), ListJobsParams{Limit: 2, BeforeID: jobIDs[3]})
 		require.NoError(t, err)
-		assert.Equal(t, []string{ids[2], ids[1]}, viewIDs(next))
+		assert.Equal(t, []string{jobIDs[2], jobIDs[1]}, viewIDs(next))
 		qa, err := ListJobs(context.Background(), execOf(db), ListJobsParams{Queue: "a"})
 		require.NoError(t, err)
-		assert.Equal(t, []string{ids[4], ids[2], ids[0]}, viewIDs(qa))
+		assert.Equal(t, []string{jobIDs[4], jobIDs[2], jobIDs[0]}, viewIDs(qa))
 		assert.Equal(t, "a", qa[0].Queue)
 		assert.Equal(t, []string{}, qa[0].Tags, "tags decode to an empty list, never null")
 	})
@@ -356,7 +355,7 @@ func TestBaselinesMemoTracksTheWatermark(t *testing.T) {
 	assert.EqualValues(t, 251, moved[0].Samples)
 
 	// A rebuild rewrites hours under an unchanged watermark, and clears the memo.
-	require.NoError(t, db.Where("id = ?", "memo-first").Delete(&jobRunRow{}).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", "memo-first").Delete(&jobRunRow{}).Error)
 	_, err = RebuildStats(fixedClockCtx(rollupBase.Add(4*time.Hour)), execOf(db),
 		RebuildOpts{From: rollupBase, To: rollupBase.Add(time.Hour), Force: true})
 	require.NoError(t, err)

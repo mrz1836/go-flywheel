@@ -6,19 +6,18 @@ import (
 	"context"
 	"testing"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // driftRuntimeIndexPG drops a runtime index and recreates it under the same name
 // with a wrong definition, so InspectIndexes sees exactly one drift on an
 // otherwise-migrated schema.
-func driftRuntimeIndexPG(t *testing.T, db *gorm.DB, name, wrongDDL string) {
+func driftRuntimeIndexPG(t *testing.T, db Executor, name, wrongDDL string) {
 	t.Helper()
-	require.NoError(t, db.Exec(`DROP INDEX `+name).Error, "drop the correct %q", name)
-	require.NoError(t, db.Exec(wrongDDL).Error, "install a drifted %q", name)
+	require.NoError(t, gormOf(db).Exec(`DROP INDEX `+name).Error, "drop the correct %q", name)
+	require.NoError(t, gormOf(db).Exec(wrongDDL).Error, "install a drifted %q", name)
 }
 
 // TestInstallIndexesReportsDriftByDefaultPostgres is the PostgreSQL half of the
@@ -80,10 +79,10 @@ func TestReconcileKeepsAUniqueIndexEnforcingPostgres(t *testing.T) {
 
 	// The rebuilt index still rejects a duplicate unique_key.
 	uk := "reconcile-idempotency-probe"
-	first := newJobRowWithUniqueKey(models.NewID(), &uk)
-	require.NoError(t, db.Create(&first).Error, "the first enqueue always succeeds")
+	first := newJobRowWithUniqueKey(ids.NewID(), &uk)
+	require.NoError(t, gormOf(db).Create(&first).Error, "the first enqueue always succeeds")
 	dup := uk
-	second := newJobRowWithUniqueKey(models.NewID(), &dup)
-	require.Error(t, db.Create(&second).Error,
+	second := newJobRowWithUniqueKey(ids.NewID(), &dup)
+	require.Error(t, gormOf(db).Create(&second).Error,
 		"the reconciled jobs_unique_key must still reject a duplicate")
 }

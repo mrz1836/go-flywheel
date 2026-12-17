@@ -12,7 +12,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // The cooperative-cancel tests run a real Runner against a real database, with a
@@ -31,7 +30,7 @@ const (
 // connection while the test writes on another, which the shared-cache fixture
 // turns into an intermittent "database is locked" (see
 // TestLeaseHeartbeatStopsOnClaimLoss).
-func walFileOpener(t *testing.T) *gorm.DB {
+func walFileOpener(t *testing.T) *testDB {
 	t.Helper()
 	return newWALFileDB(t)
 }
@@ -212,7 +211,7 @@ type stateReadProbe struct {
 	failNext atomic.Int64
 }
 
-func probeStateReads(t *testing.T, db *gorm.DB) *stateReadProbe {
+func probeStateReads(t *testing.T, db Executor) *stateReadProbe {
 	t.Helper()
 	p := &stateReadProbe{}
 	hookStatements(t, db, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
@@ -239,7 +238,7 @@ func probeStateReads(t *testing.T, db *gorm.DB) *stateReadProbe {
 // coopRunner builds a Runner over db and d with the cooperative-cancel tests'
 // heartbeat and lease.
 func coopRunner(
-	t *testing.T, db *gorm.DB, d Driver, reg *Registry, cooperative bool, obs Observer, logs slog.Handler,
+	t *testing.T, db Executor, d Driver, reg *Registry, cooperative bool, obs Observer, logs slog.Handler,
 	mutators ...func(*RunnerConfig),
 ) *Runner {
 	t.Helper()
@@ -303,7 +302,7 @@ func (cd *coopDispatch) wait(t *testing.T) {
 
 // coopAttempt is one running attempt of a test.coop job.
 type coopAttempt struct {
-	db       *gorm.DB
+	db       Executor
 	driver   *gatedRenewDriver
 	worker   *coopWorker[coopArgs]
 	probe    *stateReadProbe
@@ -316,7 +315,7 @@ type coopAttempt struct {
 // startCoopAttempt enqueues one test.coop job on db and dispatches it on a Runner
 // with or without CooperativeCancel, returning once the worker is running.
 func startCoopAttempt(
-	t *testing.T, db *gorm.DB, cooperative bool, w *coopWorker[coopArgs], opts InsertOpts,
+	t *testing.T, db Executor, cooperative bool, w *coopWorker[coopArgs], opts InsertOpts,
 	mutators ...func(*RunnerConfig),
 ) *coopAttempt {
 	t.Helper()
@@ -592,7 +591,7 @@ func TestAReclaimNeverCancelsTheWorker(t *testing.T) {
 // behaves as it always has: a cancel takes the attempt's claim, renewal stops,
 // nothing reads the job's state, and the worker runs to its end, its result
 // recorded superseded.
-func withoutCooperativeCancelSuite(t *testing.T, db *gorm.DB) {
+func withoutCooperativeCancelSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	w := newCoopWorker[coopArgs]("test.coop")
@@ -650,7 +649,7 @@ func TestNewRunnerRefusesCooperativeCancelWithoutAHeartbeat(t *testing.T) {
 // cancel still waiting on a running attempt is a cancelled job whose run at the
 // job's attempt still reads outcome started. Once that attempt returns, its run
 // is finished and superseded, and the cancel waits on nothing.
-func assertCancelWaiting(t *testing.T, db *gorm.DB, jobID string, waiting bool) {
+func assertCancelWaiting(t *testing.T, db Executor, jobID string, waiting bool) {
 	t.Helper()
 	ctx := context.Background()
 	job, err := FindJob(ctx, execOf(db), jobID)
@@ -724,7 +723,7 @@ func TestACancelWaitingOnARunningAttemptIsVisible(t *testing.T) {
 // generation, under a cooperative Runner. The cancel fires the parent's barrier;
 // the worker stops and its attempt finalizes as cancelled, superseded, and fires
 // nothing more.
-func cooperativeCancelBarrierSuite(t *testing.T, db *gorm.DB) {
+func cooperativeCancelBarrierSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	d := newGatedRenewDriver(driverForTest(t, db))

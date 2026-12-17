@@ -9,14 +9,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // postgresOpener is the PostgreSQL dbOpener.
-func postgresOpener(t *testing.T) *gorm.DB {
+func postgresOpener(t *testing.T) *testDB {
 	t.Helper()
 	return NewPostgresIsolatedDB(t)
 }
@@ -53,7 +52,7 @@ func TestConcurrentRollupsConvergePostgres(t *testing.T) {
 	// Mint ids once, so the two databases hold identical rows — the slowest-run
 	// id included.
 	for i := range runs {
-		runs[i].ID, runs[i].JobID = models.NewID(), models.NewID()
+		runs[i].ID, runs[i].JobID = ids.NewID(), ids.NewID()
 	}
 	now := rollupBase.Add(26 * time.Hour)
 

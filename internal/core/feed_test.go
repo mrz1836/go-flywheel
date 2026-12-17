@@ -7,10 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // feedNow is the feed fixture's clock: every finish is placed against it.
@@ -20,7 +19,7 @@ var feedNow = time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 
 // feedCtx returns a context whose clock reads at.
 func feedCtx(at time.Time) context.Context {
-	return models.WithClock(context.Background(), models.NewFixedClock(at))
+	return clock.WithClock(context.Background(), clock.NewFixedClock(at))
 }
 
 // feedRun is a successful run of kind, with the run id id, finishing at at.
@@ -40,10 +39,10 @@ func feedRunIDs(page RunFinishPage) []string {
 }
 
 // runJobID reads the job id a seeded run belongs to.
-func runJobID(t *testing.T, db *gorm.DB, runID string) string {
+func runJobID(t *testing.T, db Executor, runID string) string {
 	t.Helper()
 	var jobID string
-	require.NoError(t, db.Model(&jobRunRow{}).Where("id = ?", runID).Pluck("job_id", &jobID).Error)
+	require.NoError(t, gormOf(db).Model(&jobRunRow{}).Where("id = ?", runID).Pluck("job_id", &jobID).Error)
 	require.NotEmpty(t, jobID)
 	return jobID
 }
@@ -221,7 +220,7 @@ func TestFinishFeedPassesEntriesWhoseRunIsGone(t *testing.T) {
 		feedRun("run-kept", "alpha", feedNow.Add(-25*time.Second)),
 		feedRun("run-gone-2", "alpha", feedNow.Add(-20*time.Second)),
 	})
-	require.NoError(t, db.Exec(`DELETE FROM job_runs WHERE id IN ?`, []string{"run-gone-1", "run-gone-2"}).Error)
+	require.NoError(t, gormOf(db).Exec(`DELETE FROM job_runs WHERE id IN ?`, []string{"run-gone-1", "run-gone-2"}).Error)
 
 	ctx := feedCtx(feedNow)
 	first, err := ListRunFinishes(ctx, execOf(db), ListRunFinishesParams{Since: feedNow.Add(-time.Hour)})

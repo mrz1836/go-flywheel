@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // adapterTx is one way a caller can hold a transaction (or a pool) the insert
@@ -34,34 +33,34 @@ type adapter struct {
 const domainTable = "domain_rows"
 
 // createDomainTable creates the caller's table on db.
-func createDomainTable(t *testing.T, db *gorm.DB) {
+func createDomainTable(t *testing.T, db Executor) {
 	t.Helper()
-	require.NoError(t, db.Exec("CREATE TABLE IF NOT EXISTS "+domainTable+" (id TEXT PRIMARY KEY)").Error)
+	require.NoError(t, gormOf(db).Exec("CREATE TABLE IF NOT EXISTS "+domainTable+" (id TEXT PRIMARY KEY)").Error)
 }
 
 // gormAdapter joins a GORM transaction through its wrapped connection (execOf).
-func gormAdapter(db *gorm.DB) adapter {
+func gormAdapter(db Executor) adapter {
 	return adapter{"gorm tx", func(t *testing.T) adapterTx {
-		tx := db.Begin()
-		require.NoError(t, tx.Error)
+		tx := gormOf(db).Begin()
+		require.NoError(t, gormOf(tx).Error)
 		return adapterTx{
 			opts:   InsertOpts{Exec: execOf(tx)},
 			batch:  BatchOpts{Exec: execOf(tx)},
 			seedDB: execOf(tx),
 			write: func(ctx context.Context, id string) error {
-				return tx.WithContext(ctx).Exec("INSERT INTO "+domainTable+" (id) VALUES (?)", id).Error
+				return gormOf(tx).WithContext(ctx).Exec("INSERT INTO "+domainTable+" (id) VALUES (?)", id).Error
 			},
-			commit:        func() error { return tx.Commit().Error },
-			rollback:      func() error { return tx.Rollback().Error },
+			commit:        func() error { return gormOf(tx).Commit().Error },
+			rollback:      func() error { return gormOf(tx).Rollback().Error },
 			transactional: true,
 		}
 	}}
 }
 
 // sqlAdapter joins a database/sql transaction through InsertOpts.Exec.
-func sqlAdapter(db *gorm.DB) adapter {
+func sqlAdapter(db Executor) adapter {
 	return adapter{"sql tx", func(t *testing.T) adapterTx {
-		sqlDB, err := db.DB()
+		sqlDB, err := gormOf(db).DB()
 		require.NoError(t, err)
 		tx, err := sqlDB.Begin()
 		require.NoError(t, err)
@@ -82,9 +81,9 @@ func sqlAdapter(db *gorm.DB) adapter {
 }
 
 // sqlPoolAdapter inserts through a *sql.DB, with no caller transaction.
-func sqlPoolAdapter(db *gorm.DB) adapter {
+func sqlPoolAdapter(db Executor) adapter {
 	return adapter{"sql pool", func(t *testing.T) adapterTx {
-		sqlDB, err := db.DB()
+		sqlDB, err := gormOf(db).DB()
 		require.NoError(t, err)
 		ex := WrapSQL(sqlDB)
 		return adapterTx{
@@ -110,16 +109,16 @@ func rebindFor(d Dialect, query string) string {
 }
 
 // countRows counts the rows of table on db.
-func countWhere(t *testing.T, db *gorm.DB, table, where string, args ...any) int64 {
+func countWhere(t *testing.T, db Executor, table, where string, args ...any) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Table(table).Where(where, args...).Count(&n).Error)
+	require.NoError(t, gormOf(db).Table(table).Where(where, args...).Count(&n).Error)
 	return n
 }
 
 // assertInsertJoinsCallerTransaction proves a job committed or rolled back with
 // the caller's own write, on every adapter.
-func assertInsertJoinsCallerTransaction(t *testing.T, db *gorm.DB, adapters []adapter) {
+func assertInsertJoinsCallerTransaction(t *testing.T, db Executor, adapters []adapter) {
 	t.Helper()
 	ctx := context.Background()
 	createDomainTable(t, db)
@@ -157,7 +156,7 @@ func assertInsertJoinsCallerTransaction(t *testing.T, db *gorm.DB, adapters []ad
 // assertCollisionIsIdenticalOnEveryAdapter proves a collision on each unique index
 // — a live holder and a soft-deleted one — names the holder and leaves the
 // caller's transaction usable, whichever adapter carries it.
-func assertCollisionIsIdenticalOnEveryAdapter(t *testing.T, db *gorm.DB, adapters []adapter) {
+func assertCollisionIsIdenticalOnEveryAdapter(t *testing.T, db Executor, adapters []adapter) {
 	t.Helper()
 	ctx := context.Background()
 	createDomainTable(t, db)
@@ -177,7 +176,7 @@ func assertCollisionIsIdenticalOnEveryAdapter(t *testing.T, db *gorm.DB, adapter
 					holder, err := Enqueue(ctx, c, "holder", []byte(`{}`), kc.opts(suffix))
 					require.NoError(t, err)
 					if softDeleted {
-						require.NoError(t, db.Delete(&jobRow{ID: holder}).Error)
+						require.NoError(t, gormOf(db).Delete(&jobRow{ID: holder}).Error)
 					}
 
 					tx := a.begin(t)
@@ -207,7 +206,7 @@ func kindItems(kind string, n int) []BatchItem {
 
 // assertInsertManyJoinsCallerTransaction proves a batch commits or rolls back
 // with the caller's own write, on every transactional adapter.
-func assertInsertManyJoinsCallerTransaction(t *testing.T, db *gorm.DB, adapters []adapter) {
+func assertInsertManyJoinsCallerTransaction(t *testing.T, db Executor, adapters []adapter) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -255,12 +254,12 @@ const hostRunsTable = "host_runs"
 // every transactional adapter: it reads its job's kind on that transaction, it
 // is a foreign-key target once the transaction commits, and a second run for the
 // same attempt still returns ErrRunAlreadyRecorded.
-func assertSeedRunOnExecutor(t *testing.T, db *gorm.DB, adapters []adapter) {
+func assertSeedRunOnExecutor(t *testing.T, db Executor, adapters []adapter) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	createDomainTable(t, db)
-	require.NoError(t, db.Exec("CREATE TABLE "+hostRunsTable+" (id TEXT PRIMARY KEY, job_run_id TEXT REFERENCES job_runs (id))").Error)
+	require.NoError(t, gormOf(db).Exec("CREATE TABLE "+hostRunsTable+" (id TEXT PRIMARY KEY, job_run_id TEXT REFERENCES job_runs (id))").Error)
 	c := NewClient(execOf(db))
 
 	for _, a := range adapters {
@@ -286,10 +285,10 @@ func assertSeedRunOnExecutor(t *testing.T, db *gorm.DB, adapters []adapter) {
 			run := readRun(t, db, runID)
 			assert.Equal(t, kind, run.Kind, "the run read its job, written earlier on the same transaction")
 			assert.EqualValues(t, 1, countWhere(t, db, "job_run_finishes", "run_id = ?", runID), "the finish entry committed with the run")
-			require.NoError(t, db.Exec("INSERT INTO "+hostRunsTable+" (id, job_run_id) VALUES (?, ?)", "host-"+a.name, runID).Error,
+			require.NoError(t, gormOf(db).Exec("INSERT INTO "+hostRunsTable+" (id, job_run_id) VALUES (?, ?)", "host-"+a.name, runID).Error,
 				"a later transaction references the committed run")
-			if db.Name() == "postgres" {
-				assert.Error(t, db.Exec("INSERT INTO "+hostRunsTable+" (id, job_run_id) VALUES (?, ?)", "dangling-"+a.name, "no-such-run").Error,
+			if gormOf(db).Name() == "postgres" {
+				assert.Error(t, gormOf(db).Exec("INSERT INTO "+hostRunsTable+" (id, job_run_id) VALUES (?, ?)", "dangling-"+a.name, "no-such-run").Error,
 					"the foreign key is real, so the reference above proves the run committed")
 			}
 

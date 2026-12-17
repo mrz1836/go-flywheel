@@ -10,7 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -111,14 +112,14 @@ var scheduleColumns = []SchemaDrift{
 // on db, one per call: the tables an older release built, as GORM's AutoMigrate
 // emitted them, captured once and frozen so no test needs AutoMigrate to build
 // them again. Each file's header says what produced it.
-func installFrozenTables(t *testing.T, db *gorm.DB, name string) {
+func installFrozenTables(t *testing.T, db Executor, name string) {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("testdata", "schema_"+name+"_"+db.Name()+".sql"))
+	raw, err := os.ReadFile(filepath.Join("testdata", "schema_"+name+"_"+gormOf(db).Name()+".sql"))
 	require.NoError(t, err)
 	stmts := splitStatements(string(raw))
 	require.NotEmpty(t, stmts)
 	for _, stmt := range stmts {
-		require.NoError(t, db.Exec(stmt).Error, "frozen statement:\n%s", stmt)
+		require.NoError(t, gormOf(db).Exec(stmt).Error, "frozen statement:\n%s", stmt)
 	}
 }
 
@@ -127,16 +128,16 @@ func installFrozenTables(t *testing.T, db *gorm.DB, name string) {
 // job_stats_hourly, job_runs without the analytics or progress columns,
 // job_periodics without paused_at, limiter_buckets without the overrides, no
 // job_run_logs), frozen in testdata, and its indexes.
-func installLegacySchema(t *testing.T, db *gorm.DB) {
+func installLegacySchema(t *testing.T, db Executor) {
 	t.Helper()
 	installFrozenTables(t, db, "legacy")
-	set, err := IndexSet(db.Name())
+	set, err := IndexSet(gormOf(db).Name())
 	require.NoError(t, err)
 	for _, idx := range set {
 		if slices.Contains(legacyIndexNames, idx.Name) {
 			continue
 		}
-		require.NoError(t, db.Exec(idx.DDL).Error, "legacy index %s", idx.Name)
+		require.NoError(t, gormOf(db).Exec(idx.DDL).Error, "legacy index %s", idx.Name)
 	}
 }
 
@@ -145,9 +146,9 @@ func installLegacySchema(t *testing.T, db *gorm.DB) {
 // previousReleaseTableNames, without previousReleaseColumns, and every index in
 // IndexSet but previousReleaseIndexNames. A released schema file never changes,
 // so its statements are as frozen as a captured fixture.
-func installPreviousReleaseSchema(t *testing.T, db *gorm.DB) {
+func installPreviousReleaseSchema(t *testing.T, db Executor) {
 	t.Helper()
-	files, err := schemaFiles(Dialect(db.Name()))
+	files, err := schemaFiles(Dialect(gormOf(db).Name()))
 	require.NoError(t, err)
 	for _, stmt := range splitStatements(files[0].sql) {
 		if slices.ContainsFunc(previousReleaseTableNames, func(table string) bool {
@@ -155,28 +156,28 @@ func installPreviousReleaseSchema(t *testing.T, db *gorm.DB) {
 		}) {
 			continue
 		}
-		require.NoError(t, db.Exec(stmt).Error, "baseline statement:\n%s", stmt)
+		require.NoError(t, gormOf(db).Exec(stmt).Error, "baseline statement:\n%s", stmt)
 	}
 	dropColumns(t, db, previousReleaseColumns...)
-	set, err := IndexSet(db.Name())
+	set, err := IndexSet(gormOf(db).Name())
 	require.NoError(t, err)
 	for _, idx := range set {
 		if slices.Contains(previousReleaseIndexNames, idx.Name) {
 			continue
 		}
-		require.NoError(t, db.Exec(idx.DDL).Error, "previous-release index %s", idx.Name)
+		require.NoError(t, gormOf(db).Exec(idx.DDL).Error, "previous-release index %s", idx.Name)
 	}
 }
 
 // writeLegacyPeriodic writes a schedule the way an older binary does: through
 // legacyJobPeriodicRow, which names no paused_at. It is an active every-minute
 // schedule due at nextRunAt.
-func writeLegacyPeriodic(t testing.TB, db *gorm.DB, slug, kind string, nextRunAt time.Time) {
+func writeLegacyPeriodic(t testing.TB, db Executor, slug, kind string, nextRunAt time.Time) {
 	t.Helper()
 	secs := 60
 	at := nextRunAt.Add(-time.Hour)
-	require.NoError(t, db.Create(&legacyJobPeriodicRow{
-		ID: models.NewID(), Slug: slug, Kind: kind, ArgsTemplate: jsonText("{}"), Queue: "periodic",
+	require.NoError(t, gormOf(db).Create(&legacyJobPeriodicRow{
+		ID: ids.NewID(), Slug: slug, Kind: kind, ArgsTemplate: jsonText("{}"), Queue: "periodic",
 		IntervalSeconds: &secs, NextRunAt: nextRunAt, IsActive: new(true), CreatedAt: at, UpdatedAt: at,
 	}).Error)
 }
@@ -184,10 +185,10 @@ func writeLegacyPeriodic(t testing.TB, db *gorm.DB, slug, kind string, nextRunAt
 // writeLegacyHistory writes what an old binary leaves behind: a finished job
 // and its run, in the given zone, with no analytics columns. It returns the job
 // id.
-func writeLegacyHistory(t *testing.T, db *gorm.DB, id, kind string, state JobState, at time.Time) string {
+func writeLegacyHistory(t *testing.T, db Executor, id, kind string, state JobState, at time.Time) string {
 	t.Helper()
 	finalized := at
-	require.NoError(t, db.Create(&jobRow{
+	require.NoError(t, gormOf(db).Create(&jobRow{
 		ID: id, Kind: kind, Queue: "legacy-q", Args: jsonText("{}"), State: string(state),
 		Attempt: 1, MaxAttempts: 1, CreatedAt: at.Add(-time.Minute), UpdatedAt: at,
 		ScheduledAt: at.Add(-time.Minute), FinalizedAt: &finalized,
@@ -197,7 +198,7 @@ func writeLegacyHistory(t *testing.T, db *gorm.DB, id, kind string, state JobSta
 		outcome = OutcomeError
 	}
 	dur := 1500
-	require.NoError(t, db.Create(&legacyJobRunRow{
+	require.NoError(t, gormOf(db).Create(&legacyJobRunRow{
 		ID: id + "-run", JobID: id, Attempt: 1, ExecutorID: "old-binary",
 		StartedAt: at.Add(-1500 * time.Millisecond), FinishedAt: &finalized, Outcome: string(outcome),
 		DurationMs: &dur, CreatedAt: at.Add(-1500 * time.Millisecond),
@@ -302,9 +303,9 @@ func TestSchedulerWithStatsFailsFastOnAnOutdatedSchema(t *testing.T) {
 // fingerprint column: every failed attempt's finalize writes it, so a Runner
 // against a schema without it stops before it claims anything, naming the
 // column and the fix. db carries the current schema; the suite drops the column.
-func runnerRefusesWithoutErrorFingerprintSuite(t *testing.T, db *gorm.DB) {
+func runnerRefusesWithoutErrorFingerprintSuite(t *testing.T, db Executor) {
 	t.Helper()
-	require.NoError(t, db.Exec("ALTER TABLE job_runs DROP COLUMN error_fingerprint").Error)
+	require.NoError(t, gormOf(db).Exec("ALTER TABLE job_runs DROP COLUMN error_fingerprint").Error)
 	ctx := context.Background()
 	id, err := Enqueue(ctx, NewClient(execOf(db)), "stats.write", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
@@ -327,11 +328,11 @@ func TestRunnerRefusesToStartWithoutTheErrorFingerprintColumn(t *testing.T) {
 // lease sweep writes job_runs, so it always needs the fingerprint column, and
 // with the rollup on it also needs the enqueue counts and the error groups the
 // rollup writes. db carries the current schema; the suite drops all three.
-func schedulerRefusesWithoutRollupTablesSuite(t *testing.T, db *gorm.DB) {
+func schedulerRefusesWithoutRollupTablesSuite(t *testing.T, db Executor) {
 	t.Helper()
-	require.NoError(t, db.Exec("ALTER TABLE job_runs DROP COLUMN error_fingerprint").Error)
-	require.NoError(t, db.Exec("ALTER TABLE job_stats_hourly DROP COLUMN enqueued").Error)
-	require.NoError(t, db.Exec("DROP TABLE job_error_groups_hourly").Error)
+	require.NoError(t, gormOf(db).Exec("ALTER TABLE job_runs DROP COLUMN error_fingerprint").Error)
+	require.NoError(t, gormOf(db).Exec("ALTER TABLE job_stats_hourly DROP COLUMN enqueued").Error)
+	require.NoError(t, gormOf(db).Exec("DROP TABLE job_error_groups_hourly").Error)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -364,7 +365,7 @@ func TestSchedulerRefusesToStartWithoutTheRollupsNewTables(t *testing.T) {
 func TestSchemaProbeIsNotAVerdictOnAnUnreachableDatabase(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	require.NoError(t, sqlDB.Close())
 
@@ -379,15 +380,15 @@ func TestSchemaProbeIsNotAVerdictOnAnUnreachableDatabase(t *testing.T) {
 // still readable, and an old binary still writing to it keeps working.
 func TestMigrateUpgradesALegacySchemaInPlace(t *testing.T) {
 	t.Parallel()
-	upgradeSuite(t, func(t *testing.T) *gorm.DB {
+	upgradeSuite(t, func(t *testing.T) *testDB {
 		t.Helper()
 		return newBareSQLite(t)
-	}, func(db *gorm.DB) error { return Migrate(execOf(db)) })
+	}, func(db Executor) error { return Migrate(execOf(db)) })
 }
 
 // upgradeSuite runs the upgrade path against one dialect: bare opens a database
 // with no schema, and migrate is the upgrade under test.
-func upgradeSuite(t *testing.T, bare func(*testing.T) *gorm.DB, migrate func(*gorm.DB) error) {
+func upgradeSuite(t *testing.T, bare func(*testing.T) *testDB, migrate func(Executor) error) {
 	t.Helper()
 	db := bare(t)
 	installLegacySchema(t, db)
@@ -410,7 +411,7 @@ func upgradeSuite(t *testing.T, bare func(*testing.T) *gorm.DB, migrate func(*go
 	assert.Empty(t, idx, "and every new index")
 
 	var legacy jobRunRow
-	require.NoError(t, db.Where("id = ?", "legacy-ok-run").First(&legacy).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", "legacy-ok-run").First(&legacy).Error)
 	assert.Empty(t, legacy.Kind, "history is not backfilled; it resolves on read")
 	assert.False(t, legacy.Superseded, "the new column's default applies to old rows")
 
@@ -437,7 +438,7 @@ func upgradeSuite(t *testing.T, bare func(*testing.T) *gorm.DB, migrate func(*go
 	// any analytics column. The defaults make it a valid row.
 	writeLegacyHistory(t, db, "legacy-late", "legacy.kind", StateSucceeded, at.Add(2*time.Minute))
 	var late jobRunRow
-	require.NoError(t, db.Where("id = ?", "legacy-late-run").First(&late).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", "legacy-late-run").First(&late).Error)
 	assert.Empty(t, late.Kind)
 	assert.False(t, late.Superseded)
 	n, err = BackfillRunFinishes(ctx, execOf(db))
@@ -458,11 +459,11 @@ func upgradeSuite(t *testing.T, bare func(*testing.T) *gorm.DB, migrate func(*go
 }
 
 // driverForTest selects the dialect's Driver.
-func driverForTest(t *testing.T, db *gorm.DB) Driver {
+func driverForTest(t *testing.T, db Executor) Driver {
 	t.Helper()
 	// No reclaim grace: these tests expire a lease and sweep at once.
 	opts := DriverOpts{ReclaimGrace: -1}
-	switch db.Name() {
+	switch gormOf(db).Name() {
 	case "postgres":
 		return NewPostgresDriverWithOptions(execOf(db), opts)
 	default:
@@ -488,7 +489,7 @@ func TestOldRowsAreAcceptedByTheNewSchemaDefaults(t *testing.T) {
 		&limiterBucketRow{}:  {"max_concurrent_override", "rate_override", "burst_override"},
 		&jobQueueRow{}:       {"max_concurrency"},
 	} {
-		stmt := &gorm.Statement{DB: db}
+		stmt := &gorm.Statement{DB: gormOf(db)}
 		require.NoError(t, stmt.Parse(model))
 		for _, col := range columns {
 			f := stmt.Schema.LookUpField(col)
@@ -513,5 +514,5 @@ func TestSchemaOutdatedErrorIsMatchable(t *testing.T) {
 // fixedClockCtx is a convenience for the stats tests: a background context
 // carrying a fixed clock at t.
 func fixedClockCtx(t time.Time) context.Context {
-	return clockCtx(context.Background(), models.NewFixedClock(t))
+	return clockCtx(context.Background(), clock.NewFixedClock(t))
 }

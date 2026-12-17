@@ -242,7 +242,7 @@ func TestMigrateAcceptsAVersionALaterReleaseApplied(t *testing.T) {
 // statement Migrate sent is the files' own, in a transaction, and nothing
 // added a table or column after them; each file is recorded with its checksum;
 // and a second Migrate sends no DDL and no write.
-func assertFreshInstallRecordsVersions(t *testing.T, db *gorm.DB, log *boundLog, d Dialect) {
+func assertFreshInstallRecordsVersions(t *testing.T, db Executor, log *boundLog, d Dialect) {
 	t.Helper()
 	files, err := schemaFiles(d)
 	require.NoError(t, err)
@@ -271,9 +271,9 @@ func assertFreshInstallRecordsVersions(t *testing.T, db *gorm.DB, log *boundLog,
 // assertSchemaVersions checks job_schema_migrations holds one row per schema
 // file: its version, its name, the SHA-256 of the embedded bytes, and a time
 // within [before, after].
-func assertSchemaVersions(t *testing.T, db *gorm.DB, d Dialect, files []schemaFile, before, after time.Time) {
+func assertSchemaVersions(t *testing.T, db Executor, d Dialect, files []schemaFile, before, after time.Time) {
 	t.Helper()
-	rows, err := db.Raw(`SELECT version, name, checksum, applied_at FROM job_schema_migrations ORDER BY version`).Rows()
+	rows, err := gormOf(db).Raw(`SELECT version, name, checksum, applied_at FROM job_schema_migrations ORDER BY version`).Rows()
 	require.NoError(t, err)
 	defer func() { _ = rows.Close() }()
 	i := 0
@@ -300,12 +300,12 @@ func assertSchemaVersions(t *testing.T, db *gorm.DB, d Dialect, files []schemaFi
 // assertMigrateRefusesAnEditedAppliedFile migrates db, records a different
 // checksum for the first file, as if the file had been edited after it was
 // applied, and checks the next Migrate fails naming it before it sends any DDL.
-func assertMigrateRefusesAnEditedAppliedFile(t *testing.T, db *gorm.DB, log *boundLog, d Dialect) {
+func assertMigrateRefusesAnEditedAppliedFile(t *testing.T, db Executor, log *boundLog, d Dialect) {
 	t.Helper()
 	require.NoError(t, Migrate(execOf(db)))
 	files, err := schemaFiles(d)
 	require.NoError(t, err)
-	require.NoError(t, db.Exec(`UPDATE job_schema_migrations SET checksum = ? WHERE version = 1`, "0123abcd").Error)
+	require.NoError(t, gormOf(db).Exec(`UPDATE job_schema_migrations SET checksum = ? WHERE version = 1`, "0123abcd").Error)
 	log.take()
 
 	err = Migrate(execOf(db))
@@ -320,10 +320,10 @@ func assertMigrateRefusesAnEditedAppliedFile(t *testing.T, db *gorm.DB, log *bou
 // succeeds without a write: under the additive rule a newer schema is a
 // superset of this release's, and an older binary starting during a rolling
 // deploy must not crash-loop on it.
-func assertMigrateAcceptsALaterVersion(t *testing.T, db *gorm.DB, log *boundLog) {
+func assertMigrateAcceptsALaterVersion(t *testing.T, db Executor, log *boundLog) {
 	t.Helper()
 	require.NoError(t, Migrate(execOf(db)))
-	require.NoError(t, db.Exec(`INSERT INTO job_schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`,
+	require.NoError(t, gormOf(db).Exec(`INSERT INTO job_schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`,
 		9999, "9999_a_later_release.sql", strings.Repeat("0", 64), time.Now().UTC()).Error)
 	log.take()
 
@@ -332,7 +332,7 @@ func assertMigrateAcceptsALaterVersion(t *testing.T, db *gorm.DB, log *boundLog)
 }
 
 // bridgeOf is bridgeGORM for a test: the executor over db's pool.
-func bridgeOf(t *testing.T, db *gorm.DB) Executor {
+func bridgeOf(t *testing.T, db Executor) Executor {
 	t.Helper()
 	ex := execOf(db)
 	return ex
@@ -370,15 +370,15 @@ func queriesOf(statements []boundStatement) []string {
 // recordedSQLite opens a bare SQLite database whose statements all reach the
 // returned log: those on its pool, and those on every transaction GORM begins
 // from it.
-func recordedSQLite(t *testing.T) (*gorm.DB, *boundLog) {
+func recordedSQLite(t *testing.T) (Executor, *boundLog) {
 	t.Helper()
 	db := newBareSQLite(t)
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	log := &boundLog{}
-	recorded := db.Session(&gorm.Session{})
-	recorded.Statement.ConnPool = &recordingConnPool{boundConnPool: boundConnPool{DB: sqlDB, log: log}}
-	return recorded, log
+	recorded := gormOf(db).Session(&gorm.Session{})
+	gormOf(recorded).Statement.ConnPool = &recordingConnPool{boundConnPool: boundConnPool{DB: sqlDB, log: log}}
+	return execOf(recorded), log
 }
 
 // recordingConnPool is a boundConnPool whose transactions are logged too. Its

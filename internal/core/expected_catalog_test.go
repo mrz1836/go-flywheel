@@ -12,7 +12,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestExpectedCatalogsMatchTheSchemaFiles is the SQLite half of the proof that
@@ -37,7 +36,7 @@ func TestCatalogDDLRebuildsTheBaseline(t *testing.T) {
 // reduceCatalog, an independent reader. It also requires readTableColumns, the
 // reader the runtime uses, to read the same, and exactly one catalog per schema
 // file. With FLYWHEEL_UPDATE_GOLDEN set it writes the catalogs instead.
-func assertExpectedCatalogsMatchTheSchemaFiles(t *testing.T, db *gorm.DB, d Dialect) {
+func assertExpectedCatalogsMatchTheSchemaFiles(t *testing.T, db Executor, d Dialect) {
 	t.Helper()
 	ctx := t.Context()
 	files, err := schemaFiles(d)
@@ -97,7 +96,7 @@ func assertExpectedCatalogsMatchTheSchemaFiles(t *testing.T, db *gorm.DB, d Dial
 // generated from createTableDDL over the first expected catalog, then requires
 // the two full catalogs to be equal: the statements adoption uses to add a
 // missing table build exactly what the schema files build.
-func assertCatalogDDLRebuildsTheBaseline(t *testing.T, files, generated *gorm.DB) {
+func assertCatalogDDLRebuildsTheBaseline(t *testing.T, files, generated Executor) {
 	t.Helper()
 	ctx := t.Context()
 	filesEx, generatedEx := bridgeOf(t, files), bridgeOf(t, generated)

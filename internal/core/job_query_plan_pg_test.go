@@ -9,7 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // seedQueryShapesPG writes n jobs across the shapes the query's indexes serve, in
@@ -18,9 +17,9 @@ import (
 // with fifty children each. One kind (plan.rare), one queue (q-rare), and one
 // state (paused) each hold a hundredth of the jobs. Ids are UUIDv7-shaped, one
 // second apart from base, so a created window is a range of them.
-func seedQueryShapesPG(t *testing.T, db *gorm.DB, base time.Time, n int) {
+func seedQueryShapesPG(t *testing.T, db Executor, base time.Time, n int) {
 	t.Helper()
-	require.NoError(t, db.Exec(`
+	require.NoError(t, gormOf(db).Exec(`
 		WITH s AS (
 			SELECT g,
 			       CASE WHEN g % 100 = 3 THEN 'paused'
@@ -61,21 +60,21 @@ func TestQueryJobsShapesReachTheirIndexesPostgres(t *testing.T) {
 	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: set}))
 	base := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	seedQueryShapesPG(t, db, base, 5_000)
-	require.NoError(t, db.Exec(`ANALYZE jobs; ANALYZE job_runs`).Error)
+	require.NoError(t, gormOf(db).Exec(`ANALYZE jobs; ANALYZE job_runs`).Error)
 
-	query := func(q JobQuery) func(db *gorm.DB) {
-		return func(db *gorm.DB) {
+	query := func(q JobQuery) func(db Executor) {
+		return func(db Executor) {
 			_, err := QueryJobs(ctx, execOf(db), q)
 			require.NoError(t, err)
 		}
 	}
 	shapes := []struct {
 		name  string
-		run   func(db *gorm.DB)
+		run   func(db Executor)
 		index string
 	}{
 		{"a_kind_newest_first", query(JobQuery{Kinds: []string{"plan.rare"}}), "jobs_explore_kind"},
-		{"a_kind_counted", func(db *gorm.DB) {
+		{"a_kind_counted", func(db Executor) {
 			_, err := CountJobs(ctx, execOf(db), JobQuery{Kinds: []string{"plan.rare"}})
 			require.NoError(t, err)
 		}, "jobs_explore_kind"},

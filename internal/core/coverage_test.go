@@ -11,8 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ctxutil"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/mrz1836/go-foundation/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -421,14 +422,14 @@ func TestSchedulerFirePeriodicWithoutScheduleErrors(t *testing.T) {
 	sched := newScheduler(t, db)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	// Seed a row with neither cron_expr nor interval_seconds, bypassing the
 	// BeforeSave validation hook with raw SQL.
-	require.NoError(t, db.Exec(
+	require.NoError(t, gormOf(db).Exec(
 		`INSERT INTO job_periodics(id, slug, kind, args_template, queue, next_run_at, is_active, created_at, updated_at)
 		 VALUES (?,?,?,?,?,?,?,?,?)`,
-		models.NewID(), "cov-noplan", "cov.k", "{}", "periodic", now.Add(-time.Minute), true, now, now,
+		ids.NewID(), "cov-noplan", "cov.k", "{}", "periodic", now.Add(-time.Minute), true, now, now,
 	).Error)
 
 	_, err := sched.Tick(ctx)
@@ -478,7 +479,7 @@ func TestInsertRunStubDuplicateIDErrors(t *testing.T) {
 	db := newDB(t)
 	d := baseDriver{db: execOf(db)}
 	ctx := context.Background()
-	runID := models.NewID()
+	runID := ids.NewID()
 
 	require.NoError(t, d.InsertRunStub(ctx, runID, RawJob{ID: "job-1", Attempt: 1},
 		time.Now(), ExecutorClass("local"), "h1"))
@@ -500,9 +501,9 @@ func TestInsertRunStubDuplicateAttemptErrors(t *testing.T) {
 	ctx := context.Background()
 	raw := RawJob{ID: "job-1", Attempt: 1}
 
-	require.NoError(t, d.InsertRunStub(ctx, models.NewID(), raw, time.Now(), ExecutorClass("local"), "h1"))
+	require.NoError(t, d.InsertRunStub(ctx, ids.NewID(), raw, time.Now(), ExecutorClass("local"), "h1"))
 
-	err := d.InsertRunStub(ctx, models.NewID(), raw, time.Now(), ExecutorClass("local"), "h1")
+	err := d.InsertRunStub(ctx, ids.NewID(), raw, time.Now(), ExecutorClass("local"), "h1")
 	require.Error(t, err, "a second audit row for the same (job_id, attempt) surfaces an error")
 }
 
@@ -513,7 +514,7 @@ func TestFinalizeOutputMarshalErrors(t *testing.T) {
 	ctx := context.Background()
 
 	raw := RawJob{ID: "job-x", Attempt: 1, MaxAttempts: 5}
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, raw, time.Now(), ExecutorClass("local"), "h1"))
 
 	_, err := d.Finalize(ctx, raw, runID, Result{Output: make(chan int)}, nil, time.Now())
@@ -579,7 +580,7 @@ func TestRunnerFollowUpsInsertChildSkipCollisionAndRecordOutput(t *testing.T) {
 		CostMicros       *int64
 		Output           []byte
 	}
-	require.NoError(t, db.Table("job_runs").
+	require.NoError(t, gormOf(db).Table("job_runs").
 		Select("enqueued_children, cost_micros, output").
 		Where("job_id = ?", parentID).Scan(&run).Error)
 	assert.Equal(t, 1, run.EnqueuedChildren, "the colliding follow-up is skipped; only one child is enqueued")
@@ -589,7 +590,7 @@ func TestRunnerFollowUpsInsertChildSkipCollisionAndRecordOutput(t *testing.T) {
 
 	// Exactly one child carries the parent link (the Parent:true follow-up).
 	var withParent int64
-	require.NoError(t, db.Table("jobs").
+	require.NoError(t, gormOf(db).Table("jobs").
 		Where("kind = ? AND parent_job_id = ?", "cov.child", parentID).Count(&withParent).Error)
 	assert.EqualValues(t, 1, withParent)
 }
@@ -622,12 +623,12 @@ func TestRunnerTruncatesLongErrorMessage(t *testing.T) {
 	assert.Equal(t, string(StateDiscarded), jobState(t, db, id))
 
 	var msg string
-	require.NoError(t, db.Table("job_runs").
+	require.NoError(t, gormOf(db).Table("job_runs").
 		Select("error_message").Where("job_id = ?", id).Scan(&msg).Error)
 	assert.Len(t, msg, maxErrorMessage, "the stored error message is capped at maxErrorMessage bytes")
 
 	var payload string
-	require.NoError(t, db.Table("job_runs").
+	require.NoError(t, gormOf(db).Table("job_runs").
 		Select("error_payload").Where("job_id = ?", id).Scan(&payload).Error)
 	assert.NotEmpty(t, payload, "an error payload is recorded alongside the message")
 }
@@ -693,7 +694,7 @@ func TestJobRunRowBeforeCreateDefaultsTimestamps(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	row := jobRunRow{JobID: "j", ExecutorClass: "local", ExecutorID: "h", Outcome: string(OutcomeStarted)}
-	require.NoError(t, db.Create(&row).Error)
+	require.NoError(t, gormOf(db).Create(&row).Error)
 	assert.NotEmpty(t, row.ID, "the id is minted")
 	assert.False(t, row.StartedAt.IsZero(), "StartedAt defaults to the clock's now")
 	assert.False(t, row.CreatedAt.IsZero(), "CreatedAt defaults to the clock's now")
@@ -704,7 +705,7 @@ func TestJobRunRowBeforeCreateDefaultsTimestamps(t *testing.T) {
 func TestReadPathsSurfaceDBErrors(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	require.NoError(t, sqlDB.Close()) // force every subsequent query to error
 
@@ -725,7 +726,7 @@ func TestPendingCountSurfacesDBError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	r := newRunner(t, db, NewRegistry())
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	require.NoError(t, sqlDB.Close())
 
@@ -737,7 +738,7 @@ func TestSweepSurfacesDBError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	d := NewSQLiteDriver(execOf(db))
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	require.NoError(t, sqlDB.Close())
 

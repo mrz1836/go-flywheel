@@ -6,7 +6,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // These are the exact drifted definitions from real databases, not invented
@@ -37,18 +36,18 @@ var historicallyDriftedIndexes = map[string]string{
 // historical definitions.
 // The correct indexes come from IndexSet so they cannot drift from the runtime;
 // only the two deliberately-stale ones are written out.
-func seedSchemaWithHistoricalDrift(t *testing.T, db *gorm.DB) {
+func seedSchemaWithHistoricalDrift(t *testing.T, db Executor) {
 	t.Helper()
 	installTablesFromMigrations(t, db)
 
-	set, err := IndexSet(db.Name())
+	set, err := IndexSet(gormOf(db).Name())
 	require.NoError(t, err)
 	for _, idx := range set {
 		ddl := idx.DDL
 		if stale, ok := historicallyDriftedIndexes[idx.Name]; ok {
 			ddl = stale
 		}
-		require.NoError(t, db.Exec(ddl).Error, "seed index %s", idx.Name)
+		require.NoError(t, gormOf(db).Exec(ddl).Error, "seed index %s", idx.Name)
 	}
 }
 

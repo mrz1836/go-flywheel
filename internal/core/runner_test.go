@@ -11,7 +11,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 var (
@@ -103,18 +102,18 @@ func (w *snoozeWorker) Work(_ context.Context, _ *Job[snoozeArgs]) (Result, erro
 
 // jobState reads the state column for jobID — a small helper since the
 // runner tests assert lifecycle terminations.
-func jobState(t *testing.T, db *gorm.DB, jobID string) string {
+func jobState(t *testing.T, db Executor, jobID string) string {
 	t.Helper()
 	var s string
-	require.NoError(t, db.Table("jobs").Select("state").Where("id = ?", jobID).Scan(&s).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Select("state").Where("id = ?", jobID).Scan(&s).Error)
 	return s
 }
 
 // runCount returns how many job_runs rows exist for jobID.
-func runCount(t *testing.T, db *gorm.DB, jobID string) int64 {
+func runCount(t *testing.T, db Executor, jobID string) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Table("job_runs").Where("job_id = ?", jobID).Count(&n).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Where("job_id = ?", jobID).Count(&n).Error)
 	return n
 }
 
@@ -224,7 +223,7 @@ func TestRunnerSnoozeReschedulesWithoutConsumingAttempt(t *testing.T) {
 	assert.EqualValues(t, 2, w.calls.Load(), "first snooze + second success")
 	// MaxAttempts was 2; the snooze raised it to 3, so the success on attempt 2 fits.
 	var maxAttempts int
-	require.NoError(t, db.Table("jobs").Select("max_attempts").Where("id = ?", id).Scan(&maxAttempts).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Select("max_attempts").Where("id = ?", id).Scan(&maxAttempts).Error)
 	assert.Equal(t, 3, maxAttempts, "snooze raises max_attempts by 1 to preserve retry headroom")
 }
 

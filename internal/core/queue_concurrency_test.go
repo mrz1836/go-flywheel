@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // capRefresh is the cap tests' queue-state refresh.
@@ -75,7 +74,7 @@ func (w *capWorker) holdsAt(t *testing.T, n int32, msg string) {
 
 // capRunner builds a Runner of eight slots over d, serving queues, whose jobs
 // run in w. Its database holds job_queues, which the cap is read from.
-func capRunner(t *testing.T, db *gorm.DB, d Driver, w *capWorker, refresh time.Duration, queues ...string) *Runner {
+func capRunner(t *testing.T, db Executor, d Driver, w *capWorker, refresh time.Duration, queues ...string) *Runner {
 	t.Helper()
 	reg := NewRegistry()
 	Register[peakArgs](reg, w)
@@ -184,7 +183,7 @@ func TestAQueueConcurrencyCapLowersSlotsWithinOneRefresh(t *testing.T) {
 // one limits_set entry with the cap before and after, a call that changes
 // nothing records nothing, and each refusal writes nothing. db carries the
 // current schema.
-func queueConcurrencySuite(t *testing.T, db *gorm.DB) {
+func queueConcurrencySuite(t *testing.T, db Executor) {
 	t.Helper()
 	operator := WithActor(context.Background(), Actor{Type: ActorUser, ID: "operator", Reason: "the downstream is drowning"})
 	two := 2

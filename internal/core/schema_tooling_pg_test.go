@@ -23,22 +23,22 @@ func TestNestedLockTimeoutLastsUntilTheOuterCommitPostgres(t *testing.T) {
 	ctx := context.Background()
 
 	// A storage parameter that drifted gives Migrate a step to run.
-	require.NoError(t, db.Exec(`ALTER TABLE jobs RESET (fillfactor)`).Error)
+	require.NoError(t, gormOf(db).Exec(`ALTER TABLE jobs RESET (fillfactor)`).Error)
 	drift, err := InspectStorageParameters(ctx, execOf(db))
 	require.NoError(t, err)
 	require.NotEmpty(t, drift, "the reset is drift")
 
-	tx := db.Begin()
-	require.NoError(t, tx.Error)
-	t.Cleanup(func() { tx.Rollback() })
+	tx := gormOf(db).Begin()
+	require.NoError(t, gormOf(tx).Error)
+	t.Cleanup(func() { gormOf(tx).Rollback() })
 	require.NoError(t, MigrateWithOptions(execOf(tx), MigrateOpts{LockTimeout: 1500 * time.Millisecond}))
 
 	var inside string
-	require.NoError(t, tx.Raw(`SHOW lock_timeout`).Scan(&inside).Error)
+	require.NoError(t, gormOf(tx).Raw(`SHOW lock_timeout`).Scan(&inside).Error)
 	assert.Equal(t, "1500ms", inside, "the step's SET LOCAL lasts until the caller's transaction ends")
-	require.NoError(t, tx.Commit().Error)
+	require.NoError(t, gormOf(tx).Commit().Error)
 
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	conn, err := sqlDB.Conn(ctx)
 	require.NoError(t, err)
@@ -80,7 +80,7 @@ func TestInspectIndexesReadsExtraIndexesByNamePostgres(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, drift, "both extras are installed as declared")
 
-	require.NoError(t, db.Exec(`DROP INDEX `+pick[1].Name).Error)
+	require.NoError(t, gormOf(db).Exec(`DROP INDEX `+pick[1].Name).Error)
 	drift, err = InspectIndexesWithOptions(ctx, execOf(db), opts)
 	require.NoError(t, err)
 	require.Len(t, drift, 1)
@@ -103,10 +103,10 @@ func TestInspectStorageParametersOnATableWithoutOptionsPostgres(t *testing.T) {
 		db := NewPostgresIsolatedDB(t)
 		for _, p := range set {
 			names := reloptionNames(t, p.DDL)
-			require.NoError(t, db.Exec(`ALTER TABLE `+p.Table+` RESET (`+strings.Join(names, ", ")+`)`).Error)
+			require.NoError(t, gormOf(db).Exec(`ALTER TABLE `+p.Table+` RESET (`+strings.Join(names, ", ")+`)`).Error)
 		}
 		var raw *string
-		require.NoError(t, db.Raw(`SELECT array_to_string(reloptions, ',') FROM pg_class c
+		require.NoError(t, gormOf(db).Raw(`SELECT array_to_string(reloptions, ',') FROM pg_class c
 			JOIN pg_namespace n ON n.oid = c.relnamespace
 			WHERE n.nspname = current_schema() AND c.relname = 'jobs'`).Scan(&raw).Error)
 		require.Nil(t, raw, "the table has no reloptions at all")
@@ -123,7 +123,7 @@ func TestInspectStorageParametersOnATableWithoutOptionsPostgres(t *testing.T) {
 	t.Run("missing table", func(t *testing.T) {
 		t.Parallel()
 		db := NewPostgresIsolatedDB(t)
-		require.NoError(t, db.Exec(`DROP TABLE jobs CASCADE`).Error)
+		require.NoError(t, gormOf(db).Exec(`DROP TABLE jobs CASCADE`).Error)
 		drift, err := InspectStorageParameters(ctx, execOf(db))
 		require.NoError(t, err)
 		require.NotEmpty(t, drift)

@@ -7,14 +7,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // runningJob seeds one job on its own queue, claims it, and commits its run
 // stub, leaving its attempt running. It returns the claim and the run id.
 //
 //nolint:revive // ctx-as-second-arg matches the testing.TB-first helper convention
-func runningJob(t testing.TB, ctx context.Context, d Driver, db *gorm.DB, id string) (RawJob, string) {
+func runningJob(t testing.TB, ctx context.Context, d Driver, db Executor, id string) (RawJob, string) {
 	t.Helper()
 	seedCrashJob(t, db, id, "retry-"+id, 5)
 	return crashAttempt(t, ctx, d, "retry-"+id)
@@ -22,7 +21,7 @@ func runningJob(t testing.TB, ctx context.Context, d Driver, db *gorm.DB, id str
 
 // retryRefusesRunningSuite proves a running job is refused, with or without
 // Force or ResetAttempts, and that the refusal writes nothing.
-func retryRefusesRunningSuite(t *testing.T, db *gorm.DB) {
+func retryRefusesRunningSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	d := driverForTest(t, db)
@@ -87,11 +86,11 @@ func forceRetrySuite(t *testing.T, open dbOpener) {
 	force := RetryOpts{Force: true}
 	for _, tc := range []struct {
 		name string
-		run  func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB)
+		run  func(t *testing.T, ctx context.Context, d Driver, db Executor)
 	}{
 		{
 			name: "a running job is refused",
-			run: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB) {
+			run: func(t *testing.T, ctx context.Context, d Driver, db Executor) {
 				raw, _ := runningJob(t, ctx, d, db, "force-running")
 				require.ErrorIs(t, RetryJobWithOptions(ctx, execOf(db), raw.ID, force), ErrJobRunning)
 				assert.Equal(t, string(StateRunning), jobRowByID(t, db, raw.ID).State)
@@ -99,7 +98,7 @@ func forceRetrySuite(t *testing.T, open dbOpener) {
 		},
 		{
 			name: "a succeeded job runs again",
-			run: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB) {
+			run: func(t *testing.T, ctx context.Context, d Driver, db Executor) {
 				seedCrashJob(t, db, "force-done", "retry-force-done", 5)
 				finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "retry-force-done"), Result{}, nil)
 				require.Equal(t, string(StateSucceeded), jobRowByID(t, db, "force-done").State)
@@ -111,7 +110,7 @@ func forceRetrySuite(t *testing.T, open dbOpener) {
 		},
 		{
 			name: "a job cancelled while its attempt runs is refused",
-			run: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB) {
+			run: func(t *testing.T, ctx context.Context, d Driver, db Executor) {
 				raw, _ := runningJob(t, ctx, d, db, "force-cancelled")
 				require.NoError(t, CancelJob(ctx, execOf(db), raw.ID))
 
@@ -123,7 +122,7 @@ func forceRetrySuite(t *testing.T, open dbOpener) {
 		},
 		{
 			name: "a job cancelled while its attempt runs is re-queued with AllowRunning",
-			run: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB) {
+			run: func(t *testing.T, ctx context.Context, d Driver, db Executor) {
 				raw, _ := runningJob(t, ctx, d, db, "force-allowed")
 				require.NoError(t, CancelJob(ctx, execOf(db), raw.ID))
 
@@ -136,7 +135,7 @@ func forceRetrySuite(t *testing.T, open dbOpener) {
 		},
 		{
 			name: "a cancelled job runs again once its attempt has returned",
-			run: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB) {
+			run: func(t *testing.T, ctx context.Context, d Driver, db Executor) {
 				raw, runID := runningJob(t, ctx, d, db, "force-returned")
 				require.NoError(t, CancelJob(ctx, execOf(db), raw.ID))
 				out, err := d.Finalize(ctx, raw, runID, Result{}, nil, time.Now())

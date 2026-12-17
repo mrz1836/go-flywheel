@@ -9,10 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // nodeStartsBase is when the node-start tests' oldest node started.
@@ -22,7 +21,7 @@ var nodeStartsBase = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 
 // writeNodeStart writes one job_nodes row as a registering node does, started
 // at at, stopped a day later when stopped is set, with the given runners.
-func writeNodeStart(t *testing.T, db *gorm.DB, id string, at time.Time, stopped bool, runners ...NodeRunner) {
+func writeNodeStart(t *testing.T, db Executor, id string, at time.Time, stopped bool, runners ...NodeRunner) {
 	t.Helper()
 	if runners == nil {
 		runners = []NodeRunner{}
@@ -37,13 +36,13 @@ func writeNodeStart(t *testing.T, db *gorm.DB, id string, at time.Time, stopped 
 		end := at.Add(24 * time.Hour)
 		row.StoppedAt = &end
 	}
-	require.NoError(t, db.Create(&row).Error)
+	require.NoError(t, gormOf(db).Create(&row).Error)
 }
 
 // walkNodeStarts pages through ListNodeStarts with p until NextCursor is empty,
 // returning every start in the order read. between, when set, runs after each
 // page but the last.
-func walkNodeStarts(t *testing.T, ctx context.Context, db *gorm.DB, p NodeStartsParams, between func()) []NodeStart { //nolint:revive // ctx-after-t matches the package's test helpers
+func walkNodeStarts(t *testing.T, ctx context.Context, db Executor, p NodeStartsParams, between func()) []NodeStart { //nolint:revive // ctx-after-t matches the package's test helpers
 	t.Helper()
 	var all []NodeStart
 	for range 1000 {
@@ -78,7 +77,7 @@ func nodeStartIDs(starts []NodeStart) []string {
 // exactly once, in (started_at, id) order, live and stopped alike; a row
 // written mid-walk before the cursor is not returned, and none present when
 // the walk began is skipped or repeated. db carries the current schema.
-func nodeStartsSuite(t *testing.T, db *gorm.DB) {
+func nodeStartsSuite(t *testing.T, db Executor) {
 	t.Helper()
 	type start struct {
 		id string
@@ -101,7 +100,7 @@ func nodeStartsSuite(t *testing.T, db *gorm.DB) {
 		}
 		return strings.Compare(a.id, b.id)
 	})
-	ctx := clockCtx(context.Background(), models.NewFixedClock(nodeStartsBase.Add(500*24*time.Hour)))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(nodeStartsBase.Add(500*24*time.Hour)))
 
 	since, until := nodeStartsBase.Add(50*24*time.Hour), nodeStartsBase.Add(350*24*time.Hour)
 	var want []string
@@ -146,7 +145,7 @@ func TestNodeStartsPageInStartOrderWithoutGapsOrRepeats(t *testing.T) {
 		for i := range 250 {
 			writeNodeStart(t, db, fmt.Sprintf("node-%03d", i), nodeStartsBase.Add(time.Duration(i)*time.Minute), false)
 		}
-		ctx := clockCtx(context.Background(), models.NewFixedClock(nodeStartsBase.Add(24*time.Hour)))
+		ctx := clockCtx(context.Background(), clock.NewFixedClock(nodeStartsBase.Add(24*time.Hour)))
 		page, err := ListNodeStarts(ctx, execOf(db), NodeStartsParams{})
 		require.NoError(t, err)
 		assert.Len(t, page.Starts, 100)
@@ -159,7 +158,7 @@ func TestNodeStartsPageInStartOrderWithoutGapsOrRepeats(t *testing.T) {
 		assert.Len(t, page.Starts, 50)
 		assert.Empty(t, page.NextCursor, "the last page has no cursor")
 
-		page, err = ListNodeStarts(clockCtx(context.Background(), models.NewFixedClock(nodeStartsBase.Add(30*time.Second))),
+		page, err = ListNodeStarts(clockCtx(context.Background(), clock.NewFixedClock(nodeStartsBase.Add(30*time.Second))),
 			execOf(db), NodeStartsParams{})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"node-000"}, nodeStartIDs(page.Starts), "a zero Until reads to now")
@@ -172,7 +171,7 @@ func TestNodeStartsPageInStartOrderWithoutGapsOrRepeats(t *testing.T) {
 			NodeRunner{Queues: []string{"default"}, ExecutorClass: "local", Concurrency: 4},
 			NodeRunner{Queues: []string{"exports"}, ExecutorClass: "batch", Concurrency: 1})
 		writeNodeStart(t, db, "node-b", nodeStartsBase.Add(time.Hour), false)
-		ctx := clockCtx(context.Background(), models.NewFixedClock(nodeStartsBase.Add(24*time.Hour)))
+		ctx := clockCtx(context.Background(), clock.NewFixedClock(nodeStartsBase.Add(24*time.Hour)))
 
 		page, err := ListNodeStarts(ctx, execOf(db), NodeStartsParams{})
 		require.NoError(t, err)

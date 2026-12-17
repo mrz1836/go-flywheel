@@ -32,7 +32,7 @@ func TestSchemaDiffPostgres(t *testing.T) {
 		`ALTER TABLE jobs ALTER COLUMN metadata TYPE json USING metadata::json`,
 		`ALTER TABLE jobs ALTER COLUMN metadata SET DEFAULT '{}'`,
 	} {
-		require.NoError(t, refused.Exec(stmt).Error, stmt)
+		require.NoError(t, gormOf(refused).Exec(stmt).Error, stmt)
 	}
 	assertSchemaDiffRefuses(t, refused, []SchemaDrift{
 		{Table: "jobs", Column: "metadata", Kind: SchemaDriftType, Expected: "jsonb", Found: "json"},

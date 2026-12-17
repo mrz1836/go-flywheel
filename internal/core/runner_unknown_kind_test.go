@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // runner_unknown_kind_test.go covers what a Runner does with a claimed job of a
@@ -52,8 +52,8 @@ const (
 // unknownKindFixture is one SQLite database, a SimulatedClock starting at
 // unknownKindT0, and a log recorder every runner it builds writes to.
 type unknownKindFixture struct {
-	db   *gorm.DB
-	clk  *models.SimulatedClock
+	db   Executor
+	clk  *clock.SimulatedClock
 	logs *recordingHandler
 }
 
@@ -61,7 +61,7 @@ func newUnknownKindFixture(t *testing.T) *unknownKindFixture {
 	t.Helper()
 	return &unknownKindFixture{
 		db:   newDB(t),
-		clk:  models.NewSimulatedClock(unknownKindT0),
+		clk:  clock.NewSimulatedClock(unknownKindT0),
 		logs: &recordingHandler{},
 	}
 }
@@ -100,18 +100,18 @@ func (f *unknownKindFixture) pollOne(t *testing.T, r *Runner) {
 }
 
 // loadJobRow reads one jobs row back.
-func loadJobRow(t *testing.T, db *gorm.DB, id string) jobRow {
+func loadJobRow(t *testing.T, db Executor, id string) jobRow {
 	t.Helper()
 	var row jobRow
-	require.NoError(t, db.Where("id = ?", id).First(&row).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", id).First(&row).Error)
 	return row
 }
 
 // runsOf returns a job's run rows in attempt order.
-func runsOf(t *testing.T, db *gorm.DB, jobID string) []jobRunRow {
+func runsOf(t *testing.T, db Executor, jobID string) []jobRunRow {
 	t.Helper()
 	var rows []jobRunRow
-	require.NoError(t, db.Where("job_id = ?", jobID).Order("attempt").Find(&rows).Error)
+	require.NoError(t, gormOf(db).Where("job_id = ?", jobID).Order("attempt").Find(&rows).Error)
 	return rows
 }
 
@@ -432,7 +432,7 @@ func TestRunnerWarnsOncePerKindUnderConcurrentDispatch(t *testing.T) {
 	const n = 8
 	batch := make([]RawJob, n)
 	for i := range batch {
-		batch[i] = youngOrphan(models.NewID())
+		batch[i] = youngOrphan(ids.NewID())
 	}
 	fd := &fakeDriver{batch: batch}
 	logs := &recordingHandler{}

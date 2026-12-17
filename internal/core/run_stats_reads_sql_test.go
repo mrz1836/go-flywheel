@@ -12,10 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // The tests in this file pin what the run and stats reads return and which
@@ -51,7 +50,7 @@ func runStatsReadsSQLSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	for _, c := range []struct {
 		name  string
-		check func(t *testing.T, db *gorm.DB)
+		check func(t *testing.T, db Executor)
 	}{
 		{"the_finish_feed", checkFinishFeedReads},
 		{"stats_series_and_baselines", checkStatsReads},
@@ -88,14 +87,14 @@ type feedFixture struct {
 // one instant, one at the horizon itself, one inside the settle window, a legacy
 // run whose kind and queue resolve through its job, and a failed, superseded
 // and gone run among them.
-func seedFeedFixture(t testing.TB, db *gorm.DB) feedFixture {
+func seedFeedFixture(t testing.TB, db Executor) feedFixture {
 	t.Helper()
 	horizon := runStatsNow.Add(-DefaultFeedSettle)
 	tie := runStatsNow.Add(-20 * time.Minute)
 	f := feedFixture{runs: map[string]histRun{}}
 	var runs []histRun
 	add := func(r histRun) string {
-		r.ID, r.JobID = models.NewID(), mintIDAt(r.FinishedAt.Add(-time.Minute))
+		r.ID, r.JobID = ids.NewID(), mintIDAt(r.FinishedAt.Add(-time.Minute))
 		if r.Queue == "" {
 			r.Queue = "feed-main"
 		}
@@ -120,7 +119,7 @@ func seedFeedFixture(t testing.TB, db *gorm.DB) feedFixture {
 	add(okRun("feed.beta", horizon, 600))
 	f.late = add(okRun("feed.alpha", runStatsNow.Add(-time.Second), 700))
 	seedHistory(t, db, runs)
-	require.NoError(t, db.Exec("DELETE FROM job_runs WHERE id = ?", f.gone).Error)
+	require.NoError(t, gormOf(db).Exec("DELETE FROM job_runs WHERE id = ?", f.gone).Error)
 
 	for id := range f.runs {
 		f.order = append(f.order, id)
@@ -143,7 +142,7 @@ func without(ids []string, drop ...string) []string {
 // checkFinishFeedReads pins the feed: every settled finish once, in (finish
 // time, run id) order, across pages that split a tie; a gone run skipped and
 // passed; the first poll from the horizon; the filters; and every field.
-func checkFinishFeedReads(t *testing.T, db *gorm.DB) {
+func checkFinishFeedReads(t *testing.T, db Executor) {
 	t.Helper()
 	f := seedFeedFixture(t, db)
 	ctx := fixedClockCtx(runStatsNow)
@@ -210,7 +209,7 @@ const statsFixtureSpan = 12 * time.Hour
 // seedStatsFixture writes 800 runs over statsFixtureSpan, every outcome, legacy
 // and superseded runs among them, and rolls the first six hours up, so a window
 // over the span is served from rolled hours with a raw head and a raw tail.
-func seedStatsFixture(t testing.TB, db *gorm.DB) []histRun {
+func seedStatsFixture(t testing.TB, db Executor) []histRun {
 	t.Helper()
 	rng := rand.New(rand.NewPCG(21, 4)) //nolint:gosec // deterministic test data
 	runs := randomHistory(rng, 800, rollupBase, statsFixtureSpan)
@@ -223,7 +222,7 @@ func seedStatsFixture(t testing.TB, db *gorm.DB) []histRun {
 // checkStatsReads pins Stats, StatsSeries and Baselines over rolled and raw
 // hours: each equals the same window aggregated entirely from raw job_runs,
 // under every filter and grouping, and the totals count every run and insert.
-func checkStatsReads(t *testing.T, db *gorm.DB) {
+func checkStatsReads(t *testing.T, db Executor) {
 	t.Helper()
 	runs := seedStatsFixture(t, db)
 	ctx := fixedClockCtx(rollupBase.Add(statsFixtureSpan))
@@ -276,7 +275,7 @@ func checkStatsReads(t *testing.T, db *gorm.DB) {
 
 // rawBaselines is the baselines oracle: the runs finished in [from, to)
 // aggregated raw, merged per kind, a kind with only inserts left out.
-func rawBaselines(t *testing.T, db *gorm.DB, from, to time.Time) []Baseline {
+func rawBaselines(t *testing.T, db Executor, from, to time.Time) []Baseline {
 	t.Helper()
 	aggs, err := aggregateRuns(fixedClockCtx(to), execOf(db), from, to, statsFilter{})
 	require.NoError(t, err)
@@ -320,7 +319,7 @@ func baselinesUTC(bs []Baseline) []Baseline {
 // with hourly counts; a group first seen in a rolled hour before the window
 // reports that run's finish time, and the start of its hour once retention has
 // deleted the run.
-func checkErrorGroupReads(t *testing.T, db *gorm.DB) {
+func checkErrorGroupReads(t *testing.T, db Executor) {
 	t.Helper()
 	seedStatsFixture(t, db)
 	ctx := fixedClockCtx(rollupBase.Add(statsFixtureSpan))
@@ -353,7 +352,7 @@ func checkErrorGroupReads(t *testing.T, db *gorm.DB) {
 	want.Hourly = nil
 	assert.Equal(t, []ErrorGroup{want}, one.Groups, "a fingerprint's group alone")
 
-	require.NoError(t, db.Exec("DELETE FROM job_runs WHERE id = ?", lookedBack.FirstRunID).Error)
+	require.NoError(t, gormOf(db).Exec("DELETE FROM job_runs WHERE id = ?", lookedBack.FirstRunID).Error)
 	gone, err := ErrorGroups(ctx, execOf(db), ErrorGroupsParams{
 		From: from, To: to, Kind: lookedBack.Kind, Fingerprint: lookedBack.Fingerprint, MaxRawSpan: -1,
 	})
@@ -376,7 +375,7 @@ var anomalyFixtureWant = []Anomaly{{
 // checkAnomalyReads pins Anomalies over synthesized rolled hours with an
 // injected regression: the latest hour's report, value for value, and one onset
 // over the hours the regression lasts.
-func checkAnomalyReads(t *testing.T, db *gorm.DB) {
+func checkAnomalyReads(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := fixedClockCtx(rollupBase.Add(noiseHours * time.Hour))
 	empty, err := Anomalies(ctx, execOf(db), AnomalyParams{})
@@ -415,7 +414,7 @@ type healthJob struct {
 }
 
 // seedHealthJobs writes jobs, each with a minted id, and returns their ids.
-func seedHealthJobs(t testing.TB, db *gorm.DB, now time.Time, jobs ...healthJob) []string {
+func seedHealthJobs(t testing.TB, db Executor, now time.Time, jobs ...healthJob) []string {
 	t.Helper()
 	ids := make([]string, len(jobs))
 	for i, j := range jobs {
@@ -440,7 +439,7 @@ func seedHealthJobs(t testing.TB, db *gorm.DB, now time.Time, jobs ...healthJob)
 // checkQueueHealthReads pins SampleQueueHealth: soft-deleted jobs count
 // nowhere, not even as the oldest ready job, and succeeded jobs are not
 // counted.
-func checkQueueHealthReads(t *testing.T, db *gorm.DB) {
+func checkQueueHealthReads(t *testing.T, db Executor) {
 	t.Helper()
 	seedHealthJobs(t, db, runStatsNow,
 		healthJob{state: StateAvailable, due: -10 * time.Minute},
@@ -470,7 +469,7 @@ func checkQueueHealthReads(t *testing.T, db *gorm.DB) {
 
 // checkEmptyQueueHealth pins an empty queue's sample: nothing ready, so no
 // oldest-ready read and no lag, in three statements.
-func checkEmptyQueueHealth(t *testing.T, db *gorm.DB) {
+func checkEmptyQueueHealth(t *testing.T, db Executor) {
 	t.Helper()
 	seedHealthJobs(t, db, runStatsNow,
 		healthJob{state: StateScheduled, due: 10 * time.Minute},
@@ -487,7 +486,7 @@ func checkEmptyQueueHealth(t *testing.T, db *gorm.DB) {
 
 // seedFailure writes a discarded job finalized at finalized, with one failed
 // run per attempt, the last ending it with message; it returns the job's id.
-func seedFailure(t testing.TB, db *gorm.DB, finalized time.Time, attempts int, message string, deleted bool) string {
+func seedFailure(t testing.TB, db Executor, finalized time.Time, attempts int, message string, deleted bool) string {
 	t.Helper()
 	id := mintIDAt(finalized.Add(-time.Hour))
 	row := jobRow{
@@ -505,7 +504,7 @@ func seedFailure(t testing.TB, db *gorm.DB, finalized time.Time, attempts int, m
 			class, msg = string(ErrorPermanent), message
 		}
 		seedRun(t, db, jobRunRow{
-			ID: models.NewID(), JobID: id, Attempt: attempt, Kind: row.Kind, Queue: row.Queue, ExecutorID: "w",
+			ID: ids.NewID(), JobID: id, Attempt: attempt, Kind: row.Kind, Queue: row.Queue, ExecutorID: "w",
 			StartedAt: finalized.Add(-time.Minute), Outcome: string(OutcomeError), ErrorClass: &class,
 			ErrorMessage: &msg, CreatedAt: finalized.Add(-time.Minute),
 		})
@@ -517,7 +516,7 @@ func seedFailure(t testing.TB, db *gorm.DB, finalized time.Time, attempts int, m
 // attempt's error, Since and Limit, a soft-deleted job left off the page, and
 // the error of a job soft-deleted between the page and its errors still read,
 // since the read of the errors is not scoped to live jobs.
-func checkRecentFailureReads(t *testing.T, db *gorm.DB) {
+func checkRecentFailureReads(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := fixedClockCtx(runStatsNow)
 	f1 := seedFailure(t, db, runStatsNow.Add(-time.Minute), 2, "f1 ended", false)
@@ -542,12 +541,12 @@ func checkRecentFailureReads(t *testing.T, db *gorm.DB) {
 	assert.Equal(t, want[:1], failuresUTC(limited))
 
 	// f2 is soft-deleted after the page is read and before its errors are.
-	session := db.Session(&gorm.Session{Context: context.Background()})
+	session := testDBOf(t, db).session()
 	var once sync.Once
 	hookStatements(t, session, stmtHook{before: func(_ context.Context, query string, _ []any) error {
 		if strings.Contains(normalizeSQL(query), "FROM job_runs") {
 			once.Do(func() {
-				require.NoError(t, db.Exec("UPDATE jobs SET deleted_at = ? WHERE id = ?", runStatsNow, f2).Error)
+				require.NoError(t, gormOf(db).Exec("UPDATE jobs SET deleted_at = ? WHERE id = ?", runStatsNow, f2).Error)
 			})
 		}
 		return nil
@@ -576,11 +575,11 @@ type auditFixture struct {
 
 // seedAuditFixture writes ten entries about one job, seven of them at one
 // instant, and entries about a queue and a periodic by a user and an agent.
-func seedAuditFixture(t testing.TB, db *gorm.DB) auditFixture {
+func seedAuditFixture(t testing.TB, db Executor) auditFixture {
 	t.Helper()
-	f := auditFixture{rows: map[string]jobAuditRow{}, target: models.NewID()}
+	f := auditFixture{rows: map[string]jobAuditRow{}, target: ids.NewID()}
 	add := func(row jobAuditRow) string {
-		row.ID = models.NewID()
+		row.ID = ids.NewID()
 		if row.ActorType == "" {
 			row.ActorType = string(ActorSystem)
 		}
@@ -632,7 +631,7 @@ func auditIDs(entries []AuditEntry) []string {
 
 // checkAuditReads pins ListAudit: both orders page through ties without a
 // skip or a repeat, every filter, and an entry's fields, its details as stored.
-func checkAuditReads(t *testing.T, db *gorm.DB) {
+func checkAuditReads(t *testing.T, db Executor) {
 	t.Helper()
 	f := seedAuditFixture(t, db)
 	ctx := context.Background()
@@ -685,12 +684,12 @@ type nodeStartsFixture struct {
 
 // seedNodeStartsFixture writes nine node rows, four sharing one start, and
 // one row before and one after the window.
-func seedNodeStartsFixture(t testing.TB, db *gorm.DB) nodeStartsFixture {
+func seedNodeStartsFixture(t testing.TB, db Executor) nodeStartsFixture {
 	t.Helper()
 	f := nodeStartsFixture{since: nodeStartsBase, until: nodeStartsBase.Add(10 * time.Hour)}
 	started := map[string]time.Time{}
 	write := func(at time.Time, stopped bool) string {
-		id := models.NewID()
+		id := ids.NewID()
 		row := jobNodeRow{
 			ID: id, ExecutorID: "executor-" + id, Version: "v1.2", CommitHash: "c0ffee", StartedAt: at,
 			HeartbeatAt: at.Add(time.Minute), Runners: jsonText(`[{"queues": ["default"], "executor_class": "gpu"}]`),
@@ -724,7 +723,7 @@ func seedNodeStartsFixture(t testing.TB, db *gorm.DB) nodeStartsFixture {
 
 // checkNodeStartReads pins ListNodeStarts: every start in the window once, in
 // (started_at, id) order, across pages that split a tie, with its fields.
-func checkNodeStartReads(t *testing.T, db *gorm.DB) {
+func checkNodeStartReads(t *testing.T, db Executor) {
 	t.Helper()
 	f := seedNodeStartsFixture(t, db)
 	ctx := fixedClockCtx(f.until.Add(time.Hour))
@@ -749,12 +748,12 @@ type nodesFixture map[string]string
 // seedNodesFixture writes a fresh scheduler node, a stale one, a draining one
 // with work in flight and a drained one, one stopped an hour ago and one
 // stopped three days ago.
-func seedNodesFixture(t testing.TB, db *gorm.DB) nodesFixture {
+func seedNodesFixture(t testing.TB, db Executor) nodesFixture {
 	t.Helper()
 	f := nodesFixture{}
 	at := func(d time.Duration) time.Time { return runStatsNow.Add(d) }
 	write := func(name string, started, heartbeat time.Duration, row jobNodeRow) {
-		row.ID = models.NewID()
+		row.ID = ids.NewID()
 		row.StartedAt, row.HeartbeatAt = at(started), at(heartbeat)
 		seedNode(t, db, row)
 		f[name] = row.ID
@@ -783,7 +782,7 @@ func seedNodesFixture(t testing.TB, db *gorm.DB) nodesFixture {
 // checkNodeReads pins ListNodes: the live nodes newest start first, then the
 // stopped ones StoppedSince reaches; stale and drained derived; every field of
 // a node, its JSON decoded.
-func checkNodeReads(t *testing.T, db *gorm.DB) {
+func checkNodeReads(t *testing.T, db Executor) {
 	t.Helper()
 	f := seedNodesFixture(t, db)
 	ctx := fixedClockCtx(runStatsNow)
@@ -823,27 +822,27 @@ func checkNodeReads(t *testing.T, db *gorm.DB) {
 // seedLimiterFixture writes three buckets, one with live holds, an expired
 // one and one that lapses at now itself, one whose only hold has expired, and
 // one with a hold due now, with overrides on two of them.
-func seedLimiterFixture(t testing.TB, db *gorm.DB, now time.Time) {
+func seedLimiterFixture(t testing.TB, db Executor, now time.Time) {
 	t.Helper()
 	one, two, ten, twenty := 1, 2, 10, 20
-	require.NoError(t, db.Create(&[]limiterBucketRow{
+	require.NoError(t, gormOf(db).Create(&[]limiterBucketRow{
 		{Resource: "res:a", Tokens: 5, RefilledAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Minute), MaxConcurrentOverride: &two},
 		{Resource: "res:b", Tokens: 0, RefilledAt: now.Add(-time.Hour), UpdatedAt: now.Add(-2 * time.Minute), RateOverride: &ten, BurstOverride: &twenty},
 		{Resource: "res:c", Tokens: 3, RefilledAt: now.Add(-time.Hour), UpdatedAt: now.Add(-3 * time.Minute), MaxConcurrentOverride: &one},
 	}).Error)
-	require.NoError(t, db.Create(&[]limiterHoldRow{
-		{Token: models.NewID(), Resource: "res:a", N: 2, ExpiresAt: now.Add(time.Minute)},
-		{Token: models.NewID(), Resource: "res:a", N: 1, ExpiresAt: now.Add(30 * time.Second)},
-		{Token: models.NewID(), Resource: "res:a", N: 5, ExpiresAt: now.Add(-time.Second)},
-		{Token: models.NewID(), Resource: "res:b", N: 4, ExpiresAt: now.Add(-time.Minute)},
-		{Token: models.NewID(), Resource: "res:c", N: 4, ExpiresAt: now},
+	require.NoError(t, gormOf(db).Create(&[]limiterHoldRow{
+		{Token: ids.NewID(), Resource: "res:a", N: 2, ExpiresAt: now.Add(time.Minute)},
+		{Token: ids.NewID(), Resource: "res:a", N: 1, ExpiresAt: now.Add(30 * time.Second)},
+		{Token: ids.NewID(), Resource: "res:a", N: 5, ExpiresAt: now.Add(-time.Second)},
+		{Token: ids.NewID(), Resource: "res:b", N: 4, ExpiresAt: now.Add(-time.Minute)},
+		{Token: ids.NewID(), Resource: "res:c", N: 4, ExpiresAt: now},
 	}).Error)
 }
 
 // checkLimiterReads pins ListLimiters: each bucket's stored tokens, update time
 // and overrides, its live holds summed (a hold due now is live) and their
 // soonest expiry, and an expired hold counting nothing.
-func checkLimiterReads(t *testing.T, db *gorm.DB) {
+func checkLimiterReads(t *testing.T, db Executor) {
 	t.Helper()
 	seedLimiterFixture(t, db, runStatsNow)
 	infos, err := ListLimiters(fixedClockCtx(runStatsNow), execOf(db))
@@ -872,9 +871,9 @@ func checkLimiterReads(t *testing.T, db *gorm.DB) {
 // seedQueueSamples writes queue samples around [from, from+20m): two in the
 // first five minutes, one in the third, one at the window's end and one before
 // it, and one of another queue.
-func seedQueueSamples(t testing.TB, db *gorm.DB, from time.Time) {
+func seedQueueSamples(t testing.TB, db Executor, from time.Time) {
 	t.Helper()
-	require.NoError(t, db.Create(&[]jobQueueSampleRow{
+	require.NoError(t, gormOf(db).Create(&[]jobQueueSampleRow{
 		{Queue: "hist-q", SampledAt: from.Add(-time.Minute), Ready: 99},
 		{Queue: "hist-q", SampledAt: from, Ready: 3, OldestReadyMs: 1000},
 		{Queue: "hist-q", SampledAt: from.Add(2 * time.Minute), Ready: 7, Running: 1, OldestReadyMs: 500},
@@ -886,7 +885,7 @@ func seedQueueSamples(t testing.TB, db *gorm.DB, from time.Time) {
 
 // checkQueueHistoryReads pins QueueDepthHistory: each bucket's maxima over
 // the queue's samples in [From, To), empty buckets included.
-func checkQueueHistoryReads(t *testing.T, db *gorm.DB) {
+func checkQueueHistoryReads(t *testing.T, db Executor) {
 	t.Helper()
 	from := rollupBase.Add(time.Hour)
 	seedQueueSamples(t, db, from)
@@ -912,22 +911,22 @@ type runLogFixture struct {
 
 // seedRunLogFixture writes five lines of one run at five levels, and a line of
 // another run.
-func seedRunLogFixture(t testing.TB, db *gorm.DB, now time.Time) runLogFixture {
+func seedRunLogFixture(t testing.TB, db Executor, now time.Time) runLogFixture {
 	t.Helper()
-	f := runLogFixture{runID: models.NewID(), jobID: mintIDAt(now.Add(-time.Hour))}
+	f := runLogFixture{runID: ids.NewID(), jobID: mintIDAt(now.Add(-time.Hour))}
 	line := func(runID string, seq int64, level slog.Level, msg, attrs string) jobRunLogRow {
 		return jobRunLogRow{
 			RunID: runID, Seq: seq, JobID: f.jobID, LoggedAt: now.Add(time.Duration(seq) * time.Second),
 			Level: int64(level), Message: msg, Attrs: jsonText(attrs),
 		}
 	}
-	require.NoError(t, db.Create(&[]jobRunLogRow{
+	require.NoError(t, gormOf(db).Create(&[]jobRunLogRow{
 		line(f.runID, 1, slog.LevelDebug, "starting", `{}`),
 		line(f.runID, 2, slog.LevelInfo, "fetched", `{"n": 3}`),
 		line(f.runID, 3, slog.LevelWarn, "slow upstream", `{"http": {"status": 429}}`),
 		line(f.runID, 4, slog.LevelError, "gave up", `{"err": "timeout", "attempt": 2}`),
 		line(f.runID, 5, slog.LevelInfo+2, "done", `{}`),
-		line(models.NewID(), 1, slog.LevelInfo, "another run", `{}`),
+		line(ids.NewID(), 1, slog.LevelInfo, "another run", `{}`),
 	}).Error)
 	return f
 }
@@ -935,7 +934,7 @@ func seedRunLogFixture(t testing.TB, db *gorm.DB, now time.Time) runLogFixture {
 // checkRunLogReads pins ListRunLogs: a run's lines in sequence order, after
 // AfterSeq, at or above MinLevel, a page at a time, their attributes compacted
 // and an empty set read as nothing.
-func checkRunLogReads(t *testing.T, db *gorm.DB) {
+func checkRunLogReads(t *testing.T, db Executor) {
 	t.Helper()
 	f := seedRunLogFixture(t, db, runStatsNow)
 	ctx := context.Background()
@@ -964,7 +963,7 @@ func checkRunLogReads(t *testing.T, db *gorm.DB) {
 	assert.Equal(t, []int{3, 4}, seqs(ListRunLogsParams{MinLevel: &warn}))
 	assert.Equal(t, []int{1, 2}, seqs(ListRunLogsParams{Limit: 2}))
 	assert.Equal(t, []int{4}, seqs(ListRunLogsParams{AfterSeq: 3, MinLevel: &warn, Limit: 1}))
-	none, err := ListRunLogs(ctx, execOf(db), models.NewID(), ListRunLogsParams{})
+	none, err := ListRunLogs(ctx, execOf(db), ids.NewID(), ListRunLogsParams{})
 	require.NoError(t, err)
 	assert.NotNil(t, none)
 	assert.Empty(t, none, "a run with no lines")
@@ -972,21 +971,21 @@ func checkRunLogReads(t *testing.T, db *gorm.DB) {
 
 // checkReadsInATransaction pins that each read runs inside the transaction it
 // is handed: rows the transaction wrote are read, and gone once it rolls back.
-func checkReadsInATransaction(t *testing.T, db *gorm.DB) {
+func checkReadsInATransaction(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := fixedClockCtx(runStatsNow)
-	tx := db.Begin()
-	require.NoError(t, tx.Error)
-	defer tx.Rollback()
+	tx := gormOf(db).Begin()
+	require.NoError(t, gormOf(tx).Error)
+	defer gormOf(tx).Rollback()
 
-	seedFeedFixture(t, tx)
-	seedHealthJobs(t, tx, runStatsNow, healthJob{state: StateAvailable, due: -time.Minute})
-	seedFailure(t, tx, runStatsNow.Add(-time.Minute), 1, "in the transaction", false)
-	f := seedAuditFixture(t, tx)
-	seedNodeStartsFixture(t, tx)
-	seedLimiterFixture(t, tx, runStatsNow)
-	seedQueueSamples(t, tx, runStatsNow.Add(-time.Hour))
-	logs := seedRunLogFixture(t, tx, runStatsNow)
+	seedFeedFixture(t, execOf(tx))
+	seedHealthJobs(t, execOf(tx), runStatsNow, healthJob{state: StateAvailable, due: -time.Minute})
+	seedFailure(t, execOf(tx), runStatsNow.Add(-time.Minute), 1, "in the transaction", false)
+	f := seedAuditFixture(t, execOf(tx))
+	seedNodeStartsFixture(t, execOf(tx))
+	seedLimiterFixture(t, execOf(tx), runStatsNow)
+	seedQueueSamples(t, execOf(tx), runStatsNow.Add(-time.Hour))
+	logs := seedRunLogFixture(t, execOf(tx), runStatsNow)
 
 	feed, err := ListRunFinishes(ctx, execOf(tx), ListRunFinishesParams{Since: runStatsNow.Add(-time.Hour)})
 	require.NoError(t, err)
@@ -1019,7 +1018,7 @@ func checkReadsInATransaction(t *testing.T, db *gorm.DB) {
 	lines, err := ListRunLogs(ctx, execOf(tx), logs.runID, ListRunLogsParams{})
 	require.NoError(t, err)
 	assert.Len(t, lines, 5, "ListRunLogs")
-	require.NoError(t, tx.Rollback().Error)
+	require.NoError(t, gormOf(tx).Rollback().Error)
 
 	audit, err = ListAudit(ctx, execOf(db), ListAuditParams{})
 	require.NoError(t, err)

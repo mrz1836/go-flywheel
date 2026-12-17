@@ -10,7 +10,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // captureSQL runs fn against a session of db that records its statements, and
@@ -22,24 +21,19 @@ import (
 // interpolates each one's bound values, as GORM's logger renders a statement,
 // so what comes back is directly EXPLAIN-able. The SQLite version check the
 // executor runs once per process is not the API's, and is left out.
-func captureSQL(t *testing.T, db *gorm.DB, fn func(db *gorm.DB)) []string {
+func captureSQL(t *testing.T, db Executor, fn func(db Executor)) []string {
 	t.Helper()
 	var (
 		mu  sync.Mutex
 		out []string
 	)
-	// A GORM session with a context of its own has a statement of its own, so the
-	// hook stays off db. It keeps db's context.
-	ctx := db.Statement.Context
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	capture := db.Session(&gorm.Session{Context: ctx})
+	// A session has a hook slot of its own, so the hook stays off db.
+	capture := testDBOf(t, db).session()
 	hookStatements(t, capture, stmtHook{before: func(_ context.Context, query string, args []any) error {
 		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "SELECT") &&
 			normalizeSQL(query) != "SELECT sqlite_version()" {
 			mu.Lock()
-			out = append(out, db.Explain(query, args...))
+			out = append(out, explainedSQL(db, query, args))
 			mu.Unlock()
 		}
 		return nil
@@ -54,7 +48,7 @@ func captureSQL(t *testing.T, db *gorm.DB, fn func(db *gorm.DB)) []string {
 // planReader is one new read API driven for its statements.
 type planReader struct {
 	name string
-	run  func(t *testing.T, db *gorm.DB)
+	run  func(t *testing.T, db Executor)
 	// orderedPage marks a read whose plan must also avoid a sort: its index
 	// hands rows back in page order, which is the whole point of the index.
 	orderedPage bool
@@ -68,58 +62,58 @@ type planReader struct {
 //
 //nolint:gochecknoglobals // shared fixture
 var planReaders = []planReader{
-	{name: "Stats raw tail", run: func(t *testing.T, db *gorm.DB) {
+	{name: "Stats raw tail", run: func(t *testing.T, db Executor) {
 		_, err := Stats(context.Background(), execOf(db), StatsParams{From: rollupBase, To: rollupBase.Add(time.Hour), MaxRawSpan: -1})
 		require.NoError(t, err)
 	}},
-	{name: "Stats rolled hours", run: func(t *testing.T, db *gorm.DB) {
+	{name: "Stats rolled hours", run: func(t *testing.T, db Executor) {
 		_, err := Stats(context.Background(), execOf(db), StatsParams{From: rollupBase.Add(-48 * time.Hour), To: rollupBase, Kind: "a"})
 		require.NoError(t, err)
 	}},
-	{name: "StatsSeries", run: func(t *testing.T, db *gorm.DB) {
+	{name: "StatsSeries", run: func(t *testing.T, db Executor) {
 		_, err := StatsSeries(context.Background(), execOf(db), SeriesParams{From: rollupBase.Add(-6 * time.Hour), To: rollupBase.Add(2 * time.Hour)})
 		require.NoError(t, err)
 	}},
-	{name: "rollup pass", run: func(t *testing.T, db *gorm.DB) {
+	{name: "rollup pass", run: func(t *testing.T, db Executor) {
 		_, err := rollupPass(context.Background(), execOf(db), rollupBase.Add(3*time.Hour),
 			rollupConfig{grace: defaultStatsRollupGrace, maxHours: 2, retention: defaultStatsRetention})
 		require.NoError(t, err)
 	}},
-	{name: "Baselines", run: func(t *testing.T, db *gorm.DB) {
+	{name: "Baselines", run: func(t *testing.T, db Executor) {
 		_, err := Baselines(context.Background(), execOf(db), 0)
 		require.NoError(t, err)
 	}},
-	{name: "Anomalies", run: func(t *testing.T, db *gorm.DB) {
+	{name: "Anomalies", run: func(t *testing.T, db Executor) {
 		_, err := Anomalies(context.Background(), execOf(db), AnomalyParams{})
 		require.NoError(t, err)
 	}},
-	{name: "ListRunning", run: func(t *testing.T, db *gorm.DB) {
+	{name: "ListRunning", run: func(t *testing.T, db Executor) {
 		_, err := ListRunning(context.Background(), execOf(db), ListRunningParams{})
 		require.NoError(t, err)
 	}},
-	{name: "ListFinished", orderedPage: true, run: func(t *testing.T, db *gorm.DB) {
+	{name: "ListFinished", orderedPage: true, run: func(t *testing.T, db Executor) {
 		_, err := ListFinished(context.Background(), execOf(db), ListFinishedParams{
 			Before: &FinishedCursor{FinalizedAt: rollupBase, ID: "zzz"},
 		})
 		require.NoError(t, err)
 	}},
-	{name: "RecentFailures", orderedPage: true, run: func(t *testing.T, db *gorm.DB) {
+	{name: "RecentFailures", orderedPage: true, run: func(t *testing.T, db Executor) {
 		_, err := RecentFailures(context.Background(), execOf(db), RecentFailuresParams{})
 		require.NoError(t, err)
 	}},
-	{name: "SlowRuns", run: func(t *testing.T, db *gorm.DB) {
+	{name: "SlowRuns", run: func(t *testing.T, db Executor) {
 		_, err := SlowRuns(fixedClockCtx(rollupBase), execOf(db), SlowRunsParams{Kind: "a"})
 		require.NoError(t, err)
 	}},
-	{name: "QueueDepths", run: func(t *testing.T, db *gorm.DB) {
+	{name: "QueueDepths", run: func(t *testing.T, db Executor) {
 		_, err := QueueDepths(fixedClockCtx(rollupBase), execOf(db))
 		require.NoError(t, err)
 	}},
-	{name: "CountActiveByKind", run: func(t *testing.T, db *gorm.DB) {
+	{name: "CountActiveByKind", run: func(t *testing.T, db Executor) {
 		_, err := CountActiveByKind(context.Background(), execOf(db))
 		require.NoError(t, err)
 	}},
-	{name: "ListJobs", orderedPage: true, pkWalk: true, run: func(t *testing.T, db *gorm.DB) {
+	{name: "ListJobs", orderedPage: true, pkWalk: true, run: func(t *testing.T, db Executor) {
 		_, err := ListJobs(context.Background(), execOf(db), ListJobsParams{BeforeID: "zzz"})
 		require.NoError(t, err)
 	}},
@@ -128,7 +122,7 @@ var planReaders = []planReader{
 // seedPlanData gives every reader something to read: rolled history, a raw
 // tail, running and ready jobs, and a legacy row so the kind-resolving subquery
 // is in the plan.
-func seedPlanData(t *testing.T, db *gorm.DB) {
+func seedPlanData(t *testing.T, db Executor) {
 	t.Helper()
 	var runs []histRun
 	for i := range 48 {
@@ -176,7 +170,7 @@ func TestNewReadsNeverScanATableSQLite(t *testing.T) {
 	seedPlanData(t, db)
 	for _, r := range planReaders {
 		t.Run(r.name, func(t *testing.T) {
-			for _, stmt := range captureSQL(t, db, func(db *gorm.DB) { r.run(t, db) }) {
+			for _, stmt := range captureSQL(t, db, func(db Executor) { r.run(t, db) }) {
 				plan := sqlitePlan(t, db, stmt)
 				if !r.pkWalk {
 					assert.Empty(t, fullScans(plan, stmt), "statement:\n%s\nplan:\n%s", stmt, plan)

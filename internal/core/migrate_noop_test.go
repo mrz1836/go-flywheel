@@ -47,10 +47,10 @@ func (r *ddlRecorder) statements() []string {
 // for no effect: GORM's PostgreSQL migrator, for one, re-sets every quoted jsonb
 // default on each run (an ACCESS EXCLUSIVE lock on jobs), and an unconditional
 // storage ALTER waits on autovacuum.
-func assertMigrateOfACurrentSchemaRunsNoDDL(t *testing.T, db *gorm.DB) {
+func assertMigrateOfACurrentSchemaRunsNoDDL(t *testing.T, db Executor) {
 	t.Helper()
 	rec := &ddlRecorder{Interface: logger.Default.LogMode(logger.Silent)}
-	session := db.Session(&gorm.Session{Logger: rec})
+	session := gormOf(db).Session(&gorm.Session{Logger: rec})
 	require.NoError(t, MigrateWithOptions(execOf(session), MigrateOpts{Concurrently: true}))
 	assert.Empty(t, rec.statements(), "a Migrate of an up-to-date schema issues no DDL")
 }

@@ -10,18 +10,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/robfig/cron/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 func TestUpsertPeriodicInsertsIntervalDefinition(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{
 		Slug: "p-interval", Kind: "test.k", Every: time.Minute, Active: true,
@@ -92,7 +92,7 @@ func TestUpsertPeriodicInsertHonorsActive(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			base := time.Now().UTC().Truncate(time.Second)
-			ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+			ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 			require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{
 				Slug: "p-" + name, Kind: "test.honors", Every: time.Minute, Active: tt.active,
@@ -105,7 +105,7 @@ func TestUpsertPeriodicInsertHonorsActive(t *testing.T) {
 
 			// Past its first fire time only the active definition enqueues.
 			n, err := newScheduler(t, db).Tick(clockCtx(context.Background(),
-				models.NewFixedClock(base.Add(90*time.Second))))
+				clock.NewFixedClock(base.Add(90*time.Second))))
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantJobs, n)
 			assert.EqualValues(t, tt.wantJobs, jobCount(t, db, "test.honors"))
@@ -123,13 +123,13 @@ func TestJobPeriodicsIsActiveStillDefaultsTrue(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 
-	require.NoError(t, db.Exec(
+	require.NoError(t, gormOf(db).Exec(
 		`INSERT INTO job_periodics(id, slug, kind, args_template, queue, interval_seconds, next_run_at, created_at, updated_at)
 		 VALUES (?,?,?,?,?,?,?,?,?)`,
-		models.NewID(), "raw", "k", "{}", "periodic", 60, now, now, now,
+		ids.NewID(), "raw", "k", "{}", "periodic", 60, now, now, now,
 	).Error)
 	interval := 60
-	require.NoError(t, db.Create(&jobPeriodicRow{
+	require.NoError(t, gormOf(db).Create(&jobPeriodicRow{
 		Slug: "gorm", Kind: "k", NextRunAt: now, IntervalSeconds: &interval,
 	}).Error)
 
@@ -223,13 +223,13 @@ func TestPeriodicSpecCronErrorKeepsItsText(t *testing.T) {
 
 // insertCompetingPeriodic writes a job_periodics row for slug directly, the way a
 // second host's insert would land between this one's lookup and its insert.
-func insertCompetingPeriodic(t *testing.T, db *gorm.DB, slug string) {
+func insertCompetingPeriodic(t *testing.T, db Executor, slug string) {
 	t.Helper()
 	now := time.Now().UTC()
-	require.NoError(t, db.Exec(
+	require.NoError(t, gormOf(db).Exec(
 		`INSERT INTO job_periodics(id, slug, kind, args_template, queue, cron_expr, next_run_at, is_active, created_at, updated_at)
 		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		models.NewID(), slug, "test.competitor", "{}", "competitor", "0 3 * * *", now.Add(time.Hour), false, now, now,
+		ids.NewID(), slug, "test.competitor", "{}", "competitor", "0 3 * * *", now.Add(time.Hour), false, now, now,
 	).Error)
 }
 
@@ -244,7 +244,7 @@ var periodicReadSQL = regexp.MustCompile(`^SELECT .* FROM job_periodics\b`)
 // job_periodics: the moment after UpsertPeriodic's lookup found nothing. It is
 // the deterministic form of a race: a second host's insert lands in the window
 // between UpsertPeriodic's lookup and its own insert.
-func afterPeriodicLookupMiss(t *testing.T, db *gorm.DB, fn func()) {
+func afterPeriodicLookupMiss(t *testing.T, db Executor, fn func()) {
 	t.Helper()
 	var fired atomic.Bool
 	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
@@ -292,7 +292,7 @@ func TestUpsertPeriodicReportsARowRemovedMidUpsert(t *testing.T) {
 	var deleteNext atomic.Bool
 	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
 		if periodicReadSQL.MatchString(normalizeSQL(query)) && deleteNext.CompareAndSwap(true, false) {
-			require.NoError(t, db.Exec(`DELETE FROM job_periodics WHERE slug = ?`, "p").Error)
+			require.NoError(t, gormOf(db).Exec(`DELETE FROM job_periodics WHERE slug = ?`, "p").Error)
 		}
 		return nil
 	}})
@@ -310,7 +310,7 @@ func TestUpsertPeriodicReportsARowRemovedMidUpsert(t *testing.T) {
 // insert of a slug lands and the second is skipped, and each says which. The
 // fixes that rely on the flag — UpsertPeriodic's adopt path and the reconcile's
 // warn-once — rest on the insert's affected-row count being exact.
-func assertInsertPeriodicReportsWhetherItLanded(t *testing.T, db *gorm.DB) {
+func assertInsertPeriodicReportsWhetherItLanded(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -346,13 +346,13 @@ func TestUpsertPeriodicThenSchedulerFiresWhenDue(t *testing.T) {
 
 	// Upsert at base: next_run_at becomes base + 60s.
 	require.NoError(t, UpsertPeriodic(
-		models.WithClock(context.Background(), models.NewFixedClock(base)), execOf(db),
+		clock.WithClock(context.Background(), clock.NewFixedClock(base)), execOf(db),
 		PeriodicSpec{Slug: "fires", Kind: "test.success", Every: time.Minute, Active: true},
 	))
 
 	// At base+90s the definition is due; a tick fires it through the same insert
 	// core the Scheduler uses.
-	fireCtx := models.WithClock(context.Background(), models.NewFixedClock(base.Add(90*time.Second)))
+	fireCtx := clock.WithClock(context.Background(), clock.NewFixedClock(base.Add(90*time.Second)))
 	n, err := newScheduler(t, db).Tick(fireCtx)
 	require.NoError(t, err)
 	assert.Positive(t, n, "the upserted periodic fires once due")
@@ -379,7 +379,7 @@ func TestRetryJobActiveJobReturnsToAvailable(t *testing.T) {
 			leased := base.Add(time.Minute)
 			finalized := base.Add(-time.Hour)
 			token := "tok"
-			ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+			ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 			seedJob(t, db, jobRow{
 				ID: "j", Kind: "k", State: string(state),
@@ -417,7 +417,7 @@ func TestRetryJobTerminalJobIsRefused(t *testing.T) {
 			db := newDB(t)
 			base := time.Now().UTC().Truncate(time.Second)
 			finalized := base.Add(-time.Hour)
-			ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+			ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 			seedJob(t, db, jobRow{
 				ID: "j-terminal", Kind: "k", State: string(state), FinalizedAt: &finalized,
@@ -473,7 +473,7 @@ func TestRetryJobResetAttemptsRestoresBudgetAsHeadroom(t *testing.T) {
 			db := newDB(t)
 			base := time.Now().UTC().Truncate(time.Second)
 			finalized := base.Add(-time.Hour)
-			ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+			ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 			seedJob(t, db, jobRow{
 				ID: "j", Kind: "k", State: string(StateDiscarded),
@@ -518,7 +518,7 @@ func TestRetryJobDelaySchedulesIntoTheFuture(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	seedJob(t, db, jobRow{ID: "j", Kind: "k", State: string(StateRetryable)})
 	require.NoError(t, RetryJobWithOptions(ctx, execOf(db), "j", RetryOpts{Delay: 10 * time.Minute}))
@@ -562,7 +562,7 @@ func TestRetryJobSoftDeletedReturnsErrJobNotFound(t *testing.T) {
 	ctx := context.Background()
 
 	seedJob(t, db, jobRow{ID: "j-gone", Kind: "k", State: string(StateAvailable)})
-	require.NoError(t, db.Delete(&jobRow{}, "id = ?", "j-gone").Error)
+	require.NoError(t, gormOf(db).Delete(&jobRow{}, "id = ?", "j-gone").Error)
 
 	// A soft-deleted job is invisible to the guarded update and the classifying
 	// count alike, so it reads as missing rather than terminal — even under Force.
@@ -575,7 +575,7 @@ func TestRetryJobSoftDeletedReturnsErrJobNotFound(t *testing.T) {
 // allows one live holder — reports the collision as already enqueued, names the
 // holder, and leaves the job as it was. It is shared by the SQLite and
 // (integration) PostgreSQL suites.
-func assertRetryForceOnAHeldActiveKeyNamesTheHolder(t *testing.T, db *gorm.DB) {
+func assertRetryForceOnAHeldActiveKeyNamesTheHolder(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	c := NewClient(execOf(db))
@@ -608,7 +608,7 @@ func TestRetryJobForceOnAHeldActiveKeyNamesTheHolder(t *testing.T) {
 // usable: the caller's next write and its commit succeed. On PostgreSQL a failed
 // UPDATE aborts the transaction it runs in, so without a savepoint around it the
 // holder read and everything after it fail with 25P02.
-func assertRetryForceOnACallerTransactionLeavesItUsable(t *testing.T, db *gorm.DB) {
+func assertRetryForceOnACallerTransactionLeavesItUsable(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	c := NewClient(execOf(db))
@@ -620,7 +620,7 @@ func assertRetryForceOnACallerTransactionLeavesItUsable(t *testing.T, db *gorm.D
 	require.NoError(t, err)
 
 	var retryErr error
-	err = db.Transaction(func(tx *gorm.DB) error {
+	err = inTx(context.Background(), execOf(db), func(tx Executor) error {
 		retryErr = RetryJobWithOptions(ctx, execOf(tx), first, RetryOpts{Force: true})
 		_, e := Enqueue(ctx, c, "after", []byte(`{}`), InsertOpts{Exec: execOf(tx)})
 		return e
@@ -629,7 +629,7 @@ func assertRetryForceOnACallerTransactionLeavesItUsable(t *testing.T, db *gorm.D
 	require.NoError(t, err, "the caller's transaction stays usable and commits")
 
 	var after int64
-	require.NoError(t, db.Model(&jobRow{}).Where("kind = ?", "after").Count(&after).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("kind = ?", "after").Count(&after).Error)
 	assert.EqualValues(t, 1, after, "the caller's write after the refused retry committed")
 	assert.Equal(t, string(StateCancelled), jobState(t, db, first), "the refused retry left the job as it was")
 }
@@ -696,10 +696,10 @@ func TestCancelJobMissingReturnsErrJobNotFound(t *testing.T) {
 // jobRowByID reads a whole jobs row. The cancel tests assert on nullable time
 // columns (finalized_at, leased_until), which jobState's bare Scan into a string
 // cannot express — that helper only works because state is NOT NULL.
-func jobRowByID(t *testing.T, db *gorm.DB, jobID string) jobRow {
+func jobRowByID(t *testing.T, db Executor, jobID string) jobRow {
 	t.Helper()
 	var row jobRow
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", jobID).First(&row).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", jobID).First(&row).Error)
 	return row
 }
 
@@ -718,7 +718,7 @@ func TestCancelJobTerminalJobIsRefused(t *testing.T) {
 			db := newDB(t)
 			base := time.Now().UTC().Truncate(time.Second)
 			finalized := base.Add(-time.Hour)
-			ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+			ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 			seedJob(t, db, jobRow{
 				ID: "j-terminal", Kind: "k", State: string(state), FinalizedAt: &finalized,
@@ -750,7 +750,7 @@ func TestCancelJobActiveJobMovesToCancelled(t *testing.T) {
 			db := newDB(t)
 			base := time.Now().UTC().Truncate(time.Second)
 			leased := base.Add(time.Minute)
-			ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+			ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 			seedJob(t, db, jobRow{
 				ID: "j-active", Kind: "k", State: string(state), LeasedUntil: &leased,
@@ -773,7 +773,7 @@ func TestCancelJobSoftDeletedReturnsErrJobNotFound(t *testing.T) {
 	ctx := context.Background()
 
 	seedJob(t, db, jobRow{ID: "j-gone", Kind: "k", State: string(StateAvailable)})
-	require.NoError(t, db.Delete(&jobRow{}, "id = ?", "j-gone").Error)
+	require.NoError(t, gormOf(db).Delete(&jobRow{}, "id = ?", "j-gone").Error)
 
 	// A soft-deleted job is invisible to the guarded update and to the classifying
 	// count alike, so it reads as missing rather than terminal.
@@ -923,7 +923,7 @@ func TestPeriodicViewReportsPauseZoneAndLastJob(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	t0 := time.Now().UTC().Truncate(time.Minute)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(t0))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(t0))
 	for _, spec := range []PeriodicSpec{
 		{Slug: "zoned", Kind: "test.zoned", Cron: "CRON_TZ=America/New_York 0 6 * * *", Active: true},
 		{Slug: "tz", Kind: "test.tz", Cron: "TZ=Europe/Paris 30 7 * * *", Active: true},
@@ -936,7 +936,7 @@ func TestPeriodicViewReportsPauseZoneAndLastJob(t *testing.T) {
 	require.NoError(t, PausePeriodic(WithActor(ctx, operator), execOf(db), "zoned"))
 	jobID, err := TriggerPeriodic(ctx, NewClient(execOf(db)), "zoned")
 	require.NoError(t, err)
-	n, err := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db))}).Tick(clockCtx(context.Background(), models.NewFixedClock(t0.Add(time.Minute))))
+	n, err := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db))}).Tick(clockCtx(context.Background(), clock.NewFixedClock(t0.Add(time.Minute))))
 	require.NoError(t, err)
 	require.Equal(t, 1, n, "every fires")
 

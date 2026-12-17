@@ -7,18 +7,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // writePathOpener builds the database and Driver a write-path case runs
 // against, so one suite proves both dialects.
-type writePathOpener func(t *testing.T) (*gorm.DB, Driver)
+type writePathOpener func(t *testing.T) (*testDB, Driver)
 
 // sqliteWritePath is the SQLite opener.
-func sqliteWritePath(t *testing.T) (*gorm.DB, Driver) {
+func sqliteWritePath(t *testing.T) (*testDB, Driver) {
 	t.Helper()
 	db := newDB(t)
 	return db, noGraceSQLiteDriver(db)
@@ -35,28 +35,28 @@ var writePathT0 = time.Date(2026, 3, 8, 6, 30, 0, 0, time.FixedZone("UTC-5", -5*
 // claimForWritePath enqueues one job (kind "stats.write", queue "wq") at T0,
 // claims it at T0+3s through the real Dequeue, and inserts its run stub — the
 // exact sequence a Runner performs before the worker runs.
-func claimForWritePath(t *testing.T, db *gorm.DB, d Driver, maxAttempts int) (RawJob, string) {
+func claimForWritePath(t *testing.T, db Executor, d Driver, maxAttempts int) (RawJob, string) {
 	t.Helper()
-	ctx := clockCtx(context.Background(), models.NewFixedClock(writePathT0))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(writePathT0))
 	_, err := Enqueue(ctx, NewClient(execOf(db)), "stats.write", []byte(`{}`),
 		InsertOpts{Queue: "wq", MaxAttempts: maxAttempts})
 	require.NoError(t, err)
 
 	start := writePathT0.Add(3 * time.Second)
-	claimCtx := clockCtx(context.Background(), models.NewFixedClock(start))
+	claimCtx := clockCtx(context.Background(), clock.NewFixedClock(start))
 	jobs, err := d.Dequeue(claimCtx, []string{"wq"}, AnyClass, true, 1, 10*time.Second)
 	require.NoError(t, err)
 	require.Len(t, jobs, 1)
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(claimCtx, runID, jobs[0], start, "local", "exec-1"))
 	return jobs[0], runID
 }
 
 // loadRun reads one run row back.
-func loadRun(t *testing.T, db *gorm.DB, runID string) jobRunRow {
+func loadRun(t *testing.T, db Executor, runID string) jobRunRow {
 	t.Helper()
 	var row jobRunRow
-	require.NoError(t, db.Where("id = ?", runID).First(&row).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", runID).First(&row).Error)
 	return row
 }
 
@@ -284,7 +284,7 @@ func TestRunTimestampsAreStampedInUTCSQLite(t *testing.T) {
 		FinishedAt string
 		CreatedAt  string
 	}
-	require.NoError(t, db.Raw(`SELECT CAST(started_at AS TEXT) AS started_at, CAST(finished_at AS TEXT) AS finished_at,
+	require.NoError(t, gormOf(db).Raw(`SELECT CAST(started_at AS TEXT) AS started_at, CAST(finished_at AS TEXT) AS finished_at,
 		CAST(created_at AS TEXT) AS created_at FROM job_runs WHERE id = ?`, runID).Scan(&stored).Error)
 	for name, v := range map[string]string{
 		"started_at": stored.StartedAt, "finished_at": stored.FinishedAt, "created_at": stored.CreatedAt,
@@ -347,7 +347,7 @@ func TestRunnerPathStampsAnalyticsColumns(t *testing.T) {
 
 	for id, want := range map[string]JobState{okID: StateSucceeded, failID: StateDiscarded} {
 		var row jobRunRow
-		require.NoError(t, db.Where("job_id = ?", id).First(&row).Error)
+		require.NoError(t, gormOf(db).Where("job_id = ?", id).First(&row).Error)
 		assert.Equal(t, "stats.runner", row.Kind)
 		assert.Equal(t, defaultQueue, row.Queue)
 		assert.NotNil(t, row.QueueWaitMs)
@@ -372,13 +372,13 @@ func TestRetentionDeletesFinishEntriesInChunks(t *testing.T) {
 			ExecutorID: "x", Outcome: string(OutcomeSnooze), StartedAt: fin, FinishedAt: &fin,
 		}
 	}
-	require.NoError(t, db.CreateInBatches(runs, 200).Error)
-	require.NoError(t, db.Exec(fmt.Sprintf(finishLogInsert, "job_runs", "")).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(runs, 200).Error)
+	require.NoError(t, gormOf(db).Exec(fmt.Sprintf(finishLogInsert, "job_runs", "")).Error)
 
 	n, err := DeleteFinishedJobs(context.Background(), execOf(db), at.Add(time.Hour))
 	require.NoError(t, err)
 	require.EqualValues(t, 1, n)
 	var left int64
-	require.NoError(t, db.Model(&jobRunFinishRow{}).Count(&left).Error)
+	require.NoError(t, gormOf(db).Model(&jobRunFinishRow{}).Count(&left).Error)
 	assert.Zero(t, left, "every entry is gone, across more than one chunk")
 }

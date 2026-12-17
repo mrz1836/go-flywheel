@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // realworld_scenarios_test.go models a sports / data-intelligence ingestion
@@ -154,10 +154,10 @@ func TestRealWorldIngestionFanOutDAG(t *testing.T) {
 }
 
 // enqueuedChildren reads the enqueued_children audit column for a run.
-func enqueuedChildren(t *testing.T, db *gorm.DB, runID string) int {
+func enqueuedChildren(t *testing.T, db Executor, runID string) int {
 	t.Helper()
 	var n int
-	require.NoError(t, db.Table("job_runs").Select("enqueued_children").Where("id = ?", runID).Scan(&n).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Select("enqueued_children").Where("id = ?", runID).Scan(&n).Error)
 	return n
 }
 
@@ -177,15 +177,15 @@ func TestRealWorldPeriodicPolling(t *testing.T) {
 
 		// A fresh schedule seeds next_run_at = base + Every, so it does not fire
 		// immediately at base.
-		require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), models.NewFixedClock(base)),
+		require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), clock.NewFixedClock(base)),
 			execOf(db), PeriodicSpec{Slug: "ingest", Kind: "rw.periodic.interval", Every: time.Minute, Active: true}))
 
-		atBase, err := sched.Tick(clockCtx(context.Background(), models.NewFixedClock(base)))
+		atBase, err := sched.Tick(clockCtx(context.Background(), clock.NewFixedClock(base)))
 		require.NoError(t, err)
 		assert.Zero(t, atBase, "nothing is due at the seed instant")
 
 		// Advance past the first fire.
-		due := clockCtx(context.Background(), models.NewFixedClock(base.Add(90*time.Second)))
+		due := clockCtx(context.Background(), clock.NewFixedClock(base.Add(90*time.Second)))
 		fired, err := sched.Tick(due)
 		require.NoError(t, err)
 		assert.Positive(t, fired, "the due interval fires")
@@ -204,10 +204,10 @@ func TestRealWorldPeriodicPolling(t *testing.T) {
 		sched := newScheduler(t, db)
 		base := time.Now().UTC().Truncate(time.Minute)
 
-		require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), models.NewFixedClock(base)),
+		require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), clock.NewFixedClock(base)),
 			execOf(db), PeriodicSpec{Slug: "cron-ingest", Kind: "rw.periodic.cron", Cron: "*/1 * * * *", Active: true}))
 
-		due := clockCtx(context.Background(), models.NewFixedClock(base.Add(150*time.Second)))
+		due := clockCtx(context.Background(), clock.NewFixedClock(base.Add(150*time.Second)))
 		fired, err := sched.Tick(due)
 		require.NoError(t, err)
 		assert.Positive(t, fired, "an every-minute cron with slack fires")
@@ -220,11 +220,11 @@ func TestRealWorldPeriodicPolling(t *testing.T) {
 		sched := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), BackfillCap: 10})
 		base := time.Now().UTC().Truncate(time.Second)
 
-		require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), models.NewFixedClock(base)),
+		require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), clock.NewFixedClock(base)),
 			execOf(db), PeriodicSpec{Slug: "lagging", Kind: "rw.periodic.backfill", Every: time.Minute, Active: true}))
 
 		// Tick an hour later: ~60 missed buckets, capped at 10.
-		fired, err := sched.Tick(clockCtx(context.Background(), models.NewFixedClock(base.Add(time.Hour))))
+		fired, err := sched.Tick(clockCtx(context.Background(), clock.NewFixedClock(base.Add(time.Hour))))
 		require.NoError(t, err)
 		assert.Equal(t, 10, fired, "catch-up is bounded by the backfill cap")
 		assert.EqualValues(t, 10, jobCount(t, db, "rw.periodic.backfill"))
@@ -280,8 +280,8 @@ func TestRealWorldRateLimitSnooze(t *testing.T) {
 
 	// max_attempts rose by exactly the snooze count; retry headroom preserved.
 	var maxAttempts, attempt int
-	require.NoError(t, db.Table("jobs").Select("max_attempts").Where("id = ?", id).Scan(&maxAttempts).Error)
-	require.NoError(t, db.Table("jobs").Select("attempt").Where("id = ?", id).Scan(&attempt).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Select("max_attempts").Where("id = ?", id).Scan(&maxAttempts).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Select("attempt").Where("id = ?", id).Scan(&attempt).Error)
 	assert.Equal(t, startMaxAttempts+limited, maxAttempts, "each snooze raised max_attempts by one")
 	assert.LessOrEqual(t, attempt, maxAttempts, "the snooze never erodes retry headroom")
 
@@ -344,7 +344,7 @@ func TestRealWorldTransientBackoff(t *testing.T) {
 
 	// Attempts are strictly monotonic 1..failures+1 across the audit rows.
 	var attempts []int
-	require.NoError(t, db.Table("job_runs").Where("job_id = ?", id).Order("attempt").Pluck("attempt", &attempts).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Where("job_id = ?", id).Order("attempt").Pluck("attempt", &attempts).Error)
 	require.Len(t, attempts, failures+1)
 	for i, a := range attempts {
 		assert.Equal(t, i+1, a, "attempt numbers are strictly monotonic")
@@ -485,8 +485,8 @@ func TestRealWorldTimeoutPrecedence(t *testing.T) {
 	assert.EqualValues(t, 2, w.calls.Load())
 
 	var firstOutcome, firstClass string
-	require.NoError(t, db.Table("job_runs").Select("outcome").Where("job_id = ?", id).Order("attempt").Limit(1).Scan(&firstOutcome).Error)
-	require.NoError(t, db.Table("job_runs").Select("error_class").Where("job_id = ?", id).Order("attempt").Limit(1).Scan(&firstClass).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Select("outcome").Where("job_id = ?", id).Order("attempt").Limit(1).Scan(&firstOutcome).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Select("error_class").Where("job_id = ?", id).Order("attempt").Limit(1).Scan(&firstClass).Error)
 	assert.Equal(t, string(OutcomeTimeout), firstOutcome, "the first attempt records a timeout outcome")
 	assert.Equal(t, string(ErrorTimeout), firstClass, "a deadline overrides the worker classifier")
 }
@@ -523,7 +523,7 @@ func TestRealWorldCrashRecoveryLeaseExpiry(t *testing.T) {
 	// exactly base and the claim is deterministic regardless of wall-clock drift
 	// or stored-time precision.
 	ctx := context.Background()
-	claimCtx := clockCtx(ctx, models.NewFixedClock(base))
+	claimCtx := clockCtx(ctx, clock.NewFixedClock(base))
 	id, err := Insert(claimCtx, NewClient(execOf(db)), recoverArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
@@ -532,11 +532,11 @@ func TestRealWorldCrashRecoveryLeaseExpiry(t *testing.T) {
 	batch, err := driver.Dequeue(claimCtx, []string{"default"}, "local", true, 1, 30*time.Second)
 	require.NoError(t, err)
 	require.Len(t, batch, 1)
-	require.NoError(t, driver.InsertRunStub(claimCtx, models.NewID(), batch[0], base, "local", "deadbeef:1"))
+	require.NoError(t, driver.InsertRunStub(claimCtx, ids.NewID(), batch[0], base, "local", "deadbeef:1"))
 	assert.Equal(t, string(StateRunning), jobState(t, db, id), "the job is leased to the now-dead executor")
 
 	// The lease expires; sweep reclaims it and crashes the stale stub.
-	sweepCtx := clockCtx(ctx, models.NewFixedClock(base.Add(time.Hour)))
+	sweepCtx := clockCtx(ctx, clock.NewFixedClock(base.Add(time.Hour)))
 	sched := newScheduler(t, db)
 	reclaimed, err := sched.Sweep(sweepCtx)
 	require.NoError(t, err)
@@ -554,8 +554,8 @@ func TestRealWorldCrashRecoveryLeaseExpiry(t *testing.T) {
 
 	// Two audit rows: the crashed stub and the successful rerun. No lost work.
 	var crashed, succeeded int64
-	require.NoError(t, db.Table("job_runs").Where("job_id = ? AND outcome = ?", id, string(OutcomeCrashed)).Count(&crashed).Error)
-	require.NoError(t, db.Table("job_runs").Where("job_id = ? AND outcome = ?", id, string(OutcomeSuccess)).Count(&succeeded).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Where("job_id = ? AND outcome = ?", id, string(OutcomeCrashed)).Count(&crashed).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Where("job_id = ? AND outcome = ?", id, string(OutcomeSuccess)).Count(&succeeded).Error)
 	assert.EqualValues(t, 1, crashed, "the stale stub is marked crashed")
 	assert.EqualValues(t, 1, succeeded, "the rerun is recorded as a success")
 }
@@ -568,7 +568,7 @@ func TestRealWorldSupersededFinalizeIsNoDoubleFinalize(t *testing.T) {
 	db := newDB(t)
 	driver := NewSQLiteDriver(execOf(db))
 	base := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(base))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(base))
 
 	id, err := Insert(ctx, NewClient(execOf(db)), recoverArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
@@ -576,7 +576,7 @@ func TestRealWorldSupersededFinalizeIsNoDoubleFinalize(t *testing.T) {
 	batch, err := driver.Dequeue(ctx, []string{"default"}, "local", true, 1, 30*time.Second)
 	require.NoError(t, err)
 	require.Len(t, batch, 1)
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, driver.InsertRunStub(ctx, runID, batch[0], base, "local", "exec-1"))
 
 	// The job is cancelled out from under the running attempt.
@@ -591,20 +591,20 @@ func TestRealWorldSupersededFinalizeIsNoDoubleFinalize(t *testing.T) {
 	assert.Equal(t, string(StateCancelled), jobState(t, db, id), "the cancel is not overwritten by the finishing worker")
 	assert.EqualValues(t, 1, runCount(t, db, id), "the attempt is still audited exactly once")
 	var children int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "rw.recover.child").Count(&children).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "rw.recover.child").Count(&children).Error)
 	assert.Zero(t, children, "a superseded finalize enqueues no follow-ups")
 
 	// Nothing else on the row moved either. The cancel wrote finalized_at and
 	// cleared the token; a superseded finalize that restamped either would be a
 	// partial write the state assertion above cannot see.
 	var row jobRow
-	require.NoError(t, db.Where("id = ?", id).First(&row).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", id).First(&row).Error)
 	require.NotNil(t, row.FinalizedAt)
 	assert.Equal(t, base.UTC(), row.FinalizedAt.UTC(), "finalized_at still reads the cancel's stamp")
 	assert.Nil(t, row.LeaseToken, "the released claim is not re-taken by the attempt that lost it")
 
 	var outcome string
-	require.NoError(t, db.Table("job_runs").Select("outcome").Where("id = ?", runID).Scan(&outcome).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Select("outcome").Where("id = ?", runID).Scan(&outcome).Error)
 	assert.Equal(t, string(OutcomeSuccess), outcome, "the attempt is audited with the outcome it actually had")
 }
 
@@ -661,20 +661,20 @@ func TestRealWorldOutboxPattern(t *testing.T) {
 	ctx := context.Background()
 
 	// Rollback: the job never appears.
-	rolledBack := db.Begin()
-	require.NoError(t, rolledBack.Error)
+	rolledBack := gormOf(db).Begin()
+	require.NoError(t, gormOf(rolledBack).Error)
 	rollbackID, err := Insert(ctx, client, successArgs{V: "rollback"}, InsertOpts{Exec: execOf(rolledBack)})
 	require.NoError(t, err)
-	require.NoError(t, rolledBack.Rollback().Error)
+	require.NoError(t, gormOf(rolledBack).Rollback().Error)
 	_, err = FindJob(ctx, execOf(db), rollbackID)
 	assert.ErrorIs(t, err, ErrJobNotFound, "a rolled-back outbox insert leaves no job")
 
 	// Commit: the job appears and runs.
-	committed := db.Begin()
-	require.NoError(t, committed.Error)
+	committed := gormOf(db).Begin()
+	require.NoError(t, gormOf(committed).Error)
 	commitID, err := Insert(ctx, client, successArgs{V: "commit"}, InsertOpts{Exec: execOf(committed)})
 	require.NoError(t, err)
-	require.NoError(t, committed.Commit().Error)
+	require.NoError(t, gormOf(committed).Commit().Error)
 
 	view, err := FindJob(ctx, execOf(db), commitID)
 	require.NoError(t, err, "a committed outbox insert is visible")
@@ -747,7 +747,7 @@ func TestRealWorldQueueHealthGauges(t *testing.T) {
 	db := newDB(t)
 	client := NewClient(execOf(db))
 	base := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(base))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(base))
 
 	// Three ready jobs, scheduled in the past so the oldest has measurable lag.
 	const ready = 3
@@ -762,7 +762,7 @@ func TestRealWorldQueueHealthGauges(t *testing.T) {
 	require.NoError(t, err)
 	// One running job (in flight).
 	seedJob(t, db, jobRow{
-		ID: models.NewID(), Kind: "test.success", State: string(StateRunning),
+		ID: ids.NewID(), Kind: "test.success", State: string(StateRunning),
 		Attempt: 1, MaxAttempts: 25, CreatedAt: base, UpdatedAt: base, ScheduledAt: base, LeasedUntil: &future,
 	})
 
@@ -792,7 +792,7 @@ func TestRealWorldRetentionRemovesTerminalJobs(t *testing.T) {
 	Register(reg, &successWorker{})
 	client := NewClient(execOf(db))
 	base := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(base))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(base))
 
 	// One job that runs to succeeded (terminal, finalized at base).
 	finishedID, err := Insert(ctx, client, successArgs{V: "done"}, InsertOpts{})
@@ -845,8 +845,8 @@ func TestRealWorldWorkerPanicIsRecovered(t *testing.T) {
 
 	// The panicking attempt was audited as a transient error mentioning the panic.
 	var class, msg string
-	require.NoError(t, db.Table("job_runs").Select("error_class").Where("job_id = ?", id).Order("attempt").Limit(1).Scan(&class).Error)
-	require.NoError(t, db.Table("job_runs").Select("error_message").Where("job_id = ?", id).Order("attempt").Limit(1).Scan(&msg).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Select("error_class").Where("job_id = ?", id).Order("attempt").Limit(1).Scan(&class).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Select("error_message").Where("job_id = ?", id).Order("attempt").Limit(1).Scan(&msg).Error)
 	assert.Equal(t, string(ErrorTransient), class, "a bare panic defaults to a transient classification")
 	assert.True(t, strings.Contains(msg, "panicked"), "the recovered panic is recorded in the audit trail")
 }

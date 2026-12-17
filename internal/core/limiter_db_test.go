@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -14,7 +14,7 @@ import (
 // dbLimiterCtx wraps ctx with a manual clock so a DBLimiter test drives refill and
 // hold expiry deterministically.
 func dbLimiterCtx(clk *manualClock) context.Context {
-	return models.WithClock(context.Background(), clk)
+	return clock.WithClock(context.Background(), clk)
 }
 
 // --- construction ------------------------------------------------------------
@@ -57,7 +57,7 @@ func TestDBLimiterShortCircuitsWhenUnbounded(t *testing.T) {
 	assert.Equal(t, 7, g.N, "an unbounded limiter grants the whole ask")
 
 	var buckets int64
-	require.NoError(t, db.Table("limiter_buckets").Count(&buckets).Error)
+	require.NoError(t, gormOf(db).Table("limiter_buckets").Count(&buckets).Error)
 	assert.Zero(t, buckets, "no bucket row is created when both caps are off")
 }
 
@@ -148,7 +148,7 @@ func TestDBLimiterInlineReclaimSelfHeals(t *testing.T) {
 	assert.Equal(t, 2, g3.N, "the lapsed reservation is reclaimed inline, with no sweeper")
 
 	var live int64
-	require.NoError(t, db.Table("limiter_holds").Where("resource = ? AND n > 0", "r").
+	require.NoError(t, gormOf(db).Table("limiter_holds").Where("resource = ? AND n > 0", "r").
 		Where("expires_at > ?", clk.Now(ctx)).Count(&live).Error)
 	assert.EqualValues(t, 1, live, "only the fresh grant's hold survives")
 }
@@ -200,9 +200,9 @@ func TestDBLimiterSweepReapsExpiredAndDrained(t *testing.T) {
 	require.NoError(t, err)
 
 	// Age one hold past its TTL and drain another to n=0 directly.
-	require.NoError(t, db.Table("limiter_holds").Where("token = ?", expired.Token).
+	require.NoError(t, gormOf(db).Table("limiter_holds").Where("token = ?", expired.Token).
 		Update("expires_at", anchor.Add(-time.Hour)).Error)
-	require.NoError(t, db.Table("limiter_holds").Where("token = ?", drained.Token).
+	require.NoError(t, gormOf(db).Table("limiter_holds").Where("token = ?", drained.Token).
 		Update("n", 0).Error)
 
 	reclaimed, err := lim.Sweep(dbLimiterCtx(newManualClock(anchor)))
@@ -210,7 +210,7 @@ func TestDBLimiterSweepReapsExpiredAndDrained(t *testing.T) {
 	assert.Equal(t, 2, reclaimed, "the expired and the drained holds are reaped")
 
 	var survivors []string
-	require.NoError(t, db.Table("limiter_holds").Pluck("token", &survivors).Error)
+	require.NoError(t, gormOf(db).Table("limiter_holds").Pluck("token", &survivors).Error)
 	assert.Equal(t, []string{live.Token}, survivors, "only the live hold survives")
 }
 
@@ -360,7 +360,7 @@ func TestDBLimiterSweepBatchBranches(t *testing.T) {
 		db := newDB(t)
 		lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 1, HoldTTL: time.Minute})
 		require.NoError(t, err)
-		require.NoError(t, db.Migrator().DropTable(&limiterHoldRow{}), "drop the holds table so the find fails")
+		require.NoError(t, gormOf(db).Migrator().DropTable(&limiterHoldRow{}), "drop the holds table so the find fails")
 		_, err = lim.sweepBatch(ctx, anchor, 100)
 		require.ErrorContains(t, err, "find expired holds")
 	})
@@ -375,9 +375,9 @@ func TestDBLimiterSweepBatchBranches(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, g.Token)
 		// Expire the hold so the find selects it, then a read-only pragma fails the delete.
-		require.NoError(t, db.Table("limiter_holds").Where("token = ?", g.Token).
+		require.NoError(t, gormOf(db).Table("limiter_holds").Where("token = ?", g.Token).
 			Update("expires_at", anchor.Add(-time.Hour)).Error)
-		require.NoError(t, db.Exec(`PRAGMA query_only = ON`).Error)
+		require.NoError(t, gormOf(db).Exec(`PRAGMA query_only = ON`).Error)
 
 		_, err = lim.sweepBatch(dbLimiterCtx(newManualClock(anchor)), anchor, 100)
 		require.ErrorContains(t, err, "delete expired holds")

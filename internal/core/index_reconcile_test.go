@@ -6,7 +6,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // hostOwnedSchemaWithDriftedStateIndex builds a host-owned schema (tables from
@@ -18,11 +17,11 @@ import (
 // It deliberately uses a synthetic drift rather than a historical one — the
 // pre-v0.7.1 reproductions live in the definition-level suite — so this file
 // exercises the opts mechanism, not a particular incident.
-func hostOwnedSchemaWithDriftedStateIndex(t *testing.T) *gorm.DB {
+func hostOwnedSchemaWithDriftedStateIndex(t *testing.T) *testDB {
 	t.Helper()
 	db := newBareSQLite(t)
 	installTablesFromMigrations(t, db)
-	require.NoError(t, db.Exec(`CREATE INDEX jobs_state ON jobs (state)`).Error,
+	require.NoError(t, gormOf(db).Exec(`CREATE INDEX jobs_state ON jobs (state)`).Error,
 		"a non-partial jobs_state drifts from the runtime's partial declaration")
 	return db
 }
@@ -156,7 +155,7 @@ func TestReconcileIndexSurfacesDropAndCreateErrors(t *testing.T) {
 		t.Parallel()
 		db := newBareSQLite(t)
 		installTablesFromMigrations(t, db)
-		require.NoError(t, db.Exec(`CREATE INDEX tmp_idx ON jobs (state)`).Error)
+		require.NoError(t, gormOf(db).Exec(`CREATE INDEX tmp_idx ON jobs (state)`).Error)
 		// The drop succeeds; the create fails on a table that does not exist.
 		err := reconcileIndex(ctx, bridgeOf(t, db), IndexDrift{Name: "tmp_idx", Expected: `CREATE INDEX tmp_idx ON no_such_table (col)`}, 0)
 		require.ErrorContains(t, err, "create")
@@ -181,10 +180,10 @@ func TestApplyIndexesSurfacesErrors(t *testing.T) {
 		t.Parallel()
 		db := newBareSQLite(t)
 		installTablesFromMigrations(t, db)
-		sqlDB, err := db.DB()
+		sqlDB, err := gormOf(db).DB()
 		require.NoError(t, err)
 		sqlDB.SetMaxOpenConns(1)
-		require.NoError(t, db.Exec(`PRAGMA query_only = ON`).Error)
+		require.NoError(t, gormOf(db).Exec(`PRAGMA query_only = ON`).Error)
 
 		require.ErrorContains(t, InstallIndexes(ctx, execOf(db)), "create index",
 			"an absent index whose CREATE fails aborts the install")
@@ -195,13 +194,13 @@ func TestApplyIndexesSurfacesErrors(t *testing.T) {
 		db := newDB(t) // full schema: every runtime index present
 		// Re-create jobs_state non-partial so it is the single drifted index, with
 		// every other index already present, so applyIndexes reaches only the reconcile.
-		require.NoError(t, db.Exec(`DROP INDEX jobs_state`).Error)
-		require.NoError(t, db.Exec(`CREATE INDEX jobs_state ON jobs (state)`).Error)
+		require.NoError(t, gormOf(db).Exec(`DROP INDEX jobs_state`).Error)
+		require.NoError(t, gormOf(db).Exec(`CREATE INDEX jobs_state ON jobs (state)`).Error)
 
-		sqlDB, err := db.DB()
+		sqlDB, err := gormOf(db).DB()
 		require.NoError(t, err)
 		sqlDB.SetMaxOpenConns(1)
-		require.NoError(t, db.Exec(`PRAGMA query_only = ON`).Error)
+		require.NoError(t, gormOf(db).Exec(`PRAGMA query_only = ON`).Error)
 
 		require.Error(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Reconcile: true}),
 			"a reconcile that cannot rebuild the drifted index surfaces the failure")

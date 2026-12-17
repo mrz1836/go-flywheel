@@ -7,10 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // nodesNow is the fixed clock reading the node tests run at.
@@ -20,7 +19,7 @@ var nodesNow = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
 // seedNode writes a job_nodes row as a registering Node would, defaulting its
 // executor identity, host, and JSON columns.
-func seedNode(t testing.TB, db *gorm.DB, row jobNodeRow) {
+func seedNode(t testing.TB, db Executor, row jobNodeRow) {
 	t.Helper()
 	if row.ExecutorID == "" {
 		row.ExecutorID = "host-" + row.ID + ":42"
@@ -34,7 +33,7 @@ func seedNode(t testing.TB, db *gorm.DB, row jobNodeRow) {
 	if len(row.Kinds) == 0 {
 		row.Kinds = jsonText(`["mail.welcome","report.daily"]`)
 	}
-	require.NoError(t, db.Create(&row).Error)
+	require.NoError(t, gormOf(db).Create(&row).Error)
 }
 
 // nodeIDs lists the ids of nodes, in order.
@@ -66,7 +65,7 @@ func nodeByID(t *testing.T, nodes []NodeInfo, id string) NodeInfo {
 func TestListNodesFlagsAStaleNode(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(nodesNow))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(nodesNow))
 	started := nodesNow.Add(-3 * time.Hour)
 	requested := nodesNow.Add(-5 * time.Minute)
 	stoppedAt := nodesNow.Add(-time.Hour)
@@ -130,7 +129,7 @@ func TestListNodesFlagsAStaleNode(t *testing.T) {
 func TestListNodesListsStoppedNodesBackToStoppedSince(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(nodesNow))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(nodesNow))
 	stoppedLong := nodesNow.Add(-4 * time.Hour)
 	stoppedLately := nodesNow.Add(-30 * time.Minute)
 	seedNode(t, db, jobNodeRow{ID: "live-older", StartedAt: nodesNow.Add(-3 * time.Hour), HeartbeatAt: nodesNow})
@@ -186,13 +185,13 @@ func TestRequestDrainRefusesAStoppedOrUnknownNode(t *testing.T) {
 	// Five hours behind UTC, so a time stamped in UTC is told apart.
 	at := time.Date(2026, 1, 1, 7, 0, 0, 0, time.FixedZone("UTC-5", -5*60*60))
 	retire := Actor{Type: ActorUser, ID: "u1", Reason: "retire host"}
-	ctx := clockCtx(WithActor(context.Background(), retire), models.NewFixedClock(at))
+	ctx := clockCtx(WithActor(context.Background(), retire), clock.NewFixedClock(at))
 	stoppedAt := nodesNow.Add(-time.Hour)
 	seedNode(t, db, jobNodeRow{ID: "live", StartedAt: nodesNow.Add(-time.Hour), HeartbeatAt: nodesNow})
 	seedNode(t, db, jobNodeRow{ID: "stopped", StartedAt: nodesNow.Add(-2 * time.Hour), HeartbeatAt: stoppedAt, StoppedAt: &stoppedAt})
 	drainRequested := func(id string) *time.Time {
 		var row jobNodeRow
-		require.NoError(t, db.Where("id = ?", id).Take(&row).Error)
+		require.NoError(t, gormOf(db).Where("id = ?", id).Take(&row).Error)
 		return row.DrainRequestedAt
 	}
 
@@ -207,7 +206,7 @@ func TestRequestDrainRefusesAStoppedOrUnknownNode(t *testing.T) {
 	assert.Equal(t, "u1", entry.ActorID)
 	assert.Equal(t, "retire host", entry.Reason)
 
-	later := clockCtx(WithActor(context.Background(), retire), models.NewFixedClock(at.Add(time.Hour)))
+	later := clockCtx(WithActor(context.Background(), retire), clock.NewFixedClock(at.Add(time.Hour)))
 	require.NoError(t, RequestDrain(later, execOf(db), "live"), "a repeated request is not an error")
 	assert.True(t, at.Equal(*drainRequested("live")), "and keeps the first request's time")
 	assert.Len(t, auditRows(t, db, "live"), 1, "and records nothing")

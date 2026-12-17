@@ -9,25 +9,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ctxutil"
-	"github.com/mrz1836/go-foundation/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // auditRows reads targetID's job_audit rows straight from the table, oldest
 // first, so the control tests prove the writer without depending on ListAudit.
-func auditRows(t testing.TB, db *gorm.DB, targetID string) []jobAuditRow {
+func auditRows(t testing.TB, db Executor, targetID string) []jobAuditRow {
 	t.Helper()
 	var rows []jobAuditRow
-	require.NoError(t, db.Where("target_id = ?", targetID).Order("created_at, id").Find(&rows).Error)
+	require.NoError(t, gormOf(db).Where("target_id = ?", targetID).Order("created_at, id").Find(&rows).Error)
 	return rows
 }
 
 // onlyAuditRow reads targetID's one job_audit row, failing unless there is
 // exactly one.
-func onlyAuditRow(t testing.TB, db *gorm.DB, targetID string) jobAuditRow {
+func onlyAuditRow(t testing.TB, db Executor, targetID string) jobAuditRow {
 	t.Helper()
 	rows := auditRows(t, db, targetID)
 	require.Len(t, rows, 1, "one entry for %s", targetID)
@@ -64,7 +63,7 @@ func withKeys(base, extra map[string]any) map[string]any {
 
 // seedScopedFamily writes parent's children for the scoped controls: three in
 // state, one running, and one succeeded.
-func seedScopedFamily(t testing.TB, db *gorm.DB, parent string, state JobState) {
+func seedScopedFamily(t testing.TB, db Executor, parent string, state JobState) {
 	t.Helper()
 	at := time.Now().UTC()
 	for _, id := range []string{"-1", "-2", "-3"} {
@@ -77,7 +76,7 @@ func seedScopedFamily(t testing.TB, db *gorm.DB, parent string, state JobState) 
 // assertScopedEntries asserts that each of parent's three changed children has
 // one entry with action and details, and its running and succeeded children
 // have none.
-func assertScopedEntries(t *testing.T, db *gorm.DB, parent string, action AuditAction, details map[string]any) {
+func assertScopedEntries(t *testing.T, db Executor, parent string, action AuditAction, details map[string]any) {
 	t.Helper()
 	for _, id := range []string{"-1", "-2", "-3"} {
 		row := onlyAuditRow(t, db, parent+id)
@@ -99,11 +98,11 @@ var auditOperator = Actor{
 // assertEveryControlRecordsOneEntryPerChangedJob runs every control under an
 // actor and a fixed clock and checks the entries each writes, one subtest per
 // control. The subtests share db and seed their own rows.
-func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db *gorm.DB) {
+func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db Executor) {
 	t.Helper()
 	// Five hours behind UTC, so an entry stamped in UTC is told apart.
 	at := time.Date(2026, 1, 1, 7, 0, 0, 0, time.FixedZone("UTC-5", -5*60*60))
-	ctx := clockCtx(WithActor(context.Background(), auditOperator), models.NewFixedClock(at))
+	ctx := clockCtx(WithActor(context.Background(), auditOperator), clock.NewFixedClock(at))
 	now := time.Now().UTC()
 
 	t.Run("RetryJob", func(t *testing.T) {
@@ -144,7 +143,7 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db *gorm.DB) {
 			Type: ActorType(row.ActorType), ID: row.ActorID, Reason: row.Reason, Source: row.Source, RequestID: row.RequestID,
 		}, "the actor's five values, exactly")
 		assert.True(t, row.CreatedAt.Equal(at), "stamped with the control's clock reading: %s", row.CreatedAt)
-		if db.Name() == "sqlite" {
+		if gormOf(db).Name() == "sqlite" {
 			_, offset := row.CreatedAt.Zone()
 			assert.Zero(t, offset, "stored in UTC, so SQLite's text comparison stays a time comparison")
 		}
@@ -230,7 +229,7 @@ func assertEveryControlRecordsOneEntryPerChangedJob(t *testing.T, db *gorm.DB) {
 			Slug: "nightly-report", Kind: "report", Every: time.Hour, Active: true,
 		}))
 		for i, active := range []bool{false, false, true} {
-			step := clockCtx(ctx, models.NewFixedClock(at.Add(time.Duration(i+1)*time.Minute)))
+			step := clockCtx(ctx, clock.NewFixedClock(at.Add(time.Duration(i+1)*time.Minute)))
 			require.NoError(t, SetPeriodicActive(step, execOf(db), "nightly-report", active))
 		}
 		rows := auditRows(t, db, "nightly-report")
@@ -369,7 +368,7 @@ func TestARolledBackControlLeavesNoEntry(t *testing.T) {
 	ctx := WithActor(context.Background(), auditOperator)
 
 	errRollback := errors.New("the caller rolls back")
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := inTx(context.Background(), execOf(db), func(tx Executor) error {
 		require.NoError(t, CancelJob(ctx, execOf(tx), "rb-cancel"))
 		require.NoError(t, RetryJob(ctx, execOf(tx), "rb-retry"))
 		assert.EqualValues(t, 2, countRows(t, tx, &jobAuditRow{}), "both entries are on the caller's transaction")
@@ -428,7 +427,7 @@ func TestAuditHookErrorRollsBackTheControl(t *testing.T) {
 	t.Run("HostRow", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		require.NoError(t, db.Exec(`CREATE TABLE host_audit (id text PRIMARY KEY, entry_id text NOT NULL)`).Error)
+		require.NoError(t, gormOf(db).Exec(`CREATE TABLE host_audit (id text PRIMARY KEY, entry_id text NOT NULL)`).Error)
 		now := time.Now().UTC()
 		seedJob(t, db, jobRow{ID: "host-ok", Kind: "leaf", State: string(StateAvailable), ScheduledAt: now})
 		seedJob(t, db, jobRow{ID: "host-fail", Kind: "leaf", State: string(StateAvailable), ScheduledAt: now})
@@ -447,7 +446,7 @@ func TestAuditHookErrorRollsBackTheControl(t *testing.T) {
 		}
 		hostRows := func(id string) []string {
 			var ids []string
-			require.NoError(t, db.Raw(`SELECT entry_id FROM host_audit WHERE id = ?`, id).Scan(&ids).Error)
+			require.NoError(t, gormOf(db).Raw(`SELECT entry_id FROM host_audit WHERE id = ?`, id).Scan(&ids).Error)
 			return ids
 		}
 

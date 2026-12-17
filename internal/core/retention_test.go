@@ -6,23 +6,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // jobExists reports whether a jobs row with id is physically present (raw table,
 // so a hard delete reads as absent and a soft delete as present).
-func jobExists(t *testing.T, db *gorm.DB, id string) bool {
+func jobExists(t *testing.T, db Executor, id string) bool {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Table("jobs").Where("id = ?", id).Count(&n).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("id = ?", id).Count(&n).Error)
 	return n > 0
 }
 
 // seedFinished seeds a terminal job finalized at finalizedAt, plus one run row.
-func seedFinished(t *testing.T, db *gorm.DB, id string, state JobState, finalizedAt time.Time) {
+func seedFinished(t *testing.T, db Executor, id string, state JobState, finalizedAt time.Time) {
 	t.Helper()
 	fin := finalizedAt
 	seedJob(t, db, jobRow{
@@ -76,7 +75,7 @@ func TestSchedulerPruneRetentionDeletesOldTerminalJobs(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	seedFinished(t, db, "old-done", StateSucceeded, now.Add(-30*24*time.Hour))
 	seedFinished(t, db, "new-done", StateSucceeded, now.Add(-time.Hour))
@@ -95,7 +94,7 @@ func TestSchedulerPruneRetentionDisabledIsNoOp(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	seedFinished(t, db, "old-done", StateSucceeded, now.Add(-30*24*time.Hour))
 
@@ -120,7 +119,7 @@ func TestSchedulerRunFiresRetentionOnCadence(t *testing.T) {
 		RetentionMaxAge:   14 * 24 * time.Hour,
 		RetentionInterval: 10 * time.Millisecond,
 	})
-	ctx, cancel := context.WithCancel(clockCtx(context.Background(), models.NewFixedClock(now)))
+	ctx, cancel := context.WithCancel(clockCtx(context.Background(), clock.NewFixedClock(now)))
 	defer cancel()
 	go func() { _ = sched.Run(ctx) }()
 
@@ -138,7 +137,7 @@ func TestSchedulerRunFiresRetentionOnCadence(t *testing.T) {
 func TestPruneOnceLogsAndSuppresses(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
 	t.Run("a failed pass is logged as a maintenance error", func(t *testing.T) {
 		t.Parallel()

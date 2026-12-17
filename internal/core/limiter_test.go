@@ -8,7 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -96,14 +97,14 @@ func (c *manualClock) advance(d time.Duration) {
 // grantAll grants everything asked, minting a token per grant.
 func grantAll() func(string, int) (Grant, error) {
 	return func(resource string, n int) (Grant, error) {
-		return Grant{Resource: resource, N: n, Token: models.NewID()}, nil
+		return Grant{Resource: resource, N: n, Token: ids.NewID()}, nil
 	}
 }
 
 // grantUpTo grants min(n, cap) each call, so a runner claims at most cap at a time.
 func grantUpTo(capacity int) func(string, int) (Grant, error) {
 	return func(resource string, n int) (Grant, error) {
-		return Grant{Resource: resource, N: min(n, capacity), Token: models.NewID()}, nil
+		return Grant{Resource: resource, N: min(n, capacity), Token: ids.NewID()}, nil
 	}
 }
 
@@ -521,7 +522,7 @@ func TestStarvationTrackerThresholdAndReset(t *testing.T) {
 	warnings := func() int { return len(rec.recordsFor(starvedMsg)) }
 
 	clk := newManualClock(time.Unix(1_000_000, 0))
-	ctx := models.WithClock(context.Background(), clk)
+	ctx := clock.WithClock(context.Background(), clk)
 	var s starvationTracker
 	setInFlight(2)
 

@@ -6,10 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // readLimitRows is how many rows each list read's fixture holds: more than
@@ -26,9 +25,9 @@ var readLimitAnchor = time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 // seedListReadFixture writes readLimitRows discarded jobs, each with one
 // finished, failed run in the finish log; readLimitRows running jobs; and one
 // job with readLimitRows attempts. It returns the id of that last job.
-func seedListReadFixture(t *testing.T, db *gorm.DB) string {
+func seedListReadFixture(t *testing.T, db Executor) string {
 	t.Helper()
-	ctx := clockCtx(context.Background(), models.NewFixedClock(readLimitAnchor))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(readLimitAnchor))
 
 	finished := make([]jobRow, readLimitRows)
 	running := make([]jobRow, readLimitRows)
@@ -47,8 +46,8 @@ func seedListReadFixture(t *testing.T, db *gorm.DB) string {
 			ScheduledAt: at, LeasedUntil: ptrTime(readLimitAnchor.Add(time.Hour)), CreatedAt: at, UpdatedAt: at,
 		}
 	}
-	require.NoError(t, db.CreateInBatches(finished, 50).Error)
-	require.NoError(t, db.CreateInBatches(running, 50).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(finished, 50).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(running, 50).Error)
 
 	for i := range readLimitRows {
 		finishedAt := finished[i].ScheduledAt
@@ -73,18 +72,18 @@ func seedListReadFixture(t *testing.T, db *gorm.DB) string {
 			StartedAt: at, Outcome: string(OutcomeError), CreatedAt: at,
 		}
 	}
-	require.NoError(t, db.CreateInBatches(runs, 50).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(runs, 50).Error)
 	return manyRuns
 }
 
 // assertEveryListReadReturnsAtMost200 asks each list read for far more rows than
 // MaxReadLimit (200), over a fixture holding more than that, and expects exactly
 // the bound back. Shared by the SQLite and PostgreSQL suites.
-func assertEveryListReadReturnsAtMost200(t *testing.T, db *gorm.DB) {
+func assertEveryListReadReturnsAtMost200(t *testing.T, db Executor) {
 	t.Helper()
 	require.Equal(t, 200, MaxReadLimit, "the documented bound")
 	manyRuns := seedListReadFixture(t, db)
-	ctx := clockCtx(context.Background(), models.NewFixedClock(readLimitAnchor))
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(readLimitAnchor))
 	const oversized = 1_000_000
 
 	reads := []struct {
@@ -128,7 +127,7 @@ func assertEveryListReadReturnsAtMost200(t *testing.T, db *gorm.DB) {
 // assertListRunsWithoutALimitReadsAtMost200 reads a job with more attempts than
 // MaxReadLimit (200) at a zero and a negative limit, and expects the newest page
 // of MaxReadLimit runs.
-func assertListRunsWithoutALimitReadsAtMost200(t *testing.T, db *gorm.DB) {
+func assertListRunsWithoutALimitReadsAtMost200(t *testing.T, db Executor) {
 	t.Helper()
 	manyRuns := seedListReadFixture(t, db)
 	ctx := context.Background()
@@ -177,7 +176,7 @@ func TestChildOutputsWithoutALimitStillReadsEveryTerminalChild(t *testing.T) {
 			ScheduledAt: at, FinalizedAt: ptrTime(at), CreatedAt: at, UpdatedAt: at,
 		}
 	}
-	require.NoError(t, db.CreateInBatches(children, 50).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(children, 50).Error)
 
 	outs, err := ChildOutputs(ctx, execOf(db), parent, ListRunsParams{})
 	require.NoError(t, err)

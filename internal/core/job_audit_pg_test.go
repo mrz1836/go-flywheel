@@ -31,15 +31,15 @@ func TestAControlRecordsTheStateTheJobWasInWhenItChangedPostgres(t *testing.T) {
 	ctx := context.Background()
 	seedJob(t, db, jobRow{ID: "race-1", Kind: "leaf", State: string(StateRetryable), ScheduledAt: time.Now().UTC()})
 
-	holder := db.Begin()
-	require.NoError(t, holder.Error)
-	t.Cleanup(func() { holder.Rollback() })
+	holder := gormOf(db).Begin()
+	require.NoError(t, gormOf(holder).Error)
+	t.Cleanup(func() { gormOf(holder).Rollback() })
 	require.NoError(t, RetryJob(ctx, execOf(holder), "race-1"), "the retry's change is held uncommitted")
 
 	done := make(chan error, 1)
 	go func() { done <- CancelJob(ctx, execOf(db), "race-1") }()
-	awaitBlockedBy(t, db, backendPID(t, holder), "the cancel waits on the retry's row lock")
-	require.NoError(t, holder.Commit().Error)
+	awaitBlockedBy(t, db, backendPID(t, execOf(holder)), "the cancel waits on the retry's row lock")
+	require.NoError(t, gormOf(holder).Commit().Error)
 
 	select {
 	case err := <-done:
@@ -64,13 +64,13 @@ func TestBatchControlsRunOnAHandleWithoutReturningPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	var schema string
-	require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
+	require.NoError(t, gormOf(db).Raw("SELECT current_schema()").Scan(&schema).Error)
 	plain, err := openGORM(postgres.New(postgres.Config{
 		DSN: withSearchPath(requirePostgresDSN(t), schema), WithoutReturning: true,
 	}), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if sqlDB, dbErr := plain.DB(); dbErr == nil {
+		if sqlDB, dbErr := gormOf(plain).DB(); dbErr == nil {
 			_ = sqlDB.Close()
 		}
 	})

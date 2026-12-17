@@ -7,11 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // dbSeq disambiguates the per-test shared-cache in-memory DSN.
@@ -24,19 +21,9 @@ var dbSeq atomic.Uint64
 // the cleanup are written once: newDB migrates on top of it, newDBWithIndexKinds
 // installs a reduced schema on top of it, and the migrate tests use it directly
 // to exercise Migrate from scratch.
-func newBareSQLite(t testing.TB) *gorm.DB {
+func newBareSQLite(t testing.TB) *testDB {
 	t.Helper()
-	dsn := fmt.Sprintf("file:flywheel-test-%d?mode=memory&cache=shared", dbSeq.Add(1))
-	db, err := openGORM(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	if err != nil {
-		t.Fatalf("newBareSQLite: open: %v", err)
-	}
-	t.Cleanup(func() {
-		if sqlDB, derr := db.DB(); derr == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	return db
+	return openTestDB(t, "sqlite", fmt.Sprintf("file:flywheel-test-%d?mode=memory&cache=shared", dbSeq.Add(1)))
 }
 
 // newDB builds a fresh in-memory SQLite database carrying the runtime's full
@@ -71,10 +58,10 @@ func newBareSQLite(t testing.TB) *gorm.DB {
 // use, not a stricter setting: capping the pool at one here would turn any test
 // that holds a transaction open while issuing a second query into a deadlock
 // instead of a red assertion.
-func newDB(t testing.TB) *gorm.DB {
+func newDB(t testing.TB) *testDB {
 	t.Helper()
 	db := newBareSQLite(t)
-	if err := Migrate(execOf(db)); err != nil {
+	if err := Migrate(db); err != nil {
 		t.Fatalf("newDB: migrate: %v", err)
 	}
 	return db
@@ -88,7 +75,7 @@ func newDB(t testing.TB) *gorm.DB {
 // It exists to quantify what a kind is worth, and it is derived from IndexSet so
 // it cannot drift from the real set. No functional test may use it: a test that
 // asserts behavior on a reduced schema asserts it about a database no host runs.
-func newDBWithIndexKinds(t testing.TB, kinds ...IndexKind) *gorm.DB {
+func newDBWithIndexKinds(t testing.TB, kinds ...IndexKind) *testDB {
 	t.Helper()
 	db := newBareSQLite(t)
 	installTablesFromMigrations(t, db)
@@ -100,11 +87,12 @@ func newDBWithIndexKinds(t testing.TB, kinds ...IndexKind) *gorm.DB {
 // Kind appears in kinds, and reports how many it applied. It fails the test when
 // the selection is empty, because a comparison against an empty subset proves
 // nothing about the subset.
-func applyIndexKinds(t testing.TB, db *gorm.DB, kinds ...IndexKind) int {
+func applyIndexKinds(t testing.TB, db Executor, kinds ...IndexKind) int {
 	t.Helper()
-	set, err := IndexSet(db.Name())
+	dialect := string(dialectOf(db))
+	set, err := IndexSet(dialect)
 	if err != nil {
-		t.Fatalf("applyIndexKinds: IndexSet(%q): %v", db.Name(), err)
+		t.Fatalf("applyIndexKinds: IndexSet(%q): %v", dialect, err)
 	}
 	want := make(map[IndexKind]bool, len(kinds))
 	for _, k := range kinds {
@@ -115,7 +103,7 @@ func applyIndexKinds(t testing.TB, db *gorm.DB, kinds ...IndexKind) int {
 		if !want[idx.Kind] {
 			continue
 		}
-		if err := db.Exec(idx.DDL).Error; err != nil {
+		if _, err := db.Exec(context.Background(), idx.DDL); err != nil {
 			t.Fatalf("applyIndexKinds: create index %s: %v", idx.Name, err)
 		}
 		applied++
@@ -128,10 +116,10 @@ func applyIndexKinds(t testing.TB, db *gorm.DB, kinds ...IndexKind) int {
 
 // newRunner builds a SQLite-backed Runner. Tests that need a custom registry
 // pre-populate it before calling.
-func newRunner(t testing.TB, db *gorm.DB, reg *Registry) *Runner {
+func newRunner(t testing.TB, db Executor, reg *Registry) *Runner {
 	t.Helper()
 	runner, err := NewRunner(RunnerConfig{
-		DB:            execOf(db),
+		DB:            db,
 		Driver:        noGraceSQLiteDriver(db),
 		Registry:      reg,
 		Queues:        []string{"default", "periodic"},
@@ -156,8 +144,8 @@ func runToIdle(t testing.TB, ctx context.Context, r *Runner) {
 
 // clockCtx returns a ctx carrying clk so scheduler-driven tests get a
 // deterministic clock.
-func clockCtx(ctx context.Context, clk models.Clock) context.Context {
-	return models.WithClock(ctx, clk)
+func clockCtx(ctx context.Context, clk clock.Clock) context.Context {
+	return clock.WithClock(ctx, clk)
 }
 
 // newScheduler builds a Scheduler over db with the default cadences, failing the
@@ -168,9 +156,9 @@ func clockCtx(ctx context.Context, clk models.Clock) context.Context {
 // reads. The construction contract itself — that a Driver is required, and that
 // the dialect selects one — is asserted directly in scheduler_driver_test.go,
 // which is where a reader should look for it.
-func newScheduler(t testing.TB, db *gorm.DB) *Scheduler {
+func newScheduler(t testing.TB, db Executor) *Scheduler {
 	t.Helper()
-	s, err := NewSchedulerWithConfig(SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: noGraceSQLiteDriver(db)})
+	s, err := NewSchedulerWithConfig(SchedulerConfig{DB: db, Client: NewClient(db), Driver: noGraceSQLiteDriver(db)})
 	if err != nil {
 		t.Fatalf("newScheduler: %v", err)
 	}
@@ -200,15 +188,11 @@ func newSchedulerCfg(t testing.TB, cfg SchedulerConfig) *Scheduler {
 // connection, which is the shape an embedding host's test boundary uses: each
 // pooled connection to a bare `:memory:` DSN gets its own private empty
 // database, so the cap is not a tuning choice but a correctness requirement.
-func newSingleConnMemoryDB(t *testing.T) *gorm.DB {
+func newSingleConnMemoryDB(t *testing.T) *testDB {
 	t.Helper()
-	db, err := openGORM(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = sqlDB.Close() })
-	require.NoError(t, Migrate(execOf(db)))
+	db := openTestDB(t, "sqlite", ":memory:")
+	db.sql.SetMaxOpenConns(1)
+	require.NoError(t, Migrate(db))
 	return db
 }
 
@@ -216,17 +200,11 @@ func newSingleConnMemoryDB(t *testing.T) *gorm.DB {
 // configuration the local daemon uses — so a Node's runner can write while the
 // test polls the DB to observe progress, without hitting shared-cache LOCKED
 // errors. Migrate stands up the full schema.
-func newWALFileDB(t *testing.T) *gorm.DB {
+func newWALFileDB(t *testing.T) *testDB {
 	t.Helper()
 	dsn := "file:" + t.TempDir() + "/flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
-	db, err := openGORM(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if sqlDB, derr := db.DB(); derr == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	require.NoError(t, Migrate(execOf(db)))
+	db := openTestDB(t, "sqlite", dsn)
+	require.NoError(t, Migrate(db))
 	return db
 }
 
@@ -236,10 +214,10 @@ func newWALFileDB(t *testing.T) *gorm.DB {
 // (backoff base, observer, default timeout, ...). It is the generic observed
 // runner the real-world scenarios, the observer suite, and the supersede suite
 // all build on.
-func rwRunner(t testing.TB, db *gorm.DB, reg *Registry, mutators ...func(*RunnerConfig)) *Runner {
+func rwRunner(t testing.TB, db Executor, reg *Registry, mutators ...func(*RunnerConfig)) *Runner {
 	t.Helper()
 	cfg := RunnerConfig{
-		DB:            execOf(db),
+		DB:            db,
 		Driver:        noGraceSQLiteDriver(db),
 		Registry:      reg,
 		Queues:        []string{"default", "periodic"},
@@ -261,7 +239,7 @@ func rwRunner(t testing.TB, db *gorm.DB, reg *Registry, mutators ...func(*Runner
 // noGraceSQLiteDriver is a SQLite driver whose sweep reclaims a lease the moment
 // it expires, for the many tests that expire a lease by a second or a minute and
 // sweep at once. The grace itself is tested in reclaim_grace_test.go.
-func noGraceSQLiteDriver(db *gorm.DB) Driver { return noGraceSQLiteDriverOn(execOf(db)) }
+func noGraceSQLiteDriver(db Executor) Driver { return noGraceSQLiteDriverOn(db) }
 
 // noGraceSQLiteDriverOn is noGraceSQLiteDriver on an executor.
 func noGraceSQLiteDriverOn(ex Executor) Driver {

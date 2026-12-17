@@ -7,11 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/robfig/cron/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // The tests in this file pin what the scheduler's own statements do with the
@@ -38,34 +37,34 @@ func periodicClock() time.Time {
 }
 
 // periodicColumnsBySlug reads every column of slug's job_periodics row by name.
-func periodicColumnsBySlug(t *testing.T, db *gorm.DB, slug string) map[string]any {
+func periodicColumnsBySlug(t *testing.T, db Executor, slug string) map[string]any {
 	t.Helper()
 	row := map[string]any{}
-	require.NoError(t, db.Table("job_periodics").Where("slug = ?", slug).Take(&row).Error)
+	require.NoError(t, gormOf(db).Table("job_periodics").Where("slug = ?", slug).Take(&row).Error)
 	return row
 }
 
 // periodicRowCount counts the job_periodics rows for slug, whatever their state.
-func periodicRowCount(t *testing.T, db *gorm.DB, slug string) int64 {
+func periodicRowCount(t *testing.T, db Executor, slug string) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Raw(`SELECT count(*) FROM job_periodics WHERE slug = ?`, slug).Scan(&n).Error)
+	require.NoError(t, gormOf(db).Raw(`SELECT count(*) FROM job_periodics WHERE slug = ?`, slug).Scan(&n).Error)
 	return n
 }
 
 // setNextRunAt moves slug's cursor to at directly, as an operator's edit would.
-func setNextRunAt(t *testing.T, db *gorm.DB, slug string, at time.Time) {
+func setNextRunAt(t *testing.T, db Executor, slug string, at time.Time) {
 	t.Helper()
-	require.NoError(t, db.Exec(`UPDATE job_periodics SET next_run_at = ? WHERE slug = ?`, at, slug).Error)
+	require.NoError(t, gormOf(db).Exec(`UPDATE job_periodics SET next_run_at = ? WHERE slug = ?`, at, slug).Error)
 }
 
 // concurrentDB is a database two schedulers can write at once: open's, or on
 // SQLite a WAL file database, since writers on one in-memory database fail at
 // once rather than wait for each other.
-func concurrentDB(t *testing.T, open dbOpener) *gorm.DB {
+func concurrentDB(t *testing.T, open dbOpener) *testDB {
 	t.Helper()
 	db := open(t)
-	if db.Name() == "sqlite" {
+	if gormOf(db).Name() == "sqlite" {
 		return newWALFileDB(t)
 	}
 	return db
@@ -75,16 +74,16 @@ func concurrentDB(t *testing.T, open dbOpener) *gorm.DB {
 // job_periodics row on the database server itself, so a control that writes
 // the row fails as a database error would: on PostgreSQL, one that aborts a
 // transaction it is not isolated from.
-func refuseUpdatesOf(t *testing.T, db *gorm.DB, slug string) {
+func refuseUpdatesOf(t *testing.T, db Executor, slug string) {
 	t.Helper()
-	if db.Name() == "sqlite" {
-		require.NoError(t, db.Exec(`CREATE TRIGGER refuse_periodic_update BEFORE UPDATE ON job_periodics `+
+	if gormOf(db).Name() == "sqlite" {
+		require.NoError(t, gormOf(db).Exec(`CREATE TRIGGER refuse_periodic_update BEFORE UPDATE ON job_periodics `+
 			`WHEN OLD.slug = '`+slug+`' BEGIN SELECT RAISE(ABORT, 'refused'); END`).Error)
 		return
 	}
-	require.NoError(t, db.Exec(`CREATE FUNCTION refuse_periodic_update() RETURNS trigger LANGUAGE plpgsql `+
+	require.NoError(t, gormOf(db).Exec(`CREATE FUNCTION refuse_periodic_update() RETURNS trigger LANGUAGE plpgsql `+
 		`AS 'BEGIN RAISE EXCEPTION ''refused''; END'`).Error)
-	require.NoError(t, db.Exec(`CREATE TRIGGER refuse_periodic_update BEFORE UPDATE ON job_periodics FOR EACH ROW `+
+	require.NoError(t, gormOf(db).Exec(`CREATE TRIGGER refuse_periodic_update BEFORE UPDATE ON job_periodics FOR EACH ROW `+
 		`WHEN (OLD.slug = '`+slug+`') EXECUTE FUNCTION refuse_periodic_update()`).Error)
 }
 
@@ -117,7 +116,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		db := open(t)
 		now := periodicClock()
-		ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+		ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 		spec := PeriodicSpec{Slug: "sql.defaults", Kind: "sql.kind", Every: time.Minute, Active: true}
 		require.NoError(t, UpsertPeriodic(ctx, execOf(db), spec))
 
@@ -143,7 +142,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		ref, err := periodicRow(PeriodicSpec{Slug: "sql.reference", Kind: spec.Kind, Every: spec.Every, Active: true},
 			PeriodicUpserted, now)
 		require.NoError(t, err)
-		require.NoError(t, db.WithContext(ctx).Create(&ref).Error)
+		require.NoError(t, gormOf(db).WithContext(ctx).Create(&ref).Error)
 		got, want := periodicColumnsBySlug(t, db, spec.Slug), periodicColumnsBySlug(t, db, "sql.reference")
 		require.Len(t, got, len(want))
 		for col, w := range want {
@@ -158,13 +157,13 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		db := open(t)
 		now := periodicClock()
-		ctx := clockCtx(context.Background(), models.NewFixedClock(now))
+		ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 		require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "sql.off", Kind: "sql.kind", Every: time.Minute}))
 		assert.False(t, periodicIsActive(t, db, "sql.off"), "a false flag is written, not the column's default")
 
 		sixty := 60
 		hooked := jobPeriodicRow{Slug: "sql.no-flag", Kind: "sql.kind", NextRunAt: now, IntervalSeconds: &sixty}
-		require.NoError(t, db.WithContext(ctx).Create(&hooked).Error)
+		require.NoError(t, gormOf(db).WithContext(ctx).Create(&hooked).Error)
 		assert.True(t, periodicIsActive(t, db, "sql.no-flag"), "GORM's insert of a nil flag writes true")
 
 		ex := execOf(db)
@@ -184,7 +183,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 	t.Run("an invalid definition is refused and writes nothing", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
-		ctx := clockCtx(context.Background(), models.NewFixedClock(periodicClock()))
+		ctx := clockCtx(context.Background(), clock.NewFixedClock(periodicClock()))
 		for _, spec := range []PeriodicSpec{
 			{Slug: "sql.bad-cron", Kind: "sql.kind", Cron: "not a cron", Active: true},
 			{Slug: "sql.both", Kind: "sql.kind", Cron: "* * * * *", Every: time.Minute, Active: true},
@@ -208,7 +207,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		} {
 			row := valid
 			tc.edit(&row)
-			err := db.WithContext(ctx).Create(&row).Error
+			err := gormOf(db).WithContext(ctx).Create(&row).Error
 			var verr *ValidationError
 			require.ErrorAs(t, err, &verr, tc.field)
 			assert.Equal(t, tc.field, verr.Field)
@@ -386,15 +385,15 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 			finished time.Time
 		}{1: {OutcomeError, failedAt}, 2: {OutcomeSuccess, succeededAt}} {
 			finished := run.finished
-			require.NoError(t, db.Create(&jobRunRow{
+			require.NoError(t, gormOf(db).Create(&jobRunRow{
 				JobID: ran, Attempt: attempt, ExecutorID: "exec-1", Outcome: string(run.outcome),
 				StartedAt: finished.Add(-time.Second), FinishedAt: &finished,
 			}).Error)
 		}
-		require.NoError(t, db.Model(&jobRow{}).Where("id = ?", ran).
+		require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", ran).
 			Updates(map[string]any{"state": string(StateSucceeded), "attempt": 2}).Error)
 		softDeleteJob(t, db, ran)
-		require.NoError(t, db.Unscoped().Where("id = ?", gone).Delete(&jobRow{}).Error)
+		require.NoError(t, gormOf(db).Unscoped().Where("id = ?", gone).Delete(&jobRow{}).Error)
 
 		history := mustHistory(t, db, slug)
 		require.Len(t, history, 3)
@@ -416,7 +415,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 	t.Run("definitions list by slug and kinds by kind", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
-		ctx := clockCtx(context.Background(), models.NewFixedClock(periodicClock()))
+		ctx := clockCtx(context.Background(), clock.NewFixedClock(periodicClock()))
 		for _, slug := range []string{"sql.c", "sql.a", "sql.b"} {
 			require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: slug, Kind: "sql.kind", Every: time.Minute, Active: true}))
 		}
@@ -480,7 +479,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		at := pauseClock(t0)
 		s := declaringScheduler(t, db, &captureHandler{}, 0, declaredSpec("sql.kept"), declaredSpec("sql.gone"))
 		require.NoError(t, UpsertPeriodic(at(0), execOf(db), declaredSpec("sql.kept")))
-		require.NoError(t, db.Exec(`UPDATE job_periodics SET kind = ? WHERE slug = ?`, "sql.edited", "sql.kept").Error)
+		require.NoError(t, gormOf(db).Exec(`UPDATE job_periodics SET kind = ? WHERE slug = ?`, "sql.edited", "sql.kept").Error)
 
 		n, err := s.ReconcilePeriodics(at(time.Minute))
 		require.NoError(t, err)
@@ -501,7 +500,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		}
 		refuseUpdatesOf(t, db, "sql.boom")
 
-		require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		require.NoError(t, inTx(context.Background(), execOf(db), func(tx Executor) error {
 			if err := PausePeriodic(at(time.Minute), execOf(tx), "sql.fine"); err != nil {
 				return err
 			}
@@ -521,11 +520,11 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		assert.Nil(t, mustPeriodic(t, db, "sql.boom").PausedAt)
 		assert.Empty(t, auditRows(t, db, "sql.boom"))
 
-		tx := db.Begin()
-		require.NoError(t, tx.Error)
+		tx := gormOf(db).Begin()
+		require.NoError(t, gormOf(tx).Error)
 		require.NoError(t, PausePeriodic(at(3*time.Minute), execOf(tx), "sql.fine"))
 		require.NoError(t, DeletePeriodic(at(3*time.Minute), execOf(tx), "sql.fine"))
-		require.NoError(t, tx.Rollback().Error)
+		require.NoError(t, gormOf(tx).Rollback().Error)
 		assert.Nil(t, mustPeriodic(t, db, "sql.fine").PausedAt, "a rolled-back caller keeps nothing")
 		assert.Len(t, auditRows(t, db, "sql.fine"), 3)
 	})
@@ -547,7 +546,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		}
 		nullSchemas := func() int64 {
 			var n int64
-			require.NoError(t, db.Raw(`SELECT count(*) FROM job_kinds WHERE args_schema IS NULL AND example_args IS NULL`).
+			require.NoError(t, gormOf(db).Raw(`SELECT count(*) FROM job_kinds WHERE args_schema IS NULL AND example_args IS NULL`).
 				Scan(&n).Error)
 			return n
 		}
@@ -642,7 +641,7 @@ func schedulerStatementSuite(t *testing.T, open dbOpener) {
 	assert.Equal(t, tx("SELECT", "INSERT", "UPDATE", "INSERT"), log.take(),
 		"TriggerPeriodic: the lock, the job, the history and the entry")
 
-	require.NoError(t, db.Exec(`UPDATE jobs SET attempt = 1 WHERE kind = ?`, spec.Kind).Error)
+	require.NoError(t, gormOf(db).Exec(`UPDATE jobs SET attempt = 1 WHERE kind = ?`, spec.Kind).Error)
 	log.take()
 	_, err = PeriodicHistory(at(0), execOf(db), slug)
 	require.NoError(t, err)

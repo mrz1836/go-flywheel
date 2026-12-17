@@ -6,7 +6,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // schemaWithForeignJobsIndex stands up the full runtime schema and then creates
@@ -16,10 +15,10 @@ import (
 // is a convenient stand-in because it is spelled from a real historical
 // definition, but nothing about it is special now that retiredIndexNames is
 // empty — it is just a name the runtime does not own.
-func schemaWithForeignJobsIndex(t *testing.T) *gorm.DB {
+func schemaWithForeignJobsIndex(t *testing.T) *testDB {
 	t.Helper()
 	db := newDB(t)
-	require.NoError(t, db.Exec(
+	require.NoError(t, gormOf(db).Exec(
 		`CREATE INDEX IF NOT EXISTS jobs_parent ON jobs (parent_job_id) WHERE parent_job_id IS NOT NULL`,
 	).Error, "create a foreign index the runtime neither declares nor retires")
 	return db

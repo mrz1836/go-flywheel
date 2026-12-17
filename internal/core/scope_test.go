@@ -8,15 +8,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // seedChildrenBulk batch-inserts count children of parent, all in the given state,
 // scheduled at sched. It is the fast seed the batching tests need.
-func seedChildrenBulk(t testing.TB, db *gorm.DB, parent string, count int, state JobState, sched time.Time) {
+func seedChildrenBulk(t testing.TB, db Executor, parent string, count int, state JobState, sched time.Time) {
 	t.Helper()
 	rows := make([]jobRow, count)
 	p := parent
@@ -28,14 +27,14 @@ func seedChildrenBulk(t testing.TB, db *gorm.DB, parent string, count int, state
 	}
 	// CreateInBatches keeps each INSERT's bind-parameter count under SQLite's ceiling
 	// (jobRow binds ~22 columns per row).
-	require.NoError(t, db.CreateInBatches(&rows, 200).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(&rows, 200).Error)
 }
 
 // countChildrenInState counts a parent's children in the given state.
-func countChildrenInState(t testing.TB, db *gorm.DB, parent string, state JobState) int64 {
+func countChildrenInState(t testing.TB, db Executor, parent string, state JobState) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Model(&jobRow{}).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).
 		Where("parent_job_id = ? AND state = ?", parent, string(state)).Count(&n).Error)
 	return n
 }
@@ -49,7 +48,7 @@ func TestCancelByParentGuardsTerminalAndRunning(t *testing.T) {
 	db := newDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
 	finalized := base.Add(-time.Hour)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	p := "P"
 	// 400 succeeded, each with a recorded finalized_at that must survive.
@@ -61,7 +60,7 @@ func TestCancelByParentGuardsTerminalAndRunning(t *testing.T) {
 			ParentJobID: &pid, FinalizedAt: &finalized, Args: jsonText("{}"), ScheduledAt: base,
 		}
 	}
-	require.NoError(t, db.CreateInBatches(&succeeded, 200).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(&succeeded, 200).Error)
 	seedChildrenBulk(t, db, p, 100, StateRunning, base)
 	seedChildrenBulk(t, db, p, 500, StateAvailable, base)
 
@@ -78,7 +77,7 @@ func TestCancelByParentGuardsTerminalAndRunning(t *testing.T) {
 
 	// No succeeded child's finalized_at was restamped.
 	var s0 jobRow
-	require.NoError(t, db.Where("id = ?", "s-0").First(&s0).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", "s-0").First(&s0).Error)
 	require.NotNil(t, s0.FinalizedAt)
 	assert.True(t, s0.FinalizedAt.Equal(finalized), "a succeeded child keeps its recorded finalized_at")
 }
@@ -87,7 +86,7 @@ func TestPauseByParentHoldsClaimableChildren(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	p := "P"
 	seedChild(t, db, "avail", p, "leaf", StateAvailable, base)
@@ -111,7 +110,7 @@ func TestResumeByParentReturnsPausedToAvailable(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	p := "P"
 	// A paused child deferred to the future must keep its schedule on resume.
@@ -126,7 +125,7 @@ func TestResumeByParentReturnsPausedToAvailable(t *testing.T) {
 
 	assert.EqualValues(t, 3, countChildrenInState(t, db, p, StateAvailable), "both paused children joined the one that was available")
 	var later jobRow
-	require.NoError(t, db.Where("id = ?", "paused-later").First(&later).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", "paused-later").First(&later).Error)
 	assert.True(t, later.ScheduledAt.Equal(future),
 		"a child paused while deferred keeps its schedule rather than becoming claimable early")
 }
@@ -135,7 +134,7 @@ func TestPauseThenResumeRoundTrips(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	p := "P"
 	seedChildrenBulk(t, db, p, 5, StateAvailable, base)
@@ -269,10 +268,10 @@ func TestScopeByParentSurfacesErrors(t *testing.T) {
 
 		// The counts are reads and succeed; the batch's UPDATE fails under a
 		// read-only pragma held on the single pinned connection.
-		sqlDB, err := db.DB()
+		sqlDB, err := gormOf(db).DB()
 		require.NoError(t, err)
 		sqlDB.SetMaxOpenConns(1)
-		require.NoError(t, db.Exec(`PRAGMA query_only = ON`).Error)
+		require.NoError(t, gormOf(db).Exec(`PRAGMA query_only = ON`).Error)
 
 		_, err = CancelByParent(context.Background(), execOf(db), "P", ScopeOpts{})
 		require.ErrorContains(t, err, "cancel by parent", "the batch UPDATE failure is surfaced")

@@ -8,10 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 func TestAdoptAutoMigrateDatabasePostgres(t *testing.T) {
@@ -36,7 +35,7 @@ func TestAdoptReportsIncompatibleDifferencesPostgres(t *testing.T) {
 		`ALTER TABLE jobs ALTER COLUMN metadata SET DEFAULT '{}'`,
 		`ALTER TABLE jobs ALTER COLUMN scheduled_at TYPE timestamp`,
 	} {
-		require.NoError(t, db.Exec(stmt).Error, stmt)
+		require.NoError(t, gormOf(db).Exec(stmt).Error, stmt)
 	}
 	log.take()
 
@@ -66,13 +65,13 @@ func TestConcurrentAdoptionPostgres(t *testing.T) {
 		first := newBarePostgres(t)
 		installLegacySchema(t, first)
 		second := reopenSchema(t, first)
-		sqlDB, err := second.DB()
+		sqlDB, err := gormOf(second).DB()
 		require.NoError(t, err)
 		sqlDB.SetMaxOpenConns(1)
 
 		start := make(chan struct{})
 		errs := make(chan error, 2)
-		for _, db := range []*gorm.DB{first, second} {
+		for _, db := range []Executor{first, second} {
 			go func() {
 				<-start
 				errs <- Migrate(execOf(db))
@@ -88,7 +87,7 @@ func TestConcurrentAdoptionPostgres(t *testing.T) {
 			}
 		}
 		var recorded []int
-		require.NoError(t, first.Raw(`SELECT version FROM job_schema_migrations`).Scan(&recorded).Error)
+		require.NoError(t, gormOf(first).Raw(`SELECT version FROM job_schema_migrations`).Scan(&recorded).Error)
 		assert.Equal(t, []int{1}, recorded, "round %d: the version is recorded once", round)
 		drift, err := InspectSchemaWithOptions(ctx, execOf(first), InspectSchemaOpts{Strict: true})
 		require.NoError(t, err)
@@ -129,11 +128,11 @@ func TestAdoptHostOwnedUUIDSchemaPostgres(t *testing.T) {
 // installUUIDHostSchema runs uuidHostSchemaStatements on db, building what a
 // host's own migration tool might, and returns the drift a strict inspection
 // reports once job_run_logs is added with uuid ids too.
-func installUUIDHostSchema(t *testing.T, db *gorm.DB) []SchemaDrift {
+func installUUIDHostSchema(t *testing.T, db Executor) []SchemaDrift {
 	t.Helper()
 	statements, wantDrift := uuidHostSchemaStatements(t)
 	for _, stmt := range statements {
-		require.NoError(t, db.Exec(stmt).Error, stmt)
+		require.NoError(t, gormOf(db).Exec(stmt).Error, stmt)
 	}
 	return wantDrift
 }
@@ -141,7 +140,7 @@ func installUUIDHostSchema(t *testing.T, db *gorm.DB) []SchemaDrift {
 // uuidSmokeRun runs the runtime's main paths on db, whose ids are uuid: insert,
 // claim, finalize with success and failure, a forced retry, a replay by parent,
 // a tree read, a lease sweep, the finish feed's first poll, and a stats rollup.
-func uuidSmokeRun(t *testing.T, db *gorm.DB) {
+func uuidSmokeRun(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := t.Context()
 	d := driverForTest(t, db)
@@ -185,7 +184,7 @@ func uuidSmokeRun(t *testing.T, db *gorm.DB) {
 	assert.Len(t, page.Finishes, 5)
 
 	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: client, Driver: d, StatsRollupInterval: time.Minute})
-	rolled, err := s.RollupStats(clockCtx(ctx, models.NewFixedClock(time.Now().Add(2*time.Hour))))
+	rolled, err := s.RollupStats(clockCtx(ctx, clock.NewFixedClock(time.Now().Add(2*time.Hour))))
 	require.NoError(t, err)
 	assert.Positive(t, rolled.Hours)
 

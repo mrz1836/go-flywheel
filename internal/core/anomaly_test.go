@@ -11,7 +11,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // noiseKind is one synthetic kind's normal behavior in the noise suite.
@@ -56,7 +55,7 @@ type injection struct {
 // and a 1.5× diurnal swing, a Poisson-ish volume that carries the same diurnal
 // swing and, for a spiky kind, occasional 6× bursts, and a binomial discard
 // count.
-func synthesizeRollups(t testing.TB, db *gorm.DB, rng *rand.Rand, base time.Time, inject ...injection) {
+func synthesizeRollups(t testing.TB, db Executor, rng *rand.Rand, base time.Time, inject ...injection) {
 	t.Helper()
 	var rows []jobStatsHourlyRow
 	for h := range noiseHours {
@@ -106,7 +105,7 @@ func synthesizeRollups(t testing.TB, db *gorm.DB, rng *rand.Rand, base time.Time
 		}
 		rows = append(rows, hourRows(hour, aggs, hour)...)
 	}
-	require.NoError(t, db.CreateInBatches(rows, 500).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(rows, 500).Error)
 	// Record the synthesized hours as covered, as the rollup that wrote them would.
 	end := base.Add(noiseHours * time.Hour)
 	require.NoError(t, ensureStatsProgress(context.Background(), execOf(db), base, end))
@@ -115,7 +114,7 @@ func synthesizeRollups(t testing.TB, db *gorm.DB, rng *rand.Rand, base time.Time
 
 // evaluateWeek runs Anomalies for every hour of the evaluated (second) week and
 // returns every anomaly reported, onsets and continuations alike.
-func evaluateWeek(t testing.TB, db *gorm.DB, base time.Time) []Anomaly {
+func evaluateWeek(t testing.TB, db Executor, base time.Time) []Anomaly {
 	t.Helper()
 	var all []Anomaly
 	for h := 7 * 24; h < noiseHours; h++ {

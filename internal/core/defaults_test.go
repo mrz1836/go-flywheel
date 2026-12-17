@@ -7,10 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // routing is the part of a jobs row a kind's defaults can decide.
@@ -37,10 +36,10 @@ func welcomeRouting() routing {
 }
 
 // routingOf reads the routing of the job with id.
-func routingOf(t testing.TB, db *gorm.DB, id string) routing {
+func routingOf(t testing.TB, db Executor, id string) routing {
 	t.Helper()
 	var row jobRow
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", id).First(&row).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", id).First(&row).Error)
 	return routingOfRow(row)
 }
 
@@ -98,10 +97,10 @@ func welcomeRegistry() *Registry {
 
 // assertNothingElseFromDefaults checks that the row with id took none of the
 // fields welcomeWorker's Defaults declare but an insert never reads.
-func assertNothingElseFromDefaults(t testing.TB, db *gorm.DB, id string) {
+func assertNothingElseFromDefaults(t testing.TB, db Executor, id string) {
 	t.Helper()
 	var row jobRow
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", id).First(&row).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", id).First(&row).Error)
 	assert.Nil(t, row.UniqueKey, "a kind's defaults carry no unique key")
 	assert.Nil(t, row.UniqueActiveKey, "nor a unique active key")
 	if row.ParentJobID != nil {
@@ -252,7 +251,7 @@ func defaultsInsertSuite(t *testing.T, open dbOpener) {
 // built without a registry included, keeps the fields the call sets, ignores
 // every other field of Defaults, and refuses a kind its registry does not
 // register.
-func registryEnqueueDefaultsSuite(t *testing.T, db *gorm.DB) {
+func registryEnqueueDefaultsSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	reg := welcomeRegistry()
@@ -377,15 +376,15 @@ func defaultsPeriodicSuite(t *testing.T, open dbOpener) {
 			s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: c, Driver: driverForTest(t, db)})
 
 			declared := time.Now().UTC().Truncate(time.Second)
-			require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), models.NewFixedClock(declared)), execOf(db), PeriodicSpec{
+			require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), clock.NewFixedClock(declared)), execOf(db), PeriodicSpec{
 				Slug: "welcome-digest", Kind: "mail.welcome", Queue: "periodic", Every: time.Minute, Active: true,
 			}))
-			enqueued, err := s.Tick(clockCtx(context.Background(), models.NewFixedClock(declared.Add(90*time.Second))))
+			enqueued, err := s.Tick(clockCtx(context.Background(), clock.NewFixedClock(declared.Add(90*time.Second))))
 			require.NoError(t, err)
 			require.Equal(t, 1, enqueued)
 
 			var row jobRow
-			require.NoError(t, db.Where("kind = ?", "mail.welcome").First(&row).Error)
+			require.NoError(t, gormOf(db).Where("kind = ?", "mail.welcome").First(&row).Error)
 			assert.Equal(t, tc.want, routingOfRow(row))
 			require.NotNil(t, row.UniqueKey)
 			assert.Contains(t, *row.UniqueKey, "welcome-digest@", "the fire keeps its own bucketed key")
@@ -419,7 +418,7 @@ func (fanOutWorker) Work(context.Context, *Job[defaultsArgs]) (Result, error) {
 }
 
 // pollOneOn runs one claim on queue to completion through a Runner over reg.
-func pollOneOn(t *testing.T, db *gorm.DB, reg *Registry, queue string) {
+func pollOneOn(t *testing.T, db Executor, reg *Registry, queue string) {
 	t.Helper()
 	r := rwRunner(t, db, reg, func(cfg *RunnerConfig) {
 		cfg.Driver = driverForTest(t, db)
@@ -431,10 +430,10 @@ func pollOneOn(t *testing.T, db *gorm.DB, reg *Registry, queue string) {
 }
 
 // childByCase reads the follow-up whose args carry case c.
-func childByCase(t testing.TB, db *gorm.DB, parentID, c string) jobRow {
+func childByCase(t testing.TB, db Executor, parentID, c string) jobRow {
 	t.Helper()
 	var rows []jobRow
-	require.NoError(t, db.Where("parent_job_id = ?", parentID).Find(&rows).Error)
+	require.NoError(t, gormOf(db).Where("parent_job_id = ?", parentID).Find(&rows).Error)
 	for _, row := range rows {
 		var args map[string]string
 		require.NoError(t, json.Unmarshal(row.Args, &args))
@@ -448,7 +447,7 @@ func childByCase(t testing.TB, db *gorm.DB, parentID, c string) jobRow {
 
 // defaultsFollowUpSuite runs fanOutWorker through a Runner whose registry
 // registers "mail.welcome", and reads the three follow-ups its finalize inserted.
-func defaultsFollowUpSuite(t *testing.T, db *gorm.DB) {
+func defaultsFollowUpSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	reg := welcomeRegistry()
@@ -545,7 +544,7 @@ func coordinatorRouting() routing {
 // it through a Runner whose registry registers both continuation kinds, so the
 // barrier is declared in a finalize that knows their defaults. Its two children
 // wait on the default queue. It returns the coordinator's id.
-func declareBarrierThroughARunner(t *testing.T, db *gorm.DB, b Barrier) string {
+func declareBarrierThroughARunner(t *testing.T, db Executor, b Barrier) string {
 	t.Helper()
 	cr := coordinatorRouting()
 	parentID, err := Enqueue(context.Background(), NewClient(execOf(db)), "defaults.coordinator", []byte(`{}`), InsertOpts{
@@ -566,28 +565,28 @@ func declareBarrierThroughARunner(t *testing.T, db *gorm.DB, b Barrier) string {
 // terminal. None of them runs under a context that carries a registry.
 type barrierFiringPath struct {
 	name string
-	fire func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB, parentID string)
+	fire func(t *testing.T, ctx context.Context, d Driver, db Executor, parentID string)
 }
 
 // barrierFiringPaths are the four paths that fire a barrier: a child's
 // finalize, CancelByParent, CancelJob, and the lease sweep's discard.
 func barrierFiringPaths() []barrierFiringPath {
 	return []barrierFiringPath{
-		{name: "a child's finalize", fire: func(t *testing.T, ctx context.Context, d Driver, _ *gorm.DB, _ string) {
+		{name: "a child's finalize", fire: func(t *testing.T, ctx context.Context, d Driver, _ Executor, _ string) {
 			finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 			finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 		}},
-		{name: "CancelByParent", fire: func(t *testing.T, ctx context.Context, _ Driver, db *gorm.DB, parentID string) {
+		{name: "CancelByParent", fire: func(t *testing.T, ctx context.Context, _ Driver, db Executor, parentID string) {
 			_, err := CancelByParent(ctx, execOf(db), parentID, ScopeOpts{})
 			require.NoError(t, err)
 		}},
-		{name: "CancelJob", fire: func(t *testing.T, ctx context.Context, _ Driver, db *gorm.DB, parentID string) {
+		{name: "CancelJob", fire: func(t *testing.T, ctx context.Context, _ Driver, db Executor, parentID string) {
 			for _, id := range pendingChildIDs(t, db, parentID, StateAvailable) {
 				require.NoError(t, CancelJob(ctx, execOf(db), id))
 			}
 		}},
-		{name: "the sweep's discard", fire: func(t *testing.T, ctx context.Context, d Driver, db *gorm.DB, parentID string) {
-			require.NoError(t, db.Model(&jobRow{}).Where("parent_job_id = ?", parentID).
+		{name: "the sweep's discard", fire: func(t *testing.T, ctx context.Context, d Driver, db Executor, parentID string) {
+			require.NoError(t, gormOf(db).Model(&jobRow{}).Where("parent_job_id = ?", parentID).
 				Update("max_attempts", 1).Error)
 			finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 			crashAttempt(t, ctx, d, "default")
@@ -598,10 +597,10 @@ func barrierFiringPaths() []barrierFiringPath {
 
 // continuationOf reads the one continuation of kind its parent's barrier
 // enqueued, and checks it is keyed on and joined to the parent.
-func continuationOf(t testing.TB, db *gorm.DB, kind, parentID string) jobRow {
+func continuationOf(t testing.TB, db Executor, kind, parentID string) jobRow {
 	t.Helper()
 	var rows []jobRow
-	require.NoError(t, db.Where("kind = ?", kind).Find(&rows).Error)
+	require.NoError(t, gormOf(db).Where("kind = ?", kind).Find(&rows).Error)
 	require.Len(t, rows, 1, "the barrier enqueues one continuation")
 	cont := rows[0]
 	require.NotNil(t, cont.UniqueKey)
@@ -679,7 +678,7 @@ const legacyBarrierSpec = `{"args":{"n":1},"queue":"legacy","executor_class":"le
 // seedLegacyBarrier writes a succeeded parent holding legacyBarrierSpec for the
 // continuation kind "report.rollup", and one pending child of kind "child" on
 // the default queue. It returns the parent's id.
-func seedLegacyBarrier(t *testing.T, db *gorm.DB) string {
+func seedLegacyBarrier(t *testing.T, db Executor) string {
 	t.Helper()
 	at := time.Now().Add(-time.Minute)
 	parentID, childID, contKind := "legacy-parent", "legacy-child", "report.rollup"
@@ -704,15 +703,15 @@ func legacyBarrierSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	paths := []struct {
 		name string
-		fire func(t *testing.T, db *gorm.DB, parentID string)
+		fire func(t *testing.T, db Executor, parentID string)
 	}{
-		{name: "a child's finalize under a Runner that knows the kind's defaults", fire: func(t *testing.T, db *gorm.DB, _ string) {
+		{name: "a child's finalize under a Runner that knows the kind's defaults", fire: func(t *testing.T, db Executor, _ string) {
 			reg := NewRegistry()
 			Register(reg, barrierChildWorker{})
 			Register(reg, rollupWorker{})
 			pollOneOn(t, db, reg, defaultQueue)
 		}},
-		{name: "CancelByParent", fire: func(t *testing.T, db *gorm.DB, parentID string) {
+		{name: "CancelByParent", fire: func(t *testing.T, db Executor, parentID string) {
 			_, err := CancelByParent(context.Background(), execOf(db), parentID, ScopeOpts{})
 			require.NoError(t, err)
 		}},

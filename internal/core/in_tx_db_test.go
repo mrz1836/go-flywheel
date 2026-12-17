@@ -7,7 +7,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 func TestInTxOnADatabase(t *testing.T) {
@@ -48,7 +47,7 @@ func inTxDBSuite(t *testing.T, open dbOpener) {
 		})
 		require.ErrorIs(t, err, errRollBack)
 		var n int64
-		require.NoError(t, db.Model(&jobRow{}).Where("id = ?", id).Count(&n).Error)
+		require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", id).Count(&n).Error)
 		assert.Zero(t, n, "neither write survived the rollback")
 	})
 
@@ -59,8 +58,8 @@ func inTxDBSuite(t *testing.T, open dbOpener) {
 		before := seedTxJob(t, db, "tx.before")
 		errInner := errors.New("inner failed")
 		var after, inner string
-		require.NoError(t, db.Transaction(func(outer *gorm.DB) error {
-			require.NoError(t, outer.Model(&jobRow{}).Where("id = ?", before).Update("priority", 3).Error)
+		require.NoError(t, inTx(context.Background(), execOf(db), func(outer Executor) error {
+			require.NoError(t, gormOf(outer).Model(&jobRow{}).Where("id = ?", before).Update("priority", 3).Error)
 			err := inTx(ctx, execOf(outer), func(ex Executor) error {
 				inner = writeThroughBoth(ctx, t, ex)
 				// A statement that fails: on PostgreSQL it aborts the transaction it
@@ -78,7 +77,7 @@ func inTxDBSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, 3, jobRowByID(t, db, before).Priority, "the caller's write before the block committed")
 		assert.Equal(t, "tx.after", jobRowByID(t, db, after).Kind, "the caller's write after the block committed")
 		var n int64
-		require.NoError(t, db.Model(&jobRow{}).Where("id = ?", inner).Count(&n).Error)
+		require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", inner).Count(&n).Error)
 		assert.Zero(t, n, "the block's own writes rolled back")
 	})
 }
@@ -100,10 +99,10 @@ func writeThroughBoth(ctx context.Context, t *testing.T, ex Executor) string {
 
 // seedTxJob inserts an available job of kind through db and returns its id,
 // which the row's hook mints.
-func seedTxJob(t *testing.T, db *gorm.DB, kind string) string {
+func seedTxJob(t *testing.T, db Executor, kind string) string {
 	t.Helper()
 	row := jobRow{Kind: kind}
-	require.NoError(t, db.Create(&row).Error)
+	require.NoError(t, gormOf(db).Create(&row).Error)
 	return row.ID
 }
 
@@ -130,7 +129,7 @@ func TestInTxTakesTheWriteLockTheDSNAsksFor(t *testing.T) {
 			db := openSQLiteRaw(t, dsn+tc.txlock, 0)
 			require.NoError(t, Migrate(execOf(db)))
 			other := openSQLiteRaw(t, dsn+"&_pragma=busy_timeout(0)", 1)
-			otherDB, err := other.DB()
+			otherDB, err := gormOf(other).DB()
 			require.NoError(t, err)
 
 			ctx := context.Background()

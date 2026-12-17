@@ -6,7 +6,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // assertUniqueActiveKeyEnforced exercises the unique-while-active contract end to
@@ -15,7 +14,7 @@ import (
 // terminal the key enqueues again — a terminal holder is no collision at all.
 // It is shared by the SQLite and (integration) Postgres suites so both dialects
 // prove enforcement.
-func assertUniqueActiveKeyEnforced(t *testing.T, db *gorm.DB) {
+func assertUniqueActiveKeyEnforced(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	c := NewClient(execOf(db))

@@ -10,7 +10,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // The claim is the runtime's hottest query, and for most of this package's life
@@ -52,7 +51,7 @@ const planProbeLimit = 8
 // kept here would drift from the driver silently and let this file pass while
 // asserting a plan for a query nobody runs.
 func captureClaimSQL(
-	ctx context.Context, t *testing.T, db *gorm.DB, queues []string, class ExecutorClass, claimAny bool,
+	ctx context.Context, t *testing.T, db Executor, queues []string, class ExecutorClass, claimAny bool,
 ) string {
 	t.Helper()
 
@@ -60,9 +59,8 @@ func captureClaimSQL(
 		sql  string
 		args []any
 	}
-	// A GORM session with a context of its own has a statement of its own, so the
-	// hook stays off db.
-	capture := db.Session(&gorm.Session{Context: ctx})
+	// A session has a hook slot of its own, so the hook stays off db.
+	capture := testDBOf(t, db).session()
 	hookStatements(t, capture, stmtHook{before: func(_ context.Context, query string, args []any) error {
 		if strings.Contains(query, "FOR UPDATE SKIP LOCKED") {
 			claim.sql, claim.args = query, args
@@ -70,13 +68,13 @@ func captureClaimSQL(
 		return nil
 	}})
 
-	tx := capture.Begin()
-	require.NoError(t, tx.Error)
-	_, err := NewPostgresDriver(execOf(tx)).Dequeue(ctx, queues, class, claimAny, planProbeLimit, time.Minute)
-	require.NoError(t, tx.Rollback().Error)
+	tx, err := capture.Begin(ctx)
+	require.NoError(t, err)
+	_, err = NewPostgresDriver(tx).Dequeue(ctx, queues, class, claimAny, planProbeLimit, time.Minute)
+	require.NoError(t, tx.Rollback(ctx))
 	require.NoError(t, err)
 	require.NotEmpty(t, strings.TrimSpace(claim.sql), "the driver sent no claim")
-	return db.Explain(claim.sql, claim.args...)
+	return gormOf(db).Explain(claim.sql, claim.args...)
 }
 
 // explainClaim runs EXPLAIN (ANALYZE) on a captured claim and returns the plan.
@@ -84,14 +82,14 @@ func captureClaimSQL(
 // ANALYZE executes what it explains, so this too runs inside a rolled-back
 // transaction. Without that, the first probe would claim rows and every probe
 // after it would be planning against a different table.
-func explainClaim(ctx context.Context, t *testing.T, db *gorm.DB, sql string) string {
+func explainClaim(ctx context.Context, t *testing.T, db Executor, sql string) string {
 	t.Helper()
 
-	tx := db.WithContext(ctx).Begin()
-	require.NoError(t, tx.Error)
+	tx := gormOf(db).WithContext(ctx).Begin()
+	require.NoError(t, gormOf(tx).Error)
 	var lines []string
-	explainErr := tx.Raw("EXPLAIN (ANALYZE) " + sql).Scan(&lines).Error
-	require.NoError(t, tx.Rollback().Error)
+	explainErr := gormOf(tx).Raw("EXPLAIN (ANALYZE) " + sql).Scan(&lines).Error
+	require.NoError(t, gormOf(tx).Rollback().Error)
 	require.NoError(t, explainErr)
 	return strings.Join(lines, "\n")
 }
@@ -104,7 +102,7 @@ func explainClaim(ctx context.Context, t *testing.T, db *gorm.DB, sql string) st
 // half belong to other classes, so the claim's class filter genuinely rejects
 // rows. A fixture in which every row matched would let a plan look good for a
 // reason production would not reproduce.
-func seedPlanProbeJobs(ctx context.Context, t *testing.T, db *gorm.DB, queues []string) {
+func seedPlanProbeJobs(ctx context.Context, t *testing.T, db Executor, queues []string) {
 	t.Helper()
 
 	classes := []string{"probe", "", "other-a", "other-b"}
@@ -123,8 +121,8 @@ func seedPlanProbeJobs(ctx context.Context, t *testing.T, db *gorm.DB, queues []
 			ExecutorClass: classes[i%len(classes)],
 		})
 	}
-	require.NoError(t, db.WithContext(ctx).CreateInBatches(rows, 500).Error)
-	require.NoError(t, db.WithContext(ctx).Exec(`ANALYZE jobs`).Error)
+	require.NoError(t, gormOf(db).WithContext(ctx).CreateInBatches(rows, 500).Error)
+	require.NoError(t, gormOf(db).WithContext(ctx).Exec(`ANALYZE jobs`).Error)
 }
 
 // TestClaimReachesItsIndex is the regression gate a name-based index assertion
@@ -196,7 +194,7 @@ func TestClaimIndexCoversTheClaimsPredicate(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 
 	var def string
-	require.NoError(t, db.WithContext(ctx).Raw(
+	require.NoError(t, gormOf(db).WithContext(ctx).Raw(
 		`SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'jobs_ready'`,
 	).Scan(&def).Error)
 	require.NotEmpty(t, def, "jobs_ready must exist after Migrate")

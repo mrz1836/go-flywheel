@@ -6,10 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // sqlitePlan returns the EXPLAIN QUERY PLAN rows for sql as one string.
@@ -17,21 +16,23 @@ import (
 // SQLite names the index it chose in the plan's detail column, which is enough
 // to answer "does this read reach jobs_state" without the visibility-map
 // complications that make the same question awkward on PostgreSQL.
-func sqlitePlan(t testing.TB, db *gorm.DB, sql string, args ...any) string {
+func sqlitePlan(t testing.TB, db Executor, sql string, args ...any) string {
 	t.Helper()
-	var rows []struct {
-		ID     int    `gorm:"column:id"`
-		Parent int    `gorm:"column:parent"`
-		NotUse int    `gorm:"column:notused"`
-		Detail string `gorm:"column:detail"`
-	}
-	require.NoError(t, db.Raw("EXPLAIN QUERY PLAN "+sql, args...).Scan(&rows).Error)
+	rows, err := db.Query(context.Background(), "EXPLAIN QUERY PLAN "+sql, args...)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
 
 	var b strings.Builder
-	for _, r := range rows {
-		b.WriteString(r.Detail)
+	for rows.Next() {
+		var (
+			id, parent, notUsed int
+			detail              string
+		)
+		require.NoError(t, rows.Scan(&id, &parent, &notUsed, &detail))
+		b.WriteString(detail)
 		b.WriteString("\n")
 	}
+	require.NoError(t, rows.Err())
 	return b.String()
 }
 
@@ -109,7 +110,7 @@ func TestQueueHealthCountsAreCorrectWithTheStateIndex(t *testing.T) {
 	seedStateMix(t, db)
 
 	now := time.Now().UTC().Add(time.Hour)
-	qh, err := SampleQueueHealth(clockCtx(context.Background(), models.NewFixedClock(now)), execOf(db))
+	qh, err := SampleQueueHealth(clockCtx(context.Background(), clock.NewFixedClock(now)), execOf(db))
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 2, qh.CountsByState[string(StateAvailable)])
@@ -151,7 +152,7 @@ func TestStateIndexIsClassifiedAsPerformance(t *testing.T) {
 // seedStateMix writes one job in each of several states, plus a soft-deleted
 // one, so a counts read has something to group and the soft-delete scope has
 // something to exclude.
-func seedStateMix(t testing.TB, db *gorm.DB) {
+func seedStateMix(t testing.TB, db Executor) {
 	t.Helper()
 	base := time.Now().UTC().Add(-time.Hour)
 	states := []JobState{
@@ -166,5 +167,5 @@ func seedStateMix(t testing.TB, db *gorm.DB) {
 	seedJob(t, db, jobRow{
 		ID: "idx-deleted", Kind: "idx.a", State: string(StateAvailable), ScheduledAt: base,
 	})
-	require.NoError(t, db.Delete(&jobRow{}, "id = ?", "idx-deleted").Error)
+	require.NoError(t, gormOf(db).Delete(&jobRow{}, "id = ?", "idx-deleted").Error)
 }

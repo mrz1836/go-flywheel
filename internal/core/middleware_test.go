@@ -14,7 +14,6 @@ import (
 	"github.com/mrz1836/go-foundation/ctxutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // middlewareKey is a context key a test middleware stores a value under.
@@ -22,7 +21,7 @@ type middlewareKey string
 
 // middlewareRunner builds a single-slot Runner over db that wraps every attempt
 // in mws, outermost first.
-func middlewareRunner(t *testing.T, db *gorm.DB, reg *Registry, mws ...Middleware) *Runner {
+func middlewareRunner(t *testing.T, db Executor, reg *Registry, mws ...Middleware) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
 		DB:            execOf(db),
@@ -41,7 +40,7 @@ func middlewareRunner(t *testing.T, db *gorm.DB, reg *Registry, mws ...Middlewar
 
 // enqueueOnce enqueues a job of kind that is discarded on its first failure,
 // so a failing attempt ends the drain.
-func enqueueOnce(t *testing.T, db *gorm.DB, kind string, opts InsertOpts) string {
+func enqueueOnce(t *testing.T, db Executor, kind string, opts InsertOpts) string {
 	t.Helper()
 	opts.MaxAttempts = 1
 	id, err := Enqueue(context.Background(), NewClient(execOf(db)), kind, []byte(`{}`), opts)
@@ -50,7 +49,7 @@ func enqueueOnce(t *testing.T, db *gorm.DB, kind string, opts InsertOpts) string
 }
 
 // onlyRun returns a job's one run row.
-func onlyRun(t *testing.T, db *gorm.DB, jobID string) jobRunRow {
+func onlyRun(t *testing.T, db Executor, jobID string) jobRunRow {
 	t.Helper()
 	runs := runsOf(t, db, jobID)
 	require.Len(t, runs, 1, "the job ran once")

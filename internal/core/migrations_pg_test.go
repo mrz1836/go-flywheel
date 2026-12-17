@@ -12,9 +12,6 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 func TestMigrateFreshInstallRecordsVersionsPostgres(t *testing.T) {
@@ -40,11 +37,11 @@ func TestMigrateAcceptsAVersionALaterReleaseAppliedPostgres(t *testing.T) {
 // on every connection of its pool, reaches the returned log. The log sits below
 // GORM, in pgx, because Migrate pins a connection from the pool and runs on it
 // directly, where neither GORM's logger nor a connection-pool wrapper sees it.
-func tracedPostgres(t *testing.T) (*gorm.DB, *boundLog) {
+func tracedPostgres(t *testing.T) (*testDB, *boundLog) {
 	t.Helper()
 	bare := newBarePostgres(t)
 	var schemaName string
-	require.NoError(t, bare.Raw(`SELECT current_schema()`).Scan(&schemaName).Error)
+	require.NoError(t, gormOf(bare).Raw(`SELECT current_schema()`).Scan(&schemaName).Error)
 
 	cfg, err := pgx.ParseConfig(withSearchPath(requirePostgresDSN(t), schemaName))
 	require.NoError(t, err)
@@ -52,10 +49,7 @@ func tracedPostgres(t *testing.T) (*gorm.DB, *boundLog) {
 	cfg.Tracer = &statementTracer{log: log, inTx: map[*pgx.Conn]bool{}}
 	sqlDB := stdlib.OpenDB(*cfg)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	db, err := openGORM(postgres.New(postgres.Config{Conn: sqlDB}),
-		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
-	return db, log
+	return newTestDB(sqlDB), log
 }
 
 // statementTracer is a pgx tracer that logs each statement a connection sends,

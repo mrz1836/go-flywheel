@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // enqueuedAtArgs is the args for a worker that records the EnqueuedAt each
@@ -73,7 +72,7 @@ func enqueuedAtCases() []enqueuedAtCase {
 // assertEnqueuedAtIsInsertTime runs tc's job to completion with the runner
 // build returns and asserts that every attempt saw Job.EnqueuedAt equal to the
 // insert time JobView.EnqueuedAt reports, not the job's scheduled_at.
-func assertEnqueuedAtIsInsertTime(t *testing.T, db *gorm.DB, tc enqueuedAtCase, build func(*Registry) *Runner) {
+func assertEnqueuedAtIsInsertTime(t *testing.T, db Executor, tc enqueuedAtCase, build func(*Registry) *Runner) {
 	t.Helper()
 	ctx := context.Background()
 
@@ -88,7 +87,7 @@ func assertEnqueuedAtIsInsertTime(t *testing.T, db *gorm.DB, tc enqueuedAtCase, 
 	view, err := FindJob(ctx, execOf(db), id)
 	require.NoError(t, err)
 	var row jobRow
-	require.NoError(t, db.Where("id = ?", id).First(&row).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", id).First(&row).Error)
 	require.False(t, row.ScheduledAt.Equal(view.EnqueuedAt),
 		"the case must move scheduled_at away from the insert time, or it proves nothing")
 

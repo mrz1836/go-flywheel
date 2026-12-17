@@ -14,7 +14,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // progressHeartbeat is the progress tests' renewal cadence: fast enough to keep
@@ -40,13 +39,13 @@ func (w *progressWorker) Work(ctx context.Context, job *Job[progressArgs]) (Resu
 
 // progressRunner builds a Runner with a fast heartbeat and a lease long enough
 // that nothing but the test takes the claim.
-func progressRunner(t *testing.T, db *gorm.DB, d Driver, w *progressWorker) *Runner {
+func progressRunner(t *testing.T, db Executor, d Driver, w *progressWorker) *Runner {
 	t.Helper()
 	return progressRunnerEvery(t, db, d, w, progressHeartbeat)
 }
 
 // progressRunnerEvery is progressRunner with the given heartbeat interval.
-func progressRunnerEvery(t *testing.T, db *gorm.DB, d Driver, w *progressWorker, heartbeat time.Duration) *Runner {
+func progressRunnerEvery(t *testing.T, db Executor, d Driver, w *progressWorker, heartbeat time.Duration) *Runner {
 	t.Helper()
 	reg := NewRegistry()
 	Register[progressArgs](reg, w)
@@ -65,7 +64,7 @@ func progressRunnerEvery(t *testing.T, db *gorm.DB, d Driver, w *progressWorker,
 
 // countProgressWrites counts the updates that wrote job_runs.progress and
 // changed a row.
-func countProgressWrites(t testing.TB, db *gorm.DB) *atomic.Int64 {
+func countProgressWrites(t testing.TB, db Executor) *atomic.Int64 {
 	t.Helper()
 	var n atomic.Int64
 	hookStatements(t, db, stmtHook{executed: func(_ context.Context, query string, _ []any, rowsAffected int64) {
@@ -77,7 +76,7 @@ func countProgressWrites(t testing.TB, db *gorm.DB) *atomic.Int64 {
 }
 
 // storedProgress reads a job's latest run's progress as the reads report it.
-func storedProgress(t *testing.T, db *gorm.DB, jobID string) *RunProgress {
+func storedProgress(t *testing.T, db Executor, jobID string) *RunProgress {
 	t.Helper()
 	run, ok, err := LatestRun(context.Background(), execOf(db), jobID)
 	require.NoError(t, err)
@@ -329,7 +328,7 @@ func TestProgressShowsOnRunsAndRunningJobs(t *testing.T) {
 	assert.Nil(t, runs[0].Progress, "a run that never reported has no progress")
 	assert.Nil(t, runs[0].ProgressAt)
 
-	require.NoError(t, db.Model(&jobRunRow{}).Where("id = ?", runs[0].ID).
+	require.NoError(t, gormOf(db).Model(&jobRunRow{}).Where("id = ?", runs[0].ID).
 		Update("progress", `{"percent":"most of it"}`).Error)
 	runs, err = ListRuns(ctx, execOf(db), quiet, ListRunsParams{})
 	require.NoError(t, err, "a stored value that does not decode is not an error")

@@ -12,7 +12,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // --- fixtures ---------------------------------------------------------------
@@ -77,7 +76,7 @@ func (d *countingRenewDriver) RenewLease(
 // the same shapes three orders of magnitude faster so the suite stays fast. The
 // only property the scaling relies on is that the interval divides the lease
 // several times over, which it does.
-func heartbeatRunner(t *testing.T, db *gorm.DB, driver Driver, reg *Registry, tune func(*RunnerConfig)) *Runner {
+func heartbeatRunner(t *testing.T, db Executor, driver Driver, reg *Registry, tune func(*RunnerConfig)) *Runner {
 	t.Helper()
 	cfg := RunnerConfig{
 		DB: execOf(db), Driver: driver, Registry: reg,

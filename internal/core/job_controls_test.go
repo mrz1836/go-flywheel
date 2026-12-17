@@ -8,10 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // singleJobControl is one of the five single-job controls, named as its call,
@@ -42,7 +41,7 @@ func singleJobControls() []singleJobControl {
 // seedControlJob writes one job of kind leaf in state, created, updated, and
 // scheduled at, in the driver's own zone, and finalized at then when state is
 // terminal.
-func seedControlJob(t testing.TB, db *gorm.DB, id string, state JobState, at time.Time) {
+func seedControlJob(t testing.TB, db Executor, id string, state JobState, at time.Time) {
 	t.Helper()
 	row := jobRow{
 		ID: id, Kind: "leaf", State: string(state), Attempt: 1, MaxAttempts: 5,
@@ -55,10 +54,10 @@ func seedControlJob(t testing.TB, db *gorm.DB, id string, state JobState, at tim
 }
 
 // unscopedJobRow reads a whole jobs row, soft-deleted or not.
-func unscopedJobRow(t *testing.T, db *gorm.DB, id string) jobRow {
+func unscopedJobRow(t *testing.T, db Executor, id string) jobRow {
 	t.Helper()
 	var row jobRow
-	require.NoError(t, db.Unscoped().Model(&jobRow{}).Where("id = ?", id).First(&row).Error)
+	require.NoError(t, gormOf(db).Unscoped().Model(&jobRow{}).Where("id = ?", id).First(&row).Error)
 	return row
 }
 
@@ -68,7 +67,7 @@ func unscopedJobRow(t *testing.T, db *gorm.DB, id string) jobRow {
 // soft-deleted one (ErrJobNotFound), and any job under an actor the history
 // can't record (a *ValidationError, before anything is read). Every refusal
 // leaves the row exactly as it was and writes no entry.
-func assertSingleJobControlsRefuseARunningJob(t *testing.T, db *gorm.DB) {
+func assertSingleJobControlsRefuseARunningJob(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := WithActor(context.Background(), auditOperator)
 	d := driverForTest(t, db)
@@ -97,7 +96,7 @@ func assertSingleJobControlsRefuseARunningJob(t *testing.T, db *gorm.DB) {
 			require.ErrorIs(t, c.run(ctx, execOf(db), "no-such-job"), ErrJobNotFound)
 			gone := "soft-deleted-" + c.name
 			seedControlJob(t, db, gone, c.acts, at)
-			require.NoError(t, db.Delete(&jobRow{}, "id = ?", gone).Error)
+			require.NoError(t, gormOf(db).Delete(&jobRow{}, "id = ?", gone).Error)
 			before = unscopedJobRow(t, db, gone)
 			require.ErrorIs(t, c.run(ctx, execOf(db), gone), ErrJobNotFound, "a soft-deleted job is not found")
 			assert.Equal(t, before, unscopedJobRow(t, db, gone), "the soft-deleted row is left as it was")
@@ -153,7 +152,7 @@ func TestDeleteRefusesALiveJob(t *testing.T) {
 
 	require.ErrorIs(t, DeleteJob(ctx, execOf(db), "no-such-job"), ErrJobNotFound)
 	seedControlJob(t, db, "live-soft-deleted", StateSucceeded, at)
-	require.NoError(t, db.Delete(&jobRow{}, "id = ?", "live-soft-deleted").Error)
+	require.NoError(t, gormOf(db).Delete(&jobRow{}, "id = ?", "live-soft-deleted").Error)
 	require.ErrorIs(t, DeleteJob(ctx, execOf(db), "live-soft-deleted"), ErrJobNotFound)
 	assert.Equal(t, string(StateSucceeded), unscopedJobRow(t, db, "live-soft-deleted").State,
 		"a soft-deleted job is not hard-deleted")
@@ -183,27 +182,27 @@ func TestDeleteRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
 				ExecutorID: "x", Outcome: string(OutcomeError), StartedAt: at, FinishedAt: &fin,
 			})
 		}
-		require.NoError(t, RetryJob(clockCtx(ctx, models.NewFixedClock(at.Add(90*time.Second))), execOf(db), "del-1"))
+		require.NoError(t, RetryJob(clockCtx(ctx, clock.NewFixedClock(at.Add(90*time.Second))), execOf(db), "del-1"))
 		for _, id := range []string{"del-1", "del-neighbor"} {
 			fin := at.Add(2 * time.Minute)
 			seedRun(t, db, jobRunRow{
 				ID: id + "-run-2", JobID: id, Attempt: 2, Kind: "report.build", Queue: "default",
 				ExecutorID: "x", Outcome: string(OutcomeError), StartedAt: at, FinishedAt: &fin,
 			})
-			require.NoError(t, db.Model(&jobRow{}).Where("id = ?", id).Updates(map[string]any{
+			require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", id).Updates(map[string]any{
 				"state": string(StateDiscarded), "attempt": 2, "finalized_at": fin,
 			}).Error)
 		}
-		require.NoError(t, db.Exec(fmt.Sprintf(finishLogInsert, "job_runs", "")).Error)
+		require.NoError(t, gormOf(db).Exec(fmt.Sprintf(finishLogInsert, "job_runs", "")).Error)
 		for _, run := range []string{"del-1-run-1", "del-1-run-2", "del-neighbor-run-1", "del-neighbor-run-2"} {
 			require.Len(t, finishEntries(t, db, run), 1, "the fixture logs %s's finish", run)
 		}
 
 		deletedAt := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
-		require.NoError(t, DeleteJob(clockCtx(ctx, models.NewFixedClock(deletedAt)), execOf(db), "del-1"))
+		require.NoError(t, DeleteJob(clockCtx(ctx, clock.NewFixedClock(deletedAt)), execOf(db), "del-1"))
 
 		var left int64
-		require.NoError(t, db.Unscoped().Model(&jobRow{}).Where("id = ?", "del-1").Count(&left).Error)
+		require.NoError(t, gormOf(db).Unscoped().Model(&jobRow{}).Where("id = ?", "del-1").Count(&left).Error)
 		assert.Zero(t, left, "the job is hard-deleted")
 		assert.Zero(t, runCount(t, db, "del-1"), "both runs are deleted")
 		assert.Empty(t, finishEntries(t, db, "del-1-run-1"), "the first run's finish-log entry is deleted")
@@ -237,7 +236,7 @@ func TestDeleteRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
 		parent := declareBarrierParent(t, d, db, ctx, "child", "rollup", 1)
 		require.Equal(t, string(StateSucceeded), jobState(t, db, parent))
 		var child jobRow
-		require.NoError(t, db.Where("parent_job_id = ?", parent).First(&child).Error)
+		require.NoError(t, gormOf(db).Where("parent_job_id = ?", parent).First(&child).Error)
 
 		require.NoError(t, DeleteJob(ctx, execOf(db), parent))
 		assert.Zero(t, runCount(t, db, parent), "the parent's run is deleted with it")
@@ -256,7 +255,7 @@ func TestRescheduleMovesOnlyScheduledAt(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC)
-	ctx := clockCtx(WithActor(context.Background(), auditOperator), models.NewFixedClock(now))
+	ctx := clockCtx(WithActor(context.Background(), auditOperator), clock.NewFixedClock(now))
 	from := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
 	to := from.Add(time.Hour)
 
@@ -318,7 +317,7 @@ func TestSetJobPriorityChangesOnlyThePriority(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC)
-	ctx := clockCtx(WithActor(context.Background(), auditOperator), models.NewFixedClock(now))
+	ctx := clockCtx(WithActor(context.Background(), auditOperator), clock.NewFixedClock(now))
 	at := time.Date(2026, 1, 1, 6, 0, 0, 0, time.UTC)
 
 	for _, state := range []JobState{StateAvailable, StateRetryable, StateScheduled, StatePaused} {
@@ -339,7 +338,7 @@ func TestSetJobPriorityChangesOnlyThePriority(t *testing.T) {
 		assert.Equal(t, map[string]any{"from_state": string(state), "from": float64(100), "to": float64(5)},
 			auditDetails(t, row))
 
-		later := clockCtx(ctx, models.NewFixedClock(now.Add(time.Hour)))
+		later := clockCtx(ctx, clock.NewFixedClock(now.Add(time.Hour)))
 		require.NoError(t, SetJobPriority(later, execOf(db), id, 5), "the same priority")
 		assert.Equal(t, after, jobRowByID(t, db, id), "the same priority changes nothing, updated_at included")
 		assert.Len(t, auditRows(t, db, id), 1, "and records nothing")
@@ -366,7 +365,7 @@ func TestResumeKeepsScheduledAt(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Now()
-	ctx := clockCtx(WithActor(context.Background(), auditOperator), models.NewFixedClock(now))
+	ctx := clockCtx(WithActor(context.Background(), auditOperator), clock.NewFixedClock(now))
 	ahead := now.Add(time.Hour)
 	seedControlJob(t, db, "resume-1", StatePaused, ahead)
 	before := jobRowByID(t, db, "resume-1")
@@ -396,8 +395,8 @@ func TestPauseAndResumeAreIdempotent(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC)
-	ctx := clockCtx(WithActor(context.Background(), auditOperator), models.NewFixedClock(now))
-	later := clockCtx(ctx, models.NewFixedClock(now.Add(time.Hour)))
+	ctx := clockCtx(WithActor(context.Background(), auditOperator), clock.NewFixedClock(now))
+	later := clockCtx(ctx, clock.NewFixedClock(now.Add(time.Hour)))
 	at := time.Date(2026, 1, 1, 6, 0, 0, 0, time.UTC)
 
 	for _, state := range []JobState{StateAvailable, StateRetryable, StateScheduled} {

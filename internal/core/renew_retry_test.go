@@ -9,7 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 var errRenewalInjected = errors.New("injected renewal failure")
@@ -83,7 +82,7 @@ func TestRetryInterval(t *testing.T) {
 }
 
 // newRunnerWith builds a SQLite Runner over db and d.
-func newRunnerWith(t *testing.T, db *gorm.DB, d Driver) *Runner {
+func newRunnerWith(t *testing.T, db Executor, d Driver) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
 		DB: execOf(db), Driver: d, Registry: NewRegistry(), Queues: []string{"default"},

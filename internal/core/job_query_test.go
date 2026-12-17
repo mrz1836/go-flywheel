@@ -13,10 +13,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // queryDay0 is the first of the query fixture's three created days.
@@ -42,16 +41,13 @@ type sqlRecorder struct {
 }
 
 // recordStatements returns a session of db that records every statement sent
-// through its connection pool, so a test can prove a refusal ran none. The
-// statements are recorded where they leave for the database (hookStatements):
-// those GORM builds, those the runtime writes as plain SQL, and those of every
-// transaction begun on the session.
-func recordStatements(t *testing.T, db *gorm.DB) (*gorm.DB, *sqlRecorder) {
+// through it, so a test can prove a refusal ran none: those sent on it and
+// those of every transaction begun on it (hookStatements).
+func recordStatements(t *testing.T, db Executor) (*testDB, *sqlRecorder) {
 	t.Helper()
 	rec := &sqlRecorder{}
-	// A GORM session with a context of its own has a statement of its own, so
-	// the hook stays off db.
-	session := db.Session(&gorm.Session{Context: context.Background()})
+	// A session has a hook slot of its own, so the hook stays off db.
+	session := testDBOf(t, db).session()
 	hookStatements(t, session, stmtHook{before: func(_ context.Context, query string, _ []any) error {
 		rec.mu.Lock()
 		rec.stmt = append(rec.stmt, query)
@@ -62,17 +58,19 @@ func recordStatements(t *testing.T, db *gorm.DB) (*gorm.DB, *sqlRecorder) {
 }
 
 // TestRecordStatementsSeesPlainSQL proves recordStatements records a statement
-// the runtime writes as plain SQL on the session's pool as well as one GORM
-// builds, so a refusal test that finds nothing recorded proves nothing ran.
+// sent on the session's pool as well as one sent in a transaction begun on it,
+// so a refusal test that finds nothing recorded proves nothing ran.
 func TestRecordStatementsSeesPlainSQL(t *testing.T) {
 	t.Parallel()
 	session, rec := recordStatements(t, newDB(t))
+	ctx := context.Background()
 	var n int
-	require.NoError(t, session.Raw("SELECT 1").Scan(&n).Error)
-	ex := execOf(session)
-	require.NoError(t, ex.QueryRow(context.Background(), "SELECT 2").Scan(&n))
+	tx := beginTx(t, session)
+	require.NoError(t, tx.QueryRow(ctx, "SELECT 1").Scan(&n))
+	require.NoError(t, tx.Rollback(ctx))
+	require.NoError(t, session.QueryRow(ctx, "SELECT 2").Scan(&n))
 
-	assert.Contains(t, rec.stmt, "SELECT 1", "a statement GORM sent")
+	assert.Contains(t, rec.stmt, "SELECT 1", "a statement in a transaction begun on the session")
 	assert.Contains(t, rec.stmt, "SELECT 2", "a plain statement on the session's pool")
 }
 
@@ -171,7 +169,7 @@ func (ids queryIDs) keys(t *testing.T, page JobPage) []string {
 // second; b3's three attempts, the last failing with a long first line of
 // two-byte runes; and c3's fifth, failing with a short first line under 4 KiB
 // of detail.
-func seedQueryFixture(t *testing.T, db *gorm.DB) queryIDs {
+func seedQueryFixture(t *testing.T, db Executor) queryIDs {
 	t.Helper()
 	ids := queryIDs{id: map[string]string{}, key: map[string]string{}}
 	for i, j := range queryFixture {
@@ -364,7 +362,7 @@ func queryFilterCases() []queryFilterCase {
 }
 
 // runQueryFilterCases runs each case against the seeded fixture.
-func runQueryFilterCases(t *testing.T, db *gorm.DB, ids queryIDs, cases []queryFilterCase) {
+func runQueryFilterCases(t *testing.T, db Executor, ids queryIDs, cases []queryFilterCase) {
 	t.Helper()
 	ctx := context.Background()
 	for _, c := range cases {
@@ -454,12 +452,12 @@ func queryFilterSuite(t *testing.T, open dbOpener) {
 	})
 
 	t.Run("metadata_empty_or_null_reads_as_an_empty_object", func(t *testing.T) {
-		if db.Name() == "postgres" {
+		if gormOf(db).Name() == "postgres" {
 			// A host's schema may allow a NULL metadata.
-			require.NoError(t, db.Exec(`ALTER TABLE jobs ALTER COLUMN metadata DROP NOT NULL`).Error)
-			require.NoError(t, db.Exec(`UPDATE jobs SET metadata = NULL WHERE id = ?`, ids.id["a4"]).Error)
+			require.NoError(t, gormOf(db).Exec(`ALTER TABLE jobs ALTER COLUMN metadata DROP NOT NULL`).Error)
+			require.NoError(t, gormOf(db).Exec(`UPDATE jobs SET metadata = NULL WHERE id = ?`, ids.id["a4"]).Error)
 		} else {
-			require.NoError(t, db.Exec(`UPDATE jobs SET metadata = '' WHERE id = ?`, ids.id["a4"]).Error)
+			require.NoError(t, gormOf(db).Exec(`UPDATE jobs SET metadata = '' WHERE id = ?`, ids.id["a4"]).Error)
 		}
 		page, err := QueryJobs(ctx, execOf(db), JobQuery{IDs: []string{ids.id["a4"]}})
 		require.NoError(t, err)
@@ -470,7 +468,7 @@ func queryFilterSuite(t *testing.T, open dbOpener) {
 	t.Run("created_window_reads_the_id_not_created_at", func(t *testing.T) {
 		db := open(t)
 		// A simulated clock writes created_at; the id still carries the wall clock.
-		simulated := clockCtx(context.Background(), models.NewSimulatedClock(queryDay(1).Add(time.Hour)))
+		simulated := clockCtx(context.Background(), clock.NewSimulatedClock(queryDay(1).Add(time.Hour)))
 		id, err := Enqueue(simulated, NewClient(execOf(db)), "query.sim", []byte(`{}`), InsertOpts{})
 		require.NoError(t, err)
 		job, err := FindJob(ctx, execOf(db), id)
@@ -488,7 +486,7 @@ func queryFilterSuite(t *testing.T, open dbOpener) {
 	})
 
 	t.Run("soft_deleted_jobs_never_match", func(t *testing.T) {
-		require.NoError(t, db.Delete(&jobRow{ID: ids.id["c2"]}).Error)
+		require.NoError(t, gormOf(db).Delete(&jobRow{ID: ids.id["c2"]}).Error)
 		page, err := QueryJobs(ctx, execOf(db), JobQuery{Kinds: []string{"c"}})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"c3", "c1"}, ids.keys(t, page))
@@ -513,7 +511,7 @@ type tiedJob struct {
 // finalized_at and 23 waiting jobs sharing one scheduled_at, each tie spread
 // across three states, and six more of each with times of their own on either
 // side of the tie.
-func seedTiedJobs(t *testing.T, db *gorm.DB) []tiedJob {
+func seedTiedJobs(t *testing.T, db Executor) []tiedJob {
 	t.Helper()
 	tieFinal := queryDay(0).Add(10 * time.Hour)
 	tieSched := queryDay(0).Add(20 * time.Hour)
@@ -585,7 +583,7 @@ func expectedOrder(jobs []tiedJob, sortBy JobSort, keep func(tiedJob) bool) []st
 
 // pageAll reads every page of q at limit, checking each page against the limit
 // and the cursor rules, and returns the ids in the order the pages listed them.
-func pageAll(t *testing.T, db *gorm.DB, q JobQuery, limit, total int) []string {
+func pageAll(t *testing.T, db Executor, q JobQuery, limit, total int) []string {
 	t.Helper()
 	q.Limit = limit
 	var got []string
@@ -836,7 +834,7 @@ func TestContainmentNeedsABoundedWindow(t *testing.T) {
 			return JobQuery{ArgsContains: c, CreatedFrom: from, CreatedTo: from.Add(MaxContainmentWindow + time.Millisecond)}
 		}, object},
 		{
-			"open_ended_past_the_window", clockCtx(context.Background(), models.NewFixedClock(from.Add(8*24*time.Hour))),
+			"open_ended_past_the_window", clockCtx(context.Background(), clock.NewFixedClock(from.Add(8*24*time.Hour))),
 			func(c json.RawMessage) JobQuery { return JobQuery{ArgsContains: c, CreatedFrom: from} }, object,
 		},
 		{"an_array", context.Background(), func(c json.RawMessage) JobQuery {
@@ -871,7 +869,7 @@ func TestContainmentNeedsABoundedWindow(t *testing.T) {
 		require.ErrorIs(t, err, ErrUnsupportedDialect, "the window passes; SQLite then refuses the filter")
 		require.NotErrorIs(t, err, ErrValidation)
 
-		atEdge := clockCtx(context.Background(), models.NewFixedClock(from.Add(MaxContainmentWindow)))
+		atEdge := clockCtx(context.Background(), clock.NewFixedClock(from.Add(MaxContainmentWindow)))
 		_, err = QueryJobs(atEdge, execOf(db), JobQuery{MetadataContains: object, CreatedFrom: from})
 		require.ErrorIs(t, err, ErrUnsupportedDialect, "an open end reads the clock's now")
 		require.NotErrorIs(t, err, ErrValidation)
@@ -968,7 +966,7 @@ var latestRunFixture = []latestRunJob{
 
 // seedLatestRunFixture writes the latest-run fixture, each job a minute after
 // the last on the query fixture's first day, its runs beside it.
-func seedLatestRunFixture(t *testing.T, db *gorm.DB) queryIDs {
+func seedLatestRunFixture(t *testing.T, db Executor) queryIDs {
 	t.Helper()
 	ids := queryIDs{id: map[string]string{}, key: map[string]string{}}
 	for i, j := range latestRunFixture {
@@ -1064,7 +1062,7 @@ func TestErrorContainsNeedsABoundedWindowAndIsRefusedOnSQLite(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	now := queryDay(10)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 
 	refused := map[string]JobQuery{
 		"no_created_from":          {ErrorContains: "refused"},

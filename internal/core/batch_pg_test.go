@@ -10,7 +10,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestInsertManyInsertsAllRowsInInputOrderPostgres is A1 on Postgres: every row
@@ -33,11 +32,11 @@ func TestInsertManyInsertsAllRowsInInputOrderPostgres(t *testing.T) {
 	require.Len(t, res.IDs, n)
 
 	var count int64
-	require.NoError(t, db.Table("jobs").Count(&count).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Count(&count).Error)
 	assert.EqualValues(t, n, count)
 
 	var rows []jobRow
-	require.NoError(t, db.Find(&rows).Error)
+	require.NoError(t, gormOf(db).Find(&rows).Error)
 	byID := make(map[string]string, len(rows))
 	for _, r := range rows {
 		byID[r.ID] = string(r.Args)
@@ -70,19 +69,19 @@ func TestInsertManyHonorsCallerTransactionPostgres(t *testing.T) {
 		// open. Under READ COMMITTED it sees only committed rows, so the batch's
 		// uncommitted rows must not appear — this is the orphaned-job check.
 		var seenMidTx int64 = -1
-		err := db.Transaction(func(tx *gorm.DB) error {
+		err := inTx(context.Background(), execOf(db), func(tx Executor) error {
 			res, e := InsertMany(ctx, c, items, BatchOpts{Exec: execOf(tx)})
 			if e != nil {
 				return e
 			}
 			require.Equal(t, len(items), res.Inserted)
-			return db.Table("jobs").Count(&seenMidTx).Error
+			return gormOf(db).Table("jobs").Count(&seenMidTx).Error
 		})
 		require.NoError(t, err)
 		assert.EqualValues(t, 0, seenMidTx, "another connection must not see uncommitted batch rows")
 
 		var afterCommit int64
-		require.NoError(t, db.Table("jobs").Count(&afterCommit).Error)
+		require.NoError(t, gormOf(db).Table("jobs").Count(&afterCommit).Error)
 		assert.EqualValues(t, len(items), afterCommit, "commit reveals every row at once")
 	})
 
@@ -92,7 +91,7 @@ func TestInsertManyHonorsCallerTransactionPostgres(t *testing.T) {
 		c := NewClient(execOf(db))
 
 		errRollback := errors.New("roll back the domain txn")
-		err := db.Transaction(func(tx *gorm.DB) error {
+		err := inTx(context.Background(), execOf(db), func(tx Executor) error {
 			res, e := InsertMany(ctx, c, items, BatchOpts{Exec: execOf(tx)})
 			require.NoError(t, e)
 			require.Equal(t, len(items), res.Inserted)
@@ -101,7 +100,7 @@ func TestInsertManyHonorsCallerTransactionPostgres(t *testing.T) {
 		require.ErrorIs(t, err, errRollback)
 
 		var count int64
-		require.NoError(t, db.Table("jobs").Count(&count).Error)
+		require.NoError(t, gormOf(db).Table("jobs").Count(&count).Error)
 		assert.EqualValues(t, 0, count, "a rolled-back caller txn must leave no orphaned job")
 	})
 }
@@ -126,7 +125,7 @@ func TestInsertManyReportsPartialProgressPostgres(t *testing.T) {
 	assert.Equal(t, 2, res.Chunks)
 	assert.Equal(t, 200, res.Inserted)
 	var count int64
-	require.NoError(t, db.Table("jobs").Count(&count).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Count(&count).Error)
 	assert.EqualValues(t, 200, count, "the failing chunk rolled back whole")
 
 	require.Len(t, res.IDs, len(items), "IDs stays aligned to the input")

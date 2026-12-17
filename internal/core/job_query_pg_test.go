@@ -45,8 +45,8 @@ func TestQueryJobsAppliesEveryFilterPostgres(t *testing.T) {
 	})
 
 	t.Run("a_null_metadata_never_matches", func(t *testing.T) {
-		require.NoError(t, db.Exec(`ALTER TABLE jobs ALTER COLUMN metadata DROP NOT NULL`).Error)
-		require.NoError(t, db.Exec(`UPDATE jobs SET metadata = NULL WHERE id <> ?`, ids.id["a1"]).Error)
+		require.NoError(t, gormOf(db).Exec(`ALTER TABLE jobs ALTER COLUMN metadata DROP NOT NULL`).Error)
+		require.NoError(t, gormOf(db).Exec(`UPDATE jobs SET metadata = NULL WHERE id <> ?`, ids.id["a1"]).Error)
 		page, err := QueryJobs(context.Background(), execOf(db), JobQuery{
 			MetadataContains: object(`{}`), CreatedFrom: queryDay(0), CreatedTo: queryDay(3),
 		})

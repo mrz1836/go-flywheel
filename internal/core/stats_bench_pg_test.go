@@ -29,7 +29,7 @@ func BenchmarkStatsReadsPostgres(b *testing.B) {
 	for _, table := range []string{"job_runs", "job_run_finishes", "job_stats_hourly"} {
 		// One statement each: a multi-statement string runs as one implicit
 		// transaction, and VACUUM refuses to run inside one.
-		if err := db.Exec(`VACUUM (ANALYZE) ` + table).Error; err != nil {
+		if err := gormOf(db).Exec(`VACUUM (ANALYZE) ` + table).Error; err != nil {
 			b.Fatal(err)
 		}
 	}

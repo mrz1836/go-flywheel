@@ -10,10 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 type replayContinuityArgs struct{}
@@ -32,10 +31,10 @@ func (w *replayContinuityWorker) Work(context.Context, *Job[replayContinuityArgs
 }
 
 // jobRunAttempts returns a job's recorded attempt numbers in ascending order.
-func jobRunAttempts(t *testing.T, db *gorm.DB, jobID string) []int {
+func jobRunAttempts(t *testing.T, db Executor, jobID string) []int {
 	t.Helper()
 	var attempts []int
-	require.NoError(t, db.Model(&jobRunRow{}).
+	require.NoError(t, gormOf(db).Model(&jobRunRow{}).
 		Where("job_id = ?", jobID).Order("attempt").Pluck("attempt", &attempts).Error)
 	return attempts
 }
@@ -54,7 +53,7 @@ func TestRetryResetAttemptsKeepsJobRunsContinuousPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
-	seedCtx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	seedCtx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	const jobs = 40
 	ids := make([]string, jobs)
@@ -192,7 +191,7 @@ func TestUpsertPeriodicConcurrentInsertOfOneSlugPostgres(t *testing.T) {
 			require.NoError(t, err, "round %d caller %d", round, i)
 		}
 		var rows int64
-		require.NoError(t, db.Model(&jobPeriodicRow{}).Where("slug = ?", slug).Count(&rows).Error)
+		require.NoError(t, gormOf(db).Model(&jobPeriodicRow{}).Where("slug = ?", slug).Count(&rows).Error)
 		assert.EqualValues(t, 1, rows, "round %d: one row for the slug however many hosts declared it", round)
 	}
 }

@@ -10,25 +10,24 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
 // seedTerminalJobs writes n succeeded jobs finalized at finalizedAt, each with a
 // finished run row, which is the shape a long-lived database presents to a
 // retention pass.
-func seedTerminalJobs(t testing.TB, db *gorm.DB, n int, finalizedAt time.Time) {
+func seedTerminalJobs(t testing.TB, db Executor, n int, finalizedAt time.Time) {
 	t.Helper()
 	for i := range n {
 		id := fmt.Sprintf("terminal-%04d", i)
-		require.NoError(t, db.Create(&jobRow{
+		require.NoError(t, gormOf(db).Create(&jobRow{
 			ID: id, CreatedAt: finalizedAt, UpdatedAt: finalizedAt,
 			Kind: "retention.batch", Queue: "default", Args: []byte(`{}`),
 			Priority: 100, State: string(StateSucceeded), Attempt: 1, MaxAttempts: 25,
 			ScheduledAt: finalizedAt, FinalizedAt: &finalizedAt,
 			Tags: []byte(`[]`), Metadata: []byte(`{}`),
 		}).Error)
-		require.NoError(t, db.Create(&jobRunRow{
+		require.NoError(t, gormOf(db).Create(&jobRunRow{
 			ID: "trun-" + id, JobID: id, Attempt: 1, ExecutorClass: "local",
 			ExecutorID: "exec-1", StartedAt: finalizedAt, FinishedAt: &finalizedAt,
 			Outcome: string(OutcomeSuccess), CreatedAt: finalizedAt,
@@ -37,10 +36,10 @@ func seedTerminalJobs(t testing.TB, db *gorm.DB, n int, finalizedAt time.Time) {
 }
 
 // countRows returns how many rows the model currently holds.
-func countRows(t testing.TB, db *gorm.DB, model any) int64 {
+func countRows(t testing.TB, db Executor, model any) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, db.Model(model).Count(&n).Error)
+	require.NoError(t, gormOf(db).Model(model).Count(&n).Error)
 	return n
 }
 
@@ -114,7 +113,7 @@ func TestDeleteFinishedJobsLeavesJobsInsideTheWindow(t *testing.T) {
 	seedTerminalJobs(t, db, 10, now.Add(-90*24*time.Hour))
 
 	recent := now.Add(-time.Minute)
-	require.NoError(t, db.Create(&jobRow{
+	require.NoError(t, gormOf(db).Create(&jobRow{
 		ID: "recent", CreatedAt: recent, UpdatedAt: recent,
 		Kind: "retention.batch", Queue: "default", Args: []byte(`{}`),
 		Priority: 100, State: string(StateSucceeded), Attempt: 1, MaxAttempts: 25,
@@ -214,7 +213,7 @@ func (r *stmtRecorder) record(sql string) {
 
 // recordPool records every statement sent through db's connection pool, those
 // of the transactions begun from it included (hookStatements).
-func (r *stmtRecorder) recordPool(t testing.TB, db *gorm.DB) {
+func (r *stmtRecorder) recordPool(t testing.TB, db Executor) {
 	t.Helper()
 	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
 		r.record(query)

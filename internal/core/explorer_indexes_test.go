@@ -7,7 +7,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // explorerSet returns ExplorerIndexSet for dialect, failing the test on an error.
@@ -138,7 +137,7 @@ func TestInstalledExplorerIndexesInspectClean(t *testing.T) {
 	t.Run("drift_reported_refused_and_rebuilt", func(t *testing.T) {
 		db := newDB(t)
 		set := explorerSet(t, "sqlite")
-		require.NoError(t, db.Exec(`CREATE INDEX jobs_explore_kind ON jobs (kind)`).Error,
+		require.NoError(t, gormOf(db).Exec(`CREATE INDEX jobs_explore_kind ON jobs (kind)`).Error,
 			"a jobs_explore_kind without its id or predicate drifts from the set's")
 
 		drift, err := InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: set})
@@ -180,14 +179,14 @@ func TestExtraIndexesRefuseANameIndexSetDeclares(t *testing.T) {
 	for name, extras := range cases {
 		t.Run(name, func(t *testing.T) {
 			db := newDB(t)
-			calls := map[string]func(db *gorm.DB) error{
-				"install": func(db *gorm.DB) error {
+			calls := map[string]func(db Executor) error{
+				"install": func(db Executor) error {
 					return InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{ExtraIndexes: extras})
 				},
-				"migrate": func(db *gorm.DB) error {
+				"migrate": func(db Executor) error {
 					return MigrateWithOptions(execOf(db), MigrateOpts{ExtraIndexes: extras})
 				},
-				"inspect": func(db *gorm.DB) error {
+				"inspect": func(db Executor) error {
 					_, err := InspectIndexesWithOptions(ctx, execOf(db), InspectIndexOpts{ExtraIndexes: extras})
 					return err
 				},

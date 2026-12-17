@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // The tests in this file pin what the statements a job meets on its way through
@@ -41,7 +41,7 @@ func hotPathClock() time.Time {
 // hotPathRunner builds a Runner over db and d with nothing configured beyond
 // what its constructor requires, for calling the runner's own statements
 // directly.
-func hotPathRunner(t *testing.T, db *gorm.DB, d Driver) *Runner {
+func hotPathRunner(t *testing.T, db Executor, d Driver) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
 		DB: execOf(db), Driver: d, Registry: NewRegistry(),
@@ -53,15 +53,15 @@ func hotPathRunner(t *testing.T, db *gorm.DB, d Driver) *Runner {
 }
 
 // unscopedJob reads a whole jobs row, soft-deleted or not.
-func unscopedJob(t *testing.T, db *gorm.DB, id string) jobRow {
+func unscopedJob(t *testing.T, db Executor, id string) jobRow {
 	t.Helper()
 	var row jobRow
-	require.NoError(t, db.Unscoped().Model(&jobRow{}).Where("id = ?", id).First(&row).Error)
+	require.NoError(t, gormOf(db).Unscoped().Model(&jobRow{}).Where("id = ?", id).First(&row).Error)
 	return row
 }
 
 // softDeleteJob soft-deletes a job, as a host retiring it would.
-func softDeleteJob(t *testing.T, db *gorm.DB, id string) {
+func softDeleteJob(t *testing.T, db Executor, id string) {
 	t.Helper()
 	softDeleteJobAt(t, db, id, time.Now())
 }
@@ -69,20 +69,20 @@ func softDeleteJob(t *testing.T, db *gorm.DB, id string) {
 // seedLeasedJob seeds a running job holding a fresh token, and its run stub
 // through the driver, and returns the job as a claim would hand it out and the
 // run's id.
-func seedLeasedJob(t *testing.T, db *gorm.DB, d Driver, now time.Time) (RawJob, string) {
+func seedLeasedJob(t *testing.T, db Executor, d Driver, now time.Time) (RawJob, string) {
 	t.Helper()
-	token := models.NewID()
+	token := ids.NewID()
 	until := now.Add(time.Minute)
 	row := jobRow{
 		Kind: "hot.path", State: string(StateRunning), Attempt: 1, MaxAttempts: 5,
 		LeaseToken: &token, LeasedUntil: &until, ScheduledAt: now, CreatedAt: now, UpdatedAt: now,
 	}
-	require.NoError(t, db.Create(&row).Error)
+	require.NoError(t, gormOf(db).Create(&row).Error)
 	raw := RawJob{
 		ID: row.ID, Kind: row.Kind, Queue: row.Queue, Args: []byte(`{}`), Attempt: 1, MaxAttempts: 5,
 		LeaseToken: token, CreatedAt: now, ScheduledAt: now, Metadata: []byte(`{}`),
 	}
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(context.Background(), runID, raw, now, "", "exec-1"))
 	return raw, runID
 }
@@ -117,14 +117,14 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		db := open(t)
 		now := hotPathClock()
-		ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+		ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 		old := now.Add(-time.Hour)
 		var ids []string
 		for range 3 {
 			row := jobRow{
 				Kind: "hot.path", Queue: "claim-stamps", Attempt: 2, ScheduledAt: old, CreatedAt: old, UpdatedAt: old,
 			}
-			require.NoError(t, db.Create(&row).Error)
+			require.NoError(t, gormOf(db).Create(&row).Error)
 			ids = append(ids, row.ID)
 		}
 		d := driverForTest(t, db)
@@ -167,7 +167,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		ctx := context.Background()
 		created := time.Date(2026, 1, 2, 3, 4, 5, 678000000, time.UTC)
 		scheduled := created.Add(90 * time.Minute)
-		parent := models.NewID()
+		parent := ids.NewID()
 		timeout := 4321
 		row := jobRow{
 			Kind: "hot.fields", Queue: "claim-fields", Args: jsonText(`{"to":"a@example.com","n":7}`),
@@ -175,7 +175,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 			Tags: jsonText(`["billing","urgent"]`), Metadata: jsonText(`{"trace":"abc"}`),
 			CreatedAt: created, UpdatedAt: created, ScheduledAt: scheduled,
 		}
-		require.NoError(t, db.Create(&row).Error)
+		require.NoError(t, gormOf(db).Create(&row).Error)
 
 		claimed, err := driverForTest(t, db).Dequeue(ctx, []string{"claim-fields"}, "", true, 1, time.Minute)
 		require.NoError(t, err)
@@ -202,7 +202,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		db := open(t)
 		now := hotPathClock()
-		ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+		ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 		d := driverForTest(t, db)
 		started := now.Add(2 * time.Second)
 		for _, tc := range []struct {
@@ -213,23 +213,23 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		}{
 			{
 				name:    "every field",
-				raw:     RawJob{ID: models.NewID(), Kind: "hot.stub", Queue: "stubs", Attempt: 3, ScheduledAt: now},
+				raw:     RawJob{ID: ids.NewID(), Kind: "hot.stub", Queue: "stubs", Attempt: 3, ScheduledAt: now},
 				started: started, class: "gpu",
 			},
 			{
 				name:    "zero values: the clock's now, no wait, no class",
-				raw:     RawJob{ID: models.NewID(), Attempt: 1},
+				raw:     RawJob{ID: ids.NewID(), Attempt: 1},
 				started: time.Time{}, class: "",
 			},
 		} {
-			stubID, createdID := models.NewID(), models.NewID()
+			stubID, createdID := ids.NewID(), ids.NewID()
 			require.NoError(t, d.InsertRunStub(ctx, stubID, tc.raw, tc.started, tc.class, "exec-1"), tc.name)
 			reference := jobRunRow{
 				ID: createdID, JobID: tc.raw.ID, Attempt: tc.raw.Attempt + 100, Kind: tc.raw.Kind, Queue: tc.raw.Queue,
 				ExecutorClass: string(tc.class), ExecutorID: "exec-1", StartedAt: tc.started,
 				Outcome: string(OutcomeStarted), QueueWaitMs: queueWaitMs(tc.raw.ScheduledAt, tc.started), CreatedAt: tc.started,
 			}
-			require.NoError(t, db.WithContext(ctx).Create(&reference).Error, tc.name)
+			require.NoError(t, gormOf(db).WithContext(ctx).Create(&reference).Error, tc.name)
 
 			stub, created := runColumns(t, db, stubID), runColumns(t, db, createdID)
 			require.Len(t, stub, len(created), tc.name)
@@ -251,7 +251,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		d := driverForTest(t, db)
 		now := hotPathClock()
-		ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+		ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 		live, _ := seedLeasedJob(t, db, d, now)
 		deleted, _ := seedLeasedJob(t, db, d, now)
 		softDeleteJob(t, db, deleted.ID)
@@ -285,7 +285,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		assert.Nil(t, out.ScheduledAt)
 		assert.Equal(t, string(StateRunning), unscopedJob(t, db, raw.ID).State, "the job is untouched")
 		var run jobRunRow
-		require.NoError(t, db.Where("id = ?", runID).First(&run).Error)
+		require.NoError(t, gormOf(db).Where("id = ?", runID).First(&run).Error)
 		assert.Equal(t, string(OutcomeSuccess), run.Outcome, "the attempt is still recorded")
 		assert.True(t, run.Superseded)
 		assert.Nil(t, run.JobState)
@@ -313,7 +313,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, "copying ✓", run.Progress.Message)
 		assert.Equal(t, map[string]int64{"rows": 42, "bytes": 1 << 40}, run.Progress.Counters)
 		var stored jobRunRow
-		require.NoError(t, db.Where("id = ?", runID).First(&stored).Error)
+		require.NoError(t, gormOf(db).Where("id = ?", runID).First(&stored).Error)
 		require.NotNil(t, stored.ProgressAt)
 		assert.True(t, at.Equal(*stored.ProgressAt))
 	})
@@ -327,7 +327,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		cancelled, runID := seedLeasedJob(t, db, d, now)
 		gone, goneRun := seedLeasedJob(t, db, d, now)
 		for _, id := range []string{cancelled.ID, gone.ID} {
-			require.NoError(t, db.Model(&jobRow{}).Where("id = ?", id).Update("state", string(StateCancelled)).Error)
+			require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", id).Update("state", string(StateCancelled)).Error)
 		}
 		softDeleteJob(t, db, gone.ID)
 
@@ -365,10 +365,10 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 }
 
 // runColumns reads every column of one job_runs row by name.
-func runColumns(t *testing.T, db *gorm.DB, id string) map[string]any {
+func runColumns(t *testing.T, db Executor, id string) map[string]any {
 	t.Helper()
 	row := map[string]any{}
-	require.NoError(t, db.Table("job_runs").Where("id = ?", id).Take(&row).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Where("id = ?", id).Take(&row).Error)
 	return row
 }
 
@@ -405,7 +405,7 @@ func hotPathStatementSuite(t *testing.T, open dbOpener) {
 		log.mu.Unlock()
 		return nil
 	}})
-	sqlite := db.Name() == "sqlite"
+	sqlite := gormOf(db).Name() == "sqlite"
 	both := func(pg, lite []string) []string {
 		if sqlite {
 			return lite
@@ -413,7 +413,7 @@ func hotPathStatementSuite(t *testing.T, open dbOpener) {
 		return pg
 	}
 	now := hotPathClock()
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 	d := driverForTest(t, db)
 	r := hotPathRunner(t, db, d)
 	_, err := Enqueue(ctx, NewClient(execOf(db)), "hot.path", []byte(`{}`), InsertOpts{})
@@ -426,7 +426,7 @@ func hotPathStatementSuite(t *testing.T, open dbOpener) {
 	raw := claimed[0]
 	assert.Equal(t, both([]string{"WITH"}, []string{"BEGIN", "SELECT", "UPDATE", "COMMIT"}), log.take(), "claim")
 
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, raw, now, "", "exec-1"))
 	assert.Equal(t, []string{"INSERT"}, log.take(), "run stub")
 

@@ -167,7 +167,7 @@ func TestInspectIndexesReportsAbsentIndexes(t *testing.T) {
 	drift, err := InspectIndexes(context.Background(), execOf(db))
 	require.NoError(t, err)
 
-	set, err := IndexSet(db.Name())
+	set, err := IndexSet(gormOf(db).Name())
 	require.NoError(t, err)
 	require.Len(t, drift, len(set), "every runtime index is absent when only the tables exist")
 	for _, d := range drift {

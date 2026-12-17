@@ -7,12 +7,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // seedEnqueued inserts one waiting job of kind on queue per instant, each with
 // the id the runtime would have minted then, and no run. It returns the ids.
-func seedEnqueued(t testing.TB, db *gorm.DB, kind, queue string, at ...time.Time) []string {
+func seedEnqueued(t testing.TB, db Executor, kind, queue string, at ...time.Time) []string {
 	t.Helper()
 	ids := make([]string, len(at))
 	for i, a := range at {
@@ -26,7 +25,7 @@ func seedEnqueued(t testing.TB, db *gorm.DB, kind, queue string, at ...time.Time
 }
 
 // hourStatsRows reads the stored rollup rows of one hour, rolled_at zeroed.
-func hourStatsRows(t testing.TB, db *gorm.DB, hour time.Time) []jobStatsHourlyRow {
+func hourStatsRows(t testing.TB, db Executor, hour time.Time) []jobStatsHourlyRow {
 	t.Helper()
 	var out []jobStatsHourlyRow
 	for _, r := range statsRows(t, db) {
@@ -118,7 +117,7 @@ func TestTheRollupWalkRollsAnHourWithOnlyEnqueues(t *testing.T) {
 	t.Parallel()
 	h1, h5 := hourAt(rollupBase, 1), hourAt(rollupBase, 5)
 	now := hourAt(rollupBase, 7).Add(10 * time.Minute)
-	seed := func(t *testing.T) *gorm.DB {
+	seed := func(t *testing.T) *testDB {
 		t.Helper()
 		db := newDB(t)
 		seedEnqueued(t, db, "alpha", "bulk", h1.Add(time.Minute), h1.Add(2*time.Minute), h1.Add(3*time.Minute),
@@ -126,7 +125,7 @@ func TestTheRollupWalkRollsAnHourWithOnlyEnqueues(t *testing.T) {
 		seedHistory(t, db, []histRun{okRun("alpha", h5.Add(time.Minute), 100)})
 		return db
 	}
-	check := func(t *testing.T, db *gorm.DB) {
+	check := func(t *testing.T, db Executor) {
 		t.Helper()
 		rows := hourStatsRows(t, db, h1)
 		require.NotEmpty(t, rows, "the hour of only inserts has rows")
@@ -180,14 +179,14 @@ func TestRebuildRefusesAnHourWhoseEnqueuesShrank(t *testing.T) {
 	}
 	require.EqualValues(t, 3, enqueued())
 
-	require.NoError(t, db.Model(&jobStatsHourlyRow{}).Where("bucket_start_unix = ?", h1.Unix()).
+	require.NoError(t, gormOf(db).Model(&jobStatsHourlyRow{}).Where("bucket_start_unix = ?", h1.Unix()).
 		Update("enqueued", 0).Error)
 	assert.Zero(t, enqueued(), "an hour rolled before enqueue counts reads zero")
 	_, err := RebuildStats(ctx, execOf(db), RebuildOpts{From: h1, To: h1.Add(time.Hour)})
 	require.NoError(t, err, "a rebuild that counts more is no shrink")
 	assert.EqualValues(t, 3, enqueued(), "and stores the count")
 
-	require.NoError(t, db.Exec("DELETE FROM jobs WHERE id = ?", ids[0]).Error)
+	require.NoError(t, gormOf(db).Exec("DELETE FROM jobs WHERE id = ?", ids[0]).Error)
 	_, err = RebuildStats(ctx, execOf(db), RebuildOpts{From: h1, To: h1.Add(time.Hour)})
 	require.ErrorIs(t, err, ErrValidation)
 	assert.Contains(t, err.Error(), "enqueued", "the refusal says what shrank")

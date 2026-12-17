@@ -7,10 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // rewordedWorker is describedWorker as a later release declares it: the same
@@ -21,7 +20,7 @@ func (rewordedWorker) Description() string { return "Send the welcome email, in 
 
 // publishedAt returns ctx carrying a fixed clock at at.
 func publishedAt(ctx context.Context, at time.Time) context.Context {
-	return clockCtx(ctx, models.NewFixedClock(at))
+	return clockCtx(ctx, clock.NewFixedClock(at))
 }
 
 // assertSameInstant asserts want and got are the same instant, whatever zone the
@@ -36,7 +35,7 @@ func assertSameInstant(t testing.TB, want, got time.Time, msg string) {
 // republished kind takes the new metadata, publisher, and publish time and keeps
 // its first publish time, and a kind the later release does not register keeps
 // its row as it was.
-func publishKindsSuite(t *testing.T, db *gorm.DB) {
+func publishKindsSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	t1 := time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)
@@ -160,7 +159,7 @@ func TestListKindsReturnsEveryKindSortedByKind(t *testing.T) {
 func TestTheRuntimeStartsWithoutTheKindTable(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	require.NoError(t, db.Exec("DROP TABLE job_kinds").Error)
+	require.NoError(t, gormOf(db).Exec("DROP TABLE job_kinds").Error)
 	ctx := context.Background()
 
 	reg := NewRegistry()

@@ -8,14 +8,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // limiterStateSuite grants concurrency holds and spends a rate bucket through
 // DBLimiters, adds an expired hold behind them, and reads the state back: live
 // holds are summed and their soonest expiry reported, an expired hold counts
 // nothing, a bucket reports its tokens as stored, and nothing is written.
-func limiterStateSuite(t *testing.T, db *gorm.DB) {
+func limiterStateSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	t0 := time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
@@ -30,7 +29,7 @@ func limiterStateSuite(t *testing.T, db *gorm.DB) {
 	require.Equal(t, 1, second.N)
 	// Acquire deletes a resource's expired holds, so the expired one is written
 	// after the grants.
-	require.NoError(t, db.Create(&limiterHoldRow{
+	require.NoError(t, gormOf(db).Create(&limiterHoldRow{
 		Token: "lapsed-hold", Resource: "source:a", N: 1, ExpiresAt: t0.Add(-time.Second),
 	}).Error)
 	// A resource whose only hold has lapsed holds nothing.
@@ -44,7 +43,7 @@ func limiterStateSuite(t *testing.T, db *gorm.DB) {
 	require.Equal(t, 3, spent.N)
 
 	var before int64
-	require.NoError(t, db.Model(&limiterHoldRow{}).Count(&before).Error)
+	require.NoError(t, gormOf(db).Model(&limiterHoldRow{}).Count(&before).Error)
 
 	infos, err := ListLimiters(publishedAt(ctx, t0.Add(20*time.Second)), execOf(db))
 	require.NoError(t, err)
@@ -69,10 +68,10 @@ func limiterStateSuite(t *testing.T, db *gorm.DB) {
 	assert.Nil(t, r.NextHoldExpiry)
 
 	var after int64
-	require.NoError(t, db.Model(&limiterHoldRow{}).Count(&after).Error)
+	require.NoError(t, gormOf(db).Model(&limiterHoldRow{}).Count(&after).Error)
 	assert.Equal(t, before, after, "the read deletes no hold, the lapsed ones included")
 	var lapsed int64
-	require.NoError(t, db.Model(&limiterHoldRow{}).Where("token = ?", "lapsed-hold").Count(&lapsed).Error)
+	require.NoError(t, gormOf(db).Model(&limiterHoldRow{}).Where("token = ?", "lapsed-hold").Count(&lapsed).Error)
 	assert.EqualValues(t, 1, lapsed)
 }
 
@@ -99,7 +98,7 @@ func TestListLimitersReportsLiveHoldsAndTheNextExpiry(t *testing.T) {
 				Resource: fmt.Sprintf("bucket-%03d", total-1-i), Tokens: i, RefilledAt: at, UpdatedAt: at,
 			}
 		}
-		require.NoError(t, db.Create(&rows).Error)
+		require.NoError(t, gormOf(db).Create(&rows).Error)
 
 		infos, err := ListLimiters(context.Background(), execOf(db))
 		require.NoError(t, err)

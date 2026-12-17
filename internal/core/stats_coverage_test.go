@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -208,7 +208,7 @@ func coverageSuite(t *testing.T, open dbOpener) {
 		hold := RetentionOpts{HoldForStatsRollup: true}
 		jobsLeft := func() int64 {
 			var n int64
-			require.NoError(t, db.Model(&jobRow{}).Count(&n).Error)
+			require.NoError(t, gormOf(db).Model(&jobRow{}).Count(&n).Error)
 			return n
 		}
 
@@ -346,7 +346,7 @@ func TestCoverageSuite(t *testing.T) {
 // rebuilds of random ranges, and backfills of stragglers an older binary wrote
 // — and after every one asserts that each covered hour holds exactly what a
 // fresh recompute of it would, and that random windows read equal to raw.
-func randomMaintenance(t *testing.T, db *gorm.DB, seed uint64) {
+func randomMaintenance(t *testing.T, db Executor, seed uint64) {
 	t.Helper()
 	rng := rand.New(rand.NewPCG(seed, 31)) //nolint:gosec // deterministic test data
 	seedHistory(t, db, randomHistory(rng, 400, rollupBase, 96*time.Hour))
@@ -402,7 +402,7 @@ func randomMaintenance(t *testing.T, db *gorm.DB, seed uint64) {
 // assertCoveredHoursExact asserts the covered range's invariant: every hour in
 // it stores exactly the rows a fresh recompute of the hour renders — no rows
 // for an hour without runs — and no rollup row exists past its upper edge.
-func assertCoveredHoursExact(t *testing.T, db *gorm.DB, msgAndArgs ...any) {
+func assertCoveredHoursExact(t *testing.T, db Executor, msgAndArgs ...any) {
 	t.Helper()
 	p, ok, err := readStatsProgress(context.Background(), execOf(db))
 	require.NoError(t, err)
@@ -434,7 +434,7 @@ func assertCoveredHoursExact(t *testing.T, db *gorm.DB, msgAndArgs ...any) {
 	// (the loop above proved no row lies outside the range). Visiting just those
 	// keeps the check proportional to the history rather than to a 400-day range.
 	var finishes []time.Time
-	require.NoError(t, db.Model(&jobRunFinishRow{}).
+	require.NoError(t, gormOf(db).Model(&jobRunFinishRow{}).
 		Where("finished_at >= ? AND finished_at < ?", p.From.UTC(), p.To.UTC()).Pluck("finished_at", &finishes).Error)
 	hours := map[int64]struct{}{}
 	for _, f := range finishes {
@@ -456,36 +456,36 @@ func assertCoveredHoursExact(t *testing.T, db *gorm.DB, msgAndArgs ...any) {
 // queue, and job state left at the column defaults, no finish-log entry — each
 // with a job carrying its kind (and its discard), so a backfill and the read
 // path have what they need.
-func writeUnloggedLegacyRuns(t *testing.T, db *gorm.DB, runs []histRun) {
+func writeUnloggedLegacyRuns(t *testing.T, db Executor, runs []histRun) {
 	t.Helper()
 	marked := make([]histRun, len(runs))
-	ids := make([]string, len(runs))
+	jobIDs := make([]string, len(runs))
 	for i := range runs {
 		marked[i] = runs[i]
 		marked[i].Legacy = true
-		marked[i].ID = models.NewID()
-		ids[i] = marked[i].ID
+		marked[i].ID = ids.NewID()
+		jobIDs[i] = marked[i].ID
 	}
 	writeHistory(t, db, marked)
-	require.NoError(t, db.Model(&jobRunRow{}).Where("id IN ?", ids).Update("job_state", nil).Error)
+	require.NoError(t, gormOf(db).Model(&jobRunRow{}).Where("id IN ?", jobIDs).Update("job_state", nil).Error)
 }
 
 // seedJobAt inserts one job of kind at state on attempt, for SeedRun to attach
 // runs to.
-func seedJobAt(t *testing.T, db *gorm.DB, kind string, state JobState, attempt int) string {
+func seedJobAt(t *testing.T, db Executor, kind string, state JobState, attempt int) string {
 	t.Helper()
 	id, err := Enqueue(context.Background(), NewClient(execOf(db)), kind, []byte(`{}`), InsertOpts{MaxAttempts: 5})
 	require.NoError(t, err)
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", id).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", id).
 		Updates(map[string]any{"state": string(state), "attempt": attempt}).Error)
 	return id
 }
 
 // countStatements returns a session of db that records the SQL of every
 // statement it runs.
-func countStatements(db *gorm.DB) (*[]string, *gorm.DB) {
+func countStatements(db Executor) (*[]string, Executor) {
 	rec := &statementRecorder{Interface: logger.Discard}
-	return &rec.sqls, db.Session(&gorm.Session{Logger: rec})
+	return &rec.sqls, execOf(gormOf(db).Session(&gorm.Session{Logger: rec}))
 }
 
 // recordPoolStatements returns a session of db whose connection pool records
@@ -494,14 +494,14 @@ func countStatements(db *gorm.DB) (*[]string, *gorm.DB) {
 // each with its bound values interpolated and its whitespace collapsed, as
 // countStatements renders a statement GORM's logger traces. The SQLite version
 // check the executor runs once per process is left out: it is no call's own.
-func recordPoolStatements(t *testing.T, db *gorm.DB) (*[]string, *gorm.DB) {
+func recordPoolStatements(t *testing.T, db Executor) (*[]string, *testDB) {
 	t.Helper()
 	rec := &statementRecorder{}
-	session := db.Session(&gorm.Session{Context: context.Background()})
+	session := testDBOf(t, db).session()
 	hookStatements(t, session, stmtHook{before: func(_ context.Context, query string, args []any) error {
 		if normalizeSQL(query) != "SELECT sqlite_version()" {
 			rec.mu.Lock()
-			rec.sqls = append(rec.sqls, strings.Join(strings.Fields(db.Explain(query, args...)), " "))
+			rec.sqls = append(rec.sqls, strings.Join(strings.Fields(explainedSQL(db, query, args)), " "))
 			rec.mu.Unlock()
 		}
 		return nil
@@ -536,7 +536,7 @@ func (r *statementRecorder) LogMode(logger.LogLevel) logger.Interface { return r
 // own.
 func TestBaselineMemoKeyIsThePool(t *testing.T) {
 	t.Parallel()
-	sqlDB, err := newDB(t).DB()
+	sqlDB, err := gormOf(newDB(t)).DB()
 	require.NoError(t, err)
 	key, ok := newBaselineKey(WrapSQL(sqlDB), time.Hour)
 	require.True(t, ok)
@@ -552,7 +552,7 @@ func TestBaselineMemoKeyIsThePool(t *testing.T) {
 	_, ok = newBaselineKey(uncomparablePool{Executor: WrapSQL(sqlDB)}, time.Hour)
 	assert.False(t, ok, "an executor that cannot be a map key is not memoized")
 
-	otherDB, err := newDB(t).DB()
+	otherDB, err := gormOf(newDB(t)).DB()
 	require.NoError(t, err)
 	other, ok := newBaselineKey(WrapSQL(otherDB), time.Hour)
 	require.True(t, ok)
@@ -607,7 +607,7 @@ func TestBaselineMemoInvalidatesOnProgress(t *testing.T) {
 func TestRunnerAndSchedulerRefuseAMissingFinishLog(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	require.NoError(t, db.Exec(`DROP TABLE job_run_finishes`).Error)
+	require.NoError(t, gormOf(db).Exec(`DROP TABLE job_run_finishes`).Error)
 	ctx := context.Background()
 	id, err := Enqueue(ctx, NewClient(execOf(db)), "stats.write", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)

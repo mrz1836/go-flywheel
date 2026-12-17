@@ -3,16 +3,16 @@
 package core
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
+	_ "github.com/jackc/pgx/v5/stdlib" // the PostgreSQL database/sql driver the fixtures open, registered as "pgx"
 )
 
-// NewPostgresIsolatedDB returns a *gorm.DB bound to a freshly created Postgres
+// NewPostgresIsolatedDB returns a test database bound to a freshly created Postgres
 // schema carrying the runtime's full production schema — every table and every
 // index, exactly what a host gets from Migrate. Each call mints a unique schema
 // and its own connection pool, so callers can use t.Parallel safely even though
@@ -36,48 +36,47 @@ import (
 // It lives in the core integration suite; the peeled packages (node, and any
 // later peel) reach an equivalent fixture through internal/flywheeltest, which
 // the test-import-cycle rule keeps core's own tests from sharing.
-func NewPostgresIsolatedDB(t testing.TB) *gorm.DB {
+func NewPostgresIsolatedDB(t testing.TB) *testDB {
+	t.Helper()
+	db := newPostgresSchema(t, "t")
+	if err := Migrate(db); err != nil {
+		t.Fatalf("migrate the isolated schema: %v", err)
+	}
+	return db
+}
+
+// newPostgresSchema mints a fresh, empty PostgreSQL schema, its name prefix
+// followed by a unique suffix, drops it on cleanup, and returns the test
+// database whose every connection resolves unqualified names in it.
+func newPostgresSchema(t testing.TB, prefix string) *testDB {
 	t.Helper()
 
 	dsn := requirePostgresDSN(t)
+	ctx := context.Background()
 
-	base, err := openGORM(postgres.Open(dsn), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
+	base, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatalf("connect to the Postgres test database: %v", err)
 	}
-	t.Cleanup(func() {
-		if sqlDB, dbErr := base.DB(); dbErr == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	t.Cleanup(func() { _ = base.Close() })
 
-	schema := fmt.Sprintf("t_%d_%d", time.Now().UnixNano(), pgIsolatedSeq.Add(1))
-	if err := base.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`).Error; err != nil {
+	schema := fmt.Sprintf("%s_%d_%d", prefix, time.Now().UnixNano(), pgIsolatedSeq.Add(1))
+	if _, err := base.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`); err != nil {
 		t.Fatalf("drop schema %s: %v", schema, err)
 	}
-	if err := base.Exec(`CREATE SCHEMA ` + schema).Error; err != nil {
+	if _, err := base.ExecContext(ctx, `CREATE SCHEMA `+schema); err != nil {
 		t.Fatalf("create schema %s: %v", schema, err)
 	}
 
-	db, err := openGORM(postgres.Open(withSearchPath(dsn, schema)), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
+	pool, err := sql.Open("pgx", withSearchPath(dsn, schema))
 	if err != nil {
 		t.Fatalf("open schema-scoped connection for %s: %v", schema, err)
 	}
 	t.Cleanup(func() {
-		if sqlDB, dbErr := db.DB(); dbErr == nil {
-			_ = sqlDB.Close()
-		}
-		_ = base.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`).Error
+		_ = pool.Close()
+		_, _ = base.ExecContext(context.Background(), `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
 	})
-
-	if err := Migrate(execOf(db)); err != nil {
-		t.Fatalf("migrate schema %s: %v", schema, err)
-	}
-	return db
+	return newTestDB(pool)
 }
 
 // bulkSeedSlicePG is the most rows one bulk-seed statement writes.
@@ -102,13 +101,13 @@ const bulkSeedSlicePG = 10_000
 // machine past the concurrent-migration test's one-minute guard.
 // Slices keep each transaction under a second, so such a build waits for one
 // slice at most.
-func execSeriesInSlicesPG(t testing.TB, db *gorm.DB, sql string, n int, args ...any) {
+func execSeriesInSlicesPG(t testing.TB, db Executor, sql string, n int, args ...any) {
 	t.Helper()
 
 	for lo := 0; lo < n; lo += bulkSeedSlicePG {
 		hi := min(lo+bulkSeedSlicePG, n) - 1
 		bound := append(append(make([]any, 0, len(args)+2), args...), lo, hi)
-		if err := db.Exec(sql, bound...).Error; err != nil {
+		if err := gormOf(db).Exec(sql, bound...).Error; err != nil {
 			t.Fatalf("bulk seed rows %d-%d: %v", lo, hi, err)
 		}
 	}
@@ -125,7 +124,7 @@ func execSeriesInSlicesPG(t testing.TB, db *gorm.DB, sql string, n int, args ...
 // string literal, a bound id cast to text, an id mixed with text in a UNION or a
 // CASE. Tests of statements that touch an id column run on both schemas
 // (postgresIDSchemas).
-func newPostgresUUIDDB(t *testing.T) *gorm.DB {
+func newPostgresUUIDDB(t *testing.T) *testDB {
 	t.Helper()
 	db := newBarePostgres(t)
 	installUUIDHostSchema(t, db)

@@ -11,7 +11,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // storedFingerprintF is a fingerprint a run stores as written, standing in for
@@ -36,10 +35,10 @@ func failRun(id, kind string, at time.Time, class ErrorClass, message, fp string
 
 // errorGroupRows reads every stored error-group row in key order, rolled_at
 // zeroed.
-func errorGroupRows(t testing.TB, db *gorm.DB) []jobErrorGroupHourlyRow {
+func errorGroupRows(t testing.TB, db Executor) []jobErrorGroupHourlyRow {
 	t.Helper()
 	var rows []jobErrorGroupHourlyRow
-	require.NoError(t, db.Order("bucket_start_unix, kind, fingerprint").Find(&rows).Error)
+	require.NoError(t, gormOf(db).Order("bucket_start_unix, kind, fingerprint").Find(&rows).Error)
 	for i := range rows {
 		rows[i].RolledAt = time.Time{}
 	}
@@ -109,17 +108,17 @@ func TestTheRollupWritesErrorGroupsWithTheStatsHour(t *testing.T) {
 
 	// A failed write rolls back the whole hour: the stats rows are inserted first,
 	// and a refused group insert takes them with it.
-	require.NoError(t, db.Exec(`CREATE TRIGGER refuse_error_groups BEFORE INSERT ON job_error_groups_hourly `+
+	require.NoError(t, gormOf(db).Exec(`CREATE TRIGGER refuse_error_groups BEFORE INSERT ON job_error_groups_hourly `+
 		`BEGIN SELECT RAISE(ABORT, 'refused'); END`).Error)
 	_, err = rollupHour(ctx, execOf(db), h2, now, false, coverageStep{})
 	require.Error(t, err, "the group insert is refused")
 	assert.Empty(t, hourStatsRows(t, db, h2), "the hour keeps no stats rows")
-	require.NoError(t, db.Exec(`DROP TRIGGER refuse_error_groups`).Error)
+	require.NoError(t, gormOf(db).Exec(`DROP TRIGGER refuse_error_groups`).Error)
 	assert.Len(t, errorGroupRows(t, db), 3, "and no group rows")
 
 	rollupAll(t, db, now)
 	var oldGroups int64
-	require.NoError(t, db.Model(&jobErrorGroupHourlyRow{}).Where("bucket_start_unix = ?", old.Unix()).
+	require.NoError(t, gormOf(db).Model(&jobErrorGroupHourlyRow{}).Where("bucket_start_unix = ?", old.Unix()).
 		Count(&oldGroups).Error)
 	require.EqualValues(t, 1, oldGroups, "an old hour inside the retention has its group")
 	oldStats := int64(len(hourStatsRows(t, db, old)))
@@ -138,7 +137,7 @@ func TestTheRollupWritesErrorGroupsWithTheStatsHour(t *testing.T) {
 
 // onlyGroup reads a window's error groups and returns the one group, failing
 // the test when there is not exactly one.
-func onlyGroup(t *testing.T, db *gorm.DB, p ErrorGroupsParams) ErrorGroup {
+func onlyGroup(t *testing.T, db Executor, p ErrorGroupsParams) ErrorGroup {
 	t.Helper()
 	res, err := ErrorGroups(context.Background(), execOf(db), p)
 	require.NoError(t, err)
@@ -274,8 +273,8 @@ func TestErrorGroupsReportFirstAndLastSeen(t *testing.T) {
 	assert.Equal(t, "fs-middle", g.LastRunID, "a last failure in a rolled hour")
 	assert.True(t, middle.Equal(g.LastSeen), "exact from its run: %s", g.LastSeen)
 
-	require.NoError(t, db.Exec("DELETE FROM job_run_finishes WHERE run_id = ?", "fs-first").Error)
-	require.NoError(t, db.Exec("DELETE FROM job_runs WHERE id = ?", "fs-first").Error)
+	require.NoError(t, gormOf(db).Exec("DELETE FROM job_run_finishes WHERE run_id = ?", "fs-first").Error)
+	require.NoError(t, gormOf(db).Exec("DELETE FROM job_runs WHERE id = ?", "fs-first").Error)
 	g = onlyGroup(t, db, window)
 	assert.Equal(t, "fs-first", g.FirstRunID, "the rollup keeps the id after retention deletes the run")
 	assert.True(t, hourAt(rollupBase, 1).Equal(g.FirstSeen), "and the time falls back to its hour: %s", g.FirstSeen)

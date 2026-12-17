@@ -10,7 +10,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestSweepReclaimsADeepBacklogInBoundedBatchesPostgres is the bounds half of
@@ -42,12 +41,12 @@ func TestSweepReclaimsADeepBacklogInBoundedBatchesPostgres(t *testing.T) {
 	assert.Equal(t, backlog, reclaimed)
 
 	var running int64
-	require.NoError(t, db.Model(&jobRow{}).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).
 		Where("state = ?", string(StateRunning)).Count(&running).Error)
 	assert.EqualValues(t, 0, running, "the whole backlog is drained")
 
 	var tokened int64
-	require.NoError(t, db.Model(&jobRow{}).Where("lease_token IS NOT NULL").Count(&tokened).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("lease_token IS NOT NULL").Count(&tokened).Error)
 	assert.EqualValues(t, 0, tokened, "every reclaimed job released its fence token")
 }
 
@@ -96,7 +95,7 @@ func TestSweepSkipsRowsLockedByAConcurrentSweepPostgres(t *testing.T) {
 		"the two sweeps reclaim disjoint sets whose union is the whole backlog")
 
 	var running int64
-	require.NoError(t, db.Model(&jobRow{}).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).
 		Where("state = ?", string(StateRunning)).Count(&running).Error)
 	assert.EqualValues(t, 0, running, "nothing is left behind by either sweep")
 
@@ -133,7 +132,7 @@ func TestFenceSweepClearsTheTokenPostgres(t *testing.T) {
 	assert.Nil(t, leaseToken(t, db, batch[0].ID), "a reclaimed job holds no token")
 
 	var state string
-	require.NoError(t, db.Table("jobs").Select("state").
+	require.NoError(t, gormOf(db).Table("jobs").Select("state").
 		Where("id = ?", batch[0].ID).Scan(&state).Error)
 	assert.Equal(t, string(StateAvailable), state)
 }
@@ -150,7 +149,7 @@ func TestSweepLeavesSoftDeletedJobsAlonePostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	seedExpiredLeasesBulkPG(t, db, 3, now)
-	require.NoError(t, db.Where("id = ?", "bulk-expired-0").Delete(&jobRow{}).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", "bulk-expired-0").Delete(&jobRow{}).Error)
 
 	d := NewPostgresDriverWithOptions(execOf(db), DriverOpts{ReclaimGrace: -1})
 	reclaimed, err := d.Sweep(context.Background(), now)
@@ -164,7 +163,7 @@ func TestSweepLeavesSoftDeletedJobsAlonePostgres(t *testing.T) {
 //
 // A row-at-a-time seed of 200k jobs through GORM would dominate the test's
 // runtime and measure the seeder rather than the sweep.
-func seedExpiredLeasesBulkPG(t *testing.T, db *gorm.DB, n int, now time.Time) {
+func seedExpiredLeasesBulkPG(t *testing.T, db Executor, n int, now time.Time) {
 	t.Helper()
 	expired := now.Add(-time.Hour)
 

@@ -9,15 +9,14 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // reloptionsFor reads a table's storage parameters back from the catalog, which
 // is the only authority on what was actually installed.
-func reloptionsFor(t *testing.T, db *gorm.DB, table string) string {
+func reloptionsFor(t *testing.T, db Executor, table string) string {
 	t.Helper()
 	var opts string
-	require.NoError(t, db.Raw(`
+	require.NoError(t, gormOf(db).Raw(`
 		SELECT coalesce(array_to_string(c.reloptions, ','), '')
 		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = current_schema() AND c.relname = ?`, table).Scan(&opts).Error)
@@ -82,7 +81,7 @@ func TestInstallStorageParametersReachesAHostOwnedSchemaPostgres(t *testing.T) {
 
 	// Strip the parameters to simulate a host-created table, then install them
 	// the way a host-owned schema would.
-	require.NoError(t, db.Exec(
+	require.NoError(t, gormOf(db).Exec(
 		`ALTER TABLE jobs RESET (autovacuum_vacuum_scale_factor, autovacuum_vacuum_cost_limit, fillfactor)`,
 	).Error)
 	require.Empty(t, reloptionsFor(t, db, "jobs"), "the reset left a bare table")

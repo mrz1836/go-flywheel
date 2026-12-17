@@ -4,8 +4,6 @@ package core
 
 import (
 	"testing"
-
-	"gorm.io/gorm"
 )
 
 // TestRetryRefusesARunningJobPostgres runs the retry guard on PostgreSQL.
@@ -19,5 +17,5 @@ func TestRetryRefusesARunningJobPostgres(t *testing.T) {
 // still runs.
 func TestForceRetriesATerminalJobButNotARunningOnePostgres(t *testing.T) {
 	t.Parallel()
-	forceRetrySuite(t, func(t *testing.T) *gorm.DB { return NewPostgresIsolatedDB(t) })
+	forceRetrySuite(t, func(t *testing.T) *testDB { return NewPostgresIsolatedDB(t) })
 }

@@ -8,10 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // selectList matches a statement's select list: everything between its leading
@@ -53,17 +52,17 @@ func TestJobViewStillCarriesNoArgs(t *testing.T) {
 		seedJob(t, db, row)
 	}
 
-	reads := map[string]func(db *gorm.DB){
-		"FindJob": func(db *gorm.DB) {
+	reads := map[string]func(db Executor){
+		"FindJob": func(db Executor) {
 			_, err := FindJob(ctx, execOf(db), "guard-available")
 			require.NoError(t, err)
 		},
-		"ListJobs": func(db *gorm.DB) {
+		"ListJobs": func(db Executor) {
 			views, err := ListJobs(ctx, execOf(db), ListJobsParams{})
 			require.NoError(t, err)
 			require.Len(t, views, 4)
 		},
-		"ListFinished": func(db *gorm.DB) {
+		"ListFinished": func(db Executor) {
 			views, err := ListFinished(ctx, execOf(db), ListFinishedParams{})
 			require.NoError(t, err)
 			require.Len(t, views, 3)
@@ -79,7 +78,7 @@ func TestJobViewStillCarriesNoArgs(t *testing.T) {
 	}
 
 	// QueryJobs lists each job's metadata beside its view, and never its args.
-	for _, stmt := range captureSQL(t, db, func(db *gorm.DB) {
+	for _, stmt := range captureSQL(t, db, func(db Executor) {
 		page, err := QueryJobs(ctx, execOf(db), JobQuery{})
 		require.NoError(t, err)
 		require.Len(t, page.Items, 4)
@@ -93,14 +92,14 @@ func TestJobViewStillCarriesNoArgs(t *testing.T) {
 
 // storedArgs reads a job's args as the database renders them, the bytes a read
 // of the column returns.
-func storedArgs(t *testing.T, db *gorm.DB, id string) string {
+func storedArgs(t *testing.T, db Executor, id string) string {
 	t.Helper()
 	expr := "CAST(args AS TEXT)"
-	if db.Name() == "postgres" {
+	if gormOf(db).Name() == "postgres" {
 		expr = "args::text"
 	}
 	var out string
-	require.NoError(t, db.Raw("SELECT "+expr+" FROM jobs WHERE id = ?", id).Scan(&out).Error)
+	require.NoError(t, gormOf(db).Raw("SELECT "+expr+" FROM jobs WHERE id = ?", id).Scan(&out).Error)
 	require.NotEmpty(t, out)
 	return out
 }
@@ -110,7 +109,7 @@ func storedArgs(t *testing.T, db *gorm.DB, id string) string {
 func claimAndStart(t *testing.T, ctx context.Context, d Driver, queue string) (RawJob, string) { //nolint:revive // testing.T-first helper convention
 	t.Helper()
 	raw := claimOneFrom(t, d, ctx, queue)
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, raw, time.Now(), "local", "exec"))
 	return raw, runID
 }
@@ -185,12 +184,12 @@ func getJobDetailSuite(t *testing.T, open dbOpener) {
 		ctx := context.Background()
 		id, err := Enqueue(ctx, NewClient(execOf(db)), "detail.bare", []byte(`{}`), InsertOpts{RequestID: "req-gone"})
 		require.NoError(t, err)
-		if db.Name() == "postgres" {
+		if gormOf(db).Name() == "postgres" {
 			// A host's schema may allow a NULL metadata.
-			require.NoError(t, db.Exec(`ALTER TABLE jobs ALTER COLUMN metadata DROP NOT NULL`).Error)
-			require.NoError(t, db.Exec(`UPDATE jobs SET metadata = NULL WHERE id = ?`, id).Error)
+			require.NoError(t, gormOf(db).Exec(`ALTER TABLE jobs ALTER COLUMN metadata DROP NOT NULL`).Error)
+			require.NoError(t, gormOf(db).Exec(`UPDATE jobs SET metadata = NULL WHERE id = ?`, id).Error)
 		} else {
-			require.NoError(t, db.Exec(`UPDATE jobs SET metadata = '' WHERE id = ?`, id).Error)
+			require.NoError(t, gormOf(db).Exec(`UPDATE jobs SET metadata = '' WHERE id = ?`, id).Error)
 		}
 
 		got, err := GetJob(ctx, execOf(db), id)
@@ -228,7 +227,7 @@ func getJobDetailSuite(t *testing.T, open dbOpener) {
 		assert.Nil(t, got.Barrier, "a fired barrier is cleared")
 
 		// A spec that does not decode reads as the barrier's kind alone.
-		require.NoError(t, db.Exec(`UPDATE jobs SET barrier_kind = 'detail.cont', barrier_spec = '[1]' WHERE id = ?`,
+		require.NoError(t, gormOf(db).Exec(`UPDATE jobs SET barrier_kind = 'detail.cont', barrier_spec = '[1]' WHERE id = ?`,
 			parent.ID).Error)
 		got, err = GetJob(ctx, execOf(db), parent.ID)
 		require.NoError(t, err)
@@ -244,7 +243,7 @@ func getJobDetailSuite(t *testing.T, open dbOpener) {
 
 		id, err := Enqueue(ctx, NewClient(execOf(db)), "detail.deleted", []byte(`{}`), InsertOpts{})
 		require.NoError(t, err)
-		require.NoError(t, db.Delete(&jobRow{ID: id}).Error)
+		require.NoError(t, gormOf(db).Delete(&jobRow{ID: id}).Error)
 		_, err = GetJobWithOptions(ctx, execOf(db), id, GetJobOpts{MaxArgsBytes: -1})
 		require.ErrorIs(t, err, ErrJobNotFound)
 	})
@@ -267,7 +266,7 @@ func bigArgs(n int) []byte {
 // oversizedArgsSuite proves GetJob measures args in SQL and leaves a payload past
 // its bound in the database: the statement it ran, re-run as captured, returns no
 // args at all.
-func oversizedArgsSuite(t *testing.T, db *gorm.DB) {
+func oversizedArgsSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	id, err := Enqueue(ctx, NewClient(execOf(db)), "detail.big", bigArgs(2<<20), InsertOpts{})
@@ -275,7 +274,7 @@ func oversizedArgsSuite(t *testing.T, db *gorm.DB) {
 	stored := storedArgs(t, db, id)
 
 	var got JobDetail
-	stmts := captureSQL(t, db, func(db *gorm.DB) {
+	stmts := captureSQL(t, db, func(db Executor) {
 		got, err = GetJob(ctx, execOf(db), id)
 		require.NoError(t, err)
 	})
@@ -291,7 +290,7 @@ func oversizedArgsSuite(t *testing.T, db *gorm.DB) {
 	}
 	require.NotEmpty(t, read, "GetJob's statement measures args: %v", stmts)
 	var rows []map[string]any
-	require.NoError(t, db.Raw(read).Scan(&rows).Error)
+	require.NoError(t, gormOf(db).Raw(read).Scan(&rows).Error)
 	require.Len(t, rows, 1)
 	args, ok := rows[0]["args"]
 	require.True(t, ok, "the statement selects an args column")

@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestInstallIndexesCreatesEveryIndexPostgres proves the host-owned install step
@@ -34,7 +33,7 @@ func TestCorrectnessIndexesAreWhatEnforceIdempotencyPostgres(t *testing.T) {
 	ctx := context.Background()
 	const uniqueKey = "host-owned-idempotency"
 
-	enqueueTwice := func(t *testing.T, db *gorm.DB) error {
+	enqueueTwice := func(t *testing.T, db Executor) error {
 		t.Helper()
 		client := NewClient(execOf(db))
 		_, err := Enqueue(ctx, client, "test.kind", []byte(`{}`), InsertOpts{UniqueKey: uniqueKey})

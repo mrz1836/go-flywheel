@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/robfig/cron/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // pausedMessage is the line a start logs for each declared schedule it finds
@@ -26,12 +26,12 @@ const pausedMessage = "jobs: declared periodic is paused"
 // plus an offset, so a test steps through time by offsets from one instant.
 func pauseClock(base time.Time) func(time.Duration) context.Context {
 	return func(d time.Duration) context.Context {
-		return clockCtx(context.Background(), models.NewFixedClock(base.Add(d)))
+		return clockCtx(context.Background(), clock.NewFixedClock(base.Add(d)))
 	}
 }
 
 // mustPeriodic reads slug's job_periodics row, failing when there is none.
-func mustPeriodic(t testing.TB, db *gorm.DB, slug string) jobPeriodicRow {
+func mustPeriodic(t testing.TB, db Executor, slug string) jobPeriodicRow {
 	t.Helper()
 	row, found := periodicRowBySlug(t, db, slug)
 	require.True(t, found, "%s has a row", slug)
@@ -40,7 +40,7 @@ func mustPeriodic(t testing.TB, db *gorm.DB, slug string) jobPeriodicRow {
 
 // tickingScheduler builds a Scheduler over db, with the Driver its dialect
 // selects, for a test that drives Tick directly.
-func tickingScheduler(t *testing.T, db *gorm.DB) *Scheduler {
+func tickingScheduler(t *testing.T, db Executor) *Scheduler {
 	t.Helper()
 	return newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db)})
 }
@@ -50,7 +50,7 @@ func tickingScheduler(t *testing.T, db *gorm.DB) *Scheduler {
 // declaration, then with its cadence, kind, queue, and args changed. Each start
 // applies the declaration and keeps the pause, and the schedule fires at no due
 // time.
-func pausedRedeclaredSuite(t *testing.T, db *gorm.DB) {
+func pausedRedeclaredSuite(t *testing.T, db Executor) {
 	t.Helper()
 	t0 := time.Now().UTC().Truncate(time.Second)
 	at := pauseClock(t0)
@@ -98,7 +98,7 @@ func TestAPausedScheduleStaysPausedWhenRedeclared(t *testing.T) {
 
 // pausedDoesNotFireSuite proves the tick passes over a paused schedule and
 // leaves its cursor where the pause found it.
-func pausedDoesNotFireSuite(t *testing.T, db *gorm.DB) {
+func pausedDoesNotFireSuite(t *testing.T, db Executor) {
 	t.Helper()
 	t0 := time.Now().UTC().Truncate(time.Second)
 	at := pauseClock(t0)
@@ -124,7 +124,7 @@ func TestAPausedScheduleDoesNotFire(t *testing.T) {
 // fire after now, on its own grid, so the fires the pause skipped are never
 // enqueued: an interval keeps its phase, a cron takes its next match, and a
 // cursor still in the future is kept.
-func resumeNoBackfillSuite(t *testing.T, db *gorm.DB) {
+func resumeNoBackfillSuite(t *testing.T, db Executor) {
 	t.Helper()
 	t0 := time.Now().UTC().Truncate(time.Minute)
 	at := pauseClock(t0)
@@ -173,7 +173,7 @@ func TestResumeDoesNotBackfillSkippedFires(t *testing.T) {
 // pauseIdempotentSuite proves pausing a paused schedule and resuming one that is
 // not paused change nothing — not even updated_at — and that both refuse an
 // unknown slug with ErrPeriodicNotFound.
-func pauseIdempotentSuite(t *testing.T, db *gorm.DB) {
+func pauseIdempotentSuite(t *testing.T, db Executor) {
 	t.Helper()
 	t0 := time.Now().UTC().Truncate(time.Second)
 	at := pauseClock(t0)
@@ -214,7 +214,7 @@ var scheduleOperator = Actor{Type: ActorUser, ID: "ops-1", Reason: "provider out
 // resuming one that isn't paused, changes nothing and records nothing; that an
 // unknown slug is ErrPeriodicNotFound; and that an actor the history can't
 // record, and a failing audit hook, each leave everything as it was.
-func pauseAttributedSuite(t *testing.T, db *gorm.DB) {
+func pauseAttributedSuite(t *testing.T, db Executor) {
 	t.Helper()
 	t0 := time.Now().UTC().Truncate(time.Second)
 	at := pauseClock(t0)
@@ -451,17 +451,17 @@ func TestPeriodicViewReportsThePause(t *testing.T) {
 
 // firedJobID returns the id of the job slug's scheduled fire enqueued for
 // bucket, found by the bucket's unique key.
-func firedJobID(t *testing.T, db *gorm.DB, slug string, bucket time.Time) string {
+func firedJobID(t *testing.T, db Executor, slug string, bucket time.Time) string {
 	t.Helper()
 	var ids []string
-	require.NoError(t, db.Model(&jobRow{}).Where("unique_key = ?", fmt.Sprintf("%s@%d", slug, bucket.Unix())).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("unique_key = ?", fmt.Sprintf("%s@%d", slug, bucket.Unix())).
 		Pluck("id", &ids).Error)
 	require.Len(t, ids, 1, "one job for %s at %s", slug, bucket)
 	return ids[0]
 }
 
 // mustHistory reads slug's history, failing on an error.
-func mustHistory(t *testing.T, db *gorm.DB, slug string) []PeriodicFire {
+func mustHistory(t *testing.T, db Executor, slug string) []PeriodicFire {
 	t.Helper()
 	history, err := PeriodicHistory(context.Background(), execOf(db), slug)
 	require.NoError(t, err)
@@ -473,7 +473,7 @@ func mustHistory(t *testing.T, db *gorm.DB, slug string) []PeriodicFire {
 // already enqueued is not remembered again, a backfill remembers each bucket it
 // enqueued, and the history keeps the latest PeriodicHistorySize fires, stored
 // as job_id, fired_at in UTC, and manual.
-func fireHistorySuite(t *testing.T, db *gorm.DB) {
+func fireHistorySuite(t *testing.T, db Executor) {
 	t.Helper()
 	t0 := time.Now().UTC().Truncate(time.Minute)
 	at := pauseClock(t0)
@@ -492,7 +492,7 @@ func fireHistorySuite(t *testing.T, db *gorm.DB) {
 	assert.True(t, history[0].FiredAt.Equal(t0.Add(time.Minute)), "a scheduled fire is remembered at its bucket")
 	assert.False(t, history[0].Manual)
 
-	require.NoError(t, db.Model(&jobPeriodicRow{}).Where("slug = ?", "minutely").Update("next_run_at", t0.Add(time.Minute)).Error)
+	require.NoError(t, gormOf(db).Model(&jobPeriodicRow{}).Where("slug = ?", "minutely").Update("next_run_at", t0.Add(time.Minute)).Error)
 	n, err = s.Tick(at(time.Minute))
 	require.NoError(t, err)
 	assert.Zero(t, n, "a redundant tick of the bucket collides")
@@ -546,7 +546,7 @@ func TestEveryFireIsRememberedNewestFirst(t *testing.T) {
 // first's), one soft-deleted (its state is still its state), one still
 // waiting, and one retention removed, which keeps its id and fire time with an
 // empty state.
-func historyOutcomeSuite(t *testing.T, db *gorm.DB) {
+func historyOutcomeSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	t0 := time.Now().UTC().Truncate(time.Minute)
@@ -555,20 +555,20 @@ func historyOutcomeSuite(t *testing.T, db *gorm.DB) {
 	n, err := tickingScheduler(t, db).Tick(at(5 * time.Minute))
 	require.NoError(t, err)
 	require.Equal(t, 5, n)
-	ids := make([]string, 5)
-	for i := range ids {
-		ids[i] = firedJobID(t, db, "report", t0.Add(time.Duration(i+1)*time.Minute))
+	jobIDs := make([]string, 5)
+	for i := range jobIDs {
+		jobIDs[i] = firedJobID(t, db, "report", t0.Add(time.Duration(i+1)*time.Minute))
 	}
-	succeeded, discarded, gone, softDeleted, waiting := ids[0], ids[1], ids[2], ids[3], ids[4]
+	succeeded, discarded, gone, softDeleted, waiting := jobIDs[0], jobIDs[1], jobIDs[2], jobIDs[3], jobIDs[4]
 
 	finished := t0.Add(10 * time.Minute)
 	setState := func(id string, state JobState, attempt int) {
-		require.NoError(t, db.Model(&jobRow{}).Where("id = ?", id).
+		require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", id).
 			Updates(map[string]any{"state": string(state), "attempt": attempt}).Error)
 	}
 	run := func(jobID string, attempt int, outcome RunOutcome, at time.Time) {
 		seedRun(t, db, jobRunRow{
-			ID: models.NewID(), JobID: jobID, Attempt: attempt, ExecutorID: "test", StartedAt: at.Add(-time.Second),
+			ID: ids.NewID(), JobID: jobID, Attempt: attempt, ExecutorID: "test", StartedAt: at.Add(-time.Second),
 			FinishedAt: &at, Outcome: string(outcome), CreatedAt: at.Add(-time.Second),
 		})
 	}
@@ -577,15 +577,15 @@ func historyOutcomeSuite(t *testing.T, db *gorm.DB) {
 	setState(discarded, StateDiscarded, 2)
 	run(discarded, 1, OutcomeTimeout, finished.Add(-time.Minute))
 	run(discarded, 2, OutcomeError, finished)
-	require.NoError(t, db.Unscoped().Where("id = ?", gone).Delete(&jobRow{}).Error)
+	require.NoError(t, gormOf(db).Unscoped().Where("id = ?", gone).Delete(&jobRow{}).Error)
 	setState(softDeleted, StateCancelled, 0)
-	require.NoError(t, db.Where("id = ?", softDeleted).Delete(&jobRow{}).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", softDeleted).Delete(&jobRow{}).Error)
 
 	history, err := PeriodicHistory(ctx, execOf(db), "report")
 	require.NoError(t, err)
 	require.Len(t, history, 5)
 	for i, f := range history {
-		assert.Equal(t, ids[4-i], f.JobID, "newest first")
+		assert.Equal(t, jobIDs[4-i], f.JobID, "newest first")
 		assert.True(t, f.FiredAt.Equal(t0.Add(time.Duration(5-i)*time.Minute)))
 	}
 	byID := make(map[string]PeriodicFire, len(history))
@@ -630,7 +630,7 @@ func TestPeriodicHistoryReportsEachJobsOutcome(t *testing.T) {
 // last_enqueued_at, and writes one triggered entry naming its job; and that an
 // unknown slug, an actor the history can't record, and a failing audit hook
 // each enqueue nothing.
-func triggerSuite(t *testing.T, db *gorm.DB) {
+func triggerSuite(t *testing.T, db Executor) {
 	t.Helper()
 	t0 := time.Now().UTC().Truncate(time.Second)
 	at := pauseClock(t0)
@@ -717,7 +717,7 @@ func TestTriggerEnqueuesOnceAndRecordsTheFire(t *testing.T) {
 
 // periodicSources reads every definition's source through ListPeriodics, by
 // slug.
-func periodicSources(t *testing.T, db *gorm.DB) map[string]PeriodicSource {
+func periodicSources(t *testing.T, db Executor) map[string]PeriodicSource {
 	t.Helper()
 	views, err := ListPeriodics(context.Background(), execOf(db))
 	require.NoError(t, err)
@@ -771,7 +771,7 @@ func TestSourceRecordsTheLastWriter(t *testing.T) {
 func TestSchedulerRunKeepsAPausedScheduleFromFiring(t *testing.T) {
 	t.Parallel()
 	db := newWALFileDB(t)
-	clock := models.NewSimulatedClock(time.Now().UTC().Truncate(time.Second))
+	clock := clock.NewSimulatedClock(time.Now().UTC().Truncate(time.Second))
 	start := func(h *captureHandler) func() {
 		t.Helper()
 		s := newSchedulerCfg(t, SchedulerConfig{

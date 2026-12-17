@@ -7,10 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // limiterBase is the fixed instant the limiter-override tests start from.
@@ -20,11 +19,11 @@ var limiterBase = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 
 // atLimiterTime is a context whose clock reads limiterBase plus d.
 func atLimiterTime(d time.Duration) context.Context {
-	return clockCtx(context.Background(), models.NewFixedClock(limiterBase.Add(d)))
+	return clockCtx(context.Background(), clock.NewFixedClock(limiterBase.Add(d)))
 }
 
 // newTestDBLimiter builds a DBLimiter, failing the test on a refused config.
-func newTestDBLimiter(t *testing.T, db *gorm.DB, cfg DBLimiterConfig) *DBLimiter {
+func newTestDBLimiter(t *testing.T, db Executor, cfg DBLimiterConfig) *DBLimiter {
 	t.Helper()
 	l, err := NewDBLimiter(execOf(db), cfg)
 	require.NoError(t, err)
@@ -32,10 +31,10 @@ func newTestDBLimiter(t *testing.T, db *gorm.DB, cfg DBLimiterConfig) *DBLimiter
 }
 
 // heldPermits sums the permits resource's holds take, expired or not.
-func heldPermits(t *testing.T, db *gorm.DB, resource string) int64 {
+func heldPermits(t *testing.T, db Executor, resource string) int64 {
 	t.Helper()
 	var held int64
-	require.NoError(t, db.Model(&limiterHoldRow{}).Where("resource = ?", resource).
+	require.NoError(t, gormOf(db).Model(&limiterHoldRow{}).Where("resource = ?", resource).
 		Select("COALESCE(SUM(n), 0)").Scan(&held).Error)
 	return held
 }
@@ -44,7 +43,7 @@ func heldPermits(t *testing.T, db *gorm.DB, resource string) int64 {
 // the next Acquire: a lower concurrency cap, which never revokes a hold; a
 // lower rate and burst; and, cleared, the configured values again. db carries
 // the current schema.
-func limiterOverrideSuite(t *testing.T, db *gorm.DB) {
+func limiterOverrideSuite(t *testing.T, db Executor) {
 	t.Helper()
 	two, one := 2, 1
 
@@ -189,7 +188,7 @@ func TestSetLimiterBudgetRefusesBadInputBeforeWriting(t *testing.T) {
 }
 
 // auditEntriesFor reads target's control history.
-func auditEntriesFor(t *testing.T, db *gorm.DB, target AuditTarget, id string) []AuditEntry {
+func auditEntriesFor(t *testing.T, db Executor, target AuditTarget, id string) []AuditEntry {
 	t.Helper()
 	page, err := ListAudit(context.Background(), execOf(db), ListAuditParams{TargetType: target, TargetID: id})
 	require.NoError(t, err)

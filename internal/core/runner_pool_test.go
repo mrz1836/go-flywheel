@@ -484,7 +484,7 @@ func TestRunUntilIdleDoesNotReturnWhileAJobIsStillRunning(t *testing.T) {
 	// where the worker's counter is only incremented once the worker body has
 	// been entered — a marker that arrives too late to catch the window.
 	var busyAtCount, counts atomic.Int32
-	hookStatements(t, gormOf(r.cfg.DB), stmtHook{before: func(_ context.Context, query string, _ []any) error {
+	hookStatements(t, r.cfg.DB, stmtHook{before: func(_ context.Context, query string, _ []any) error {
 		if strings.HasPrefix(normalizeSQL(query), pendingCountPrefix) {
 			counts.Add(1)
 			if n := r.pool.inFlight(); n > 0 {

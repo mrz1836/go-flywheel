@@ -10,35 +10,24 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // reopenSchema opens a second, independent pool on the schema db is bound to —
 // what another process migrating the same database looks like.
-func reopenSchema(t *testing.T, db *gorm.DB) *gorm.DB {
+func reopenSchema(t *testing.T, db Executor) *testDB {
 	t.Helper()
 	var schema string
-	require.NoError(t, db.Raw(`SELECT current_schema()`).Scan(&schema).Error)
-	other, err := openGORM(postgres.Open(withSearchPath(requirePostgresDSN(t), schema)),
-		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if sqlDB, dbErr := other.DB(); dbErr == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	return other
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT current_schema()`).Scan(&schema))
+	return openTestDB(t, "pgx", withSearchPath(requirePostgresDSN(t), schema))
 }
 
 // migrationLockFree reports whether another session could take db's schema
 // migration lock right now. One statement takes and releases it, so the probe
 // never leaves it held.
-func migrationLockFree(t *testing.T, db *gorm.DB) bool {
+func migrationLockFree(t *testing.T, db Executor) bool {
 	t.Helper()
 	var free bool
-	require.NoError(t, db.Raw(`SELECT CASE WHEN pg_try_advisory_lock(?, hashtext(current_schema()))
+	require.NoError(t, gormOf(db).Raw(`SELECT CASE WHEN pg_try_advisory_lock(?, hashtext(current_schema()))
 		THEN pg_advisory_unlock(?, hashtext(current_schema())) ELSE false END`,
 		migrationLockClass, migrationLockClass).Scan(&free).Error)
 	return free
@@ -46,7 +35,7 @@ func migrationLockFree(t *testing.T, db *gorm.DB) bool {
 
 // migrateWithin runs MigrateWithOptions and fails the test if it has not
 // returned within limit — a deadlock surfaces as a failure, not a hung suite.
-func migrateWithin(t *testing.T, db *gorm.DB, opts MigrateOpts, limit time.Duration) error {
+func migrateWithin(t *testing.T, db Executor, opts MigrateOpts, limit time.Duration) error {
 	t.Helper()
 	done := make(chan error, 1)
 	go func() { done <- MigrateWithOptions(execOf(db), opts) }()
@@ -72,39 +61,39 @@ func TestMigrateLockTimeoutHoldsNoLockPastItsOwnStepPostgres(t *testing.T) {
 	db := newBarePostgres(t)
 	installLegacySchema(t, db)
 
-	holder := db.Begin()
-	require.NoError(t, holder.Error)
-	t.Cleanup(func() { holder.Rollback() })
-	require.NoError(t, holder.Exec(`LOCK TABLE jobs IN SHARE UPDATE EXCLUSIVE MODE`).Error)
+	holder := gormOf(db).Begin()
+	require.NoError(t, gormOf(holder).Error)
+	t.Cleanup(func() { gormOf(holder).Rollback() })
+	require.NoError(t, gormOf(holder).Exec(`LOCK TABLE jobs IN SHARE UPDATE EXCLUSIVE MODE`).Error)
 
 	done := make(chan error, 1)
 	go func() { done <- MigrateWithOptions(execOf(db), MigrateOpts{LockTimeout: 3 * time.Second}) }()
 
 	require.Eventually(t, func() bool {
 		var waiting int64
-		_ = db.Raw(`SELECT count(*) FROM pg_locks WHERE relation = to_regclass('jobs') AND NOT granted`).
+		_ = gormOf(db).Raw(`SELECT count(*) FROM pg_locks WHERE relation = to_regclass('jobs') AND NOT granted`).
 			Scan(&waiting).Error
 		return waiting > 0
 	}, 5*time.Second, 10*time.Millisecond, "the migrate reaches the storage step and queues behind the holder on jobs")
 
 	var kindColumns int64
-	require.NoError(t, db.Raw(`SELECT count(*) FROM information_schema.columns
+	require.NoError(t, gormOf(db).Raw(`SELECT count(*) FROM information_schema.columns
 		WHERE table_schema = current_schema() AND table_name = 'job_runs' AND column_name = 'kind'`).
 		Scan(&kindColumns).Error)
 	assert.EqualValues(t, 1, kindColumns, "job_runs' columns committed with their own step, before the wait")
-	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec(`SET LOCAL lock_timeout = '200ms'`).Error; err != nil {
+	require.NoError(t, inTx(context.Background(), execOf(db), func(tx Executor) error {
+		if err := gormOf(tx).Exec(`SET LOCAL lock_timeout = '200ms'`).Error; err != nil {
 			return err
 		}
 		var n int64
-		return tx.Raw(`SELECT count(*) FROM job_runs`).Scan(&n).Error
+		return gormOf(tx).Raw(`SELECT count(*) FROM job_runs`).Scan(&n).Error
 	}), "job_runs is not locked while the migrate waits on another table")
 
 	err := <-done
 	require.Error(t, err, "the storage step could not take its lock within the timeout")
 	assert.Contains(t, err.Error(), "SQLSTATE 55P03", "a lock_not_available failure")
 
-	require.NoError(t, holder.Rollback().Error)
+	require.NoError(t, gormOf(holder).Rollback().Error)
 	require.NoError(t, MigrateWithOptions(execOf(db), MigrateOpts{LockTimeout: 3 * time.Second}),
 		"the retry completes what the failed run left undone")
 	gaps, err := InspectSchema(context.Background(), execOf(db))
@@ -131,13 +120,13 @@ func TestConcurrentMigrationsOfOneSchemaBothSucceedPostgres(t *testing.T) {
 	for round := range 3 {
 		first := newBarePostgres(t)
 		second := reopenSchema(t, first)
-		sqlDB, err := second.DB()
+		sqlDB, err := gormOf(second).DB()
 		require.NoError(t, err)
 		sqlDB.SetMaxOpenConns(1)
 
 		start := make(chan struct{})
 		errs := make(chan error, 2)
-		for _, db := range []*gorm.DB{first, second} {
+		for _, db := range []Executor{first, second} {
 			go func() {
 				<-start
 				errs <- MigrateWithOptions(execOf(db), MigrateOpts{Concurrently: true})
@@ -160,7 +149,7 @@ func TestConcurrentMigrationsOfOneSchemaBothSucceedPostgres(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, drift, "round %d", round)
 		var recorded []int
-		require.NoError(t, first.Raw(`SELECT version FROM job_schema_migrations ORDER BY version`).
+		require.NoError(t, gormOf(first).Raw(`SELECT version FROM job_schema_migrations ORDER BY version`).
 			Scan(&recorded).Error, "round %d", round)
 		assert.Equal(t, versions, recorded, "round %d: each schema file recorded once", round)
 		assert.True(t, migrationLockFree(t, first), "round %d: the lock was released", round)
@@ -173,7 +162,7 @@ func TestConcurrentMigrationsOfOneSchemaBothSucceedPostgres(t *testing.T) {
 func TestMigrationWaitsForTheLockHolderPostgres(t *testing.T) {
 	t.Parallel()
 	db := newBarePostgres(t)
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	ctx := context.Background()
 	holder, err := sqlDB.Conn(ctx)
@@ -189,7 +178,7 @@ func TestMigrationWaitsForTheLockHolderPostgres(t *testing.T) {
 		t.Fatalf("Migrate ran while another session held the migration lock: %v", err)
 	case <-time.After(500 * time.Millisecond):
 	}
-	assert.False(t, db.Migrator().HasTable("jobs"), "nothing was created while it waited")
+	assert.False(t, gormOf(db).Migrator().HasTable("jobs"), "nothing was created while it waited")
 
 	_, err = holder.ExecContext(ctx, `SELECT pg_advisory_unlock($1, hashtext(current_schema()))`, migrationLockClass)
 	require.NoError(t, err)
@@ -199,7 +188,7 @@ func TestMigrationWaitsForTheLockHolderPostgres(t *testing.T) {
 	case <-time.After(time.Minute):
 		t.Fatal("Migrate did not proceed after the lock was released")
 	}
-	assert.True(t, db.Migrator().HasTable("jobs"))
+	assert.True(t, gormOf(db).Migrator().HasTable("jobs"))
 }
 
 // TestMigrationLockIsReleasedWhenTheMigrationFailsPostgres covers the error path:
@@ -210,7 +199,7 @@ func TestMigrationLockIsReleasedWhenTheMigrationFailsPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	assert.True(t, migrationLockFree(t, db), "a successful migration released the lock")
-	require.NoError(t, db.Exec(`UPDATE pg_index SET indisvalid = false
+	require.NoError(t, gormOf(db).Exec(`UPDATE pg_index SET indisvalid = false
 		WHERE indexrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		                    WHERE n.nspname = current_schema() AND c.relname = 'jobs_unique_key')`).Error)
 
@@ -226,7 +215,7 @@ func TestMigrationLockIsReleasedWhenTheMigrationFailsPostgres(t *testing.T) {
 func TestMigrateConcurrentlyRepairsAnInvalidIndexPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	require.NoError(t, db.Exec(`UPDATE pg_index SET indisvalid = false
+	require.NoError(t, gormOf(db).Exec(`UPDATE pg_index SET indisvalid = false
 		WHERE indexrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		                    WHERE n.nspname = current_schema() AND c.relname = 'jobs_finished')`).Error)
 
@@ -258,7 +247,7 @@ func TestMigrateRunsOnAPoolOfOneConnectionPostgres(t *testing.T) {
 	t.Parallel()
 	db := newBarePostgres(t)
 	installLegacySchema(t, db)
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
 

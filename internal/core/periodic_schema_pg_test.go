@@ -6,8 +6,6 @@ import (
 	"context"
 	"testing"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // TestInspectSchemaReportsWhatThePreviousReleaseLacksPostgres mirrors the parity
@@ -35,7 +33,7 @@ func TestSchedulerRefusesToStartWithoutThePeriodicColumnsPostgres(t *testing.T) 
 // upgrade from the previous release, run with the live-database options.
 func TestMigrateUpgradesThePreviousReleaseSchemaPostgres(t *testing.T) {
 	t.Parallel()
-	previousReleaseUpgradeSuite(t, newBarePostgres(t), func(db *gorm.DB) error {
+	previousReleaseUpgradeSuite(t, newBarePostgres(t), func(db Executor) error {
 		return MigrateWithOptions(execOf(db), MigrateOpts{Concurrently: true, LockTimeout: 5 * time.Second})
 	})
 }
@@ -45,7 +43,7 @@ func TestMigrateUpgradesThePreviousReleaseSchemaPostgres(t *testing.T) {
 // the deploy step installs the indexes as it always does.
 func TestHostOwnedUpgradeFromThePreviousReleasePostgres(t *testing.T) {
 	t.Parallel()
-	previousReleaseUpgradeSuite(t, newBarePostgres(t), func(db *gorm.DB) error {
+	previousReleaseUpgradeSuite(t, newBarePostgres(t), func(db Executor) error {
 		if err := applySchemaDiff(context.Background(), db); err != nil {
 			return err
 		}

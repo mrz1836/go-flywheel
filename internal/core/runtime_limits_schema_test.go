@@ -7,7 +7,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // progressAndLimitColumns are the columns that carry an attempt's progress, a
@@ -25,10 +24,10 @@ var progressAndLimitColumns = []SchemaDrift{
 
 // dropColumns drops each named column from a schema Migrate installed, as a
 // database the previous release installed lacks them.
-func dropColumns(t *testing.T, db *gorm.DB, cols ...SchemaDrift) {
+func dropColumns(t *testing.T, db Executor, cols ...SchemaDrift) {
 	t.Helper()
 	for _, col := range cols {
-		require.NoError(t, db.Exec("ALTER TABLE "+col.Table+" DROP COLUMN "+col.Column).Error, "drop %s", col)
+		require.NoError(t, gormOf(db).Exec("ALTER TABLE "+col.Table+" DROP COLUMN "+col.Column).Error, "drop %s", col)
 	}
 }
 
@@ -46,7 +45,7 @@ func TestTheRuntimeRefusesASchemaWithoutTheProgressAndLimitColumns(t *testing.T)
 		require.NoError(t, err)
 		assert.Empty(t, drift)
 		for _, col := range progressAndLimitColumns {
-			assert.True(t, db.Migrator().HasColumn(col.Table, col.Column), "%s exists", col)
+			assert.True(t, gormOf(db).Migrator().HasColumn(col.Table, col.Column), "%s exists", col)
 		}
 	})
 

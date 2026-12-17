@@ -9,10 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 type pgPoolArgs struct{ Slow bool }
@@ -70,7 +69,7 @@ func (w *pgPoolWorker) Work(_ context.Context, job *Job[pgPoolArgs]) (Result, er
 // *first* batch for this to test anything. If it were claimed last, a
 // batch-and-barrier loop would have already finished every other job and the
 // assertion would pass against the very behavior it exists to reject.
-func seedStraggler(t *testing.T, db *gorm.DB) {
+func seedStraggler(t *testing.T, db Executor) {
 	t.Helper()
 	_, err := Insert(context.Background(), NewClient(execOf(db)), pgPoolArgs{Slow: true},
 		InsertOpts{Priority: -1})
@@ -78,7 +77,7 @@ func seedStraggler(t *testing.T, db *gorm.DB) {
 }
 
 // seedFastJobs enqueues n jobs that finish on their own.
-func seedFastJobs(t *testing.T, db *gorm.DB, n int) {
+func seedFastJobs(t *testing.T, db Executor, n int) {
 	t.Helper()
 	ctx := context.Background()
 	client := NewClient(execOf(db))
@@ -163,7 +162,7 @@ func TestRunnerPGKeepsClaimingAroundAStragglerPostgres(t *testing.T) {
 	require.NoError(t, r.Drain(context.Background()), "the straggler finishes on the drain")
 
 	var unfinished int64
-	require.NoError(t, db.Model(&jobRow{}).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).
 		Where("state <> ?", string(StateSucceeded)).Count(&unfinished).Error)
 	assert.Zero(t, unfinished, "every job reached a terminal success")
 
@@ -228,20 +227,20 @@ func TestRunnerPGDrainStrandsNothingTheSweepCannotReclaim(t *testing.T) {
 
 	// The abandoned jobs are running with a lease held — the shape a kill leaves.
 	var running int64
-	require.NoError(t, db.Model(&jobRow{}).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).
 		Where("state = ? AND lease_token IS NOT NULL", string(StateRunning)).
 		Count(&running).Error)
 	assert.EqualValues(t, jobs, running, "every abandoned job is claimed and leased, not lost")
 
 	// Once the leases expire, the sweep reclaims all of them.
 	require.Eventually(t, func() bool {
-		reclaimed, sweepErr := driver.Sweep(context.Background(), models.ClockFrom(context.Background()).Now(context.Background()))
+		reclaimed, sweepErr := driver.Sweep(context.Background(), clock.ClockFrom(context.Background()).Now(context.Background()))
 		require.NoError(t, sweepErr)
 		return reclaimed == jobs
 	}, 5*time.Second, 50*time.Millisecond, "the lease sweep reclaimed every abandoned job")
 
 	var available int64
-	require.NoError(t, db.Model(&jobRow{}).
+	require.NoError(t, gormOf(db).Model(&jobRow{}).
 		Where("state = ? AND lease_token IS NULL", string(StateAvailable)).Count(&available).Error)
 	assert.EqualValues(t, jobs, available,
 		"and returned them for another attempt with their stale tokens cleared")

@@ -6,7 +6,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // typedArgs implements kindNamer so Insert can read the kind from the args.
@@ -31,7 +30,7 @@ func TestInsertTypedArgsWritesRowAndReturnsID(t *testing.T) {
 	require.NotEmpty(t, id)
 
 	var count int64
-	require.NoError(t, db.Table("jobs").Where("id = ?", id).Count(&count).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("id = ?", id).Count(&count).Error)
 	assert.EqualValues(t, 1, count)
 }
 
@@ -66,7 +65,7 @@ func TestEnqueueArbitraryKindWritesAvailableRowWithDefaults(t *testing.T) {
 	require.NotEmpty(t, id)
 
 	var row jobRow
-	require.NoError(t, db.Where("id = ?", id).First(&row).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", id).First(&row).Error)
 	assert.Equal(t, "seed.kind", row.Kind)
 	assert.Equal(t, string(StateAvailable), row.State)
 	assert.Equal(t, defaultQueue, row.Queue)
@@ -84,7 +83,7 @@ func TestEnqueueHonorsUniqueKeyAndQueueOpts(t *testing.T) {
 	require.NoError(t, err)
 
 	var row jobRow
-	require.NoError(t, db.Where("id = ?", id).First(&row).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", id).First(&row).Error)
 	require.NotNil(t, row.UniqueKey)
 	assert.Equal(t, "uk-1", *row.UniqueKey)
 	assert.Equal(t, "custom", row.Queue)
@@ -98,13 +97,13 @@ func TestInsertTxOverrideWritesOnSuppliedConnection(t *testing.T) {
 	db := newDB(t)
 	c := NewClient(execOf(db))
 
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := inTx(context.Background(), execOf(db), func(tx Executor) error {
 		_, e := Insert(context.Background(), c, typedArgs{Value: "in-tx"}, InsertOpts{Exec: execOf(tx)})
 		return e
 	})
 	require.NoError(t, err)
 
 	var count int64
-	require.NoError(t, db.Table("jobs").Count(&count).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Count(&count).Error)
 	assert.EqualValues(t, 1, count, "Insert with Tx must still land exactly one row")
 }

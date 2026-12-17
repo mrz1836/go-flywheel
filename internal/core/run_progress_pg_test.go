@@ -9,7 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // progressHOTWrites is how many progress writes the HOT test waits for: fifty
@@ -84,24 +83,24 @@ func TestProgressWritesKeepTheRunUpdateHOTPostgres(t *testing.T) {
 // after its header, rounded up. That is the most of n updates that can lose HOT
 // for want of room. The row's latest version stands in for all of them, since
 // the earlier ones carried less.
-func pageFills(t *testing.T, db *gorm.DB, n int64) int64 {
+func pageFills(t *testing.T, db Executor, n int64) int64 {
 	t.Helper()
 	const pageHeader, linePointer = 24, 4
 	var row struct{ Block, Tuple int64 }
-	require.NoError(t, db.Raw(`SELECT current_setting('block_size')::bigint AS block, pg_column_size(r.*) AS tuple `+
+	require.NoError(t, gormOf(db).Raw(`SELECT current_setting('block_size')::bigint AS block, pg_column_size(r.*) AS tuple `+
 		`FROM job_runs r`).Scan(&row).Error)
 	perPage := (row.Block - pageHeader) / (row.Tuple + linePointer)
 	return (n + perPage - 1) / perPage
 }
 
 // runUpdateStats reads the test schema's job_runs update counts.
-func runUpdateStats(t *testing.T, db *gorm.DB) (updates, hotUpdates int64) {
+func runUpdateStats(t *testing.T, db Executor) (updates, hotUpdates int64) {
 	t.Helper()
 	var row struct {
 		Upd int64
 		Hot int64
 	}
-	require.NoError(t, db.Raw(`SELECT n_tup_upd AS upd, n_tup_hot_upd AS hot FROM pg_stat_user_tables `+
+	require.NoError(t, gormOf(db).Raw(`SELECT n_tup_upd AS upd, n_tup_hot_upd AS hot FROM pg_stat_user_tables `+
 		`WHERE schemaname = current_schema() AND relname = 'job_runs'`).Scan(&row).Error)
 	return row.Upd, row.Hot
 }

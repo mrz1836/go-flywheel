@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // strictArgs is an args type whose field a malformed payload cannot fill.
@@ -40,7 +39,7 @@ func (w *strictWorker) Classify(err error) ErrorClass {
 // with the default budget of 25 attempts, and runs one attempt: the job is
 // discarded on it, its run is classified validation, and the run keeps the
 // decode error's text, naming the kind.
-func undecodableArgsSuite(t *testing.T, db *gorm.DB) {
+func undecodableArgsSuite(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	worker := &strictWorker{}

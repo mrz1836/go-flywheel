@@ -7,7 +7,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestRetentionStatusReportsTheOldestRetainedJobPostgres runs the suite on
@@ -15,7 +14,7 @@ import (
 // planner's estimate past it.
 func TestRetentionStatusReportsTheOldestRetainedJobPostgres(t *testing.T) {
 	t.Parallel()
-	retentionStatusSuite(t, func(t *testing.T) *gorm.DB {
+	retentionStatusSuite(t, func(t *testing.T) *testDB {
 		t.Helper()
 		return NewPostgresIsolatedDB(t)
 	})
@@ -24,7 +23,7 @@ func TestRetentionStatusReportsTheOldestRetainedJobPostgres(t *testing.T) {
 		t.Parallel()
 		db := NewPostgresIsolatedDB(t)
 		seedTerminalJobsBulkPG(t, db, DefaultCountCap+1, retentionNow.Add(-100*retentionDay))
-		require.NoError(t, db.Exec("ANALYZE jobs").Error)
+		require.NoError(t, gormOf(db).Exec("ANALYZE jobs").Error)
 		rows, err := RetentionStatus(fixedClockCtx(retentionNow), execOf(db), 30*retentionDay, nil)
 		require.NoError(t, err)
 		require.Len(t, rows, 1)

@@ -8,10 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // mailArgs and mailWorker drive the worker-supplied fingerprint test: every
@@ -31,10 +30,10 @@ func (mailWorker) Work(_ context.Context, job *Job[mailArgs]) (Result, error) {
 }
 
 // storedFingerprint reads a run's error_fingerprint, nil when it is NULL.
-func storedFingerprint(t testing.TB, db *gorm.DB, runID string) *string {
+func storedFingerprint(t testing.TB, db Executor, runID string) *string {
 	t.Helper()
 	var row jobRunRow
-	require.NoError(t, db.Where("id = ?", runID).First(&row).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", runID).First(&row).Error)
 	return row.ErrorFingerprint
 }
 
@@ -60,7 +59,7 @@ func TestAWorkerSuppliedFingerprintWins(t *testing.T) {
 	var messages []string
 	for _, id := range jobs {
 		var row jobRunRow
-		require.NoError(t, db.Where("job_id = ?", id).First(&row).Error)
+		require.NoError(t, gormOf(db).Where("job_id = ?", id).First(&row).Error)
 		require.NotNil(t, row.ErrorMessage)
 		messages = append(messages, *row.ErrorMessage)
 		require.NotNil(t, row.ErrorFingerprint, "a failed attempt stores its fingerprint")
@@ -73,16 +72,16 @@ func TestAWorkerSuppliedFingerprintWins(t *testing.T) {
 
 // seedFingerprintJob seeds a running job of kind "ingest" holding a claim and
 // its started run stub, through d, and returns the raw job and the run's id.
-func seedFingerprintJob(t *testing.T, db *gorm.DB, d Driver, id string, now time.Time) (RawJob, string) {
+func seedFingerprintJob(t *testing.T, db Executor, d Driver, id string, now time.Time) (RawJob, string) {
 	t.Helper()
-	token := models.NewID()
+	token := ids.NewID()
 	leased := now.Add(time.Minute)
 	raw := RawJob{ID: id, Kind: "ingest", Queue: defaultQueue, Attempt: 1, MaxAttempts: 3, LeaseToken: token}
 	seedJob(t, db, jobRow{
 		ID: raw.ID, Kind: raw.Kind, Queue: raw.Queue, State: string(StateRunning), LeaseToken: &token,
 		Attempt: 1, MaxAttempts: 3, CreatedAt: now, UpdatedAt: now, ScheduledAt: now, LeasedUntil: &leased,
 	})
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(context.Background(), runID, raw, now, ExecutorClass("local"), "h1"))
 	return raw, runID
 }
@@ -92,7 +91,7 @@ func seedFingerprintJob(t *testing.T, db *gorm.DB, d Driver, id string, now time
 // the job's kind, the attempt's class, and the stored message, and leaves it
 // NULL for a success, a snooze that carries an error, a cancel, and the sweep's
 // crash.
-func finalizeFingerprintsSuite(t *testing.T, db *gorm.DB) {
+func finalizeFingerprintsSuite(t *testing.T, db Executor) {
 	t.Helper()
 	d := driverForTest(t, db)
 	ctx := context.Background()
@@ -157,7 +156,7 @@ func finalizeFingerprintsSuite(t *testing.T, db *gorm.DB) {
 		require.NoError(t, err)
 		require.Equal(t, 1, swept)
 		var row jobRunRow
-		require.NoError(t, db.Where("id = ?", runID).First(&row).Error)
+		require.NoError(t, gormOf(db).Where("id = ?", runID).First(&row).Error)
 		assert.Equal(t, string(OutcomeCrashed), row.Outcome, "%s's stub was crashed", raw.ID)
 		assert.Nil(t, row.ErrorFingerprint, "a crash stores no fingerprint")
 	})
@@ -223,13 +222,13 @@ func TestRunViewFingerprintsAnOlderRunOnRead(t *testing.T) {
 	write := func(attempt int, kind, outcome string, fingerprint *string) {
 		t.Helper()
 		row := jobRunRow{
-			ID: models.NewID(), JobID: jobID, Attempt: attempt, Kind: kind, ExecutorID: "old-binary",
+			ID: ids.NewID(), JobID: jobID, Attempt: attempt, Kind: kind, ExecutorID: "old-binary",
 			StartedAt: at, FinishedAt: &at, Outcome: outcome, CreatedAt: at, ErrorFingerprint: fingerprint,
 		}
 		if outcome != string(OutcomeSuccess) {
 			row.ErrorClass, row.ErrorMessage = &class, &message
 		}
-		require.NoError(t, db.Create(&row).Error)
+		require.NoError(t, gormOf(db).Create(&row).Error)
 	}
 	write(1, "sync", string(OutcomeError), nil)
 	write(2, "", string(OutcomeError), nil)

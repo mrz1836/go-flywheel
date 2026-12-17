@@ -34,11 +34,11 @@ func TestFinalizeChunksLargeFollowUpFanOutPostgres(t *testing.T) {
 	assert.Equal(t, n, out.EnqueuedChildren, "every child is enqueued and counted exactly")
 
 	var children int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
 	assert.EqualValues(t, n, children)
 
 	var enqueued int
-	require.NoError(t, db.Table("job_runs").Select("enqueued_children").Where("id = ?", runID).Scan(&enqueued).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Select("enqueued_children").Where("id = ?", runID).Scan(&enqueued).Error)
 	assert.Equal(t, n, enqueued, "the audit row records the exact fan-out")
 }
 
@@ -63,12 +63,12 @@ func TestFinalizeFailsLoudlyOverFollowUpLimitPostgres(t *testing.T) {
 	assert.Zero(t, out.EnqueuedChildren)
 
 	var children int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
 	assert.Zero(t, children, "nothing is enqueued when the fan-out exceeds the limit")
 	assert.Equal(t, string(StateRunning), jobState(t, db, raw.ID), "the state advance rolled back with the fan-out")
 
 	var outcome string
-	require.NoError(t, db.Table("job_runs").Select("outcome").Where("id = ?", runID).Scan(&outcome).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Select("outcome").Where("id = ?", runID).Scan(&outcome).Error)
 	assert.Equal(t, string(OutcomeStarted), outcome, "the run row was not advanced")
 }
 
@@ -97,6 +97,6 @@ func TestFinalizeSkipsCollidingFollowUpPostgres(t *testing.T) {
 	assert.Equal(t, 2, out.EnqueuedChildren, "the colliding child is skipped, not counted, not fatal")
 
 	var children int64
-	require.NoError(t, db.Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
 	assert.EqualValues(t, 3, children, "the pre-existing child plus the two that landed")
 }

@@ -28,7 +28,7 @@ func TestGetJobLeavesOversizedArgsInTheDatabasePostgres(t *testing.T) {
 	id, err := Enqueue(context.Background(), NewClient(execOf(db)), "detail.measured", bigArgs(4096), InsertOpts{})
 	require.NoError(t, err)
 	var octets int
-	require.NoError(t, db.Raw(`SELECT octet_length(args::text) FROM jobs WHERE id = ?`, id).Scan(&octets).Error)
+	require.NoError(t, gormOf(db).Raw(`SELECT octet_length(args::text) FROM jobs WHERE id = ?`, id).Scan(&octets).Error)
 	got, err := GetJob(context.Background(), execOf(db), id)
 	require.NoError(t, err)
 	assert.Equal(t, octets, got.ArgsBytes)

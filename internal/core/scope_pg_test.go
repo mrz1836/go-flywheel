@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -21,13 +21,13 @@ func TestParentScopedControlsPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	base := time.Now().UTC().Truncate(time.Second)
 	finalized := base.Add(-time.Hour)
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(base))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(base))
 
 	p := "P"
 	seedChildrenBulk(t, db, p, 40, StateAvailable, base)
 	seedChildrenBulk(t, db, p, 5, StateRunning, base)
 	seedChild(t, db, "done", p, "leaf", StateSucceeded, base)
-	require.NoError(t, db.Model(&jobRow{}).Where("id = ?", "done").Update("finalized_at", finalized).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", "done").Update("finalized_at", finalized).Error)
 
 	// Pause holds the 40 claimable children in bounded batches.
 	paused, err := PauseByParent(ctx, execOf(db), p, ScopeOpts{BatchSize: 10})
@@ -54,7 +54,7 @@ func TestParentScopedControlsPostgres(t *testing.T) {
 	assert.EqualValues(t, 5, countChildrenInState(t, db, p, StateRunning), "running attempts are not interrupted")
 
 	var done jobRow
-	require.NoError(t, db.Where("id = ?", "done").First(&done).Error)
+	require.NoError(t, gormOf(db).Where("id = ?", "done").First(&done).Error)
 	assert.Equal(t, string(StateSucceeded), done.State, "a succeeded child is never clobbered")
 	require.NotNil(t, done.FinalizedAt)
 	assert.True(t, done.FinalizedAt.Equal(finalized), "its finalized_at is not restamped")

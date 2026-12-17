@@ -4,8 +4,6 @@ package core
 
 import (
 	"testing"
-
-	"gorm.io/gorm"
 )
 
 // BenchmarkSweepAndChildrenCallsPostgres is BenchmarkSweepAndChildrenCalls on
@@ -13,5 +11,5 @@ import (
 //
 //	go test -tags=integration -run '^$' -bench BenchmarkSweepAndChildrenCallsPostgres -benchtime 200x -benchmem ./internal/core/
 func BenchmarkSweepAndChildrenCallsPostgres(b *testing.B) {
-	benchSweepAndChildrenCalls(b, func(b *testing.B) *gorm.DB { return NewPostgresIsolatedDB(b) }, false)
+	benchSweepAndChildrenCalls(b, func(b *testing.B) *testDB { return NewPostgresIsolatedDB(b) }, false)
 }

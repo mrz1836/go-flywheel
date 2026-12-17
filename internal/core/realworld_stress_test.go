@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // realworld_stress_test.go drives bounded throughput and chaos scenarios sized
@@ -206,7 +206,7 @@ func TestRealWorldStressMixedOutcomeStorm(t *testing.T) {
 }
 
 // kindStateCount counts jobs of a kind in a given state.
-func kindStateCount(t *testing.T, db *gorm.DB, kind string, state JobState) int {
+func kindStateCount(t *testing.T, db Executor, kind string, state JobState) int {
 	t.Helper()
 	overview, err := Overview(context.Background(), execOf(db), OverviewParams{Kind: kind})
 	require.NoError(t, err)
@@ -234,7 +234,7 @@ func TestRealWorldStressChaosLeaseExpiry(t *testing.T) {
 	// Insert under the same fixed clock the crash-claim uses, so scheduled_at is
 	// exactly base and the claim is deterministic regardless of wall-clock drift
 	// or stored-time precision.
-	claimCtx := clockCtx(context.Background(), models.NewFixedClock(base))
+	claimCtx := clockCtx(context.Background(), clock.NewFixedClock(base))
 	client := NewClient(execOf(db))
 	for i := range total {
 		_, err := Insert(claimCtx, client, drainArgs{N: i}, InsertOpts{})
@@ -249,17 +249,17 @@ func TestRealWorldStressChaosLeaseExpiry(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, batch, "the crashed executor must be able to claim work")
 		for i := range batch {
-			require.NoError(t, driver.InsertRunStub(claimCtx, models.NewID(), batch[i], base, "local", "deadbeef:1"))
+			require.NoError(t, driver.InsertRunStub(claimCtx, ids.NewID(), batch[i], base, "local", "deadbeef:1"))
 		}
 		claimedTotal += len(batch)
 	}
 
 	var running int64
-	require.NoError(t, db.Table("jobs").Where("state = ?", string(StateRunning)).Count(&running).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("state = ?", string(StateRunning)).Count(&running).Error)
 	assert.EqualValues(t, crashed, running, "the crashed chunk is leased and in flight")
 
 	// The leases expire; one sweep reclaims the whole crashed chunk.
-	sweepCtx := clockCtx(context.Background(), models.NewFixedClock(base.Add(time.Hour)))
+	sweepCtx := clockCtx(context.Background(), clock.NewFixedClock(base.Add(time.Hour)))
 	sched := newScheduler(t, db)
 	reclaimed, err := sched.Sweep(sweepCtx)
 	require.NoError(t, err)
@@ -281,7 +281,7 @@ func TestRealWorldStressChaosLeaseExpiry(t *testing.T) {
 
 	// The crashed chunk left exactly `crashed` stale stubs, all marked crashed.
 	var crashedRuns int64
-	require.NoError(t, db.Table("job_runs").Where("outcome = ?", string(OutcomeCrashed)).Count(&crashedRuns).Error)
+	require.NoError(t, gormOf(db).Table("job_runs").Where("outcome = ?", string(OutcomeCrashed)).Count(&crashedRuns).Error)
 	assert.EqualValues(t, crashed, crashedRuns, "each crashed claim left exactly one crashed stub")
 }
 
@@ -316,7 +316,7 @@ func TestRealWorldStressRunnerRestartResumesCleanly(t *testing.T) {
 	// Pin one connection open so the shared-cache in-memory database survives the
 	// brief idle gap between the two runners (the cache is dropped when its last
 	// connection closes).
-	sqlDB, err := db.DB()
+	sqlDB, err := gormOf(db).DB()
 	require.NoError(t, err)
 	keepAlive, err := sqlDB.Conn(ctx)
 	require.NoError(t, err)

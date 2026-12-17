@@ -47,7 +47,7 @@ func TestRunnerAuditOneRunRowPerAttempt(t *testing.T) {
 		ErrorClass   *string
 		ErrorMessage *string
 	}
-	require.NoError(t, db.Table("job_runs").
+	require.NoError(t, gormOf(db).Table("job_runs").
 		Select("outcome, attempt, error_class, error_message").
 		Where("job_id = ?", id).Order("attempt ASC").Scan(&rows).Error)
 
@@ -73,7 +73,7 @@ func TestRunnerAuditRowsAreAppendOnlyAcrossAttempts(t *testing.T) {
 	runToIdle(t, context.Background(), r)
 
 	var attempts []int
-	require.NoError(t, db.Table("job_runs").
+	require.NoError(t, gormOf(db).Table("job_runs").
 		Select("attempt").Where("job_id = ?", id).Order("attempt ASC").Scan(&attempts).Error)
 
 	assert.Equal(t, []int{1, 2, 3}, attempts, "each attempt mints its own row; no in-place rewrite")

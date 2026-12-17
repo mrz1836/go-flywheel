@@ -5,8 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // BenchmarkControlCalls measures, one call at a time, the operator controls:
@@ -38,19 +37,19 @@ const (
 // seedControlBackdrop writes benchControlBackdrop jobs across states, kinds,
 // queues and parents, and a job_queues row for each of benchControlQueues
 // queues.
-func seedControlBackdrop(b *testing.B, db *gorm.DB) {
+func seedControlBackdrop(b *testing.B, db Executor) {
 	b.Helper()
 	states := []JobState{StateAvailable, StateScheduled, StateRunning, StateSucceeded, StateDiscarded, StateCancelled}
 	parents := make([]string, 50)
 	for i := range parents {
-		parents[i] = models.NewID()
+		parents[i] = ids.NewID()
 	}
 	rows := make([]jobRow, benchControlBackdrop)
 	for i := range rows {
 		state := states[i%len(states)]
 		parent := parents[i%len(parents)]
 		rows[i] = jobRow{
-			ID: models.NewID(), Kind: fmt.Sprintf("bench.kind.%d", i%10), Queue: fmt.Sprintf("bench-q-%d", i%benchControlQueues),
+			ID: ids.NewID(), Kind: fmt.Sprintf("bench.kind.%d", i%10), Queue: fmt.Sprintf("bench-q-%d", i%benchControlQueues),
 			State: string(state), Priority: 100, MaxAttempts: 3, CreatedAt: ctlNow.Add(-2 * time.Hour),
 			UpdatedAt: ctlNow.Add(-2 * time.Hour), ScheduledAt: ctlNow.Add(-time.Minute), Args: jsonText(`{}`),
 			ParentJobID: &parent,
@@ -60,17 +59,17 @@ func seedControlBackdrop(b *testing.B, db *gorm.DB) {
 			rows[i].FinalizedAt = &fin
 		}
 	}
-	if err := db.CreateInBatches(&rows, 200).Error; err != nil {
+	if err := gormOf(db).CreateInBatches(&rows, 200).Error; err != nil {
 		b.Fatal(err)
 	}
 	for i := range benchControlQueues {
 		row := jobQueueRow{Queue: fmt.Sprintf("bench-q-%d", i), UpdatedAt: ctlNow}
-		if err := db.Create(&row).Error; err != nil {
+		if err := gormOf(db).Create(&row).Error; err != nil {
 			b.Fatal(err)
 		}
 	}
-	if db.Name() == "postgres" {
-		if err := db.Exec(`ANALYZE`).Error; err != nil {
+	if gormOf(db).Name() == "postgres" {
+		if err := gormOf(db).Exec(`ANALYZE`).Error; err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -78,14 +77,14 @@ func seedControlBackdrop(b *testing.B, db *gorm.DB) {
 
 // seedControlJobs writes n jobs of kind in state, under parent when it is set,
 // and returns their ids.
-func seedControlJobs(b *testing.B, db *gorm.DB, n int, kind, parent string, state JobState) []string {
+func seedControlJobs(b *testing.B, db Executor, n int, kind, parent string, state JobState) []string {
 	b.Helper()
-	ids := make([]string, n)
+	jobIDs := make([]string, n)
 	rows := make([]jobRow, n)
 	for i := range rows {
-		ids[i] = models.NewID()
+		jobIDs[i] = ids.NewID()
 		rows[i] = jobRow{
-			ID: ids[i], Kind: kind, Queue: "bench-ctl", State: string(state), Priority: 100, MaxAttempts: 3,
+			ID: jobIDs[i], Kind: kind, Queue: "bench-ctl", State: string(state), Priority: 100, MaxAttempts: 3,
 			CreatedAt: ctlNow.Add(-time.Hour), UpdatedAt: ctlNow.Add(-time.Hour), ScheduledAt: ctlNow.Add(-time.Minute),
 			Args: jsonText(`{}`),
 		}
@@ -97,14 +96,14 @@ func seedControlJobs(b *testing.B, db *gorm.DB, n int, kind, parent string, stat
 			rows[i].FinalizedAt = &fin
 		}
 	}
-	if err := db.CreateInBatches(&rows, 200).Error; err != nil {
+	if err := gormOf(db).CreateInBatches(&rows, 200).Error; err != nil {
 		b.Fatal(err)
 	}
-	return ids
+	return jobIDs
 }
 
 // benchControlCalls runs every control's sub-benchmark on db.
-func benchControlCalls(b *testing.B, db *gorm.DB) {
+func benchControlCalls(b *testing.B, db Executor) {
 	b.Helper()
 	seedControlBackdrop(b, db)
 	ctx := ctlCtx()
@@ -121,7 +120,7 @@ func benchControlCalls(b *testing.B, db *gorm.DB) {
 		one("bench.priority", StateAvailable)
 	toRetry, toForce := one("bench.retry", StateRetryable), one("bench.force", StateDiscarded)
 	toCancel := one("bench.cancel", StateAvailable)
-	cancelParent, holdParent, replayParent := models.NewID(), models.NewID(), models.NewID()
+	cancelParent, holdParent, replayParent := ids.NewID(), ids.NewID(), ids.NewID()
 	seedControlJobs(b, db, benchControlChildren, "bench.child", cancelParent, StateAvailable)
 	seedControlJobs(b, db, benchControlChildren, "bench.hold", holdParent, StateAvailable)
 	seedControlJobs(b, db, benchControlChildren, "bench.replay", replayParent, StateDiscarded)

@@ -11,7 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -36,9 +37,9 @@ func TestSweepAndChildrenStatementCounts(t *testing.T) {
 
 // driverWithOptions is the dialect's Driver for db with opts, the pragma check
 // skipped as driverForTest skips it.
-func driverWithOptions(t *testing.T, db *gorm.DB, opts DriverOpts) Driver {
+func driverWithOptions(t *testing.T, db Executor, opts DriverOpts) Driver {
 	t.Helper()
-	if db.Name() == "postgres" {
+	if gormOf(db).Name() == "postgres" {
 		return NewPostgresDriverWithOptions(execOf(db), opts)
 	}
 	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: opts, SkipPragmaCheck: true})
@@ -49,20 +50,20 @@ func driverWithOptions(t *testing.T, db *gorm.DB, opts DriverOpts) Driver {
 // seedExpiringJob seeds a running job at attempt, of maxAttempts, leased until a
 // minute after now, with its run stub at that attempt, and returns the job as a
 // claim would hand it out and the stub's id.
-func seedExpiringJob(t *testing.T, db *gorm.DB, d Driver, now time.Time, attempt, maxAttempts int) (RawJob, string) {
+func seedExpiringJob(t *testing.T, db Executor, d Driver, now time.Time, attempt, maxAttempts int) (RawJob, string) {
 	t.Helper()
-	token := models.NewID()
+	token := ids.NewID()
 	until := now.Add(time.Minute)
 	row := jobRow{
 		Kind: "sweep.job", State: string(StateRunning), Attempt: attempt, MaxAttempts: maxAttempts,
 		LeaseToken: &token, LeasedUntil: &until, ScheduledAt: now, CreatedAt: now, UpdatedAt: now,
 	}
-	require.NoError(t, db.Create(&row).Error)
+	require.NoError(t, gormOf(db).Create(&row).Error)
 	raw := RawJob{
 		ID: row.ID, Kind: row.Kind, Queue: row.Queue, Args: []byte(`{}`), Attempt: attempt, MaxAttempts: maxAttempts,
 		LeaseToken: token, CreatedAt: now, ScheduledAt: now, Metadata: []byte(`{}`),
 	}
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(context.Background(), runID, raw, now, "", "exec-1"))
 	return raw, runID
 }
@@ -72,7 +73,7 @@ func seedEarlierStub(t *testing.T, d Driver, raw RawJob, attempt int, startedAt 
 	t.Helper()
 	earlier := raw
 	earlier.Attempt = attempt
-	runID := models.NewID()
+	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(context.Background(), runID, earlier, startedAt, "", "exec-0"))
 	return runID
 }
@@ -82,7 +83,7 @@ func seedEarlierStub(t *testing.T, d Driver, raw RawJob, attempt int, startedAt 
 // the continuation all on queue, and returns the parent's id.
 //
 //nolint:revive // ctx-as-second-arg matches the testing.TB-first helper convention
-func declareBarrierOn(t *testing.T, ctx context.Context, d Driver, db *gorm.DB, queue string, n int) string {
+func declareBarrierOn(t *testing.T, ctx context.Context, d Driver, db Executor, queue string, n int) string {
 	t.Helper()
 	parentID, err := Enqueue(ctx, NewClient(execOf(db)), "barrier.parent", []byte(`{}`), InsertOpts{Queue: queue})
 	require.NoError(t, err)
@@ -98,10 +99,10 @@ func declareBarrierOn(t *testing.T, ctx context.Context, d Driver, db *gorm.DB, 
 
 // childIDs returns the ids of parentID's children of kind "child", soft-deleted
 // ones included, in id order.
-func childIDs(t *testing.T, db *gorm.DB, parentID string) []string {
+func childIDs(t *testing.T, db Executor, parentID string) []string {
 	t.Helper()
 	var ids []string
-	require.NoError(t, db.Unscoped().Model(&jobRow{}).Where("parent_job_id = ? AND kind = ?", parentID, "child").
+	require.NoError(t, gormOf(db).Unscoped().Model(&jobRow{}).Where("parent_job_id = ? AND kind = ?", parentID, "child").
 		Order("id").Pluck("id", &ids).Error)
 	return ids
 }
@@ -109,10 +110,10 @@ func childIDs(t *testing.T, db *gorm.DB, parentID string) []string {
 // assertBarrierFired checks that parentID's barrier fired once: one
 // continuation of kind "finalize", keyed to the parent and waiting to run, and
 // the barrier cleared.
-func assertBarrierFired(t *testing.T, db *gorm.DB, parentID string) jobRow {
+func assertBarrierFired(t *testing.T, db Executor, parentID string) jobRow {
 	t.Helper()
 	var conts []jobRow
-	require.NoError(t, db.Where("kind = ? AND parent_job_id = ?", "finalize", parentID).Find(&conts).Error)
+	require.NoError(t, gormOf(db).Where("kind = ? AND parent_job_id = ?", "finalize", parentID).Find(&conts).Error)
 	require.Len(t, conts, 1, "one continuation")
 	cont := conts[0]
 	require.NotNil(t, cont.UniqueKey)
@@ -125,10 +126,10 @@ func assertBarrierFired(t *testing.T, db *gorm.DB, parentID string) jobRow {
 }
 
 // jobColumns reads every column of one jobs row by name, soft-deleted or not.
-func jobColumns(t *testing.T, db *gorm.DB, id string) map[string]any {
+func jobColumns(t *testing.T, db Executor, id string) map[string]any {
 	t.Helper()
 	row := map[string]any{}
-	require.NoError(t, db.Table("jobs").Where("id = ?", id).Take(&row).Error)
+	require.NoError(t, gormOf(db).Table("jobs").Where("id = ?", id).Take(&row).Error)
 	return row
 }
 
@@ -140,8 +141,8 @@ func fixedNowFunc() time.Time { return time.Date(2031, 1, 2, 3, 4, 5, 0, time.UT
 // withNowFunc returns a session of db whose NowFunc reads fixedNowFunc, the
 // source GORM stamped an updated_at a column map left out with. The runtime no
 // longer reads it: the tests that use it prove so.
-func withNowFunc(db *gorm.DB) *gorm.DB {
-	return db.Session(&gorm.Session{NowFunc: fixedNowFunc})
+func withNowFunc(db Executor) Executor {
+	return execOf(gormOf(db).Session(&gorm.Session{NowFunc: fixedNowFunc}))
 }
 
 // assertWallClockStamp checks that at, a stamp the runtime wrote, came from the
@@ -158,7 +159,7 @@ func assertWallClockStamp(t *testing.T, at, before, after time.Time, what string
 // all logged at at.
 func fillRunLog(n int, at time.Time) *runLogBuffer {
 	buf := newRunLogBuffer(context.Background(), RunLogCapture{MaxLines: MaxRunLogLines, MaxBytes: MaxRunLogBytes},
-		models.NewID(), models.NewID())
+		ids.NewID(), ids.NewID())
 	for i := 1; i <= n; i++ {
 		buf.add(slog.LevelInfo, "line "+strconv.Itoa(i), []byte(`{"i":`+strconv.Itoa(i)+`}`), at)
 	}
@@ -166,10 +167,10 @@ func fillRunLog(n int, at time.Time) *runLogBuffer {
 }
 
 // storedRunLog reads every line stored for runID, in sequence order.
-func storedRunLog(t *testing.T, db *gorm.DB, runID string) []jobRunLogRow {
+func storedRunLog(t *testing.T, db Executor, runID string) []jobRunLogRow {
 	t.Helper()
 	var rows []jobRunLogRow
-	require.NoError(t, db.Where("run_id = ?", runID).Order("seq").Find(&rows).Error)
+	require.NoError(t, gormOf(db).Where("run_id = ?", runID).Order("seq").Find(&rows).Error)
 	return rows
 }
 
@@ -254,7 +255,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		now := hotPathClock()
 		crashedBefore, crashedBeforeRun := seedExpiringJob(t, db, d, now, 2, 5)
 		earlier := seedEarlierStub(t, d, crashedBefore, 1, now.Add(-time.Hour))
-		require.NoError(t, db.Model(&jobRunRow{}).Where("id = ?", earlier).
+		require.NoError(t, gormOf(db).Model(&jobRunRow{}).Where("id = ?", earlier).
 			Update("outcome", string(OutcomeCrashed)).Error)
 		last, lastRun := seedExpiringJob(t, db, d, now, 3, 3)
 		fresh, freshRun := seedExpiringJob(t, db, d, now, 1, 5)
@@ -293,7 +294,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		d := driverForTest(t, withNowFunc(db))
 		ctx := context.Background()
 		parentID := declareBarrierOn(t, ctx, d, db, "sweep-barrier", 1)
-		require.NoError(t, db.Model(&jobRow{}).Where("parent_job_id = ?", parentID).Update("max_attempts", 1).Error)
+		require.NoError(t, gormOf(db).Model(&jobRow{}).Where("parent_job_id = ?", parentID).Update("max_attempts", 1).Error)
 		child, childRun := crashAttempt(t, ctx, d, "sweep-barrier")
 		sweepCtx, report := withSweepReport(ctx)
 
@@ -316,7 +317,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		d := driverForTest(t, withNowFunc(db))
 		ctxNow := hotPathClock()
-		ctx := models.WithClock(context.Background(), models.NewFixedClock(ctxNow))
+		ctx := clock.WithClock(context.Background(), clock.NewFixedClock(ctxNow))
 		parentID := declareBarrierOn(t, ctx, d, db, "finalize-barrier", 2)
 
 		finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "finalize-barrier"), Result{}, nil)
@@ -376,7 +377,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		// Re-arm the barrier, as a firing that lost its clear would leave it, and
 		// finish the continuation, the parent's one pending child: its finalize
 		// fires again, and the continuation it builds collides on the parent's key.
-		require.NoError(t, db.Model(&jobRow{}).Where("id = ?", parentID).Updates(map[string]any{
+		require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", parentID).Updates(map[string]any{
 			"barrier_kind": *armed.BarrierKind, "barrier_spec": armed.BarrierSpec,
 		}).Error)
 		cont := claimOneFrom(t, d, ctx, "fire-twice")
@@ -425,7 +426,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		parentID, err := Enqueue(ctx, NewClient(execOf(db)), "follow.parent", []byte(`{}`), InsertOpts{Queue: "follow"})
 		require.NoError(t, err)
 		raw := claimOneFrom(t, d, ctx, "follow")
-		runID := models.NewID()
+		runID := ids.NewID()
 		require.NoError(t, d.InsertRunStub(ctx, runID, raw, time.Now(), "", "exec-1"))
 
 		out, err := d.Finalize(ctx, raw, runID, Result{FollowUps: []FollowUp{
@@ -446,9 +447,9 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		d := driverForTest(t, db)
 		now := hotPathClock()
-		ctx := models.WithClock(context.Background(), models.NewFixedClock(now))
+		ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 		later := now.Add(time.Hour)
-		parentID := models.NewID()
+		parentID := ids.NewID()
 		fu := FollowUp{
 			Kind: "child.seam", Args: map[string]int{"n": 1}, Queue: "seam", Priority: 7, ExecutorClass: "gpu",
 			Tags: []string{"seam"}, UniqueKey: "seam-key", Parent: true, ScheduleAt: &later,
@@ -456,13 +457,13 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		}
 		require.NoError(t, d.InsertChild(ctx, execOf(db), fu, parentID))
 		var child jobRow
-		require.NoError(t, db.Where("unique_key = ?", "seam-key").First(&child).Error)
+		require.NoError(t, gormOf(db).Where("unique_key = ?", "seam-key").First(&child).Error)
 
 		reference, err := buildChildRow(ctx, fu, parentID, parentID, InsertSourceFollowUp, nil, traceContext{})
 		require.NoError(t, err)
 		referenceKey := "seam-reference"
 		reference.UniqueKey = &referenceKey
-		require.NoError(t, db.WithContext(ctx).Create(&reference).Error)
+		require.NoError(t, gormOf(db).WithContext(ctx).Create(&reference).Error)
 
 		got, want := jobColumns(t, db, child.ID), jobColumns(t, db, reference.ID)
 		require.Len(t, got, len(want))
@@ -483,11 +484,11 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		// Inside a caller's transaction the collision is still the database's own
 		// error: on PostgreSQL it aborts the transaction, as GORM's insert did.
 		rollback := errors.New("roll back")
-		err = db.Transaction(func(tx *gorm.DB) error {
+		err = inTx(context.Background(), execOf(db), func(tx Executor) error {
 			require.ErrorIs(t, d.InsertChild(ctx, execOf(tx), fu, parentID), ErrAlreadyEnqueued)
 			var n int64
-			readErr := tx.Model(&jobRow{}).Count(&n).Error
-			if db.Name() == "postgres" {
+			readErr := gormOf(tx).Model(&jobRow{}).Count(&n).Error
+			if gormOf(db).Name() == "postgres" {
 				assert.Error(t, readErr, "a unique violation aborts a PostgreSQL transaction")
 			} else {
 				assert.NoError(t, readErr)
@@ -559,7 +560,7 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 		log.mu.Unlock()
 		return nil
 	}})
-	sqlite := db.Name() == "sqlite"
+	sqlite := gormOf(db).Name() == "sqlite"
 	// runRow is how a finalize writes its run row and finish entry: one
 	// statement on PostgreSQL, two on SQLite.
 	runRow := []string{"WITH"}
@@ -585,7 +586,7 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 	d := driverForTest(t, db)
 	finalize := func(raw RawJob, result Result) {
 		t.Helper()
-		runID := models.NewID()
+		runID := ids.NewID()
 		require.NoError(t, d.InsertRunStub(ctx, runID, raw, time.Now(), "", "exec-1"))
 		log.take()
 		out, err := d.Finalize(ctx, raw, runID, result, nil, time.Now())
@@ -619,7 +620,7 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 
 	barrierFire := []string{"SELECT", "SELECT", "SELECT", "INSERT", "UPDATE"}
 	parentID := declareBarrierOn(t, ctx, d, db, "count-sweep", 1)
-	require.NoError(t, db.Model(&jobRow{}).Where("parent_job_id = ?", parentID).Update("max_attempts", 1).Error)
+	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("parent_job_id = ?", parentID).Update("max_attempts", 1).Error)
 	crashAttempt(t, ctx, d, "count-sweep")
 	log.take()
 	_, err = d.Sweep(ctx, time.Now().Add(2*crashLease))
@@ -663,12 +664,12 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 		"the last child of a barrier: it fires")
 
 	// The single-row child insert, on a pool.
-	require.NoError(t, d.InsertChild(ctx, execOf(db), FollowUp{Kind: "child.seam", UniqueKey: "count-seam"}, models.NewID()))
+	require.NoError(t, d.InsertChild(ctx, execOf(db), FollowUp{Kind: "child.seam", UniqueKey: "count-seam"}, ids.NewID()))
 	assert.Equal(t, []string{"INSERT"}, log.take(), "InsertChild on a pool: one statement")
 
 	// The database limiter.
 	clockCtxAt := func(at time.Time) context.Context {
-		return models.WithClock(context.Background(), models.NewFixedClock(at))
+		return clock.WithClock(context.Background(), clock.NewFixedClock(at))
 	}
 	lim, err := NewDBLimiter(execOf(db), DBLimiterConfig{MaxConcurrent: 4, HoldTTL: time.Minute})
 	require.NoError(t, err)

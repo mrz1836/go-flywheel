@@ -17,7 +17,6 @@ import (
 	"github.com/mrz1836/go-foundation/ctxutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // runLogHeartbeat is the run-log tests' renewal cadence.
@@ -56,7 +55,7 @@ func logging(log func(l *slog.Logger)) *runLogWorker {
 
 // runLogRunner builds a Runner over d that captures at the zero RunLogCapture,
 // renews every runLogHeartbeat, and logs nowhere; tune adjusts the config.
-func runLogRunner(t *testing.T, db *gorm.DB, d Driver, w *runLogWorker, tune func(*RunnerConfig)) *Runner {
+func runLogRunner(t *testing.T, db Executor, d Driver, w *runLogWorker, tune func(*RunnerConfig)) *Runner {
 	t.Helper()
 	reg := NewRegistry()
 	Register[runLogArgs](reg, w)
@@ -80,7 +79,7 @@ func runLogRunner(t *testing.T, db *gorm.DB, d Driver, w *runLogWorker, tune fun
 
 // runLoggingJob inserts one job, with a request id, runs it to completion
 // under a Runner runLogRunner builds, and returns its id and its run's id.
-func runLoggingJob(t *testing.T, db *gorm.DB, d Driver, w *runLogWorker, tune func(*RunnerConfig)) (jobID, runID string) {
+func runLoggingJob(t *testing.T, db Executor, d Driver, w *runLogWorker, tune func(*RunnerConfig)) (jobID, runID string) {
 	t.Helper()
 	ctx := ctxutil.WithRequestID(context.Background(), "req-logs")
 	id, err := Insert(ctx, NewClient(execOf(db)), runLogArgs{}, InsertOpts{})
@@ -93,7 +92,7 @@ func runLoggingJob(t *testing.T, db *gorm.DB, d Driver, w *runLogWorker, tune fu
 }
 
 // runLogLines reads every line of runID, failing the test on an error.
-func runLogLines(t *testing.T, db *gorm.DB, runID string) []RunLogLine {
+func runLogLines(t *testing.T, db Executor, runID string) []RunLogLine {
 	t.Helper()
 	lines, err := ListRunLogs(context.Background(), execOf(db), runID, ListRunLogsParams{})
 	require.NoError(t, err)
@@ -175,7 +174,7 @@ func fiveLines(l *slog.Logger) {
 // and the worker's attributes, never the Runner's; the host's handler receives
 // exactly what it receives without capture; and with capture off nothing is
 // written.
-func runLogsCaptureSuite(t *testing.T, open func(t *testing.T) (*gorm.DB, Driver)) {
+func runLogsCaptureSuite(t *testing.T, open func(t *testing.T) (*testDB, Driver)) {
 	t.Helper()
 
 	t.Run("the lines at or above MinLevel are kept with the worker's attributes", func(t *testing.T) {
@@ -256,7 +255,7 @@ func runLogsCaptureSuite(t *testing.T, open func(t *testing.T) (*gorm.DB, Driver
 		db, d := open(t)
 		runLoggingJob(t, db, d, logging(fiveLines), func(c *RunnerConfig) { c.CaptureLogs = nil })
 		var n int64
-		require.NoError(t, db.Model(&jobRunLogRow{}).Count(&n).Error)
+		require.NoError(t, gormOf(db).Model(&jobRunLogRow{}).Count(&n).Error)
 		assert.Zero(t, n)
 	})
 }
@@ -264,7 +263,7 @@ func runLogsCaptureSuite(t *testing.T, open func(t *testing.T) (*gorm.DB, Driver
 // TestRunLogsCaptureTheWorkersLinesAndAttrs runs the capture suite on SQLite.
 func TestRunLogsCaptureTheWorkersLinesAndAttrs(t *testing.T) {
 	t.Parallel()
-	runLogsCaptureSuite(t, func(t *testing.T) (*gorm.DB, Driver) {
+	runLogsCaptureSuite(t, func(t *testing.T) (*testDB, Driver) {
 		t.Helper()
 		db := newDB(t)
 		return db, NewSQLiteDriver(execOf(db))
@@ -316,7 +315,7 @@ func TestListRunLogsPagesByLevelAndSequence(t *testing.T) {
 		}
 	}
 	rows[0].Level = int64(slog.LevelInfo + 2)
-	require.NoError(t, db.CreateInBatches(rows, 100).Error)
+	require.NoError(t, gormOf(db).CreateInBatches(rows, 100).Error)
 	paged := func(p ListRunLogsParams) []RunLogLine {
 		t.Helper()
 		lines, err := ListRunLogs(ctx, execOf(db), "paged-run", p)
@@ -423,7 +422,7 @@ func TestRunLogsStopAtTheirBoundsWithATruncationLine(t *testing.T) {
 // failRunLogWrites makes the inserts into job_run_logs that fail decides fail,
 // counting each insert statement from 1. It fails them at db's connection pool
 // (hookStatements), so it sees an insert however it was built.
-func failRunLogWrites(t *testing.T, db *gorm.DB, fail func(n int64) bool) {
+func failRunLogWrites(t *testing.T, db Executor, fail func(n int64) bool) {
 	t.Helper()
 	var n atomic.Int64
 	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
@@ -454,14 +453,14 @@ func TestRunLogsAreWrittenByTheHeartbeatAndAfterTheFinalize(t *testing.T) {
 			return Result{}, nil
 		}}
 	}
-	start := func(t *testing.T, db *gorm.DB, w *runLogWorker, tune func(*RunnerConfig)) (string, func()) {
+	start := func(t *testing.T, db Executor, w *runLogWorker, tune func(*RunnerConfig)) (string, func()) {
 		t.Helper()
 		ctx := context.Background()
 		id, err := Insert(ctx, NewClient(execOf(db)), runLogArgs{}, InsertOpts{})
 		require.NoError(t, err)
 		return id, drainInBackground(t, ctx, runLogRunner(t, db, NewSQLiteDriver(execOf(db)), w, tune))
 	}
-	runOf := func(t *testing.T, db *gorm.DB, jobID string) string {
+	runOf := func(t *testing.T, db Executor, jobID string) string {
 		t.Helper()
 		run, ok, err := LatestRun(context.Background(), execOf(db), jobID)
 		require.NoError(t, err)
@@ -521,7 +520,7 @@ func TestRunLogsAreWrittenByTheHeartbeatAndAfterTheFinalize(t *testing.T) {
 		wait()
 
 		var seqs []int64
-		require.NoError(t, db.Model(&jobRunLogRow{}).Where("run_id = ?", runID).Order("seq").Pluck("seq", &seqs).Error)
+		require.NoError(t, gormOf(db).Model(&jobRunLogRow{}).Where("run_id = ?", runID).Order("seq").Pluck("seq", &seqs).Error)
 		require.Len(t, seqs, 701)
 		for i, seq := range seqs {
 			require.EqualValues(t, i+1, seq, "every sequence number once")
