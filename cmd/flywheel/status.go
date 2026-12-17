@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"text/tabwriter"
@@ -30,21 +31,26 @@ var statusStateOrder = []flywheel.JobState{
 }
 
 // statusReport is the combined diagnostic snapshot `flywheel status` renders: the
-// queue-health gauge, the by-state overview, the periodic schedules, and the
-// recent failures. It is the struct emitted verbatim by --json.
+// queue-health gauge, the scheduler's leader, the by-state overview, the
+// periodic schedules, and the recent failures. It is the struct emitted verbatim
+// by --json.
 type statusReport struct {
-	Database  string                  `json:"database"`
-	SampledAt time.Time               `json:"sampled_at"`
-	Health    flywheel.QueueHealth    `json:"health"`
+	Database  string               `json:"database"`
+	SampledAt time.Time            `json:"sampled_at"`
+	Health    flywheel.QueueHealth `json:"health"`
+	// Leader is the scheduler's lease, expired or not; null when no scheduler
+	// has run. `serve` registers no node, so this is where an operator sees
+	// which process leads.
+	Leader    *flywheel.LeaderView    `json:"scheduler_leader"`
 	Overview  flywheel.JobsOverview   `json:"overview"`
 	Schedules []flywheel.PeriodicView `json:"schedules"`
 	Failures  []flywheel.FailureView  `json:"recent_failures"`
 }
 
 // newStatusCmd builds `flywheel status`: a one-glance operator report of queue
-// health (ready / in-flight / lag), per-state counts, active schedules, and the
-// last day's failures — read straight from the database, so it works whether or
-// not a daemon is running.
+// health (ready / in-flight / lag), the scheduler's leader, per-state counts,
+// active schedules, and the last day's failures — read straight from the
+// database, so it works whether or not a daemon is running.
 func newStatusCmd(configPath *string) *cobra.Command {
 	var (
 		asJSON   bool
@@ -118,12 +124,20 @@ func renderStatusOnce(ctx context.Context, w io.Writer, db flywheel.Executor, cf
 }
 
 // gatherStatus reads every status input through db: the queue-health gauge, the
-// by-state overview, the schedules, and the recent failures within the window
-// ending at now.
+// scheduler's lease, the by-state overview, the schedules, and the recent
+// failures within the window ending at now.
 func gatherStatus(ctx context.Context, db flywheel.Executor, cfg *Config, now time.Time) (statusReport, error) {
 	health, err := flywheel.SampleQueueHealth(ctx, db)
 	if err != nil {
 		return statusReport{}, err
+	}
+	var leader *flywheel.LeaderView
+	switch view, err := flywheel.SchedulerLeader(ctx, db); {
+	case errors.Is(err, flywheel.ErrNoLeader):
+	case err != nil:
+		return statusReport{}, err
+	default:
+		leader = &view
 	}
 	overview, err := flywheel.Overview(ctx, db, flywheel.OverviewParams{})
 	if err != nil {
@@ -141,6 +155,7 @@ func gatherStatus(ctx context.Context, db flywheel.Executor, cfg *Config, now ti
 		Database:  dbLabel(cfg),
 		SampledAt: health.SampledAt,
 		Health:    health,
+		Leader:    leader,
 		Overview:  overview,
 		Schedules: schedules,
 		Failures:  failures,
@@ -151,6 +166,7 @@ func gatherStatus(ctx context.Context, db flywheel.Executor, cfg *Config, now ti
 func renderStatusText(w io.Writer, r statusReport) error {
 	_, _ = fmt.Fprintln(w, "flywheel status:")
 	_, _ = fmt.Fprintf(w, "  database:     %s\n", r.Database)
+	_, _ = fmt.Fprintf(w, "  leader:       %s\n", leaderLine(r.Leader, r.SampledAt))
 	_, _ = fmt.Fprintf(w, "  ready:        %d\n", r.Health.Ready)
 	_, _ = fmt.Fprintf(w, "  in-flight:    %d\n", r.Health.InFlight)
 	_, _ = fmt.Fprintf(w, "  scheduled:    %d (not yet due)\n", r.Health.ScheduledAhead)
@@ -195,6 +211,26 @@ func renderStatusText(w io.Writer, r statusReport) error {
 		}
 	}
 	return nil
+}
+
+// leaderLine renders the scheduler's lease at now: who holds it, under which
+// fence, and when it runs out; or, when it has run out or none was taken, that
+// no scheduler leads.
+func leaderLine(l *flywheel.LeaderView, now time.Time) string {
+	switch {
+	case l == nil:
+		return "none (no scheduler has run)"
+	case l.Expired:
+		return fmt.Sprintf("none (the last, %s, fence %d, ended %s ago)",
+			l.ExecutorID, l.Fence, roundedSince(now, l.ExpiresAt))
+	}
+	return fmt.Sprintf("%s, fence %d, expires in %s", l.ExecutorID, l.Fence, roundedSince(l.ExpiresAt, now))
+}
+
+// roundedSince renders later minus earlier to the second, and never below
+// zero: the clocks the two times came from may differ by a little.
+func roundedSince(later, earlier time.Time) time.Duration {
+	return max(later.Sub(earlier), 0).Round(time.Second)
 }
 
 // formatLag renders the oldest-ready lag, or "none" when nothing is waiting.

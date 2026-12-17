@@ -17,27 +17,49 @@ import (
 // migrates the schema, disables the schedules the config no longer names, and
 // runs the runner + scheduler — which applies the config's schedules on start and
 // re-creates any that go missing — until SIGINT/SIGTERM, draining in-flight work
-// on the way out.
+// on the way out. Its role (runtime.role, or --role) runs the runner alone or
+// the scheduler alone instead.
 func newServeCmd(configPath *string) *cobra.Command {
-	return &cobra.Command{
+	var role string
+	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Run the job runtime (runner + scheduler) until interrupted",
-		Args:  cobra.NoArgs,
+		Long: "Run the job runtime until interrupted: a runner that claims and runs jobs, and the scheduler, " +
+			"which fires the schedules and runs the lease sweep and the maintenance.\n\n" +
+			"Schedulers on one database elect a leader that does their work, so several serve processes are " +
+			"safe. --role (or runtime.role) separates the load: runner runs only the runner, scheduler only " +
+			"the scheduler, all (the default) both.",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if role != "" {
+				if err := validateRole("--role", role); err != nil {
+					return err
+				}
+			}
 			cfg, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
 			defer db.close()
+			if role != "" {
+				cfg.Runtime.Role = role
+			}
 			return runServe(cmd.Context(), cfg, db.ex, db.driver)
 		},
 	}
+	cmd.Flags().StringVar(&role, "role", "",
+		"what to run: all (a runner and the scheduler), runner, or scheduler; overrides runtime.role")
+	return cmd
 }
 
 // runServe builds the Node, migrates, disables the schedules the config no longer
 // names, and runs the Node until ctx is cancelled. It is the testable core of the
 // serve command, taking an already-open db so its build, migrate, and
 // orphan-disable error branches can be exercised with an injected executor.
+//
+// Every role migrates. Only a role that runs the scheduler disables the
+// schedules the config no longer names: the schedules are the scheduler's, and
+// a runner's config need not declare them.
 //
 // The Node is built first because building it is what validates the config —
 // the declared schedules included — and it does no I/O: a config serve refuses
@@ -56,14 +78,17 @@ func runServe(ctx context.Context, cfg *Config, db flywheel.Executor, driver fly
 	if err := migrateOnStart(db); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
-	if err := disableOrphanSchedules(ctx, db, cfg); err != nil {
-		return err
+	if cfg.Runtime.runsScheduler() {
+		if err := disableOrphanSchedules(ctx, db, cfg); err != nil {
+			return err
+		}
 	}
 
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	logger.Info("flywheel serve: started",
 		"version", resolveVersion(),
+		"role", cfg.Runtime.Role,
 		"db", dbLabel(cfg),
 		"queues", cfg.Runtime.Queues,
 		"concurrency", cfg.Runtime.Concurrency,
@@ -86,10 +111,11 @@ func validateServeConfig(cfg *Config, db flywheel.Executor, driver flywheel.Driv
 
 // newServeNode builds the daemon's Node from cfg: one runner over the
 // configured queues and the scheduler, with the stats rollup at statsRollup and
-// the config's schedules declared. Construction is where an invalid combination
-// of settings — or a malformed schedule — is refused, so it is separate from
-// runServe's migrate and run to be checked on its own, and doctor builds it too,
-// to refuse what serve would. It does no I/O.
+// the config's schedules declared, or the one of the two its role runs.
+// Construction is where an invalid combination of settings — or a malformed
+// schedule — is refused, so it is separate from runServe's migrate and run to
+// be checked on its own, and doctor builds it too, to refuse what serve would.
+// It does no I/O.
 func newServeNode(
 	cfg *Config, db flywheel.Executor, driver flywheel.Driver, logger *slog.Logger, statsRollup time.Duration,
 ) (*flywheel.Node, error) {
@@ -109,13 +135,16 @@ func newServeNode(
 		})
 	}
 
-	scheduler, err := serveSchedulerConfig(cfg, db, driver, logger, obs, statsRollup)
-	if err != nil {
-		return nil, err
+	var scheduler *flywheel.SchedulerConfig
+	if cfg.Runtime.runsScheduler() {
+		var err error
+		if scheduler, err = serveSchedulerConfig(cfg, db, driver, logger, obs, statsRollup); err != nil {
+			return nil, err
+		}
 	}
-
-	return flywheel.NewNode(flywheel.NodeConfig{
-		Runners: []flywheel.RunnerConfig{{
+	var runners []flywheel.RunnerConfig
+	if cfg.Runtime.runsRunner() {
+		runners = []flywheel.RunnerConfig{{
 			DB:               db,
 			Driver:           driver,
 			Registry:         buildRegistry(cfg),
@@ -127,7 +156,11 @@ func newServeNode(
 			RetryBackoffBase: cfg.Runtime.RetryBackoffBase.Std(),
 			Logger:           logger,
 			Observer:         obs,
-		}},
+		}}
+	}
+
+	return flywheel.NewNode(flywheel.NodeConfig{
+		Runners:   runners,
 		Scheduler: scheduler,
 		Health:    health,
 		Logger:    logger,
