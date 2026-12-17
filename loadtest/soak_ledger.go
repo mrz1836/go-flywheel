@@ -11,7 +11,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"gorm.io/gorm"
 )
 
 // The attempt ledger lives in a schema of its own beside the run's: the same
@@ -34,7 +33,7 @@ func ledgerSchemaFor(run string) string { return run + "_ledger" }
 // end columns. The update touches no indexed column, and the table leaves 30% of
 // each page free, so the update is a heap-only tuple update on the same page:
 // the ledger adds as little write load as it can to the database it measures.
-func createLedger(ctx context.Context, admin *gorm.DB, schema string) error {
+func createLedger(ctx context.Context, admin pgdb, schema string) error {
 	if !validSchemaName(schema) {
 		return fmt.Errorf("loadtest: refusing to create ledger schema %q: %w", schema, ErrInvalidConfig)
 	}
@@ -62,7 +61,7 @@ func createLedger(ctx context.Context, admin *gorm.DB, schema string) error {
 		)`,
 	}
 	for _, stmt := range stmts {
-		if err := admin.WithContext(ctx).Exec(stmt).Error; err != nil {
+		if _, err := admin.ex.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("loadtest: create the attempt ledger: %w", err)
 		}
 	}

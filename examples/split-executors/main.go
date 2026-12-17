@@ -28,6 +28,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -36,9 +37,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	_ "github.com/glebarez/go-sqlite" // the pure-Go SQLite driver, registered as "sqlite"
 	flywheel "github.com/mrz1836/go-flywheel"
-	"gorm.io/gorm"
 )
 
 // The two executor classes this deployment routes between. A class is a
@@ -160,11 +160,7 @@ func main() {
 // host whose application schema shares this database installs the tables from
 // its own loader and calls flywheel.InstallIndexes instead.
 func openDB() (flywheel.Executor, error) {
-	gdb, err := gorm.Open(sqlite.Open(dbFile), &gorm.Config{})
-	if err != nil {
-		return nil, fmt.Errorf("open: %w", err)
-	}
-	sqlDB, err := gdb.DB()
+	sqlDB, err := sql.Open("sqlite", dbFile)
 	if err != nil {
 		return nil, fmt.Errorf("open: %w", err)
 	}

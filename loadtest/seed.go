@@ -10,16 +10,12 @@ import (
 	"math/rand/v2"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	flywheel "github.com/mrz1836/go-flywheel"
-	"gorm.io/datatypes"
-	"gorm.io/gorm"
 )
 
-// bulkBatch is how many rows one CreateInBatches statement carries.
-//
-// PostgreSQL's wire protocol caps a statement at 65535 bound parameters, and a
-// jobs row binds 13 of them, so anything over ~5000 rows per batch fails
-// outright. A thousand keeps a wide margin and is past the point where larger
+// bulkBatch is how many rows one bulk-seed COPY writes, and so how often a
+// bulk seed reports its progress. A thousand is past the point where larger
 // batches stop helping.
 const bulkBatch = 1000
 
@@ -41,41 +37,66 @@ var seedEpoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) //nolint:gochecknogl
 // added — is met head-on by TestSeedBulkMatchesEnqueueRowShape, which inserts
 // one row down each path and diffs every column the database reports.
 //
-// It also bypasses jobRow.BeforeCreate, which is the point: BeforeCreate mints
-// an id and applies the producer defaults, and the bulk path needs to control
-// both. The same test is what proves the bypass reproduces the hook rather than
-// skipping it.
+// It also bypasses the producer, which is the point: the producer mints an id
+// and applies its defaults, and the bulk path needs to control both. The same
+// test is what proves the bypass reproduces the producer's row rather than
+// skipping part of it.
+//
+// The JSON columns hold their text as written: {} for the metadata, the
+// marshaled args, and the tags array.
 type bulkJobRow struct {
-	ID            string         `gorm:"column:id;primaryKey"`
-	CreatedAt     time.Time      `gorm:"column:created_at"`
-	UpdatedAt     time.Time      `gorm:"column:updated_at"`
-	Metadata      datatypes.JSON `gorm:"column:metadata"`
-	Kind          string         `gorm:"column:kind"`
-	Queue         string         `gorm:"column:queue"`
-	Args          datatypes.JSON `gorm:"column:args"`
-	Priority      int            `gorm:"column:priority"`
-	State         string         `gorm:"column:state"`
-	Attempt       int            `gorm:"column:attempt"`
-	MaxAttempts   int            `gorm:"column:max_attempts"`
-	ScheduledAt   time.Time      `gorm:"column:scheduled_at"`
-	ExecutorClass string         `gorm:"column:executor_class"`
-	ParentJobID   *string        `gorm:"column:parent_job_id"`
-	Tags          datatypes.JSON `gorm:"column:tags"`
+	ID            string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	Metadata      []byte
+	Kind          string
+	Queue         string
+	Args          []byte
+	Priority      int
+	State         string
+	Attempt       int
+	MaxAttempts   int
+	ScheduledAt   time.Time
+	ExecutorClass string
+	ParentJobID   *string
+	Tags          []byte
 }
 
-// TableName binds bulkJobRow to the jobs table.
-func (bulkJobRow) TableName() string { return "jobs" }
+// bulkJobColumns are the jobs columns a bulkJobRow fills, in the order its
+// values come in (values). Every other column takes its default.
+//
+//nolint:gochecknoglobals // a fixed column list, not state
+var bulkJobColumns = []string{
+	"id", "created_at", "updated_at", "metadata", "kind", "queue", "args", "priority", "state",
+	"attempt", "max_attempts", "scheduled_at", "executor_class", "parent_job_id", "tags",
+}
+
+// values is the row's values in bulkJobColumns order.
+func (r *bulkJobRow) values() []any {
+	return []any{
+		r.ID, r.CreatedAt, r.UpdatedAt, r.Metadata, r.Kind, r.Queue, r.Args, r.Priority, r.State,
+		r.Attempt, r.MaxAttempts, r.ScheduledAt, r.ExecutorClass, r.ParentJobID, r.Tags,
+	}
+}
+
+// copyJobRows writes rows to the jobs table in one COPY on db's pool: every
+// row lands, or none does.
+func copyJobRows(ctx context.Context, db pgdb, rows []bulkJobRow) error {
+	_, err := db.pool.CopyFrom(ctx, pgx.Identifier{"jobs"}, bulkJobColumns,
+		pgx.CopyFromSlice(len(rows), func(i int) ([]any, error) { return rows[i].values(), nil }))
+	return err
+}
 
 // seedAPI inserts the workload one row at a time through the producer API.
 //
 // It is the seed path for the mixes whose measurement *is* the insert rate. Its
-// row ids come from the runtime's own models.NewID — random-bit UUIDv7, with no
+// row ids come from the runtime's own ids.NewID — random-bit UUIDv7, with no
 // injection seam — so this path's ids are not reproducible across runs even
 // though its workload is. That is a property of the code under measurement, and
 // replacing it with something reproducible would mean measuring something other
 // than what a host runs.
-func seedAPI(ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec, onInsert func()) error {
-	client := flywheel.NewClient(executorOf(db))
+func seedAPI(ctx context.Context, db pgdb, cfg Config, specs []jobSpec, onInsert func()) error {
+	client := flywheel.NewClient(db.ex)
 
 	for i, spec := range specs {
 		if err := ctx.Err(); err != nil {
@@ -110,11 +131,11 @@ func seedTags(cfg Config) []string {
 
 // seedTagsJSON is seedTags as the jobs.tags column stores it: [] when there are
 // none.
-func seedTagsJSON(cfg Config) datatypes.JSON {
+func seedTagsJSON(cfg Config) []byte {
 	if !cfg.seedsTags() {
-		return datatypes.JSON(`[]`)
+		return []byte(`[]`)
 	}
-	return datatypes.JSON(`["loadtest","seeded"]`)
+	return []byte(`["loadtest","seeded"]`)
 }
 
 // seedInsertMany inserts the workload through the real bulk producer API,
@@ -127,7 +148,7 @@ func seedTagsJSON(cfg Config) datatypes.JSON {
 // path, chunk boundaries, ON CONFLICT clause and RETURNING included, at each
 // candidate chunk size.
 func seedInsertMany(
-	ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec, chunkSize int, onInsert func(int),
+	ctx context.Context, db pgdb, cfg Config, specs []jobSpec, chunkSize int, onInsert func(int),
 ) error {
 	return seedInsertManyWith(ctx, db, cfg, specs, chunkSize, seedStampNone, false, onInsert)
 }
@@ -136,7 +157,7 @@ func seedInsertMany(
 // the shape of an idempotent bulk load, whose chunks are the ones a collision can
 // skip rows from.
 func seedInsertManyKeyed(
-	ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec, chunkSize int, onInsert func(int),
+	ctx context.Context, db pgdb, cfg Config, specs []jobSpec, chunkSize int, onInsert func(int),
 ) error {
 	return seedInsertManyWith(ctx, db, cfg, specs, chunkSize, seedStampNone, true, onInsert)
 }
@@ -165,7 +186,7 @@ func (s seedStamp) String() string {
 // seedInsertManyStamped is seedInsertMany with each job stamped as stamp says,
 // so a benchmark can compare the two on one binary.
 func seedInsertManyStamped(
-	ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec, chunkSize int, stamp seedStamp, onInsert func(int),
+	ctx context.Context, db pgdb, cfg Config, specs []jobSpec, chunkSize int, stamp seedStamp, onInsert func(int),
 ) error {
 	return seedInsertManyWith(ctx, db, cfg, specs, chunkSize, stamp, false, onInsert)
 }
@@ -173,16 +194,16 @@ func seedInsertManyStamped(
 // seedInsertManyWith inserts the workload through InsertMany, each job stamped
 // as stamp says and, when keyed, carrying a UniqueKey of its own.
 func seedInsertManyWith(
-	ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec, chunkSize int, stamp seedStamp, keyed bool,
+	ctx context.Context, db pgdb, cfg Config, specs []jobSpec, chunkSize int, stamp seedStamp, keyed bool,
 	onInsert func(int),
 ) error {
-	client := flywheel.NewClient(executorOf(db))
+	client := flywheel.NewClient(db.ex)
 	var (
 		tags     []string
 		metadata map[string]any
 	)
 	if stamp == seedStampHookTagsMetadata {
-		client = flywheel.NewClientWithOptions(executorOf(db), flywheel.ClientOpts{
+		client = flywheel.NewClientWithOptions(db.ex, flywheel.ClientOpts{
 			InsertHook: func(_ context.Context, in flywheel.InsertInfo) map[string]any {
 				return map[string]any{"enqueued_by": "loadtest", "via": string(in.Source), "host": "bench"}
 			},
@@ -233,33 +254,33 @@ func seedInsertManyWith(
 // The rows are written server-side from generate_series rather than through the
 // bulk path: this is fixture, not workload, it is never claimed, and its insert
 // rate is not part of any number the run reports.
-func seedTerminal(ctx context.Context, db *gorm.DB, cfg Config, count int, age time.Duration) error {
+func seedTerminal(ctx context.Context, db pgdb, cfg Config, count int, age time.Duration) error {
 	if count <= 0 {
 		return nil
 	}
 	finalized := time.Now().UTC().Add(-age)
 
-	if err := db.WithContext(ctx).Exec(
+	if _, err := db.ex.Exec(ctx,
 		`
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority,
 		                  state, attempt, max_attempts, scheduled_at, finalized_at,
 		                  executor_class, tags)
-		SELECT 'lt-terminal-' || g, ?, ?, '{}'::jsonb, ?, ?, '{}'::jsonb, 100,
-		       'succeeded', 1, 25, ?, ?, ?, '[]'::jsonb
-		FROM generate_series(0, ?) AS g`,
+		SELECT 'lt-terminal-' || g, $1, $2, '{}'::jsonb, $3, $4, '{}'::jsonb, 100,
+		       'succeeded', 1, 25, $5, $6, $7, '[]'::jsonb
+		FROM generate_series(0, $8) AS g`,
 		finalized, finalized, loadKind, cfg.Queue, finalized, finalized, cfg.ExecutorClass, count-1,
-	).Error; err != nil {
+	); err != nil {
 		return fmt.Errorf("loadtest: seed terminal jobs: %w", err)
 	}
 
-	if err := db.WithContext(ctx).Exec(
+	if _, err := db.ex.Exec(ctx,
 		`
 		INSERT INTO job_runs (id, job_id, attempt, executor_class, executor_id, started_at,
 		                      finished_at, outcome, enqueued_children, created_at)
-		SELECT 'lt-trun-' || g, 'lt-terminal-' || g, 1, ?, 'seed', ?, ?, 'success', 0, ?
-		FROM generate_series(0, ?) AS g`,
+		SELECT 'lt-trun-' || g, 'lt-terminal-' || g, 1, $1, 'seed', $2, $3, 'success', 0, $4
+		FROM generate_series(0, $5) AS g`,
 		cfg.ExecutorClass, finalized, finalized, finalized, count-1,
-	).Error; err != nil {
+	); err != nil {
 		return fmt.Errorf("loadtest: seed terminal runs: %w", err)
 	}
 	return nil
@@ -277,7 +298,7 @@ func seedTerminal(ctx context.Context, db *gorm.DB, cfg Config, count int, age t
 // would scatter inserts across the whole index and produce page-split behavior
 // no production database sees, which would corrupt every storage number in the
 // report.
-func seedBulk(ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec, parentID string, onInsert func(int)) error {
+func seedBulk(ctx context.Context, db pgdb, cfg Config, specs []jobSpec, parentID string, onInsert func(int)) error {
 	return seedBulkFrom(ctx, db, cfg, specs, 0, parentID, onInsert)
 }
 
@@ -304,7 +325,7 @@ func maxAttemptsFor(cfg Config) int {
 // generation 0 is exactly what seedBulk always produced, so a run that seeds
 // once is byte-identical to before.
 func seedBulkFrom(
-	ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec, generation int, parentID string, onInsert func(int),
+	ctx context.Context, db pgdb, cfg Config, specs []jobSpec, generation int, parentID string, onInsert func(int),
 ) error {
 	ids := rand.New(rand.NewPCG( //nolint:gosec // reproducibility, not security
 		uint64(cfg.Seed), streamID+uint64(generation), //nolint:gosec // a non-negative counter
@@ -333,10 +354,10 @@ func seedBulkFrom(
 			ID:            newMonotoneID(at, ids),
 			CreatedAt:     at,
 			UpdatedAt:     at,
-			Metadata:      datatypes.JSON(`{}`),
+			Metadata:      []byte(`{}`),
 			Kind:          loadKind,
 			Queue:         cfg.Queue,
-			Args:          datatypes.JSON(payload),
+			Args:          payload,
 			Priority:      spec.Priority,
 			State:         string(flywheel.StateAvailable),
 			Attempt:       0,
@@ -354,7 +375,7 @@ func seedBulkFrom(
 		}
 		end := min(start+bulkBatch, len(rows))
 		batch := rows[start:end]
-		if err := db.WithContext(ctx).CreateInBatches(batch, bulkBatch).Error; err != nil {
+		if err := copyJobRows(ctx, db, batch); err != nil {
 			return fmt.Errorf("loadtest: bulk seed rows %d-%d: %w", start, end, err)
 		}
 		onInsert(len(batch))
@@ -382,7 +403,7 @@ const fairnessPriorityBase = 100
 // rows itself rather than threading two more parameters through seedBulkFrom. The
 // generated specs still supply the work duration and the realistic row width, so
 // the fairness rows are as wide as every other mix's.
-func seedFairness(ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec, onInsert func(int)) error {
+func seedFairness(ctx context.Context, db pgdb, cfg Config, specs []jobSpec, onInsert func(int)) error {
 	children := childCount(cfg)
 	banding := cfg.Fairness == FairnessRoundRobinParent
 
@@ -406,10 +427,10 @@ func seedFairness(ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec,
 			ID:            fmt.Sprintf("lt-fair-%d", i),
 			CreatedAt:     at,
 			UpdatedAt:     at,
-			Metadata:      datatypes.JSON(`{}`),
+			Metadata:      []byte(`{}`),
 			Kind:          loadKind,
 			Queue:         cfg.Queue,
-			Args:          datatypes.JSON(payload),
+			Args:          payload,
 			Priority:      priority,
 			State:         string(flywheel.StateAvailable),
 			Attempt:       0,
@@ -426,7 +447,7 @@ func seedFairness(ctx context.Context, db *gorm.DB, cfg Config, specs []jobSpec,
 			return fmt.Errorf("loadtest: fairness seed interrupted after %d jobs: %w", start, err)
 		}
 		end := min(start+bulkBatch, len(rows))
-		if err := db.WithContext(ctx).CreateInBatches(rows[start:end], bulkBatch).Error; err != nil {
+		if err := copyJobRows(ctx, db, rows[start:end]); err != nil {
 			return fmt.Errorf("loadtest: fairness seed rows %d-%d: %w", start, end, err)
 		}
 		onInsert(end - start)

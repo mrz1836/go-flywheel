@@ -13,7 +13,6 @@ import (
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/spf13/cobra"
-	"gorm.io/gorm"
 )
 
 // newJobsCmd builds the `flywheel jobs` command group: ls, count, running,
@@ -122,13 +121,13 @@ func newJobsLsCmd(configPath *string) *cobra.Command {
 			}
 			q.Sort, q.Cursor, q.Limit = flywheel.JobSort(sortBy), cursor, limit
 
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
-			page, err := flywheel.QueryJobs(cmd.Context(), executorOf(db), q)
+			page, err := flywheel.QueryJobs(cmd.Context(), db.ex, q)
 			if err != nil {
 				return err
 			}
@@ -177,13 +176,13 @@ func newJobsCountCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
-			n, err := flywheel.CountJobsWithOptions(cmd.Context(), executorOf(db), q, flywheel.CountOpts{Cap: countCap})
+			n, err := flywheel.CountJobsWithOptions(cmd.Context(), db.ex, q, flywheel.CountOpts{Cap: countCap})
 			if err != nil {
 				return err
 			}
@@ -214,12 +213,12 @@ func newJobsRunningCmd(configPath *string) *cobra.Command {
 		Short: "List running jobs, longest-running first, flagging any far slower than their kind's baseline",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
-			return runJobsRunning(cmd.Context(), cmd.OutOrStdout(), db, flywheel.ListRunningParams{
+			defer db.close()
+			return runJobsRunning(cmd.Context(), cmd.OutOrStdout(), db.ex, flywheel.ListRunningParams{
 				Kind: kind, Queue: queue, Limit: limit, WithBaseline: true,
 			}, asJSON)
 		},
@@ -233,8 +232,8 @@ func newJobsRunningCmd(configPath *string) *cobra.Command {
 
 // runJobsRunning reads the running jobs through db and writes them to w, as JSON
 // or a table. It is the testable core of `jobs running`.
-func runJobsRunning(ctx context.Context, w io.Writer, db *gorm.DB, p flywheel.ListRunningParams, asJSON bool) error {
-	running, err := flywheel.ListRunning(ctx, executorOf(db), p)
+func runJobsRunning(ctx context.Context, w io.Writer, db flywheel.Executor, p flywheel.ListRunningParams, asJSON bool) error {
+	running, err := flywheel.ListRunning(ctx, db, p)
 	if err != nil {
 		return err
 	}
@@ -282,18 +281,18 @@ func newJobsInspectCmd(configPath *string) *cobra.Command {
 		Short: "Show a job in full and its run history",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
 			ctx := cmd.Context()
-			job, err := flywheel.GetJobWithOptions(ctx, executorOf(db), args[0], flywheel.GetJobOpts{MaxArgsBytes: maxArgsBytes})
+			job, err := flywheel.GetJobWithOptions(ctx, db.ex, args[0], flywheel.GetJobOpts{MaxArgsBytes: maxArgsBytes})
 			if err != nil {
 				return err
 			}
-			runs, err := flywheel.ListRuns(ctx, executorOf(db), args[0], flywheel.ListRunsParams{Limit: 50})
+			runs, err := flywheel.ListRuns(ctx, db.ex, args[0], flywheel.ListRunsParams{Limit: 50})
 			if err != nil {
 				return err
 			}
@@ -321,13 +320,13 @@ func newJobsTreeCmd(configPath *string) *cobra.Command {
 		Short: "Show a job and its descendants, newest child first",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
-			res, err := flywheel.JobTree(cmd.Context(), executorOf(db), args[0], flywheel.JobTreeParams{MaxDepth: depth, MaxNodes: nodes})
+			res, err := flywheel.JobTree(cmd.Context(), db.ex, args[0], flywheel.JobTreeParams{MaxDepth: depth, MaxNodes: nodes})
 			if err != nil {
 				return err
 			}
@@ -373,13 +372,13 @@ control made to it, with when it ran (UTC), what it did, who ran it, through
 which source, and the reason they gave. The history outlives the job.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
-			page, err := flywheel.ListAudit(cmd.Context(), executorOf(db), flywheel.ListAuditParams{
+			page, err := flywheel.ListAudit(cmd.Context(), db.ex, flywheel.ListAuditParams{
 				TargetType: flywheel.AuditTargetJob, TargetID: args[0], Cursor: cursor, Limit: limit,
 			})
 			if err != nil {
@@ -437,13 +436,13 @@ sequence number printed.`,
 				}
 				p.MinLevel = &floor
 			}
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
-			lines, err := flywheel.ListRunLogs(cmd.Context(), executorOf(db), args[0], p)
+			lines, err := flywheel.ListRunLogs(cmd.Context(), db.ex, args[0], p)
 			if err != nil {
 				return err
 			}
@@ -613,12 +612,12 @@ func addReasonFlag(cmd *cobra.Command, reason *string) {
 func mutateJob(
 	cmd *cobra.Command, configPath, id, reason string, mutate func(context.Context, flywheel.Executor, string) error, verb string,
 ) error {
-	_, db, _, err := loadAndOpen(configPath)
+	_, db, err := loadAndOpen(configPath)
 	if err != nil {
 		return err
 	}
-	defer closeDB(db)
-	if err := mutate(flywheel.WithActor(cmd.Context(), operatorActor(reason)), executorOf(db), id); err != nil {
+	defer db.close()
+	if err := mutate(flywheel.WithActor(cmd.Context(), operatorActor(reason)), db.ex, id); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", verb, id)

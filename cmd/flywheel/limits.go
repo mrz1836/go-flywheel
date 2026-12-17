@@ -25,13 +25,13 @@ func newLimitsCmd(configPath *string) *cobra.Command {
 			"it at runtime (MAX-CONCURRENT, RATE, BURST; - where none is set).",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
-			infos, err := flywheel.ListLimiters(cmd.Context(), executorOf(db))
+			infos, err := flywheel.ListLimiters(cmd.Context(), db.ex)
 			if err != nil {
 				return err
 			}
@@ -94,12 +94,12 @@ func newLimitsSetCmd(configPath *string) *cobra.Command {
 				parsed[name] = n
 			}
 
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
-			infos, err := flywheel.ListLimiters(cmd.Context(), executorOf(db))
+			defer db.close()
+			infos, err := flywheel.ListLimiters(cmd.Context(), db.ex)
 			if err != nil {
 				return err
 			}
@@ -121,7 +121,7 @@ func newLimitsSetCmd(configPath *string) *cobra.Command {
 				}
 			}
 			if err := flywheel.SetLimiterBudget(
-				flywheel.WithActor(cmd.Context(), operatorActor(reason)), executorOf(db), resource, budget,
+				flywheel.WithActor(cmd.Context(), operatorActor(reason)), db.ex, resource, budget,
 			); err != nil {
 				return err
 			}

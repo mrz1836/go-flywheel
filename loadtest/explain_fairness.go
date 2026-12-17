@@ -181,9 +181,6 @@ func ExplainFairness(ctx context.Context, cfg ExplainConfig) (FairnessExplainRep
 		return report, fmt.Errorf("loadtest: open admin pool: %w", err)
 	}
 	defer closePool(admin)
-	if admin.Name() != "postgres" {
-		return report, fmt.Errorf("loadtest: target dialect is %q: %w", admin.Name(), ErrUnsupportedDialect)
-	}
 
 	schema := newSchemaName()
 	report.Schema = schema
@@ -204,7 +201,7 @@ func ExplainFairness(ctx context.Context, cfg ExplainConfig) (FairnessExplainRep
 	if err = seedClaimable(ctx, db, cfg, queues, classes); err != nil {
 		return report, err
 	}
-	if err = db.WithContext(ctx).Exec(`ANALYZE jobs`).Error; err != nil {
+	if _, err = db.ex.Exec(ctx, `ANALYZE jobs`); err != nil {
 		return report, fmt.Errorf("loadtest: analyze jobs: %w", err)
 	}
 	report.Server = scalarString(ctx, db, `SELECT version()`)

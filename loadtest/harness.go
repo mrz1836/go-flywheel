@@ -6,17 +6,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/observers"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
+	"github.com/mrz1836/go-flywheel/pgxexec"
 )
 
 // Harness is one provisioned run: an isolated schema, three connection pools,
@@ -41,20 +41,20 @@ type Harness struct {
 
 	// admin owns CREATE SCHEMA and DROP SCHEMA and is bound to the raw DSN, so
 	// teardown does not depend on the schema it is dropping still resolving.
-	admin *gorm.DB
+	admin pgdb
 	// work is the runners' pool, schema-scoped.
-	work *gorm.DB
+	work pgdb
 	// probe is a single schema-scoped connection for the sampler and the
 	// authoritative completion check. It is separate so sampling never queues
 	// behind the run it is measuring — and, once faults exist, so a fault that
 	// gates the work pool leaves the harness able to see through it.
-	probe *gorm.DB
+	probe pgdb
 	// sched is the scheduler's pool, schema-scoped, sized to its activity count
 	// so a maintenance pass never queues behind the runners it is measuring.
-	sched *gorm.DB
+	sched pgdb
 	// limiterDB is the shared DBLimiter's own pool, opened only for -limiter db so
-	// its Acquire never queues behind the work pool. Nil otherwise.
-	limiterDB *gorm.DB
+	// its Acquire never queues behind the work pool. The zero pgdb otherwise.
+	limiterDB pgdb
 
 	// limiter is the pre-claim gate every runner shares, nil on an ungated run. One
 	// instance keys per resource, so sharing it is what makes the whole run's claim
@@ -318,23 +318,18 @@ func newHarness(ctx context.Context, cfg Config) (*Harness, error) {
 	if h.admin, err = openPool(cfg.DSN, 2); err != nil {
 		return nil, fmt.Errorf("loadtest: open admin pool: %w", err)
 	}
-	if h.admin.Name() != "postgres" {
-		return h, fmt.Errorf("loadtest: target dialect is %q: %w", h.admin.Name(), ErrUnsupportedDialect)
-	}
 	if err = createSchema(ctx, h.admin, h.schema); err != nil {
 		return h, err
 	}
 
 	scoped := withSearchPath(cfg.DSN, h.schema)
 
-	// The work pool is sized to the run's declared in-flight capacity, and its
-	// idle count is pinned to its open count. database/sql defaults MaxIdleConns
-	// to 2, so a 32-connection pool would close and reopen 30 TCP connections
-	// per burst and the measurement would be dominated by connection setup —
-	// which production, with a long-lived pool, never pays.
+	// The work pool is sized to the run's declared in-flight capacity, and keeps
+	// every connection it opens (openPool), so a burst never pays for connection
+	// setup that production, with a long-lived pool, never pays.
 	//
 	// A soak's runners live in its worker processes, so its work pool only
-	// carries the producers' single inserts and the drain check, and its
+	// carries the producers' count of active jobs and the drain, and its
 	// connections are named, so faults can find them and the sampler can leave
 	// them out.
 	workConns := cfg.Runners * (cfg.Workers + 1)
@@ -386,7 +381,7 @@ func newHarness(ctx context.Context, cfg Config) (*Harness, error) {
 		h.fairness = &fairnessRecorder{}
 	}
 
-	h.inner = flywheel.NewPostgresDriverWithOptions(executorOf(h.work), workDriverOpts(cfg))
+	h.inner = flywheel.NewPostgresDriverWithOptions(h.work.ex, workDriverOpts(cfg))
 	h.timings = newTimings(cfg.Runners)
 	h.registry = flywheel.NewRegistry()
 	// The worker carries the seed and fail fraction so a runtime-fanned child's
@@ -461,7 +456,7 @@ func (h *Harness) buildLimiter(scopedDSN string) error {
 		if h.cfg.MaxConcurrent > 0 {
 			holdTTL = leaseFor(h.cfg) * 4 // comfortably longer than any job, per HoldTTL's rule
 		}
-		lim, err := flywheel.NewDBLimiter(executorOf(db), flywheel.DBLimiterConfig{
+		lim, err := flywheel.NewDBLimiter(db.ex, flywheel.DBLimiterConfig{
 			Rate: h.cfg.Rate, Interval: time.Second, Burst: h.cfg.Burst,
 			MaxConcurrent: h.cfg.MaxConcurrent, HoldTTL: holdTTL,
 		})
@@ -493,91 +488,95 @@ const outageLease = time.Hour
 // batch promptly, which is what keeps the compressed run to seconds.
 const outagePollBackoff = 10 * time.Millisecond
 
-// openPool opens one gorm connection pool with a fixed size.
-func openPool(dsn string, maxOpen int) (*gorm.DB, error) {
-	if maxOpen < 1 {
-		maxOpen = 1
-	}
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-		// The harness measures the runtime, so it must not add work the runtime
-		// would not do. Skipping the default transaction is what a tuned host
-		// does; leaving it on would put a BEGIN/COMMIT around every single-row
-		// insert and the seeded throughput would be the harness's, not the
-		// runtime's.
-		SkipDefaultTransaction: true,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("loadtest: open %d-connection pool: %w", maxOpen, err)
-	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		return nil, fmt.Errorf("loadtest: resolve sql.DB: %w", err)
-	}
-	sqlDB.SetMaxOpenConns(maxOpen)
-	sqlDB.SetMaxIdleConns(maxOpen)
-	sqlDB.SetConnMaxLifetime(0)
-	return db, nil
+// pgdb is one pgx connection pool and the executor over it. The runtime, and
+// every statement the harness sends, runs on the executor, wrapped once when
+// the pool opens; the pool itself is there for what an executor does not
+// offer: CopyFrom, the pool's statistics, and Close. The zero pgdb is no pool.
+type pgdb struct {
+	pool *pgxpool.Pool
+	ex   flywheel.Executor
 }
 
-// executorOf adapts a GORM handle to the executor the library takes: the
-// handle's own connection pool, or the transaction it is in.
-func executorOf(db *gorm.DB) flywheel.Executor {
-	dialect := flywheel.DialectPostgres
-	if db.Name() == "sqlite" {
-		dialect = flywheel.DialectSQLite
-	}
-	ex := flywheel.WrapSQL(db.Statement.ConnPool, flywheel.WithDialect(dialect))
-	if b, ok := db.Statement.ConnPool.(gorm.ConnPoolBeginner); ok {
-		return &gormPool{Executor: ex, beginner: b, dialect: dialect}
-	}
-	return ex
-}
+// pingTimeout bounds a new pool's first contact with the database.
+const pingTimeout = 30 * time.Second
 
-// gormPool is the executor over a GORM connection pool that begins its
-// transactions the way GORM asks rather than the way database/sql does, such
-// as one that records or hooks each statement. WrapSQL runs its statements but
-// cannot begin a transaction on it, so gormPool begins one through the pool,
-// and that transaction's statements pass through the pool's wrapper too.
-type gormPool struct {
-	flywheel.Executor
-
-	beginner gorm.ConnPoolBeginner
-	dialect  flywheel.Dialect
-}
-
-// Dialect implements flywheel.DialectProvider.
-func (p *gormPool) Dialect() flywheel.Dialect { return p.dialect }
-
-// Begin implements flywheel.Beginner.
-func (p *gormPool) Begin(ctx context.Context) (flywheel.TxExecutor, error) {
-	conn, err := p.beginner.BeginTx(ctx, nil)
+// openPool opens one pgx connection pool of at most maxOpen connections, and
+// at least one, and checks that it reaches the database.
+//
+// A connection, once open, lives as long as the pool: the pool neither retires
+// one by age nor closes an idle one. A pool that did would reopen connections
+// between bursts and put connection setup inside the measurement.
+func openPool(dsn string, maxOpen int) (pgdb, error) {
+	maxOpen = max(maxOpen, 1)
+	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		return nil, err
+		return pgdb{}, fmt.Errorf("loadtest: parse a pool DSN: %w", err)
 	}
-	tx, ok := conn.(gorm.TxCommitter)
+	cfg.MaxConns = int32(min(maxOpen, math.MaxInt32)) //nolint:gosec // bounded by the min
+	cfg.MaxConnLifetime = 0
+	cfg.MaxConnIdleTime = math.MaxInt64
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		return pgdb{}, fmt.Errorf("loadtest: open %d-connection pool: %w", maxOpen, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
+	defer cancel()
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return pgdb{}, fmt.Errorf("loadtest: open %d-connection pool: %w", maxOpen, err)
+	}
+	return pgdb{pool: pool, ex: pgxexec.Wrap(pool)}, nil
+}
+
+// closePool closes a pool's connections; the zero pgdb has none. It returns
+// nothing to fail on: it runs on teardown paths where the measurement is
+// already taken, and failing a completed run because a socket closed late would
+// throw away the artifact.
+func closePool(db pgdb) {
+	if db.pool != nil {
+		db.pool.Close()
+	}
+}
+
+// beginTx begins a transaction on ex, which must be a pool.
+func beginTx(ctx context.Context, ex flywheel.Executor) (flywheel.TxExecutor, error) {
+	b, ok := ex.(flywheel.Beginner)
 	if !ok {
-		return nil, gorm.ErrInvalidTransaction
+		return nil, errCannotBegin
 	}
-	return &gormTx{Executor: flywheel.WrapSQL(conn, flywheel.WithDialect(p.dialect)), tx: tx, dialect: p.dialect}, nil
+	return b.Begin(ctx)
 }
 
-// gormTx is a transaction a gormPool began.
-type gormTx struct {
-	flywheel.Executor
-
-	tx      gorm.TxCommitter
-	dialect flywheel.Dialect
+// queryEach runs query on ex, hands each row it returns to scan, and closes
+// the rows.
+func queryEach(ctx context.Context, ex flywheel.Executor, query string, args []any, scan func(flywheel.Rows) error) error {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		if err := scan(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
-// Dialect implements flywheel.DialectProvider.
-func (t *gormTx) Dialect() flywheel.Dialect { return t.dialect }
-
-// Commit implements flywheel.TxExecutor.
-func (t *gormTx) Commit(context.Context) error { return t.tx.Commit() }
-
-// Rollback implements flywheel.TxExecutor.
-func (t *gormTx) Rollback(context.Context) error { return t.tx.Rollback() }
+// queryStrings runs query, whose rows are one text column, on ex and returns
+// the column's values in order.
+func queryStrings(ctx context.Context, ex flywheel.Executor, query string, args ...any) ([]string, error) {
+	var out []string
+	err := queryEach(ctx, ex, query, args, func(rows flywheel.Rows) error {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return err
+		}
+		out = append(out, s)
+		return nil
+	})
+	return out, err
+}
 
 // Runners reports how many runner loops the run is driving with. It is a method
 // rather than an exported field so a fault cannot reach past it into the slice.
@@ -599,7 +598,7 @@ func (h *Harness) startMetricsServer(addr string) error {
 	h.metricsObs = observers.NewMetrics(h.metricsRec)
 
 	sample := func(ctx context.Context) (flywheel.QueueHealth, error) {
-		return flywheel.SampleQueueHealth(ctx, executorOf(h.probe))
+		return flywheel.SampleQueueHealth(ctx, h.probe.ex)
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", observers.MetricsHandler(h.metricsRec, sample))
@@ -659,22 +658,15 @@ func (h *Harness) Close(ctx context.Context) error {
 
 	h.stopRunners()
 
-	for _, db := range []*gorm.DB{h.work, h.probe, h.sched, h.limiterDB} {
-		if db == nil {
-			continue
-		}
-		if sqlDB, err := db.DB(); err == nil {
-			fail(sqlDB.Close())
-		}
+	for _, db := range []pgdb{h.work, h.probe, h.sched, h.limiterDB} {
+		closePool(db)
 	}
 
-	if h.admin != nil {
+	if h.admin.pool != nil {
 		if h.schema != "" && !h.keepSchema {
 			fail(retryDrop(ctx, func(c context.Context) error { return dropSchema(c, h.admin, h.schema) }))
 		}
-		if sqlDB, err := h.admin.DB(); err == nil {
-			fail(sqlDB.Close())
-		}
+		closePool(h.admin)
 	}
 	return firstErr
 }
@@ -711,7 +703,7 @@ func (h *Harness) startRunners(ctx context.Context) error {
 
 	for i := range h.cfg.Runners {
 		runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
-			DB: executorOf(h.work),
+			DB: h.work.ex,
 			// Runner i writes histogram shard i and sits behind gate i. Both
 			// bindings happen here, once, so the hot path never selects either.
 			// The chain is gateDriver -> timingDriver -> the real driver: gating
@@ -771,7 +763,7 @@ func (h *Harness) startRunners(ctx context.Context) error {
 	sweepCtx, cancelSweep := context.WithCancel(ctx)
 	h.cancelSweeper = cancelSweep
 
-	inner := flywheel.NewPostgresDriverWithOptions(executorOf(h.sched), flywheel.DriverOpts{
+	inner := flywheel.NewPostgresDriverWithOptions(h.sched.ex, flywheel.DriverOpts{
 		SweepBatchSize: h.cfg.SweepBatchSize,
 		// The chaos scenarios kill runners and expect the next sweep to reclaim
 		// their jobs as soon as the lease runs out, so the grace is off here.
@@ -780,8 +772,8 @@ func (h *Harness) startRunners(ctx context.Context) error {
 	sweeper := newTimingDriver(inner, h.timings, h.cfg.Runners).
 		countingReclaims(&h.prog.reclaimed)
 	scheduler, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
-		DB:     executorOf(h.sched),
-		Client: flywheel.NewClient(executorOf(h.sched)),
+		DB:     h.sched.ex,
+		Client: flywheel.NewClient(h.sched.ex),
 		Driver: sweeper,
 		// The same MetricsObserver the runners hold, so the sweep's duration lands
 		// in the one recorder /metrics renders. Nil (no-op) when /metrics is off.
@@ -862,14 +854,14 @@ func leaseFor(cfg Config) time.Duration {
 // and there should not be: it is a failure to be simulated, not an operation the
 // runtime offers.
 func (h *Harness) expireLeases(ctx context.Context) (int64, error) {
-	res := h.probe.WithContext(ctx).Exec(
-		`UPDATE jobs SET leased_until = ? WHERE state = 'running' AND leased_until IS NOT NULL`,
+	n, err := h.probe.ex.Exec(ctx,
+		`UPDATE jobs SET leased_until = $1 WHERE state = 'running' AND leased_until IS NOT NULL`,
 		time.Now().Add(-time.Hour),
 	)
-	if res.Error != nil {
-		return 0, fmt.Errorf("loadtest: expire leases: %w", res.Error)
+	if err != nil {
+		return 0, fmt.Errorf("loadtest: expire leases: %w", err)
 	}
-	return res.RowsAffected, nil
+	return n, nil
 }
 
 // reclaimExpired runs one sweep on the undecorated driver and counts it toward
@@ -974,23 +966,23 @@ func (h *Harness) advanceClockOnce(ctx context.Context) (done bool, err error) {
 		MinAt      *time.Time
 		MaxAt      *time.Time
 	}
-	if err := h.probe.WithContext(ctx).Raw(`
+	if err := h.probe.ex.QueryRow(ctx, `
 		SELECT
 		  count(*) FILTER (
 		    WHERE state = 'running'
-		       OR (state IN ('available','retryable','scheduled') AND scheduled_at <= ?)
+		       OR (state IN ('available','retryable','scheduled') AND scheduled_at <= $1)
 		  ) AS actionable,
 		  count(*) FILTER (
-		    WHERE state IN ('available','retryable','scheduled') AND scheduled_at > ?
+		    WHERE state IN ('available','retryable','scheduled') AND scheduled_at > $1
 		  ) AS pending,
 		  min(scheduled_at) FILTER (
-		    WHERE state IN ('available','retryable','scheduled') AND scheduled_at > ?
+		    WHERE state IN ('available','retryable','scheduled') AND scheduled_at > $1
 		  ) AS min_at,
 		  max(scheduled_at) FILTER (
-		    WHERE state IN ('available','retryable','scheduled') AND scheduled_at > ?
+		    WHERE state IN ('available','retryable','scheduled') AND scheduled_at > $1
 		  ) AS max_at
-		FROM jobs`, now, now, now, now,
-	).Scan(&row).Error; err != nil {
+		FROM jobs`, now,
+	).Scan(&row.Actionable, &row.Pending, &row.MinAt, &row.MaxAt); err != nil {
 		return false, fmt.Errorf("loadtest: advance clock: %w", err)
 	}
 

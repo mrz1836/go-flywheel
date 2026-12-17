@@ -28,6 +28,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -41,10 +42,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	_ "github.com/glebarez/go-sqlite" // the pure-Go SQLite driver, registered as "sqlite"
+	"github.com/jackc/pgx/v5/pgxpool"
 	flywheel "github.com/mrz1836/go-flywheel"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-flywheel/pgxexec"
 )
 
 func main() {
@@ -54,7 +55,7 @@ func main() {
 	flag.Parse()
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
-	db, err := open(*dialect, *dsn)
+	db, err := open(context.Background(), *dialect, *dsn)
 	if err != nil {
 		logger.Error("open database", "error", err)
 		os.Exit(1)
@@ -76,34 +77,32 @@ func main() {
 	}
 }
 
-// open connects to the database a flywheel deployment writes.
-func open(dialect, dsn string) (*gorm.DB, error) {
+// open connects to the database a flywheel deployment writes: SQLite through
+// database/sql, PostgreSQL through a pgx pool.
+func open(ctx context.Context, dialect, dsn string) (flywheel.Executor, error) {
 	switch dialect {
 	case "sqlite":
-		return gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+		sqlDB, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			return nil, fmt.Errorf("open sqlite: %w", err)
+		}
+		return flywheel.WrapSQL(sqlDB), nil
 	case "postgres":
-		return gorm.Open(postgres.Open(dsn), &gorm.Config{})
+		pool, err := pgxpool.New(ctx, dsn)
+		if err != nil {
+			return nil, fmt.Errorf("open postgres: %w", err)
+		}
+		return pgxexec.Wrap(pool), nil
 	default:
 		return nil, fmt.Errorf("unknown dialect %q", dialect)
 	}
 }
 
-// executorOf adapts a GORM handle to the executor the library takes: the
-// handle's own connection pool, or the transaction it is in.
-func executorOf(db *gorm.DB) flywheel.Executor {
-	dialect := flywheel.DialectPostgres
-	if db.Name() == "sqlite" {
-		dialect = flywheel.DialectSQLite
-	}
-	return flywheel.WrapSQL(db.Statement.ConnPool, flywheel.WithDialect(dialect))
-}
-
-// NewHandler returns the dashboard's routes over gdb. It is the embeddable part:
+// NewHandler returns the dashboard's routes over db. It is the embeddable part:
 // a host mounts it under its own mux, behind its own authentication — the
 // endpoints expose job metadata and error messages, so they are not for the
 // open internet.
-func NewHandler(gdb *gorm.DB) http.Handler {
-	db := executorOf(gdb)
+func NewHandler(db flywheel.Executor) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /running", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, r, func(ctx context.Context) (any, error) {

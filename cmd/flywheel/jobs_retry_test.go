@@ -15,15 +15,14 @@ func seedCLIJob(t *testing.T, cfg, id, state string) {
 	t.Helper()
 	loaded, err := LoadConfig(cfg)
 	require.NoError(t, err)
-	db, _, err := openDB(loaded)
+	db, err := openDB(loaded)
 	require.NoError(t, err)
-	defer closeDB(db)
+	defer db.close()
 	now := "2026-06-22 12:00:00"
-	require.NoError(t, db.Exec(
-		`INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, executor_class, tags, created_at, updated_at, metadata, lease_token)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	mustExec(t, db.ex, `INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, executor_class, tags, created_at, updated_at, metadata, lease_token)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 		id, "exec", "default", "{}", 100, state, 1, 25, now, "", "[]", now, now, "{}", "tok",
-	).Error)
+	)
 }
 
 // TestCLIJobsRetryRefusesARunningJobUnlessAllowed proves the CLI's retry does

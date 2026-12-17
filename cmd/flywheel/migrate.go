@@ -7,7 +7,6 @@ import (
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/spf13/cobra"
-	"gorm.io/gorm"
 )
 
 // newMigrateCmd builds `flywheel migrate`: stand up or update the schema.
@@ -34,27 +33,27 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 		Short: "Create or upgrade the flywheel schema",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, db, _, err := loadAndOpen(*configPath)
+			cfg, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
 			ctx := cmd.Context()
-			before, err := flywheel.SchemaVersion(ctx, executorOf(db))
+			before, err := flywheel.SchemaVersion(ctx, db.ex)
 			if err != nil {
 				return fmt.Errorf("migrate: inspect schema: %w", err)
 			}
-			gaps, err := flywheel.InspectSchema(ctx, executorOf(db))
+			gaps, err := flywheel.InspectSchema(ctx, db.ex)
 			if err != nil {
 				return fmt.Errorf("migrate: inspect schema: %w", err)
 			}
-			if err := flywheel.MigrateWithOptions(executorOf(db), flywheel.MigrateOpts{
+			if err := flywheel.MigrateWithOptions(db.ex, flywheel.MigrateOpts{
 				Concurrently: concurrently, LockTimeout: lockTimeout,
 			}); err != nil {
 				return fmt.Errorf("migrate: %w", err)
 			}
-			after, err := flywheel.SchemaVersion(ctx, executorOf(db))
+			after, err := flywheel.SchemaVersion(ctx, db.ex)
 			if err != nil {
 				return fmt.Errorf("migrate: read the schema version: %w", err)
 			}
@@ -92,8 +91,8 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 // transaction held a table for a few seconds would crash-loop at exactly the
 // moments a database is busiest. An operator who wants the bound runs `flywheel
 // migrate --lock-timeout` before the deploy, as the upgrade runbook says.
-func migrateOnStart(db *gorm.DB) error {
-	return flywheel.MigrateWithOptions(executorOf(db), flywheel.MigrateOpts{Concurrently: true})
+func migrateOnStart(db flywheel.Executor) error {
+	return flywheel.MigrateWithOptions(db, flywheel.MigrateOpts{Concurrently: true})
 }
 
 // adopted reports whether a migration adopted a database an earlier release

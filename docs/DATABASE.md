@@ -576,7 +576,8 @@ pgx).
 ## Using a GORM handle
 
 GORM's connection pool is `database/sql` underneath, so a GORM handle becomes an executor through `WrapSQL`.
-Wrap its pool once, at start, and wrap a transaction's connection wherever a call should join it:
+Wrap its pool once, at start, and wrap a transaction's connection wherever a call should join it (code
+written for the `*gorm.DB` API moves over as [`MIGRATING.md`](MIGRATING.md) describes):
 
 ```go
 sqlDB, err := gdb.DB() // the pool: a Beginner and a ConnPinner, its dialect detected from the driver

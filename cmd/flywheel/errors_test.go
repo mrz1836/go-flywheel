@@ -11,7 +11,6 @@ import (
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // The error fixture's two fingerprints.
@@ -22,13 +21,13 @@ const (
 
 // seedErrorRun writes one failed attempt of kind finishing a second after at,
 // with its error class, message, and fingerprint, and its job left in jobState.
-func seedErrorRun(t *testing.T, db *gorm.DB, id, kind, class, message, fingerprint, jobState string, at time.Time) {
+func seedErrorRun(t *testing.T, db *database, id, kind, class, message, fingerprint, jobState string, at time.Time) {
 	t.Helper()
-	insertStatsJob(t, db, id, kind, "default", jobState, at, nil)
+	insertStatsJob(t, db.ex, id, kind, "default", jobState, at, nil)
 	fin := at.Add(time.Second)
-	insertStatsRun(t, db, id+"-r", id, kind, "default", "error", jobState, at, &fin, 1000)
-	require.NoError(t, db.Exec(`UPDATE job_runs SET error_class = ?, error_message = ?, error_fingerprint = ? WHERE id = ?`,
-		class, message, fingerprint, id+"-r").Error)
+	insertStatsRun(t, db.ex, id+"-r", id, kind, "default", "error", jobState, at, &fin, 1000)
+	mustExec(t, db.ex, `UPDATE job_runs SET error_class = $1, error_message = $2, error_fingerprint = $3 WHERE id = $4`,
+		class, message, fingerprint, id+"-r")
 }
 
 // TestCLIErrorsListsErrorGroups proves `flywheel errors` lists a window's error
@@ -40,7 +39,7 @@ func seedErrorRun(t *testing.T, db *gorm.DB, id, kind, class, message, fingerpri
 func TestCLIErrorsListsErrorGroups(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
-	db, _ := openCLIConfigDB(t, cfg)
+	db := openCLIConfigDB(t, cfg)
 	hour := statusAnchor.Add(-2 * time.Hour)
 	long := "Upstream returned 503 for item 42 after a wait that runs well past sixty characters"
 	for i := range 3 {

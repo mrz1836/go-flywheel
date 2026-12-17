@@ -10,7 +10,7 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // completionCheckInterval is how often the drain loop asks the database whether
@@ -238,7 +238,7 @@ func (h *Harness) holdSteady(ctx context.Context, specs []jobSpec) error {
 // drifts would make the population drift with it, which is the one thing this
 // loop exists to prevent.
 func (h *Harness) replenish(ctx context.Context, specs []jobSpec) error {
-	active, err := flywheel.CountActiveJobs(ctx, executorOf(h.probe))
+	active, err := flywheel.CountActiveJobs(ctx, h.probe.ex)
 	if err != nil {
 		return fmt.Errorf("loadtest: replenish: count active: %w", err)
 	}
@@ -300,7 +300,7 @@ func (h *Harness) drive(ctx context.Context) error {
 // own backoff ladder — however long its cap — is ridden out in seconds of wall
 // time. The wall clock still bounds and times the run.
 func (h *Harness) driveOutage(ctx context.Context) error {
-	runCtx := models.WithClock(ctx, h.clock)
+	runCtx := clock.WithClock(ctx, h.clock)
 
 	if err := h.startRunners(runCtx); err != nil {
 		return err
@@ -342,7 +342,7 @@ func (h *Harness) replayAndReconverge(ctx context.Context) error {
 
 	rep := &ReplayReport{Parents: len(parents), SucceededBeforeReplay: succeededBefore}
 	for _, parent := range parents {
-		res, replayErr := flywheel.ReplayByParent(ctx, executorOf(h.work), parent, flywheel.ReplayOpts{
+		res, replayErr := flywheel.ReplayByParent(ctx, h.work.ex, parent, flywheel.ReplayOpts{
 			RetryOpts: flywheel.RetryOpts{ResetAttempts: true, Budget: h.cfg.ReplayBudget},
 			Stagger:   h.cfg.ReplayStagger,
 		})
@@ -396,10 +396,9 @@ func (h *Harness) recordReconvergence(rep *ReplayReport) {
 // replayParents returns the distinct parent ids of the seeded cohort, so the
 // replay is scoped per parent exactly as an operator's ReplayByParent would be.
 func (h *Harness) replayParents(ctx context.Context) ([]string, error) {
-	var parents []string
-	if err := h.probe.WithContext(ctx).
-		Raw(`SELECT DISTINCT parent_job_id FROM jobs WHERE parent_job_id IS NOT NULL`).
-		Scan(&parents).Error; err != nil {
+	parents, err := queryStrings(ctx, h.probe.ex,
+		`SELECT DISTINCT parent_job_id FROM jobs WHERE parent_job_id IS NOT NULL`)
+	if err != nil {
 		return nil, fmt.Errorf("loadtest: find replay parents: %w", err)
 	}
 	return parents, nil
@@ -412,11 +411,11 @@ func (h *Harness) replayParents(ctx context.Context) ([]string, error) {
 // than its restored budget allows.
 func (h *Harness) maxRunsOverBudget(ctx context.Context) (int64, error) {
 	var over int64
-	if err := h.probe.WithContext(ctx).Raw(
+	if err := h.probe.ex.QueryRow(ctx,
 		`SELECT COALESCE(MAX(rc.cnt - j.max_attempts), 0)
 		 FROM jobs j
 		 JOIN (SELECT job_id, count(*) AS cnt FROM job_runs GROUP BY job_id) rc ON rc.job_id = j.id`,
-	).Scan(&over).Error; err != nil {
+	).Scan(&over); err != nil {
 		return 0, fmt.Errorf("loadtest: max runs over budget: %w", err)
 	}
 	return over, nil
@@ -447,7 +446,7 @@ func (h *Harness) awaitDrain(ctx context.Context) error {
 	defer ticker.Stop()
 
 	for {
-		active, err := flywheel.CountActiveJobs(ctx, executorOf(h.probe))
+		active, err := flywheel.CountActiveJobs(ctx, h.probe.ex)
 		if err != nil {
 			if ctx.Err() != nil {
 				break
@@ -691,7 +690,7 @@ func (h *Harness) crossCheckSuperseded(ctx context.Context, observed int64) erro
 // claim-then-snooze.
 func (h *Harness) runRowCount(ctx context.Context) (int64, error) {
 	var n int64
-	if err := h.probe.WithContext(ctx).Raw(`SELECT count(*) FROM job_runs`).Scan(&n).Error; err != nil {
+	if err := h.probe.ex.QueryRow(ctx, `SELECT count(*) FROM job_runs`).Scan(&n); err != nil {
 		return 0, fmt.Errorf("loadtest: count job_runs: %w", err)
 	}
 	return n, nil
@@ -795,18 +794,18 @@ func (h *Harness) recordFairness(report *Report) {
 
 // stateCounts reports how many jobs are in each state.
 func (h *Harness) stateCounts(ctx context.Context) (map[string]int64, error) {
-	type row struct {
-		State string
-		N     int64
-	}
-	var rows []row
-	if err := h.probe.WithContext(ctx).
-		Raw(`SELECT state, count(*) AS n FROM jobs GROUP BY state`).Scan(&rows).Error; err != nil {
+	out := map[string]int64{}
+	if err := queryEach(ctx, h.probe.ex, `SELECT state, count(*) AS n FROM jobs GROUP BY state`, nil,
+		func(rows flywheel.Rows) error {
+			var (
+				state string
+				n     int64
+			)
+			err := rows.Scan(&state, &n)
+			out[state] = n
+			return err
+		}); err != nil {
 		return nil, fmt.Errorf("loadtest: count jobs by state: %w", err)
-	}
-	out := make(map[string]int64, len(rows))
-	for _, r := range rows {
-		out[r.State] = r.N
 	}
 	return out, nil
 }
@@ -821,11 +820,11 @@ func (h *Harness) stateCounts(ctx context.Context) (map[string]int64, error) {
 // database rather than from the event stream the plumbing under test produces.
 func (h *Harness) supersededCount(ctx context.Context) (int64, error) {
 	var n int64
-	if err := h.probe.WithContext(ctx).Raw(
+	if err := h.probe.ex.QueryRow(ctx,
 		`SELECT count(*) FROM job_runs r JOIN jobs j ON j.id = r.job_id
-		 WHERE r.outcome = ? AND j.state <> ?`,
+		 WHERE r.outcome = $1 AND j.state <> $2`,
 		string(flywheel.OutcomeSuccess), string(flywheel.StateSucceeded),
-	).Scan(&n).Error; err != nil {
+	).Scan(&n); err != nil {
 		return 0, fmt.Errorf("loadtest: count superseded finalizations: %w", err)
 	}
 	return n, nil

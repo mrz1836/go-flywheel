@@ -12,8 +12,7 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // Stats-explain fixture shape. The defaults are the plan's acceptance scale: a
@@ -88,15 +87,15 @@ type StatsExplainRead struct {
 // statsRead is one API call the characterization measures.
 type statsRead struct {
 	name string
-	call func(ctx context.Context, db *gorm.DB) error
+	call func(ctx context.Context, db flywheel.Executor) error
 }
 
 // ExplainStats seeds cfg.Jobs job_runs (with a job each) across thirty days and
 // twenty kinds, with a month of queue samples, rolls every closed hour up — the
 // stats rows, their enqueue counts, and the error groups — seeds a job tree, and
 // then — for every read API the
-// analytics surface exposes — captures the SQL it sends at the connection pool
-// (measureStatsRead), explains each statement with EXPLAIN (ANALYZE, BUFFERS),
+// analytics surface exposes — captures the SQL it sends where it leaves the
+// runtime (measureStatsRead), explains each statement with EXPLAIN (ANALYZE, BUFFERS),
 // and times the call. The artifact is docs/benchmarks/stats-plans-1m.txt.
 //
 // It provisions and drops its own schema, like ExplainClaim. The clock the reads
@@ -117,9 +116,6 @@ func ExplainStats(ctx context.Context, cfg ExplainConfig) (StatsExplainReport, e
 		return report, fmt.Errorf("loadtest: open admin pool: %w", err)
 	}
 	defer closePool(admin)
-	if admin.Name() != "postgres" {
-		return report, fmt.Errorf("loadtest: target dialect is %q: %w", admin.Name(), ErrUnsupportedDialect)
-	}
 	schema := newSchemaName()
 	report.Schema = schema
 	if err = createSchema(ctx, admin, schema); err != nil {
@@ -127,10 +123,10 @@ func ExplainStats(ctx context.Context, cfg ExplainConfig) (StatsExplainReport, e
 	}
 	defer func() { _ = dropSchema(context.WithoutCancel(ctx), admin, schema) }()
 
-	// The session runs in UTC. A captured statement carries its bound times
-	// interpolated as zone-less literals, and every window this characterization
-	// binds is a UTC instant; a session in any other zone would shift each literal
-	// by its offset and explain an empty window instead of the real one.
+	// The session runs in UTC, the zone of the seed and of every window this
+	// characterization binds, so whatever the server derives from a time in the
+	// session's zone, and every time a plan prints, reads in the zone the fixture
+	// was written in.
 	db, err := openPool(withSearchPath(cfg.DSN, schema)+"&timezone=UTC", 4)
 	if err != nil {
 		return report, fmt.Errorf("loadtest: open work pool: %w", err)
@@ -151,14 +147,14 @@ func ExplainStats(ctx context.Context, cfg ExplainConfig) (StatsExplainReport, e
 	// JIT compile per call — and the measured reads would describe the cache's
 	// history rather than the code.
 	for _, table := range []string{"jobs", "job_runs", "job_run_finishes", "job_queue_samples"} {
-		if err = db.WithContext(ctx).Exec(`ANALYZE ` + table).Error; err != nil {
+		if _, err = db.ex.Exec(ctx, `ANALYZE `+table); err != nil {
 			return report, fmt.Errorf("loadtest: analyze %s: %w", table, err)
 		}
 	}
-	clockCtx := models.WithClock(ctx, models.NewFixedClock(end))
+	clockCtx := clock.WithClock(ctx, clock.NewFixedClock(end))
 
 	start := time.Now()
-	rebuilt, err := flywheel.RebuildStats(clockCtx, executorOf(db), flywheel.RebuildOpts{
+	rebuilt, err := flywheel.RebuildStats(clockCtx, db.ex, flywheel.RebuildOpts{
 		From: seedEpoch, To: end, Force: true,
 	})
 	if err != nil {
@@ -177,7 +173,7 @@ func ExplainStats(ctx context.Context, cfg ExplainConfig) (StatsExplainReport, e
 	for _, table := range []string{
 		"jobs", "job_runs", "job_run_finishes", "job_stats_hourly", "job_error_groups_hourly", "job_queue_samples",
 	} {
-		if err = db.WithContext(ctx).Exec(`VACUUM (ANALYZE) ` + table).Error; err != nil {
+		if _, err = db.ex.Exec(ctx, `VACUUM (ANALYZE) `+table); err != nil {
 			return report, fmt.Errorf("loadtest: vacuum %s: %w", table, err)
 		}
 	}
@@ -197,7 +193,7 @@ func ExplainStats(ctx context.Context, cfg ExplainConfig) (StatsExplainReport, e
 	// backfill check and the retention boundary — so what it times is the pass
 	// a caught-up rollup runs every StatsRollupInterval.
 	sched, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
-		DB: executorOf(db), Client: flywheel.NewClient(executorOf(db)), Driver: flywheel.NewPostgresDriver(executorOf(db)),
+		DB: db.ex, Client: flywheel.NewClient(db.ex), Driver: flywheel.NewPostgresDriver(db.ex),
 		StatsRollupInterval: time.Minute,
 	})
 	if err != nil {
@@ -236,177 +232,177 @@ func statsReads(now, typicalHour, denseHour time.Time, treeRoot string, sched *f
 	sum := md5.Sum([]byte(failingKind + ":0")) //nolint:gosec // the seed's own derivation
 	fingerprint := hex.EncodeToString(sum[:])[:16]
 	return []statsRead{
-		{"Stats 24h", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.Stats(ctx, executorOf(db), flywheel.StatsParams{From: now.Add(-day), To: now})
+		{"Stats 24h", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.Stats(ctx, db, flywheel.StatsParams{From: now.Add(-day), To: now})
 			return err
 		}},
-		{"Stats 30d", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.Stats(ctx, executorOf(db), flywheel.StatsParams{From: now.Add(-statsExplainDays * day), To: now})
+		{"Stats 30d", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.Stats(ctx, db, flywheel.StatsParams{From: now.Add(-statsExplainDays * day), To: now})
 			return err
 		}},
-		{"Stats 24h, one kind", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.Stats(ctx, executorOf(db), flywheel.StatsParams{From: now.Add(-day), To: now, Kind: "kind-7"})
+		{"Stats 24h, one kind", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.Stats(ctx, db, flywheel.StatsParams{From: now.Add(-day), To: now, Kind: "kind-7"})
 			return err
 		}},
-		{"Stats 24h by queue", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.Stats(ctx, executorOf(db), flywheel.StatsParams{From: now.Add(-day), To: now, GroupBy: flywheel.StatsByQueue})
+		{"Stats 24h by queue", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.Stats(ctx, db, flywheel.StatsParams{From: now.Add(-day), To: now, GroupBy: flywheel.StatsByQueue})
 			return err
 		}},
-		{"Stats 30d by queue", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.Stats(ctx, executorOf(db), flywheel.StatsParams{
+		{"Stats 30d by queue", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.Stats(ctx, db, flywheel.StatsParams{
 				From: now.Add(-statsExplainDays * day), To: now, GroupBy: flywheel.StatsByQueue,
 			})
 			return err
 		}},
-		{"StatsSeries 30d hourly", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.StatsSeries(ctx, executorOf(db), flywheel.SeriesParams{From: now.Add(-statsExplainDays * day), To: now})
+		{"StatsSeries 30d hourly", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.StatsSeries(ctx, db, flywheel.SeriesParams{From: now.Add(-statsExplainDays * day), To: now})
 			return err
 		}},
-		{"StatsSeries 30d daily", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.StatsSeries(ctx, executorOf(db), flywheel.SeriesParams{
+		{"StatsSeries 30d daily", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.StatsSeries(ctx, db, flywheel.SeriesParams{
 				From: now.Add(-statsExplainDays * day), To: now, Interval: flywheel.IntervalDay,
 			})
 			return err
 		}},
-		{"Baselines 7d", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.Baselines(ctx, executorOf(db), 7*day)
+		{"Baselines 7d", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.Baselines(ctx, db, 7*day)
 			return err
 		}},
-		{"Anomalies (latest hour)", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.Anomalies(ctx, executorOf(db), flywheel.AnomalyParams{})
+		{"Anomalies (latest hour)", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.Anomalies(ctx, db, flywheel.AnomalyParams{})
 			return err
 		}},
-		{"ErrorGroups 24h", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.ErrorGroups(ctx, executorOf(db), flywheel.ErrorGroupsParams{From: now.Add(-day), To: now})
+		{"ErrorGroups 24h", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.ErrorGroups(ctx, db, flywheel.ErrorGroupsParams{From: now.Add(-day), To: now})
 			return err
 		}},
-		{"ErrorGroups 7d hourly", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.ErrorGroups(ctx, executorOf(db), flywheel.ErrorGroupsParams{
+		{"ErrorGroups 7d hourly", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.ErrorGroups(ctx, db, flywheel.ErrorGroupsParams{
 				From: now.Add(-7 * day), To: now, WithHourly: true,
 			})
 			return err
 		}},
-		{"ErrorGroups 30d", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.ErrorGroups(ctx, executorOf(db), flywheel.ErrorGroupsParams{From: now.Add(-statsExplainDays * day), To: now})
+		{"ErrorGroups 30d", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.ErrorGroups(ctx, db, flywheel.ErrorGroupsParams{From: now.Add(-statsExplainDays * day), To: now})
 			return err
 		}},
-		{"ListRunning (with baseline)", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.ListRunning(ctx, executorOf(db), flywheel.ListRunningParams{WithBaseline: true})
+		{"ListRunning (with baseline)", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.ListRunning(ctx, db, flywheel.ListRunningParams{WithBaseline: true})
 			return err
 		}},
-		{"ListFinished", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.ListFinished(ctx, executorOf(db), flywheel.ListFinishedParams{})
+		{"ListFinished", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.ListFinished(ctx, db, flywheel.ListFinishedParams{})
 			return err
 		}},
-		{"RecentFailures", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.RecentFailures(ctx, executorOf(db), flywheel.RecentFailuresParams{})
+		{"RecentFailures", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.RecentFailures(ctx, db, flywheel.RecentFailuresParams{})
 			return err
 		}},
-		{"SlowRuns 24h", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.SlowRuns(ctx, executorOf(db), flywheel.SlowRunsParams{})
+		{"SlowRuns 24h", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.SlowRuns(ctx, db, flywheel.SlowRunsParams{})
 			return err
 		}},
-		{"QueueDepths", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueueDepths(ctx, executorOf(db))
+		{"QueueDepths", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.QueueDepths(ctx, db)
 			return err
 		}},
-		{"QueueDepthHistory 30d", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueueDepthHistory(ctx, executorOf(db), flywheel.QueueHistoryParams{
+		{"QueueDepthHistory 30d", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.QueueDepthHistory(ctx, db, flywheel.QueueHistoryParams{
 				Queue: "default", From: now.Add(-statsExplainDays * day), To: now,
 			})
 			return err
 		}},
-		{"SampleQueueHealth", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.SampleQueueHealth(ctx, executorOf(db))
+		{"SampleQueueHealth", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.SampleQueueHealth(ctx, db)
 			return err
 		}},
-		{"CountActiveByKind", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.CountActiveByKind(ctx, executorOf(db))
+		{"CountActiveByKind", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.CountActiveByKind(ctx, db)
 			return err
 		}},
-		{"ListJobs", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.ListJobs(ctx, executorOf(db), flywheel.ListJobsParams{})
+		{"ListJobs", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.ListJobs(ctx, db, flywheel.ListJobsParams{})
 			return err
 		}},
-		{"ListRunFinishes mid-history page", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.ListRunFinishes(ctx, executorOf(db), flywheel.ListRunFinishesParams{Since: midHistory})
+		{"ListRunFinishes mid-history page", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.ListRunFinishes(ctx, db, flywheel.ListRunFinishesParams{Since: midHistory})
 			return err
 		}},
-		{"ListRunFinishes kind filter (1,000 scanned)", func(ctx context.Context, db *gorm.DB) error {
+		{"ListRunFinishes kind filter (1,000 scanned)", func(ctx context.Context, db flywheel.Executor) error {
 			// One kind in twenty fills no 100-finish page in 1,000 entries.
-			_, err := flywheel.ListRunFinishes(ctx, executorOf(db), flywheel.ListRunFinishesParams{
+			_, err := flywheel.ListRunFinishes(ctx, db, flywheel.ListRunFinishesParams{
 				Since: midHistory, Kinds: []string{failingKind},
 			})
 			return err
 		}},
-		{"JobTree 2,000 nodes", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.JobTree(ctx, executorOf(db), treeRoot, flywheel.JobTreeParams{
+		{"JobTree 2,000 nodes", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.JobTree(ctx, db, treeRoot, flywheel.JobTreeParams{
 				MaxDepth: flywheel.MaxTreeDepth, MaxNodes: flywheel.MaxTreeNodes,
 			})
 			return err
 		}},
-		{"QueryJobs fingerprint", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueryJobs(ctx, executorOf(db), flywheel.JobQuery{Fingerprint: fingerprint})
+		{"QueryJobs fingerprint", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{Fingerprint: fingerprint})
 			return err
 		}},
-		{"QueryJobs fingerprint and kind", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueryJobs(ctx, executorOf(db), flywheel.JobQuery{Fingerprint: fingerprint, Kinds: []string{failingKind}})
+		{"QueryJobs fingerprint and kind", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{Fingerprint: fingerprint, Kinds: []string{failingKind}})
 			return err
 		}},
-		{"QueryJobs error class", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueryJobs(ctx, executorOf(db), flywheel.JobQuery{ErrorClasses: []flywheel.ErrorClass{flywheel.ErrorTransient}})
+		{"QueryJobs error class", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{ErrorClasses: []flywheel.ErrorClass{flywheel.ErrorTransient}})
 			return err
 		}},
-		{"QueryJobs error class and state", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueryJobs(ctx, executorOf(db), flywheel.JobQuery{
+		{"QueryJobs error class and state", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{
 				ErrorClasses: []flywheel.ErrorClass{flywheel.ErrorTransient}, States: []flywheel.JobState{flywheel.StateDiscarded},
 			})
 			return err
 		}},
-		{"QueryJobs error contains 7d", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueryJobs(ctx, executorOf(db), flywheel.JobQuery{
+		{"QueryJobs error contains 7d", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{
 				ErrorContains: "connection refused", CreatedFrom: now.Add(-7 * day),
 			})
 			return err
 		}},
-		{"QueryJobs error contains 7d and kind", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueryJobs(ctx, executorOf(db), flywheel.JobQuery{
+		{"QueryJobs error contains 7d and kind", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{
 				ErrorContains: "connection refused", CreatedFrom: now.Add(-7 * day), Kinds: []string{failingKind},
 			})
 			return err
 		}},
-		{"RetentionStatus, two rules", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.RetentionStatus(ctx, executorOf(db), statsExplainRetention, statsExplainRetentionRules())
+		{"RetentionStatus, two rules", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.RetentionStatus(ctx, db, statsExplainRetention, statsExplainRetentionRules())
 			return err
 		}},
-		{"Retention pass with two rules, 3 batches (rolled back)", func(ctx context.Context, db *gorm.DB) error {
+		{"Retention pass with two rules, 3 batches (rolled back)", func(ctx context.Context, db flywheel.Executor) error {
 			// The pass runs inside a transaction the read rolls back, so every timed
 			// call deletes the same three batches from the same history.
-			tx := db.WithContext(ctx).Begin()
-			if tx.Error != nil {
-				return tx.Error
+			tx, err := beginTx(ctx, db)
+			if err != nil {
+				return err
 			}
-			defer tx.Rollback()
-			_, err := flywheel.DeleteFinishedJobsWithOptions(ctx, executorOf(tx), now.Add(-statsExplainRetention),
+			defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+			_, err = flywheel.DeleteFinishedJobsWithOptions(ctx, tx, now.Add(-statsExplainRetention),
 				flywheel.RetentionOpts{MaxBatches: 3, Rules: statsExplainRetentionRules()})
 			return err
 		}},
-		{"Rollup pass, caught up", func(ctx context.Context, _ *gorm.DB) error {
+		{"Rollup pass, caught up", func(ctx context.Context, _ flywheel.Executor) error {
 			_, err := sched.RollupStats(ctx)
 			return err
 		}},
-		{"BackfillRunFinishes, none to log", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.BackfillRunFinishes(ctx, executorOf(db))
+		{"BackfillRunFinishes, none to log", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.BackfillRunFinishes(ctx, db)
 			return err
 		}},
-		{"Roll up one hour (~1.4k runs)", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.RebuildStats(ctx, executorOf(db), flywheel.RebuildOpts{
+		{"Roll up one hour (~1.4k runs)", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.RebuildStats(ctx, db, flywheel.RebuildOpts{
 				From: typicalHour, To: typicalHour.Add(time.Hour), Force: true,
 			})
 			return err
 		}},
-		{"Roll up one hour of 100k runs", func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.RebuildStats(ctx, executorOf(db), flywheel.RebuildOpts{
+		{"Roll up one hour of 100k runs", func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.RebuildStats(ctx, db, flywheel.RebuildOpts{
 				From: denseHour, To: denseHour.Add(time.Hour), Force: true,
 			})
 			return err
@@ -417,29 +413,24 @@ func statsReads(now, typicalHour, denseHour time.Time, treeRoot string, sched *f
 // measureStatsRead captures one read's statements, explains each, and times the
 // call: one warm-up, then statsTimingRuns timed calls.
 //
-// The statements are recorded where they leave for the database, on a session
-// whose connection pool is a statementLog, so a statement the runtime runs as
-// plain SQL on the handle's pool is captured as well as one GORM builds, and so
-// is every statement of a transaction the call begins. The dialector then
-// interpolates each one's bound values, the rendering GORM's logger gives a
-// statement, so what is explained is directly re-executable.
-func measureStatsRead(ctx context.Context, db *gorm.DB, r statsRead) (StatsExplainRead, error) {
+// The statements are recorded where they leave the runtime, on a statementLog
+// over db's pool, so every statement the call sends is captured, those of a
+// transaction it begins included. inlineSQL then renders each one's bound
+// values in, so what is explained is directly re-executable. The timed calls
+// run on the pool itself.
+func measureStatsRead(ctx context.Context, db pgdb, r statsRead) (StatsExplainRead, error) {
 	out := StatsExplainRead{Name: r.name}
-	// A session with a context of its own has a statement of its own, so the
-	// log stays off db.
-	session := db.Session(&gorm.Session{Context: ctx})
-	log := newStatementLog(session.Statement.ConnPool)
-	session.Statement.ConnPool = log
-	if err := r.call(ctx, session); err != nil {
+	log := newStatementLog(db.ex)
+	if err := r.call(ctx, log); err != nil {
 		return out, fmt.Errorf("loadtest: %s: %w", r.name, err)
 	}
 	for _, stmt := range log.statements() {
 		if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt.query)), "SELECT") {
 			continue
 		}
-		sql := db.Explain(stmt.query, stmt.args...)
-		var lines []string
-		if err := db.WithContext(ctx).Raw("EXPLAIN (ANALYZE, BUFFERS) " + sql).Scan(&lines).Error; err != nil {
+		sql := inlineSQL(stmt.query, stmt.args)
+		lines, err := explainLines(ctx, db.ex, sql)
+		if err != nil {
 			return out, fmt.Errorf("loadtest: explain %s: %w", r.name, err)
 		}
 		out.Statements = append(out.Statements, ProgressExplainStatement{SQL: sql, Plan: lines})
@@ -447,7 +438,7 @@ func measureStatsRead(ctx context.Context, db *gorm.DB, r statsRead) (StatsExpla
 	times := make([]time.Duration, 0, statsTimingRuns)
 	for i := range statsTimingRuns + 1 {
 		start := time.Now()
-		if err := r.call(ctx, db); err != nil {
+		if err := r.call(ctx, db.ex); err != nil {
 			return out, fmt.Errorf("loadtest: %s: %w", r.name, err)
 		}
 		if i > 0 {
@@ -479,11 +470,11 @@ func measureStatsRead(ctx context.Context, db *gorm.DB, r statsRead) (StatsExpla
 //
 // It is fixture, not a measured insert, so it goes through generate_series like
 // the progress characterization's seed. setseed makes random() reproducible.
-func seedStatsHistory(ctx context.Context, db *gorm.DB, runs int, end time.Time) error {
+func seedStatsHistory(ctx context.Context, db pgdb, runs int, end time.Time) error {
 	from := end.Add(-statsExplainDays * 24 * time.Hour)
 	spanSeconds := float64(statsExplainDays * 24 * 3600)
 	exec := func(what, sql string, args ...any) error {
-		if err := db.WithContext(ctx).Exec(sql, args...).Error; err != nil {
+		if _, err := db.ex.Exec(ctx, sql, args...); err != nil {
 			return fmt.Errorf("loadtest: seed %s: %w", what, err)
 		}
 		return nil
@@ -497,12 +488,12 @@ func seedStatsHistory(ctx context.Context, db *gorm.DB, runs int, end time.Time)
 		CREATE TEMP TABLE stats_seed AS
 		SELECT s.*, `+seedJobIDSQL("s.finished_at - interval '1 minute'", "s.g")+` AS id
 		FROM (SELECT g,
-		             'kind-' || (g % ?) AS kind,
+		             'kind-' || (g % $1) AS kind,
 		             (ARRAY['default','bulk','priority'])[1 + (g % 3)] AS queue,
 		             g % 100 AS bucket,
-		             ?::timestamptz + make_interval(secs => (g::float8 / ?) * ?) AS finished_at,
-		             exp(ln(40 * power(1.35, g % ?)) + 0.6 * sqrt(-2 * ln(1 - random())) * cos(2 * pi() * random())) AS dur
-		      FROM generate_series(1, ?) AS g) s`,
+		             $2::timestamptz + make_interval(secs => (g::float8 / $3) * $4) AS finished_at,
+		             exp(ln(40 * power(1.35, g % $5)) + 0.6 * sqrt(-2 * ln(1 - random())) * cos(2 * pi() * random())) AS dur
+		      FROM generate_series(1, $6) AS g) s`,
 		statsExplainKinds, from, runs, spanSeconds, statsExplainKinds, runs); err != nil {
 		return err
 	}
@@ -512,9 +503,9 @@ func seedStatsHistory(ctx context.Context, db *gorm.DB, runs int, end time.Time)
 		INSERT INTO stats_seed (g, kind, queue, bucket, finished_at, dur, id)
 		SELECT s.*, `+seedJobIDSQL("s.finished_at - interval '1 minute'", "s.g + 4294967296")+`
 		FROM (SELECT g, 'kind-dense', 'default', g % 100,
-		             ?::timestamptz + make_interval(secs => (g::float8 / ?) * 3600),
+		             $1::timestamptz + make_interval(secs => (g::float8 / $2) * 3600),
 		             exp(ln(200) + 0.5 * sqrt(-2 * ln(1 - random())) * cos(2 * pi() * random()))
-		      FROM generate_series(1, ?) AS g) s (g, kind, queue, bucket, finished_at, dur)`,
+		      FROM generate_series(1, $3) AS g) s (g, kind, queue, bucket, finished_at, dur)`,
 		from.Add(15*24*time.Hour+12*time.Hour), statsExplainDenseHour, statsExplainDenseHour); err != nil {
 		return err
 	}
@@ -558,36 +549,36 @@ func seedStatsHistory(ctx context.Context, db *gorm.DB, runs int, end time.Time)
 	if err := exec("running jobs", `
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority, state,
 		                  attempt, max_attempts, scheduled_at, leased_until, lease_token, executor_class, tags)
-		SELECT 'run-' || g, ?, ?, '{}'::jsonb, 'kind-' || (g % ?), 'default', '{}'::jsonb, 100, 'running',
-		       1, 25, ?, ?::timestamptz + interval '30 seconds', 'tok', '', '[]'::jsonb
-		FROM generate_series(1, ?) AS g`,
+		SELECT 'run-' || g, $1, $2, '{}'::jsonb, 'kind-' || (g % $3), 'default', '{}'::jsonb, 100, 'running',
+		       1, 25, $4, $5::timestamptz + interval '30 seconds', 'tok', '', '[]'::jsonb
+		FROM generate_series(1, $6) AS g`,
 		end.Add(-time.Hour), end, statsExplainKinds, end.Add(-time.Hour), end, statsExplainRunning); err != nil {
 		return err
 	}
 	if err := exec("running stubs", `
 		INSERT INTO job_runs (id, job_id, attempt, kind, queue, executor_class, executor_id, started_at,
 		                      outcome, enqueued_children, superseded, created_at)
-		SELECT 'run-' || g || '-r', 'run-' || g, 1, 'kind-' || (g % ?), 'default', '', 'worker-1',
-		       ?::timestamptz - make_interval(secs => g * 10), 'started', 0, false,
-		       ?::timestamptz - make_interval(secs => g * 10)
-		FROM generate_series(1, ?) AS g`,
+		SELECT 'run-' || g || '-r', 'run-' || g, 1, 'kind-' || (g % $1), 'default', '', 'worker-1',
+		       $2::timestamptz - make_interval(secs => g * 10), 'started', 0, false,
+		       $3::timestamptz - make_interval(secs => g * 10)
+		FROM generate_series(1, $4) AS g`,
 		statsExplainKinds, end, end, statsExplainRunning); err != nil {
 		return err
 	}
 	if err := exec("ready jobs", `
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority, state,
 		                  attempt, max_attempts, scheduled_at, executor_class, tags)
-		SELECT 'ready-' || g, ?, ?, '{}'::jsonb, 'kind-' || (g % ?), (ARRAY['default','bulk','priority'])[1 + (g % 3)],
-		       '{}'::jsonb, 100, 'available', 0, 25, ?::timestamptz - make_interval(secs => g), '', '[]'::jsonb
-		FROM generate_series(1, ?) AS g`,
+		SELECT 'ready-' || g, $1, $2, '{}'::jsonb, 'kind-' || (g % $3), (ARRAY['default','bulk','priority'])[1 + (g % 3)],
+		       '{}'::jsonb, 100, 'available', 0, 25, $4::timestamptz - make_interval(secs => g), '', '[]'::jsonb
+		FROM generate_series(1, $5) AS g`,
 		end, end, statsExplainKinds, end, statsExplainReady); err != nil {
 		return err
 	}
 	return exec("queue samples", `
 		INSERT INTO job_queue_samples (queue, sampled_at, ready, scheduled_ahead, running, paused, oldest_ready_ms)
-		SELECT q, ?::timestamptz + make_interval(mins => m), (random() * 2000)::bigint, (random() * 500)::bigint,
+		SELECT q, $1::timestamptz + make_interval(mins => m), (random() * 2000)::bigint, (random() * 500)::bigint,
 		       (random() * 200)::bigint, 0, (random() * 60000)::bigint
-		FROM generate_series(0, ? - 1) AS m, unnest((ARRAY['default','bulk','priority'])[1:?]) AS q`,
+		FROM generate_series(0, $2 - 1) AS m, unnest((ARRAY['default','bulk','priority'])[1:$3]) AS q`,
 		from, statsExplainDays*24*60, statsExplainSampleQueues)
 }
 
@@ -599,21 +590,21 @@ const statsTreeRowBase = 1 << 33
 // statsExplainTreeChildren children, each with statsExplainTreeGrandchildren of
 // its own, every one succeeded, its id UUIDv7-shaped (seedJobIDSQL) so it sorts
 // among the history's. It returns the root's id.
-func seedStatsTree(ctx context.Context, db *gorm.DB, at time.Time) (string, error) {
-	err := db.WithContext(ctx).Exec(`
+func seedStatsTree(ctx context.Context, db pgdb, at time.Time) (string, error) {
+	_, err := db.ex.Exec(ctx, `
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority, state,
 		                  attempt, max_attempts, scheduled_at, executor_class, tags, finalized_at, parent_job_id)
 		SELECT `+seedJobIDSQL("t.at", "t.n + "+fmt.Sprint(statsTreeRowBase))+`, t.at, t.at, '{}'::jsonb,
 		       CASE WHEN t.parent_n IS NULL THEN 'tree.root' ELSE 'tree.node' END, 'default', '{}'::jsonb, 100,
 		       'succeeded', 1, 25, t.at, '', '[]'::jsonb, t.at,
 		       CASE WHEN t.parent_n IS NOT NULL THEN `+seedJobIDSQL("t.at", "t.parent_n + "+fmt.Sprint(statsTreeRowBase))+` END
-		FROM (SELECT ?::timestamptz AS at, s.n, s.parent_n FROM (
+		FROM (SELECT $1::timestamptz AS at, s.n, s.parent_n FROM (
 		        SELECT 0::bigint AS n, NULL::bigint AS parent_n
-		        UNION ALL SELECT c, 0 FROM generate_series(1, ?) AS c
-		        UNION ALL SELECT ? + (c - 1) * ? + k, c FROM generate_series(1, ?) AS c, generate_series(1, ?) AS k
+		        UNION ALL SELECT c, 0 FROM generate_series(1, $2) AS c
+		        UNION ALL SELECT $3 + (c - 1) * $4 + k, c FROM generate_series(1, $5) AS c, generate_series(1, $6) AS k
 		      ) s) t`,
 		at, statsExplainTreeChildren, statsExplainTreeChildren, statsExplainTreeGrandchildren,
-		statsExplainTreeChildren, statsExplainTreeGrandchildren).Error
+		statsExplainTreeChildren, statsExplainTreeGrandchildren)
 	if err != nil {
 		return "", fmt.Errorf("loadtest: seed the job tree: %w", err)
 	}
@@ -666,9 +657,9 @@ func (r StatsExplainReport) Text() string {
 	fmt.Fprintf(&b, "job_error_groups_hourly: %d rows, %.1f MB; job_queue_samples: %d rows, %.1f MB\n",
 		r.GroupRows, mb(r.GroupBytes), r.SampleRows, mb(r.SampleBytes))
 	b.WriteString(
-		"\nEvery statement was captured from the flywheel read API named above it where it left for the\n" +
-			"database, on the handle's connection pool (those GORM builds and those the runtime runs as plain\n" +
-			"SQL alike), with its bound values interpolated by the dialector, and explained verbatim with\n" +
+		"\nEvery statement was captured from the flywheel read API named above it where it left the\n" +
+			"runtime for the database, those of a transaction the call began included, with its bound values\n" +
+			"inlined, and explained verbatim with\n" +
 			"EXPLAIN (ANALYZE, BUFFERS), after VACUUM (ANALYZE); the seed is\n" +
 			"analyzed before the rollup too, so the rollup plans with statistics. The clock is\n" +
 			"fixed at the end of the seeded range: the rollups cover every closed hour, and the hour in\n" +

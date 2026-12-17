@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,19 +10,25 @@ import (
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // newCLITestDB opens a temp SQLite database with the flywheel schema, the way the
-// CLI does, for the command and reconcile tests.
-func newCLITestDB(t *testing.T) *gorm.DB {
+// CLI does, for the command and reconcile tests. It is closed on cleanup.
+func newCLITestDB(t *testing.T) *database {
 	t.Helper()
 	cfg := &Config{DB: DBConfig{SQLite: filepath.Join(t.TempDir(), "flywheel.db")}}
-	db, _, err := openDB(cfg)
+	db, err := openDB(cfg)
 	require.NoError(t, err)
-	t.Cleanup(func() { closeDB(db) })
-	require.NoError(t, flywheel.Migrate(executorOf(db)))
+	t.Cleanup(db.close)
+	require.NoError(t, flywheel.Migrate(db.ex))
 	return db
+}
+
+// mustExec runs a statement through ex, failing the test on its error.
+func mustExec(t *testing.T, ex flywheel.Executor, query string, args ...any) {
+	t.Helper()
+	_, err := ex.Exec(context.Background(), query, args...)
+	require.NoError(t, err, query)
 }
 
 func TestOpenDBSQLiteCreatesDirAndWALMode(t *testing.T) {
@@ -29,14 +36,14 @@ func TestOpenDBSQLiteCreatesDirAndWALMode(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{DB: DBConfig{SQLite: filepath.Join(dir, "nested", "flywheel.db")}}
 
-	db, driver, err := openDB(cfg)
+	db, err := openDB(cfg)
 	require.NoError(t, err)
-	t.Cleanup(func() { closeDB(db) })
-	require.NotNil(t, driver)
-	require.NoError(t, flywheel.Migrate(executorOf(db)))
+	t.Cleanup(db.close)
+	require.NotNil(t, db.driver)
+	require.NoError(t, flywheel.Migrate(db.ex))
 
 	var mode string
-	require.NoError(t, db.Raw("PRAGMA journal_mode").Scan(&mode).Error)
+	require.NoError(t, db.ex.QueryRow(context.Background(), "PRAGMA journal_mode").Scan(&mode))
 	assert.Equal(t, "wal", strings.ToLower(mode), "the local daemon uses WAL mode")
 
 	_, statErr := os.Stat(filepath.Join(dir, "nested", "flywheel.db"))

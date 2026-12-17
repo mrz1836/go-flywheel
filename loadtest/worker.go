@@ -14,7 +14,7 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // outageState is the shared switch the downstream-outage fault flips and the
@@ -245,7 +245,7 @@ func (w loadWorker) Work(ctx context.Context, job *flywheel.Job[loadArgs]) (flyw
 	// the ladder that reschedules the job is the one MaxRetryBackoff caps — the
 	// whole point of the measurement.
 	if w.outage != nil {
-		if now := models.ClockFrom(ctx).Now(ctx); w.outage.failing(now) {
+		if now := clock.ClockFrom(ctx).Now(ctx); w.outage.failing(now) {
 			w.outage.failures.Add(1)
 			return flywheel.Result{}, errTransientLoad
 		}

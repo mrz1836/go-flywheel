@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	flywheel "github.com/mrz1836/go-flywheel"
-	"gorm.io/gorm"
 )
 
 // schemaSeq disambiguates schema names minted within one process.
@@ -61,6 +61,10 @@ func validSchemaName(name string) bool {
 	return true
 }
 
+// pgDialect names PostgreSQL to the runtime's schema files and its index and
+// storage sets: every pool the harness opens is pgx on PostgreSQL.
+const pgDialect = string(flywheel.DialectPostgres)
+
 // withSearchPath appends a search_path runtime parameter to a Postgres DSN so
 // every connection on the resulting pool resolves unqualified names to the given
 // schema first. It is how a run gets its own copy of the runtime's tables
@@ -74,22 +78,22 @@ func withSearchPath(dsn, schema string) string {
 }
 
 // createSchema creates the run's isolated schema on the admin connection.
-func createSchema(ctx context.Context, admin *gorm.DB, schema string) error {
+func createSchema(ctx context.Context, admin pgdb, schema string) error {
 	if !validSchemaName(schema) {
 		return fmt.Errorf("loadtest: refusing to create schema %q: %w", schema, ErrInvalidConfig)
 	}
-	if err := admin.WithContext(ctx).Exec(`CREATE SCHEMA ` + schema).Error; err != nil {
+	if _, err := admin.ex.Exec(ctx, `CREATE SCHEMA `+schema); err != nil {
 		return fmt.Errorf("loadtest: create schema %s: %w", schema, err)
 	}
 	return nil
 }
 
 // dropSchema removes the run's schema and everything in it.
-func dropSchema(ctx context.Context, admin *gorm.DB, schema string) error {
+func dropSchema(ctx context.Context, admin pgdb, schema string) error {
 	if !validSchemaName(schema) {
 		return fmt.Errorf("loadtest: refusing to drop schema %q: %w", schema, ErrInvalidConfig)
 	}
-	if err := admin.WithContext(ctx).Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`).Error; err != nil {
+	if _, err := admin.ex.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`); err != nil {
 		return fmt.Errorf("loadtest: drop schema %s: %w", schema, err)
 	}
 	return nil
@@ -127,11 +131,8 @@ func retryDrop(ctx context.Context, drop func(context.Context) error) error {
 // (Config.ExplorerIndexes), from the runtime's own ExplorerIndexSet; none
 // installs none.
 func installSchema(
-	ctx context.Context, db *gorm.DB, cond IndexCondition, storage StorageCondition, explorer ...string,
+	ctx context.Context, db pgdb, cond IndexCondition, storage StorageCondition, explorer ...string,
 ) error {
-	if db.Name() != "postgres" {
-		return fmt.Errorf("loadtest: target dialect is %q: %w", db.Name(), ErrUnsupportedDialect)
-	}
 	if !cond.Valid() {
 		return fmt.Errorf("loadtest: unknown index condition %q: %w", cond, ErrInvalidConfig)
 	}
@@ -151,7 +152,7 @@ func installSchema(
 		return err
 	}
 
-	set, err := flywheel.IndexSet(db.Name())
+	set, err := flywheel.IndexSet(pgDialect)
 	if err != nil {
 		return fmt.Errorf("loadtest: index set: %w", err)
 	}
@@ -159,7 +160,7 @@ func installSchema(
 		if cond == IndexesCorrectness && idx.Kind != flywheel.IndexCorrectness {
 			continue
 		}
-		if err := db.WithContext(ctx).Exec(idx.DDL).Error; err != nil {
+		if _, err := db.ex.Exec(ctx, idx.DDL); err != nil {
 			return fmt.Errorf("loadtest: create index %s: %w", idx.Name, err)
 		}
 	}
@@ -169,8 +170,8 @@ func installSchema(
 // installTables applies the runtime's schema files to the run's fresh schema,
 // each whole and in a transaction of its own, as a host's migration tool applies
 // them. It records no schema version: nothing in a run reads one.
-func installTables(ctx context.Context, db *gorm.DB) error {
-	fsys, err := flywheel.Migrations(db.Name())
+func installTables(ctx context.Context, db pgdb) error {
+	fsys, err := flywheel.Migrations(pgDialect)
 	if err != nil {
 		return fmt.Errorf("loadtest: schema files: %w", err)
 	}
@@ -183,8 +184,9 @@ func installTables(ctx context.Context, db *gorm.DB) error {
 		if err != nil {
 			return fmt.Errorf("loadtest: schema files: %w", err)
 		}
-		if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			return tx.Exec(string(raw)).Error
+		if err := pgx.BeginFunc(ctx, db.pool, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, string(raw))
+			return err
 		}); err != nil {
 			return fmt.Errorf("loadtest: apply %s: %w", entry.Name(), err)
 		}
@@ -195,14 +197,14 @@ func installTables(ctx context.Context, db *gorm.DB) error {
 // installExplorerIndexes creates the named explorer indexes, sourcing their DDL
 // from the runtime's ExplorerIndexSet as the conditions source theirs from
 // IndexSet, and fails on a name the set does not declare.
-func installExplorerIndexes(ctx context.Context, db *gorm.DB, names []string) error {
+func installExplorerIndexes(ctx context.Context, db pgdb, names []string) error {
 	if len(names) == 0 {
 		return nil
 	}
 	if err := validateExplorerIndexes(names); err != nil {
 		return err
 	}
-	set, err := flywheel.ExplorerIndexSet(db.Name())
+	set, err := flywheel.ExplorerIndexSet(pgDialect)
 	if err != nil {
 		return fmt.Errorf("loadtest: explorer index set: %w", err)
 	}
@@ -211,14 +213,14 @@ func installExplorerIndexes(ctx context.Context, db *gorm.DB, names []string) er
 		if !slices.Contains(names, strings.TrimPrefix(idx.Name, explorerIndexPrefix)) {
 			continue
 		}
-		if err := db.WithContext(ctx).Exec(idx.DDL).Error; err != nil {
+		if _, err := db.ex.Exec(ctx, idx.DDL); err != nil {
 			return fmt.Errorf("loadtest: create index %s: %w", idx.Name, err)
 		}
 		installed++
 	}
 	if installed != len(names) {
 		return fmt.Errorf("loadtest: %s declares %d of the explorer indexes %v: %w",
-			db.Name(), installed, names, ErrInvalidConfig)
+			pgDialect, installed, names, ErrInvalidConfig)
 	}
 	return nil
 }
@@ -235,16 +237,16 @@ func installExplorerIndexes(ctx context.Context, db *gorm.DB, names []string) er
 // not with Migrate, so they arrive with no reloptions and there is nothing to strip —
 // and an ALTER that wrote reloptions would leave a fingerprint in pg_class,
 // which is exactly what the report reads back to tell the two arms apart.
-func applyStorage(ctx context.Context, db *gorm.DB, storage StorageCondition) error {
+func applyStorage(ctx context.Context, db pgdb, storage StorageCondition) error {
 	if storage != StorageTuned {
 		return nil
 	}
-	ddl, err := flywheel.StorageParameters(db.Name())
+	ddl, err := flywheel.StorageParameters(pgDialect)
 	if err != nil {
 		return fmt.Errorf("loadtest: storage parameters: %w", err)
 	}
 	for _, stmt := range ddl {
-		if err := db.WithContext(ctx).Exec(stmt).Error; err != nil {
+		if _, err := db.ex.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("loadtest: apply storage parameters: %w", err)
 		}
 	}
@@ -258,33 +260,30 @@ func applyStorage(ctx context.Context, db *gorm.DB, storage StorageCondition) er
 // It follows the precedent the index condition set: the report names the
 // installed indexes, not the requested condition, because the two can differ and
 // the artifact is what someone reads a year later.
-func installedStorage(ctx context.Context, db *gorm.DB) (map[string]string, error) {
-	var rows []struct {
-		Relname    string
-		Reloptions string
-	}
-	if err := db.WithContext(ctx).Raw(`
+func installedStorage(ctx context.Context, db pgdb) (map[string]string, error) {
+	out := map[string]string{}
+	if err := queryEach(ctx, db.ex, `
 		SELECT c.relname, coalesce(array_to_string(c.reloptions, ','), '') AS reloptions
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = current_schema() AND c.relkind = 'r'
-		ORDER BY c.relname`).Scan(&rows).Error; err != nil {
+		ORDER BY c.relname`, nil, func(rows flywheel.Rows) error {
+		var relname, reloptions string
+		err := rows.Scan(&relname, &reloptions)
+		out[relname] = reloptions
+		return err
+	}); err != nil {
 		return nil, fmt.Errorf("loadtest: read storage parameters: %w", err)
-	}
-	out := make(map[string]string, len(rows))
-	for _, r := range rows {
-		out[r.Relname] = r.Reloptions
 	}
 	return out, nil
 }
 
 // installedIndexes lists the indexes present in the current schema, so a run can
 // report the condition it actually got rather than the one it asked for.
-func installedIndexes(ctx context.Context, db *gorm.DB) ([]string, error) {
-	var names []string
-	if err := db.WithContext(ctx).Raw(
-		`SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() ORDER BY indexname`,
-	).Scan(&names).Error; err != nil {
+func installedIndexes(ctx context.Context, db pgdb) ([]string, error) {
+	names, err := queryStrings(ctx, db.ex,
+		`SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() ORDER BY indexname`)
+	if err != nil {
 		return nil, fmt.Errorf("loadtest: list installed indexes: %w", err)
 	}
 	return names, nil

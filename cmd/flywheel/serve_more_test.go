@@ -14,11 +14,9 @@ import (
 func TestRunServeFailsToMigrateOnClosedDB(t *testing.T) {
 	t.Parallel()
 	db := newCLITestDB(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
+	db.close()
 
-	err = runServe(context.Background(), &Config{Runtime: defaultConfig().Runtime}, db, flywheel.NewSQLiteDriver(executorOf(db)))
+	err := runServe(context.Background(), &Config{Runtime: defaultConfig().Runtime}, db.ex, flywheel.NewSQLiteDriver(db.ex))
 	require.Error(t, err, "serve fails to migrate against a closed database")
 	assert.Contains(t, err.Error(), "migrate")
 }
@@ -35,7 +33,7 @@ func TestRunServeFailsToDisableOrphansOnAListFailure(t *testing.T) {
 		Schedules: []ScheduleEntry{{Slug: "x", Worker: "exec", Every: Duration(time.Minute), Exec: &execSpec{Command: "true"}}},
 	}
 
-	err := runServe(context.Background(), cfg, db, flywheel.NewSQLiteDriver(executorOf(db)))
+	err := runServe(context.Background(), cfg, db.ex, flywheel.NewSQLiteDriver(db.ex))
 	require.Error(t, err, "serve fails when it cannot disable the orphaned schedules")
 	assert.Contains(t, err.Error(), "reconcile schedules: ")
 }
@@ -46,7 +44,7 @@ func TestRunServeFailsToBuildNodeWithNoQueues(t *testing.T) {
 	// makes NewNode reject the runner, exercising serve's node-build error branch.
 	db := newCLITestDB(t)
 	cfg := &Config{Runtime: RuntimeConfig{Queues: nil, Concurrency: 1}}
-	err := runServe(context.Background(), cfg, db, flywheel.NewSQLiteDriver(executorOf(db)))
+	err := runServe(context.Background(), cfg, db.ex, flywheel.NewSQLiteDriver(db.ex))
 	require.Error(t, err, "a runtime with no queues cannot build a node")
 }
 
@@ -60,13 +58,11 @@ func TestCLIServeFailsOnUnopenableDB(t *testing.T) {
 func TestRunDoctorReportsUnreachableDatabase(t *testing.T) {
 	t.Parallel()
 	db := newCLITestDB(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
+	db.close()
 
 	var buf bytes.Buffer
 	cfg := &Config{DB: DBConfig{SQLite: "x"}, Runtime: defaultConfig().Runtime}
-	err = runDoctor(context.Background(), &buf, "cfg.yaml", cfg, db, cliTestDriver(t, db))
+	err := runDoctor(context.Background(), &buf, "cfg.yaml", cfg, db.ex, cliTestDriver(t, db.ex))
 	require.Error(t, err, "a closed database is reported as unreachable")
 	assert.Contains(t, err.Error(), "database unreachable")
 }
@@ -83,7 +79,7 @@ func TestRunDoctorHappyPathReportsOK(t *testing.T) {
 			{Slug: "ping", Worker: "http", Every: Duration(time.Minute), HTTP: &httpSpec{URL: "https://x.test"}},
 		},
 	}
-	require.NoError(t, runDoctor(context.Background(), &buf, "cfg.yaml", cfg, db, cliTestDriver(t, db)))
+	require.NoError(t, runDoctor(context.Background(), &buf, "cfg.yaml", cfg, db.ex, cliTestDriver(t, db.ex)))
 	out := buf.String()
 	assert.Contains(t, out, "status:       OK")
 	assert.Contains(t, out, "sqlite:", "the sqlite hardening line is printed for a sqlite config")

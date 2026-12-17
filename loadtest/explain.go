@@ -14,8 +14,6 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"gorm.io/datatypes"
-	"gorm.io/gorm"
 )
 
 // ErrClaimSQLUnrecognized reports that the statement the PostgreSQL driver
@@ -345,41 +343,47 @@ type ExplainReport struct {
 }
 
 // captureClaimSQL runs one Dequeue through the real PostgreSQL driver and
-// returns the statement it emitted, with its bind values interpolated.
+// returns the statement it sent, with its bound values inlined.
 //
 // The call runs inside a transaction that is always rolled back. That is not
 // tidiness: Dequeue is an UPDATE, and a capture that committed would claim rows
 // out of the table the matrix is about to measure against.
 //
-// The statement is taken where it leaves for the database: the transaction's
-// connection is wrapped in a statementCapture for the call. The claim lives
-// once, inside an unexported method, so this is how the tool explains the
-// query the driver actually sends without the driver growing a seam to expose
-// it. The dialector then interpolates the bind values, the rendering GORM's
-// logger gives a statement, so the result is directly re-executable.
+// The statement is taken where it leaves the runtime: the driver runs on a
+// transaction begun on a statementLog, which records the statement exactly as
+// the driver wrote it, with its values. The claim lives once, inside an
+// unexported method, so this is how the tool explains the query the driver
+// actually sends without the driver growing a seam to expose it. inlineSQL then
+// renders the values in, so the result is directly re-executable.
 func captureClaimSQL(
-	ctx context.Context, db *gorm.DB, queues []string, class string, claimAny bool, limit int, lease time.Duration,
+	ctx context.Context, db pgdb, queues []string, class string, claimAny bool, limit int, lease time.Duration,
 ) (string, error) {
-	tx := db.WithContext(ctx).Begin()
-	if tx.Error != nil {
-		return "", fmt.Errorf("loadtest: begin capture transaction: %w", tx.Error)
+	log := newStatementLog(db.ex)
+	tx, err := log.Begin(ctx)
+	if err != nil {
+		return "", fmt.Errorf("loadtest: begin capture transaction: %w", err)
 	}
-	capture := &statementCapture{ConnPool: tx.Statement.ConnPool}
-	tx.Statement.ConnPool = capture
-	_, dequeueErr := flywheel.NewPostgresDriver(executorOf(tx)).Dequeue(
+	_, dequeueErr := flywheel.NewPostgresDriver(tx).Dequeue(
 		ctx, queues, flywheel.ExecutorClass(class), claimAny, limit, lease,
 	)
-	tx.Statement.ConnPool = capture.ConnPool
-	if err := tx.Rollback().Error; err != nil {
+	if err := tx.Rollback(context.WithoutCancel(ctx)); err != nil {
 		return "", fmt.Errorf("loadtest: roll back capture transaction: %w", err)
 	}
 	if dequeueErr != nil {
 		return "", fmt.Errorf("loadtest: capture claim SQL: %w", dequeueErr)
 	}
-	if strings.TrimSpace(capture.query) == "" {
+	// The claim is the one statement between the transaction's BEGIN and its
+	// ROLLBACK.
+	var claim recordedStatement
+	for _, s := range log.statements() {
+		if s.query != "BEGIN" && s.query != "ROLLBACK" {
+			claim = s
+		}
+	}
+	if strings.TrimSpace(claim.query) == "" {
 		return "", fmt.Errorf("loadtest: %w: the driver sent no statement", ErrClaimSQLUnrecognized)
 	}
-	return pinLeaseToken(db.Explain(capture.query, capture.args...)), nil
+	return pinLeaseToken(inlineSQL(claim.query, claim.args)), nil
 }
 
 // pinnedLeaseToken is the value every captured statement's lease_token is
@@ -428,8 +432,8 @@ func inClassPredicate(class string) string {
 	return "executor_class IN (" + pgLiteral(class) + ", '')"
 }
 
-// pgLiteral renders a string as a PostgreSQL literal, matching how the GORM
-// dialector interpolates one.
+// pgLiteral renders a string as a PostgreSQL literal, with its quotes doubled:
+// the rendering inlineSQL gives a bound string.
 func pgLiteral(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
 // rewriteClassPredicate turns the emitted OR spelling into the IN spelling.
@@ -454,20 +458,20 @@ func rewriteClassPredicate(sql, class string) (string, error) {
 // index of that name does nothing and returns success — so without the drop,
 // every variant after the first would silently measure the first one's
 // definition.
-func installClaimIndex(ctx context.Context, db *gorm.DB, ddl string) error {
-	if err := db.WithContext(ctx).Exec(`DROP INDEX IF EXISTS ` + claimIndexName).Error; err != nil {
+func installClaimIndex(ctx context.Context, db pgdb, ddl string) error {
+	if _, err := db.ex.Exec(ctx, `DROP INDEX IF EXISTS `+claimIndexName); err != nil {
 		return fmt.Errorf("loadtest: drop %s: %w", claimIndexName, err)
 	}
 	if ddl == "" {
 		return nil
 	}
-	if err := db.WithContext(ctx).Exec(ddl).Error; err != nil {
+	if _, err := db.ex.Exec(ctx, ddl); err != nil {
 		return fmt.Errorf("loadtest: create %s: %w", claimIndexName, err)
 	}
 	// A fresh index carries no planner statistics until the table is analyzed,
 	// and a variant measured against stale statistics is a variant measured
 	// against the previous variant's plan.
-	if err := db.WithContext(ctx).Exec(`ANALYZE jobs`).Error; err != nil {
+	if _, err := db.ex.Exec(ctx, `ANALYZE jobs`); err != nil {
 		return fmt.Errorf("loadtest: analyze jobs: %w", err)
 	}
 	return nil
@@ -481,20 +485,25 @@ func installClaimIndex(ctx context.Context, db *gorm.DB, ddl string) error {
 // transaction, and a rollback that fails is a hard error rather than a warning:
 // the isolation this function promises is the only reason the matrix's cells are
 // comparable.
-func explainStatement(ctx context.Context, db *gorm.DB, sql string) ([]string, error) {
-	tx := db.WithContext(ctx).Begin()
-	if tx.Error != nil {
-		return nil, fmt.Errorf("loadtest: begin explain transaction: %w", tx.Error)
+func explainStatement(ctx context.Context, db pgdb, sql string) ([]string, error) {
+	tx, err := beginTx(ctx, db.ex)
+	if err != nil {
+		return nil, fmt.Errorf("loadtest: begin explain transaction: %w", err)
 	}
-	var lines []string
-	explainErr := tx.Raw("EXPLAIN (ANALYZE, BUFFERS) " + sql).Scan(&lines).Error
-	if err := tx.Rollback().Error; err != nil {
+	lines, explainErr := explainLines(ctx, tx, sql)
+	if err := tx.Rollback(context.WithoutCancel(ctx)); err != nil {
 		return nil, fmt.Errorf("loadtest: roll back explain transaction: %w", errors.Join(explainErr, err))
 	}
 	if explainErr != nil {
 		return nil, fmt.Errorf("loadtest: explain claim: %w", explainErr)
 	}
 	return lines, nil
+}
+
+// explainLines runs EXPLAIN (ANALYZE, BUFFERS) of sql, a statement with its
+// values inlined, on ex and returns the plan's lines.
+func explainLines(ctx context.Context, ex flywheel.Executor, sql string) ([]string, error) {
+	return queryStrings(ctx, ex, "EXPLAIN (ANALYZE, BUFFERS) "+sql)
 }
 
 // scanKinds are the node types that read a table, longest first so a prefix
@@ -722,7 +731,7 @@ func explainClasses(class string) []string {
 //
 // Rows are materialized one batch at a time rather than all at once: at a
 // million rows the difference is a few megabytes against a few hundred.
-func seedClaimable(ctx context.Context, db *gorm.DB, cfg ExplainConfig, queues, classes []string) error {
+func seedClaimable(ctx context.Context, db pgdb, cfg ExplainConfig, queues, classes []string) error {
 	specs := generate(Config{Jobs: cfg.Jobs, Seed: cfg.Seed, Mix: WorkloadDrainOnly})
 	ids := rand.New(rand.NewPCG(uint64(cfg.Seed), streamID)) //nolint:gosec // reproducibility, not security
 
@@ -731,7 +740,7 @@ func seedClaimable(ctx context.Context, db *gorm.DB, cfg ExplainConfig, queues, 
 		if len(batch) == 0 {
 			return nil
 		}
-		if err := db.WithContext(ctx).CreateInBatches(batch, bulkBatch).Error; err != nil {
+		if err := copyJobRows(ctx, db, batch); err != nil {
 			return fmt.Errorf("loadtest: seed claimable rows: %w", err)
 		}
 		batch = batch[:0]
@@ -751,17 +760,17 @@ func seedClaimable(ctx context.Context, db *gorm.DB, cfg ExplainConfig, queues, 
 			ID:            newMonotoneID(at, ids),
 			CreatedAt:     at,
 			UpdatedAt:     at,
-			Metadata:      datatypes.JSON(`{}`),
+			Metadata:      []byte(`{}`),
 			Kind:          loadKind,
 			Queue:         queues[i%len(queues)],
-			Args:          datatypes.JSON(payload),
+			Args:          payload,
 			Priority:      spec.Priority,
 			State:         string(flywheel.StateAvailable),
 			Attempt:       0,
 			MaxAttempts:   25,
 			ScheduledAt:   at,
 			ExecutorClass: classes[i%len(classes)],
-			Tags:          datatypes.JSON(`[]`),
+			Tags:          []byte(`[]`),
 		})
 		if len(batch) == bulkBatch {
 			if err := flush(); err != nil {
@@ -810,9 +819,6 @@ func ExplainClaim(ctx context.Context, cfg ExplainConfig) (ExplainReport, error)
 		return report, fmt.Errorf("loadtest: open admin pool: %w", err)
 	}
 	defer closePool(admin)
-	if admin.Name() != "postgres" {
-		return report, fmt.Errorf("loadtest: target dialect is %q: %w", admin.Name(), ErrUnsupportedDialect)
-	}
 
 	schema := newSchemaName()
 	report.Schema = schema
@@ -836,7 +842,7 @@ func ExplainClaim(ctx context.Context, cfg ExplainConfig) (ExplainReport, error)
 	if err = seedClaimable(ctx, db, cfg, queues, classes); err != nil {
 		return report, err
 	}
-	if err = db.WithContext(ctx).Exec(`ANALYZE jobs`).Error; err != nil {
+	if _, err = db.ex.Exec(ctx, `ANALYZE jobs`); err != nil {
 		return report, fmt.Errorf("loadtest: analyze jobs: %w", err)
 	}
 	report.Server = scalarString(ctx, db, `SELECT version()`)
@@ -881,8 +887,8 @@ func ExplainClaim(ctx context.Context, cfg ExplainConfig) (ExplainReport, error)
 func captureStatements(
 	ctx context.Context, cfg ExplainConfig, schema string, queues []string,
 ) ([]ExplainStatement, error) {
-	// A pool of its own, so installing the recording logger cannot perturb the
-	// pool the matrix measures on.
+	// A pool of its own, so the recording executor's transactions cannot
+	// perturb the pool the matrix measures on.
 	capture, err := openPool(withSearchPath(cfg.DSN, schema), 1)
 	if err != nil {
 		return nil, fmt.Errorf("loadtest: open capture pool: %w", err)
@@ -953,8 +959,9 @@ func explainNotes(cfg ExplainConfig, classes []string) []string {
 				"slowly would be worse than the one it replaced.",
 			idleQueue,
 		),
-		"Every statement was captured from postgresDriver.Dequeue through a recording GORM logger and " +
-			"explained verbatim; P1 differs from P0 by exactly one documented Replace of the class clause.",
+		"Every statement was captured from postgresDriver.Dequeue through a recording executor, its bound " +
+			"values inlined, and explained verbatim; P1 differs from P0 by exactly one documented Replace of the " +
+			"class clause.",
 		"EXPLAIN (ANALYZE) executes the claim, so every capture ran inside a transaction that was rolled back. " +
 			"The seeded table is identical for every cell.",
 	}
@@ -973,34 +980,21 @@ func quoteEmpty(classes []string) []string {
 	return out
 }
 
-// closePool releases a pool's underlying connections. Errors are dropped: this
-// runs on deferred teardown paths where the measurement is already taken, and
-// failing a completed run because a socket close returned late would throw away
-// the artifact.
-func closePool(db *gorm.DB) {
-	if db == nil {
-		return
-	}
-	if sqlDB, err := db.DB(); err == nil {
-		_ = sqlDB.Close()
-	}
-}
-
 // scalarString and scalarInt read one value for the report header. A failure
 // yields the zero value: these are descriptive fields, and a run that measured
 // its whole matrix should not fail because the server declined to state its
 // version.
-func scalarString(ctx context.Context, db *gorm.DB, query string) string {
+func scalarString(ctx context.Context, db pgdb, query string) string {
 	var out string
-	if err := db.WithContext(ctx).Raw(query).Scan(&out).Error; err != nil {
+	if err := db.ex.QueryRow(ctx, query).Scan(&out); err != nil {
 		return ""
 	}
 	return out
 }
 
-func scalarInt(ctx context.Context, db *gorm.DB, query string) int64 {
+func scalarInt(ctx context.Context, db pgdb, query string) int64 {
 	var out int64
-	if err := db.WithContext(ctx).Raw(query).Scan(&out).Error; err != nil {
+	if err := db.ex.QueryRow(ctx, query).Scan(&out); err != nil {
 		return 0
 	}
 	return out

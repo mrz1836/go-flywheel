@@ -21,13 +21,13 @@ func newKindsCmd(configPath *string) *cobra.Command {
 			"publishes none of its own.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
-			records, err := flywheel.ListKinds(cmd.Context(), executorOf(db))
+			records, err := flywheel.ListKinds(cmd.Context(), db.ex)
 			if err != nil {
 				return err
 			}

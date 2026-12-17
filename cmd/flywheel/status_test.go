@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -21,7 +21,7 @@ var statusAnchor = time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
 // statusClockCtx returns a context carrying a fixed clock at statusAnchor, so the
 // status command reads "now" deterministically.
 func statusClockCtx() context.Context {
-	return models.WithClock(context.Background(), models.NewFixedClock(statusAnchor))
+	return clock.WithClock(context.Background(), clock.NewFixedClock(statusAnchor))
 }
 
 // seedStatusJobs inserts a known spread of jobs — one ready, one running, one
@@ -32,9 +32,9 @@ func seedStatusJobs(t *testing.T, cfgPath string) {
 	t.Helper()
 	loaded, err := LoadConfig(cfgPath)
 	require.NoError(t, err)
-	db, _, err := openDB(loaded)
+	db, err := openDB(loaded)
 	require.NoError(t, err)
-	defer closeDB(db)
+	defer db.close()
 
 	now := statusAnchor
 	past := now.Add(-time.Minute)
@@ -42,11 +42,10 @@ func seedStatusJobs(t *testing.T, cfgPath string) {
 	finalized := now.Add(-time.Hour)
 
 	insertJob := func(id, kind, state string, scheduledAt time.Time, finalizedAt any) {
-		require.NoError(t, db.Exec(
-			`INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, finalized_at, executor_class, tags, created_at, updated_at, metadata)
-			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		mustExec(t, db.ex, `INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, finalized_at, executor_class, tags, created_at, updated_at, metadata)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 			id, kind, "default", "{}", 100, state, 1, 25, scheduledAt, finalizedAt, "", "[]", now, now, "{}",
-		).Error)
+		)
 	}
 	insertJob("st-ready", "exec", "available", past, nil)
 	insertJob("st-run", "exec", "running", past, nil)
@@ -54,11 +53,10 @@ func seedStatusJobs(t *testing.T, cfgPath string) {
 	insertJob("st-ahead", "exec", "scheduled", ahead, nil)
 	insertJob("st-fail", "exec", "discarded", past, finalized)
 
-	require.NoError(t, db.Exec(
-		`INSERT INTO job_runs(id, job_id, attempt, executor_class, executor_id, started_at, outcome, error_class, error_message, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
+	mustExec(t, db.ex, `INSERT INTO job_runs(id, job_id, attempt, executor_class, executor_id, started_at, outcome, error_class, error_message, created_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
 		"st-fail-run", "st-fail", 1, "local", "h", finalized, "error", "permanent", "kaboom", finalized,
-	).Error)
+	)
 }
 
 func TestCLIStatusTextReport(t *testing.T) {

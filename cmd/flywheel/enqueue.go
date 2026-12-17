@@ -32,11 +32,11 @@ func newEnqueueCmd(configPath *string) *cobra.Command {
 				return fmt.Errorf("the args argument must be valid JSON")
 			}
 
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
 			opts := flywheel.InsertOpts{Queue: queue, UniqueKey: unique, Priority: priority}
 			if at != "" {
@@ -47,7 +47,7 @@ func newEnqueueCmd(configPath *string) *cobra.Command {
 				opts.ScheduleAt = &ts
 			}
 
-			id, err := flywheel.Enqueue(cmd.Context(), flywheel.NewClient(executorOf(db)), kind, payload, opts)
+			id, err := flywheel.Enqueue(cmd.Context(), flywheel.NewClient(db.ex), kind, payload, opts)
 			if err != nil {
 				return describeCollision(err)
 			}

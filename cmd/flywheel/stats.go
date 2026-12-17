@@ -9,9 +9,8 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/spf13/cobra"
-	"gorm.io/gorm"
 )
 
 // defaultStatsWindow is the window `flywheel stats` reports when --since is
@@ -49,15 +48,15 @@ func newStatsCmd(configPath *string) *cobra.Command {
 				return fmt.Errorf("invalid --by %q: want %s, %s, or %s", by,
 					flywheel.StatsByKind, flywheel.StatsByQueue, flywheel.StatsByKindQueue)
 			}
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
 			ctx := cmd.Context()
-			now := models.ClockFrom(ctx).Now(ctx)
-			return runStats(ctx, cmd.OutOrStdout(), db, flywheel.StatsParams{
+			now := clock.ClockFrom(ctx).Now(ctx)
+			return runStats(ctx, cmd.OutOrStdout(), db.ex, flywheel.StatsParams{
 				From: now.Add(-window), To: now, Kind: kind, Queue: queue, GroupBy: groupBy,
 			}, asJSON)
 		},
@@ -74,8 +73,8 @@ func newStatsCmd(configPath *string) *cobra.Command {
 // runStats reads the statistics for p through db and writes them to w, as JSON
 // or a table. A window past what the rollups cover returns ErrStatsNotRolledUp
 // unchanged: its message already names the fix.
-func runStats(ctx context.Context, w io.Writer, db *gorm.DB, p flywheel.StatsParams, asJSON bool) error {
-	res, err := flywheel.Stats(ctx, executorOf(db), p)
+func runStats(ctx context.Context, w io.Writer, db flywheel.Executor, p flywheel.StatsParams, asJSON bool) error {
+	res, err := flywheel.Stats(ctx, db, p)
 	if err != nil {
 		return err
 	}
@@ -208,12 +207,12 @@ func newStatsRebuildCmd(configPath *string) *cobra.Command {
 				return fmt.Errorf("invalid range: --from %s must be before --to %s",
 					fromT.Format(time.RFC3339), toT.Format(time.RFC3339))
 			}
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
-			return runStatsRebuild(cmd.Context(), cmd.OutOrStdout(), db,
+			defer db.close()
+			return runStatsRebuild(cmd.Context(), cmd.OutOrStdout(), db.ex,
 				flywheel.RebuildOpts{From: fromT, To: toT, Force: force})
 		},
 	}
@@ -233,15 +232,15 @@ func newStatsRebuildCmd(configPath *string) *cobra.Command {
 // outlasted the daemon's own recheck — become visible to the recount here. The
 // backfill reads all of job_runs once, which a manual repair can afford and the
 // library's targeted RebuildStats does not pay.
-func runStatsRebuild(ctx context.Context, w io.Writer, db *gorm.DB, opts flywheel.RebuildOpts) error {
-	added, err := flywheel.BackfillRunFinishes(ctx, executorOf(db))
+func runStatsRebuild(ctx context.Context, w io.Writer, db flywheel.Executor, opts flywheel.RebuildOpts) error {
+	added, err := flywheel.BackfillRunFinishes(ctx, db)
 	if err != nil {
 		return err
 	}
 	if added > 0 {
 		_, _ = fmt.Fprintf(w, "backfilled %d finish-log entr(ies) for runs an older release finalized\n", added)
 	}
-	res, err := flywheel.RebuildStats(ctx, executorOf(db), opts)
+	res, err := flywheel.RebuildStats(ctx, db, opts)
 	if err != nil {
 		if errors.Is(err, flywheel.ErrValidation) && res.Hours > 0 {
 			_, _ = fmt.Fprintf(w, "rebuilt %d hour(s) before stopping\n", res.Hours)

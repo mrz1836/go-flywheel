@@ -235,10 +235,10 @@ func (w *EnrichWorker) Work(ctx context.Context, job *flywheel.Job[EnrichArgs]) 
         return flywheel.Result{}, err
     }
     // Record which attempt fetched this. A retry writes another row carrying its own run id.
-    if err := w.db.WithContext(ctx).Create(&SourceFetch{
-        JobRunID: job.RunID, // FK -> job_runs.id
-        Payload:  data,
-    }).Error; err != nil {
+    if _, err := w.db.ExecContext(ctx,
+        `INSERT INTO source_fetches (job_run_id, payload) VALUES ($1, $2)`,
+        job.RunID, data, // job_run_id: FK -> job_runs.id
+    ); err != nil {
         return flywheel.Result{}, err
     }
     // Structured output is stored on the JobRun, queryable later without a side table.

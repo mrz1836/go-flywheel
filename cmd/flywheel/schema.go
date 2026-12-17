@@ -173,16 +173,16 @@ func newSchemaDiffCmd(configPath *string) *cobra.Command {
 			"declares jsonb, fails the command, naming every one. It reads the database and changes nothing.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
-			statements, err := flywheel.SchemaDiff(cmd.Context(), executorOf(db))
+			defer db.close()
+			statements, err := flywheel.SchemaDiff(cmd.Context(), db.ex)
 			if err != nil {
 				return fmt.Errorf("schema diff: %w", err)
 			}
-			first, err := firstSchemaFile(db.Name())
+			first, err := firstSchemaFile(string(db.dialect))
 			if err != nil {
 				return fmt.Errorf("schema diff: %w", err)
 			}

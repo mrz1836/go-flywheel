@@ -530,8 +530,8 @@ func Indexes(dialect string) ([]string, error) {
 	return core.Indexes(dialect)
 }
 
-// InsertMany enqueues many jobs in bounded chunks, on BatchOpts.Exec or
-// BatchOpts.Tx when set, else on the Client's connection.
+// InsertMany enqueues many jobs in bounded chunks, on BatchOpts.Exec when set,
+// else on the Client's executor.
 func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpts) (BatchResult, error) {
 	return core.InsertMany(ctx, c, items, opts)
 }
@@ -873,8 +873,8 @@ func SchemaVersion(ctx context.Context, db Executor) (int, error) {
 	return core.SchemaVersion(ctx, db)
 }
 
-// SeedRun writes one job_runs row and returns its id, on RunSeed.Exec or
-// RunSeed.Tx when set (db may then be nil), else on db.
+// SeedRun writes one job_runs row through db, which is required, and returns
+// its id.
 func SeedRun(ctx context.Context, db Executor, seed RunSeed) (string, error) {
 	return core.SeedRun(ctx, db, seed)
 }

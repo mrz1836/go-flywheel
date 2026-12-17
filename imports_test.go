@@ -1,11 +1,13 @@
 package flywheel_test
 
 import (
+	"encoding/json"
 	"os/exec"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -115,4 +117,49 @@ func TestCoreImportsNoSQLiteDriver(t *testing.T) {
 	}
 	slices.Sort(edges)
 	require.Empty(t, edges, "library packages that link a SQLite driver")
+}
+
+// gormModules are the modules a GORM handle brought into the build: GORM, its
+// PostgreSQL driver and SQLite dialector, gorm.io/datatypes, and the MySQL
+// driver datatypes pulls in.
+//
+//nolint:gochecknoglobals // shared expectation fixture
+var gormModules = []string{
+	"gorm.io/gorm",
+	"gorm.io/driver/postgres",
+	"gorm.io/driver/mysql",
+	"gorm.io/datatypes",
+	"github.com/glebarez/sqlite",
+	"github.com/go-sql-driver/mysql",
+}
+
+// TestModuleDoesNotRequireGORM proves no package of this module, its tests,
+// its examples, the CLI and the load harness included, needs GORM or the
+// modules that came with it, and that go.mod does not require them. go mod why
+// loads every package under every build tag, so a failure names the import path
+// that still reaches the module.
+func TestModuleDoesNotRequireGORM(t *testing.T) {
+	t.Parallel()
+	args := append([]string{"mod", "why", "-m"}, gormModules...)
+	out, err := exec.CommandContext(t.Context(), "go", args...).Output()
+	require.NoError(t, err)
+	var answered []string
+	for block := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n\n") {
+		header, body, _ := strings.Cut(block, "\n")
+		module := strings.TrimPrefix(header, "# ")
+		answered = append(answered, module)
+		assert.Equal(t, "(main module does not need module "+module+")", strings.TrimSpace(body),
+			"the import path that still needs %s", module)
+	}
+	require.Equal(t, gormModules, answered, "go mod why answers once for each module, in order")
+
+	out, err = exec.CommandContext(t.Context(), "go", "mod", "edit", "-json").Output()
+	require.NoError(t, err)
+	var mod struct {
+		Require []struct{ Path string }
+	}
+	require.NoError(t, json.Unmarshal(out, &mod))
+	for _, req := range mod.Require {
+		assert.NotContains(t, gormModules, req.Path, "go.mod still requires it")
+	}
 }

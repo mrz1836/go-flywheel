@@ -14,7 +14,7 @@ import (
 // reports are committed under docs/, so a DSN that reached one would publish a
 // password to a public repository and trip the secret scanner on the way.
 //
-// The cases cover both DSN forms gorm accepts and, deliberately, several
+// The cases cover both DSN forms pgx accepts and, deliberately, several
 // malformed ones: the function must fail closed, because a best-effort redaction
 // of a string it could not parse is exactly how a credential escapes.
 func TestRedactDSNNeverLeaksCredentials(t *testing.T) {

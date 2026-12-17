@@ -10,7 +10,6 @@ import (
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // enqueueOne enqueues a single exec job through the CLI and returns its ID.
@@ -59,28 +58,25 @@ func TestCLIJobsInspectListsRunHistory(t *testing.T) {
 	// Seed a job with a run row directly so inspect's run-history loop renders a row.
 	loaded, err := LoadConfig(cfg)
 	require.NoError(t, err)
-	db, _, err := openDB(loaded)
+	db, err := openDB(loaded)
 	require.NoError(t, err)
 	now := "2026-06-22 12:00:00"
 	later := "2026-06-22 12:00:30"
-	require.NoError(t, db.Exec(
-		`INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, executor_class, tags, created_at, updated_at, metadata)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	mustExec(t, db.ex, `INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, executor_class, tags, created_at, updated_at, metadata)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
 		"j-runs", "exec", "default", "{}", 100, "succeeded", 2, 25, now, "", "[]", now, now, "{}",
-	).Error)
+	)
 	// A failed first attempt carries an error message and captured output...
-	require.NoError(t, db.Exec(
-		`INSERT INTO job_runs(id, job_id, attempt, executor_class, executor_id, started_at, outcome, error_class, error_message, output, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+	mustExec(t, db.ex, `INSERT INTO job_runs(id, job_id, attempt, executor_class, executor_id, started_at, outcome, error_class, error_message, output, created_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
 		"j-runs-1", "j-runs", 1, "local", "host", now, "error", "transient", `exec "sh" exited with code 1`, `{"exit_code":1,"stdout":"partial","stderr":"boom"}`, now,
-	).Error)
+	)
 	// ...and the successful retry carries the captured stdout.
-	require.NoError(t, db.Exec(
-		`INSERT INTO job_runs(id, job_id, attempt, executor_class, executor_id, started_at, outcome, error_class, error_message, output, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+	mustExec(t, db.ex, `INSERT INTO job_runs(id, job_id, attempt, executor_class, executor_id, started_at, outcome, error_class, error_message, output, created_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
 		"j-runs-2", "j-runs", 2, "local", "host", later, "success", "", "", `{"exit_code":0,"stdout":"done","stderr":""}`, later,
-	).Error)
-	closeDB(db)
+	)
+	db.close()
 
 	out, err := runRoot(context.Background(), "--config", cfg, "jobs", "inspect", "j-runs")
 	require.NoError(t, err)
@@ -160,17 +156,16 @@ func TestOrDash(t *testing.T) {
 }
 
 // insertTreeJob writes one jobs row directly, a child of parent when it is set.
-func insertTreeJob(t *testing.T, db *gorm.DB, id, parent, kind, state string, at time.Time) {
+func insertTreeJob(t *testing.T, db *database, id, parent, kind, state string, at time.Time) {
 	t.Helper()
 	var parentID any
 	if parent != "" {
 		parentID = parent
 	}
-	require.NoError(t, db.Exec(
-		`INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, parent_job_id, executor_class, tags, created_at, updated_at, metadata)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	mustExec(t, db.ex, `INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, parent_job_id, executor_class, tags, created_at, updated_at, metadata)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 		id, kind, "default", "{}", 100, state, 0, 25, at, parentID, "", "[]", at, at, "{}",
-	).Error)
+	)
 }
 
 // TestCLIJobsTreePrintsTheTreeIndented proves `jobs tree` prints one line per
@@ -180,7 +175,7 @@ func insertTreeJob(t *testing.T, db *gorm.DB, id, parent, kind, state string, at
 func TestCLIJobsTreePrintsTheTreeIndented(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
-	db, _ := openCLIConfigDB(t, cfg)
+	db := openCLIConfigDB(t, cfg)
 	at := statusAnchor
 	insertTreeJob(t, db, "t-root", "", "batch", "running", at)
 	insertTreeJob(t, db, "t-a", "t-root", "item", "succeeded", at)

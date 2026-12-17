@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"gorm.io/gorm"
+	"github.com/jackc/pgx/v5"
 )
 
 // TestSampleXactAgeObservesALongTransaction proves the instrument works.
@@ -50,11 +50,11 @@ func TestSampleXactAgeObservesALongTransaction(t *testing.T) {
 
 	go func() {
 		defer close(done)
-		_ = h.work.Transaction(func(tx *gorm.DB) error {
+		_ = pgx.BeginFunc(ctx, h.work.pool, func(tx pgx.Tx) error {
 			// Touch a row so the transaction genuinely starts on the server:
 			// xact_start is set by the first statement, not by BEGIN alone.
 			var n int64
-			_ = tx.Table("jobs").Count(&n).Error
+			_ = tx.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&n)
 			close(opened)
 			<-release
 			return nil
@@ -97,11 +97,11 @@ func TestSampleLockWaitsObservesABlockedBackend(t *testing.T) {
 	t.Cleanup(func() { _ = h.Close(ctx) })
 
 	// One row, locked by one transaction, wanted by another.
-	if err := h.work.Exec(`
+	if _, err := h.work.ex.Exec(ctx, `
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority,
 		                  state, attempt, max_attempts, scheduled_at, executor_class, tags)
 		VALUES ('lockrow', now(), now(), '{}'::jsonb, 'k', 'default', '{}'::jsonb, 100,
-		        'available', 0, 25, now(), '', '[]'::jsonb)`).Error; err != nil {
+		        'available', 0, 25, now(), '', '[]'::jsonb)`); err != nil {
 		t.Fatalf("seed row: %v", err)
 	}
 
@@ -112,8 +112,8 @@ func TestSampleLockWaitsObservesABlockedBackend(t *testing.T) {
 
 	go func() {
 		defer close(holder)
-		_ = h.work.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Exec(`SELECT 1 FROM jobs WHERE id = 'lockrow' FOR UPDATE`).Error; err != nil {
+		_ = pgx.BeginFunc(ctx, h.work.pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM jobs WHERE id = 'lockrow' FOR UPDATE`); err != nil {
 				return err
 			}
 			close(holding)
@@ -126,7 +126,7 @@ func TestSampleLockWaitsObservesABlockedBackend(t *testing.T) {
 	go func() {
 		defer close(blocked)
 		// This blocks on the row lock until the holder commits.
-		_ = h.work.Exec(`SELECT 1 FROM jobs WHERE id = 'lockrow' FOR UPDATE`).Error
+		_, _ = h.work.ex.Exec(ctx, `SELECT 1 FROM jobs WHERE id = 'lockrow' FOR UPDATE`)
 	}()
 
 	// Give the second backend time to reach the lock and register as ungranted.

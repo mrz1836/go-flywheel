@@ -9,7 +9,7 @@
 // the same class of mistake as a hand-copied index list — the tool would drift
 // from the runtime silently, and the published plans would describe a query
 // nobody runs. So this captures the statement the driver actually emits, through
-// a recording GORM logger, and explains that.
+// a recording executor, inlines its bound values, and explains that.
 //
 //	go run -tags=loadtest ./loadtest/cmd/explain \
 //	  -dsn "$FLYWHEEL_LOADTEST_DATABASE_URL" -jobs 1000000 -queues 3 \

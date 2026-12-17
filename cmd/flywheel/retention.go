@@ -35,11 +35,11 @@ func newRetentionCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfg, db, _, err := loadAndOpen(*configPath)
+			cfg, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
 			age := cfg.Runtime.Retention.Std()
 			if cmd.Flags().Changed("older-than") || age <= 0 {
@@ -47,7 +47,7 @@ func newRetentionCmd(configPath *string) *cobra.Command {
 					return fmt.Errorf("invalid --older-than %q: %w", olderThan, err)
 				}
 			}
-			rows, err := flywheel.RetentionStatus(cmd.Context(), executorOf(db), age, rules)
+			rows, err := flywheel.RetentionStatus(cmd.Context(), db.ex, age, rules)
 			if err != nil {
 				return err
 			}

@@ -37,13 +37,13 @@ func newScheduleLsCmd(configPath *string) *cobra.Command {
 		Short: "List periodic schedules",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
-			views, err := flywheel.ListPeriodics(cmd.Context(), executorOf(db))
+			views, err := flywheel.ListPeriodics(cmd.Context(), db.ex)
 			if err != nil {
 				return err
 			}
@@ -105,13 +105,13 @@ func newScheduleAddCmd(configPath *string) *cobra.Command {
 				return fmt.Errorf("--args must be valid JSON")
 			}
 
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
-			if err := flywheel.UpsertPeriodic(cmd.Context(), executorOf(db), flywheel.PeriodicSpec{
+			if err := flywheel.UpsertPeriodic(cmd.Context(), db.ex, flywheel.PeriodicSpec{
 				Slug:         slug,
 				Kind:         kind,
 				Queue:        queue,
@@ -256,13 +256,13 @@ func newScheduleTriggerCmd(configPath *string) *cobra.Command {
 			"history (`flywheel schedule history`) and recorded with --reason.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 			ctx := flywheel.WithActor(cmd.Context(), operatorActor(reason))
-			id, err := flywheel.TriggerPeriodic(ctx, flywheel.NewClient(executorOf(db)), args[0])
+			id, err := flywheel.TriggerPeriodic(ctx, flywheel.NewClient(db.ex), args[0])
 			if err != nil {
 				return err
 			}
@@ -286,13 +286,13 @@ func newScheduleHistoryCmd(configPath *string) *cobra.Command {
 			"job retention has removed shows no state.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, db, _, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
+			defer db.close()
 
-			history, err := flywheel.PeriodicHistory(cmd.Context(), executorOf(db), args[0])
+			history, err := flywheel.PeriodicHistory(cmd.Context(), db.ex, args[0])
 			if err != nil {
 				return err
 			}
@@ -334,12 +334,12 @@ func setPeriodicActive(active bool) func(context.Context, flywheel.Executor, str
 func mutateSchedule(
 	cmd *cobra.Command, configPath, slug, reason string, mutate func(context.Context, flywheel.Executor, string) error, verb string,
 ) (*Config, error) {
-	cfg, db, _, err := loadAndOpen(configPath)
+	cfg, db, err := loadAndOpen(configPath)
 	if err != nil {
 		return nil, err
 	}
-	defer closeDB(db)
-	if err := mutate(flywheel.WithActor(cmd.Context(), operatorActor(reason)), executorOf(db), slug); err != nil {
+	defer db.close()
+	if err := mutate(flywheel.WithActor(cmd.Context(), operatorActor(reason)), db.ex, slug); err != nil {
 		return nil, err
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", verb, slug)

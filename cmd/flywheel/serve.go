@@ -11,7 +11,6 @@ import (
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/observers"
 	"github.com/spf13/cobra"
-	"gorm.io/gorm"
 )
 
 // newServeCmd builds `flywheel serve`: the local daemon. It validates the config,
@@ -25,12 +24,12 @@ func newServeCmd(configPath *string) *cobra.Command {
 		Short: "Run the job runtime (runner + scheduler) until interrupted",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, db, driver, err := loadAndOpen(*configPath)
+			cfg, db, err := loadAndOpen(*configPath)
 			if err != nil {
 				return err
 			}
-			defer closeDB(db)
-			return runServe(cmd.Context(), cfg, db, driver)
+			defer db.close()
+			return runServe(cmd.Context(), cfg, db.ex, db.driver)
 		},
 	}
 }
@@ -38,13 +37,13 @@ func newServeCmd(configPath *string) *cobra.Command {
 // runServe builds the Node, migrates, disables the schedules the config no longer
 // names, and runs the Node until ctx is cancelled. It is the testable core of the
 // serve command, taking an already-open db so its build, migrate, and
-// orphan-disable error branches can be exercised with an injected handle.
+// orphan-disable error branches can be exercised with an injected executor.
 //
 // The Node is built first because building it is what validates the config —
 // the declared schedules included — and it does no I/O: a config serve refuses
 // leaves the database exactly as it was, with no DDL run and no row disabled.
 // The Node's scheduler applies the declared schedules itself when it starts.
-func runServe(ctx context.Context, cfg *Config, db *gorm.DB, driver flywheel.Driver) error {
+func runServe(ctx context.Context, cfg *Config, db flywheel.Executor, driver flywheel.Driver) error {
 	logger := newLogger(cfg)
 	statsRollup, rollupOff := cfg.Runtime.effectiveStatsRollup()
 	if rollupOff != "" {
@@ -79,7 +78,7 @@ func runServe(ctx context.Context, cfg *Config, db *gorm.DB, driver flywheel.Dri
 // validateServeConfig reports whether serve would accept cfg, by building the
 // Node it would run over db and driver and discarding it. Construction does no
 // I/O, so it reads and writes nothing.
-func validateServeConfig(cfg *Config, db *gorm.DB, driver flywheel.Driver) error {
+func validateServeConfig(cfg *Config, db flywheel.Executor, driver flywheel.Driver) error {
 	statsRollup, _ := cfg.Runtime.effectiveStatsRollup()
 	_, err := newServeNode(cfg, db, driver, newLogger(cfg), statsRollup)
 	return err
@@ -92,7 +91,7 @@ func validateServeConfig(cfg *Config, db *gorm.DB, driver flywheel.Driver) error
 // runServe's migrate and run to be checked on its own, and doctor builds it too,
 // to refuse what serve would. It does no I/O.
 func newServeNode(
-	cfg *Config, db *gorm.DB, driver flywheel.Driver, logger *slog.Logger, statsRollup time.Duration,
+	cfg *Config, db flywheel.Executor, driver flywheel.Driver, logger *slog.Logger, statsRollup time.Duration,
 ) (*flywheel.Node, error) {
 	// Wire telemetry by default: a process-lifetime metrics recorder behind a
 	// fan-out observer (structured debug logs + counters), so every consumer
@@ -106,7 +105,7 @@ func newServeNode(
 	if cfg.Runtime.MetricsAddr != "" {
 		health.Addr = cfg.Runtime.MetricsAddr
 		health.MetricsHandler = observers.MetricsHandler(mem, func(ctx context.Context) (flywheel.QueueHealth, error) {
-			return flywheel.SampleQueueHealth(ctx, executorOf(db))
+			return flywheel.SampleQueueHealth(ctx, db)
 		})
 	}
 
@@ -117,7 +116,7 @@ func newServeNode(
 
 	return flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
-			DB:               executorOf(db),
+			DB:               db,
 			Driver:           driver,
 			Registry:         buildRegistry(cfg),
 			Queues:           cfg.Runtime.Queues,
@@ -141,7 +140,7 @@ func newServeNode(
 // declared periodics, kept present on the runtime.schedule_reconcile cadence. It
 // logs through the daemon's logger, so its lines honor log.level and log.format.
 func serveSchedulerConfig(
-	cfg *Config, db *gorm.DB, driver flywheel.Driver, logger *slog.Logger, obs flywheel.Observer,
+	cfg *Config, db flywheel.Executor, driver flywheel.Driver, logger *slog.Logger, obs flywheel.Observer,
 	statsRollup time.Duration,
 ) (*flywheel.SchedulerConfig, error) {
 	specs, err := scheduleSpecs(cfg)
@@ -149,8 +148,8 @@ func serveSchedulerConfig(
 		return nil, err
 	}
 	return &flywheel.SchedulerConfig{
-		DB:     executorOf(db),
-		Client: flywheel.NewClient(executorOf(db)),
+		DB:     db,
+		Client: flywheel.NewClient(db),
 		// The runner's driver, not a second one built here: the scheduler's
 		// lease sweep is a database operation like any other, and it belongs
 		// behind whatever seam the rest of the process observes.

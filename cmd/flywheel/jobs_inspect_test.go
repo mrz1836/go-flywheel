@@ -16,19 +16,18 @@ import (
 func TestCLIJobsInspectShowsTheFullDetailWithArgsBounded(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
-	db, _ := openCLIConfigDB(t, cfg)
+	db := openCLIConfigDB(t, cfg)
 
 	// 100 KiB of args, stored verbatim: {"blob":"xxx…"}.
 	args := `{"blob":"` + strings.Repeat("x", 102400-len(`{"blob":""}`)) + `"}`
 	require.Len(t, args, 102400)
 	now := "2026-06-22 12:00:00"
-	require.NoError(t, db.Exec(
-		`INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, executor_class,
+	mustExec(t, db.ex, `INSERT INTO jobs(id, kind, queue, args, priority, state, attempt, max_attempts, scheduled_at, executor_class,
 		 tags, metadata, unique_key, unique_active_key, timeout_ms, created_at, updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
 		"j-detail", "exec", "reports", args, 7, "available", 0, 3, now, "",
 		`["nightly","eu"]`, `{"source":"test"}`, "report:2026-06-22", "report:eu", 30000, now, now,
-	).Error)
+	)
 
 	out, err := runRoot(context.Background(), "--config", cfg, "jobs", "inspect", "j-detail")
 	require.NoError(t, err)

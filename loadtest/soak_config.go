@@ -48,9 +48,10 @@ const (
 // The soak's connection budget, per process. Each figure is a pool's ceiling.
 const (
 	// soakSupervisorConnections is what the supervisor holds: the admin pool (2),
-	// the producers' GORM pool (2) and pgx pool (2), the sampler (1), the checker
-	// and the recovery-window queries (2), and the outage probe (1).
-	soakSupervisorConnections = 2 + 2 + 2 + 1 + 2 + 1
+	// the work pool (2), the producers' database/sql pool (2) and pgx pool (2),
+	// the sampler (1), the checker and the recovery-window queries (2), and the
+	// outage probe (1).
+	soakSupervisorConnections = 2 + 2 + 2 + 2 + 1 + 2 + 1
 	// soakSchedulerConnections is the scheduler process's pool: one per
 	// maintenance activity that can be in flight at once (the periodic tick, the
 	// lease sweep, retention, and the periodic reconcile).
@@ -492,6 +493,7 @@ func withAppName(dsn, name string) string {
 	return dsn + " application_name=" + name
 }
 
-// soakProducerConnections is the supervisor's GORM pool on a soak run: the
-// producers' single inserts and the closed loop's count of active jobs.
+// soakProducerConnections sizes two of the supervisor's pools on a soak run:
+// its work pool, which carries the closed loop's count of active jobs and the
+// drain, and the database/sql pool the producers' single inserts run on.
 const soakProducerConnections = 2

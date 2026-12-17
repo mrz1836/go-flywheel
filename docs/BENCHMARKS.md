@@ -311,9 +311,9 @@ The 100k plans above were captured by hand in `psql`, which is fine for a findin
 choose a fix by. `loadtest/cmd/explain` does it reproducibly and at depth. It does not contain a copy
 of the claim SQL — the statement lives once, built by `fmt.Sprintf` inside an unexported driver method,
 and a re-typed copy would drift from the runtime silently. Instead the tool **captures what the driver
-sends**: it calls `Dequeue` inside a transaction whose connection records each statement with its bind
-values, interpolates the values with GORM's PostgreSQL dialector (the rendering GORM's logger gives a
-statement), rolls the transaction back, and `EXPLAIN (ANALYZE, BUFFERS)`-es that string. Every candidate
+sends**: it calls `Dequeue` inside a transaction begun on a recording executor, which keeps each
+statement exactly as the driver wrote it with its bound values, inlines the values as PostgreSQL literals,
+rolls the transaction back, and `EXPLAIN (ANALYZE, BUFFERS)`-es that string. Every candidate
 spelling is derived from the captured statement by one documented `strings.Replace`, so everything except
 the clause under test is byte-identical.
 
@@ -2861,10 +2861,10 @@ scenario command: `-mix soak`.
   the supervisor. It restarts what a fault killed at once, as a new incarnation, and an unexpected exit with
   backoff, giving up after five in five minutes. Every child stops when the supervisor's end of its stdin
   closes, so none outlives a supervisor that died.
-- **Workload.** A closed loop holds `-jobs` jobs active. About 30% are enqueued one at a time through GORM,
-  40% as batches on a pgx pool (`InsertMany` with `BatchOpts.Exec`, a transaction per chunk), and 30% inside
-  a pgx transaction that writes a domain row beside its jobs, alternating `InsertOpts.Exec` and
-  `BatchOpts.Exec`. A tenth of those transactions roll back on purpose. Each job's behavior is drawn from the
+- **Workload.** A closed loop holds `-jobs` jobs active. About 30% are enqueued one at a time through a
+  `database/sql` pool on pgx's driver, 40% as batches on a pgx pool (`InsertMany` with `BatchOpts.Exec`, a
+  transaction per chunk), and 30% inside a pgx transaction that writes a domain row beside its jobs,
+  alternating `InsertOpts.Exec` and `BatchOpts.Exec`. A tenth of those transactions roll back on purpose. Each job's behavior is drawn from the
   seed:
 
   | Behavior | Share | What it does |

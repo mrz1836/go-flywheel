@@ -223,10 +223,10 @@ migrate, against it: that makes `Migrate` a second migration authority beside yo
 
 ### Moving an existing database onto the files
 
-A database your tool built before the schema files existed — from the runtime's GORM models, or from the
-statements earlier releases documented — has the runtime's tables but none of the files recorded in your
-tool. Your tool takes the schema from those files (`Migrations`, `flywheel schema export`, or `SchemaSQL`
-for a desired state), so move the database onto them once:
+A database your tool built before the schema files existed — from the GORM models earlier releases
+exported (`Models()`), or from the statements earlier releases documented — has the runtime's tables but
+none of the files recorded in your tool. Your tool takes the schema from those files (`Migrations`,
+`flywheel schema export`, or `SchemaSQL` for a desired state), so move the database onto them once:
 
 1. **Print what it lacks.** `flywheel schema diff`, with a config that points at the database, prints the
    `CREATE TABLE` and `ALTER TABLE … ADD COLUMN` statements that bring its tables to `0001_baseline.sql`,
@@ -276,9 +276,9 @@ checks stay apart.
 1. **Create the schema first**, with a role allowed to: `CREATE SCHEMA flywheel;`. A path that names a
    schema that doesn't exist skips it, and the tables land in the next one, usually `public`.
 2. **Select it on every connection** the runtime, the CLI and your migration tool open:
-   - in the connection string: `search_path=flywheel` in a URL for pgx (GORM's PostgreSQL driver, `pgxpool`)
-     or lib/pq; `psql` and other libpq clients reject that parameter and take
-     `options=-csearch_path%3Dflywheel` instead;
+   - in the connection string: `search_path=flywheel` in a URL for pgx (`pgxpool`, pgx's `database/sql`
+     driver, GORM's PostgreSQL driver) or lib/pq; `psql` and other libpq clients reject that parameter and
+     take `options=-csearch_path%3Dflywheel` instead;
    - or on the role: `ALTER ROLE flywheel_app SET search_path = flywheel;`, which every new session of the
      role starts with.
 3. **Put the runtime's schema first.** With `search_path=flywheel,public`, the runtime's tables are created
@@ -597,7 +597,8 @@ without them. The finalize decodes them only when it inserts a row.
 Every read takes a `context.Context` and the `flywheel.Executor` to read through — a pool, or a transaction
 of yours; one on a replica is fine, except for `WaitForJob` — and returns JSON-tagged values. None writes.
 Wrap the pool once ([`DATABASE.md`](DATABASE.md#the-executor) has the adapters for pgx, `database/sql` and
-GORM) and pass the same executor to every read.
+GORM) and pass the same executor to every read. Code written for the `*gorm.DB` API moves onto the executor
+as [`MIGRATING.md`](MIGRATING.md) describes.
 
 Every list read returns at most `MaxReadLimit` (200) rows: `QueryJobs`, `ListChildren`, `ListRunFinishes`,
 `ListJobs`, `ListFinished`, `ListRunning`, `SlowRuns`, `RecentFailures`, `ListRuns`, `ListAudit`,

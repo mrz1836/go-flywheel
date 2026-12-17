@@ -163,24 +163,20 @@ func TestDBLabelDefaultsToSQLiteWhenPathUnresolvable(t *testing.T) {
 func TestPingDBSucceedsAndFailsOnClosedHandle(t *testing.T) {
 	t.Parallel()
 	db := newCLITestDB(t)
-	require.NoError(t, pingDB(context.Background(), db), "a live database pings cleanly")
+	require.NoError(t, pingDB(context.Background(), db.ex), "a live database pings cleanly")
 
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
-	require.Error(t, pingDB(context.Background(), db), "a closed handle fails the ping")
+	db.close()
+	require.Error(t, pingDB(context.Background(), db.ex), "a closed handle fails the ping")
 }
 
 func TestDoctorReportsUnreachableDatabase(t *testing.T) {
 	t.Parallel()
 	db := newCLITestDB(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
+	db.close()
 
 	// gatherStatus over a closed DB surfaces the read error; pingDB likewise. This
 	// asserts the doctor's "database unreachable" framing via pingDB directly.
-	require.Error(t, pingDB(context.Background(), db))
+	require.Error(t, pingDB(context.Background(), db.ex))
 }
 
 func TestDisableOrphanSchedulesListErrorOnClosedDB(t *testing.T) {
@@ -188,11 +184,9 @@ func TestDisableOrphanSchedulesListErrorOnClosedDB(t *testing.T) {
 	// Listing the existing schedules is the orphan-disable's first database touch,
 	// so a closed database fails it there.
 	db := newCLITestDB(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
+	db.close()
 
-	err = disableOrphanSchedules(context.Background(), db, &Config{})
+	err := disableOrphanSchedules(context.Background(), db.ex, &Config{})
 	require.Error(t, err, "listing existing schedules fails on a closed database")
 	assert.Contains(t, err.Error(), "reconcile schedules: ")
 }
@@ -207,6 +201,6 @@ func TestRunStatusWatchStopsImmediatelyOnCancelledContext(t *testing.T) {
 	var buf bytes.Buffer
 	cmd.SetOut(&buf)
 
-	err := runStatusWatch(cmd, db, &Config{DB: DBConfig{SQLite: "x"}}, time.Hour)
+	err := runStatusWatch(cmd, db.ex, &Config{DB: DBConfig{SQLite: "x"}}, time.Hour)
 	require.NoError(t, err, "a cancelled context ends the watch loop cleanly")
 }
