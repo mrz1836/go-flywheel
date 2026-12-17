@@ -44,8 +44,8 @@ const planProbeLimit = 8
 // transaction that is rolled back.
 //
 // The statement is recorded where it leaves for the database, at the connection
-// pool, with the values bound to it, and the dialector interpolates the values
-// into the text, so what comes back is directly re-executable. That is the only
+// pool, with the values bound to it, and inlineSQL writes the values into the
+// text, so what comes back is directly re-executable. That is the only
 // reason these probes can explain the real claim: the statement is assembled
 // inside postgresDriver.Dequeue, so there is no constant to import, and a copy
 // kept here would drift from the driver silently and let this file pass while
@@ -85,11 +85,10 @@ func captureClaimSQL(
 func explainClaim(ctx context.Context, t *testing.T, db Executor, sql string) string {
 	t.Helper()
 
-	tx := gormOf(db).WithContext(ctx).Begin()
-	require.NoError(t, gormOf(tx).Error)
-	var lines []string
-	explainErr := gormOf(tx).Raw("EXPLAIN (ANALYZE) " + sql).Scan(&lines).Error
-	require.NoError(t, gormOf(tx).Rollback().Error)
+	tx, err := testDBOf(t, db).Begin(ctx)
+	require.NoError(t, err)
+	lines, explainErr := queryStrings(ctx, tx, "EXPLAIN (ANALYZE) "+sql)
+	require.NoError(t, tx.Rollback(ctx))
 	require.NoError(t, explainErr)
 	return strings.Join(lines, "\n")
 }
@@ -121,8 +120,16 @@ func seedPlanProbeJobs(ctx context.Context, t *testing.T, db Executor, queues []
 			ExecutorClass: classes[i%len(classes)],
 		})
 	}
-	require.NoError(t, gormOf(db).WithContext(ctx).CreateInBatches(rows, 500).Error)
-	require.NoError(t, gormOf(db).WithContext(ctx).Exec(`ANALYZE jobs`).Error)
+	require.NoError(t, inTx(ctx, db, func(tx Executor) error {
+		for i := range rows {
+			if err := createJob(ctx, tx, &rows[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	_, err := db.Exec(ctx, `ANALYZE jobs`)
+	require.NoError(t, err)
 }
 
 // TestClaimReachesItsIndex is the regression gate a name-based index assertion
@@ -193,10 +200,11 @@ func TestClaimIndexCoversTheClaimsPredicate(t *testing.T) {
 	ctx := context.Background()
 	db := NewPostgresIsolatedDB(t)
 
-	var def string
-	require.NoError(t, gormOf(db).WithContext(ctx).Raw(
+	defs, err := queryStrings(ctx, db,
 		`SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'jobs_ready'`,
-	).Scan(&def).Error)
+	)
+	require.NoError(t, err)
+	def := strings.Join(defs, "\n")
 	require.NotEmpty(t, def, "jobs_ready must exist after Migrate")
 
 	// The claim orders by priority, scheduled_at within a queue, so those three

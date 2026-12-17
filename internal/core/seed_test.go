@@ -17,7 +17,7 @@ import (
 // belong to.
 func enqueueSeedJob(t *testing.T, ctx context.Context, db Executor) string { //nolint:revive // ctx-after-t matches the test helper convention
 	t.Helper()
-	id, err := Enqueue(ctx, NewClient(execOf(db)), "test.kind", []byte(`{}`), InsertOpts{})
+	id, err := Enqueue(ctx, NewClient(db), "test.kind", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
 	return id
 }
@@ -25,8 +25,8 @@ func enqueueSeedJob(t *testing.T, ctx context.Context, db Executor) string { //n
 // readRun loads a job_runs row by id.
 func readRun(t *testing.T, db Executor, runID string) jobRunRow {
 	t.Helper()
-	var row jobRunRow
-	require.NoError(t, gormOf(db).Where("id = ?", runID).First(&row).Error)
+	row, err := findRun(context.Background(), db, runID)
+	require.NoError(t, err)
 	return row
 }
 
@@ -48,7 +48,7 @@ func TestSeedRunMatchesARuntimeWrittenRow(t *testing.T) {
 
 	ctx := context.Background()
 	db := newDB(t)
-	driver := NewSQLiteDriver(execOf(db))
+	driver := NewSQLiteDriver(db)
 
 	// The runtime's own path: a stub committed before the worker body, then a
 	// finalize carrying the worker's output and error.
@@ -61,7 +61,7 @@ func TestSeedRunMatchesARuntimeWrittenRow(t *testing.T) {
 	want := readRun(t, db, runtimeRunID)
 
 	// The host's path: one call, describing the same attempt.
-	seededRunID, err := SeedRun(ctx, execOf(db), RunSeed{
+	seededRunID, err := SeedRun(ctx, db, RunSeed{
 		JobID:         enqueueSeedJob(t, ctx, db),
 		Attempt:       1,
 		ExecutorClass: "worker",
@@ -90,7 +90,7 @@ func TestSeedRunMatchesARuntimeWrittenRow(t *testing.T) {
 		"the error payload shares the runtime's shape, not a second copy of the logic")
 
 	// The seeded id is readable through the runtime's own audit reader.
-	runs, err := ListRuns(ctx, execOf(db), got.JobID, ListRunsParams{})
+	runs, err := ListRuns(ctx, db, got.JobID, ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	assert.Equal(t, seededRunID, runs[0].ID)
@@ -107,7 +107,7 @@ func TestSeedRunAppliesDefaults(t *testing.T) {
 	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 	db := newDB(t)
 
-	runID, err := SeedRun(ctx, execOf(db), RunSeed{JobID: enqueueSeedJob(t, ctx, db), Attempt: 1, ExecutorID: "exec-1"})
+	runID, err := SeedRun(ctx, db, RunSeed{JobID: enqueueSeedJob(t, ctx, db), Attempt: 1, ExecutorID: "exec-1"})
 	require.NoError(t, err)
 
 	row := readRun(t, db, runID)
@@ -130,18 +130,18 @@ func TestSeedRunRejectsAttemptCollision(t *testing.T) {
 	db := newDB(t)
 	jobID := enqueueSeedJob(t, ctx, db)
 
-	_, err := SeedRun(ctx, execOf(db), RunSeed{JobID: jobID, Attempt: 2, ExecutorID: "exec-1"})
+	_, err := SeedRun(ctx, db, RunSeed{JobID: jobID, Attempt: 2, ExecutorID: "exec-1"})
 	require.NoError(t, err)
 
-	_, err = SeedRun(ctx, execOf(db), RunSeed{JobID: jobID, Attempt: 2, ExecutorID: "exec-1"})
+	_, err = SeedRun(ctx, db, RunSeed{JobID: jobID, Attempt: 2, ExecutorID: "exec-1"})
 	assert.ErrorIs(t, err, ErrRunAlreadyRecorded, "a second row for the same attempt is a duplicate, not a new record")
 
 	// A different attempt on the same job is not a collision.
-	_, err = SeedRun(ctx, execOf(db), RunSeed{JobID: jobID, Attempt: 3, ExecutorID: "exec-1"})
+	_, err = SeedRun(ctx, db, RunSeed{JobID: jobID, Attempt: 3, ExecutorID: "exec-1"})
 	assert.NoError(t, err)
 
 	// Nor is the same attempt on a different job.
-	_, err = SeedRun(ctx, execOf(db), RunSeed{JobID: enqueueSeedJob(t, ctx, db), Attempt: 2, ExecutorID: "exec-1"})
+	_, err = SeedRun(ctx, db, RunSeed{JobID: enqueueSeedJob(t, ctx, db), Attempt: 2, ExecutorID: "exec-1"})
 	assert.NoError(t, err)
 }
 
@@ -156,23 +156,21 @@ func TestSeedRunHonorsTx(t *testing.T) {
 	jobID := enqueueSeedJob(t, ctx, db)
 
 	var rolledBackID string
-	err := inTx(context.Background(), execOf(db), func(tx Executor) error {
+	err := inTx(context.Background(), db, func(tx Executor) error {
 		var seedErr error
-		rolledBackID, seedErr = SeedRun(ctx, execOf(tx), RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1"})
+		rolledBackID, seedErr = SeedRun(ctx, tx, RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1"})
 		require.NoError(t, seedErr)
 		return errors.New("host decided to roll back")
 	})
 	require.Error(t, err)
 
-	var count int64
-	require.NoError(t, gormOf(db).Model(&jobRunRow{}).Where("id = ?", rolledBackID).Count(&count).Error)
-	assert.Zero(t, count, "a rolled-back transaction must leave no run row behind")
+	assert.Zero(t, countRows(t, db, "job_runs WHERE id = $1", rolledBackID), "a rolled-back transaction must leave no run row behind")
 
 	// The same seed on a committed transaction lands.
 	var committedID string
-	require.NoError(t, inTx(context.Background(), execOf(db), func(tx Executor) error {
+	require.NoError(t, inTx(context.Background(), db, func(tx Executor) error {
 		var seedErr error
-		committedID, seedErr = SeedRun(ctx, execOf(tx), RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1"})
+		committedID, seedErr = SeedRun(ctx, tx, RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "exec-1"})
 		return seedErr
 	}))
 	assert.Equal(t, committedID, readRun(t, db, committedID).ID)
@@ -195,7 +193,7 @@ func TestSeedRunRequiresIdentityFields(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := SeedRun(context.Background(), execOf(newDB(t)), tc.seed)
+			_, err := SeedRun(context.Background(), newDB(t), tc.seed)
 			require.ErrorIs(t, err, ErrValidation)
 
 			var verr *ValidationError
@@ -226,7 +224,7 @@ func TestSeedRunTruncatesLongErrors(t *testing.T) {
 		long += "boundary-é-"
 	}
 
-	runID, err := SeedRun(ctx, execOf(db), RunSeed{
+	runID, err := SeedRun(ctx, db, RunSeed{
 		JobID: enqueueSeedJob(t, ctx, db), Attempt: 1, ExecutorID: "exec-1", ErrorMessage: long,
 	})
 	require.NoError(t, err)

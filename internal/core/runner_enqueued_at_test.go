@@ -80,14 +80,14 @@ func assertEnqueuedAtIsInsertTime(t *testing.T, db Executor, tc enqueuedAtCase, 
 	reg := NewRegistry()
 	Register(reg, w)
 
-	id, err := Insert(ctx, NewClient(execOf(db)), enqueuedAtArgs{V: tc.name}, tc.opts())
+	id, err := Insert(ctx, NewClient(db), enqueuedAtArgs{V: tc.name}, tc.opts())
 	require.NoError(t, err)
 	runToIdle(t, ctx, build(reg))
 
-	view, err := FindJob(ctx, execOf(db), id)
+	view, err := FindJob(ctx, db, id)
 	require.NoError(t, err)
-	var row jobRow
-	require.NoError(t, gormOf(db).Where("id = ?", id).First(&row).Error)
+	row, err := findJob(ctx, db, id)
+	require.NoError(t, err)
 	require.False(t, row.ScheduledAt.Equal(view.EnqueuedAt),
 		"the case must move scheduled_at away from the insert time, or it proves nothing")
 

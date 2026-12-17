@@ -50,7 +50,7 @@ func progressRunnerEvery(t *testing.T, db Executor, d Driver, w *progressWorker,
 	reg := NewRegistry()
 	Register[progressArgs](reg, w)
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: d, Registry: reg,
+		DB: db, Driver: d, Registry: reg,
 		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1,
 		LeaseDuration:     5 * time.Second,
 		HeartbeatInterval: heartbeat,
@@ -78,7 +78,7 @@ func countProgressWrites(t testing.TB, db Executor) *atomic.Int64 {
 // storedProgress reads a job's latest run's progress as the reads report it.
 func storedProgress(t *testing.T, db Executor, jobID string) *RunProgress {
 	t.Helper()
-	run, ok, err := LatestRun(context.Background(), execOf(db), jobID)
+	run, ok, err := LatestRun(context.Background(), db, jobID)
 	require.NoError(t, err)
 	if !ok {
 		return nil
@@ -204,7 +204,7 @@ func TestProgressIsWrittenAtMostOncePerHeartbeat(t *testing.T) {
 	t.Parallel()
 	db := newWALFileDB(t)
 	writes := countProgressWrites(t, db)
-	driver := &countingRenewDriver{Driver: NewSQLiteDriver(execOf(db))}
+	driver := &countingRenewDriver{Driver: NewSQLiteDriver(db)}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -231,7 +231,7 @@ func TestProgressIsWrittenAtMostOncePerHeartbeat(t *testing.T) {
 		<-release
 		return Result{}, nil
 	}}
-	id, err := Insert(ctx, NewClient(execOf(db)), progressArgs{}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(db), progressArgs{}, InsertOpts{})
 	require.NoError(t, err)
 	wait := drainInBackground(t, ctx, progressRunner(t, db, driver, w))
 
@@ -283,30 +283,30 @@ func TestProgressShowsOnRunsAndRunningJobs(t *testing.T) {
 		<-release
 		return Result{}, nil
 	}}
-	id, err := Insert(ctx, NewClient(execOf(db)), progressArgs{V: "reports"}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(db), progressArgs{V: "reports"}, InsertOpts{})
 	require.NoError(t, err)
-	wait := drainInBackground(t, ctx, progressRunner(t, db, NewSQLiteDriver(execOf(db)), w))
+	wait := drainInBackground(t, ctx, progressRunner(t, db, NewSQLiteDriver(db), w))
 
 	var running []RunningJob
 	require.Eventually(t, func() bool {
-		running, err = ListRunning(ctx, execOf(db), ListRunningParams{})
+		running, err = ListRunning(ctx, db, ListRunningParams{})
 		require.NoError(t, err)
 		return len(running) == 1 && running[0].Progress != nil
 	}, 5*time.Second, 5*time.Millisecond, "the running list shows the progress within a heartbeat")
 	assert.Equal(t, want, *running[0].Progress)
 
-	runs, err := ListRuns(ctx, execOf(db), id, ListRunsParams{})
+	runs, err := ListRuns(ctx, db, id, ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	require.NotNil(t, runs[0].Progress)
 	assert.Equal(t, want, *runs[0].Progress)
 	require.NotNil(t, runs[0].ProgressAt, "with when the heartbeat wrote it")
 	assert.False(t, runs[0].ProgressAt.Before(runs[0].StartedAt))
-	latest, ok, err := LatestRun(ctx, execOf(db), id)
+	latest, ok, err := LatestRun(ctx, db, id)
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Equal(t, runs[0].Progress, latest.Progress)
-	detail, err := GetJob(ctx, execOf(db), id)
+	detail, err := GetJob(ctx, db, id)
 	require.NoError(t, err)
 	require.NotNil(t, detail.LatestRun)
 	assert.Equal(t, runs[0].Progress, detail.LatestRun.Progress)
@@ -314,23 +314,22 @@ func TestProgressShowsOnRunsAndRunningJobs(t *testing.T) {
 
 	close(release)
 	wait()
-	runs, err = ListRuns(ctx, execOf(db), id, ListRunsParams{})
+	runs, err = ListRuns(ctx, db, id, ListRunsParams{})
 	require.NoError(t, err)
 	require.NotNil(t, runs[0].Progress, "the finished run keeps its last progress")
 	assert.Equal(t, want, *runs[0].Progress)
 
-	quiet, err := Insert(ctx, NewClient(execOf(db)), progressArgs{V: "quiet"}, InsertOpts{})
+	quiet, err := Insert(ctx, NewClient(db), progressArgs{V: "quiet"}, InsertOpts{})
 	require.NoError(t, err)
-	require.NoError(t, progressRunner(t, db, NewSQLiteDriver(execOf(db)), w).RunUntilIdle(ctx))
-	runs, err = ListRuns(ctx, execOf(db), quiet, ListRunsParams{})
+	require.NoError(t, progressRunner(t, db, NewSQLiteDriver(db), w).RunUntilIdle(ctx))
+	runs, err = ListRuns(ctx, db, quiet, ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	assert.Nil(t, runs[0].Progress, "a run that never reported has no progress")
 	assert.Nil(t, runs[0].ProgressAt)
 
-	require.NoError(t, gormOf(db).Model(&jobRunRow{}).Where("id = ?", runs[0].ID).
-		Update("progress", `{"percent":"most of it"}`).Error)
-	runs, err = ListRuns(ctx, execOf(db), quiet, ListRunsParams{})
+	mustExec(t, db, `UPDATE job_runs SET progress = $1 WHERE id = $2`, `{"percent":"most of it"}`, runs[0].ID)
+	runs, err = ListRuns(ctx, db, quiet, ListRunsParams{})
 	require.NoError(t, err, "a stored value that does not decode is not an error")
 	assert.Nil(t, runs[0].Progress, "it reads as none")
 }

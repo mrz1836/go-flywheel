@@ -15,7 +15,7 @@ import (
 func pgxStdlibDB(t *testing.T, db Executor) *sql.DB {
 	t.Helper()
 	var schema string
-	require.NoError(t, gormOf(db).Raw("SELECT current_schema()").Scan(&schema).Error)
+	require.NoError(t, db.QueryRow(context.Background(), "SELECT current_schema()").Scan(&schema))
 	sqlDB, err := sql.Open("pgx", withSearchPath(requirePostgresDSN(t), schema))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sqlDB.Close() })
@@ -28,7 +28,7 @@ func pgAdapters(t *testing.T, db Executor) []adapter {
 	t.Helper()
 	std := pgxStdlibDB(t, db)
 	return []adapter{
-		gormAdapter(db),
+		executorTxAdapter(db),
 		{"pgx stdlib tx", func(t *testing.T) adapterTx {
 			tx, err := std.Begin()
 			require.NoError(t, err)

@@ -44,7 +44,7 @@ func hotPathClock() time.Time {
 func hotPathRunner(t *testing.T, db Executor, d Driver) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: d, Registry: NewRegistry(),
+		DB: db, Driver: d, Registry: NewRegistry(),
 		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -55,8 +55,8 @@ func hotPathRunner(t *testing.T, db Executor, d Driver) *Runner {
 // unscopedJob reads a whole jobs row, soft-deleted or not.
 func unscopedJob(t *testing.T, db Executor, id string) jobRow {
 	t.Helper()
-	var row jobRow
-	require.NoError(t, gormOf(db).Unscoped().Model(&jobRow{}).Where("id = ?", id).First(&row).Error)
+	row, err := findJobIncludingDeleted(context.Background(), db, id)
+	require.NoError(t, err)
 	return row
 }
 
@@ -71,7 +71,7 @@ func seedLeasedJob(t *testing.T, db Executor, d Driver, now time.Time) (RawJob, 
 		Kind: "hot.path", State: string(StateRunning), Attempt: 1, MaxAttempts: 5,
 		LeaseToken: &token, LeasedUntil: &until, ScheduledAt: now, CreatedAt: now, UpdatedAt: now,
 	}
-	require.NoError(t, gormOf(db).Create(&row).Error)
+	require.NoError(t, createJob(context.Background(), db, &row))
 	raw := RawJob{
 		ID: row.ID, Kind: row.Kind, Queue: row.Queue, Args: []byte(`{}`), Attempt: 1, MaxAttempts: 5,
 		LeaseToken: token, CreatedAt: now, ScheduledAt: now, Metadata: []byte(`{}`),
@@ -93,7 +93,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		db := open(t)
 		ctx := context.Background()
-		client := NewClient(execOf(db))
+		client := NewClient(db)
 		live, err := Enqueue(ctx, client, "hot.path", []byte(`{}`), InsertOpts{Queue: "claim-deleted"})
 		require.NoError(t, err)
 		deleted, err := Enqueue(ctx, client, "hot.path", []byte(`{}`), InsertOpts{Queue: "claim-deleted", Priority: 1})
@@ -118,7 +118,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 			row := jobRow{
 				Kind: "hot.path", Queue: "claim-stamps", Attempt: 2, ScheduledAt: old, CreatedAt: old, UpdatedAt: old,
 			}
-			require.NoError(t, gormOf(db).Create(&row).Error)
+			require.NoError(t, createJob(context.Background(), db, &row))
 			ids = append(ids, row.ID)
 		}
 		d := driverForTest(t, db)
@@ -169,7 +169,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 			Tags: jsonText(`["billing","urgent"]`), Metadata: jsonText(`{"trace":"abc"}`),
 			CreatedAt: created, UpdatedAt: created, ScheduledAt: scheduled,
 		}
-		require.NoError(t, gormOf(db).Create(&row).Error)
+		require.NoError(t, createJob(context.Background(), db, &row))
 
 		claimed, err := driverForTest(t, db).Dequeue(ctx, []string{"claim-fields"}, "", true, 1, time.Minute)
 		require.NoError(t, err)
@@ -223,7 +223,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 				ExecutorClass: string(tc.class), ExecutorID: "exec-1", StartedAt: tc.started,
 				Outcome: string(OutcomeStarted), QueueWaitMs: queueWaitMs(tc.raw.ScheduledAt, tc.started), CreatedAt: tc.started,
 			}
-			require.NoError(t, gormOf(db).WithContext(ctx).Create(&reference).Error, tc.name)
+			require.NoError(t, createRun(ctx, db, &reference), tc.name)
 
 			stub, created := runColumns(t, db, stubID), runColumns(t, db, createdID)
 			require.Len(t, stub, len(created), tc.name)
@@ -278,8 +278,8 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, JobState(""), out.State, "a soft-deleted job reads as gone")
 		assert.Nil(t, out.ScheduledAt)
 		assert.Equal(t, string(StateRunning), unscopedJob(t, db, raw.ID).State, "the job is untouched")
-		var run jobRunRow
-		require.NoError(t, gormOf(db).Where("id = ?", runID).First(&run).Error)
+		run, err := findRun(context.Background(), db, runID)
+		require.NoError(t, err)
 		assert.Equal(t, string(OutcomeSuccess), run.Outcome, "the attempt is still recorded")
 		assert.True(t, run.Superseded)
 		assert.Nil(t, run.JobState)
@@ -300,14 +300,14 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		_, _, pending := sink.pending()
 		assert.False(t, pending, "the write succeeded")
 
-		run, ok, err := LatestRun(context.Background(), execOf(db), raw.ID)
+		run, ok, err := LatestRun(context.Background(), db, raw.ID)
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.NotNil(t, run.Progress)
 		assert.Equal(t, "copying ✓", run.Progress.Message)
 		assert.Equal(t, map[string]int64{"rows": 42, "bytes": 1 << 40}, run.Progress.Counters)
-		var stored jobRunRow
-		require.NoError(t, gormOf(db).Where("id = ?", runID).First(&stored).Error)
+		stored, err := findRun(context.Background(), db, runID)
+		require.NoError(t, err)
 		require.NotNil(t, stored.ProgressAt)
 		assert.True(t, at.Equal(*stored.ProgressAt))
 	})
@@ -321,7 +321,8 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		cancelled, runID := seedLeasedJob(t, db, d, now)
 		gone, goneRun := seedLeasedJob(t, db, d, now)
 		for _, id := range []string{cancelled.ID, gone.ID} {
-			require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", id).Update("state", string(StateCancelled)).Error)
+			mustExec(t, db, `UPDATE jobs SET state = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`,
+				string(StateCancelled), time.Now(), id)
 		}
 		softDeleteJob(t, db, gone.ID)
 
@@ -342,7 +343,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		db := open(t)
 		ctx := context.Background()
-		client := NewClient(execOf(db))
+		client := NewClient(db)
 		var ids []string
 		for range 3 {
 			id, err := Enqueue(ctx, client, "hot.path", []byte(`{}`), InsertOpts{})
@@ -361,12 +362,10 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 // runColumns reads every column of one job_runs row by name.
 func runColumns(t *testing.T, db Executor, id string) map[string]any {
 	t.Helper()
-	row := map[string]any{}
-	require.NoError(t, gormOf(db).Table("job_runs").Where("id = ?", id).Take(&row).Error)
-	return row
+	return rowColumnValues(t, db, `SELECT * FROM job_runs WHERE id = $1 LIMIT 1`, id)
 }
 
-// statementLog records the leading word of each statement a hooked handle sends.
+// statementLog records the leading word of each statement a hooked database sends.
 type statementLog struct {
 	mu    sync.Mutex
 	verbs []string
@@ -384,22 +383,18 @@ func (l *statementLog) take() []string {
 // hotPathStatementSuite pins the statements each call on a job's way through a
 // runner sends, by their leading word, transactions included: one statement for
 // each write that needs no transaction, and the finalize, and the claim on
-// SQLite, in one transaction each. SQLite's once-per-process version check is
-// left out.
+// SQLite, in one transaction each.
 func hotPathStatementSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)
 	log := &statementLog{}
 	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-		if normalizeSQL(query) == "SELECT sqlite_version()" {
-			return nil
-		}
 		log.mu.Lock()
 		log.verbs = append(log.verbs, sqlVerb(query))
 		log.mu.Unlock()
 		return nil
 	}})
-	sqlite := gormOf(db).Name() == "sqlite"
+	sqlite := dialectOf(db) == DialectSQLite
 	both := func(pg, lite []string) []string {
 		if sqlite {
 			return lite
@@ -410,7 +405,7 @@ func hotPathStatementSuite(t *testing.T, open dbOpener) {
 	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 	d := driverForTest(t, db)
 	r := hotPathRunner(t, db, d)
-	_, err := Enqueue(ctx, NewClient(execOf(db)), "hot.path", []byte(`{}`), InsertOpts{})
+	_, err := Enqueue(ctx, NewClient(db), "hot.path", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
 	log.take()
 

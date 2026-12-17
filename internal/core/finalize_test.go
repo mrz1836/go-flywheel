@@ -16,7 +16,7 @@ import (
 func TestFinalizePersistsThroughCancelledContext(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: execOf(db)}
+	d := baseDriver{db: db}
 	now := time.Now().UTC().Truncate(time.Second)
 
 	token := ids.NewID()
@@ -40,7 +40,7 @@ func TestFinalizePersistsThroughCancelledContext(t *testing.T) {
 
 	assert.Equal(t, string(StateSucceeded), jobState(t, db, raw.ID), "the job state persists despite the cancelled ctx")
 	var outcome string
-	require.NoError(t, gormOf(db).Table("job_runs").Select("outcome").Where("id = ?", runID).Scan(&outcome).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT outcome FROM job_runs WHERE id = $1`, runID).Scan(&outcome))
 	assert.Equal(t, string(OutcomeSuccess), outcome, "the run row persists despite the cancelled ctx")
 }
 
@@ -51,7 +51,7 @@ func TestFinalizePersistsThroughCancelledContext(t *testing.T) {
 func TestFinalizeSkipsSupersededCancel(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: execOf(db)}
+	d := baseDriver{db: db}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -65,7 +65,7 @@ func TestFinalizeSkipsSupersededCancel(t *testing.T) {
 	require.NoError(t, d.InsertRunStub(ctx, runID, raw, now, ExecutorClass("local"), "h1"))
 
 	// The job is cancelled out from under the running attempt.
-	require.NoError(t, CancelJob(ctx, execOf(db), raw.ID))
+	require.NoError(t, CancelJob(ctx, db, raw.ID))
 
 	// The worker then returns success, with a follow-up.
 	result := Result{
@@ -82,12 +82,11 @@ func TestFinalizeSkipsSupersededCancel(t *testing.T) {
 	assert.Equal(t, string(StateCancelled), jobState(t, db, raw.ID), "cancel is not overwritten by the finishing worker")
 	assert.EqualValues(t, 1, runCount(t, db, raw.ID), "the attempt is still audited exactly once")
 
-	var children int64
-	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	children := countRows(t, db, "jobs WHERE kind = $1", "child")
 	assert.Zero(t, children, "a superseded finalize enqueues no follow-ups")
 
 	var enqueued int
-	require.NoError(t, gormOf(db).Table("job_runs").Select("enqueued_children").Where("id = ?", runID).Scan(&enqueued).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT enqueued_children FROM job_runs WHERE id = $1`, runID).Scan(&enqueued))
 	assert.Zero(t, enqueued, "the audit row records that no children were enqueued")
 }
 
@@ -96,7 +95,7 @@ func TestFinalizeSkipsSupersededCancel(t *testing.T) {
 func TestFinalizeSuccessPathEnqueuesFollowUps(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: execOf(db)}
+	d := baseDriver{db: db}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -116,12 +115,11 @@ func TestFinalizeSuccessPathEnqueuesFollowUps(t *testing.T) {
 	assert.Equal(t, 1, out.EnqueuedChildren, "the outcome reports the follow-up it enqueued")
 
 	assert.Equal(t, string(StateSucceeded), jobState(t, db, raw.ID))
-	var children int64
-	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	children := countRows(t, db, "jobs WHERE kind = $1", "child")
 	assert.EqualValues(t, 1, children, "the success path enqueues the follow-up")
 
 	var enqueued int
-	require.NoError(t, gormOf(db).Table("job_runs").Select("enqueued_children").Where("id = ?", runID).Scan(&enqueued).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT enqueued_children FROM job_runs WHERE id = $1`, runID).Scan(&enqueued))
 	assert.Equal(t, 1, enqueued)
 }
 
@@ -149,7 +147,7 @@ func seedRunningJob(t *testing.T, db Executor, d baseDriver, id string, now time
 func TestFinalizeChunksLargeFollowUpFanOut(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: execOf(db)}
+	d := baseDriver{db: db}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -164,12 +162,11 @@ func TestFinalizeChunksLargeFollowUpFanOut(t *testing.T) {
 	require.NoError(t, finalizeErr)
 	assert.Equal(t, n, out.EnqueuedChildren, "every child is enqueued and counted exactly")
 
-	var children int64
-	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	children := countRows(t, db, "jobs WHERE kind = $1", "child")
 	assert.EqualValues(t, n, children)
 
 	var enqueued int
-	require.NoError(t, gormOf(db).Table("job_runs").Select("enqueued_children").Where("id = ?", runID).Scan(&enqueued).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT enqueued_children FROM job_runs WHERE id = $1`, runID).Scan(&enqueued))
 	assert.Equal(t, n, enqueued, "the audit row records the exact fan-out")
 }
 
@@ -180,7 +177,7 @@ func TestFinalizeChunksLargeFollowUpFanOut(t *testing.T) {
 func TestFinalizeFailsLoudlyOverFollowUpLimit(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: execOf(db), opts: DriverOpts{FollowUpLimit: 3}}
+	d := baseDriver{db: db, opts: DriverOpts{FollowUpLimit: 3}}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -194,13 +191,12 @@ func TestFinalizeFailsLoudlyOverFollowUpLimit(t *testing.T) {
 	require.ErrorIs(t, finalizeErr, ErrFollowUpLimit)
 	assert.Zero(t, out.EnqueuedChildren)
 
-	var children int64
-	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	children := countRows(t, db, "jobs WHERE kind = $1", "child")
 	assert.Zero(t, children, "nothing is enqueued when the fan-out exceeds the limit")
 	assert.Equal(t, string(StateRunning), jobState(t, db, raw.ID), "the state advance rolled back with the fan-out")
 
 	var outcome string
-	require.NoError(t, gormOf(db).Table("job_runs").Select("outcome").Where("id = ?", runID).Scan(&outcome).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT outcome FROM job_runs WHERE id = $1`, runID).Scan(&outcome))
 	assert.Equal(t, string(OutcomeStarted), outcome, "the run row was not advanced")
 }
 
@@ -210,7 +206,7 @@ func TestFinalizeFailsLoudlyOverFollowUpLimit(t *testing.T) {
 func TestFinalizeAllowsFollowUpsAtLimit(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: execOf(db), opts: DriverOpts{FollowUpLimit: 3, FollowUpChunkSize: 2}}
+	d := baseDriver{db: db, opts: DriverOpts{FollowUpLimit: 3, FollowUpChunkSize: 2}}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -224,8 +220,7 @@ func TestFinalizeAllowsFollowUpsAtLimit(t *testing.T) {
 	require.NoError(t, finalizeErr)
 	assert.Equal(t, 3, out.EnqueuedChildren)
 
-	var children int64
-	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	children := countRows(t, db, "jobs WHERE kind = $1", "child")
 	assert.EqualValues(t, 3, children)
 }
 
@@ -235,12 +230,12 @@ func TestFinalizeAllowsFollowUpsAtLimit(t *testing.T) {
 func TestFinalizeSkipsCollidingFollowUp(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: execOf(db)}
+	d := baseDriver{db: db}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
 	// A child with this unique_key is already enqueued.
-	_, err := Enqueue(ctx, NewClient(execOf(db)), "child", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
+	_, err := Enqueue(ctx, NewClient(db), "child", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
 	require.NoError(t, err)
 
 	raw, runID := seedRunningJob(t, db, d, "job-collide", now)
@@ -254,7 +249,6 @@ func TestFinalizeSkipsCollidingFollowUp(t *testing.T) {
 	require.NoError(t, finalizeErr)
 	assert.Equal(t, 2, out.EnqueuedChildren, "the colliding child is skipped, not counted, not fatal")
 
-	var children int64
-	require.NoError(t, gormOf(db).Table("jobs").Where("kind = ?", "child").Count(&children).Error)
+	children := countRows(t, db, "jobs WHERE kind = $1", "child")
 	assert.EqualValues(t, 3, children, "the pre-existing child plus the two that landed")
 }

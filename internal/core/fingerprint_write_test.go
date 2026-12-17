@@ -32,8 +32,8 @@ func (mailWorker) Work(_ context.Context, job *Job[mailArgs]) (Result, error) {
 // storedFingerprint reads a run's error_fingerprint, nil when it is NULL.
 func storedFingerprint(t testing.TB, db Executor, runID string) *string {
 	t.Helper()
-	var row jobRunRow
-	require.NoError(t, gormOf(db).Where("id = ?", runID).First(&row).Error)
+	row, err := findRun(context.Background(), db, runID)
+	require.NoError(t, err)
 	return row.ErrorFingerprint
 }
 
@@ -49,7 +49,7 @@ func TestAWorkerSuppliedFingerprintWins(t *testing.T) {
 	Register[mailArgs](reg, mailWorker{})
 	var jobs []string
 	for _, to := range []string{"billing", "support"} {
-		id, err := Insert(ctx, NewClient(execOf(db)), mailArgs{To: to}, InsertOpts{MaxAttempts: 1})
+		id, err := Insert(ctx, NewClient(db), mailArgs{To: to}, InsertOpts{MaxAttempts: 1})
 		require.NoError(t, err)
 		jobs = append(jobs, id)
 	}
@@ -59,7 +59,8 @@ func TestAWorkerSuppliedFingerprintWins(t *testing.T) {
 	var messages []string
 	for _, id := range jobs {
 		var row jobRunRow
-		require.NoError(t, gormOf(db).Where("job_id = ?", id).First(&row).Error)
+		require.NoError(t, db.QueryRow(ctx, `SELECT `+jobRunColumns+` FROM job_runs WHERE job_id = $1 ORDER BY id LIMIT 1`, id).
+			Scan(jobRunDest(&row)...))
 		require.NotNil(t, row.ErrorMessage)
 		messages = append(messages, *row.ErrorMessage)
 		require.NotNil(t, row.ErrorFingerprint, "a failed attempt stores its fingerprint")
@@ -134,7 +135,7 @@ func finalizeFingerprintsSuite(t *testing.T, db Executor) {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, runID := seedFingerprintJob(t, db, d, "fp-"+strings.ReplaceAll(tc.name, " ", "-"), now)
 			if tc.supersede {
-				require.NoError(t, CancelJob(ctx, execOf(db), raw.ID))
+				require.NoError(t, CancelJob(ctx, db, raw.ID))
 			}
 			out, err := d.Finalize(ctx, raw, runID, tc.result, tc.workErr, now.Add(time.Second))
 			require.NoError(t, err)
@@ -155,8 +156,8 @@ func finalizeFingerprintsSuite(t *testing.T, db Executor) {
 		swept, err := d.Sweep(ctx, now.Add(time.Hour))
 		require.NoError(t, err)
 		require.Equal(t, 1, swept)
-		var row jobRunRow
-		require.NoError(t, gormOf(db).Where("id = ?", runID).First(&row).Error)
+		row, err := findRun(ctx, db, runID)
+		require.NoError(t, err)
 		assert.Equal(t, string(OutcomeCrashed), row.Outcome, "%s's stub was crashed", raw.ID)
 		assert.Nil(t, row.ErrorFingerprint, "a crash stores no fingerprint")
 	})
@@ -175,7 +176,7 @@ func TestSeedRunFingerprintsAFailedRun(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	jobID, err := Enqueue(ctx, NewClient(execOf(db)), "import", []byte(`{}`), InsertOpts{})
+	jobID, err := Enqueue(ctx, NewClient(db), "import", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
 	finished := time.Now().UTC().Truncate(time.Second)
 
@@ -189,7 +190,7 @@ func TestSeedRunFingerprintsAFailedRun(t *testing.T) {
 		{outcome: OutcomeSuccess, message: "", want: ""},
 		{outcome: OutcomeSnooze, message: "deferred", want: ""},
 	} {
-		runID, err := SeedRun(ctx, execOf(db), RunSeed{
+		runID, err := SeedRun(ctx, db, RunSeed{
 			JobID: jobID, Attempt: i + 1, ExecutorID: "seed", Outcome: tc.outcome,
 			StartedAt: finished.Add(-time.Second), FinishedAt: &finished, ErrorMessage: tc.message,
 		})
@@ -212,7 +213,7 @@ func TestRunViewFingerprintsAnOlderRunOnRead(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	jobID, err := Enqueue(ctx, NewClient(execOf(db)), "sync", []byte(`{}`), InsertOpts{})
+	jobID, err := Enqueue(ctx, NewClient(db), "sync", []byte(`{}`), InsertOpts{})
 	require.NoError(t, err)
 	at := time.Now().UTC().Truncate(time.Second)
 	class := string(ErrorPermanent)
@@ -228,14 +229,14 @@ func TestRunViewFingerprintsAnOlderRunOnRead(t *testing.T) {
 		if outcome != string(OutcomeSuccess) {
 			row.ErrorClass, row.ErrorMessage = &class, &message
 		}
-		require.NoError(t, gormOf(db).Create(&row).Error)
+		require.NoError(t, createRun(context.Background(), db, &row))
 	}
 	write(1, "sync", string(OutcomeError), nil)
 	write(2, "", string(OutcomeError), nil)
 	write(3, "sync", string(OutcomeTimeout), &stored)
 	write(4, "sync", string(OutcomeSuccess), nil)
 
-	views, err := ListRuns(ctx, execOf(db), jobID, ListRunsParams{})
+	views, err := ListRuns(ctx, db, jobID, ListRunsParams{})
 	require.NoError(t, err)
 	byAttempt := map[int]string{}
 	for _, v := range views {

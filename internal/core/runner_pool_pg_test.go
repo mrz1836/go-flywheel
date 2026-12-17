@@ -71,7 +71,7 @@ func (w *pgPoolWorker) Work(_ context.Context, job *Job[pgPoolArgs]) (Result, er
 // assertion would pass against the very behavior it exists to reject.
 func seedStraggler(t *testing.T, db Executor) {
 	t.Helper()
-	_, err := Insert(context.Background(), NewClient(execOf(db)), pgPoolArgs{Slow: true},
+	_, err := Insert(context.Background(), NewClient(db), pgPoolArgs{Slow: true},
 		InsertOpts{Priority: -1})
 	require.NoError(t, err)
 }
@@ -80,7 +80,7 @@ func seedStraggler(t *testing.T, db Executor) {
 func seedFastJobs(t *testing.T, db Executor, n int) {
 	t.Helper()
 	ctx := context.Background()
-	client := NewClient(execOf(db))
+	client := NewClient(db)
 	for range n {
 		_, err := Insert(ctx, client, pgPoolArgs{}, InsertOpts{})
 		require.NoError(t, err)
@@ -127,8 +127,8 @@ func TestRunnerPGKeepsClaimingAroundAStragglerPostgres(t *testing.T) {
 	seedFastJobs(t, db, fastJobs)
 
 	r, err := NewRunner(RunnerConfig{
-		DB:            execOf(db),
-		Driver:        NewPostgresDriver(execOf(db)),
+		DB:            db,
+		Driver:        NewPostgresDriver(db),
 		Registry:      reg,
 		Queues:        []string{"default"},
 		ClaimAnyClass: true,
@@ -161,9 +161,7 @@ func TestRunnerPGKeepsClaimingAroundAStragglerPostgres(t *testing.T) {
 	releaseOnce.Do(func() { close(release) })
 	require.NoError(t, r.Drain(context.Background()), "the straggler finishes on the drain")
 
-	var unfinished int64
-	require.NoError(t, gormOf(db).Model(&jobRow{}).
-		Where("state <> ?", string(StateSucceeded)).Count(&unfinished).Error)
+	unfinished := countRows(t, db, "jobs WHERE state <> $1 AND deleted_at IS NULL", string(StateSucceeded))
 	assert.Zero(t, unfinished, "every job reached a terminal success")
 
 	cancelRun()
@@ -194,9 +192,9 @@ func TestRunnerPGDrainStrandsNothingTheSweepCannotReclaim(t *testing.T) {
 	Register(reg, blocked)
 	seedFastJobs(t, db, jobs)
 
-	driver := NewPostgresDriverWithOptions(execOf(db), DriverOpts{ReclaimGrace: -1})
+	driver := NewPostgresDriverWithOptions(db, DriverOpts{ReclaimGrace: -1})
 	r, err := NewRunner(RunnerConfig{
-		DB:            execOf(db),
+		DB:            db,
 		Driver:        driver,
 		Registry:      reg,
 		Queues:        []string{"default"},
@@ -226,10 +224,7 @@ func TestRunnerPGDrainStrandsNothingTheSweepCannotReclaim(t *testing.T) {
 	assert.Equal(t, jobs, timeout.InFlight, "the drain named every job it abandoned")
 
 	// The abandoned jobs are running with a lease held — the shape a kill leaves.
-	var running int64
-	require.NoError(t, gormOf(db).Model(&jobRow{}).
-		Where("state = ? AND lease_token IS NOT NULL", string(StateRunning)).
-		Count(&running).Error)
+	running := countRows(t, db, "jobs WHERE state = $1 AND lease_token IS NOT NULL AND deleted_at IS NULL", string(StateRunning))
 	assert.EqualValues(t, jobs, running, "every abandoned job is claimed and leased, not lost")
 
 	// Once the leases expire, the sweep reclaims all of them.
@@ -239,9 +234,7 @@ func TestRunnerPGDrainStrandsNothingTheSweepCannotReclaim(t *testing.T) {
 		return reclaimed == jobs
 	}, 5*time.Second, 50*time.Millisecond, "the lease sweep reclaimed every abandoned job")
 
-	var available int64
-	require.NoError(t, gormOf(db).Model(&jobRow{}).
-		Where("state = ? AND lease_token IS NULL", string(StateAvailable)).Count(&available).Error)
+	available := countRows(t, db, "jobs WHERE state = $1 AND lease_token IS NULL AND deleted_at IS NULL", string(StateAvailable))
 	assert.EqualValues(t, jobs, available,
 		"and returned them for another attempt with their stale tokens cleared")
 

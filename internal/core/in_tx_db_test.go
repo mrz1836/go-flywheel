@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,7 +27,7 @@ func inTxDBSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		ctx := context.Background()
 		var id string
-		require.NoError(t, inTx(ctx, execOf(db), func(ex Executor) error {
+		require.NoError(t, inTx(ctx, db, func(ex Executor) error {
 			id = writeThroughBoth(ctx, t, ex)
 			return nil
 		}))
@@ -41,14 +42,12 @@ func inTxDBSuite(t *testing.T, open dbOpener) {
 		ctx := context.Background()
 		errRollBack := errors.New("roll back")
 		var id string
-		err := inTx(ctx, execOf(db), func(ex Executor) error {
+		err := inTx(ctx, db, func(ex Executor) error {
 			id = writeThroughBoth(ctx, t, ex)
 			return errRollBack
 		})
 		require.ErrorIs(t, err, errRollBack)
-		var n int64
-		require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", id).Count(&n).Error)
-		assert.Zero(t, n, "neither write survived the rollback")
+		assert.Zero(t, countRows(t, db, "jobs WHERE id = $1 AND deleted_at IS NULL", id), "neither write survived the rollback")
 	})
 
 	t.Run("inside a caller's transaction a failing block rolls back only itself", func(t *testing.T) {
@@ -58,9 +57,11 @@ func inTxDBSuite(t *testing.T, open dbOpener) {
 		before := seedTxJob(t, db, "tx.before")
 		errInner := errors.New("inner failed")
 		var after, inner string
-		require.NoError(t, inTx(context.Background(), execOf(db), func(outer Executor) error {
-			require.NoError(t, gormOf(outer).Model(&jobRow{}).Where("id = ?", before).Update("priority", 3).Error)
-			err := inTx(ctx, execOf(outer), func(ex Executor) error {
+		require.NoError(t, inTx(context.Background(), db, func(outer Executor) error {
+			_, err := outer.Exec(ctx, `UPDATE jobs SET priority = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`,
+				3, time.Now(), before)
+			require.NoError(t, err)
+			err = inTx(ctx, outer, func(ex Executor) error {
 				inner = writeThroughBoth(ctx, t, ex)
 				// A statement that fails: on PostgreSQL it aborts the transaction it
 				// runs in, so the caller's next statement works only if this block
@@ -76,9 +77,7 @@ func inTxDBSuite(t *testing.T, open dbOpener) {
 		}))
 		assert.Equal(t, 3, jobRowByID(t, db, before).Priority, "the caller's write before the block committed")
 		assert.Equal(t, "tx.after", jobRowByID(t, db, after).Kind, "the caller's write after the block committed")
-		var n int64
-		require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", inner).Count(&n).Error)
-		assert.Zero(t, n, "the block's own writes rolled back")
+		assert.Zero(t, countRows(t, db, "jobs WHERE id = $1 AND deleted_at IS NULL", inner), "the block's own writes rolled back")
 	})
 }
 
@@ -98,11 +97,11 @@ func writeThroughBoth(ctx context.Context, t *testing.T, ex Executor) string {
 }
 
 // seedTxJob inserts an available job of kind through db and returns its id,
-// which the row's hook mints.
+// which createJob mints.
 func seedTxJob(t *testing.T, db Executor, kind string) string {
 	t.Helper()
 	row := jobRow{Kind: kind}
-	require.NoError(t, gormOf(db).Create(&row).Error)
+	require.NoError(t, createJob(context.Background(), db, &row))
 	return row.ID
 }
 
@@ -127,13 +126,12 @@ func TestInTxTakesTheWriteLockTheDSNAsksFor(t *testing.T) {
 			t.Parallel()
 			dsn := fileDSN(t, "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
 			db := openSQLiteRaw(t, dsn+tc.txlock, 0)
-			require.NoError(t, Migrate(execOf(db)))
+			require.NoError(t, Migrate(db))
 			other := openSQLiteRaw(t, dsn+"&_pragma=busy_timeout(0)", 1)
-			otherDB, err := gormOf(other).DB()
-			require.NoError(t, err)
+			otherDB := other.sql
 
 			ctx := context.Background()
-			require.NoError(t, inTx(ctx, execOf(db), func(Executor) error {
+			require.NoError(t, inTx(ctx, db, func(Executor) error {
 				conn, err := otherDB.Conn(ctx)
 				require.NoError(t, err)
 				defer func() { _ = conn.Close() }()

@@ -126,10 +126,10 @@ func benchHotPathCalls(b *testing.B, open func(*testing.B) *testDB) {
 // the benchmark's database is configured by openBenchSQLite.
 func benchDriver(b *testing.B, db Executor) Driver {
 	b.Helper()
-	if gormOf(db).Name() == "postgres" {
-		return NewPostgresDriver(execOf(db))
+	if dialectOf(db) == DialectPostgres {
+		return NewPostgresDriver(db)
 	}
-	d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{SkipPragmaCheck: true})
+	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{SkipPragmaCheck: true})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func seedBenchJobs(ctx context.Context, b *testing.B, db Executor, n int) {
 	for i := range items {
 		items[i] = BatchItem{Kind: "bench.hot", Args: []byte(`{"n":1}`)}
 	}
-	if _, err := InsertMany(ctx, NewClient(execOf(db)), items, BatchOpts{}); err != nil {
+	if _, err := InsertMany(ctx, NewClient(db), items, BatchOpts{}); err != nil {
 		b.Fatal(err)
 	}
 }

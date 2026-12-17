@@ -34,8 +34,8 @@ func (w *pgNewKindWorker) Work(_ context.Context, job *Job[pgNewKindArgs]) (Resu
 func mixedFleetRunner(t *testing.T, db Executor, reg *Registry, class ExecutorClass, logs *recordingHandler) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
-		DB:            execOf(db),
-		Driver:        NewPostgresDriver(execOf(db)),
+		DB:            db,
+		Driver:        NewPostgresDriver(db),
 		Registry:      reg,
 		Queues:        []string{"default"},
 		ExecutorClass: class,
@@ -62,7 +62,7 @@ func TestRunnerMixedFleetRunsNewKindJobsPostgres(t *testing.T) {
 
 	const total = 100
 	for i := range total {
-		_, err := Insert(ctx, NewClient(execOf(db)), pgNewKindArgs{N: i}, InsertOpts{})
+		_, err := Insert(ctx, NewClient(db), pgNewKindArgs{N: i}, InsertOpts{})
 		require.NoError(t, err)
 	}
 
@@ -82,8 +82,8 @@ func TestRunnerMixedFleetRunsNewKindJobsPostgres(t *testing.T) {
 	// goroutine, where FailNow must not be called.
 	require.Eventually(t, func() bool {
 		var settled int64
-		err := gormOf(db).Table("job_runs").
-			Where("executor_class = ? AND outcome <> ?", "old", string(OutcomeStarted)).Count(&settled).Error
+		err := db.QueryRow(ctx, `SELECT count(*) FROM job_runs WHERE executor_class = $1 AND outcome <> $2`,
+			"old", string(OutcomeStarted)).Scan(&settled)
 		return assert.NoError(t, err) && settled > 0
 	}, 30*time.Second, 5*time.Millisecond, "the old runner settles jobs of the kind it lacks")
 
@@ -108,7 +108,9 @@ func TestRunnerMixedFleetRunsNewKindJobsPostgres(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		var pending int64
-		err := gormOf(db).Table("jobs").Where("state IN ?", nonTerminalStates).Count(&pending).Error
+		var a sqlArgs
+		err := db.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE state IN `+a.bindList(nonTerminalStates), a.vals...).
+			Scan(&pending)
 		return assert.NoError(t, err) && pending == 0
 	}, 60*time.Second, 10*time.Millisecond, "every job reaches a terminal state")
 	stopNew()
@@ -118,13 +120,10 @@ func TestRunnerMixedFleetRunsNewKindJobsPostgres(t *testing.T) {
 	assert.Zero(t, tracker.dups.Load(), "no job ran twice")
 	assert.Equal(t, total, tracker.distinct())
 
-	var spent int64
-	require.NoError(t, gormOf(db).Table("jobs").
-		Where("kind = ? AND max_attempts - attempt <> ?", "pg.new_kind", defaultMaxAttempts-1).Count(&spent).Error)
+	spent := countRows(t, db, "jobs WHERE kind = $1 AND max_attempts - attempt <> $2", "pg.new_kind", defaultMaxAttempts-1)
 	assert.Zero(t, spent, "every job keeps a first-attempt success's headroom: no deferral spent an attempt")
 
-	var snoozes []jobRunRow
-	require.NoError(t, gormOf(db).Where("kind = ? AND outcome = ?", "pg.new_kind", string(OutcomeSnooze)).Find(&snoozes).Error)
+	snoozes := loadRuns(t, db, "kind = $1 AND outcome = $2", "pg.new_kind", string(OutcomeSnooze))
 	require.NotEmpty(t, snoozes, "the old runner deferred jobs")
 	for _, run := range snoozes {
 		assert.Equal(t, "old", run.ExecutorClass, "only the old runner defers")

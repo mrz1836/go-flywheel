@@ -55,9 +55,9 @@ func TestProgressWritesKeepTheRunUpdateHOTPostgres(t *testing.T) {
 			}
 		}
 	}}
-	_, err := Insert(ctx, NewClient(execOf(db)), progressArgs{}, InsertOpts{})
+	_, err := Insert(ctx, NewClient(db), progressArgs{}, InsertOpts{})
 	require.NoError(t, err)
-	wait := drainInBackground(t, ctx, progressRunnerEvery(t, db, NewPostgresDriver(execOf(db)), w, progressHOTHeartbeat))
+	wait := drainInBackground(t, ctx, progressRunnerEvery(t, db, NewPostgresDriver(db), w, progressHOTHeartbeat))
 
 	require.Eventually(t, func() bool { return writes.Load() >= progressHOTWrites },
 		60*time.Second, 10*time.Millisecond, "the heartbeat writes the changing progress")
@@ -87,8 +87,8 @@ func pageFills(t *testing.T, db Executor, n int64) int64 {
 	t.Helper()
 	const pageHeader, linePointer = 24, 4
 	var row struct{ Block, Tuple int64 }
-	require.NoError(t, gormOf(db).Raw(`SELECT current_setting('block_size')::bigint AS block, pg_column_size(r.*) AS tuple `+
-		`FROM job_runs r`).Scan(&row).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT current_setting('block_size')::bigint AS block, `+
+		`pg_column_size(r.*) AS tuple FROM job_runs r`).Scan(&row.Block, &row.Tuple))
 	perPage := (row.Block - pageHeader) / (row.Tuple + linePointer)
 	return (n + perPage - 1) / perPage
 }
@@ -100,7 +100,7 @@ func runUpdateStats(t *testing.T, db Executor) (updates, hotUpdates int64) {
 		Upd int64
 		Hot int64
 	}
-	require.NoError(t, gormOf(db).Raw(`SELECT n_tup_upd AS upd, n_tup_hot_upd AS hot FROM pg_stat_user_tables `+
-		`WHERE schemaname = current_schema() AND relname = 'job_runs'`).Scan(&row).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT n_tup_upd AS upd, n_tup_hot_upd AS hot FROM pg_stat_user_tables `+
+		`WHERE schemaname = current_schema() AND relname = 'job_runs'`).Scan(&row.Upd, &row.Hot))
 	return row.Upd, row.Hot
 }
