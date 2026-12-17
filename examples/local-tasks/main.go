@@ -17,6 +17,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -27,27 +28,16 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	_ "github.com/glebarez/go-sqlite" // the pure-Go SQLite driver, registered as "sqlite"
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/workers"
-	"gorm.io/gorm"
-	gormlogger "gorm.io/gorm/logger"
 )
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	// WAL mode + a single writer connection is the robust local-SQLite setup. The
-	// silent GORM logger keeps the demo output to flywheel's own structured logs.
-	gdb, err := gorm.Open(
-		sqlite.Open("file:local-tasks.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate"),
-		&gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)},
-	)
-	if err != nil {
-		logger.Error("open db", "error", err)
-		os.Exit(1)
-	}
-	sqlDB, err := gdb.DB()
+	// WAL mode + a single writer connection is the robust local-SQLite setup.
+	sqlDB, err := sql.Open("sqlite", "file:local-tasks.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
 	if err != nil {
 		logger.Error("open db", "error", err)
 		os.Exit(1)

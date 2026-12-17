@@ -3,21 +3,17 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-flywheel/flywheeltest"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // testArgs is the job the handler tests enqueue.
@@ -25,26 +21,6 @@ type testArgs struct{}
 
 // Kind implements flywheel.Args.
 func (testArgs) Kind() string { return "dashboard.test" }
-
-// dbSeq names each test's in-memory database.
-//
-//nolint:gochecknoglobals // per-test-binary sequence for database names
-var dbSeq atomic.Uint64
-
-// newTestDB opens a migrated in-memory SQLite database.
-func newTestDB(t *testing.T) *gorm.DB {
-	t.Helper()
-	dsn := fmt.Sprintf("file:dashboard-api-test-%d?mode=memory&cache=shared", dbSeq.Add(1))
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	require.NoError(t, flywheel.Migrate(executorOf(db)))
-	return db
-}
 
 // get serves one request through the handler and returns the recorder.
 func get(t *testing.T, h http.Handler, target string) *httptest.ResponseRecorder {
@@ -60,13 +36,13 @@ func get(t *testing.T, h http.Handler, target string) *httptest.ResponseRecorder
 // whether or not the client URL-encoded its '+'.
 func TestFinishedCursorKeepsAPositiveOffset(t *testing.T) {
 	t.Parallel()
-	db := newTestDB(t)
+	db := flywheeltest.NewDB(t)
 	at := time.Date(2026, 10, 3, 12, 0, 0, 0, time.FixedZone("CEST", 2*3600))
-	ctx := models.WithClock(context.Background(), models.NewFixedClock(at))
+	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(at))
 	for range 2 {
-		id, err := flywheel.Insert(ctx, flywheel.NewClient(executorOf(db)), testArgs{}, flywheel.InsertOpts{})
+		id, err := flywheel.Insert(ctx, flywheel.NewClient(db), testArgs{}, flywheel.InsertOpts{})
 		require.NoError(t, err)
-		require.NoError(t, flywheel.CancelJob(ctx, executorOf(db), id))
+		require.NoError(t, flywheel.CancelJob(ctx, db, id))
 	}
 	h := NewHandler(db)
 
@@ -100,7 +76,7 @@ func TestFinishedCursorKeepsAPositiveOffset(t *testing.T) {
 // 400 naming the expected shape, never a 500.
 func TestHandlerRejectsMalformedCursors(t *testing.T) {
 	t.Parallel()
-	h := NewHandler(newTestDB(t))
+	h := NewHandler(flywheeltest.NewDB(t))
 	for _, target := range []string{
 		"/finished?before=yesterday,abc",
 		"/finished?before=2026-10-03T12:00:00Z",

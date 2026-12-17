@@ -8,14 +8,14 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 
-	"github.com/glebarez/sqlite"
+	_ "github.com/glebarez/go-sqlite" // the pure-Go SQLite driver, registered as "sqlite"
 	flywheel "github.com/mrz1836/go-flywheel"
-	"gorm.io/gorm"
 )
 
 // GreetArgs is the typed payload of a greet job.
@@ -42,12 +42,7 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
 	// WAL mode + a single writer connection is the robust local-SQLite setup.
-	gdb, err := gorm.Open(sqlite.Open("file:flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate"), &gorm.Config{})
-	if err != nil {
-		logger.Error("open db", "error", err)
-		os.Exit(1)
-	}
-	sqlDB, err := gdb.DB()
+	sqlDB, err := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
 	if err != nil {
 		logger.Error("open db", "error", err)
 		os.Exit(1)
