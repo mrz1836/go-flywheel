@@ -94,7 +94,7 @@ func TestInstallStorageParametersConvergesFillfactorPostgres(t *testing.T) {
 // requireFillfactor asserts jobs currently carries the given fillfactor.
 func requireFillfactor(t *testing.T, db Executor, want string) {
 	t.Helper()
-	opts, err := readReloptions(context.Background(), bridgeOf(t, db), "jobs")
+	opts, err := readReloptions(context.Background(), db, "jobs")
 	require.NoError(t, err)
 	assert.Equal(t, want, opts["fillfactor"])
 }

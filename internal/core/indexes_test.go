@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// supportedDialects are the GORM dialect names IndexSet accepts. Both express
+// supportedDialects are the dialect names IndexSet accepts. Both express
 // partial indexes, which is the whole reason the set is portable.
 //
 //nolint:gochecknoglobals // shared expectation fixture for the index tests

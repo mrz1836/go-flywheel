@@ -15,12 +15,9 @@ import (
 // captureSQL runs fn against a session of db that records its statements, and
 // returns the SELECTs it issued.
 //
-// The statements are recorded where they leave for the database, at the
-// session's connection pool (hookStatements), so a statement the runtime runs as
-// plain SQL is captured as well as one GORM builds, and the dialector
-// interpolates each one's bound values, as GORM's logger renders a statement,
-// so what comes back is directly EXPLAIN-able. The SQLite version check the
-// executor runs once per process is not the API's, and is left out.
+// The statements are recorded as the runtime sends them, on the session
+// (hookStatements), each with its bound values written in (inlineSQL), so what
+// comes back is directly EXPLAIN-able.
 func captureSQL(t *testing.T, db Executor, fn func(db Executor)) []string {
 	t.Helper()
 	var (

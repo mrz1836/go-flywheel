@@ -290,33 +290,6 @@ func createPeriodic(ctx context.Context, ex Executor, row *jobPeriodicRow) error
 	return err
 }
 
-// seedPeriodic is createPeriodic on the real clock, failing the test on an
-// error. It returns the row as written.
-func seedPeriodic(t testing.TB, ex Executor, row jobPeriodicRow) jobPeriodicRow {
-	t.Helper()
-	require.NoError(t, createPeriodic(context.Background(), ex, &row), "insert periodic")
-	return row
-}
-
-// mustLoadPeriodic reads slug's definition through the runtime's own read
-// (loadPeriodic), failing the test when it is missing.
-func mustLoadPeriodic(t testing.TB, ex Executor, slug string) jobPeriodicRow {
-	t.Helper()
-	row, found, err := loadPeriodic(context.Background(), ex, slug)
-	require.NoError(t, err)
-	require.True(t, found, "periodic %s exists", slug)
-	return row
-}
-
-// loadKind reads kind's catalog row, failing the test when it is missing.
-func loadKind(t testing.TB, ex Executor, kind string) jobKindRow {
-	t.Helper()
-	r, err := scanKindRow(ex.QueryRow(context.Background(),
-		`SELECT `+kindColumns+` FROM job_kinds WHERE kind = $1`, kind).Scan)
-	require.NoError(t, err, "load kind %s", kind)
-	return r
-}
-
 // loadAudits reads the audit entries that where selects, in the order it
 // names: the text after FROM job_audit WHERE, its placeholders binding args.
 func loadAudits(t testing.TB, ex Executor, where string, args ...any) []jobAuditRow {

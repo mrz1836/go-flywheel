@@ -42,7 +42,7 @@ func TestFinishFeedNeverSkipsALateCommitWithinTheSettleWindowPostgres(t *testing
 			_ = tx.Rollback(context.Background())
 		}
 	})
-	require.NoError(t, finalizeRunRow(context.Background(), bridgeOf(t, tx), "run-x", map[string]any{
+	require.NoError(t, finalizeRunRow(context.Background(), tx, "run-x", map[string]any{
 		"finished_at": feedNow.Add(-3 * time.Second).UTC(), "outcome": string(OutcomeSuccess), "duration_ms": 1000,
 	}))
 

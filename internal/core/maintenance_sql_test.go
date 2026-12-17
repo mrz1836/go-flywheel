@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode"
 
 	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
@@ -678,7 +677,7 @@ func rollupColumns(t *testing.T, db Executor, table string, bucket int64) map[st
 // rollupUpsertSuite holds the rollup's upserts to their tables: each names the
 // table's primary key and then every other column, binds one value for each,
 // and on a key stored already overwrites every column but the key, exactly as
-// GORM's OnConflict{UpdateAll} did, which upsertRowStructs reproduces.
+// an upsert of every column of the row does (upsertRowStructs).
 //
 //nolint:gocognit // two subtests, each over both rollup tables
 func rollupUpsertSuite(t *testing.T, open dbOpener) {
@@ -687,8 +686,7 @@ func rollupUpsertSuite(t *testing.T, open dbOpener) {
 	t.Run("each upsert names its table's key, then every other column, with one value for each", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
-		ex := db
-		tables, err := readTableColumns(context.Background(), ex, []string{statsHourlyTable.name, errorGroupHourlyTable.name})
+		tables, err := readTableColumns(context.Background(), db, []string{statsHourlyTable.name, errorGroupHourlyTable.name})
 		require.NoError(t, err)
 		for _, c := range []struct {
 			table  rollupTable
@@ -711,11 +709,10 @@ func rollupUpsertSuite(t *testing.T, open dbOpener) {
 		}
 	})
 
-	t.Run("a second upsert of a key overwrites every other column, as GORM's UpdateAll did", func(t *testing.T) {
+	t.Run("a second upsert of a key overwrites every other column, as an upsert of every column does", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		ctx := context.Background()
-		ex := db
 		first, last := ids.NewID(), ids.NewID()
 		const plain, reference = 1_000_000, 2_000_000
 		for _, bucket := range []int64{plain, reference} {
@@ -723,18 +720,18 @@ func rollupUpsertSuite(t *testing.T, open dbOpener) {
 			groups := [][]jobErrorGroupHourlyRow{{errorGroupRowOf(bucket, 10, &first, &first)}, {errorGroupRowOf(bucket, 20, nil, &last)}}
 			for i := range stats {
 				if bucket == plain {
-					require.NoError(t, statsHourlyTable.upsert(ctx, ex, 1, statsHourlyArgs(stats[i])))
-					require.NoError(t, errorGroupHourlyTable.upsert(ctx, ex, 1, errorGroupHourlyArgs(groups[i])))
+					require.NoError(t, statsHourlyTable.upsert(ctx, db, 1, statsHourlyArgs(stats[i])))
+					require.NoError(t, errorGroupHourlyTable.upsert(ctx, db, 1, errorGroupHourlyArgs(groups[i])))
 					continue
 				}
-				require.NoError(t, upsertRowStructs(ctx, ex, statsHourlyTable.name, statsHourlyKeyColumns, stats[i]...))
-				require.NoError(t, upsertRowStructs(ctx, ex, errorGroupHourlyTable.name, errorGroupHourlyKeyColumns, groups[i]...))
+				require.NoError(t, upsertRowStructs(ctx, db, statsHourlyTable.name, statsHourlyKeyColumns, stats[i]...))
+				require.NoError(t, upsertRowStructs(ctx, db, errorGroupHourlyTable.name, errorGroupHourlyKeyColumns, groups[i]...))
 			}
 		}
 
 		for _, table := range []string{statsHourlyTable.name, errorGroupHourlyTable.name} {
 			assert.Equal(t, rollupColumns(t, db, table, reference), rollupColumns(t, db, table, plain),
-				"%s: the plain upsert leaves what GORM's left", table)
+				"%s: the plain upsert leaves what the reference upsert left", table)
 		}
 		var stored jobStatsHourlyRow
 		require.NoError(t, db.QueryRow(ctx, `SELECT `+strings.Join(rowStructColumns[jobStatsHourlyRow](), ", ")+
@@ -763,33 +760,17 @@ var (
 )
 
 // rowStructColumns are the columns a row struct's fields hold, in field order:
-// each field's name in snake case (rowStructColumnName), which is how the
-// tables name their columns and how GORM named them. They follow the struct, so
+// each field's name in snake case (fieldColumnName), which is how the
+// tables name their columns. They follow the struct, so
 // a field added to a row is a column these helpers read and write with no list
 // of their own to update.
 func rowStructColumns[T any]() []string {
 	typ := reflect.TypeFor[T]()
 	cols := make([]string, typ.NumField())
 	for i := range cols {
-		cols[i] = rowStructColumnName(typ.Field(i).Name)
+		cols[i] = fieldColumnName(typ.Field(i).Name)
 	}
 	return cols
-}
-
-// rowStructColumnName spells a Go field name in snake case, keeping an
-// initialism whole and a number with the word before it: SlowestRunID is
-// slowest_run_id and DurP50Ms is dur_p50_ms.
-func rowStructColumnName(name string) string {
-	runes := []rune(name)
-	var b strings.Builder
-	for i, r := range runes {
-		if i > 0 && unicode.IsUpper(r) && (unicode.IsLower(runes[i-1]) || unicode.IsDigit(runes[i-1]) ||
-			(i+1 < len(runes) && unicode.IsLower(runes[i+1]))) {
-			b.WriteByte('_')
-		}
-		b.WriteRune(unicode.ToLower(r))
-	}
-	return b.String()
 }
 
 // rowStructDest returns where a row selected as rowStructColumns scans to:
@@ -837,11 +818,10 @@ func insertRowStructs[T any](ctx context.Context, ex Executor, table string, row
 	return err
 }
 
-// upsertRowStructs is the upsert GORM's OnConflict{UpdateAll} sent for rows,
-// the reference the rollup's own upserts are held to: an insert of every column
-// of the row, which on a conflict on key overwrites every column with the
-// value the insert carried. GORM knew no primary key for these rows, so its
-// SET list named the key's columns too, each to the value it already holds.
+// upsertRowStructs is the reference the rollup's own upserts are held to: an
+// insert of every column of the row, which on a conflict on key overwrites
+// every column with the value the insert carried, the key's columns included,
+// each to the value it already holds.
 func upsertRowStructs[T any](ctx context.Context, ex Executor, table string, key []string, rows ...T) error {
 	query, args := rowStructsInsert(table, rows)
 	cols := rowStructColumns[T]()

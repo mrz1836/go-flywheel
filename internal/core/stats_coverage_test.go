@@ -487,18 +487,6 @@ func seedJobAt(t *testing.T, db Executor, kind string, state JobState, attempt i
 	return id
 }
 
-// countStatements returns a session of db that records the SQL of every
-// statement sent through it, as recordPoolStatements does. It panics when db
-// is not a test database.
-func countStatements(db Executor) (*[]string, Executor) {
-	under := findTestDB(db)
-	if under == nil {
-		panic(fmt.Sprintf("countStatements: %T is not a test database", db))
-	}
-	session := under.session()
-	return recordSessionStatements(session), session
-}
-
 // recordPoolStatements returns a session of db whose connection pool records
 // the SQL of every statement sent through it, those of the transactions begun
 // on it included (hookStatements), each with its bound values interpolated and

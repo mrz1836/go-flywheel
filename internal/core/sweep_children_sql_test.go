@@ -149,16 +149,6 @@ func jobColumns(t *testing.T, db Executor, id string) map[string]any {
 // one a clock other than the wall clock wrote, binds it.
 func fixedNowFunc() time.Time { return time.Date(2031, 1, 2, 3, 4, 5, 0, time.UTC) }
 
-// withNowFunc returns db itself. A GORM handle carried a clock of its own, the
-// NowFunc it stamped an updated_at a column map left out with, and a test set it
-// to fixedNowFunc to prove the runtime never stamped with it. No executor
-// carries a clock of its own any more: a stamp the runtime writes comes from
-// the wall clock or the context's clock alone, which assertWallClockStamp tells
-// apart.
-func withNowFunc(db Executor) Executor {
-	return db
-}
-
 // assertWallClockStamp checks that at, a stamp the runtime wrote, came from the
 // local wall clock while the call ran, between before and after, and neither
 // is fixedNowFunc's instant nor came from the context's clock.
@@ -308,7 +298,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 	t.Run("a child the sweep discards fires its parent's barrier", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
-		d := driverForTest(t, withNowFunc(db))
+		d := driverForTest(t, db)
 		ctx := context.Background()
 		parentID := declareBarrierOn(t, ctx, d, db, "sweep-barrier", 1)
 		_, err := db.Exec(ctx, `UPDATE jobs SET max_attempts = $1, updated_at = $2 WHERE parent_job_id = $3 AND deleted_at IS NULL`,
@@ -334,7 +324,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 	t.Run("the last child's finalize fires the barrier, stamped by the wall clock", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
-		d := driverForTest(t, withNowFunc(db))
+		d := driverForTest(t, db)
 		ctxNow := hotPathClock()
 		ctx := clock.WithClock(context.Background(), clock.NewFixedClock(ctxNow))
 		parentID := declareBarrierOn(t, ctx, d, db, "finalize-barrier", 2)
@@ -461,7 +451,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, 2, readRun(t, db, runID).EnqueuedChildren)
 	})
 
-	t.Run("InsertChild writes the row GORM's insert of it would", func(t *testing.T) {
+	t.Run("InsertChild writes the row a whole-row insert of it would", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		d := driverForTest(t, db)
@@ -502,7 +492,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		require.ErrorIs(t, err, ErrAlreadyEnqueued, "a duplicate is already enqueued")
 
 		// Inside a caller's transaction the collision is still the database's own
-		// error: on PostgreSQL it aborts the transaction, as GORM's insert did.
+		// error: on PostgreSQL it aborts the transaction.
 		rollback := errors.New("roll back")
 		err = inTx(context.Background(), db, func(tx Executor) error {
 			require.ErrorIs(t, d.InsertChild(ctx, tx, fu, parentID), ErrAlreadyEnqueued)

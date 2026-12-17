@@ -175,7 +175,7 @@ func newScheduler(t testing.TB, db Executor) *Scheduler {
 func newSchedulerCfg(t testing.TB, cfg SchedulerConfig) *Scheduler {
 	t.Helper()
 	if cfg.Driver == nil && cfg.DB != nil {
-		cfg.Driver = noGraceSQLiteDriverOn(cfg.DB)
+		cfg.Driver = noGraceSQLiteDriver(cfg.DB)
 	}
 	s, err := NewSchedulerWithConfig(cfg)
 	if err != nil {
@@ -239,11 +239,8 @@ func rwRunner(t testing.TB, db Executor, reg *Registry, mutators ...func(*Runner
 // noGraceSQLiteDriver is a SQLite driver whose sweep reclaims a lease the moment
 // it expires, for the many tests that expire a lease by a second or a minute and
 // sweep at once. The grace itself is tested in reclaim_grace_test.go.
-func noGraceSQLiteDriver(db Executor) Driver { return noGraceSQLiteDriverOn(db) }
-
-// noGraceSQLiteDriverOn is noGraceSQLiteDriver on an executor.
-func noGraceSQLiteDriverOn(ex Executor) Driver {
-	d, err := NewSQLiteDriverWithOptions(ex, SQLiteOpts{DriverOpts: DriverOpts{ReclaimGrace: -1}, SkipPragmaCheck: true})
+func noGraceSQLiteDriver(db Executor) Driver {
+	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: DriverOpts{ReclaimGrace: -1}, SkipPragmaCheck: true})
 	if err != nil {
 		panic(err)
 	}

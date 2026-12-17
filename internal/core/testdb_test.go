@@ -3,11 +3,9 @@ package core
 import (
 	"context"
 	"database/sql"
-	"sync"
 	"testing"
 
 	_ "github.com/glebarez/go-sqlite" // the SQLite database/sql driver the fixtures open, registered as "sqlite"
-	"gorm.io/gorm"
 )
 
 // testDB is a test's database: the executor the runtime takes, over a
@@ -20,9 +18,6 @@ type testDB struct {
 	*hookedPool
 
 	sql *sql.DB
-
-	gormOnce sync.Once
-	gormDB   *gorm.DB
 }
 
 // newTestDB is the testDB over db.

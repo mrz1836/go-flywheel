@@ -332,12 +332,6 @@ func assertMigrateAcceptsALaterVersion(t *testing.T, db Executor, log *boundLog)
 	assert.Empty(t, queriesOf(statementsLike(log.take(), schemaWriteRe)), "nothing applied for the later version")
 }
 
-// bridgeOf returns db itself: the executor the runtime takes.
-func bridgeOf(t *testing.T, db Executor) Executor {
-	t.Helper()
-	return db
-}
-
 // take returns the statements logged so far and empties the log.
 func (l *boundLog) take() []boundStatement {
 	l.mu.Lock()

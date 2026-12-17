@@ -192,7 +192,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		assert.JSONEq(t, `{"trace":"abc"}`, string(got.Metadata))
 	})
 
-	t.Run("the run stub writes the row GORM's insert of it would", func(t *testing.T) {
+	t.Run("the run stub writes the row a whole-row insert of it would", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		now := hotPathClock()

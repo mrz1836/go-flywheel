@@ -18,57 +18,52 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// legacyJobRunRow is job_runs exactly as the release before the analytics
-// columns declared it. It stands in for two things the upgrade must survive: a
-// database installed by that release, and a binary of that release still
-// writing to the database after it was migrated — the rolling-deploy window.
+// legacyJobRunRow holds the columns of job_runs exactly as the release before
+// the analytics columns declared them. It stands in for two things the upgrade
+// must survive: a database installed by that release, and a binary of that
+// release still writing to the database after it was migrated — the
+// rolling-deploy window.
 //
 // Writing it applies no defaults, like the old release's writes as far as the
 // new columns are concerned, and it is written with whatever zone its times
 // carry, as the old release stamped them.
 type legacyJobRunRow struct {
-	ID               string     `gorm:"column:id;primaryKey"`
-	JobID            string     `gorm:"column:job_id;not null"`
-	Attempt          int        `gorm:"column:attempt;not null"`
-	ExecutorClass    string     `gorm:"column:executor_class;not null;default:''"`
-	ExecutorID       string     `gorm:"column:executor_id;not null"`
-	StartedAt        time.Time  `gorm:"column:started_at;not null"`
-	FinishedAt       *time.Time `gorm:"column:finished_at"`
-	Outcome          string     `gorm:"column:outcome;not null"`
-	ErrorClass       *string    `gorm:"column:error_class"`
-	ErrorMessage     *string    `gorm:"column:error_message"`
-	ErrorPayload     jsonText   `gorm:"column:error_payload;type:jsonb"`
-	Output           jsonText   `gorm:"column:output;type:jsonb"`
-	DurationMs       *int       `gorm:"column:duration_ms"`
-	CostMicros       *int64     `gorm:"column:cost_micros"`
-	EnqueuedChildren int        `gorm:"column:enqueued_children;not null;default:0"`
-	CreatedAt        time.Time  `gorm:"column:created_at;not null"`
+	ID               string
+	JobID            string
+	Attempt          int
+	ExecutorClass    string
+	ExecutorID       string
+	StartedAt        time.Time
+	FinishedAt       *time.Time
+	Outcome          string
+	ErrorClass       *string
+	ErrorMessage     *string
+	ErrorPayload     jsonText
+	Output           jsonText
+	DurationMs       *int
+	CostMicros       *int64
+	EnqueuedChildren int
+	CreatedAt        time.Time
 }
 
-// TableName binds legacyJobRunRow to the job_runs table.
-func (legacyJobRunRow) TableName() string { return "job_runs" }
-
-// legacyJobPeriodicRow is job_periodics exactly as every release before the
-// pause declared it: no paused_at. Like legacyJobRunRow it stands in for both a
-// database an older release installed and that release's binary still writing
-// to it after the migration.
+// legacyJobPeriodicRow holds the columns of job_periodics exactly as every
+// release before the pause declared them: no paused_at. Like legacyJobRunRow it
+// stands in for both a database an older release installed and that release's
+// binary still writing to it after the migration.
 type legacyJobPeriodicRow struct {
-	ID              string     `gorm:"column:id;primaryKey"`
-	Slug            string     `gorm:"column:slug;not null"`
-	Kind            string     `gorm:"column:kind;not null"`
-	ArgsTemplate    jsonText   `gorm:"column:args_template;type:jsonb;not null;default:'{}'"`
-	Queue           string     `gorm:"column:queue;not null;default:'periodic'"`
-	CronExpr        *string    `gorm:"column:cron_expr"`
-	IntervalSeconds *int       `gorm:"column:interval_seconds"`
-	NextRunAt       time.Time  `gorm:"column:next_run_at;not null"`
-	LastEnqueuedAt  *time.Time `gorm:"column:last_enqueued_at"`
-	IsActive        *bool      `gorm:"column:is_active;not null;default:true"`
-	CreatedAt       time.Time  `gorm:"column:created_at;not null"`
-	UpdatedAt       time.Time  `gorm:"column:updated_at;not null"`
+	ID              string
+	Slug            string
+	Kind            string
+	ArgsTemplate    jsonText
+	Queue           string
+	CronExpr        *string
+	IntervalSeconds *int
+	NextRunAt       time.Time
+	LastEnqueuedAt  *time.Time
+	IsActive        *bool
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }
-
-// TableName binds legacyJobPeriodicRow to the job_periodics table.
-func (legacyJobPeriodicRow) TableName() string { return "job_periodics" }
 
 // legacyIndexNames are the indexes added since a release before the stats
 // tables: the analytics release's, the two on the audit history's table, the

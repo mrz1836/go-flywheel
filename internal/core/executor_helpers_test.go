@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// hookPool is a GORM connection pool over a *sql.DB that records the plain
+// hookPool is a connection pool over a *sql.DB that records the plain
 // statements the runtime sends through it, and can fail its queries. A
 // transaction it begins is the *sql.DB's own, so statements inside one pass it
 // by: on InsertMany's default path it sees the holder reads, which run after each

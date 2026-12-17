@@ -201,8 +201,7 @@ func TestInsertCollisionNamesTheHolder(t *testing.T) {
 func failingHolderExecutor(t *testing.T, db Executor) (Executor, error) {
 	t.Helper()
 	errRead := errors.New("holder read failed")
-	inner := db
-	return &hookExecutor{Executor: inner, onQuery: func(string) error { return errRead }}, errRead
+	return &hookExecutor{Executor: db, onQuery: func(string) error { return errRead }}, errRead
 }
 
 // TestInsertCollisionLookupFailureStillReportsTheCollision proves a failed holder
@@ -374,8 +373,7 @@ func TestInsertCostsOneStatement(t *testing.T) {
 			rec := &recordingExecutor{}
 
 			require.NoError(t, inTx(context.Background(), db, func(tx Executor) error {
-				inner := tx
-				rec.Executor = inner
+				rec.Executor = tx
 				opts := tc.opts
 				opts.Exec = rec
 				id, err := Enqueue(context.Background(), NewClient(db), "k", []byte(`{}`), opts)
@@ -418,8 +416,7 @@ func TestInsertStatementFailureNamesTheInsert(t *testing.T) {
 
 	var insertErr error
 	require.NoError(t, inTx(context.Background(), db, func(tx Executor) error {
-		inner := tx
-		failing := &hookExecutor{Executor: inner, onQueryRow: func(string) error { return errRun }}
+		failing := &hookExecutor{Executor: tx, onQueryRow: func(string) error { return errRun }}
 		_, insertErr = Enqueue(context.Background(), NewClient(db), "k", []byte(`{}`), InsertOpts{UniqueKey: "k", Exec: failing})
 		return nil
 	}))
@@ -630,8 +627,7 @@ func TestInsertCollisionWithAHolderThatFinishesBeforeTheRead(t *testing.T) {
 			require.NoError(t, err)
 
 			var finished atomic.Bool
-			inner := db
-			finishing := &hookExecutor{Executor: inner, onQuery: func(string) error {
+			finishing := &hookExecutor{Executor: db, onQuery: func(string) error {
 				if finished.CompareAndSwap(false, true) {
 					_, _ = db.Exec(context.Background(), "UPDATE jobs SET state = $1 WHERE id = $2", string(StateSucceeded), holder)
 				}

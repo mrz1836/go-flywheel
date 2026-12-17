@@ -8,9 +8,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// openSQLiteRaw opens a SQLite connection at dsn with no schema, silencing the
-// GORM logger and closing the handle at test end. maxOpen, when positive, caps
-// the pool so the :memory: single-writer shape can be reproduced exactly.
+// openSQLiteRaw opens a SQLite database at dsn with no schema, closing the pool
+// at test end. maxOpen, when positive, caps the pool so the :memory:
+// single-writer shape can be reproduced exactly.
 func openSQLiteRaw(t *testing.T, dsn string, maxOpen int) *testDB {
 	t.Helper()
 	db := openTestDB(t, "sqlite", dsn)

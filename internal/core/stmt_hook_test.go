@@ -70,13 +70,6 @@ func beforeFirstUpdate(t testing.TB, db Executor, query string) *atomic.Bool {
 	return &fired
 }
 
-// isSQLiteVersionProbe reports whether query is the executor's one-time SQLite
-// version read, which a test counting a call's statements leaves out: it runs
-// once per process, on whichever statement reaches the executor first.
-func isSQLiteVersionProbe(query string) bool {
-	return normalizeSQL(query) == "SELECT sqlite_version()"
-}
-
 // isLockJobRead reports whether query is a single-job control's read of the
 // job under its lock.
 func isLockJobRead(query string) bool {

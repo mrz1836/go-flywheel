@@ -59,13 +59,12 @@ func TestConflictChunkSkipsIntraBatchDuplicate(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	ex := db
 
 	rows := []jobRow{
 		buildRow(ctx, "k", []byte(`{}`), InsertOpts{UniqueKey: "same"}),
 		buildRow(ctx, "k", []byte(`{}`), InsertOpts{UniqueKey: "same"}),
 	}
-	landed, err := conflictInsertChunk(ctx, ex, rows)
+	landed, err := conflictInsertChunk(ctx, db, rows)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]struct{}{rows[0].ID: {}}, landed, "the first of two intra-batch duplicates lands, and only it is returned")
 

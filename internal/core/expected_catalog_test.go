@@ -53,17 +53,16 @@ func assertExpectedCatalogsMatchTheSchemaFiles(t *testing.T, db Executor, d Dial
 	}
 	assert.Equal(t, want, names, "one expected catalog per schema file, under its name")
 
-	ex := bridgeOf(t, db)
 	for i, f := range files {
-		require.NoError(t, txEach(ex)(ctx, func(tx Executor) error {
+		require.NoError(t, txEach(db)(ctx, func(tx Executor) error {
 			return applySchemaFile(ctx, tx, f, i == 0, 0)
 		}))
-		full, err := readSchemaCatalog(ctx, ex, runtimeTables())
+		full, err := readSchemaCatalog(ctx, db, runtimeTables())
 		require.NoError(t, err)
 		got := reduceCatalog(t, full, d)
 		require.Equal(t, runtimeTables(), got.tableNames(), "the catalog covers the runtime's tables, in order")
 
-		read, err := readTableColumns(ctx, ex, runtimeTables())
+		read, err := readTableColumns(ctx, db, runtimeTables())
 		require.NoError(t, err)
 		for _, table := range got.Tables {
 			assert.Equal(t, table, read[table.Name], "readTableColumns reads %s as the full catalog does", table.Name)
@@ -99,7 +98,7 @@ func assertExpectedCatalogsMatchTheSchemaFiles(t *testing.T, db Executor, d Dial
 func assertCatalogDDLRebuildsTheBaseline(t *testing.T, files, generated Executor) {
 	t.Helper()
 	ctx := t.Context()
-	filesEx, generatedEx := bridgeOf(t, files), bridgeOf(t, generated)
+	filesEx, generatedEx := files, generated
 	d := dialectOf(filesEx)
 	baseline, err := schemaFiles(d)
 	require.NoError(t, err)

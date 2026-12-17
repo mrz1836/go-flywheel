@@ -332,7 +332,7 @@ func assertTimesReachTheExecutor(t *testing.T, db Executor, dialect Dialect) {
 	t.Run("the client's own connection", func(t *testing.T) {
 		log := &boundLog{}
 		own := WrapSQL(&boundConnPool{DB: sqlDB, log: log}, WithDialect(dialect))
-		_, err := Enqueue(ctx, NewClient(own), "times.gorm", []byte(`{}`), InsertOpts{ScheduleAt: &scheduleAt})
+		_, err := Enqueue(ctx, NewClient(own), "times.own", []byte(`{}`), InsertOpts{ScheduleAt: &scheduleAt})
 		require.NoError(t, err)
 		assertBoundTimes(t, dialect, log.first(t, insertJobsPrefix).args, jobTimes...)
 	})

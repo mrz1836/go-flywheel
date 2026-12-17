@@ -3,8 +3,6 @@ package core
 import (
 	"context"
 	"database/sql"
-	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -117,17 +115,7 @@ func rebindFor(d Dialect, query string) string {
 // placeholders binding args: $n, or ? numbered in the order they appear.
 func countWhere(t *testing.T, db Executor, table, where string, args ...any) int64 {
 	t.Helper()
-	var b strings.Builder
-	n := 0
-	for _, c := range where {
-		if c != '?' {
-			b.WriteRune(c)
-			continue
-		}
-		n++
-		b.WriteString("$" + strconv.Itoa(n))
-	}
-	return countRows(t, db, table+" WHERE "+b.String(), args...)
+	return countRows(t, db, table+" WHERE "+where, args...)
 }
 
 // assertInsertJoinsCallerTransaction proves a job committed or rolled back with
