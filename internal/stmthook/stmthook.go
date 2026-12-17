@@ -1,13 +1,14 @@
 // Package stmthook lets a test see, and fail, every statement the runtime
-// sends through a GORM handle's connection pool.
+// sends through an executor.
 //
-// [Install] replaces the handle's pool with one that hands each statement to a
-// [Hook] before it runs: GORM's own statements, the runtime's plain SQL on the
-// pool, and those of every transaction either begins from the handle. It sits
-// below both GORM and the runtime's executor, so it sees a statement the same
-// way whichever of them built it. That is what a test of the runtime's
-// statements needs while code moves from one to the other: a GORM callback sees
-// only what GORM builds.
+// [Wrap] returns an executor that hands each statement to the [Hook] that
+// [Install] put in its slot, before the statement runs: the statements sent on
+// it, those of every transaction it begins, and those of every connection it
+// lends. It sits above the executor it wraps, so it sees each statement as the
+// runtime wrote it, with $n placeholders whatever the dialect. The slot is
+// shared by the executor, its transactions and its connections, so a hook
+// installed after a component was built on the executor still sees that
+// component's statements.
 //
 // The package is test support. It imports testing, and only go-flywheel's own
 // tests use it.
@@ -15,75 +16,67 @@ package stmthook
 
 import (
 	"context"
-	"database/sql"
 	"strings"
+	"sync/atomic"
 	"testing"
 
-	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
+	core "github.com/mrz1836/go-flywheel/internal/core"
 )
 
-// Hook is what an installed pool calls for the statements it sends. Either
+// Hook is what a wrapped executor calls for the statements it sends. Either
 // field may be nil.
 type Hook struct {
 	// Before sees each statement before it runs, with its context, SQL and
-	// bound values. A non-nil error fails the statement instead of running it.
-	// BEGIN, COMMIT and ROLLBACK reach it too, as those words with no values,
-	// so a test can count a transaction's statements.
+	// bound values. A non-nil error fails the statement instead of running it,
+	// and is what the statement returns. BEGIN, COMMIT and ROLLBACK reach it too,
+	// as those words with no values, so a test can count a transaction's
+	// statements; a failed COMMIT leaves the transaction open, and ROLLBACK runs
+	// whatever Before returns.
 	Before func(ctx context.Context, query string, args []any) error
 	// Executed sees each Exec that ran without error, with the rows it
 	// affected.
 	Executed func(ctx context.Context, query string, args []any, rowsAffected int64)
 }
 
-// Querier is what a *sql.DB and a *sql.Tx share for running a statement:
-// what Conn returns.
-type Querier interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
 // connKey is the context key Conn reads.
 type connKey struct{}
 
-// Conn returns the connection a hooked statement runs on, without the hook: the
-// *sql.DB of a statement sent on the pool, or the *sql.Tx of one sent in a
-// transaction the pool began. The pool puts it on the context Before and
-// Executed receive, so a hook can run a statement of its own in the hooked
-// statement's transaction. That is the only way to change a row the
+// Conn returns the executor a hooked statement runs on, without the hook: the
+// executor Wrap was given, for a statement sent on it, or the transaction or
+// connection the statement was sent on. The wrapper puts it on the context
+// Before and Executed receive, so a hook can run a statement of its own in the
+// hooked statement's transaction. That is the only way to change a row the
 // transaction holds: on SQLite's in-memory shared cache another connection
 // waits on the transaction's write lock, and on PostgreSQL on its row locks. A
 // statement run on it reaches no hook. Conn returns nil for any other context.
-func Conn(ctx context.Context) Querier {
-	q, _ := ctx.Value(connKey{}).(Querier)
-	return q
+func Conn(ctx context.Context) core.Executor {
+	ex, _ := ctx.Value(connKey{}).(core.Executor)
+	return ex
 }
 
-// InjectedFailureSQL is the statement a hooked QueryRowContext runs in place of
-// one its hook fails: a *sql.Row can't be built with an error, so the failure
-// comes from a statement that fails on both dialects. Inside a PostgreSQL
-// transaction it aborts the transaction, as a failed read there would.
-const InjectedFailureSQL = "SELECT injected_statement_failure"
+// Wrap returns ex with an empty hook slot. It is what ex is to the runtime: the
+// same dialect, a core.Beginner when ex is one, whose transactions are wrapped
+// too, and a core.ConnPinner when ex is one, whose connections are wrapped too.
+func Wrap(ex core.Executor) core.Executor {
+	return wrap(ex, &slot{})
+}
 
-// Install routes every statement sent through db's connection pool to h. It
-// replaces the pool on db itself, so a test keeps passing the same handle, to
-// whatever it built before or after the call; it is meant to be called while
-// nothing else uses db. A second call on the same handle adds its hook after
+// Install puts h in the slot of ex, which Wrap returned, so every statement
+// sent through ex from now on reaches h, including those of a component built
+// on ex before the call. A second call on the same executor adds its hook after
 // the first.
-func Install(tb testing.TB, db *gorm.DB, h Hook) {
+func Install(tb testing.TB, ex core.Executor, h Hook) {
 	tb.Helper()
-	if prev, ok := db.Statement.ConnPool.(*pool); ok {
-		h = chain(prev.hook, h)
+	w, ok := ex.(interface{ hookSlot() *slot })
+	if !ok {
+		tb.Fatalf("stmthook: %T is not an executor Wrap returned", ex)
+		return
 	}
-	sqlDB, err := db.DB()
-	require.NoError(tb, err)
-	db.Statement.ConnPool = &pool{db: sqlDB, hook: h}
+	w.hookSlot().add(h)
 }
 
-// Normalize collapses a statement's whitespace and drops GORM's identifier
-// quotes, so a test can match the text GORM builds and the text the executor
-// sends with one pattern.
+// Normalize collapses a statement's whitespace and drops identifier quotes, so
+// a test can match a statement with one pattern however it was laid out.
 func Normalize(query string) string {
 	return strings.NewReplacer(`"`, "", "`", "").Replace(strings.Join(strings.Fields(query), " "))
 }
@@ -123,132 +116,180 @@ func chain(first, second Hook) Hook {
 	}
 }
 
-// pool is a GORM connection pool over a *sql.DB that hands each statement to
-// its hook.
-type pool struct {
-	db   *sql.DB
-	hook Hook
+// slot holds the hook a wrapped executor, its transactions and its connections
+// share.
+type slot struct {
+	hook atomic.Pointer[Hook]
 }
 
-// tx is a transaction a pool began. It is never a beginner, so a nested GORM
-// transaction on it is a savepoint, as on a plain *sql.Tx.
-type tx struct {
-	tx   *sql.Tx
-	hook Hook
-}
-
-// conn is what the pool and its transactions share: the four calls a GORM
-// connection pool makes.
-type conn interface {
-	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-// check runs h.Before on a statement about to run on c, with c on its context
-// (Conn).
-func (h Hook) check(ctx context.Context, c Querier, query string, args []any) error {
-	if h.Before == nil {
-		return nil
-	}
-	return h.Before(context.WithValue(ctx, connKey{}, c), query, args)
-}
-
-func hookedExec(ctx context.Context, c conn, h Hook, query string, args []any) (sql.Result, error) {
-	if err := h.check(ctx, c, query, args); err != nil {
-		return nil, err
-	}
-	res, err := c.ExecContext(ctx, query, args...)
-	if err == nil && h.Executed != nil {
-		if n, nErr := res.RowsAffected(); nErr == nil {
-			h.Executed(context.WithValue(ctx, connKey{}, Querier(c)), query, args, n)
+// add chains h after the hook in the slot.
+func (s *slot) add(h Hook) {
+	for {
+		old := s.hook.Load()
+		next := h
+		if old != nil {
+			next = chain(*old, h)
+		}
+		if s.hook.CompareAndSwap(old, &next) {
+			return
 		}
 	}
-	return res, err
 }
 
-func hookedQuery(ctx context.Context, c conn, h Hook, query string, args []any) (*sql.Rows, error) {
-	if err := h.check(ctx, c, query, args); err != nil {
+// before runs the hook's Before on a statement about to run on conn, with conn
+// on its context (Conn).
+func (s *slot) before(ctx context.Context, conn core.Executor, query string, args []any) error {
+	h := s.hook.Load()
+	if h == nil || h.Before == nil {
+		return nil
+	}
+	return h.Before(context.WithValue(ctx, connKey{}, conn), query, args)
+}
+
+// executed runs the hook's Executed on an Exec that ran on conn.
+func (s *slot) executed(ctx context.Context, conn core.Executor, query string, args []any, n int64) {
+	if h := s.hook.Load(); h != nil && h.Executed != nil {
+		h.Executed(context.WithValue(ctx, connKey{}, conn), query, args, n)
+	}
+}
+
+// wrap returns ex hooked through s, keeping what ex is to the runtime.
+func wrap(ex core.Executor, s *slot) core.Executor {
+	e := &executor{ex: ex, slot: s}
+	if tx, ok := ex.(core.TxExecutor); ok {
+		if _, isBeginner := ex.(core.Beginner); !isBeginner {
+			return &txExecutor{executor: e, tx: tx}
+		}
+	}
+	b, ok := ex.(core.Beginner)
+	if !ok {
+		return e
+	}
+	p := &pool{executor: e, beginner: b}
+	if pinner, ok := ex.(core.ConnPinner); ok {
+		return &pinningPool{pool: p, pinner: pinner}
+	}
+	return p
+}
+
+// executor hands each statement to its slot's hook, then runs it on ex.
+type executor struct {
+	ex   core.Executor
+	slot *slot
+}
+
+func (e *executor) hookSlot() *slot { return e.slot }
+
+// Dialect implements core.DialectProvider: the wrapped executor's.
+func (e *executor) Dialect() core.Dialect {
+	if p, ok := e.ex.(core.DialectProvider); ok {
+		if d := p.Dialect(); d != "" {
+			return d
+		}
+	}
+	return core.DialectPostgres
+}
+
+// Exec implements core.Executor.
+func (e *executor) Exec(ctx context.Context, query string, args ...any) (int64, error) {
+	if err := e.slot.before(ctx, e.ex, query, args); err != nil {
+		return 0, err
+	}
+	n, err := e.ex.Exec(ctx, query, args...)
+	if err == nil {
+		e.slot.executed(ctx, e.ex, query, args, n)
+	}
+	return n, err
+}
+
+// Query implements core.Executor.
+func (e *executor) Query(ctx context.Context, query string, args ...any) (core.Rows, error) {
+	if err := e.slot.before(ctx, e.ex, query, args); err != nil {
 		return nil, err
 	}
-	return c.QueryContext(ctx, query, args...)
+	return e.ex.Query(ctx, query, args...)
 }
 
-func hookedQueryRow(ctx context.Context, c conn, h Hook, query string, args []any) *sql.Row {
-	if err := h.check(ctx, c, query, args); err != nil {
-		return c.QueryRowContext(ctx, InjectedFailureSQL)
+// QueryRow implements core.Executor.
+func (e *executor) QueryRow(ctx context.Context, query string, args ...any) core.Row {
+	if err := e.slot.before(ctx, e.ex, query, args); err != nil {
+		return errRow{err: err}
 	}
-	return c.QueryRowContext(ctx, query, args...)
+	return e.ex.QueryRow(ctx, query, args...)
 }
 
-// PrepareContext implements gorm.ConnPool. GORM prepares only with PrepareStmt,
-// which no test using the hook sets.
-func (p *pool) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
-	return p.db.PrepareContext(ctx, query)
+// errRow is the row of a statement the hook failed.
+type errRow struct{ err error }
+
+// Scan returns the hook's error.
+func (r errRow) Scan(...any) error { return r.err }
+
+// pool is a wrapped core.Beginner.
+type pool struct {
+	*executor
+
+	beginner core.Beginner
 }
 
-// ExecContext implements gorm.ConnPool.
-func (p *pool) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return hookedExec(ctx, p.db, p.hook, query, args)
-}
-
-// QueryContext implements gorm.ConnPool.
-func (p *pool) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	return hookedQuery(ctx, p.db, p.hook, query, args)
-}
-
-// QueryRowContext implements gorm.ConnPool.
-func (p *pool) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	return hookedQueryRow(ctx, p.db, p.hook, query, args)
-}
-
-// BeginTx implements gorm.ConnPoolBeginner: GORM begins its transactions
-// through it, and so does the runtime when it opens one through GORM.
-func (p *pool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
-	if err := p.hook.check(ctx, p.db, "BEGIN", nil); err != nil {
+// Begin implements core.Beginner: the hook sees BEGIN, and the transaction's
+// statements.
+func (p *pool) Begin(ctx context.Context) (core.TxExecutor, error) {
+	if err := p.slot.before(ctx, p.ex, "BEGIN", nil); err != nil {
 		return nil, err
 	}
-	t, err := p.db.BeginTx(ctx, opts)
+	tx, err := p.beginner.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &tx{tx: t, hook: p.hook}, nil
+	return &txExecutor{executor: &executor{ex: tx, slot: p.slot}, tx: tx}, nil
 }
 
-// GetDBConn implements gorm.GetDBConnector, for db.DB().
-func (p *pool) GetDBConn() (*sql.DB, error) { return p.db, nil }
+// pinningPool is a wrapped core.Beginner that is also a core.ConnPinner.
+type pinningPool struct {
+	*pool
 
-// PrepareContext implements gorm.ConnPool.
-func (t *tx) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
-	return t.tx.PrepareContext(ctx, query)
+	pinner core.ConnPinner
 }
 
-// ExecContext implements gorm.ConnPool.
-func (t *tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return hookedExec(ctx, t.tx, t.hook, query, args)
+// PinConn implements core.ConnPinner: the connection's statements, and its
+// transactions', reach the hook.
+func (p *pinningPool) PinConn(ctx context.Context) (core.PinnedConn, error) {
+	conn, err := p.pinner.PinConn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &pinnedConn{pool: &pool{executor: &executor{ex: conn, slot: p.slot}, beginner: conn}, conn: conn}, nil
 }
 
-// QueryContext implements gorm.ConnPool.
-func (t *tx) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	return hookedQuery(ctx, t.tx, t.hook, query, args)
+// pinnedConn is a wrapped connection a pinningPool lent.
+type pinnedConn struct {
+	*pool
+
+	conn core.PinnedConn
 }
 
-// QueryRowContext implements gorm.ConnPool.
-func (t *tx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	return hookedQueryRow(ctx, t.tx, t.hook, query, args)
+// Close implements core.PinnedConn.
+func (c *pinnedConn) Close(ctx context.Context) error { return c.conn.Close(ctx) }
+
+// txExecutor is a wrapped transaction.
+type txExecutor struct {
+	*executor
+
+	tx core.TxExecutor
 }
 
-// Commit implements gorm.TxCommitter.
-func (t *tx) Commit() error {
-	if err := t.hook.check(context.Background(), t.tx, "COMMIT", nil); err != nil {
+// Commit implements core.TxExecutor: the hook sees COMMIT, and its error
+// fails the commit, leaving the transaction open.
+func (t *txExecutor) Commit(ctx context.Context) error {
+	if err := t.slot.before(ctx, t.ex, "COMMIT", nil); err != nil {
 		return err
 	}
-	return t.tx.Commit()
+	return t.tx.Commit(ctx)
 }
 
-// Rollback implements gorm.TxCommitter.
-func (t *tx) Rollback() error {
-	_ = t.hook.check(context.Background(), t.tx, "ROLLBACK", nil)
-	return t.tx.Rollback()
+// Rollback implements core.TxExecutor: the hook sees ROLLBACK, and the
+// transaction rolls back whatever it returns.
+func (t *txExecutor) Rollback(ctx context.Context) error {
+	_ = t.slot.before(ctx, t.ex, "ROLLBACK", nil)
+	return t.tx.Rollback(ctx)
 }

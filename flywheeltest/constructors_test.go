@@ -43,9 +43,10 @@ func TestFlywheeltestReturnsTheExecutor(t *testing.T) {
 }
 
 // assertUsableExecutor proves ex is an executor the runtime runs on as it is: it
-// reports dialect, is a Beginner and a ConnPinner, an enqueue through a Client on
-// it lands, and an enqueue on a transaction it begins lands when the
-// transaction commits and not when it rolls back.
+// reports dialect, is a Beginner, an enqueue through a Client on it lands, an
+// enqueue on a transaction it begins lands when the transaction commits and not
+// when it rolls back, and it is a ConnPinner whose connection reaches the same
+// database.
 func assertUsableExecutor(t *testing.T, ex flywheel.Executor, dialect flywheel.Dialect) {
 	t.Helper()
 	ctx := context.Background()
@@ -55,12 +56,6 @@ func assertUsableExecutor(t *testing.T, ex flywheel.Executor, dialect flywheel.D
 	assert.Equal(t, dialect, provider.Dialect())
 	beginner, ok := ex.(flywheel.Beginner)
 	require.Truef(t, ok, "%T is not a flywheel.Beginner", ex)
-	pinner, ok := ex.(flywheel.ConnPinner)
-	require.Truef(t, ok, "%T is not a flywheel.ConnPinner", ex)
-	conn, err := pinner.PinConn(ctx)
-	require.NoError(t, err)
-	require.NoError(t, conn.Close(ctx))
-
 	client := flywheel.NewClient(ex)
 	id, err := flywheel.Enqueue(ctx, client, "constructor.pool", []byte(`{}`), flywheel.InsertOpts{})
 	require.NoError(t, err)
@@ -71,6 +66,16 @@ func assertUsableExecutor(t *testing.T, ex flywheel.Executor, dialect flywheel.D
 		"a job enqueued on a committed transaction lands")
 	rolledBack := enqueueInTx(t, beginner, client, func(tx flywheel.TxExecutor) error { return tx.Rollback(ctx) })
 	assert.Empty(t, flywheeltest.JobState(t, ex, rolledBack), "a job enqueued on a rolled-back transaction does not")
+
+	// Last: a lent connection is closed rather than returned, and closing the
+	// last connection to a shared-cache in-memory database drops the database.
+	pinner, ok := ex.(flywheel.ConnPinner)
+	require.Truef(t, ok, "%T is not a flywheel.ConnPinner", ex)
+	conn, err := pinner.PinConn(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, string(flywheel.StateAvailable), flywheeltest.JobState(t, conn, id),
+		"the lent connection reaches the same database")
+	require.NoError(t, conn.Close(ctx))
 }
 
 // enqueueInTx enqueues one job on a transaction b begins, ends the transaction

@@ -2,6 +2,7 @@ package flywheeltest_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"runtime"
 	"sync"
@@ -12,7 +13,6 @@ import (
 	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // recordingTB is a testing.TB whose failures are recorded instead of reported:
@@ -83,9 +83,9 @@ func runRecorded(t *testing.T, fn func(tb testing.TB)) *recordingTB {
 }
 
 // enqueue writes one available job and returns its id.
-func enqueue(t *testing.T, db *gorm.DB) string {
+func enqueue(t *testing.T, db flywheel.Executor) string {
 	t.Helper()
-	id, err := flywheel.Enqueue(context.Background(), flywheel.NewClient(flywheeltest.ExecutorOf(db)), "k", []byte(`{}`), flywheel.InsertOpts{})
+	id, err := flywheel.Enqueue(context.Background(), flywheel.NewClient(db), "k", []byte(`{}`), flywheel.InsertOpts{})
 	require.NoError(t, err)
 	return id
 }
@@ -96,17 +96,18 @@ func TestWaitForJobStateReturnsAtTheState(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name  string
-		shape func(t *testing.T, db *gorm.DB, id string)
+		shape func(t *testing.T, db flywheel.Executor, id string)
 		state flywheel.JobState
 	}{
-		{"a terminal state", func(t *testing.T, db *gorm.DB, id string) {
+		{"a terminal state", func(t *testing.T, db flywheel.Executor, id string) {
 			t.Helper()
-			require.NoError(t, flywheel.CancelJob(context.Background(), flywheeltest.ExecutorOf(db), id))
+			require.NoError(t, flywheel.CancelJob(context.Background(), db, id))
 		}, flywheel.StateCancelled},
-		{"the state the job starts in", func(*testing.T, *gorm.DB, string) {}, flywheel.StateAvailable},
-		{"a live state the job was moved to", func(t *testing.T, db *gorm.DB, id string) {
+		{"the state the job starts in", func(*testing.T, flywheel.Executor, string) {}, flywheel.StateAvailable},
+		{"a live state the job was moved to", func(t *testing.T, db flywheel.Executor, id string) {
 			t.Helper()
-			require.NoError(t, db.Table("jobs").Where("id = ?", id).Update("state", "running").Error)
+			_, err := db.Exec(context.Background(), `UPDATE jobs SET state = $1 WHERE id = $2`, "running", id)
+			require.NoError(t, err)
 		}, flywheel.StateRunning},
 	}
 	for _, tc := range tests {
@@ -132,24 +133,22 @@ func TestWaitForJobStateFailsFast(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name    string
-		id      func(t *testing.T, db *gorm.DB) string
+		id      func(t *testing.T, sqlDB *sql.DB, db flywheel.Executor) string
 		wantMsg string
 	}{
-		{"a different terminal state", func(t *testing.T, db *gorm.DB) string {
+		{"a different terminal state", func(t *testing.T, _ *sql.DB, db flywheel.Executor) string {
 			t.Helper()
 			id := enqueue(t, db)
-			require.NoError(t, flywheel.CancelJob(context.Background(), flywheeltest.ExecutorOf(db), id))
+			require.NoError(t, flywheel.CancelJob(context.Background(), db, id))
 			return id
 		}, `reached terminal state "cancelled" while waiting for "succeeded"`},
 		{
-			"a missing job", func(*testing.T, *gorm.DB) string { return "no-such-job" },
+			"a missing job", func(*testing.T, *sql.DB, flywheel.Executor) string { return "no-such-job" },
 			`job no-such-job not found while waiting for state "succeeded"`,
 		},
-		{"a read error", func(t *testing.T, db *gorm.DB) string {
+		{"a read error", func(t *testing.T, sqlDB *sql.DB, db flywheel.Executor) string {
 			t.Helper()
 			id := enqueue(t, db)
-			sqlDB, err := db.DB()
-			require.NoError(t, err)
 			require.NoError(t, sqlDB.Close())
 			return id
 		}, `waiting for state "succeeded": flywheel: wait for job`},
@@ -157,8 +156,9 @@ func TestWaitForJobStateFailsFast(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			db := flywheeltest.NewDB(t)
-			id := tc.id(t, db)
+			sqlDB := flywheeltest.NewSQLDB(t)
+			db := flywheel.WrapSQL(sqlDB)
+			id := tc.id(t, sqlDB, db)
 
 			start := time.Now()
 			rec := runRecorded(t, func(tb testing.TB) {

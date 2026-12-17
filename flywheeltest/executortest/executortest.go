@@ -39,15 +39,10 @@ type DB struct {
 
 // Handle is a pool or a transaction as the suite drives it.
 type Handle struct {
-	// Exec runs the suite's own statements: its reads, and the caller's writes.
-	// Unless Bind is set, the runtime's writes go through it as well, as
-	// InsertOpts.Exec and BatchOpts.Exec. A seeded run always goes through it,
-	// as SeedRun's database.
+	// Exec runs the suite's own statements, its reads and the caller's writes,
+	// and the runtime's writes: InsertOpts.Exec, BatchOpts.Exec, and SeedRun's
+	// database.
 	Exec flywheel.Executor
-	// Bind, when set, routes the runtime's writes instead of Exec. It is for an
-	// adapter the runtime reaches through other options; Exec must then reach
-	// the same connection or transaction.
-	Bind Binder
 }
 
 // Tx is a transaction the suite writes on, with the calls that end it.
@@ -57,17 +52,6 @@ type Tx struct {
 	Commit func(ctx context.Context) error
 	// Rollback rolls the transaction back.
 	Rollback func(ctx context.Context) error
-}
-
-// Binder routes the runtime's writes to a handle by setting the options each
-// call takes.
-type Binder interface {
-	// BindInsert sets the options of an Insert or Enqueue.
-	BindInsert(opts *flywheel.InsertOpts)
-	// BindBatch sets the options of an InsertMany.
-	BindBatch(opts *flywheel.BatchOpts)
-	// BindSeed sets the options of a SeedRun.
-	BindSeed(seed *flywheel.RunSeed)
 }
 
 // behavior is one subtest of the suite.
@@ -149,31 +133,14 @@ func (s *suite) begin(t *testing.T) Tx {
 
 // insertOpts routes an insert to h.
 func (h Handle) insertOpts(opts flywheel.InsertOpts) flywheel.InsertOpts {
-	if h.Bind != nil {
-		h.Bind.BindInsert(&opts)
-	} else {
-		opts.Exec = h.Exec
-	}
+	opts.Exec = h.Exec
 	return opts
 }
 
 // batchOpts routes a batch to h.
 func (h Handle) batchOpts(opts flywheel.BatchOpts) flywheel.BatchOpts {
-	if h.Bind != nil {
-		h.Bind.BindBatch(&opts)
-	} else {
-		opts.Exec = h.Exec
-	}
+	opts.Exec = h.Exec
 	return opts
-}
-
-// runSeed sets the options of a seeded run on h, through its Binder when it has
-// one. The run itself is written through h.Exec, SeedRun's database.
-func (h Handle) runSeed(seed flywheel.RunSeed) flywheel.RunSeed {
-	if h.Bind != nil {
-		h.Bind.BindSeed(&seed)
-	}
-	return seed
 }
 
 // enqueue inserts one job of kind on h.
@@ -196,7 +163,7 @@ func (s *suite) insertMany(h Handle, items []flywheel.BatchItem, opts flywheel.B
 
 // seedRun writes one run on h, through h.Exec.
 func (s *suite) seedRun(h Handle, seed flywheel.RunSeed) (string, error) {
-	return flywheel.SeedRun(s.ctx, h.Exec, h.runSeed(seed))
+	return flywheel.SeedRun(s.ctx, h.Exec, seed)
 }
 
 // reference inserts a job through the Client with no executor: the row the
