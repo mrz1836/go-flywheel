@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -46,12 +47,16 @@ var parityFixtures = []struct {
 		"job_queues.max_concurrency", "job_run_logs (table)",
 	}},
 	{name: "current with three gaps", install: func(t *testing.T, db Executor) {
-		require.NoError(t, Migrate(execOf(db)))
-		require.NoError(t, gormOf(db).Exec("ALTER TABLE job_runs DROP COLUMN error_fingerprint").Error)
-		require.NoError(t, gormOf(db).Exec("ALTER TABLE job_stats_hourly DROP COLUMN enqueued").Error)
-		require.NoError(t, gormOf(db).Exec("DROP TABLE job_error_groups_hourly").Error)
+		require.NoError(t, Migrate(db))
+		ctx := context.Background()
+		_, err := db.Exec(ctx, "ALTER TABLE job_runs DROP COLUMN error_fingerprint")
+		require.NoError(t, err)
+		_, err = db.Exec(ctx, "ALTER TABLE job_stats_hourly DROP COLUMN enqueued")
+		require.NoError(t, err)
+		_, err = db.Exec(ctx, "DROP TABLE job_error_groups_hourly")
+		require.NoError(t, err)
 	}, want: []string{"job_runs.error_fingerprint", "job_stats_hourly.enqueued", "job_error_groups_hourly (table)"}},
-	{name: "current", install: func(t *testing.T, db Executor) { require.NoError(t, Migrate(execOf(db))) }, want: []string{}},
+	{name: "current", install: func(t *testing.T, db Executor) { require.NoError(t, Migrate(db)) }, want: []string{}},
 }
 
 // TestInspectSchemaParity is the SQLite half of the proof that InspectSchema,
@@ -73,7 +78,7 @@ func assertInspectSchemaParity(t *testing.T, bare func(*testing.T) *testDB) {
 	for _, fx := range parityFixtures {
 		db := bare(t)
 		fx.install(t, db)
-		got, err := InspectSchema(t.Context(), execOf(db))
+		got, err := InspectSchema(t.Context(), db)
 		require.NoError(t, err, fx.name)
 		assert.Equal(t, fx.want, schemaDriftNames(got), fx.name)
 		for _, d := range got {

@@ -33,15 +33,16 @@ func TestMigrateAcceptsAVersionALaterReleaseAppliedPostgres(t *testing.T) {
 	assertMigrateAcceptsALaterVersion(t, db, log)
 }
 
-// tracedPostgres opens a handle on a fresh, empty schema whose every statement,
-// on every connection of its pool, reaches the returned log. The log sits below
-// GORM, in pgx, because Migrate pins a connection from the pool and runs on it
-// directly, where neither GORM's logger nor a connection-pool wrapper sees it.
+// tracedPostgres opens a pool on a fresh, empty schema whose every statement,
+// on every connection of the pool, reaches the returned log. The log sits in
+// pgx, below database/sql, so it sees each statement as the driver sends it,
+// on whichever connection it runs: the one Migrate pins from the pool and runs
+// on directly included.
 func tracedPostgres(t *testing.T) (*testDB, *boundLog) {
 	t.Helper()
 	bare := newBarePostgres(t)
 	var schemaName string
-	require.NoError(t, gormOf(bare).Raw(`SELECT current_schema()`).Scan(&schemaName).Error)
+	require.NoError(t, bare.QueryRow(context.Background(), `SELECT current_schema()`).Scan(&schemaName))
 
 	cfg, err := pgx.ParseConfig(withSearchPath(requirePostgresDSN(t), schemaName))
 	require.NoError(t, err)

@@ -3,11 +3,10 @@
 package core
 
 import (
-	"errors"
+	"context"
 	"testing"
 
 	"github.com/mrz1836/go-foundation/ids"
-	"github.com/mrz1836/go-foundation/models"
 )
 
 // newBarePostgres mints a fresh, empty PostgreSQL schema with NO tables, so the
@@ -24,9 +23,9 @@ func newBarePostgres(t *testing.T) *testDB {
 func pgHasIndex(t *testing.T, db Executor, name string) bool {
 	t.Helper()
 	var count int64
-	if err := gormOf(db).Raw(
-		`SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?`, name,
-	).Scan(&count).Error; err != nil {
+	if err := db.QueryRow(context.Background(),
+		`SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1`, name,
+	).Scan(&count); err != nil {
 		t.Fatalf("pgHasIndex(%s): %v", name, err)
 	}
 	return count > 0
@@ -37,17 +36,17 @@ func pgHasIndex(t *testing.T, db Executor, name string) bool {
 func TestMigratePostgres(t *testing.T) {
 	db := newBarePostgres(t)
 
-	if err := Migrate(execOf(db)); err != nil {
+	if err := Migrate(db); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
 	for _, table := range migrateTables {
-		if !gormOf(db).Migrator().HasTable(table) {
+		if !catalogHasTable(t, db, table) {
 			t.Errorf("expected table %q to exist after Migrate", table)
 		}
 	}
 	for _, col := range migrateJobColumns {
-		if !gormOf(db).Migrator().HasColumn("jobs", col) {
+		if !catalogHasColumn(t, db, "jobs", col) {
 			t.Errorf("expected column jobs.%s to exist after Migrate", col)
 		}
 	}
@@ -57,42 +56,44 @@ func TestMigratePostgres(t *testing.T) {
 		}
 	}
 
-	if err := Migrate(execOf(db)); err != nil {
+	if err := Migrate(db); err != nil {
 		t.Fatalf("Migrate (second call): %v", err)
 	}
 }
 
 // TestMigratePostgresIdempotencyEnforced proves the jobs_unique_key partial
 // unique index is enforced on Postgres: a duplicate non-null unique_key insert
-// is rejected and classifies as models.ErrDuplicateKey.
+// is rejected with SQLSTATE 23505, which the runtime's own collision check
+// (isUniqueViolation) reads as a unique violation.
 func TestMigratePostgresIdempotencyEnforced(t *testing.T) {
 	db := newBarePostgres(t)
-	if err := Migrate(execOf(db)); err != nil {
+	if err := Migrate(db); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
+	ctx := context.Background()
 	uk := "idempotency-key-1"
 	first := newJobRowWithUniqueKey(ids.NewID(), &uk)
-	if err := gormOf(db).Create(&first).Error; err != nil {
+	if err := createJob(ctx, db, &first); err != nil {
 		t.Fatalf("first insert: %v", err)
 	}
 
 	dupKey := uk
 	second := newJobRowWithUniqueKey(ids.NewID(), &dupKey)
-	err := gormOf(db).Create(&second).Error
+	err := createJob(ctx, db, &second)
 	if err == nil {
 		t.Fatal("expected duplicate unique_key insert to be rejected, got nil error")
 	}
-	if wrapped := models.WrapDBError(err); !errors.Is(wrapped, models.ErrDuplicateKey) {
-		t.Fatalf("expected models.ErrDuplicateKey, got %v", wrapped)
+	if !isUniqueViolation(err) {
+		t.Fatalf("expected a unique violation, got %v", err)
 	}
 
 	a := newJobRowWithUniqueKey(ids.NewID(), nil)
 	b := newJobRowWithUniqueKey(ids.NewID(), nil)
-	if err := gormOf(db).Create(&a).Error; err != nil {
+	if err := createJob(ctx, db, &a); err != nil {
 		t.Fatalf("null-key insert a: %v", err)
 	}
-	if err := gormOf(db).Create(&b).Error; err != nil {
+	if err := createJob(ctx, db, &b); err != nil {
 		t.Fatalf("null-key insert b: %v", err)
 	}
 }

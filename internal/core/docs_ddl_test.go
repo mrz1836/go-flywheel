@@ -59,7 +59,8 @@ func applyDocumentedUpgrade(t *testing.T, db Executor, blocks ...string) {
 	t.Helper()
 	for _, block := range blocks {
 		for _, stmt := range documentedUpgradeDDL(t, block) {
-			require.NoError(t, gormOf(db).Exec(stmt).Error, "documented statement:\n%s", stmt)
+			_, err := db.Exec(context.Background(), stmt)
+			require.NoError(t, err, "documented statement:\n%s", stmt)
 		}
 	}
 }
@@ -83,15 +84,15 @@ func documentedUpgradeSuite(t *testing.T, db Executor, dialect string) {
 
 	applyDocumentedUpgrade(t, db, dialect+":schedules", dialect+":progress", dialect)
 	ctx := context.Background()
-	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Concurrently: true}))
+	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Concurrently: true}))
 	assertNoSchemaOrIndexDrift(t, db)
 
-	views, err := ListPeriodics(ctx, execOf(db))
+	views, err := ListPeriodics(ctx, db)
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	assert.False(t, views[0].Paused, "a schedule written before the upgrade is not paused")
 	assert.Empty(t, views[0].Source, "and has no source until its next write")
-	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db)})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: driverForTest(t, db)})
 	require.NoError(t, s.checkSchema(ctx))
 	n, err := s.Tick(clockCtx(ctx, clock.NewFixedClock(due.Add(time.Second))))
 	require.NoError(t, err)
@@ -100,12 +101,12 @@ func documentedUpgradeSuite(t *testing.T, db Executor, dialect string) {
 
 	// A control on the upgraded schema records its entry, and the history reads
 	// it back.
-	var fired []string
-	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("kind = ?", "doc.periodic").Pluck("id", &fired).Error)
+	fired, err := queryStrings(ctx, db, `SELECT id FROM jobs WHERE kind = $1 AND deleted_at IS NULL`, "doc.periodic")
+	require.NoError(t, err)
 	require.Len(t, fired, 1)
 	operator := WithActor(ctx, Actor{Type: ActorUser, ID: "operator", Reason: "after the upgrade"})
-	require.NoError(t, RetryJobWithOptions(operator, execOf(db), fired[0], RetryOpts{Force: true}))
-	page, err := ListAudit(ctx, execOf(db), ListAuditParams{TargetType: AuditTargetJob, TargetID: fired[0]})
+	require.NoError(t, RetryJobWithOptions(operator, db, fired[0], RetryOpts{Force: true}))
+	page, err := ListAudit(ctx, db, ListAuditParams{TargetType: AuditTargetJob, TargetID: fired[0]})
 	require.NoError(t, err)
 	require.Len(t, page.Entries, 1)
 	assert.Equal(t, AuditRetried, page.Entries[0].Action)
@@ -128,25 +129,25 @@ func documentedStatsUpgradeSuite(t *testing.T, db Executor, dialect string) {
 		dialect+":stats", dialect+":pause", dialect+":audit", dialect+":kinds", dialect+":errors", dialect+":nodes",
 		dialect+":schedules", dialect+":progress", dialect)
 	ctx := context.Background()
-	require.NoError(t, InstallIndexesWithOptions(ctx, execOf(db), IndexOpts{Concurrently: true}))
+	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Concurrently: true}))
 
-	gaps, err := InspectSchema(ctx, execOf(db))
+	gaps, err := InspectSchema(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, gaps, "the documented DDL adds every column and table the runtime declares")
-	drift, err := InspectIndexes(ctx, execOf(db))
+	drift, err := InspectIndexes(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, drift)
 
 	// The upgraded schema runs this release, and the old history reaches the stats.
-	n, err := BackfillRunFinishes(ctx, execOf(db))
+	n, err := BackfillRunFinishes(ctx, db)
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, n)
 	reg := NewRegistry()
 	Register[statsWriteArgs](reg, statsWriteWorker{})
-	_, err = Insert(ctx, NewClient(execOf(db)), statsWriteArgs{}, InsertOpts{})
+	_, err = Insert(ctx, NewClient(db), statsWriteArgs{}, InsertOpts{})
 	require.NoError(t, err)
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: driverForTest(t, db), Registry: reg, Queues: []string{defaultQueue}, ClaimAnyClass: true,
+		DB: db, Driver: driverForTest(t, db), Registry: reg, Queues: []string{defaultQueue}, ClaimAnyClass: true,
 	})
 	require.NoError(t, err)
 	require.NoError(t, r.RunUntilIdle(ctx))
