@@ -28,8 +28,8 @@ func TestSamplerReadsPgstattupleFromItsOwnSchema(t *testing.T) {
 		t.Fatalf("newHarness: %v", err)
 	}
 	var installed int
-	if err := h.probe.WithContext(ctx).
-		Raw(`SELECT count(*) FROM pg_extension WHERE extname = 'pgstattuple'`).Scan(&installed).Error; err != nil {
+	if err := h.probe.ex.QueryRow(ctx,
+		`SELECT count(*) FROM pg_extension WHERE extname = 'pgstattuple'`).Scan(&installed); err != nil {
 		t.Fatalf("look for pgstattuple: %v", err)
 	}
 	if installed == 0 {

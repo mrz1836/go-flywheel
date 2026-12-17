@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // columnsThatMayDiffer are the jobs columns the two seed paths are allowed to
@@ -29,16 +31,16 @@ var columnsThatMayDiffer = map[string]string{
 // mapping of the jobs table.
 //
 // The runtime keeps its row structs unexported, so the bulk path cannot go
-// through them and declares its own bulkJobRow instead. That bypasses
-// jobRow.BeforeCreate, which is deliberate — the bulk path controls its own ids
-// and timestamps — but it means the two paths could silently produce different
+// through them and declares its own bulkJobRow instead. That bypasses the
+// producer, which is deliberate — the bulk path controls its own ids and
+// timestamps — but it means the two paths could silently produce different
 // rows, and a benchmark seeded with rows production never writes measures
 // nothing.
 //
 // So this inserts one row down each path and diffs every column the database
 // reports, with an explicit allowlist for the ones that must differ. A column
 // added to the runtime's jobRow that the bulk path does not set fails it: the
-// API row would carry BeforeCreate's default and the bulk row would carry the
+// API row would carry the producer's default and the bulk row would carry the
 // database's.
 func TestSeedBulkMatchesEnqueueRowShape(t *testing.T) {
 	dsn := requireDSN(t)
@@ -168,7 +170,7 @@ func TestSeedPathsBothLandEveryRow(t *testing.T) {
 	}
 
 	var count int64
-	if err := h.probe.Raw(`SELECT count(*) FROM jobs`).Scan(&count).Error; err != nil {
+	if err := h.probe.ex.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&count); err != nil {
 		t.Fatalf("count jobs: %v", err)
 	}
 	if count != rows {
@@ -177,19 +179,40 @@ func TestSeedPathsBothLandEveryRow(t *testing.T) {
 }
 
 // readAllJobs reads every jobs row as a column map, ordered by args so the
-// result is stable.
+// result is stable. Each column is the server's own text for its value, or nil
+// for NULL: the simple protocol returns every column as text, so two rows are
+// compared as the database reports them, whatever Go type a driver would scan
+// a column into.
 func readAllJobs(t *testing.T, h *Harness) []map[string]any {
 	t.Helper()
-	var rows []map[string]any
-	if err := h.probe.Raw(`SELECT * FROM jobs ORDER BY args::text`).Scan(&rows).Error; err != nil {
+	rows, err := h.probe.pool.Query(context.Background(), `SELECT * FROM jobs ORDER BY args::text`,
+		pgx.QueryExecModeSimpleProtocol)
+	if err != nil {
 		t.Fatalf("read jobs: %v", err)
 	}
-	return rows
+	defer rows.Close()
+	var out []map[string]any
+	for rows.Next() {
+		row := map[string]any{}
+		for i, field := range rows.FieldDescriptions() {
+			if raw := rows.RawValues()[i]; raw != nil {
+				row[field.Name] = string(raw)
+			} else {
+				row[field.Name] = nil
+			}
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read jobs: %v", err)
+	}
+	return out
 }
 
-// containsOrdinal reports whether an args value names job ordinal n.
+// containsOrdinal reports whether an args value, in jsonb's text form, names
+// job ordinal n.
 func containsOrdinal(args any, n int) bool {
-	return strings.Contains(render(args), fmt.Sprintf(`"n":%d,`, n))
+	return strings.Contains(render(args), fmt.Sprintf(`"n": %d,`, n))
 }
 
 // sortedKeys returns a map's keys in order, so a column diff reads the same way

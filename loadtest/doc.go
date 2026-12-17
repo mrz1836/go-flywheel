@@ -22,8 +22,8 @@
 // business in the shipped module surface, and behind the tag they are not in it.
 // What the tag does *not* buy is dependency isolation — an import here is still a
 // published module requirement for every consumer of the library, so the harness
-// stays on the standard library, gorm, pgx and the runtime itself, with its
-// pgxexec adapter. pgx is already a requirement of the module.
+// stays on the standard library, pgx and the runtime itself, with its pgxexec
+// adapter. pgx is already a requirement of the module.
 //
 // # What it measures, and why it measures it itself
 //
@@ -58,12 +58,12 @@
 // cmd/scenario does.
 //
 // The supervisor runs the producers (a closed loop holding Config.Jobs jobs
-// active, through a GORM insert, a batch on a pgx pool, and a pgx transaction
-// that writes a domain row beside its jobs), a fake external system that
-// applies each idempotency key once, an outage probe, and a fault loop that
-// injects one fault at a time: SIGKILL of a worker process, SIGKILL of the
-// scheduler process, the termination of every database backend the run opened,
-// and Config.FailoverCmd at the offsets Config.FailoverAt names. Each fault
+// active, through a database/sql insert, a batch on a pgx pool, and a pgx
+// transaction that writes a domain row beside its jobs), a fake external
+// system that applies each idempotency key once, an outage probe, and a fault
+// loop that injects one fault at a time: SIGKILL of a worker process, SIGKILL
+// of the scheduler process, the termination of every database backend the run
+// opened, and Config.FailoverCmd at the offsets Config.FailoverAt names. Each fault
 // opens a window that closes when the system is seen to have recovered, and the
 // next fault waits for it.
 //

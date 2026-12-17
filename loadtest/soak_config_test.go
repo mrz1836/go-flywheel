@@ -187,18 +187,18 @@ func TestSoakConnectionBudget(t *testing.T) {
 	cfg := Config{Processes: 2, Runners: 1, Workers: 16}
 	// Per worker process: 1 × (16 + 1) + max(2, 16/4) = 21.
 	b := cfg.soakConnections(100, 3, 5)
-	if b.PerWorkerProcess != 21 || b.Required != 10+2*21+4+21 || b.Available != 92 {
+	if b.PerWorkerProcess != 21 || b.Required != 12+2*21+4+21 || b.Available != 92 {
 		t.Fatalf("budget = %+v", b)
 	}
 	if err := b.check(); err != nil {
-		t.Errorf("77 of 92 fits: %v", err)
+		t.Errorf("79 of 92 fits: %v", err)
 	}
 	tight := cfg.soakConnections(80, 3, 5)
 	err := tight.check()
 	if !errors.Is(err, ErrTooManyConnections) {
-		t.Fatalf("77 of 72 must be refused, got %v", err)
+		t.Fatalf("79 of 72 must be refused, got %v", err)
 	}
-	for _, want := range []string{"= 77", "max_connections 80", "72 available"} {
+	for _, want := range []string{"= 79", "max_connections 80", "72 available"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal must show %q, got: %s", want, err)
 		}

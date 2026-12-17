@@ -18,7 +18,7 @@ import (
 // property this whole harness is built to keep.
 var simClockBase = seedEpoch.Add(24 * time.Hour) //nolint:gochecknoglobals // fixed reproducibility anchor
 
-// harnessClock is a models.Clock whose "now" moves only when the harness advances
+// harnessClock is a clock.Clock whose "now" moves only when the harness advances
 // it. It is the time-compression seam the outage measurement runs on: the runner
 // schedules a retry at now+backoff and re-claims it once now reaches that instant,
 // so advancing the clock between drain rounds runs a multi-hour backoff ladder in

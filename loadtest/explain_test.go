@@ -4,6 +4,8 @@ package loadtest
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +24,7 @@ WITH claimed AS (
     SELECT id FROM jobs
     WHERE state IN ('available', 'retryable', 'scheduled')
       AND deleted_at IS NULL
-      AND scheduled_at <= '2026-07-27 14:08:23.323'
+      AND scheduled_at <= '2026-07-27 14:08:23.323+00:00'
       AND queue IN ('q0','q1')
       AND (executor_class = 'loadtest' OR executor_class = '')
     ORDER BY priority, scheduled_at
@@ -30,7 +32,7 @@ WITH claimed AS (
     FOR UPDATE SKIP LOCKED
 )
 UPDATE jobs
-SET state = 'running', attempt = attempt + 1, leased_until = '2026-07-27 14:09:23.323'
+SET state = 'running', attempt = attempt + 1, leased_until = '2026-07-27 14:09:23.323+00:00'
 FROM claimed
 WHERE jobs.id = claimed.id
 RETURNING jobs.id`
@@ -52,7 +54,7 @@ func TestRewriteClassPredicate(t *testing.T) {
 			want:  "executor_class IN ('loadtest', '')",
 		},
 		{
-			name:  "a class carrying a quote is escaped the way the dialector escapes it",
+			name:  "a class carrying a quote is escaped the way inlineSQL escapes it",
 			sql:   `AND (executor_class = 'o''brien' OR executor_class = '') AND x`,
 			class: "o'brien",
 			want:  `executor_class IN ('o''brien', '')`,
@@ -700,10 +702,10 @@ func TestTrimLineEnds(t *testing.T) {
 }
 
 // TestExplainClaimCapturesTheDriversOwnSQL is the fidelity check the whole tool
-// rests on, and the one thing no fixture can stand in for: that GORM's Trace
-// really hands back a literal, re-executable statement for the Raw call the
-// PostgreSQL driver makes, and that the statement is the driver's rather than
-// this package's idea of it.
+// rests on, and the one thing no fixture can stand in for: that the statement
+// recorded from the PostgreSQL driver's claim, its values inlined, really is a
+// literal, re-executable statement, and that the statement is the driver's
+// rather than this package's idea of it.
 func TestExplainClaimCapturesTheDriversOwnSQL(t *testing.T) {
 	dsn := requireDSN(t)
 	ctx := context.Background()
@@ -834,9 +836,9 @@ func TestExplainClaimRunsTheWholeMatrix(t *testing.T) {
 	}
 	defer closePool(admin)
 	var count int64
-	if err = admin.Raw(
-		`SELECT count(*) FROM information_schema.schemata WHERE schema_name = ?`, report.Schema,
-	).Scan(&count).Error; err != nil {
+	if err = admin.ex.QueryRow(context.Background(),
+		`SELECT count(*) FROM information_schema.schemata WHERE schema_name = $1`, report.Schema,
+	).Scan(&count); err != nil {
 		t.Fatalf("count schemata: %v", err)
 	}
 	if count != 0 {
@@ -883,7 +885,7 @@ func TestExplainClaimLeavesTheTableIntact(t *testing.T) {
 
 	available := func() int64 {
 		var n int64
-		if err := db.Raw(`SELECT count(*) FROM jobs WHERE state = 'available'`).Scan(&n).Error; err != nil {
+		if err := db.ex.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE state = 'available'`).Scan(&n); err != nil {
 			t.Fatalf("count available: %v", err)
 		}
 		return n
@@ -938,9 +940,10 @@ func TestInstallClaimIndexReplacesRatherThanSkips(t *testing.T) {
 
 	definition := func() string {
 		var def string
-		if err := db.Raw(
-			`SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?`, claimIndexName,
-		).Scan(&def).Error; err != nil {
+		err := db.ex.QueryRow(ctx,
+			`SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1`, claimIndexName,
+		).Scan(&def)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			t.Fatalf("indexdef: %v", err)
 		}
 		return def

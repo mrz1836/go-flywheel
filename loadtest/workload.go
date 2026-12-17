@@ -298,7 +298,7 @@ func drawPayload(rng *rand.Rand) string {
 //
 // It covers exactly the fields the generator decides, and deliberately not the
 // row ids: on the measured enqueue path the ids come from the runtime's own
-// models.NewID, a random-bit UUIDv7 with no injection seam, so two runs with
+// ids.NewID, a random-bit UUIDv7 with no injection seam, so two runs with
 // identical configs produce identical workloads and different ids. Hashing the
 // ids would make the digest report "not reproducible" about the one thing that
 // genuinely cannot be — and hide whether the part that can be, was.

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	flywheel "github.com/mrz1836/go-flywheel"
 )
 
 // pgstattupleEvery is how many samples pass between pgstattuple calls.
@@ -216,12 +218,18 @@ func (h *Harness) sampleTableStats(ctx context.Context, sample *StorageSample) e
 	var rows []row
 	// idx_scan is NULL until the table has been scanned through an index at
 	// least once, which is exactly the correctness-only condition's normal state.
-	if err := h.probe.WithContext(ctx).Raw(`
+	if err := queryEach(ctx, h.probe.ex, `
 		SELECT relname, n_live_tup, n_dead_tup, autovacuum_count, autoanalyze_count,
 		       coalesce(seq_scan, 0) AS seq_scan, coalesce(idx_scan, 0) AS idx_scan,
 		       n_tup_upd, n_tup_hot_upd
 		FROM pg_stat_user_tables
-		WHERE schemaname = current_schema()`).Scan(&rows).Error; err != nil {
+		WHERE schemaname = current_schema()`, nil, func(rs flywheel.Rows) error {
+		var r row
+		err := rs.Scan(&r.Relname, &r.NLiveTup, &r.NDeadTup, &r.AutovacuumCount, &r.AutoanalyzeCount,
+			&r.SeqScan, &r.IdxScan, &r.NTupUpd, &r.NTupHotUpd)
+		rows = append(rows, r)
+		return err
+	}); err != nil {
 		return fmt.Errorf("loadtest: sample table stats: %w", err)
 	}
 
@@ -255,13 +263,18 @@ func (h *Harness) sampleSizes(ctx context.Context, sample *StorageSample) error 
 		IndexBytes int64
 	}
 	var rows []row
-	if err := h.probe.WithContext(ctx).Raw(`
+	if err := queryEach(ctx, h.probe.ex, `
 		SELECT relname,
 		       pg_total_relation_size(relid) AS table_bytes,
 		       pg_relation_size(relid)       AS heap_bytes,
 		       pg_indexes_size(relid)        AS index_bytes
 		FROM pg_stat_user_tables
-		WHERE schemaname = current_schema()`).Scan(&rows).Error; err != nil {
+		WHERE schemaname = current_schema()`, nil, func(rs flywheel.Rows) error {
+		var r row
+		err := rs.Scan(&r.Relname, &r.TableBytes, &r.HeapBytes, &r.IndexBytes)
+		rows = append(rows, r)
+		return err
+	}); err != nil {
 		return fmt.Errorf("loadtest: sample relation sizes: %w", err)
 	}
 
@@ -280,28 +293,32 @@ func (h *Harness) sampleSizes(ctx context.Context, sample *StorageSample) error 
 // an index that keeps growing while its table holds steady is the bloat a
 // per-table total hides.
 func (h *Harness) sampleIndexSizes(ctx context.Context, sample *StorageSample) error {
-	var rows []struct {
-		Indexrelname string
-		Bytes        int64
-	}
-	if err := h.probe.WithContext(ctx).Raw(`
+	sizes := map[string]int64{}
+	if err := queryEach(ctx, h.probe.ex, `
 		SELECT indexrelname, pg_relation_size(indexrelid) AS bytes
 		FROM pg_stat_user_indexes
-		WHERE schemaname = current_schema()`).Scan(&rows).Error; err != nil {
+		WHERE schemaname = current_schema()`, nil, func(rs flywheel.Rows) error {
+		var (
+			name  string
+			bytes int64
+		)
+		err := rs.Scan(&name, &bytes)
+		sizes[name] = bytes
+		return err
+	}); err != nil {
 		return fmt.Errorf("loadtest: sample index sizes: %w", err)
 	}
-	sample.IndexSizes = make(map[string]int64, len(rows))
-	for _, r := range rows {
-		sample.IndexSizes[r.Indexrelname] = r.Bytes
-	}
+	sample.IndexSizes = sizes
 	return nil
 }
 
 // notOwnConnections is the predicate that leaves this process's own connections
 // out of the contention samples on a soak run, where the supervisor's checker
 // and producers would otherwise be counted as load on the system under test.
-// On every other run it excludes nothing.
-const notOwnConnections = `(? = '' OR NOT starts_with(coalesce(a.application_name, ''), ?))`
+// On every other run it excludes nothing. It binds the connections'
+// application_name prefix (Harness.ownApp) as $1, so it goes in a statement
+// that binds nothing else.
+const notOwnConnections = `($1 = '' OR NOT starts_with(coalesce(a.application_name, ''), $1))`
 
 // sampleWAL reads the cluster's WAL byte counter.
 //
@@ -310,8 +327,7 @@ const notOwnConnections = `(? = '' OR NOT starts_with(coalesce(a.application_nam
 // server this harness targets rather than assumed from the documentation.
 func (h *Harness) sampleWAL(ctx context.Context) (int64, error) {
 	var wal int64
-	if err := h.probe.WithContext(ctx).
-		Raw(`SELECT wal_bytes::bigint FROM pg_stat_wal`).Scan(&wal).Error; err != nil {
+	if err := h.probe.ex.QueryRow(ctx, `SELECT wal_bytes::bigint FROM pg_stat_wal`).Scan(&wal); err != nil {
 		return 0, fmt.Errorf("loadtest: sample WAL: %w", err)
 	}
 	return wal, nil
@@ -337,7 +353,7 @@ func (h *Harness) sampleLockWaits(ctx context.Context) (int64, float64, error) {
 		Waiters     int64
 		LongestWait float64
 	}
-	if err := h.probe.WithContext(ctx).Raw(`
+	if err := h.probe.ex.QueryRow(ctx, `
 		SELECT count(*) AS waiters,
 		       coalesce(max(extract(epoch from (now() - a.state_change))), 0) AS longest_wait
 		FROM pg_locks l
@@ -346,7 +362,7 @@ func (h *Harness) sampleLockWaits(ctx context.Context) (int64, float64, error) {
 		  AND a.datname = current_database()
 		  AND a.backend_type = 'client backend'
 		  AND a.pid <> pg_backend_pid()
-		  AND `+notOwnConnections, h.ownApp, h.ownApp).Scan(&row).Error; err != nil {
+		  AND `+notOwnConnections, h.ownApp).Scan(&row.Waiters, &row.LongestWait); err != nil {
 		return 0, 0, fmt.Errorf("loadtest: sample lock waits: %w", err)
 	}
 	return row.Waiters, row.LongestWait, nil
@@ -377,14 +393,14 @@ func (h *Harness) sampleLockWaits(ctx context.Context) (int64, float64, error) {
 // maintenance transactions it has nothing to do with.
 func (h *Harness) sampleXactAge(ctx context.Context) (float64, error) {
 	var age float64
-	if err := h.probe.WithContext(ctx).Raw(`
+	if err := h.probe.ex.QueryRow(ctx, `
 		SELECT coalesce(max(extract(epoch from (now() - a.xact_start))), 0)
 		FROM pg_stat_activity a
 		WHERE a.datname = current_database()
 		  AND a.xact_start IS NOT NULL
 		  AND a.backend_type = 'client backend'
 		  AND a.pid <> pg_backend_pid()
-		  AND `+notOwnConnections, h.ownApp, h.ownApp).Scan(&age).Error; err != nil {
+		  AND `+notOwnConnections, h.ownApp).Scan(&age); err != nil {
 		return 0, fmt.Errorf("loadtest: sample transaction age: %w", err)
 	}
 	return age, nil
@@ -404,9 +420,9 @@ func (h *Harness) sampleBloat(ctx context.Context, sample *StorageSample) error 
 			ApproxFreePercent float64
 			DeadTuplePercent  float64
 		}
-		if err := h.probe.WithContext(ctx).Raw(
-			`SELECT approx_free_percent, dead_tuple_percent FROM `+h.bloatFunction()+`(?::regclass)`, table,
-		).Scan(&row).Error; err != nil {
+		if err := h.probe.ex.QueryRow(ctx,
+			`SELECT approx_free_percent, dead_tuple_percent FROM `+h.bloatFunction()+`($1::regclass)`, table,
+		).Scan(&row.ApproxFreePercent, &row.DeadTuplePercent); err != nil {
 			return fmt.Errorf("loadtest: sample bloat for %s: %w", table, err)
 		}
 		sample.FreePercent[table] = row.ApproxFreePercent
@@ -429,10 +445,10 @@ func (h *Harness) sampleBloat(ctx context.Context, sample *StorageSample) error 
 // functions in the database's default schema, so the sampler calls the function
 // through its schema rather than trusting the search path to find it.
 func (h *Harness) pgstattupleAvailable(ctx context.Context) bool {
-	var schemas []string
-	if err := h.probe.WithContext(ctx).Raw(`
+	schemas, err := queryStrings(ctx, h.probe.ex, `
 		SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
-		WHERE e.extname = 'pgstattuple'`).Scan(&schemas).Error; err != nil {
+		WHERE e.extname = 'pgstattuple'`)
+	if err != nil {
 		h.errs.add(fmt.Errorf("loadtest: check for pgstattuple: %w", err))
 		return false
 	}

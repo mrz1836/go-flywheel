@@ -199,8 +199,8 @@ const (
 var soakPadding = strings.Repeat("soak-payload-", 8)
 
 // soakProducer is the closed loop that keeps Config.Jobs jobs active, through
-// three enqueue paths: one job through GORM, a batch on a pgx pool, and a pgx
-// transaction that writes a domain row beside its jobs.
+// three enqueue paths: one job through database/sql, a batch on a pgx pool, and
+// a pgx transaction that writes a domain row beside its jobs.
 type soakProducer struct {
 	cfg    Config
 	rng    *rand.Rand
@@ -361,7 +361,8 @@ func (p *soakProducer) landed(id, behavior, source string, at time.Time) {
 	p.track(id, behavior, at)
 }
 
-// insertOne enqueues one job on the default path, GORM in autocommit.
+// insertOne enqueues one job on the default path, the client's database/sql
+// pool in autocommit.
 func (p *soakProducer) insertOne(ctx context.Context, j soakJob) {
 	at := time.Now()
 	id, err := flywheel.Enqueue(ctx, p.client, soakKind, j.args, j.opts)

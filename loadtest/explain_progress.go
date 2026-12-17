@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"gorm.io/gorm"
 )
 
 // progressParentID is the id of the parent whose children the progress explain
@@ -40,7 +39,7 @@ type ProgressExplainStatement struct {
 }
 
 // ExplainProgress seeds a 1M table with a 100k-child parent, captures the SQL the
-// runtime's Progress rollup sends at the connection pool, and explains each
+// runtime's Progress rollup sends where it leaves the runtime, and explains each
 // statement — so the published plan describes the query the runtime actually runs,
 // not one this tool retyped.
 //
@@ -61,9 +60,6 @@ func ExplainProgress(ctx context.Context, cfg ExplainConfig) (ProgressExplainRep
 		return report, fmt.Errorf("loadtest: open admin pool: %w", err)
 	}
 	defer closePool(admin)
-	if admin.Name() != "postgres" {
-		return report, fmt.Errorf("loadtest: target dialect is %q: %w", admin.Name(), ErrUnsupportedDialect)
-	}
 
 	schema := newSchemaName()
 	report.Schema = schema
@@ -87,7 +83,7 @@ func ExplainProgress(ctx context.Context, cfg ExplainConfig) (ProgressExplainRep
 	// Index-only scans need the visibility map set, which VACUUM populates; ANALYZE
 	// alone leaves the freshly bulk-inserted pages not-all-visible and the planner
 	// falls back to a heap-touching bitmap scan.
-	if err = db.WithContext(ctx).Exec(`VACUUM (ANALYZE) jobs`).Error; err != nil {
+	if _, err = db.ex.Exec(ctx, `VACUUM (ANALYZE) jobs`); err != nil {
 		return report, fmt.Errorf("loadtest: vacuum jobs: %w", err)
 	}
 	report.Server = scalarString(ctx, db, `SELECT version()`)
@@ -111,7 +107,7 @@ func ExplainProgress(ctx context.Context, cfg ExplainConfig) (ProgressExplainRep
 // children of it spread across every state, and leaf jobs to fill out the total.
 // It is fixture, not a measured insert, so it goes through generate_series rather
 // than the bulk path — the same choice seedTerminal makes.
-func seedProgressTable(ctx context.Context, db *gorm.DB, jobs int) error {
+func seedProgressTable(ctx context.Context, db pgdb, jobs int) error {
 	leaves := jobs - progressChildren - 1
 	if leaves < 0 {
 		leaves = 0
@@ -119,39 +115,39 @@ func seedProgressTable(ctx context.Context, db *gorm.DB, jobs int) error {
 	at := seedEpoch
 
 	// The parent itself, terminal.
-	if err := db.WithContext(ctx).Exec(`
+	if _, err := db.ex.Exec(ctx, `
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority,
 		                  state, attempt, max_attempts, scheduled_at, executor_class, tags)
-		VALUES (?, ?, ?, '{}'::jsonb, 'coordinator', 'default', '{}'::jsonb, 100,
-		        'succeeded', 1, 25, ?, '', '[]'::jsonb)`,
+		VALUES ($1, $2, $3, '{}'::jsonb, 'coordinator', 'default', '{}'::jsonb, 100,
+		        'succeeded', 1, 25, $4, '', '[]'::jsonb)`,
 		progressParentID, at, at, at,
-	).Error; err != nil {
+	); err != nil {
 		return fmt.Errorf("loadtest: seed progress parent: %w", err)
 	}
 
 	// The children, spread across all eight states so the rollup counts every one.
-	if err := db.WithContext(ctx).Exec(`
+	if _, err := db.ex.Exec(ctx, `
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority,
 		                  state, attempt, max_attempts, scheduled_at, parent_job_id, executor_class, tags)
-		SELECT 'pc-' || g, ?, ?, '{}'::jsonb, 'child', 'default', '{}'::jsonb, 100,
+		SELECT 'pc-' || g, $1, $2, '{}'::jsonb, 'child', 'default', '{}'::jsonb, 100,
 		       (ARRAY['succeeded','succeeded','succeeded','running','available','retryable','cancelled','discarded'])[1+(g%8)],
-		       0, 25, ?, ?, '', '[]'::jsonb
-		FROM generate_series(1, ?) AS g`,
+		       0, 25, $3, $4, '', '[]'::jsonb
+		FROM generate_series(1, $5) AS g`,
 		at, at, at, progressParentID, progressChildren,
-	).Error; err != nil {
+	); err != nil {
 		return fmt.Errorf("loadtest: seed progress children: %w", err)
 	}
 
 	// Leaf jobs with no parent, to fill the table to its target depth.
 	if leaves > 0 {
-		if err := db.WithContext(ctx).Exec(`
+		if _, err := db.ex.Exec(ctx, `
 			INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority,
 			                  state, attempt, max_attempts, scheduled_at, executor_class, tags)
-			SELECT 'pl-' || g, ?, ?, '{}'::jsonb, 'leaf', 'default', '{}'::jsonb, 100,
-			       'succeeded', 1, 25, ?, '', '[]'::jsonb
-			FROM generate_series(1, ?) AS g`,
+			SELECT 'pl-' || g, $1, $2, '{}'::jsonb, 'leaf', 'default', '{}'::jsonb, 100,
+			       'succeeded', 1, 25, $3, '', '[]'::jsonb
+			FROM generate_series(1, $4) AS g`,
 			at, at, at, leaves,
-		).Error; err != nil {
+		); err != nil {
 			return fmt.Errorf("loadtest: seed progress leaves: %w", err)
 		}
 	}
@@ -160,11 +156,10 @@ func seedProgressTable(ctx context.Context, db *gorm.DB, jobs int) error {
 
 // captureProgressSQL runs the runtime's Progress against the seeded parent and
 // returns every SELECT on jobs it sent, in order, each with its bound values
-// rendered into it, so it can be explained as it ran. The statements are
-// recorded where they leave for the database, at the connection pool
-// (statementLog), so a statement the runtime writes as plain SQL is captured as
-// well as one GORM builds, and they come from the code under test rather than a
-// copy of the rollup's SQL kept here.
+// inlined (inlineSQL), so it can be explained as it ran. The statements are
+// recorded where they leave the runtime, on a statementLog over the capture
+// pool, so they come from the code under test rather than a copy of the
+// rollup's SQL kept here.
 func captureProgressSQL(ctx context.Context, cfg ExplainConfig, schema string) ([]string, error) {
 	capture, err := openPool(withSearchPath(cfg.DSN, schema), 1)
 	if err != nil {
@@ -172,19 +167,14 @@ func captureProgressSQL(ctx context.Context, cfg ExplainConfig, schema string) (
 	}
 	defer closePool(capture)
 
-	// A session with a context of its own has a statement of its own, so the
-	// log stays off capture.
-	session := capture.Session(&gorm.Session{Context: ctx})
-	log := newStatementLog(session.Statement.ConnPool)
-	session.Statement.ConnPool = log
-
-	if _, err := flywheel.Progress(ctx, executorOf(session), progressParentID); err != nil {
+	log := newStatementLog(capture.ex)
+	if _, err := flywheel.Progress(ctx, log, progressParentID); err != nil {
 		return nil, fmt.Errorf("loadtest: capture progress SQL: %w", err)
 	}
 	var out []string
 	for _, stmt := range log.statements() {
 		if strings.Contains(stmt.query, "jobs") && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt.query)), "SELECT") {
-			out = append(out, capture.Explain(stmt.query, stmt.args...))
+			out = append(out, inlineSQL(stmt.query, stmt.args))
 		}
 	}
 	if len(out) == 0 {
@@ -196,9 +186,9 @@ func captureProgressSQL(ctx context.Context, cfg ExplainConfig, schema string) (
 // explainReadStatement captures EXPLAIN (ANALYZE, BUFFERS) for a read statement.
 // Unlike the claim's, it opens no transaction: Progress issues only SELECTs, which
 // EXPLAIN ANALYZE executes without mutating the table.
-func explainReadStatement(ctx context.Context, db *gorm.DB, sql string) ([]string, error) {
-	var lines []string
-	if err := db.WithContext(ctx).Raw("EXPLAIN (ANALYZE, BUFFERS) " + sql).Scan(&lines).Error; err != nil {
+func explainReadStatement(ctx context.Context, db pgdb, sql string) ([]string, error) {
+	lines, err := explainLines(ctx, db.ex, sql)
+	if err != nil {
 		return nil, fmt.Errorf("loadtest: explain progress: %w", err)
 	}
 	return lines, nil
@@ -216,9 +206,10 @@ func (r ProgressExplainReport) Text() string {
 	fmt.Fprintf(&b, "jobs: %d (one parent with %d children, the rest leaves)\n", r.Jobs, r.ParentChildren)
 	fmt.Fprintf(&b, "table size: %d bytes\n", r.TableBytes)
 	b.WriteString(
-		"\nEvery statement was captured from flywheel.Progress at the connection pool, where it leaves for\n" +
-			"the database, and explained verbatim. The grouped counts read is the rollup's hot path; on\n" +
-			"jobs_parent_state it is an Index Only Scan with no heap fetches at this selectivity.\n",
+		"\nEvery statement was captured from flywheel.Progress where it leaves the runtime for the\n" +
+			"database, its bound values inlined, and explained verbatim. The grouped counts read is the\n" +
+			"rollup's hot path; on jobs_parent_state it is an Index Only Scan with no heap fetches at this\n" +
+			"selectivity.\n",
 	)
 	for i, stmt := range r.Statements {
 		fmt.Fprintf(&b, "\n--- statement %d ---\n%s\n\nplan:\n", i+1, strings.TrimSpace(stmt.SQL))

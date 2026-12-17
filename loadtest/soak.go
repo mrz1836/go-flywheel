@@ -4,6 +4,7 @@ package loadtest
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -15,7 +16,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgx/v5/stdlib" // the database/sql driver the single inserts run on
 	flywheel "github.com/mrz1836/go-flywheel"
 )
 
@@ -52,8 +53,9 @@ type soak struct {
 	conns  SoakConnections
 
 	ledgerMade bool
-	checkPool  *pgxpool.Pool
-	prodPool   *pgxpool.Pool
+	checkPool  pgdb
+	prodPool   pgdb
+	insertDB   *sql.DB
 	reader     *ledgerReader
 	effects    *effectsEndpoint
 	probe      *outageProbe
@@ -167,13 +169,19 @@ func (s *soak) setUp(ctx context.Context) error {
 	}
 
 	supervisor := withAppName(withSearchPath(s.cfg.DSN, s.h.schema), s.prefix+"-sup")
-	if s.checkPool, err = newPgxPool(ctx, supervisor, 2); err != nil {
+	if s.checkPool, err = openPool(supervisor, 2); err != nil {
 		return err
 	}
-	if s.prodPool, err = newPgxPool(ctx, supervisor, 2); err != nil {
+	if s.prodPool, err = openPool(supervisor, 2); err != nil {
 		return err
 	}
-	s.reader = &ledgerReader{pool: s.checkPool, schema: s.ledger}
+	// The producers' single inserts run on a database/sql pool, their batches
+	// and transactions on prodPool, a pgx pool: the soak drives the runtime
+	// through both of the adapters it ships.
+	if s.insertDB, err = openSQLPool(ctx, supervisor, soakProducerConnections); err != nil {
+		return err
+	}
+	s.reader = &ledgerReader{pool: s.checkPool.pool, schema: s.ledger}
 	s.probe = &outageProbe{
 		dsn: withAppName(s.cfg.DSN, s.prefix+"-probe"), interval: 250 * time.Millisecond, timeout: time.Second,
 	}
@@ -188,11 +196,11 @@ func (s *soak) setUp(ctx context.Context) error {
 	}
 
 	s.checker = newSoakChecker(s)
-	s.producer = newSoakProducer(s.cfg, flywheel.NewClient(executorOf(s.h.work)), s.prodPool, s.ledger)
+	s.producer = newSoakProducer(s.cfg, flywheel.NewClient(flywheel.WrapSQL(s.insertDB)), s.prodPool.pool, s.ledger)
 	s.producer.track = s.checker.track
 	s.producer.rolledBack = s.addRolledBack
 	s.producer.countActive = func(ctx context.Context) (int64, error) {
-		return flywheel.CountActiveJobs(ctx, executorOf(s.h.work)) //nolint:wrapcheck // the producer wraps it
+		return flywheel.CountActiveJobs(ctx, s.h.work.ex) //nolint:wrapcheck // the producer wraps it
 	}
 	return nil
 }
@@ -201,14 +209,14 @@ func (s *soak) setUp(ctx context.Context) error {
 // not fit.
 func (s *soak) checkBudget(ctx context.Context) error {
 	var maxConns, reserved, inUse int
-	err := s.h.admin.WithContext(ctx).Raw(`
+	err := s.h.admin.ex.QueryRow(ctx, `
 		SELECT current_setting('max_connections')::int,
 		       coalesce((SELECT setting::int FROM pg_settings WHERE name = 'superuser_reserved_connections'), 0)
 		     + coalesce((SELECT setting::int FROM pg_settings WHERE name = 'reserved_connections'), 0),
 		       (SELECT count(*) FROM pg_stat_activity
 		        WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()
-		          AND NOT starts_with(coalesce(application_name, ''), ?))`, s.prefix).
-		Row().Scan(&maxConns, &reserved, &inUse)
+		          AND NOT starts_with(coalesce(application_name, ''), $1))`, s.prefix).
+		Scan(&maxConns, &reserved, &inUse)
 	if err != nil {
 		return fmt.Errorf("loadtest: read the server's connection limits: %w", err)
 	}
@@ -216,18 +224,24 @@ func (s *soak) checkBudget(ctx context.Context) error {
 	return s.conns.check()
 }
 
-// newPgxPool opens a pgx pool of at most n connections.
-func newPgxPool(ctx context.Context, dsn string, n int32) (*pgxpool.Pool, error) {
-	cfg, err := pgxpool.ParseConfig(dsn)
+// openSQLPool opens a database/sql pool on pgx's driver, of at most n
+// connections, all of them kept for the pool's life as openPool keeps its own,
+// and checks that it reaches the database.
+func openSQLPool(ctx context.Context, dsn string, n int) (*sql.DB, error) {
+	db, err := sql.Open("pgx", dsn)
 	if err != nil {
-		return nil, fmt.Errorf("loadtest: parse a pool DSN: %w", err)
+		return nil, fmt.Errorf("loadtest: open a database/sql pool: %w", err)
 	}
-	cfg.MaxConns = n
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		return nil, fmt.Errorf("loadtest: open a pgx pool: %w", err)
+	db.SetMaxOpenConns(n)
+	db.SetMaxIdleConns(n)
+	db.SetConnMaxLifetime(0)
+	pingCtx, cancel := context.WithTimeout(ctx, pingTimeout)
+	defer cancel()
+	if err := db.PingContext(pingCtx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("loadtest: open a database/sql pool: %w", err)
 	}
-	return pool, nil
+	return db, nil
 }
 
 // run drives the soak from the first process to the final checks.
@@ -491,7 +505,7 @@ func (s *soak) stopProcesses() {
 func (s *soak) pausePeriodic(ctx context.Context) {
 	for range 10 {
 		pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := flywheel.PausePeriodic(pctx, executorOf(s.h.work), soakPeriodicSlug)
+		err := flywheel.PausePeriodic(pctx, s.h.work.ex, soakPeriodicSlug)
 		cancel()
 		if err == nil || errors.Is(err, flywheel.ErrPeriodicNotFound) {
 			return
@@ -505,7 +519,7 @@ func (s *soak) pausePeriodic(ctx context.Context) {
 func (s *soak) awaitDrain(ctx context.Context, deadline time.Time) error {
 	for {
 		qctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		n, err := flywheel.CountActiveJobs(qctx, executorOf(s.h.work))
+		n, err := flywheel.CountActiveJobs(qctx, s.h.work.ex)
 		cancel()
 		if err == nil && n == 0 {
 			return nil
@@ -1008,11 +1022,10 @@ func (s *soak) teardown(ctx context.Context) error {
 	if s.effects != nil {
 		s.effects.close()
 	}
-	if s.checkPool != nil {
-		s.checkPool.Close()
-	}
-	if s.prodPool != nil {
-		s.prodPool.Close()
+	closePool(s.checkPool)
+	closePool(s.prodPool)
+	if s.insertDB != nil {
+		_ = s.insertDB.Close()
 	}
 	var errs []error
 	if s.ledgerMade && !s.keep {
@@ -1181,7 +1194,7 @@ func (c *soakChecker) pass(ctx context.Context) error {
 func (c *soakChecker) observeStates(ctx context.Context, ids []string, final bool) error {
 	for chunk := range chunked(ids, idChunk) {
 		start := time.Now()
-		rows, err := c.s.checkPool.Query(ctx, `SELECT id, state FROM jobs WHERE id = ANY($1)`, chunk)
+		rows, err := c.s.checkPool.pool.Query(ctx, `SELECT id, state FROM jobs WHERE id = ANY($1)`, chunk)
 		if err != nil {
 			return fmt.Errorf("loadtest: read job states: %w", err)
 		}

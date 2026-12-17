@@ -140,7 +140,7 @@ type SoakConnections struct {
 type SoakWorkload struct {
 	// Enqueued is the jobs the producers enqueued and committed.
 	Enqueued int64 `json:"enqueued"`
-	// BySource splits Enqueued by path: insert (one job through GORM), batch
+	// BySource splits Enqueued by path: insert (one job through database/sql), batch
 	// (InsertMany on a pgx pool) and tx (inside a pgx transaction with a domain
 	// row).
 	BySource map[string]int64 `json:"by_source,omitempty"`

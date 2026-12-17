@@ -207,12 +207,12 @@ func TestSeedTerminalWritesAPrunableBacklog(t *testing.T) {
 	}
 
 	var jobs, runs int64
-	if err := h.work.Raw(
+	if err := h.work.ex.QueryRow(ctx,
 		`SELECT count(*) FROM jobs WHERE state = 'succeeded' AND finalized_at IS NOT NULL`,
-	).Scan(&jobs).Error; err != nil {
+	).Scan(&jobs); err != nil {
 		t.Fatalf("count jobs: %v", err)
 	}
-	if err := h.work.Raw(`SELECT count(*) FROM job_runs`).Scan(&runs).Error; err != nil {
+	if err := h.work.ex.QueryRow(ctx, `SELECT count(*) FROM job_runs`).Scan(&runs); err != nil {
 		t.Fatalf("count runs: %v", err)
 	}
 	if jobs != count {
@@ -250,7 +250,7 @@ func TestSeedBulkGenerationsDoNotCollide(t *testing.T) {
 	}
 
 	var total int64
-	if err := h.work.Raw(`SELECT count(*) FROM jobs`).Scan(&total).Error; err != nil {
+	if err := h.work.ex.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&total); err != nil {
 		t.Fatalf("count: %v", err)
 	}
 	if want := int64(3 * len(specs)); total != want {

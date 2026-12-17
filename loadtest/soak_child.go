@@ -19,9 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	flywheel "github.com/mrz1836/go-flywheel"
-	"gorm.io/gorm"
 )
 
 // The roles a soak child can play.
@@ -137,7 +135,7 @@ func (p *protocolWriter) line(format string, args ...any) {
 
 // stats reports the child's resource use and its runners' totals every
 // soakStatsEvery until ctx ends.
-func (p *protocolWriter) stats(ctx context.Context, db *gorm.DB, claims, superseded *atomic.Int64) {
+func (p *protocolWriter) stats(ctx context.Context, db pgdb, claims, superseded *atomic.Int64) {
 	ticker := time.NewTicker(soakStatsEvery)
 	defer ticker.Stop()
 	for {
@@ -150,10 +148,10 @@ func (p *protocolWriter) stats(ctx context.Context, db *gorm.DB, claims, superse
 		if rss, ok := currentRSS(); ok {
 			st.RSS = rss
 		}
-		if sqlDB, err := db.DB(); err == nil {
-			ds := sqlDB.Stats()
-			st.Open, st.InUse, st.WaitCount = ds.OpenConnections, ds.InUse, ds.WaitCount
-		}
+		// The wait count is every acquire that found no idle connection, whether
+		// it waited for one to come back or for a new one to open.
+		ps := db.pool.Stat()
+		st.Open, st.InUse, st.WaitCount = int(ps.TotalConns()), int(ps.AcquiredConns()), ps.EmptyAcquireCount()
 		if claims != nil {
 			st.Claims = claims.Load()
 		}
@@ -188,9 +186,6 @@ func (o *soakObserver) OnSupersede(context.Context, flywheel.SupersedeEvent) { o
 
 func (*soakObserver) OnSweep(context.Context, flywheel.SweepEvent) {}
 
-// pingTimeout bounds a child's first contact with the database.
-const pingTimeout = 30 * time.Second
-
 // runSoakWorker runs a worker process: a Node with runners and no scheduler, on
 // the runtime's defaults, so the soak measures what a host runs. It returns nil
 // once a stop has drained.
@@ -199,28 +194,18 @@ func runSoakWorker(ctx context.Context, cfg soakChildConfig, out *protocolWriter
 	if err != nil {
 		return err
 	}
-	defer closeGorm(work)
+	defer closePool(work)
 
-	pcfg, err := pgxpool.ParseConfig(cfg.DSN)
-	if err != nil {
-		return fmt.Errorf("loadtest: parse the ledger DSN: %w", err)
-	}
-	pcfg.MaxConns = int32(max(cfg.LedgerConns, 1)) //nolint:gosec // a small pool size
-	pingCtx, cancelPing := context.WithTimeout(ctx, pingTimeout)
-	defer cancelPing()
-	ledgerPool, err := pgxpool.NewWithConfig(pingCtx, pcfg)
+	ledgerPool, err := openPool(cfg.DSN, cfg.LedgerConns)
 	if err != nil {
 		return fmt.Errorf("loadtest: open the ledger pool: %w", err)
 	}
-	defer ledgerPool.Close()
-	if err := ledgerPool.Ping(pingCtx); err != nil {
-		return fmt.Errorf("loadtest: reach the database: %w", err)
-	}
+	defer closePool(ledgerPool)
 
-	driver := flywheel.NewPostgresDriverWithOptions(executorOf(work), flywheel.DriverOpts{ReclaimGrace: cfg.ReclaimGrace})
+	driver := flywheel.NewPostgresDriverWithOptions(work.ex, flywheel.DriverOpts{ReclaimGrace: cfg.ReclaimGrace})
 	registry := flywheel.NewRegistry()
 	flywheel.Register(registry, soakWorker{
-		ledger:  newLedgerWriter(ledgerPool, cfg.LedgerSchema, cfg.Incarnation, logger),
+		ledger:  newLedgerWriter(ledgerPool.pool, cfg.LedgerSchema, cfg.Incarnation, logger),
 		effects: &effectsClient{url: cfg.EffectsURL, http: &http.Client{Timeout: 5 * time.Second}},
 	})
 	obs := &soakObserver{}
@@ -228,7 +213,7 @@ func runSoakWorker(ctx context.Context, cfg soakChildConfig, out *protocolWriter
 	for i := range runners {
 		runners[i] = flywheel.RunnerConfig{
 			Name:              fmt.Sprintf("soak-%d", i),
-			DB:                executorOf(work),
+			DB:                work.ex,
 			Driver:            driver,
 			Registry:          registry,
 			Queues:            []string{cfg.Queue},
@@ -265,18 +250,9 @@ func runSoakScheduler(ctx context.Context, cfg soakChildConfig, out *protocolWri
 	if err != nil {
 		return err
 	}
-	defer closeGorm(db)
-	pingCtx, cancelPing := context.WithTimeout(ctx, pingTimeout)
-	defer cancelPing()
-	sqlDB, err := db.DB()
-	if err == nil {
-		err = sqlDB.PingContext(pingCtx)
-	}
-	if err != nil {
-		return fmt.Errorf("loadtest: reach the database: %w", err)
-	}
+	defer closePool(db)
 
-	inner := flywheel.NewPostgresDriverWithOptions(executorOf(db), flywheel.DriverOpts{
+	inner := flywheel.NewPostgresDriverWithOptions(db.ex, flywheel.DriverOpts{
 		ReclaimGrace: cfg.ReclaimGrace, SweepBatchSize: cfg.SweepBatchSize,
 	})
 	args, err := json.Marshal(soakArgs{B: behaviorPeriodic, W: fastWorkMillis, I: noChildIndex})
@@ -284,8 +260,8 @@ func runSoakScheduler(ctx context.Context, cfg soakChildConfig, out *protocolWri
 		return fmt.Errorf("loadtest: encode the periodic's args: %w", err)
 	}
 	sched, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
-		DB:                 executorOf(db),
-		Client:             flywheel.NewClient(executorOf(db)),
+		DB:                 db.ex,
+		Client:             flywheel.NewClient(db.ex),
 		Driver:             &sweepReporter{Driver: inner, out: out},
 		Logger:             logger,
 		SweepInterval:      cfg.SweepInterval,
@@ -337,11 +313,4 @@ func (s *sweepReporter) Sweep(ctx context.Context, now time.Time) (int, error) {
 		s.out.line("swept %d %d", n, start.UnixNano())
 	}
 	return n, err //nolint:wrapcheck // a decorator returns the wrapped driver's result unchanged
-}
-
-// closeGorm closes a GORM pool's connections.
-func closeGorm(db *gorm.DB) {
-	if sqlDB, err := db.DB(); err == nil {
-		_ = sqlDB.Close()
-	}
 }

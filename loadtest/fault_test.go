@@ -116,7 +116,7 @@ func TestWorkerKillMidDrainReclaimsEveryJob(t *testing.T) {
 func countJobs(t *testing.T, h *Harness, where string) int64 {
 	t.Helper()
 	var n int64
-	if err := h.probe.Raw(`SELECT count(*) FROM jobs WHERE ` + where).Scan(&n).Error; err != nil {
+	if err := h.probe.ex.QueryRow(context.Background(), `SELECT count(*) FROM jobs WHERE `+where).Scan(&n); err != nil {
 		t.Fatalf("count jobs where %s: %v", where, err)
 	}
 	return n
@@ -126,7 +126,7 @@ func countJobs(t *testing.T, h *Harness, where string) int64 {
 func countRuns(t *testing.T, h *Harness, where string) int64 {
 	t.Helper()
 	var n int64
-	if err := h.probe.Raw(`SELECT count(*) FROM job_runs WHERE ` + where).Scan(&n).Error; err != nil {
+	if err := h.probe.ex.QueryRow(context.Background(), `SELECT count(*) FROM job_runs WHERE `+where).Scan(&n); err != nil {
 		t.Fatalf("count runs where %s: %v", where, err)
 	}
 	return n
@@ -144,13 +144,13 @@ func countRuns(t *testing.T, h *Harness, where string) int64 {
 func overlappingAttempts(t *testing.T, h *Harness) int64 {
 	t.Helper()
 	var n int64
-	if err := h.probe.Raw(`
+	if err := h.probe.ex.QueryRow(context.Background(), `
 		SELECT count(*)
 		FROM job_runs a
 		JOIN job_runs b ON a.job_id = b.job_id AND a.id < b.id
 		WHERE a.outcome <> 'crashed' AND b.outcome <> 'crashed'
 		  AND a.finished_at IS NOT NULL AND b.finished_at IS NOT NULL
-		  AND a.started_at < b.finished_at AND b.started_at < a.finished_at`).Scan(&n).Error; err != nil {
+		  AND a.started_at < b.finished_at AND b.started_at < a.finished_at`).Scan(&n); err != nil {
 		t.Fatalf("check for overlapping attempts: %v", err)
 	}
 	return n

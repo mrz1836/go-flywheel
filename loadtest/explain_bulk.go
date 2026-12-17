@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	flywheel "github.com/mrz1836/go-flywheel"
-	"gorm.io/gorm"
 )
 
 // Bulk-explain fixture shape: a month of jobs across five kinds, two of them
@@ -83,7 +83,7 @@ func (r BulkExplainRun) Name() string {
 // jobs_explore_kind installed from ExplorerIndexSet and then without it, times a
 // forced-retry dry run and a forced-retry apply of the cohort's discarded jobs
 // (BatchSize 500, MaxJobs the cohort's size), splits each call into its
-// batches' times through a recording GORM logger, and explains one batch's read
+// batches' times through a recording executor, and explains one batch's read
 // with EXPLAIN (ANALYZE, BUFFERS). An apply's cohort is reset after it runs, so
 // every run starts from the same table. The artifact is
 // docs/benchmarks/bulk-1m.txt.
@@ -109,9 +109,6 @@ func ExplainBulk(ctx context.Context, cfg ExplainConfig) (BulkExplainReport, err
 		return report, fmt.Errorf("loadtest: open admin pool: %w", err)
 	}
 	defer closePool(admin)
-	if admin.Name() != "postgres" {
-		return report, fmt.Errorf("loadtest: target dialect is %q: %w", admin.Name(), ErrUnsupportedDialect)
-	}
 	schema := newSchemaName()
 	report.Schema = schema
 	if err = createSchema(ctx, admin, schema); err != nil {
@@ -139,7 +136,7 @@ func ExplainBulk(ctx context.Context, cfg ExplainConfig) (BulkExplainReport, err
 	if err = vacuumJobs(ctx, db); err != nil {
 		return report, err
 	}
-	set, err := flywheel.ExplorerIndexSet(db.Name())
+	set, err := flywheel.ExplorerIndexSet(pgDialect)
 	if err != nil {
 		return report, fmt.Errorf("loadtest: explorer index set: %w", err)
 	}
@@ -156,7 +153,7 @@ func ExplainBulk(ctx context.Context, cfg ExplainConfig) (BulkExplainReport, err
 	sizes := map[string]int64{}
 	for _, c := range bulkCohorts() {
 		var n int64
-		if err = db.WithContext(ctx).Raw(`SELECT count(*) FROM jobs WHERE kind = ?`, c.Kind).Scan(&n).Error; err != nil {
+		if err = db.ex.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE kind = $1`, c.Kind).Scan(&n); err != nil {
 			return report, fmt.Errorf("loadtest: count the %s cohort: %w", c.Kind, err)
 		}
 		sizes[c.Kind] = n
@@ -194,7 +191,7 @@ func ExplainBulk(ctx context.Context, cfg ExplainConfig) (BulkExplainReport, err
 // its batches, returning the run and the batch read it explains: the second,
 // past the first batch's cursor, or the only one.
 func measureBulk(
-	ctx context.Context, db *gorm.DB, kind string, size int64, dry, index bool,
+	ctx context.Context, db pgdb, kind string, size int64, dry, index bool,
 ) (BulkExplainRun, bulkStatement, error) {
 	run := BulkExplainRun{Cohort: kind, Size: size, DryRun: dry, Index: index}
 	spec := flywheel.BulkSpec{
@@ -202,16 +199,12 @@ func measureBulk(
 		Action: flywheel.BulkRetry, Retry: flywheel.RetryOpts{Force: true},
 		DryRun: dry, BatchSize: bulkExplainBatchSize, MaxJobs: int(size),
 	}
-	// The statements are recorded where they leave for the database, on a
-	// session whose connection pool is a statementLog, so a statement the
-	// runtime runs as plain SQL is timed as well as one GORM builds, and so is
-	// every statement of each batch's transaction. A session with a context of
-	// its own has a statement of its own, so the log stays off db.
-	session := db.Session(&gorm.Session{Context: ctx})
-	log := newStatementLog(session.Statement.ConnPool)
-	session.Statement.ConnPool = log
+	// The statements are recorded where they leave the runtime, on a
+	// statementLog over db's pool, so every statement the call sends is timed,
+	// each batch's transaction included.
+	log := newStatementLog(db.ex)
 	start := time.Now()
-	res, err := flywheel.BulkJobs(ctx, executorOf(session), spec)
+	res, err := flywheel.BulkJobs(ctx, log, spec)
 	end := time.Now()
 	if err != nil {
 		return run, bulkStatement{}, fmt.Errorf("loadtest: %s: %w", run.Name(), err)
@@ -250,8 +243,8 @@ func bulkStatements(recorded []recordedStatement) []bulkStatement {
 // statement each batch starts with: an apply's plain read, or a forced dry
 // run's read with its flags over the batch. The plain read and a batch's
 // locked re-read select the same columns; only the batch read has a LIMIT.
-// The columns are matched with or without a space after each comma, as GORM's
-// builder and a hand-written statement spell them.
+// The columns are matched with or without a space after each comma, so the
+// statement's spacing does not decide what counts as a batch read.
 func isBulkBatchRead(sql string) bool {
 	s := strings.ReplaceAll(sql, ", ", ",")
 	return strings.HasPrefix(s, "SELECT batch.*") ||
@@ -290,12 +283,12 @@ func percentile(spans []time.Duration, p float64) time.Duration {
 	return sorted[min(max(rank, 1), len(sorted))-1]
 }
 
-// explainBulkRead explains one batch read, its values rendered into it, with
+// explainBulkRead explains one batch read, its values inlined (inlineSQL), with
 // EXPLAIN (ANALYZE, BUFFERS). The read changes nothing, so it runs as it is.
-func explainBulkRead(ctx context.Context, db *gorm.DB, read bulkStatement) (ProgressExplainStatement, error) {
-	sql := db.Explain(read.sql, read.vars...)
-	var lines []string
-	if err := db.WithContext(ctx).Raw("EXPLAIN (ANALYZE, BUFFERS) " + sql).Scan(&lines).Error; err != nil {
+func explainBulkRead(ctx context.Context, db pgdb, read bulkStatement) (ProgressExplainStatement, error) {
+	sql := inlineSQL(read.sql, read.vars)
+	lines, err := explainLines(ctx, db.ex, sql)
+	if err != nil {
 		return ProgressExplainStatement{}, fmt.Errorf("loadtest: explain a bulk batch read: %w", err)
 	}
 	return ProgressExplainStatement{SQL: sql, Plan: lines}, nil
@@ -305,22 +298,22 @@ func explainBulkRead(ctx context.Context, db *gorm.DB, read bulkStatement) (Prog
 // job discarded, finalized a minute after it was created, due when it was; the
 // apply's entries truncated, and jobs vacuumed, so the next run starts from the
 // same table.
-func resetBulkCohort(ctx context.Context, db *gorm.DB, kind string) error {
-	if err := db.WithContext(ctx).Exec(`
+func resetBulkCohort(ctx context.Context, db pgdb, kind string) error {
+	if _, err := db.ex.Exec(ctx, `
 		UPDATE jobs SET state = 'discarded', finalized_at = created_at + interval '1 minute',
 		                scheduled_at = created_at, updated_at = created_at
-		WHERE kind = ?`, kind).Error; err != nil {
+		WHERE kind = $1`, kind); err != nil {
 		return fmt.Errorf("loadtest: reset the %s cohort: %w", kind, err)
 	}
-	if err := db.WithContext(ctx).Exec(`TRUNCATE job_audit`).Error; err != nil {
+	if _, err := db.ex.Exec(ctx, `TRUNCATE job_audit`); err != nil {
 		return fmt.Errorf("loadtest: truncate job_audit: %w", err)
 	}
 	return vacuumJobs(ctx, db)
 }
 
 // vacuumJobs vacuums and analyzes jobs, and settles the writes it made.
-func vacuumJobs(ctx context.Context, db *gorm.DB) error {
-	if err := db.WithContext(ctx).Exec(`VACUUM (ANALYZE) jobs`).Error; err != nil {
+func vacuumJobs(ctx context.Context, db pgdb) error {
+	if _, err := db.ex.Exec(ctx, `VACUUM (ANALYZE) jobs`); err != nil {
 		return fmt.Errorf("loadtest: vacuum jobs: %w", err)
 	}
 	settle(ctx, db)
@@ -340,16 +333,16 @@ func vacuumJobs(ctx context.Context, db *gorm.DB) error {
 // It is fixture, not a measured insert, so it goes through generate_series like
 // the explorer characterization's seed, in one transaction so setseed makes the
 // insert's random() reproducible.
-func seedBulkExplainJobs(ctx context.Context, db *gorm.DB, jobs int, end time.Time) error {
+func seedBulkExplainJobs(ctx context.Context, db pgdb, jobs int, end time.Time) error {
 	from := end.Add(-bulkExplainDays * 24 * time.Hour)
 	span := float64(bulkExplainDays * 24 * 3600)
 	small, large := bulkCohorts()[0], bulkCohorts()[1]
 	lastSeed := jobs - 1 // generate_series is inclusive
-	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec(`SELECT setseed(0.42)`).Error; err != nil {
+	err := pgx.BeginFunc(ctx, db.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT setseed(0.42)`); err != nil {
 			return err
 		}
-		return tx.Exec(`
+		_, err := tx.Exec(ctx, `
 			INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority, state, attempt,
 			                  max_attempts, scheduled_at, executor_class, tags, finalized_at)
 			SELECT substr(ms, 1, 8) || '-' || substr(ms, 9, 4) || '-7000-8000-' || lpad(to_hex(g), 12, '0'),
@@ -361,20 +354,21 @@ func seedBulkExplainJobs(ctx context.Context, db *gorm.DB, jobs int, end time.Ti
 			       CASE WHEN state IN ('succeeded', 'discarded') THEN at + interval '1 minute' END
 			FROM (
 			  SELECT g, at, qb, lpad(to_hex((extract(epoch FROM at) * 1000)::bigint), 12, '0') AS ms,
-			         CASE WHEN g % ? = 0 THEN ? WHEN g % ? = ? THEN ?
+			         CASE WHEN g % $1 = 0 THEN $2 WHEN g % $3 = $4 THEN $5
 			              ELSE (ARRAY['mail.send', 'report.build', 'sync.pull'])[(g % 3)::int + 1] END AS kind,
-			         CASE WHEN g % ? = 0 OR g % ? = ? THEN 'discarded'
+			         CASE WHEN g % $6 = 0 OR g % $7 = $8 THEN 'discarded'
 			              WHEN sb < 75 THEN 'succeeded' WHEN sb < 80 THEN 'discarded' WHEN sb < 90 THEN 'available'
 			              WHEN sb < 95 THEN 'retryable' ELSE 'running' END AS state
-			  FROM (SELECT g, ?::timestamptz + make_interval(secs => g::float8 * ? / ?) AS at,
+			  FROM (SELECT g, $9::timestamptz + make_interval(secs => g::float8 * $10 / $11) AS at,
 			               floor(random() * 100)::int AS sb, floor(random() * 100)::int AS qb
-			        FROM generate_series(0, ?) AS g) AS seed
+			        FROM generate_series(0, $12) AS g) AS seed
 			) AS s`,
 			// The large cohort takes g = 5 mod 10 and the small one g = 0 mod 100,
 			// so no job falls in both.
 			small.Every, small.Kind, large.Every, large.Every/2, large.Kind,
 			small.Every, large.Every, large.Every/2,
-			from, span, jobs, lastSeed).Error
+			from, span, jobs, lastSeed)
+		return err
 	})
 	if err != nil {
 		return fmt.Errorf("loadtest: seed bulk jobs: %w", err)

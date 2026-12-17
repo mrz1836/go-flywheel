@@ -28,10 +28,6 @@ var (
 	// two workers at once. It is the runtime's central guarantee, so it is a
 	// distinct sentinel: a caller must be able to tell it from any other failure.
 	ErrExactlyOnceViolated = errors.New("exactly-once violated: concurrent execution observed")
-	// ErrUnsupportedDialect reports a target that is not PostgreSQL. The harness
-	// is deliberately Postgres-only: the claim path it exists to measure is
-	// FOR UPDATE SKIP LOCKED, which has no SQLite equivalent.
-	ErrUnsupportedDialect = errors.New("unsupported dialect")
 	// ErrReplayReconvergence reports that a replayed cohort did not re-converge as
 	// required: succeeded work was re-run, or a job ran more times than its restored
 	// budget allowed. It is a distinct sentinel because it is the replay guarantee

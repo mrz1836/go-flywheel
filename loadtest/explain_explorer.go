@@ -11,8 +11,7 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
-	"github.com/mrz1836/go-foundation/models"
-	"gorm.io/gorm"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // Explorer-explain fixture shape: a month of jobs across twenty kinds, and one
@@ -63,7 +62,7 @@ type explorerShape struct {
 	// explorer marks a shape whose index is an explorer index, measured again
 	// without it.
 	explorer bool
-	call     func(ctx context.Context, db *gorm.DB) error
+	call     func(ctx context.Context, db flywheel.Executor) error
 }
 
 // ExplainExplorer seeds cfg.Jobs jobs server-side, installs the explorer index
@@ -89,9 +88,6 @@ func ExplainExplorer(ctx context.Context, cfg ExplainConfig) (ExplorerExplainRep
 		return report, fmt.Errorf("loadtest: open admin pool: %w", err)
 	}
 	defer closePool(admin)
-	if admin.Name() != "postgres" {
-		return report, fmt.Errorf("loadtest: target dialect is %q: %w", admin.Name(), ErrUnsupportedDialect)
-	}
 	schema := newSchemaName()
 	report.Schema = schema
 	if err = createSchema(ctx, admin, schema); err != nil {
@@ -99,8 +95,7 @@ func ExplainExplorer(ctx context.Context, cfg ExplainConfig) (ExplorerExplainRep
 	}
 	defer func() { _ = dropSchema(context.WithoutCancel(ctx), admin, schema) }()
 
-	// UTC, as ExplainStats explains: a captured statement carries its bound times
-	// as zone-less literals.
+	// UTC, as in ExplainStats: the zone of the seed and of every window bound.
 	db, err := openPool(withSearchPath(cfg.DSN, schema)+"&timezone=UTC", 4)
 	if err != nil {
 		return report, fmt.Errorf("loadtest: open work pool: %w", err)
@@ -120,12 +115,12 @@ func ExplainExplorer(ctx context.Context, cfg ExplainConfig) (ExplorerExplainRep
 		return report, err
 	}
 	for _, table := range []string{"jobs", "job_runs"} {
-		if err = db.WithContext(ctx).Exec(`VACUUM (ANALYZE) ` + table).Error; err != nil {
+		if _, err = db.ex.Exec(ctx, `VACUUM (ANALYZE) `+table); err != nil {
 			return report, fmt.Errorf("loadtest: vacuum %s: %w", table, err)
 		}
 	}
 	settle(ctx, db)
-	set, err := flywheel.ExplorerIndexSet(db.Name())
+	set, err := flywheel.ExplorerIndexSet(pgDialect)
 	if err != nil {
 		return report, fmt.Errorf("loadtest: explorer index set: %w", err)
 	}
@@ -140,7 +135,7 @@ func ExplainExplorer(ctx context.Context, cfg ExplainConfig) (ExplorerExplainRep
 	}
 
 	running := scalarString(ctx, db, `SELECT id FROM jobs WHERE state = 'running' ORDER BY id LIMIT 1`)
-	clockCtx := models.WithClock(ctx, models.NewFixedClock(end))
+	clockCtx := clock.WithClock(ctx, clock.NewFixedClock(end))
 	shapes := explorerShapes(end, running)
 	for _, sh := range shapes {
 		read, readErr := measureStatsRead(clockCtx, db, statsRead{name: sh.name, call: sh.call})
@@ -174,15 +169,15 @@ func ExplainExplorer(ctx context.Context, cfg ExplainConfig) (ExplorerExplainRep
 // setExplorerIndex drops or rebuilds one explorer index, then analyzes jobs, so
 // the planner plans the next measurement against the schema as it now stands,
 // and settles the writes it made.
-func setExplorerIndex(ctx context.Context, db *gorm.DB, idx flywheel.Index, present bool) error {
+func setExplorerIndex(ctx context.Context, db pgdb, idx flywheel.Index, present bool) error {
 	stmt := `DROP INDEX ` + idx.Name
 	if present {
 		stmt = idx.DDL
 	}
-	if err := db.WithContext(ctx).Exec(stmt).Error; err != nil {
+	if _, err := db.ex.Exec(ctx, stmt); err != nil {
 		return fmt.Errorf("loadtest: %s: %w", stmt, err)
 	}
-	if err := db.WithContext(ctx).Exec(`ANALYZE jobs`).Error; err != nil {
+	if _, err := db.ex.Exec(ctx, `ANALYZE jobs`); err != nil {
 		return fmt.Errorf("loadtest: analyze jobs: %w", err)
 	}
 	settle(ctx, db)
@@ -193,8 +188,8 @@ func setExplorerIndex(ctx context.Context, db *gorm.DB, idx flywheel.Index, pres
 // written before the next measurement rather than during it: a 1 ms read timed
 // while the checkpointer flushes a fresh 65 MB index measures the flush. It is
 // best effort, since CHECKPOINT needs a privilege a target may not grant.
-func settle(ctx context.Context, db *gorm.DB) {
-	_ = db.WithContext(ctx).Exec(`CHECKPOINT`).Error
+func settle(ctx context.Context, db pgdb) {
+	_, _ = db.ex.Exec(ctx, `CHECKPOINT`)
 }
 
 // explorerShapes lists the reads the characterization measures: each shape of the
@@ -202,15 +197,15 @@ func settle(ctx context.Context, db *gorm.DB) {
 // and a common value, the three capped counts, and one job in full. now is the
 // end of the seeded month; running is a running job's id.
 func explorerShapes(now time.Time, running string) []explorerShape {
-	page := func(q flywheel.JobQuery) func(ctx context.Context, db *gorm.DB) error {
-		return func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.QueryJobs(ctx, executorOf(db), q)
+	page := func(q flywheel.JobQuery) func(ctx context.Context, db flywheel.Executor) error {
+		return func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.QueryJobs(ctx, db, q)
 			return err
 		}
 	}
-	count := func(q flywheel.JobQuery) func(ctx context.Context, db *gorm.DB) error {
-		return func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.CountJobs(ctx, executorOf(db), q)
+	count := func(q flywheel.JobQuery) func(ctx context.Context, db flywheel.Executor) error {
+		return func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.CountJobs(ctx, db, q)
 			return err
 		}
 	}
@@ -253,8 +248,8 @@ func explorerShapes(now time.Time, running string) []explorerShape {
 		})},
 		{"CountJobs at the cap: 10,000 of one kind", "", false, count(flywheel.JobQuery{Kinds: []string{"kind-cap"}})},
 		{"CountJobs past the cap: every job", "", false, count(flywheel.JobQuery{})},
-		{"GetJob, a running job and its run", "", false, func(ctx context.Context, db *gorm.DB) error {
-			_, err := flywheel.GetJob(ctx, executorOf(db), running)
+		{"GetJob, a running job and its run", "", false, func(ctx context.Context, db flywheel.Executor) error {
+			_, err := flywheel.GetJob(ctx, db, running)
 			return err
 		}},
 	}
@@ -276,13 +271,13 @@ func explorerShapes(now time.Time, running string) []explorerShape {
 //
 // It is fixture, not a measured insert, so it goes through generate_series like
 // the stats characterization's seed. setseed makes random() reproducible.
-func seedExplorerJobs(ctx context.Context, db *gorm.DB, jobs int, end time.Time) error {
+func seedExplorerJobs(ctx context.Context, db pgdb, jobs int, end time.Time) error {
 	from := end.Add(-explorerExplainDays * 24 * time.Hour)
 	span := float64(explorerExplainDays * 24 * 3600)
 	step := max(jobs/explorerCapKindJobs, 1)
 	lastSeed := jobs - 1 // generate_series is inclusive
 	exec := func(what, sql string, args ...any) error {
-		if err := db.WithContext(ctx).Exec(sql, args...).Error; err != nil {
+		if _, err := db.ex.Exec(ctx, sql, args...); err != nil {
 			return fmt.Errorf("loadtest: seed %s: %w", what, err)
 		}
 		return nil
@@ -293,13 +288,13 @@ func seedExplorerJobs(ctx context.Context, db *gorm.DB, jobs int, end time.Time)
 	if err := exec("plan", `
 		CREATE TEMP TABLE explorer_seed AS
 		SELECT g,
-		       ?::timestamptz + make_interval(secs => g::float8 * ? / ?) AS at,
+		       $1::timestamptz + make_interval(secs => g::float8 * $2 / $3) AS at,
 		       floor(random() * 100)::int AS sb,
-		       floor(random() * ?)::int AS kb,
+		       floor(random() * $4)::int AS kb,
 		       floor(random() * 100)::int AS qb,
 		       floor(random() * 1000)::int AS tb,
 		       floor(random() * 100)::int AS pb
-		FROM generate_series(0, ?) AS g`,
+		FROM generate_series(0, $5) AS g`,
 		from, span, jobs, explorerExplainKinds, lastSeed); err != nil {
 		return err
 	}
@@ -308,16 +303,16 @@ func seedExplorerJobs(ctx context.Context, db *gorm.DB, jobs int, end time.Time)
 		                  max_attempts, scheduled_at, executor_class, tags, parent_job_id, finalized_at)
 		SELECT substr(ms, 1, 8) || '-' || substr(ms, 9, 4) || '-7000-8000-' || lpad(to_hex(g), 12, '0'),
 		       at, at, '{}'::jsonb,
-		       CASE WHEN g % ? = 0 AND g / ? < ? THEN 'kind-cap'
-		            WHEN g < ? AND kb = 0 THEN 'kind-retired' ELSE 'kind-' || kb END,
+		       CASE WHEN g % $1 = 0 AND g / $2 < $3 THEN 'kind-cap'
+		            WHEN g < $4 AND kb = 0 THEN 'kind-retired' ELSE 'kind-' || kb END,
 		       CASE WHEN qb < 69 THEN 'default' WHEN qb < 99 THEN 'bulk' ELSE 'urgent' END,
 		       jsonb_build_object('n', g), 100, state,
 		       CASE WHEN state IN ('available', 'paused') THEN 0 ELSE 1 END, 25,
-		       CASE WHEN sb BETWEEN 81 AND 86 THEN ?::timestamptz + make_interval(secs => g % 86400)
+		       CASE WHEN sb BETWEEN 81 AND 86 THEN $5::timestamptz + make_interval(secs => g % 86400)
 		            WHEN state = 'retryable' THEN at + interval '1 minute' ELSE at END,
 		       '',
 		       CASE WHEN tb < 100 THEN jsonb_build_array('common', 'tag-' || tb) ELSE '[]'::jsonb END,
-		       CASE WHEN pb < 5 THEN 'parent-' || (g % ?) END,
+		       CASE WHEN pb < 5 THEN 'parent-' || (g % $6) END,
 		       CASE WHEN state IN ('succeeded', 'discarded', 'cancelled') THEN at + interval '1 minute' END
 		FROM (SELECT *, lpad(to_hex((extract(epoch FROM at) * 1000)::bigint), 12, '0') AS ms,
 		             CASE WHEN sb < 60 THEN 'succeeded' WHEN sb < 70 THEN 'discarded' WHEN sb < 75 THEN 'cancelled'
@@ -396,8 +391,8 @@ func (r ExplorerExplainReport) Text() string {
 	}
 	b.WriteString("\n")
 	b.WriteString(
-		"\nEvery statement was captured from the flywheel call named above it at the connection pool, where it\n" +
-			"leaves for the database, and explained verbatim with EXPLAIN (ANALYZE, BUFFERS), after VACUUM\n" +
+		"\nEvery statement was captured from the flywheel call named above it where it leaves the runtime\n" +
+			"for the database, and explained verbatim with EXPLAIN (ANALYZE, BUFFERS), after VACUUM\n" +
 			"(ANALYZE). Latency is the wall time of the whole call as the median of 7 after a warm-up. \"with\" is\n" +
 			"measured with all four explorer indexes installed; \"without\" drops the one the shape is meant for,\n" +
 			"analyzes jobs, measures, and rebuilds it. A page is QueryJobs' default 50 items; access is the index\n" +
