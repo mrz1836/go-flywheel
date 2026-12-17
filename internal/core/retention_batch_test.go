@@ -10,7 +10,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm/logger"
 )
 
 // seedTerminalJobs writes n succeeded jobs finalized at finalizedAt, each with a
@@ -20,18 +19,18 @@ func seedTerminalJobs(t testing.TB, db Executor, n int, finalizedAt time.Time) {
 	t.Helper()
 	for i := range n {
 		id := fmt.Sprintf("terminal-%04d", i)
-		require.NoError(t, gormOf(db).Create(&jobRow{
+		require.NoError(t, createJob(context.Background(), db, &jobRow{
 			ID: id, CreatedAt: finalizedAt, UpdatedAt: finalizedAt,
 			Kind: "retention.batch", Queue: "default", Args: []byte(`{}`),
 			Priority: 100, State: string(StateSucceeded), Attempt: 1, MaxAttempts: 25,
 			ScheduledAt: finalizedAt, FinalizedAt: &finalizedAt,
 			Tags: []byte(`[]`), Metadata: []byte(`{}`),
-		}).Error)
-		require.NoError(t, gormOf(db).Create(&jobRunRow{
+		}))
+		require.NoError(t, createRun(context.Background(), db, &jobRunRow{
 			ID: "trun-" + id, JobID: id, Attempt: 1, ExecutorClass: "local",
 			ExecutorID: "exec-1", StartedAt: finalizedAt, FinishedAt: &finalizedAt,
 			Outcome: string(OutcomeSuccess), CreatedAt: finalizedAt,
-		}).Error)
+		}))
 	}
 }
 
@@ -45,7 +44,7 @@ func TestDeleteFinishedJobsReportsTheTotalAcrossBatches(t *testing.T) {
 	seedTerminalJobs(t, db, 250, old)
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 40},
+		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 40},
 	)
 	require.NoError(t, err)
 
@@ -64,7 +63,7 @@ func TestDeleteFinishedJobsHonorsTheBatchCeiling(t *testing.T) {
 	seedTerminalJobs(t, db, 100, old)
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 10, MaxBatches: 3},
+		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 10, MaxBatches: 3},
 	)
 	require.NoError(t, err)
 
@@ -85,7 +84,7 @@ func TestDeleteFinishedJobsResumesWhereTheCeilingStoppedIt(t *testing.T) {
 	total := int64(0)
 	for range 5 {
 		n, err := DeleteFinishedJobsWithOptions(
-			context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 10, MaxBatches: 1},
+			context.Background(), db, time.Now(), RetentionOpts{BatchSize: 10, MaxBatches: 1},
 		)
 		require.NoError(t, err)
 		total += n
@@ -105,16 +104,16 @@ func TestDeleteFinishedJobsLeavesJobsInsideTheWindow(t *testing.T) {
 	seedTerminalJobs(t, db, 10, now.Add(-90*24*time.Hour))
 
 	recent := now.Add(-time.Minute)
-	require.NoError(t, gormOf(db).Create(&jobRow{
+	require.NoError(t, createJob(context.Background(), db, &jobRow{
 		ID: "recent", CreatedAt: recent, UpdatedAt: recent,
 		Kind: "retention.batch", Queue: "default", Args: []byte(`{}`),
 		Priority: 100, State: string(StateSucceeded), Attempt: 1, MaxAttempts: 25,
 		ScheduledAt: recent, FinalizedAt: &recent,
 		Tags: []byte(`[]`), Metadata: []byte(`{}`),
-	}).Error)
+	}))
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), execOf(db), now.Add(-time.Hour), RetentionOpts{BatchSize: 3},
+		context.Background(), db, now.Add(-time.Hour), RetentionOpts{BatchSize: 3},
 	)
 	require.NoError(t, err)
 
@@ -133,7 +132,7 @@ func TestDeleteFinishedJobsLeavesNonTerminalJobsAlone(t *testing.T) {
 	seedExpiredLeases(t, db, 3, time.Now().UTC())
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 2},
+		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 2},
 	)
 	require.NoError(t, err)
 
@@ -167,7 +166,7 @@ func TestDeleteFinishedJobsCancelledReportsPartialProgress(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	deleted, err := DeleteFinishedJobsWithOptions(ctx, execOf(db), time.Now(), RetentionOpts{BatchSize: 10})
+	deleted, err := DeleteFinishedJobsWithOptions(ctx, db, time.Now(), RetentionOpts{BatchSize: 10})
 
 	require.ErrorIs(t, err, context.Canceled, "a cancelled pass wraps the context error")
 	assert.EqualValues(t, 0, deleted)
@@ -175,25 +174,15 @@ func TestDeleteFinishedJobsCancelledReportsPartialProgress(t *testing.T) {
 	assert.EqualValues(t, 40, countRows(t, db, "jobs WHERE deleted_at IS NULL"), "nothing was touched")
 }
 
-// stmtRecorder captures every statement it is shown, in order: as a GORM
-// logger, every statement GORM sends, or, installed on a connection pool
-// (recordPool), every statement sent through it, however it was built.
+// stmtRecorder captures every statement it is shown, in order: installed on a
+// connection pool (recordPool), every statement sent through it, however it
+// was built.
 //
 // The statements are built inside unexported code, so there is nothing to
 // import and a copy kept here would drift.
 type stmtRecorder struct {
 	mu   sync.Mutex
 	sqls []string
-}
-
-func (r *stmtRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
-func (r *stmtRecorder) Info(context.Context, string, ...any)     {}
-func (r *stmtRecorder) Warn(context.Context, string, ...any)     {}
-func (r *stmtRecorder) Error(context.Context, string, ...any)    {}
-
-func (r *stmtRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
-	sql, _ := fc()
-	r.record(sql)
 }
 
 // record keeps one statement.
@@ -256,7 +245,7 @@ func TestDeleteFinishedJobsDeletesRunsBeforeJobsInEveryBatch(t *testing.T) {
 	rec.recordPool(t, db)
 
 	deleted, err := DeleteFinishedJobsWithOptions(
-		context.Background(), execOf(db), time.Now(), RetentionOpts{BatchSize: 10},
+		context.Background(), db, time.Now(), RetentionOpts{BatchSize: 10},
 	)
 	require.NoError(t, err)
 	require.EqualValues(t, 25, deleted)

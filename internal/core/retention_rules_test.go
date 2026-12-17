@@ -35,7 +35,7 @@ func seedAged(t testing.TB, db Executor, id, kind string, state JobState, age ti
 // opts, and returns how many jobs it deleted.
 func pruneAt(t *testing.T, db Executor, opts RetentionOpts) int64 {
 	t.Helper()
-	n, err := DeleteFinishedJobsWithOptions(fixedClockCtx(retentionNow), execOf(db), retentionNow.Add(-30*retentionDay), opts)
+	n, err := DeleteFinishedJobsWithOptions(fixedClockCtx(retentionNow), db, retentionNow.Add(-30*retentionDay), opts)
 	require.NoError(t, err)
 	return n
 }
@@ -170,7 +170,7 @@ func TestRetentionRulesAreValidatedBeforeAnyDelete(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			seedAged(t, db, "old", "k", StateSucceeded, 100*retentionDay)
-			n, err := DeleteFinishedJobsWithOptions(fixedClockCtx(retentionNow), execOf(db),
+			n, err := DeleteFinishedJobsWithOptions(fixedClockCtx(retentionNow), db,
 				retentionNow.Add(-30*retentionDay), RetentionOpts{Rules: tc.rules})
 			var verr *ValidationError
 			require.ErrorAs(t, err, &verr)
@@ -186,10 +186,9 @@ func TestRetentionRulesAreValidatedBeforeAnyDelete(t *testing.T) {
 func writeStatsWatermark(t *testing.T, db Executor, to time.Time) {
 	t.Helper()
 	from := to.Add(-365 * retentionDay).Unix()
-	require.NoError(t, gormOf(db).Create(&jobStatsProgressRow{
-		ID: statsProgressID, CoveredFromUnix: from, CoveredToUnix: to.Unix(), RetainFromUnix: from,
-		Version: 1, UpdatedAt: retentionNow,
-	}).Error)
+	mustExec(t, db, `INSERT INTO job_stats_progress (id, covered_from_unix, covered_to_unix, retain_from_unix, `+
+		`version, updated_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+		statsProgressID, from, to.Unix(), from, int64(1), retentionNow)
 }
 
 // TestTheStatsHoldCapsEveryRuleCutoff proves the stats-rollup hold binds every
@@ -222,7 +221,7 @@ func TestNewSchedulerRefusesBadRetentionRules(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	build := func(cfg SchedulerConfig) error {
-		cfg.DB, cfg.Client, cfg.Driver = execOf(db), NewClient(execOf(db)), NewSQLiteDriver(execOf(db))
+		cfg.DB, cfg.Client, cfg.Driver = db, NewClient(db), NewSQLiteDriver(db)
 		_, err := NewSchedulerWithConfig(cfg)
 		return err
 	}
@@ -265,7 +264,7 @@ func TestSchedulerPrunesByRetentionRule(t *testing.T) {
 	seedAged(t, db, "discarded-40d", "k", StateDiscarded, 40*retentionDay)
 	seedAged(t, db, "discarded-100d", "k", StateDiscarded, 100*retentionDay)
 	s := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), RetentionMaxAge: 30 * retentionDay,
+		DB: db, Client: NewClient(db), RetentionMaxAge: 30 * retentionDay,
 		RetentionRules: []RetentionRule{{State: StateDiscarded, MaxAge: 90 * retentionDay}},
 	})
 

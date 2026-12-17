@@ -25,14 +25,14 @@ func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*testDB, Driver), 
 		t.Helper()
 		db, d := open(t)
 		if hostKey {
-			require.NoError(t, gormOf(db).Exec(`ALTER TABLE job_run_logs
-				ADD CONSTRAINT fk_job_run_logs_run FOREIGN KEY (run_id) REFERENCES job_runs(id)`).Error)
+			mustExec(t, db, `ALTER TABLE job_run_logs
+				ADD CONSTRAINT fk_job_run_logs_run FOREIGN KEY (run_id) REFERENCES job_runs(id)`)
 		}
 		ctx := context.Background()
 		var err error
-		gone, err = Insert(ctx, NewClient(execOf(db)), runLogArgs{V: "gone"}, InsertOpts{})
+		gone, err = Insert(ctx, NewClient(db), runLogArgs{V: "gone"}, InsertOpts{})
 		require.NoError(t, err)
-		kept, err = Insert(ctx, NewClient(execOf(db)), runLogArgs{V: "kept"}, InsertOpts{})
+		kept, err = Insert(ctx, NewClient(db), runLogArgs{V: "kept"}, InsertOpts{})
 		require.NoError(t, err)
 		require.NoError(t, runLogRunner(t, db, d, logging(func(l *slog.Logger) {
 			l.Info("one")
@@ -45,7 +45,7 @@ func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*testDB, Driver), 
 	assertPruned := func(t *testing.T, db Executor, gone, kept string) {
 		t.Helper()
 		var jobs int64
-		require.NoError(t, gormOf(db).Unscoped().Model(&jobRow{}).Where("id = ?", gone).Count(&jobs).Error)
+		require.NoError(t, db.QueryRow(context.Background(), `SELECT count(*) FROM jobs WHERE id = $1`, gone).Scan(&jobs))
 		assert.Zero(t, jobs, "the job is deleted")
 		assert.Zero(t, runLogCount(t, db, gone), "and its lines with it")
 		assert.EqualValues(t, 2, runLogCount(t, db, kept), "the other job keeps its lines")
@@ -55,9 +55,9 @@ func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*testDB, Driver), 
 		t.Parallel()
 		db, gone, kept := seed(t)
 		now := time.Now()
-		require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", gone).
-			Update("finalized_at", now.Add(-40*24*time.Hour)).Error)
-		n, err := DeleteFinishedJobs(context.Background(), execOf(db), now.Add(-30*24*time.Hour))
+		mustExec(t, db, `UPDATE jobs SET finalized_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`,
+			now.Add(-40*24*time.Hour), time.Now(), gone)
+		n, err := DeleteFinishedJobs(context.Background(), db, now.Add(-30*24*time.Hour))
 		require.NoError(t, err)
 		assert.EqualValues(t, 1, n)
 		assertPruned(t, db, gone, kept)
@@ -66,14 +66,14 @@ func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*testDB, Driver), 
 	t.Run("DeleteJob", func(t *testing.T) {
 		t.Parallel()
 		db, gone, kept := seed(t)
-		require.NoError(t, DeleteJob(context.Background(), execOf(db), gone))
+		require.NoError(t, DeleteJob(context.Background(), db, gone))
 		assertPruned(t, db, gone, kept)
 	})
 
 	t.Run("a bulk delete", func(t *testing.T) {
 		t.Parallel()
 		db, gone, kept := seed(t)
-		_, err := BulkJobs(context.Background(), execOf(db), BulkSpec{IDs: []string{gone}, Action: BulkDelete})
+		_, err := BulkJobs(context.Background(), db, BulkSpec{IDs: []string{gone}, Action: BulkDelete})
 		require.NoError(t, err)
 		assertPruned(t, db, gone, kept)
 	})
@@ -83,7 +83,7 @@ func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*testDB, Driver), 
 func runLogCount(t *testing.T, db Executor, jobID string) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, gormOf(db).Model(&jobRunLogRow{}).Where("job_id = ?", jobID).Count(&n).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT count(*) FROM job_run_logs WHERE job_id = $1`, jobID).Scan(&n))
 	return n
 }
 
@@ -93,6 +93,6 @@ func TestRunLogsArePrunedWithTheirRuns(t *testing.T) {
 	runLogsPruneSuite(t, func(t *testing.T) (*testDB, Driver) {
 		t.Helper()
 		db := newDB(t)
-		return db, NewSQLiteDriver(execOf(db))
+		return db, NewSQLiteDriver(db)
 	}, false)
 }

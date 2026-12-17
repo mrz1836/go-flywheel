@@ -37,10 +37,29 @@ func periodicClock() time.Time {
 }
 
 // periodicColumnsBySlug reads every column of slug's job_periodics row by name.
+// It reads the row on db's database/sql pool, which names a result's columns.
 func periodicColumnsBySlug(t *testing.T, db Executor, slug string) map[string]any {
 	t.Helper()
-	row := map[string]any{}
-	require.NoError(t, gormOf(db).Table("job_periodics").Where("slug = ?", slug).Take(&row).Error)
+	query := `SELECT * FROM job_periodics WHERE slug = $1 LIMIT 1`
+	if dialectOf(db) == DialectSQLite {
+		query = rebindQuestion(query)
+	}
+	rows, err := sqlDBOf(t, db).QueryContext(context.Background(), query, slug)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	require.True(t, rows.Next(), "slug %s has a row", slug)
+	cols, err := rows.Columns()
+	require.NoError(t, err)
+	vals := make([]any, len(cols))
+	dest := make([]any, len(cols))
+	for i := range vals {
+		dest[i] = &vals[i]
+	}
+	require.NoError(t, rows.Scan(dest...))
+	row := make(map[string]any, len(cols))
+	for i, col := range cols {
+		row[col] = vals[i]
+	}
 	return row
 }
 
@@ -48,14 +67,14 @@ func periodicColumnsBySlug(t *testing.T, db Executor, slug string) map[string]an
 func periodicRowCount(t *testing.T, db Executor, slug string) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, gormOf(db).Raw(`SELECT count(*) FROM job_periodics WHERE slug = ?`, slug).Scan(&n).Error)
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT count(*) FROM job_periodics WHERE slug = $1`, slug).Scan(&n))
 	return n
 }
 
 // setNextRunAt moves slug's cursor to at directly, as an operator's edit would.
 func setNextRunAt(t *testing.T, db Executor, slug string, at time.Time) {
 	t.Helper()
-	require.NoError(t, gormOf(db).Exec(`UPDATE job_periodics SET next_run_at = ? WHERE slug = ?`, at, slug).Error)
+	mustExec(t, db, `UPDATE job_periodics SET next_run_at = $1 WHERE slug = $2`, at, slug)
 }
 
 // concurrentDB is a database two schedulers can write at once: open's, or on
@@ -64,7 +83,7 @@ func setNextRunAt(t *testing.T, db Executor, slug string, at time.Time) {
 func concurrentDB(t *testing.T, open dbOpener) *testDB {
 	t.Helper()
 	db := open(t)
-	if gormOf(db).Name() == "sqlite" {
+	if dialectOf(db) == DialectSQLite {
 		return newWALFileDB(t)
 	}
 	return db
@@ -76,15 +95,15 @@ func concurrentDB(t *testing.T, open dbOpener) *testDB {
 // transaction it is not isolated from.
 func refuseUpdatesOf(t *testing.T, db Executor, slug string) {
 	t.Helper()
-	if gormOf(db).Name() == "sqlite" {
-		require.NoError(t, gormOf(db).Exec(`CREATE TRIGGER refuse_periodic_update BEFORE UPDATE ON job_periodics `+
-			`WHEN OLD.slug = '`+slug+`' BEGIN SELECT RAISE(ABORT, 'refused'); END`).Error)
+	if dialectOf(db) == DialectSQLite {
+		mustExec(t, db, `CREATE TRIGGER refuse_periodic_update BEFORE UPDATE ON job_periodics `+
+			`WHEN OLD.slug = '`+slug+`' BEGIN SELECT RAISE(ABORT, 'refused'); END`)
 		return
 	}
-	require.NoError(t, gormOf(db).Exec(`CREATE FUNCTION refuse_periodic_update() RETURNS trigger LANGUAGE plpgsql `+
-		`AS 'BEGIN RAISE EXCEPTION ''refused''; END'`).Error)
-	require.NoError(t, gormOf(db).Exec(`CREATE TRIGGER refuse_periodic_update BEFORE UPDATE ON job_periodics FOR EACH ROW `+
-		`WHEN (OLD.slug = '`+slug+`') EXECUTE FUNCTION refuse_periodic_update()`).Error)
+	mustExec(t, db, `CREATE FUNCTION refuse_periodic_update() RETURNS trigger LANGUAGE plpgsql `+
+		`AS 'BEGIN RAISE EXCEPTION ''refused''; END'`)
+	mustExec(t, db, `CREATE TRIGGER refuse_periodic_update BEFORE UPDATE ON job_periodics FOR EACH ROW `+
+		`WHEN (OLD.slug = '`+slug+`') EXECUTE FUNCTION refuse_periodic_update()`)
 }
 
 // bareWelcomeWorker is describedWorker's kind as a release that declares
@@ -118,7 +137,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		now := periodicClock()
 		ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 		spec := PeriodicSpec{Slug: "sql.defaults", Kind: "sql.kind", Every: time.Minute, Active: true}
-		require.NoError(t, UpsertPeriodic(ctx, execOf(db), spec))
+		require.NoError(t, UpsertPeriodic(ctx, db, spec))
 
 		row := mustPeriodic(t, db, spec.Slug)
 		assert.NotEmpty(t, row.ID)
@@ -142,14 +161,14 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		ref, err := periodicRow(PeriodicSpec{Slug: "sql.reference", Kind: spec.Kind, Every: spec.Every, Active: true},
 			PeriodicUpserted, now)
 		require.NoError(t, err)
-		require.NoError(t, gormOf(db).WithContext(ctx).Create(&ref).Error)
+		require.NoError(t, createPeriodic(ctx, db, &ref))
 		got, want := periodicColumnsBySlug(t, db, spec.Slug), periodicColumnsBySlug(t, db, "sql.reference")
 		require.Len(t, got, len(want))
 		for col, w := range want {
 			if col == "id" || col == "slug" {
 				continue
 			}
-			assert.Equal(t, w, got[col], "column %s is what GORM's insert of the row writes", col)
+			assert.Equal(t, w, got[col], "column %s is what a whole-row insert of the row writes", col)
 		}
 	})
 
@@ -158,21 +177,20 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		now := periodicClock()
 		ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
-		require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "sql.off", Kind: "sql.kind", Every: time.Minute}))
+		require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "sql.off", Kind: "sql.kind", Every: time.Minute}))
 		assert.False(t, periodicIsActive(t, db, "sql.off"), "a false flag is written, not the column's default")
 
 		sixty := 60
 		hooked := jobPeriodicRow{Slug: "sql.no-flag", Kind: "sql.kind", NextRunAt: now, IntervalSeconds: &sixty}
-		require.NoError(t, gormOf(db).WithContext(ctx).Create(&hooked).Error)
-		assert.True(t, periodicIsActive(t, db, "sql.no-flag"), "GORM's insert of a nil flag writes true")
+		require.NoError(t, createPeriodic(ctx, db, &hooked))
+		assert.True(t, periodicIsActive(t, db, "sql.no-flag"), "a whole-row insert of a nil flag writes true")
 
-		ex := execOf(db)
-		_, inserted, err := insertPeriodicRow(ctx, ex,
+		_, inserted, err := insertPeriodicRow(ctx, db,
 			jobPeriodicRow{Slug: "sql.plain-no-flag", Kind: "sql.kind", NextRunAt: now, IntervalSeconds: &sixty})
 		require.NoError(t, err)
 		require.True(t, inserted)
 		assert.True(t, periodicIsActive(t, db, "sql.plain-no-flag"), "the plain insert of a nil flag writes true")
-		_, inserted, err = insertPeriodicRow(ctx, ex, jobPeriodicRow{
+		_, inserted, err = insertPeriodicRow(ctx, db, jobPeriodicRow{
 			Slug: "sql.plain-off", Kind: "sql.kind", NextRunAt: now, IntervalSeconds: &sixty, IsActive: new(false),
 		})
 		require.NoError(t, err)
@@ -189,7 +207,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 			{Slug: "sql.both", Kind: "sql.kind", Cron: "* * * * *", Every: time.Minute, Active: true},
 			{Slug: "sql.neither", Kind: "sql.kind", Active: true},
 		} {
-			require.ErrorIs(t, UpsertPeriodic(ctx, execOf(db), spec), ErrValidation, spec.Slug)
+			require.ErrorIs(t, UpsertPeriodic(ctx, db, spec), ErrValidation, spec.Slug)
 			assert.Zero(t, periodicRowCount(t, db, spec.Slug), spec.Slug)
 		}
 
@@ -207,7 +225,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		} {
 			row := valid
 			tc.edit(&row)
-			err := gormOf(db).WithContext(ctx).Create(&row).Error
+			err := createPeriodic(ctx, db, &row)
 			var verr *ValidationError
 			require.ErrorAs(t, err, &verr, tc.field)
 			assert.Equal(t, tc.field, verr.Field)
@@ -221,18 +239,18 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		t0 := periodicClock()
 		at := pauseClock(t0)
 		spec := PeriodicSpec{Slug: "sql.upsert", Kind: "sql.one", Every: time.Minute, Active: true}
-		require.NoError(t, UpsertPeriodic(at(0), execOf(db), spec))
+		require.NoError(t, UpsertPeriodic(at(0), db, spec))
 		n, err := tickingScheduler(t, db).Tick(at(time.Minute))
 		require.NoError(t, err)
 		require.Equal(t, 1, n)
-		require.NoError(t, PausePeriodic(WithActor(at(70*time.Second), scheduleOperator), execOf(db), spec.Slug))
+		require.NoError(t, PausePeriodic(WithActor(at(70*time.Second), scheduleOperator), db, spec.Slug))
 		before := mustPeriodic(t, db, spec.Slug)
 		require.NotNil(t, before.PausedAt)
 		require.Len(t, decodeFires(before.RecentJobs), 1)
 
 		changed := spec
 		changed.Kind, changed.Queue, changed.ArgsTemplate = "sql.two", "other", []byte(`{"v":2}`)
-		require.NoError(t, UpsertPeriodic(at(90*time.Second), execOf(db), changed))
+		require.NoError(t, UpsertPeriodic(at(90*time.Second), db, changed))
 		after := mustPeriodic(t, db, spec.Slug)
 		assert.Equal(t, before.ID, after.ID, "the row is updated in place")
 		assert.Equal(t, "sql.two", after.Kind)
@@ -249,14 +267,14 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		assertSameInstant(t, *before.LastEnqueuedAt, *after.LastEnqueuedAt, "last_enqueued_at")
 
 		changed.Every = 2 * time.Minute
-		require.NoError(t, UpsertPeriodic(at(100*time.Second), execOf(db), changed))
+		require.NoError(t, UpsertPeriodic(at(100*time.Second), db, changed))
 		after = mustPeriodic(t, db, spec.Slug)
 		require.NotNil(t, after.IntervalSeconds)
 		assert.Equal(t, 120, *after.IntervalSeconds)
 		assertSameInstant(t, t0.Add(100*time.Second+2*time.Minute), after.NextRunAt, "a new interval restarts from now")
 
 		changed.Every, changed.Cron = 0, "0 * * * *"
-		require.NoError(t, UpsertPeriodic(at(110*time.Second), execOf(db), changed))
+		require.NoError(t, UpsertPeriodic(at(110*time.Second), db, changed))
 		after = mustPeriodic(t, db, spec.Slug)
 		assert.Nil(t, after.IntervalSeconds)
 		require.NotNil(t, after.CronExpr)
@@ -266,7 +284,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		next := hourly.Next(t0.Add(110 * time.Second))
 		assertSameInstant(t, next, after.NextRunAt, "a cron takes its next match after now")
 
-		views, err := ListPeriodics(context.Background(), execOf(db))
+		views, err := ListPeriodics(context.Background(), db)
 		require.NoError(t, err)
 		assert.Len(t, views, 1)
 	})
@@ -281,9 +299,9 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 			{Slug: "sql.inactive", Kind: "sql.inactive", Every: time.Minute},
 			{Slug: "sql.paused", Kind: "sql.paused", Every: time.Minute, Active: true},
 		} {
-			require.NoError(t, UpsertPeriodic(at(0), execOf(db), spec))
+			require.NoError(t, UpsertPeriodic(at(0), db, spec))
 		}
-		require.NoError(t, PausePeriodic(at(0), execOf(db), "sql.paused"))
+		require.NoError(t, PausePeriodic(at(0), db, "sql.paused"))
 
 		n, err := tickingScheduler(t, db).Tick(at(time.Minute))
 		require.NoError(t, err)
@@ -303,7 +321,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		t0 := periodicClock()
 		at := pauseClock(t0)
 		slug := "sql.collide"
-		require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: slug, Kind: "sql.kind", Every: time.Minute, Active: true}))
+		require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: slug, Kind: "sql.kind", Every: time.Minute, Active: true}))
 		s := tickingScheduler(t, db)
 		n, err := s.Tick(at(time.Minute))
 		require.NoError(t, err)
@@ -329,7 +347,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		t0 := periodicClock()
 		at := pauseClock(t0)
 		slug := "sql.race"
-		require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: slug, Kind: "sql.race", Every: time.Minute, Active: true}))
+		require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: slug, Kind: "sql.race", Every: time.Minute, Active: true}))
 		schedulers := []*Scheduler{tickingScheduler(t, db), tickingScheduler(t, db)}
 		ctx := at(3*time.Minute + 30*time.Second)
 
@@ -371,7 +389,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		t0 := periodicClock()
 		at := pauseClock(t0)
 		slug := "sql.history"
-		require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: slug, Kind: "sql.kind", Every: time.Minute, Active: true}))
+		require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: slug, Kind: "sql.kind", Every: time.Minute, Active: true}))
 		n, err := tickingScheduler(t, db).Tick(at(3 * time.Minute))
 		require.NoError(t, err)
 		require.Equal(t, 3, n)
@@ -385,15 +403,15 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 			finished time.Time
 		}{1: {OutcomeError, failedAt}, 2: {OutcomeSuccess, succeededAt}} {
 			finished := run.finished
-			require.NoError(t, gormOf(db).Create(&jobRunRow{
+			require.NoError(t, createRun(context.Background(), db, &jobRunRow{
 				JobID: ran, Attempt: attempt, ExecutorID: "exec-1", Outcome: string(run.outcome),
 				StartedAt: finished.Add(-time.Second), FinishedAt: &finished,
-			}).Error)
+			}))
 		}
-		require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", ran).
-			Updates(map[string]any{"state": string(StateSucceeded), "attempt": 2}).Error)
+		mustExec(t, db, `UPDATE jobs SET attempt = $1, state = $2, updated_at = $3 WHERE id = $4 AND deleted_at IS NULL`,
+			2, string(StateSucceeded), time.Now(), ran)
 		softDeleteJob(t, db, ran)
-		require.NoError(t, gormOf(db).Unscoped().Where("id = ?", gone).Delete(&jobRow{}).Error)
+		mustExec(t, db, `DELETE FROM jobs WHERE id = $1`, gone)
 
 		history := mustHistory(t, db, slug)
 		require.Len(t, history, 3)
@@ -417,9 +435,9 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		ctx := clockCtx(context.Background(), clock.NewFixedClock(periodicClock()))
 		for _, slug := range []string{"sql.c", "sql.a", "sql.b"} {
-			require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: slug, Kind: "sql.kind", Every: time.Minute, Active: true}))
+			require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: slug, Kind: "sql.kind", Every: time.Minute, Active: true}))
 		}
-		views, err := ListPeriodics(ctx, execOf(db))
+		views, err := ListPeriodics(ctx, db)
 		require.NoError(t, err)
 		slugs := make([]string, len(views))
 		for i, v := range views {
@@ -427,9 +445,9 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		}
 		assert.Equal(t, []string{"sql.a", "sql.b", "sql.c"}, slugs)
 
-		require.NoError(t, PublishKinds(ctx, execOf(db), registryOf(func(r *Registry) { Register(r, plainWorker{}) })))
-		require.NoError(t, PublishKinds(ctx, execOf(db), registryOf(func(r *Registry) { Register(r, describedWorker{}) })))
-		records, err := ListKinds(ctx, execOf(db))
+		require.NoError(t, PublishKinds(ctx, db, registryOf(func(r *Registry) { Register(r, plainWorker{}) })))
+		require.NoError(t, PublishKinds(ctx, db, registryOf(func(r *Registry) { Register(r, describedWorker{}) })))
+		records, err := ListKinds(ctx, db)
 		require.NoError(t, err)
 		require.Len(t, records, 2)
 		assert.Equal(t, "mail.welcome", records[0].Kind, "sorted by kind, not by when it was published")
@@ -441,14 +459,14 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		at := pauseClock(periodicClock())
 		slug := "sql.delete"
-		require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: slug, Kind: "sql.kind", Every: time.Minute, Active: true}))
-		require.NoError(t, DeletePeriodic(at(time.Minute), execOf(db), slug))
+		require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: slug, Kind: "sql.kind", Every: time.Minute, Active: true}))
+		require.NoError(t, DeletePeriodic(at(time.Minute), db, slug))
 		assert.Zero(t, periodicRowCount(t, db, slug), "the row is gone, not marked")
 		rows := auditRows(t, db, slug)
 		require.Len(t, rows, 1)
 		assert.Equal(t, string(AuditDeleted), rows[0].Action)
 
-		require.ErrorIs(t, DeletePeriodic(at(2*time.Minute), execOf(db), slug), ErrPeriodicNotFound)
+		require.ErrorIs(t, DeletePeriodic(at(2*time.Minute), db, slug), ErrPeriodicNotFound)
 		assert.Len(t, auditRows(t, db, slug), 1, "a missing definition records nothing")
 	})
 
@@ -458,14 +476,14 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		t0 := periodicClock()
 		at := pauseClock(t0)
 		slug := "sql.active-flag"
-		require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: slug, Kind: "sql.kind", Every: time.Minute, Active: true}))
-		require.NoError(t, SetPeriodicActive(at(time.Minute), execOf(db), slug, true))
+		require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: slug, Kind: "sql.kind", Every: time.Minute, Active: true}))
+		require.NoError(t, SetPeriodicActive(at(time.Minute), db, slug, true))
 		assert.Empty(t, auditRows(t, db, slug))
 		row := mustPeriodic(t, db, slug)
 		assertSameInstant(t, t0.Add(time.Minute), row.UpdatedAt, "the write still stamps updated_at")
 		assertSameInstant(t, t0.Add(time.Minute), row.NextRunAt, "the cursor is untouched")
 
-		require.NoError(t, SetPeriodicActive(at(2*time.Minute), execOf(db), slug, false))
+		require.NoError(t, SetPeriodicActive(at(2*time.Minute), db, slug, false))
 		assert.False(t, periodicIsActive(t, db, slug))
 		rows := auditRows(t, db, slug)
 		require.Len(t, rows, 1)
@@ -478,8 +496,8 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		t0 := periodicClock()
 		at := pauseClock(t0)
 		s := declaringScheduler(t, db, &captureHandler{}, 0, declaredSpec("sql.kept"), declaredSpec("sql.gone"))
-		require.NoError(t, UpsertPeriodic(at(0), execOf(db), declaredSpec("sql.kept")))
-		require.NoError(t, gormOf(db).Exec(`UPDATE job_periodics SET kind = ? WHERE slug = ?`, "sql.edited", "sql.kept").Error)
+		require.NoError(t, UpsertPeriodic(at(0), db, declaredSpec("sql.kept")))
+		mustExec(t, db, `UPDATE job_periodics SET kind = $1 WHERE slug = $2`, "sql.edited", "sql.kept")
 
 		n, err := s.ReconcilePeriodics(at(time.Minute))
 		require.NoError(t, err)
@@ -496,21 +514,21 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		at := pauseClock(periodicClock())
 		for _, slug := range []string{"sql.fine", "sql.boom"} {
-			require.NoError(t, UpsertPeriodic(at(0), execOf(db), PeriodicSpec{Slug: slug, Kind: "sql.kind", Every: time.Minute, Active: true}))
+			require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: slug, Kind: "sql.kind", Every: time.Minute, Active: true}))
 		}
 		refuseUpdatesOf(t, db, "sql.boom")
 
-		require.NoError(t, inTx(context.Background(), execOf(db), func(tx Executor) error {
-			if err := PausePeriodic(at(time.Minute), execOf(tx), "sql.fine"); err != nil {
+		require.NoError(t, inTx(context.Background(), db, func(tx Executor) error {
+			if err := PausePeriodic(at(time.Minute), tx, "sql.fine"); err != nil {
 				return err
 			}
-			if err := PausePeriodic(at(time.Minute), execOf(tx), "sql.boom"); err == nil {
+			if err := PausePeriodic(at(time.Minute), tx, "sql.boom"); err == nil {
 				return errors.New("the trigger should have refused the pause")
 			}
-			if err := ResumePeriodic(at(2*time.Minute), execOf(tx), "sql.fine"); err != nil {
+			if err := ResumePeriodic(at(2*time.Minute), tx, "sql.fine"); err != nil {
 				return err
 			}
-			return SetPeriodicActive(at(2*time.Minute), execOf(tx), "sql.fine", false)
+			return SetPeriodicActive(at(2*time.Minute), tx, "sql.fine", false)
 		}))
 		fine := mustPeriodic(t, db, "sql.fine")
 		assert.Nil(t, fine.PausedAt)
@@ -520,11 +538,11 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		assert.Nil(t, mustPeriodic(t, db, "sql.boom").PausedAt)
 		assert.Empty(t, auditRows(t, db, "sql.boom"))
 
-		tx := gormOf(db).Begin()
-		require.NoError(t, gormOf(tx).Error)
-		require.NoError(t, PausePeriodic(at(3*time.Minute), execOf(tx), "sql.fine"))
-		require.NoError(t, DeletePeriodic(at(3*time.Minute), execOf(tx), "sql.fine"))
-		require.NoError(t, gormOf(tx).Rollback().Error)
+		tx, err := db.Begin(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, PausePeriodic(at(3*time.Minute), tx, "sql.fine"))
+		require.NoError(t, DeletePeriodic(at(3*time.Minute), tx, "sql.fine"))
+		require.NoError(t, tx.Rollback(context.Background()))
 		assert.Nil(t, mustPeriodic(t, db, "sql.fine").PausedAt, "a rolled-back caller keeps nothing")
 		assert.Len(t, auditRows(t, db, "sql.fine"), 3)
 	})
@@ -537,17 +555,17 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		bare := registryOf(func(r *Registry) { Register(r, bareWelcomeWorker{}) })
 		publish := func(at time.Time, reg *Registry, publisher string) KindRecord {
 			t.Helper()
-			require.NoError(t, PublishKindsWithOptions(publishedAt(context.Background(), at), execOf(db), reg,
+			require.NoError(t, PublishKindsWithOptions(publishedAt(context.Background(), at), db, reg,
 				PublishKindsOpts{Publisher: publisher}))
-			records, err := ListKinds(context.Background(), execOf(db))
+			records, err := ListKinds(context.Background(), db)
 			require.NoError(t, err)
 			require.Len(t, records, 1, "one row per kind")
 			return records[0]
 		}
 		nullSchemas := func() int64 {
 			var n int64
-			require.NoError(t, gormOf(db).Raw(`SELECT count(*) FROM job_kinds WHERE args_schema IS NULL AND example_args IS NULL`).
-				Scan(&n).Error)
+			require.NoError(t, db.QueryRow(context.Background(),
+				`SELECT count(*) FROM job_kinds WHERE args_schema IS NULL AND example_args IS NULL`).Scan(&n))
 			return n
 		}
 
@@ -578,15 +596,12 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 // schedulerStatementSuite pins the statements each scheduler call sends, by
 // their leading word, transactions included: one statement for each write that
 // needs no transaction, and one transaction for each control and for a fire's
-// history. SQLite's once-per-process version check is left out.
+// history.
 func schedulerStatementSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	db := open(t)
 	log := &statementLog{}
 	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-		if normalizeSQL(query) == "SELECT sqlite_version()" {
-			return nil
-		}
 		log.mu.Lock()
 		log.verbs = append(log.verbs, sqlVerb(query))
 		log.mu.Unlock()
@@ -598,9 +613,9 @@ func schedulerStatementSuite(t *testing.T, open dbOpener) {
 	slug := "count.p"
 	spec := PeriodicSpec{Slug: slug, Kind: "count.kind", Every: time.Minute, Active: true}
 
-	require.NoError(t, UpsertPeriodic(at(0), execOf(db), spec))
+	require.NoError(t, UpsertPeriodic(at(0), db, spec))
 	assert.Equal(t, []string{"SELECT", "INSERT"}, log.take(), "UpsertPeriodic of a new slug: the lookup and the insert")
-	require.NoError(t, UpsertPeriodic(at(0), execOf(db), spec))
+	require.NoError(t, UpsertPeriodic(at(0), db, spec))
 	assert.Equal(t, []string{"SELECT", "UPDATE"}, log.take(), "UpsertPeriodic of an existing slug: the lookup and the update")
 
 	s := tickingScheduler(t, db)
@@ -626,35 +641,35 @@ func schedulerStatementSuite(t *testing.T, open dbOpener) {
 	require.Equal(t, 1, n)
 	assert.Equal(t, []string{"SELECT", "INSERT"}, log.take(), "a reconcile that re-creates one definition")
 
-	require.NoError(t, PausePeriodic(at(2*time.Minute), execOf(db), slug))
+	require.NoError(t, PausePeriodic(at(2*time.Minute), db, slug))
 	assert.Equal(t, tx("SELECT", "UPDATE", "INSERT"), log.take(), "PausePeriodic")
-	require.NoError(t, PausePeriodic(at(2*time.Minute), execOf(db), slug))
+	require.NoError(t, PausePeriodic(at(2*time.Minute), db, slug))
 	assert.Equal(t, tx("SELECT"), log.take(), "PausePeriodic of a paused definition")
-	require.NoError(t, ResumePeriodic(at(3*time.Minute), execOf(db), slug))
+	require.NoError(t, ResumePeriodic(at(3*time.Minute), db, slug))
 	assert.Equal(t, tx("SELECT", "UPDATE", "INSERT"), log.take(), "ResumePeriodic")
-	require.NoError(t, SetPeriodicActive(at(3*time.Minute), execOf(db), slug, true))
+	require.NoError(t, SetPeriodicActive(at(3*time.Minute), db, slug, true))
 	assert.Equal(t, tx("SELECT", "UPDATE"), log.take(), "SetPeriodicActive with the flag it has")
-	require.NoError(t, SetPeriodicActive(at(3*time.Minute), execOf(db), slug, false))
+	require.NoError(t, SetPeriodicActive(at(3*time.Minute), db, slug, false))
 	assert.Equal(t, tx("SELECT", "UPDATE", "INSERT"), log.take(), "SetPeriodicActive that flips the flag")
-	_, err = TriggerPeriodic(at(3*time.Minute), NewClient(execOf(db)), slug)
+	_, err = TriggerPeriodic(at(3*time.Minute), NewClient(db), slug)
 	require.NoError(t, err)
 	assert.Equal(t, tx("SELECT", "INSERT", "UPDATE", "INSERT"), log.take(),
 		"TriggerPeriodic: the lock, the job, the history and the entry")
 
-	require.NoError(t, gormOf(db).Exec(`UPDATE jobs SET attempt = 1 WHERE kind = ?`, spec.Kind).Error)
+	mustExec(t, db, `UPDATE jobs SET attempt = 1 WHERE kind = $1`, spec.Kind)
 	log.take()
-	_, err = PeriodicHistory(at(0), execOf(db), slug)
+	_, err = PeriodicHistory(at(0), db, slug)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"SELECT", "SELECT", "SELECT"}, log.take(), "PeriodicHistory: the definition, its jobs, their runs")
-	_, err = ListPeriodics(at(0), execOf(db))
+	_, err = ListPeriodics(at(0), db)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"SELECT"}, log.take(), "ListPeriodics")
-	require.NoError(t, DeletePeriodic(at(4*time.Minute), execOf(db), slug))
+	require.NoError(t, DeletePeriodic(at(4*time.Minute), db, slug))
 	assert.Equal(t, tx("SELECT", "DELETE", "INSERT"), log.take(), "DeletePeriodic")
 
-	require.NoError(t, PublishKinds(at(0), execOf(db), catalogRegistry()))
+	require.NoError(t, PublishKinds(at(0), db, catalogRegistry()))
 	assert.Equal(t, []string{"INSERT"}, log.take(), "PublishKinds: one statement for every kind")
-	_, err = ListKinds(at(0), execOf(db))
+	_, err = ListKinds(at(0), db)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"SELECT"}, log.take(), "ListKinds")
 }

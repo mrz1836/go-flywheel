@@ -15,9 +15,7 @@ import (
 // so a hard delete reads as absent and a soft delete as present).
 func jobExists(t *testing.T, db Executor, id string) bool {
 	t.Helper()
-	var n int64
-	require.NoError(t, gormOf(db).Table("jobs").Where("id = ?", id).Count(&n).Error)
-	return n > 0
+	return countRows(t, db, "jobs WHERE id = $1", id) > 0
 }
 
 // seedFinished seeds a terminal job finalized at finalizedAt, plus one run row.
@@ -57,7 +55,7 @@ func TestDeleteFinishedJobsDeletesOnlyOldTerminalJobsAndRuns(t *testing.T) {
 		StartedAt: old, Outcome: string(OutcomeStarted), CreatedAt: old,
 	})
 
-	deleted, err := DeleteFinishedJobs(ctx, execOf(db), cutoff)
+	deleted, err := DeleteFinishedJobs(ctx, db, cutoff)
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, deleted, "only the two old terminal jobs are deleted")
 
@@ -81,7 +79,7 @@ func TestSchedulerPruneRetentionDeletesOldTerminalJobs(t *testing.T) {
 	seedFinished(t, db, "new-done", StateSucceeded, now.Add(-time.Hour))
 
 	sched := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), RetentionMaxAge: 14 * 24 * time.Hour,
+		DB: db, Client: NewClient(db), RetentionMaxAge: 14 * 24 * time.Hour,
 	})
 	deleted, err := sched.PruneRetention(ctx)
 	require.NoError(t, err)
@@ -113,7 +111,7 @@ func TestSchedulerRunFiresRetentionOnCadence(t *testing.T) {
 	seedFinished(t, db, "old-done", StateSucceeded, now.Add(-30*24*time.Hour))
 
 	sched := newSchedulerCfg(t, SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)),
+		DB: db, Client: NewClient(db),
 		TickInterval:      time.Hour, // keep the periodic and lease sweeps quiet
 		SweepInterval:     time.Hour,
 		RetentionMaxAge:   14 * 24 * time.Hour,
@@ -142,7 +140,7 @@ func TestPruneOnceLogsAndSuppresses(t *testing.T) {
 	t.Run("a failed pass is logged as a maintenance error", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		sched := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), RetentionMaxAge: 14 * 24 * time.Hour})
+		sched := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), RetentionMaxAge: 14 * 24 * time.Hour})
 		h := &captureHandler{}
 		sched.logger = slog.New(h)
 		closeDB(t, db)
@@ -154,7 +152,7 @@ func TestPruneOnceLogsAndSuppresses(t *testing.T) {
 	t.Run("a pass that deletes nothing stays quiet", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		sched := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), RetentionMaxAge: 14 * 24 * time.Hour})
+		sched := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), RetentionMaxAge: 14 * 24 * time.Hour})
 		h := &captureHandler{}
 		sched.logger = slog.New(h)
 		seedFinished(t, db, "recent", StateSucceeded, now.Add(-time.Hour)) // inside the window
@@ -167,7 +165,7 @@ func TestPruneOnceLogsAndSuppresses(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		sched := newSchedulerCfg(t, SchedulerConfig{
-			DB: execOf(db), Client: NewClient(execOf(db)), RetentionMaxAge: 14 * 24 * time.Hour,
+			DB: db, Client: NewClient(db), RetentionMaxAge: 14 * 24 * time.Hour,
 			RetentionBatchSize: 1, RetentionMaxBatches: 1,
 		})
 		h := &captureHandler{}

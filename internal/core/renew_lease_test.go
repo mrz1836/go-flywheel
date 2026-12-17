@@ -13,9 +13,10 @@ import (
 // leasedUntil reads a job's lease expiry, nil when it holds no lease.
 func leasedUntil(t testing.TB, db Executor, jobID string) *time.Time {
 	t.Helper()
-	var row jobRow
-	require.NoError(t, gormOf(db).Select("leased_until").Where("id = ?", jobID).First(&row).Error)
-	return row.LeasedUntil
+	var until *time.Time
+	require.NoError(t, db.QueryRow(context.Background(),
+		`SELECT leased_until FROM jobs WHERE id = $1 AND deleted_at IS NULL`, jobID).Scan(&until))
+	return until
 }
 
 // TestRenewLeaseExtendsAHeldClaim is the happy path: the claim that holds the

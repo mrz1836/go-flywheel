@@ -18,10 +18,10 @@ func previousReleaseGapSuite(t *testing.T, db Executor) {
 	installPreviousReleaseSchema(t, db)
 	ctx := context.Background()
 
-	drift, err := InspectSchema(ctx, execOf(db))
+	drift, err := InspectSchema(ctx, db)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"job_run_logs (table)"}, schemaDriftNames(drift))
-	idx, err := InspectIndexes(ctx, execOf(db))
+	idx, err := InspectIndexes(ctx, db)
 	require.NoError(t, err)
 	missing := make([]string, len(idx))
 	for i, d := range idx {
@@ -46,18 +46,18 @@ func TestInspectSchemaReportsWhatThePreviousReleaseLacks(t *testing.T) {
 // drops the column, as a release before the pause left it.
 func schedulerRefusesWithoutPausedAtSuite(t *testing.T, db Executor) {
 	t.Helper()
-	require.NoError(t, gormOf(db).Exec("ALTER TABLE job_periodics DROP COLUMN paused_at").Error)
+	mustExec(t, db, "ALTER TABLE job_periodics DROP COLUMN paused_at")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db)})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: driverForTest(t, db)})
 	err := s.Run(ctx)
 	require.ErrorIs(t, err, ErrSchemaOutdated)
 	assert.Contains(t, err.Error(), "job_periodics.paused_at", "the error names the missing column")
 	assert.Contains(t, err.Error(), "flywheel migrate", "and how to fix it")
 
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: driverForTest(t, db), Registry: NewRegistry(), Queues: []string{defaultQueue},
+		DB: db, Driver: driverForTest(t, db), Registry: NewRegistry(), Queues: []string{defaultQueue},
 	})
 	require.NoError(t, err)
 	require.NoError(t, r.RunUntilIdle(ctx), "a Runner does not need the column")
@@ -79,12 +79,12 @@ func TestSchedulerRefusesToStartWithoutThePausedAtColumn(t *testing.T) {
 func schedulerRefusesWithoutPeriodicColumnsSuite(t *testing.T, db Executor) {
 	t.Helper()
 	for _, col := range scheduleColumns {
-		require.NoError(t, gormOf(db).Exec("ALTER TABLE "+col.Table+" DROP COLUMN "+col.Column).Error, "drop %s", col)
+		mustExec(t, db, "ALTER TABLE "+col.Table+" DROP COLUMN "+col.Column)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db)})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: driverForTest(t, db)})
 	err := s.Run(ctx)
 	require.ErrorIs(t, err, ErrSchemaOutdated)
 	for _, col := range scheduleColumns {
@@ -93,7 +93,7 @@ func schedulerRefusesWithoutPeriodicColumnsSuite(t *testing.T, db Executor) {
 	assert.Contains(t, err.Error(), "flywheel migrate", "and how to fix it")
 
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: driverForTest(t, db), Registry: NewRegistry(), Queues: []string{defaultQueue},
+		DB: db, Driver: driverForTest(t, db), Registry: NewRegistry(), Queues: []string{defaultQueue},
 	})
 	require.NoError(t, err)
 	require.NoError(t, r.RunUntilIdle(ctx), "a Runner does not need the columns")
@@ -124,7 +124,7 @@ func previousReleaseUpgradeSuite(t *testing.T, db Executor, migrate func(Executo
 	ctx := context.Background()
 	assertNoSchemaOrIndexDrift(t, db)
 
-	views, err := ListPeriodics(ctx, execOf(db))
+	views, err := ListPeriodics(ctx, db)
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	assert.False(t, views[0].Paused, "a schedule written before the upgrade is not paused")
@@ -133,7 +133,7 @@ func previousReleaseUpgradeSuite(t *testing.T, db Executor, migrate func(Executo
 	assert.Empty(t, views[0].Source, "and has no source until its next write")
 	assert.Empty(t, views[0].LastJobID, "nor any history")
 
-	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db)})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: driverForTest(t, db)})
 	require.NoError(t, s.checkSchema(ctx), "this release's Scheduler starts against the upgraded schema")
 	n, err := s.Tick(clockCtx(ctx, clock.NewFixedClock(due.Add(time.Second))))
 	require.NoError(t, err)
@@ -142,7 +142,7 @@ func previousReleaseUpgradeSuite(t *testing.T, db Executor, migrate func(Executo
 	assertFireRemembered(t, db, "legacy-nightly", "legacy.periodic")
 
 	writeLegacyPeriodic(t, db, "legacy-late", "legacy.periodic", due.Add(time.Hour))
-	views, err = ListPeriodics(ctx, execOf(db))
+	views, err = ListPeriodics(ctx, db)
 	require.NoError(t, err)
 	require.Len(t, views, 2)
 	for _, v := range views {
@@ -155,9 +155,9 @@ func previousReleaseUpgradeSuite(t *testing.T, db Executor, migrate func(Executo
 // fire rewrites it.
 func assertFireRemembered(t *testing.T, db Executor, slug, kind string) {
 	t.Helper()
-	var fired []string
-	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("kind = ?", kind).Pluck("id", &fired).Error)
-	history, err := PeriodicHistory(context.Background(), execOf(db), slug)
+	fired, err := queryStrings(context.Background(), db, `SELECT id FROM jobs WHERE kind = $1 AND deleted_at IS NULL`, kind)
+	require.NoError(t, err)
+	history, err := PeriodicHistory(context.Background(), db, slug)
 	require.NoError(t, err)
 	require.Len(t, history, 1, "the fire is remembered on the migrated row")
 	assert.Equal(t, fired, []string{history[0].JobID})
@@ -168,10 +168,10 @@ func assertFireRemembered(t *testing.T, db Executor, slug, kind string) {
 func assertNoSchemaOrIndexDrift(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
-	gaps, err := InspectSchema(ctx, execOf(db))
+	gaps, err := InspectSchema(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, gaps, "every column and table is in place")
-	idx, err := InspectIndexes(ctx, execOf(db))
+	idx, err := InspectIndexes(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, idx, "and every index")
 }
@@ -180,5 +180,5 @@ func assertNoSchemaOrIndexDrift(t *testing.T, db Executor) {
 // the previous release on SQLite.
 func TestMigrateUpgradesThePreviousReleaseSchema(t *testing.T) {
 	t.Parallel()
-	previousReleaseUpgradeSuite(t, newBareSQLite(t), func(db Executor) error { return Migrate(execOf(db)) })
+	previousReleaseUpgradeSuite(t, newBareSQLite(t), func(db Executor) error { return Migrate(db) })
 }

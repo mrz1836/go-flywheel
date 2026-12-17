@@ -38,8 +38,8 @@ func welcomeRouting() routing {
 // routingOf reads the routing of the job with id.
 func routingOf(t testing.TB, db Executor, id string) routing {
 	t.Helper()
-	var row jobRow
-	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", id).First(&row).Error)
+	row, err := findJob(context.Background(), db, id)
+	require.NoError(t, err)
 	return routingOfRow(row)
 }
 
@@ -99,8 +99,8 @@ func welcomeRegistry() *Registry {
 // fields welcomeWorker's Defaults declare but an insert never reads.
 func assertNothingElseFromDefaults(t testing.TB, db Executor, id string) {
 	t.Helper()
-	var row jobRow
-	require.NoError(t, gormOf(db).Model(&jobRow{}).Where("id = ?", id).First(&row).Error)
+	row, err := findJob(context.Background(), db, id)
+	require.NoError(t, err)
 	assert.Nil(t, row.UniqueKey, "a kind's defaults carry no unique key")
 	assert.Nil(t, row.UniqueActiveKey, "nor a unique active key")
 	if row.ParentJobID != nil {
@@ -227,9 +227,9 @@ func defaultsInsertSuite(t *testing.T, open dbOpener) {
 			ctx := context.Background()
 			for _, tc := range defaultsInsertCases() {
 				t.Run(tc.name, func(t *testing.T) {
-					c := NewClient(execOf(db))
+					c := NewClient(db)
 					if tc.registry {
-						c = NewClientWithOptions(execOf(db), ClientOpts{Registry: welcomeRegistry()})
+						c = NewClientWithOptions(db, ClientOpts{Registry: welcomeRegistry()})
 					}
 					first := path.insert(t, ctx, c, tc.kind, tc.opts)
 					second := path.insert(t, ctx, c, tc.kind, tc.opts)
@@ -260,8 +260,8 @@ func registryEnqueueDefaultsSuite(t *testing.T, db Executor) {
 		name string
 		c    *Client
 	}{
-		{name: "a client without a registry", c: NewClient(execOf(db))},
-		{name: "a client with the registry", c: NewClientWithOptions(execOf(db), ClientOpts{Registry: reg})},
+		{name: "a client without a registry", c: NewClient(db)},
+		{name: "a client with the registry", c: NewClientWithOptions(db, ClientOpts{Registry: reg})},
 	}
 	cases := []struct {
 		name string
@@ -331,7 +331,7 @@ func TestRegisterReadsAWorkersDefaultsOnce(t *testing.T) {
 	calls := &atomic.Int32{}
 	reg := NewRegistry()
 	Register(reg, countingDefaultsWorker{calls: calls})
-	c := NewClientWithOptions(execOf(db), ClientOpts{Registry: reg})
+	c := NewClientWithOptions(db, ClientOpts{Registry: reg})
 
 	for range 3 {
 		id, err := Enqueue(context.Background(), c, "mail.counted", []byte(`{}`), InsertOpts{})
@@ -369,14 +369,14 @@ func defaultsPeriodicSuite(t *testing.T, open dbOpener) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			db := open(t)
-			c := NewClient(execOf(db))
+			c := NewClient(db)
 			if tc.registry {
-				c = NewClientWithOptions(execOf(db), ClientOpts{Registry: welcomeRegistry()})
+				c = NewClientWithOptions(db, ClientOpts{Registry: welcomeRegistry()})
 			}
-			s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: c, Driver: driverForTest(t, db)})
+			s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: c, Driver: driverForTest(t, db)})
 
 			declared := time.Now().UTC().Truncate(time.Second)
-			require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), clock.NewFixedClock(declared)), execOf(db), PeriodicSpec{
+			require.NoError(t, UpsertPeriodic(clockCtx(context.Background(), clock.NewFixedClock(declared)), db, PeriodicSpec{
 				Slug: "welcome-digest", Kind: "mail.welcome", Queue: "periodic", Every: time.Minute, Active: true,
 			}))
 			enqueued, err := s.Tick(clockCtx(context.Background(), clock.NewFixedClock(declared.Add(90*time.Second))))
@@ -384,7 +384,9 @@ func defaultsPeriodicSuite(t *testing.T, open dbOpener) {
 			require.Equal(t, 1, enqueued)
 
 			var row jobRow
-			require.NoError(t, gormOf(db).Where("kind = ?", "mail.welcome").First(&row).Error)
+			require.NoError(t, db.QueryRow(context.Background(),
+				`SELECT `+allJobColumns+` FROM jobs WHERE kind = $1 AND deleted_at IS NULL ORDER BY id LIMIT 1`,
+				"mail.welcome").Scan(jobRowDest(&row)...))
 			assert.Equal(t, tc.want, routingOfRow(row))
 			require.NotNil(t, row.UniqueKey)
 			assert.Contains(t, *row.UniqueKey, "welcome-digest@", "the fire keeps its own bucketed key")
@@ -432,8 +434,7 @@ func pollOneOn(t *testing.T, db Executor, reg *Registry, queue string) {
 // childByCase reads the follow-up whose args carry case c.
 func childByCase(t testing.TB, db Executor, parentID, c string) jobRow {
 	t.Helper()
-	var rows []jobRow
-	require.NoError(t, gormOf(db).Where("parent_job_id = ?", parentID).Find(&rows).Error)
+	rows := loadJobs(t, db, "parent_job_id = $1 AND deleted_at IS NULL", parentID)
 	for _, row := range rows {
 		var args map[string]string
 		require.NoError(t, json.Unmarshal(row.Args, &args))
@@ -452,7 +453,7 @@ func defaultsFollowUpSuite(t *testing.T, db Executor) {
 	ctx := context.Background()
 	reg := welcomeRegistry()
 	Register(reg, fanOutWorker{})
-	parentID, err := Enqueue(ctx, NewClient(execOf(db)), "defaults.fan_out", []byte(`{}`), InsertOpts{Queue: "fan-out"})
+	parentID, err := Enqueue(ctx, NewClient(db), "defaults.fan_out", []byte(`{}`), InsertOpts{Queue: "fan-out"})
 	require.NoError(t, err)
 
 	pollOneOn(t, db, reg, "fan-out")
@@ -477,9 +478,9 @@ func defaultsFollowUpSuite(t *testing.T, db Executor) {
 	// registry its context carries, and none without one.
 	d := driverForTest(t, db)
 	fu := FollowUp{Kind: "mail.welcome", Args: map[string]string{"case": "seam"}, Parent: true}
-	require.NoError(t, d.InsertChild(withKindRegistry(ctx, reg), execOf(db), fu, "seam-parent"))
+	require.NoError(t, d.InsertChild(withKindRegistry(ctx, reg), db, fu, "seam-parent"))
 	fu.Args = map[string]string{"case": "bare-seam"}
-	require.NoError(t, d.InsertChild(ctx, execOf(db), fu, "seam-parent"))
+	require.NoError(t, d.InsertChild(ctx, db, fu, "seam-parent"))
 	assert.Equal(t, welcomeRouting(), routingOfRow(childByCase(t, db, "seam-parent", "seam")))
 	assert.Equal(t, runtimeRouting(), routingOfRow(childByCase(t, db, "seam-parent", "bare-seam")))
 }
@@ -547,7 +548,7 @@ func coordinatorRouting() routing {
 func declareBarrierThroughARunner(t *testing.T, db Executor, b Barrier) string {
 	t.Helper()
 	cr := coordinatorRouting()
-	parentID, err := Enqueue(context.Background(), NewClient(execOf(db)), "defaults.coordinator", []byte(`{}`), InsertOpts{
+	parentID, err := Enqueue(context.Background(), NewClient(db), "defaults.coordinator", []byte(`{}`), InsertOpts{
 		Queue: cr.Queue, Priority: cr.Priority, ExecutorClass: ExecutorClass(cr.ExecutorClass),
 	})
 	require.NoError(t, err)
@@ -577,17 +578,18 @@ func barrierFiringPaths() []barrierFiringPath {
 			finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 		}},
 		{name: "CancelByParent", fire: func(t *testing.T, ctx context.Context, _ Driver, db Executor, parentID string) {
-			_, err := CancelByParent(ctx, execOf(db), parentID, ScopeOpts{})
+			_, err := CancelByParent(ctx, db, parentID, ScopeOpts{})
 			require.NoError(t, err)
 		}},
 		{name: "CancelJob", fire: func(t *testing.T, ctx context.Context, _ Driver, db Executor, parentID string) {
 			for _, id := range pendingChildIDs(t, db, parentID, StateAvailable) {
-				require.NoError(t, CancelJob(ctx, execOf(db), id))
+				require.NoError(t, CancelJob(ctx, db, id))
 			}
 		}},
 		{name: "the sweep's discard", fire: func(t *testing.T, ctx context.Context, d Driver, db Executor, parentID string) {
-			require.NoError(t, gormOf(db).Model(&jobRow{}).Where("parent_job_id = ?", parentID).
-				Update("max_attempts", 1).Error)
+			mustExec(t, db,
+				`UPDATE jobs SET max_attempts = $1, updated_at = $2 WHERE parent_job_id = $3 AND deleted_at IS NULL`,
+				1, time.Now(), parentID)
 			finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 			crashAttempt(t, ctx, d, "default")
 			sweepPastTheLease(t, crashScheduler(t, db, d))
@@ -599,8 +601,7 @@ func barrierFiringPaths() []barrierFiringPath {
 // enqueued, and checks it is keyed on and joined to the parent.
 func continuationOf(t testing.TB, db Executor, kind, parentID string) jobRow {
 	t.Helper()
-	var rows []jobRow
-	require.NoError(t, gormOf(db).Where("kind = ?", kind).Find(&rows).Error)
+	rows := loadJobs(t, db, "kind = $1 AND deleted_at IS NULL", kind)
 	require.Len(t, rows, 1, "the barrier enqueues one continuation")
 	cont := rows[0]
 	require.NotNil(t, cont.UniqueKey)
@@ -712,7 +713,7 @@ func legacyBarrierSuite(t *testing.T, open dbOpener) {
 			pollOneOn(t, db, reg, defaultQueue)
 		}},
 		{name: "CancelByParent", fire: func(t *testing.T, db Executor, parentID string) {
-			_, err := CancelByParent(context.Background(), execOf(db), parentID, ScopeOpts{})
+			_, err := CancelByParent(context.Background(), db, parentID, ScopeOpts{})
 			require.NoError(t, err)
 		}},
 	}

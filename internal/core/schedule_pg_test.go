@@ -34,8 +34,15 @@ func (w *replayContinuityWorker) Work(context.Context, *Job[replayContinuityArgs
 func jobRunAttempts(t *testing.T, db Executor, jobID string) []int {
 	t.Helper()
 	var attempts []int
-	require.NoError(t, gormOf(db).Model(&jobRunRow{}).
-		Where("job_id = ?", jobID).Order("attempt").Pluck("attempt", &attempts).Error)
+	require.NoError(t, queryEach(context.Background(), db, `SELECT attempt FROM job_runs WHERE job_id = $1 ORDER BY attempt`,
+		[]any{jobID}, func(r Rows) error {
+			var attempt int
+			if err := r.Scan(&attempt); err != nil {
+				return err
+			}
+			attempts = append(attempts, attempt)
+			return nil
+		}))
 	return attempts
 }
 
@@ -67,7 +74,7 @@ func TestRetryResetAttemptsKeepsJobRunsContinuousPostgres(t *testing.T) {
 		})
 		// Its two recorded failures, byte-identical in shape to what the runtime writes.
 		for attempt := 1; attempt <= 2; attempt++ {
-			_, err := SeedRun(seedCtx, execOf(db), RunSeed{
+			_, err := SeedRun(seedCtx, db, RunSeed{
 				JobID: id, Attempt: attempt, ExecutorID: "seed",
 				Outcome: OutcomeError, ErrorMessage: "boom",
 			})
@@ -77,7 +84,7 @@ func TestRetryResetAttemptsKeepsJobRunsContinuousPostgres(t *testing.T) {
 
 	// Replay each: restore the budget as headroom (max_attempts -> attempt + old max).
 	for _, id := range ids {
-		require.NoError(t, RetryJobWithOptions(context.Background(), execOf(db), id,
+		require.NoError(t, RetryJobWithOptions(context.Background(), db, id,
 			RetryOpts{Force: true, ResetAttempts: true}))
 	}
 
@@ -90,7 +97,7 @@ func TestRetryResetAttemptsKeepsJobRunsContinuousPostgres(t *testing.T) {
 	runners := make([]*Runner, 4)
 	for i := range runners {
 		r, err := NewRunner(RunnerConfig{
-			DB: execOf(db), Driver: NewPostgresDriver(execOf(db)), Registry: reg,
+			DB: db, Driver: NewPostgresDriver(db), Registry: reg,
 			Queues: []string{"default", "periodic"}, ExecutorClass: "local", Concurrency: 4,
 		})
 		require.NoError(t, err)
@@ -144,10 +151,10 @@ func TestUpsertPeriodicInsertHonorsActivePostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	ctx := context.Background()
 
-	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "on", Kind: "k", Every: time.Minute, Active: true}))
-	require.NoError(t, UpsertPeriodic(ctx, execOf(db), PeriodicSpec{Slug: "off", Kind: "k", Every: time.Minute, Active: false}))
+	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "on", Kind: "k", Every: time.Minute, Active: true}))
+	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "off", Kind: "k", Every: time.Minute, Active: false}))
 
-	views, err := ListPeriodics(ctx, execOf(db))
+	views, err := ListPeriodics(ctx, db)
 	require.NoError(t, err)
 	require.Len(t, views, 2)
 	active := map[string]bool{}
@@ -179,7 +186,7 @@ func TestUpsertPeriodicConcurrentInsertOfOneSlugPostgres(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				errs[i] = UpsertPeriodic(ctx, execOf(db), PeriodicSpec{
+				errs[i] = UpsertPeriodic(ctx, db, PeriodicSpec{
 					Slug: slug, Kind: "test.race", Every: time.Duration(i+1) * time.Minute, Active: true,
 				})
 			}()
@@ -191,7 +198,7 @@ func TestUpsertPeriodicConcurrentInsertOfOneSlugPostgres(t *testing.T) {
 			require.NoError(t, err, "round %d caller %d", round, i)
 		}
 		var rows int64
-		require.NoError(t, gormOf(db).Model(&jobPeriodicRow{}).Where("slug = ?", slug).Count(&rows).Error)
+		require.NoError(t, db.QueryRow(ctx, `SELECT count(*) FROM job_periodics WHERE slug = $1`, slug).Scan(&rows))
 		assert.EqualValues(t, 1, rows, "round %d: one row for the slug however many hosts declared it", round)
 	}
 }

@@ -60,7 +60,7 @@ func runLogRunner(t *testing.T, db Executor, d Driver, w *runLogWorker, tune fun
 	reg := NewRegistry()
 	Register[runLogArgs](reg, w)
 	cfg := RunnerConfig{
-		DB: execOf(db), Driver: d, Registry: reg,
+		DB: db, Driver: d, Registry: reg,
 		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1,
 		LeaseDuration:     5 * time.Second,
 		HeartbeatInterval: runLogHeartbeat,
@@ -82,10 +82,10 @@ func runLogRunner(t *testing.T, db Executor, d Driver, w *runLogWorker, tune fun
 func runLoggingJob(t *testing.T, db Executor, d Driver, w *runLogWorker, tune func(*RunnerConfig)) (jobID, runID string) {
 	t.Helper()
 	ctx := ctxutil.WithRequestID(context.Background(), "req-logs")
-	id, err := Insert(ctx, NewClient(execOf(db)), runLogArgs{}, InsertOpts{})
+	id, err := Insert(ctx, NewClient(db), runLogArgs{}, InsertOpts{})
 	require.NoError(t, err)
 	require.NoError(t, runLogRunner(t, db, d, w, tune).RunUntilIdle(context.Background()))
-	run, ok, err := LatestRun(ctx, execOf(db), id)
+	run, ok, err := LatestRun(ctx, db, id)
 	require.NoError(t, err)
 	require.True(t, ok, "the job ran")
 	return id, run.ID
@@ -94,7 +94,7 @@ func runLoggingJob(t *testing.T, db Executor, d Driver, w *runLogWorker, tune fu
 // runLogLines reads every line of runID, failing the test on an error.
 func runLogLines(t *testing.T, db Executor, runID string) []RunLogLine {
 	t.Helper()
-	lines, err := ListRunLogs(context.Background(), execOf(db), runID, ListRunLogsParams{})
+	lines, err := ListRunLogs(context.Background(), db, runID, ListRunLogsParams{})
 	require.NoError(t, err)
 	return lines
 }
@@ -255,7 +255,7 @@ func runLogsCaptureSuite(t *testing.T, open func(t *testing.T) (*testDB, Driver)
 		db, d := open(t)
 		runLoggingJob(t, db, d, logging(fiveLines), func(c *RunnerConfig) { c.CaptureLogs = nil })
 		var n int64
-		require.NoError(t, gormOf(db).Model(&jobRunLogRow{}).Count(&n).Error)
+		require.NoError(t, db.QueryRow(context.Background(), `SELECT count(*) FROM job_run_logs`).Scan(&n))
 		assert.Zero(t, n)
 	})
 }
@@ -266,7 +266,7 @@ func TestRunLogsCaptureTheWorkersLinesAndAttrs(t *testing.T) {
 	runLogsCaptureSuite(t, func(t *testing.T) (*testDB, Driver) {
 		t.Helper()
 		db := newDB(t)
-		return db, NewSQLiteDriver(execOf(db))
+		return db, NewSQLiteDriver(db)
 	})
 }
 
@@ -278,7 +278,7 @@ func TestListRunLogsPagesByLevelAndSequence(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	_, runID := runLoggingJob(t, db, NewSQLiteDriver(execOf(db)), logging(func(l *slog.Logger) {
+	_, runID := runLoggingJob(t, db, NewSQLiteDriver(db), logging(func(l *slog.Logger) {
 		l.Debug("one")
 		l.Info("two")
 		l.Warn("three")
@@ -288,7 +288,7 @@ func TestListRunLogsPagesByLevelAndSequence(t *testing.T) {
 	}), func(c *RunnerConfig) { c.CaptureLogs = &RunLogCapture{MinLevel: slog.LevelDebug} })
 	read := func(p ListRunLogsParams) []RunLogLine {
 		t.Helper()
-		lines, err := ListRunLogs(ctx, execOf(db), runID, p)
+		lines, err := ListRunLogs(ctx, db, runID, p)
 		require.NoError(t, err)
 		return lines
 	}
@@ -315,10 +315,26 @@ func TestListRunLogsPagesByLevelAndSequence(t *testing.T) {
 		}
 	}
 	rows[0].Level = int64(slog.LevelInfo + 2)
-	require.NoError(t, gormOf(db).CreateInBatches(rows, 100).Error)
+	// The rows go in 100 to a statement, in one transaction.
+	require.NoError(t, inTx(ctx, db, func(tx Executor) error {
+		for start := 0; start < len(rows); start += 100 {
+			batch := rows[start:min(start+100, len(rows))]
+			var b strings.Builder
+			b.WriteString(`INSERT INTO job_run_logs (` + runLogColumns + `) VALUES `)
+			writeValueRows(&b, len(batch), runLogColumnCount)
+			args := make([]any, 0, len(batch)*runLogColumnCount)
+			for _, r := range batch {
+				args = append(args, r.RunID, r.Seq, r.JobID, r.LoggedAt, r.Level, r.Message, r.Attrs)
+			}
+			if _, err := tx.Exec(ctx, b.String(), args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
 	paged := func(p ListRunLogsParams) []RunLogLine {
 		t.Helper()
-		lines, err := ListRunLogs(ctx, execOf(db), "paged-run", p)
+		lines, err := ListRunLogs(ctx, db, "paged-run", p)
 		require.NoError(t, err)
 		return lines
 	}
@@ -330,16 +346,16 @@ func TestListRunLogsPagesByLevelAndSequence(t *testing.T) {
 	assert.Equal(t, "INFO+2", first[0].Level, "a level between the named ones reads as slog names it")
 	assert.True(t, at.Equal(first[0].LoggedAt), "logged at %s, read back as %s", at, first[0].LoggedAt)
 
-	unknown, err := ListRunLogs(ctx, execOf(db), "no-such-run", ListRunLogsParams{})
+	unknown, err := ListRunLogs(ctx, db, "no-such-run", ListRunLogsParams{})
 	require.NoError(t, err)
 	assert.NotNil(t, unknown, "an unknown run reads as an empty slice")
 	assert.Empty(t, unknown)
 
 	var verr *ValidationError
-	_, err = ListRunLogs(ctx, execOf(db), runID, ListRunLogsParams{AfterSeq: -1})
+	_, err = ListRunLogs(ctx, db, runID, ListRunLogsParams{AfterSeq: -1})
 	require.ErrorAs(t, err, &verr)
 	assert.Equal(t, "after_seq", verr.Field)
-	_, err = ListRunLogs(ctx, execOf(db), "", ListRunLogsParams{})
+	_, err = ListRunLogs(ctx, db, "", ListRunLogsParams{})
 	require.ErrorAs(t, err, &verr)
 	assert.Equal(t, "run_id", verr.Field)
 }
@@ -362,7 +378,7 @@ func TestRunLogsStopAtTheirBoundsWithATruncationLine(t *testing.T) {
 	t.Run("past MaxLines", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		_, runID := runLoggingJob(t, db, NewSQLiteDriver(execOf(db)), logging(func(l *slog.Logger) {
+		_, runID := runLoggingJob(t, db, NewSQLiteDriver(db), logging(func(l *slog.Logger) {
 			for i := 1; i <= 25; i++ {
 				l.Info(fmt.Sprintf("line %d", i))
 			}
@@ -383,7 +399,7 @@ func TestRunLogsStopAtTheirBoundsWithATruncationLine(t *testing.T) {
 		// 1,024 bytes (840), a fifth would pass it (1,050). Counted by message
 		// alone, six would fit.
 		msg, pad := strings.Repeat("m", 150), strings.Repeat("p", 50)
-		_, runID := runLoggingJob(t, db, NewSQLiteDriver(execOf(db)), logging(func(l *slog.Logger) {
+		_, runID := runLoggingJob(t, db, NewSQLiteDriver(db), logging(func(l *slog.Logger) {
 			for range 7 {
 				l.Info(msg, "pad", pad)
 			}
@@ -401,12 +417,12 @@ func TestRunLogsStopAtTheirBoundsWithATruncationLine(t *testing.T) {
 	t.Run("zero bounds select the defaults, and larger ones the maxima", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		_, runID := runLoggingJob(t, db, NewSQLiteDriver(execOf(db)), logging(func(l *slog.Logger) {
+		_, runID := runLoggingJob(t, db, NewSQLiteDriver(db), logging(func(l *slog.Logger) {
 			for i := 1; i <= DefaultRunLogLines+1; i++ {
 				l.Info("x")
 			}
 		}), func(c *RunnerConfig) { c.CaptureLogs = &RunLogCapture{} })
-		lines, err := ListRunLogs(context.Background(), execOf(db), runID,
+		lines, err := ListRunLogs(context.Background(), db, runID,
 			ListRunLogsParams{AfterSeq: DefaultRunLogLines - 1})
 		require.NoError(t, err)
 		require.Len(t, lines, 2, "the last line kept, then the truncation line")
@@ -456,13 +472,13 @@ func TestRunLogsAreWrittenByTheHeartbeatAndAfterTheFinalize(t *testing.T) {
 	start := func(t *testing.T, db Executor, w *runLogWorker, tune func(*RunnerConfig)) (string, func()) {
 		t.Helper()
 		ctx := context.Background()
-		id, err := Insert(ctx, NewClient(execOf(db)), runLogArgs{}, InsertOpts{})
+		id, err := Insert(ctx, NewClient(db), runLogArgs{}, InsertOpts{})
 		require.NoError(t, err)
-		return id, drainInBackground(t, ctx, runLogRunner(t, db, NewSQLiteDriver(execOf(db)), w, tune))
+		return id, drainInBackground(t, ctx, runLogRunner(t, db, NewSQLiteDriver(db), w, tune))
 	}
 	runOf := func(t *testing.T, db Executor, jobID string) string {
 		t.Helper()
-		run, ok, err := LatestRun(context.Background(), execOf(db), jobID)
+		run, ok, err := LatestRun(context.Background(), db, jobID)
 		require.NoError(t, err)
 		require.True(t, ok)
 		return run.ID
@@ -520,7 +536,15 @@ func TestRunLogsAreWrittenByTheHeartbeatAndAfterTheFinalize(t *testing.T) {
 		wait()
 
 		var seqs []int64
-		require.NoError(t, gormOf(db).Model(&jobRunLogRow{}).Where("run_id = ?", runID).Order("seq").Pluck("seq", &seqs).Error)
+		require.NoError(t, queryEach(context.Background(), db, `SELECT seq FROM job_run_logs WHERE run_id = $1 ORDER BY seq`,
+			[]any{runID}, func(r Rows) error {
+				var seq int64
+				if err := r.Scan(&seq); err != nil {
+					return err
+				}
+				seqs = append(seqs, seq)
+				return nil
+			}))
 		require.Len(t, seqs, 701)
 		for i, seq := range seqs {
 			require.EqualValues(t, i+1, seq, "every sequence number once")
@@ -533,7 +557,7 @@ func TestRunLogsAreWrittenByTheHeartbeatAndAfterTheFinalize(t *testing.T) {
 		db := newWALFileDB(t)
 		failRunLogWrites(t, db, func(int64) bool { return true })
 		host := &hostLog{}
-		jobID, runID := runLoggingJob(t, db, NewSQLiteDriver(execOf(db)), logging(func(l *slog.Logger) { l.Info("lost") }),
+		jobID, runID := runLoggingJob(t, db, NewSQLiteDriver(db), logging(func(l *slog.Logger) { l.Info("lost") }),
 			func(c *RunnerConfig) {
 				c.HeartbeatInterval = -1
 				c.Logger = host.logger(slog.LevelInfo)
