@@ -30,6 +30,11 @@ func declaredSpec(slug string) PeriodicSpec {
 
 // declaringScheduler builds a Scheduler over db that declares specs and logs to h,
 // with the Driver db's dialect selects.
+//
+// Its election is off. The tests that build it call the reconcile activity's
+// pass themselves, on a Scheduler that never ran Run and so never led, and with
+// the election on that pass reconciles only on the leader;
+// TestReconcileRunsOnlyOnTheLeader proves that gate.
 func declaringScheduler(
 	t testing.TB, db Executor, h *captureHandler, interval time.Duration, specs ...PeriodicSpec,
 ) *Scheduler {
@@ -38,8 +43,42 @@ func declaringScheduler(
 	require.NoError(t, err)
 	return newSchedulerCfg(t, SchedulerConfig{
 		DB: db, Client: NewClient(db), Driver: driver, Logger: slog.New(h),
-		Periodics: specs, ReconcileInterval: interval,
+		Periodics: specs, ReconcileInterval: interval, Election: ElectionOff,
 	})
+}
+
+// TestReconcileRunsOnlyOnTheLeader proves the reconcile activity's two halves
+// under the election: every Scheduler retries the declarations its start-up
+// apply could not land, so each deploy's declaration lands; only the leader
+// re-creates a declaration whose row went missing.
+func TestReconcileRunsOnlyOnTheLeader(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	h := &captureHandler{}
+	driver, err := driverFor(db)
+	require.NoError(t, err)
+	s := newSchedulerCfg(t, SchedulerConfig{
+		DB: db, Client: NewClient(db), Driver: driver, Logger: slog.New(h),
+		Periodics: []PeriodicSpec{declaredSpec("a"), declaredSpec("b")},
+	})
+	ctx := context.Background()
+	failPeriodicInsert(t, db, "b", true)
+	s.applyDeclaredPeriodics(ctx)
+	require.True(t, s.hasPendingPeriodics())
+	require.NoError(t, DeletePeriodic(ctx, db, "a"))
+
+	s.reconcileOnce(ctx)
+	_, found := periodicRowBySlug(t, db, "b")
+	assert.True(t, found, "a standby retries its own start-up apply")
+	_, found = periodicRowBySlug(t, db, "a")
+	assert.False(t, found, "but leaves the reconcile to the leader")
+
+	s.elector.campaign(ctx)
+	require.NotNil(t, s.elector.current())
+	s.reconcileOnce(ctx)
+	_, found = periodicRowBySlug(t, db, "a")
+	assert.True(t, found, "the leader re-creates what went missing")
+	assert.Len(t, h.recordsFor(recreatedMessage), 1)
 }
 
 // periodicRowBySlug reads the job_periodics row for slug, reporting whether one

@@ -211,8 +211,8 @@ func insertQueueSamplesSQL(n int) string {
 }
 
 // sampleQueues is sampleQueuesOnce's work, returning its error. The insert and
-// the prune are a statement each, on the connection of the Scheduler's handle,
-// each committed on its own.
+// the prune are a statement each, in one transaction, so on the leader the
+// fence check guards both (election.go).
 func (s *Scheduler) sampleQueues(ctx context.Context) error {
 	// One now for the sample, its depths' ages and the prune: the database's on
 	// PostgreSQL, read once, unless the context carries a clock.
@@ -225,20 +225,21 @@ func (s *Scheduler) sampleQueues(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ex := withSQLiteTimes(s.db)
-	if len(depths) > 0 {
-		args := make([]any, 0, len(depths)*queueSampleColumnCount)
-		for _, d := range depths {
-			args = append(args, d.Queue, now, d.Ready, d.ScheduledAhead, d.Running, d.Paused,
-				d.OldestReadyAge.Milliseconds())
+	return inTx(ctx, s.db, func(ex Executor) error {
+		if len(depths) > 0 {
+			args := make([]any, 0, len(depths)*queueSampleColumnCount)
+			for _, d := range depths {
+				args = append(args, d.Queue, now, d.Ready, d.ScheduledAhead, d.Running, d.Paused,
+					d.OldestReadyAge.Milliseconds())
+			}
+			if _, err := ex.Exec(ctx, insertQueueSamplesSQL(len(depths)), args...); err != nil {
+				return fmt.Errorf("write queue samples: %w", err)
+			}
 		}
-		if _, err := ex.Exec(ctx, insertQueueSamplesSQL(len(depths)), args...); err != nil {
-			return fmt.Errorf("write queue samples: %w", err)
+		if _, err := ex.Exec(ctx, `DELETE FROM job_queue_samples WHERE sampled_at < $1`,
+			now.Add(-s.queueSampleRetention)); err != nil {
+			return fmt.Errorf("prune queue samples: %w", err)
 		}
-	}
-	if _, err := ex.Exec(ctx, `DELETE FROM job_queue_samples WHERE sampled_at < $1`,
-		now.Add(-s.queueSampleRetention)); err != nil {
-		return fmt.Errorf("prune queue samples: %w", err)
-	}
-	return nil
+		return nil
+	})
 }

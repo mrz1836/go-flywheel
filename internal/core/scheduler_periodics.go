@@ -193,8 +193,9 @@ func (s *Scheduler) applyPendingPeriodics(ctx context.Context) map[string]struct
 }
 
 // reconcileOnce is the reconcile activity's pass. It first retries any
-// declaration the start-up apply could not land, then — when the pass is on —
-// runs the insert-only reconcile over every other declaration.
+// declaration the start-up apply could not land, on every Scheduler, then —
+// when the pass is on, and only on the leader — runs the insert-only reconcile
+// over every other declaration.
 //
 // A declaration still pending is left out of the reconcile. It was never
 // created, so re-creating it there would log drift where there was only a failed
@@ -203,6 +204,11 @@ func (s *Scheduler) applyPendingPeriodics(ctx context.Context) map[string]struct
 func (s *Scheduler) reconcileOnce(ctx context.Context) {
 	pending := s.applyPendingPeriodics(ctx)
 	if s.reconcileInterval <= 0 {
+		return
+	}
+	ctx, release, leads := LeaderScope(ctx, s)
+	defer release()
+	if !leads {
 		return
 	}
 	if _, err := s.reconcilePeriodics(ctx, pending); err != nil {
@@ -227,11 +233,13 @@ func (s *Scheduler) reconcileOnce(ctx context.Context) {
 // the count of those that landed.
 //
 // It parallels Tick and Sweep: the reconcile activity calls it every
-// ReconcileInterval, and a host driving its own maintenance loop can call it
-// directly. It does not apply a changed declaration — Run does that on start —
-// and it skips a declaration Run's start-up apply has not landed yet, which that
-// apply's retry owns: one that was never created is never reported as re-created.
-// It returns (0, nil) without touching the database when nothing is left to check.
+// ReconcileInterval, on the leader alone, and a host driving its own
+// maintenance loop can call it directly, whether or not this Scheduler leads.
+// It does not apply a changed declaration — Run does that on start — and it
+// skips a declaration Run's start-up apply has not landed yet, which that
+// apply's retry owns: one that was never created is never reported as
+// re-created. It returns (0, nil) without touching the database when nothing is
+// left to check.
 func (s *Scheduler) ReconcilePeriodics(ctx context.Context) (int, error) {
 	return s.reconcilePeriodics(ctx, s.pendingSlugs())
 }

@@ -40,7 +40,10 @@ func txEach(ex Executor) func(ctx context.Context, fn func(Executor) error) erro
 	}
 }
 
-// inBegunTx runs fn in a transaction b begins.
+// inBegunTx runs fn in a transaction b begins. When ctx carries a leader's
+// fence, a pass of the Scheduler that leads (withLeaderFence), the transaction's
+// first statement checks it, and a check that finds the lease another holder's
+// fails the transaction with errNotLeader before fn runs.
 func inBegunTx(ctx context.Context, b Beginner, fn func(Executor) error) error {
 	tx, err := b.Begin(ctx)
 	if err != nil {
@@ -52,6 +55,11 @@ func inBegunTx(ctx context.Context, b Beginner, fn func(Executor) error) error {
 			_ = tx.Rollback(context.WithoutCancel(ctx))
 		}
 	}()
+	if f := leaderFenceFrom(ctx); f != nil {
+		if err := f.check(ctx, tx); err != nil {
+			return err
+		}
+	}
 	if err := fn(&txScope{ex: tx}); err != nil {
 		return err
 	}

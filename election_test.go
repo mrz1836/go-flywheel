@@ -84,6 +84,9 @@ func newElectScheduler(db flywheel.Executor) (*flywheel.Scheduler, error) {
 		RetentionMaxAge:     time.Hour,
 		RetentionInterval:   electTick,
 		QueueSampleInterval: electTick,
+		LeaderLease:         electLease,
+		LeaderRenewInterval: electRenew,
+		LeaderPollInterval:  electRenew,
 		Periodics: []flywheel.PeriodicSpec{{
 			Slug: "elect-every-second", Kind: electKind, Every: electTick, Active: true,
 		}},

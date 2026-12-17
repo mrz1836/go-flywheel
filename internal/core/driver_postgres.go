@@ -34,9 +34,9 @@ func NewPostgresDriverWithOptions(db Executor, opts DriverOpts) Driver {
 //
 // SKIP LOCKED is what makes two concurrent sweeps safe: each takes a disjoint
 // batch instead of one blocking on the other's row locks for a whole
-// transaction. It does not make concurrent sweeps correct *as a deployment* —
-// the scheduler is a singleton by design — it makes an accidental second one a
-// throughput cost rather than an outage.
+// transaction. With the election on, only the leading Scheduler's Run sweeps;
+// a sweep beside it, a host's own Sweep call or a Scheduler with ElectionOff, is
+// then a throughput cost rather than an outage.
 func (d *postgresDriver) Sweep(ctx context.Context, now time.Time) (int, error) {
 	return d.sweep(ctx, now, d.reclaimExpired)
 }

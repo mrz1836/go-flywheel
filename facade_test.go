@@ -27,6 +27,10 @@ var facadeExempt = map[string]string{
 		"packages outside the core, such as the node registry",
 	"DatabaseNow": "reads now as the core does, the database's on PostgreSQL, for go-flywheel's own packages " +
 		"outside the core, such as the node registry",
+	"SetLeaderHolder": "makes a Scheduler campaign under a registering Node's id, so the node registry can mark " +
+		"the leading node; a Node calls it before Run",
+	"LeaderScope": "runs a pass only on the Scheduler that leads, under its fence, for go-flywheel's own " +
+		"packages outside the core, such as the node registry's prune",
 }
 
 // exportedDecls returns the exported top-level names declared in dir's non-test

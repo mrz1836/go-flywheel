@@ -440,7 +440,8 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 		},
 	)
 
-	// The queue-depth sampler, at +9s, through a running Scheduler.
+	// The queue-depth sampler, at +9s, through a running Scheduler, which leads
+	// through the run and resigns as it stops.
 	runGoldenSampler(t, db, client, driver, at(9*time.Second))
 	pin("after the sampler",
 		goldenRow{
@@ -448,6 +449,24 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 			[]any{"idle"},
 			"2026-03-08 14:30:09.123456789+00:00", "",
 			"the queue sampler: the clock, in UTC",
+		},
+		goldenRow{
+			"job_leaders", "acquired_at", "name = $1",
+			[]any{"scheduler"},
+			"2026-03-08 14:30:09.123456789+00:00", "",
+			"the election's acquire: the clock, in UTC",
+		},
+		goldenRow{
+			"job_leaders", "renewed_at", "name = $1",
+			[]any{"scheduler"},
+			"2026-03-08 14:30:09.123456789+00:00", "",
+			"the election's acquire, and every renewal: the clock, in UTC",
+		},
+		goldenRow{
+			"job_leaders", "expires_at", "name = $1",
+			[]any{"scheduler"},
+			"2026-03-08 14:30:09.123456789+00:00", "",
+			"the election's resign as the Scheduler stops: the clock, in UTC",
 		},
 	)
 
@@ -550,7 +569,7 @@ func assertEveryTimeColumnCovered(t *testing.T, db core.Executor, covered map[st
 	tables := []string{
 		"jobs", "job_runs", "job_periodics", "job_run_finishes", "job_stats_hourly", "job_stats_progress",
 		"job_audit", "job_kinds", "job_error_groups_hourly", "job_queue_samples", "job_nodes", "job_queues",
-		"job_run_logs", "limiter_buckets", "limiter_holds", "job_schema_migrations",
+		"job_run_logs", "limiter_buckets", "limiter_holds", "job_leaders", "job_schema_migrations",
 	}
 	total := 0
 	for _, table := range tables {
@@ -568,5 +587,5 @@ func assertEveryTimeColumnCovered(t *testing.T, db core.Executor, covered map[st
 		require.NoError(t, rows.Err())
 		require.NoError(t, rows.Close())
 	}
-	assert.Equal(t, 34, total, "the runtime's tables carry 34 time columns")
+	assert.Equal(t, 37, total, "the runtime's tables carry 37 time columns")
 }

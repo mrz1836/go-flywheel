@@ -64,6 +64,10 @@ type Scheduler struct {
 	periodicsMu      sync.Mutex
 	pendingPeriodics []PeriodicSpec
 	applyFailed      bool
+
+	// elector holds this Scheduler's part in the leader election (election.go);
+	// nil with ElectionOff, when every activity runs on every Scheduler.
+	elector *elector
 }
 
 // SchedulerConfig configures a Scheduler. DB, Client, and Driver are required;
@@ -196,9 +200,11 @@ type SchedulerConfig struct {
 	// writes no samples, and the Scheduler then needs no table for them; set, it
 	// refuses to start, with ErrSchemaOutdated, against a schema without
 	// job_queue_samples. A minute is a sensible cadence: a sample is the reads
-	// QueueDepths makes and one insert of a row per queue. Run it on one
-	// Scheduler per database; a duplicate's sample at the same instant is kept
-	// once.
+	// QueueDepths makes and one transaction that inserts a row per queue and
+	// prunes the old ones. With the election on (Election), only the leader
+	// samples, so several Schedulers on one database write one sample per
+	// interval; with it off, each samples, and a duplicate's sample at the same
+	// instant is kept once.
 	QueueSampleInterval time.Duration
 	// QueueSampleRetention is how long queue samples are kept: each sampling pass
 	// deletes those older. Zero (or negative) selects 30 days.
@@ -220,9 +226,9 @@ type SchedulerConfig struct {
 	// cadence — a pass with nothing to roll is two primary-key reads and a range
 	// delete that finds nothing, and writes no row.
 	//
-	// Run it on one Scheduler per database, as CONTRACT.md already asks of the
-	// Scheduler. A duplicate is harmless — every pass replaces whole hours,
-	// idempotently — only wasted work.
+	// With the election on (Election), only the leader rolls up, however many
+	// Schedulers run on the database. With it off, a duplicate is harmless —
+	// every pass replaces whole hours, idempotently — only wasted work.
 	StatsRollupInterval time.Duration
 	// StatsRollupGrace is how long after an hour ends the rollup waits before
 	// closing it, so a run that finalizes a moment late still lands in its own
@@ -293,6 +299,46 @@ type SchedulerConfig struct {
 	// pass on, a declaration still waiting on that retry is left out of it, so one
 	// that keeps failing holds back only itself.
 	ReconcileInterval time.Duration
+
+	// Election makes the Schedulers on one database elect a leader, so running
+	// several (two replicas, a rolling deploy's overlap) is safe and costs no
+	// more than running one. The zero value and ElectionOn elect; ElectionOff
+	// runs every activity on every Scheduler, as before the election existed.
+	// Turn it off only to compare the two. NewSchedulerWithConfig refuses any
+	// other value.
+	//
+	// The leader holds a lease, a row of job_leaders timed by the database's
+	// clock, and renews it every LeaderRenewInterval; the others stand by and
+	// try to take it every LeaderPollInterval. Only the leader runs what Run
+	// drives: the periodic tick, the lease sweep, retention, the queue-health
+	// pulse, the stats rollup, the queue samples, and the reconcile pass.
+	// Every Scheduler still applies its declared Periodics on start, and Tick,
+	// Sweep, PruneRetention, RollupStats, ReconcilePeriodics and SampleHealth
+	// act whether or not it leads.
+	//
+	// The leader stands down at its own deadline, a lease less one renewal
+	// interval after the start of its last successful renewal, by its monotonic
+	// clock, so a process that pauses never acts after another could have taken
+	// over; every transaction a leader's pass begins first checks the lease's
+	// fence, a counter that grows on every change of holder; and a Scheduler
+	// whose Run returns while it leads gives the lease up at once. See
+	// docs/CONTRACT.md, "The scheduler elects a leader".
+	//
+	// With it on, Run refuses to start, with ErrSchemaOutdated, on a database
+	// without job_leaders.
+	Election ElectionMode
+	// LeaderLease is how long the leader's lease lasts from its last renewal: a
+	// crashed leader is replaced within about LeaderLease plus
+	// LeaderPollInterval. Zero (or negative) selects 15 seconds. It must be more
+	// than twice LeaderRenewInterval, or NewSchedulerWithConfig refuses it: the
+	// leader stands down one renewal interval before its lease runs out.
+	LeaderLease time.Duration
+	// LeaderRenewInterval is how often the leader renews its lease, and how long
+	// it waits for one renewal or acquire. Zero (or negative) selects 5 seconds.
+	LeaderRenewInterval time.Duration
+	// LeaderPollInterval is how often a Scheduler that stands by tries to take
+	// the lease. Zero (or negative) selects 5 seconds.
+	LeaderPollInterval time.Duration
 }
 
 // NewScheduler returns a Scheduler over db and the producer client with the
@@ -425,7 +471,40 @@ func NewSchedulerWithConfig(cfg SchedulerConfig) (*Scheduler, error) {
 	if err := s.configureStats(cfg); err != nil {
 		return nil, err
 	}
+	if err := s.configureElection(cfg); err != nil {
+		return nil, err
+	}
 	return s, nil
+}
+
+// configureElection validates cfg's election settings and, with the election
+// on, builds the Scheduler's elector with the defaults for any zero setting.
+func (s *Scheduler) configureElection(cfg SchedulerConfig) error {
+	switch cfg.Election {
+	case "", ElectionOn:
+	case ElectionOff:
+		return nil
+	default:
+		return fmt.Errorf("jobs: scheduler config: %w", newValidationError("election",
+			fmt.Sprintf("%q is neither %q nor %q", cfg.Election, ElectionOn, ElectionOff)))
+	}
+	lease, renew, poll := cfg.LeaderLease, cfg.LeaderRenewInterval, cfg.LeaderPollInterval
+	if lease <= 0 {
+		lease = defaultLeaderLease
+	}
+	if renew <= 0 {
+		renew = defaultLeaderRenewInterval
+	}
+	if poll <= 0 {
+		poll = defaultLeaderPollInterval
+	}
+	if lease <= 2*renew {
+		return fmt.Errorf("jobs: scheduler config: %w", newValidationError("leader_lease",
+			fmt.Sprintf("%s must be more than twice LeaderRenewInterval (%s): the leader stands down "+
+				"one renewal interval before its lease runs out", lease, renew)))
+	}
+	s.elector = newElector(s.db, s.logger, lease, renew, poll)
+	return nil
 }
 
 // configureRetentionRules validates cfg's RetentionRules and keeps a copy of
@@ -482,6 +561,12 @@ type activity struct {
 	// goroutine exits instead of ticking into an early return for the rest of
 	// Run. Nil runs the activity until ctx is cancelled.
 	done func() bool
+	// scope, when set, gates each pass on leadership: it returns the context the
+	// pass runs on, carrying the leader's fence and cancelled when its term
+	// ends, and the function that releases it, or false on a Scheduler that
+	// stands by, which skips the tick. Nil runs every tick, as every activity
+	// does with ElectionOff.
+	scope func(context.Context) (context.Context, func(), bool)
 }
 
 // loop runs the activity until ctx is cancelled, or until its done hook reports
@@ -503,8 +588,17 @@ func (a *activity) loop(ctx context.Context, logger *slog.Logger) {
 }
 
 // tick runs one pass unless the previous one is still going, in which case it
-// records and logs the skip.
+// records and logs the skip. A leader-only activity's tick on a Scheduler that
+// stands by does nothing.
 func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
+	if a.scope != nil {
+		scoped, release, ok := a.scope(ctx)
+		if !ok {
+			return
+		}
+		defer release()
+		ctx = scoped
+	}
 	if !a.running.CompareAndSwap(false, true) {
 		logger.WarnContext(ctx, "jobs: maintenance tick skipped, previous pass still running",
 			"activity", a.name,
@@ -536,6 +630,18 @@ func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 // can overlap itself: a tick arriving while its predecessor is still running is
 // skipped and logged at warn rather than queued behind it.
 //
+// With the election on (SchedulerConfig.Election, the default), Run first
+// campaigns for the lease, before any activity starts, so a lone Scheduler
+// leads from its first tick, and then renews it while it leads or campaigns
+// again every LeaderPollInterval while it stands by. Every activity but the
+// start-up apply's retry runs only while this Scheduler leads, each pass under
+// the lease's fence; one that stands by keeps its activities ticking and skips
+// every pass. Run gives the lease up as it returns, so a standby takes over at
+// its next poll. Each change of leadership is logged at warn, carrying the
+// fence and the holder: "jobs: scheduler leadership gained", "lost to another
+// holder", "stood down at its deadline", "fence check failed"; the resign at
+// info.
+//
 // Run returns only when ctx is cancelled, and waits for any in-flight pass
 // before returning. That wait is bounded by one batch rather than one backlog —
 // which is true only because the sweep and the retention prune are batched, and
@@ -543,9 +649,10 @@ func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 //
 // The one early return is a schema older than the binary: before starting any
 // activity, Run checks that the tables its sweep writes, job_periodics (which its
-// tick reads), with the stats rollup on, the rollup's tables, and, with
-// QueueSampleInterval set, job_queue_samples carry every column, and returns
-// ErrSchemaOutdated naming what is missing.
+// tick reads), with the stats rollup on, the rollup's tables, with
+// QueueSampleInterval set, job_queue_samples, and with the election on,
+// job_leaders carry every column, and returns ErrSchemaOutdated naming what is
+// missing.
 func (s *Scheduler) Run(ctx context.Context) error {
 	if err := s.checkSchema(ctx); err != nil {
 		return err
@@ -553,7 +660,21 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	// The apply runs before activities() so the reconcile activity is built for a
 	// retry the apply left pending.
 	s.applyDeclaredPeriodics(ctx)
+	if s.elector == nil {
+		s.runActivities(ctx, s.activities())
+		return fmt.Errorf("jobs: scheduler stopped: %w", ctx.Err())
+	}
+	// The first campaign runs before any activity starts, so a lone Scheduler
+	// leads from its first tick.
+	s.elector.campaign(ctx)
+	elected := make(chan struct{})
+	go func() {
+		defer close(elected)
+		s.elector.run(ctx)
+	}()
 	s.runActivities(ctx, s.activities())
+	<-elected
+	s.elector.resign(ctx)
 	return fmt.Errorf("jobs: scheduler stopped: %w", ctx.Err())
 }
 
@@ -585,28 +706,31 @@ func (s *Scheduler) runActivities(ctx context.Context, activities []*activity) {
 // the pass disabled only while a start-up apply that failed is waiting to be
 // retried — its goroutine exits once the retry lands.
 func (s *Scheduler) activities() []*activity {
+	// Every activity but the reconcile runs on the leader alone; the reconcile
+	// gates its own pass, since every Scheduler retries its start-up apply.
+	leaderOnly := s.leaderOnlyScope()
 	acts := []*activity{
-		{name: "periodic", interval: s.tickInterval, run: s.tickOnce},
-		{name: "sweep", interval: s.sweepInterval, run: s.sweepOnce},
+		{name: "periodic", interval: s.tickInterval, run: s.tickOnce, scope: leaderOnly},
+		{name: "sweep", interval: s.sweepInterval, run: s.sweepOnce, scope: leaderOnly},
 	}
 	if s.retentionEnabled() {
 		acts = append(acts, &activity{
-			name: "retention", interval: s.retentionInterval, run: s.pruneOnce,
+			name: "retention", interval: s.retentionInterval, run: s.pruneOnce, scope: leaderOnly,
 		})
 	}
 	if s.healthSampleInterval > 0 {
 		acts = append(acts, &activity{
-			name: "health", interval: s.healthSampleInterval, run: s.logHealth,
+			name: "health", interval: s.healthSampleInterval, run: s.logHealth, scope: leaderOnly,
 		})
 	}
 	if s.statsInterval > 0 {
 		acts = append(acts, &activity{
-			name: "stats", interval: s.statsInterval, run: s.rollupOnce,
+			name: "stats", interval: s.statsInterval, run: s.rollupOnce, scope: leaderOnly,
 		})
 	}
 	if s.queueSampleInterval > 0 {
 		acts = append(acts, &activity{
-			name: "queue samples", interval: s.queueSampleInterval, run: s.sampleQueuesOnce,
+			name: "queue samples", interval: s.queueSampleInterval, run: s.sampleQueuesOnce, scope: leaderOnly,
 		})
 	}
 	if s.reconcileEnabled() {
@@ -616,6 +740,15 @@ func (s *Scheduler) activities() []*activity {
 		})
 	}
 	return acts
+}
+
+// leaderOnlyScope returns the scope a leader-only activity runs its passes in:
+// the elector's, or nil with ElectionOff, which runs every pass.
+func (s *Scheduler) leaderOnlyScope() func(context.Context) (context.Context, func(), bool) {
+	if s.elector == nil {
+		return nil
+	}
+	return s.elector.scope
 }
 
 // tickOnce fires every due periodic definition once.
@@ -688,15 +821,18 @@ func (s *Scheduler) pruneJobs(ctx context.Context) {
 }
 
 // logMaintenanceError logs a maintenance failure, with any extra attrs after the
-// error, suppressing the ones that are just the shutdown arriving.
+// error, suppressing the ones that are just the shutdown arriving, or the end
+// of a leader's term.
 //
 // A cancelled sweep or prune is what a clean drain looks like from inside the
 // activity: the batched implementations report partial progress plus the
 // context error, which is correct for a caller and noise in a log. Without this
 // every ordinary shutdown would gain an error line the unbounded implementation
-// never produced — a new alert for a non-event.
+// never produced — a new alert for a non-event. A term that ends cancels its
+// passes the same way, and a pass whose fence check failed (errNotLeader) is one
+// a takeover stopped; the elector logs the term's end once, at warn.
 func (s *Scheduler) logMaintenanceError(ctx context.Context, msg string, err error, attrs ...any) {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errNotLeader) {
 		return
 	}
 	s.logger.ErrorContext(ctx, msg, append([]any{"error", err}, attrs...)...)
@@ -707,7 +843,7 @@ func (s *Scheduler) logMaintenanceError(ctx context.Context, msg string, err err
 // is testable directly, and lets a host reuse the Scheduler's db handle as the
 // sampler behind a `/metrics` endpoint. With SchedulerConfig.HealthQueues set,
 // it reads only those queues, so gauges sampled through it are scoped as the
-// pulse is.
+// pulse is. It reads whether or not this Scheduler leads.
 func (s *Scheduler) SampleHealth(ctx context.Context) (QueueHealth, error) {
 	return SampleQueueHealthWithOptions(ctx, s.db, QueueHealthOpts{Queues: s.healthQueues})
 }
@@ -728,7 +864,7 @@ func (s *Scheduler) SampleHealth(ctx context.Context) (QueueHealth, error) {
 func (s *Scheduler) logHealth(ctx context.Context) {
 	qh, err := s.SampleHealth(ctx)
 	if err != nil {
-		s.logger.ErrorContext(ctx, "jobs: queue health sample failed", "error", err)
+		s.logMaintenanceError(ctx, "jobs: queue health sample failed", err)
 		return
 	}
 	attrs := []any{
@@ -751,6 +887,11 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 // it past now. Now is read once for the tick: on PostgreSQL the database's
 // now(), unless the context carries a clock (clock.WithClock), and on SQLite
 // the process's clock.
+//
+// Tick fires whether or not this Scheduler leads: the election gates only the
+// activities Run drives, so a host or a test that ticks by hand keeps doing
+// so. Each fire is idempotent on its bucket's unique key, so a Tick beside the
+// leader's own enqueues no bucket twice.
 func (s *Scheduler) Tick(ctx context.Context) (int, error) {
 	ex := withSQLiteTimes(s.db)
 	// One now for the whole tick: on PostgreSQL the database's, so whether a
@@ -807,6 +948,10 @@ const duePeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ` +
 // timing. The jobs reach the event on the context this passes to Driver.Sweep
 // (see SweepEvent.Jobs), and so does the Client whose InsertHook stamps the
 // barrier continuations a discard fires.
+//
+// Sweep reclaims whether or not this Scheduler leads: the election gates only
+// the sweep activity Run drives, so a host that sweeps by hand, on a Scheduler
+// built for that alone, keeps doing so. Two sweeps take disjoint batches.
 func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
 	start := processNow(ctx)
 	reportCtx, report := withSweepReport(ctx)
@@ -838,6 +983,9 @@ func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
 // With the stats rollup enabled the pass holds for it, as
 // RetentionOpts.HoldForStatsRollup does: retention never deletes a run before
 // the rollup has counted it, and nothing is pruned until the rollup has run.
+//
+// It prunes whether or not this Scheduler leads; the election gates only the
+// retention activity Run drives.
 func (s *Scheduler) PruneRetention(ctx context.Context) (int64, error) {
 	if s.retentionMaxAge <= 0 {
 		return 0, nil

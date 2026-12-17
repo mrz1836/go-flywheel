@@ -607,8 +607,8 @@ func maintenanceStatementSuite(t *testing.T, open dbOpener) {
 	})
 	log.take()
 	require.NoError(t, s.sampleQueues(ctx))
-	assert.Equal(t, []string{"SELECT", "SELECT", "SELECT", "SELECT", "INSERT", "DELETE"}, log.take(),
-		"a sample: QueueDepths' four reads, the insert, the prune")
+	assert.Equal(t, cat([]string{"SELECT", "SELECT", "SELECT", "SELECT"}, tx("INSERT", "DELETE")), log.take(),
+		"a sample: QueueDepths' four reads, then the insert and the prune in one transaction")
 
 	if pg {
 		return
