@@ -54,6 +54,15 @@ func captureClaimSQL(
 	ctx context.Context, t *testing.T, db Executor, queues []string, class ExecutorClass, claimAny bool,
 ) string {
 	t.Helper()
+	return inlineSQL(captureClaim(ctx, t, db, queues, class, claimAny))
+}
+
+// captureClaim returns the statement the PostgreSQL driver emits for one claim
+// and the values bound to it, as captureClaimSQL records them.
+func captureClaim(
+	ctx context.Context, t *testing.T, db Executor, queues []string, class ExecutorClass, claimAny bool,
+) (string, []any) {
+	t.Helper()
 
 	var claim struct {
 		sql  string
@@ -74,7 +83,7 @@ func captureClaimSQL(
 	require.NoError(t, tx.Rollback(ctx))
 	require.NoError(t, err)
 	require.NotEmpty(t, strings.TrimSpace(claim.sql), "the driver sent no claim")
-	return inlineSQL(claim.sql, claim.args)
+	return claim.sql, claim.args
 }
 
 // explainClaim runs EXPLAIN (ANALYZE) on a captured claim and returns the plan.
@@ -186,6 +195,54 @@ func TestClaimReachesItsIndex(t *testing.T) {
 			assert.NotContains(t, claimed, "Sort",
 				"a sort above the scan means the claim ordered the whole ready set to return %d rows; plan was:\n%s",
 				planProbeLimit, plan)
+		})
+	}
+}
+
+// TestClaimReachesItsIndexWithAGenericPlan explains the claim as the database
+// runs it once its plan is cached: prepared, with its values left as
+// parameters. The claim compares due times against the database's clock with
+// COALESCE($n::timestamptz, now()), and a generic plan must still walk
+// jobs_ready with that bound, which an explain of the statement with its values
+// written in cannot show.
+func TestClaimReachesItsIndexWithAGenericPlan(t *testing.T) {
+	ctx := context.Background()
+	db := NewPostgresIsolatedDB(t)
+	seedPlanProbeJobs(ctx, t, db, []string{"q0", "q1", "q2"})
+
+	for _, tc := range []struct {
+		name     string
+		class    ExecutorClass
+		claimAny bool
+	}{
+		{name: "a routed claim", class: "probe"},
+		{name: "a ClaimAnyClass claim", claimAny: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql, args := captureClaim(ctx, t, db, []string{"q0"}, tc.class, tc.claimAny)
+			assert.Contains(t, sql, "now()", "the claim compares due times against the database's clock")
+
+			tx, err := testDBOf(t, db).Begin(ctx)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback(ctx) }()
+			_, err = tx.Exec(ctx, `SET LOCAL plan_cache_mode = force_generic_plan`)
+			require.NoError(t, err)
+			_, err = tx.Exec(ctx, `PREPARE claim_generic_probe AS `+sql)
+			require.NoError(t, err)
+			defer func() { _, _ = tx.Exec(ctx, `DEALLOCATE claim_generic_probe`) }()
+			values := make([]string, len(args))
+			for i, arg := range args {
+				values[i] = sqlLiteral(arg)
+			}
+			lines, err := queryStrings(ctx, tx, `EXPLAIN EXECUTE claim_generic_probe(`+strings.Join(values, ", ")+`)`)
+			require.NoError(t, err)
+			plan := strings.Join(lines, "\n")
+
+			claimed := claimCTEPlan(t, plan)
+			assert.Contains(t, claimed, "$1", "the plan is the generic one; plan was:\n%s", plan)
+			assert.Contains(t, claimed, "Index Scan using jobs_ready", "plan was:\n%s", plan)
+			assert.NotContains(t, claimed, "Seq Scan", "plan was:\n%s", plan)
+			assert.NotContains(t, claimed, "Sort", "plan was:\n%s", plan)
 		})
 	}
 }
