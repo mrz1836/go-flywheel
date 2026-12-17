@@ -3,6 +3,9 @@
 package core
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -20,8 +23,11 @@ func TestStatsIndexesHaveTheirShapePostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	def := func(name string) string {
 		var d string
-		require.NoError(t, gormOf(db).Raw(`SELECT indexdef FROM pg_indexes
-			WHERE schemaname = current_schema() AND indexname = ?`, name).Scan(&d).Error)
+		// A missing index leaves d empty, for the assertion below to name it.
+		if err := db.QueryRow(context.Background(), `SELECT indexdef FROM pg_indexes
+			WHERE schemaname = current_schema() AND indexname = $1`, name).Scan(&d); !errors.Is(err, sql.ErrNoRows) {
+			require.NoError(t, err)
+		}
 		require.NotEmpty(t, d, "%s must be installed by Migrate", name)
 		return strings.ToLower(d)
 	}
@@ -35,12 +41,12 @@ func TestStatsIndexesHaveTheirShapePostgres(t *testing.T) {
 	// The schema and table filters run first, in a materialized CTE: an indexdef
 	// predicate beside them may be evaluated on another schema's index while a
 	// parallel test drops it ("could not open relation with OID").
-	require.NoError(t, gormOf(db).Raw(`WITH idx AS MATERIALIZED (
+	require.NoError(t, db.QueryRow(context.Background(), `WITH idx AS MATERIALIZED (
 			SELECT x.indexrelid FROM pg_index x
 			JOIN pg_class t ON t.oid = x.indrelid
 			JOIN pg_namespace n ON n.oid = t.relnamespace
 			WHERE n.nspname = current_schema() AND t.relname = 'job_runs')
-		SELECT count(*) FROM idx WHERE pg_get_indexdef(indexrelid) ILIKE '%finished_at%'`).Scan(&onRuns).Error)
+		SELECT count(*) FROM idx WHERE pg_get_indexdef(indexrelid) ILIKE '%finished_at%'`).Scan(&onRuns))
 	assert.Zero(t, onRuns, "nothing on job_runs indexes finished_at: the finalize UPDATE must stay HOT-eligible")
 
 	jobs := def("jobs_finished")
@@ -60,7 +66,8 @@ func TestNewReadsReachTheirIndexesPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	seedPlanData(t, db)
-	require.NoError(t, gormOf(db).Exec(`ANALYZE jobs; ANALYZE job_runs; ANALYZE job_run_finishes; ANALYZE job_stats_hourly`).Error)
+	_, err := db.Exec(context.Background(), `ANALYZE jobs; ANALYZE job_runs; ANALYZE job_run_finishes; ANALYZE job_stats_hourly`)
+	require.NoError(t, err)
 	for _, r := range planReaders {
 		t.Run(r.name, func(t *testing.T) {
 			for _, stmt := range captureSQL(t, db, func(db Executor) { r.run(t, db) }) {
@@ -83,9 +90,10 @@ func TestWindowAggregateRangeScansTheFinishedIndexPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	seedPlanData(t, db)
-	require.NoError(t, gormOf(db).Exec(`ANALYZE job_runs; ANALYZE job_run_finishes`).Error)
+	_, err := db.Exec(context.Background(), `ANALYZE job_runs; ANALYZE job_run_finishes`)
+	require.NoError(t, err)
 	stmts := captureSQL(t, db, func(db Executor) {
-		_, err := aggregateRuns(fixedClockCtx(rollupBase), execOf(db), rollupBase, rollupBase.Add(time.Hour), statsFilter{})
+		_, err := aggregateRuns(fixedClockCtx(rollupBase), db, rollupBase, rollupBase.Add(time.Hour), statsFilter{})
 		require.NoError(t, err)
 	})
 	plan := forcedIndexPlan(t, db, stmts[0])

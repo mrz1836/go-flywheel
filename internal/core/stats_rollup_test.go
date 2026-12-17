@@ -27,10 +27,10 @@ func rollupSuite(t *testing.T, open dbOpener) {
 			discardRun("a", h.Add(30*time.Minute)), okRun("b", h.Add(40*time.Minute), 30),
 		})
 		ctx := fixedClockCtx(h.Add(2 * time.Hour))
-		_, err := rollupHour(ctx, execOf(db), h, h.Add(2*time.Hour), false, coverageStep{})
+		_, err := rollupHour(ctx, db, h, h.Add(2*time.Hour), false, coverageStep{})
 		require.NoError(t, err)
 		first := statsRows(t, db)
-		_, err = rollupHour(ctx, execOf(db), h, h.Add(3*time.Hour), false, coverageStep{})
+		_, err = rollupHour(ctx, db, h, h.Add(3*time.Hour), false, coverageStep{})
 		require.NoError(t, err)
 		assert.Equal(t, first, statsRows(t, db), "a re-roll is a replace with the same values")
 		require.Len(t, first, 5, "two groups, their two per-kind totals, and the hour's total")
@@ -56,12 +56,12 @@ func rollupSuite(t *testing.T, open dbOpener) {
 		gone.ID = "run-gone"
 		seedHistory(t, db, []histRun{okRun("kept", h.Add(5*time.Minute), 100), gone})
 		ctx := fixedClockCtx(h.Add(2 * time.Hour))
-		_, err := rollupHour(ctx, execOf(db), h, h, false, coverageStep{})
+		_, err := rollupHour(ctx, db, h, h, false, coverageStep{})
 		require.NoError(t, err)
 		require.Len(t, groupStatsRows(t, db), 2)
 
-		require.NoError(t, gormOf(db).Where("id = ?", "run-gone").Delete(&jobRunRow{}).Error)
-		_, err = rollupHour(ctx, execOf(db), h, h, false, coverageStep{})
+		mustExec(t, db, "DELETE FROM job_runs WHERE id = $1", "run-gone")
+		_, err = rollupHour(ctx, db, h, h, false, coverageStep{})
 		require.NoError(t, err)
 		rows := groupStatsRows(t, db)
 		require.Len(t, rows, 1, "replace semantics: a group the recompute no longer produces disappears")
@@ -122,13 +122,13 @@ func rollupSuite(t *testing.T, open dbOpener) {
 		now := hourAt(rollupBase, 31)
 		cfg := rollupConfig{grace: defaultStatsRollupGrace, maxHours: 24, retention: defaultStatsRetention}
 
-		res, err := rollupPass(fixedClockCtx(now), execOf(db), now, cfg)
+		res, err := rollupPass(fixedClockCtx(now), db, now, cfg)
 		require.NoError(t, err)
 		assert.Equal(t, 24, res.Hours)
 		assert.False(t, res.CaughtUp)
 		assert.Equal(t, hourAt(rollupBase, 24), res.Watermark)
 
-		res, err = rollupPass(fixedClockCtx(now), execOf(db), now, cfg)
+		res, err = rollupPass(fixedClockCtx(now), db, now, cfg)
 		require.NoError(t, err)
 		assert.Equal(t, 6, res.Hours)
 		assert.True(t, res.CaughtUp)
@@ -158,7 +158,7 @@ func rollupSuite(t *testing.T, open dbOpener) {
 		rollupAll(t, db, now)
 		require.Len(t, groupStatsRows(t, db), 2)
 
-		res, err := rollupPass(fixedClockCtx(now), execOf(db), now,
+		res, err := rollupPass(fixedClockCtx(now), db, now,
 			rollupConfig{grace: defaultStatsRollupGrace, maxHours: 24, retention: 24 * time.Hour})
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, res.Pruned, "the hour's group, per-kind total, and total")
@@ -178,23 +178,23 @@ func rollupSuite(t *testing.T, open dbOpener) {
 		ctx := fixedClockCtx(now)
 		rollupAll(t, db, now)
 
-		res, err := RebuildStats(ctx, execOf(db), RebuildOpts{From: h.Add(-time.Hour), To: now.Add(24 * time.Hour)})
+		res, err := RebuildStats(ctx, db, RebuildOpts{From: h.Add(-time.Hour), To: now.Add(24 * time.Hour)})
 		require.NoError(t, err)
 		assert.Equal(t, hourAt(rollupBase, 2), res.To, "To is clamped to the last closed hour")
 		assert.Equal(t, 3, res.Hours)
 
 		// Retention (or a host) deletes a run after its hour was rolled up.
-		require.NoError(t, gormOf(db).Where("id = ?", "run-pruned").Delete(&jobRunRow{}).Error)
-		_, err = RebuildStats(ctx, execOf(db), RebuildOpts{From: h, To: h.Add(time.Hour)})
+		mustExec(t, db, "DELETE FROM job_runs WHERE id = $1", "run-pruned")
+		_, err = RebuildStats(ctx, db, RebuildOpts{From: h, To: h.Add(time.Hour)})
 		require.ErrorIs(t, err, ErrValidation)
 		assert.Contains(t, err.Error(), "Force")
 		assert.EqualValues(t, 2, groupStatsRows(t, db)[0].Attempts, "the complete rollup is kept")
 
-		_, err = RebuildStats(ctx, execOf(db), RebuildOpts{From: h, To: h.Add(time.Hour), Force: true})
+		_, err = RebuildStats(ctx, db, RebuildOpts{From: h, To: h.Add(time.Hour), Force: true})
 		require.NoError(t, err)
 		assert.EqualValues(t, 1, groupStatsRows(t, db)[0].Attempts, "Force rebuilds it anyway")
 
-		_, err = RebuildStats(ctx, execOf(db), RebuildOpts{From: h})
+		_, err = RebuildStats(ctx, db, RebuildOpts{From: h})
 		require.ErrorIs(t, err, ErrValidation)
 	})
 
@@ -207,13 +207,13 @@ func rollupSuite(t *testing.T, open dbOpener) {
 		rollupAll(t, db, now)
 
 		seedHistory(t, db, []histRun{okRun("a", h.Add(20*time.Minute), 200)}) // e.g. a SeedRun import
-		res, err := Stats(fixedClockCtx(now), execOf(db), StatsParams{From: h, To: h.Add(time.Hour)})
+		res, err := Stats(fixedClockCtx(now), db, StatsParams{From: h, To: h.Add(time.Hour)})
 		require.NoError(t, err)
 		assert.EqualValues(t, 1, res.Total.Attempts, "the closed hour does not see the late run")
 
-		_, err = RebuildStats(fixedClockCtx(now), execOf(db), RebuildOpts{From: h, To: h.Add(time.Hour)})
+		_, err = RebuildStats(fixedClockCtx(now), db, RebuildOpts{From: h, To: h.Add(time.Hour)})
 		require.NoError(t, err)
-		res, err = Stats(fixedClockCtx(now), execOf(db), StatsParams{From: h, To: h.Add(time.Hour)})
+		res, err = Stats(fixedClockCtx(now), db, StatsParams{From: h, To: h.Add(time.Hour)})
 		require.NoError(t, err)
 		assert.EqualValues(t, 2, res.Total.Attempts, "until it is rebuilt")
 	})
@@ -228,7 +228,7 @@ func rollupSuite(t *testing.T, open dbOpener) {
 		}
 		seedHistory(t, db, runs)
 		s := newSchedulerCfg(t, SchedulerConfig{
-			DB: execOf(db), Client: NewClient(execOf(db)), Driver: driverForTest(t, db),
+			DB: db, Client: NewClient(db), Driver: driverForTest(t, db),
 			RetentionMaxAge: 2 * time.Hour, StatsRollupInterval: time.Minute, StatsMaxHoursPerPass: 10,
 		})
 		ctx := fixedClockCtx(now)
@@ -245,8 +245,7 @@ func rollupSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 		assert.EqualValues(t, 10, n, "only jobs finalized before the watermark go, not everything older than 2h")
 
-		var left int64
-		require.NoError(t, gormOf(db).Model(&jobRunRow{}).Count(&left).Error)
+		left := countRows(t, db, "job_runs")
 		assert.EqualValues(t, 30, left, "the runs the rollup has not counted yet are kept")
 	})
 }
@@ -264,14 +263,14 @@ func TestRetentionShorterThanTheRollupNeedsIsRejected(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	_, err := NewSchedulerWithConfig(SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Driver: NewSQLiteDriver(execOf(db)),
+		DB: db, Client: NewClient(db), Driver: NewSQLiteDriver(db),
 		RetentionMaxAge: 30 * time.Minute, StatsRollupInterval: time.Minute,
 	})
 	require.ErrorIs(t, err, ErrValidation)
 	assert.Contains(t, err.Error(), "StatsRollupGrace")
 
 	_, err = NewSchedulerWithConfig(SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)), Driver: NewSQLiteDriver(execOf(db)), RetentionMaxAge: 30 * time.Minute,
+		DB: db, Client: NewClient(db), Driver: NewSQLiteDriver(db), RetentionMaxAge: 30 * time.Minute,
 	})
 	require.NoError(t, err, "without the rollup a short retention is the host's business")
 }
@@ -288,9 +287,9 @@ func TestStatsActivityIsOptIn(t *testing.T) {
 		}
 		return out
 	}
-	off := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db))})
+	off := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db)})
 	assert.NotContains(t, names(off), "stats")
-	on := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), StatsRollupInterval: time.Minute})
+	on := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), StatsRollupInterval: time.Minute})
 	assert.Contains(t, names(on), "stats")
 }
 
@@ -301,7 +300,7 @@ func TestRollupStatsWorksWithTheActivityOff(t *testing.T) {
 	db := newDB(t)
 	h := hourAt(rollupBase, 0)
 	seedHistory(t, db, []histRun{okRun("a", h.Add(time.Minute), 100)})
-	s := newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db))})
+	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db)})
 	res, err := s.RollupStats(fixedClockCtx(h.Add(2 * time.Hour)))
 	require.NoError(t, err)
 	assert.Equal(t, []time.Time{h}, res.Rolled)
@@ -316,6 +315,6 @@ func TestRollupPassHonoursCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	now := hourAt(rollupBase, 5)
-	_, err := rollupPass(ctx, execOf(db), now, rollupConfig{grace: time.Minute, maxHours: 24, retention: defaultStatsRetention})
+	_, err := rollupPass(ctx, db, now, rollupConfig{grace: time.Minute, maxHours: 24, retention: defaultStatsRetention})
 	require.ErrorIs(t, err, context.Canceled)
 }

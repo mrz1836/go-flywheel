@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,7 +62,7 @@ func seedHistory(t testing.TB, db Executor, runs []histRun) {
 	writeHistory(t, db, runs)
 	for i := range runs {
 		if runs[i].Legacy {
-			_, err := BackfillRunFinishes(context.Background(), execOf(db))
+			_, err := BackfillRunFinishes(context.Background(), db)
 			require.NoError(t, err)
 			break
 		}
@@ -72,8 +73,8 @@ func seedHistory(t testing.TB, db Executor, runs []histRun) {
 // older binary left it, with no finish-log entry.
 func writeHistory(t testing.TB, db Executor, runs []histRun) {
 	t.Helper()
-	jobs := make([]jobRow, 0, len(runs))
-	rows := make([]jobRunRow, 0, len(runs))
+	jobs := make([][]any, 0, len(runs))
+	rows := make([][]any, 0, len(runs))
 	for i := range runs {
 		r := runs[i]
 		if r.ID == "" {
@@ -94,11 +95,16 @@ func writeHistory(t testing.TB, db Executor, runs []histRun) {
 			state = StateDiscarded
 		}
 		finalized := r.FinishedAt
-		jobs = append(jobs, jobRow{
+		job := jobRow{
 			ID: r.JobID, Kind: r.Kind, Queue: r.Queue, Args: jsonText("{}"), State: string(state),
 			Attempt: 1, MaxAttempts: 1, CreatedAt: r.FinishedAt.Add(-time.Hour), UpdatedAt: r.FinishedAt,
-			ScheduledAt: r.FinishedAt.Add(-time.Hour), FinalizedAt: &finalized,
-		})
+			ScheduledAt: r.FinishedAt.Add(-time.Hour), FinalizedAt: &finalized, Priority: defaultPriority,
+		}
+		// The checks and defaults createJob applies to such a row: a kind is
+		// required, the priority is the runtime's default (set above), and the
+		// tags and metadata are empty JSON.
+		require.NoError(t, completeRow(&job))
+		jobs = append(jobs, jobRowArgs(&job))
 		finished := r.FinishedAt
 		row := jobRunRow{
 			ID: r.ID, JobID: r.JobID, Attempt: 1, Kind: r.Kind, Queue: r.Queue, ExecutorID: "seed",
@@ -136,20 +142,51 @@ func writeHistory(t testing.TB, db Executor, runs []histRun) {
 			fp := r.Fingerprint
 			row.ErrorFingerprint = &fp
 		}
-		rows = append(rows, row)
+		row, err := newRunRow(context.Background(), row)
+		require.NoError(t, err)
+		rows = append(rows, jobRunArgs(&row))
 	}
-	require.NoError(t, gormOf(db).CreateInBatches(jobs, 200).Error)
-	require.NoError(t, gormOf(db).CreateInBatches(rows, 200).Error)
+	insertInBatches(t, db, "jobs", allJobColumns, jobs)
+	insertInBatches(t, db, "job_runs", jobRunColumns, rows)
 	// The finish log, written the way the runtime writes it — read back off the
 	// run rows — for every run this release would have finalized.
-	require.NoError(t, gormOf(db).Exec(fmt.Sprintf(finishLogInsert, "job_runs", " AND kind <> ''")).Error)
+	mustExec(t, db, fmt.Sprintf(finishLogInsert, "job_runs", " AND kind <> ''"))
+}
+
+// historyBatch is how many rows one of insertInBatches' statements writes.
+const historyBatch = 200
+
+// insertInBatches inserts rows into table on ex, historyBatch rows to a
+// multi-row INSERT, each row binding its values in columns' order.
+func insertInBatches(t testing.TB, ex Executor, table, columns string, rows [][]any) {
+	t.Helper()
+	width := len(strings.Split(columns, ","))
+	for lo := 0; lo < len(rows); lo += historyBatch {
+		batch := rows[lo:min(lo+historyBatch, len(rows))]
+		var b strings.Builder
+		b.WriteString(`INSERT INTO ` + table + ` (` + columns + `) VALUES `)
+		writeValueRows(&b, len(batch), width)
+		args := make([]any, 0, len(batch)*width)
+		for _, r := range batch {
+			args = append(args, r...)
+		}
+		mustExec(t, withSQLiteTimes(ex), b.String(), args...)
+	}
 }
 
 // finishEntries reads every job_run_finishes entry for a run.
 func finishEntries(t testing.TB, db Executor, runID string) []jobRunFinishRow {
 	t.Helper()
+	rs, err := db.Query(context.Background(), `SELECT finished_at, run_id FROM job_run_finishes WHERE run_id = $1`, runID)
+	require.NoError(t, err)
+	defer func() { _ = rs.Close() }()
 	var rows []jobRunFinishRow
-	require.NoError(t, gormOf(db).Where("run_id = ?", runID).Find(&rows).Error)
+	for rs.Next() {
+		var r jobRunFinishRow
+		require.NoError(t, rs.Scan(&r.FinishedAt, &r.RunID))
+		rows = append(rows, r)
+	}
+	require.NoError(t, rs.Err())
 	return rows
 }
 
@@ -299,7 +336,7 @@ func rawGroupedStats(
 	t *testing.T, db Executor, from, to time.Time, f statsFilter, groupBy StatsGroupBy,
 ) ([]KindStats, KindStats) {
 	t.Helper()
-	aggs, err := aggregateRuns(fixedClockCtx(to), execOf(db), from, to, f)
+	aggs, err := aggregateRuns(fixedClockCtx(to), db, from, to, f)
 	require.NoError(t, err)
 	byGroup := map[[2]string]*runAgg{}
 	total := newRunAgg("", "")
@@ -337,7 +374,7 @@ func rawGroupedStats(
 // rollupAll rolls every closed hour as of now, however many there are.
 func rollupAll(t testing.TB, db Executor, now time.Time) RollupResult {
 	t.Helper()
-	res, err := rollupPass(fixedClockCtx(now), execOf(db), now, rollupConfig{
+	res, err := rollupPass(fixedClockCtx(now), db, now, rollupConfig{
 		grace: defaultStatsRollupGrace, maxHours: 100_000, retention: defaultStatsRetention,
 	})
 	require.NoError(t, err)
@@ -348,12 +385,38 @@ func rollupAll(t testing.TB, db Executor, now time.Time) RollupResult {
 // comparisons that should not depend on when a row was written.
 func statsRows(t testing.TB, db Executor) []jobStatsHourlyRow {
 	t.Helper()
+	rs, err := db.Query(context.Background(),
+		`SELECT `+statsHourlyColumns+` FROM job_stats_hourly ORDER BY bucket_start_unix, kind, queue`)
+	require.NoError(t, err)
+	defer func() { _ = rs.Close() }()
 	var rows []jobStatsHourlyRow
-	require.NoError(t, gormOf(db).Order("bucket_start_unix, kind, queue").Find(&rows).Error)
-	for i := range rows {
-		rows[i].RolledAt = time.Time{}
+	for rs.Next() {
+		var r jobStatsHourlyRow
+		require.NoError(t, rs.Scan(statsHourlyDest(&r)...))
+		r.RolledAt = time.Time{}
+		rows = append(rows, r)
 	}
+	require.NoError(t, rs.Err())
 	return rows
+}
+
+// statsHourlyColumns are every column of job_stats_hourly, in the order
+// statsHourlyDest scans them.
+const statsHourlyColumns = `bucket_start_unix, kind, queue, attempts, success, error, timeout, snooze, ` +
+	`cancelled, crashed, superseded, discarded, enqueued, dur_count, dur_sum_ms, dur_max_ms, dur_p50_ms, ` +
+	`dur_p95_ms, dur_p99_ms, dur_hist, slowest_run_id, wait_count, wait_sum_ms, wait_max_ms, wait_p95_ms, ` +
+	`wait_hist, cost_micros_sum, hist_version, rolled_at`
+
+// statsHourlyDest returns where a row selected as statsHourlyColumns scans to:
+// r's fields, in the list's order, each histogram as the bytes stored.
+func statsHourlyDest(r *jobStatsHourlyRow) []any {
+	return []any{
+		&r.BucketStartUnix, &r.Kind, &r.Queue, &r.Attempts, &r.Success, &r.Error, &r.Timeout, &r.Snooze,
+		&r.Cancelled, &r.Crashed, &r.Superseded, &r.Discarded, &r.Enqueued, &r.DurCount, &r.DurSumMs,
+		&r.DurMaxMs, &r.DurP50Ms, &r.DurP95Ms, &r.DurP99Ms, (*[]byte)(&r.DurHist), &r.SlowestRunID,
+		&r.WaitCount, &r.WaitSumMs, &r.WaitMaxMs, &r.WaitP95Ms, (*[]byte)(&r.WaitHist), &r.CostMicrosSum,
+		&r.HistVersion, &r.RolledAt,
+	}
 }
 
 // groupStatsRows reads the stored (kind, queue) group rows — the total rows the

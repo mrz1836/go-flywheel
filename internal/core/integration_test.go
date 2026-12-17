@@ -35,8 +35,8 @@ func (w *pgConcurrentWorker) Work(_ context.Context, _ *Job[pgConcurrentArgs]) (
 func newPostgresRunner(t *testing.T, db Executor, reg *Registry, concurrency int) *Runner {
 	t.Helper()
 	runner, err := NewRunner(RunnerConfig{
-		DB:            execOf(db),
-		Driver:        NewPostgresDriver(execOf(db)),
+		DB:            db,
+		Driver:        NewPostgresDriver(db),
 		Registry:      reg,
 		Queues:        []string{"default", "periodic"},
 		ExecutorClass: "local",
@@ -48,10 +48,7 @@ func newPostgresRunner(t *testing.T, db Executor, reg *Registry, concurrency int
 
 func countByState(t *testing.T, db Executor, kind, state string) int64 {
 	t.Helper()
-	var n int64
-	require.NoError(t, gormOf(db).Table("jobs").
-		Where("kind = ? AND state = ?", kind, state).Count(&n).Error)
-	return n
+	return countRows(t, db, "jobs WHERE kind = $1 AND state = $2", kind, state)
 }
 
 // TestRunnerPGSkipLockedConcurrency drives 4 runners with concurrency=4
@@ -67,7 +64,7 @@ func TestRunnerPGSkipLockedConcurrency(t *testing.T) {
 
 	const totalJobs = 100
 	for i := range totalJobs {
-		_, err := Insert(context.Background(), NewClient(execOf(db)),
+		_, err := Insert(context.Background(), NewClient(db),
 			pgConcurrentArgs{V: fmt.Sprintf("v%d", i)}, InsertOpts{})
 		require.NoError(t, err)
 	}
@@ -109,7 +106,7 @@ func TestRunnerPGUniqueKeyRaceOneWins(t *testing.T) {
 	for range goroutines {
 		go func() {
 			defer wg.Done()
-			_, err := Insert(context.Background(), NewClient(execOf(db)),
+			_, err := Insert(context.Background(), NewClient(db),
 				pgConcurrentArgs{V: "race"}, InsertOpts{UniqueKey: "racing"})
 			switch {
 			case err == nil:
@@ -126,8 +123,7 @@ func TestRunnerPGUniqueKeyRaceOneWins(t *testing.T) {
 	assert.EqualValues(t, 1, success.Load(), "exactly one insert wins the unique-key race")
 	assert.EqualValues(t, goroutines-1, conflict.Load(), "every other insert resolves to ErrAlreadyEnqueued")
 
-	var rows int64
-	require.NoError(t, gormOf(db).Table("jobs").Where("unique_key = ?", "racing").Count(&rows).Error)
+	rows := countRows(t, db, "jobs WHERE unique_key = $1", "racing")
 	assert.EqualValues(t, 1, rows, "exactly one row lands")
 }
 
@@ -143,30 +139,27 @@ func TestRunnerPGLeaseExpiryReclaimsJob(t *testing.T) {
 	Register(reg, worker)
 	runner := newPostgresRunner(t, db, reg, 1)
 
-	id, err := Insert(context.Background(), NewClient(execOf(db)),
+	id, err := Insert(context.Background(), NewClient(db),
 		pgConcurrentArgs{V: "stuck"}, InsertOpts{})
 	require.NoError(t, err)
 
 	// Force the job into running with an expired lease.
 	now := time.Now().UTC()
-	require.NoError(t, gormOf(db).Table("jobs").Where("id = ?", id).Updates(map[string]any{
-		"state":        "running",
-		"leased_until": now.Add(-time.Minute),
-		"attempt":      1,
-	}).Error)
-	require.NoError(t, gormOf(db).Exec(
+	mustExec(t, db, `UPDATE jobs SET attempt = $1, leased_until = $2, state = $3 WHERE id = $4`,
+		1, now.Add(-time.Minute), "running", id)
+	mustExec(t, db,
 		`INSERT INTO job_runs(id, job_id, attempt, executor_class, executor_id, started_at, outcome, created_at)
-		 VALUES (?,?,?,?,?,?,?,?)`,
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
 		"00000000-0000-7000-8000-000000000001", id, 1, "local", "deadbeef:1", now.Add(-time.Hour),
 		"started", now.Add(-time.Hour),
-	).Error)
+	)
 
 	// Sweep + drain.
 	// The sweep's reclaim grace is off: the lease expired a minute ago and the
 	// test wants the reclaim itself, not the grace's wait.
 	sched, err := NewSchedulerWithConfig(SchedulerConfig{
-		DB: execOf(db), Client: NewClient(execOf(db)),
-		Driver: NewPostgresDriverWithOptions(execOf(db), DriverOpts{ReclaimGrace: -1}),
+		DB: db, Client: NewClient(db),
+		Driver: NewPostgresDriverWithOptions(db, DriverOpts{ReclaimGrace: -1}),
 	})
 	require.NoError(t, err)
 	reclaimed, err := sched.Sweep(context.Background())
@@ -240,7 +233,7 @@ func TestRunnerPGFanOutAtomicityNoDoubleDispatch(t *testing.T) {
 	Register(reg, parent)
 	Register(reg, child)
 
-	_, err := Insert(context.Background(), NewClient(execOf(db)),
+	_, err := Insert(context.Background(), NewClient(db),
 		pgFanOutArgs{Children: children}, InsertOpts{})
 	require.NoError(t, err)
 
@@ -266,10 +259,7 @@ func TestRunnerPGFanOutAtomicityNoDoubleDispatch(t *testing.T) {
 	assert.EqualValues(t, children, countByState(t, db, "pg.fanout.child", "succeeded"))
 
 	// Every child carries the parent's id — the fan-out wired parent_job_id.
-	var withParent int64
-	require.NoError(t, gormOf(db).Table("jobs").
-		Where("kind = ? AND parent_job_id IS NOT NULL", "pg.fanout.child").
-		Count(&withParent).Error)
+	withParent := countRows(t, db, "jobs WHERE kind = $1 AND parent_job_id IS NOT NULL", "pg.fanout.child")
 	assert.EqualValues(t, children, withParent, "every child references its parent")
 }
 
