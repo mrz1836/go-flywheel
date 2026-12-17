@@ -225,7 +225,14 @@ func (r *Runner) renewOnce(ctx context.Context, raw RawJob, runID string, interv
 	// and then caught up must not be able to bank a lease far into the future.
 	expiresAt := renewedAt.Add(r.cfg.LeaseDuration)
 
-	held, err := r.renewLeaseBounded(ctx, raw, expiresAt, interval)
+	// The call is marked, so on PostgreSQL a built-in driver extends the lease
+	// from the database's now() and hands back what it stored, which is then
+	// what the renewal reports.
+	call := &runtimeCall{lease: r.cfg.LeaseDuration}
+	held, err := r.renewLeaseBounded(withRuntimeCall(ctx, call), raw, expiresAt, interval)
+	if call.server {
+		renewedAt, expiresAt = call.at, call.until
+	}
 	switch {
 	case err != nil:
 		r.cfg.Logger.WarnContext(ctx, "jobs: lease renewal failed",

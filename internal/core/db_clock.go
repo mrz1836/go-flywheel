@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
@@ -41,4 +42,183 @@ var defaultClock = clock.ClockFrom(context.Background()) //nolint:gochecknogloba
 // values of different dynamic types are simply unequal.
 func clockInjected(ctx context.Context) bool {
 	return clock.ClockFrom(ctx) != defaultClock
+}
+
+// dbClock is "now" for the statements of one call: the database's clock, or a
+// time the call was given.
+//
+// On PostgreSQL every statement that writes or compares a time spells it
+// COALESCE($n::timestamptz, now()), and with an offset
+// COALESCE($n::timestamptz, now() + $m::bigint * interval '1 microsecond'), so
+// the text is the same whoever decides. When the database decides (server),
+// $n binds NULL and the transaction's now() is used, so every process in the
+// fleet stamps and compares against one clock and none of their own. Otherwise
+// $n binds at, with any offset already added, which keeps an attached clock in
+// full control: a test that freezes time sees exactly the values it always saw.
+// The placeholders are cast because PostgreSQL cannot type an untyped NULL.
+//
+// On SQLite the statement binds at itself, as it always has: one host, one
+// clock, and its timestamps are text that only sorts right when every value in
+// a column was written in the core's one format.
+type dbClock struct {
+	// at is the time bound when the database does not decide: the context
+	// clock's reading, or the time the call was given.
+	at time.Time
+	// server is set when the database's now() decides: PostgreSQL, and no clock
+	// attached to the context.
+	server bool
+	// postgres is set when the statements run on PostgreSQL, which writes the
+	// COALESCE whoever decides.
+	postgres bool
+}
+
+// clockOf returns the clock for statements on ex, at the context clock's
+// reading: the database's own when ex is PostgreSQL and ctx carries no clock.
+func clockOf(ctx context.Context, ex Executor) dbClock {
+	return clockAt(ctx, ex, processNow(ctx))
+}
+
+// clockAt is clockOf with at in place of the context clock's reading, for a site
+// that stores a time in a zone of its own or reads the wall clock, so SQLite's
+// text keeps the exact bytes it always held.
+func clockAt(ctx context.Context, ex Executor, at time.Time) dbClock {
+	pg := dialectOf(ex) == DialectPostgres
+	return dbClock{at: at, server: pg && !clockInjected(ctx), postgres: pg}
+}
+
+// callClock returns the clock for a Driver method that takes a time, given at:
+// the database's own only when the Runner or Scheduler made the call
+// (withRuntimeCall), ex is PostgreSQL and ctx carries no clock. A caller that
+// passes a time of its own straight to the driver gets that time, as it always
+// has.
+func callClock(ctx context.Context, ex Executor, at time.Time) dbClock {
+	c := clockAt(ctx, ex, at)
+	c.server = c.server && runtimeCallFrom(ctx) != nil
+	return c
+}
+
+// utc returns c with at in UTC, for a column the core stores in UTC.
+func (c dbClock) utc() dbClock {
+	c.at = c.at.UTC()
+	return c
+}
+
+// arg is the value $n binds: NULL when the database decides, else at.
+func (c dbClock) arg(d time.Duration) any {
+	if c.server {
+		return nil
+	}
+	return c.at.Add(d)
+}
+
+// value is now as a column value for setList: the COALESCE as an sqlFragment on
+// PostgreSQL, at itself on SQLite.
+func (c dbClock) value() any {
+	return c.fragment("%s")
+}
+
+// plus is now plus d as a column value for setList, as value is now.
+func (c dbClock) plus(d time.Duration) any {
+	switch {
+	case !c.postgres:
+		return c.at.Add(d)
+	case d == 0:
+		return c.value()
+	}
+	return sqlFragment{sql: nowPlusSQL, args: []any{c.arg(d), d.Microseconds()}}
+}
+
+// fragment is format, SQL around one %s, with now in place of the %s, as a
+// column value for setList: COALESCE(finished_at, %s), say. On SQLite it binds
+// at in its place.
+func (c dbClock) fragment(format string) any {
+	if !c.postgres {
+		if format == "%s" {
+			return c.at
+		}
+		return sqlExpr{sql: format, arg: c.at}
+	}
+	return sqlFragment{sql: fmt.Sprintf(format, nowSQL), args: []any{c.arg(0)}}
+}
+
+// The PostgreSQL spelling of now, with %s where the placeholders go: the time
+// bound when the database does not decide, and the offset in microseconds.
+const (
+	nowSQL     = `COALESCE(%s::timestamptz, now())`
+	nowPlusSQL = `COALESCE(%s::timestamptz, now() + %s::bigint * interval '1 microsecond')`
+)
+
+// now binds c and returns the SQL for now in a statement: the COALESCE on
+// PostgreSQL, the placeholder on SQLite.
+func (a *sqlArgs) now(c dbClock) string {
+	return a.nowPlus(c, 0)
+}
+
+// nowPlus binds c and returns the SQL for now plus d, as now does for now.
+func (a *sqlArgs) nowPlus(c dbClock, d time.Duration) string {
+	return a.nowPlusOr(c, d, c.at.Add(d))
+}
+
+// nowPlusOr binds c and returns the SQL for a time that is the database's now
+// plus d when the database decides, and at otherwise: the given cutoff of a
+// sweep a caller timed itself, or the given expiry of a lease. On SQLite it is
+// at's placeholder.
+func (a *sqlArgs) nowPlusOr(c dbClock, d time.Duration, at time.Time) string {
+	var arg any = at
+	if c.server {
+		arg = nil
+	}
+	switch {
+	case !c.postgres:
+		return a.bind(at)
+	case d == 0:
+		return fmt.Sprintf(nowSQL, a.bind(arg))
+	}
+	return fmt.Sprintf(nowPlusSQL, a.bind(arg), a.bind(d.Microseconds()))
+}
+
+// runtimeCallKey is the context key a runtimeCall travels under.
+type runtimeCallKey struct{}
+
+// runtimeCall marks a Driver call the Runner or Scheduler makes with a time of
+// its own reading (InsertRunStub, Finalize, RenewLease, Sweep): a built-in
+// driver may then let the database's clock decide in its place, on PostgreSQL
+// with no clock attached to the context. A call without the mark is one a host
+// or a test made with a time it chose, and that time is used.
+//
+// It travels on the context, as the sweep's report does (sweepReport), because
+// Driver is public and wrapped: a wrapper that passes its context through
+// carries the mark, and one that does not leaves the call on the time passed.
+//
+// The caller fills the fields it knows; a built-in driver fills the rest with
+// what the database stored when its clock decided, so the runtime reports the
+// times the rows hold.
+type runtimeCall struct {
+	// lease is the lease RenewLease extends to from the database's now.
+	lease time.Duration
+	// started is the Runner's own reading at the attempt's start: Finalize
+	// measures duration_ms from it, on the process's monotonic clock.
+	started time.Time
+
+	// server is set by the driver when the database's clock decided; the fields
+	// below are then the database's.
+	server bool
+	// at is the now the statement stamped: the stub's started_at, the
+	// finalize's updated_at, or the renewal's updated_at.
+	at time.Time
+	// until is the lease's new expiry, the renewal's leased_until.
+	until time.Time
+	// queueWaitMs is the wait the stub recorded, nil when unknown.
+	queueWaitMs *int
+}
+
+// withRuntimeCall returns ctx carrying call.
+func withRuntimeCall(ctx context.Context, call *runtimeCall) context.Context {
+	return context.WithValue(ctx, runtimeCallKey{}, call)
+}
+
+// runtimeCallFrom returns the mark ctx carries, or nil for a call without one.
+func runtimeCallFrom(ctx context.Context) *runtimeCall {
+	call, _ := ctx.Value(runtimeCallKey{}).(*runtimeCall)
+	return call
 }

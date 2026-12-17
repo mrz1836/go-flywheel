@@ -56,6 +56,7 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"driver.go insertChildSQL":                         {unscoped: "an insert: there is no row yet to have been deleted"},
 		"driver.go liveJobStateSQL":                        {filters: true},
 		"driver.go renewLeaseSQL":                          {filters: true},
+		"driver.go renewLeasePostgresSQL":                  {filters: true},
 		"driver_postgres.go postgresDriver.Dequeue":        {filters: true},
 		"driver_postgres.go postgresDriver.reclaimExpired": {filters: true},
 		"driver_sqlite.go expiredLeasesSQL":                {filters: true},

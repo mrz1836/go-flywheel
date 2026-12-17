@@ -795,7 +795,9 @@ const duePeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ` +
 func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
 	start := processNow(ctx)
 	reportCtx, report := withSweepReport(ctx)
-	n, err := s.driver.Sweep(withInsertClient(reportCtx, s.client), start)
+	// The call is marked, so on PostgreSQL a built-in driver judges expiry, and
+	// stamps the reclaim, by the database's now() rather than start.
+	n, err := s.driver.Sweep(withRuntimeCall(withInsertClient(reportCtx, s.client), &runtimeCall{}), start)
 	duration := processNow(ctx).Sub(start)
 	jobs := report.list()
 	discarded := 0

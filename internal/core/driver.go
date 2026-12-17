@@ -397,13 +397,19 @@ type FinalizeOutcome struct {
 	// EnqueuedChildren is the number of follow-ups enqueued; always zero when
 	// Superseded.
 	EnqueuedChildren int
+
+	// finishedAt is the finish the database's clock stamped, while Finalize hands
+	// it to the call's mark; nil otherwise, and always nil once Finalize returns.
+	finishedAt *time.Time
 }
 
 // finalizePlan is the state-machine decision for one finalization.
 type finalizePlan struct {
-	jobState         JobState
-	runOutcome       RunOutcome
+	jobState   JobState
+	runOutcome RunOutcome
+	// scheduledAt is when a retry or a snooze is next due: the finish plus delay.
 	scheduledAt      *time.Time
+	delay            time.Duration
 	finalizedAt      *time.Time
 	maxAttemptsDelta int
 	errorClass       *ErrorClass
@@ -437,7 +443,7 @@ func planFinalize(raw RawJob, result Result, workErr error, finishedAt time.Time
 		when := finishedAt.Add(*result.Snooze)
 		return finalizePlan{
 			jobState: StateScheduled, runOutcome: OutcomeSnooze,
-			scheduledAt: &when, maxAttemptsDelta: 1,
+			scheduledAt: &when, delay: *result.Snooze, maxAttemptsDelta: 1,
 		}
 	case workErr != nil:
 		class := ErrorTransient
@@ -463,7 +469,7 @@ func planFinalize(raw RawJob, result Result, workErr error, finishedAt time.Time
 		} else {
 			when := finishedAt.Add(delay)
 			out.jobState = StateRetryable
-			out.scheduledAt = &when
+			out.scheduledAt, out.delay = &when, delay
 		}
 		return out
 	default:
@@ -583,9 +589,14 @@ type baseDriver struct {
 // anyway rather than costing a statement.
 //
 // The row is newRunRow's — a zero startedAt is the context clock's now, and
-// every time is stamped in UTC — written by one statement, insertRunStubSQL,
-// on the executor over the driver's handle. It opens no transaction: a single
-// insert commits whole or not at all.
+// every time is stamped in UTC — written by one statement on the executor over
+// the driver's handle: insertRunStubSQL on SQLite, insertRunStubPostgresSQL on
+// PostgreSQL. It opens no transaction: a single insert commits whole or not at
+// all.
+//
+// When the Runner made the call (callClock), on PostgreSQL the database's now()
+// is the stub's start in place of startedAt, and the wait is measured to it in
+// the statement; the stored start and wait are handed back on the call's mark.
 func (d *baseDriver) InsertRunStub(
 	ctx context.Context, runID string, raw RawJob, startedAt time.Time, class ExecutorClass, execID string,
 ) error {
@@ -606,11 +617,36 @@ func (d *baseDriver) InsertRunStub(
 		return fmt.Errorf("jobs: insert run stub: %w", err)
 	}
 	ex := withSQLiteTimes(d.db)
-	if _, err := ex.Exec(ctx, insertRunStubSQL,
+	c := callClock(ctx, ex, row.StartedAt)
+	if !c.postgres {
+		if _, err := ex.Exec(ctx, insertRunStubSQL,
+			row.ID, row.JobID, row.Attempt, row.Kind, row.Queue, row.ExecutorClass, row.ExecutorID,
+			row.StartedAt, row.Outcome, row.QueueWaitMs, row.CreatedAt,
+		); err != nil {
+			return fmt.Errorf("jobs: insert run stub: %w", err)
+		}
+		return nil
+	}
+
+	started, created, wait, scheduled := any(row.StartedAt), any(row.CreatedAt), any(row.QueueWaitMs), any(nil)
+	if c.server {
+		started, created, wait = nil, nil, nil
+		if !raw.ScheduledAt.IsZero() {
+			scheduled = raw.ScheduledAt
+		}
+	}
+	var stored struct {
+		startedAt time.Time
+		waitMs    *int
+	}
+	if err := ex.QueryRow(ctx, insertRunStubPostgresSQL,
 		row.ID, row.JobID, row.Attempt, row.Kind, row.Queue, row.ExecutorClass, row.ExecutorID,
-		row.StartedAt, row.Outcome, row.QueueWaitMs, row.CreatedAt,
-	); err != nil {
+		started, row.Outcome, wait, created, scheduled,
+	).Scan(&stored.startedAt, &stored.waitMs); err != nil {
 		return fmt.Errorf("jobs: insert run stub: %w", err)
+	}
+	if call := runtimeCallFrom(ctx); call != nil && c.server {
+		call.server, call.at, call.queueWaitMs = true, stored.startedAt.UTC(), stored.waitMs
 	}
 	return nil
 }
@@ -619,6 +655,18 @@ func (d *baseDriver) InsertRunStub(
 // out is NULL or the column's default: enqueued_children 0, superseded false.
 const insertRunStubSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue, executor_class, executor_id, ` +
 	`started_at, outcome, queue_wait_ms, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
+
+// insertRunStubPostgresSQL is insertRunStubSQL on PostgreSQL, where the database
+// may decide the stub's times: started_at ($8) and created_at ($11) are its
+// now() when bound NULL, and queue_wait_ms ($10) is then measured from the
+// instant the job became claimable ($12, NULL when unknown) to that now() in
+// whole milliseconds, never below zero, as queueWaitMs measures it in Go. It
+// returns the start and the wait it stored.
+const insertRunStubPostgresSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue, executor_class, ` +
+	`executor_id, started_at, outcome, queue_wait_ms, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, ` +
+	`COALESCE($8::timestamptz, now()), $9, COALESCE($10::bigint, CASE WHEN $12::timestamptz IS NULL THEN NULL ` +
+	`ELSE GREATEST(floor(extract(epoch FROM now() - $12::timestamptz) * 1000), 0)::bigint END), ` +
+	`COALESCE($11::timestamptz, now())) RETURNING started_at, queue_wait_ms`
 
 // queueWaitMs is how long an attempt waited for a worker, as job_runs records it:
 // queueWaitOf in whole milliseconds, nil when the wait is unknown.
@@ -651,18 +699,21 @@ func queueWaitOf(scheduledAt, startedAt time.Time) (time.Duration, bool) {
 // every transition a finalization can make leaves the running state — even a
 // snooze or a retry, which return the job to the pool for a fresh claim to take
 // under a fresh token.
-func jobFinalizeUpdate(plan finalizePlan, finishedAt time.Time) map[string]any {
+//
+// Its times are c's: the finish instant, and the next due time that instant
+// plus the plan's delay.
+func jobFinalizeUpdate(plan finalizePlan, c dbClock) map[string]any {
 	upd := map[string]any{
 		"state":        string(plan.jobState),
-		"updated_at":   finishedAt,
+		"updated_at":   c.value(),
 		"leased_until": nil,
 		"lease_token":  nil,
 	}
 	if plan.scheduledAt != nil {
-		upd["scheduled_at"] = *plan.scheduledAt
+		upd["scheduled_at"] = c.plus(plan.delay)
 	}
 	if plan.finalizedAt != nil {
-		upd["finalized_at"] = *plan.finalizedAt
+		upd["finalized_at"] = c.value()
 	}
 	if plan.maxAttemptsDelta != 0 {
 		upd["max_attempts"] = sqlExpr{sql: "max_attempts + %s", arg: plan.maxAttemptsDelta}
@@ -695,12 +746,12 @@ func jobFinalizeUpdate(plan finalizePlan, finishedAt time.Time) map[string]any {
 // supplies (see fingerprintOf). Every other outcome leaves it NULL, a snooze
 // that carries an error included.
 func runFinalizeUpdate(
-	plan finalizePlan, result Result, workErr error, kind string, finishedAt time.Time,
+	plan finalizePlan, result Result, workErr error, kind string, finished dbClock,
 	durationMs, enqueued int, superseded bool, maxOutputBytes int,
 ) (map[string]any, error) {
 	upd := map[string]any{
 		"outcome":           string(plan.runOutcome),
-		"finished_at":       sqlExpr{sql: "COALESCE(finished_at, %s)", arg: finishedAt.UTC()},
+		"finished_at":       finished.utc().fragment("COALESCE(finished_at, %s)"),
 		"duration_ms":       durationMs,
 		"cost_micros":       result.CostMicros,
 		"enqueued_children": enqueued,
@@ -825,11 +876,21 @@ func marshalRunOutput(output any, maxBytes int) (jsonText, error) {
 // barrier's declaration (resolveBarrierColumns) and completion check
 // (fireBarrierIfCompleteOn).
 //
+// When the Runner made the call (callClock), on PostgreSQL the database's now()
+// is the finish in place of finishedAt: the job's updated_at and finalized_at,
+// the run's finished_at, and the instant a retry's or a snooze's delay counts
+// from. The state advance returns what it stored, so ScheduledAt is the stored
+// due time, and the mark carries the stored finish. duration_ms is then measured
+// from the Runner's own start reading, on the process's monotonic clock, rather
+// than from the stub's stored start, a time the database's clock took.
+//
 //nolint:gocognit // one transaction closure with three cohesive steps
 func (d *baseDriver) Finalize(
 	ctx context.Context, raw RawJob, runID string, result Result, workErr error, finishedAt time.Time,
 ) (FinalizeOutcome, error) {
 	plan := planFinalize(raw, result, workErr, finishedAt)
+	call := runtimeCallFrom(ctx)
+	c := callClock(ctx, d.db, finishedAt)
 	out := FinalizeOutcome{
 		State:       plan.jobState,
 		RunOutcome:  plan.runOutcome,
@@ -850,6 +911,9 @@ func (d *baseDriver) Finalize(
 		if err := ex.QueryRow(txCtx, runStartedSQL, runID).Scan(&startedAt); err != nil {
 			return fmt.Errorf("jobs: load run stub: %w", err)
 		}
+		if call != nil && !call.started.IsZero() {
+			startedAt = call.started
+		}
 		durationMs := int(finishedAt.Sub(startedAt).Milliseconds())
 
 		// Scope the state advance to the claim this attempt still holds. A
@@ -867,7 +931,7 @@ func (d *baseDriver) Finalize(
 		// advance so it is written atomically under the fence and never on a superseded
 		// finalize. It is validated first, so a too-wide or childless barrier fails the
 		// whole finalize rather than half-declaring itself.
-		upd := jobFinalizeUpdate(plan, finishedAt)
+		upd := jobFinalizeUpdate(plan, c)
 		if plan.followUps && result.Barrier != nil {
 			if err := validateBarrier(result, d.opts.barrierMaxChildren()); err != nil {
 				return err
@@ -879,14 +943,11 @@ func (d *baseDriver) Finalize(
 			upd["barrier_kind"] = kind
 			upd["barrier_spec"] = jsonOrNull(specJSON)
 		}
-		var a sqlArgs
-		set := setList(&a, upd)
-		advanced, err := ex.Exec(txCtx,
-			fmt.Sprintf(finalizeFenceSQL, set, a.bind(raw.ID), a.bind(raw.LeaseToken)), a.vals...)
+		advanced, err := advanceFinalized(txCtx, ex, upd, raw, c, &out)
 		if err != nil {
 			return fmt.Errorf("jobs: advance job state: %w", err)
 		}
-		out.Superseded = advanced == 0
+		out.Superseded = !advanced
 		if out.Superseded {
 			// Nothing was scheduled, because nothing was written to the job at all.
 			out.ScheduledAt = nil
@@ -933,7 +994,7 @@ func (d *baseDriver) Finalize(
 		}
 
 		runUpd, err := runFinalizeUpdate(
-			plan, result, workErr, raw.Kind, finishedAt, durationMs, enqueued, out.Superseded, d.opts.maxOutputBytes(),
+			plan, result, workErr, raw.Kind, c, durationMs, enqueued, out.Superseded, d.opts.maxOutputBytes(),
 		)
 		if err != nil {
 			return err
@@ -948,7 +1009,47 @@ func (d *baseDriver) Finalize(
 		// outcome to report. The zero value says so.
 		return FinalizeOutcome{}, fmt.Errorf("jobs: finalize: %w", err)
 	}
+	if call != nil && c.server && out.finishedAt != nil {
+		call.server, call.at = true, *out.finishedAt
+	}
+	out.finishedAt = nil
 	return out, nil
+}
+
+// advanceFinalized applies upd, a finalize's jobs column set, to raw's row under
+// the fence (finalizeFenceSQL), on ex, and reports whether the attempt still
+// held the claim: false means the fence matched no row.
+//
+// On PostgreSQL the statement returns the finish and the due time it stored.
+// When the database's clock decided (c.server), they replace the plan's in out:
+// ScheduledAt for a retry or a snooze, and the finish on out's unexported field,
+// for the caller's mark. Elsewhere out keeps the plan's, which are the stored
+// ones.
+func advanceFinalized(
+	ctx context.Context, ex Executor, upd map[string]any, raw RawJob, c dbClock, out *FinalizeOutcome,
+) (bool, error) {
+	var a sqlArgs
+	set := setList(&a, upd)
+	query := fmt.Sprintf(finalizeFenceSQL, set, a.bind(raw.ID), a.bind(raw.LeaseToken))
+	if !c.postgres {
+		n, err := ex.Exec(ctx, query, a.vals...)
+		return n > 0, err
+	}
+	var finished, scheduled time.Time
+	switch err := ex.QueryRow(ctx, query+` RETURNING updated_at, scheduled_at`, a.vals...).Scan(&finished, &scheduled); {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	if c.server {
+		finished = finished.UTC()
+		out.finishedAt = &finished
+		if out.ScheduledAt != nil {
+			out.ScheduledAt = &scheduled
+		}
+	}
+	return true, nil
 }
 
 // runStartedSQL reads when a run stub started, by its primary key.
@@ -977,26 +1078,61 @@ const liveJobStateSQL = `SELECT state FROM jobs WHERE id = $1 AND deleted_at IS 
 //
 // until is an absolute expiry rather than an extension, so a caller that renews
 // to now+lease cannot bank an ever-growing lease out of a stalled heartbeat.
+// When the Runner's heartbeat made the call (callClock), on PostgreSQL the
+// expiry is the database's now() plus the lease the mark carries, and the
+// stored expiry and stamp are handed back on the mark.
 //
-// It is renewLeaseSQL, one statement on the executor over the driver's handle,
-// stamping updated_at from the context's clock. One row affected means the
-// claim still holds the job; none means it does not, a soft-deleted job
+// It is one statement on the executor over the driver's handle,
+// renewLeaseSQL on SQLite and renewLeasePostgresSQL on PostgreSQL, stamping
+// updated_at from the context's clock or the database's. A row updated means
+// the claim still holds the job; none means it does not, a soft-deleted job
 // included.
 func (d *baseDriver) RenewLease(
 	ctx context.Context, jobID, leaseToken string, until time.Time,
 ) (bool, error) {
 	ex := withSQLiteTimes(d.db)
-	n, err := ex.Exec(ctx, renewLeaseSQL, until, processNow(ctx), jobID, leaseToken)
-	if err != nil {
+	c := callClock(ctx, ex, processNow(ctx))
+	if !c.postgres {
+		n, err := ex.Exec(ctx, renewLeaseSQL, until, c.at, jobID, leaseToken)
+		if err != nil {
+			return false, fmt.Errorf("jobs: renew lease: %w", err)
+		}
+		return n == 1, nil
+	}
+	call := runtimeCallFrom(ctx)
+	var lease time.Duration
+	var expiry any = until
+	if c.server {
+		lease, expiry = call.lease, nil
+	}
+	var stamped, expires time.Time
+	switch err := ex.QueryRow(ctx, renewLeasePostgresSQL, expiry, lease.Microseconds(), c.arg(0), jobID, leaseToken).
+		Scan(&stamped, &expires); {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
 		return false, fmt.Errorf("jobs: renew lease: %w", err)
 	}
-	return n == 1, nil
+	if c.server {
+		call.server, call.at, call.until = true, stamped, expires
+	}
+	return true, nil
 }
 
 // renewLeaseSQL extends a lease under the fence Finalize applies, on a job that
 // has not been soft-deleted.
 const renewLeaseSQL = `UPDATE jobs SET leased_until = $1, updated_at = $2 ` +
 	`WHERE id = $3 AND state = 'running' AND lease_token = $4 AND deleted_at IS NULL`
+
+// renewLeasePostgresSQL is renewLeaseSQL on PostgreSQL, where the database may
+// decide: a NULL expiry ($1) is its now() plus the lease in microseconds ($2),
+// and a NULL stamp ($3) its now(). It returns the stamp and the expiry it
+// stored, and no row for a claim it does not hold.
+const renewLeasePostgresSQL = `UPDATE jobs SET ` +
+	`leased_until = COALESCE($1::timestamptz, now() + $2::bigint * interval '1 microsecond'), ` +
+	`updated_at = COALESCE($3::timestamptz, now()) ` +
+	`WHERE id = $4 AND state = 'running' AND lease_token = $5 AND deleted_at IS NULL ` +
+	`RETURNING updated_at, leased_until`
 
 // buildChildRow constructs the jobs row for one follow-up from fu, the spawning
 // job's id, and d, the defaults of fu's kind (nil for none), stamped for source
@@ -1354,10 +1490,11 @@ func crashStaleStubs(ctx context.Context, ex Executor, jobs []reclaimedJob, now 
 	for _, j := range jobs {
 		byState[j.State] = append(byState[j.State], j.ID)
 	}
+	finished := callClock(ctx, ex, now).utc().value()
 	upd := func(state string) map[string]any {
 		return map[string]any{
 			"outcome":     string(OutcomeCrashed),
-			"finished_at": now.UTC(),
+			"finished_at": finished,
 			"job_state":   state,
 		}
 	}
@@ -1728,7 +1865,8 @@ func fireBarrierIfCompleteOn(
 		return false, fmt.Errorf("jobs: enqueue barrier continuation: %w", err)
 	}
 	var c sqlArgs
-	set := setList(&c, map[string]any{"barrier_kind": nil, "barrier_spec": nil, "updated_at": time.Now().Local()})
+	cleared := clockAt(ctx, ex, time.Now().Local()).value()
+	set := setList(&c, map[string]any{"barrier_kind": nil, "barrier_spec": nil, "updated_at": cleared})
 	if _, err := ex.Exec(ctx, fmt.Sprintf(clearBarrierSQL, set, c.bind(parentID)), c.vals...); err != nil {
 		return false, fmt.Errorf("jobs: clear fired barrier: %w", err)
 	}
