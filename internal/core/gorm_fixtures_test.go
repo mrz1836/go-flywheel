@@ -1,13 +1,8 @@
 package core
 
 import (
-	"context"
-	"testing"
-	"time"
-
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
-	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/schema"
@@ -148,14 +143,6 @@ func (n *jobNodeRow) BeforeCreate(*gorm.DB) error {
 		n.Kinds = jsonText("[]")
 	}
 	return nil
-}
-
-// softDeleteJobAt marks job id deleted at at, as a host retiring a job does:
-// the row stays, with deleted_at set, and the runtime leaves it out.
-func softDeleteJobAt(t testing.TB, db Executor, id string, at time.Time) {
-	t.Helper()
-	_, err := db.Exec(context.Background(), `UPDATE jobs SET deleted_at = $1 WHERE id = $2`, at, id)
-	require.NoError(t, err)
 }
 
 // openGORM opens a GORM handle for these tests, with the soft delete of a job

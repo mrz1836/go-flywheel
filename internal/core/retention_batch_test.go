@@ -35,14 +35,6 @@ func seedTerminalJobs(t testing.TB, db Executor, n int, finalizedAt time.Time) {
 	}
 }
 
-// countRows returns how many rows the model currently holds.
-func countRows(t testing.TB, db Executor, model any) int64 {
-	t.Helper()
-	var n int64
-	require.NoError(t, gormOf(db).Model(model).Count(&n).Error)
-	return n
-}
-
 // TestDeleteFinishedJobsReportsTheTotalAcrossBatches proves the loop runs to
 // exhaustion and the returned count keeps its old meaning: the total, not the
 // last batch's.
@@ -58,8 +50,8 @@ func TestDeleteFinishedJobsReportsTheTotalAcrossBatches(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 250, deleted, "the count is the total across every batch")
-	assert.EqualValues(t, 0, countRows(t, db, &jobRow{}))
-	assert.EqualValues(t, 0, countRows(t, db, &jobRunRow{}), "audit rows go with their jobs")
+	assert.EqualValues(t, 0, countRows(t, db, "jobs WHERE deleted_at IS NULL"))
+	assert.EqualValues(t, 0, countRows(t, db, "job_runs"), "audit rows go with their jobs")
 }
 
 // TestDeleteFinishedJobsHonorsTheBatchCeiling proves MaxBatches bounds one
@@ -77,7 +69,7 @@ func TestDeleteFinishedJobsHonorsTheBatchCeiling(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 30, deleted, "the pass stops on its ceiling")
-	assert.EqualValues(t, 70, countRows(t, db, &jobRow{}), "the rest survives for the next pass")
+	assert.EqualValues(t, 70, countRows(t, db, "jobs WHERE deleted_at IS NULL"), "the rest survives for the next pass")
 }
 
 // TestDeleteFinishedJobsResumesWhereTheCeilingStoppedIt proves the cursor is not
@@ -100,7 +92,7 @@ func TestDeleteFinishedJobsResumesWhereTheCeilingStoppedIt(t *testing.T) {
 	}
 
 	assert.EqualValues(t, 50, total, "successive bounded passes drain the whole backlog")
-	assert.EqualValues(t, 0, countRows(t, db, &jobRow{}))
+	assert.EqualValues(t, 0, countRows(t, db, "jobs WHERE deleted_at IS NULL"))
 }
 
 // TestDeleteFinishedJobsLeavesJobsInsideTheWindow proves the cutoff still
@@ -127,7 +119,7 @@ func TestDeleteFinishedJobsLeavesJobsInsideTheWindow(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 10, deleted)
-	assert.EqualValues(t, 1, countRows(t, db, &jobRow{}), "a job inside the window survives")
+	assert.EqualValues(t, 1, countRows(t, db, "jobs WHERE deleted_at IS NULL"), "a job inside the window survives")
 }
 
 // TestDeleteFinishedJobsLeavesNonTerminalJobsAlone proves a running or available
@@ -146,7 +138,7 @@ func TestDeleteFinishedJobsLeavesNonTerminalJobsAlone(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.EqualValues(t, 5, deleted)
-	assert.EqualValues(t, 3, countRows(t, db, &jobRow{}), "the running jobs survive")
+	assert.EqualValues(t, 3, countRows(t, db, "jobs WHERE deleted_at IS NULL"), "the running jobs survive")
 }
 
 // TestRetentionBatchSizeIsNeverUnbounded states the bound guarantee
@@ -180,7 +172,7 @@ func TestDeleteFinishedJobsCancelledReportsPartialProgress(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled, "a cancelled pass wraps the context error")
 	assert.EqualValues(t, 0, deleted)
 	assert.Contains(t, err.Error(), "cancelled after 0 deleted", "the error names the progress made")
-	assert.EqualValues(t, 40, countRows(t, db, &jobRow{}), "nothing was touched")
+	assert.EqualValues(t, 40, countRows(t, db, "jobs WHERE deleted_at IS NULL"), "nothing was touched")
 }
 
 // stmtRecorder captures every statement it is shown, in order: as a GORM

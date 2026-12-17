@@ -28,14 +28,14 @@ func retryRefusesRunningSuite(t *testing.T, db Executor) {
 	raw, _ := runningJob(t, ctx, d, db, "guarded")
 	before := jobRowByID(t, db, raw.ID)
 
-	require.ErrorIs(t, RetryJob(ctx, execOf(db), raw.ID), ErrJobRunning)
+	require.ErrorIs(t, RetryJob(ctx, db, raw.ID), ErrJobRunning)
 	for _, opts := range []RetryOpts{
 		{Force: true},
 		{ResetAttempts: true, Budget: 3},
 		{Delay: time.Minute},
 		{Force: true, ResetAttempts: true},
 	} {
-		require.ErrorIs(t, RetryJobWithOptions(ctx, execOf(db), raw.ID, opts), ErrJobRunning, "opts %+v", opts)
+		require.ErrorIs(t, RetryJobWithOptions(ctx, db, raw.ID, opts), ErrJobRunning, "opts %+v", opts)
 	}
 
 	after := jobRowByID(t, db, raw.ID)
@@ -63,10 +63,10 @@ func TestAllowRunningRequeuesARunningJob(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	d := NewSQLiteDriver(execOf(db))
+	d := NewSQLiteDriver(db)
 	raw, runID := runningJob(t, ctx, d, db, "allowed")
 
-	require.NoError(t, RetryJobWithOptions(ctx, execOf(db), raw.ID, RetryOpts{AllowRunning: true}))
+	require.NoError(t, RetryJobWithOptions(ctx, db, raw.ID, RetryOpts{AllowRunning: true}))
 	row := jobRowByID(t, db, raw.ID)
 	assert.Equal(t, string(StateAvailable), row.State)
 	assert.Nil(t, row.LeaseToken, "the running attempt's claim is gone")
@@ -92,7 +92,7 @@ func forceRetrySuite(t *testing.T, open dbOpener) {
 			name: "a running job is refused",
 			run: func(t *testing.T, ctx context.Context, d Driver, db Executor) {
 				raw, _ := runningJob(t, ctx, d, db, "force-running")
-				require.ErrorIs(t, RetryJobWithOptions(ctx, execOf(db), raw.ID, force), ErrJobRunning)
+				require.ErrorIs(t, RetryJobWithOptions(ctx, db, raw.ID, force), ErrJobRunning)
 				assert.Equal(t, string(StateRunning), jobRowByID(t, db, raw.ID).State)
 			},
 		},
@@ -103,8 +103,8 @@ func forceRetrySuite(t *testing.T, open dbOpener) {
 				finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "retry-force-done"), Result{}, nil)
 				require.Equal(t, string(StateSucceeded), jobRowByID(t, db, "force-done").State)
 
-				require.ErrorIs(t, RetryJob(ctx, execOf(db), "force-done"), ErrJobTerminal, "without Force it is refused")
-				require.NoError(t, RetryJobWithOptions(ctx, execOf(db), "force-done", force))
+				require.ErrorIs(t, RetryJob(ctx, db, "force-done"), ErrJobTerminal, "without Force it is refused")
+				require.NoError(t, RetryJobWithOptions(ctx, db, "force-done", force))
 				assert.Equal(t, string(StateAvailable), jobRowByID(t, db, "force-done").State)
 			},
 		},
@@ -112,11 +112,11 @@ func forceRetrySuite(t *testing.T, open dbOpener) {
 			name: "a job cancelled while its attempt runs is refused",
 			run: func(t *testing.T, ctx context.Context, d Driver, db Executor) {
 				raw, _ := runningJob(t, ctx, d, db, "force-cancelled")
-				require.NoError(t, CancelJob(ctx, execOf(db), raw.ID))
+				require.NoError(t, CancelJob(ctx, db, raw.ID))
 
-				require.ErrorIs(t, RetryJobWithOptions(ctx, execOf(db), raw.ID, force), ErrJobRunning,
+				require.ErrorIs(t, RetryJobWithOptions(ctx, db, raw.ID, force), ErrJobRunning,
 					"its attempt still runs, so a re-run would overlap it")
-				require.ErrorIs(t, RetryJob(ctx, execOf(db), raw.ID), ErrJobTerminal, "without Force it is terminal first")
+				require.ErrorIs(t, RetryJob(ctx, db, raw.ID), ErrJobTerminal, "without Force it is terminal first")
 				assert.Equal(t, string(StateCancelled), jobRowByID(t, db, raw.ID).State)
 			},
 		},
@@ -124,9 +124,9 @@ func forceRetrySuite(t *testing.T, open dbOpener) {
 			name: "a job cancelled while its attempt runs is re-queued with AllowRunning",
 			run: func(t *testing.T, ctx context.Context, d Driver, db Executor) {
 				raw, _ := runningJob(t, ctx, d, db, "force-allowed")
-				require.NoError(t, CancelJob(ctx, execOf(db), raw.ID))
+				require.NoError(t, CancelJob(ctx, db, raw.ID))
 
-				require.NoError(t, RetryJobWithOptions(ctx, execOf(db), raw.ID, RetryOpts{Force: true, AllowRunning: true}))
+				require.NoError(t, RetryJobWithOptions(ctx, db, raw.ID, RetryOpts{Force: true, AllowRunning: true}))
 				row := jobRowByID(t, db, raw.ID)
 				assert.Equal(t, string(StateAvailable), row.State)
 				assert.Nil(t, row.LeaseToken)
@@ -137,12 +137,12 @@ func forceRetrySuite(t *testing.T, open dbOpener) {
 			name: "a cancelled job runs again once its attempt has returned",
 			run: func(t *testing.T, ctx context.Context, d Driver, db Executor) {
 				raw, runID := runningJob(t, ctx, d, db, "force-returned")
-				require.NoError(t, CancelJob(ctx, execOf(db), raw.ID))
+				require.NoError(t, CancelJob(ctx, db, raw.ID))
 				out, err := d.Finalize(ctx, raw, runID, Result{}, nil, time.Now())
 				require.NoError(t, err)
 				require.True(t, out.Superseded, "the late finalize records the attempt and changes nothing")
 
-				require.NoError(t, RetryJobWithOptions(ctx, execOf(db), raw.ID, force))
+				require.NoError(t, RetryJobWithOptions(ctx, db, raw.ID, force))
 				assert.Equal(t, string(StateAvailable), jobRowByID(t, db, raw.ID).State)
 			},
 		},

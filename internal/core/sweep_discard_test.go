@@ -57,7 +57,7 @@ func sweepPastTheLease(t testing.TB, s *Scheduler) time.Time {
 // the test claims with.
 func crashScheduler(t testing.TB, db Executor, d Driver) *Scheduler {
 	t.Helper()
-	return newSchedulerCfg(t, SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db)), Driver: d})
+	return newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: d})
 }
 
 // sweepDiscardSuite crashes a two-attempt job twice. The first reclaim returns it
@@ -136,7 +136,7 @@ func TestSweepDiscardsAJobWhoseCrashedAttemptWasItsLast(t *testing.T) {
 func TestSweepReturnsAJobWithAttemptsLeftToAvailable(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(execOf(db))
+	d := NewSQLiteDriver(db)
 	s := crashScheduler(t, db, d)
 	id := seedCrashJob(t, db, "crash-loop-left", "default", 3)
 
@@ -228,7 +228,7 @@ func TestSweepDiscardsAJobOnItsMaxCrashesCrash(t *testing.T) {
 	maxCrashesSuite(t,
 		func(t *testing.T) *testDB { return newDB(t) },
 		func(t *testing.T, db Executor, opts DriverOpts) Driver {
-			d, err := NewSQLiteDriverWithOptions(execOf(db), SQLiteOpts{DriverOpts: opts})
+			d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: opts})
 			require.NoError(t, err)
 			return d
 		})

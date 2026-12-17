@@ -46,12 +46,12 @@ func undecodableArgsSuite(t *testing.T, db Executor) {
 	reg := NewRegistry()
 	Register[strictArgs](reg, worker)
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: driverForTest(t, db), Registry: reg, Queues: []string{defaultQueue},
+		DB: db, Driver: driverForTest(t, db), Registry: reg, Queues: []string{defaultQueue},
 		ExecutorClass: "local", Concurrency: 1,
 	})
 	require.NoError(t, err)
 
-	id, err := Enqueue(ctx, NewClient(execOf(db)), "decode.strict", []byte(`{"n":"not a number"}`), InsertOpts{})
+	id, err := Enqueue(ctx, NewClient(db), "decode.strict", []byte(`{"n":"not a number"}`), InsertOpts{})
 	require.NoError(t, err)
 
 	claimed, err := r.pollOnce(ctx)

@@ -24,7 +24,7 @@ func newSharedDBLimiters(t *testing.T, n int, cfg DBLimiterConfig) []*DBLimiter 
 	db := NewPostgresIsolatedDB(t)
 	limiters := make([]*DBLimiter, n)
 	for i := range limiters {
-		lim, err := NewDBLimiter(execOf(db), cfg)
+		lim, err := NewDBLimiter(db, cfg)
 		require.NoError(t, err)
 		limiters[i] = lim
 	}

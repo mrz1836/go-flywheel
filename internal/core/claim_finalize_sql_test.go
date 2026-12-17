@@ -60,12 +60,6 @@ func unscopedJob(t *testing.T, db Executor, id string) jobRow {
 	return row
 }
 
-// softDeleteJob soft-deletes a job, as a host retiring it would.
-func softDeleteJob(t *testing.T, db Executor, id string) {
-	t.Helper()
-	softDeleteJobAt(t, db, id, time.Now())
-}
-
 // seedLeasedJob seeds a running job holding a fresh token, and its run stub
 // through the driver, and returns the job as a claim would hand it out and the
 // run's id.

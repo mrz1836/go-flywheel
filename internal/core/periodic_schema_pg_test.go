@@ -34,7 +34,7 @@ func TestSchedulerRefusesToStartWithoutThePeriodicColumnsPostgres(t *testing.T) 
 func TestMigrateUpgradesThePreviousReleaseSchemaPostgres(t *testing.T) {
 	t.Parallel()
 	previousReleaseUpgradeSuite(t, newBarePostgres(t), func(db Executor) error {
-		return MigrateWithOptions(execOf(db), MigrateOpts{Concurrently: true, LockTimeout: 5 * time.Second})
+		return MigrateWithOptions(db, MigrateOpts{Concurrently: true, LockTimeout: 5 * time.Second})
 	})
 }
 
@@ -47,6 +47,6 @@ func TestHostOwnedUpgradeFromThePreviousReleasePostgres(t *testing.T) {
 		if err := applySchemaDiff(context.Background(), db); err != nil {
 			return err
 		}
-		return InstallIndexesWithOptions(context.Background(), execOf(db), IndexOpts{Concurrently: true, LockTimeout: 5 * time.Second})
+		return InstallIndexesWithOptions(context.Background(), db, IndexOpts{Concurrently: true, LockTimeout: 5 * time.Second})
 	})
 }

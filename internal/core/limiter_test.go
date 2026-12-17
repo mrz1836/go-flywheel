@@ -188,7 +188,7 @@ func (*permitDriver) Sweep(context.Context, time.Time) (int, error)             
 func newGatedRunner(t testing.TB, cfg RunnerConfig) *Runner {
 	t.Helper()
 	if cfg.DB == nil {
-		cfg.DB = execOf(newDB(t))
+		cfg.DB = newDB(t)
 	}
 	if len(cfg.Queues) == 0 {
 		cfg.Queues = []string{"default"}
@@ -222,14 +222,14 @@ func TestNewRunnerRequiresResourceWithLimiter(t *testing.T) {
 	Register(reg, &successWorker{})
 
 	_, err := NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: NewSQLiteDriver(execOf(db)), Registry: reg,
+		DB: db, Driver: NewSQLiteDriver(db), Registry: reg,
 		Queues: []string{"default"}, Concurrency: 1,
 		Limiter: &countingLimiter{next: grantAll()},
 	})
 	require.ErrorIs(t, err, errRunnerNeedsResource, "a Limiter without a Resource is rejected")
 
 	_, err = NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: NewSQLiteDriver(execOf(db)), Registry: reg,
+		DB: db, Driver: NewSQLiteDriver(db), Registry: reg,
 		Queues: []string{"default"}, Concurrency: 1,
 		Limiter: &countingLimiter{next: grantAll()}, Resource: "provider:x",
 	})

@@ -114,7 +114,7 @@ func assertSingleJobControlsRefuseARunningJob(t *testing.T, db Executor) {
 			assert.Empty(t, auditRows(t, db, waiting))
 		})
 	}
-	assert.Zero(t, countRows(t, db, &jobAuditRow{}), "no refusal writes an entry")
+	assert.Zero(t, countRows(t, db, "job_audit"), "no refusal writes an entry")
 }
 
 // TestSingleJobControlsRefuseARunningJob proves no single-job control changes a
@@ -156,7 +156,7 @@ func TestDeleteRefusesALiveJob(t *testing.T) {
 	require.ErrorIs(t, DeleteJob(ctx, execOf(db), "live-soft-deleted"), ErrJobNotFound)
 	assert.Equal(t, string(StateSucceeded), unscopedJobRow(t, db, "live-soft-deleted").State,
 		"a soft-deleted job is not hard-deleted")
-	assert.Zero(t, countRows(t, db, &jobAuditRow{}))
+	assert.Zero(t, countRows(t, db, "job_audit"))
 }
 
 // TestDeleteRemovesRunsAndFinishEntriesAndKeepsTheHistory proves DeleteJob

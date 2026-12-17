@@ -227,7 +227,7 @@ func TestBulkRefusesAnUnboundedSpec(t *testing.T) {
 		})
 	}
 	assert.Equal(t, before, jobsSnapshot(t, db), "no refusal changes a job")
-	assert.Zero(t, countRows(t, db, &jobAuditRow{}), "no refusal writes an entry")
+	assert.Zero(t, countRows(t, db, "job_audit"), "no refusal writes an entry")
 }
 
 // TestBulkTreatsEveryJobQueryFilterAsABound proves the bound check knows every
@@ -381,7 +381,7 @@ func TestBulkDryRunChangesNothing(t *testing.T) {
 	})
 
 	assert.Equal(t, before, jobsSnapshot(t, db), "a dry run changes no job")
-	assert.Zero(t, countRows(t, db, &jobAuditRow{}), "a dry run writes no entry")
+	assert.Zero(t, countRows(t, db, "job_audit"), "a dry run writes no entry")
 }
 
 // bulkChanges marks, in a skip table, a state the action changes.
@@ -533,7 +533,7 @@ func TestBulkApplyRefusesMoreThanMaxJobs(t *testing.T) {
 		assert.Zero(t, res.Changed)
 		assert.False(t, res.Done)
 		assert.Equal(t, before, jobsSnapshot(t, db), "a refused apply changes nothing")
-		assert.Zero(t, countRows(t, db, &jobAuditRow{}))
+		assert.Zero(t, countRows(t, db, "job_audit"))
 	})
 
 	t.Run("a_selection_that_grows_past_max_jobs_stops_there", func(t *testing.T) {
@@ -653,7 +653,7 @@ func bulkMaxIDSuite(t *testing.T, open dbOpener) {
 		assert.True(t, res.MatchedCapped)
 		assert.Zero(t, res.Changed)
 		assert.Equal(t, before, jobsSnapshot(t, db), "the refused apply changes nothing")
-		assert.Zero(t, countRows(t, db, &jobAuditRow{}))
+		assert.Zero(t, countRows(t, db, "job_audit"))
 	})
 }
 
@@ -1183,7 +1183,7 @@ func TestBulkAuditsEveryChangedJobWithItsOperation(t *testing.T) {
 				assert.Equal(t, c.details(t, db, before[id]), auditDetails(t, row), "%s's details", id)
 			}
 			assert.Empty(t, auditRows(t, db, running), "a skipped job gets no entry")
-			assert.EqualValues(t, 3, countRows(t, db, &jobAuditRow{}), "one entry per changed job")
+			assert.EqualValues(t, 3, countRows(t, db, "job_audit"), "one entry per changed job")
 		})
 	}
 

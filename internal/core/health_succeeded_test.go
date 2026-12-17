@@ -33,7 +33,7 @@ func assertQueueHealthDoesNotCountSucceededJobs(t *testing.T, db Executor) {
 		})
 	}
 
-	qh, err := SampleQueueHealth(ctx, execOf(db))
+	qh, err := SampleQueueHealth(ctx, db)
 	require.NoError(t, err)
 
 	assert.NotContains(t, qh.CountsByState, string(StateSucceeded),

@@ -70,7 +70,7 @@ func TestConcurrentRollupsConvergePostgres(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := rollupPass(context.Background(), execOf(db), now, rollupConfig{
+			_, err := rollupPass(context.Background(), db, now, rollupConfig{
 				grace: defaultStatsRollupGrace, maxHours: 1000, retention: defaultStatsRetention,
 			})
 			errs <- err
@@ -100,19 +100,19 @@ func TestRebuildRacingTheRollupConvergesPostgres(t *testing.T) {
 	var rollErr, rebuildErr error
 	go func() {
 		defer wg.Done()
-		_, rollErr = rollupPass(context.Background(), execOf(db), now, rollupConfig{
+		_, rollErr = rollupPass(context.Background(), db, now, rollupConfig{
 			grace: defaultStatsRollupGrace, maxHours: 1000, retention: defaultStatsRetention,
 		})
 	}()
 	go func() {
 		defer wg.Done()
-		_, rebuildErr = RebuildStats(fixedClockCtx(now), execOf(db), RebuildOpts{From: rollupBase, To: now, Force: true})
+		_, rebuildErr = RebuildStats(fixedClockCtx(now), db, RebuildOpts{From: rollupBase, To: now, Force: true})
 	}()
 	wg.Wait()
 	require.NoError(t, rollErr)
 	require.NoError(t, rebuildErr)
 
-	got, err := Stats(context.Background(), execOf(db), StatsParams{From: rollupBase, To: rollupBase.Add(12 * time.Hour)})
+	got, err := Stats(context.Background(), db, StatsParams{From: rollupBase, To: rollupBase.Add(12 * time.Hour)})
 	require.NoError(t, err)
 	_, want := rawKindStats(t, db, rollupBase, rollupBase.Add(12*time.Hour), statsFilter{})
 	assert.Equal(t, want, got.Total)
@@ -124,7 +124,7 @@ func TestNormalizeRunTimestampsIsANoOpOnPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	seedHistory(t, db, []histRun{okRun("a", rollupBase, 100)})
-	n, err := NormalizeRunTimestamps(context.Background(), execOf(db))
+	n, err := NormalizeRunTimestamps(context.Background(), db)
 	require.NoError(t, err)
 	assert.Zero(t, n)
 }
@@ -154,14 +154,14 @@ func TestRacingWritersKeepTheCoveredRangeExactPostgres(t *testing.T) {
 			defer wg.Done()
 			ctx := fixedClockCtx(now)
 			if i%2 == 0 {
-				_, err := rollupPass(ctx, execOf(db), now, rollupConfig{
+				_, err := rollupPass(ctx, db, now, rollupConfig{
 					grace: defaultStatsRollupGrace, maxHours: 2 + i, retention: defaultStatsRetention,
 				})
 				errs <- err
 				return
 			}
 			from := hourAt(rollupBase, (i*7)%40)
-			_, err := RebuildStats(ctx, execOf(db), RebuildOpts{From: from, To: from.Add(time.Duration(3+i) * time.Hour)})
+			_, err := RebuildStats(ctx, db, RebuildOpts{From: from, To: from.Add(time.Duration(3+i) * time.Hour)})
 			errs <- err
 		}()
 	}
@@ -171,7 +171,7 @@ func TestRacingWritersKeepTheCoveredRangeExactPostgres(t *testing.T) {
 		require.NoError(t, err)
 	}
 	assertCoveredHoursExact(t, db)
-	got, err := Stats(context.Background(), execOf(db), StatsParams{From: rollupBase, To: now, MaxRawSpan: -1})
+	got, err := Stats(context.Background(), db, StatsParams{From: rollupBase, To: now, MaxRawSpan: -1})
 	require.NoError(t, err)
 	_, want := rawKindStats(t, db, rollupBase, now, statsFilter{})
 	assert.Equal(t, want, got.Total)

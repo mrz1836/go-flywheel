@@ -63,58 +63,58 @@ type planReader struct {
 //nolint:gochecknoglobals // shared fixture
 var planReaders = []planReader{
 	{name: "Stats raw tail", run: func(t *testing.T, db Executor) {
-		_, err := Stats(context.Background(), execOf(db), StatsParams{From: rollupBase, To: rollupBase.Add(time.Hour), MaxRawSpan: -1})
+		_, err := Stats(context.Background(), db, StatsParams{From: rollupBase, To: rollupBase.Add(time.Hour), MaxRawSpan: -1})
 		require.NoError(t, err)
 	}},
 	{name: "Stats rolled hours", run: func(t *testing.T, db Executor) {
-		_, err := Stats(context.Background(), execOf(db), StatsParams{From: rollupBase.Add(-48 * time.Hour), To: rollupBase, Kind: "a"})
+		_, err := Stats(context.Background(), db, StatsParams{From: rollupBase.Add(-48 * time.Hour), To: rollupBase, Kind: "a"})
 		require.NoError(t, err)
 	}},
 	{name: "StatsSeries", run: func(t *testing.T, db Executor) {
-		_, err := StatsSeries(context.Background(), execOf(db), SeriesParams{From: rollupBase.Add(-6 * time.Hour), To: rollupBase.Add(2 * time.Hour)})
+		_, err := StatsSeries(context.Background(), db, SeriesParams{From: rollupBase.Add(-6 * time.Hour), To: rollupBase.Add(2 * time.Hour)})
 		require.NoError(t, err)
 	}},
 	{name: "rollup pass", run: func(t *testing.T, db Executor) {
-		_, err := rollupPass(context.Background(), execOf(db), rollupBase.Add(3*time.Hour),
+		_, err := rollupPass(context.Background(), db, rollupBase.Add(3*time.Hour),
 			rollupConfig{grace: defaultStatsRollupGrace, maxHours: 2, retention: defaultStatsRetention})
 		require.NoError(t, err)
 	}},
 	{name: "Baselines", run: func(t *testing.T, db Executor) {
-		_, err := Baselines(context.Background(), execOf(db), 0)
+		_, err := Baselines(context.Background(), db, 0)
 		require.NoError(t, err)
 	}},
 	{name: "Anomalies", run: func(t *testing.T, db Executor) {
-		_, err := Anomalies(context.Background(), execOf(db), AnomalyParams{})
+		_, err := Anomalies(context.Background(), db, AnomalyParams{})
 		require.NoError(t, err)
 	}},
 	{name: "ListRunning", run: func(t *testing.T, db Executor) {
-		_, err := ListRunning(context.Background(), execOf(db), ListRunningParams{})
+		_, err := ListRunning(context.Background(), db, ListRunningParams{})
 		require.NoError(t, err)
 	}},
 	{name: "ListFinished", orderedPage: true, run: func(t *testing.T, db Executor) {
-		_, err := ListFinished(context.Background(), execOf(db), ListFinishedParams{
+		_, err := ListFinished(context.Background(), db, ListFinishedParams{
 			Before: &FinishedCursor{FinalizedAt: rollupBase, ID: "zzz"},
 		})
 		require.NoError(t, err)
 	}},
 	{name: "RecentFailures", orderedPage: true, run: func(t *testing.T, db Executor) {
-		_, err := RecentFailures(context.Background(), execOf(db), RecentFailuresParams{})
+		_, err := RecentFailures(context.Background(), db, RecentFailuresParams{})
 		require.NoError(t, err)
 	}},
 	{name: "SlowRuns", run: func(t *testing.T, db Executor) {
-		_, err := SlowRuns(fixedClockCtx(rollupBase), execOf(db), SlowRunsParams{Kind: "a"})
+		_, err := SlowRuns(fixedClockCtx(rollupBase), db, SlowRunsParams{Kind: "a"})
 		require.NoError(t, err)
 	}},
 	{name: "QueueDepths", run: func(t *testing.T, db Executor) {
-		_, err := QueueDepths(fixedClockCtx(rollupBase), execOf(db))
+		_, err := QueueDepths(fixedClockCtx(rollupBase), db)
 		require.NoError(t, err)
 	}},
 	{name: "CountActiveByKind", run: func(t *testing.T, db Executor) {
-		_, err := CountActiveByKind(context.Background(), execOf(db))
+		_, err := CountActiveByKind(context.Background(), db)
 		require.NoError(t, err)
 	}},
 	{name: "ListJobs", orderedPage: true, pkWalk: true, run: func(t *testing.T, db Executor) {
-		_, err := ListJobs(context.Background(), execOf(db), ListJobsParams{BeforeID: "zzz"})
+		_, err := ListJobs(context.Background(), db, ListJobsParams{BeforeID: "zzz"})
 		require.NoError(t, err)
 	}},
 }

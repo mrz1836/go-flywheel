@@ -29,7 +29,7 @@ func TestEntriesOutliveTheirJob(t *testing.T) {
 	n, err := DeleteFinishedJobs(ctx, execOf(db), time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	require.EqualValues(t, 1, n)
-	assert.Zero(t, countRows(t, execOf(gormOf(db).Unscoped()), &jobRow{}), "the job is gone")
+	assert.Zero(t, countRows(t, db, "jobs"), "the job is gone")
 
 	page, err := ListAudit(ctx, execOf(db), ListAuditParams{TargetType: AuditTargetJob, TargetID: "gone-1"})
 	require.NoError(t, err)

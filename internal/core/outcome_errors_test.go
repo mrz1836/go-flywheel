@@ -59,7 +59,7 @@ func resultErr(res Result, err error) func() (Result, error) {
 func outcomeRunner(t *testing.T, db Executor, reg *Registry) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: driverForTest(t, db), Registry: reg, Queues: []string{defaultQueue},
+		DB: db, Driver: driverForTest(t, db), Registry: reg, Queues: []string{defaultQueue},
 		ExecutorClass: "local", ClaimAnyClass: true, Concurrency: 1,
 	})
 	require.NoError(t, err)
@@ -75,7 +75,7 @@ func runOutcomeJob(t *testing.T, db Executor, w Worker[outcomeArgs], maxAttempts
 	Register(reg, w)
 	r := outcomeRunner(t, db, reg)
 
-	id, err := Insert(ctx, NewClient(execOf(db)), outcomeArgs{V: "x"}, InsertOpts{MaxAttempts: maxAttempts})
+	id, err := Insert(ctx, NewClient(db), outcomeArgs{V: "x"}, InsertOpts{MaxAttempts: maxAttempts})
 	require.NoError(t, err)
 	claimed, err := r.pollOnce(ctx)
 	require.NoError(t, err)

@@ -26,7 +26,7 @@ func TestConcurrentPausesOfOneQueueWriteOneEntryPostgres(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				errs <- call(ctx, execOf(db), "race")
+				errs <- call(ctx, db, "race")
 			}()
 		}
 		wg.Wait()

@@ -79,7 +79,7 @@ func capRunner(t *testing.T, db Executor, d Driver, w *capWorker, refresh time.D
 	reg := NewRegistry()
 	Register[peakArgs](reg, w)
 	r, err := NewRunner(RunnerConfig{
-		DB: execOf(db), Driver: d, Registry: reg, Queues: queues, ExecutorClass: "local",
+		DB: db, Driver: d, Registry: reg, Queues: queues, ExecutorClass: "local",
 		Concurrency: 8, PollInterval: time.Millisecond, QueueStateRefresh: refresh,
 	})
 	require.NoError(t, err)
@@ -107,7 +107,7 @@ func TestAQueueConcurrencyCapLowersSlotsWithinOneRefresh(t *testing.T) {
 
 		w.waitInFlight(t, 8, "the Runner fills its eight slots")
 		two := 2
-		require.NoError(t, SetQueueConcurrency(ctx, execOf(db), "default", &two))
+		require.NoError(t, SetQueueConcurrency(ctx, db, "default", &two))
 		time.Sleep(3 * capRefresh)
 		claimsBefore := len(d.claimLimits())
 
@@ -127,7 +127,7 @@ func TestAQueueConcurrencyCapLowersSlotsWithinOneRefresh(t *testing.T) {
 			assert.LessOrEqual(t, limit, 2, "no claim asks for more than the cap allows")
 		}
 
-		require.NoError(t, SetQueueConcurrency(ctx, execOf(db), "default", nil))
+		require.NoError(t, SetQueueConcurrency(ctx, db, "default", nil))
 		w.waitInFlight(t, 8, "cleared, the Runner fills every slot again within a refresh")
 	})
 
@@ -135,7 +135,7 @@ func TestAQueueConcurrencyCapLowersSlotsWithinOneRefresh(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		twenty := 20
-		require.NoError(t, SetQueueConcurrency(context.Background(), execOf(db), "default", &twenty))
+		require.NoError(t, SetQueueConcurrency(context.Background(), db, "default", &twenty))
 		w := newCapWorker()
 		stop := runInBackground(t, capRunner(t, db, newPoolDriver(100), w, capRefresh, "default"))
 		defer stop()
@@ -152,8 +152,8 @@ func TestAQueueConcurrencyCapLowersSlotsWithinOneRefresh(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		three, five := 3, 5
-		require.NoError(t, SetQueueConcurrency(context.Background(), execOf(db), "a", &three))
-		require.NoError(t, SetQueueConcurrency(context.Background(), execOf(db), "b", &five))
+		require.NoError(t, SetQueueConcurrency(context.Background(), db, "a", &three))
+		require.NoError(t, SetQueueConcurrency(context.Background(), db, "b", &five))
 		w := newCapWorker()
 		stop := runInBackground(t, capRunner(t, db, newPoolDriver(100), w, capRefresh, "a", "b"))
 		defer stop()
@@ -168,7 +168,7 @@ func TestAQueueConcurrencyCapLowersSlotsWithinOneRefresh(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		two := 2
-		require.NoError(t, SetQueueConcurrency(context.Background(), execOf(db), "default", &two))
+		require.NoError(t, SetQueueConcurrency(context.Background(), db, "default", &two))
 		w := newCapWorker()
 		stop := runInBackground(t, capRunner(t, db, newPoolDriver(100), w, -1, "default"))
 		defer stop()
@@ -188,8 +188,8 @@ func queueConcurrencySuite(t *testing.T, db Executor) {
 	operator := WithActor(context.Background(), Actor{Type: ActorUser, ID: "operator", Reason: "the downstream is drowning"})
 	two := 2
 
-	require.NoError(t, SetQueueConcurrency(operator, execOf(db), "exports", &two))
-	queues, err := ListQueues(context.Background(), execOf(db))
+	require.NoError(t, SetQueueConcurrency(operator, db, "exports", &two))
+	queues, err := ListQueues(context.Background(), db)
 	require.NoError(t, err)
 	require.Len(t, queues, 1, "a cap on a queue with no row creates it")
 	assert.Equal(t, "exports", queues[0].Queue)
@@ -203,19 +203,19 @@ func queueConcurrencySuite(t *testing.T, db Executor) {
 	assert.Equal(t, "operator", entries[0].Actor.ID)
 	assert.JSONEq(t, `{"from":null,"to":2}`, string(entries[0].Details))
 
-	require.NoError(t, SetQueueConcurrency(operator, execOf(db), "exports", &two))
+	require.NoError(t, SetQueueConcurrency(operator, db, "exports", &two))
 	assert.Len(t, auditEntriesFor(t, db, AuditTargetQueue, "exports"), 1, "the same cap again records nothing")
 
-	require.NoError(t, SetQueueConcurrency(operator, execOf(db), "exports", nil))
+	require.NoError(t, SetQueueConcurrency(operator, db, "exports", nil))
 	entries = auditEntriesFor(t, db, AuditTargetQueue, "exports")
 	require.Len(t, entries, 2)
 	assert.JSONEq(t, `{"from":2,"to":null}`, string(entries[0].Details), "clearing records the cap it cleared")
-	queues, err = ListQueues(context.Background(), execOf(db))
+	queues, err = ListQueues(context.Background(), db)
 	require.NoError(t, err)
 	assert.Nil(t, queues[0].MaxConcurrency)
 
-	require.NoError(t, SetQueueConcurrency(operator, execOf(db), "never-capped", nil))
-	queues, err = ListQueues(context.Background(), execOf(db))
+	require.NoError(t, SetQueueConcurrency(operator, db, "never-capped", nil))
+	queues, err = ListQueues(context.Background(), db)
 	require.NoError(t, err)
 	assert.Len(t, queues, 1, "clearing a queue with no row writes none")
 
@@ -231,12 +231,12 @@ func queueConcurrencySuite(t *testing.T, db Executor) {
 		{"an empty queue", operator, "", &two, "queue"},
 		{"an actor the history can't record", WithActor(context.Background(), Actor{Type: "robot"}), "refused", &two, "actor.type"},
 	} {
-		err := SetQueueConcurrency(tc.ctx, execOf(db), tc.queue, tc.n)
+		err := SetQueueConcurrency(tc.ctx, db, tc.queue, tc.n)
 		var verr *ValidationError
 		require.ErrorAs(t, err, &verr, tc.name)
 		assert.Equal(t, tc.field, verr.Field, tc.name)
 	}
-	queues, err = ListQueues(context.Background(), execOf(db))
+	queues, err = ListQueues(context.Background(), db)
 	require.NoError(t, err)
 	assert.Len(t, queues, 1, "no refusal wrote a row")
 	assert.Empty(t, auditEntriesFor(t, db, AuditTargetQueue, "refused"), "or an entry")

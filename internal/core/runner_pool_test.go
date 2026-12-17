@@ -142,7 +142,7 @@ func newPoolRunner(t testing.TB, d Driver, w *peakWorker, concurrency, batch int
 	reg := NewRegistry()
 	Register(reg, w)
 	r, err := NewRunner(RunnerConfig{
-		DB:             execOf(newDB(t)),
+		DB:             newDB(t),
 		Driver:         d,
 		Registry:       reg,
 		Queues:         []string{"default"},
@@ -602,8 +602,8 @@ func TestNewRunnerRejectsSQLiteConcurrencyRegardlessOfClaimBatchSize(t *testing.
 			t.Parallel()
 			db := newDB(t)
 			_, err := NewRunner(RunnerConfig{
-				DB:             execOf(db),
-				Driver:         NewSQLiteDriver(execOf(db)),
+				DB:             db,
+				Driver:         NewSQLiteDriver(db),
 				Registry:       NewRegistry(),
 				Queues:         []string{"default"},
 				Concurrency:    2,

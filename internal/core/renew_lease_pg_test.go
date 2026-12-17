@@ -17,7 +17,7 @@ import (
 // SQL differs.
 func TestRenewLeasePostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
-	d := NewPostgresDriver(execOf(db))
+	d := NewPostgresDriver(db)
 	ctx := context.Background()
 
 	seedClaimable(t, db, 1)

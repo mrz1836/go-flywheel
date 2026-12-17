@@ -84,9 +84,9 @@ func TestInstallStorageParametersIsANoOpOnSQLite(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	require.NoError(t, InstallStorageParameters(context.Background(), execOf(db)))
+	require.NoError(t, InstallStorageParameters(context.Background(), db))
 	// Idempotent, and still a no-op the second time.
-	require.NoError(t, InstallStorageParameters(context.Background(), execOf(db)))
+	require.NoError(t, InstallStorageParameters(context.Background(), db))
 }
 
 // TestInstallStorageParametersRejectsANilDB matches InstallIndexes' guard.
@@ -103,6 +103,6 @@ func TestMigrateSucceedsOnSQLiteWithStorageParameters(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)
 
-	require.NoError(t, Migrate(execOf(db)))
-	require.NoError(t, Migrate(execOf(db)), "Migrate stays idempotent with the storage step in it")
+	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(db), "Migrate stays idempotent with the storage step in it")
 }

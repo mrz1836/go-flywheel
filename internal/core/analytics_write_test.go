@@ -52,14 +52,6 @@ func claimForWritePath(t *testing.T, db Executor, d Driver, maxAttempts int) (Ra
 	return jobs[0], runID
 }
 
-// loadRun reads one run row back.
-func loadRun(t *testing.T, db Executor, runID string) jobRunRow {
-	t.Helper()
-	var row jobRunRow
-	require.NoError(t, gormOf(db).Where("id = ?", runID).First(&row).Error)
-	return row
-}
-
 // writePathSuite is every outcome's column stamping, run against one dialect.
 //
 //nolint:gocognit,maintidx // one table plus the three cases a table cannot express

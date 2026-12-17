@@ -71,7 +71,7 @@ func TestASchedulerPrunesByItsConfiguredRetention(t *testing.T) {
 	seedAged(t, db, "succeeded-40d", "k", StateSucceeded, 40*retentionDay)
 	seedAged(t, db, "discarded-40d", "k", StateDiscarded, 40*retentionDay)
 	seedAged(t, db, "discarded-100d", "k", StateDiscarded, 100*retentionDay)
-	cfg := SchedulerConfig{DB: execOf(db), Client: NewClient(execOf(db))}
+	cfg := SchedulerConfig{DB: db, Client: NewClient(db)}
 	cfg.SetRetention(config.RetentionConfig{
 		Jobs:  30 * retentionDay,
 		Rules: []config.RetentionRule{{State: "discarded", MaxAge: 90 * retentionDay}},

@@ -47,11 +47,11 @@ func seededBenchDB(b *testing.B) (*testDB, time.Time) {
 		for i := range runs {
 			runs[i].Legacy = false
 		}
-		seedHistory(b, execOf(db), runs)
+		seedHistory(b, db, runs)
 		now := rollupBase.Add(span)
-		rollupAll(b, execOf(db), now)
+		rollupAll(b, db, now)
 		for i := range 50 {
-			seedJob(b, execOf(db), jobRow{
+			seedJob(b, db, jobRow{
 				ID: "bench-running-" + string(rune('a'+i%26)) + string(rune('a'+i/26)), Kind: "alpha",
 				State: string(StateRunning), ScheduledAt: now.Add(-time.Hour),
 			})
@@ -67,7 +67,7 @@ func BenchmarkStats24hSQLite(b *testing.B) {
 	db, now := seededBenchDB(b)
 	ctx := context.Background()
 	for b.Loop() {
-		if _, err := Stats(ctx, execOf(db), StatsParams{From: now.Add(-24 * time.Hour), To: now}); err != nil {
+		if _, err := Stats(ctx, db, StatsParams{From: now.Add(-24 * time.Hour), To: now}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -78,7 +78,7 @@ func BenchmarkStats30dSQLite(b *testing.B) {
 	db, now := seededBenchDB(b)
 	ctx := context.Background()
 	for b.Loop() {
-		if _, err := Stats(ctx, execOf(db), StatsParams{From: now.Add(-30 * 24 * time.Hour), To: now}); err != nil {
+		if _, err := Stats(ctx, db, StatsParams{From: now.Add(-30 * 24 * time.Hour), To: now}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -89,7 +89,7 @@ func BenchmarkStatsSeries30dHourlySQLite(b *testing.B) {
 	db, now := seededBenchDB(b)
 	ctx := context.Background()
 	for b.Loop() {
-		if _, err := StatsSeries(ctx, execOf(db), SeriesParams{From: now.Add(-30 * 24 * time.Hour), To: now}); err != nil {
+		if _, err := StatsSeries(ctx, db, SeriesParams{From: now.Add(-30 * 24 * time.Hour), To: now}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -101,7 +101,7 @@ func BenchmarkRollupHourSQLite(b *testing.B) {
 	ctx := context.Background()
 	hour := floorHour(now.Add(-48 * time.Hour))
 	for b.Loop() {
-		if _, err := rollupHour(ctx, execOf(db), hour, now, false, coverageStep{}); err != nil {
+		if _, err := rollupHour(ctx, db, hour, now, false, coverageStep{}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -112,7 +112,7 @@ func BenchmarkListRunningSQLite(b *testing.B) {
 	db, now := seededBenchDB(b)
 	ctx := fixedClockCtx(now)
 	for b.Loop() {
-		if _, err := ListRunning(ctx, execOf(db), ListRunningParams{WithBaseline: true}); err != nil {
+		if _, err := ListRunning(ctx, db, ListRunningParams{WithBaseline: true}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -125,7 +125,7 @@ func BenchmarkAggregateRawHourSQLite(b *testing.B) {
 	ctx := context.Background()
 	hour := floorHour(now.Add(-48 * time.Hour))
 	for b.Loop() {
-		if _, err := aggregateRuns(ctx, execOf(db), hour, hour.Add(time.Hour), statsFilter{}); err != nil {
+		if _, err := aggregateRuns(ctx, db, hour, hour.Add(time.Hour), statsFilter{}); err != nil {
 			b.Fatal(err)
 		}
 	}

@@ -76,7 +76,7 @@ func assertRecentFailuresLoadsNoArgsOrOutput(t *testing.T, db Executor) {
 	}
 
 	sqls, recorded := recordPoolStatements(t, db)
-	got, err := RecentFailures(ctx, execOf(recorded), RecentFailuresParams{Limit: 10})
+	got, err := RecentFailures(ctx, recorded, RecentFailuresParams{Limit: 10})
 	require.NoError(t, err)
 
 	require.Len(t, got, 2)
