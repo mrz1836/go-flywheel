@@ -674,43 +674,83 @@ func fillGaps(ctx context.Context, d Dialect, inTx func(context.Context, func(Ex
 	return nil
 }
 
-// adoptSchema brings a database an earlier release installed, which has the
-// runtime's tables but no job_schema_migrations, under the schema files. It
-// compares the tables with what the first file builds; refuses, before any
-// statement, every difference it does not change in place, as one
-// *SchemaIncompatibleError; adds what is missing; and then, in one transaction,
-// creates job_schema_migrations and records the first file as applied.
+// adoptSchema brings a database without job_schema_migrations, which has the
+// runtime's tables, under the schema files: one an earlier release installed, or
+// one a host's own migration tool built from the files. It reads the database's
+// columns once and picks the version it adopts at: the highest one whose
+// additions it already holds, which is the one whose expected catalog it lacks
+// no more of than the first file's. A host's tool that applied every file this
+// release carries leaves a database adopted at the latest version; one an
+// earlier release installed is adopted at the first. Then, against that
+// version's catalog, it refuses, before any statement, every difference it does
+// not change in place, as one *SchemaIncompatibleError; adds what is missing;
+// and, in one transaction, creates job_schema_migrations and records every file
+// up to that version as applied. It returns the version, so the caller applies
+// the files after it.
 //
 // Every step is safe to repeat: a run cut short leaves added columns behind and
 // no record, and the next one compares again, finds them, and finishes.
 func adoptSchema(ctx context.Context, ex Executor, inTx func(context.Context, func(Executor) error) error,
-	first schemaFile, lockTimeout time.Duration,
-) error {
+	files []schemaFile, lockTimeout time.Duration,
+) (int, error) {
 	d := dialectOf(ex)
-	want, err := expectedSchemaAt(d, first.version)
+	latest, err := expectedSchemaAt(d, len(files))
 	if err != nil {
-		return err
+		return 0, err
 	}
-	found, err := readTableColumns(ctx, ex, want.tableNames())
+	found, err := readTableColumns(ctx, ex, latest.tableNames())
 	if err != nil {
-		return err
+		return 0, err
+	}
+	version, want, err := adoptedVersion(d, len(files), found)
+	if err != nil {
+		return 0, err
 	}
 	drift := compareSchema(d, want, found)
 	if refused := refusals(want, drift); len(refused) > 0 {
-		return &SchemaIncompatibleError{Drift: refused}
+		return 0, &SchemaIncompatibleError{Drift: refused}
 	}
 	if err := fillGaps(ctx, d, inTx, want, found, onlyGaps(drift), lockTimeout); err != nil {
-		return err
+		return 0, err
 	}
 	if err := inTx(ctx, func(tx Executor) error {
 		if _, err := tx.Exec(ctx, schemaVersionTableDDL(d)); err != nil {
 			return fmt.Errorf("create %s: %w", schemaVersionTable, err)
 		}
-		return recordSchemaFile(ctx, tx, first)
+		for _, f := range files[:version] {
+			if err := recordSchemaFile(ctx, tx, f); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
-		return fmt.Errorf("record %s: %w", first.name, err)
+		return 0, fmt.Errorf("record %s through %s: %w", files[0].name, files[version-1].name, err)
 	}
-	return nil
+	return version, nil
+}
+
+// adoptedVersion returns the schema version adoptSchema adopts a database at,
+// whose tables are found, and that version's expected catalog: the highest of
+// the first count versions whose catalog the database lacks no more of than the
+// first's. Every schema change is additive, so a later catalog's gaps are the
+// first's plus the additions the database lacks, and the same count means it
+// lacks none of them.
+func adoptedVersion(d Dialect, count int, found map[string]expectedTable) (int, expectedSchema, error) {
+	first, err := expectedSchemaAt(d, 1)
+	if err != nil {
+		return 0, expectedSchema{}, err
+	}
+	base := len(onlyGaps(compareSchema(d, first, found)))
+	for version := count; version > 1; version-- {
+		want, err := expectedSchemaAt(d, version)
+		if err != nil {
+			return 0, expectedSchema{}, err
+		}
+		if len(onlyGaps(compareSchema(d, want, found))) == base {
+			return version, want, nil
+		}
+	}
+	return 1, first, nil
 }
 
 // fillSchemaGaps adds any table or column of the latest expected catalog that

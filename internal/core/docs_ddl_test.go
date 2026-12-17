@@ -67,22 +67,24 @@ func applyDocumentedUpgrade(t *testing.T, db Executor, blocks ...string) {
 
 // documentedUpgradeSuite applies the guide's upgrade, exactly as written, to a
 // database a release before the schedule columns installed and wrote a
-// schedule into — the previous release's schema without them and without the
+// schedule into — the schema before the run-log table, without them and without the
 // progress and limit columns that came after them — that upgrade's block, then
-// the progress and limit columns', then this release's, then the deploy step
+// the progress and limit columns', then the run logs', then the schema files
+// after the first, as a host's tool carries on with them, then the deploy step
 // the guide names, and asserts the result has no drift and works: the schedule
 // is not paused, fires, and remembers the fire, and a control on the job it
 // fired is recorded in the history. The documented upgrade is the upgrade, not
 // a description of one.
 func documentedUpgradeSuite(t *testing.T, db Executor, dialect string) {
 	t.Helper()
-	installPreviousReleaseSchema(t, db)
+	installBeforeRunLogsSchema(t, db)
 	dropColumns(t, db, scheduleColumns...)
 	dropColumns(t, db, progressAndLimitColumns...)
 	due := time.Now().UTC().Truncate(time.Second).Add(-30 * time.Second)
 	writeLegacyPeriodic(t, db, "doc-legacy", "doc.periodic", due)
 
 	applyDocumentedUpgrade(t, db, dialect+":schedules", dialect+":progress", dialect)
+	applyLaterSchemaFiles(t, db)
 	ctx := context.Background()
 	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Concurrently: true}))
 	assertNoSchemaOrIndexDrift(t, db)
@@ -117,7 +119,8 @@ func documentedUpgradeSuite(t *testing.T, db Executor, dialect string) {
 // before the stats tables — that upgrade's block, then the schedule pause's,
 // then the audit history's, then the kind catalog's, then the error groups',
 // then the node registry's, then the schedule columns', then the progress and
-// limit columns', then this release's, oldest first — to a database such a
+// limit columns', then the run logs', oldest first, then the schema files after
+// the first, as a host's tool carries on with them — to a database such a
 // release installed and wrote history into, then the deploy step, and asserts
 // the result has no drift, runs, and reaches the old history.
 func documentedStatsUpgradeSuite(t *testing.T, db Executor, dialect string) {
@@ -128,6 +131,7 @@ func documentedStatsUpgradeSuite(t *testing.T, db Executor, dialect string) {
 	applyDocumentedUpgrade(t, db,
 		dialect+":stats", dialect+":pause", dialect+":audit", dialect+":kinds", dialect+":errors", dialect+":nodes",
 		dialect+":schedules", dialect+":progress", dialect)
+	applyLaterSchemaFiles(t, db)
 	ctx := context.Background()
 	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{Concurrently: true}))
 

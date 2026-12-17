@@ -60,7 +60,14 @@ func assertExpectedCatalogsMatchTheSchemaFiles(t *testing.T, db Executor, d Dial
 		full, err := readSchemaCatalog(ctx, db, runtimeTables())
 		require.NoError(t, err)
 		got := reduceCatalog(t, full, d)
-		require.Equal(t, runtimeTables(), got.tableNames(), "the catalog covers the runtime's tables, in order")
+		// An earlier version holds the tables its files create, which are a prefix
+		// of the runtime's list; the last holds every one.
+		tables := runtimeTables()
+		require.Equal(t, tables[:min(len(got.Tables), len(tables))], got.tableNames(),
+			"the catalog covers a prefix of the runtime's tables, in order")
+		if i == len(files)-1 {
+			require.Equal(t, tables, got.tableNames(), "the latest catalog covers every one of the runtime's tables")
+		}
 
 		read, err := readTableColumns(ctx, db, runtimeTables())
 		require.NoError(t, err)

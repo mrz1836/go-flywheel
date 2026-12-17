@@ -236,12 +236,12 @@ func TestSchedulerPrunesAuditEntriesOnlyWithAuditRetention(t *testing.T) {
 // TestSchedulerWithAuditRetentionRefusesASchemaWithoutTheAuditTable is the
 // deploy-order guard for the prune: a Scheduler that would delete entries stops
 // before starting any activity on a schema without the table, naming it. The
-// schema is the previous release's without the table, as a release before the
+// schema is the one before the run-log table, without the audit table, as a release before the
 // audit history left it.
 func TestSchedulerWithAuditRetentionRefusesASchemaWithoutTheAuditTable(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)
-	installPreviousReleaseSchema(t, db)
+	installBeforeRunLogsSchema(t, db)
 	mustExec(t, db, "DROP TABLE job_audit")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

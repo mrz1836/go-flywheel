@@ -14,8 +14,9 @@ import (
 // history every control writes, job_kinds, the kind catalog PublishKinds
 // writes, job_error_groups_hourly, the error groups the stats rollup writes,
 // job_queue_samples, the queue depths a Scheduler samples, job_nodes, the rows a
-// registering Node heartbeats, job_queues, the queues an operator paused, and
-// job_run_logs, the lines a Runner with CaptureLogs captures — with their
+// registering Node heartbeats, job_queues, the queues an operator paused,
+// job_run_logs, the lines a Runner with CaptureLogs captures, and job_leaders,
+// the lease the Schedulers elect their leader through — with their
 // NOT-NULL constraints, column defaults, and the jobs soft-delete
 // column, plus the partial and unique indexes and the storage parameters. A
 // host in this mode calls Migrate(db) and nothing else. The limiter tables are
@@ -23,7 +24,7 @@ import (
 //
 // # Choosing an install mode
 //
-// The runtime owns fifteen tables and there are two ways to install them. They are
+// The runtime owns sixteen tables and there are two ways to install them. They are
 // not layers. A host picks exactly one; running both means two migration
 // authorities against one database.
 //
@@ -71,8 +72,9 @@ import (
 // record. On a database that already has job_schema_migrations, Migrate first
 // checks each recorded file this release carries against its own copy: if one
 // was edited, it fails naming the file and changes nothing. Then it applies the
-// files not yet recorded. A database an earlier release installed, which has the
-// tables but no job_schema_migrations, is adopted: see MigrateWithOptions.
+// files not yet recorded. A database that has the tables but no
+// job_schema_migrations, which an earlier release installed or a host's
+// migration tool built, is adopted: see MigrateWithOptions.
 //
 // The indexes it applies are IndexSet for db's dialect, in that order, through
 // the same apply path [InstallIndexes] uses, and the storage parameters are
@@ -163,11 +165,14 @@ type MigrateOpts struct {
 // # Upgrading
 //
 // Against a database an older release installed, Migrate is the upgrade. One
-// with job_schema_migrations gets the schema files it has not recorded. One an
-// earlier release installed without it is adopted: Migrate compares its tables
-// with what the first schema file builds, read from the catalog; adds the
-// tables and columns it lacks; and records the first file as applied, in one
-// transaction with the creation of job_schema_migrations. It never changes a
+// with job_schema_migrations gets the schema files it has not recorded. One
+// without it, which an earlier release installed or a host's migration tool
+// built, is adopted: Migrate reads its tables from the catalog and finds the
+// latest schema version whose additions they already carry, the first for a
+// database an earlier release installed; compares the tables with what the
+// files up to that version build; adds the tables and columns they lack; and
+// records those files as applied, in one transaction with the creation of
+// job_schema_migrations. Then it applies the files after them. It never changes a
 // column's type or default and never rewrites a row. A difference that would
 // change how the runtime behaves (json where it declares jsonb, timestamp
 // without a time zone, a narrower integer, a different default or nullability,

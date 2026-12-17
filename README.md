@@ -276,7 +276,7 @@ Each section below is self-contained; open the ones you need.
 <summary><strong><code>Schema setup — pick exactly one install path</code></strong></summary>
 <br>
 
-`go-flywheel` owns fifteen tables, the ones its schema files create — `jobs`, `job_runs`, and `job_periodics`;
+`go-flywheel` owns sixteen tables, the ones its schema files create — `jobs`, `job_runs`, and `job_periodics`;
 `limiter_buckets` and `limiter_holds` for the shared database-backed limiter (additive: empty unless you
 construct a `DBLimiter`); `job_run_finishes`, `job_stats_hourly`, and `job_stats_progress`, the finish
 log every finalize writes and the stats rollup's tables; `job_audit`, the history every control
@@ -284,9 +284,10 @@ writes; `job_kinds`, the kind catalog `PublishKinds` writes (empty unless you pu
 `job_error_groups_hourly`, the error groups the stats rollup writes beside its hours;
 `job_queue_samples`, each queue's depth over time (empty unless a Scheduler samples queues);
 `job_nodes`, one row per process lifetime of a registering Node (empty unless a Node sets
-`RegistryInterval`); `job_queues`, the queues an operator paused, by whom, and why; and
+`RegistryInterval`); `job_queues`, the queues an operator paused, by whom, and why;
 `job_run_logs`, the lines workers logged during each attempt (empty unless a Runner sets
-`CaptureLogs`) — and there are **two ways to install them. Pick exactly one.** They are not layers;
+`CaptureLogs`); and `job_leaders`, the lease the Schedulers elect their leader through — and there are
+**two ways to install them. Pick exactly one.** They are not layers;
 running both means two migration authorities against one database.
 
 | Question | **Library-owned** | **Host-owned** |
@@ -296,11 +297,11 @@ running both means two migration authorities against one database.
 | Who sets the storage parameters? | `Migrate(db)` | you, with `InstallStorageParameters` |
 | Who owns migration history? | `Migrate`, in `job_schema_migrations` | your migration tool, in a table of its own |
 | Does the runtime run DDL at startup? | yes, every start | no |
-| Is a co-located host schema safe? | only if the host's tooling excludes all fifteen tables and `job_schema_migrations` | yes — the tables are in your migrations |
+| Is a co-located host schema safe? | only if the host's tooling excludes all sixteen tables and `job_schema_migrations` | yes — the tables are in your migrations |
 | **Pick this when** | the database is the runtime's alone: a dedicated queue database, a CLI, a local SQLite file | the runtime's tables share a database with an application schema |
 
 **The last row is the rule: a shared database means host-owned.** If your app's own tables live in the
-same database, your migration tool must know about all fifteen — a tool that cannot see them will happily
+same database, your migration tool must know about all sixteen — a tool that cannot see them will happily
 propose dropping them. A tool told to leave the runtime's tables alone by name needs every name above. On
 PostgreSQL, the tables can also live in a schema of their own, selected with `search_path`
 ([A schema of its own](docs/INTEGRATING.md#a-schema-of-its-own)).
@@ -320,8 +321,9 @@ one for SQLite, and records each file it applies in `job_schema_migrations`; the
 table's storage parameters and applies the partial and unique indexes, comparing each with the catalog.
 It is idempotent against an up-to-date schema — a re-run only reads, and creates and changes nothing — so
 it is safe to run on every deploy, and it refuses to run if a file it already applied has changed. A
-database an earlier release installed is adopted on its first `Migrate`: the columns and tables it lacks
-are added, and version 1 is recorded, with no row rewritten. A column that would change how the runtime
+database an earlier release installed, or one your own migration tool built, is adopted on its first
+`Migrate`: the columns and tables it lacks are added, the schema files whose tables it already holds are
+recorded, and the rest are applied, with no row rewritten. A column that would change how the runtime
 behaves, such as `json` where it declares `jsonb`, stops it with a `SchemaIncompatibleError` naming every
 such column, before any change. See [The schema in SQL files](docs/DATABASE.md#the-schema-in-sql-files)
 and [Adopting an existing database](docs/DATABASE.md#adopting-an-existing-database).

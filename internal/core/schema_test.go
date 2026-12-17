@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -77,23 +78,35 @@ var legacyIndexNames = []string{
 	"job_nodes_heartbeat", "job_run_logs_job",
 }
 
-// previousReleaseTableNames, previousReleaseIndexNames, and
-// previousReleaseColumns are what this release adds: the previous release's
-// schema is Models and IndexSet minus these — derived, never hand-written. This
-// release adds one table, job_run_logs, the lines a captured attempt logged,
-// and its one index; it adds no column to a table the previous release had.
+// previousReleaseTableNames and previousReleaseIndexNames are what this release
+// adds: the previous release's schema is every schema file but the last and
+// IndexSet minus these — derived, never hand-written. This release adds one
+// table, job_leaders, the lease the Schedulers elect their leader through, in
+// its own schema file, and no index.
 //
 //nolint:gochecknoglobals // shared fixture
 var (
-	previousReleaseTableNames = []string{"job_run_logs"}
-	previousReleaseIndexNames = []string{"job_run_logs_job"}
-	previousReleaseColumns    = []SchemaDrift{}
+	previousReleaseTableNames = []string{"job_leaders"}
+	previousReleaseIndexNames = []string{}
+)
+
+// beforeRunLogsTableNames, beforeRunLogsIndexNames, and beforeRunLogsColumns are
+// what the release that added the run-log table added: the schema of the release
+// before it is the first schema file and IndexSet minus these. It added one
+// table, job_run_logs, the lines a captured attempt logged, and its one index; it
+// added no column to a table the release before it had.
+//
+//nolint:gochecknoglobals // shared fixture
+var (
+	beforeRunLogsTableNames = []string{"job_run_logs"}
+	beforeRunLogsIndexNames = []string{"job_run_logs_job"}
+	beforeRunLogsColumns    = []SchemaDrift{}
 )
 
 // scheduleColumns are the five job_periodics columns an earlier release added:
 // the schedule's source, who paused it and why, and its recent fires. A test
-// that proves a schedule upgrade drops them after the previous release's
-// fixture, as a release before them left the table.
+// that proves a schedule upgrade drops them after the before-run-logs fixture,
+// as a release before them left the table.
 //
 //nolint:gochecknoglobals // shared fixture
 var scheduleColumns = []SchemaDrift{
@@ -140,17 +153,82 @@ func installLegacySchema(t *testing.T, db Executor) {
 }
 
 // installPreviousReleaseSchema builds, on a bare database, the schema the
-// previous release installed: the first schema file's tables but
-// previousReleaseTableNames, without previousReleaseColumns, and every index in
-// IndexSet but previousReleaseIndexNames. A released schema file never changes,
-// so its statements are as frozen as a captured fixture.
+// previous release installed: every schema file but the last, and every index
+// in IndexSet but previousReleaseIndexNames, with no job_schema_migrations, as
+// a host's migration tool leaves it. A released schema file never changes, so
+// its statements are as frozen as a captured fixture.
 func installPreviousReleaseSchema(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := context.Background()
 	files, err := schemaFiles(dialectOf(db))
 	require.NoError(t, err)
+	for _, f := range files[:len(files)-1] {
+		for _, stmt := range splitStatements(f.sql) {
+			_, err := db.Exec(ctx, stmt)
+			require.NoError(t, err, "%s statement:\n%s", f.name, stmt)
+		}
+	}
+	installIndexesBut(t, db, previousReleaseIndexNames)
+}
+
+// applyLaterSchemaFiles runs every schema file after the first on db, each in a
+// transaction of its own, as a host's migration tool carries on with the files
+// once a database from before them has reached the first (docs/INTEGRATING.md,
+// "Moving an existing database onto the files").
+func applyLaterSchemaFiles(t *testing.T, db Executor) {
+	t.Helper()
+	require.NoError(t, runLaterSchemaFiles(context.Background(), db))
+}
+
+// runLaterSchemaFiles is applyLaterSchemaFiles returning its error, for a step
+// that reports one.
+func runLaterSchemaFiles(ctx context.Context, db Executor) error {
+	files, err := schemaFiles(dialectOf(db))
+	if err != nil {
+		return err
+	}
+	for _, f := range files[1:] {
+		if err := inTx(ctx, db, func(tx Executor) error {
+			for _, stmt := range splitStatements(f.sql) {
+				if _, err := tx.Exec(ctx, stmt); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("apply %s: %w", f.name, err)
+		}
+	}
+	return nil
+}
+
+// laterSchemaFileGaps names, as schemaDriftNames does, what the schema files
+// after the first add: the gaps of a database that reached the first file
+// alone.
+func laterSchemaFileGaps(t *testing.T, d Dialect) []string {
+	t.Helper()
+	first, err := expectedSchemaAt(d, 1)
+	require.NoError(t, err)
+	latest, err := latestExpectedSchema(d)
+	require.NoError(t, err)
+	found := map[string]expectedTable{}
+	for _, table := range first.Tables {
+		found[table.Name] = table
+	}
+	return schemaDriftNames(onlyGaps(compareSchema(d, latest, found)))
+}
+
+// installBeforeRunLogsSchema builds, on a bare database, the schema the release
+// before the run-log table installed: the first schema file's tables but
+// beforeRunLogsTableNames, without beforeRunLogsColumns, and every index in
+// IndexSet but beforeRunLogsIndexNames.
+func installBeforeRunLogsSchema(t *testing.T, db Executor) {
+	t.Helper()
+	ctx := context.Background()
+	files, err := schemaFiles(dialectOf(db))
+	require.NoError(t, err)
 	for _, stmt := range splitStatements(files[0].sql) {
-		if slices.ContainsFunc(previousReleaseTableNames, func(table string) bool {
+		if slices.ContainsFunc(beforeRunLogsTableNames, func(table string) bool {
 			return strings.HasPrefix(stmt, "CREATE TABLE "+table+" ")
 		}) {
 			continue
@@ -158,15 +236,21 @@ func installPreviousReleaseSchema(t *testing.T, db Executor) {
 		_, err := db.Exec(ctx, stmt)
 		require.NoError(t, err, "baseline statement:\n%s", stmt)
 	}
-	dropColumns(t, db, previousReleaseColumns...)
+	dropColumns(t, db, beforeRunLogsColumns...)
+	installIndexesBut(t, db, beforeRunLogsIndexNames)
+}
+
+// installIndexesBut runs every index in IndexSet on db but those named in skip.
+func installIndexesBut(t *testing.T, db Executor, skip []string) {
+	t.Helper()
 	set, err := IndexSet(string(dialectOf(db)))
 	require.NoError(t, err)
 	for _, idx := range set {
-		if slices.Contains(previousReleaseIndexNames, idx.Name) {
+		if slices.Contains(skip, idx.Name) {
 			continue
 		}
-		_, err := db.Exec(ctx, idx.DDL)
-		require.NoError(t, err, "previous-release index %s", idx.Name)
+		_, err := db.Exec(context.Background(), idx.DDL)
+		require.NoError(t, err, "index %s", idx.Name)
 	}
 }
 
@@ -233,7 +317,8 @@ func schemaDriftNames(drift []SchemaDrift) []string {
 // analytics release's, the pause's, the audit history's, the kind catalog's,
 // the error groups' and queue samples', the node registry's and queue state's,
 // the schedule columns', the progress and limit columns' (job_queues is absent
-// whole, so its cap is not named apart), and the run-log table.
+// whole, so its cap is not named apart), the run-log table, and the leader
+// table.
 //
 //nolint:gochecknoglobals // shared expectation fixture
 var olderSchemaGaps = []string{
@@ -245,6 +330,7 @@ var olderSchemaGaps = []string{
 	"job_periodics.paused_reason", "job_periodics.recent_jobs",
 	"job_runs.progress", "job_runs.progress_at", "limiter_buckets.max_concurrent_override",
 	"limiter_buckets.rate_override", "limiter_buckets.burst_override", "job_run_logs (table)",
+	"job_leaders (table)",
 }
 
 // TestInspectSchemaReportsWhatAnOlderSchemaLacks proves the parity check names

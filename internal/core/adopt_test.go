@@ -91,12 +91,32 @@ func TestAdoptionConvergesAfterAPartialRun(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, Migrate(db))
+	files, err := schemaFiles(DialectSQLite)
+	require.NoError(t, err)
 	version, err := SchemaVersion(ctx, db)
 	require.NoError(t, err)
-	assert.Equal(t, 1, version)
+	assert.Equal(t, len(files), version, "adopted at the first file, then the later files applied")
 	drift, err := InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})
 	require.NoError(t, err)
 	assert.Empty(t, drift, "the second run added what the first left out, exactly as the files declare it")
+}
+
+// TestAdoptionRecordsEveryFileTheDatabaseAlreadyHas adopts a database a host's
+// migration tool built from every schema file, which has no
+// job_schema_migrations: Migrate records every file and runs none of them.
+func TestAdoptionRecordsEveryFileTheDatabaseAlreadyHas(t *testing.T) {
+	t.Parallel()
+	db, log := recordedSQLite(t)
+	assertAdoptionRecordsEveryFile(t, db, log, DialectSQLite)
+}
+
+// TestAdoptionAppliesTheLaterFilesItLacks adopts a database a host's migration
+// tool built from the first schema file alone: Migrate records the first and
+// applies the others.
+func TestAdoptionAppliesTheLaterFilesItLacks(t *testing.T) {
+	t.Parallel()
+	db, log := recordedSQLite(t)
+	assertAdoptionAppliesTheLaterFiles(t, db, log, DialectSQLite)
 }
 
 func TestMigrateFastPathIsReadOnly(t *testing.T) {
@@ -168,7 +188,13 @@ func TestMigrateWhileRunnerDrainsSQLite(t *testing.T) {
 		recorded = append(recorded, version)
 		return err
 	}))
-	assert.Equal(t, []int{1}, recorded, "the version is recorded once")
+	files, err := schemaFiles(DialectSQLite)
+	require.NoError(t, err)
+	want := make([]int, len(files))
+	for i := range files {
+		want[i] = i + 1
+	}
+	assert.Equal(t, want, recorded, "each version is recorded once")
 }
 
 // TestSchemaVersion reads the recorded version: none before Migrate, the files'
@@ -214,8 +240,9 @@ func installEarlierReleaseByAutoMigrate(t *testing.T, db Executor) {
 // assertAdoptAutoMigrateDatabase adopts db, built the way earlier releases built
 // it and holding rows, and checks the adoption: the only statements that change
 // anything are the version table's creation and its row, together in one
-// transaction; version 1 is recorded with its checksum; the catalog equals that
-// of files, a database the schema files built; and the rows are as they were.
+// transaction, and then the later schema files, each with its row; every
+// version is recorded with its checksum; the catalog equals that of files, a
+// database the schema files built; and the rows are as they were.
 func assertAdoptAutoMigrateDatabase(t *testing.T, db Executor, log *boundLog, files Executor, d Dialect) {
 	t.Helper()
 	ctx := t.Context()
@@ -233,12 +260,13 @@ func assertAdoptAutoMigrateDatabase(t *testing.T, db Executor, log *boundLog, fi
 	after := time.Now()
 
 	writes := statementsLike(log.take(), schemaWriteRe)
-	require.Len(t, writes, 2, "the version table and its row, and nothing else: %v", queriesOf(writes))
+	require.GreaterOrEqual(t, len(writes), 2, "the version table and its row: %v", queriesOf(writes))
 	assert.Equal(t, schemaVersionTableDDL(d), writes[0].query)
 	assert.Regexp(t, recordVersionRe, writes[1].query)
 	for _, w := range writes {
-		assert.True(t, w.onTx, "in one transaction: %s", w.query)
+		assert.True(t, w.onTx, "in a transaction: %s", w.query)
 	}
+	assertLaterFilesApplied(t, d, writes[2:])
 	assertSchemaVersions(t, db, d, baseline, before, after)
 
 	require.NoError(t, Migrate(files))
@@ -250,9 +278,119 @@ func assertAdoptAutoMigrateDatabase(t *testing.T, db Executor, log *boundLog, fi
 	assert.Equal(t, rowsBefore, tableSnapshot(t, db), "the rows are untouched")
 }
 
+// installHostToolSchema builds db as a host's migration tool would from the
+// first count schema files, with the storage parameters and the index set, and
+// no job_schema_migrations: the tool keeps its history in a table of its own.
+func installHostToolSchema(t *testing.T, db Executor, count int) {
+	t.Helper()
+	ctx := t.Context()
+	files, err := schemaFiles(dialectOf(db))
+	require.NoError(t, err)
+	require.LessOrEqual(t, count, len(files))
+	for _, f := range files[:count] {
+		require.NoError(t, inTx(ctx, db, func(tx Executor) error {
+			for _, stmt := range splitStatements(f.sql) {
+				if _, err := tx.Exec(ctx, stmt); err != nil {
+					return err
+				}
+			}
+			return nil
+		}), "apply %s", f.name)
+	}
+	require.NoError(t, applyStorageParameters(ctx, db, 0))
+	require.NoError(t, applyIndexes(ctx, db, IndexOpts{}))
+}
+
+// assertAdoptionRecordsEveryFile adopts db, which a host's tool built from every
+// schema file, and checks the only statements that change anything are the
+// version table's creation and a row for each file, in one transaction, with
+// each file's checksum.
+func assertAdoptionRecordsEveryFile(t *testing.T, db Executor, log *boundLog, d Dialect) {
+	t.Helper()
+	files, err := schemaFiles(d)
+	require.NoError(t, err)
+	require.Greater(t, len(files), 1, "a schema file after the first, which a host's tool applied")
+	installHostToolSchema(t, db, len(files))
+	log.take()
+
+	before := time.Now()
+	require.NoError(t, Migrate(db))
+	after := time.Now()
+
+	writes := statementsLike(log.take(), schemaWriteRe)
+	require.Len(t, writes, 1+len(files), "the version table and a row for each file, and nothing else: %v",
+		queriesOf(writes))
+	assert.Equal(t, schemaVersionTableDDL(d), writes[0].query)
+	for _, w := range writes[1:] {
+		assert.Regexp(t, recordVersionRe, w.query)
+	}
+	for _, w := range writes {
+		assert.True(t, w.onTx, "in one transaction: %s", w.query)
+	}
+	assertSchemaVersions(t, db, d, files, before, after)
+	drift, err := InspectSchemaWithOptions(t.Context(), db, InspectSchemaOpts{Strict: true})
+	require.NoError(t, err)
+	assert.Empty(t, drift)
+}
+
+// assertAdoptionAppliesTheLaterFiles adopts db, which a host's tool built from
+// the first schema file alone, and checks Migrate records the first and then
+// applies each later file in its own transaction, with its row.
+func assertAdoptionAppliesTheLaterFiles(t *testing.T, db Executor, log *boundLog, d Dialect) {
+	t.Helper()
+	files, err := schemaFiles(d)
+	require.NoError(t, err)
+	require.Greater(t, len(files), 1, "a schema file after the first, which the host's tool has not applied")
+	installHostToolSchema(t, db, 1)
+	log.take()
+
+	before := time.Now()
+	require.NoError(t, Migrate(db))
+	after := time.Now()
+
+	writes := statementsLike(log.take(), schemaWriteRe)
+	require.GreaterOrEqual(t, len(writes), 2)
+	assert.Equal(t, schemaVersionTableDDL(d), writes[0].query)
+	assert.Regexp(t, recordVersionRe, writes[1].query)
+	assert.Equal(t, []any{1}, writes[1].args[:1], "adoption records the first file")
+	var applied []string
+	for _, w := range writes[2:] {
+		if !recordVersionRe.MatchString(w.query) {
+			applied = append(applied, statementLabel(w.query))
+		}
+	}
+	assert.Contains(t, applied, "CREATE TABLE job_leaders", "the later file runs")
+	assertSchemaVersions(t, db, d, files, before, after)
+	drift, err := InspectSchemaWithOptions(t.Context(), db, InspectSchemaOpts{Strict: true})
+	require.NoError(t, err)
+	assert.Empty(t, drift)
+}
+
+// assertLaterFilesApplied requires writes to be exactly the statements of each
+// schema file after the first, in order, each file's followed by its version
+// row: what a Migrate that adopted a database at the first file runs next.
+func assertLaterFilesApplied(t *testing.T, d Dialect, writes []boundStatement) {
+	t.Helper()
+	files, err := schemaFiles(d)
+	require.NoError(t, err)
+	var want []string
+	for _, f := range files[1:] {
+		want = append(want, splitStatements(f.sql)...)
+		want = append(want, "") // the version row
+	}
+	require.Len(t, writes, len(want), "the later files and their rows, and nothing else: %v", queriesOf(writes))
+	for i, w := range writes {
+		if want[i] == "" {
+			assert.Regexp(t, recordVersionRe, w.query)
+			continue
+		}
+		assert.Equal(t, want[i], w.query)
+	}
+}
+
 // assertAdoptOlderReleaseDatabase adopts db, installed by a release before the
 // stats tables and holding its history and a schedule, and checks the result:
-// version 1 recorded; no difference at all, strictly; the columns and keys
+// every version recorded, the first by adoption and the rest applied; no difference at all, strictly; the columns and keys
 // equal the first expected catalog's and those of documented, the same release's
 // schema upgraded by the guide's DDL, column order aside; and the history reads
 // back and the schedule fires.
@@ -271,9 +409,11 @@ func assertAdoptOlderReleaseDatabase(t *testing.T, db, documented Executor, dial
 
 	require.NoError(t, Migrate(db))
 
+	files, err := schemaFiles(d)
+	require.NoError(t, err)
 	version, err := SchemaVersion(ctx, db)
 	require.NoError(t, err)
-	assert.Equal(t, 1, version)
+	assert.Equal(t, len(files), version)
 	drift, err := InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})
 	require.NoError(t, err)
 	assert.Empty(t, drift, "adoption added every column exactly as the files declare it")
