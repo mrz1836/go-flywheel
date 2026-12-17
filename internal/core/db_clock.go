@@ -32,6 +32,31 @@ func processNow(ctx context.Context) time.Time {
 // the root package does not forward it.
 func ProcessNow(ctx context.Context) time.Time { return processNow(ctx) }
 
+// NowSQL is now in one statement that go-flywheel's own packages outside the
+// core write, such as the node registry, which reach the core only through its
+// exported names. p is the statement's placeholder for the time; NowSQL returns
+// the SQL to write in its place and the value to bind there. On PostgreSQL they
+// are COALESCE(p::timestamptz, now()) and NULL, so the database's now()
+// decides, unless ctx carries a clock, whose reading at is bound instead; on
+// SQLite they are p and at (dbClock). Being under internal/, it is out of reach
+// of every other module, and the root package does not forward it.
+func NowSQL(ctx context.Context, ex Executor, p string, at time.Time) (string, any) {
+	c := clockAt(ctx, ex, at)
+	if !c.postgres {
+		return p, at
+	}
+	return fmt.Sprintf(nowSQL, p), c.arg(0)
+}
+
+// DatabaseNow is now as a Go value for go-flywheel's own packages outside the
+// core, as NowSQL is in a statement: the database's now() on PostgreSQL, read
+// with one statement on ex, unless ctx carries a clock; on SQLite, or with a
+// clock, the context clock's reading (processNow). Being under internal/, it is
+// out of reach of every other module, and the root package does not forward it.
+func DatabaseNow(ctx context.Context, ex Executor) (time.Time, error) {
+	return clockOf(ctx, ex).read(ctx, ex)
+}
+
 // defaultClock is the clock a context without one of its own carries.
 var defaultClock = clock.ClockFrom(context.Background()) //nolint:gochecknoglobals // the default to compare against, fixed at start
 

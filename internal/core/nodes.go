@@ -104,7 +104,9 @@ type ListNodesParams struct {
 // ListNodes returns the registered nodes that have not stopped, then, with a
 // non-zero StoppedSince, those that stopped at or after it; each group newest
 // start first (then by id), at most Limit. A node is Stale when it has not
-// stopped and its heartbeat is older than StaleAfter by the context's clock.
+// stopped and its heartbeat is older than StaleAfter: by the clock the context
+// carries (clock.WithClock), else by the database's now() on PostgreSQL, read
+// once, and the process's on SQLite.
 //
 // It reads job_nodes alone, which holds one row per registering process
 // lifetime within node retention; the stale flag is computed from the rows it
@@ -125,8 +127,14 @@ func ListNodes(ctx context.Context, db Executor, p ListNodesParams) ([]NodeInfo,
 	if staleAfter <= 0 {
 		staleAfter = defaultNodeStaleAfter
 	}
-	now := processNow(ctx)
 	ex := withSQLiteTimes(db)
+	// Staleness is judged against the database's now on PostgreSQL, read once,
+	// unless the context carries a clock: a reader on a host whose clock is off
+	// then reports what every other reader does.
+	now, err := clockOf(ctx, ex).read(ctx, ex)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: ListNodes: %w", err)
+	}
 
 	var a sqlArgs
 	query := "SELECT " + jobNodeColumns + " FROM job_nodes WHERE stopped_at IS NULL"
