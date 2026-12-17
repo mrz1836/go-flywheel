@@ -64,9 +64,11 @@ func TestKilledLeaderIsReplacedWithinOneLeasePostgres(t *testing.T) {
 
 // TestPausedLeaderStandsDownPostgres freezes the leader with SIGSTOP for longer
 // than its lease: the standby takes over. When the old leader wakes, its own
-// deadline has passed, so it stands down and says so, and it commits nothing
-// more: not a sample, a retention pass, a sweep or a fire's history. The queue
-// is still sampled once per interval, and each bucket still holds one job.
+// deadline has passed, so it stands down and says so, and no COMMIT it sends
+// from then on succeeds: not a sample's, a retention pass's, a sweep's or a
+// fire's history's. A COMMIT it sent before it froze may land, ahead of the
+// takeover, which waits for it. The queue is still sampled once per interval,
+// and each bucket still holds one job.
 func TestPausedLeaderStandsDownPostgres(t *testing.T) {
 	t.Parallel()
 	db, dsn := newElectPostgres(t)
@@ -93,7 +95,8 @@ func TestPausedLeaderStandsDownPostgres(t *testing.T) {
 	}, 30*time.Second, 20*time.Millisecond, "the old leader logs that it stood down\n%s", a.Output())
 	waitForFires(t, db, fires0+5)
 
-	assert.Zero(t, commitsSince(a, offA), "the old leader commits nothing once it wakes\n%s", a.Output()[offA:])
+	assert.Empty(t, commitsSentSince(a, offA),
+		"no COMMIT the old leader sends once it wakes succeeds\n%s", a.Output()[offA:])
 	samples, fires := countSamples(t, db)-samples0, countFires(t, db)-fires0
 	assert.LessOrEqual(t, samples, fires+2, "one sample per interval: %d samples over %d fires", samples, fires)
 	assert.Zero(t, countDuplicateBuckets(t, db), "one job per bucket")

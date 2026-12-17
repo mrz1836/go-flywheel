@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,12 +34,14 @@ const (
 )
 
 // The scenario's names: the kind its schedule fires, the queue a job the test
-// seeds waits on, so every queue sample reports a row, and the line a child
-// prints for each transaction it commits.
+// seeds waits on, so every queue sample reports a row, and the lines a child
+// prints for each transaction: when it sends the COMMIT, and once the COMMIT
+// has succeeded, each followed by the transaction's number.
 const (
 	electKind       = "elect.tick"
 	electQueue      = "elect-depth"
-	electCommitLine = "ELECT commit"
+	electSentLine   = "ELECT sent "
+	electCommitLine = "ELECT commit "
 )
 
 // electArgs is the job the scenario's schedule fires. Nothing runs it.
@@ -59,7 +62,7 @@ func registerElectScenario() {
 			return err
 		}
 		defer func() { _ = sqlDB.Close() }()
-		sched, err := newElectScheduler(&commitLog{Executor: flywheel.WrapSQL(sqlDB)})
+		sched, err := newElectScheduler(&commitLog{Executor: flywheel.WrapSQL(sqlDB), seq: &atomic.Int64{}})
 		if err != nil {
 			return err
 		}
@@ -93,11 +96,13 @@ func newElectScheduler(db flywheel.Executor) (*flywheel.Scheduler, error) {
 	})
 }
 
-// commitLog is the scenario's database: it prints electCommitLine to stdout for
-// each transaction it commits, so the parent can tell which process wrote, and
-// when.
+// commitLog is the scenario's database: it numbers each transaction it begins
+// and prints electSentLine to stdout as it sends the transaction's COMMIT and
+// electCommitLine once the COMMIT has succeeded, so the parent can tell which
+// process wrote, and whether a COMMIT it sent after a pause succeeded.
 type commitLog struct {
 	flywheel.Executor
+	seq *atomic.Int64
 }
 
 // Dialect implements flywheel.DialectProvider: the dialect of the pool it wraps.
@@ -113,20 +118,23 @@ func (c *commitLog) Begin(ctx context.Context) (flywheel.TxExecutor, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &loggedTx{TxExecutor: tx}, nil
+	return &loggedTx{TxExecutor: tx, n: c.seq.Add(1)}, nil
 }
 
-// loggedTx is a transaction commitLog began.
+// loggedTx is a transaction commitLog began, numbered n.
 type loggedTx struct {
 	flywheel.TxExecutor
+	n int64
 }
 
-// Commit commits the transaction and, once it has, prints electCommitLine.
+// Commit prints electSentLine, commits the transaction and, once it has,
+// prints electCommitLine.
 func (t *loggedTx) Commit(ctx context.Context) error {
+	_, _ = fmt.Println(electSentLine + strconv.FormatInt(t.n, 10))
 	if err := t.TxExecutor.Commit(ctx); err != nil {
 		return err
 	}
-	_, _ = fmt.Println(electCommitLine)
+	_, _ = fmt.Println(electCommitLine + strconv.FormatInt(t.n, 10))
 	return nil
 }
 
@@ -214,9 +222,36 @@ func countDuplicateBuckets(t *testing.T, db flywheel.Executor) int {
 }
 
 // commitsSince counts the transactions c committed after it had written offset
-// bytes of output.
+// bytes of output, which ends at a line's end.
 func commitsSince(c *crashtest.Child, offset int) int {
-	return strings.Count(c.Output()[offset:], electCommitLine+"\n")
+	n := 0
+	for _, line := range strings.Split(c.Output()[offset:], "\n") {
+		if strings.HasPrefix(line, electCommitLine) {
+			n++
+		}
+	}
+	return n
+}
+
+// commitsSentSince returns the numbers of the transactions c committed whose
+// COMMIT it sent after it had written offset bytes of output, which ends at a
+// line's end. A COMMIT sent before then may succeed after: the server ran it
+// before c froze, and c reports it when it wakes.
+func commitsSentSince(c *crashtest.Child, offset int) []string {
+	out := c.Output()
+	var late []string
+	for _, line := range strings.Split(out[offset:], "\n") {
+		n, ok := strings.CutPrefix(line, electCommitLine)
+		if !ok {
+			continue
+		}
+		// The sent line's start in out: the index of the line break before it in
+		// "\n"+out, which shifts every index by one.
+		if sent := strings.Index("\n"+out, "\n"+electSentLine+n+"\n"); sent < 0 || sent >= offset {
+			late = append(late, n)
+		}
+	}
+	return late
 }
 
 // seedElectQueue enqueues one job on electQueue, which nothing runs, so every
