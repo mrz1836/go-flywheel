@@ -176,10 +176,10 @@ func (c dbClock) fragment(format string) any {
 	return sqlFragment{sql: fmt.Sprintf(format, nowSQL), args: []any{c.arg(0)}}
 }
 
-// read returns now as a Go value, for a computation that needs it in Go (a cron's
-// next fire, a retention cutoff, a limiter's refill): at, or, when the database
-// decides, one SELECT now() on ex, in at's zone, so a cron expression that names
-// no zone keeps evaluating in the process's local one.
+// read returns now as a Go value, for a computation that needs it in Go (a
+// retention cutoff, a read's ages, a cron's next fire): at, or, when the
+// database decides, one SELECT now() on ex, in at's zone, so a cron expression
+// that names no zone keeps evaluating in the process's local one.
 func (c dbClock) read(ctx context.Context, ex Executor) (time.Time, error) {
 	if !c.server {
 		return c.at, nil
