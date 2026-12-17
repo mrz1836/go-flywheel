@@ -44,8 +44,13 @@ func ListLimiters(ctx context.Context, db Executor) ([]LimiterInfo, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: ListLimiters: db is nil")
 	}
-	now := processNow(ctx)
 	ex := withSQLiteTimes(db)
+	// Whether a hold is live is judged against one now: the database's on
+	// PostgreSQL, read once, unless the context carries a clock.
+	now, err := clockOf(ctx, ex).read(ctx, ex)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: ListLimiters: %w", err)
+	}
 
 	var a sqlArgs
 	buckets, err := queryLimiterBuckets(ctx, ex, "SELECT resource, tokens, updated_at, max_concurrent_override, "+
