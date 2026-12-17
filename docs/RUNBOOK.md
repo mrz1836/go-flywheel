@@ -136,6 +136,12 @@ never reclaimed. If a job *is* being reclaimed while its worker is still running
   retries within seconds, but nothing else acts on it. The sweep's reclaim grace (next section) is what
   keeps a short outage from reclaiming the job.
 
+Clock skew between the runners and the scheduler is not a cause on PostgreSQL: a lease is set, renewed and
+judged expired by the database's `now()`, so a scheduler whose clock runs ahead sees the same expiry the
+runners wrote ([CONTRACT](CONTRACT.md#what-is-guaranteed)). A clock attached to the runners' or the
+scheduler's context with `clock.WithClock` replaces the database's, and two different ones there can
+disagree.
+
 A nonzero `flywheel_jobs_superseded_total` is the same failure seen from the other side: a reclaimed job
 is re-dispatched, both attempts run, and the original attempt's finalize is fenced out (its outcome
 discarded) when it finally returns. Every increment is work that ran twice. Alert on it.
@@ -576,8 +582,11 @@ within `ListNodesParams.StaleAfter`, a minute by default:
   runners keep working meanwhile: the registry never stops a node.
 - **The interval is too long.** A `RegistryInterval` at or above `StaleAfter` makes a healthy node read
   stale between beats. Keep it well below; see [TUNING](TUNING.md#queue-pause-and-the-node-registry).
-- **The clocks disagree.** A node stamps its heartbeat by its own clock, and `ListNodes` judges it by the
-  reader's, so a reader whose clock runs ahead of the node's by more than `StaleAfter` sees it stale.
+- **The clocks disagree (SQLite, or a clock attached to the context).** On PostgreSQL a node's heartbeat
+  and `ListNodes`' judgment both use the database's `now()`, so skew between hosts plays no part. On SQLite,
+  or with a clock attached to either side's context (`clock.WithClock`), the heartbeat is stamped by the
+  node's clock and judged by the reader's, so a reader whose clock runs ahead of the node's by more than
+  `StaleAfter` sees it stale.
 
 **How long node rows are kept.** A registering Node that runs a Scheduler deletes the rows of nodes whose
 last heartbeat is older than `SchedulerConfig.NodeRetention` (7 days by default), at start and then
@@ -882,9 +891,10 @@ rolls the ones between the rollup's progress and them, so it never leaves a gap.
 `StatsRetention` instead, the window reaches back past the oldest hour the rollups keep: narrow it, or keep
 rollups longer.
 
-**Stats look short after an import or a skewed clock.** A run that finished in an hour after the rollup
-closed it — a `SeedRun` import of history, or a node whose clock ran more than `StatsRollupGrace` behind —
-is in the raw data but not that hour's rollup. `flywheel stats rebuild` over the affected range recounts
+**Stats look short after an import or a late finish.** A run that finished in an hour after the rollup
+closed it — a `SeedRun` import of history, a finalize that committed more than `StatsRollupGrace` after its
+finish, or, on SQLite or with a clock attached to the context, a node whose clock ran more than the grace
+behind — is in the raw data but not that hour's rollup. `flywheel stats rebuild` over the affected range recounts
 it; it refuses to shrink an hour retention has pruned (`--force` overrides). Runs an older release
 finalized during a rolling deploy need nothing: the backfill that logs them re-rolls their hours.
 

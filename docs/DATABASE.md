@@ -233,7 +233,13 @@ earlier in the same statement — is skipped and returns nothing, so a chunk cos
 read naming the holders only when a row collided and `BatchOpts.SkipDuplicates` is not set. Each row binds
 18 values, well inside the 24 the chunk maxima (2,730 rows on PostgreSQL, 1,365 on SQLite) are sized for.
 
-`SeedRun` reads its job's kind and queue, then runs two statements: a plain `INSERT INTO job_runs`, and,
+On PostgreSQL a row's `created_at`, `updated_at` and `scheduled_at` are each written
+`COALESCE($n::timestamptz, now())`, and bound `NULL` unless the context carries a clock or
+`InsertOpts.ScheduleAt` gives the due time ([Time](#time)): the row is stamped with the `now()` of the
+transaction the statement runs in, your transaction's when you pass one.
+
+`SeedRun` reads its job's kind and queue (and, on PostgreSQL with no `StartedAt` and no clock on the
+context, the database's `now()` for the run's start), then runs two statements: a plain `INSERT INTO job_runs`, and,
 for a finished run, the `job_run_finishes` entry a finalize writes. The run's insert has no conflict clause,
 so a duplicate `(job_id, attempt)` is a real error, mapped to `ErrRunAlreadyRecorded`; on PostgreSQL it
 aborts your transaction like any failed statement.
@@ -263,7 +269,10 @@ The fence is `id = $1 AND state = 'running' AND lease_token = $2 AND deleted_at 
 finalize touch a job only while it is running under the attempt's own claim ([the contract](CONTRACT.md)). A
 finalize whose claim was lost reads the job's state once more, and writes no follow-up and checks no barrier.
 Every barrier statement reads and writes the parent's row by its id, and none touches a soft-deleted parent;
-the clear sets `updated_at` from the local wall clock, not the call's clock ([Time](#time)). `RunUntilIdle`
+the clear sets `updated_at` to the database's `now()` on PostgreSQL and from the local wall clock on SQLite
+([Time](#time)). On PostgreSQL the claim compares due times with the database's `now()` and leases from it,
+and the stub, the renewal and the fenced finalize, when the runner makes them, stamp it too and return what
+they stored (`RETURNING`), so the counts are the same on both dialects whoever's clock decides. `RunUntilIdle`
 counts the pending jobs after each claim that comes back empty, and every `RunnerConfig.QueueStateRefresh` a
 runner reads its queues' pauses and caps from `job_queues`, one statement each. `TestHotPathStatementCounts`
 and `TestSweepAndChildrenStatementCounts` pin these counts on both dialects.
@@ -286,7 +295,10 @@ transaction the core begins on it, so a SQLite DSN's `_txlock=immediate` takes t
 A sweep that finds nothing expired, the one a scheduler pays on every interval, is `BEGIN`, one statement and
 `COMMIT`. Every statement the sweep runs on `jobs` leaves soft-deleted jobs out, and stamps `updated_at` and a
 discard's `finalized_at` with the sweep's own instant; the crashed stubs record that instant, in UTC, as their
-finish. `TestSweepAndChildrenStatementCounts` pins these statements on both dialects.
+finish. On PostgreSQL, when the `Scheduler` sweeps, that instant is the database's `now()` and the cutoff is
+`now()` less the reclaim grace. `DBLimiter.Acquire`'s bucket `SELECT … FOR UPDATE` also selects `now()` on
+PostgreSQL, which its refill and holds count from, at no extra statement; `DBLimiter.Sweep` and `ListLimiters`
+read `now()` once first (below). `TestSweepAndChildrenStatementCounts` pins these statements on both dialects.
 
 ## What the scheduler runs
 
@@ -310,8 +322,11 @@ transaction:
 
 Every other write commits on its own, one statement each: the upsert's insert or update, the update of a tick
 whose buckets all collided, the reconcile's inserts, `PublishKinds`, and the node's writes. Each write to
-`job_periodics` stamps `updated_at` with the call's clock, in its zone, and a new definition's `created_at`
-too; its history starts as the column's default, `[]`. The catalog's and the registry's times are UTC. The reads name their columns, so on a database whose schema is
+`job_periodics` stamps `updated_at` with the call's now, in its zone, and a new definition's `created_at`
+too; its history starts as the column's default, `[]`. On PostgreSQL, with no clock on the context, a tick,
+an upsert, a reconcile that finds a slug missing, `ResumePeriodic`, `TriggerPeriodic`, `PublishKinds`, a
+node's start and its prune first read the database's `now()` once, `SELECT now()`, and compute from it; the
+other controls and a node's heartbeat and stop stamp `now()` in their own statements. The catalog's and the registry's times are UTC. The reads name their columns, so on a database whose schema is
 older than the binary they fail naming the column it lacks; a `Scheduler` already refuses to start on one
 (`ErrSchemaOutdated`). `TestSchedulerStatementCounts` and `TestNodeRegistryStatementCounts` pin these
 statements on both dialects.
@@ -335,6 +350,10 @@ the call is handed your transaction:
 | `BackfillRunFinishes` | a `LIMIT 1` probe for a run with no finish entry; when there is one, a walk of `job_runs` 1,000 ids at a time, each batch's unlogged runs, and their entries' `INSERT … ON CONFLICT DO NOTHING`; a guarded re-roll of each covered hour it added runs to | the same, after `NormalizeRunTimestamps` |
 | `NormalizeRunTimestamps` | nothing | each batch of up to 500 runs stamped in another zone; `BEGIN`; one `UPDATE` per run; `COMMIT` |
 | A queue sample | `QueueDepths`' reads; one `INSERT … ON CONFLICT DO NOTHING` of a row for every queue; the `DELETE` of the samples older than `QueueSampleRetention` | the same |
+
+On PostgreSQL, with no clock on the context, a retention pass (one for the pass and its rules), a
+control-history prune, `RetentionStatus`, a rollup pass, `RebuildStats` and a queue sample first read the
+database's `now()` once, `SELECT now()`, and count their cutoffs and windows from it.
 
 Every write outside those transactions commits on its own, one statement each: the progress row's creation and
 its updates across a quiet stretch or to the retention boundary, the rollup's prune of each table, a sample's
@@ -376,7 +395,9 @@ the text on SQLite, as GORM wrote it: PostgreSQL caches the plan of a prepared s
 limit differently from one in the text, which on a small table made a page of a parent's children three times
 slower. The reads name their columns (`SlowRuns`, `ListRuns` and `GetJob`'s run every column of `job_runs`,
 where they once selected `*`), so on a database whose schema is older than the binary they fail naming the
-column it lacks. A JSON column reads as the bytes stored, and a NULL one as nothing.
+column it lacks. A JSON column reads as the bytes stored, and a NULL one as nothing. On PostgreSQL, with no
+clock on the context, `Progress`, `ListRunning`, `QueueDepths` and a `SlowRuns` with no `Since` first read the
+database's `now()`, one `SELECT now()`, which their ages and flags are measured against.
 `TestJobReadStatementCounts` pins these statements on both dialects.
 
 ## What the run and stats reads run
@@ -408,8 +429,10 @@ the text on SQLite, as GORM wrote it; the feed's scan limit is bound on both, as
 `ListAudit`'s direction is one of two literals, chosen by the `Order` it accepted. The reads name their
 columns (`ListAudit`, `ListNodes` and `ListRunLogs` once selected `*`), so on a database whose schema is older
 than the binary they fail naming the column it lacks, and read a JSON column (an entry's details, a node's
-runners and kinds, a line's attributes) as the bytes stored. `TestRunStatsReadStatementCounts` pins these
-statements on both dialects.
+runners and kinds, a line's attributes) as the bytes stored. On PostgreSQL, with no clock on the context,
+`ListRunFinishes`, `SampleQueueHealth`, `ListNodes`, `ListLimiters` and a `QueueDepthHistory` with no `To`
+first read the database's `now()`, one `SELECT now()`; `ListNodeStarts` with no `Until` compares with
+`now()` in its statement. `TestRunStatsReadStatementCounts` pins these statements on both dialects.
 
 ## What the controls run
 
@@ -449,10 +472,13 @@ writes commits and rolls back with the change, and its error rolls the change ba
 **Soft delete and implicit values, as GORM had them.** Every statement on `jobs` leaves soft-deleted jobs out,
 the `UPDATE`s included, but two: `DeleteJob`'s and a bulk delete's hard delete (`deleteJobRowsOn`), and the
 check whether another job holds a key, since `jobs_unique_active_key` has no `deleted_at` condition. A batch's
-limit is bound on PostgreSQL and written into the text on SQLite, as GORM wrote it. `SetLimiterBudget` stamps
-`updated_at` from the local wall clock, as GORM's default `NowFunc` stamped a column its map left out; a new
-queue row or control-history entry whose clock reads zero takes the wall clock too, as GORM's `Create` filled
-a zero time. `TestControlStatementCounts` pins these statements on both dialects.
+limit is bound on PostgreSQL and written into the text on SQLite, as GORM wrote it. Every stamp a control
+writes, its history entries' included, is the database's `now()` on PostgreSQL, in the statement, unless the
+context carries a clock; the entries' `INSERT` returns it, for the entries handed to the `AuditHook`. A bulk
+action and a replay read `now()` once first, `SELECT now()`, and spread their due times from it. On SQLite
+`SetLimiterBudget` stamps `updated_at` from the local wall clock, as GORM's default `NowFunc` stamped a column
+its map left out; a new queue row or control-history entry whose clock reads zero takes the wall clock too, as
+GORM's `Create` filled a zero time. `TestControlStatementCounts` pins these statements on both dialects.
 
 **Where they differ from GORM's.** A batch's entries beyond 500 were written inside a savepoint
 `CreateInBatches` opened; they are now plain statements of the control's transaction, and a failure still
@@ -488,7 +514,9 @@ The rules every statement follows:
   shows the array costs nothing. On 100,000 claimable jobs, the claim with its queue list as an array stopped
   using `jobs_ready`: a sequential scan and an on-disk sort of every claimable job, 66–78 ms per claim,
   against 0.7–0.9 ms with one placeholder per queue.
-- **`now` is one bound value per statement,** read once from the call's clock ([Time](#time)).
+- **`now` is written once per statement, and on PostgreSQL the database decides it:**
+  `COALESCE($n::timestamptz, now())`, with `$n` bound `NULL` unless the context carries a clock
+  ([Time](#time)).
 - **Results are read by one scan helper per row shape,** so every statement that reads a job reads its columns
   the same way.
 - **What an ORM would do implicitly is written explicitly:** `deleted_at IS NULL` ([Soft delete](#soft-delete)),
@@ -530,18 +558,40 @@ until it is listed.
 
 ## Time
 
-- **The clock comes from the call's `ctx`** (`clock.WithClock`, or `models.WithClock`, which shares its key),
-  and from nowhere else: an executor carries no context of its own.
-- **A few stamps read the local wall clock instead:** a barrier's clear of `updated_at`, `SetLimiterBudget`'s
-  `updated_at`, and a control-history entry or new queue row whose time reads zero. They are the stamps GORM
-  once filled from its `NowFunc`, whose default is that clock.
+- **On PostgreSQL the database's clock decides.** Every time the runtime writes or compares — a job's
+  creation and due time, the claim's due check and lease, a renewal, a finish, a retry's or a snooze's due
+  time, the sweep's cutoff, the periodics, the retention cutoffs, the limiter's refills and holds, a node's
+  heartbeat, the control history, and the ages and flags the reads report — is the database's `now()`, the
+  start of the transaction the statement runs in. A host whose clock is wrong then neither claims early nor
+  reclaims a live lease. A statement writes it as `COALESCE($n::timestamptz, now())`, or for a time a delay
+  away (a lease, a backoff) `COALESCE($n::timestamptz, now() + $m::bigint * interval '1 microsecond')`, and
+  binds `$n` as `NULL`. The placeholders are cast because pgx cannot type an untyped `NULL`. A pass that needs
+  now as a Go value (a cron's next fire, a retention cutoff, a read's ages) reads it once, `SELECT now()`, or
+  with a statement it already runs (the limiter's bucket lock), and the statement tables above say which.
+- **A clock on the call's `ctx` decides instead** (`clock.WithClock`, or `models.WithClock`, which shares its
+  key). Its reading is bound at `$n` with any delay already added, so the statement's text is the same and a
+  test that freezes time sees exactly the values it always did; nothing reads the database's clock then.
+- **SQLite keeps the process's clock.** It runs on one host, and its timestamps are text: comparing them with
+  SQLite's own `datetime('now')`, written in another format, would misorder rows. The clock is the call's
+  `ctx`'s, read in Go and bound.
+- **The `Driver` methods that take a time** (`InsertRunStub`, `Finalize`, `RenewLease`, `Sweep`) use the
+  database's `now()` in its place only when the `Runner` or the `Scheduler` called them, on PostgreSQL, with
+  no clock on the context. A direct call keeps the time it passes, so a test that sweeps "as of" a time still
+  does. The stub, the renewal and the finalize then return what they stored, so the events and
+  `LeaseRenewal` report the rows' times; an attempt's duration is measured on the runner's monotonic clock.
+- **A few stamps read the local wall clock on SQLite:** a barrier's clear of `updated_at`,
+  `SetLimiterBudget`'s `updated_at`, and a control-history entry or new queue row whose time reads zero. They
+  are the stamps GORM once filled from its `NowFunc`, whose default is that clock. On PostgreSQL they are the
+  database's `now()` like every other.
 - **Each column keeps the zone it has always been written in.** The run history and everything read by time
   range is stamped in UTC: `job_runs`, `job_run_finishes`, `job_run_logs`, `job_audit`, the stats rollups,
   queue samples, nodes, kinds and queue pauses. On SQLite only a single zone makes text order agree with time
   order, and every stats window reads `job_runs` by range (`NormalizeRunTimestamps`, which the stats rollup
   runs once per scheduler, rewrites `job_runs` times an older release wrote in another zone). `jobs`,
   `job_periodics` and the limiter tables carry the clock's zone. `job_schema_migrations` records when each
-  schema file was applied in UTC too, from the wall clock, since `Migrate` takes no context.
+  schema file was applied in UTC too, from the process's clock: it is the schema's bookkeeping, which nothing
+  compares with a job's times. A captured run-log line keeps the time the worker logged it, from the worker's
+  process.
 - **The stored text on SQLite** is `2006-01-02 15:04:05.999999999-07:00`, in the column's zone: the
   format GORM's SQLite driver (`github.com/glebarez/go-sqlite`) has always written. Trailing zeros of the
   fraction are dropped, a whole second has none, and UTC is `+00:00`. The core formats each time it binds
@@ -613,8 +663,9 @@ through GORM, and GORM begins none of their transactions. So nothing set on the 
   ([Errors and supported drivers](#errors-and-supported-drivers)). A replay or bulk batch that loses a race for
   a `UniqueActiveKey` and runs out of reruns returns the driver's unique violation, not
   `gorm.ErrDuplicatedKey`; a forced retry still returns `ErrAlreadyEnqueued`.
-- **`NowFunc`** stamps nothing: a time comes from the call's clock, or for a few stamps from the local wall
-  clock ([Time](#time)).
+- **`NowFunc`** stamps nothing: a time comes from the database's `now()` on PostgreSQL, from the call's
+  clock on SQLite or when the context carries one, or for a few stamps from the local wall clock
+  ([Time](#time)).
 - **`DisableNestedTransaction`** changes nothing: a call handed your transaction opens a savepoint of its own
   ([Pools and transactions](#pools-and-transactions)).
 - **A clock set on the handle's context** (`gdb.WithContext`) is not read: put it on the `ctx` you pass each
@@ -697,8 +748,9 @@ verify, not a behavior change hidden in a rewrite:
     soft-deleted jobs on purpose. List each new statement in `TestSoftDeleteInventory`
     ([Soft delete](#soft-delete));
   - **timestamps:** a write states every time it stamps, `updated_at` included, and keeps each value's source
-    and zone: the call's clock, read once; the local wall clock for the few stamps [Time](#time) lists; UTC for
-    the run history;
+    and zone: now through `dbClock`, so PostgreSQL's `now()` decides unless the context carries a clock, and
+    SQLite binds the call's clock; the local wall clock for the few SQLite stamps [Time](#time) lists; UTC for
+    the run history. A time a pass computes in Go is read once (`dbClock.read`, `pinNow`);
   - **defaults:** an `INSERT` that relies on a column default leaves the column out;
   - **row limits:** a read of one row writes `LIMIT 1`, and an `ORDER BY` when which row matters;
   - **lists:** one placeholder per element, the rule above;
