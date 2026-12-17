@@ -164,7 +164,7 @@ func benchControlCalls(b *testing.B, db Executor) {
 		b.ReportAllocs()
 		for range b.N {
 			b.StopTimer()
-			benchExec(b, db, `UPDATE jobs SET state = ?, finalized_at = ? WHERE id = ?`,
+			benchExec(b, db, `UPDATE jobs SET state = $1, finalized_at = $2 WHERE id = $3`,
 				string(StateDiscarded), ctlNow.Add(-time.Minute), toForce)
 			b.StartTimer()
 			check(b, RetryJobWithOptions(ctx, db, toForce, opts))
@@ -174,7 +174,7 @@ func benchControlCalls(b *testing.B, db Executor) {
 		b.ReportAllocs()
 		for range b.N {
 			b.StopTimer()
-			benchExec(b, db, `UPDATE jobs SET state = ?, finalized_at = NULL WHERE id = ?`,
+			benchExec(b, db, `UPDATE jobs SET state = $1, finalized_at = NULL WHERE id = $2`,
 				string(StateAvailable), toCancel)
 			b.StartTimer()
 			check(b, CancelJob(ctx, db, toCancel))
@@ -193,7 +193,7 @@ func benchControlCalls(b *testing.B, db Executor) {
 		b.ReportAllocs()
 		for range b.N {
 			b.StopTimer()
-			benchExec(b, db, `UPDATE jobs SET state = ?, finalized_at = NULL WHERE parent_job_id = ?`,
+			benchExec(b, db, `UPDATE jobs SET state = $1, finalized_at = NULL WHERE parent_job_id = $2`,
 				string(StateAvailable), cancelParent)
 			b.StartTimer()
 			res, err := CancelByParent(ctx, db, cancelParent, ScopeOpts{})
@@ -219,7 +219,7 @@ func benchControlCalls(b *testing.B, db Executor) {
 		b.ReportAllocs()
 		for range b.N {
 			b.StopTimer()
-			benchExec(b, db, `UPDATE jobs SET state = ?, finalized_at = ? WHERE parent_job_id = ?`,
+			benchExec(b, db, `UPDATE jobs SET state = $1, finalized_at = $2 WHERE parent_job_id = $3`,
 				string(StateDiscarded), ctlNow.Add(-time.Minute), replayParent)
 			b.StartTimer()
 			res, err := ReplayByParent(ctx, db, replayParent, ReplayOpts{RetryOpts: RetryOpts{ResetAttempts: true}})
@@ -245,8 +245,10 @@ func benchControlCalls(b *testing.B, db Executor) {
 		b.ReportAllocs()
 		for range b.N {
 			b.StopTimer()
-			benchExec(b, db, `UPDATE jobs SET state = ?, finalized_at = NULL WHERE id IN ?`,
-				string(StateAvailable), bulkIDs)
+			var reset sqlArgs
+			state := reset.bind(string(StateAvailable))
+			benchExec(b, db, `UPDATE jobs SET state = `+state+`, finalized_at = NULL WHERE id IN `+reset.bindList(bulkIDs),
+				reset.vals...)
 			b.StartTimer()
 			res, err := BulkJobs(ctx, db, spec)
 			check(b, err)
@@ -291,7 +293,7 @@ func benchControlCalls(b *testing.B, db Executor) {
 		b.ReportAllocs()
 		for range b.N {
 			b.StopTimer()
-			benchExec(b, db, `UPDATE job_nodes SET drain_requested_at = NULL WHERE id = ?`, node)
+			benchExec(b, db, `UPDATE job_nodes SET drain_requested_at = NULL WHERE id = $1`, node)
 			b.StartTimer()
 			check(b, RequestDrain(ctx, db, node))
 		}
