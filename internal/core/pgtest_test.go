@@ -84,8 +84,9 @@ const bulkSeedSlicePG = 10_000
 
 // execSeriesInSlicesPG runs a server-side bulk seed over the series [0, n) in
 // slices of bulkSeedSlicePG rows, each its own autocommitted statement. sql is an
-// INSERT … SELECT that ends in `FROM generate_series(?::int, ?::int) AS g`: args
-// bind the placeholders before that clause, and each slice's bounds bind its two.
+// INSERT … SELECT that ends in `FROM generate_series($k::int, $m::int) AS g`, its
+// placeholders numbered in order: args bind the placeholders before that clause,
+// and each slice's bounds bind its last two.
 // The casts are required: with both bounds bound as parameters, PostgreSQL cannot
 // choose among generate_series's integer, bigint, and numeric forms.
 //
@@ -107,7 +108,7 @@ func execSeriesInSlicesPG(t testing.TB, db Executor, sql string, n int, args ...
 	for lo := 0; lo < n; lo += bulkSeedSlicePG {
 		hi := min(lo+bulkSeedSlicePG, n) - 1
 		bound := append(append(make([]any, 0, len(args)+2), args...), lo, hi)
-		if err := gormOf(db).Exec(sql, bound...).Error; err != nil {
+		if _, err := db.Exec(context.Background(), sql, bound...); err != nil {
 			t.Fatalf("bulk seed rows %d-%d: %v", lo, hi, err)
 		}
 	}
@@ -128,7 +129,7 @@ func newPostgresUUIDDB(t *testing.T) *testDB {
 	t.Helper()
 	db := newBarePostgres(t)
 	installUUIDHostSchema(t, db)
-	if err := Migrate(execOf(db)); err != nil {
+	if err := Migrate(db); err != nil {
 		t.Fatalf("migrate the uuid schema: %v", err)
 	}
 	return db

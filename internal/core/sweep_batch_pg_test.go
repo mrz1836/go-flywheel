@@ -171,15 +171,15 @@ func seedExpiredLeasesBulkPG(t *testing.T, db Executor, n int, now time.Time) {
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority,
 		                  state, attempt, max_attempts, scheduled_at, leased_until, lease_token,
 		                  executor_class, tags)
-		SELECT 'bulk-expired-' || g, ?, ?, '{}'::jsonb, 'sweep.batch', 'default', '{}'::jsonb, 100,
-		       'running', 1, 25, ?, ?, 'token-' || g, '', '[]'::jsonb
-		FROM generate_series(?::int, ?::int) AS g`,
+		SELECT 'bulk-expired-' || g, $1, $2, '{}'::jsonb, 'sweep.batch', 'default', '{}'::jsonb, 100,
+		       'running', 1, 25, $3, $4, 'token-' || g, '', '[]'::jsonb
+		FROM generate_series($5::int, $6::int) AS g`,
 		n, expired, expired, expired, expired)
 
 	execSeriesInSlicesPG(t, db, `
 		INSERT INTO job_runs (id, job_id, attempt, executor_class, executor_id, started_at,
 		                      outcome, enqueued_children, created_at)
-		SELECT 'bulk-run-' || g, 'bulk-expired-' || g, 1, 'local', 'exec-1', ?, ?, 0, ?
-		FROM generate_series(?::int, ?::int) AS g`,
+		SELECT 'bulk-run-' || g, 'bulk-expired-' || g, 1, 'local', 'exec-1', $1, $2, 0, $3
+		FROM generate_series($4::int, $5::int) AS g`,
 		n, expired, string(OutcomeStarted), expired)
 }

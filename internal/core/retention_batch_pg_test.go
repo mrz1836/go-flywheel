@@ -205,15 +205,15 @@ func seedTerminalJobsBulkPG(t *testing.T, db Executor, n int, finalizedAt time.T
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority,
 		                  state, attempt, max_attempts, scheduled_at, finalized_at,
 		                  executor_class, tags)
-		SELECT 'bulk-terminal-' || g, ?, ?, '{}'::jsonb, 'retention.batch', 'default', '{}'::jsonb, 100,
-		       'succeeded', 1, 25, ?, ?, '', '[]'::jsonb
-		FROM generate_series(?::int, ?::int) AS g`,
+		SELECT 'bulk-terminal-' || g, $1, $2, '{}'::jsonb, 'retention.batch', 'default', '{}'::jsonb, 100,
+		       'succeeded', 1, 25, $3, $4, '', '[]'::jsonb
+		FROM generate_series($5::int, $6::int) AS g`,
 		n, finalizedAt, finalizedAt, finalizedAt, finalizedAt)
 
 	execSeriesInSlicesPG(t, db, `
 		INSERT INTO job_runs (id, job_id, attempt, executor_class, executor_id, started_at,
 		                      finished_at, outcome, enqueued_children, created_at)
-		SELECT 'bulk-trun-' || g, 'bulk-terminal-' || g, 1, 'local', 'exec-1', ?, ?, ?, 0, ?
-		FROM generate_series(?::int, ?::int) AS g`,
+		SELECT 'bulk-trun-' || g, 'bulk-terminal-' || g, 1, 'local', 'exec-1', $1, $2, $3, 0, $4
+		FROM generate_series($5::int, $6::int) AS g`,
 		n, finalizedAt, finalizedAt, string(OutcomeSuccess), finalizedAt)
 }

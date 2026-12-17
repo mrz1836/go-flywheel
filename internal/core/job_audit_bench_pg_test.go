@@ -68,9 +68,9 @@ func seedScopedBenchChildren(b *testing.B, db Executor, state JobState) string {
 		INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority,
 		                  state, attempt, max_attempts, scheduled_at, finalized_at,
 		                  executor_class, tags, parent_job_id)
-		SELECT ? || '-' || g, ?, ?, '{}'::jsonb, 'bench.leaf', 'default', '{}'::jsonb, 100,
-		       ?, 1, 25, ?, ?, '', '[]'::jsonb, ?
-		FROM generate_series(?::int, ?::int) AS g`,
+		SELECT $1 || '-' || g, $2, $3, '{}'::jsonb, 'bench.leaf', 'default', '{}'::jsonb, 100,
+		       $4, 1, 25, $5, $6, '', '[]'::jsonb, $7
+		FROM generate_series($8::int, $9::int) AS g`,
 		scopedBenchChildren, parent, at, at, string(state), at, finalized, parent)
 	// Fresh statistics, so every iteration is planned as a settled table is,
 	// rather than as one autovacuum hasn't analyzed yet.
