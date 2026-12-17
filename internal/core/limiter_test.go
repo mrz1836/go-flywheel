@@ -72,7 +72,7 @@ func (l *countingLimiter) grantedCount() int {
 	return l.granted
 }
 
-// manualClock is a models.Clock a test advances by hand, so a token bucket's
+// manualClock is a clock.Clock a test advances by hand, so a token bucket's
 // refill and RetryAfter can be asserted exactly rather than raced against the
 // wall clock.
 type manualClock struct {

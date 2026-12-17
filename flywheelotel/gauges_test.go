@@ -10,7 +10,7 @@ import (
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
-	"github.com/mrz1836/go-foundation/models"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -18,7 +18,7 @@ import (
 
 // atClock returns a context whose clock reads at.
 func atClock(at time.Time) context.Context {
-	return models.WithClock(context.Background(), models.NewFixedClock(at))
+	return clock.WithClock(context.Background(), clock.NewFixedClock(at))
 }
 
 // TestQueueGaugesSampleAtMostOncePerInterval proves the gauges cost one sample
