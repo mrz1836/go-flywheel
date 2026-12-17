@@ -129,7 +129,11 @@ func PublishKindsWithOptions(ctx context.Context, db Executor, reg *Registry, op
 	if len(kinds) == 0 {
 		return nil
 	}
-	now := processNow(ctx).UTC()
+	now, err := clockOf(ctx, db).read(ctx, db)
+	if err != nil {
+		return fmt.Errorf("flywheel: PublishKinds: %w", err)
+	}
+	now = now.UTC()
 	publisher := opts.Publisher
 	if publisher == "" {
 		publisher = executorIdentity()
@@ -146,7 +150,7 @@ func PublishKindsWithOptions(ctx context.Context, db Executor, reg *Registry, op
 			k.Queue, k.Priority, k.MaxAttempts, timeoutMs, string(k.ExecutorClass), k.ValidatesArgs, k.CustomBackoff,
 			k.ClassifiesErrors, publisher, now, now)
 	}
-	_, err := withSQLiteTimes(db).Exec(ctx, publishKindsSQL(len(kinds)), args...)
+	_, err = withSQLiteTimes(db).Exec(ctx, publishKindsSQL(len(kinds)), args...)
 	if err != nil {
 		return fmt.Errorf("flywheel: PublishKinds: %w", err)
 	}

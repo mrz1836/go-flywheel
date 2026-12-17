@@ -161,7 +161,14 @@ func (s *Scheduler) RollupStats(ctx context.Context) (RollupResult, error) {
 	if cfg.retention <= 0 {
 		cfg.retention = defaultStatsRetention
 	}
-	res, err := rollupPass(ctx, s.db, processNow(ctx), cfg)
+	// The hours a pass may close count back from the database's now on
+	// PostgreSQL, read once, unless the context carries a clock: a scheduler
+	// whose clock runs ahead never closes an hour the database is still in.
+	ctx, now, err := pinNow(ctx, s.db)
+	if err != nil {
+		return RollupResult{}, fmt.Errorf("jobs: stats rollup: %w", err)
+	}
+	res, err := rollupPass(ctx, s.db, now, cfg)
 	if err != nil {
 		return res, fmt.Errorf("jobs: stats rollup: %w", err)
 	}

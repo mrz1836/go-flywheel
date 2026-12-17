@@ -70,7 +70,11 @@ func QueueDepthHistory(ctx context.Context, db Executor, p QueueHistoryParams) (
 	}
 	from, to := p.From.UTC(), p.To.UTC()
 	if p.To.IsZero() {
-		to = processNow(ctx).UTC()
+		now, err := clockOf(ctx, db).read(ctx, db)
+		if err != nil {
+			return nil, fmt.Errorf("flywheel: queue depth history: %w", err)
+		}
+		to = now.UTC()
 	}
 	if !from.Before(to) {
 		return nil, newValidationError("window", "requires From before To")
@@ -208,7 +212,13 @@ func insertQueueSamplesSQL(n int) string {
 // the prune are a statement each, on the connection of the Scheduler's handle,
 // each committed on its own.
 func (s *Scheduler) sampleQueues(ctx context.Context) error {
-	now := processNow(ctx).UTC()
+	// One now for the sample, its depths' ages and the prune: the database's on
+	// PostgreSQL, read once, unless the context carries a clock.
+	ctx, now, err := pinNow(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	now = now.UTC()
 	depths, err := QueueDepths(ctx, s.db)
 	if err != nil {
 		return err

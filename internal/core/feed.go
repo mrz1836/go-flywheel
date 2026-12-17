@@ -116,7 +116,11 @@ func ListRunFinishes(ctx context.Context, db Executor, p ListRunFinishesParams) 
 	if settle == 0 {
 		settle = DefaultFeedSettle
 	}
-	horizon := processNow(ctx).Add(-settle).UTC()
+	now, err := clockOf(ctx, db).read(ctx, db)
+	if err != nil {
+		return RunFinishPage{}, fmt.Errorf("flywheel: ListRunFinishes: %w", err)
+	}
+	horizon := now.Add(-settle).UTC()
 	start := feedPos{At: horizon}
 	switch {
 	case p.After != "":

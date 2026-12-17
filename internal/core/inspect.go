@@ -158,7 +158,13 @@ func listRunning(
 		return nil, fmt.Errorf("read running jobs: %w", err)
 	}
 
-	now := processNow(ctx)
+	// Elapsed time and an expired lease are judged against the database's now on
+	// PostgreSQL, read once, unless the context carries a clock, so a reader on a
+	// host whose clock is off reports what the sweep will do.
+	now, err := clockOf(ctx, ex).read(ctx, ex)
+	if err != nil {
+		return nil, fmt.Errorf("read running jobs: %w", err)
+	}
 	out := make([]RunningJob, len(rows))
 	for i := range rows {
 		r := rows[i]
@@ -389,11 +395,15 @@ func SlowRuns(ctx context.Context, db Executor, p SlowRunsParams) ([]JobRunView,
 		return nil, fmt.Errorf("flywheel: SlowRuns: db is nil")
 	}
 	limit := readLimit(p.Limit, defaultSlowRunsLimit)
+	ex := withSQLiteTimes(db)
 	since := p.Since
 	if since.IsZero() {
-		since = processNow(ctx).Add(-defaultSlowRunsWindow)
+		now, err := clockOf(ctx, ex).read(ctx, ex)
+		if err != nil {
+			return nil, fmt.Errorf("flywheel: SlowRuns: %w", err)
+		}
+		since = now.Add(-defaultSlowRunsWindow)
 	}
-	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	query := "SELECT r." + strings.ReplaceAll(jobRunColumns, ", ", ", r.") +
 		" FROM job_run_finishes AS f JOIN job_runs r ON r.id = f.run_id WHERE f.finished_at >= " + a.bind(since.UTC()) +
@@ -443,8 +453,11 @@ func QueueDepths(ctx context.Context, db Executor) ([]QueueDepth, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: QueueDepths: db is nil")
 	}
-	now := processNow(ctx)
 	ex := withSQLiteTimes(db)
+	now, err := clockOf(ctx, ex).read(ctx, ex)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: QueueDepths: %w", err)
+	}
 	depths := map[string]*QueueDepth{}
 	get := func(q string) *QueueDepth {
 		d, ok := depths[q]

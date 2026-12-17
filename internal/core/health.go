@@ -105,9 +105,12 @@ func SampleQueueHealthWithOptions(ctx context.Context, db Executor, opts QueueHe
 	if slices.Contains(opts.Queues, "") {
 		return QueueHealth{}, newValidationError("queues", "must not name an empty queue")
 	}
-	now := processNow(ctx)
-	qh := QueueHealth{CountsByState: map[string]int64{}, SampledAt: now}
 	ex := withSQLiteTimes(db)
+	now, err := clockOf(ctx, ex).read(ctx, ex)
+	if err != nil {
+		return QueueHealth{}, fmt.Errorf("flywheel: queue health: %w", err)
+	}
+	qh := QueueHealth{CountsByState: map[string]int64{}, SampledAt: now}
 
 	// Counts by state, succeeded aside, soft-deleted jobs left out. The running
 	// count doubles as InFlight, so no separate query is needed.

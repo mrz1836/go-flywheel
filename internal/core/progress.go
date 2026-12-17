@@ -58,9 +58,12 @@ type BatchProgress struct {
 // ParentState rather than refusing. A caller distinguishing "unknown parent" from
 // "known parent, no children" checks ParentState against Total.
 func Progress(ctx context.Context, db Executor, parentJobID string) (BatchProgress, error) {
-	now := processNow(ctx)
-	bp := BatchProgress{ParentJobID: parentJobID, CountsByState: map[string]int{}}
 	ex := withSQLiteTimes(db)
+	now, err := clockOf(ctx, ex).read(ctx, ex)
+	if err != nil {
+		return BatchProgress{}, fmt.Errorf("flywheel: progress: %w", err)
+	}
+	bp := BatchProgress{ParentJobID: parentJobID, CountsByState: map[string]int{}}
 
 	// The parent's own state, best-effort: a parent pruned by retention or
 	// soft-deleted leaves its children pointing at an id no live row has, and that

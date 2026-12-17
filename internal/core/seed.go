@@ -105,7 +105,9 @@ func SeedRun(ctx context.Context, db Executor, seed RunSeed) (string, error) {
 
 	startedAt := seed.StartedAt
 	if startedAt.IsZero() {
-		startedAt = processNow(ctx)
+		if startedAt, err = clockOf(ctx, target.ex).read(ctx, target.ex); err != nil {
+			return "", fmt.Errorf("flywheel: SeedRun: %w", err)
+		}
 	}
 	outcome := seed.Outcome
 	if outcome == "" {

@@ -1065,7 +1065,10 @@ func RebuildStats(ctx context.Context, db Executor, opts RebuildOpts) (RebuildRe
 	if opts.From.IsZero() || opts.To.IsZero() {
 		return RebuildResult{}, newValidationError("rebuild range", "requires both From and To")
 	}
-	now := processNow(ctx)
+	now, err := clockOf(ctx, db).read(ctx, db)
+	if err != nil {
+		return RebuildResult{}, fmt.Errorf("flywheel: RebuildStats: %w", err)
+	}
 	grace := opts.Grace
 	if grace <= 0 {
 		grace = defaultStatsRollupGrace
@@ -1331,7 +1334,10 @@ func rerollCoveredHours(ctx context.Context, db Executor, hours map[int64]struct
 		sorted = append(sorted, h)
 	}
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	now := processNow(ctx)
+	now, err := clockOf(ctx, db).read(ctx, db)
+	if err != nil {
+		return err
+	}
 	for _, sec := range sorted {
 		hour := unixHour(sec)
 		if !p.covers(hour) {
