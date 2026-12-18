@@ -32,7 +32,9 @@ never reclaimed, because each renewal pushes `leased_until` ahead of the sweep's
   dies leaves its lease to run out, then the grace, and the next sweep (every 30 s by default) takes the
   job: up to roughly two minutes with the defaults. That is the price of the grace; if you need faster
   crash recovery and can tolerate duplicated work through an outage, shorten the grace, or set it
-  negative. See [the runbook](RUNBOOK.md#the-database-is-down-or-failing-over).
+  negative. See [the runbook](RUNBOOK.md#the-database-is-down-or-failing-over). When the process that
+  died also led the schedulers, the takeover comes first: about `LeaderLease + LeaderPollInterval`, then
+  the new leader's first sweep ([Scheduler election](#scheduler-election)).
 - **A failed renewal is retried every quarter of `HeartbeatInterval`, at least once a second,** until it
   holds or the claim is gone, so a runner re-asserts its lease within seconds of the database returning.
 - **Do not set a lease under three seconds without setting `HeartbeatInterval` explicitly.** The derived
@@ -144,11 +146,36 @@ per paused queue or per node, so the levers are how fast each takes hold.
   `AddRunner` and `RemoveRunner`, and an update at stop. It bounds how fast a drain takes hold (one heartbeat) and how fresh the in-flight counts are. Keep
   it well below `ListNodesParams.StaleAfter` (a minute by default) or a healthy node reads stale between
   beats: fifteen seconds is a quarter of the default.
-- **`SchedulerConfig.NodeRetention` (7 days): how far back node rows reach.** A registering Node that
-  runs a Scheduler deletes the rows of nodes silent for longer, at start and hourly, in batches of 1,000
+- **`SchedulerConfig.NodeRetention` (7 days): how far back node rows reach.** The registering Node whose
+  Scheduler leads deletes the rows of nodes silent for longer, at start and hourly, in batches of 1,000
   through `job_nodes_heartbeat`. A row is one process lifetime, so the table holds about your node count
   times your restarts within the retention. Size it to how far back you read stopped nodes
   (`ListNodesParams.StoppedSince`): a stopped node older than it is gone.
+
+<br>
+
+## Scheduler election
+
+No benchmark: the election is one statement per renewal on the leader, one per poll on each standby, and
+one primary-key read at the start of each maintenance transaction. The three settings trade how fast a
+takeover happens against how often those statements run, and the leader's tolerance for a slow database.
+
+- **`LeaderLease` (15 s): how long a crashed leader holds the schedulers up.** A standby takes the lease
+  once it has run out, so a crash pauses the tick and the maintenance for about `LeaderLease +
+  LeaderPollInterval`, 20 s by default. A clean stop resigns and costs one poll.
+- **`LeaderRenewInterval` (5 s): how slow the database may be before the leader stands down.** The leader
+  renews every interval, waits up to one interval for each renewal, and stands down at a lease less one
+  interval after its last good renewal: with the defaults, two renewals in a row may fail. The lease must
+  be more than twice the interval, or construction refuses it. A database whose round trips spike past
+  the interval makes the leader stand down and take the lease straight back, logging both: raise the
+  interval with the lease, not the lease alone.
+- **`LeaderPollInterval` (5 s): how soon a standby notices.** Each standby tries to take the lease once a
+  poll, so ten standbys at the default are two statements a second. Lower it for a faster takeover after
+  a clean stop.
+- **Against `SweepInterval` (30 s).** The new leader's sweep runs on its own cadence after a takeover, so
+  the worst delay a crashed worker's jobs see from a scheduler's crash is `LeaderLease +
+  LeaderPollInterval + SweepInterval` on top of the lease recovery above. Keep the lease and the poll well
+  under `SweepInterval`, and size both together if you shorten it.
 
 <br>
 

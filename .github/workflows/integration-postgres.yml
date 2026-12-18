@@ -191,7 +191,12 @@ jobs:
           TestRunnerPGFanOutAtomicityNoDoubleDispatch
           TestSIGKILLLeavesTheClaimAndTheSweepRecoversItPostgres
           TestRealCrashIsStillRecoveredAfterTheGracePostgres
-          TestDropConnectionsCutsOnlyTheTaggedProcess"
+          TestDropConnectionsCutsOnlyTheTaggedProcess
+          TestTwoSchedulersActOncePostgres
+          TestKilledLeaderIsReplacedWithinOneLeasePostgres
+          TestPausedLeaderStandsDownPostgres
+          TestLeaderResignsOnShutdownPostgres
+          TestTwoSchedulersOnOneSQLiteFile"
 
           missing=0
           while read -r name; do

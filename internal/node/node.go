@@ -19,10 +19,11 @@ import (
 	core "github.com/mrz1836/go-flywheel/internal/core"
 )
 
-// errNodeNeedsRunner is returned by New for a config with no runners.
+// errNodeNeedsRunner is returned by New for a config with neither a runner nor
+// a scheduler: a Node with nothing to run.
 //
 //nolint:gochecknoglobals // package-level sentinel
-var errNodeNeedsRunner = errors.New("jobs: node config requires at least one runner")
+var errNodeNeedsRunner = errors.New("jobs: node config requires at least one runner or a scheduler")
 
 // defaultHealthShutdownTimeout bounds the health server's graceful shutdown.
 const defaultHealthShutdownTimeout = 5 * time.Second
@@ -35,8 +36,9 @@ type HealthConfig struct {
 	Addr string
 	// Readiness reports whether the node is ready to serve work. When nil, the
 	// Node installs a default that pings the database of the first runner in
-	// NodeConfig.Runners, whatever runners are added or removed. /healthz is
-	// always a shallow liveness 200; /readyz gates its 200 on Readiness.
+	// NodeConfig.Runners, whatever runners are added or removed, or with none,
+	// the Scheduler's. /healthz is always a shallow liveness 200; /readyz gates
+	// its 200 on Readiness.
 	Readiness func(ctx context.Context) error
 	// MetricsHandler, when non-nil, is served at /metrics. The Node stays format-
 	// agnostic: a host passes any http.Handler (e.g. observers.MetricsHandler for
@@ -54,14 +56,18 @@ type HealthConfig struct {
 type NodeConfig struct {
 	// Runners are the dispatch loops this Node hosts. Each may claim a different
 	// set of queues at a different concurrency for a different executor class. At
-	// least one is required, and no two may share a non-empty Name. They stay for
-	// the Node's life; AddRunner adds more, before Run or while it runs, and
-	// RemoveRunner removes those again.
+	// least one is required unless Scheduler is set, and no two may share a
+	// non-empty Name. They stay for the Node's life; AddRunner adds more, before
+	// Run or while it runs, and RemoveRunner removes those again. A Node with a
+	// Scheduler and no runner runs the Scheduler alone: the process that does a
+	// deployment's scheduling and maintenance while other nodes run the jobs.
 	Runners []core.RunnerConfig
 	// Scheduler, when non-nil, runs periodic ticks plus the stuck-lease sweep,
 	// and applies the periodic definitions its Periodics declare and keeps them
-	// present. Leave it nil on a pure worker node where another process owns
-	// scheduling.
+	// present. Schedulers on one database elect a leader that does the work
+	// (SchedulerConfig.Election), so every node may run one; inside a
+	// registering Node it campaigns under the node's id, and ListNodes marks the
+	// node that leads. Leave it nil on a pure worker node.
 	Scheduler *core.SchedulerConfig
 	// Health configures the optional liveness/readiness server.
 	Health HealthConfig
@@ -105,8 +111,9 @@ type NodeConfig struct {
 	// every runner's claims and reports draining, then drained once nothing is in
 	// flight, and keeps running and heartbeating until its context ends. From
 	// then on AddRunner refuses with ErrNodeDraining. With a
-	// Scheduler it also deletes the rows of nodes whose heartbeat is older than
-	// the Scheduler's NodeRetention, at start and then hourly. Keep the interval
+	// Scheduler, while that Scheduler leads, it also deletes the rows of nodes
+	// whose heartbeat is older than the Scheduler's NodeRetention: at start, or
+	// at the first heartbeat once it leads, and then hourly. Keep the interval
 	// well below ListNodesParams.StaleAfter (a minute by default), or a healthy
 	// node reads stale between beats; fifteen seconds is a sensible cadence. Run
 	// one registering Node per process: a run joins its node by executor identity
@@ -151,7 +158,7 @@ type Node struct {
 // core.NewRunner (so the SQLite concurrency-1 guard and every zero-value default
 // still apply) and the scheduler, when configured, through core.NewSchedulerWithConfig.
 func NewNode(cfg NodeConfig) (*Node, error) {
-	if len(cfg.Runners) == 0 {
+	if len(cfg.Runners) == 0 && cfg.Scheduler == nil {
 		return nil, errNodeNeedsRunner
 	}
 	logger := cfg.Logger
@@ -184,12 +191,25 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 
 	if cfg.Health.Addr != "" && cfg.Health.Readiness == nil {
-		cfg.Health.Readiness = dbPinger(cfg.Runners[0].DB)
+		cfg.Health.Readiness = dbPinger(nodeDB(cfg))
 	}
 
 	n := &Node{cfg: cfg, scheduler: scheduler, logger: logger, runners: runners, state: stateIdle}
-	n.registry = newRegistration(cfg, logger, n.hostedRunners, n.drainRequested)
+	n.registry = newRegistration(cfg, logger, scheduler, n.hostedRunners, n.drainRequested)
+	if n.registry != nil {
+		// The lease's holder is the node's row, so ListNodes can mark the leader.
+		core.SetLeaderHolder(scheduler, n.registry.id)
+	}
 	return n, nil
+}
+
+// nodeDB is the database a Node's own upkeep uses, its readiness ping and its
+// registry row: its first runner's, or with none, its Scheduler's.
+func nodeDB(cfg NodeConfig) core.Executor {
+	if len(cfg.Runners) > 0 {
+		return cfg.Runners[0].DB
+	}
+	return cfg.Scheduler.DB
 }
 
 // Run starts every component and blocks until ctx is cancelled and all components

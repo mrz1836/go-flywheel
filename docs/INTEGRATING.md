@@ -117,10 +117,12 @@ tables but no `job_schema_migrations`. `Migrate` reads the tables' columns from 
 with what the first schema file builds
 ([Adopting an existing database](DATABASE.md#adopting-an-existing-database)), adds any table or column
 they lack, as earlier releases did, and records version 1, creating `job_schema_migrations` in the same
-transaction. It changes no column's type or default, rewrites no row, and rebuilds nothing. `flywheel
-migrate` prints `adopted: version 1` beside anything it added, and `flywheel doctor` shows `schema: adopted
-(version 1)`. From then on the database is versioned like a new one, and a `Migrate` that finds nothing
-to do only reads.
+transaction; then it applies the later files. It changes no column's type or default, rewrites no row, and
+rebuilds nothing. `flywheel migrate` prints `adopted: version 1` beside anything it added, and `flywheel
+doctor` shows the version the files brought it to. A database a host's migration tool brought past the
+first file is adopted at the last version whose tables it already has: every file up to it is recorded,
+and none of them runs again. From then on the database is versioned like a new one, and a `Migrate` that
+finds nothing to do only reads.
 
 **What stops it.** A column whose type, default, nullability or primary key would change how the
 runtime's SQL behaves stops `Migrate` before any statement: `json` where the runtime declares `jsonb`,
@@ -247,8 +249,9 @@ none of the files recorded in your tool. Your tool takes the schema from those f
 ### Switching modes
 
 - **From host-owned to library-owned**, run `Migrate` once your tool has applied the files: it adopts the
-  database, as it adopts one an earlier release installed, and records version 1. From then on `Migrate`
-  applies the files; stop applying them with your tool, whose history table can go.
+  database, as it adopts one an earlier release installed, and records every file whose tables the database
+  already has, so none runs twice, then applies any your tool had not. From then on `Migrate` applies the
+  files; stop applying them with your tool, whose history table can go.
 - **From library-owned to host-owned**, nothing adopts the database for you. Export the files, record each
   version `job_schema_migrations` lists as applied in your tool without running it (step 3 above), and stop
   running `Migrate`, `flywheel serve` and `flywheel doctor` against the database. `job_schema_migrations`
@@ -304,7 +307,7 @@ a job of the new kind. See **Rolling deploys and new job kinds** in the [README]
 On a library-owned install:
 
 ```bash
-flywheel doctor # schema: up to date · version: 1 · differences: none · indexes: in sync · …
+flywheel doctor # schema: up to date · version: 2 · differences: none · indexes: in sync · …
 ```
 
 On a host-owned one, the parity check of step 4 above: empty gaps, index drift and storage drift, and no
@@ -348,9 +351,10 @@ node, err := flywheel.NewNode(flywheel.NodeConfig{
 | `QueueSampleRetention` | 30 days | how long queue samples are kept; each sampling pass deletes the older ones |
 
 `flywheel serve` turns the rollup on at one minute (`runtime.stats_rollup`; a negative value disables it)
-and the anomaly log with it. Run the rollup on **one Scheduler per database** — a duplicate is harmless
-(every pass replaces whole hours, idempotently, serialized per hour) but wasted. A host with its own
-maintenance loop can call `Scheduler.RollupStats(ctx)` instead of the activity.
+and the anomaly log with it. Schedulers on one database elect a leader, and only the leader rolls up, so
+every Scheduler may have the rollup on; with `Election: ElectionOff` a duplicate is harmless (every pass
+replaces whole hours, idempotently, serialized per hour) but wasted. A host with its own maintenance loop
+can call `Scheduler.RollupStats(ctx)` instead of the activity.
 
 <br>
 

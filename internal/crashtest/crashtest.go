@@ -8,8 +8,9 @@
 // to the package's TestCrashChild entry test, with FLYWHEEL_CRASHTEST_SCENARIO
 // naming what to run. The child announces progress with [Mark]; the parent
 // blocks on [Child.WaitFor] and then, at a moment of its choosing, SIGKILLs the
-// child's whole process group with [Child.Kill]. Because the child is the same
-// binary, it inherits -race and every build tag.
+// child's whole process group with [Child.Kill], freezes it with [Child.Pause]
+// until [Child.Resume], or asks it to stop with [Child.Stop]. Because the child
+// is the same binary, it inherits -race and every build tag.
 //
 // A package that uses the harness declares one entry test:
 //
@@ -138,6 +139,8 @@ type Child struct {
 	exited  chan struct{} // closed once the process has been reaped
 	drained chan struct{} // closed once the output pipe hit EOF
 	waitErr error
+
+	paused bool // the group was sent SIGSTOP and not SIGCONT since; guarded by mu
 }
 
 // Start runs the named scenario in a child process of its own process group, with
@@ -325,6 +328,63 @@ func (c *Child) Kill(t testing.TB) {
 		t.Fatalf("crashtest: the child did not die of SIGKILL: %v\n%s", c.waitErr, c.describe())
 	}
 	<-c.drainedOrTimeout()
+}
+
+// Pause freezes the child's whole process group with SIGSTOP, as a long
+// garbage-collection pause, a debugger or an overloaded host freezes a process:
+// it runs none of its code, and keeps every connection, lock and open
+// transaction it had, until Resume. The clocks keep running, its own and the
+// database's, so whatever it timed has run on when it wakes. It fails the test
+// when the child has already exited.
+func (c *Child) Pause(t testing.TB) {
+	t.Helper()
+	c.signal(t, syscall.SIGSTOP, "paused")
+	c.mu.Lock()
+	c.paused = true
+	c.mu.Unlock()
+}
+
+// Resume wakes a paused child's process group with SIGCONT. It fails the test
+// when the child has already exited.
+func (c *Child) Resume(t testing.TB) {
+	t.Helper()
+	c.signal(t, syscall.SIGCONT, "resumed")
+	c.mu.Lock()
+	c.paused = false
+	c.mu.Unlock()
+}
+
+// Stop asks the child to stop, as a host's supervisor does: SIGTERM to its
+// process group, which cancels the scenario's context (RunChild). A paused child
+// is resumed first: macOS does not deliver a SIGTERM that reached a stopped
+// process once it continues. Stop then waits for the child to exit by itself and
+// returns its exit error, nil for status 0. It fails the test when the child has
+// already exited, or does not exit within timeout.
+func (c *Child) Stop(t testing.TB, timeout time.Duration) error {
+	t.Helper()
+	c.mu.Lock()
+	paused := c.paused
+	c.mu.Unlock()
+	if paused {
+		c.Resume(t)
+	}
+	c.signal(t, syscall.SIGTERM, "stopped")
+	return c.Wait(t, timeout)
+}
+
+// signal sends sig to the child's process group, failing the test when the
+// child has already exited: a signal to a process that is gone proves nothing.
+// verb names what the signal does, for the failure.
+func (c *Child) signal(t testing.TB, sig syscall.Signal, verb string) {
+	t.Helper()
+	select {
+	case <-c.exited:
+		t.Fatalf("crashtest: the child exited before it was %s\n%s", verb, c.describe())
+	default:
+	}
+	if err := syscall.Kill(-c.cmd.Process.Pid, sig); err != nil {
+		t.Fatalf("crashtest: send %s to the child's process group: %v\n%s", sig, err, c.describe())
+	}
 }
 
 // Wait blocks until the child exits by itself and returns its exit error (nil for

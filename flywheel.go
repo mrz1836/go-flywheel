@@ -119,6 +119,7 @@ type (
 	Driver                = core.Driver
 	DriverOpts            = core.DriverOpts
 	DurationSummary       = core.DurationSummary
+	ElectionMode          = core.ElectionMode
 	ErrorClass            = core.ErrorClass
 	ErrorFingerprinter    = core.ErrorFingerprinter
 	ErrorGroup            = core.ErrorGroup
@@ -164,6 +165,7 @@ type (
 	KindRecord            = core.KindRecord
 	KindStats             = core.KindStats
 	LeaseRenewal          = core.LeaseRenewal
+	LeaderView            = core.LeaderView
 	Limiter               = core.Limiter
 	LimiterBudget         = core.LimiterBudget
 	LimiterInfo           = core.LimiterInfo
@@ -300,6 +302,8 @@ const (
 	DefaultRunLogLines       = core.DefaultRunLogLines
 	DefaultTreeDepth         = core.DefaultTreeDepth
 	DefaultTreeNodes         = core.DefaultTreeNodes
+	ElectionOff              = core.ElectionOff
+	ElectionOn               = core.ElectionOn
 	ErrorFingerprintVersion  = core.ErrorFingerprintVersion
 	ErrorPermanent           = core.ErrorPermanent
 	ErrorTimeout             = core.ErrorTimeout
@@ -384,6 +388,7 @@ var (
 	ErrJobRunning         = core.ErrJobRunning
 	ErrJobTerminal        = core.ErrJobTerminal
 	ErrMissingKind        = core.ErrMissingKind
+	ErrNoLeader           = core.ErrNoLeader
 	ErrNodeDraining       = node.ErrNodeDraining
 	ErrNodeNotFound       = core.ErrNodeNotFound
 	ErrPeriodicNotFound   = core.ErrPeriodicNotFound
@@ -861,6 +866,12 @@ func SampleQueueHealthWithOptions(ctx context.Context, db Executor, opts QueueHe
 // to what the first schema file builds, without running them.
 func SchemaDiff(ctx context.Context, db Executor) ([]string, error) {
 	return core.SchemaDiff(ctx, db)
+}
+
+// SchedulerLeader returns the scheduler leader's lease: who holds it, under
+// which fence, and whether it has expired; ErrNoLeader when none was taken.
+func SchedulerLeader(ctx context.Context, db Executor) (LeaderView, error) {
+	return core.SchedulerLeader(ctx, db)
 }
 
 // SchemaSQL returns the schema Migrate builds for dialect as one SQL script: the

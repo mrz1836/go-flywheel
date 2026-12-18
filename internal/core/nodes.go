@@ -74,6 +74,13 @@ type NodeInfo struct {
 	Stale bool `json:"stale"`
 	// Scheduler reports that the node runs a Scheduler.
 	Scheduler bool `json:"scheduler"`
+	// Leader reports that the node's Scheduler holds the scheduler's lease, live
+	// by the clock ListNodes reads: it runs the periodic tick and the
+	// maintenance while every other node's Scheduler stands by
+	// (SchedulerConfig.Election). At most one node leads. A Scheduler outside a
+	// registering Node leads under an id of its own, which marks no node:
+	// SchedulerLeader reads the lease whoever holds it.
+	Leader bool `json:"leader"`
 	// Draining reports that the node saw a drain request and stopped its
 	// runners' claims; Drained, that it is draining with nothing in flight.
 	Draining bool `json:"draining"`
@@ -108,12 +115,14 @@ type ListNodesParams struct {
 // start first (then by id), at most Limit. A node is Stale when it has not
 // stopped and its heartbeat is older than StaleAfter: by the clock the context
 // carries (clock.WithClock), else by the database's now() on PostgreSQL, read
-// once, and the process's on SQLite.
+// once, and the process's on SQLite. A node is Leader when its id holds the
+// scheduler's lease, unexpired by the same clock.
 //
-// It reads job_nodes alone, which holds one row per registering process
-// lifetime within node retention; the stale flag is computed from the rows it
-// returns. A node pruned by retention is gone, so StoppedSince reaches no
-// further back than SchedulerConfig.NodeRetention.
+// It reads job_nodes, which holds one row per registering process lifetime
+// within node retention, with the lease's holder from job_leaders in the same
+// statement; the stale and leader flags are computed from the rows it returns.
+// A node pruned by retention is gone, so StoppedSince reaches no further back
+// than SchedulerConfig.NodeRetention.
 func ListNodes(ctx context.Context, db Executor, p ListNodesParams) ([]NodeInfo, error) {
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: ListNodes: db is nil")
@@ -138,14 +147,21 @@ func ListNodes(ctx context.Context, db Executor, p ListNodesParams) ([]NodeInfo,
 		return nil, fmt.Errorf("flywheel: ListNodes: %w", err)
 	}
 
+	// The leader's holder is one scalar subquery, the same for every row: it is
+	// compared with each node's id here, in Go, so a host whose node ids are uuid
+	// never compares a uuid with the holder's text in SQL.
 	var a sqlArgs
-	query := "SELECT " + jobNodeColumns + " FROM job_nodes WHERE stopped_at IS NULL"
+	query := "SELECT " + jobNodeColumns + ", (" + leaderHolderSQL(&a, now.UTC()) + ") " +
+		"FROM job_nodes WHERE stopped_at IS NULL"
 	if !p.StoppedSince.IsZero() {
 		query += " OR stopped_at >= " + a.bind(p.StoppedSince.UTC())
 	}
 	query += " ORDER BY CASE WHEN stopped_at IS NULL THEN 0 ELSE 1 END, started_at DESC, id DESC " +
 		limitSQL(&a, dialectOf(ex), limit)
-	rows, err := scanNodeRows(ctx, ex, query, a.vals, jobNodeDest)
+	var leader *string
+	rows, err := scanNodeRows(ctx, ex, query, a.vals, func(r *jobNodeRow) []any {
+		return append(jobNodeDest(r), &leader)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: ListNodes: %w", err)
 	}
@@ -157,9 +173,18 @@ func ListNodes(ctx context.Context, db Executor, p ListNodesParams) ([]NodeInfo,
 			return nil, fmt.Errorf("flywheel: ListNodes: node %q: %w", row.ID, err)
 		}
 		info.Stale = info.StoppedAt == nil && now.Sub(info.HeartbeatAt) > staleAfter
+		info.Leader = leader != nil && *leader == info.ID
 		out[i] = info
 	}
 	return out, nil
+}
+
+// leaderHolderSQL is the statement that reads the holder of the scheduler's
+// lease when it is live at now, binding its values on a: a scalar subquery,
+// NULL when the lease has run out or was never taken.
+func leaderHolderSQL(a *sqlArgs, now time.Time) string {
+	return "SELECT holder FROM job_leaders WHERE name = " + a.bind(schedulerElection) +
+		" AND expires_at > " + a.bind(now)
 }
 
 // jobNodeColumns are every column of job_nodes, in the order jobNodeDest scans

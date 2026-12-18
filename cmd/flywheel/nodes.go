@@ -22,10 +22,11 @@ func newNodesCmd(configPath *string) *cobra.Command {
 		Use:   "nodes",
 		Short: "List the registered nodes; drain one",
 		Long: "List the nodes a host's processes registered (NodeConfig.RegistryInterval): each node's host,\n" +
-			"version, start and last heartbeat, state (live, stale, draining, drained, or stopped), and\n" +
-			"runners, each as its queues and its jobs in flight of its slots. Nodes that have not stopped\n" +
-			"come first, newest first; --stopped-since also lists those that stopped within that long.\n" +
-			"The CLI reads the registry; it registers no node of its own.",
+			"version, start and last heartbeat, state (live, stale, draining, drained, or stopped, followed\n" +
+			"by ,leader for the node whose scheduler leads), and runners, each as its queues and its jobs in\n" +
+			"flight of its slots. Nodes that have not stopped come first, newest first; --stopped-since also\n" +
+			"lists those that stopped within that long. The CLI reads the registry; it registers no node of\n" +
+			"its own.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			_, db, err := loadAndOpen(*configPath)
@@ -96,20 +97,24 @@ func newNodesDrainCmd(configPath *string) *cobra.Command {
 	return cmd
 }
 
-// nodeState names a node's state as the table prints it.
+// nodeState names a node's state as the table prints it, with ",leader" after
+// it for the node whose Scheduler leads.
 func nodeState(n flywheel.NodeInfo) string {
+	state := "live"
 	switch {
 	case n.StoppedAt != nil:
-		return "stopped"
+		state = "stopped"
 	case n.Drained:
-		return "drained"
+		state = "drained"
 	case n.Draining:
-		return "draining"
+		state = "draining"
 	case n.Stale:
-		return "stale"
-	default:
-		return "live"
+		state = "stale"
 	}
+	if n.Leader {
+		state += ",leader"
+	}
+	return state
 }
 
 // nodeRunners renders a node's runners as the table prints them: each as its

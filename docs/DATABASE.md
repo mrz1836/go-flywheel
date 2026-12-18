@@ -40,6 +40,7 @@ throughout.
 - [What a runner runs](#what-a-runner-runs)
 - [What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)
 - [What the scheduler runs](#what-the-scheduler-runs)
+- [What the election runs](#what-the-election-runs)
 - [What maintenance runs](#what-maintenance-runs)
 - [What the job reads run](#what-the-job-reads-run)
 - [What the run and stats reads run](#what-the-run-and-stats-reads-run)
@@ -318,7 +319,7 @@ transaction:
 | `PeriodicHistory` | the definition's `SELECT` by slug; its fired jobs' `SELECT` by id, soft-deleted jobs included; their latest runs' `SELECT … WHERE (job_id, attempt) IN (($1,$2), …)` | the same |
 | `ListPeriodics`, `ListKinds` | one `SELECT`, ordered by slug, or by kind | the same |
 | `PublishKinds` | one `INSERT … ON CONFLICT (kind) DO UPDATE` of every kind the registry registers | the same |
-| A node's row | at start, its `INSERT`; each heartbeat, the drain request's `SELECT` until the node drains, and the row's `UPDATE`, or an `INSERT` when the row is gone; with a `Scheduler`, the prune's `DELETE` of up to 1,000 other nodes' rows past `SchedulerConfig.NodeRetention`, repeated while a batch comes back full; at stop, one `UPDATE` | the same |
+| A node's row | at start, its `INSERT`; each heartbeat, the drain request's `SELECT` until the node drains, and the row's `UPDATE`, or an `INSERT` when the row is gone; with a `Scheduler` that leads, the prune's `DELETE` of up to 1,000 other nodes' rows past `SchedulerConfig.NodeRetention`, repeated while a batch comes back full; at stop, one `UPDATE` | the same |
 
 Every other write commits on its own, one statement each: the upsert's insert or update, the update of a tick
 whose buckets all collided, the reconcile's inserts, `PublishKinds`, and the node's writes. Each write to
@@ -330,6 +331,48 @@ other controls and a node's heartbeat and stop stamp `now()` in their own statem
 older than the binary they fail naming the column it lacks; a `Scheduler` already refuses to start on one
 (`ErrSchemaOutdated`). `TestSchedulerStatementCounts` and `TestNodeRegistryStatementCounts` pin these
 statements on both dialects.
+
+## What the election runs
+
+A `Scheduler` with the election on (`SchedulerConfig.Election`, the default) campaigns for, holds and gives up
+a lease, the `scheduler` row of `job_leaders`, on `SchedulerConfig.DB`. Each of these is one statement that
+commits on its own, with now written as [Time](#time) describes: the database's `now()` on PostgreSQL unless
+the context carries a clock, and the process's clock, in UTC, on SQLite. The first four bind every value once,
+in the order it appears:
+
+| Call | PostgreSQL | SQLite |
+|---|---|---|
+| A campaign: `Run`'s first, before any activity, then one every `LeaderPollInterval` while it stands by | `INSERT INTO job_leaders … VALUES (…, 1, now, now, now + lease) ON CONFLICT (name) DO UPDATE SET name = excluded.name, holder = excluded.holder, …, fence = CASE WHEN job_leaders.holder = excluded.holder THEN job_leaders.fence ELSE job_leaders.fence + 1 END, … WHERE job_leaders.expires_at <= excluded.renewed_at OR job_leaders.holder = excluded.holder RETURNING fence`: the lease, when it has run out or is already the holder's; no row back while another holder's is live | the same |
+| A renewal, every `LeaderRenewInterval` while it leads | `UPDATE job_leaders SET renewed_at = now, expires_at = now + lease WHERE name = $3 AND holder = $4 AND fence = $5`; no row changed means the lease is another holder's | the same |
+| A resign, as `Run` returns while it leads | `UPDATE job_leaders SET expires_at = now WHERE name = $2 AND holder = $3 AND fence = $4` | the same |
+| The fence check: the first statement of every transaction a leader's pass begins | `SELECT fence, set_config('idle_in_transaction_session_timeout', $1, true) FROM job_leaders WHERE name = $2 AND holder = $3 AND fence = $4 AND expires_at > now FOR KEY SHARE`; no row back fails the pass before its first write and ends the term | `SELECT fence FROM job_leaders WHERE name = $1 AND holder = $2 AND fence = $3 AND expires_at > now` |
+| `SchedulerLeader` | one `SELECT` of the row by name, with `CASE WHEN expires_at <= now THEN 1 ELSE 0 END` as `Expired` | the same |
+
+**The locks.** On PostgreSQL the fence check holds the lease's row `FOR KEY SHARE` until the pass's transaction
+ends. A takeover's `ON CONFLICT DO UPDATE` sets `name = excluded.name`, which changes nothing and puts a key
+column in its `SET` list, so PostgreSQL locks the existing row `FOR UPDATE` first: it waits for every
+transaction of the old leader still holding the row, and evaluates its `WHERE` against the row as they left
+it. A renewal and a resign set no key column and take `FOR NO KEY UPDATE`, which `FOR KEY SHARE` allows, so the
+leader's own passes never hold up its renewal. The `set_config` is transaction-local: a pass's transaction may
+sit idle for one lease, and a leader frozen inside one has its session ended by the server instead of holding
+the row until it wakes. On SQLite, a transaction begun with `_txlock=immediate` holds the file's write lock
+from its `BEGIN`, so a takeover's write waits for it; on a deferred one, a takeover committed after the check
+fails the pass's first write with `SQLITE_BUSY_SNAPSHOT`. `TestTakeoverWaitsForThePassInFlightPostgres` pins
+the PostgreSQL locks.
+
+**What is fenced.** Every transaction a leader's pass begins: each sweep batch, each retention and
+control-history batch, each rolled hour, a fire's history, and a queue sample, which is one transaction for
+that reason ([What maintenance runs](#what-maintenance-runs)). The check is one primary-key read a
+transaction; the statement lists in this document's tables leave it out, because they show each call made
+directly, outside a leader's term. **What stays unfenced** is each write outside a transaction, and each is
+idempotent: a fire's job insert collides on its bucket's unique key, a fire's cursor-only advance writes what a
+duplicate would, the reconcile's inserts do nothing when the slug exists, and the rollup's range prune and the
+node prune delete by predicate.
+
+`ListNodes` reads the lease too: its one statement selects the holder of a lease live at its now as a scalar
+subquery, `(SELECT holder FROM job_leaders WHERE name = $1 AND expires_at > $2)`, beside each node's columns,
+and marks the node whose id equals it. The two are compared in Go, so a host whose node ids are `uuid` never
+compares a `uuid` with the holder's text in SQL.
 
 ## What maintenance runs
 
@@ -349,16 +392,17 @@ the call is handed your transaction:
 | A rollup pass | the progress `SELECT`; on a first pass, the progress row's `INSERT … ON CONFLICT DO NOTHING`; the retention boundary's `UPDATE` when it moved, and the progress `SELECT` after it; for each stretch, an ordered probe of `job_run_finishes` and one of the jobs primary key, then a rolled hour for an hour with activity or the progress `UPDATE` across a quiet stretch; the progress `SELECT`; one `DELETE` per rollup table below the retention | the same |
 | `BackfillRunFinishes` | a `LIMIT 1` probe for a run with no finish entry; when there is one, a walk of `job_runs` 1,000 ids at a time, each batch's unlogged runs, and their entries' `INSERT … ON CONFLICT DO NOTHING`; a guarded re-roll of each covered hour it added runs to | the same, after `NormalizeRunTimestamps` |
 | `NormalizeRunTimestamps` | nothing | each batch of up to 500 runs stamped in another zone; `BEGIN`; one `UPDATE` per run; `COMMIT` |
-| A queue sample | `QueueDepths`' reads; one `INSERT … ON CONFLICT DO NOTHING` of a row for every queue; the `DELETE` of the samples older than `QueueSampleRetention` | the same |
+| A queue sample | `QueueDepths`' reads; `BEGIN`; one `INSERT … ON CONFLICT DO NOTHING` of a row for every queue; the `DELETE` of the samples older than `QueueSampleRetention`; `COMMIT` | the same |
 
 On PostgreSQL, with no clock on the context, a retention pass (one for the pass and its rules), a
 control-history prune, `RetentionStatus`, a rollup pass, `RebuildStats` and a queue sample first read the
 database's `now()` once, `SELECT now()`, and count their cutoffs and windows from it.
 
 Every write outside those transactions commits on its own, one statement each: the progress row's creation and
-its updates across a quiet stretch or to the retention boundary, the rollup's prune of each table, a sample's
-insert and its prune, and the backfill's inserts. GORM sent five of them inside a transaction of their own,
-`BEGIN`, the statement, `COMMIT`: the progress row's creation, the two prunes, and a sample's two statements.
+its updates across a quiet stretch or to the retention boundary, the rollup's prune of each table, and the
+backfill's inserts. GORM sent three of them inside a transaction of their own, `BEGIN`, the statement,
+`COMMIT`: the progress row's creation and the two prunes. A sample's insert and prune share one transaction, so
+on the leader the fence check guards both ([What the election runs](#what-the-election-runs)).
 Every delete is a hard delete, and retention and its status read reach soft-deleted jobs on purpose
 ([Soft delete](#soft-delete)). A rolled hour's
 upsert names every column it overwrites, every column outside the table's primary key;
@@ -417,7 +461,7 @@ are given, a pool or your transaction, in the same way: none opens a transaction
 | `RecentFailures` | a page of discarded jobs on `jobs_finished`; the error of each one's final attempt, joined on `(job_id, attempt)` | 1 or 2 | the same |
 | `QueueDepthHistory` | one range of `job_queue_samples`' primary key | 1 | 1 |
 | `ListAudit` | one page of `job_audit` by `(created_at, id)`, one row past the page | 1 | 1 |
-| `ListNodes`, `ListNodeStarts` | one page of `job_nodes` | 1 | 1 |
+| `ListNodes`, `ListNodeStarts` | one page of `job_nodes`; `ListNodes` with the lease's holder from `job_leaders` as a scalar subquery | 1 | 1 |
 | `ListLimiters` | the buckets; one grouped sum of their live holds; each held resource's soonest expiry, `LIMIT 1` | 2 + 1 a held resource | the same |
 
 A stats read whose raw parts would exceed its `MaxRawSpan` first probes for the first activity in them, two
@@ -775,14 +819,20 @@ The runtime's tables are defined by numbered SQL files embedded in the module, o
 
 ```text
 internal/core/migrations/
-├── postgres/0001_baseline.sql
-└── sqlite/0001_baseline.sql
+├── postgres/
+│   ├── 0001_baseline.sql
+│   └── 0002_leader_election.sql
+└── sqlite/
+    ├── 0001_baseline.sql
+    └── 0002_leader_election.sql
 ```
 
 `0001_baseline.sql` creates the fifteen tables exactly as `AutoMigrate` did in every earlier release: the
-same columns in the same order, with the same types, defaults, nullability and primary keys. What the files
-build is held to the expected catalogs generated from them (below): the first one records the tables every
-earlier release built, and adoption compares a database with it.
+same columns in the same order, with the same types, defaults, nullability and primary keys.
+`0002_leader_election.sql` adds `job_leaders`, the lease the Schedulers elect their leader through
+([What the election runs](#what-the-election-runs)). What the files build is held to the expected catalogs
+generated from them (below): the first one records the tables every earlier release built, and adoption
+compares a database with each of them.
 
 **The rules for a schema file:**
 
@@ -828,15 +878,20 @@ catalog, one JSON file per schema file under the same name:
 
 ```text
 internal/core/catalogs/
-├── postgres/0001_baseline.json
-└── sqlite/0001_baseline.json
+├── postgres/
+│   ├── 0001_baseline.json
+│   └── 0002_leader_election.json
+└── sqlite/
+    ├── 0001_baseline.json
+    └── 0002_leader_election.json
 ```
 
-Each lists the fifteen tables as the catalog reads them back once the files up to that one are applied:
+Each lists the runtime's tables as the catalog reads them back once the files up to that one are applied:
 every column in order, with its type as the catalog spells it (`int8`, `timestamptz`, `jsonb` on
 PostgreSQL; the declared type on SQLite), whether it is `NOT NULL`, its default as read back (`'{}'::jsonb`),
-PostgreSQL's length and time precision, and each table's primary key. Adoption compares a database with the
-first file's; `InspectSchema` and the runtime's startup check compare it with the last one's. They are
+PostgreSQL's length and time precision, and each table's primary key. Adoption compares a database with each
+of them, to find the version it already holds; `InspectSchema` and the runtime's startup check compare it with
+the last one's. They are
 generated, never written by hand: `TestExpectedCatalogsMatchTheSchemaFiles` and its PostgreSQL mirror apply
 the files to a scratch database, read its catalog, and require the JSON to match, and with
 `FLYWHEEL_UPDATE_GOLDEN=1` they write it instead. They sit outside `migrations/`, so that directory holds
@@ -852,11 +907,11 @@ serializing the callers is yours. SQLite takes no lock: it has one writer.
 
 **What `Migrate` runs, in order:**
 
-1. **The schema files.** A fresh database, one with neither `job_schema_migrations` nor any of the fifteen
+1. **The schema files.** A fresh database, one with neither `job_schema_migrations` nor any of the runtime's
    tables (tables of your own don't count), gets every file. A versioned one gets the checksum check, then
-   the files it hasn't recorded. One an earlier release installed, with the tables but no
-   `job_schema_migrations`, is adopted ([below](#adopting-an-existing-database)), and then gets the files
-   after the first.
+   the files it hasn't recorded. One with the tables but no `job_schema_migrations`, which an earlier
+   release installed or a host's migration tool built, is adopted ([below](#adopting-an-existing-database)),
+   and then gets the files after those it already holds.
 2. **The gap check.** One catalog query reads the tables' columns, and any table or column the last
    expected catalog declares and the database lacks is added, as it would be on adoption. It is the repair
    for a table or column dropped by hand, which `ErrSchemaOutdated` tells an operator to run `Migrate` for.
@@ -870,13 +925,17 @@ command that migrates on every run never waits on a long-running process writing
 
 ## Adopting an existing database
 
-Every database an earlier release installed has the fifteen tables but no `job_schema_migrations`. Some
-were built by `Migrate` through GORM's `AutoMigrate`, some by a host's own migration tool, and some are a
-few releases behind. The first `Migrate` that meets one adopts it in place, under the migration lock on
-PostgreSQL ([above](#the-schema-in-sql-files)):
+Every database an earlier release installed has the first file's fifteen tables but no
+`job_schema_migrations`. Some were built by `Migrate` through GORM's `AutoMigrate`, some by a host's own
+migration tool, and some are a few releases behind; a host's tool may also have applied later files, which it
+records in a history table of its own. The first `Migrate` that meets one adopts it in place, under the
+migration lock on PostgreSQL ([above](#the-schema-in-sql-files)):
 
-1. It reads the tables' columns and primary keys from the catalog, in one query, and compares them with the
-   first expected catalog, which is what `0001_baseline.sql` builds and what `AutoMigrate` built.
+1. It reads the tables' columns and primary keys from the catalog, in one query, and finds the version the
+   database already holds: the latest whose expected catalog it lacks no more of than the first's, since
+   every file only adds. A database an earlier release installed holds version 1, what `0001_baseline.sql`
+   builds and what `AutoMigrate` built; one a host's tool brought to version 2 holds 2. It compares the
+   tables with that version's expected catalog.
 2. If any difference is incompatible (the table below), or any missing column can't be added in place (a
    `NOT NULL` column without a default, or a primary-key column), it returns a `SchemaIncompatibleError`
    listing every one, with what was expected and what was found. No statement has run: the database is as
@@ -886,9 +945,9 @@ PostgreSQL ([above](#the-schema-in-sql-files)):
    additions run in their own transaction, under `SET LOCAL lock_timeout` when `MigrateOpts.LockTimeout` is
    set. `TestCatalogDDLRebuildsTheBaseline` proves the generated statements build exactly what the file
    builds.
-4. In one transaction, it creates `job_schema_migrations` and records `0001_baseline.sql`, with its
-   checksum, as applied.
-5. It applies any later schema file through the usual path.
+4. In one transaction, it creates `job_schema_migrations` and records every file up to that version, each
+   with its checksum, as applied.
+5. It applies the later schema files through the usual path.
 
 It never changes a column's type or default (no `ALTER TYPE`, no `SET DEFAULT`), never rewrites a row, and
 never rebuilds a table. Every step is safe to repeat: a run cut short leaves columns behind and no record,
@@ -924,7 +983,8 @@ and each difference is compatible, when the runtime's SQL works on it unchanged,
 `job_periodics.id`; `job_audit.id`; `job_nodes.id`; `limiter_holds.token`; `job_run_finishes.run_id`;
 `job_run_logs.run_id` and `job_id`; `job_stats_hourly.slowest_run_id`; and
 `job_error_groups_hourly.first_run_id` and `last_run_id`. `job_audit.target_id` is not one: it also holds
-queue names and schedule slugs. When `jobs.id`, `job_runs.id`, `job_runs.job_id` and
+queue names and schedule slugs. Nor is `job_leaders.holder`: it holds a node's id or one a Scheduler mints,
+and nothing joins it to another table. When `jobs.id`, `job_runs.id`, `job_runs.job_id` and
 `job_run_finishes.run_id` are all `uuid`, a missing column that holds a job's or a run's id is added as
 `uuid` too. One behavior differs on `uuid`: a read by a malformed id (`flywheel jobs show not-an-id`) fails
 with the database's error instead of reporting the job not found.
@@ -968,6 +1028,6 @@ database built from the files with no version table at all.
 **From before the files.** `SchemaDiff(ctx, db)`, and `flywheel schema diff`, return the statements that
 bring a database's tables to the first schema file without running them: adoption's own statements,
 generated by the same code, so a host whose tool owns a database from before the files gets exactly what
-`Migrate` would add, and then records the first file as applied in its tool
+`Migrate` would add, and then records the first file as applied in its tool and applies the files after it
 ([Moving an existing database onto the files](INTEGRATING.md#moving-an-existing-database-onto-the-files)).
 A difference adoption would refuse fails it with a `SchemaIncompatibleError`.

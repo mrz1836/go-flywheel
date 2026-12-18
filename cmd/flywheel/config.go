@@ -104,7 +104,36 @@ type RuntimeConfig struct {
 	// EnvAllowlist names the host environment variables exec jobs inherit. Nil
 	// uses the ExecWorker default (PATH, HOME, SHELL, LANG, TMPDIR).
 	EnvAllowlist []string `yaml:"env_allowlist"`
+	// Role is what `serve` runs: "all" (the default) runs a runner and the
+	// scheduler; "runner" runs only the runner, which claims and runs jobs;
+	// "scheduler" runs only the scheduler: the schedules, the lease sweep and
+	// the maintenance. Schedulers on one database elect a leader that does
+	// their work, so any number of "all" or "scheduler" processes is safe; role
+	// separates the load, never the correctness. `serve --role` overrides it.
+	Role string `yaml:"role"`
 }
+
+// The roles `serve` runs (RuntimeConfig.Role).
+const (
+	roleAll       = "all"
+	roleRunner    = "runner"
+	roleScheduler = "scheduler"
+)
+
+// validateRole refuses a role serve does not run, naming where it came from.
+func validateRole(source, role string) error {
+	switch role {
+	case roleAll, roleRunner, roleScheduler:
+		return nil
+	}
+	return fmt.Errorf("config: %s %q is not %s, %s, or %s", source, role, roleAll, roleRunner, roleScheduler)
+}
+
+// runsRunner reports whether serve runs a runner in r's role.
+func (r RuntimeConfig) runsRunner() bool { return r.Role != roleScheduler }
+
+// runsScheduler reports whether serve runs the scheduler in r's role.
+func (r RuntimeConfig) runsScheduler() bool { return r.Role != roleRunner }
 
 // defaultStatsRollup is the stats rollup cadence `serve` uses when
 // runtime.stats_rollup is unset. A pass with nothing to roll is two primary-key
@@ -198,6 +227,7 @@ func defaultConfig() Config {
 			Concurrency:  1,
 			Lease:        Duration(30 * time.Second),
 			PollInterval: Duration(250 * time.Millisecond),
+			Role:         roleAll,
 		},
 		Log: LogConfig{Level: "info", Format: "text"},
 	}
@@ -243,6 +273,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.Runtime.PollInterval <= 0 {
 		cfg.Runtime.PollInterval = d.Runtime.PollInterval
 	}
+	if cfg.Runtime.Role == "" {
+		cfg.Runtime.Role = d.Runtime.Role
+	}
 	if cfg.Log.Level == "" {
 		cfg.Log.Level = d.Log.Level
 	}
@@ -252,10 +285,16 @@ func applyDefaults(cfg *Config) {
 }
 
 // validateConfig checks each schedule entry names a known worker and exactly one
-// schedule, and that SQLite (a single writer) keeps concurrency at 1.
+// schedule, that SQLite (a single writer) keeps concurrency at 1, and that the
+// role is one serve runs.
 func validateConfig(cfg *Config) error {
 	if cfg.DB.Postgres == "" && cfg.Runtime.Concurrency > 1 {
 		return fmt.Errorf("config: sqlite requires concurrency 1 (got %d); set a postgres dsn to raise it", cfg.Runtime.Concurrency)
+	}
+	if cfg.Runtime.Role != "" {
+		if err := validateRole("runtime.role", cfg.Runtime.Role); err != nil {
+			return err
+		}
 	}
 	seen := map[string]bool{}
 	for i := range cfg.Schedules {

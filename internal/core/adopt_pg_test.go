@@ -25,6 +25,18 @@ func TestAdoptOlderReleaseDatabasePostgres(t *testing.T) {
 	assertAdoptOlderReleaseDatabase(t, newBarePostgres(t), newBarePostgres(t), "postgres")
 }
 
+func TestAdoptionRecordsEveryFileTheDatabaseAlreadyHasPostgres(t *testing.T) {
+	t.Parallel()
+	db, log := tracedPostgres(t)
+	assertAdoptionRecordsEveryFile(t, db, log, DialectPostgres)
+}
+
+func TestAdoptionAppliesTheLaterFilesItLacksPostgres(t *testing.T) {
+	t.Parallel()
+	db, log := tracedPostgres(t)
+	assertAdoptionAppliesTheLaterFiles(t, db, log, DialectPostgres)
+}
+
 func TestAdoptReportsIncompatibleDifferencesPostgres(t *testing.T) {
 	t.Parallel()
 	db, log := tracedPostgres(t)
@@ -62,6 +74,12 @@ func TestMigrateFastPathIsReadOnlyPostgres(t *testing.T) {
 func TestConcurrentAdoptionPostgres(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
+	files, err := schemaFiles(DialectPostgres)
+	require.NoError(t, err)
+	allVersions := make([]int, len(files))
+	for i := range files {
+		allVersions[i] = i + 1
+	}
 	for round := range 3 {
 		first := newBarePostgres(t)
 		installLegacySchema(t, first)
@@ -92,7 +110,7 @@ func TestConcurrentAdoptionPostgres(t *testing.T) {
 			recorded = append(recorded, version)
 			return err
 		}))
-		assert.Equal(t, []int{1}, recorded, "round %d: the version is recorded once", round)
+		assert.Equal(t, allVersions, recorded, "round %d: each version is recorded once", round)
 		drift, err := InspectSchemaWithOptions(ctx, first, InspectSchemaOpts{Strict: true})
 		require.NoError(t, err)
 		assert.Empty(t, drift, "round %d", round)
@@ -103,8 +121,9 @@ func TestConcurrentAdoptionPostgres(t *testing.T) {
 // TestAdoptHostOwnedUUIDSchemaPostgres adopts a schema a host's own migration
 // tool built: the baseline with every id column declared uuid, the runtime's
 // indexes, and no job_run_logs, which a release before it lacked. Migrate adopts
-// it, adds job_run_logs with uuid ids to match, and a strict inspection reports
-// each id column as a compatible difference; then the runtime runs on it.
+// it at the first file, adds job_run_logs with uuid ids to match, applies the
+// later files, and a strict inspection reports each id column as a compatible
+// difference; then the runtime runs on it.
 func TestAdoptHostOwnedUUIDSchemaPostgres(t *testing.T) {
 	t.Parallel()
 	db := newBarePostgres(t)
@@ -112,9 +131,11 @@ func TestAdoptHostOwnedUUIDSchemaPostgres(t *testing.T) {
 	wantDrift := installUUIDHostSchema(t, db)
 
 	require.NoError(t, Migrate(db))
+	files, err := schemaFiles(DialectPostgres)
+	require.NoError(t, err)
 	version, err := SchemaVersion(ctx, db)
 	require.NoError(t, err)
-	assert.Equal(t, 1, version)
+	assert.Equal(t, len(files), version)
 	found, err := readTableColumns(ctx, db, []string{"job_run_logs"})
 	require.NoError(t, err)
 	for _, name := range []string{"run_id", "job_id"} {

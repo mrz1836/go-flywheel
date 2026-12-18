@@ -231,8 +231,8 @@ func (m *MetricsObserver) OnSupersede(_ context.Context, ev flywheel.SupersedeEv
 
 // OnSweep records the stuck-lease reclaim pass: its duration, the count of
 // expired leases it took, returned to available or discarded, and the count of
-// those it discarded. None carries tags — a deployment runs one scheduler, so
-// each is a single series. The duration's slow tail is the database-load signal;
+// those it discarded. None carries tags — the schedulers on a database elect
+// one leader to sweep, so each is a single series. The duration's slow tail is the database-load signal;
 // the reclaimed count is the crash-recovery signal, and the discarded count is
 // the work the crashes cost. Both counts are emitted even when zero, so the
 // counter series always exist and rate() alerts have a baseline.

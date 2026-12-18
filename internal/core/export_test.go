@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"io/fs"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -177,7 +178,11 @@ func assertSchemaDiff(t *testing.T, db Executor, log *boundLog) {
 		}
 		assert.False(t, strings.HasSuffix(stmt, ";"), "statements carry no terminator, like IndexSet's")
 	}
-	assert.ElementsMatch(t, olderSchemaGaps, added, "the statements add what the older release lacks")
+	// SchemaDiff reaches the first schema file, which a host's tool records before
+	// it carries on with the later files.
+	later := laterSchemaFileGaps(t, dialectOf(db))
+	want := slices.DeleteFunc(slices.Clone(olderSchemaGaps), func(gap string) bool { return slices.Contains(later, gap) })
+	assert.ElementsMatch(t, want, added, "the statements add what the older release lacks, up to the first file")
 
 	for _, stmt := range stmts {
 		_, err := db.Exec(ctx, stmt)
@@ -187,10 +192,17 @@ func assertSchemaDiff(t *testing.T, db Executor, log *boundLog) {
 	require.NoError(t, InstallIndexes(ctx, db))
 	drift, err := InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})
 	require.NoError(t, err)
-	assert.Empty(t, drift, "the statements reach the first schema file exactly")
+	assert.Equal(t, laterSchemaFileGaps(t, dialectOf(db)), schemaDriftNames(drift),
+		"the statements reach the first schema file exactly, and lack only what the later files add")
 	again, err := SchemaDiff(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, again, "and a second diff finds nothing")
+
+	// The host's tool records the first file and carries on with the rest.
+	applyLaterSchemaFiles(t, db)
+	drift, err = InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})
+	require.NoError(t, err)
+	assert.Empty(t, drift, "the later files reach the latest schema exactly")
 
 	files, err := schemaFiles(dialectOf(db))
 	require.NoError(t, err)
@@ -199,9 +211,12 @@ func assertSchemaDiff(t *testing.T, db Executor, log *boundLog) {
 	require.NoError(t, Migrate(db))
 	after := time.Now()
 	writes := statementsLike(log.take(), schemaWriteRe)
-	require.Len(t, writes, 2, "the version table and its row, and nothing else: %v", queriesOf(writes))
+	require.Len(t, writes, 1+len(files), "the version table and a row for each file, and nothing else: %v",
+		queriesOf(writes))
 	assert.Equal(t, schemaVersionTableDDL(dialectOf(db)), writes[0].query)
-	assert.Regexp(t, recordVersionRe, writes[1].query)
+	for _, w := range writes[1:] {
+		assert.Regexp(t, recordVersionRe, w.query)
+	}
 	assertSchemaVersions(t, db, dialectOf(db), files, before, after)
 }
 

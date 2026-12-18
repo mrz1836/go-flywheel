@@ -26,7 +26,8 @@ func TestMigrateUpgradesALegacySchemaInPlacePostgres(t *testing.T) {
 // TestHostOwnedUpgradePostgres is the host-owned upgrade of a database from
 // before the schema files, the route the docs give a host whose migration tool
 // owns it: SchemaDiff's statements bring its tables to the first schema file
-// (the tool then records that file as applied), and the deploy step installs
+// (the tool then records that file as applied and applies the later ones), and
+// the deploy step installs
 // indexes and storage parameters through the runtime's helpers.
 func TestHostOwnedUpgradePostgres(t *testing.T) {
 	t.Parallel()
@@ -42,7 +43,9 @@ func TestHostOwnedUpgradePostgres(t *testing.T) {
 	})
 }
 
-// applySchemaDiff runs SchemaDiff's statements on db, as a host runs them.
+// applySchemaDiff runs SchemaDiff's statements on db, as a host runs them, then
+// the schema files after the first, as the host's tool carries on with them
+// once it has recorded the first.
 func applySchemaDiff(ctx context.Context, db Executor) error {
 	stmts, err := SchemaDiff(ctx, db)
 	if err != nil {
@@ -53,7 +56,7 @@ func applySchemaDiff(ctx context.Context, db Executor) error {
 			return err
 		}
 	}
-	return nil
+	return runLaterSchemaFiles(ctx, db)
 }
 
 // TestInspectSchemaReportsWhatAnOlderSchemaLacksPostgres mirrors the SQLite

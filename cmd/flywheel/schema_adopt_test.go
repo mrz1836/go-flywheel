@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"testing"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -14,13 +15,15 @@ import (
 // a database with the runtime's tables and no recorded schema version, as an
 // earlier release or a host's own migration tool leaves one: here the schema
 // files applied without Migrate, and missing a column. The first run adds the
-// column and records version 1; the second reports neither.
+// column and records every file, adopting the database at the latest version;
+// the second reports neither.
 func TestCLIMigrateReportsAnAdoption(t *testing.T) {
 	t.Parallel()
 	cfg := writeCLIConfig(t, t.TempDir(), "")
 	ctx := context.Background()
+	files := publishedSchemaFiles(t, "sqlite")
 	withDB(t, cfg, func(db *database) {
-		for _, f := range publishedSchemaFiles(t, "sqlite") {
+		for _, f := range files {
 			_, err := db.ex.Exec(context.Background(), f.body)
 			require.NoError(t, err, f.name)
 		}
@@ -29,7 +32,7 @@ func TestCLIMigrateReportsAnAdoption(t *testing.T) {
 
 	out, err := runRoot(ctx, "--config", cfg, "migrate")
 	require.NoError(t, err)
-	assert.Contains(t, out, "adopted: version 1")
+	assert.Contains(t, out, fmt.Sprintf("adopted: version %d\n", len(files)))
 	assert.Contains(t, out, "added: job_runs.queue_wait_ms")
 
 	out, err = runRoot(ctx, "--config", cfg, "migrate")
@@ -60,7 +63,7 @@ func TestRunDoctorReportsCompatibleDifferences(t *testing.T) {
 	var buf bytes.Buffer
 	require.NoError(t, runDoctor(context.Background(), &buf, "cfg.yaml", cfg, db.ex, cliTestDriver(t, db.ex)))
 	out := buf.String()
-	assert.Contains(t, out, "  version:      1\n")
+	assert.Contains(t, out, fmt.Sprintf("  version:      %d\n", len(publishedSchemaFiles(t, "sqlite"))))
 	assert.Contains(t, out, "  differences:  1 compatible, which the runtime works with unchanged:\n"+
 		"    - job_queues.max_concurrency: type BIGINT, expected INTEGER\n")
 	assert.Contains(t, out, "status:       OK")

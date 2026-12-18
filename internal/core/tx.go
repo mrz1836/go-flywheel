@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"strconv"
 )
 
@@ -40,25 +41,43 @@ func txEach(ex Executor) func(ctx context.Context, fn func(Executor) error) erro
 	}
 }
 
-// inBegunTx runs fn in a transaction b begins.
+// inBegunTx runs fn in a transaction b begins. When ctx carries a leader's
+// fence, a pass of the Scheduler that leads (withLeaderFence), the transaction's
+// first statement checks it, and a check that finds the lease another holder's
+// fails the transaction with errNotLeader before fn runs: the transaction is
+// rolled back, and then the leader's term ends.
+//
+// The rollback comes first because ending the term cancels ctx, the pass's
+// context: database/sql rolls back a transaction whose context is cancelled
+// while it is open, and discards its connection with it.
 func inBegunTx(ctx context.Context, b Beginner, fn func(Executor) error) error {
 	tx, err := b.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	committed := false
+	ended := false
 	defer func() {
-		if !committed {
+		if !ended {
 			_ = tx.Rollback(context.WithoutCancel(ctx))
 		}
 	}()
+	if f := leaderFenceFrom(ctx); f != nil {
+		if err := f.check(ctx, tx); err != nil {
+			if errors.Is(err, errNotLeader) {
+				_ = tx.Rollback(context.WithoutCancel(ctx))
+				ended = true
+				f.lose()
+			}
+			return err
+		}
+	}
 	if err := fn(&txScope{ex: tx}); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	committed = true
+	ended = true
 	return nil
 }
 

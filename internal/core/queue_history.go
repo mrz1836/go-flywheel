@@ -171,10 +171,11 @@ func historyBuckets(start, to time.Time, step time.Duration) int {
 
 // sampleQueuesOnce writes one job_queue_samples row per queue QueueDepths
 // reports, at now in UTC — the database's on PostgreSQL, read once for the
-// sample and its ages, unless the context carries a clock — a repeat at the
-// same instant, from a second Scheduler, is kept once — then deletes the
-// samples older than QueueSampleRetention. A failure is logged and swallowed,
-// like every maintenance pass's.
+// sample and its ages, unless the context carries a clock — then deletes the
+// samples older than QueueSampleRetention. With the election on only the leader
+// samples; with it off, a repeat at the same instant, from a second Scheduler,
+// is kept once. A failure is logged and swallowed, like every maintenance
+// pass's.
 func (s *Scheduler) sampleQueuesOnce(ctx context.Context) {
 	if err := s.sampleQueues(ctx); err != nil {
 		s.logMaintenanceError(ctx, "jobs: queue sample failed", err)
@@ -211,8 +212,8 @@ func insertQueueSamplesSQL(n int) string {
 }
 
 // sampleQueues is sampleQueuesOnce's work, returning its error. The insert and
-// the prune are a statement each, on the connection of the Scheduler's handle,
-// each committed on its own.
+// the prune are a statement each, in one transaction, so on the leader the
+// fence check guards both (election.go).
 func (s *Scheduler) sampleQueues(ctx context.Context) error {
 	// One now for the sample, its depths' ages and the prune: the database's on
 	// PostgreSQL, read once, unless the context carries a clock.
@@ -225,20 +226,21 @@ func (s *Scheduler) sampleQueues(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ex := withSQLiteTimes(s.db)
-	if len(depths) > 0 {
-		args := make([]any, 0, len(depths)*queueSampleColumnCount)
-		for _, d := range depths {
-			args = append(args, d.Queue, now, d.Ready, d.ScheduledAhead, d.Running, d.Paused,
-				d.OldestReadyAge.Milliseconds())
+	return inTx(ctx, s.db, func(ex Executor) error {
+		if len(depths) > 0 {
+			args := make([]any, 0, len(depths)*queueSampleColumnCount)
+			for _, d := range depths {
+				args = append(args, d.Queue, now, d.Ready, d.ScheduledAhead, d.Running, d.Paused,
+					d.OldestReadyAge.Milliseconds())
+			}
+			if _, err := ex.Exec(ctx, insertQueueSamplesSQL(len(depths)), args...); err != nil {
+				return fmt.Errorf("write queue samples: %w", err)
+			}
 		}
-		if _, err := ex.Exec(ctx, insertQueueSamplesSQL(len(depths)), args...); err != nil {
-			return fmt.Errorf("write queue samples: %w", err)
+		if _, err := ex.Exec(ctx, `DELETE FROM job_queue_samples WHERE sampled_at < $1`,
+			now.Add(-s.queueSampleRetention)); err != nil {
+			return fmt.Errorf("prune queue samples: %w", err)
 		}
-	}
-	if _, err := ex.Exec(ctx, `DELETE FROM job_queue_samples WHERE sampled_at < $1`,
-		now.Add(-s.queueSampleRetention)); err != nil {
-		return fmt.Errorf("prune queue samples: %w", err)
-	}
-	return nil
+		return nil
+	})
 }

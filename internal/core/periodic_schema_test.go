@@ -11,8 +11,8 @@ import (
 )
 
 // previousReleaseGapSuite proves the parity checks name exactly what this
-// release adds to a schema the previous release installed: the run-log table,
-// and its one index.
+// release adds to a schema the previous release installed: the leader table,
+// and no index.
 func previousReleaseGapSuite(t *testing.T, db Executor) {
 	t.Helper()
 	installPreviousReleaseSchema(t, db)
@@ -20,7 +20,11 @@ func previousReleaseGapSuite(t *testing.T, db Executor) {
 
 	drift, err := InspectSchema(ctx, db)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"job_run_logs (table)"}, schemaDriftNames(drift))
+	want := make([]string, len(previousReleaseTableNames))
+	for i, table := range previousReleaseTableNames {
+		want[i] = table + " (table)"
+	}
+	assert.Equal(t, want, schemaDriftNames(drift))
 	idx, err := InspectIndexes(ctx, db)
 	require.NoError(t, err)
 	missing := make([]string, len(idx))
@@ -28,7 +32,7 @@ func previousReleaseGapSuite(t *testing.T, db Executor) {
 		missing[i] = d.Name
 		assert.Empty(t, d.Installed, "%s is absent", d.Name)
 	}
-	assert.ElementsMatch(t, previousReleaseIndexNames, missing, "the release adds the table's one index")
+	assert.ElementsMatch(t, previousReleaseIndexNames, missing, "the release adds no index")
 }
 
 // TestInspectSchemaReportsWhatThePreviousReleaseLacks is the parity check
@@ -109,12 +113,12 @@ func TestSchedulerRefusesToStartWithoutThePeriodicColumns(t *testing.T) {
 // schedule a release before the schedule columns wrote is migrated in place,
 // reads as not paused, and keeps firing under this release's Scheduler; a row
 // that release's binary writes after the migration, as a rolling deploy would,
-// is valid and not paused either. The schema is the previous release's without
+// is valid and not paused either. The schema is the one before the run-log table, without
 // the schedule columns and the progress and limit columns, which came after
 // them, so the upgrade adds those as well as this release's.
 func previousReleaseUpgradeSuite(t *testing.T, db Executor, migrate func(Executor) error) {
 	t.Helper()
-	installPreviousReleaseSchema(t, db)
+	installBeforeRunLogsSchema(t, db)
 	dropColumns(t, db, scheduleColumns...)
 	dropColumns(t, db, progressAndLimitColumns...)
 	due := time.Now().UTC().Truncate(time.Second).Add(-30 * time.Second)

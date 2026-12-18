@@ -39,8 +39,9 @@ func TestMigrateUpgradesThePreviousReleaseSchemaPostgres(t *testing.T) {
 }
 
 // TestHostOwnedUpgradeFromThePreviousReleasePostgres is the host-owned upgrade
-// from the previous release: SchemaDiff's statements add what it lacks, then
-// the deploy step installs the indexes as it always does.
+// from the previous release: SchemaDiff's statements add what it lacks up to
+// the first schema file, the host's tool applies the later files, then the
+// deploy step installs the indexes as it always does.
 func TestHostOwnedUpgradeFromThePreviousReleasePostgres(t *testing.T) {
 	t.Parallel()
 	previousReleaseUpgradeSuite(t, newBarePostgres(t), func(db Executor) error {

@@ -103,8 +103,9 @@ func runPathTables() []string {
 // job_error_groups_hourly, which the rollup writes with each hour; with
 // RetentionMaxAge set, the retention pass deletes each job's run-log lines with
 // its runs, so job_run_logs must exist; with AuditRetention set, the retention
-// pass prunes job_audit, so it must exist; and with QueueSampleInterval set, so
-// must job_queue_samples, which the sampling activity writes.
+// pass prunes job_audit, so it must exist; with QueueSampleInterval set, so
+// must job_queue_samples, which the sampling activity writes; and with the
+// election on, so must job_leaders, whose lease every leader-only pass checks.
 // A gap fails Run before any activity starts, rather than logging the same
 // failure every tick. See probeSchema for why an unreachable database is not a
 // failure here.
@@ -121,6 +122,9 @@ func (s *Scheduler) checkSchema(ctx context.Context) error {
 	}
 	if s.queueSampleInterval > 0 {
 		tables = append(tables, "job_queue_samples")
+	}
+	if s.elector != nil {
+		tables = append(tables, "job_leaders")
 	}
 	if _, err := probeSchema(ctx, s.db, tables...); err != nil {
 		return fmt.Errorf("jobs: scheduler schema check: %w", err)
@@ -146,7 +150,8 @@ func (s *Scheduler) checkSchema(ctx context.Context) error {
 // It parallels Tick, Sweep, and PruneRetention: the stats activity calls it on
 // every StatsRollupInterval tick, and a host that drives its own maintenance
 // loop can call it directly. It runs whether or not the activity is enabled,
-// with the defaults filled in for any stats field left zero.
+// with the defaults filled in for any stats field left zero, and whether or not
+// this Scheduler leads.
 func (s *Scheduler) RollupStats(ctx context.Context) (RollupResult, error) {
 	if err := s.backfillIfDue(ctx); err != nil {
 		return RollupResult{}, fmt.Errorf("jobs: stats rollup: %w", err)

@@ -220,10 +220,11 @@ func schemaVersionTableDDL(d Dialect) string {
 // applySchemaFiles brings ex's tables up to the schema files: on a fresh database it
 // applies them all and creates job_schema_migrations; on a versioned one it checks
 // every recorded file it embeds is unchanged, then applies those not recorded; on a
-// database an earlier release installed, with the runtime's tables but no version
-// table, it adopts the database (adoptSchema), recording the first file without
-// running it, then applies the rest. Each file runs in its own transaction, opened
-// by inTx, with its version row.
+// database with the runtime's tables but no version table, which an earlier release
+// installed or a host's migration tool built, it adopts the database (adoptSchema),
+// recording without running them the files whose tables and columns it already
+// holds, then applies the rest. Each file runs in its own transaction, opened by
+// inTx, with its version row.
 //
 // A recorded version this release does not embed is accepted: a later release
 // migrated the database, and since every schema change is additive, the tables
@@ -259,12 +260,14 @@ func applySchemaFiles(ctx context.Context, ex Executor,
 			}
 		}
 	case len(present) > 0:
-		// An earlier release installed it, without a version table: the first
-		// file's tables are there already, perhaps short of some columns.
-		if err := adoptSchema(ctx, ex, inTx, files[0], lockTimeout); err != nil {
+		// An earlier release installed it, or a host's migration tool did, without
+		// a version table: the first file's tables are there already, perhaps short
+		// of some columns, and so may be a later file's.
+		adopted, err := adoptSchema(ctx, ex, inTx, files, lockTimeout)
+		if err != nil {
 			return err
 		}
-		pending = files[1:]
+		pending = files[adopted:]
 		present[schemaVersionTable] = true
 	}
 	createVersionTable := !present[schemaVersionTable]
@@ -385,7 +388,9 @@ func appliedSchemaFiles(ctx context.Context, ex Executor) (map[int]string, error
 	return applied, nil
 }
 
-// runtimeTables returns the fifteen tables the runtime owns, in a fixed order.
+// runtimeTables returns the sixteen tables the runtime owns, in a fixed order:
+// the order the schema files create them in, so the tables of an earlier
+// version are always a prefix of the list.
 func runtimeTables() []string {
 	return []string{
 		"jobs", "job_runs", "job_periodics",
@@ -395,5 +400,6 @@ func runtimeTables() []string {
 		"job_error_groups_hourly", "job_queue_samples",
 		"job_nodes", "job_queues",
 		"job_run_logs",
+		"job_leaders",
 	}
 }
