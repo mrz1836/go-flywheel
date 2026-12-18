@@ -6,13 +6,14 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
+	"github.com/mrz1836/go-foundation/ids"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // previousReleaseGapSuite proves the parity checks name exactly what this
-// release adds to a schema the previous release installed: the leader table,
-// and no index.
+// release adds to a schema the previous release installed: the schedule policy
+// columns, and no table or index.
 func previousReleaseGapSuite(t *testing.T, db Executor) {
 	t.Helper()
 	installPreviousReleaseSchema(t, db)
@@ -20,9 +21,9 @@ func previousReleaseGapSuite(t *testing.T, db Executor) {
 
 	drift, err := InspectSchema(ctx, db)
 	require.NoError(t, err)
-	want := make([]string, len(previousReleaseTableNames))
-	for i, table := range previousReleaseTableNames {
-		want[i] = table + " (table)"
+	want := schemaDriftNames(previousReleaseColumns)
+	for _, table := range previousReleaseTableNames {
+		want = append(want, table+" (table)")
 	}
 	assert.Equal(t, want, schemaDriftNames(drift))
 	idx, err := InspectIndexes(ctx, db)
@@ -185,4 +186,84 @@ func assertNoSchemaOrIndexDrift(t *testing.T, db Executor) {
 func TestMigrateUpgradesThePreviousReleaseSchema(t *testing.T) {
 	t.Parallel()
 	previousReleaseUpgradeSuite(t, newBareSQLite(t), func(db Executor) error { return Migrate(db) })
+}
+
+// installPreviousReleaseByMigrate builds, on a bare database, what the previous
+// release's own Migrate left: every schema file but the last, each applied and
+// recorded in job_schema_migrations by the runtime's own step, then the storage
+// parameters and the whole index set.
+func installPreviousReleaseByMigrate(t *testing.T, db Executor) {
+	t.Helper()
+	ctx := context.Background()
+	files, err := schemaFiles(dialectOf(db))
+	require.NoError(t, err)
+	for i, f := range files[:len(files)-1] {
+		require.NoError(t, inTx(ctx, db, func(tx Executor) error {
+			return applySchemaFile(ctx, tx, f, i == 0, 0)
+		}), "apply %s", f.name)
+	}
+	require.NoError(t, applyStorageParameters(ctx, db, 0))
+	require.NoError(t, applyIndexes(ctx, db, IndexOpts{}))
+}
+
+// writePreviousReleasePeriodic writes an active schedule the way the previous
+// release's binary inserts one: its column list, which names no policy column.
+// It is an every-minute schedule due at nextRunAt.
+func writePreviousReleasePeriodic(t testing.TB, db Executor, slug, kind string, nextRunAt time.Time) {
+	t.Helper()
+	secs := 60
+	at := nextRunAt.Add(-time.Hour)
+	mustExec(t, withSQLiteTimes(db), `INSERT INTO job_periodics (id, slug, kind, args_template, queue, cron_expr,
+		interval_seconds, next_run_at, last_enqueued_at, is_active, source, paused_at, paused_by_type, paused_by_id,
+		paused_reason, created_at, updated_at) VALUES (`+placeholderList(17)+`)`,
+		ids.NewID(), slug, kind, "{}", "periodic", nil, secs, nextRunAt, nil, true, string(PeriodicUpserted), nil,
+		"", "", "", at, at)
+}
+
+// policyUpgradeSuite migrates a database the previous release's Migrate built,
+// holding two schedules that release wrote, and checks the upgrade: the version
+// recorded is the latest, nothing drifts, each schedule reads the default
+// policies — every bucket fires, and missed buckets replay up to BackfillCap —
+// and each fires on its cadence under this release's Scheduler.
+func policyUpgradeSuite(t *testing.T, db Executor, migrate func(Executor) error) {
+	t.Helper()
+	ctx := context.Background()
+	installPreviousReleaseByMigrate(t, db)
+	files, err := schemaFiles(dialectOf(db))
+	require.NoError(t, err)
+	version, err := SchemaVersion(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, len(files)-1, version, "the previous release's schema version")
+	due := time.Now().UTC().Truncate(time.Second).Add(-30 * time.Second)
+	slugs := []string{"nightly-report", "hourly-sweep"}
+	for _, slug := range slugs {
+		writePreviousReleasePeriodic(t, db, slug, "upgrade.periodic", due)
+	}
+
+	require.NoError(t, migrate(db), "the upgrade")
+	version, err = SchemaVersion(ctx, db)
+	require.NoError(t, err)
+	assert.Equal(t, len(files), version, "the upgrade records this release's version")
+	assertNoSchemaOrIndexDrift(t, db)
+
+	for _, slug := range slugs {
+		row, found, err := loadPeriodic(ctx, withSQLiteTimes(db), slug)
+		require.NoError(t, err)
+		require.True(t, found, slug)
+		assert.Equal(t, "allow", row.OverlapPolicy, "%s: every bucket fires, as before", slug)
+		assert.Equal(t, "missed", row.CatchUpPolicy, "%s: missed buckets replay, as before", slug)
+		assert.Zero(t, row.MaxCatchUp, "%s: up to BackfillCap", slug)
+	}
+	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: driverForTest(t, db)})
+	require.NoError(t, s.checkSchema(ctx), "this release's Scheduler starts against the upgraded schema")
+	n, err := s.Tick(clockCtx(ctx, clock.NewFixedClock(due.Add(time.Second))))
+	require.NoError(t, err)
+	assert.Equal(t, len(slugs), n, "each schedule fires on its cadence")
+}
+
+// TestMigrateUpgradesThePolicyColumns is the library-owned upgrade from the
+// previous release's schema version on SQLite.
+func TestMigrateUpgradesThePolicyColumns(t *testing.T) {
+	t.Parallel()
+	policyUpgradeSuite(t, newBareSQLite(t), func(db Executor) error { return Migrate(db) })
 }

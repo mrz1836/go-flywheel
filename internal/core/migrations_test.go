@@ -19,8 +19,7 @@ import (
 //
 //nolint:gochecknoglobals // compiled once for every test that reads a statement log
 var (
-	createTableRe = regexp.MustCompile(`(?is)^\s*CREATE\s+TABLE\b`)
-	addColumnRe   = regexp.MustCompile(`(?is)^\s*ALTER\s+TABLE\s+\S+\s+ADD\b`)
+	tableDDLRe    = regexp.MustCompile(`(?is)^\s*(CREATE\s+TABLE|ALTER\s+TABLE\s+\S+\s+ADD)\b`)
 	schemaWriteRe = regexp.MustCompile(`(?is)^\s*(CREATE|ALTER|DROP|INSERT|UPDATE|DELETE)\b`)
 	indexDDLRe    = regexp.MustCompile(`(?is)^\s*(CREATE\s+(UNIQUE\s+)?INDEX|DROP\s+INDEX|REINDEX)\b`)
 )
@@ -236,10 +235,10 @@ func TestMigrateAcceptsAVersionALaterReleaseApplied(t *testing.T) {
 }
 
 // assertFreshInstallRecordsVersions migrates db, a bare database whose
-// statements reach log, and checks what the schema files did: every table
-// statement Migrate sent is the files' own, in a transaction, and nothing
-// added a table or column after them; each file is recorded with its checksum;
-// and a second Migrate sends no DDL and no write.
+// statements reach log, and checks what the schema files did: every statement
+// Migrate sent that creates a table or adds a column is the files' own, in a
+// transaction, so nothing added a table or column after them; each file is
+// recorded with its checksum; and a second Migrate sends no DDL and no write.
 func assertFreshInstallRecordsVersions(t *testing.T, db Executor, log *boundLog, d Dialect) {
 	t.Helper()
 	files, err := schemaFiles(d)
@@ -254,12 +253,12 @@ func assertFreshInstallRecordsVersions(t *testing.T, db Executor, log *boundLog,
 	after := time.Now()
 
 	sent := log.take()
-	created := statementsLike(sent, createTableRe)
-	assert.Equal(t, want, queriesOf(created), "the tables come from the schema files, in order")
-	for _, s := range created {
+	ddl := statementsLike(sent, tableDDLRe)
+	assert.Equal(t, want, queriesOf(ddl),
+		"the tables and columns come from the schema files, in order, and the gap step found nothing to add")
+	for _, s := range ddl {
 		assert.True(t, s.onTx, "a schema file runs in a transaction: %s", s.query)
 	}
-	assert.Empty(t, queriesOf(statementsLike(sent, addColumnRe)), "the gap step found nothing to add")
 	assertSchemaVersions(t, db, d, files, before, after)
 
 	require.NoError(t, Migrate(db))

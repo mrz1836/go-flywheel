@@ -8,3 +8,12 @@
 # on every CREATE) don't apply, and the rules for statements inside one (an ACCESS EXCLUSIVE lock
 # held until commit) do.
 assume_in_transaction = true
+
+# The lock and statement timeouts belong to whoever runs a file, not to the file. Migrate sets
+# SET LOCAL lock_timeout from MigrateOpts.LockTimeout before each file, and a host's own tool gives
+# its connection the timeout it gives its own migrations (docs/INTEGRATING.md). The files are
+# published to hosts byte for byte (Migrations, `flywheel schema export`), so a SET in one would
+# override both choices. The statements these rules flag are ADD COLUMNs with a constant default,
+# which PostgreSQL applies from the catalog without rewriting the table: the lock is brief once
+# taken, and waiting for it is what the runner's timeout bounds.
+excluded_rules = ["require-lock-timeout", "require-statement-timeout"]

@@ -78,15 +78,21 @@ var legacyIndexNames = []string{
 	"job_nodes_heartbeat", "job_run_logs_job",
 }
 
-// previousReleaseTableNames and previousReleaseIndexNames are what this release
-// adds: the previous release's schema is every schema file but the last and
-// IndexSet minus these — derived, never hand-written. This release adds one
-// table, job_leaders, the lease the Schedulers elect their leader through, in
-// its own schema file, and no index.
+// previousReleaseTableNames, previousReleaseColumns, and
+// previousReleaseIndexNames are what this release adds: the previous release's
+// schema is every schema file but the last and IndexSet minus the indexes named
+// here — derived, never hand-written. This release adds, in its own schema
+// file, three job_periodics columns, a schedule's overlap and catch-up
+// policies, and no table or index.
 //
 //nolint:gochecknoglobals // shared fixture
 var (
-	previousReleaseTableNames = []string{"job_leaders"}
+	previousReleaseTableNames = []string{}
+	previousReleaseColumns    = []SchemaDrift{
+		{Table: "job_periodics", Column: "overlap_policy"},
+		{Table: "job_periodics", Column: "catch_up_policy"},
+		{Table: "job_periodics", Column: "max_catch_up"},
+	}
 	previousReleaseIndexNames = []string{}
 )
 
@@ -317,8 +323,8 @@ func schemaDriftNames(drift []SchemaDrift) []string {
 // analytics release's, the pause's, the audit history's, the kind catalog's,
 // the error groups' and queue samples', the node registry's and queue state's,
 // the schedule columns', the progress and limit columns' (job_queues is absent
-// whole, so its cap is not named apart), the run-log table, and the leader
-// table.
+// whole, so its cap is not named apart), the run-log table, the leader table,
+// and the schedule policy columns.
 //
 //nolint:gochecknoglobals // shared expectation fixture
 var olderSchemaGaps = []string{
@@ -330,7 +336,8 @@ var olderSchemaGaps = []string{
 	"job_periodics.paused_reason", "job_periodics.recent_jobs",
 	"job_runs.progress", "job_runs.progress_at", "limiter_buckets.max_concurrent_override",
 	"limiter_buckets.rate_override", "limiter_buckets.burst_override", "job_run_logs (table)",
-	"job_leaders (table)",
+	"job_leaders (table)", "job_periodics.overlap_policy", "job_periodics.catch_up_policy",
+	"job_periodics.max_catch_up",
 }
 
 // TestInspectSchemaReportsWhatAnOlderSchemaLacks proves the parity check names

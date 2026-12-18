@@ -203,7 +203,7 @@ func upsertPeriodic(ctx context.Context, db Executor, spec PeriodicSpec, source 
 // instead of leaving a field at its zero value.
 const periodicColumns = `id, slug, kind, args_template, queue, cron_expr, interval_seconds, next_run_at, ` +
 	`last_enqueued_at, is_active, source, paused_at, paused_by_type, paused_by_id, paused_reason, recent_jobs, ` +
-	`created_at, updated_at`
+	`created_at, updated_at, overlap_policy, catch_up_policy, max_catch_up`
 
 // The statements that read and write one periodic definition. job_periodics has
 // no soft delete: a definition is deactivated, paused, or deleted outright.
@@ -218,8 +218,9 @@ const (
 	// insertPeriodic). recent_jobs is left to its column default, '[]'.
 	insertPeriodicSQL = `INSERT INTO job_periodics (id, slug, kind, args_template, queue, cron_expr, ` +
 		`interval_seconds, next_run_at, last_enqueued_at, is_active, source, paused_at, paused_by_type, ` +
-		`paused_by_id, paused_reason, created_at, updated_at) ` +
-		`VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) ON CONFLICT DO NOTHING`
+		`paused_by_id, paused_reason, created_at, updated_at, overlap_policy, catch_up_policy, max_catch_up) ` +
+		`VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) ` +
+		`ON CONFLICT DO NOTHING`
 	// updatePeriodicSQL writes a column set to one definition: the first %s is
 	// the SET list (setList), the second the definition's id.
 	updatePeriodicSQL = `UPDATE job_periodics SET %s WHERE id = %s`
@@ -234,7 +235,7 @@ func scanPeriodicRow(scan func(dest ...any) error) (jobPeriodicRow, error) {
 	var r jobPeriodicRow
 	err := scan(&r.ID, &r.Slug, &r.Kind, &r.ArgsTemplate, &r.Queue, &r.CronExpr, &r.IntervalSeconds, &r.NextRunAt,
 		&r.LastEnqueuedAt, &r.IsActive, &r.Source, &r.PausedAt, &r.PausedByType, &r.PausedByID, &r.PausedReason,
-		&r.RecentJobs, &r.CreatedAt, &r.UpdatedAt)
+		&r.RecentJobs, &r.CreatedAt, &r.UpdatedAt, &r.OverlapPolicy, &r.CatchUpPolicy, &r.MaxCatchUp)
 	return r, err
 }
 
@@ -350,7 +351,7 @@ func insertPeriodicRow(ctx context.Context, ex Executor, row jobPeriodicRow) (jo
 	n, err := ex.Exec(ctx, insertPeriodicSQL,
 		row.ID, row.Slug, row.Kind, jsonOrNull(row.ArgsTemplate), row.Queue, row.CronExpr, row.IntervalSeconds,
 		row.NextRunAt, row.LastEnqueuedAt, active, row.Source, row.PausedAt, row.PausedByType, row.PausedByID,
-		row.PausedReason, row.CreatedAt, row.UpdatedAt)
+		row.PausedReason, row.CreatedAt, row.UpdatedAt, row.OverlapPolicy, row.CatchUpPolicy, row.MaxCatchUp)
 	switch {
 	case err != nil:
 		return jobPeriodicRow{}, false, err

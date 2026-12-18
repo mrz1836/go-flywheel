@@ -71,10 +71,11 @@ func newPeriodicRow(ctx context.Context, p jobPeriodicRow) jobPeriodicRow {
 
 // checkPeriodicRow returns p checked and defaulted for a write of the whole
 // row: it requires the slug, the kind, and next_run_at, and exactly one of a
-// cron expression or an interval; defaults the queue to "periodic" and the
-// args template to an empty object; and stamps UpdatedAt with the context
-// clock's now, in the clock's zone. A row it refuses fails with a
-// *ValidationError naming the field, and is returned unchanged.
+// cron expression or an interval; defaults the queue to "periodic", the args
+// template to an empty object, and an empty overlap or catch-up policy to the
+// column's default; and stamps UpdatedAt with the context clock's now, in the
+// clock's zone. A row it refuses fails with a *ValidationError naming the
+// field, and is returned unchanged.
 func checkPeriodicRow(ctx context.Context, p jobPeriodicRow) (jobPeriodicRow, error) {
 	if p.Slug == "" {
 		return p, newValidationError("slug", "is required")
@@ -97,6 +98,12 @@ func checkPeriodicRow(ctx context.Context, p jobPeriodicRow) (jobPeriodicRow, er
 	}
 	if len(p.ArgsTemplate) == 0 {
 		p.ArgsTemplate = jsonText("{}")
+	}
+	if p.OverlapPolicy == "" {
+		p.OverlapPolicy = "allow"
+	}
+	if p.CatchUpPolicy == "" {
+		p.CatchUpPolicy = "missed"
 	}
 	p.UpdatedAt = processNow(ctx)
 	return p, nil
