@@ -179,6 +179,30 @@ takeover happens against how often those statements run, and the leader's tolera
 
 <br>
 
+## Periodic catch-up
+
+No benchmark: a fire's cost is one insert per bucket it enqueues, and the buckets are found by arithmetic
+(a cron by stepping through its matches), never by listing a whole missed history. What there is to tune
+is how many missed buckets one fire enqueues after downtime, and how late a `CatchUpNone` bucket may be.
+
+- **`SchedulerConfig.BackfillCap` (10): the fallback for `MaxCatchUp`.** A definition with
+  `CatchUpMissed` (the default) and `MaxCatchUp` zero enqueues at most this many of its most recent
+  missed buckets in one fire, each due at its own time; the older ones are dropped. It applies to every
+  such definition the scheduler fires. Zero or negative selects 10.
+- **`PeriodicSpec.MaxCatchUp` (0, up to 1,000): one definition's own cap.** Set it on a definition whose
+  missed buckets each matter, to cover the longest outage you expect: an hourly rollup that must survive
+  a day down needs 24. Every replayed bucket is a job that runs at once, so a large cap is also a burst on
+  the definition's queue. 1,000 is the ceiling, so one fire's work stays bounded whatever a row says.
+  `CatchUpLatest` and `CatchUpNone` fire one bucket at most and take no cap.
+- **The `CatchUpNone` grace (no setting).** A bucket fires only within the longest of one minute, twice
+  `TickInterval`, and, with the election on, `LeaderLease + LeaderPollInterval` of its due time: one
+  minute at the defaults. The grace grows with the settings that delay a tick, so a restart or a takeover
+  does not drop a fire that was on time; raising `LeaderLease` or `TickInterval` raises it with them.
+  For a definition whose interval is shorter than the grace, every bucket is within it, so `CatchUpNone`
+  fires the newest bucket, as `CatchUpLatest` does.
+
+<br>
+
 ## Enqueue batch size
 
 `InsertMany` writes N jobs in bounded, dialect-aware chunks — one multi-row `INSERT` per chunk — where

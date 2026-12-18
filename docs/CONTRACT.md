@@ -106,6 +106,15 @@ with a holder that committed after your transaction took its snapshot surfaces a
 serialization failure (SQLSTATE 40001), which such a caller already has to retry; the retried
 transaction sees the holder and gets the `*AlreadyEnqueuedError`. See [`COOKBOOK.md`](COOKBOOK.md).
 
+**A periodic schedule with `OverlapSkip` has at most one live fire.** Each of its fires carries the unique
+active key `flywheel:periodic:` plus its slug, beside the bucket's unique key, so the database's unique index
+refuses a second fire while one is available, scheduled, running, retryable or paused: across any number of
+Schedulers ticking the schedule at once, with or without the election, and against a manual run, since
+`TriggerPeriodic` carries the key too. A bucket refused this way is skipped, never queued for later. What the
+key does not cover: fires enqueued before the schedule switched to `OverlapSkip` carry no key, the follow-ups
+and barrier continuations a fire's job enqueues carry none, and a job a host enqueues with the reserved key
+holds the schedule as a fire would. See [Overlap and catch-up](../README.md#overlap-and-catch-up).
+
 <br>
 
 ## What is not guaranteed
@@ -217,7 +226,8 @@ The guarantees, and what each rests on:
   begun with `_txlock=immediate` holds the file's write lock, so a takeover waits for it; a leader frozen
   inside one holds that lock until it wakes.
 - **What stays unfenced is idempotent.** Writes outside a transaction carry no fence: a fire's job
-  insert collides on its bucket's unique key, a fire's cursor-only advance writes what a duplicate would,
+  insert collides on its bucket's unique key, and, with `OverlapSkip`, on the schedule's active key while a
+  fire is live, so a deposed leader's fire can't make a second; a fire's cursor-only advance writes what a duplicate would,
   the reconcile's inserts do nothing when the slug exists, and the rollup's range prune and the node prune
   delete by predicate.
 - **A clean shutdown hands over at once.** A Scheduler whose `Run` returns while it leads gives the lease
