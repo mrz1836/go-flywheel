@@ -159,6 +159,13 @@ func ResumePeriodic(ctx context.Context, db Executor, slug string) error {
 // manual run is how an operator re-runs a fire the schedule missed or skipped —
 // and leaves its pause, its Active flag, and its next fire as they are.
 //
+// A definition with OverlapSkip is the exception to "no unique key": its run
+// carries the schedule's unique active key, as its fires do, so it is refused
+// while a fire, or an earlier run, is live, and holds the schedule's next
+// buckets while it is live itself. The refusal is an error wrapping an
+// *AlreadyEnqueuedError that names the live job (errors.Is with
+// ErrAlreadyEnqueued holds), and nothing is written.
+//
 // The insert goes through c, so c's ClientOpts apply: its Registry's Defaults
 // fill what the definition leaves unset, and its InsertHook sees the insert as
 // InsertSourcePeriodic, with the slug, as it sees the Scheduler's fires. In the
@@ -200,13 +207,26 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 		if err != nil {
 			return err
 		}
+		policy, err := policyOf(row)
+		if err != nil {
+			return err
+		}
 		// The job joins the definition's transaction.
-		jobID, collided, err := c.insert(ctx, row.Kind, payload, InsertOpts{Exec: ex, Queue: row.Queue, ScheduleAt: &now},
+		opts := InsertOpts{Exec: ex, Queue: row.Queue, ScheduleAt: &now}
+		if policy.overlap == OverlapSkip {
+			opts.UniqueActiveKey = periodicActiveKey(slug)
+		}
+		jobID, collided, err := c.insert(ctx, row.Kind, payload, opts,
 			insertOrigin{source: InsertSourcePeriodic, periodicSlug: slug})
 		if err != nil {
 			return err
 		}
-		if collided {
+		switch {
+		case collided && opts.UniqueActiveKey != "":
+			// A fire of the schedule is live. The refused insert left the
+			// transaction usable, so the holder is read on it.
+			return alreadyEnqueuedOn(ctx, ex, "", opts.UniqueActiveKey)
+		case collided:
 			return errors.New("the insert collided with a job already enqueued")
 		}
 		history, err := prependFires(row.RecentJobs, []periodicFireEntry{{JobID: jobID, FiredAt: now, Manual: true}})

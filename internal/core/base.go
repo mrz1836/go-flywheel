@@ -100,10 +100,10 @@ func checkPeriodicRow(ctx context.Context, p jobPeriodicRow) (jobPeriodicRow, er
 		p.ArgsTemplate = jsonText("{}")
 	}
 	if p.OverlapPolicy == "" {
-		p.OverlapPolicy = "allow"
+		p.OverlapPolicy = string(OverlapAllow)
 	}
 	if p.CatchUpPolicy == "" {
-		p.CatchUpPolicy = "missed"
+		p.CatchUpPolicy = string(CatchUpMissed)
 	}
 	p.UpdatedAt = processNow(ctx)
 	return p, nil

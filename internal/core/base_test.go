@@ -204,20 +204,20 @@ func TestCheckPeriodicRow(t *testing.T) {
 		assert.Empty(t, row.ID, "the id is the insert's to mint")
 		assert.Equal(t, defaultPeriodicQueue, row.Queue)
 		assert.JSONEq(t, "{}", string(row.ArgsTemplate))
-		assert.Equal(t, "allow", row.OverlapPolicy, "the column's default")
-		assert.Equal(t, "missed", row.CatchUpPolicy, "the column's default")
+		assert.Equal(t, string(OverlapAllow), row.OverlapPolicy, "the column's default")
+		assert.Equal(t, string(CatchUpMissed), row.CatchUpPolicy, "the column's default")
 		assert.Equal(t, now, row.UpdatedAt, "the clock's now, in its zone")
 		assert.True(t, row.CreatedAt.IsZero(), "created_at is the insert's")
 
 		given := valid
 		given.Queue, given.ArgsTemplate = "nightly", []byte(`{"a":1}`)
-		given.OverlapPolicy, given.CatchUpPolicy, given.MaxCatchUp = "skip", "latest", 4
+		given.OverlapPolicy, given.CatchUpPolicy, given.MaxCatchUp = string(OverlapSkip), string(CatchUpLatest), 4
 		row, err = checkPeriodicRow(ctx, given)
 		require.NoError(t, err)
 		assert.Equal(t, "nightly", row.Queue)
 		assert.JSONEq(t, `{"a":1}`, string(row.ArgsTemplate))
-		assert.Equal(t, "skip", row.OverlapPolicy, "a policy the row names is kept")
-		assert.Equal(t, "latest", row.CatchUpPolicy)
+		assert.Equal(t, string(OverlapSkip), row.OverlapPolicy, "a policy the row names is kept")
+		assert.Equal(t, string(CatchUpLatest), row.CatchUpPolicy)
 		assert.Equal(t, 4, row.MaxCatchUp)
 	})
 

@@ -289,6 +289,10 @@ func ExampleSchedulerConfig_periodics() {
 				Cron:         "0 2 * * *",
 				ArgsTemplate: []byte(`{"to":"ops@example.com","subject":"nightly report"}`),
 				Active:       true, // the zero value declares the schedule inactive
+				// After an outage, send the report only if 02:00 has barely
+				// passed, never one per night missed; and never two at once.
+				CatchUp: flywheel.CatchUpNone,
+				Overlap: flywheel.OverlapSkip,
 			}},
 			// How often a missing schedule is re-created. Zero selects one minute;
 			// a negative value turns it off, leaving only the apply on start.

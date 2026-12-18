@@ -103,6 +103,7 @@ type (
 	BulkResult            = core.BulkResult
 	BulkSkipReason        = core.BulkSkipReason
 	BulkSpec              = core.BulkSpec
+	CatchUpPolicy         = core.CatchUpPolicy
 	ChildOutput           = core.ChildOutput
 	ChildOutputsOpts      = core.ChildOutputsOpts
 	ClaimEvent            = core.ClaimEvent
@@ -189,6 +190,7 @@ type (
 	NodeStartsParams      = core.NodeStartsParams
 	Observer              = core.Observer
 	OutcomeCounts         = core.OutcomeCounts
+	OverlapPolicy         = core.OverlapPolicy
 	OverviewParams        = core.OverviewParams
 	PeriodicFire          = core.PeriodicFire
 	PeriodicSource        = core.PeriodicSource
@@ -295,6 +297,9 @@ const (
 	BulkSkipRunning          = core.BulkSkipRunning
 	BulkSkipState            = core.BulkSkipState
 	BulkSkipTerminal         = core.BulkSkipTerminal
+	CatchUpLatest            = core.CatchUpLatest
+	CatchUpMissed            = core.CatchUpMissed
+	CatchUpNone              = core.CatchUpNone
 	DefaultBulkMaxJobs       = core.DefaultBulkMaxJobs
 	DefaultCountCap          = core.DefaultCountCap
 	DefaultFeedSettle        = core.DefaultFeedSettle
@@ -348,6 +353,8 @@ const (
 	OutcomeStarted           = core.OutcomeStarted
 	OutcomeSuccess           = core.OutcomeSuccess
 	OutcomeTimeout           = core.OutcomeTimeout
+	OverlapAllow             = core.OverlapAllow
+	OverlapSkip              = core.OverlapSkip
 	PeriodicDeclared         = core.PeriodicDeclared
 	PeriodicHistorySize      = core.PeriodicHistorySize
 	PeriodicUpserted         = core.PeriodicUpserted

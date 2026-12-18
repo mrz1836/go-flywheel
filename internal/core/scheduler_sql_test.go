@@ -667,6 +667,21 @@ func schedulerStatementSuite(t *testing.T, open dbOpener) {
 	require.NoError(t, DeletePeriodic(at(4*time.Minute), db, slug))
 	assert.Equal(t, tx("SELECT", "DELETE", "INSERT"), log.take(), "DeletePeriodic")
 
+	require.NoError(t, DeletePeriodic(at(4*time.Minute), db, "count.r"))
+	skip := PeriodicSpec{Slug: "count.skip", Kind: "count.skip", Every: time.Minute, Active: true, Overlap: OverlapSkip}
+	require.NoError(t, UpsertPeriodic(at(4*time.Minute), db, skip))
+	_, err = s.Tick(at(5 * time.Minute))
+	require.NoError(t, err)
+	log.take()
+	_, err = s.Tick(at(6 * time.Minute))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"SELECT", "INSERT", "UPDATE"}, log.take(),
+		"a tick whose bucket meets a live fire of an OverlapSkip schedule: the cursor alone, with no read of the fire")
+	_, err = TriggerPeriodic(at(6*time.Minute), NewClient(db), skip.Slug)
+	require.ErrorIs(t, err, ErrAlreadyEnqueued)
+	assert.Equal(t, []string{"BEGIN", "SELECT", "INSERT", "SELECT", "ROLLBACK"}, log.take(),
+		"TriggerPeriodic refused by a live fire: the lock, the refused job, and the holder's read")
+
 	require.NoError(t, PublishKinds(at(0), db, catalogRegistry()))
 	assert.Equal(t, []string{"INSERT"}, log.take(), "PublishKinds: one statement for every kind")
 	_, err = ListKinds(at(0), db)
