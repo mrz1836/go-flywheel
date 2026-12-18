@@ -218,6 +218,10 @@ type leaderTerm struct {
 	ended    bool
 	stop     func() bool
 	deadline time.Time
+	// scopes holds the cancel function of each pass context begun in the term
+	// and not yet released (scope). end cancels every one before it returns, so
+	// a pass sees its term's end at once, not whenever a goroutine gets to it.
+	scopes map[*context.CancelFunc]struct{}
 }
 
 // termEnd names why a term ended.
@@ -267,9 +271,9 @@ func leaderFenceFrom(ctx context.Context) *leaderFence {
 }
 
 // check runs the fence check as tx's first statement: the lease is still the
-// term's holder's, under its fence, and unexpired. When it is not, the term
-// ends at once and check returns errNotLeader, so the pass writes nothing. A
-// failed read is returned as it is and ends nothing.
+// term's holder's, under its fence, and unexpired. When it is not, check returns
+// errNotLeader, so the pass writes nothing; the caller rolls tx back and then
+// ends the term (lose). A failed read is returned as it is and ends nothing.
 func (f *leaderFence) check(ctx context.Context, tx Executor) error {
 	c := dbClock{at: processNow(ctx).UTC(), server: f.server, postgres: f.postgres}
 	var (
@@ -289,14 +293,20 @@ func (f *leaderFence) check(ctx context.Context, tx Executor) error {
 	err := tx.QueryRow(ctx, query, a.vals...).Scan(dest...)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		if f.term != nil {
-			f.term.end(endFence)
-		}
 		return errNotLeader
 	case err != nil:
 		return fmt.Errorf("jobs: check the scheduler leader's fence: %w", err)
 	}
 	return nil
+}
+
+// lose ends the fence's term after a fence check found the lease gone: at once,
+// so the term's other passes stop too, and once, however many passes fail the
+// check.
+func (f *leaderFence) lose() {
+	if f.term != nil {
+		f.term.end(endFence)
+	}
 }
 
 // current returns the term the elector holds, or nil while it stands by.
@@ -307,19 +317,52 @@ func (e *elector) current() *leaderTerm {
 }
 
 // scope returns ctx as a pass of the elector's live term runs it: carrying the
-// term's fence and cancelled when the term ends, and the function that releases
-// it. It reports false while the elector stands by.
+// term's fence, and cancelled by the time the term's end returns, and the
+// function that releases it. It reports false while the elector stands by.
+//
+// The term cancels the scope itself as it ends (leaderTerm.end), rather than
+// leaving it to context.AfterFunc, whose function runs on a goroutine of its
+// own: a pass whose fence check has just failed, or whose term has just been
+// resigned, must find its context done when the call returns. The AfterFunc
+// stays for the one end the term does not see, Run's context ending first.
 func (e *elector) scope(ctx context.Context) (context.Context, func(), bool) {
 	t := e.current()
 	if t == nil || t.ctx.Err() != nil {
 		return ctx, func() {}, false
 	}
 	scoped, cancel := context.WithCancel(withLeaderFence(ctx, t.fence))
+	if !t.addScope(&cancel) {
+		cancel()
+		return ctx, func() {}, false
+	}
 	stop := context.AfterFunc(t.ctx, cancel)
 	return scoped, func() {
 		stop()
+		t.removeScope(&cancel)
 		cancel()
 	}, true
+}
+
+// addScope records cancel as a pass context of the term, and reports false,
+// recording nothing, when the term has already ended.
+func (t *leaderTerm) addScope(cancel *context.CancelFunc) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ended {
+		return false
+	}
+	if t.scopes == nil {
+		t.scopes = map[*context.CancelFunc]struct{}{}
+	}
+	t.scopes[cancel] = struct{}{}
+	return true
+}
+
+// removeScope forgets a pass context its pass released.
+func (t *leaderTerm) removeScope(cancel *context.CancelFunc) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.scopes, cancel)
 }
 
 // clock returns the clock the election's statements write now with: the
@@ -493,9 +536,10 @@ func (t *leaderTerm) extend(deadline time.Time) {
 	t.mu.Unlock()
 }
 
-// end ends the term, once: it disarms the deadline, cancels the term's context,
-// and so every pass begun in it, sends the elector back to standing by, and
-// logs why at warn, except on a resign, whose line resign writes.
+// end ends the term, once: it disarms the deadline, cancels the term's context
+// and every pass context begun in it before it returns, sends the elector back
+// to standing by, and logs why at warn, except on a resign, whose line resign
+// writes.
 func (t *leaderTerm) end(why termEnd) {
 	t.mu.Lock()
 	if t.ended {
@@ -506,8 +550,13 @@ func (t *leaderTerm) end(why termEnd) {
 	if t.stop != nil {
 		t.stop()
 	}
+	scopes := t.scopes
+	t.scopes = nil
 	t.mu.Unlock()
 	t.cancel()
+	for cancel := range scopes {
+		(*cancel)()
+	}
 	t.e.mu.Lock()
 	if t.e.term == t {
 		t.e.term = nil
