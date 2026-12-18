@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/robfig/cron/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -218,24 +219,42 @@ type catchUpCase struct {
 //
 //nolint:gochecknoglobals // shared table
 var catchUpCases = []catchUpCase{
-	{name: "missed replays every bucket up to BackfillCap", spec: PeriodicSpec{Every: time.Hour},
-		late: 10 * time.Minute, fired: []time.Duration{time.Hour, 2 * time.Hour, 3 * time.Hour, 4 * time.Hour, 5 * time.Hour}},
-	{name: "missed with MaxCatchUp 3 replays the newest three", spec: PeriodicSpec{Every: time.Hour, MaxCatchUp: 3},
-		late: 10 * time.Minute, fired: []time.Duration{3 * time.Hour, 4 * time.Hour, 5 * time.Hour}},
-	{name: "latest fires the newest bucket", spec: PeriodicSpec{Every: time.Hour, CatchUp: CatchUpLatest},
-		late: 10 * time.Minute, fired: []time.Duration{5 * time.Hour}},
-	{name: "none skips a bucket ten minutes late", spec: PeriodicSpec{Every: time.Hour, CatchUp: CatchUpNone},
-		late: 10 * time.Minute},
-	{name: "none fires a bucket thirty seconds late", spec: PeriodicSpec{Every: time.Hour, CatchUp: CatchUpNone},
-		late: 30 * time.Second, fired: []time.Duration{5 * time.Hour}},
-	{name: "a cron with MaxCatchUp 3", spec: PeriodicSpec{Cron: "0 * * * *", MaxCatchUp: 3},
-		late: 10 * time.Minute, fired: []time.Duration{3 * time.Hour, 4 * time.Hour, 5 * time.Hour}},
-	{name: "a cron, latest", spec: PeriodicSpec{Cron: "0 * * * *", CatchUp: CatchUpLatest},
-		late: 10 * time.Minute, fired: []time.Duration{5 * time.Hour}},
-	{name: "a cron, none, ten minutes late", spec: PeriodicSpec{Cron: "0 * * * *", CatchUp: CatchUpNone},
-		late: 10 * time.Minute},
-	{name: "a cron, none, thirty seconds late", spec: PeriodicSpec{Cron: "0 * * * *", CatchUp: CatchUpNone},
-		late: 30 * time.Second, fired: []time.Duration{5 * time.Hour}},
+	{
+		name: "missed replays every bucket up to BackfillCap", spec: PeriodicSpec{Every: time.Hour},
+		late: 10 * time.Minute, fired: []time.Duration{time.Hour, 2 * time.Hour, 3 * time.Hour, 4 * time.Hour, 5 * time.Hour},
+	},
+	{
+		name: "missed with MaxCatchUp 3 replays the newest three", spec: PeriodicSpec{Every: time.Hour, MaxCatchUp: 3},
+		late: 10 * time.Minute, fired: []time.Duration{3 * time.Hour, 4 * time.Hour, 5 * time.Hour},
+	},
+	{
+		name: "latest fires the newest bucket", spec: PeriodicSpec{Every: time.Hour, CatchUp: CatchUpLatest},
+		late: 10 * time.Minute, fired: []time.Duration{5 * time.Hour},
+	},
+	{
+		name: "none skips a bucket ten minutes late", spec: PeriodicSpec{Every: time.Hour, CatchUp: CatchUpNone},
+		late: 10 * time.Minute,
+	},
+	{
+		name: "none fires a bucket thirty seconds late", spec: PeriodicSpec{Every: time.Hour, CatchUp: CatchUpNone},
+		late: 30 * time.Second, fired: []time.Duration{5 * time.Hour},
+	},
+	{
+		name: "a cron with MaxCatchUp 3", spec: PeriodicSpec{Cron: "0 * * * *", MaxCatchUp: 3},
+		late: 10 * time.Minute, fired: []time.Duration{3 * time.Hour, 4 * time.Hour, 5 * time.Hour},
+	},
+	{
+		name: "a cron, latest", spec: PeriodicSpec{Cron: "0 * * * *", CatchUp: CatchUpLatest},
+		late: 10 * time.Minute, fired: []time.Duration{5 * time.Hour},
+	},
+	{
+		name: "a cron, none, ten minutes late", spec: PeriodicSpec{Cron: "0 * * * *", CatchUp: CatchUpNone},
+		late: 10 * time.Minute,
+	},
+	{
+		name: "a cron, none, thirty seconds late", spec: PeriodicSpec{Cron: "0 * * * *", CatchUp: CatchUpNone},
+		late: 30 * time.Second, fired: []time.Duration{5 * time.Hour},
+	},
 }
 
 // catchUpPoliciesSuite runs each catch-up case on a database of its own: the
@@ -295,8 +314,10 @@ func TestCatchUpGraceIsTheLongestOfItsParts(t *testing.T) {
 	}{
 		{name: "the defaults", want: time.Minute},
 		{name: "a long tick interval", cfg: SchedulerConfig{TickInterval: 45 * time.Second}, want: 90 * time.Second},
-		{name: "a long election", cfg: SchedulerConfig{LeaderLease: time.Minute, LeaderPollInterval: 10 * time.Second},
-			want: 70 * time.Second},
+		{
+			name: "a long election", cfg: SchedulerConfig{LeaderLease: time.Minute, LeaderPollInterval: 10 * time.Second},
+			want: 70 * time.Second,
+		},
 		{name: "a long lease with the election off", cfg: SchedulerConfig{
 			Election: ElectionOff, LeaderLease: time.Minute, LeaderPollInterval: 10 * time.Second,
 		}, want: time.Minute},
@@ -528,4 +549,94 @@ func TestCatchUpLimit(t *testing.T) {
 	} {
 		assert.Equal(t, tc.want, tc.policy.limit(10), tc.name)
 	}
+}
+
+// skipMissedFiresSuite proves SkipMissedFires moves an overdue schedule's
+// cursor to its first fire after now, on its own grid, enqueues nothing, and
+// records one entry under the actor with the cursor before and after; returns
+// a cursor already ahead and writes nothing; moves a paused cron and keeps its
+// pause; refuses an unknown slug and an actor the history can't record; and
+// writes nothing when the audit hook fails.
+func skipMissedFiresSuite(t *testing.T, db Executor) {
+	t.Helper()
+	t0 := periodicClock()
+	at := pauseClock(t0)
+	s := tickingScheduler(t, db)
+	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{
+		Slug: "digest", Kind: "test.digest", Every: time.Minute, Active: true,
+	}))
+
+	operator := Actor{Type: ActorUser, ID: "ops-3", Reason: "the outage backlog is stale", Source: "cli"}
+	next, err := SkipMissedFires(WithActor(at(5*time.Minute+30*time.Second), operator), db, "digest")
+	require.NoError(t, err)
+	assertSameInstant(t, t0.Add(6*time.Minute), next, "the first fire after now, on the schedule's grid")
+	row := mustPeriodic(t, db, "digest")
+	assertSameInstant(t, next, row.NextRunAt, "is the cursor")
+	assertSameInstant(t, t0.Add(5*time.Minute+30*time.Second), row.UpdatedAt, "updated_at is now")
+	assert.Zero(t, jobCount(t, db, "test.digest"), "nothing is enqueued")
+	entries := auditRows(t, db, "digest")
+	require.Len(t, entries, 1)
+	assert.Equal(t, string(AuditTargetPeriodic), entries[0].TargetType)
+	assert.Equal(t, string(AuditFiresSkipped), entries[0].Action)
+	assert.Equal(t, "ops-3", entries[0].ActorID)
+	assert.Equal(t, "the outage backlog is stale", entries[0].Reason)
+	assert.Equal(t, map[string]any{
+		"from": t0.Add(time.Minute).UTC().Format(time.RFC3339Nano),
+		"to":   t0.Add(6 * time.Minute).UTC().Format(time.RFC3339Nano),
+	}, auditDetails(t, entries[0]))
+	n, err := s.Tick(at(5*time.Minute + 30*time.Second))
+	require.NoError(t, err)
+	assert.Zero(t, n, "the missed fires are gone")
+	n, err = s.Tick(at(6 * time.Minute))
+	require.NoError(t, err)
+	assert.Equal(t, 1, n, "and the schedule fires at its next fire")
+
+	before := mustPeriodic(t, db, "digest")
+	next, err = SkipMissedFires(at(6*time.Minute+10*time.Second), db, "digest")
+	require.NoError(t, err)
+	assertSameInstant(t, t0.Add(7*time.Minute), next, "a cursor already ahead is returned")
+	assertSameInstant(t, before.UpdatedAt, mustPeriodic(t, db, "digest").UpdatedAt, "and nothing is written")
+	assert.Len(t, auditRows(t, db, "digest"), 1, "nor recorded")
+
+	const expr = "*/5 * * * *"
+	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: "paused", Kind: "test.paused", Cron: expr, Active: true}))
+	require.NoError(t, PausePeriodic(WithActor(at(time.Minute), scheduleOperator), db, "paused"))
+	next, err = SkipMissedFires(at(22*time.Minute), db, "paused")
+	require.NoError(t, err)
+	sched, err := cron.ParseStandard(expr)
+	require.NoError(t, err)
+	assertSameInstant(t, sched.Next(t0.Add(22*time.Minute)), next, "a cron takes its next match after now")
+	row = mustPeriodic(t, db, "paused")
+	assertSameInstant(t, next, row.NextRunAt, "the cursor of a paused schedule moves")
+	assert.NotNil(t, row.PausedAt, "and the pause holds")
+	assert.Equal(t, scheduleOperator.ID, row.PausedByID)
+	entries = auditRows(t, db, "paused")
+	require.Len(t, entries, 2, "the pause's entry, then the skip's")
+	assert.Equal(t, string(AuditFiresSkipped), entries[1].Action)
+	assert.Equal(t, string(ActorSystem), entries[1].ActorType, "a skip with no actor is the system's")
+	_, err = s.Tick(at(time.Hour))
+	require.NoError(t, err)
+	assert.Zero(t, jobCount(t, db, "test.paused"), "the paused schedule still does not fire")
+
+	_, err = SkipMissedFires(at(0), db, "ghost")
+	require.ErrorIs(t, err, ErrPeriodicNotFound)
+	for _, bad := range invalidActors() {
+		_, err = SkipMissedFires(WithActor(at(0), bad.actor), db, "digest")
+		assertRefusedActor(t, err, bad)
+	}
+	cursor := mustPeriodic(t, db, "digest").NextRunAt
+	hookErr := errors.New("host record failed")
+	_, err = SkipMissedFires(WithAuditHook(at(2*time.Hour), func(context.Context, Executor, []AuditEntry) error {
+		return hookErr
+	}), db, "digest")
+	require.ErrorIs(t, err, hookErr)
+	assert.Contains(t, err.Error(), `flywheel: skip missed fires "digest"`)
+	assertSameInstant(t, cursor, mustPeriodic(t, db, "digest").NextRunAt, "a failing hook moves nothing")
+	assert.Len(t, auditRows(t, db, "digest"), 1, "and records nothing")
+}
+
+// TestSkipMissedFires runs the skip on SQLite.
+func TestSkipMissedFires(t *testing.T) {
+	t.Parallel()
+	skipMissedFiresSuite(t, newDB(t))
 }

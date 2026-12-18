@@ -79,3 +79,11 @@ func TestPeriodicSpecValidatesPoliciesPostgres(t *testing.T) {
 	t.Parallel()
 	policyValidationSuite(t, NewPostgresIsolatedDB(t))
 }
+
+// TestSkipMissedFiresPostgres runs the skip on PostgreSQL, where the cursor and
+// the entry are written under the schedule's row lock, and timestamptz returns
+// the cursor in the session's zone.
+func TestSkipMissedFiresPostgres(t *testing.T) {
+	t.Parallel()
+	skipMissedFiresSuite(t, NewPostgresIsolatedDB(t))
+}

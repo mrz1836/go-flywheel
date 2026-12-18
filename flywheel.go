@@ -271,6 +271,7 @@ const (
 	AuditDeactivated         = core.AuditDeactivated
 	AuditDeleted             = core.AuditDeleted
 	AuditDrainRequested      = core.AuditDrainRequested
+	AuditFiresSkipped        = core.AuditFiresSkipped
 	AuditLimitsSet           = core.AuditLimitsSet
 	AuditNewest              = core.AuditNewest
 	AuditOldest              = core.AuditOldest
@@ -911,6 +912,10 @@ func SetPeriodicActive(ctx context.Context, db Executor, slug string, active boo
 
 func SetQueueConcurrency(ctx context.Context, db Executor, queue string, n *int) error {
 	return core.SetQueueConcurrency(ctx, db, queue, n)
+}
+
+func SkipMissedFires(ctx context.Context, db Executor, slug string) (time.Time, error) {
+	return core.SkipMissedFires(ctx, db, slug)
 }
 
 func SlowRuns(ctx context.Context, db Executor, p SlowRunsParams) ([]JobRunView, error) {

@@ -681,6 +681,12 @@ func schedulerStatementSuite(t *testing.T, open dbOpener) {
 	require.ErrorIs(t, err, ErrAlreadyEnqueued)
 	assert.Equal(t, []string{"BEGIN", "SELECT", "INSERT", "SELECT", "ROLLBACK"}, log.take(),
 		"TriggerPeriodic refused by a live fire: the lock, the refused job, and the holder's read")
+	_, err = SkipMissedFires(at(9*time.Minute), db, skip.Slug)
+	require.NoError(t, err)
+	assert.Equal(t, tx("SELECT", "UPDATE", "INSERT"), log.take(), "SkipMissedFires: the lock, the cursor and the entry")
+	_, err = SkipMissedFires(at(9*time.Minute), db, skip.Slug)
+	require.NoError(t, err)
+	assert.Equal(t, tx("SELECT"), log.take(), "SkipMissedFires with nothing to skip")
 
 	require.NoError(t, PublishKinds(at(0), db, catalogRegistry()))
 	assert.Equal(t, []string{"INSERT"}, log.take(), "PublishKinds: one statement for every kind")
