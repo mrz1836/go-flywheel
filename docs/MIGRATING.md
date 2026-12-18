@@ -17,6 +17,7 @@ hold, and pass that.** Nothing about what a job is, how it runs or what the sche
 - [What changed](#what-changed)
 - [Getting an executor](#getting-an-executor)
 - [Transactions](#transactions)
+- [A GORM application](#a-gorm-application)
 - [Tests (`flywheeltest`)](#tests-flywheeltest)
 - [Schema tools](#schema-tools)
 - [Audit hooks](#audit-hooks)
@@ -122,7 +123,8 @@ db := flywheel.WrapSQL(sqlDB)
 Inside a GORM transaction, wrap the transaction's connection, `flywheel.WrapSQL(tx.Statement.ConnPool)`,
 adding `flywheel.WithDialect(flywheel.DialectSQLite)` on SQLite: the call joins the transaction, and a call
 that needs a transaction of its own opens a savepoint in it. A handle opened with `PrepareStmt` wraps its
-pool in a GORM type of its own, so take the pool from `gdb.DB()`, never from `gdb.Statement.ConnPool`.
+pool in a GORM type of its own, so take the pool from `gdb.DB()`, never from `gdb.Statement.ConnPool`, or
+begin through that type to keep it ([A GORM application](#a-gorm-application)).
 [Using a GORM handle](DATABASE.md#using-a-gorm-handle) has the whole recipe, and what GORM's logger,
 callbacks, `TranslateError`, `NowFunc` and plugins no longer see.
 
@@ -186,6 +188,114 @@ roll it back: on PostgreSQL the failed statement has already aborted it.
 
 <br>
 
+## A GORM application
+
+An application that keeps GORM for its own models hands go-flywheel both kinds of handle: its pool, and the
+transactions its own code opens. Write one helper that turns either into an executor, and call it everywhere a
+`*gorm.DB` used to go. Build the pool's executor once, where something long-lived is built (the client, a
+runner, the scheduler, the limiter), and wrap a transaction at the call that holds it.
+
+```go
+// jobsExecutor returns go-flywheel's executor over gdb: its pool, or the
+// transaction gdb is in, in the dialect GORM speaks. A nil gdb is a nil
+// executor, as InsertOpts.Tx: nil meant the client's own pool.
+func jobsExecutor(gdb *gorm.DB) flywheel.Executor {
+    if gdb == nil {
+        return nil
+    }
+    dialect := flywheel.DialectPostgres
+    if gdb.Dialector.Name() == "sqlite" {
+        dialect = flywheel.DialectSQLite
+    }
+    switch gdb.Statement.ConnPool.(type) {
+    case *sql.DB, gorm.ConnPoolBeginner:
+        return &gormPool{gdb: gdb, dialect: dialect}
+    default: // a transaction: statements join it, and it never begins one
+        return flywheel.WrapSQL(gdb.Statement.ConnPool, flywheel.WithDialect(dialect))
+    }
+}
+
+// gormPool runs each statement on gdb's pool as it is then, and begins
+// through the wrapper GORM may hold the pool behind.
+type gormPool struct {
+    gdb     *gorm.DB
+    dialect flywheel.Dialect
+}
+
+func (p *gormPool) conn() flywheel.Executor {
+    return flywheel.WrapSQL(p.gdb.Statement.ConnPool, flywheel.WithDialect(p.dialect))
+}
+
+func (p *gormPool) Exec(ctx context.Context, q string, args ...any) (int64, error) {
+    return p.conn().Exec(ctx, q, args...)
+}
+
+func (p *gormPool) Query(ctx context.Context, q string, args ...any) (flywheel.Rows, error) {
+    return p.conn().Query(ctx, q, args...)
+}
+
+func (p *gormPool) QueryRow(ctx context.Context, q string, args ...any) flywheel.Row {
+    return p.conn().QueryRow(ctx, q, args...)
+}
+
+func (p *gormPool) Dialect() flywheel.Dialect { return p.dialect }
+
+func (p *gormPool) Begin(ctx context.Context) (flywheel.TxExecutor, error) {
+    var (
+        conn gorm.ConnPool
+        err  error
+    )
+    switch pool := p.gdb.Statement.ConnPool.(type) {
+    case *sql.DB:
+        conn, err = pool.BeginTx(ctx, nil)
+    case gorm.ConnPoolBeginner: // a PrepareStmt pool, a statement recorder
+        conn, err = pool.BeginTx(ctx, nil)
+    default:
+        return nil, fmt.Errorf("jobs: %T can't begin a transaction", pool)
+    }
+    if err != nil {
+        return nil, err
+    }
+    tx, ok := conn.(gorm.TxCommitter)
+    if !ok {
+        return nil, fmt.Errorf("jobs: %T can't commit", conn)
+    }
+    return &gormTx{Executor: flywheel.WrapSQL(conn, flywheel.WithDialect(p.dialect)), tx: tx, dialect: p.dialect}, nil
+}
+
+type gormTx struct {
+    flywheel.Executor
+    tx      gorm.TxCommitter
+    dialect flywheel.Dialect
+}
+
+func (t *gormTx) Dialect() flywheel.Dialect      { return t.dialect }
+func (t *gormTx) Commit(context.Context) error   { return t.tx.Commit() }
+func (t *gormTx) Rollback(context.Context) error { return t.tx.Rollback() }
+```
+
+What each part is for:
+
+- **The dialect comes from GORM.** A `*sql.Tx` can't name its driver, and an executor without a dialect is
+  taken for PostgreSQL. An application that runs SQLite anywhere, its unit tests included, reads the dialect
+  from the handle, for a pool and a transaction alike.
+- **A nil handle stays nil.** Code that looked a transaction up on its context and passed it as
+  `InsertOpts.Tx` passed nil when there was none, meaning "the client's own pool". `Exec` has to stay nil then:
+  wrapping a nil handle would fail, or hand `Exec` an executor over nothing.
+- **A pool GORM wraps keeps its wrapper.** With `PrepareStmt`, or behind a statement recorder a test put in
+  front of the pool, `gdb.Statement.ConnPool` is a GORM type rather than a `*sql.DB`. `WrapSQL` runs
+  statements through it but can't begin a transaction on it, so a runner refuses it. `gdb.DB()` returns the
+  `*sql.DB` underneath, which begins, but goes around the wrapper. Beginning through `gorm.ConnPoolBeginner`
+  keeps it.
+- **The pool is read at each statement.** `WrapSQL` takes its connection once, when it wraps. GORM reads
+  `gdb.Statement.ConnPool` at every statement, and so did go-flywheel through a `*gorm.DB`, so a wrapper a test
+  put in front of the pool after building its services saw the runtime's statements too. Reading the pool at
+  each statement keeps that.
+- **Not a `ConnPinner`.** If `Migrate` builds go-flywheel's tables, run it on `flywheel.WrapSQL(sqlDB)`, with
+  `sqlDB, _ := gdb.DB()`, so it holds its PostgreSQL lock on one connection.
+
+<br>
+
 ## Tests (`flywheeltest`)
 
 `flywheeltest`'s database helpers return the executor the runtime takes, and its job helpers take one:
@@ -213,6 +323,23 @@ A test that seeded or asserted through GORM's builder writes the SQL instead, wi
 on both dialects: `WrapSQL` rewrites them for SQLite. A slice GORM expanded into a list (`IN ?`) takes one
 placeholder per element, or, on a pgx pool, `= ANY($1)` with the slice bound once.
 
+**In a GORM application's own tests,** three things change without a compile error:
+
+- **GORM's callbacks don't see the runtime's statements.** A test that held, failed or counted one of
+  go-flywheel's statements through a callback (`gdb.Callback().Query().Register(…)`) stops doing it, and one
+  that asserts an upper bound can pass with nothing counted. Put a wrapper in front of the pool instead: a
+  `gorm.ConnPool` set as `gdb.Statement.ConnPool`, whose `ExecContext`, `QueryContext` and `QueryRowContext`
+  run your hook, and whose `BeginTx` returns a transaction that does the same. An executor built as in
+  [A GORM application](#a-gorm-application) sends every statement through it, from services built before the
+  wrapper too.
+- **Constructors check the executor.** A runner, a scheduler, a node and the database limiter refuse a nil
+  executor and one that can't begin, so a test that built one on a handle it never opened (a zero
+  `gorm.DB`) needs a pool that connects to nothing until a statement runs: `sql.Open` makes no connection, and
+  `gorm.Config{DisableAutomaticPing: true}` keeps `gorm.Open` from making one.
+- **`flywheeltest.NewDB` isn't a GORM handle.** A test that used it as its own GORM handle too opens GORM on
+  the same database, with `flywheeltest.NewSQLDB(t)` as the dialector's existing connection, or keeps its own
+  GORM test database and wraps it.
+
 <br>
 
 ## Schema tools
@@ -230,6 +357,13 @@ of numbered SQL files per dialect:
 [The schema in SQL files](DATABASE.md#the-schema-in-sql-files) and
 [Adopting an existing database](DATABASE.md#adopting-an-existing-database) cover a database `AutoMigrate`
 created.
+
+**A schema your own tool owns needs the second file.** The release that takes the executor also adds
+`0002_leader_election.sql`, the `job_leaders` table the Schedulers elect their leader through. If your
+migration tool owns go-flywheel's tables ([a host-owned install](INTEGRATING.md#host-owned-install-your-migration-tool)),
+add the file before the release runs: a Scheduler with the election on refuses to start without the table,
+with `ErrSchemaOutdated`, and `ListNodes` reads it even with the election off. `InspectSchema` reports it
+missing until then.
 
 <br>
 
@@ -254,6 +388,18 @@ err := flywheel.CancelJob(ctx, db, jobID) // the hook's row commits with the can
 
 Called inside your own transaction, the control's transaction is a savepoint in yours, so the hook may
 also write through the transaction you hold.
+
+**A hook that wrote through GORM.** An executor can't be turned back into a GORM handle, so a hook that
+wrote through code bound to the `*gorm.DB` it was handed (a repository, a model's hooks) takes one of two
+ways:
+
+- **Run the control inside a GORM transaction of your own**, on that transaction's executor, and let the hook
+  write through your transaction, from `ctx` or a closure. The control's transaction is a savepoint in yours,
+  so the change, its history entry and your row still commit or roll back together. A control that takes a
+  client (`TriggerPeriodic`) takes one built on your transaction's executor.
+- **Write the row with `tx.Exec`**, as above. This is the way for a batched control on a pool (`BulkJobs`,
+  `CancelByParent` and the other `…ByParent` controls): each batch commits on its own, with whatever its
+  hook wrote, and running the control inside your transaction would make every batch wait for yours.
 
 <br>
 
@@ -331,22 +477,32 @@ GORM's, whether or not `TranslateError` is on. A unique violation is PostgreSQL'
 
 ## Upgrade checklist
 
-1. **Bump go-flywheel** and build: the compiler names every call site that took a `*gorm.DB`.
-2. **Build one executor per pool at start:** `pgxexec.Wrap(pool)`, `flywheel.WrapSQL(sqlDB)`, or
-   `flywheel.WrapSQL(sqlDB)` with `sqlDB, _ := gdb.DB()` for a GORM application. Pass it wherever the
-   handle went.
-3. **Give runners, schedulers, nodes and the database limiter the pool,** never a transaction.
-4. **Move transactional writes to `Exec`:** `InsertOpts.Tx` and `BatchOpts.Tx` become `InsertOpts.Exec`
+1. **Move what doesn't need the bump first.** v0.45.0 already has `WrapSQL`, `WithDialect`,
+   `InsertOpts.Exec` and `RunSeed.Exec`, so your helper, your transactional inserts on `Exec`, and an audit
+   hook reworked off GORM ([Audit hooks](#audit-hooks)) can each land with their tests green before the bump.
+   The bump is then only what the compiler names, which matters when a commit hook type-checks every commit.
+2. **Bump go-flywheel** and build: the compiler names every call site that took a `*gorm.DB`. `go build` and
+   `go vet` check a package only once everything it imports compiles, so a first build shows a fraction of
+   them; a type check from source, with `golang.org/x/tools/go/packages` in `LoadAllSyntax` mode, reports
+   every package's at once.
+3. **Build one executor per pool at start:** `pgxexec.Wrap(pool)`, `flywheel.WrapSQL(sqlDB)`, or, for a GORM
+   application, `flywheel.WrapSQL(sqlDB)` with `sqlDB, _ := gdb.DB()`, or [one helper](#a-gorm-application)
+   for its pool and its transactions. Pass it wherever the handle went.
+4. **Give runners, schedulers, nodes and the database limiter the pool,** never a transaction.
+5. **Move transactional writes to `Exec`:** `InsertOpts.Tx` and `BatchOpts.Tx` become `InsertOpts.Exec`
    and `BatchOpts.Exec` with your transaction wrapped; `RunSeed.Tx` and `RunSeed.Exec` become `SeedRun`'s
-   `db` argument.
-5. **Replace the removed APIs:** `Client.WriteDB()` with the executor you hold, `Models()` and
+   `db` argument. A transaction that may be nil, meaning the client's own pool, stays a nil `Exec`.
+6. **Replace the removed APIs:** `Client.WriteDB()` with the executor you hold, `Models()` and
    `AutoMigrate` with `Migrate` or the schema files, `ListActiveByKind` with `InsertOpts.UniqueActiveKey`.
-6. **Change the audit hook's** second parameter to `flywheel.Executor`, and a custom `Driver`'s
-   `InsertChild` to take one.
-7. **Put the clock and request id on `ctx`,** not on a GORM handle.
-8. **Match errors** with go-flywheel's sentinels or the driver's codes, not `models.ErrDuplicateKey` or
-   GORM's errors.
-9. **Move tests onto `flywheeltest`'s executors,** and write seeds and assertions as SQL with `$n`
-   placeholders.
-10. **Trace statements at the driver** if you relied on GORM's logger to see go-flywheel's.
-11. **Run `go mod tidy`:** GORM leaves your module graph unless your own code imports it.
+7. **Add `0002_leader_election.sql`** to your own migrations if your tool owns go-flywheel's tables, before
+   the release runs ([Schema tools](#schema-tools)). `Migrate` applies it on its own.
+8. **Change the audit hook's** second parameter to `flywheel.Executor`, and a custom `Driver`'s
+   `InsertChild` to take one. A hook that wrote through GORM writes through your own transaction or with
+   `tx.Exec` instead ([Audit hooks](#audit-hooks)).
+9. **Put the clock and request id on `ctx`,** not on a GORM handle.
+10. **Match errors** with go-flywheel's sentinels or the driver's codes, not `models.ErrDuplicateKey` or
+    GORM's errors.
+11. **Move tests onto `flywheeltest`'s executors,** write seeds and assertions as SQL with `$n`
+    placeholders, and hook the pool rather than GORM's callbacks ([Tests](#tests-flywheeltest)).
+12. **Trace statements at the driver** if you relied on GORM's logger to see go-flywheel's.
+13. **Run `go mod tidy`:** GORM leaves your module graph unless your own code imports it.
