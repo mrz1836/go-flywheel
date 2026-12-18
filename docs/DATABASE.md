@@ -689,7 +689,8 @@ err = gdb.Transaction(func(tx *gorm.DB) error {
 })
 ```
 
-A handle opened with `PrepareStmt` wraps its pool in a GORM type of its own: take the pool from `gdb.DB()`. On
+A handle opened with `PrepareStmt` wraps its pool in a GORM type of its own: take the pool from `gdb.DB()`, or
+begin through that type to keep it ([one helper for a GORM application](MIGRATING.md#a-gorm-application)). On
 SQLite, the pool is the one GORM's dialector opened, with its DSN, so `_txlock=immediate` in that DSN still
 takes the write lock at each `BEGIN` the core sends.
 
@@ -699,7 +700,8 @@ through GORM, and GORM begins none of their transactions. So nothing set on the 
 
 - **The logger, callbacks and plugins** see none of the statements. To trace them, use a driver-level tracer
   (pgx's `QueryTracer` sees every statement, GORM's PostgreSQL driver included), and go-flywheel's observers
-  or `flywheelotel` for jobs.
+  or `flywheelotel` for jobs. A test that held or counted the runtime's statements through a callback puts a
+  wrapper in front of the pool instead ([Tests](MIGRATING.md#tests-flywheeltest)).
 - **A plugin that routes reads to a replica routes nothing.** A read goes to the executor you pass it: to read
   from a replica, wrap a pool opened on the replica and pass that. Keep `WaitForJob` and every write on the
   primary.
