@@ -51,3 +51,12 @@ func TestHostOwnedUpgradeFromThePreviousReleasePostgres(t *testing.T) {
 		return InstallIndexesWithOptions(context.Background(), db, IndexOpts{Concurrently: true, LockTimeout: 5 * time.Second})
 	})
 }
+
+// TestMigrateUpgradesThePolicyColumnsPostgres is the library-owned upgrade from
+// the previous release's schema version, run with the live-database options.
+func TestMigrateUpgradesThePolicyColumnsPostgres(t *testing.T) {
+	t.Parallel()
+	policyUpgradeSuite(t, newBarePostgres(t), func(db Executor) error {
+		return MigrateWithOptions(db, MigrateOpts{Concurrently: true, LockTimeout: 5 * time.Second})
+	})
+}

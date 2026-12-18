@@ -68,6 +68,10 @@ type Scheduler struct {
 	// elector holds this Scheduler's part in the leader election (election.go);
 	// nil with ElectionOff, when every activity runs on every Scheduler.
 	elector *elector
+
+	// catchUpGrace is how late a CatchUpNone bucket may be and still fire
+	// (configureCatchUpGrace).
+	catchUpGrace time.Duration
 }
 
 // SchedulerConfig configures a Scheduler. DB, Client, and Driver are required;
@@ -109,8 +113,11 @@ type SchedulerConfig struct {
 	// recorder accumulates every series — a MetricsObserver here is what records
 	// flywheel_sweep_duration_seconds.
 	Observer Observer
-	// BackfillCap bounds how many missed buckets a single due definition
-	// enqueues on catch-up. Optional; defaults to 10.
+	// BackfillCap bounds how many missed buckets a due definition with
+	// CatchUpMissed enqueues at once when its PeriodicSpec.MaxCatchUp is zero:
+	// the most recent ones, each due at its own time. Optional; zero or
+	// negative selects 10. A definition's MaxCatchUp overrides it, and
+	// CatchUpLatest and CatchUpNone fire one bucket at most.
 	BackfillCap int
 	// TickInterval is the cadence at which due periodic definitions are checked.
 	// Optional; defaults to one second.
@@ -474,6 +481,7 @@ func NewSchedulerWithConfig(cfg SchedulerConfig) (*Scheduler, error) {
 	if err := s.configureElection(cfg); err != nil {
 		return nil, err
 	}
+	s.configureCatchUpGrace()
 	return s, nil
 }
 
@@ -888,6 +896,13 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 // now(), unless the context carries a clock (clock.WithClock), and on SQLite
 // the process's clock.
 //
+// Each definition's policies decide which of its due buckets enqueue: its
+// catch-up policy which missed buckets it fires, and its overlap policy
+// whether a bucket fires while an earlier fire is live (see
+// PeriodicSpec.CatchUp and Overlap). A bucket a policy skips moves the cursor
+// past it like one that fired, is not remembered in the definition's history,
+// and is logged at debug ("jobs: periodic fire skipped").
+//
 // Tick fires whether or not this Scheduler leads: the election gates only the
 // activities Run drives, so a host or a test that ticks by hand keeps doing
 // so. Each fire is idempotent on its bucket's unique key, so a Tick beside the
@@ -1017,28 +1032,51 @@ func (s *Scheduler) prunedOnItsCeiling(n int64) bool {
 	return maxBatches > 0 && n == int64(maxBatches)*int64(s.retentionOpts.batchSize())
 }
 
-// fire enqueues one job per missed bucket of def (capped at backfillCap),
-// advances the definition's next_run_at past now, and records each bucket that
-// enqueued in the definition's history. A tick whose buckets all collided
-// advances the cursor alone, with one update.
+// fire enqueues one job per due bucket of def its policies keep, advances the
+// definition's next_run_at past now, and records each bucket that enqueued in
+// the definition's history. A tick whose buckets all collided, or were all
+// skipped, advances the cursor alone, with one update.
+//
+// The catch-up policy picks the buckets, from the most recent missed ones,
+// which the bucket arithmetic finds without listing the rest: CatchUpMissed
+// keeps up to MaxCatchUp, or backfillCap; CatchUpLatest keeps the newest; and
+// CatchUpNone keeps the newest only while it is within catchUpGrace of now, and
+// skips it otherwise. Under OverlapSkip each fire carries the schedule's active
+// key, so a bucket that meets a live fire collides like a bucket already
+// enqueued and is skipped. Each skipped bucket is logged at debug ("jobs:
+// periodic fire skipped"), with its slug, bucket, and reason; one beyond the
+// cap drops silently, as it always has. The insert reports a refusal, not
+// which key refused it, so under OverlapSkip a bucket a concurrent tick
+// already enqueued is logged as an overlap too.
+//
+// A row naming a policy this release does not know fails its fire with
+// errPeriodicUnknownPolicy and keeps its cursor, as one with no schedule does.
 //
 //nolint:gocognit,gocyclo // schedule selection plus a single enqueue loop
 func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time) (int, error) {
+	policy, err := policyOf(def)
+	if err != nil {
+		return 0, err
+	}
+	limit := policy.limit(s.backfillCap)
 	var (
 		buckets []time.Time
 		nextRun time.Time
 	)
 	switch {
 	case def.IntervalSeconds != nil && *def.IntervalSeconds > 0:
-		buckets, nextRun = intervalBuckets(def.NextRunAt, *def.IntervalSeconds, now, s.backfillCap)
+		buckets, nextRun = intervalBuckets(def.NextRunAt, *def.IntervalSeconds, now, limit)
 	case def.CronExpr != nil && *def.CronExpr != "":
-		var err error
-		buckets, nextRun, err = cronBuckets(*def.CronExpr, def.NextRunAt, now, s.backfillCap)
+		buckets, nextRun, err = cronBuckets(*def.CronExpr, def.NextRunAt, now, limit)
 		if err != nil {
 			return 0, err
 		}
 	default:
 		return 0, fmt.Errorf("%w: %q", errPeriodicNoSchedule, def.Slug)
+	}
+	if policy.catchUp == CatchUpNone && len(buckets) > 0 && now.Sub(buckets[len(buckets)-1]) > s.catchUpGrace {
+		s.logSkipped(ctx, def.Slug, buckets[len(buckets)-1], skipReasonCatchUp)
+		buckets = nil
 	}
 
 	var fires []periodicFireEntry
@@ -1047,8 +1085,11 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 		if err != nil {
 			return len(fires), err
 		}
-		if ok {
+		switch {
+		case ok:
 			fires = append(fires, periodicFireEntry{JobID: id, FiredAt: bucket})
+		case policy.overlap == OverlapSkip:
+			s.logSkipped(ctx, def.Slug, bucket, skipReasonOverlap)
 		}
 	}
 
@@ -1097,20 +1138,28 @@ func (s *Scheduler) advanceWithFires(
 // unique_key makes a redundant tick idempotent: a tick that fires twice — a
 // restart, a clock adjustment, a backfill overlapping the live schedule —
 // computes the same key for the same bucket, so the second insert collides and
-// is a successful no-op rather than a duplicate run. It inserts through the
-// Client's core rather than Enqueue, so a collision costs no read of the job
-// holding the key: a tick has no use for the holder's id.
+// is a successful no-op rather than a duplicate run. Under OverlapSkip the job
+// also carries the schedule's unique active key, so a bucket that comes due
+// while an earlier fire is live collides the same way, in the same statement.
+// It inserts through the Client's core rather than Enqueue, so a collision
+// costs no read of the job holding the key: a tick has no use for the holder's
+// id.
 func (s *Scheduler) enqueueBucket(ctx context.Context, def jobPeriodicRow, bucket time.Time) (string, bool, error) {
 	payload := []byte(def.ArgsTemplate)
 	if len(payload) == 0 {
 		payload = []byte("{}")
 	}
 	scheduleAt := bucket
-	id, collided, err := s.client.insert(ctx, def.Kind, payload, InsertOpts{
+	opts := InsertOpts{
 		Queue:      def.Queue,
 		UniqueKey:  fmt.Sprintf("%s@%d", def.Slug, bucket.Unix()),
 		ScheduleAt: &scheduleAt,
-	}, insertOrigin{source: InsertSourcePeriodic, periodicSlug: def.Slug})
+	}
+	if OverlapPolicy(def.OverlapPolicy) == OverlapSkip {
+		opts.UniqueActiveKey = periodicActiveKey(def.Slug)
+	}
+	id, collided, err := s.client.insert(ctx, def.Kind, payload, opts,
+		insertOrigin{source: InsertSourcePeriodic, periodicSlug: def.Slug})
 	if err != nil {
 		return "", false, fmt.Errorf("jobs: enqueue periodic job: %w", err)
 	}

@@ -109,6 +109,12 @@ jobs)`, it re-runs on every enqueue, and — worse than slow — it has a race: 
 both find nothing, and both enqueue. `UniqueActiveKey` has none of those problems; the collision is
 resolved atomically by the database.
 
+**Keys that start with `flywheel:periodic:` are reserved.** A periodic schedule with `OverlapSkip` gives
+each fire the key `flywheel:periodic:` plus its slug, so the schedule never has two live fires
+([Overlap and catch-up](../README.md#overlap-and-catch-up)). Nothing refuses such a key on your own insert, but a job that carries one holds
+that schedule's fires back while it is live, exactly as a live fire does. Pick any other prefix for your
+own subjects.
+
 **Re-running finished jobs keeps the one-live-job guarantee.** A forced `RetryJobWithOptions` on a
 terminal job whose key a newer live job holds returns an `*AlreadyEnqueuedError` naming that job. A
 `Replay` or `ReplayByParent` never puts a job live while another job holds its key: of the replayed jobs
@@ -298,7 +304,8 @@ func (w *ChargeWorker) Work(ctx context.Context, job *flywheel.Job[ChargeArgs]) 
 | You want | Key | Collides with | Frees when | Re-enqueuable? |
 |---|---|---|---|---|
 | At most once | `UniqueKey` | any job that bears the key, terminal or not | only when retention deletes that job | No while its row exists — replay the row instead |
-| At most one active per subject | `UniqueActiveKey` | a still-live job with the key | the job reaches a terminal state | Yes, once the active one finishes |
+| At most one active per subject | `UniqueActiveKey` (any prefix but the reserved `flywheel:periodic:`) | a still-live job with the key | the job reaches a terminal state | Yes, once the active one finishes |
+| One live fire of a periodic schedule | `PeriodicSpec.Overlap: OverlapSkip`, which sets `UniqueActiveKey` `flywheel:periodic:<slug>` on each fire | a still-live fire of the schedule | the fire reaches a terminal state | the next bucket fires; the buckets in between are skipped |
 | Join the in-flight job and wait for its result | `UniqueActiveKey` + `AlreadyEnqueuedError` + `WaitForJob` | a still-live job with the key | the job reaches a terminal state | Yes, once the active one finishes |
 | At most one per time window | either, with the bucket in the key | same-bucket job | per the key type above | per the key type above |
 | Correlate an effect to an attempt | *(not a unique key)* — use `Job.RunID` | — | — | — |

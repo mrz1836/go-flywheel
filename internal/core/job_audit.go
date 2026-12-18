@@ -145,6 +145,10 @@ const (
 	// AuditTriggered is a periodic definition TriggerPeriodic ran on demand. Its
 	// details carry the id of the job the run enqueued, as job_id.
 	AuditTriggered AuditAction = "triggered"
+	// AuditFiresSkipped is a periodic definition whose missed fires
+	// SkipMissedFires skipped. Its details carry the next fire before and after,
+	// as from and to, in UTC.
+	AuditFiresSkipped AuditAction = "fires_skipped"
 	// AuditLimitsSet is a limit changed at runtime: a limiter's overrides set by
 	// SetLimiterBudget, or a queue's concurrency cap set by SetQueueConcurrency.
 	// Its details carry the limit before and after, as from and to: for a

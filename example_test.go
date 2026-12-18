@@ -262,6 +262,24 @@ func ExampleUpsertPeriodic() {
 	}
 }
 
+// ExampleSkipMissedFires drops the fires a schedule missed during an outage, so
+// it resumes at its next fire time instead of replaying them. The skip is
+// recorded in the control history under the context's actor.
+func ExampleSkipMissedFires() {
+	sqlDB, _ := sql.Open("sqlite", "flywheel.db")
+	db := flywheel.WrapSQL(sqlDB)
+	_ = flywheel.Migrate(db)
+
+	ctx := flywheel.WithActor(context.Background(), flywheel.Actor{
+		Type: flywheel.ActorUser, ID: "ops@example.com", Reason: "the outage's reports are stale",
+	})
+	next, err := flywheel.SkipMissedFires(ctx, db, "nightly-report")
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println("next fire:", next)
+}
+
 // ExampleSchedulerConfig_periodics declares a host's periodic jobs on its
 // Scheduler. Run applies them on start — an unchanged schedule keeps its cadence
 // across restarts — and re-creates any whose row goes missing while it runs, such
@@ -289,6 +307,10 @@ func ExampleSchedulerConfig_periodics() {
 				Cron:         "0 2 * * *",
 				ArgsTemplate: []byte(`{"to":"ops@example.com","subject":"nightly report"}`),
 				Active:       true, // the zero value declares the schedule inactive
+				// After an outage, send the report only if 02:00 has barely
+				// passed, never one per night missed; and never two at once.
+				CatchUp: flywheel.CatchUpNone,
+				Overlap: flywheel.OverlapSkip,
 			}},
 			// How often a missing schedule is re-created. Zero selects one minute;
 			// a negative value turns it off, leaving only the apply on start.

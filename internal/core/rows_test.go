@@ -261,7 +261,7 @@ func periodicArgs(p *jobPeriodicRow) []any {
 	return []any{
 		p.ID, p.Slug, p.Kind, p.ArgsTemplate, p.Queue, p.CronExpr, p.IntervalSeconds, p.NextRunAt,
 		p.LastEnqueuedAt, p.IsActive, p.Source, p.PausedAt, p.PausedByType, p.PausedByID, p.PausedReason,
-		p.RecentJobs, p.CreatedAt, p.UpdatedAt,
+		p.RecentJobs, p.CreatedAt, p.UpdatedAt, p.OverlapPolicy, p.CatchUpPolicy, p.MaxCatchUp,
 	}
 }
 
@@ -286,7 +286,7 @@ func createPeriodic(ctx context.Context, ex Executor, row *jobPeriodicRow) error
 	}
 	*row = p
 	_, err = withSQLiteTimes(ex).Exec(ctx,
-		`INSERT INTO job_periodics (`+periodicColumns+`) VALUES (`+placeholderList(18)+`)`, periodicArgs(row)...)
+		`INSERT INTO job_periodics (`+periodicColumns+`) VALUES (`+placeholderList(21)+`)`, periodicArgs(row)...)
 	return err
 }
 

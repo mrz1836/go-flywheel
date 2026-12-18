@@ -436,6 +436,12 @@ type InsertOpts struct {
 	//
 	// For "at most once" across terminal states — colliding even with a terminal
 	// job, until retention deletes it — use UniqueKey instead.
+	//
+	// Keys that start with "flywheel:periodic:" are reserved: a periodic
+	// schedule with OverlapSkip gives each fire "flywheel:periodic:" plus its
+	// slug, so the schedule never has two live fires (see OverlapSkip). Nothing
+	// refuses such a key, but a job that carries one holds that schedule's
+	// fires back while it is live, exactly as a live fire does.
 	UniqueActiveKey string
 	// ScheduleAt, when set, is when the job becomes claimable: an absolute time,
 	// stored as given. On PostgreSQL a claim compares it with the database's

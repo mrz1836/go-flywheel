@@ -153,11 +153,98 @@ func ResumePeriodic(ctx context.Context, db Executor, slug string) error {
 	return err
 }
 
+// SkipMissedFires moves slug's next fire to its first fire time after now, so
+// the fires the schedule missed are never enqueued, and returns that time. It
+// is the supported way to drop a backlog — after an outage, or before resuming
+// a schedule whose downstream is not ready for a burst — without deleting the
+// schedule, which would lose its history and its pause.
+//
+// This function performs the following steps:
+//   - Resolves the context's actor (WithActor; the system when there is none),
+//     refusing one the history can't record with a *ValidationError naming its
+//     field, before anything is read.
+//   - Reads the definition under a row lock on PostgreSQL; none is
+//     ErrPeriodicNotFound.
+//   - Returns its next_run_at, writing nothing, when that is already after now:
+//     there is nothing to skip.
+//   - Otherwise moves next_run_at to the first fire after now on the
+//     definition's own schedule, as ResumePeriodic does: an interval keeps its
+//     phase, and a cron takes its next match after now.
+//   - Writes one AuditFiresSkipped entry for the slug, attributed to the actor,
+//     its details the next fire before and after (from, to), and runs the
+//     context's audit hook.
+//
+// Parameters:
+//   - ctx: carries cancellation, the actor, and a clock (clock.WithClock) whose
+//     now the next fire is computed from; without one, on PostgreSQL, it is the
+//     database's now(), and on SQLite the process's.
+//   - db: the database, or a caller's transaction.
+//   - slug: the definition whose missed fires to skip.
+//
+// Returns the definition's next fire, and ErrPeriodicNotFound when no
+// definition has the slug, or the parse error of a stored cron expression that
+// no longer parses.
+//
+// Side effects: writes job_periodics.next_run_at and updated_at, and the entry,
+// in a transaction of its own (a savepoint in a caller's transaction).
+//
+// Notes: it leaves the pause and the Active flag alone, so a paused definition
+// stays paused, with its cursor moved; and fires already enqueued are not
+// touched — cancel them to stop them running.
+func SkipMissedFires(ctx context.Context, db Executor, slug string) (time.Time, error) {
+	actor, err := resolveActor(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	var next time.Time
+	err = inTx(ctx, db, func(ex Executor) error {
+		row, err := lockPeriodic(ctx, ex, slug)
+		if err != nil {
+			return err
+		}
+		clk := clockOf(ctx, ex)
+		now, err := clk.read(ctx, ex)
+		if err != nil {
+			return err
+		}
+		if next, err = resumedNextRun(row, now); err != nil || next.Equal(row.NextRunAt) {
+			return err
+		}
+		if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
+			"next_run_at": next,
+			"updated_at":  now,
+		}); err != nil {
+			return err
+		}
+		return recordAudit(ctx, ex, actor, clk, []auditChange{{
+			target: AuditTargetPeriodic, targetID: slug, action: AuditFiresSkipped, details: map[string]any{
+				"from": row.NextRunAt.UTC().Format(time.RFC3339Nano),
+				"to":   next.UTC().Format(time.RFC3339Nano),
+			},
+		}})
+	})
+	switch {
+	case errors.Is(err, ErrPeriodicNotFound):
+		return time.Time{}, err
+	case err != nil:
+		return time.Time{}, fmt.Errorf("flywheel: skip missed fires %q: %w", slug, err)
+	default:
+		return next, nil
+	}
+}
+
 // TriggerPeriodic runs slug's definition now: it enqueues one job of the
 // definition's kind, args template, and queue, due now and with no unique key,
 // and returns the job's id. It runs a paused or an inactive definition too — a
 // manual run is how an operator re-runs a fire the schedule missed or skipped —
 // and leaves its pause, its Active flag, and its next fire as they are.
+//
+// A definition with OverlapSkip is the exception to "no unique key": its run
+// carries the schedule's unique active key, as its fires do, so it is refused
+// while a fire, or an earlier run, is live, and holds the schedule's next
+// buckets while it is live itself. The refusal is an error wrapping an
+// *AlreadyEnqueuedError that names the live job (errors.Is with
+// ErrAlreadyEnqueued holds), and nothing is written.
 //
 // The insert goes through c, so c's ClientOpts apply: its Registry's Defaults
 // fill what the definition leaves unset, and its InsertHook sees the insert as
@@ -200,13 +287,26 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 		if err != nil {
 			return err
 		}
+		policy, err := policyOf(row)
+		if err != nil {
+			return err
+		}
 		// The job joins the definition's transaction.
-		jobID, collided, err := c.insert(ctx, row.Kind, payload, InsertOpts{Exec: ex, Queue: row.Queue, ScheduleAt: &now},
+		opts := InsertOpts{Exec: ex, Queue: row.Queue, ScheduleAt: &now}
+		if policy.overlap == OverlapSkip {
+			opts.UniqueActiveKey = periodicActiveKey(slug)
+		}
+		jobID, collided, err := c.insert(ctx, row.Kind, payload, opts,
 			insertOrigin{source: InsertSourcePeriodic, periodicSlug: slug})
 		if err != nil {
 			return err
 		}
-		if collided {
+		switch {
+		case collided && opts.UniqueActiveKey != "":
+			// A fire of the schedule is live. The refused insert left the
+			// transaction usable, so the holder is read on it.
+			return alreadyEnqueuedOn(ctx, ex, "", opts.UniqueActiveKey)
+		case collided:
 			return errors.New("the insert collided with a job already enqueued")
 		}
 		history, err := prependFires(row.RecentJobs, []periodicFireEntry{{JobID: jobID, FiredAt: now, Manual: true}})

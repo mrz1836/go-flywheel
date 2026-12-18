@@ -252,9 +252,9 @@ func doctorSchedulesConfig() *Config {
 }
 
 // seedDoctorSchedules writes what serve would for cfg, then drifts it: ping is
-// deleted, sync deactivated, deps given another cadence and moved off the default
-// queue its config leaves unset, and two schedules the config does not declare
-// are added — legacy active, retired inactive.
+// deleted, sync deactivated, deps given another cadence and overlap policy and
+// moved off the default queue its config leaves unset, and two schedules the
+// config does not declare are added — legacy active, retired inactive.
 func seedDoctorSchedules(t *testing.T, db *database, cfg *Config) {
 	t.Helper()
 	ctx := context.Background()
@@ -268,6 +268,7 @@ func seedDoctorSchedules(t *testing.T, db *database, cfg *Config) {
 	deps := specs[3]
 	deps.Every = 12 * time.Hour
 	deps.Queue = "elsewhere"
+	deps.Overlap = flywheel.OverlapSkip
 	require.NoError(t, flywheel.UpsertPeriodic(ctx, db.ex, deps))
 	for _, slug := range []string{"legacy", "retired"} {
 		require.NoError(t, flywheel.UpsertPeriodic(ctx, db.ex, flywheel.PeriodicSpec{
@@ -293,7 +294,7 @@ func TestRunDoctorReportsDeclaredSchedulesAgainstTheDatabase(t *testing.T) {
 	assert.Contains(t, out, "    - ping                 http  every 1m0s  [not in database: serve creates it]\n")
 	assert.Contains(t, out, "    - sync                 shell every 24h0m0s  [inactive: serve re-activates it on start]\n")
 	assert.Contains(t, out,
-		"    - deps                 mage  every 24h0m0s  [differs (schedule, queue): serve updates it on start]\n",
+		"    - deps                 mage  every 24h0m0s  [differs (schedule, queue, policy): serve updates it on start]\n",
 		"a queue the config leaves unset is compared with the default serve writes")
 	assert.Contains(t, out, "  undeclared:   1 active (legacy): serve disables it on start\n",
 		"an inactive undeclared row is already where serve leaves it, so it is not reported")
@@ -349,16 +350,22 @@ func TestRunDoctorSurfacesAScheduleListFailure(t *testing.T) {
 }
 
 // TestScheduleDrift pins what doctor compares between a declared schedule and its
-// row: the kind, the schedule in either form, and the queue — against the
+// row: the kind, the schedule in either form, the queue — against the
 // runtime's default queue when the config sets none, since that is what serve
-// writes.
+// writes — and the policies, an empty one on either side read as its default.
 func TestScheduleDrift(t *testing.T) {
 	t.Parallel()
 	every := flywheel.PeriodicSpec{Kind: "exec", Every: time.Minute}
 	cron := flywheel.PeriodicSpec{Kind: "exec", Cron: "0 2 * * *"}
 	queued := flywheel.PeriodicSpec{Kind: "exec", Every: time.Minute, Queue: "batch"}
+	skipping := flywheel.PeriodicSpec{Kind: "exec", Every: time.Minute, Overlap: flywheel.OverlapSkip, CatchUp: flywheel.CatchUpLatest}
+	capped := flywheel.PeriodicSpec{Kind: "exec", Every: time.Minute, MaxCatchUp: 5}
 	row := func(kind, cronExpr string, interval int, queue string) flywheel.PeriodicView {
 		return flywheel.PeriodicView{Kind: kind, Cron: cronExpr, IntervalSeconds: interval, Queue: queue}
+	}
+	policies := func(v flywheel.PeriodicView, overlap, catchUp string, maxCatchUp int) flywheel.PeriodicView {
+		v.Overlap, v.CatchUp, v.MaxCatchUp = flywheel.OverlapPolicy(overlap), flywheel.CatchUpPolicy(catchUp), maxCatchUp
+		return v
 	}
 
 	tests := map[string]struct {
@@ -378,6 +385,12 @@ func TestScheduleDrift(t *testing.T) {
 		"queue left to the default, same":  {every, row("exec", "", 60, "periodic"), nil},
 		"queue left to the default, moved": {every, row("exec", "", 60, "elsewhere"), []string{"queue"}},
 		"everything differs":               {queued, row("http", "0 2 * * *", 0, "periodic"), []string{"kind", "schedule", "queue"}},
+		"policies left to the defaults":    {every, policies(row("exec", "", 60, "periodic"), "allow", "missed", 0), nil},
+		"policies declared, same":          {skipping, policies(row("exec", "", 60, "periodic"), "skip", "latest", 0), nil},
+		"overlap differs":                  {skipping, policies(row("exec", "", 60, "periodic"), "allow", "latest", 0), []string{"policy"}},
+		"catch-up differs":                 {every, policies(row("exec", "", 60, "periodic"), "allow", "none", 0), []string{"policy"}},
+		"catch-up cap differs":             {capped, policies(row("exec", "", 60, "periodic"), "allow", "missed", 3), []string{"policy"}},
+		"catch-up cap same":                {capped, policies(row("exec", "", 60, "periodic"), "allow", "missed", 5), nil},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -397,6 +410,11 @@ func TestRunDoctorRefusesSchedulesServeWouldRefuse(t *testing.T) {
 	tests := map[string]ScheduleEntry{
 		"malformed cron":   {Slug: "bad", Worker: "exec", Cron: "not a cron", Exec: &execSpec{Command: "true"}},
 		"sub-second every": {Slug: "bad", Worker: "exec", Every: Duration(500 * time.Millisecond), Exec: &execSpec{Command: "true"}},
+		"unknown overlap":  {Slug: "bad", Worker: "exec", Every: Duration(time.Minute), Overlap: "queue", Exec: &execSpec{Command: "true"}},
+		"cap with latest": {
+			Slug: "bad", Worker: "exec", Every: Duration(time.Minute), CatchUp: flywheel.CatchUpLatest, MaxCatchUp: 2,
+			Exec: &execSpec{Command: "true"},
+		},
 	}
 	for name, bad := range tests {
 		t.Run(name, func(t *testing.T) {

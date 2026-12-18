@@ -243,9 +243,11 @@ const defaultScheduleQueue = "periodic"
 
 // scheduleDrift names the fields in which a declared spec and its database row
 // differ: the kind, the schedule (a cron expression, or an interval in whole
-// seconds), and the queue — the default one when the config sets none, since
-// that is what serve's apply writes. The args are not compared: PeriodicView
-// does not carry them.
+// seconds), the queue — the default one when the config sets none, since
+// that is what serve's apply writes — and the policies, as one "policy": the
+// overlap and catch-up policies, an empty one on either side read as its
+// default, and the catch-up cap. The args are not compared: PeriodicView does
+// not carry them.
 func scheduleDrift(spec flywheel.PeriodicSpec, row *flywheel.PeriodicView) []string {
 	var fields []string
 	if row.Kind != spec.Kind {
@@ -265,7 +267,27 @@ func scheduleDrift(spec flywheel.PeriodicSpec, row *flywheel.PeriodicView) []str
 	if row.Queue != queue {
 		fields = append(fields, "queue")
 	}
+	if overlapOrDefault(spec.Overlap) != overlapOrDefault(row.Overlap) ||
+		catchUpOrDefault(spec.CatchUp) != catchUpOrDefault(row.CatchUp) || spec.MaxCatchUp != row.MaxCatchUp {
+		fields = append(fields, "policy")
+	}
 	return fields
+}
+
+// overlapOrDefault is p, or the default overlap policy when p is empty.
+func overlapOrDefault(p flywheel.OverlapPolicy) flywheel.OverlapPolicy {
+	if p == "" {
+		return flywheel.OverlapAllow
+	}
+	return p
+}
+
+// catchUpOrDefault is p, or the default catch-up policy when p is empty.
+func catchUpOrDefault(p flywheel.CatchUpPolicy) flywheel.CatchUpPolicy {
+	if p == "" {
+		return flywheel.CatchUpMissed
+	}
+	return p
 }
 
 // describeSchemaChange renders what Migrate did to the schema, given the gaps

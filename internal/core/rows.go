@@ -172,6 +172,15 @@ type jobPeriodicRow struct {
 	RecentJobs jsonText
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
+	// OverlapPolicy, CatchUpPolicy, and MaxCatchUp are the definition's policies
+	// for a fire that is still live and for the buckets it missed. The columns
+	// are NOT NULL with defaults ('allow', 'missed', 0) that are the behavior
+	// every definition had before them, so a row an older binary inserts fires
+	// as it always did. The runtime's insert writes an empty policy as its
+	// default.
+	OverlapPolicy string
+	CatchUpPolicy string
+	MaxCatchUp    int
 }
 
 // jobRunFinishRow is one entry in job_run_finishes, the append-only finish log

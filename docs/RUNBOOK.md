@@ -325,7 +325,7 @@ attempt's run stays `started` until it returns, and for good when its process is
 
 Every operator control records who ran it, in the job's history: a retry, a cancel, a pause or resume of
 its parent's batch, a replay, a reschedule, a priority change, a pause, resume, or delete of the job itself,
-and, for a schedule, a deactivate, activate, or delete. Read it with:
+and, for a schedule, a deactivate, activate, delete, or skip of its missed fires. Read it with:
 
 ```bash
 flywheel jobs history <job-id>             # WHEN (UTC), ACTION, ACTOR, SOURCE, REASON — newest first
@@ -811,7 +811,8 @@ jobs: declared periodic was missing and has been re-created slug=nightly-report 
 That line means something removed a schedule out from under a running node: a restore from an older
 snapshot, a database rebuilt under it, or a `DeletePeriodic` (`flywheel schedule rm`) of a slug that is
 still declared. The re-created definition fires next at its first fire time after the re-creation; the
-runs it missed while gone are not backfilled.
+runs it missed while gone are not backfilled. To drop the runs a schedule missed for any other reason, an
+outage say, see [Skipping fires a schedule missed](#skipping-fires-a-schedule-missed).
 
 **Retiring a declared schedule.** Order matters:
 
@@ -849,9 +850,13 @@ manual, with how each job ended.
     - nightly              exec  0 2 * * *
     - ping                 http  every 1m0s  [not in database: serve creates it]
     - sync                 shell every 24h0m0s  [inactive: serve re-activates it on start]
-    - deps                 mage  every 24h0m0s  [differs (schedule): serve updates it on start]
+    - deps                 mage  every 24h0m0s  [differs (schedule, policy): serve updates it on start]
   undeclared:   1 active (legacy): serve disables it on start
 ```
+
+`differs` names what the file and the row disagree on: `kind`, `schedule` (the cron or the interval),
+`queue`, and `policy`, any of `overlap`, `catch_up`, and `max_catch_up` (a key the file leaves out counts as
+its default).
 
 **Log lines.**
 
@@ -862,11 +867,47 @@ manual, with how each job ended.
 | `jobs: declared periodics applied` | info | the retry landed every declaration |
 | `jobs: declared periodic is paused` | info | a start applied a declaration to a schedule an operator paused; it stays paused, and fires nothing, until `ResumePeriodic` — fields `slug`, `paused_at`, and `paused_by_type`, the kind of actor who paused it. Logged once per start for each |
 | `jobs: periodic reconcile failed` | error | a reconcile pass hit a database error; the next pass retries |
+| `jobs: periodic fire skipped` | debug | a schedule's policy skipped one of its buckets: `reason` `overlap` when its previous fire was still live (`OverlapSkip`), `catch-up` when its newest bucket was later than the grace (`CatchUpNone`) — fields `slug`, `bucket`, `reason`. See [Skipping fires a schedule missed](#skipping-fires-a-schedule-missed) |
 
 **A host-owned schema without `idx_job_periodics_slug`.** The re-creation inserts once because the slug
 is unique. Without the index, two schedulers re-creating the same slug at the same moment can both
 insert; their fires still collapse on the bucketed unique key, but the extra row stays. `InspectIndexes`
 reports the missing index.
+
+<br>
+
+## Skipping fires a schedule missed
+
+After an outage a schedule fires the buckets it missed, as its catch-up policy says: the most recent ones,
+up to `MaxCatchUp` (or `BackfillCap`, 10), with `CatchUpMissed`, the default; the newest alone with
+`CatchUpLatest`; and with `CatchUpNone`, nothing, unless the newest is barely late. When a schedule's
+backlog should not run (the reports it would send are stale, or the service it calls is not ready for a
+burst), skip it:
+
+```bash
+flywheel schedule skip nightly-report --reason "the outage's reports are stale"
+# skipped missed fires of nightly-report; next fire 2026-12-19T02:00:00Z
+```
+
+`SkipMissedFires(ctx, db, slug)` does the same in code. It moves the schedule's next fire to its first
+fire time after now, on its own schedule, as a resume does, and writes a `fires_skipped` entry to its
+history with who skipped it, the reason, and the next fire before and after (`from`, `to`). A paused
+schedule stays paused, with its next fire moved. A schedule whose next fire is already ahead is left alone,
+and nothing is recorded. Jobs already enqueued are not touched: cancel them to stop them.
+
+**Skip before the scheduler catches up.** A running scheduler fires a due schedule within a tick, so run
+the skip while no scheduler runs, or pause the schedule first: a resume, too, moves the next fire past now
+without running what was missed. A schedule that should never replay what it missed wants a catch-up
+policy instead (`catch_up: none` or `latest` in `flywheel.yaml`, `CatchUp` in code), and one that should
+never run twice at once wants `overlap: skip`
+([Overlap and catch-up](../README.md#overlap-and-catch-up)).
+
+**Reading the skips.** Each bucket a policy skips is logged at debug as `jobs: periodic fire skipped`, with
+`slug`, `bucket`, and `reason`. A steady run of `overlap` for one schedule means its jobs take longer than
+its interval: widen the interval, or make the work faster. A `catch-up` after a restart is the policy doing
+its job. Under `OverlapSkip` a manual run is refused while a fire is live:
+`flywheel schedule trigger` fails with `jobs: already enqueued`, and `TriggerPeriodic`'s
+`*AlreadyEnqueuedError` names the live job.
 
 <br>
 
