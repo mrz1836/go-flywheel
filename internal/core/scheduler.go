@@ -346,6 +346,12 @@ type SchedulerConfig struct {
 	// LeaderPollInterval is how often a Scheduler that stands by tries to take
 	// the lease. Zero (or negative) selects 5 seconds.
 	LeaderPollInterval time.Duration
+	// Wakeups is the hub the Scheduler wakes runners through: for each periodic
+	// fire due now, once its insert commits, and for the jobs each sweep batch
+	// returns to available, once the batch commits. Nil wakes nothing, unless
+	// Client has a hub of its own, which a fire then uses; a hub on the context
+	// a tick or a sweep is called with wins. See Wakeups.
+	Wakeups *Wakeups
 }
 
 // NewScheduler returns a Scheduler over db and the producer client with the

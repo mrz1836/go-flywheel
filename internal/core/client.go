@@ -50,6 +50,13 @@ type ClientOpts struct {
 	// follow-ups, barrier continuations, and periodic fires the runtime inserts.
 	// See InsertHook.
 	InsertHook InsertHook
+	// Wakeups is the hub an insert through the Client wakes once the job is
+	// committed and due: at once after an insert on a pool, after each chunk's
+	// commit for InsertMany, and, on a caller's transaction, through its
+	// executor's AfterCommitter, or not at all without one (call Wake after the
+	// commit). A job due later wakes nothing. Nil wakes nothing, and a hub on
+	// the insert's context (WithWakeups) wins. See Wakeups.
+	Wakeups *Wakeups
 }
 
 // NewClient returns a Client that enqueues onto db, applies no worker defaults,

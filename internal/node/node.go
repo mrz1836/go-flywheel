@@ -119,6 +119,14 @@ type NodeConfig struct {
 	// one registering Node per process: a run joins its node by executor identity
 	// and lifetime, and two in one process would share both.
 	RegistryInterval time.Duration
+	// Wakeups is the hub the Node's components share: it fills the Wakeups of
+	// every runner config in Runners, of every one AddRunner adds, and of
+	// Scheduler, that leaves it nil. Hand the same hub to the Clients that
+	// enqueue (ClientOpts.Wakeups), and a job they commit wakes this Node's
+	// runners at once instead of at their next poll. Nil wires nothing. The Node
+	// does not close it: its owner does, once nothing wakes through it. See
+	// core.Wakeups.
+	Wakeups *core.Wakeups
 }
 
 // Node is a self-contained job-runtime process: it owns its runners, an optional

@@ -359,6 +359,18 @@ type RunnerConfig struct {
 	// Run refuses to start, with ErrSchemaOutdated, on a database without
 	// job_run_logs.
 	CaptureLogs *RunLogCapture
+	// Wakeups is the hub that wakes this Runner when work on its queues becomes
+	// runnable: an idle Runner, waiting out PollInterval after an empty claim or
+	// QueueStateRefresh with every queue paused, claims at once instead. A wake
+	// during a claim cuts the next wait short, so none is lost between a claim
+	// and the wait after it. A queue resume (ResumeQueue) also makes it read the
+	// paused set again at once. Backoffs are not cut short: not a limiter's, and
+	// not a failing poll's, so a wake cannot hammer a database that is failing.
+	//
+	// The same hub wakes the Runner's own follow-ups and barrier continuations,
+	// once each finalize commits; a hub on the context Run is given wins. Nil
+	// leaves the Runner polling as it always has. See Wakeups.
+	Wakeups *Wakeups
 }
 
 // LeaseRenewal describes one successful lease extension. It is what

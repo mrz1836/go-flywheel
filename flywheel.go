@@ -65,6 +65,7 @@ type (
 	ActiveCount           = core.ActiveCount
 	Actor                 = core.Actor
 	ActorType             = core.ActorType
+	AfterCommitter        = core.AfterCommitter
 	AlreadyEnqueuedError  = core.AlreadyEnqueuedError
 	Beginner              = core.Beginner
 	ConnPinner            = core.ConnPinner
@@ -257,6 +258,8 @@ type (
 	TruncatedOutput       = core.TruncatedOutput
 	ValidationError       = core.ValidationError
 	WaitOpts              = core.WaitOpts
+	Wakeups               = core.Wakeups
+	WakeupsOpts           = core.WakeupsOpts
 )
 
 const (
@@ -968,6 +971,26 @@ func WithActor(ctx context.Context, a Actor) context.Context {
 
 func WithAuditHook(ctx context.Context, hook AuditHook) context.Context {
 	return core.WithAuditHook(ctx, hook)
+}
+
+// NewWakeups returns a hub that wakes the runners in this process when
+// go-flywheel commits work that makes jobs runnable. Wire it through
+// ClientOpts.Wakeups, RunnerConfig.Wakeups, SchedulerConfig.Wakeups or
+// NodeConfig.Wakeups, and WithWakeups for the controls.
+func NewWakeups() *Wakeups {
+	return core.NewWakeups()
+}
+
+// NewWakeupsWithOptions returns a hub configured by opts; with opts.Notify it
+// also sends a PostgreSQL NOTIFY after each commit, on a connection of its own.
+func NewWakeupsWithOptions(opts WakeupsOpts) (*Wakeups, error) {
+	return core.NewWakeupsWithOptions(opts)
+}
+
+// WithWakeups returns a copy of ctx carrying w, the hub a control called with
+// it wakes once it commits.
+func WithWakeups(ctx context.Context, w *Wakeups) context.Context {
+	return core.WithWakeups(ctx, w)
 }
 
 // Generic function forwarders. A generic function cannot be an alias, so each
