@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	flywheel "github.com/mrz1836/go-flywheel"
 	"gopkg.in/yaml.v3"
 )
 
@@ -217,6 +218,14 @@ type ScheduleEntry struct {
 	Shell  *shellSpec  `yaml:"shell"`
 	Python *pythonSpec `yaml:"python"`
 	Mage   *mageSpec   `yaml:"mage"`
+	// Overlap, CatchUp, and MaxCatchUp are the schedule's policies
+	// (flywheel.PeriodicSpec): overlap is allow (the default) or skip; catch_up
+	// is missed (the default), latest, or none; max_catch_up caps missed, zero
+	// for the scheduler's default. Serve applies them on every start, like the
+	// rest of the entry.
+	Overlap    flywheel.OverlapPolicy `yaml:"overlap"`
+	CatchUp    flywheel.CatchUpPolicy `yaml:"catch_up"`
+	MaxCatchUp int                    `yaml:"max_catch_up"`
 }
 
 // defaultConfig returns the runtime defaults applied to an unset flywheel.yaml.

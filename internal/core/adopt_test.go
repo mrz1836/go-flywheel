@@ -391,9 +391,9 @@ func assertLaterFilesApplied(t *testing.T, d Dialect, writes []boundStatement) {
 // assertAdoptOlderReleaseDatabase adopts db, installed by a release before the
 // stats tables and holding its history and a schedule, and checks the result:
 // every version recorded, the first by adoption and the rest applied; no difference at all, strictly; the columns and keys
-// equal the first expected catalog's and those of documented, the same release's
-// schema upgraded by the guide's DDL, column order aside; and the history reads
-// back and the schedule fires.
+// equal the latest expected catalog's and those of documented, the same release's
+// schema upgraded by the guide's DDL and then the schema files after the first,
+// column order aside; and the history reads back and the schedule fires.
 func assertAdoptOlderReleaseDatabase(t *testing.T, db, documented Executor, dialect string) {
 	t.Helper()
 	ctx := t.Context()
@@ -421,22 +421,23 @@ func assertAdoptOlderReleaseDatabase(t *testing.T, db, documented Executor, dial
 	require.NoError(t, err)
 	assert.Empty(t, idx)
 
-	want, err := expectedSchemaAt(d, 1)
+	want, err := latestExpectedSchema(d)
 	require.NoError(t, err)
 	adopted, err := readTableColumns(ctx, db, runtimeTables())
 	require.NoError(t, err)
 	assert.Equal(t, canonicalTables(d, want), canonicalTables(d, tablesOf(want.tableNames(), adopted)),
-		"the adopted tables are the first schema file's, column order aside")
+		"the adopted tables are the schema files', column order aside")
 
 	installLegacySchema(t, documented)
 	applyDocumentedUpgrade(t, documented,
 		dialect+":stats", dialect+":pause", dialect+":audit", dialect+":kinds", dialect+":errors", dialect+":nodes",
 		dialect+":schedules", dialect+":progress", dialect)
+	applyLaterSchemaFiles(t, documented)
 	upgraded, err := readTableColumns(ctx, documented, runtimeTables())
 	require.NoError(t, err)
 	assert.Equal(t, canonicalTables(d, tablesOf(want.tableNames(), upgraded)),
 		canonicalTables(d, tablesOf(want.tableNames(), adopted)),
-		"adoption adds what the guide's upgrade DDL adds")
+		"adoption adds what the guide's upgrade DDL and the later schema files add")
 
 	n, err := BackfillRunFinishes(ctx, db)
 	require.NoError(t, err)

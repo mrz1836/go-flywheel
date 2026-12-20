@@ -2728,7 +2728,10 @@ paused or inactive definition too, which is how an operator re-runs a fire the s
 no unique key, so two triggers enqueue two jobs; it inserts through the client, so the client's
 `InsertHook` sees `InsertSourcePeriodic` and the slug, as for a scheduled fire; and it leaves the pause
 and the next fire alone. The job, its history entry, and one `triggered` entry in the control history,
-naming the job, commit together.
+naming the job, commit together. A definition with `OverlapSkip` (below) is the exception: its run
+carries the schedule's unique active key, so while a fire is live the trigger is refused with an
+`*AlreadyEnqueuedError` naming that fire (`errors.Is(err, flywheel.ErrAlreadyEnqueued)`), and nothing is
+written.
 
 **Every fire is remembered.** Each definition keeps its latest 20 fires (`PeriodicHistorySize`), newest
 first, on its row: a scheduled fire at its bucket's time, each bucket of a backfill on its own, and a
@@ -2756,6 +2759,71 @@ insert does nothing when the slug exists, and only the scheduler whose insert la
 **Retiring a declared definition** takes two steps, in this order: remove it from `Periodics` on every
 host that declares it, then delete its row. A row deleted while a running scheduler still declares it
 comes back — including from a host a rolling deploy has not reached yet.
+
+### Overlap and catch-up
+
+Two policies on each definition decide which of its buckets fire: whether a bucket fires while the
+previous fire is still running, and which missed buckets fire after downtime. They are `PeriodicSpec`
+fields, set through `UpsertPeriodic` or `SchedulerConfig.Periodics` like the rest of a definition, and
+their zero values are what every schedule did before they existed.
+
+```go
+flywheel.PeriodicSpec{
+    Slug: "daily-summary", Kind: "send_report", Cron: "CRON_TZ=UTC 0 9 * * *", Active: true,
+    Overlap: flywheel.OverlapSkip, // never two at once
+    CatchUp: flywheel.CatchUpNone, // after an outage, wait for tomorrow's 09:00
+}
+```
+
+| Field | Values | Default | What it does |
+|---|---|---|---|
+| `Overlap` | `OverlapAllow`, `OverlapSkip` | `OverlapAllow` | `OverlapSkip` skips a bucket that comes due while an earlier fire of the definition is live (available, scheduled, running, retryable, or paused), and moves on to the next fire. |
+| `CatchUp` | `CatchUpMissed`, `CatchUpLatest`, `CatchUpNone` | `CatchUpMissed` | Which missed buckets fire when the definition is next due: the most recent ones, up to `MaxCatchUp`; only the newest; or the newest only while it is barely late. |
+| `MaxCatchUp` | 0 to 1,000 | 0: `SchedulerConfig.BackfillCap` (10) | The most missed buckets `CatchUpMissed` fires at once, each due at its own time. Refused with the other catch-up policies, which fire one bucket at most. |
+
+Which to pick:
+
+| A schedule that… | `Overlap` | `CatchUp` | Why |
+|---|---|---|---|
+| sends a report for a fixed time (a 09:00 summary) | `OverlapSkip` | `CatchUpNone` | A report that arrives at 14:00 after an outage is worse than none; the next one is tomorrow's. |
+| sweeps or cleans up (expire sessions every 5 minutes) | `OverlapSkip` | `CatchUpLatest` | Each run does all the work there is, so two at once only contend, and one run makes up for every missed one. |
+| syncs with another system (pull inventory every 15 minutes) | `OverlapSkip` | `CatchUpLatest` | The newest run fetches everything since the last; a replayed one fetches the same data again. |
+| does per-bucket work (roll up each hour) | `OverlapAllow` | `CatchUpMissed`, `MaxCatchUp` as long as your longest outage | Each bucket is its own unit of work, so every missed one must run, and two may run at once. |
+
+**`OverlapSkip` holds a key, not a lock.** Each fire carries the unique active key `flywheel:periodic:`
+plus the slug, beside its bucket key, so the database's unique index refuses a second live fire, across
+however many schedulers tick the definition, with no read. A bucket it refuses moves the cursor on like
+one that fired, is not remembered in the definition's history, and is logged at debug as
+`jobs: periodic fire skipped` (fields `slug`, `bucket`, `reason`: `overlap` or `catch-up`). The prefix is
+reserved: a job you enqueue with such a key holds the schedule as a live fire would. Three edges follow
+from the key: fires enqueued before a definition switched to `OverlapSkip` carry none, so the first fire
+after the switch does not wait for them; the follow-ups and barrier continuations a fire's job enqueues
+carry none either; and with `CatchUpMissed` a catch-up enqueues only the oldest bucket it would replay,
+since the later ones meet that live fire, so pair `OverlapSkip` with `CatchUpLatest` to fire the newest.
+
+**`CatchUpNone` fires on time, and only on time.** A tick sees a bucket a moment after it comes due, and
+a restart or a leader takeover delays that tick further, so "barely late" is a grace: the longest of one
+minute, twice `TickInterval`, and, with the election on, `LeaderLease` plus `LeaderPollInterval`, one
+minute at the defaults. A bucket later than that is skipped, and the definition fires next at its
+following fire time. A definition whose interval is shorter than the grace never has a bucket that late,
+so for it `CatchUpNone` is `CatchUpLatest`.
+
+**The policies are the declaration's.** Every upsert writes all three, as it writes `Active`: a definition
+declared in `Periodics` takes its declared policies again on each start, whatever an `UpsertPeriodic` or
+`flywheel schedule add` set since. Changing a policy keeps the definition's next fire; only a changed
+cadence moves it. `ListPeriodics` reports each definition's `Overlap`, `CatchUp`, and `MaxCatchUp`.
+
+**To skip the fires a definition missed, now:** `SkipMissedFires(ctx, db, slug)` (`flywheel schedule
+skip --reason`) moves its next fire to its first fire time after now, on its own schedule, as a resume
+does, and returns it. The definition keeps its history and its pause, and one `fires_skipped` entry,
+with the next fire before and after (`from`, `to`), records who skipped it. A definition whose next fire
+is already ahead is left alone, with nothing recorded, and jobs already enqueued are not touched.
+
+**Migrate before you deploy the release that brings the policies.** They are three columns of
+`job_periodics`, added by schema version 3 (`0003_periodic_policies.sql`), and a scheduler refuses to
+start without them (`ErrSchemaOutdated`, naming the columns). `Migrate` adds them; a host-owned schema
+applies the file with its own tool. A definition written before them reads as `OverlapAllow` and
+`CatchUpMissed` and fires exactly as it did.
 
 </details>
 

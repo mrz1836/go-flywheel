@@ -494,8 +494,9 @@ GORM's, whether or not `TranslateError` is on. A unique violation is PostgreSQL'
    `db` argument. A transaction that may be nil, meaning the client's own pool, stays a nil `Exec`.
 6. **Replace the removed APIs:** `Client.WriteDB()` with the executor you hold, `Models()` and
    `AutoMigrate` with `Migrate` or the schema files, `ListActiveByKind` with `InsertOpts.UniqueActiveKey`.
-7. **Add `0002_leader_election.sql`** to your own migrations if your tool owns go-flywheel's tables, before
-   the release runs ([Schema tools](#schema-tools)). `Migrate` applies it on its own.
+7. **Add `0002_leader_election.sql`**, and any later schema file the release you upgrade to carries, to
+   your own migrations if your tool owns go-flywheel's tables, before the release runs
+   ([Schema tools](#schema-tools)). `Migrate` applies them on its own.
 8. **Change the audit hook's** second parameter to `flywheel.Executor`, and a custom `Driver`'s
    `InsertChild` to take one. A hook that wrote through GORM writes through your own transaction or with
    `tx.Exec` instead ([Audit hooks](#audit-hooks)).

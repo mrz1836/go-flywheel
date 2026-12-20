@@ -198,6 +198,9 @@ func scheduleSpecs(cfg *Config) ([]flywheel.PeriodicSpec, error) {
 			Cron:         s.Cron,
 			Every:        s.Every.Std(),
 			Active:       true,
+			Overlap:      s.Overlap,
+			CatchUp:      s.CatchUp,
+			MaxCatchUp:   s.MaxCatchUp,
 		})
 	}
 	return specs, nil

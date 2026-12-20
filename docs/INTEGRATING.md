@@ -184,7 +184,11 @@ migrate -path db/migrations/flywheel \
 Each file creates tables and adds columns, and runs whole in the transaction your tool wraps it in. Its
 statements end at a semicolon that ends a line, and none refuses a transaction, so a tool that splits a file
 at line ends runs it as written. An `ADD COLUMN` takes a brief `ACCESS EXCLUSIVE` lock on its table, so on
-a live database give your tool's connection the lock timeout you give your own migrations.
+a live database give your tool's connection the lock timeout you give your own migrations. The files
+leave the timeout to you on purpose: a `SET` in a file would override yours. The columns
+`0003_periodic_policies.sql` adds to `job_periodics` carry constant defaults, which PostgreSQL 11 and later
+apply from the catalog without rewriting the table, so the lock is held only while each statement runs,
+once it has it.
 
 **3. Install the storage parameters and the indexes at deploy**, from your install or deploy path:
 
@@ -297,7 +301,9 @@ schema too.
 
 During a rolling deploy both releases run against the migrated database. A process of the previous
 release never reads or writes what the release added, so it keeps working; turn on a feature that writes
-something new once the deploy has replaced the previous release's processes.
+something new once the deploy has replaced the previous release's processes. A schedule's overlap and
+catch-up policies, for one, take effect once every scheduler runs the release that brings them: a
+scheduler of the previous release that leads meanwhile fires every schedule as `allow` and `missed`.
 
 A deploy that adds a job kind has its own overlap to plan for: a runner of the previous release can claim
 a job of the new kind. See **Rolling deploys and new job kinds** in the [README](../README.md).
@@ -307,7 +313,7 @@ a job of the new kind. See **Rolling deploys and new job kinds** in the [README]
 On a library-owned install:
 
 ```bash
-flywheel doctor # schema: up to date · version: 2 · differences: none · indexes: in sync · …
+flywheel doctor # schema: up to date · version: 3 · differences: none · indexes: in sync · …
 ```
 
 On a host-owned one, the parity check of step 4 above: empty gaps, index drift and storage drift, and no
@@ -441,7 +447,8 @@ imported — counts as the discard when its job is discarded at that attempt, an
 
 **`job_periodics`** — one row per schedule. Stable for SQL: `slug`, `kind`, `queue`, `cron_expr` and
 `interval_seconds` (exactly one is set), `next_run_at` (the next fire), `last_enqueued_at`, `is_active`,
-`paused_at`, `paused_by_type`, `paused_by_id`, `paused_reason`, and `source`. A schedule fires only when
+`paused_at`, `paused_by_type`, `paused_by_id`, `paused_reason`, `source`, `overlap_policy`,
+`catch_up_policy`, and `max_catch_up`. A schedule fires only when
 `is_active` is true and `paused_at` is NULL. `is_active` is the declaration's switch, which a host
 declaring the schedule in `SchedulerConfig.Periodics` re-applies on every start; `paused_at` is when an
 operator paused it with `PausePeriodic`, NULL while it is not paused, and nothing that declares a schedule
@@ -449,8 +456,12 @@ writes it. `paused_by_type`, `paused_by_id`, and `paused_reason` are the actor w
 it is not paused. A paused schedule's `next_run_at` stays where the pause found it until `ResumePeriodic`
 moves it to the first fire after now. `source` is `declared` when a scheduler's start or reconcile last
 wrote the definition, `upserted` when `UpsertPeriodic` did, and empty on a row no release since the
-column was added has written. `recent_jobs`, the schedule's latest fires, is internal: read it through
-`PeriodicHistory`.
+column was added has written. `overlap_policy` (`allow` or `skip`), `catch_up_policy` (`missed`, `latest`,
+or `none`), and `max_catch_up` (the cap on `missed`, 0 for the scheduler's `BackfillCap`) are the
+schedule's policies ([Overlap and catch-up](../README.md#overlap-and-catch-up)), written on every upsert
+like `is_active`; each column's default is the behavior every schedule had before it existed. A row your
+own SQL writes with a policy the runtime does not know fails that schedule's fires until it is fixed.
+`recent_jobs`, the schedule's latest fires, is internal: read it through `PeriodicHistory`.
 
 **`job_audit`** — the control history: one row per change a control made, written in the transaction that
 made the change, and never updated. Rows outlive the jobs and schedules they name; only
@@ -461,10 +472,10 @@ made the change, and never updated. Rows outlive the jobs and schedules they nam
 | `id` | the entry's id |
 | `created_at` | when the control made the change, in UTC; the entries one transaction wrote share it and order by `id` |
 | `target_type`, `target_id` | what changed: `job` and the job's id, `periodic` and the schedule's slug, `queue` and the queue's name, or `node` and the node's id. `target_id` is text whatever type your schema gives `jobs.id`: compare it with bound values, never join it to another table's key |
-| `action` | `retried`, `replayed`, `cancelled`, `paused`, `resumed`, `activated`, `deactivated`, `deleted`, `triggered` on a schedule, or `drain_requested` on a node |
+| `action` | `retried`, `replayed`, `cancelled`, `paused`, `resumed`, `activated`, `deactivated`, `deleted`, `triggered` or `fires_skipped` on a schedule, or `drain_requested` on a node |
 | `actor_type`, `actor_id` | who ran the control: `user`, `agent`, or `system` (a control called with no actor), and the host's id for them |
 | `reason`, `source`, `request_id` | why they ran it, the channel they used (`cli` from the CLI), and the request it came from; `''` when absent |
-| `details` | a JSON object: `from_state` on every job entry; the retry options (`force`, `allow_running`, `reset_attempts`, `budget`, `delay_ms`) on `retried` and `replayed`; `was_running` on `cancelled`; `via` (`parent` or `replay`) and `parent_job_id` (with `via: parent`) on the entries a batched control wrote; `job_id`, the job the run enqueued, on `triggered`; `{}` on a schedule's other entries, a queue's, or a node's |
+| `details` | a JSON object: `from_state` on every job entry; the retry options (`force`, `allow_running`, `reset_attempts`, `budget`, `delay_ms`) on `retried` and `replayed`; `was_running` on `cancelled`; `via` (`parent` or `replay`) and `parent_job_id` (with `via: parent`) on the entries a batched control wrote; `job_id`, the job the run enqueued, on `triggered`; `from` and `to`, the next fire before and after in UTC, on `fires_skipped`; `{}` on a schedule's other entries, a queue's, or a node's |
 
 **`job_kinds`** — the published kind catalog: one row per kind `PublishKinds` has published, upserted
 by each publish and never deleted, so a kind no release registers any more keeps its row with an old
@@ -961,10 +972,11 @@ set: one primary-key range read of the queue's samples in the window.
 
 Every operator control — `RetryJob`, `RetryJobWithOptions`, `CancelJob`, `PauseByParent`,
 `ResumeByParent`, `CancelByParent`, `Replay`, `ReplayByParent`, `SetPeriodicActive`, `DeletePeriodic`,
-`PausePeriodic`, `ResumePeriodic`, and `TriggerPeriodic` — writes one `job_audit` entry for each job or
-schedule it changes, in the transaction that makes the change, attributed to the actor on its context
-(`WithActor`; `system` when there is none). A call that changes nothing writes nothing. A schedule's
-entries name its slug, and a `triggered` entry's details carry the `job_id` the run enqueued.
+`PausePeriodic`, `ResumePeriodic`, `TriggerPeriodic`, and `SkipMissedFires` — writes one `job_audit`
+entry for each job or schedule it changes, in the transaction that makes the change, attributed to the
+actor on its context (`WithActor`; `system` when there is none). A call that changes nothing writes
+nothing. A schedule's entries name its slug, a `triggered` entry's details carry the `job_id` the run
+enqueued, and a `fires_skipped` entry's the next fire before and after, as `from` and `to`.
 
 **`ListAudit(ctx, db, ListAuditParams{TargetType, TargetID, Actions, ActorType, ActorID, Since, Until, Order, Cursor, Limit})`**
 — one target's history (`TargetType` and `TargetID`; `job_audit_target` serves it), or the whole feed

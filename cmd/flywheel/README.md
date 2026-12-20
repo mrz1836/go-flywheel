@@ -110,12 +110,13 @@ flywheel serve                        # run the runtime until Ctrl+C
 | `flywheel jobs pause <id>` | Hold an available, retryable, or scheduled job so no runner claims it until it is resumed; a paused job is left as it is (`--reason`, recorded in its history). Refused for a running or finished job, as `reschedule` is |
 | `flywheel jobs resume <id>` | Return a paused job to available, keeping its scheduled time; any other waiting job is left as it is (`--reason`, recorded in its history). Refused for a running or finished job, as `reschedule` is |
 | `flywheel jobs delete <id>` | Delete a finished job (succeeded, cancelled, or discarded) with its runs, as `prune` deletes them; its history stays, with the delete in it (`--reason`). A job that hasn't finished is refused (`flywheel: job has not reached a terminal state`): cancel it first |
-| `flywheel schedule ls` | List periodic schedules, with whether each is active, whether it is paused and by whom (`yes (user:alice)`), and its source: `declared` when `serve` applied it from the file, `upserted` when `schedule add` wrote it (`--json`, which adds the pause's reason, the last job, and the cron's zone) |
-| `flywheel schedule add <slug> <kind>` | Add/update a schedule (`--cron \| --every`, `--args`). A `--cron` that names no zone runs in the zone the scheduler evaluates it in: the daemon's local zone, as the database driver returns its times. Prefix it with `CRON_TZ=<zone>` to pin one, for example `--cron "CRON_TZ=UTC 0 9 * * *"` |
+| `flywheel schedule ls` | List periodic schedules, with whether each is active, whether it is paused and by whom (`yes (user:alice)`), and its source: `declared` when `serve` applied it from the file, `upserted` when `schedule add` wrote it (`--json`, which adds the pause's reason, the last job, the cron's zone, and the `overlap`, `catch_up`, and `max_catch_up` policies) |
+| `flywheel schedule add <slug> <kind>` | Add/update a schedule (`--cron \| --every`, `--args`). A `--cron` that names no zone runs in the zone the scheduler evaluates it in: the daemon's local zone, as the database driver returns its times. Prefix it with `CRON_TZ=<zone>` to pin one, for example `--cron "CRON_TZ=UTC 0 9 * * *"`. `--overlap skip` holds a fire back while the schedule's previous one is live; `--catch-up latest\|none` runs only the newest missed fire after downtime, or none unless it is barely late; `--max-catch-up` caps the default `--catch-up missed` (1 to 1000; 10 when unset). Each add writes all three, so an add without them puts a schedule back on the defaults |
 | `flywheel schedule rm <slug>` | Remove a schedule (warns when the config declares it: `serve` re-creates it; `--reason`, recorded in its history) |
 | `flywheel schedule enable <slug>` / `disable <slug>` | Reactivate or deactivate a schedule, keeping its row (`--reason`, recorded in its history). This is the config's own switch: for a schedule the file declares, the next `serve` start re-applies the file's setting |
 | `flywheel schedule pause <slug>` / `resume <slug>` | Hold a schedule through every `serve` start until it is resumed; a resume fires it next at its first fire time after now, without running the fires it missed (`--reason`, recorded with the pause and in its history). Pausing a paused schedule, or resuming one that isn't paused, changes nothing |
-| `flywheel schedule trigger <slug>` | Run a schedule now, paused or disabled too, and print `triggered <slug>: job <id>`: one job of its kind, args, and queue, due at once, as a manual run. Its pause and next fire stay as they are (`--reason`, recorded in its history) |
+| `flywheel schedule trigger <slug>` | Run a schedule now, paused or disabled too, and print `triggered <slug>: job <id>`: one job of its kind, args, and queue, due at once, as a manual run. Its pause and next fire stay as they are (`--reason`, recorded in its history). A schedule with `overlap: skip` refuses it while a fire is live (`jobs: already enqueued`) |
+| `flywheel schedule skip <slug>` | Move a schedule's next fire to its first fire time after now, so the fires it missed never run, and print `skipped missed fires of <slug>; next fire <time>` (UTC). Jobs already enqueued stay; a paused schedule stays paused (`--reason`, recorded in its history). A schedule with nothing to skip changes nothing |
 | `flywheel schedule history <slug>` | List a schedule's latest fires, newest first, at most 20: each fire's job, when it fired (UTC), whether it was a manual run, and the job's state, its latest run's outcome, and when that run finished (`--json`) |
 | `flywheel kinds` | List the kind catalog a host's processes published with `PublishKinds`, sorted by kind: each kind's default queue, priority, attempts, and timeout (`-` for none), and when it was last published (`--json` prints the records, with each kind's description, args schema and example, and publisher). The CLI publishes no catalog of its own |
 | `flywheel queues` | List every queue that holds an unfinished job or was ever paused or capped: its ready, scheduled-ahead, running, and paused jobs, and whether the queue itself is paused, by whom, and why (`--json`) |
@@ -145,7 +146,7 @@ them with the tool, then install the indexes and storage parameters from your de
 ([Upgrading an existing database](../../docs/INTEGRATING.md#host-owned-install-your-migration-tool)).
 
 The control commands — `jobs retry`, `cancel`, `reschedule`, `priority`, `pause`, `resume`, and `delete`,
-`schedule rm`, `enable`, `disable`, `pause`, `resume`, and `trigger`, `queues pause`, `resume`, and
+`schedule rm`, `enable`, `disable`, `pause`, `resume`, `trigger`, and `skip`, `queues pause`, `resume`, and
 `concurrency`, `limits set`, and `nodes drain` — run as the operating-system user (its name, else `$USER`)
 with the source `cli`, so `flywheel jobs history` and `ListAudit` show who ran each one and the
 `--reason` they gave.
@@ -191,6 +192,28 @@ schedules:
       targets: ["deps:update"]     # e.g. ["test"], ["lint"], ["version:bump", "push=true"]
       dir: /Users/me/projects/my-repo
 ```
+
+Two optional keys on a schedule say what happens around downtime and slow
+runs. `overlap: skip` holds a fire back while the schedule's previous one is
+still queued or running, instead of starting a second. `catch_up` picks which
+fires missed while no scheduler ran are run when it comes back: `missed` (the
+default) runs the most recent ones, up to `max_catch_up` (10 when unset);
+`latest` runs only the newest; `none` runs it only if it is barely late (a
+minute, by default), so a morning report never arrives in the afternoon:
+
+```yaml
+  - slug: morning-report
+    cron: "CRON_TZ=UTC 0 9 * * *"
+    worker: shell
+    overlap: skip                  # allow (default) | skip
+    catch_up: none                 # missed (default) | latest | none
+    shell:
+      script: /usr/local/bin/report.sh
+```
+
+`flywheel schedule skip <slug>` drops a schedule's missed fires once, by hand.
+The policies arrive with schema version 3, which `serve` and `flywheel migrate`
+apply.
 
 After a run, see its captured stdout/stderr and exit code with `flywheel jobs
 inspect <id>`. A complete [`flywheel.example.yaml`](flywheel.example.yaml) with

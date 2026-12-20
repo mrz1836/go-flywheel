@@ -34,6 +34,11 @@ log:
 # schedules it does not name, and re-creates a listed schedule deleted while it
 # runs. To retire one, remove it here first.
 #
+# Optional on every entry (schema version 3; serve migrates to it):
+#   overlap: allow | skip            — skip holds a fire back while the previous one is live
+#   catch_up: missed | latest | none — which fires missed during downtime run when serve is back
+#   max_catch_up: 24                 — the most `missed` runs at once (unset = 10)
+#
 # Pick the worker that matches what you run locally:
 #   exec    — any binary or command (lowest level)
 #   shell   — a .sh script file, or an inline snippet
@@ -89,6 +94,8 @@ schedules:
   - slug: gateway-healthcheck
     every: 1m
     worker: http
+    overlap: skip # never two checks at once
+    catch_up: latest # after downtime, one check rather than one per missed minute
     http:
       method: GET
       url: https://gateway.internal/healthz

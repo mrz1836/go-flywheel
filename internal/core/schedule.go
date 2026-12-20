@@ -51,6 +51,24 @@ type PeriodicSpec struct {
 	// true. It is the declaration's switch, applied on every upsert; an operator's
 	// PausePeriodic is held apart from it and never written by an upsert.
 	Active bool
+	// Overlap is what the schedule does with a bucket that comes due while an
+	// earlier fire is still live: OverlapAllow (the default; empty allows too)
+	// fires it, and OverlapSkip skips it. Any other value is refused.
+	Overlap OverlapPolicy
+	// CatchUp is which missed buckets the schedule fires when it is next due:
+	// CatchUpMissed (the default; empty catches up too), CatchUpLatest, or
+	// CatchUpNone. Any other value is refused.
+	CatchUp CatchUpPolicy
+	// MaxCatchUp is the most missed buckets CatchUpMissed fires at once, from
+	// 1 to 1,000; zero takes SchedulerConfig.BackfillCap. It is refused with
+	// any other CatchUp, which fires one bucket at most.
+	//
+	// Overlap, CatchUp, and MaxCatchUp are written on every upsert, like
+	// Active, so a definition declared in SchedulerConfig.Periodics takes its
+	// declared policies again on each start, whatever an upsert set since.
+	// Changing them keeps the definition's next fire: only a changed Cron or
+	// Every moves it.
+	MaxCatchUp int
 }
 
 // PeriodicSource is the path that last wrote a periodic definition, as
@@ -68,8 +86,9 @@ const (
 )
 
 // validate checks the required fields and the exactly-one-of-schedule rule,
-// parsing a cron expression to reject a malformed one up front, and rejects an
-// args template that is not JSON. Every failure wraps ErrValidation.
+// parsing a cron expression to reject a malformed one up front, rejects an
+// args template that is not JSON, and checks the policies
+// (validatePolicies). Every failure wraps ErrValidation.
 func (s PeriodicSpec) validate() error {
 	if s.Slug == "" {
 		return newValidationError("slug", "is required")
@@ -98,7 +117,7 @@ func (s PeriodicSpec) validate() error {
 		// PostgreSQL's jsonb refuses it only at the insert, as a database error.
 		return newValidationError("args_template", "must be valid JSON")
 	}
-	return nil
+	return s.validatePolicies()
 }
 
 // cronSpecError is a malformed cron expression PeriodicSpec.validate rejects. Its
@@ -203,7 +222,7 @@ func upsertPeriodic(ctx context.Context, db Executor, spec PeriodicSpec, source 
 // instead of leaving a field at its zero value.
 const periodicColumns = `id, slug, kind, args_template, queue, cron_expr, interval_seconds, next_run_at, ` +
 	`last_enqueued_at, is_active, source, paused_at, paused_by_type, paused_by_id, paused_reason, recent_jobs, ` +
-	`created_at, updated_at`
+	`created_at, updated_at, overlap_policy, catch_up_policy, max_catch_up`
 
 // The statements that read and write one periodic definition. job_periodics has
 // no soft delete: a definition is deactivated, paused, or deleted outright.
@@ -218,8 +237,9 @@ const (
 	// insertPeriodic). recent_jobs is left to its column default, '[]'.
 	insertPeriodicSQL = `INSERT INTO job_periodics (id, slug, kind, args_template, queue, cron_expr, ` +
 		`interval_seconds, next_run_at, last_enqueued_at, is_active, source, paused_at, paused_by_type, ` +
-		`paused_by_id, paused_reason, created_at, updated_at) ` +
-		`VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) ON CONFLICT DO NOTHING`
+		`paused_by_id, paused_reason, created_at, updated_at, overlap_policy, catch_up_policy, max_catch_up) ` +
+		`VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) ` +
+		`ON CONFLICT DO NOTHING`
 	// updatePeriodicSQL writes a column set to one definition: the first %s is
 	// the SET list (setList), the second the definition's id.
 	updatePeriodicSQL = `UPDATE job_periodics SET %s WHERE id = %s`
@@ -234,7 +254,7 @@ func scanPeriodicRow(scan func(dest ...any) error) (jobPeriodicRow, error) {
 	var r jobPeriodicRow
 	err := scan(&r.ID, &r.Slug, &r.Kind, &r.ArgsTemplate, &r.Queue, &r.CronExpr, &r.IntervalSeconds, &r.NextRunAt,
 		&r.LastEnqueuedAt, &r.IsActive, &r.Source, &r.PausedAt, &r.PausedByType, &r.PausedByID, &r.PausedReason,
-		&r.RecentJobs, &r.CreatedAt, &r.UpdatedAt)
+		&r.RecentJobs, &r.CreatedAt, &r.UpdatedAt, &r.OverlapPolicy, &r.CatchUpPolicy, &r.MaxCatchUp)
 	return r, err
 }
 
@@ -285,13 +305,16 @@ func periodicRow(spec PeriodicSpec, source PeriodicSource, now time.Time) (jobPe
 	}
 	queue, args := periodicQueueAndArgs(spec)
 	row := jobPeriodicRow{
-		Slug:         spec.Slug,
-		Kind:         spec.Kind,
-		Queue:        queue,
-		ArgsTemplate: args,
-		NextRunAt:    nextRun,
-		IsActive:     new(spec.Active),
-		Source:       string(source),
+		Slug:          spec.Slug,
+		Kind:          spec.Kind,
+		Queue:         queue,
+		ArgsTemplate:  args,
+		NextRunAt:     nextRun,
+		IsActive:      new(spec.Active),
+		Source:        string(source),
+		OverlapPolicy: string(spec.overlapPolicy()),
+		CatchUpPolicy: string(spec.catchUpPolicy()),
+		MaxCatchUp:    spec.MaxCatchUp,
 	}
 	if spec.Every > 0 {
 		secs := int(spec.Every.Seconds())
@@ -350,7 +373,7 @@ func insertPeriodicRow(ctx context.Context, ex Executor, row jobPeriodicRow) (jo
 	n, err := ex.Exec(ctx, insertPeriodicSQL,
 		row.ID, row.Slug, row.Kind, jsonOrNull(row.ArgsTemplate), row.Queue, row.CronExpr, row.IntervalSeconds,
 		row.NextRunAt, row.LastEnqueuedAt, active, row.Source, row.PausedAt, row.PausedByType, row.PausedByID,
-		row.PausedReason, row.CreatedAt, row.UpdatedAt)
+		row.PausedReason, row.CreatedAt, row.UpdatedAt, row.OverlapPolicy, row.CatchUpPolicy, row.MaxCatchUp)
 	switch {
 	case err != nil:
 		return jobPeriodicRow{}, false, err
@@ -362,9 +385,10 @@ func insertPeriodicRow(ctx context.Context, ex Executor, row jobPeriodicRow) (jo
 }
 
 // updatePeriodic reconciles an existing periodic row in place. It writes the
-// spec's definition and Active, and source as the row's source, and never the
-// pause columns or the history: the pause belongs to PausePeriodic and
-// ResumePeriodic alone, and the history to the fires.
+// spec's definition, Active, and policies, and source as the row's source, and
+// never the pause columns or the history: the pause belongs to PausePeriodic
+// and ResumePeriodic alone, and the history to the fires. The cursor moves only
+// when the cadence changed (scheduleChanged), never for a policy.
 func updatePeriodic(
 	ctx context.Context, ex Executor, existing jobPeriodicRow, spec PeriodicSpec, source PeriodicSource, now time.Time,
 ) error {
@@ -378,6 +402,9 @@ func updatePeriodic(
 		"updated_at":       now,
 		"cron_expr":        nil,
 		"interval_seconds": nil,
+		"overlap_policy":   string(spec.overlapPolicy()),
+		"catch_up_policy":  string(spec.catchUpPolicy()),
+		"max_catch_up":     spec.MaxCatchUp,
 	}
 	if spec.Every > 0 {
 		updates["interval_seconds"] = int(spec.Every.Seconds())
@@ -524,6 +551,13 @@ type PeriodicView struct {
 	// prefix. It is empty for an interval, and for a cron without a zone, which
 	// runs in the zone of the Scheduler clock's time (see PeriodicSpec.Cron).
 	TimeZone string `json:"time_zone,omitempty"`
+	// Overlap is the definition's overlap policy (PeriodicSpec.Overlap).
+	Overlap OverlapPolicy `json:"overlap"`
+	// CatchUp is the definition's catch-up policy (PeriodicSpec.CatchUp).
+	CatchUp CatchUpPolicy `json:"catch_up"`
+	// MaxCatchUp is the most missed buckets CatchUpMissed fires at once; zero
+	// takes the Scheduler's BackfillCap (PeriodicSpec.MaxCatchUp).
+	MaxCatchUp int `json:"max_catch_up,omitempty"`
 }
 
 // ListPeriodics returns every periodic definition, ordered by slug.
@@ -575,6 +609,9 @@ func periodicViewFromRow(r jobPeriodicRow) PeriodicView {
 		Source:         PeriodicSource(r.Source),
 		Paused:         r.PausedAt != nil,
 		PausedAt:       r.PausedAt,
+		Overlap:        OverlapPolicy(r.OverlapPolicy),
+		CatchUp:        CatchUpPolicy(r.CatchUpPolicy),
+		MaxCatchUp:     r.MaxCatchUp,
 	}
 	if r.PausedAt != nil {
 		v.PausedBy = &Actor{Type: ActorType(r.PausedByType), ID: r.PausedByID, Reason: r.PausedReason}

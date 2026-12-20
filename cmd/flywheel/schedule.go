@@ -12,7 +12,7 @@ import (
 )
 
 // newScheduleCmd builds the `flywheel schedule` group: ls, add, rm, enable,
-// disable, pause, resume, trigger, history.
+// disable, pause, resume, trigger, skip, history.
 func newScheduleCmd(configPath *string) *cobra.Command {
 	cmd := &cobra.Command{Use: "schedule", Short: "Inspect and manage periodic schedules"}
 	cmd.AddCommand(
@@ -24,6 +24,7 @@ func newScheduleCmd(configPath *string) *cobra.Command {
 		newSchedulePauseCmd(configPath),
 		newScheduleResumeCmd(configPath),
 		newScheduleTriggerCmd(configPath),
+		newScheduleSkipCmd(configPath),
 		newScheduleHistoryCmd(configPath),
 	)
 	return cmd
@@ -84,16 +85,24 @@ func pausedLabel(v flywheel.PeriodicView) string {
 // newScheduleAddCmd upserts a periodic schedule from the command line.
 func newScheduleAddCmd(configPath *string) *cobra.Command {
 	var (
-		cron  string
-		every time.Duration
-		args  string
-		queue string
+		cron       string
+		every      time.Duration
+		args       string
+		queue      string
+		overlap    string
+		catchUp    string
+		maxCatchUp int
 	)
 	cmd := &cobra.Command{
 		Use:   "add <slug> <kind>",
 		Short: "Add or update a periodic schedule",
 		Long: "Add or update a periodic schedule for a worker kind. Provide exactly one of\n" +
-			"--cron or --every. --args is the JSON args template fired on each run.",
+			"--cron or --every. --args is the JSON args template fired on each run.\n\n" +
+			"--overlap skip holds a fire back while the schedule's previous one is still\n" +
+			"running or waiting. --catch-up picks which missed fires run after downtime:\n" +
+			"missed (the most recent, up to --max-catch-up, or 10), latest (only the\n" +
+			"newest), or none (only one that is barely late). Each add writes all three,\n" +
+			"so an add without them puts a schedule back on the defaults.",
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, positional []string) error {
 			slug, kind := positional[0], positional[1]
@@ -119,6 +128,9 @@ func newScheduleAddCmd(configPath *string) *cobra.Command {
 				Cron:         cron,
 				Every:        every,
 				Active:       true,
+				Overlap:      flywheel.OverlapPolicy(overlap),
+				CatchUp:      flywheel.CatchUpPolicy(catchUp),
+				MaxCatchUp:   maxCatchUp,
 			}); err != nil {
 				return err
 			}
@@ -130,6 +142,9 @@ func newScheduleAddCmd(configPath *string) *cobra.Command {
 	cmd.Flags().DurationVar(&every, "every", 0, "fixed interval (e.g. 5m, 24h)")
 	cmd.Flags().StringVar(&args, "args", "{}", "JSON args template fired on each run")
 	cmd.Flags().StringVar(&queue, "queue", "", "queue (default: periodic)")
+	cmd.Flags().StringVar(&overlap, "overlap", "", "allow (the default) or skip: hold a fire back while the previous one is live")
+	cmd.Flags().StringVar(&catchUp, "catch-up", "", "missed (the default), latest, or none: which missed fires run after downtime")
+	cmd.Flags().IntVar(&maxCatchUp, "max-catch-up", 0, "most missed fires --catch-up missed runs at once, 1-1000 (default: the scheduler's, 10)")
 	return cmd
 }
 
@@ -267,6 +282,38 @@ func newScheduleTriggerCmd(configPath *string) *cobra.Command {
 				return err
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "triggered %s: job %s\n", args[0], id)
+			return nil
+		},
+	}
+	addReasonFlag(cmd, &reason)
+	return cmd
+}
+
+// newScheduleSkipCmd moves a periodic schedule's next fire past now, by slug, so
+// the fires it missed never run.
+func newScheduleSkipCmd(configPath *string) *cobra.Command {
+	var reason string
+	cmd := &cobra.Command{
+		Use:   "skip <slug>",
+		Short: "Skip the fires a schedule missed, so it resumes at its next fire time",
+		Long: "Move the schedule's next fire to its first fire time after now, so the fires\n" +
+			"it missed (while no scheduler ran, say) never run, and print that time (UTC).\n" +
+			"Jobs already enqueued are not touched. A paused schedule stays paused. The\n" +
+			"skip is recorded with --reason; a schedule with nothing to skip records nothing.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, db, err := loadAndOpen(*configPath)
+			if err != nil {
+				return err
+			}
+			defer db.close()
+			ctx := flywheel.WithActor(cmd.Context(), operatorActor(reason))
+			next, err := flywheel.SkipMissedFires(ctx, db.ex, args[0])
+			if err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "skipped missed fires of %s; next fire %s\n", args[0],
+				next.UTC().Format(time.RFC3339))
 			return nil
 		},
 	}

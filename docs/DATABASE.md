@@ -311,11 +311,12 @@ transaction:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
-| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due; for each, one job `INSERT … ON CONFLICT DO NOTHING` per missed bucket, through the scheduler's `Client`; when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided, one `UPDATE` of the next fire | the same, without `FOR UPDATE` |
+| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due; for each, one job `INSERT … ON CONFLICT DO NOTHING` per bucket its catch-up policy keeps, through the scheduler's `Client` (with `OverlapSkip` the row also carries the schedule's `unique_active_key`, so a live fire refuses it in the same statement, with no read); when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided or was skipped, one `UPDATE` of the next fire | the same, without `FOR UPDATE` |
 | `UpsertPeriodic`, and a `Scheduler`'s start-up apply | the definition's `SELECT` by slug, then an `INSERT … ON CONFLICT DO NOTHING` for a new slug or an `UPDATE` by id; an insert that lost to a concurrent one reads the slug again and updates the row that won | the same |
 | `Scheduler.ReconcilePeriodics` | one `SELECT slug … WHERE slug IN (…)` of the declared slugs; one `INSERT … ON CONFLICT DO NOTHING` for each missing one | the same |
 | `PausePeriodic`, `ResumePeriodic`, `SetPeriodicActive`, `DeletePeriodic` | `BEGIN`; the definition's `SELECT … FOR UPDATE`; its `UPDATE`, or its `DELETE`; the control history's `INSERT`; `COMMIT`. A pause of a paused definition, or a resume of one that isn't, stops after the `SELECT`, and setting the active flag it already has records no entry | the same, without `FOR UPDATE` |
-| `TriggerPeriodic` | the same, on the client's executor, with the job's `INSERT` before the definition's `UPDATE` | the same, without `FOR UPDATE` |
+| `TriggerPeriodic` | the same, on the client's executor, with the job's `INSERT` before the definition's `UPDATE`. With `OverlapSkip`, an insert a live fire refuses is followed by one `SELECT` of the job holding the key, on the same transaction, which then rolls back | the same, without `FOR UPDATE` |
+| `SkipMissedFires` | `BEGIN`; the definition's `SELECT … FOR UPDATE`; one `UPDATE` of its next fire and `updated_at`; the control history's `INSERT`; `COMMIT`. A definition whose next fire is already after now stops after the `SELECT` | the same, without `FOR UPDATE` |
 | `PeriodicHistory` | the definition's `SELECT` by slug; its fired jobs' `SELECT` by id, soft-deleted jobs included; their latest runs' `SELECT … WHERE (job_id, attempt) IN (($1,$2), …)` | the same |
 | `ListPeriodics`, `ListKinds` | one `SELECT`, ordered by slug, or by kind | the same |
 | `PublishKinds` | one `INSERT … ON CONFLICT (kind) DO UPDATE` of every kind the registry registers | the same |
@@ -325,7 +326,7 @@ Every other write commits on its own, one statement each: the upsert's insert or
 whose buckets all collided, the reconcile's inserts, `PublishKinds`, and the node's writes. Each write to
 `job_periodics` stamps `updated_at` with the call's now, in its zone, and a new definition's `created_at`
 too; its history starts as the column's default, `[]`. On PostgreSQL, with no clock on the context, a tick,
-an upsert, a reconcile that finds a slug missing, `ResumePeriodic`, `TriggerPeriodic`, `PublishKinds`, a
+an upsert, a reconcile that finds a slug missing, `ResumePeriodic`, `TriggerPeriodic`, `SkipMissedFires`, `PublishKinds`, a
 node's start and its prune first read the database's `now()` once, `SELECT now()`, and compute from it; the
 other controls and a node's heartbeat and stop stamp `now()` in their own statements. The catalog's and the registry's times are UTC. The reads name their columns, so on a database whose schema is
 older than the binary they fail naming the column it lacks; a `Scheduler` already refuses to start on one
@@ -365,7 +366,8 @@ control-history batch, each rolled hour, a fire's history, and a queue sample, w
 that reason ([What maintenance runs](#what-maintenance-runs)). The check is one primary-key read a
 transaction; the statement lists in this document's tables leave it out, because they show each call made
 directly, outside a leader's term. **What stays unfenced** is each write outside a transaction, and each is
-idempotent: a fire's job insert collides on its bucket's unique key, a fire's cursor-only advance writes what a
+idempotent: a fire's job insert collides on its bucket's unique key (and, with `OverlapSkip`, on the schedule's
+active key while a fire is live), a fire's cursor-only advance writes what a
 duplicate would, the reconcile's inserts do nothing when the slug exists, and the rollup's range prune and the
 node prune delete by predicate.
 
@@ -823,16 +825,20 @@ The runtime's tables are defined by numbered SQL files embedded in the module, o
 internal/core/migrations/
 ├── postgres/
 │   ├── 0001_baseline.sql
-│   └── 0002_leader_election.sql
+│   ├── 0002_leader_election.sql
+│   └── 0003_periodic_policies.sql
 └── sqlite/
     ├── 0001_baseline.sql
-    └── 0002_leader_election.sql
+    ├── 0002_leader_election.sql
+    └── 0003_periodic_policies.sql
 ```
 
 `0001_baseline.sql` creates the fifteen tables exactly as `AutoMigrate` did in every earlier release: the
 same columns in the same order, with the same types, defaults, nullability and primary keys.
 `0002_leader_election.sql` adds `job_leaders`, the lease the Schedulers elect their leader through
-([What the election runs](#what-the-election-runs)). What the files build is held to the expected catalogs
+([What the election runs](#what-the-election-runs)). `0003_periodic_policies.sql` adds three columns to
+`job_periodics`, a schedule's overlap and catch-up policies (`overlap_policy`, `catch_up_policy`,
+`max_catch_up`), each `NOT NULL` with a default that is the behavior before it existed. What the files build is held to the expected catalogs
 generated from them (below): the first one records the tables every earlier release built, and adoption
 compares a database with each of them.
 
@@ -882,10 +888,12 @@ catalog, one JSON file per schema file under the same name:
 internal/core/catalogs/
 ├── postgres/
 │   ├── 0001_baseline.json
-│   └── 0002_leader_election.json
+│   ├── 0002_leader_election.json
+│   └── 0003_periodic_policies.json
 └── sqlite/
     ├── 0001_baseline.json
-    └── 0002_leader_election.json
+    ├── 0002_leader_election.json
+    └── 0003_periodic_policies.json
 ```
 
 Each lists the runtime's tables as the catalog reads them back once the files up to that one are applied:
