@@ -494,17 +494,23 @@ func replayBatch(
 		if e != nil {
 			return e
 		}
-		replayed, e := updateJobsReturningIDs(ctx, ex, upd, func(a *sqlArgs) string {
+		// A Delay defers the cohort, and polling finds it when it is due; a
+		// Stagger's first jobs are due at once, so it wakes.
+		wakes := wakeupsFrom(ctx) != nil && opts.Delay <= 0
+		replayed, queues, e := updateJobsReturningIDs(ctx, ex, upd, func(a *sqlArgs) string {
 			guard := "id IN " + a.bindList(live) + " AND state IN " + a.bindList(stateStrs) + " AND NOT " + activeKeyHeld("jobs")
 			if namesCancelled(stateStrs) {
 				guard += " AND NOT " + cancelledAttemptStillRuns("jobs")
 			}
 			return guard
-		})
+		}, wakes)
 		if e != nil {
 			return e
 		}
 		b.changed = int64(len(replayed))
+		if wakes {
+			noteRunnable(ctx, ex, distinctQueues(queues)...)
+		}
 		return recordAudit(ctx, ex, actor, clockOf(ctx, ex), replayChanges(replayed, states, opts, audit))
 	})
 	return b, err

@@ -159,6 +159,51 @@ func ExampleWaitForJob() {
 	fmt.Println(string(run.Output))
 }
 
+// ExampleNewWakeups wires one hub through a Client and a Runner, so a job the
+// Client enqueues is claimed as soon as its insert commits, rather than at the
+// Runner's next poll, a minute away here.
+func ExampleNewWakeups() {
+	sqlDB, _ := sql.Open("sqlite", "file:example-wakeups?mode=memory&cache=shared")
+	db := flywheel.WrapSQL(sqlDB)
+	_ = flywheel.Migrate(db)
+
+	wakeups := flywheel.NewWakeups()
+	defer func() { _ = wakeups.Close() }()
+
+	reg := flywheel.NewRegistry()
+	flywheel.Register(reg, EmailWorker{})
+	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
+		DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg, Queues: []string{"default"},
+		Concurrency: 1, ClaimAnyClass: true, PollInterval: time.Minute, Wakeups: wakeups,
+	})
+	if err != nil {
+		panic(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runner.Run(ctx) }()
+	defer func() {
+		stop()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			panic(err)
+		}
+	}()
+
+	client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Wakeups: wakeups})
+	id, err := flywheel.Insert(ctx, client, EmailArgs{To: "a@example.com", Subject: "welcome"}, flywheel.InsertOpts{})
+	if err != nil {
+		panic(err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	job, err := flywheel.WaitForJob(waitCtx, db, id)
+	if err != nil {
+		panic(err) // the Runner would still be waiting out its poll
+	}
+	fmt.Println(job.State)
+	// Output: succeeded
+}
+
 // ExampleNewNode wires a complete job-runtime daemon — a runner, the periodic
 // scheduler, and a health server — and runs it until SIGINT/SIGTERM. This is the
 // whole daemon: define workers, register them, and let the Node own the

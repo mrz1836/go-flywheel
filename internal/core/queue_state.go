@@ -124,6 +124,16 @@ func readQueueStates(ctx context.Context, ex Executor, queues []string) ([]jobQu
 	return out, rows.Err()
 }
 
+// expireQueueState makes the next claimable read the queue state at once,
+// whenever the last read was: a queue was resumed (ResumeQueue), and the Runner
+// should not keep it paused for the rest of its refresh.
+func (r *Runner) expireQueueState() {
+	s := &r.queueState
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastTry = time.Time{}
+}
+
 // untilQueueStateRefresh is how long until the Runner reads the queue state
 // again: how long a Runner whose every queue is paused waits before it looks,
 // and the longest a Runner whose every slot is busy waits for one.

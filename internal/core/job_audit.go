@@ -416,18 +416,35 @@ func lockJob(ctx context.Context, ex Executor, id string) (jobRow, error) {
 // The row is locked, so the guard always matches; a miss means the row changed
 // under the lock, and the control fails rather than record a change it didn't
 // make. Every caller's upd sets updated_at itself.
-func updateLockedJob(ctx context.Context, ex Executor, job jobRow, upd map[string]any) error {
+//
+// With readQueue it also returns the job's queue, read back from the update
+// itself with RETURNING queue, for the wake its control sends once it commits.
+// Without it the statement has no RETURNING and the queue is empty: a control
+// reads the queue only when it has a hub to wake.
+func updateLockedJob(ctx context.Context, ex Executor, job jobRow, upd map[string]any, readQueue bool) (string, error) {
 	var a sqlArgs
 	set := setList(&a, upd)
-	n, err := ex.Exec(ctx, "UPDATE jobs SET "+set+" WHERE id = "+a.bind(job.ID)+" AND state = "+a.bind(job.State)+
-		" AND deleted_at IS NULL", a.vals...)
+	query := "UPDATE jobs SET " + set + " WHERE id = " + a.bind(job.ID) + " AND state = " + a.bind(job.State) +
+		" AND deleted_at IS NULL"
+	changed := fmt.Errorf("flywheel: job %q changed while it was locked", job.ID)
+	if !readQueue {
+		n, err := ex.Exec(ctx, query, a.vals...)
+		if err != nil {
+			return "", err
+		}
+		if n != 1 {
+			return "", changed
+		}
+		return "", nil
+	}
+	queues, err := queryStrings(ctx, ex, query+" RETURNING queue", a.vals...)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if n != 1 {
-		return fmt.Errorf("flywheel: job %q changed while it was locked", job.ID)
+	if len(queues) != 1 {
+		return "", changed
 	}
-	return nil
+	return queues[0], nil
 }
 
 // lockJobStates reads, on ex, the state of each job in ids, in id order, locking
@@ -466,20 +483,64 @@ func lockJobStates(ctx context.Context, ex Executor, ids []string) (map[string]J
 // on a after the SET list's, so the placeholders follow in the order their
 // values were bound. Every caller's upd sets updated_at itself.
 //
+// With readQueues it also returns each changed job's queue, queues[i] being
+// ids[i]'s, read back with RETURNING id, queue, for the wake its control sends
+// once it commits. Without it the statement returns the ids alone and queues is
+// nil: a control reads the queues only when it has a hub to wake.
+//
 // Its error is the update's own, unwrapped, so a caller still recognizes a
 // duplicate key or a deadlock.
 func updateJobsReturningIDs(
-	ctx context.Context, ex Executor, upd map[string]any, where func(a *sqlArgs) string,
-) ([]string, error) {
+	ctx context.Context, ex Executor, upd map[string]any, where func(a *sqlArgs) string, readQueues bool,
+) (ids, queues []string, err error) {
 	var a sqlArgs
 	set := setList(&a, upd)
-	ids, err := queryStrings(ctx, ex, "UPDATE jobs SET "+set+" WHERE "+where(&a)+" AND deleted_at IS NULL RETURNING id",
-		a.vals...)
-	if err != nil {
-		return nil, err
+	query := "UPDATE jobs SET " + set + " WHERE " + where(&a) + " AND deleted_at IS NULL RETURNING id"
+	if !readQueues {
+		ids, err := queryStrings(ctx, ex, query, a.vals...)
+		if err != nil {
+			return nil, nil, err
+		}
+		slices.Sort(ids)
+		return ids, nil, nil
 	}
-	slices.Sort(ids)
-	return ids, nil
+	rows, err := ex.Query(ctx, query+", queue", a.vals...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	type changedJob struct{ id, queue string }
+	var changed []changedJob
+	for rows.Next() {
+		var c changedJob
+		if err := rows.Scan(&c.id, &c.queue); err != nil {
+			return nil, nil, err
+		}
+		changed = append(changed, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, err
+	}
+	slices.SortFunc(changed, func(x, y changedJob) int { return strings.Compare(x.id, y.id) })
+	ids, queues = make([]string, len(changed)), make([]string, len(changed))
+	for i, c := range changed {
+		ids[i], queues[i] = c.id, c.queue
+	}
+	return ids, queues, nil
+}
+
+// distinctQueues returns queues without repeats, in first-seen order.
+func distinctQueues(queues []string) []string {
+	var out []string
+	for _, q := range queues {
+		if !slices.Contains(out, q) {
+			out = append(out, q)
+		}
+	}
+	return out
 }
 
 // controlMiss is the error a control returns for a job in a state it can't act

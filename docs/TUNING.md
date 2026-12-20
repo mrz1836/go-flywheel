@@ -130,6 +130,40 @@ the claim's shape.
 
 <br>
 
+## Wake-ups
+
+No benchmark: a wake in the process closes a channel, and a notification is one short transaction per batch of
+queues on a connection of its own, at most one per queue every 20 milliseconds. What there is to decide is
+whether to wire a hub, and whether to turn its notifications on.
+
+- **Wire one hub through the process.** A `NewWakeups()` hub handed to the Clients that enqueue
+  (`ClientOpts.Wakeups`) and to the Node (`NodeConfig.Wakeups`, which fills its runners and its Scheduler) lets
+  an idle runner claim a job as soon as the commit that made it runnable returns, rather than at its next
+  `PollInterval`: an insert, a finalize's follow-ups and barrier continuation, the jobs a sweep returns to
+  available, a retry, a replay, a resume, a queue resume, and a periodic fire. A control takes the hub from its
+  context (`WithWakeups`). It adds no statement, except that a control called with a hub reads back the queue
+  of each job it changed (`RETURNING queue`), and it works the same on SQLite. A job due later wakes nothing:
+  polling finds it when it is due.
+- **An insert in your own transaction needs your commit.** go-flywheel cannot see it, so it wakes nothing until
+  you do: give the transaction's executor an `AfterCommit` method, or call `Wake` once the commit returns
+  ([`COOKBOOK.md`](COOKBOOK.md#9-enqueue-inside-your-own-transaction--pgx-databasesql-or-gorm)). Without either,
+  the job waits for the next poll, as every job did before.
+- **`WakeupsOpts.Notify` carries the wakes out of the process,** on PostgreSQL. The hub then also sends a
+  `NOTIFY` on the channel `flywheel` (`flywheel_<schema>` outside `public`), with the queue as its payload,
+  after each commit that wakes, for a session that listens there. It sends it on a connection it borrows from
+  `WakeupsOpts.DB` and keeps, so size that pool one connection larger, in a transaction of its own with
+  `synchronous_commit` off, never in yours: a transaction that issues `NOTIFY` holds a database-wide
+  lock through its commit, the wait for a synchronous standby included, and fails to commit when the
+  notification queue is full. Wakes on one queue are coalesced to one notification per 20 milliseconds, the
+  first sent at once and the rest at the window's end, so a burst of inserts costs one notification per window
+  rather than one per insert. A notification that fails is dropped and logged
+  ([`RUNBOOK.md`](RUNBOOK.md#symptom-jobs-wake-up-notify-failed)).
+- **Leave `PollInterval` where it is.** A wake reaches the runners on the hub that committed, and a
+  notification reaches only a session that listens on its channel; a runner in another process still finds its
+  work by polling, so the poll interval still bounds that runner's pick-up latency.
+
+<br>
+
 ## Queue pause and the node registry
 
 Neither has a benchmark: each is one small read or write per interval, against a table that holds a row

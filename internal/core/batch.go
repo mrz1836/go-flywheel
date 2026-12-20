@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 )
 
 // jobRowColumns is the bind-parameter budget of one row in a bulk insert, and
@@ -78,6 +79,11 @@ type BatchOpts struct {
 	// BatchResult.IDs reports them as not landed. A failed holder read — best
 	// effort, so not an error InsertMany returns — also aborts a PostgreSQL
 	// transaction, and the commit then fails.
+	//
+	// With a Wakeups hub, chunks the batch commits itself wake their queues after
+	// each commit. On the caller's transaction the wake waits for its commit, as
+	// InsertOpts.Exec describes: through Exec's AfterCommitter, or a Wake the
+	// caller sends once the commit has returned.
 	Exec Executor
 	// SkipDuplicates, when true, drops rows whose unique key collides with an
 	// existing job without reporting them: BatchResult.Skipped stays zero and
@@ -150,6 +156,9 @@ func InsertMany(ctx context.Context, c *Client, items []BatchItem, opts BatchOpt
 				newValidationError("Exec", "InsertOpts.Exec on a batch item is not supported; set BatchOpts.Exec"))
 		}
 	}
+
+	// The chunks' wakes go to the context's hub, else the Client's.
+	ctx = withDefaultWakeups(ctx, c.wakeups)
 
 	// The target picks the dialect and where every chunk runs. On a caller's
 	// transaction the batch opens NO transaction of its own: committing a chunk
@@ -363,7 +372,26 @@ func conflictInsertChunk(ctx context.Context, ex Executor, rows []jobRow) (map[s
 	if err := returned.Err(); err != nil {
 		return nil, err
 	}
+	noteLandedRows(ctx, ex, rows, landed)
 	return landed, nil
+}
+
+// noteLandedRows wakes the queues of the rows of a chunk on ex that landed and
+// are due now, once the chunk commits, for the hub ctx carries (noteWake).
+// Without one it does nothing.
+func noteLandedRows(ctx context.Context, ex Executor, rows []jobRow, landed map[string]struct{}) {
+	hub := wakeupsFrom(ctx)
+	if hub == nil || len(landed) == 0 {
+		return
+	}
+	now := processNow(ctx)
+	var queues []string
+	for i := range rows {
+		if _, ok := landed[rows[i].ID]; ok && rowDueAt(&rows[i], now) && !slices.Contains(queues, rows[i].Queue) {
+			queues = append(queues, rows[i].Queue)
+		}
+	}
+	noteWake(ctx, hub, ex, false, queues)
 }
 
 // chunkSizeFor resolves the rows-per-statement for a bulk insert on the given

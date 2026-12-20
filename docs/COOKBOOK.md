@@ -474,3 +474,31 @@ runID, err := flywheel.SeedRun(ctx, ex, flywheel.RunSeed{JobID: jobID, Attempt: 
 A unique-key collision comes back as an `*AlreadyEnqueuedError` and leaves your transaction usable, so your
 other writes still commit; in a batch it is a skipped row, never an error. [`DATABASE.md`](DATABASE.md) has
 the adapters and the dialect rules.
+
+**Wake the runners after you commit.** With a hub wired ([`TUNING.md`](TUNING.md#wake-ups)), go-flywheel wakes
+runners after every commit it makes, but it cannot see yours: an insert on your transaction wakes nothing on
+its own, because a runner woken before your commit would find nothing to claim. Either let your transaction
+run the wake once it has committed, by giving its executor an `AfterCommit` method (`flywheel.AfterCommitter`):
+
+```go
+type hookedTx struct{ flywheel.Executor; tx *myTx } // myTx runs its OnCommit funcs after COMMIT
+func (h hookedTx) AfterCommit(fn func())            { h.tx.OnCommit(fn) }
+func (h hookedTx) Dialect() flywheel.Dialect        { return flywheel.DialectPostgres } // forward the real one
+_, err := flywheel.Insert(ctx, client, ShipOrder{ID: orderID},
+    flywheel.InsertOpts{Exec: hookedTx{pgxexec.Wrap(tx.Tx), tx}})
+```
+
+or call `Wake` yourself once the commit has returned:
+
+```go
+_, err := flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, flywheel.InsertOpts{Exec: pgxexec.Wrap(tx)})
+// … the rest of your writes …
+if err := tx.Commit(ctx); err == nil {
+    wakeups.Wake(ctx, "default") // the queue the job went to
+}
+```
+
+A wrapper that adds `AfterCommit` must forward `Dialect` too: an executor without it is treated as PostgreSQL,
+so a wrapped SQLite transaction would be sent PostgreSQL's SQL. A rollback must never run the functions. GORM
+has no after-commit callback, and `gdb.Transaction` returns only once its commit is done, so call `Wake` after
+it returns nil. Either way the wake is a hint: without one, the runners find the job at their next poll.

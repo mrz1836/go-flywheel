@@ -686,11 +686,15 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 		return out, nil
 	}
 	now := clockOf(ctx, ex)
-	moved, err := r.write(ctx, ex, change, ids, now)
+	wakes := r.wakes(ctx)
+	moved, queues, err := r.write(ctx, ex, change, ids, now, wakes)
 	if err != nil {
 		return bulkApplied{}, err
 	}
 	out.changed = rowsIn(locked, moved)
+	if wakes {
+		r.noteRunnable(ctx, ex, out.changed, moved, queues)
+	}
 	if r.spec.Action == BulkCancel {
 		if out.fired, err = fireParentsBarriers(ctx, ex, out.changed); err != nil {
 			return bulkApplied{}, err
@@ -700,6 +704,49 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 		return bulkApplied{}, err
 	}
 	return out, nil
+}
+
+// wakes reports whether a batch of the run wakes the queues of the jobs it
+// changes, once it commits: with a hub on ctx, a retry due now (no Delay), a
+// resume, and a reschedule to a time not in the future. The others leave no job
+// claimable now.
+func (r *bulkRun) wakes(ctx context.Context) bool {
+	if wakeupsFrom(ctx) == nil {
+		return false
+	}
+	switch r.spec.Action {
+	case BulkRetry:
+		return r.spec.Retry.Delay <= 0
+	case BulkResume:
+		return true
+	case BulkReschedule:
+		return !r.spec.RescheduleAt.After(processNow(ctx))
+	default:
+		return false
+	}
+}
+
+// noteRunnable wakes, once the batch on ex commits, the queues of the changed
+// jobs now claimable: queues[i] is moved[i]'s. A resumed job keeps its
+// scheduled_at, so one due later wakes nothing; a rescheduled job that was
+// paused stays paused.
+func (r *bulkRun) noteRunnable(ctx context.Context, ex Executor, changed []bulkCandidate, moved, queues []string) {
+	queueOf := make(map[string]string, len(moved))
+	for i, id := range moved {
+		queueOf[id] = queues[i]
+	}
+	now := processNow(ctx)
+	var due []string
+	for _, c := range changed {
+		switch {
+		case r.spec.Action == BulkResume && c.ScheduledAt.After(now):
+			continue
+		case r.spec.Action == BulkReschedule && JobState(c.State) == StatePaused:
+			continue
+		}
+		due = append(due, queueOf[c.ID])
+	}
+	noteRunnable(ctx, ex, distinctQueues(due)...)
 }
 
 // rowsIn returns the rows whose ids are in ids, in the rows' order.
@@ -851,10 +898,11 @@ func (r *bulkRun) lockCandidates(ctx context.Context, ex Executor, ids []string)
 // on the action's source states, and under a forced retry never puts a second
 // live job on a key nor a cancelled job whose attempt still runs back to
 // available; a delete removes each job's finish-log entries, runs, and row, in
-// retention's order.
+// retention's order. With readQueues an update also returns each changed
+// job's queue, queues[i] being the i-th id's (updateJobsReturningIDs).
 func (r *bulkRun) write(
-	ctx context.Context, ex Executor, change []bulkCandidate, slots []string, now dbClock,
-) ([]string, error) {
+	ctx context.Context, ex Executor, change []bulkCandidate, slots []string, now dbClock, readQueues bool,
+) (moved, queues []string, err error) {
 	ids := make([]string, len(change))
 	for i, c := range change {
 		ids[i] = c.ID
@@ -862,12 +910,12 @@ func (r *bulkRun) write(
 	if r.spec.Action == BulkDelete {
 		deleted, err := deleteJobRowsOn(ctx, ex, ids)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if deleted != int64(len(ids)) {
-			return nil, fmt.Errorf("deleted %d of %d jobs: the others changed while they were locked", deleted, len(ids))
+			return nil, nil, fmt.Errorf("deleted %d of %d jobs: the others changed while they were locked", deleted, len(ids))
 		}
-		return ids, nil
+		return ids, nil, nil
 	}
 	return updateJobsReturningIDs(ctx, ex, r.updates(slots, now), func(a *sqlArgs) string {
 		guard := "id IN (SELECT jobs.id FROM jobs WHERE " + strings.Join(r.candidateConds(a, ids), " AND ") +
@@ -876,7 +924,7 @@ func (r *bulkRun) write(
 			guard += " AND NOT " + activeKeyHeld("jobs") + " AND NOT " + cancelledAttemptStillRuns("jobs")
 		}
 		return guard
-	})
+	}, readQueues)
 }
 
 // updates is the column map the action writes at now, the single-job

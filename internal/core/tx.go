@@ -24,6 +24,11 @@ import (
 // of its own or end this one early. A rollback runs on a context without ctx's
 // cancellation, so a call cancelled part-way, often the reason it failed, still
 // ends what it opened. The commit, or a savepoint's release, runs on ctx.
+//
+// The wakes fn's statements note (noteWake) are sent only once they are
+// committed: after the commit of a transaction inTx began, and, for a
+// savepoint, after the commit of the transaction it sits in (pendingWakes).
+// A rollback drops them.
 func inTx(ctx context.Context, ex Executor, fn func(Executor) error) error {
 	ex = withSQLiteTimes(ex)
 	if b, ok := ex.(Beginner); ok {
@@ -71,13 +76,15 @@ func inBegunTx(ctx context.Context, b Beginner, fn func(Executor) error) error {
 			return err
 		}
 	}
-	if err := fn(&txScope{ex: tx}); err != nil {
+	scope := &txScope{ex: tx}
+	if err := fn(scope); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 	ended = true
+	scope.wakes.flush(ctx)
 	return nil
 }
 
@@ -86,10 +93,16 @@ func inBegunTx(ctx context.Context, b Beginner, fn func(Executor) error) error {
 const savepointPrefix = "flywheel_sp_"
 
 // inSavepoint runs fn in a savepoint of the transaction ex runs on.
+//
+// The wakes fn's statements note wait for the transaction's commit: a released
+// savepoint hands them to the scope it was opened in, or, when it is the
+// outermost in a caller's transaction, to the transaction's AfterCommitter
+// (pendingWakes.handOff). A savepoint rolled back drops them.
 func inSavepoint(ctx context.Context, ex Executor, fn func(Executor) error) error {
 	conn, depth := ex, 1
-	if scope, ok := ex.(*txScope); ok {
-		conn, depth = scope.ex, scope.depth+1
+	parent, nested := ex.(*txScope)
+	if nested {
+		conn, depth = parent.ex, parent.depth+1
 	}
 	name := savepointPrefix + strconv.Itoa(depth)
 	if _, err := conn.Exec(ctx, "SAVEPOINT "+name); err != nil {
@@ -105,13 +118,15 @@ func inSavepoint(ctx context.Context, ex Executor, fn func(Executor) error) erro
 			_, _ = conn.Exec(end, "RELEASE SAVEPOINT "+name)
 		}
 	}()
-	if err := fn(&txScope{ex: conn, depth: depth}); err != nil {
+	scope := &txScope{ex: conn, depth: depth}
+	if err := fn(scope); err != nil {
 		return err
 	}
 	if _, err := conn.Exec(ctx, "RELEASE SAVEPOINT "+name); err != nil {
 		return err
 	}
 	released = true
+	scope.wakes.handOff(ctx, parent, ex)
 	return nil
 }
 
@@ -119,9 +134,25 @@ func inSavepoint(ctx context.Context, ex Executor, fn func(Executor) error) erro
 // transaction inTx began (depth 0), or of the savepoint at depth inside one. It
 // exposes only the statements, so nothing inside can end the transaction early,
 // and it carries the depth a savepoint opened inside it takes the next of.
+//
+// It also carries the wakes its statements noted, which wait for the commit.
+// They ride on the executor because every statement in the transaction
+// receives it, while the context a statement runs on is its caller's.
 type txScope struct {
 	ex    Executor
 	depth int
+	// wakes is nil until a statement notes one, so a transaction that wakes
+	// nothing allocates nothing for it.
+	wakes *pendingWakes
+}
+
+// noteWakes records that the scope's transaction wakes queues on hub once it
+// commits.
+func (s *txScope) noteWakes(hub *Wakeups, resume bool, queues []string) {
+	if s.wakes == nil {
+		s.wakes = &pendingWakes{}
+	}
+	s.wakes.add(hub, resume, queues)
 }
 
 // Dialect implements DialectProvider: the dialect of the transaction's

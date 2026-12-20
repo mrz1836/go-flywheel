@@ -1,0 +1,97 @@
+package node
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	ft "github.com/mrz1836/go-flywheel/flywheeltest"
+	core "github.com/mrz1836/go-flywheel/internal/core"
+	"github.com/stretchr/testify/require"
+)
+
+// idleSignal is a Driver that closes empty once a claim comes back empty: from
+// then on its Runner is waiting out its poll interval.
+type idleSignal struct {
+	core.Driver
+
+	once  sync.Once
+	empty chan struct{}
+}
+
+func newIdleSignal(d core.Driver) *idleSignal {
+	return &idleSignal{Driver: d, empty: make(chan struct{})}
+}
+
+// Dequeue implements core.Driver.
+func (d *idleSignal) Dequeue(
+	ctx context.Context, queues []string, class core.ExecutorClass, claimAny bool, limit int, lease time.Duration,
+) ([]core.RawJob, error) {
+	jobs, err := d.Driver.Dequeue(ctx, queues, class, claimAny, limit, lease)
+	if err == nil && len(jobs) == 0 {
+		d.once.Do(func() { close(d.empty) })
+	}
+	return jobs, err
+}
+
+// awaitIdle waits for d's Runner to make an empty claim.
+func awaitIdle(t *testing.T, d *idleSignal) {
+	t.Helper()
+	select {
+	case <-d.empty:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the runner made no claim within 15s")
+	}
+}
+
+// TestNodeWakeupsReachItsComponents proves NodeConfig.Wakeups reaches each
+// component that leaves its own nil: a configured runner, an added one, and the
+// Scheduler. Each runner polls once a minute, so a job claimed within seconds
+// was claimed because a wake reached it.
+func TestNodeWakeupsReachItsComponents(t *testing.T) {
+	t.Parallel()
+	db := ft.NewWALFileDB(t)
+	reg := core.NewRegistry()
+	w := &ft.SuccessWorker{}
+	core.Register(reg, w)
+	hub := core.NewWakeups()
+	runner := func(d core.Driver, queue string) core.RunnerConfig {
+		cfg := sqliteRunner(db, reg)
+		cfg.Driver, cfg.Queues, cfg.PollInterval = d, []string{queue}, time.Minute
+		return cfg
+	}
+	configured := newIdleSignal(core.NewSQLiteDriver(db))
+	added := newIdleSignal(core.NewSQLiteDriver(db))
+
+	node, err := NewNode(NodeConfig{
+		Runners: []core.RunnerConfig{runner(configured, "periodic")},
+		Scheduler: &core.SchedulerConfig{
+			DB: db, Client: core.NewClient(db), Driver: core.NewSQLiteDriver(db), TickInterval: 20 * time.Millisecond,
+		},
+		Wakeups: hub,
+	})
+	require.NoError(t, err)
+	_, err = node.AddRunner(runner(added, "added"))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runErr := make(chan error, 1)
+	go func() { runErr <- node.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-runErr)
+	})
+	awaitIdle(t, configured)
+	awaitIdle(t, added)
+
+	client := core.NewClientWithOptions(db, core.ClientOpts{Wakeups: hub})
+	_, err = core.Insert(t.Context(), client, ft.SuccessArgs{}, core.InsertOpts{Queue: "added"})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return w.Calls.Load() == 1 }, 2*time.Second, 5*time.Millisecond,
+		"the added runner was woken by the insert")
+
+	ft.InstallPeriodic(t, db, "wake-fire", "test.success", time.Now().Add(-time.Minute), true)
+	require.Eventually(t, func() bool { return w.Calls.Load() == 2 }, 2*time.Second, 5*time.Millisecond,
+		"the Scheduler's fire woke the configured runner")
+}

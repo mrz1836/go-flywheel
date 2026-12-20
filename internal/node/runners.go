@@ -104,8 +104,9 @@ func checkName(runners []*hostedRunner, name string) error {
 //
 // cfg is validated as NewNode validates a configured runner, through
 // NewRunner, and a non-empty cfg.Name another runner on the node has is
-// refused with ErrDuplicateRunner. Once the node has begun to drain, or its
-// Run has returned, AddRunner refuses with ErrNodeDraining.
+// refused with ErrDuplicateRunner. A cfg with no Wakeups takes
+// NodeConfig.Wakeups, as a configured runner does. Once the node has begun to
+// drain, or its Run has returned, AddRunner refuses with ErrNodeDraining.
 //
 // On a running node the runner starts claiming at once, and a registering node
 // writes its row before AddRunner returns rather than at the next heartbeat. A
@@ -117,7 +118,7 @@ func checkName(runners []*hostedRunner, name string) error {
 // AddRunner is safe to call concurrently with Run, RemoveRunner, a drain, and
 // itself. The handle it returns is what RemoveRunner takes.
 func (n *Node) AddRunner(cfg core.RunnerConfig) (RunnerHandle, error) {
-	hr, err := newHostedRunner(cfg)
+	hr, err := newHostedRunner(withNodeWakeups(cfg, n.cfg.Wakeups))
 	if err != nil {
 		return RunnerHandle{}, fmt.Errorf("flywheel: node add runner: %w", err)
 	}

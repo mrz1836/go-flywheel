@@ -836,8 +836,14 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 			}
 		}
 		now := clockOf(ctx, ex)
-		if err := updateLockedJob(ctx, ex, job, retryUpdates(now, opts)); err != nil {
+		// A Delay defers the re-run, and polling finds it when it is due.
+		wakes := wakeupsFrom(ctx) != nil && opts.Delay <= 0
+		queue, err := updateLockedJob(ctx, ex, job, retryUpdates(now, opts), wakes)
+		if err != nil {
 			return err
+		}
+		if wakes {
+			noteRunnable(ctx, ex, queue)
 		}
 		return recordAudit(ctx, ex, actor, now, []auditChange{{
 			target: AuditTargetJob, targetID: id, action: AuditRetried, details: retryDetails(from, opts),
@@ -1025,7 +1031,7 @@ func CancelJob(ctx context.Context, db Executor, id string) error {
 			return controlMiss(from)
 		}
 		now := clockOf(ctx, ex)
-		if err := updateLockedJob(ctx, ex, job, map[string]any{
+		if _, err := updateLockedJob(ctx, ex, job, map[string]any{
 			"state":        string(StateCancelled),
 			"leased_until": nil,
 			// The running attempt is not interrupted here, but its claim is:
@@ -1034,7 +1040,7 @@ func CancelJob(ctx context.Context, db Executor, id string) error {
 			"lease_token":  nil,
 			"finalized_at": now.value(),
 			"updated_at":   now.value(),
-		}); err != nil {
+		}, false); err != nil {
 			return err
 		}
 		if job.ParentJobID != nil {
@@ -1130,6 +1136,11 @@ type scopeTransition struct {
 	// fireBarrier runs the parent's barrier check after each batch that changed a
 	// child. Only a transition into a terminal state sets it: the cancel.
 	fireBarrier bool
+	// wakes wakes the queues of the children each batch changed, once it
+	// commits, when the context carries a hub: the resume. The batch reads no
+	// scheduled_at, so a child paused while deferred costs a woken runner one
+	// empty claim.
+	wakes bool
 }
 
 // PauseByParent holds every claimable child of a parent — available, retryable,
@@ -1180,6 +1191,7 @@ func ResumeByParent(ctx context.Context, db Executor, parentJobID string, opts S
 		updates: func(now dbClock) map[string]any {
 			return map[string]any{"state": string(StateAvailable), "updated_at": now.value()}
 		},
+		wakes: true,
 	})
 }
 
@@ -1332,15 +1344,19 @@ func scopeBatch(
 		if e != nil {
 			return e
 		}
-		moved, e := updateJobsReturningIDs(ctx, ex, t.updates(clockAt(ctx, ex, now)), func(a *sqlArgs) string {
+		wakes := t.wakes && wakeupsFrom(ctx) != nil
+		moved, queues, e := updateJobsReturningIDs(ctx, ex, t.updates(clockAt(ctx, ex, now)), func(a *sqlArgs) string {
 			return "id IN " + a.bindList(ids) + " AND state IN " + a.bindList(t.source)
-		})
+		}, wakes)
 		if e != nil {
 			return e
 		}
 		changed = int64(len(moved))
 		if changed == 0 {
 			return nil
+		}
+		if wakes {
+			noteRunnable(ctx, ex, distinctQueues(queues)...)
 		}
 		if t.fireBarrier {
 			if fired, e = fireBarrierIfCompleteOn(ctx, ex, parentJobID, "", nil); e != nil {

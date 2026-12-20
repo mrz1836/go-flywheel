@@ -35,6 +35,7 @@ type Client struct {
 	writeDB  Executor
 	registry *Registry
 	hook     InsertHook
+	wakeups  *Wakeups
 }
 
 // ClientOpts configures a Client. The zero value applies no worker defaults and
@@ -50,6 +51,13 @@ type ClientOpts struct {
 	// follow-ups, barrier continuations, and periodic fires the runtime inserts.
 	// See InsertHook.
 	InsertHook InsertHook
+	// Wakeups is the hub an insert through the Client wakes once the job is
+	// committed and due: at once after an insert on a pool, after each chunk's
+	// commit for InsertMany, and, on a caller's transaction, through its
+	// executor's AfterCommitter, or not at all without one (call Wake after the
+	// commit). A job due later wakes nothing. Nil wakes nothing, and a hub on
+	// the insert's context (WithWakeups) wins. See Wakeups.
+	Wakeups *Wakeups
 }
 
 // NewClient returns a Client that enqueues onto db, applies no worker defaults,
@@ -66,7 +74,9 @@ func NewClient(db Executor) *Client {
 // db may be a pool or a transaction. On a pool, each chunk of InsertMany is
 // written in a transaction of its own; on a transaction, every insert joins it.
 func NewClientWithOptions(db Executor, opts ClientOpts) *Client {
-	return &Client{writeDB: withSQLiteTimes(db), registry: opts.Registry, hook: opts.InsertHook}
+	return &Client{
+		writeDB: withSQLiteTimes(db), registry: opts.Registry, hook: opts.InsertHook, wakeups: opts.Wakeups,
+	}
 }
 
 // withKindDefaults fills each field of opts the call leaves zero from kind's
@@ -199,12 +209,42 @@ func (c *Client) insertOn(
 	err = ex.QueryRow(ctx, query, insertArgsOn(&row, now)...).Scan(&got)
 	switch {
 	case err == nil:
+		c.noteInserted(ctx, ex, &row, origin)
 		return got, false, nil
 	case errors.Is(err, sql.ErrNoRows), isUniqueViolation(err):
 		return "", true, nil
 	default:
 		return "", false, fmt.Errorf("jobs: insert: %w", err)
 	}
+}
+
+// noteInserted wakes row's queue once its insert on ex commits, when the row
+// is due now (rowDueNow) or origin says it is, for the context's hub, else the
+// Client's. Without either it does nothing, and reads no clock.
+func (c *Client) noteInserted(ctx context.Context, ex Executor, row *jobRow, origin insertOrigin) {
+	hub := wakeupsFrom(ctx)
+	if hub == nil {
+		hub = c.wakeups
+	}
+	if hub == nil || (!origin.dueNow && !rowDueNow(ctx, row)) {
+		return
+	}
+	noteWake(ctx, hub, ex, false, []string{row.Queue})
+}
+
+// rowDueNow reports whether row, built for an insert, is claimable now: a row
+// the database stamps (a zero scheduled_at) is, and one with a time is when
+// that time is not after the context clock's reading. It is the process's
+// reading, so a ScheduleAt within the skew between this host and the database
+// may wake a runner that finds the job not yet due; that costs one claim.
+func rowDueNow(ctx context.Context, row *jobRow) bool {
+	return row.ScheduledAt.IsZero() || rowDueAt(row, processNow(ctx))
+}
+
+// rowDueAt reports whether row is claimable at now: its scheduled_at is unset
+// (the database stamps it) or not after now.
+func rowDueAt(row *jobRow, now time.Time) bool {
+	return row.ScheduledAt.IsZero() || !row.ScheduledAt.After(now)
 }
 
 // insertJobColumns is the column list of a jobs insert, in insertArgs' order.

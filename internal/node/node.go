@@ -119,6 +119,14 @@ type NodeConfig struct {
 	// one registering Node per process: a run joins its node by executor identity
 	// and lifetime, and two in one process would share both.
 	RegistryInterval time.Duration
+	// Wakeups is the hub the Node's components share: it fills the Wakeups of
+	// every runner config in Runners, of every one AddRunner adds, and of
+	// Scheduler, that leaves it nil. Hand the same hub to the Clients that
+	// enqueue (ClientOpts.Wakeups), and a job they commit wakes this Node's
+	// runners at once instead of at their next poll. Nil wires nothing. The Node
+	// does not close it: its owner does, once nothing wakes through it. See
+	// core.Wakeups.
+	Wakeups *core.Wakeups
 }
 
 // Node is a self-contained job-runtime process: it owns its runners, an optional
@@ -168,7 +176,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 
 	runners := make([]*hostedRunner, 0, len(cfg.Runners))
 	for i := range cfg.Runners {
-		hr, err := newHostedRunner(cfg.Runners[i])
+		hr, err := newHostedRunner(withNodeWakeups(cfg.Runners[i], cfg.Wakeups))
 		if err != nil {
 			return nil, fmt.Errorf("flywheel: node runner[%d]: %w", i, err)
 		}
@@ -184,8 +192,12 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	// accept different configurations.
 	var scheduler *core.Scheduler
 	if cfg.Scheduler != nil {
+		schedulerCfg := *cfg.Scheduler
+		if schedulerCfg.Wakeups == nil {
+			schedulerCfg.Wakeups = cfg.Wakeups
+		}
 		var err error
-		if scheduler, err = core.NewSchedulerWithConfig(*cfg.Scheduler); err != nil {
+		if scheduler, err = core.NewSchedulerWithConfig(schedulerCfg); err != nil {
 			return nil, fmt.Errorf("flywheel: node scheduler: %w", err)
 		}
 	}
@@ -201,6 +213,14 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		core.SetLeaderHolder(scheduler, n.registry.id)
 	}
 	return n, nil
+}
+
+// withNodeWakeups returns cfg with the node's hub when cfg names none.
+func withNodeWakeups(cfg core.RunnerConfig, w *core.Wakeups) core.RunnerConfig {
+	if cfg.Wakeups == nil {
+		cfg.Wakeups = w
+	}
+	return cfg
 }
 
 // nodeDB is the database a Node's own upkeep uses, its readiness ping and its

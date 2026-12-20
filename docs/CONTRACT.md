@@ -196,6 +196,17 @@ and a `SetQueueConcurrency` cap below what a runner runs only holds back its cla
 finish. Each lands on the next `Acquire` or within one queue-state refresh, not at the instant it commits,
 and a queue's cap binds each runner on its own: it is not a fleet-wide count.
 
+**Wake-ups are hints.** With a `Wakeups` hub, go-flywheel wakes runners once it commits work that makes jobs
+runnable, so an idle runner claims the work at once rather than at its next poll. No delivery depends on a
+wake: a runner polls as it always has, so a wake that is dropped, coalesced, or never sent (an insert on your
+transaction whose executor offers no `AfterCommit`, a notification whose connection failed) costs latency,
+never a job, and a wake never makes a job claimable before it is due. A wake goes out only after the commit,
+since a runner woken before it would find nothing to claim, and a rollback sends none. The PostgreSQL `NOTIFY`
+that carries a wake to other sessions never runs in your transaction, nor in one of go-flywheel's: a
+transaction that issues `NOTIFY` takes a database-wide lock at its commit and holds it through a synchronous
+standby's confirmation, and it fails to commit when the notification queue is full, so a stalled listener
+could otherwise fail your own writes. The hub sends it after the commit, on a connection of its own.
+
 **The scheduler elects a leader.** Any number of Schedulers may run on one database: two replicas, a
 rolling deploy's overlap, or a scheduler on every node. They elect one leader through a lease, a row of
 `job_leaders`, and only the leader runs what `Scheduler.Run` drives:

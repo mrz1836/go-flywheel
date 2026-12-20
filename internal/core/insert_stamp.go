@@ -315,6 +315,10 @@ func metadataJSON(requestID string, inherited traceContext, caller, hooked map[s
 type insertOrigin struct {
 	source       InsertSource
 	periodicSlug string
+	// dueNow marks a row due now by construction, whatever its scheduled_at
+	// reads against this process's clock: a manual periodic run, due at the
+	// database's now.
+	dueNow bool
 }
 
 // insertClientKey carries a Client on the context a Runner finalizes on, or a
