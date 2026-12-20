@@ -297,7 +297,7 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 			opts.UniqueActiveKey = periodicActiveKey(slug)
 		}
 		jobID, collided, err := c.insert(ctx, row.Kind, payload, opts,
-			insertOrigin{source: InsertSourcePeriodic, periodicSlug: slug})
+			insertOrigin{source: InsertSourcePeriodic, periodicSlug: slug, dueNow: true})
 		if err != nil {
 			return err
 		}

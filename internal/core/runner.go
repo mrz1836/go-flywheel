@@ -923,6 +923,12 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) error {
 	// "stop claiming", never "abandon a running job".
 	defer func() { _ = r.pool.waitIdle(context.WithoutCancel(ctx)) }()
 
+	// A wake of any of the Runner's queues ends an idle wait early. Without a
+	// hub the subscription is nil, its channel is nil, and every wait runs its
+	// full length.
+	wakes := r.cfg.Wakeups.subscribe(r.cfg.Queues)
+	defer wakes.cancel()
+
 	var backoff pollBackoff
 	var starvation starvationTracker
 	for {
@@ -933,13 +939,21 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) error {
 			return r.stopResult(untilIdle)
 		}
 
+		// The channel is taken before the claim: a wake that lands while the
+		// claim runs, after it missed the job, closes this channel and ends the
+		// wait that follows at once.
+		woken := wakes.channel()
+		if wakes.takeResumed() {
+			r.expireQueueState()
+		}
+
 		// The paused set comes first, before a slot or a permit is taken: a
 		// Runner whose every queue is paused holds neither, and its iteration is
 		// an empty claim that reached no database, which waits for the next
 		// refresh — and for RunUntilIdle, ends it when nothing is pending.
 		queues := r.claimable(ctx)
 		if len(queues) == 0 {
-			if done, err := r.idle(ctx, loopCtx, &backoff, untilIdle, r.untilQueueStateRefresh()); done {
+			if done, err := r.idle(ctx, loopCtx, &backoff, untilIdle, r.untilQueueStateRefresh(), woken); done {
 				return err
 			}
 			continue
@@ -1009,7 +1023,7 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) error {
 			backoff.reset()
 			continue
 		}
-		if done, err := r.idle(ctx, loopCtx, &backoff, untilIdle, r.cfg.PollInterval); done {
+		if done, err := r.idle(ctx, loopCtx, &backoff, untilIdle, r.cfg.PollInterval, woken); done {
 			return err
 		}
 	}
@@ -1018,8 +1032,11 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) error {
 // idle ends an iteration that claimed nothing — an empty claim, or a Runner
 // whose every queue is paused — and reports whether the loop is done, with the
 // error run returns (nil when RunUntilIdle found nothing pending). Otherwise it
-// waits out wait before the next iteration.
-func (r *Runner) idle(ctx, loopCtx context.Context, backoff *pollBackoff, untilIdle bool, wait time.Duration) (bool, error) {
+// waits out wait before the next iteration, or until woken closes: a wake of
+// one of the Runner's queues since the iteration began.
+func (r *Runner) idle(
+	ctx, loopCtx context.Context, backoff *pollBackoff, untilIdle bool, wait time.Duration, woken <-chan struct{},
+) (bool, error) {
 	// An empty claim reached the database, but for RunUntilIdle the iteration
 	// is not over: the pending count is part of the same poll. Resetting the
 	// ladder here instead of after the count would mean a queue that is always
@@ -1061,7 +1078,7 @@ func (r *Runner) idle(ctx, loopCtx context.Context, backoff *pollBackoff, untilI
 		// paused queue); wait and poll again.
 	}
 
-	if err := r.sleep(loopCtx, wait); err != nil {
+	if err := r.sleepUnlessWoken(loopCtx, wait, woken); err != nil {
 		return true, r.ended(ctx, untilIdle)
 	}
 	return false, nil
@@ -1112,6 +1129,12 @@ func (r *Runner) checkSchema(ctx context.Context) error {
 
 // sleep waits d out, reporting ctx's error when the wait was cut short.
 func (r *Runner) sleep(ctx context.Context, d time.Duration) error {
+	return r.sleepUnlessWoken(ctx, d, nil)
+}
+
+// sleepUnlessWoken is sleep that also ends, with no error, when woken closes. A
+// nil woken never closes.
+func (r *Runner) sleepUnlessWoken(ctx context.Context, d time.Duration, woken <-chan struct{}) error {
 	if d <= 0 {
 		return nil
 	}
@@ -1121,6 +1144,8 @@ func (r *Runner) sleep(ctx context.Context, d time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
+		return nil
+	case <-woken:
 		return nil
 	}
 }
@@ -1678,8 +1703,10 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	// so the follow-ups and barrier continuations it declares take their kinds'
 	// Defaults, and the Client, whose InsertHook stamps them, without a change to
 	// the Driver interface. Only this context carries the Client: the worker's
-	// never does.
+	// never does. It also carries the Runner's hub, so the follow-ups and the
+	// continuation wake their queues once the finalize commits.
 	finalizeCtx := withInsertClient(withKindRegistry(ctx, r.cfg.Registry), r.cfg.Client)
+	finalizeCtx = withDefaultWakeups(finalizeCtx, r.cfg.Wakeups)
 	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at)
 	if err != nil {
 		// Nothing was persisted, so there is nothing to report. Emitting an event
@@ -1765,9 +1792,10 @@ func (r *Runner) finalizeUnknownKind(
 		result.Snooze = &delay
 		finalErr = ErrUnknownKind
 	}
-	// A discard can end a parent's last pending child, and the Client stamps the
-	// continuation that fires.
-	out, err := r.finalize(withInsertClient(ctx, r.cfg.Client), raw, runID, result, finalErr, &at)
+	// A discard can end a parent's last pending child: the Client stamps the
+	// continuation that fires, and the hub wakes its queue.
+	finalizeCtx := withDefaultWakeups(withInsertClient(ctx, r.cfg.Client), r.cfg.Wakeups)
+	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at)
 	if err != nil {
 		return err
 	}

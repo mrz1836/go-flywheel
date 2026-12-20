@@ -84,7 +84,9 @@ func PauseQueue(ctx context.Context, db Executor, queue string) error {
 // ResumeQueue resumes a queue PauseQueue paused: every Runner that claims from
 // it claims its jobs again within one RunnerConfig.QueueStateRefresh. It clears
 // the pause from the queue's job_queues row and keeps the row, so ListQueues
-// keeps listing the queue.
+// keeps listing the queue. Called with a hub on its context (WithWakeups), it
+// also wakes the queue's runners on that hub once it commits, and they read the
+// paused set again at once rather than at their next refresh.
 //
 // In the same transaction — a savepoint when db is a caller's transaction — it
 // writes one AuditResumed entry for the queue to the control history,
@@ -115,6 +117,9 @@ func ResumeQueue(ctx context.Context, db Executor, queue string) error {
 		if err != nil || changed == 0 {
 			return err
 		}
+		// The wake also tells each Runner on the hub to read the paused set
+		// again, rather than keep the queue paused until its refresh.
+		noteWake(ctx, wakeupsFrom(ctx), ex, true, []string{queue})
 		return recordAudit(ctx, ex, actor, now,
 			[]auditChange{{target: AuditTargetQueue, targetID: queue, action: AuditResumed}})
 	})

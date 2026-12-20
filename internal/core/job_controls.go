@@ -37,8 +37,15 @@ func RescheduleJob(ctx context.Context, db Executor, id string, at time.Time) er
 	}
 	return controlJob(ctx, db, actor, "reschedule", AuditRescheduled, id, waitingStates(),
 		func(ex Executor, job jobRow, now dbClock) (map[string]any, bool, error) {
-			if err := updateLockedJob(ctx, ex, job, map[string]any{"scheduled_at": at, "updated_at": now.value()}); err != nil {
+			// A paused job stays paused, and a job due later is found by polling.
+			wakes := wakeupsFrom(ctx) != nil && JobState(job.State) != StatePaused && !at.After(processNow(ctx))
+			upd := map[string]any{"scheduled_at": at, "updated_at": now.value()}
+			queue, err := updateLockedJob(ctx, ex, job, upd, wakes)
+			if err != nil {
 				return nil, false, err
+			}
+			if wakes {
+				noteRunnable(ctx, ex, queue)
 			}
 			return map[string]any{
 				"from_state": job.State,
@@ -75,7 +82,8 @@ func SetJobPriority(ctx context.Context, db Executor, id string, priority int) e
 			if job.Priority == priority {
 				return nil, false, nil
 			}
-			if err := updateLockedJob(ctx, ex, job, map[string]any{"priority": priority, "updated_at": now.value()}); err != nil {
+			upd := map[string]any{"priority": priority, "updated_at": now.value()}
+			if _, err := updateLockedJob(ctx, ex, job, upd, false); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{"from_state": job.State, "from": job.Priority, "to": priority}, true, nil
@@ -105,7 +113,8 @@ func PauseJob(ctx context.Context, db Executor, id string) error {
 			if JobState(job.State) == StatePaused {
 				return nil, false, nil
 			}
-			if err := updateLockedJob(ctx, ex, job, map[string]any{"state": string(StatePaused), "updated_at": now.value()}); err != nil {
+			upd := map[string]any{"state": string(StatePaused), "updated_at": now.value()}
+			if _, err := updateLockedJob(ctx, ex, job, upd, false); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{"from_state": job.State}, true, nil
@@ -135,8 +144,16 @@ func ResumeJob(ctx context.Context, db Executor, id string) error {
 			if JobState(job.State) != StatePaused {
 				return nil, false, nil
 			}
-			if err := updateLockedJob(ctx, ex, job, map[string]any{"state": string(StateAvailable), "updated_at": now.value()}); err != nil {
+			// The job keeps its scheduled_at: one paused while deferred stays
+			// deferred, and polling finds it when it is due.
+			wakes := wakeupsFrom(ctx) != nil && !job.ScheduledAt.After(processNow(ctx))
+			upd := map[string]any{"state": string(StateAvailable), "updated_at": now.value()}
+			queue, err := updateLockedJob(ctx, ex, job, upd, wakes)
+			if err != nil {
 				return nil, false, err
+			}
+			if wakes {
+				noteRunnable(ctx, ex, queue)
 			}
 			return map[string]any{"from_state": job.State}, true, nil
 		})

@@ -1344,6 +1344,7 @@ func (d *baseDriver) sweepBatch(
 		if err := fireDiscardedParentsBarriers(ctx, ex, jobs); err != nil {
 			return err
 		}
+		noteReclaimed(ctx, ex, jobs)
 		swept = make([]SweptJob, len(jobs))
 		for i, j := range jobs {
 			swept[i] = SweptJob{
@@ -1360,6 +1361,22 @@ func (d *baseDriver) sweepBatch(
 		return nil, fmt.Errorf("jobs: sweep: %w", err)
 	}
 	return swept, nil
+}
+
+// noteReclaimed wakes the queues of the jobs a sweep batch returned to
+// available, once the batch commits, for the hub ctx carries. A discarded job
+// wakes nothing; its continuation, if it fired one, woke its own queue.
+func noteReclaimed(ctx context.Context, ex Executor, jobs []reclaimedJob) {
+	if wakeupsFrom(ctx) == nil {
+		return
+	}
+	var queues []string
+	for _, j := range jobs {
+		if j.State == string(StateAvailable) && !slices.Contains(queues, j.Queue) {
+			queues = append(queues, j.Queue)
+		}
+	}
+	noteRunnable(ctx, ex, queues...)
 }
 
 // sweepReportKey is the context key a sweep's report travels under.

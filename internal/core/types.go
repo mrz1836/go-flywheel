@@ -475,6 +475,27 @@ type InsertOpts struct {
 	// gets the *AlreadyEnqueuedError. A failure of the read that names the holder
 	// aborts a PostgreSQL transaction like any failed statement; the collision is
 	// still reported.
+	//
+	// With a Wakeups hub (ClientOpts.Wakeups, or WithWakeups), an insert on the
+	// caller's transaction cannot wake runners itself: the runtime cannot see the
+	// commit, and a runner woken before it would find nothing. When Exec
+	// implements AfterCommitter, the wake is registered there and runs after the
+	// commit; a wrapper that adds it forwards Dialect too:
+	//
+	//	type hookedTx struct{ Executor; tx *appTx } // appTx runs OnCommit funcs after COMMIT
+	//	func (h hookedTx) AfterCommit(fn func()) { h.tx.OnCommit(fn) }
+	//	func (h hookedTx) Dialect() Dialect      { return DialectPostgres }
+	//	_, err := Insert(ctx, c, args, InsertOpts{Exec: hookedTx{pgxexec.Wrap(tx.Tx), tx}})
+	//
+	// Otherwise call Wake once the commit has returned (with GORM, after
+	// Transaction returns nil):
+	//
+	//	_, err := Insert(ctx, c, args, InsertOpts{Queue: "mail", Exec: pgxexec.Wrap(tx)})
+	//	if err == nil && tx.Commit(ctx) == nil {
+	//		wakeups.Wake(ctx, "mail")
+	//	}
+	//
+	// Without either, runners find the job at their next poll.
 	Exec Executor
 	// RequestID, when non-empty, is stamped on the job's metadata so the
 	// Runner can thread it through ctx + slog on dequeue. Falls back to

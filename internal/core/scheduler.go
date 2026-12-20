@@ -72,6 +72,9 @@ type Scheduler struct {
 	// catchUpGrace is how late a CatchUpNone bucket may be and still fire
 	// (configureCatchUpGrace).
 	catchUpGrace time.Duration
+
+	// wakeups is SchedulerConfig.Wakeups.
+	wakeups *Wakeups
 }
 
 // SchedulerConfig configures a Scheduler. DB, Client, and Driver are required;
@@ -451,6 +454,7 @@ func NewSchedulerWithConfig(cfg SchedulerConfig) (*Scheduler, error) {
 		healthQueues:         slices.Clone(cfg.HealthQueues),
 		queueSampleInterval:  max(cfg.QueueSampleInterval, 0),
 		queueSampleRetention: cfg.QueueSampleRetention,
+		wakeups:              cfg.Wakeups,
 	}
 	if s.logger == nil {
 		s.logger = slog.Default()
@@ -914,6 +918,7 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 // so. Each fire is idempotent on its bucket's unique key, so a Tick beside the
 // leader's own enqueues no bucket twice.
 func (s *Scheduler) Tick(ctx context.Context) (int, error) {
+	ctx = withDefaultWakeups(ctx, s.wakeups)
 	ex := withSQLiteTimes(s.db)
 	// One now for the whole tick: on PostgreSQL the database's, so whether a
 	// definition is due, its buckets and its next fire follow the database's
@@ -978,7 +983,8 @@ func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
 	reportCtx, report := withSweepReport(ctx)
 	// The call is marked, so on PostgreSQL a built-in driver judges expiry, and
 	// stamps the reclaim, by the database's now() rather than start.
-	n, err := s.driver.Sweep(withRuntimeCall(withInsertClient(reportCtx, s.client), &runtimeCall{}), start)
+	sweepCtx := withDefaultWakeups(withInsertClient(reportCtx, s.client), s.wakeups)
+	n, err := s.driver.Sweep(withRuntimeCall(sweepCtx, &runtimeCall{}), start)
 	duration := processNow(ctx).Sub(start)
 	jobs := report.list()
 	discarded := 0

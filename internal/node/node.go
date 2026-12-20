@@ -176,7 +176,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 
 	runners := make([]*hostedRunner, 0, len(cfg.Runners))
 	for i := range cfg.Runners {
-		hr, err := newHostedRunner(cfg.Runners[i])
+		hr, err := newHostedRunner(withNodeWakeups(cfg.Runners[i], cfg.Wakeups))
 		if err != nil {
 			return nil, fmt.Errorf("flywheel: node runner[%d]: %w", i, err)
 		}
@@ -192,8 +192,12 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	// accept different configurations.
 	var scheduler *core.Scheduler
 	if cfg.Scheduler != nil {
+		schedulerCfg := *cfg.Scheduler
+		if schedulerCfg.Wakeups == nil {
+			schedulerCfg.Wakeups = cfg.Wakeups
+		}
 		var err error
-		if scheduler, err = core.NewSchedulerWithConfig(*cfg.Scheduler); err != nil {
+		if scheduler, err = core.NewSchedulerWithConfig(schedulerCfg); err != nil {
 			return nil, fmt.Errorf("flywheel: node scheduler: %w", err)
 		}
 	}
@@ -209,6 +213,14 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		core.SetLeaderHolder(scheduler, n.registry.id)
 	}
 	return n, nil
+}
+
+// withNodeWakeups returns cfg with the node's hub when cfg names none.
+func withNodeWakeups(cfg core.RunnerConfig, w *core.Wakeups) core.RunnerConfig {
+	if cfg.Wakeups == nil {
+		cfg.Wakeups = w
+	}
+	return cfg
 }
 
 // nodeDB is the database a Node's own upkeep uses, its readiness ping and its
