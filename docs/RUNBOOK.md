@@ -596,6 +596,36 @@ the nodes that stopped in the last day, as far back as retention keeps them.
 
 <br>
 
+## Symptom: `jobs: wake-up notify failed`
+
+A hub with `WakeupsOpts.Notify` could not send the notifications that carry its wakes to other sessions, and
+dropped them. Pick-up falls back to polling: every job is still claimed, by a runner in another process at its
+next `PollInterval`, and the runners in the process that committed were woken directly anyway. Nothing was lost,
+and the commit that woke succeeded.
+
+The line is logged at warn when a failure streak starts, then at most once a minute while it lasts:
+
+| Field | Meaning |
+|---|---|
+| `dropped_wakes` | the queues whose notification was dropped since the last line |
+| `retry_in` | how long until the notifier tries again: a second after the first failure, doubling to thirty, back to none after a send succeeds |
+| `error` | the failure; a line logged while the notifier waits to retry has none |
+
+What to check:
+
+- **Its connection.** The notifier keeps one connection it borrowed from `WakeupsOpts.DB`. A pool at its size
+  limit cannot lend it: size the pool one connection larger than its other users need. A restart, a failover,
+  or a `pg_terminate_backend` ends it, and the notifier connects again by itself; the streak ends with the first
+  send that succeeds.
+- **The notification queue.** A send fails at its commit when the server's notification queue is full, which
+  happens when a session has run `LISTEN` and stopped reading. `SELECT pg_notification_queue_usage()` shows how
+  full it is; find the session in `pg_stat_activity` and end it. This is why the notifier never sends from your
+  transaction: there, the full queue would fail your commit instead.
+- **The database itself.** Each send is bounded by five seconds, from borrowing the connection to the commit;
+  a database too slow for that is slow for every other statement too, and the symptoms above apply first.
+
+<br>
+
 ## Symptom: jobs deferred or discarded as `jobs: unknown job kind`
 
 A runner that claims a job of a kind its `Registry` does not register runs nothing. While the job is

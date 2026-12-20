@@ -45,6 +45,7 @@ throughout.
 - [What the job reads run](#what-the-job-reads-run)
 - [What the run and stats reads run](#what-the-run-and-stats-reads-run)
 - [What the controls run](#what-the-controls-run)
+- [What the wake-ups run](#what-the-wake-ups-run)
 - [How the core writes SQL](#how-the-core-writes-sql)
 - [Dialect rules](#dialect-rules)
 - [Soft delete](#soft-delete)
@@ -531,6 +532,36 @@ GORM's `Create` filled a zero time. `TestControlStatementCounts` pins these stat
 rolls the control back. The entries' `INSERT` no longer reads back `details` with `RETURNING`, which nothing
 used, and a single-row read writes `LIMIT 1` where GORM bound the 1 on PostgreSQL. What a GORM handle's own
 settings no longer change is under [Using a GORM handle](#using-a-gorm-handle).
+
+## What the wake-ups run
+
+A `Wakeups` hub adds no statement to the paths that wake through it. A wake in the process closes a channel the
+runners wait on, after the commit: the core collects the wakes a transaction it began notes, on the executor it
+hands the transaction's statements, and sends them once the transaction commits; a savepoint's go to the
+transaction it sits in, or, when it sits in yours, to your executor's `AfterCommit`. A statement on a pool,
+which commits on its own, wakes as soon as it returns.
+
+Two things read or write more:
+
+- **A control called with a hub reads back the queues it woke.** `RescheduleJob`, `ResumeJob`, `RetryJob` and
+  `RetryJobWithOptions` append ` RETURNING queue` to the job's guarded `UPDATE`, and `ResumeByParent`, `Replay`,
+  `ReplayByParent` and `BulkJobs` read `RETURNING id, queue` where they read `RETURNING id`, only when the call
+  wakes: a hub on the context, and work due now (no `Delay`, a reschedule to a time not in the future, a resume of
+  a job not deferred). Without a hub every statement is the one in the table above.
+- **The notifier, with `WakeupsOpts.Notify`,** keeps one connection it borrows from `WakeupsOpts.DB` with
+  `PinConn`, reads its channel once, `SELECT current_schema()`, and sends each batch of due queues in a
+  transaction of its own on that connection:
+
+  ```sql
+  BEGIN;
+  SET LOCAL synchronous_commit = off;
+  SELECT pg_notify($1, $2), pg_notify($3, $4);  -- channel and queue, up to 500 pairs a statement
+  COMMIT;
+  ```
+
+  Each send is bounded by five seconds. A send that fails ends the connection, and the next one connects again
+  after the backoff ([`RUNBOOK.md`](RUNBOOK.md#symptom-jobs-wake-up-notify-failed)). The notifier never sends on
+  a transaction of yours or of the core's.
 
 ## How the core writes SQL
 
