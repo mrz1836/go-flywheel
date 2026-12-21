@@ -1,35 +1,32 @@
-// Command dashboard-api is a read-only JSON API over a flywheel database — the
-// shape an external dashboard service takes when it imports flywheel and reads
-// the runtime's tables from its own database. It serves:
+// Command dashboard-api serves a flywheel database's operator API: every read
+// the runtime offers (jobs, runs, the finish feed, logs, queues, stats,
+// schedules, kinds, limiters, nodes, retention and the control history) as
+// versioned JSON under /v1, described by the OpenAPI document at
+// /v1/openapi.json. It is the shape an external dashboard service takes when it
+// imports flywheel and reads the runtime's tables from its own database.
 //
-//	GET /running            the jobs running now, slow ones flagged
-//	GET /queues             per-queue depth and lag
-//	GET /finished           the most recently finished jobs (?state=discarded&before=<finalized_at>,<id>)
-//	GET /stats              per-kind stats (?since=24h&kind=…&queue=…)
-//	GET /series             a trend series (?since=720h&interval=hour|day&kind=…&tz=America/New_York)
-//	GET /anomalies          the latest rolled hour's anomalies
-//	GET /jobs/{id}/runs     one job's attempts (?before_attempt=<attempt>)
-//
-// A /finished cursor is the previous page's last job: its finalized_at exactly
-// as the JSON carried it, a comma, and its id. URL-encode it — an RFC3339 offset
-// such as +02:00 carries a '+', which a query string otherwise reads as a space
-// (the handler restores one left unencoded, but a client should not rely on it).
+// The opsapi package does the serving; this program supplies what a host must:
+// the database, and an Authorize that decides who may read. Here that is one
+// bearer token, compared in constant time, and every route is a read. A real
+// host checks its own sign-in, and can decide per action and target.
 //
 // It writes nothing and runs no runtime: the database's own flywheel deployment
 // (a Node with a Scheduler whose StatsRollupInterval is set, or `flywheel serve`)
-// keeps the rollups the history endpoints read. It opens the database read-only
-// in spirit — nothing here calls a write API — so it can point at a replica.
+// keeps the rollups the history endpoints read. Nothing here calls a write API,
+// so it can point at a replica.
 //
-//	go run ./examples/dashboard-api -db 'file:flywheel.db?_pragma=busy_timeout(5000)'
-//	go run ./examples/dashboard-api -db "$DATABASE_URL" -dialect postgres
+//	DASHBOARD_TOKEN=s3cret go run ./examples/dashboard-api -db 'file:flywheel.db?_pragma=busy_timeout(5000)'
+//	DASHBOARD_TOKEN=s3cret go run ./examples/dashboard-api -db "$DATABASE_URL" -dialect postgres
+//	curl -H 'Authorization: Bearer s3cret' http://127.0.0.1:8090/v1/runs/running
 //
-// See docs/INTEGRATING.md for what each endpoint costs and how often to poll it.
+// See docs/INTEGRATING.md for the routes, the error format, and what each read
+// costs and how often to poll it.
 package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -37,7 +34,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -45,6 +41,7 @@ import (
 	_ "github.com/glebarez/go-sqlite" // the pure-Go SQLite driver, registered as "sqlite"
 	"github.com/jackc/pgx/v5/pgxpool"
 	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/opsapi"
 	"github.com/mrz1836/go-flywheel/pgxexec"
 )
 
@@ -52,6 +49,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:8090", "listen address")
 	dsn := flag.String("db", "file:flywheel.db?_pragma=busy_timeout(5000)", "database DSN")
 	dialect := flag.String("dialect", "sqlite", "sqlite or postgres")
+	token := flag.String("token", os.Getenv("DASHBOARD_TOKEN"), "the bearer token every request must carry (default $DASHBOARD_TOKEN)")
 	flag.Parse()
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
@@ -60,8 +58,13 @@ func main() {
 		logger.Error("open database", "error", err)
 		os.Exit(1)
 	}
+	handler, err := NewHandler(db, *token)
+	if err != nil {
+		logger.Error("build the API", "error", err)
+		os.Exit(1)
+	}
 
-	srv := &http.Server{Addr: *addr, Handler: NewHandler(db), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
@@ -98,142 +101,25 @@ func open(ctx context.Context, dialect, dsn string) (flywheel.Executor, error) {
 	}
 }
 
-// NewHandler returns the dashboard's routes over db. It is the embeddable part:
-// a host mounts it under its own mux, behind its own authentication — the
-// endpoints expose job metadata and error messages, so they are not for the
-// open internet.
-func NewHandler(db flywheel.Executor) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /running", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, r, func(ctx context.Context) (any, error) {
-			return flywheel.ListRunning(ctx, db, flywheel.ListRunningParams{
-				Kind: r.URL.Query().Get("kind"), Queue: r.URL.Query().Get("queue"), WithBaseline: true,
-			})
-		})
-	})
-	mux.HandleFunc("GET /queues", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, r, func(ctx context.Context) (any, error) { return flywheel.QueueDepths(ctx, db) })
-	})
-	mux.HandleFunc("GET /finished", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, r, func(ctx context.Context) (any, error) {
-			p := flywheel.ListFinishedParams{Kind: r.URL.Query().Get("kind"), Queue: r.URL.Query().Get("queue")}
-			if s := r.URL.Query().Get("state"); s != "" {
-				p.States = []flywheel.JobState{flywheel.JobState(s)}
-			}
-			if before := r.URL.Query().Get("before"); before != "" {
-				cursor, err := finishedCursor(before)
-				if err != nil {
-					return nil, err
-				}
-				p.Before = cursor
-			}
-			return flywheel.ListFinished(ctx, db, p)
-		})
-	})
-	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, r, func(ctx context.Context) (any, error) {
-			since, err := sinceParam(r, 24*time.Hour)
-			if err != nil {
-				return nil, err
-			}
-			now := time.Now()
-			return flywheel.Stats(ctx, db, flywheel.StatsParams{
-				From: now.Add(-since), To: now, Kind: r.URL.Query().Get("kind"), Queue: r.URL.Query().Get("queue"),
-			})
-		})
-	})
-	mux.HandleFunc("GET /series", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, r, func(ctx context.Context) (any, error) {
-			since, err := sinceParam(r, 7*24*time.Hour)
-			if err != nil {
-				return nil, err
-			}
-			loc := time.UTC
-			if tz := r.URL.Query().Get("tz"); tz != "" {
-				if loc, err = time.LoadLocation(tz); err != nil {
-					return nil, badRequest("tz: " + err.Error())
-				}
-			}
-			now := time.Now()
-			return flywheel.StatsSeries(ctx, db, flywheel.SeriesParams{
-				From: now.Add(-since), To: now, Kind: r.URL.Query().Get("kind"), Queue: r.URL.Query().Get("queue"),
-				Interval: flywheel.SeriesInterval(r.URL.Query().Get("interval")), Location: loc,
-			})
-		})
-	})
-	mux.HandleFunc("GET /anomalies", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, r, func(ctx context.Context) (any, error) {
-			return flywheel.Anomalies(ctx, db, flywheel.AnomalyParams{})
-		})
-	})
-	mux.HandleFunc("GET /jobs/{id}/runs", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, r, func(ctx context.Context) (any, error) {
-			p := flywheel.ListRunsParams{Limit: 50}
-			if raw := r.URL.Query().Get("before_attempt"); raw != "" {
-				attempt, err := strconv.Atoi(raw)
-				if err != nil || attempt <= 0 {
-					return nil, badRequest("before_attempt must be a positive attempt number")
-				}
-				p.BeforeAttempt = attempt
-			}
-			return flywheel.ListRuns(ctx, db, r.PathValue("id"), p)
-		})
-	})
-	return mux
-}
-
-// finishedCursor parses a /finished cursor, <RFC3339 finalized_at>,<id>.
-//
-// A '+' a client left unencoded reaches the handler as a space, and RFC3339
-// never contains one, so turning spaces back into '+' is lossless — and it keeps
-// paging working for every database whose timestamps carry a positive offset.
-func finishedCursor(raw string) (*flywheel.FinishedCursor, error) {
-	at, id, ok := strings.Cut(raw, ",")
-	if !ok || id == "" {
-		return nil, badRequest("before must be <RFC3339 finalized_at>,<id>")
+// NewHandler returns the operator API over db, behind token: a request without
+// "Authorization: Bearer <token>" is a 401. It refuses an empty token, so the
+// API is never served open.
+func NewHandler(db flywheel.Executor, token string) (http.Handler, error) {
+	if token == "" {
+		return nil, errors.New("a token is required: set -token or DASHBOARD_TOKEN")
 	}
-	t, err := time.Parse(time.RFC3339Nano, strings.ReplaceAll(at, " ", "+"))
-	if err != nil {
-		return nil, badRequest("before must be <RFC3339 finalized_at>,<id>: " + err.Error())
-	}
-	return &flywheel.FinishedCursor{FinalizedAt: t, ID: id}, nil
-}
-
-// errBadRequest marks a caller error, answered with 400 rather than 500.
-var errBadRequest = errors.New("bad request")
-
-// badRequest wraps msg as a 400.
-func badRequest(msg string) error { return fmt.Errorf("%w: %s", errBadRequest, msg) }
-
-// sinceParam reads ?since as a Go duration, defaulting to def.
-func sinceParam(r *http.Request, def time.Duration) (time.Duration, error) {
-	raw := r.URL.Query().Get("since")
-	if raw == "" {
-		return def, nil
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil || d <= 0 {
-		return 0, badRequest("since must be a positive duration like 24h")
-	}
-	return d, nil
-}
-
-// respond runs one read with a deadline and writes its result as JSON. A
-// validation error or a window the rollups do not cover is the caller's to fix
-// (400); anything else is the server's (500).
-func respond(w http.ResponseWriter, r *http.Request, read func(context.Context) (any, error)) {
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	out, err := read(ctx)
-	w.Header().Set("Content-Type", "application/json")
-	if err != nil {
-		status := http.StatusInternalServerError
-		if errors.Is(err, errBadRequest) || errors.Is(err, flywheel.ErrValidation) || errors.Is(err, flywheel.ErrStatsNotRolledUp) {
-			status = http.StatusBadRequest
-		}
-		w.WriteHeader(status)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-	_ = json.NewEncoder(w).Encode(out)
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	return opsapi.New(opsapi.Config{
+		DB: db,
+		Authorize: func(r *http.Request, _ opsapi.Action, _ opsapi.Target) (flywheel.Actor, error) {
+			given, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !ok || subtle.ConstantTimeCompare([]byte(given), []byte(token)) != 1 {
+				return flywheel.Actor{}, opsapi.ErrUnauthenticated
+			}
+			return flywheel.Actor{Type: flywheel.ActorUser, ID: "dashboard"}, nil
+		},
+		OnError: func(r *http.Request, err error) {
+			logger.Error("operator api", "path", r.URL.Path, "error", err)
+		},
+	})
 }
