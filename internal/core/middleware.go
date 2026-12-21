@@ -96,6 +96,12 @@ func (a Attempt) MetadataValue(key string) (any, bool) {
 //
 // A finalize whose claim was lost records the same outcome on the run, marked
 // superseded, and reports OnSupersede rather than OnFinish.
+//
+// A worker that completed its job in its own transaction (CompleteTx) and
+// committed is recorded as a success whatever it returns afterwards. Outcome
+// sees only res and err, so for a worker that returns an error after such a
+// commit it reports the failure the error alone would be, not the success the
+// Runner records.
 func (a Attempt) Outcome(ctx context.Context, res Result, err error) (RunOutcome, ErrorClass) {
 	res, err = settle(ctx, res, err, func(workErr error) error {
 		return &classifiedError{cause: workErr, class: errorClassOf(a.classifier, workErr)}
