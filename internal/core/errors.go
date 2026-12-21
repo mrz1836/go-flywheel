@@ -137,11 +137,15 @@ var ErrDecodeArgs = errors.New("jobs: decode args")
 // result is not applied to the job.
 var ErrJobCancelled = errors.New("jobs: job cancelled while running")
 
-// ErrClaimLost is the cause a Runner with RunnerConfig.CancelOnLostClaim gives a
-// running attempt's context when the runner finds its claim gone, because the
-// lease sweep reclaimed the job or another runner holds it now: read it with
-// context.Cause(ctx). A worker that sees it should stop, because a second attempt
-// may be running the same job and this attempt's result will be discarded.
+// ErrClaimLost reports that a running attempt no longer holds its job's claim,
+// because the lease sweep reclaimed the job, an operator cancelled or retried
+// it, or another runner holds it now. It is the cause a Runner with
+// RunnerConfig.CancelOnLostClaim gives the attempt's context when the runner
+// finds its claim gone: read it with context.Cause(ctx). CompleteTx returns it,
+// wrapped, when its fence matches no row; match it with errors.Is. A worker that
+// sees it should stop, rolling back a transaction it completed the job on,
+// because a second attempt may be running the same job and this attempt's
+// result will be discarded.
 var ErrClaimLost = errors.New("jobs: claim lost while running")
 
 // decodeArgsError is the error a registered worker's dispatch returns when the

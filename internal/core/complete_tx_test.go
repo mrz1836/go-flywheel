@@ -658,23 +658,27 @@ func completeTxWakesSuite(t *testing.T, open dbOpener) {
 		wokenBeforeCommit, wokenAfterCommit bool
 		registered                          int
 	}
-	setup := func(t *testing.T, fn func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs], sub *wakeSub) (seen, error)) (*ledgerEnv, *wakeSub, *seen) {
+	// setup returns the channel the queue's next wake closes, taken before the
+	// attempt: a subscription replaces a closed channel when asked for the
+	// next one.
+	setup := func(t *testing.T, fn func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs], woke <-chan struct{}) (seen, error)) (*ledgerEnv, <-chan struct{}, *seen) {
 		t.Helper()
 		hub := NewWakeups()
 		sub := hub.subscribe([]string{"receipts"})
 		t.Cleanup(sub.cancel)
+		woke := sub.channel()
 		got := &seen{}
 		e := newLedgerEnv(t, open, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs]) (Result, error) {
-			s, err := fn(ctx, e, job, sub)
+			s, err := fn(ctx, e, job, woke)
 			*got = s
 			return Result{}, err
 		}, InsertOpts{}, func(cfg *RunnerConfig) { cfg.Wakeups = hub })
-		return e, sub, got
+		return e, woke, got
 	}
 
 	t.Run("through the transaction's AfterCommitter", func(t *testing.T) {
 		t.Parallel()
-		e, sub, got := setup(t, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs], sub *wakeSub) (seen, error) {
+		e, woke, got := setup(t, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs], woke <-chan struct{}) (seen, error) {
 			var s seen
 			inner, err := e.db.Begin(ctx)
 			if err != nil {
@@ -688,38 +692,38 @@ func completeTxWakesSuite(t *testing.T, open dbOpener) {
 			if err := CompleteTx(ctx, tx, job, receipt); err != nil {
 				return s, err
 			}
-			s.wokenBeforeCommit, s.registered = woken(sub.channel()), tx.registered()
+			s.wokenBeforeCommit, s.registered = woken(woke), tx.registered()
 			if err := tx.commit(ctx); err != nil {
 				return s, err
 			}
-			s.wokenAfterCommit = woken(sub.channel())
+			s.wokenAfterCommit = woken(woke)
 			return s, nil
 		})
 		e.run(t)
 		assert.False(t, got.wokenBeforeCommit)
 		assert.Equal(t, 1, got.registered, "the wake waits on the transaction's own hook")
 		assert.True(t, got.wokenAfterCommit, "the commit's hook woke the queue")
-		assert.True(t, woken(sub.channel()))
+		assert.True(t, woken(woke))
 		e.assertCompletedOnce(t)
 	})
 
 	t.Run("through the Runner without one", func(t *testing.T) {
 		t.Parallel()
-		e, sub, got := setup(t, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs], sub *wakeSub) (seen, error) {
+		e, woke, got := setup(t, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs], woke <-chan struct{}) (seen, error) {
 			var s seen
 			err := e.postAndComplete(ctx, job, receipt)
-			s.wokenAfterCommit = woken(sub.channel())
+			s.wokenAfterCommit = woken(woke)
 			return s, err
 		})
 		e.run(t)
 		assert.False(t, got.wokenAfterCommit, "the worker's commit wakes nothing itself")
-		assert.True(t, woken(sub.channel()), "the Runner woke the queue once it confirmed the commit")
+		assert.True(t, woken(woke), "the Runner woke the queue once it confirmed the commit")
 		e.assertCompletedOnce(t)
 	})
 
 	t.Run("never after a rollback", func(t *testing.T) {
 		t.Parallel()
-		e, sub, got := setup(t, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs], _ *wakeSub) (seen, error) {
+		e, woke, _ := setup(t, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs], _ <-chan struct{}) (seen, error) {
 			var s seen
 			tx, err := e.db.Begin(ctx)
 			if err != nil {
@@ -734,8 +738,7 @@ func completeTxWakesSuite(t *testing.T, open dbOpener) {
 			return s, errors.New("rolled back")
 		})
 		e.run(t)
-		_ = got
-		assert.False(t, woken(sub.channel()), "a rolled-back completion wakes nothing")
+		assert.False(t, woken(woke), "a rolled-back completion wakes nothing")
 		assert.Zero(t, countJobsOfKind(t, e.db, "ledger.receipt"))
 		assert.Equal(t, string(StateRetryable), jobState(t, e.db, e.jobID))
 	})

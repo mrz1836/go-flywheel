@@ -125,7 +125,11 @@ type Args any
 type Worker[A Args] interface {
 	// Kind is the stable worker name, persisted as jobs.kind.
 	Kind() string
-	// Work runs the job. It executes outside any transaction.
+	// Work runs the job. It executes outside any transaction, and the Runner
+	// records what it returns afterwards, in a transaction of its own. A worker
+	// whose effect is a write to the runtime's own database can instead
+	// complete the job in its own transaction, with CompleteTx, so the write and
+	// the completion commit together.
 	Work(ctx context.Context, job *Job[A]) (Result, error)
 }
 
@@ -241,7 +245,9 @@ type Job[A Args] struct {
 	// progress carries SetProgress's reports to the attempt's heartbeat. It is
 	// nil on a Job the Runner did not build, which makes SetProgress a no-op.
 	progress *progressSink
-	// completion is the attempt's state for CompleteTx.
+	// completion is the attempt's state for CompleteTx, which completes the job
+	// on the worker's own transaction. It is nil on a Job the Runner did not
+	// build, which CompleteTx refuses.
 	completion *txCompletion
 }
 

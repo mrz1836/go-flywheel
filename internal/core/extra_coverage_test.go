@@ -236,10 +236,9 @@ func TestInsertChildSurfacesNonDuplicateError(t *testing.T) {
 func TestInsertFollowUpsPropagatesError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
 	closeDB(t, db)
 
-	_, err := d.insertFollowUps(context.Background(), db,
+	_, err := insertFollowUps(context.Background(), db, DriverOpts{},
 		[]FollowUp{{Kind: "k", Args: map[string]any{}}}, "parent", nil)
 	require.Error(t, err, "a follow-up insert failure aborts and is returned")
 }

@@ -2,23 +2,322 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// txCompletion is one attempt's completion state.
-type txCompletion struct {
-	runner  *Runner
-	raw     RawJob
-	runID   string
-	started time.Time
+// CompleteTx completes job as a success with result on tx, the worker's own
+// transaction, so the job's completion commits or rolls back with the worker's
+// writes. A worker whose effect is a write to the runtime's own database (a
+// state change, a ledger row, an aggregate) calls it last, just before its
+// commit, and a crash can then never leave the write done and the job still
+// running, or the job done and the write missing:
+//
+//	func (w PostWorker) Work(ctx context.Context, job *flywheel.Job[PostArgs]) (flywheel.Result, error) {
+//		tx, err := w.pool.Begin(ctx)
+//		if err != nil {
+//			return flywheel.Result{}, err
+//		}
+//		defer tx.Rollback(ctx)
+//		if _, err := tx.Exec(ctx, `INSERT INTO ledger (account, amount) VALUES ($1, $2)`,
+//			job.Args.Account, job.Args.Amount); err != nil {
+//			return flywheel.Result{}, err
+//		}
+//		if err := flywheel.CompleteTx(ctx, pgxexec.Wrap(tx), job, flywheel.Result{}); err != nil {
+//			return flywheel.Result{}, err
+//		}
+//		return flywheel.Result{}, tx.Commit(ctx)
+//	}
+//
+// It writes on tx what the Runner's finalize writes for a success, through the
+// same code: the job's state advance, under the same fence (the job must still
+// be running under this attempt's claim); result's FollowUps, with their kinds'
+// Defaults and the Runner's InsertHook, and its Barrier; the barrier check of
+// the job's parent; and the attempt's run row, with result's Output and
+// CostMicros, and its finish entry. They run in a savepoint, so a failure
+// undoes only them and leaves tx usable. None of it is visible to anyone else
+// until tx commits, and a rollback undoes it with the worker's own writes.
+//
+// After Work returns, the Runner reads the attempt's run row. If tx committed,
+// the job is done: the Runner reports the success to its Observer (OnFinish,
+// never OnSupersede) and finalizes nothing, so Work must commit or roll back
+// before it returns. An error Work returns after the commit does not undo the
+// completion: the Runner logs it at warn and ignores whatever Result Work
+// returned with it. If tx rolled back, the Runner finalizes what Work returned,
+// as it would have without CompleteTx. With a Wakeups hub, the follow-ups wake
+// their queues only after the commit: through tx's AfterCommitter when it has
+// one, otherwise from the Runner once its read confirms the commit.
+//
+// It returns ErrClaimLost, wrapped, when the attempt no longer holds its
+// claim: the lease sweep reclaimed the job, or an operator cancelled or retried
+// it. Roll back and return; the job belongs to another attempt now. It returns
+// a *ValidationError for a nil job, a Job the Runner did not build (one a test
+// constructs), a nil tx, a tx that can begin transactions (a pool, which would
+// commit the completion apart from the worker's writes), a result with Snooze
+// or Cancel, and a second call in one attempt, once a call has succeeded or
+// while one is still running. A call that failed does not count: the worker may
+// call again.
+//
+// From its state advance until the commit, tx holds the job's row lock on
+// PostgreSQL, and the write lock on SQLite, so the attempt's lease renewal
+// waits for the commit, and one that waits past its deadline logs a failed
+// renewal and retries; that is why CompleteTx comes last. With a
+// single-connection SQLite pool, claims and renewals wait for the worker's
+// transaction. A *sql.Tx on SQLite needs WrapSQL's WithDialect(DialectSQLite),
+// since WrapSQL detects the dialect only from a *sql.DB.
+//
+// On PostgreSQL the job's finish, and the run's, is the start of CompleteTx's
+// own statement, statement_timestamp(), rather than the start of tx, which may
+// have begun long before; the follow-ups are stamped with tx's now(), as any
+// insert in it is. On SQLite, or with a clock attached to ctx, it is the
+// process's reading.
+//
+// It completes successes only. A snooze, a retry or a cancel decides when the
+// job runs again, not anything about the worker's data, so those stay with the
+// Runner: return them from Work. A failure that must undo the worker's writes
+// is a rollback and a returned error. For an effect on another system, key it
+// on Job.EffectKey instead.
+func CompleteTx[A Args](ctx context.Context, tx Executor, job *Job[A], result Result) error {
+	if job == nil {
+		return newValidationError("job", "is nil")
+	}
+	return job.completion.complete(ctx, tx, result)
 }
 
-// CompleteTx completes job as a success with result on tx.
-func CompleteTx[A Args](_ context.Context, _ Executor, _ *Job[A], _ Result) error {
+// The states of an attempt's completion. A call moves it from idle to running,
+// and on to done when its statements succeed or back to idle when they fail.
+const (
+	completionIdle int32 = iota
+	completionRunning
+	completionDone
+)
+
+// txCompletion is one attempt's CompleteTx state, shared by the Job its worker
+// receives, the attempt's heartbeat, and the Runner's dispatch.
+type txCompletion struct {
+	runner *Runner
+	raw    RawJob
+	runID  string
+	// started is the Runner's reading at the attempt's start, on the process's
+	// monotonic clock; duration_ms is measured from it.
+	started time.Time
+
+	state atomic.Int32
+	// finished is CompleteTx's reading of the process's clock, the attempt's
+	// finish, and finishedOn the finish the rows hold: the database's stamp
+	// when its clock decided, else finished. took is how long CompleteTx's
+	// statements took. They are written before state becomes done and read
+	// only after it is.
+	finished, finishedOn time.Time
+	took                 time.Duration
+
+	// wakes are the follow-ups' wakes waiting for the commit, when the worker's
+	// transaction has no AfterCommitter of its own: the Runner sends them once
+	// its read confirms the commit, and drops them otherwise.
+	mu    sync.Mutex
+	wakes []func()
+}
+
+// complete is CompleteTx on the attempt c is, nil for a Job the Runner did not
+// build.
+func (c *txCompletion) complete(ctx context.Context, tx Executor, result Result) error {
+	switch {
+	case c == nil:
+		return newValidationError("job", "was not built by a Runner: CompleteTx completes the Job a Runner "+
+			"passes to Work")
+	case tx == nil:
+		return newValidationError("tx", "is nil")
+	case result.Snooze != nil || result.Cancel:
+		return newValidationError("result", "has Snooze or Cancel: CompleteTx records a success; return a "+
+			"snooze or a cancel from Work instead")
+	}
+	if _, ok := tx.(Beginner); ok {
+		return newValidationError("tx", "can begin transactions: pass the transaction the worker's writes "+
+			"run on, not a pool")
+	}
+	if !c.state.CompareAndSwap(completionIdle, completionRunning) {
+		return newValidationError("job", "is already completed in its transaction, or a CompleteTx for it "+
+			"is still running")
+	}
+	finished := processNow(ctx)
+	finishedOn, err := c.write(ctx, tx, result, finished)
+	if err != nil {
+		c.state.Store(completionIdle)
+		return fmt.Errorf("jobs: complete in transaction: %w", err)
+	}
+	c.finished, c.finishedOn, c.took = finished, finishedOn, processNow(ctx).Sub(finished)
+	c.state.Store(completionDone)
 	return nil
 }
 
-// runCompletedByAttempt reports whether runID was completed.
-func runCompletedByAttempt(_ context.Context, _ Executor, _ string) (bool, error) {
-	return false, nil
+// write runs a success finalize's statements on tx, in a savepoint, and returns
+// the finish the rows hold. Its context carries what the Runner's own finalize
+// context does, for the follow-ups and the barrier continuation: the Runner's
+// Registry, for their kinds' Defaults; its Client, whose InsertHook stamps
+// them; and its hub, whose wakes wait for the commit (completionTx).
+//
+// On PostgreSQL the state advance stamps the statement's time, and the run row
+// is given the instant the advance stored, so the job and the run agree.
+func (c *txCompletion) write(ctx context.Context, tx Executor, result Result, finishedAt time.Time) (time.Time, error) {
+	r := c.runner
+	opts := driverOptsOf(r.cfg.Driver)
+	ctx = withDefaultWakeups(withInsertClient(withKindRegistry(ctx, r.cfg.Registry), r.cfg.Client), r.cfg.Wakeups)
+	plan := planFinalize(c.raw, result, nil, finishedAt)
+	clk := clockAt(ctx, tx, finishedAt)
+	clk.statement = true
+	durationMs := int(finishedAt.Sub(c.started).Milliseconds())
+
+	finishedOn := finishedAt
+	err := inTx(ctx, completionTx{Executor: tx, completion: c}, func(ex Executor) error {
+		var out FinalizeOutcome
+		advanced, stamped, err := advanceAttempt(ctx, ex, opts, c.raw, plan, result, clk, &out)
+		if err != nil {
+			return err
+		}
+		if !advanced {
+			return ErrClaimLost
+		}
+		runClock := clk
+		if stamped != nil {
+			finishedOn = *stamped
+			runClock = dbClock{at: *stamped, postgres: true}
+		}
+		_, err = recordAttempt(ctx, ex, opts, c.raw, c.runID, plan, result, nil, runClock, durationMs, false)
+		return err
+	})
+	return finishedOn, err
+}
+
+// done reports whether a CompleteTx of the attempt has succeeded. It says
+// nothing about the commit, which is the worker's.
+func (c *txCompletion) done() bool {
+	return c != nil && c.state.Load() == completionDone
+}
+
+// committed reports whether the attempt's CompleteTx has committed: it
+// succeeded, and its run reads as this attempt's success on ex. A read that
+// fails reports false.
+func (c *txCompletion) committed(ctx context.Context, ex Executor) bool {
+	if !c.done() {
+		return false
+	}
+	ok, err := runCompletedByAttempt(ctx, ex, c.runID)
+	return err == nil && ok
+}
+
+// deferWake keeps fn until the Runner confirms the commit.
+func (c *txCompletion) deferWake(fn func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.wakes = append(c.wakes, fn)
+}
+
+// takeWakes returns the deferred wakes and forgets them.
+func (c *txCompletion) takeWakes() []func() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	wakes := c.wakes
+	c.wakes = nil
+	return wakes
+}
+
+// completionTx is the worker's transaction as CompleteTx runs on it. It speaks
+// the transaction's dialect, and it is an AfterCommitter, so the wakes of the
+// follow-ups it inserts wait for the worker's commit: on the transaction's own
+// AfterCommitter when it has one, otherwise on the attempt, for the Runner to
+// send once it has seen the commit. Embedding the Executor interface keeps it
+// from being a Beginner, so inTx opens a savepoint on it.
+type completionTx struct {
+	Executor
+
+	completion *txCompletion
+}
+
+// Dialect implements DialectProvider: the dialect of the worker's transaction.
+func (t completionTx) Dialect() Dialect { return dialectOf(t.Executor) }
+
+// AfterCommit implements AfterCommitter.
+func (t completionTx) AfterCommit(fn func()) {
+	if ac := afterCommitterOf(t.Executor); ac != nil {
+		ac.AfterCommit(fn)
+		return
+	}
+	t.completion.deferWake(fn)
+}
+
+// driverOptsOf returns the options of d when it is a built-in driver, found as
+// requireDriverBeginner finds its executor, and the defaults for any other: the
+// follow-up limit and chunk size, the barrier's ceiling, and the output cap
+// CompleteTx applies as the driver's finalize would.
+func driverOptsOf(d Driver) DriverOpts {
+	switch drv := d.(type) {
+	case *postgresDriver:
+		return drv.opts
+	case *sqliteDriver:
+		return drv.opts
+	}
+	return DriverOpts{}
+}
+
+// completedRunSQL reads what a run recorded, by its primary key.
+const completedRunSQL = `SELECT outcome, superseded FROM job_runs WHERE id = $1`
+
+// runCompletedByAttempt reports whether runID's attempt completed its job: its
+// run reads success and was not superseded, which only a finalize that applied
+// a success, or a committed CompleteTx, writes. A run still started (its
+// worker's transaction rolled back), or none at all, reports false.
+func runCompletedByAttempt(ctx context.Context, ex Executor, runID string) (bool, error) {
+	var outcome string
+	var superseded bool
+	switch err := ex.QueryRow(ctx, completedRunSQL, runID).Scan(&outcome, &superseded); {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return outcome == string(OutcomeSuccess) && !superseded, nil
+}
+
+// confirmCompletedInTx settles an attempt whose worker's CompleteTx succeeded.
+// One read of its run row (completedRunSQL), on RunnerConfig.DB and on a
+// context without cancellation, tells whether the worker's transaction
+// committed.
+//
+// When it did, the job is already succeeded and the run recorded, so there is
+// nothing to finalize and confirmed is true: the wakes the completion deferred
+// are sent, an error the worker returned anyway is logged at warn, and the
+// Observer is told of the success, timed by CompleteTx's own reading so the
+// event and the run row agree. When it did not, the transaction rolled back:
+// the deferred wakes are dropped and the caller finalizes what the worker
+// returned. A failed read is returned as a failed finalize is, with nothing
+// reported.
+func (r *Runner) confirmCompletedInTx(
+	ctx context.Context, raw RawJob, ev JobEvent, c *txCompletion, workErr error, at *attemptTimes,
+) (confirmed bool, err error) {
+	committed, err := runCompletedByAttempt(context.WithoutCancel(ctx), r.cfg.DB, ev.RunID)
+	wakes := c.takeWakes()
+	if err != nil {
+		return false, fmt.Errorf("jobs: confirm completion: %w", err)
+	}
+	if !committed {
+		return false, nil
+	}
+	for _, wake := range wakes {
+		wake()
+	}
+	if workErr != nil {
+		r.cfg.Logger.WarnContext(ctx, "jobs: worker returned an error after completing its job in its own "+
+			"transaction; the completion stands",
+			slog.String("job_id", raw.ID), slog.String("run_id", ev.RunID),
+			slog.String("kind", raw.Kind), slog.Int("attempt", raw.Attempt),
+			slog.String("error", workErr.Error()))
+	}
+	at.finished, at.finishedOn, at.finalizeDuration = c.finished, c.finishedOn, c.took
+	r.observe(ctx, raw, ev, FinalizeOutcome{State: StateSucceeded, RunOutcome: OutcomeSuccess}, nil, *at)
+	return true, nil
 }

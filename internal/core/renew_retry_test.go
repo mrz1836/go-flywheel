@@ -44,7 +44,7 @@ func TestFailedRenewalRetriesFast(t *testing.T) {
 
 	const interval = 4 * time.Second
 	start := time.Now()
-	verdict, _, ok := r.renewRetrying(context.Background(), raw, "run-retry-job", interval, make(chan struct{}))
+	verdict, _, ok := r.renewRetrying(context.Background(), raw, "run-retry-job", interval, make(chan struct{}), nil)
 	elapsed := time.Since(start)
 
 	require.True(t, ok)
@@ -68,7 +68,7 @@ func TestFailedRenewalStopsRetryingWhenStopped(t *testing.T) {
 		close(stopped)
 	}()
 	start := time.Now()
-	_, _, ok := r.renewRetrying(context.Background(), RawJob{ID: "x", LeaseToken: "t"}, "run", 4*time.Second, stopped)
+	_, _, ok := r.renewRetrying(context.Background(), RawJob{ID: "x", LeaseToken: "t"}, "run", 4*time.Second, stopped, nil)
 	assert.False(t, ok)
 	assert.Less(t, time.Since(start), time.Second)
 }

@@ -95,6 +95,11 @@ type dbClock struct {
 	// postgres is set when the statements run on PostgreSQL, which writes the
 	// COALESCE whoever decides.
 	postgres bool
+	// statement is set when the database's now is the start of the statement
+	// that stamps it, statement_timestamp(), rather than of its transaction:
+	// CompleteTx's, which runs in a caller's transaction that may have begun
+	// long before. It changes only the SQL of fragment and plus.
+	statement bool
 }
 
 // clockOf returns the clock for statements on ex, at the context clock's
@@ -160,7 +165,11 @@ func (c dbClock) plus(d time.Duration) any {
 	case d == 0:
 		return c.value()
 	}
-	return sqlFragment{sql: nowPlusSQL, args: []any{c.arg(d), d.Microseconds()}}
+	format := nowPlusSQL
+	if c.statement {
+		format = statementNowPlusSQL
+	}
+	return sqlFragment{sql: format, args: []any{c.arg(d), d.Microseconds()}}
 }
 
 // fragment is format, SQL around one %s, with now in place of the %s, as a
@@ -173,7 +182,11 @@ func (c dbClock) fragment(format string) any {
 		}
 		return sqlExpr{sql: format, arg: c.at}
 	}
-	return sqlFragment{sql: fmt.Sprintf(format, nowSQL), args: []any{c.arg(0)}}
+	now := nowSQL
+	if c.statement {
+		now = statementNowSQL
+	}
+	return sqlFragment{sql: fmt.Sprintf(format, now), args: []any{c.arg(0)}}
 }
 
 // read returns now as a Go value, for a computation that needs it in Go (a
@@ -206,10 +219,14 @@ func pinNow(ctx context.Context, ex Executor) (context.Context, time.Time, error
 }
 
 // The PostgreSQL spelling of now, with %s where the placeholders go: the time
-// bound when the database does not decide, and the offset in microseconds.
+// bound when the database does not decide, and the offset in microseconds. The
+// statement forms read the start of the statement rather than of its
+// transaction (dbClock.statement).
 const (
-	nowSQL     = `COALESCE(%s::timestamptz, now())`
-	nowPlusSQL = `COALESCE(%s::timestamptz, now() + %s::bigint * interval '1 microsecond')`
+	nowSQL              = `COALESCE(%s::timestamptz, now())`
+	nowPlusSQL          = `COALESCE(%s::timestamptz, now() + %s::bigint * interval '1 microsecond')`
+	statementNowSQL     = `COALESCE(%s::timestamptz, statement_timestamp())`
+	statementNowPlusSQL = `COALESCE(%s::timestamptz, statement_timestamp() + %s::bigint * interval '1 microsecond')`
 )
 
 // now binds c and returns the SQL for now in a statement: the COALESCE on

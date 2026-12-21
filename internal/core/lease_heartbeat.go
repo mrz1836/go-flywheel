@@ -22,6 +22,17 @@ type attemptHooks struct {
 	// without it: after each renewal that held the claim, the heartbeat writes
 	// the lines captured since its last write.
 	logs *runLogBuffer
+	// completion is the attempt's CompleteTx state: a renewal that finds the
+	// claim gone after the worker committed its completion stops the heartbeat
+	// as the end of the attempt, not as a lost claim.
+	completion *txCompletion
+}
+
+// attemptState is what one attempt's worker reports through: its progress
+// sink and its CompleteTx state, in one allocation.
+type attemptState struct {
+	progress   progressSink
+	completion txCompletion
 }
 
 // renewal is what one renewal attempt found.
@@ -34,6 +45,10 @@ const (
 	renewalFailed
 	// renewalLost means the claim is gone: nothing is left to renew.
 	renewalLost
+	// renewalCompleted means the claim is gone because the worker completed the
+	// job in its own transaction (CompleteTx) and committed: the attempt is
+	// over, and nothing was lost.
+	renewalCompleted
 )
 
 // startHeartbeat renews one attempt's lease until the returned stop is called or
@@ -98,6 +113,16 @@ const (
 // attempt's lines no later than one interval after they were logged. After a
 // lost claim the heartbeat stops, and the attempt's last write, after its
 // finalize, writes what is left.
+//
+// # Why a completion is not a lost claim
+//
+// A worker that completes its job in its own transaction (CompleteTx) ends the
+// claim itself once it commits, and the next renewal matches no row. When the
+// worker's CompleteTx succeeded, that renewal reads the attempt's run row, and
+// a run that reads as this attempt's success stops the heartbeat with no
+// warning, no state read and no cancel: the attempt is over, and its result is
+// the one the database holds. Until the commit, the worker's transaction holds
+// the job's row, so a renewal waits for it.
 func (r *Runner) startHeartbeat(
 	ctx context.Context, raw RawJob, runID string, hooks attemptHooks,
 ) (stop func()) {
@@ -126,17 +151,22 @@ func (r *Runner) startHeartbeat(
 			case <-ticker.C:
 			}
 			if !claimLost {
-				verdict, renewedAt, ok := r.renewRetrying(hbCtx, raw, runID, interval, stopped)
+				verdict, renewedAt, ok := r.renewRetrying(hbCtx, raw, runID, interval, stopped, hooks.completion)
 				if !ok {
 					return
 				}
-				if verdict == renewalHeld {
+				switch verdict {
+				case renewalHeld:
 					r.writeProgress(hbCtx, raw, runID, hooks.progress, renewedAt)
 					hooks.logs.flush(hbCtx, r.cfg.DB, r.cfg.Logger, false)
 					// A renewal that retried left a tick queued behind it; the
 					// cadence restarts from this renewal.
 					ticker.Reset(interval)
 					continue
+				case renewalCompleted:
+					// The worker's own transaction completed the job: nothing is
+					// left to renew, and nothing to cancel.
+					return
 				}
 				if hooks.cancel == nil {
 					return
@@ -188,10 +218,11 @@ func (r *Runner) startHeartbeat(
 // the outage is what turns that time into a held claim.
 func (r *Runner) renewRetrying(
 	ctx context.Context, raw RawJob, runID string, interval time.Duration, stopped <-chan struct{},
+	completion *txCompletion,
 ) (renewal, time.Time, bool) {
 	retry := retryInterval(interval)
 	for {
-		verdict, renewedAt := r.renewOnce(ctx, raw, runID, interval)
+		verdict, renewedAt := r.renewOnce(ctx, raw, runID, interval, completion)
 		if verdict != renewalFailed {
 			return verdict, renewedAt, true
 		}
@@ -219,7 +250,14 @@ func retryInterval(interval time.Duration) time.Duration {
 // renewRetrying tries again shortly, and giving up on one transient error would strand
 // a job whose worker is perfectly healthy. A *lost* claim is — there is nothing
 // left to renew, and retrying would only repeat the warning.
-func (r *Runner) renewOnce(ctx context.Context, raw RawJob, runID string, interval time.Duration) (renewal, time.Time) {
+//
+// A claim gone after the attempt's CompleteTx succeeded is read once more, on
+// the run row (txCompletion.committed): a committed completion is
+// renewalCompleted, with no warning. A read that fails, or a run that does not
+// read as this attempt's success, is a lost claim as any other.
+func (r *Runner) renewOnce(
+	ctx context.Context, raw RawJob, runID string, interval time.Duration, completion *txCompletion,
+) (renewal, time.Time) {
 	renewedAt := processNow(ctx)
 	// Renew to now+lease rather than leased_until+lease: a heartbeat that stalled
 	// and then caught up must not be able to bank a lease far into the future.
@@ -239,6 +277,8 @@ func (r *Runner) renewOnce(ctx context.Context, raw RawJob, runID string, interv
 			slog.String("job_id", raw.ID), slog.String("run_id", runID),
 			slog.String("kind", raw.Kind), slog.String("error", err.Error()))
 		return renewalFailed, renewedAt
+	case !held && completion.committed(ctx, r.cfg.DB):
+		return renewalCompleted, renewedAt
 	case !held:
 		r.cfg.Logger.WarnContext(ctx, "jobs: lease claim lost; this attempt's result will be discarded",
 			slog.String("job_id", raw.ID), slog.String("run_id", runID),
