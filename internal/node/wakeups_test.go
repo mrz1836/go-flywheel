@@ -93,8 +93,10 @@ func TestNodeWakeupsReachItsComponents(t *testing.T) {
 	require.Eventually(t, func() bool { return w.Calls.Load() == 1 }, 2*time.Second, 5*time.Millisecond,
 		"the added runner was woken by the insert")
 
+	// A minute overdue, the definition fires the bucket it missed and the
+	// current one: two jobs, and the first of them to run proves the wake.
 	ft.InstallPeriodic(t, db, "wake-fire", "test.success", time.Now().Add(-time.Minute), true)
-	require.Eventually(t, func() bool { return w.Calls.Load() == 2 }, 2*time.Second, 5*time.Millisecond,
+	require.Eventually(t, func() bool { return w.Calls.Load() >= 2 }, 2*time.Second, 5*time.Millisecond,
 		"the Scheduler's fire woke the configured runner")
 }
 
