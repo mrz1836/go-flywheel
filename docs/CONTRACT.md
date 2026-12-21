@@ -207,6 +207,13 @@ transaction that issues `NOTIFY` takes a database-wide lock at its commit and ho
 standby's confirmation, and it fails to commit when the notification queue is full, so a stalled listener
 could otherwise fail your own writes. The hub sends it after the commit, on a connection of its own.
 
+A hub that listens (`WakeupsOpts.Listen`) takes the same notifications in and wakes its runners that serve each
+queue named; it never sends them on, so two processes cannot echo a wake back and forth. The same holds there: a
+notification sent while it was not listening is lost, so it wakes all of its runners once on every connect; a
+connection that cannot receive notifications, such as one behind a transaction-mode pooler, is found out by a
+probe it sends itself, after which the runners poll; and a wake it receives makes nothing claimable that was not
+claimable already.
+
 **The scheduler elects a leader.** Any number of Schedulers may run on one database: two replicas, a
 rolling deploy's overlap, or a scheduler on every node. They elect one leader through a lease, a row of
 `job_leaders`, and only the leader runs what `Scheduler.Run` drives:

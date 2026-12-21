@@ -70,6 +70,8 @@ type (
 	Beginner              = core.Beginner
 	ConnPinner            = core.ConnPinner
 	PinnedConn            = core.PinnedConn
+	Notification          = core.Notification
+	NotificationWaiter    = core.NotificationWaiter
 	Dialect               = core.Dialect
 	DialectProvider       = core.DialectProvider
 	Executor              = core.Executor
@@ -982,7 +984,9 @@ func NewWakeups() *Wakeups {
 }
 
 // NewWakeupsWithOptions returns a hub configured by opts; with opts.Notify it
-// also sends a PostgreSQL NOTIFY after each commit, on a connection of its own.
+// also sends a PostgreSQL NOTIFY after each commit, on a connection of its own,
+// and with opts.Listen its Listen wakes this process's runners for the
+// notifications other processes send.
 func NewWakeupsWithOptions(opts WakeupsOpts) (*Wakeups, error) {
 	return core.NewWakeupsWithOptions(opts)
 }

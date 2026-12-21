@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -282,6 +284,16 @@ func (c *hookedConn) Begin(ctx context.Context) (TxExecutor, error) {
 
 // Close implements PinnedConn.
 func (c *hookedConn) Close(ctx context.Context) error { return c.conn.Close(ctx) }
+
+// WaitForNotification implements NotificationWaiter, when the connection it
+// wraps does.
+func (c *hookedConn) WaitForNotification(ctx context.Context) (*Notification, error) {
+	w, ok := c.conn.(NotificationWaiter)
+	if !ok {
+		return nil, fmt.Errorf("%T cannot wait for notifications: %w", c.conn, errors.ErrUnsupported)
+	}
+	return w.WaitForNotification(ctx)
+}
 
 // hookedTx is a hooked transaction.
 type hookedTx struct {

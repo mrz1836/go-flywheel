@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -260,6 +261,9 @@ type notifySender struct {
 	conn PinnedConn
 	// channel is the connection's channel, read at connect.
 	channel string
+	// pid is the connection's server backend, read at connect; zero without
+	// one.
+	pid atomic.Uint32
 
 	// retryAt is when the next connection may be tried after a failure; zero
 	// while the sender is healthy. backoff is the delay that set it.
@@ -399,7 +403,9 @@ func notifySQL(channel string, queues []string) (string, []any) {
 }
 
 // connection returns the sender's connection, borrowing one and reading its
-// channel first when it has none: SELECT current_schema().
+// channel and its backend first when it has none: SELECT current_schema(),
+// pg_backend_pid(). A listener on the same hub skips the notifications that
+// backend sends, whose runners this hub woke already.
 func (s *notifySender) connection(ctx context.Context) (PinnedConn, error) {
 	s.mu.Lock()
 	conn := s.conn
@@ -412,11 +418,13 @@ func (s *notifySender) connection(ctx context.Context) (PinnedConn, error) {
 		return nil, fmt.Errorf("borrow a connection: %w", err)
 	}
 	var schema sql.NullString
-	if err := conn.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+	var pid int64
+	if err := conn.QueryRow(ctx, `SELECT current_schema(), pg_backend_pid()`).Scan(&schema, &pid); err != nil {
 		_ = conn.Close(context.WithoutCancel(ctx))
 		return nil, fmt.Errorf("read the schema: %w", err)
 	}
 	s.channel = notifyChannel(schema.String)
+	s.pid.Store(uint32(pid)) //nolint:gosec // a backend's process id fits
 	s.mu.Lock()
 	s.conn = conn
 	s.mu.Unlock()
@@ -429,6 +437,7 @@ func (s *notifySender) closeConn() {
 	conn := s.conn
 	s.conn = nil
 	s.mu.Unlock()
+	s.pid.Store(0)
 	if conn != nil {
 		_ = conn.Close(context.Background())
 	}

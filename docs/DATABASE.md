@@ -541,7 +541,7 @@ hands the transaction's statements, and sends them once the transaction commits;
 transaction it sits in, or, when it sits in yours, to your executor's `AfterCommit`. A statement on a pool,
 which commits on its own, wakes as soon as it returns.
 
-Two things read or write more:
+Three things read or write more:
 
 - **A control called with a hub reads back the queues it woke.** `RescheduleJob`, `ResumeJob`, `RetryJob` and
   `RetryJobWithOptions` append ` RETURNING queue` to the job's guarded `UPDATE`, and `ResumeByParent`, `Replay`,
@@ -549,8 +549,8 @@ Two things read or write more:
   wakes: a hub on the context, and work due now (no `Delay`, a reschedule to a time not in the future, a resume of
   a job not deferred). Without a hub every statement is the one in the table above.
 - **The notifier, with `WakeupsOpts.Notify`,** keeps one connection it borrows from `WakeupsOpts.DB` with
-  `PinConn`, reads its channel once, `SELECT current_schema()`, and sends each batch of due queues in a
-  transaction of its own on that connection:
+  `PinConn`, reads its channel and its backend once, `SELECT current_schema(), pg_backend_pid()`, and sends each
+  batch of due queues in a transaction of its own on that connection:
 
   ```sql
   BEGIN;
@@ -562,6 +562,26 @@ Two things read or write more:
   Each send is bounded by five seconds. A send that fails ends the connection, and the next one connects again
   after the backoff ([`RUNBOOK.md`](RUNBOOK.md#symptom-jobs-wake-up-notify-failed)). The notifier never sends on
   a transaction of yours or of the core's.
+- **The listener, with `WakeupsOpts.Listen`,** keeps one connection it borrows from `WakeupsOpts.DB` with
+  `PinConn` for as long as `Wakeups.Listen` runs, and closes it rather than return it to the pool: `LISTEN`
+  belongs to the session, and a pooled connection would go on listening for whoever borrowed it next. Each time
+  it connects it runs:
+
+  ```sql
+  SELECT current_schema(), pg_backend_pid();  -- on its connection: the channel, and the backend it logs
+  LISTEN "flywheel_<schema>";                 -- on its connection; LISTEN "flywheel" in public
+  SELECT pg_notify($1, $2);                   -- through DB, not its connection: the probe, a token of its own
+  ```
+
+  Then it waits for notifications on that connection, and after a minute without one runs `SELECT 1` on it,
+  bounded by five seconds. The channel is quoted, since `pg_notify` takes it case-sensitively. The probe goes
+  through the pool on purpose: behind a transaction-mode pooler, a probe sent on the listening connection could
+  reach the one server connection that listens, and pass. A notification whose sender is the notifier's backend
+  on the same hub is skipped, since its runners were woken in the process.
+
+  It waits through the connection's `NotificationWaiter` capability (below). A `database/sql` connection reaches
+  pgx's through `(*sql.Conn).Raw` on every wait, and the core finds `Conn()` and `WaitForNotification` on the
+  driver's connection by reflection, since it imports no driver.
 
 ## How the core writes SQL
 
@@ -757,8 +777,9 @@ with its `Exec`, and it commits and rolls back with the change.
 
 ## Writing an adapter
 
-An adapter is any value with the three `Executor` methods, plus three optional capabilities: `DialectProvider`
-on SQLite, `Beginner` over a pool, and `ConnPinner` over a pool that can lend one of its connections:
+An adapter is any value with the three `Executor` methods, plus optional capabilities: `DialectProvider` on
+SQLite, `Beginner` over a pool, `ConnPinner` over a pool that can lend one of its connections, and
+`NotificationWaiter` on a connection it lends:
 
 ```go
 type ConnPinner interface {
@@ -781,6 +802,28 @@ connection rather than return it to the pool, so nothing the migration left on i
 its release fail; a setting; a statement plan cached before a column was added) reaches another caller, and a
 second `Close` must do nothing. `WrapSQL` over a `*sql.DB` and `pgxexec.Wrap` over a `*pgxpool.Pool` work this
 way. An adapter over a transaction implements neither `Beginner` nor `ConnPinner`.
+
+**Implement `NotificationWaiter` on the `PinnedConn` if a `Wakeups` hub will listen through your adapter.** A hub
+with `WakeupsOpts.Listen` runs `LISTEN` on the connection `PinConn` lends, then waits on it:
+
+```go
+type NotificationWaiter interface {
+    WaitForNotification(ctx context.Context) (*Notification, error)
+}
+
+type Notification struct {
+    PID     uint32 // the backend that sent it
+    Channel string
+    Payload string
+}
+```
+
+`WaitForNotification` blocks until the session receives a notification or `ctx` ends, and a wait that ends with
+`ctx` must leave the connection usable: the listener waits with a deadline, then checks the connection with
+`SELECT 1`. A connection whose driver cannot wait returns an error satisfying
+`errors.Is(err, errors.ErrUnsupported)`, and the hub logs once that it cannot listen. `pgxexec.Wrap` over a
+`*pgxpool.Pool` implements it, and so does `WrapSQL` over a `*sql.DB` on the pgx driver
+(`github.com/jackc/pgx/v5/stdlib`); `WrapSQL` on any other driver returns `errors.ErrUnsupported`.
 
 The [`flywheeltest/executortest`](../flywheeltest/executortest) package is a conformance suite for an adapter:
 transactions that commit and roll back, collisions and their holders, every chunk size, JSON, NULLs,

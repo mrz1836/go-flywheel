@@ -122,6 +122,8 @@ the claim's shape.
   falls back to a sequential scan and a sort, 317–583 ms at a million rows. The fix is not a longer poll
   interval — it is a runner per queue. Splitting the claim is worth turning a 153 ms bitmap-and-sort
   claim into a 0.18 ms index scan (858×) on a single queue.
+- **With wake-ups listening, the poll is a floor, not the pick-up path.** A runner whose hub listens is woken for
+  work due now, so an idle poll of seconds costs it nothing in latency ([Wake-ups](#wake-ups)).
 - **When the database is unavailable, consecutive poll failures climb an exponential ladder** from
   `PollInterval` to `MaxPollBackoff` (30 s default) with jitter, resetting on the first success. Against
   a 60-second outage this cut refused claims from 42,676 to 56 (762× fewer) and stopped the error log
@@ -134,7 +136,7 @@ the claim's shape.
 
 No benchmark: a wake in the process closes a channel, and a notification is one short transaction per batch of
 queues on a connection of its own, at most one per queue every 20 milliseconds. What there is to decide is
-whether to wire a hub, and whether to turn its notifications on.
+whether to wire a hub, whether to turn its notifications on, and whether to listen for them.
 
 - **Wire one hub through the process.** A `NewWakeups()` hub handed to the Clients that enqueue
   (`ClientOpts.Wakeups`) and to the Node (`NodeConfig.Wakeups`, which fills its runners and its Scheduler) lets
@@ -158,9 +160,26 @@ whether to wire a hub, and whether to turn its notifications on.
   first sent at once and the rest at the window's end, so a burst of inserts costs one notification per window
   rather than one per insert. A notification that fails is dropped and logged
   ([`RUNBOOK.md`](RUNBOOK.md#symptom-jobs-wake-up-notify-failed)).
-- **Leave `PollInterval` where it is.** A wake reaches the runners on the hub that committed, and a
-  notification reaches only a session that listens on its channel; a runner in another process still finds its
-  work by polling, so the poll interval still bounds that runner's pick-up latency.
+- **`WakeupsOpts.Listen` brings the wakes in from other processes,** on PostgreSQL. While `Listen` runs (the
+  Node given the hub runs it; beside runners of your own, `go hub.Listen(ctx)`), the hub listens on the same
+  channel and wakes the runners that serve each queue a notification names, so a job committed in any process
+  that notifies reaches an idle runner in this one a few milliseconds after its commit. Turn both on in every
+  process and every commit reaches every idle runner. It holds one connection of `WakeupsOpts.DB` out of the pool
+  for as long as it listens (`LISTEN` belongs to a session), so size that pool one connection larger, two with
+  `Notify` too. The connection must keep its session: behind a transaction-mode pooler `LISTEN` succeeds and then
+  hears nothing, which the hub finds out with a probe it sends itself, and then it logs a warning and leaves the
+  runners polling ([`RUNBOOK.md`](RUNBOOK.md#symptom-jobs-wake-up-listener-received-no-probe)). It needs the pgx
+  driver: `pgxexec.Wrap` over a `*pgxpool.Pool`, or `WrapSQL` over a `*sql.DB` opened with
+  `github.com/jackc/pgx/v5/stdlib`, which is what GORM's PostgreSQL dialector opens. On SQLite or another driver
+  it logs once that it cannot listen, and the runners poll as before.
+- **With listening on, an idle poll of 1–5 seconds is enough.** Work due now reaches an idle runner through a
+  wake, from its own process or through the listener, so the poll no longer sets its pick-up latency, and a
+  longer one cuts an idle fleet's empty claims tenfold or more against the 100 ms default. The poll still bounds
+  what no commit wakes: a job scheduled for later coming due, a retry's or a snooze's backoff running out, an
+  insert in your own transaction that nothing woke, and a wake lost to a failed notification. A notification sent
+  while the listener was reconnecting is covered without it: the listener wakes all of its runners once on every
+  connect. Without listening, leave `PollInterval` where it is: a runner in another process finds that process's
+  work only by polling, so the poll interval bounds its pick-up latency. The default stays 100 ms either way.
 
 <br>
 

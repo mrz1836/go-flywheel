@@ -626,6 +626,74 @@ What to check:
 
 <br>
 
+## Symptom: `jobs: wake-up listener received no probe`
+
+A hub with `WakeupsOpts.Listen` ran `LISTEN` on its connection, sent itself a probe notification through
+`WakeupsOpts.DB`, and did not hear it back within five seconds. A connection that cannot hear its own probe
+cannot hear the other processes' wake-ups either, so the hub closed it, and tries again every five minutes. A
+Node's `/readyz` adds `wake-up listener: polling only` below its verdict, and stays 200. Pick-up falls back to
+polling: a job committed in another process is claimed at the runner's next `PollInterval`, so if you lengthened
+the poll for listening, pick-up is now that slow. Nothing is lost.
+
+The line is logged at warn once, when the misses start, and again only after a probe has come back:
+
+| Field | Meaning |
+|---|---|
+| `channel` | the channel it listened on: `flywheel`, or `flywheel_<schema>` outside `public` |
+| `retry_in` | how long until it tries a connection again: five minutes |
+
+What to check:
+
+- **A transaction-mode connection pooler,** such as PgBouncer with `pool_mode = transaction`. It hands each
+  transaction whichever server connection is free: `LISTEN` registers on one, the notifications go to that one,
+  and your client is on another by then. Give the hub a `DB` that reaches the server directly, or through a
+  session-mode pool: it borrows one connection from it to listen on, so a small pool of its own on the server's
+  own address is enough, while the rest of the process keeps the pooler. The notifier works either way.
+- **A proxy that drops asynchronous messages** between the process and the server: the same fix.
+
+<br>
+
+## Symptom: the listener keeps reconnecting
+
+`jobs: wake-up listener lost its connection; reconnecting`, at warn. The hub's listening connection ended, or it
+could not borrow one, read its schema, run `LISTEN`, or get an answer to `SELECT 1` after a minute without a
+notification. It waits 100 milliseconds, doubling to 30 seconds, jittered, and tries again. The wait goes back to
+100 milliseconds only once a new connection's probe has come back, so a connection that drops as soon as it opens
+does not retry in a tight loop. Every connect wakes every runner on the hub once, so a job committed while it was
+down waits for no poll; until then, the runners poll. A Node's `/readyz` adds `wake-up listener: reconnecting`
+below its verdict, and stays 200.
+
+The line is logged when a streak starts, then at most once a minute while it lasts, and the streak ends with
+`jobs: wake-up listener listening`:
+
+| Field | Meaning |
+|---|---|
+| `error` | the failure: a borrow that timed out, a connection the server ended, a statement that failed |
+| `retry_in` | how long until the next attempt |
+| `reconnects` | the attempts that failed in this streak |
+
+What to check:
+
+- **One streak around a restart, a failover, or a `pg_terminate_backend`** is the listener doing its job.
+- **Its pool.** The listener keeps one connection of `WakeupsOpts.DB` out of the pool while it listens: a pool at
+  its size limit cannot lend it, and `error` names a borrow that timed out. Size the pool one connection larger,
+  two with `Notify`.
+- **A standby.** `LISTEN` cannot run during recovery: a `DB` that can reach a standby fails with
+  `cannot execute LISTEN during recovery`. Point it at the primary (`target_session_attrs=read-write`).
+- **Something that cuts idle connections.** A connection that hears nothing for a minute is checked with
+  `SELECT 1`, and `error` then begins `check the idle connection`. A proxy, NAT gateway or firewall that drops an
+  idle TCP connection after a minute or two shows up as one such line every few minutes: raise its idle timeout,
+  or turn on TCP keepalives for the listener's pool.
+
+**`jobs: wake-up listener unavailable; polling only`** is logged once, at warn, when `Listen` runs where it
+cannot: on SQLite, which has no `LISTEN`, or over a `database/sql` driver other than pgx's (`reason` says which).
+The hub does not try again, `/readyz` adds `wake-up listener: unavailable`, and the runners poll as they would
+without it. On SQLite, drop `Listen`: one process owns the database, and its hub already wakes its runners. On
+PostgreSQL, give the hub a `DB` on pgx: `pgxexec.Wrap`, or `WrapSQL` over a `*sql.DB` opened with
+`github.com/jackc/pgx/v5/stdlib`.
+
+<br>
+
 ## Symptom: jobs deferred or discarded as `jobs: unknown job kind`
 
 A runner that claims a job of a kind its `Registry` does not register runs nothing. While the job is

@@ -10,7 +10,8 @@
 // InsertMany and SeedRun handed one write each chunk, or a run and its finish
 // entry, in a transaction of their own. A wrapped *pgxpool.Pool is also a
 // flywheel.ConnPinner, so Migrate can hold its lock on one of the pool's
-// connections.
+// connections, and each connection it lends is a flywheel.NotificationWaiter,
+// so a Wakeups hub can listen on it (WakeupsOpts.Listen).
 package pgxexec
 
 import (
@@ -40,7 +41,8 @@ type Querier interface {
 // the executor is also a core.Beginner, whose transactions are pgx.Tx values
 // wrapped the same way. A pgx.Tx is never one, even though it has a Begin of its
 // own (a savepoint): a write handed the caller's transaction must not commit on
-// its own. Over a *pgxpool.Pool it is also a core.ConnPinner.
+// its own. Over a *pgxpool.Pool it is also a core.ConnPinner, whose connections
+// wait for notifications (core.NotificationWaiter).
 func Wrap(q Querier) core.Executor {
 	if _, ok := q.(pgx.Tx); ok {
 		return executor{q}
@@ -114,6 +116,17 @@ func (p *pinnedConn) Close(ctx context.Context) error {
 		p.conn.Release()
 	})
 	return err
+}
+
+// WaitForNotification implements core.NotificationWaiter: it waits for the
+// next notification the connection's session receives (LISTEN), or for ctx to
+// end. A wait that ends with ctx leaves the connection usable.
+func (p *pinnedConn) WaitForNotification(ctx context.Context) (*core.Notification, error) {
+	n, err := p.conn.Conn().WaitForNotification(ctx)
+	if n == nil {
+		return nil, err
+	}
+	return &core.Notification{PID: n.PID, Channel: n.Channel, Payload: n.Payload}, err
 }
 
 // txExecutor is a transaction a poolExecutor began.

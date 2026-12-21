@@ -125,6 +125,26 @@ type PinnedConn interface {
 	Close(ctx context.Context) error
 }
 
+// NotificationWaiter is the optional capability of a PinnedConn on PostgreSQL
+// that waits for the notifications its session receives (LISTEN). A Wakeups
+// hub with WakeupsOpts.Listen needs it on the connection its DB lends.
+type NotificationWaiter interface {
+	// WaitForNotification blocks until the connection receives a notification,
+	// or ctx ends. A connection whose driver cannot wait returns an error that
+	// satisfies errors.Is(err, errors.ErrUnsupported).
+	WaitForNotification(ctx context.Context) (*Notification, error)
+}
+
+// Notification is one PostgreSQL notification a connection received.
+type Notification struct {
+	// PID is the process id of the server backend that sent it.
+	PID uint32
+	// Channel is the channel it was sent on.
+	Channel string
+	// Payload is the text it carries.
+	Payload string
+}
+
 // dialectOf returns the dialect an executor speaks: its own, else PostgreSQL.
 func dialectOf(e Executor) Dialect {
 	if p, ok := e.(DialectProvider); ok {
@@ -178,7 +198,10 @@ func dialectFromDriverName(name string) Dialect {
 // Beginner, so InsertMany and SeedRun handed one write each chunk, or a run and
 // its finish entry, in a transaction of their own. A *sql.Tx is not. Over a
 // *sql.DB it is also a ConnPinner, so Migrate can hold its PostgreSQL lock on
-// one of the pool's connections.
+// one of the pool's connections. On the pgx driver
+// (github.com/jackc/pgx/v5/stdlib), which GORM's PostgreSQL dialector uses, a
+// connection it lends is also a NotificationWaiter, so a Wakeups hub can
+// listen on it (WakeupsOpts.Listen).
 //
 // The dialect is detected once, here, from the driver of a *sql.DB; any other
 // conn is PostgreSQL unless WithDialect says otherwise. A transaction a Beginner
