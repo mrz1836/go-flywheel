@@ -133,7 +133,7 @@ The runtime is built from focused, composable pieces:
 - **Idempotent enqueue** — `jobs_unique_key` partial unique index dedupes work, and a collision names the job holding the key ([client.go](internal/core/client.go))
 - **Waiting on a job** — `WaitForJob` blocks until a job reaches a terminal state, polling with backoff under your deadline; joined with the job a collision names, a unit of work runs once for every caller that asks while it is in flight ([wait.go](internal/core/wait.go))
 - **Outbox pattern** — enqueue on the caller's own transaction: pgx, `database/sql` or a GORM transaction, for exactly-once side effects: set `InsertOpts.Exec` to it, wrapped (`pgxexec.Wrap(tx)`, `flywheel.WrapSQL(tx)`) ([docs/DATABASE.md](docs/DATABASE.md))
-- **Wake-ups after commit** — a `Wakeups` hub wakes idle runners as soon as an insert, a follow-up, a reclaim, a retry, a resume or a periodic fire commits, instead of at their next poll: in the process on PostgreSQL and SQLite, and optionally through a PostgreSQL `NOTIFY` sent on a connection of its own, never inside your transaction ([docs/TUNING.md](docs/TUNING.md#wake-ups))
+- **Wake-ups after commit** — a `Wakeups` hub wakes idle runners as soon as an insert, a follow-up, a reclaim, a retry, a resume or a periodic fire commits, instead of at their next poll: in the process on PostgreSQL and SQLite, and optionally through a PostgreSQL `NOTIFY` sent on a connection of its own, never inside your transaction, which a hub in another process that listens turns into a wake of its own runners, with polling underneath ([docs/TUNING.md](docs/TUNING.md#wake-ups))
 - **Follow-up jobs (DAG)** — workers return child jobs that are enqueued atomically ([types.go](internal/core/types.go))
 - **Bulk enqueue** — `InsertMany` writes N jobs in bounded, dialect-aware chunks, honoring the outbox transaction and per-row idempotency ([batch.go](internal/core/batch.go))
 - **Free-form routing** — a `ExecutorClass` label routes jobs to executor pools; empty is the wildcard ([types.go](internal/core/types.go))
@@ -2358,6 +2358,47 @@ whose runner has left) is refused with `ErrUnknownRunner`. Only `AddRunner` hand
 runners in `NodeConfig.Runners` stay for the node's life, and the first of them is always there for the
 registry and the default readiness check. Both calls are safe from any goroutine, during `Run` and during a
 drain.
+
+</details>
+
+<details>
+<summary><strong><code>Faster pick-up with LISTEN/NOTIFY</code></strong></summary>
+<br>
+
+A runner finds work by polling, every `PollInterval` once a claim comes back empty. A `Wakeups` hub wakes it as
+soon as work is committed instead: in the same process directly, and across processes through PostgreSQL's
+`LISTEN`/`NOTIFY`. Give every process a hub that notifies and listens, and hand it to the clients that enqueue
+and to the node:
+
+```go
+hub, err := flywheel.NewWakeupsWithOptions(flywheel.WakeupsOpts{Notify: true, Listen: true, DB: pgxexec.Wrap(pool)})
+if err != nil {
+    return err
+}
+defer hub.Close()
+client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Wakeups: hub})
+node, err := flywheel.NewNode(flywheel.NodeConfig{Runners: runners, Wakeups: hub}) // runs hub.Listen while it runs
+```
+
+**What each side does.** After each commit that makes a job runnable now, the notifier sends the queue on the
+channel `flywheel` (`flywheel_<schema>` outside `public`), coalesced to one notification per queue per 20
+milliseconds, on a connection of its own, never in your transaction. The listener holds another connection that
+`LISTEN`s there and wakes the runners serving each queue named, so a job committed in one process is claimed in
+another within milliseconds. Each side keeps one connection of `DB` out of the pool, so size it two larger. With
+bare runners rather than a `Node`, run the listener yourself: `go hub.Listen(ctx)`.
+
+**Polling stays underneath.** A job scheduled for later and a retry's backoff are found by the poll, and so is
+anything a lost notification would have woken. The listener wakes all of its runners once on every connect, so a
+notification sent while it was reconnecting costs no poll. With the listener on, an idle `PollInterval` of 1–5
+seconds keeps pick-up fast and the empty claims few ([docs/TUNING.md](docs/TUNING.md#wake-ups)).
+
+**Where it cannot listen, it says so and polls.** It needs a session of its own on the pgx driver: `pgxexec.Wrap`
+over a `*pgxpool.Pool`, or `flywheel.WrapSQL` over a `*sql.DB` opened with `github.com/jackc/pgx/v5/stdlib`, which
+GORM's PostgreSQL dialector uses. Behind a transaction-mode pooler `LISTEN` succeeds and then hears nothing: the
+listener sends itself a probe through `DB` after each connect, and without it back logs `jobs: wake-up listener
+received no probe; polling only`. On SQLite there is no `LISTEN`: one warning, and the in-process wakes carry on.
+A node's `/readyz` adds the listener's state below its verdict, `wake-up listener: listening`, without letting it
+change the status ([docs/RUNBOOK.md](docs/RUNBOOK.md#symptom-jobs-wake-up-listener-received-no-probe)).
 
 </details>
 

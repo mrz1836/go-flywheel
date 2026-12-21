@@ -204,6 +204,45 @@ func ExampleNewWakeups() {
 	// Output: succeeded
 }
 
+// ExampleWakeups_Listen has a runner claim the jobs other processes commit
+// within milliseconds rather than at its next poll: every process's hub
+// notifies after its own commits and listens for the others'. A Node given the
+// hub runs the listener itself; beside a runner of your own, run it on a
+// goroutine. It needs PostgreSQL on the pgx driver, so it is not run here.
+func ExampleWakeups_Listen() {
+	sqlDB, err := sql.Open("pgx", "postgres://localhost:5432/app")
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+	db := flywheel.WrapSQL(sqlDB)
+
+	// The hub keeps two of the pool's connections: one to notify on, one to
+	// listen on.
+	hub, err := flywheel.NewWakeupsWithOptions(flywheel.WakeupsOpts{Notify: true, Listen: true, DB: db})
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = hub.Close() }()
+
+	reg := flywheel.NewRegistry()
+	flywheel.Register(reg, EmailWorker{})
+	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
+		DB: db, Driver: flywheel.NewPostgresDriver(db), Registry: reg, Queues: []string{"default"},
+		ClaimAnyClass: true, PollInterval: 2 * time.Second, Wakeups: hub,
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() { _ = hub.Listen(ctx) }()
+	if err := runner.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		panic(err)
+	}
+}
+
 // ExampleNewNode wires a complete job-runtime daemon — a runner, the periodic
 // scheduler, and a health server — and runs it until SIGINT/SIGTERM. This is the
 // whole daemon: define workers, register them, and let the Node own the

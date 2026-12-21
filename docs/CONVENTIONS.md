@@ -182,6 +182,7 @@ so `crashtest.DropConnections` can cut them without touching the test's own.
 | `FLYWHEEL_TEST_DATABASE_URL` | The PostgreSQL server the integration suite uses. |
 | `FLYWHEEL_REQUIRE_POSTGRES` | Turns a missing `FLYWHEEL_TEST_DATABASE_URL` from a skip into a failure. |
 | `FLYWHEEL_TEST_PG_CONTAINER` | The Docker container running that server. Without it, the restart and pause tests skip. |
+| `FLYWHEEL_TEST_POOLER_URL` | A transaction-mode connection pooler (PgBouncer with `pool_mode = transaction`) in front of a PostgreSQL server. Without it, the test of the wake-up listener's probe behind a pooler skips. |
 | `FLYWHEEL_CRASHTEST_SCENARIO` | Set by the harness on a child. Never set it by hand. |
 | `FLYWHEEL_LOADTEST_DATABASE_URL` | The PostgreSQL server the load harness and the soak use; their database-backed tests skip without it. |
 | `FLYWHEEL_SOAK_CHILD` | Set by the soak on its worker and scheduler processes. Never set it by hand. |
