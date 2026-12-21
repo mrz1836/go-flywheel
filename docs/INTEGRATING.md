@@ -21,6 +21,7 @@ until it is done.
 - [The read APIs](#the-read-apis)
 - [Polling intervals and their cost](#polling-intervals-and-their-cost)
 - [Recipes](#recipes)
+- [The operator HTTP API](#the-operator-http-api)
 - [Direct SQL](#direct-sql)
 - [Prometheus or database stats?](#prometheus-or-database-stats)
 - [Retention and the rollup](#retention-and-the-rollup)
@@ -58,6 +59,7 @@ until it is done.
 
 The [measured latencies](#measured-cost) are at the end. Everything above is bounded — by a window, a
 `LIMIT`, or both — so no read's cost grows with the history the database holds.
+[The operator HTTP API](#the-operator-http-api) serves them as JSON, behind your own sign-in.
 
 <br>
 
@@ -1177,13 +1179,144 @@ latest attempt failed in it, newest first, and `CountJobs` counts them. A job re
 attempt succeeded or failed another way, has left the group. The created window keeps the read short
 ([the latest-run filters](#finding-jobs) say why).
 
-### An embeddable JSON API
+### Over HTTP
 
-[`examples/dashboard-api`](../examples/dashboard-api/main.go) is a complete read-only `net/http` handler
-over these reads — running, queues, finished, stats, series, anomalies, and a job's runs — with the error
-mapping a client needs (`ErrValidation` and `ErrStatsNotRolledUp` are the caller's to fix, so 400). Mount
-`NewHandler(db)` under your own mux, behind your own authentication: error messages and job metadata are
-not for the open internet.
+[The operator HTTP API](#the-operator-http-api) serves every recipe above as JSON, behind your own sign-in;
+[`examples/dashboard-api`](../examples/dashboard-api/main.go) mounts it behind a bearer token.
+
+<br>
+
+## The operator HTTP API
+
+The `opsapi` package serves the reads above as versioned JSON, so an operator UI, a script, or a generated
+client reads a deployment over HTTP without a layer of its own. It is an `http.Handler` you mount under your
+own mux, behind your own sign-in, and it imports only the standard library and this module's root package.
+It has no web UI: the OpenAPI 3.1 document it serves at `/v1/openapi.json`, committed as
+[`opsapi/openapi.json`](../opsapi/openapi.json), is how one is built or generated.
+
+### Mounting it
+
+```go
+api, err := opsapi.New(opsapi.Config{
+	DB:        db,      // the pool the runtime writes
+	ReadDB:    replica, // optional: every read goes here instead
+	BasePath:  "/ops",
+	Authorize: authorize,
+	OnError:   func(r *http.Request, err error) { logger.Error("operator api", "path", r.URL.Path, "error", err) },
+})
+mux.Handle("/ops/", api) // at BasePath + "/", without http.StripPrefix
+```
+
+`New` refuses a config without `DB` or `Authorize` with a `*ValidationError` naming the field, so the
+handler is never served open. `BasePath` prefixes every route and is the served document's server URL, so a
+client generated from the document calls the right paths. `ReadTimeout` bounds each read: 10 seconds at
+zero.
+
+### Authorize
+
+go-flywheel authenticates no one. Every request reaches your `Authorize` first, before any parameter is
+checked or any statement runs, so a refused request costs no database work and learns nothing about its
+parameters:
+
+```go
+func authorize(r *http.Request, act opsapi.Action, t opsapi.Target) (flywheel.Actor, error) {
+	user, ok := signedIn(r) // your sign-in
+	if !ok {
+		return flywheel.Actor{}, opsapi.ErrUnauthenticated // 401
+	}
+	if !user.may(act, t) {
+		return flywheel.Actor{}, errors.New("not allowed") // 403
+	}
+	return flywheel.Actor{Type: flywheel.ActorUser, ID: user.id}, nil
+}
+```
+
+- **401 or 403.** `ErrUnauthenticated`, or an error wrapping it, is a 401; any other error is a 403. Neither
+  body carries your error's text: a policy's reasons are yours to log.
+- **One action per route.** Every read's action ends in `.read` (`Action.IsRead`), and no write action ever
+  will, so a read-only role is that suffix:
+
+  | Action | Routes |
+  |---|---|
+  | `jobs.read` | `/v1/jobs`, `/v1/jobs/count`, `/v1/jobs/active`, `/v1/jobs/{id}`, and its `/children`, `/tree` and `/progress` |
+  | `runs.read` | `/v1/jobs/{id}/runs`, and `/v1/runs/running`, `/finished`, `/failures`, `/slow` and `/finishes` |
+  | `logs.read` | `/v1/runs/{id}/logs` |
+  | `queues.read` | `/v1/queues`, `/v1/queues/{queue}/history` |
+  | `stats.read` | `/v1/stats`, and its `/series`, `/anomalies`, `/error-groups` and `/baselines` |
+  | `periodics.read` | `/v1/periodics`, and `/v1/periodics/{slug}/history` and `/next` |
+  | `kinds.read`, `limiters.read` | `/v1/kinds`, `/v1/limiters` |
+  | `nodes.read` | `/v1/nodes`, `/v1/nodes/starts`, `/v1/scheduler/leader` |
+  | `retention.read`, `audit.read`, `openapi.read` | `/v1/retention`, `/v1/audit`, `/v1/openapi.json` |
+
+- **The target.** `Target` is what the request names: the path's job id, run id, schedule slug or queue,
+  and the values of its `kind`, `kinds`, `queue` and `queues` parameters, as given. Empty `Kinds` or
+  `Queues` means the request is not narrowed by kind or queue. A route that names one job names it by id
+  alone; to scope operators by kind there, read the job in `Authorize` (`FindJob`).
+- **Finer rules.** `r.Pattern` is the route's pattern, the base path included.
+- **The actor** you return is on the read's context (`WithActor`) and on `OnError`'s request. Its `Type`
+  must be an `ActorType`; one that is not is your bug, answered with a 500.
+
+### Requests and responses
+
+- **Parameters are the read function's params fields in snake_case:** `JobQuery.CreatedFrom` is
+  `created_from`. A list repeats the parameter (`states=running&states=retryable`), a time is RFC 3339, a
+  duration is a Go duration (`90s`), and a time zone is an IANA name. A parameter the route does not read,
+  one given twice that takes one value, and a value that does not parse are each a 400 naming it, rather
+  than ignored: `kind` on `/v1/jobs`, which reads `kinds`, would otherwise list every kind.
+- **A missing parameter means what the field's zero value means,** so each read's own defaults apply, and a
+  read that needs a value (`from` and `to` on the stats routes) refuses its absence with a 400. The API's
+  one default of its own is `after` on `/v1/periodics/{slug}/next`: now.
+- **Limits clamp,** as the functions do: `limit=500` reads 200 rows, and a cursor where the read pages.
+- **Responses are the functions' JSON-tagged values,** unwrapped; an empty list is `[]`. Durations are
+  integer nanoseconds. Every response carries `Cache-Control: no-store` and `X-Content-Type-Options:
+  nosniff`, and none carries CORS headers: cross-origin access is your mux's decision.
+- **Some reads have no route.** `Overview`, `CountRuns` and `ProgressByKind` are full counts or unindexed
+  filters, and a route gets polled: `/v1/jobs/active` and `/v1/stats` are the bounded reads of the same
+  numbers. `ChildOutputs` reads every child at a zero limit. `WaitForJob` needs the primary and holds a
+  connection: poll `/v1/jobs/{id}` instead. The schema checks belong to CI and `flywheel doctor`.
+
+The reads cost what [Polling intervals and their cost](#polling-intervals-and-their-cost) says they cost; the
+API adds a JSON encoding.
+
+### Errors
+
+Every error is `{"error":{"code":"…","message":"…","field":"…"}}`. Branch on `code`; `field` appears when one
+input is at fault.
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `invalid_request` | a parameter is unknown, repeated or malformed, or the read refused a value (`field` names it); or a value its column cannot hold, such as an id that is not a uuid on a uuid-keyed schema |
+| 400 | `stats_not_rolled_up` | `ErrStatsNotRolledUp`: narrow the window, or turn the rollup on |
+| 400 | `unsupported_dialect` | a filter SQLite cannot serve: `args_contains`, `metadata_contains`, `error_contains` |
+| 401 | `unauthenticated` | `Authorize` returned `ErrUnauthenticated` |
+| 403 | `forbidden` | `Authorize` returned another error |
+| 404 | `job_not_found`, `periodic_not_found`, `no_leader` | the read returned the sentinel of that name |
+| 404 | `not_configured` | `/v1/retention`, with no `Config.RetentionMaxAge` |
+| 404, 405 | `route_not_found`, `method_not_allowed` | no route serves the path, or the method; `Allow` lists the methods |
+| 500 | `internal` | anything else: `OnError` gets the error, and the body never does |
+| 504 | `timeout` | the read ran past `ReadTimeout`, or the database cancelled it (SQLSTATE 57014) |
+
+### The replica and the deadline
+
+Reads go to `ReadDB` when it is set, and to `DB` otherwise; nothing the API serves writes, and no route
+waits on a job, so a replica's lag shows only as data a little behind. Each read runs under `ReadTimeout`,
+and the bound reaches the database: when the deadline passes, pgx and lib/pq cancel the running statement
+there, not only the wait for it. With a driver that does not, set `statement_timeout` on the read pool
+(`options=-c statement_timeout=10s` in a PostgreSQL DSN); a statement it cancels is answered as a `timeout`
+too. Reads run on the pool rather than in a transaction of the API's, which is what lets `Baselines`, and
+`/v1/runs/running?with_baseline=true`, keep their memo between polls.
+
+`/v1/retention` reports against `Config.RetentionMaxAge` and `RetentionRules`, the policy your Scheduler
+runs with. It reads each terminal state's range twice: an operator's read, not one to poll. A rule it
+refuses is your configuration's fault, so it is a 500, not a 400.
+
+### The document
+
+`/v1/openapi.json` is served under `openapi.read`, like every route; allow that action for anyone in
+`Authorize` to publish it. Each operation names its action in `x-flywheel-action`, and lists its parameters,
+its response schema, and the 400 and 404 codes it can answer. The document is generated from the route table
+and from the godoc of the types the routes return, and a test holds the committed file to that, so it cannot
+drift from the routes.
 
 <br>
 

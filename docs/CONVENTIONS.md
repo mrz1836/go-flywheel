@@ -215,6 +215,27 @@ as `Observer`, `Middleware` and `InsertHook` are, not through an import.
 
 <br>
 
+## The operator API's document is generated
+
+`opsapi/openapi.json`, the OpenAPI document the operator API serves, is generated, never edited: from the
+route table in `opsapi/routes.go`, from the types each route returns, and from their godoc in
+`internal/core`. `TestOpenAPIDocumentIsCurrent` holds the committed file to a fresh generation, so a change
+to a route, or to a field, a JSON tag or a field's comment on a type a route returns, fails it until the
+file is regenerated:
+
+```bash
+FLYWHEEL_UPDATE_GOLDEN=1 go test -run TestOpenAPIDocumentIsCurrent ./opsapi/
+```
+
+Read the diff, and commit it with the change. A renamed JSON tag shows there as a renamed property, which
+is a breaking change to the HTTP API ([`COMPATIBILITY.md`](COMPATIBILITY.md#what-is-covered)).
+
+The package is built only on the standard library and the root package's public API, never `internal/`, so
+every route is a public read and mounting it adds no dependency. `TestPackageImportsOnlyTheStandardLibrary`,
+in `opsapi`, holds that line.
+
+<br>
+
 ## No SQLite driver in the library
 
 SQLite is a first-class dialect, but the library imports no SQLite driver: a program that uses only
@@ -294,7 +315,7 @@ works:
 
 - `go doc ./...` is invalid — `go doc` rejects the wildcard (*too many periods*). Use a per-package
   loop: `go doc .` (the facade), then `go doc ./internal/core` and `./internal/node` (the implementation
-  behind it), then `./config`, `./observers`, `./flywheelotel`, `./workers`, `./cmd/flywheel`.
+  behind it), then `./config`, `./observers`, `./flywheelotel`, `./opsapi`, `./workers`, `./cmd/flywheel`.
 - `go doc` has no build-tag support (no `-tags` flag, and `GOFLAGS=-tags` is ignored), so it cannot
   reach a package that is entirely behind a build tag. The `loadtest` package is proven with
   `go build -tags=loadtest ./loadtest/...` instead.
