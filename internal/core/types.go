@@ -241,6 +241,8 @@ type Job[A Args] struct {
 	// progress carries SetProgress's reports to the attempt's heartbeat. It is
 	// nil on a Job the Runner did not build, which makes SetProgress a no-op.
 	progress *progressSink
+	// completion is the attempt's state for CompleteTx.
+	completion *txCompletion
 }
 
 // MetadataValue returns the value stored under key in the job's metadata,
