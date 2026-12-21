@@ -2204,8 +2204,8 @@ kind got slower / started failing"), `ListRunFinishes` (every finish once, in or
 cursor), and `ListChildren` and `JobTree` (a fan-out's children and its tree, within bounds). Every read is bounded and indexed — tens of milliseconds at a million
 runs; the next guide covers the queue and failure views.
 [`docs/INTEGRATING.md`](docs/INTEGRATING.md) covers the data contract, each API's cost, recipes, direct
-SQL, and the upgrade for an existing database; [`examples/dashboard-api`](examples/dashboard-api/main.go)
-is a read-only JSON API over all of it.
+SQL, and the upgrade for an existing database; the [`opsapi`](opsapi) package serves all of it as JSON over
+HTTP (**Operator API**, below).
 
 </details>
 
@@ -2267,6 +2267,46 @@ above), and `flywheel errors` prints the groups of a recent window.
 
 [`docs/INTEGRATING.md`](docs/INTEGRATING.md#error-groups-what-is-failing) covers each read's cost, the
 tables behind them for direct SQL, and the upgrade.
+
+</details>
+
+<details>
+<summary><strong><code>Operator API — an HTTP handler over the reads</code></strong></summary>
+<br>
+
+The [`opsapi`](opsapi) package serves the reads above as versioned JSON: an `http.Handler` you mount under
+your own mux, behind your own sign-in. There is no web UI. The OpenAPI 3.1 document it serves at
+`/v1/openapi.json` ([`opsapi/openapi.json`](opsapi/openapi.json)) is how you build or generate one.
+
+```go
+api, err := opsapi.New(opsapi.Config{
+    DB:       db,
+    BasePath: "/ops",
+    Authorize: func(r *http.Request, act opsapi.Action, t opsapi.Target) (flywheel.Actor, error) {
+        user, ok := signedIn(r) // your sign-in: go-flywheel authenticates no one
+        if !ok {
+            return flywheel.Actor{}, opsapi.ErrUnauthenticated // 401
+        }
+        if !act.IsRead() || !user.may(act, t) {
+            return flywheel.Actor{}, errors.New("not allowed") // 403
+        }
+        return flywheel.Actor{Type: flywheel.ActorUser, ID: user.id}, nil
+    },
+})
+mux.Handle("/ops/", api)
+```
+
+`Authorize` runs before any parameter is read or any statement runs, with the route's action (`jobs.read`,
+`stats.read`, …; every read's ends in `.read`) and what the request names: a job, a run, a schedule, and
+the kinds and queues it filters by. `New` refuses a config without it, so the API is never served open.
+Parameters are the read functions' fields in snake_case
+(`/v1/jobs?kinds=email.send&states=discarded&created_from=…`), limits clamp at 200, and cursors pass
+through. Errors carry a stable `code` (`job_not_found`, `invalid_request`, …), and a 5xx never carries its
+cause, which `OnError` receives. Set `ReadDB` to serve every read from a replica.
+
+[`docs/INTEGRATING.md`](docs/INTEGRATING.md#the-operator-http-api) has the routes, their actions, the error
+codes and the deadline; [`examples/dashboard-api`](examples/dashboard-api/main.go) runs the API behind a
+bearer token.
 
 </details>
 

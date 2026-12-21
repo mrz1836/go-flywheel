@@ -4,6 +4,10 @@ How to run the runtime in production and what to do when a signal moves. Every s
 metric or column that shows it and the specific lever that answers it. For the exactly-once guarantees
 these procedures rest on, see [`CONTRACT.md`](CONTRACT.md); for sizing the knobs, [`TUNING.md`](TUNING.md).
 
+Every read this runbook names (what is running, a job and its runs, a queue's depth, stats, error groups,
+schedules, nodes, the control history) is also served as JSON over HTTP when your service mounts the
+operator API, behind its own sign-in: see [`INTEGRATING.md`](INTEGRATING.md#the-operator-http-api).
+
 <br>
 
 ## Reading the metrics

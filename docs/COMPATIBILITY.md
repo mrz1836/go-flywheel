@@ -27,11 +27,15 @@ itself to more than that, as set out below.
 ## What is covered
 
 - **The Go API of every package a host can import:** `flywheel` (the module root), `config`,
-  `observers`, `workers`, `flywheeltest`, `flywheeltest/executortest`, `pgxexec`, and `flywheelotel`.
+  `observers`, `workers`, `flywheeltest`, `flywheeltest/executortest`, `pgxexec`, `flywheelotel`, and
+  `opsapi`.
   That is every exported name, its signature, its struct fields and methods, and the behavior its
   documentation states.
 - **The columns [the data contract](INTEGRATING.md#tables-and-columns) lists as stable** for direct SQL.
 - **The CLI's commands, flags and config keys,** and the field names of its `--json` output.
+- **The operator API's `/v1`:** its routes, their actions and query parameters, its error codes, and the
+  field names of its responses, which are the JSON tags of the read types it serves. Within `/v1` they
+  change only by addition; renaming a read type's JSON tag is a breaking change to it.
 - **Metric names and their labels:** the Prometheus names in `observers`, and the OpenTelemetry instrument
   names and attribute keys in `flywheelotel`.
 - **The [`jobs:` and `flywheel:` prefixes](CONVENTIONS.md#error-and-log-prefixes-jobs-and-flywheel)** of

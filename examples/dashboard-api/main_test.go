@@ -5,90 +5,43 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
-	"time"
 
-	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
-	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// testArgs is the job the handler tests enqueue.
-type testArgs struct{}
-
-// Kind implements flywheel.Args.
-func (testArgs) Kind() string { return "dashboard.test" }
-
-// get serves one request through the handler and returns the recorder.
-func get(t *testing.T, h http.Handler, target string) *httptest.ResponseRecorder {
-	t.Helper()
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, nil))
-	return rec
-}
-
-// TestFinishedCursorKeepsAPositiveOffset pages /finished on a database whose
-// jobs were written at +02:00, the zone a SQLite jobs row keeps: the cursor is
-// the last job's finalized_at exactly as the JSON carried it, and it must work
-// whether or not the client URL-encoded its '+'.
-func TestFinishedCursorKeepsAPositiveOffset(t *testing.T) {
+// TestExampleMountsTheHandler proves the example serves the operator API behind
+// its token: without it, or with another, every route is a 401; with it, the
+// OpenAPI document is served.
+func TestExampleMountsTheHandler(t *testing.T) {
 	t.Parallel()
-	db := flywheeltest.NewDB(t)
-	at := time.Date(2026, 10, 3, 12, 0, 0, 0, time.FixedZone("CEST", 2*3600))
-	ctx := clock.WithClock(context.Background(), clock.NewFixedClock(at))
-	for range 2 {
-		id, err := flywheel.Insert(ctx, flywheel.NewClient(db), testArgs{}, flywheel.InsertOpts{})
-		require.NoError(t, err)
-		require.NoError(t, flywheel.CancelJob(ctx, db, id))
-	}
-	h := NewHandler(db)
+	h, err := NewHandler(flywheeltest.NewDB(t), "s3cret")
+	require.NoError(t, err)
 
-	rec := get(t, h, "/finished")
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	var page []struct {
-		ID          string `json:"id"`
-		FinalizedAt string `json:"finalized_at"`
-	}
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
-	require.Len(t, page, 2)
-	first := page[0]
-	require.True(t, strings.HasSuffix(first.FinalizedAt, "+02:00"), first.FinalizedAt)
-
-	for name, cursor := range map[string]string{
-		"unencoded": first.FinalizedAt + "," + first.ID,
-		"encoded":   strings.ReplaceAll(first.FinalizedAt, "+", "%2B") + "," + first.ID,
-	} {
-		rec := get(t, h, "/finished?before="+cursor)
-		require.Equal(t, http.StatusOK, rec.Code, "%s: %s", name, rec.Body.String())
-		var next []struct {
-			ID string `json:"id"`
+	serve := func(auth string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/v1/openapi.json", nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
 		}
-		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &next))
-		require.Len(t, next, 1, name)
-		assert.Equal(t, page[1].ID, next[0].ID, "%s: the cursor continues after the first job", name)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
 	}
-}
+	assert.Equal(t, http.StatusUnauthorized, serve("").Code)
+	assert.Equal(t, http.StatusUnauthorized, serve("Bearer guess").Code)
 
-// TestHandlerRejectsMalformedCursors answers a caller's malformed cursor with a
-// 400 naming the expected shape, never a 500.
-func TestHandlerRejectsMalformedCursors(t *testing.T) {
-	t.Parallel()
-	h := NewHandler(flywheeltest.NewDB(t))
-	for _, target := range []string{
-		"/finished?before=yesterday,abc",
-		"/finished?before=2026-10-03T12:00:00Z",
-		"/finished?before=2026-10-03T12:00:00Z,",
-		"/finished?state=running",
-		"/jobs/abc/runs?before_attempt=0",
-		"/jobs/abc/runs?before_attempt=two",
-		"/stats?since=-1h",
-	} {
-		rec := get(t, h, target)
-		assert.Equal(t, http.StatusBadRequest, rec.Code, "%s: %s", target, rec.Body.String())
+	rec := serve("Bearer s3cret")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var doc struct {
+		OpenAPI string         `json:"openapi"`
+		Paths   map[string]any `json:"paths"`
 	}
-	rec := get(t, h, "/jobs/abc/runs?before_attempt=2")
-	assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &doc))
+	assert.Equal(t, "3.1.0", doc.OpenAPI)
+	assert.Contains(t, doc.Paths, "/v1/runs/running")
+
+	_, err = NewHandler(flywheeltest.NewDB(t), "")
+	require.Error(t, err, "the example refuses to serve without a token")
 }

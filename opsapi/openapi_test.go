@@ -1,0 +1,808 @@
+package opsapi
+
+import (
+	"bytes"
+	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/flywheeltest"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The OpenAPI document is generated, never written by hand: from the route
+// table, from reflection over the types each route returns, and from the godoc
+// of internal/core, where those types and the read functions live, and of this
+// package's actions. TestOpenAPIDocumentIsCurrent regenerates it and holds the
+// committed openapi.json to the result.
+
+// updateGoldenEnv regenerates openapi.json in place when set.
+const updateGoldenEnv = "FLYWHEEL_UPDATE_GOLDEN"
+
+// documentFile is the committed document, beside this file.
+const documentFile = "openapi.json"
+
+// regenerate is the command that rewrites the document.
+const regenerate = "FLYWHEEL_UPDATE_GOLDEN=1 go test -run TestOpenAPIDocumentIsCurrent ./opsapi/"
+
+// closedEnums are the string types whose values are a closed set: the runtime
+// refuses any other. Their constants become the schema's enum.
+func closedEnums() []string {
+	return []string{
+		"ActorType", "AnomalySignal", "AuditAction", "AuditOrder", "AuditTarget", "ErrorClass",
+		"JobSort", "JobState", "RunOutcome", "SeriesInterval", "StatsGroupBy",
+	}
+}
+
+// infoDescription is the document's description: the conventions every
+// operation shares.
+const infoDescription = `go-flywheel's reads, served as JSON to operators by the handler a host mounts (package opsapi). There is no web UI: this document is how one is built or generated.
+
+The host authenticates every request. Each operation names, in x-flywheel-action, the action the host's Authorize callback is asked to allow; every read's action ends in ".read".
+
+Times are RFC 3339, and durations are integer nanoseconds. A list parameter is repeated, one value each. A parameter an operation does not list, and one given twice that takes one value, are refused. A missing parameter means what the read function's zero value means.
+
+A list holds at most 200 rows: a larger limit is clamped, not refused. A paged read returns an opaque cursor; pass it back unchanged.
+
+Every error is {"error":{"code":"…","message":"…","field":"…"}}. The code is stable, and is what a client branches on; field names the input a 400 refused, when there is one.`
+
+// errorMeanings says what each code means, for the responses' descriptions.
+func errorMeanings() map[string]string {
+	return map[string]string{
+		codeInvalidRequest:   "a parameter is unknown, repeated, or does not parse, or the read refused a value; field names it when one input is at fault",
+		codeStatsNotRolledUp: "the window needs more raw history than the read aggregates; narrow it, or turn the rollup on",
+		codeUnsupported:      "the database's dialect cannot serve a filter the request uses",
+		codeUnauthenticated:  "Authorize found no valid credentials",
+		codeForbidden:        "Authorize refused the request",
+		codeJobNotFound:      "no job has this id",
+		codePeriodicNotFound: "no schedule has this slug",
+		codeNoLeader:         "no scheduler has led with election on",
+		codeNotConfigured:    "the server has no retention policy configured",
+		codeRouteNotFound:    "no route serves the path",
+		codeMethodNotAllowed: "the route does not take the method",
+		codeInternal:         "the read failed on the server; the host's error report has why",
+		codeTimeout:          "the read did not finish within the server's read timeout",
+	}
+}
+
+// TestOpenAPIDocumentIsCurrent regenerates the document and holds the committed
+// openapi.json to it: a route, a parameter, a response type's field, its JSON
+// tag, or its godoc that changed without the document fails here.
+func TestOpenAPIDocumentIsCurrent(t *testing.T) {
+	t.Parallel()
+	got := buildDocument(t)
+	if os.Getenv(updateGoldenEnv) != "" {
+		require.NoError(t, os.WriteFile(documentFile, got, 0o600))
+		return
+	}
+	want, err := os.ReadFile(documentFile)
+	require.NoError(t, err, "opsapi/openapi.json is missing; generate it with\n\t%s", regenerate)
+	if !bytes.Equal(want, got) {
+		t.Fatalf("opsapi/openapi.json is out of date with the routes, or with the types and godoc they serve; "+
+			"regenerate it with\n\t%s\nand commit the diff", regenerate)
+	}
+}
+
+// TestOpenAPIMatchesRoutes proves the document and the handler agree: every
+// path it lists is a route the handler serves, under that pattern; every route
+// reads exactly the parameters it declares, each the way it declares it; every
+// reference resolves and every schema is used; and the error codes are the
+// API's.
+func TestOpenAPIMatchesRoutes(t *testing.T) {
+	t.Parallel()
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(buildDocument(t), &doc))
+
+	var pattern string
+	served, err := New(Config{DB: flywheeltest.NewDB(t), Authorize: func(r *http.Request, _ Action, _ Target) (flywheel.Actor, error) {
+		pattern = r.Pattern
+		return flywheel.Actor{}, ErrUnauthenticated
+	}})
+	require.NoError(t, err)
+	paths, _ := doc["paths"].(map[string]any)
+	require.Len(t, paths, len(routes()), "a path per route")
+	wildcard := regexp.MustCompile(`\{[a-z_]+\}`)
+	for path := range paths {
+		pattern = ""
+		rec := get(t, served, wildcard.ReplaceAllString(path, "x"))
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, path)
+		assert.Equal(t, path, pattern, "the handler serves %s", path)
+	}
+
+	h, ok := served.(*handler)
+	require.True(t, ok, "New returns the API's handler")
+	for _, rt := range routes() {
+		c := newCall(h, &rt, httptest.NewRequest(http.MethodGet, rt.path, nil))
+		rt.serve(c)
+		declared := map[string]paramKind{}
+		for _, p := range rt.params {
+			declared[p.name] = p.kind
+		}
+		assert.Equal(t, declared, c.reads, "%s reads exactly the parameters it declares, as declared", rt.path)
+	}
+
+	refs := map[string]bool{}
+	collectRefs(doc, refs)
+	components, _ := doc["components"].(map[string]any)
+	defined := map[string]bool{}
+	for kind, group := range components {
+		members, _ := group.(map[string]any)
+		for name := range members {
+			defined["#/components/"+kind+"/"+name] = true
+		}
+	}
+	for ref := range refs {
+		assert.True(t, defined[ref], "%s resolves", ref)
+	}
+	for def := range defined {
+		assert.True(t, refs[def], "%s is used", def)
+	}
+
+	ids := map[string]bool{}
+	for path, item := range paths {
+		for _, op := range item.(map[string]any) {
+			id, _ := op.(map[string]any)["operationId"].(string)
+			assert.False(t, ids[id], "%s: operationId %q is unique", path, id)
+			ids[id] = true
+		}
+	}
+
+	assert.ElementsMatch(t, []string{
+		"invalid_request", "stats_not_rolled_up", "unsupported_dialect", "unauthenticated", "forbidden",
+		"job_not_found", "periodic_not_found", "no_leader", "not_configured", "route_not_found",
+		"method_not_allowed", "internal", "timeout",
+	}, errorCodes())
+}
+
+// collectRefs gathers every $ref under v.
+func collectRefs(v any, refs map[string]bool) {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, child := range v {
+			if ref, ok := child.(string); ok && k == "$ref" {
+				refs[ref] = true
+				continue
+			}
+			collectRefs(child, refs)
+		}
+	case []any:
+		for _, child := range v {
+			collectRefs(child, refs)
+		}
+	}
+}
+
+// buildDocument generates the document.
+func buildDocument(t testing.TB) []byte {
+	t.Helper()
+	core := parseDocs(t, filepath.Join("..", "internal", "core"))
+	own := parseDocs(t, ".")
+	g := &docGen{t: t, docs: core, schemas: map[string]any{}}
+
+	paths := map[string]any{}
+	for _, rt := range routes() {
+		paths[rt.path] = map[string]any{"get": g.operation(&rt)}
+	}
+	var tags []any
+	seen := map[string]bool{}
+	for _, rt := range routes() {
+		name := family(rt.action)
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		constant := actionConst(rt.action)
+		tags = append(tags, map[string]any{"name": name, "description": unnamed(constant, own.constDoc(constant))})
+	}
+	doc := map[string]any{
+		"openapi": "3.1.0",
+		"info": map[string]any{
+			"title":       "go-flywheel operator API",
+			"version":     "1",
+			"description": infoDescription,
+			"license":     map[string]any{"name": "MIT", "identifier": "MIT"},
+		},
+		"servers": []any{map[string]any{"url": "/"}},
+		"tags":    tags,
+		"paths":   paths,
+		"components": map[string]any{
+			"schemas":   g.withErrorSchema(),
+			"responses": g.sharedResponses(),
+		},
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "    ") // the indent magex format:fix gives JSON, so it leaves the file alone
+	require.NoError(t, enc.Encode(doc))
+	return buf.Bytes()
+}
+
+// family is an action's family, the operation's tag: "jobs" for "jobs.read".
+func family(a Action) string {
+	name, _, _ := strings.Cut(string(a), ".")
+	return name
+}
+
+// actionConst is the name of a's constant: ActionJobsRead for "jobs.read".
+func actionConst(a Action) string {
+	var b strings.Builder
+	b.WriteString("Action")
+	for _, part := range strings.Split(string(a), ".") {
+		if part == "openapi" {
+			b.WriteString("OpenAPI")
+			continue
+		}
+		b.WriteString(strings.ToUpper(part[:1]) + part[1:])
+	}
+	return b.String()
+}
+
+// goDocs is the godoc of one package's source.
+type goDocs struct {
+	funcs  map[string]string
+	types  map[string]string
+	consts map[string]string
+	fields map[string]map[string]string
+	values map[string][]string
+}
+
+// parseDocs reads the godoc of the package in dir, its tests left out.
+func parseDocs(t testing.TB, dir string) goDocs {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	require.NoError(t, err)
+	d := goDocs{
+		funcs: map[string]string{}, types: map[string]string{}, consts: map[string]string{},
+		fields: map[string]map[string]string{}, values: map[string][]string{},
+	}
+	fset := token.NewFileSet()
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		f, parseErr := parser.ParseFile(fset, file, nil, parser.ParseComments)
+		require.NoError(t, parseErr)
+		for _, decl := range f.Decls {
+			switch decl := decl.(type) {
+			case *ast.FuncDecl:
+				if decl.Recv == nil {
+					d.funcs[decl.Name.Name] = docText(decl.Doc)
+				}
+			case *ast.GenDecl:
+				d.genDecl(fset, decl)
+			}
+		}
+	}
+	return d
+}
+
+// genDecl records a type or const declaration's godoc.
+func (d goDocs) genDecl(fset *token.FileSet, decl *ast.GenDecl) {
+	for _, spec := range decl.Specs {
+		switch spec := spec.(type) {
+		case *ast.TypeSpec:
+			doc := spec.Doc
+			if doc == nil && len(decl.Specs) == 1 {
+				doc = decl.Doc
+			}
+			d.types[spec.Name.Name] = docText(doc)
+			if st, ok := spec.Type.(*ast.StructType); ok {
+				d.fields[spec.Name.Name] = fieldDocs(fset, st)
+			}
+		case *ast.ValueSpec:
+			if decl.Tok != token.CONST {
+				continue
+			}
+			ident, typed := spec.Type.(*ast.Ident)
+			for i, name := range spec.Names {
+				if !name.IsExported() {
+					continue
+				}
+				d.consts[name.Name] = docText(spec.Doc)
+				if !typed || i >= len(spec.Values) {
+					continue
+				}
+				if lit, ok := spec.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					value, err := strconv.Unquote(lit.Value)
+					if err == nil {
+						d.values[ident.Name] = append(d.values[ident.Name], value)
+					}
+				}
+			}
+		}
+	}
+}
+
+// fieldDocs returns each named field's godoc. A field with no comment of its
+// own takes the nearest one above it in its run of fields (no blank line
+// between), when that comment names it: "From and To bound the window".
+func fieldDocs(fset *token.FileSet, st *ast.StructType) map[string]string {
+	out := map[string]string{}
+	runDoc, prevEnd := "", -1
+	for _, field := range st.Fields.List {
+		start := fset.Position(field.Pos()).Line
+		if field.Doc != nil {
+			start = fset.Position(field.Doc.Pos()).Line
+		}
+		if start != prevEnd+1 {
+			runDoc = ""
+		}
+		prevEnd = fset.Position(field.End()).Line
+		own := docText(field.Doc)
+		if own == "" {
+			own = docText(field.Comment)
+		}
+		if own != "" {
+			runDoc = own
+		}
+		for _, name := range field.Names {
+			switch {
+			case own != "":
+				out[name.Name] = own
+			case runDoc != "" && regexp.MustCompile(`\b`+name.Name+`\b`).MatchString(runDoc):
+				out[name.Name] = runDoc
+			}
+		}
+	}
+	return out
+}
+
+// docText is a comment's text, each paragraph on one line.
+func docText(cg *ast.CommentGroup) string {
+	if cg == nil {
+		return ""
+	}
+	paras := strings.Split(strings.TrimSpace(cg.Text()), "\n\n")
+	for i, p := range paras {
+		paras[i] = strings.Join(strings.Fields(p), " ")
+	}
+	return strings.Join(paras, "\n\n")
+}
+
+// firstParagraph is the first paragraph of text.
+func firstParagraph(text string) string {
+	first, _, _ := strings.Cut(text, "\n\n")
+	return first
+}
+
+// unnamed drops the Go identifier godoc opens with, for a reader of HTTP:
+// "ListFinished returns the jobs" reads "Returns the jobs", and "JobView is the
+// projection" reads "The projection".
+func unnamed(name, doc string) string {
+	rest, ok := strings.CutPrefix(doc, name+" ")
+	if !ok {
+		return doc
+	}
+	for _, verb := range []string{"is ", "are "} {
+		if after, found := strings.CutPrefix(rest, verb); found {
+			rest = after
+			break
+		}
+	}
+	if rest == "" {
+		return doc
+	}
+	return strings.ToUpper(rest[:1]) + rest[1:]
+}
+
+// constDoc is a constant's godoc.
+func (d goDocs) constDoc(name string) string { return d.consts[name] }
+
+// docGen builds the document's operations and schemas.
+type docGen struct {
+	t       testing.TB
+	docs    goDocs
+	schemas map[string]any
+}
+
+// The types with a schema of their own.
+var (
+	timeType     = reflect.TypeFor[time.Time]()
+	durationType = reflect.TypeFor[time.Duration]()
+	rawType      = reflect.TypeFor[json.RawMessage]()
+	locationType = reflect.TypeFor[*time.Location]()
+	levelType    = reflect.TypeFor[*slog.Level]()
+	cursorType   = reflect.TypeFor[*flywheel.FinishedCursor]()
+)
+
+// operation builds rt's operation.
+func (g *docGen) operation(rt *route) map[string]any {
+	op := map[string]any{
+		"operationId":       rt.op,
+		"summary":           rt.summary,
+		"tags":              []any{family(rt.action)},
+		"x-flywheel-action": string(rt.action),
+	}
+	if rt.local {
+		op["description"] = "This document, with its server URL set to the path the handler is mounted at."
+	} else {
+		doc := firstParagraph(g.docs.funcs[rt.fn])
+		require.NotEmpty(g.t, doc, "%s: %s has godoc", rt.path, rt.fn)
+		op["description"] = unnamed(rt.fn, doc)
+	}
+	if params := g.parameters(rt); len(params) > 0 {
+		op["parameters"] = params
+	}
+
+	var result map[string]any
+	switch {
+	case rt.local:
+		result = map[string]any{"type": "object", "description": "The OpenAPI document."}
+	default:
+		result = g.schema(reflect.TypeOf(rt.result), false)
+	}
+	responses := map[string]any{
+		"200": map[string]any{
+			"description": rt.summary + ".",
+			"content":     map[string]any{"application/json": map[string]any{"schema": result}},
+		},
+		"400": errorResponse(append([]string{codeInvalidRequest}, rt.badRequest...)),
+		"401": map[string]any{"$ref": "#/components/responses/Unauthenticated"},
+		"403": map[string]any{"$ref": "#/components/responses/Forbidden"},
+		"500": map[string]any{"$ref": "#/components/responses/Internal"},
+	}
+	if len(rt.notFound) > 0 {
+		responses["404"] = errorResponse(rt.notFound)
+	}
+	if !rt.local {
+		responses["504"] = map[string]any{"$ref": "#/components/responses/Timeout"}
+	}
+	op["responses"] = responses
+	return op
+}
+
+// errorResponse is a response carrying codes.
+func errorResponse(codes []string) map[string]any {
+	meanings := errorMeanings()
+	lines := make([]string, len(codes))
+	for i, code := range codes {
+		lines[i] = code + ": " + meanings[code] + "."
+	}
+	return map[string]any{
+		"description": strings.Join(lines, " "),
+		"content": map[string]any{"application/json": map[string]any{
+			"schema": map[string]any{"$ref": "#/components/schemas/Error"},
+		}},
+	}
+}
+
+// sharedResponses are the error responses every operation can give.
+func (g *docGen) sharedResponses() map[string]any {
+	return map[string]any{
+		"Unauthenticated": errorResponse([]string{codeUnauthenticated}),
+		"Forbidden":       errorResponse([]string{codeForbidden}),
+		"Internal":        errorResponse([]string{codeInternal}),
+		"Timeout":         errorResponse([]string{codeTimeout}),
+	}
+}
+
+// withErrorSchema returns the schemas with the error body's added.
+func (g *docGen) withErrorSchema() map[string]any {
+	g.schemas["Error"] = map[string]any{
+		"type":        "object",
+		"description": "The body of every error response.",
+		"required":    []any{"error"},
+		"properties": map[string]any{"error": map[string]any{
+			"type":     "object",
+			"required": []any{"code", "message"},
+			"properties": map[string]any{
+				"code": map[string]any{
+					"type": "string", "enum": errorCodes(),
+					"description": "What went wrong, stably: a client branches on it.",
+				},
+				"message": map[string]any{
+					"type":        "string",
+					"description": "What went wrong, for a person. A 5xx message never carries the error behind it.",
+				},
+				"field": map[string]any{
+					"type":        "string",
+					"description": "The input a 400 refused, when one is at fault: usually the parameter's name.",
+				},
+			},
+		}},
+	}
+	return g.schemas
+}
+
+// parameters builds rt's parameters: its path's wildcards, then its query's.
+func (g *docGen) parameters(rt *route) []any {
+	var out []any
+	for _, m := range regexp.MustCompile(`\{([a-z_]+)\}`).FindAllStringSubmatch(rt.path, -1) {
+		out = append(out, map[string]any{
+			"name": m[1], "in": "path", "required": true,
+			"schema":      map[string]any{"type": "string"},
+			"description": pathDoc(rt.path, m[1]),
+		})
+	}
+	for _, p := range rt.params {
+		owner, field, found := findField(rt.in, p.name)
+		desc := p.doc
+		var fieldType reflect.Type
+		if found {
+			fieldType = field.Type
+			require.Equal(g.t, kindOf(field.Type), p.kind, "%s: %s is declared as its field's type reads", rt.path, p.name)
+			if desc == "" {
+				desc = g.docs.fields[owner][field.Name]
+			}
+		}
+		require.NotEmpty(g.t, desc, "%s: %s is described, by its field's godoc or its own", rt.path, p.name)
+		param := map[string]any{
+			"name": p.name, "in": "query",
+			"schema":      g.paramSchema(p.kind, fieldType),
+			"description": strings.TrimSpace(desc + " " + kindHint(p.kind)),
+		}
+		if p.required {
+			param["required"] = true
+		}
+		if p.kind == kindStrings {
+			param["style"], param["explode"] = "form", true
+		}
+		out = append(out, param)
+	}
+	return out
+}
+
+// pathDoc describes a path wildcard.
+func pathDoc(path, name string) string {
+	switch {
+	case name == "slug":
+		return "The schedule's slug."
+	case name == "queue":
+		return "The queue's name."
+	case strings.HasPrefix(path, "/v1/runs/"):
+		return "The run's id."
+	default:
+		return "The job's id."
+	}
+}
+
+// findField finds the field of one of in's structs that the parameter name
+// fills: the field whose name is name without its underscores, in any case.
+func findField(in []any, name string) (string, reflect.StructField, bool) {
+	want := strings.ReplaceAll(name, "_", "")
+	for _, v := range in {
+		t := reflect.TypeOf(v)
+		for i := range t.NumField() {
+			if f := t.Field(i); strings.EqualFold(f.Name, want) {
+				return t.Name(), f, true
+			}
+		}
+	}
+	return "", reflect.StructField{}, false
+}
+
+// kindOf is how a field of type t is written as a parameter.
+func kindOf(t reflect.Type) paramKind {
+	switch {
+	case t == timeType:
+		return kindTime
+	case t == durationType:
+		return kindDuration
+	case t == rawType:
+		return kindJSON
+	case t == locationType:
+		return kindLocation
+	case t == levelType:
+		return kindLevel
+	case t == cursorType:
+		return kindFinishedCursor
+	case t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.String:
+		return kindStrings
+	case t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Int:
+		return kindIntPtr
+	case t.Kind() == reflect.Int64:
+		return kindInt64
+	case t.Kind() == reflect.Int:
+		return kindInt
+	case t.Kind() == reflect.Bool:
+		return kindBool
+	case t.Kind() == reflect.String:
+		return kindString
+	}
+	return 0
+}
+
+// kindHint says how a parameter of kind k is written.
+func kindHint(k paramKind) string {
+	switch k {
+	case kindStrings:
+		return "Repeat the parameter, one value each."
+	case kindTime:
+		return "An RFC 3339 time."
+	case kindDuration:
+		return "A Go duration, such as 90s or 1h30m."
+	case kindLocation:
+		return "An IANA time zone name, such as Europe/Berlin."
+	case kindLevel:
+		return "A log level: DEBUG, INFO, WARN, ERROR, or an offset such as INFO+2."
+	case kindJSON:
+		return "A JSON object, URL-encoded."
+	case kindFinishedCursor:
+		return "Written <finalized_at>,<id>: the job's finalized_at exactly as the response carried it, a comma, and its id."
+	}
+	return ""
+}
+
+// paramSchema is the schema of a parameter of kind k filling a field of type t
+// (nil for one no field declares).
+func (g *docGen) paramSchema(k paramKind, t reflect.Type) map[string]any {
+	str := map[string]any{"type": "string"}
+	if t != nil {
+		elem := t
+		if elem.Kind() == reflect.Slice {
+			elem = elem.Elem()
+		}
+		if values := g.enum(elem); values != nil {
+			str["enum"] = values
+		}
+	}
+	switch k {
+	case kindStrings:
+		return map[string]any{"type": "array", "items": str}
+	case kindString:
+		return str
+	case kindInt, kindIntPtr:
+		return map[string]any{"type": "integer"}
+	case kindInt64:
+		return map[string]any{"type": "integer", "format": "int64"}
+	case kindBool:
+		return map[string]any{"type": "boolean"}
+	case kindTime:
+		return map[string]any{"type": "string", "format": "date-time"}
+	}
+	return map[string]any{"type": "string"}
+}
+
+// enum returns a closed string type's values, or nil for any other type.
+func (g *docGen) enum(t reflect.Type) []any {
+	if t.Kind() != reflect.String || !slices.Contains(closedEnums(), t.Name()) {
+		return nil
+	}
+	values := g.docs.values[t.Name()]
+	require.NotEmpty(g.t, values, "%s has constants", t.Name())
+	out := make([]any, len(values))
+	for i, v := range values {
+		out[i] = v
+	}
+	return out
+}
+
+// nullable returns typ, or typ or null.
+func nullable(typ string, null bool) any {
+	if null {
+		return []any{typ, "null"}
+	}
+	return typ
+}
+
+// schema is t's schema; null says a nil value is written as null.
+func (g *docGen) schema(t reflect.Type, null bool) map[string]any {
+	switch t {
+	case timeType:
+		return map[string]any{"type": nullable("string", null), "format": "date-time"}
+	case durationType:
+		return map[string]any{"type": nullable("integer", null), "format": "int64"}
+	case rawType:
+		return map[string]any{}
+	}
+	switch t.Kind() {
+	case reflect.Pointer:
+		return g.schema(t.Elem(), null)
+	case reflect.Slice:
+		return map[string]any{"type": nullable("array", null), "items": g.schema(t.Elem(), false)}
+	case reflect.Map:
+		return map[string]any{"type": nullable("object", null), "additionalProperties": g.schema(t.Elem(), false)}
+	case reflect.Struct:
+		ref := map[string]any{"$ref": "#/components/schemas/" + g.component(t)}
+		if null {
+			return map[string]any{"anyOf": []any{ref, map[string]any{"type": "null"}}}
+		}
+		return ref
+	case reflect.String:
+		s := map[string]any{"type": nullable("string", null)}
+		if values := g.enum(t); values != nil {
+			s["enum"] = values
+		}
+		return s
+	case reflect.Bool:
+		return map[string]any{"type": nullable("boolean", null)}
+	case reflect.Int64, reflect.Uint64:
+		return map[string]any{"type": nullable("integer", null), "format": "int64"}
+	case reflect.Int, reflect.Int32, reflect.Int16, reflect.Int8, reflect.Uint, reflect.Uint32, reflect.Uint16, reflect.Uint8:
+		return map[string]any{"type": nullable("integer", null)}
+	case reflect.Float64, reflect.Float32:
+		return map[string]any{"type": nullable("number", null), "format": "double"}
+	}
+	g.t.Fatalf("no schema for %s", t)
+	return nil
+}
+
+// component registers struct t's schema and returns its name.
+func (g *docGen) component(t reflect.Type) string {
+	name := t.Name()
+	require.NotEmpty(g.t, name, "%s is a named struct", t)
+	if _, done := g.schemas[name]; done {
+		return name
+	}
+	g.schemas[name] = nil // a placeholder, for a type that contains itself
+	props := map[string]any{}
+	var required []any
+	g.properties(t, props, &required)
+	s := map[string]any{"type": "object", "properties": props}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	if doc := firstParagraph(g.docs.types[name]); doc != "" {
+		s["description"] = unnamed(name, doc)
+	}
+	g.schemas[name] = s
+	return name
+}
+
+// properties adds struct t's JSON properties, an untagged embedded struct's
+// among them, as encoding/json writes them.
+func (g *docGen) properties(t reflect.Type, props map[string]any, required *[]any) {
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, opts, _ := strings.Cut(tag, ",")
+		if f.Anonymous && name == "" && f.Type.Kind() == reflect.Struct {
+			g.properties(f.Type, props, required)
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		omit := slices.Contains(strings.Split(opts, ","), "omitempty")
+		kind := f.Type.Kind()
+		null := !omit && f.Type != rawType && (kind == reflect.Pointer || kind == reflect.Slice || kind == reflect.Map)
+		s := g.schema(f.Type, null)
+		if !omit && f.Type.Kind() == reflect.String && s["enum"] != nil && !slices.Contains(s["enum"].([]any), any("")) {
+			s["enum"] = append(s["enum"].([]any), "")
+		}
+		desc := g.docs.fields[t.Name()][f.Name]
+		if base := f.Type; base == durationType || (base.Kind() == reflect.Pointer && base.Elem() == durationType) {
+			desc = strings.TrimSpace(desc + " In nanoseconds.")
+		}
+		if desc != "" {
+			s = withDescription(s, desc)
+		}
+		props[name] = s
+		if !omit {
+			*required = append(*required, name)
+		}
+	}
+}
+
+// withDescription returns s with desc, copying s so a shared schema is not
+// changed.
+func withDescription(s map[string]any, desc string) map[string]any {
+	out := make(map[string]any, len(s)+1)
+	for k, v := range s {
+		out[k] = v
+	}
+	out["description"] = desc
+	return out
+}
