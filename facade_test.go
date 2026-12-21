@@ -31,6 +31,8 @@ var facadeExempt = map[string]string{
 		"the leading node; a Node calls it before Run",
 	"LeaderScope": "runs a pass only on the Scheduler that leads, under its fence, for go-flywheel's own " +
 		"packages outside the core, such as the node registry's prune",
+	"ListenerState": "reports a listening hub's state for a Node's readiness detail; a public accessor waits " +
+		"until the states have settled in use",
 }
 
 // exportedDecls returns the exported top-level names declared in dir's non-test

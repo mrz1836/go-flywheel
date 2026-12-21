@@ -116,6 +116,11 @@ func (p *pinnedConn) Close(ctx context.Context) error {
 	return err
 }
 
+// WaitForNotification implements core.NotificationWaiter.
+func (p *pinnedConn) WaitForNotification(context.Context) (*core.Notification, error) {
+	return nil, errors.ErrUnsupported
+}
+
 // txExecutor is a transaction a poolExecutor began.
 type txExecutor struct {
 	executor

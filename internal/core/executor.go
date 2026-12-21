@@ -125,6 +125,26 @@ type PinnedConn interface {
 	Close(ctx context.Context) error
 }
 
+// NotificationWaiter is the optional capability of a PinnedConn on PostgreSQL
+// that waits for the notifications its session receives (LISTEN). A Wakeups
+// hub with WakeupsOpts.Listen needs it on the connection its DB lends.
+type NotificationWaiter interface {
+	// WaitForNotification blocks until the connection receives a notification,
+	// or ctx ends. A connection whose driver cannot wait returns an error that
+	// satisfies errors.Is(err, errors.ErrUnsupported).
+	WaitForNotification(ctx context.Context) (*Notification, error)
+}
+
+// Notification is one PostgreSQL notification a connection received.
+type Notification struct {
+	// PID is the process id of the server backend that sent it.
+	PID uint32
+	// Channel is the channel it was sent on.
+	Channel string
+	// Payload is the text it carries.
+	Payload string
+}
+
 // dialectOf returns the dialect an executor speaks: its own, else PostgreSQL.
 func dialectOf(e Executor) Dialect {
 	if p, ok := e.(DialectProvider); ok {
@@ -274,6 +294,11 @@ func (p *sqlPinnedConn) Close(context.Context) error {
 		return nil
 	}
 	return err
+}
+
+// WaitForNotification implements NotificationWaiter.
+func (p *sqlPinnedConn) WaitForNotification(context.Context) (*Notification, error) {
+	return nil, errors.ErrUnsupported
 }
 
 // sqlTx is a transaction a sqlPool began.

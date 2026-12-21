@@ -70,6 +70,8 @@ type (
 	Beginner              = core.Beginner
 	ConnPinner            = core.ConnPinner
 	PinnedConn            = core.PinnedConn
+	Notification          = core.Notification
+	NotificationWaiter    = core.NotificationWaiter
 	Dialect               = core.Dialect
 	DialectProvider       = core.DialectProvider
 	Executor              = core.Executor

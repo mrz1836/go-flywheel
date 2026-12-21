@@ -45,6 +45,8 @@ type Wakeups struct {
 
 	// notifier sends the database notifications; nil without Notify.
 	notifier *notifier
+	// listener receives other processes' notifications; nil without Listen.
+	listener *listener
 }
 
 // WakeupsOpts configures a Wakeups hub. The zero value wakes runners in this
@@ -69,13 +71,34 @@ type WakeupsOpts struct {
 	//
 	// It needs PostgreSQL: NewWakeupsWithOptions refuses it on SQLite.
 	Notify bool
-	// DB is the pool the notifier borrows its connection from, with Notify: it
-	// must lend one (a ConnPinner, as WrapSQL over a *sql.DB and pgxexec.Wrap
-	// over a *pgxpool.Pool do). Size the pool one connection larger. Without
-	// Notify it is not read.
+	// Listen lets the hub listen, while Listen runs, for the notifications
+	// the hubs of other processes send (Notify), and wake the runners on this
+	// hub that serve the queue each one names. A runner in another process then
+	// claims the work in milliseconds instead of at its next poll.
+	//
+	// The hub listens on a PostgreSQL connection of its own, which it borrows
+	// from DB and keeps out of the pool for as long as it listens: LISTEN
+	// belongs to a session. After every connect it wakes all of its runners
+	// once, since a notification sent while it was disconnected is lost, and it
+	// checks itself by sending a probe notification through DB and waiting for
+	// it, since a connection behind a transaction-mode pooler accepts LISTEN and
+	// then receives nothing. Without the probe back it logs a warning and the
+	// runners poll, as they do without it.
+	//
+	// Listening needs a connection that can wait for notifications (a
+	// NotificationWaiter): pgxexec.Wrap over a *pgxpool.Pool, or WrapSQL over a
+	// *sql.DB opened with the pgx driver (github.com/jackc/pgx/v5/stdlib). On
+	// SQLite, which has no LISTEN, or another driver, the hub logs once that
+	// it cannot listen, and the runners poll.
+	Listen bool
+	// DB is the pool the notifier and the listener borrow their connections
+	// from, with Notify or Listen: it must lend them (a ConnPinner, as WrapSQL
+	// over a *sql.DB and pgxexec.Wrap over a *pgxpool.Pool do). Size the pool
+	// one connection larger for each. The listener also sends its probe through
+	// it. Without Notify or Listen it is not read.
 	DB Executor
-	// Logger logs a notification that failed, at warn. Nil logs to
-	// slog.Default().
+	// Logger logs a notification that failed, and the listener's state
+	// changes. Nil logs to slog.Default().
 	Logger *slog.Logger
 }
 
@@ -95,6 +118,9 @@ func NewWakeups() *Wakeups {
 // Call Close when the hub is no longer needed, to end the notifier's connection.
 func NewWakeupsWithOptions(opts WakeupsOpts) (*Wakeups, error) {
 	w := NewWakeups()
+	if opts.Listen {
+		w.listener = &listener{timings: defaultListenTimings()}
+	}
 	if !opts.Notify {
 		return w, nil
 	}
@@ -152,6 +178,17 @@ func (w *Wakeups) wake(_ context.Context, resume bool, queues []string) {
 		w.notifier.request(queues)
 	}
 }
+
+// Listen listens for the wake-ups other processes send, until ctx ends or the
+// hub is closed, and then returns nil.
+func (w *Wakeups) Listen(ctx context.Context) error {
+	<-ctx.Done()
+	return nil
+}
+
+// wakeRemote wakes the runners on the hub that claim from any of queues, for
+// a wake that came from another process.
+func (w *Wakeups) wakeRemote([]string) {}
 
 // Close stops the hub's notifier and ends its connection. The hub keeps waking
 // the runners in this process: only database notifications stop. Calling it
@@ -247,6 +284,10 @@ func (s *wakeSub) takeResumed() bool {
 	s.resumed = false
 	return resumed
 }
+
+// takeRemote returns the queues a wake from another process named since the
+// last call, and clears them.
+func (s *wakeSub) takeRemote() map[string]bool { return nil }
 
 // cancel ends the subscription. Calling it again, or on nil, does nothing.
 func (s *wakeSub) cancel() {

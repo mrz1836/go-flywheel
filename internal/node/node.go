@@ -433,7 +433,7 @@ func (n *Node) serveHealth(ctx context.Context) error {
 	}
 	srv := &http.Server{
 		Addr:              n.cfg.Health.Addr,
-		Handler:           healthMux(n.cfg.Health.Readiness, n.cfg.Health.MetricsHandler),
+		Handler:           healthMux(n.cfg.Health.Readiness, n.cfg.Health.MetricsHandler, nil),
 		ReadHeaderTimeout: shutdownTimeout,
 	}
 
@@ -460,7 +460,9 @@ func (n *Node) serveHealth(ctx context.Context) error {
 // liveness 200, /readyz returns 200 only when readiness (if set) reports nil, and
 // /metrics is served only when metricsHandler is non-nil (otherwise it 404s,
 // leaving liveness and readiness untouched).
-func healthMux(readiness func(ctx context.Context) error, metricsHandler http.Handler) *http.ServeMux {
+func healthMux(
+	readiness func(ctx context.Context) error, metricsHandler http.Handler, _ func() string,
+) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)

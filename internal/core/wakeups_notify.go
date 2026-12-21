@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -260,6 +261,9 @@ type notifySender struct {
 	conn PinnedConn
 	// channel is the connection's channel, read at connect.
 	channel string
+	// pid is the connection's server backend, read at connect; zero without
+	// one.
+	pid atomic.Uint32
 
 	// retryAt is when the next connection may be tried after a failure; zero
 	// while the sender is healthy. backoff is the delay that set it.

@@ -241,24 +241,30 @@ func TestNodeRunHonorsDrainTimeout(t *testing.T) {
 
 func TestNodeHealthMuxRoutes(t *testing.T) {
 	t.Parallel()
+	failing := func(context.Context) error { return errors.New("db down") }
+	listening := func() string { return "wake-up listener: listening" }
 	tests := []struct {
 		name      string
 		path      string
 		readiness func(context.Context) error
+		detail    func() string
 		wantCode  int
 		wantBody  string
 	}{
-		{"healthz is always 200", "/healthz", nil, http.StatusOK, "ok"},
-		{"readyz with nil readiness is ready", "/readyz", nil, http.StatusOK, "ready"},
-		{"readyz with passing readiness is ready", "/readyz", func(context.Context) error { return nil }, http.StatusOK, "ready"},
-		{"readyz with failing readiness is unavailable", "/readyz", func(context.Context) error { return errors.New("db down") }, http.StatusServiceUnavailable, "unavailable"},
+		{"healthz is always 200", "/healthz", nil, nil, http.StatusOK, "ok"},
+		{"readyz with nil readiness is ready", "/readyz", nil, nil, http.StatusOK, "ready"},
+		{"readyz with passing readiness is ready", "/readyz", func(context.Context) error { return nil }, nil, http.StatusOK, "ready"},
+		{"readyz with failing readiness is unavailable", "/readyz", failing, nil, http.StatusServiceUnavailable, "unavailable"},
+		{"readyz carries a detail line", "/readyz", nil, listening, http.StatusOK, "ready\nwake-up listener: listening"},
+		{"a detail line never makes readyz ready", "/readyz", failing, listening, http.StatusServiceUnavailable, "unavailable\nwake-up listener: listening"},
+		{"healthz carries no detail", "/healthz", nil, listening, http.StatusOK, "ok"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
-			healthMux(tc.readiness, nil).ServeHTTP(rec, req)
+			healthMux(tc.readiness, nil, tc.detail).ServeHTTP(rec, req)
 			assert.Equal(t, tc.wantCode, rec.Code)
 			assert.Equal(t, tc.wantBody, rec.Body.String())
 		})
@@ -271,7 +277,7 @@ func TestNodeHealthMuxServesMetricsWhenHandlerSet(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("metrics-body"))
 	})
-	mux := healthMux(nil, stub)
+	mux := healthMux(nil, stub, nil)
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -286,7 +292,7 @@ func TestNodeHealthMuxServesMetricsWhenHandlerSet(t *testing.T) {
 
 func TestNodeHealthMuxMetricsIs404WhenHandlerNil(t *testing.T) {
 	t.Parallel()
-	mux := healthMux(nil, nil)
+	mux := healthMux(nil, nil, nil)
 
 	metrics := httptest.NewRecorder()
 	mux.ServeHTTP(metrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
