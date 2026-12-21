@@ -65,8 +65,8 @@ func get(t testing.TB, h http.Handler, target string) *httptest.ResponseRecorder
 	return do(t, h, context.Background(), http.MethodGet, target)
 }
 
-// apiError is the error body the API writes.
-type apiError struct {
+// wireError is the error body as a client reads it.
+type wireError struct {
 	Error struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
@@ -75,10 +75,10 @@ type apiError struct {
 }
 
 // decodeError reads rec's error body, after checking it is JSON.
-func decodeError(t testing.TB, rec *httptest.ResponseRecorder) apiError {
+func decodeError(t testing.TB, rec *httptest.ResponseRecorder) wireError {
 	t.Helper()
 	require.Equal(t, "application/json", rec.Header().Get("Content-Type"), rec.Body.String())
-	var body apiError
+	var body wireError
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body), rec.Body.String())
 	require.NotEmpty(t, body.Error.Code, rec.Body.String())
 	return body

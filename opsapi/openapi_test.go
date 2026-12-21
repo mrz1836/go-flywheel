@@ -206,7 +206,8 @@ func buildDocument(t testing.TB) []byte {
 			continue
 		}
 		seen[name] = true
-		tags = append(tags, map[string]any{"name": name, "description": own.constDoc(actionConst(rt.action))})
+		constant := actionConst(rt.action)
+		tags = append(tags, map[string]any{"name": name, "description": unnamed(constant, own.constDoc(constant))})
 	}
 	doc := map[string]any{
 		"openapi": "3.1.0",
@@ -214,6 +215,7 @@ func buildDocument(t testing.TB) []byte {
 			"title":       "go-flywheel operator API",
 			"version":     "1",
 			"description": infoDescription,
+			"license":     map[string]any{"name": "MIT", "identifier": "MIT"},
 		},
 		"servers": []any{map[string]any{"url": "/"}},
 		"tags":    tags,
@@ -379,6 +381,26 @@ func firstParagraph(text string) string {
 	return first
 }
 
+// unnamed drops the Go identifier godoc opens with, for a reader of HTTP:
+// "ListFinished returns the jobs" reads "Returns the jobs", and "JobView is the
+// projection" reads "The projection".
+func unnamed(name, doc string) string {
+	rest, ok := strings.CutPrefix(doc, name+" ")
+	if !ok {
+		return doc
+	}
+	for _, verb := range []string{"is ", "are "} {
+		if after, found := strings.CutPrefix(rest, verb); found {
+			rest = after
+			break
+		}
+	}
+	if rest == "" {
+		return doc
+	}
+	return strings.ToUpper(rest[:1]) + rest[1:]
+}
+
 // constDoc is a constant's godoc.
 func (d goDocs) constDoc(name string) string { return d.consts[name] }
 
@@ -412,7 +434,7 @@ func (g *docGen) operation(rt *route) map[string]any {
 	} else {
 		doc := firstParagraph(g.docs.funcs[rt.fn])
 		require.NotEmpty(g.t, doc, "%s: %s has godoc", rt.path, rt.fn)
-		op["description"] = doc
+		op["description"] = unnamed(rt.fn, doc)
 	}
 	if params := g.parameters(rt); len(params) > 0 {
 		op["parameters"] = params
@@ -612,7 +634,7 @@ func kindHint(k paramKind) string {
 	case kindJSON:
 		return "A JSON object, URL-encoded."
 	case kindFinishedCursor:
-		return "The previous page's last job as <finalized_at>,<id>: its finalized_at exactly as the response carried it, a comma, and its id."
+		return "Written <finalized_at>,<id>: the job's finalized_at exactly as the response carried it, a comma, and its id."
 	}
 	return ""
 }
@@ -671,12 +693,12 @@ func nullable(typ string, null bool) any {
 
 // schema is t's schema; null says a nil value is written as null.
 func (g *docGen) schema(t reflect.Type, null bool) map[string]any {
-	switch {
-	case t == timeType:
+	switch t {
+	case timeType:
 		return map[string]any{"type": nullable("string", null), "format": "date-time"}
-	case t == durationType:
+	case durationType:
 		return map[string]any{"type": nullable("integer", null), "format": "int64"}
-	case t == rawType:
+	case rawType:
 		return map[string]any{}
 	}
 	switch t.Kind() {
@@ -727,7 +749,7 @@ func (g *docGen) component(t reflect.Type) string {
 		s["required"] = required
 	}
 	if doc := firstParagraph(g.docs.types[name]); doc != "" {
-		s["description"] = doc
+		s["description"] = unnamed(name, doc)
 	}
 	g.schemas[name] = s
 	return name

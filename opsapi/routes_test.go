@@ -408,8 +408,8 @@ func TestListsClampToMaxReadLimit(t *testing.T) {
 	h := mustNew(t, Config{DB: db})
 
 	for target, list := range map[string]string{
-		"/v1/jobs?limit=500":          "items",
-		"/v1/audit?limit=500":         "entries",
+		"/v1/jobs?limit=500":  "items",
+		"/v1/audit?limit=500": "entries",
 		"/v1/runs/finishes?limit=500&since=" + escapeTime(finishedAt.Add(-time.Hour)): "finishes",
 	} {
 		rec := do(t, h, ctx, http.MethodGet, target)

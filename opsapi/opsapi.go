@@ -12,9 +12,8 @@
 // same JSON-tagged values, the same limits (a list holds at most 200 rows, and a
 // larger limit is clamped, not refused), and the same opaque cursors. Reads go
 // to Config.ReadDB when it is set, a replica's pool, and each is bounded by
-// Config.ReadTimeout; on PostgreSQL most also run in a read-only transaction
-// whose statement_timeout is that bound, so the server stops a read the client
-// has given up on.
+// Config.ReadTimeout. The bound reaches the server: when it passes, pgx and
+// lib/pq cancel the running statement.
 //
 // Errors are JSON, {"error":{"code":"…","message":"…","field":"…"}}, with a
 // stable code a client branches on. A 5xx response never carries the error
@@ -25,7 +24,9 @@ package opsapi
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -76,7 +77,7 @@ const (
 )
 
 // IsRead reports whether a is a read action: whether it ends in ".read".
-func (a Action) IsRead() bool { _ = strings.HasSuffix; return a == "" }
+func (a Action) IsRead() bool { return strings.HasSuffix(string(a), ".read") }
 
 // Target is what a request names, filled before Authorize runs and before any
 // parameter is validated, so its values are the request's own, as given. A field
@@ -114,8 +115,10 @@ type Config struct {
 	// not is the host's bug, answered with a 500. The request's r.Pattern is the
 	// route's pattern, for a rule finer than the action. Required.
 	Authorize func(r *http.Request, act Action, t Target) (flywheel.Actor, error)
-	// ReadTimeout bounds each read, and on PostgreSQL each of its statements.
-	// Zero selects 10 seconds; a negative value is refused.
+	// ReadTimeout bounds each read: a read still running at it is answered with
+	// 504, and its statement is cancelled on the server by drivers that cancel
+	// on a context's deadline, as pgx and lib/pq do. Zero selects 10 seconds; a
+	// negative value is refused.
 	ReadTimeout time.Duration
 	// OnError, when set, receives the error behind each 5xx response, with a
 	// request whose context carries the actor (flywheel.ActorFrom). The response
@@ -136,10 +139,42 @@ type Config struct {
 	RetentionRules  []flywheel.RetentionRule
 }
 
+// defaultReadTimeout bounds a read when Config.ReadTimeout is zero.
+const defaultReadTimeout = 10 * time.Second
+
 // New returns the operator API's handler for cfg, or a *flywheel.ValidationError
 // naming the first field of cfg it refuses: db, authorize, read_timeout,
 // base_path or retention_max_age.
 func New(cfg Config) (http.Handler, error) {
-	_ = cfg
-	return http.NotFoundHandler(), nil
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return newHandler(cfg)
+}
+
+// validate refuses a config the handler cannot serve safely.
+func (cfg Config) validate() error {
+	switch {
+	case cfg.DB == nil:
+		return &flywheel.ValidationError{Field: "db", Message: "is required"}
+	case cfg.Authorize == nil:
+		return &flywheel.ValidationError{Field: "authorize", Message: "is required: the handler is never open to anyone"}
+	case cfg.ReadTimeout < 0:
+		return &flywheel.ValidationError{Field: "read_timeout", Message: "must not be negative"}
+	case cfg.BasePath != "" && !validBasePath(cfg.BasePath):
+		return &flywheel.ValidationError{
+			Field:   "base_path",
+			Message: fmt.Sprintf(`%q is not a clean path that starts with "/" and does not end with one, such as "/ops"`, cfg.BasePath),
+		}
+	case cfg.RetentionMaxAge < 0:
+		return &flywheel.ValidationError{Field: "retention_max_age", Message: "must not be negative"}
+	}
+	return nil
+}
+
+// validBasePath reports whether p can prefix every route: a clean path that
+// starts with "/", does not end with one, and holds no pattern syntax.
+func validBasePath(p string) bool {
+	return strings.HasPrefix(p, "/") && !strings.HasSuffix(p, "/") && path.Clean(p) == p &&
+		!strings.ContainsAny(p, "{} \t\n")
 }

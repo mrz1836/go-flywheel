@@ -9,8 +9,7 @@ import (
 )
 
 // TestEveryReadRouteMatchesItsFunctionPostgres is
-// TestEveryReadRouteMatchesItsFunction on PostgreSQL, inside the read-only
-// timeout transaction every route but two runs in there.
+// TestEveryReadRouteMatchesItsFunction on PostgreSQL.
 func TestEveryReadRouteMatchesItsFunctionPostgres(t *testing.T) {
 	t.Parallel()
 	runParity(t, flywheeltest.NewPostgresIsolatedDB(t))
