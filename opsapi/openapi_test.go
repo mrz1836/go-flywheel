@@ -99,8 +99,9 @@ func TestOpenAPIDocumentIsCurrent(t *testing.T) {
 }
 
 // TestOpenAPIMatchesRoutes proves the document and the handler agree: every
-// path it lists is a route the handler serves, under that pattern; every route
-// reads exactly the parameters it declares, each the way it declares it; every
+// operation it lists is a route the handler serves, under that pattern and
+// method; every read reads exactly the parameters it declares, each the way it
+// declares it; every write names its action, its body and its success; every
 // reference resolves and every schema is used; and the error codes are the
 // API's.
 func TestOpenAPIMatchesRoutes(t *testing.T) {
@@ -109,19 +110,61 @@ func TestOpenAPIMatchesRoutes(t *testing.T) {
 	require.NoError(t, json.Unmarshal(buildDocument(t), &doc))
 
 	var pattern string
-	served, err := New(Config{DB: flywheeltest.NewDB(t), Authorize: func(r *http.Request, _ Action, _ Target) (flywheel.Actor, error) {
-		pattern = r.Pattern
-		return flywheel.Actor{}, ErrUnauthenticated
-	}})
+	db := flywheeltest.NewDB(t)
+	served, err := New(Config{
+		DB: db, Writes: true, AllowRunningRetry: true, Client: flywheel.NewClient(db),
+		Authorize: func(r *http.Request, _ Action, _ Target) (flywheel.Actor, error) {
+			pattern = r.Method + " " + r.Pattern
+			return flywheel.Actor{}, ErrUnauthenticated
+		},
+	})
 	require.NoError(t, err)
+	all := append(routes(), writeRoutes()...)
+	unique := map[string]bool{}
+	for _, rt := range all {
+		unique[rt.path] = true
+	}
 	paths, _ := doc["paths"].(map[string]any)
-	require.Len(t, paths, len(routes()), "a path per route")
+	require.Len(t, paths, len(unique), "a path per route path")
 	wildcard := regexp.MustCompile(`\{[a-z_]+\}`)
-	for path := range paths {
-		pattern = ""
-		rec := get(t, served, wildcard.ReplaceAllString(path, "x"))
-		assert.Equal(t, http.StatusUnauthorized, rec.Code, path)
-		assert.Equal(t, path, pattern, "the handler serves %s", path)
+	operations := 0
+	for path, item := range paths {
+		for method := range item.(map[string]any) {
+			operations++
+			pattern = ""
+			m := strings.ToUpper(method)
+			rec := sendWith(t, served, t.Context(), m, wildcard.ReplaceAllString(path, "x"), `{}`, http.Header{"Content-Type": {"application/json"}})
+			assert.Equal(t, http.StatusUnauthorized, rec.Code, "%s %s", m, path)
+			assert.Equal(t, m+" "+path, pattern, "the handler serves %s %s", m, path)
+		}
+	}
+	require.Equal(t, len(all), operations, "an operation per route")
+
+	for _, rt := range all {
+		method := http.MethodGet
+		if rt.isWrite() {
+			method = rt.method
+		}
+		item, _ := paths[rt.path].(map[string]any)
+		op, ok := item[strings.ToLower(method)].(map[string]any)
+		require.True(t, ok, "%s %s is in the document", method, rt.path)
+		assert.Equal(t, string(rt.action), op["x-flywheel-action"], "%s %s", method, rt.path)
+		responses, _ := op["responses"].(map[string]any)
+		if !rt.isWrite() {
+			assert.Contains(t, responses, "200", rt.path)
+			continue
+		}
+		assert.Contains(t, responses, strconv.Itoa(rt.status), "%s %s answers its success", method, rt.path)
+		for _, status := range []string{"400", "401", "403", "413", "415", "500", "504"} {
+			assert.Contains(t, responses, status, "%s %s", method, rt.path)
+		}
+		_, conflicts := responses["409"]
+		assert.Equal(t, len(rt.conflict) > 0, conflicts, "%s %s lists a 409 exactly when it has conflicts", method, rt.path)
+		body, _ := op["requestBody"].(map[string]any)
+		content, _ := body["content"].(map[string]any)
+		media, _ := content["application/json"].(map[string]any)
+		schema, _ := media["schema"].(map[string]any)
+		assert.Equal(t, "#/components/schemas/"+componentName(reflect.TypeOf(rt.body)), schema["$ref"], "%s %s takes its body", method, rt.path)
 	}
 
 	h, ok := served.(*handler)
@@ -166,6 +209,8 @@ func TestOpenAPIMatchesRoutes(t *testing.T) {
 		"invalid_request", "stats_not_rolled_up", "unsupported_dialect", "unauthenticated", "forbidden",
 		"job_not_found", "periodic_not_found", "no_leader", "not_configured", "route_not_found",
 		"method_not_allowed", "internal", "timeout",
+		"not_enabled", "body_too_large", "unsupported_media_type", "job_running", "job_terminal", "job_not_terminal",
+		"already_enqueued", "bulk_too_large", "bulk_unbounded", "replay_unbounded", "node_not_found", "audit_hook_failed",
 	}, errorCodes())
 }
 
@@ -805,4 +850,11 @@ func withDescription(s map[string]any, desc string) map[string]any {
 	}
 	out["description"] = desc
 	return out
+}
+
+// componentName is the schema name of type t: its name, its first letter upper
+// case, so a request type of this package reads as a public name.
+func componentName(t reflect.Type) string {
+	name := t.Name()
+	return strings.ToUpper(name[:1]) + name[1:]
 }

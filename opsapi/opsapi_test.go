@@ -29,6 +29,7 @@ func TestNilAuthorizeIsAConstructorError(t *testing.T) {
 		{"no authorize", func(c *Config) { c.Authorize = nil }, "authorize"},
 		{"no db", func(c *Config) { c.DB = nil }, "db"},
 		{"negative read timeout", func(c *Config) { c.ReadTimeout = -time.Second }, "read_timeout"},
+		{"negative write timeout", func(c *Config) { c.WriteTimeout = -time.Second }, "write_timeout"},
 		{"base path without a leading slash", func(c *Config) { c.BasePath = "ops" }, "base_path"},
 		{"base path with a trailing slash", func(c *Config) { c.BasePath = "/ops/" }, "base_path"},
 		{"base path of the root", func(c *Config) { c.BasePath = "/" }, "base_path"},
@@ -72,16 +73,22 @@ func TestUnknownRouteAndMethodAreJSON(t *testing.T) {
 		assert.Equal(t, http.StatusNotFound, rec.Code, target)
 		assert.Equal(t, "route_not_found", decodeError(t, rec).Error.Code, target)
 	}
-	for _, c := range []struct{ method, target string }{
-		{http.MethodPost, "/v1/jobs/j1"},
-		{http.MethodDelete, "/v1/jobs/count"},
-		{http.MethodOptions, "/v1/jobs"},
-		{http.MethodPut, "/v1/openapi.json"},
+	for _, c := range []struct{ method, target, allow string }{
+		{http.MethodPost, "/v1/jobs/j1", "GET, HEAD, DELETE"},
+		{http.MethodDelete, "/v1/jobs/count", "GET, HEAD"},
+		{http.MethodOptions, "/v1/jobs", "GET, HEAD"},
+		{http.MethodPut, "/v1/openapi.json", "GET, HEAD"},
+		{http.MethodGet, "/v1/jobs/j1/cancel", "POST"},
+		{http.MethodOptions, "/v1/queues/emails/concurrency", "PUT"},
+		{http.MethodPost, "/v1/jobs/j1/priority", "PUT"},
 	} {
 		rec := do(t, h, t.Context(), c.method, c.target)
 		assert.Equal(t, http.StatusMethodNotAllowed, rec.Code, c.target)
 		assert.Equal(t, "method_not_allowed", decodeError(t, rec).Error.Code, c.target)
-		assert.Equal(t, "GET, HEAD", rec.Header().Get("Allow"), c.target)
+		assert.Equal(t, c.allow, rec.Header().Get("Allow"), c.target)
+		for key := range rec.Header() {
+			assert.False(t, strings.HasPrefix(key, "Access-Control-"), "%s %s: no CORS header", c.method, c.target)
+		}
 	}
 	assert.Zero(t, asked, "Authorize is not asked about a request no route serves")
 
@@ -126,6 +133,19 @@ func TestResponsesAreNotCached(t *testing.T) {
 	rec = get(t, h, "/v1/kinds")
 	fail(nil)
 	check("500", rec.Header(), rec.Code, http.StatusInternalServerError)
+
+	writes := writesOn(t, Config{DB: db})
+	rec = send(t, writes, http.MethodPost, "/v1/queues/emails/pause", `{"reason":"r"}`)
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"), "a 204")
+	assert.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"), "a 204")
+	for key := range rec.Header() {
+		assert.False(t, strings.HasPrefix(key, "Access-Control-"), "a 204: %s", key)
+	}
+	rec = send(t, writes, http.MethodPost, "/v1/jobs/j1/cancel", `{"reason":`)
+	check("a write's 400", rec.Header(), rec.Code, http.StatusBadRequest)
+	rec = sendWith(t, writes, t.Context(), http.MethodPost, "/v1/jobs/j1/cancel", `{}`, http.Header{"Content-Type": {"text/plain"}})
+	check("415", rec.Header(), rec.Code, http.StatusUnsupportedMediaType)
 }
 
 // TestBasePathPrefixesRoutesAndTheDocument proves BasePath moves every route

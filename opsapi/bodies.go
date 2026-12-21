@@ -1,0 +1,225 @@
+package opsapi
+
+import (
+	"encoding/json"
+	"errors"
+	"time"
+
+	flywheel "github.com/mrz1836/go-flywheel"
+)
+
+// The request bodies of the write routes. Each is one JSON object, decoded
+// strictly: a field the type doesn't declare, a value of the wrong type, or
+// data after the object is refused. A field named like a field of the control's
+// own options, in snake_case, means what that field means; the OpenAPI document
+// describes it with that field's godoc, and every other field with its own.
+
+// reasonRequest is the body of a write that takes nothing but a reason. Every
+// other body embeds it.
+type reasonRequest struct {
+	// Reason is why the write runs, recorded in the control history with the
+	// actor, at most 1,024 bytes. A write that changes state needs one unless
+	// the server makes it optional; when the body has none, the reason the
+	// server's Authorize returned is recorded.
+	Reason string `json:"reason,omitempty"`
+}
+
+// reason is the reason the body gives.
+func (b *reasonRequest) reason() string { return b.Reason }
+
+// retryOptions are a retry's options, as flywheel.RetryOpts reads them.
+type retryOptions struct {
+	Force         bool     `json:"force,omitempty"`
+	ResetAttempts bool     `json:"reset_attempts,omitempty"`
+	Budget        int      `json:"budget,omitempty"`
+	Delay         duration `json:"delay,omitempty"`
+}
+
+// opts is o as flywheel.RetryOpts.
+func (o retryOptions) opts() flywheel.RetryOpts {
+	return flywheel.RetryOpts{
+		Force: o.Force, ResetAttempts: o.ResetAttempts, Budget: o.Budget, Delay: o.Delay.value(),
+	}
+}
+
+// retryRequest is the body of a single-job retry.
+type retryRequest struct {
+	reasonRequest
+	retryOptions
+}
+
+// rescheduleRequest is the body of a single-job reschedule.
+type rescheduleRequest struct {
+	reasonRequest
+	// At is when the job becomes due, an RFC 3339 time. A time in the past
+	// makes an available job claimable at once; a paused job stays paused.
+	At time.Time `json:"at"`
+}
+
+// priorityRequest is the body of a single job's new priority.
+type priorityRequest struct {
+	reasonRequest
+	// Priority is the job's new priority, at least 1. A runner claims the
+	// lowest priority first.
+	Priority int `json:"priority"`
+}
+
+// scopeRequest is the body of a pause, resume or cancel of a parent's
+// children.
+type scopeRequest struct {
+	reasonRequest
+	BatchSize int `json:"batch_size,omitempty"`
+}
+
+// replayRequest is the body of a replay, of a parent's children or of the
+// jobs its kinds or failure window select, and of its preview. Its retry
+// options sit beside its own, as flywheel.ReplayOpts embeds flywheel.RetryOpts.
+type replayRequest struct {
+	reasonRequest
+	retryOptions
+	States      []flywheel.JobState `json:"states,omitempty"`
+	Kinds       []string            `json:"kinds,omitempty"`
+	FailedSince time.Time           `json:"failed_since,omitzero"`
+	Stagger     duration            `json:"stagger,omitempty"`
+	BatchSize   int                 `json:"batch_size,omitempty"`
+}
+
+// opts is b as flywheel.ReplayOpts.
+func (b *replayRequest) opts() flywheel.ReplayOpts {
+	return flywheel.ReplayOpts{
+		RetryOpts: b.retryOptions.opts(), States: b.States, Kinds: b.Kinds, FailedSince: b.FailedSince,
+		Stagger: b.Stagger.value(), BatchSize: b.BatchSize,
+	}
+}
+
+// bulkFilter is a bulk action's filter: the filter fields of flywheel.JobQuery,
+// named as the query parameters of GET /v1/jobs are.
+type bulkFilter struct {
+	IDs              []string              `json:"ids,omitempty"`
+	States           []flywheel.JobState   `json:"states,omitempty"`
+	Kinds            []string              `json:"kinds,omitempty"`
+	Queues           []string              `json:"queues,omitempty"`
+	Tags             []string              `json:"tags,omitempty"`
+	ParentJobID      string                `json:"parent_job_id,omitempty"`
+	PriorityMin      *int                  `json:"priority_min,omitempty"`
+	PriorityMax      *int                  `json:"priority_max,omitempty"`
+	AttemptMin       *int                  `json:"attempt_min,omitempty"`
+	AttemptMax       *int                  `json:"attempt_max,omitempty"`
+	CreatedFrom      time.Time             `json:"created_from,omitzero"`
+	CreatedTo        time.Time             `json:"created_to,omitzero"`
+	ScheduledFrom    time.Time             `json:"scheduled_from,omitzero"`
+	ScheduledTo      time.Time             `json:"scheduled_to,omitzero"`
+	FinalizedFrom    time.Time             `json:"finalized_from,omitzero"`
+	FinalizedTo      time.Time             `json:"finalized_to,omitzero"`
+	ArgsContains     json.RawMessage       `json:"args_contains,omitempty"`
+	MetadataContains json.RawMessage       `json:"metadata_contains,omitempty"`
+	ErrorClasses     []flywheel.ErrorClass `json:"error_classes,omitempty"`
+	Fingerprint      string                `json:"fingerprint,omitempty"`
+	ErrorContains    string                `json:"error_contains,omitempty"`
+}
+
+// query is f as flywheel.JobQuery.
+func (f *bulkFilter) query() flywheel.JobQuery {
+	return flywheel.JobQuery{
+		IDs: f.IDs, States: f.States, Kinds: f.Kinds, Queues: f.Queues, Tags: f.Tags, ParentJobID: f.ParentJobID,
+		PriorityMin: f.PriorityMin, PriorityMax: f.PriorityMax, AttemptMin: f.AttemptMin, AttemptMax: f.AttemptMax,
+		CreatedFrom: f.CreatedFrom, CreatedTo: f.CreatedTo, ScheduledFrom: f.ScheduledFrom, ScheduledTo: f.ScheduledTo,
+		FinalizedFrom: f.FinalizedFrom, FinalizedTo: f.FinalizedTo,
+		ArgsContains: f.ArgsContains, MetadataContains: f.MetadataContains,
+		ErrorClasses: f.ErrorClasses, Fingerprint: f.Fingerprint, ErrorContains: f.ErrorContains,
+	}
+}
+
+// bulkRequest is the body of a bulk action and of its preview: what
+// flywheel.BulkSpec selects, and how the run proceeds. The action is the
+// route's.
+type bulkRequest struct {
+	reasonRequest
+	Query        bulkFilter   `json:"query,omitzero"`
+	IDs          []string     `json:"ids,omitempty"`
+	MaxJobs      int          `json:"max_jobs,omitempty"`
+	BatchSize    int          `json:"batch_size,omitempty"`
+	After        string       `json:"after,omitempty"`
+	MaxID        string       `json:"max_id,omitempty"`
+	OperationID  string       `json:"operation_id,omitempty"`
+	RescheduleAt time.Time    `json:"reschedule_at,omitzero"`
+	Retry        retryOptions `json:"retry,omitzero"`
+	Stagger      duration     `json:"stagger,omitempty"`
+}
+
+// spec is b as the flywheel.BulkSpec of action.
+func (b *bulkRequest) spec(action flywheel.BulkAction, dryRun bool) flywheel.BulkSpec {
+	return flywheel.BulkSpec{
+		Query: b.Query.query(), IDs: b.IDs, Action: action, DryRun: dryRun, MaxJobs: b.MaxJobs, BatchSize: b.BatchSize,
+		After: b.After, MaxID: b.MaxID, OperationID: b.OperationID, RescheduleAt: b.RescheduleAt,
+		Retry: b.Retry.opts(), Stagger: b.Stagger.value(),
+	}
+}
+
+// concurrencyRequest is the body of a queue's concurrency cap.
+type concurrencyRequest struct {
+	reasonRequest
+	// MaxConcurrency is the most jobs of the queue one runner runs at once, at
+	// least 1. Null, or absent, clears the cap.
+	MaxConcurrency *int `json:"max_concurrency,omitempty"`
+}
+
+// budgetRequest is the body of a shared limiter's overrides. It replaces all
+// three, as flywheel.SetLimiterBudget does: a field null, or absent, clears its
+// override, so {} clears them all.
+type budgetRequest struct {
+	reasonRequest
+	// MaxConcurrent overrides the limiter's MaxConcurrent, the most holds at
+	// once across every process, from 1 up. It applies only to a limiter
+	// configured with a positive HoldTTL.
+	MaxConcurrent *int `json:"max_concurrent,omitempty"`
+	// Rate overrides the limiter's Rate, the tokens added per Interval, from 1
+	// up. It applies only to a limiter configured with a positive Interval.
+	Rate *int `json:"rate,omitempty"`
+	// Burst overrides the limiter's Burst, the most tokens it holds, from 1 up.
+	Burst *int `json:"burst,omitempty"`
+}
+
+// budget is b as flywheel.LimiterBudget.
+func (b *budgetRequest) budget() flywheel.LimiterBudget {
+	return flywheel.LimiterBudget{MaxConcurrent: b.MaxConcurrent, Rate: b.Rate, Burst: b.Burst}
+}
+
+// triggerResult is what a schedule's trigger enqueued.
+type triggerResult struct {
+	// JobID is the id of the job the trigger enqueued. A repeated trigger
+	// enqueues another.
+	JobID string `json:"job_id"`
+}
+
+// skipMissedResult is a schedule's next fire once its missed fires are
+// skipped.
+type skipMissedResult struct {
+	// NextFireAt is the schedule's next fire: after now when fires were
+	// skipped, or the one it already had when none were due.
+	NextFireAt time.Time `json:"next_fire_at"`
+}
+
+// errNotADuration is a body duration that is not a string.
+var errNotADuration = errors.New("opsapi: a duration is a string such as 90s or 1h30m")
+
+// duration is a duration in a request body: a string in Go's syntax, such as
+// "90s" or "1h30m", as a query parameter writes one.
+type duration time.Duration
+
+// UnmarshalJSON reads d from a JSON string in Go's duration syntax.
+func (d *duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return errNotADuration
+	}
+	v, err := time.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	*d = duration(v)
+	return nil
+}
+
+// value is d as a time.Duration.
+func (d duration) value() time.Duration { return time.Duration(d) }

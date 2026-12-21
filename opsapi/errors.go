@@ -25,6 +25,20 @@ const (
 	codeMethodNotAllowed = "method_not_allowed"
 	codeInternal         = "internal"
 	codeTimeout          = "timeout"
+
+	// The writes' codes.
+	codeNotEnabled       = "not_enabled"
+	codeBodyTooLarge     = "body_too_large"
+	codeUnsupportedMedia = "unsupported_media_type"
+	codeJobRunning       = "job_running"
+	codeJobTerminal      = "job_terminal"
+	codeJobNotTerminal   = "job_not_terminal"
+	codeAlreadyEnqueued  = "already_enqueued"
+	codeBulkTooLarge     = "bulk_too_large"
+	codeBulkUnbounded    = "bulk_unbounded"
+	codeReplayUnbounded  = "replay_unbounded"
+	codeNodeNotFound     = "node_not_found"
+	codeAuditHookFailed  = "audit_hook_failed"
 )
 
 // errorCodes returns every code the API answers with.

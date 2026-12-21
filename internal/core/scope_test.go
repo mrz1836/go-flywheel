@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -301,4 +302,14 @@ func TestScopedBatchThatChangesNothingIsNotCounted(t *testing.T) {
 	require.True(t, fired.Load())
 	assert.Zero(t, res.Changed, "the re-guard leaves the finished children alone")
 	assert.Zero(t, res.Batches, "a transaction that changed no rows is not a counted batch")
+}
+
+// TestScopeResultIsSnakeCase pins ScopeResult's JSON names, which an HTTP
+// client of the parent-scoped controls and the replays reads.
+func TestScopeResultIsSnakeCase(t *testing.T) {
+	t.Parallel()
+	b, err := json.Marshal(ScopeResult{Changed: 5, SkippedTerminal: 4, SkippedRunning: 3, SkippedActiveKey: 2, Batches: 1})
+	require.NoError(t, err)
+	assert.JSONEq(t,
+		`{"changed":5,"skipped_terminal":4,"skipped_running":3,"skipped_active_key":2,"batches":1}`, string(b))
 }
