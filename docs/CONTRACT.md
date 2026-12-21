@@ -34,7 +34,8 @@ sweep's expiry cutoff, a periodic's due check and next fire, the retention cutof
 refills and holds, a node's heartbeat, and the flags and ages the reads report. A host whose clock is off
 therefore cannot claim a job before it is due, nor reclaim a lease another host is still renewing. An
 attempt's duration and its execution timeout are measured on the worker's own monotonic clock, since they
-time the work. Inside your transaction, an insert's `now()` is your transaction's. A clock attached to the
+time the work. Inside your transaction, an insert's `now()` is your transaction's, and `CompleteTx` stamps
+the job's finish with its own statement's start, `statement_timestamp()`. A clock attached to the
 context with `clock.WithClock` still decides every one of these times, as a test that freezes time
 expects. SQLite runs on one host and keeps that host's clock. Two consequences for your own code: an
 `InsertOpts.ScheduleAt` you compute from your application's clock carries that clock's error, and your own
@@ -125,7 +126,9 @@ the call returns but *before* its finalize commits will run again on recovery (u
 attempt, or its `MaxCrashes`-th crash, which discards the job), and make the call a second time. This is not a defect to be fixed; it is a fundamental property of any system that survives crashes.
 The runtime guarantees exactly-once **state advance** (the job moves forward once), not exactly-once
 **side effect** (the external call happens once). The window is real and it is between "the side effect
-completed" and "the finalize committed."
+completed" and "the finalize committed." One kind of effect can close it outright: a write to the database
+go-flywheel's own tables are in, completed in the same transaction (see
+[Completing a job inside your own transaction](#completing-a-job-inside-your-own-transaction)).
 
 **A worker performing a non-idempotent external operation must make it idempotent** — and the runtime
 hands you the key to do it. `Job.EffectKey(name)` returns `Job.ID + ":" + name`. It is the same on every
@@ -261,6 +264,79 @@ runs every activity, and two double the sweep, retention and sampling load. Turn
 
 <br>
 
+## Completing a job inside your own transaction
+
+The window above has one case the runtime can close outright: a worker whose effect is a write to the same
+database go-flywheel's tables live in, such as a state change, a ledger row or an aggregate. A worker that
+commits that write and then returns leaves the Runner to record the outcome in a second transaction, and a
+crash between the two commits makes the write again on the next attempt. `CompleteTx` puts both in one
+transaction, yours:
+
+```go
+tx, err := pool.Begin(ctx)
+if err != nil {
+    return flywheel.Result{}, err
+}
+defer tx.Rollback(ctx)
+if _, err := tx.Exec(ctx, `UPDATE accounts SET balance = balance + $1 WHERE id = $2`,
+    job.Args.Amount, job.Args.Account); err != nil {
+    return flywheel.Result{}, err
+}
+if err := flywheel.CompleteTx(ctx, pgxexec.Wrap(tx), job, flywheel.Result{}); err != nil {
+    return flywheel.Result{}, err // ErrClaimLost: another attempt owns the job now
+}
+return flywheel.Result{}, tx.Commit(ctx)
+```
+
+**The guarantee.** `CompleteTx` writes on your transaction what the Runner's finalize writes for a success,
+through the same code: the job's state advance, `Result.FollowUps` and a `Barrier`, the barrier check of the
+job's parent, and the attempt's run row with its finish entry. Your write and the job's completion then
+commit together or not at all. A crash before your commit leaves neither, so the sweep reclaims the job and
+the next attempt makes the write once. A crash after it leaves both: the job is already `succeeded` and holds
+no lease, so the sweep never reclaims it and no runner claims it again.
+
+**The same fence.** The state advance carries the finalize's fence (`id = $1 AND state = 'running' AND
+lease_token = $2 AND deleted_at IS NULL`), so only the attempt that holds the claim can complete the job. An
+attempt whose job the sweep reclaimed, or an operator cancelled or retried, gets `ErrClaimLost`, wrapped:
+roll back and return. `CompleteTx`'s statements run in a savepoint, so a failure undoes only them and leaves
+your transaction usable.
+
+**What the Runner does after.** When `Work` returns, the Runner reads the attempt's run row, one read by
+primary key. If your commit landed, the job is done: the Runner reports the success to `OnFinish`, never to
+`OnSupersede`, and finalizes nothing. If you rolled back, it finalizes what `Work` returned, as it would have
+without `CompleteTx`. So `Work` must commit or roll back before it returns. With a `Wakeups` hub, the
+follow-ups wake their queues only after your commit: through your transaction's `AfterCommitter` when it has
+one, otherwise from the Runner once its read has seen the commit.
+
+**A late error does not undo a commit.** An error `Work` returns after its commit changes nothing: the
+Runner logs it at warn (`jobs: worker returned an error after completing its job in its own transaction;
+the completion stands`) and ignores the `Result` returned with it. The job and your write are committed.
+
+**Call it last.** From its state advance until your commit, your transaction holds the job's row on
+PostgreSQL, and the database's write lock on SQLite, so the attempt's own lease renewal waits for the commit;
+a renewal that waits past its deadline logs `lease renewal failed` and retries. With a single-connection
+SQLite pool, claims and renewals wait for your transaction as well. Once the commit lands, the heartbeat
+stops quietly: a claim the attempt completed is not a lost one.
+
+**The finish is your statement's time.** On PostgreSQL the job's and the run's finish are the start of
+`CompleteTx`'s own statement (`statement_timestamp()`), not the start of your transaction, which may have
+begun long before; follow-ups get your transaction's `now()`, as any insert in it does.
+
+**Successes only.** A snooze, a retry or a cancel decides when the job runs again, not anything about your
+data, so those stay with the Runner: return them from `Work`. `CompleteTx` refuses a `Result` that carries
+`Snooze` or `Cancel` with a `*ValidationError`, as it does a pool in place of a transaction and a second call
+in one attempt. A failure that must undo your write is a rollback and a returned error.
+
+Which tool for which effect:
+
+| The effect | The tool | Why |
+|---|---|---|
+| A call to another system: a payment API, an email, another service | `Job.EffectKey(name)` as its idempotency key | The call can repeat; the key makes its effect happen once |
+| A write to the database go-flywheel's tables are in | `CompleteTx` on the transaction that makes the write | The write and the job's completion commit together, so neither happens without the other |
+| More work that must follow the job | `Result.FollowUps`, returned from `Work` or given to `CompleteTx` | It is enqueued in the transaction that completes the job, by either path |
+
+<br>
+
 ## What a host must make idempotent — a checklist
 
 For each non-idempotent effect a worker performs, decide how a re-run is made safe, and use the seam the
@@ -271,6 +347,7 @@ runtime provides.
 | An external API call with a side effect (charge, send, provision) | The process can die after the call returns and before finalize commits | Pass `Job.EffectKey(name)` as the request's idempotency key |
 | Writing a row from an external response | Same window; the write can repeat | Key the row on `Job.EffectKey(name)` (unique) so the second write conflicts; set a foreign key to `Job.RunID` only to record which attempt wrote it |
 | Recording that a side effect happened | The ledger write itself can repeat | Insert keyed by `Job.EffectKey(name)` *before* the call; a unique-constraint violation means an attempt already claimed the effect, and the row's done mark says whether it finished |
+| A write to the database go-flywheel uses (a state change, a ledger row, an aggregate) | The process can die after your commit and before the finalize commits | Complete the job on the same transaction with `CompleteTx`, so the write and the completion commit together |
 | Enqueuing follow-up work | A retried attempt re-enqueues | Give the follow-up a `UniqueKey`, or return it via `Result.FollowUps` so it is enqueued atomically inside the finalize (exactly once with the state advance) |
 | A multi-step external workflow | Any step's completion can outlive the finalize | Make each step individually idempotent on its own `Job.EffectKey(step)`, or checkpoint progress in your own table keyed by it |
 | Mutating shared external state under a "lock" | The lease is liveness, not mutual exclusion | Do not rely on the lease; use a conditional/compare-and-swap write against the external system |
@@ -278,7 +355,8 @@ runtime provides.
 The rule underneath the table: **the runtime makes the job's own state exactly-once for free; you make
 each external effect idempotent, and `Job.EffectKey` is the key you build that on.** A worker whose external
 effects are all idempotent on `Job.EffectKey` inherits end-to-end exactly-once behavior — the state advance
-from the runtime, the side-effect deduplication from you.
+from the runtime, the side-effect deduplication from you. A write to go-flywheel's own database needs no key
+at all when the job completes in the write's transaction (`CompleteTx`).
 
 <br>
 

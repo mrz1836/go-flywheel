@@ -299,6 +299,70 @@ func (w *ChargeWorker) Work(ctx context.Context, job *flywheel.Job[ChargeArgs]) 
 
 <br>
 
+## 5b. Commit a database write and the job's completion together — `CompleteTx`
+
+When the effect is a write to the database go-flywheel's own tables are in (a state change, a ledger row, an
+aggregate), it needs no key: complete the job in the same transaction as the write. `CompleteTx` runs the
+success finalize on your transaction, under the claim's fence, so the write and the completion commit
+together or not at all. A crash before your commit undoes both, and the next attempt makes the write once; a
+crash after it leaves a finished job that no runner runs again.
+
+```go
+// pgx
+func (w *PostWorker) Work(ctx context.Context, job *flywheel.Job[PostArgs]) (flywheel.Result, error) {
+    tx, err := w.pool.Begin(ctx)
+    if err != nil {
+        return flywheel.Result{}, err
+    }
+    defer tx.Rollback(ctx)
+    if _, err := tx.Exec(ctx, `INSERT INTO ledger_entries (account_id, amount) VALUES ($1, $2)`,
+        job.Args.AccountID, job.Args.Amount); err != nil {
+        return flywheel.Result{}, err
+    }
+    // Last, just before the commit: from here on the transaction holds the job's row.
+    if err := flywheel.CompleteTx(ctx, pgxexec.Wrap(tx), job, flywheel.Result{
+        FollowUps: []flywheel.FollowUp{{Kind: "ledger.receipt", Args: ReceiptArgs{AccountID: job.Args.AccountID}}},
+    }); err != nil {
+        return flywheel.Result{}, err // ErrClaimLost: roll back, another attempt owns the job
+    }
+    return flywheel.Result{}, tx.Commit(ctx)
+}
+```
+
+```go
+// database/sql. WrapSQL reads the dialect from a *sql.DB only, so name it for a *sql.Tx on SQLite.
+tx, err := w.db.BeginTx(ctx, nil)
+if err != nil {
+    return flywheel.Result{}, err
+}
+defer tx.Rollback()
+if _, err := tx.ExecContext(ctx, `UPDATE invoices SET status = 'paid' WHERE id = $1`, job.Args.InvoiceID); err != nil {
+    return flywheel.Result{}, err
+}
+ex := flywheel.WrapSQL(tx, flywheel.WithDialect(flywheel.DialectSQLite)) // PostgreSQL: flywheel.WrapSQL(tx)
+if err := flywheel.CompleteTx(ctx, ex, job, flywheel.Result{}); err != nil {
+    return flywheel.Result{}, err
+}
+return flywheel.Result{}, tx.Commit()
+```
+
+- **Commit or roll back before `Work` returns.** When `Work` returns, the Runner reads the attempt's run row:
+  a committed completion is reported to `OnFinish` as a success, and nothing more is written; a rolled-back
+  one is finalized from what `Work` returned, as usual.
+- **An error after the commit does not undo it.** The Runner logs it at warn and ignores the `Result`
+  returned with it.
+- **`ErrClaimLost` means roll back.** The sweep reclaimed the job, or an operator cancelled or retried it,
+  and the fence refused the completion.
+- **Successes only.** Return a snooze, a retry or a cancel from `Work`, as always.
+- **Call it last.** Until your commit, your transaction holds the job's row (on SQLite, the write lock), and
+  the attempt's lease renewal waits for it.
+
+**The anti-pattern it replaces:** a dedup table per worker, a row keyed on the job that each attempt checks
+before writing, kept only because the write and the job's completion commit apart.
+[`CONTRACT.md`](CONTRACT.md#completing-a-job-inside-your-own-transaction) has the whole contract.
+
+<br>
+
 ## 6. Choosing between them — the decision table
 
 | You want | Key | Collides with | Frees when | Re-enqueuable? |
@@ -310,6 +374,7 @@ func (w *ChargeWorker) Work(ctx context.Context, job *flywheel.Job[ChargeArgs]) 
 | At most one per time window | either, with the bucket in the key | same-bucket job | per the key type above | per the key type above |
 | Correlate an effect to an attempt | *(not a unique key)* — use `Job.RunID` | — | — | — |
 | Make an external call happen once across attempts | *(not a job key)* — use `Job.EffectKey(name)` as the provider's idempotency key or a ledger's unique key | — | — | a new job has new keys |
+| Commit a write to the runtime's database and the job's completion together | *(not a job key)* — `CompleteTx` on the write's transaction | — | — | the job completes iff your transaction commits |
 | Enqueue atomically with your own write | *(any key)* + `InsertOpts.Exec` (pgx, `database/sql`, or a GORM transaction wrapped with `WrapSQL`) | per the key | per the key | the job exists iff your transaction commits; a collision leaves the transaction usable |
 
 The distinction that trips people up: **`UniqueKey` colliding with a terminal job is a feature, not a
