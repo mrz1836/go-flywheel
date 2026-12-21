@@ -59,8 +59,10 @@ func TestErrorsMapToStableCodes(t *testing.T) {
 	var reported errorRecorder
 	maxAge, _ := retentionPolicy()
 	h := mustNew(t, Config{DB: db, OnError: reported.onError, RetentionMaxAge: maxAge})
-	badRules := mustNew(t, Config{DB: db, OnError: reported.onError, RetentionMaxAge: maxAge,
-		RetentionRules: []flywheel.RetentionRule{{MaxAge: time.Hour}}})
+	badRules := mustNew(t, Config{
+		DB: db, OnError: reported.onError, RetentionMaxAge: maxAge,
+		RetentionRules: []flywheel.RetentionRule{{MaxAge: time.Hour}},
+	})
 	unconfigured := mustNew(t, Config{DB: db, OnError: reported.onError})
 	from, to := escapeTime(seedTime().Add(-time.Hour)), escapeTime(seedTime())
 

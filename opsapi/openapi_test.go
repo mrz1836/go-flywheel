@@ -228,7 +228,7 @@ func buildDocument(t testing.TB) []byte {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
+	enc.SetIndent("", "    ") // the indent magex format:fix gives JSON, so it leaves the file alone
 	require.NoError(t, enc.Encode(doc))
 	return buf.Bytes()
 }

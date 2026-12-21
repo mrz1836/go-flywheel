@@ -244,8 +244,10 @@ func routes() []route {
 			summary: "List the jobs running now, longest-running first",
 			in:      []any{flywheel.ListRunningParams{}},
 			params: []param{
-				{name: "kind", kind: kindString}, {name: "queue", kind: kindString},
-				{name: "limit", kind: kindInt}, {name: "with_baseline", kind: kindBool},
+				{name: "kind", kind: kindString},
+				{name: "queue", kind: kindString},
+				{name: "limit", kind: kindInt},
+				{name: "with_baseline", kind: kindBool},
 			},
 			result: []flywheel.RunningJob(nil),
 			serve: func(c *call) readFunc {
@@ -260,8 +262,12 @@ func routes() []route {
 			summary: "List the most recently finished jobs",
 			in:      []any{flywheel.ListFinishedParams{}},
 			params: []param{
-				{name: "states", kind: kindStrings}, {name: "kind", kind: kindString}, {name: "queue", kind: kindString},
-				{name: "since", kind: kindTime}, {name: "before", kind: kindFinishedCursor}, {name: "limit", kind: kindInt},
+				{name: "states", kind: kindStrings},
+				{name: "kind", kind: kindString},
+				{name: "queue", kind: kindString},
+				{name: "since", kind: kindTime},
+				{name: "before", kind: kindFinishedCursor},
+				{name: "limit", kind: kindInt},
 			},
 			result: []flywheel.JobView(nil),
 			serve: func(c *call) readFunc {
@@ -293,8 +299,10 @@ func routes() []route {
 			summary: "List the slowest finished runs in a short window",
 			in:      []any{flywheel.SlowRunsParams{}},
 			params: []param{
-				{name: "kind", kind: kindString}, {name: "since", kind: kindTime},
-				{name: "min_duration", kind: kindDuration}, {name: "limit", kind: kindInt},
+				{name: "kind", kind: kindString},
+				{name: "since", kind: kindTime},
+				{name: "min_duration", kind: kindDuration},
+				{name: "limit", kind: kindInt},
 			},
 			result: []flywheel.JobRunView(nil),
 			serve: func(c *call) readFunc {
@@ -309,8 +317,11 @@ func routes() []route {
 			summary: "Read the finish feed: every finished run, once, in order",
 			in:      []any{flywheel.ListRunFinishesParams{}},
 			params: []param{
-				{name: "after", kind: kindString}, {name: "since", kind: kindTime},
-				{name: "kinds", kind: kindStrings}, {name: "queues", kind: kindStrings}, {name: "limit", kind: kindInt},
+				{name: "after", kind: kindString},
+				{name: "since", kind: kindTime},
+				{name: "kinds", kind: kindStrings},
+				{name: "queues", kind: kindStrings},
+				{name: "limit", kind: kindInt},
 			},
 			result: flywheel.RunFinishPage{},
 			serve: func(c *call) readFunc {
@@ -505,8 +516,10 @@ func routes() []route {
 			summary: "List node starts over a window, for deploy markers",
 			in:      []any{flywheel.NodeStartsParams{}},
 			params: []param{
-				{name: "since", kind: kindTime}, {name: "until", kind: kindTime},
-				{name: "after", kind: kindString}, {name: "limit", kind: kindInt},
+				{name: "since", kind: kindTime},
+				{name: "until", kind: kindTime},
+				{name: "after", kind: kindString},
+				{name: "limit", kind: kindInt},
 			},
 			result: flywheel.NodeStartsPage{},
 			serve: func(c *call) readFunc {
@@ -548,10 +561,16 @@ func routes() []route {
 			summary: "List the control history: who changed what, and why",
 			in:      []any{flywheel.ListAuditParams{}},
 			params: []param{
-				{name: "target_type", kind: kindString}, {name: "target_id", kind: kindString},
-				{name: "actions", kind: kindStrings}, {name: "actor_type", kind: kindString}, {name: "actor_id", kind: kindString},
-				{name: "since", kind: kindTime}, {name: "until", kind: kindTime},
-				{name: "order", kind: kindString}, {name: "cursor", kind: kindString}, {name: "limit", kind: kindInt},
+				{name: "target_type", kind: kindString},
+				{name: "target_id", kind: kindString},
+				{name: "actions", kind: kindStrings},
+				{name: "actor_type", kind: kindString},
+				{name: "actor_id", kind: kindString},
+				{name: "since", kind: kindTime},
+				{name: "until", kind: kindTime},
+				{name: "order", kind: kindString},
+				{name: "cursor", kind: kindString},
+				{name: "limit", kind: kindInt},
 			},
 			result: flywheel.AuditPage{},
 			serve: func(c *call) readFunc {
