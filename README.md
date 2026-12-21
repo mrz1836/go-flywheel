@@ -831,6 +831,13 @@ finalize still re-runs. Write workers that tolerate a re-run — key the externa
 which is the same on every attempt (see the [cookbook](docs/COOKBOOK.md)) — the fence guarantees only one
 attempt's outcome is ever recorded, not that only one attempt ever executes.
 
+**A write to go-flywheel's own database can commit with the job.** When a worker's effect is a write to the
+same database (a state change, a ledger row, an aggregate), `flywheel.CompleteTx(ctx, tx, job, result)`
+completes the job on the worker's own transaction, under the same fence, so the write and the completion
+commit together or not at all and no dedup table is needed. Call it last, just before the commit; if the
+commit lands, the Runner reports a normal success (no supersede, no `lease claim lost`) and finalizes
+nothing. See [Completing a job inside your own transaction](docs/CONTRACT.md#completing-a-job-inside-your-own-transaction).
+
 </details>
 
 <details>

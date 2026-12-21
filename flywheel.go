@@ -1005,6 +1005,12 @@ func Insert[A Args](ctx context.Context, c *Client, args A, opts InsertOpts) (st
 	return core.Insert[A](ctx, c, args, opts)
 }
 
+// CompleteTx completes a job as a success on the worker's own transaction, so
+// the completion commits or rolls back with the worker's writes.
+func CompleteTx[A Args](ctx context.Context, tx Executor, job *Job[A], result Result) error {
+	return core.CompleteTx[A](ctx, tx, job, result)
+}
+
 // InsertManyTyped enqueues a homogeneous batch of typed jobs.
 func InsertManyTyped[A Args](ctx context.Context, c *Client, args []A, opts InsertOpts, batch BatchOpts) (BatchResult, error) {
 	return core.InsertManyTyped[A](ctx, c, args, opts, batch)

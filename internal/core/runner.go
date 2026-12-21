@@ -226,6 +226,10 @@ type RunnerConfig struct {
 	// ErrJobCancelled, as it is without this setting, and any other lost claim
 	// with ErrClaimLost. It needs the heartbeat: NewRunner refuses it with a
 	// negative HeartbeatInterval.
+	//
+	// A claim the worker ended itself, by completing its job in its own
+	// transaction (CompleteTx) and committing, is not a lost claim: its context is
+	// not cancelled.
 	CancelOnLostClaim bool
 	// PollInterval is the pause between empty polls.
 	PollInterval time.Duration
@@ -1582,7 +1586,9 @@ func (r *Runner) pollOnce(ctx context.Context) (int, error) {
 }
 
 // dispatch runs one claimed job: it pre-allocates the audit stub, runs the
-// worker outside any transaction with panic recovery, then finalizes.
+// worker outside any transaction with panic recovery, then finalizes, unless
+// the worker completed the job in its own transaction (CompleteTx) and
+// committed, which confirmCompletedInTx checks with one read.
 //
 // releasePermit returns this job's limiter permit, if it holds one. Its defer is
 // the first statement so it is registered first and therefore runs last (LIFO),
@@ -1645,7 +1651,10 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 
 	// The worker's progress reports reach the heartbeat through the sink, which
 	// the Job carries for SetProgress, and its captured lines through the buffer.
-	hooks := attemptHooks{progress: newProgressSink(), logs: runLogs}
+	// Its CompleteTx reaches the heartbeat and this dispatch through the
+	// completion, which shares the sink's allocation.
+	attempt := &attemptState{completion: txCompletion{runner: r, raw: raw, runID: runID, started: startedAt}}
+	hooks := attemptHooks{progress: &attempt.progress, logs: runLogs, completion: &attempt.completion}
 	in := dispatchInput{
 		ID:          raw.ID,
 		Kind:        raw.Kind,
@@ -1661,6 +1670,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 		Logger:      logger,
 		RunID:       runID,
 		Progress:    hooks.progress,
+		Completion:  hooks.completion,
 	}
 
 	r.cfg.Observer.OnStart(ctx, jobEv)
@@ -1699,6 +1709,16 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 
 	result, workErr := r.runWork(workCtx, entry, in)
 	at.finished = processNow(ctx)
+
+	// A worker whose CompleteTx succeeded may already have committed the job's
+	// completion with its own writes. When its run says so, there is nothing
+	// left to finalize: what the worker returned after it is not recorded.
+	if hooks.completion.done() {
+		confirmed, err := r.confirmCompletedInTx(ctx, raw, jobEv, hooks.completion, workErr, &at)
+		if err != nil || confirmed {
+			return err
+		}
+	}
 
 	result, finalErr := r.settle(workCtx, entry, raw, result, workErr)
 	// Finalize first, then report what was actually persisted. Emitting the

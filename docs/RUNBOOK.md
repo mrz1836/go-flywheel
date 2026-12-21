@@ -146,6 +146,21 @@ A nonzero `flywheel_jobs_superseded_total` is the same failure seen from the oth
 is re-dispatched, both attempts run, and the original attempt's finalize is fenced out (its outcome
 discarded) when it finally returns. Every increment is work that ran twice. Alert on it.
 
+**A job completed in its worker's transaction is a normal success.** A worker that calls `CompleteTx`
+commits the job's completion with its own write, so the job leaves `running` and drops its lease at the
+worker's commit, before the worker returns. Its run reads `success` with `superseded = false`, the observer
+sees `OnFinish`, and the heartbeat stops without a `lease claim lost` line: there is no phantom supersede to
+hunt. Two lines do belong to it:
+
+- `jobs: lease renewal failed`, now and then, from a renewal that waited on the worker's transaction (it
+  holds the job's row until it commits) past the renewal's deadline. It is retried. A steady stream of them
+  means workers hold their transaction open long after calling `CompleteTx`; it should be the last thing
+  before the commit.
+- `jobs: worker returned an error after completing its job in its own transaction; the completion stands`
+  (warn, with `job_id`, `run_id`, `kind`, `attempt` and `error`): the worker committed its completion and
+  then returned an error. The job stays `succeeded` and the error is not recorded on the run; whatever failed
+  after the commit is the worker's to handle.
+
 <br>
 
 ## The database is down or failing over
@@ -191,7 +206,7 @@ expires.
 | Log line | Meaning |
 |---|---|
 | `jobs: lease renewal failed` | One renewal could not reach the database. It is retried within seconds. |
-| `jobs: lease claim lost; this attempt's result will be discarded` | A renewal reached the database and the job had already been reclaimed or claimed elsewhere. The worker runs on unless `RunnerConfig.CancelOnLostClaim` is set. |
+| `jobs: lease claim lost; this attempt's result will be discarded` | A renewal reached the database and the job had already been reclaimed or claimed elsewhere. The worker runs on unless `RunnerConfig.CancelOnLostClaim` is set. A job the worker completed in its own transaction (`CompleteTx`) never logs it. |
 | `jobs: lease sweep failed`, `jobs: poll failed` | The scheduler or a runner could not reach the database. Both retry on their own. |
 
 **What to check after recovery.**

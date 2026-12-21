@@ -264,6 +264,8 @@ begins on it:
 | … with follow-ups | in the same transaction: one `INSERT … ON CONFLICT DO NOTHING RETURNING id` per chunk of `DriverOpts.FollowUpChunkSize` | +1 per chunk | +1 per chunk |
 | … declaring a barrier | in the same transaction, before the fence: the job's own `executor_class` and `priority`, which the continuation falls back on | +1 | +1 |
 | … of a child | in the same transaction: the parent's `barrier_kind`; with a barrier declared, a re-read of it (`FOR UPDATE` on PostgreSQL) and a count of the children still pending; for the last child, the continuation's `INSERT` and the barrier's clear | +1, +3 or +5 | +1, +3 or +5 |
+| `CompleteTx`, on the worker's transaction | in a savepoint: the job's state under the fence, the run row and its finish entry, with the follow-ups, a barrier's declaration and a child's barrier check as a finalize's | 4 (`SAVEPOINT`, `UPDATE`, `WITH`, `RELEASE`) | 5 (`SAVEPOINT`, `UPDATE`, `UPDATE`, `INSERT`, `RELEASE`) |
+| … the runner's confirmation, after the worker's `CompleteTx` | `SELECT outcome, superseded FROM job_runs` by id, in place of the finalize when the worker's commit landed, and on a renewal that finds the claim gone | 1 | 1 |
 | State read after a lost claim, with `CooperativeCancel` | `SELECT state FROM jobs` by id | 1 | 1 |
 | Captured log lines, with `CaptureLogs` | `INSERT INTO job_run_logs … ON CONFLICT DO NOTHING`, up to 500 lines each, each committing on its own | 1 per 500 lines | 1 per 500 lines |
 
@@ -277,7 +279,12 @@ and the stub, the renewal and the fenced finalize, when the runner makes them, s
 they stored (`RETURNING`), so the counts are the same on both dialects whoever's clock decides. `RunUntilIdle`
 counts the pending jobs after each claim that comes back empty, and every `RunnerConfig.QueueStateRefresh` a
 runner reads its queues' pauses and caps from `job_queues`, one statement each. `TestHotPathStatementCounts`
-and `TestSweepAndChildrenStatementCounts` pin these counts on both dialects.
+and `TestSweepAndChildrenStatementCounts` pin these counts on both dialects, and
+`TestCompleteTxStatementCounts` pins `CompleteTx`'s and the confirmation.
+
+`CompleteTx` runs the finalize's own code on the transaction a worker hands it, so a worker's write and its
+job's completion commit together; it reads no stub start, because the runner's start reading is at hand. When
+its commit has landed the runner skips the finalize: one read in place of five or six statements.
 
 ## What the sweep and the limiter run
 
@@ -665,6 +672,12 @@ until it is listed.
   binds `$n` as `NULL`. The placeholders are cast because pgx cannot type an untyped `NULL`. A pass that needs
   now as a Go value (a cron's next fire, a retention cutoff, a read's ages) reads it once, `SELECT now()`, or
   with a statement it already runs (the limiter's bucket lock), and the statement tables above say which.
+- **`CompleteTx` stamps its statement's time.** It runs in the worker's transaction, which may have begun
+  long before it is called, so the job's finish is `statement_timestamp()` rather than `now()`, written
+  `COALESCE($n::timestamptz, statement_timestamp())`, and the run row binds the instant the state advance
+  stored, so the job and the run carry one finish. Stamping the transaction's start instead could put a
+  finish behind what the finish feed and the stats rollup have already read. The follow-ups it inserts keep
+  the transaction's `now()`, like any insert on your transaction.
 - **A clock on the call's `ctx` decides instead** (`clock.WithClock`, or `models.WithClock`, which shares its
   key). Its reading is bound at `$n` with any delay already added, so the statement's text is the same and a
   test that freezes time sees exactly the values it always did; nothing reads the database's clock then.

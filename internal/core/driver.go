@@ -873,11 +873,11 @@ func marshalRunOutput(output any, maxBytes int) (jsonText, error) {
 // attempt *would* have had, which is exactly the wrong answer.
 //
 // Its own statements are plain SQL on the transaction inTx opens: the stub's
-// start (runStartedSQL), the fenced state advance (finalizeFenceSQL), the state
-// a superseding claim left (liveJobStateSQL), and the run row with its finish
-// entry (finalizeRunRow), the follow-up inserts (insertFollowUps), and the
-// barrier's declaration (resolveBarrierColumns) and completion check
-// (fireBarrierIfCompleteOn).
+// start (runStartedSQL), then advanceAttempt's (the barrier's declaration and
+// the fenced state advance), the state a superseding claim left
+// (liveJobStateSQL), and recordAttempt's (the follow-up inserts, the barrier's
+// completion check, and the run row with its finish entry). CompleteTx runs the
+// same two halves on a worker's own transaction.
 //
 // When the Runner made the call (callClock), on PostgreSQL the database's now()
 // is the finish in place of finishedAt: the job's updated_at and finalized_at,
@@ -886,8 +886,6 @@ func marshalRunOutput(output any, maxBytes int) (jsonText, error) {
 // due time, and the mark carries the stored finish. duration_ms is then measured
 // from the Runner's own start reading, on the process's monotonic clock, rather
 // than from the stub's stored start, a time the database's clock took.
-//
-//nolint:gocognit // one transaction closure with three cohesive steps
 func (d *baseDriver) Finalize(
 	ctx context.Context, raw RawJob, runID string, result Result, workErr error, finishedAt time.Time,
 ) (FinalizeOutcome, error) {
@@ -931,25 +929,9 @@ func (d *baseDriver) Finalize(
 		// running again under a *different* attempt, the original attempt's
 		// finalize still matches, and whichever attempt finishes first wins
 		// regardless of which one holds the lease.
-		// A barrier is declared on the spawning job's own row, folded into the state
-		// advance so it is written atomically under the fence and never on a superseded
-		// finalize. It is validated first, so a too-wide or childless barrier fails the
-		// whole finalize rather than half-declaring itself.
-		upd := jobFinalizeUpdate(plan, c)
-		if plan.followUps && result.Barrier != nil {
-			if err := validateBarrier(result, d.opts.barrierMaxChildren()); err != nil {
-				return err
-			}
-			kind, specJSON, err := resolveBarrierColumns(txCtx, ex, raw, result.Barrier)
-			if err != nil {
-				return err
-			}
-			upd["barrier_kind"] = kind
-			upd["barrier_spec"] = jsonOrNull(specJSON)
-		}
-		advanced, finished, err := advanceFinalized(txCtx, ex, upd, raw, c, &out)
+		advanced, finished, err := advanceAttempt(txCtx, ex, d.opts, raw, plan, result, c, &out)
 		if err != nil {
-			return fmt.Errorf("jobs: advance job state: %w", err)
+			return err
 		}
 		out.Superseded = !advanced
 		stamped = finished
@@ -974,40 +956,10 @@ func (d *baseDriver) Finalize(
 			}
 		}
 
-		// The finishing job's metadata goes to every row this finalize inserts, so
-		// each inherits its trace context; it is decoded only when one is built.
-		enqueued := 0
-		if plan.followUps && !out.Superseded {
-			var followErr error
-			if enqueued, followErr = d.insertFollowUps(txCtx, ex, result.FollowUps, raw.ID, raw.Metadata); followErr != nil {
-				return followErr
-			}
-		}
-		out.EnqueuedChildren = enqueued
-
-		// The barrier completion check: when this finalize moves a child to a terminal
-		// state, its parent's barrier — if it declared one — may now be complete. It
-		// runs for any terminal transition (success, failure, or cancel), so a
-		// half-failed generation still gets its finalizer, but never for a retry or
-		// snooze (the child is still pending) or a superseded finalize: a cancel or a
-		// sweep discard that took the claim ran the check itself, in the transaction
-		// that made the child terminal.
-		if !out.Superseded && raw.ParentJobID != nil && isTerminalStateString(string(plan.jobState)) {
-			if _, err := fireBarrierIfCompleteOn(txCtx, ex, *raw.ParentJobID, raw.ID, raw.Metadata); err != nil {
-				return err
-			}
-		}
-
-		runUpd, err := runFinalizeUpdate(
-			plan, result, workErr, raw.Kind, c, durationMs, enqueued, out.Superseded, d.opts.maxOutputBytes(),
+		out.EnqueuedChildren, err = recordAttempt(
+			txCtx, ex, d.opts, raw, runID, plan, result, workErr, c, durationMs, out.Superseded,
 		)
-		if err != nil {
-			return err
-		}
-		if err := finalizeRunRow(txCtx, ex, runID, runUpd); err != nil {
-			return fmt.Errorf("jobs: update run row: %w", err)
-		}
-		return nil
+		return err
 	})
 	if err != nil {
 		// The transaction rolled back, so nothing was persisted and there is no
@@ -1018,6 +970,85 @@ func (d *baseDriver) Finalize(
 		call.server, call.at = true, *stamped
 	}
 	return out, nil
+}
+
+// advanceAttempt is the first half of a finalize, on ex: it advances the job's
+// state under the fence (advanceFinalized) and reports whether the attempt
+// still held the claim, and the finish the database's clock stamped when it
+// decided. A barrier that result declares on a success is folded into the
+// advance, so it is written atomically under the fence and never on a
+// superseded finalize. It is validated first, against opts' ceiling, so a
+// too-wide or childless barrier fails the whole finalize rather than
+// half-declaring itself.
+//
+// Its times are c's. Finalize and CompleteTx both run it, so the two cannot
+// drift on what a completion writes to the job.
+func advanceAttempt(
+	ctx context.Context, ex Executor, opts DriverOpts, raw RawJob, plan finalizePlan, result Result, c dbClock,
+	out *FinalizeOutcome,
+) (advanced bool, finished *time.Time, err error) {
+	upd := jobFinalizeUpdate(plan, c)
+	if plan.followUps && result.Barrier != nil {
+		if err := validateBarrier(result, opts.barrierMaxChildren()); err != nil {
+			return false, nil, err
+		}
+		kind, specJSON, err := resolveBarrierColumns(ctx, ex, raw, result.Barrier)
+		if err != nil {
+			return false, nil, err
+		}
+		upd["barrier_kind"] = kind
+		upd["barrier_spec"] = jsonOrNull(specJSON)
+	}
+	advanced, finished, err = advanceFinalized(ctx, ex, upd, raw, c, out)
+	if err != nil {
+		return false, nil, fmt.Errorf("jobs: advance job state: %w", err)
+	}
+	return advanced, finished, nil
+}
+
+// recordAttempt is the second half of a finalize, on ex: the follow-up inserts
+// and the barrier's completion check of an attempt that was not superseded,
+// then the run row with its finish entry, stamped with finished. It reports how
+// many follow-ups were enqueued.
+//
+// The finishing job's metadata goes to every row it inserts, so each inherits
+// its trace context; it is decoded only when one is built.
+//
+// The barrier completion check: when this finalize moves a child to a terminal
+// state, its parent's barrier — if it declared one — may now be complete. It
+// runs for any terminal transition (success, failure, or cancel), so a
+// half-failed generation still gets its finalizer, but never for a retry or
+// snooze (the child is still pending) or a superseded finalize: a cancel or a
+// sweep discard that took the claim ran the check itself, in the transaction
+// that made the child terminal.
+func recordAttempt(
+	ctx context.Context, ex Executor, opts DriverOpts, raw RawJob, runID string, plan finalizePlan,
+	result Result, workErr error, finished dbClock, durationMs int, superseded bool,
+) (int, error) {
+	enqueued := 0
+	if plan.followUps && !superseded {
+		var err error
+		if enqueued, err = insertFollowUps(ctx, ex, opts, result.FollowUps, raw.ID, raw.Metadata); err != nil {
+			return 0, err
+		}
+	}
+
+	if !superseded && raw.ParentJobID != nil && isTerminalStateString(string(plan.jobState)) {
+		if _, err := fireBarrierIfCompleteOn(ctx, ex, *raw.ParentJobID, raw.ID, raw.Metadata); err != nil {
+			return 0, err
+		}
+	}
+
+	runUpd, err := runFinalizeUpdate(
+		plan, result, workErr, raw.Kind, finished, durationMs, enqueued, superseded, opts.maxOutputBytes(),
+	)
+	if err != nil {
+		return 0, err
+	}
+	if err := finalizeRunRow(ctx, ex, runID, runUpd); err != nil {
+		return 0, fmt.Errorf("jobs: update run row: %w", err)
+	}
+	return enqueued, nil
 }
 
 // advanceFinalized applies upd, a finalize's jobs column set, to raw's row under
@@ -1657,7 +1688,8 @@ func reclaimDiscardUpdate(now time.Time) map[string]any {
 }
 
 // insertFollowUps inserts a worker's follow-up jobs on ex, the finalize's
-// transaction, and reports how many were enqueued. A unique_key collision is skipped rather than fatal: the child
+// transaction, within opts' limit and chunk size, and reports how many were
+// enqueued. A unique_key collision is skipped rather than fatal: the child
 // is already enqueued, so the parent's finalization has nothing to correct and
 // must not be rolled back over it. Each child takes its kind's Defaults from the
 // Registry ctx carries, which is the Runner's when a Runner finalizes, and is
@@ -1678,13 +1710,13 @@ func reclaimDiscardUpdate(now time.Time) map[string]any {
 //
 // parentMetadata is the finishing job's metadata. Its trace context is decoded
 // once, here, and every child inherits it (see FollowUp.Metadata).
-func (d *baseDriver) insertFollowUps(
-	ctx context.Context, ex Executor, followUps []FollowUp, parentID string, parentMetadata []byte,
+func insertFollowUps(
+	ctx context.Context, ex Executor, opts DriverOpts, followUps []FollowUp, parentID string, parentMetadata []byte,
 ) (int, error) {
 	if len(followUps) == 0 {
 		return 0, nil
 	}
-	if len(followUps) > d.opts.followUpLimit() {
+	if len(followUps) > opts.followUpLimit() {
 		return 0, ErrFollowUpLimit
 	}
 
@@ -1700,7 +1732,7 @@ func (d *baseDriver) insertFollowUps(
 		rows[i] = row
 	}
 
-	chunkSize := d.opts.followUpChunkSize()
+	chunkSize := opts.followUpChunkSize()
 	enqueued := 0
 	for start := 0; start < len(rows); start += chunkSize {
 		end := min(start+chunkSize, len(rows))

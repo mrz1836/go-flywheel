@@ -32,6 +32,9 @@ type dispatchInput struct {
 	// Progress is the attempt's progress sink, which the Job carries for
 	// SetProgress and the heartbeat writes from.
 	Progress *progressSink
+	// Completion is the attempt's CompleteTx state, which the Job carries and
+	// the heartbeat and the Runner read once the worker has called it.
+	Completion *txCompletion
 }
 
 // dispatchFunc decodes args and runs a worker; the worker's type parameter is
@@ -159,6 +162,7 @@ func Register[A Args](reg *Registry, w Worker[A]) {
 				Logger:      in.Logger,
 				RunID:       in.RunID,
 				progress:    in.Progress,
+				completion:  in.Completion,
 			}
 			return w.Work(ctx, job)
 		},
