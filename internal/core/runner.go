@@ -364,8 +364,11 @@ type RunnerConfig struct {
 	// QueueStateRefresh with every queue paused, claims at once instead. A wake
 	// during a claim cuts the next wait short, so none is lost between a claim
 	// and the wait after it. A queue resume (ResumeQueue) also makes it read the
-	// paused set again at once. Backoffs are not cut short: not a limiter's, and
-	// not a failing poll's, so a wake cannot hammer a database that is failing.
+	// paused set again at once, and so does a wake from another process, which
+	// a listening hub receives (WakeupsOpts.Listen), of a queue the Runner holds
+	// paused: a resume there sends one. Backoffs are not cut short: not a
+	// limiter's, and not a failing poll's, so a wake cannot hammer a database
+	// that is failing.
 	//
 	// The same hub wakes the Runner's own follow-ups and barrier continuations,
 	// once each finalize commits; a hub on the context Run is given wins. Nil
@@ -942,8 +945,12 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) error {
 		// The channel is taken before the claim: a wake that lands while the
 		// claim runs, after it missed the job, closes this channel and ends the
 		// wait that follows at once.
+		// A queue resumed here, or a wake from another process of a queue the
+		// Runner holds paused, which a resume there may have sent, makes it read
+		// its paused set again now rather than at its refresh.
 		woken := wakes.channel()
-		if wakes.takeResumed() {
+		resumed, remote := wakes.takeResumed(), wakes.takeRemote()
+		if resumed || r.pausedAmong(remote) {
 			r.expireQueueState()
 		}
 

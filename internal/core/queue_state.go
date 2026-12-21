@@ -134,6 +134,23 @@ func (r *Runner) expireQueueState() {
 	s.lastTry = time.Time{}
 }
 
+// pausedAmong reports whether the Runner, as of its last read, holds any of
+// queues paused. With none, it takes no lock.
+func (r *Runner) pausedAmong(queues map[string]bool) bool {
+	if len(queues) == 0 {
+		return false
+	}
+	s := &r.queueState
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for q := range queues {
+		if s.paused[q] {
+			return true
+		}
+	}
+	return false
+}
+
 // untilQueueStateRefresh is how long until the Runner reads the queue state
 // again: how long a Runner whose every queue is paused waits before it looks,
 // and the longest a Runner whose every slot is busy waits for one.

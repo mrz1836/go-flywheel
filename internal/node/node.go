@@ -126,6 +126,12 @@ type NodeConfig struct {
 	// runners at once instead of at their next poll. Nil wires nothing. The Node
 	// does not close it: its owner does, once nothing wakes through it. See
 	// core.Wakeups.
+	//
+	// A hub built with WakeupsOpts.Listen also wakes these runners for work
+	// committed in other processes: the Node runs its listener (Wakeups.Listen)
+	// from when its runners start until they have drained, and /readyz adds a
+	// line with the listener's state, "wake-up listener: listening" for one, to
+	// its body. The status never depends on it: the runners still poll.
 	Wakeups *core.Wakeups
 }
 
@@ -293,6 +299,17 @@ func (n *Node) Run(ctx context.Context) error {
 	n.mu.Unlock()
 
 	var wg sync.WaitGroup
+	// The listener starts after the runners and stops on the run context, with
+	// the scheduler and the health server, once the runners have drained: no
+	// runner's drain waits on it, since a runner whose listener has stopped
+	// still polls.
+	if _, listens := core.ListenerState(n.cfg.Wakeups); listens {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fail(n.cfg.Wakeups.Listen(runCtx))
+		}()
+	}
 	if n.scheduler != nil {
 		wg.Add(1)
 		go func() {
@@ -433,7 +450,7 @@ func (n *Node) serveHealth(ctx context.Context) error {
 	}
 	srv := &http.Server{
 		Addr:              n.cfg.Health.Addr,
-		Handler:           healthMux(n.cfg.Health.Readiness, n.cfg.Health.MetricsHandler, nil),
+		Handler:           healthMux(n.cfg.Health.Readiness, n.cfg.Health.MetricsHandler, n.readinessDetail()),
 		ReadHeaderTimeout: shutdownTimeout,
 	}
 
@@ -456,12 +473,28 @@ func (n *Node) serveHealth(ctx context.Context) error {
 	return nil
 }
 
+// readinessDetail returns what /readyz reports below its verdict: the state
+// of the node's wake-up listener, when its hub listens; otherwise nil.
+func (n *Node) readinessDetail() func() string {
+	if _, listens := core.ListenerState(n.cfg.Wakeups); !listens {
+		return nil
+	}
+	return func() string {
+		state, _ := core.ListenerState(n.cfg.Wakeups)
+		return "wake-up listener: " + state
+	}
+}
+
 // healthMux builds the health server's routes: /healthz is an unconditional
 // liveness 200, /readyz returns 200 only when readiness (if set) reports nil, and
 // /metrics is served only when metricsHandler is non-nil (otherwise it 404s,
 // leaving liveness and readiness untouched).
+//
+// detail, when set, adds a line to /readyz's body below "ready" or
+// "unavailable", such as the wake-up listener's state. It never changes the
+// status: a node whose listener is down still claims its work by polling.
 func healthMux(
-	readiness func(ctx context.Context) error, metricsHandler http.Handler, _ func() string,
+	readiness func(ctx context.Context) error, metricsHandler http.Handler, detail func() string,
 ) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -469,15 +502,17 @@ func healthMux(
 		_, _ = w.Write([]byte("ok"))
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		code, body := http.StatusOK, "ready"
 		if readiness != nil {
 			if err := readiness(r.Context()); err != nil {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = w.Write([]byte("unavailable"))
-				return
+				code, body = http.StatusServiceUnavailable, "unavailable"
 			}
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ready"))
+		if detail != nil {
+			body += "\n" + detail()
+		}
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(body))
 	})
 	if metricsHandler != nil {
 		mux.Handle("/metrics", metricsHandler)

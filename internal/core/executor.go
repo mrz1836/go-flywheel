@@ -198,7 +198,10 @@ func dialectFromDriverName(name string) Dialect {
 // Beginner, so InsertMany and SeedRun handed one write each chunk, or a run and
 // its finish entry, in a transaction of their own. A *sql.Tx is not. Over a
 // *sql.DB it is also a ConnPinner, so Migrate can hold its PostgreSQL lock on
-// one of the pool's connections.
+// one of the pool's connections. On the pgx driver
+// (github.com/jackc/pgx/v5/stdlib), which GORM's PostgreSQL dialector uses, a
+// connection it lends is also a NotificationWaiter, so a Wakeups hub can
+// listen on it (WakeupsOpts.Listen).
 //
 // The dialect is detected once, here, from the driver of a *sql.DB; any other
 // conn is PostgreSQL unless WithDialect says otherwise. A transaction a Beginner
@@ -294,11 +297,6 @@ func (p *sqlPinnedConn) Close(context.Context) error {
 		return nil
 	}
 	return err
-}
-
-// WaitForNotification implements NotificationWaiter.
-func (p *sqlPinnedConn) WaitForNotification(context.Context) (*Notification, error) {
-	return nil, errors.ErrUnsupported
 }
 
 // sqlTx is a transaction a sqlPool began.

@@ -35,7 +35,10 @@ import (
 // Runners in the process are woken directly, with no database round trip, on
 // PostgreSQL and SQLite alike. With WakeupsOpts.Notify the hub also sends a
 // PostgreSQL NOTIFY on a connection of its own, for a session in another
-// process that listens on its channel.
+// process that listens on its channel. With WakeupsOpts.Listen it is that
+// session: while Listen runs, it hears the notifications the hubs of other
+// processes send and wakes the runners on this one that serve each queue, so a
+// job committed anywhere is claimed in milliseconds.
 //
 // Wake-ups are hints. Polling stays the guarantee: a wake that is lost, late or
 // dropped costs latency, never a job.
@@ -110,43 +113,48 @@ func NewWakeups() *Wakeups {
 
 // NewWakeupsWithOptions returns a hub configured by opts.
 //
-// With opts.Notify it refuses, with a *ValidationError, a hub that could not
-// send a notification: one whose DB is SQLite ("Notify"), missing ("DB"), or
-// cannot lend a connection ("DB"). It opens no connection: the notifier connects
-// on its first wake.
+// With opts.Notify or opts.Listen it refuses, with a *ValidationError, a hub
+// whose DB is missing ("DB") or cannot lend a connection ("DB"); with
+// opts.Notify, also one whose DB is SQLite ("Notify"), which has no NOTIFY.
+// Listen is not refused on SQLite: what depends on the database or its driver
+// is found out when Listen runs, which then logs that it cannot listen and
+// leaves the runners polling. It opens no connection: the notifier connects on
+// its first wake, and the listener when Listen first runs.
 //
-// Call Close when the hub is no longer needed, to end the notifier's connection.
+// Call Close when the hub is no longer needed, to end its connections.
 func NewWakeupsWithOptions(opts WakeupsOpts) (*Wakeups, error) {
 	w := NewWakeups()
-	if opts.Listen {
-		w.listener = &listener{timings: defaultListenTimings()}
-	}
-	if !opts.Notify {
+	if !opts.Notify && !opts.Listen {
 		return w, nil
 	}
 	if opts.DB == nil {
-		return nil, newValidationError("DB", "is required with Notify: the notifier borrows its connection from it")
+		return nil, newValidationError("DB", "is required with Notify or Listen: the hub borrows its connections from it")
 	}
-	if dialectOf(opts.DB) == DialectSQLite {
+	if opts.Notify && dialectOf(opts.DB) == DialectSQLite {
 		return nil, newValidationError("Notify", "needs PostgreSQL: DB is a SQLite database")
 	}
 	pinner, ok := opts.DB.(ConnPinner)
 	if !ok {
-		return nil, newValidationError("DB", "cannot lend a connection for the notifier: pass a pool, such as "+
+		return nil, newValidationError("DB", "cannot lend the hub a connection: pass a pool, such as "+
 			"WrapSQL over a *sql.DB or pgxexec.Wrap over a *pgxpool.Pool")
 	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
-	w.notifier = newNotifier(pinner, logger)
+	if opts.Notify {
+		w.notifier = newNotifier(pinner, logger)
+	}
+	if opts.Listen {
+		w.listener = newListener(w, opts.DB, pinner, logger)
+	}
 	return w, nil
 }
 
 // Wake wakes the runners on the hub that claim from any of queues, at once.
 // With WakeupsOpts.Notify it also has a notification of each queue sent, after
 // this call returns, for a session in another process that listens on the
-// hub's channel.
+// hub's channel, such as another process's hub running Listen.
 //
 // Call it after the transaction that made the queues' jobs runnable has
 // committed: a runner woken before the commit cannot see the jobs, claims
@@ -179,26 +187,90 @@ func (w *Wakeups) wake(_ context.Context, resume bool, queues []string) {
 	}
 }
 
-// Listen listens for the wake-ups other processes send, until ctx ends or the
-// hub is closed, and then returns nil.
+// wakeRemote wakes the runners on the hub that claim from any of queues, for a
+// wake that came from another process: each subscription notes the queue, so
+// a Runner that holds it paused reads its paused set again, as a resume there
+// may be why it was sent. It never reaches the hub's notifier.
+func (w *Wakeups) wakeRemote(queues []string) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	for _, q := range queues {
+		for sub := range w.subs[q] {
+			sub.fireRemote(q)
+		}
+	}
+}
+
+// wakeEveryone is wakeRemote for every queue a runner on the hub claims from.
+func (w *Wakeups) wakeEveryone() {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	for q, subs := range w.subs {
+		for sub := range subs {
+			sub.fireRemote(q)
+		}
+	}
+}
+
+// fromOwnNotifier reports whether pid is the backend the hub's notifier sends
+// on: the runners its notifications name were woken in this process already.
+func (w *Wakeups) fromOwnNotifier(pid uint32) bool {
+	return w.notifier != nil && pid != 0 && w.notifier.sender.pid.Load() == pid
+}
+
+// Listen listens for the wake-ups the hubs of other processes send, and wakes
+// the runners on this hub that claim from each queue they name, until ctx ends
+// or the hub is closed; then it returns nil. It needs a hub built with
+// WakeupsOpts.Listen: on any other, a nil one included, it returns a
+// *ValidationError at once.
+//
+// A Node given the hub (NodeConfig.Wakeups) runs it for as long as it runs. A
+// host that runs its runners itself runs it on a goroutine of its own:
+//
+//	go func() { _ = hub.Listen(ctx) }()
+//
+// Every call running at once shares one connection, borrowed from
+// WakeupsOpts.DB when the first starts and closed before the last returns.
+// While it listens, the hub:
+//   - wakes every runner on it once after each connect, since a notification
+//     sent while nothing listened is lost;
+//   - checks each new connection with a probe it sends through DB, and without
+//     the probe back within five seconds logs "jobs: wake-up listener received
+//     no probe; polling only" and tries again five minutes later;
+//   - reconnects after a lost connection, waiting from 100 milliseconds,
+//     doubling to 30 seconds, and checks a connection that has heard nothing
+//     for a minute;
+//   - skips the notifications its own notifier sent, whose runners were woken
+//     in process, and wakes every runner on an empty payload.
+//
+// Where it cannot listen, on SQLite or a driver whose connections cannot wait
+// for notifications, it logs so once and returns when ctx ends. A wake it
+// receives is a hint, as every wake is: the runners keep polling, so a
+// listener that is down costs latency, never a job.
 func (w *Wakeups) Listen(ctx context.Context) error {
-	<-ctx.Done()
+	if w == nil || w.listener == nil {
+		return newValidationError("Listen", "needs a hub built with WakeupsOpts.Listen")
+	}
+	w.listener.listen(ctx)
 	return nil
 }
 
-// wakeRemote wakes the runners on the hub that claim from any of queues, for
-// a wake that came from another process.
-func (w *Wakeups) wakeRemote([]string) {}
-
-// Close stops the hub's notifier and ends its connection. The hub keeps waking
-// the runners in this process: only database notifications stop. Calling it
-// again, or on a hub without Notify, does nothing. A Node does not close the hub
-// it was given: its owner does, once nothing wakes through it.
+// Close ends the hub's notifier and listener and their connections: every
+// Listen returns, and one called afterwards returns at once. The hub keeps
+// waking the runners in this process: only database notifications stop.
+// Calling it again, or on a hub without Notify or Listen, does nothing. A Node
+// does not close the hub it was given: its owner does, once nothing wakes
+// through it.
 func (w *Wakeups) Close() error {
-	if w == nil || w.notifier == nil {
+	if w == nil {
 		return nil
 	}
-	w.notifier.close()
+	if w.listener != nil {
+		w.listener.close()
+	}
+	if w.notifier != nil {
+		w.notifier.close()
+	}
 	return nil
 }
 
@@ -239,6 +311,9 @@ type wakeSub struct {
 	fired bool
 	// resumed reports that a wake since the last takeResumed resumed a queue.
 	resumed bool
+	// remote holds the queues a wake from another process named since the
+	// last takeRemote.
+	remote map[string]bool
 }
 
 // fire wakes the subscription: it closes the channel the waiters hold, unless
@@ -249,6 +324,24 @@ func (s *wakeSub) fire(resume bool) {
 	if resume {
 		s.resumed = true
 	}
+	s.closeLocked()
+}
+
+// fireRemote wakes the subscription for a wake of queue from another process,
+// and notes the queue.
+func (s *wakeSub) fireRemote(queue string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.remote == nil {
+		s.remote = map[string]bool{}
+	}
+	s.remote[queue] = true
+	s.closeLocked()
+}
+
+// closeLocked closes the channel the waiters hold, unless a wake already did.
+// s.mu is held.
+func (s *wakeSub) closeLocked() {
 	if !s.fired {
 		close(s.ch)
 		s.fired = true
@@ -286,8 +379,17 @@ func (s *wakeSub) takeResumed() bool {
 }
 
 // takeRemote returns the queues a wake from another process named since the
-// last call, and clears them.
-func (s *wakeSub) takeRemote() map[string]bool { return nil }
+// last call, and clears them; nil when there were none.
+func (s *wakeSub) takeRemote() map[string]bool {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	remote := s.remote
+	s.remote = nil
+	return remote
+}
 
 // cancel ends the subscription. Calling it again, or on nil, does nothing.
 func (s *wakeSub) cancel() {

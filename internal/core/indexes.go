@@ -337,7 +337,7 @@ func applyIndexes(ctx context.Context, ex Executor, opts IndexOpts) error {
 			// and loses no data, so unlike a drift rebuild it needs no opt-in. It runs
 			// after the desired-set entries above, so any covering replacement is
 			// created before its predecessor is dropped.
-			if _, err := ex.Exec(ctx, `DROP INDEX IF EXISTS `+quoteIndexIdent(d.Name)); err != nil {
+			if _, err := ex.Exec(ctx, `DROP INDEX IF EXISTS `+quoteIdent(d.Name)); err != nil {
 				return fmt.Errorf("drop retired index %s: %w", d.Name, err)
 			}
 		case d.Installed == "":
@@ -377,7 +377,7 @@ func reconcileIndex(ctx context.Context, ex Executor, d IndexDrift, lockTimeout 
 		if err := setLocalLockTimeout(ctx, tx, lockTimeout); err != nil {
 			return fmt.Errorf("reconcile index %s: %w", d.Name, err)
 		}
-		if _, err := tx.Exec(ctx, `DROP INDEX `+quoteIndexIdent(d.Name)); err != nil {
+		if _, err := tx.Exec(ctx, `DROP INDEX `+quoteIdent(d.Name)); err != nil {
 			return fmt.Errorf("reconcile index %s: drop: %w", d.Name, err)
 		}
 		if _, err := tx.Exec(ctx, d.Expected); err != nil {
@@ -415,7 +415,7 @@ func createIndex(ctx context.Context, ex Executor, ddl string, concurrent bool, 
 // atomic — which is acceptable only because the caller restricts it to
 // performance indexes, whose brief absence costs plans and no guarantee.
 func repairInvalidIndex(ctx context.Context, ex Executor, d IndexDrift) error {
-	if _, err := ex.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+quoteIndexIdent(d.Name)); err != nil {
+	if _, err := ex.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+quoteIdent(d.Name)); err != nil {
 		return fmt.Errorf("repair invalid index %s: drop: %w", d.Name, err)
 	}
 	if _, err := ex.Exec(ctx, concurrentIndexDDL(d.Expected)); err != nil {
@@ -457,11 +457,13 @@ func lockTimeoutStatement(timeout time.Duration) string {
 	return fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'`, max(timeout.Milliseconds(), 1))
 }
 
-// quoteIndexIdent double-quotes an index name for a DROP INDEX statement. The
-// runtime's names are fixed safe identifiers, so this is hygiene rather than a
-// guard against injection — but the name reaches SQL as text, so it is quoted the
-// way any identifier should be.
-func quoteIndexIdent(name string) string {
+// quoteIdent double-quotes a PostgreSQL identifier: an index name for a DROP
+// INDEX statement, or a channel for LISTEN. The runtime's index names are fixed
+// safe identifiers, so for them this is hygiene rather than a guard against
+// injection — but a name reaches SQL as text, so it is quoted the way any
+// identifier should be. A channel is named for a schema, which can hold any
+// character, and quoting also keeps its case, which pg_notify matches exactly.
+func quoteIdent(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
