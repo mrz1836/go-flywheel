@@ -21,6 +21,7 @@ func newPostgresWorld(t *testing.T) *world {
 // holds at once low.
 func TestEveryWriteRouteCallsItsControlPostgres(t *testing.T) {
 	t.Parallel()
+	flywheeltest.RequirePostgresDSN(t) // skips here, not case by case, without PostgreSQL
 	runWriteRoutes(t, newPostgresWorld, false, nil)
 }
 

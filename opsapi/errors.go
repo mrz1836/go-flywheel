@@ -101,7 +101,7 @@ func classify(ctx context.Context, err error) apiError {
 	}
 	switch {
 	case errors.As(err, &hook):
-		return apiError{status: http.StatusInternalServerError, code: codeAuditHookFailed, message: "the audit hook failed, so nothing changed", err: err}
+		return apiError{status: http.StatusInternalServerError, code: codeAuditHookFailed, message: "the audit hook failed, and the transaction it ran in rolled back", err: err}
 	case errors.Is(ctx.Err(), context.DeadlineExceeded), state == sqlStateQueryCanceled:
 		return apiError{status: http.StatusGatewayTimeout, code: codeTimeout, message: "the read timed out", err: err}
 	case errors.As(err, &ve):
