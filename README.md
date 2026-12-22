@@ -1877,8 +1877,11 @@ protecting several downstreams runs one runner per downstream, each over its own
 runner sorting jobs by destination after claiming them (`NodeConfig.Runners` is a slice, so N gated
 runners live in one process). This is the concrete answer to **queue-per-destination**: per-destination
 limiting requires per-destination queues, the same conclusion the claim path reaches from the other
-direction — a multi-queue claim cannot be indexed, so a queue is best served by its own runner (see
-[BENCHMARKS](docs/BENCHMARKS.md)).
+direction. A runner's claim over one queue walks the claim index in order and stops at its batch, while a claim
+over several queues scans and sorts every ready job they hold: 0.2 to 1 ms against about half a second at a million
+ready jobs, whether the runner names 2 queues or 50. So a queue is best served by its own runner, the two-queue
+`default` and `periodic` runner of the CLI's defaults and the examples included, once either queue holds a backlog
+([BENCHMARKS](docs/BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)).
 
 **Work that spawns work runs ungated, or on a distinct resource.** A coordinator whose only job is to
 dispatch children must not consume the capacity those children need: put it on an ungated runner, or
@@ -1956,7 +1959,8 @@ err = flywheel.SetQueueConcurrency(ctx, db, "exports", nil) // clear
 - **The cap is per runner, not fleet-wide.** Ten runners serving a queue capped at 2 run up to twenty of its
   jobs, and a runner serving several queues runs at most the smallest of their caps, in total. A cap above a
   runner's `Concurrency` changes nothing. When a queue needs a cap of its own, give it a runner of its own;
-  when the limit is a downstream's, the shared `DBLimiter` is the fleet-wide gate.
+  for one cap across every runner serving a queue, in every process, give each of them the same `DBLimiter`
+  configuration under one `Resource`, which is also the gate when the limit is a downstream's.
 
 **Reading them back, and who set them.** `ListLimiters` reports each resource's `Overrides`, and
 `ListQueues` each queue's `MaxConcurrency`. Every change is one `limits_set` entry in the control history

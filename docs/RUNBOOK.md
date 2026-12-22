@@ -79,14 +79,23 @@ keeping up, but each claim is getting slower — executors are contending for th
 database is loaded. Adding workers here makes it *worse*. The lever is to reduce contention:
 
 - Split one runner over many queues into one runner per queue. A claim that names more than one queue
-  cannot use an ordered index scan and falls back to a sequential scan and a sort; a single-queue claim
-  is an index probe.
+  cannot use an ordered index scan: it scans and sorts every ready job in its queues, about half a second at a
+  million, while a single-queue claim is an index probe of a fraction of a millisecond at any depth
+  ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)). That includes a
+  runner over `default` and `periodic`, the CLI's default, once `default` is deep. A cap that has to hold across
+  the split runners is a shared `DBLimiter` under one `Resource`, not `SetQueueConcurrency`, which caps each
+  runner.
 - Check `flywheel_sweep_duration_seconds` and any other database load in the same window — a rising
   claim p99 that tracks a rising sweep p99 is the database, not the queue.
 
 **A queue that is deep but `flywheel_queue_ready` is low, with `flywheel_queue_jobs{state="scheduled"}`
 high → the work is not due yet.** Scheduled-ahead jobs are not lag. Nothing is wrong; the jobs become
-claimable at their `scheduled_at`.
+claimable at their `scheduled_at`. On PostgreSQL 17, though, a deep scheduled backlog slows that queue's claims:
+each poll with nothing due reads the claim index entry of every job scheduled ahead in the queue, 21–24 ms per
+million, and so does a claim whose due jobs have a higher priority number than the scheduled ones. Claim latency
+then rises with the scheduled count, not with load. Move scheduled-ahead work to a queue of its own, or move to
+PostgreSQL 18, where the claim skips past the backlog
+([BENCHMARKS](BENCHMARKS.md#a-future-dated-backlog)).
 
 <br>
 

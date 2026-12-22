@@ -1,0 +1,304 @@
+go-flywheel — the claim behind a future-dated backlog
+======================================================================================================================
+
+target:        postgres://127.0.0.1:5418/flywheel_bench
+server:        PostgreSQL 18.7 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit
+backlog:       1,000,000 future-dated rows at priority 0, per fixture
+second group:  10,000 rows, due or not, per fixture
+classes:       loadtest, (empty wildcard), loadtest-b, loadtest-c
+claim limit:   8
+seed:          1
+
+layouts
+  due-below-backlog            backlog at priority 0, due jobs at priority 1: an ordered scan meets the backlog first
+  due-at-backlog-priority      backlog and due jobs both at priority 0: the due jobs are the earliest dated
+  backlog-only-two-priorities  nothing due; the backlog spans priorities 0 and 1
+  backlog-only-one-priority    nothing due; the backlog is all priority 0
+
+claims
+  backlog-queue                the backlog's queue, q0
+  empty-queue                  a queue no row is in, q-idle, in the same table: the control
+
+summary (search: index searches, reported by PostgreSQL 18 and later)
+----------------------------------------------------------------------------------------------------------------------------------------------
+cell                                       first scan node                    claimed  locked search  sort       hit      read    plan ms    exec ms
+----------------------------------------------------------------------------------------------------------------------------------------------
+due-below-backlog/backlog-queue            Index Scan using jobs_ready on jo…       8       8      2    no       165         0      0.170      0.225
+due-below-backlog/empty-queue              Index Scan using jobs_ready on jo…       0       0      1    no         3         0      0.173      0.049
+due-at-backlog-priority/backlog-queue      Index Scan using jobs_ready on jo…       8       8      1    no       162         0      0.174      0.222
+due-at-backlog-priority/empty-queue        Index Scan using jobs_ready on jo…       0       0      1    no         3         0      0.162      0.052
+backlog-only-two-priorities/backlog-queue  Index Scan using jobs_ready on jo…       0       0      3    no         9         0      0.169      0.053
+backlog-only-two-priorities/empty-queue    Index Scan using jobs_ready on jo…       0       0      1    no         3         0      0.150      0.044
+backlog-only-one-priority/backlog-queue    Index Scan using jobs_ready on jo…       0       0      2    no         6         0      0.176      0.045
+backlog-only-one-priority/empty-queue      Index Scan using jobs_ready on jo…       0       0      1    no         3         0      0.143      0.044
+----------------------------------------------------------------------------------------------------------------------------------------------
+
+notes
+  - Every row is in queue q0. Future rows are state scheduled, dated from the database's now() plus 24 hours; due rows
+    are state available, dated from now() minus 24 hours; each row is a microsecond after the one before it. The
+    second group is spread evenly through the table, as jobs enqueued over time would be.
+  - jobs_ready is keyed (queue, priority, scheduled_at) and holds scheduled rows, so the claim's ordered scan on a
+    queue meets every future-dated row at a lower priority value before any due row at a higher one. scheduled_at <=
+    now() is an index condition on the key's third column, with no condition on the second: it rejects a future row
+    without a heap visit, and on PostgreSQL 17 and earlier it does not bound the scan, which reads every such row's
+    index entry. PostgreSQL 18's skip scan seeks past them instead, one search per priority (the search column).
+  - The claim is the routed one-queue claim the driver sends (LIMIT 8), captured and explained verbatim. empty-queue
+    names a queue no row is in, in the same table: the control for the idle poll.
+  - EXPLAIN (ANALYZE) executes the claim, so every capture ran inside a transaction that was rolled back. The
+    benchmark (BenchmarkClaimBehindFutureBacklog) times hundreds of the same claims.
+
+statements, as captured from postgresDriver.Dequeue, values written in
+======================================================================================================================
+
+--- backlog-queue ---
+WITH claimed AS (
+    SELECT id FROM jobs
+    WHERE state IN ('available', 'retryable', 'scheduled')
+      AND deleted_at IS NULL
+      AND scheduled_at <= COALESCE(NULL::timestamptz, now())
+      AND queue IN ('q0')
+      AND (executor_class = 'loadtest' OR executor_class = '')
+    ORDER BY priority, scheduled_at
+    LIMIT 8
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE jobs
+SET state = 'running', attempt = attempt + 1, leased_until = COALESCE(NULL::timestamptz, now() + 60000000::bigint * interval '1 microsecond'), lease_token = '00000000-0000-7000-8000-000000000000', updated_at = COALESCE(NULL::timestamptz, now())
+FROM claimed
+WHERE jobs.id = claimed.id
+RETURNING jobs.id, jobs.kind, jobs.queue, jobs.args, jobs.attempt, jobs.max_attempts,
+    jobs.timeout_ms, jobs.parent_job_id, jobs.tags, jobs.created_at, jobs.scheduled_at, jobs.metadata
+
+--- empty-queue ---
+WITH claimed AS (
+    SELECT id FROM jobs
+    WHERE state IN ('available', 'retryable', 'scheduled')
+      AND deleted_at IS NULL
+      AND scheduled_at <= COALESCE(NULL::timestamptz, now())
+      AND queue IN ('q-idle')
+      AND (executor_class = 'loadtest' OR executor_class = '')
+    ORDER BY priority, scheduled_at
+    LIMIT 8
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE jobs
+SET state = 'running', attempt = attempt + 1, leased_until = COALESCE(NULL::timestamptz, now() + 60000000::bigint * interval '1 microsecond'), lease_token = '00000000-0000-7000-8000-000000000000', updated_at = COALESCE(NULL::timestamptz, now())
+FROM claimed
+WHERE jobs.id = claimed.id
+RETURNING jobs.id, jobs.kind, jobs.queue, jobs.args, jobs.attempt, jobs.max_attempts,
+    jobs.timeout_ms, jobs.parent_job_id, jobs.tags, jobs.created_at, jobs.scheduled_at, jobs.metadata
+
+plans
+======================================================================================================================
+
+--- due-below-backlog/backlog-queue ---
+Update on jobs  (cost=33.28..100.64 rows=8 width=150) (actual time=0.061..0.172 rows=8.00 loops=1)
+  Buffers: shared hit=165 dirtied=1 written=1
+  CTE claimed
+    ->  Limit  (cost=0.43..32.86 rows=8 width=59) (actual time=0.023..0.034 rows=8.00 loops=1)
+          Buffers: shared hit=28
+          ->  LockRows  (cost=0.43..8967.87 rows=2212 width=59) (actual time=0.022..0.033 rows=8.00 loops=1)
+                Buffers: shared hit=28
+                ->  Index Scan using jobs_ready on jobs jobs_1  (cost=0.43..8945.75 rows=2212 width=59) (actual time=0.020..0.028 rows=8.00 loops=1)
+                      Index Cond: ((queue = 'q0'::text) AND (scheduled_at <= COALESCE(now())))
+                      Filter: ((deleted_at IS NULL) AND (state = ANY ('{available,retryable,scheduled}'::text[])) AND ((executor_class = 'loadtest'::text) OR (executor_class = ''::text)))
+                      Rows Removed by Filter: 6
+                      Index Searches: 2
+                      Buffers: shared hit=20
+  ->  Nested Loop  (cost=0.42..67.78 rows=8 width=150) (actual time=0.033..0.065 rows=8.00 loops=1)
+        Buffers: shared hit=60
+        ->  CTE Scan on claimed  (cost=0.00..0.16 rows=8 width=88) (actual time=0.024..0.038 rows=8.00 loops=1)
+              Storage: Memory  Maximum Storage: 17kB
+              Buffers: shared hit=28
+        ->  Index Scan using jobs_pkey on jobs  (cost=0.42..8.44 rows=1 width=51) (actual time=0.003..0.003 rows=1.00 loops=8)
+              Index Cond: (id = claimed.id)
+              Index Searches: 8
+              Buffers: shared hit=32
+Planning:
+  Buffers: shared hit=19
+Planning Time: 0.170 ms
+Execution Time: 0.225 ms
+
+--- due-below-backlog/empty-queue ---
+Update on jobs  (cost=15.51..23.56 rows=1 width=150) (actual time=0.008..0.008 rows=0.00 loops=1)
+  Buffers: shared hit=3
+  CTE claimed
+    ->  Limit  (cost=0.43..15.09 rows=1 width=59) (actual time=0.007..0.008 rows=0.00 loops=1)
+          Buffers: shared hit=3
+          ->  LockRows  (cost=0.43..15.09 rows=1 width=59) (actual time=0.007..0.007 rows=0.00 loops=1)
+                Buffers: shared hit=3
+                ->  Index Scan using jobs_ready on jobs jobs_1  (cost=0.43..15.08 rows=1 width=59) (actual time=0.007..0.007 rows=0.00 loops=1)
+                      Index Cond: ((queue = 'q-idle'::text) AND (scheduled_at <= COALESCE(now())))
+                      Filter: ((deleted_at IS NULL) AND (state = ANY ('{available,retryable,scheduled}'::text[])) AND ((executor_class = 'loadtest'::text) OR (executor_class = ''::text)))
+                      Index Searches: 1
+                      Buffers: shared hit=3
+  ->  Nested Loop  (cost=0.42..8.47 rows=1 width=150) (actual time=0.008..0.008 rows=0.00 loops=1)
+        Buffers: shared hit=3
+        ->  CTE Scan on claimed  (cost=0.00..0.02 rows=1 width=88) (actual time=0.008..0.008 rows=0.00 loops=1)
+              Storage: Memory  Maximum Storage: 17kB
+              Buffers: shared hit=3
+        ->  Index Scan using jobs_pkey on jobs  (cost=0.42..8.44 rows=1 width=51) (never executed)
+              Index Cond: (id = claimed.id)
+              Index Searches: 0
+Planning:
+  Buffers: shared hit=19
+Planning Time: 0.173 ms
+Execution Time: 0.049 ms
+
+--- due-at-backlog-priority/backlog-queue ---
+Update on jobs  (cost=32.99..100.35 rows=8 width=150) (actual time=0.055..0.153 rows=8.00 loops=1)
+  Buffers: shared hit=162 dirtied=1 written=1
+  CTE claimed
+    ->  Limit  (cost=0.43..32.57 rows=8 width=59) (actual time=0.018..0.030 rows=8.00 loops=1)
+          Buffers: shared hit=25
+          ->  LockRows  (cost=0.43..8818.87 rows=2195 width=59) (actual time=0.018..0.029 rows=8.00 loops=1)
+                Buffers: shared hit=25
+                ->  Index Scan using jobs_ready on jobs jobs_1  (cost=0.43..8796.92 rows=2195 width=59) (actual time=0.015..0.024 rows=8.00 loops=1)
+                      Index Cond: ((queue = 'q0'::text) AND (scheduled_at <= COALESCE(now())))
+                      Filter: ((deleted_at IS NULL) AND (state = ANY ('{available,retryable,scheduled}'::text[])) AND ((executor_class = 'loadtest'::text) OR (executor_class = ''::text)))
+                      Rows Removed by Filter: 6
+                      Index Searches: 1
+                      Buffers: shared hit=17
+  ->  Nested Loop  (cost=0.42..67.78 rows=8 width=150) (actual time=0.028..0.062 rows=8.00 loops=1)
+        Buffers: shared hit=57
+        ->  CTE Scan on claimed  (cost=0.00..0.16 rows=8 width=88) (actual time=0.020..0.034 rows=8.00 loops=1)
+              Storage: Memory  Maximum Storage: 17kB
+              Buffers: shared hit=25
+        ->  Index Scan using jobs_pkey on jobs  (cost=0.42..8.44 rows=1 width=51) (actual time=0.003..0.003 rows=1.00 loops=8)
+              Index Cond: (id = claimed.id)
+              Index Searches: 8
+              Buffers: shared hit=32
+Planning:
+  Buffers: shared hit=19
+Planning Time: 0.174 ms
+Execution Time: 0.222 ms
+
+--- due-at-backlog-priority/empty-queue ---
+Update on jobs  (cost=11.08..19.12 rows=1 width=150) (actual time=0.016..0.017 rows=0.00 loops=1)
+  Buffers: shared hit=3
+  CTE claimed
+    ->  Limit  (cost=0.43..10.65 rows=1 width=59) (actual time=0.015..0.016 rows=0.00 loops=1)
+          Buffers: shared hit=3
+          ->  LockRows  (cost=0.43..10.65 rows=1 width=59) (actual time=0.015..0.015 rows=0.00 loops=1)
+                Buffers: shared hit=3
+                ->  Index Scan using jobs_ready on jobs jobs_1  (cost=0.43..10.64 rows=1 width=59) (actual time=0.015..0.015 rows=0.00 loops=1)
+                      Index Cond: ((queue = 'q-idle'::text) AND (scheduled_at <= COALESCE(now())))
+                      Filter: ((deleted_at IS NULL) AND (state = ANY ('{available,retryable,scheduled}'::text[])) AND ((executor_class = 'loadtest'::text) OR (executor_class = ''::text)))
+                      Index Searches: 1
+                      Buffers: shared hit=3
+  ->  Nested Loop  (cost=0.42..8.47 rows=1 width=150) (actual time=0.016..0.016 rows=0.00 loops=1)
+        Buffers: shared hit=3
+        ->  CTE Scan on claimed  (cost=0.00..0.02 rows=1 width=88) (actual time=0.016..0.016 rows=0.00 loops=1)
+              Storage: Memory  Maximum Storage: 17kB
+              Buffers: shared hit=3
+        ->  Index Scan using jobs_pkey on jobs  (cost=0.42..8.44 rows=1 width=51) (never executed)
+              Index Cond: (id = claimed.id)
+              Index Searches: 0
+Planning:
+  Buffers: shared hit=19
+Planning Time: 0.162 ms
+Execution Time: 0.052 ms
+
+--- backlog-only-two-priorities/backlog-queue ---
+Update on jobs  (cost=36.86..104.21 rows=8 width=150) (actual time=0.020..0.020 rows=0.00 loops=1)
+  Buffers: shared hit=9
+  CTE claimed
+    ->  Limit  (cost=0.43..36.43 rows=8 width=59) (actual time=0.019..0.019 rows=0.00 loops=1)
+          Buffers: shared hit=9
+          ->  LockRows  (cost=0.43..198.44 rows=44 width=59) (actual time=0.019..0.019 rows=0.00 loops=1)
+                Buffers: shared hit=9
+                ->  Index Scan using jobs_ready on jobs jobs_1  (cost=0.43..198.00 rows=44 width=59) (actual time=0.019..0.019 rows=0.00 loops=1)
+                      Index Cond: ((queue = 'q0'::text) AND (scheduled_at <= COALESCE(now())))
+                      Filter: ((deleted_at IS NULL) AND (state = ANY ('{available,retryable,scheduled}'::text[])) AND ((executor_class = 'loadtest'::text) OR (executor_class = ''::text)))
+                      Index Searches: 3
+                      Buffers: shared hit=9
+  ->  Nested Loop  (cost=0.42..67.78 rows=8 width=150) (actual time=0.020..0.020 rows=0.00 loops=1)
+        Buffers: shared hit=9
+        ->  CTE Scan on claimed  (cost=0.00..0.16 rows=8 width=88) (actual time=0.019..0.019 rows=0.00 loops=1)
+              Storage: Memory  Maximum Storage: 17kB
+              Buffers: shared hit=9
+        ->  Index Scan using jobs_pkey on jobs  (cost=0.42..8.44 rows=1 width=51) (never executed)
+              Index Cond: (id = claimed.id)
+              Index Searches: 0
+Planning:
+  Buffers: shared hit=20
+Planning Time: 0.169 ms
+Execution Time: 0.053 ms
+
+--- backlog-only-two-priorities/empty-queue ---
+Update on jobs  (cost=15.51..23.56 rows=1 width=150) (actual time=0.008..0.009 rows=0.00 loops=1)
+  Buffers: shared hit=3
+  CTE claimed
+    ->  Limit  (cost=0.43..15.09 rows=1 width=59) (actual time=0.008..0.008 rows=0.00 loops=1)
+          Buffers: shared hit=3
+          ->  LockRows  (cost=0.43..15.09 rows=1 width=59) (actual time=0.007..0.008 rows=0.00 loops=1)
+                Buffers: shared hit=3
+                ->  Index Scan using jobs_ready on jobs jobs_1  (cost=0.43..15.08 rows=1 width=59) (actual time=0.007..0.007 rows=0.00 loops=1)
+                      Index Cond: ((queue = 'q-idle'::text) AND (scheduled_at <= COALESCE(now())))
+                      Filter: ((deleted_at IS NULL) AND (state = ANY ('{available,retryable,scheduled}'::text[])) AND ((executor_class = 'loadtest'::text) OR (executor_class = ''::text)))
+                      Index Searches: 1
+                      Buffers: shared hit=3
+  ->  Nested Loop  (cost=0.42..8.47 rows=1 width=150) (actual time=0.008..0.008 rows=0.00 loops=1)
+        Buffers: shared hit=3
+        ->  CTE Scan on claimed  (cost=0.00..0.02 rows=1 width=88) (actual time=0.008..0.008 rows=0.00 loops=1)
+              Storage: Memory  Maximum Storage: 17kB
+              Buffers: shared hit=3
+        ->  Index Scan using jobs_pkey on jobs  (cost=0.42..8.44 rows=1 width=51) (never executed)
+              Index Cond: (id = claimed.id)
+              Index Searches: 0
+Planning:
+  Buffers: shared hit=20
+Planning Time: 0.150 ms
+Execution Time: 0.044 ms
+
+--- backlog-only-one-priority/backlog-queue ---
+Update on jobs  (cost=36.05..103.41 rows=8 width=150) (actual time=0.010..0.011 rows=0.00 loops=1)
+  Buffers: shared hit=6
+  CTE claimed
+    ->  Limit  (cost=0.43..35.63 rows=8 width=59) (actual time=0.010..0.010 rows=0.00 loops=1)
+          Buffers: shared hit=6
+          ->  LockRows  (cost=0.43..194.02 rows=44 width=59) (actual time=0.009..0.009 rows=0.00 loops=1)
+                Buffers: shared hit=6
+                ->  Index Scan using jobs_ready on jobs jobs_1  (cost=0.43..193.58 rows=44 width=59) (actual time=0.009..0.009 rows=0.00 loops=1)
+                      Index Cond: ((queue = 'q0'::text) AND (scheduled_at <= COALESCE(now())))
+                      Filter: ((deleted_at IS NULL) AND (state = ANY ('{available,retryable,scheduled}'::text[])) AND ((executor_class = 'loadtest'::text) OR (executor_class = ''::text)))
+                      Index Searches: 2
+                      Buffers: shared hit=6
+  ->  Nested Loop  (cost=0.42..67.78 rows=8 width=150) (actual time=0.010..0.010 rows=0.00 loops=1)
+        Buffers: shared hit=6
+        ->  CTE Scan on claimed  (cost=0.00..0.16 rows=8 width=88) (actual time=0.010..0.010 rows=0.00 loops=1)
+              Storage: Memory  Maximum Storage: 17kB
+              Buffers: shared hit=6
+        ->  Index Scan using jobs_pkey on jobs  (cost=0.42..8.44 rows=1 width=51) (never executed)
+              Index Cond: (id = claimed.id)
+              Index Searches: 0
+Planning:
+  Buffers: shared hit=20
+Planning Time: 0.176 ms
+Execution Time: 0.045 ms
+
+--- backlog-only-one-priority/empty-queue ---
+Update on jobs  (cost=11.08..19.12 rows=1 width=150) (actual time=0.012..0.013 rows=0.00 loops=1)
+  Buffers: shared hit=3
+  CTE claimed
+    ->  Limit  (cost=0.43..10.65 rows=1 width=59) (actual time=0.012..0.012 rows=0.00 loops=1)
+          Buffers: shared hit=3
+          ->  LockRows  (cost=0.43..10.65 rows=1 width=59) (actual time=0.012..0.012 rows=0.00 loops=1)
+                Buffers: shared hit=3
+                ->  Index Scan using jobs_ready on jobs jobs_1  (cost=0.43..10.64 rows=1 width=59) (actual time=0.011..0.012 rows=0.00 loops=1)
+                      Index Cond: ((queue = 'q-idle'::text) AND (scheduled_at <= COALESCE(now())))
+                      Filter: ((deleted_at IS NULL) AND (state = ANY ('{available,retryable,scheduled}'::text[])) AND ((executor_class = 'loadtest'::text) OR (executor_class = ''::text)))
+                      Index Searches: 1
+                      Buffers: shared hit=3
+  ->  Nested Loop  (cost=0.42..8.47 rows=1 width=150) (actual time=0.012..0.012 rows=0.00 loops=1)
+        Buffers: shared hit=3
+        ->  CTE Scan on claimed  (cost=0.00..0.02 rows=1 width=88) (actual time=0.012..0.012 rows=0.00 loops=1)
+              Storage: Memory  Maximum Storage: 17kB
+              Buffers: shared hit=3
+        ->  Index Scan using jobs_pkey on jobs  (cost=0.42..8.44 rows=1 width=51) (never executed)
+              Index Cond: (id = claimed.id)
+              Index Searches: 0
+Planning:
+  Buffers: shared hit=20
+Planning Time: 0.143 ms
+Execution Time: 0.044 ms

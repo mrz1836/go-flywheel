@@ -1,0 +1,33 @@
+ 0:34  1 user, load averages: 4.52 4.25 9.01
+goos: darwin
+goarch: arm64
+pkg: github.com/mrz1836/go-flywheel/loadtest
+cpu: Apple M1 Max
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/shipped-all-10         	     200	   1395833 ns/op	    611583 claim-p50-ns	    927125 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/shipped-all-10         	     200	   1617249 ns/op	    645000 claim-p50-ns	   2386916 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/shipped-all-10         	     200	   1564334 ns/op	    637584 claim-p50-ns	   3165375 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/shipped-all-10         	     200	   1870859 ns/op	    657625 claim-p50-ns	   3430500 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/shipped-all-10         	     200	   1342678 ns/op	    573125 claim-p50-ns	   1904417 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/shipped-one-10         	     200	   1520158 ns/op	    622875 claim-p50-ns	   2733791 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/shipped-one-10         	     200	   1407346 ns/op	    596041 claim-p50-ns	   2405000 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/shipped-one-10         	     200	   1560183 ns/op	    623500 claim-p50-ns	   2299750 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/shipped-one-10         	     200	   1528000 ns/op	    627292 claim-p50-ns	   1490833 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/shipped-one-10         	     200	   1616607 ns/op	    639625 claim-p50-ns	   3082083 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/lateral-strict-10      	     200	   1751318 ns/op	    711333 claim-p50-ns	   2399416 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/lateral-strict-10      	     200	   1584157 ns/op	    706750 claim-p50-ns	   1582166 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/lateral-strict-10      	     200	   2008442 ns/op	    776666 claim-p50-ns	   5211125 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/lateral-strict-10      	     200	   1884820 ns/op	    745583 claim-p50-ns	   4413417 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/lateral-strict-10      	     200	   1866865 ns/op	    728791 claim-p50-ns	   2312875 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/lateral-share-10       	     200	   1712121 ns/op	    701416 claim-p50-ns	   2946125 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/lateral-share-10       	     200	   1708434 ns/op	    689584 claim-p50-ns	   2709917 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/lateral-share-10       	     200	   1648760 ns/op	    682917 claim-p50-ns	   2349334 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/lateral-share-10       	     200	   1505083 ns/op	    660375 claim-p50-ns	   1332917 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/lateral-share-10       	     200	   1830141 ns/op	    699000 claim-p50-ns	   3354916 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/merge-10               	     200	   2479622 ns/op	   1441750 claim-p50-ns	   4723167 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/merge-10               	     200	   2792612 ns/op	   1561375 claim-p50-ns	   4845291 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/merge-10               	     200	   2768111 ns/op	   1554292 claim-p50-ns	   3923417 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/merge-10               	     200	   2716962 ns/op	   1525250 claim-p50-ns	   4429792 claim-p99-ns	         0 rows/claim
+BenchmarkClaimAcrossQueues/queues=10/routed/idle/merge-10               	     200	   2725604 ns/op	   1535542 claim-p50-ns	   3732834 claim-p99-ns	         0 rows/claim
+PASS
+ok  	github.com/mrz1836/go-flywheel/loadtest	24.523s
+ 0:35  1 user, load averages: 4.14 4.19 8.84

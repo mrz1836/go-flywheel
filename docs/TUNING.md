@@ -118,10 +118,18 @@ the claim's shape.
 - **On a single-queue runner an empty poll is a cheap index probe** — 0.012–0.019 ms at a million rows
   — so a short poll interval costs almost nothing and buys lower pickup latency. This is the deployment
   the claim index is built for.
-- **A runner naming more than one queue cannot use the ordered index scan**: its claim (empty or not)
-  falls back to a sequential scan and a sort, 317–583 ms at a million rows. The fix is not a longer poll
-  interval — it is a runner per queue. Splitting the claim is worth turning a 153 ms bitmap-and-sort
-  claim into a 0.18 ms index scan (858×) on a single queue.
+- **A runner naming more than one queue cannot use the ordered index scan** once its queues hold work: its
+  claim scans and sorts every ready job in them, about 0.5 s at a million (115 ms at 100,000), whether it names 2
+  queues or 50. Its empty poll is still a probe. The fix is not a longer poll interval — it is a runner per
+  queue, whose claim stays a 0.2 ms index scan at any depth. That includes the CLI's default runner over
+  `default` and `periodic` once `default` holds a backlog. A claim that kept one runner and walked each queue's
+  index in its place was measured and not adopted: it is fast when busy, but slower than today's claim when
+  idle ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)).
+- **A large future-dated backlog costs a poll nothing on PostgreSQL 18,** whose index skip scan seeks past it.
+  On PostgreSQL 17 (deprecated) every poll of a queue with nothing due reads the claim index entry of every
+  job scheduled ahead in it, as does a claim whose due jobs sit at a higher priority number than the backlog:
+  21–24 ms per million scheduled jobs. There, keep a deep scheduled backlog on a queue of its own, with a
+  longer poll interval, or move to 18.
 - **With wake-ups listening, the poll is a floor, not the pick-up path.** A runner whose hub listens is woken for
   work due now, so an idle poll of seconds costs it nothing in latency ([Wake-ups](#wake-ups)).
 - **When the database is unavailable, consecutive poll failures climb an exponential ladder** from

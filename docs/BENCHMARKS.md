@@ -60,6 +60,14 @@ go run -tags=loadtest ./loadtest/cmd/scenario -jobs 100000 -mix enqueue \
 go run -tags=loadtest ./loadtest/cmd/explain -jobs 1000000 -queues 3 \
   -out docs/benchmarks/claim-plans-1m-after.txt
 
+# Claims across many queues and behind a future-dated backlog: both benchmarks, then one plan per cell.
+go test -tags=loadtest -run '^$' -bench 'BenchmarkClaim(AcrossQueues|BehindFutureBacklog)' \
+  -benchtime 200x -timeout 3h ./loadtest/ > docs/benchmarks/claim-shapes-bench-1m-pg18.txt
+go run -tags=loadtest ./loadtest/cmd/explain -query claim-queues -jobs 1000000 \
+  -out docs/benchmarks/claim-queues-1m-pg18.txt
+go run -tags=loadtest ./loadtest/cmd/explain -query claim-backlog -jobs 1000000 \
+  -out docs/benchmarks/claim-backlog-1m-pg18.txt
+
 # The parent-fairness claim cost: shipped claim vs. the round-robin CTE, at three depths.
 for n in 10000 100000 1000000; do
   go run -tags=loadtest ./loadtest/cmd/explain -query claim-fair -jobs $n \
@@ -467,6 +475,10 @@ flywheel.NewRunner(flywheel.RunnerConfig{Queues: []string{"a", "b", "c"}, /* ...
 flywheel.NewRunner(flywheel.RunnerConfig{Queues: []string{"a"}, /* ... */})
 ```
 
+[Claims across many queues](#claims-across-many-queues-and-behind-a-future-dated-backlog) measures this at 2 to 50
+queues, against claims that keep one runner and walk each queue's index in order, and keeps the recipe: they are
+fast when the queues are busy, and slower than today's claim when they are empty.
+
 **The one residual risk**, stated because it is the mirror image of what sank V2: with the class out of
 the key, a routed claim scans a queue's ready set in priority order and filters by class at the heap, so
 its cost scales as `LIMIT ÷ (fraction of the queue's ready rows the class predicate matches)`. At the
@@ -509,6 +521,224 @@ noise (232 MB against 233 MB).
 That pair predates the claim fix, which shortened `jobs_ready` by a column and narrowed its predicate:
 the same 100k drain now ends with 19.5 MB of `jobs` index rather than 21.9 MB, so the performance
 indexes cost about 2.4 MB less than the figure above.
+
+<br/>
+
+## Claims across many queues, and behind a future-dated backlog
+
+The index comparison left two costs of the claim unmeasured. A claim that names several queues can't walk
+`jobs_ready` in order, and the answer given there, a runner per queue, had never been measured against a claim that
+keeps one runner and walks each queue in order. And `jobs_ready` holds `scheduled` jobs, so a large backlog of
+future-dated work (jobs scheduled ahead, retries waiting out a backoff, snoozed jobs) sits in the claim's index in
+front of due work. Both are measured here at 1,000,000 rows on PostgreSQL 18, with 17 alongside, against three
+per-queue candidates, with the rule that decides between them written down before the first number was taken.
+
+**The outcome: the claim is unchanged, and the recipe stands.** Serve each queue with its own runner. A per-queue
+claim keeps one runner fast while busy, but every candidate makes the idle poll slower, and the rule doesn't trade
+the idle poll away. On PostgreSQL 18 a future-dated backlog costs nothing measurable. On 17 it costs 21–24 ms of
+server time per million future-dated jobs, on every idle poll of their queue, which is one more reason to move off
+17.
+
+### The candidates
+
+Each candidate replaces only the inner select of the claim's CTE. `loadtest/claim_queues.go` splices it into the
+statement `postgresDriver.Dequeue` sends for the same queues, so the `UPDATE`, its `RETURNING` list and every bound
+value are the driver's. Each queue is filtered by the driver's own `WHERE`, with its queue list narrowed to that
+queue, and each queue binds one placeholder, never an array.
+
+| Arm | What it claims with |
+|---|---|
+| `shipped-all` | the driver's claim over every queue: one runner |
+| `shipped-one` | the driver's claim over one queue: each runner of a runner-per-queue layout |
+| `lateral-strict` | `FROM (VALUES ($2), ($3), …) AS q(name) CROSS JOIN LATERAL (… queue = q.name … ORDER BY priority, scheduled_at LIMIT n FOR UPDATE SKIP LOCKED)`, then the first `n` overall: strict priority across the queues, as today |
+| `lateral-share` | the same with each queue limited to ⌈n ÷ queues⌉: an equal share per queue |
+| `merge` | one locked, ordered, `LIMIT n` derived table per queue under `UNION ALL`, then the first `n` overall |
+
+What PostgreSQL accepts shaped `merge`. A locking clause on a `UNION ALL` branch itself is refused (`FOR UPDATE is
+not allowed with UNION/INTERSECT/EXCEPT`), so each branch is a derived table. And PostgreSQL doesn't offer a locked
+subquery's order to a Merge Append: the plan is an `Append` and a sort even with `enable_sort = off`, while the same
+`UNION ALL` without `FOR UPDATE` does merge. So `merge`, like `lateral-strict`, locks up to `n` rows per queue before
+the batch's `LIMIT` applies.
+
+### The rule, written before measuring
+
+On PostgreSQL 18, at 10 queues, routed by executor class, change the claim if `lateral-strict` or `merge` meets all
+of these:
+
+1. **busy:** its p50 is at most 2× `shipped-one`'s;
+2. **idle,** over 10 empty queues: its p50 is at most 1.10× `shipped-all`'s over the same 10;
+3. **one queue untouched:** the one-queue statement stays byte-identical, and its p50 within 10 %;
+4. **contended:** under 4 concurrent claimers it fills the batch as fully as `shipped-all`.
+
+If both pass, take the faster at 50 queues. Change the index, or add a step that promotes due jobs, if a claim behind
+the backlog is more than 10× a claim beside it, or an idle poll on a queue holding only the backlog is more than 10×
+an idle poll on an empty queue. PostgreSQL 17's numbers inform these docs but don't decide.
+
+Condition 2 is there because an idle poll is the claim a deployment sends most: a runner polls whether or not there
+is work ([why the empty poll decided the index](#characterizing-it-the-claim-predicate-at-1000000-rows)).
+
+### Many queues
+
+Each queue count gets a table of its own: 1,000,000 claimable jobs at priorities 100–104, spread round-robin across
+the queues and across four executor classes, so a routed claim matches half of them. A claim's `LIMIT` is 8. Each
+cell is 200 claims after 6 untimed ones, each in a transaction of its own that is rolled back, so every claim sees
+the same table. p50 and p99 are exact over the 200, and every arm runs through the driver's connection path,
+prepared statements included.
+
+**Busy, PostgreSQL 18:** p50 (p99), in ms.
+
+| Queues | `shipped-all` | `shipped-one` | `lateral-strict` | `lateral-share` | `merge` |
+|---|---|---|---|---|---|
+| 2 | 461.7 (544.5) | 0.74 (0.97) | 0.89 (1.72) | 0.88 (1.22) | 0.91 (1.26) |
+| 3 | 512.9 (1,345.2) | 1.81 (5.55) | 3.45 (16.63) | 2.72 (13.91) | 2.99 (16.70) |
+| 10 | 586.3 (911.4) | **0.82** (1.38) | **1.06** (3.66) | 0.98 (1.90) | 1.94 (3.43) |
+| 50 | 475.1 (487.7) | 0.90 (3.41) | 2.08 (4.08) | 1.57 (4.91) | 7.37 (9.59) |
+
+- **One runner over every queue scans and sorts their whole ready set**, at every count: a `Seq Scan` of `jobs` and
+  a sort that spills 35 MB to disk, about 470 ms of server time. With `ClaimAnyClass` it is 70 MB and 881 ms (p50)
+  at 10 queues.
+- **Every per-queue arm is an ordered `jobs_ready` probe per queue**, 1–7 ms up to 50 queues. At 10 queues
+  `lateral-strict` is 1.30× a runner per queue.
+- **Strict priority across queues is paid in row locks.** `lateral-strict` and `merge` lock 8 rows per queue to
+  claim 8: 80 at 10 queues, 400 at 50, which is 2.4 ms of server time at 50 against 0.17 ms for one queue. `merge`
+  also pays to plan: 3.5 ms at 50 queues, against 0.3 ms.
+- The three-queue row ran through a disturbance on the host (p99s of 5–17 ms where the other rows have 1–5).
+  Its plans, captured separately, execute in the same 0.2–0.4 ms as the other counts'.
+
+**Idle, PostgreSQL 18:** p50, in ms.
+
+| Queues | `shipped-all` | `shipped-one` | `lateral-strict` | `lateral-share` | `merge` |
+|---|---|---|---|---|---|
+| 2 | 0.65 | 0.60 | 0.67 | 0.77 | 1.08 |
+| 10 | **0.59** | 0.59 | **0.68** | 0.68 | 1.50 |
+| 50 | 0.90 | 0.77 | 1.00 | 0.99 | 6.21 |
+
+This is where the candidates lose. The shipped claim's `queue IN (…)` over empty queues is one index search, 3
+buffers, at 10 and at 50 queues. A per-queue arm searches once per queue: 30 buffers at 10, 150 at 50. Most of each
+p50 is the round trip to a server in a container; server-side, the idle claim at 10 queues executes in 0.045 ms
+shipped and 0.083 ms for `lateral-strict`. The margin at 10 queues was narrow, so those cells ran five more times,
+200 claims each: `lateral-strict`'s p50 was 1.096–1.27× `shipped-all`'s round by round, 1.14× over the five
+(medians 0.73 and 0.64 ms), `lateral-share`'s 1.08×, and `merge`'s 2.4×.
+
+**Skew, PostgreSQL 18:** one busy queue among empty ones, the busy queue holding 1/Q of the rows. p50 in ms, and the
+jobs each claim of 8 took.
+
+| Queues | `shipped-all` | `lateral-strict` | `lateral-share` | `merge` |
+|---|---|---|---|---|
+| 2 | 312.8, 8 | 2.61, 8 | 2.59, **4** | 2.61, 8 |
+| 10 | 132.7, 8 | 0.98, 8 | 0.80, **1** | 1.67, 8 |
+| 50 | 60.1, 8 | 1.23, 8 | 1.06, **1** | 6.67, 8 |
+
+- **The shipped claim's cost follows the ready jobs of the queues it names,** not the table: 0.5 s for 1,000,000
+  of them, 115 ms of server time for 100,000 (a bitmap scan and a sort), 50 ms for 20,000.
+- **An equal share under-fills by construction:** a runner over 10 queues, one of them busy, claims one job per poll
+  instead of eight. The two-queue cells ran in the same disturbance as the three-queue row; their plans execute in
+  0.2–0.4 ms.
+
+**Contention, PostgreSQL 18:** 4 concurrent claimers at 10 queues, routed, each on its own connection. Every arm
+filled every claim (8.0 jobs). p50: `shipped-all` 516.6 ms, `shipped-one` 1.03, `lateral-strict` 1.33,
+`lateral-share` 1.14 and `merge` 2.34 ms.
+
+**`ClaimAnyClass` at 10 queues, PostgreSQL 18:** busy, `shipped-all` 881.2 ms, `shipped-one` 0.80, `lateral-strict`
+1.10 and `merge` 1.89 ms; idle, 0.63, 0.68, 0.75 and 1.57 ms. The same verdict.
+
+**The rule, applied.** PostgreSQL 18, 10 queues, routed:
+
+| Condition | `lateral-strict` | `merge` |
+|---|---|---|
+| 1. busy ≤ 2× `shipped-one` (0.82 ms) | 1.06 ms, 1.30×: passes | 1.94 ms, 2.37×: fails |
+| 2. idle ≤ 1.10× `shipped-all` (0.59 ms) | 0.68 ms, 1.15×: **fails** | 1.50 ms, 2.54×: fails |
+| 4. contended fill ≥ `shipped-all`'s 8.0 | 8.0: passes | 8.0: passes |
+
+Condition 3 applies only to a change. Neither strict arm passes, so the claim is unchanged. `lateral-share` fails the
+idle condition too (1.15×), and it doesn't keep strict priority.
+
+**On PostgreSQL 17.12** (the same machine, no container): busy at 10 queues, `shipped-all` 550.7 ms, `shipped-one`
+0.56, `lateral-strict` 0.82 and `merge` 1.25 ms; idle, 0.26, 0.17, 0.23 and 0.57 ms. There `lateral-strict` would
+pass every condition, its idle poll at 0.85× `shipped-all`'s. Server-side it still searches the index ten times
+where the shipped claim searches once (0.053 against 0.021 ms executing), so the two servers differ on tens of
+microseconds a poll. The rule was set on 18, the version CI supports.
+
+**What would reopen it.** `lateral-strict` is the shape to revisit. It keeps strict priority and turns a claim over
+many deep queues from half a second into 1–2 ms, at the cost of an idle poll that is 10–15 % slower end to end
+(about 40 µs of server time at 10 queues) and of locking 8 rows per queue. If runners over many queues become the
+common deployment, that trade may be worth taking. Until then a runner per queue is faster than any single-runner
+claim measured here, busy and idle.
+
+### A future-dated backlog
+
+One queue holds 1,000,000 future-dated jobs (`scheduled`, a day ahead) at priority 0, and 10,000 more spread
+through it, in four layouts. Each is claimed with the driver's routed one-queue claim, and an empty queue in the
+same table is the control. p50 (p99) in ms, then the plan's execution time and buffers:
+
+| Layout | PostgreSQL 18 | 18, server | PostgreSQL 17.12 | 17, server |
+|---|---|---|---|---|
+| due jobs at priority 1, behind the backlog | 0.93 (3.69) | 0.23 ms, 165 | **24.79** (26.81) | **24.1 ms, 9,006** |
+| due jobs at priority 0, beside it | 0.99 (1.60) | 0.22 ms, 162 | 0.44 (0.68) | 0.24 ms, 162 |
+| idle: only the backlog, at priorities 0 and 1 | 0.65 (2.08) | 0.05 ms, 9 | **26.23** (30.90) | **23.9 ms, 8,896** |
+| idle: only the backlog, at priority 0 | 0.69 (0.93) | 0.05 ms, 6 | **22.02** (25.76) | **21.1 ms, 4,978** |
+| control: an empty queue | 0.63–0.72 | 0.05 ms, 3 | 0.17–0.21 | 0.014 ms, 3 |
+
+`jobs_ready (queue, priority, scheduled_at)` sorts a queue's future-dated jobs ahead of its due jobs at any higher
+priority number, and the claim's `scheduled_at <= now()` constrains the key's third column with nothing on the
+second. On PostgreSQL 17 the scan reads the index entry of every future-dated job ahead of the first due one, and an
+idle poll reads all of them: 21–24 ms per million. PostgreSQL 18's B-tree skip scan seeks past them, one index
+search per priority (`Index Searches: 2` and `3`), so the backlog costs nothing measurable. When the due jobs share
+the backlog's priority they are the earliest dated in it, and the scan reaches them first on either version.
+
+On 18 the rule doesn't fire: a claim behind the backlog is 0.95× a claim beside it, and the backlog-only idle polls
+are 1.03× and 0.99× the empty queue's. On 17 it would, at 56× and about 125×, but PostgreSQL 17 is deprecated
+([COMPATIBILITY](COMPATIBILITY.md#supported-versions)), so the index stays as it is.
+
+### What this means for a deployment
+
+- **Serve each queue with its own runner.** `NodeConfig.Runners` is a slice, so one process runs several. A runner
+  over several queues scans and sorts all of their ready jobs on every claim; that is cheap while they are shallow
+  and half a second at a million. The CLI's default runtime and the examples serve `default` and `periodic` from
+  one runner, which is fine until `default` holds a backlog: then give each queue its own runner.
+- **For a cap across the fleet, share a `DBLimiter`.** `Concurrency` and `SetQueueConcurrency` cap each runner;
+  a `DBLimiter` given to every runner that serves a queue, under one `Resource`, caps them together, in every
+  process on the database.
+- **On PostgreSQL 17, keep a deep scheduled backlog on a queue of its own,** with a longer `PollInterval` (a job
+  coming due is found by polling either way), **or move to 18.**
+
+### Environment and reproducing
+
+**Environment.** Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3 (arm64); Go 1.27.5. PostgreSQL 18.7
+(`postgres:18-alpine`, aarch64) in Docker Desktop 29.10.2, a VM of 10 CPUs and 7.65 GiB, reached through a published
+port; PostgreSQL 17.12 (Homebrew) on the host. Both at stock settings: `shared_buffers` 160 MB, `work_mem` 4 MB,
+`effective_cache_size` 5 GB, `random_page_cost` 4. The client ran on the host for both, so PostgreSQL 18's
+end-to-end numbers carry a container round trip, about 0.5 ms, that 17's don't: compare arms on one server, and the
+servers only by their plans' times. Nothing else ran on the machine or on either server. PostgreSQL 18 ran first,
+then 17, from one script.
+
+```bash
+export FLYWHEEL_LOADTEST_DATABASE_URL="postgres://localhost:5432/flywheel_test?sslmode=disable"
+
+# Both benchmarks: four queue counts, the backlog layouts, 200 claims per cell.
+go test -tags=loadtest -run '^$' -bench 'BenchmarkClaim(AcrossQueues|BehindFutureBacklog)' \
+  -benchtime 200x -timeout 3h ./loadtest/ > docs/benchmarks/claim-shapes-bench-1m-pg18.txt
+
+# The idle cells at 10 queues, five more times.
+go test -tags=loadtest -run '^$' -bench 'BenchmarkClaimAcrossQueues/queues=10/routed/idle/' \
+  -benchtime 200x -count 5 ./loadtest/ > docs/benchmarks/claim-shapes-idle-confirm-1m-pg18.txt
+
+# One plan per cell: EXPLAIN (ANALYZE, BUFFERS), with the rows locked and the index searches.
+go run -tags=loadtest ./loadtest/cmd/explain -query claim-queues -jobs 1000000 \
+  -out docs/benchmarks/claim-queues-1m-pg18.txt
+go run -tags=loadtest ./loadtest/cmd/explain -query claim-backlog -jobs 1000000 \
+  -out docs/benchmarks/claim-backlog-1m-pg18.txt
+```
+
+The same commands against PostgreSQL 17 wrote the `-pg17` files. Artifacts:
+[`claim-shapes-bench-1m-pg18.txt`](benchmarks/claim-shapes-bench-1m-pg18.txt),
+[`claim-shapes-idle-confirm-1m-pg18.txt`](benchmarks/claim-shapes-idle-confirm-1m-pg18.txt),
+[`claim-queues-1m-pg18.txt`](benchmarks/claim-queues-1m-pg18.txt),
+[`claim-backlog-1m-pg18.txt`](benchmarks/claim-backlog-1m-pg18.txt),
+[`claim-shapes-bench-1m-pg17.txt`](benchmarks/claim-shapes-bench-1m-pg17.txt),
+[`claim-queues-1m-pg17.txt`](benchmarks/claim-queues-1m-pg17.txt) and
+[`claim-backlog-1m-pg17.txt`](benchmarks/claim-backlog-1m-pg17.txt). The plan files were captured after the
+benchmarks, in a separate run, so their times are one execution each.
 
 <br/>
 
