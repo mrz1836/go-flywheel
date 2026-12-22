@@ -218,10 +218,12 @@ as `Observer`, `Middleware` and `InsertHook` are, not through an import.
 ## The operator API's document is generated
 
 `opsapi/openapi.json`, the OpenAPI document the operator API serves, is generated, never edited: from the
-route table in `opsapi/routes.go`, from the types each route returns, and from their godoc in
-`internal/core`. `TestOpenAPIDocumentIsCurrent` holds the committed file to a fresh generation, so a change
-to a route, or to a field, a JSON tag or a field's comment on a type a route returns, fails it until the
-file is regenerated:
+route table in `opsapi/routes.go`, from the types each route returns and each write takes (the request
+types in `opsapi/bodies.go`), and from their godoc in `internal/core` and `opsapi`. A request field with no
+comment of its own is described by the core option it fills, through the twin map in
+`opsapi/openapi_test.go`, so its meaning is written once. `TestOpenAPIDocumentIsCurrent` holds the
+committed file to a fresh generation, so a change to a route, or to a field, a JSON tag or a field's comment
+on a type a route returns or takes, fails it until the file is regenerated:
 
 ```bash
 FLYWHEEL_UPDATE_GOLDEN=1 go test -run TestOpenAPIDocumentIsCurrent ./opsapi/
@@ -231,7 +233,7 @@ Read the diff, and commit it with the change. A renamed JSON tag shows there as 
 is a breaking change to the HTTP API ([`COMPATIBILITY.md`](COMPATIBILITY.md#what-is-covered)).
 
 The package is built only on the standard library and the root package's public API, never `internal/`, so
-every route is a public read and mounting it adds no dependency. `TestPackageImportsOnlyTheStandardLibrary`,
+every route is a public read or control and mounting it adds no dependency. `TestPackageImportsOnlyTheStandardLibrary`,
 in `opsapi`, holds that line.
 
 <br>

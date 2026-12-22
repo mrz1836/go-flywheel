@@ -1081,18 +1081,18 @@ const defaultScopeBatchSize = 1000
 // transaction, so Changed is also the number of entries the call wrote.
 type ScopeResult struct {
 	// Changed is the number of children whose state the operation advanced.
-	Changed int64
+	Changed int64 `json:"changed"`
 	// SkippedTerminal is the number of children left alone because they had already
 	// reached a terminal state — a succeeded child is never clobbered by a batch
 	// cancel. It is counted before the operation runs, so a cancel's own
 	// freshly-cancelled rows are never miscounted as pre-existing terminal ones.
-	SkippedTerminal int64
+	SkippedTerminal int64 `json:"skipped_terminal"`
 	// SkippedRunning is the number of children left in flight. None of the three
 	// operations interrupts a running attempt: it finalizes normally, and the pause
 	// or cancel applies to its next claim. A replay that targets cancelled jobs
 	// also counts here each one whose attempt is still running, which it leaves
 	// cancelled.
-	SkippedRunning int64
+	SkippedRunning int64 `json:"skipped_running"`
 	// SkippedActiveKey is set by a replay alone; the batch controls leave it zero. It
 	// is the number of targeted jobs left terminal because another job held their
 	// UniqueActiveKey live when their batch ran: a job outside the cohort, or one the
@@ -1100,11 +1100,11 @@ type ScopeResult struct {
 	// earlier one. The index allows one live job per key at a time, so of the
 	// targeted jobs in a batch that share a key, the first in id order is the one
 	// replayed.
-	SkippedActiveKey int64
+	SkippedActiveKey int64 `json:"skipped_active_key"`
 	// Batches is the number of transactions that changed rows. A batch that changed
 	// none is not counted: one whose rows a concurrent operation moved first, or a
 	// replay batch whose jobs were all left terminal for their key.
-	Batches int
+	Batches int `json:"batches"`
 }
 
 // ScopeOpts bounds a parent-scoped operation.

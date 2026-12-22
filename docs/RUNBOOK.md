@@ -6,7 +6,9 @@ these procedures rest on, see [`CONTRACT.md`](CONTRACT.md); for sizing the knobs
 
 Every read this runbook names (what is running, a job and its runs, a queue's depth, stats, error groups,
 schedules, nodes, the control history) is also served as JSON over HTTP when your service mounts the
-operator API, behind its own sign-in: see [`INTEGRATING.md`](INTEGRATING.md#the-operator-http-api).
+operator API, behind its own sign-in: see [`INTEGRATING.md`](INTEGRATING.md#the-operator-http-api). With its
+writes turned on, so is every control it names, recorded in the history under the operator who ran it; the
+`curl` lines below assume `$OPS` is the API's base URL and your sign-in is a bearer token in `$TOKEN`.
 
 <br>
 
@@ -435,6 +437,16 @@ preview, err := flywheel.BulkJobs(ctx, db, spec)
 - **`MatchedCapped`** means more jobs matched than `MaxJobs` (10,000 by default). Narrow the filter, a
   tighter window or one kind, rather than raising `MaxJobs` toward its 100,000 ceiling: a smaller
   operation is easier to check and to undo.
+- **Over HTTP** the preview is `POST /v1/bulk/retry/preview`, with the spec as its body and the same
+  answer:
+
+  ```bash
+  curl -sX POST "$OPS/v1/bulk/retry/preview" -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' -d '{
+      "query": {"kinds": ["charge_card"], "states": ["discarded"], "error_classes": ["transient"],
+                "finalized_from": "2026-12-21T09:00:00Z", "finalized_to": "2026-12-21T10:30:00Z"},
+      "retry": {"force": true, "reset_attempts": true, "budget": 3}}'
+  ```
 - **A slow preview** is a filter rare along the id order. A dry run reads every match, and without the
   explorer index for its field (`ExplorerIndexSet`; `jobs_explore_kind` for a kind) it walks the primary key
   to find them: at a million jobs, 1.2 s without the kind index and 0.25 s with it for a 1% kind
@@ -451,11 +463,26 @@ spec.Stagger = 15 * time.Minute     // the cohort arrives over fifteen minutes
 res, err := flywheel.BulkJobs(ctx, db, spec)
 ```
 
+Over HTTP it is `POST /v1/bulk/retry` with the preview's body, a reason, and the pins: `max_jobs` is the
+preview's `matched` (4,210 here), and `max_id` its `resume_after`. An `Idempotency-Key` header becomes the
+operation id:
+
+```bash
+curl -sX POST "$OPS/v1/bulk/retry" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -H "Idempotency-Key: $INCIDENT_ID" -d '{
+    "reason": "replay the payments outage",
+    "query": {"kinds": ["charge_card"], "states": ["discarded"], "error_classes": ["transient"],
+              "finalized_from": "2026-12-21T09:00:00Z", "finalized_to": "2026-12-21T10:30:00Z"},
+    "retry": {"force": true, "reset_attempts": true, "budget": 3},
+    "max_jobs": 4210, "max_id": "<resume_after from the preview>", "stagger": "15m"}'
+```
+
 - **`ErrBulkTooLarge`, nothing changed.** The selection grew since the preview: a job at or below the
   ceiling moved into the filter. Preview again, and apply what the new preview counts.
 - **`ErrBulkTooLarge`, some changed.** The selection grew past `MaxJobs` while the run walked it. The
   batches it committed stay, and `res.ResumeAfter` is where it stopped: preview again with `After` set to
-  it, then apply the rest the same way.
+  it, then apply the rest the same way. Over HTTP both are `400 bulk_too_large`, with the result beside the
+  error: `changed` says which.
 - **Each retried job records the operation.** Its history holds a `retried` entry with `via: bulk` and the
   `operation_id`, under the operator who ran it (`flywheel jobs history <job-id>`; `ListAudit` with
   `Actions: []AuditAction{AuditRetried}` reads them across jobs).
@@ -487,6 +514,10 @@ Its committed batches stay, each with its entries; the batch in flight rolled ba
 - **Any failure returns the same partial result.** A database error or an audit hook's error ends the run
   the same way, `Done` false and `ResumeAfter` the last committed batch's end: fix the cause, then resume.
 - **`Done` true** means the walk reached the end of the selection, and nothing is left to do.
+- **Over HTTP**, a run the server's write timeout cuts short answers `504 timeout` with its `result` beside
+  the error, and a failure answers its own code the same way. Send the same body again with `"after"` set to
+  `result.resume_after`. The server never retries a bulk run itself, and a client that dropped its
+  connection does not stop one: the run went on, and its entries, under its operation id, say how far.
 
 <br>
 
@@ -499,6 +530,13 @@ should wait rather than spend their retries:
 flywheel queues pause mail --reason "provider outage"   # every runner stops claiming it
 flywheel queues                                         # PAUSED yes, with BY and REASON
 flywheel queues resume mail --reason "provider is back"  # claimed again
+```
+
+Over HTTP they are `POST /v1/queues/{queue}/pause` and `/resume`, and `GET /v1/queues`:
+
+```bash
+curl -sX POST "$OPS/v1/queues/mail/pause" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"reason": "provider outage"}'   # 204
 ```
 
 In code they are `PauseQueue`, `ResumeQueue`, and `ListQueues`. Each pause and resume records who ran it

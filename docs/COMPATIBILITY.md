@@ -33,9 +33,11 @@ itself to more than that, as set out below.
   documentation states.
 - **The columns [the data contract](INTEGRATING.md#tables-and-columns) lists as stable** for direct SQL.
 - **The CLI's commands, flags and config keys,** and the field names of its `--json` output.
-- **The operator API's `/v1`:** its routes, their actions and query parameters, its error codes, and the
-  field names of its responses, which are the JSON tags of the read types it serves. Within `/v1` they
-  change only by addition; renaming a read type's JSON tag is a breaking change to it.
+- **The operator API's `/v1`:** its routes and their methods, their actions, query parameters and request
+  body field names, its error codes, the success status of each write, and the field names of its
+  responses, which are the JSON tags of the types it serves. Within `/v1` they change only by addition;
+  renaming a served type's JSON tag, or a body field, is a breaking change to it. A body field the server
+  does not know is refused, so a client sends a new field only to a server that lists it.
 - **Metric names and their labels:** the Prometheus names in `observers`, and the OpenTelemetry instrument
   names and attribute keys in `flywheelotel`.
 - **The [`jobs:` and `flywheel:` prefixes](CONVENTIONS.md#error-and-log-prefixes-jobs-and-flywheel)** of

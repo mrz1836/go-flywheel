@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -160,8 +161,10 @@ func TestUnauthenticatedIs401ForbiddenIs403(t *testing.T) {
 	}
 }
 
-// TestAnActorWithoutATypeIs500 proves an actor whose Type is not an ActorType is
-// the host's bug: a 500, reported, with no statement run.
+// TestAnActorWithoutATypeIs500 proves an actor the history could not record,
+// one whose Type is not an ActorType or whose Source is over
+// MaxActorSourceBytes, is the host's bug: a 500, reported, with no statement
+// run, on a read and on a write alike.
 func TestAnActorWithoutATypeIs500(t *testing.T) {
 	t.Parallel()
 	db := stmthook.Wrap(flywheeltest.NewDB(t))
@@ -170,15 +173,99 @@ func TestAnActorWithoutATypeIs500(t *testing.T) {
 		statements++
 		return nil
 	}})
-	for _, actor := range []flywheel.Actor{{}, {Type: "robot", ID: "r2"}} {
+	for _, actor := range []flywheel.Actor{
+		{},
+		{Type: "robot", ID: "r2"},
+		{Type: flywheel.ActorUser, ID: "operator", Source: strings.Repeat("s", flywheel.MaxActorSourceBytes+1)},
+	} {
 		var reported errorRecorder
-		h := mustNew(t, Config{DB: db, OnError: reported.onError, Authorize: func(*http.Request, Action, Target) (flywheel.Actor, error) {
+		h := mustNew(t, Config{DB: db, Writes: true, OnError: reported.onError, Authorize: func(*http.Request, Action, Target) (flywheel.Actor, error) {
 			return actor, nil
 		}})
 		rec := get(t, h, "/v1/jobs/active")
 		assert.Equal(t, http.StatusInternalServerError, rec.Code, "%+v", actor)
 		assert.Equal(t, "internal", decodeError(t, rec).Error.Code)
-		assert.Equal(t, 1, reported.count(), "%+v", actor)
+		rec = send(t, h, http.MethodPost, "/v1/queues/emails/pause", `{"reason":"r"}`)
+		assert.Equal(t, http.StatusInternalServerError, rec.Code, "a write: %+v", actor)
+		assert.Equal(t, 2, reported.count(), "%+v", actor)
 	}
 	assert.Zero(t, statements)
+}
+
+// TestAuthorizeSeesEachWritesActionAndTarget pins each write route's action,
+// and the target Authorize sees before anything is checked: what the path
+// names, and the kinds and queues the body names, read leniently from it. The
+// body is readable in Authorize too, so a host can verify a signature over it.
+func TestAuthorizeSeesEachWritesActionAndTarget(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		method, target, body string
+		action               Action
+		want                 Target
+	}{
+		{http.MethodPost, "/v1/jobs/j1/retry", `{}`, ActionJobsRetry, Target{JobID: "j1"}},
+		{http.MethodPost, "/v1/jobs/j1/retry-running", `{}`, ActionJobsRetryRunning, Target{JobID: "j1"}},
+		{http.MethodPost, "/v1/jobs/j1/cancel", `{}`, ActionJobsCancel, Target{JobID: "j1"}},
+		{http.MethodPost, "/v1/jobs/j1/pause", `{}`, ActionJobsPause, Target{JobID: "j1"}},
+		{http.MethodPost, "/v1/jobs/j1/resume", `{}`, ActionJobsResume, Target{JobID: "j1"}},
+		{http.MethodPost, "/v1/jobs/j1/reschedule", `{}`, ActionJobsReschedule, Target{JobID: "j1"}},
+		{http.MethodPut, "/v1/jobs/j1/priority", `{}`, ActionJobsReprioritize, Target{JobID: "j1"}},
+		{http.MethodDelete, "/v1/jobs/j1", `{}`, ActionJobsDelete, Target{JobID: "j1"}},
+		{http.MethodPost, "/v1/jobs/p1/children/pause", `{}`, ActionChildrenPause, Target{JobID: "p1"}},
+		{http.MethodPost, "/v1/jobs/p1/children/resume", `{}`, ActionChildrenResume, Target{JobID: "p1"}},
+		{http.MethodPost, "/v1/jobs/p1/children/cancel", `{}`, ActionChildrenCancel, Target{JobID: "p1"}},
+		{http.MethodPost, "/v1/jobs/p1/children/replay", `{"kinds":["email.send"]}`, ActionChildrenReplay, Target{JobID: "p1", Kinds: []string{"email.send"}}},
+		{http.MethodPost, "/v1/jobs/p1/children/replay/preview", `{"kinds":["a","b"]}`, ActionReplayPreview, Target{JobID: "p1", Kinds: []string{"a", "b"}}},
+		{http.MethodPost, "/v1/replay", `{"kinds":["email.send"],"unknown":1}`, ActionReplayApply, Target{Kinds: []string{"email.send"}}},
+		{http.MethodPost, "/v1/replay/preview", `{"kinds":["email.send"]}`, ActionReplayPreview, Target{Kinds: []string{"email.send"}}},
+		{http.MethodPost, "/v1/bulk/cancel", `{"query":{"kinds":["email.send"],"queues":["emails"]}}`, ActionBulkCancel, Target{Kinds: []string{"email.send"}, Queues: []string{"emails"}}},
+		{http.MethodPost, "/v1/bulk/retry", `{"query":{"kinds":["Not A Kind"]}}`, ActionBulkRetry, Target{Kinds: []string{"Not A Kind"}}},
+		{http.MethodPost, "/v1/bulk/delete", `{"ids":["j1"]}`, ActionBulkDelete, Target{}},
+		{http.MethodPost, "/v1/bulk/reschedule", `{"query":{"queues":["emails"]}}`, ActionBulkReschedule, Target{Queues: []string{"emails"}}},
+		{http.MethodPost, "/v1/bulk/pause", `{"query":{"kinds":"not a list"}}`, ActionBulkPause, Target{}},
+		{http.MethodPost, "/v1/bulk/resume", `not json`, ActionBulkResume, Target{}},
+		{http.MethodPost, "/v1/bulk/cancel/preview", `{"query":{"queues":["emails"]}}`, ActionBulkPreview, Target{Queues: []string{"emails"}}},
+		{http.MethodPost, "/v1/bulk/retry/preview", `{}`, ActionBulkPreview, Target{}},
+		{http.MethodPost, "/v1/bulk/delete/preview", `{}`, ActionBulkPreview, Target{}},
+		{http.MethodPost, "/v1/bulk/reschedule/preview", `{}`, ActionBulkPreview, Target{}},
+		{http.MethodPost, "/v1/bulk/pause/preview", `{}`, ActionBulkPreview, Target{}},
+		{http.MethodPost, "/v1/bulk/resume/preview", `{}`, ActionBulkPreview, Target{}},
+		{http.MethodPost, "/v1/queues/emails%2Fbulk/pause", `{}`, ActionQueuesPause, Target{Queues: []string{"emails/bulk"}}},
+		{http.MethodPost, "/v1/queues/emails/resume", `{}`, ActionQueuesResume, Target{Queues: []string{"emails"}}},
+		{http.MethodPut, "/v1/queues/emails/concurrency", `{}`, ActionQueuesSetConcurrency, Target{Queues: []string{"emails"}}},
+		{http.MethodPost, "/v1/periodics/nightly-report/pause", `{}`, ActionPeriodicsPause, Target{Slug: "nightly-report"}},
+		{http.MethodPost, "/v1/periodics/nightly-report/resume", `{}`, ActionPeriodicsResume, Target{Slug: "nightly-report"}},
+		{http.MethodPost, "/v1/periodics/nightly-report/trigger", `{}`, ActionPeriodicsTrigger, Target{Slug: "nightly-report"}},
+		{http.MethodPost, "/v1/periodics/nightly-report/skip-missed", `{}`, ActionPeriodicsSkipMissed, Target{Slug: "nightly-report"}},
+		{http.MethodPut, "/v1/limiters/smtp/budget", `{}`, ActionLimitersSetBudget, Target{Resource: "smtp"}},
+		{http.MethodPost, "/v1/nodes/n1/drain", `{}`, ActionNodesDrain, Target{NodeID: "n1"}},
+	}
+	require.Len(t, cases, len(writeRoutes()), "a case per write route")
+
+	type seen struct {
+		action Action
+		target Target
+		body   string
+	}
+	var calls []seen
+	db := flywheeltest.NewDB(t)
+	h := writesOn(t, Config{DB: db, Authorize: func(r *http.Request, act Action, tg Target) (flywheel.Actor, error) {
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		calls = append(calls, seen{act, tg, string(body)})
+		return flywheel.Actor{}, ErrUnauthenticated
+	}})
+	covered := map[string]bool{}
+	for _, c := range cases {
+		calls = nil
+		rec := send(t, h, c.method, c.target, c.body)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, c.target)
+		require.Len(t, calls, 1, "%s: Authorize runs once", c.target)
+		assert.Equal(t, c.action, calls[0].action, c.target)
+		assert.Equal(t, c.want, calls[0].target, c.target)
+		assert.Equal(t, c.body, calls[0].body, "%s: Authorize reads the body as sent", c.target)
+		assert.False(t, c.action.IsRead(), c.target)
+		covered[c.method+" "+c.target] = true
+	}
+	assert.Len(t, covered, len(cases), "every case names its own route")
 }

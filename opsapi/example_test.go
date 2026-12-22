@@ -1,6 +1,7 @@
 package opsapi_test
 
 import (
+	"context"
 	"crypto/subtle"
 	"database/sql"
 	"fmt"
@@ -58,4 +59,54 @@ func ExampleNew() {
 	// Output:
 	// 401 {"error":{"code":"unauthenticated","message":"authentication required"}}
 	// 200 []
+}
+
+// ExampleNew_writes turns the writes on, and cancels a job over HTTP with a
+// reason. The history records who cancelled it, and why. A real host's
+// Authorize decides each write by its action: here the one operator may run
+// any of them.
+func ExampleNew_writes() {
+	sqlDB, err := sql.Open("sqlite", "file:opsapi-example-writes?mode=memory&cache=shared")
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+	db := flywheel.WrapSQL(sqlDB)
+	if err = flywheel.Migrate(db); err != nil {
+		panic(err)
+	}
+	ctx := context.Background()
+	id, err := flywheel.Enqueue(ctx, flywheel.NewClient(db), "email.send", []byte(`{"to":"a@example.com"}`), flywheel.InsertOpts{})
+	if err != nil {
+		panic(err)
+	}
+
+	api, err := opsapi.New(opsapi.Config{
+		DB:     db,
+		Writes: true,
+		Authorize: func(*http.Request, opsapi.Action, opsapi.Target) (flywheel.Actor, error) {
+			return flywheel.Actor{Type: flywheel.ActorUser, ID: "alice"}, nil
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/jobs/"+id+"/cancel",
+		strings.NewReader(`{"reason":"the customer asked us to stop"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, req)
+	fmt.Println(rec.Code)
+
+	page, err := flywheel.ListAudit(ctx, db, flywheel.ListAuditParams{TargetType: flywheel.AuditTargetJob, TargetID: id})
+	if err != nil {
+		panic(err)
+	}
+	for _, e := range page.Entries {
+		fmt.Printf("%s by %s %s, via %s: %s\n", e.Action, e.Actor.Type, e.Actor.ID, e.Actor.Source, e.Actor.Reason)
+	}
+	// Output:
+	// 204
+	// cancelled by user alice, via api: the customer asked us to stop
 }

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -44,8 +46,11 @@ type param struct {
 // readFunc runs a route's read on db.
 type readFunc func(ctx context.Context, db flywheel.Executor) (any, error)
 
-// route is one operation of the API.
+// route is one operation of the API: a read, served on GET and HEAD, or a
+// write, served on its one method.
 type route struct {
+	// method is a write's method, POST, PUT or DELETE; empty for a read.
+	method string
 	// path is the route's pattern below the base path.
 	path string
 	// action is what Authorize is asked to allow.
@@ -71,6 +76,41 @@ type route struct {
 	local bool
 	// serve reads the request's parameters through c and returns the read.
 	serve func(c *call) readFunc
+
+	// The fields below are a write's.
+
+	// body is a value of the write's request type, which its body is decoded
+	// into, strictly.
+	body any
+	// status is the write's success: 204, or 200 with its result.
+	status int
+	// enable reports whether the write is on beyond Config.Writes; nil when
+	// Writes alone decides.
+	enable func(cfg *Config) bool
+	// changes marks a write that changes state, so its reason is required
+	// unless Config.ReasonOptional; a preview changes nothing.
+	changes bool
+	// conflict are the codes the write answers with 409.
+	conflict []string
+	// peek fills t from the body, leniently, with what Authorize scopes by: the
+	// kinds and queues it names. Nil when it names none.
+	peek func(body []byte, t *Target)
+	// description, when set, is the document's description of the route in
+	// place of fn's godoc.
+	description string
+	// write runs the write's control.
+	write writeFunc
+}
+
+// isWrite reports whether rt is a write.
+func (rt *route) isWrite() bool { return rt.method != "" }
+
+// methods are the methods rt serves.
+func (rt *route) methods() []string {
+	if rt.isWrite() {
+		return []string{rt.method}
+	}
+	return []string{http.MethodGet, http.MethodHead}
 }
 
 // jobFilters are the parameters of a job query's filter, shared by the list
@@ -628,4 +668,307 @@ func retentionStatus(ctx context.Context, db flywheel.Executor, maxAge time.Dura
 		return nil, fmt.Errorf("opsapi: Config.RetentionRules: %s", ve.Error())
 	}
 	return rows, err
+}
+
+// writeRoutes returns the API's write routes. Each runs one control of the
+// root package on Config.DB, with the JSON body of its own request type; a
+// preview runs a dry run and changes nothing.
+func writeRoutes() []route {
+	jobConflicts := []string{codeJobRunning, codeJobTerminal}
+	rts := []route{
+		{
+			method: http.MethodPost, path: "/v1/jobs/{id}/retry", action: ActionJobsRetry, op: "retryJob", fn: "RetryJobWithOptions",
+			summary: "Retry one job",
+			description: "Returns the job to available, so a runner claims it again: a waiting job (available, retryable, " +
+				"scheduled or paused), and with force a finished one too, a succeeded one included. A running job is refused, " +
+				"and with force so is a cancelled one whose attempt is still running; /retry-running re-queues those. " +
+				"reset_attempts restores the job's retry budget, and delay defers the re-run. Under force, a finished job " +
+				"whose unique key a newer live job holds stays as it is, and the answer names that job.",
+			body: retryRequest{}, status: http.StatusNoContent, changes: true,
+			notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobTerminal, codeAlreadyEnqueued},
+			write: writer(func(ctx context.Context, in *writeIn, b *retryRequest) (any, error) {
+				return nil, flywheel.RetryJobWithOptions(ctx, in.db, in.path("id"), b.opts())
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/jobs/{id}/retry-running", action: ActionJobsRetryRunning, op: "retryRunningJob",
+			fn: "RetryJobWithOptions", summary: "Re-queue one job whose attempt is still running",
+			description: "Re-queues the job as a retry does, and a job whose attempt is still running too: a running job, " +
+				"or with force a cancelled one whose attempt has not returned. That attempt is not stopped: its claim is " +
+				"cleared, its result is discarded when it returns, and a runner may claim the job again while it still runs, " +
+				"so the job's work may run twice at the same time. Use it when the attempt's process is known to be gone. " +
+				"The server turns this route on separately from the other writes.",
+			body: retryRequest{}, status: http.StatusNoContent, changes: true,
+			enable:   func(cfg *Config) bool { return cfg.AllowRunningRetry },
+			notFound: []string{codeJobNotFound}, conflict: []string{codeJobTerminal, codeAlreadyEnqueued},
+			write: writer(func(ctx context.Context, in *writeIn, b *retryRequest) (any, error) {
+				opts := b.opts()
+				opts.AllowRunning = true
+				return nil, flywheel.RetryJobWithOptions(ctx, in.db, in.path("id"), opts)
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/jobs/{id}/cancel", action: ActionJobsCancel, op: "cancelJob", fn: "CancelJob",
+			summary: "Cancel one job", body: reasonRequest{}, status: http.StatusNoContent, changes: true,
+			notFound: []string{codeJobNotFound}, conflict: []string{codeJobTerminal},
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				return nil, flywheel.CancelJob(ctx, in.db, in.path("id"))
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/jobs/{id}/pause", action: ActionJobsPause, op: "pauseJob", fn: "PauseJob",
+			summary: "Pause one waiting job", body: reasonRequest{}, status: http.StatusNoContent, changes: true,
+			notFound: []string{codeJobNotFound}, conflict: jobConflicts,
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				return nil, flywheel.PauseJob(ctx, in.db, in.path("id"))
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/jobs/{id}/resume", action: ActionJobsResume, op: "resumeJob", fn: "ResumeJob",
+			summary: "Resume one paused job", body: reasonRequest{}, status: http.StatusNoContent, changes: true,
+			notFound: []string{codeJobNotFound}, conflict: jobConflicts,
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				return nil, flywheel.ResumeJob(ctx, in.db, in.path("id"))
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/jobs/{id}/reschedule", action: ActionJobsReschedule, op: "rescheduleJob",
+			fn: "RescheduleJob", summary: "Move one waiting job to another time", body: rescheduleRequest{},
+			status: http.StatusNoContent, changes: true, notFound: []string{codeJobNotFound}, conflict: jobConflicts,
+			write: writer(func(ctx context.Context, in *writeIn, b *rescheduleRequest) (any, error) {
+				return nil, flywheel.RescheduleJob(ctx, in.db, in.path("id"), b.At)
+			}),
+		},
+		{
+			method: http.MethodPut, path: "/v1/jobs/{id}/priority", action: ActionJobsReprioritize, op: "setJobPriority",
+			fn: "SetJobPriority", summary: "Give one waiting job another priority", body: priorityRequest{},
+			status: http.StatusNoContent, changes: true, notFound: []string{codeJobNotFound}, conflict: jobConflicts,
+			write: writer(func(ctx context.Context, in *writeIn, b *priorityRequest) (any, error) {
+				return nil, flywheel.SetJobPriority(ctx, in.db, in.path("id"), b.Priority)
+			}),
+		},
+		{
+			method: http.MethodDelete, path: "/v1/jobs/{id}", action: ActionJobsDelete, op: "deleteJob", fn: "DeleteJob",
+			summary: "Delete one finished job, with its runs", body: reasonRequest{}, status: http.StatusNoContent,
+			changes: true, notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobNotTerminal},
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				return nil, flywheel.DeleteJob(ctx, in.db, in.path("id"))
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/jobs/{id}/children/pause", action: ActionChildrenPause, op: "pauseByParent",
+			fn: "PauseByParent", summary: "Pause a parent's waiting children", body: scopeRequest{},
+			status: http.StatusOK, changes: true, result: flywheel.ScopeResult{},
+			write: writer(func(ctx context.Context, in *writeIn, b *scopeRequest) (any, error) {
+				return flywheel.PauseByParent(ctx, in.db, in.path("id"), flywheel.ScopeOpts{BatchSize: b.BatchSize})
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/jobs/{id}/children/resume", action: ActionChildrenResume, op: "resumeByParent",
+			fn: "ResumeByParent", summary: "Resume a parent's paused children", body: scopeRequest{},
+			status: http.StatusOK, changes: true, result: flywheel.ScopeResult{},
+			write: writer(func(ctx context.Context, in *writeIn, b *scopeRequest) (any, error) {
+				return flywheel.ResumeByParent(ctx, in.db, in.path("id"), flywheel.ScopeOpts{BatchSize: b.BatchSize})
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/jobs/{id}/children/cancel", action: ActionChildrenCancel, op: "cancelByParent",
+			fn: "CancelByParent", summary: "Cancel a parent's children that have not finished", body: scopeRequest{},
+			status: http.StatusOK, changes: true, result: flywheel.ScopeResult{},
+			write: writer(func(ctx context.Context, in *writeIn, b *scopeRequest) (any, error) {
+				return flywheel.CancelByParent(ctx, in.db, in.path("id"), flywheel.ScopeOpts{BatchSize: b.BatchSize})
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/jobs/{id}/children/replay", action: ActionChildrenReplay, op: "replayByParent",
+			fn: "ReplayByParent", summary: "Return a parent's finished children to available", body: replayRequest{},
+			status: http.StatusOK, changes: true, result: flywheel.ScopeResult{}, conflict: []string{codeJobTerminal},
+			peek: peekKinds,
+			write: writer(func(ctx context.Context, in *writeIn, b *replayRequest) (any, error) {
+				return flywheel.ReplayByParent(ctx, in.db, in.path("id"), b.opts())
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/jobs/{id}/children/replay/preview", action: ActionReplayPreview,
+			op: "previewReplayByParent", fn: "BulkJobs", summary: "Report what a replay of a parent's children would change",
+			description: replayPreviewDoc, body: replayRequest{}, status: http.StatusOK, result: flywheel.BulkResult{},
+			conflict: []string{codeJobTerminal}, peek: peekKinds,
+			write: writer(func(ctx context.Context, in *writeIn, b *replayRequest) (any, error) {
+				return previewReplay(ctx, in.db, in.path("id"), b)
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/replay", action: ActionReplayApply, op: "replay", fn: "Replay",
+			summary: "Return the finished jobs of some kinds, or of a failure window, to available", body: replayRequest{},
+			status: http.StatusOK, changes: true, result: flywheel.ScopeResult{},
+			badRequest: []string{codeReplayUnbounded}, conflict: []string{codeJobTerminal}, peek: peekKinds,
+			write: writer(func(ctx context.Context, in *writeIn, b *replayRequest) (any, error) {
+				return flywheel.Replay(ctx, in.db, b.opts())
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/replay/preview", action: ActionReplayPreview, op: "previewReplay", fn: "BulkJobs",
+			summary: "Report what a replay would change", description: replayPreviewDoc, body: replayRequest{},
+			status: http.StatusOK, result: flywheel.BulkResult{},
+			badRequest: []string{codeReplayUnbounded}, conflict: []string{codeJobTerminal}, peek: peekKinds,
+			write: writer(func(ctx context.Context, in *writeIn, b *replayRequest) (any, error) {
+				return previewReplay(ctx, in.db, "", b)
+			}),
+		},
+	}
+	rts = append(rts, bulkRoutes()...)
+	return append(rts, []route{
+		{
+			method: http.MethodPost, path: "/v1/queues/{queue}/pause", action: ActionQueuesPause, op: "pauseQueue",
+			fn: "PauseQueue", summary: "Pause a queue for every runner", body: reasonRequest{},
+			status: http.StatusNoContent, changes: true,
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				return nil, flywheel.PauseQueue(ctx, in.db, in.path("queue"))
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/queues/{queue}/resume", action: ActionQueuesResume, op: "resumeQueue",
+			fn: "ResumeQueue", summary: "Resume a paused queue", body: reasonRequest{},
+			status: http.StatusNoContent, changes: true,
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				return nil, flywheel.ResumeQueue(ctx, in.db, in.path("queue"))
+			}),
+		},
+		{
+			method: http.MethodPut, path: "/v1/queues/{queue}/concurrency", action: ActionQueuesSetConcurrency,
+			op: "setQueueConcurrency", fn: "SetQueueConcurrency", summary: "Set or clear a queue's concurrency cap",
+			body: concurrencyRequest{}, status: http.StatusNoContent, changes: true,
+			write: writer(func(ctx context.Context, in *writeIn, b *concurrencyRequest) (any, error) {
+				return nil, flywheel.SetQueueConcurrency(ctx, in.db, in.path("queue"), b.MaxConcurrency)
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/periodics/{slug}/pause", action: ActionPeriodicsPause, op: "pausePeriodic",
+			fn: "PausePeriodic", summary: "Pause a schedule", body: reasonRequest{}, status: http.StatusNoContent,
+			changes: true, notFound: []string{codePeriodicNotFound},
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				return nil, flywheel.PausePeriodic(ctx, in.db, in.path("slug"))
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/periodics/{slug}/resume", action: ActionPeriodicsResume, op: "resumePeriodic",
+			fn: "ResumePeriodic", summary: "Resume a paused schedule", body: reasonRequest{}, status: http.StatusNoContent,
+			changes: true, notFound: []string{codePeriodicNotFound},
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				return nil, flywheel.ResumePeriodic(ctx, in.db, in.path("slug"))
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/periodics/{slug}/trigger", action: ActionPeriodicsTrigger, op: "triggerPeriodic",
+			fn: "TriggerPeriodic", summary: "Run a schedule now, enqueueing one job (a repeat enqueues another)",
+			body: reasonRequest{}, status: http.StatusOK, changes: true, result: triggerResult{},
+			enable:   func(cfg *Config) bool { return cfg.Client != nil },
+			notFound: []string{codePeriodicNotFound}, conflict: []string{codeAlreadyEnqueued},
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				id, err := flywheel.TriggerPeriodic(ctx, in.cfg.Client, in.path("slug"))
+				if err != nil {
+					return nil, err
+				}
+				return triggerResult{JobID: id}, nil
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/periodics/{slug}/skip-missed", action: ActionPeriodicsSkipMissed,
+			op: "skipMissedFires", fn: "SkipMissedFires", summary: "Move a schedule's next fire past the fires it missed",
+			body: reasonRequest{}, status: http.StatusOK, changes: true, result: skipMissedResult{},
+			notFound: []string{codePeriodicNotFound},
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				next, err := flywheel.SkipMissedFires(ctx, in.db, in.path("slug"))
+				if err != nil {
+					return nil, err
+				}
+				return skipMissedResult{NextFireAt: next.UTC()}, nil
+			}),
+		},
+		{
+			method: http.MethodPut, path: "/v1/limiters/{resource}/budget", action: ActionLimitersSetBudget,
+			op: "setLimiterBudget", fn: "SetLimiterBudget", summary: "Set or clear a shared limiter's overrides",
+			body: budgetRequest{}, status: http.StatusNoContent, changes: true,
+			write: writer(func(ctx context.Context, in *writeIn, b *budgetRequest) (any, error) {
+				return nil, flywheel.SetLimiterBudget(ctx, in.db, in.path("resource"), b.budget())
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/nodes/{node}/drain", action: ActionNodesDrain, op: "requestDrain",
+			fn: "RequestDrain", summary: "Ask a node to stop taking work", body: reasonRequest{},
+			status: http.StatusNoContent, changes: true, notFound: []string{codeNodeNotFound},
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				return nil, flywheel.RequestDrain(ctx, in.db, in.path("node"))
+			}),
+		},
+	}...)
+}
+
+// replayPreviewDoc describes the replay previews.
+const replayPreviewDoc = "Reports what the replay with this body would change, and changes nothing: a dry run of BulkJobs " +
+	"over the same jobs, as a forced retry of the states the replay targets (discarded when none are named), " +
+	"of its kinds, of the jobs finalized at or after failed_since, and under a parent of its children. It refuses " +
+	"what the replay refuses, as the replay does. Its changed is how many jobs the replay would return to " +
+	"available, counted up to 100,000."
+
+// bulkApplyDoc describes the bulk actions.
+const bulkApplyDoc = "Runs the action on every job the body selects, by query or by ids, in batches of batch_size jobs, " +
+	"a transaction each, and returns what it did. It changes each job as the single-job control of the same name " +
+	"does, from the same states, and leaves every other job as it is, counted by reason in skipped; no action " +
+	"changes a running job. A selection of more than max_jobs (10,000 when absent, at most 100,000) changes nothing " +
+	"and answers bulk_too_large. A run cut short, by the write timeout or a failure, keeps the batches it " +
+	"committed and answers with its result beside the error: pass result.resume_after as after to continue it " +
+	"without repeating a job. Preview it first, with the same body, at this path's /preview."
+
+// bulkPreviewDoc describes the bulk previews.
+const bulkPreviewDoc = "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with " +
+	"DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns " +
+	"the newest id it matched as resume_after. Pass that as max_id, and matched as max_jobs, and the apply acts " +
+	"on at most the jobs the preview saw."
+
+// bulkRoutes are the bulk actions, a route each, and each one's preview.
+func bulkRoutes() []route {
+	var out []route
+	for _, b := range []struct {
+		name    string
+		action  flywheel.BulkAction
+		act     Action
+		summary string
+	}{
+		{"cancel", flywheel.BulkCancel, ActionBulkCancel, "Cancel every job a filter selects"},
+		{"retry", flywheel.BulkRetry, ActionBulkRetry, "Retry every job a filter selects"},
+		{"delete", flywheel.BulkDelete, ActionBulkDelete, "Delete every finished job a filter selects"},
+		{"reschedule", flywheel.BulkReschedule, ActionBulkReschedule, "Move every waiting job a filter selects to another time"},
+		{"pause", flywheel.BulkPause, ActionBulkPause, "Pause every waiting job a filter selects"},
+		{"resume", flywheel.BulkResume, ActionBulkResume, "Resume every paused job a filter selects"},
+	} {
+		title := strings.ToUpper(b.name[:1]) + b.name[1:]
+		badRequest := []string{codeBulkTooLarge, codeBulkUnbounded, codeUnsupported}
+		action := b.action
+		out = append(out, route{
+			method: http.MethodPost, path: "/v1/bulk/" + b.name, action: b.act, op: "bulk" + title, fn: "BulkJobs",
+			summary: b.summary, description: bulkApplyDoc, body: bulkRequest{}, status: http.StatusOK, changes: true,
+			result:     flywheel.BulkResult{},
+			badRequest: badRequest, peek: peekQuery,
+			write: writer(func(ctx context.Context, in *writeIn, req *bulkRequest) (any, error) {
+				spec := req.spec(action, false)
+				if key := in.r.Header.Get("Idempotency-Key"); key != "" {
+					if spec.OperationID != "" && spec.OperationID != key {
+						return nil, invalid("operation_id", "differs from the Idempotency-Key header: send one, or the same value in both")
+					}
+					spec.OperationID = key
+				}
+				return flywheel.BulkJobs(ctx, in.db, spec)
+			}),
+		}, route{
+			method: http.MethodPost, path: "/v1/bulk/" + b.name + "/preview", action: ActionBulkPreview,
+			op: "previewBulk" + title, fn: "BulkJobs", summary: "Report what a bulk " + b.name + " would do",
+			description: bulkPreviewDoc, body: bulkRequest{}, status: http.StatusOK, result: flywheel.BulkResult{},
+			badRequest: badRequest, peek: peekQuery,
+			write: writer(func(ctx context.Context, in *writeIn, req *bulkRequest) (any, error) {
+				return flywheel.BulkJobs(ctx, in.db, req.spec(action, true))
+			}),
+		})
+	}
+	return out
 }

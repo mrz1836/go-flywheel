@@ -44,17 +44,26 @@ func newCall(h *handler, rt *route, r *http.Request) *call {
 // parse refuses a parameter the route does not read, then reads the route's
 // parameters and returns its read.
 func (c *call) parse() readFunc {
+	c.refuseUnknown()
+	return c.route.serve(c)
+}
+
+// refuseUnknown refuses each parameter the route does not read, the first by
+// name first. A write reads none: its input is its body.
+func (c *call) refuseUnknown() {
 	names := make([]string, 0, len(c.values))
 	for name := range c.values {
 		names = append(names, name)
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		if !slices.ContainsFunc(c.route.params, func(p param) bool { return p.name == name }) {
+		switch {
+		case c.route.isWrite():
+			c.fail(invalid(name, "is a query parameter, and a write reads only its JSON body"))
+		case !slices.ContainsFunc(c.route.params, func(p param) bool { return p.name == name }):
 			c.fail(invalid(name, "is not a parameter of "+c.route.path))
 		}
 	}
-	return c.route.serve(c)
 }
 
 // fail records err, unless an earlier failure is recorded.

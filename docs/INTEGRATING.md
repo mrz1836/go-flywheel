@@ -1188,8 +1188,9 @@ attempt succeeded or failed another way, has left the group. The created window 
 
 ## The operator HTTP API
 
-The `opsapi` package serves the reads above as versioned JSON, so an operator UI, a script, or a generated
-client reads a deployment over HTTP without a layer of its own. It is an `http.Handler` you mount under your
+The `opsapi` package serves the reads above as versioned JSON, and, once you turn them on, the controls, so
+an operator UI, a script, or a generated client reads and runs a deployment over HTTP without a layer of its
+own. It is an `http.Handler` you mount under your
 own mux, behind your own sign-in, and it imports only the standard library and this module's root package.
 It has no web UI: the OpenAPI 3.1 document it serves at `/v1/openapi.json`, committed as
 [`opsapi/openapi.json`](../opsapi/openapi.json), is how one is built or generated.
@@ -1233,8 +1234,8 @@ func authorize(r *http.Request, act opsapi.Action, t opsapi.Target) (flywheel.Ac
 
 - **401 or 403.** `ErrUnauthenticated`, or an error wrapping it, is a 401; any other error is a 403. Neither
   body carries your error's text: a policy's reasons are yours to log.
-- **One action per route.** Every read's action ends in `.read` (`Action.IsRead`), and no write action ever
-  will, so a read-only role is that suffix:
+- **One action per route.** Every read's action ends in `.read` (`Action.IsRead`), and no write's does, so a
+  read-only role is that suffix. The write actions are under [Writes](#writes-the-controls):
 
   | Action | Routes |
   |---|---|
@@ -1248,10 +1249,23 @@ func authorize(r *http.Request, act opsapi.Action, t opsapi.Target) (flywheel.Ac
   | `nodes.read` | `/v1/nodes`, `/v1/nodes/starts`, `/v1/scheduler/leader` |
   | `retention.read`, `audit.read`, `openapi.read` | `/v1/retention`, `/v1/audit`, `/v1/openapi.json` |
 
-- **The target.** `Target` is what the request names: the path's job id, run id, schedule slug or queue,
-  and the values of its `kind`, `kinds`, `queue` and `queues` parameters, as given. Empty `Kinds` or
-  `Queues` means the request is not narrowed by kind or queue. A route that names one job names it by id
-  alone; to scope operators by kind there, read the job in `Authorize` (`FindJob`).
+- **The target.** `Target` is what the request names: the path's job id, run id, schedule slug, queue, node
+  id or limiter resource, and the values of its `kind`, `kinds`, `queue` and `queues` parameters, or the
+  kinds and queues a write's body names, as given. Empty `Kinds` or `Queues` means the request is not
+  narrowed by kind or queue. A route that names one job names it by id alone, since no statement runs before
+  `Authorize`; to scope operators by kind there, read the job in `Authorize`:
+
+  ```go
+  if t.JobID != "" && user.kinds != nil {
+  	job, err := flywheel.FindJob(r.Context(), db, t.JobID)
+  	if err != nil || !slices.Contains(user.kinds, job.Kind) {
+  		return flywheel.Actor{}, errors.New("not your job") // 403, whatever the reason
+  	}
+  }
+  ```
+
+  The job can change between that read and the control, which locks its row and decides from what it reads
+  then; a kind never changes.
 - **Finer rules.** `r.Pattern` is the route's pattern, the base path included.
 - **The actor** you return is on the read's context (`WithActor`) and on `OnError`'s request. Its `Type`
   must be an `ActorType`; one that is not is your bug, answered with a 500.
@@ -1288,18 +1302,27 @@ input is at fault.
 | 400 | `invalid_request` | a parameter is unknown, repeated or malformed, or the read refused a value (`field` names it); or a value its column cannot hold, such as an id that is not a uuid on a uuid-keyed schema |
 | 400 | `stats_not_rolled_up` | `ErrStatsNotRolledUp`: narrow the window, or turn the rollup on |
 | 400 | `unsupported_dialect` | a filter SQLite cannot serve: `args_contains`, `metadata_contains`, `error_contains` |
+| 400 | `bulk_too_large`, `bulk_unbounded`, `replay_unbounded` | `ErrBulkTooLarge` (with `result`), `ErrBulkUnbounded`, `ErrReplayUnbounded` |
 | 401 | `unauthenticated` | `Authorize` returned `ErrUnauthenticated` |
 | 403 | `forbidden` | `Authorize` returned another error |
-| 404 | `job_not_found`, `periodic_not_found`, `no_leader` | the read returned the sentinel of that name |
+| 403 | `not_enabled` | a write the server has not turned on, answered before `Authorize` |
+| 404 | `job_not_found`, `periodic_not_found`, `node_not_found`, `no_leader` | the call returned the sentinel of that name |
 | 404 | `not_configured` | `/v1/retention`, with no `Config.RetentionMaxAge` |
 | 404, 405 | `route_not_found`, `method_not_allowed` | no route serves the path, or the method; `Allow` lists the methods |
+| 409 | `job_running`, `job_terminal`, `job_not_terminal` | `ErrJobRunning`, `ErrJobTerminal`, `ErrJobNotTerminal`: the job is not in a state the control acts on |
+| 409 | `already_enqueued` | `ErrAlreadyEnqueued`: a live job holds the unique key a forced retry or a trigger needs; the message names it |
+| 413, 415 | `body_too_large`, `unsupported_media_type` | a write's body is over 8 MiB, or is not sent as `application/json` |
+| 500 | `audit_hook_failed` | `Config.AuditHook` returned an error, so the write rolled back; `OnError` gets it |
 | 500 | `internal` | anything else: `OnError` gets the error, and the body never does |
-| 504 | `timeout` | the read ran past `ReadTimeout`, or the database cancelled it (SQLSTATE 57014) |
+| 504 | `timeout` | the call ran past `ReadTimeout` or `WriteTimeout`, or the database cancelled it (SQLSTATE 57014) |
+
+A write that fails after making progress, a bulk run or a parent-scoped control cut short, adds its result
+beside the error: `{"error":{…},"result":{…}}`. A bulk run's `result.resume_after` is where to resume.
 
 ### The replica and the deadline
 
-Reads go to `ReadDB` when it is set, and to `DB` otherwise; nothing the API serves writes, and no route
-waits on a job, so a replica's lag shows only as data a little behind. Each read runs under `ReadTimeout`,
+Reads go to `ReadDB` when it is set, and to `DB` otherwise; no read writes, and no route waits on a job, so a
+replica's lag shows only as data a little behind. Writes, previews included, always go to `DB`. Each read runs under `ReadTimeout`,
 and the bound reaches the database: when the deadline passes, pgx and lib/pq cancel the running statement
 there, not only the wait for it. With a driver that does not, set `statement_timeout` on the read pool
 (`options=-c statement_timeout=10s` in a PostgreSQL DSN); a statement it cancels is answered as a `timeout`
@@ -1310,13 +1333,145 @@ too. Reads run on the pool rather than in a transaction of the API's, which is w
 runs with. It reads each terminal state's range twice: an operator's read, not one to poll. A rule it
 refuses is your configuration's fault, so it is a 500, not a 400.
 
+### Writes: the controls
+
+The controls are routes too, one per control, each with an action of its own. They are **off until you turn
+them on**: until `Config.Writes` is set, each answers `403 not_enabled` before `Authorize` runs, so upgrading
+grants no write to a host whose `Authorize` only authenticates.
+
+```go
+api, err := opsapi.New(opsapi.Config{
+	DB:        db,
+	Authorize: authorize, // now decides each write by its action, too
+	Writes:    true,
+	Client:    client,    // optional: serves the trigger, which enqueues through it
+	AuditHook: mirror,    // optional: your own record, in each control's transaction
+})
+```
+
+| Route | Action | Calls | Answers |
+|---|---|---|---|
+| `POST /v1/jobs/{id}/retry` | `jobs.retry` | `RetryJobWithOptions` | 204 |
+| `POST /v1/jobs/{id}/retry-running` | `jobs.retry_running` | `RetryJobWithOptions`, `AllowRunning` | 204 |
+| `POST /v1/jobs/{id}/cancel`, `/pause`, `/resume` | `jobs.cancel`, `jobs.pause`, `jobs.resume` | `CancelJob`, `PauseJob`, `ResumeJob` | 204 |
+| `POST /v1/jobs/{id}/reschedule` | `jobs.reschedule` | `RescheduleJob` | 204 |
+| `PUT /v1/jobs/{id}/priority` | `jobs.reprioritize` | `SetJobPriority` | 204 |
+| `DELETE /v1/jobs/{id}` | `jobs.delete` | `DeleteJob` | 204 |
+| `POST /v1/jobs/{id}/children/pause`, `/resume`, `/cancel` | `children.pause`, `children.resume`, `children.cancel` | `PauseByParent`, `ResumeByParent`, `CancelByParent` | 200, `ScopeResult` |
+| `POST /v1/jobs/{id}/children/replay` | `children.replay` | `ReplayByParent` | 200, `ScopeResult` |
+| `POST /v1/replay` | `replay.apply` | `Replay` | 200, `ScopeResult` |
+| `POST /v1/replay/preview`, `/v1/jobs/{id}/children/replay/preview` | `replay.preview` | `BulkJobs`, a dry run | 200, `BulkResult` |
+| `POST /v1/bulk/cancel`, `/retry`, `/delete`, `/reschedule`, `/pause`, `/resume` | `bulk.cancel`, `bulk.retry`, … | `BulkJobs` | 200, `BulkResult` |
+| `POST /v1/bulk/{action}/preview` | `bulk.preview` | `BulkJobs` with `DryRun` | 200, `BulkResult` |
+| `POST /v1/queues/{queue}/pause`, `/resume` | `queues.pause`, `queues.resume` | `PauseQueue`, `ResumeQueue` | 204 |
+| `PUT /v1/queues/{queue}/concurrency` | `queues.set_concurrency` | `SetQueueConcurrency` | 204 |
+| `POST /v1/periodics/{slug}/pause`, `/resume` | `periodics.pause`, `periodics.resume` | `PausePeriodic`, `ResumePeriodic` | 204 |
+| `POST /v1/periodics/{slug}/trigger` | `periodics.trigger` | `TriggerPeriodic` | 200, `{"job_id"}` |
+| `POST /v1/periodics/{slug}/skip-missed` | `periodics.skip_missed` | `SkipMissedFires` | 200, `{"next_fire_at"}` |
+| `PUT /v1/limiters/{resource}/budget` | `limiters.set_budget` | `SetLimiterBudget` | 204 |
+| `POST /v1/nodes/{node}/drain` | `nodes.drain` | `RequestDrain` | 204 |
+
+- **Two routes have switches of their own.** `/retry-running` re-queues a job whose attempt is still
+  running, without stopping it, so its work may run twice at once: it needs `Config.AllowRunningRetry` as
+  well, and the `/retry` body refuses `allow_running`, so a role without `jobs.retry_running` can't ask for it.
+  The trigger needs `Config.Client`, the client it enqueues through, which must write to `DB`. Without its
+  switch, each answers `403 not_enabled`.
+- **The body is one JSON object,** sent as `Content-Type: application/json`; an empty body reads as `{}`. Its
+  fields are the control's options in snake_case: `force`, `reset_attempts`, `budget` and `delay` on a retry;
+  `at` on a reschedule; `priority`; `batch_size` on the children controls; `states`, `kinds`, `failed_since`,
+  `stagger` and the retry options on a replay; `max_concurrency` (`null` clears the cap); `max_concurrent`,
+  `rate` and `burst` (each `null`, or absent, clears its override). A bulk body is `query` (the filter fields of
+  `GET /v1/jobs`, by the same names) or `ids`, with `max_jobs`, `batch_size`, `after`, `max_id`,
+  `operation_id`, `reschedule_at`, `retry` and `stagger`. Durations are strings, `"90s"` or `"1h30m"`; times
+  are RFC 3339. A field the route does not read, a value of the wrong type, data after the object, and any
+  query parameter are each a 400 naming the field by its path (`query.kind`); a body over 8 MiB is a 413. The
+  document lists every body.
+- **The reason.** Every body takes `reason`, recorded in the history with your actor. A write that changes
+  state needs one, the body's or the `Actor.Reason` your `Authorize` returned (a ticket id from a header, say),
+  or it is a 400 naming `reason` and nothing runs; set `Config.ReasonOptional` to drop the rule. At most
+  `MaxReasonBytes`. A preview needs none. The entry's source is `api` unless your actor names one.
+- **`Authorize` can read the body.** It is read before `Authorize` runs and put back on `r.Body`, so a
+  signature over it can be checked there. `Target` carries the kinds and queues it names, read leniently; the
+  body is checked strictly only after `Authorize` allows the request.
+- **The write runs to its end.** It runs on `DB`, never `ReadDB`, on a context your client cannot cancel, so a
+  dropped connection does not decide whether an operator's action happens; `WriteTimeout` (30 seconds at
+  zero) bounds it instead.
+
+#### The audit hook
+
+`Config.AuditHook` runs in each control's transaction, after the control writes its history entries, with
+them (`WithAuditHook`). Write your own record there through `tx`, and it commits or rolls back with the
+change. If it returns an error, the change, its entries and your record all roll back, the write answers
+`500 audit_hook_failed`, and `OnError` gets your error. A batched control (the children controls, replay,
+bulk) runs it once per batch and keeps the batches committed before a failure; the answer carries the result
+so far.
+
+#### Previews
+
+Every bulk action has a preview at its path's `/preview`, with the same body: `BulkJobs` with `DryRun`. It
+counts and classifies the selection, samples up to 20 of the jobs it would change, and returns the newest id
+it matched as `resume_after`. Pass that as `max_id`, and `matched` as `max_jobs`, and the apply acts on at
+most the jobs the preview saw. A replay has no dry run of its own, so its preview is a `BulkJobs` dry run of
+a forced retry over the same jobs (the states it targets, discarded by default; its kinds; the jobs finalized
+at or after `failed_since`; a parent's children), which refuses what the replay refuses. Its `changed` is how
+many jobs the replay would return to available. Previews run on `DB`, so they see what the apply will.
+
+#### Repeating a write
+
+Nothing is stored per request: every route is safe to repeat except the trigger, and each says what a repeat
+does.
+
+| Route | A repeat |
+|---|---|
+| retry, retry-running | 204: the job is retried again, its `scheduled_at` now, and another entry is recorded |
+| cancel | 409 `job_terminal` |
+| delete | 404 `job_not_found` |
+| pause, resume, priority; queue pause, resume, concurrency; schedule pause, resume; budget; drain | 204, and nothing changes or is recorded |
+| reschedule | 204: the same time is written again, with another entry |
+| children controls, replay | 200, `changed` 0 |
+| bulk | 200: whatever the selection still holds in the action's source states is changed again |
+| skip-missed | 200, the same `next_fire_at`, nothing recorded |
+| trigger | 200, and **another run**: a client unsure whether its trigger landed reads `/v1/periodics/{slug}/history`, which lists manual fires, before it tries again |
+
+A bulk apply takes an `Idempotency-Key` header as its `operation_id` when the body names none, so the
+history ties every entry to the request; a key that differs from the body's `operation_id` is a 400.
+
+#### A bulk run cut short
+
+A bulk apply is synchronous and bounded: at most `max_jobs` jobs (10,000 when absent, at most 100,000), in
+transactions of `batch_size`. A run the write timeout or a failure stops keeps the batches it committed and
+answers with its `result` beside the error. Send the same body again with `after` set to
+`result.resume_after`, and it continues without repeating or skipping a job. The handler never retries a
+bulk run itself.
+
+#### Cookies and CSRF
+
+A write needs `Content-Type: application/json`, and the handler answers no CORS preflight (`OPTIONS` is a
+405), so a page on another origin can't make a browser send one: a plain form, `text/plain` or multipart post
+is a 415 before `Authorize`. If your sign-in is a cookie, check the origin as well, by wrapping the handler:
+
+```go
+mux.Handle("/ops/", http.NewCrossOriginProtection().Handler(api))
+```
+
+or by checking `Origin` against your own in `Authorize`.
+
+#### What is not exposed
+
+- **`UpsertPeriodic`, `DeletePeriodic` and `SetPeriodicActive`.** A schedule's definition belongs to your
+  code, which declares it at start: one changed over HTTP is undone by the next deploy. Pause and resume are
+  the switch an operator needs.
+- **Enqueueing.** A job's arguments are typed by your workers, and a new job is your application's business,
+  not an operator's control.
+- **`RetryJob`.** `/retry` calls `RetryJobWithOptions`, whose zero options are `RetryJob`.
+
 ### The document
 
 `/v1/openapi.json` is served under `openapi.read`, like every route; allow that action for anyone in
-`Authorize` to publish it. Each operation names its action in `x-flywheel-action`, and lists its parameters,
-its response schema, and the 400 and 404 codes it can answer. The document is generated from the route table
-and from the godoc of the types the routes return, and a test holds the committed file to that, so it cannot
-drift from the routes.
+`Authorize` to publish it. Each operation names its action in `x-flywheel-action`, and lists its parameters
+or its request body, its response schema, and the codes it can answer. The document is generated from the
+route table and from the godoc of the types the routes take and return, and a test holds the committed file
+to that, so it cannot drift from the routes.
 
 <br>
 
