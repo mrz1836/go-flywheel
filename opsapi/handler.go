@@ -16,8 +16,9 @@ type handler struct {
 	cfg Config
 	// read is the executor reads go through: ReadDB, or DB.
 	read flywheel.Executor
-	// timeout bounds each read.
-	timeout time.Duration
+	// timeout bounds each read, and writeTimeout each write.
+	timeout      time.Duration
+	writeTimeout time.Duration
 	// doc is the OpenAPI document, its server URL set to the base path.
 	doc []byte
 	mux *http.ServeMux
@@ -25,12 +26,15 @@ type handler struct {
 
 // newHandler builds the handler for a valid cfg.
 func newHandler(cfg Config) (*handler, error) {
-	h := &handler{cfg: cfg, read: cfg.DB, timeout: cfg.ReadTimeout, mux: http.NewServeMux()}
+	h := &handler{cfg: cfg, read: cfg.DB, timeout: cfg.ReadTimeout, writeTimeout: cfg.WriteTimeout, mux: http.NewServeMux()}
 	if cfg.ReadDB != nil {
 		h.read = cfg.ReadDB
 	}
 	if h.timeout == 0 {
 		h.timeout = defaultReadTimeout
+	}
+	if h.writeTimeout == 0 {
+		h.writeTimeout = defaultWriteTimeout
 	}
 	doc, err := servedDocument(cfg.BasePath)
 	if err != nil {
@@ -38,9 +42,18 @@ func newHandler(cfg Config) (*handler, error) {
 	}
 	h.doc = doc
 
-	all := routes()
+	all := append(routes(), writeRoutes()...)
+	var paths []string
+	byPath := map[string][]*route{}
 	for i := range all {
-		h.mux.Handle(cfg.BasePath+all[i].path, h.route(&all[i]))
+		rt := &all[i]
+		if _, seen := byPath[rt.path]; !seen {
+			paths = append(paths, rt.path)
+		}
+		byPath[rt.path] = append(byPath[rt.path], rt)
+	}
+	for _, p := range paths {
+		h.mux.Handle(cfg.BasePath+p, h.path(byPath[p]))
 	}
 	h.mux.HandleFunc(cfg.BasePath+"/", func(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, apiError{status: http.StatusNotFound, code: codeRouteNotFound, message: "no such route"})
@@ -53,34 +66,41 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mux.ServeHTTP(w, r)
 }
 
-// route serves rt's path: GET, and HEAD with it; any other method is a 405.
-// The route is registered without a method, so a literal path such as
+// path serves one path: each of its routes on its methods, a read on GET and
+// HEAD, a write on its own; any other method is a 405 whose Allow lists them
+// all. The path is registered without a method, so a literal path such as
 // /v1/jobs/count outranks the wildcard /v1/jobs/{id} for every method, and a
 // wrong method on either is answered here, in the API's format.
-func (h *handler) route(rt *route) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			h.writeError(w, r, apiError{status: http.StatusMethodNotAllowed, code: codeMethodNotAllowed, message: "method not allowed"})
-			return
+func (h *handler) path(rts []*route) http.Handler {
+	byMethod := map[string]*route{}
+	var allow []string
+	for _, rt := range rts {
+		for _, m := range rt.methods() {
+			byMethod[m] = rt
+			allow = append(allow, m)
 		}
-		h.serve(w, r, rt)
+	}
+	allowed := strings.Join(allow, ", ")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rt, ok := byMethod[r.Method]
+		switch {
+		case !ok:
+			w.Header().Set("Allow", allowed)
+			h.writeError(w, r, apiError{status: http.StatusMethodNotAllowed, code: codeMethodNotAllowed, message: "method not allowed"})
+		case rt.isWrite():
+			h.serveWrite(w, r, rt)
+		default:
+			h.serve(w, r, rt)
+		}
 	})
 }
 
 // serve answers one request to rt: Authorize first, then the parameters, then
 // the read.
 func (h *handler) serve(w http.ResponseWriter, r *http.Request, rt *route) {
-	actor, err := h.cfg.Authorize(r, rt.action, rt.target(r))
-	switch {
-	case errors.Is(err, ErrUnauthenticated):
-		h.writeError(w, r, apiError{status: http.StatusUnauthorized, code: codeUnauthenticated, message: "authentication required"})
-		return
-	case err != nil:
-		h.writeError(w, r, apiError{status: http.StatusForbidden, code: codeForbidden, message: "not allowed"})
-		return
-	case !actor.Type.Valid():
-		h.writeError(w, r, internal(fmt.Errorf("opsapi: Authorize returned an actor of type %q, not a flywheel.ActorType", actor.Type)))
+	actor, refused := h.authorize(r, rt, rt.target(r))
+	if refused != nil {
+		h.writeError(w, r, *refused)
 		return
 	}
 	r = r.WithContext(flywheel.WithActor(r.Context(), actor))
@@ -111,6 +131,27 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, rt *route) {
 	writeJSON(w, http.StatusOK, body)
 }
 
+// authorize asks Authorize about r to rt, naming t, and returns the actor it
+// acts as, or the response that refuses it: 401 for ErrUnauthenticated, 403 for
+// any other error, and 500 for an actor the history could not record, the
+// host's bug.
+func (h *handler) authorize(r *http.Request, rt *route, t Target) (flywheel.Actor, *apiError) {
+	actor, err := h.cfg.Authorize(r, rt.action, t)
+	switch {
+	case errors.Is(err, ErrUnauthenticated):
+		return actor, &apiError{status: http.StatusUnauthorized, code: codeUnauthenticated, message: "authentication required"}
+	case err != nil:
+		return actor, &apiError{status: http.StatusForbidden, code: codeForbidden, message: "not allowed"}
+	case !actor.Type.Valid():
+		e := internal(fmt.Errorf("opsapi: Authorize returned an actor of type %q, not a flywheel.ActorType", actor.Type))
+		return actor, &e
+	case len(actor.Source) > flywheel.MaxActorSourceBytes:
+		e := internal(fmt.Errorf("opsapi: Authorize returned an actor whose source is %d bytes, over flywheel.MaxActorSourceBytes", len(actor.Source)))
+		return actor, &e
+	}
+	return actor, nil
+}
+
 // target is what r names on rt: its path's job, run, schedule or queue, and the
 // values of the kind and queue parameters rt reads, as given.
 func (rt *route) target(r *http.Request) Target {
@@ -126,6 +167,7 @@ func (rt *route) target(r *http.Request) Target {
 	if queue := r.PathValue("queue"); queue != "" {
 		t.Queues = []string{queue}
 	}
+	t.NodeID, t.Resource = r.PathValue("node"), r.PathValue("resource")
 	values := r.URL.Query()
 	for _, p := range rt.params {
 		switch p.name {

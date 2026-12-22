@@ -678,7 +678,13 @@ func writeRoutes() []route {
 	rts := []route{
 		{
 			method: http.MethodPost, path: "/v1/jobs/{id}/retry", action: ActionJobsRetry, op: "retryJob", fn: "RetryJobWithOptions",
-			summary: "Retry one job", body: retryRequest{}, status: http.StatusNoContent, changes: true,
+			summary: "Retry one job",
+			description: "Returns the job to available, so a runner claims it again: a waiting job (available, retryable, " +
+				"scheduled or paused), and with force a finished one too, a succeeded one included. A running job is refused, " +
+				"and with force so is a cancelled one whose attempt is still running; /retry-running re-queues those. " +
+				"reset_attempts restores the job's retry budget, and delay defers the re-run. Under force, a finished job " +
+				"whose unique key a newer live job holds stays as it is, and the answer names that job.",
+			body: retryRequest{}, status: http.StatusNoContent, changes: true,
 			notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobTerminal, codeAlreadyEnqueued},
 			write: writer(func(ctx context.Context, in *writeIn, b *retryRequest) (any, error) {
 				return nil, flywheel.RetryJobWithOptions(ctx, in.db, in.path("id"), b.opts())
@@ -905,6 +911,15 @@ const replayPreviewDoc = "Reports what the replay with this body would change, a
 	"what the replay refuses, as the replay does. Its changed is how many jobs the replay would return to " +
 	"available, counted up to 100,000."
 
+// bulkApplyDoc describes the bulk actions.
+const bulkApplyDoc = "Runs the action on every job the body selects, by query or by ids, in batches of batch_size jobs, " +
+	"a transaction each, and returns what it did. It changes each job as the single-job control of the same name " +
+	"does, from the same states, and leaves every other job as it is, counted by reason in skipped; no action " +
+	"changes a running job. A selection of more than max_jobs (10,000 when absent, at most 100,000) changes nothing " +
+	"and answers bulk_too_large. A run cut short, by the write timeout or a failure, keeps the batches it " +
+	"committed and answers with its result beside the error: pass result.resume_after as after to continue it " +
+	"without repeating a job. Preview it first, with the same body, at this path's /preview."
+
 // bulkPreviewDoc describes the bulk previews.
 const bulkPreviewDoc = "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with " +
 	"DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns " +
@@ -932,7 +947,8 @@ func bulkRoutes() []route {
 		action := b.action
 		out = append(out, route{
 			method: http.MethodPost, path: "/v1/bulk/" + b.name, action: b.act, op: "bulk" + title, fn: "BulkJobs",
-			summary: b.summary, body: bulkRequest{}, status: http.StatusOK, changes: true, result: flywheel.BulkResult{},
+			summary: b.summary, description: bulkApplyDoc, body: bulkRequest{}, status: http.StatusOK, changes: true,
+			result:     flywheel.BulkResult{},
 			badRequest: badRequest, peek: peekQuery,
 			write: writer(func(ctx context.Context, in *writeIn, req *bulkRequest) (any, error) {
 				spec := req.spec(action, false)

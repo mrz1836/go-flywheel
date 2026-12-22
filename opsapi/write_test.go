@@ -1108,3 +1108,29 @@ func TestIdempotencyKeyIsTheOperationID(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.JSONEq(t, `"op-9"`, gjson(t, w.lastAudit(second).Details, "operation_id"))
 }
+
+// failingBody is a request body whose reading fails before a byte arrives, as
+// a client that stops sending at once does.
+type failingBody struct{}
+
+// Read fails.
+func (failingBody) Read([]byte) (int, error) { return 0, assert.AnError }
+
+// TestACutOffBodyIsRefused proves a body the handler could not read whole is
+// a 400, never read as a shorter one: read as an empty body, it would be {},
+// and Authorize's reason would let the write through.
+func TestACutOffBodyIsRefused(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t, newMemoryDB(t), flywheel.NewSQLiteDriver)
+	job := w.insert(flywheel.InsertOpts{})
+	h := writesOn(t, Config{DB: w.db, Authorize: func(*http.Request, Action, Target) (flywheel.Actor, error) {
+		return flywheel.Actor{Type: flywheel.ActorUser, ID: "operator", Reason: "ticket 42"}, nil
+	}})
+	req := httptest.NewRequest(http.MethodPost, "/v1/jobs/"+job+"/cancel", failingBody{})
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Equal(t, "body", decodeError(t, rec).Error.Field)
+	assert.Equal(t, flywheel.StateAvailable, w.state(job))
+}

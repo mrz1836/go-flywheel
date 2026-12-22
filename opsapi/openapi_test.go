@@ -51,20 +51,22 @@ func closedEnums() []string {
 
 // infoDescription is the document's description: the conventions every
 // operation shares.
-const infoDescription = `go-flywheel's reads, served as JSON to operators by the handler a host mounts (package opsapi). There is no web UI: this document is how one is built or generated.
+const infoDescription = `go-flywheel's reads and controls, served as JSON to operators by the handler a host mounts (package opsapi). There is no web UI: this document is how one is built or generated.
 
-The host authenticates every request. Each operation names, in x-flywheel-action, the action the host's Authorize callback is asked to allow; every read's action ends in ".read".
+The host authenticates every request. Each operation names, in x-flywheel-action, the action the host's Authorize callback is asked to allow; every read's action ends in ".read", and no write's does.
 
-Times are RFC 3339, and durations are integer nanoseconds. A list parameter is repeated, one value each. A parameter an operation does not list, and one given twice that takes one value, are refused. A missing parameter means what the read function's zero value means.
+Times are RFC 3339, and durations in a response are integer nanoseconds. A list parameter is repeated, one value each. A parameter an operation does not list, and one given twice that takes one value, are refused. A missing parameter means what the read function's zero value means.
 
 A list holds at most 200 rows: a larger limit is clamped, not refused. A paged read returns an opaque cursor; pass it back unchanged.
 
-Every error is {"error":{"code":"…","message":"…","field":"…"}}. The code is stable, and is what a client branches on; field names the input a 400 refused, when there is one.`
+The writes are off until the server turns them on; until then each answers 403 not_enabled. A write takes a JSON body, with Content-Type: application/json, and no query parameters; an empty body reads as {}. A body field the operation does not list, and a value of the wrong type, are refused. Durations in a body are strings, such as "90s" or "1h30m". A write that changes state records the actor and a reason in the control history (GET /v1/audit), and needs the reason, in the body or from the server's Authorize, unless the server makes it optional; a preview changes nothing and needs none. A write runs to its end even when its client disconnects.
+
+Every error is {"error":{"code":"…","message":"…","field":"…"}}. The code is stable, and is what a client branches on; field names the input a 400 refused, when there is one. A write that fails after making progress adds "result" beside "error": a bulk run's result says where to resume.`
 
 // errorMeanings says what each code means, for the responses' descriptions.
 func errorMeanings() map[string]string {
 	return map[string]string{
-		codeInvalidRequest:   "a parameter is unknown, repeated, or does not parse, or the read refused a value; field names it when one input is at fault",
+		codeInvalidRequest:   "a parameter or a body field is unknown, repeated, or does not parse, or the call refused a value; field names it when one input is at fault",
 		codeStatsNotRolledUp: "the window needs more raw history than the read aggregates; narrow it, or turn the rollup on",
 		codeUnsupported:      "the database's dialect cannot serve a filter the request uses",
 		codeUnauthenticated:  "Authorize found no valid credentials",
@@ -76,7 +78,52 @@ func errorMeanings() map[string]string {
 		codeRouteNotFound:    "no route serves the path",
 		codeMethodNotAllowed: "the route does not take the method",
 		codeInternal:         "the read failed on the server; the host's error report has why",
-		codeTimeout:          "the read did not finish within the server's read timeout",
+		codeTimeout:          "the call did not finish within the server's timeout",
+		codeNotEnabled:       "the server has not turned this write on",
+		codeBodyTooLarge:     "the body is over 8 MiB",
+		codeUnsupportedMedia: "a write's body must be sent as Content-Type: application/json",
+		codeJobRunning:       "the job is running, and this control leaves a running job alone",
+		codeJobTerminal:      "the job has already finished, and this control needs one that hasn't (a retry needs force)",
+		codeJobNotTerminal:   "the job has not finished, and only a finished job is deleted",
+		codeAlreadyEnqueued:  "another live job holds the unique key; the message names it when it is known",
+		codeBulkTooLarge:     "the selection matches more jobs than max_jobs; result says how many matched",
+		codeBulkUnbounded:    "the bulk action names neither a filter nor ids",
+		codeReplayUnbounded:  "the replay names neither kinds nor failed_since",
+		codeNodeNotFound:     "no running node has this id",
+		codeAuditHookFailed:  "the server's audit hook failed, so the write rolled back; the host's error report has why",
+	}
+}
+
+// familyDescriptions describe each family of actions, the operations' tags.
+func familyDescriptions() map[string]string {
+	return map[string]string{
+		"jobs":      "Jobs: the filtered list, counts, one job, its children, its tree and its progress; and the controls on one job.",
+		"runs":      "Attempts and the activity views: a job's runs, what is running, what just finished or failed, the slowest runs, and the finish feed.",
+		"logs":      "The lines a run's worker logged.",
+		"queues":    "The queues, a queue's depth history, and the queue controls: pause, resume, and the concurrency cap.",
+		"stats":     "Stats, series, anomalies, error groups and baselines.",
+		"periodics": "The schedules, their fires and next fires, and the schedule controls: pause, resume, trigger, and skipping missed fires.",
+		"kinds":     "The published kind catalog.",
+		"limiters":  "The shared limiters' state, and their overrides.",
+		"nodes":     "The nodes, their starts, the scheduler's leader, and draining a node.",
+		"retention": "What retention would delete now.",
+		"audit":     "The control history: who changed what, and why.",
+		"openapi":   "This document.",
+		"children":  "The controls on a parent's children: pause, resume, cancel and replay.",
+		"replay":    "Replays of finished jobs, by kind or failure window, and their previews.",
+		"bulk":      "The bulk actions on the jobs a filter or a list of ids selects, and their previews.",
+	}
+}
+
+// requestTwins are, for each request type, the core option structs whose field
+// of the same name describes a field the type does not document itself.
+func requestTwins() map[string][]any {
+	return map[string][]any{
+		"retryOptions":  {flywheel.RetryOpts{}},
+		"scopeRequest":  {flywheel.ScopeOpts{}},
+		"replayRequest": {flywheel.ReplayOpts{}},
+		"bulkFilter":    {flywheel.JobQuery{}},
+		"bulkRequest":   {flywheel.BulkSpec{}},
 	}
 }
 
@@ -237,22 +284,35 @@ func buildDocument(t testing.TB) []byte {
 	t.Helper()
 	core := parseDocs(t, filepath.Join("..", "internal", "core"))
 	own := parseDocs(t, ".")
-	g := &docGen{t: t, docs: core, schemas: map[string]any{}}
+	g := &docGen{t: t, docs: core, own: own, schemas: map[string]any{}}
 
+	all := append(routes(), writeRoutes()...)
 	paths := map[string]any{}
-	for _, rt := range routes() {
-		paths[rt.path] = map[string]any{"get": g.operation(&rt)}
+	for _, rt := range all {
+		item, _ := paths[rt.path].(map[string]any)
+		if item == nil {
+			item = map[string]any{}
+			paths[rt.path] = item
+		}
+		method := "get"
+		if rt.isWrite() {
+			method = strings.ToLower(rt.method)
+		}
+		item[method] = g.operation(&rt)
 	}
 	var tags []any
 	seen := map[string]bool{}
-	for _, rt := range routes() {
+	families := familyDescriptions()
+	for _, rt := range all {
+		constant := actionConst(rt.action)
+		require.NotEmpty(t, own.constDoc(constant), "%s documents %s", constant, rt.action)
 		name := family(rt.action)
 		if seen[name] {
 			continue
 		}
 		seen[name] = true
-		constant := actionConst(rt.action)
-		tags = append(tags, map[string]any{"name": name, "description": unnamed(constant, own.constDoc(constant))})
+		require.NotEmpty(t, families[name], "the %s family is described", name)
+		tags = append(tags, map[string]any{"name": name, "description": families[name]})
 	}
 	doc := map[string]any{
 		"openapi": "3.1.0",
@@ -284,11 +344,12 @@ func family(a Action) string {
 	return name
 }
 
-// actionConst is the name of a's constant: ActionJobsRead for "jobs.read".
+// actionConst is the name of a's constant: ActionJobsRead for "jobs.read",
+// ActionJobsRetryRunning for "jobs.retry_running".
 func actionConst(a Action) string {
 	var b strings.Builder
 	b.WriteString("Action")
-	for _, part := range strings.Split(string(a), ".") {
+	for _, part := range strings.FieldsFunc(string(a), func(r rune) bool { return r == '.' || r == '_' }) {
 		if part == "openapi" {
 			b.WriteString("OpenAPI")
 			continue
@@ -451,9 +512,19 @@ func (d goDocs) constDoc(name string) string { return d.consts[name] }
 
 // docGen builds the document's operations and schemas.
 type docGen struct {
-	t       testing.TB
+	t testing.TB
+	// docs is internal/core's godoc, and own this package's.
 	docs    goDocs
+	own     goDocs
 	schemas map[string]any
+}
+
+// docsFor is the godoc of the package that declares t.
+func (g *docGen) docsFor(t reflect.Type) goDocs {
+	if t.PkgPath() == reflect.TypeFor[route]().PkgPath() {
+		return g.own
+	}
+	return g.docs
 }
 
 // The types with a schema of their own.
@@ -474,15 +545,28 @@ func (g *docGen) operation(rt *route) map[string]any {
 		"tags":              []any{family(rt.action)},
 		"x-flywheel-action": string(rt.action),
 	}
-	if rt.local {
+	switch {
+	case rt.local:
 		op["description"] = "This document, with its server URL set to the path the handler is mounted at."
-	} else {
+	case rt.description != "":
+		op["description"] = rt.description
+	default:
 		doc := firstParagraph(g.docs.funcs[rt.fn])
 		require.NotEmpty(g.t, doc, "%s: %s has godoc", rt.path, rt.fn)
 		op["description"] = unnamed(rt.fn, doc)
 	}
 	if params := g.parameters(rt); len(params) > 0 {
 		op["parameters"] = params
+	}
+	if rt.isWrite() {
+		op["requestBody"] = map[string]any{
+			"description": "A JSON object; an empty body reads as {}.",
+			"content": map[string]any{"application/json": map[string]any{
+				"schema": map[string]any{"$ref": "#/components/schemas/" + g.request(reflect.TypeOf(rt.body))},
+			}},
+		}
+		op["responses"] = g.writeResponses(rt)
+		return op
 	}
 
 	var result map[string]any
@@ -497,13 +581,13 @@ func (g *docGen) operation(rt *route) map[string]any {
 			"description": rt.summary + ".",
 			"content":     map[string]any{"application/json": map[string]any{"schema": result}},
 		},
-		"400": errorResponse(append([]string{codeInvalidRequest}, rt.badRequest...)),
+		"400": errorResponse(append([]string{codeInvalidRequest}, rt.badRequest...), ""),
 		"401": map[string]any{"$ref": "#/components/responses/Unauthenticated"},
 		"403": map[string]any{"$ref": "#/components/responses/Forbidden"},
 		"500": map[string]any{"$ref": "#/components/responses/Internal"},
 	}
 	if len(rt.notFound) > 0 {
-		responses["404"] = errorResponse(rt.notFound)
+		responses["404"] = errorResponse(rt.notFound, "")
 	}
 	if !rt.local {
 		responses["504"] = map[string]any{"$ref": "#/components/responses/Timeout"}
@@ -512,28 +596,71 @@ func (g *docGen) operation(rt *route) map[string]any {
 	return op
 }
 
-// errorResponse is a response carrying codes.
-func errorResponse(codes []string) map[string]any {
+// writeResponses are a write's responses: its success, and every error it can
+// answer. A route whose result a failure carries beside its error, a bulk run's
+// or a parent-scoped control's, describes its errors with the failure schema
+// that says so.
+func (g *docGen) writeResponses(rt *route) map[string]any {
+	failure := ""
+	switch reflect.TypeOf(rt.result) {
+	case reflect.TypeFor[flywheel.BulkResult]():
+		failure = "BulkFailure"
+	case reflect.TypeFor[flywheel.ScopeResult]():
+		failure = "ScopeFailure"
+	}
+	success := map[string]any{"description": rt.summary + "."}
+	if rt.status == http.StatusOK {
+		success["content"] = map[string]any{"application/json": map[string]any{"schema": g.schema(reflect.TypeOf(rt.result), false)}}
+	}
+	responses := map[string]any{
+		strconv.Itoa(rt.status): success,
+		"400":                   errorResponse(append([]string{codeInvalidRequest}, rt.badRequest...), failure),
+		"401":                   map[string]any{"$ref": "#/components/responses/Unauthenticated"},
+		"403":                   map[string]any{"$ref": "#/components/responses/WriteForbidden"},
+		"413":                   map[string]any{"$ref": "#/components/responses/BodyTooLarge"},
+		"415":                   map[string]any{"$ref": "#/components/responses/UnsupportedMediaType"},
+		"500":                   errorResponse([]string{codeInternal, codeAuditHookFailed}, failure),
+		"504":                   errorResponse([]string{codeTimeout}, failure),
+	}
+	if len(rt.notFound) > 0 {
+		responses["404"] = errorResponse(rt.notFound, "")
+	}
+	if len(rt.conflict) > 0 {
+		responses["409"] = errorResponse(rt.conflict, failure)
+	}
+	return responses
+}
+
+// errorResponse is a response carrying codes, its body the Error schema, or
+// the named failure schema, which adds the progress made before the error.
+func errorResponse(codes []string, failure string) map[string]any {
 	meanings := errorMeanings()
 	lines := make([]string, len(codes))
 	for i, code := range codes {
 		lines[i] = code + ": " + meanings[code] + "."
 	}
+	schema := "Error"
+	if failure != "" {
+		schema = failure
+	}
 	return map[string]any{
 		"description": strings.Join(lines, " "),
 		"content": map[string]any{"application/json": map[string]any{
-			"schema": map[string]any{"$ref": "#/components/schemas/Error"},
+			"schema": map[string]any{"$ref": "#/components/schemas/" + schema},
 		}},
 	}
 }
 
-// sharedResponses are the error responses every operation can give.
+// sharedResponses are the error responses many operations give.
 func (g *docGen) sharedResponses() map[string]any {
 	return map[string]any{
-		"Unauthenticated": errorResponse([]string{codeUnauthenticated}),
-		"Forbidden":       errorResponse([]string{codeForbidden}),
-		"Internal":        errorResponse([]string{codeInternal}),
-		"Timeout":         errorResponse([]string{codeTimeout}),
+		"Unauthenticated":      errorResponse([]string{codeUnauthenticated}, ""),
+		"Forbidden":            errorResponse([]string{codeForbidden}, ""),
+		"WriteForbidden":       errorResponse([]string{codeForbidden, codeNotEnabled}, ""),
+		"Internal":             errorResponse([]string{codeInternal}, ""),
+		"Timeout":              errorResponse([]string{codeTimeout}, ""),
+		"BodyTooLarge":         errorResponse([]string{codeBodyTooLarge}, ""),
+		"UnsupportedMediaType": errorResponse([]string{codeUnsupportedMedia}, ""),
 	}
 }
 
@@ -557,10 +684,26 @@ func (g *docGen) withErrorSchema() map[string]any {
 				},
 				"field": map[string]any{
 					"type":        "string",
-					"description": "The input a 400 refused, when one is at fault: usually the parameter's name.",
+					"description": "The input a 400 refused, when one is at fault: usually the parameter's name, or a body field's path, such as query.kinds.",
 				},
 			},
 		}},
+	}
+	for name, desc := range map[string]string{
+		"BulkFailure":  "An error, and the progress the bulk run made before it, when it made any: the batches it committed stay, and result.resume_after, passed as after, continues the run.",
+		"ScopeFailure": "An error, and the progress the control made before it, when it made any: the batches it committed stay.",
+	} {
+		result := "#/components/schemas/" + g.component(reflect.TypeFor[flywheel.BulkResult]())
+		if name == "ScopeFailure" {
+			result = "#/components/schemas/" + g.component(reflect.TypeFor[flywheel.ScopeResult]())
+		}
+		g.schemas[name] = map[string]any{
+			"description": desc,
+			"allOf": []any{
+				map[string]any{"$ref": "#/components/schemas/Error"},
+				map[string]any{"type": "object", "properties": map[string]any{"result": map[string]any{"$ref": result}}},
+			},
+		}
 	}
 	return g.schemas
 }
@@ -610,8 +753,14 @@ func pathDoc(path, name string) string {
 		return "The schedule's slug."
 	case name == "queue":
 		return "The queue's name."
+	case name == "node":
+		return "The node's id."
+	case name == "resource":
+		return "The limiter's resource."
 	case strings.HasPrefix(path, "/v1/runs/"):
 		return "The run's id."
+	case strings.Contains(path, "/children"):
+		return "The parent job's id."
 	default:
 		return "The job's id."
 	}
@@ -780,8 +929,8 @@ func (g *docGen) schema(t reflect.Type, null bool) map[string]any {
 
 // component registers struct t's schema and returns its name.
 func (g *docGen) component(t reflect.Type) string {
-	name := t.Name()
-	require.NotEmpty(g.t, name, "%s is a named struct", t)
+	require.NotEmpty(g.t, t.Name(), "%s is a named struct", t)
+	name := componentName(t)
 	if _, done := g.schemas[name]; done {
 		return name
 	}
@@ -793,11 +942,87 @@ func (g *docGen) component(t reflect.Type) string {
 	if len(required) > 0 {
 		s["required"] = required
 	}
-	if doc := firstParagraph(g.docs.types[name]); doc != "" {
-		s["description"] = unnamed(name, doc)
+	if doc := firstParagraph(g.docsFor(t).types[t.Name()]); doc != "" {
+		s["description"] = unnamed(t.Name(), doc)
 	}
 	g.schemas[name] = s
 	return name
+}
+
+// request registers request type t's schema, and the schemas of the structs
+// its fields hold, and returns its name. A field is required unless its tag
+// says omitempty or omitzero, and a pointer may be null. A field is described
+// by its own godoc, or else by the godoc of the field of the same name of one
+// of the type's twins (requestTwins), the core option it fills.
+func (g *docGen) request(t reflect.Type) string {
+	name := componentName(t)
+	if _, done := g.schemas[name]; done {
+		return name
+	}
+	g.schemas[name] = nil
+	props := map[string]any{}
+	var required []any
+	g.requestProperties(t, props, &required)
+	s := map[string]any{"type": "object", "properties": props, "additionalProperties": false}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	doc := firstParagraph(g.own.types[t.Name()])
+	require.NotEmpty(g.t, doc, "%s has godoc", t.Name())
+	s["description"] = unnamed(t.Name(), doc)
+	g.schemas[name] = s
+	return name
+}
+
+// requestProperties adds request type t's properties, an embedded struct's
+// among them.
+func (g *docGen) requestProperties(t reflect.Type, props map[string]any, required *[]any) {
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if f.Anonymous {
+			g.requestProperties(f.Type, props, required)
+			continue
+		}
+		tag, opts, _ := strings.Cut(f.Tag.Get("json"), ",")
+		optional := slices.Contains(strings.Split(opts, ","), "omitempty") || slices.Contains(strings.Split(opts, ","), "omitzero")
+		var s map[string]any
+		base := f.Type
+		if base.Kind() == reflect.Pointer {
+			base = base.Elem()
+		}
+		switch {
+		case base == reflect.TypeFor[duration]():
+			s = map[string]any{"type": "string"}
+		case base.Kind() == reflect.Struct && base.PkgPath() == t.PkgPath():
+			s = map[string]any{"$ref": "#/components/schemas/" + g.request(base)}
+		default:
+			s = g.schema(base, false)
+		}
+		if f.Type.Kind() == reflect.Pointer {
+			s["type"] = nullable(s["type"].(string), true)
+		}
+		desc := g.own.fields[t.Name()][f.Name]
+		if desc == "" {
+			for _, twin := range requestTwins()[t.Name()] {
+				tt := reflect.TypeOf(twin)
+				if _, ok := tt.FieldByName(f.Name); ok {
+					desc = g.docsFor(tt).fields[tt.Name()][f.Name]
+					break
+				}
+			}
+		}
+		require.NotEmpty(g.t, desc, "%s.%s is described, by its godoc or its twin's", t.Name(), f.Name)
+		if base == reflect.TypeFor[duration]() {
+			desc += " A Go duration, such as 90s or 1h30m."
+		}
+		if _, ref := s["$ref"]; ref {
+			s = map[string]any{"allOf": []any{s}}
+		}
+		props[tag] = withDescription(s, desc)
+		if !optional {
+			*required = append(*required, tag)
+		}
+	}
 }
 
 // properties adds struct t's JSON properties, an untagged embedded struct's
@@ -827,7 +1052,7 @@ func (g *docGen) properties(t reflect.Type, props map[string]any, required *[]an
 		if !omit && f.Type.Kind() == reflect.String && s["enum"] != nil && !slices.Contains(s["enum"].([]any), any("")) {
 			s["enum"] = append(s["enum"].([]any), "")
 		}
-		desc := g.docs.fields[t.Name()][f.Name]
+		desc := g.docsFor(t).fields[t.Name()][f.Name]
 		if base := f.Type; base == durationType || (base.Kind() == reflect.Pointer && base.Elem() == durationType) {
 			desc = strings.TrimSpace(desc + " In nanoseconds.")
 		}

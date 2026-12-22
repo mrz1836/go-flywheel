@@ -135,16 +135,20 @@ func (f *bulkFilter) query() flywheel.JobQuery {
 // route's.
 type bulkRequest struct {
 	reasonRequest
-	Query        bulkFilter   `json:"query,omitzero"`
-	IDs          []string     `json:"ids,omitempty"`
-	MaxJobs      int          `json:"max_jobs,omitempty"`
-	BatchSize    int          `json:"batch_size,omitempty"`
-	After        string       `json:"after,omitempty"`
-	MaxID        string       `json:"max_id,omitempty"`
-	OperationID  string       `json:"operation_id,omitempty"`
-	RescheduleAt time.Time    `json:"reschedule_at,omitzero"`
-	Retry        retryOptions `json:"retry,omitzero"`
-	Stagger      duration     `json:"stagger,omitempty"`
+	// Query selects the jobs, as GET /v1/jobs filters them, with the same field
+	// names. Give it or ids, not both.
+	Query        bulkFilter `json:"query,omitzero"`
+	IDs          []string   `json:"ids,omitempty"`
+	MaxJobs      int        `json:"max_jobs,omitempty"`
+	BatchSize    int        `json:"batch_size,omitempty"`
+	After        string     `json:"after,omitempty"`
+	MaxID        string     `json:"max_id,omitempty"`
+	OperationID  string     `json:"operation_id,omitempty"`
+	RescheduleAt time.Time  `json:"reschedule_at,omitzero"`
+	// Retry is a bulk retry's options, as a single retry reads them; a bulk
+	// retry never re-queues a running job. It is refused on every other action.
+	Retry   retryOptions `json:"retry,omitzero"`
+	Stagger duration     `json:"stagger,omitempty"`
 }
 
 // spec is b as the flywheel.BulkSpec of action.

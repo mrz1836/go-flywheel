@@ -32,13 +32,13 @@ func TestBulkDryRunChangesNothing(t *testing.T) {
 	at := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 
 	previews := map[string]string{
-		"/v1/bulk/cancel/preview":                            `{"query":{"queues":["` + q + `"]}}`,
-		"/v1/bulk/retry/preview":                             `{"query":{"kinds":["invoice.render"]},"retry":{"force":true}}`,
-		"/v1/bulk/delete/preview":                            `{"query":{"kinds":["invoice.render"]}}`,
-		"/v1/bulk/reschedule/preview":                        `{"query":{"queues":["` + q + `"]},"reschedule_at":"` + at + `"}`,
-		"/v1/bulk/pause/preview":                             `{"query":{"queues":["` + q + `"]}}`,
-		"/v1/bulk/resume/preview":                            `{"query":{"queues":["` + q + `"]}}`,
-		"/v1/replay/preview":                                 `{"kinds":["invoice.render"],"reset_attempts":true}`,
+		"/v1/bulk/cancel/preview":                         `{"query":{"queues":["` + q + `"]}}`,
+		"/v1/bulk/retry/preview":                          `{"query":{"kinds":["invoice.render"]},"retry":{"force":true}}`,
+		"/v1/bulk/delete/preview":                         `{"query":{"kinds":["invoice.render"]}}`,
+		"/v1/bulk/reschedule/preview":                     `{"query":{"queues":["` + q + `"]},"reschedule_at":"` + at + `"}`,
+		"/v1/bulk/pause/preview":                          `{"query":{"queues":["` + q + `"]}}`,
+		"/v1/bulk/resume/preview":                         `{"query":{"queues":["` + q + `"]}}`,
+		"/v1/replay/preview":                              `{"kinds":["invoice.render"],"reset_attempts":true}`,
 		"/v1/jobs/" + parent + "/children/replay/preview": `{"stagger":"10m"}`,
 	}
 	covered := 0
@@ -70,7 +70,10 @@ func TestReplayPreviewUsesBulkDryRun(t *testing.T) {
 	w := newWorld(t, newMemoryDB(t), flywheel.NewSQLiteDriver)
 	ctx := context.Background()
 	w.discarded(2, flywheel.InsertOpts{})
-	since := time.Now()
+	// The window is written in the zone the runner stamps finalized_at in, the
+	// process's: SQLite compares a bound with the rows as text.
+	since, err := time.Parse(time.RFC3339Nano, time.Now().Format(time.RFC3339Nano))
+	require.NoError(t, err)
 	w.discarded(3, flywheel.InsertOpts{})
 	cancelled := w.insert(flywheel.InsertOpts{})
 	require.NoError(t, flywheel.CancelJob(ctx, w.db, cancelled))
@@ -92,10 +95,10 @@ func TestReplayPreviewUsesBulkDryRun(t *testing.T) {
 		},
 		{
 			name: "a failure window", preview: "/v1/replay/preview", apply: "/v1/replay",
-			body: `{"kinds":["invoice.render"],"failed_since":"` + since.UTC().Format(time.RFC3339Nano) + `","reset_attempts":true}`,
+			body: `{"kinds":["invoice.render"],"failed_since":"` + since.Format(time.RFC3339Nano) + `","reset_attempts":true}`,
 			spec: flywheel.BulkSpec{
 				Query: flywheel.JobQuery{
-					States: []flywheel.JobState{flywheel.StateDiscarded}, Kinds: []string{"invoice.render"}, FinalizedFrom: since.UTC(),
+					States: []flywheel.JobState{flywheel.StateDiscarded}, Kinds: []string{"invoice.render"}, FinalizedFrom: since,
 				},
 				Retry: flywheel.RetryOpts{Force: true, ResetAttempts: true},
 			},
@@ -137,10 +140,14 @@ func TestReplayPreviewUsesBulkDryRun(t *testing.T) {
 		{"unbounded", "/v1/replay/preview", "/v1/replay", `{}`, 400, "replay_unbounded", ""},
 		{"running", "/v1/replay/preview", "/v1/replay", `{"kinds":["x"],"states":["running"]}`, 400, "invalid_request", "states"},
 		{"succeeded", "/v1/replay/preview", "/v1/replay", `{"kinds":["x"],"states":["succeeded"]}`, 409, "job_terminal", ""},
-		{"children running", "/v1/jobs/" + parent + "/children/replay/preview", "/v1/jobs/" + parent + "/children/replay",
-			`{"states":["discarded","running"]}`, 400, "invalid_request", "states"},
-		{"children succeeded", "/v1/jobs/" + parent + "/children/replay/preview", "/v1/jobs/" + parent + "/children/replay",
-			`{"states":["succeeded"]}`, 409, "job_terminal", ""},
+		{
+			"children running", "/v1/jobs/" + parent + "/children/replay/preview", "/v1/jobs/" + parent + "/children/replay",
+			`{"states":["discarded","running"]}`, 400, "invalid_request", "states",
+		},
+		{
+			"children succeeded", "/v1/jobs/" + parent + "/children/replay/preview", "/v1/jobs/" + parent + "/children/replay",
+			`{"states":["succeeded"]}`, 409, "job_terminal", "",
+		},
 	} {
 		for _, target := range []string{c.preview, c.apply} {
 			body := c.body

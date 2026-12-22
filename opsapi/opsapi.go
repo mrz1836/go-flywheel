@@ -313,6 +313,8 @@ func (cfg Config) validate() error {
 		return &flywheel.ValidationError{Field: "authorize", Message: "is required: the handler is never open to anyone"}
 	case cfg.ReadTimeout < 0:
 		return &flywheel.ValidationError{Field: "read_timeout", Message: "must not be negative"}
+	case cfg.WriteTimeout < 0:
+		return &flywheel.ValidationError{Field: "write_timeout", Message: "must not be negative"}
 	case cfg.BasePath != "" && !validBasePath(cfg.BasePath):
 		return &flywheel.ValidationError{
 			Field:   "base_path",
