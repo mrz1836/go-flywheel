@@ -145,19 +145,18 @@ func SampleQueueHealthWithOptions(ctx context.Context, db Executor, opts QueueHe
 
 	// Lag: age of the oldest ready job. Read the real typed scheduled_at column of
 	// the earliest-scheduled ready job (ordered, not MIN — see the doc comment).
-	// A job claimed since the ready count can leave no row, and the zero time
-	// then stands, as it always has.
+	// A job claimed since the ready count can leave no row, and so no lag.
 	if qh.Ready > 0 {
 		var oldest time.Time
 		a = sqlArgs{}
 		err := ex.QueryRow(ctx, "SELECT scheduled_at FROM jobs WHERE state IN "+a.bindList(claimableStates)+
 			queueScopeSQL(&a, opts.Queues)+" AND scheduled_at <= "+a.bind(now)+
 			" AND deleted_at IS NULL ORDER BY scheduled_at asc LIMIT 1", a.vals...).Scan(&oldest)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		switch {
+		case err == nil:
+			qh.OldestReadyAge = max(now.Sub(oldest), 0)
+		case !errors.Is(err, sql.ErrNoRows):
 			return QueueHealth{}, fmt.Errorf("flywheel: queue health oldest-ready: %w", err)
-		}
-		if age := now.Sub(oldest); age > 0 {
-			qh.OldestReadyAge = age
 		}
 	}
 
