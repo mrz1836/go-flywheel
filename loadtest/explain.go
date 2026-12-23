@@ -365,6 +365,41 @@ func captureClaimSQL(
 	return pinLeaseToken(inlineSQL(claim.query, claim.args)), nil
 }
 
+// driverClaim returns the statement the PostgreSQL driver sends for one claim
+// and the values bound to it, as a statementLog records them, without
+// claiming: the claim runs in a transaction that is rolled back.
+func driverClaim(
+	ctx context.Context, pool flywheel.Executor, queues []string, class string, claimAny bool, limit int,
+	lease time.Duration,
+) (recordedStatement, error) {
+	log := newStatementLog(pool)
+	tx, err := log.Begin(ctx)
+	if err != nil {
+		return recordedStatement{}, fmt.Errorf("loadtest: begin capture transaction: %w", err)
+	}
+	_, dequeueErr := flywheel.NewPostgresDriver(tx).Dequeue(
+		ctx, queues, flywheel.ExecutorClass(class), claimAny, limit, lease,
+	)
+	if err := tx.Rollback(context.WithoutCancel(ctx)); err != nil {
+		return recordedStatement{}, fmt.Errorf("loadtest: roll back capture transaction: %w", err)
+	}
+	if dequeueErr != nil {
+		return recordedStatement{}, fmt.Errorf("loadtest: capture claim SQL: %w", dequeueErr)
+	}
+	// The claim is the one statement between the transaction's BEGIN and its
+	// ROLLBACK.
+	var claim recordedStatement
+	for _, s := range log.statements() {
+		if s.query != "BEGIN" && s.query != "ROLLBACK" {
+			claim = s
+		}
+	}
+	if strings.TrimSpace(claim.query) == "" {
+		return recordedStatement{}, fmt.Errorf("loadtest: %w: the driver sent no statement", ErrClaimSQLUnrecognized)
+	}
+	return claim, nil
+}
+
 // pinnedLeaseToken is the value every captured statement's lease_token is
 // rewritten to.
 //

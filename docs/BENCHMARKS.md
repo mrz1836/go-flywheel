@@ -60,20 +60,6 @@ go run -tags=loadtest ./loadtest/cmd/scenario -jobs 100000 -mix enqueue \
 go run -tags=loadtest ./loadtest/cmd/explain -jobs 1000000 -queues 3 \
   -out docs/benchmarks/claim-plans-1m-after.txt
 
-# Claims across many queues and behind a future-dated backlog: both benchmarks, then one plan per cell.
-go test -tags=loadtest -run '^$' -bench 'BenchmarkClaim(AcrossQueues|BehindFutureBacklog)' \
-  -benchtime 200x -timeout 3h ./loadtest/ > docs/benchmarks/claim-shapes-bench-1m-pg18.txt
-go run -tags=loadtest ./loadtest/cmd/explain -query claim-queues -jobs 1000000 \
-  -out docs/benchmarks/claim-queues-1m-pg18.txt
-go run -tags=loadtest ./loadtest/cmd/explain -query claim-backlog -jobs 1000000 \
-  -out docs/benchmarks/claim-backlog-1m-pg18.txt
-
-# The parent-fairness claim cost: shipped claim vs. the round-robin CTE, at three depths.
-for n in 10000 100000 1000000; do
-  go run -tags=loadtest ./loadtest/cmd/explain -query claim-fair -jobs $n \
-    -out docs/benchmarks/fairness-plan-$n.txt
-done
-
 # Fairness interleaving: two parents of 10k children, strict FIFO vs. priority banding.
 go run -tags=loadtest ./loadtest/cmd/scenario -mix fairness -parents 2 -children 10000 \
   -out docs/benchmarks/fairness-fifo.json
@@ -157,6 +143,11 @@ Three things about those four commands are load-bearing, and each was found by g
 
 A bloat arm that ends below three autovacuum cycles is unfinished, and no slope should be quoted from
 it. `AutovacuumCount` is sampled per tick.
+
+Two experiments are settled and no longer in the harness: the claim
+[across many queues and behind a future-dated backlog](#claims-across-many-queues-and-behind-a-future-dated-backlog),
+and the [parent-fairness claim cost](#parent-fairness-the-claim-cost-that-chose-the-mechanism). Their results and
+artifacts stay here, and commit `18df13e` reproduces them with the commands in those sections.
 
 The two `-after` runs above have committed `-before` halves taken by checking out `047cdf2` into a
 worktree and cherry-picking only the harness's measurement commit onto it — `SlotUtilization` and
@@ -541,10 +532,10 @@ server time per million future-dated jobs, on every idle poll of their queue, wh
 
 ### The candidates
 
-Each candidate replaces only the inner select of the claim's CTE. `loadtest/claim_queues.go` splices it into the
-statement `postgresDriver.Dequeue` sends for the same queues, so the `UPDATE`, its `RETURNING` list and every bound
-value are the driver's. Each queue is filtered by the driver's own `WHERE`, with its queue list narrowed to that
-queue, and each queue binds one placeholder, never an array.
+Each candidate replaces only the inner select of the claim's CTE. `loadtest/claim_queues.go`, at commit `18df13e`,
+splices it into the statement `postgresDriver.Dequeue` sends for the same queues, so the `UPDATE`, its `RETURNING`
+list and every bound value are the driver's. Each queue is filtered by the driver's own `WHERE`, with its queue list
+narrowed to that queue, and each queue binds one placeholder, never an array.
 
 | Arm | What it claims with |
 |---|---|
@@ -713,7 +704,10 @@ end-to-end numbers carry a container round trip, about 0.5 ms, that 17's don't: 
 servers only by their plans' times. Nothing else ran on the machine or on either server. PostgreSQL 18 ran first,
 then 17, from one script.
 
+The harness no longer carries this experiment: check out commit `18df13e` to run these commands.
+
 ```bash
+git checkout 18df13e
 export FLYWHEEL_LOADTEST_DATABASE_URL="postgres://localhost:5432/flywheel_test?sslmode=disable"
 
 # Both benchmarks: four queue counts, the backlog layouts, 200 claims per cell.
@@ -1670,7 +1664,7 @@ gets a claim. The obvious fix — interleave parents in the claim itself — mea
 a window function before the `LIMIT` applies. That is `O(ready)`, and this series targets a deep ready
 set, so whether it is affordable is a measurement, not an assumption.
 
-The `explain` tool seeds an all-claimable table across three queues and EXPLAINs three shapes of a
+The `explain` tool seeded an all-claimable table across three queues and EXPLAINed three shapes of a
 single-queue routed claim — the shape that reaches `jobs_ready`, matching the runtime's own claim-plan
 gate — at three depths. F0 is the shipped claim; F1 adds
 `row_number() OVER (PARTITION BY COALESCE(parent_job_id, id))` and orders by `(priority, rank,
@@ -1684,7 +1678,16 @@ scheduled_at)`; F2 adds the priority-band pre-filter (`WHERE priority <= (SELECT
 
 Reports: [`fairness-plan-10000.txt`](benchmarks/fairness-plan-10000.txt),
 [`fairness-plan-100000.txt`](benchmarks/fairness-plan-100000.txt),
-[`fairness-plan-1000000.txt`](benchmarks/fairness-plan-1000000.txt).
+[`fairness-plan-1000000.txt`](benchmarks/fairness-plan-1000000.txt). The harness no longer carries this query;
+commit `18df13e` reproduces them:
+
+```bash
+git checkout 18df13e
+for n in 10000 100000 1000000; do
+  go run -tags=loadtest ./loadtest/cmd/explain -query claim-fair -jobs $n \
+    -out docs/benchmarks/fairness-plan-$n.txt
+done
+```
 
 **F0 is flat; F1 is linear in the ready set.** The shipped claim walks `jobs_ready` in
 `(priority, scheduled_at)` order and stops at the batch size — 8 rows, no sort, `0.02–0.06 ms` whatever

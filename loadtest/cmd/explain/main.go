@@ -24,12 +24,6 @@
 //	go run -tags=loadtest ./loadtest/cmd/explain -query bulk -jobs 1000000 -timeout 90m \
 //	  -out docs/benchmarks/bulk-1m.txt
 //
-//	go run -tags=loadtest ./loadtest/cmd/explain -query claim-queues -jobs 1000000 \
-//	  -out docs/benchmarks/claim-queues-1m-pg18.txt
-//
-//	go run -tags=loadtest ./loadtest/cmd/explain -query claim-backlog -jobs 1000000 \
-//	  -out docs/benchmarks/claim-backlog-1m-pg18.txt
-//
 // The artifact it writes carries no credentials: the DSN is redacted to host,
 // port, and database, which is what makes these files safe to commit.
 package main
@@ -121,43 +115,6 @@ func run(args []string, stdout, stderr *os.File) error {
 		return runErr
 	}
 
-	// The fairness query is a cost comparison — the shipped claim against the
-	// ranked candidates — with its own artifact text, but it shares the claim
-	// path's write-even-on-failure and console-summary contract.
-	if opts.query == "claim-fair" {
-		report, runErr := loadtest.ExplainFairness(ctx, opts.cfg)
-		if writeErr := writeArtifact(report.Text(), opts.out, stdout); writeErr != nil {
-			return errors.Join(runErr, writeErr)
-		}
-		if !opts.quiet {
-			printFairnessSummary(stderr, report)
-		}
-		return runErr
-	}
-
-	// The many-queue and backlog queries compare claim shapes cell by cell, each
-	// with its own artifact text and the claim path's contract.
-	if opts.query == "claim-queues" {
-		report, runErr := loadtest.ExplainClaimQueues(ctx, opts.cfg)
-		if writeErr := writeArtifact(report.Text(), opts.out, stdout); writeErr != nil {
-			return errors.Join(runErr, writeErr)
-		}
-		if !opts.quiet {
-			printClaimCells(stderr, report.Jobs, report.Limit, claimQueuesRows(report))
-		}
-		return runErr
-	}
-	if opts.query == "claim-backlog" {
-		report, runErr := loadtest.ExplainClaimBacklog(ctx, opts.cfg)
-		if writeErr := writeArtifact(report.Text(), opts.out, stdout); writeErr != nil {
-			return errors.Join(runErr, writeErr)
-		}
-		if !opts.quiet {
-			printClaimCells(stderr, report.Future, report.Limit, claimBacklogRows(report))
-		}
-		return runErr
-	}
-
 	report, runErr := loadtest.ExplainClaim(ctx, opts.cfg)
 
 	// The artifact is written even when the run failed. A matrix that died on its
@@ -244,37 +201,6 @@ func printSummary(w *os.File, r loadtest.ExplainReport) {
 // a terminal summary should not.
 func collapseSpace(s string) string { return strings.Join(strings.Fields(s), " ") }
 
-// printFairnessSummary writes the fairness-cost finding to stderr: one line per
-// variant naming its scan and the rows it returned, so a reader sees whether the
-// ranked variant scanned the whole ready set without reading the full plan.
-//
-// Write errors are ignored for the same reason printSummary ignores them: the
-// artifact is already written, and a truncated console line must not fail a
-// completed run.
-func printFairnessSummary(w *os.File, r loadtest.FairnessExplainReport) {
-	p := func(format string, args ...any) { _, _ = fmt.Fprintf(w, format, args...) }
-	if len(r.Cells) == 0 {
-		p("\nno variants measured\n")
-		return
-	}
-	p("\njobs=%d ready-set=%d limit=%d seed=%d schema=%s\n", r.Jobs, r.ReadySet, r.Limit, r.Seed, r.Schema)
-	p("%-6s %-42s %12s %6s %10s\n", "var", "scan node", "scan rows", "sort", "exec ms")
-	for _, cell := range r.Cells {
-		s := cell.Summary
-		mark := "no"
-		if s.Sorted {
-			mark = "YES"
-		}
-		scan := s.Scan
-		if len(scan) > 42 {
-			scan = scan[:41] + "…"
-		}
-		p("%-6s %-42s %12d %6s %10.3f\n", cell.Variant.Name, scan, s.ScanRows, mark, s.ExecutionMS)
-	}
-	p("\nF0 stops at LIMIT=%d; a ranked variant scanning near the %d-row ready set is the O(ready) cost.\n",
-		r.Limit, r.ReadySet)
-}
-
 // printProgressSummary writes the progress-plan finding to stderr: one line per
 // captured statement naming its top scan node, so a reader sees whether the rollup
 // reached an Index Only Scan without reading the full plan.
@@ -358,56 +284,5 @@ func printBulkSummary(w *os.File, r loadtest.BulkExplainReport) {
 			index = "with"
 		}
 		p("%-30s %-8s %8d %12s %12s %12s\n", run.Name(), index, run.Batches, run.Wall, run.P50, run.P95)
-	}
-}
-
-// claimRow is one line of a many-queue or backlog console summary.
-type claimRow struct {
-	key             string
-	claimed, locked int64
-	sorted          bool
-	hit, read       int64
-	planMS, execMS  float64
-}
-
-// claimQueuesRows and claimBacklogRows flatten a report's cells for
-// printClaimCells.
-func claimQueuesRows(r loadtest.ClaimQueuesExplainReport) []claimRow {
-	rows := make([]claimRow, len(r.Cells))
-	for i, c := range r.Cells {
-		s := c.Summary
-		rows[i] = claimRow{c.Key(), c.Claimed, c.Locked, s.Sorted, s.SharedHit, s.SharedRead, s.PlanningMS, s.ExecutionMS}
-	}
-	return rows
-}
-
-func claimBacklogRows(r loadtest.ClaimBacklogExplainReport) []claimRow {
-	rows := make([]claimRow, len(r.Cells))
-	for i, c := range r.Cells {
-		s := c.Summary
-		rows[i] = claimRow{
-			c.Layout + "/" + c.Claim, c.Claimed, c.Locked, s.Sorted, s.SharedHit, s.SharedRead, s.PlanningMS, s.ExecutionMS,
-		}
-	}
-	return rows
-}
-
-// printClaimCells writes a many-queue or backlog run's cells to stderr: what
-// each claim took and locked, whether it sorted, its buffers, and its times.
-// Write errors are ignored for the same reason printSummary ignores them.
-func printClaimCells(w *os.File, jobs, limit int, rows []claimRow) {
-	p := func(format string, args ...any) { _, _ = fmt.Fprintf(w, format, args...) }
-	if len(rows) == 0 {
-		p("\nno cells measured\n")
-		return
-	}
-	p("\njobs=%d limit=%d\n", jobs, limit)
-	p("%-44s %7s %7s %5s %9s %9s %9s %10s\n", "cell", "claimed", "locked", "sort", "hit", "read", "plan ms", "exec ms")
-	for _, r := range rows {
-		sorted := "no"
-		if r.sorted {
-			sorted = "yes"
-		}
-		p("%-44s %7d %7d %5s %9d %9d %9.3f %10.3f\n", r.key, r.claimed, r.locked, sorted, r.hit, r.read, r.planMS, r.execMS)
 	}
 }
