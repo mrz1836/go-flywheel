@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -765,7 +766,7 @@ func Baselines(ctx context.Context, db Executor, window time.Duration) ([]Baseli
 	if memoize {
 		baselineMemo.put(key, p, out)
 	}
-	return append([]Baseline(nil), out...), nil
+	return slices.Clone(out), nil
 }
 
 // baselineKey identifies a memoized baseline: the database and the window.
@@ -848,7 +849,7 @@ func (c *baselineCache) get(key baselineKey, p statsProgress) ([]Baseline, bool)
 	if !ok || e.progress != p {
 		return nil, false
 	}
-	return append([]Baseline(nil), e.baselines...), true
+	return slices.Clone(e.baselines), true
 }
 
 // put memoizes baselines for key at progress p.
@@ -861,7 +862,7 @@ func (c *baselineCache) put(key baselineKey, p statsProgress, baselines []Baseli
 	if c.entries == nil {
 		c.entries = map[baselineKey]baselineMemoEntry{}
 	}
-	c.entries[key] = baselineMemoEntry{progress: p, baselines: append([]Baseline(nil), baselines...)}
+	c.entries[key] = baselineMemoEntry{progress: p, baselines: slices.Clone(baselines)}
 }
 
 // baselinesFrom merges hours per kind into baselines. An aggregate with no

@@ -363,3 +363,23 @@ func TestBaselinesMemoTracksTheWatermark(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 250, rebuilt[0].Samples)
 }
+
+// TestBaselinesOverHoursWithNoRunsIsAnEmptyList proves covered hours that hold
+// no finished run read as an empty list, not nil, on the read that computes it
+// and on the memoized one: a JSON client sees [], as it does before any rollup.
+func TestBaselinesOverHoursWithNoRunsIsAnEmptyList(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	seedJob(t, db, jobRow{ID: mintIDAt(rollupBase.Add(time.Minute)), Kind: "k", State: string(StateAvailable), ScheduledAt: rollupBase})
+	rollupAll(t, db, rollupBase.Add(2*time.Hour))
+	ctx := context.Background()
+	p, _, err := readStatsProgress(ctx, db)
+	require.NoError(t, err)
+	require.True(t, p.covered(), "the inserted job's hour is rolled")
+
+	for _, read := range []string{"computed", "memoized"} {
+		got, err := Baselines(ctx, db, 0)
+		require.NoError(t, err)
+		assert.Equal(t, []Baseline{}, got, read)
+	}
+}
