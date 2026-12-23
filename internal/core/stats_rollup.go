@@ -681,14 +681,19 @@ func (t rollupTable) upsertSQL(rows int) string {
 	return b.String()
 }
 
-// upsert writes rows rows of t on ex, as one statement, binding args: nothing
-// when rows is zero.
+// upsert writes rows rows of t on ex, binding args: nothing when rows is zero,
+// and one statement for as many rows as the dialect can bind at once, which any
+// ordinary hour fits. An hour with more, such as an outage whose messages each
+// make an error group of their own, takes a statement for each such chunk, in
+// the caller's transaction.
 func (t rollupTable) upsert(ctx context.Context, ex Executor, rows int, args []any) error {
-	if rows == 0 {
-		return nil
+	cols := len(t.key) + len(t.updated)
+	for chunk := range slices.Chunk(args[:rows*cols], maxBinds(dialectOf(ex))/cols*cols) {
+		if _, err := ex.Exec(ctx, t.upsertSQL(len(chunk)/cols), chunk...); err != nil {
+			return err
+		}
 	}
-	_, err := ex.Exec(ctx, t.upsertSQL(rows), args...)
-	return err
+	return nil
 }
 
 // statsHourlyArgs binds rows in statsHourlyTable's column order. JSON travels as
