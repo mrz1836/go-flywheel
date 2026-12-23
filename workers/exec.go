@@ -58,10 +58,10 @@ type ExecOutput struct {
 // run is retried, recorded, and overlap-protected by the lease.
 //
 // On Unix the command runs in a process group of its own, and an attempt that
-// times out or is cancelled kills the whole group, so nothing the command started
-// runs on beside the retry; elsewhere only the command itself is killed. The
-// group also keeps a terminal's Ctrl+C from reaching the command, which finishes
-// while the runner drains.
+// fails, whether it times out, is cancelled, or exits non-zero, kills the whole
+// group, so no process left in it runs on beside the retry. A process meant to
+// survive a failure needs a session of its own. Elsewhere a timeout or a
+// cancellation kills the command alone.
 //
 // A command that exits 0 succeeds, even when it left a process running in the
 // background. That process is left alone, but the attempt waits at most five
@@ -124,10 +124,10 @@ const processWaitDelay = 5 * time.Second
 // runProcess executes inv and captures its outcome. It bounds the run with
 // TimeoutSeconds (when > 0), captures capped stdout/stderr and the exit code into
 // an ExecOutput, and shapes failures the way the Runner expects: a context that
-// ended becomes the context error (a deadline is classified as a timeout), with
-// the command's process group killed; a non-zero exit becomes an
-// *execExitError carrying the code, and a start failure (e.g. command not found)
-// is wrapped so classify can mark it permanent. allow is the host-env allowlist
+// ended becomes the context error (a deadline is classified as a timeout), a
+// non-zero exit becomes an *execExitError carrying the code, and a start failure
+// (e.g. command not found) is wrapped so classify can mark it permanent. Every
+// failure kills the command's process group. allow is the host-env allowlist
 // (nil uses the safe default, empty passes nothing); maxOut caps each captured
 // stream (<= 0 uses the 64 KiB default). The ExecOutput is always returned — even
 // on error — so the audit trail records what the command produced.
@@ -174,13 +174,16 @@ func runProcess(ctx context.Context, inv execInvocation, allow []string, maxOut 
 		// retry would start that process again beside itself.
 		return out, nil
 	}
+	// The attempt failed, so a retry may follow: kill what the command left
+	// running, which would otherwise run on beside it. After a timeout or a
+	// cancellation the group is usually dead already, but the command can have
+	// exited by itself just before the kill.
+	if cmd.Process != nil {
+		_ = killProcess(cmd)
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		// The context ended the run; surface its error, so the Runner classifies a
-		// deadline as a timeout. The command can have exited by itself as the
-		// context ended, before the kill, so kill what it left running too.
-		if cmd.Process != nil {
-			_ = killProcess(cmd)
-		}
+		// deadline as a timeout.
 		verb := "cancelled"
 		if errors.Is(ctxErr, context.DeadlineExceeded) {
 			verb = "timed out"

@@ -188,3 +188,29 @@ func TestExecWorkerSucceedsWhenABackgroundChildHoldsTheOutput(t *testing.T) {
 	}
 	require.NoError(t, syscall.Kill(child.pid, 0), "the background process is left running")
 }
+
+// TestExecWorkerKillsWhatAFailedCommandLeft proves a command that exits non-zero
+// by itself takes the background processes it started with it, since its retry
+// would start them again beside themselves.
+func TestExecWorkerKillsWhatAFailedCommandLeft(t *testing.T) {
+	t.Parallel()
+	fifo := newFIFO(t)
+	require.NoError(t, syscall.Mkfifo(fifo+".go", 0o600))
+	done := startWork(t.Context(), startBackground("2>/dev/null")+`read _ <"$1.go"; exit 3`, fifo)
+	child := awaitBackground(t, fifo)
+	// The command exits only now that its child is known to run.
+	require.NoError(t, os.WriteFile(fifo+".go", []byte("exit\n"), 0o600))
+	select {
+	case got := <-done:
+		var exit interface{ ExitCode() int }
+		require.ErrorAs(t, got.err, &exit)
+		assert.Equal(t, 3, exit.ExitCode())
+	case <-time.After(processTestTimeout):
+		require.FailNow(t, "the attempt never returned")
+	}
+	select {
+	case <-child.dead:
+	case <-time.After(processTestTimeout):
+		require.FailNow(t, "the failed command's child outlived the attempt")
+	}
+}

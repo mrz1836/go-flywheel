@@ -191,9 +191,10 @@ runtime:
   default_timeout: 1h            # unset = none
 ```
 
-On macOS and Linux, a command that runs past its timeout is killed with every
-process it started, so none is still running when the retry starts; on Windows
-only the command itself is killed. A command that exits 0 succeeds even when it
+On macOS and Linux each command runs in a process group of its own. When it runs
+past its timeout, is cancelled, or exits non-zero, everything still in that group
+is killed, so it doesn't run on beside the retry; on Windows a timeout kills only
+the command itself. A command that exits 0 succeeds even when it
 left a process in the background. That process keeps running, but five seconds
 later it loses the command's output, so redirect its output if it is meant to
 stay up.
