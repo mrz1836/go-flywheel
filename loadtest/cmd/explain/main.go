@@ -62,71 +62,50 @@ func run(args []string, stdout, stderr *os.File) error {
 	ctx, cancel := context.WithTimeout(ctx, opts.timeout)
 	defer cancel()
 
-	// The progress query is a single read plan, not a matrix: it has its own
-	// characterization and its own artifact text, but shares the claim path's
-	// write-even-on-failure and console-summary contract.
-	if opts.query == "progress" {
-		report, runErr := loadtest.ExplainProgress(ctx, opts.cfg)
+	return queries()[opts.query](ctx, opts, stdout, stderr)
+}
+
+// queryRunner runs one characterization, writes its artifact, and prints its
+// summary unless opts.quiet.
+type queryRunner func(ctx context.Context, opts options, stdout, stderr *os.File) error
+
+// queries maps each -query value to its characterization.
+func queries() map[string]queryRunner {
+	return map[string]queryRunner{
+		// The claim over every claim shape, with the shipped index and without it.
+		"claim": characterize(loadtest.ExplainClaim, printSummary),
+		// The batch rollup's read plans.
+		"progress": characterize(loadtest.ExplainProgress, printProgressSummary),
+		// The analytics read surface: every read API's statements and plans at -jobs
+		// runs, plus each call's measured latency.
+		"stats": characterize(loadtest.ExplainStats, printStatsSummary),
+		// The job query: each of its shapes with and without the explorer index meant
+		// for it, its capped counts, and GetJob.
+		"explorer": characterize(loadtest.ExplainExplorer, printExplorerSummary),
+		// BulkJobs: a forced-retry dry run and apply of two cohorts, with and without
+		// the kind explorer index, batch by batch.
+		"bulk": characterize(loadtest.ExplainBulk, printBulkSummary),
+	}
+}
+
+// characterize pairs a characterization with its console summary.
+//
+// The artifact is written even when the run failed. A matrix that died on its
+// last variant still measured every one before it, and discarding those would
+// make a partial result indistinguishable from no result.
+func characterize[R interface{ Text() string }](
+	explain func(context.Context, loadtest.ExplainConfig) (R, error), summarize func(*os.File, R),
+) queryRunner {
+	return func(ctx context.Context, opts options, stdout, stderr *os.File) error {
+		report, runErr := explain(ctx, opts.cfg)
 		if writeErr := writeArtifact(report.Text(), opts.out, stdout); writeErr != nil {
 			return errors.Join(runErr, writeErr)
 		}
 		if !opts.quiet {
-			printProgressSummary(stderr, report)
+			summarize(stderr, report)
 		}
 		return runErr
 	}
-
-	// The stats query characterizes the analytics read surface: every read API's
-	// statements and plans at -jobs runs, plus each call's measured latency.
-	if opts.query == "stats" {
-		report, runErr := loadtest.ExplainStats(ctx, opts.cfg)
-		if writeErr := writeArtifact(report.Text(), opts.out, stdout); writeErr != nil {
-			return errors.Join(runErr, writeErr)
-		}
-		if !opts.quiet {
-			printStatsSummary(stderr, report)
-		}
-		return runErr
-	}
-
-	// The explorer query characterizes the job query: each of its shapes with and
-	// without the explorer index meant for it, its capped counts, and GetJob.
-	if opts.query == "explorer" {
-		report, runErr := loadtest.ExplainExplorer(ctx, opts.cfg)
-		if writeErr := writeArtifact(report.Text(), opts.out, stdout); writeErr != nil {
-			return errors.Join(runErr, writeErr)
-		}
-		if !opts.quiet {
-			printExplorerSummary(stderr, report)
-		}
-		return runErr
-	}
-
-	// The bulk query characterizes BulkJobs: a forced-retry dry run and apply of
-	// two cohorts, with and without the kind explorer index, batch by batch.
-	if opts.query == "bulk" {
-		report, runErr := loadtest.ExplainBulk(ctx, opts.cfg)
-		if writeErr := writeArtifact(report.Text(), opts.out, stdout); writeErr != nil {
-			return errors.Join(runErr, writeErr)
-		}
-		if !opts.quiet {
-			printBulkSummary(stderr, report)
-		}
-		return runErr
-	}
-
-	report, runErr := loadtest.ExplainClaim(ctx, opts.cfg)
-
-	// The artifact is written even when the run failed. A matrix that died on its
-	// last variant still measured every one before it, and discarding those would
-	// make a partial result indistinguishable from no result.
-	if writeErr := writeArtifact(report.Text(), opts.out, stdout); writeErr != nil {
-		return errors.Join(runErr, writeErr)
-	}
-	if !opts.quiet {
-		printSummary(stderr, report)
-	}
-	return runErr
 }
 
 // writeArtifact renders the artifact text to the chosen destination.

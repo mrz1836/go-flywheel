@@ -83,27 +83,13 @@ func ExplainExplorer(ctx context.Context, cfg ExplainConfig) (ExplorerExplainRep
 	}
 	report := ExplorerExplainReport{Target: redactDSN(cfg.DSN), Jobs: cfg.Jobs}
 
-	admin, err := openPool(cfg.DSN, 2)
+	schema, err := openExplainSchema(ctx, cfg.DSN, explainSession{Conns: 4, UTC: true, Storage: StorageDefault})
+	report.Schema = schema.name
 	if err != nil {
-		return report, fmt.Errorf("loadtest: open admin pool: %w", err)
-	}
-	defer closePool(admin)
-	schema := newSchemaName()
-	report.Schema = schema
-	if err = createSchema(ctx, admin, schema); err != nil {
 		return report, err
 	}
-	defer func() { _ = dropSchema(context.WithoutCancel(ctx), admin, schema) }()
-
-	// UTC, as in ExplainStats: the zone of the seed and of every window bound.
-	db, err := openPool(withSearchPath(cfg.DSN, schema)+"&timezone=UTC", 4)
-	if err != nil {
-		return report, fmt.Errorf("loadtest: open work pool: %w", err)
-	}
-	defer closePool(db)
-	if err = installSchema(ctx, db, IndexesFull, StorageDefault); err != nil {
-		return report, err
-	}
+	defer schema.close(ctx)
+	db := schema.db
 
 	end := seedEpoch.Add(explorerExplainDays * 24 * time.Hour)
 	if err = seedExplorerJobs(ctx, db, cfg.Jobs, end); err != nil {

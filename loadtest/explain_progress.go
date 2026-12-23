@@ -55,28 +55,13 @@ func ExplainProgress(ctx context.Context, cfg ExplainConfig) (ProgressExplainRep
 		Target: redactDSN(cfg.DSN), Jobs: cfg.Jobs, ParentChildren: progressChildren,
 	}
 
-	admin, err := openPool(cfg.DSN, 2)
+	schema, err := openExplainSchema(ctx, cfg.DSN, explainSession{Conns: 2, Storage: StorageDefault})
+	report.Schema = schema.name
 	if err != nil {
-		return report, fmt.Errorf("loadtest: open admin pool: %w", err)
-	}
-	defer closePool(admin)
-
-	schema := newSchemaName()
-	report.Schema = schema
-	if err = createSchema(ctx, admin, schema); err != nil {
 		return report, err
 	}
-	defer func() { _ = dropSchema(context.WithoutCancel(ctx), admin, schema) }()
-
-	db, err := openPool(withSearchPath(cfg.DSN, schema), 2)
-	if err != nil {
-		return report, fmt.Errorf("loadtest: open work pool: %w", err)
-	}
-	defer closePool(db)
-
-	if err = installSchema(ctx, db, IndexesFull, StorageDefault); err != nil {
-		return report, err
-	}
+	defer schema.close(ctx)
+	db := schema.db
 	if err = seedProgressTable(ctx, db, cfg.Jobs); err != nil {
 		return report, err
 	}
@@ -89,7 +74,7 @@ func ExplainProgress(ctx context.Context, cfg ExplainConfig) (ProgressExplainRep
 	report.Server = scalarString(ctx, db, `SELECT version()`)
 	report.TableBytes = scalarInt(ctx, db, `SELECT pg_total_relation_size('jobs')`)
 
-	statements, err := captureProgressSQL(ctx, cfg, schema)
+	statements, err := captureProgressSQL(ctx, cfg, schema.name)
 	if err != nil {
 		return report, err
 	}

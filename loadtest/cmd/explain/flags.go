@@ -77,9 +77,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	if opts.timeout <= 0 {
 		return options{}, fmt.Errorf("explain: -timeout must be positive, got %s", opts.timeout)
 	}
-	switch opts.query {
-	case "claim", "progress", "stats", "explorer", "bulk":
-	default:
+	if _, ok := queries()[opts.query]; !ok {
 		return options{}, fmt.Errorf("explain: -query must be claim, progress, stats, explorer, or bulk, got %q", opts.query)
 	}
 	if opts.cfg.DSN == "" {

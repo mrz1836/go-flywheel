@@ -111,30 +111,13 @@ func ExplainStats(ctx context.Context, cfg ExplainConfig) (StatsExplainReport, e
 		Target: redactDSN(cfg.DSN), Runs: cfg.Jobs, Kinds: statsExplainKinds, Days: statsExplainDays,
 	}
 
-	admin, err := openPool(cfg.DSN, 2)
+	schema, err := openExplainSchema(ctx, cfg.DSN, explainSession{Conns: 4, UTC: true, Storage: StorageTuned})
+	report.Schema = schema.name
 	if err != nil {
-		return report, fmt.Errorf("loadtest: open admin pool: %w", err)
-	}
-	defer closePool(admin)
-	schema := newSchemaName()
-	report.Schema = schema
-	if err = createSchema(ctx, admin, schema); err != nil {
 		return report, err
 	}
-	defer func() { _ = dropSchema(context.WithoutCancel(ctx), admin, schema) }()
-
-	// The session runs in UTC, the zone of the seed and of every window this
-	// characterization binds, so whatever the server derives from a time in the
-	// session's zone, and every time a plan prints, reads in the zone the fixture
-	// was written in.
-	db, err := openPool(withSearchPath(cfg.DSN, schema)+"&timezone=UTC", 4)
-	if err != nil {
-		return report, fmt.Errorf("loadtest: open work pool: %w", err)
-	}
-	defer closePool(db)
-	if err = installSchema(ctx, db, IndexesFull, StorageTuned); err != nil {
-		return report, err
-	}
+	defer schema.close(ctx)
+	db := schema.db
 
 	end := seedEpoch.Add(statsExplainDays * 24 * time.Hour)
 	if err = seedStatsHistory(ctx, db, cfg.Jobs, end); err != nil {

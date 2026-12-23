@@ -741,31 +741,13 @@ func ExplainClaim(ctx context.Context, cfg ExplainConfig) (ExplainReport, error)
 		Variants:   variants,
 	}
 
-	admin, err := openPool(cfg.DSN, 2)
+	schema, err := openExplainSchema(ctx, cfg.DSN, explainSession{Conns: 2, Storage: StorageDefault})
+	report.Schema = schema.name
 	if err != nil {
-		return report, fmt.Errorf("loadtest: open admin pool: %w", err)
-	}
-	defer closePool(admin)
-
-	schema := newSchemaName()
-	report.Schema = schema
-	if err = createSchema(ctx, admin, schema); err != nil {
 		return report, err
 	}
-	// The schema is dropped even when the run fails: a matrix that aborted
-	// halfway through still leaves a million rows behind otherwise, and the next
-	// run would be measuring against a full disk.
-	defer func() { _ = dropSchema(context.WithoutCancel(ctx), admin, schema) }()
-
-	db, err := openPool(withSearchPath(cfg.DSN, schema), 2)
-	if err != nil {
-		return report, fmt.Errorf("loadtest: open work pool: %w", err)
-	}
-	defer closePool(db)
-
-	if err = installSchema(ctx, db, IndexesFull, StorageDefault); err != nil {
-		return report, err
-	}
+	defer schema.close(ctx)
+	db := schema.db
 	if err = seedClaimable(ctx, db, cfg, queues, classes); err != nil {
 		return report, err
 	}
@@ -779,7 +761,7 @@ func ExplainClaim(ctx context.Context, cfg ExplainConfig) (ExplainReport, error)
 	// every variant then explains the same bytes. Capturing per variant would let
 	// the embedded now() drift between cells and make two plans differ for a
 	// reason the matrix is not about.
-	statements, err := captureStatements(ctx, cfg, schema, queues)
+	statements, err := captureStatements(ctx, cfg, schema.name, queues)
 	if err != nil {
 		return report, err
 	}
