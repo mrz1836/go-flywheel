@@ -64,8 +64,22 @@ if err != nil {
 }
 ```
 
-It used to log a connection the claim can't safely run on and carry on. It now returns `ErrSQLitePragma`. Open a
-file database with the DSN in [the SQLite checklist](RUNBOOK.md#embedder-sqlite-checklist).
+It used to log a connection the claim can't safely run on and carry on. It now returns `ErrSQLitePragma`, so **a
+plain file path, such as `sql.Open("sqlite", "app.db")`, now fails**: it has no WAL. Open the file with the
+parameters your SQLite driver reads:
+
+| Driver | DSN |
+|---|---|
+| `github.com/glebarez/go-sqlite`, `modernc.org/sqlite` | `file:app.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate` |
+| `github.com/mattn/go-sqlite3` | `file:app.db?_journal_mode=WAL&_busy_timeout=5000&_txlock=immediate` |
+
+[The SQLite checklist](RUNBOOK.md#embedder-sqlite-checklist) has the rest of them. An in-memory database needs no
+WAL. `NewSQLiteDriver` also refuses a nil executor, and one on a transaction, with a `*ValidationError` naming
+`DB`: build it on the pool.
+
+`Sweep`, and `NewScheduler` with no `Driver`, build the driver themselves and return the same errors. If you set up
+the connection by other means, `SQLiteOpts.SkipPragmaCheck` in `NewSQLiteDriverWithOptions` skips the check; pass
+that driver to them too, in `SweepOpts.Driver` and `SchedulerConfig.Driver`.
 
 ### `NewScheduler` takes a `SchedulerConfig`
 
@@ -94,11 +108,24 @@ Before:
 err := driver.InsertChild(ctx, tx, flywheel.FollowUp{Kind: "thumbnail", Args: args, Parent: true}, parentID)
 ```
 
-After, return the child from the parent's worker in `Result.FollowUps`, or insert it yourself:
+After, return the child from the parent's worker:
+
+<!-- snippet:follow-up -->
+```go
+return flywheel.Result{FollowUps: []flywheel.FollowUp{
+    {Kind: "thumbnail", Args: args, Parent: true}, // Args is any value: the runtime encodes it
+}}, nil
+```
+
+or insert it yourself, on your transaction:
 
 <!-- snippet:insert-child -->
 ```go
-id, err := flywheel.Enqueue(ctx, client, "thumbnail", args, flywheel.InsertOpts{Exec: tx, Parent: &parentID})
+payload, err := json.Marshal(args) // Enqueue takes JSON bytes
+if err != nil {
+    return "", err
+}
+id, err := flywheel.Enqueue(ctx, client, "thumbnail", payload, flywheel.InsertOpts{Exec: tx, Parent: &parentID})
 ```
 
 A `Driver` of your own can drop the method.
@@ -141,6 +168,15 @@ still running. Going back to the older release has the same problem, so keep a c
 that starts with `x-`, for YAML anchors, is allowed. It also refuses a `--config` path that doesn't exist, a
 negative `runtime.retention`, and an age that is not positive in `prune --older-than` and the retention rules.
 
+In a schedule, it refuses more than one source (`shell.script` with `shell.inline`, or two of `python.script`,
+`python.module` and `python.inline`), and a negative `every`, which it ignored beside a `cron`.
+
+### A cron that never matches is refused
+
+A cron that matches no time within five years, such as 30 February, is an error where the schedule is declared:
+`UpsertPeriodic`, `SchedulerConfig.Periodics`, and the config's `schedules`. It used to be stored, and could hang the
+scheduler.
+
 ### `runtime.default_timeout`
 
 A new key that bounds every attempt of a job with no timeout of its own. Unset, commands still run as long as they
@@ -155,3 +191,17 @@ runtime:
 
 An `http` request had no limit of its own. It now ends after five minutes when neither its `timeout_seconds`, the
 job's `InsertOpts.Timeout` nor the runner's `DefaultTimeout` sets one. For a slower endpoint, set one of them.
+
+### Commands that can't run, and what a failed one leaves
+
+- A command given as a path that is missing or not executable is discarded at once, not retried until its attempts
+  run out. So is a job whose args no worker can run, such as a `shell` job with both a script and inline code.
+- On macOS and Linux, a command that times out, is cancelled or exits non-zero takes its background processes with
+  it. One that exits 0 still leaves them running. A command that must outlive its job starts a session of its own
+  ([Workers and schedules](../cmd/flywheel/README.md)).
+
+### A second signal stops `serve`
+
+The first SIGINT or SIGTERM still waits for running jobs. A second one now cancels them; a cancelled job is retried
+unless that was its last attempt. `runtime.drain_timeout`, or `serve --drain-timeout`, does the same after a limit;
+unset, the wait has none.

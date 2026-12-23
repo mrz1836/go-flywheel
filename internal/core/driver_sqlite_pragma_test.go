@@ -41,6 +41,8 @@ func TestSQLitePragmaCheckRejectsFileWithoutWAL(t *testing.T) {
 	require.ErrorIs(t, err, ErrSQLitePragma)
 	assert.Nil(t, d, "a failed check returns no driver")
 	assert.Contains(t, err.Error(), "journal_mode", "the error names the offending pragma")
+	assert.Contains(t, err.Error(), "_pragma=journal_mode(WAL)", "the fix, for the modernc.org/sqlite drivers")
+	assert.Contains(t, err.Error(), "_journal_mode=WAL", "and for mattn/go-sqlite3, which ignores _pragma")
 }
 
 // TestSQLitePragmaCheckRejectsZeroBusyTimeout proves a WAL file database with the
@@ -51,7 +53,8 @@ func TestSQLitePragmaCheckRejectsZeroBusyTimeout(t *testing.T) {
 
 	_, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{})
 	require.ErrorIs(t, err, ErrSQLitePragma)
-	assert.Contains(t, err.Error(), "busy_timeout")
+	assert.Contains(t, err.Error(), "_pragma=busy_timeout(5000)")
+	assert.Contains(t, err.Error(), "_busy_timeout=5000")
 }
 
 // TestSQLitePragmaCheckRejectsSynchronousOff proves synchronous=OFF is refused: a

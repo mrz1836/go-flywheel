@@ -1562,6 +1562,13 @@ database.
 file:/path/to/app.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_txlock=immediate
 ```
 
+That is the form `github.com/glebarez/go-sqlite` and `modernc.org/sqlite` read. `github.com/mattn/go-sqlite3`
+ignores `_pragma` and has a parameter for each:
+
+```
+file:/path/to/app.db?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL&_foreign_keys=1&_txlock=immediate
+```
+
 | Pragma | Why it is required |
 |---|---|
 | `journal_mode(WAL)` | Readers do not block the claim's writer. **Required for a file database.** An in-memory database cannot use WAL and is exempt from this one requirement. |

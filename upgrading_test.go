@@ -2,6 +2,7 @@ package flywheel_test
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -29,12 +30,15 @@ func TestUpgradingSnippetsRun(t *testing.T) {
 	require.NoError(t, err)
 	tx, err := db.(flywheel.Beginner).Begin(ctx)
 	require.NoError(t, err)
-	childID, err := upgradedInsertChild(ctx, tx, client, []byte(`{}`), parentID)
+	childID, err := upgradedInsertChild(ctx, tx, client, map[string]int{"width": 320}, parentID)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit(ctx))
 	child, err := flywheel.FindJob(ctx, db, childID)
 	require.NoError(t, err)
 	require.Equal(t, parentID, child.ParentJobID)
+	result, err := upgradedFollowUp(map[string]int{"width": 320})
+	require.NoError(t, err)
+	require.Len(t, result.FollowUps, 1)
 }
 
 func upgradedMigrate(ctx context.Context, db flywheel.Executor) error {
@@ -62,11 +66,23 @@ func upgradedScheduler(db flywheel.Executor, client *flywheel.Client) error {
 	return err
 }
 
+func upgradedFollowUp(args any) (flywheel.Result, error) {
+	// snippet:follow-up
+	return flywheel.Result{FollowUps: []flywheel.FollowUp{
+		{Kind: "thumbnail", Args: args, Parent: true}, // Args is any value: the runtime encodes it
+	}}, nil
+	// end snippet
+}
+
 func upgradedInsertChild(
-	ctx context.Context, tx flywheel.Executor, client *flywheel.Client, args []byte, parentID string,
+	ctx context.Context, tx flywheel.Executor, client *flywheel.Client, args any, parentID string,
 ) (string, error) {
 	// snippet:insert-child
-	id, err := flywheel.Enqueue(ctx, client, "thumbnail", args, flywheel.InsertOpts{Exec: tx, Parent: &parentID})
+	payload, err := json.Marshal(args) // Enqueue takes JSON bytes
+	if err != nil {
+		return "", err
+	}
+	id, err := flywheel.Enqueue(ctx, client, "thumbnail", payload, flywheel.InsertOpts{Exec: tx, Parent: &parentID})
 	// end snippet
 	return id, err
 }
