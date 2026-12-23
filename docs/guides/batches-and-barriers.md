@@ -15,80 +15,76 @@ finished, and how to keep one large batch from starving another.
 ## Batch progress, controls, and the fan-in barrier
 
 A worker spawns children by returning `FollowUp{Parent: true}`, and the enqueuing caller sets a child's
-parent with `InsertOpts.Parent`. That lineage pointer is what the batch surface reads.
+parent with `InsertOpts.Parent`. The batch reads and controls below work from that parent id.
 
-**The rollup answers "how is this batch doing?" from one call.** `Progress` returns a `BatchProgress`:
-the per-state child counts, the totals, the parent's own state, and the age of the oldest pending child
-— served by a covering index, so it holds at a hundred thousand children.
+**`Progress` reports how a batch is doing.** It returns a `BatchProgress`: the per-state child counts, the
+totals, the parent's own state, and the age of the oldest pending child. An index serves the counts
+(`jobs_parent_state`), so the read stays cheap on a large batch.
 
+<!-- snippet:progress -->
 ```go
 p, err := flywheel.Progress(ctx, db, parentID)
 // p.CountsByState["succeeded"], p.Total, p.Terminal, p.Pending
 // p.Pending == 0 means the batch is complete.
 ```
 
-An unknown or already-pruned parent is a zero rollup with an empty `ParentState`, not an error: children
-outlive the parent row, so `Progress` reports them either way. `ProgressMany` rolls up several parents in
-a fixed two reads rather than one per parent — a childless or unknown parent still gets an entry, so a
-dashboard tells "no children" from "unknown id". `ProgressByKind` is the parentless form, for a host
-whose batches are defined by what the work is rather than by who spawned it.
+A parent that is unknown, deleted, or already removed by retention is not an error: its `ParentState` is empty,
+and any children that remain are still counted. `ProgressMany` rolls up several parents in two reads, whatever
+their number, and gives a childless or unknown parent an entry too, so a dashboard can tell "no children" from
+"unknown id". `ProgressByKind` rolls up by kind instead of by parent. Neither fills `OldestPendingAge`.
 
-**`paused` is a real, operator-visible state, not a `scheduled_at` trick.** A far-future `scheduled_at`
-would be free, but it is indistinguishable from a legitimately deferred job and invisible to every
-rollup and health sample — the exact class of "a condition encoded as a side effect of another field"
-the runtime avoids. `paused` is the one state that is neither claimable nor terminal: a runner never
-picks it up, and it stays held until a resume returns it to `available`. It is unfinished work, so it
-keeps `RunUntilIdle` polling and stays counted as non-terminal.
+**`paused` is a job state of its own.** No runner claims a paused job, and it stays held until a resume returns
+it to `available`. It is unfinished work, so rollups count it as pending and it keeps `RunUntilIdle` polling.
 
-**Pause, resume, and cancel scope to a whole generation.** Each operates in bounded, per-transaction
-batches — the lease sweep's shape — and reports what it did by reason, so a running attempt is never
-interrupted and a succeeded child is never clobbered:
+**Pause, resume, and cancel act on all of a parent's children.** Each works in batches of
+`ScopeOpts.BatchSize` children (1,000 by default, at most 5,000), one transaction per batch, and counts what it
+left alone by reason. None of them interrupts a running child or changes a finished one:
 
+<!-- snippet:cancel-by-parent -->
 ```go
 res, err := flywheel.CancelByParent(ctx, db, parentID, flywheel.ScopeOpts{})
 // res.Changed cancelled; res.SkippedRunning left in flight; res.SkippedTerminal left as they were.
 ```
 
-`PauseByParent` holds every claimable child; `ResumeByParent` returns the paused ones to `available`,
-preserving a deferred child's schedule. The per-id `CancelJob` and `RetryJob` are guarded to the same
-standard: a job that has already reached a terminal state is left exactly as it is and `ErrJobTerminal`
-is returned, so an operator action can never overwrite a recorded outcome. Re-running a finished job is
-deliberate — `RetryJobWithOptions` with `Force` — and replaying a whole cohort of failures, with a
-restored retry budget, is its own guide: [Replaying work](replay.md). Moving, reprioritizing, holding,
-releasing, or deleting one job is [Changing one job](job-controls.md#changing-one-job). Each of these controls
-records who ran it, and why, in the history of every job it changes:
+`PauseByParent` holds every claimable child; `ResumeByParent` returns the paused ones to `available`, preserving
+a deferred child's schedule. The per-id `CancelJob` and `RetryJob` leave a finished job as it is too, and return
+`ErrJobTerminal`. To re-run a finished job, call `RetryJobWithOptions` with `Force`; to re-run many failures,
+see [Replaying work](replay.md). `CancelJob`, unlike `CancelByParent`, also cancels a running job: see
+[Cancelling a running job](leases-and-cancellation.md#cancelling-a-running-job). Moving, reprioritizing,
+holding, releasing, or deleting one job is [Changing one job](job-controls.md#changing-one-job). Each of these
+controls records who ran it, and why, in the history of every job it changes:
 [Who changed a job, and why](job-controls.md#who-changed-a-job-and-why).
 
 **A retry never starts a job while its attempt still runs.** `RetryJob` refuses a running job with
-`ErrJobRunning` and leaves it and its lease alone: re-queueing it would let a runner start a second
-attempt beside the first, and the job's side effects would happen twice at once. `Force` re-runs
-terminal jobs only; it also refuses a job cancelled while its attempt runs, because a cancel fences that
-attempt without awaiting its worker. Wait for the attempt to finish, or pass
-`RetryOpts{AllowRunning: true}` to re-queue it anyway: the running attempt keeps going, its result is
-discarded, and the work runs twice. That is also the way past a cancelled job whose process died before
-its attempt returned, whose run stays `started`. If the re-queued job's new attempt then crashes, the
-sweep crashes only the run of the attempt it reclaimed: the older attempt keeps its run `started` until
-it returns, so the crash is counted once.
+`ErrJobRunning` and leaves it and its lease alone: re-queueing it would let a runner start a second attempt
+beside the first, and the job's side effects would happen twice at once. `Force` adds finished jobs to what a
+retry accepts; it still refuses a job cancelled while its attempt runs, because a cancel fences that attempt
+without awaiting its worker. Wait for the attempt to finish, or pass `RetryOpts{AllowRunning: true}` to re-queue
+it anyway: the running attempt keeps going, its result is discarded, and the work runs twice. That is also the
+way past a cancelled job whose process died before its attempt returned, whose run stays `started`. If the
+re-queued job's new attempt then crashes, the sweep crashes only the run of the attempt it reclaimed: the older
+attempt keeps its run `started` until it returns, so the crash is counted once.
 
 **A retry can insist on the state you read.** `RetryOpts{IfState: flywheel.StateDiscarded, Force: true}`
-applies only if the job is still `discarded` when its row is locked. A job that moved in the meantime, say
-because someone else retried it first, is left as it is and the call returns `ErrJobStateChanged`, so two
-operators who press the button at once re-run the job once. `IfState` permits nothing by itself: a
+applies only if the job is still `discarded` when its row is locked. A job that moved in the meantime, for
+example because someone else retried it first, is left as it is and the call returns `ErrJobStateChanged`, so
+two operators who retry it at the same moment re-run it once. `IfState` permits nothing by itself: a
 terminal job still needs `Force`.
 
 **The fan-in barrier runs a continuation once a generation completes.** A worker returns `Result.Barrier`
-alongside its children, and the runtime enqueues the continuation exactly once, after the last child
-reaches *any* terminal state — a half-failed generation still gets its finalizer. It is keyed so a
-retried, discarded, or superseded child can never enqueue it twice, and it fires in the transaction
-that makes the last pending child terminal: its finalize, a cancel, or the sweep's discard, so no host
-writes a retry-unsafe counter. `CancelByParent` over a generation's last pending children therefore
-runs the continuation, and the call ends with the batch that fired it, so it never cancels the
-continuation it just enqueued. A cancelled running child counts as terminal at the cancel, so the
-continuation can start while that child's worker is still running. A child whose `UniqueKey` another job
-already holds is not enqueued and not waited for: if every child collides, the continuation is enqueued at
-once. On PostgreSQL that can miss one case: a child the job already had finishes while the finalize that
-declares the barrier is still uncommitted, and the continuation is not enqueued.
+alongside its children, and the runtime enqueues the continuation exactly once, after the last child reaches
+*any* terminal state, so a generation with failures still gets its continuation. The continuation has the unique
+key `barrier:<parent id>`, so a retried, discarded, or superseded child cannot enqueue it twice, and it is
+enqueued in the transaction that makes the last pending child terminal: its finalize, a cancel, or the sweep's
+discard. `CancelByParent` over a generation's last pending children therefore enqueues the continuation, and the
+call ends with the batch that did, so it never cancels the continuation it just enqueued. A generation whose
+children were replayed after the continuation was enqueued does not enqueue it again. A cancelled running child
+counts as terminal at the cancel, so the continuation can start while that child's worker is still running. A
+child whose `UniqueKey` another job already holds is not enqueued and not waited for: if every child collides,
+the continuation is enqueued at once. On PostgreSQL that can miss one case: a child the job already had finishes
+while the finalize that declares the barrier is still uncommitted, and the continuation is not enqueued.
 
+<!-- snippet:barrier -->
 ```go
 return flywheel.Result{
     FollowUps: children,                                  // each with Parent: true
@@ -101,61 +97,49 @@ The continuation's routing is resolved when the barrier is declared and stored w
 Runner's registry, then the spawning job's, so every path that fires the barrier enqueues the same row
 (see [Worker defaults](deploys-and-kinds.md#worker-defaults)).
 
-The continuation reads what the generation produced through `ChildOutputs` — one entry per terminal
-child, its final state paired with its last attempt's recorded output. A barrier-bearing generation is
-bounded by `DriverOpts.BarrierMaxChildren` (default 10,000): the barrier costs an index-only completion
-count per child finalize, so a wider fan-out is refused with `ErrBarrierTooWide`, directing you to a tree
-of bounded generations rather than one that costs `O(children²)`.
+The continuation is itself a child of the same parent, so `job.ParentJobID` names the generation. It reads what
+the generation produced through `ChildOutputs`: one entry per finished child, its final state paired with its
+last attempt's recorded output.
 
-**No barrier timeout ships, by design — anchor your own deadline to progress.** A deadline measured from
-when a batch was *spawned* kills a healthy batch that is merely behind a deep backlog, which is precisely
-when a batch most needs to survive. `BatchProgress.OldestPendingAge` is the signal instead: it measures
-from the least-recently-scheduled *pending* child, so a host that wants a deadline anchors it to how long
-real work has actually been stalled, not to wall-clock age.
+A generation with a barrier has at most `DriverOpts.BarrierMaxChildren` children (10,000 by default), because
+each child's finalize counts the ones still pending. A job that returns more is discarded with
+`ErrBarrierTooWide`: split the work into a tree of smaller generations. A job that returns a barrier and no child
+with `Parent: true` is discarded with `ErrBarrierNoChildren`.
+
+**A barrier has no timeout.** If you need a deadline, measure it with `BatchProgress.OldestPendingAge`, the time
+since the longest-waiting pending child was due. A deadline measured from when the batch was spawned would also
+end a healthy batch that is only behind a deep backlog.
 
 <br>
 
 ## Fairness across parents
 
 **The claim is `ORDER BY priority, scheduled_at`, so equal-priority work is strict FIFO.** A lower
-priority number is claimed first; ties break by schedule time. That is the right default — it is one
-index seek to the front of the queue, `O(batch)` regardless of how deep the backlog is — but it means a
-large batch enqueued first fully drains before a small batch enqueued a minute later gets a single
-claim. When the two batches belong to different parents (or tenants, or customers), that is
-head-of-line blocking, and bulk enqueue makes the starving batch cheap to create.
+priority number is claimed first; ties break by schedule time. That order reads only the front of the queue,
+however deep the backlog is, but it means a large batch enqueued first is claimed in full before a small batch
+enqueued a minute later gets a single claim. When the two batches belong to different parents, tenants or
+customers, the first one starves the second.
 
-**Fairness is expressed through the priority column, at enqueue time — not by reordering the claim.** A
-runtime policy that interleaved parents in the claim would rank the whole ready set with a window
-function before applying the `LIMIT`, which is `O(ready)`: measured against a 166,667-row ready set at
-one million rows, that claim runs in **216 ms** where the shipped claim runs in **0.06 ms**, and a
-priority-band pre-filter still costs 102 ms because computing the band scans the ready set too (see
-[BENCHMARKS](../BENCHMARKS.md)). A runner claims on every poll, so paying that on every claim against
-a deep queue is not an option. So the ranking is moved to enqueue time, where it is paid once per job
-and the claim stays `O(batch)`: give each parent's *n*-th child the same priority band, so the claim's
-existing `(priority, scheduled_at)` order interleaves the parents for free.
+**To interleave batches, band their priorities at enqueue time.** Give each parent's *n*-th child the same
+priority, and the claim's `(priority, scheduled_at)` order takes one child from each parent in turn. The
+runtime does not rank parents in the claim itself, because that would read the whole ready set on every poll:
+with 166,667 ready rows in a table of a million, such a claim takes 216 ms where the shipped one takes 0.06 ms
+([measured](../BENCHMARKS.md#parent-fairness-the-claim-cost-that-chose-the-mechanism)).
 
+<!-- snippet:banding -->
 ```go
-// Round-robin two parents by banding their children's priorities. Child i of every
-// parent shares band base+i, so the claim takes one child from each parent per band
-// instead of draining parent A before parent B is seen.
-for i, item := range parentAChildren {
-    item.Opts.Priority = priorityBase + i
-}
-for i, item := range parentBChildren {
-    item.Opts.Priority = priorityBase + i
+const priorityBase = 100 // the runtime's default priority; zero would mean "unset"
+for _, children := range [][]flywheel.BatchItem{parentA, parentB} {
+    for i := range children {
+        children[i].Opts.Priority = priorityBase + i
+    }
 }
 ```
 
-**Priority still dominates.** Banding interleaves work *of equal urgency*; it does not let a low-priority
-parent jump ahead of a high-priority one. Reserve a range of priority numbers for the band offset (say,
-`base + (i % window)`) so a genuinely more urgent job at a lower base is still claimed first, and the
-banding only decides the order *within* a base.
-
-**A parentless job is its own group of one.** Fairness is keyed on the parent, so a job with no parent
-does not share a band with anyone — id 1000 and id 1001, both parentless and both enqueued at the
-default priority, are claimed in schedule order exactly as they are today. Banding changes nothing for
-work that was never part of a batch; it is a tool for the case where one lineage would otherwise starve
-another.
+**Bands use up priority numbers.** A large batch reaches far past its base: child 5,000 at base 100 has priority
+5,100 and is claimed after every job at a lower number, unbanded ones included. Cap the offset with a window
+(`priorityBase + i%window`) so that a batch stays within a range you reserve, and give work that must run first
+a priority below that range, and work that may wait one above it.
 
 <br>
 
