@@ -47,8 +47,9 @@ func run(ctx context.Context, args []string, stderr io.Writer) int {
 	root := newRootCmd()
 	root.SetArgs(args)
 	if err := root.ExecuteContext(ctx); err != nil {
-		// Many of the library's own errors carry the prefix already.
-		_, _ = fmt.Fprintln(stderr, "flywheel:", strings.TrimPrefix(err.Error(), "flywheel: "))
+		// Many of the library's own errors carry the prefix already, at the start
+		// or inside what a command wrapped around them.
+		_, _ = fmt.Fprintln(stderr, "flywheel:", strings.ReplaceAll(err.Error(), "flywheel: ", ""))
 		return 1
 	}
 	return 0

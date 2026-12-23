@@ -52,6 +52,12 @@ func TestRunPrintsTheProgramNameOnce(t *testing.T) {
 	code := run(t.Context(), []string{"--config", cfg, "jobs", "delete", strings.TrimSpace(out)}, &stderr)
 	assert.Equal(t, 1, code)
 	assert.True(t, strings.HasPrefix(stderr.String(), "flywheel: job has not reached a terminal state"), stderr.String())
+
+	// A command that wraps the library's error does not repeat it either.
+	stderr.Reset()
+	code = run(t.Context(), []string{"schema", "sql", "--dialect", "mysql"}, &stderr)
+	assert.Equal(t, 1, code)
+	assert.Equal(t, 1, strings.Count(stderr.String(), "flywheel: "), stderr.String())
 }
 
 // TestUpdateCommandWiring locks the seam between newRootCmd and the go-selfupdate
