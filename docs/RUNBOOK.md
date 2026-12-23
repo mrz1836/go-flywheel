@@ -4,11 +4,17 @@ How to run the runtime in production and what to do when a signal moves. Every s
 metric or column that shows it and the specific lever that answers it. For the exactly-once guarantees
 these procedures rest on, see [`CONTRACT.md`](CONTRACT.md); for sizing the knobs, [`TUNING.md`](TUNING.md).
 
-Every read this runbook names (what is running, a job and its runs, a queue's depth, stats, error groups,
-schedules, nodes, the control history) is also served as JSON over HTTP when your service mounts the
+**In a hurry?** To stop everything now, go to [Emergency stop](#emergency-stop). When a release is
+mis-processing jobs, go to [Shipping a hotfix](#shipping-a-hotfix).
+
+Most reads this runbook names (what is running, a job and its runs, a queue's depth, stats, error groups,
+schedules, nodes, the control history) are also served as JSON over HTTP when your service mounts the
 operator API, behind its own sign-in: see [`INTEGRATING.md`](INTEGRATING.md#the-operator-http-api). With its
-writes turned on, so is every control it names, recorded in the history under the operator who ran it; the
-`curl` lines below assume `$OPS` is the API's base URL and your sign-in is a bearer token in `$TOKEN`.
+writes turned on, so are the controls on jobs, queues, schedules, limiters and nodes, recorded in the history
+under the operator who ran them. Some calls have no route and need the CLI or Go, among them `GetRun`,
+`RecentRunFinishes`, `Sweep`, `SetPeriodicActive`, `DeletePeriodic`, and the maintenance commands (`prune`,
+`migrate`, `stats rebuild`). The `curl` lines below assume `$OPS` is the API's base URL and your sign-in is a
+bearer token in `$TOKEN`.
 
 <br>
 
@@ -28,9 +34,12 @@ scheduler, so sweep timing lands in the same recorder (without a `Node`, set it 
 | `flywheel_queue_oldest_ready_seconds` | `flywheel.queue.oldest_ready` | gauge | How long has the oldest ready job waited? (lag) |
 | `flywheel_queue_jobs{state}` | `flywheel.queue.jobs{state}` | gauge | How many jobs sit in each state? Every state but `succeeded`, which is history rather than queue (`Overview` counts it). |
 | `flywheel_jobs_claimed_total` | `flywheel.jobs.claimed` | counter | Total jobs claimed. |
+| `flywheel_jobs_started_total` | `flywheel.jobs.started` | counter | Attempts started, by kind and queue. |
 | `flywheel_jobs_finished_total{outcome}` | `flywheel.jobs.finished{outcome}` | counter | State-advancing finalizations by outcome. |
+| `flywheel_jobs_errored_total{error_class}` | `flywheel.jobs.errored` | counter | Failed attempts, by kind and error class: is a failure the downstream's (`transient`, `timeout`) or the job's own (`permanent`, `validation`)? |
 | `flywheel_jobs_retried_total` | `flywheel.jobs.retried` | counter | Scheduled retries. |
 | `flywheel_jobs_superseded_total` | `flywheel.jobs.superseded` | counter | Attempts executed and discarded — the double-execution signal. |
+| `flywheel_sweep_reclaimed_total` | `flywheel.sweep.reclaimed` | counter | Expired leases the sweep took, whether the job runs again or was discarded: attempts whose process died. |
 | `flywheel_sweep_discarded_total` | `flywheel.sweep.discarded` | counter | Jobs the lease sweep discarded: a crash on the job's last attempt, or its `MaxCrashes`-th crash. A steady rate is a job taking its process down. |
 | `flywheel_metrics_dropped_series_total` | none | counter | Series dropped to the cardinality ceiling. |
 
@@ -115,6 +124,11 @@ interrupted: a job whose crashed attempt was its last (`attempt >= max_attempts`
 `DriverOpts.MaxCrashes` set, whose crash was its `MaxCrashes`-th, is discarded rather than returned to
 the queue, and its stub records `job_state = 'discarded'` (`available` for a job that runs again).
 
+**Sweeping without a scheduler.** `Sweep(ctx, db)` runs one pass from a host that has no `Scheduler` to hand,
+such as a maintenance command, and returns how many jobs it reclaimed. It is safe beside a running scheduler.
+When the runners' driver sets `ReclaimGrace` or `MaxCrashes`, call `SweepWithOptions` with that driver: a
+default one knows only the defaults.
+
 **A job that keeps killing its worker ends discarded.** A worker that takes its whole process down — out
 of memory, a fatal runtime error, a panic on a goroutine it started, `os.Exit` — crashes every attempt.
 Each one is reclaimed and claimed again until the job's attempts are spent, and the sweep then discards
@@ -194,7 +208,14 @@ the reclaim grace (`DriverOpts.ReclaimGrace`, 60 seconds by default).
   therefore fails the renewals quickly instead of hanging them. Workers are not interrupted.
 - **Runners stop claiming.** Polls fail and back off (`RunnerConfig.MaxPollBackoff`, 30 seconds by
   default), so a recovering database is not hit ten times a second by every runner.
-- **The scheduler's sweep, ticks and maintenance fail** and log. They resume on the next tick.
+- **The scheduler's sweep, ticks and maintenance fail** and log.
+- **The leading scheduler stands down.** It cannot renew its own lease, so 10 seconds after its last renewal
+  (at the defaults) it logs `jobs: scheduler leader stood down at its deadline` and stops acting. Once the
+  database answers, a scheduler takes the lease at its next poll, within 5 seconds, and logs
+  `jobs: scheduler leadership gained`; it need not be the one that led before. Its sweep then runs on its own
+  cadence. See [The scheduler elects a leader](#the-scheduler-elects-a-leader).
+- **A wake-up listener loses its connection** and reconnects on a backoff of up to 30 seconds. The runners
+  poll until then, and are all woken once when it is back.
 - **A finalize that cannot be written** returns an error, and the attempt's outcome is not recorded. The job
   stays `running` until its lease is reclaimed, and then runs again. Key a worker's side effects with
   `Job.EffectKey` so that second run repeats none of them (see [`CONTRACT.md`](CONTRACT.md)).
@@ -229,6 +250,11 @@ expires.
 
 - `flywheel_jobs_superseded_total` should not have moved. A rise means the outage outlasted lease plus
   grace, and each job it counts ran twice at once.
+- `flywheel_sweep_reclaimed_total` rises by the jobs that did outlast it, and `flywheel_sweep_discarded_total`
+  by those the sweep gave up on. Neither moves during the outage, when no sweep can run.
+- One scheduler leads again: `flywheel status` prints it on its `leader:` line.
+- Schedules fire the runs they missed, as each one's catch-up policy says. To drop them instead, see
+  [Skipping fires a schedule missed](#skipping-fires-a-schedule-missed).
 - Crashed runs from the outage window:
 
   ```sql
@@ -290,7 +316,8 @@ lease sweep logs it when it reclaims the job, just before its `flywheel: lease s
 `outcome` `crashed` and no `error_class`, `error`, or `duration`: there was no worker result to report.
 The `run_id` is the crashed run, empty when the process died before writing it. These lines need the
 slog observer passed to the scheduler as well as the runner: `NodeConfig.Observer` gives it to both.
-`GetRun(ctx, db, runID)` reads the run a line names, with its error, output and timings.
+`GetRun(ctx, db, runID)` reads the run a line names, with its error, output and timings. To see what has
+just finished, whatever the outcome, page `RecentRunFinishes`, newest first, by kind or queue.
 
 **A warn now and then is the retry ladder doing its job.** Repeated warns for one `kind` with the same
 `error` mean the downstream keeps refusing, and each of those jobs ends in a discard once its budget is
@@ -392,6 +419,45 @@ with `ErrSchemaOutdated` naming `job_audit (table)` for the same reason.
 
 <br>
 
+## Finding a job's trace
+
+With [`flywheelotel`](../flywheelotel/README.md) wired in, each attempt runs in a span named `process <kind>`,
+in the trace of the request that enqueued the job. The spans are in your tracing backend; the runtime stores
+only the trace context a job carries.
+
+**From a log line or a job to its trace.** Every failure line carries `job_id` and `run_id`:
+
+- **Search the backend by attribute.** `flywheel.run.id` is the one attempt; `messaging.message.id` is the job
+  id, and finds every attempt of it.
+- **Or read the trace id off the job.** `flywheel jobs inspect <job-id>` prints its metadata, and
+  `GET /v1/jobs/{id}` returns it. In `"traceparent": "00-<trace id>-<parent span id>-<flags>"`, the 32
+  characters after `00-` are the trace id.
+
+**From a span to its job.** Take `messaging.message.id` to `flywheel jobs inspect`, and `flywheel.run.id` to
+`flywheel jobs logs <run-id>`, which prints the lines the attempt captured, or to `GetRun`. A failed attempt's
+span has status `Error` and the class in `error.type`; `flywheel.run.outcome` is what the run row records.
+
+**A job's retries are siblings.** Each attempt is a span of its own under the same parent, so a job that
+failed twice and then succeeded shows three `process` spans in one trace. A follow-up or a barrier
+continuation joins the trace of the job that enqueued it.
+
+**When the trace is not where you expect it:**
+
+- **The job has no `traceparent`,** so its attempt began a trace of its own; search by `messaging.message.id`.
+  Nothing wrote one: the insert went through a `Client` without the insert hook, or on a context with no
+  span; or the job came from `flywheel enqueue` or a schedule. Without a `traceparent`, each retry is a
+  separate trace, too.
+- **The trace was not sampled.** The last two characters of `traceparent` are its flags, and `00` means the
+  request was not sampled. A sampler that follows its parent, the usual default, then drops the attempt's
+  span as well.
+- **The process died.** A span is exported after it ends, so a crashed attempt usually leaves none. Its run
+  reads `crashed`, and the sweep's log line names it.
+- **The runner has no middleware.** Only runners with `flywheelotel.NewMiddleware` in
+  `RunnerConfig.Middleware` make spans; `flywheel serve` sets none.
+- **No runner registers the kind.** A deferred or discarded unknown kind never reaches the middleware.
+
+<br>
+
 ## Holding, moving, or deleting one job
 
 Five controls change one job in place, by its id, and keep its id and its history:
@@ -432,6 +498,7 @@ matches, then apply exactly that, spread over a window so the recovered dependen
 
 **1. Preview.** A dry run changes nothing and reports what the retry would do:
 
+<!-- snippet:bulk-preview -->
 ```go
 ctx = flywheel.WithActor(ctx, flywheel.Actor{Type: flywheel.ActorUser, ID: operator, Reason: "replay the payments outage"})
 spec := flywheel.BulkSpec{
@@ -474,7 +541,11 @@ preview, err := flywheel.BulkJobs(ctx, db, spec)
 
 **2. Apply, pinned to the preview.**
 
+<!-- snippet:bulk-apply -->
 ```go
+if preview.Matched == 0 {
+    return nil // nothing to retry, and nothing to pin an apply to
+}
 spec.DryRun = false
 spec.MaxJobs = int(preview.Matched) // never more than the preview counted
 spec.MaxID = preview.ResumeAfter    // never a job enqueued since
@@ -497,6 +568,9 @@ curl -sX POST "$OPS/v1/bulk/retry" -H "Authorization: Bearer $TOKEN" \
     "max_jobs": 4210, "max_id": "<resume_after from the preview>", "stagger": "15m"}'
 ```
 
+- **Stop when the preview matched nothing.** Its pins are then no pins: a `MaxJobs` of 0 means the default
+  10,000, and an empty `MaxID` sets no ceiling, so an apply would act on whatever has entered the filter since.
+  Over HTTP the same goes for `max_jobs` and `max_id`.
 - **`ErrBulkTooLarge`, nothing changed.** The selection grew since the preview: a job at or below the
   ceiling moved into the filter. Preview again, and apply what the new preview counts.
 - **`ErrBulkTooLarge`, some changed.** The selection grew past `MaxJobs` while the run walked it. The
@@ -673,6 +747,203 @@ the nodes that stopped in the last day, as far back as retention keeps them.
 
 <br>
 
+## Shipping a hotfix
+
+A release is failing one kind of job, or worse, mis-processing it. Hold the work, take the bad build out, put
+a good one in, and then repair what it did. The times are the defaults.
+
+**1. Pause the queue the kind runs on.** The backlog waits instead of spending its retries on the bad build,
+and the pause outlives the deploy.
+
+```bash
+flywheel queues pause billing --reason "hotfix: charge_card double-rounds"
+flywheel queues                       # PAUSED yes; RUNNING falls as attempts finish
+```
+
+In code it is `PauseQueue`; over HTTP, `POST /v1/queues/{queue}/pause`. It holds on every runner within five
+seconds (`RunnerConfig.QueueStateRefresh`), and holds every other kind on that queue too: see
+[Not yet available](#not-yet-available).
+
+Attempts already running finish, on the bad code. To stop one, cancel its job (`flywheel jobs running`, then
+`flywheel jobs cancel <job-id>`): that interrupts the worker only on a runner with
+`RunnerConfig.CooperativeCancel` set, at its next heartbeat. Otherwise the worker runs on and only its result
+is discarded. A cancelled job doesn't run again by itself: retry it with `flywheel jobs retry <job-id> --force`
+once the fix is in.
+
+**2. Drain the nodes running the bad build.** A pause covers one queue; a drain takes the build off all of
+them.
+
+```bash
+flywheel nodes                        # the VERSION column, when NodeConfig.Version is set
+flywheel nodes drain <node-id> --reason "hotfix: charge_card double-rounds"
+flywheel nodes                        # STATE draining, then drained
+```
+
+In code it is `RequestDrain`; over HTTP, `POST /v1/nodes/{node}/drain`. The node stops claiming within one
+heartbeat (`NodeConfig.RegistryInterval`) and reads `drained` when its last attempt returns. Only a node that
+sets `RegistryInterval` can be drained this way. `flywheel serve` registers no node: stop it with SIGTERM,
+which finishes the running jobs before the process exits. It waits for them without a limit, so a
+supervisor's own kill timeout decides what a long job gets.
+
+A drained node's scheduler keeps ticking, on the bad build, until the process stops. If the fault is in a
+declared schedule, stop the process rather than leave it drained.
+
+**3. Deploy the fix, or the previous release.** Stop the drained processes and start the good build. Confirm it
+with `flywheel nodes`: every live node shows the good version. The previous release runs on the newer schema,
+so going back needs no migration ([Stats and the upgrade that brings them](#stats-and-the-upgrade-that-brings-them)).
+
+**Rolling back past a new kind discards its jobs.** The previous release doesn't register a kind the bad one
+added, and a runner discards a job of an unknown kind once it is older than `RunnerConfig.UnknownKindGrace`,
+15 minutes from its enqueue. Jobs held behind a pause are often older than that. Before you resume, pause
+that kind's waiting jobs ([Not yet available](#not-yet-available) has the call), or leave the queue paused
+until a release that registers the kind is out.
+
+**4. Resume.**
+
+```bash
+flywheel queues resume billing --reason "fixed in 1.4.2"
+```
+
+In code it is `ResumeQueue`; over HTTP, `POST /v1/queues/{queue}/resume`. Claims start again within five
+seconds. Watch `flywheel_jobs_errored_total` for the kind stay flat while `flywheel_jobs_finished_total` with
+`outcome="success"` rises. To let the backlog in slowly, cap the queue first (`flywheel queues concurrency
+billing 1`) and clear the cap once the first jobs succeed.
+
+**5. Repair what the bad build did.** Jobs still waiting to retry run by themselves. The rest depends on how
+they ended:
+
+- **Discarded.** Replay them, previewed first, as in [A large recovery](#a-large-recovery), with the bad
+  build's window as `FinalizedFrom` and `FinalizedTo`. A bad build's failures are often `permanent` or
+  `validation`: drop `ErrorClasses` or name those.
+- **Succeeded, but wrong, and safe to run again.** The same, with `States` set to `StateSucceeded`. Only
+  `Retry.Force` retries a finished job, and the filter can't tell a wrong success from a right one, so check
+  the preview's `Sample` and narrow the window until it holds only the jobs you mean.
+- **Succeeded, with a wrong effect outside the database.** A replay does not redo it. It runs the same job, so
+  `Job.EffectKey` returns the same keys, and a provider or a ledger that saw them the first time answers with
+  what it already did. That is what makes replaying the discarded jobs safe, and it is why redoing a wrong
+  effect, a charge for the wrong amount say, takes **a new job**, whose keys are new, and usually one that
+  reverses the first. See [CONTRACT](CONTRACT.md#what-is-not-guaranteed).
+
+A worker that keys no effect repeats on a replay whatever it did before it failed, and a provider forgets a key
+after a time, often a day. Check what such a job had done before you replay it.
+
+<br>
+
+## Emergency stop
+
+Stop all work now, and start it again later, without losing any. Nothing is deleted: jobs wait in their
+queues, and producers go on enqueuing.
+
+**Stop.** Pause every queue, then every schedule. Queues come first because they are what stops work; a
+schedule only adds to it.
+
+<!-- snippet:emergency-stop -->
+```go
+// reason names this incident, and no other pause uses it: the restart matches on it.
+// configured is every queue your runners claim.
+ctx = flywheel.WithActor(ctx, flywheel.Actor{Type: flywheel.ActorUser, ID: operator, Reason: reason})
+queues := slices.Clone(configured)
+listed, listErr := flywheel.ListQueues(ctx, db)
+for _, q := range listed {
+    queues = append(queues, q.Queue)
+}
+schedules, schedulesErr := flywheel.ListPeriodics(ctx, db)
+for _, s := range schedules {
+    queues = append(queues, s.Queue)
+}
+
+errs := []error{listErr, schedulesErr} // one failure must not leave the rest running
+slices.Sort(queues)
+for _, q := range slices.Compact(queues) {
+    errs = append(errs, flywheel.PauseQueue(ctx, db, q))
+}
+for _, s := range schedules {
+    errs = append(errs, flywheel.PausePeriodic(ctx, db, s.Slug))
+}
+return errors.Join(errs...) // nil when everything is paused; safe to run again
+```
+
+`ListQueues` returns the queues that hold an unfinished job or were paused or capped before, so it misses one
+that happens to be empty. That is why the stop also takes the schedules' queues and `configured`, the queues
+your runners are set up with. It doesn't include a schedule or a queue created after it ran: run it again if
+something may have added one. A second run changes nothing already paused.
+
+From a shell, with the CLI and `jq`. It covers the schedules' queues too; pause any other queue your runners
+serve that `flywheel queues` doesn't list by name:
+
+```bash
+STOP="emergency stop: incident 42"
+{ flywheel queues --json; flywheel schedule ls --json; } | jq -r '.[].queue' | sort -u |
+  while read -r q; do flywheel queues pause "$q" --reason "$STOP"; done
+flywheel schedule ls --json | jq -r '.[].slug' | while read -r s; do flywheel schedule pause "$s" --reason "$STOP"; done
+```
+
+Over HTTP, `GET /v1/queues` and `GET /v1/periodics` list them, and `POST /v1/queues/{queue}/pause` and
+`POST /v1/periodics/{slug}/pause` pause each.
+
+**Confirm.** Runners stop claiming within five seconds (`RunnerConfig.QueueStateRefresh`). Then
+`flywheel_queue_inflight` falls to zero as the running attempts finish, which takes as long as the longest of
+them:
+
+- **`flywheel jobs running`** (`ListRunning`, `GET /v1/runs/running`) lists what is left. Cancel what can't
+  wait: the worker is interrupted only with `RunnerConfig.CooperativeCancel`, and the job then runs again only
+  when someone retries it with `--force`.
+- **An attempt whose process died counts as running until the sweep reclaims it,** about two minutes at the
+  defaults: the lease, the reclaim grace, and the sweep interval. A scheduler must be running for that.
+- **A count that keeps being replaced by new jobs** is a runner that isn't seeing the pause: one with
+  `QueueStateRefresh` negative, one serving a queue the stop missed, or one of a release without queue pause.
+  `flywheel jobs running --json` names each job's queue and executor.
+- **Expect lag alarms.** `flywheel_queue_ready` and `flywheel_queue_oldest_ready_seconds` count the jobs of a
+  paused queue, so both climb until the restart.
+
+**Draining is optional.** Drain a node, or stop its process, when its runners ignore the pause or when you are
+replacing it anyway. A drained node takes work again only after a restart, and its scheduler keeps ticking, so
+draining doesn't replace pausing the schedules.
+
+**Restart.** Resume what this stop paused, and nothing else: a queue someone paused last week for another
+reason stays paused. The pause keeps the reason it was made with, so match on it.
+
+<!-- snippet:emergency-restart -->
+```go
+// reason is the one the stop was given.
+ctx = flywheel.WithActor(ctx, flywheel.Actor{Type: flywheel.ActorUser, ID: operator, Reason: "restart after " + reason})
+queues, queuesErr := flywheel.ListQueues(ctx, db)
+schedules, schedulesErr := flywheel.ListPeriodics(ctx, db)
+
+errs := []error{queuesErr, schedulesErr}
+for _, q := range queues {
+    if q.IsPaused && q.PausedBy.Reason == reason {
+        errs = append(errs, flywheel.ResumeQueue(ctx, db, q.Queue))
+    }
+}
+for _, s := range schedules {
+    if s.Paused && s.PausedBy.Reason == reason {
+        errs = append(errs, flywheel.ResumePeriodic(ctx, db, s.Slug))
+    }
+}
+return errors.Join(errs...)
+```
+
+From a shell, with the same `$STOP`:
+
+```bash
+flywheel queues --json | jq -r --arg r "$STOP" '.[] | select(.paused_by.reason == $r).queue' |
+  while read -r q; do flywheel queues resume "$q" --reason "restart after $STOP"; done
+flywheel schedule ls --json | jq -r --arg r "$STOP" '.[] | select(.paused_by.reason == $r).slug' |
+  while read -r s; do flywheel schedule resume "$s" --reason "restart after $STOP"; done
+```
+
+- **Restart in steps when the backlog is large.** Resume one queue, check that its jobs succeed, then the next.
+  A cap (`flywheel queues concurrency <queue> <n>`) or a limiter's budget holds the first rush back; see
+  [Lowering a limit during an incident](#lowering-a-limit-during-an-incident).
+- **A resumed schedule drops the fires it missed** and fires next at its first time after now. Run one you need
+  with `flywheel schedule trigger <slug>`. If every missed fire must run, leave the schedules alone and pause
+  only the queues: their jobs then wait in the queue.
+- **Confirm** that `flywheel queues` and `flywheel schedule ls --json` show no pause with the stop's reason, and
+  that the lag falls.
+
+<br>
+
 ## Symptom: `jobs: wake-up notify failed`
 
 A hub with `WakeupsOpts.Notify` could not send the notifications that carry its wakes to other sessions, and
@@ -816,6 +1087,7 @@ shows how many jobs of the kind are still waiting. A discarded job shows in `fly
 attempts, so a discarded job keeps all of its headroom but the one attempt its discard used, and
 `ResetAttempts` with no `Budget` would add `max_attempts`, which every deferral raised, on top.
 
+<!-- snippet:replay-kind -->
 ```go
 res, err := flywheel.Replay(ctx, db, flywheel.ReplayOpts{
     Kinds:       []string{"the_kind"},
@@ -1008,9 +1280,10 @@ outage say, see [Skipping fires a schedule missed](#skipping-fires-a-schedule-mi
 
 **Stopping a declared schedule.** Pause it, and say why: `PausePeriodic` (`flywheel schedule pause <slug>
 --reason "provider outage"`) holds it through every restart, because no start, reconcile, or
-`UpsertPeriodic` writes the pause. The pause records who paused it and the reason, which `flywheel
-schedule ls` shows beside it, and writes a `paused` entry to the control history. Each start still applies
-the declaration's kind, queue, args, and cadence to it, and says it found the schedule paused.
+`UpsertPeriodic` writes the pause. The pause records who paused it, which `flywheel schedule ls` shows
+beside it, and the reason, which its `--json` adds, and writes a `paused` entry to the control history. Each
+start still applies the declaration's kind, queue, args, and cadence to it, and says it found the schedule
+paused.
 `ResumePeriodic` (`flywheel schedule resume <slug> --reason …`) releases it at its first fire time after
 now; the fires it missed while paused are not run. `SetPeriodicActive(false)` (`flywheel schedule
 disable`) is the declaration's switch instead: it holds while the scheduler runs — the reconcile only
@@ -1200,6 +1473,36 @@ column, `varchar` where the runtime declares `text`, a default on a column the r
 SQLite a type with the same affinity, such as `BOOLEAN`. `flywheel doctor` lists them under `differences:`
 as information, and `InspectSchemaWithOptions` with `Strict` reports them with `Compatible` set. Columns,
 indexes and constraints of your own on the runtime's tables are never reported.
+
+<br>
+
+## Not yet available
+
+Two things an operator may look for don't exist. Each has a workaround, and a contribution is welcome.
+
+**Pausing a kind.** A pause holds a queue, a schedule, a parent's children, or one job, never a kind.
+
+- **Give a kind you may need to stop a queue of its own.** Pausing that queue is then pausing the kind.
+- **During an incident, pause the kind's waiting jobs in bulk,** with the call below.
+
+<!-- snippet:hold-kind -->
+```go
+res, err := flywheel.BulkJobs(ctx, db, flywheel.BulkSpec{
+    Query: flywheel.JobQuery{
+        Kinds:  []string{"charge_card"},
+        States: []flywheel.JobState{flywheel.StateAvailable, flywheel.StateRetryable, flywheel.StateScheduled},
+    },
+    Action: flywheel.BulkPause,
+})
+```
+
+Over HTTP it is `POST /v1/bulk/pause`. It holds only the jobs waiting when it runs: one enqueued later is
+claimed as usual, and one running then is skipped. Release them with the same filter, `States` set to
+`StatePaused`, and `BulkResume`, which also releases any job of the kind that someone paused on its own.
+
+**Replay and bulk actions from the CLI.** `flywheel jobs retry` takes one job. For more, run the Go in
+[A large recovery](#a-large-recovery) from a small program, or call the operator API's `/v1/bulk/…` and
+`/v1/replay` routes with `curl`.
 
 <br>
 

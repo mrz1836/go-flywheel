@@ -35,18 +35,26 @@ const migratingGuide = "docs/MIGRATING.md"
 // too, so none is compiled for nothing.
 func TestMigratingGuideSnippetsCompile(t *testing.T) {
 	t.Parallel()
-	guide, err := os.ReadFile(migratingGuide)
+	requireSnippetsCompiled(t, migratingGuide, "migrating_guide_test.go")
+}
+
+// requireSnippetsCompiled checks that the marked Go blocks of the page at
+// pagePath and the snippet regions of the test file at sourcePath are the same
+// snippets, block for region, in both directions.
+func requireSnippetsCompiled(t *testing.T, pagePath, sourcePath string) {
+	t.Helper()
+	page, err := os.ReadFile(pagePath) //nolint:gosec // a path a test in this package names
 	require.NoError(t, err)
-	source, err := os.ReadFile("migrating_guide_test.go")
+	source, err := os.ReadFile(sourcePath) //nolint:gosec // a path a test in this package names
 	require.NoError(t, err)
 
-	documented := guideSnippets(t, string(guide))
+	documented := guideSnippets(t, string(page))
 	compiled := sourceSnippets(t, string(source))
 	require.NotEmpty(t, compiled)
 	require.Equal(t, sortedKeys(compiled), sortedKeys(documented),
-		"the guide's marked blocks and this file's regions name the same snippets")
+		"%s's marked blocks and %s's regions name the same snippets", pagePath, sourcePath)
 	for name, code := range compiled {
-		assert.Equal(t, code, documented[name], "snippet %s: the guide's block differs from the code compiled here", name)
+		assert.Equal(t, code, documented[name], "snippet %s: the block in %s differs from the code compiled in %s", name, pagePath, sourcePath)
 	}
 }
 
@@ -74,7 +82,7 @@ func guideSnippets(t *testing.T, page string) map[string]string {
 }
 
 // sourceSnippets returns each `// snippet:NAME` … `// end snippet` region of
-// this file, by name, with one level of indentation removed and tabs read as
+// a test file, by name, with one level of indentation removed and tabs read as
 // four spaces.
 func sourceSnippets(t *testing.T, source string) map[string]string {
 	t.Helper()
