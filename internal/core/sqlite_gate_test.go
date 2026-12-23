@@ -104,14 +104,14 @@ func TestRunnerConvertsBeforeItClaimsSQLite(t *testing.T) {
 		}})
 		h := &captureHandler{}
 		r, ran := gateRunner(t, db, slog.New(h))
-		ctx, cancel := context.WithCancel(fixedClockCtx(gateNow()))
-		defer cancel()
 		done := make(chan error, 1)
-		go func() { done <- r.Run(ctx) }()
+		go func() { done <- r.Run(fixedClockCtx(gateNow())) }()
 
 		assert.Equal(t, "due", receive(t, ran))
-		cancel()
-		require.ErrorIs(t, <-done, context.Canceled)
+		// Stop, not a cancelled context, which would cut the finalize off, close
+		// its connection and drop the in-memory database with it.
+		r.Stop()
+		require.NoError(t, <-done)
 		assert.Zero(t, countRows(t, db, "job_runs WHERE job_id = $1", "later"), "a job due in three hours waits")
 		assert.Equal(t, "2026-03-10 16:00:00+00:00", storedText(t, db, `SELECT CAST(scheduled_at AS TEXT) FROM jobs WHERE id = 'later'`))
 		assert.Equal(t, failures+1, probes.Load())
