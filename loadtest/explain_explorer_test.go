@@ -79,7 +79,7 @@ func TestExplorerExplainReportRenders(t *testing.T) {
 		t.Errorf("artifact carries a credential:\n%s", text)
 	}
 	row := ""
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		if strings.HasPrefix(line, "kind, newest first: 1% of jobs ") {
 			row = line
 		}

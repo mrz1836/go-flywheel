@@ -358,12 +358,10 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 			errs     = make([]error, len(schedulers))
 		)
 		for i, s := range schedulers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				enqueued[i], errs[i] = s.Tick(ctx)
-			}()
+			})
 		}
 		close(start)
 		wg.Wait()

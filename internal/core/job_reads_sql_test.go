@@ -453,12 +453,12 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 			{"one_tag", JobQuery{Tags: []string{"a"}}, []string{"C2", "C1"}},
 			{"any_of_the_tags", JobQuery{Tags: []string{"b", "nightly"}}, []string{"R", "C4", "C2", "P"}},
 			{"parent", JobQuery{ParentJobID: f.id("C3")}, []string{"G1"}},
-			{"priority_max", JobQuery{PriorityMax: intp(50)}, []string{"R", "C2", "P"}},
-			{"priority_range", JobQuery{PriorityMin: intp(11), PriorityMax: intp(50)}, []string{"C2"}},
-			{"attempt_min", JobQuery{AttemptMin: intp(2)}, []string{"C2"}},
+			{"priority_max", JobQuery{PriorityMax: new(50)}, []string{"R", "C2", "P"}},
+			{"priority_range", JobQuery{PriorityMin: new(11), PriorityMax: new(50)}, []string{"C2"}},
+			{"attempt_min", JobQuery{AttemptMin: new(2)}, []string{"C2"}},
 			{
 				"attempt_max",
-				JobQuery{AttemptMax: intp(0)},
+				JobQuery{AttemptMax: new(0)},
 				[]string{"F2", "PA", "SC", "A1", "GG1", "G1", "C5", "C1"},
 			},
 			{"created_window", JobQuery{CreatedFrom: f.at(-80), CreatedTo: f.at(-69)}, []string{"F1", "PA", "SC", "A1"}},
@@ -497,7 +497,7 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 		q := JobQuery{
 			IDs: []string{f.id("C4"), f.id("C3")}, States: []JobState{StateDiscarded, StateSucceeded},
 			Kinds: []string{"reads.item"}, Queues: []string{"reads-main"}, Tags: []string{"b"}, ParentJobID: f.id("P"),
-			PriorityMin: intp(100), PriorityMax: intp(100), AttemptMin: intp(1), AttemptMax: intp(1),
+			PriorityMin: new(100), PriorityMax: new(100), AttemptMin: new(1), AttemptMax: new(1),
 			CreatedFrom: f.at(-107), CreatedTo: f.at(-106), ScheduledFrom: f.at(-107), ScheduledTo: f.at(-106),
 			FinalizedFrom: f.at(-15), FinalizedTo: f.at(-14),
 			ErrorClasses: []ErrorClass{ErrorPermanent, ErrorTimeout}, Fingerprint: "fedcba9876543210",
@@ -602,7 +602,7 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, RunSummary{
 			RunID: f.runs["C2r2"].ID, Attempt: 2, Outcome: string(OutcomeError), ErrorClass: string(ErrorTransient),
 			Error: "disk 100% full_now", StartedAt: f.at(-20), FinishedAt: timePtrUTC(f.runs["C2r2"].FinishedAt),
-			DurationMs: intp(60000),
+			DurationMs: new(60000),
 		}, c2, "a run summary: the error's first line")
 		require.NotNil(t, items["P"].LatestRun)
 		assert.Equal(t, string(OutcomeStarted), items["P"].LatestRun.Outcome)
@@ -621,7 +621,7 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, json.RawMessage(`{"n": 1, "source": "fixture"}`), detail.Metadata)
 		assert.Equal(t, "uk-P", detail.UniqueKey)
 		assert.Equal(t, "uak-P", detail.UniqueActiveKey)
-		assert.Equal(t, intp(60000), detail.TimeoutMs)
+		assert.Equal(t, new(60000), detail.TimeoutMs)
 		assert.Equal(t, &leased, timePtrUTC(detail.LeasedUntil))
 		assert.Equal(t, &BarrierView{
 			Kind: "reads.fold", Queue: "reads-main", ExecutorClass: "gpu", Priority: 7, Args: json.RawMessage(`{"fold": true}`),

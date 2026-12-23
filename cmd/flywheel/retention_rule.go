@@ -22,7 +22,7 @@ func parseRetentionRule(spec string) (flywheel.RetentionRule, error) {
 		rule flywheel.RetentionRule
 		seen = map[string]bool{}
 	)
-	for _, pair := range strings.Split(spec, ",") {
+	for pair := range strings.SplitSeq(spec, ",") {
 		key, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
 		if !ok || key == "" || value == "" {
 			return flywheel.RetentionRule{}, fmt.Errorf("--rule %q: want key=value pairs: kind, state, and keep", spec)

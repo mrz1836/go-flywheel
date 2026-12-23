@@ -120,8 +120,7 @@ func ExampleAlreadyEnqueuedError() {
 	}
 
 	_, err = flywheel.Insert(ctx, client, EmailArgs{To: "a@example.com"}, opts)
-	var dup *flywheel.AlreadyEnqueuedError
-	if errors.As(err, &dup) {
+	if dup, ok := errors.AsType[*flywheel.AlreadyEnqueuedError](err); ok {
 		fmt.Println(dup.ExistingID == first, dup.Key, errors.Is(err, flywheel.ErrAlreadyEnqueued))
 	}
 	// Output: true report:acct-42 true
@@ -511,8 +510,7 @@ func ExamplePermanent() {
 func ExampleSnooze() {
 	err := fmt.Errorf("send report: %w", flywheel.Snooze(30*time.Second))
 
-	var snooze *flywheel.SnoozeError
-	if errors.As(err, &snooze) {
+	if snooze, ok := errors.AsType[*flywheel.SnoozeError](err); ok {
 		fmt.Println(snooze.Delay)
 	}
 	// Output: 30s

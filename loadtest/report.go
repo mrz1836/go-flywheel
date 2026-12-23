@@ -819,7 +819,7 @@ func redactDSN(dsn string) string {
 	// Only the three non-secret keywords survive, so a keyword this function has
 	// never heard of cannot smuggle a secret through.
 	var kept []string
-	for _, field := range strings.Fields(dsn) {
+	for field := range strings.FieldsSeq(dsn) {
 		key, _, found := strings.Cut(field, "=")
 		if !found {
 			continue

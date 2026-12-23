@@ -218,7 +218,7 @@ func storageParameterExpectations(set []StorageParameter) []storageParamExpectat
 		if open < 0 || end <= open {
 			continue
 		}
-		for _, setting := range strings.Split(p.DDL[open+1:end], ",") {
+		for setting := range strings.SplitSeq(p.DDL[open+1:end], ",") {
 			name, value, ok := strings.Cut(setting, "=")
 			if !ok {
 				continue
@@ -250,7 +250,7 @@ func readReloptions(ctx context.Context, ex Executor, table string) (map[string]
 	if joined == "" {
 		return out, nil
 	}
-	for _, kv := range strings.Split(joined, ",") {
+	for kv := range strings.SplitSeq(joined, ",") {
 		name, value, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue

@@ -72,9 +72,7 @@ func TestInsertUniqueKeyRaceNamesTheWinnerPostgres(t *testing.T) {
 			start := make(chan struct{})
 			var wg sync.WaitGroup
 			for i := range racers {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					<-start
 					if !tc.onTx {
 						ids[i], errs[i] = Enqueue(ctx, c, "race", []byte(`{}`), tc.opts)
@@ -89,7 +87,7 @@ func TestInsertUniqueKeyRaceNamesTheWinnerPostgres(t *testing.T) {
 					if txErr != nil {
 						errs[i] = txErr
 					}
-				}()
+				})
 			}
 			close(start)
 			wg.Wait()

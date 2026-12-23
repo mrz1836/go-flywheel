@@ -29,7 +29,7 @@ func assertQueueHealthDoesNotCountSucceededJobs(t *testing.T, db Executor) {
 	for _, id := range []string{"qs-done-1", "qs-done-2", "qs-done-3"} {
 		seedJob(t, db, jobRow{
 			ID: id, Kind: "k", State: string(StateSucceeded),
-			ScheduledAt: now.Add(-time.Hour), FinalizedAt: ptrTime(now.Add(-time.Hour)),
+			ScheduledAt: now.Add(-time.Hour), FinalizedAt: new(now.Add(-time.Hour)),
 		})
 	}
 

@@ -205,8 +205,7 @@ func TestProgressIsWrittenAtMostOncePerHeartbeat(t *testing.T) {
 	db := newWALFileDB(t)
 	writes := countProgressWrites(t, db)
 	driver := &countingRenewDriver{Driver: NewSQLiteDriver(db)}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	steady := make(chan struct{})
 	release := make(chan struct{})
@@ -269,8 +268,7 @@ func TestProgressIsWrittenAtMostOncePerHeartbeat(t *testing.T) {
 func TestProgressShowsOnRunsAndRunningJobs(t *testing.T) {
 	t.Parallel()
 	db := newWALFileDB(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	half := 40.0
 	want := RunProgress{Percent: &half, Message: "halfway", Counters: map[string]int64{"rows": 4000}}

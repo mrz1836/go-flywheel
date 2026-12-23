@@ -142,7 +142,7 @@ func reloptionNames(t *testing.T, ddl string) []string {
 	open, end := strings.Index(ddl, "("), strings.LastIndex(ddl, ")")
 	require.True(t, open >= 0 && end > open, "a SET list in %q", ddl)
 	var names []string
-	for _, kv := range strings.Split(ddl[open+1:end], ",") {
+	for kv := range strings.SplitSeq(ddl[open+1:end], ",") {
 		name, _, ok := strings.Cut(kv, "=")
 		require.True(t, ok, "name = value in %q", kv)
 		names = append(names, strings.TrimSpace(name))

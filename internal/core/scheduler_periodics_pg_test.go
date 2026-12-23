@@ -44,12 +44,10 @@ func TestReconcilePeriodicsConcurrentSchedulersInsertOncePostgres(t *testing.T) 
 		errs := make([]error, schedulers)
 		var wg sync.WaitGroup
 		for i, s := range fleet {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				counts[i], errs[i] = s.ReconcilePeriodics(ctx)
-			}()
+			})
 		}
 		close(start)
 		wg.Wait()
@@ -96,12 +94,10 @@ func TestStartupApplyAcrossSchedulersPostgres(t *testing.T) {
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for _, s := range fleet {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			s.applyDeclaredPeriodics(ctx)
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()

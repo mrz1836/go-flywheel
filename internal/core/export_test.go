@@ -240,7 +240,7 @@ func assertSchemaDiffRefuses(t *testing.T, db Executor, want []SchemaDrift) {
 // a statement, which goose drops, and text after the last semicolon.
 func gooseStatements(sql string) (stmts, problems []string) {
 	var cur []string
-	for _, line := range strings.Split(sql, "\n") {
+	for line := range strings.SplitSeq(sql, "\n") {
 		trimmed := strings.TrimSpace(line)
 		switch {
 		case strings.HasPrefix(trimmed, "--"):

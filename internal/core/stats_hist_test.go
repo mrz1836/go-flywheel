@@ -5,7 +5,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -111,7 +111,7 @@ func TestHistQuantileErrorIsSmall(t *testing.T) {
 				h.observe(v)
 				maxMs = max(maxMs, v)
 			}
-			sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+			slices.Sort(samples)
 			for _, q := range []float64{0.50, 0.95, 0.99} {
 				exact := float64(exactQuantile(samples, q))
 				est := float64(h.quantile(q, maxMs))

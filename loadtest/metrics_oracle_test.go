@@ -145,7 +145,7 @@ func scrapeOnce(client *http.Client, url string) (string, bool) {
 func requireValidExposition(t *testing.T, body string) {
 	t.Helper()
 	typed := map[string]bool{}
-	for _, line := range strings.Split(body, "\n") {
+	for line := range strings.SplitSeq(body, "\n") {
 		if line == "" {
 			continue
 		}
@@ -183,7 +183,7 @@ func parseHistogramBuckets(t *testing.T, body, metric string) []bucketPoint {
 	t.Helper()
 	prefix := metric + "_bucket"
 	sums := map[float64]float64{}
-	for _, line := range strings.Split(body, "\n") {
+	for line := range strings.SplitSeq(body, "\n") {
 		if !strings.HasPrefix(line, prefix) {
 			continue
 		}
@@ -213,7 +213,7 @@ func labelValue(line, key string) (string, bool) {
 	if open < 0 || end < open {
 		return "", false
 	}
-	for _, pair := range strings.Split(line[open+1:end], ",") {
+	for pair := range strings.SplitSeq(line[open+1:end], ",") {
 		k, v, ok := strings.Cut(pair, "=")
 		if ok && k == key {
 			return strings.Trim(v, `"`), true

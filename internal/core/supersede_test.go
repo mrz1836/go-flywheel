@@ -22,8 +22,7 @@ func TestSupersedeReplacesFinishForALostClaim(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	driver := NewSQLiteDriver(db)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	worker := &leaseWorker{release: make(chan struct{})}
 	reg := NewRegistry()

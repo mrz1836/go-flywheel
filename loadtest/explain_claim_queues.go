@@ -227,11 +227,10 @@ func planRowsTotal(line string) (total int64, exact bool) {
 
 // parseLabeledFloat reads the decimal number that follows label, or zero.
 func parseLabeledFloat(s, label string) float64 {
-	i := strings.Index(s, label)
-	if i < 0 {
+	_, rest, ok := strings.Cut(s, label)
+	if !ok {
 		return 0
 	}
-	rest := s[i+len(label):]
 	end := 0
 	for end < len(rest) && (rest[end] >= '0' && rest[end] <= '9' || rest[end] == '.') {
 		end++

@@ -259,7 +259,7 @@ func TestRunnerDiscardsAnUnregisteredKindOnceTheWindowHasPassed(t *testing.T) {
 // was enqueued with (budget) and is due again no later than edge.
 func (f *unknownKindFixture) walkWindow(t *testing.T, r *Runner, id string, budget int, edge time.Time) int {
 	t.Helper()
-	for deferrals := 0; deferrals < 100; deferrals++ {
+	for deferrals := range 100 {
 		f.pollOne(t, r)
 		row := loadJobRow(t, f.db, id)
 		if row.State != string(StateScheduled) {

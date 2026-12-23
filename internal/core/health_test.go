@@ -16,15 +16,12 @@ import (
 //nolint:gochecknoglobals // shared deterministic test anchor
 var healthAnchor = time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
 
-// ptrTime returns a pointer to t for seeding nullable time columns.
-func ptrTime(t time.Time) *time.Time { return &t }
-
 // seedDiscarded seeds a terminal discarded job finalized at finalizedAt.
 func seedDiscarded(t *testing.T, db Executor, id string, finalizedAt time.Time, attempt int) {
 	t.Helper()
 	seedJob(t, db, jobRow{
 		ID: id, Kind: "k", Queue: "default", State: string(StateDiscarded),
-		Attempt: attempt, ScheduledAt: finalizedAt, FinalizedAt: ptrTime(finalizedAt),
+		Attempt: attempt, ScheduledAt: finalizedAt, FinalizedAt: new(finalizedAt),
 		CreatedAt: finalizedAt, UpdatedAt: finalizedAt,
 	})
 }
@@ -125,7 +122,7 @@ func assertRecentFailures(t *testing.T, db Executor) {
 	seedDiscarded(t, db, "d3", now.Add(-48*time.Hour), 1)
 	seedRunErr(t, db, "d3-r1", "d3", 1, ErrorPermanent, "stale")
 	// s1: succeeded — never a failure.
-	seedJob(t, db, jobRow{ID: "s1", Kind: "k", State: string(StateSucceeded), ScheduledAt: now, FinalizedAt: ptrTime(now.Add(-10 * time.Minute))})
+	seedJob(t, db, jobRow{ID: "s1", Kind: "k", State: string(StateSucceeded), ScheduledAt: now, FinalizedAt: new(now.Add(-10 * time.Minute))})
 
 	since := now.Add(-24 * time.Hour)
 	fails, err := RecentFailures(ctx, db, RecentFailuresParams{Since: since, Limit: 50})

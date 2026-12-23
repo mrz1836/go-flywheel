@@ -602,8 +602,8 @@ func isSortNode(line string) bool {
 // nodeLabel strips a plan node's cost and actual-time segments, leaving the node
 // description.
 func nodeLabel(line string) string {
-	if i := strings.Index(line, "  (cost="); i >= 0 {
-		return strings.TrimSpace(line[:i])
+	if before, _, ok := strings.Cut(line, "  (cost="); ok {
+		return strings.TrimSpace(before)
 	}
 	return strings.TrimSpace(line)
 }
@@ -611,11 +611,10 @@ func nodeLabel(line string) string {
 // parseIndexName pulls the index out of an "Index Scan using <name> on ..." line.
 func parseIndexName(line string) string {
 	const marker = " using "
-	i := strings.Index(line, marker)
-	if i < 0 {
+	_, rest, ok := strings.Cut(line, marker)
+	if !ok {
 		return ""
 	}
-	rest := line[i+len(marker):]
 	name, _, _ := strings.Cut(rest, " ")
 	return name
 }
@@ -639,11 +638,10 @@ func parseBuffers(line string) (hit, read int64) {
 // parseLabeledInt reads the integer that follows label, or zero if the label is
 // absent or is not followed by digits.
 func parseLabeledInt(s, label string) int64 {
-	i := strings.Index(s, label)
-	if i < 0 {
+	_, rest, ok := strings.Cut(s, label)
+	if !ok {
 		return 0
 	}
-	rest := s[i+len(label):]
 	end := 0
 	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
 		end++

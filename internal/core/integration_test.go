@@ -76,12 +76,10 @@ func TestRunnerPGSkipLockedConcurrency(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range runners {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			r := newPostgresRunner(t, db, reg, 4)
 			_ = r.RunUntilIdle(ctx)
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -243,12 +241,10 @@ func TestRunnerPGFanOutAtomicityNoDoubleDispatch(t *testing.T) {
 	const runners = 4
 	var wg sync.WaitGroup
 	for range runners {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			r := newPostgresRunner(t, db, reg, 4)
 			_ = r.RunUntilIdle(ctx)
-		}()
+		})
 	}
 	wg.Wait()
 

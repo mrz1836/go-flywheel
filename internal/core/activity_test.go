@@ -139,8 +139,7 @@ func TestActivityLoopEndsWhenDone(t *testing.T) {
 		done:     func() bool { return runs.Load() >= 3 },
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	exited := make(chan struct{})
 	go func() { defer close(exited); a.loop(ctx, slog.New(&captureHandler{})) }()
 

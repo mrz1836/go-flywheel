@@ -151,8 +151,7 @@ func runProcess(ctx context.Context, inv execInvocation, allow []string, maxOut 
 		// so the Runner classifies it as a timeout.
 		return out, fmt.Errorf("exec %q timed out: %w", inv.Command, ctxErr)
 	}
-	var exitErr *exec.ExitError
-	if errors.As(runErr, &exitErr) {
+	if _, ok := errors.AsType[*exec.ExitError](runErr); ok {
 		return out, &execExitError{command: inv.Command, code: out.ExitCode}
 	}
 	return out, fmt.Errorf("exec %q failed to start: %w", inv.Command, runErr)
@@ -163,8 +162,7 @@ func runProcess(ctx context.Context, inv execInvocation, allow []string, maxOut 
 // permanent failures (no retry); every other failure stays transient and retries.
 // The exec, shell, python, and mage workers share it via their Classify method.
 func classify(err error, permanent []int) flywheel.ErrorClass {
-	var notFound *exec.Error
-	if errors.As(err, &notFound) {
+	if _, ok := errors.AsType[*exec.Error](err); ok {
 		return flywheel.ErrorPermanent
 	}
 	var exitErr *execExitError

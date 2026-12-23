@@ -155,7 +155,7 @@ func bulkRefusals() []bulkRefusal {
 		},
 		{
 			name: "a_priority_range_query_jobs_refuses", field: "priority",
-			spec: BulkSpec{Action: BulkCancel, Query: JobQuery{PriorityMin: intp(5), PriorityMax: intp(1)}},
+			spec: BulkSpec{Action: BulkCancel, Query: JobQuery{PriorityMin: new(5), PriorityMax: new(1)}},
 		},
 		{
 			name: "more_query_ids_than_query_jobs_takes", field: "ids",

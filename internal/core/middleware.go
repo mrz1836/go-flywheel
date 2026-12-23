@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -124,11 +125,11 @@ func composeMiddleware(mws []Middleware) (AttemptFunc, error) {
 		return nil, nil //nolint:nilnil // a nil chain is the valid "no middleware" value, not a failure
 	}
 	next := AttemptFunc(runAttempt)
-	for i := len(mws) - 1; i >= 0; i-- {
-		if mws[i] == nil {
+	for i, mw := range slices.Backward(mws) {
+		if mw == nil {
 			return nil, fmt.Errorf("%w: Middleware[%d] is nil", errRunnerMiddleware, i)
 		}
-		if next = mws[i](next); next == nil {
+		if next = mw(next); next == nil {
 			return nil, fmt.Errorf("%w: Middleware[%d] returned a nil AttemptFunc", errRunnerMiddleware, i)
 		}
 	}

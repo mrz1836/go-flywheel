@@ -663,8 +663,7 @@ func nextFires(ctx context.Context, db flywheel.Executor, slug string, n int, af
 // the server's error: it is reported, and answered with a 500, never a 400.
 func retentionStatus(ctx context.Context, db flywheel.Executor, maxAge time.Duration, rules []flywheel.RetentionRule) (any, error) {
 	rows, err := flywheel.RetentionStatus(ctx, db, maxAge, rules)
-	var ve *flywheel.ValidationError
-	if errors.As(err, &ve) {
+	if ve, ok := errors.AsType[*flywheel.ValidationError](err); ok {
 		return nil, fmt.Errorf("opsapi: Config.RetentionRules: %s", ve.Error())
 	}
 	return rows, err

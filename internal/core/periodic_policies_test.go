@@ -180,12 +180,10 @@ func overlapSkipTwoSchedulersSuite(t *testing.T, open dbOpener) {
 			errs  = make([]error, len(schedulers))
 		)
 		for i, s := range schedulers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				_, errs[i] = s.Tick(at(time.Duration(2*round+1+i) * time.Minute))
-			}()
+			})
 		}
 		close(start)
 		wg.Wait()

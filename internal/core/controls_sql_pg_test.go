@@ -65,11 +65,9 @@ func assertConcurrentCancelsDoNotDeadlock(t *testing.T, db Executor, round int) 
 		errs    [2]error
 	)
 	for i := range 2 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			results[i], errs[i] = CancelByParent(ctlCtx(), db, parent, ScopeOpts{BatchSize: 15})
-		}()
+		})
 	}
 	wg.Wait()
 	require.NoError(t, errs[0], "round %d", round)

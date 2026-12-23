@@ -507,7 +507,7 @@ func validateExplorerIndexes(names []string) error {
 // explorerIndexes splits ExplorerIndexes into its names, dropping empty ones.
 func (c Config) explorerIndexes() []string {
 	var out []string
-	for _, n := range strings.Split(c.ExplorerIndexes, ",") {
+	for n := range strings.SplitSeq(c.ExplorerIndexes, ",") {
 		if n = strings.TrimSpace(n); n != "" {
 			out = append(out, n)
 		}

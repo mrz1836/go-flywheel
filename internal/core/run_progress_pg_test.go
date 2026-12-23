@@ -41,8 +41,7 @@ const progressHOTHeartbeat = 100 * time.Millisecond
 func TestProgressWritesKeepTheRunUpdateHOTPostgres(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)
 	writes := countProgressWrites(t, db)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	release := make(chan struct{})
 	w := &progressWorker{work: func(_ context.Context, job *Job[progressArgs]) (Result, error) {

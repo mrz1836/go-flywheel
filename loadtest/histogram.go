@@ -278,22 +278,13 @@ func (m merged) quantile(q float64) time.Duration {
 	if m.n == 0 {
 		return 0
 	}
-	rank := uint64(math.Ceil(q * float64(m.n)))
-	if rank < 1 {
-		rank = 1
-	}
+	rank := max(uint64(math.Ceil(q*float64(m.n))), 1)
 
 	var cumulative uint64
 	for i := range m.counts {
 		cumulative += m.counts[i]
 		if cumulative >= rank {
-			v := bucketEstimate(i)
-			if v < m.min {
-				v = m.min
-			}
-			if v > m.max {
-				v = m.max
-			}
+			v := min(max(bucketEstimate(i), m.min), m.max)
 			return time.Duration(v)
 		}
 	}

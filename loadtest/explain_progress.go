@@ -108,10 +108,7 @@ func ExplainProgress(ctx context.Context, cfg ExplainConfig) (ProgressExplainRep
 // It is fixture, not a measured insert, so it goes through generate_series rather
 // than the bulk path — the same choice seedTerminal makes.
 func seedProgressTable(ctx context.Context, db pgdb, jobs int) error {
-	leaves := jobs - progressChildren - 1
-	if leaves < 0 {
-		leaves = 0
-	}
+	leaves := max(jobs-progressChildren-1, 0)
 	at := seedEpoch
 
 	// The parent itself, terminal.

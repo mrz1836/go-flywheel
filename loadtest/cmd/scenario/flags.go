@@ -235,7 +235,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 // flag. Empty selects none.
 func parseExplorerIndexes(list string) ([]string, error) {
 	var names []string
-	for _, n := range strings.Split(list, ",") {
+	for n := range strings.SplitSeq(list, ",") {
 		n = strings.TrimSpace(n)
 		if n == "" {
 			continue
