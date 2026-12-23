@@ -1,8 +1,9 @@
 # Tuning guide
 
-Every recommendation here cites a measurement from [`BENCHMARKS.md`](BENCHMARKS.md) — nothing is
-reasoned from first principles. The numbers come from a developer laptop (Apple M4, local PostgreSQL
-17.10), so treat absolute throughput as a floor and the *relative* effects as the transferable result.
+What each setting does, when to move it, and what moving it measured. Every number comes from
+[`BENCHMARKS.md`](BENCHMARKS.md), which names the machine and server behind each; a section with no measurement
+says so. The machines are developer laptops, so rely on the *relative* effects rather than the absolute
+throughput.
 Percentiles carry a ±15.5 % relative error from the histogram bucketing; count, min, max, and mean are
 exact.
 
@@ -17,10 +18,11 @@ move them.
 (default `LeaseDuration / 3`, floored at 1 s) is how often a live worker renews it. A live worker is
 never reclaimed, because each renewal pushes `leased_until` ahead of the sweep's cutoff.
 
-- **Size `LeaseDuration` to comfortably exceed your worker's p99 duration**, read from
-  `flywheel_job_duration_seconds`. The lease is the recovery deadline for a *crashed* worker — too long
-  and a genuinely dead job waits that long before its work is retried; too short and a slow-but-alive
-  worker risks reclaim if the heartbeat ever stalls.
+- **Size `LeaseDuration` to how soon a crash must be noticed, not to how long a job runs.** The heartbeat renews
+  the lease for as long as the worker is alive, so a job may outlast it many times over. Too long, and a dead
+  worker's job waits that much longer before it runs again; too short, and a heartbeat that stalls leaves less time
+  to renew. Only with the heartbeat off must the lease exceed the longest job, whose duration
+  `flywheel_job_duration_seconds` shows.
 - **`DriverOpts.ReclaimGrace` (default 60 s) is how long a lease must have been expired before the sweep
   reclaims it, and it is what lets running jobs survive a database outage.** While the database is away no
   renewal lands and every lease lapses, so without a grace the first sweep after it returns reclaims every
@@ -41,8 +43,9 @@ never reclaimed, because each renewal pushes `leased_until` ahead of the sweep's
   interval floors at one second, so a lease at or under three seconds gets less renewal headroom than
   the `/3` divisor promises, and one at or under a second gets none. Short-lease deployments should set
   the cadence by hand.
-- **Watch `flywheel_jobs_superseded_total`.** A nonzero supersede rate means work is running twice: the
-  lease is too short for the workload, or the heartbeat is disabled (`HeartbeatInterval < 0`) or failing.
+- **Watch `flywheel_jobs_superseded_total`.** A steady supersede rate means work is running twice: the
+  heartbeat is disabled (`HeartbeatInterval < 0`) or failing for longer than the lease and the grace. Cancelling a
+  running job supersedes its attempt too.
   The mass-lease-expiry load test reclaimed 44 leases and superseded exactly 44 attempts — supersede
   count tracks reclaim count one-for-one.
 - **With `RunnerConfig.CooperativeCancel`, `HeartbeatInterval` is also how long a cancel takes to reach a
@@ -88,13 +91,13 @@ holds its slot. A line counts its message plus its attributes as JSON against th
 `Concurrency` is the worker-pool size: the runner claims to fill its free slots and dispatches each job
 independently, so a slow job occupies one slot rather than stalling the batch behind it.
 
-- **Removing the old batch barrier was worth 4.2× on a mixed-speed workload** — 10 % of jobs at 20× the
-  base duration. Slot utilization went from 24.4 % to 95.4 % and throughput from 247 to 1,036 jobs/s,
-  with no change to the workload. On a *uniform* workload the same change is worth nothing measurable
-  (there is no straggler to wait for), so the win scales with how heavy-tailed your durations are.
-- **Size the connection pool to Concurrency plus headroom.** Each concurrent worker that touches the
-  database needs a connection, plus one for the runner's claim and one for the heartbeat writes. A pool
-  smaller than `Concurrency` caps effective parallelism below the pool size you configured.
+- **Independent slots matter most when durations vary.** On a workload with 10 % of jobs at 20× the base
+  duration, they kept 95.4 % of the slots busy, against 24.4 % when each batch waits for its slowest job, and ran
+  1,036 jobs/s against 247. On a *uniform* workload the difference is not measurable.
+- **Size the connection pool to `runners × (concurrency + 1) + 1`,** as `flywheel serve` does on PostgreSQL: one
+  connection for each worker, one for each runner's claim, and one for the scheduler. Add one for each side of a
+  `Wakeups` hub ([Wake-ups](#wake-ups)) and what your own code uses. A smaller pool makes workers and heartbeats
+  wait for a connection.
 - **`ClaimBatchSize` is almost always best left zero** (claim exactly the free-slot count). Set it below
   `Concurrency` only to smooth claim bursts across a large fleet; it is never raised above the free-slot
   count, because a claimed job the runner cannot immediately start is a job leased and not running.
@@ -118,14 +121,14 @@ the claim's shape.
 - **On a single-queue runner an empty poll is a cheap index probe** — 0.012–0.019 ms at a million rows
   — so a short poll interval costs almost nothing and buys lower pickup latency. This is the deployment
   the claim index is built for.
-- **A runner naming more than one queue cannot use the ordered index scan** once its queues hold work: its
-  claim scans and sorts every ready job in them, about 0.5 s at a million (115 ms at 100,000), whether it names 2
-  queues or 50. Its empty poll is still a probe. The fix is not a longer poll interval — it is a runner per
-  queue, whose claim stays a 0.2 ms index scan at any depth, and `flywheel serve` runs one on PostgreSQL
-  unless `runtime.runner_per_queue` is false. Each runner has its own `Concurrency` and claim loop, so size the
-  pool for `runners × (concurrency + 1) + 1` connections, as `serve` does. A claim that kept one runner and walked each queue's
-  index in its place was measured and not adopted: it is fast when busy, but slower than today's claim when
-  idle ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)).
+- **A runner naming more than one queue cannot use the ordered index scan** once its queues hold work: its claim scans
+  and sorts every ready job in them, about 0.5 s at a million (115 ms at 100,000), whether it names 2 queues or 50.
+  Its empty poll is still a probe. The fix is not a longer poll interval — it is a runner per queue, whose claim stays
+  a 0.2 ms index scan at any depth, and `flywheel serve` runs one on PostgreSQL unless `runtime.runner_per_queue` is
+  false. Each runner has its own `Concurrency` and claim loop, so size the pool for `runners × (concurrency + 1) + 1`
+  connections, as `serve` does. A claim that kept one runner and walked each queue's index in its place was measured
+  and not adopted: it is fast when busy, but slower than today's claim when idle
+  ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)).
 - **A large future-dated backlog costs a poll nothing on PostgreSQL 18,** whose index skip scan seeks past it.
   On PostgreSQL 17 (no longer supported) every poll of a queue with nothing due reads the claim index entry of every
   job scheduled ahead in it, as does a claim whose due jobs sit at a higher priority number than the backlog:
@@ -135,9 +138,8 @@ the claim's shape.
   work due now, so an idle poll of seconds costs it nothing in latency ([Wake-ups](#wake-ups)).
 - **When the database is unavailable, consecutive poll failures climb an exponential ladder** from
   `PollInterval` to `MaxPollBackoff` (30 s default) with jitter, resetting on the first success. Against
-  a 60-second outage this cut refused claims from 42,676 to 56 (762× fewer) and stopped the error log
-  from filling a disk. `MaxPollBackoff` floors at `2 × PollInterval`, so it can never poll more slowly
-  than twice the base interval.
+  a 60-second outage this cut refused claims from 42,676 to 56 (762× fewer), and the error lines with
+  them. A `MaxPollBackoff` below `2 × PollInterval` is raised to it, so the ladder always has a step to climb.
 
 <br>
 
@@ -158,7 +160,7 @@ whether to wire a hub, whether to turn its notifications on, and whether to list
 - **An insert in your own transaction needs your commit.** go-flywheel cannot see it, so it wakes nothing until
   you do: give the transaction's executor an `AfterCommit` method, or call `Wake` once the commit returns
   ([`COOKBOOK.md`](COOKBOOK.md#9-enqueue-inside-your-own-transaction--pgx-databasesql-or-an-orm)). Without
-  either, the job waits for the next poll, as every job did before.
+  either, the job waits for the next poll.
 - **`WakeupsOpts.Notify` carries the wakes out of the process,** on PostgreSQL. The hub then also sends a
   `NOTIFY` on the channel `flywheel` (`flywheel_<schema>` outside `public`), with the queue as its payload,
   after each commit that wakes, for a session that listens there. It sends it on a connection it borrows from
@@ -204,11 +206,11 @@ per paused queue or per node, so the levers are how fast each takes hold.
   fifty reads a second. A negative value turns the check off: the runner reads nothing, claims every
   queue, needs no `job_queues`, and ignores a pause and a cap, an
   [emergency stop](RUNBOOK.md#emergency-stop)'s included.
-- **`NodeConfig.RegistryInterval`: the heartbeat.** A registering node writes one update of its row per
-  interval, after one read of whether a drain was requested, plus an insert at start, an update at each
-  `AddRunner` and `RemoveRunner`, and an update at stop. It bounds how fast a drain takes hold (one heartbeat) and how fresh the in-flight counts are. Keep
-  it well below `ListNodesParams.StaleAfter` (a minute by default) or a healthy node reads stale between
-  beats: fifteen seconds is a quarter of the default.
+- **`NodeConfig.RegistryInterval`: the heartbeat.** A registering node writes one update of its row per interval,
+  after one read of whether a drain was requested, plus an insert at start, an update at each `AddRunner` and
+  `RemoveRunner`, and an update at stop. It bounds how fast a drain takes hold (one heartbeat) and how fresh the
+  in-flight counts are. Keep it well below `ListNodesParams.StaleAfter` (a minute by default) or a healthy node reads
+  stale between beats: fifteen seconds is a quarter of the default.
 - **`SchedulerConfig.NodeRetention` (7 days): how far back node rows reach.** The registering Node whose
   Scheduler leads deletes the rows of nodes silent for longer, at start and hourly, in batches of 1,000
   through `job_nodes_heartbeat`. A row is one process lifetime, so the table holds about your node count
@@ -287,19 +289,16 @@ is how many missed buckets one fire enqueues after downtime, and how late a `Cat
 
 ## Sweep, retention, and scoped batch sizes
 
-Both maintenance operations work in bounded batches, one transaction per batch, because the unbounded
-versions did not degrade at depth — they *stopped working*. A single `IN (?)` list binds one parameter
-per row and PostgreSQL's extended protocol rejects a statement carrying more than 65,535 of them, so a
-pool that died holding more than ~65 k leases left a backlog the sweep could never clear.
+The lease sweep and retention work in bounded batches, one transaction per batch, because an unbounded statement
+fails at depth: it binds one parameter per row, and PostgreSQL rejects a statement with more than 65,535 of them.
 
 - **Leave `SweepBatchSize` and `RetentionBatchSize` at their defaults** unless you have a specific reason.
-  Below the old ceiling, transaction age was linear in backlog at ≈26 µs/row while holding a row lock on
-  every reclaimed job; batching bounds that. The batched sweep drained a million jobs with no client
-  transaction held longer than 76 ms.
+  A sweep's transaction holds a row lock on every job it reclaims, for about 26 µs a row. At the default batch a
+  sweep drained a million jobs with no client transaction held longer than 76 ms.
 - **A smaller batch bounds lock-hold time; a larger one cuts round trips.** Tighten the batch when a
   maintenance pass contends with live traffic; widen it when the database is quiet and you want the
   backlog cleared faster. Bound the first retention prune against an old database with `RetentionMaxBatches`
-  so it does not run unboundedly — see the retention section of [`RUNBOOK.md`](RUNBOOK.md).
+  so it does not run unboundedly ([Bounded retention](RUNBOOK.md#bounded-retention)).
 - **The sweep, retention, the parent-scoped controls, replay and `BulkJobs` take at most 5,000 jobs a
   batch.** A larger `BatchSize`, `SweepBatchSize` or `RetentionBatchSize` reads as 5,000, which keeps every
   statement under both databases' bind limits. A retention pass capped by `RetentionMaxBatches` therefore
@@ -375,9 +374,9 @@ and autovacuum ran at least three times on `jobs` in the final third.
    same table the finished ones sit in, and a unique index on a partitioned table must include the partition
    key, which would split a job's identity across partitions.
 
-Partitioning is not implemented; it would be a later change, made only if the numbers call for it. The
-verdict for the runtime's own defaults waits for a 24-hour soak against a managed database with a
-synchronous standby, and will be recorded here.
+Partitioning is not implemented. The [recorded soak](benchmarks/soak-1h-local.md) ran for one hour against a local
+database: the pruned tables levelled off within half an hour, but an hour is too short for the report to judge
+them. No longer run, and none against a managed database, is recorded, so measure at your own settings.
 
 <br>
 
@@ -400,7 +399,7 @@ default, because an index on `jobs` is paid on every write, not only on the read
   (233 → 549 MB), still with no throughput difference.
 - **Install the kind and queue indexes for an explorer.** They make a filtered list fast whatever the
   value, which is what an operator's lens needs: at a million jobs, the newest page of a kind that last
-  ran a month ago took 233 ms without `jobs_explore_kind` and 2.3 ms with it.
+  ran a month ago took 203 ms without `jobs_explore_kind` and about 1 ms with it.
 - **Install the state index only when one-state lists dominate.** A common state's newest page is a
   short walk of the primary key with or without it; it pays for a rare state read often.
 - **Install the tags index only when jobs are tagged.** An untagged job never enters it, so it is cheap
@@ -418,8 +417,8 @@ The numbers, and the reads each index serves, are in
 `Anomalies`) are served from; see [`INTEGRATING.md`](INTEGRATING.md#turning-the-stats-on).
 
 - **Interval: a minute is right for almost everyone.** A pass with nothing to roll is two primary-key
-  probes; a pass that closes an hour costs one indexed read of that hour's runs — 15 ms at 1.4k runs,
-  263 ms at 100k. A longer interval only delays when a closed hour becomes visible.
+  probes; a pass that closes an hour costs one indexed read of that hour's runs — 14–20 ms at 1.4k runs,
+  200–430 ms at 100k. A longer interval only delays when a closed hour becomes visible.
 - **Grace (`StatsRollupGrace`, 5m): how late a finish may commit.** A run finalized after its hour closed is
   missed until `RebuildStats` covers the hour. On PostgreSQL a run's finish and the rollup's hours are both
   the database's clock, so the grace only has to cover a finalize that commits late, and clock skew between
@@ -427,7 +426,7 @@ The numbers, and the reads each index serves, are in
   but fresher hours.
 - **`StatsMaxHoursPerPass` (24): the catch-up duty cycle.** Only hours with runs count against it. A first
   pass over a long history, or a catch-up after downtime, spreads across ticks at this many hours each; a
-  month at a million runs rolls from scratch in under ten seconds in one `RebuildStats`, so raise it (or
+  month at a million runs rolls from scratch in 7 to 24 seconds in one `RebuildStats`, so raise it (or
   rebuild once) if you would rather catch up at once.
 - **Retention must outlive the grace.** With the rollup on, `RetentionMaxAge` below one hour plus the
   grace is refused, and retention never prunes a run the rollup has not counted yet (the watermark, or
@@ -450,11 +449,10 @@ outage or is spent partway through it.
   costs nothing: an 8-attempt cohort against a simulated outage burned exactly 80,000 attempts (8.0 per
   job) whether the cap was 1 minute or 30 minutes. The exponential ladder makes attempt volume nearly
   cap-independent, so a higher cap adds no audit rows.
-- **Raise the cap when outages last hours.** A 1-minute cap saturates after seven rungs, so a 25-attempt
-  budget spans under 25 minutes — every job discarded while a 4-hour outage is still going. A 30-minute
-  cap keeps climbing (`1s → 2s → … → 17m → 30m`), so the same 25-attempt budget spans 4.5 hours; the
-  outage lifts around attempt 18 and the whole cohort survives — drained, not discarded, on *fewer*
-  attempts (18 vs 25 per job).
+- **Raise the cap when outages last hours.** A 1-minute cap is reached after seven rungs, so a 25-attempt
+  budget spans under 25 minutes, and every job is discarded while a 4-hour outage is still going. A 30-minute
+  cap keeps climbing (`1s → 2s → … → 17m → 30m`): the same cohort was still retrying when the outage lifted, and
+  drained on attempt 18, 4.5 hours in, with seven attempts left. The full 25 attempts span about seven hours.
 - **The cap is not a throughput knob.** It never changes the first-attempt delay (`RetryBackoffBase`),
   only the spacing of the later rungs. Size it, and `MaxAttempts`, against your dependency's worst
   realistic outage.
@@ -468,6 +466,6 @@ later batch gets a single claim. Fairness is expressed at *enqueue* time through
 the claim, because ranking the ready set in the claim is `O(ready)`: a round-robin CTE cost 216 ms per
 claim at a million ready rows (≈3,600× the shipped 0.06 ms claim) and spills its sort to disk. Writing
 each parent's *n*-th child into the same priority band lets the untouched `(priority, scheduled_at)`
-claim interleave parents for free — the longest single-parent run dropped from 10,000 to 13, and each
+claim interleave parents at no extra cost: the longest single-parent run dropped from 10,000 to 13, and each
 parent held at least 43.8 % of every window instead of 0 %. See
 [Fairness across parents](guides/batches-and-barriers.md#fairness-across-parents) for the how-to.
