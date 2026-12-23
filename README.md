@@ -1443,6 +1443,12 @@ its attempt returned, whose run stays `started`. If the re-queued job's new atte
 sweep crashes only the run of the attempt it reclaimed: the older attempt keeps its run `started` until
 it returns, so the crash is counted once.
 
+**A retry can insist on the state you read.** `RetryOpts{IfState: flywheel.StateDiscarded, Force: true}`
+applies only if the job is still `discarded` when its row is locked. A job that moved in the meantime, say
+because someone else retried it first, is left as it is and the call returns `ErrJobStateChanged`, so two
+operators who press the button at once re-run the job once. `IfState` permits nothing by itself: a
+terminal job still needs `Force`.
+
 **The fan-in barrier runs a continuation once a generation completes.** A worker returns `Result.Barrier`
 alongside its children, and the runtime enqueues the continuation exactly once, after the last child
 reaches *any* terminal state — a half-failed generation still gets its finalizer. It is keyed so a

@@ -406,6 +406,7 @@ var (
 	ErrJobNotFound        = core.ErrJobNotFound
 	ErrJobNotTerminal     = core.ErrJobNotTerminal
 	ErrJobRunning         = core.ErrJobRunning
+	ErrJobStateChanged    = core.ErrJobStateChanged
 	ErrJobTerminal        = core.ErrJobTerminal
 	ErrMissingKind        = core.ErrMissingKind
 	ErrNoLeader           = core.ErrNoLeader

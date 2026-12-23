@@ -18,7 +18,8 @@ import (
 // job's work twice at once: a running job, and a cancelled one whose attempt has
 // not returned (a cancel fences a running attempt without awaiting it). It
 // ignores RetryOpts.AllowRunning; a single RetryJobWithOptions is the way to
-// re-queue such a job deliberately.
+// re-queue such a job deliberately. RetryOpts.IfState is refused with a
+// *ValidationError: States chooses a replay's jobs.
 //
 // Each replayed job gets one AuditReplayed entry in its batch's transaction,
 // recording the state it changed from and these retry options, with
@@ -206,6 +207,9 @@ func replay(
 ) (ScopeResult, error) {
 	if db == nil {
 		return ScopeResult{}, fmt.Errorf("flywheel: %s: db is nil", label)
+	}
+	if err := refuseIfState(opts.RetryOpts); err != nil {
+		return ScopeResult{}, err
 	}
 	states := opts.replayStates()
 	// Guards, each refusing the whole call before any write — a rejected replay

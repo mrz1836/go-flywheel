@@ -352,6 +352,15 @@ attempt's run stays `started` until it returns, and for good when its process is
 
 <br>
 
+## Symptom: a retry is refused with `flywheel: job state changed`
+
+The retry named the state its caller had read (`RetryOpts.IfState`), and the job had left that state by the
+time the retry locked it: a runner claimed it, or someone else retried or cancelled it first. The error
+(`ErrJobStateChanged`) names the state found, and nothing was written. Read the job again, and its history
+(below) if you need to know who moved it, then decide whether a retry is still wanted.
+
+<br>
+
 ## Who changed this job, and why
 
 Every operator control records who ran it, in the job's history: a retry, a cancel, a pause or resume of

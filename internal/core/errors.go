@@ -461,6 +461,13 @@ var ErrJobTerminal = errors.New("flywheel: job has already reached a terminal st
 // finish, or set RetryOpts.AllowRunning to re-queue it anyway.
 var ErrJobRunning = errors.New("flywheel: job is running")
 
+// ErrJobStateChanged is returned, wrapped with the state found, when a retry
+// with RetryOpts.IfState targets a job that is no longer in that state: a runner
+// claimed it, it finished, or another operator acted on it since the caller read
+// it. The runtime refuses the write and leaves the job as it was: read the job
+// again and decide again.
+var ErrJobStateChanged = errors.New("flywheel: job state changed")
+
 // ErrJobNotTerminal is returned when an operator action that needs a finished
 // job, such as DeleteJob, targets one that hasn't finished: a job that is
 // available, retryable, scheduled, or paused. (A running one is refused with

@@ -749,6 +749,17 @@ type RetryOpts struct {
 	// immediately available. The claim gates on scheduled_at <= now in both drivers,
 	// so a future scheduled_at defers the re-run without any state change.
 	Delay time.Duration
+	// IfState, when set, applies the retry only if the job is still in this state:
+	// the one the caller read before it decided to retry. The state is checked
+	// under the job's row lock, before the other guards, and a job in any other
+	// state is left as it is with an error wrapping ErrJobStateChanged. It narrows a
+	// retry and permits nothing: a terminal state still needs Force, and running
+	// still needs AllowRunning. Empty checks nothing.
+	//
+	// A state the runtime doesn't know is refused with a *ValidationError naming
+	// if_state. So is any IfState on a BulkJobs or a Replay, which choose their
+	// jobs by state already.
+	IfState JobState
 }
 
 // RetryJob returns a waiting job — available, retryable, scheduled, or paused — to
@@ -783,7 +794,8 @@ func RetryJob(ctx context.Context, db Executor, id string) error {
 // == max_attempts gets real headroom and the job_runs audit sequence stays
 // continuous. Delay schedules the re-run into the future instead of making the job
 // immediately available. It returns ErrJobNotFound when no live job has the id.
-// See RetryOpts.
+// IfState applies the retry only if the job is still in the state the caller read,
+// and returns an error wrapping ErrJobStateChanged otherwise. See RetryOpts.
 //
 // Under Force, a terminal job whose UniqueActiveKey a newer live job now holds
 // cannot return to a live state: the index allows one live holder per key. The
@@ -806,6 +818,9 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 	if err != nil {
 		return err
 	}
+	if opts.IfState != "" && !opts.IfState.Valid() {
+		return newValidationError("if_state", fmt.Sprintf("%q is not a job state", opts.IfState))
+	}
 	// A refused UPDATE aborts the PostgreSQL transaction it runs in. Running it in
 	// a transaction of its own — inTx makes that a savepoint on a caller's
 	// transaction — confines the abort to this call, so the holder read
@@ -821,6 +836,11 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 		// in a state this runtime does not recognize is refused rather than
 		// clobbered.
 		from := JobState(job.State)
+		// First, so a caller learns its reading is stale rather than being refused
+		// for a state it never saw.
+		if opts.IfState != "" && from != opts.IfState {
+			return fmt.Errorf("%w: job %q is %s, not %s", ErrJobStateChanged, id, from, opts.IfState)
+		}
 		if !slices.Contains(retryStateStrings(opts), job.State) {
 			return controlMiss(from)
 		}
@@ -854,11 +874,21 @@ func RetryJobWithOptions(ctx context.Context, db Executor, id string, opts Retry
 		return nil
 	case isUniqueViolation(err):
 		return fmt.Errorf("flywheel: retry job %q: %w", id, retryHolder(ctx, db, id))
-	case errors.Is(err, ErrJobNotFound), errors.Is(err, ErrJobTerminal), errors.Is(err, ErrJobRunning):
+	case errors.Is(err, ErrJobNotFound), errors.Is(err, ErrJobTerminal), errors.Is(err, ErrJobRunning),
+		errors.Is(err, ErrJobStateChanged):
 		return err
 	default:
 		return fmt.Errorf("flywheel: retry job %q: %w", id, err)
 	}
+}
+
+// refuseIfState refuses RetryOpts.IfState for a control that acts on many jobs,
+// which would otherwise ignore it: such a control chooses its jobs by state.
+func refuseIfState(opts RetryOpts) error {
+	if opts.IfState == "" {
+		return nil
+	}
+	return newValidationError("if_state", "is read by a retry of one job alone")
 }
 
 // retryUpdates is the column map a retry with opts writes at now.
@@ -881,7 +911,8 @@ func retryUpdates(now dbClock, opts RetryOpts) map[string]any {
 }
 
 // retryDetails is the details a retry records: the state the job changed from,
-// and the options the call used.
+// and the options the call used. IfState is left out: a retry that applied found
+// the job in that state, so from_state already says it.
 func retryDetails(from JobState, opts RetryOpts) map[string]any {
 	return map[string]any{
 		"from_state":     string(from),

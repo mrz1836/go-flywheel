@@ -59,6 +59,11 @@ run stays `started` until the worker returns). `Replay` and `ReplayByParent` ref
 re-queue a job whose attempt still runs, and it says so: that attempt keeps running and its result is
 discarded, so the work runs twice at once.
 
+**A retry can be conditional on the job's state.** With `RetryOpts.IfState`, the state is compared under the
+job's row lock, in the transaction that writes the retry. A job in any other state is left unchanged and the
+call returns `ErrJobStateChanged`, so of several callers who read the same state, one retries the job and the
+others are told it moved, unless it is back in that state by the time they lock it.
+
 **Every attempt is audited.** Before the worker body runs, the runtime commits a `job_runs` row with
 outcome `started` — the run stub. Because it is committed first, a crash mid-attempt leaves a record,
 not a hole: the sweep marks that stub `crashed` rather than deleting it, and its `id` is a stable
