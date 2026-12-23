@@ -93,7 +93,7 @@ func (a ShellArgs) invocation() (execInvocation, error) {
 	var args []string
 	switch {
 	case a.Script != "" && a.Inline != "":
-		return execInvocation{}, errors.New("shell: set exactly one of script or inline, not both")
+		return execInvocation{}, flywheel.Permanent(errors.New("shell: set exactly one of script or inline, not both"))
 	case a.Script != "":
 		args = append([]string{a.Script}, a.Args...)
 	case a.Inline != "":
@@ -105,7 +105,7 @@ func (a ShellArgs) invocation() (execInvocation, error) {
 			args = append(args, a.Args...)
 		}
 	default:
-		return execInvocation{}, errors.New("shell: script or inline is required")
+		return execInvocation{}, flywheel.Permanent(errors.New("shell: script or inline is required"))
 	}
 	return execInvocation{
 		Command:        shell,

@@ -125,6 +125,8 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		"http without url":          "schedules:\n  - slug: s\n    every: 1m\n    worker: http\n",
 		"shell without script":      "schedules:\n  - slug: s\n    every: 1m\n    worker: shell\n",
 		"python without source":     "schedules:\n  - slug: s\n    every: 1m\n    worker: python\n",
+		"shell with two sources":    "schedules:\n  - {slug: s, every: 1m, worker: shell, shell: {script: a.sh, inline: b}}\n",
+		"python with two sources":   "schedules:\n  - {slug: s, every: 1m, worker: python, python: {script: a.py, module: b}}\n",
 		"mage without targets":      "schedules:\n  - slug: s\n    every: 1m\n    worker: mage\n    mage: {dir: /x}\n",
 		"unknown worker":            "schedules:\n  - slug: s\n    every: 1m\n    worker: bogus\n    exec: {command: x}\n",
 		"both cron and every":       "schedules:\n  - slug: s\n    cron: \"* * * * *\"\n    every: 1m\n    worker: exec\n    exec: {command: x}\n",

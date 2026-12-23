@@ -427,12 +427,12 @@ func validateConfig(cfg *Config) error {
 				return fmt.Errorf("config: schedule %q (http) needs an http.url", s.Slug)
 			}
 		case "shell":
-			if s.Shell == nil || (s.Shell.Script == "" && s.Shell.Inline == "") {
-				return fmt.Errorf("config: schedule %q (shell) needs a shell.script or shell.inline", s.Slug)
+			if s.Shell == nil || countSet(s.Shell.Script, s.Shell.Inline) != 1 {
+				return fmt.Errorf("config: schedule %q (shell) needs exactly one of shell.script or shell.inline", s.Slug)
 			}
 		case "python":
-			if s.Python == nil || (s.Python.Script == "" && s.Python.Module == "" && s.Python.Inline == "") {
-				return fmt.Errorf("config: schedule %q (python) needs a python.script, python.module, or python.inline", s.Slug)
+			if s.Python == nil || countSet(s.Python.Script, s.Python.Module, s.Python.Inline) != 1 {
+				return fmt.Errorf("config: schedule %q (python) needs exactly one of python.script, python.module, or python.inline", s.Slug)
 			}
 		case "mage":
 			if s.Mage == nil || len(s.Mage.Targets) == 0 {
@@ -453,6 +453,17 @@ func validateConfig(cfg *Config) error {
 		}
 	}
 	return nil
+}
+
+// countSet counts the non-empty strings in vals.
+func countSet(vals ...string) int {
+	n := 0
+	for _, v := range vals {
+		if v != "" {
+			n++
+		}
+	}
+	return n
 }
 
 // needsNoConfig annotates a command that never reads the config, so a --config

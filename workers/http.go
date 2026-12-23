@@ -74,11 +74,12 @@ func (HTTPWorker) Kind() string { return HTTPKind }
 
 // Work performs the request and captures its outcome. A non-success status or a
 // transport error is returned as an error (recorded on the run row); the status
-// and captured body are always present in Result.Output.
+// and captured body are always present in Result.Output. Args that make no valid
+// request, such as a missing URL, are a permanent failure.
 func (w HTTPWorker) Work(ctx context.Context, job *flywheel.Job[HTTPArgs]) (flywheel.Result, error) {
 	a := job.Args
 	if a.URL == "" {
-		return flywheel.Result{}, errors.New("http: url is required")
+		return flywheel.Result{}, flywheel.Permanent(errors.New("http: url is required"))
 	}
 	method := a.Method
 	if method == "" {
@@ -100,7 +101,7 @@ func (w HTTPWorker) Work(ctx context.Context, job *flywheel.Job[HTTPArgs]) (flyw
 	}
 	req, err := http.NewRequestWithContext(ctx, method, a.URL, body) //nolint:gosec // HTTPWorker intentionally calls operator-configured URLs
 	if err != nil {
-		return flywheel.Result{}, fmt.Errorf("http: build request: %w", err)
+		return flywheel.Result{}, flywheel.Permanent(fmt.Errorf("http: build request: %w", err))
 	}
 	for k, v := range a.Headers {
 		req.Header.Set(k, v)

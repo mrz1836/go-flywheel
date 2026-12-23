@@ -89,14 +89,15 @@ func (ExecWorker) Kind() string { return ExecKind }
 func (w ExecWorker) Work(ctx context.Context, job *flywheel.Job[ExecArgs]) (flywheel.Result, error) {
 	a := job.Args
 	if a.Command == "" {
-		return flywheel.Result{}, errors.New("exec: command is required")
+		return flywheel.Result{}, flywheel.Permanent(errors.New("exec: command is required"))
 	}
 	out, err := runProcess(ctx, execInvocation(a), w.EnvAllowlist, w.MaxOutputBytes)
 	return flywheel.Result{Output: out}, err
 }
 
-// Classify makes an unresolvable command (not found / not executable) and any
-// configured PermanentExitCodes permanent; every other failure stays transient
+// Classify makes an unresolvable command (not found / not executable, whether
+// given as a name or a path), missing args, and any configured
+// PermanentExitCodes permanent; every other failure stays transient
 // and retries. It satisfies flywheel's optional Classifier interface.
 func (w ExecWorker) Classify(err error) flywheel.ErrorClass {
 	return classify(err, w.PermanentExitCodes)
@@ -210,12 +211,13 @@ func checkDir(dir string) error {
 	return nil
 }
 
-// classify maps a runProcess error to a flywheel.ErrorClass: an unresolvable
-// command (not found / not executable) and any exit code listed in permanent are
-// permanent failures (no retry); every other failure stays transient and retries.
-// The exec, shell, python, and mage workers share it via their Classify method.
+// classify maps an error from a command worker to a flywheel.ErrorClass: args no
+// retry can fix (flywheel.Permanent), a command that cannot be run, and any exit
+// code listed in permanent are permanent failures (no retry); every other failure
+// stays transient and retries. The exec, shell, python, and mage workers share it
+// via their Classify method.
 func classify(err error, permanent []int) flywheel.ErrorClass {
-	if _, ok := errors.AsType[*exec.Error](err); ok {
+	if _, ok := errors.AsType[*flywheel.PermanentError](err); ok || isUnrunnable(err) {
 		return flywheel.ErrorPermanent
 	}
 	var exitErr *execExitError
@@ -223,6 +225,20 @@ func classify(err error, permanent []int) flywheel.ErrorClass {
 		return flywheel.ErrorPermanent
 	}
 	return flywheel.ErrorTransient
+}
+
+// isUnrunnable reports whether err is a command that does not exist or may not be
+// executed: an *exec.Error for a bare name looked up on PATH, and a fork/exec
+// *fs.PathError for one given as a path. checkDir reports a bad working directory
+// under another Op, so it is not taken for a missing command here; it can come
+// back, as an unmounted volume does.
+func isUnrunnable(err error) bool {
+	if _, ok := errors.AsType[*exec.Error](err); ok {
+		return true
+	}
+	pathErr, ok := errors.AsType[*fs.PathError](err)
+	return ok && pathErr.Op == "fork/exec" &&
+		(errors.Is(pathErr.Err, fs.ErrNotExist) || errors.Is(pathErr.Err, fs.ErrPermission))
 }
 
 // buildEnv assembles a child environment from the allowlisted host variables plus

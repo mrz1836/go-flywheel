@@ -198,6 +198,10 @@ left a process in the background. That process keeps running, but five seconds
 later it loses the command's output, so redirect its output if it is meant to
 stay up.
 
+A job no retry can fix is discarded on its first attempt: its command is missing
+or not executable, or its fields are invalid, such as `script` and `inline` both
+set (`serve` refuses a schedule like that at startup). A missing `dir` is retried.
+
 A `schedules:` list looks like this:
 
 ```yaml

@@ -81,7 +81,7 @@ func (w MageWorker) Classify(err error) flywheel.ErrorClass {
 // At least one target is required.
 func (a MageArgs) invocation(binaryOverride string) (execInvocation, error) {
 	if len(a.Targets) == 0 {
-		return execInvocation{}, errors.New("mage: at least one target is required")
+		return execInvocation{}, flywheel.Permanent(errors.New("mage: at least one target is required"))
 	}
 	binary := binaryOverride
 	if binary == "" {

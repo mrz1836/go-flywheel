@@ -2,6 +2,7 @@ package workers_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -120,16 +121,47 @@ func TestExecWorkerNamesABadWorkingDirectory(t *testing.T) {
 	require.NoError(t, err)
 	file := filepath.Join(t.TempDir(), "file")
 	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	closed := filepath.Join(t.TempDir(), "closed")
+	require.NoError(t, os.Mkdir(closed, 0o600))
 	w := workers.ExecWorker{}
-	for name, dir := range map[string]string{
+	dirs := map[string]string{
 		"missing":         filepath.Join(t.TempDir(), "absent"),
 		"not a directory": file,
-	} {
+		"not enterable":   closed,
+	}
+	if os.Geteuid() == 0 {
+		delete(dirs, "not enterable") // root enters any directory
+	}
+	for name, dir := range dirs {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			_, err := w.Work(t.Context(), execJob(workers.ExecArgs{Command: command, Args: []string{"-c", "true"}, Dir: dir}))
 			require.ErrorContains(t, err, "chdir "+dir)
 			assert.Equal(t, flywheel.ErrorTransient, w.Classify(err))
+		})
+	}
+}
+
+// TestExecWorkerUnrunnablePathIsPermanent proves a command given as a path that
+// is missing, or is not executable, is permanent, as a bare name that is not on
+// PATH is.
+func TestExecWorkerUnrunnablePathIsPermanent(t *testing.T) {
+	t.Parallel()
+	plain := filepath.Join(t.TempDir(), "plain")
+	require.NoError(t, os.WriteFile(plain, []byte("#!/bin/sh\n"), 0o600))
+	for name, args := range map[string]workers.ExecArgs{
+		"missing":           {Command: filepath.Join(t.TempDir(), "absent")},
+		"missing, in a dir": {Command: "./absent", Dir: t.TempDir()},
+		"without the x bit": {Command: plain},
+		"bare, in a dir":    {Command: "flywheel-no-such-command-xyz", Dir: t.TempDir()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := workers.ExecWorker{}
+			_, err := w.Work(t.Context(), execJob(args))
+			require.Error(t, err)
+			assert.Equal(t, flywheel.ErrorPermanent, w.Classify(err), err.Error())
+			assert.Equal(t, flywheel.ErrorPermanent, w.Classify(fmt.Errorf("wrapped: %w", err)), "a wrapped error classifies alike")
 		})
 	}
 }
