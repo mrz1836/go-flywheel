@@ -134,8 +134,15 @@ const (
 	// AuditDeactivated is a periodic definition SetPeriodicActive turned off.
 	AuditDeactivated AuditAction = "deactivated"
 	// AuditDeleted is a periodic definition DeletePeriodic removed, or a
-	// finished job DeleteJob removed.
+	// finished job DeleteJob or a BulkJobs delete soft-deleted. A job's details
+	// carry the unique keys the delete cleared, as unique_key and
+	// unique_active_key, each only when the job had it.
 	AuditDeleted AuditAction = "deleted"
+	// AuditRestored is a soft-deleted job RestoreJob brought back. Its details
+	// carry when the job had been deleted, as deleted_at, in UTC.
+	AuditRestored AuditAction = "restored"
+	// AuditPurged is a finished job PurgeJob removed from the database for good.
+	AuditPurged AuditAction = "purged"
 	// AuditRescheduled is a waiting job RescheduleJob moved to another time.
 	AuditRescheduled AuditAction = "rescheduled"
 	// AuditReprioritized is a waiting job SetJobPriority gave another priority.
@@ -359,12 +366,20 @@ func recordAudit(ctx context.Context, ex Executor, actor Actor, now dbClock, cha
 	return nil
 }
 
+// lockJobColumns is what a single-job control reads of the job it locks, in the
+// order lockJobRow scans it.
+const lockJobColumns = `id, state, kind, parent_job_id, priority, scheduled_at, attempt, ` +
+	`unique_key, unique_active_key, deleted_at`
+
 // The statements that lock the jobs a control changes. Each reads live jobs
-// only; PostgreSQL appends FOR UPDATE, after the ORDER BY and LIMIT.
+// only, but lockAnyJobSQL; PostgreSQL appends FOR UPDATE, after the ORDER BY
+// and LIMIT.
 const (
-	// lockJobSQL reads the columns a single-job control decides from.
-	lockJobSQL = `SELECT id, state, kind, parent_job_id, priority, scheduled_at, attempt FROM jobs ` +
-		`WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+	// lockJobSQL reads the job a single-job control decides from.
+	lockJobSQL = `SELECT ` + lockJobColumns + ` FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+	// lockAnyJobSQL reads the same of a job soft-deleted or not, for the two
+	// controls that act on a deleted one: RestoreJob and PurgeJob.
+	lockAnyJobSQL = `SELECT ` + lockJobColumns + ` FROM jobs WHERE id = $1 LIMIT 1`
 	// lockJobStatesSQL reads the states of a batch's jobs, in id order: %s is
 	// the id list (bindList).
 	lockJobStatesSQL = `SELECT id, state FROM jobs WHERE id IN %s AND deleted_at IS NULL ORDER BY id`
@@ -380,7 +395,17 @@ const (
 // but can't build a *sql.Row that carries one, so a failed QueryRow would
 // surface as some other statement's error.
 func lockJob(ctx context.Context, ex Executor, id string) (jobRow, error) {
-	q := lockJobSQL
+	return lockJobRow(ctx, ex, lockJobSQL, id)
+}
+
+// lockAnyJob is lockJob for a job soft-deleted or not: only a missing row is
+// ErrJobNotFound, and DeletedAt tells a deleted job from a live one.
+func lockAnyJob(ctx context.Context, ex Executor, id string) (jobRow, error) {
+	return lockJobRow(ctx, ex, lockAnyJobSQL, id)
+}
+
+// lockJobRow runs q, lockJobSQL or lockAnyJobSQL, for id, as lockJob documents.
+func lockJobRow(ctx context.Context, ex Executor, q, id string) (jobRow, error) {
 	if dialectOf(ex) == DialectPostgres {
 		q += " FOR UPDATE"
 	}
@@ -398,6 +423,7 @@ func lockJob(ctx context.Context, ex Executor, id string) (jobRow, error) {
 	var job jobRow
 	if err := rows.Scan(
 		&job.ID, &job.State, &job.Kind, &job.ParentJobID, &job.Priority, &job.ScheduledAt, &job.Attempt,
+		&job.UniqueKey, &job.UniqueActiveKey, &job.DeletedAt,
 	); err != nil {
 		return jobRow{}, fmt.Errorf("flywheel: read job %q: %w", id, err)
 	}
@@ -541,7 +567,7 @@ func distinctQueues(queues []string) []string {
 // controlMiss is the error a control returns for a job in a state it can't act
 // on: ErrJobRunning for a running job, ErrJobTerminal for a terminal one, and
 // ErrJobNotTerminal otherwise, for a job still waiting, which only DeleteJob
-// refuses.
+// and PurgeJob refuse.
 func controlMiss(state JobState) error {
 	switch {
 	case state == StateRunning:

@@ -68,8 +68,12 @@ func CountJobsWithOptions(ctx context.Context, db Executor, q JobQuery, opts Cou
 	// One statement text serves the capped count and the estimate, so the
 	// planner estimates exactly what was counted.
 	var a sqlArgs
+	scope := "jobs.deleted_at IS NULL"
+	if q.Deleted {
+		scope = "jobs.deleted_at IS NOT NULL"
+	}
 	matching := "SELECT 1 FROM jobs WHERE " +
-		strings.Join(append(jobFilterConds(&a, q, dialectOf(ex)), "jobs.deleted_at IS NULL"), " AND ")
+		strings.Join(append(jobFilterConds(&a, q, dialectOf(ex)), scope), " AND ")
 	filterVals := len(a.vals)
 	capped := "SELECT count(*) FROM (" + matching + " " + limitSQL(&a, dialectOf(ex), int(countCap+1)) + ") AS capped"
 	var n int64

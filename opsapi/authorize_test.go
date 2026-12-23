@@ -29,6 +29,8 @@ func TestAuthorizeIsCalledWithActionAndTarget(t *testing.T) {
 	}{
 		{"/v1/jobs?kinds=email.send&kinds=Not%20A%20Kind&queues=emails", ActionJobsRead, Target{Kinds: []string{"email.send", "Not A Kind"}, Queues: []string{"emails"}}},
 		{"/v1/jobs/count?kinds=email.send", ActionJobsRead, Target{Kinds: []string{"email.send"}}},
+		{"/v1/deleted-jobs?kinds=email.send&queues=emails", ActionDeletedJobsRead, Target{Kinds: []string{"email.send"}, Queues: []string{"emails"}}},
+		{"/v1/deleted-jobs/count", ActionDeletedJobsRead, Target{}},
 		{"/v1/jobs/active", ActionJobsRead, Target{}},
 		{"/v1/jobs/j1", ActionJobsRead, Target{JobID: "j1"}},
 		{"/v1/jobs/j1/runs", ActionRunsRead, Target{JobID: "j1"}},
@@ -211,6 +213,8 @@ func TestAuthorizeSeesEachWritesActionAndTarget(t *testing.T) {
 		{http.MethodPost, "/v1/jobs/j1/reschedule", `{}`, ActionJobsReschedule, Target{JobID: "j1"}},
 		{http.MethodPut, "/v1/jobs/j1/priority", `{}`, ActionJobsReprioritize, Target{JobID: "j1"}},
 		{http.MethodDelete, "/v1/jobs/j1", `{}`, ActionJobsDelete, Target{JobID: "j1"}},
+		{http.MethodPost, "/v1/jobs/j1/restore", `{}`, ActionJobsRestore, Target{JobID: "j1"}},
+		{http.MethodPost, "/v1/jobs/j1/purge", `{}`, ActionJobsPurge, Target{JobID: "j1"}},
 		{http.MethodPost, "/v1/jobs/p1/children/pause", `{}`, ActionChildrenPause, Target{JobID: "p1"}},
 		{http.MethodPost, "/v1/jobs/p1/children/resume", `{}`, ActionChildrenResume, Target{JobID: "p1"}},
 		{http.MethodPost, "/v1/jobs/p1/children/cancel", `{}`, ActionChildrenCancel, Target{JobID: "p1"}},

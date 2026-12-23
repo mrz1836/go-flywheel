@@ -217,6 +217,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 			},
 		} {
 			stubID, createdID := ids.NewID(), ids.NewID()
+			seedJob(t, db, jobRow{ID: tc.raw.ID, Kind: "hot.stub", State: string(StateRunning)})
 			require.NoError(t, d.InsertRunStub(ctx, stubID, tc.raw, tc.started, tc.class, "exec-1"), tc.name)
 			reference := jobRunRow{
 				ID: createdID, JobID: tc.raw.ID, Attempt: tc.raw.Attempt + 100, Kind: tc.raw.Kind, Queue: tc.raw.Queue,
@@ -312,7 +313,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		assert.True(t, at.Equal(*stored.ProgressAt))
 	})
 
-	t.Run("the heartbeat's state read leaves soft-deleted jobs out", func(t *testing.T) {
+	t.Run("the heartbeat's state read finds a job deleted after its cancel", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		d := driverForTest(t, db)
@@ -329,14 +330,14 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		var causes []error
 		cancelWork := func(cause error) { causes = append(causes, cause) }
 		answered, didCancel := r.cancelIfJobCancelled(context.Background(), gone, goneRun, cancelWork, true)
-		assert.True(t, answered, "a soft-deleted job reads as gone, which is an answer")
-		assert.False(t, didCancel)
-		assert.Empty(t, causes)
+		assert.True(t, answered)
+		assert.True(t, didCancel, "a deleted job is still cancelled for the worker running it")
+		assert.Equal(t, []error{ErrJobCancelled}, causes)
 
 		answered, didCancel = r.cancelIfJobCancelled(context.Background(), cancelled, runID, cancelWork, true)
 		assert.True(t, answered)
 		assert.True(t, didCancel)
-		assert.Equal(t, []error{ErrJobCancelled}, causes)
+		assert.Equal(t, []error{ErrJobCancelled, ErrJobCancelled}, causes)
 	})
 
 	t.Run("the pending count leaves soft-deleted jobs out", func(t *testing.T) {

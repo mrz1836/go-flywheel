@@ -460,19 +460,23 @@ continuation joins the trace of the job that enqueued it.
 
 ## Holding, moving, or deleting one job
 
-Five controls change one job in place, by its id, and keep its id and its history:
+Seven controls change one job in place, by its id, and keep its id and its history:
 
 ```bash
 flywheel jobs reschedule <job-id> --at 2026-01-02T09:00:00Z --reason "after the vendor window"
 flywheel jobs priority <job-id> 10 --reason "customer waiting"   # at least 1; lower runs first
 flywheel jobs pause <job-id> --reason "hold for review"          # no runner claims it
 flywheel jobs resume <job-id> --reason "reviewed"                # available again, at its scheduled time
-flywheel jobs delete <job-id> --reason "a test job"              # a finished job, with its runs
+flywheel jobs delete <job-id> --reason "a test job"              # a finished job; restore undoes it
+flywheel jobs restore <job-id> --reason "the wrong job"          # brings a deleted job back
+flywheel jobs delete <job-id> --purge --reason "erasure request" # erases it and its runs, for good
 ```
 
-In code they are `RescheduleJob`, `SetJobPriority`, `PauseJob`, `ResumeJob`, and `DeleteJob`. Each one that
+In code they are `RescheduleJob`, `SetJobPriority`, `PauseJob`, `ResumeJob`, `DeleteJob`,
+`RestoreJob`, and `PurgeJob`. Each one that
 changes the job records an entry in its history (`flywheel jobs history <job-id>`). One that finds nothing
-to change — pausing a paused job, resuming one that isn't paused, the priority it already has — changes
+to change — pausing a paused job, resuming one that isn't paused, restoring one that isn't deleted, the
+priority it already has — changes
 nothing and records nothing.
 
 - **Refused with `flywheel: job is running` (`ErrJobRunning`).** None of them touches a running job: its row
@@ -481,13 +485,30 @@ nothing and records nothing.
 - **Refused with `flywheel: job has already reached a terminal state` (`ErrJobTerminal`).** The job has
   finished, so there is nothing to move, reprioritize, hold, or release. Retry it with `--force` to run it
   again, or delete it.
-- **`delete` refused with `flywheel: job has not reached a terminal state` (`ErrJobNotTerminal`).** Only a
-  finished job is deleted. Cancel it first, then delete it.
+- **`delete`, with or without `--purge`, refused with `flywheel: job has not reached a terminal state` (`ErrJobNotTerminal`).** Only a
+  finished job is deleted or purged. Cancel it first.
 - **A resumed job isn't claimed yet.** `resume` keeps the job's `scheduled_at`, so a job paused while
   deferred runs at its time, not at once. Reschedule it to the current time to run it now.
-- **What a delete removes.** The job, its runs, and their finish-log entries, in the order `flywheel prune`
-  deletes them. Its history stays, with the delete in it. Its children keep their `parent_job_id`, and a
-  fan-in barrier it declared and had not fired goes with it, so that barrier never fires.
+- **Deleted to erase personal data? A delete does not.** It hides the job; the args, run outputs, error
+  messages, and log lines stay in the tables until retention removes the job, by when it *finished*, or
+  forever with no retention. Run `delete --purge` (`PurgeJob`), which also works on a job already deleted. A
+  purge keeps the job's history: the reasons typed, and the unique keys an earlier plain delete recorded. If
+  the keys themselves are personal data, purge without deleting first, or prune the history
+  (`DeleteAuditEntries`). An error group already rolled up keeps its sample message.
+- **Deleted the wrong job?** `flywheel jobs ls --deleted` lists the deleted jobs, with when each was deleted;
+  after a bulk delete, the control history (`ListAudit`, or `GET /v1/audit`, with action `deleted`) names each
+  job with its `operation_id`. Run `flywheel jobs restore` for each before retention reaches it: the window runs from the job's
+  finish, not from the delete. A bulk delete has no bulk undo.
+- **What comes back.** The job as it was, with its runs and history, but without its unique keys: the delete
+  freed them, and another job may hold them now. An enqueue with the old key does not collide with the
+  restored job. The keys are in the delete's history entry. A fan-in barrier the job had declared does not
+  fire while it is deleted; the restore runs the check, and enqueues the continuation if every child has
+  finished.
+- **What still counts a deleted job.** Its runs stay in the stats, the error groups, and the finish feed, so
+  no past number moves. Counts and lists of jobs, a parent's progress, and the recent failures leave it out.
+- **What a purge removes.** The job, its runs, their log lines, and their finish-log entries, in the order
+  `flywheel prune` deletes them. Its history stays, with the purge in it. Its children keep their
+  `parent_job_id`, and a barrier it declared and had not fired goes with it, so that barrier never fires.
 
 <br>
 
@@ -1106,7 +1127,8 @@ so it is already past its window, and a runner without the kind discards it agai
 ## Bounded retention
 
 Terminal jobs (and their `job_runs`) accumulate forever unless retention is enabled. Without it the
-tables grow without bound.
+tables grow without bound. Deleting jobs (`DeleteJob`, a bulk delete) frees no space: it hides them, and
+retention removes them with the rest, by when they finished.
 
 **Enabling it.** Set `SchedulerConfig.RetentionMaxAge` to the age past which a *finalized* job may be
 deleted. Zero (the default) disables retention entirely — no surprise deletes for a consumer that never

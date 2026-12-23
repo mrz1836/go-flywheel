@@ -123,7 +123,7 @@ func TestSingleJobControlsRefuseARunningJob(t *testing.T) {
 	assertSingleJobControlsRefuseARunningJob(t, newDB(t))
 }
 
-// TestDeleteRefusesALiveJob proves DeleteJob deletes only a finished job: a
+// TestDeleteRefusesALiveJob proves DeleteJob and PurgeJob act only on a finished job: a
 // waiting job is refused with ErrJobNotTerminal, a running one with
 // ErrJobRunning, and a missing or soft-deleted one with ErrJobNotFound, each
 // left as it was with no entry.
@@ -138,6 +138,7 @@ func TestDeleteRefusesALiveJob(t *testing.T) {
 		seedControlJob(t, db, id, state, at)
 		before := jobRowByID(t, db, id)
 		require.ErrorIs(t, DeleteJob(ctx, db, id), ErrJobNotTerminal, "a %s job", state)
+		require.ErrorIs(t, PurgeJob(ctx, db, id), ErrJobNotTerminal, "a %s job", state)
 		assert.Equal(t, before, jobRowByID(t, db, id), "a %s job is unchanged", state)
 		assert.Empty(t, auditRows(t, db, id))
 	}
@@ -145,10 +146,12 @@ func TestDeleteRefusesALiveJob(t *testing.T) {
 
 	raw, _ := runningJob(t, context.Background(), driverForTest(t, db), db, "live-running")
 	require.ErrorIs(t, DeleteJob(ctx, db, raw.ID), ErrJobRunning)
+	require.ErrorIs(t, PurgeJob(ctx, db, raw.ID), ErrJobRunning)
 	assert.Equal(t, string(StateRunning), jobState(t, db, raw.ID))
 	assert.EqualValues(t, 1, runCount(t, db, raw.ID))
 
 	require.ErrorIs(t, DeleteJob(ctx, db, "no-such-job"), ErrJobNotFound)
+	require.ErrorIs(t, PurgeJob(ctx, db, "no-such-job"), ErrJobNotFound)
 	seedControlJob(t, db, "live-soft-deleted", StateSucceeded, at)
 	softDeleteJob(t, db, "live-soft-deleted")
 	require.ErrorIs(t, DeleteJob(ctx, db, "live-soft-deleted"), ErrJobNotFound)
@@ -157,11 +160,11 @@ func TestDeleteRefusesALiveJob(t *testing.T) {
 	assert.Zero(t, countRows(t, db, "job_audit"))
 }
 
-// TestDeleteRemovesRunsAndFinishEntriesAndKeepsTheHistory proves DeleteJob
+// TestPurgeRemovesRunsAndFinishEntriesAndKeepsTheHistory proves PurgeJob
 // removes a finished job with its runs and their finish-log entries, keeps the
-// job's history and adds its own entry, and that a barrier the deleted job
+// job's history and adds its own entry, and that a barrier the purged job
 // declared goes with its row and never fires.
-func TestDeleteRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
+func TestPurgeRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
 	t.Parallel()
 
 	t.Run("runs, finish-log entries, and history", func(t *testing.T) {
@@ -196,7 +199,7 @@ func TestDeleteRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
 		}
 
 		deletedAt := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
-		require.NoError(t, DeleteJob(clockCtx(ctx, clock.NewFixedClock(deletedAt)), db, "del-1"))
+		require.NoError(t, PurgeJob(clockCtx(ctx, clock.NewFixedClock(deletedAt)), db, "del-1"))
 
 		left := countRows(t, db, "jobs WHERE id = $1", "del-1")
 		assert.Zero(t, left, "the job is hard-deleted")
@@ -211,10 +214,10 @@ func TestDeleteRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
 
 		page, err := ListAudit(context.Background(), db, ListAuditParams{TargetType: AuditTargetJob, TargetID: "del-1"})
 		require.NoError(t, err)
-		require.Len(t, page.Entries, 2, "the earlier entry is kept, and the delete adds one")
+		require.Len(t, page.Entries, 2, "the earlier entry is kept, and the purge adds one")
 		deleted, retried := page.Entries[0], page.Entries[1]
 		assert.Equal(t, AuditRetried, retried.Action, "the history outlives the job")
-		assert.Equal(t, AuditDeleted, deleted.Action)
+		assert.Equal(t, AuditPurged, deleted.Action)
 		assert.Equal(t, AuditTargetJob, deleted.TargetType)
 		assert.Equal(t, auditOperator, deleted.Actor)
 		assert.True(t, deleted.CreatedAt.Equal(deletedAt), "stamped with the control's clock reading")
@@ -235,7 +238,7 @@ func TestDeleteRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
 		require.NoError(t, db.QueryRow(ctx, `SELECT `+allJobColumns+` FROM jobs
 			WHERE parent_job_id = $1 AND deleted_at IS NULL ORDER BY id LIMIT 1`, parent).Scan(jobRowDest(&child)...))
 
-		require.NoError(t, DeleteJob(ctx, db, parent))
+		require.NoError(t, PurgeJob(ctx, db, parent))
 		assert.Zero(t, runCount(t, db, parent), "the parent's run is deleted with it")
 		require.NoError(t, CancelJob(ctx, db, child.ID), "the child's cancel finds no parent")
 

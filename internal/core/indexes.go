@@ -854,9 +854,9 @@ func runtimeIndexes() []Index {
 			DDL: `CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state) WHERE deleted_at IS NULL`,
 		},
 		{
-			// Performance: soft-delete restore/audit lookups. A partial index a
-			// struct tag cannot express, so it lives here rather than on
-			// jobRow.DeletedAt.
+			// Performance: the list and the count of deleted jobs
+			// (JobQuery.Deleted). It holds only those, so a live table pays
+			// nothing for it.
 			Name: "idx_jobs_deleted_at", Kind: IndexPerformance, Table: "jobs",
 			DDL: `CREATE INDEX IF NOT EXISTS idx_jobs_deleted_at ON jobs (deleted_at) WHERE deleted_at IS NOT NULL`,
 		},
@@ -943,8 +943,8 @@ func runtimeIndexes() []Index {
 		},
 		{
 			// Performance: deleting a job's run-log lines with its runs, by job_id,
-			// which the table's key, led by the run id, cannot serve. Retention,
-			// DeleteJob, and a bulk delete all run it.
+			// which the table's key, led by the run id, cannot serve. Retention
+			// and PurgeJob both run it.
 			Name: "job_run_logs_job", Kind: IndexPerformance, Table: "job_run_logs",
 			DDL: `CREATE INDEX IF NOT EXISTS job_run_logs_job ON job_run_logs (job_id)`,
 		},

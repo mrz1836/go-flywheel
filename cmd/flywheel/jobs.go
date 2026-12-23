@@ -17,7 +17,7 @@ import (
 
 // newJobsCmd builds the `flywheel jobs` command group: ls, count, running,
 // inspect, tree, history, logs, retry, cancel, reschedule, priority, pause,
-// resume, delete.
+// resume, delete, restore.
 func newJobsCmd(configPath *string) *cobra.Command {
 	cmd := &cobra.Command{Use: "jobs", Short: "Inspect and operate jobs"}
 	cmd.AddCommand(
@@ -35,6 +35,7 @@ func newJobsCmd(configPath *string) *cobra.Command {
 		newJobsPauseCmd(configPath),
 		newJobsResumeCmd(configPath),
 		newJobsDeleteCmd(configPath),
+		newJobsRestoreCmd(configPath),
 	)
 	return cmd
 }
@@ -46,6 +47,7 @@ type jobFilterFlags struct {
 	createdAfter, createdBefore string
 	errorClasses                []string
 	fingerprint, errorContains  string
+	deleted                     bool
 }
 
 // register adds the filter flags to cmd.
@@ -63,6 +65,7 @@ func (f *jobFilterFlags) register(cmd *cobra.Command) {
 		"filter by the latest attempt's error fingerprint: 16 hex characters, as flywheel errors prints it")
 	cmd.Flags().StringVar(&f.errorContains, "error-contains", "",
 		"filter by text in the latest attempt's error message, in any case (PostgreSQL; needs --created-after, within 7 days)")
+	cmd.Flags().BoolVar(&f.deleted, "deleted", false, "only deleted jobs, which are otherwise left out (restore one with jobs restore)")
 }
 
 // query builds the JobQuery the flags describe. The library validates it; a
@@ -70,6 +73,7 @@ func (f *jobFilterFlags) register(cmd *cobra.Command) {
 func (f *jobFilterFlags) query() (flywheel.JobQuery, error) {
 	q := flywheel.JobQuery{
 		Kinds: f.kinds, Queues: f.queues, Tags: f.tags, Fingerprint: f.fingerprint, ErrorContains: f.errorContains,
+		Deleted: f.deleted,
 	}
 	for _, s := range f.states {
 		q.States = append(q.States, flywheel.JobState(s))
@@ -135,10 +139,18 @@ func newJobsLsCmd(configPath *string) *cobra.Command {
 				return writeJSON(cmd.OutOrStdout(), page)
 			}
 			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			_, _ = fmt.Fprintln(tw, "ID\tKIND\tQUEUE\tSTATE\tATTEMPT\tENQUEUED")
+			header := "ID\tKIND\tQUEUE\tSTATE\tATTEMPT\tENQUEUED"
+			if q.Deleted {
+				header += "\tDELETED"
+			}
+			_, _ = fmt.Fprintln(tw, header)
 			for _, v := range page.Items {
-				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\n",
+				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s",
 					v.ID, v.Kind, v.Queue, v.State, v.Attempt, v.EnqueuedAt.Local().Format("2006-01-02 15:04:05"))
+				if v.DeletedAt != nil {
+					_, _ = fmt.Fprintf(tw, "\t%s", v.DeletedAt.Local().Format("2006-01-02 15:04:05"))
+				}
+				_, _ = fmt.Fprintln(tw)
 			}
 			if err := tw.Flush(); err != nil {
 				return err

@@ -101,11 +101,43 @@ func TestCLISingleJobControls(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, out, "deleted "+done)
 	_, err = run("jobs", "inspect", done)
-	require.Error(t, err, "the deleted job is gone")
+	require.Error(t, err, "the deleted job is not found")
 	page = historyJSON(t, cfg, done)
 	require.Len(t, page.Entries, 2, "its history stays")
 	assert.Equal(t, flywheel.AuditAction("deleted"), page.Entries[0].Action)
 	assertOperator(t, page.Entries[0], "a test job")
+
+	// A deleted job is listed on request, and comes back; a purged one does not.
+	out, err = run("jobs", "ls")
+	require.NoError(t, err)
+	assert.NotContains(t, out, done)
+	assert.NotContains(t, out, "DELETED")
+	out, err = run("jobs", "ls", "--deleted")
+	require.NoError(t, err)
+	assert.Contains(t, out, done)
+	assert.Contains(t, out, "DELETED")
+	assert.NotContains(t, out, id, "a live job is not listed")
+	out, err = run("jobs", "count", "--deleted")
+	require.NoError(t, err)
+	assert.Equal(t, "1\n", out)
+	out, err = run("jobs", "restore", done, "--reason", "it was the wrong one")
+	require.NoError(t, err)
+	assert.Contains(t, out, "restored "+done)
+	assert.Equal(t, "cancelled", inspectJob(t, cfg, done).State)
+	page = historyJSON(t, cfg, done)
+	require.Len(t, page.Entries, 3)
+	assert.Equal(t, flywheel.AuditRestored, page.Entries[0].Action)
+	assertOperator(t, page.Entries[0], "it was the wrong one")
+	out, err = run("jobs", "delete", done, "--purge", "--reason", "an erasure request")
+	require.NoError(t, err)
+	assert.Contains(t, out, "purged "+done)
+	_, err = run("jobs", "restore", done, "--reason", "too late")
+	require.ErrorIs(t, err, flywheel.ErrJobNotFound)
+	page = historyJSON(t, cfg, done)
+	require.Len(t, page.Entries, 4)
+	assert.Equal(t, flywheel.AuditPurged, page.Entries[0].Action)
+	_, err = run("jobs", "delete", id, "--purge", "--reason", "not finished")
+	require.ErrorIs(t, err, flywheel.ErrJobNotTerminal)
 
 	seedCLIJob(t, cfg, "j-running", "running")
 	for _, args := range [][]string{
@@ -114,6 +146,7 @@ func TestCLISingleJobControls(t *testing.T) {
 		{"pause", "j-running"},
 		{"resume", "j-running"},
 		{"delete", "j-running"},
+		{"delete", "j-running", "--purge"},
 	} {
 		_, err := run(append(append([]string{"jobs"}, args...), "--reason", "while it runs")...)
 		require.ErrorIs(t, err, flywheel.ErrJobRunning, args)

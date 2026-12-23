@@ -71,6 +71,10 @@ func seedReads(t *testing.T, db flywheel.Executor) seeded {
 		require.NoError(t, flywheel.CancelJob(ctx, db, id))
 		s.cancelled = append(s.cancelled, id)
 	}
+	deleted, err := flywheel.Insert(ctx, client, emailArgs{To: "deleted@example.com"}, flywheel.InsertOpts{Queue: "emails"})
+	require.NoError(t, err)
+	require.NoError(t, flywheel.CancelJob(ctx, db, deleted))
+	require.NoError(t, flywheel.DeleteJob(ctx, db, deleted))
 
 	for attempt, seed := range []flywheel.RunSeed{
 		{Outcome: flywheel.OutcomeError, StartedAt: at.Add(-90 * time.Minute), ErrorMessage: "upstream returned 503"},
@@ -123,6 +127,9 @@ func parityCases(t *testing.T, db flywheel.Executor, s seeded) []parity {
 	children, err := flywheel.ListChildren(ctx, db, s.parent, flywheel.ListChildrenParams{Limit: 1})
 	require.NoError(t, err)
 	require.NotEmpty(t, children.NextCursor)
+	deleted, err := flywheel.QueryJobs(ctx, db, flywheel.JobQuery{Deleted: true})
+	require.NoError(t, err)
+	require.Len(t, deleted.Items, 1, "one job is deleted")
 	finished, err := flywheel.ListFinished(ctx, db, flywheel.ListFinishedParams{Limit: 1})
 	require.NoError(t, err)
 	require.Len(t, finished, 1)
@@ -158,6 +165,17 @@ func parityCases(t *testing.T, db flywheel.Executor, s seeded) []parity {
 		}},
 		{name: "count capped", target: "/v1/jobs/count?cap=1", direct: func(ctx context.Context) (any, error) {
 			return flywheel.CountJobsWithOptions(ctx, db, flywheel.JobQuery{}, flywheel.CountOpts{Cap: 1})
+		}},
+		{name: "deleted jobs", target: "/v1/deleted-jobs", direct: func(context.Context) (any, error) {
+			return deleted, nil
+		}},
+		{name: "deleted jobs finished sort", target: "/v1/deleted-jobs?states=succeeded&sort=finished", direct: func(ctx context.Context) (any, error) {
+			return flywheel.QueryJobs(ctx, db, flywheel.JobQuery{
+				Deleted: true, States: []flywheel.JobState{flywheel.StateSucceeded}, Sort: flywheel.JobSortFinished,
+			})
+		}},
+		{name: "deleted jobs count", target: "/v1/deleted-jobs/count?kinds=email.send", direct: func(ctx context.Context) (any, error) {
+			return flywheel.CountJobs(ctx, db, flywheel.JobQuery{Deleted: true, Kinds: []string{"email.send"}})
 		}},
 		{name: "active", target: "/v1/jobs/active", direct: func(ctx context.Context) (any, error) {
 			return flywheel.CountActiveByKind(ctx, db)
@@ -356,7 +374,7 @@ func runParity(t *testing.T, db flywheel.Executor) {
 			want = append(want, rt.path)
 		}
 	}
-	require.Len(t, want, 31, "the read routes")
+	require.Len(t, want, 33, "the read routes")
 	var got []string
 	for p := range patterns {
 		got = append(got, p)

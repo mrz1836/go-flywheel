@@ -59,7 +59,9 @@ type Driver interface {
 
 	// InsertRunStub commits a job_runs row with outcome started before the
 	// worker runs, so a side-effect FK to runID resolves through a crash. class
-	// is recorded as the run's executor_class.
+	// is recorded as the run's executor_class. A job whose row is gone (purged
+	// since the claim) gets no run: it returns an error wrapping ErrClaimLost, and
+	// the Runner drops the attempt without running it.
 	//
 	// The four methods that take a time (InsertRunStub, Finalize, RenewLease,
 	// Sweep) take it from their caller. When the Runner or the Scheduler is the
@@ -416,12 +418,13 @@ func (e *classifiedError) Unwrap() error { return e.cause }
 // and a superseded finalize is precisely the case where the two differ.
 type FinalizeOutcome struct {
 	// Superseded is true when the attempt no longer held the claim: the audit row
-	// was written and the job's state was left untouched.
+	// was written, unless it was purged with its job, and the job's state was left
+	// untouched.
 	Superseded bool
 	// State is the job's state after finalization. When Superseded it is the
 	// state the superseding claim left, read back rather than planned — which is
 	// what distinguishes "cancelled underneath the attempt" from "reclaimed and
-	// running again". It is empty only when the job no longer exists.
+	// running again". It is empty only when the job no longer exists or is deleted.
 	State JobState
 	// RunOutcome is what was written to the audit row. It is the attempt's real
 	// outcome even when Superseded: the attempt happened, and losing the claim
@@ -626,7 +629,9 @@ type baseDriver struct {
 // every time is stamped in UTC — written by one statement on the executor over
 // the driver's handle: insertRunStubSQL on SQLite, insertRunStubPostgresSQL on
 // PostgreSQL. It opens no transaction: a single insert commits whole or not at
-// all.
+// all. It inserts only while the job's row exists, and otherwise returns an
+// error wrapping ErrClaimLost: a run written after a purge of its job would
+// outlive it, since everything that deletes runs finds them through their job.
 //
 // When the Runner made the call (callClock), on PostgreSQL the database's now()
 // is the stub's start in place of startedAt, and the wait is measured to it in
@@ -653,10 +658,14 @@ func (d *baseDriver) InsertRunStub(
 	ex := withSQLiteTimes(d.db)
 	c := callClock(ctx, ex, row.StartedAt)
 	if !c.postgres {
-		if _, err := ex.Exec(ctx, insertRunStubSQL,
+		n, err := ex.Exec(ctx, insertRunStubSQL,
 			row.ID, row.JobID, row.Attempt, row.Kind, row.Queue, row.ExecutorClass, row.ExecutorID,
-			row.StartedAt, row.Outcome, row.QueueWaitMs, row.CreatedAt,
-		); err != nil {
+			row.StartedAt, row.Outcome, row.QueueWaitMs, row.CreatedAt, row.JobID,
+		)
+		if err == nil && n == 0 {
+			err = ErrClaimLost
+		}
+		if err != nil {
 			return fmt.Errorf("jobs: insert run stub: %w", err)
 		}
 		return nil
@@ -675,8 +684,11 @@ func (d *baseDriver) InsertRunStub(
 	}
 	if err := ex.QueryRow(ctx, insertRunStubPostgresSQL,
 		row.ID, row.JobID, row.Attempt, row.Kind, row.Queue, row.ExecutorClass, row.ExecutorID,
-		started, row.Outcome, wait, created, scheduled,
+		started, row.Outcome, wait, created, scheduled, row.JobID,
 	).Scan(&stored.startedAt, &stored.waitMs); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			err = ErrClaimLost
+		}
 		return fmt.Errorf("jobs: insert run stub: %w", err)
 	}
 	if call := runtimeCallFrom(ctx); call != nil && c.server {
@@ -685,22 +697,27 @@ func (d *baseDriver) InsertRunStub(
 	return nil
 }
 
-// insertRunStubSQL writes a run stub's eleven columns. Every column it leaves
+// insertRunStubSQL writes a run stub's eleven columns, while its job's row
+// ($12) exists. Every column it leaves
 // out is NULL or the column's default: enqueued_children 0, superseded false.
 const insertRunStubSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue, executor_class, executor_id, ` +
-	`started_at, outcome, queue_wait_ms, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
+	`started_at, outcome, queue_wait_ms, created_at) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 ` +
+	`FROM jobs WHERE id = $12`
 
 // insertRunStubPostgresSQL is insertRunStubSQL on PostgreSQL, where the database
 // may decide the stub's times: started_at ($8) and created_at ($11) are its
 // now() when bound NULL, and queue_wait_ms ($10) is then measured from the
 // instant the job became claimable ($12, NULL when unknown) to that now() in
 // whole milliseconds, never below zero, as queueWaitMs measures it in Go. It
-// returns the start and the wait it stored.
+// returns the start and the wait it stored, and no row for a job whose row ($13)
+// is gone. The job's row is locked against its delete, with the weakest lock that
+// conflicts with one, so a purge at that moment either deletes this run or
+// leaves it unwritten.
 const insertRunStubPostgresSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue, executor_class, ` +
-	`executor_id, started_at, outcome, queue_wait_ms, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, ` +
+	`executor_id, started_at, outcome, queue_wait_ms, created_at) SELECT $1, $2, $3, $4, $5, $6, $7, ` +
 	`COALESCE($8::timestamptz, now()), $9, COALESCE($10::bigint, CASE WHEN $12::timestamptz IS NULL THEN NULL ` +
 	`ELSE GREATEST(floor(extract(epoch FROM now() - $12::timestamptz) * 1000), 0)::bigint END), ` +
-	`COALESCE($11::timestamptz, now())) RETURNING started_at, queue_wait_ms`
+	`COALESCE($11::timestamptz, now()) FROM jobs WHERE id = $13 FOR KEY SHARE RETURNING started_at, queue_wait_ms`
 
 // queueWaitMs is how long an attempt waited for a worker, as job_runs records it:
 // queueWaitOf in whole milliseconds, nil when the wait is unknown.
@@ -909,6 +926,9 @@ func marshalRunOutput(output any, maxBytes int) (jsonText, error) {
 // to tell: re-deriving the plan on the far side would produce the outcome the
 // attempt *would* have had, which is exactly the wrong answer.
 //
+// An attempt whose job was purged while it ran has neither a claim nor a run
+// row: it is superseded, with no state, and nothing is written.
+//
 // Its own statements are plain SQL on the transaction inTx opens: the stub's
 // start (runStartedSQL), then advanceAttempt's (the barrier's declaration and
 // the fenced state advance), the state a superseding claim left
@@ -948,6 +968,18 @@ func (d *baseDriver) Finalize(
 	err := inTx(txCtx, d.db, func(ex Executor) error {
 		var startedAt time.Time
 		if err := ex.QueryRow(txCtx, runStartedSQL, runID).Scan(&startedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				gone, readErr := jobGone(txCtx, ex, raw.ID)
+				if readErr != nil {
+					return fmt.Errorf("jobs: load run stub: %w", readErr)
+				}
+				if gone {
+					// The job was purged with its runs while the attempt ran: the
+					// claim is lost, and there is no run left to record it on.
+					out.Superseded, out.State, out.ScheduledAt = true, "", nil
+					return nil
+				}
+			}
 			return fmt.Errorf("jobs: load run stub: %w", err)
 		}
 		if call != nil && !call.started.IsZero() {
@@ -1009,6 +1041,19 @@ func (d *baseDriver) Finalize(
 	return out, nil
 }
 
+// jobExistsSQL counts a job by its id, soft-deleted or not.
+const jobExistsSQL = `SELECT count(*) FROM jobs WHERE id = $1`
+
+// jobGone reports whether no row has job id: it was purged, or retention removed
+// it.
+func jobGone(ctx context.Context, ex Executor, id string) (bool, error) {
+	var n int64
+	if err := ex.QueryRow(ctx, jobExistsSQL, id).Scan(&n); err != nil {
+		return false, err
+	}
+	return n == 0, nil
+}
+
 // advanceAttempt is the first half of a finalize, on ex: it advances the job's
 // state under the fence (advanceFinalized) and reports whether the attempt
 // still held the claim, and the finish the database's clock stamped when it
@@ -1030,6 +1075,10 @@ func advanceAttempt(
 			return false, nil, &refusedResultError{cause: err}
 		}
 		kind, specJSON, err := resolveBarrierColumns(ctx, ex, raw, result.Barrier)
+		if errors.Is(err, sql.ErrNoRows) {
+			// The job was purged under the attempt, so the fence has no row to match.
+			return false, nil, nil
+		}
 		if err != nil {
 			return false, nil, err
 		}
@@ -1152,9 +1201,13 @@ const finalizeFenceSQL = `UPDATE jobs SET %s WHERE id = %s AND state = 'running'
 	`AND deleted_at IS NULL`
 
 // liveJobStateSQL reads one job's state by its id: the state a superseding
-// claim left, or the one the heartbeat checks after a lost claim. A job that
-// no longer exists, or was soft-deleted, has none.
+// claim left. A job that no longer exists, or was soft-deleted, has none.
 const liveJobStateSQL = `SELECT state FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+
+// attemptJobStateSQL reads the state of an attempt's own job by its id,
+// soft-deleted or not, for the heartbeat after a lost claim: a job deleted right
+// after it was cancelled is no less cancelled for its running worker.
+const attemptJobStateSQL = `SELECT state FROM jobs WHERE id = $1 LIMIT 1`
 
 // RenewLease extends a claimed job's lease for as long as the claim still holds
 // it. There is no dialect split: it is a single guarded UPDATE, and both drivers
@@ -1934,8 +1987,8 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 // pending under READ COMMITTED and neither fire. On SQLite the single-writer model
 // already serializes those writes, so the row lock is taken on PostgreSQL alone.
 //
-// Its statements are plain SQL on ex, each on the parent's row by its id and none
-// on a soft-deleted parent: the gate (barrierGateSQL), the locked re-read
+// Its statements are plain SQL on ex, each on the parent's row by its id, and a
+// soft-deleted parent's barrier does not fire: the gate (barrierGateSQL), the locked re-read
 // (barrierLockSQL, with FOR UPDATE on PostgreSQL), the count of the pending
 // children (barrierSiblingsSQL), the continuation's insert (conflictInsertChunk),
 // and the clear (clearBarrierSQL). The clear and the continuation are stamped by
@@ -1980,8 +2033,11 @@ func fireBarrierIfCompleteOn(
 	if dialectOf(ex) == DialectPostgres {
 		locked += " FOR UPDATE"
 	}
-	var spec []byte
-	switch err := ex.QueryRow(ctx, locked, parentID).Scan(&kind, &spec); {
+	var (
+		spec      []byte
+		deletedAt *time.Time
+	)
+	switch err := ex.QueryRow(ctx, locked, parentID).Scan(&kind, &spec, &deletedAt); {
 	case errors.Is(err, sql.ErrNoRows):
 		return false, nil
 	case err != nil:
@@ -1989,6 +2045,13 @@ func fireBarrierIfCompleteOn(
 	}
 	if kind == nil {
 		return false, nil // a concurrent write already fired and cleared it
+	}
+	if deletedAt != nil {
+		// A deleted parent's barrier waits: RestoreJob runs this check again. The
+		// row is locked first because a restore may be in flight: either it commits
+		// before this read, or it waits for this child's finish to commit and
+		// counts it. Going by an unlocked read, each could miss the other.
+		return false, nil
 	}
 
 	// Count the parent's still-pending children, index-only via jobs_parent_state
@@ -2035,16 +2098,19 @@ func fireBarrierIfCompleteOn(
 	return true, nil
 }
 
-// The statements of a barrier, each on one parent's row by its id, and none on
-// a soft-deleted parent.
+// The statements of a barrier, each on one parent's row by its id. The gate and
+// the lock find a soft-deleted parent too, whose barrier waits for RestoreJob.
 const (
 	// barrierRoutingSQL reads the routing a continuation falls back on from the
-	// parent declaring the barrier (resolveBarrierColumns).
-	barrierRoutingSQL = `SELECT executor_class, priority FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+	// parent declaring the barrier (resolveBarrierColumns). It runs before the
+	// fence, so it reads a job deleted under its attempt too: the fence is what
+	// finds that claim lost.
+	barrierRoutingSQL = `SELECT executor_class, priority FROM jobs WHERE id = $1 LIMIT 1`
 	// barrierGateSQL is the fast gate: whether the parent declared a barrier.
-	barrierGateSQL = `SELECT barrier_kind FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
-	// barrierLockSQL re-reads the barrier; PostgreSQL appends FOR UPDATE.
-	barrierLockSQL = `SELECT barrier_kind, barrier_spec FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+	barrierGateSQL = `SELECT barrier_kind FROM jobs WHERE id = $1 LIMIT 1`
+	// barrierLockSQL re-reads the barrier, and whether the parent is deleted;
+	// PostgreSQL appends FOR UPDATE.
+	barrierLockSQL = `SELECT barrier_kind, barrier_spec, deleted_at FROM jobs WHERE id = $1 LIMIT 1`
 	// barrierSiblingsSQL counts the parent's children not yet terminal: the
 	// first %s is the parent's id, the second the terminal states, one
 	// placeholder each.

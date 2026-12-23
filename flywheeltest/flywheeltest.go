@@ -76,11 +76,11 @@ func openSQLite(t testing.TB, dsn string) *sql.DB {
 }
 
 // JobState reads the state column for jobID, or returns the empty string when
-// no job has that id.
+// no live job has that id: none was inserted, or it is deleted.
 func JobState(t testing.TB, ex core.Executor, jobID string) string {
 	t.Helper()
 	var s string
-	err := ex.QueryRow(context.Background(), `SELECT state FROM jobs WHERE id = $1`, jobID).Scan(&s)
+	err := ex.QueryRow(context.Background(), `SELECT state FROM jobs WHERE id = $1 AND deleted_at IS NULL`, jobID).Scan(&s)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ""
 	}

@@ -89,10 +89,15 @@ func benchSweepAndChildrenCalls(b *testing.B, open func(*testing.B) *testDB, wit
 
 	b.Run("runLogFlush100", func(b *testing.B) {
 		db := open(b)
+		raws, runIDs := claimBenchJobs(ctx, b, db, benchDriver(b, db), b.N)
 		buffers := make([]*runLogBuffer, b.N)
 		at := time.Now().UTC()
 		for i := range buffers {
 			buffers[i] = fillRunLog(100, at)
+			buffers[i].jobID, buffers[i].runID = raws[i].ID, runIDs[i]
+			for j := range buffers[i].pending {
+				buffers[i].pending[j].JobID, buffers[i].pending[j].RunID = raws[i].ID, runIDs[i]
+			}
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -183,14 +188,7 @@ func seedBenchExpiredLeases(ctx context.Context, b *testing.B, db Executor, batc
 func claimBenchJobs(ctx context.Context, b *testing.B, db Executor, d Driver, n int) ([]RawJob, []string) {
 	b.Helper()
 	seedBenchJobs(ctx, b, db, n)
-	var raws []RawJob
-	for len(raws) < n {
-		claimed, err := d.Dequeue(ctx, []string{defaultQueue}, "", true, 500, time.Hour)
-		if err != nil || len(claimed) == 0 {
-			b.Fatalf("claimed %d jobs: %v", len(claimed), err)
-		}
-		raws = append(raws, claimed...)
-	}
+	raws := claimSeededBenchJobs(ctx, b, d, n)
 	runIDs := benchIDs(n)
 	for i, raw := range raws {
 		if err := d.InsertRunStub(ctx, runIDs[i], raw, time.Now(), "", "bench"); err != nil {

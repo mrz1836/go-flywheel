@@ -206,6 +206,37 @@ func routes() []route {
 			},
 		},
 		{
+			path: "/v1/deleted-jobs", action: ActionDeletedJobsRead, op: "queryDeletedJobs", fn: "QueryJobs",
+			summary:     "List the deleted jobs a filter matches, a page at a time",
+			description: deletedJobsDoc,
+			in:          []any{flywheel.JobQuery{}},
+			params: append(jobFilters(),
+				param{name: "sort", kind: kindString}, param{name: "cursor", kind: kindString}, param{name: "limit", kind: kindInt}),
+			result:     flywheel.JobPage{},
+			badRequest: []string{codeUnsupported},
+			serve: func(c *call) readFunc {
+				q := jobFilter(c)
+				q.Deleted = true
+				q.Sort, q.Cursor, q.Limit = flywheel.JobSort(c.text("sort")), c.text("cursor"), c.integer("limit")
+				return func(ctx context.Context, db flywheel.Executor) (any, error) { return flywheel.QueryJobs(ctx, db, q) }
+			},
+		},
+		{
+			path: "/v1/deleted-jobs/count", action: ActionDeletedJobsRead, op: "countDeletedJobs", fn: "CountJobs",
+			summary:    "Count the deleted jobs a filter matches, exactly up to a cap",
+			in:         []any{flywheel.JobQuery{}, flywheel.CountOpts{}},
+			params:     append(jobFilters(), param{name: "cap", kind: kindInt64}),
+			result:     flywheel.JobCount{},
+			badRequest: []string{codeUnsupported},
+			serve: func(c *call) readFunc {
+				q, opts := jobFilter(c), flywheel.CountOpts{Cap: c.integer64("cap")}
+				q.Deleted = true
+				return func(ctx context.Context, db flywheel.Executor) (any, error) {
+					return flywheel.CountJobsWithOptions(ctx, db, q, opts)
+				}
+			},
+		},
+		{
 			path: "/v1/jobs/active", action: ActionJobsRead, op: "countActiveByKind", fn: "CountActiveByKind",
 			summary: "Count the jobs in flight per kind, queue and state",
 			result:  []flywheel.ActiveCount(nil),
@@ -636,6 +667,12 @@ func routes() []route {
 	}
 }
 
+// deletedJobsDoc describes the list of deleted jobs.
+const deletedJobsDoc = "Lists the jobs a delete has hidden from every other read, with GET /v1/jobs' filters, sorts and " +
+	"pages, each item with its deleted_at. A deleted job keeps its data, its args included, until it is restored " +
+	"(POST /v1/jobs/{id}/restore), purged (POST /v1/jobs/{id}/purge), or removed by retention, which goes by when " +
+	"the job finished."
+
 // nextFires lists slug's next n fire times after after, read in loc: now and
 // UTC when they are absent.
 func nextFires(ctx context.Context, db flywheel.Executor, slug string, n int, after time.Time, loc *time.Location) (any, error) {
@@ -748,10 +785,31 @@ func writeRoutes() []route {
 		},
 		{
 			method: http.MethodDelete, path: "/v1/jobs/{id}", action: ActionJobsDelete, op: "deleteJob", fn: "DeleteJob",
-			summary: "Delete one finished job, with its runs", body: reasonRequest{}, status: http.StatusNoContent,
+			summary: "Delete one finished job, which a restore undoes", body: reasonRequest{}, status: http.StatusNoContent,
 			changes: true, notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobNotTerminal},
 			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
 				return nil, flywheel.DeleteJob(ctx, in.db, in.path("id"))
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/jobs/{id}/restore", action: ActionJobsRestore, op: "restoreJob", fn: "RestoreJob",
+			summary: "Bring one deleted job back", body: reasonRequest{}, status: http.StatusNoContent, changes: true,
+			notFound: []string{codeJobNotFound},
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				return nil, flywheel.RestoreJob(ctx, in.db, in.path("id"))
+			}),
+		},
+		{
+			method: http.MethodPost, path: "/v1/jobs/{id}/purge", action: ActionJobsPurge, op: "purgeJob", fn: "PurgeJob",
+			summary: "Erase one finished job and its runs for good",
+			description: "Removes the job, deleted before or not, with its args, its runs with their outputs and errors, their " +
+				"log lines and their finish-log entries. It cannot be undone. The control history stays: the reasons typed, and, " +
+				"when the job was deleted before this purge, the unique keys that delete recorded. If a key holds data to erase, " +
+				"purge the job without deleting it first. An error group already rolled up keeps its sample message.",
+			body: reasonRequest{}, status: http.StatusNoContent,
+			changes: true, notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobNotTerminal},
+			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
+				return nil, flywheel.PurgeJob(ctx, in.db, in.path("id"))
 			}),
 		},
 		{
@@ -936,7 +994,7 @@ func bulkRoutes() []route {
 	}{
 		{"cancel", flywheel.BulkCancel, ActionBulkCancel, "Cancel every job a filter selects"},
 		{"retry", flywheel.BulkRetry, ActionBulkRetry, "Retry every job a filter selects"},
-		{"delete", flywheel.BulkDelete, ActionBulkDelete, "Delete every finished job a filter selects"},
+		{"delete", flywheel.BulkDelete, ActionBulkDelete, "Delete every finished job a filter selects; a restore undoes each"},
 		{"reschedule", flywheel.BulkReschedule, ActionBulkReschedule, "Move every waiting job a filter selects to another time"},
 		{"pause", flywheel.BulkPause, ActionBulkPause, "Pause every waiting job a filter selects"},
 		{"resume", flywheel.BulkResume, ActionBulkResume, "Resume every paused job a filter selects"},

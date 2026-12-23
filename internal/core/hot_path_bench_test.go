@@ -62,12 +62,12 @@ func benchHotPathCalls(b *testing.B, open func(*testing.B) *testDB) {
 	b.Run("stub", func(b *testing.B) {
 		db := open(b)
 		d := benchDriver(b, db)
-		raw := RawJob{ID: ids.NewID(), Kind: "bench.hot", Queue: "default", ScheduledAt: time.Now()}
+		seedBenchJobs(ctx, b, db, b.N)
+		raws := claimSeededBenchJobs(ctx, b, d, b.N)
 		runIDs := benchIDs(b.N)
 		b.ReportAllocs()
 		b.ResetTimer()
-		for i := range b.N {
-			raw.Attempt = i + 1
+		for i, raw := range raws {
 			if err := d.InsertRunStub(ctx, runIDs[i], raw, time.Now(), "", "bench"); err != nil {
 				b.Fatal(err)
 			}
@@ -97,14 +97,7 @@ func benchHotPathCalls(b *testing.B, open func(*testing.B) *testDB) {
 		db := open(b)
 		d := benchDriver(b, db)
 		seedBenchJobs(ctx, b, db, b.N)
-		var raws []RawJob
-		for len(raws) < b.N {
-			claimed, err := d.Dequeue(ctx, queues, "", true, 500, time.Hour)
-			if err != nil || len(claimed) == 0 {
-				b.Fatalf("claimed %d jobs: %v", len(claimed), err)
-			}
-			raws = append(raws, claimed...)
-		}
+		raws := claimSeededBenchJobs(ctx, b, d, b.N)
 		runIDs := benchIDs(b.N)
 		for i, raw := range raws {
 			if err := d.InsertRunStub(ctx, runIDs[i], raw, time.Now(), "", "bench"); err != nil {
@@ -120,6 +113,20 @@ func benchHotPathCalls(b *testing.B, open func(*testing.B) *testDB) {
 			}
 		}
 	})
+}
+
+// claimSeededBenchJobs claims n of the jobs seedBenchJobs wrote.
+func claimSeededBenchJobs(ctx context.Context, b *testing.B, d Driver, n int) []RawJob {
+	b.Helper()
+	var raws []RawJob
+	for len(raws) < n {
+		claimed, err := d.Dequeue(ctx, []string{"default"}, "", true, 500, time.Hour)
+		if err != nil || len(claimed) == 0 {
+			b.Fatalf("claimed %d jobs: %v", len(claimed), err)
+		}
+		raws = append(raws, claimed...)
+	}
+	return raws
 }
 
 // benchDriver is the dialect's Driver for db, with the pragma check skipped:

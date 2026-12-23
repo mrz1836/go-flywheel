@@ -97,18 +97,52 @@ waiting job is left as it is. A running job and a finished one are refused.`,
 	return cmd
 }
 
-// newJobsDeleteCmd removes one finished job through DeleteJob.
+// newJobsDeleteCmd soft-deletes one finished job through DeleteJob, or with
+// --purge erases it through PurgeJob.
 func newJobsDeleteCmd(configPath *string) *cobra.Command {
-	var reason string
+	var (
+		reason string
+		purge  bool
+	)
 	cmd := &cobra.Command{
 		Use:   "delete <job-id>",
-		Short: "Delete a finished job and its runs; its history stays",
-		Long: `A succeeded, cancelled, or discarded job is deleted with its runs. Its
-history stays, with the delete recorded in it. A job that hasn't finished is
-refused: cancel it first.`,
+		Short: "Delete a finished job, which jobs restore undoes; --purge erases it for good",
+		Long: `A succeeded, cancelled, or discarded job is deleted: it leaves every list and
+count of jobs, and its unique keys are freed. Its data stays in the database,
+args and run output included, until retention or a purge removes it, and
+"flywheel jobs restore" brings it back.
+
+With --purge the job is erased at once, deleted before or not, with its runs and
+their captured log lines. It cannot be undone. Use it to erase data.
+
+Either way its history stays, with the delete recorded in it. A job that hasn't
+finished is refused: cancel it first.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if purge {
+				return mutateJob(cmd, *configPath, args[0], reason, flywheel.PurgeJob, "purged")
+			}
 			return mutateJob(cmd, *configPath, args[0], reason, flywheel.DeleteJob, "deleted")
+		},
+	}
+	cmd.Flags().BoolVar(&purge, "purge", false, "erase the job and its runs for good, instead of a delete that can be undone")
+	addReasonFlag(cmd, &reason)
+	return cmd
+}
+
+// newJobsRestoreCmd brings one deleted job back through RestoreJob.
+func newJobsRestoreCmd(configPath *string) *cobra.Command {
+	var reason string
+	cmd := &cobra.Command{
+		Use:   "restore <job-id>",
+		Short: "Bring a deleted job back",
+		Long: `A deleted job comes back in the state it was deleted in, with its args, runs
+and history, but without its unique keys, which the delete freed. A job that is
+not deleted is left as it is. A purged job, and one retention removed, are not
+found. "flywheel jobs ls --deleted" lists the deleted jobs.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return mutateJob(cmd, *configPath, args[0], reason, flywheel.RestoreJob, "restored")
 		},
 	}
 	addReasonFlag(cmd, &reason)

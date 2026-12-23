@@ -9,8 +9,8 @@ import (
 // application's models. Each field holds the column of the same name in snake
 // case; the statements name every column they read or write, and the schema
 // files declare them (migrations/). Every column the runtime relies on is NOT
-// NULL with a matching default, and the table carries deleted_at so a host can
-// retire a job without losing its audit trail: every statement on jobs leaves
+// NULL with a matching default, and the table carries deleted_at, which DeleteJob
+// and a bulk delete set, so a job can be restored: every statement on jobs leaves
 // such a job out unless it says why (TestSoftDeleteInventory).
 //
 // LeaseToken is the exception to "every column the runtime relies on is NOT
@@ -52,6 +52,10 @@ type jobRow struct {
 	BarrierKind *string
 	BarrierSpec jsonText
 	Tags        jsonText
+	// DeletedAt is when the job was soft-deleted, nil while it is live. Only the
+	// reads that reach deleted jobs, and the locks of the single-job controls,
+	// select it.
+	DeletedAt *time.Time
 }
 
 // jobRunRow is the runtime's own mapping of the job_runs table: one audit row
