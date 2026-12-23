@@ -1072,8 +1072,8 @@ A runner that claims a job of a kind its `Registry` does not register runs nothi
 younger than `RunnerConfig.UnknownKindGrace` (15 minutes from its enqueue by default) it defers the job,
 a snooze that spends none of its retry budget, for a runner that does register the kind; past the window
 it discards the job. Each deferral is due again after one second, doubling per claim up to a minute, so a
-job no runner registers writes at most 21 `job_runs` rows over the default window. The README's
-**Rolling deploys and new job kinds** covers the mechanism and how to ship a new kind.
+job no runner registers writes at most 21 `job_runs` rows over the default window.
+[Rolling deploys and new job kinds](guides/deploys-and-kinds.md#rolling-deploys-and-new-job-kinds) covers the mechanism and how to ship a new kind.
 
 **Log lines.**
 
@@ -1380,7 +1380,7 @@ the skip while no scheduler runs, or pause the schedule first: a resume, too, mo
 without running what was missed. A schedule that should never replay what it missed wants a catch-up
 policy instead (`catch_up: none` or `latest` in `flywheel.yaml`, `CatchUp` in code), and one that should
 never run twice at once wants `overlap: skip`
-([Overlap and catch-up](../README.md#overlap-and-catch-up)).
+([Overlap and catch-up](guides/periodic-jobs.md#overlap-and-catch-up)).
 
 **Reading the skips.** Each bucket a policy skips is logged at debug as `jobs: periodic fire skipped`, with
 `slug`, `bucket`, and `reason`. A steady run of `overlap` for one schedule means its jobs take longer than

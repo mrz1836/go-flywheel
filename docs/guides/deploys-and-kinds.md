@@ -1,0 +1,245 @@
+# Deploys and job kinds
+
+What happens to a job of a kind only some of your runners know, how to ship a release that adds one, and how
+a worker describes its kind and declares the defaults its jobs are enqueued with.
+
+<br>
+
+## Contents
+
+- [Rolling deploys and new job kinds](#rolling-deploys-and-new-job-kinds)
+- [Describing kinds](#describing-kinds)
+- [Worker defaults](#worker-defaults)
+
+<br>
+
+## Rolling deploys and new job kinds
+
+A runner claims every ready job on its queues, whatever its kind. During a rolling deploy, runners of the
+old release and the new one poll the same queues, so a runner of the old release can claim a job of a kind
+only the new release registers, whether a new producer, an operator, or a periodic the new release
+declares enqueued it. It does not discard that job; it **defers** it.
+
+**How deferral works.** A runner that claims a job of a kind its `Registry` does not register hands the
+job back as a snooze while the job is younger than `UnknownKindGrace`, measured from the job's enqueue
+(15 minutes by default). A snooze spends none of the retry budget, so the job reaches a runner of the new
+release with the headroom it was enqueued with. Its attempt number still advances, one per claim: the
+worker's first run of the job can see an `Attempt` above 1, and a retry backoff keyed on the attempt
+starts from that rung. Each deferral waits on a ladder of its own, whatever the retry settings: a second
+on the first claim, doubling per claim, capped at a minute and at what is left of the window. Past the
+window the job is discarded with `ErrUnknownKind`, as work no runner in the fleet can run.
+
+```go
+flywheel.RunnerConfig{
+    // Optional. How long a job of a kind this runner does not register is
+    // deferred, from its enqueue, before it is discarded. Zero selects 15m; a
+    // negative value discards it on its first claim.
+    UnknownKindGrace: 30 * time.Minute,
+}
+```
+
+**Size the window to the deploy.** It must exceed the span from the moment the new kind can first be
+enqueued to the moment the last old runner has drained. A job enqueued in that span is never older than
+the span when an old runner claims it, so it is covered, including one inserted with a `ScheduleAt`. The
+default suits a rollout that finishes in minutes; raise it for a slow, canaried, or paused rollout.
+
+**The grace is applied by the runner that lacks the kind, which is the old one.** So the first rollout of
+a release that carries `UnknownKindGrace` is not protected by it: the runners it replaces predate it, and
+they discard a job of a kind they do not register on its first claim. Any runner older than that release
+does the same. Until the whole fleet runs a release that has it, and for a producer that ships ahead of
+its consumers, use one of the two orders that need no grace:
+
+- **Put the new kind on a new queue** that only the new release's runners poll. An old runner never
+  claims a job it cannot run.
+- **Roll out in two phases.** Deploy the worker everywhere first, then the code that enqueues the kind,
+  a declared periodic of the kind included. This is also the rule for a producer that lives in another
+  service.
+
+**The window is measured from enqueue, not from the first claim.** It covers the work a deploy creates
+and nothing older. A job older than the window that reaches a runner without its kind is discarded on
+its first claim: a replay of old work onto runners that do not register its kind, or a job of a kind the
+new release removed. Before removing a worker, drain its kind; `CountActiveByKind` shows what is left.
+
+**A rollback strands new-kind jobs the same way.** Rolling back to a release without the kind puts every
+runner on the old side, so jobs of the new kind are deferred for the window and then discarded, or
+discarded at once by a release that predates `UnknownKindGrace`. Roll forward within the window, or
+replay them once a release with the worker is back.
+
+**Seeing deferrals.** The runner logs `jobs: deferring jobs of a kind this runner does not register` at
+warn, once per kind for each runner (and again if it is still deferring the kind once the grace has
+passed since), naming the kind, the job it deferred, its queue, the grace, and when that job will be
+discarded (`discard_at`). Every discard is logged at error as
+`jobs: discarded a job of a kind this runner does not register`, with the job's age. To everything else
+a deferral is an ordinary snooze: a `job_runs` row with outcome `snooze`, `error_message`
+`jobs: unknown job kind`, and no `error_class`; an increment of
+`flywheel_jobs_finished_total{outcome="snooze"}`; and a job that counts as `scheduled`, not ready. A
+discarded job shows in `RecentFailures` and `flywheel status` with `jobs: unknown job kind`. A job of a
+kind no runner registers writes at most 21 `job_runs` rows over the default window, one per claim and
+whatever the retry settings, before it is discarded.
+
+**Recovering discarded jobs.** Once every runner registers the kind, replay them:
+
+```go
+res, err := flywheel.Replay(ctx, db, flywheel.ReplayOpts{
+    Kinds:       []string{"new_kind"},
+    FailedSince: deployStart,
+})
+```
+
+A plain replay is enough: the deferrals spent none of the budget, so a discarded job keeps all of its
+headroom but the one attempt its discard used, and `ResetAttempts` with no `Budget` would add
+`max_attempts`, which every deferral raised, on top.
+
+A replay keeps each job's enqueue time, so a replayed job is already past its window. Replay only once
+the deploy, or the roll-forward, is complete; a runner still without the kind discards it again at once.
+
+**`RunUntilIdle` waits out the window.** A deferred job is not terminal, so `RunUntilIdle` over a queue
+holding a job of a kind no runner registers keeps polling until the window has passed and the job is
+discarded: 15 minutes at the default, longer than `go test`'s default 10-minute timeout. The window is
+read from the context's clock, so under a frozen test clock a deferred job never ages and `RunUntilIdle`
+runs until its context ends. A test that enqueues a kind it deliberately leaves unregistered sets
+`UnknownKindGrace` negative. For a test that forgot to `Register` a worker, the warn line names the kind.
+
+<br>
+
+## Describing kinds
+
+A worker can describe its kind beside the code that runs it, so an operator tool reads one catalog
+instead of a hand-kept list that drifts from the code. Four optional interfaces declare it, and
+`Register` reads each one once:
+
+| Interface | Declares |
+|---|---|
+| `Describer` — `Description() string` | a one-line description |
+| `ArgsSchemer` — `ArgsSchema() (json.RawMessage, error)` | a JSON Schema for the args, from any generator you use |
+| `ArgsExampler` — `ExampleArgs() json.RawMessage` | an example of the args |
+| `ArgsValidator[A]` — `ValidateArgs(args A) error` | a check the decoded args must pass before a validated enqueue |
+
+`Register` panics, naming the kind, when the schema fails to build or the schema or the example is not
+valid JSON, as it does for a duplicate kind, so a bad declaration fails at startup. It does not check the
+example against the schema or the validator; prove that in your own test.
+
+```go
+func (WelcomeMailer) Description() string { return "Send the welcome email" }
+
+func (WelcomeMailer) ArgsSchema() (json.RawMessage, error) {
+    return json.RawMessage(`{"type":"object","required":["user_id"]}`), nil
+}
+
+func (WelcomeMailer) ExampleArgs() json.RawMessage { return json.RawMessage(`{"user_id":"u1"}`) }
+
+func (WelcomeMailer) ValidateArgs(args WelcomeMail) error {
+    if args.UserID == "" {
+        return errors.New("user_id is required")
+    }
+    return nil
+}
+```
+
+**`Registry.Kinds` is the catalog.** It returns one `KindInfo` per registered kind, sorted by kind: what
+the worker declares; the queue, priority, attempts, and timeout an insert of it defaults to (its
+`Defaults`, else the runtime's, with a `Timeouter`'s timeout when `Defaults` names none); and whether it
+validates its args, sets its own retry backoff, or classifies its errors.
+
+**A validated enqueue refuses a bad request at once.** `Enqueue` writes any kind it is given: it is the
+seed seam, so a mistyped kind waits out a runner's unknown-kind grace and is then discarded.
+`Registry.Validate` checks a kind and its args first: an unregistered kind is `ErrUnknownKind`, and args
+that do not decode into the kind's type (decoded exactly as the worker receives them) or that its
+`ArgsValidator` refuses are a `*ValidationError` on `args`, carrying the reason. `Registry.Enqueue`
+validates, fills the fields the call leaves zero from the kind's `Defaults`, and enqueues through the
+Client you pass, so the Client's own options, its `InsertHook` among them, apply as on any insert. A
+refused call writes nothing.
+
+```go
+id, err := reg.Enqueue(ctx, client, kind, args, flywheel.InsertOpts{Priority: 5})
+switch {
+case errors.Is(err, flywheel.ErrUnknownKind): // no such kind
+case errors.Is(err, flywheel.ErrValidation):  // the args are refused; the error says why
+}
+```
+
+**Where a kind's defaults apply, and in what order,** is
+[Worker defaults](#worker-defaults), below:
+`Registry.Enqueue`, a Client built with `ClientOpts.Registry`, and a Runner's follow-ups
+fill each field a call leaves zero, a caller's value always wins, and a barrier's continuation takes the
+`Barrier`'s own field, then the kind's default, then the spawning job's.
+
+**Publish the catalog for a process without the registry.** An API or an operator tool often runs where
+no worker is registered. A node calls `PublishKinds` at startup, and any process reads the catalog back
+with `ListKinds`, or `flywheel kinds` from a shell:
+
+```go
+// In the process that registers the workers, after Register:
+if err := flywheel.PublishKinds(ctx, db, reg); err != nil {
+    return err
+}
+
+// Anywhere:
+kinds, err := flywheel.ListKinds(ctx, db) // []flywheel.KindRecord, sorted by kind
+```
+
+A `KindRecord` is the kind's `KindInfo`, its last publisher (`PublishKindsOpts.Publisher`, else the
+process's `host:pid`), and when it was first and last published. A publish upserts and never deletes: a
+kind a release stops registering stays listed with an old `PublishedAt`, and a kind's first publish time
+never moves. The catalog is the `job_kinds` table, which nothing else reads, so a Runner, a Scheduler,
+and a Node start without it; [the upgrade](../INTEGRATING.md#upgrading-an-existing-database) adds it.
+
+<br>
+
+## Worker defaults
+
+A worker can declare where its jobs run and how often they retry, so no producer has to repeat it.
+Implement `Defaults`, and `Register` reads six fields from it, once: `Queue`, `Priority`, `MaxAttempts`,
+`Timeout`, `ExecutorClass`, and `Tags`. Every other `InsertOpts` field it returns is ignored.
+
+```go
+func (WelcomeMailer) Defaults() flywheel.InsertOpts {
+    return flywheel.InsertOpts{Queue: "mail", MaxAttempts: 4, Timeout: 30 * time.Second, Tags: []string{"mail"}}
+}
+```
+
+**They apply wherever an insert knows the registry.** Each field the call leaves zero takes the kind's
+default, then the runtime's (queue `default`, priority 100, 25 attempts, no timeout, any executor class,
+no tags). A field the call sets always wins. Tags count as unset when the call names none, and the kind's
+then stand in whole: they are never merged with the call's.
+
+| Insert | Takes the kind's `Defaults` |
+|---|---|
+| `Registry.Enqueue`, through any Client | yes, once the kind and its args pass `Registry.Validate` |
+| `Insert`, `Enqueue`, `InsertMany`, `InsertManyTyped` on a Client built with `ClientOpts.Registry` | yes |
+| A Scheduler's periodic fires through such a Client | yes, on the periodic's queue |
+| A worker's `Result.FollowUps`, inserted by a Runner's finalize | yes, from `RunnerConfig.Registry` |
+| The continuation of a worker's `Result.Barrier` | yes, resolved when the barrier is declared |
+| A Client built with `NewClient`, and `flywheel enqueue` | no |
+| A custom `Driver` that does not finalize through a built-in one | no |
+
+```go
+client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Registry: reg})
+
+// Lands on "mail" with 4 attempts and a 30-second timeout.
+_, err := flywheel.Insert(ctx, client, WelcomeMail{UserID: id}, flywheel.InsertOpts{})
+
+// The caller's queue wins; the attempts and the timeout still come from Defaults.
+_, err = flywheel.Insert(ctx, client, WelcomeMail{UserID: id}, flywheel.InsertOpts{Queue: "urgent"})
+```
+
+**Follow-ups and barrier continuations take the Runner's registry.** A follow-up's empty queue,
+priority, executor class, and tags take its kind's defaults, and so do its attempts and timeout, which a
+`FollowUp` does not name. A kind the Runner does not register takes none. A barrier's continuation is
+resolved in the finalize that declares it: each of its queue, executor class, and priority takes the
+`Barrier`'s own value, then the continuation kind's default, then the spawning job's, and its attempts,
+timeout, and tags take the kind's default. All of it is stored with the barrier, so a child's finalize, a
+cancel, and the sweep's discard enqueue the same continuation. A continuation kind without `Defaults`
+inherits the spawning job's routing, with 25 attempts, no timeout, and no tags.
+
+**A timeout from `Defaults` is stored on the job**, like `InsertOpts.Timeout`, so it overrides the
+worker's `Timeouter`. Since a zero field means "unset", a call cannot ask for the any-class wildcard on
+a kind whose `Defaults` name an `ExecutorClass`, or for no tags on a kind whose `Defaults` name some.
+The kind's tags meet the same limits as `InsertOpts.Tags` (see
+[Tags, metadata, and who enqueued a job](enqueueing.md#tags-metadata-and-who-enqueued-a-job)), checked at each insert, so a tag the limits refuse fails every insert of the kind.
+
+<br>
+
+---
+
+[All documentation](../README.md) · Related: [Workers and concurrency](workers-and-concurrency.md), [Enqueueing](enqueueing.md), [Executors and middleware](executors-and-middleware.md)

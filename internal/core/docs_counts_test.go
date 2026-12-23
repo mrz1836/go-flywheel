@@ -11,10 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// readmeDoc is the README whose schema-setup guide these tests hold to the code.
-const readmeDoc = "../../README.md"
+// schemaSetupDoc is the schema-setup guide these tests hold to the code.
+const schemaSetupDoc = "../../docs/guides/schema-setup.md"
 
-// numberWords spells the counts the README writes out in words.
+// numberWords spells the counts the guide writes out in words.
 //
 //nolint:gochecknoglobals // a fixed lookup table
 var numberWords = []string{
@@ -22,35 +22,34 @@ var numberWords = []string{
 	"eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty",
 }
 
-// readmeSchemaSetup returns the README's schema-setup guide, from its summary to
-// the end of its details block, with its line breaks folded into single spaces
-// so a phrase reads the same wherever the text wraps.
-func readmeSchemaSetup(t *testing.T) string {
+// schemaSetupGuide returns the whole schema-setup guide, with its line breaks
+// folded into single spaces so a phrase reads the same wherever the text wraps.
+// It fails when the page, or a section the counts are stated in, is gone.
+func schemaSetupGuide(t *testing.T) string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Clean(readmeDoc))
+	raw, err := os.ReadFile(filepath.Clean(schemaSetupDoc))
 	require.NoError(t, err)
 	doc := string(raw)
-	start := strings.Index(doc, "Schema setup — pick exactly one install path")
-	require.GreaterOrEqual(t, start, 0, "the README carries the schema-setup guide")
-	end := strings.Index(doc[start:], "</details>")
-	require.Positive(t, end)
-	return strings.Join(strings.Fields(doc[start:start+end]), " ")
+	for _, heading := range []string{"# Schema setup", "## Pick exactly one install path", "## Host-owned"} {
+		require.True(t, strings.Contains("\n"+doc, "\n"+heading+"\n"), "%s carries the section %q", schemaSetupDoc, heading)
+	}
+	return strings.Join(strings.Fields(doc), " ")
 }
 
-// spelled returns n as the README writes it.
+// spelled returns n as the guide writes it.
 func spelled(t *testing.T, n int) string {
 	t.Helper()
 	require.Less(t, n, len(numberWords), "extend numberWords to spell %d", n)
 	return numberWords[n]
 }
 
-// TestReadmeNamesEveryRuntimeTable pins the schema-setup guide to the tables
+// TestSchemaGuideNamesEveryRuntimeTable pins the schema-setup guide to the tables
 // the schema files create: it counts them and names each one, so a host that
 // excludes the runtime's tables from its migration tool by name excludes all of
 // them.
-func TestReadmeNamesEveryRuntimeTable(t *testing.T) {
+func TestSchemaGuideNamesEveryRuntimeTable(t *testing.T) {
 	t.Parallel()
-	guide := readmeSchemaSetup(t)
+	guide := schemaSetupGuide(t)
 
 	tables := runtimeTables()
 	count := spelled(t, len(tables))
@@ -70,11 +69,11 @@ func TestReadmeNamesEveryRuntimeTable(t *testing.T) {
 	}
 }
 
-// TestReadmeCountsTheRuntimeIndexes pins the guide's index sentence to IndexSet:
+// TestSchemaGuideCountsTheRuntimeIndexes pins the guide's index sentence to IndexSet:
 // the total, the number that are correctness-bearing, and each of their names.
-func TestReadmeCountsTheRuntimeIndexes(t *testing.T) {
+func TestSchemaGuideCountsTheRuntimeIndexes(t *testing.T) {
 	t.Parallel()
-	guide := readmeSchemaSetup(t)
+	guide := schemaSetupGuide(t)
 
 	set, err := IndexSet("postgres")
 	require.NoError(t, err)

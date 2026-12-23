@@ -469,5 +469,5 @@ the claim, because ranking the ready set in the claim is `O(ready)`: a round-rob
 claim at a million ready rows (≈3,600× the shipped 0.06 ms claim) and spills its sort to disk. Writing
 each parent's *n*-th child into the same priority band lets the untouched `(priority, scheduled_at)`
 claim interleave parents for free — the longest single-parent run dropped from 10,000 to 13, and each
-parent held at least 43.8 % of every window instead of 0 %. See the README's fairness section for the
-how-to.
+parent held at least 43.8 % of every window instead of 0 %. See
+[Fairness across parents](guides/batches-and-barriers.md#fairness-across-parents) for the how-to.

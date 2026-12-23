@@ -222,6 +222,10 @@ func TestDocumentedConfigsLoad(t *testing.T) {
 	}
 	docs, err := filepath.Glob("../../docs/*.md")
 	require.NoError(t, err)
+	guides, err := filepath.Glob("../../docs/guides/*.md")
+	require.NoError(t, err)
+	require.NotEmpty(t, guides, "docs/guides holds the guides")
+	docs = append(docs, guides...)
 	blocks := 0
 	for _, path := range append(docs, "README.md", "../../README.md") {
 		for i, block := range strings.Split(mustRead(t, path), "```yaml\n")[1:] {

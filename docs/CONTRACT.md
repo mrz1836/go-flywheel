@@ -120,7 +120,7 @@ Schedulers ticking the schedule at once, with or without the election, and again
 `TriggerPeriodic` carries the key too. A bucket refused this way is skipped, never queued for later. What the
 key does not cover: fires enqueued before the schedule switched to `OverlapSkip` carry no key, the follow-ups
 and barrier continuations a fire's job enqueues carry none, and a job a host enqueues with the reserved key
-holds the schedule as a fire would. See [Overlap and catch-up](../README.md#overlap-and-catch-up).
+holds the schedule as a fire would. See [Overlap and catch-up](guides/periodic-jobs.md#overlap-and-catch-up).
 
 <br>
 

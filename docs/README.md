@@ -1,0 +1,83 @@
+# Documentation
+
+Every page of go-flywheel's documentation, grouped by what you are trying to do. New here? Read the
+[quick start](../README.md#-quick-start), then [Schema setup](guides/schema-setup.md), then
+[The exactly-once contract](CONTRACT.md).
+
+<br>
+
+## Start
+
+| Page | What it covers, and when to read it |
+|---|---|
+| [Overview and quick start](../README.md) | What the runtime is and a complete first program. Read it first. |
+| [Schema setup](guides/schema-setup.md) | The two ways to install the tables and indexes. Read it before the first deploy. |
+| [The exactly-once contract](CONTRACT.md) | What the runtime guarantees and what a worker must make idempotent. Read it before you write a worker with side effects. |
+| [The local daemon](guides/local-daemon.md) | Running scripts, build tasks and HTTP calls from a config file. Read it if you are replacing cron. |
+| [The `flywheel` CLI](../cmd/flywheel/README.md) | Installing the CLI, every command, and the config file. Read it when you run or script the daemon. |
+
+<br>
+
+## Build
+
+| Page | What it covers, and when to read it |
+|---|---|
+| [Enqueueing](guides/enqueueing.md) | Tags and metadata, bulk enqueue, and waiting on a job. Read it when you write a producer. |
+| [Enqueue cookbook](COOKBOOK.md) | Recipes for deduplication, joining a job in flight, and side effects that must happen once. Read it when you choose a unique key. |
+| [Database layers](DATABASE.md) | The executor every call takes, enqueueing inside your transaction, using an ORM, and the schema files. Read it when you wire the database. |
+| [Workers and concurrency](guides/workers-and-concurrency.md) | Slots, claims, backoff, errors that are not retried, and draining. Read it when you configure a runner. |
+| [Deploys and job kinds](guides/deploys-and-kinds.md) | Shipping a new kind, describing kinds, and worker defaults. Read it before a deploy that adds a worker. |
+| [Leases and cancellation](guides/leases-and-cancellation.md) | Crash recovery, the heartbeat, the fence, and stopping a running job. Read it when jobs run for longer than a few seconds. |
+| [Run output, progress, and logs](guides/run-output-and-logs.md) | What each attempt records, and its limits. Read it before you build a run table of your own. |
+| [Batches and barriers](guides/batches-and-barriers.md) | Following and controlling a fan-out, its continuation, and fairness between batches. Read it when one job spawns many. |
+| [Periodic jobs](guides/periodic-jobs.md) | Declaring schedules, pausing and triggering them, overlap, and missed fires. Read it when work runs on a clock. |
+| [Executors and middleware](guides/executors-and-middleware.md) | Splitting work between two kinds of process, and running code around every attempt. Read it when one pool is not enough. |
+
+<br>
+
+## Operate
+
+| Page | What it covers, and when to read it |
+|---|---|
+| [Operational runbook](RUNBOOK.md) | What to do when a signal moves, symptom by symptom, and the emergency stop. Read it before production, and during an incident. |
+| [Observability](guides/observability.md) | Events, metrics, tracing, stats, error groups, and the finish feed. Read it when you set up monitoring. |
+| [OpenTelemetry](../flywheelotel/README.md) | The `flywheelotel` package's traces, metrics and attributes. Read it when you export to OpenTelemetry. |
+| [Example dashboards](dashboards/README.md) | A Grafana dashboard to import and adapt. Read it once Prometheus scrapes the runtime. |
+| [Building dashboards and platforms](INTEGRATING.md) | Every read API with its cost, the data contract, direct SQL, and the operator API's routes. Read it when you build on the runtime's data. |
+| [Operator API](guides/operator-api.md) | Serving the reads and controls over HTTP. Read it when you want an admin backend. |
+| [Finding jobs](guides/finding-jobs.md) | Filtered lists, capped counts, and optional indexes. Read it when you need to search jobs. |
+| [Job controls](guides/job-controls.md) | Changing one job or many, deleting, purging, and the audit history. Read it when an operator must act on jobs. |
+| [Replaying work](guides/replay.md) | Recovering failed jobs, and retry versus re-enqueue. Read it after an outage. |
+| [Nodes and queues](guides/nodes-and-queues.md) | The node registry, draining, queue pause, runners added at runtime, and wake-ups. Read it when you run more than one process. |
+
+<br>
+
+## Tune
+
+| Page | What it covers, and when to read it |
+|---|---|
+| [Tuning guide](TUNING.md) | Each setting's measured effect and how to size it. Read it when a default does not fit. |
+| [Limits and admission](guides/limits-and-admission.md) | Gating claims on a downstream's budget, and changing limits at runtime. Read it when a provider rate-limits you. |
+| [The scheduler and retention](guides/scheduler-and-retention.md) | Leader election, bounded maintenance, retention windows, and the queue-health line. Read it before the tables grow large. |
+| [Benchmarks](BENCHMARKS.md) | The measured baseline, its environment, and the commands behind every number. Read it when you size a deployment. |
+| [One-hour soak report](benchmarks/soak-1h-local.md) | The generated report of one local soak run. Read it to see what the soak harness checks. |
+
+<br>
+
+## Upgrade
+
+| Page | What it covers, and when to read it |
+|---|---|
+| [Upgrading](UPGRADING.md) | The Go, config and database changes the current release asks for. Read it before you upgrade. |
+| [Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database) | The database steps for each install path. Read it with the page above. |
+| [Compatibility](COMPATIBILITY.md) | What a release may change, and how changes are announced. Read it to know what an upgrade can break. |
+
+<br>
+
+## Contribute
+
+| Page | What it covers, and when to read it |
+|---|---|
+| [Contributing](../.github/CONTRIBUTING.md) | How to propose a change. Read it before your first pull request. |
+| [Conventions](CONVENTIONS.md) | The patterns the code holds, and how to verify the docs and the build. Read it before you change the code. |
+| [Engineering standards](../.github/AGENTS.md) | The rules every contributor follows, with an index of the technical conventions. Read it with the conventions. |

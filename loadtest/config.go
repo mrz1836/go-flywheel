@@ -83,8 +83,9 @@ const (
 	// FairnessRoundRobinParent bands the children's priorities at enqueue: a parent's
 	// n-th child shares a priority band with every other parent's n-th child, so the
 	// shipped claim interleaves the parents at O(batch) with no claim-path change.
-	// This is the mechanism the README documents; the ranked-CTE alternative it
-	// replaces was measured O(ready) and disqualifying (see BENCHMARKS).
+	// This is the mechanism docs/guides/batches-and-barriers.md documents; the
+	// ranked-CTE alternative it replaces was measured O(ready) and disqualifying
+	// (see BENCHMARKS).
 	FairnessRoundRobinParent FairnessStrategy = "round-robin-parent"
 )
 

@@ -114,7 +114,7 @@ resolved atomically by the database.
 
 **Keys that start with `flywheel:periodic:` are reserved.** A periodic schedule with `OverlapSkip` gives
 each fire the key `flywheel:periodic:` plus its slug, so the schedule never has two live fires
-([Overlap and catch-up](../README.md#overlap-and-catch-up)). Nothing refuses such a key on your own insert, but a job that carries one holds
+([Overlap and catch-up](guides/periodic-jobs.md#overlap-and-catch-up)). Nothing refuses such a key on your own insert, but a job that carries one holds
 that schedule's fires back while it is live, exactly as a live fire does. Pick any other prefix for your
 own subjects.
 

@@ -1710,9 +1710,9 @@ depth.
 **So fairness is expressed at enqueue time, through priority banding, and the claim path is untouched.**
 The ranking F1 pays on every claim is instead paid once per job by the producer, which writes each
 parent's *n*-th child into the same priority band; the shipped `(priority, scheduled_at)` claim then
-interleaves the parents for free at `0.06 ms`. The README's *Fairness across parents* section is the
-how-to; these plans are why it is the mechanism. The default claim path, `ErrSQLiteConcurrency`, and
-SQLite parity are all unchanged, because nothing in the claim path changed.
+interleaves the parents for free at `0.06 ms`. [Fairness across
+parents](guides/batches-and-barriers.md#fairness-across-parents) is the how-to; these plans are why it is
+the mechanism. The default claim path, `ErrSQLiteConcurrency`, and SQLite parity are all unchanged, because nothing in the claim path changed.
 
 ### Banding interleaves where FIFO starves
 

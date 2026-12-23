@@ -314,7 +314,8 @@ catch-up policies, for one, take effect once every scheduler runs the release th
 scheduler of the previous release that leads meanwhile fires every schedule as `allow` and `missed`.
 
 A deploy that adds a job kind has its own overlap to plan for: a runner of the previous release can claim
-a job of the new kind. See **Rolling deploys and new job kinds** in the [README](../README.md).
+a job of the new kind. See
+[Rolling deploys and new job kinds](guides/deploys-and-kinds.md#rolling-deploys-and-new-job-kinds).
 
 ### Verifying
 
@@ -470,7 +471,7 @@ moves it to the first fire after now. `source` is `declared` when a scheduler's 
 wrote the definition, `upserted` when `UpsertPeriodic` did, and empty on a row no release since the
 column was added has written. `overlap_policy` (`allow` or `skip`), `catch_up_policy` (`missed`, `latest`,
 or `none`), and `max_catch_up` (the cap on `missed`, 0 for the scheduler's `BackfillCap`) are the
-schedule's policies ([Overlap and catch-up](../README.md#overlap-and-catch-up)), written on every upsert
+schedule's policies ([Overlap and catch-up](guides/periodic-jobs.md#overlap-and-catch-up)), written on every upsert
 like `is_active`; each column's default is the behavior every schedule had before it existed. A row your
 own SQL writes with a policy the runtime does not know fails that schedule's fires until it is fixed.
 `recent_jobs`, the schedule's latest fires, is internal: read it through `PeriodicHistory`.
