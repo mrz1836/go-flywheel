@@ -699,15 +699,17 @@ until it is listed.
   core converts each time it binds, whatever zone the clock or the caller gave it in, and a time reads back in
   UTC. An earlier release stored `jobs`, `job_periodics` and the limiter tables in the clock's zone;
   `NormalizeRunTimestamps` rewrites those, and any time a host's SQL wrote in another format, in every runtime
-  table. `Migrate` runs it, and so does the first `Runner`, `Scheduler` or `Sweep` a process starts on a
-  database handle, so an upgrade needs no step of its own: on SQLite nothing is claimed, fired, reclaimed or
+  table. `Migrate` runs it, and so does the first `Runner`, `Scheduler`, `Sweep` or `DeleteFinishedJobs` a
+  process runs on a database handle, so an upgrade needs no step of its own: on SQLite nothing is claimed, fired, reclaimed or
   pruned by them until it has succeeded. It runs once per process and handle; a failure is logged and retried,
   by a `Runner` as a failed poll and by a `Scheduler` up to 30 seconds apart. It writes in batches of 500 rows, so
   another process that holds SQLite's write lock past `busy_timeout` fails it with `SQLITE_BUSY`: `Migrate` returns
   that, and running it again goes on from the batch it reached. **Stop the older binary first.** One that keeps
   running misreads the rewritten times, and can reclaim a lease that is live, and writes more in its own zone,
-  which stay until a process starts next. `DeleteFinishedJobs` and the reads called on their own rewrite nothing: a
-  host that runs only those calls `NormalizeRunTimestamps` first. Of the CLI's commands, `serve`, `migrate`, `prune`
+  which stay until a process starts next. The reads called on their own rewrite nothing: a
+  host that runs only those calls `NormalizeRunTimestamps` first. A process remembers a `*sql.DB` it has converted,
+  and an adapter of your own by its value, so reuse one adapter rather than building one per call: a new one is read
+  through again. Of the CLI's commands, `serve`, `migrate`, `prune`
   and `stats rebuild` rewrite the times, and `doctor` only when it has a schema to migrate. `job_schema_migrations`
   records when each schema file was applied from the process's clock: it is the schema's bookkeeping, which
   nothing compares with a job's times. A captured run-log line keeps the time the worker logged it, from the

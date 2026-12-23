@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -246,6 +247,11 @@ func DeleteFinishedJobsWithOptions(
 ) (int64, error) {
 	if err := validateRetentionRules(opts.Rules); err != nil {
 		return 0, err
+	}
+	// A finish time an earlier release stored in another zone would compare as
+	// older or younger than it is, and a delete cannot be undone.
+	if err := ensureUTCTimes(ctx, ctx, db, slog.Default()); err != nil {
+		return 0, fmt.Errorf("flywheel: delete finished jobs: %w", err)
 	}
 	capAt := func(t time.Time) time.Time { return t }
 	if opts.HoldForStatsRollup {

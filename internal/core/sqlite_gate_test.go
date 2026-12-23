@@ -191,6 +191,9 @@ func TestNothingActsBeforeTheConversionSQLite(t *testing.T) {
 		"Scheduler.PruneRetention": func(t *testing.T, ctx context.Context, db Executor) (int64, error) {
 			return sched(t, db).PruneRetention(ctx)
 		},
+		"DeleteFinishedJobs": func(_ *testing.T, ctx context.Context, db Executor) (int64, error) {
+			return DeleteFinishedJobs(ctx, db, gateNow())
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
