@@ -424,7 +424,7 @@ type FinalizeOutcome struct {
 	// State is the job's state after finalization. When Superseded it is the
 	// state the superseding claim left, read back rather than planned — which is
 	// what distinguishes "cancelled underneath the attempt" from "reclaimed and
-	// running again". It is empty only when the job no longer exists.
+	// running again". It is empty only when the job no longer exists or is deleted.
 	State JobState
 	// RunOutcome is what was written to the audit row. It is the attempt's real
 	// outcome even when Superseded: the attempt happened, and losing the claim
@@ -1075,6 +1075,10 @@ func advanceAttempt(
 			return false, nil, &refusedResultError{cause: err}
 		}
 		kind, specJSON, err := resolveBarrierColumns(ctx, ex, raw, result.Barrier)
+		if errors.Is(err, sql.ErrNoRows) {
+			// The job was purged under the attempt, so the fence has no row to match.
+			return false, nil, nil
+		}
 		if err != nil {
 			return false, nil, err
 		}
@@ -1197,9 +1201,13 @@ const finalizeFenceSQL = `UPDATE jobs SET %s WHERE id = %s AND state = 'running'
 	`AND deleted_at IS NULL`
 
 // liveJobStateSQL reads one job's state by its id: the state a superseding
-// claim left, or the one the heartbeat checks after a lost claim. A job that
-// no longer exists, or was soft-deleted, has none.
+// claim left. A job that no longer exists, or was soft-deleted, has none.
 const liveJobStateSQL = `SELECT state FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+
+// attemptJobStateSQL reads the state of an attempt's own job by its id,
+// soft-deleted or not, for the heartbeat after a lost claim: a job deleted right
+// after it was cancelled is no less cancelled for its running worker.
+const attemptJobStateSQL = `SELECT state FROM jobs WHERE id = $1 LIMIT 1`
 
 // RenewLease extends a claimed job's lease for as long as the claim still holds
 // it. There is no dialect split: it is a single guarded UPDATE, and both drivers
@@ -2094,8 +2102,10 @@ func fireBarrierIfCompleteOn(
 // the lock find a soft-deleted parent too, whose barrier waits for RestoreJob.
 const (
 	// barrierRoutingSQL reads the routing a continuation falls back on from the
-	// parent declaring the barrier (resolveBarrierColumns).
-	barrierRoutingSQL = `SELECT executor_class, priority FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+	// parent declaring the barrier (resolveBarrierColumns). It runs before the
+	// fence, so it reads a job deleted under its attempt too: the fence is what
+	// finds that claim lost.
+	barrierRoutingSQL = `SELECT executor_class, priority FROM jobs WHERE id = $1 LIMIT 1`
 	// barrierGateSQL is the fast gate: whether the parent declared a barrier.
 	barrierGateSQL = `SELECT barrier_kind FROM jobs WHERE id = $1 LIMIT 1`
 	// barrierLockSQL re-reads the barrier, and whether the parent is deleted;

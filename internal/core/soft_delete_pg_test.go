@@ -203,3 +203,40 @@ func blockedBy(t *testing.T, db Executor, pid int64, done chan error) bool {
 	}
 	return false
 }
+
+// TestPurgeInsideAFinalizeSupersedesItPostgres purges the job after its
+// attempt's finalize has read the run and before it reads the job's routing for
+// a barrier, the one read of the job row the finalize makes outside its fence.
+func TestPurgeInsideAFinalizeSupersedesItPostgres(t *testing.T) {
+	t.Parallel()
+	for _, s := range postgresIDSchemas() {
+		t.Run(s.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			db := s.open(t)
+			raw := RawJob{
+				ID: seedCtl(t, db, ctlJob{state: StateCancelled, attempt: 1}), Attempt: 1, MaxAttempts: 3,
+				Kind: "ctl.leaf", Queue: "ctl-q", LeaseToken: ids.NewID(),
+			}
+			runID := ids.NewID()
+			require.NoError(t, NewPostgresDriver(db).InsertRunStub(ctx, runID, raw, time.Now(), "", "w"))
+			attempt := db.session()
+			purged := false
+			hookStatements(t, attempt, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+				if query != barrierRoutingSQL {
+					return nil
+				}
+				purged = true
+				return PurgeJob(ctlCtx(), db, raw.ID)
+			}})
+			out, err := NewPostgresDriver(attempt).Finalize(ctx, raw, runID, Result{
+				FollowUps: []FollowUp{{Kind: "lost.child", Parent: true}}, Barrier: &Barrier{Kind: "lost.after"},
+			}, nil, time.Now())
+			require.NoError(t, err)
+			require.True(t, purged)
+			assert.True(t, out.Superseded)
+			assert.Empty(t, out.State)
+			assertNothingLeftOf(t, db, raw.ID, runID)
+		})
+	}
+}

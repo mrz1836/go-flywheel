@@ -37,6 +37,16 @@ func softDeleteSuite(t *testing.T, open dbOpener) {
 		{"a_purge_erases_a_job_deleted_or_not", checkPurge},
 		{"a_purge_under_a_running_attempt_leaves_nothing", checkPurgeOfARunningAttempt},
 		{"a_job_purged_before_its_attempt_starts_is_not_run", checkPurgeOfAClaimedJob},
+		{"every_outcome_ends_the_run_of_a_deleted_job", func(t *testing.T, db Executor) {
+			t.Helper()
+			checkLostAttemptsEndCleanly(t, db, DeleteJob, false)
+		}},
+		{"every_outcome_ends_the_run_of_a_purged_job", func(t *testing.T, db Executor) {
+			t.Helper()
+			checkLostAttemptsEndCleanly(t, db, PurgeJob, true)
+		}},
+		{"a_deleted_jobs_worker_still_hears_the_cancel", checkCooperativeCancelOfADeletedJob},
+		{"a_deleted_running_job_is_swept_once_restored", checkSweepOfADeletedRunningJob},
 		{"retention_goes_by_finish_time_not_delete_time", checkRetentionOfDeletedJobs},
 		{"run_numbers_do_not_change", checkRunNumbers},
 		{"bulk_refuses_a_query_for_deleted_jobs", checkBulkRefusesDeleted},
@@ -619,4 +629,175 @@ func checkPurgeOfAClaimedJob(t *testing.T, db Executor) {
 	assert.False(t, ran, "a purged job is not run")
 	assert.Empty(t, logged.lines(t))
 	assertNothingLeftOf(t, db, id, "")
+}
+
+// lostAttempt is one way a worker ends an attempt whose job was removed while
+// it ran, and what its run then records.
+type lostAttempt struct {
+	name    string
+	end     func(ctx context.Context, db Executor, job *Job[runLogArgs]) (Result, error)
+	outcome RunOutcome
+	output  string
+	// refused marks a result the finalize will not store, which it finds out only
+	// while there is a run to store it on: purged, the attempt ends as returned.
+	refused bool
+}
+
+// lostAttempts lists every outcome a worker can return or commit.
+func lostAttempts() []lostAttempt {
+	returns := func(res Result, err error) func(context.Context, Executor, *Job[runLogArgs]) (Result, error) {
+		return func(context.Context, Executor, *Job[runLogArgs]) (Result, error) { return res, err }
+	}
+	completes := func(res Result) func(context.Context, Executor, *Job[runLogArgs]) (Result, error) {
+		return func(ctx context.Context, db Executor, job *Job[runLogArgs]) (Result, error) {
+			err := inTx(ctx, db, func(tx Executor) error { return CompleteTx(ctx, tx, job, res) })
+			if !errors.Is(err, ErrClaimLost) {
+				return Result{}, Permanent(fmt.Errorf("CompleteTx: want ErrClaimLost, got %w", err))
+			}
+			return Result{Output: "rolled back"}, nil
+		}
+	}
+	snooze := time.Minute
+	kids := []FollowUp{{Kind: "lost.child", Parent: true}}
+	barrier := Result{Output: "fan-out", FollowUps: kids, Barrier: &Barrier{Kind: "lost.after"}}
+	return []lostAttempt{
+		{"success", returns(Result{}, nil), OutcomeSuccess, "", false},
+		{"output", returns(Result{Output: "report"}, nil), OutcomeSuccess, `"report"`, false},
+		{"retryable error", returns(Result{}, errors.New("boom")), OutcomeError, "", false},
+		{"permanent error", returns(Result{}, Permanent(errors.New("boom"))), OutcomeError, "", false},
+		{"snooze", returns(Result{Snooze: &snooze}, nil), OutcomeSnooze, "", false},
+		{"cancel", returns(Result{Cancel: true}, nil), OutcomeCancelled, "", false},
+		{"follow-ups", returns(Result{FollowUps: kids}, nil), OutcomeSuccess, "", false},
+		{"barrier", returns(barrier, nil), OutcomeSuccess, `"fan-out"`, false},
+		{"a barrier with no children", returns(Result{Barrier: &Barrier{Kind: "lost.after"}}, nil), OutcomeError, "", true},
+		{"CompleteTx", completes(Result{Output: "done"}), OutcomeSuccess, `"rolled back"`, false},
+		{"CompleteTx with a barrier", completes(barrier), OutcomeSuccess, `"rolled back"`, false},
+	}
+}
+
+// checkLostAttemptsEndCleanly proves each worker outcome ends its run when the
+// job was cancelled and deleted, or purged, under the attempt: superseded, with
+// nothing applied, no error logged and no run left started, so a deleted job
+// comes back cancelled and can be retried at once.
+func checkLostAttemptsEndCleanly(
+	t *testing.T, db Executor, remove func(ctx context.Context, db Executor, id string) error, purge bool,
+) {
+	t.Helper()
+	ctx := ctlCtx()
+	for _, c := range lostAttempts() {
+		name := c.name
+		id, err := Insert(context.Background(), NewClient(db), runLogArgs{}, InsertOpts{})
+		require.NoError(t, err)
+		var runID string
+		w := &runLogWorker{work: func(wctx context.Context, job *Job[runLogArgs]) (Result, error) {
+			runID = job.RunID
+			job.Logger.Info("started")
+			if err := errors.Join(CancelJob(ctx, db, id), remove(ctx, db, id)); err != nil {
+				return Result{}, err
+			}
+			return c.end(wctx, db, job)
+		}}
+		obs := &supersedes{}
+		logger, logged := errorLog()
+		r := runLogRunner(t, db, driverForTest(t, db), w, func(cfg *RunnerConfig) {
+			cfg.HeartbeatInterval, cfg.Observer, cfg.Logger = -1, obs, logger
+		})
+		require.NoError(t, r.RunUntilIdle(context.Background()), name)
+
+		assert.Empty(t, logged.lines(t), "%s: no error is logged", name)
+		assert.Zero(t, obs.finishes, name)
+		if assert.Len(t, obs.events, 1, "%s: the attempt ends superseded", name) {
+			want := c.outcome
+			if purge && c.refused {
+				want = OutcomeSuccess
+			}
+			assert.Equal(t, want, obs.events[0].Outcome, name)
+			assert.Empty(t, obs.events[0].State, name)
+		}
+		assert.Zero(t, countJobsOfKind(t, db, "lost.child")+countJobsOfKind(t, db, "lost.after"),
+			"%s: nothing is enqueued", name)
+		if purge {
+			assertNothingLeftOf(t, db, id, runID)
+			continue
+		}
+
+		run := loadRun(t, db, runID)
+		assert.Equal(t, string(c.outcome), run.Outcome, name)
+		assert.True(t, run.Superseded, name)
+		assert.NotNil(t, run.FinishedAt, name)
+		assert.Equal(t, c.output, string(run.Output), "%s: the output is kept", name)
+		assert.Len(t, finishEntries(t, db, runID), 1, name)
+		assert.EqualValues(t, 1, runLogCount(t, db, id), name)
+		require.NoError(t, RestoreJob(ctx, db, id), name)
+		restored := jobRowByID(t, db, id)
+		assert.Equal(t, string(StateCancelled), restored.State, name)
+		assert.Nil(t, restored.BarrierKind, name)
+		require.NoError(t, RetryJobWithOptions(context.Background(), db, id, RetryOpts{Force: true}),
+			"%s: no attempt reads as still running", name)
+		assert.Equal(t, string(StateAvailable), jobState(t, db, id), name)
+		require.NoError(t, CancelJob(ctx, db, id), "out of the next case's way")
+	}
+}
+
+// checkCooperativeCancelOfADeletedJob proves a worker still hears that its job
+// was cancelled when the job is deleted before the next heartbeat.
+func checkCooperativeCancelOfADeletedJob(t *testing.T, db Executor) {
+	t.Helper()
+	id, err := Insert(context.Background(), NewClient(db), runLogArgs{}, InsertOpts{})
+	require.NoError(t, err)
+	var cause error
+	var runID string
+	w := &runLogWorker{work: func(ctx context.Context, job *Job[runLogArgs]) (Result, error) {
+		runID = job.RunID
+		// In one transaction, so no heartbeat can read the job between the two.
+		if err := inTx(ctlCtx(), db, func(tx Executor) error {
+			return errors.Join(CancelJob(ctlCtx(), tx, id), DeleteJob(ctlCtx(), tx, id))
+		}); err != nil {
+			return Result{}, err
+		}
+		select {
+		case <-ctx.Done():
+			cause = context.Cause(ctx)
+			return Result{}, ctx.Err()
+		case <-time.After(time.Second):
+			return Result{}, nil
+		}
+	}}
+	r := runLogRunner(t, db, driverForTest(t, db), w, func(c *RunnerConfig) { c.CooperativeCancel = true })
+	require.NoError(t, r.RunUntilIdle(context.Background()))
+	require.ErrorIs(t, cause, ErrJobCancelled)
+	assert.Equal(t, string(OutcomeCancelled), loadRun(t, db, runID).Outcome)
+}
+
+// checkSweepOfADeletedRunningJob proves a running job a host soft-deleted with
+// its own UPDATE is left to its attempt, whose finish is recorded as
+// superseded, and that once restored the sweep returns it to work: with its run
+// crashed when the attempt died, and as its attempt recorded it otherwise.
+func checkSweepOfADeletedRunningJob(t *testing.T, db Executor) {
+	t.Helper()
+	ctx := context.Background()
+	d := driverForTest(t, db)
+	for _, finishes := range []bool{false, true} {
+		raw, runID := runningJob(t, ctx, d, db, ids.NewID())
+		softDeleteJob(t, db, raw.ID)
+		if finishes {
+			out, err := d.Finalize(ctx, raw, runID, Result{Output: "kept"}, nil, time.Now())
+			require.NoError(t, err)
+			assert.True(t, out.Superseded)
+		}
+		later := time.Now().Add(time.Hour)
+		n, err := d.Sweep(ctx, later)
+		require.NoError(t, err)
+		assert.Zero(t, n, "a deleted job is not reclaimed")
+		require.NoError(t, RestoreJob(ctx, db, raw.ID))
+		n, err = d.Sweep(ctx, later)
+		require.NoError(t, err)
+		assert.Equal(t, 1, n)
+		assert.Equal(t, string(StateAvailable), jobState(t, db, raw.ID))
+		want := OutcomeCrashed
+		if finishes {
+			want = OutcomeSuccess
+		}
+		assert.Equal(t, string(want), loadRun(t, db, runID).Outcome)
+	}
 }

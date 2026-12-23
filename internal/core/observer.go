@@ -168,7 +168,8 @@ type SupersedeEvent struct {
 	Outcome RunOutcome
 	// State is the job's state as the superseding claim left it: running when the
 	// job was reclaimed and is being retried, cancelled when it was cancelled
-	// out from under the attempt. It is empty when the job no longer exists.
+	// out from under the attempt. It is empty when the job no longer exists
+	// or is deleted.
 	State JobState
 	// Duration is the wall time the attempt took before finishing into a lost
 	// claim. It is the same measurement OnFinish carries, so a discarded attempt

@@ -361,15 +361,15 @@ const writeProgressSQL = `UPDATE job_runs SET progress = $1, progress_at = $2 WH
 // caller reads again at the next tick. warn logs a failed read; the caller passes it for the first
 // failure only, so a streak of them logs one line.
 //
-// It reads through RunnerConfig.DB, by primary key (liveJobStateSQL, which
-// reads a soft-deleted job as gone), on the heartbeat's detached context, for
+// It reads through RunnerConfig.DB, by primary key (attemptJobStateSQL,
+// which finds a soft-deleted job too), on the heartbeat's detached context, for
 // the reason startHeartbeat's stop gives: an in-flight statement is short, and
 // cancelling it could cost a single-connection SQLite host its database.
 func (r *Runner) cancelIfJobCancelled(
 	ctx context.Context, raw RawJob, runID string, cancelWork context.CancelCauseFunc, warn bool,
 ) (answered, cancelled bool) {
 	var state string
-	err := r.cfg.DB.QueryRow(ctx, liveJobStateSQL, raw.ID).Scan(&state)
+	err := r.cfg.DB.QueryRow(ctx, attemptJobStateSQL, raw.ID).Scan(&state)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return true, false

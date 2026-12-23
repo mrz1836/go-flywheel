@@ -313,7 +313,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		assert.True(t, at.Equal(*stored.ProgressAt))
 	})
 
-	t.Run("the heartbeat's state read leaves soft-deleted jobs out", func(t *testing.T) {
+	t.Run("the heartbeat's state read finds a job deleted after its cancel", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		d := driverForTest(t, db)
@@ -330,14 +330,14 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 		var causes []error
 		cancelWork := func(cause error) { causes = append(causes, cause) }
 		answered, didCancel := r.cancelIfJobCancelled(context.Background(), gone, goneRun, cancelWork, true)
-		assert.True(t, answered, "a soft-deleted job reads as gone, which is an answer")
-		assert.False(t, didCancel)
-		assert.Empty(t, causes)
+		assert.True(t, answered)
+		assert.True(t, didCancel, "a deleted job is still cancelled for the worker running it")
+		assert.Equal(t, []error{ErrJobCancelled}, causes)
 
 		answered, didCancel = r.cancelIfJobCancelled(context.Background(), cancelled, runID, cancelWork, true)
 		assert.True(t, answered)
 		assert.True(t, didCancel)
-		assert.Equal(t, []error{ErrJobCancelled}, causes)
+		assert.Equal(t, []error{ErrJobCancelled, ErrJobCancelled}, causes)
 	})
 
 	t.Run("the pending count leaves soft-deleted jobs out", func(t *testing.T) {

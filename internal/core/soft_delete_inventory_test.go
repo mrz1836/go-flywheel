@@ -49,7 +49,12 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"driver.go barrierLockSQL": {
 			unscoped: "it reads deleted_at under the lock, and a deleted parent's barrier does not fire",
 		},
-		"driver.go barrierRoutingSQL":  {filters: true},
+		"driver.go barrierRoutingSQL": {
+			unscoped: "a job deleted under its attempt still has its routing; the fence after it finds the claim lost",
+		},
+		"driver.go attemptJobStateSQL": {
+			unscoped: "a worker hears that its job was cancelled even when the job was deleted since",
+		},
 		"driver.go barrierSiblingsSQL": {filters: true},
 		"driver.go clearBarrierSQL":    {filters: true},
 		"driver.go crashStaleStubs": {
