@@ -815,7 +815,7 @@ func runFinalizeUpdate(
 	if result.Output != nil {
 		out, err := marshalRunOutput(result.Output, maxOutputBytes)
 		if err != nil {
-			return nil, &refusedResultError{cause: err}
+			return nil, &refusedResultError{cause: err, output: true}
 		}
 		upd["output"] = jsonOrNull(out)
 	}
@@ -1093,7 +1093,13 @@ func recordAttempt(
 		return 0, err
 	}
 	if err := finalizeRunRow(ctx, ex, runID, runUpd); err != nil {
-		return 0, fmt.Errorf("jobs: update run row: %w", err)
+		err = fmt.Errorf("jobs: update run row: %w", err)
+		if result.Output != nil && isDataException(err) {
+			// The output is the one value of the row jsonb can still refuse: a number
+			// beyond its range, say, in JSON the worker encoded itself.
+			return 0, &refusedResultError{cause: err, output: true}
+		}
+		return 0, err
 	}
 	return enqueued, nil
 }
@@ -1775,10 +1781,19 @@ func insertFollowUps(
 	now := clockOf(ctx, ex)
 	rows := make([]jobRow, len(followUps))
 	for i, fu := range followUps {
+		if err := validateRouting("follow-up", fu.Kind, fu.Queue, fu.ExecutorClass); err != nil {
+			return 0, &refusedResultError{cause: err}
+		}
 		row, err := buildChildRow(ctx, now, fu, parentID, parentID, InsertSourceFollowUp,
 			kindDefaultsFrom(ctx, fu.Kind), inherited)
 		if err != nil {
-			return 0, &refusedResultError{cause: err}
+			// The insert hook's metadata may be what was refused. Only a follow-up
+			// that cannot be built without the hook is the worker's own mistake.
+			if _, own := buildChildRow(withoutInsertClient(ctx), now, fu, parentID, parentID, InsertSourceFollowUp,
+				kindDefaultsFrom(ctx, fu.Kind), inherited); own != nil {
+				return 0, &refusedResultError{cause: own}
+			}
+			return 0, err
 		}
 		if now.postgres && storableText(fu.UniqueKey) != fu.UniqueKey {
 			// Replacing bytes could make two keys one and silently drop a child.
@@ -1820,6 +1835,21 @@ type barrierSpec struct {
 	Tags          []string        `json:"tags,omitempty"`
 }
 
+// validateRouting rejects a kind, queue or executor class that holds a NUL or
+// invalid UTF-8, naming the field: what is a "follow-up" or a "barrier".
+// PostgreSQL cannot store one, and replacing its bytes, as a payload's are, would
+// send the job to a worker or a queue nobody named.
+func validateRouting(what, kind, queue string, class ExecutorClass) error {
+	for _, f := range [...]struct{ name, value string }{
+		{"kind", kind}, {"queue", queue}, {"executor class", string(class)},
+	} {
+		if storableText(f.value) != f.value {
+			return newValidationError(what+" "+f.name, "holds a NUL or invalid UTF-8")
+		}
+	}
+	return nil
+}
+
 // validateBarrier rejects a barrier that could never fire or would cost too much:
 // it must name a continuation kind, cover at least one child, and stay within the
 // configured ceiling. It runs before any row is written, so a bad barrier fails the
@@ -1827,6 +1857,9 @@ type barrierSpec struct {
 func validateBarrier(result Result, maxChildren int) error {
 	if result.Barrier.Kind == "" {
 		return newValidationError("barrier kind", "is required")
+	}
+	if err := validateRouting("barrier", result.Barrier.Kind, result.Barrier.Queue, result.Barrier.ExecutorClass); err != nil {
+		return err
 	}
 	children := 0
 	for i := range result.FollowUps {

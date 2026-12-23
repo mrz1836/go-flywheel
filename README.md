@@ -983,7 +983,11 @@ can store is capped, and a cut record says so:
   `JobRunView.ErrorStack` reports.
 - **Bytes PostgreSQL cannot store.** A NUL or invalid UTF-8 in an output, an error, a stack, or a
   follow-up's args or metadata is stored as U+FFFD, on both databases, so a stray byte in a command's
-  output does not cost the run its record.
+  output does not cost the run its record. The same goes for captured log lines and progress. A kind, a
+  queue or an executor class is never altered: a follow-up or barrier that names such a one is refused.
+- **An output that cannot be stored at all**, such as one JSON cannot encode. A failed, snoozed or
+  cancelled attempt keeps its outcome without the output, and its error says why. A successful one is
+  discarded with the reason, since a retry would return the same output.
 
 **The lifetime of `job_runs.id`, so you can decide your FK's `ON DELETE`:**
 
@@ -1198,7 +1202,9 @@ _, err := flywheel.Insert(ctx, client, Invoice{ID: id}, flywheel.InsertOpts{
   replace `request_id`. The merged object is at most `MaxMetadataBytes` (8 KiB).
 - **A refusal writes nothing.** A bad tag or an oversized metadata object fails the insert with a
   `*ValidationError` naming `tags` or `metadata`. `InsertMany` checks every item before its first chunk
-  and names the item; a follow-up's refusal fails its finalize, as a follow-up that cannot be built does.
+  and names the item; a follow-up's refusal discards the job that returned it, with the reason on
+  its run. If only the insert hook's metadata is at fault, the finalize fails instead and the lease sweep
+  recovers the job.
 
 **One hook stamps every insert.** Passing the same metadata at every call site misses the jobs no call
 site creates: follow-ups, periodic fires, barrier continuations. An `InsertHook` on the Client covers them:
@@ -1381,7 +1387,8 @@ a request above the dialect maximum is clamped down, not rejected.
 **The follow-up fan-out is bounded the same way.** A worker's `Result.FollowUps` is enqueued inside the
 finalize transaction, so an unbounded fan-out is an unbounded, lock-holding transaction. The children
 are inserted in chunks, and the total is capped: a fan-out past the limit enqueues nothing and
-discards the job with `ErrFollowUpLimit` rather than silently truncating. The bounds are `DriverOpts.FollowUpChunkSize`
+discards the job with `ErrFollowUpLimit` rather than silently truncating (`CompleteTx` returns it to the
+worker as an ordinary error instead). The bounds are `DriverOpts.FollowUpChunkSize`
 (default 500) and `DriverOpts.FollowUpLimit` (default 10,000) — a fan-out that large is a signal to
 spawn a coordinator job rather than return N children from one attempt.
 
@@ -1462,7 +1469,8 @@ runs the continuation, and the call ends with the batch that fired it, so it nev
 continuation it just enqueued. A cancelled running child counts as terminal at the cancel, so the
 continuation can start while that child's worker is still running. A child whose `UniqueKey` another job
 already holds is not enqueued and not waited for: if every child collides, the continuation is enqueued at
-once.
+once. On PostgreSQL that can miss one case: a child the job already had finishes while the finalize that
+declares the barrier is still uncommitted, and the continuation is not enqueued.
 
 ```go
 return flywheel.Result{

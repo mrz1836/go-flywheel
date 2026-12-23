@@ -235,7 +235,7 @@ func TestInsertRefusesOversizedMetadataAndBadTags(t *testing.T) {
 			assert.JSONEq(t, `{"k":1,"request_id":"req-spawner"}`, string(child.Metadata))
 		})
 
-		t.Run("refused_fails_the_finalize", func(t *testing.T) {
+		t.Run("refused_discards_the_spawner", func(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			ctx := context.Background()
@@ -246,9 +246,16 @@ func TestInsertRefusesOversizedMetadataAndBadTags(t *testing.T) {
 			Register(reg, stampTestWorker{kind: "stamp.child"})
 			id, err := Enqueue(ctx, NewClient(db), "stamp.spawner", []byte(`{}`), InsertOpts{})
 			require.NoError(t, err)
-			err = drainWithin(stampRunner(t, db, reg, nil, "default"))
-			requireValidation(t, err, "tags")
-			assert.Equal(t, string(StateRunning), jobRowByID(t, db, id).State, "the finalize rolled back")
+			require.NoError(t, drainWithin(stampRunner(t, db, reg, nil, "default")))
+			assert.Equal(t, string(StateDiscarded), jobRowByID(t, db, id).State, "every attempt would be refused")
+			runs := loadRuns(t, db, "job_id = $1", id)
+			require.Len(t, runs, 1)
+			assert.Equal(t, string(OutcomeError), runs[0].Outcome)
+			require.NotNil(t, runs[0].ErrorClass)
+			assert.Equal(t, string(ErrorPermanent), *runs[0].ErrorClass)
+			require.NotNil(t, runs[0].ErrorMessage)
+			assert.Contains(t, *runs[0].ErrorMessage, "tags", "the run says why")
+			assert.Zero(t, runs[0].EnqueuedChildren)
 			assert.Zero(t, countJobsOfKind(t, db, "stamp.child"))
 		})
 	})

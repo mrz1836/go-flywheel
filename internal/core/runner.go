@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -1737,11 +1736,12 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	finalizeCtx := withInsertClient(withKindRegistry(ctx, r.cfg.Registry), r.cfg.Client)
 	finalizeCtx = withDefaultWakeups(finalizeCtx, r.cfg.Wakeups)
 	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at)
-	if err != nil && isRefusedResult(err) {
-		// The finalize rolled back, so the attempt still holds its claim, and a
-		// second one records the refusal under the same fence. Left leased, the job
-		// would be swept as crashed and its finished work run again, to be refused
-		// again. Any other error is the database's, and the sweep recovers it.
+	// The finalize rolled back, so the attempt still holds its claim, and another
+	// one records the refusal under the same fence. Left leased, the job would be
+	// swept as crashed and its finished work run again, to be refused again. Any
+	// other error is the database's, and the sweep recovers it. Two rounds settle
+	// any result: the follow-ups or the barrier may be refused, then the output.
+	for round := 0; round < 2 && isRefusedResult(err); round++ {
 		result, finalErr = refusedAttempt(result, finalErr, err)
 		out, err = r.finalize(finalizeCtx, raw, runID, result, finalErr, &at)
 	}
@@ -1755,16 +1755,27 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 }
 
 // refusedAttempt is what an attempt is recorded as when its finalize refused to
-// store its result: a permanent error carrying the refusal, beside the error the
-// worker returned, if any. The cost it reported is kept, and so is its output
-// unless the output is what cannot be stored.
+// store part of what the worker returned. A success becomes a permanent error
+// carrying the refusal, since a retry would only return the same result. Any
+// other attempt keeps its own verdict, with its error class and retry delay: it
+// failed, snoozed or was cancelled whatever its output holds, and the refusal is
+// added to its error message.
+//
+// What is recorded has no follow-ups or barrier, and no output when the output is
+// what was refused. The cost the worker reported is kept.
 func refusedAttempt(result Result, workErr, refusal error) (Result, error) {
-	kept := Result{Output: result.Output, CostMicros: result.CostMicros}
-	if _, err := json.Marshal(kept.Output); err != nil {
+	kept := Result{
+		Output: result.Output, CostMicros: result.CostMicros, Snooze: result.Snooze, Cancel: result.Cancel,
+	}
+	if refused, ok := errors.AsType[*refusedResultError](refusal); ok && refused.output {
 		kept.Output = nil
 	}
-	if workErr != nil {
-		refusal = fmt.Errorf("%w (the worker returned: %w)", refusal, workErr)
+	switch {
+	case workErr != nil:
+		// The refusal is text alone, so the class is read from the worker's error.
+		return kept, fmt.Errorf("%w (its result was not stored: %v)", workErr, refusal) //nolint:errorlint // see above
+	case kept.Snooze != nil || kept.Cancel:
+		return kept, fmt.Errorf("jobs: the attempt's result was not stored: %w", refusal)
 	}
 	return kept, &classifiedError{cause: refusal, class: ErrorPermanent}
 }

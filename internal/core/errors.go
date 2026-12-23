@@ -83,9 +83,10 @@ func (e *AlreadyEnqueuedError) Unwrap() error { return ErrAlreadyEnqueued }
 // than the configured limit. It is deliberately fatal rather than truncating:
 // silently dropping children would lose work with no signal, so the finalize
 // transaction rolls back and nothing is enqueued. The Runner then discards the job
-// with this error on its run, since every retry would return the same fan-out. A
-// fan-out larger than the limit is a design error — spawn a fan-out coordinator job
-// instead of returning N children from one attempt.
+// with this error on its run, since every retry would return the same fan-out;
+// CompleteTx returns it to the worker like any other error. A fan-out larger than
+// the limit is a design error — spawn a fan-out coordinator job instead of
+// returning N children from one attempt.
 var ErrFollowUpLimit = errors.New("flywheel: follow-up count exceeds the configured limit")
 
 // ErrBarrierTooWide is returned by Finalize when a worker declares a Result.Barrier
@@ -94,21 +95,26 @@ var ErrFollowUpLimit = errors.New("flywheel: follow-up count exceeds the configu
 // completion count per child finalize — O(children) per child, O(n²) over the
 // generation — which an operator may want to cap more tightly than the general
 // fan-out ceiling. Like ErrFollowUpLimit it is fatal rather than truncating, and
-// the job is discarded with it, directing the host to a tree of bounded generations.
+// it ends the job, or is returned by CompleteTx, in the same way, directing the host
+// to a tree of bounded generations.
 var ErrBarrierTooWide = errors.New("flywheel: barrier-bearing generation exceeds the configured limit")
 
 // ErrBarrierNoChildren is returned by Finalize when a worker declares a
 // Result.Barrier but returns no FollowUp with Parent set. A barrier is scoped to a
 // job's children, so one with no children could never fire — a silently
 // never-running continuation is exactly the do-nothing footgun the runtime refuses.
-// The Runner discards the job with this error, as it does with ErrFollowUpLimit.
+// It ends the job, or is returned by CompleteTx, as ErrFollowUpLimit is.
 var ErrBarrierNoChildren = errors.New("flywheel: barrier declared with no child follow-ups")
 
-// refusedResultError marks an error a finalize raised from the attempt's own
-// result: its output, a follow-up or a barrier that cannot be stored. Nothing
-// about the database caused it, so the same result is refused every time. Its
-// text is the cause's own.
-type refusedResultError struct{ cause error }
+// refusedResultError marks an error a finalize raised from what the worker itself
+// returned: an output, a follow-up or a barrier that cannot be stored. The same
+// result is refused every time. A refusal of what the host's InsertHook added is
+// not one, since the worker did nothing wrong. Its text is the cause's own.
+type refusedResultError struct {
+	cause error
+	// output is set when the output is what cannot be stored.
+	output bool
+}
 
 // Error returns the cause's message unchanged.
 func (e *refusedResultError) Error() string { return e.cause.Error() }

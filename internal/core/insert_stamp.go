@@ -337,6 +337,11 @@ func withInsertClient(ctx context.Context, c *Client) context.Context {
 	return context.WithValue(ctx, insertClientKey{}, c)
 }
 
+// withoutInsertClient returns ctx carrying no Client, so no hook runs on it.
+func withoutInsertClient(ctx context.Context) context.Context {
+	return context.WithValue(ctx, insertClientKey{}, (*Client)(nil))
+}
+
 // insertHookFrom returns the InsertHook of the Client ctx carries, or nil when
 // it carries none or that Client has no hook.
 func insertHookFrom(ctx context.Context) InsertHook {
