@@ -69,19 +69,17 @@ func TestNewNodeRejectsSchedulerWithoutDBAndClient(t *testing.T) {
 }
 
 // TestNewNodePropagatesASchedulerConstructionError proves the propagation for a
-// config NewNode itself never inspected: DB and Client are present, and only the
-// Driver is missing. Before the scheduler owned its validation this reached
-// core.NewSchedulerWithConfig unchecked and a Node was built around a scheduler that
-// could not sweep.
+// config NewNode itself never inspected: DB is present, and only the Client is
+// missing.
 func TestNewNodePropagatesASchedulerConstructionError(t *testing.T) {
 	t.Parallel()
 	db := ft.NewDB(t)
 	reg := core.NewRegistry()
 	_, err := NewNode(NodeConfig{
 		Runners:   []core.RunnerConfig{sqliteRunner(t, db, reg)},
-		Scheduler: &core.SchedulerConfig{DB: db, Client: core.NewClient(db)}, // nil Driver
+		Scheduler: &core.SchedulerConfig{DB: db}, // nil Client
 	})
-	require.ErrorContains(t, err, "scheduler config requires Driver")
+	require.ErrorContains(t, err, "scheduler config requires Client")
 }
 
 func TestNodeRunDrainsRunnerOnContextCancel(t *testing.T) {

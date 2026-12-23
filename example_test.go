@@ -271,8 +271,7 @@ func ExampleNewNode() {
 			Concurrency:   1,
 			ClaimAnyClass: true,
 		}},
-		// The scheduler needs its own Driver (the dialect + observability seam);
-		// SchedulerConfig requires it explicitly, unlike the NewScheduler shorthand.
+		// The runner's Driver, so whatever wraps it sees the lease sweep too.
 		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: flywheel.NewClient(db), Driver: driver},
 		Health:    flywheel.HealthConfig{Addr: ":8080"},
 		Logger:    slog.New(slog.NewJSONHandler(os.Stdout, nil)),

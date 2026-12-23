@@ -153,31 +153,27 @@ func clockCtx(ctx context.Context, clk clock.Clock) context.Context {
 //
 // It exists so a test whose subject is a tick, a sweep, or a prune does not
 // carry three lines of construction error handling that its assertion never
-// reads. The construction contract itself — that a Driver is required, and that
-// the dialect selects one — is asserted directly in scheduler_driver_test.go,
+// reads. The construction contract itself — what is required, and that the
+// dialect selects a Driver — is asserted directly in scheduler_driver_test.go,
 // which is where a reader should look for it.
 func newScheduler(t testing.TB, db Executor) *Scheduler {
 	t.Helper()
-	s, err := NewSchedulerWithConfig(SchedulerConfig{DB: db, Client: NewClient(db), Driver: noGraceSQLiteDriver(db)})
+	s, err := NewScheduler(SchedulerConfig{DB: db, Client: NewClient(db), Driver: noGraceSQLiteDriver(db)})
 	if err != nil {
 		t.Fatalf("newScheduler: %v", err)
 	}
 	return s
 }
 
-// newSchedulerCfg builds a Scheduler from cfg, defaulting the SQLite driver when
-// the caller left one out, and fails the test on a construction error.
-//
-// The Driver default is a convenience for tests configuring some *other* field —
-// a retention window, a backfill cap — and it is deliberately not available to
-// production code: NewSchedulerWithConfig rejects a nil Driver, and
-// TestNewSchedulerWithConfigRequiresADriver is what holds that line.
+// newSchedulerCfg builds a Scheduler from cfg and fails the test on a
+// construction error. A nil Driver is noGraceSQLiteDriver here, not the default
+// NewScheduler selects, whose sweep waits out a grace.
 func newSchedulerCfg(t testing.TB, cfg SchedulerConfig) *Scheduler {
 	t.Helper()
 	if cfg.Driver == nil && cfg.DB != nil {
 		cfg.Driver = noGraceSQLiteDriver(cfg.DB)
 	}
-	s, err := NewSchedulerWithConfig(cfg)
+	s, err := NewScheduler(cfg)
 	if err != nil {
 		t.Fatalf("newSchedulerCfg: %v", err)
 	}

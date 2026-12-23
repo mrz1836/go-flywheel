@@ -127,11 +127,11 @@ func activityIntervals(s *Scheduler) map[string]time.Duration {
 
 // --- construction -------------------------------------------------------------
 
-// TestNewSchedulerWithConfigRejectsInvalidPeriodics proves a malformed
+// TestNewSchedulerRejectsInvalidPeriodics proves a malformed
 // declaration fails construction — where a host fixes it in source — rather than
 // a minute into Run. Every rejection is a validation failure and names the
 // declaration it is about.
-func TestNewSchedulerWithConfigRejectsInvalidPeriodics(t *testing.T) {
+func TestNewSchedulerRejectsInvalidPeriodics(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
@@ -157,7 +157,7 @@ func TestNewSchedulerWithConfigRejectsInvalidPeriodics(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			_, err := NewSchedulerWithConfig(SchedulerConfig{
+			_, err := NewScheduler(SchedulerConfig{
 				DB: db, Client: NewClient(db), Driver: mustSQLiteDriver(t, db), Periodics: tt.periodics,
 			})
 			require.ErrorIs(t, err, ErrValidation)
@@ -166,10 +166,10 @@ func TestNewSchedulerWithConfigRejectsInvalidPeriodics(t *testing.T) {
 	}
 }
 
-// TestNewSchedulerWithConfigCopiesPeriodics proves the Scheduler declares what it
+// TestNewSchedulerCopiesPeriodics proves the Scheduler declares what it
 // was constructed with: a caller that reuses its slice, or the ArgsTemplate buffer
 // inside it, cannot change what a running Scheduler re-creates.
-func TestNewSchedulerWithConfigCopiesPeriodics(t *testing.T) {
+func TestNewSchedulerCopiesPeriodics(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	specs := []PeriodicSpec{{

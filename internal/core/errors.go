@@ -460,8 +460,7 @@ func recoveredPanic(rec any) *panicError {
 	return &panicError{value: rec, stack: truncate(string(debug.Stack()), maxPanicStack)}
 }
 
-// SchedulerConfig validation errors returned by NewScheduler and
-// NewSchedulerWithConfig.
+// SchedulerConfig validation errors returned by NewScheduler.
 //
 // They are unexported for the same reason errRunnerNeedsDriver is: a
 // construction failure is a wiring bug the caller fixes in source, not a
@@ -470,7 +469,6 @@ func recoveredPanic(rec any) *panicError {
 var (
 	errSchedulerNeedsDB     = errors.New("jobs: scheduler config requires DB")
 	errSchedulerNeedsClient = errors.New("jobs: scheduler config requires Client")
-	errSchedulerNeedsDriver = errors.New("jobs: scheduler config requires Driver")
 )
 
 // errPeriodicNoSchedule is returned when a periodic definition has neither a

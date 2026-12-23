@@ -33,7 +33,7 @@ func TestSchedulerSweepRoutesThroughTheInjectedDriver(t *testing.T) {
 	db := newDB(t)
 	counting := &countingDriver{Driver: mustSQLiteDriver(t, db)}
 
-	sched, err := NewSchedulerWithConfig(SchedulerConfig{
+	sched, err := NewScheduler(SchedulerConfig{
 		DB: db, Client: NewClient(db), Driver: counting,
 	})
 	require.NoError(t, err)
@@ -55,7 +55,7 @@ func TestSchedulerSweepReclaimsThroughTheInjectedDriver(t *testing.T) {
 	seedExpiredLease(t, db, "expired-1", now.Add(-time.Hour))
 
 	counting := &countingDriver{Driver: mustSQLiteDriver(t, db)}
-	sched, err := NewSchedulerWithConfig(SchedulerConfig{
+	sched, err := NewScheduler(SchedulerConfig{
 		DB: db, Client: NewClient(db), Driver: counting,
 	})
 	require.NoError(t, err)
@@ -67,40 +67,36 @@ func TestSchedulerSweepReclaimsThroughTheInjectedDriver(t *testing.T) {
 	assert.Equal(t, 1, reclaimed, "the count the Scheduler reports is the injected driver's")
 }
 
-// TestNewSchedulerWithConfigRequiresADriver holds the line the helper
-// newSchedulerCfg papers over for every other test in the package.
-func TestNewSchedulerWithConfigRequiresADriver(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-
-	_, err := NewSchedulerWithConfig(SchedulerConfig{DB: db, Client: NewClient(db)})
-	require.ErrorIs(t, err, errSchedulerNeedsDriver)
-}
-
-// TestNewSchedulerWithConfigRequiresDBAndClient proves the constructor is the
+// TestNewSchedulerRequiresDBAndClient proves the constructor is the
 // single authority on the config, not just on its new field.
-func TestNewSchedulerWithConfigRequiresDBAndClient(t *testing.T) {
+func TestNewSchedulerRequiresDBAndClient(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	_, err := NewSchedulerWithConfig(SchedulerConfig{Client: NewClient(db), Driver: mustSQLiteDriver(t, db)})
+	_, err := NewScheduler(SchedulerConfig{Client: NewClient(db), Driver: mustSQLiteDriver(t, db)})
 	require.ErrorIs(t, err, errSchedulerNeedsDB)
 
-	_, err = NewSchedulerWithConfig(SchedulerConfig{DB: db, Driver: mustSQLiteDriver(t, db)})
+	_, err = NewScheduler(SchedulerConfig{DB: db, Driver: mustSQLiteDriver(t, db)})
 	require.ErrorIs(t, err, errSchedulerNeedsClient)
 }
 
-// TestNewSchedulerSelectsTheDriverFromTheDialect proves the two-argument
-// shorthand still works without a Driver argument, by selecting one.
+// TestNewSchedulerSelectsTheDriverFromTheDialect proves a config without a
+// Driver gets the default one for its database, and that a connection that
+// driver refuses fails the construction.
 func TestNewSchedulerSelectsTheDriverFromTheDialect(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	sched, err := NewScheduler(db, NewClient(db))
+	sched, err := NewScheduler(SchedulerConfig{DB: db, Client: NewClient(db)})
 	require.NoError(t, err)
 	require.NotNil(t, sched)
 
 	assert.IsType(t, &sqliteDriver{}, sched.driver, "a sqlite dialect selects the sqlite driver")
+
+	noWAL := openSQLiteRaw(t, fileDSN(t, ""), 0)
+	sched, err = NewScheduler(SchedulerConfig{DB: noWAL, Client: NewClient(noWAL)})
+	require.ErrorIs(t, err, ErrSQLitePragma)
+	assert.Nil(t, sched)
 }
 
 // TestNewSchedulerRejectsAnUnsupportedDialect proves the dialect gate reuses the
@@ -135,12 +131,12 @@ func TestDriverForDialectSelectsBothSupportedDialects(t *testing.T) {
 	assert.IsType(t, &sqliteDriver{}, lite)
 }
 
-// TestNewSchedulerRejectsANilDB proves the dialect selection does not panic on
-// the one input it cannot read a dialect from.
+// TestNewSchedulerRejectsANilDB proves the zero config is refused by name: there
+// is no dialect to select a driver from.
 func TestNewSchedulerRejectsANilDB(t *testing.T) {
 	t.Parallel()
 
-	_, err := NewScheduler(nil, nil)
+	_, err := NewScheduler(SchedulerConfig{})
 	require.ErrorIs(t, err, errSchedulerNeedsDB)
 }
 

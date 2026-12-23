@@ -91,7 +91,7 @@ func seedStatsHistory(t *testing.T, db *database, n int) time.Time {
 // over db, the same pass `serve` runs on its stats_rollup cadence.
 func rollUp(t *testing.T, db *database, driver flywheel.Driver) flywheel.RollupResult {
 	t.Helper()
-	s, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
+	s, err := flywheel.NewScheduler(flywheel.SchedulerConfig{
 		DB: db.ex, Client: flywheel.NewClient(db.ex), Driver: driver, StatsRollupInterval: time.Minute,
 	})
 	require.NoError(t, err)

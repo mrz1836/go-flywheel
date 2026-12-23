@@ -316,7 +316,7 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 			"UpsertPeriodic: the insert's check reads the clock (checkPeriodicRow)",
 		},
 	)
-	scheduler, err := core.NewSchedulerWithConfig(core.SchedulerConfig{DB: db, Client: client, Driver: driver})
+	scheduler, err := core.NewScheduler(core.SchedulerConfig{DB: db, Client: client, Driver: driver})
 	require.NoError(t, err)
 	fired, err := scheduler.Tick(at(94 * time.Second))
 	require.NoError(t, err)
@@ -540,7 +540,7 @@ func runGoldenNode(
 // on hour-long cadences or not at all, so none fires meanwhile.
 func runGoldenSampler(t *testing.T, db core.Executor, client *core.Client, driver core.Driver, ctx context.Context) {
 	t.Helper()
-	s, err := core.NewSchedulerWithConfig(core.SchedulerConfig{
+	s, err := core.NewScheduler(core.SchedulerConfig{
 		DB: db, Client: client, Driver: driver, TickInterval: time.Hour, SweepInterval: time.Hour,
 		StatsRollupInterval: -1, QueueSampleInterval: 10 * time.Millisecond,
 	})

@@ -35,7 +35,7 @@ runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
 
 // The sweep's metrics come from the Scheduler, so give it the same observer. In a
 // Node, NodeConfig.Observer sets it on every runner and the scheduler at once.
-scheduler, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
+scheduler, err := flywheel.NewScheduler(flywheel.SchedulerConfig{
     DB: db, Client: client, Driver: driver, Observer: observer,
 })
 registration, err := flywheelotel.RegisterQueueGauges(scheduler.SampleHealth)

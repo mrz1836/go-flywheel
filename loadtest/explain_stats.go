@@ -192,7 +192,7 @@ func ExplainStats(ctx context.Context, cfg ExplainConfig) (StatsExplainReport, e
 	// The Scheduler the rollup-pass row times has made its start-up pass — the
 	// backfill check and the retention boundary — so what it times is the pass
 	// a caught-up rollup runs every StatsRollupInterval.
-	sched, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
+	sched, err := flywheel.NewScheduler(flywheel.SchedulerConfig{
 		DB: db.ex, Client: flywheel.NewClient(db.ex), Driver: flywheel.NewPostgresDriver(db.ex),
 		StatsRollupInterval: time.Minute,
 	})

@@ -222,7 +222,7 @@ func TestNewSchedulerRefusesBadRetentionRules(t *testing.T) {
 	db := newDB(t)
 	build := func(cfg SchedulerConfig) error {
 		cfg.DB, cfg.Client, cfg.Driver = db, NewClient(db), mustSQLiteDriver(t, db)
-		_, err := NewSchedulerWithConfig(cfg)
+		_, err := NewScheduler(cfg)
 		return err
 	}
 	discarded := []RetentionRule{{State: StateDiscarded, MaxAge: 90 * retentionDay}}

@@ -725,12 +725,8 @@ func NewSQLiteDriverWithOptions(db Executor, opts SQLiteOpts) (Driver, error) {
 	return core.NewSQLiteDriverWithOptions(db, opts)
 }
 
-func NewScheduler(db Executor, client *Client) (*Scheduler, error) {
-	return core.NewScheduler(db, client)
-}
-
-func NewSchedulerWithConfig(cfg SchedulerConfig) (*Scheduler, error) {
-	return core.NewSchedulerWithConfig(cfg)
+func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
+	return core.NewScheduler(cfg)
 }
 
 func NewTokenBucket(cfg TokenBucketConfig) *TokenBucket {

@@ -173,7 +173,7 @@ func injectedClockSuite(t *testing.T, open dbOpener, newDriver clockDriverFunc) 
 		require.NotNil(t, row.LeasedUntil)
 		assert.True(t, base.Add(time.Minute).Equal(*row.LeasedUntil), "leased_until %v", *row.LeasedUntil)
 
-		s, err := NewSchedulerWithConfig(SchedulerConfig{DB: db, Client: NewClient(db), Driver: d})
+		s, err := NewScheduler(SchedulerConfig{DB: db, Client: NewClient(db), Driver: d})
 		require.NoError(t, err)
 		n, err := s.Sweep(atClock(ctx, base.Add(59*time.Second)))
 		require.NoError(t, err)
@@ -219,7 +219,7 @@ func injectedClockSuite(t *testing.T, open dbOpener, newDriver clockDriverFunc) 
 		require.NoError(t, UpsertPeriodic(atClock(ctx, base), db, PeriodicSpec{
 			Slug: "clock.every-minute", Kind: skewArgs{}.Kind(), Every: time.Minute, Active: true,
 		}))
-		s, err := NewSchedulerWithConfig(SchedulerConfig{DB: db, Client: NewClient(db), Driver: newDriver(t, db, DriverOpts{})})
+		s, err := NewScheduler(SchedulerConfig{DB: db, Client: NewClient(db), Driver: newDriver(t, db, DriverOpts{})})
 		require.NoError(t, err)
 		n, err := s.Tick(atClock(ctx, base.Add(59*time.Second)))
 		require.NoError(t, err)
@@ -238,7 +238,7 @@ func injectedClockSuite(t *testing.T, open dbOpener, newDriver clockDriverFunc) 
 		db := open(t)
 		seedFinishedJob(t, db, skewArgs{}.Kind(), StateSucceeded, base.Add(-2*time.Hour))
 		recent := seedFinishedJob(t, db, skewArgs{}.Kind(), StateSucceeded, base.Add(-30*time.Minute))
-		s, err := NewSchedulerWithConfig(SchedulerConfig{
+		s, err := NewScheduler(SchedulerConfig{
 			DB: db, Client: NewClient(db), Driver: newDriver(t, db, DriverOpts{}), RetentionMaxAge: time.Hour,
 		})
 		require.NoError(t, err)

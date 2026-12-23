@@ -140,7 +140,7 @@ func newCrashSchedulerGrace(db flywheel.Executor, client *flywheel.Client, grace
 			return nil, err
 		}
 	}
-	return flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{DB: db, Client: client, Driver: driver})
+	return flywheel.NewScheduler(flywheel.SchedulerConfig{DB: db, Client: client, Driver: driver})
 }
 
 // TestCrashChild is the entry point a child process runs; see crashtest.

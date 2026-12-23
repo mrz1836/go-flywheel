@@ -107,21 +107,21 @@ func assertConstructorsRefuse(t *testing.T, pool, tx flywheel.Executor,
 			return err
 		}},
 		{name: "NewScheduler", field: "DB", build: func(on flywheel.Executor) error {
-			_, err := flywheel.NewScheduler(on, client)
+			_, err := flywheel.NewScheduler(flywheel.SchedulerConfig{DB: on, Client: client})
 			return err
 		}},
-		{name: "NewSchedulerWithConfig", field: "DB", build: func(on flywheel.Executor) error {
-			_, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
+		{name: "NewScheduler, given a driver", field: "DB", build: func(on flywheel.Executor) error {
+			_, err := flywheel.NewScheduler(flywheel.SchedulerConfig{
 				DB: on, Client: client, Driver: pooled,
 			})
 			return err
 		}},
-		{name: "NewSchedulerWithConfig, its driver", field: driverField, build: func(on flywheel.Executor) error {
+		{name: "NewScheduler, its driver", field: driverField, build: func(on flywheel.Executor) error {
 			driver, err := newDriver(on)
 			if err != nil {
 				return err
 			}
-			_, err = flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
+			_, err = flywheel.NewScheduler(flywheel.SchedulerConfig{
 				DB: pool, Client: client, Driver: driver,
 			})
 			return err

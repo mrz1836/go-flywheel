@@ -259,7 +259,7 @@ func runSoakScheduler(ctx context.Context, cfg soakChildConfig, out *protocolWri
 	if err != nil {
 		return fmt.Errorf("loadtest: encode the periodic's args: %w", err)
 	}
-	sched, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
+	sched, err := flywheel.NewScheduler(flywheel.SchedulerConfig{
 		DB:                 db.ex,
 		Client:             flywheel.NewClient(db.ex),
 		Driver:             &sweepReporter{Driver: inner, out: out},

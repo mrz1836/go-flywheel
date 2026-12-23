@@ -177,7 +177,7 @@ type Node struct {
 
 // NewNode validates cfg and constructs the Node. Each runner is built through
 // core.NewRunner (so the SQLite concurrency-1 guard and every zero-value default
-// still apply) and the scheduler, when configured, through core.NewSchedulerWithConfig.
+// still apply) and the scheduler, when configured, through core.NewScheduler.
 func NewNode(cfg NodeConfig) (*Node, error) {
 	if len(cfg.Runners) == 0 && cfg.Scheduler == nil {
 		return nil, errNodeNeedsRunner
@@ -213,7 +213,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 			schedulerCfg.Observer = cfg.Observer
 		}
 		var err error
-		if scheduler, err = core.NewSchedulerWithConfig(schedulerCfg); err != nil {
+		if scheduler, err = core.NewScheduler(schedulerCfg); err != nil {
 			return nil, fmt.Errorf("flywheel: node scheduler: %w", err)
 		}
 	}

@@ -262,14 +262,14 @@ func TestRollupSuite(t *testing.T) {
 func TestRetentionShorterThanTheRollupNeedsIsRejected(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	_, err := NewSchedulerWithConfig(SchedulerConfig{
+	_, err := NewScheduler(SchedulerConfig{
 		DB: db, Client: NewClient(db), Driver: mustSQLiteDriver(t, db),
 		RetentionMaxAge: 30 * time.Minute, StatsRollupInterval: time.Minute,
 	})
 	require.ErrorIs(t, err, ErrValidation)
 	assert.Contains(t, err.Error(), "StatsRollupGrace")
 
-	_, err = NewSchedulerWithConfig(SchedulerConfig{
+	_, err = NewScheduler(SchedulerConfig{
 		DB: db, Client: NewClient(db), Driver: mustSQLiteDriver(t, db), RetentionMaxAge: 30 * time.Minute,
 	})
 	require.NoError(t, err, "without the rollup a short retention is the host's business")

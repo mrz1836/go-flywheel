@@ -415,7 +415,7 @@ client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{
 // The same Client on the Runner and the Scheduler carries the hook to the follow-ups, barrier
 // continuations, and periodic fires they insert.
 runner, err := flywheel.NewRunner(flywheel.RunnerConfig{ /* ... */ Client: client})
-scheduler, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{ /* ... */ Client: client})
+scheduler, err := flywheel.NewScheduler(flywheel.SchedulerConfig{ /* ... */ Client: client})
 ```
 
 Tags and per-call metadata ride on the insert itself, and on a worker's follow-ups:
