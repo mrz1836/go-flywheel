@@ -432,6 +432,7 @@ for instance). None opens a transaction of its own, and none writes:
 | `FindJob`, `WaitForJob` (each poll) | the job's view columns by primary key, `LIMIT 1` | 1 | 1 |
 | `GetJob` | the job by primary key, its args measured in SQL and selected only within the bound; the run of its current attempt by `(job_id, attempt)`, when it has one | 1 or 2 | 1 or 2 |
 | `ListJobs`, `ListFinished` | one ordered, limited page of view columns; `ListFinished` reads one per terminal state and merges them | 1, or 1 per state | the same |
+| `GetRun` | every column of one `job_runs` row by primary key | 1 | 1 |
 | `ListRuns`, `LatestRun` | every column of `job_runs` for one job, `ORDER BY attempt desc, id desc` | 1 | 1, its `created_at` cursor compared through `julianday` against a row not stamped in UTC |
 | `ListChildren` | the page of `QueryJobs`, by parent | 1 | 1 |
 | `JobTree` | the root by primary key; for each level, a grouped count of its children, then the children the node budget leaves room for, in one statement for the parents taken whole and one for a parent taken in part | 1 + up to 3 a level | the same |

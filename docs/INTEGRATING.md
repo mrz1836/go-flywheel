@@ -49,6 +49,7 @@ until it is done.
 | Is anything regressing? | `Anomalies` | `job_stats_hourly` | 23 ms |
 | What were the slowest runs today? | `SlowRuns` | `job_run_finishes` + `job_runs` PK | 84 ms |
 | One job's attempts | `ListRuns` | `job_runs_job_attempt` | sub-ms |
+| One attempt, by its run id | `GetRun` | `job_runs` primary key | sub-ms |
 | One job's latest attempt and its output | `LatestRun` | `job_runs_job_attempt` | sub-ms |
 | One job in full: args (bounded), metadata, keys, barrier, latest run | `GetJob` | `jobs` primary key + `job_runs_job_attempt` | 1.2 ms |
 | Which jobs match a filter, a page at a time? | `QueryJobs` | the primary key (newest, oldest, a created window); `jobs_finished`, `jobs_ready`, `jobs_parent_state`; an [explorer index](#the-explorer-index-set-opt-in) for a kind, queue, state, or tag | 2–9 ms; 95 ms for the scheduled sort over a deep queue |
@@ -692,6 +693,10 @@ For several values of a field, a time window, or another order, use [`QueryJobs`
 every column above, newest attempt first. A zero `Limit` reads the newest 200 attempts. Page with
 `BeforeAttempt` set to the previous page's last `Attempt`; `Before` (a `created_at` cursor) also works, and
 is zone-proof on SQLite.
+
+**`GetRun(ctx, db, runID)`** — one attempt by its run id, with the same columns: what a link from a log line,
+an `Observer` event, or a feed entry opens. A run that doesn't exist, or that retention has deleted, is
+`ErrRunNotFound`.
 
 **`LatestRun(ctx, db, jobID)`** — one job's newest attempt and `true`, or `false` when it has none yet:
 `ListRuns` with `Limit: 1`. After `WaitForJob` reports a job succeeded, it is the attempt that succeeded,

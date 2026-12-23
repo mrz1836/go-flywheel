@@ -288,7 +288,8 @@ debug logging:
 lease sweep logs it when it reclaims the job, just before its `flywheel: lease sweep completed` line, with
 `outcome` `crashed` and no `error_class`, `error`, or `duration`: there was no worker result to report.
 The `run_id` is the crashed run, empty when the process died before writing it. These lines need the
-slog observer passed to the scheduler (`SchedulerConfig.Observer`) as well as the runner.
+slog observer passed to the scheduler as well as the runner: `NodeConfig.Observer` gives it to both.
+`GetRun(ctx, db, runID)` reads the run a line names, with its error, output and timings.
 
 **A warn now and then is the retry ladder doing its job.** Repeated warns for one `kind` with the same
 `error` mean the downstream keeps refusing, and each of those jobs ends in a discard once its budget is

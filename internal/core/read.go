@@ -14,6 +14,11 @@ import (
 // host maps it to a 404 without depending on a driver's own not-found error.
 var ErrJobNotFound = errors.New("flywheel: job not found")
 
+// ErrRunNotFound is returned by GetRun when no run has the requested id: none
+// was ever recorded under it, or retention deleted it with its job. A host maps
+// it to a 404.
+var ErrRunNotFound = errors.New("flywheel: run not found")
+
 // JobView is the public read projection of a job. The runtime keeps its row
 // struct unexported and exposes this stable, JSON-tagged view instead, so a host
 // inspection API binds to flywheel's contract rather than the mutable schema.
@@ -452,6 +457,25 @@ func LatestRun(ctx context.Context, db Executor, jobID string) (JobRunView, bool
 	}
 	return runs[0], true, nil
 }
+
+// GetRun returns one run by its own id: the run_id a log line, the finish feed
+// (RunFinish.RunID) or a SweptJob carries, as the view ListRuns returns. It is
+// one read of job_runs by primary key through db, and it reads job_runs alone,
+// so a run whose job is soft-deleted is still returned; JobRunView.JobID names
+// the job. It returns ErrRunNotFound when no run has the id.
+func GetRun(ctx context.Context, db Executor, runID string) (JobRunView, error) {
+	rows, err := queryRunRows(ctx, withSQLiteTimes(db), getRunSQL, runID)
+	switch {
+	case err != nil:
+		return JobRunView{}, fmt.Errorf("flywheel: get run: %w", err)
+	case len(rows) == 0:
+		return JobRunView{}, ErrRunNotFound
+	}
+	return jobRunViewFromRow(rows[0]), nil
+}
+
+// getRunSQL reads one run by primary key.
+const getRunSQL = "SELECT " + jobRunColumns + " FROM job_runs WHERE id = $1"
 
 // Overview returns the job count grouped by state, optionally scoped to a single
 // kind, reading through db. Soft-deleted jobs are excluded.

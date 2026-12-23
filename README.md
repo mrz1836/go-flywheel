@@ -2200,7 +2200,7 @@ for an at-a-glance report of queue health, schedules, and recent failures.
 **Dashboards over the database.** For history rather than this minute, set the scheduler's
 `StatsRollupInterval` and read the runtime's own tables: `ListRunning` (what is running now, slow runs
 flagged), `ListFinished`, `QueryJobs` and `CountJobs` (any filter, paged, with an honest count), `GetJob`
-(one job in full, args bounded), `QueueDepths` and `QueueDepthHistory` (a queue's depth now and over
+(one job in full, args bounded), `GetRun` (one attempt by its run id), `QueueDepths` and `QueueDepthHistory` (a queue's depth now and over
 time), `Stats` and `StatsSeries` (outcomes, jobs enqueued, success rate, duration and queue-wait
 percentiles per kind or per queue over any window, from hourly rollups that outlive retention),
 `ErrorGroups` (what is failing, grouped by fingerprint), `Baselines`, and `Anomalies` (a low-noise "this

@@ -407,6 +407,7 @@ var (
 	ErrPeriodicNotFound   = core.ErrPeriodicNotFound
 	ErrReplayUnbounded    = core.ErrReplayUnbounded
 	ErrRunAlreadyRecorded = core.ErrRunAlreadyRecorded
+	ErrRunNotFound        = core.ErrRunNotFound
 	ErrRunnerStopped      = core.ErrRunnerStopped
 	ErrSQLiteConcurrency  = core.ErrSQLiteConcurrency
 	ErrSQLitePragma       = core.ErrSQLitePragma
@@ -534,6 +535,10 @@ func GetJob(ctx context.Context, db Executor, id string) (JobDetail, error) {
 
 func GetJobWithOptions(ctx context.Context, db Executor, id string, opts GetJobOpts) (JobDetail, error) {
 	return core.GetJobWithOptions(ctx, db, id, opts)
+}
+
+func GetRun(ctx context.Context, db Executor, runID string) (JobRunView, error) {
+	return core.GetRun(ctx, db, runID)
 }
 
 func HistogramBounds(version int) []int64 {
