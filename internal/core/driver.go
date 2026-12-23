@@ -175,7 +175,7 @@ type DriverOpts struct {
 	// FollowUpLimit is the maximum number of children one attempt may enqueue.
 	// Zero or negative selects defaultFollowUpLimit. A worker returning more than
 	// this fails the finalize with ErrFollowUpLimit rather than silently
-	// truncating — the fan-out is removed as a way to make the runtime hold an
+	// truncating, and the Runner discards the job with that error — the fan-out is removed as a way to make the runtime hold an
 	// unbounded lock.
 	FollowUpLimit int
 
@@ -783,7 +783,7 @@ func runFinalizeUpdate(
 	if result.Output != nil {
 		out, err := marshalRunOutput(result.Output, maxOutputBytes)
 		if err != nil {
-			return nil, err
+			return nil, &refusedResultError{cause: err}
 		}
 		upd["output"] = jsonOrNull(out)
 	}
@@ -988,7 +988,7 @@ func advanceAttempt(
 	upd := jobFinalizeUpdate(plan, c)
 	if plan.followUps && result.Barrier != nil {
 		if err := validateBarrier(result, opts.barrierMaxChildren()); err != nil {
-			return false, nil, err
+			return false, nil, &refusedResultError{cause: err}
 		}
 		kind, specJSON, err := resolveBarrierColumns(ctx, ex, raw, result.Barrier)
 		if err != nil {
@@ -1725,7 +1725,7 @@ func insertFollowUps(
 		row, err := buildChildRow(ctx, now, fu, parentID, parentID, InsertSourceFollowUp,
 			kindDefaultsFrom(ctx, fu.Kind), inherited)
 		if err != nil {
-			return 0, err
+			return 0, &refusedResultError{cause: err}
 		}
 		rows[i] = row
 	}
@@ -1805,7 +1805,7 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 	}
 	args, err := json.Marshal(b.Args)
 	if err != nil {
-		return "", nil, fmt.Errorf("jobs: marshal barrier args: %w", err)
+		return "", nil, &refusedResultError{cause: fmt.Errorf("jobs: marshal barrier args: %w", err)}
 	}
 	routed := kindDefaultsFrom(ctx, b.Kind).applyTo(
 		InsertOpts{Queue: b.Queue, Priority: b.Priority, ExecutorClass: b.ExecutorClass},

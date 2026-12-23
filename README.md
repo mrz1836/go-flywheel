@@ -1377,8 +1377,8 @@ a request above the dialect maximum is clamped down, not rejected.
 
 **The follow-up fan-out is bounded the same way.** A worker's `Result.FollowUps` is enqueued inside the
 finalize transaction, so an unbounded fan-out is an unbounded, lock-holding transaction. The children
-are inserted in chunks, and the total is capped: a fan-out past the limit fails the finalize with
-`ErrFollowUpLimit` rather than silently truncating. The bounds are `DriverOpts.FollowUpChunkSize`
+are inserted in chunks, and the total is capped: a fan-out past the limit enqueues nothing and
+discards the job with `ErrFollowUpLimit` rather than silently truncating. The bounds are `DriverOpts.FollowUpChunkSize`
 (default 500) and `DriverOpts.FollowUpLimit` (default 10,000) — a fan-out that large is a signal to
 spawn a coordinator job rather than return N children from one attempt.
 

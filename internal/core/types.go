@@ -390,7 +390,8 @@ type FollowUp struct {
 	ExecutorClass ExecutorClass
 	// Tags and Metadata are stored on the child as InsertOpts.Tags and
 	// InsertOpts.Metadata are, under the same limits; the child's request id is
-	// the finishing job's. A refused one fails the finalize that returns it.
+	// the finishing job's. A refused one discards the job that returns it, with the
+	// reason on its run.
 	//
 	// The child also inherits the finishing job's trace context, its
 	// MetadataKeyTraceParent and MetadataKeyTraceState, unless Metadata or the

@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -1735,6 +1736,14 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	finalizeCtx := withInsertClient(withKindRegistry(ctx, r.cfg.Registry), r.cfg.Client)
 	finalizeCtx = withDefaultWakeups(finalizeCtx, r.cfg.Wakeups)
 	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at)
+	if err != nil && isRefusedResult(err) {
+		// The finalize rolled back, so the attempt still holds its claim, and a
+		// second one records the refusal under the same fence. Left leased, the job
+		// would be swept as crashed and its finished work run again, to be refused
+		// again. Any other error is the database's, and the sweep recovers it.
+		result, finalErr = refusedAttempt(result, finalErr, err)
+		out, err = r.finalize(finalizeCtx, raw, runID, result, finalErr, &at)
+	}
 	if err != nil {
 		// Nothing was persisted, so there is nothing to report. Emitting an event
 		// here would describe an outcome the database does not hold.
@@ -1742,6 +1751,21 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	}
 	r.observe(ctx, raw, jobEv, out, finalErr, at)
 	return nil
+}
+
+// refusedAttempt is what an attempt is recorded as when its finalize refused to
+// store its result: a permanent error carrying the refusal, beside the error the
+// worker returned, if any. The cost it reported is kept, and so is its output
+// unless the output is what cannot be stored.
+func refusedAttempt(result Result, workErr, refusal error) (Result, error) {
+	kept := Result{Output: result.Output, CostMicros: result.CostMicros}
+	if _, err := json.Marshal(kept.Output); err != nil {
+		kept.Output = nil
+	}
+	if workErr != nil {
+		refusal = fmt.Errorf("%w (the worker returned: %w)", refusal, workErr)
+	}
+	return kept, &classifiedError{cause: refusal, class: ErrorPermanent}
 }
 
 // attemptTimes is when one attempt ran, as the Runner reports it.
