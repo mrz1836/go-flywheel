@@ -130,7 +130,30 @@ id, err := flywheel.Enqueue(ctx, client, "thumbnail", payload, flywheel.InsertOp
 
 A `Driver` of your own can drop the method.
 
-<!-- Soft delete: its entry goes here. -->
+### Deleting a job can be undone
+
+`DeleteJob` and a bulk delete used to remove a job's rows at once. They now mark the job deleted: it leaves every
+list and control, and `RestoreJob` brings it back, without its unique keys. The rows, args and output included, stay
+in the table until retention or a purge removes them.
+
+If you delete jobs to erase data, call `PurgeJob` instead.
+
+Before:
+
+```go
+err := flywheel.DeleteJob(ctx, db, jobID)
+```
+
+After:
+
+<!-- snippet:purge-job -->
+```go
+err := flywheel.PurgeJob(ctx, db, jobID)
+```
+
+If you delete jobs to free space, turn retention on: without it, deleted jobs are never removed. In the operator
+API, restoring, purging and listing deleted jobs each have an authorization action of their own, so an `Authorize`
+that allows only actions it knows refuses them until you add them.
 
 <br>
 

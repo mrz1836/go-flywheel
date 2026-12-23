@@ -36,9 +36,17 @@ func TestUpgradingSnippetsRun(t *testing.T) {
 	child, err := flywheel.FindJob(ctx, db, childID)
 	require.NoError(t, err)
 	require.Equal(t, parentID, child.ParentJobID)
+	require.ErrorIs(t, upgradedPurge(ctx, db, childID), flywheel.ErrJobNotTerminal, "only a finished job is purged")
 	result, err := upgradedFollowUp(map[string]int{"width": 320})
 	require.NoError(t, err)
 	require.Len(t, result.FollowUps, 1)
+}
+
+func upgradedPurge(ctx context.Context, db flywheel.Executor, jobID string) error {
+	// snippet:purge-job
+	err := flywheel.PurgeJob(ctx, db, jobID)
+	// end snippet
+	return err
 }
 
 func upgradedMigrate(ctx context.Context, db flywheel.Executor) error {
