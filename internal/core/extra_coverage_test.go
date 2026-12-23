@@ -136,7 +136,7 @@ func TestSQLiteDequeueSurfacesRowConversionError(t *testing.T) {
 	require.Error(t, err, "a row whose tags cannot be decoded aborts the claim transaction")
 }
 
-// --- driver.go Finalize / InsertChild / Sweep error branches ----------------
+// --- driver.go Finalize / insertFollowUps / Sweep error branches ----------------
 
 // TestFinalizeSurfacesLoadStubError proves Finalize surfaces a failure loading
 // the run stub it must read to compute the attempt duration. The transaction
@@ -201,34 +201,18 @@ func TestFinalizeRecordsErrorPayload(t *testing.T) {
 	assert.NotEmpty(t, payload, "the error payload is marshaled and stored")
 }
 
-// TestInsertChildSurfacesMarshalError proves InsertChild rejects a follow-up
-// whose args cannot be JSON-marshaled.
-func TestInsertChildSurfacesMarshalError(t *testing.T) {
+// TestInsertFollowUpsRefusesUnmarshalableArgs proves a follow-up whose args
+// cannot be JSON-marshaled is refused as the worker's own mistake, and writes
+// nothing.
+func TestInsertFollowUpsRefusesUnmarshalableArgs(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := baseDriver{db: db}
-	ctx := context.Background()
 
-	fu := FollowUp{Kind: "k", Args: make(chan int)} // a channel cannot marshal
-	err := inTx(context.Background(), db, func(tx Executor) error {
-		return d.InsertChild(ctx, tx, fu, "parent")
-	})
-	require.Error(t, err, "an unmarshalable follow-up arg surfaces an error")
-}
-
-// TestInsertChildSurfacesNonDuplicateError proves InsertChild surfaces a generic
-// create failure (not a unique_key collision) rather than swallowing it as
-// ErrAlreadyEnqueued.
-func TestInsertChildSurfacesNonDuplicateError(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	d := baseDriver{db: db}
-	closeDB(t, db)
-
-	fu := FollowUp{Kind: "k", Args: map[string]any{"n": 1}}
-	err := d.InsertChild(context.Background(), db, fu, "parent")
-	require.Error(t, err, "a non-duplicate child insert failure is surfaced")
-	assert.NotErrorIs(t, err, ErrAlreadyEnqueued)
+	_, err := insertFollowUps(t.Context(), db, DriverOpts{},
+		[]FollowUp{{Kind: "k", Args: make(chan int)}}, "parent", nil) // a channel cannot marshal
+	var refused *refusedResultError
+	require.ErrorAs(t, err, &refused)
+	assert.Zero(t, countJobsOfKind(t, db, "k"))
 }
 
 // TestInsertFollowUpsPropagatesError proves a non-collision insert error from one
@@ -745,29 +729,4 @@ func TestNoopObserverMethodsAreInert(t *testing.T) {
 	o.OnStart(ctx, JobEvent{})
 	o.OnFinish(ctx, FinishEvent{})
 	o.OnRetry(ctx, RetryEvent{})
-}
-
-// --- driver.go InsertChild single-row seam ----------------------------------
-
-// TestInsertChildInsertsAndDeduplicates exercises the single-row InsertChild seam
-// directly. Production now fans out through the chunk primitive, so this is the
-// only caller that pins InsertChild's success path and its
-// duplicate->ErrAlreadyEnqueued translation.
-func TestInsertChildInsertsAndDeduplicates(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	d := mustSQLiteDriver(t, db)
-	ctx := context.Background()
-
-	fu := FollowUp{Kind: "child", Args: map[string]int{"i": 1}, UniqueKey: "child-key"}
-	require.NoError(t, inTx(context.Background(), db, func(tx Executor) error {
-		return d.InsertChild(ctx, tx, fu, "parent")
-	}), "the first child inserts cleanly")
-
-	err := inTx(context.Background(), db, func(tx Executor) error {
-		return d.InsertChild(ctx, tx, fu, "parent")
-	})
-	require.ErrorIs(t, err, ErrAlreadyEnqueued, "a unique_key collision reads as already-enqueued, not a raw db error")
-
-	assert.EqualValues(t, 1, countJobsOfKind(t, db, "child"), "the rolled-back duplicate left no second row")
 }

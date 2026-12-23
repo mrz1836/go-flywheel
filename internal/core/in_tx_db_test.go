@@ -87,9 +87,7 @@ func inTxDBSuite(t *testing.T, open dbOpener) {
 func writeThroughBoth(ctx context.Context, t *testing.T, ex Executor) string {
 	t.Helper()
 	row := buildRow(processClock(ctx), "tx.handle", []byte(`{}`), InsertOpts{})
-	require.NoError(t, completeRow(&row))
-	_, err := ex.Exec(ctx, insertChildSQL, insertArgs(&row)...)
-	require.NoError(t, err)
+	require.NoError(t, createJob(ctx, ex, &row))
 	n, err := ex.Exec(ctx, `UPDATE jobs SET priority = $1 WHERE id = $2`, 7, row.ID)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, n, "the update sees the uncommitted insert: one transaction")

@@ -198,14 +198,6 @@ func (d *gateDriver) RenewLease(
 	return d.inner.RenewLease(ctx, jobID, leaseToken, until)
 }
 
-// InsertChild delegates. It is unreachable through a decorator — see
-// timingDriver.InsertChild — so gating it would gate nothing.
-func (d *gateDriver) InsertChild(
-	ctx context.Context, ex flywheel.Executor, fu flywheel.FollowUp, parentID string,
-) error {
-	return d.inner.InsertChild(ctx, ex, fu, parentID)
-}
-
 // Sweep reclaims expired leases unless gated.
 func (d *gateDriver) Sweep(ctx context.Context, now time.Time) (int, error) {
 	if err := d.gate.check(); err != nil {

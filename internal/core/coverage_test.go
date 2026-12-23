@@ -298,8 +298,6 @@ func (f *fakeDriver) RenewLease(context.Context, string, string, time.Time) (boo
 	return !f.claimLost, nil
 }
 
-func (f *fakeDriver) InsertChild(context.Context, Executor, FollowUp, string) error { return nil }
-
 func (f *fakeDriver) Sweep(context.Context, time.Time) (int, error) { return 0, nil }
 
 func newFakeRunner(t *testing.T, fd *fakeDriver, concurrency int) *Runner {
@@ -555,7 +553,7 @@ func (fanoutChildWorker) Work(context.Context, *Job[fanoutChildArgs]) (Result, e
 	return Result{}, nil
 }
 
-func TestRunnerFollowUpsInsertChildSkipCollisionAndRecordOutput(t *testing.T) {
+func TestRunnerFollowUpsSkipCollisionAndRecordOutput(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	reg := NewRegistry()

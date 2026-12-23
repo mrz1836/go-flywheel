@@ -85,13 +85,11 @@ it, and a re-keyed index updates every test that asserts on it for free.
 
 ## Retained public seams
 
-An exported symbol the runtime no longer routes through in production is **kept and justified, not
-silently left to rot**. Removing it from a public interface is a breaking change; keeping it without a
-note leaves the next reader to guess whether it is load-bearing or dead. `InsertChild` on the `Driver`
-interface, which writes one follow-up on the executor it is handed, is the archetype: production's finalize
-fan-out uses the shared chunk primitive, but the single-row method stays on the interface with a comment
-saying so and why. When you supersede a public seam, leave the same: a comment stating that production
-routes around it and what replaced it, so the decision to keep it reads as a decision.
+An exported symbol the runtime no longer routes through in production is **kept and justified, or removed;
+never silently left to rot**. Removing it from a public interface is a breaking change, so it waits for a
+release that makes one ([the compatibility policy](COMPATIBILITY.md#what-a-release-may-change)). Until then it
+carries a comment stating that production routes around it and what replaced it, so the decision to keep it
+reads as a decision, and the next reader does not have to guess whether it is load-bearing or dead.
 
 The same discipline covers the rest of the seams a change leaves behind. A `//nolint` directive carries
 a site-specific reason after the `//` — never a bare suppression — and is removed when the reason no

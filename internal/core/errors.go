@@ -39,8 +39,7 @@ func newValidationError(field, msg string) error {
 // Callers compare it with errors.Is and treat the work as already submitted.
 //
 // Insert and Enqueue return it inside an *AlreadyEnqueuedError naming that job, so
-// errors.As recovers the holder's id and errors.Is matches either form. The
-// retained Driver.InsertChild seam returns it bare.
+// errors.As recovers the holder's id and errors.Is matches either form.
 var ErrAlreadyEnqueued = errors.New("jobs: already enqueued")
 
 // AlreadyEnqueuedError is what Insert and Enqueue return when a unique key

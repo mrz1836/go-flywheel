@@ -179,8 +179,7 @@ func (d *permitDriver) finalizedResults() []Result {
 func (*permitDriver) RenewLease(context.Context, string, string, time.Time) (bool, error) {
 	return true, nil
 }
-func (*permitDriver) InsertChild(context.Context, Executor, FollowUp, string) error { return nil }
-func (*permitDriver) Sweep(context.Context, time.Time) (int, error)                 { return 0, nil }
+func (*permitDriver) Sweep(context.Context, time.Time) (int, error) { return 0, nil }
 
 // newGatedRunner builds a Runner over a fake Driver with a Limiter, defaulting the
 // fields a limiter test does not care about. It is the shared constructor for the

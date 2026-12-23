@@ -94,10 +94,6 @@ type Driver interface {
 	// would get it wrong.
 	RenewLease(ctx context.Context, jobID, leaseToken string, until time.Time) (held bool, err error)
 
-	// InsertChild writes one follow-up job through ex, skipping a unique_key
-	// collision without error.
-	InsertChild(ctx context.Context, ex Executor, fu FollowUp, parentID string) error
-
 	// Sweep reclaims jobs whose lease has expired (state running, leased_until
 	// older than now by DriverOpts.ReclaimGrace, which the built-in drivers
 	// apply), in bounded batches, and marks each stale run stub crashed. A
@@ -962,7 +958,7 @@ func (d *baseDriver) Finalize(
 	// A recorded outcome must survive shutdown: a drain or cancel that cancels ctx
 	// mid-finalize would otherwise roll back the worker's result. WithoutCancel
 	// detaches the finalize transaction from ctx's cancellation while preserving
-	// its values, so the clock and request id InsertChild reads still resolve.
+	// its values, so the clock and request id the inserts read still resolve.
 	txCtx := context.WithoutCancel(ctx)
 
 	err := inTx(txCtx, d.db, func(ex Executor) error {
@@ -1297,8 +1293,8 @@ const renewLeasePostgresSQL = `UPDATE jobs SET ` +
 //
 // It preserves the child's asymmetry with a top-level Insert: a child may carry a
 // UniqueKey and, when fu.Parent, a parent_job_id, but never a UniqueActiveKey. It
-// is shared by InsertChild (one child), insertFollowUps (the chunked fan-out), and
-// the barrier's continuation, so they cannot drift on a child's row shape.
+// is shared by insertFollowUps (the chunked fan-out) and the barrier's
+// continuation, so they cannot drift on a child's row shape.
 //
 // Its created_at, updated_at and default due time are now's: left zero for the
 // insert to stamp with the database's now() when the database decides
@@ -1356,63 +1352,6 @@ func buildChildRow(
 	}
 	return row, nil
 }
-
-// InsertChild writes one follow-up job through ex. A unique_key collision is
-// surfaced as ErrAlreadyEnqueued so Finalize can skip it without aborting.
-//
-// It remains on the Driver interface as a single-row public seam, but production
-// no longer routes through it: the finalize fan-out (insertFollowUps) uses the
-// shared chunk primitive. Its single-row behavior here is unchanged. Like a
-// finalize's follow-ups, the child takes its kind's Defaults from the Registry
-// ctx carries (the Runner's, on the context a Runner finalizes on), and none
-// without one, and is stamped as a follow-up spawned by parentID by the
-// InsertHook of the Client ctx carries, if any. It is given only the parent's
-// id, not its metadata, so the child inherits no trace context.
-//
-// The row gets the defaults every insert gets (completeRow) and is written by
-// insertChildSQL, one statement on ex: it joins ex's transaction when ex is one,
-// and commits on its own when ex is a pool. The statement has no conflict
-// clause, so a collision is the database's own unique violation, which on
-// PostgreSQL aborts a transaction ex is in.
-func (d *baseDriver) InsertChild(
-	ctx context.Context, ex Executor, fu FollowUp, parentID string,
-) error {
-	ex = withSQLiteTimes(ex)
-	now := clockOf(ctx, ex)
-	row, err := buildChildRow(ctx, now, fu, parentID, parentID, InsertSourceFollowUp,
-		kindDefaultsFrom(ctx, fu.Kind), traceContext{})
-	if err != nil {
-		return err
-	}
-	err = completeRow(&row)
-	if err == nil {
-		query := insertChildSQL
-		if now.postgres {
-			query = insertChildPostgresSQL
-		}
-		_, err = ex.Exec(ctx, query, insertArgsOn(&row, now)...)
-	}
-	switch {
-	case err == nil:
-		return nil
-	case isUniqueViolation(err):
-		return ErrAlreadyEnqueued
-	default:
-		return fmt.Errorf("jobs: insert child: %w", err)
-	}
-}
-
-// insertChildSQL inserts one job, its values in insertArgs' order. Unlike
-// insertJobSQL it has no conflict clause: InsertChild reports a collision as
-// ErrAlreadyEnqueued from the violation itself.
-const insertChildSQL = `INSERT INTO jobs (` + insertJobColumns + `) ` +
-	`VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`
-
-// insertChildPostgresSQL is insertChildSQL on PostgreSQL, where a NULL
-// created_at, updated_at or scheduled_at is the database's now() (insertJobsSQL).
-const insertChildPostgresSQL = `INSERT INTO jobs (` + insertJobColumns + `) ` +
-	`VALUES ($1, COALESCE($2::timestamptz, now()), COALESCE($3::timestamptz, now()), $4, $5, $6, $7, $8, $9, ` +
-	`$10, $11, $12, COALESCE($13::timestamptz, now()), $14, $15, $16, $17, $18)`
 
 // sweep runs reclaim in bounded batches until the backlog is drained or ctx is
 // cancelled, reporting the total reclaimed across every batch.
@@ -1815,8 +1754,7 @@ func reclaimDiscardUpdate(now time.Time) map[string]any {
 // so the fan-out stays atomic with the state advance) — instead of one statement
 // per child holding the row lock across the whole set. The count is the number of
 // rows that actually landed, which each chunk's INSERT … RETURNING id reports: a
-// colliding child is skipped by ON CONFLICT DO NOTHING and does not count, exactly
-// as it did not under the old per-child ErrAlreadyEnqueued swallow.
+// colliding child is skipped by ON CONFLICT DO NOTHING and does not count.
 //
 // parentMetadata is the finishing job's metadata. Its trace context is decoded
 // once, here, and every child inherits it (see FollowUp.Metadata).

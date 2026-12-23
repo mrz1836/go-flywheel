@@ -88,8 +88,6 @@ func (*poolDriver) RenewLease(context.Context, string, string, time.Time) (bool,
 	return true, nil
 }
 
-func (*poolDriver) InsertChild(context.Context, Executor, FollowUp, string) error { return nil }
-
 func (*poolDriver) Sweep(context.Context, time.Time) (int, error) { return 0, nil }
 
 // claimLimits returns every limit a Dequeue was asked for, in order.
