@@ -273,12 +273,8 @@ const (
 )
 
 // insertQueueRow creates queue's job_queues row, on ex, unless it has one,
-// stamped now. A zero reading is stamped with the local wall clock, which is
-// what GORM's Create filled a zero UpdatedAt with by default.
+// stamped now.
 func insertQueueRow(ctx context.Context, ex Executor, queue string, now dbClock) error {
-	if now.at.IsZero() {
-		now.at = time.Now().Local()
-	}
 	var a sqlArgs
 	_, err := ex.Exec(ctx, fmt.Sprintf(insertQueueRowSQL, a.bind(queue), a.now(now)), a.vals...)
 	return err

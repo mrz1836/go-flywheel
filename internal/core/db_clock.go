@@ -109,7 +109,7 @@ func clockOf(ctx context.Context, ex Executor) dbClock {
 }
 
 // clockAt is clockOf with at in place of the context clock's reading, for a site
-// that computed its now already or reads the wall clock.
+// that computed its now already.
 func clockAt(ctx context.Context, ex Executor, at time.Time) dbClock {
 	pg := dialectOf(ex) == DialectPostgres
 	return dbClock{at: at, server: pg && !clockInjected(ctx), postgres: pg}

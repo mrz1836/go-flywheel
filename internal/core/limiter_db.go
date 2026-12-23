@@ -592,13 +592,13 @@ func (b limiterBucketRow) overrides() LimiterBudget {
 // limiter uses is almost always a misspelling.
 //
 // It locks the resource's bucket row (on PostgreSQL; SQLite serializes
-// writers) and writes the three override columns, with updated_at stamped from
-// the local wall clock. In the same transaction — a savepoint when db is a caller's
-// transaction — it writes one AuditLimitsSet entry for the resource
-// (AuditTargetLimiter) to the control history, with the overrides before and
-// after as "from" and "to", attributed to the context's actor (WithActor; the
-// system when there is none), and runs the context's audit hook; a hook that
-// fails rolls the change back. A call that sets the overrides already set
+// writers) and writes the three override columns, with updated_at stamped by
+// ctx's clock, or by the database's on PostgreSQL when ctx carries none. In the
+// same transaction — a savepoint when db is a caller's transaction — it writes
+// one AuditLimitsSet entry for the resource (AuditTargetLimiter) to the control
+// history, with the overrides before and after as "from" and "to", attributed
+// to the context's actor (WithActor; the system when there is none), and runs
+// the context's audit hook; a hook that fails rolls the change back. A call that sets the overrides already set
 // changes nothing and records nothing.
 //
 // An empty resource is refused with a *ValidationError naming "resource", a
@@ -647,20 +647,18 @@ func SetLimiterBudget(ctx context.Context, db Executor, resource string, b Limit
 		if before.equal(b) {
 			return nil
 		}
+		now := clockOf(ctx, ex)
 		var a sqlArgs
 		set := setList(&a, map[string]any{
 			"max_concurrent_override": b.MaxConcurrent,
 			"rate_override":           b.Rate,
 			"burst_override":          b.Burst,
-			// The stamp GORM's Updates added to a column map that left it out:
-			// the local wall clock, GORM's default NowFunc, not the context's
-			// clock, unless the database's now() decides.
-			"updated_at": clockAt(ctx, ex, time.Now().Local()).value(),
+			"updated_at":              now.value(),
 		})
 		if _, err := ex.Exec(ctx, fmt.Sprintf(updateBucketSQL, set, a.bind(resource)), a.vals...); err != nil {
 			return err
 		}
-		return recordAudit(ctx, ex, actor, clockOf(ctx, ex), []auditChange{{
+		return recordAudit(ctx, ex, actor, now, []auditChange{{
 			target: AuditTargetLimiter, targetID: resource, action: AuditLimitsSet,
 			details: map[string]any{"from": before, "to": b},
 		}})
