@@ -52,10 +52,8 @@ const modulePath = "github.com/mrz1836/go-flywheel"
 //
 //nolint:gochecknoglobals // shared expectation fixture
 var sqliteDrivers = []string{
-	"github.com/glebarez/sqlite",
 	"github.com/glebarez/go-sqlite",
 	"modernc.org/sqlite",
-	"gorm.io/driver/sqlite",
 	"github.com/mattn/go-sqlite3",
 	"github.com/ncruces/go-sqlite3",
 }
@@ -119,47 +117,55 @@ func TestCoreImportsNoSQLiteDriver(t *testing.T) {
 	require.Empty(t, edges, "library packages that link a SQLite driver")
 }
 
-// gormModules are the modules a GORM handle brought into the build: GORM, its
-// PostgreSQL driver and SQLite dialector, gorm.io/datatypes, and the MySQL
-// driver datatypes pulls in.
+// directDependencies are the modules this one may require directly, for its
+// library, commands, examples and tests alike, each with what needs it. A host
+// that imports go-flywheel takes on this list, so a module joins it by decision
+// rather than by an import: the runtime writes its own SQL through an Executor
+// and needs no database library beyond the drivers here.
 //
 //nolint:gochecknoglobals // shared expectation fixture
-var gormModules = []string{
-	"gorm.io/gorm",
-	"gorm.io/driver/postgres",
-	"gorm.io/driver/mysql",
-	"gorm.io/datatypes",
-	"github.com/glebarez/sqlite",
-	"github.com/go-sql-driver/mysql",
+var directDependencies = map[string]string{
+	"github.com/glebarez/go-sqlite":       "the SQLite driver the CLI, flywheeltest, the examples and the tests open",
+	"github.com/jackc/pgx/v5":             "the PostgreSQL driver: pgxexec, the CLI, flywheeltest and the load harness",
+	"github.com/mrz1836/go-foundation":    "the context's clock, ids and request ids",
+	"github.com/mrz1836/go-selfupdate":    "the CLI's upgrade command",
+	"github.com/robfig/cron/v3":           "parses a schedule's cron expression",
+	"github.com/spf13/cobra":              "the CLI's commands and flags",
+	"github.com/stretchr/testify":         "assertions, in the tests and in flywheeltest",
+	"go.opentelemetry.io/otel":            "flywheelotel, the one package that imports OpenTelemetry",
+	"go.opentelemetry.io/otel/metric":     "flywheelotel's metrics",
+	"go.opentelemetry.io/otel/sdk":        "flywheelotel's tests read back the spans it records",
+	"go.opentelemetry.io/otel/sdk/metric": "flywheelotel's tests read back the metrics it records",
+	"go.opentelemetry.io/otel/trace":      "flywheelotel's spans",
+	"gopkg.in/yaml.v3":                    "the CLI's config file",
+	"modernc.org/sqlite":                  "internal/modernctest, which runs the runtime's writes on a second SQLite driver",
 }
 
-// TestModuleDoesNotRequireGORM proves no package of this module, its tests,
-// its examples, the CLI and the load harness included, needs GORM or the
-// modules that came with it, and that go.mod does not require them. go mod why
-// loads every package under every build tag, so a failure names the import path
-// that still reaches the module.
-func TestModuleDoesNotRequireGORM(t *testing.T) {
+// TestDirectDependenciesAreAllowlisted holds go.mod's direct requirements to
+// directDependencies: a module nobody listed fails, and so does an entry go.mod
+// no longer requires. The pre-commit tidy check keeps go.mod's direct
+// requirements the modules some package or test imports, under any build tag.
+func TestDirectDependenciesAreAllowlisted(t *testing.T) {
 	t.Parallel()
-	args := append([]string{"mod", "why", "-m"}, gormModules...)
-	out, err := exec.CommandContext(t.Context(), "go", args...).Output()
-	require.NoError(t, err)
-	var answered []string
-	for block := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n\n") {
-		header, body, _ := strings.Cut(block, "\n")
-		module := strings.TrimPrefix(header, "# ")
-		answered = append(answered, module)
-		assert.Equal(t, "(main module does not need module "+module+")", strings.TrimSpace(body),
-			"the import path that still needs %s", module)
-	}
-	require.Equal(t, gormModules, answered, "go mod why answers once for each module, in order")
-
-	out, err = exec.CommandContext(t.Context(), "go", "mod", "edit", "-json").Output()
+	out, err := exec.CommandContext(t.Context(), "go", "mod", "edit", "-json").Output()
 	require.NoError(t, err)
 	var mod struct {
-		Require []struct{ Path string }
+		Require []struct {
+			Path     string
+			Indirect bool
+		}
 	}
 	require.NoError(t, json.Unmarshal(out, &mod))
+	required := map[string]bool{}
 	for _, req := range mod.Require {
-		assert.NotContains(t, gormModules, req.Path, "go.mod still requires it")
+		if req.Indirect {
+			continue
+		}
+		required[req.Path] = true
+		assert.NotEmpty(t, directDependencies[req.Path],
+			"go.mod requires %s, which directDependencies does not list with a reason", req.Path)
+	}
+	for path := range directDependencies {
+		assert.True(t, required[path], "directDependencies lists %s, which go.mod does not require directly", path)
 	}
 }
