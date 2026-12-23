@@ -411,7 +411,7 @@ func completeTxLostClaimSuite(t *testing.T, open dbOpener) {
 	cd := dispatchOne(t, e.runner, e.driver, sweepDone)
 	select {
 	case <-entered:
-	case <-time.After(coopSlack):
+	case <-time.After(coopHung):
 		t.Fatal("the worker never started")
 	}
 	e.driver.hold()
@@ -458,16 +458,18 @@ func completeTxHeartbeatSuite(t *testing.T, open dbOpener) {
 	cd := dispatchOne(t, e.runner, e.driver, stopLingering)
 	select {
 	case <-committed:
-	case <-time.After(coopSlack):
+	case <-time.After(coopHung):
 		t.Fatal("the worker never committed")
 	}
-	atCommit := e.driver.renewals.Load()
+	// Every renewal from the commit on finds the claim gone, so the first to do so
+	// is the first after the commit.
+	e.driver.waitLost(t)
 	time.Sleep(8 * coopHeartbeat)
-	afterLinger := e.driver.renewals.Load()
+	afterLinger := e.driver.lost.Load()
 	stopLingering()
 	cd.wait(t)
 
-	assert.LessOrEqual(t, afterLinger-atCommit, int64(2),
+	assert.EqualValues(t, 1, afterLinger,
 		"the heartbeat stopped at the first renewal after the commit, not one a tick")
 	assert.Nil(t, cancelledCause.Load(), "the completed attempt's context was not cancelled")
 	assert.Empty(t, e.logged(logClaimLost), "a completion is not a lost claim")
@@ -796,7 +798,7 @@ func TestCompleteTxRefusesMisuse(t *testing.T) {
 			go func() { first <- CompleteTx(ctx, gate, job, Result{Output: "first"}) }()
 			select {
 			case <-gate.entered:
-			case <-time.After(coopSlack):
+			case <-time.After(coopHung):
 				return Result{}, errors.New("the first call never reached its first statement")
 			}
 			record("while running", CompleteTx(ctx, tx, job, Result{}))

@@ -82,7 +82,7 @@ func awaitRun(t *testing.T, run *nodeRun) error {
 	select {
 	case <-run.finished:
 		return run.err
-	case <-time.After(5 * time.Second):
+	case <-time.After(nodeHung):
 		t.Fatal("node.Run did not return")
 		return nil
 	}
@@ -97,7 +97,7 @@ func onlyNode(t *testing.T, db core.Executor) core.NodeInfo {
 		var err error
 		nodes, err = core.ListNodes(context.Background(), db, core.ListNodesParams{})
 		return err == nil && len(nodes) == 1
-	}, 5*time.Second, 5*time.Millisecond, "the node registers")
+	}, nodeHung, 5*time.Millisecond, "the node registers")
 	return nodes[0]
 }
 

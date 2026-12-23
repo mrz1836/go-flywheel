@@ -54,13 +54,17 @@ func (w *gateWorker) Work(ctx context.Context, _ *core.Job[gateArgs]) (core.Resu
 	}
 }
 
+// nodeHung is when a wait gives up on something that never happens. It proves
+// nothing about time: a loaded machine takes seconds to start a job.
+const nodeHung = time.Minute
+
 // awaitEntered waits for n jobs to have started on w.
 func awaitEntered(t *testing.T, w *gateWorker, n int) {
 	t.Helper()
 	for range n {
 		select {
 		case <-w.entered:
-		case <-time.After(5 * time.Second):
+		case <-time.After(nodeHung):
 			t.Fatal("a job did not start")
 		}
 	}

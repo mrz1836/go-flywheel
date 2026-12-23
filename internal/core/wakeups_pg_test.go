@@ -4,7 +4,9 @@ package core
 
 import (
 	"context"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,8 +114,9 @@ func TestOwnCommitsWakePostgres(t *testing.T) {
 }
 
 // TestNotifyCoalescesPostgres proves a burst of wakes on one queue reaches the
-// channel as a handful of notifications rather than one each, and that the
-// burst's last wake is still notified after its insert returns. A receiver of
+// channel as at most one notification a window, however long the burst takes,
+// rather than one each, and that the burst's last wake is still notified: a
+// notification arrives after the last insert's statement is sent. A receiver of
 // its own records when each notification arrives while the burst runs.
 func TestNotifyCoalescesPostgres(t *testing.T) {
 	t.Parallel()
@@ -144,31 +147,29 @@ func TestNotifyCoalescesPostgres(t *testing.T) {
 		<-received
 	})
 
-	const inserts = 1000
-	for i := range inserts {
-		_, err := Insert(t.Context(), client, wakeArgs{N: i}, InsertOpts{Queue: "mail"})
-		require.NoError(t, err)
-	}
-	lastInsert := time.Now()
-	afterLast := func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		n := 0
-		for _, at := range arrived {
-			if at.After(lastInsert) {
-				n++
-			}
-		}
-		return n
-	}
-	require.Eventually(t, func() bool { return afterLast() > 0 }, 5*time.Second, 5*time.Millisecond,
-		"the burst's last wake is notified after the last insert returns")
-	// The window is 20ms: a second's quiet means the burst has been heard in full.
 	settled := func() int {
 		mu.Lock()
 		defer mu.Unlock()
 		return len(arrived)
 	}
+
+	const inserts = 1000
+	var sent, beforeLast atomic.Int64
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if strings.HasPrefix(normalizeSQL(query), "INSERT INTO jobs") && sent.Add(1) == inserts {
+			beforeLast.Store(int64(settled()))
+		}
+		return nil
+	}})
+	start := time.Now()
+	for i := range inserts {
+		_, err := Insert(t.Context(), client, wakeArgs{N: i}, InsertOpts{Queue: "mail"})
+		require.NoError(t, err)
+	}
+	require.EqualValues(t, inserts, sent.Load(), "one statement an insert")
+	require.Eventually(t, func() bool { return int64(settled()) > beforeLast.Load() }, 30*time.Second, 5*time.Millisecond,
+		"the burst's last wake is notified")
+	// The window is 20ms: a second's quiet means the burst has been heard in full.
 	for prev := -1; prev != settled(); {
 		prev = settled()
 		time.Sleep(200 * time.Millisecond)
@@ -176,5 +177,8 @@ func TestNotifyCoalescesPostgres(t *testing.T) {
 
 	count := settled()
 	assert.GreaterOrEqual(t, count, 1, "the burst is notified")
-	assert.LessOrEqual(t, count, inserts/2, "a burst is coalesced, not notified once a wake")
+	mu.Lock()
+	burst := arrived[count-1].Sub(start)
+	mu.Unlock()
+	assert.LessOrEqual(t, count, int(burst/notifyWindow)+1, "one notification a window at most, over %s", burst)
 }

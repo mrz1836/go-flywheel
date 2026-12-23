@@ -20,10 +20,10 @@ import (
 const (
 	coopHeartbeat = 50 * time.Millisecond
 	coopLease     = 5 * time.Second
-	// coopSlack bounds the statements and the scheduling around a heartbeat on a
-	// loaded -race run. "Within one heartbeat" is pinned by counting renewals,
-	// which no amount of load can blur; the wall clock only bounds the wait.
-	coopSlack = 2 * time.Second
+	// coopHung is when a wait gives up on something that never happens. It proves
+	// nothing about time: "within one heartbeat" is pinned by counting renewals,
+	// which no amount of load can blur.
+	coopHung = time.Minute
 )
 
 // walFileOpener opens a WAL file database: the heartbeat writes on one
@@ -114,17 +114,17 @@ func (w *coopWorker[A]) waitEntered(t *testing.T) {
 	t.Helper()
 	select {
 	case <-w.entered:
-	case <-time.After(coopSlack):
+	case <-time.After(coopHung):
 		t.Fatal("the worker never started")
 	}
 }
 
-// waitContextDone waits up to within for the worker's context to end.
-func (w *coopWorker[A]) waitContextDone(t *testing.T, within time.Duration, msg string) {
+// waitContextDone waits for the worker's context to end.
+func (w *coopWorker[A]) waitContextDone(t *testing.T, msg string) {
 	t.Helper()
 	select {
 	case <-w.ctxDone:
-	case <-time.After(within):
+	case <-time.After(coopHung):
 		t.Fatal(msg)
 	}
 }
@@ -139,12 +139,18 @@ func (w *coopWorker[A]) assertContextAlive(t *testing.T, d time.Duration, msg st
 	}
 }
 
-// gatedRenewDriver counts lease renewals and can hold them, so a test can write
-// what a path writes while no renewal is in flight, then let the next renewal
-// find the claim gone and the heartbeat read the state the path left.
+// gatedRenewDriver counts lease renewals, and those that found the claim gone,
+// and can hold them, so a test can write what a path writes while no renewal is
+// in flight, then let the next renewal find the claim gone and the heartbeat read
+// the state the path left.
+//
+// It renews without the deadline the Runner gives a renewal, nine tenths of the
+// heartbeat: at these tests' 50ms, a loaded machine cuts renewals short on
+// PostgreSQL, and each one cut short is one more in the count.
 type gatedRenewDriver struct {
 	Driver
 	renewals atomic.Int64
+	lost     atomic.Int64
 
 	mu       sync.Mutex
 	cond     *sync.Cond
@@ -174,7 +180,18 @@ func (d *gatedRenewDriver) RenewLease(
 		d.mu.Unlock()
 	}()
 	d.renewals.Add(1)
-	return d.Driver.RenewLease(ctx, jobID, leaseToken, until)
+	held, err := d.Driver.RenewLease(context.WithoutCancel(ctx), jobID, leaseToken, until)
+	if err == nil && !held {
+		d.lost.Add(1)
+	}
+	return held, err
+}
+
+// waitLost waits for a renewal to find the claim gone.
+func (d *gatedRenewDriver) waitLost(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, func() bool { return d.lost.Load() > 0 }, coopHung, time.Millisecond,
+		"no renewal found the claim gone")
 }
 
 // hold stops new renewals from starting and waits out the one in flight, if any.
@@ -295,7 +312,7 @@ func (cd *coopDispatch) wait(t *testing.T) {
 	select {
 	case <-cd.done:
 		require.NoError(t, cd.err)
-	case <-time.After(coopSlack):
+	case <-time.After(coopHung):
 		t.Fatal("the dispatch did not return after the worker was let go")
 	}
 }
@@ -337,6 +354,16 @@ func startCoopAttempt(
 	a.dispatch = dispatchOne(t, r, a.driver, w.letGo)
 	w.waitEntered(t)
 	return a
+}
+
+// cancelJob cancels the attempt's job while no renewal is in flight, so the next
+// one finds the claim gone, and returns how many renewals ran before the cancel.
+func (a *coopAttempt) cancelJob(t *testing.T) int64 {
+	t.Helper()
+	a.driver.hold()
+	defer a.driver.resume()
+	require.NoError(t, CancelJob(context.Background(), a.db, a.jobID))
+	return a.driver.renewals.Load()
 }
 
 // finish lets the worker return and waits for its attempt to finalize.
@@ -382,17 +409,15 @@ func cooperativeCancelSuite(t *testing.T, open dbOpener) {
 
 	t.Run("a worker that stops is recorded as cancelled", func(t *testing.T) {
 		t.Parallel()
-		ctx := context.Background()
 		w := newCoopWorker[coopArgs]("test.coop")
 		a := startCoopAttempt(t, open(t), true, w, InsertOpts{})
 
-		require.NoError(t, CancelJob(ctx, a.db, a.jobID))
-		afterCancel := a.driver.renewals.Load()
-		w.waitContextDone(t, coopHeartbeat+coopSlack, "the worker's context must end within one heartbeat of the cancel")
+		beforeCancel := a.cancelJob(t)
+		w.waitContextDone(t, "the worker's context must end within one heartbeat of the cancel")
 
 		require.ErrorIs(t, w.contextCause(), ErrJobCancelled, "context.Cause names the cancel")
 		atDone := a.driver.renewals.Load()
-		assert.LessOrEqual(t, atDone-afterCancel, int64(1),
+		assert.EqualValues(t, 1, atDone-beforeCancel,
 			"the first renewal after the cancel found the claim gone, so the cancel landed within one heartbeat")
 		assert.EqualValues(t, 1, a.probe.reads.Load(), "one read of the job's state")
 		finalizedAt := jobRowByID(t, a.db, a.jobID).FinalizedAt
@@ -436,18 +461,16 @@ func cooperativeCancelSuite(t *testing.T, open dbOpener) {
 
 	t.Run("a failed state read is retried at the next heartbeat", func(t *testing.T) {
 		t.Parallel()
-		ctx := context.Background()
 		w := newCoopWorker[coopArgs]("test.coop")
 		a := startCoopAttempt(t, open(t), true, w, InsertOpts{})
 		a.probe.failNext.Store(2)
 
-		require.NoError(t, CancelJob(ctx, a.db, a.jobID))
-		afterCancel := a.driver.renewals.Load()
-		w.waitContextDone(t, 3*coopHeartbeat+coopSlack, "a failed read must not lose the cancel")
+		beforeCancel := a.cancelJob(t)
+		w.waitContextDone(t, "a failed read must not lose the cancel")
 
 		require.ErrorIs(t, w.contextCause(), ErrJobCancelled)
 		assert.EqualValues(t, 3, a.probe.reads.Load(), "two failed reads, then the one that answered")
-		assert.LessOrEqual(t, a.driver.renewals.Load()-afterCancel, int64(1),
+		assert.EqualValues(t, 1, a.driver.renewals.Load()-beforeCancel,
 			"the heartbeat retried the read, not the renewal")
 		warns := a.logged(logStateReadFailed)
 		require.Len(t, warns, 1, "a streak of failed reads warns once")
@@ -461,13 +484,13 @@ func cooperativeCancelSuite(t *testing.T, open dbOpener) {
 
 	t.Run("a worker that finishes anyway keeps its success", func(t *testing.T) {
 		t.Parallel()
-		ctx := context.Background()
 		w := newCoopWorker[coopArgs]("test.coop")
 		w.finishAnyway = true
 		a := startCoopAttempt(t, open(t), true, w, InsertOpts{})
 
-		require.NoError(t, CancelJob(ctx, a.db, a.jobID))
-		w.waitContextDone(t, coopHeartbeat+coopSlack, "the worker's context must end within one heartbeat of the cancel")
+		beforeCancel := a.cancelJob(t)
+		w.waitContextDone(t, "the worker's context must end once the job is cancelled")
+		assert.EqualValues(t, 1, a.driver.renewals.Load()-beforeCancel, "within one heartbeat of the cancel")
 		require.ErrorIs(t, w.contextCause(), ErrJobCancelled)
 		a.finish(t)
 
@@ -558,7 +581,7 @@ func reclaimNeverCancelsSuite(t *testing.T, open dbOpener) {
 			a.driver.resume()
 
 			require.Eventually(t, func() bool { return a.probe.reads.Load() >= 1 },
-				coopSlack, time.Millisecond, "the heartbeat reads the job's state once its claim is lost")
+				coopHung, time.Millisecond, "the heartbeat reads the job's state once its claim is lost")
 			renewals := a.driver.renewals.Load()
 			w.assertContextAlive(t, 10*coopHeartbeat, "a lost claim that is not a cancel must not stop the worker")
 			assert.Equal(t, renewals, a.driver.renewals.Load(), "renewal stopped with the lost claim")
@@ -593,17 +616,13 @@ func TestAReclaimNeverCancelsTheWorker(t *testing.T) {
 // recorded superseded.
 func withoutCooperativeCancelSuite(t *testing.T, db Executor) {
 	t.Helper()
-	ctx := context.Background()
 	w := newCoopWorker[coopArgs]("test.coop")
 	a := startCoopAttempt(t, db, false, w, InsertOpts{})
 
-	require.NoError(t, CancelJob(ctx, a.db, a.jobID))
+	beforeCancel := a.cancelJob(t)
+	a.driver.waitLost(t)
 	w.assertContextAlive(t, 10*coopHeartbeat, "without the opt-in a cancel never stops the worker")
-	require.Eventually(t, func() bool {
-		before := a.driver.renewals.Load()
-		time.Sleep(3 * coopHeartbeat)
-		return a.driver.renewals.Load() == before
-	}, coopSlack, time.Millisecond, "renewal stops once the claim is lost")
+	assert.EqualValues(t, 1, a.driver.renewals.Load()-beforeCancel, "renewal stops once the claim is lost")
 	assert.Zero(t, a.probe.reads.Load(), "nothing reads the job's state")
 
 	a.finish(t)
@@ -689,15 +708,15 @@ func cancelWaitingSuite(t *testing.T, open dbOpener) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			ctx := context.Background()
 			w := newCoopWorker[coopArgs]("test.coop")
 			a := startCoopAttempt(t, open(t), cooperative, w, InsertOpts{})
 
-			require.NoError(t, CancelJob(ctx, a.db, a.jobID))
+			a.cancelJob(t)
 			assertCancelWaiting(t, a.db, a.jobID, true)
 			if cooperative {
-				w.waitContextDone(t, coopHeartbeat+coopSlack, "the cooperative cancel reaches the worker")
+				w.waitContextDone(t, "the cooperative cancel reaches the worker")
 			} else {
+				a.driver.waitLost(t)
 				w.assertContextAlive(t, 3*coopHeartbeat, "without the opt-in the worker runs on")
 			}
 			assertCancelWaiting(t, a.db, a.jobID, true)
@@ -743,7 +762,7 @@ func cooperativeCancelBarrierSuite(t *testing.T, db Executor) {
 	require.NoError(t, CancelJob(ctx, db, running[0]))
 	assertBarrierContinuations(t, db, parentID, 1)
 
-	w.waitContextDone(t, coopHeartbeat+coopSlack, "the cancelled child's worker is asked to stop")
+	w.waitContextDone(t, "the cancelled child's worker is asked to stop")
 	require.ErrorIs(t, w.contextCause(), ErrJobCancelled)
 	w.letGo()
 	cd.wait(t)
