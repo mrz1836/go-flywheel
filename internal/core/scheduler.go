@@ -166,7 +166,9 @@ type SchedulerConfig struct {
 	// hour.
 	RetentionInterval time.Duration
 	// RetentionBatchSize is the number of jobs the retention sweep deletes per
-	// transaction. Zero selects the documented default; it is never unbounded.
+	// transaction: zero or negative selects 1,000, and above 5,000 reads 5,000. So
+	// a pass RetentionMaxBatches limits deletes at most 5,000 jobs for each batch
+	// it is allowed, whatever is set here.
 	RetentionBatchSize int
 	// RetentionMaxBatches, when positive, caps how many batches one retention
 	// pass runs, bounding the work a single scheduled prune performs. Zero runs
