@@ -79,6 +79,7 @@ whatever the retry settings, before it is discarded.
 
 **Recovering discarded jobs.** Once every runner registers the kind, replay them:
 
+<!-- snippet:replay-new-kind -->
 ```go
 res, err := flywheel.Replay(ctx, db, flywheel.ReplayOpts{
     Kinds:       []string{"new_kind"},
@@ -150,11 +151,14 @@ validates, fills the fields the call leaves zero from the kind's `Defaults`, and
 Client you pass, so the Client's own options, its `InsertHook` among them, apply as on any insert. A
 refused call writes nothing.
 
+<!-- snippet:validated-enqueue -->
 ```go
 id, err := reg.Enqueue(ctx, client, kind, args, flywheel.InsertOpts{Priority: 5})
 switch {
-case errors.Is(err, flywheel.ErrUnknownKind): // no such kind
-case errors.Is(err, flywheel.ErrValidation):  // the args are refused; the error says why
+case errors.Is(err, flywheel.ErrUnknownKind):
+    return "", fmt.Errorf("no such kind: %w", err)
+case errors.Is(err, flywheel.ErrValidation): // the args are refused; the error says why
+    return "", err
 }
 ```
 
@@ -168,6 +172,7 @@ fill each field a call leaves zero, a caller's value always wins, and a barrier'
 no worker is registered. A node calls `PublishKinds` at startup, and any process reads the catalog back
 with `ListKinds`, or `flywheel kinds` from a shell:
 
+<!-- snippet:publish-kinds -->
 ```go
 // In the process that registers the workers, after Register:
 if err := flywheel.PublishKinds(ctx, db, reg); err != nil {
@@ -178,10 +183,10 @@ if err := flywheel.PublishKinds(ctx, db, reg); err != nil {
 kinds, err := flywheel.ListKinds(ctx, db) // []flywheel.KindRecord, sorted by kind
 ```
 
-A `KindRecord` is the kind's `KindInfo`, its last publisher (`PublishKindsOpts.Publisher`, else the
-process's `host:pid`), and when it was first and last published. A publish upserts and never deletes: a
-kind a release stops registering stays listed with an old `PublishedAt`, and a kind's first publish time
-never moves. The catalog is the `job_kinds` table, which nothing else reads, so a Runner, a Scheduler,
+A `KindRecord` is the kind's `KindInfo`, its last publisher (the `PublishKindsOpts.Publisher` given to
+`PublishKindsWithOptions`, else the process's `host:pid`), and when it was first and last published. A publish upserts
+and never deletes: a kind a release stops registering stays listed with an old `PublishedAt`, and a kind's first
+publish time never moves. The catalog is the `job_kinds` table, which nothing else reads, so a Runner, a Scheduler,
 and a Node start without it; [the upgrade](../INTEGRATING.md#upgrading-an-existing-database) adds it.
 
 <br>
@@ -213,14 +218,17 @@ then stand in whole: they are never merged with the call's.
 | A Client built with `NewClient`, and `flywheel enqueue` | no |
 | A custom `Driver` that does not finalize through a built-in one | no |
 
+<!-- snippet:client-defaults -->
 ```go
 client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Registry: reg})
 
 // Lands on "mail" with 4 attempts and a 30-second timeout.
-_, err := flywheel.Insert(ctx, client, WelcomeMail{UserID: id}, flywheel.InsertOpts{})
+if _, err := flywheel.Insert(ctx, client, WelcomeMail{UserID: id}, flywheel.InsertOpts{}); err != nil {
+    return err
+}
 
 // The caller's queue wins; the attempts and the timeout still come from Defaults.
-_, err = flywheel.Insert(ctx, client, WelcomeMail{UserID: id}, flywheel.InsertOpts{Queue: "urgent"})
+_, err := flywheel.Insert(ctx, client, WelcomeMail{UserID: id}, flywheel.InsertOpts{Queue: "urgent"})
 ```
 
 **Follow-ups and barrier continuations take the Runner's registry.** A follow-up's empty queue,
@@ -232,11 +240,11 @@ timeout, and tags take the kind's default. All of it is stored with the barrier,
 cancel, and the sweep's discard enqueue the same continuation. A continuation kind without `Defaults`
 inherits the spawning job's routing, with 25 attempts, no timeout, and no tags.
 
-**A timeout from `Defaults` is stored on the job**, like `InsertOpts.Timeout`, so it overrides the
-worker's `Timeouter`. Since a zero field means "unset", a call cannot ask for the any-class wildcard on
-a kind whose `Defaults` name an `ExecutorClass`, or for no tags on a kind whose `Defaults` name some.
-The kind's tags meet the same limits as `InsertOpts.Tags` (see
-[Tags, metadata, and who enqueued a job](enqueueing.md#tags-metadata-and-who-enqueued-a-job)), checked at each insert, so a tag the limits refuse fails every insert of the kind.
+**A timeout from `Defaults` is stored on the job**, like `InsertOpts.Timeout`, so it overrides the worker's
+`Timeouter`. Since a zero field means "unset", a call cannot ask for the any-class wildcard on a kind whose `Defaults`
+name an `ExecutorClass`, or for no tags on a kind whose `Defaults` name some. The kind's tags meet the same limits as
+`InsertOpts.Tags` (see [Tags, metadata, and who enqueued a job](enqueueing.md#tags-metadata-and-who-enqueued-a-job)),
+checked at each insert, so a tag the limits refuse fails every insert of the kind.
 
 <br>
 
