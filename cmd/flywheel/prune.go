@@ -32,7 +32,10 @@ func newPruneCmd(configPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "prune",
 		Short: "Delete finished jobs (and their runs) older than a cutoff",
-		Args:  cobra.NoArgs,
+		Long: "Delete finished jobs (and their runs) older than a cutoff.\n\n" +
+			"On SQLite it first rewrites in UTC any time an earlier release stored in another zone, so the\n" +
+			"cutoff is exact: stop that release's processes first, since they would misread the rewritten times.",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			age, err := parseHumanDuration(olderThan)
 			if err != nil {
@@ -49,6 +52,11 @@ func newPruneCmd(configPath *string) *cobra.Command {
 			}
 			defer db.close()
 
+			// On SQLite a time an earlier release stored in another zone compares
+			// hours off, and would delete a job younger than asked.
+			if _, err := flywheel.NormalizeRunTimestamps(cmd.Context(), db.ex); err != nil {
+				return err
+			}
 			now, err := databaseNow(cmd.Context(), db.ex)
 			if err != nil {
 				return err
