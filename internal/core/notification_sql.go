@@ -9,9 +9,8 @@ import (
 )
 
 // WaitForNotification implements NotificationWaiter for a connection of the
-// pgx database/sql driver (github.com/jackc/pgx/v5/stdlib), the driver GORM's
-// PostgreSQL dialector opens. Any other driver returns an error that satisfies
-// errors.Is(err, errors.ErrUnsupported).
+// pgx database/sql driver (github.com/jackc/pgx/v5/stdlib). Any other
+// driver returns an error that satisfies errors.Is(err, errors.ErrUnsupported).
 //
 // Each wait reaches the driver's connection through (*sql.Conn).Raw, which
 // holds the connection for as long as its function runs, so the wait takes it

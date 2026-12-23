@@ -124,9 +124,9 @@ var scheduleColumns = []SchemaDrift{
 }
 
 // installFrozenTables runs the statements of testdata/schema_<name>_<dialect>.sql
-// on db, one per call: the tables an older release built, as GORM's AutoMigrate
-// emitted them, captured once and frozen so no test needs AutoMigrate to build
-// them again. Each file's header says what produced it.
+// on db, one per call: the tables an older release built, as it sent them,
+// captured once and frozen, since nothing in the module builds them any more.
+// Each file's header says where it came from.
 func installFrozenTables(t *testing.T, db Executor, name string) {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("testdata", "schema_"+name+"_"+string(dialectOf(db))+".sql"))

@@ -843,8 +843,9 @@ func runtimeIndexes() []Index {
 			// The key is (state) alone rather than (state, queue): only a health
 			// sample scoped to chosen queues filters by queue, and a second column
 			// would widen the index for every reader to serve that one. The
-			// deleted_at IS NULL predicate matches GORM's soft-delete scope, which
-			// is what makes the index usable for these reads at all.
+			// deleted_at IS NULL predicate matches the soft-delete filter every
+			// one of these reads spells, which is what makes the index usable for
+			// them at all.
 			//
 			// Overview's optional kind filter is not served — that would need
 			// (kind, state) — and it is not meant to be. It is an inspection query a

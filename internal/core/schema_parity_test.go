@@ -9,9 +9,7 @@ import (
 )
 
 // parityFixtures are schemas of every age, each with what InspectSchema reports
-// on it: the gaps the earlier implementation, which parsed the row structs with
-// GORM, reported on the same fixture, in the same order. Reading the catalog
-// instead changed none of them.
+// on it: every gap, in the order the schema files create the tables and columns.
 //
 //nolint:gochecknoglobals // shared fixture
 var parityFixtures = []struct {

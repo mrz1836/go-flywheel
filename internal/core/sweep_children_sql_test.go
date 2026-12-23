@@ -183,8 +183,8 @@ func storedRunLog(t *testing.T, db Executor, runID string) []jobRunLogRow {
 
 // sweepChildrenSuite pins what the sweep, the follow-ups and barriers, the
 // single-row child insert and the run-log flush do with the rows, on db's
-// dialect: the implicit behaviors GORM added to them (the soft-delete filter,
-// the barrier clear's updated_at, the child row's defaults) included.
+// dialect: the soft-delete filter, the barrier clear's updated_at and the child
+// row's defaults included, since no caller asks for those by name.
 //
 //nolint:maintidx // one subtest per behavior, each short
 func sweepChildrenSuite(t *testing.T, open dbOpener) {

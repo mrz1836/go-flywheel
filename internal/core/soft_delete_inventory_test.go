@@ -29,9 +29,8 @@ type softDeleteHandling struct {
 // softDeleteInventory lists every SQL string literal in this package that
 // names the jobs table, and every builder call that targets it by name
 // (Table("jobs …")), keyed by file and declaration, with an ordinal when one
-// declaration has several. GORM scopes a statement built on Model(&jobRow{}) to
-// deleted_at IS NULL by itself; a literal gets no such scope, so each one is
-// listed here with the decision behind it.
+// declaration has several. Nothing adds deleted_at IS NULL to a literal that
+// leaves it out, so each one is listed here with the decision behind it.
 func softDeleteInventory() map[string]softDeleteHandling {
 	return map[string]softDeleteHandling{
 		"bulk.go bulkRun.countSelection": {filters: true},
@@ -266,9 +265,8 @@ func stringLiteral(n ast.Node) (string, bool) {
 }
 
 // TestSoftDeleteInventory holds every SQL literal that names the jobs table to
-// a written decision about soft-deleted jobs. A statement GORM builds on the
-// row model gets deleted_at IS NULL for free; plain SQL gets nothing for free,
-// so a forgotten predicate would silently put soft-deleted jobs back into a
+// a written decision about soft-deleted jobs. Plain SQL gets no
+// filter it does not spell, so a forgotten predicate would silently put soft-deleted jobs back into a
 // claim, a count or a page. A new literal fails here until it is listed with
 // its decision, and a listed "filters" entry fails if its declaration stops
 // spelling the predicate.

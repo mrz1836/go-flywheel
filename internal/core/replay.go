@@ -525,7 +525,7 @@ func replayBatch(
 // SELECT, SQLite evaluates the select list for every row that enters its top-N
 // sorter, and when the scan visits rows out of id order that is most of the rows
 // left in the cohort, on every batch. The inner read takes live jobs only; the
-// derived table, as GORM's builder left it, has no scope of its own.
+// derived table holds only what it read, so it needs no filter of its own.
 func readReplayBatch(
 	ctx context.Context, ex Executor, scope replayScope, stateStrs []string, opts ReplayOpts, cursor string,
 	batchSize int,

@@ -105,8 +105,7 @@ func ExampleNewClientWithOptions() {
 // ExampleAlreadyEnqueuedError finds the job an insert collided with: a second
 // insert under the same UniqueActiveKey collides, and the error names the job
 // holding the key, so the caller can join that job instead of dropping the
-// request. (The silent logger keeps GORM's duplicate-key log line out of the
-// example's output.)
+// request.
 func ExampleAlreadyEnqueuedError() {
 	sqlDB, _ := sql.Open("sqlite", "file:example-already-enqueued?mode=memory&cache=shared")
 	db := flywheel.WrapSQL(sqlDB)

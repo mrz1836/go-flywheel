@@ -91,8 +91,7 @@ type BatchOpts struct {
 	// shape.
 	ChunkSize int
 	// Exec, when set, writes every chunk through the caller's executor — a pgx or
-	// database/sql transaction or pool, adapted by pgxexec.Wrap or WrapSQL. A GORM
-	// caller wraps its transaction's connection: WrapSQL(tx.Statement.ConnPool).
+	// database/sql transaction or pool, adapted by pgxexec.Wrap or WrapSQL.
 	//
 	// On a transaction (outbox), every chunk runs on it and the batch opens no
 	// transaction of its own, so the caller's commit is the only durability

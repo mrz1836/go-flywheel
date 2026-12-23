@@ -62,10 +62,10 @@ func TestExecutorConformanceFlywheeltest(t *testing.T) {
 	executortest.Run(t, executorFactory(sqliteExecutor))
 }
 
-// TestPackageImportsNoDriverOrGORM holds the suite to its promise: a test that
+// TestPackageImportsOnlyItsAllowlist holds the suite to its promise: a test that
 // runs it links nothing beyond the standard library, the flywheel package and
 // testify through the suite's own imports.
-func TestPackageImportsNoDriverOrGORM(t *testing.T) {
+func TestPackageImportsOnlyItsAllowlist(t *testing.T) {
 	t.Parallel()
 	allowed := map[string]bool{
 		"github.com/mrz1836/go-flywheel":      true,

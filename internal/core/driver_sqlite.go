@@ -196,7 +196,7 @@ func (d *sqliteDriver) reclaimExpired(
 
 // expiredLeasesSQL reads up to a limit of the oldest leases that expired before
 // $2, of jobs that are not soft-deleted. The running state is bound as $1, and
-// the limit is written into the text (%d), as GORM built the statement.
+// the limit, the runtime's own number, is written into the text (%d).
 const expiredLeasesSQL = `SELECT id, kind, queue, attempt, max_attempts, parent_job_id, leased_until FROM jobs ` +
 	`WHERE state = $1 AND leased_until < $2 AND deleted_at IS NULL ORDER BY leased_until LIMIT %d`
 
@@ -328,8 +328,8 @@ func (d *sqliteDriver) Dequeue(
 //	ORDER BY priority, scheduled_at LIMIT <limit>
 //
 // The claimable states and the class pair (the runner's class, and the empty
-// class a job any class may run carries) are bound, and the limit is written
-// into the text, as GORM built the statement.
+// class a job any class may run carries) are bound, and the limit, the
+// runtime's own number, is written into the text.
 func selectClaimable(
 	ctx context.Context, ex Executor, queues []string, class ExecutorClass, claimAny bool, limit int, now time.Time,
 ) ([]jobRow, error) {

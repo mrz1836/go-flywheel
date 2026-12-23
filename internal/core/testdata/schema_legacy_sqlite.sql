@@ -1,7 +1,6 @@
 -- The tables a release before the stats tables installed, frozen: the CREATE TABLE
--- statements GORM's AutoMigrate (gorm.io/gorm v1.31.2, github.com/glebarez/sqlite
--- v1.11.0) emitted for jobRow, legacyJobRunRow, legacyJobPeriodicRow,
--- legacyLimiterBucketRow and limiterHoldRow at commit e36594b, one per line,
+-- statements captured at commit e36594b for jobs, job_runs, job_periodics,
+-- limiter_buckets and limiter_holds as that release sent them, one per line,
 -- unedited: SQLite stores each table's text as written. installLegacySchema loads
 -- them; its indexes come from IndexSet.
 

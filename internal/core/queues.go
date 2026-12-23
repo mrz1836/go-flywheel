@@ -261,7 +261,7 @@ func ListQueues(ctx context.Context, db Executor) ([]QueueInfo, error) {
 // The statements on job_queues. The table has no soft delete.
 const (
 	// insertQueueRowSQL creates a queue's row unless it has one, with the
-	// values GORM's Create wrote for a new row: no pause, no cap, the actor
+	// values of a queue nobody has touched: no pause, no cap, the actor
 	// columns empty, and updated_at the second %s: now, as dbClock writes it.
 	insertQueueRowSQL = `INSERT INTO job_queues (queue, paused_at, paused_by_type, paused_by_id, paused_reason, ` +
 		`updated_at, max_concurrency) VALUES (%s, NULL, '', '', '', %s, NULL) ON CONFLICT (queue) DO NOTHING`
