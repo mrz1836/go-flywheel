@@ -162,8 +162,31 @@ func writeCases() []writeCase {
 				id := w.discarded(1, flywheel.InsertOpts{})[0]
 				return "/v1/jobs/" + id, `{"reason":"cleanup"}`, func(t *testing.T, rec *httptest.ResponseRecorder) {
 					noContent(t, rec)
-					assert.Empty(t, w.state(id), "the job is gone")
+					assert.Empty(t, w.state(id), "the job is not found")
 					assert.Equal(t, flywheel.AuditDeleted, w.lastAudit(id).Action, "its history stays")
+				}
+			},
+		},
+		{
+			name: "restore", method: http.MethodPost, status: 204, audits: 1, repeat: 204,
+			setup: func(w *world) (string, string, func(*testing.T, *httptest.ResponseRecorder)) {
+				id := w.discarded(1, flywheel.InsertOpts{})[0]
+				require.NoError(w.t, flywheel.DeleteJob(context.Background(), w.db, id))
+				return "/v1/jobs/" + id + "/restore", `{"reason":"the wrong job"}`, func(t *testing.T, rec *httptest.ResponseRecorder) {
+					noContent(t, rec)
+					states(t, w, flywheel.StateDiscarded, id)
+					assert.Equal(t, flywheel.AuditRestored, w.lastAudit(id).Action)
+				}
+			},
+		},
+		{
+			name: "purge", method: http.MethodPost, status: 204, audits: 1, repeat: 404,
+			setup: func(w *world) (string, string, func(*testing.T, *httptest.ResponseRecorder)) {
+				id := w.discarded(1, flywheel.InsertOpts{})[0]
+				return "/v1/jobs/" + id + "/purge", `{"reason":"an erasure request"}`, func(t *testing.T, rec *httptest.ResponseRecorder) {
+					noContent(t, rec)
+					assert.Equal(t, flywheel.AuditPurged, w.lastAudit(id).Action, "its history stays")
+					require.ErrorIs(t, flywheel.RestoreJob(context.Background(), w.db, id), flywheel.ErrJobNotFound)
 				}
 			},
 		},
@@ -538,7 +561,7 @@ func runWriteRoutes(t *testing.T, newWorld func(t *testing.T) *world, parallel b
 	for _, rt := range writeRoutes() {
 		want = append(want, rt.method+" "+rt.path)
 	}
-	require.Len(t, want, 36, "the write routes")
+	require.Len(t, want, 38, "the write routes")
 	var got []string
 	for k := range covered {
 		got = append(got, k)
@@ -829,6 +852,7 @@ func TestWriteBodiesAreStrict(t *testing.T) {
 		{http.MethodPost, jobs + "/cancel", `{"reason":"r","why":"x"}`, "why"},
 		{http.MethodPost, jobs + "/retry", `{"reason":"r","allow_running":true}`, "allow_running"},
 		{http.MethodPost, "/v1/bulk/cancel", `{"reason":"r","query":{"kind":"email.send"}}`, "query.kind"},
+		{http.MethodPost, "/v1/bulk/retry", `{"reason":"r","query":{"deleted":true}}`, "query.deleted"},
 		{http.MethodPost, "/v1/bulk/retry", `{"reason":"r","retry":{"force":true,"allow_running":true}}`, "retry.allow_running"},
 		{http.MethodPost, jobs + "/cancel", `{"reason":"r"} {"reason":"again"}`, "body"},
 		{http.MethodPost, jobs + "/cancel", `{"reason":"r"}x`, "body"},

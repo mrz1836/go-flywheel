@@ -62,6 +62,10 @@ const (
 	// ActionJobsRead reads jobs: the filtered list, counts, one job, its
 	// children, its tree and its progress.
 	ActionJobsRead Action = "jobs.read"
+	// ActionDeletedJobsRead reads the deleted jobs, listed or counted, until
+	// they are restored or removed for good (GET /v1/deleted-jobs and
+	// /v1/deleted-jobs/count).
+	ActionDeletedJobsRead Action = "deleted_jobs.read"
 	// ActionRunsRead reads attempts and the activity views: a job's runs, what
 	// is running, what just finished or failed, the slowest runs, and the
 	// finish feed.
@@ -116,9 +120,15 @@ const (
 	// ActionJobsReprioritize gives one waiting job another priority (PUT
 	// /v1/jobs/{id}/priority).
 	ActionJobsReprioritize Action = "jobs.reprioritize"
-	// ActionJobsDelete deletes one finished job, with its runs (DELETE
-	// /v1/jobs/{id}).
+	// ActionJobsDelete deletes one finished job, which a restore undoes
+	// (DELETE /v1/jobs/{id}).
 	ActionJobsDelete Action = "jobs.delete"
+	// ActionJobsRestore brings one deleted job back (POST
+	// /v1/jobs/{id}/restore).
+	ActionJobsRestore Action = "jobs.restore"
+	// ActionJobsPurge erases one finished job for good, deleted or not, with its
+	// runs and their log lines (POST /v1/jobs/{id}/purge).
+	ActionJobsPurge Action = "jobs.purge"
 	// ActionChildrenPause pauses a parent's waiting children (POST
 	// /v1/jobs/{id}/children/pause).
 	ActionChildrenPause Action = "children.pause"
@@ -141,8 +151,8 @@ const (
 	ActionBulkCancel Action = "bulk.cancel"
 	// ActionBulkRetry retries every job a filter selects (POST /v1/bulk/retry).
 	ActionBulkRetry Action = "bulk.retry"
-	// ActionBulkDelete deletes every finished job a filter selects (POST
-	// /v1/bulk/delete).
+	// ActionBulkDelete deletes every finished job a filter selects, each of
+	// which a restore undoes (POST /v1/bulk/delete).
 	ActionBulkDelete Action = "bulk.delete"
 	// ActionBulkReschedule moves every waiting job a filter selects to another
 	// time (POST /v1/bulk/reschedule).

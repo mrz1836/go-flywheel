@@ -3359,7 +3359,7 @@
                                 }
                             }
                         },
-                        "description": "Delete every finished job a filter selects."
+                        "description": "Delete every finished job a filter selects; a restore undoes each."
                     },
                     "400": {
                         "content": {
@@ -3404,7 +3404,7 @@
                         "description": "timeout: the call did not finish within the server's timeout."
                     }
                 },
-                "summary": "Delete every finished job a filter selects",
+                "summary": "Delete every finished job a filter selects; a restore undoes each",
                 "tags": [
                     "bulk"
                 ],
@@ -4086,6 +4086,579 @@
                 "x-flywheel-action": "bulk.preview"
             }
         },
+        "/v1/deleted-jobs": {
+            "get": {
+                "description": "Lists the jobs a delete has hidden from every other read, with GET /v1/jobs' filters, sorts and pages, each item with its deleted_at. A deleted job keeps its data, its args included, until it is restored (POST /v1/jobs/{id}/restore), purged (POST /v1/jobs/{id}/purge), or removed by retention, which goes by when the job finished.",
+                "operationId": "queryDeletedJobs",
+                "parameters": [
+                    {
+                        "description": "IDs matches these exact job ids, at most MaxReadLimit of them. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "ids",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "States matches a job in any of these states. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "states",
+                        "schema": {
+                            "items": {
+                                "enum": [
+                                    "available",
+                                    "running",
+                                    "retryable",
+                                    "scheduled",
+                                    "paused",
+                                    "succeeded",
+                                    "cancelled",
+                                    "discarded"
+                                ],
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "Kinds matches a job of any of these kinds. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "kinds",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "Queues matches a job on any of these queues. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "queues",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "Tags matches a job carrying any of these tags. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "tags",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "ParentJobID matches the children of this job.",
+                        "in": "query",
+                        "name": "parent_job_id",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "PriorityMin and PriorityMax bound the job's priority, inclusively; nil leaves that end open.",
+                        "in": "query",
+                        "name": "priority_min",
+                        "schema": {
+                            "type": "integer"
+                        }
+                    },
+                    {
+                        "description": "PriorityMin and PriorityMax bound the job's priority, inclusively; nil leaves that end open.",
+                        "in": "query",
+                        "name": "priority_max",
+                        "schema": {
+                            "type": "integer"
+                        }
+                    },
+                    {
+                        "description": "AttemptMin and AttemptMax bound the job's attempt counter, inclusively; nil leaves that end open.",
+                        "in": "query",
+                        "name": "attempt_min",
+                        "schema": {
+                            "type": "integer"
+                        }
+                    },
+                    {
+                        "description": "AttemptMin and AttemptMax bound the job's attempt counter, inclusively; nil leaves that end open.",
+                        "in": "query",
+                        "name": "attempt_max",
+                        "schema": {
+                            "type": "integer"
+                        }
+                    },
+                    {
+                        "description": "CreatedFrom and CreatedTo bound when the job was inserted, [CreatedFrom, CreatedTo), at millisecond precision. They are applied to the id, whose UUIDv7 prefix is its insert time, so the primary key serves them, and a job inserted under a simulated clock is found where its id puts it. A zero end is open. An RFC 3339 time.",
+                        "in": "query",
+                        "name": "created_from",
+                        "schema": {
+                            "format": "date-time",
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "CreatedFrom and CreatedTo bound when the job was inserted, [CreatedFrom, CreatedTo), at millisecond precision. They are applied to the id, whose UUIDv7 prefix is its insert time, so the primary key serves them, and a job inserted under a simulated clock is found where its id puts it. A zero end is open. An RFC 3339 time.",
+                        "in": "query",
+                        "name": "created_to",
+                        "schema": {
+                            "format": "date-time",
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "ScheduledFrom and ScheduledTo bound scheduled_at, [ScheduledFrom, ScheduledTo). A zero end is open. An RFC 3339 time.",
+                        "in": "query",
+                        "name": "scheduled_from",
+                        "schema": {
+                            "format": "date-time",
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "ScheduledFrom and ScheduledTo bound scheduled_at, [ScheduledFrom, ScheduledTo). A zero end is open. An RFC 3339 time.",
+                        "in": "query",
+                        "name": "scheduled_to",
+                        "schema": {
+                            "format": "date-time",
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "FinalizedFrom and FinalizedTo bound finalized_at, [FinalizedFrom, FinalizedTo); a job with no finalized_at never matches a set bound. A zero end is open. An RFC 3339 time.",
+                        "in": "query",
+                        "name": "finalized_from",
+                        "schema": {
+                            "format": "date-time",
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "FinalizedFrom and FinalizedTo bound finalized_at, [FinalizedFrom, FinalizedTo); a job with no finalized_at never matches a set bound. A zero end is open. An RFC 3339 time.",
+                        "in": "query",
+                        "name": "finalized_to",
+                        "schema": {
+                            "format": "date-time",
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "ArgsContains matches a job whose args contain this JSON object (PostgreSQL's @>). It needs CreatedFrom, and a created window of at most MaxContainmentWindow, CreatedTo zero reading as the context clock's now; on SQLite it returns ErrUnsupportedDialect. A JSON object, URL-encoded.",
+                        "in": "query",
+                        "name": "args_contains",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "MetadataContains matches a job whose metadata contains this JSON object, under ArgsContains' rules. A NULL metadata never matches. A JSON object, URL-encoded.",
+                        "in": "query",
+                        "name": "metadata_contains",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "ErrorClasses matches a job whose latest attempt failed with any of these error classes. A job's latest attempt is the run of the attempt its counter names (jobs.attempt), so a job never claimed, or whose current attempt is still running, matches none of the latest-run filters. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "error_classes",
+                        "schema": {
+                            "items": {
+                                "enum": [
+                                    "transient",
+                                    "permanent",
+                                    "validation",
+                                    "timeout"
+                                ],
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "Fingerprint matches a job whose latest attempt stored this error fingerprint (see ErrorFingerprint): 16 lowercase hex characters. A run written before the runtime stored fingerprints never matches.",
+                        "in": "query",
+                        "name": "fingerprint",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "ErrorContains matches a job whose latest attempt's error message contains this text, in any case; %, _, and \\ in it match only themselves. It needs CreatedFrom, and a created window of at most MaxContainmentWindow, under ArgsContains' rules; on SQLite it returns ErrUnsupportedDialect.",
+                        "in": "query",
+                        "name": "error_contains",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "Sort is the order of the page; empty is JobSortNewest.",
+                        "in": "query",
+                        "name": "sort",
+                        "schema": {
+                            "enum": [
+                                "newest",
+                                "oldest",
+                                "finished",
+                                "scheduled"
+                            ],
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "Cursor is the NextCursor of the previous page; empty reads the first page. It is bound to the sort that issued it.",
+                        "in": "query",
+                        "name": "cursor",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "Limit caps the page: zero or negative selects 50, and a larger value than MaxReadLimit reads MaxReadLimit.",
+                        "in": "query",
+                        "name": "limit",
+                        "schema": {
+                            "type": "integer"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/JobPage"
+                                }
+                            }
+                        },
+                        "description": "List the deleted jobs a filter matches, a page at a time."
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "invalid_request: a parameter or a body field is unknown, repeated, or does not parse, or the call refused a value; field names it when one input is at fault. unsupported_dialect: the database's dialect cannot serve a filter the request uses."
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthenticated"
+                    },
+                    "403": {
+                        "$ref": "#/components/responses/Forbidden"
+                    },
+                    "500": {
+                        "$ref": "#/components/responses/Internal"
+                    },
+                    "504": {
+                        "$ref": "#/components/responses/Timeout"
+                    }
+                },
+                "summary": "List the deleted jobs a filter matches, a page at a time",
+                "tags": [
+                    "deleted_jobs"
+                ],
+                "x-flywheel-action": "deleted_jobs.read"
+            }
+        },
+        "/v1/deleted-jobs/count": {
+            "get": {
+                "description": "Counts the jobs q matches up to DefaultCountCap: it is CountJobsWithOptions with the zero CountOpts.",
+                "operationId": "countDeletedJobs",
+                "parameters": [
+                    {
+                        "description": "IDs matches these exact job ids, at most MaxReadLimit of them. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "ids",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "States matches a job in any of these states. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "states",
+                        "schema": {
+                            "items": {
+                                "enum": [
+                                    "available",
+                                    "running",
+                                    "retryable",
+                                    "scheduled",
+                                    "paused",
+                                    "succeeded",
+                                    "cancelled",
+                                    "discarded"
+                                ],
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "Kinds matches a job of any of these kinds. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "kinds",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "Queues matches a job on any of these queues. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "queues",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "Tags matches a job carrying any of these tags. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "tags",
+                        "schema": {
+                            "items": {
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "ParentJobID matches the children of this job.",
+                        "in": "query",
+                        "name": "parent_job_id",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "PriorityMin and PriorityMax bound the job's priority, inclusively; nil leaves that end open.",
+                        "in": "query",
+                        "name": "priority_min",
+                        "schema": {
+                            "type": "integer"
+                        }
+                    },
+                    {
+                        "description": "PriorityMin and PriorityMax bound the job's priority, inclusively; nil leaves that end open.",
+                        "in": "query",
+                        "name": "priority_max",
+                        "schema": {
+                            "type": "integer"
+                        }
+                    },
+                    {
+                        "description": "AttemptMin and AttemptMax bound the job's attempt counter, inclusively; nil leaves that end open.",
+                        "in": "query",
+                        "name": "attempt_min",
+                        "schema": {
+                            "type": "integer"
+                        }
+                    },
+                    {
+                        "description": "AttemptMin and AttemptMax bound the job's attempt counter, inclusively; nil leaves that end open.",
+                        "in": "query",
+                        "name": "attempt_max",
+                        "schema": {
+                            "type": "integer"
+                        }
+                    },
+                    {
+                        "description": "CreatedFrom and CreatedTo bound when the job was inserted, [CreatedFrom, CreatedTo), at millisecond precision. They are applied to the id, whose UUIDv7 prefix is its insert time, so the primary key serves them, and a job inserted under a simulated clock is found where its id puts it. A zero end is open. An RFC 3339 time.",
+                        "in": "query",
+                        "name": "created_from",
+                        "schema": {
+                            "format": "date-time",
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "CreatedFrom and CreatedTo bound when the job was inserted, [CreatedFrom, CreatedTo), at millisecond precision. They are applied to the id, whose UUIDv7 prefix is its insert time, so the primary key serves them, and a job inserted under a simulated clock is found where its id puts it. A zero end is open. An RFC 3339 time.",
+                        "in": "query",
+                        "name": "created_to",
+                        "schema": {
+                            "format": "date-time",
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "ScheduledFrom and ScheduledTo bound scheduled_at, [ScheduledFrom, ScheduledTo). A zero end is open. An RFC 3339 time.",
+                        "in": "query",
+                        "name": "scheduled_from",
+                        "schema": {
+                            "format": "date-time",
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "ScheduledFrom and ScheduledTo bound scheduled_at, [ScheduledFrom, ScheduledTo). A zero end is open. An RFC 3339 time.",
+                        "in": "query",
+                        "name": "scheduled_to",
+                        "schema": {
+                            "format": "date-time",
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "FinalizedFrom and FinalizedTo bound finalized_at, [FinalizedFrom, FinalizedTo); a job with no finalized_at never matches a set bound. A zero end is open. An RFC 3339 time.",
+                        "in": "query",
+                        "name": "finalized_from",
+                        "schema": {
+                            "format": "date-time",
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "FinalizedFrom and FinalizedTo bound finalized_at, [FinalizedFrom, FinalizedTo); a job with no finalized_at never matches a set bound. A zero end is open. An RFC 3339 time.",
+                        "in": "query",
+                        "name": "finalized_to",
+                        "schema": {
+                            "format": "date-time",
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "ArgsContains matches a job whose args contain this JSON object (PostgreSQL's @>). It needs CreatedFrom, and a created window of at most MaxContainmentWindow, CreatedTo zero reading as the context clock's now; on SQLite it returns ErrUnsupportedDialect. A JSON object, URL-encoded.",
+                        "in": "query",
+                        "name": "args_contains",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "MetadataContains matches a job whose metadata contains this JSON object, under ArgsContains' rules. A NULL metadata never matches. A JSON object, URL-encoded.",
+                        "in": "query",
+                        "name": "metadata_contains",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "ErrorClasses matches a job whose latest attempt failed with any of these error classes. A job's latest attempt is the run of the attempt its counter names (jobs.attempt), so a job never claimed, or whose current attempt is still running, matches none of the latest-run filters. Repeat the parameter, one value each.",
+                        "explode": true,
+                        "in": "query",
+                        "name": "error_classes",
+                        "schema": {
+                            "items": {
+                                "enum": [
+                                    "transient",
+                                    "permanent",
+                                    "validation",
+                                    "timeout"
+                                ],
+                                "type": "string"
+                            },
+                            "type": "array"
+                        },
+                        "style": "form"
+                    },
+                    {
+                        "description": "Fingerprint matches a job whose latest attempt stored this error fingerprint (see ErrorFingerprint): 16 lowercase hex characters. A run written before the runtime stored fingerprints never matches.",
+                        "in": "query",
+                        "name": "fingerprint",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "ErrorContains matches a job whose latest attempt's error message contains this text, in any case; %, _, and \\ in it match only themselves. It needs CreatedFrom, and a created window of at most MaxContainmentWindow, under ArgsContains' rules; on SQLite it returns ErrUnsupportedDialect.",
+                        "in": "query",
+                        "name": "error_contains",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "description": "Cap is how far the count is exact. Zero or negative selects DefaultCountCap; a value above MaxCountCap counts to MaxCountCap.",
+                        "in": "query",
+                        "name": "cap",
+                        "schema": {
+                            "format": "int64",
+                            "type": "integer"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/JobCount"
+                                }
+                            }
+                        },
+                        "description": "Count the deleted jobs a filter matches, exactly up to a cap."
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "invalid_request: a parameter or a body field is unknown, repeated, or does not parse, or the call refused a value; field names it when one input is at fault. unsupported_dialect: the database's dialect cannot serve a filter the request uses."
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthenticated"
+                    },
+                    "403": {
+                        "$ref": "#/components/responses/Forbidden"
+                    },
+                    "500": {
+                        "$ref": "#/components/responses/Internal"
+                    },
+                    "504": {
+                        "$ref": "#/components/responses/Timeout"
+                    }
+                },
+                "summary": "Count the deleted jobs a filter matches, exactly up to a cap",
+                "tags": [
+                    "deleted_jobs"
+                ],
+                "x-flywheel-action": "deleted_jobs.read"
+            }
+        },
         "/v1/jobs": {
             "get": {
                 "description": "Lists the jobs q matches, one page at a time, reading through db as given, with no transaction of its own. It is the read behind a filtered job list: every field of q narrows the match, a field's values widen it, and soft-deleted jobs match only with Deleted set, which lists them alone. Each item carries the job's view, its metadata, and its current attempt's run in summary; no statement it runs loads args.",
@@ -4734,7 +5307,7 @@
                 },
                 "responses": {
                     "204": {
-                        "description": "Delete one finished job, with its runs."
+                        "description": "Delete one finished job, which a restore undoes."
                     },
                     "400": {
                         "content": {
@@ -4770,7 +5343,7 @@
                                 }
                             }
                         },
-                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted."
+                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted or purged."
                     },
                     "413": {
                         "$ref": "#/components/responses/BodyTooLarge"
@@ -4799,7 +5372,7 @@
                         "description": "timeout: the call did not finish within the server's timeout."
                     }
                 },
-                "summary": "Delete one finished job, with its runs",
+                "summary": "Delete one finished job, which a restore undoes",
                 "tags": [
                     "jobs"
                 ],
@@ -5768,6 +6341,105 @@
                 "x-flywheel-action": "jobs.read"
             }
         },
+        "/v1/jobs/{id}/purge": {
+            "post": {
+                "description": "Removes one finished job — succeeded, cancelled, or discarded — from the database at once, soft-deleted or not, with everything the runtime stored for it: its args, its runs with their outputs and errors, their captured log lines, and their finish-log entries, in the order DeleteFinishedJobs deletes them. It is how to erase a job's data on purpose, and it cannot be undone.",
+                "operationId": "purgeJob",
+                "parameters": [
+                    {
+                        "description": "The job's id.",
+                        "in": "path",
+                        "name": "id",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/ReasonRequest"
+                            }
+                        }
+                    },
+                    "description": "A JSON object; an empty body reads as {}."
+                },
+                "responses": {
+                    "204": {
+                        "description": "Erase one finished job and its runs for good."
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "invalid_request: a parameter or a body field is unknown, repeated, or does not parse, or the call refused a value; field names it when one input is at fault."
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthenticated"
+                    },
+                    "403": {
+                        "$ref": "#/components/responses/WriteForbidden"
+                    },
+                    "404": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "job_not_found: no job has this id."
+                    },
+                    "409": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "job_running: the job is running, and this control leaves a running job alone. job_not_terminal: the job has not finished, and only a finished job is deleted or purged."
+                    },
+                    "413": {
+                        "$ref": "#/components/responses/BodyTooLarge"
+                    },
+                    "415": {
+                        "$ref": "#/components/responses/UnsupportedMediaType"
+                    },
+                    "500": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "internal: the read failed on the server; the host's error report has why. audit_hook_failed: the server's audit hook failed, so the write rolled back; the host's error report has why."
+                    },
+                    "504": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "timeout: the call did not finish within the server's timeout."
+                    }
+                },
+                "summary": "Erase one finished job and its runs for good",
+                "tags": [
+                    "jobs"
+                ],
+                "x-flywheel-action": "jobs.purge"
+            }
+        },
         "/v1/jobs/{id}/reschedule": {
             "post": {
                 "description": "Moves a waiting job — available, retryable, scheduled, or paused — to another time, keeping its state: it sets scheduled_at to at, as given (as InsertOpts.ScheduleAt is), and updated_at. A time in the past makes an available job claimable at once; a paused job stays paused until ResumeJob. A zero at is refused with a *ValidationError naming \"at\".",
@@ -5865,6 +6537,95 @@
                     "jobs"
                 ],
                 "x-flywheel-action": "jobs.reschedule"
+            }
+        },
+        "/v1/jobs/{id}/restore": {
+            "post": {
+                "description": "Brings a soft-deleted job back, undoing DeleteJob or a BulkJobs delete: it clears deleted_at, and the job is read, counted and controlled again, in the state it was deleted in, with its args, runs and history.",
+                "operationId": "restoreJob",
+                "parameters": [
+                    {
+                        "description": "The job's id.",
+                        "in": "path",
+                        "name": "id",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/ReasonRequest"
+                            }
+                        }
+                    },
+                    "description": "A JSON object; an empty body reads as {}."
+                },
+                "responses": {
+                    "204": {
+                        "description": "Bring one deleted job back."
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "invalid_request: a parameter or a body field is unknown, repeated, or does not parse, or the call refused a value; field names it when one input is at fault."
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Unauthenticated"
+                    },
+                    "403": {
+                        "$ref": "#/components/responses/WriteForbidden"
+                    },
+                    "404": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "job_not_found: no job has this id."
+                    },
+                    "413": {
+                        "$ref": "#/components/responses/BodyTooLarge"
+                    },
+                    "415": {
+                        "$ref": "#/components/responses/UnsupportedMediaType"
+                    },
+                    "500": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "internal: the read failed on the server; the host's error report has why. audit_hook_failed: the server's audit hook failed, so the write rolled back; the host's error report has why."
+                    },
+                    "504": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        },
+                        "description": "timeout: the call did not finish within the server's timeout."
+                    }
+                },
+                "summary": "Bring one deleted job back",
+                "tags": [
+                    "jobs"
+                ],
+                "x-flywheel-action": "jobs.restore"
             }
         },
         "/v1/jobs/{id}/resume": {
@@ -8985,6 +9746,10 @@
         {
             "description": "Jobs: the filtered list, counts, one job, its children, its tree and its progress; and the controls on one job.",
             "name": "jobs"
+        },
+        {
+            "description": "The deleted jobs, listed and counted, until they are restored or removed for good.",
+            "name": "deleted_jobs"
         },
         {
             "description": "Attempts and the activity views: a job's runs, what is running, what just finished or failed, the slowest runs, and the finish feed.",
