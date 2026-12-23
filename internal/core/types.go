@@ -438,7 +438,8 @@ type InsertOpts struct {
 	//
 	// Retention frees the key: DeleteFinishedJobs hard-deletes a terminal job
 	// older than its window, and an insert with the key then lands and runs the
-	// work again. When "at most once, ever" must outlive retention, hold the key
+	// work again. So does a DeleteJob, a BulkJobs delete, or a PurgeJob of the
+	// job at once, and RestoreJob does not take the key back. When "at most once, ever" must outlive retention, hold the key
 	// where retention cannot reach it: leave retention off or longer than the key
 	// must hold, or insert the key into a table of your own under a unique
 	// constraint, in the same transaction as the enqueue (Exec).
@@ -450,7 +451,7 @@ type InsertOpts struct {
 	// subject", where a later run is expected once the current one finishes.
 	//
 	// For "at most once" across terminal states — colliding even with a terminal
-	// job, until retention deletes it — use UniqueKey instead.
+	// job, until it is deleted — use UniqueKey instead.
 	//
 	// Keys that start with "flywheel:periodic:" are reserved: a periodic
 	// schedule with OverlapSkip gives each fire "flywheel:periodic:" plus its

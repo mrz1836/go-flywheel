@@ -287,9 +287,11 @@ const (
 	AuditNewest              = core.AuditNewest
 	AuditOldest              = core.AuditOldest
 	AuditPaused              = core.AuditPaused
+	AuditPurged              = core.AuditPurged
 	AuditReplayed            = core.AuditReplayed
 	AuditReprioritized       = core.AuditReprioritized
 	AuditRescheduled         = core.AuditRescheduled
+	AuditRestored            = core.AuditRestored
 	AuditResumed             = core.AuditResumed
 	AuditRetried             = core.AuditRetried
 	AuditTargetJob           = core.AuditTargetJob
@@ -817,6 +819,10 @@ func PublishKindsWithOptions(ctx context.Context, db Executor, reg *Registry, op
 	return core.PublishKindsWithOptions(ctx, db, reg, opts)
 }
 
+func PurgeJob(ctx context.Context, db Executor, id string) error {
+	return core.PurgeJob(ctx, db, id)
+}
+
 func QueryJobs(ctx context.Context, db Executor, q JobQuery) (JobPage, error) {
 	return core.QueryJobs(ctx, db, q)
 }
@@ -855,6 +861,10 @@ func RequestDrain(ctx context.Context, db Executor, nodeID string) error {
 
 func RescheduleJob(ctx context.Context, db Executor, id string, at time.Time) error {
 	return core.RescheduleJob(ctx, db, id, at)
+}
+
+func RestoreJob(ctx context.Context, db Executor, id string) error {
+	return core.RestoreJob(ctx, db, id)
 }
 
 func ResumeByParent(ctx context.Context, db Executor, parentJobID string, opts ScopeOpts) (ScopeResult, error) {

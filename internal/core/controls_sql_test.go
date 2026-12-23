@@ -163,6 +163,7 @@ type ctlRow struct {
 	ScheduledAt time.Time
 	FinalizedAt *time.Time
 	LeaseToken  *string
+	DeletedAt   *time.Time
 	Gone        bool
 }
 
@@ -174,9 +175,11 @@ func readCtl(t testing.TB, db Executor, id string) ctlRow {
 		return ctlRow{Gone: true}
 	}
 	require.NoError(t, err)
+	var deletedAt *time.Time
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT deleted_at FROM jobs WHERE id = $1`, id).Scan(&deletedAt))
 	return ctlRow{
 		State: r.State, Priority: r.Priority, MaxAttempts: r.MaxAttempts, ScheduledAt: r.ScheduledAt,
-		FinalizedAt: r.FinalizedAt, LeaseToken: r.LeaseToken,
+		FinalizedAt: r.FinalizedAt, LeaseToken: r.LeaseToken, DeletedAt: deletedAt,
 	}
 }
 
@@ -264,7 +267,20 @@ func checkControlEntries(t *testing.T, db Executor) {
 	require.NoError(t, DeleteJob(ctx, db, deleted))
 	assertCtlEntry(t, db, AuditTargetJob, deleted, AuditDeleted,
 		map[string]any{"from_state": "succeeded", "kind": "ctl.leaf", "state": "succeeded"})
-	assert.True(t, readCtl(t, db, deleted).Gone, "a hard delete")
+	got := readCtl(t, db, deleted)
+	require.NotNil(t, got.DeletedAt, "a soft delete")
+	assert.True(t, got.DeletedAt.Equal(ctlNow))
+	restored := seedCtl(t, db, ctlJob{state: StateSucceeded, attempt: 1})
+	softDeleteJobAt(t, db, restored, due)
+	require.NoError(t, RestoreJob(ctx, db, restored))
+	assertCtlEntry(t, db, AuditTargetJob, restored, AuditRestored,
+		map[string]any{"from_state": "succeeded", "kind": "ctl.leaf", "state": "succeeded", "deleted_at": rfc(due)})
+	assert.Nil(t, readCtl(t, db, restored).DeletedAt)
+	purged := seedCtl(t, db, ctlJob{state: StateSucceeded, attempt: 1, key: "ctl-purged"})
+	require.NoError(t, PurgeJob(ctx, db, purged))
+	assertCtlEntry(t, db, AuditTargetJob, purged, AuditPurged,
+		map[string]any{"from_state": "succeeded", "kind": "ctl.leaf", "state": "succeeded"})
+	assert.True(t, readCtl(t, db, purged).Gone, "a hard delete")
 
 	retried := seedCtl(t, db, ctlJob{state: StateRetryable, attempt: 1})
 	require.NoError(t, RetryJob(ctx, db, retried))
@@ -363,12 +379,16 @@ func hookedControls(t *testing.T, db Executor) []hookedControl {
 			got := readCtl(t, db, id)
 			assert.False(t, got.Gone, "%s is still there", id)
 			assert.Equal(t, string(want), got.State, id)
+			assert.Nil(t, got.DeletedAt, id)
 		}
 	}
 	paused := seedCtl(t, db, ctlJob{})
 	retried := seedCtl(t, db, ctlJob{state: StateRetryable, attempt: 1})
 	cancelled := seedCtl(t, db, ctlJob{})
 	deleted := seedCtl(t, db, ctlJob{state: StateCancelled})
+	purged := seedCtl(t, db, ctlJob{state: StateCancelled})
+	restored := seedCtl(t, db, ctlJob{state: StateCancelled})
+	softDeleteJob(t, db, restored)
 	parent, kids := seedCtlChildren(t, db, 3, StateAvailable)
 	replayParent, replayKids := seedCtlChildren(t, db, 2, StateDiscarded)
 	bulk := []string{seedCtl(t, db, ctlJob{}), seedCtl(t, db, ctlJob{})}
@@ -407,6 +427,21 @@ func hookedControls(t *testing.T, db Executor) []hookedControl {
 			[]string{deleted},
 			func(ctx context.Context) error { return DeleteJob(ctx, db, deleted) },
 			stateIs(deleted, StateCancelled),
+		},
+		{
+			"PurgeJob",
+			[]string{purged},
+			func(ctx context.Context) error { return PurgeJob(ctx, db, purged) },
+			stateIs(purged, StateCancelled),
+		},
+		{
+			"RestoreJob",
+			[]string{restored},
+			func(ctx context.Context) error { return RestoreJob(ctx, db, restored) },
+			func(t *testing.T) {
+				t.Helper()
+				assert.NotNil(t, readCtl(t, db, restored).DeletedAt, "still deleted")
+			},
 		},
 		{"CancelByParent", kids, func(ctx context.Context) error {
 			_, err := CancelByParent(ctx, db, parent, ScopeOpts{})
@@ -846,10 +881,10 @@ func checkBulkControls(t *testing.T, db Executor) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, res.Changed)
 	for _, id := range finished {
-		assert.True(t, readCtl(t, db, id).Gone)
+		assert.NotNil(t, readCtl(t, db, id).DeletedAt)
 		assert.Len(t, auditRows(t, db, id), 1, "its history stays")
 	}
-	assert.Zero(t, countRows(t, db, "job_runs WHERE job_id = $1", finished[0]), "with its runs")
+	assert.EqualValues(t, 1, countRows(t, db, "job_runs WHERE job_id = $1", finished[0]), "with its runs")
 
 	moved := seedKind("ctl.moved", 4, StateScheduled)
 	base := ctlNow.Add(time.Hour)
@@ -1177,6 +1212,7 @@ func controlStatementSuite(t *testing.T, open dbOpener) {
 	toPause := job(ctlJob{})
 	toResume := job(ctlJob{state: StatePaused})
 	toDelete := job(ctlJob{state: StateSucceeded})
+	toPurge := job(ctlJob{state: StateSucceeded})
 	toRetry := job(ctlJob{state: StateRetryable, attempt: 1})
 	fenced := job(ctlJob{state: StateCancelled, attempt: 1})
 	seedStartedRun(t, db, fenced, 1)
@@ -1219,10 +1255,14 @@ func controlStatementSuite(t *testing.T, open dbOpener) {
 		{"SetJobPriority, unchanged", func() error { return SetJobPriority(ctx, db, prio, 9) }, tx("SELECT")},
 		{"PauseJob", func() error { return PauseJob(ctx, db, toPause) }, tx("SELECT", "UPDATE", "INSERT")},
 		{"ResumeJob", func() error { return ResumeJob(ctx, db, toResume) }, tx("SELECT", "UPDATE", "INSERT")},
+		{"DeleteJob", func() error { return DeleteJob(ctx, db, toDelete) }, tx("SELECT", "UPDATE", "INSERT")},
+		// The restore's second read is the barrier gate.
+		{"RestoreJob", func() error { return RestoreJob(ctx, db, toDelete) }, tx("SELECT", "UPDATE", "SELECT", "INSERT")},
+		{"RestoreJob, not deleted", func() error { return RestoreJob(ctx, db, toDelete) }, tx("SELECT")},
 		// The lock, the read of its runs' finish entries (none), its run logs,
 		// runs and row.
 		{
-			"DeleteJob", func() error { return DeleteJob(ctx, db, toDelete) },
+			"PurgeJob", func() error { return PurgeJob(ctx, db, toPurge) },
 			tx("SELECT", "SELECT", "DELETE", "DELETE", "DELETE", "INSERT"),
 		},
 		{"RetryJob", func() error { return RetryJob(ctx, db, toRetry) }, tx("SELECT", "UPDATE", "INSERT")},

@@ -358,7 +358,7 @@ type RunnerConfig struct {
 	// is retried by the next one; the last one's failure is logged, and the
 	// lines it held are lost. Lines a process held when it died are lost too.
 	// They are deleted with their job's runs (DeleteFinishedJobsWithOptions,
-	// DeleteJob, BulkJobs).
+	// PurgeJob).
 	//
 	// Run refuses to start, with ErrSchemaOutdated, on a database without
 	// job_run_logs.

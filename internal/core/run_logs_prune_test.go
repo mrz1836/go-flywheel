@@ -11,9 +11,9 @@ import (
 )
 
 // runLogsPruneSuite proves a job's captured lines leave with its runs, through
-// the database open returns: retention, DeleteJob, and a bulk delete each
-// remove one of two finished jobs, and that job's lines are gone while the
-// other's remain. With hostKey it first declares the foreign key a host may
+// the database open returns: retention and PurgeJob each remove one of two
+// finished jobs, and that job's lines are gone while the other's remain; a
+// soft delete, single or bulk, keeps them. With hostKey it first declares the foreign key a host may
 // add from the lines to their runs, with no cascade, so a delete that removed
 // the runs before their lines would be refused.
 func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*testDB, Driver), hostKey bool) {
@@ -63,19 +63,21 @@ func runLogsPruneSuite(t *testing.T, open func(t *testing.T) (*testDB, Driver), 
 		assertPruned(t, db, gone, kept)
 	})
 
-	t.Run("DeleteJob", func(t *testing.T) {
+	t.Run("PurgeJob", func(t *testing.T) {
 		t.Parallel()
 		db, gone, kept := seed(t)
-		require.NoError(t, DeleteJob(context.Background(), db, gone))
+		require.NoError(t, PurgeJob(context.Background(), db, gone))
 		assertPruned(t, db, gone, kept)
 	})
 
-	t.Run("a bulk delete", func(t *testing.T) {
+	t.Run("a soft delete keeps them", func(t *testing.T) {
 		t.Parallel()
 		db, gone, kept := seed(t)
 		_, err := BulkJobs(context.Background(), db, BulkSpec{IDs: []string{gone}, Action: BulkDelete})
 		require.NoError(t, err)
-		assertPruned(t, db, gone, kept)
+		require.NoError(t, DeleteJob(context.Background(), db, kept))
+		assert.EqualValues(t, 2, runLogCount(t, db, gone))
+		assert.EqualValues(t, 2, runLogCount(t, db, kept))
 	})
 }
 

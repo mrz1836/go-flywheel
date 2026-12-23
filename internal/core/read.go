@@ -15,7 +15,7 @@ import (
 var ErrJobNotFound = errors.New("flywheel: job not found")
 
 // ErrRunNotFound is returned by GetRun when no run has the requested id: none
-// was ever recorded under it, or retention deleted it with its job. A host maps
+// was ever recorded under it, or retention or a purge deleted it with its job. A host maps
 // it to a 404.
 var ErrRunNotFound = errors.New("flywheel: run not found")
 

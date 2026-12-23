@@ -159,30 +159,162 @@ func ResumeJob(ctx context.Context, db Executor, id string) error {
 		})
 }
 
-// DeleteJob hard-deletes one finished job — succeeded, cancelled, or
-// discarded — with its runs and their finish-log entries, in the order
-// DeleteFinishedJobs deletes them: the runs' job_run_finishes entries, then the
-// job_runs rows, then the jobs row. Deleting a job frees its
-// InsertOpts.UniqueKey, as retention does.
+// DeleteJob soft-deletes one finished job — succeeded, cancelled, or discarded:
+// it sets deleted_at, and the job leaves every read of jobs, every count of
+// them, and every control but RestoreJob and PurgeJob, all of which report it as
+// not found or pass it by. RestoreJob undoes it.
+//
+// The job's rows stay in the database — its args, its runs with their outputs
+// and errors, and their captured log lines — until retention
+// (DeleteFinishedJobs) deletes the job by its finish time, or PurgeJob does. To
+// erase data, use PurgeJob: DeleteJob erases nothing. Without retention or a
+// purge a deleted job is kept forever.
+//
+// Its runs still count in the stats, the error groups and the finish feed, which
+// read runs rather than jobs, so no past number changes. JobQuery.Deleted lists
+// the deleted jobs.
+//
+// Deleting a job frees its InsertOpts.UniqueKey and UniqueActiveKey. The unique
+// indexes include soft-deleted rows, so the delete clears both keys and records
+// them in its entry; a restored job comes back without them.
 //
 // It deletes only a finished job, and never touches a running one: a running
 // job is refused with ErrJobRunning, and a job that is available, retryable,
 // scheduled, or paused with ErrJobNotTerminal, each left exactly as it was. It
-// returns ErrJobNotFound when no live job has the id; a soft-deleted job is
+// returns ErrJobNotFound when no live job has the id; a job already deleted is
 // left as it is.
 //
-// The job's history stays: its earlier entries are kept, and the delete adds
-// one AuditDeleted entry, with the state the job was in (from_state and state)
-// and its kind, written as RescheduleJob writes its own, under a row lock in a
-// transaction of its own. Only the job's own rows go. Its children keep their
-// parent_job_id, and a barrier it declared and had not fired goes with its row,
-// so that barrier never fires.
+// The job's history stays, and the delete adds one AuditDeleted entry, with the
+// state the job was in (from_state and state), its kind, and the keys it cleared
+// (unique_key and unique_active_key, each only when set), written as
+// RescheduleJob writes its own, under a row lock in a transaction of its own.
+// Its children are not deleted and keep their parent_job_id. A barrier it
+// declared and had not fired does not fire while the job is deleted; RestoreJob
+// runs the check it missed.
 func DeleteJob(ctx context.Context, db Executor, id string) error {
 	actor, err := resolveActor(ctx)
 	if err != nil {
 		return err
 	}
 	return controlJob(ctx, db, actor, "delete", AuditDeleted, id, TerminalStates(),
+		func(ex Executor, job jobRow, now dbClock) (map[string]any, bool, error) {
+			if _, err := updateLockedJob(ctx, ex, job, softDeleteUpdates(now), false); err != nil {
+				return nil, false, err
+			}
+			return deleteDetails(job.State, job.Kind, job.UniqueKey, job.UniqueActiveKey), true, nil
+		})
+}
+
+// softDeleteUpdates is the column map a delete writes at now. It clears both
+// unique keys, since neither unique index leaves a soft-deleted row out: a key
+// the row kept would still refuse a new job.
+func softDeleteUpdates(now dbClock) map[string]any {
+	return map[string]any{
+		"deleted_at": now.value(), "unique_key": nil, "unique_active_key": nil, "updated_at": now.value(),
+	}
+}
+
+// deleteDetails is the details a delete records: the state and kind of the job,
+// and the unique keys the delete cleared, which are kept nowhere else.
+func deleteDetails(state, kind string, uniqueKey, uniqueActiveKey *string) map[string]any {
+	details := map[string]any{"from_state": state, "kind": kind, "state": state}
+	if uniqueKey != nil {
+		details["unique_key"] = *uniqueKey
+	}
+	if uniqueActiveKey != nil {
+		details["unique_active_key"] = *uniqueActiveKey
+	}
+	return details
+}
+
+// restoreJobSQL brings a soft-deleted job back: %s is the SET list (setList), %s
+// the job's id.
+const restoreJobSQL = `UPDATE jobs SET %s WHERE id = %s AND deleted_at IS NOT NULL`
+
+// RestoreJob brings a soft-deleted job back, undoing DeleteJob or a BulkJobs
+// delete: it clears deleted_at, and the job is read, counted and controlled
+// again, in the state it was deleted in, with its args, runs and history.
+//
+// It comes back without its UniqueKey and UniqueActiveKey, which the delete
+// cleared: another job may hold them by now. An insert with either key therefore
+// does not collide with the restored job, and enqueues the work again. The
+// delete's AuditDeleted entry names the keys.
+//
+// When the job had declared a Barrier that had not fired, the restore runs its
+// completion check, which nothing ran while the job was deleted: if every child
+// has finished meanwhile, it enqueues the continuation in the same transaction,
+// and otherwise the last child to finish does.
+//
+// A job that is not deleted is left exactly as it is, updated_at included, and
+// records nothing, as ResumeJob leaves a job that is not paused. It returns
+// ErrJobNotFound when no row has the id: the job never existed, or retention or
+// a purge removed it.
+//
+// It reads the job under a row lock in a transaction of its own, as
+// RescheduleJob does, and writes one AuditRestored entry, with the state the job
+// is in (from_state and state), its kind, and when it had been deleted
+// (deleted_at).
+func RestoreJob(ctx context.Context, db Executor, id string) error {
+	actor, err := resolveActor(ctx)
+	if err != nil {
+		return err
+	}
+	// In any state: a host may have soft-deleted a job that had not finished with
+	// an UPDATE of its own, and it comes back in the state it holds.
+	return controlLockedJob(ctx, db, actor, "restore", AuditRestored, id, nil, lockAnyJob,
+		func(ex Executor, job jobRow, now dbClock) (map[string]any, bool, error) {
+			if job.DeletedAt == nil {
+				return nil, false, nil
+			}
+			var a sqlArgs
+			set := setList(&a, map[string]any{"deleted_at": nil, "updated_at": now.value()})
+			n, err := ex.Exec(ctx, fmt.Sprintf(restoreJobSQL, set, a.bind(job.ID)), a.vals...)
+			if err != nil {
+				return nil, false, err
+			}
+			if n != 1 {
+				return nil, false, fmt.Errorf("flywheel: job %q changed while it was locked", job.ID)
+			}
+			// The children that finished while the job was deleted found no parent
+			// to check.
+			if _, err := fireBarrierIfCompleteOn(ctx, ex, job.ID, job.ID, nil); err != nil {
+				return nil, false, err
+			}
+			return map[string]any{
+				"from_state": job.State, "kind": job.Kind, "state": job.State,
+				"deleted_at": job.DeletedAt.UTC().Format(time.RFC3339Nano),
+			}, true, nil
+		})
+}
+
+// PurgeJob removes one finished job — succeeded, cancelled, or discarded — from
+// the database at once, soft-deleted or not, with everything the runtime stored
+// for it: its args, its runs with their outputs and errors, their captured log
+// lines, and their finish-log entries, in the order DeleteFinishedJobs deletes
+// them. It is how to erase a job's data on purpose, and it cannot be undone.
+//
+// The control history stays, with what earlier entries recorded: reasons, and
+// the unique keys a DeleteJob cleared. A job whose keys hold data to erase is
+// purged without deleting it first, since a purge's entry names no key;
+// DeleteAuditEntries removes old entries. The hourly rollups keep their counts,
+// and an error group rolled up from the job's runs keeps its sample message.
+//
+// It never touches a job that has not finished: a running job is refused with
+// ErrJobRunning, and a job that is available, retryable, scheduled, or paused
+// with ErrJobNotTerminal, each left exactly as it was. It returns ErrJobNotFound
+// when no row has the id. A purge frees the job's unique keys.
+//
+// It reads the job under a row lock in a transaction of its own, as
+// RescheduleJob does, and writes one AuditPurged entry, with the state the job
+// was in (from_state and state) and its kind. The job's children keep their
+// parent_job_id, and a barrier it declared and had not fired goes with its row,
+// so that barrier never fires.
+func PurgeJob(ctx context.Context, db Executor, id string) error {
+	actor, err := resolveActor(ctx)
+	if err != nil {
+		return err
+	}
+	return controlLockedJob(ctx, db, actor, "purge", AuditPurged, id, TerminalStates(), lockAnyJob,
 		func(ex Executor, job jobRow, _ dbClock) (map[string]any, bool, error) {
 			deleted, err := deleteJobRowsOn(ctx, ex, []string{job.ID})
 			if err != nil {
@@ -191,7 +323,7 @@ func DeleteJob(ctx context.Context, db Executor, id string) error {
 			if deleted != 1 {
 				return nil, false, fmt.Errorf("flywheel: job %q changed while it was locked", job.ID)
 			}
-			return map[string]any{"from_state": job.State, "kind": job.Kind, "state": job.State}, true, nil
+			return deleteDetails(job.State, job.Kind, nil, nil), true, nil
 		})
 }
 
@@ -217,15 +349,25 @@ func controlJob(
 	ctx context.Context, db Executor, actor Actor, op string, action AuditAction, id string, acts []JobState,
 	change jobChange,
 ) error {
+	return controlLockedJob(ctx, db, actor, op, action, id, acts, lockJob, change)
+}
+
+// controlLockedJob is controlJob with the job read by lock: lockJob, which finds
+// a live job alone, or lockAnyJob, for the controls that act on a deleted one.
+// Nil acts refuses no state.
+func controlLockedJob(
+	ctx context.Context, db Executor, actor Actor, op string, action AuditAction, id string, acts []JobState,
+	lock func(ctx context.Context, ex Executor, id string) (jobRow, error), change jobChange,
+) error {
 	err := inTx(ctx, db, func(ex Executor) error {
-		job, err := lockJob(ctx, ex, id)
+		job, err := lock(ctx, ex, id)
 		if err != nil {
 			return err
 		}
 		// The states a control acts on are named rather than the refused ones
 		// excluded, as the retry and the cancel do: a row in a state this
 		// runtime does not recognize is refused rather than changed.
-		if !slices.Contains(acts, JobState(job.State)) {
+		if acts != nil && !slices.Contains(acts, JobState(job.State)) {
 			return controlMiss(JobState(job.State))
 		}
 		now := clockOf(ctx, ex)

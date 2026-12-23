@@ -43,8 +43,12 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"client.go keyHoldersSQL": {
 			unscoped: "the unique indexes have no deleted_at condition, so a soft-deleted job still holds its key",
 		},
-		"driver.go barrierGateSQL":     {filters: true},
-		"driver.go barrierLockSQL":     {filters: true},
+		"driver.go barrierGateSQL": {
+			unscoped: "a deleted parent's barrier is locked too, so a finishing child and a restore take turns",
+		},
+		"driver.go barrierLockSQL": {
+			unscoped: "it reads deleted_at under the lock, and a deleted parent's barrier does not fire",
+		},
 		"driver.go barrierRoutingSQL":  {filters: true},
 		"driver.go barrierSiblingsSQL": {filters: true},
 		"driver.go clearBarrierSQL":    {filters: true},
@@ -71,19 +75,25 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"health.go finalAttemptErrorsSQL": {
 			unscoped: "the job ids come from a read of failed jobs scoped to live ones",
 		},
-		"inspect.go CountActiveByKind":        {filters: true},
-		"inspect.go QueueDepths":              {filters: true},
-		"inspect.go claimableCountsSQL":       {filters: true},
-		"inspect.go finishedPage":             {filters: true},
-		"inspect.go heldCountsSQL":            {filters: true},
-		"inspect.go listRunning":              {filters: true},
-		"job_audit.go lockJobSQL":             {filters: true},
+		"inspect.go CountActiveByKind":  {filters: true},
+		"inspect.go QueueDepths":        {filters: true},
+		"inspect.go claimableCountsSQL": {filters: true},
+		"inspect.go finishedPage":       {filters: true},
+		"inspect.go heldCountsSQL":      {filters: true},
+		"inspect.go listRunning":        {filters: true},
+		"job_audit.go lockJobSQL":       {filters: true},
+		"job_audit.go lockAnyJobSQL": {
+			unscoped: "RestoreJob and PurgeJob act on soft-deleted jobs",
+		},
+		"job_controls.go restoreJobSQL": {
+			unscoped: "it changes only a soft-deleted job: it spells deleted_at IS NOT NULL",
+		},
 		"job_audit.go lockJobStatesSQL":       {filters: true},
 		"job_audit.go updateJobsReturningIDs": {filters: true},
 		"job_audit.go updateLockedJob":        {filters: true},
 		"job_detail.go GetJobWithOptions":     {filters: true},
-		"job_count.go CountJobsWithOptions":   {filters: true},
-		"job_query.go listPageSQL":            {filters: true},
+		"job_count.go CountJobsWithOptions":   {filters: true}, // or, for JobQuery.Deleted, deleted jobs alone
+		"job_query.go listPageSQL":            {filters: true}, // or, for JobQuery.Deleted, deleted jobs alone
 		"periodic_controls.go historyJobsSQL": {
 			unscoped: "a fire of a soft-deleted job still happened; its state is reported",
 		},

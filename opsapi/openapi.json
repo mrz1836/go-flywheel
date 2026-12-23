@@ -225,6 +225,8 @@
                             "activated",
                             "deactivated",
                             "deleted",
+                            "restored",
+                            "purged",
                             "rescheduled",
                             "reprioritized",
                             "drain_requested",
@@ -1197,6 +1199,11 @@
                     "attempt": {
                         "type": "integer"
                     },
+                    "deleted_at": {
+                        "description": "DeletedAt is when the job was soft-deleted; nil on a live one, so it is set only on a page JobQuery.Deleted asked for.",
+                        "format": "date-time",
+                        "type": "string"
+                    },
                     "enqueued_at": {
                         "format": "date-time",
                         "type": "string"
@@ -2122,7 +2129,7 @@
                         "type": "string"
                     },
                     "state": {
-                        "description": "State is the job's state; empty once the job is gone, as retention removes a finished one. A soft-deleted job keeps its state.",
+                        "description": "State is the job's state; empty once the job is gone, as retention and PurgeJob remove a finished one. A soft-deleted job keeps its state.",
                         "enum": [
                             "available",
                             "running",
@@ -3055,6 +3062,8 @@
                                     "activated",
                                     "deactivated",
                                     "deleted",
+                                    "restored",
+                                    "purged",
                                     "rescheduled",
                                     "reprioritized",
                                     "drain_requested",
@@ -4079,7 +4088,7 @@
         },
         "/v1/jobs": {
             "get": {
-                "description": "Lists the jobs q matches, one page at a time, reading through db as given, with no transaction of its own. It is the read behind a filtered job list: every field of q narrows the match, a field's values widen it, and soft-deleted jobs never match. Each item carries the job's view, its metadata, and its current attempt's run in summary; no statement it runs loads args.",
+                "description": "Lists the jobs q matches, one page at a time, reading through db as given, with no transaction of its own. It is the read behind a filtered job list: every field of q narrows the match, a field's values widen it, and soft-deleted jobs match only with Deleted set, which lists them alone. Each item carries the job's view, its metadata, and its current attempt's run in summary; no statement it runs loads args.",
                 "operationId": "queryJobs",
                 "parameters": [
                     {
@@ -4700,7 +4709,7 @@
         },
         "/v1/jobs/{id}": {
             "delete": {
-                "description": "Hard-deletes one finished job — succeeded, cancelled, or discarded — with its runs and their finish-log entries, in the order DeleteFinishedJobs deletes them: the runs' job_run_finishes entries, then the job_runs rows, then the jobs row. Deleting a job frees its InsertOpts.UniqueKey, as retention does.",
+                "description": "Soft-deletes one finished job — succeeded, cancelled, or discarded: it sets deleted_at, and the job leaves every read of jobs, every count of them, and every control but RestoreJob and PurgeJob, all of which report it as not found or pass it by. RestoreJob undoes it.",
                 "operationId": "deleteJob",
                 "parameters": [
                     {

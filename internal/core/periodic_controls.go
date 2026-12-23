@@ -389,8 +389,8 @@ type PeriodicFire struct {
 	FiredAt time.Time `json:"fired_at"`
 	// Manual reports a fire TriggerPeriodic made rather than the Scheduler.
 	Manual bool `json:"manual"`
-	// State is the job's state; empty once the job is gone, as retention removes
-	// a finished one. A soft-deleted job keeps its state.
+	// State is the job's state; empty once the job is gone, as retention and
+	// PurgeJob remove a finished one. A soft-deleted job keeps its state.
 	State JobState `json:"state,omitempty"`
 	// Outcome is the outcome of the job's latest run; empty while it has none.
 	Outcome string `json:"outcome,omitempty"`

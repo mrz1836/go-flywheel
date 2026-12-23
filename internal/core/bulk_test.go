@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -261,6 +260,8 @@ func TestBulkTreatsEveryJobQueryFilterAsABound(t *testing.T) {
 				v.SetString("x")
 			case reflect.Int:
 				v.SetInt(1)
+			case reflect.Bool:
+				v.SetBool(true)
 			case reflect.Pointer:
 				v.Set(reflect.New(f.Type.Elem()))
 			case reflect.Struct:
@@ -436,8 +437,7 @@ func everyState() []JobState {
 func assertBulkChanged(t *testing.T, db Executor, spec BulkSpec, before jobRow) {
 	t.Helper()
 	if spec.Action == BulkDelete {
-		left := countRows(t, db, "jobs WHERE id = $1", before.ID)
-		assert.Zero(t, left, "a deleted %s job is gone", before.State)
+		assertSoftDeleted(t, db, before)
 		return
 	}
 	after := jobRowByID(t, db, before.ID)
@@ -1015,9 +1015,8 @@ func TestBulkResumesWithoutRepeatingAJob(t *testing.T) {
 
 // TestBulkAppliesEveryJobQueryFilter proves a bulk selection is exactly what
 // QueryJobs lists for every JobQuery filter, alone and together, the latest-run
-// filters included; and that a bulk delete removes its jobs' finish-log
-// entries, then their runs, then their rows, in retention's order, and keeps
-// their history.
+// filters included; and that a bulk delete soft-deletes its jobs, removing no
+// row, and keeps their history.
 func TestBulkAppliesEveryJobQueryFilter(t *testing.T) {
 	t.Parallel()
 	for _, c := range queryFilterCases() {
@@ -1038,7 +1037,7 @@ func TestBulkAppliesEveryJobQueryFilter(t *testing.T) {
 		})
 	}
 
-	t.Run("a_delete_in_retentions_order_keeping_the_history", func(t *testing.T) {
+	t.Run("a_delete_removes_no_row_and_keeps_the_history", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		ctx := context.Background()
@@ -1055,23 +1054,18 @@ func TestBulkAppliesEveryJobQueryFilter(t *testing.T) {
 			{target: AuditTargetJob, targetID: targets[0], action: AuditRetried},
 			{target: AuditTargetJob, targetID: targets[1], action: AuditRetried},
 		}))
-		var tables []string
-		hookStatements(t, db, stmtHook{executed: func(_ context.Context, query string, _ []any, _ int64) {
-			if q := normalizeSQL(query); strings.HasPrefix(q, "DELETE FROM ") {
-				tables = append(tables, strings.Fields(q)[2])
-			}
-		}})
+		before := map[string]jobRow{}
+		for _, id := range targets {
+			before[id] = jobRowByID(t, db, id)
+		}
 
 		res, err := BulkJobs(ctx, db, BulkSpec{Query: byKind, Action: BulkDelete})
 		require.NoError(t, err)
 		assert.EqualValues(t, 2, res.Changed)
-		assert.Equal(t, []string{"job_run_finishes", "job_run_logs", "job_runs", "jobs"}, tables,
-			"finish-log entries, then run-log lines, then runs, then the jobs")
 		for _, id := range targets {
-			left := countRows(t, db, "jobs WHERE id = $1", id)
-			assert.Zero(t, left, "the job is hard-deleted")
-			assert.Zero(t, runCount(t, db, id), "its runs are deleted")
-			assert.Empty(t, finishEntries(t, db, fmt.Sprintf("run-%s-1", id)), "its finish-log entry is deleted")
+			assertSoftDeleted(t, db, before[id])
+			assert.EqualValues(t, 1, runCount(t, db, id), "its run stays")
+			assert.Len(t, finishEntries(t, db, fmt.Sprintf("run-%s-1", id)), 1, "and the run's finish-log entry")
 			entries := auditRows(t, db, id)
 			require.NotEmpty(t, entries)
 			assert.Equal(t, string(AuditRetried), entries[0].Action, "the job's history outlives it")

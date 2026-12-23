@@ -381,9 +381,8 @@ func deleteFinishedBatch(
 // order DeleteFinishedJobsWithOptions' doc comment makes contractual: the runs'
 // job_run_finishes entries first, then the runs' captured lines, by job_id
 // (which job_run_logs_job serves), then the job_runs rows, then the jobs rows,
-// soft-deleted ones included. It reports how many jobs it deleted. Retention,
-// DeleteJob, and a BulkJobs delete all delete through it, so the order lives
-// in one place.
+// soft-deleted ones included. It reports how many jobs it deleted. Retention
+// and PurgeJob both delete through it, so the order lives in one place.
 func deleteJobRowsOn(ctx context.Context, ex Executor, ids []string) (int64, error) {
 	if err := deleteRunFinishes(ctx, ex, ids); err != nil {
 		return 0, err

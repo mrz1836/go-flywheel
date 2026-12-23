@@ -1934,8 +1934,8 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 // pending under READ COMMITTED and neither fire. On SQLite the single-writer model
 // already serializes those writes, so the row lock is taken on PostgreSQL alone.
 //
-// Its statements are plain SQL on ex, each on the parent's row by its id and none
-// on a soft-deleted parent: the gate (barrierGateSQL), the locked re-read
+// Its statements are plain SQL on ex, each on the parent's row by its id, and a
+// soft-deleted parent's barrier does not fire: the gate (barrierGateSQL), the locked re-read
 // (barrierLockSQL, with FOR UPDATE on PostgreSQL), the count of the pending
 // children (barrierSiblingsSQL), the continuation's insert (conflictInsertChunk),
 // and the clear (clearBarrierSQL). The clear and the continuation are stamped by
@@ -1980,8 +1980,11 @@ func fireBarrierIfCompleteOn(
 	if dialectOf(ex) == DialectPostgres {
 		locked += " FOR UPDATE"
 	}
-	var spec []byte
-	switch err := ex.QueryRow(ctx, locked, parentID).Scan(&kind, &spec); {
+	var (
+		spec      []byte
+		deletedAt *time.Time
+	)
+	switch err := ex.QueryRow(ctx, locked, parentID).Scan(&kind, &spec, &deletedAt); {
 	case errors.Is(err, sql.ErrNoRows):
 		return false, nil
 	case err != nil:
@@ -1989,6 +1992,13 @@ func fireBarrierIfCompleteOn(
 	}
 	if kind == nil {
 		return false, nil // a concurrent write already fired and cleared it
+	}
+	if deletedAt != nil {
+		// A deleted parent's barrier waits: RestoreJob runs this check again. The
+		// row is locked first because a restore may be in flight: either it commits
+		// before this read, or it waits for this child's finish to commit and
+		// counts it. Going by an unlocked read, each could miss the other.
+		return false, nil
 	}
 
 	// Count the parent's still-pending children, index-only via jobs_parent_state
@@ -2035,16 +2045,17 @@ func fireBarrierIfCompleteOn(
 	return true, nil
 }
 
-// The statements of a barrier, each on one parent's row by its id, and none on
-// a soft-deleted parent.
+// The statements of a barrier, each on one parent's row by its id. The gate and
+// the lock find a soft-deleted parent too, whose barrier waits for RestoreJob.
 const (
 	// barrierRoutingSQL reads the routing a continuation falls back on from the
 	// parent declaring the barrier (resolveBarrierColumns).
 	barrierRoutingSQL = `SELECT executor_class, priority FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
 	// barrierGateSQL is the fast gate: whether the parent declared a barrier.
-	barrierGateSQL = `SELECT barrier_kind FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
-	// barrierLockSQL re-reads the barrier; PostgreSQL appends FOR UPDATE.
-	barrierLockSQL = `SELECT barrier_kind, barrier_spec FROM jobs WHERE id = $1 AND deleted_at IS NULL LIMIT 1`
+	barrierGateSQL = `SELECT barrier_kind FROM jobs WHERE id = $1 LIMIT 1`
+	// barrierLockSQL re-reads the barrier, and whether the parent is deleted;
+	// PostgreSQL appends FOR UPDATE.
+	barrierLockSQL = `SELECT barrier_kind, barrier_spec, deleted_at FROM jobs WHERE id = $1 LIMIT 1`
 	// barrierSiblingsSQL counts the parent's children not yet terminal: the
 	// first %s is the parent's id, the second the terminal states, one
 	// placeholder each.

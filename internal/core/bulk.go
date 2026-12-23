@@ -21,8 +21,8 @@ const (
 	// BulkRetry returns an available, retryable, scheduled, or paused job, and
 	// with Retry.Force a terminal one, to available, as RetryJobWithOptions does.
 	BulkRetry BulkAction = "retry"
-	// BulkDelete deletes a succeeded, cancelled, or discarded job, as DeleteJob
-	// does.
+	// BulkDelete soft-deletes a succeeded, cancelled, or discarded job, as
+	// DeleteJob does: RestoreJob brings one back, and PurgeJob erases one.
 	BulkDelete BulkAction = "delete"
 	// BulkReschedule moves an available, retryable, scheduled, or paused job's
 	// scheduled_at, as RescheduleJob does.
@@ -87,7 +87,7 @@ var ErrBulkTooLarge = errors.New("flywheel: bulk operation matches more jobs tha
 // no id ceiling, no operation id, and no stagger.
 type BulkSpec struct {
 	// Query is the filter, as QueryJobs applies it; Sort, Cursor, and Limit are
-	// ignored.
+	// ignored, and Deleted is refused: no bulk action changes a deleted job.
 	Query JobQuery
 	// IDs is exact job ids instead, at most MaxJobs of them; used when Query is
 	// empty. They are de-duplicated and walked in id order.
@@ -173,7 +173,8 @@ const defaultBulkBatchSize = 500
 //
 // spec.Query selects through QueryJobs' own filter code, so every JobQuery
 // filter applies, the latest-run filters among them; spec.IDs selects exact ids
-// instead. A soft-deleted job never matches, and After and MaxID bound the ids,
+// instead. A soft-deleted job never matches, a query with Deleted set is refused
+// with a *ValidationError naming deleted, and After and MaxID bound the ids,
 // so one selection applies to the count, the dry run, and every batch. Before
 // it reads anything, the call refuses a spec bounded by neither a filter nor
 // ids (ErrBulkUnbounded); a spec it can't run, with a *ValidationError naming
@@ -205,8 +206,8 @@ const defaultBulkBatchSize = 500
 // action's source states. A job a concurrent call moved is classified by its
 // new state; one that left the selection, or was deleted, is changed by nothing
 // and counted in no bucket. A batch holds its rows' locks until it commits. A
-// delete removes each job's finish-log entries, runs, and row, in
-// DeleteFinishedJobsWithOptions' order, and keeps its history.
+// delete sets deleted_at and clears both unique keys, as DeleteJob does, and
+// removes no row.
 //
 // # A forced retry
 //
@@ -819,8 +820,7 @@ func (r *bulkRun) auditChanges(changed []bulkCandidate, slots []string) []auditC
 		case BulkCancel:
 			details["was_running"] = false
 		case BulkDelete:
-			details["kind"] = c.Kind
-			details["state"] = c.State
+			details = deleteDetails(c.State, c.Kind, c.UniqueKey, c.UniqueActiveKey)
 		case BulkReschedule:
 			details["from"] = c.ScheduledAt.UTC().Format(time.RFC3339Nano)
 			details["to"] = r.dueAt(r.passed + slot[c.ID]).UTC().Format(time.RFC3339Nano)
@@ -889,28 +889,17 @@ func (r *bulkRun) lockCandidates(ctx context.Context, ex Executor, ids []string)
 
 // write makes the action's change to change, on ex, at now, and returns the
 // ids it changed, in id order; slots is the batch's read, every job of which
-// keeps its stagger slot. An update goes through the selection again, guarded
+// keeps its stagger slot. The update goes through the selection again, guarded
 // on the action's source states, and under a forced retry never puts a second
 // live job on a key nor a cancelled job whose attempt still runs back to
-// available; a delete removes each job's finish-log entries, runs, and row, in
-// retention's order. With readQueues an update also returns each changed
-// job's queue, queues[i] being the i-th id's (updateJobsReturningIDs).
+// available. With readQueues it also returns each changed job's queue,
+// queues[i] being the i-th id's (updateJobsReturningIDs).
 func (r *bulkRun) write(
 	ctx context.Context, ex Executor, change []bulkCandidate, slots []string, now dbClock, readQueues bool,
 ) (moved, queues []string, err error) {
 	ids := make([]string, len(change))
 	for i, c := range change {
 		ids[i] = c.ID
-	}
-	if r.spec.Action == BulkDelete {
-		deleted, err := deleteJobRowsOn(ctx, ex, ids)
-		if err != nil {
-			return nil, nil, err
-		}
-		if deleted != int64(len(ids)) {
-			return nil, nil, fmt.Errorf("deleted %d of %d jobs: the others changed while they were locked", deleted, len(ids))
-		}
-		return ids, nil, nil
 	}
 	return updateJobsReturningIDs(ctx, ex, r.updates(slots, now), func(a *sqlArgs) string {
 		guard := "id IN (SELECT jobs.id FROM jobs WHERE " + strings.Join(r.candidateConds(a, ids), " AND ") +
@@ -941,6 +930,8 @@ func (r *bulkRun) updates(slots []string, now dbClock) map[string]any {
 		return upd
 	case BulkReschedule:
 		return map[string]any{"scheduled_at": due(r.base()), "updated_at": now.value()}
+	case BulkDelete:
+		return softDeleteUpdates(now)
 	case BulkPause:
 		return map[string]any{"state": string(StatePaused), "updated_at": now.value()}
 	default: // BulkResume
@@ -1111,8 +1102,8 @@ func (r *bulkRun) readSample(ctx context.Context, ex Executor) ([]JobView, error
 // newBulkRun validates spec and resolves it, before any statement runs. It
 // refuses, in this order: an actor the history can't record; an unknown
 // action; a MaxJobs outside 0 to MaxBulkJobs; more IDs than MaxJobs, or IDs
-// beside a query that filters; an option the action doesn't read, or a
-// reschedule with no time; a query QueryJobs refuses, with its error; and
+// beside a query that filters; a query for deleted jobs; an option the
+// action doesn't read, or a reschedule with no time; a query QueryJobs refuses, with its error; and
 // last, a spec bounded by neither a filter nor ids (ErrBulkUnbounded). dialect
 // is the database's, which decides what QueryJobs refuses.
 func newBulkRun(ctx context.Context, dialect Dialect, spec BulkSpec) (*bulkRun, error) {
@@ -1138,6 +1129,10 @@ func newBulkRun(ctx context.Context, dialect Dialect, spec BulkSpec) (*bulkRun, 
 		return nil, newValidationError("ids", fmt.Sprintf("has more than MaxJobs (%d) entries", maxJobs))
 	case len(ids) > 0 && filtered:
 		return nil, newValidationError("ids", "cannot be combined with a query that filters: pass one or the other")
+	}
+	if spec.Query.Deleted {
+		return nil, newValidationError("deleted",
+			"selects deleted jobs, which no bulk action changes: restore or purge each by its id")
 	}
 	if err := validateBulkOptions(spec); err != nil {
 		return nil, err
@@ -1201,7 +1196,7 @@ func validateBulkOptions(spec BulkSpec) error {
 // TestBulkTreatsEveryJobQueryFilterAsABound fails when JobQuery gains a field
 // this doesn't name.
 func jobQueryFilters(q JobQuery) bool {
-	return len(q.IDs) > 0 || len(q.States) > 0 || len(q.Kinds) > 0 || len(q.Queues) > 0 || len(q.Tags) > 0 ||
+	return q.Deleted || len(q.IDs) > 0 || len(q.States) > 0 || len(q.Kinds) > 0 || len(q.Queues) > 0 || len(q.Tags) > 0 ||
 		q.ParentJobID != "" ||
 		q.PriorityMin != nil || q.PriorityMax != nil || q.AttemptMin != nil || q.AttemptMax != nil ||
 		!q.CreatedFrom.IsZero() || !q.CreatedTo.IsZero() ||

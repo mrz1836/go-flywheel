@@ -369,8 +369,8 @@ type keyHolders struct {
 }
 
 // readKeyHolders reads, on ex, the jobs holding any of keys or activeKeys
-// (keyHoldersSQL), soft-deleted ones included, since a soft-deleted job still
-// holds its key.
+// (keyHoldersSQL), soft-deleted ones included: a delete clears the keys, but a
+// job a host soft-deleted itself still holds its own.
 func readKeyHolders(ctx context.Context, ex Executor, keys, activeKeys []string) (keyHolders, error) {
 	h := keyHolders{byKey: map[string]string{}, byActiveKey: map[string]string{}}
 	query, args, ok := keyHoldersSQL(keys, activeKeys)
@@ -469,8 +469,8 @@ func keySetOf(keys []string) map[string]bool {
 // activeKey, and the key it holds. When the read found neither held, it returns
 // an empty id and activeKey if one was set, else uniqueKey: a key the collision
 // saw held but the read did not has freed since, and that is almost always a
-// live holder reaching a terminal state — a UniqueKey frees only when retention
-// hard-deletes its holder, so a read that finds no unique_key holder is
+// live holder reaching a terminal state — a UniqueKey frees only when its
+// holder is deleted, purged, or removed by retention, so a read that finds no unique_key holder is
 // authoritative about it.
 func (h keyHolders) holderOf(uniqueKey, activeKey string) (id, key string) {
 	if uniqueKey != "" {

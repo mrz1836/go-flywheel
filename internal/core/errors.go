@@ -55,10 +55,11 @@ var ErrAlreadyEnqueued = errors.New("jobs: already enqueued")
 // caller's transaction when InsertOpts.Exec is one. ExistingID is empty only when the
 // holder could not be identified: it left the key's scope before the read (a
 // UniqueActiveKey holder reached a terminal state, which frees the key, or
-// retention hard-deleted a UniqueKey holder), or the read itself failed. A failed
-// read never masks the collision it follows. A soft-deleted job still holds its
-// key — neither unique index excludes deleted_at — so ExistingID can name a job
-// FindJob reports as not found.
+// a delete or retention freed a UniqueKey holder's), or the read itself failed. A failed
+// read never masks the collision it follows. DeleteJob
+// clears the keys of the job it deletes, but a job a host soft-deleted with an
+// UPDATE of its own still holds its key, since neither unique index excludes
+// deleted_at, so ExistingID can then name a job FindJob reports as not found.
 type AlreadyEnqueuedError struct {
 	// ExistingID is the id of the job holding Key, or empty when it could not be
 	// identified.
@@ -68,7 +69,7 @@ type AlreadyEnqueuedError struct {
 	// holder, it is the UniqueActiveKey if the write set one, else the UniqueKey:
 	// the key freed between the collision and the read, and a live holder reaching
 	// a terminal state is what almost always frees one (a UniqueKey frees only
-	// when retention hard-deletes its holder). When the read failed, it is the
+	// when its holder is deleted, purged, or removed by retention). When the read failed, it is the
 	// first key the write set, UniqueKey before UniqueActiveKey.
 	Key string
 }
@@ -506,7 +507,7 @@ var ErrJobRunning = errors.New("flywheel: job is running")
 var ErrJobStateChanged = errors.New("flywheel: job state changed")
 
 // ErrJobNotTerminal is returned when an operator action that needs a finished
-// job, such as DeleteJob, targets one that hasn't finished: a job that is
+// job, such as DeleteJob or PurgeJob, targets one that hasn't finished: a job that is
 // available, retryable, scheduled, or paused. (A running one is refused with
 // ErrJobRunning.) The runtime refuses the write and leaves the job as it was:
 // cancel it first, or wait for it to finish.

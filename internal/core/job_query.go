@@ -99,6 +99,11 @@ type JobQuery struct {
 	// CreatedFrom, and a created window of at most MaxContainmentWindow, under
 	// ArgsContains' rules; on SQLite it returns ErrUnsupportedDialect.
 	ErrorContains string
+	// Deleted lists the soft-deleted jobs instead of the live ones: the jobs
+	// DeleteJob or a BulkJobs delete deleted, until RestoreJob brings one back or
+	// retention or PurgeJob removes it. Every other filter applies as it does to
+	// live jobs. BulkJobs refuses it.
+	Deleted bool
 	// Sort is the order of the page; empty is JobSortNewest.
 	Sort JobSort
 	// Cursor is the NextCursor of the previous page; empty reads the first page.
@@ -119,6 +124,9 @@ type JobListItem struct {
 	// LatestRun summarizes the run of the attempt the job names (jobs.attempt);
 	// nil before the first claim, or when that claim wrote no run.
 	LatestRun *RunSummary `json:"latest_run,omitempty"`
+	// DeletedAt is when the job was soft-deleted; nil on a live one, so it is set
+	// only on a page JobQuery.Deleted asked for.
+	DeletedAt *time.Time `json:"deleted_at,omitempty"`
 }
 
 // RunSummary is the short form of a job's run a list shows.
@@ -154,8 +162,9 @@ const maxRunErrorBytes = 256
 // QueryJobs lists the jobs q matches, one page at a time, reading through db as
 // given, with no transaction of its own. It is the read behind a filtered job
 // list: every field of q narrows the match, a field's values widen it, and
-// soft-deleted jobs never match. Each item carries the job's view, its metadata,
-// and its current attempt's run in summary; no statement it runs loads args.
+// soft-deleted jobs match only with Deleted set, which lists them alone. Each item
+// carries the job's view, its metadata, and its current attempt's run in
+// summary; no statement it runs loads args.
 //
 // # Sorts, and the index each wants
 //
@@ -168,7 +177,9 @@ const maxRunErrorBytes = 256
 // range of jobs_finished per distinct state and merges them, as ListFinished
 // does. JobSortScheduled sorts the jobs its states and filter select, which
 // jobs_ready narrows to the claimable ones within a queue, so its cost grows
-// with that backlog. A parent filter reads jobs_parent_state. No query needs an
+// with that backlog. A parent filter reads jobs_parent_state. Deleted, by
+// id, reads idx_jobs_deleted_at, which holds the deleted jobs alone, and sorts
+// them; the finished sort still walks jobs_finished. No query needs an
 // explorer index to be correct, only to be fast: without one, the host's
 // statement timeout bounds the read. docs/BENCHMARKS.md measures each shape at
 // a million jobs.
@@ -259,7 +270,7 @@ type jobListRow struct {
 }
 
 // jobListColumns is a page's select list, in the order jobListDest scans it:
-// the JobView's columns and the metadata, each qualified with jobs. so the
+// the JobView's columns, the metadata and deleted_at, each qualified with jobs. so the
 // joined run's columns of the same name never capture it, and the run's
 // summary. The error is cut in SQL to maxRunErrorBytes characters, so a page
 // never carries a run's whole message.
@@ -270,7 +281,7 @@ func jobListColumns() string {
 		b.WriteString(c)
 		b.WriteString(", ")
 	}
-	fmt.Fprintf(&b, "jobs.metadata, r.id AS run_id, r.attempt AS run_attempt, r.outcome AS run_outcome, "+
+	fmt.Fprintf(&b, "jobs.metadata, jobs.deleted_at, r.id AS run_id, r.attempt AS run_attempt, r.outcome AS run_outcome, "+
 		"r.error_class AS run_error_class, substr(r.error_message, 1, %d) AS run_error, "+
 		"r.started_at AS run_started_at, r.finished_at AS run_finished_at, r.duration_ms AS run_duration_ms",
 		maxRunErrorBytes)
@@ -280,16 +291,16 @@ func jobListColumns() string {
 // jobListDest returns where a row selected as jobListColumns scans to: r's
 // fields, in the select list's order.
 func jobListDest(r *jobListRow) []any {
-	return append(jobViewDest(&r.Job), (*[]byte)(&r.Job.Metadata),
+	return append(jobViewDest(&r.Job), (*[]byte)(&r.Job.Metadata), &r.Job.DeletedAt,
 		&r.RunID, &r.RunAttempt, &r.RunOutcome, &r.RunErrorClass, &r.RunError,
 		&r.RunStartedAt, &r.RunFinishedAt, &r.RunDurationMs)
 }
 
 // listPageSQL is a page's statement: the jobs where narrows, soft-deleted ones
-// left out, each joined to the run of the attempt it names (the join
+// left out, or with deleted those alone, each joined to the run of the attempt it names (the join
 // ListRunning makes), in order, at most limit of them. The limit binds on a,
 // after the values of where's conditions.
-func listPageSQL(a *sqlArgs, d Dialect, where []string, order string, limit int) string {
+func listPageSQL(a *sqlArgs, d Dialect, where []string, deleted bool, order string, limit int) string {
 	var b strings.Builder
 	b.WriteString("SELECT ")
 	b.WriteString(jobListColumns())
@@ -298,7 +309,11 @@ func listPageSQL(a *sqlArgs, d Dialect, where []string, order string, limit int)
 		b.WriteString(cond)
 		b.WriteString(" AND ")
 	}
-	b.WriteString("jobs.deleted_at IS NULL ORDER BY ")
+	if deleted {
+		b.WriteString("jobs.deleted_at IS NOT NULL ORDER BY ")
+	} else {
+		b.WriteString("jobs.deleted_at IS NULL ORDER BY ")
+	}
 	b.WriteString(order)
 	b.WriteString(" ")
 	b.WriteString(limitSQL(a, d, limit))
@@ -337,13 +352,20 @@ func queryListRows(ctx context.Context, ex Executor, query string, args []any) (
 func queryRows(ctx context.Context, ex Executor, q JobQuery, sortBy JobSort, c *queryCursor, limit int) ([]jobListRow, error) {
 	var a sqlArgs
 	where := jobFilterConds(&a, q, dialectOf(ex))
+	id := "jobs.id"
+	if q.Deleted && dialectOf(ex) != DialectPostgres {
+		// The + keeps SQLite, which guesses without table statistics, from walking
+		// the primary key past every live job: it reads the
+		// deleted jobs' own index and sorts those.
+		id = "+jobs.id"
+	}
 	var order string
 	switch sortBy {
 	case JobSortOldest:
 		if c != nil {
-			where = append(where, "jobs.id > "+a.bind(c.ID))
+			where = append(where, id+" > "+a.bind(c.ID))
 		}
-		order = "jobs.id ASC"
+		order = id + " ASC"
 	case JobSortScheduled:
 		if c != nil {
 			where = append(where, "(jobs.scheduled_at > "+a.bind(*c.Time)+
@@ -352,11 +374,11 @@ func queryRows(ctx context.Context, ex Executor, q JobQuery, sortBy JobSort, c *
 		order = "jobs.scheduled_at ASC, jobs.id ASC"
 	default:
 		if c != nil {
-			where = append(where, "jobs.id < "+a.bind(c.ID))
+			where = append(where, id+" < "+a.bind(c.ID))
 		}
-		order = "jobs.id DESC"
+		order = id + " DESC"
 	}
-	query := listPageSQL(&a, dialectOf(ex), where, order, limit+1)
+	query := listPageSQL(&a, dialectOf(ex), where, q.Deleted, order, limit+1)
 	return queryListRows(ctx, ex, query, a.vals)
 }
 
@@ -376,7 +398,7 @@ func finishedQueryRows(ctx context.Context, ex Executor, q JobQuery, c *queryCur
 			where = append(where, "(jobs.finalized_at < "+a.bind(*c.Time)+
 				" OR (jobs.finalized_at = "+a.bind(*c.Time)+" AND jobs.id < "+a.bind(c.ID)+"))")
 		}
-		query := listPageSQL(&a, dialectOf(ex), where, "jobs.finalized_at DESC, jobs.id DESC", limit+1)
+		query := listPageSQL(&a, dialectOf(ex), where, q.Deleted, "jobs.finalized_at DESC, jobs.id DESC", limit+1)
 		rows, err := queryListRows(ctx, ex, query, a.vals)
 		if err != nil {
 			return nil, fmt.Errorf("read %s page: %w", s, err)
@@ -420,7 +442,7 @@ func distinctStates(states []JobState) []JobState {
 // jobListItemFromRow builds a page item: the job's view, its metadata as stored
 // ({} when empty or NULL), and its run's summary when it has one.
 func jobListItemFromRow(r jobListRow) JobListItem {
-	item := JobListItem{JobView: jobViewFromRow(r.Job), Metadata: json.RawMessage(`{}`)}
+	item := JobListItem{JobView: jobViewFromRow(r.Job), Metadata: json.RawMessage(`{}`), DeletedAt: r.Job.DeletedAt}
 	if len(r.Job.Metadata) > 0 {
 		item.Metadata = json.RawMessage(r.Job.Metadata)
 	}
