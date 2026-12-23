@@ -300,6 +300,9 @@ pool that died holding more than ~65 k leases left a backlog the sweep could nev
   maintenance pass contends with live traffic; widen it when the database is quiet and you want the
   backlog cleared faster. Bound the first retention prune against an old database with `RetentionMaxBatches`
   so it does not run unboundedly — see the retention section of [`RUNBOOK.md`](RUNBOOK.md).
+- **Retention, the parent-scoped controls, replay and `BulkJobs` take at most 5,000 jobs a batch.** A larger
+  `BatchSize` or `RetentionBatchSize` reads as 5,000, which keeps every statement under both databases'
+  bind limits.
 
 <br>
 

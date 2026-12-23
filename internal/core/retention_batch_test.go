@@ -150,7 +150,9 @@ func TestRetentionBatchSizeIsNeverUnbounded(t *testing.T) {
 	assert.Equal(t, defaultRetentionBatchSize, RetentionOpts{BatchSize: -1}.batchSize(),
 		"a negative value selects the default rather than disabling the bound")
 	assert.Equal(t, 9, RetentionOpts{BatchSize: 9}.batchSize(),
-		"a positive value is honored verbatim")
+		"a positive value up to the maximum is honored verbatim")
+	assert.Equal(t, 5000, RetentionOpts{BatchSize: 5001}.batchSize(),
+		"a value above the maximum reads the maximum")
 	assert.Positive(t, defaultRetentionBatchSize, "the default is itself a bound")
 }
 

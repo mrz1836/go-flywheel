@@ -1162,19 +1162,16 @@ type ScopeResult struct {
 
 // ScopeOpts bounds a parent-scoped operation.
 type ScopeOpts struct {
-	// BatchSize is the number of children updated per transaction. Zero or negative
-	// selects defaultScopeBatchSize; it is never unbounded. On PostgreSQL a batch
+	// BatchSize is the number of children updated per transaction: zero or
+	// negative selects 1,000, and above 5,000 reads 5,000. On PostgreSQL a batch
 	// holds its children's row locks until it commits.
 	BatchSize int
 }
 
 // batchSize resolves the configured batch size, applying the default for a
-// non-positive value.
+// non-positive value and the maximum above it.
 func (o ScopeOpts) batchSize() int {
-	if o.BatchSize <= 0 {
-		return defaultScopeBatchSize
-	}
-	return o.BatchSize
+	return boundedBatchSize(o.BatchSize, defaultScopeBatchSize)
 }
 
 // scopeTransition is one parent-scoped operation's state machine: the states it

@@ -19,7 +19,7 @@ const defaultRetentionBatchSize = 1000
 // documented defaults and runs until the backlog is exhausted.
 type RetentionOpts struct {
 	// BatchSize is the number of jobs deleted per transaction. Zero or negative
-	// selects defaultRetentionBatchSize.
+	// selects 1,000, and above 5,000 reads 5,000.
 	//
 	// It bounds transaction duration and lock-hold time, and on PostgreSQL it
 	// also bounds the statement's bind-parameter count — the deletes bind one
@@ -176,12 +176,9 @@ func retentionCutoff(
 }
 
 // batchSize resolves the configured batch size, applying the default for a
-// non-positive value.
+// non-positive value and the maximum above it.
 func (o RetentionOpts) batchSize() int {
-	if o.BatchSize <= 0 {
-		return defaultRetentionBatchSize
-	}
-	return o.BatchSize
+	return boundedBatchSize(o.BatchSize, defaultRetentionBatchSize)
 }
 
 // DeleteFinishedJobs hard-deletes terminal jobs (succeeded, cancelled,

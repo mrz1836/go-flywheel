@@ -69,19 +69,16 @@ type ReplayOpts struct {
 	// control — an actual claim-rate ceiling — is a separate, later capability.
 	Stagger time.Duration
 
-	// BatchSize bounds the transaction per batch. Zero or negative selects the
-	// default; it is never unbounded.
+	// BatchSize is the number of jobs per transaction: zero or negative selects
+	// 1,000, and above 5,000 reads 5,000.
 	BatchSize int
 }
 
 // batchSize resolves the configured batch size, applying defaultScopeBatchSize for
-// a non-positive value — so a replay and the scoped controls bound a transaction
+// a non-positive value and the maximum above it — so a replay and the scoped controls bound a transaction
 // identically, and no value is ever unbounded.
 func (o ReplayOpts) batchSize() int {
-	if o.BatchSize <= 0 {
-		return defaultScopeBatchSize
-	}
-	return o.BatchSize
+	return boundedBatchSize(o.BatchSize, defaultScopeBatchSize)
 }
 
 // replayStates returns the states a replay targets, defaulting an empty States to

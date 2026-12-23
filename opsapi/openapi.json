@@ -2364,7 +2364,7 @@
                 "description": "The body of a replay, of a parent's children or of the jobs its kinds or failure window select, and of its preview. Its retry options sit beside its own, as flywheel.ReplayOpts embeds flywheel.RetryOpts.",
                 "properties": {
                     "batch_size": {
-                        "description": "BatchSize bounds the transaction per batch. Zero or negative selects the default; it is never unbounded.",
+                        "description": "BatchSize is the number of jobs per transaction: zero or negative selects 1,000, and above 5,000 reads 5,000.",
                         "type": "integer"
                     },
                     "budget": {
@@ -2823,7 +2823,7 @@
                 "description": "The body of a pause, resume or cancel of a parent's children.",
                 "properties": {
                     "batch_size": {
-                        "description": "BatchSize is the number of children updated per transaction. Zero or negative selects defaultScopeBatchSize; it is never unbounded. On PostgreSQL a batch holds its children's row locks until it commits.",
+                        "description": "BatchSize is the number of children updated per transaction: zero or negative selects 1,000, and above 5,000 reads 5,000. On PostgreSQL a batch holds its children's row locks until it commits.",
                         "type": "integer"
                     },
                     "reason": {
