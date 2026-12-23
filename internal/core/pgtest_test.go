@@ -98,9 +98,9 @@ const bulkSeedSlicePG = 10_000
 // snapshot older than its own (vacuum aside), whatever schema that transaction
 // writes. A seed of 200k rows in one statement is a single transaction of about
 // ten seconds while a full -race suite loads the server, so a concurrent index
-// build in any parallel test waits it out: past the 5s lock_timeout the
-// documented upgrade DDL sets (TestDocumentedUpgradeDDLPostgres), and on a loaded
-// machine past the concurrent-migration test's one-minute guard.
+// build in any parallel test waits it out: past the 5s LockTimeout the
+// concurrent-migration tests set, and on a loaded machine past their one-minute
+// guard.
 // Slices keep each transaction under a second, so such a build waits for one
 // slice at most.
 func execSeriesInSlicesPG(t testing.TB, db Executor, sql string, n int, args ...any) {

@@ -330,7 +330,7 @@ func tablesOf(names []string, found map[string]expectedTable) expectedSchema {
 // canonicalTables returns s with what compareSchema ignores taken out: each
 // table's columns sorted by name, so a column a later release appended compares
 // equal, and, on SQLite, NOT NULL dropped from the primary-key columns, which
-// the guide's DDL declares and the schema files leave to the key.
+// a host's own DDL may declare and the schema files leave to the key.
 func canonicalTables(d Dialect, s expectedSchema) expectedSchema {
 	out := expectedSchema{Tables: make([]expectedTable, 0, len(s.Tables))}
 	for _, t := range s.Tables {
