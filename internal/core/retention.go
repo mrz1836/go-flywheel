@@ -315,6 +315,13 @@ func DeleteFinishedJobsWithOptions(
 // takes the write lock at its BEGIN, or a savepoint when db is a transaction
 // already. Its statements run on the executor.
 //
+// On PostgreSQL the read locks the jobs it returns until the batch commits, so a
+// forced retry or replay can't put one back to work between the read and the
+// deletes, which go by id alone. PostgreSQL checks the predicate again on a row
+// that changed before it was locked, and leaves it out if it no longer matches.
+// A job another transaction holds is passed over rather than waited for, and a
+// later pass takes it if it is still due. SQLite has one writer at a time.
+//
 // An empty last id means the batch selected no rows, which is how the caller
 // detects exhaustion. It is distinct from a zero count: a batch can select rows
 // whose jobs delete affects fewer rows than the runs delete did.
@@ -341,7 +348,11 @@ func deleteFinishedBatch(
 		if cursor != "" {
 			query += ` AND id > ` + a.bind(cursor)
 		}
-		ids, err := queryStrings(ctx, ex, query+` ORDER BY id LIMIT `+strconv.Itoa(limit), a.vals...)
+		query += ` ORDER BY id LIMIT ` + strconv.Itoa(limit)
+		if dialectOf(ex) == DialectPostgres {
+			query += ` FOR UPDATE SKIP LOCKED`
+		}
+		ids, err := queryStrings(ctx, ex, query, a.vals...)
 		if err != nil {
 			return fmt.Errorf("flywheel: find finished jobs: %w", err)
 		}
