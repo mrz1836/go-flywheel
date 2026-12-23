@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	selfupdate "github.com/mrz1836/go-selfupdate"
@@ -46,7 +47,8 @@ func run(ctx context.Context, args []string, stderr io.Writer) int {
 	root := newRootCmd()
 	root.SetArgs(args)
 	if err := root.ExecuteContext(ctx); err != nil {
-		_, _ = fmt.Fprintln(stderr, "flywheel:", err)
+		// Many of the library's own errors carry the prefix already.
+		_, _ = fmt.Fprintln(stderr, "flywheel:", strings.TrimPrefix(err.Error(), "flywheel: "))
 		return 1
 	}
 	return 0
