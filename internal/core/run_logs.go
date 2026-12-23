@@ -146,7 +146,8 @@ func dropRecordFields(groups []string, a slog.Attr) slog.Attr {
 
 // capture keeps one record the worker logged at or above MinLevel, encoding
 // its attributes with enc, which carries those the worker added with With and
-// WithGroup.
+// WithGroup. A NUL or invalid UTF-8 in either is replaced (storableText): the
+// database would refuse the line on every flush, and every line written with it.
 func (b *runLogBuffer) capture(ctx context.Context, enc slog.Handler, r slog.Record) {
 	if b.truncated() {
 		b.drop()
@@ -156,7 +157,7 @@ func (b *runLogBuffer) capture(ctx context.Context, enc slog.Handler, r slog.Rec
 	if at.IsZero() {
 		at = b.now()
 	}
-	b.add(r.Level, r.Message, b.encode(ctx, enc, r), at.UTC())
+	b.add(r.Level, storableText(r.Message), storableJSON(b.encode(ctx, enc, r)), at.UTC())
 }
 
 // encode returns r's attributes as a JSON object, "{}" for none.
