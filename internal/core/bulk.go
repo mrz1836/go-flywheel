@@ -636,7 +636,7 @@ func (r *bulkRun) applyBatch(ctx context.Context, ex Executor, ids []string) (bu
 	if err != nil {
 		return bulkApplied{}, err
 	}
-	change, skips := r.classify(locked, true)
+	change, skips := r.classify(locked)
 	out := bulkApplied{rows: locked, skips: skips}
 	if len(change) == 0 {
 		return out, nil
@@ -916,7 +916,7 @@ func (r *bulkRun) retry() RetryOpts {
 // preview classifies a dry run's batch and counts it as an apply over an
 // unchanged selection would: the keys it would take are kept for later batches.
 func (r *bulkRun) preview(rows []bulkCandidate) {
-	change, skips := r.classify(rows, true)
+	change, skips := r.classify(rows)
 	r.tally(rows, skips)
 	r.result.Changed += int64(len(change))
 	r.take(change)
@@ -941,12 +941,12 @@ func (r *bulkRun) tally(rows []bulkCandidate, skips []BulkSkipReason) {
 }
 
 // classify sorts a batch's candidates, in id order, into the jobs the action
-// changes and a skip reason for each other. With keys set, a forced retry
-// keeps a terminal job terminal (BulkSkipActiveKey) when another live job holds
-// its UniqueActiveKey, the run took the key earlier, or an earlier job in the
-// batch takes it: of the jobs that share a free key, the first by id goes live.
-func (r *bulkRun) classify(rows []bulkCandidate, keys bool) ([]bulkCandidate, []BulkSkipReason) {
-	keyed := keys && r.forced()
+// changes and a skip reason for each other. A forced retry keeps a terminal job
+// terminal (BulkSkipActiveKey) when another live job holds its UniqueActiveKey,
+// the run took the key earlier, or an earlier job in the batch takes it: of the
+// jobs that share a free key, the first by id goes live.
+func (r *bulkRun) classify(rows []bulkCandidate) ([]bulkCandidate, []BulkSkipReason) {
+	keyed := r.forced()
 	live := map[string]bool{}
 	if keyed {
 		var held []replayCandidate

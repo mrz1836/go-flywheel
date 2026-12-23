@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,13 +85,7 @@ func ListAudit(ctx context.Context, db Executor, p ListAuditParams) (AuditPage, 
 	if err != nil {
 		return AuditPage{}, err
 	}
-	limit := p.Limit
-	switch {
-	case limit <= 0:
-		limit = defaultAuditLimit
-	case limit > MaxReadLimit:
-		limit = MaxReadLimit
-	}
+	limit := readLimit(p.Limit, defaultAuditLimit)
 
 	ex := withSQLiteTimes(db)
 	var (
@@ -153,7 +146,7 @@ func ListAudit(ctx context.Context, db Executor, p ListAuditParams) (AuditPage, 
 	}
 	if len(rows) > limit {
 		last := rows[limit-1]
-		next, err := encodeAuditCursor(auditCursor{Order: order, At: last.CreatedAt.UTC(), ID: last.ID})
+		next, err := encodeJSONCursor(auditCursorPrefix, auditCursor{Order: order, At: last.CreatedAt.UTC(), ID: last.ID})
 		if err != nil {
 			return AuditPage{}, fmt.Errorf("flywheel: list audit: %w", err)
 		}
@@ -253,31 +246,13 @@ type auditCursor struct {
 	ID    string     `json:"i"`
 }
 
-// encodeAuditCursor renders c as an opaque cursor: the prefix, then the key as
-// base64url JSON without padding.
-func encodeAuditCursor(c auditCursor) (string, error) {
-	body, err := json.Marshal(c)
-	if err != nil {
-		return "", fmt.Errorf("encode cursor: %w", err)
-	}
-	return auditCursorPrefix + base64.RawURLEncoding.EncodeToString(body), nil
-}
-
 // decodeAuditCursor reads a cursor ListAudit issued for order, refusing another
 // prefix, a body that does not decode, a zero time or an empty id, and a cursor
 // issued for the other order.
 func decodeAuditCursor(raw string, order AuditOrder) (auditCursor, error) {
 	malformed := newValidationError("cursor", "is malformed: pass the NextCursor of a previous page")
-	body, ok := strings.CutPrefix(raw, auditCursorPrefix)
-	if !ok {
-		return auditCursor{}, malformed
-	}
-	data, err := base64.RawURLEncoding.DecodeString(body)
-	if err != nil {
-		return auditCursor{}, malformed
-	}
 	var c auditCursor
-	if err := json.Unmarshal(data, &c); err != nil || c.ID == "" || c.At.IsZero() {
+	if !decodeJSONCursor(auditCursorPrefix, raw, &c) || c.ID == "" || c.At.IsZero() {
 		return auditCursor{}, malformed
 	}
 	if c.Order != order {

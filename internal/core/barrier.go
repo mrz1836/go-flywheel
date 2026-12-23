@@ -200,11 +200,7 @@ func fireBarrierIfCompleteOn(
 	// twice, and clear the barrier so the continuation's own finalize skips the check.
 	// It is built from the stored spec alone, never from a registry on ctx, so every
 	// path that fires the barrier builds the same row.
-	fu, err := followUpFromBarrierSpec(*kind, spec, parentID)
-	if err != nil {
-		return false, err
-	}
-	d, err := barrierSpecDefaults(spec)
+	fu, d, err := followUpFromBarrierSpec(*kind, spec, parentID)
 	if err != nil {
 		return false, err
 	}
@@ -270,31 +266,21 @@ func fireDiscardedParentsBarriers(ctx context.Context, ex Executor, jobs []recla
 	return nil
 }
 
-// barrierSpecDefaults returns the max attempts, timeout, and tags a barrier spec
-// stored for its continuation. A spec that stored none of them, as one declared
-// without the continuation kind's Defaults, yields zero values, which leave the
-// runtime's max attempts, no timeout, and no tags.
-func barrierSpecDefaults(specJSON jsonText) (*kindDefaults, error) {
+// followUpFromBarrierSpec reconstructs the continuation FollowUp, and the
+// defaults it is built with, from a parent's stored barrier columns. Parent is
+// set so the continuation joins the same generation (and shows up in the
+// parent's own Progress rollup), and the unique key is the parent id, so the
+// barrier enqueues at most one continuation ever — even under a torn retry,
+// where ON CONFLICT DO NOTHING absorbs the second insert.
+//
+// The defaults are the max attempts, timeout, and tags the spec stored. A spec
+// that stored none of them, as one declared without the continuation kind's
+// Defaults, yields zero values, which leave the runtime's max attempts, no
+// timeout, and no tags.
+func followUpFromBarrierSpec(kind string, specJSON jsonText, parentID string) (FollowUp, *kindDefaults, error) {
 	var spec barrierSpec
 	if err := json.Unmarshal(specJSON, &spec); err != nil {
-		return nil, fmt.Errorf("jobs: unmarshal barrier spec: %w", err)
-	}
-	return &kindDefaults{
-		maxAttempts: spec.MaxAttempts,
-		timeout:     time.Duration(spec.TimeoutMs) * time.Millisecond,
-		tags:        spec.Tags,
-	}, nil
-}
-
-// followUpFromBarrierSpec reconstructs the continuation FollowUp from a parent's
-// stored barrier columns. Parent is set so the continuation joins the same
-// generation (and shows up in the parent's own Progress rollup), and the unique key
-// is the parent id, so the barrier enqueues at most one continuation ever — even
-// under a torn retry, where ON CONFLICT DO NOTHING absorbs the second insert.
-func followUpFromBarrierSpec(kind string, specJSON jsonText, parentID string) (FollowUp, error) {
-	var spec barrierSpec
-	if err := json.Unmarshal(specJSON, &spec); err != nil {
-		return FollowUp{}, fmt.Errorf("jobs: unmarshal barrier spec: %w", err)
+		return FollowUp{}, nil, fmt.Errorf("jobs: unmarshal barrier spec: %w", err)
 	}
 	return FollowUp{
 		Kind:          kind,
@@ -304,5 +290,9 @@ func followUpFromBarrierSpec(kind string, specJSON jsonText, parentID string) (F
 		Priority:      spec.Priority,
 		Parent:        true,
 		UniqueKey:     "barrier:" + parentID,
+	}, &kindDefaults{
+		maxAttempts: spec.MaxAttempts,
+		timeout:     time.Duration(spec.TimeoutMs) * time.Millisecond,
+		tags:        spec.Tags,
 	}, nil
 }

@@ -127,13 +127,7 @@ func ListNodes(ctx context.Context, db Executor, p ListNodesParams) ([]NodeInfo,
 	if db == nil {
 		return nil, fmt.Errorf("flywheel: ListNodes: db is nil")
 	}
-	limit := p.Limit
-	switch {
-	case limit <= 0:
-		limit = defaultNodeListLimit
-	case limit > MaxReadLimit:
-		limit = MaxReadLimit
-	}
+	limit := readLimit(p.Limit, defaultNodeListLimit)
 	staleAfter := p.StaleAfter
 	if staleAfter <= 0 {
 		staleAfter = defaultNodeStaleAfter

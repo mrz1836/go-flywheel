@@ -176,20 +176,10 @@ func listRunning(
 			JobID: r.JobID, Kind: r.Kind, Queue: r.Queue,
 			Attempt: r.Attempt, MaxAttempts: r.MaxAttempts,
 			LeasedUntil: r.LeasedUntil, StartedAt: r.StartedAt,
+			ParentJobID: deref(r.ParentJobID), RunID: deref(r.RunID),
+			ExecutorClass: deref(r.ExecutorClass), ExecutorID: deref(r.ExecutorID),
 			Starting: r.RunID == nil,
 			Progress: decodeProgress(r.Progress),
-		}
-		if r.ParentJobID != nil {
-			rj.ParentJobID = *r.ParentJobID
-		}
-		if r.RunID != nil {
-			rj.RunID = *r.RunID
-		}
-		if r.ExecutorClass != nil {
-			rj.ExecutorClass = *r.ExecutorClass
-		}
-		if r.ExecutorID != nil {
-			rj.ExecutorID = *r.ExecutorID
 		}
 		if r.StartedAt != nil {
 			rj.Elapsed = max(now.Sub(*r.StartedAt), 0)

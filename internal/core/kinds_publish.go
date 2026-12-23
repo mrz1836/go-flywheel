@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -63,23 +62,7 @@ func publishKindsSQL(n int) string {
 	var b strings.Builder
 	b.Grow(len(head) + n*(kindColumnCount*6+4) + 64*len(kindRecordColumns))
 	b.WriteString(head)
-	var digits [20]byte
-	p := 0
-	for r := range n {
-		if r > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteByte('(')
-		for c := range kindColumnCount {
-			if c > 0 {
-				b.WriteString(", ")
-			}
-			p++
-			b.WriteByte('$')
-			b.Write(strconv.AppendInt(digits[:0], int64(p), 10))
-		}
-		b.WriteByte(')')
-	}
+	writeValueRows(&b, n, kindColumnCount)
 	b.WriteString(` ON CONFLICT (kind) DO UPDATE SET `)
 	for i, col := range kindRecordColumns {
 		if i > 0 {
@@ -192,9 +175,7 @@ func ListKinds(ctx context.Context, db Executor) ([]KindRecord, error) {
 			FirstPublishedAt: row.FirstPublishedAt,
 			PublishedAt:      row.PublishedAt,
 		}
-		if row.TimeoutMs != nil {
-			out[i].TimeoutMs = *row.TimeoutMs
-		}
+		out[i].TimeoutMs = deref(row.TimeoutMs)
 	}
 	return out, nil
 }

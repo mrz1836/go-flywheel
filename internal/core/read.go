@@ -219,10 +219,7 @@ const MaxReadLimit = 200
 // readLimit resolves a list read's page size: def when limit is not positive,
 // and never more than MaxReadLimit.
 func readLimit(limit, def int) int {
-	if limit <= 0 {
-		return def
-	}
-	return min(limit, MaxReadLimit)
+	return boundedOr(limit, def, MaxReadLimit)
 }
 
 // ListRunsParams configures a ListRuns (or ChildOutputs) page. Limit caps the
@@ -563,10 +560,6 @@ func queryRunRows(ctx context.Context, ex Executor, query string, args ...any) (
 // value that does not decode is a hand-written row, and it reads as no tags
 // rather than failing the whole page it sits on.
 func jobViewFromRow(r jobRow) JobView {
-	parent := ""
-	if r.ParentJobID != nil {
-		parent = *r.ParentJobID
-	}
 	tags := []string{}
 	if len(r.Tags) > 0 {
 		var decoded []string
@@ -579,7 +572,7 @@ func jobViewFromRow(r jobRow) JobView {
 		Kind:          r.Kind,
 		Queue:         r.Queue,
 		State:         r.State,
-		ParentJobID:   parent,
+		ParentJobID:   deref(r.ParentJobID),
 		EnqueuedAt:    r.CreatedAt,
 		Attempt:       r.Attempt,
 		MaxAttempts:   r.MaxAttempts,
@@ -614,12 +607,8 @@ func jobRunViewFromRow(r jobRunRow) JobRunView {
 		Progress:         decodeProgress(r.Progress),
 		ProgressAt:       r.ProgressAt,
 	}
-	if r.ErrorClass != nil {
-		v.ErrorClass = *r.ErrorClass
-	}
-	if r.JobState != nil {
-		v.JobState = *r.JobState
-	}
+	v.ErrorClass = deref(r.ErrorClass)
+	v.JobState = deref(r.JobState)
 	v.ErrorFingerprint = runViewFingerprint(r)
 	if len(r.Output) > 0 {
 		v.Output = json.RawMessage(r.Output)
@@ -653,14 +642,7 @@ func runViewFingerprint(r jobRunRow) string {
 	if !failedOutcome(RunOutcome(r.Outcome)) || r.Kind == "" {
 		return ""
 	}
-	var class, message string
-	if r.ErrorClass != nil {
-		class = *r.ErrorClass
-	}
-	if r.ErrorMessage != nil {
-		message = *r.ErrorMessage
-	}
-	return ErrorFingerprint(r.Kind, ErrorClass(class), message)
+	return ErrorFingerprint(r.Kind, ErrorClass(deref(r.ErrorClass)), deref(r.ErrorMessage))
 }
 
 // isTruncatedOutput reports whether a stored output is a TruncatedOutput: an

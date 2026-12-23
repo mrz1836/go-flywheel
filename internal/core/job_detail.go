@@ -174,8 +174,8 @@ func jobDetailFromRow(row jobDetailRow, bound int) JobDetail {
 		ArgsBytes:       row.ArgsBytes,
 		ArgsOmitted:     bound >= 0 && row.ArgsBytes > bound,
 		Metadata:        json.RawMessage(`{}`),
-		UniqueKey:       derefString(job.UniqueKey),
-		UniqueActiveKey: derefString(job.UniqueActiveKey),
+		UniqueKey:       deref(job.UniqueKey),
+		UniqueActiveKey: deref(job.UniqueActiveKey),
 		TimeoutMs:       job.TimeoutMs,
 		LeasedUntil:     job.LeasedUntil,
 	}

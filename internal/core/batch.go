@@ -61,10 +61,7 @@ const maxBatchSize = 5000
 // boundedBatchSize resolves a requested batch size: def when it is not positive,
 // and maxBatchSize when it is above that.
 func boundedBatchSize(requested, def int) int {
-	if requested <= 0 {
-		return def
-	}
-	return min(requested, maxBatchSize)
+	return boundedOr(requested, def, maxBatchSize)
 }
 
 // BatchItem is one job in a bulk enqueue. Kind names the worker; Args is the
@@ -319,16 +316,8 @@ func nameHolders(ctx context.Context, ex Executor, rows []jobRow, skipped []int,
 		return
 	}
 	for _, i := range skipped {
-		existing[i], _ = holders.holderOf(derefString(rows[i].UniqueKey), derefString(rows[i].UniqueActiveKey))
+		existing[i], _ = holders.holderOf(deref(rows[i].UniqueKey), deref(rows[i].UniqueActiveKey))
 	}
-}
-
-// derefString returns *p, or "" for a nil p.
-func derefString(p *string) string {
-	if p == nil {
-		return ""
-	}
-	return *p
 }
 
 // InsertManyTyped is the generic form of InsertMany: it marshals each args value

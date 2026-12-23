@@ -314,21 +314,5 @@ const periodicSlugsSQL = `SELECT slug FROM job_periodics WHERE slug IN %s`
 // one indexed read.
 func presentPeriodicSlugs(ctx context.Context, ex Executor, slugs []string) ([]string, error) {
 	var args sqlArgs
-	rows, err := ex.Query(ctx, fmt.Sprintf(periodicSlugsSQL, args.bindList(slugs)), args.vals...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var present []string
-	for rows.Next() {
-		var slug string
-		if err := rows.Scan(&slug); err != nil {
-			return nil, err
-		}
-		present = append(present, slug)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return present, rows.Close()
+	return queryStrings(ctx, ex, fmt.Sprintf(periodicSlugsSQL, args.bindList(slugs)), args.vals...)
 }

@@ -657,10 +657,8 @@ func fillGaps(ctx context.Context, d Dialect, inTx func(context.Context, func(Ex
 ) error {
 	for _, table := range gapStatements(d, want, found, gaps) {
 		if err := inTx(ctx, func(tx Executor) error {
-			if d == DialectPostgres && lockTimeout > 0 {
-				if _, err := tx.Exec(ctx, lockTimeoutStatement(lockTimeout)); err != nil {
-					return fmt.Errorf("set lock_timeout: %w", err)
-				}
+			if err := setLocalLockTimeout(ctx, tx, lockTimeout); err != nil {
+				return err
 			}
 			for _, stmt := range table.statements {
 				if _, err := tx.Exec(ctx, stmt); err != nil {

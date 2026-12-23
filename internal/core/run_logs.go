@@ -56,24 +56,12 @@ type RunLogCapture struct {
 
 // lines resolves MaxLines against its default and its maximum.
 func (c RunLogCapture) lines() int {
-	switch {
-	case c.MaxLines <= 0:
-		return DefaultRunLogLines
-	case c.MaxLines > MaxRunLogLines:
-		return MaxRunLogLines
-	}
-	return c.MaxLines
+	return boundedOr(c.MaxLines, DefaultRunLogLines, MaxRunLogLines)
 }
 
 // bytes resolves MaxBytes against its default and its maximum.
 func (c RunLogCapture) bytes() int {
-	switch {
-	case c.MaxBytes <= 0:
-		return DefaultRunLogBytes
-	case c.MaxBytes > MaxRunLogBytes:
-		return MaxRunLogBytes
-	}
-	return c.MaxBytes
+	return boundedOr(c.MaxBytes, DefaultRunLogBytes, MaxRunLogBytes)
 }
 
 // runLogBuffer is one attempt's captured lines between its worker and the

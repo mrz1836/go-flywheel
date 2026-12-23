@@ -162,8 +162,8 @@ func JobTree(ctx context.Context, db Executor, rootJobID string, p JobTreeParams
 	if err != nil {
 		return JobTreeResult{}, fmt.Errorf("flywheel: job tree: %w", err)
 	}
-	maxDepth := treeBound(p.MaxDepth, DefaultTreeDepth, MaxTreeDepth)
-	maxNodes := treeBound(p.MaxNodes, DefaultTreeNodes, MaxTreeNodes)
+	maxDepth := boundedOr(p.MaxDepth, DefaultTreeDepth, MaxTreeDepth)
+	maxNodes := boundedOr(p.MaxNodes, DefaultTreeNodes, MaxTreeNodes)
 
 	w := treeWalk{nodes: []treeWalkNode{{view: root}}, listed: map[string]bool{root.ID: true}}
 	level := []int{0}
@@ -173,15 +173,6 @@ func JobTree(ctx context.Context, db Executor, rootJobID string, p JobTreeParams
 		}
 	}
 	return JobTreeResult{Root: w.build(0, 0), Nodes: len(w.nodes), Truncated: w.truncated}, nil
-}
-
-// treeBound resolves a JobTree bound: def when v is not positive, and never
-// more than maxV.
-func treeBound(v, def, maxV int) int {
-	if v <= 0 {
-		return def
-	}
-	return min(v, maxV)
 }
 
 // treeWalk is a JobTree walk in progress: the nodes listed so far, in the order

@@ -460,16 +460,14 @@ func jobListItemFromRow(r jobListRow) JobListItem {
 	}
 	run := &RunSummary{
 		RunID:      *r.RunID,
-		Attempt:    derefInt(r.RunAttempt),
-		Outcome:    derefString(r.RunOutcome),
-		ErrorClass: derefString(r.RunErrorClass),
-		Error:      runErrorLine(derefString(r.RunError)),
+		Attempt:    deref(r.RunAttempt),
+		Outcome:    deref(r.RunOutcome),
+		ErrorClass: deref(r.RunErrorClass),
+		Error:      runErrorLine(deref(r.RunError)),
 		FinishedAt: r.RunFinishedAt,
 		DurationMs: r.RunDurationMs,
 	}
-	if r.RunStartedAt != nil {
-		run.StartedAt = *r.RunStartedAt
-	}
+	run.StartedAt = deref(r.RunStartedAt)
 	item.LatestRun = run
 	return item
 }
@@ -481,14 +479,6 @@ func runErrorLine(s string) string {
 		s = s[:i]
 	}
 	return truncate(s, maxRunErrorBytes)
-}
-
-// derefInt returns *p, or 0 when p is nil.
-func derefInt(p *int) int {
-	if p == nil {
-		return 0
-	}
-	return *p
 }
 
 // validateJobFilter refuses a filter QueryJobs and CountJobs cannot run, before
@@ -646,14 +636,30 @@ type queryCursor struct {
 	ID   string     `json:"id"`
 }
 
-// encodeQueryCursor renders c as an opaque cursor: the prefix, then the key as
-// base64url JSON without padding.
-func encodeQueryCursor(c queryCursor) (string, error) {
-	body, err := json.Marshal(c)
+// encodeJSONCursor renders key as an opaque cursor: prefix, which names the read
+// the cursor belongs to, then the key as base64url JSON without padding.
+func encodeJSONCursor(prefix string, key any) (string, error) {
+	body, err := json.Marshal(key)
 	if err != nil {
 		return "", fmt.Errorf("encode cursor: %w", err)
 	}
-	return queryCursorPrefix + base64.RawURLEncoding.EncodeToString(body), nil
+	return prefix + base64.RawURLEncoding.EncodeToString(body), nil
+}
+
+// decodeJSONCursor reads into key a cursor encodeJSONCursor rendered with prefix,
+// and reports false for a body that does not decode or for any other prefix.
+func decodeJSONCursor(prefix, raw string, key any) bool {
+	body, ok := strings.CutPrefix(raw, prefix)
+	if !ok {
+		return false
+	}
+	data, err := base64.RawURLEncoding.DecodeString(body)
+	return err == nil && json.Unmarshal(data, key) == nil
+}
+
+// encodeQueryCursor renders c as an opaque cursor.
+func encodeQueryCursor(c queryCursor) (string, error) {
+	return encodeJSONCursor(queryCursorPrefix, c)
 }
 
 // decodeQueryCursor reads a cursor QueryJobs issued for sortBy, refusing another
@@ -661,16 +667,8 @@ func encodeQueryCursor(c queryCursor) (string, error) {
 // its time, and a cursor another sort issued.
 func decodeQueryCursor(raw string, sortBy JobSort) (queryCursor, error) {
 	malformed := newValidationError("cursor", "is malformed: pass the NextCursor of a previous page")
-	body, ok := strings.CutPrefix(raw, queryCursorPrefix)
-	if !ok {
-		return queryCursor{}, malformed
-	}
-	data, err := base64.RawURLEncoding.DecodeString(body)
-	if err != nil {
-		return queryCursor{}, malformed
-	}
 	var c queryCursor
-	if err := json.Unmarshal(data, &c); err != nil || c.ID == "" {
+	if !decodeJSONCursor(queryCursorPrefix, raw, &c) || c.ID == "" {
 		return queryCursor{}, malformed
 	}
 	if c.Sort != sortBy {

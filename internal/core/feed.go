@@ -255,13 +255,13 @@ func queryFeedEntries(ctx context.Context, ex Executor, query string, args ...an
 		}
 		e := feedEntry{RunFinish: RunFinish{FinishedAt: at, RunID: runID}, found: id != nil}
 		if e.found {
-			e.JobID = derefString(jobID)
-			e.Kind = derefString(kind)
-			e.Queue = derefString(queue)
-			e.Attempt = derefInt(attempt)
-			e.Outcome = derefString(outcome)
-			e.JobState = derefString(jobState)
-			e.ErrorClass = derefString(errorClass)
+			e.JobID = deref(jobID)
+			e.Kind = deref(kind)
+			e.Queue = deref(queue)
+			e.Attempt = deref(attempt)
+			e.Outcome = deref(outcome)
+			e.JobState = deref(jobState)
+			e.ErrorClass = deref(errorClass)
 			e.Superseded = superseded != 0
 			e.DurationMs = duration
 		}

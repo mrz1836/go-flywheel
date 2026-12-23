@@ -340,17 +340,7 @@ func scannedTime(v any) (time.Time, error) {
 func (w windowAgg) observeFailure(
 	kind, id string, finishedAt time.Time, class, fingerprint, message, jobState *string,
 ) {
-	var c, msg string
-	if class != nil {
-		c = *class
-	}
-	if message != nil {
-		msg = *message
-	}
-	fp := ""
-	if fingerprint != nil {
-		fp = *fingerprint
-	}
+	c, msg, fp := deref(class), deref(message), deref(fingerprint)
 	if fp == "" {
 		fp = ErrorFingerprint(kind, ErrorClass(c), msg)
 	}

@@ -492,7 +492,7 @@ func (l *DBLimiter) Sweep(ctx context.Context) (int, error) {
 func (l *DBLimiter) sweepBatch(ctx context.Context, now time.Time, limit int) (int, error) {
 	var deleted int
 	err := inTx(ctx, l.db, func(ex Executor) error {
-		tokens, err := expiredHoldTokens(ctx, ex, now, limit)
+		tokens, err := queryStrings(ctx, ex, fmt.Sprintf(expiredHoldsSQL, limit), now)
 		if err != nil {
 			return fmt.Errorf("find expired holds: %w", err)
 		}
@@ -511,28 +511,6 @@ func (l *DBLimiter) sweepBatch(ctx context.Context, now time.Time, limit int) (i
 		return 0, fmt.Errorf("flywheel: limiter sweep: %w", err)
 	}
 	return deleted, nil
-}
-
-// expiredHoldTokens reads expiredHoldsSQL on ex, and closes its rows before it
-// returns, so the delete can run on the same transaction.
-func expiredHoldTokens(ctx context.Context, ex Executor, now time.Time, limit int) ([]string, error) {
-	rows, err := ex.Query(ctx, fmt.Sprintf(expiredHoldsSQL, limit), now)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var tokens []string
-	for rows.Next() {
-		var token string
-		if err := rows.Scan(&token); err != nil {
-			return nil, err
-		}
-		tokens = append(tokens, token)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return tokens, rows.Close()
 }
 
 // RunSweeper runs Sweep on the configured interval until ctx is cancelled. It

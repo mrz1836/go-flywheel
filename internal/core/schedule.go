@@ -636,9 +636,7 @@ func periodicViewFromRow(r jobPeriodicRow) PeriodicView {
 		v.Cron = *r.CronExpr
 		v.TimeZone = cronTimeZone(v.Cron)
 	}
-	if r.IntervalSeconds != nil {
-		v.IntervalSeconds = *r.IntervalSeconds
-	}
+	v.IntervalSeconds = deref(r.IntervalSeconds)
 	return v
 }
 

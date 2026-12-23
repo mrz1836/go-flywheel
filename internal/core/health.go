@@ -279,17 +279,11 @@ func RecentFailures(ctx context.Context, db Executor, p RecentFailuresParams) ([
 			Queue:   jobs[i].Queue,
 			Attempt: jobs[i].Attempt,
 		}
-		if jobs[i].FinalizedAt != nil {
-			v.FinalizedAt = *jobs[i].FinalizedAt
-		}
+		v.FinalizedAt = deref(jobs[i].FinalizedAt)
 		if run, ok := latest[jobs[i].ID]; ok {
 			v.Attempt = run.Attempt
-			if run.ErrorClass != nil {
-				v.ErrorClass = *run.ErrorClass
-			}
-			if run.ErrorMessage != nil {
-				v.ErrorMessage = *run.ErrorMessage
-			}
+			v.ErrorClass = deref(run.ErrorClass)
+			v.ErrorMessage = deref(run.ErrorMessage)
 		}
 		views[i] = v
 	}
