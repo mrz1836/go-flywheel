@@ -258,7 +258,7 @@ begins on it:
 | Step | Statement | PostgreSQL | SQLite |
 |---|---|---|---|
 | Claim | a `WITH … FOR UPDATE SKIP LOCKED` CTE and `UPDATE … RETURNING` on PostgreSQL; a `SELECT` then an `UPDATE` of the selected ids in one transaction on SQLite | 1 | 4 (`BEGIN`, `SELECT`, `UPDATE`, `COMMIT`) |
-| Run stub | `INSERT INTO job_runs` of the attempt's eleven columns | 1 | 1 |
+| Run stub | `INSERT INTO job_runs … SELECT … FROM jobs WHERE id = …` of the attempt's eleven columns, so a job purged since its claim gets no run; `FOR KEY SHARE` on PostgreSQL | 1 | 1 |
 | Lease renewal, each heartbeat | `UPDATE jobs SET leased_until, updated_at` under the fence | 1 | 1 |
 | Progress, when it changed | `UPDATE job_runs SET progress, progress_at` by id | 1 | 1 |
 | Finalize | in one transaction: the stub's start, the job's state under the fence, the run row and its finish entry | 5 | 6 |
@@ -268,7 +268,7 @@ begins on it:
 | `CompleteTx`, on the worker's transaction | in a savepoint: the job's state under the fence, the run row and its finish entry, with the follow-ups, a barrier's declaration and a child's barrier check as a finalize's | 4 (`SAVEPOINT`, `UPDATE`, `WITH`, `RELEASE`) | 5 (`SAVEPOINT`, `UPDATE`, `UPDATE`, `INSERT`, `RELEASE`) |
 | … the runner's confirmation, after the worker's `CompleteTx` | `SELECT outcome, superseded FROM job_runs` by id, in place of the finalize when the worker's commit landed, and on a renewal that finds the claim gone | 1 | 1 |
 | State read after a lost claim, with `CooperativeCancel` | `SELECT state FROM jobs` by id | 1 | 1 |
-| Captured log lines, with `CaptureLogs` | `INSERT INTO job_run_logs … ON CONFLICT DO NOTHING`, up to 500 lines each, each committing on its own | 1 per 500 lines | 1 per 500 lines |
+| Captured log lines, with `CaptureLogs` | `INSERT INTO job_run_logs … SELECT … ON CONFLICT DO NOTHING` while the run's row exists, read `FOR KEY SHARE` on PostgreSQL, up to 500 lines each, each committing on its own | 1 per 500 lines | 1 per 500 lines |
 
 The fence is `id = $1 AND state = 'running' AND lease_token = $2 AND deleted_at IS NULL`: the renewal and the
 finalize touch a job only while it is running under the attempt's own claim ([the contract](CONTRACT.md)). A
@@ -397,7 +397,7 @@ the call is handed your transaction:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
-| A retention batch | `BEGIN`; the batch's ids, `SELECT id FROM jobs WHERE state IN (…) AND finalized_at IS NOT NULL AND …`, after the previous batch's last id, `ORDER BY id LIMIT` the batch size, `FOR UPDATE SKIP LOCKED`, so a job a retry holds is passed over; its runs' finish keys; `DELETE FROM job_run_finishes WHERE (finished_at, run_id) IN (($1, $2), …)`, 1,000 keys a statement; the `DELETE` of the batch's run-log lines, runs and jobs, each by `IN (…)`; `COMMIT`. With retention rules, the cutoff is a `CASE` over kind and state that compares `finalized_at` with the most specific rule's cutoff | the same, without `FOR UPDATE SKIP LOCKED` |
+| A retention batch | `BEGIN`; the batch's ids, `SELECT id FROM jobs WHERE state IN (…) AND finalized_at IS NOT NULL AND …`, after the previous batch's last id, `ORDER BY id LIMIT` the batch size, `FOR UPDATE SKIP LOCKED`, so a job a retry holds is passed over; its runs' finish keys, every run read `FOR UPDATE`; `DELETE FROM job_run_finishes WHERE (finished_at, run_id) IN (($1, $2), …)`, 1,000 keys a statement; the `DELETE` of the batch's run-log lines, runs and jobs, each by `IN (…)`; `COMMIT`. With retention rules, the cutoff is a `CASE` over kind and state that compares `finalized_at` with the most specific rule's cutoff | the same, without `FOR UPDATE SKIP LOCKED` |
 | A control-history prune batch | `BEGIN`; up to a batch of ids created before the cutoff, oldest first by `(created_at, id)`; their `DELETE`; `COMMIT` | the same |
 | `RetentionStatus` | the rollup progress read; for each row, the oldest finished job of each state it decides, `ORDER BY finalized_at LIMIT 1`, and its due jobs counted in a subquery capped at the cap plus one; past the cap, the planner's estimate from `EXPLAIN (FORMAT JSON)` | the same, with no estimate |
 | A rolled hour | the window's `SELECT` over `job_run_finishes` and the hour's enqueue counts over the jobs primary key; `BEGIN`; `SELECT pg_advisory_xact_lock($1, $2)`, keyed on the hour; with the guard (`RebuildStats`, a backfill's re-roll), the stored total's `SELECT`; the hour's `DELETE` and, when the recompute has rows, one multi-row `INSERT … ON CONFLICT (key) DO UPDATE` in `job_stats_hourly`, then the same in `job_error_groups_hourly`, more than one only past the rows a statement can bind (2,259 and 6,553; on SQLite 1,129 and 3,276); the progress `UPDATE`; `COMMIT` | the same, without the lock: SQLite has one writer |
@@ -427,7 +427,7 @@ for instance). None opens a transaction of its own, and none writes:
 
 | Call | Statements | PostgreSQL | SQLite |
 |---|---|---|---|
-| `QueryJobs` | the page: the job filter's conditions, the sort's keyset condition, `deleted_at IS NULL` (`IS NOT NULL` with `Deleted`, which `idx_jobs_deleted_at` serves), each job `LEFT JOIN`ed to the run of the attempt it names, `ORDER BY` the sort, `LIMIT` the page plus one; the finished sort reads one such page per state and merges them | 1, or 1 per state | the same |
+| `QueryJobs` | the page: the job filter's conditions, the sort's keyset condition, `deleted_at IS NULL` (`IS NOT NULL` with `Deleted`, which `idx_jobs_deleted_at` serves), each job `LEFT JOIN`ed to the run of the attempt it names, `ORDER BY` the sort, `LIMIT` the page plus one; with `Deleted` the page is cut in a subquery before the join, its sort spelled so that no index in page order serves it; the finished sort reads one such page per state and merges them | 1, or 1 per state | the same |
 | `CountJobs` | `SELECT count(*) FROM (SELECT 1 FROM jobs WHERE … LIMIT` the cap plus one`) AS capped`; past the cap, `EXPLAIN (FORMAT JSON)` of the same sub-select without its limit, for the estimate | 1, or 2 past the cap | 1 |
 | `FindJob`, `WaitForJob` (each poll) | the job's view columns by primary key, `LIMIT 1` | 1 | 1 |
 | `GetJob` | the job by primary key, its args measured in SQL and selected only within the bound; the run of its current attempt by `(job_id, attempt)`, when it has one | 1 or 2 | 1 or 2 |
@@ -504,7 +504,7 @@ statements:
 | `RescheduleJob`, `SetJobPriority`, `PauseJob`, `ResumeJob` | the job's `SELECT … LIMIT 1` (`FOR UPDATE` on PostgreSQL); its `UPDATE`, guarded on the state it read; the control history's `INSERT`. A change that is already made (the priority it has, a pause of a paused job) stops after the `SELECT` | 3, or 1 |
 | `DeleteJob` | the job's locked `SELECT`; the `UPDATE` that sets `deleted_at` and clears both unique keys; the `INSERT` | 3 |
 | `RestoreJob` | the job's locked `SELECT`, deleted or not: a job that is not deleted stops there; the `UPDATE` that clears `deleted_at`; the job's own barrier check, as a finalize runs a parent's; the `INSERT` | 4 and up, or 1 |
-| `PurgeJob` | the job's locked `SELECT`, deleted or not; its runs' finish keys; the finish entries (when there are any), run-log lines, runs and the job's row, each a `DELETE`, the row's hard; the `INSERT` | 6 or more |
+| `PurgeJob` | the job's locked `SELECT`, deleted or not; its runs' finish keys, every run locked (`FOR UPDATE` on PostgreSQL); the finish entries (when there are any), run-log lines, runs and the job's row, each a `DELETE`, the row's hard; the `INSERT` | 6 or more |
 | `RetryJob`, `RetryJobWithOptions` | the locked `SELECT`, whose state `IfState` is compared with: a mismatch stops there; with `Force` on a cancelled job, unless `AllowRunning`, a count of its attempt's runs still `started`; the guarded `UPDATE`; the `INSERT`. An `UPDATE` a newer live job's `UniqueActiveKey` refuses rolls the savepoint back, then the job's key and its holder are read on the executor the retry was given | 3 or 4; refused by a key, 2 or 3, then 2 |
 | `CancelJob` | the locked `SELECT`; the guarded `UPDATE`; for a child, its parent's barrier check, as a finalize runs it ([What a runner runs](#what-a-runner-runs)); the `INSERT` | 3, or 4 and up |
 | `PauseByParent`, `ResumeByParent`, `CancelByParent` | before the first batch and outside any transaction, the running and the terminal children counted; then each batch: up to `BatchSize` source-state children's ids, `LIMIT` bound on PostgreSQL; their states, `ORDER BY id` (`FOR UPDATE` on PostgreSQL); the `UPDATE` guarded on the source states, `RETURNING id`; for a cancel, the parent's barrier check; one `INSERT` of an entry per changed child | 2, then 4 a batch, 5 a cancel's |
@@ -664,7 +664,25 @@ What each path does with a deleted job:
 | `RetentionStatus`, retention, `flywheel prune` | counted as due and removed like any finished job |
 | The control history | every entry is kept |
 
-`QueryJobs` and `CountJobs` with `JobQuery.Deleted` read the deleted jobs, off `idx_jobs_deleted_at`. The
+**A purge under a running attempt.** A cancel does not wait for its attempt, so a cancelled job can be purged
+while its worker still runs. Everything that deletes a job's rows finds them through the job, so a row written
+after that would never be deleted. The attempt's writes are therefore tied to the row above them, in the same
+statement: its run row to the job's, its log lines and its finish to the run's. On PostgreSQL each takes the
+weakest lock that conflicts with the delete (`FOR KEY SHARE`), and the purge, like a retention batch, locks
+the runs before it deletes anything, so whichever comes second waits, and then deletes the write or finds
+nothing to write to. The attempt ends superseded.
+
+**Deleted jobs still sit in `jobs_finished`.** That index has no `deleted_at` in it, so a read of recently
+finished jobs steps over each deleted one it meets: `RecentFailures`, `ListFinished`, `QueryJobs` with the
+finished sort. Without retention, or with a window much longer than your habit of deleting, those reads slow
+down as deletes pile up at the recent end. Run retention, which removes deleted jobs with the rest, or purge
+the jobs you mean to be rid of rather than deleting them.
+
+`QueryJobs` and `CountJobs` with `JobQuery.Deleted` read the deleted jobs, off `idx_jobs_deleted_at`. Each
+page sorts every deleted job the filter matches, so it costs what the deleted jobs do, however many live ones
+there are: on PostgreSQL with 400,000 jobs, 3 to 4 ms with the oldest 4,000 deleted, where a walk of the
+primary key took 46 to 116 ms, and 26 to 36 ms with 100,000 deleted. On SQLite the finished sort of deleted jobs walks
+`jobs_finished`. The
 other statements that reach them do so on purpose:
 the lookup of who holds a unique key, the stats history (a run of a soft-deleted job still happened), seeding a run's history, the read of
 each failed job's final attempt behind `RecentFailures` (its ids come from a page that already left

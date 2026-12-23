@@ -6343,7 +6343,7 @@
         },
         "/v1/jobs/{id}/purge": {
             "post": {
-                "description": "Removes one finished job — succeeded, cancelled, or discarded — from the database at once, soft-deleted or not, with everything the runtime stored for it: its args, its runs with their outputs and errors, their captured log lines, and their finish-log entries, in the order DeleteFinishedJobs deletes them. It is how to erase a job's data on purpose, and it cannot be undone.",
+                "description": "Removes the job, deleted before or not, with its args, its runs with their outputs and errors, their log lines and their finish-log entries. It cannot be undone. The control history stays: the reasons typed, and, when the job was deleted before this purge, the unique keys that delete recorded. If a key holds data to erase, purge the job without deleting it first. An error group already rolled up keeps its sample message.",
                 "operationId": "purgeJob",
                 "parameters": [
                     {

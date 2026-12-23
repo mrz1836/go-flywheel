@@ -801,7 +801,12 @@ func writeRoutes() []route {
 		},
 		{
 			method: http.MethodPost, path: "/v1/jobs/{id}/purge", action: ActionJobsPurge, op: "purgeJob", fn: "PurgeJob",
-			summary: "Erase one finished job and its runs for good", body: reasonRequest{}, status: http.StatusNoContent,
+			summary: "Erase one finished job and its runs for good",
+			description: "Removes the job, deleted before or not, with its args, its runs with their outputs and errors, their " +
+				"log lines and their finish-log entries. It cannot be undone. The control history stays: the reasons typed, and, " +
+				"when the job was deleted before this purge, the unique keys that delete recorded. If a key holds data to erase, " +
+				"purge the job without deleting it first. An error group already rolled up keeps its sample message.",
+			body: reasonRequest{}, status: http.StatusNoContent,
 			changes: true, notFound: []string{codeJobNotFound}, conflict: []string{codeJobRunning, codeJobNotTerminal},
 			write: writer(func(ctx context.Context, in *writeIn, _ *reasonRequest) (any, error) {
 				return nil, flywheel.PurgeJob(ctx, in.db, in.path("id"))
