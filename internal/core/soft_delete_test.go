@@ -759,11 +759,16 @@ func checkCooperativeCancelOfADeletedJob(t *testing.T, db Executor) {
 		case <-ctx.Done():
 			cause = context.Cause(ctx)
 			return Result{}, ctx.Err()
-		case <-time.After(10 * time.Second):
+		case <-time.After(coopHung):
 			return Result{}, nil
 		}
 	}}
-	r := runLogRunner(t, db, driverForTest(t, db), w, func(c *RunnerConfig) { c.CooperativeCancel = true })
+	// At runLogHeartbeat a renewal has 18ms on PostgreSQL, which a loaded machine
+	// can miss for as long as the test waits: each miss drops the connection, and
+	// the next renewal must open one inside its own 18ms. This driver renews
+	// without that deadline.
+	d := newGatedRenewDriver(driverForTest(t, db))
+	r := runLogRunner(t, db, d, w, func(c *RunnerConfig) { c.CooperativeCancel = true })
 	require.NoError(t, r.RunUntilIdle(context.Background()))
 	require.ErrorIs(t, cause, ErrJobCancelled)
 	assert.Equal(t, string(OutcomeCancelled), loadRun(t, db, runID).Outcome)
