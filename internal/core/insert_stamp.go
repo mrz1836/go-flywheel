@@ -65,7 +65,8 @@ const (
 	// its finalize.
 	InsertSourceFollowUp InsertSource = "follow_up"
 	// InsertSourceBarrier is a barrier's continuation, fired by the finalize or
-	// the lease sweep that made the generation's last pending child terminal.
+	// the lease sweep that made the generation's last pending child terminal, or
+	// by the declaring finalize when it left no child pending.
 	InsertSourceBarrier InsertSource = "barrier"
 )
 
@@ -79,8 +80,9 @@ type InsertInfo struct {
 	Source InsertSource
 	// SpawnedBy is the job that caused the insert: the finishing job, for a
 	// follow-up; for a barrier continuation, the child whose finalize fired it,
-	// or the last child whose discard by the lease sweep fired it. It is empty
-	// for any other source.
+	// or the last child whose discard by the lease sweep fired it, or the
+	// declaring job itself, when its children collided with existing unique keys
+	// and none was left to wait for. It is empty for any other source.
 	SpawnedBy string
 	// ParentJobID is the parent the new job records; empty when it has none.
 	ParentJobID string
@@ -333,6 +335,11 @@ func withInsertClient(ctx context.Context, c *Client) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, insertClientKey{}, c)
+}
+
+// withoutInsertClient returns ctx carrying no Client, so no hook runs on it.
+func withoutInsertClient(ctx context.Context) context.Context {
+	return context.WithValue(ctx, insertClientKey{}, (*Client)(nil))
 }
 
 // insertHookFrom returns the InsertHook of the Client ctx carries, or nil when

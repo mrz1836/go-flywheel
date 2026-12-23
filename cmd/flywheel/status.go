@@ -191,7 +191,7 @@ func renderStatusText(w io.Writer, r statusReport) error {
 				continue
 			}
 			_, _ = fmt.Fprintf(tw, "    - %s\t%s\t%s\tnext %s\n",
-				s.Slug, s.Kind, scheduleWhen(s), s.NextRunAt.Format("2006-01-02 15:04:05"))
+				s.Slug, s.Kind, scheduleWhen(s), s.NextRunAt.Local().Format("2006-01-02 15:04:05"))
 		}
 		if err := tw.Flush(); err != nil {
 			return err

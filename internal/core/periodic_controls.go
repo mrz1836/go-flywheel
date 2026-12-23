@@ -105,8 +105,8 @@ func PausePeriodic(ctx context.Context, db Executor, slug string) error {
 //   - db: the database, or a caller's transaction.
 //   - slug: the definition to resume.
 //
-// Returns ErrPeriodicNotFound when no definition has the slug, or the parse
-// error of a stored cron expression that no longer parses.
+// Returns ErrPeriodicNotFound when no definition has the slug, or an error when
+// the stored cron expression no longer parses or matches no time.
 //
 // Side effects: clears job_periodics.paused_at and the paused_by columns,
 // writes next_run_at and updated_at, and writes the entry, in a transaction of
@@ -182,8 +182,8 @@ func ResumePeriodic(ctx context.Context, db Executor, slug string) error {
 //   - slug: the definition whose missed fires to skip.
 //
 // Returns the definition's next fire, and ErrPeriodicNotFound when no
-// definition has the slug, or the parse error of a stored cron expression that
-// no longer parses.
+// definition has the slug, or an error when the stored cron expression no longer
+// parses or matches no time.
 //
 // Side effects: writes job_periodics.next_run_at and updated_at, and the entry,
 // in a transaction of its own (a savepoint in a caller's transaction).
@@ -598,15 +598,18 @@ func resumedNextRun(row jobPeriodicRow, now time.Time) (time.Time, error) {
 	}
 	switch {
 	case row.IntervalSeconds != nil && *row.IntervalSeconds > 0:
-		interval := time.Duration(*row.IntervalSeconds) * time.Second
-		passed := int64(now.Sub(row.NextRunAt) / interval)
-		return row.NextRunAt.Add(time.Duration(passed+1) * interval), nil
+		if row.NextRunAt.IsZero() {
+			// No fire was ever computed, so there is no phase to keep.
+			return now.Add(time.Duration(*row.IntervalSeconds) * time.Second), nil
+		}
+		_, next := intervalBuckets(row.NextRunAt, *row.IntervalSeconds, now, 1)
+		return next, nil
 	case row.CronExpr != nil && *row.CronExpr != "":
 		schedule, err := cron.ParseStandard(*row.CronExpr)
 		if err != nil {
 			return time.Time{}, fmt.Errorf("parse cron %q: %w", *row.CronExpr, err)
 		}
-		return schedule.Next(now), nil
+		return nextCronMatch(schedule, *row.CronExpr, now)
 	default:
 		return time.Time{}, fmt.Errorf("%w: %q", errPeriodicNoSchedule, row.Slug)
 	}

@@ -981,6 +981,13 @@ can store is capped, and a cut record says so:
 - **Panics.** A worker that panics fails its attempt with `jobs: worker panicked: <value>`, and the run's
   `error_payload` keeps the goroutine's stack at the panic (`"stack"`, up to 16 KiB), which
   `JobRunView.ErrorStack` reports.
+- **Bytes PostgreSQL cannot store.** A NUL or invalid UTF-8 in an output, an error, a stack, or a
+  follow-up's args or metadata is stored as U+FFFD, on both databases, so a stray byte in a command's
+  output does not cost the run its record. The same goes for captured log lines and progress. A kind, a
+  queue or an executor class is never altered: a follow-up or barrier that names such a one is refused.
+- **An output that cannot be stored at all**, such as one JSON cannot encode. A failed, snoozed or
+  cancelled attempt keeps its outcome without the output, and its error says why. A successful one is
+  discarded with the reason, since a retry would return the same output.
 
 **The lifetime of `job_runs.id`, so you can decide your FK's `ON DELETE`:**
 
@@ -1195,7 +1202,9 @@ _, err := flywheel.Insert(ctx, client, Invoice{ID: id}, flywheel.InsertOpts{
   replace `request_id`. The merged object is at most `MaxMetadataBytes` (8 KiB).
 - **A refusal writes nothing.** A bad tag or an oversized metadata object fails the insert with a
   `*ValidationError` naming `tags` or `metadata`. `InsertMany` checks every item before its first chunk
-  and names the item; a follow-up's refusal fails its finalize, as a follow-up that cannot be built does.
+  and names the item; a follow-up's refusal discards the job that returned it, with the reason on
+  its run. If only the insert hook's metadata is at fault, the finalize fails instead and the lease sweep
+  recovers the job.
 
 **One hook stamps every insert.** Passing the same metadata at every call site misses the jobs no call
 site creates: follow-ups, periodic fires, barrier continuations. An `InsertHook` on the Client covers them:
@@ -1377,8 +1386,9 @@ a request above the dialect maximum is clamped down, not rejected.
 
 **The follow-up fan-out is bounded the same way.** A worker's `Result.FollowUps` is enqueued inside the
 finalize transaction, so an unbounded fan-out is an unbounded, lock-holding transaction. The children
-are inserted in chunks, and the total is capped: a fan-out past the limit fails the finalize with
-`ErrFollowUpLimit` rather than silently truncating. The bounds are `DriverOpts.FollowUpChunkSize`
+are inserted in chunks, and the total is capped: a fan-out past the limit enqueues nothing and
+discards the job with `ErrFollowUpLimit` rather than silently truncating (`CompleteTx` returns it to the
+worker as an ordinary error instead). The bounds are `DriverOpts.FollowUpChunkSize`
 (default 500) and `DriverOpts.FollowUpLimit` (default 10,000) — a fan-out that large is a signal to
 spawn a coordinator job rather than return N children from one attempt.
 
@@ -1457,7 +1467,10 @@ that makes the last pending child terminal: its finalize, a cancel, or the sweep
 writes a retry-unsafe counter. `CancelByParent` over a generation's last pending children therefore
 runs the continuation, and the call ends with the batch that fired it, so it never cancels the
 continuation it just enqueued. A cancelled running child counts as terminal at the cancel, so the
-continuation can start while that child's worker is still running.
+continuation can start while that child's worker is still running. A child whose `UniqueKey` another job
+already holds is not enqueued and not waited for: if every child collides, the continuation is enqueued at
+once. On PostgreSQL that can miss one case: a child the job already had finishes while the finalize that
+declares the barrier is still uncommitted, and the continuation is not enqueued.
 
 ```go
 return flywheel.Result{
@@ -2593,7 +2606,10 @@ node, _ := flywheel.NewNode(flywheel.NodeConfig{
 
 The `Driver` is required, and it should be the **same instance** your runners hold. The lease sweep is
 a database operation like any other: if you wrap your driver for metrics or tracing, the wrapper only
-sees the sweep when it is the wrapper you passed here.
+sees the sweep when it is the wrapper you passed here. Give a wrapper an `Unwrap() flywheel.Driver` method
+that returns the driver inside it. Without one, the runtime can't see that driver: `CompleteTx` applies the
+default `DriverOpts` limits instead of yours, and `NewRunner` doesn't refuse a wrapped SQLite driver with a
+`Concurrency` above 1.
 
 ### One leader, however many schedulers
 
@@ -2832,13 +2848,13 @@ node, _ := flywheel.NewNode(flywheel.NodeConfig{
 | `ReconcileInterval` | `1m` | How often a declared definition whose row is missing is re-created. A pass with nothing missing is one indexed read that writes nothing. Negative turns the pass off. |
 
 **A cron runs in the zone it is evaluated in, unless it names one.** A `Cron` with no zone fires in the
-zone of the Scheduler clock when the definition is created or changed (the default clock reads
-`time.Now()`, the process's local zone), and in the zone of the stored `next_run_at`, as the database
-driver returns it, on every fire after that. Whether `0 2 * * *` means 02:00 UTC or 02:00 local time, and
-whether it follows daylight saving, therefore depends on the host and the driver. Prefix the expression
+zone of the Scheduler's clock (the default clock reads `time.Now()`, the process's local zone; one attached
+to the context reads in its own, on PostgreSQL and SQLite alike), when the
+definition is created or changed and on every fire after that. Whether `0 2 * * *` means 02:00 UTC or 02:00
+local time, and whether it follows daylight saving, therefore depends on the host. Prefix the expression
 with `CRON_TZ=<zone>` to pin it: `CRON_TZ=UTC 0 2 * * *`, or `CRON_TZ=America/New_York 0 2 * * *` for
 02:00 New York time across daylight-saving changes. An unknown zone is refused like any malformed
-expression.
+expression, and so is one that matches no time (`0 0 30 2 *`).
 
 **On start, the declaration wins, except over a pause.** Every start applies the whole declaration with
 `UpsertPeriodic`'s semantics: a missing definition is inserted, a changed one updated, and an unchanged one

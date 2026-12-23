@@ -205,6 +205,38 @@ func TestUpsertPeriodicRejectsAnArgsTemplateThatIsNotJSON(t *testing.T) {
 	}), "a JSON template is accepted")
 }
 
+// TestPeriodicRejectsACronThatNeverFires proves a cron that parses and matches
+// no time is refused on a new schedule and on an existing one, which it leaves
+// as it was, and that a resume of a row that already holds one fails rather than
+// writing a next fire that is always due.
+func TestPeriodicRejectsACronThatNeverFires(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	ctx := fixedClockCtx(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
+	spec := PeriodicSpec{Slug: "s", Kind: "k", Cron: neverFires, Active: true}
+
+	require.ErrorIs(t, spec.validate(), ErrValidation)
+	require.ErrorIs(t, UpsertPeriodic(ctx, db, spec), ErrValidation, "a new schedule")
+
+	valid := spec
+	valid.Cron = "0 0 29 2 *"
+	require.NoError(t, UpsertPeriodic(ctx, db, valid), "a leap day is a time")
+	err := UpsertPeriodic(ctx, db, spec)
+	require.ErrorIs(t, err, ErrValidation, "an existing schedule")
+	require.EqualError(t, err, `flywheel: cron "0 0 30 2 *" matches no time within five years`)
+	views, err := ListPeriodics(ctx, db)
+	require.NoError(t, err)
+	require.Len(t, views, 1)
+	assert.Equal(t, valid.Cron, views[0].Cron)
+	assert.True(t, views[0].NextRunAt.Equal(time.Date(2028, 2, 29, 0, 0, 0, 0, time.UTC)), views[0].NextRunAt)
+
+	require.NoError(t, PausePeriodic(ctx, db, "s"))
+	mustExec(t, db, `UPDATE job_periodics SET cron_expr = $1, next_run_at = $2`, neverFires, time.Time{})
+	require.ErrorContains(t, ResumePeriodic(ctx, db, "s"), neverFires)
+	_, err = SkipMissedFires(ctx, db, "s")
+	require.ErrorContains(t, err, neverFires)
+}
+
 // TestPeriodicSpecCronErrorKeepsItsText proves wrapping ErrValidation did not
 // change what a malformed cron reports: the text is still the parse error's, which
 // is what an operator searches a log for, and the parser's own error is still

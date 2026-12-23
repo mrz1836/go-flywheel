@@ -47,7 +47,8 @@ func NewPostgresIsolatedDB(t testing.TB) *testDB {
 
 // newPostgresSchema mints a fresh, empty PostgreSQL schema, its name prefix
 // followed by a unique suffix, drops it on cleanup, and returns the test
-// database whose every connection resolves unqualified names in it.
+// database whose every connection resolves unqualified names in it. The name is
+// quoted wherever it is written, so prefix can hold any character.
 func newPostgresSchema(t testing.TB, prefix string) *testDB {
 	t.Helper()
 
@@ -60,7 +61,7 @@ func newPostgresSchema(t testing.TB, prefix string) *testDB {
 	}
 	t.Cleanup(func() { _ = base.Close() })
 
-	schema := fmt.Sprintf("%s_%d_%d", prefix, time.Now().UnixNano(), pgIsolatedSeq.Add(1))
+	schema := quoteIdent(fmt.Sprintf("%s_%d_%d", prefix, time.Now().UnixNano(), pgIsolatedSeq.Add(1)))
 	if _, err := base.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`); err != nil {
 		t.Fatalf("drop schema %s: %v", schema, err)
 	}

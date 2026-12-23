@@ -162,7 +162,9 @@ type SchedulerConfig struct {
 	// hour.
 	RetentionInterval time.Duration
 	// RetentionBatchSize is the number of jobs the retention sweep deletes per
-	// transaction. Zero selects the documented default; it is never unbounded.
+	// transaction: zero or negative selects 1,000, and above 5,000 reads 5,000. So
+	// a pass RetentionMaxBatches limits deletes at most 5,000 jobs for each batch
+	// it is allowed, whatever is set here.
 	RetentionBatchSize int
 	// RetentionMaxBatches, when positive, caps how many batches one retention
 	// pass runs, bounding the work a single scheduled prune performs. Zero runs
@@ -648,6 +650,13 @@ func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 // unreachable database does not fail the schema check: the failure is logged, and
 // the reconcile activity retries what did not land.
 //
+// On SQLite, Run first rewrites in UTC any time the database holds in another
+// zone (NormalizeRunTimestamps), as an earlier release wrote them, so its passes
+// compare times that sort. Once a database is converted that is one read of each
+// table, made once per process and database handle whatever runs on it. Until it
+// succeeds Run neither campaigns for the lease nor starts an activity: a failure
+// is logged and retried, up to 30 seconds apart.
+//
 // Each activity runs on its own goroutine, so none can delay another, and none
 // can overlap itself: a tick arriving while its predecessor is still running is
 // skipped and logged at warn rather than queued behind it.
@@ -679,6 +688,10 @@ func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 func (s *Scheduler) Run(ctx context.Context) error {
 	if err := s.checkSchema(ctx); err != nil {
 		return err
+	}
+	// Before anything here compares a stored time.
+	if err := s.awaitUTCTimes(ctx); err != nil {
+		return fmt.Errorf("jobs: scheduler stopped: %w", err)
 	}
 	// The apply runs before activities() so the reconcile activity is built for a
 	// retry the apply left pending.
@@ -851,12 +864,26 @@ func (s *Scheduler) pruneJobs(ctx context.Context) {
 // every ordinary shutdown would gain an error line the unbounded implementation
 // never produced — a new alert for a non-event. A term that ends cancels its
 // passes the same way, and a pass whose fence check failed (errNotLeader) is one
-// a takeover stopped; the elector logs the term's end once, at warn.
+// a takeover stopped; the elector logs the term's end once, at warn. A joined
+// error, a tick's over several schedules say, is suppressed only when every part
+// of it is such an end: one real failure among them is logged with the rest.
 func (s *Scheduler) logMaintenanceError(ctx context.Context, msg string, err error, attrs ...any) {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errNotLeader) {
+	if onlyStopped(err) {
 		return
 	}
 	s.logger.ErrorContext(ctx, msg, append([]any{"error", err}, attrs...)...)
+}
+
+// onlyStopped reports whether err is a pass being stopped and nothing else: a
+// context's end or a lost leadership, or a join of only those. errors.Is alone
+// would answer for any one part of a join.
+func onlyStopped(err error) bool {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if joined, ok := e.(interface{ Unwrap() []error }); ok { //nolint:errorlint // this walks the chain itself
+			return !slices.ContainsFunc(joined.Unwrap(), func(part error) bool { return !onlyStopped(part) })
+		}
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errNotLeader)
 }
 
 // SampleHealth reads a QueueHealth gauge snapshot through the Scheduler's
@@ -921,6 +948,9 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 // so. Each fire is idempotent on its bucket's unique key, so a Tick beside the
 // leader's own enqueues no bucket twice.
 func (s *Scheduler) Tick(ctx context.Context) (int, error) {
+	if err := ensureUTCTimes(ctx, ctx, s.db, s.logger); err != nil {
+		return 0, err
+	}
 	ctx = withDefaultWakeups(ctx, s.wakeups)
 	ex := withSQLiteTimes(s.db)
 	// One now for the whole tick: on PostgreSQL the database's, so whether a
@@ -983,6 +1013,9 @@ const duePeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ` +
 // Two sweeps take disjoint batches. The package-level Sweep runs the same pass
 // without a Scheduler.
 func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
+	if err := ensureUTCTimes(ctx, ctx, s.db, s.logger); err != nil {
+		return 0, err
+	}
 	return sweepLeases(ctx, s.driver, s.client, s.wakeups, s.observer)
 }
 
@@ -1005,6 +1038,9 @@ func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
 func (s *Scheduler) PruneRetention(ctx context.Context) (int64, error) {
 	if s.retentionMaxAge <= 0 {
 		return 0, nil
+	}
+	if err := ensureUTCTimes(ctx, ctx, s.db, s.logger); err != nil {
+		return 0, err
 	}
 	opts := s.retentionOpts
 	opts.HoldForStatsRollup = opts.HoldForStatsRollup || s.statsInterval > 0
@@ -1036,7 +1072,9 @@ func (s *Scheduler) prunedOnItsCeiling(n int64) bool {
 // fire enqueues one job per due bucket of def its policies keep, advances the
 // definition's next_run_at past now, and records each bucket that enqueued in
 // the definition's history. A tick whose buckets all collided, or were all
-// skipped, advances the cursor alone, with one update.
+// skipped, advances the cursor alone, with one update. One whose enqueue fails
+// partway records the buckets that landed and leaves the cursor for the next
+// tick.
 //
 // The catch-up policy picks the buckets, from the most recent missed ones,
 // which the bucket arithmetic finds without listing the rest: CatchUpMissed
@@ -1060,15 +1098,25 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 		return 0, err
 	}
 	limit := policy.limit(s.backfillCap)
+	// A cron that names no zone is evaluated in the zone of the time it starts
+	// from. The stored one comes back in whatever zone the database reads it in
+	// (UTC on SQLite), so it takes the clock's, as it had when it was computed.
+	unset := def.NextRunAt.IsZero()
+	def.NextRunAt = def.NextRunAt.In(now.Location())
 	var (
 		buckets []time.Time
 		nextRun time.Time
 	)
 	switch {
+	case unset:
+		// No fire was ever computed, so none was missed: it starts from now.
+		if nextRun, err = resumedNextRun(def, now); err != nil {
+			return 0, err
+		}
 	case def.IntervalSeconds != nil && *def.IntervalSeconds > 0:
 		buckets, nextRun = intervalBuckets(def.NextRunAt, *def.IntervalSeconds, now, limit)
 	case def.CronExpr != nil && *def.CronExpr != "":
-		buckets, nextRun, err = cronBuckets(*def.CronExpr, def.NextRunAt, now, limit)
+		buckets, nextRun, err = cronBuckets(ctx, *def.CronExpr, def.NextRunAt, now, limit)
 		if err != nil {
 			return 0, err
 		}
@@ -1084,7 +1132,7 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 	for _, bucket := range buckets {
 		id, ok, err := s.enqueueBucket(ctx, def, bucket)
 		if err != nil {
-			return len(fires), err
+			return len(fires), errors.Join(err, s.recordPartialFires(ctx, def, fires, now))
 		}
 		switch {
 		case ok:
@@ -1101,20 +1149,20 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 		}
 		return 0, nil
 	}
-	if err := s.advanceWithFires(ctx, def, fires, nextRun, now); err != nil {
+	if err := s.recordFires(ctx, def, fires, &nextRun, now); err != nil {
 		return len(fires), fmt.Errorf("jobs: advance periodic %q: %w", def.Slug, err)
 	}
 	return len(fires), nil
 }
 
-// advanceWithFires advances def's next_run_at to nextRun and records fires,
-// the buckets this tick enqueued, in its history, in one transaction. It reads
-// the row's history under a row lock on PostgreSQL, so a concurrent fire or
-// TriggerPeriodic rewrites the history after this one rather than over it, and
-// writes the cursor, last_enqueued_at, and the history together. A definition
-// deleted since the tick loaded it stays deleted.
-func (s *Scheduler) advanceWithFires(
-	ctx context.Context, def jobPeriodicRow, fires []periodicFireEntry, nextRun, now time.Time,
+// recordFires records fires, the buckets this tick enqueued, in def's history
+// and, with nextRun set, advances its next_run_at to it, in one transaction. It
+// reads the row's history under a row lock on PostgreSQL, so a concurrent fire
+// or TriggerPeriodic rewrites the history after this one rather than over it,
+// and writes the cursor, last_enqueued_at, and the history together. A
+// definition deleted since the tick loaded it stays deleted.
+func (s *Scheduler) recordFires(
+	ctx context.Context, def jobPeriodicRow, fires []periodicFireEntry, nextRun *time.Time, now time.Time,
 ) error {
 	return inTx(ctx, s.db, func(ex Executor) error {
 		row, found, err := lockPeriodicByID(ctx, ex, def.ID)
@@ -1125,13 +1173,38 @@ func (s *Scheduler) advanceWithFires(
 		if err != nil {
 			return err
 		}
-		return updatePeriodicColumns(ctx, ex, def.ID, map[string]any{
-			"next_run_at":      nextRun,
+		updates := map[string]any{
 			"updated_at":       now,
 			"last_enqueued_at": now,
 			"recent_jobs":      jsonOrNull(history),
-		})
+		}
+		if nextRun != nil {
+			updates["next_run_at"] = *nextRun
+		}
+		return updatePeriodicColumns(ctx, ex, def.ID, updates)
 	})
+}
+
+// partialFiresTimeout bounds how long a tick cut short waits to record the
+// fires it made.
+const partialFiresTimeout = 5 * time.Second
+
+// recordPartialFires records the fires that landed before an enqueue failed. The
+// cursor stays where it is, so the next tick enqueues the rest; the buckets that
+// landed collide then, which is why they are remembered here or never. It runs
+// though ctx has ended, since a shutdown or the end of a leader's term is one of
+// the ways an enqueue fails; a deposed leader's transaction is still refused by
+// its fence.
+func (s *Scheduler) recordPartialFires(ctx context.Context, def jobPeriodicRow, fires []periodicFireEntry, now time.Time) error {
+	if len(fires) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), partialFiresTimeout)
+	defer cancel()
+	if err := s.recordFires(ctx, def, fires, nil, now); err != nil {
+		return fmt.Errorf("jobs: record fires of periodic %q: %w", def.Slug, err)
+	}
+	return nil
 }
 
 // enqueueBucket enqueues one job for a single time bucket through the Client,
@@ -1178,64 +1251,104 @@ func (s *Scheduler) enqueueBucket(ctx context.Context, def jobPeriodicRow, bucke
 // fire(). Allocation here is bounded by limit (or by the fire count when limit
 // is unbounded).
 func intervalBuckets(start time.Time, intervalSeconds int, now time.Time, limit int) ([]time.Time, time.Time) {
-	interval := time.Duration(intervalSeconds) * time.Second
 	// A non-positive interval has no valid schedule; guarding it also forecloses a
 	// zero-interval infinite loop. start after now means no fire is yet due, so the
 	// first (and next) fire is start itself with no missed buckets.
-	if interval <= 0 || start.After(now) {
+	if intervalSeconds <= 0 || start.After(now) {
 		return nil, start
 	}
-	// t == start + k*interval. n is the largest k with t <= now, so the missed
-	// fires are k in [0, n] and nextRun is k == n+1. Skip directly to the most
-	// recent limit of them.
-	n := int(now.Sub(start) / interval)
-	first := 0
-	if limit > 0 && n+1 > limit {
-		first = n + 1 - limit
+	// at(k) == start + k*interval, in whole seconds: a time.Duration holds only
+	// 292 years, and a cursor may be older. n is the largest k with at(k) <= now,
+	// so the missed fires are k in [0, n] and nextRun is k == n+1. Skip directly to
+	// the most recent limit of them.
+	at := func(k int64) time.Time {
+		return time.Unix(start.Unix()+k*int64(intervalSeconds), int64(start.Nanosecond())).In(start.Location())
+	}
+	elapsed := now.Unix() - start.Unix()
+	if now.Nanosecond() < start.Nanosecond() {
+		elapsed--
+	}
+	n := elapsed / int64(intervalSeconds)
+	first := int64(0)
+	if limit > 0 && n+1 > int64(limit) {
+		first = n + 1 - int64(limit)
 	}
 	buckets := make([]time.Time, 0, n-first+1)
 	for k := first; k <= n; k++ {
-		buckets = append(buckets, start.Add(time.Duration(k)*interval))
+		buckets = append(buckets, at(k))
 	}
-	return buckets, start.Add(time.Duration(n+1) * interval)
+	return buckets, at(n + 1)
 }
 
 // cronBuckets returns the missed fire times of a cron schedule from start
 // through now (capped at the most recent limit), and the first fire time
 // strictly after now. start is treated as a valid fire time.
 //
-// Cron has no closed form, so iteration stays O(missed fires); a ring buffer of
-// size limit keeps allocation at O(limit) rather than building the whole history
-// (the same stale-next_run_at unbounded-allocation risk intervalBuckets guards
-// against). A non-positive limit keeps the original unbounded collection.
-func cronBuckets(expr string, start, now time.Time, limit int) ([]time.Time, time.Time, error) {
+// Cron has no closed form, so its fires are found by walking them, and only the
+// most recent limit are wanted. A cursor can be far in the past (a schedule
+// reactivated after a year, clock skew), with millions of fires since, so the
+// walk starts an hour before now and reaches back twice as far each time until
+// it holds limit fires or arrives at start: the cost is that of the fires
+// returned and not of the ones missed. A non-positive limit walks them all. The
+// walk ends when ctx does, and an expression that matches no time is an error,
+// not a loop.
+func cronBuckets(ctx context.Context, expr string, start, now time.Time, limit int) ([]time.Time, time.Time, error) {
 	schedule, err := cron.ParseStandard(expr)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("jobs: parse cron %q: %w", expr, err)
 	}
-	if limit <= 0 {
-		var all []time.Time
-		t := start
-		for !t.After(now) {
-			all = append(all, t)
-			t = schedule.Next(t)
+	// "@every 1h" is an interval, whose fires count from start rather than match a
+	// clock, and are had by arithmetic. As the parser's, they fall on a whole second.
+	if every, ok := schedule.(cron.ConstantDelaySchedule); ok && !start.After(now) {
+		buckets, next := intervalBuckets(start.Truncate(time.Second), int(every.Delay/time.Second), now, limit)
+		return buckets, next, nil
+	}
+	for window := time.Hour; ; window *= 2 {
+		from := now.Add(-window)
+		whole := limit <= 0 || !from.After(start) || window > cronWindowMax
+		first := start
+		if !whole {
+			if first, err = nextCronMatch(schedule, expr, from); err != nil {
+				return nil, time.Time{}, fmt.Errorf("jobs: %w", err)
+			}
 		}
-		return all, t, nil
+		buckets, next, err := walkCron(ctx, schedule, expr, first, now, limit)
+		if err != nil {
+			return nil, time.Time{}, fmt.Errorf("jobs: %w", err)
+		}
+		if whole || len(buckets) == limit {
+			return buckets, next, nil
+		}
 	}
-	ring := make([]time.Time, limit)
-	n := 0 // total missed fires seen
-	t := start
+}
+
+// cronWindowMax is how far back cronBuckets looks before it walks from the
+// cursor itself: near a century, short of what a time.Duration holds.
+const cronWindowMax = 100 * 365 * 24 * time.Hour
+
+// walkCron returns the fires of schedule from first, a fire, through now, the
+// most recent limit of them when it is positive, and the one after now.
+func walkCron(
+	ctx context.Context, schedule cron.Schedule, expr string, first, now time.Time, limit int,
+) ([]time.Time, time.Time, error) {
+	var fires []time.Time
+	t := first
 	for !t.After(now) {
-		ring[n%limit] = t
-		n++
-		t = schedule.Next(t)
+		if err := ctx.Err(); err != nil {
+			return nil, time.Time{}, err
+		}
+		if limit > 0 && len(fires) == 2*limit {
+			// Only the last limit are kept, so memory stays bounded by limit.
+			fires = append(fires[:0], fires[limit:]...)
+		}
+		fires = append(fires, t)
+		var err error
+		if t, err = nextCronMatch(schedule, expr, t); err != nil {
+			return nil, time.Time{}, err
+		}
 	}
-	// The most recent min(n, limit) fires, oldest first. The oldest retained fire
-	// is overall index n-count, which lives at ring[(n-count) % limit].
-	count := min(n, limit)
-	buckets := make([]time.Time, count)
-	for i := range count {
-		buckets[i] = ring[(n-count+i)%limit]
+	if limit > 0 && len(fires) > limit {
+		fires = slices.Clone(fires[len(fires)-limit:])
 	}
-	return buckets, t, nil
+	return fires, t, nil
 }

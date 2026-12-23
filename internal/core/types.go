@@ -332,7 +332,12 @@ type Result struct {
 // themselves (Result.FollowUps with Parent set).
 //
 // The continuation is enqueued in the transaction that makes the last pending
-// child terminal: its finalize, a cancel, or the sweep's discard. It is keyed
+// child terminal: its finalize, a cancel, or the sweep's discard. A child whose
+// UniqueKey another job holds is not inserted, so it is not waited for; when that
+// leaves none pending, the declaring finalize enqueues the continuation. On
+// PostgreSQL, when every child collides and a child the job already had finishes
+// while that finalize is still uncommitted, neither may see the other, and the
+// continuation is not enqueued. It is keyed
 // ("barrier:<parent id>") so a retried, discarded, cancelled, or superseded child
 // can never enqueue it twice. It runs when the last child reaches any terminal
 // state — succeeded, cancelled, or discarded — because a partly-failed generation
@@ -390,7 +395,9 @@ type FollowUp struct {
 	ExecutorClass ExecutorClass
 	// Tags and Metadata are stored on the child as InsertOpts.Tags and
 	// InsertOpts.Metadata are, under the same limits; the child's request id is
-	// the finishing job's. A refused one fails the finalize that returns it.
+	// the finishing job's. A refused one discards the job that returns it, with the
+	// reason on its run. Metadata only an InsertHook makes too large fails the
+	// finalize instead, and the lease sweep recovers the job.
 	//
 	// The child also inherits the finishing job's trace context, its
 	// MetadataKeyTraceParent and MetadataKeyTraceState, unless Metadata or the

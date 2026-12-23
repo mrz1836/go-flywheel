@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,7 +21,7 @@ import (
 )
 
 // seedTime is when the seeded jobs are written and every read is made: at
-// +02:00, the zone a SQLite jobs row keeps, so a finished cursor carries a '+'.
+// +02:00, so a cursor sent in its zone carries a '+'.
 func seedTime() time.Time {
 	return time.Date(2026, 10, 3, 12, 0, 0, 0, time.FixedZone("CEST", 2*3600))
 }
@@ -128,7 +127,8 @@ func parityCases(t *testing.T, db flywheel.Executor, s seeded) []parity {
 	require.NoError(t, err)
 	require.Len(t, finished, 1)
 	require.NotNil(t, finished[0].FinalizedAt)
-	before := finished[0].FinalizedAt.Format(time.RFC3339Nano) + "," + finished[0].ID
+	// Jobs read back in UTC on SQLite, and a client may send any offset.
+	before := finished[0].FinalizedAt.In(seedTime().Location()).Format(time.RFC3339Nano) + "," + finished[0].ID
 	finishes, err := flywheel.ListRunFinishes(ctx, db, flywheel.ListRunFinishesParams{Since: from, Limit: 1})
 	require.NoError(t, err)
 	require.Len(t, finishes.Finishes, 1, "a feed read from a time, not the horizon, sees the seeded finishes")
@@ -365,19 +365,12 @@ func runParity(t *testing.T, db flywheel.Executor) {
 }
 
 // TestEveryReadRouteMatchesItsFunction proves each read route answers exactly
-// what its function returns for the same inputs, cursors included, on SQLite,
-// whose jobs rows keep the +02:00 zone they were written in: a finished cursor
-// carries a '+', and it pages whether or not the client encoded it.
+// what its function returns for the same inputs, cursors included, on SQLite. The
+// finished cursor carries a '+', and it pages whether or not the client encoded
+// it.
 func TestEveryReadRouteMatchesItsFunction(t *testing.T) {
 	t.Parallel()
-	db := flywheeltest.NewDB(t)
-	runParity(t, db)
-
-	finished, err := flywheel.ListFinished(clock.WithClock(context.Background(), clock.NewFixedClock(seedTime())), db, flywheel.ListFinishedParams{Limit: 1})
-	require.NoError(t, err)
-	require.Len(t, finished, 1)
-	assert.True(t, strings.HasSuffix(finished[0].FinalizedAt.Format(time.RFC3339Nano), "+02:00"),
-		"the cursor case pages across a '+' the query string turns into a space")
+	runParity(t, flywheeltest.NewDB(t))
 }
 
 // TestListsClampToMaxReadLimit proves a limit above MaxReadLimit reads

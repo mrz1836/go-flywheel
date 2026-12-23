@@ -681,14 +681,19 @@ func (t rollupTable) upsertSQL(rows int) string {
 	return b.String()
 }
 
-// upsert writes rows rows of t on ex, as one statement, binding args: nothing
-// when rows is zero.
+// upsert writes rows rows of t on ex, binding args: nothing when rows is zero,
+// and one statement for as many rows as the dialect can bind at once, which any
+// ordinary hour fits. An hour with more, such as an outage whose messages each
+// make an error group of their own, takes a statement for each such chunk, in
+// the caller's transaction.
 func (t rollupTable) upsert(ctx context.Context, ex Executor, rows int, args []any) error {
-	if rows == 0 {
-		return nil
+	cols := len(t.key) + len(t.updated)
+	for chunk := range slices.Chunk(args[:rows*cols], maxBinds(dialectOf(ex))/cols*cols) {
+		if _, err := ex.Exec(ctx, t.upsertSQL(len(chunk)/cols), chunk...); err != nil {
+			return err
+		}
 	}
-	_, err := ex.Exec(ctx, t.upsertSQL(rows), args...)
-	return err
+	return nil
 }
 
 // statsHourlyArgs binds rows in statsHourlyTable's column order. JSON travels as
@@ -1209,9 +1214,9 @@ const unloggedLegacyRunPredicate = `r.kind = '' AND r.finished_at IS NOT NULL AN
 // job_runs once and stops at the first unlogged run — and returns at once when
 // there is not, which after the upgrade is always. When there is, it walks
 // job_runs in primary-key batches and logs exactly the unlogged runs each batch
-// holds. On SQLite it first re-stamps legacy timestamps in UTC
-// (NormalizeRunTimestamps), so every entry is written in the zone the log is
-// compared in. It is idempotent.
+// holds. On SQLite it first rewrites in UTC any time an older release stored in
+// another zone (NormalizeRunTimestamps), so every entry is written in the zone
+// the log is compared in. It is idempotent.
 //
 // A backfilled run whose hour the rollups already cover — an older binary
 // finalized it after the rollup closed its hour — is counted by re-rolling that
@@ -1350,126 +1355,4 @@ func rerollCoveredHours(ctx context.Context, db Executor, hours map[int64]struct
 		}
 	}
 	return nil
-}
-
-// normalizeBatchSize is the number of job_runs rows NormalizeRunTimestamps
-// re-stamps per transaction.
-const normalizeBatchSize = 500
-
-// nonUTCRunPredicate selects the job_runs rows whose stored text carries a zone
-// other than UTC. SQLite stores a timestamp as the driver formatted it, and the
-// runtime's driver writes UTC as a trailing +00:00, so any other suffix is a row
-// written before job_runs timestamps were stamped in UTC.
-const nonUTCRunPredicate = `(substr(started_at, -6) <> '+00:00' OR substr(created_at, -6) <> '+00:00' ` +
-	`OR (finished_at IS NOT NULL AND substr(finished_at, -6) <> '+00:00'))`
-
-// NormalizeRunTimestamps re-stamps, in UTC, any job_runs timestamps SQLite holds
-// in another zone, and reports how many rows it changed. On PostgreSQL it does
-// nothing and returns zero: timestamptz has no stored zone to normalize.
-//
-// It exists for SQLite databases written before this release, which stamped
-// job_runs in the clock's local zone. SQLite compares timestamps as text, so a
-// window over a mix of zones — or over one zone across a DST change, whose offset
-// flips — selects the wrong rows. The stats rollup calls it once per Scheduler
-// before its first pass, so an upgrade needs no manual step; it is exported for a
-// host that reads job_runs windows without running the rollup.
-//
-// It walks the table in primary-key batches, each its own transaction, parsing
-// and re-formatting in Go: SQLite's own datetime functions would drop the
-// fractional seconds. Each column is rewritten only while it still holds a
-// non-UTC value, so a finalize that stamps a fresh UTC finished_at between the
-// read and the write is never overwritten. It is idempotent: once a database is
-// normalized, a re-run reads the table once and changes nothing.
-func NormalizeRunTimestamps(ctx context.Context, db Executor) (int64, error) {
-	if db == nil {
-		return 0, fmt.Errorf("flywheel: NormalizeRunTimestamps: db is nil")
-	}
-	if dialectOf(db) != DialectSQLite {
-		return 0, nil
-	}
-	ex := withSQLiteTimes(db)
-	var (
-		changed int64
-		cursor  string
-	)
-	for {
-		if err := ctx.Err(); err != nil {
-			return changed, fmt.Errorf("flywheel: NormalizeRunTimestamps: cancelled after %d rows: %w", changed, err)
-		}
-		var a sqlArgs
-		query := `SELECT id, started_at, finished_at, created_at FROM job_runs WHERE ` + nonUTCRunPredicate
-		if cursor != "" {
-			query += ` AND id > ` + a.bind(cursor)
-		}
-		rows, err := readRunTimes(ctx, ex, query+` ORDER BY id LIMIT `+strconv.Itoa(normalizeBatchSize), a.vals...)
-		if err != nil {
-			return changed, fmt.Errorf("flywheel: NormalizeRunTimestamps: read: %w", err)
-		}
-		if len(rows) == 0 {
-			return changed, nil
-		}
-		err = inTx(ctx, ex, func(tx Executor) error {
-			for i := range rows {
-				var finished any
-				if rows[i].FinishedAt != nil {
-					finished = rows[i].FinishedAt.UTC()
-				}
-				n, err := tx.Exec(ctx, normalizeRunSQL,
-					rows[i].StartedAt.UTC(), rows[i].CreatedAt.UTC(), finished, rows[i].ID)
-				if err != nil {
-					return err
-				}
-				changed += n
-			}
-			return nil
-		})
-		if err != nil {
-			return changed, fmt.Errorf("flywheel: NormalizeRunTimestamps: write: %w", err)
-		}
-		cursor = rows[len(rows)-1].ID
-	}
-}
-
-// normalizeRunSQL re-stamps one job_runs row's times in UTC, each column only
-// while it still holds a non-UTC value.
-const normalizeRunSQL = `UPDATE job_runs SET ` +
-	`started_at = CASE WHEN substr(started_at, -6) <> '+00:00' THEN $1 ELSE started_at END, ` +
-	`created_at = CASE WHEN substr(created_at, -6) <> '+00:00' THEN $2 ELSE created_at END, ` +
-	`finished_at = CASE WHEN finished_at IS NOT NULL AND substr(finished_at, -6) <> '+00:00' ` +
-	`THEN COALESCE($3, finished_at) ELSE finished_at END ` +
-	`WHERE id = $4`
-
-// runTimes is one job_runs row's id and times, as NormalizeRunTimestamps reads
-// them.
-type runTimes struct {
-	ID                   string
-	StartedAt, CreatedAt time.Time
-	FinishedAt           *time.Time
-}
-
-// readRunTimes reads the rows query selects as runTimes, its columns id,
-// started_at, finished_at, created_at.
-func readRunTimes(ctx context.Context, ex Executor, query string, args ...any) ([]runTimes, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var (
-		out []runTimes
-		r   runTimes
-	)
-	// One list for every row (see queryStrings); Scan sets FinishedAt to nil or
-	// to a new time each row, so each appended copy keeps its own.
-	dest := []any{&r.ID, &r.StartedAt, &r.FinishedAt, &r.CreatedAt}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
 }

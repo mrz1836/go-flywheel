@@ -19,11 +19,12 @@ const defaultPeriodicQueue = "periodic"
 // carries its own UTC stamps. A missing field fails with a *ValidationError,
 // with the fields checked before it already filled in.
 //
-// The UTC stamp is load-bearing on SQLite, where a timestamp is stored as text in
-// the zone it was written in. A range read over job_runs — every stats window,
-// the rollup's hour scan — compares that text, and only a single zone makes text
-// order agree with time order, across a DST change included. On PostgreSQL the
-// columns are timestamptz and the conversion is a no-op.
+// UTC is load-bearing on SQLite, where a timestamp is stored as text and
+// sqliteTimeText writes every one of them in it. A range read over job_runs —
+// every stats window, the rollup's hour scan — compares that text, and only a
+// single zone makes text order agree with time order, across a DST change
+// included. On PostgreSQL the columns are timestamptz and the conversion is a
+// no-op.
 func newRunRow(ctx context.Context, r jobRunRow) (jobRunRow, error) {
 	now := processNow(ctx)
 	if r.ID == "" {

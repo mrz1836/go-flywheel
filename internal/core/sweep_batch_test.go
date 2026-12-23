@@ -181,6 +181,8 @@ func TestSweepBatchSizeIsNeverUnbounded(t *testing.T) {
 		"a negative value selects the default rather than disabling the bound")
 	assert.Equal(t, 7, DriverOpts{SweepBatchSize: 7}.sweepBatchSize(),
 		"a positive value is honored verbatim")
+	assert.Equal(t, 5000, DriverOpts{SweepBatchSize: 5001}.sweepBatchSize(),
+		"a value above the maximum reads the maximum")
 	assert.Positive(t, defaultSweepBatchSize, "the default is itself a bound")
 }
 

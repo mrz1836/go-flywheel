@@ -454,6 +454,13 @@ func rebindQuestion(query string) string {
 	return b.String()
 }
 
+// isDataException reports whether err carries a PostgreSQL data exception,
+// SQLSTATE class 22: a value the server cannot hold in the column's type.
+func isDataException(err error) bool {
+	var pg interface{ SQLState() string }
+	return errors.As(err, &pg) && strings.HasPrefix(pg.SQLState(), "22")
+}
+
 // isUniqueViolation reports whether err carries a unique-constraint violation in
 // a driver-neutral way: a PostgreSQL SQLSTATE 23505 through SQLState(), or one of
 // SQLite's unique / primary-key constraint codes through Code(). It imports

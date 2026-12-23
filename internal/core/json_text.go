@@ -1,9 +1,15 @@
 package core
 
 import (
+	"bytes"
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // jsonText is a JSON column's value: the bytes stored, as every row struct
@@ -68,3 +74,67 @@ func (j *jsonText) UnmarshalJSON(b []byte) error {
 
 // String returns the stored JSON as text.
 func (j jsonText) String() string { return string(j) }
+
+// storableText returns s with each NUL, and each run of bytes that is not UTF-8,
+// replaced by U+FFFD. PostgreSQL refuses both in a text column, so text a worker
+// supplies passes through it before a finalize writes it, on SQLite too, so the
+// two record the same. Text that holds neither is returned as it is.
+func storableText(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "\uFFFD")
+}
+
+// storableJSON is storableText for encoded JSON, in keys as in values. jsonb
+// refuses the escape \u0000 and an escaped surrogate that is not half of a pair,
+// which JSON itself allows, and the text it is parsed from must be UTF-8, which a
+// json.RawMessage need not be. A backslash that is itself escaped starts no
+// escape, so the text \\u0000, a backslash and five characters, is left alone. b
+// must be valid JSON; it is never written to, and is returned as it is when there
+// is nothing to replace.
+func storableJSON(b []byte) []byte {
+	if !utf8.Valid(b) {
+		b = bytes.ToValidUTF8(b, []byte("\uFFFD"))
+	}
+	if !bytes.Contains(b, []byte(`\u0000`)) && !bytes.Contains(b, []byte(`\ud`)) && !bytes.Contains(b, []byte(`\uD`)) {
+		return b
+	}
+	copied := false
+	for i := 0; i < len(b); {
+		next := bytes.IndexByte(b[i:], '\\')
+		if next < 0 {
+			break
+		}
+		i += next
+		r, ok := unicodeEscape(b[i:])
+		if !ok {
+			i += 2 // a two-character escape, such as \n or \\
+			continue
+		}
+		if utf16.IsSurrogate(r) {
+			if low, ok := unicodeEscape(b[i+unicodeEscapeLen:]); ok && utf16.DecodeRune(r, low) != utf8.RuneError {
+				i += 2 * unicodeEscapeLen
+				continue
+			}
+		}
+		if r == 0 || utf16.IsSurrogate(r) {
+			if !copied {
+				b, copied = slices.Clone(b), true
+			}
+			copy(b[i:], `\ufffd`)
+		}
+		i += unicodeEscapeLen
+	}
+	return b
+}
+
+// unicodeEscapeLen is the length of a JSON escape naming a code unit: \uXXXX.
+const unicodeEscapeLen = len(`\u0000`)
+
+// unicodeEscape returns the code unit that the escape b starts with names. ok is
+// false when b starts with anything else.
+func unicodeEscape(b []byte) (r rune, ok bool) {
+	if len(b) < unicodeEscapeLen || b[0] != '\\' || b[1] != 'u' {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(string(b[2:unicodeEscapeLen]), 16, 16)
+	return rune(n), err == nil
+}

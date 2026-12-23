@@ -82,9 +82,11 @@ func (e *AlreadyEnqueuedError) Unwrap() error { return ErrAlreadyEnqueued }
 // ErrFollowUpLimit is returned by Finalize when a worker returns more follow-ups
 // than the configured limit. It is deliberately fatal rather than truncating:
 // silently dropping children would lose work with no signal, so the finalize
-// transaction rolls back and nothing is enqueued. A fan-out larger than the limit
-// is a design error — spawn a fan-out coordinator job instead of returning N
-// children from one attempt.
+// transaction rolls back and nothing is enqueued. The Runner then discards the job
+// with this error on its run, since every retry would return the same fan-out;
+// CompleteTx returns it to the worker like any other error. A fan-out larger than
+// the limit is a design error — spawn a fan-out coordinator job instead of
+// returning N children from one attempt.
 var ErrFollowUpLimit = errors.New("flywheel: follow-up count exceeds the configured limit")
 
 // ErrBarrierTooWide is returned by Finalize when a worker declares a Result.Barrier
@@ -92,15 +94,44 @@ var ErrFollowUpLimit = errors.New("flywheel: follow-up count exceeds the configu
 // ErrFollowUpLimit and checked in addition to it: a barrier costs an index-only
 // completion count per child finalize — O(children) per child, O(n²) over the
 // generation — which an operator may want to cap more tightly than the general
-// fan-out ceiling. Like ErrFollowUpLimit it is fatal rather than truncating,
-// directing the host to a tree of bounded generations.
+// fan-out ceiling. Like ErrFollowUpLimit it is fatal rather than truncating, and
+// it ends the job, or is returned by CompleteTx, in the same way, directing the host
+// to a tree of bounded generations.
 var ErrBarrierTooWide = errors.New("flywheel: barrier-bearing generation exceeds the configured limit")
 
 // ErrBarrierNoChildren is returned by Finalize when a worker declares a
 // Result.Barrier but returns no FollowUp with Parent set. A barrier is scoped to a
 // job's children, so one with no children could never fire — a silently
 // never-running continuation is exactly the do-nothing footgun the runtime refuses.
+// It ends the job, or is returned by CompleteTx, as ErrFollowUpLimit is.
 var ErrBarrierNoChildren = errors.New("flywheel: barrier declared with no child follow-ups")
+
+// refusedResultError marks an error a finalize raised from what the worker itself
+// returned: an output, a follow-up or a barrier that cannot be stored. The same
+// result is refused every time. A refusal of what the host's InsertHook added is
+// not one, since the worker did nothing wrong. Its text is the cause's own.
+type refusedResultError struct {
+	cause error
+	// output is set when the output is what cannot be stored.
+	output bool
+}
+
+// Error returns the cause's message unchanged.
+func (e *refusedResultError) Error() string { return e.cause.Error() }
+
+// Unwrap exposes the cause for errors.Is and errors.As.
+func (e *refusedResultError) Unwrap() error { return e.cause }
+
+// isRefusedResult reports whether a finalize failed because the attempt's result
+// cannot be stored, rather than because of the database. The three sentinels are
+// matched by themselves too, for a Driver of the host's own that returns them.
+func isRefusedResult(err error) bool {
+	if _, ok := errors.AsType[*refusedResultError](err); ok {
+		return true
+	}
+	return errors.Is(err, ErrFollowUpLimit) || errors.Is(err, ErrBarrierTooWide) ||
+		errors.Is(err, ErrBarrierNoChildren)
+}
 
 // ErrRunAlreadyRecorded is returned by SeedRun when a seeded run collides with
 // an existing (job_id, attempt) pair. It is the job_runs counterpart of
@@ -205,9 +236,9 @@ type IndexDriftError struct {
 // matches exactly: printing two identical definitions under "drifted" and
 // advising reconciliation, which takes an ACCESS EXCLUSIVE lock, would send an
 // operator after the wrong problem. A performance index is repaired, without
-// blocking writers, by re-running the install with Concurrently; a correctness
-// index only through Reconcile, since dropping a unique index is a guarantee the
-// host gives up on purpose.
+// blocking writers, by re-running the install with Concurrently; any other index
+// only through Reconcile, since dropping a unique index is a guarantee the host
+// gives up on purpose, and an index with no Kind may be one.
 func (e *IndexDriftError) Error() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "flywheel: %d installed index(es) do not match the runtime's:", len(e.Drift))
@@ -221,12 +252,16 @@ func (e *IndexDriftError) Error() string {
 		}
 		fmt.Fprintf(&b, "\n  %s: invalid — a CREATE INDEX CONCURRENTLY that failed part-way left it unused by "+
 			"every query and maintained by every write; ", d.Name)
-		if indexKindOf(d.Name) == IndexCorrectness {
-			b.WriteString("it is correctness-bearing, so rebuild it with reconciliation " +
-				"(IndexOpts.Reconcile or MigrateOpts.Reconcile, which locks the table for the rebuild)")
-		} else {
+		if d.Kind == IndexPerformance {
 			b.WriteString("re-run `flywheel migrate --concurrently` (IndexOpts.Concurrently or " +
 				"MigrateOpts.Concurrently) to rebuild it without blocking writers")
+		} else {
+			why := "it is not declared a performance index"
+			if d.Kind == IndexCorrectness {
+				why = "it is correctness-bearing"
+			}
+			b.WriteString(why + ", so rebuild it with reconciliation " +
+				"(IndexOpts.Reconcile or MigrateOpts.Reconcile, which locks the table for the rebuild)")
 		}
 		if d.Installed != d.Expected {
 			fmt.Fprintf(&b, "\n    installed: %s\n    expected:  %s", d.Installed, d.Expected)
@@ -237,17 +272,6 @@ func (e *IndexDriftError) Error() string {
 			"definitions, or correct them by hand")
 	}
 	return b.String()
-}
-
-// indexKindOf returns the kind the runtime declares for the named index, or
-// IndexPerformance for a name it does not declare.
-func indexKindOf(name string) IndexKind {
-	for _, idx := range runtimeIndexes() {
-		if idx.Name == name {
-			return idx.Kind
-		}
-	}
-	return IndexPerformance
 }
 
 // Unwrap exposes ErrIndexDrift for errors.Is.

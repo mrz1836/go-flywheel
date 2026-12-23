@@ -138,7 +138,7 @@ func newJobsLsCmd(configPath *string) *cobra.Command {
 			_, _ = fmt.Fprintln(tw, "ID\tKIND\tQUEUE\tSTATE\tATTEMPT\tENQUEUED")
 			for _, v := range page.Items {
 				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\n",
-					v.ID, v.Kind, v.Queue, v.State, v.Attempt, v.EnqueuedAt.Format("2006-01-02 15:04:05"))
+					v.ID, v.Kind, v.Queue, v.State, v.Attempt, v.EnqueuedAt.Local().Format("2006-01-02 15:04:05"))
 			}
 			if err := tw.Flush(); err != nil {
 				return err
@@ -494,10 +494,10 @@ func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRu
 	field("state", state)
 	field("attempt", fmt.Sprintf("%d/%d", job.Attempt, job.MaxAttempts))
 	field("priority", strconv.Itoa(job.Priority))
-	field("enqueued", job.EnqueuedAt.Format(stamp))
-	field("scheduled", job.ScheduledAt.Format(stamp))
+	field("enqueued", job.EnqueuedAt.Local().Format(stamp))
+	field("scheduled", job.ScheduledAt.Local().Format(stamp))
 	if job.FinalizedAt != nil {
-		field("finalized", job.FinalizedAt.Format(stamp))
+		field("finalized", job.FinalizedAt.Local().Format(stamp))
 	}
 	if len(job.Tags) > 0 {
 		field("tags", strings.Join(job.Tags, ", "))
@@ -512,7 +512,7 @@ func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRu
 		field("timeout", (time.Duration(*job.TimeoutMs) * time.Millisecond).String())
 	}
 	if job.LeasedUntil != nil {
-		field("leased until", job.LeasedUntil.Format(stamp))
+		field("leased until", job.LeasedUntil.Local().Format(stamp))
 	}
 	if job.Barrier != nil {
 		field("barrier", job.Barrier.Kind+" on "+job.Barrier.Queue)

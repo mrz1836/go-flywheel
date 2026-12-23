@@ -31,9 +31,41 @@ const (
 	// maxPostgresChunk and maxSQLiteChunk are the hard per-statement ceilings a
 	// requested ChunkSize is clamped down to — the bind-parameter limit divided by
 	// jobRowColumns.
-	maxPostgresChunk = 65535 / jobRowColumns
-	maxSQLiteChunk   = 32766 / jobRowColumns
+	maxPostgresChunk = maxPostgresBinds / jobRowColumns
+	maxSQLiteChunk   = maxSQLiteBinds / jobRowColumns
 )
+
+// The most values one statement binds on each dialect: PostgreSQL's wire
+// protocol counts them in 16 bits, and SQLite's SQLITE_MAX_VARIABLE_NUMBER is
+// 32,766 unless a build changes it.
+const (
+	maxPostgresBinds = 65535
+	maxSQLiteBinds   = 32766
+)
+
+// maxBinds is the most values one statement binds on dialect, SQLite's lower
+// limit on one it does not recognize.
+func maxBinds(dialect Dialect) int {
+	if dialect == DialectPostgres {
+		return maxPostgresBinds
+	}
+	return maxSQLiteBinds
+}
+
+// maxBatchSize is the most jobs one transaction of a lease sweep, a retention
+// pass, a replay, a parent-scoped control or a bulk run takes. Their widest statement, a staggered
+// update, binds three values a job (its id twice and its due time) and a handful
+// more, so 5,000 jobs stay under either dialect's bind limit.
+const maxBatchSize = 5000
+
+// boundedBatchSize resolves a requested batch size: def when it is not positive,
+// and maxBatchSize when it is above that.
+func boundedBatchSize(requested, def int) int {
+	if requested <= 0 {
+		return def
+	}
+	return min(requested, maxBatchSize)
+}
 
 // BatchItem is one job in a bulk enqueue. Kind names the worker; Args is the
 // pre-marshaled payload, as Enqueue takes it; Opts carries this row's per-job

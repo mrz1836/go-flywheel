@@ -445,7 +445,8 @@ type Runner struct {
 // finalize, so cfg.DB must be able to begin one (a Beginner, such as a wrapped
 // pool), and so must the executor a built-in Driver was built on: an executor
 // on a transaction is refused with a *ValidationError naming DB, or Driver. A
-// Driver of your own is not checked.
+// Driver of your own is not checked, unless it has an Unwrap method that leads to
+// a built-in one (see Driver).
 //
 //nolint:gocognit,gocyclo // straight-line config validation and zero-value defaulting
 func NewRunner(cfg RunnerConfig) (*Runner, error) {
@@ -477,7 +478,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if cfg.CancelOnLostClaim && cfg.HeartbeatInterval < 0 {
 		return nil, errRunnerCancelOnLostClaimNeedsHeartbeat
 	}
-	if _, isSQLite := cfg.Driver.(*sqliteDriver); isSQLite && cfg.Concurrency > 1 {
+	if _, isSQLite := builtinDriver(cfg.Driver).(*sqliteDriver); isSQLite && cfg.Concurrency > 1 {
 		return nil, ErrSQLiteConcurrency
 	}
 	chain, err := composeMiddleware(cfg.Middleware)
@@ -889,6 +890,12 @@ func (c *errCollector) take() error {
 }
 
 // Run drives the dispatch loop until ctx is cancelled.
+//
+// On SQLite it first rewrites in UTC any time the database holds in another zone
+// (NormalizeRunTimestamps), once per process and database handle, and claims
+// nothing until that has succeeded: a failure is logged and retried like a failed
+// poll, up to MaxPollBackoff apart. RunUntilIdle does the same, and gives up as it
+// does on a failed poll.
 func (r *Runner) Run(ctx context.Context) error { return r.run(ctx, false) }
 
 // RunUntilIdle drives the dispatch loop until every job has reached a terminal
@@ -938,12 +945,30 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) error {
 
 	var backoff pollBackoff
 	var starvation starvationTracker
+	utc := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return r.stopped(untilIdle, err)
 		}
 		if r.stopping() {
 			return r.stopResult(untilIdle)
+		}
+
+		// On SQLite nothing is claimed until every stored time is in UTC, or a job
+		// due hours from now could sort as due. A failure is a failed poll, on the
+		// same ladder.
+		if !utc {
+			if err := ensureUTCTimes(ctx, loopCtx, r.cfg.DB, r.cfg.Logger); err != nil {
+				if loopCtx.Err() != nil {
+					return r.ended(ctx, untilIdle)
+				}
+				if stop := r.onPollError(ctx, loopCtx, &backoff, untilIdle, err); stop != nil {
+					return stop
+				}
+				continue
+			}
+			utc = true
+			backoff.reset()
 		}
 
 		// The channel is taken before the claim: a wake that lands while the
@@ -1735,6 +1760,15 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	finalizeCtx := withInsertClient(withKindRegistry(ctx, r.cfg.Registry), r.cfg.Client)
 	finalizeCtx = withDefaultWakeups(finalizeCtx, r.cfg.Wakeups)
 	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at)
+	// The finalize rolled back, so the attempt still holds its claim, and another
+	// one records the refusal under the same fence. Left leased, the job would be
+	// swept as crashed and its finished work run again, to be refused again. Any
+	// other error is the database's, and the sweep recovers it. Two rounds settle
+	// any result: the follow-ups or the barrier may be refused, then the output.
+	for round := 0; round < 2 && isRefusedResult(err); round++ {
+		result, finalErr = refusedAttempt(result, finalErr, err)
+		out, err = r.finalize(finalizeCtx, raw, runID, result, finalErr, &at)
+	}
 	if err != nil {
 		// Nothing was persisted, so there is nothing to report. Emitting an event
 		// here would describe an outcome the database does not hold.
@@ -1742,6 +1776,32 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	}
 	r.observe(ctx, raw, jobEv, out, finalErr, at)
 	return nil
+}
+
+// refusedAttempt is what an attempt is recorded as when its finalize refused to
+// store part of what the worker returned. A success becomes a permanent error
+// carrying the refusal, since a retry would only return the same result. Any
+// other attempt keeps its own verdict, with its error class and retry delay: it
+// failed, snoozed or was cancelled whatever its output holds, and the refusal is
+// added to its error message.
+//
+// What is recorded has no follow-ups or barrier, and no output when the output is
+// what was refused. The cost the worker reported is kept.
+func refusedAttempt(result Result, workErr, refusal error) (Result, error) {
+	kept := Result{
+		Output: result.Output, CostMicros: result.CostMicros, Snooze: result.Snooze, Cancel: result.Cancel,
+	}
+	if refused, ok := errors.AsType[*refusedResultError](refusal); ok && refused.output {
+		kept.Output = nil
+	}
+	switch {
+	case workErr != nil:
+		// The refusal is text alone, so the class is read from the worker's error.
+		return kept, fmt.Errorf("%w (its result was not stored: %v)", workErr, refusal) //nolint:errorlint // see above
+	case kept.Snooze != nil || kept.Cancel:
+		return kept, fmt.Errorf("jobs: the attempt's result was not stored: %w", refusal)
+	}
+	return kept, &classifiedError{cause: refusal, class: ErrorPermanent}
 }
 
 // attemptTimes is when one attempt ran, as the Runner reports it.

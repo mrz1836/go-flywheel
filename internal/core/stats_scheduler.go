@@ -140,7 +140,7 @@ func (s *Scheduler) checkSchema(ctx context.Context) error {
 //
 // It also completes an upgrade on its own. Its first call backfills the finish
 // log for runs an older release finalized (BackfillRunFinishes, which on SQLite
-// first re-stamps their timestamps in UTC), and a call ten minutes later does it
+// first rewrites in UTC any time stored in another zone), and a call ten minutes later does it
 // once more, for runs an older binary finalized while a rolling deploy kept both
 // running; a backfilled run in an hour already rolled up is counted by
 // re-rolling the hour. Each backfill first checks, in one statement, whether any

@@ -315,7 +315,7 @@ func (r *Runner) renewOnce(
 func (r *Runner) renewLeaseBounded(
 	ctx context.Context, raw RawJob, expiresAt time.Time, interval time.Duration,
 ) (bool, error) {
-	_, isSQLiteDriver := r.cfg.Driver.(*sqliteDriver)
+	_, isSQLiteDriver := builtinDriver(r.cfg.Driver).(*sqliteDriver)
 	isSQLite := isSQLiteDriver || (r.cfg.DB != nil && dialectOf(r.cfg.DB) == DialectSQLite)
 	if !isSQLite && interval > 0 {
 		var cancel context.CancelFunc

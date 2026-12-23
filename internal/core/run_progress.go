@@ -100,6 +100,7 @@ func (s *progressSink) pending() (raw []byte, version uint64, ok bool) {
 		return nil, 0, false
 	}
 	raw, err := json.Marshal(s.value)
+	raw = storableJSON(raw) // a counter key may hold a NUL, which jsonb refuses
 	if err != nil || bytes.Equal(raw, s.lastWritten) {
 		// A normalized value always encodes; a value that repeats the last write
 		// is not a change.
@@ -122,7 +123,7 @@ func (s *progressSink) wrote(raw []byte, version uint64) {
 // normalizeProgress applies RunProgress's bounds, copying what it keeps so a
 // worker that reuses its map cannot change a stored value.
 func normalizeProgress(p RunProgress) RunProgress {
-	out := RunProgress{Message: truncate(p.Message, MaxProgressMessageBytes)}
+	out := RunProgress{Message: truncate(storableText(p.Message), MaxProgressMessageBytes)}
 	if p.Percent != nil && !math.IsNaN(*p.Percent) {
 		pct := min(max(*p.Percent, 0), 100)
 		out.Percent = &pct

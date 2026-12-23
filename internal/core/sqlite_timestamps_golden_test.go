@@ -75,25 +75,24 @@ const utcText = `^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,9})?\+00:00$`
 //
 // SQLite has no time type: a timestamp is text, and a range read, a sort or a
 // keyset cursor compares that text. Two rows of one column are only ordered
-// correctly when both were written in the same format, and in the same zone, so
-// the exact bytes are part of the schema's contract with every database already
-// on disk. A change to how any writer binds a time — its format, its zone, or
-// where it reads the clock — fails here, by table and column.
+// correctly when both were written in the same format, and in the same zone,
+// UTC, so the exact bytes are part of the schema's contract with every database
+// already on disk. A change to how any writer binds a time — its format, its
+// zone, or where it reads the clock — fails here, by table and column.
 //
 // Every writer reads the context's clock, here fixed at a different second per
 // writer so each column shows which writer stamped it, at a non-UTC offset with
-// nanoseconds, so a lost zone or a truncated fraction shows. A host's own write
-// binds the time the host gives it; the host's soft delete here binds another
-// instant, at another offset, so a column a host stamps is told apart from one
-// the runtime stamps.
-// Two columns hold the wall clock: run-log lines keep the time slog gave their
-// record, and Migrate, which takes no context, stamps each schema file it
-// applies with the time it ran. Those two are pinned by format and zone, not
-// value.
+// nanoseconds, so a time not converted or a truncated fraction shows. A host's
+// own write binds the time the host gives it; the host's soft delete here binds
+// another instant, at another offset, so a column a host stamps is told apart
+// from one the runtime stamps. Two columns hold the wall clock: run-log lines
+// keep the time slog gave their record, and Migrate, which takes no context,
+// stamps each schema file it applies with the time it ran. Those two are pinned
+// by format and zone, not value.
 //
 // Each column is checked right after its writer runs, so a later writer can't
 // hide a regression. The run rows are checked again after the stats rollup,
-// whose first pass on SQLite re-stamps job_runs in UTC: that pass must leave
+// whose first pass on SQLite rewrites any time not in UTC: that pass must leave
 // rows already written in UTC byte for byte as they were.
 func TestSQLiteTimestampsGolden(t *testing.T) {
 	zone := time.FixedZone("golden", -5*3600)
@@ -168,13 +167,13 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 		{
 			"jobs", "finalized_at", "id = $1",
 			[]any{doneID},
-			"2026-03-08 09:30:02.123456789-05:00", "",
-			"the finalize: the attempt's finish time, in the clock's zone",
+			"2026-03-08 14:30:02.123456789+00:00", "",
+			"the finalize: the attempt's finish time",
 		},
 		{
 			"jobs", "updated_at", "id = $1",
 			[]any{doneID},
-			"2026-03-08 09:30:02.123456789-05:00", "",
+			"2026-03-08 14:30:02.123456789+00:00", "",
 			"the finalize: the clock",
 		},
 		{
@@ -221,19 +220,19 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 		goldenRow{
 			"jobs", "created_at", "id = $1",
 			[]any{idleID},
-			"2026-03-08 09:30:00.123456789-05:00", "",
-			"Insert: the clock, in its own zone",
+			"2026-03-08 14:30:00.123456789+00:00", "",
+			"Insert: the clock",
 		},
 		goldenRow{
 			"jobs", "updated_at", "id = $1",
 			[]any{idleID},
-			"2026-03-08 09:30:00.123456789-05:00", "",
-			"Insert: the clock, in its own zone",
+			"2026-03-08 14:30:00.123456789+00:00", "",
+			"Insert: the clock",
 		},
 		goldenRow{
 			"jobs", "scheduled_at", "id = $1",
 			[]any{idleID},
-			"2026-03-08 09:30:00.123456789-05:00", "",
+			"2026-03-08 14:30:00.123456789+00:00", "",
 			"Insert: due now, by the clock",
 		},
 	)
@@ -248,13 +247,13 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 		goldenRow{
 			"jobs", "leased_until", "id = $1",
 			[]any{claimedID},
-			"2026-03-08 09:31:01.123456789-05:00", "",
-			"the claim: the clock plus the lease, in the clock's zone",
+			"2026-03-08 14:31:01.123456789+00:00", "",
+			"the claim: the clock plus the lease",
 		},
 		goldenRow{
 			"jobs", "updated_at", "id = $1",
 			[]any{claimedID},
-			"2026-03-08 09:30:01.123456789-05:00", "",
+			"2026-03-08 14:30:01.123456789+00:00", "",
 			"the claim: the clock",
 		},
 	)
@@ -266,7 +265,7 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 		goldenRow{
 			"jobs", "updated_at", "id = $1",
 			[]any{pausedID},
-			"2026-03-08 09:30:03.123456789-05:00", "",
+			"2026-03-08 14:30:03.123456789+00:00", "",
 			"PauseJob: the clock",
 		},
 		goldenRow{
@@ -301,19 +300,19 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 		goldenRow{
 			"job_periodics", "created_at", "slug = $1",
 			[]any{slug},
-			"2026-03-08 09:30:04.123456789-05:00", "",
+			"2026-03-08 14:30:04.123456789+00:00", "",
 			"UpsertPeriodic: the insert's defaults read the clock (newPeriodicRow)",
 		},
 		goldenRow{
 			"job_periodics", "next_run_at", "slug = $1",
 			[]any{slug},
-			"2026-03-08 09:31:04.123456789-05:00", "",
+			"2026-03-08 14:31:04.123456789+00:00", "",
 			"UpsertPeriodic: the first fire, the clock plus the interval",
 		},
 		goldenRow{
 			"job_periodics", "updated_at", "slug = $1",
 			[]any{slug},
-			"2026-03-08 09:30:04.123456789-05:00", "",
+			"2026-03-08 14:30:04.123456789+00:00", "",
 			"UpsertPeriodic: the insert's check reads the clock (checkPeriodicRow)",
 		},
 	)
@@ -326,13 +325,13 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 		goldenRow{
 			"job_periodics", "next_run_at", "slug = $1",
 			[]any{slug},
-			"2026-03-08 09:32:04.123456789-05:00", "",
-			"the tick: the fire after the one it took, in the clock's zone",
+			"2026-03-08 14:32:04.123456789+00:00", "",
+			"the tick: the fire after the one it took",
 		},
 		goldenRow{
 			"job_periodics", "last_enqueued_at", "slug = $1",
 			[]any{slug},
-			"2026-03-08 09:31:34.123456789-05:00", "",
+			"2026-03-08 14:31:34.123456789+00:00", "",
 			"the tick: when it fired, by the clock",
 		},
 	)
@@ -341,13 +340,13 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 		goldenRow{
 			"job_periodics", "paused_at", "slug = $1",
 			[]any{slug},
-			"2026-03-08 09:31:35.123456789-05:00", "",
+			"2026-03-08 14:31:35.123456789+00:00", "",
 			"PausePeriodic: the clock",
 		},
 		goldenRow{
 			"job_periodics", "updated_at", "slug = $1",
 			[]any{slug},
-			"2026-03-08 09:31:35.123456789-05:00", "",
+			"2026-03-08 14:31:35.123456789+00:00", "",
 			"PausePeriodic: the clock",
 		},
 	)
@@ -396,17 +395,17 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 		goldenRow{
 			"limiter_buckets", "refilled_at", "resource = $1",
 			[]any{"golden-api"},
-			"2026-03-08 09:30:07.123456789-05:00", "", "the limiter's grant: the clock, in its own zone",
+			"2026-03-08 14:30:07.123456789+00:00", "", "the limiter's grant: the clock",
 		},
 		goldenRow{
 			"limiter_buckets", "updated_at", "resource = $1",
 			[]any{"golden-api"},
-			"2026-03-08 09:30:07.123456789-05:00", "", "the limiter's grant: the clock, in its own zone",
+			"2026-03-08 14:30:07.123456789+00:00", "", "the limiter's grant: the clock",
 		},
 		goldenRow{
 			"limiter_holds", "expires_at", "resource = $1",
 			[]any{"golden-api"},
-			"2026-03-08 09:31:07.123456789-05:00", "", "the limiter's hold: the clock plus HoldTTL, in the clock's zone",
+			"2026-03-08 14:31:07.123456789+00:00", "", "the limiter's hold: the clock plus HoldTTL",
 		},
 	)
 

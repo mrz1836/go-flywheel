@@ -183,6 +183,7 @@ func TestScopeBatchSizeDefaultsWhenNonPositive(t *testing.T) {
 	assert.Equal(t, defaultScopeBatchSize, ScopeOpts{}.batchSize())
 	assert.Equal(t, defaultScopeBatchSize, ScopeOpts{BatchSize: -1}.batchSize())
 	assert.Equal(t, 250, ScopeOpts{BatchSize: 250}.batchSize())
+	assert.Equal(t, 5000, ScopeOpts{BatchSize: 5001}.batchSize(), "above the maximum reads the maximum")
 }
 
 // TestScopeWithACancelledContextDoesNoWork mirrors the sweep's cancellation

@@ -31,18 +31,18 @@ type PeriodicSpec struct {
 	ArgsTemplate []byte
 	// Cron is a standard 5-field cron expression. Mutually exclusive with Every.
 	//
-	// An expression that names no zone runs in the zone of the time it is
-	// evaluated against: now when the schedule is created or changed, in the
-	// process's local zone (on PostgreSQL the database's now(), read in that
-	// zone; with a clock attached to the context, that clock's time, in its own
-	// zone), and on every fire after that the stored next_run_at, as the
-	// database driver returns it. Whether "0 9 * * *" fires at 09:00 UTC or
-	// 09:00 local time, and whether it follows daylight saving, then depends on
-	// the host's zone and the driver. Prefix the expression with
+	// An expression that names no zone runs in the zone of the clock it is
+	// evaluated against, when the schedule is created or changed and on every fire
+	// after that: the process's local zone, or, with a clock attached to the
+	// context, that clock's. The zone next_run_at is stored in plays no part.
+	// Whether "0 9 * * *" fires at 09:00 UTC or 09:00 local time, and whether it
+	// follows daylight saving, then depends on the host's zone, and Schedulers in
+	// different zones disagree. Prefix the expression with
 	// CRON_TZ=<IANA zone> to pin it — "CRON_TZ=UTC 0 9 * * *", or
 	// "CRON_TZ=America/New_York 0 9 * * *" for 09:00 New York time across
 	// daylight-saving changes — and the schedule runs in that zone wherever it
-	// is evaluated. An unknown zone is refused like any malformed expression.
+	// is evaluated. An unknown zone is refused like any malformed expression, and
+	// so is an expression that matches no time, such as 30 February.
 	Cron string
 	// Every is a fixed interval between fires. Mutually exclusive with Cron.
 	Every time.Duration
@@ -86,7 +86,8 @@ const (
 )
 
 // validate checks the required fields and the exactly-one-of-schedule rule,
-// parsing a cron expression to reject a malformed one up front, rejects an
+// parsing a cron expression to reject one that is malformed or matches no time
+// (30 February) up front, rejects an
 // args template that is not JSON, and checks the policies
 // (validatePolicies). Every failure wraps ErrValidation.
 func (s PeriodicSpec) validate() error {
@@ -107,8 +108,13 @@ func (s PeriodicSpec) validate() error {
 		return newValidationError("every", "must be at least 1 second")
 	}
 	if hasCron {
-		if _, err := cron.ParseStandard(s.Cron); err != nil {
+		schedule, err := cron.ParseStandard(s.Cron)
+		if err != nil {
 			return &cronSpecError{err: fmt.Errorf("flywheel: parse cron %q: %w", s.Cron, err)}
+		}
+		// Any date answers whether a date exists at all, so a fixed one does.
+		if _, err := nextCronMatch(schedule, s.Cron, time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
+			return &cronSpecError{err: fmt.Errorf("flywheel: %w", err)}
 		}
 	}
 	if len(s.ArgsTemplate) > 0 && !json.Valid(s.ArgsTemplate) {
@@ -120,8 +126,8 @@ func (s PeriodicSpec) validate() error {
 	return s.validatePolicies()
 }
 
-// cronSpecError is a malformed cron expression PeriodicSpec.validate rejects. Its
-// text is the parse error's, unchanged — operators search logs for it — and it
+// cronSpecError is a cron expression PeriodicSpec.validate rejects: malformed, or
+// matching no time. A malformed one's text is the parse error's, unchanged — operators search logs for it — and it
 // unwraps to both ErrValidation, which every other validation failure wraps, and
 // the parser's own error.
 //
@@ -144,7 +150,23 @@ func nextFireAfter(spec PeriodicSpec, now time.Time) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, fmt.Errorf("flywheel: parse cron %q: %w", spec.Cron, err)
 	}
-	return schedule.Next(now), nil
+	next, err := nextCronMatch(schedule, spec.Cron, now)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("flywheel: %w", err)
+	}
+	return next, nil
+}
+
+// nextCronMatch returns the first time strictly after t that schedule, parsed
+// from expr, matches, or an error when there is none within five years. The
+// parser reports that as the zero time, which is before every other: stored as
+// a next_run_at it is always due, and a loop up to now never gets past it.
+func nextCronMatch(schedule cron.Schedule, expr string, t time.Time) (time.Time, error) {
+	next := schedule.Next(t)
+	if next.IsZero() {
+		return time.Time{}, fmt.Errorf("cron %q matches no time within five years", expr)
+	}
+	return next, nil
 }
 
 // UpsertPeriodic inserts or updates a periodic definition by slug. On insert it
@@ -1140,19 +1162,16 @@ type ScopeResult struct {
 
 // ScopeOpts bounds a parent-scoped operation.
 type ScopeOpts struct {
-	// BatchSize is the number of children updated per transaction. Zero or negative
-	// selects defaultScopeBatchSize; it is never unbounded. On PostgreSQL a batch
+	// BatchSize is the number of children updated per transaction: zero or
+	// negative selects 1,000, and above 5,000 reads 5,000. On PostgreSQL a batch
 	// holds its children's row locks until it commits.
 	BatchSize int
 }
 
 // batchSize resolves the configured batch size, applying the default for a
-// non-positive value.
+// non-positive value and the maximum above it.
 func (o ScopeOpts) batchSize() int {
-	if o.BatchSize <= 0 {
-		return defaultScopeBatchSize
-	}
-	return o.BatchSize
+	return boundedBatchSize(o.BatchSize, defaultScopeBatchSize)
 }
 
 // scopeTransition is one parent-scoped operation's state machine: the states it

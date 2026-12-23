@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"log/slog"
+	"math"
 	"testing"
 	"time"
 
@@ -281,6 +282,77 @@ func TestDBLimiterRefillBranches(t *testing.T) {
 		assert.Equal(t, 5, b.Tokens, "the bucket fills to burst")
 		assert.Equal(t, now, b.RefilledAt)
 	})
+}
+
+// TestDBLimiterMonthlyQuotaHolds proves a large quota over a long interval still
+// limits: 5,000 per 30 days, whose burst times interval is past an int64 of
+// nanoseconds. Once spent it admits nothing a minute later, and by the 29th day
+// it has refilled exactly what that much of the month earns.
+func TestDBLimiterMonthlyQuotaHolds(t *testing.T) {
+	t.Parallel()
+	const (
+		quota = 5000
+		month = 30 * 24 * time.Hour
+	)
+	lim, err := NewDBLimiter(newDB(t), DBLimiterConfig{Rate: quota, Interval: month})
+	require.NoError(t, err)
+	start := time.Unix(1_000_000, 0).UTC()
+	acquireAt := func(at time.Time, n int) Grant {
+		t.Helper()
+		g, err := lim.Acquire(clock.WithClock(context.Background(), clock.NewFixedClock(at)), "api", n)
+		require.NoError(t, err)
+		return g
+	}
+
+	require.Equal(t, quota, acquireAt(start, quota).N, "a new bucket is full")
+	denied := acquireAt(start.Add(time.Minute), quota)
+	assert.Zero(t, denied.N, "a spent monthly quota admits nothing a minute later")
+	assert.Equal(t, month/quota-time.Minute, denied.RetryAfter, "the next token is one five-thousandth of the month away")
+	assert.Equal(t, quota*29/30, acquireAt(start.Add(29*24*time.Hour), quota).N, "29 of 30 days refill 29/30 of the quota")
+}
+
+// TestDBLimiterRefillExtremes holds the refill to its arithmetic at the largest
+// rates, bursts and intervals the configuration accepts.
+func TestDBLimiterRefillExtremes(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	anchor := time.Unix(1_000_000, 0)
+	const year = 365 * 24 * time.Hour
+	for _, tc := range []struct {
+		name            string
+		cfg             DBLimiterConfig
+		tokens          int
+		elapsed         time.Duration
+		want            int
+		wantRefillAfter time.Duration
+	}{
+		{
+			name: "a burst that takes longer than a Duration holds to fill",
+			cfg:  DBLimiterConfig{Rate: 1, Interval: year, Burst: math.MaxInt},
+			// Ten and a half years earn ten tokens and keep the half.
+			elapsed: 10*year + year/2, want: 10, wantRefillAfter: 10 * year,
+		},
+		{
+			name:    "the largest rate over the longest interval",
+			cfg:     DBLimiterConfig{Rate: math.MaxInt, Interval: math.MaxInt64},
+			elapsed: time.Hour, want: int(time.Hour), wantRefillAfter: time.Hour,
+		},
+		{
+			name:   "tokens a refill would carry past the largest burst",
+			cfg:    DBLimiterConfig{Rate: math.MaxInt, Interval: math.MaxInt64},
+			tokens: math.MaxInt - 1, elapsed: time.Hour, want: math.MaxInt, wantRefillAfter: time.Hour,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			lim, err := NewDBLimiter(db, tc.cfg)
+			require.NoError(t, err)
+			b := limiterBucketRow{Tokens: tc.tokens, RefilledAt: anchor}
+			lim.refill(&b, anchor.Add(tc.elapsed))
+			assert.Equal(t, tc.want, b.Tokens)
+			assert.Equal(t, anchor.Add(tc.wantRefillAfter), b.RefilledAt)
+		})
+	}
 }
 
 // --- Release: no-op guards and the errorless failure log --------------------

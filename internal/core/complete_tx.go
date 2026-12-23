@@ -77,6 +77,12 @@ import (
 // insert in it is. On SQLite, or with a clock attached to ctx, it is the
 // process's reading.
 //
+// A result it cannot store (ErrFollowUpLimit, ErrBarrierTooWide,
+// ErrBarrierNoChildren, an output that cannot be encoded) is an ordinary error
+// too, returned to the worker, which may call again with another result. Returned
+// from Work it is classified as any error is; only the Runner's own finalize
+// discards the job for it.
+//
 // It completes successes only. A snooze, a retry or a cancel decides when the
 // job runs again, not anything about the worker's data, so those stay with the
 // Runner: return them from Work. A failure that must undo the worker's writes
@@ -250,12 +256,12 @@ func (t completionTx) AfterCommit(fn func()) {
 	t.completion.deferWake(fn)
 }
 
-// driverOptsOf returns the options of d when it is a built-in driver, found as
-// requireDriverBeginner finds its executor, and the defaults for any other: the
+// driverOptsOf returns the options of d when it is, or unwraps to, a built-in
+// driver (builtinDriver), and the defaults for any other: the
 // follow-up limit and chunk size, the barrier's ceiling, and the output cap
 // CompleteTx applies as the driver's finalize would.
 func driverOptsOf(d Driver) DriverOpts {
-	switch drv := d.(type) {
+	switch drv := builtinDriver(d).(type) {
 	case *postgresDriver:
 		return drv.opts
 	case *sqliteDriver:

@@ -386,10 +386,9 @@ reads answer differently from PostgreSQL's.
 | `JobQuery.ErrorContains` | matches the latest attempt's error message with `ILIKE`, inside a created window of at most `MaxContainmentWindow` | refused the same way: `ErrUnsupportedDialect`, after the window checks |
 | A capped count (`CountJobs` past its cap) | `Estimate` is the planner's estimate of the full count | `Estimate` is 0 |
 | `JobQuery.Tags` | served by `jobs_explore_tags`, a GIN index, when installed | read through `json_each` with no index; `ExplorerIndexSet("sqlite")` has no tags entry |
-| `ScheduledFrom`/`To`, `FinalizedFrom`/`To`, and the `scheduled` and `finished` sorts and their cursors | compare instants | compare the stored text, in the zone the `jobs` rows were written in, as `ListFinished` does: bounds given in that zone compare exactly, and rows written in another offset, across a DST change included, can order out of time order |
+| `ScheduledFrom`/`To`, `FinalizedFrom`/`To`, and the `scheduled` and `finished` sorts and their cursors | compare instants | compare the stored text, as `ListFinished` does, which sorts as the times do: every time is stored in UTC, whatever zone it was given in. Times an earlier release stored in another zone are converted by `Migrate`, and before a process first claims, sweeps or fires |
 
-A cursor keeps the time it was read with its zone, so paging a time sort is exact on SQLite as long as
-the rows share one. The connection itself has rules of its own — WAL, the busy timeout, one writer: see
+Times read back in UTC on SQLite. The connection itself has rules of its own — WAL, the busy timeout, one writer: see
 the [Embedder SQLite checklist](RUNBOOK.md#embedder-sqlite-checklist).
 
 <br>

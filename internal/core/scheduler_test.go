@@ -221,6 +221,14 @@ func TestLogMaintenanceErrorSuppressesShutdownErrors(t *testing.T) {
 	sched.logMaintenanceError(ctx, "jobs: suppressed wrapped", fmt.Errorf("sweep: %w", context.Canceled))
 	assert.Empty(t, h.messages, "a cancelled or deadline-exceeded maintenance error is not logged")
 
+	sched.logMaintenanceError(ctx, "jobs: suppressed join",
+		errors.Join(fmt.Errorf("enqueue: %w", context.Canceled), context.DeadlineExceeded))
+	assert.Empty(t, h.messages, "nor is a join of nothing else")
+	sched.logMaintenanceError(ctx, "jobs: joined failure",
+		fmt.Errorf("tick: %w", errors.Join(errors.New("connection reset"), context.DeadlineExceeded)))
+	require.Len(t, h.recordsFor("jobs: joined failure"), 1, "one real failure among them is logged")
+	assert.Contains(t, h.recordsFor("jobs: joined failure")[0].attrs["error"].String(), "connection reset")
+
 	sched.logMaintenanceError(ctx, "jobs: real failure", errors.New("disk full"))
 	require.Len(t, h.recordsFor("jobs: real failure"), 1, "a genuine failure is logged")
 	assert.Equal(t, "disk full", h.recordsFor("jobs: real failure")[0].attrs["error"].String())
@@ -281,29 +289,146 @@ func TestCronBucketsRingBufferBounds(t *testing.T) {
 
 	t.Run("a non-positive limit returns every fire", func(t *testing.T) {
 		t.Parallel()
-		buckets, next, err := cronBuckets("* * * * *", t0, at(3), 0)
+		buckets, next, err := cronBuckets(context.Background(), "* * * * *", t0, at(3), 0)
 		require.NoError(t, err)
 		assert.Equal(t, []time.Time{t0, at(1), at(2), at(3)}, buckets)
 		assert.Equal(t, at(4), next)
 	})
-	t.Run("the ring keeps only the most recent limit, in order", func(t *testing.T) {
+	t.Run("a cap keeps only the most recent limit, in order", func(t *testing.T) {
 		t.Parallel()
-		buckets, next, err := cronBuckets("* * * * *", t0, at(3), 2)
+		buckets, next, err := cronBuckets(context.Background(), "* * * * *", t0, at(3), 2)
 		require.NoError(t, err)
 		assert.Equal(t, []time.Time{at(2), at(3)}, buckets, "the two most recent fires, oldest first")
 		assert.Equal(t, at(4), next, "next is the true next fire, not one the ring dropped")
 	})
 	t.Run("a limit above the fire count returns them all", func(t *testing.T) {
 		t.Parallel()
-		buckets, _, err := cronBuckets("* * * * *", t0, at(3), 10)
+		buckets, _, err := cronBuckets(context.Background(), "* * * * *", t0, at(3), 10)
 		require.NoError(t, err)
 		assert.Equal(t, []time.Time{t0, at(1), at(2), at(3)}, buckets)
 	})
 	t.Run("a malformed expression is surfaced", func(t *testing.T) {
 		t.Parallel()
-		_, _, err := cronBuckets("not a cron", t0, at(3), 10)
+		_, _, err := cronBuckets(context.Background(), "not a cron", t0, at(3), 10)
 		require.ErrorContains(t, err, "parse cron")
 	})
+}
+
+// neverFires is a cron that parses and matches no time: 30 February.
+const neverFires = "0 0 30 2 *"
+
+// TestTickReportsACronThatNeverFires proves a stored cron that matches no time
+// fails its own fire and nothing else: the tick returns, with an error naming
+// the expression, and the definition beside it still fires. Release after
+// release accepted such a cron on an existing schedule, so a database can hold
+// one.
+func TestTickReportsACronThatNeverFires(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []int{0, 10} {
+		requireReturns(t, func() {
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			_, _, err := cronBuckets(context.Background(), neverFires, start, start.Add(time.Hour), limit)
+			assert.ErrorContains(t, err, neverFires)
+		})
+	}
+
+	db := newDB(t)
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ctx := fixedClockCtx(now)
+	for _, slug := range []string{"broken", "healthy"} {
+		require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: slug, Kind: "k", Cron: "* * * * *", Active: true}))
+	}
+	mustExec(t, db, `UPDATE job_periodics SET cron_expr = $1, next_run_at = $2 WHERE slug = 'broken'`, neverFires, time.Time{})
+	sched := newScheduler(t, db)
+	requireReturns(t, func() {
+		n, err := sched.Tick(fixedClockCtx(now.Add(time.Minute)))
+		assert.ErrorContains(t, err, neverFires)
+		assert.Equal(t, 1, n, "the healthy definition fires")
+	})
+}
+
+// TestCronBucketsIsCheapFromAnyCursor proves a cursor however old costs the
+// fires it returns and not the ones since it: a minutely schedule idle for four
+// centuries lists its last ten at once, exactly as a walk from a recent cursor
+// does, a sparse one still reaches back for its few, and a walk stops when its
+// context ends.
+func TestCronBucketsIsCheapFromAnyCursor(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 3, 8, 12, 0, 30, 0, time.UTC)
+	ancient := time.Date(1626, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, expr := range []string{"* * * * *", "@every 1m", "0 9 * * 1", "30 1 * * *", "CRON_TZ=America/New_York 30 1 * * *"} {
+		requireReturns(t, func() {
+			got, next, err := cronBuckets(ctx, expr, ancient, now, 10)
+			if !assert.NoError(t, err) || !assert.Len(t, got, 10, expr) {
+				return
+			}
+			want, wantNext, err := cronBuckets(ctx, expr, got[0], now, 0)
+			assert.NoError(t, err)
+			assert.Equal(t, want, got, expr)
+			assert.Equal(t, wantNext, next, expr)
+			assert.False(t, got[9].After(now))
+			assert.True(t, next.After(now))
+		})
+	}
+	got, _, err := cronBuckets(ctx, "0 0 29 2 *", now.AddDate(-9, 0, 0), now, 10)
+	require.NoError(t, err)
+	assert.Equal(t, []time.Time{
+		now.AddDate(-9, 0, 0), time.Date(2020, 2, 29, 0, 0, 0, 0, time.UTC), time.Date(2024, 2, 29, 0, 0, 0, 0, time.UTC),
+	}, got, "the cursor itself is a fire, then each one since")
+
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, err = cronBuckets(ended, "* * * * *", now.Add(-time.Hour), now, 10)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// TestTickRestartsAScheduleWithNoCursor proves a zero next_run_at beside a valid
+// schedule, what a cron that matched no time once left behind, is a schedule
+// that never computed a fire: the tick fires nothing for it, sets its next fire
+// after now, and a resume does the same.
+func TestTickRestartsAScheduleWithNoCursor(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	now := time.Date(2026, 1, 1, 12, 0, 30, 0, time.UTC)
+	ctx := fixedClockCtx(now)
+	want := map[string]time.Time{
+		"cron": time.Date(2026, 1, 1, 12, 1, 0, 0, time.UTC), "every": now.Add(time.Hour),
+	}
+	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "cron", Kind: "k", Cron: "* * * * *", Active: true}))
+	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "every", Kind: "k", Every: time.Hour, Active: true}))
+	forget := func() { mustExec(t, db, `UPDATE job_periodics SET next_run_at = $1`, time.Time{}) }
+	forget()
+	requireReturns(t, func() {
+		n, err := newScheduler(t, db).Tick(ctx)
+		assert.NoError(t, err)
+		assert.Zero(t, n)
+	})
+	for slug, at := range want {
+		assert.True(t, mustPeriodic(t, db, slug).NextRunAt.Equal(at), "%s: %s", slug, mustPeriodic(t, db, slug).NextRunAt)
+	}
+	forget()
+	for slug, at := range want {
+		next, err := SkipMissedFires(ctx, db, slug)
+		require.NoError(t, err)
+		assert.True(t, next.Equal(at), "%s: %s", slug, next)
+	}
+}
+
+// requireReturns runs fn and fails the test if it has not returned within ten
+// seconds, so a loop that never ends fails its test and not the whole package.
+func requireReturns(t *testing.T, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("did not return")
+	}
 }
 
 // TestTickOnceAndSweepOnceLogErrors proves the maintenance-activity wrappers log a

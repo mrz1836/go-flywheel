@@ -409,10 +409,11 @@ func jobViewDest(r *jobRow) []any {
 // The page is ordered by attempt rather than created_at because a job's attempt
 // numbers only grow, while SQLite compares its text timestamps as text: a run an
 // older release wrote carries the clock's local zone until NormalizeRunTimestamps
-// re-stamps it in UTC, and the stats rollup — the only caller of that — may never
-// run. So BeforeAttempt is exact everywhere, and Before is compared as text only
-// against a row stamped in UTC (exact to the nanosecond) and through julianday —
-// which reads the zone suffix, to the millisecond — against any other.
+// rewrites it in UTC, which Migrate and a Scheduler's start do, and a host that
+// only reads may run neither. So BeforeAttempt is exact everywhere, and Before is
+// compared as text only against a row stamped in UTC (exact to the nanosecond)
+// and through julianday — which reads the zone suffix, to the millisecond —
+// against any other.
 func ListRuns(ctx context.Context, db Executor, jobID string, p ListRunsParams) ([]JobRunView, error) {
 	ex := withSQLiteTimes(db)
 	var a sqlArgs

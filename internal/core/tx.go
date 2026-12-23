@@ -185,12 +185,13 @@ func requireBeginner(field string, ex Executor) error {
 		"or pgxexec.Wrap over a *pgxpool.Pool, not a transaction")
 }
 
-// requireDriverBeginner refuses a built-in Driver built on an executor that
-// cannot begin a transaction: its claim, finalize and sweep each begin one. A
-// Driver of the host's own is not checked.
+// requireDriverBeginner refuses a built-in Driver, or one that unwraps to it
+// (builtinDriver), built on an executor that cannot begin a transaction: its
+// claim, finalize and sweep each begin one. A Driver of the host's own is not
+// checked.
 func requireDriverBeginner(d Driver) error {
 	var ex Executor
-	switch drv := d.(type) {
+	switch drv := builtinDriver(d).(type) {
 	case *postgresDriver:
 		ex = drv.db
 	case *sqliteDriver:

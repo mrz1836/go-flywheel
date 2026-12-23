@@ -59,7 +59,7 @@ func newScheduleLsCmd(configPath *string) *cobra.Command {
 					schedule = fmt.Sprintf("every %ds", v.IntervalSeconds)
 				}
 				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%t\t%s\t%s\t%s\n", v.Slug, v.Kind, schedule, v.Active,
-					pausedLabel(v), orDash(string(v.Source)), v.NextRunAt.Format("2006-01-02 15:04:05"))
+					pausedLabel(v), orDash(string(v.Source)), v.NextRunAt.Local().Format("2006-01-02 15:04:05"))
 			}
 			return tw.Flush()
 		},

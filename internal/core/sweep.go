@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"log/slog"
 )
 
 // errSweepNeedsDB is returned by Sweep and SweepWithOptions without a database.
@@ -47,7 +48,9 @@ func Sweep(ctx context.Context, db Executor) (int, error) {
 // db must be able to begin a transaction, since each batch runs in its own: a
 // transaction is refused with a *ValidationError naming DB, or Driver for a
 // built-in Driver built on one. A database whose dialect the runtime does not
-// support returns ErrUnsupportedDialect. When a batch fails, the count and the
+// support returns ErrUnsupportedDialect. On SQLite the first call on a database
+// handle first rewrites in UTC any time stored in another zone
+// (NormalizeRunTimestamps), and reclaims nothing if that fails. When a batch fails, the count and the
 // event cover the batches committed before it.
 func SweepWithOptions(ctx context.Context, db Executor, opts SweepOpts) (int, error) {
 	if db == nil {
@@ -64,6 +67,9 @@ func SweepWithOptions(ctx context.Context, db Executor, opts SweepOpts) (int, er
 		}
 	}
 	if err := requireDriverBeginner(driver); err != nil {
+		return 0, err
+	}
+	if err := ensureUTCTimes(ctx, ctx, db, slog.Default()); err != nil {
 		return 0, err
 	}
 	return sweepLeases(ctx, driver, opts.Client, nil, opts.Observer)

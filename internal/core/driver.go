@@ -37,6 +37,18 @@ const (
 // two implementations — driver_postgres.go (FOR UPDATE SKIP LOCKED) and
 // driver_sqlite.go (BEGIN IMMEDIATE + serialized claim) — so the runtime code
 // above it never sees the SQL dialect.
+//
+// A Driver that wraps another, for metrics or tracing, should also have the
+// method
+//
+//	Unwrap() Driver
+//
+// returning the Driver it wraps. It is optional, and no part of this interface.
+// Through it the runtime finds the built-in driver inside, and holds the wrapper
+// to what that driver needs: NewRunner's ErrSQLiteConcurrency and the refusal of
+// a driver built on a transaction, and the DriverOpts limits CompleteTx applies.
+// Without it a wrapper is taken for a Driver of the host's own: the two checks
+// are skipped, and CompleteTx applies the default limits.
 type Driver interface {
 	// Dequeue atomically claims up to limit ready jobs from the given queues for
 	// the given executor class, leasing each for the lease duration. Unless
@@ -123,6 +135,29 @@ type Driver interface {
 	Sweep(ctx context.Context, now time.Time) (reclaimed int, err error)
 }
 
+// maxDriverWraps bounds how many wrappers builtinDriver looks through, so an
+// Unwrap that leads back to itself ends. No real stack of decorators comes near it.
+const maxDriverWraps = 100
+
+// builtinDriver returns the built-in driver d is, or wraps through Unwrap methods
+// (see Driver), and nil for a Driver of the host's own: one with no Unwrap on the
+// way, one whose Unwrap returns nil, or a cycle. It is how every check that
+// depends on the concrete driver finds it.
+func builtinDriver(d Driver) Driver {
+	for range maxDriverWraps {
+		switch d.(type) {
+		case *postgresDriver, *sqliteDriver:
+			return d
+		}
+		wrapper, ok := d.(interface{ Unwrap() Driver })
+		if !ok {
+			return nil
+		}
+		d = wrapper.Unwrap()
+	}
+	return nil
+}
+
 // defaultSweepBatchSize is the number of expired leases reclaimed per
 // transaction when DriverOpts leaves SweepBatchSize zero.
 //
@@ -158,7 +193,7 @@ const (
 // unbounded.
 type DriverOpts struct {
 	// SweepBatchSize is the number of expired leases reclaimed per transaction.
-	// Zero or negative selects defaultSweepBatchSize.
+	// Zero or negative selects 1,000, and above 5,000 reads 5,000.
 	//
 	// It bounds transaction duration and lock-hold time, and on PostgreSQL it
 	// also bounds the statement's bind-parameter count — the reclaim binds one
@@ -175,7 +210,7 @@ type DriverOpts struct {
 	// FollowUpLimit is the maximum number of children one attempt may enqueue.
 	// Zero or negative selects defaultFollowUpLimit. A worker returning more than
 	// this fails the finalize with ErrFollowUpLimit rather than silently
-	// truncating — the fan-out is removed as a way to make the runtime hold an
+	// truncating, and the Runner discards the job with that error — the fan-out is removed as a way to make the runtime hold an
 	// unbounded lock.
 	FollowUpLimit int
 
@@ -233,12 +268,9 @@ func (o DriverOpts) reclaimGrace() time.Duration {
 }
 
 // sweepBatchSize resolves the configured batch size, applying the default for a
-// non-positive value.
+// non-positive value and the maximum above it.
 func (o DriverOpts) sweepBatchSize() int {
-	if o.SweepBatchSize <= 0 {
-		return defaultSweepBatchSize
-	}
-	return o.SweepBatchSize
+	return boundedBatchSize(o.SweepBatchSize, defaultSweepBatchSize)
 }
 
 // followUpChunkSize resolves the follow-up insert chunk size, applying the
@@ -783,7 +815,7 @@ func runFinalizeUpdate(
 	if result.Output != nil {
 		out, err := marshalRunOutput(result.Output, maxOutputBytes)
 		if err != nil {
-			return nil, err
+			return nil, &refusedResultError{cause: err, output: true}
 		}
 		upd["output"] = jsonOrNull(out)
 	}
@@ -796,12 +828,16 @@ func runFinalizeUpdate(
 // is byte-identical in shape to one a real failed attempt produced — same cap,
 // same rune-safe cut, same payload keys.
 //
+// A NUL or invalid UTF-8 in either is replaced first (storableText), so no error
+// text can fail the write that records it.
+//
 // The payload holds "message", the stored message. A message cut at the cap
 // also carries "truncated": true and "message_bytes", its length before the
 // cut, so a reader can tell a cut message from a whole one; error_message itself
 // stays a plain prefix of what the worker returned. A recovered panic's stack,
 // when given, is kept as "stack", at most 16 KiB.
 func runErrorFields(message, stack string) (string, jsonText, error) {
+	message = storableText(message)
 	stored := truncate(message, maxErrorMessage)
 	fields := map[string]any{"message": stored}
 	if len(stored) < len(message) {
@@ -809,7 +845,7 @@ func runErrorFields(message, stack string) (string, jsonText, error) {
 		fields["message_bytes"] = len(message)
 	}
 	if stack != "" {
-		fields["stack"] = truncate(stack, maxPanicStack)
+		fields["stack"] = truncate(storableText(stack), maxPanicStack)
 	}
 	payload, err := json.Marshal(fields)
 	if err != nil {
@@ -835,7 +871,9 @@ type TruncatedOutput struct {
 
 // marshalRunOutput renders a worker's structured output into the job_runs.output
 // payload. A nil output stores no value, leaving the column NULL, and an output
-// whose JSON is larger than maxBytes stores a TruncatedOutput instead. It is
+// whose JSON is larger than maxBytes stores a TruncatedOutput instead. A NUL or
+// invalid UTF-8 in it is replaced (storableJSON), so output captured from a
+// command or a response cannot fail the write that records the run. It is
 // shared by the finalize path and SeedRun so both land the same bytes in the
 // column ListRuns reads back.
 func marshalRunOutput(output any, maxBytes int) (jsonText, error) {
@@ -846,6 +884,7 @@ func marshalRunOutput(output any, maxBytes int) (jsonText, error) {
 	if err != nil {
 		return nil, fmt.Errorf("jobs: marshal output: %w", err)
 	}
+	out = storableJSON(out)
 	if len(out) <= maxBytes {
 		return jsonText(out), nil
 	}
@@ -988,7 +1027,7 @@ func advanceAttempt(
 	upd := jobFinalizeUpdate(plan, c)
 	if plan.followUps && result.Barrier != nil {
 		if err := validateBarrier(result, opts.barrierMaxChildren()); err != nil {
-			return false, nil, err
+			return false, nil, &refusedResultError{cause: err}
 		}
 		kind, specJSON, err := resolveBarrierColumns(ctx, ex, raw, result.Barrier)
 		if err != nil {
@@ -1019,6 +1058,11 @@ func advanceAttempt(
 // snooze (the child is still pending) or a superseded finalize: a cancel or a
 // sweep discard that took the claim ran the check itself, in the transaction
 // that made the child terminal.
+//
+// A finalize that declares a barrier and inserts fewer follow-ups than it
+// returned also checks its own: with every child's unique key already taken, no
+// child of the generation is left to finish and run the check. A child it did
+// insert is pending, and keeps the barrier waiting as ever.
 func recordAttempt(
 	ctx context.Context, ex Executor, opts DriverOpts, raw RawJob, runID string, plan finalizePlan,
 	result Result, workErr error, finished dbClock, durationMs int, superseded bool,
@@ -1028,6 +1072,11 @@ func recordAttempt(
 		var err error
 		if enqueued, err = insertFollowUps(ctx, ex, opts, result.FollowUps, raw.ID, raw.Metadata); err != nil {
 			return 0, err
+		}
+		if result.Barrier != nil && enqueued < len(result.FollowUps) {
+			if _, err := fireBarrierIfCompleteOn(ctx, ex, raw.ID, raw.ID, raw.Metadata); err != nil {
+				return 0, err
+			}
 		}
 	}
 
@@ -1044,7 +1093,13 @@ func recordAttempt(
 		return 0, err
 	}
 	if err := finalizeRunRow(ctx, ex, runID, runUpd); err != nil {
-		return 0, fmt.Errorf("jobs: update run row: %w", err)
+		err = fmt.Errorf("jobs: update run row: %w", err)
+		if result.Output != nil && isDataException(err) {
+			// The output is the one value of the row jsonb can still refuse: a number
+			// beyond its range, say, in JSON the worker encoded itself.
+			return 0, &refusedResultError{cause: err, output: true}
+		}
+		return 0, err
 	}
 	return enqueued, nil
 }
@@ -1183,6 +1238,10 @@ const renewLeasePostgresSQL = `UPDATE jobs SET ` +
 // sweep; none on a control's context). A refused one fails the transaction that
 // inserts the row; an inherited key never does.
 //
+// A NUL or invalid UTF-8 in its args or metadata is replaced (storableJSON): the
+// row is written in the transaction that records finished work, which PostgreSQL
+// would otherwise refuse.
+//
 // It preserves the child's asymmetry with a top-level Insert: a child may carry a
 // UniqueKey and, when fu.Parent, a parent_job_id, but never a UniqueActiveKey. It
 // is shared by InsertChild (one child), insertFollowUps (the chunked fan-out), and
@@ -1217,10 +1276,10 @@ func buildChildRow(
 		ID:            ids.NewID(),
 		CreatedAt:     now.stamp(),
 		UpdatedAt:     now.stamp(),
-		Metadata:      st.metadata,
+		Metadata:      storableJSON(st.metadata),
 		Kind:          fu.Kind,
 		Queue:         queue,
-		Args:          jsonText(payload),
+		Args:          storableJSON(payload),
 		Priority:      orInt(routed.Priority, defaultPriority),
 		State:         string(StateAvailable),
 		MaxAttempts:   orInt(routed.MaxAttempts, defaultMaxAttempts),
@@ -1722,10 +1781,24 @@ func insertFollowUps(
 	now := clockOf(ctx, ex)
 	rows := make([]jobRow, len(followUps))
 	for i, fu := range followUps {
+		if err := validateRouting("follow-up", fu.Kind, fu.Queue, fu.ExecutorClass); err != nil {
+			return 0, &refusedResultError{cause: err}
+		}
 		row, err := buildChildRow(ctx, now, fu, parentID, parentID, InsertSourceFollowUp,
 			kindDefaultsFrom(ctx, fu.Kind), inherited)
 		if err != nil {
+			// The insert hook's metadata may be what was refused. Only a follow-up
+			// that cannot be built without the hook is the worker's own mistake.
+			if _, own := buildChildRow(withoutInsertClient(ctx), now, fu, parentID, parentID, InsertSourceFollowUp,
+				kindDefaultsFrom(ctx, fu.Kind), inherited); own != nil {
+				return 0, &refusedResultError{cause: own}
+			}
 			return 0, err
+		}
+		if now.postgres && storableText(fu.UniqueKey) != fu.UniqueKey {
+			// Replacing bytes could make two keys one and silently drop a child.
+			return 0, &refusedResultError{cause: newValidationError("follow-up unique key",
+				"holds a NUL or invalid UTF-8, which PostgreSQL cannot store")}
 		}
 		rows[i] = row
 	}
@@ -1762,6 +1835,21 @@ type barrierSpec struct {
 	Tags          []string        `json:"tags,omitempty"`
 }
 
+// validateRouting rejects a kind, queue or executor class that holds a NUL or
+// invalid UTF-8, naming the field: what is a "follow-up" or a "barrier".
+// PostgreSQL cannot store one, and replacing its bytes, as a payload's are, would
+// send the job to a worker or a queue nobody named.
+func validateRouting(what, kind, queue string, class ExecutorClass) error {
+	for _, f := range [...]struct{ name, value string }{
+		{"kind", kind}, {"queue", queue}, {"executor class", string(class)},
+	} {
+		if storableText(f.value) != f.value {
+			return newValidationError(what+" "+f.name, "holds a NUL or invalid UTF-8")
+		}
+	}
+	return nil
+}
+
 // validateBarrier rejects a barrier that could never fire or would cost too much:
 // it must name a continuation kind, cover at least one child, and stay within the
 // configured ceiling. It runs before any row is written, so a bad barrier fails the
@@ -1769,6 +1857,9 @@ type barrierSpec struct {
 func validateBarrier(result Result, maxChildren int) error {
 	if result.Barrier.Kind == "" {
 		return newValidationError("barrier kind", "is required")
+	}
+	if err := validateRouting("barrier", result.Barrier.Kind, result.Barrier.Queue, result.Barrier.ExecutorClass); err != nil {
+		return err
 	}
 	children := 0
 	for i := range result.FollowUps {
@@ -1805,7 +1896,7 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 	}
 	args, err := json.Marshal(b.Args)
 	if err != nil {
-		return "", nil, fmt.Errorf("jobs: marshal barrier args: %w", err)
+		return "", nil, &refusedResultError{cause: fmt.Errorf("jobs: marshal barrier args: %w", err)}
 	}
 	routed := kindDefaultsFrom(ctx, b.Kind).applyTo(
 		InsertOpts{Queue: b.Queue, Priority: b.Priority, ExecutorClass: b.ExecutorClass},
@@ -1825,7 +1916,7 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 	if err != nil {
 		return "", nil, fmt.Errorf("jobs: marshal barrier spec: %w", err)
 	}
-	return b.Kind, jsonText(specJSON), nil
+	return b.Kind, storableJSON(specJSON), nil
 }
 
 // fireBarrierIfCompleteOn enqueues a parent's barrier continuation when the
@@ -1850,10 +1941,13 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 // and the clear (clearBarrierSQL). The clear stamps updated_at with the local
 // wall clock, as GORM's default NowFunc did, not the context's clock.
 //
-// spawnedBy is the child whose terminal transition this check follows, which an
-// InsertHook on ctx's Client sees as the continuation's InsertInfo.SpawnedBy; a
-// control's context carries no Client, so it runs no hook. spawnedByMetadata is
-// that child's metadata when a finalize runs the check, so the continuation
+// The finalize that declares a barrier runs it too, on its own job, when some of
+// the children collided with existing unique keys (recordAttempt).
+//
+// spawnedBy is the job whose transition this check follows, that child or the
+// declaring job itself, which an InsertHook on ctx's Client sees as the
+// continuation's InsertInfo.SpawnedBy; a control's context carries no Client, so it runs no hook. spawnedByMetadata is
+// that job's metadata when a finalize runs the check, so the continuation
 // inherits its trace context; the sweep and the controls pass nil, and the
 // continuation they fire inherits none. It is decoded only when the
 // continuation is built.

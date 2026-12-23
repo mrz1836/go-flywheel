@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -370,6 +371,29 @@ func TestSampleQueueHealthJustDueJobHasZeroLag(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, qh.Ready, "a job due exactly now is ready")
 	assert.Zero(t, qh.OldestReadyAge, "a just-due job contributes zero lag, not a negative age")
+}
+
+// TestSampleQueueHealthLastReadyJobClaimedMidSample proves a sample whose only
+// ready job is claimed after it was counted reports no lag, not the age of the
+// zero time.
+func TestSampleQueueHealthLastReadyJobClaimedMidSample(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	now := healthAnchor
+	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
+	seedJob(t, db, jobRow{ID: "claimed", Kind: "k", State: string(StateAvailable), ScheduledAt: now.Add(-time.Minute)})
+	hookStatements(t, db, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
+		if !strings.HasPrefix(normalizeSQL(query), "SELECT scheduled_at FROM jobs") {
+			return nil
+		}
+		_, err := stmtConn(ctx).Exec(ctx, `UPDATE jobs SET state = 'running' WHERE id = 'claimed'`)
+		return err
+	}})
+
+	qh, err := SampleQueueHealth(ctx, db)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, qh.Ready, "the job was ready when it was counted")
+	assert.Zero(t, qh.OldestReadyAge, "no job is left to wait")
 }
 
 func TestSampleQueueHealthErrorsOnClosedDB(t *testing.T) {

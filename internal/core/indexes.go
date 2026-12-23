@@ -324,10 +324,6 @@ func applyIndexes(ctx context.Context, ex Executor, opts IndexOpts) error {
 		return err
 	}
 	concurrent := opts.Concurrently && dialect == DialectPostgres
-	kinds := make(map[string]IndexKind, len(set)+len(opts.ExtraIndexes))
-	for _, idx := range append(slices.Clone(set), opts.ExtraIndexes...) {
-		kinds[idx.Name] = idx.Kind
-	}
 	var drifted []IndexDrift
 	for _, d := range drift {
 		switch {
@@ -346,7 +342,7 @@ func applyIndexes(ctx context.Context, ex Executor, opts IndexOpts) error {
 			if err := createIndex(ctx, ex, d.Expected, concurrent, opts.LockTimeout); err != nil {
 				return fmt.Errorf("create index %s: %w", d.Name, err)
 			}
-		case d.Invalid && concurrent && kinds[d.Name] == IndexPerformance:
+		case d.Invalid && concurrent && d.Kind == IndexPerformance:
 			// The leftover of a failed concurrent build. It serves no query, so
 			// replacing it concurrently gives up nothing and blocks no writer.
 			if err := repairInvalidIndex(ctx, ex, d); err != nil {
@@ -473,6 +469,12 @@ func quoteIdent(name string) string {
 type IndexDrift struct {
 	// Name is the index name, as both the runtime and the catalog call it.
 	Name string
+	// Kind is what the index is declared to be, by the runtime or by the host
+	// that passed it in ExtraIndexes. An invalid index is rebuilt concurrently only
+	// when it is IndexPerformance, and otherwise through reconciliation. It is
+	// empty for a retired index, which nothing declares, and for a host's index
+	// passed without one.
+	Kind IndexKind
 	// Installed is the definition the catalog reports, or the empty string when
 	// the index is absent.
 	Installed string
@@ -576,11 +578,11 @@ func inspectIndexes(ctx context.Context, ex Executor, set, extras []Index) ([]In
 		got, ok := installed[idx.Name]
 		switch {
 		case !ok:
-			drift = append(drift, IndexDrift{Name: idx.Name, Installed: "", Expected: idx.DDL})
+			drift = append(drift, IndexDrift{Name: idx.Name, Kind: idx.Kind, Installed: "", Expected: idx.DDL})
 		case !got.valid:
-			drift = append(drift, IndexDrift{Name: idx.Name, Installed: got.def, Expected: idx.DDL, Invalid: true})
+			drift = append(drift, IndexDrift{Name: idx.Name, Kind: idx.Kind, Installed: got.def, Expected: idx.DDL, Invalid: true})
 		case normalizeIndexDef(got.def) != normalizeIndexDef(idx.DDL):
-			drift = append(drift, IndexDrift{Name: idx.Name, Installed: got.def, Expected: idx.DDL})
+			drift = append(drift, IndexDrift{Name: idx.Name, Kind: idx.Kind, Installed: got.def, Expected: idx.DDL})
 		}
 	}
 	// Retired stragglers: an index the runtime once installed and no longer
@@ -695,8 +697,10 @@ var (
 	// catalog returns as `= ANY (ARRAY[...])`.
 	anyArrayIndexRe = regexp.MustCompile(`=\s*any\s*\(\s*array\[([^\]]*)\]\s*\)`)
 	// schemaOnTableIndexRe matches the `on <schema>.` qualifier PostgreSQL adds to
-	// the table name; an isolated schema's name differs every run.
-	schemaOnTableIndexRe = regexp.MustCompile(`\bon [a-z0-9_]+\.`)
+	// the table name, which differs from one schema to the next: bare, or quoted
+	// when the name needs it, where the name can hold anything, a dot included,
+	// and a quote in it is doubled.
+	schemaOnTableIndexRe = regexp.MustCompile(`\bon (?:[a-z0-9_]+|"(?:[^"]|"")+")\.`)
 	// allWhitespaceIndexRe collapses whitespace so formatting differences do not
 	// read as drift.
 	allWhitespaceIndexRe = regexp.MustCompile(`\s+`)
@@ -725,12 +729,14 @@ var (
 // until it matches everything.
 func normalizeIndexDef(def string) string {
 	s := strings.ToLower(def)
+	// The qualifier goes before the quotes do: without them, where a quoted
+	// schema name ends can't be told.
+	s = schemaOnTableIndexRe.ReplaceAllString(s, "on ")
 	s = strings.ReplaceAll(s, `"`, "")
 	s = strings.ReplaceAll(s, "if not exists ", "")
 	s = strings.ReplaceAll(s, "::text", "")
 	s = anyArrayIndexRe.ReplaceAllString(s, "in ($1)")
 	s = strings.ReplaceAll(s, "public.", "")
-	s = schemaOnTableIndexRe.ReplaceAllString(s, "on ")
 	s = strings.ReplaceAll(s, "using btree ", "")
 	s = allWhitespaceIndexRe.ReplaceAllString(s, "")
 	s = strings.ReplaceAll(s, "(", "")

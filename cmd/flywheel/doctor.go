@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"strings"
 	"time"
 
@@ -21,7 +22,11 @@ func newDoctorCmd(configPath *string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "doctor",
 		Short: "Validate config, check and upgrade the database, and print effective settings",
-		Args:  cobra.NoArgs,
+		Long: "Validate the config, bring the database's schema up to date, and print the effective settings.\n\n" +
+			"On SQLite, a schema that is already up to date is only read. One that is not is migrated, which also\n" +
+			"rewrites in UTC any time an earlier release stored in another zone: stop that release's processes\n" +
+			"first, since they would misread the rewritten times.",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, db, err := loadAndOpen(*configPath)
 			if err != nil {
@@ -42,7 +47,8 @@ func newDoctorCmd(configPath *string) *cobra.Command {
 // refuse, a malformed schedule above all, fails the check before the database is
 // touched, the way a config LoadConfig rejects does.
 //
-// The schema is inspected before Migrate runs, so the report says what the
+// The schema is migrated when it needs to be (doctorMigrates), and is inspected
+// before that, so the report says what the
 // upgrade added — the one place an operator sees, after deploying a new release,
 // exactly which columns and tables it brought — and whether it adopted a
 // database an earlier release installed. After Migrate it reports the recorded
@@ -74,8 +80,14 @@ func runDoctor(
 	if err != nil {
 		return fmt.Errorf("schema inspection failed: %w", err)
 	}
-	if err := migrateOnStart(db); err != nil {
+	needed, err := doctorMigrates(ctx, db, before, gaps)
+	if err != nil {
 		return fmt.Errorf("schema check failed: %w", err)
+	}
+	if needed {
+		if err := migrateOnStart(db); err != nil {
+			return fmt.Errorf("schema check failed: %w", err)
+		}
 	}
 	after, err := flywheel.SchemaVersion(ctx, db)
 	if err != nil {
@@ -307,6 +319,35 @@ func describeSchemaChange(gaps []flywheel.SchemaDrift, before, after int) string
 		return "up to date"
 	}
 	return "upgraded (added " + added + ")"
+}
+
+// doctorMigrates reports whether doctor has a schema to migrate, given its
+// version and the gaps inspected.
+//
+// On SQLite it leaves an up-to-date one alone, because a Migrate there also
+// rewrites in UTC the times an earlier release stored in another zone, and an
+// earlier release's binary still running on the file would then compare them
+// wrongly: a diagnostic must not reclaim a live lease. On PostgreSQL a Migrate
+// of an up-to-date schema only reads, and it repairs the storage parameters,
+// which nothing here inspects.
+func doctorMigrates(ctx context.Context, db flywheel.Executor, version int, gaps []flywheel.SchemaDrift) (bool, error) {
+	dialect := dialectOfExecutor(db)
+	if dialect != flywheel.DialectSQLite || len(gaps) > 0 {
+		return true, nil
+	}
+	files, err := flywheel.Migrations(string(dialect))
+	if err != nil {
+		return false, err
+	}
+	names, err := fs.Glob(files, "*.sql")
+	if err != nil {
+		return false, err
+	}
+	if version < len(names) {
+		return true, nil
+	}
+	drift, err := flywheel.InspectIndexes(ctx, db)
+	return len(drift) > 0, err
 }
 
 // splitDifferences separates a strict schema inspection into the differences

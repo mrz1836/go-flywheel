@@ -262,7 +262,7 @@ begins on it:
 | Progress, when it changed | `UPDATE job_runs SET progress, progress_at` by id | 1 | 1 |
 | Finalize | in one transaction: the stub's start, the job's state under the fence, the run row and its finish entry | 5 | 6 |
 | … with follow-ups | in the same transaction: one `INSERT … ON CONFLICT DO NOTHING RETURNING id` per chunk of `DriverOpts.FollowUpChunkSize` | +1 per chunk | +1 per chunk |
-| … declaring a barrier | in the same transaction, before the fence: the job's own `executor_class` and `priority`, which the continuation falls back on | +1 | +1 |
+| … declaring a barrier | in the same transaction, before the fence: the job's own `executor_class` and `priority`, which the continuation falls back on; when a follow-up collided with an existing unique key, also the check a child runs (next row), on the job itself | +1, or +4 or +6 | +1, or +4 or +6 |
 | … of a child | in the same transaction: the parent's `barrier_kind`; with a barrier declared, a re-read of it (`FOR UPDATE` on PostgreSQL) and a count of the children still pending; for the last child, the continuation's `INSERT` and the barrier's clear | +1, +3 or +5 | +1, +3 or +5 |
 | `CompleteTx`, on the worker's transaction | in a savepoint: the job's state under the fence, the run row and its finish entry, with the follow-ups, a barrier's declaration and a child's barrier check as a finalize's | 4 (`SAVEPOINT`, `UPDATE`, `WITH`, `RELEASE`) | 5 (`SAVEPOINT`, `UPDATE`, `UPDATE`, `INSERT`, `RELEASE`) |
 | … the runner's confirmation, after the worker's `CompleteTx` | `SELECT outcome, superseded FROM job_runs` by id, in place of the finalize when the worker's commit landed, and on a renewal that finds the claim gone | 1 | 1 |
@@ -319,7 +319,7 @@ transaction:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
-| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due; for each, one job `INSERT … ON CONFLICT DO NOTHING` per bucket its catch-up policy keeps, through the scheduler's `Client` (with `OverlapSkip` the row also carries the schedule's `unique_active_key`, so a live fire refuses it in the same statement, with no read); when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided or was skipped, one `UPDATE` of the next fire | the same, without `FOR UPDATE` |
+| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due; for each, one job `INSERT … ON CONFLICT DO NOTHING` per bucket its catch-up policy keeps, through the scheduler's `Client` (with `OverlapSkip` the row also carries the schedule's `unique_active_key`, so a live fire refuses it in the same statement, with no read); when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided or was skipped, one `UPDATE` of the next fire; when an `INSERT` fails after others landed, the same transaction without the next fire, which the next tick takes up | the same, without `FOR UPDATE` |
 | `UpsertPeriodic`, and a `Scheduler`'s start-up apply | the definition's `SELECT` by slug, then an `INSERT … ON CONFLICT DO NOTHING` for a new slug or an `UPDATE` by id; an insert that lost to a concurrent one reads the slug again and updates the row that won | the same |
 | `Scheduler.ReconcilePeriodics` | one `SELECT slug … WHERE slug IN (…)` of the declared slugs; one `INSERT … ON CONFLICT DO NOTHING` for each missing one | the same |
 | `PausePeriodic`, `ResumePeriodic`, `SetPeriodicActive`, `DeletePeriodic` | `BEGIN`; the definition's `SELECT … FOR UPDATE`; its `UPDATE`, or its `DELETE`; the control history's `INSERT`; `COMMIT`. A pause of a paused definition, or a resume of one that isn't, stops after the `SELECT`, and setting the active flag it already has records no entry | the same, without `FOR UPDATE` |
@@ -332,7 +332,7 @@ transaction:
 
 Every other write commits on its own, one statement each: the upsert's insert or update, the update of a tick
 whose buckets all collided, the reconcile's inserts, `PublishKinds`, and the node's writes. Each write to
-`job_periodics` stamps `updated_at` with the call's now, in its zone, and a new definition's `created_at`
+`job_periodics` stamps `updated_at` with the call's now, and a new definition's `created_at`
 too; its history starts as the column's default, `[]`. On PostgreSQL, with no clock on the context, a tick,
 an upsert, a reconcile that finds a slug missing, `ResumePeriodic`, `TriggerPeriodic`, `SkipMissedFires`, `PublishKinds`, a
 node's start and its prune first read the database's `now()` once, `SELECT now()`, and compute from it; the
@@ -395,13 +395,13 @@ the call is handed your transaction:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
-| A retention batch | `BEGIN`; the batch's ids, `SELECT id FROM jobs WHERE state IN (…) AND finalized_at IS NOT NULL AND …`, after the previous batch's last id, `ORDER BY id LIMIT` the batch size; its runs' finish keys; `DELETE FROM job_run_finishes WHERE (finished_at, run_id) IN (($1, $2), …)`, 1,000 keys a statement; the `DELETE` of the batch's run-log lines, runs and jobs, each by `IN (…)`; `COMMIT`. With retention rules, the cutoff is a `CASE` over kind and state that compares `finalized_at` with the most specific rule's cutoff | the same |
+| A retention batch | `BEGIN`; the batch's ids, `SELECT id FROM jobs WHERE state IN (…) AND finalized_at IS NOT NULL AND …`, after the previous batch's last id, `ORDER BY id LIMIT` the batch size, `FOR UPDATE SKIP LOCKED`, so a job a retry holds is passed over; its runs' finish keys; `DELETE FROM job_run_finishes WHERE (finished_at, run_id) IN (($1, $2), …)`, 1,000 keys a statement; the `DELETE` of the batch's run-log lines, runs and jobs, each by `IN (…)`; `COMMIT`. With retention rules, the cutoff is a `CASE` over kind and state that compares `finalized_at` with the most specific rule's cutoff | the same, without `FOR UPDATE SKIP LOCKED` |
 | A control-history prune batch | `BEGIN`; up to a batch of ids created before the cutoff, oldest first by `(created_at, id)`; their `DELETE`; `COMMIT` | the same |
 | `RetentionStatus` | the rollup progress read; for each row, the oldest finished job of each state it decides, `ORDER BY finalized_at LIMIT 1`, and its due jobs counted in a subquery capped at the cap plus one; past the cap, the planner's estimate from `EXPLAIN (FORMAT JSON)` | the same, with no estimate |
-| A rolled hour | the window's `SELECT` over `job_run_finishes` and the hour's enqueue counts over the jobs primary key; `BEGIN`; `SELECT pg_advisory_xact_lock($1, $2)`, keyed on the hour; with the guard (`RebuildStats`, a backfill's re-roll), the stored total's `SELECT`; the hour's `DELETE` and, when the recompute has rows, one multi-row `INSERT … ON CONFLICT (key) DO UPDATE` in `job_stats_hourly`, then the same in `job_error_groups_hourly`; the progress `UPDATE`; `COMMIT` | the same, without the lock: SQLite has one writer |
+| A rolled hour | the window's `SELECT` over `job_run_finishes` and the hour's enqueue counts over the jobs primary key; `BEGIN`; `SELECT pg_advisory_xact_lock($1, $2)`, keyed on the hour; with the guard (`RebuildStats`, a backfill's re-roll), the stored total's `SELECT`; the hour's `DELETE` and, when the recompute has rows, one multi-row `INSERT … ON CONFLICT (key) DO UPDATE` in `job_stats_hourly`, then the same in `job_error_groups_hourly`, more than one only past the rows a statement can bind (2,259 and 6,553; on SQLite 1,129 and 3,276); the progress `UPDATE`; `COMMIT` | the same, without the lock: SQLite has one writer |
 | A rollup pass | the progress `SELECT`; on a first pass, the progress row's `INSERT … ON CONFLICT DO NOTHING`; the retention boundary's `UPDATE` when it moved, and the progress `SELECT` after it; for each stretch, an ordered probe of `job_run_finishes` and one of the jobs primary key, then a rolled hour for an hour with activity or the progress `UPDATE` across a quiet stretch; the progress `SELECT`; one `DELETE` per rollup table below the retention | the same |
 | `BackfillRunFinishes` | a `LIMIT 1` probe for a run with no finish entry; when there is one, a walk of `job_runs` 1,000 ids at a time, each batch's unlogged runs, and their entries' `INSERT … ON CONFLICT DO NOTHING`; a guarded re-roll of each covered hour it added runs to | the same, after `NormalizeRunTimestamps` |
-| `NormalizeRunTimestamps` | nothing | each batch of up to 500 runs stamped in another zone; `BEGIN`; one `UPDATE` per run; `COMMIT` |
+| `NormalizeRunTimestamps`, also in `Migrate` and before a process's first claim, sweep or tick on a handle | nothing | the tables' columns; one `SELECT` that reads each table once, up to the first time not in the stored form; for each table with one, batches of up to 500 rows in primary-key order, each its `SELECT`, `BEGIN`, one `UPDATE` per row, `COMMIT` |
 | A queue sample | `QueueDepths`' reads; `BEGIN`; one `INSERT … ON CONFLICT DO NOTHING` of a row for every queue; the `DELETE` of the samples older than `QueueSampleRetention`; `COMMIT` | the same |
 
 On PostgreSQL, with no clock on the context, a retention pass (one for the pass and its rules), a
@@ -695,27 +695,38 @@ until it is listed.
   `SetLimiterBudget`'s `updated_at`, and a control-history entry or new queue row whose time reads zero. They
   are the stamps GORM once filled from its `NowFunc`, whose default is that clock. On PostgreSQL they are the
   database's `now()` like every other.
-- **Each column keeps the zone it has always been written in.** The run history and everything read by time
-  range is stamped in UTC: `job_runs`, `job_run_finishes`, `job_run_logs`, `job_audit`, the stats rollups,
-  queue samples, nodes, kinds and queue pauses. On SQLite only a single zone makes text order agree with time
-  order, and every stats window reads `job_runs` by range (`NormalizeRunTimestamps`, which the stats rollup
-  runs once per scheduler, rewrites `job_runs` times an older release wrote in another zone). `jobs`,
-  `job_periodics` and the limiter tables carry the clock's zone. `job_schema_migrations` records when each
-  schema file was applied in UTC too, from the process's clock: it is the schema's bookkeeping, which nothing
-  compares with a job's times. A captured run-log line keeps the time the worker logged it, from the worker's
-  process.
-- **The stored text on SQLite** is `2006-01-02 15:04:05.999999999-07:00`, in the column's zone: the
-  format GORM's SQLite driver (`github.com/glebarez/go-sqlite`) has always written. Trailing zeros of the
-  fraction are dropped, a whole second has none, and UTC is `+00:00`. The core formats each time it binds
-  before the statement reaches the executor, so `WrapSQL` on any driver and DSN (a GORM handle's pool
-  included) and an adapter of your own all receive the same text, and the database holds the same bytes.
+- **Every time is stored in UTC.** On SQLite only a single zone makes text order agree with time order, so the
+  core converts each time it binds, whatever zone the clock or the caller gave it in, and a time reads back in
+  UTC. An earlier release stored `jobs`, `job_periodics` and the limiter tables in the clock's zone;
+  `NormalizeRunTimestamps` rewrites those, and any time a host's SQL wrote in another format, in every runtime
+  table. `Migrate` runs it, and so does the first `Runner`, `Scheduler`, `Sweep` or `DeleteFinishedJobs` a
+  process runs on a database handle, so an upgrade needs no step of its own: on SQLite nothing is claimed, fired, reclaimed or
+  pruned by them until it has succeeded. It runs once per process and handle; a failure is logged and retried,
+  by a `Runner` as a failed poll and by a `Scheduler` up to 30 seconds apart. It writes in batches of 500 rows, so
+  another process that holds SQLite's write lock past `busy_timeout` fails it with `SQLITE_BUSY`: `Migrate` returns
+  that, and running it again goes on from the batch it reached. **Stop the older binary first.** One that keeps
+  running misreads the rewritten times, and can reclaim a lease that is live, and writes more in its own zone,
+  which stay until a process starts next. The reads called on their own rewrite nothing: a
+  host that runs only those calls `NormalizeRunTimestamps` first. A process remembers a `*sql.DB` it has converted,
+  and an adapter of your own by its value, so reuse one adapter rather than building one per call: a new one is read
+  through again. Of the CLI's commands, `serve`, `migrate`, `prune`
+  and `stats rebuild` rewrite the times, and `doctor` only when it has a schema to migrate. `job_schema_migrations`
+  records when each schema file was applied from the process's clock: it is the schema's bookkeeping, which
+  nothing compares with a job's times. A captured run-log line keeps the time the worker logged it, from the
+  worker's process. A cron that names no zone is evaluated in the zone of the scheduler's clock, not the stored
+  time's, on both dialects: with a clock attached to the context (`clock.WithClock`), that is the attached clock's
+  zone, on every fire as on the schedule's creation.
+- **The stored text on SQLite** is `2006-01-02 15:04:05.999999999+00:00`: the format its driver
+  (`github.com/glebarez/go-sqlite`) has always written. Trailing zeros of the fraction are dropped and a whole
+  second has none, which keeps the text in time order: `+` sorts before `.` and before any digit. The core
+  formats each time it binds before the statement reaches the executor, so `WrapSQL` on any driver and DSN and
+  an adapter of your own all receive the same text, and the database holds the same bytes.
   `TestSQLiteTimestampsGolden` (`internal/core/sqlite_timestamps_golden_test.go`) pins the exact text of
   every time column of every table, so a change that writes a different byte fails it.
 - **Rows an earlier release wrote through `WrapSQL` over modernc.org/sqlite,** at that driver's default
   settings, hold Go's `Time.String()` text instead (`2006-01-02 15:04:05.999999999 -0700 MST`, sometimes
-  followed by ` m=±…`). That text sorts apart from every other row, and in some zones the driver can't read
-  it back. Re-insert those rows, or rewrite each value from its date, time and numeric offset into the format
-  above.
+  followed by ` m=±…`). `NormalizeRunTimestamps` rewrites those too, by their date, time and numeric offset. A
+  value that is no time at all is left as it is.
 
 ## Errors and supported drivers
 
@@ -1015,12 +1026,16 @@ serializing the callers is yours. SQLite takes no lock: it has one writer.
    expected catalog declares and the database lacks is added, as it would be on adoption. It is the repair
    for a table or column dropped by hand, which `ErrSchemaOutdated` tells an operator to run `Migrate` for.
    A type, default or nullability difference is left alone here; `InspectSchemaWithOptions` reports it.
-3. **The storage parameters.**
-4. **The indexes.**
+3. **The stored times, on SQLite.** Any time in another zone or format than the stored one is rewritten in UTC
+   ([Time](#time)).
+4. **The storage parameters.**
+5. **The indexes.**
 
 On an up-to-date database every step only reads: the version table, one catalog query for the columns, and
 the storage parameters and indexes. No transaction is opened, and on SQLite no write lock is taken, so a
-command that migrates on every run never waits on a long-running process writing to the same file.
+command that migrates on every run never waits on a long-running process writing to the same file. On SQLite
+the third step reads every table through to find nothing to rewrite, so its cost grows with the database:
+around a third of a second for 100,000 jobs on a busy laptop.
 
 ## Adopting an existing database
 
@@ -1048,8 +1063,9 @@ migration lock on PostgreSQL ([above](#the-schema-in-sql-files)):
    with its checksum, as applied.
 5. It applies the later schema files through the usual path.
 
-It never changes a column's type or default (no `ALTER TYPE`, no `SET DEFAULT`), never rewrites a row, and
-never rebuilds a table. Every step is safe to repeat: a run cut short leaves columns behind and no record,
+It never changes a column's type or default (no `ALTER TYPE`, no `SET DEFAULT`) and never rebuilds a
+table, and it rewrites no row, except that on SQLite the same `Migrate` then rewrites in UTC any time stored in
+another zone ([Time](#time)). Every step is safe to repeat: a run cut short leaves columns behind and no record,
 and the next `Migrate` compares again, finds them, and finishes. A catalog read that fails is an error, never
 a verdict that the tables are missing. Two concurrent adoptions on PostgreSQL, each under the lock, run one
 after the other, and the second finds the database versioned.

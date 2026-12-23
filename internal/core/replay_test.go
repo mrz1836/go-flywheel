@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -225,6 +226,7 @@ func TestReplayBatchSizeDefaultsWhenNonPositive(t *testing.T) {
 	assert.Equal(t, defaultScopeBatchSize, ReplayOpts{}.batchSize())
 	assert.Equal(t, defaultScopeBatchSize, ReplayOpts{BatchSize: -1}.batchSize())
 	assert.Equal(t, 250, ReplayOpts{BatchSize: 250}.batchSize())
+	assert.Equal(t, 5000, ReplayOpts{BatchSize: 5001}.batchSize(), "above the maximum reads the maximum")
 }
 
 // TestReplayWithACancelledContextDoesNoWork mirrors the scoped controls' contract:
@@ -311,6 +313,52 @@ func assertStaggerDeciles(t *testing.T, db Executor) {
 func TestStaggerDistributesUniformly(t *testing.T) {
 	t.Parallel()
 	assertStaggerDeciles(t, newDB(t))
+}
+
+// TestStaggerPlacesALargeCohortInsideItsWindow proves the placement holds where
+// the window times a job's index passes an int64 of nanoseconds: every job lands
+// inside the window, no earlier than the job before it, at its own share of it.
+// Both writers of a due time are held to it, the CASE of a replay's or a bulk
+// run's UPDATE and the time a bulk run's history records.
+func TestStaggerPlacesALargeCohortInsideItsWindow(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		window time.Duration
+		total  int
+	}{
+		{"a million jobs over three hours", 3 * time.Hour, 1_000_000},
+		{"thirty thousand jobs over four days", 4 * 24 * time.Hour, 30_000},
+		{"a window as long as a Duration holds", math.MaxInt64, 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			run := &bulkRun{
+				spec:   BulkSpec{Action: BulkReschedule, RescheduleAt: base, Stagger: tc.window},
+				result: BulkResult{Matched: int64(tc.total)},
+			}
+			var last time.Duration
+			for i := 0; i < tc.total; i += tc.total / 100 {
+				placed := scheduledAtValue([]string{"j"}, base, tc.window, tc.total, i).(sqlFragment).args[1].(time.Time)
+				require.Equal(t, placed, run.dueAt(i), "the history records the time the update writes")
+				offset := placed.Sub(base)
+				require.GreaterOrEqual(t, offset, last, "job %d lands no earlier than the job before it", i)
+				require.Less(t, offset, tc.window, "job %d lands inside the window", i)
+				require.InDelta(t, float64(i)/float64(tc.total), float64(offset)/float64(tc.window), 1e-9)
+				last = offset
+			}
+		})
+	}
+
+	t.Run("a cohort that grew past its count", func(t *testing.T) {
+		t.Parallel()
+		at := func(i int) time.Time {
+			return scheduledAtValue([]string{"j"}, base, time.Hour, 10, i).(sqlFragment).args[1].(time.Time)
+		}
+		assert.Equal(t, at(9), at(10), "a job past the count shares the last slot")
+		assert.Equal(t, at(9), at(5000))
+	})
 }
 
 // TestStaggerZeroLeavesTheCohortImmediatelyClaimable is the fast path: with no

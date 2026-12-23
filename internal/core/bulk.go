@@ -159,14 +159,8 @@ type BulkResult struct {
 	ResumeAfter string `json:"resume_after,omitempty"`
 }
 
-// The batch sizes a bulk run resolves BulkSpec.BatchSize to.
-const (
-	// defaultBulkBatchSize is a batch when BulkSpec.BatchSize is not positive.
-	defaultBulkBatchSize = 500
-	// maxBulkBatchSize is the largest batch: a staggered batch binds two
-	// parameters per job, so 5,000 jobs stay under SQLite's bind limit.
-	maxBulkBatchSize = 5000
-)
+// defaultBulkBatchSize is a batch when BulkSpec.BatchSize is not positive.
+const defaultBulkBatchSize = 500
 
 // BulkJobs acts on every job spec selects, or with DryRun reports what it
 // would do and changes nothing. It is the filter-wide form of the single-job
@@ -864,7 +858,7 @@ func (r *bulkRun) dueAt(i int) time.Time {
 	if r.spec.Stagger <= 0 || total <= 0 {
 		return r.base()
 	}
-	return r.base().Add(time.Duration(int64(r.spec.Stagger) * int64(i) / total))
+	return r.base().Add(staggerOffset(r.spec.Stagger, int64(i), total))
 }
 
 // lockCandidates re-reads the jobs in ids the selection still selects, in id
@@ -1154,15 +1148,9 @@ func newBulkRun(ctx context.Context, dialect Dialect, spec BulkSpec) (*bulkRun, 
 	if !filtered && len(ids) == 0 {
 		return nil, ErrBulkUnbounded
 	}
-	batchSize := spec.BatchSize
-	switch {
-	case batchSize <= 0:
-		batchSize = defaultBulkBatchSize
-	case batchSize > maxBulkBatchSize:
-		batchSize = maxBulkBatchSize
-	}
 	return &bulkRun{
-		spec: spec, actor: actor, dialect: dialect, maxJobs: maxJobs, batchSize: batchSize, ids: ids,
+		spec: spec, actor: actor, dialect: dialect, maxJobs: maxJobs,
+		batchSize: boundedBatchSize(spec.BatchSize, defaultBulkBatchSize), ids: ids,
 		sources: bulkSources(spec), taken: map[string]bool{}, fired: map[string]bool{},
 	}, nil
 }

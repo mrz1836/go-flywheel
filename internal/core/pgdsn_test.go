@@ -3,6 +3,7 @@
 package core
 
 import (
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -54,11 +55,12 @@ var pgIsolatedSeq atomic.Uint64
 
 // withSearchPath appends a search_path runtime parameter to a Postgres URL DSN
 // so every connection on the resulting pool resolves unqualified names to the
-// given schema first.
+// given schema first. The schema is an identifier as SQL writes it, quoted when
+// its name needs quotes. A space is written %20: the driver keeps a + as it is.
 func withSearchPath(dsn, schema string) string {
 	sep := "?"
 	if strings.Contains(dsn, "?") {
 		sep = "&"
 	}
-	return dsn + sep + "search_path=" + schema
+	return dsn + sep + "search_path=" + strings.ReplaceAll(url.QueryEscape(schema), "+", "%20")
 }

@@ -190,7 +190,7 @@ func coverageSuite(t *testing.T, open dbOpener) {
 			assert.NotContains(t, q, fmt.Sprintf("LIMIT %d", backfillBatchSize), "no batch walk: %s", q)
 			assert.NotContains(t, q, "INSERT", "no write: %s", q)
 		}
-		assert.LessOrEqual(t, len(*sqls), 2, "the probe, and on SQLite the normalize check: %v", *sqls)
+		assert.LessOrEqual(t, len(*sqls), 3, "the probe, and on SQLite the two reads of the normalize check: %v", *sqls)
 	})
 
 	t.Run("retention holds for the range, and for history the rollup is working back through", func(t *testing.T) {

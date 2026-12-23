@@ -4,6 +4,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -216,4 +217,102 @@ func seedTerminalJobsBulkPG(t *testing.T, db Executor, n int, finalizedAt time.T
 		SELECT 'bulk-trun-' || g, 'bulk-terminal-' || g, 1, 'local', 'exec-1', $1, $2, $3, 0, $4
 		FROM generate_series($5::int, $6::int) AS g`,
 		n, finalizedAt, finalizedAt, string(OutcomeSuccess), finalizedAt)
+}
+
+// TestRetentionLeavesAJobBeingRetriedPostgres proves retention never deletes a
+// job an operator is retrying: a forced retry holds the job's row when the batch
+// reads its ids and commits before the batch's first delete, the latest moment
+// it could. The batch passes over the locked row, finds nothing else, and ends.
+func TestRetentionLeavesAJobBeingRetriedPostgres(t *testing.T) {
+	t.Parallel()
+	db := NewPostgresIsolatedDB(t)
+	ctx := context.Background()
+	old := time.Now().UTC().Add(-90 * 24 * time.Hour)
+	seedJob(t, db, jobRow{ID: "retried", Kind: "k", State: string(StateDiscarded), FinalizedAt: &old, ScheduledAt: old})
+
+	retry, err := db.sql.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = retry.Rollback() }()
+	require.NoError(t, RetryJobWithOptions(ctx, WrapSQL(retry, WithDialect(DialectPostgres)), "retried", RetryOpts{Force: true}))
+
+	committed := false
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if sqlVerb(query) != "DELETE" || committed {
+			return nil
+		}
+		committed = true
+		return retry.Commit()
+	}})
+	deleted, err := DeleteFinishedJobs(ctx, db, time.Now())
+	require.NoError(t, err)
+	assert.Zero(t, deleted, "the retried job is not retention's")
+	if !committed {
+		require.NoError(t, retry.Commit())
+	}
+	assert.Equal(t, string(StateAvailable), jobState(t, db, "retried"), "the retried job is still there to run")
+}
+
+// TestRetentionHoldsItsBatchUntilTheDeletePostgres proves the lock and the
+// deletes share one transaction: at every delete of the batch, another
+// connection still can't take the job's row, so no retry can land between them.
+func TestRetentionHoldsItsBatchUntilTheDeletePostgres(t *testing.T) {
+	t.Parallel()
+	db := NewPostgresIsolatedDB(t)
+	ctx := context.Background()
+	old := time.Now().UTC().Add(-90 * 24 * time.Hour)
+	seedTerminalJobs(t, db, 1, old)
+
+	var refused, taken int
+	hookStatements(t, db, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
+		if sqlVerb(query) != "DELETE" {
+			return nil
+		}
+		rows, err := db.sql.QueryContext(ctx, `SELECT id FROM jobs FOR UPDATE NOWAIT`)
+		if err == nil {
+			for rows.Next() {
+				taken++
+			}
+			err = errors.Join(rows.Err(), rows.Close())
+		}
+		var coded interface{ SQLState() string }
+		if errors.As(err, &coded) && coded.SQLState() == "55P03" {
+			refused++
+			return nil
+		}
+		return err
+	}})
+	deleted, err := DeleteFinishedJobs(ctx, db, time.Now())
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, deleted)
+	assert.Zero(t, taken, "no other connection takes the job's row before the batch commits")
+	assert.Equal(t, 4, refused, "the finish entries', the lines', the runs' and the job's deletes each run under the lock")
+}
+
+// TestRetentionPassesOverALockedJobPostgres proves a batch a locked row makes
+// short is not taken for the end of the backlog: the jobs after the locked one go
+// in later batches, and a later pass takes it once it is free.
+func TestRetentionPassesOverALockedJobPostgres(t *testing.T) {
+	t.Parallel()
+	db := NewPostgresIsolatedDB(t)
+	ctx := context.Background()
+	old := time.Now().UTC().Add(-90 * 24 * time.Hour)
+	for _, id := range []string{"a", "b", "c", "d", "e"} {
+		seedJob(t, db, jobRow{ID: id, Kind: "k", State: string(StateSucceeded), FinalizedAt: &old, ScheduledAt: old})
+	}
+	holder, err := db.sql.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = holder.Rollback() }()
+	_, err = holder.ExecContext(ctx, `SELECT id FROM jobs WHERE id = 'b' FOR UPDATE`)
+	require.NoError(t, err)
+
+	// A pass that waited on the row would wait forever, so bound it.
+	bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	deleted, err := DeleteFinishedJobsWithOptions(bounded, db, time.Now(), RetentionOpts{BatchSize: 2})
+	require.NoError(t, err)
+	assert.EqualValues(t, 4, deleted, "every job but the locked one goes")
+	require.NoError(t, holder.Rollback())
+	deleted, err = DeleteFinishedJobs(ctx, db, time.Now())
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, deleted, "the next pass takes it")
 }

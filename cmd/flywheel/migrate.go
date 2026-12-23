@@ -13,8 +13,9 @@ import (
 //
 // It is also the upgrade. Every release's schema change is additive, so
 // migrating a database an older release installed adds what is missing and
-// leaves the rest — and binaries still running the older release keep working
-// against the result. The report says what was added, so an operator upgrading a
+// leaves the rest — and on PostgreSQL binaries still running the older release keep
+// working against the result. On SQLite it also rewrites in UTC any time an
+// earlier release stored in another zone, so that release is stopped first. The report says what was added, so an operator upgrading a
 // live system sees the change rather than inferring it, and says "adopted" when
 // the migration first recorded a schema version on a database an earlier
 // release installed.
@@ -31,7 +32,10 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "migrate",
 		Short: "Create or upgrade the flywheel schema",
-		Args:  cobra.NoArgs,
+		Long: "Create or upgrade the flywheel schema.\n\n" +
+			"On SQLite it also rewrites in UTC any time an earlier release stored in another zone: stop that\n" +
+			"release's processes first, since they would misread the rewritten times.",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, db, err := loadAndOpen(*configPath)
 			if err != nil {
@@ -76,8 +80,11 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 
 // migrateOnStart brings the schema up to date for the commands that migrate as
 // a side effect of doing something else — `flywheel serve` at startup and
-// `flywheel doctor` — where the operator passed no migration flags and the
-// database may be live, with older binaries still claiming and finalizing jobs.
+// `flywheel doctor` on a schema that is out of date — where the operator passed no
+// migration flags. A PostgreSQL database may be live then, with older binaries
+// still claiming and finalizing jobs. A SQLite one must not be: Migrate rewrites
+// in UTC the times an earlier release stored in another zone, and that release's
+// binary misreads them, so it is stopped first (docs/DATABASE.md, "Time").
 //
 // It builds any missing index concurrently: a plain CREATE INDEX holds a SHARE
 // lock on its table for the whole build, and the first new-release `serve`
