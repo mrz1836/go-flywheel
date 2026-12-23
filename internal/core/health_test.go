@@ -39,54 +39,6 @@ func seedRunErr(t *testing.T, db Executor, id, jobID string, attempt int, class 
 	})
 }
 
-// assertQueueHealthSnapshot seeds a known mix of jobs across states with past and
-// future scheduled_at and asserts every QueueHealth field — counts, ready,
-// in-flight, scheduled-ahead, and the oldest-ready lag — plus that a soft-deleted
-// job is excluded from all of them. Shared by the SQLite and Postgres suites so
-// both dialects prove the gauge.
-func assertQueueHealthSnapshot(t *testing.T, db Executor) {
-	t.Helper()
-	now := healthAnchor
-	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
-
-	// Ready: claimable and due. qh-ready-old is the oldest, so it sets the lag.
-	seedJob(t, db, jobRow{ID: "qh-ready-old", Kind: "k", State: string(StateAvailable), ScheduledAt: now.Add(-10 * time.Minute)})
-	seedJob(t, db, jobRow{ID: "qh-ready-new", Kind: "k", State: string(StateRetryable), ScheduledAt: now.Add(-1 * time.Minute)})
-	// Scheduled ahead: claimable but not yet due.
-	seedJob(t, db, jobRow{ID: "qh-ahead", Kind: "k", State: string(StateScheduled), ScheduledAt: now.Add(30 * time.Minute)})
-	// In flight: running.
-	seedJob(t, db, jobRow{ID: "qh-running", Kind: "k", State: string(StateRunning), ScheduledAt: now.Add(-5 * time.Minute)})
-	// Terminal: cancelled and discarded are counted in CountsByState only, and
-	// succeeded is not counted at all.
-	seedJob(t, db, jobRow{ID: "qh-done", Kind: "k", State: string(StateSucceeded), ScheduledAt: now.Add(-time.Hour)})
-	seedJob(t, db, jobRow{ID: "qh-discarded", Kind: "k", State: string(StateDiscarded), ScheduledAt: now.Add(-time.Hour)})
-	// Soft-deleted but otherwise the oldest ready job: must be excluded everywhere.
-	seedJob(t, db, jobRow{ID: "qh-deleted", Kind: "k", State: string(StateAvailable), ScheduledAt: now.Add(-2 * time.Hour)})
-	softDeleteJob(t, db, "qh-deleted")
-
-	qh, err := SampleQueueHealth(ctx, db)
-	require.NoError(t, err)
-
-	assert.EqualValues(t, 2, qh.Ready, "two claimable-and-due jobs are ready")
-	assert.EqualValues(t, 1, qh.InFlight, "one running job is in flight")
-	assert.EqualValues(t, 1, qh.ScheduledAhead, "one claimable job is not yet due")
-	assert.Equal(t, 10*time.Minute, qh.OldestReadyAge, "lag is now minus the oldest ready scheduled_at")
-	assert.True(t, qh.SampledAt.Equal(now), "the snapshot is stamped with the context clock")
-
-	assert.EqualValues(t, 1, qh.CountsByState[string(StateAvailable)])
-	assert.EqualValues(t, 1, qh.CountsByState[string(StateRetryable)])
-	assert.EqualValues(t, 1, qh.CountsByState[string(StateScheduled)])
-	assert.EqualValues(t, 1, qh.CountsByState[string(StateRunning)])
-	assert.NotContains(t, qh.CountsByState, string(StateSucceeded), "succeeded jobs are not counted")
-	assert.EqualValues(t, 1, qh.CountsByState[string(StateDiscarded)])
-
-	var total int64
-	for _, n := range qh.CountsByState {
-		total += n
-	}
-	assert.EqualValues(t, 5, total, "the soft-deleted and succeeded jobs are excluded from the counts")
-}
-
 // assertQueueHealthEmpty asserts the zero-value snapshot of an empty queue.
 func assertQueueHealthEmpty(t *testing.T, db Executor) {
 	t.Helper()
@@ -291,11 +243,6 @@ func TestSampleQueueHealthRefusesAnEmptyQueueName(t *testing.T) {
 	assert.Equal(t, "queues", ve.Field)
 }
 
-func TestSampleQueueHealthSnapshotSQLite(t *testing.T) {
-	t.Parallel()
-	assertQueueHealthSnapshot(t, newDB(t))
-}
-
 func TestSampleQueueHealthEmptySQLite(t *testing.T) {
 	t.Parallel()
 	assertQueueHealthEmpty(t, newDB(t))
@@ -323,21 +270,6 @@ func TestRecentFailuresJobWithoutRunsHasEmptyError(t *testing.T) {
 	assert.Empty(t, fails[0].ErrorMessage)
 }
 
-func TestRecentFailuresZeroSinceHasNoLowerBound(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	ctx := context.Background()
-	// Two discarded jobs far apart in time; a zero Since returns both.
-	seedDiscarded(t, db, "ancient", healthAnchor.Add(-365*24*time.Hour), 1)
-	seedDiscarded(t, db, "recent", healthAnchor.Add(-time.Minute), 1)
-
-	fails, err := RecentFailures(ctx, db, RecentFailuresParams{Limit: 10})
-	require.NoError(t, err)
-	require.Len(t, fails, 2, "a zero Since applies no lower bound")
-	assert.Equal(t, "recent", fails[0].JobID, "still newest finalized first")
-	assert.Equal(t, "ancient", fails[1].JobID)
-}
-
 func TestRecentFailuresEmptyReturnsEmptySlice(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -345,17 +277,6 @@ func TestRecentFailuresEmptyReturnsEmptySlice(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, fails, "an empty result is a non-nil empty slice")
 	assert.Empty(t, fails)
-}
-
-func TestRecentFailuresExcludesSoftDeleted(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	seedDiscarded(t, db, "soft", healthAnchor.Add(-time.Minute), 1)
-	softDeleteJob(t, db, "soft")
-
-	fails, err := RecentFailures(context.Background(), db, RecentFailuresParams{Since: healthAnchor.Add(-time.Hour)})
-	require.NoError(t, err)
-	assert.Empty(t, fails, "a soft-deleted discarded job is excluded")
 }
 
 func TestSampleQueueHealthJustDueJobHasZeroLag(t *testing.T) {

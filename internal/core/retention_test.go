@@ -55,6 +55,11 @@ func TestDeleteFinishedJobsDeletesOnlyOldTerminalJobsAndRuns(t *testing.T) {
 		StartedAt: old, Outcome: string(OutcomeStarted), CreatedAt: old,
 	})
 
+	seedJob(t, db, jobRow{
+		ID: "old-pending", Kind: "k", State: string(StateAvailable),
+		CreatedAt: old, UpdatedAt: old, ScheduledAt: old,
+	})
+
 	deleted, err := DeleteFinishedJobs(ctx, db, cutoff)
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, deleted, "only the two old terminal jobs are deleted")
@@ -63,6 +68,7 @@ func TestDeleteFinishedJobsDeletesOnlyOldTerminalJobsAndRuns(t *testing.T) {
 	assert.False(t, jobExists(t, db, "old-cancelled"))
 	assert.True(t, jobExists(t, db, "new-done"), "a recent terminal job is kept")
 	assert.True(t, jobExists(t, db, "old-active"), "an old non-terminal job is kept")
+	assert.Equal(t, string(StateAvailable), jobState(t, db, "old-pending"), "an old job never claimed is untouched")
 
 	assert.EqualValues(t, 0, runCount(t, db, "old-done"), "the old terminal job's runs are deleted")
 	assert.EqualValues(t, 1, runCount(t, db, "new-done"), "the recent job's runs are kept")

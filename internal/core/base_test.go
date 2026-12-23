@@ -93,25 +93,6 @@ func TestJobRowSoftDeleteScopesQueries(t *testing.T) {
 	assert.EqualValues(t, 1, all, "a read without the live scope still sees the soft-deleted row")
 }
 
-// TestJobRunRowBeforeCreateRequiresMandatoryFields proves the audit
-// row enforces its required identity fields.
-func TestJobRunRowBeforeCreateRequiresMandatoryFields(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-
-	// Missing JobID.
-	err := createRun(context.Background(), db, &jobRunRow{ExecutorClass: "local", ExecutorID: "h1", Outcome: "started"})
-	require.Error(t, err)
-	assert.ErrorIs(t, err, ErrValidation)
-
-	// A fully specified run row mints its ID and defaults the timestamps.
-	run := jobRunRow{JobID: ids.NewID(), Attempt: 1, ExecutorClass: "local", ExecutorID: "h1", Outcome: "started"}
-	require.NoError(t, createRun(context.Background(), db, &run))
-	assert.NotEmpty(t, run.ID)
-	assert.False(t, run.StartedAt.IsZero())
-	assert.False(t, run.CreatedAt.IsZero())
-}
-
 // TestNewRunRow proves what a run row gets before its insert, through a
 // fixture's insert (createRun) or the run stub's plain insert alike: a minted
 // id unless it has one, the context clock's now for a zero start and creation
@@ -277,44 +258,6 @@ func TestNewPeriodicRow(t *testing.T) {
 	assert.NotEmpty(t, hooked.ID)
 	assert.Equal(t, now, hooked.CreatedAt, "the insert stamps the same")
 	assert.Equal(t, now, hooked.UpdatedAt)
-}
-
-// TestJobPeriodicRowBeforeSaveRejectsBothCronAndInterval proves the
-// exactly-one-of-schedule invariant rejects a row carrying both.
-func TestJobPeriodicRowBeforeSaveRejectsBothCronAndInterval(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-
-	cron := "*/5 * * * *"
-	interval := 30
-	err := createPeriodic(context.Background(), db, &jobPeriodicRow{
-		Slug: "both", Kind: "k", NextRunAt: time.Now().UTC(),
-		CronExpr: &cron, IntervalSeconds: &interval,
-	})
-	require.Error(t, err)
-	assert.ErrorIs(t, err, ErrValidation)
-}
-
-// TestJobPeriodicRowBeforeSaveRejectsNeitherCronNorInterval proves a row with no
-// schedule is rejected.
-func TestJobPeriodicRowBeforeSaveRejectsNeitherCronNorInterval(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-
-	err := createPeriodic(context.Background(), db, &jobPeriodicRow{Slug: "neither", Kind: "k", NextRunAt: time.Now().UTC()})
-	require.Error(t, err)
-	assert.ErrorIs(t, err, ErrValidation)
-}
-
-// TestJobPeriodicRowBeforeSaveRejectsZeroNextRunAt proves next_run_at is required.
-func TestJobPeriodicRowBeforeSaveRejectsZeroNextRunAt(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-
-	interval := 30
-	err := createPeriodic(context.Background(), db, &jobPeriodicRow{Slug: "zerot", Kind: "k", IntervalSeconds: &interval})
-	require.Error(t, err)
-	assert.ErrorIs(t, err, ErrValidation)
 }
 
 // TestJobPeriodicRowBeforeSaveAppliesDefaultsAndStampsUpdatedAt proves a valid

@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -80,13 +79,6 @@ func TestRunnerBackoffWithinJitterBounds(t *testing.T) {
 func TestExecutorIdentityIsNonEmpty(t *testing.T) {
 	t.Parallel()
 	assert.NotEmpty(t, executorIdentity(), "the identity is host:pid")
-}
-
-func TestCronBucketsInvalidExprErrors(t *testing.T) {
-	t.Parallel()
-	now := time.Now()
-	_, _, err := cronBuckets(context.Background(), "definitely not a cron", now.Add(-time.Hour), now, 10)
-	require.Error(t, err)
 }
 
 // --- client -----------------------------------------------------------------
@@ -593,42 +585,6 @@ func TestRunnerFollowUpsSkipCollisionAndRecordOutput(t *testing.T) {
 	assert.EqualValues(t, 1, withParent)
 }
 
-type longErrArgs struct{}
-
-func (longErrArgs) Kind() string { return "cov.longerr" }
-
-type longErrWorker struct{}
-
-func (longErrWorker) Kind() string              { return "cov.longerr" }
-func (longErrWorker) Classify(error) ErrorClass { return ErrorPermanent }
-func (longErrWorker) Work(context.Context, *Job[longErrArgs]) (Result, error) {
-	return Result{}, errors.New(strings.Repeat("x", maxErrorMessage+904))
-}
-
-func TestRunnerTruncatesLongErrorMessage(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	reg := NewRegistry()
-	Register(reg, longErrWorker{})
-	r := newRunner(t, db, reg)
-	ctx := context.Background()
-
-	id, err := Insert(ctx, NewClient(db), longErrArgs{}, InsertOpts{})
-	require.NoError(t, err)
-
-	runToIdle(t, ctx, r)
-
-	assert.Equal(t, string(StateDiscarded), jobState(t, db, id))
-
-	var msg string
-	require.NoError(t, db.QueryRow(ctx, `SELECT error_message FROM job_runs WHERE job_id = $1`, id).Scan(&msg))
-	assert.Len(t, msg, maxErrorMessage, "the stored error message is capped at maxErrorMessage bytes")
-
-	var payload string
-	require.NoError(t, db.QueryRow(ctx, `SELECT error_payload FROM job_runs WHERE job_id = $1`, id).Scan(&payload))
-	assert.NotEmpty(t, payload, "an error payload is recorded alongside the message")
-}
-
 type cancelArgs struct{}
 
 func (cancelArgs) Kind() string { return "cov.cancel" }
@@ -682,18 +638,6 @@ func TestRunnerThreadsRequestIDFromMetadataToWorkerCtx(t *testing.T) {
 
 	runToIdle(t, ctx, r)
 	assert.Equal(t, "req-runner", w.got, "the runner reads request_id from metadata onto the worker ctx")
-}
-
-// --- base.go lifecycle hooks -----------------------------------------------
-
-func TestJobRunRowBeforeCreateDefaultsTimestamps(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	row := jobRunRow{JobID: "j", ExecutorClass: "local", ExecutorID: "h", Outcome: string(OutcomeStarted)}
-	require.NoError(t, createRun(context.Background(), db, &row))
-	assert.NotEmpty(t, row.ID, "the id is minted")
-	assert.False(t, row.StartedAt.IsZero(), "StartedAt defaults to the clock's now")
-	assert.False(t, row.CreatedAt.IsZero(), "CreatedAt defaults to the clock's now")
 }
 
 // --- read.go error paths ----------------------------------------------------

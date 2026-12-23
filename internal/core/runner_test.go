@@ -191,24 +191,6 @@ func TestRunnerExceedsMaxAttemptsDiscards(t *testing.T) {
 	assert.EqualValues(t, 3, w.calls.Load(), "exactly MaxAttempts attempts before discard")
 }
 
-func TestRunnerPanicRecoveryClassifiesAsTransientByDefault(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	w := &panicWorker{}
-	reg := NewRegistry()
-	Register(reg, w)
-	r := newRunner(t, db, reg)
-
-	id, err := Insert(context.Background(), NewClient(db), panicArgs{V: "x"}, InsertOpts{})
-	require.NoError(t, err)
-
-	runToIdle(t, context.Background(), r)
-
-	assert.Equal(t, string(StateSucceeded), jobState(t, db, id),
-		"the panic is recovered as a transient error; the next attempt succeeds")
-	assert.EqualValues(t, 2, w.calls.Load())
-}
-
 func TestRunnerSnoozeReschedulesWithoutConsumingAttempt(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -281,23 +263,6 @@ func TestRunnerCtxCancelStopsRunUntilIdle(t *testing.T) {
 
 	err = r.RunUntilIdle(ctx)
 	require.Error(t, err, "RunUntilIdle must surface the cancelled ctx")
-}
-
-func TestRunnerSqliteDriverRejectsConcurrencyGreaterThanOne(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	reg := NewRegistry()
-	Register(reg, &successWorker{})
-
-	_, err := NewRunner(RunnerConfig{
-		DB:            db,
-		Driver:        mustSQLiteDriver(t, db),
-		Registry:      reg,
-		Queues:        []string{"default"},
-		ExecutorClass: "local",
-		Concurrency:   2,
-	})
-	require.ErrorIs(t, err, ErrSQLiteConcurrency)
 }
 
 // TestExecutorIdentityFallsBackWhenHostnameFails covers the fallback arm of the

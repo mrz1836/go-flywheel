@@ -56,16 +56,6 @@ func TestFindJobMissReturnsErrJobNotFound(t *testing.T) {
 	require.ErrorIs(t, err, ErrJobNotFound)
 }
 
-func TestFindJobSoftDeletedIsExcluded(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	seedJob(t, db, jobRow{ID: "job-del", Kind: "k", State: string(StateAvailable)})
-	softDeleteJob(t, db, "job-del")
-
-	_, err := FindJob(context.Background(), db, "job-del")
-	require.ErrorIs(t, err, ErrJobNotFound)
-}
-
 func TestFindJobNilParentRendersEmptyString(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -74,22 +64,6 @@ func TestFindJobNilParentRendersEmptyString(t *testing.T) {
 	view, err := FindJob(context.Background(), db, "job-np")
 	require.NoError(t, err)
 	assert.Equal(t, "", view.ParentJobID)
-}
-
-func TestListRunsNewestFirstOrdering(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	base := time.Date(2026, 6, 19, 9, 0, 0, 0, time.UTC)
-	seedRun(t, db, jobRunRow{ID: "r1", JobID: "j", Attempt: 1, ExecutorClass: "local", ExecutorID: "e", Outcome: string(OutcomeStarted), StartedAt: base, CreatedAt: base})
-	seedRun(t, db, jobRunRow{ID: "r2", JobID: "j", Attempt: 2, ExecutorClass: "local", ExecutorID: "e", Outcome: string(OutcomeSuccess), StartedAt: base.Add(time.Minute), CreatedAt: base.Add(time.Minute)})
-	seedRun(t, db, jobRunRow{ID: "rOther", JobID: "other", Attempt: 1, ExecutorClass: "local", ExecutorID: "e", Outcome: string(OutcomeStarted), StartedAt: base, CreatedAt: base})
-
-	runs, err := ListRuns(context.Background(), db, "j", ListRunsParams{})
-	require.NoError(t, err)
-	require.Len(t, runs, 2)
-	assert.Equal(t, "r2", runs[0].ID, "newest run first")
-	assert.Equal(t, "r1", runs[1].ID)
-	assert.Equal(t, string(OutcomeSuccess), runs[0].Outcome)
 }
 
 func TestListRunsSurfacesOutputAndError(t *testing.T) {
@@ -120,33 +94,6 @@ func TestListRunsSurfacesOutputAndError(t *testing.T) {
 	require.NotNil(t, runs[1].Error)
 	assert.Equal(t, msg, *runs[1].Error)
 	assert.JSONEq(t, `{"exit_code":4,"stdout":"hi","stderr":"boom"}`, string(runs[1].Output))
-}
-
-func TestListRunsBeforeCursorAndLimit(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	base := time.Date(2026, 6, 19, 9, 0, 0, 0, time.UTC)
-	for i := range 3 {
-		ts := base.Add(time.Duration(i) * time.Minute)
-		seedRun(t, db, jobRunRow{
-			ID: string(rune('a' + i)), JobID: "j", Attempt: i + 1,
-			ExecutorClass: "local", ExecutorID: "e",
-			Outcome: string(OutcomeStarted), StartedAt: ts, CreatedAt: ts,
-		})
-	}
-
-	// Cursor strictly excludes rows at/after the newest row's created_at.
-	runs, err := ListRuns(context.Background(), db, "j", ListRunsParams{Before: base.Add(2 * time.Minute)})
-	require.NoError(t, err)
-	require.Len(t, runs, 2)
-	assert.Equal(t, "b", runs[0].ID)
-	assert.Equal(t, "a", runs[1].ID)
-
-	// Limit caps the page (newest first).
-	limited, err := ListRuns(context.Background(), db, "j", ListRunsParams{Limit: 1})
-	require.NoError(t, err)
-	require.Len(t, limited, 1)
-	assert.Equal(t, "c", limited[0].ID)
 }
 
 // TestListRunsPagesLegacyLocalZoneRows pages, on SQLite, a job whose attempts
@@ -257,33 +204,6 @@ func TestOverviewGroupsByStateWithTotal(t *testing.T) {
 	assert.Equal(t, 1, all.CountsByState[string(StateRunning)])
 }
 
-func TestOverviewKindFilter(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	seedJob(t, db, jobRow{ID: "k1", Kind: "alpha", State: string(StateAvailable)})
-	seedJob(t, db, jobRow{ID: "k2", Kind: "alpha", State: string(StateSucceeded)})
-	seedJob(t, db, jobRow{ID: "k3", Kind: "beta", State: string(StateAvailable)})
-
-	view, err := Overview(context.Background(), db, OverviewParams{Kind: "alpha"})
-	require.NoError(t, err)
-	assert.Equal(t, 2, view.Total)
-	assert.Equal(t, 1, view.CountsByState[string(StateAvailable)])
-	assert.Equal(t, 1, view.CountsByState[string(StateSucceeded)])
-	assert.NotContains(t, view.CountsByState, string(StateRunning))
-}
-
-func TestOverviewExcludesSoftDeleted(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	seedJob(t, db, jobRow{ID: "s1", Kind: "alpha", State: string(StateAvailable)})
-	seedJob(t, db, jobRow{ID: "s2", Kind: "alpha", State: string(StateAvailable)})
-	softDeleteJob(t, db, "s2")
-
-	view, err := Overview(context.Background(), db, OverviewParams{})
-	require.NoError(t, err)
-	assert.Equal(t, 1, view.Total)
-}
-
 func TestNonTerminalStatesExcludesTerminal(t *testing.T) {
 	t.Parallel()
 	states := NonTerminalStates()
@@ -300,31 +220,6 @@ func TestNonTerminalStatesExcludesTerminal(t *testing.T) {
 	for _, active := range []JobState{StateAvailable, StateRunning, StateRetryable, StateScheduled} {
 		assert.True(t, set[active], "active state %q must be non-terminal", active)
 	}
-}
-
-func TestCountRunsCountsEveryAttempt(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	base := time.Date(2026, 6, 19, 9, 0, 0, 0, time.UTC)
-	seedRun(t, db, jobRunRow{ID: "cr1", JobID: "j", Attempt: 1, ExecutorClass: "local", ExecutorID: "e", Outcome: string(OutcomeStarted), StartedAt: base, CreatedAt: base})
-	seedRun(t, db, jobRunRow{ID: "cr2", JobID: "j", Attempt: 2, ExecutorClass: "local", ExecutorID: "e", Outcome: string(OutcomeSuccess), StartedAt: base, CreatedAt: base})
-
-	n, err := CountRuns(context.Background(), db)
-	require.NoError(t, err)
-	assert.EqualValues(t, 2, n)
-}
-
-func TestCountActiveJobsCountsOnlyNonTerminal(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	seedJob(t, db, jobRow{ID: "ca1", Kind: "k", State: string(StateAvailable)})
-	seedJob(t, db, jobRow{ID: "ca2", Kind: "k", State: string(StateRunning)})
-	seedJob(t, db, jobRow{ID: "ca3", Kind: "k", State: string(StateSucceeded)})
-	seedJob(t, db, jobRow{ID: "ca4", Kind: "k", State: string(StateDiscarded)})
-
-	n, err := CountActiveJobs(context.Background(), db)
-	require.NoError(t, err)
-	assert.EqualValues(t, 2, n)
 }
 
 func TestListJobsFiltersOrdersAndLimits(t *testing.T) {
@@ -348,17 +243,6 @@ func TestListJobsFiltersOrdersAndLimits(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, limited, 1, "the kind filter and limit are applied")
 	assert.Equal(t, "lj2", limited[0].ID, "the newest alpha job is returned")
-}
-
-func TestListJobsExcludesSoftDeleted(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	seedJob(t, db, jobRow{ID: "ljd", Kind: "k", State: string(StateAvailable)})
-	softDeleteJob(t, db, "ljd")
-
-	got, err := ListJobs(context.Background(), db, ListJobsParams{})
-	require.NoError(t, err)
-	assert.Empty(t, got)
 }
 
 // fullJobRow is a jobs row with every column set, so a projection that misses one

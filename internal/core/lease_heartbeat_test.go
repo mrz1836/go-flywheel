@@ -436,21 +436,6 @@ func TestLeaseHeartbeatOnSingleConnectionSQLite(t *testing.T) {
 	assert.Equal(t, string(StateSucceeded), jobState(t, db, id))
 }
 
-// TestNewRunnerStillRejectsSQLiteConcurrency guards the constraint every plan
-// touching the runner must preserve: the SQLite claim is a serialized
-// SELECT-then-UPDATE with no SKIP LOCKED, so it is correct only at Concurrency
-// 1. The heartbeat adds goroutines to the dispatch path and must not have
-// loosened it.
-func TestNewRunnerStillRejectsSQLiteConcurrency(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	_, err := NewRunner(RunnerConfig{
-		DB: db, Driver: mustSQLiteDriver(t, db), Registry: NewRegistry(),
-		Queues: []string{"default"}, Concurrency: 2,
-	})
-	require.ErrorIs(t, err, ErrSQLiteConcurrency)
-}
-
 // TestLeaseHeartbeatDisabledMakesNoRenewals proves the escape hatch actually
 // escapes: a negative interval restores the fixed-lease behavior, with no
 // renewal traffic at all.

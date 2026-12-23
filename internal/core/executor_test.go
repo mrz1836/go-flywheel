@@ -63,6 +63,7 @@ func TestInsertRowsAreByteIdentical(t *testing.T) {
 			id, err := Enqueue(ctx, c, "same.kind", []byte(`{"n":1}`), newOpts)
 			require.NoError(t, err)
 
+			assert.Equal(t, string(StateAvailable), jobState(t, db, id), "a job starts available, one scheduled ahead too")
 			got, want := rawRow(t, db, id), rawRow(t, db, old.ID)
 			for _, col := range []string{"id", "unique_key", "unique_active_key"} {
 				delete(got, col)

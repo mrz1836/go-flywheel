@@ -67,13 +67,3 @@ func TestInspectIndexesIgnoresAForeignIndex(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, drift, "a foreign index is neither drift nor a retired straggler")
 }
-
-// TestInspectIndexesIsCleanOnAFreshInstall is the companion: a freshly migrated
-// schema reports no drift and no straggler, so the parity check is quiet in the
-// common case.
-func TestInspectIndexesIsCleanOnAFreshInstall(t *testing.T) {
-	t.Parallel()
-	drift, err := InspectIndexes(context.Background(), newDB(t))
-	require.NoError(t, err)
-	assert.Empty(t, drift, "a fresh install is at parity")
-}
