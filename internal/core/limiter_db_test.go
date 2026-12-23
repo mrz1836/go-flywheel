@@ -429,6 +429,8 @@ func TestDBLimiterSweepBatchBranches(t *testing.T) {
 		require.NoError(t, err, "drop the holds table so the find fails")
 		_, err = lim.sweepBatch(ctx, anchor, 100)
 		require.ErrorContains(t, err, "find expired holds")
+		_, err = lim.Sweep(ctx)
+		require.ErrorContains(t, err, "find expired holds", "a pass ends at its first failed batch")
 	})
 
 	t.Run("a failed delete is surfaced", func(t *testing.T) {
