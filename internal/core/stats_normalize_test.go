@@ -34,9 +34,18 @@ func storeLegacyRun(t *testing.T, db Executor, run legacyJobRunRow) {
 	mustExec(t, db, `INSERT INTO job_runs (id, job_id, attempt, executor_class, executor_id, started_at,
 		finished_at, outcome, error_class, error_message, error_payload, output, duration_ms, cost_micros,
 		enqueued_children, created_at) VALUES (`+placeholderList(16)+`)`,
-		run.ID, run.JobID, run.Attempt, run.ExecutorClass, run.ExecutorID, run.StartedAt, run.FinishedAt,
+		run.ID, run.JobID, run.Attempt, run.ExecutorClass, run.ExecutorID, legacyTime(&run.StartedAt), legacyTime(run.FinishedAt),
 		run.Outcome, run.ErrorClass, run.ErrorMessage, run.ErrorPayload, run.Output, run.DurationMs,
-		run.CostMicros, run.EnqueuedChildren, run.CreatedAt)
+		run.CostMicros, run.EnqueuedChildren, legacyTime(&run.CreatedAt))
+}
+
+// legacyTime is at as an older release stored it, as text in its own zone, or
+// nil for a nil at.
+func legacyTime(at *time.Time) any {
+	if at == nil {
+		return nil
+	}
+	return at.Format(sqliteTimeLayout)
 }
 
 // TestNormalizeRunTimestampsRestampsLegacyRowsSQLite proves the one-shot

@@ -332,7 +332,7 @@ transaction:
 
 Every other write commits on its own, one statement each: the upsert's insert or update, the update of a tick
 whose buckets all collided, the reconcile's inserts, `PublishKinds`, and the node's writes. Each write to
-`job_periodics` stamps `updated_at` with the call's now, in its zone, and a new definition's `created_at`
+`job_periodics` stamps `updated_at` with the call's now, and a new definition's `created_at`
 too; its history starts as the column's default, `[]`. On PostgreSQL, with no clock on the context, a tick,
 an upsert, a reconcile that finds a slug missing, `ResumePeriodic`, `TriggerPeriodic`, `SkipMissedFires`, `PublishKinds`, a
 node's start and its prune first read the database's `now()` once, `SELECT now()`, and compute from it; the
@@ -401,7 +401,7 @@ the call is handed your transaction:
 | A rolled hour | the window's `SELECT` over `job_run_finishes` and the hour's enqueue counts over the jobs primary key; `BEGIN`; `SELECT pg_advisory_xact_lock($1, $2)`, keyed on the hour; with the guard (`RebuildStats`, a backfill's re-roll), the stored total's `SELECT`; the hour's `DELETE` and, when the recompute has rows, one multi-row `INSERT … ON CONFLICT (key) DO UPDATE` in `job_stats_hourly`, then the same in `job_error_groups_hourly`; the progress `UPDATE`; `COMMIT` | the same, without the lock: SQLite has one writer |
 | A rollup pass | the progress `SELECT`; on a first pass, the progress row's `INSERT … ON CONFLICT DO NOTHING`; the retention boundary's `UPDATE` when it moved, and the progress `SELECT` after it; for each stretch, an ordered probe of `job_run_finishes` and one of the jobs primary key, then a rolled hour for an hour with activity or the progress `UPDATE` across a quiet stretch; the progress `SELECT`; one `DELETE` per rollup table below the retention | the same |
 | `BackfillRunFinishes` | a `LIMIT 1` probe for a run with no finish entry; when there is one, a walk of `job_runs` 1,000 ids at a time, each batch's unlogged runs, and their entries' `INSERT … ON CONFLICT DO NOTHING`; a guarded re-roll of each covered hour it added runs to | the same, after `NormalizeRunTimestamps` |
-| `NormalizeRunTimestamps` | nothing | each batch of up to 500 runs stamped in another zone; `BEGIN`; one `UPDATE` per run; `COMMIT` |
+| `NormalizeRunTimestamps`, also in `Migrate` and at a `Scheduler`'s start | nothing | the tables' columns; one `SELECT` that reads each table once, up to the first time not in the stored form; for each table with one, batches of up to 500 rows in primary-key order, each its `SELECT`, `BEGIN`, one `UPDATE` per row, `COMMIT` |
 | A queue sample | `QueueDepths`' reads; `BEGIN`; one `INSERT … ON CONFLICT DO NOTHING` of a row for every queue; the `DELETE` of the samples older than `QueueSampleRetention`; `COMMIT` | the same |
 
 On PostgreSQL, with no clock on the context, a retention pass (one for the pass and its rules), a
@@ -695,27 +695,27 @@ until it is listed.
   `SetLimiterBudget`'s `updated_at`, and a control-history entry or new queue row whose time reads zero. They
   are the stamps GORM once filled from its `NowFunc`, whose default is that clock. On PostgreSQL they are the
   database's `now()` like every other.
-- **Each column keeps the zone it has always been written in.** The run history and everything read by time
-  range is stamped in UTC: `job_runs`, `job_run_finishes`, `job_run_logs`, `job_audit`, the stats rollups,
-  queue samples, nodes, kinds and queue pauses. On SQLite only a single zone makes text order agree with time
-  order, and every stats window reads `job_runs` by range (`NormalizeRunTimestamps`, which the stats rollup
-  runs once per scheduler, rewrites `job_runs` times an older release wrote in another zone). `jobs`,
-  `job_periodics` and the limiter tables carry the clock's zone. `job_schema_migrations` records when each
-  schema file was applied in UTC too, from the process's clock: it is the schema's bookkeeping, which nothing
-  compares with a job's times. A captured run-log line keeps the time the worker logged it, from the worker's
-  process.
-- **The stored text on SQLite** is `2006-01-02 15:04:05.999999999-07:00`, in the column's zone: the
-  format GORM's SQLite driver (`github.com/glebarez/go-sqlite`) has always written. Trailing zeros of the
-  fraction are dropped, a whole second has none, and UTC is `+00:00`. The core formats each time it binds
-  before the statement reaches the executor, so `WrapSQL` on any driver and DSN (a GORM handle's pool
-  included) and an adapter of your own all receive the same text, and the database holds the same bytes.
+- **Every time is stored in UTC.** On SQLite only a single zone makes text order agree with time order, so the
+  core converts each time it binds, whatever zone the clock or the caller gave it in, and a time reads back in
+  UTC. An earlier release stored `jobs`, `job_periodics` and the limiter tables in the clock's zone;
+  `NormalizeRunTimestamps` rewrites those, and any time a host's SQL wrote in another format, in every runtime
+  table. `Migrate` and a `Scheduler`'s start run it, so an upgrade needs no step of its own; stop the older
+  binary first, since one that keeps writing leaves times in its zone until the next start. `job_schema_migrations`
+  records when each schema file was applied from the process's clock: it is the schema's bookkeeping, which
+  nothing compares with a job's times. A captured run-log line keeps the time the worker logged it, from the
+  worker's process. A cron that names no zone is evaluated in the zone of the scheduler's clock, not the stored
+  time's.
+- **The stored text on SQLite** is `2006-01-02 15:04:05.999999999+00:00`: the format its driver
+  (`github.com/glebarez/go-sqlite`) has always written. Trailing zeros of the fraction are dropped and a whole
+  second has none, which keeps the text in time order: `+` sorts before `.` and before any digit. The core
+  formats each time it binds before the statement reaches the executor, so `WrapSQL` on any driver and DSN and
+  an adapter of your own all receive the same text, and the database holds the same bytes.
   `TestSQLiteTimestampsGolden` (`internal/core/sqlite_timestamps_golden_test.go`) pins the exact text of
   every time column of every table, so a change that writes a different byte fails it.
 - **Rows an earlier release wrote through `WrapSQL` over modernc.org/sqlite,** at that driver's default
   settings, hold Go's `Time.String()` text instead (`2006-01-02 15:04:05.999999999 -0700 MST`, sometimes
-  followed by ` m=±…`). That text sorts apart from every other row, and in some zones the driver can't read
-  it back. Re-insert those rows, or rewrite each value from its date, time and numeric offset into the format
-  above.
+  followed by ` m=±…`). `NormalizeRunTimestamps` rewrites those too, by their date, time and numeric offset. A
+  value that is no time at all is left as it is.
 
 ## Errors and supported drivers
 

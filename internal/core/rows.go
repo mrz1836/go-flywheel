@@ -73,7 +73,7 @@ type jobRow struct {
 //
 // Its three timestamps are stamped in UTC (see newRunRow). On PostgreSQL the
 // columns are timestamptz and the zone is immaterial; on SQLite a timestamp is
-// text, and only a single zone makes a text range comparison a time comparison.
+// text, which every value being in UTC makes sort as the times do.
 //
 // # The analytics columns
 //

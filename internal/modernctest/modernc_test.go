@@ -101,17 +101,17 @@ func TestModerncWritesTheCanonicalTimeText(t *testing.T) {
 	require.NoError(t, openDB(t).QueryRowContext(ctx, "SELECT CAST(? AS TEXT)", now).Scan(&driverText))
 	require.Equal(t, now.String(), driverText, "modernc's default format for a bound time.Time")
 
-	// A job's times are in the clock's zone, or in ScheduleAt's own, where a
-	// whole second has no fraction; a run's are in UTC.
+	// Every time is in UTC, whatever zone the clock's or ScheduleAt's is; a whole
+	// second has no fraction.
 	job := func(scheduled storedTime) []storedTime {
 		return []storedTime{
-			{"created_at", now, "2026-03-08 09:30:00.123456789-05:00"},
-			{"updated_at", now, "2026-03-08 09:30:00.123456789-05:00"},
+			{"created_at", now, "2026-03-08 14:30:00.123456789+00:00"},
+			{"updated_at", now, "2026-03-08 14:30:00.123456789+00:00"},
 			scheduled,
 		}
 	}
-	scheduled := storedTime{"scheduled_at", scheduleAt, "2026-03-08 10:00:00-05:00"}
-	scheduledNow := storedTime{"scheduled_at", now, "2026-03-08 09:30:00.123456789-05:00"}
+	scheduled := storedTime{"scheduled_at", scheduleAt, "2026-03-08 15:00:00+00:00"}
+	scheduledNow := storedTime{"scheduled_at", now, "2026-03-08 14:30:00.123456789+00:00"}
 	started := []storedTime{
 		{"started_at", now, "2026-03-08 14:30:00.123456789+00:00"},
 		{"created_at", now, "2026-03-08 14:30:00.123456789+00:00"},

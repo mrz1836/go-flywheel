@@ -6,19 +6,22 @@ import (
 	"time"
 )
 
-// sqliteTimeLayout is the text a time is stored as on SQLite, in the time's own
-// zone: the format GORM's SQLite driver (github.com/glebarez/go-sqlite) has
+// sqliteTimeLayout is the text a time is stored as on SQLite, always in UTC
+// (sqliteTimeText): the format its driver (github.com/glebarez/go-sqlite) has
 // always written, so every existing database already holds it. Trailing zeros
 // of the fraction are dropped, a whole second has none, and UTC is +00:00.
 //
 // SQLite has no time type: a timestamp is text, and a sort or a range read
 // compares that text, so two rows are only ordered right when both were written
-// in this one format.
+// in this one format and one zone. In one zone the text sorts as the times do,
+// a dropped fraction included: the offset's "+" sorts before "." and any digit.
 const sqliteTimeLayout = "2006-01-02 15:04:05.999999999-07:00"
 
-// sqliteTimeText formats t as SQLite stores it, in t's own zone.
+// sqliteTimeText formats t as SQLite stores it, in UTC whatever t's zone is, so
+// a time reads back in UTC: a caller that needs the clock's zone, as a cron
+// does, takes it from the clock.
 func sqliteTimeText(t time.Time) string {
-	return t.Format(sqliteTimeLayout)
+	return t.UTC().Format(sqliteTimeLayout)
 }
 
 // sqliteTimeArgs returns a statement's values with each time.Time and non-nil

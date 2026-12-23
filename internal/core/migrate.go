@@ -85,14 +85,16 @@ import (
 // Migrate is idempotent against an up-to-date schema: every schema file is
 // recorded, no table lacks a column, and every index already matches, so
 // repeated calls change nothing. Such a call only reads: the version, one
-// catalog query for the tables' columns, and the storage parameters and indexes.
-// It opens no transaction and, on SQLite, takes no write lock, so a host that
-// runs Migrate at every start or command does not wait on a long-running
-// process writing to the same file. Against a database whose index definition has
-// drifted from the runtime's it fails loudly by default — with an
-// IndexDriftError naming the drift — rather than leaving the stale index in
-// place; set MigrateOpts.Reconcile to rebuild it instead. See
-// MigrateOpts.Reconcile for the lock that takes.
+// catalog query for the tables' columns, and the storage parameters and
+// indexes. On SQLite it also reads each table once, in one statement, for a
+// time stored in another zone than UTC (NormalizeRunTimestamps). It opens no
+// transaction and, on SQLite, takes no write lock, so a host that runs Migrate
+// at every start or command does not wait on a long-running process writing to
+// the same file. Against a database whose index definition has drifted from the
+// runtime's it fails loudly by default — with an IndexDriftError naming the
+// drift — rather than leaving the stale index in place; set
+// MigrateOpts.Reconcile to rebuild it instead. See MigrateOpts.Reconcile for
+// the lock that takes.
 //
 // Migrate is MigrateWithOptions(db, MigrateOpts{}).
 func Migrate(db Executor) error {
@@ -150,8 +152,9 @@ type MigrateOpts struct {
 
 // MigrateWithOptions installs the schema per opts: the schema files (see
 // Migrate), then any table or column the runtime declares that a table lacks,
-// then StorageParameterSet's statements, then IndexSet's statements in order,
-// then opts.ExtraIndexes.
+// then, on SQLite, the times stored in another zone than UTC rewritten in it
+// (NormalizeRunTimestamps), then StorageParameterSet's statements, then
+// IndexSet's statements in order, then opts.ExtraIndexes.
 //
 // A host whose migration tool applies the schema files (Migrations) wants
 // InstallIndexes and InstallStorageParameters instead: together they apply
@@ -172,15 +175,16 @@ type MigrateOpts struct {
 // database an earlier release installed; compares the tables with what the
 // files up to that version build; adds the tables and columns they lack; and
 // records those files as applied, in one transaction with the creation of
-// job_schema_migrations. Then it applies the files after them. It never changes a
-// column's type or default and never rewrites a row. A difference that would
-// change how the runtime behaves (json where it declares jsonb, timestamp
-// without a time zone, a narrower integer, a different default or nullability,
-// a different primary key, or a missing NOT NULL column without a default)
-// stops it before any statement with a *SchemaIncompatibleError naming every
-// one; a difference the runtime works with unchanged, such as a uuid id column,
-// is accepted. docs/DATABASE.md ("Adopting an existing database") has the full
-// table. An adoption cut short is completed by the next Migrate.
+// job_schema_migrations. Then it applies the files after them. It never changes
+// a column's type or default, and rewrites no row but, on SQLite, one that
+// holds a time in another zone than UTC. A difference that would change how the
+// runtime behaves (json where it declares jsonb, timestamp without a time zone,
+// a narrower integer, a different default or nullability, a different primary
+// key, or a missing NOT NULL column without a default) stops it before any
+// statement with a *SchemaIncompatibleError naming every one; a difference the
+// runtime works with unchanged, such as a uuid id column, is accepted.
+// docs/DATABASE.md ("Adopting an existing database") has the full table. An
+// adoption cut short is completed by the next Migrate.
 //
 // Either way the columns and tables a release adds are additive — defaulted or
 // nullable — so they land without rewriting a row (on PostgreSQL 11+ a constant
@@ -221,11 +225,13 @@ func MigrateWithOptions(db Executor, opts MigrateOpts) error {
 	return nil
 }
 
-// migrateSchema applies the schema files (adopting a database an earlier release
-// installed), then fills any column gap, then the storage parameters, then the
-// indexes. The order is load-bearing rather than tidy: fillfactor governs only
-// pages written after it is set, so applying it after rows exist leaves every
-// existing page at the old target. On SQLite the storage step is a no-op.
+// migrateSchema applies the schema files (adopting a database an earlier
+// release installed), then fills any column gap, then on SQLite rewrites in UTC
+// the times an earlier release stored in another zone (NormalizeRunTimestamps),
+// then applies the storage parameters, then the indexes. The order is
+// load-bearing rather than tidy: fillfactor governs only pages written after it
+// is set, so applying it after rows exist leaves every existing page at the old
+// target. On SQLite the storage step is a no-op.
 //
 // The gap step compares the tables with the latest expected catalog and adds a
 // table or column that was dropped by hand, which is what ErrSchemaOutdated
@@ -237,6 +243,9 @@ func migrateSchema(ctx context.Context, ex Executor, opts MigrateOpts) error {
 		return err
 	}
 	if err := fillSchemaGaps(ctx, ex, txEach(ex), opts.LockTimeout); err != nil {
+		return err
+	}
+	if _, err := NormalizeRunTimestamps(ctx, ex); err != nil {
 		return err
 	}
 	if err := applyStorageParameters(ctx, ex, opts.LockTimeout); err != nil {

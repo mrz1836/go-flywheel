@@ -954,8 +954,9 @@ build it concurrently, as step 3 of the host-owned install does.
 
 1. **Its first rollup pass backfills the finish log** for every run the older release finalized
    (`BackfillRunFinishes`) — one pass over `job_runs` in primary-key batches, writing an entry only for the
-   pre-upgrade rows. On SQLite it first re-stamps those rows' timestamps in UTC
-   (`NormalizeRunTimestamps`), because the older release wrote them in the clock's local zone. Every
+   pre-upgrade rows. On SQLite it first makes sure every time is stored in UTC
+   (`NormalizeRunTimestamps`, which `Migrate` and the Scheduler's start run too), because the older release
+   wrote them in the clock's local zone. Every
    later backfill starts with one statement that asks whether any run still lacks its entry, and stops
    there when none does — so once the upgrade is done, a restart does not walk `job_runs` again.
 2. **The rollup then works through history** a bounded number of hours per pass (`StatsMaxHoursPerPass`,

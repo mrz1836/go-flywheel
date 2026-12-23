@@ -109,8 +109,7 @@ func clockOf(ctx context.Context, ex Executor) dbClock {
 }
 
 // clockAt is clockOf with at in place of the context clock's reading, for a site
-// that stores a time in a zone of its own or reads the wall clock, so SQLite's
-// text keeps the exact bytes it always held.
+// that computed its now already or reads the wall clock.
 func clockAt(ctx context.Context, ex Executor, at time.Time) dbClock {
 	pg := dialectOf(ex) == DialectPostgres
 	return dbClock{at: at, server: pg && !clockInjected(ctx), postgres: pg}

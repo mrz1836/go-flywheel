@@ -16,9 +16,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// periodicReadSQL matches a read of job_periodics, its whitespace collapsed and
-// its identifier quotes dropped.
-var periodicReadSQL = regexp.MustCompile(`^SELECT .* FROM job_periodics\b`)
+// periodicReadSQL matches a read of job_periodics by its columns, not Migrate's
+// probe of every table, its whitespace collapsed and its identifier quotes
+// dropped.
+var periodicReadSQL = regexp.MustCompile(`^SELECT [a-z_, ]+ FROM job_periodics\b`)
 
 // errPeriodicRead is the error a read of job_periodics fails with under
 // failPeriodicReads.

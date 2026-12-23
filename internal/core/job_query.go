@@ -204,9 +204,9 @@ const maxRunErrorBytes = 256
 //
 // The containment filters and ErrorContains return ErrUnsupportedDialect. A tag
 // filter reads json_each with no index. Scheduled and finalized windows, the
-// time sorts, and their cursors compare as text, in the zone the jobs rows were
-// written in, as ListFinished's do: rows written in another offset can order out
-// of time order. PostgreSQL compares instants.
+// time sorts, and their cursors compare as text, as ListFinished's do, and in
+// time order: every time is stored in UTC (NormalizeRunTimestamps converts the
+// ones an earlier release stored in another zone).
 func QueryJobs(ctx context.Context, db Executor, q JobQuery) (JobPage, error) {
 	if err := validateJobFilter(ctx, q, string(dialectOf(db))); err != nil {
 		return JobPage{}, err

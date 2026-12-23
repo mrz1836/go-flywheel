@@ -44,7 +44,7 @@ func newLimitsCmd(configPath *string) *cobra.Command {
 			for _, l := range infos {
 				expiry := "-"
 				if l.NextHoldExpiry != nil {
-					expiry = l.NextHoldExpiry.Format(stamp)
+					expiry = l.NextHoldExpiry.Local().Format(stamp)
 				}
 				_, _ = fmt.Fprintf(tw, "%s\t%d\t%d\t%s\t%s\t%s\t%s\n", l.Resource, l.Tokens, l.Held, expiry,
 					limitCell(l.Overrides.MaxConcurrent, "-"), limitCell(l.Overrides.Rate, "-"), limitCell(l.Overrides.Burst, "-"))

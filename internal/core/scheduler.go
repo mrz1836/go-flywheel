@@ -53,6 +53,10 @@ type Scheduler struct {
 	statsAnomalyLog bool
 	stats           statsState
 
+	// timesPending is set while Run's rewrite of the times SQLite holds in another
+	// zone than UTC has failed and is waiting to be retried.
+	timesPending atomic.Bool
+
 	// The declared periodics (scheduler_periodics.go). periodics is the validated
 	// copy of SchedulerConfig.Periodics and never changes after construction;
 	// reconcileInterval is zero when the reconcile pass is off.
@@ -648,6 +652,11 @@ func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 // unreachable database does not fail the schema check: the failure is logged, and
 // the reconcile activity retries what did not land.
 //
+// On SQLite, Run first rewrites in UTC any time the database holds in another
+// zone (NormalizeRunTimestamps), as an earlier release wrote them, so its passes
+// compare times that sort. Once a database is converted that is one read of each
+// table. A failure is logged and retried every minute, and stops nothing.
+//
 // Each activity runs on its own goroutine, so none can delay another, and none
 // can overlap itself: a tick arriving while its predecessor is still running is
 // skipped and logged at warn rather than queued behind it.
@@ -680,8 +689,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	if err := s.checkSchema(ctx); err != nil {
 		return err
 	}
-	// The apply runs before activities() so the reconcile activity is built for a
-	// retry the apply left pending.
+	// Before anything here compares a stored time. This and the apply run before
+	// activities(), which adds an activity for a retry either left pending.
+	s.normalizeTimesOnce(ctx)
 	s.applyDeclaredPeriodics(ctx)
 	if s.elector == nil {
 		s.runActivities(ctx, s.activities())
@@ -760,7 +770,33 @@ func (s *Scheduler) activities() []*activity {
 			done: s.reconcileFinished,
 		})
 	}
+	if s.timesPending.Load() {
+		// On every Scheduler, like the start-up apply's retry.
+		acts = append(acts, &activity{
+			name: "timestamps", interval: normalizeRetryInterval, run: s.normalizeTimesOnce,
+			done: func() bool { return !s.timesPending.Load() },
+		})
+	}
 	return acts
+}
+
+// normalizeRetryInterval is how often a start-up rewrite of the stored times that
+// failed is retried.
+const normalizeRetryInterval = time.Minute
+
+// normalizeTimesOnce rewrites in UTC the times SQLite holds in another zone, and
+// leaves a failure pending for the retry.
+func (s *Scheduler) normalizeTimesOnce(ctx context.Context) {
+	n, err := NormalizeRunTimestamps(ctx, s.db)
+	s.timesPending.Store(err != nil)
+	if err != nil {
+		s.logMaintenanceError(ctx, "jobs: rewriting stored times in UTC failed", err,
+			"retry_in", normalizeRetryInterval.String())
+		return
+	}
+	if n > 0 {
+		s.logger.InfoContext(ctx, "jobs: rewrote stored times in UTC", "rows", n)
+	}
 }
 
 // leaderOnlyScope returns the scope a leader-only activity runs its passes in:
@@ -1062,6 +1098,10 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 		return 0, err
 	}
 	limit := policy.limit(s.backfillCap)
+	// A cron that names no zone is evaluated in the zone of the time it starts
+	// from. The stored one comes back in whatever zone the database reads it in
+	// (UTC on SQLite), so it takes the clock's, as it had when it was computed.
+	def.NextRunAt = def.NextRunAt.In(now.Location())
 	var (
 		buckets []time.Time
 		nextRun time.Time

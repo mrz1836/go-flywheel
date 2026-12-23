@@ -574,11 +574,12 @@ Stable for SQL; `ListRunLogs` reads it:
 
 ### Time and zones
 
-`job_runs`, `job_run_finishes`, `job_audit`, `job_kinds`, `job_error_groups_hourly`, `job_queue_samples`,
-`job_nodes`, `job_queues`, and `job_run_logs` timestamps are stored in UTC. On PostgreSQL every timestamp column is
-`timestamptz`, so this is invisible. On SQLite timestamps are text and compared as text, which is only a
-time comparison within one zone: pass `job_runs` and `job_audit` bounds in UTC (the Go API does it for you). `jobs`
-timestamps keep the zone of the clock that wrote them, as they always have; compare them in that zone.
+Every timestamp is stored in UTC. On PostgreSQL every timestamp column is `timestamptz`, so this is invisible.
+On SQLite timestamps are text and compared as text, which is only a time comparison in one zone and one format:
+in SQL of your own, write and compare them as `2006-01-02 15:04:05.999999999+00:00` in UTC (the Go API does it
+for you, whatever zone a time you pass is in). They read back in UTC too; call `.Local()` to show one in the
+host's zone. An earlier release stored most of them in the clock's zone; `Migrate` and a `Scheduler`'s start
+convert those ([`NormalizeRunTimestamps`](#maintenance)).
 
 Rollup hours are UTC hours. `StatsSeries` sums them into calendar days in any zone whose offset is a whole
 number of hours (a day across a DST change is 23 or 25 hours); a half-hour zone such as `Asia/Kolkata` is
@@ -1082,7 +1083,7 @@ holds a row per process lifetime, pruned at `NodeRetention`, which is also how f
 |---|---|
 | `RebuildStats(ctx, db, RebuildOpts{From, To, Force})` | recompute closed hours from raw runs — after a `SeedRun` import, clock skew beyond the grace, or to catch up at once; extends the covered range without leaving a gap (it rolls the hours between too); refuses to shrink an hour whose raw runs retention already pruned unless `Force` |
 | `BackfillRunFinishes(ctx, db)` | write finish-log entries for runs an older release finalized, and re-roll any covered hour they land in; the rollup runs it for you, and `flywheel stats rebuild` runs it before rebuilding |
-| `NormalizeRunTimestamps(ctx, db)` | SQLite only: re-stamp pre-upgrade `job_runs` timestamps in UTC; the backfill runs it for you |
+| `NormalizeRunTimestamps(ctx, db)` | SQLite only: rewrite in UTC every time, in any runtime table, stored in another zone or format; `Migrate`, a `Scheduler`'s start and the backfill run it for you. A host that runs none of them calls it once after upgrading, before its runners start |
 | `HistogramBounds(version)` | the bucket bounds behind a stored histogram |
 | `InspectSchema`, `InspectSchemaWithOptions`, `InspectIndexes`, `InspectIndexesWithOptions` | the CI parity checks; `InspectSchemaWithOptions` with `Strict` also reports columns whose type, default or nullability differs, and `InspectIndexesWithOptions` also checks the explorer indexes you installed |
 | `SchemaVersion(ctx, db)` | the highest schema version `Migrate` recorded in `job_schema_migrations`; 0 for a database it has not installed or adopted |

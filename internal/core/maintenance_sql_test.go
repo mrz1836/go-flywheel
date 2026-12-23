@@ -569,9 +569,9 @@ func maintenanceStatementSuite(t *testing.T, open dbOpener) {
 	require.NoError(t, err)
 	backfill := []string{"SELECT"}
 	if !pg {
-		backfill = []string{"SELECT", "SELECT"}
+		backfill = []string{"SELECT", "SELECT", "SELECT"}
 	}
-	assert.Equal(t, backfill, log.take(), "a backfill with nothing to log: the probe (on SQLite, the normalize read first)")
+	assert.Equal(t, backfill, log.take(), "a backfill with nothing to log: the probe (on SQLite, after the two reads of NormalizeRunTimestamps)")
 
 	for range 2 {
 		seedFinishedJob(t, db, "count.mail", StateSucceeded, base.Add(-time.Hour))
@@ -622,8 +622,8 @@ func maintenanceStatementSuite(t *testing.T, open dbOpener) {
 	changed, err := NormalizeRunTimestamps(ctx, db)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, changed)
-	assert.Equal(t, []string{"SELECT", "BEGIN", "UPDATE", "COMMIT", "SELECT"}, log.take(),
-		"NormalizeRunTimestamps: a batch's read and its transaction, then the empty read")
+	assert.Equal(t, []string{"SELECT", "SELECT", "SELECT", "BEGIN", "UPDATE", "COMMIT"}, log.take(),
+		"NormalizeRunTimestamps: the tables' columns, the probe, then a short batch's read and its transaction")
 }
 
 // statsRowOf is a job_stats_hourly row of bucket whose every column outside the

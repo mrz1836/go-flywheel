@@ -31,14 +31,13 @@ type PeriodicSpec struct {
 	ArgsTemplate []byte
 	// Cron is a standard 5-field cron expression. Mutually exclusive with Every.
 	//
-	// An expression that names no zone runs in the zone of the time it is
-	// evaluated against: now when the schedule is created or changed, in the
-	// process's local zone (on PostgreSQL the database's now(), read in that
-	// zone; with a clock attached to the context, that clock's time, in its own
-	// zone), and on every fire after that the stored next_run_at, as the
-	// database driver returns it. Whether "0 9 * * *" fires at 09:00 UTC or
-	// 09:00 local time, and whether it follows daylight saving, then depends on
-	// the host's zone and the driver. Prefix the expression with
+	// An expression that names no zone runs in the zone of the clock it is
+	// evaluated against, when the schedule is created or changed and on every fire
+	// after that: the process's local zone, or, with a clock attached to the
+	// context, that clock's. The zone next_run_at is stored in plays no part.
+	// Whether "0 9 * * *" fires at 09:00 UTC or 09:00 local time, and whether it
+	// follows daylight saving, then depends on the host's zone, and Schedulers in
+	// different zones disagree. Prefix the expression with
 	// CRON_TZ=<IANA zone> to pin it — "CRON_TZ=UTC 0 9 * * *", or
 	// "CRON_TZ=America/New_York 0 9 * * *" for 09:00 New York time across
 	// daylight-saving changes — and the schedule runs in that zone wherever it

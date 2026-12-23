@@ -16,9 +16,10 @@ import (
 
 // TestSQLiteTimeFormatMatchesGlebarez pins the core's SQLite time text to the
 // text the SQLite driver (github.com/glebarez/go-sqlite) writes for a bound
-// time.Time. Every existing SQLite database holds that text, and SQLite compares
-// timestamps as text, so a row the core formats must sort and compare exactly
-// like a row the driver formatted.
+// the same instant in UTC, whatever zone the core is given it in. Every existing
+// SQLite database holds text of that format, and SQLite compares timestamps as
+// text, so a row the core formats must sort and compare exactly like a row the
+// driver formatted from a UTC time.
 func TestSQLiteTimeFormatMatchesGlebarez(t *testing.T) {
 	t.Parallel()
 	sqlDB := newBareSQLite(t).sql
@@ -28,15 +29,15 @@ func TestSQLiteTimeFormatMatchesGlebarez(t *testing.T) {
 		at   time.Time
 		want string
 	}{
-		{"nanoseconds, west of UTC", time.Date(2026, 3, 8, 9, 30, 0, 123456789, minus5), "2026-03-08 09:30:00.123456789-05:00"},
-		{"trailing zeros trimmed", time.Date(2026, 3, 8, 9, 30, 0, 123400000, minus5), "2026-03-08 09:30:00.1234-05:00"},
+		{"nanoseconds, west of UTC", time.Date(2026, 3, 8, 9, 30, 0, 123456789, minus5), "2026-03-08 14:30:00.123456789+00:00"},
+		{"trailing zeros trimmed", time.Date(2026, 3, 8, 9, 30, 0, 123400000, minus5), "2026-03-08 14:30:00.1234+00:00"},
 		{"UTC", time.Date(2026, 3, 8, 14, 30, 0, 500000000, time.UTC), "2026-03-08 14:30:00.5+00:00"},
-		{"a whole second", time.Date(2026, 3, 8, 10, 0, 0, 0, minus5), "2026-03-08 10:00:00-05:00"},
-		{"east of UTC", time.Date(2026, 3, 8, 20, 0, 0, 1000, time.FixedZone("UTC+5:30", 5*3600+1800)), "2026-03-08 20:00:00.000001+05:30"},
+		{"a whole second", time.Date(2026, 3, 8, 10, 0, 0, 0, minus5), "2026-03-08 15:00:00+00:00"},
+		{"east of UTC", time.Date(2026, 3, 8, 20, 0, 0, 1000, time.FixedZone("UTC+5:30", 5*3600+1800)), "2026-03-08 14:30:00.000001+00:00"},
 		{"the zero time", time.Time{}, "0001-01-01 00:00:00+00:00"},
 	} {
 		var stored string
-		require.NoError(t, sqlDB.QueryRowContext(context.Background(), "SELECT CAST(? AS TEXT)", tc.at).Scan(&stored), tc.name)
+		require.NoError(t, sqlDB.QueryRowContext(context.Background(), "SELECT CAST(? AS TEXT)", tc.at.UTC()).Scan(&stored), tc.name)
 		assert.Equal(t, tc.want, stored, "%s: the driver's text", tc.name)
 		assert.Equal(t, stored, sqliteTimeText(tc.at), "%s: the core's text", tc.name)
 	}
@@ -48,7 +49,7 @@ func TestSQLiteTimeFormatMatchesGlebarez(t *testing.T) {
 func TestSQLiteTimeArgs(t *testing.T) {
 	t.Parallel()
 	at := time.Date(2026, 3, 8, 9, 30, 0, 123456789, time.FixedZone("UTC-5", -5*3600))
-	const text = "2026-03-08 09:30:00.123456789-05:00"
+	const text = "2026-03-08 14:30:00.123456789+00:00"
 	key := "report-7"
 	var unset *time.Time
 	args := []any{"job-1", at, &at, unset, 7, &key, nil, []byte(`{}`)}
@@ -264,11 +265,10 @@ func assertTimesReachTheExecutor(t *testing.T, db Executor, dialect Dialect) {
 	sqlDB := sqlDBOf(t, db)
 	c := NewClient(db)
 
-	// A job's times are in the clock's zone, or in ScheduleAt's own; a run's are
-	// in UTC.
+	// Every time is in UTC, whatever zone the clock's or ScheduleAt's is.
 	jobTimes := []timeArg{
-		{now, "2026-03-08 09:30:00.123456789-05:00"},
-		{scheduleAt, "2026-03-08 10:00:00-05:00"},
+		{now, "2026-03-08 14:30:00.123456789+00:00"},
+		{scheduleAt, "2026-03-08 15:00:00+00:00"},
 	}
 	started := timeArg{now, "2026-03-08 14:30:00.123456789+00:00"}
 	ended := timeArg{finished, "2026-03-08 14:30:01.623456789+00:00"}

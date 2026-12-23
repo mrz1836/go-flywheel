@@ -303,8 +303,8 @@ func writeLegacyHistory(t *testing.T, db Executor, id, kind string, state JobSta
 	_, err := db.Exec(ctx, `INSERT INTO job_runs (id, job_id, attempt, executor_class, executor_id, started_at,
 		finished_at, outcome, error_class, error_message, error_payload, output, duration_ms, cost_micros,
 		enqueued_children, created_at) VALUES (`+placeholderList(16)+`)`,
-		r.ID, r.JobID, r.Attempt, r.ExecutorClass, r.ExecutorID, r.StartedAt, r.FinishedAt, r.Outcome, r.ErrorClass,
-		r.ErrorMessage, r.ErrorPayload, r.Output, r.DurationMs, r.CostMicros, r.EnqueuedChildren, r.CreatedAt)
+		r.ID, r.JobID, r.Attempt, r.ExecutorClass, r.ExecutorID, legacyTime(&r.StartedAt), legacyTime(r.FinishedAt), r.Outcome, r.ErrorClass,
+		r.ErrorMessage, r.ErrorPayload, r.Output, r.DurationMs, r.CostMicros, r.EnqueuedChildren, legacyTime(&r.CreatedAt))
 	require.NoError(t, err)
 	return id
 }
