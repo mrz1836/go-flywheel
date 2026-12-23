@@ -81,3 +81,4 @@ Every page of go-flywheel's documentation, grouped by what you are trying to do.
 | [Contributing](../.github/CONTRIBUTING.md) | How to propose a change. Read it before your first pull request. |
 | [Conventions](CONVENTIONS.md) | The patterns the code holds, and how to verify the docs and the build. Read it before you change the code. |
 | [Engineering standards](../.github/AGENTS.md) | The rules every contributor follows, with an index of the technical conventions. Read it with the conventions. |
+| [CLAUDE.md](../CLAUDE.md) | Where each kind of documentation lives, and what to update with each kind of change. Read it before you edit the docs. |

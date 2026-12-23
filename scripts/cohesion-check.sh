@@ -20,14 +20,14 @@ fail=0
 section() { printf '\n=== %s ===\n' "$1"; }
 
 # ---------------------------------------------------------------------------
-# 1. Link check: every relative link + #anchor in the READMEs and
+# 1. Link check: every relative link + #anchor in the READMEs, CLAUDE.md, and
 #    every page under docs/ resolves. A page named here that can't be read fails.
 #    That docs/README.md lists every page is TestDocsIndexLinksEveryPage's job.
 #    There is no one-liner for this; the checker computes GitHub heading slugs
 #    so in-page nav anchors are validated too.
 # ---------------------------------------------------------------------------
-section "link check (READMEs + docs/**/*.md)"
-perl - README.md docs/*.md docs/guides/*.md docs/dashboards/*.md docs/benchmarks/*.md \
+section "link check (READMEs + CLAUDE.md + docs/**/*.md)"
+perl - README.md CLAUDE.md docs/*.md docs/guides/*.md docs/dashboards/*.md docs/benchmarks/*.md \
     cmd/flywheel/README.md flywheelotel/README.md <<'PERL'
 use strict; use warnings;
 

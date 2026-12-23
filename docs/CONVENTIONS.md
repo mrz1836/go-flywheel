@@ -309,7 +309,7 @@ column.
 Cohesion is a property you prove, not eyeball. It has three layers.
 
 **The fast, doc-focused gate — `scripts/cohesion-check.sh`.** Run it from anywhere; it resolves every
-relative link and `#anchor` in the READMEs and every page under `docs/` (there is no one-liner
+relative link and `#anchor` in the READMEs, `CLAUDE.md` and every page under `docs/` (there is no one-liner
 for the anchor half — it computes GitHub heading slugs), re-runs the voice grep over the README, the docs
 index and the guides, and the hygiene grep, renders godoc per package, and builds the examples. It encodes
 two `go doc` traps, because both look right and neither works:
