@@ -2,32 +2,18 @@
 
 go-flywheel runs every statement on the executor its caller passes: a small interface over a pgx pool or
 transaction, a `database/sql` pool or transaction, the one under an ORM included, or an adapter of your own
-([The executor](#the-executor)). **Its writes on your behalf**, an insert, a batch of inserts and a seeded
-run, join your transaction when you hand them one, so a service enqueues atomically with its own writes. **A
-runner's work on each job** runs on the executor it was given: the claim, the run stub, lease renewals and
-progress, the finalize with the follow-ups and barriers it writes, the run-log lines it captured, the
-queue-state read and `RunUntilIdle`'s pending count ([What a runner runs](#what-a-runner-runs)). So do **the
-lease sweep and the database limiter**: reclaiming expired leases, crashing their run stubs, the crash budget,
-and `DBLimiter`'s acquire, release and hold sweep ([What the sweep and the limiter
-run](#what-the-sweep-and-the-limiter-run)). So do **the scheduler's own statements**: the periodic tick and
-the history of each fire, the periodic definitions with their pause, resume and manual trigger, the reconcile
-of declared periodics, the kind catalog and the node registry ([What the scheduler
-runs](#what-the-scheduler-runs)). So does **maintenance**: retention and the control history's prune, the
-retention status read, the hourly stats rollup with its rebuild, backfill and normalize, and queue sampling
-([What maintenance runs](#what-maintenance-runs)). So do **the job reads**: the job query and its count, a
-job, its detail and its runs, children and trees, a batch's progress, the running, finished, slow-run and
-depth views, the overview and the active counts ([What the job reads run](#what-the-job-reads-run)). So do
-**the run and stats reads**: the finish feed and a run's log lines, the stats with their series, baselines,
-anomalies and error groups, queue health, recent failures and queue-depth history, the control history, and
-the node, node-start and limiter listings ([What the run and stats reads
-run](#what-the-run-and-stats-reads-run)). So do **the controls**: retrying, cancelling, pausing, rescheduling
-and deleting a job, the same by parent, replays, bulk actions by filter, pausing and capping queues, limiter
-budgets and drain requests, with the control history each writes, and the queue listing beside them ([What the
-controls run](#what-the-controls-run)). And so does **the schema tooling**: `Migrate` and the schema checks
-([The schema in SQL files](#the-schema-in-sql-files)). Every statement is plain SQL, written by hand ([How the
-core writes SQL](#how-the-core-writes-sql)). A transaction the core needs, it begins on the executor you
-passed, or opens as a savepoint in your transaction when you passed one ([Pools and
-transactions](#pools-and-transactions)). SQLite is a first-class dialect throughout.
+([The executor](#the-executor)). Every statement is plain SQL, written by hand
+([How the core writes SQL](#how-the-core-writes-sql)), and SQLite is a first-class dialect throughout.
+
+- **Your transaction.** An insert, a batch, a seeded run and every control join your transaction when you hand
+  them one, so a service enqueues atomically with its own writes
+  ([Enqueueing in your transaction](#enqueueing-in-your-transaction)).
+- **The core's own.** Where a call needs a transaction, the core begins one on the pool you passed, or opens a
+  savepoint in your transaction ([Pools and transactions](#pools-and-transactions)).
+- **What each call sends.** The "What … runs" sections list the statements of each part of the runtime: read them
+  to size a pool, review a query, or explain a trace.
+- **The schema.** Numbered SQL files, applied by `Migrate` or by your own migration tool
+  ([The schema in SQL files](#the-schema-in-sql-files)).
 
 ## Contents
 
@@ -157,42 +143,63 @@ a client built on your transaction enqueues on it.
 
 A pool, wrapped once at start, goes to everything that doesn't join your transaction:
 
+<!-- snippet:pool -->
 ```go
 pool, err := pgxpool.New(ctx, dsn)
-if err != nil { return err }
+if err != nil {
+    return err
+}
 db := pgxexec.Wrap(pool) // a Beginner and a ConnPinner; or flywheel.WrapSQL(sqlDB) for a *sql.DB
-if err := flywheel.Migrate(ctx, db); err != nil { return err }
+if err := flywheel.Migrate(ctx, db); err != nil {
+    return err
+}
 client := flywheel.NewClient(db)
 // db is also RunnerConfig.DB, SchedulerConfig.DB, the driver's, and the db of every read and control.
 ```
 
 pgx:
 
+<!-- snippet:pgx-tx -->
 ```go
-tx, _ := pool.Begin(ctx)
-defer tx.Rollback(ctx)
+tx, err := pool.Begin(ctx)
+if err != nil {
+    return err
+}
+defer func() { _ = tx.Rollback(ctx) }() // does nothing once the commit has landed
 // ... your own writes on tx ...
-_, err := flywheel.Insert(ctx, client, SendEmail{To: "a@example.com"},
-    flywheel.InsertOpts{Exec: pgxexec.Wrap(tx)})
-if err != nil { return err }
+if _, err := flywheel.Insert(ctx, client, SendEmail{To: "a@example.com"},
+    flywheel.InsertOpts{Exec: pgxexec.Wrap(tx)}); err != nil {
+    return err
+}
 return tx.Commit(ctx) // the job exists if and only if this commits
 ```
 
 `database/sql`:
 
+<!-- snippet:sql-tx -->
 ```go
-tx, _ := sqlDB.BeginTx(ctx, nil)
-defer tx.Rollback()
-_, err := flywheel.Insert(ctx, client, SendEmail{To: "a@example.com"},
-    flywheel.InsertOpts{Exec: flywheel.WrapSQL(tx)})
+tx, err := sqlDB.BeginTx(ctx, nil)
+if err != nil {
+    return err
+}
+defer func() { _ = tx.Rollback() }()
+// A *sql.Tx can't name its driver: WithDialect says which it is, and only SQLite needs it.
+ex := flywheel.WrapSQL(tx, flywheel.WithDialect(flywheel.DialectOfDB(sqlDB)))
+if _, err := flywheel.Insert(ctx, client, SendEmail{To: "a@example.com"}, flywheel.InsertOpts{Exec: ex}); err != nil {
+    return err
+}
+return tx.Commit()
 ```
 
 A batch and a seeded run take the same executor:
 
+<!-- snippet:batch-tx -->
 ```go
 ex := pgxexec.Wrap(tx) // or flywheel.WrapSQL(tx)
 res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Exec: ex})
-// ...
+if err != nil {
+    return err
+}
 runID, err := flywheel.SeedRun(ctx, ex, flywheel.RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "import"})
 ```
 
@@ -332,15 +339,15 @@ transaction:
 | `PublishKinds` | one `INSERT … ON CONFLICT (kind) DO UPDATE` of every kind the registry registers | the same |
 | A node's row | at start, its `INSERT`; each heartbeat, the drain request's `SELECT` until the node drains, and the row's `UPDATE`, or an `INSERT` when the row is gone; with a `Scheduler` that leads, the prune's `DELETE` of up to 1,000 other nodes' rows past `SchedulerConfig.NodeRetention`, repeated while a batch comes back full; at stop, one `UPDATE` | the same |
 
-Every other write commits on its own, one statement each: the upsert's insert or update, the update of a tick
-whose buckets all collided, the reconcile's inserts, `PublishKinds`, and the node's writes. Each write to
-`job_periodics` stamps `updated_at` with the call's now, and a new definition's `created_at`
-too; its history starts as the column's default, `[]`. On PostgreSQL, with no clock on the context, a tick,
-an upsert, a reconcile that finds a slug missing, `ResumePeriodic`, `TriggerPeriodic`, `SkipMissedFires`, `PublishKinds`, a
-node's start and its prune first read the database's `now()` once, `SELECT now()`, and compute from it; the
-other controls and a node's heartbeat and stop stamp `now()` in their own statements. The catalog's and the registry's times are UTC. The reads name their columns, so on a database whose schema is
-older than the binary they fail naming the column it lacks; a `Scheduler` already refuses to start on one
-(`ErrSchemaOutdated`). `TestSchedulerStatementCounts` and `TestNodeRegistryStatementCounts` pin these
+Every other write commits on its own, one statement each: the upsert's insert or update, the update of a tick whose
+buckets all collided, the reconcile's inserts, `PublishKinds`, and the node's writes. Each write to `job_periodics`
+stamps `updated_at` with the call's now, and a new definition's `created_at` too; its history starts as the column's
+default, `[]`. On PostgreSQL, with no clock on the context, a tick, an upsert, a reconcile that finds a slug missing,
+`ResumePeriodic`, `TriggerPeriodic`, `SkipMissedFires`, `PublishKinds`, a node's start and its prune first read the
+database's `now()` once, `SELECT now()`, and compute from it; the other controls and a node's heartbeat and stop stamp
+`now()` in their own statements. The catalog's and the registry's times are UTC. The reads name their columns, so on a
+database whose schema is older than the binary they fail naming the column it lacks; a `Scheduler` already refuses to
+start on one (`ErrSchemaOutdated`). `TestSchedulerStatementCounts` and `TestNodeRegistryStatementCounts` pin these
 statements on both dialects.
 
 ## What the election runs
@@ -443,18 +450,16 @@ for instance). None opens a transaction of its own, and none writes:
 | `QueueDepths` | the ready and scheduled-ahead counts by queue, the running and paused counts by queue and state, and the oldest ready job of each queue with one | 3 + 1 a ready queue | the same |
 | `Overview`, `CountActiveByKind`, `CountActiveJobs`, `CountRuns` | one grouped count, or one count | 1 | 1 |
 
-Every statement on `jobs` leaves soft-deleted jobs out, but `QueryJobs` and `CountJobs` with
-`JobQuery.Deleted`, which read those alone; the reads of `job_runs`
-alone (`ListRuns`, `SlowRuns`, `CountRuns`) count and list a soft-deleted job's runs, as they always have. A
-primary-key lookup is `LIMIT 1`. A page's limit, and a count's cap, is bound on PostgreSQL and written into
-the text on SQLite: PostgreSQL caches the plan of a prepared statement, and it plans a bound
-limit differently from one in the text, which on a small table made a page of a parent's children three times
-slower. The reads name their columns (`SlowRuns`, `ListRuns` and `GetJob`'s run every column of `job_runs`,
-where they once selected `*`), so on a database whose schema is older than the binary they fail naming the
-column it lacks. A JSON column reads as the bytes stored, and a NULL one as nothing. On PostgreSQL, with no
-clock on the context, `Progress`, `ListRunning`, `QueueDepths` and a `SlowRuns` with no `Since` first read the
-database's `now()`, one `SELECT now()`, which their ages and flags are measured against.
-`TestJobReadStatementCounts` pins these statements on both dialects.
+Every statement on `jobs` leaves soft-deleted jobs out, but `QueryJobs` and `CountJobs` with `JobQuery.Deleted`, which
+read those alone; the reads of `job_runs` alone (`ListRuns`, `SlowRuns`, `CountRuns`) count and list a soft-deleted
+job's runs too. A primary-key lookup is `LIMIT 1`. A page's limit, and a count's cap, is bound on PostgreSQL and
+written into the text on SQLite: PostgreSQL caches the plan of a prepared statement, and it plans a bound limit
+differently from one in the text, which on a small table made a page of a parent's children three times slower. The
+reads name their columns (`SlowRuns`, `ListRuns` and `GetJob`'s run every column of `job_runs`), so on a database
+whose schema is older than the binary they fail naming the column it lacks. A JSON column reads as the bytes stored,
+and a NULL one as nothing. On PostgreSQL, with no clock on the context, `Progress`, `ListRunning`, `QueueDepths` and a
+`SlowRuns` with no `Since` first read the database's `now()`, one `SELECT now()`, which their ages and flags are
+measured against. `TestJobReadStatementCounts` pins these statements on both dialects.
 
 ## What the run and stats reads run
 
@@ -477,19 +482,18 @@ are given, a pool or your transaction, in the same way: none opens a transaction
 | `ListNodes`, `ListNodeStarts` | one page of `job_nodes`; `ListNodes` with the lease's holder from `job_leaders` as a scalar subquery | 1 | 1 |
 | `ListLimiters` | the buckets; one grouped sum of their live holds; each held resource's soonest expiry, `LIMIT 1` | 2 + 1 a held resource | the same |
 
-A stats read whose raw parts would exceed its `MaxRawSpan` first probes for the first activity in them, two
-statements more. The progress read, the raw aggregate and those probes are the rollup's own, and run on the
-same executor. Every statement on `jobs` leaves soft-deleted jobs out but one: the read of each failed
-job's final attempt behind `RecentFailures`, whose ids come from its page, which already left them out, so a
-job deleted between the two reads still gets its error. A page's limit is bound on PostgreSQL and written into
-the text on SQLite; the feed's scan limit is bound on both. `ListAudit`'s direction is one of two literals,
-chosen by the `Order` it accepted. The reads name their columns (`ListAudit`, `ListNodes` and `ListRunLogs`
-once selected `*`), so on a database whose schema is older than the binary they fail naming the column it
-lacks, and read a JSON column (an entry's details, a node's runners and kinds, a line's attributes) as the
-bytes stored. On PostgreSQL, with no clock on the context, `ListRunFinishes`, `SampleQueueHealth`,
-`ListNodes`, `ListLimiters` and a `QueueDepthHistory` with no `To` first read the database's `now()`, one
-`SELECT now()`; `ListNodeStarts` with no `Until` compares with `now()` in its statement.
-`TestRunStatsReadStatementCounts` pins these statements on both dialects.
+A stats read whose raw parts would exceed its `MaxRawSpan` first probes for the first activity in them, two statements
+more. The progress read, the raw aggregate and those probes are the rollup's own, and run on the same executor. Every
+statement on `jobs` leaves soft-deleted jobs out but one: the read of each failed job's final attempt behind
+`RecentFailures`, whose ids come from its page, which already left them out, so a job deleted between the two reads
+still gets its error. A page's limit is bound on PostgreSQL and written into the text on SQLite; the feed's scan limit
+is bound on both. `ListAudit`'s direction is one of two literals, chosen by the `Order` it accepted. The reads name
+their columns, so on a database whose schema is older than the binary they fail naming the column it lacks, and read a
+JSON column (an entry's details, a node's runners and kinds, a line's attributes) as the bytes stored. On PostgreSQL,
+with no clock on the context, `ListRunFinishes`, `SampleQueueHealth`, `ListNodes`, `ListLimiters` and a
+`QueueDepthHistory` with no `To` first read the database's `now()`, one `SELECT now()`; `ListNodeStarts` with no
+`Until` compares with `now()` in its statement. `TestRunStatsReadStatementCounts` pins these statements on both
+dialects.
 
 ## What the controls run
 
@@ -601,11 +605,10 @@ database, and no generated query layer. The reasons are the job queue's own:
 - **Two dialects, one implementation.** PostgreSQL and SQLite share every statement except where they really
   differ (the claim, and a data-modifying `WITH` that SQLite lacks), and those differences are visible
   branches in one place rather than two generated packages.
-- **Measured.** On the claim, run stub and finalize, plain SQL on the executor sent exactly the statements the
-  query builder before it sent, took a claim of 32 jobs on PostgreSQL from about 2.5 ms to 1.1–1.3 ms per
-  call, and cut allocations per job by half to two thirds; drain throughput, which the database bounds, showed
-  no significant change. sqlc, the generated layer measured beside it, binds a list on PostgreSQL only as an
-  array, and an array cost the claim its index (below).
+- **Measured.** Against a query builder sending the same statements, plain SQL cut allocations per job by about
+  42 % and bytes by about 64 % on PostgreSQL; drain throughput, which the database bounds, did not drop
+  ([BENCHMARKS](BENCHMARKS.md#the-claim-and-finalize-path-as-plain-sql)). A generated layer such as sqlc binds a
+  list on PostgreSQL only as an array, and an array cost the claim its index (below).
 
 The rules every statement follows:
 
@@ -678,18 +681,16 @@ finished sort. Without retention, or with a window much longer than your habit o
 down as deletes pile up at the recent end. Run retention, which removes deleted jobs with the rest, or purge
 the jobs you mean to be rid of rather than deleting them.
 
-`QueryJobs` and `CountJobs` with `JobQuery.Deleted` read the deleted jobs, off `idx_jobs_deleted_at`. Each
-page sorts every deleted job the filter matches, so it costs what the deleted jobs do, however many live ones
-there are: on PostgreSQL with 400,000 jobs, 3 to 4 ms with the oldest 4,000 deleted, where a walk of the
-primary key took 46 to 116 ms, and 26 to 36 ms with 100,000 deleted. On SQLite the finished sort of deleted jobs walks
-`jobs_finished`. The
-other statements that reach them do so on purpose:
-the lookup of who holds a unique key, the stats history (a run of a soft-deleted job still happened), seeding a run's history, the read of
-each failed job's final attempt behind `RecentFailures` (its ids come from a page that already left
-soft-deleted jobs out), and retention: its batches select soft-deleted finished jobs too and delete them hard,
-so their runs don't orphan, and `RetentionStatus` counts them as due. A row you soft-delete with an `UPDATE`
-of your own is treated the same, whatever its state, but it keeps its unique keys, retention never takes it
-unless it finished, and `RestoreJob` returns it in the state it held.
+`QueryJobs` and `CountJobs` with `JobQuery.Deleted` read the deleted jobs, off `idx_jobs_deleted_at`. Each page sorts
+every deleted job the filter matches, so it costs what the deleted jobs do, however many live ones there are: on
+PostgreSQL with 400,000 jobs, 3 to 4 ms with the oldest 4,000 deleted, where a walk of the primary key took 46 to 116
+ms, and 26 to 36 ms with 100,000 deleted. On SQLite the finished sort of deleted jobs walks `jobs_finished`. The other
+statements that reach them do so on purpose: the lookup of who holds a unique key, the stats history (a run of a
+soft-deleted job still happened), seeding a run's history, the read of each failed job's final attempt behind
+`RecentFailures` (its ids come from a page that already left soft-deleted jobs out), and retention: its batches select
+soft-deleted finished jobs too and delete them hard, so their runs don't orphan, and `RetentionStatus` counts them as
+due. A row you soft-delete with an `UPDATE` of your own is treated the same, whatever its state, but it keeps its
+unique keys, retention never takes it unless it finished, and `RestoreJob` returns it in the state it held.
 
 Nothing adds `deleted_at IS NULL` to a statement by itself, so every SQL string in the core that names the
 `jobs` table is listed, with its decision, in `TestSoftDeleteInventory`
@@ -725,27 +726,26 @@ entry says why it reaches soft-deleted jobs. A new statement fails that test unt
   no clock on the context. A direct call keeps the time it passes, so a test that sweeps "as of" a time still
   does. The stub, the renewal and the finalize then return what they stored, so the events and
   `LeaseRenewal` report the rows' times; an attempt's duration is measured on the runner's monotonic clock.
-- **Every time is stored in UTC.** On SQLite only a single zone makes text order agree with time order, so the
-  core converts each time it binds, whatever zone the clock or the caller gave it in, and a time reads back in
-  UTC. An earlier release stored `jobs`, `job_periodics` and the limiter tables in the clock's zone;
-  `NormalizeRunTimestamps` rewrites those, and any time a host's SQL wrote in another format, in every runtime
-  table. `Migrate` runs it, and so does the first `Runner`, `Scheduler`, `Sweep` or `DeleteFinishedJobs` a
-  process runs on a database handle, so an upgrade needs no step of its own: on SQLite nothing is claimed, fired, reclaimed or
-  pruned by them until it has succeeded. It runs once per process and handle; a failure is logged and retried,
-  by a `Runner` as a failed poll and by a `Scheduler` up to 30 seconds apart. It writes in batches of 500 rows, so
-  another process that holds SQLite's write lock past `busy_timeout` fails it with `SQLITE_BUSY`: `Migrate` returns
-  that, and running it again goes on from the batch it reached. **Stop the older binary first.** One that keeps
-  running misreads the rewritten times, and can reclaim a lease that is live, and writes more in its own zone,
-  which stay until a process starts next. The reads called on their own rewrite nothing: a
-  host that runs only those calls `NormalizeRunTimestamps` first. A process remembers a `*sql.DB` it has converted,
-  and an adapter of your own by its value, so reuse one adapter rather than building one per call: a new one is read
-  through again. Of the CLI's commands, `serve`, `migrate`, `prune`
-  and `stats rebuild` rewrite the times, and `doctor` only when it has a schema to migrate. `job_schema_migrations`
-  records when each schema file was applied from the process's clock: it is the schema's bookkeeping, which
-  nothing compares with a job's times. A captured run-log line keeps the time the worker logged it, from the
-  worker's process. A cron that names no zone is evaluated in the zone of the scheduler's clock, not the stored
-  time's, on both dialects: with a clock attached to the context (`clock.WithClock`), that is the attached clock's
-  zone, on every fire as on the schedule's creation.
+- **Every time is stored in UTC.** On SQLite only a single zone makes text order agree with time order, so the core
+  converts each time it binds, whatever zone the clock or the caller gave it in, and a time reads back in UTC. An
+  earlier release stored `jobs`, `job_periodics` and the limiter tables in the clock's zone; `NormalizeRunTimestamps`
+  rewrites those, and any time a host's SQL wrote in another format, in every runtime table. `Migrate` runs it, and so
+  does the first `Runner`, `Scheduler`, `Sweep` or `DeleteFinishedJobs` a process runs on a database handle, so an
+  upgrade needs no step of its own: on SQLite nothing is claimed, fired, reclaimed or pruned by them until it has
+  succeeded. It runs once per process and handle; a failure is logged and retried, by a `Runner` as a failed poll and
+  by a `Scheduler` up to 30 seconds apart. It writes in batches of 500 rows, so another process that holds SQLite's
+  write lock past `busy_timeout` fails it with `SQLITE_BUSY`: `Migrate` returns that, and running it again goes on
+  from the batch it reached. **Stop the older binary first.** One that keeps running misreads the rewritten times, and
+  can reclaim a lease that is live, and writes more in its own zone, which stay until a process starts next. The reads
+  called on their own rewrite nothing: a host that runs only those calls `NormalizeRunTimestamps` first. A process
+  remembers a `*sql.DB` it has converted, and an adapter of your own by its value, so reuse one adapter rather than
+  building one per call: a new one is read through again. Of the CLI's commands, `serve`, `migrate`, `prune` and
+  `stats rebuild` rewrite the times, and `doctor` only when it has a schema to migrate. `job_schema_migrations`
+  records when each schema file was applied from the process's clock: it is the schema's bookkeeping, which nothing
+  compares with a job's times. A captured run-log line keeps the time the worker logged it, from the worker's process.
+  A cron that names no zone is evaluated in the zone of the scheduler's clock, not the stored time's, on both
+  dialects: with a clock attached to the context (`clock.WithClock`), that is the attached clock's zone, on every fire
+  as on the schedule's creation.
 - **The stored text on SQLite** is `2006-01-02 15:04:05.999999999+00:00`: the format its driver
   (`github.com/glebarez/go-sqlite`) has always written. Trailing zeros of the fraction are dropped and a whole
   second has none, which keeps the text in time order: `+` sorts before `.` and before any digit. The core
@@ -935,9 +935,10 @@ verify, not a behavior change hidden in a rewrite:
   - **soft delete:** a statement that names the `jobs` table spells `deleted_at IS NULL`, or reaches
     soft-deleted jobs on purpose. List each new statement in `TestSoftDeleteInventory`
     ([Soft delete](#soft-delete));
-  - **timestamps:** a write states every time it stamps, `updated_at` included, and keeps each value's source
-    and zone: now through `dbClock`, so PostgreSQL's `now()` decides unless the context carries a clock, and
-    SQLite binds the call's clock; always in UTC ([Time](#time)). A time a pass computes in Go is read once (`dbClock.read`, `pinNow`);
+  - **timestamps:** a write states every time it stamps, `updated_at` included, and keeps each value's source and
+    zone: now through `dbClock`, so PostgreSQL's `now()` decides unless the context carries a clock, and SQLite binds
+    the call's clock; always in UTC ([Time](#time)). A time a pass computes in Go is read once (`dbClock.read`,
+    `pinNow`);
   - **defaults:** an `INSERT` that relies on a column default leaves the column out;
   - **row limits:** a read of one row writes `LIMIT 1`, and an `ORDER BY` when which row matters;
   - **lists:** one placeholder per element, the rule above;
@@ -976,8 +977,8 @@ internal/core/migrations/
 `0002_leader_election.sql` adds `job_leaders`, the lease the Schedulers elect their leader through
 ([What the election runs](#what-the-election-runs)). `0003_periodic_policies.sql` adds three columns to
 `job_periodics`, a schedule's overlap and catch-up policies (`overlap_policy`, `catch_up_policy`,
-`max_catch_up`), each `NOT NULL` with a default that is the behavior before it existed. What the files build is held to the expected catalogs
-generated from them (below).
+`max_catch_up`), each `NOT NULL` with a default that keeps an existing schedule firing as it did. What the files
+build is held to the expected catalogs generated from them (below).
 
 **The rules for a schema file:**
 
@@ -1012,7 +1013,7 @@ database, its schema only adds to this release's, and an older binary that runs 
 a rolling deploy must keep starting.
 
 **What stays declarative.** Indexes stay in `IndexSet` and storage parameters in `StorageParameterSet`,
-applied after the files as before. The index step compares each definition with the catalog, reports or
+applied after the files. The index step compares each definition with the catalog, reports or
 repairs drift, and can build with `CREATE INDEX CONCURRENTLY`, which can't run inside a transaction; a copy
 of an index in a schema file would be a second definition to drift from the first. Storage parameters are
 set only when they differ, so a `Migrate` doesn't queue behind autovacuum, and they land after the tables
@@ -1077,20 +1078,20 @@ command that migrates on every run never waits on a long-running process writing
 the third step reads every table through to find nothing to rewrite, so its cost grows with the database:
 around a third of a second for 100,000 jobs on a busy laptop.
 
-**Cancelling it.** `Migrate` gives up when its context ends, also while it waits for the migration lock, and
-keeps the steps it committed; the next `Migrate` with the same options carries on from them. On PostgreSQL the
-statement in flight is cancelled, except the concurrent build of a correctness index, which finishes: cut short,
-it would leave an invalid unique index that `Migrate` doesn't replace on its own. That build waits for the
-transactions already open in the database, so a long one delays the stop; a log line names the index, and ending
-that transaction lets it finish. `Migrate` then returns the cancellation, and starts no other build. On SQLite the statement in
-flight finishes and the next one doesn't start, because cancelling a statement can close its connection, and an
-in-memory database goes with it.
+**Cancelling it.** `Migrate` gives up when its context ends, also while it waits for the migration lock, and keeps the
+steps it committed; the next `Migrate` with the same options carries on from them. On PostgreSQL the statement in
+flight is cancelled, except the concurrent build of a correctness index, which finishes: cut short, it would leave an
+invalid unique index that `Migrate` doesn't replace on its own. That build waits for the transactions already open in
+the database, so a long one delays the stop; a log line names the index, and ending that transaction lets it finish.
+`Migrate` then returns the cancellation, and starts no other build. On SQLite the statement in flight finishes and the
+next one doesn't start, because cancelling a statement can close its connection, and an in-memory database goes with
+it.
 
 ## A database without a version table
 
-`Migrate` returns `ErrSchemaUnversioned` when it finds any of the runtime's tables but no
-`job_schema_migrations`, or an empty one: it can't tell which files the database already holds. Nothing has changed. What to do
-depends on who owns the schema:
+`Migrate` returns `ErrSchemaUnversioned` when it finds any of the runtime's tables but no `job_schema_migrations`, or
+an empty one: it can't tell which files the database already holds. Nothing has changed. What to do depends on who
+owns the schema:
 
 - **`Migrate` owns it.** v0.43 or an older release migrated the database last, before the version table
   existed. Open it once with v0.47.0, which compares the tables, adds what they lack and records the files they
@@ -1150,13 +1151,13 @@ queue names and schedule slugs. Nor is `job_leaders.holder`: it holds a node's i
 and nothing joins it to another table. When `jobs.id`, `job_runs.id`, `job_runs.job_id` and
 `job_run_finishes.run_id` are all `uuid`, `Migrate`'s gap check and `SchemaDiff` add a missing column that holds
 a job's or a run's id as `uuid` too. One behavior differs on `uuid`: a read by a malformed id (`flywheel jobs
-show not-an-id`) fails with the database's error instead of reporting the job not found.
+inspect not-an-id`) fails with the database's error instead of reporting the job not found.
 
 There is no option to accept an incompatible difference. Each one changes how the runtime behaves: a filter
 that fails, times that sort wrong, a number that overflows, an insert that fails. The fix is the host's own
 DDL, and [the runbook](RUNBOOK.md#symptom-migrate-refuses-an-incompatible-schema) gives it for each type.
 
-**Inspecting without migrating.** `InspectSchema` reports the missing tables and columns, as it always has,
+**Inspecting without migrating.** `InspectSchema` reports the missing tables and columns,
 from the same catalog query and the last expected catalog. `InspectSchemaWithOptions` with `Strict` also
 reports each type, default, nullability and primary-key difference, with `Compatible` set by the table
 above. Neither needs `job_schema_migrations`, so both serve a host-owned schema too. The startup check a

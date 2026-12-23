@@ -17,10 +17,10 @@ names *what kind of operation is speaking*.
   sweep, and the sentinels a job's own lifecycle raises (`ErrAlreadyEnqueued`, `ErrUnknownKind`,
   `ErrMissingKind`, `ErrSQLiteConcurrency`, the runner/scheduler config-validation errors, the
   worker-panic error).
-- **`flywheel:`** is everything out of band of that path — the library and schema operations a host runs
-  around the queue rather than through it: `Migrate` / `InstallIndexes` / `InstallStorageParameters`,
-  the audit and health reads, `SeedRun`, `Replay*`, retention, the limiter's own construction and
-  database sweep, driver and pragma construction, and the library-level sentinels (`ErrValidation`,
+- **`flywheel:`** is everything out of band of that path — the library and schema operations a host runs around the
+  queue rather than through it, and a `Node`'s own lifecycle and registry: `Migrate` / `InstallIndexes` /
+  `InstallStorageParameters`, the audit and health reads, `SeedRun`, `Replay*`, retention, the limiter's own
+  construction and database sweep, driver and pragma construction, and the library-level sentinels (`ErrValidation`,
   `ErrUnsupportedDialect`, `ErrIndexDrift`, `ErrSQLitePragma`, `ErrFollowUpLimit`, `ErrBarrierTooWide`).
 
 The dividing line is the operation, not the file: a file that does both (`internal/core/errors.go`,
@@ -278,7 +278,7 @@ write each one to run under any of them:
   live table longer than it must fails the pull request that adds it.
 
 Each schema file has an expected catalog beside it, `internal/core/catalogs/<dialect>/NNNN_slug.json`: what
-the database's catalog reads back once the files up to that one are applied, which `InspectSchema`, the
+the database's catalog reads back once the files up to that one are applied, which `InspectSchema` and the
 startup check compare a database with. Generate the new file's on both dialects, never by hand:
 
 ```bash
@@ -306,7 +306,7 @@ column.
 
 ## Verifying cohesion
 
-Cohesion is a property you prove, not eyeball. It has three layers.
+Three checks prove that the docs, the godoc and the code agree.
 
 **The fast, doc-focused gate — `scripts/cohesion-check.sh`.** Run it from anywhere; it resolves every
 relative link and `#anchor` in the READMEs, `CLAUDE.md` and every page under `docs/` (there is no one-liner
@@ -330,6 +330,7 @@ COHESION_SKIP_LINT=1 ./scripts/cohesion-check.sh   # skip the slow golangci-lint
 exist, the README's table to the guides, and every marked Go block to code that compiles. A block after a
 `<!-- snippet:NAME -->` line equals the region between `// snippet:NAME` and `// end snippet` in the page's
 test file: `runbook_test.go` for the runbook, `guide_some_page_test.go` for `docs/guides/some-page.md`.
+`upgrading_test.go` and `database_test.go` do the same for the upgrade guide and `DATABASE.md`.
 `internal/core/docs_counts_test.go` holds the schema guide's tables and indexes to the code, and
 `cmd/flywheel/config_test.go` loads every `yaml` block in the docs.
 
