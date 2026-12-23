@@ -179,26 +179,7 @@ func auditDest(r *jobAuditRow) []any {
 // queryAuditRows runs query, a statement selecting auditColumns, on ex and
 // returns every row it reads.
 func queryAuditRows(ctx context.Context, ex Executor, query string, args []any) ([]jobAuditRow, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var (
-		out []jobAuditRow
-		row jobAuditRow
-	)
-	dest := auditDest(&row)
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	return queryAll(ctx, ex, auditDest, query, args...)
 }
 
 // validateListAudit refuses p's malformed fields, returning the order it reads

@@ -377,27 +377,20 @@ func readKeyHolders(ctx context.Context, ex Executor, keys, activeKeys []string)
 	if !ok {
 		return h, nil
 	}
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return keyHolders{}, err
-	}
-	defer func() { _ = rows.Close() }()
 	keySet, activeSet := keySetOf(keys), keySetOf(activeKeys)
 	live := nonTerminalStateStrings()
-	for rows.Next() {
-		var id, state string
-		var uk, uak *string
-		if err := rows.Scan(&id, &uk, &uak, &state); err != nil {
-			return keyHolders{}, err
-		}
+	var (
+		id, state string
+		uk, uak   *string
+	)
+	if err := scanEach(ctx, ex, []any{&id, &uk, &uak, &state}, func() {
 		if uk != nil && keySet[*uk] {
 			h.byKey[*uk] = id
 		}
 		if uak != nil && activeSet[*uak] && slices.Contains(live, state) {
 			h.byActiveKey[*uak] = id
 		}
-	}
-	if err := rows.Err(); err != nil {
+	}, query, args...); err != nil {
 		return keyHolders{}, err
 	}
 	return h, nil

@@ -301,7 +301,7 @@ type bulkCandidate struct {
 }
 
 // bulkReadSelect is what a batch reads of each job, in the order
-// scanBulkCandidates scans it: what it classifies by and what the writes and
+// bulkCandidateDest scans it: what it classifies by and what the writes and
 // their entries need, never the args.
 const bulkReadSelect = "jobs.id, jobs.state, jobs.kind, jobs.parent_job_id, jobs.unique_key, " +
 	"jobs.unique_active_key, jobs.scheduled_at, jobs.attempt"
@@ -313,29 +313,15 @@ func bulkFlagsSelect(outer string) string {
 	return activeKeyHeld(outer) + " AS held, " + cancelledAttemptStillRuns(outer) + " AS attempt_runs"
 }
 
-// scanBulkCandidates reads rows selected as bulkReadSelect, followed by the two
-// flags when flags is set.
-func scanBulkCandidates(rows Rows, flags bool) ([]bulkCandidate, error) {
-	defer func() { _ = rows.Close() }()
-	var (
-		out []bulkCandidate
-		c   bulkCandidate
-	)
-	dest := []any{&c.ID, &c.State, &c.Kind, &c.ParentJobID, &c.UniqueKey, &c.UniqueActiveKey, &c.ScheduledAt, &c.Attempt}
-	if flags {
-		dest = append(dest, &c.Held, &c.AttemptRuns)
-	}
-	for rows.Next() {
-		c = bulkCandidate{}
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+// bulkCandidateDest returns where a row selected as bulkReadSelect scans to.
+func bulkCandidateDest(c *bulkCandidate) []any {
+	return []any{&c.ID, &c.State, &c.Kind, &c.ParentJobID, &c.UniqueKey, &c.UniqueActiveKey, &c.ScheduledAt, &c.Attempt}
+}
+
+// bulkFlaggedDest is bulkCandidateDest for a row whose columns are followed by
+// bulkFlagsSelect's.
+func bulkFlaggedDest(c *bulkCandidate) []any {
+	return append(bulkCandidateDest(c), &c.Held, &c.AttemptRuns)
 }
 
 // bulkBatch is one batch the walk read.
@@ -501,14 +487,12 @@ func (r *bulkRun) readBatch(ctx context.Context, ex Executor, limit int, flags b
 	}
 	q := "SELECT " + bulkReadSelect + " FROM jobs WHERE " + strings.Join(conds, " AND ") +
 		" AND jobs.deleted_at IS NULL ORDER BY jobs.id " + limitSQL(&a, r.dialect, limit)
+	dest := bulkCandidateDest
 	if flags {
 		q = "SELECT batch.*, " + bulkFlagsSelect("batch") + " FROM (" + q + ") AS batch ORDER BY batch.id"
+		dest = bulkFlaggedDest
 	}
-	read, err := ex.Query(ctx, q, a.vals...)
-	if err != nil {
-		return bulkBatch{}, fmt.Errorf("read a batch: %w", err)
-	}
-	rows, err := scanBulkCandidates(read, flags)
+	rows, err := queryAll(ctx, ex, dest, q, a.vals...)
 	if err != nil {
 		return bulkBatch{}, fmt.Errorf("read a batch: %w", err)
 	}
@@ -544,12 +528,9 @@ func (r *bulkRun) probe(ctx context.Context, ex Executor) (bool, error) {
 	for after := r.cursor; ; {
 		var a sqlArgs
 		conds := append(r.selectionConds(&a, nil), "jobs.id > "+a.bind(after))
-		rows, err := ex.Query(ctx, "SELECT jobs.id, jobs.unique_key FROM jobs WHERE "+strings.Join(conds, " AND ")+
-			" AND jobs.deleted_at IS NULL ORDER BY jobs.id "+limitSQL(&a, r.dialect, r.batchSize), a.vals...)
-		if err != nil {
-			return false, fmt.Errorf("probe past MaxJobs: %w", err)
-		}
-		read, err := scanProbe(rows)
+		read, err := queryAll(ctx, ex, func(c *bulkCandidate) []any { return []any{&c.ID, &c.UniqueKey} },
+			"SELECT jobs.id, jobs.unique_key FROM jobs WHERE "+strings.Join(conds, " AND ")+
+				" AND jobs.deleted_at IS NULL ORDER BY jobs.id "+limitSQL(&a, r.dialect, r.batchSize), a.vals...)
 		if err != nil {
 			return false, fmt.Errorf("probe past MaxJobs: %w", err)
 		}
@@ -563,27 +544,6 @@ func (r *bulkRun) probe(ctx context.Context, ex Executor) (bool, error) {
 		}
 		after = read[len(read)-1].ID
 	}
-}
-
-// scanProbe reads a probe's rows: each job's id and unique key.
-func scanProbe(rows Rows) ([]bulkCandidate, error) {
-	defer func() { _ = rows.Close() }()
-	var (
-		out []bulkCandidate
-		c   bulkCandidate
-	)
-	dest := []any{&c.ID, &c.UniqueKey}
-	for rows.Next() {
-		c = bulkCandidate{}
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
 }
 
 // selectionConds writes the conditions that narrow a statement on jobs to the
@@ -866,9 +826,10 @@ func (r *bulkRun) dueAt(i int) time.Time {
 // BY; SQLite serializes writers), with a forced retry's key and running-attempt
 // flags read under the lock.
 func (r *bulkRun) lockCandidates(ctx context.Context, ex Executor, ids []string) ([]bulkCandidate, error) {
-	cols := bulkReadSelect
+	cols, dest := bulkReadSelect, bulkCandidateDest
 	if r.forced() {
 		cols += ", " + bulkFlagsSelect("jobs")
+		dest = bulkFlaggedDest
 	}
 	var a sqlArgs
 	q := "SELECT " + cols + " FROM jobs WHERE " + strings.Join(r.candidateConds(&a, ids), " AND ") +
@@ -876,11 +837,7 @@ func (r *bulkRun) lockCandidates(ctx context.Context, ex Executor, ids []string)
 	if r.dialect == DialectPostgres {
 		q += " FOR UPDATE"
 	}
-	rows, err := ex.Query(ctx, q, a.vals...)
-	if err != nil {
-		return nil, fmt.Errorf("lock a batch: %w", err)
-	}
-	locked, err := scanBulkCandidates(rows, r.forced())
+	locked, err := queryAll(ctx, ex, dest, q, a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("lock a batch: %w", err)
 	}
@@ -1069,32 +1026,14 @@ func (r *bulkRun) readSample(ctx context.Context, ex Executor) ([]JobView, error
 		return nil, nil
 	}
 	var a sqlArgs
-	rows, err := ex.Query(ctx, "SELECT "+jobViewSelect+" FROM jobs WHERE id IN "+a.bindList(r.sample)+
+	rows, err := queryJobRows(ctx, ex, "SELECT "+jobViewSelect+" FROM jobs WHERE id IN "+a.bindList(r.sample)+
 		" AND deleted_at IS NULL ORDER BY id DESC", a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("read the sample: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-	var (
-		views []JobView
-		row   jobRow
-	)
-	dest := jobViewDest(&row)
-	for rows.Next() {
-		row = jobRow{}
-		if err := rows.Scan(dest...); err != nil {
-			return nil, fmt.Errorf("read the sample: %w", err)
-		}
-		views = append(views, jobViewFromRow(row))
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read the sample: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("read the sample: %w", err)
-	}
-	if views == nil {
-		views = []JobView{}
+	views := make([]JobView, len(rows))
+	for i := range rows {
+		views[i] = jobViewFromRow(rows[i])
 	}
 	return views, nil
 }

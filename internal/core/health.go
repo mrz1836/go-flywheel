@@ -118,12 +118,18 @@ func SampleQueueHealthWithOptions(ctx context.Context, db Executor, opts QueueHe
 	// Counts by state, succeeded aside, soft-deleted jobs left out. The running
 	// count doubles as InFlight, so no separate query is needed.
 	var a sqlArgs
-	rows, err := ex.Query(ctx, "SELECT state, count(*) AS n FROM jobs WHERE state IN "+a.bindList(queueHealthStates())+
-		queueScopeSQL(&a, opts.Queues)+" AND deleted_at IS NULL GROUP BY state", a.vals...)
-	if err != nil {
-		return QueueHealth{}, fmt.Errorf("flywheel: queue health counts: %w", err)
-	}
-	if err := scanStateCounts(rows, &qh); err != nil {
+	var (
+		state string
+		n     int64
+	)
+	query := "SELECT state, count(*) AS n FROM jobs WHERE state IN " + a.bindList(queueHealthStates()) +
+		queueScopeSQL(&a, opts.Queues) + " AND deleted_at IS NULL GROUP BY state"
+	if err := scanEach(ctx, ex, []any{&state, &n}, func() {
+		qh.CountsByState[state] = n
+		if state == string(StateRunning) {
+			qh.InFlight = n
+		}
+	}, query, a.vals...); err != nil {
 		return QueueHealth{}, fmt.Errorf("flywheel: queue health counts: %w", err)
 	}
 
@@ -171,30 +177,6 @@ func queueScopeSQL(a *sqlArgs, queues []string) string {
 		return ""
 	}
 	return " AND queue IN " + a.bindList(queues)
-}
-
-// scanStateCounts reads a (state, count) row per state into qh's
-// CountsByState, and the running count into InFlight.
-func scanStateCounts(rows Rows, qh *QueueHealth) error {
-	defer func() { _ = rows.Close() }()
-	var (
-		state string
-		n     int64
-	)
-	dest := []any{&state, &n}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return err
-		}
-		qh.CountsByState[state] = n
-		if state == string(StateRunning) {
-			qh.InFlight = n
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	return rows.Close()
 }
 
 // queueHealthStates is every job state SampleQueueHealth counts: all of them but
@@ -325,49 +307,15 @@ const finalAttemptErrorsSQL = `SELECT r.job_id, r.attempt, r.error_class, r.erro
 // queryFailedJobs runs query, a page of failed jobs selecting id, kind, queue,
 // attempt and finalized_at, on ex and returns its rows.
 func queryFailedJobs(ctx context.Context, ex Executor, query string, args []any) ([]jobRow, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var (
-		out []jobRow
-		row jobRow
-	)
-	dest := []any{&row.ID, &row.Kind, &row.Queue, &row.Attempt, &row.FinalizedAt}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	return queryAll(ctx, ex, func(r *jobRow) []any {
+		return []any{&r.ID, &r.Kind, &r.Queue, &r.Attempt, &r.FinalizedAt}
+	}, query, args...)
 }
 
 // queryFailureRuns runs query, a read of final attempts' errors selecting
 // job_id, attempt, error_class and error_message, on ex and returns its rows.
 func queryFailureRuns(ctx context.Context, ex Executor, query string, args []any) ([]failureRun, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var (
-		out []failureRun
-		run failureRun
-	)
-	dest := []any{&run.JobID, &run.Attempt, &run.ErrorClass, &run.ErrorMessage}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out = append(out, run)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	return queryAll(ctx, ex, func(r *failureRun) []any {
+		return []any{&r.JobID, &r.Attempt, &r.ErrorClass, &r.ErrorMessage}
+	}, query, args...)
 }

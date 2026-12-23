@@ -159,9 +159,9 @@ func ListNodes(ctx context.Context, db Executor, p ListNodesParams) ([]NodeInfo,
 	query += " ORDER BY CASE WHEN stopped_at IS NULL THEN 0 ELSE 1 END, started_at DESC, id DESC " +
 		limitSQL(&a, dialectOf(ex), limit)
 	var leader *string
-	rows, err := scanNodeRows(ctx, ex, query, a.vals, func(r *jobNodeRow) []any {
+	rows, err := queryAll(ctx, ex, func(r *jobNodeRow) []any {
 		return append(jobNodeDest(r), &leader)
-	})
+	}, query, a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: ListNodes: %w", err)
 	}
@@ -200,35 +200,6 @@ func jobNodeDest(r *jobNodeRow) []any {
 		&r.ID, &r.ExecutorID, &r.Host, &r.Version, &r.CommitHash, &r.StartedAt, &r.HeartbeatAt, &r.StoppedAt,
 		&r.Scheduler, &r.Draining, &r.DrainRequestedAt, (*[]byte)(&r.Runners), (*[]byte)(&r.Kinds),
 	}
-}
-
-// scanNodeRows runs query on ex and scans every row it reads into a jobNodeRow
-// through the destinations dest returns for it, built once for the read:
-// jobNodeDest for a statement selecting jobNodeColumns, nodeStartDest for one
-// selecting nodeStartColumns.
-func scanNodeRows(
-	ctx context.Context, ex Executor, query string, args []any, dest func(*jobNodeRow) []any,
-) ([]jobNodeRow, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var (
-		out []jobNodeRow
-		row jobNodeRow
-	)
-	to := dest(&row)
-	for rows.Next() {
-		if err := rows.Scan(to...); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
 }
 
 // nodeInfoFromRow maps a job_nodes row to its NodeInfo, decoding its runners

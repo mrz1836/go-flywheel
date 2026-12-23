@@ -304,6 +304,9 @@ func aggregateWindow(ctx context.Context, db Executor, from, to time.Time, f sta
 	if err := rows.Err(); err != nil {
 		return out, fmt.Errorf("aggregate runs: %w", err)
 	}
+	if err := rows.Close(); err != nil {
+		return out, fmt.Errorf("aggregate runs: %w", err)
+	}
 	counts, err := countEnqueued(ctx, ex, from, to, f)
 	if err != nil {
 		return out, err
@@ -397,6 +400,9 @@ func countEnqueued(
 		out[g] = n
 	}
 	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("count enqueued jobs: %w", err)
+	}
+	if err := rows.Close(); err != nil {
 		return nil, fmt.Errorf("count enqueued jobs: %w", err)
 	}
 	return out, nil
@@ -1297,29 +1303,19 @@ func backfillWalk(ctx context.Context, db Executor) (int64, map[int64]struct{}, 
 // unloggedRunsIn returns the ids of the unlogged legacy runs whose ids are in
 // [first, last], and adds the hour each finished in to hours.
 func unloggedRunsIn(ctx context.Context, ex Executor, first, last string, hours map[int64]struct{}) ([]string, error) {
-	rows, err := ex.Query(ctx, `SELECT r.id, r.finished_at FROM job_runs r WHERE r.id >= $1 AND r.id <= $2 AND `+
-		unloggedLegacyRunPredicate, first, last)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
 	var (
 		ids      []string
 		id       string
 		finished time.Time
 	)
-	dest := []any{&id, &finished} // one list for every row (see queryStrings)
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
+	if err := scanEach(ctx, ex, []any{&id, &finished}, func() {
 		ids = append(ids, id)
 		hours[floorHour(finished).Unix()] = struct{}{}
-	}
-	if err := rows.Err(); err != nil {
+	}, `SELECT r.id, r.finished_at FROM job_runs r WHERE r.id >= $1 AND r.id <= $2 AND `+
+		unloggedLegacyRunPredicate, first, last); err != nil {
 		return nil, err
 	}
-	return ids, rows.Close()
+	return ids, nil
 }
 
 // rerollCoveredHours re-rolls each hour in hours that the rollups already

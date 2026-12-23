@@ -351,27 +351,9 @@ type crashedStub struct {
 	Attempt int
 }
 
-// scanCrashedStubs reads rows of a stub's id, job id and attempt, in that
-// order, and closes them, so the next statement can run on the same
-// transaction. err is the error of the statement that returned rows.
-func scanCrashedStubs(rows Rows, err error) ([]crashedStub, error) {
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []crashedStub
-	for rows.Next() {
-		var s crashedStub
-		if err := rows.Scan(&s.ID, &s.JobID, &s.Attempt); err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
-}
+// crashedStubDest returns where a row of a stub's id, job id and attempt, in
+// that order, scans to.
+func crashedStubDest(s *crashedStub) []any { return []any{&s.ID, &s.JobID, &s.Attempt} }
 
 // crashStaleStubs marks the run stub of each reclaimed attempt crashed and logs
 // its finish, on ex, the batch's transaction — one statement per state the
@@ -427,11 +409,11 @@ func crashStaleStubs(ctx context.Context, ex Executor, jobs []reclaimedJob, now 
 			}
 			var a sqlArgs
 			set := setList(&a, upd(state))
-			crashed, err := scanCrashedStubs(ex.Query(ctx, `WITH u AS (UPDATE job_runs SET `+set+` FROM jobs j `+
+			crashed, err := queryAll(ctx, ex, crashedStubDest, `WITH u AS (UPDATE job_runs SET `+set+` FROM jobs j `+
 				`WHERE j.id IN `+a.bindList(group)+` AND job_runs.job_id = j.id AND job_runs.attempt = j.attempt `+
 				`AND job_runs.outcome = `+a.bind(string(OutcomeStarted))+
 				` RETURNING job_runs.id, job_runs.job_id, job_runs.attempt, job_runs.finished_at), `+
-				`f AS (`+fmt.Sprintf(finishLogInsert, "u", "")+`) SELECT id, job_id, attempt FROM u`, a.vals...))
+				`f AS (`+fmt.Sprintf(finishLogInsert, "u", "")+`) SELECT id, job_id, attempt FROM u`, a.vals...)
 			if err != nil {
 				return nil, err
 			}
@@ -470,8 +452,8 @@ func crashStaleStubsSQLite(
 		byID[j.ID] = j
 	}
 	var a sqlArgs
-	started, err := scanCrashedStubs(ex.Query(ctx, `SELECT id, job_id, attempt FROM job_runs WHERE job_id IN `+
-		a.bindList(ids)+` AND outcome = `+a.bind(string(OutcomeStarted)), a.vals...))
+	started, err := queryAll(ctx, ex, crashedStubDest, `SELECT id, job_id, attempt FROM job_runs WHERE job_id IN `+
+		a.bindList(ids)+` AND outcome = `+a.bind(string(OutcomeStarted)), a.vals...)
 	if err != nil {
 		return nil, err
 	}

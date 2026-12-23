@@ -125,6 +125,9 @@ func QueueDepthHistory(ctx context.Context, db Executor, p QueueHistoryParams) (
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("flywheel: QueueDepthHistory: %w", err)
 	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("flywheel: QueueDepthHistory: %w", err)
+	}
 	return points, nil
 }
 

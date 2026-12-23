@@ -237,7 +237,7 @@ func upsertPeriodic(ctx context.Context, db Executor, spec PeriodicSpec, source 
 	return existing, updatePeriodic(ctx, ex, existing, spec, source, now)
 }
 
-// periodicColumns are job_periodics' columns, in the order scanPeriodicRow reads
+// periodicColumns are job_periodics' columns, in the order periodicDest scans
 // them. They are named rather than selected with *, so a read of a database
 // whose schema is older than the binary fails naming the column it lacks,
 // instead of leaving a field at its zero value.
@@ -270,12 +270,20 @@ const (
 	listPeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ORDER BY slug`
 )
 
+// periodicDest returns where a row selected as periodicColumns scans to: r's
+// fields, in the list's order.
+func periodicDest(r *jobPeriodicRow) []any {
+	return []any{
+		&r.ID, &r.Slug, &r.Kind, &r.ArgsTemplate, &r.Queue, &r.CronExpr, &r.IntervalSeconds, &r.NextRunAt,
+		&r.LastEnqueuedAt, &r.IsActive, &r.Source, &r.PausedAt, &r.PausedByType, &r.PausedByID, &r.PausedReason,
+		&r.RecentJobs, &r.CreatedAt, &r.UpdatedAt, &r.OverlapPolicy, &r.CatchUpPolicy, &r.MaxCatchUp,
+	}
+}
+
 // scanPeriodicRow reads one job_periodics row selected as periodicColumns.
 func scanPeriodicRow(scan func(dest ...any) error) (jobPeriodicRow, error) {
 	var r jobPeriodicRow
-	err := scan(&r.ID, &r.Slug, &r.Kind, &r.ArgsTemplate, &r.Queue, &r.CronExpr, &r.IntervalSeconds, &r.NextRunAt,
-		&r.LastEnqueuedAt, &r.IsActive, &r.Source, &r.PausedAt, &r.PausedByType, &r.PausedByID, &r.PausedReason,
-		&r.RecentJobs, &r.CreatedAt, &r.UpdatedAt, &r.OverlapPolicy, &r.CatchUpPolicy, &r.MaxCatchUp)
+	err := scan(periodicDest(&r)...)
 	return r, err
 }
 
@@ -599,23 +607,7 @@ func ListPeriodics(ctx context.Context, db Executor) ([]PeriodicView, error) {
 // row it reads. It closes the rows before it returns, so the next statement can
 // run on the same transaction.
 func queryPeriodics(ctx context.Context, ex Executor, query string, args ...any) ([]jobPeriodicRow, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []jobPeriodicRow
-	for rows.Next() {
-		row, err := scanPeriodicRow(rows.Scan)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	return queryAll(ctx, ex, periodicDest, query, args...)
 }
 
 // periodicViewFromRow projects an unexported jobPeriodicRow into PeriodicView.

@@ -36,7 +36,7 @@ var kindRecordColumns = []string{
 }
 
 // kindColumns are job_kinds' columns, in the order a publish binds them and
-// scanKindRow reads them. They are named rather than selected with *, so a read
+// kindDest scans them. They are named rather than selected with *, so a read
 // of a database whose schema is older than the binary fails naming the column
 // it lacks.
 const kindColumns = `kind, description, args_schema, example_args, queue, priority, max_attempts, timeout_ms, ` +
@@ -90,13 +90,14 @@ func publishKindsSQL(n int) string {
 	return b.String()
 }
 
-// scanKindRow reads one job_kinds row selected as kindColumns.
-func scanKindRow(scan func(dest ...any) error) (jobKindRow, error) {
-	var r jobKindRow
-	err := scan(&r.Kind, &r.Description, &r.ArgsSchema, &r.ExampleArgs, &r.Queue, &r.Priority, &r.MaxAttempts,
+// kindDest returns where a row selected as kindColumns scans to: r's fields, in
+// the list's order.
+func kindDest(r *jobKindRow) []any {
+	return []any{
+		&r.Kind, &r.Description, &r.ArgsSchema, &r.ExampleArgs, &r.Queue, &r.Priority, &r.MaxAttempts,
 		&r.TimeoutMs, &r.ExecutorClass, &r.ValidatesArgs, &r.CustomBackoff, &r.ClassifiesErrors, &r.PublishedBy,
-		&r.FirstPublishedAt, &r.PublishedAt)
-	return r, err
+		&r.FirstPublishedAt, &r.PublishedAt,
+	}
 }
 
 // PublishKinds writes reg's catalog to the job_kinds table, so a process
@@ -201,24 +202,7 @@ func ListKinds(ctx context.Context, db Executor) ([]KindRecord, error) {
 // readKinds reads every catalog row on db's pool, or in db's transaction when db
 // is one, ordered by kind.
 func readKinds(ctx context.Context, db Executor) ([]jobKindRow, error) {
-	ex := withSQLiteTimes(db)
-	rows, err := ex.Query(ctx, listKindsSQL)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []jobKindRow
-	for rows.Next() {
-		row, err := scanKindRow(rows.Scan)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	return queryAll(ctx, withSQLiteTimes(db), kindDest, listKindsSQL)
 }
 
 // storedJSON returns a nullable JSON column as the raw message it holds, nil for

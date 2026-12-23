@@ -102,22 +102,10 @@ WHERE jobs.id = expired.id
 RETURNING jobs.id, jobs.state, jobs.kind, jobs.queue, jobs.attempt, jobs.max_attempts, jobs.parent_job_id,
     expired.leased_until`, spent, expiredBefore, batch, at)
 
-	rows, err := ex.Query(ctx, sql, a.vals...)
+	reclaimed, err := queryAll(ctx, ex, func(r *reclaimRow) []any {
+		return []any{&r.ID, &r.State, &r.Kind, &r.Queue, &r.Attempt, &r.MaxAttempts, &r.ParentJobID, &r.LeasedUntil}
+	}, sql, a.vals...)
 	if err != nil {
-		return nil, fmt.Errorf("jobs: reclaim jobs: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	var reclaimed []reclaimRow
-	for rows.Next() {
-		var r reclaimRow
-		if err := rows.Scan(
-			&r.ID, &r.State, &r.Kind, &r.Queue, &r.Attempt, &r.MaxAttempts, &r.ParentJobID, &r.LeasedUntil,
-		); err != nil {
-			return nil, fmt.Errorf("jobs: reclaim jobs: %w", err)
-		}
-		reclaimed = append(reclaimed, r)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("jobs: reclaim jobs: %w", err)
 	}
 	return inReclaimOrder(reclaimed), nil
@@ -191,9 +179,11 @@ RETURNING %[7]s`, at, queueIn, classFilter, a.bind(limit), a.nowPlus(c, lease), 
 	defer func() { _ = rows.Close() }()
 
 	claimed := make([]RawJob, 0, limit)
+	var r jobRow
+	dest := claimedDest(&r) // one list for every row (see queryAll)
 	for rows.Next() {
-		r, err := scanClaimedRow(rows.Scan)
-		if err != nil {
+		r = jobRow{}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, fmt.Errorf("jobs: postgres dequeue: %w", err)
 		}
 		// The RETURNING attempt is already incremented by the UPDATE. lease_token
@@ -205,6 +195,9 @@ RETURNING %[7]s`, at, queueIn, classFilter, a.bind(limit), a.nowPlus(c, lease), 
 		claimed = append(claimed, rj)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("jobs: postgres dequeue: %w", err)
+	}
+	if err := rows.Close(); err != nil {
 		return nil, fmt.Errorf("jobs: postgres dequeue: %w", err)
 	}
 	return claimed, nil

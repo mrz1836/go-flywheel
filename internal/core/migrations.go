@@ -363,44 +363,26 @@ func presentTables(ctx context.Context, ex Executor, names []string) (map[string
 	if dialectOf(ex) == DialectSQLite {
 		query = `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (` + strings.Join(holders, ", ") + `)`
 	}
-	rows, err := ex.Query(ctx, query, args...)
+	found, err := queryStrings(ctx, ex, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list the runtime's tables: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-	present := make(map[string]bool, len(names))
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, fmt.Errorf("list the runtime's tables: %w", err)
-		}
+	present := make(map[string]bool, len(found))
+	for _, name := range found {
 		present[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list the runtime's tables: %w", err)
 	}
 	return present, nil
 }
 
 // appliedSchemaFiles reads job_schema_migrations: each recorded version's checksum.
 func appliedSchemaFiles(ctx context.Context, ex Executor) (map[int]string, error) {
-	rows, err := ex.Query(ctx, `SELECT version, checksum FROM `+schemaVersionTable)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", schemaVersionTable, err)
-	}
-	defer func() { _ = rows.Close() }()
-	applied := map[int]string{}
-	for rows.Next() {
-		var (
-			version  int
-			checksum string
-		)
-		if err := rows.Scan(&version, &checksum); err != nil {
-			return nil, fmt.Errorf("read %s: %w", schemaVersionTable, err)
-		}
-		applied[version] = checksum
-	}
-	if err := rows.Err(); err != nil {
+	var (
+		version  int
+		checksum string
+		applied  = map[int]string{}
+	)
+	if err := scanEach(ctx, ex, []any{&version, &checksum}, func() { applied[version] = checksum },
+		`SELECT version, checksum FROM `+schemaVersionTable); err != nil {
 		return nil, fmt.Errorf("read %s: %w", schemaVersionTable, err)
 	}
 	return applied, nil

@@ -107,21 +107,10 @@ func (r *Runner) claimable(ctx context.Context) []string {
 //	SELECT queue, paused_at, max_concurrency FROM job_queues WHERE queue IN ($1,…)
 func readQueueStates(ctx context.Context, ex Executor, queues []string) ([]jobQueueRow, error) {
 	var a sqlArgs
-	rows, err := ex.Query(ctx,
-		"SELECT queue, paused_at, max_concurrency FROM job_queues WHERE queue IN "+a.bindList(queues), a.vals...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []jobQueueRow
-	for rows.Next() {
-		var row jobQueueRow
-		if err := rows.Scan(&row.Queue, &row.PausedAt, &row.MaxConcurrency); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	return out, rows.Err()
+	query := "SELECT queue, paused_at, max_concurrency FROM job_queues WHERE queue IN " + a.bindList(queues)
+	return queryAll(ctx, ex, func(r *jobQueueRow) []any {
+		return []any{&r.Queue, &r.PausedAt, &r.MaxConcurrency}
+	}, query, a.vals...)
 }
 
 // expireQueueState makes the next claimable read the queue state at once,

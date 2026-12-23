@@ -294,25 +294,9 @@ func updateQueueRow(ctx context.Context, ex Executor, queue, guard string, upd m
 
 // queryQueueRows reads every job_queues row, by name, on ex.
 func queryQueueRows(ctx context.Context, ex Executor) ([]jobQueueRow, error) {
-	rows, err := ex.Query(ctx, listQueuesSQL)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var (
-		out []jobQueueRow
-		r   jobQueueRow
-	)
-	dest := []any{&r.Queue, &r.PausedAt, &r.PausedByType, &r.PausedByID, &r.PausedReason, &r.UpdatedAt, &r.MaxConcurrency}
-	for rows.Next() {
-		r = jobQueueRow{}
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
+	return queryAll(ctx, ex, func(r *jobQueueRow) []any {
+		return []any{
+			&r.Queue, &r.PausedAt, &r.PausedByType, &r.PausedByID, &r.PausedReason, &r.UpdatedAt, &r.MaxConcurrency,
 		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	}, listQueuesSQL)
 }

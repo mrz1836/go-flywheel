@@ -235,25 +235,15 @@ const auditCreatedAtColumn = 1
 // it returns, and returns the stamp the first one carries, in UTC: the
 // transaction's now(), the same on every row, when the database decided.
 func queryAuditStamp(ctx context.Context, ex Executor, query string, args []any) (time.Time, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return time.Time{}, err
-	}
-	defer func() { _ = rows.Close() }()
-	var first time.Time
-	for n := 0; rows.Next(); n++ {
-		var at time.Time
-		if err := rows.Scan(&at); err != nil {
-			return time.Time{}, err
-		}
-		if n == 0 {
+	var first, at time.Time
+	if err := scanEach(ctx, ex, []any{&at}, func() {
+		if first.IsZero() {
 			first = at.UTC()
 		}
-	}
-	if err := rows.Err(); err != nil {
+	}, query, args...); err != nil {
 		return time.Time{}, err
 	}
-	return first, rows.Close()
+	return first, nil
 }
 
 // resolveActor returns the actor a control records: the context's, or
@@ -478,24 +468,12 @@ func lockJobStates(ctx context.Context, ex Executor, ids []string) (map[string]J
 	if dialectOf(ex) == DialectPostgres {
 		q += " FOR UPDATE"
 	}
-	rows, err := ex.Query(ctx, q, a.vals...)
-	if err != nil {
-		return nil, fmt.Errorf("lock jobs: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	states := make(map[string]JobState, len(ids))
 	var id, state string
-	dest := []any{&id, &state}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, fmt.Errorf("lock jobs: %w", err)
-		}
-		states[id] = JobState(state)
-	}
-	if err := rows.Err(); err != nil {
+	states := make(map[string]JobState, len(ids))
+	if err := scanEach(ctx, ex, []any{&id, &state}, func() { states[id] = JobState(state) }, q, a.vals...); err != nil {
 		return nil, fmt.Errorf("lock jobs: %w", err)
 	}
-	return states, rows.Close()
+	return states, nil
 }
 
 // updateJobsReturningIDs runs upd on the live jobs rows where selects, on ex,
@@ -525,24 +503,10 @@ func updateJobsReturningIDs(
 		slices.Sort(ids)
 		return ids, nil, nil
 	}
-	rows, err := ex.Query(ctx, query+", queue", a.vals...)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer func() { _ = rows.Close() }()
 	type changedJob struct{ id, queue string }
-	var changed []changedJob
-	for rows.Next() {
-		var c changedJob
-		if err := rows.Scan(&c.id, &c.queue); err != nil {
-			return nil, nil, err
-		}
-		changed = append(changed, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, err
-	}
-	if err := rows.Close(); err != nil {
+	changed, err := queryAll(ctx, ex, func(c *changedJob) []any { return []any{&c.id, &c.queue} },
+		query+", queue", a.vals...)
+	if err != nil {
 		return nil, nil, err
 	}
 	slices.SortFunc(changed, func(x, y changedJob) int { return strings.Compare(x.id, y.id) })

@@ -403,6 +403,9 @@ func conflictInsertChunk(ctx context.Context, ex Executor, rows []jobRow) (map[s
 	if err := returned.Err(); err != nil {
 		return nil, err
 	}
+	if err := returned.Close(); err != nil {
+		return nil, err
+	}
 	noteLandedRows(ctx, ex, rows, landed)
 	return landed, nil
 }

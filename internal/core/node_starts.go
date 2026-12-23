@@ -120,7 +120,7 @@ func ListNodeStarts(ctx context.Context, db Executor, p NodeStartsParams) (NodeS
 	}
 	// One row past the page says whether another page follows.
 	query += " ORDER BY started_at, id " + limitSQL(&a, dialectOf(ex), limit+1)
-	rows, err := scanNodeRows(ctx, ex, query, a.vals, nodeStartDest)
+	rows, err := queryAll(ctx, ex, nodeStartDest, query, a.vals...)
 	if err != nil {
 		return NodeStartsPage{}, fmt.Errorf("flywheel: list node starts: %w", err)
 	}

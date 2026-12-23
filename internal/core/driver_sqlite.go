@@ -202,23 +202,9 @@ const reclaimJobsSQL = `UPDATE jobs SET %s WHERE id IN %s AND deleted_at IS NULL
 // its rows before it returns, so the reclaim's updates can run on the same
 // transaction.
 func selectExpiredLeases(ctx context.Context, ex Executor, cutoff time.Time, limit int) ([]reclaimRow, error) {
-	rows, err := ex.Query(ctx, fmt.Sprintf(expiredLeasesSQL, limit), string(StateRunning), cutoff)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []reclaimRow
-	for rows.Next() {
-		var r reclaimRow
-		if err := rows.Scan(&r.ID, &r.Kind, &r.Queue, &r.Attempt, &r.MaxAttempts, &r.ParentJobID, &r.LeasedUntil); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	return queryAll(ctx, ex, func(r *reclaimRow) []any {
+		return []any{&r.ID, &r.Kind, &r.Queue, &r.Attempt, &r.MaxAttempts, &r.ParentJobID, &r.LeasedUntil}
+	}, fmt.Sprintf(expiredLeasesSQL, limit), string(StateRunning), cutoff)
 }
 
 // earlierCrashes counts, per job of a reclaim batch, the runs the sweep crashed
@@ -236,25 +222,17 @@ func (d *sqliteDriver) earlierCrashes(ctx context.Context, ex Executor, rows []r
 		ids[i] = r.ID
 	}
 	var a sqlArgs
-	counts, err := ex.Query(ctx, `SELECT r.job_id, count(*) AS n FROM job_runs r `+
-		`WHERE r.job_id IN `+a.bindList(ids)+` AND `+crashedRunCondition+` GROUP BY r.job_id`, a.vals...)
-	if err != nil {
-		return nil, fmt.Errorf("jobs: count earlier crashes: %w", err)
-	}
-	defer func() { _ = counts.Close() }()
+	var (
+		jobID string
+		n     int
+	)
 	crashes := make(map[string]int, len(rows))
-	for counts.Next() {
-		var jobID string
-		var n int
-		if err := counts.Scan(&jobID, &n); err != nil {
-			return nil, fmt.Errorf("jobs: count earlier crashes: %w", err)
-		}
-		crashes[jobID] = n
-	}
-	if err := counts.Err(); err != nil {
+	if err := scanEach(ctx, ex, []any{&jobID, &n}, func() { crashes[jobID] = n },
+		`SELECT r.job_id, count(*) AS n FROM job_runs r WHERE r.job_id IN `+a.bindList(ids)+
+			` AND `+crashedRunCondition+` GROUP BY r.job_id`, a.vals...); err != nil {
 		return nil, fmt.Errorf("jobs: count earlier crashes: %w", err)
 	}
-	return crashes, counts.Close()
+	return crashes, nil
 }
 
 // Dequeue claims up to limit ready jobs. SQLite has no SKIP LOCKED, so the
@@ -333,24 +311,8 @@ func selectClaimable(
 	if !claimAny {
 		where += " AND executor_class IN " + a.bindList([]string{string(class), ""})
 	}
-	rows, err := ex.Query(ctx, "SELECT "+claimedColumns+" FROM jobs WHERE "+where+
+	return queryAll(ctx, ex, claimedDest, "SELECT "+claimedColumns+" FROM jobs WHERE "+where+
 		" AND deleted_at IS NULL ORDER BY priority, scheduled_at LIMIT "+strconv.Itoa(limit), a.vals...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []jobRow
-	for rows.Next() {
-		r, err := scanClaimedRow(rows.Scan)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
 }
 
 // leaseClaimed claims and leases the jobs with the given ids, on ex:

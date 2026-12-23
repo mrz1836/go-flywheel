@@ -109,28 +109,54 @@ func setList(a *sqlArgs, upd map[string]any) string {
 // queryStrings runs a statement that returns one text column, an id walk or a
 // probe, and reads every row of it. It returns nil when there is none.
 func queryStrings(ctx context.Context, ex Executor, query string, args ...any) ([]string, error) {
+	return queryAll(ctx, ex, func(s *string) []any { return []any{s} }, query, args...)
+}
+
+// queryAll runs query on ex and returns every row it reads as a T, scanned
+// through the destinations dest returns for it, or nil when there is none. It
+// closes the rows before it returns, so the next statement can run on the same
+// transaction.
+//
+// dest is called once, and its list serves every row: built per row, the
+// variadic slice an interface's Scan takes escapes, an allocation per row.
+func queryAll[T any](
+	ctx context.Context, ex Executor, dest func(*T) []any, query string, args ...any,
+) ([]T, error) {
 	rows, err := ex.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	var (
-		out []string
-		s   string
+		out       []T
+		row, zero T
 	)
-	// One destination list for every row: built in the loop, the variadic
-	// slice an interface's Scan takes escapes, an allocation per row.
-	dest := []any{&s}
+	to := dest(&row)
 	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
+		row = zero
+		if err := rows.Scan(to...); err != nil {
 			return nil, err
 		}
-		out = append(out, s)
+		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	return out, rows.Close()
+}
+
+// scanEach runs query on ex, scans each row into dest and calls each, closing
+// the rows before it returns. It is queryAll for a read that keeps something
+// other than a list of its rows, such as a map. dest is not cleared between
+// rows: a Scan sets every destination, a nullable one to nil.
+func scanEach(ctx context.Context, ex Executor, dest []any, each func(), query string, args ...any) error {
+	return queryEach(ctx, ex, query, args, func(rows Rows) error {
+		if err := rows.Scan(dest...); err != nil {
+			return err
+		}
+		each()
+		return nil
+	})
 }
 
 // queryEach runs query on ex and calls each for every row, closing the rows

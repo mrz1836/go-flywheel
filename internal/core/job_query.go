@@ -354,28 +354,7 @@ func pageSQL(a *sqlArgs, d Dialect, q JobQuery, where []string, order string, li
 // queryListRows runs query, a statement selecting jobListColumns, on ex and
 // returns every row it reads.
 func queryListRows(ctx context.Context, ex Executor, query string, args []any) ([]jobListRow, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var (
-		out []jobListRow
-		row jobListRow
-	)
-	// One destination list for every row: built in the loop, the variadic
-	// slice an interface's Scan takes escapes, an allocation per row.
-	dest := jobListDest(&row)
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	return queryAll(ctx, ex, jobListDest, query, args...)
 }
 
 // queryRows reads one page of the newest, oldest, or scheduled sort, and one row
