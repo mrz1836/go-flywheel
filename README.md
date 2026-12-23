@@ -2205,7 +2205,7 @@ time), `Stats` and `StatsSeries` (outcomes, jobs enqueued, success rate, duratio
 percentiles per kind or per queue over any window, from hourly rollups that outlive retention),
 `ErrorGroups` (what is failing, grouped by fingerprint), `Baselines`, and `Anomalies` (a low-noise "this
 kind got slower / started failing"), `ListRunFinishes` (every finish once, in order, polled from a
-cursor), and `ListChildren` and `JobTree` (a fan-out's children and its tree, within bounds). Every read is bounded and indexed — tens of milliseconds at a million
+cursor), `RecentRunFinishes` (the newest finishes first, paged back), and `ListChildren` and `JobTree` (a fan-out's children and its tree, within bounds). Every read is bounded and indexed — tens of milliseconds at a million
 runs; the next guide covers the queue and failure views.
 [`docs/INTEGRATING.md`](docs/INTEGRATING.md) covers the data contract, each API's cost, recipes, direct
 SQL, and the upgrade for an existing database; the [`opsapi`](opsapi) package serves all of it as JSON over
@@ -2350,6 +2350,16 @@ its time. The feed holds back the newest `Settle` of the log (`DefaultFeedSettle
 that horizon, so a finalize that commits within it is never skipped. A page scans at most 1,000 entries
 and its cursor moves past every one, so a `Kinds` or `Queues` filter returns a short page rather than a
 slow one.
+
+**`RecentRunFinishes` is the same log, newest first,** for a view that shows what just finished and pages
+back from there. It holds nothing back, so use the feed, not this, to consume every finish: one that
+commits late can land above a cursor already issued. Its `NextCursor` is empty at the oldest finish, and
+neither read accepts the other's cursor.
+
+```go
+page, err := flywheel.RecentRunFinishes(ctx, db, flywheel.RecentRunFinishesParams{Limit: 50})
+older, err := flywheel.RecentRunFinishes(ctx, db, flywheel.RecentRunFinishesParams{Before: page.NextCursor})
+```
 
 **Children and trees.** `ListChildren` pages a job's children newest first, each with its metadata and
 latest run, behind a `jc1.` cursor. `JobTree` walks a job's descendants breadth first, within
@@ -2618,7 +2628,8 @@ A cancelled pass reports the rows it committed alongside the context error — t
 not rolled back — so treat a non-nil error as "partial progress", not "nothing happened".
 
 The reads are bounded the same way. Every list read — `ListJobs`, `ListFinished`, `ListRunning`,
-`SlowRuns`, `RecentFailures`, `ListRuns`, `ListAudit`, `ListRunFinishes`, and `ListChildren` — returns at most `flywheel.MaxReadLimit` (200) rows: a
+`SlowRuns`, `RecentFailures`, `ListRuns`, `ListAudit`, `ListRunFinishes`, `RecentRunFinishes`, and
+`ListChildren` — returns at most `flywheel.MaxReadLimit` (200) rows: a
 larger `Limit` is clamped, so a handler can pass a request's limit straight through. `ListRuns` with no
 `Limit` reads a job's newest 200 attempts; page past them with `BeforeAttempt`. `ChildOutputs` and
 `ChildOutputsWithOptions` are the one exception: with no `Limit` they read every matching child, the fold

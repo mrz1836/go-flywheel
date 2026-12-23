@@ -61,6 +61,12 @@ type ArgsValidator[A Args] = core.ArgsValidator[A]
 // in place. It names every difference and unwraps to ErrSchemaIncompatible.
 type SchemaIncompatibleError = core.SchemaIncompatibleError
 
+// RecentRunFinishesPage is one page RecentRunFinishes returned.
+type RecentRunFinishesPage = core.RecentRunFinishesPage
+
+// RecentRunFinishesParams selects a page of RecentRunFinishes.
+type RecentRunFinishesParams = core.RecentRunFinishesParams
+
 type (
 	ActiveCount           = core.ActiveCount
 	Actor                 = core.Actor
@@ -826,6 +832,10 @@ func RebuildStats(ctx context.Context, db Executor, opts RebuildOpts) (RebuildRe
 
 func RecentFailures(ctx context.Context, db Executor, p RecentFailuresParams) ([]FailureView, error) {
 	return core.RecentFailures(ctx, db, p)
+}
+
+func RecentRunFinishes(ctx context.Context, db Executor, p RecentRunFinishesParams) (RecentRunFinishesPage, error) {
+	return core.RecentRunFinishes(ctx, db, p)
 }
 
 func Replay(ctx context.Context, db Executor, opts ReplayOpts) (ScopeResult, error) {

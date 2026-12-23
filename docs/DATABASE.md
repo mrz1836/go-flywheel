@@ -463,6 +463,7 @@ are given, a pool or your transaction, in the same way: none opens a transaction
 | Call | Statements | PostgreSQL | SQLite |
 |---|---|---|---|
 | `ListRunFinishes` | one range of `job_run_finishes`' primary key, at most 1,000 entries, each `LEFT JOIN`ed to its run | 1 | 1 |
+| `RecentRunFinishes` | the same range read backwards from its cursor, or from the newest entry, at most 1,000 entries, each `LEFT JOIN`ed to its run | 1 | 1 |
 | `ListRunLogs` | one range of `job_run_logs`' primary key, `ORDER BY seq` | 1 | 1 |
 | `Stats`, `StatsSeries` | the rollup's progress by primary key; one range of `job_stats_hourly` for every rolled hour the window or series covers; for each raw part of it, its runs through `job_run_finishes` and its inserts by id | 2 + 2 a raw part | the same |
 | `Baselines`, `Anomalies` | the rollup's progress, unless `Anomalies` is given its hour; one range of `job_stats_hourly`, unless `Baselines` has its answer memoized | 1 or 2 | the same |
