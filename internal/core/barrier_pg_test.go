@@ -65,11 +65,9 @@ func runBarrierChaosRep(t *testing.T, db Executor, rep, children, workers int) {
 
 	var wg sync.WaitGroup
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			drainBarrierChildren(t, d, db, ctx, tags, &nextTag, &seen)
-		}()
+		})
 	}
 	wg.Wait()
 

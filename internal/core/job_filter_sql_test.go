@@ -52,11 +52,11 @@ func filterCases() []filterCase {
 			pg: []string{"jobs.parent_job_id = $1"}, pgArgs: []any{"p1"},
 		},
 		{
-			name: "priority", q: JobQuery{PriorityMin: intp(1), PriorityMax: intp(9)},
+			name: "priority", q: JobQuery{PriorityMin: new(1), PriorityMax: new(9)},
 			pg: []string{"jobs.priority >= $1", "jobs.priority <= $2"}, pgArgs: []any{1, 9},
 		},
 		{
-			name: "attempt", q: JobQuery{AttemptMin: intp(2), AttemptMax: intp(3)},
+			name: "attempt", q: JobQuery{AttemptMin: new(2), AttemptMax: new(3)},
 			pg: []string{"jobs.attempt >= $1", "jobs.attempt <= $2"}, pgArgs: []any{2, 3},
 		},
 		{
@@ -140,7 +140,7 @@ func filterCases() []filterCase {
 			q: JobQuery{
 				IDs: []string{"j1"}, States: []JobState{StateSucceeded, StateDiscarded}, Kinds: []string{"mail"},
 				Queues: []string{"q1", "q2"}, Tags: []string{"t"}, ParentJobID: "p1",
-				PriorityMin: intp(1), PriorityMax: intp(2), AttemptMin: intp(3), AttemptMax: intp(4),
+				PriorityMin: new(1), PriorityMax: new(2), AttemptMin: new(3), AttemptMax: new(4),
 				CreatedFrom: from, CreatedTo: to, ScheduledFrom: from, ScheduledTo: to, FinalizedFrom: from, FinalizedTo: to,
 				ArgsContains: json.RawMessage(`{"a":1}`), MetadataContains: json.RawMessage(`{"b":2}`),
 				ErrorClasses: []ErrorClass{ErrorTransient}, Fingerprint: "0123456789abcdef", ErrorContains: "boom",

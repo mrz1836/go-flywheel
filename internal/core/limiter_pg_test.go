@@ -45,14 +45,12 @@ func TestDBLimiterSharedCeilingAcrossInstancesPostgres(t *testing.T) {
 	// Thirty concurrent acquirers of one permit each, spread across the three
 	// instances, against a ceiling of ten.
 	for i := range 30 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			g, err := limiters[i%3].Acquire(context.Background(), "provider:shared", 1)
 			if err == nil {
 				granted.Add(int64(g.N))
 			}
-		}()
+		})
 	}
 	wg.Wait()
 

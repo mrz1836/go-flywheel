@@ -147,8 +147,8 @@ func namedTypeMentions(name string, named *types.Named, qual types.Qualifier) []
 		recv = named
 	}
 	mset := types.NewMethodSet(recv)
-	for i := range mset.Len() {
-		m := mset.At(i).Obj()
+	for method := range mset.Methods() {
+		m := method.Obj()
 		if m.Exported() && namesGORM(m.Type()) {
 			out = append(out, name+"."+m.Name()+": "+types.TypeString(m.Type(), qual))
 		}
@@ -164,8 +164,7 @@ func structMentions(name string, s *types.Struct, qual types.Qualifier, seen map
 	}
 	seen[s] = true
 	var out []string
-	for i := range s.NumFields() {
-		f := s.Field(i)
+	for f := range s.Fields() {
 		if f.Embedded() {
 			typ := f.Type()
 			if p, ok := typ.(*types.Pointer); ok {
@@ -193,8 +192,8 @@ func namesGORM(typ types.Type) bool {
 			return true
 		}
 		args := t.TypeArgs()
-		for i := range args.Len() {
-			if namesGORM(args.At(i)) {
+		for t := range args.Types() {
+			if namesGORM(t) {
 				return true
 			}
 		}
@@ -214,22 +213,22 @@ func namesGORM(typ types.Type) bool {
 	case *types.Signature:
 		return namesGORM(t.Params()) || namesGORM(t.Results())
 	case *types.Tuple:
-		for i := range t.Len() {
-			if namesGORM(t.At(i).Type()) {
+		for v := range t.Variables() {
+			if namesGORM(v.Type()) {
 				return true
 			}
 		}
 		return false
 	case *types.Struct:
-		for i := range t.NumFields() {
-			if namesGORM(t.Field(i).Type()) {
+		for field := range t.Fields() {
+			if namesGORM(field.Type()) {
 				return true
 			}
 		}
 		return false
 	case *types.Interface:
-		for i := range t.NumMethods() {
-			if namesGORM(t.Method(i).Type()) {
+		for method := range t.Methods() {
+			if namesGORM(method.Type()) {
 				return true
 			}
 		}

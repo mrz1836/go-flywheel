@@ -176,7 +176,7 @@ func reduceCatalog(t *testing.T, c schemaCatalog, d Dialect) expectedSchema {
 			if !ok {
 				continue
 			}
-			for _, name := range strings.Split(strings.TrimSuffix(list, ")"), ",") {
+			for name := range strings.SplitSeq(strings.TrimSuffix(list, ")"), ",") {
 				rt.PrimaryKey = append(rt.PrimaryKey, strings.Trim(strings.TrimSpace(name), `"`))
 			}
 		}

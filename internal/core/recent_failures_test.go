@@ -24,7 +24,7 @@ func selectedColumns(sql string) (table string, cols []string, ok bool) {
 	if from < 0 {
 		return "", nil, false
 	}
-	for _, raw := range strings.Split(trimmed[len("SELECT "):from], ",") {
+	for raw := range strings.SplitSeq(trimmed[len("SELECT "):from], ",") {
 		col := strings.ToLower(strings.TrimSpace(raw))
 		if i := strings.Index(col, " as "); i >= 0 {
 			col = col[:i]
@@ -59,7 +59,7 @@ func assertRecentFailuresLoadsNoArgsOrOutput(t *testing.T, db Executor) {
 		attempts := 2 - i
 		seedJob(t, db, jobRow{
 			ID: id, Kind: "rf.kind", Queue: "rf-queue", State: string(StateDiscarded), Args: big,
-			Attempt: attempts, MaxAttempts: attempts, ScheduledAt: at, FinalizedAt: ptrTime(at), CreatedAt: at, UpdatedAt: at,
+			Attempt: attempts, MaxAttempts: attempts, ScheduledAt: at, FinalizedAt: new(at), CreatedAt: at, UpdatedAt: at,
 		})
 		for attempt := 1; attempt <= attempts; attempt++ {
 			class := string(ErrorTransient)

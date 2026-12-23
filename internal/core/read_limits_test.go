@@ -37,13 +37,13 @@ func seedListReadFixture(t *testing.T, db Executor) string {
 			ID: fmt.Sprintf("lim-done-%03d", i), Kind: "lim", Queue: "default", State: string(StateDiscarded),
 			Args: jsonText("{}"), Metadata: jsonText("{}"), Tags: jsonText("[]"),
 			Attempt: 1, MaxAttempts: 1,
-			ScheduledAt: at, FinalizedAt: ptrTime(at), CreatedAt: at, UpdatedAt: at,
+			ScheduledAt: at, FinalizedAt: new(at), CreatedAt: at, UpdatedAt: at,
 		}
 		running[i] = jobRow{
 			ID: fmt.Sprintf("lim-run-%03d", i), Kind: "lim", Queue: "default", State: string(StateRunning),
 			Args: jsonText("{}"), Metadata: jsonText("{}"), Tags: jsonText("[]"),
 			Attempt: 1, MaxAttempts: 3,
-			ScheduledAt: at, LeasedUntil: ptrTime(readLimitAnchor.Add(time.Hour)), CreatedAt: at, UpdatedAt: at,
+			ScheduledAt: at, LeasedUntil: new(readLimitAnchor.Add(time.Hour)), CreatedAt: at, UpdatedAt: at,
 		}
 	}
 	for i := range finished {
@@ -179,7 +179,7 @@ func TestChildOutputsWithoutALimitStillReadsEveryTerminalChild(t *testing.T) {
 			ID: fmt.Sprintf("lim-child-%03d", i), Kind: "lim", Queue: "default", State: string(StateSucceeded),
 			Args: jsonText("{}"), Metadata: jsonText("{}"), Tags: jsonText("[]"),
 			ParentJobID: &p, Attempt: 1, MaxAttempts: 1,
-			ScheduledAt: at, FinalizedAt: ptrTime(at), CreatedAt: at, UpdatedAt: at,
+			ScheduledAt: at, FinalizedAt: new(at), CreatedAt: at, UpdatedAt: at,
 		}
 	}
 	for i := range children {

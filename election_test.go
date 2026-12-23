@@ -243,7 +243,7 @@ func countDuplicateBuckets(t *testing.T, db flywheel.Executor) int {
 // bytes of output, which ends at a line's end.
 func commitsSince(c *crashtest.Child, offset int) int {
 	n := 0
-	for _, line := range strings.Split(c.Output()[offset:], "\n") {
+	for line := range strings.SplitSeq(c.Output()[offset:], "\n") {
 		if strings.HasPrefix(line, electCommitLine) {
 			n++
 		}
@@ -258,7 +258,7 @@ func commitsSince(c *crashtest.Child, offset int) int {
 func commitsSentSince(c *crashtest.Child, offset int) []string {
 	out := c.Output()
 	var late []string
-	for _, line := range strings.Split(out[offset:], "\n") {
+	for line := range strings.SplitSeq(out[offset:], "\n") {
 		n, ok := strings.CutPrefix(line, electCommitLine)
 		if !ok {
 			continue

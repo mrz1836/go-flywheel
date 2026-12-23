@@ -468,16 +468,14 @@ func TestMemRecorderConcurrentRecordingIsRaceFree(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range goroutines {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range perG {
 				m.Count("c", 1, map[string]string{"shard": "x"})
 				m.Gauge("g", float64(i), nil)
 				m.Observe("o", 2.0, nil)
 				m.Histogram("h", 0.002, nil)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 

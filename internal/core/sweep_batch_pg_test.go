@@ -76,12 +76,10 @@ func TestSweepSkipsRowsLockedByAConcurrentSweepPostgres(t *testing.T) {
 	start := make(chan struct{})
 
 	for i, d := range []Driver{a, b} {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			counts[i], errs[i] = d.Sweep(context.Background(), now)
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()

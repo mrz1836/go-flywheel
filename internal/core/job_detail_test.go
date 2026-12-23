@@ -27,11 +27,10 @@ var payloadColumn = regexp.MustCompile(`(?i)\b(args|metadata)\b`)
 func TestJobViewStillCarriesNoArgs(t *testing.T) {
 	t.Parallel()
 
-	view := reflect.TypeOf(JobView{})
-	for i := range view.NumField() {
-		f := view.Field(i)
+	view := reflect.TypeFor[JobView]()
+	for f := range view.Fields() {
 		assert.NotContains(t, []string{"Args", "Metadata"}, f.Name, "JobView must not carry %s", f.Name)
-		tag := strings.Split(f.Tag.Get("json"), ",")[0]
+		tag, _, _ := strings.Cut(f.Tag.Get("json"), ",")
 		assert.NotContains(t, []string{"args", "metadata"}, tag, "JobView must not serialize %s", tag)
 	}
 

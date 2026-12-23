@@ -107,7 +107,6 @@ func TestCLIStatusCommandsFailOnUnmigratedDB(t *testing.T) {
 		{"prune", "--older-than", "1d"},
 	}
 	for _, args := range cases {
-		args := args
 		t.Run(args[0]+"_"+args[len(args)-1], func(t *testing.T) {
 			t.Parallel()
 			_, err := runRoot(ctx, append([]string{"--config", cfg}, args...)...)

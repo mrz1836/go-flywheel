@@ -231,7 +231,7 @@ func parseInts(s string) ([]int, error) {
 // splitCSV splits a comma-separated list, trimming spaces and dropping empties.
 func splitCSV(s string) []string {
 	var out []string
-	for _, p := range strings.Split(s, ",") {
+	for p := range strings.SplitSeq(s, ",") {
 		if p = strings.TrimSpace(p); p != "" {
 			out = append(out, p)
 		}

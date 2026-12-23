@@ -319,32 +319,24 @@ func (n *Node) Run(ctx context.Context) error {
 	// runner's drain waits on it, since a runner whose listener has stopped
 	// still polls.
 	if _, listens := core.ListenerState(n.cfg.Wakeups); listens {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			fail(n.cfg.Wakeups.Listen(runCtx))
-		}()
+		})
 	}
 	if n.scheduler != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			fail(n.scheduler.Run(runCtx))
-		}()
+		})
 	}
 	if n.cfg.Health.Addr != "" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			fail(n.serveHealth(runCtx))
-		}()
+		})
 	}
 	if n.registry != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			fail(n.registry.run(runCtx))
-		}()
+		})
 	}
 	components := make(chan struct{})
 	go func() { wg.Wait(); close(components) }()
@@ -426,8 +418,7 @@ func (n *Node) drainRunners(logCtx, drainCtx context.Context) []<-chan struct{} 
 		// The count comes off the error, taken at the instant the deadline arrived,
 		// rather than from a second InFlight call that would race the jobs finishing.
 		inFlight := -1
-		var timeout *core.DrainTimeoutError
-		if errors.As(err, &timeout) {
+		if timeout, ok := errors.AsType[*core.DrainTimeoutError](err); ok {
 			inFlight = timeout.InFlight
 		}
 		n.logger.WarnContext(logCtx, "flywheel: node drain timed out with jobs still in flight",

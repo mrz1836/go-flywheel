@@ -624,8 +624,8 @@ func TestOldRowsAreAcceptedByTheNewSchemaDefaults(t *testing.T) {
 // case (fieldColumnName).
 func rowStructField(row any, column string) *reflect.StructField {
 	typ := reflect.TypeOf(row).Elem()
-	for i := range typ.NumField() {
-		if f := typ.Field(i); fieldColumnName(f.Name) == column {
+	for f := range typ.Fields() {
+		if fieldColumnName(f.Name) == column {
 			return &f
 		}
 	}

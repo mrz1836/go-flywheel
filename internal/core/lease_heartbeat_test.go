@@ -128,8 +128,7 @@ func TestLeaseHeartbeatPreventsReclaim(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	driver := NewSQLiteDriver(db)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	worker := &leaseWorker{release: make(chan struct{})}
 	reg := NewRegistry()
@@ -252,8 +251,7 @@ func TestLeaseHeartbeatStopsOnClaimLoss(t *testing.T) {
 	// what the test exercises.
 	db := newWALFileDB(t)
 	driver := &countingRenewDriver{Driver: NewSQLiteDriver(db)}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	worker := &leaseWorker{release: make(chan struct{})}
 	reg := NewRegistry()
@@ -318,8 +316,7 @@ func TestLeaseHeartbeatCallsOnLeaseRenewed(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	driver := NewSQLiteDriver(db)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	worker := &leaseWorker{release: make(chan struct{})}
 	reg := NewRegistry()
@@ -410,8 +407,7 @@ func TestLeaseHeartbeatOnSingleConnectionSQLite(t *testing.T) {
 	t.Parallel()
 	db := newSingleConnMemoryDB(t)
 	driver := &countingRenewDriver{Driver: NewSQLiteDriver(db)}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	worker := &leaseWorker{release: make(chan struct{})}
 	reg := NewRegistry()

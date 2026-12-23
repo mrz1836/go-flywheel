@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -772,8 +773,8 @@ func findField(in []any, name string) (string, reflect.StructField, bool) {
 	want := strings.ReplaceAll(name, "_", "")
 	for _, v := range in {
 		t := reflect.TypeOf(v)
-		for i := range t.NumField() {
-			if f := t.Field(i); strings.EqualFold(f.Name, want) {
+		for f := range t.Fields() {
+			if strings.EqualFold(f.Name, want) {
 				return t.Name(), f, true
 			}
 		}
@@ -977,8 +978,7 @@ func (g *docGen) request(t reflect.Type) string {
 // requestProperties adds request type t's properties, an embedded struct's
 // among them.
 func (g *docGen) requestProperties(t reflect.Type, props map[string]any, required *[]any) {
-	for i := range t.NumField() {
-		f := t.Field(i)
+	for f := range t.Fields() {
 		if f.Anonymous {
 			g.requestProperties(f.Type, props, required)
 			continue
@@ -1028,8 +1028,7 @@ func (g *docGen) requestProperties(t reflect.Type, props map[string]any, require
 // properties adds struct t's JSON properties, an untagged embedded struct's
 // among them, as encoding/json writes them.
 func (g *docGen) properties(t reflect.Type, props map[string]any, required *[]any) {
-	for i := range t.NumField() {
-		f := t.Field(i)
+	for f := range t.Fields() {
 		if !f.IsExported() {
 			continue
 		}
@@ -1070,9 +1069,7 @@ func (g *docGen) properties(t reflect.Type, props map[string]any, required *[]an
 // changed.
 func withDescription(s map[string]any, desc string) map[string]any {
 	out := make(map[string]any, len(s)+1)
-	for k, v := range s {
-		out[k] = v
-	}
+	maps.Copy(out, s)
 	out["description"] = desc
 	return out
 }

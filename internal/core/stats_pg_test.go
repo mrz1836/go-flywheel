@@ -67,14 +67,12 @@ func TestConcurrentRollupsConvergePostgres(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, 6)
 	for range 6 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_, err := rollupPass(context.Background(), db, now, rollupConfig{
 				grace: defaultStatsRollupGrace, maxHours: 1000, retention: defaultStatsRetention,
 			})
 			errs <- err
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)
@@ -149,9 +147,7 @@ func TestRacingWritersKeepTheCoveredRangeExactPostgres(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, 12)
 	for i := range 12 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			ctx := fixedClockCtx(now)
 			if i%2 == 0 {
 				_, err := rollupPass(ctx, db, now, rollupConfig{
@@ -163,7 +159,7 @@ func TestRacingWritersKeepTheCoveredRangeExactPostgres(t *testing.T) {
 			from := hourAt(rollupBase, (i*7)%40)
 			_, err := RebuildStats(ctx, db, RebuildOpts{From: from, To: from.Add(time.Duration(3+i) * time.Hour)})
 			errs <- err
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)

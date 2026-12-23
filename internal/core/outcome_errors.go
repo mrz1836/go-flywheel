@@ -70,17 +70,14 @@ func Cancel(err error) error { return &CancelError{Err: err} }
 // errors.As so wrapping keeps it working. When an error wraps several, Cancel
 // wins over Snooze, and Snooze over Permanent. ok is false when err carries none.
 func outcomeFromError(err error) (outcome workerOutcome, ok bool) {
-	var ce *CancelError
-	if errors.As(err, &ce) {
+	if _, ok := errors.AsType[*CancelError](err); ok {
 		return workerOutcome{cancel: true}, true
 	}
-	var se *SnoozeError
-	if errors.As(err, &se) {
+	if se, ok := errors.AsType[*SnoozeError](err); ok {
 		d := se.Delay
 		return workerOutcome{snooze: &d}, true
 	}
-	var pe *PermanentError
-	if errors.As(err, &pe) {
+	if _, ok := errors.AsType[*PermanentError](err); ok {
 		return workerOutcome{permanent: true}, true
 	}
 	return workerOutcome{}, false

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -50,12 +51,8 @@ func retryKeys(fromState JobState, force, allowRunning, resetAttempts bool, budg
 // withKeys returns a copy of base with extra's keys added.
 func withKeys(base, extra map[string]any) map[string]any {
 	out := make(map[string]any, len(base)+len(extra))
-	for k, v := range base {
-		out[k] = v
-	}
-	for k, v := range extra {
-		out[k] = v
-	}
+	maps.Copy(out, base)
+	maps.Copy(out, extra)
 	return out
 }
 

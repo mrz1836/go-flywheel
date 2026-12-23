@@ -66,9 +66,7 @@ func dbLimiterSuite(t *testing.T, open dbOpener) {
 			errs    []error
 		)
 		for range 16 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				g, err := lim.Acquire(context.Background(), "concurrent", 1)
 				mu.Lock()
 				defer mu.Unlock()
@@ -77,7 +75,7 @@ func dbLimiterSuite(t *testing.T, open dbOpener) {
 					return
 				}
 				granted += g.N
-			}()
+			})
 		}
 		wg.Wait()
 		require.Empty(t, errs)

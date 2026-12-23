@@ -182,14 +182,12 @@ func TestUpsertPeriodicConcurrentInsertOfOneSlugPostgres(t *testing.T) {
 		errs := make([]error, callers)
 		var wg sync.WaitGroup
 		for i := range callers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				errs[i] = UpsertPeriodic(ctx, db, PeriodicSpec{
 					Slug: slug, Kind: "test.race", Every: time.Duration(i+1) * time.Minute, Active: true,
 				})
-			}()
+			})
 		}
 		close(start)
 		wg.Wait()

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -240,9 +241,6 @@ type queryFilterCase struct {
 	want []string
 }
 
-// intp returns a pointer to v, for JobQuery's optional bounds.
-func intp(v int) *int { return &v }
-
 // queryFilterCases are the filter fixture's queries: each field alone, then
 // several together.
 func queryFilterCases() []queryFilterCase {
@@ -288,23 +286,23 @@ func queryFilterCases() []queryFilterCase {
 			[]string{"c3", "c1", "b1", "a2"},
 		},
 		{
-			"priority_min", func(queryIDs) JobQuery { return JobQuery{PriorityMin: intp(50)} },
+			"priority_min", func(queryIDs) JobQuery { return JobQuery{PriorityMin: new(50)} },
 			[]string{"b4", "a4", "b3", "a3", "c2", "c1", "b2", "a2", "a1", "p"},
 		},
 		{
-			"priority_max", func(queryIDs) JobQuery { return JobQuery{PriorityMax: intp(50)} },
+			"priority_max", func(queryIDs) JobQuery { return JobQuery{PriorityMax: new(50)} },
 			[]string{"c3", "b1", "a2"},
 		},
 		{
-			"priority_range_inclusive", func(queryIDs) JobQuery { return JobQuery{PriorityMin: intp(50), PriorityMax: intp(100)} },
+			"priority_range_inclusive", func(queryIDs) JobQuery { return JobQuery{PriorityMin: new(50), PriorityMax: new(100)} },
 			[]string{"b4", "a4", "b3", "a3", "c2", "b2", "a2", "a1", "p"},
 		},
 		{
-			"attempt_range_inclusive", func(queryIDs) JobQuery { return JobQuery{AttemptMin: intp(1), AttemptMax: intp(2)} },
+			"attempt_range_inclusive", func(queryIDs) JobQuery { return JobQuery{AttemptMin: new(1), AttemptMax: new(2)} },
 			[]string{"b4", "a3", "c2", "b1", "a2", "p"},
 		},
 		{
-			"attempt_min", func(queryIDs) JobQuery { return JobQuery{AttemptMin: intp(3)} },
+			"attempt_min", func(queryIDs) JobQuery { return JobQuery{AttemptMin: new(3)} },
 			[]string{"c3", "b3"},
 		},
 		{
@@ -613,12 +611,7 @@ func queryPagingSuite(t *testing.T, open dbOpener) {
 	jobs := seedTiedJobs(t, db)
 	isState := func(states ...JobState) func(tiedJob) bool {
 		return func(j tiedJob) bool {
-			for _, s := range states {
-				if j.state == s {
-					return true
-				}
-			}
-			return false
+			return slices.Contains(states, j.state)
 		}
 	}
 	all := func(tiedJob) bool { return true }
@@ -780,8 +773,8 @@ func TestQueryJobsRefusesAnInvalidQueryNamingTheField(t *testing.T) {
 	}{
 		{"unknown_state", JobQuery{States: []JobState{"sideways"}}, "states", true},
 		{"unknown_sort", JobQuery{Sort: "sideways"}, "sort", false},
-		{"priority_min_above_max", JobQuery{PriorityMin: intp(5), PriorityMax: intp(1)}, "priority", true},
-		{"attempt_min_above_max", JobQuery{AttemptMin: intp(3), AttemptMax: intp(2)}, "attempt", true},
+		{"priority_min_above_max", JobQuery{PriorityMin: new(5), PriorityMax: new(1)}, "priority", true},
+		{"attempt_min_above_max", JobQuery{AttemptMin: new(3), AttemptMax: new(2)}, "attempt", true},
 		{"empty_created_window", JobQuery{CreatedFrom: at, CreatedTo: at}, "created", true},
 		{"inverted_created_window", JobQuery{CreatedFrom: at, CreatedTo: at.Add(-time.Second)}, "created", true},
 		{"inverted_scheduled_window", JobQuery{ScheduledFrom: at, ScheduledTo: at.Add(-time.Second)}, "scheduled", true},

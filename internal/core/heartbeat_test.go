@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -57,12 +58,7 @@ func (h *captureHandler) WithGroup(string) slog.Handler      { return h }
 func (h *captureHandler) has(msg string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, m := range h.messages {
-		if m == msg {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(h.messages, msg)
 }
 
 // recordsFor returns every captured record carrying msg, in handle order.

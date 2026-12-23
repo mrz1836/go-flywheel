@@ -544,11 +544,11 @@ func TestPinnedLeaseTokenIsStableAcrossCaptures(t *testing.T) {
 	// would change the plan the matrix is measuring.
 	tokenValue := func(sql string) string {
 		const marker = "lease_token = '"
-		i := strings.Index(sql, marker)
-		if i < 0 {
+		_, after, ok := strings.Cut(sql, marker)
+		if !ok {
 			return ""
 		}
-		value, _, _ := strings.Cut(sql[i+len(marker):], "'")
+		value, _, _ := strings.Cut(after, "'")
 		return value
 	}
 	if got := tokenValue(first); got != pinnedLeaseToken || got != tokenValue(second) {

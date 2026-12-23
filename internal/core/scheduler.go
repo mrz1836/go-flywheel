@@ -710,11 +710,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 func (s *Scheduler) runActivities(ctx context.Context, activities []*activity) {
 	var wg sync.WaitGroup
 	for _, a := range activities {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			a.loop(ctx, s.logger)
-		}()
+		})
 	}
 	<-ctx.Done()
 	wg.Wait()

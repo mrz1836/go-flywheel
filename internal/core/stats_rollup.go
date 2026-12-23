@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -964,8 +965,8 @@ func rollupPass(ctx context.Context, db Executor, now time.Time, cfg rollupConfi
 	} else if earliest.Before(p.From) {
 		back.done = false
 	}
-	for i := len(back.rolled) - 1; i >= 0; i-- {
-		res.Rolled = append(res.Rolled, back.rolled[i])
+	for _, v := range slices.Backward(back.rolled) {
+		res.Rolled = append(res.Rolled, v)
 	}
 	res.Rolled = append(res.Rolled, fwd.rolled...)
 	res.Hours = len(res.Rolled)
@@ -1333,7 +1334,7 @@ func rerollCoveredHours(ctx context.Context, db Executor, hours map[int64]struct
 	for h := range hours {
 		sorted = append(sorted, h)
 	}
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	slices.Sort(sorted)
 	now, err := clockOf(ctx, db).read(ctx, db)
 	if err != nil {
 		return err

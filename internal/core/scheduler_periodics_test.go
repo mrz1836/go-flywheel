@@ -266,8 +266,7 @@ func TestReconcileActivityRetriesAFailedStartEvenWhenDisabled(t *testing.T) {
 	db := newSingleConnMemoryDB(t)
 	h := &captureHandler{}
 	s := declaringScheduler(t, db, h, -1, declaredSpec("a"))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	mustExec(t, db, `PRAGMA query_only = ON`)
 	s.applyDeclaredPeriodics(ctx)

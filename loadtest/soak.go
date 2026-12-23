@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -883,9 +884,7 @@ func (s *soak) conclude(ctx context.Context, report *Report, drainSeconds float6
 	}
 	succeededEffects := slices.Clone(c.tracker.succeededEffects)
 	parents := make(map[string]string, len(c.tracker.succeededParents))
-	for k, v := range c.tracker.succeededParents {
-		parents[k] = v
-	}
+	maps.Copy(parents, c.tracker.succeededParents)
 	stuck := map[string]bool{}
 	for _, id := range c.tracker.stuck {
 		stuck[id] = true

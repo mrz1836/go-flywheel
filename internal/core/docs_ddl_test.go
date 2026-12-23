@@ -44,7 +44,7 @@ func documentedUpgradeDDL(t *testing.T, block string) []string {
 	require.GreaterOrEqual(t, end, 0)
 
 	var stmts []string
-	for _, stmt := range strings.Split(rest[:end], ";\n") {
+	for stmt := range strings.SplitSeq(rest[:end], ";\n") {
 		if stmt = strings.TrimSpace(stmt); stmt != "" {
 			stmts = append(stmts, strings.TrimSuffix(stmt, ";"))
 		}

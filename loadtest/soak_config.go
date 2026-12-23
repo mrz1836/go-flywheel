@@ -264,7 +264,7 @@ func schedulerKillSpacing(kinds []string) int {
 // which weights the rotation toward it.
 func parseFaultKinds(list string) ([]string, error) {
 	var kinds []string
-	for _, k := range strings.Split(list, ",") {
+	for k := range strings.SplitSeq(list, ",") {
 		if k = strings.TrimSpace(k); k == "" {
 			continue
 		}
@@ -284,7 +284,7 @@ func parseFaultKinds(list string) ([]string, error) {
 // strictly inside the run: a failover at the end would be judged by nothing.
 func parseFailoverAt(list string, duration time.Duration) ([]time.Duration, error) {
 	var out []time.Duration
-	for _, s := range strings.Split(list, ",") {
+	for s := range strings.SplitSeq(list, ",") {
 		if s = strings.TrimSpace(s); s == "" {
 			continue
 		}
@@ -474,7 +474,7 @@ func parsePassword(dsn string) string {
 		}
 		return ""
 	}
-	for _, field := range strings.Fields(dsn) {
+	for field := range strings.FieldsSeq(dsn) {
 		if k, v, ok := strings.Cut(field, "="); ok && strings.EqualFold(strings.TrimSpace(k), "password") {
 			return v
 		}

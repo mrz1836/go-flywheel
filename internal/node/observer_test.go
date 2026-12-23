@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"testing"
 	"time"
@@ -47,9 +48,7 @@ func (o *tallyObserver) read() (finishes map[string]int, swept bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	finishes = map[string]int{}
-	for queue, n := range o.finishes {
-		finishes[queue] = n
-	}
+	maps.Copy(finishes, o.finishes)
 	return finishes, o.sweeps > 0
 }
 

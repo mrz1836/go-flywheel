@@ -451,8 +451,7 @@ func planFinalize(raw RawJob, result Result, workErr error, finishedAt time.Time
 	case workErr != nil:
 		class := ErrorTransient
 		delay := defaultBackoff(raw.Attempt)
-		var ce *classifiedError
-		if errors.As(workErr, &ce) {
+		if ce, ok := errors.AsType[*classifiedError](workErr); ok {
 			if ce.class != "" {
 				class = ce.class
 			}
@@ -768,8 +767,7 @@ func runFinalizeUpdate(
 	}
 	if workErr != nil {
 		var stack string
-		var panicked *panicError
-		if errors.As(workErr, &panicked) {
+		if panicked, ok := errors.AsType[*panicError](workErr); ok {
 			stack = panicked.stack
 		}
 		message, payload, err := runErrorFields(workErr.Error(), stack)
