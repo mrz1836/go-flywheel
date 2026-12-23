@@ -149,9 +149,10 @@ func jobColumns(t *testing.T, db Executor, id string) map[string]any {
 // one a clock other than the wall clock wrote, binds it.
 func fixedNowFunc() time.Time { return time.Date(2031, 1, 2, 3, 4, 5, 0, time.UTC) }
 
-// assertWallClockStamp checks that at, a stamp the runtime wrote, came from the
-// local wall clock while the call ran, between before and after, and neither
-// is fixedNowFunc's instant nor came from the context's clock.
+// assertWallClockStamp checks that at, a stamp the runtime wrote, was read from
+// the wall clock while the call ran, between before and after, and neither is
+// fixedNowFunc's instant nor came from the context's clock. The bounds must be
+// read from the clock that wrote the stamp: two machines' clocks differ.
 func assertWallClockStamp(t *testing.T, at, before, after time.Time, what string) {
 	t.Helper()
 	assert.False(t, at.Equal(fixedNowFunc()), "%s is not fixedNowFunc's instant", what)
@@ -307,10 +308,14 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		child, childRun := crashAttempt(t, ctx, d, "sweep-barrier")
 		sweepCtx, report := withSweepReport(ctx)
 
-		before := time.Now()
+		// No clock is attached, so on PostgreSQL the database stamps the clear:
+		// its clock bounds the call, since this process's may be ahead of it.
+		before, err := clockOf(ctx, db).read(ctx, db)
+		require.NoError(t, err)
 		_, err = d.Sweep(sweepCtx, time.Now().Add(2*crashLease))
 		require.NoError(t, err)
-		after := time.Now()
+		after, err := clockOf(ctx, db).read(ctx, db)
+		require.NoError(t, err)
 
 		swept := report.list()
 		require.Len(t, swept, 1)
