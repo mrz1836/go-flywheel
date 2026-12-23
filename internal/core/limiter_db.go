@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
+	"math/bits"
 	"time"
 
 	"github.com/mrz1836/go-foundation/ids"
@@ -398,25 +400,41 @@ func (l *DBLimiter) refill(b *limiterBucketRow, now time.Time) {
 	if elapsed <= 0 {
 		return
 	}
-	// Time to fill the whole bucket from empty. It is also the overflow guard: past
-	// it the bucket is full regardless, so the elapsed*rate multiply below stays
-	// bounded by burst*interval.
-	burstTime := time.Duration(int64(c.burst) * int64(l.interval) / int64(c.rate))
+	// Time to fill the whole bucket from empty: past it the bucket is full, so the
+	// tokens computed below stay under the burst. A product here passes an int64 of
+	// nanoseconds on an ordinary quota (5,000 per 30 days), hence mulDiv.
+	burstTime := time.Duration(mulDiv(int64(c.burst), int64(l.interval), int64(c.rate)))
 	if elapsed >= burstTime {
 		b.Tokens = c.burst
 		b.RefilledAt = now
 		return
 	}
-	add := int(int64(elapsed) * int64(c.rate) / int64(l.interval))
+	add := int(mulDiv(int64(elapsed), int64(c.rate), int64(l.interval)))
 	if add <= 0 {
 		return // less than one token's worth elapsed; keep refilled_at so the fraction carries
 	}
-	b.Tokens = min(c.burst, b.Tokens+add)
-	if b.Tokens >= c.burst {
+	if add >= c.burst-b.Tokens {
+		b.Tokens = c.burst
 		b.RefilledAt = now
 		return
 	}
-	b.RefilledAt = b.RefilledAt.Add(time.Duration(int64(add) * int64(l.interval) / int64(c.rate)))
+	b.Tokens += add
+	b.RefilledAt = b.RefilledAt.Add(time.Duration(mulDiv(int64(add), int64(l.interval), int64(c.rate))))
+}
+
+// mulDiv is a*b/c, rounded down, with the product taken at 128 bits, so it is
+// exact wherever the quotient fits an int64 and math.MaxInt64 where it does not.
+// c is positive; a or b at or below zero is zero.
+func mulDiv(a, b, c int64) int64 {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	hi, lo := bits.Mul64(uint64(a), uint64(b))
+	if hi >= uint64(c) {
+		return math.MaxInt64 // the quotient is past 64 bits, which Div64 refuses
+	}
+	q, _ := bits.Div64(hi, lo, uint64(c))
+	return int64(min(q, math.MaxInt64)) //nolint:gosec // held to an int64 by the min
 }
 
 // retryAfter is the exact wait to the next whole token, given the post-refill
