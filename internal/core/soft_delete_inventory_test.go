@@ -102,7 +102,10 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"job_audit.go updateLockedJob":        {filters: true},
 		"job_detail.go GetJobWithOptions":     {filters: true},
 		"job_count.go CountJobsWithOptions":   {filters: true}, // or, for JobQuery.Deleted, deleted jobs alone
-		"job_query.go listPageSQL":            {filters: true}, // or, for JobQuery.Deleted, deleted jobs alone
+		"job_query.go listPageSQL":            {filters: true},
+		"job_query.go deletedPageSQL": {
+			unscoped: "it lists the soft-deleted jobs alone: it spells deleted_at IS NOT NULL",
+		},
 		"periodic_controls.go historyJobsSQL": {
 			unscoped: "a fire of a soft-deleted job still happened; its state is reported",
 		},

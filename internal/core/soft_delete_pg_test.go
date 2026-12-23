@@ -27,18 +27,48 @@ func TestSoftDeletePostgres(t *testing.T) {
 }
 
 // TestDeletedJobsReachTheirIndexPostgres is the plan gate of the list and the
-// count of deleted jobs: with one job in five hundred deleted, each statement
-// reads idx_jobs_deleted_at.
+// count of deleted jobs: each statement reads idx_jobs_deleted_at and never the
+// primary key, with few jobs deleted and with the oldest third deleted. The
+// second is where the planner is wrong about a page: it takes the deleted jobs
+// to be spread over the ids, so a walk from the newest looks short, and reads
+// every live job to reach them.
 func TestDeletedJobsReachTheirIndexPostgres(t *testing.T) {
 	t.Parallel()
-	db := NewPostgresIsolatedDB(t)
-	seedQueryShapesPG(t, db, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), 5_000)
-	mustExec(t, db, `UPDATE jobs SET deleted_at = now() WHERE state = 'succeeded' AND right(id, 2) = '1b'
-		AND deleted_at IS NULL`)
-	mustExec(t, db, `ANALYZE jobs; ANALYZE job_runs`)
-	for _, stmt := range captureSQL(t, db, readDeletedJobs(t)) {
-		assert.Contains(t, forcedIndexPlan(t, db, stmt), "idx_jobs_deleted_at", "statement:\n%s", stmt)
+	for _, s := range postgresIDSchemas() {
+		t.Run(s.name, func(t *testing.T) {
+			t.Parallel()
+			db := s.open(t)
+			const jobs = 4_000
+			mustExec(t, db, `INSERT INTO jobs (id, created_at, updated_at, metadata, kind, queue, args, priority, state,
+					attempt, max_attempts, scheduled_at, executor_class, tags, finalized_at)
+				SELECT CAST(lpad(to_hex(g), 8, '0') || '-0000-7000-8000-000000000000' AS `+idType(t, db)+`), now(), now(),
+					'{}', 'plan.k', 'q', '{}', 100, 'succeeded', 1, 25, now(), '', '[]', now()
+				FROM generate_series(1, $1) AS g`, jobs)
+			mustExec(t, db, `ANALYZE job_runs`)
+			for _, d := range []struct {
+				name string
+				last int
+			}{{"few", 12}, {"the oldest third", jobs / 3}} {
+				mustExec(t, db, fmt.Sprintf(`UPDATE jobs SET deleted_at = now()
+					WHERE deleted_at IS NULL AND id IN (SELECT id FROM jobs ORDER BY id LIMIT %d)`, d.last))
+				mustExec(t, db, `ANALYZE jobs`)
+				for _, stmt := range captureSQL(t, db, readDeletedJobs(t)) {
+					plan := forcedIndexPlan(t, db, stmt)
+					assert.Contains(t, plan, "idx_jobs_deleted_at", "%s deleted:\n%s", d.name, stmt)
+					assert.NotContains(t, plan, "jobs_pkey", "%s deleted:\n%s", d.name, stmt)
+				}
+			}
+		})
 	}
+}
+
+// idType is the SQL type of db's jobs.id: text or uuid.
+func idType(t *testing.T, db Executor) string {
+	t.Helper()
+	var typ string
+	require.NoError(t, db.QueryRow(context.Background(), `SELECT pg_typeof(id)::text FROM jobs
+		RIGHT JOIN (SELECT 1) AS one ON true LIMIT 1`).Scan(&typ))
+	return typ
 }
 
 // TestRestoreRacingTheLastChildFiresTheBarrierPostgres runs a restore of a

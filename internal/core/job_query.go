@@ -177,9 +177,10 @@ const maxRunErrorBytes = 256
 // range of jobs_finished per distinct state and merges them, as ListFinished
 // does. JobSortScheduled sorts the jobs its states and filter select, which
 // jobs_ready narrows to the claimable ones within a queue, so its cost grows
-// with that backlog. A parent filter reads jobs_parent_state. Deleted, by
-// id, reads idx_jobs_deleted_at, which holds the deleted jobs alone, and sorts
-// them; the finished sort still walks jobs_finished. No query needs an
+// with that backlog. A parent filter reads jobs_parent_state. Deleted reads
+// idx_jobs_deleted_at, which holds the deleted jobs alone, and sorts them all for
+// each page, so its cost grows with how many jobs are deleted and not with the
+// live ones; on SQLite its finished sort walks jobs_finished instead. No query needs an
 // explorer index to be correct, only to be fast: without one, the host's
 // statement timeout bounds the read. docs/BENCHMARKS.md measures each shape at
 // a million jobs.
@@ -297,10 +298,10 @@ func jobListDest(r *jobListRow) []any {
 }
 
 // listPageSQL is a page's statement: the jobs where narrows, soft-deleted ones
-// left out, or with deleted those alone, each joined to the run of the attempt it names (the join
+// left out, each joined to the run of the attempt it names (the join
 // ListRunning makes), in order, at most limit of them. The limit binds on a,
 // after the values of where's conditions.
-func listPageSQL(a *sqlArgs, d Dialect, where []string, deleted bool, order string, limit int) string {
+func listPageSQL(a *sqlArgs, d Dialect, where []string, order string, limit int) string {
 	var b strings.Builder
 	b.WriteString("SELECT ")
 	b.WriteString(jobListColumns())
@@ -309,15 +310,45 @@ func listPageSQL(a *sqlArgs, d Dialect, where []string, deleted bool, order stri
 		b.WriteString(cond)
 		b.WriteString(" AND ")
 	}
-	if deleted {
-		b.WriteString("jobs.deleted_at IS NOT NULL ORDER BY ")
-	} else {
-		b.WriteString("jobs.deleted_at IS NULL ORDER BY ")
-	}
+	b.WriteString("jobs.deleted_at IS NULL ORDER BY ")
 	b.WriteString(order)
 	b.WriteString(" ")
 	b.WriteString(limitSQL(a, d, limit))
 	return b.String()
+}
+
+// deletedPageSQL is listPageSQL for the soft-deleted jobs alone. The page is cut
+// from jobs first and joined to its runs after, so sorting many deleted jobs
+// reads no run but the page's.
+//
+// The sort is spelled so that no index in page order can serve it. A planner
+// takes the deleted jobs to be spread evenly over the ids, so it expects a walk
+// of the primary key to meet a page of them soon; when the deleted ones are the
+// oldest, that walk reads every live job first. On PostgreSQL the leading key is
+// false for every row the statement reads, and no index is ordered by it; on
+// SQLite the + takes the id's index away. What is left is idx_jobs_deleted_at,
+// which holds the deleted jobs alone, or an index the filter narrows more by.
+func deletedPageSQL(a *sqlArgs, d Dialect, where []string, order string, limit int) string {
+	var inner strings.Builder
+	for _, c := range jobViewColumns() {
+		inner.WriteString("jobs." + c + ", ")
+	}
+	unindexed := "jobs.deleted_at IS NULL, " + order
+	if d != DialectPostgres {
+		unindexed = strings.Replace(order, "jobs.id", "+jobs.id", 1)
+	}
+	return "SELECT " + jobListColumns() + " FROM (SELECT " + inner.String() + "jobs.metadata, jobs.deleted_at FROM jobs WHERE " +
+		strings.Join(append(where, "jobs.deleted_at IS NOT NULL"), " AND ") + " ORDER BY " + unindexed + " " +
+		limitSQL(a, d, limit) + ") AS jobs LEFT JOIN job_runs r ON r.job_id = jobs.id AND r.attempt = jobs.attempt ORDER BY " + order
+}
+
+// pageSQL is the statement that reads one of q's pages: deletedPageSQL's for the
+// deleted jobs, else listPageSQL's.
+func pageSQL(a *sqlArgs, d Dialect, q JobQuery, where []string, order string, limit int) string {
+	if q.Deleted {
+		return deletedPageSQL(a, d, where, order, limit)
+	}
+	return listPageSQL(a, d, where, order, limit)
 }
 
 // queryListRows runs query, a statement selecting jobListColumns, on ex and
@@ -354,9 +385,8 @@ func queryRows(ctx context.Context, ex Executor, q JobQuery, sortBy JobSort, c *
 	where := jobFilterConds(&a, q, dialectOf(ex))
 	id := "jobs.id"
 	if q.Deleted && dialectOf(ex) != DialectPostgres {
-		// The + keeps SQLite, which guesses without table statistics, from walking
-		// the primary key past every live job: it reads the
-		// deleted jobs' own index and sorts those.
+		// SQLite, which guesses without table statistics, would take the primary
+		// key's range for the cursor (see deletedPageSQL).
 		id = "+jobs.id"
 	}
 	var order string
@@ -365,7 +395,7 @@ func queryRows(ctx context.Context, ex Executor, q JobQuery, sortBy JobSort, c *
 		if c != nil {
 			where = append(where, id+" > "+a.bind(c.ID))
 		}
-		order = id + " ASC"
+		order = "jobs.id ASC"
 	case JobSortScheduled:
 		if c != nil {
 			where = append(where, "(jobs.scheduled_at > "+a.bind(*c.Time)+
@@ -376,9 +406,9 @@ func queryRows(ctx context.Context, ex Executor, q JobQuery, sortBy JobSort, c *
 		if c != nil {
 			where = append(where, id+" < "+a.bind(c.ID))
 		}
-		order = id + " DESC"
+		order = "jobs.id DESC"
 	}
-	query := listPageSQL(&a, dialectOf(ex), where, q.Deleted, order, limit+1)
+	query := pageSQL(&a, dialectOf(ex), q, where, order, limit+1)
 	return queryListRows(ctx, ex, query, a.vals)
 }
 
@@ -398,7 +428,7 @@ func finishedQueryRows(ctx context.Context, ex Executor, q JobQuery, c *queryCur
 			where = append(where, "(jobs.finalized_at < "+a.bind(*c.Time)+
 				" OR (jobs.finalized_at = "+a.bind(*c.Time)+" AND jobs.id < "+a.bind(c.ID)+"))")
 		}
-		query := listPageSQL(&a, dialectOf(ex), where, q.Deleted, "jobs.finalized_at DESC, jobs.id DESC", limit+1)
+		query := pageSQL(&a, dialectOf(ex), q, where, "jobs.finalized_at DESC, jobs.id DESC", limit+1)
 		rows, err := queryListRows(ctx, ex, query, a.vals)
 		if err != nil {
 			return nil, fmt.Errorf("read %s page: %w", s, err)

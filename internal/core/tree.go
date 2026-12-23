@@ -60,7 +60,7 @@ func ListChildren(ctx context.Context, db Executor, parentJobID string, p ListCh
 	if after != "" {
 		where = append(where, "jobs.id < "+a.bind(after))
 	}
-	query := listPageSQL(&a, dialectOf(ex), where, false, "jobs.id DESC", limit+1)
+	query := listPageSQL(&a, dialectOf(ex), where, "jobs.id DESC", limit+1)
 	rows, err := queryListRows(ctx, ex, query, a.vals)
 	if err != nil {
 		return JobPage{}, fmt.Errorf("flywheel: list children: %w", err)

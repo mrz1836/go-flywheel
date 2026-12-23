@@ -494,7 +494,7 @@ func TestDeletedJobsReachTheirIndexSQLite(t *testing.T) {
 // pinned: each id sort, a narrowing filter, and a cursor.
 func readDeletedJobs(t *testing.T) func(db Executor) {
 	return func(db Executor) {
-		cursor, err := encodeQueryCursor(queryCursor{Sort: JobSortNewest, ID: "zz"})
+		cursor, err := encodeQueryCursor(queryCursor{Sort: JobSortNewest, ID: "ffffffff-ffff-7fff-bfff-ffffffffffff"})
 		require.NoError(t, err)
 		for _, q := range []JobQuery{
 			{Deleted: true},
