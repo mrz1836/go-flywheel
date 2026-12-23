@@ -202,7 +202,8 @@ per paused queue or per node, so the levers are how fast each takes hold.
   `job_queues` over its queues. A pause, a resume, or a cap takes hold on every runner within one refresh.
   Lowering it buys a faster pause at one read per runner per refresh — fifty runners at one second are
   fifty reads a second. A negative value turns the check off: the runner reads nothing, claims every
-  queue, needs no `job_queues`, and ignores a pause and a cap.
+  queue, needs no `job_queues`, and ignores a pause and a cap, an
+  [emergency stop](RUNBOOK.md#emergency-stop)'s included.
 - **`NodeConfig.RegistryInterval`: the heartbeat.** A registering node writes one update of its row per
   interval, after one read of whether a drain was requested, plus an insert at start, an update at each
   `AddRunner` and `RemoveRunner`, and an update at stop. It bounds how fast a drain takes hold (one heartbeat) and how fresh the in-flight counts are. Keep
