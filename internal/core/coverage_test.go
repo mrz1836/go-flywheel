@@ -85,7 +85,7 @@ func TestExecutorIdentityIsNonEmpty(t *testing.T) {
 func TestCronBucketsInvalidExprErrors(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
-	_, _, err := cronBuckets("definitely not a cron", now.Add(-time.Hour), now, 10)
+	_, _, err := cronBuckets(context.Background(), "definitely not a cron", now.Add(-time.Hour), now, 10)
 	require.Error(t, err)
 }
 

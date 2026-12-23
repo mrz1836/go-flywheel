@@ -1117,16 +1117,22 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 	// A cron that names no zone is evaluated in the zone of the time it starts
 	// from. The stored one comes back in whatever zone the database reads it in
 	// (UTC on SQLite), so it takes the clock's, as it had when it was computed.
+	unset := def.NextRunAt.IsZero()
 	def.NextRunAt = def.NextRunAt.In(now.Location())
 	var (
 		buckets []time.Time
 		nextRun time.Time
 	)
 	switch {
+	case unset:
+		// No fire was ever computed, so none was missed: it starts from now.
+		if nextRun, err = resumedNextRun(def, now); err != nil {
+			return 0, err
+		}
 	case def.IntervalSeconds != nil && *def.IntervalSeconds > 0:
 		buckets, nextRun = intervalBuckets(def.NextRunAt, *def.IntervalSeconds, now, limit)
 	case def.CronExpr != nil && *def.CronExpr != "":
-		buckets, nextRun, err = cronBuckets(*def.CronExpr, def.NextRunAt, now, limit)
+		buckets, nextRun, err = cronBuckets(ctx, *def.CronExpr, def.NextRunAt, now, limit)
 		if err != nil {
 			return 0, err
 		}
@@ -1261,69 +1267,104 @@ func (s *Scheduler) enqueueBucket(ctx context.Context, def jobPeriodicRow, bucke
 // fire(). Allocation here is bounded by limit (or by the fire count when limit
 // is unbounded).
 func intervalBuckets(start time.Time, intervalSeconds int, now time.Time, limit int) ([]time.Time, time.Time) {
-	interval := time.Duration(intervalSeconds) * time.Second
 	// A non-positive interval has no valid schedule; guarding it also forecloses a
 	// zero-interval infinite loop. start after now means no fire is yet due, so the
 	// first (and next) fire is start itself with no missed buckets.
-	if interval <= 0 || start.After(now) {
+	if intervalSeconds <= 0 || start.After(now) {
 		return nil, start
 	}
-	// t == start + k*interval. n is the largest k with t <= now, so the missed
-	// fires are k in [0, n] and nextRun is k == n+1. Skip directly to the most
-	// recent limit of them.
-	n := int(now.Sub(start) / interval)
-	first := 0
-	if limit > 0 && n+1 > limit {
-		first = n + 1 - limit
+	// at(k) == start + k*interval, in whole seconds: a time.Duration holds only
+	// 292 years, and a cursor may be older. n is the largest k with at(k) <= now,
+	// so the missed fires are k in [0, n] and nextRun is k == n+1. Skip directly to
+	// the most recent limit of them.
+	at := func(k int64) time.Time {
+		return time.Unix(start.Unix()+k*int64(intervalSeconds), int64(start.Nanosecond())).In(start.Location())
+	}
+	elapsed := now.Unix() - start.Unix()
+	if now.Nanosecond() < start.Nanosecond() {
+		elapsed--
+	}
+	n := elapsed / int64(intervalSeconds)
+	first := int64(0)
+	if limit > 0 && n+1 > int64(limit) {
+		first = n + 1 - int64(limit)
 	}
 	buckets := make([]time.Time, 0, n-first+1)
 	for k := first; k <= n; k++ {
-		buckets = append(buckets, start.Add(time.Duration(k)*interval))
+		buckets = append(buckets, at(k))
 	}
-	return buckets, start.Add(time.Duration(n+1) * interval)
+	return buckets, at(n + 1)
 }
 
 // cronBuckets returns the missed fire times of a cron schedule from start
 // through now (capped at the most recent limit), and the first fire time
 // strictly after now. start is treated as a valid fire time.
 //
-// Cron has no closed form, so iteration stays O(missed fires); a ring buffer of
-// size limit keeps allocation at O(limit) rather than building the whole history
-// (the same stale-next_run_at unbounded-allocation risk intervalBuckets guards
-// against). A non-positive limit keeps the original unbounded collection. An
-// expression that matches no time after a fire is an error, not a loop.
-func cronBuckets(expr string, start, now time.Time, limit int) ([]time.Time, time.Time, error) {
+// Cron has no closed form, so its fires are found by walking them, and only the
+// most recent limit are wanted. A cursor can be far in the past (a schedule
+// reactivated after a year, clock skew), with millions of fires since, so the
+// walk starts an hour before now and reaches back twice as far each time until
+// it holds limit fires or arrives at start: the cost is that of the fires
+// returned and not of the ones missed. A non-positive limit walks them all. The
+// walk ends when ctx does, and an expression that matches no time is an error,
+// not a loop.
+func cronBuckets(ctx context.Context, expr string, start, now time.Time, limit int) ([]time.Time, time.Time, error) {
 	schedule, err := cron.ParseStandard(expr)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("jobs: parse cron %q: %w", expr, err)
 	}
-	if limit <= 0 {
-		var all []time.Time
-		t := start
-		for !t.After(now) {
-			all = append(all, t)
-			if t, err = nextCronMatch(schedule, expr, t); err != nil {
+	// "@every 1h" is an interval, whose fires count from start rather than match a
+	// clock, and are had by arithmetic. As the parser's, they fall on a whole second.
+	if every, ok := schedule.(cron.ConstantDelaySchedule); ok && !start.After(now) {
+		buckets, next := intervalBuckets(start.Truncate(time.Second), int(every.Delay/time.Second), now, limit)
+		return buckets, next, nil
+	}
+	for window := time.Hour; ; window *= 2 {
+		from := now.Add(-window)
+		whole := limit <= 0 || !from.After(start) || window > cronWindowMax
+		first := start
+		if !whole {
+			if first, err = nextCronMatch(schedule, expr, from); err != nil {
 				return nil, time.Time{}, fmt.Errorf("jobs: %w", err)
 			}
 		}
-		return all, t, nil
-	}
-	ring := make([]time.Time, limit)
-	n := 0 // total missed fires seen
-	t := start
-	for !t.After(now) {
-		ring[n%limit] = t
-		n++
-		if t, err = nextCronMatch(schedule, expr, t); err != nil {
+		buckets, next, err := walkCron(ctx, schedule, expr, first, now, limit)
+		if err != nil {
 			return nil, time.Time{}, fmt.Errorf("jobs: %w", err)
 		}
+		if whole || len(buckets) == limit {
+			return buckets, next, nil
+		}
 	}
-	// The most recent min(n, limit) fires, oldest first. The oldest retained fire
-	// is overall index n-count, which lives at ring[(n-count) % limit].
-	count := min(n, limit)
-	buckets := make([]time.Time, count)
-	for i := range count {
-		buckets[i] = ring[(n-count+i)%limit]
+}
+
+// cronWindowMax is how far back cronBuckets looks before it walks from the
+// cursor itself: near a century, short of what a time.Duration holds.
+const cronWindowMax = 100 * 365 * 24 * time.Hour
+
+// walkCron returns the fires of schedule from first, a fire, through now, the
+// most recent limit of them when it is positive, and the one after now.
+func walkCron(
+	ctx context.Context, schedule cron.Schedule, expr string, first, now time.Time, limit int,
+) ([]time.Time, time.Time, error) {
+	var fires []time.Time
+	t := first
+	for !t.After(now) {
+		if err := ctx.Err(); err != nil {
+			return nil, time.Time{}, err
+		}
+		if limit > 0 && len(fires) == 2*limit {
+			// Only the last limit are kept, so memory stays bounded by limit.
+			fires = append(fires[:0], fires[limit:]...)
+		}
+		fires = append(fires, t)
+		var err error
+		if t, err = nextCronMatch(schedule, expr, t); err != nil {
+			return nil, time.Time{}, err
+		}
 	}
-	return buckets, t, nil
+	if limit > 0 && len(fires) > limit {
+		fires = slices.Clone(fires[len(fires)-limit:])
+	}
+	return fires, t, nil
 }

@@ -598,9 +598,12 @@ func resumedNextRun(row jobPeriodicRow, now time.Time) (time.Time, error) {
 	}
 	switch {
 	case row.IntervalSeconds != nil && *row.IntervalSeconds > 0:
-		interval := time.Duration(*row.IntervalSeconds) * time.Second
-		passed := int64(now.Sub(row.NextRunAt) / interval)
-		return row.NextRunAt.Add(time.Duration(passed+1) * interval), nil
+		if row.NextRunAt.IsZero() {
+			// No fire was ever computed, so there is no phase to keep.
+			return now.Add(time.Duration(*row.IntervalSeconds) * time.Second), nil
+		}
+		_, next := intervalBuckets(row.NextRunAt, *row.IntervalSeconds, now, 1)
+		return next, nil
 	case row.CronExpr != nil && *row.CronExpr != "":
 		schedule, err := cron.ParseStandard(*row.CronExpr)
 		if err != nil {
