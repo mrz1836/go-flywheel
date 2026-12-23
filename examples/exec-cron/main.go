@@ -8,9 +8,10 @@
 //
 //	go run ./examples/exec-cron
 //
-// Inspect the audit trail with the flywheel CLI against the same database:
+// Inspect the audit trail with the flywheel CLI, from a config whose db.sqlite
+// names the same file:
 //
-//	flywheel jobs ls --db flywheel-cron.db
+//	flywheel jobs ls --config flywheel.yaml
 package main
 
 import (

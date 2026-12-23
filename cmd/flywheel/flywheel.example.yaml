@@ -15,6 +15,7 @@ runtime:
   # runner_per_queue: true  # one runner per queue, each with its own concurrency; unset = true on Postgres, false on SQLite
   lease: 30s # visibility timeout on a claimed job
   poll_interval: 250ms # pause between empty polls
+  # retry_backoff_base: 5s  # wait before a failed job's first retry; grows with each attempt; unset = 1s
   # default_timeout: 1h  # end any attempt still running after this; no timeout_seconds below may be longer; unset = none (http requests: 5m)
   # drain_timeout: 15s  # on stop, cancel jobs still running after this; keep it over 10s below your supervisor's stop limit; unset = wait for them
   # retention: 14d  # prune finished jobs (and their runs) older than this; unset = keep forever
@@ -30,8 +31,8 @@ log:
   format: text # text | json
 
 # Declarative cron replacement. Each entry becomes a durable, retried, audited
-# periodic job — strictly better than crontab (history, backfill, overlap
-# protection). Use exactly one of `cron` or `every`.
+# periodic job with a run history, catch-up after downtime, and overlap control.
+# Use exactly one of `cron` or `every`.
 #
 # This list is the source of truth: serve applies it on every start, disables
 # schedules it does not name, and re-creates a listed schedule deleted while it
@@ -49,13 +50,13 @@ log:
 #   mage    — magex / mage build targets (Go-native task runner)
 #   http    — call a URL (health checks, webhooks)
 schedules:
-  - slug: openclaw-nightly
+  - slug: nightly-report
     every: 24h
     queue: periodic
     worker: exec
     exec:
-      command: /usr/local/bin/openclaw
-      args: ["maintenance", "run"]
+      command: /usr/local/bin/report
+      args: ["build", "--all"]
       timeout_seconds: 600
 
   # Run a shell script file. No executable bit needed; runs as `sh <script>`.
@@ -71,17 +72,17 @@ schedules:
       # inline: "echo hi"      # or run an inline snippet instead of a file
 
   # Run a Python script. The interpreter resolves to python3 (then python).
-  - slug: hermes-hourly-sync
+  - slug: hourly-sync
     cron: "0 * * * *" # standard 5-field cron
     queue: periodic
     worker: python
     python:
-      script: /opt/hermes/sync.py
+      script: /opt/sync/sync.py
       args: ["--since=1h"]
       timeout_seconds: 300
       # module: http.server    # or run `python -m <module>`
       # inline: "print('hi')"  # or run `python -c <snippet>`
-      # interpreter: /opt/hermes/.venv/bin/python  # pin a virtualenv
+      # interpreter: /opt/sync/.venv/bin/python  # pin a virtualenv
 
   # Run magex/mage targets in a project directory (magex needs no magefile).
   - slug: repo-deps-update

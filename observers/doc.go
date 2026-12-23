@@ -5,7 +5,7 @@
 //
 // The package depends only on the standard library and the flywheel root package,
 // so importing it adds no metrics or tracing dependency to a consumer. The
-// boundary that does carry a third-party stack is MetricsRecorder: a one-method
+// boundary that does carry a third-party stack is MetricsRecorder: a four-method
 // sink a consumer implements against Prometheus, OpenTelemetry, statsd, or
 // CloudWatch. flywheel itself imports none of them — MemRecorder, the in-memory
 // reference recorder, backs the local `/metrics` endpoint with no external system.
