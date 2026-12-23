@@ -520,9 +520,15 @@ func TestAddAndRemoveRunnersConcurrentlyWithADrain(t *testing.T) {
 		refused atomic.Int32
 	)
 	for range 4 {
+		// The configs are built here: building one can end the test, which a
+		// goroutine may not do.
+		cfgs := make([]core.RunnerConfig, 5)
+		for i := range cfgs {
+			cfgs[i] = gateRunner(t, db, reg, "")
+		}
 		wg.Go(func() {
-			for range 5 {
-				h, err := n.AddRunner(gateRunner(t, db, reg, ""))
+			for _, cfg := range cfgs {
+				h, err := n.AddRunner(cfg)
 				if errors.Is(err, ErrNodeDraining) {
 					refused.Add(1)
 					return

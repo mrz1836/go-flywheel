@@ -478,13 +478,11 @@ func TestRealWorldTimeoutPrecedence(t *testing.T) {
 	id, err := Insert(ctx, NewClient(db), timeoutPrecedenceArgs{}, InsertOpts{Timeout: 20 * time.Millisecond})
 	require.NoError(t, err)
 
-	done := make(chan struct{})
-	go func() {
-		runToIdle(t, ctx, r)
-		close(done)
-	}()
+	done := make(chan error, 1)
+	go func() { done <- r.RunUntilIdle(ctx) }()
 	select {
-	case <-done:
+	case err = <-done:
+		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("the per-job timeout did not override the longer per-kind/default timeout")
 	}
