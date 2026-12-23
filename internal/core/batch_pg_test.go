@@ -5,7 +5,6 @@ package core
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -17,31 +16,7 @@ import (
 // expected number of statements.
 func TestInsertManyInsertsAllRowsInInputOrderPostgres(t *testing.T) {
 	t.Parallel()
-	db := NewPostgresIsolatedDB(t)
-	c := NewClient(db)
-	ctx := context.Background()
-
-	const n = 2500
-	items := batchItems(n)
-
-	res, err := InsertMany(ctx, c, items, BatchOpts{ChunkSize: 1000})
-	require.NoError(t, err)
-	assert.Equal(t, n, res.Inserted)
-	assert.Equal(t, 0, res.Skipped)
-	assert.Equal(t, 3, res.Chunks) // ceil(2500/1000)
-	require.Len(t, res.IDs, n)
-
-	assert.EqualValues(t, n, countRows(t, db, "jobs"))
-
-	rows := loadJobs(t, db, "deleted_at IS NULL")
-	byID := make(map[string]string, len(rows))
-	for _, r := range rows {
-		byID[r.ID] = string(r.Args)
-	}
-	for i, id := range res.IDs {
-		require.NotEmptyf(t, id, "IDs[%d]", i)
-		assert.JSONEq(t, fmt.Sprintf(`{"n":%d}`, i), byID[id])
-	}
+	insertManyInputOrderSuite(t, postgresOpener)
 }
 
 // TestInsertManyHonorsCallerTransactionPostgres is A2, the non-negotiable trap:
@@ -103,28 +78,7 @@ func TestInsertManyHonorsCallerTransactionPostgres(t *testing.T) {
 // in the error, and reports no id for a row that never landed.
 func TestInsertManyReportsPartialProgressPostgres(t *testing.T) {
 	t.Parallel()
-	db := NewPostgresIsolatedDB(t)
-	c := NewClient(db)
-	ctx := context.Background()
-
-	items := batchItems(250) // chunks of 100: [0,99] [100,199] [200,249]
-	items[210].Kind = ""     // empty Kind → completeRow's ValidationError, in chunk 2
-
-	res, err := InsertMany(ctx, c, items, BatchOpts{ChunkSize: 100})
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "chunk 2")
-	assert.ErrorIs(t, err, ErrValidation)
-
-	assert.Equal(t, 2, res.Chunks)
-	assert.Equal(t, 200, res.Inserted)
-	assert.EqualValues(t, 200, countRows(t, db, "jobs"), "the failing chunk rolled back whole")
-
-	require.Len(t, res.IDs, len(items), "IDs stays aligned to the input")
-	for i, id := range res.IDs[:200] {
-		assert.NotEmptyf(t, id, "IDs[%d] landed in a committed chunk", i)
-	}
-	assert.Equal(t, make([]string, len(items)-200), res.IDs[200:],
-		"a row that never landed has no id: its chunk failed")
+	insertManyPartialProgressSuite(t, postgresOpener)
 }
 
 // TestInsertManySkipsDuplicatesPerRowPostgres is A4 on Postgres: 250 unique_key
@@ -132,58 +86,7 @@ func TestInsertManyReportsPartialProgressPostgres(t *testing.T) {
 // 350 colliding IDs empty, each naming its holder in ExistingIDs, no error.
 func TestInsertManySkipsDuplicatesPerRowPostgres(t *testing.T) {
 	t.Parallel()
-	db := NewPostgresIsolatedDB(t)
-	c := NewClient(db)
-	ctx := context.Background()
-
-	const (
-		total         = 1000
-		ukCollisions  = 250
-		uakCollisions = 100
-	)
-	holders := make([]string, 0, ukCollisions+uakCollisions)
-	for i := range ukCollisions {
-		id, err := Enqueue(ctx, c, "pre", []byte(`{}`), InsertOpts{UniqueKey: fmt.Sprintf("uk-%d", i)})
-		require.NoError(t, err)
-		holders = append(holders, id)
-	}
-	for i := range uakCollisions {
-		id, err := Enqueue(ctx, c, "pre", []byte(`{}`), InsertOpts{UniqueActiveKey: fmt.Sprintf("uak-%d", i)})
-		require.NoError(t, err)
-		holders = append(holders, id)
-	}
-
-	items := make([]BatchItem, total)
-	for i := range items {
-		opts := InsertOpts{}
-		switch {
-		case i < ukCollisions:
-			opts.UniqueKey = fmt.Sprintf("uk-%d", i)
-		case i < ukCollisions+uakCollisions:
-			opts.UniqueActiveKey = fmt.Sprintf("uak-%d", i-ukCollisions)
-		}
-		items[i] = BatchItem{Kind: "batch.kind", Args: []byte(`{}`), Opts: opts}
-	}
-
-	res, err := InsertMany(ctx, c, items, BatchOpts{ChunkSize: 300})
-	require.NoError(t, err)
-	assert.Equal(t, total-ukCollisions-uakCollisions, res.Inserted, "650 land")
-	assert.Equal(t, ukCollisions+uakCollisions, res.Skipped, "350 collide")
-
-	emptyIDs := 0
-	for i, id := range res.IDs {
-		if id == "" {
-			emptyIDs++
-			assert.Less(t, i, ukCollisions+uakCollisions, "only the leading colliding rows should be empty")
-		}
-	}
-	assert.Equal(t, ukCollisions+uakCollisions, emptyIDs)
-
-	// Each skipped row names the pre-existing job holding its key; every row that
-	// landed has no holder.
-	require.Len(t, res.ExistingIDs, total, "ExistingIDs is aligned with IDs")
-	assert.Equal(t, holders, res.ExistingIDs[:ukCollisions+uakCollisions])
-	assert.Equal(t, make([]string, total-ukCollisions-uakCollisions), res.ExistingIDs[ukCollisions+uakCollisions:])
+	insertManySkipsDuplicatesSuite(t, postgresOpener)
 }
 
 // TestInsertManyIntraBatchDuplicatesNameTheSiblingThatLandedPostgres proves an

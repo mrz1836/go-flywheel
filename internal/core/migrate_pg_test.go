@@ -5,8 +5,6 @@ package core
 import (
 	"context"
 	"testing"
-
-	"github.com/mrz1836/go-foundation/ids"
 )
 
 // newBarePostgres mints a fresh, empty PostgreSQL schema with NO tables, so the
@@ -66,36 +64,7 @@ func TestMigratePostgres(t *testing.T) {
 // is rejected with SQLSTATE 23505, which the runtime's own collision check
 // (isUniqueViolation) reads as a unique violation.
 func TestMigratePostgresIdempotencyEnforced(t *testing.T) {
-	db := newBarePostgres(t)
-	if err := Migrate(t.Context(), db); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-
-	ctx := context.Background()
-	uk := "idempotency-key-1"
-	first := newJobRowWithUniqueKey(ids.NewID(), &uk)
-	if err := createJob(ctx, db, &first); err != nil {
-		t.Fatalf("first insert: %v", err)
-	}
-
-	dupKey := uk
-	second := newJobRowWithUniqueKey(ids.NewID(), &dupKey)
-	err := createJob(ctx, db, &second)
-	if err == nil {
-		t.Fatal("expected duplicate unique_key insert to be rejected, got nil error")
-	}
-	if !isUniqueViolation(err) {
-		t.Fatalf("expected a unique violation, got %v", err)
-	}
-
-	a := newJobRowWithUniqueKey(ids.NewID(), nil)
-	b := newJobRowWithUniqueKey(ids.NewID(), nil)
-	if err := createJob(ctx, db, &a); err != nil {
-		t.Fatalf("null-key insert a: %v", err)
-	}
-	if err := createJob(ctx, db, &b); err != nil {
-		t.Fatalf("null-key insert b: %v", err)
-	}
+	migrateIdempotencyEnforcedSuite(t, newBarePostgres)
 }
 
 // TestMigrateTwiceInAQuotedSchemaPostgres proves a second Migrate finds every
