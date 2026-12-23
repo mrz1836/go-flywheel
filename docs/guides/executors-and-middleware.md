@@ -1,7 +1,7 @@
 # Executors and middleware
 
-How to run one set of workers in two kinds of process, routed by executor class, and how to wrap every attempt
-with code of your own.
+How to run one set of workers in two kinds of process, routed by executor class, and how to run your own code
+around every attempt.
 
 <br>
 
@@ -14,9 +14,9 @@ with code of your own.
 
 ## Running one registry across two executors
 
-One `Registry`, one database, two very different processes: a long-running pool and a bounded one that
-must finish inside an invocation budget (Lambda, a Kubernetes Job, a CI step). `ExecutorClass` is what
-routes between them — a free-form label, not an enum.
+One registry and one database can serve two kinds of process: a long-running pool, and a bounded one that must
+finish inside an invocation budget (Lambda, a Kubernetes Job, a CI step). `ExecutorClass`, a label you choose,
+routes jobs between them.
 
 ```go
 // One registry, built once, compiled into both binaries. Both know every kind;
@@ -31,36 +31,44 @@ func newRegistry() *flywheel.Registry {
 
 **The long-running process** runs a `Node` on its class, and owns the scheduler:
 
+<!-- snippet:worker-process -->
 ```go
-// One driver, shared by the runners and the scheduler.
-driver := flywheel.NewPostgresDriver(db)
+// One driver and one registry, shared by the runners and the scheduler.
+driver, reg := flywheel.NewPostgresDriver(db), newRegistry()
 
 // A runner per queue: each claim stays an index probe, and a busy queue holds
 // back no other.
 runner := func(queue string) flywheel.RunnerConfig {
     return flywheel.RunnerConfig{
-        DB: db, Driver: driver, Registry: newRegistry(),
+        DB: db, Driver: driver, Registry: reg,
         Queues: []string{queue}, ExecutorClass: "worker", Concurrency: 4,
     }
 }
 
-node, _ := flywheel.NewNode(flywheel.NodeConfig{
+node, err := flywheel.NewNode(flywheel.NodeConfig{
     Runners:   []flywheel.RunnerConfig{runner("default"), runner("periodic")},
     Scheduler: &flywheel.SchedulerConfig{DB: db, Client: flywheel.NewClient(db), Driver: driver},
 })
-_ = node.Run(ctx)
+if err != nil {
+    return err
+}
+return node.Run(ctx)
 ```
 
-**The bounded process** builds a bare `Runner` and drains under a deadline that reserves a teardown
-margin below its own budget:
+**The bounded process** builds a bare `Runner`, on a driver and registry of its own, and drains under a deadline
+that reserves a teardown margin below its own budget:
 
+<!-- snippet:bounded-process -->
 ```go
-runner, _ := flywheel.NewRunner(flywheel.RunnerConfig{
-    DB: db, Driver: flywheel.NewPostgresDriver(db), Registry: newRegistry(),
-    Queues: []string{"default"}, ExecutorClass: "burst", Concurrency: 4,
+runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
+    DB: db, Driver: driver, Registry: reg,
+    Queues: []string{"default"}, ExecutorClass: "burst", Concurrency: concurrency,
 })
+if err != nil {
+    return err
+}
 
-// Reserve teardown time: a deadline set *at* the platform's limit gets the
+// Reserve teardown time: a deadline set at the platform's limit gets the
 // process killed mid-finalize.
 budget, cancel := context.WithTimeout(ctx, invocationBudget-teardownMargin)
 defer cancel()
@@ -72,18 +80,19 @@ case errors.Is(err, context.DeadlineExceeded):
     // Budget spent with work outstanding. Normal for a bounded invocation, not a
     // failure: the leftover jobs stay claimable for the next one.
 default:
-    return err // a real failure — an outdated schema or a database error
+    return err // a real failure: an outdated schema or a database error
 }
 ```
 
-**What `RunUntilIdle` guarantees.** It returns `nil` **only when no job is in a non-terminal state** —
-not merely when this runner found nothing to claim. A job another pool is still running, one this
-runner has in flight in its own worker pool, or one waiting out a retry backoff all keep it looping.
-That is why the deadline branch is separate: `context.DeadlineExceeded` means "budget spent", not
-"something broke". A transient database error does not end it either — it backs off and retries — and
-`flywheel.ErrRunnerStopped` is what it returns if `Stop` ended it before the queue drained. A job of a
-kind this runner does not register is not an error: it keeps the loop going until `UnknownKindGrace` has
-passed since the job's enqueue, and is then discarded (see
+**What `RunUntilIdle` guarantees.** It returns `nil` only when no job in the database is in a non-terminal
+state, on any queue and of any class, not merely when this runner found nothing to claim. A job another pool is
+still running, one waiting out a retry backoff, one scheduled for later, and a paused one all keep it looping.
+So in a shared database the deadline is the usual way it ends, and `context.DeadlineExceeded` means the budget
+was spent, not that something failed. A short database failure does not end it: it backs off and retries, and
+returns the error only once the [poll backoff](workers-and-concurrency.md#poll-and-retry-backoff) reaches its
+ceiling. It returns `flywheel.ErrRunnerStopped` if `Stop` ended it before the queue drained. A job of a kind
+this runner does not register is not an error: it keeps the loop going until `UnknownKindGrace` has passed since
+the job's enqueue, and is then discarded (see
 [Rolling deploys and new job kinds](deploys-and-kinds.md#rolling-deploys-and-new-job-kinds)).
 
 **Routing rules:**
@@ -95,17 +104,18 @@ passed since the job's enqueue, and is then discarded (see
 
 Leave a job unpinned unless it genuinely needs one pool's hardware, credentials, or budget.
 
-**Deploying the two binaries at different times is a rolling deploy across executors.** A job of a kind
-only the newer binary registers can be claimed by the older one, so
-[Rolling deploys and new job kinds](deploys-and-kinds.md#rolling-deploys-and-new-job-kinds) applies, its first-rollout caveat included.
+**Deploying the two binaries at different times is a rolling deploy across executors.** A job of a kind only the
+newer binary registers can be claimed by the older one, so
+[Rolling deploys and new job kinds](deploys-and-kinds.md#rolling-deploys-and-new-job-kinds) applies, its
+first-rollout caveat included.
 
-> **Several schedulers elect one leader.** The scheduler owns the periodic ticks *and* the stuck-lease
+> **Run a scheduler in the long-running process only.** The scheduler owns the periodic ticks and the lease
 > sweep that reclaims jobs whose executor died. Schedulers on one database elect a leader, and only the
-> leader ticks, sweeps and maintains, so giving every long-running process a scheduler is safe. A bounded
-> process, which by definition is not always running, still leaves `NodeConfig.Scheduler` nil: leading
-> only while it runs, it would hand the work back and forth for nothing.
+> leader does that work, so every long-running process may have one. A bounded process gains nothing from one: it
+> would stand by, or lead only until it exits.
 
-A complete, runnable version of this is [`examples/split-executors`](../../examples/split-executors).
+A complete, runnable version, on SQLite so that it needs no setup, is
+[`examples/split-executors`](../../examples/split-executors).
 
 <br>
 
@@ -115,6 +125,7 @@ A complete, runnable version of this is [`examples/split-executors`](../../examp
 returns one that runs in its place, so it can start a span, attach a tenant or a deadline policy to the
 context the worker gets, report a panic with the job's identity, or time the attempt:
 
+<!-- snippet:middleware -->
 ```go
 timing := func(next flywheel.AttemptFunc) flywheel.AttemptFunc {
     return func(ctx context.Context, a flywheel.Attempt) (flywheel.Result, error) {
@@ -126,10 +137,10 @@ timing := func(next flywheel.AttemptFunc) flywheel.AttemptFunc {
         return res, err
     }
 }
-runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
+cfg := flywheel.RunnerConfig{
     // DB, Driver, Registry, Queues, ...
     Middleware: []flywheel.Middleware{timing},
-})
+}
 ```
 
 - **Outermost first.** The first middleware runs first and returns last; the last one calls the worker.
@@ -140,7 +151,8 @@ runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
   as an error returned from `next`.
 - **It can steer.** The context it passes to `next` is the worker's; one derived from the context it
   received keeps the request id. The result and error it returns are what the Runner records, and
-  `Attempt.Outcome` says what that record will be. An `Observer` only watches.
+  `Attempt.Outcome` says what that record will be. One that does not call `next` skips the worker. An
+  [`Observer`](observability.md#observers-health-and-metrics) only watches.
 - **`Attempt`** is the attempt's identity: id, kind, queue, attempt and budget, run id, parent, tags, metadata,
   enqueue time, and how long it waited. Changing its fields changes nothing the worker sees.
 - Only registered kinds run through it, and a Runner without middleware calls the worker directly, at no

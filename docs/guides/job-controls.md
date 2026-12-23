@@ -15,11 +15,11 @@ history that records who changed what, and why.
 
 ## Changing one job
 
-**A waiting job can be moved, reprioritized, held, or released in place, and a finished one deleted,
-restored, or erased.**
-Each of these controls changes one job by its id and keeps its id, its lineage, and its history, which a
-cancel and a fresh enqueue would lose:
+**A waiting job can be moved, reprioritized, held, or released in place, and a finished one deleted, restored,
+or erased.** Each of these controls changes one job by its id and keeps its id, its lineage, and its history,
+which a cancel and a fresh enqueue would lose:
 
+<!-- snippet:reschedule-job -->
 ```go
 ctx = flywheel.WithActor(ctx, flywheel.Actor{Type: flywheel.ActorUser, ID: userID, Reason: "after the vendor window"})
 
@@ -41,10 +41,10 @@ its state: a time in the past makes an available job due at once, and a paused j
 `SetJobPriority` gives a waiting job another priority, at least 1; runners claim the lowest first. Setting
 the priority a job already has changes nothing.
 
-**Holding and releasing.** `PauseJob` holds an `available`, `retryable`, or `scheduled` job in `paused`,
-where no runner claims it, and `ResumeJob` returns a paused job to `available` with its `scheduled_at`
-kept, so a job paused while deferred stays deferred. Pausing a paused job, or resuming one that isn't
-paused, changes nothing. They are the single-job twins of `PauseByParent` and `ResumeByParent`.
+**Holding and releasing.** `PauseJob` holds an `available`, `retryable`, or `scheduled` job in `paused`, where
+no runner claims it, and `ResumeJob` returns a paused job to `available` with its `scheduled_at` kept, so a job
+paused while deferred stays deferred. Pausing a paused job, or resuming one that isn't paused, changes nothing.
+`PauseByParent` and `ResumeByParent` do the same for all of a parent's children.
 
 **Deleting, and undoing it.** `DeleteJob` deletes a finished job — `succeeded`, `cancelled`, or `discarded` —
 by setting its `deleted_at`. The job leaves every read and count of jobs and every control, and `RestoreJob`
@@ -80,15 +80,15 @@ and decides from the state it read, so a job claimed a moment earlier is refused
 attempt.
 
 **Each records who ran it.** A control that changes the job writes one entry to its history in the same
-transaction, under the context's actor (see [Who changed a job, and why](#who-changed-a-job-and-why)): `rescheduled` with the old
-and new time (`from`, `to`, in UTC), `reprioritized` with the old and new priority, `paused`, `resumed`,
-`deleted` with the job's `kind`, `state`, and the unique keys it had, `restored` with when it had been
-deleted, or `purged`, each with the state the job changed from (`from_state`). A call that changes nothing
-writes nothing.
+transaction, under the context's actor (see [Who changed a job, and why](#who-changed-a-job-and-why)):
+`rescheduled` with the old and new time (`from`, `to`, in UTC), `reprioritized` with the old and new priority,
+`paused`, `resumed`, `deleted` with the job's `kind`, `state`, and the unique keys it had, `restored` with when
+it had been deleted, or `purged`, each with the state the job changed from (`from_state`). A call that changes
+nothing writes nothing.
 
 **From the CLI.** `flywheel jobs reschedule <job-id> --at <RFC3339>`, `jobs priority <job-id> <priority>`,
-`jobs pause <job-id>`, `jobs resume <job-id>`, `jobs delete <job-id>` (with `--purge` to erase it), and `jobs
-restore <job-id>`, each with `--reason`; `jobs ls --deleted` lists the deleted jobs.
+`jobs pause <job-id>`, `jobs resume <job-id>`, `jobs delete <job-id>` (with `--purge` to erase it), and
+`jobs restore <job-id>`, each with `--reason`; `jobs ls --deleted` lists the deleted jobs.
 
 <br>
 
@@ -99,6 +99,7 @@ filter is a `JobQuery`, applied exactly as `QueryJobs` applies it, the latest-ru
 list of job ids, and each job changes the way its single-job control changes it, from the same states.
 Preview first with `DryRun`, then apply what you previewed:
 
+<!-- snippet:bulk-jobs -->
 ```go
 spec := flywheel.BulkSpec{
     Query:  flywheel.JobQuery{Kinds: []string{"fetch_report"}, States: []flywheel.JobState{flywheel.StateDiscarded}},
@@ -109,6 +110,9 @@ spec := flywheel.BulkSpec{
 preview, err := flywheel.BulkJobs(ctx, db, spec)
 // preview.Matched jobs matched; preview.Changed would change; preview.Skipped by reason;
 // preview.ByState and preview.ByKind; preview.Sample, the 20 newest it would change.
+if err != nil || preview.Matched == 0 {
+    return err // nothing matched, so there is nothing to pin an apply to
+}
 
 spec.DryRun = false
 spec.MaxJobs = int(preview.Matched) // never more than the preview counted
@@ -135,19 +139,22 @@ if the selection grew below the ceiling since (a job moved into the filter), it 
 `ErrBulkTooLarge` rather than act on a set nobody previewed, and you preview again. `MaxJobs` is 10,000 by
 default (`DefaultBulkMaxJobs`) and at most 100,000 (`MaxBulkJobs`). A spec bounded by neither a filter nor
 ids is refused with `ErrBulkUnbounded`, a `Query` for `Deleted` jobs with a `*ValidationError`, since no
-action may touch one by accident, and an option its action doesn't read with a `*ValidationError`.
+bulk action changes a deleted job, and an option its action doesn't read with a `*ValidationError`.
+
+Don't apply a preview that matched nothing. Its `Matched` is 0, which `MaxJobs` reads as the default, and its
+`ResumeAfter` is empty, which `MaxID` reads as no bound.
 
 **Batches, locks, and concurrent changes.** The apply walks the matches by id, `BatchSize` jobs (500 by
 default, at most 5,000) per transaction. Each batch re-reads its jobs through the filter itself under a row
 lock (`FOR UPDATE` on PostgreSQL), classifies each by the state it reads then, and changes only the rows
 still selected and in the action's source states. A job a concurrent call moved is classified by its new
-state; one that left the filter, because someone retried it to `succeeded` a moment earlier, say, is left
-alone and counted nowhere, so a forced retry never re-runs work that just finished. A batch holds its
+state. One that left the filter, for example because someone retried it a moment earlier and it succeeded, is
+left alone and counted nowhere, so a forced retry never re-runs work that just finished. A batch holds its
 jobs' locks until it commits, and a finalize of one of them waits that long. A delete is a
 `DeleteJob` of each, which `RestoreJob` undoes one at a time; there is no bulk purge.
 
 **A forced retry never doubles work.** `Retry.Force` also retries finished jobs, the incident recovery,
-but never one whose attempt still runs: a running job, or a cancelled one whose cancelled attempt hasn't
+but never one whose attempt still runs: a running job, or a cancelled one whose attempt hasn't
 returned, counts as `running`, and `Retry.AllowRunning` is ignored. It never puts two live jobs on one
 `UniqueActiveKey` either: of the jobs that share a free key, the first by id goes live and the rest stay
 finished, as `active_key`. `Stagger`, on a retry or a reschedule, makes job *i* of the *n* matched due at
@@ -159,6 +166,7 @@ it did so far, `Done` false and `ResumeAfter` the last id it passed, with an err
 the batch in flight rolls back whole, and the committed ones stay. Pass `ResumeAfter` as `After`, with the
 rest of the spec as it was, to continue: no job is repeated or skipped.
 
+<!-- snippet:bulk-resume -->
 ```go
 res, err := flywheel.BulkJobs(ctx, db, spec)
 if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -174,23 +182,30 @@ that batch back. A bulk cancel that ends the last pending children of a parent w
 the barrier's continuation once, as `CancelByParent` does, and never cancels a continuation it enqueued,
 even when the filter matches it.
 
-**A preview walks its whole selection.** A dry run reads every match up to `MaxJobs`, so its cost grows
-with the selection. A filter rare along the id order walks far without its explorer index: a dry run over
-1% of a million jobs takes 1.2 s without `jobs_explore_kind` and 0.25 s with it, and an apply of 100,000
-takes 7–8 s either way ([measured](../BENCHMARKS.md#bulk-controls-by-filter-a-dry-run-and-an-apply-at-1000000-jobs)).
-`ErrorContains` is PostgreSQL only, as it is for `QueryJobs`.
+**A preview walks its whole selection.** A dry run reads every match up to `MaxJobs`, so its cost grows with the
+selection. A filter rare along the id order walks far without its explorer index: a dry run over 1% of a million
+jobs takes 1.2 s without `jobs_explore_kind` and 0.25 s with it, and an apply of 100,000 takes 7–8 s either way
+([measured](../BENCHMARKS.md#bulk-controls-by-filter-a-dry-run-and-an-apply-at-1000000-jobs)). `ErrorContains`
+is PostgreSQL only, as it is for `QueryJobs`.
 
 <br>
 
 ## Who changed a job, and why
 
 **Every operator control records who ran it, and why.** Put the operator on the request's context once,
-with `WithActor`, and each control called with that context writes one entry to `job_audit` for every job
-or schedule it changes: `RetryJob`, `RetryJobWithOptions`, `CancelJob`, `PauseByParent`, `ResumeByParent`,
-`CancelByParent`, `Replay`, `ReplayByParent`, `SetPeriodicActive`, `DeletePeriodic`, `PausePeriodic`,
-`ResumePeriodic`, `TriggerPeriodic`, the single-job controls of [Changing one job](#changing-one-job), and
-`BulkJobs`.
+with `WithActor`, and each control called with that context writes one entry to `job_audit` for every job,
+queue, schedule, node or limiter it changes:
 
+| Target | Controls |
+|---|---|
+| One job | `RetryJob`, `RetryJobWithOptions`, `CancelJob`, and the controls of [Changing one job](#changing-one-job) |
+| Many jobs | `BulkJobs`, `Replay`, `ReplayByParent`, `PauseByParent`, `ResumeByParent`, `CancelByParent` |
+| A schedule | `SetPeriodicActive`, `DeletePeriodic`, `PausePeriodic`, `ResumePeriodic`, `TriggerPeriodic`, `SkipMissedFires` |
+| A queue | `PauseQueue`, `ResumeQueue`, `SetQueueConcurrency` |
+| A node | `RequestDrain` |
+| A limiter | `SetLimiterBudget` |
+
+<!-- snippet:with-actor -->
 ```go
 ctx = flywheel.WithActor(ctx, flywheel.Actor{
     Type:   flywheel.ActorUser,
@@ -201,33 +216,33 @@ ctx = flywheel.WithActor(ctx, flywheel.Actor{
 err := flywheel.CancelJob(ctx, db, jobID) // one "cancelled" entry, from the state the job was in
 ```
 
-An entry names its target (a job's id, or a schedule's slug), the action, the actor, and details: the
-state the job changed from, and what the call was told to do — a retry's options, whether a cancel fenced
-a running attempt, the parent a batched call was scoped to. A control called with no actor is recorded as
-`system`, with the context's request id. The runtime requires no reason: whether an action needs one is
-your policy, so check it before you call. An actor the history can't record — an unknown `Type`, a
-`Reason` over 1,024 bytes, a `Source` over 64 — is refused with a `*ValidationError` before anything is
-read or written.
+An entry names its target (a job's id, a schedule's slug, a queue's name, a node's id, or a limiter's resource),
+the action, the actor, and details: the state a job changed from, and what the call was told to do, such as a
+retry's options, whether a cancel fenced a running attempt, or the parent a batched call was scoped to. A
+control called with no actor is recorded as `system`, with the context's request id. The runtime requires no
+reason: whether an action needs one is your policy, so check it before you call. An actor the history can't
+record (an unknown `Type`, a `Reason` over 1,024 bytes, or a `Source` over 64) is refused with a
+`*ValidationError` before anything is read or written.
 
 Enqueues write no entry: who enqueued a job is its metadata (see
-[Tags, metadata, and who enqueued a job](enqueueing.md#tags-metadata-and-who-enqueued-a-job)). Neither does the lease sweep: its crashes are recorded in `job_runs`.
+[Tags, metadata, and who enqueued a job](enqueueing.md#tags-metadata-and-who-enqueued-a-job)). Neither does the
+lease sweep: its crashes are recorded in `job_runs`.
 
-**The history agrees with the change.** An entry is written in the transaction that makes its change —
-each batch's, for the batched calls — so it exists exactly when the change committed, and a caller's
-rollback removes both. A control reads the job under a row lock (`FOR UPDATE` on PostgreSQL) and records
+**The history agrees with the change.** An entry is written in the transaction that makes its change (each
+batch's, for the batched calls), so it exists exactly when the change committed, and a caller's rollback
+removes both. A control reads the job under a row lock (`FOR UPDATE` on PostgreSQL) and records
 the state it found there, so a concurrent change commits first and the entry names the state the job
-really changed from. A batch reads back the ids its update changed (`RETURNING id`, which its own statement
-carries), so a job a concurrent call moved, or one a replay left terminal for its key,
-gets no entry. A call that changes nothing writes nothing.
+changed from. A job that a batched call left as it was gets no entry. A call that changes nothing writes nothing.
 
 **Your own record, in the same transaction.** `WithAuditHook` runs your function on the control's
 transaction after the entries are written, with those entries, so an audit row of your own commits or
 rolls back with the change; the hook's error rolls the control back and is returned.
 
+<!-- snippet:audit-hook -->
 ```go
 ctx = flywheel.WithAuditHook(ctx, func(ctx context.Context, tx flywheel.Executor, entries []flywheel.AuditEntry) error {
     for _, e := range entries {
-        _, err := tx.Exec(ctx, `INSERT INTO app_audit (target, action, by, why) VALUES ($1, $2, $3, $4)`,
+        _, err := tx.Exec(ctx, `INSERT INTO app_audit (target, action, actor, reason) VALUES ($1, $2, $3, $4)`,
             e.TargetID, string(e.Action), e.Actor.ID, e.Actor.Reason)
         if err != nil {
             return err
@@ -238,8 +253,10 @@ ctx = flywheel.WithAuditHook(ctx, func(ctx context.Context, tx flywheel.Executor
 ```
 
 **Reading it.** `ListAudit` reads one target's history newest first, or the whole feed oldest first
-(`AuditOldest`), filtered by action, actor, and time, behind an opaque cursor, at most 200 entries a page:
+(`AuditOldest`), filtered by action, actor, and time, behind an opaque cursor, 50 entries a page by default and
+at most 200:
 
+<!-- snippet:list-audit -->
 ```go
 page, err := flywheel.ListAudit(ctx, db, flywheel.ListAuditParams{
     TargetType: flywheel.AuditTargetJob, TargetID: jobID, Limit: 20,
@@ -247,12 +264,14 @@ page, err := flywheel.ListAudit(ctx, db, flywheel.ListAuditParams{
 // page.Entries newest first; pass page.NextCursor as Cursor for the next page.
 ```
 
-**Keeping it.** Entries outlive the jobs they name: retention prunes the job and keeps its history, the
-record that it existed and of who acted on it. `SchedulerConfig.AuditRetention` bounds the table (see
-[Retention](scheduler-and-retention.md#retention)).
+**Keeping it.** Entries outlive the jobs they name: retention prunes the job and keeps its history, the record
+that it existed and of who acted on it. Entries are kept forever unless you set `SchedulerConfig.AuditRetention`
+(see [Retention](scheduler-and-retention.md#retention)).
 
-**From the CLI.** `flywheel jobs retry`, `cancel`, `reschedule`, `priority`, `pause`, `resume`, `delete`, and
-`restore`, and `schedule rm`, `enable`, and `disable` take `--reason`, and record the operating-system user
+**From the CLI.** The commands that change something take `--reason`: `flywheel jobs retry`, `cancel`,
+`reschedule`, `priority`, `pause`, `resume`, `delete` and `restore`, `flywheel schedule rm`, `enable`,
+`disable`, `pause`, `resume`, `trigger` and `skip`, `flywheel queues pause`, `resume` and `concurrency`,
+`flywheel limits set`, and `flywheel nodes drain`. They record the operating-system user
 with the source `cli`; `flywheel jobs history <job-id>` prints a job's history.
 
 `Migrate` creates the table. A host-owned schema gets it from the schema files, applied as
