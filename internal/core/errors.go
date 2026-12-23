@@ -230,9 +230,9 @@ type IndexDriftError struct {
 // matches exactly: printing two identical definitions under "drifted" and
 // advising reconciliation, which takes an ACCESS EXCLUSIVE lock, would send an
 // operator after the wrong problem. A performance index is repaired, without
-// blocking writers, by re-running the install with Concurrently; a correctness
-// index only through Reconcile, since dropping a unique index is a guarantee the
-// host gives up on purpose.
+// blocking writers, by re-running the install with Concurrently; any other index
+// only through Reconcile, since dropping a unique index is a guarantee the host
+// gives up on purpose, and an index with no Kind may be one.
 func (e *IndexDriftError) Error() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "flywheel: %d installed index(es) do not match the runtime's:", len(e.Drift))
@@ -246,12 +246,16 @@ func (e *IndexDriftError) Error() string {
 		}
 		fmt.Fprintf(&b, "\n  %s: invalid — a CREATE INDEX CONCURRENTLY that failed part-way left it unused by "+
 			"every query and maintained by every write; ", d.Name)
-		if d.Kind == IndexCorrectness {
-			b.WriteString("it is correctness-bearing, so rebuild it with reconciliation " +
-				"(IndexOpts.Reconcile or MigrateOpts.Reconcile, which locks the table for the rebuild)")
-		} else {
+		if d.Kind == IndexPerformance {
 			b.WriteString("re-run `flywheel migrate --concurrently` (IndexOpts.Concurrently or " +
 				"MigrateOpts.Concurrently) to rebuild it without blocking writers")
+		} else {
+			why := "it is not declared a performance index"
+			if d.Kind == IndexCorrectness {
+				why = "it is correctness-bearing"
+			}
+			b.WriteString(why + ", so rebuild it with reconciliation " +
+				"(IndexOpts.Reconcile or MigrateOpts.Reconcile, which locks the table for the rebuild)")
 		}
 		if d.Installed != d.Expected {
 			fmt.Fprintf(&b, "\n    installed: %s\n    expected:  %s", d.Installed, d.Expected)

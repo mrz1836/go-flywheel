@@ -470,9 +470,10 @@ type IndexDrift struct {
 	// Name is the index name, as both the runtime and the catalog call it.
 	Name string
 	// Kind is what the index is declared to be, by the runtime or by the host
-	// that passed it in ExtraIndexes. An invalid correctness index is rebuilt only
-	// through reconciliation. It is empty for a retired index, which nothing
-	// declares.
+	// that passed it in ExtraIndexes. An invalid index is rebuilt concurrently only
+	// when it is IndexPerformance, and otherwise through reconciliation. It is
+	// empty for a retired index, which nothing declares, and for a host's index
+	// passed without one.
 	Kind IndexKind
 	// Installed is the definition the catalog reports, or the empty string when
 	// the index is absent.

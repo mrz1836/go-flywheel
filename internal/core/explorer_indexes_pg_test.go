@@ -87,24 +87,33 @@ func TestInstalledExplorerIndexesInspectCleanPostgres(t *testing.T) {
 	assert.Empty(t, drift, "an extra index on another table is read back by name")
 }
 
-// TestAnInvalidHostCorrectnessIndexIsSentToReconcilePostgres proves the advice
-// for an invalid index follows the kind the host declared: Concurrently refuses
-// to rebuild a correctness index, so its error must not suggest Concurrently.
-func TestAnInvalidHostCorrectnessIndexIsSentToReconcilePostgres(t *testing.T) {
+// TestAnInvalidHostIndexIsSentToReconcilePostgres proves the advice for an
+// invalid index follows the kind the host declared: Concurrently rebuilds a
+// performance index alone, so the error for a correctness index, or for one with
+// no kind, must not suggest it.
+func TestAnInvalidHostIndexIsSentToReconcilePostgres(t *testing.T) {
 	t.Parallel()
-	db := NewPostgresIsolatedDB(t)
-	ctx := context.Background()
-	host := []Index{{
-		Name: "host_one_per_tag", Kind: IndexCorrectness, Table: "jobs",
-		DDL: `CREATE UNIQUE INDEX IF NOT EXISTS host_one_per_tag ON jobs (id, kind)`,
-	}}
-	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: host}))
-	mustExec(t, db, `UPDATE pg_index SET indisvalid = false
-		WHERE indexrelid = (current_schema() || '.host_one_per_tag')::regclass`)
+	for _, tc := range []struct {
+		name string
+		kind IndexKind
+	}{{"a correctness index", IndexCorrectness}, {"an index with no kind", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db := NewPostgresIsolatedDB(t)
+			ctx := context.Background()
+			host := []Index{{
+				Name: "host_one_per_tag", Kind: tc.kind, Table: "jobs",
+				DDL: `CREATE UNIQUE INDEX IF NOT EXISTS host_one_per_tag ON jobs (id, kind)`,
+			}}
+			require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: host}))
+			mustExec(t, db, `UPDATE pg_index SET indisvalid = false
+				WHERE indexrelid = (current_schema() || '.host_one_per_tag')::regclass`)
 
-	err := InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: host, Concurrently: true})
-	require.ErrorIs(t, err, ErrIndexDrift, "a correctness index is not rebuilt concurrently")
-	assert.Contains(t, err.Error(), "correctness-bearing, so rebuild it with reconciliation")
-	assert.NotContains(t, err.Error(), "--concurrently", "the advice that was just refused")
-	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: host, Reconcile: true}), "the advice works")
+			err := InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: host, Concurrently: true})
+			require.ErrorIs(t, err, ErrIndexDrift, "only a performance index is rebuilt concurrently")
+			assert.Contains(t, err.Error(), "so rebuild it with reconciliation")
+			assert.NotContains(t, err.Error(), "--concurrently", "the advice that was just refused")
+			require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: host, Reconcile: true}), "the advice works")
+		})
+	}
 }

@@ -16,7 +16,7 @@ func TestIndexDriftErrorDescribesAnInvalidIndex(t *testing.T) {
 	const def = `CREATE INDEX jobs_finished ON jobs (state, finalized_at DESC, id DESC)`
 
 	perf := (&IndexDriftError{Drift: []IndexDrift{
-		{Name: "jobs_finished", Installed: def, Expected: def, Invalid: true},
+		{Name: "jobs_finished", Kind: IndexPerformance, Installed: def, Expected: def, Invalid: true},
 	}}).Error()
 	assert.Contains(t, perf, "jobs_finished: invalid")
 	assert.Contains(t, perf, "flywheel migrate --concurrently")
@@ -30,8 +30,15 @@ func TestIndexDriftErrorDescribesAnInvalidIndex(t *testing.T) {
 	assert.Contains(t, correctness, "Reconcile", "a unique index is rebuilt only through reconciliation")
 	assert.NotContains(t, correctness, "--concurrently")
 
+	undeclared := (&IndexDriftError{Drift: []IndexDrift{
+		{Name: "host_index", Installed: "x", Expected: "x", Invalid: true},
+	}}).Error()
+	assert.Contains(t, undeclared, "Reconcile", "only a performance index is rebuilt concurrently")
+	assert.NotContains(t, undeclared, "--concurrently")
+	assert.NotContains(t, undeclared, "correctness-bearing", "nothing declared it so")
+
 	mixed := (&IndexDriftError{Drift: []IndexDrift{
-		{Name: "jobs_finished", Installed: def, Expected: def, Invalid: true},
+		{Name: "jobs_finished", Kind: IndexPerformance, Installed: def, Expected: def, Invalid: true},
 		{Name: "jobs_state", Installed: "CREATE INDEX jobs_state ON jobs (state)", Expected: "CREATE INDEX jobs_state ON jobs (state) WHERE x"},
 	}}).Error()
 	assert.Contains(t, mixed, "2 installed index(es)")
