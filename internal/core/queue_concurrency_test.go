@@ -19,6 +19,7 @@ type capWorker struct {
 	release  chan struct{}
 	inFlight atomic.Int32
 	peak     atomic.Int32
+	finished atomic.Int32
 }
 
 func newCapWorker() *capWorker { return &capWorker{release: make(chan struct{})} }
@@ -33,7 +34,10 @@ func (w *capWorker) Work(ctx context.Context, _ *Job[peakArgs]) (Result, error) 
 			break
 		}
 	}
-	defer w.inFlight.Add(-1)
+	defer func() {
+		w.inFlight.Add(-1)
+		w.finished.Add(1)
+	}()
 	select {
 	case <-w.release:
 	case <-ctx.Done():
@@ -41,9 +45,11 @@ func (w *capWorker) Work(ctx context.Context, _ *Job[peakArgs]) (Result, error) 
 	return Result{}, nil
 }
 
-// letGo lets n held jobs finish, waiting for each to be taken.
+// letGo lets n held jobs finish, waiting for each to end, so the count of running
+// jobs a test reads next is not the one from before.
 func (w *capWorker) letGo(t *testing.T, n int) {
 	t.Helper()
+	want := w.finished.Load() + int32(n) //nolint:gosec // a handful of jobs
 	for range n {
 		select {
 		case w.release <- struct{}{}:
@@ -51,6 +57,8 @@ func (w *capWorker) letGo(t *testing.T, n int) {
 			t.Fatal("no held job took the release")
 		}
 	}
+	require.Eventually(t, func() bool { return w.finished.Load() >= want }, 5*time.Second, time.Millisecond,
+		"the released jobs end")
 }
 
 // resetPeak restarts the high-water mark from what runs now.
