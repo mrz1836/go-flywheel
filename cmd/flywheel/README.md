@@ -176,6 +176,13 @@ Choose the worker that matches what you run locally:
 The command workers (`shell`, `python`, `mage`, `exec`) also accept `env`, `dir`,
 and `timeout_seconds`, and inherit the host env named in `runtime.env_allowlist`.
 
+On macOS and Linux, a command that runs past its timeout is killed with every
+process it started, so none is still running when the retry starts; on Windows
+only the command itself is killed. A command that exits 0 succeeds even when it
+left a process in the background. That process keeps running, but five seconds
+later it loses the command's output, so redirect its output if it is meant to
+stay up.
+
 ```yaml
 schedules:
   - slug: nightly-maintenance      # shell script (no executable bit needed)

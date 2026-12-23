@@ -2,6 +2,9 @@ package workers_test
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -106,4 +109,27 @@ func TestExecWorkerEnvAllowlist(t *testing.T) {
 		execJob(workers.ExecArgs{Command: "sh", Args: []string{"-c", `printf %s "$EXTRA"`}, Env: map[string]string{"EXTRA": "x"}}))
 	require.NoError(t, err)
 	assert.Equal(t, "x", res3.Output.(workers.ExecOutput).Stdout)
+}
+
+// TestExecWorkerNamesABadWorkingDirectory proves a command that cannot start
+// because of its directory says so, rather than naming the command, and is
+// retried: a directory can come back, as an unmounted volume does.
+func TestExecWorkerNamesABadWorkingDirectory(t *testing.T) {
+	t.Parallel()
+	command, err := exec.LookPath("sh")
+	require.NoError(t, err)
+	file := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	w := workers.ExecWorker{}
+	for name, dir := range map[string]string{
+		"missing":         filepath.Join(t.TempDir(), "absent"),
+		"not a directory": file,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := w.Work(t.Context(), execJob(workers.ExecArgs{Command: command, Args: []string{"-c", "true"}, Dir: dir}))
+			require.ErrorContains(t, err, "chdir "+dir)
+			assert.Equal(t, flywheel.ErrorTransient, w.Classify(err))
+		})
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"slices"
@@ -32,8 +33,9 @@ type ExecArgs struct {
 	Dir string `json:"dir,omitempty"`
 	// Stdin, when non-empty, is written to the command's standard input.
 	Stdin string `json:"stdin,omitempty"`
-	// TimeoutSeconds, when > 0, bounds the command's run time; the worker kills it
-	// and the attempt records a timeout outcome.
+	// TimeoutSeconds, when > 0, bounds the command's run time; the worker kills it,
+	// with every process it started (see ExecWorker), and the attempt records a
+	// timeout outcome.
 	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
 
@@ -54,6 +56,17 @@ type ExecOutput struct {
 // retryable error so flywheel's backoff ladder applies. It is the drop-in,
 // zero-Go replacement for a crontab line — strictly better than cron because each
 // run is retried, recorded, and overlap-protected by the lease.
+//
+// On Unix the command runs in a process group of its own, and an attempt that
+// times out or is cancelled kills the whole group, so nothing the command started
+// runs on beside the retry; elsewhere only the command itself is killed. The
+// group also keeps a terminal's Ctrl+C from reaching the command, which finishes
+// while the runner drains.
+//
+// A command that exits 0 succeeds, even when it left a process running in the
+// background. That process is left alone, but the attempt waits at most five
+// seconds for it to let go of the command's output, and what it writes there
+// afterwards fails and is not recorded: redirect a background process's output.
 type ExecWorker struct {
 	// EnvAllowlist names the host environment variables passed through to the
 	// child. A nil slice uses a small safe default (PATH, HOME, SHELL, LANG,
@@ -103,10 +116,15 @@ type execInvocation struct {
 	TimeoutSeconds int
 }
 
+// processWaitDelay is how long an attempt waits, once its command has exited or
+// been killed, for the processes that still hold the command's output to let go.
+const processWaitDelay = 5 * time.Second
+
 // runProcess executes inv and captures its outcome. It bounds the run with
 // TimeoutSeconds (when > 0), captures capped stdout/stderr and the exit code into
-// an ExecOutput, and shapes failures the way the Runner expects: a fired deadline
-// becomes the context error (classified as a timeout), a non-zero exit becomes an
+// an ExecOutput, and shapes failures the way the Runner expects: a context that
+// ended becomes the context error (a deadline is classified as a timeout), with
+// the command's process group killed; a non-zero exit becomes an
 // *execExitError carrying the code, and a start failure (e.g. command not found)
 // is wrapped so classify can mark it permanent. allow is the host-env allowlist
 // (nil uses the safe default, empty passes nothing); maxOut caps each captured
@@ -132,9 +150,15 @@ func runProcess(ctx context.Context, inv execInvocation, allow []string, maxOut 
 	}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	isolateProcess(cmd)
+	cmd.Cancel = func() error { return killProcess(cmd) }
+	cmd.WaitDelay = processWaitDelay
 
 	start := time.Now()
-	runErr := cmd.Run()
+	runErr := checkDir(inv.Dir)
+	if runErr == nil {
+		runErr = cmd.Run()
+	}
 	out := ExecOutput{
 		Stdout:     stdout.String(),
 		Stderr:     stderr.String(),
@@ -143,18 +167,47 @@ func runProcess(ctx context.Context, inv execInvocation, allow []string, maxOut 
 	if cmd.ProcessState != nil {
 		out.ExitCode = cmd.ProcessState.ExitCode()
 	}
-	if runErr == nil {
+	if runErr == nil || errors.Is(runErr, exec.ErrWaitDelay) {
+		// ErrWaitDelay means the command exited 0 and something it left running
+		// still held its output. The exit code is the command's verdict, and a
+		// retry would start that process again beside itself.
 		return out, nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		// The deadline/cancel fired and killed the process; surface the ctx error
-		// so the Runner classifies it as a timeout.
-		return out, fmt.Errorf("exec %q timed out: %w", inv.Command, ctxErr)
+		// The context ended the run; surface its error, so the Runner classifies a
+		// deadline as a timeout. The command can have exited by itself as the
+		// context ended, before the kill, so kill what it left running too.
+		if cmd.Process != nil {
+			_ = killProcess(cmd)
+		}
+		verb := "cancelled"
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			verb = "timed out"
+		}
+		return out, fmt.Errorf("exec %q %s: %w", inv.Command, verb, ctxErr)
 	}
 	if _, ok := errors.AsType[*exec.ExitError](runErr); ok {
 		return out, &execExitError{command: inv.Command, code: out.ExitCode}
 	}
 	return out, fmt.Errorf("exec %q failed to start: %w", inv.Command, runErr)
+}
+
+// checkDir reports whether a command can start in dir (empty is the daemon's
+// own). A start that fails on its directory reports the command's path, so
+// without this check a missing directory reads as a missing command. Resolving
+// "." inside dir also needs the permission that entering it does.
+func checkDir(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	if _, err := os.Stat(dir + string(os.PathSeparator) + "."); err != nil {
+		cause := err
+		if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+			cause = pathErr.Err
+		}
+		return &fs.PathError{Op: "chdir", Path: dir, Err: cause}
+	}
+	return nil
 }
 
 // classify maps a runProcess error to a flywheel.ErrorClass: an unresolvable
