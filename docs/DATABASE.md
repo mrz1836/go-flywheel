@@ -1,34 +1,33 @@
 # Database layers
 
 go-flywheel runs every statement on the executor its caller passes: a small interface over a pgx pool or
-transaction, a `database/sql` pool or transaction, the pool under a GORM handle, or an adapter of your own
+transaction, a `database/sql` pool or transaction, the one under an ORM included, or an adapter of your own
 ([The executor](#the-executor)). **Its writes on your behalf**, an insert, a batch of inserts and a seeded
-run, join your transaction when you hand them one, so a service enqueues atomically with its own writes.
-**A runner's work on each job** runs on the executor it was given: the claim, the run stub, lease renewals and
+run, join your transaction when you hand them one, so a service enqueues atomically with its own writes. **A
+runner's work on each job** runs on the executor it was given: the claim, the run stub, lease renewals and
 progress, the finalize with the follow-ups and barriers it writes, the run-log lines it captured, the
 queue-state read and `RunUntilIdle`'s pending count ([What a runner runs](#what-a-runner-runs)). So do **the
 lease sweep and the database limiter**: reclaiming expired leases, crashing their run stubs, the crash budget,
-and `DBLimiter`'s acquire, release and hold sweep
-([What the sweep and the limiter run](#what-the-sweep-and-the-limiter-run)). So do **the scheduler's own
-statements**: the periodic tick and the history of each fire, the periodic definitions with their pause,
-resume and manual trigger, the reconcile of declared periodics, the kind catalog and the node registry
-([What the scheduler runs](#what-the-scheduler-runs)). So does **maintenance**: retention and the control
-history's prune, the retention status read, the hourly stats rollup with its rebuild, backfill and normalize,
-and queue sampling ([What maintenance runs](#what-maintenance-runs)). So do **the job reads**: the job query
-and its count, a job, its detail and its runs, children and trees, a batch's progress, the running, finished,
-slow-run and depth views, the overview and the active counts ([What the job reads run](#what-the-job-reads-run)).
-So do **the run and stats reads**: the finish feed and a run's log lines, the stats with their series,
-baselines, anomalies and error groups, queue health, recent failures and queue-depth history, the control
-history, and the node, node-start and limiter listings
-([What the run and stats reads run](#what-the-run-and-stats-reads-run)). So do **the controls**: retrying,
-cancelling, pausing, rescheduling and deleting a job, the same by parent, replays, bulk actions by filter,
-pausing and capping queues, limiter budgets and drain requests, with the control history each writes, and the
-queue listing beside them ([What the controls run](#what-the-controls-run)). And so does **the schema
-tooling**: `Migrate`, adoption and the schema checks ([The schema in SQL files](#the-schema-in-sql-files)).
-Every statement is plain SQL, written by hand ([How the core writes SQL](#how-the-core-writes-sql)). A
-transaction the core needs, it begins on the executor you passed, or opens as a savepoint in your transaction
-when you passed one ([Pools and transactions](#pools-and-transactions)). SQLite is a first-class dialect
-throughout.
+and `DBLimiter`'s acquire, release and hold sweep ([What the sweep and the limiter
+run](#what-the-sweep-and-the-limiter-run)). So do **the scheduler's own statements**: the periodic tick and
+the history of each fire, the periodic definitions with their pause, resume and manual trigger, the reconcile
+of declared periodics, the kind catalog and the node registry ([What the scheduler
+runs](#what-the-scheduler-runs)). So does **maintenance**: retention and the control history's prune, the
+retention status read, the hourly stats rollup with its rebuild, backfill and normalize, and queue sampling
+([What maintenance runs](#what-maintenance-runs)). So do **the job reads**: the job query and its count, a
+job, its detail and its runs, children and trees, a batch's progress, the running, finished, slow-run and
+depth views, the overview and the active counts ([What the job reads run](#what-the-job-reads-run)). So do
+**the run and stats reads**: the finish feed and a run's log lines, the stats with their series, baselines,
+anomalies and error groups, queue health, recent failures and queue-depth history, the control history, and
+the node, node-start and limiter listings ([What the run and stats reads
+run](#what-the-run-and-stats-reads-run)). So do **the controls**: retrying, cancelling, pausing, rescheduling
+and deleting a job, the same by parent, replays, bulk actions by filter, pausing and capping queues, limiter
+budgets and drain requests, with the control history each writes, and the queue listing beside them ([What the
+controls run](#what-the-controls-run)). And so does **the schema tooling**: `Migrate` and the schema checks
+([The schema in SQL files](#the-schema-in-sql-files)). Every statement is plain SQL, written by hand ([How the
+core writes SQL](#how-the-core-writes-sql)). A transaction the core needs, it begins on the executor you
+passed, or opens as a savepoint in your transaction when you passed one ([Pools and
+transactions](#pools-and-transactions)). SQLite is a first-class dialect throughout.
 
 ## Contents
 
@@ -51,11 +50,12 @@ throughout.
 - [Soft delete](#soft-delete)
 - [Time](#time)
 - [Errors and supported drivers](#errors-and-supported-drivers)
-- [Using a GORM handle](#using-a-gorm-handle)
+- [Using an ORM](#using-an-orm)
 - [Writing an adapter](#writing-an-adapter)
 - [Changing the core's SQL](#changing-the-cores-sql)
 - [The schema in SQL files](#the-schema-in-sql-files)
-- [Adopting an existing database](#adopting-an-existing-database)
+- [A database without a version table](#a-database-without-a-version-table)
+- [Comparing a database with the schema files](#comparing-a-database-with-the-schema-files)
 - [How the schema ships](#how-the-schema-ships)
 
 ## Enqueueing in your transaction
@@ -65,8 +65,8 @@ throughout.
 | `pgx.Tx`, `*pgx.Conn`, `*pgxpool.Pool` | `InsertOpts.Exec` | `BatchOpts.Exec` | its `db` argument | `pgxexec.Wrap(tx)` |
 | `*sql.Tx`, `*sql.DB`, `*sql.Conn` | `InsertOpts.Exec` | `BatchOpts.Exec` | its `db` argument | `flywheel.WrapSQL(tx)` |
 
-A GORM transaction is a `database/sql` transaction underneath: wrap its connection with `WrapSQL`
-([Using a GORM handle](#using-a-gorm-handle)).
+An ORM over `database/sql` has a `*sql.Tx` under its own transaction type: take that and wrap it with
+`WrapSQL` ([Using an ORM](#using-an-orm)).
 
 `SeedRun`'s `db` argument is the only way to say where a seed writes, and it is required: when `db` can begin
 a transaction (a pool), the run and its finish entry are written in a transaction of their own; when `db` is
@@ -410,14 +410,12 @@ database's `now()` once, `SELECT now()`, and count their cutoffs and windows fro
 
 Every write outside those transactions commits on its own, one statement each: the progress row's creation and
 its updates across a quiet stretch or to the retention boundary, the rollup's prune of each table, and the
-backfill's inserts. GORM sent three of them inside a transaction of their own, `BEGIN`, the statement,
-`COMMIT`: the progress row's creation and the two prunes. A sample's insert and prune share one transaction, so
-on the leader the fence check guards both ([What the election runs](#what-the-election-runs)).
-Every delete is a hard delete, and retention and its status read reach soft-deleted jobs on purpose
-([Soft delete](#soft-delete)). A rolled hour's
-upsert names every column it overwrites, every column outside the table's primary key;
-`TestRollupUpsertColumns` holds those lists to the migrated tables, so a column added to a table but not to
-its upsert fails. `TestMaintenanceStatementCounts` pins these statements on both dialects.
+backfill's inserts. A sample's insert and prune share one transaction, so on the leader the fence check guards
+both ([What the election runs](#what-the-election-runs)). Every delete is a hard delete, and retention and its
+status read reach soft-deleted jobs on purpose ([Soft delete](#soft-delete)). A rolled hour's upsert names
+every column it overwrites, every column outside the table's primary key; `TestRollupUpsertColumns` holds
+those lists to the migrated tables, so a column added to a table but not to its upsert fails.
+`TestMaintenanceStatementCounts` pins these statements on both dialects.
 
 ## What the job reads run
 
@@ -446,7 +444,7 @@ for instance). None opens a transaction of its own, and none writes:
 Every statement on `jobs` leaves soft-deleted jobs out, as these reads always have; the reads of `job_runs`
 alone (`ListRuns`, `SlowRuns`, `CountRuns`) count and list a soft-deleted job's runs, as they always have. A
 primary-key lookup is `LIMIT 1`. A page's limit, and a count's cap, is bound on PostgreSQL and written into
-the text on SQLite, as GORM wrote it: PostgreSQL caches the plan of a prepared statement, and it plans a bound
+the text on SQLite: PostgreSQL caches the plan of a prepared statement, and it plans a bound
 limit differently from one in the text, which on a small table made a page of a parent's children three times
 slower. The reads name their columns (`SlowRuns`, `ListRuns` and `GetJob`'s run every column of `job_runs`,
 where they once selected `*`), so on a database whose schema is older than the binary they fail naming the
@@ -481,14 +479,14 @@ statements more. The progress read, the raw aggregate and those probes are the r
 same executor. Every statement on `jobs` leaves soft-deleted jobs out but one: the read of each failed
 job's final attempt behind `RecentFailures`, whose ids come from its page, which already left them out, so a
 job deleted between the two reads still gets its error. A page's limit is bound on PostgreSQL and written into
-the text on SQLite, as GORM wrote it; the feed's scan limit is bound on both, as its statement always had it.
-`ListAudit`'s direction is one of two literals, chosen by the `Order` it accepted. The reads name their
-columns (`ListAudit`, `ListNodes` and `ListRunLogs` once selected `*`), so on a database whose schema is older
-than the binary they fail naming the column it lacks, and read a JSON column (an entry's details, a node's
-runners and kinds, a line's attributes) as the bytes stored. On PostgreSQL, with no clock on the context,
-`ListRunFinishes`, `SampleQueueHealth`, `ListNodes`, `ListLimiters` and a `QueueDepthHistory` with no `To`
-first read the database's `now()`, one `SELECT now()`; `ListNodeStarts` with no `Until` compares with
-`now()` in its statement. `TestRunStatsReadStatementCounts` pins these statements on both dialects.
+the text on SQLite; the feed's scan limit is bound on both. `ListAudit`'s direction is one of two literals,
+chosen by the `Order` it accepted. The reads name their columns (`ListAudit`, `ListNodes` and `ListRunLogs`
+once selected `*`), so on a database whose schema is older than the binary they fail naming the column it
+lacks, and read a JSON column (an entry's details, a node's runners and kinds, a line's attributes) as the
+bytes stored. On PostgreSQL, with no clock on the context, `ListRunFinishes`, `SampleQueueHealth`,
+`ListNodes`, `ListLimiters` and a `QueueDepthHistory` with no `To` first read the database's `now()`, one
+`SELECT now()`; `ListNodeStarts` with no `Until` compares with `now()` in its statement.
+`TestRunStatsReadStatementCounts` pins these statements on both dialects.
 
 ## What the controls run
 
@@ -514,33 +512,27 @@ statements:
 | `RequestDrain` | the drain request's `UPDATE`, guarded on a running node with none; the `INSERT`, or, when it changed nothing, the node's `SELECT … LIMIT 1` | 2 |
 | `ListQueues` | `QueueDepths`' four reads, then every `job_queues` row by name, no transaction | 5 |
 
-**The lock order is the one GORM's statements took.** A single-job control locks its job's row before it
-changes anything, and a cancel locks the child before its parent. A batch locks its rows in id order, every
-batch of every control, so two operators acting at once on overlapping jobs wait for each other rather than
-deadlock: `TestConcurrentCancelByParentDoesNotDeadlockPostgres` runs two `CancelByParent` calls on one
-parent's children at once. On SQLite there is no `FOR UPDATE`: the transaction serializes writers.
+**The lock order is fixed.** A single-job control locks its job's row before it changes anything, and a cancel
+locks the child before its parent. A batch locks its rows in id order, every batch of every control, so two
+operators acting at once on overlapping jobs wait for each other rather than deadlock:
+`TestConcurrentCancelByParentDoesNotDeadlockPostgres` runs two `CancelByParent` calls on one parent's children
+at once. On SQLite there is no `FOR UPDATE`: the transaction serializes writers.
 
 **The control history** is written in the change's transaction: multi-row `INSERT`s of up to 500 entries,
 every column named, so a batch of more is two statements or more in it. The context's `AuditHook` runs after
 them, with an executor on that transaction (the control's own, or its savepoint in yours), so a row the hook
 writes commits and rolls back with the change, and its error rolls the change back.
 
-**Soft delete and implicit values, as GORM had them.** Every statement on `jobs` leaves soft-deleted jobs out,
+**Soft delete, limits and stamps.** Every statement on `jobs` leaves soft-deleted jobs out,
 the `UPDATE`s included, but two: `DeleteJob`'s and a bulk delete's hard delete (`deleteJobRowsOn`), and the
 check whether another job holds a key, since `jobs_unique_active_key` has no `deleted_at` condition. A batch's
-limit is bound on PostgreSQL and written into the text on SQLite, as GORM wrote it. Every stamp a control
+limit is bound on PostgreSQL and written into the text on SQLite. Every stamp a control
 writes, its history entries' included, is the database's `now()` on PostgreSQL, in the statement, unless the
 context carries a clock; the entries' `INSERT` returns it, for the entries handed to the `AuditHook`. A bulk
 action and a replay read `now()` once first, `SELECT now()`, and spread their due times from it. On SQLite
-`SetLimiterBudget` stamps `updated_at` from the local wall clock, as GORM's default `NowFunc` stamped a column
-its map left out; a new queue row or control-history entry whose clock reads zero takes the wall clock too, as
-GORM's `Create` filled a zero time. `TestControlStatementCounts` pins these statements on both dialects.
-
-**Where they differ from GORM's.** A batch's entries beyond 500 were written inside a savepoint
-`CreateInBatches` opened; they are now plain statements of the control's transaction, and a failure still
-rolls the control back. The entries' `INSERT` no longer reads back `details` with `RETURNING`, which nothing
-used, and a single-row read writes `LIMIT 1` where GORM bound the 1 on PostgreSQL. What a GORM handle's own
-settings no longer change is under [Using a GORM handle](#using-a-gorm-handle).
+`SetLimiterBudget` stamps `updated_at` from the local wall clock; a new queue row or control-history entry
+whose clock reads zero takes the wall clock too. `TestControlStatementCounts` pins these statements on both
+dialects.
 
 ## What the wake-ups run
 
@@ -606,10 +598,10 @@ database, and no generated query layer. The reasons are the job queue's own:
 - **Two dialects, one implementation.** PostgreSQL and SQLite share every statement except where they really
   differ (the claim, and a data-modifying `WITH` that SQLite lacks), and those differences are visible
   branches in one place rather than two generated packages.
-- **Measured.** On the claim, run stub and finalize, plain SQL on the executor sent exactly the statements
-  GORM sent, took a claim of 32 jobs on PostgreSQL from about 2.5 ms to 1.1–1.3 ms per call, and cut
-  allocations per job by half to two thirds; drain throughput, which the database bounds, showed no
-  significant change. sqlc, the generated layer measured beside it, binds a list on PostgreSQL only as an
+- **Measured.** On the claim, run stub and finalize, plain SQL on the executor sent exactly the statements the
+  query builder before it sent, took a claim of 32 jobs on PostgreSQL from about 2.5 ms to 1.1–1.3 ms per
+  call, and cut allocations per job by half to two thirds; drain throughput, which the database bounds, showed
+  no significant change. sqlc, the generated layer measured beside it, binds a list on PostgreSQL only as an
   array, and an array cost the claim its index (below).
 
 The rules every statement follows:
@@ -656,11 +648,10 @@ each failed job's final attempt behind `RecentFailures` (its ids come from a pag
 soft-deleted jobs out), and retention: its batches select soft-deleted finished jobs too and delete them hard,
 so their runs don't orphan, and `RetentionStatus` counts them as due.
 
-GORM added `deleted_at IS NULL` to any statement built on the job model by itself; plain SQL adds nothing by
-itself. So every SQL string in the core that names the `jobs` table is listed, with its decision, in
-`TestSoftDeleteInventory` (`internal/core/soft_delete_inventory_test.go`): either its declaration spells
-`deleted_at IS NULL`, or its entry says why it reaches soft-deleted jobs. A new statement fails that test
-until it is listed.
+Nothing adds `deleted_at IS NULL` to a statement by itself, so every SQL string in the core that names the
+`jobs` table is listed, with its decision, in `TestSoftDeleteInventory`
+(`internal/core/soft_delete_inventory_test.go`): either its declaration spells `deleted_at IS NULL`, or its
+entry says why it reaches soft-deleted jobs. A new statement fails that test until it is listed.
 
 ## Time
 
@@ -692,9 +683,8 @@ until it is listed.
   does. The stub, the renewal and the finalize then return what they stored, so the events and
   `LeaseRenewal` report the rows' times; an attempt's duration is measured on the runner's monotonic clock.
 - **A few stamps read the local wall clock on SQLite:** a barrier's clear of `updated_at`,
-  `SetLimiterBudget`'s `updated_at`, and a control-history entry or new queue row whose time reads zero. They
-  are the stamps GORM once filled from its `NowFunc`, whose default is that clock. On PostgreSQL they are the
-  database's `now()` like every other.
+  `SetLimiterBudget`'s `updated_at`, and a control-history entry or new queue row whose time reads zero. On
+  PostgreSQL they are the database's `now()` like every other.
 - **Every time is stored in UTC.** On SQLite only a single zone makes text order agree with time order, so the
   core converts each time it binds, whatever zone the clock or the caller gave it in, and a time reads back in
   UTC. An earlier release stored `jobs`, `job_periodics` and the limiter tables in the clock's zone;
@@ -746,60 +736,71 @@ match. Match go-flywheel's own sentinels (`ErrJobNotFound`, `ErrAlreadyEnqueued`
 with `errors.Is`, and a driver's own error and its code with `errors.As` (`*pgconn.PgError` and its `Code` on
 pgx).
 
-## Using a GORM handle
+## Using an ORM
 
-GORM's connection pool is `database/sql` underneath, so a GORM handle becomes an executor through `WrapSQL`.
-Wrap its pool once, at start, and wrap a transaction's connection wherever a call should join it (code
-written for the `*gorm.DB` API moves over as [`MIGRATING.md`](MIGRATING.md) describes):
+An ORM over `database/sql` keeps a `*sql.DB` under its own handle and a `*sql.Tx` under each transaction it
+opens, and has a way to reach both. Pass those to `WrapSQL`: the pool once, at start, and a transaction
+wherever a call should join it.
 
 ```go
-sqlDB, err := gdb.DB() // the pool: a Beginner and a ConnPinner, its dialect detected from the driver
-if err != nil { return err }
+// sqlDB is the *sql.DB under your ORM's handle, wrapped once at start: a Beginner and a ConnPinner, its
+// dialect detected from the driver.
 db := flywheel.WrapSQL(sqlDB) // Migrate, NewClient, RunnerConfig.DB, SchedulerConfig.DB, reads, controls
 
-err = gdb.Transaction(func(tx *gorm.DB) error {
-    // ... your own writes on tx ...
-    // The statements join tx. On SQLite, add flywheel.WithDialect(flywheel.DialectSQLite).
-    ex := flywheel.WrapSQL(tx.Statement.ConnPool)
-    if _, err := flywheel.Insert(ctx, client, SendInvoice{ID: id}, flywheel.InsertOpts{Exec: ex}); err != nil {
-        return err
-    }
-    return flywheel.CancelJob(ctx, ex, staleID) // a savepoint in tx
-})
+// tx is the *sql.Tx under a transaction your ORM opened, after your own writes on it. It can't name its driver.
+ex := flywheel.WrapSQL(tx, flywheel.WithDialect(flywheel.DialectOfDB(sqlDB)))
+if _, err := flywheel.Insert(ctx, client, SendInvoice{ID: id}, flywheel.InsertOpts{Exec: ex}); err != nil {
+    return err // your ORM rolls back
+}
+if err := flywheel.CancelJob(ctx, ex, staleID); err != nil { // a savepoint in tx
+    return err
+}
+return nil // your ORM commits
 ```
 
-A handle opened with `PrepareStmt` wraps its pool in a GORM type of its own: take the pool from `gdb.DB()`, or
-begin through that type to keep it ([one helper for a GORM application](MIGRATING.md#a-gorm-application)). On
-SQLite, the pool is the one GORM's dialector opened, with its DSN, so `_txlock=immediate` in that DSN still
-takes the write lock at each `BEGIN` the core sends.
+The ORM still commits or rolls back the transaction it opened; the executor never does. On SQLite, the pool is
+the one the ORM opened, with its DSN, so `_txlock=immediate` in that DSN still takes the write lock at each
+`BEGIN` the core sends.
 
-**What GORM no longer sees or shapes.** In every area of the runtime, from an insert to a runner's claim, a
-schedule's fire, a rollup, a read and a control, the statements go to the database through the pool, not
-through GORM, and GORM begins none of their transactions. So nothing set on the handle reaches them:
+- **Wrap the `*sql.DB`, not a type the ORM puts in front of it.** An ORM may keep its pool behind a type of its
+  own, a prepared-statement cache for one. `WrapSQL` runs statements through any value with `ExecContext`,
+  `QueryContext` and `QueryRowContext`, but it begins a transaction only on one whose `BeginTx` returns a
+  `*sql.Tx`, and lends `Migrate` a connection for its lock only from a `*sql.DB`. A runner refuses an executor
+  that can't begin. To keep such a wrapper, begin through it in [an adapter of your own](#writing-an-adapter).
+- **No transaction means a nil `Exec`.** Code that looks for a transaction on its context and finds none
+  leaves `InsertOpts.Exec` nil, which is the client's own executor, rather than wrapping a nil `*sql.Tx`.
 
-- **The logger, callbacks and plugins** see none of the statements. To trace them, use a driver-level tracer
-  (pgx's `QueryTracer` sees every statement, GORM's PostgreSQL driver included), and go-flywheel's observers
-  or `flywheelotel` for jobs. A test that held or counted the runtime's statements through a callback puts a
-  wrapper in front of the pool instead ([Tests](MIGRATING.md#tests-flywheeltest)).
+**What the ORM doesn't see or shape.** The runtime's statements go to the database through the pool, not
+through the ORM, and the ORM begins none of their transactions. So nothing set on its handle reaches them:
+
+- **The logger, callbacks and plugins** see none of the statements. To trace them, use the driver: a pgx
+  `QueryTracer` sees every statement, on a pgx pool as `ConnConfig.Tracer`, or on a `*sql.DB` opened from a
+  `pgx.ConnConfig` with `stdlib.OpenDB`. For jobs rather than statements, use go-flywheel's observers or
+  `flywheelotel`. A test that holds or counts the runtime's statements puts a wrapper in front of the pool.
 - **A plugin that routes reads to a replica routes nothing.** A read goes to the executor you pass it: to read
   from a replica, wrap a pool opened on the replica and pass that. Keep `WaitForJob` and every write on the
   primary.
-- **`TranslateError`** turns no error into GORM's sentinels: a database error is the driver's
-  ([Errors and supported drivers](#errors-and-supported-drivers)). A replay or bulk batch that loses a race for
-  a `UniqueActiveKey` and runs out of reruns returns the driver's unique violation, not
-  `gorm.ErrDuplicatedKey`; a forced retry still returns `ErrAlreadyEnqueued`.
-- **`NowFunc`** stamps nothing: a time comes from the database's `now()` on PostgreSQL, from the call's
+- **Error translation** doesn't apply: a database error is the driver's ([Errors and supported
+  drivers](#errors-and-supported-drivers)). A replay or bulk batch that loses a race for a `UniqueActiveKey`
+  and runs out of reruns returns the driver's unique violation, not the ORM's own error for one; a forced
+  retry still returns `ErrAlreadyEnqueued`.
+- **The ORM's clock** stamps nothing: a time comes from the database's `now()` on PostgreSQL, from the call's
   clock on SQLite or when the context carries one, or for a few stamps from the local wall clock
   ([Time](#time)).
-- **`DisableNestedTransaction`** changes nothing: a call handed your transaction opens a savepoint of its own
-  ([Pools and transactions](#pools-and-transactions)).
-- **A clock set on the handle's context** (`gdb.WithContext`) is not read: put it on the `ctx` you pass each
-  call.
-- **A dialector configured `WithoutReturning`** fails no batch control: each batch's `UPDATE` carries its own
-  `RETURNING id`.
+- **A setting that turns nested transactions off** changes nothing: a call handed your transaction opens a
+  savepoint of its own ([Pools and transactions](#pools-and-transactions)).
+- **A context set on the ORM's handle** is not read. Put a clock (`clock.WithClock`) and a request id
+  (`ctxutil.WithRequestID`) on the `ctx` you pass each call.
 
-**The audit hook** receives an executor on the control's transaction, not a GORM handle: write your own row
-with its `Exec`, and it commits and rolls back with the change.
+**The audit hook** receives an executor on the control's transaction, not an ORM handle: write your own row
+with its `Exec`, and it commits and rolls back with the change. A hook that must write through the ORM needs the
+control run inside a transaction the ORM opened: hand the control that transaction's executor, and let the hook
+write through the ORM's side of it. Its change, its history entry and your row still commit together. A batched
+control (`BulkJobs`, `CancelByParent` and the other `…ByParent` controls) commits each batch on its own when it
+runs on a pool; inside your transaction every batch waits for your commit.
+
+**In tests,** `flywheeltest.NewSQLDB(t)` returns a migrated in-memory SQLite `*sql.DB`: open the ORM on it as an
+existing connection and wrap it with `WrapSQL`, and both see one database.
 
 ## Writing an adapter
 
@@ -933,14 +934,12 @@ internal/core/migrations/
     └── 0003_periodic_policies.sql
 ```
 
-`0001_baseline.sql` creates the fifteen tables exactly as `AutoMigrate` did in every earlier release: the
-same columns in the same order, with the same types, defaults, nullability and primary keys.
+`0001_baseline.sql` creates the fifteen tables the runtime had when the files began.
 `0002_leader_election.sql` adds `job_leaders`, the lease the Schedulers elect their leader through
 ([What the election runs](#what-the-election-runs)). `0003_periodic_policies.sql` adds three columns to
 `job_periodics`, a schedule's overlap and catch-up policies (`overlap_policy`, `catch_up_policy`,
 `max_catch_up`), each `NOT NULL` with a default that is the behavior before it existed. What the files build is held to the expected catalogs
-generated from them (below): the first one records the tables every earlier release built, and adoption
-compares a database with each of them.
+generated from them (below).
 
 **The rules for a schema file:**
 
@@ -999,12 +998,11 @@ internal/core/catalogs/
 Each lists the runtime's tables as the catalog reads them back once the files up to that one are applied:
 every column in order, with its type as the catalog spells it (`int8`, `timestamptz`, `jsonb` on
 PostgreSQL; the declared type on SQLite), whether it is `NOT NULL`, its default as read back (`'{}'::jsonb`),
-PostgreSQL's length and time precision, and each table's primary key. Adoption compares a database with each
-of them, to find the version it already holds; `InspectSchema` and the runtime's startup check compare it with
-the last one's. They are
-generated, never written by hand: `TestExpectedCatalogsMatchTheSchemaFiles` and its PostgreSQL mirror apply
-the files to a scratch database, read its catalog, and require the JSON to match, and with
-`FLYWHEEL_UPDATE_GOLDEN=1` they write it instead. They sit outside `migrations/`, so that directory holds
+PostgreSQL's length and time precision, and each table's primary key. `InspectSchema`, `Migrate`'s gap check
+and the runtime's startup check compare a database with the last one's; `SchemaDiff` compares it with the
+first's. They are generated, never written by hand: `TestExpectedCatalogsMatchTheSchemaFiles` and its
+PostgreSQL mirror apply the files to a scratch database, read its catalog, and require the JSON to match, and
+with `FLYWHEEL_UPDATE_GOLDEN=1` they write it instead. They sit outside `migrations/`, so that directory holds
 SQL alone.
 
 **The migration lock.** On PostgreSQL, handed an executor that is a `ConnPinner` (`WrapSQL` over a `*sql.DB`,
@@ -1019,13 +1017,17 @@ serializing the callers is yours. SQLite takes no lock: it has one writer.
 
 1. **The schema files.** A fresh database, one with neither `job_schema_migrations` nor any of the runtime's
    tables (tables of your own don't count), gets every file. A versioned one gets the checksum check, then
-   the files it hasn't recorded. One with the tables but no `job_schema_migrations`, which an earlier
-   release installed or a host's migration tool built, is adopted ([below](#adopting-an-existing-database)),
-   and then gets the files after those it already holds.
+   the files it hasn't recorded. One with the tables but no `job_schema_migrations` is refused with
+   `ErrSchemaUnversioned`, before anything changes ([below](#a-database-without-a-version-table)).
 2. **The gap check.** One catalog query reads the tables' columns, and any table or column the last
-   expected catalog declares and the database lacks is added, as it would be on adoption. It is the repair
+   expected catalog declares and the database lacks is added: a table with a `CREATE TABLE`, a column with
+   `ALTER TABLE … ADD COLUMN`, each with its type, `NOT NULL` and default, and each table's additions in one
+   transaction, under `SET LOCAL lock_timeout` when `MigrateOpts.LockTimeout` is set. This is the repair
    for a table or column dropped by hand, which `ErrSchemaOutdated` tells an operator to run `Migrate` for.
-   A type, default or nullability difference is left alone here; `InspectSchemaWithOptions` reports it.
+   A missing column that can't be added in place (a `NOT NULL` column without a default, or a primary-key
+   column) stops it with a `SchemaIncompatibleError` before it adds any. A type, default or nullability
+   difference is left alone here; `InspectSchemaWithOptions` reports it. `TestCatalogDDLRebuildsTheBaseline`
+   proves the generated statements build exactly what the first file builds.
 3. **The stored times, on SQLite.** Any time in another zone or format than the stored one is rewritten in UTC
    ([Time](#time)).
 4. **The storage parameters.**
@@ -1037,38 +1039,36 @@ command that migrates on every run never waits on a long-running process writing
 the third step reads every table through to find nothing to rewrite, so its cost grows with the database:
 around a third of a second for 100,000 jobs on a busy laptop.
 
-## Adopting an existing database
+## A database without a version table
 
-Every database an earlier release installed has the first file's fifteen tables but no
-`job_schema_migrations`. Some were built by `Migrate` through GORM's `AutoMigrate`, some by a host's own
-migration tool, and some are a few releases behind; a host's tool may also have applied later files, which it
-records in a history table of its own. The first `Migrate` that meets one adopts it in place, under the
-migration lock on PostgreSQL ([above](#the-schema-in-sql-files)):
+`Migrate` returns `ErrSchemaUnversioned` when it finds any of the runtime's tables but no
+`job_schema_migrations`: it can't tell which files the database already holds. Nothing has changed. What to do
+depends on who owns the schema:
 
-1. It reads the tables' columns and primary keys from the catalog, in one query, and finds the version the
-   database already holds: the latest whose expected catalog it lacks no more of than the first's, since
-   every file only adds. A database an earlier release installed holds version 1, what `0001_baseline.sql`
-   builds and what `AutoMigrate` built; one a host's tool brought to version 2 holds 2. It compares the
-   tables with that version's expected catalog.
-2. If any difference is incompatible (the table below), or any missing column can't be added in place (a
-   `NOT NULL` column without a default, or a primary-key column), it returns a `SchemaIncompatibleError`
-   listing every one, with what was expected and what was found. No statement has run: the database is as
-   it was, and nothing is recorded.
-3. It adds what is missing: a missing table with a `CREATE TABLE`, and a missing column with `ALTER TABLE …
-   ADD COLUMN`, each from the expected catalog, with its type, `NOT NULL` and default. Each table's
-   additions run in their own transaction, under `SET LOCAL lock_timeout` when `MigrateOpts.LockTimeout` is
-   set. `TestCatalogDDLRebuildsTheBaseline` proves the generated statements build exactly what the file
-   builds.
-4. In one transaction, it creates `job_schema_migrations` and records every file up to that version, each
-   with its checksum, as applied.
-5. It applies the later schema files through the usual path.
+- **`Migrate` owns it.** v0.43 or an older release migrated the database last, before the version table
+  existed. Open it once with v0.47.0, which compares the tables, adds what they lack and records the files they
+  hold, then upgrade:
 
-It never changes a column's type or default (no `ALTER TYPE`, no `SET DEFAULT`) and never rebuilds a
-table, and it rewrites no row, except that on SQLite the same `Migrate` then rewrites in UTC any time stored in
-another zone ([Time](#time)). Every step is safe to repeat: a run cut short leaves columns behind and no record,
-and the next `Migrate` compares again, finds them, and finishes. A catalog read that fails is an error, never
-a verdict that the tables are missing. Two concurrent adoptions on PostgreSQL, each under the lock, run one
-after the other, and the second finds the database versioned.
+  ```bash
+  go run github.com/mrz1836/go-flywheel/cmd/flywheel@v0.47.0 migrate --config flywheel.yaml
+  ```
+
+  or, in a program that calls `flywheel.Migrate`, run it once built with v0.47.0. Any release from v0.44.0 on
+  has already recorded its files, so a database one of those migrated needs nothing.
+- **Your own migration tool owns it.** The database is as it should be, and `Migrate` is the wrong call: apply
+  the schema files with your tool ([Host-owned
+  install](INTEGRATING.md#host-owned-install-your-migration-tool)). The runtime never needs the version table.
+  To hand the schema over to `Migrate`, see [Switching modes](INTEGRATING.md#switching-modes).
+
+If v0.47.0 stops with a `SchemaIncompatibleError`, a column differs in a way it doesn't change in place;
+[the runbook](RUNBOOK.md#symptom-migrate-refuses-an-incompatible-schema) has the fix for each type.
+
+## Comparing a database with the schema files
+
+`InspectSchema`, `InspectSchemaWithOptions`, `SchemaDiff`, `flywheel doctor` and the startup checks compare the
+tables' columns and primary keys, read from the catalog, with an expected catalog. The comparison itself
+changes nothing. A catalog read that fails is an error, never a
+verdict that the tables are missing.
 
 **What counts as a difference.** Never: a table, column, index or constraint the runtime doesn't declare;
 the order of the columns, since a column a later release added comes last; whether a primary-key column is
@@ -1100,9 +1100,9 @@ and each difference is compatible, when the runtime's SQL works on it unchanged,
 `job_error_groups_hourly.first_run_id` and `last_run_id`. `job_audit.target_id` is not one: it also holds
 queue names and schedule slugs. Nor is `job_leaders.holder`: it holds a node's id or one a Scheduler mints,
 and nothing joins it to another table. When `jobs.id`, `job_runs.id`, `job_runs.job_id` and
-`job_run_finishes.run_id` are all `uuid`, a missing column that holds a job's or a run's id is added as
-`uuid` too. One behavior differs on `uuid`: a read by a malformed id (`flywheel jobs show not-an-id`) fails
-with the database's error instead of reporting the job not found.
+`job_run_finishes.run_id` are all `uuid`, `Migrate`'s gap check and `SchemaDiff` add a missing column that holds
+a job's or a run's id as `uuid` too. One behavior differs on `uuid`: a read by a malformed id (`flywheel jobs
+show not-an-id`) fails with the database's error instead of reporting the job not found.
 
 There is no option to accept an incompatible difference. Each one changes how the runtime behaves: a filter
 that fails, times that sort wrong, a number that overflows, an insert that fails. The fix is the host's own
@@ -1136,13 +1136,13 @@ a statement ends at a semicolon that ends a line, and no comment line sits insid
 
 **The version table is `Migrate`'s alone.** A host-owned database has no `job_schema_migrations`: its tool
 keeps its history in a table of its own, under another name. Only `Migrate` and `SchemaVersion` read the
-version table; the startup checks, `InspectSchema` and adoption read the catalog, so
-`TestHostOwnedInstallNeverNeedsTheVersionTable` runs a Node, a Runner and a Scheduler end to end on a
-database built from the files with no version table at all.
+version table; the startup checks and `InspectSchema` read the catalog, so
+`TestHostOwnedInstallNeverNeedsTheVersionTable` runs a Node, a Runner and a Scheduler end to end on a database
+built from the files with no version table at all.
 
 **From before the files.** `SchemaDiff(ctx, db)`, and `flywheel schema diff`, return the statements that
-bring a database's tables to the first schema file without running them: adoption's own statements,
-generated by the same code, so a host whose tool owns a database from before the files gets exactly what
-`Migrate` would add, and then records the first file as applied in its tool and applies the files after it
+bring a database's tables to the first schema file without running them. A host whose tool owns a database from
+before the files runs them, records the first file as applied in its tool and applies the files after it
 ([Moving an existing database onto the files](INTEGRATING.md#moving-an-existing-database-onto-the-files)).
-A difference adoption would refuse fails it with a `SchemaIncompatibleError`.
+An incompatible difference ([above](#comparing-a-database-with-the-schema-files)) fails it with a
+`SchemaIncompatibleError`.

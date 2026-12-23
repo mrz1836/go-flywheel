@@ -281,7 +281,7 @@ write each one to run under any of them:
 
 Each schema file has an expected catalog beside it, `internal/core/catalogs/<dialect>/NNNN_slug.json`: what
 the database's catalog reads back once the files up to that one are applied, which `InspectSchema`, the
-startup check and adoption compare a database with. Generate the new file's on both dialects, never by hand:
+startup check compare a database with. Generate the new file's on both dialects, never by hand:
 
 ```bash
 FLYWHEEL_UPDATE_GOLDEN=1 go test -run 'TestExpectedCatalogsMatchTheSchemaFiles$' ./internal/core/

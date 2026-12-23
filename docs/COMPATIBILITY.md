@@ -118,8 +118,8 @@ nothing to keep can stay.
 4. **Say so in the release notes,** under Deprecated: what, why, and a one-line migration.
 
 **Example: `ListActiveByKind`.** It was deprecated in v0.26.0, so it could be removed from v0.27.0 on, and it
-was removed with the move from `*gorm.DB` to the executor ([below](#a-change-that-cant-be-staged)). The
-forwarder read:
+was removed with the move to the executor ([below](#a-change-that-cant-be-staged)). The
+forwarder read, with its parameters left out:
 
 ```go
 // ListActiveByKind returns the non-terminal jobs of a kind, each with its args.
@@ -127,8 +127,8 @@ forwarder read:
 // Deprecated: ListActiveByKind is unbounded by contract and returns args; use
 // InsertOpts.UniqueActiveKey, which answers the same question with one index
 // probe.
-func ListActiveByKind(ctx context.Context, db *gorm.DB, kind string) ([]JobArgsView, error) {
-	return core.ListActiveByKind(ctx, db, kind) //nolint:staticcheck // forwards a deprecated function under its own deprecation
+func ListActiveByKind(…) ([]JobArgsView, error) {
+	return core.ListActiveByKind(…) //nolint:staticcheck // forwards a deprecated function under its own deprecation
 }
 ```
 
@@ -187,11 +187,12 @@ that nearly every signature takes. Such a change still ships in a minor release,
 migration is a uniform, compiler-guided edit at each call site; it always ships with a migration guide and a
 BREAKING release note.**
 
-**Example: the executor.** The first release after v0.45.0 replaced `*gorm.DB` with `flywheel.Executor` in
-every signature that took one, and dropped GORM from the module's dependencies. It shipped under that rule:
-the compiler names every call site, and each one changes the same way (wrap the pool or transaction you
-already hold), so it came with no shim, which would have kept GORM in every host's module graph, no
-rewriting tool and no announcement release, and with [the migration guide](MIGRATING.md) and a BREAKING
+**Example: the executor.** The first release after v0.45.0 made `flywheel.Executor` the database type in every
+signature that takes one, and dropped the database library those signatures had named from the module's
+dependencies. It shipped under that rule: the compiler names every call site, and each one changes the same way
+(wrap the pool or transaction you already hold), so it came with no shim, which would have kept that library in
+every host's module graph, no rewriting tool and no announcement release, and with
+[the migration guide](https://github.com/mrz1836/go-flywheel/blob/v0.47.0/docs/MIGRATING.md) and a BREAKING
 release note.
 
 <br>
@@ -218,6 +219,9 @@ a default, in a new numbered schema file.
 [Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database) says how to apply it, and
 it is part of this promise: a database migrated for a release keeps working with the previous release's
 binaries.
+
+`Migrate` upgrades any database that v0.44.0 or a later release has migrated. An older one goes through v0.47.0
+first ([A database without a version table](DATABASE.md#a-database-without-a-version-table)).
 
 <br>
 

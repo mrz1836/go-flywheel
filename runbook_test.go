@@ -17,8 +17,10 @@ import (
 const runbook = "docs/RUNBOOK.md"
 
 // TestRunbookSnippetsCompile proves every Go block the runbook marks
-// `<!-- snippet:NAME -->` is code this file compiles, as
-// TestMigratingGuideSnippetsCompile does for the upgrade guide.
+// `<!-- snippet:NAME -->` is code this file compiles: it equals, with tabs read
+// as four spaces, the region between `// snippet:NAME` and `// end snippet` in
+// one of the functions below. Every region is in the runbook too, so none is
+// compiled for nothing.
 func TestRunbookSnippetsCompile(t *testing.T) {
 	t.Parallel()
 	requireSnippetsCompiled(t, runbook, "runbook_test.go")

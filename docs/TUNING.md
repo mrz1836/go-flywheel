@@ -157,8 +157,8 @@ whether to wire a hub, whether to turn its notifications on, and whether to list
   polling finds it when it is due.
 - **An insert in your own transaction needs your commit.** go-flywheel cannot see it, so it wakes nothing until
   you do: give the transaction's executor an `AfterCommit` method, or call `Wake` once the commit returns
-  ([`COOKBOOK.md`](COOKBOOK.md#9-enqueue-inside-your-own-transaction--pgx-databasesql-or-gorm)). Without either,
-  the job waits for the next poll, as every job did before.
+  ([`COOKBOOK.md`](COOKBOOK.md#9-enqueue-inside-your-own-transaction--pgx-databasesql-or-an-orm)). Without
+  either, the job waits for the next poll, as every job did before.
 - **`WakeupsOpts.Notify` carries the wakes out of the process,** on PostgreSQL. The hub then also sends a
   `NOTIFY` on the channel `flywheel` (`flywheel_<schema>` outside `public`), with the queue as its payload,
   after each commit that wakes, for a session that listens there. It sends it on a connection it borrows from
@@ -179,8 +179,8 @@ whether to wire a hub, whether to turn its notifications on, and whether to list
   hears nothing, which the hub finds out with a probe it sends itself, and then it logs a warning and leaves the
   runners polling ([`RUNBOOK.md`](RUNBOOK.md#symptom-jobs-wake-up-listener-received-no-probe)). It needs the pgx
   driver: `pgxexec.Wrap` over a `*pgxpool.Pool`, or `WrapSQL` over a `*sql.DB` opened with
-  `github.com/jackc/pgx/v5/stdlib`, which is what GORM's PostgreSQL dialector opens. On SQLite or another driver
-  it logs once that it cannot listen, and the runners poll as before.
+  `github.com/jackc/pgx/v5/stdlib`. On SQLite or another driver it logs once that it cannot listen, and the
+  runners poll as before.
 - **With listening on, an idle poll of 1–5 seconds is enough.** Work due now reaches an idle runner through a
   wake, from its own process or through the listener, so the poll no longer sets its pick-up latency, and a
   longer one cuts an idle fleet's empty claims tenfold or more against the 100 ms default. The poll still bounds

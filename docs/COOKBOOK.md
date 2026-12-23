@@ -375,7 +375,7 @@ before writing, kept only because the write and the job's completion commit apar
 | Correlate an effect to an attempt | *(not a unique key)* — use `Job.RunID` | — | — | — |
 | Make an external call happen once across attempts | *(not a job key)* — use `Job.EffectKey(name)` as the provider's idempotency key or a ledger's unique key | — | — | a new job has new keys |
 | Commit a write to the runtime's database and the job's completion together | *(not a job key)* — `CompleteTx` on the write's transaction | — | — | the job completes iff your transaction commits |
-| Enqueue atomically with your own write | *(any key)* + `InsertOpts.Exec` (pgx, `database/sql`, or a GORM transaction wrapped with `WrapSQL`) | per the key | per the key | the job exists iff your transaction commits; a collision leaves the transaction usable |
+| Enqueue atomically with your own write | *(any key)* + `InsertOpts.Exec` (pgx, `database/sql`, or the `*sql.Tx` under an ORM's transaction) | per the key | per the key | the job exists iff your transaction commits; a collision leaves the transaction usable |
 
 The distinction that trips people up: **`UniqueKey` colliding with a terminal job is a feature, not a
 bug.** It is what "at most once" means. If you find yourself wanting the key to free up after the
@@ -503,7 +503,7 @@ translating the same error into a `Result` at every worker.
 
 <br>
 
-## 9. Enqueue inside your own transaction — pgx, `database/sql` or GORM
+## 9. Enqueue inside your own transaction — pgx, `database/sql` or an ORM
 
 The job must exist if and only if your own write commits. Hand the insert your transaction, whatever layer
 it comes from:
@@ -519,19 +519,16 @@ _, err := flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, flywheel.InsertOp
 tx, _ := sqlDB.BeginTx(ctx, nil)
 defer tx.Rollback()
 _, err = flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, flywheel.InsertOpts{Exec: flywheel.WrapSQL(tx)})
-
-// GORM: wrap the transaction's connection. On SQLite, add flywheel.WithDialect(flywheel.DialectSQLite).
-err = gdb.Transaction(func(tx *gorm.DB) error {
-    _, err := flywheel.Insert(ctx, client, ShipOrder{ID: orderID},
-        flywheel.InsertOpts{Exec: flywheel.WrapSQL(tx.Statement.ConnPool)})
-    return err
-})
 ```
+
+On SQLite, add `flywheel.WithDialect(flywheel.DialectSQLite)` to `WrapSQL`: a `*sql.Tx` can't name its driver.
+With an ORM over `database/sql`, take the `*sql.Tx` under its transaction and wrap that the same way
+([Using an ORM](DATABASE.md#using-an-orm)).
 
 A batch and a seeded run join it the same way, through `BatchOpts` and `SeedRun`'s `db`:
 
 ```go
-ex := pgxexec.Wrap(tx) // or flywheel.WrapSQL(tx), or flywheel.WrapSQL(gormTx.Statement.ConnPool)
+ex := pgxexec.Wrap(tx) // or flywheel.WrapSQL(tx)
 res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Exec: ex})
 runID, err := flywheel.SeedRun(ctx, ex, flywheel.RunSeed{JobID: jobID, Attempt: 1, ExecutorID: "import"})
 ```
@@ -564,6 +561,6 @@ if err := tx.Commit(ctx); err == nil {
 ```
 
 A wrapper that adds `AfterCommit` must forward `Dialect` too: an executor without it is treated as PostgreSQL,
-so a wrapped SQLite transaction would be sent PostgreSQL's SQL. A rollback must never run the functions. GORM
-has no after-commit callback, and `gdb.Transaction` returns only once its commit is done, so call `Wake` after
-it returns nil. Either way the wake is a hint: without one, the runners find the job at their next poll.
+so a wrapped SQLite transaction would be sent PostgreSQL's SQL. A rollback must never run the functions. With
+an ORM that has no after-commit callback, call `Wake` once its transaction call has returned nil. Either way
+the wake is a hint: without one, the runners find the job at their next poll.
