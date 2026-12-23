@@ -55,7 +55,16 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"driver.go crashStaleStubs": {
 			unscoped: "the job ids come from the reclaim, which already left soft-deleted jobs out",
 		},
-		"driver.go finalizeFenceSQL":                       {filters: true},
+		"driver.go finalizeFenceSQL": {filters: true},
+		"driver.go insertRunStubSQL": {
+			unscoped: "a job soft-deleted while it was claimed still has its attempt recorded; only a missing row has none",
+		},
+		"driver.go insertRunStubPostgresSQL": {
+			unscoped: "a job soft-deleted while it was claimed still has its attempt recorded; only a missing row has none",
+		},
+		"driver.go jobExistsSQL": {
+			unscoped: "it asks whether the row is gone, which a soft delete does not make it",
+		},
 		"driver.go insertChildSQL":                         {unscoped: "an insert: there is no row yet to have been deleted"},
 		"driver.go insertChildPostgresSQL":                 {unscoped: "an insert: there is no row yet to have been deleted"},
 		"driver.go liveJobStateSQL":                        {filters: true},

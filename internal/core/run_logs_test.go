@@ -321,8 +321,8 @@ func TestListRunLogsPagesByLevelAndSequence(t *testing.T) {
 			batch := rows[start:min(start+100, len(rows))]
 			var b strings.Builder
 			b.WriteString(`INSERT INTO job_run_logs (` + runLogColumns + `) VALUES `)
-			writeValueRows(&b, len(batch), runLogColumnCount)
-			args := make([]any, 0, len(batch)*runLogColumnCount)
+			writeValueRows(&b, len(batch), 7)
+			args := make([]any, 0, len(batch)*7)
 			for _, r := range batch {
 				args = append(args, r.RunID, r.Seq, r.JobID, r.LoggedAt, r.Level, r.Message, r.Attrs)
 			}

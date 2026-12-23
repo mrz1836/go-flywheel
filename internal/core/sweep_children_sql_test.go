@@ -509,6 +509,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		db := open(t)
 		at := hotPathClock().UTC()
 		buf := fillRunLog(2*runLogWriteBatch+1, at)
+		seedRun(t, db, jobRunRow{ID: buf.runID, JobID: buf.jobID, Attempt: 1, ExecutorID: "exec-1", StartedAt: hotPathClock(), Outcome: string(OutcomeStarted)})
 
 		buf.flush(context.Background(), db, slog.New(slog.NewTextHandler(io.Discard, nil)), false)
 
@@ -532,6 +533,7 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		var logged bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logged, nil))
 		buf := fillRunLog(2*runLogWriteBatch+1, hotPathClock().UTC())
+		seedRun(t, db, jobRunRow{ID: buf.runID, JobID: buf.jobID, Attempt: 1, ExecutorID: "exec-1", StartedAt: hotPathClock(), Outcome: string(OutcomeStarted)})
 
 		buf.flush(context.Background(), db, logger, false)
 		assert.Len(t, storedRunLog(t, db, buf.runID), runLogWriteBatch, "the first statement committed on its own")
@@ -691,6 +693,7 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 
 	// The run-log flush.
 	buf := fillRunLog(2*runLogWriteBatch+1, now.UTC())
+	seedRun(t, db, jobRunRow{ID: buf.runID, JobID: buf.jobID, Attempt: 1, ExecutorID: "exec-1", StartedAt: hotPathClock(), Outcome: string(OutcomeStarted)})
 	log.take()
 	buf.flush(ctx, db, slog.New(slog.NewTextHandler(io.Discard, nil)), false)
 	assert.Equal(t, []string{"INSERT", "INSERT", "INSERT"}, log.take(), "one insert per batch, each on its own")

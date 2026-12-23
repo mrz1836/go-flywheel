@@ -480,6 +480,7 @@ func TestInsertRunStubDuplicateIDErrors(t *testing.T) {
 	d := baseDriver{db: db}
 	ctx := context.Background()
 	runID := ids.NewID()
+	seedJob(t, db, jobRow{ID: "job-1", Kind: "k", State: string(StateRunning)})
 
 	require.NoError(t, d.InsertRunStub(ctx, runID, RawJob{ID: "job-1", Attempt: 1},
 		time.Now(), ExecutorClass("local"), "h1"))
@@ -500,6 +501,7 @@ func TestInsertRunStubDuplicateAttemptErrors(t *testing.T) {
 	d := baseDriver{db: db}
 	ctx := context.Background()
 	raw := RawJob{ID: "job-1", Attempt: 1}
+	seedJob(t, db, jobRow{ID: raw.ID, Kind: "k", State: string(StateRunning)})
 
 	require.NoError(t, d.InsertRunStub(ctx, ids.NewID(), raw, time.Now(), ExecutorClass("local"), "h1"))
 
@@ -514,6 +516,7 @@ func TestFinalizeOutputMarshalErrors(t *testing.T) {
 	ctx := context.Background()
 
 	raw := RawJob{ID: "job-x", Attempt: 1, MaxAttempts: 5}
+	seedJob(t, db, jobRow{ID: raw.ID, Kind: "k", State: string(StateRunning)})
 	runID := ids.NewID()
 	require.NoError(t, d.InsertRunStub(ctx, runID, raw, time.Now(), ExecutorClass("local"), "h1"))
 

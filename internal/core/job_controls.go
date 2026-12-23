@@ -299,6 +299,11 @@ func RestoreJob(ctx context.Context, db Executor, id string) error {
 // DeleteAuditEntries removes old entries. The hourly rollups keep their counts,
 // and an error group rolled up from the job's runs keeps its sample message.
 //
+// A cancelled job's attempt may still run: a cancel does not wait for it. A purge
+// then leaves it nothing to write to. Its log lines, its result and its finish
+// are dropped, and it ends as an attempt that lost its claim does
+// (Observer.OnSupersede, with no state).
+//
 // It never touches a job that has not finished: a running job is refused with
 // ErrJobRunning, and a job that is available, retryable, scheduled, or paused
 // with ErrJobNotTerminal, each left exactly as it was. It returns ErrJobNotFound

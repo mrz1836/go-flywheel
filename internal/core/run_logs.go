@@ -28,8 +28,8 @@ const (
 	MaxRunLogBytes = 1048576
 )
 
-// runLogWriteBatch is the most lines one insert writes: seven binds a line,
-// 3,500 a statement, far below PostgreSQL's 65,535 and SQLite's 32,766.
+// runLogWriteBatch is the most lines one insert writes: five binds a line,
+// about 2,500 a statement, far below PostgreSQL's 65,535 and SQLite's 32,766.
 const runLogWriteBatch = 500
 
 // runLogTruncated is the message of the line an attempt's last write adds when
@@ -252,25 +252,28 @@ func (b *runLogBuffer) flush(ctx context.Context, db Executor, logger *slog.Logg
 		slog.String("job_id", b.jobID), slog.String("run_id", b.runID), slog.String("error", err.Error()))
 }
 
-// writeRunLogRows writes rows on the executor over db in statements of at most
+// writeRunLogRows writes rows, all of one attempt, on the executor over db in statements of at most
 // runLogWriteBatch rows (insertRunLogsSQL), each committing on its own, and
-// stops at the first that fails, leaving the ones before it written. The
+// stops at the first that fails, leaving the ones before it written. An attempt whose run row
+// is gone, its job purged or removed by retention, writes nothing, and that is
+// no error. The
 // attributes are bound as JSON text; a row with none is written as {}, the
 // column's default.
 func writeRunLogRows(ctx context.Context, db Executor, rows []jobRunLogRow) error {
 	ex := withSQLiteTimes(db)
 	for start := 0; start < len(rows); start += runLogWriteBatch {
 		batch := rows[start:min(start+runLogWriteBatch, len(rows))]
-		args := make([]any, 0, len(batch)*runLogColumnCount)
+		args := make([]any, 0, runLogRunValues+len(batch)*runLogLineValues)
+		args = append(args, batch[0].RunID, batch[0].RunID, batch[0].JobID)
 		for i := range batch {
 			r := &batch[i]
 			attrs := string(r.Attrs)
 			if attrs == "" {
 				attrs = "{}"
 			}
-			args = append(args, r.RunID, r.Seq, r.JobID, r.LoggedAt, r.Level, r.Message, attrs)
+			args = append(args, r.Seq, r.LoggedAt, r.Level, r.Message, attrs)
 		}
-		if _, err := ex.Exec(ctx, insertRunLogsSQL(len(batch)), args...); err != nil {
+		if _, err := ex.Exec(ctx, insertRunLogsSQL(dialectOf(ex), len(batch)), args...); err != nil {
 			return err
 		}
 	}
@@ -279,41 +282,70 @@ func writeRunLogRows(ctx context.Context, db Executor, rows []jobRunLogRow) erro
 
 // runLogColumns is the column list of a run-log insert, in writeRunLogRows'
 // order, and of ListRunLogs' read, in queryRunLogLines' scan order;
-// runLogColumnCount is the values one row binds.
+// runLogRunValues is the values an insert binds for the attempt, and
+// runLogLineValues those of each line.
 const (
-	runLogColumns     = `run_id, seq, job_id, logged_at, level, message, attrs`
-	runLogColumnCount = 7
+	runLogColumns    = `run_id, seq, job_id, logged_at, level, message, attrs`
+	runLogRunValues  = 3
+	runLogLineValues = 5
 )
 
-// insertRunLogsSQL is the statement that writes n lines, one VALUES tuple each,
-// numbered $1 onward row after row, skipping a line already written:
+// insertRunLogsSQL is the statement that writes n lines of one attempt, one
+// VALUES tuple each, numbered row after row, skipping a line already written,
+// and writing none once the attempt's run row is gone:
 //
 //	INSERT INTO job_run_logs (run_id, seq, job_id, logged_at, level, message, attrs)
-//	VALUES ($1, $2, $3, $4, $5, $6, $7), … ON CONFLICT DO NOTHING
+//	WITH run AS (SELECT 1 FROM job_runs WHERE id = $1 FOR KEY SHARE)
+//	SELECT $2, l.column1, $3, l.column2, l.column3, l.column4, l.column5
+//	FROM run CROSS JOIN (VALUES ($4::bigint, $5::timestamptz, …), …) AS l
+//	WHERE true ON CONFLICT DO NOTHING
 //
-// At runLogWriteBatch lines that is 3,500 values, far below either database's
+// A purge or a retention pass can delete the run while its worker still logs,
+// and nothing would ever delete a line written after that: both find a run's
+// lines through its job. The lock, on PostgreSQL alone, is the weakest that
+// conflicts with the run's delete, so the two take turns; SQLite has one writer
+// at a time. The heartbeat's and the finalize's updates of the run don't
+// conflict with it. The first tuple's casts, PostgreSQL's too, type the columns
+// that a plain INSERT … VALUES takes from the table; the ids are bound outside
+// the tuples, so each takes its own column's type, text or uuid.
+//
+// At runLogWriteBatch lines that is 2,503 values, far below either database's
 // limit. The placeholders are written straight into the text, so building it
 // costs one allocation whatever n is.
-func insertRunLogsSQL(n int) string {
-	const head = `INSERT INTO job_run_logs (` + runLogColumns + `) VALUES `
-	const tail = ` ON CONFLICT DO NOTHING`
+func insertRunLogsSQL(d Dialect, n int) string {
+	const (
+		head = `INSERT INTO job_run_logs (` + runLogColumns + `) WITH run AS (SELECT 1 FROM job_runs WHERE id = $1`
+		mid  = `) SELECT $2, l.column1, $3, l.column2, l.column3, l.column4, l.column5 FROM run CROSS JOIN (VALUES `
+		tail = `) AS l WHERE true ON CONFLICT DO NOTHING`
+	)
+	casts := [runLogLineValues]string{}
+	lock := ""
+	if d == DialectPostgres {
+		casts = [runLogLineValues]string{"::bigint", "::timestamptz", "::bigint", "::text", "::jsonb"}
+		lock = " FOR KEY SHARE"
+	}
 	var b strings.Builder
-	b.Grow(len(head) + len(tail) + n*(runLogColumnCount*7+4))
+	b.Grow(len(head) + len(lock) + len(mid) + len(tail) + 48 + n*(runLogLineValues*7+4))
 	b.WriteString(head)
+	b.WriteString(lock)
+	b.WriteString(mid)
 	var digits [20]byte
-	p := 0
+	p := runLogRunValues
 	for r := range n {
 		if r > 0 {
 			b.WriteString(", ")
 		}
 		b.WriteByte('(')
-		for c := range runLogColumnCount {
+		for c := range runLogLineValues {
 			if c > 0 {
 				b.WriteString(", ")
 			}
 			p++
 			b.WriteByte('$')
 			b.Write(strconv.AppendInt(digits[:0], int64(p), 10))
+			if r == 0 {
+				b.WriteString(casts[c])
+			}
 		}
 		b.WriteByte(')')
 	}

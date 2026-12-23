@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +35,8 @@ func softDeleteSuite(t *testing.T, open dbOpener) {
 		{"a_restore_runs_the_barrier_check_it_missed", checkRestoreFiresBarrier},
 		{"a_deleted_child_does_not_hold_its_parents_barrier", checkDeletedChildAndBarrier},
 		{"a_purge_erases_a_job_deleted_or_not", checkPurge},
+		{"a_purge_under_a_running_attempt_leaves_nothing", checkPurgeOfARunningAttempt},
+		{"a_job_purged_before_its_attempt_starts_is_not_run", checkPurgeOfAClaimedJob},
 		{"retention_goes_by_finish_time_not_delete_time", checkRetentionOfDeletedJobs},
 		{"run_numbers_do_not_change", checkRunNumbers},
 		{"bulk_refuses_a_query_for_deleted_jobs", checkBulkRefusesDeleted},
@@ -504,4 +508,115 @@ func readDeletedJobs(t *testing.T) func(db Executor) {
 			require.NoError(t, err)
 		}
 	}
+}
+
+// assertNothingLeftOf asserts no table holds a row of the purged job or run.
+func assertNothingLeftOf(t *testing.T, db Executor, jobID, runID string) {
+	t.Helper()
+	assert.Zero(t, countRows(t, db, "jobs WHERE id = $1", jobID), "the job")
+	assert.Zero(t, runCount(t, db, jobID), "its runs")
+	assert.Zero(t, runLogCount(t, db, jobID), "their log lines")
+	if runID != "" {
+		assert.Empty(t, finishEntries(t, db, runID), "their finish entries")
+	}
+}
+
+// supersedes collects what an attempt told its Observer at its end.
+type supersedes struct {
+	noopObserver
+
+	mu       sync.Mutex
+	events   []SupersedeEvent
+	finishes int
+}
+
+func (o *supersedes) OnSupersede(_ context.Context, ev SupersedeEvent) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.events = append(o.events, ev)
+}
+
+func (o *supersedes) OnFinish(context.Context, FinishEvent) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.finishes++
+}
+
+// errorLog is a logger that keeps the errors a Runner logs.
+func errorLog() (*slog.Logger, *lockedBuffer) {
+	var out lockedBuffer
+	return slog.New(slog.NewJSONHandler(&out, &slog.HandlerOptions{Level: slog.LevelError})), &out
+}
+
+// checkPurgeOfARunningAttempt proves an attempt whose job is cancelled and
+// purged while it runs writes nothing afterwards, not the lines it had buffered
+// nor those it logs later, and ends as any attempt that lost its claim does.
+func checkPurgeOfARunningAttempt(t *testing.T, db Executor) {
+	t.Helper()
+	ctx := ctlCtx()
+	id, err := Insert(context.Background(), NewClient(db), runLogArgs{}, InsertOpts{})
+	require.NoError(t, err)
+	var runID string
+	w := &runLogWorker{work: func(_ context.Context, job *Job[runLogArgs]) (Result, error) {
+		runID = job.RunID
+		job.Logger.Info("logged before the purge")
+		if err := errors.Join(CancelJob(ctx, db, id), PurgeJob(ctx, db, id)); err != nil {
+			return Result{}, err
+		}
+		job.Logger.Info("logged after the purge")
+		return Result{Output: map[string]string{"ssn": "123-45-6789"}}, nil
+	}}
+	obs := &supersedes{}
+	logger, logged := errorLog()
+	r := runLogRunner(t, db, driverForTest(t, db), w, func(c *RunnerConfig) {
+		c.HeartbeatInterval, c.Observer, c.Logger = -1, obs, logger
+	})
+	require.NoError(t, r.RunUntilIdle(context.Background()))
+
+	assertNothingLeftOf(t, db, id, runID)
+	assert.Empty(t, logged.lines(t), "a purge under a running attempt is not an error")
+	assert.Zero(t, obs.finishes)
+	require.Len(t, obs.events, 1, "the attempt ends superseded")
+	assert.Equal(t, OutcomeSuccess, obs.events[0].Outcome, "what it did")
+	assert.Empty(t, obs.events[0].State, "the job no longer exists")
+}
+
+// purgingDriver purges the job it claimed before it writes the attempt's stub.
+type purgingDriver struct {
+	Driver
+
+	purge func(jobID string) error
+}
+
+func (d purgingDriver) InsertRunStub(
+	ctx context.Context, runID string, raw RawJob, at time.Time, class ExecutorClass, execID string,
+) error {
+	if err := d.purge(raw.ID); err != nil {
+		return err
+	}
+	return d.Driver.InsertRunStub(ctx, runID, raw, at, class, execID)
+}
+
+// checkPurgeOfAClaimedJob proves a job purged between its claim and its
+// attempt's run row is never run, and gets no run row, which nothing would ever
+// delete.
+func checkPurgeOfAClaimedJob(t *testing.T, db Executor) {
+	t.Helper()
+	ctx := ctlCtx()
+	id, err := Insert(context.Background(), NewClient(db), runLogArgs{}, InsertOpts{})
+	require.NoError(t, err)
+	ran := false
+	w := &runLogWorker{work: func(context.Context, *Job[runLogArgs]) (Result, error) {
+		ran = true
+		return Result{}, nil
+	}}
+	logger, logged := errorLog()
+	d := purgingDriver{Driver: driverForTest(t, db), purge: func(jobID string) error {
+		return errors.Join(CancelJob(ctx, db, jobID), PurgeJob(ctx, db, jobID))
+	}}
+	r := runLogRunner(t, db, d, w, func(c *RunnerConfig) { c.Logger = logger })
+	require.NoError(t, r.RunUntilIdle(context.Background()))
+	assert.False(t, ran, "a purged job is not run")
+	assert.Empty(t, logged.lines(t))
+	assertNothingLeftOf(t, db, id, "")
 }

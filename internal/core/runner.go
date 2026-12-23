@@ -1634,6 +1634,13 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func())
 	if err := r.cfg.Driver.InsertRunStub(
 		withRuntimeCall(ctx, stub), runID, raw, startedAt, r.cfg.ExecutorClass, r.executorID,
 	); err != nil {
+		if errors.Is(err, ErrClaimLost) {
+			// The job was purged between the claim and here. Nothing ran, so there is
+			// no attempt to report.
+			r.cfg.Logger.WarnContext(ctx, "jobs: claimed job is gone; not running it",
+				slog.String("job_id", raw.ID), slog.String("kind", raw.Kind), slog.Int("attempt", raw.Attempt))
+			return nil
+		}
 		return err
 	}
 	at := attemptTimes{started: startedAt, startedOn: startedAt}

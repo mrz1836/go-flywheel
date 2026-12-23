@@ -408,6 +408,10 @@ func deleteJobRowsOn(ctx context.Context, ex Executor, ids []string) (int64, err
 // runs, keyed exactly by the log's own primary key, so the log never holds an
 // entry for a run that no longer exists.
 //
+// It comes first of the batch's deletes, and its read locks the runs
+// (runFinishKeys), which is what keeps a job's still-running attempt, one a
+// cancel fenced, from writing behind them.
+//
 // The keys are read off the runs and bound back as values rather than compared
 // column to column in one statement. A host is free to declare job_runs.id as
 // uuid, and PostgreSQL has no uuid = text operator for a log whose run_id came
@@ -444,25 +448,35 @@ type runFinishKey struct {
 	ID         string
 }
 
-// runFinishKeys reads the finish-log keys of the finished runs of jobIDs.
+// runFinishKeys reads the finish-log keys of the finished runs of jobIDs,
+// locking every run of theirs on PostgreSQL, finished or not. An attempt still
+// running when its job is purged writes its lines and its finish through its run
+// row: one that got there first has committed before the deletes that follow
+// look, and one that comes after finds no run.
 func runFinishKeys(ctx context.Context, ex Executor, jobIDs []string) ([]runFinishKey, error) {
 	var a sqlArgs
-	rows, err := ex.Query(ctx, `SELECT finished_at, id FROM job_runs WHERE job_id IN `+a.bindList(jobIDs)+
-		` AND finished_at IS NOT NULL`, a.vals...)
+	query := `SELECT finished_at, id FROM job_runs WHERE job_id IN ` + a.bindList(jobIDs)
+	if dialectOf(ex) == DialectPostgres {
+		query += ` FOR UPDATE`
+	}
+	rows, err := ex.Query(ctx, query, a.vals...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	var (
-		keys []runFinishKey
-		k    runFinishKey
+		keys     []runFinishKey
+		finished *time.Time
+		id       string
 	)
-	dest := []any{&k.FinishedAt, &k.ID} // one list for every row (see queryStrings)
+	dest := []any{&finished, &id} // one list for every row (see queryStrings)
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		keys = append(keys, k)
+		if finished != nil {
+			keys = append(keys, runFinishKey{FinishedAt: *finished, ID: id})
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

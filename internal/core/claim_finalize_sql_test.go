@@ -217,6 +217,7 @@ func claimFinalizeSuite(t *testing.T, open dbOpener) {
 			},
 		} {
 			stubID, createdID := ids.NewID(), ids.NewID()
+			seedJob(t, db, jobRow{ID: tc.raw.ID, Kind: "hot.stub", State: string(StateRunning)})
 			require.NoError(t, d.InsertRunStub(ctx, stubID, tc.raw, tc.started, tc.class, "exec-1"), tc.name)
 			reference := jobRunRow{
 				ID: createdID, JobID: tc.raw.ID, Attempt: tc.raw.Attempt + 100, Kind: tc.raw.Kind, Queue: tc.raw.Queue,
