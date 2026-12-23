@@ -78,7 +78,8 @@ default — and changes and removes nothing, so:
   table and the fix — rather than claiming work whose audit row they cannot write, or ticking schedules on
   a column that is not there — and a call that writes a table the database lacks fails naming it.
 
-**So the order is always: migrate the database, then deploy the binaries.**
+**So the order is always: migrate the database, then deploy the binaries.** [`UPGRADING.md`](UPGRADING.md) has
+what the release after v0.47.0 changes besides.
 
 Each schema change is a numbered SQL file embedded in the module
 ([The schema in SQL files](DATABASE.md#the-schema-in-sql-files)), and the routine depends on who owns the
