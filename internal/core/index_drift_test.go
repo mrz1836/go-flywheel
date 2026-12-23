@@ -143,6 +143,23 @@ func TestNormalizeIndexDefKeepsGenuineDifferences(t *testing.T) {
 	}
 }
 
+// TestNormalizeIndexDefStripsAnySchemaQualifier proves the table's qualifier
+// goes whatever the schema is named: PostgreSQL quotes a name that is not plain
+// lower case, doubling a quote inside it. A table name that differs still
+// differs.
+func TestNormalizeIndexDefStripsAnySchemaQualifier(t *testing.T) {
+	t.Parallel()
+	const ddl = `CREATE INDEX IF NOT EXISTS jobs_x ON jobs (kind) WHERE kind = 'a'`
+	want := normalizeIndexDef(ddl)
+	for _, schema := range []string{
+		`public`, `tenant_1`, `"tenant-a"`, `"Tenant A"`, `"tenant.a"`, `"ten""ant"`, `"""a""."`, `"on a.b on c"`, `"tenant é"`,
+	} {
+		assert.Equal(t, want, normalizeIndexDef(`CREATE INDEX jobs_x ON `+schema+`.jobs USING btree (kind) WHERE (kind = 'a'::text)`), schema)
+		assert.Equal(t, want, normalizeIndexDef(`CREATE INDEX "jobs_x" ON `+schema+`."jobs" USING btree (kind) WHERE (kind = 'a'::text)`), schema)
+		assert.NotEqual(t, want, normalizeIndexDef(`CREATE INDEX jobs_x ON `+schema+`.jobs2 USING btree (kind) WHERE (kind = 'a'::text)`), schema)
+	}
+}
+
 // TestInspectIndexesReportsNoDriftOnAFreshInstall proves the parity check is
 // clean on a database the runtime just installed — the schema both consumers run
 // against. A check that flagged drift here would be noise a host learns to

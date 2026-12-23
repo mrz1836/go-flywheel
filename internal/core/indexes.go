@@ -695,8 +695,10 @@ var (
 	// catalog returns as `= ANY (ARRAY[...])`.
 	anyArrayIndexRe = regexp.MustCompile(`=\s*any\s*\(\s*array\[([^\]]*)\]\s*\)`)
 	// schemaOnTableIndexRe matches the `on <schema>.` qualifier PostgreSQL adds to
-	// the table name; an isolated schema's name differs every run.
-	schemaOnTableIndexRe = regexp.MustCompile(`\bon [a-z0-9_]+\.`)
+	// the table name, which differs from one schema to the next: bare, or quoted
+	// when the name needs it, where the name can hold anything, a dot included,
+	// and a quote in it is doubled.
+	schemaOnTableIndexRe = regexp.MustCompile(`\bon (?:[a-z0-9_]+|"(?:[^"]|"")+")\.`)
 	// allWhitespaceIndexRe collapses whitespace so formatting differences do not
 	// read as drift.
 	allWhitespaceIndexRe = regexp.MustCompile(`\s+`)
@@ -725,12 +727,14 @@ var (
 // until it matches everything.
 func normalizeIndexDef(def string) string {
 	s := strings.ToLower(def)
+	// The qualifier goes before the quotes do: without them, where a quoted
+	// schema name ends can't be told.
+	s = schemaOnTableIndexRe.ReplaceAllString(s, "on ")
 	s = strings.ReplaceAll(s, `"`, "")
 	s = strings.ReplaceAll(s, "if not exists ", "")
 	s = strings.ReplaceAll(s, "::text", "")
 	s = anyArrayIndexRe.ReplaceAllString(s, "in ($1)")
 	s = strings.ReplaceAll(s, "public.", "")
-	s = schemaOnTableIndexRe.ReplaceAllString(s, "on ")
 	s = strings.ReplaceAll(s, "using btree ", "")
 	s = allWhitespaceIndexRe.ReplaceAllString(s, "")
 	s = strings.ReplaceAll(s, "(", "")

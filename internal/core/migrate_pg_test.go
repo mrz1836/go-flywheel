@@ -97,3 +97,30 @@ func TestMigratePostgresIdempotencyEnforced(t *testing.T) {
 		t.Fatalf("null-key insert b: %v", err)
 	}
 }
+
+// TestMigrateTwiceInAQuotedSchemaPostgres proves a second Migrate finds every
+// index as the first left it in a schema whose name PostgreSQL quotes: the
+// catalog writes the qualifier with its quotes, and a quoted name can hold
+// spaces, dots, quotes and the word on.
+func TestMigrateTwiceInAQuotedSchemaPostgres(t *testing.T) {
+	t.Parallel()
+	for _, prefix := range []string{"tenant-a", "Tenant A", "tenant.a", `ten"ant`, `on a."b" on c.d`} {
+		t.Run(prefix, func(t *testing.T) {
+			t.Parallel()
+			db := newPostgresSchema(t, prefix)
+			if err := Migrate(db); err != nil {
+				t.Fatalf("Migrate: %v", err)
+			}
+			if err := Migrate(db); err != nil {
+				t.Fatalf("Migrate (second call): %v", err)
+			}
+			drift, err := InspectIndexes(context.Background(), db)
+			if err != nil {
+				t.Fatalf("InspectIndexes: %v", err)
+			}
+			if len(drift) != 0 {
+				t.Fatalf("InspectIndexes reports drift on the schema Migrate installed: %+v", drift)
+			}
+		})
+	}
+}
