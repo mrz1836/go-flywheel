@@ -358,30 +358,9 @@ type ExplainReport struct {
 func captureClaimSQL(
 	ctx context.Context, db pgdb, queues []string, class string, claimAny bool, limit int, lease time.Duration,
 ) (string, error) {
-	log := newStatementLog(db.ex)
-	tx, err := log.Begin(ctx)
+	claim, err := driverClaim(ctx, db.ex, queues, class, claimAny, limit, lease)
 	if err != nil {
-		return "", fmt.Errorf("loadtest: begin capture transaction: %w", err)
-	}
-	_, dequeueErr := flywheel.NewPostgresDriver(tx).Dequeue(
-		ctx, queues, flywheel.ExecutorClass(class), claimAny, limit, lease,
-	)
-	if err := tx.Rollback(context.WithoutCancel(ctx)); err != nil {
-		return "", fmt.Errorf("loadtest: roll back capture transaction: %w", err)
-	}
-	if dequeueErr != nil {
-		return "", fmt.Errorf("loadtest: capture claim SQL: %w", dequeueErr)
-	}
-	// The claim is the one statement between the transaction's BEGIN and its
-	// ROLLBACK.
-	var claim recordedStatement
-	for _, s := range log.statements() {
-		if s.query != "BEGIN" && s.query != "ROLLBACK" {
-			claim = s
-		}
-	}
-	if strings.TrimSpace(claim.query) == "" {
-		return "", fmt.Errorf("loadtest: %w: the driver sent no statement", ErrClaimSQLUnrecognized)
+		return "", err
 	}
 	return pinLeaseToken(inlineSQL(claim.query, claim.args)), nil
 }
