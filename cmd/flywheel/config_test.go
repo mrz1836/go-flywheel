@@ -126,6 +126,9 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		"neither cron nor every":    "schedules:\n  - slug: s\n    worker: exec\n    exec: {command: x}\n",
 		"duplicate slug":            "schedules:\n  - {slug: dup, every: 1m, worker: exec, exec: {command: x}}\n  - {slug: dup, every: 1m, worker: exec, exec: {command: y}}\n",
 		"bad duration":              "runtime:\n  lease: not-a-duration\n",
+		"overflowing duration":      "runtime:\n  retention: 200000d\n",
+		"negative retention":        "runtime:\n  retention: -14d\n",
+		"negative every":            "schedules:\n  - {slug: s, cron: \"* * * * *\", every: -5m, worker: exec, exec: {command: x}}\n",
 	}
 	for name, body := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -165,10 +168,30 @@ func TestLoadConfigDefaultsLeaveMetricsDisabled(t *testing.T) {
 	assert.Zero(t, cfg.Runtime.HealthSampleInterval.Std(), "heartbeat is off by default")
 }
 
+// TestParseHumanDurationRefusesOverflow proves a number of days or weeks a
+// duration cannot hold is refused, up to the exact limit, instead of wrapping
+// to an unrelated value.
+func TestParseHumanDurationRefusesOverflow(t *testing.T) {
+	t.Parallel()
+	for s, want := range map[string]time.Duration{
+		"106751d":  106751 * 24 * time.Hour,
+		"-106751d": -106751 * 24 * time.Hour,
+		"15250w":   15250 * 7 * 24 * time.Hour,
+	} {
+		got, err := parseHumanDuration(s)
+		require.NoError(t, err, s)
+		assert.Equal(t, want, got, s)
+	}
+	for _, s := range []string{"106752d", "-106752d", "15251w", "213504d", "9223372036854775807w", "99999999999999999999d"} {
+		_, err := parseHumanDuration(s)
+		require.ErrorContains(t, err, "out of range", s)
+	}
+}
+
 // FuzzParseHumanDuration exercises the custom day/week duration parser on
 // arbitrary input. It must never panic; the d/w branch must accept any integer
-// prefix and compute days*unit; and every other input must behave exactly like
-// time.ParseDuration (same value, same error decision).
+// prefix whose duration fits and compute days*unit; and every other input must
+// behave exactly like time.ParseDuration (same value, same error decision).
 func FuzzParseHumanDuration(f *testing.F) {
 	f.Add("30s")
 	f.Add("24h")
@@ -178,6 +201,7 @@ func FuzzParseHumanDuration(f *testing.F) {
 	f.Add("not-a-duration")
 	f.Add("-5m")
 	f.Add("1.5h30m")
+	f.Add("200000d")
 
 	f.Fuzz(func(t *testing.T, s string) {
 		got, err := parseHumanDuration(s)
@@ -186,11 +210,15 @@ func FuzzParseHumanDuration(f *testing.F) {
 		if n := len(s); n >= 2 {
 			if unit := s[n-1]; unit == 'd' || unit == 'w' {
 				if days, aerr := strconv.Atoi(s[:n-1]); aerr == nil {
-					require.NoError(t, err, "an integer %c-suffixed duration must parse", unit)
 					per := 24 * time.Hour
 					if unit == 'w' {
 						per = 7 * 24 * time.Hour
 					}
+					if product := time.Duration(days) * per; product/per != time.Duration(days) {
+						require.Error(t, err, "a duration that overflows must be rejected")
+						return
+					}
+					require.NoError(t, err, "an integer %c-suffixed duration must parse", unit)
 					require.Equal(t, time.Duration(days)*per, got, "d/w duration must be days*unit")
 					return
 				}

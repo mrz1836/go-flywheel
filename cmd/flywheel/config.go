@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -35,23 +37,50 @@ func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
 // Std returns the underlying time.Duration.
 func (d Duration) Std() time.Duration { return time.Duration(d) }
 
+// errDurationRange is a duration longer than a time.Duration can hold, about 292
+// years.
+var errDurationRange = errors.New("duration out of range")
+
 // parseHumanDuration parses a Go duration, additionally accepting a trailing
 // `d` (days) or `w` (weeks) — units time.ParseDuration lacks — so config files
-// and flags can say "14d" or "2w" for retention windows.
+// and flags can say "14d" or "2w" for retention windows. A number of days or
+// weeks too large for a time.Duration is refused, as time.ParseDuration refuses
+// one in its own units.
 func parseHumanDuration(s string) (time.Duration, error) {
 	if n := len(s); n >= 2 {
 		switch unit := s[n-1]; unit {
 		case 'd', 'w':
-			if days, err := strconv.Atoi(s[:n-1]); err == nil {
+			count, err := strconv.ParseInt(s[:n-1], 10, 64)
+			if errors.Is(err, strconv.ErrRange) {
+				return 0, errDurationRange
+			}
+			if err == nil {
 				per := 24 * time.Hour
 				if unit == 'w' {
 					per = 7 * 24 * time.Hour
 				}
-				return time.Duration(days) * per, nil
+				if limit := math.MaxInt64 / int64(per); count > limit || count < -limit {
+					return 0, errDurationRange
+				}
+				return time.Duration(count) * per, nil
 			}
 		}
 	}
 	return time.ParseDuration(s)
+}
+
+// parseOlderThan parses an --older-than age, which must be positive: a cutoff is
+// now less the age, so a negative one lies in the future and matches every
+// finished job.
+func parseOlderThan(s string) (time.Duration, error) {
+	age, err := parseHumanDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --older-than %q: %w", s, err)
+	}
+	if age <= 0 {
+		return 0, fmt.Errorf("invalid --older-than %q: must be positive", s)
+	}
+	return age, nil
 }
 
 // Config is the flywheel.yaml schema: which database to use, how the runtime
@@ -346,8 +375,8 @@ func applyDefaults(cfg *Config) {
 }
 
 // validateConfig checks each schedule entry names a known worker and exactly one
-// schedule, that SQLite (a single writer) keeps concurrency at 1, and that the
-// role is one serve runs.
+// schedule, that SQLite (a single writer) keeps concurrency at 1, that retention
+// and intervals are not negative, and that the role is one serve runs.
 func validateConfig(cfg *Config) error {
 	if cfg.DB.Postgres == "" && cfg.Runtime.Concurrency > 1 {
 		return fmt.Errorf("config: sqlite requires concurrency 1 (got %d); set a postgres dsn to raise it", cfg.Runtime.Concurrency)
@@ -356,6 +385,9 @@ func validateConfig(cfg *Config) error {
 		if err := validateRole("runtime.role", cfg.Runtime.Role); err != nil {
 			return err
 		}
+	}
+	if cfg.Runtime.Retention < 0 {
+		return fmt.Errorf("config: runtime.retention (%s) must not be negative; leave it unset to keep finished jobs", cfg.Runtime.Retention.Std())
 	}
 	seen := map[string]bool{}
 	for i := range cfg.Schedules {
@@ -391,7 +423,10 @@ func validateConfig(cfg *Config) error {
 		default:
 			return fmt.Errorf("config: schedule %q has unknown worker %q (want exec, http, shell, python, or mage)", s.Slug, s.Worker)
 		}
-		if (s.Cron == "") == (s.Every <= 0) {
+		if s.Every < 0 {
+			return fmt.Errorf("config: schedule %q: every (%s) must be positive", s.Slug, s.Every.Std())
+		}
+		if (s.Cron == "") == (s.Every == 0) {
 			return fmt.Errorf("config: schedule %q needs exactly one of cron or every", s.Slug)
 		}
 	}

@@ -150,3 +150,33 @@ func TestRetentionCommandReportsEachRule(t *testing.T) {
 	assert.Equal(t, "10000+", dueCell(flywheel.JobCount{N: flywheel.DefaultCountCap, Capped: true}))
 	assert.Equal(t, "12", dueCell(flywheel.JobCount{N: 12}))
 }
+
+// TestAgesMustBePositive proves every command that takes an age refuses one
+// that is zero, negative, or too long to represent, in --older-than and in a
+// rule's keep alike, and that a refused prune deletes nothing: an age in the
+// future would otherwise match every finished job.
+func TestAgesMustBePositive(t *testing.T) {
+	t.Parallel()
+	cfg := migratedCLIConfig(t)
+	seedRetentionCLIJobs(t, cfg)
+	ctx := context.Background()
+	for _, age := range []string{"-14d", "0d", "0s", "-1h", "200000d", "213504d"} {
+		for _, args := range [][]string{
+			{"prune", "--ignore-stats-rollup", "--older-than=" + age},
+			{"prune", "--ignore-stats-rollup", "--older-than=30d", "--rule", "kind=noisy,keep=" + age},
+			{"retention", "--older-than=" + age},
+			{"retention", "--older-than=30d", "--rule", "kind=noisy,keep=" + age},
+			{"stats", "--since=" + age},
+			{"errors", "--since=" + age},
+		} {
+			_, err := runRoot(ctx, append([]string{"--config", cfg}, args...)...)
+			require.Error(t, err, args)
+			assert.Regexp(t, "must be positive|out of range", err.Error(), args)
+		}
+	}
+	out, err := runRoot(ctx, "--config", cfg, "jobs", "ls", "--json")
+	require.NoError(t, err)
+	for _, id := range []string{"succeeded-40d", "discarded-40d", "noisy-10d", "succeeded-10d"} {
+		assert.Contains(t, out, id, "a refused prune deletes nothing")
+	}
+}

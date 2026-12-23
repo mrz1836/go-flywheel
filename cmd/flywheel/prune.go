@@ -37,9 +37,9 @@ func newPruneCmd(configPath *string) *cobra.Command {
 			"cutoff is exact: stop that release's processes first, since they would misread the rewritten times.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			age, err := parseHumanDuration(olderThan)
+			age, err := parseOlderThan(olderThan)
 			if err != nil {
-				return fmt.Errorf("invalid --older-than %q: %w", olderThan, err)
+				return err
 			}
 			rules, err := parseRetentionRules(ruleSpecs)
 			if err != nil {
