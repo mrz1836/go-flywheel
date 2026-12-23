@@ -199,6 +199,12 @@ left a process in the background. That process keeps running, but five seconds
 later it loses the command's output, so redirect its output if it is meant to
 stay up.
 
+A process that moves to a session of its own leaves the group, so it survives the
+kill. The command itself cannot do that, because it leads the group: Python's
+`os.setsid()` raises `PermissionError`, and `setsid cmd` forks and exits 0 at
+once, which records a success while `cmd` still runs. Use `setsid --wait cmd`, or
+start the child in its own session (`subprocess.Popen(..., start_new_session=True)`).
+
 A job no retry can fix is discarded on its first attempt: its command is missing
 or not executable, or its fields are invalid, such as `script` and `inline` both
 set (`serve` refuses a schedule like that at startup). A missing `dir` is retried.

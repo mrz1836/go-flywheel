@@ -8,7 +8,8 @@ import (
 )
 
 // isolateProcess gives cmd a process group of its own, so killProcess reaches
-// every process the command starts and not only the command itself.
+// the processes the command starts and not only the command itself. One that
+// moves to a group or a session of its own is out of its reach.
 func isolateProcess(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }

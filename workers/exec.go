@@ -22,7 +22,9 @@ const ExecKind = "exec"
 // schedule entry's args template or an Enqueue payload provides these fields.
 type ExecArgs struct {
 	// Command is the binary or script to run. An absolute path is recommended;
-	// a bare name is resolved against the worker's PATH (see ExecWorker env).
+	// a bare name is resolved against the worker's PATH (see ExecWorker env). On
+	// Unix it leads a process group, so it cannot call setsid itself (see
+	// ExecWorker).
 	Command string `json:"command"`
 	// Args are the command's arguments.
 	Args []string `json:"args,omitempty"`
@@ -34,8 +36,8 @@ type ExecArgs struct {
 	// Stdin, when non-empty, is written to the command's standard input.
 	Stdin string `json:"stdin,omitempty"`
 	// TimeoutSeconds, when > 0, bounds the command's run time; the worker kills it,
-	// with every process it started (see ExecWorker), and the attempt records a
-	// timeout outcome.
+	// with its process group (see ExecWorker), and the attempt records a timeout
+	// outcome.
 	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
 
@@ -59,9 +61,16 @@ type ExecOutput struct {
 //
 // On Unix the command runs in a process group of its own, and an attempt that
 // fails, whether it times out, is cancelled, or exits non-zero, kills the whole
-// group, so no process left in it runs on beside the retry. A process meant to
-// survive a failure needs a session of its own. Elsewhere a timeout or a
-// cancellation kills the command alone.
+// group, so no process left in it runs on beside the retry. A process that moved
+// to a group or a session of its own is out of reach and runs on, which is what
+// one meant to survive a failure needs. Elsewhere a timeout or a cancellation
+// kills the command alone.
+//
+// A process that leads a group cannot start a session, so a command that calls
+// setsid itself fails: Python's os.setsid raises PermissionError. The setsid
+// program forks instead and exits 0 at once, which records a success while its
+// command still runs: use setsid --wait. A command that needs a session for a
+// child starts the child in one, as Python's start_new_session=True does.
 //
 // A command that exits 0 succeeds, even when it left a process running in the
 // background. That process is left alone, but the attempt waits at most five
