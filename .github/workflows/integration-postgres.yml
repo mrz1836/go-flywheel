@@ -255,6 +255,19 @@ jobs:
         run: go vet -tags=loadtest ./...
 
       # --------------------------------------------------------------------
+      # The harness's own unit tests: the soak checker, the histogram, the SQL
+      # inliner, the plan parser and the flag parsing.
+      #
+      # They need no database and finish in seconds. FLYWHEEL_LOADTEST_DATABASE_URL
+      # is empty here, so every test that runs a load skips itself, and without
+      # -bench no benchmark starts.
+      # --------------------------------------------------------------------
+      - name: 🧮 Run the load harness's unit tests
+        env:
+          FLYWHEEL_LOADTEST_DATABASE_URL: ""
+        run: go test -tags=loadtest -race -count=1 -timeout=5m ./loadtest/...
+
+      # --------------------------------------------------------------------
       # The chaos scenarios that assert.
       #
       # A runner is killed 40% through a 2,000-job drain, and the lease sweep must
@@ -272,7 +285,7 @@ jobs:
       # All are sized as assertions rather than measurements so they fit this job's
       # budget; the measurements live in the benchmarks, which never run here.
       #
-      # FLYWHEEL_LOADTEST_DATABASE_URL is set only for this step. The harness reads
+      # FLYWHEEL_LOADTEST_DATABASE_URL names a database only in this step. The harness reads
       # that variable and deliberately does not fall back to the suite's, so a 100k
       # benchmark can never start itself inside a job budgeted in seconds.
       # --------------------------------------------------------------------
