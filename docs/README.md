@@ -10,11 +10,12 @@ Every page of go-flywheel's documentation, grouped by what you are trying to do.
 
 | Page | What it covers, and when to read it |
 |---|---|
-| [Overview and quick start](../README.md) | What the runtime is and a complete first program. Read it first. |
+| [Overview and quick start](../README.md) | What the runtime is, when to use it, its features, and a complete first program. Read it first. |
 | [Schema setup](guides/schema-setup.md) | The two ways to install the tables and indexes. Read it before the first deploy. |
 | [The exactly-once contract](CONTRACT.md) | What the runtime guarantees and what a worker must make idempotent. Read it before you write a worker with side effects. |
 | [The local daemon](guides/local-daemon.md) | Running scripts, build tasks and HTTP calls from a config file. Read it if you are replacing cron. |
-| [The `flywheel` CLI](../cmd/flywheel/README.md) | Installing the CLI, every command, and the config file. Read it when you run or script the daemon. |
+| [The `flywheel` CLI](../cmd/flywheel/README.md) | Installing the CLI, every command, and every config setting. Read it when you run or script the daemon. |
+| [Example programs](../examples) | Five complete programs, from the smallest to an API server ([described here](../README.md#-examples--tests)). Read one to start from. |
 
 <br>
 
@@ -68,7 +69,7 @@ Every page of go-flywheel's documentation, grouped by what you are trying to do.
 
 | Page | What it covers, and when to read it |
 |---|---|
-| [Upgrading](UPGRADING.md) | The Go, config and database changes the current release asks for. Read it before you upgrade. |
+| [Upgrading](UPGRADING.md) | The Go, config, worker and database changes a release asks for, with before and after code. Read it before you upgrade. |
 | [Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database) | The database steps for each install path. Read it with the page above. |
 | [Compatibility](COMPATIBILITY.md) | What a release may change, and how changes are announced. Read it to know what an upgrade can break. |
 

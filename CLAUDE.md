@@ -8,7 +8,7 @@ holds. This page only says where the documentation lives and what to keep in ste
 
 | Kind | Where |
 |---|---|
-| Overview, install, quick start, guide table | [`README.md`](README.md) |
+| Overview, features, install, quick start, guide table | [`README.md`](README.md) |
 | Index of every page | [`docs/README.md`](docs/README.md) |
 | How to do one task | [`docs/guides/`](docs/guides/), one page per topic |
 | Guarantees and their limits | [`docs/CONTRACT.md`](docs/CONTRACT.md) |
@@ -31,6 +31,8 @@ holds. This page only says where the documentation lives and what to keep in ste
 | The schema or an index | `docs/DATABASE.md` and [`docs/guides/schema-setup.md`](docs/guides/schema-setup.md); follow [Changing the schema](docs/CONVENTIONS.md#changing-the-schema) |
 | An `opsapi` route or type | `opsapi/openapi.json` by its generator (below), never by hand; [`docs/guides/operator-api.md`](docs/guides/operator-api.md) and the routes in `docs/INTEGRATING.md` |
 | A metric or log line | [`docs/guides/observability.md`](docs/guides/observability.md), `docs/RUNBOOK.md`, and the dashboard in `docs/dashboards/`; `flywheelotel/README.md` for its metrics |
+| A feature | The feature list in `README.md` |
+| An example program | The list in `README.md` |
 | A new, renamed or deleted page | `docs/README.md`; for a guide, also the table in `README.md` |
 
 Regenerate the operator API's document, then read the diff:
@@ -43,14 +45,16 @@ FLYWHEEL_UPDATE_GOLDEN=1 go test -run TestOpenAPIDocumentIsCurrent ./opsapi/
 
 ```bash
 COHESION_SKIP_LINT=1 ./scripts/cohesion-check.sh             # links and anchors, voice, hygiene, godoc, examples
-go test -run 'Docs|Readme|Snippets' .                        # index, guide table, marked Go blocks
+go test -run 'Docs|Readme|Snippets' .                        # index, guide table, quick start, marked Go blocks
 go test -run 'SchemaGuide' ./internal/core/                  # table and index counts in the schema guide
 go test -run 'TestDocumentedConfigsLoad' ./cmd/flywheel/     # yaml blocks in the docs
 ```
 
 To have a guide's Go block compiled, put `<!-- snippet:NAME -->` on the line before it and the same code
 between `// snippet:NAME` and `// end snippet` in the page's test file, named `guide_some_page_test.go` for
-`docs/guides/some-page.md`. `runbook_test.go` is a working example.
+`docs/guides/some-page.md`. `runbook_test.go`, `cookbook_test.go`, `integrating_test.go` and `upgrading_test.go` do
+the same for the pages directly under `docs/`. `readme_test.go` builds and runs the README's quick start. Indent a
+marked block with four spaces.
 
 ## Building, testing, linting
 

@@ -64,7 +64,7 @@ if err != nil {
 }
 ```
 
-It used to log a connection the claim can't safely run on and carry on. It now returns `ErrSQLitePragma`, so **a
+It used to log a connection the claim can't safely run on, and continue. It now returns `ErrSQLitePragma`, so **a
 plain file path, such as `sql.Open("sqlite", "app.db")`, now fails**: it has no WAL. Open the file with the
 parameters your SQLite driver reads:
 
@@ -155,6 +155,23 @@ If you delete jobs to free space, turn retention on: without it, deleted jobs ar
 API, restoring, purging and listing deleted jobs each have an authorization action of their own, so an `Authorize`
 that allows only actions it knows refuses them until you add them.
 
+### A result that can't be stored discards its job
+
+When a worker returned a result the runtime refuses (too many follow-ups, a barrier that is too wide or has no
+children, or an output that can't be encoded), its job was left to the lease sweep and run again. It is now
+discarded on that attempt, with the reason on its run.
+
+### Batch sizes stop at 5,000
+
+A larger `BatchSize` on a retention, replay or parent-scoped call, `SchedulerConfig.RetentionBatchSize`, or
+`DriverOpts.SweepBatchSize` now reads as 5,000. A larger one could bind more values than the database accepts,
+which failed the pass.
+
+### Wrapping a `Driver`
+
+Give a `Driver` that wraps a built-in one an `Unwrap() flywheel.Driver` method. `CompleteTx` and `NewRunner` use it
+to find the built-in driver's limits, which a wrapper hid from them.
+
 <br>
 
 ## Database
@@ -221,7 +238,7 @@ job's `InsertOpts.Timeout` nor the runner's `DefaultTimeout` sets one. For a slo
   run out. So is a job whose args no worker can run, such as a `shell` job with both a script and inline code.
 - On macOS and Linux, a command that times out, is cancelled or exits non-zero takes its background processes with
   it. One that exits 0 still leaves them running. A command that must outlive its job starts a session of its own
-  ([Workers and schedules](../cmd/flywheel/README.md)).
+  ([Replacing cron](../cmd/flywheel/README.md#replacing-cron)).
 
 ### A second signal stops `serve`
 
