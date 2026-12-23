@@ -16,13 +16,15 @@ OpenTelemetry, stats and error groups from the database, and the feed of finishe
 
 ## Observers, health, and metrics
 
-The runtime is self-diagnosing. The `Observer` seam ([observer.go](../../internal/core/observer.go)) reports every
-attempt's lifecycle — claim, start, finish, retry, supersede — with no metrics dependency in the core,
-and the [`observers/`](../../observers) package ships ready adapters that plug straight in:
+The `Observer` interface ([observer.go](../../internal/core/observer.go)) receives every attempt's lifecycle
+(claim, start, finish, retry, supersede) and each lease sweep, with no metrics dependency in the core.
+The [`observers/`](../../observers) package has adapters for it:
 
 - `observers.NewMetrics(rec)` translates events into a `MetricsRecorder` — a small four-method sink you back
   with Prometheus, OpenTelemetry, statsd, or CloudWatch (the core imports none of them). The
-  [`flywheelotel`](../../flywheelotel) package ships the OpenTelemetry one.
+  [`flywheelotel`](../../flywheelotel) package has the OpenTelemetry one, and `observers.NewMemRecorder()` is the
+  in-memory one behind the Prometheus endpoint below. The runbook lists
+  [every metric](../RUNBOOK.md#reading-the-metrics) and the question it answers.
 - `observers.NewSlog(logger)` logs routine events at debug level and failures above it: a failed attempt
   at warn and a job a failure discarded at error, each with the worker's error, the attempt against its
   budget, and the job's resulting state ([RUNBOOK](../RUNBOOK.md#symptom-jobs-fail-or-are-discarded)).
@@ -44,9 +46,10 @@ bulk backlog in it. Give a `Node` a
 metrics handler and its health server also serves Prometheus text at `/metrics` (recorder counters
 plus the queue-health gauges, sampled fresh per scrape) alongside `/healthz` and `/readyz`:
 
+<!-- snippet:metrics-node -->
 ```go
 mem := observers.NewMemRecorder()
-node, _ := flywheel.NewNode(flywheel.NodeConfig{
+node, err := flywheel.NewNode(flywheel.NodeConfig{
     Runners: []flywheel.RunnerConfig{{
         DB: db, Driver: driver, Registry: reg,
         Queues: []string{"default"}, ClaimAnyClass: true,
@@ -61,22 +64,23 @@ node, _ := flywheel.NewNode(flywheel.NodeConfig{
 })
 ```
 
-The [`flywheel` CLI](../../cmd/flywheel/README.md) turns all of this on by default and adds `flywheel status`
-for an at-a-glance report of queue health, schedules, and recent failures.
+`flywheel serve` always logs through `observers.NewSlog`, and serves the three endpoints when
+`runtime.metrics_addr` names an address ([the CLI](../../cmd/flywheel/README.md)). `flywheel status` prints queue
+health, schedules, and recent failures.
 
-**Dashboards over the database.** For history rather than this minute, set the scheduler's
-`StatsRollupInterval` and read the runtime's own tables: `ListRunning` (what is running now, slow runs
-flagged), `ListFinished`, `QueryJobs` and `CountJobs` (any filter, paged, with an honest count), `GetJob`
-(one job in full, args bounded), `GetRun` (one attempt by its run id), `QueueDepths` and `QueueDepthHistory` (a queue's depth now and over
-time), `Stats` and `StatsSeries` (outcomes, jobs enqueued, success rate, duration and queue-wait
-percentiles per kind or per queue over any window, from hourly rollups that outlive retention),
-`ErrorGroups` (what is failing, grouped by fingerprint), `Baselines`, and `Anomalies` (a low-noise "this
-kind got slower / started failing"), `ListRunFinishes` (every finish once, in order, polled from a
-cursor), `RecentRunFinishes` (the newest finishes first, paged back), and `ListChildren` and `JobTree` (a fan-out's children and its tree, within bounds). Every read is bounded and indexed — tens of milliseconds at a million
-runs; [the stats section](#stats-by-queue-queue-history-and-error-groups) covers the queue and failure views.
-[`docs/INTEGRATING.md`](../INTEGRATING.md) covers the data contract, each API's cost, recipes, direct
-SQL, and the upgrade for an existing database; the [`opsapi`](../../opsapi) package serves all of it as JSON over
-HTTP ([Operator API](operator-api.md)).
+**Dashboards over the database.** For history rather than this minute, set the scheduler's `StatsRollupInterval` and
+read the runtime's own tables: `ListRunning` (what is running now, slow runs flagged), `ListFinished`, `QueryJobs` and
+`CountJobs` (any filter, paged, with a capped count), `GetJob` (one job in full, args bounded), `GetRun` (one attempt
+by its run id), `QueueDepths` and `QueueDepthHistory` (a queue's depth now and over time), `Stats` and `StatsSeries`
+(outcomes, jobs enqueued, success rate, duration and queue-wait percentiles per kind or per queue over any window,
+from hourly rollups that outlive retention), `ErrorGroups` (what is failing, grouped by fingerprint), `Baselines` and
+`Anomalies` (a kind that got markedly slower, or began to fail more), `ListRunFinishes` (every finish once, in order,
+polled from a cursor), `RecentRunFinishes` (the newest finishes first, paged back), and `ListChildren` and `JobTree`
+(a fan-out's children and its tree, within bounds). Every one is bounded, and most take milliseconds at a million
+runs. [The stats section](#stats-by-queue-queue-history-and-error-groups) covers the queue and failure views.
+[`docs/INTEGRATING.md`](../INTEGRATING.md) covers the data contract, each API's cost, recipes, direct SQL, and the
+upgrade for an existing database; the [`opsapi`](../../opsapi) package serves all of it as JSON over HTTP ([Operator
+API](operator-api.md)).
 
 <br>
 
@@ -116,12 +120,16 @@ the semantic-conventions version it follows.
 tail, and every entry's `Enqueued` counts the jobs inserted in the window beside the attempts that
 finished — a queue whose inserts outrun its finishes, hour after hour, is falling behind:
 
+<!-- snippet:stats-by-queue -->
 ```go
 res, err := flywheel.Stats(ctx, db, flywheel.StatsParams{
     From: now.Add(-24 * time.Hour), To: now, GroupBy: flywheel.StatsByQueue,
 })
+if err != nil {
+    return err
+}
 for _, q := range res.Kinds {
-    // q.Queue, q.Enqueued, q.Attempts, q.Discarded, q.SuccessRate, q.QueueWait.P95 …
+    fmt.Println(q.Queue, q.Enqueued, q.Attempts, q.Discarded, q.SuccessRate, q.QueueWait.P95)
 }
 ```
 
@@ -135,6 +143,7 @@ the hour its leading 48 bits name. An hour the rollup closed before it counted i
 `QueueSampleRetention` (30 days by default). `QueueDepthHistory` reads one queue's buckets, each count the
 bucket's maximum so a spike shows, at most `MaxHistoryPoints` (1,440) of them:
 
+<!-- snippet:queue-history -->
 ```go
 points, err := flywheel.QueueDepthHistory(ctx, db, flywheel.QueueHistoryParams{
     Queue: "default", From: now.Add(-7 * 24 * time.Hour), // Step zero: the smallest whole minute that fits
@@ -147,10 +156,14 @@ UUIDs, email addresses, URLs, hex runs, quoted values, numbers (`NormalizeErrorM
 groups each hour's failures by kind and fingerprint, and `ErrorGroups` reads any window, most failures
 first, with when each group was first and last seen and a sample of its message:
 
+<!-- snippet:error-groups -->
 ```go
 res, err := flywheel.ErrorGroups(ctx, db, flywheel.ErrorGroupsParams{From: now.Add(-24 * time.Hour), To: now})
+if err != nil {
+    return err
+}
 for _, g := range res.Groups {
-    // g.Kind, g.Message, g.Failures, g.Retried, g.Discarded, g.FirstSeen, g.LastSeen …
+    fmt.Println(g.Kind, g.Message, g.Failures, g.Retried, g.Discarded, g.FirstSeen, g.LastSeen)
 }
 ```
 
@@ -174,8 +187,12 @@ tables behind them for direct SQL, and the upgrade.
 time, and its `NextCursor` is always set: poll from it, and every finish arrives once, in order, with its
 run, job, kind, queue, attempt, outcome, error class, and duration.
 
+<!-- snippet:finish-feed -->
 ```go
 page, err := flywheel.ListRunFinishes(ctx, db, flywheel.ListRunFinishesParams{After: cursor})
+if err != nil {
+    return "", err
+}
 for _, f := range page.Finishes {
     fmt.Println(f.FinishedAt, f.Kind, f.Outcome, f.JobID)
 }
@@ -193,8 +210,12 @@ back from there. It holds nothing back, so use the feed, not this, to consume ev
 commits late can land above a cursor already issued. Its `NextCursor` is empty at the oldest finish, and
 neither read accepts the other's cursor.
 
+<!-- snippet:recent-finishes -->
 ```go
 page, err := flywheel.RecentRunFinishes(ctx, db, flywheel.RecentRunFinishesParams{Limit: 50})
+if err != nil || page.NextCursor == "" {
+    return err // a failed read, or no older finishes
+}
 older, err := flywheel.RecentRunFinishes(ctx, db, flywheel.RecentRunFinishesParams{Before: page.NextCursor})
 ```
 
@@ -203,6 +224,7 @@ latest run, behind a `jc1.` cursor. `JobTree` walks a job's descendants breadth 
 `MaxDepth` levels (5 by default, 10 at most) and `MaxNodes` nodes (500 by default, 2,000 at most), and
 reports each node's full child count and whether a bound cut the walk:
 
+<!-- snippet:job-tree -->
 ```go
 tree, err := flywheel.JobTree(ctx, db, rootID, flywheel.JobTreeParams{})
 // tree.Root.Children, tree.Root.ChildCount, tree.Nodes, tree.Truncated

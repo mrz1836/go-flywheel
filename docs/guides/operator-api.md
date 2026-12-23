@@ -9,9 +9,11 @@ service, behind your own sign-in.
 
 The [`opsapi`](../../opsapi) package serves the reads of [Finding jobs](finding-jobs.md) and
 [Observability](observability.md) as versioned JSON, and, when you turn them on, the
-controls: an `http.Handler` you mount under your own mux, behind your own sign-in. There is no web UI. The OpenAPI 3.1 document it serves at
-`/v1/openapi.json` ([`opsapi/openapi.json`](../../opsapi/openapi.json)) is how you build or generate one.
+controls: an `http.Handler` you mount under your own mux, behind your own sign-in. There is no web UI: build or
+generate one from the OpenAPI 3.1 document it serves at `/v1/openapi.json`
+([`opsapi/openapi.json`](../../opsapi/openapi.json)).
 
+<!-- snippet:mount -->
 ```go
 api, err := opsapi.New(opsapi.Config{
     DB:       db,
@@ -27,16 +29,20 @@ api, err := opsapi.New(opsapi.Config{
         return flywheel.Actor{Type: flywheel.ActorUser, ID: user.id}, nil
     },
 })
+if err != nil {
+    return err
+}
 mux.Handle("/ops/", api)
 ```
 
-`Authorize` runs before any parameter is read or any statement runs, with the route's action (`jobs.read`,
+`Authorize` runs before any parameter is checked or any statement runs, with the route's action (`jobs.read`,
 `stats.read`, …; every read's ends in `.read`) and what the request names: a job, a run, a schedule, and
 the kinds and queues it filters by. `New` refuses a config without it, so the API is never served open.
 Parameters are the read functions' fields in snake_case
 (`/v1/jobs?kinds=email.send&states=discarded&created_from=…`), limits clamp at 200, and cursors pass
 through. Errors carry a stable `code` (`job_not_found`, `invalid_request`, …), and a 5xx never carries its
-cause, which `OnError` receives. Set `ReadDB` to serve every read from a replica.
+cause, which `OnError` receives. Set `ReadDB` to serve every read from a replica. A read is cut off after `ReadTimeout`
+(10 seconds by default) and a write after `WriteTimeout` (30 seconds), each with a 504.
 
 <br>
 
@@ -44,7 +50,9 @@ cause, which `OnError` receives. Set `ReadDB` to serve every read from a replica
 
 **Writes are off until `Config.Writes` turns them on;** until then each write route answers 403. On, every
 control has a route and an action of its own (`jobs.retry`, `jobs.cancel`, `bulk.retry`, `bulk.preview`,
-`queues.pause`, `nodes.drain`, …), so `Authorize` decides each write as it decides a read:
+`queues.pause`, `nodes.drain`, …), so `Authorize` decides each write as it decides a read. Two routes need a
+setting more: triggering a schedule needs `Config.Client`, which inserts the job, and re-queueing a job whose
+attempt still runs needs `AllowRunningRetry`.
 
 ```bash
 curl -X POST https://ops.example.com/ops/v1/jobs/$JOB/cancel -H 'Content-Type: application/json' \
