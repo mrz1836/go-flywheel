@@ -1080,7 +1080,9 @@ around a third of a second for 100,000 jobs on a busy laptop.
 **Cancelling it.** `Migrate` gives up when its context ends, also while it waits for the migration lock, and
 keeps the steps it committed; the next `Migrate` with the same options carries on from them. On PostgreSQL the
 statement in flight is cancelled, except the concurrent build of a correctness index, which finishes: cut short,
-it would leave an invalid unique index that `Migrate` doesn't replace on its own. On SQLite the statement in
+it would leave an invalid unique index that `Migrate` doesn't replace on its own. That build waits for the
+transactions already open in the database, so a long one delays the stop; a log line names the index, and ending
+that transaction lets it finish. `Migrate` then returns the cancellation, and starts no other build. On SQLite the statement in
 flight finishes and the next one doesn't start, because cancelling a statement can close its connection, and an
 in-memory database goes with it.
 

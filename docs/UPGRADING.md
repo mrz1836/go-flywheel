@@ -41,7 +41,8 @@ err := flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{Concurrently: t
 ```
 
 Pass the context your program's signals cancel: a `Migrate` that waits for another migrator, or for a table,
-then ends on SIGTERM, and the next one carries on
+then ends on SIGTERM, and the next one carries on. Only a unique index's concurrent build, once started, is left
+to finish, which can wait for a transaction another session holds open
 ([what cancelling it does](DATABASE.md#the-schema-in-sql-files)). In a test, `t.Context()` works, except in a
 `t.Cleanup`, where it is already cancelled.
 

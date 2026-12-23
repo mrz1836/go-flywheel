@@ -61,7 +61,7 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&concurrently, "concurrently", false,
-		"PostgreSQL: build new indexes with CREATE INDEX CONCURRENTLY, without blocking writers")
+		"PostgreSQL: build new indexes with CREATE INDEX CONCURRENTLY, without blocking writers; an interrupt lets a unique index that is being built finish first")
 	cmd.Flags().DurationVar(&lockTimeout, "lock-timeout", 0,
 		"PostgreSQL: fail a schema statement that waits longer than this for its table lock (0 waits indefinitely)")
 	return cmd
@@ -87,7 +87,9 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 // transaction held a table for a few seconds would crash-loop at exactly the
 // moments a database is busiest. An operator who wants the bound runs `flywheel
 // migrate --lock-timeout` before the deploy, as the upgrade runbook says. A
-// SIGTERM ends the wait instead: it cancels ctx, and the next start carries on.
+// SIGTERM ends the wait instead, and the next start carries on. The one it does
+// not end is a unique index's concurrent build, which waits for the transactions
+// already open and is left to finish, with a log line that names the index.
 func migrateOnStart(ctx context.Context, db flywheel.Executor) error {
 	return flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{Concurrently: true})
 }
