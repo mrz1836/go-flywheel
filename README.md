@@ -1460,7 +1460,9 @@ that makes the last pending child terminal: its finalize, a cancel, or the sweep
 writes a retry-unsafe counter. `CancelByParent` over a generation's last pending children therefore
 runs the continuation, and the call ends with the batch that fired it, so it never cancels the
 continuation it just enqueued. A cancelled running child counts as terminal at the cancel, so the
-continuation can start while that child's worker is still running.
+continuation can start while that child's worker is still running. A child whose `UniqueKey` another job
+already holds is not enqueued and not waited for: if every child collides, the continuation is enqueued at
+once.
 
 ```go
 return flywheel.Result{

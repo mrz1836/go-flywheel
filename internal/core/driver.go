@@ -1026,6 +1026,11 @@ func advanceAttempt(
 // snooze (the child is still pending) or a superseded finalize: a cancel or a
 // sweep discard that took the claim ran the check itself, in the transaction
 // that made the child terminal.
+//
+// A finalize that declares a barrier and inserts fewer follow-ups than it
+// returned also checks its own: with every child's unique key already taken, no
+// child of the generation is left to finish and run the check. A child it did
+// insert is pending, and keeps the barrier waiting as ever.
 func recordAttempt(
 	ctx context.Context, ex Executor, opts DriverOpts, raw RawJob, runID string, plan finalizePlan,
 	result Result, workErr error, finished dbClock, durationMs int, superseded bool,
@@ -1035,6 +1040,11 @@ func recordAttempt(
 		var err error
 		if enqueued, err = insertFollowUps(ctx, ex, opts, result.FollowUps, raw.ID, raw.Metadata); err != nil {
 			return 0, err
+		}
+		if result.Barrier != nil && enqueued < len(result.FollowUps) {
+			if _, err := fireBarrierIfCompleteOn(ctx, ex, raw.ID, raw.ID, raw.Metadata); err != nil {
+				return 0, err
+			}
 		}
 	}
 
@@ -1866,10 +1876,13 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 // and the clear (clearBarrierSQL). The clear stamps updated_at with the local
 // wall clock, as GORM's default NowFunc did, not the context's clock.
 //
-// spawnedBy is the child whose terminal transition this check follows, which an
-// InsertHook on ctx's Client sees as the continuation's InsertInfo.SpawnedBy; a
-// control's context carries no Client, so it runs no hook. spawnedByMetadata is
-// that child's metadata when a finalize runs the check, so the continuation
+// The finalize that declares a barrier runs it too, on its own job, when some of
+// the children collided with existing unique keys (recordAttempt).
+//
+// spawnedBy is the job whose transition this check follows, that child or the
+// declaring job itself, which an InsertHook on ctx's Client sees as the
+// continuation's InsertInfo.SpawnedBy; a control's context carries no Client, so it runs no hook. spawnedByMetadata is
+// that job's metadata when a finalize runs the check, so the continuation
 // inherits its trace context; the sweep and the controls pass nil, and the
 // continuation they fire inherits none. It is decoded only when the
 // continuation is built.

@@ -262,7 +262,7 @@ begins on it:
 | Progress, when it changed | `UPDATE job_runs SET progress, progress_at` by id | 1 | 1 |
 | Finalize | in one transaction: the stub's start, the job's state under the fence, the run row and its finish entry | 5 | 6 |
 | … with follow-ups | in the same transaction: one `INSERT … ON CONFLICT DO NOTHING RETURNING id` per chunk of `DriverOpts.FollowUpChunkSize` | +1 per chunk | +1 per chunk |
-| … declaring a barrier | in the same transaction, before the fence: the job's own `executor_class` and `priority`, which the continuation falls back on | +1 | +1 |
+| … declaring a barrier | in the same transaction, before the fence: the job's own `executor_class` and `priority`, which the continuation falls back on; when a follow-up collided with an existing unique key, also the check a child runs (next row), on the job itself | +1, or +4 or +6 | +1, or +4 or +6 |
 | … of a child | in the same transaction: the parent's `barrier_kind`; with a barrier declared, a re-read of it (`FOR UPDATE` on PostgreSQL) and a count of the children still pending; for the last child, the continuation's `INSERT` and the barrier's clear | +1, +3 or +5 | +1, +3 or +5 |
 | `CompleteTx`, on the worker's transaction | in a savepoint: the job's state under the fence, the run row and its finish entry, with the follow-ups, a barrier's declaration and a child's barrier check as a finalize's | 4 (`SAVEPOINT`, `UPDATE`, `WITH`, `RELEASE`) | 5 (`SAVEPOINT`, `UPDATE`, `UPDATE`, `INSERT`, `RELEASE`) |
 | … the runner's confirmation, after the worker's `CompleteTx` | `SELECT outcome, superseded FROM job_runs` by id, in place of the finalize when the worker's commit landed, and on a renewal that finds the claim gone | 1 | 1 |

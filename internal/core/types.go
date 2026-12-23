@@ -332,7 +332,9 @@ type Result struct {
 // themselves (Result.FollowUps with Parent set).
 //
 // The continuation is enqueued in the transaction that makes the last pending
-// child terminal: its finalize, a cancel, or the sweep's discard. It is keyed
+// child terminal: its finalize, a cancel, or the sweep's discard. A child whose
+// UniqueKey another job holds is not inserted, so it is not waited for; when that
+// leaves none pending, the declaring finalize enqueues the continuation. It is keyed
 // ("barrier:<parent id>") so a retried, discarded, cancelled, or superseded child
 // can never enqueue it twice. It runs when the last child reaches any terminal
 // state — succeeded, cancelled, or discarded — because a partly-failed generation
