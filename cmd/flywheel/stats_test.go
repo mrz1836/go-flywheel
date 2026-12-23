@@ -21,7 +21,7 @@ func openCLIConfigDB(t *testing.T, cfgPath string) *database {
 	t.Helper()
 	loaded, err := LoadConfig(cfgPath)
 	require.NoError(t, err)
-	db, err := openDB(loaded)
+	db, err := openDB(t.Context(), loaded)
 	require.NoError(t, err)
 	t.Cleanup(db.close)
 	return db
@@ -430,7 +430,7 @@ func TestCLIStatusListsPausedJobs(t *testing.T) {
 // schema applied — the database an operator points doctor at before migrating.
 func newBareCLITestDB(t *testing.T) *database {
 	t.Helper()
-	db, err := openDB(&Config{DB: DBConfig{SQLite: filepath.Join(t.TempDir(), "flywheel.db")}})
+	db, err := openDB(t.Context(), &Config{DB: DBConfig{SQLite: filepath.Join(t.TempDir(), "flywheel.db")}})
 	require.NoError(t, err)
 	t.Cleanup(db.close)
 	return db
@@ -539,7 +539,7 @@ func TestCLIServeRunsTheStatsRollup(t *testing.T) {
 	loaded, err := LoadConfig(cfg)
 	require.NoError(t, err)
 	loaded.Runtime.StatsRollup = Duration(20 * time.Millisecond)
-	db, err := openDB(loaded)
+	db, err := openDB(t.Context(), loaded)
 	require.NoError(t, err)
 	t.Cleanup(db.close)
 

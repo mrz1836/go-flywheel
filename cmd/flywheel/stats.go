@@ -47,7 +47,7 @@ func newStatsCmd(configPath *string) *cobra.Command {
 				return fmt.Errorf("invalid --by %q: want %s, %s, or %s", by,
 					flywheel.StatsByKind, flywheel.StatsByQueue, flywheel.StatsByKindQueue)
 			}
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -209,7 +209,7 @@ func newStatsRebuildCmd(configPath *string) *cobra.Command {
 				return fmt.Errorf("invalid range: --from %s must be before --to %s",
 					fromT.Format(time.RFC3339), toT.Format(time.RFC3339))
 			}
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}

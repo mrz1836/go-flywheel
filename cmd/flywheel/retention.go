@@ -35,7 +35,7 @@ func newRetentionCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfg, db, err := loadAndOpen(*configPath)
+			cfg, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}

@@ -18,7 +18,7 @@ import (
 // finished 10 days ago, and a succeeded job finished 10 days ago.
 func seedRetentionCLIJobs(t *testing.T, cfg string) {
 	t.Helper()
-	_, db, err := loadAndOpen(cfg)
+	_, db, err := loadAndOpen(t.Context(), cfg)
 	require.NoError(t, err)
 	defer db.close()
 	now := time.Now()

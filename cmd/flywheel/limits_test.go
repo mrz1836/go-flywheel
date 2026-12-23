@@ -20,7 +20,7 @@ func TestLimitsCommandListsAndSetsOverrides(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
 	ctx := context.Background()
-	_, db, err := loadAndOpen(cfg)
+	_, db, err := loadAndOpen(t.Context(), cfg)
 	require.NoError(t, err)
 	defer db.close()
 	limiter, err := flywheel.NewDBLimiter(db.ex, flywheel.DBLimiterConfig{MaxConcurrent: 4, HoldTTL: time.Minute})
@@ -89,7 +89,7 @@ func TestQueuesConcurrencyCommandSetsAndClearsTheCap(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
 	ctx := context.Background()
-	_, db, err := loadAndOpen(cfg)
+	_, db, err := loadAndOpen(t.Context(), cfg)
 	require.NoError(t, err)
 	defer db.close()
 

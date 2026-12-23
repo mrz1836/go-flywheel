@@ -22,7 +22,7 @@ import (
 // cleanup.
 func openCLIExecutor(t *testing.T, cfg *Config) flywheel.Executor {
 	t.Helper()
-	db, err := openDB(cfg)
+	db, err := openDB(context.Background(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(db.close)
 	return db.ex
@@ -31,7 +31,7 @@ func openCLIExecutor(t *testing.T, cfg *Config) flywheel.Executor {
 // openErr opens cfg's database the way every command does, closes it, and
 // returns the error the open reported.
 func openErr(cfg *Config) error {
-	db, err := openDB(cfg)
+	db, err := openDB(context.Background(), cfg)
 	if err == nil {
 		db.close()
 	}

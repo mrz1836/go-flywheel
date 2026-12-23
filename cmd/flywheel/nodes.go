@@ -29,7 +29,7 @@ func newNodesCmd(configPath *string) *cobra.Command {
 			"its own.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -81,7 +81,7 @@ func newNodesDrainCmd(configPath *string) *cobra.Command {
 			"changes nothing. A stopped or unknown node is refused.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}

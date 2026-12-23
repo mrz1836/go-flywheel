@@ -32,7 +32,7 @@ func seedStatusJobs(t *testing.T, cfgPath string) {
 	t.Helper()
 	loaded, err := LoadConfig(cfgPath)
 	require.NoError(t, err)
-	db, err := openDB(loaded)
+	db, err := openDB(t.Context(), loaded)
 	require.NoError(t, err)
 	defer db.close()
 

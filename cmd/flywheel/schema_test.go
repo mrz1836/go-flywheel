@@ -183,7 +183,7 @@ func withDB(t *testing.T, path string, fn func(db *database)) {
 	t.Helper()
 	loaded, err := LoadConfig(path)
 	require.NoError(t, err)
-	db, err := openDB(loaded)
+	db, err := openDB(t.Context(), loaded)
 	require.NoError(t, err)
 	defer db.close()
 	fn(db)

@@ -32,7 +32,7 @@ func newEnqueueCmd(configPath *string) *cobra.Command {
 				return fmt.Errorf("the args argument must be valid JSON")
 			}
 
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}

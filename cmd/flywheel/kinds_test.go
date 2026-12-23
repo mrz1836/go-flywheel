@@ -58,7 +58,7 @@ func TestKindsCommandListsThePublishedCatalog(t *testing.T) {
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, dailyKindWorker{})
 	flywheel.Register(reg, welcomeKindWorker{})
-	_, db, err := loadAndOpen(cfg)
+	_, db, err := loadAndOpen(t.Context(), cfg)
 	require.NoError(t, err)
 	at := time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)
 	err = flywheel.PublishKindsWithOptions(clock.WithClock(ctx, clock.NewFixedClock(at)), db.ex, reg,

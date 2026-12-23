@@ -85,7 +85,7 @@ func TestCLIScheduleSkip(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
 	ctx := context.Background()
-	_, db, err := loadAndOpen(cfg)
+	_, db, err := loadAndOpen(t.Context(), cfg)
 	require.NoError(t, err)
 	// Created two hours ago, so a minute later it began missing its fires.
 	past := clock.WithClock(ctx, clock.NewFixedClock(time.Now().Add(-2*time.Hour)))

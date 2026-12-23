@@ -46,7 +46,7 @@ func newPruneCmd(configPath *string) *cobra.Command {
 				return err
 			}
 
-			cfg, db, err := loadAndOpen(*configPath)
+			cfg, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}

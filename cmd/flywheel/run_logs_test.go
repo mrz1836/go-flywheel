@@ -36,7 +36,7 @@ func TestJobsLogsCommandPrintsAnAttemptsLines(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
 	ctx := context.Background()
-	_, db, err := loadAndOpen(cfg)
+	_, db, err := loadAndOpen(t.Context(), cfg)
 	require.NoError(t, err)
 	reg := flywheel.NewRegistry()
 	flywheel.Register[cliLogArgs](reg, cliLogWorker{})

@@ -60,7 +60,7 @@ func startServe(t *testing.T, cfgPath, role string) *database {
 	loaded, err := LoadConfig(cfgPath)
 	require.NoError(t, err)
 	loaded.Runtime.Role = role
-	db, err := openDB(loaded)
+	db, err := openDB(t.Context(), loaded)
 	require.NoError(t, err)
 	t.Cleanup(db.close)
 	require.NoError(t, flywheel.Migrate(t.Context(), db.ex))

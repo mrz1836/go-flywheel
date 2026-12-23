@@ -51,7 +51,7 @@ func newServeCmd(configPath *string) *cobra.Command {
 					return fmt.Errorf("invalid --drain-timeout %q: must not be negative", drainTimeout)
 				}
 			}
-			cfg, db, err := loadAndOpen(*configPath)
+			cfg, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}

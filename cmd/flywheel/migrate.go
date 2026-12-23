@@ -37,7 +37,7 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 			"release's processes first, since they would misread the rewritten times.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, db, err := loadAndOpen(*configPath)
+			cfg, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}

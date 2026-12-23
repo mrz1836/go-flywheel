@@ -17,7 +17,7 @@ import (
 func newCLITestDB(t *testing.T) *database {
 	t.Helper()
 	cfg := &Config{DB: DBConfig{SQLite: filepath.Join(t.TempDir(), "flywheel.db")}}
-	db, err := openDB(cfg)
+	db, err := openDB(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(db.close)
 	require.NoError(t, flywheel.Migrate(t.Context(), db.ex))
@@ -36,7 +36,7 @@ func TestOpenDBSQLiteCreatesDirAndWALMode(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{DB: DBConfig{SQLite: filepath.Join(dir, "nested", "flywheel.db")}}
 
-	db, err := openDB(cfg)
+	db, err := openDB(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(db.close)
 	require.NotNil(t, db.driver)

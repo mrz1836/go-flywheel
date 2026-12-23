@@ -58,7 +58,7 @@ func TestCLIJobsInspectListsRunHistory(t *testing.T) {
 	// Seed a job with a run row directly so inspect's run-history loop renders a row.
 	loaded, err := LoadConfig(cfg)
 	require.NoError(t, err)
-	db, err := openDB(loaded)
+	db, err := openDB(t.Context(), loaded)
 	require.NoError(t, err)
 	now := "2026-06-22 12:00:00"
 	later := "2026-06-22 12:00:30"

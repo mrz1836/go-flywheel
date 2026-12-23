@@ -22,7 +22,7 @@ import (
 // FLYWHEEL_REQUIRE_POSTGRES says the suite must not skip.
 func newCLIPostgresDB(t *testing.T) *database {
 	t.Helper()
-	db, err := openDB(&Config{DB: DBConfig{Postgres: newCLIPostgresDSN(t)}, Runtime: defaultConfig().Runtime})
+	db, err := openDB(t.Context(), &Config{DB: DBConfig{Postgres: newCLIPostgresDSN(t)}, Runtime: defaultConfig().Runtime})
 	require.NoError(t, err)
 	t.Cleanup(db.close)
 	return db

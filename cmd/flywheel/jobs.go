@@ -125,7 +125,7 @@ func newJobsLsCmd(configPath *string) *cobra.Command {
 			}
 			q.Sort, q.Cursor, q.Limit = flywheel.JobSort(sortBy), cursor, limit
 
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -188,7 +188,7 @@ func newJobsCountCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -225,7 +225,7 @@ func newJobsRunningCmd(configPath *string) *cobra.Command {
 		Short: "List running jobs, longest-running first, flagging any far slower than their kind's baseline",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -293,7 +293,7 @@ func newJobsInspectCmd(configPath *string) *cobra.Command {
 		Short: "Show a job in full and its run history",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -332,7 +332,7 @@ func newJobsTreeCmd(configPath *string) *cobra.Command {
 		Short: "Show a job and its descendants, newest child first",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -384,7 +384,7 @@ control made to it, with when it ran (UTC), what it did, who ran it, through
 which source, and the reason they gave. The history outlives the job.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -448,7 +448,7 @@ sequence number printed.`,
 				}
 				p.MinLevel = &floor
 			}
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -624,7 +624,7 @@ func addReasonFlag(cmd *cobra.Command, reason *string) {
 func mutateJob(
 	cmd *cobra.Command, configPath, id, reason string, mutate func(context.Context, flywheel.Executor, string) error, verb string,
 ) error {
-	_, db, err := loadAndOpen(configPath)
+	_, db, err := loadAndOpen(cmd.Context(), configPath)
 	if err != nil {
 		return err
 	}

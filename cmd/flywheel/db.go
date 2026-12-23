@@ -26,12 +26,11 @@ type database struct {
 }
 
 // openDB opens the database the config selects and pings it, so a database
-// that cannot be reached or written fails here, naming it. A non-empty Postgres
-// DSN wins, opened as a pgx pool sized for serve's workers; otherwise a
-// hardened, WAL-mode SQLite file is opened (single writer, busy-timeout,
-// immediate transactions).
-func openDB(cfg *Config) (*database, error) {
-	ctx := context.Background()
+// that cannot be reached or written fails here, naming it, and a connect that
+// waits ends with ctx. A non-empty Postgres DSN wins, opened as a pgx pool sized
+// for serve's workers; otherwise a hardened, WAL-mode SQLite file is opened
+// (single writer, busy-timeout, immediate transactions).
+func openDB(ctx context.Context, cfg *Config) (*database, error) {
 	if cfg.DB.Postgres != "" {
 		poolCfg, err := postgresPoolConfig(
 			cfg.DB.Postgres, len(cfg.Runtime.runnerQueues(flywheel.DialectPostgres)), cfg.Runtime.Concurrency,

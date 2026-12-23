@@ -29,7 +29,7 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
 	ctx := context.Background()
-	_, db, err := loadAndOpen(cfg)
+	_, db, err := loadAndOpen(t.Context(), cfg)
 	require.NoError(t, err)
 	defer db.close()
 	_, err = flywheel.Enqueue(ctx, flywheel.NewClient(db.ex), "report.daily", []byte(`{}`), flywheel.InsertOpts{})

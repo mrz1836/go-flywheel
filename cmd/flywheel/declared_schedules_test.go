@@ -178,7 +178,7 @@ func TestCLIServeRecreatesADeletedSchedule(t *testing.T) {
 	loaded, err := LoadConfig(cfg)
 	require.NoError(t, err)
 	loaded.Runtime.ScheduleReconcile = Duration(20 * time.Millisecond)
-	db, err := openDB(loaded)
+	db, err := openDB(t.Context(), loaded)
 	require.NoError(t, err)
 	t.Cleanup(db.close)
 
