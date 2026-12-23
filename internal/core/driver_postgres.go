@@ -197,8 +197,7 @@ RETURNING %[7]s`, at, queueIn, classFilter, a.bind(limit), a.nowPlus(c, lease), 
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("jobs: postgres dequeue: %w", err)
 	}
-	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("jobs: postgres dequeue: %w", err)
-	}
+	// A Close error is not returned: the claim has committed, and dropping the
+	// jobs here would leave each leased until it expires.
 	return claimed, nil
 }
