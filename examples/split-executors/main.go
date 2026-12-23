@@ -288,8 +288,9 @@ func runBurstProcess(ctx context.Context, db flywheel.Executor, logger *slog.Log
 		return nil
 	case errors.Is(err, context.DeadlineExceeded):
 		// The budget was spent with work still outstanding. That is a normal
-		// outcome for a bounded invocation, not a failure: the leftover jobs stay
-		// claimable and the next invocation picks them up.
+		// outcome for a bounded invocation, not a failure. Jobs not yet claimed wait
+		// for the next invocation. One cut off while it ran has spent an attempt: it
+		// is retried, or discarded if that was its last.
 		logger.InfoContext(ctx, "invocation budget spent with work outstanding; exiting cleanly")
 		return nil
 	case errors.Is(err, context.Canceled):
