@@ -37,7 +37,7 @@ func TestWritePrometheusRendersKnownExposition(t *testing.T) {
 	want := "# HELP flywheel_jobs_claimed_total Total jobs claimed across all batches.\n" +
 		"# TYPE flywheel_jobs_claimed_total counter\n" +
 		"flywheel_jobs_claimed_total{executor_class=\"local\"} 5\n" +
-		"# HELP flywheel_job_duration_seconds Worker attempt duration in seconds (sum and count).\n" +
+		"# HELP flywheel_job_duration_seconds Worker attempt duration in seconds.\n" +
 		"# TYPE flywheel_job_duration_seconds summary\n" +
 		"flywheel_job_duration_seconds_sum{kind=\"k\",outcome=\"success\"} 1.5\n" +
 		"flywheel_job_duration_seconds_count{kind=\"k\",outcome=\"success\"} 1\n" +
@@ -230,4 +230,18 @@ func TestMetricsHandlerSampleSeesRequestContext(t *testing.T) {
 		WithContext(context.WithValue(context.Background(), ctxKey{}, "present"))
 	h.ServeHTTP(httptest.NewRecorder(), req)
 	assert.Equal(t, "present", gotValue, "the sample function receives the request context")
+}
+
+// TestEveryMetricHasHelp proves each metric this package names carries HELP
+// text rather than falling back to its own name.
+func TestEveryMetricHasHelp(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{
+		MetricJobsClaimed, MetricJobsStarted, MetricJobsFinished, MetricJobsErrored, MetricJobsRetried,
+		MetricJobDuration, MetricJobsSuperseded, MetricSweepReclaimed, MetricSweepDiscarded, MetricClaimDuration,
+		MetricFinalizeDuration, MetricSweepDuration, MetricDroppedSeries, MetricQueueJobs, MetricQueueReady,
+		MetricQueueInFlight, MetricQueueOldestReady,
+	} {
+		assert.NotEmpty(t, metricHelp[name], name)
+	}
 }
