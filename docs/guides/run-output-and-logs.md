@@ -15,11 +15,14 @@ runs, and the lines its worker logged.
 
 ## Recording what an attempt did
 
-**You do not need your own job-lifecycle table.** Every attempt already gets a row in `job_runs`, and
-that row has a stable id you can hang a foreign key off. Two fields are the whole seam:
+**You do not need your own job-lifecycle table.** Every attempt already gets a row in `job_runs`, with a stable
+id your own rows can reference. Two fields connect it to your data:
 
-- **`Job.RunID`** — the `job_runs.id` for *this* attempt, handed to your worker before its body runs. Every attempt gets a new one, so use it to correlate, not as an idempotency key; for an external call that must happen once, key it on `Job.EffectKey(name)`, which is the same on every attempt (see the [cookbook](../COOKBOOK.md)).
-- **`Result.Output`** — your structured record of what the attempt did, stored on `job_runs.output`
+- **`Job.RunID`** is the `job_runs.id` of this attempt, set before your worker's body runs. Every attempt gets
+  a new one, so use it to correlate, not as an idempotency key. For an external call that must happen once,
+  use `Job.EffectKey(name)`, which is the same on every attempt (see the
+  [cookbook](../COOKBOOK.md#5a-make-an-external-call-happen-once--jobeffectkey)).
+- **`Result.Output`** is your structured record of what the attempt did, stored on `job_runs.output`
   and read back by `flywheel.ListRuns`.
 
 ```go
@@ -47,12 +50,13 @@ func (w EnrichWorker) Work(ctx context.Context, job *flywheel.Job[EnrichArgs]) (
 }
 ```
 
-Read it back — no join table, no lifecycle mirror:
+Read a job's attempts back, newest first, at most 200 a page:
 
+<!-- snippet:list-runs -->
 ```go
 runs, err := flywheel.ListRuns(ctx, db, jobID, flywheel.ListRunsParams{Limit: 20})
 for _, run := range runs {
-    fmt.Println(run.Outcome, run.StartedAt, run.FinishedAt, string(run.Output))
+    fmt.Println(run.Attempt, run.Outcome, run.StartedAt, run.FinishedAt, string(run.Output))
 }
 ```
 
@@ -64,8 +68,8 @@ can store is capped, and a cut record says so:
   `TruncatedOutput` marker instead, `{"$truncated": true, "$bytes": …, "$head": "…"}`, with the output's
   marshaled size and its first 1,024 bytes. `JobRunView.OutputTruncated` reports it. Keep a large result
   in a table of your own and return its id. The bundled command workers capture up to 64 KiB of each
-  stream, so an `ExecOutput` with both streams near that cap is over the default: raise the driver's cap
-  if you keep full captures.
+  stream, and `HTTPWorker` up to 64 KiB of the response body, so an output near those limits is over the
+  default once it is encoded: raise the driver's cap if you keep full captures.
 - **Errors.** The error message is stored up to 4,096 bytes. A cut message's `error_payload` carries
   `"truncated": true` and `"message_bytes"`, its length before the cut, and `JobRunView.ErrorTruncated`
   is true. `JobRunView.ErrorPayload` returns the stored `error_payload` as it is, so you can show the
@@ -88,34 +92,36 @@ can store is capped, and a cut record says so:
 | Before your worker body runs | The row is **committed** with outcome `started`. A side-effect row written during the attempt can reference it immediately, and it survives a rollback of your own work. |
 | Attempt finishes | The same row is updated in place with the outcome, timings, cost, and `Result.Output`. |
 | Process crashes mid-attempt | The lease sweep marks the row `crashed`, with the state it left the job in (`available`, or `discarded` when that was the job's last attempt or its `MaxCrashes`-th crash). The sweep crashes only the run of the attempt it reclaimed: an older attempt that a retry with `AllowRunning` left running keeps its row `started` until it returns. It is **not deleted**, so your FK never dangles. |
-| Retention runs | That, or a `PurgeJob` of the job, is all that removes it; `DeleteJob` keeps it. `DeleteFinishedJobs` deletes `job_runs` **before** `jobs`, so a host FK onto `job_runs.id` wants **`ON DELETE SET NULL`** — or leave retention disabled. |
+| Retention or a `PurgeJob` removes the job | The row is deleted with it, and nothing else deletes one; `DeleteJob` keeps it. Both delete `job_runs` before `jobs`, so give a foreign key onto `job_runs.id` **`ON DELETE SET NULL`** (or `CASCADE`), or leave retention disabled and purge nothing. |
 
-Need run history that no worker produced — fixtures, a backfill, an import? `flywheel.SeedRun` writes a
-`job_runs` row directly through the executor you pass it (your transaction, wrapped, to write it there),
-and returns the same stable id:
+For run history that no worker produced, such as fixtures, a backfill or an import, `flywheel.SeedRun` writes a
+`job_runs` row through the executor you pass it, which may be your transaction, and returns its id. It does not
+change the job, and an attempt already recorded is refused with `ErrRunAlreadyRecorded`:
 
+<!-- snippet:seed-run -->
 ```go
 runID, err := flywheel.SeedRun(ctx, db, flywheel.RunSeed{
     JobID:      jobID,
     Attempt:    1,
     ExecutorID: "backfill",
     Outcome:    flywheel.OutcomeSuccess,
+    StartedAt:  startedAt,
+    FinishedAt: &finishedAt, // a run without one reads as unfinished
     Output:     map[string]any{"records": 42},
 })
 ```
 
-> **The anti-pattern this replaces.** A second table with its own `status`, `started_at`,
-> `completed_at`, `error`, and `stats` columns — and no join key back to the run that produced them. It
-> duplicates most of the `jobs` row, it drifts from the real outcome the moment a retry happens, and
-> nothing can answer "which attempt wrote this?". If you have domain columns to store, keep the table
-> and give it a `job_run_id` — the lifecycle columns belong to `job_runs`.
+> **Avoid a second lifecycle table.** A table with its own `status`, `started_at`, `completed_at` and `error`
+> columns, and no reference to the run that produced them, drifts from the real outcome as soon as a job is
+> retried, and cannot say which attempt wrote a row. If you have domain columns to store, keep the table and
+> give it a `job_run_id`. The lifecycle columns belong to `job_runs`.
 
 <br>
 
 ## Reporting progress from a running job
 
-A job that runs for minutes with nothing to show reads as stuck. `Job.SetProgress` lets a worker say how far
-along it is, as often as it likes, and costs the database at most one small write per heartbeat:
+`Job.SetProgress` lets a worker report how far along it is, as often as it likes, at a cost of at most one
+small write per heartbeat:
 
 ```go
 func (w CopyWorker) Work(ctx context.Context, job *flywheel.Job[CopyArgs]) (flywheel.Result, error) {
@@ -161,17 +167,22 @@ a running attempt, not a record: put what an attempt produced in `Result.Output`
 
 ## Capturing a run's log lines
 
-An operator reading a failed attempt wants what its worker logged, beside its outcome, without a trip to
-your log store. Set `RunnerConfig.CaptureLogs` and the Runner keeps the lines each worker logs through
-`job.Logger`, per attempt, in `job_run_logs`; `ListRunLogs` reads them back:
+Set `RunnerConfig.CaptureLogs` and the Runner keeps the lines each worker logs through `job.Logger`, per
+attempt, in `job_run_logs`, so an operator can read them beside the attempt's outcome:
 
+<!-- snippet:capture-logs -->
 ```go
 cfg := flywheel.RunnerConfig{
     DB: db, Driver: driver, Registry: reg, Queues: []string{"default"},
     CaptureLogs: &flywheel.RunLogCapture{}, // info and up, within the default bounds
 }
+```
 
-// Later, for one attempt: its run id comes from ListRuns, LatestRun, or GetJob.
+`ListRunLogs` reads one attempt's lines back:
+
+<!-- snippet:list-run-logs -->
+```go
+// runID comes from ListRuns, LatestRun, or GetJob.
 lines, err := flywheel.ListRunLogs(ctx, db, runID, flywheel.ListRunLogsParams{})
 for _, l := range lines {
     fmt.Println(l.Seq, l.LoggedAt.Format(time.RFC3339), l.Level, l.Message, string(l.Attrs))
@@ -191,11 +202,10 @@ you would out of any log.
 `MaxRunLogLines`, 10,000) and `MaxBytes` bytes (zero selects `DefaultRunLogBytes`, 256 KiB; at most
 `MaxRunLogBytes`, 1 MiB), a line counting its message plus its attributes as JSON. Once a line would pass
 either bound, it and every later line are dropped and counted, and the attempt's last write adds one more
-line, `jobs: run log truncated`, at warn, with `{"dropped_lines": n}`. A worker in a tight loop cannot fill
-the database.
+line, `jobs: run log truncated`, at warn, with `{"dropped_lines": n}`.
 
-**When lines reach the database.** On the lease heartbeat — after each renewal that keeps the claim, in
-batched inserts of what was logged since the last write — and once after the attempt's finalize. A running
+**When lines reach the database.** On the lease heartbeat, after each renewal that keeps the claim, in batched
+inserts of what was logged since the last write; and once after the attempt's finalize. A running
 attempt's lines are readable within one `HeartbeatInterval` of being logged, and a short attempt's are
 written in one insert after it ends. With renewal off (a negative `HeartbeatInterval`, or a `Driver` that
 issues no lease token), every line is written after the attempt ends. A write that fails is retried by the
