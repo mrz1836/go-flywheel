@@ -55,14 +55,15 @@ func newServeCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer db.close()
 			if role != "" {
 				cfg.Runtime.Role = role
 			}
 			if drainTimeout != "" {
 				cfg.Runtime.DrainTimeout = Duration(drain)
 			}
-			return runServe(cmd.Context(), cfg, db.ex, db.driver)
+			err = runServe(cmd.Context(), cfg, db.ex, db.driver)
+			closeAfterServe(db, err)
+			return err
 		},
 	}
 	cmd.Flags().StringVar(&role, "role", "",
@@ -130,7 +131,7 @@ func serve(
 		"stats_rollup", statsRollup.String(),
 		"schedule_reconcile", cfg.Runtime.scheduleReconcileInterval().String(),
 		"metrics_addr", cfg.Runtime.MetricsAddr)
-	return runUntilStopped(ctx, signals, node, cfg.Runtime.DrainTimeout.Std(), cancelWork, logger)
+	return runUntilStopped(ctx, signals, node.Run, cfg.Runtime.DrainTimeout.Std(), cancelWork, logger)
 }
 
 // validateServeConfig reports whether serve would accept cfg, by building the

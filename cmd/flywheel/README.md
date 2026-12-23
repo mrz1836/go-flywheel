@@ -416,8 +416,9 @@ one of three ways:
 - a second SIGINT or SIGTERM arrives.
 
 In the last two `serve` cancels the jobs still running, which kills their
-commands, records each as a failed attempt that retries on its usual backoff, and
-exits, within ten seconds at most:
+commands, records each as a failed attempt, and exits, within ten seconds at
+most. A cancelled job retries on its usual backoff, but one on its last attempt is
+discarded:
 
 ```yaml
 runtime:

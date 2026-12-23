@@ -21,6 +21,21 @@ const cancelGrace = 10 * time.Second
 // for it, as its run records.
 var errServeStopping = errors.New("flywheel serve stopped before the job finished")
 
+// errJobsStillRunning is serve giving up on jobs that did not end within
+// cancelGrace of their cancellation.
+var errJobsStillRunning = errors.New("jobs were still running after they were cancelled")
+
+// closeAfterServe closes serve's database once serve returned err, unless serve
+// gave up on running jobs. Closing a pool waits for every connection, and one of
+// those jobs may hold a connection to a database that has stopped answering, so
+// the close could hang the exit serve just forced. The process ends next, which
+// drops the connections anyway.
+func closeAfterServe(db *database, err error) {
+	if !errors.Is(err, errJobsStillRunning) {
+		db.close()
+	}
+}
+
 // cancelWith returns a middleware that cancels an attempt's context when work
 // ends. The Node's own DrainTimeout cancels the running attempts too, but Run
 // then returns without waiting for them, and a process that exits there leaves
@@ -41,7 +56,7 @@ func cancelWith(work context.Context) flywheel.Middleware {
 	}
 }
 
-// runUntilStopped runs node until ctx ends or a signal arrives, then drains it:
+// runUntilStopped calls run, a Node's Run, until ctx ends or a signal arrives, then drains it:
 // no new job starts, and the running ones finish. cancelWork ends that wait, by
 // cancelling the running jobs, when limit has passed (zero is no limit) or on a
 // second signal. Its error reports jobs still running cancelGrace later.
@@ -49,12 +64,12 @@ func cancelWith(work context.Context) flywheel.Middleware {
 // It counts signals itself, whatever ended ctx, because main's own handler ends
 // ctx on the same first signal that arrives here.
 func runUntilStopped(
-	ctx context.Context, signals <-chan os.Signal, node *flywheel.Node, limit time.Duration, cancelWork func(), logger *slog.Logger,
+	ctx context.Context, signals <-chan os.Signal, run func(context.Context) error, limit time.Duration, cancelWork func(), logger *slog.Logger,
 ) error {
 	runCtx, drain := context.WithCancel(ctx)
 	defer drain()
 	done := make(chan error, 1)
-	go func() { done <- node.Run(runCtx) }()
+	go func() { done <- run(runCtx) }()
 
 	var (
 		ended             = ctx.Done()
@@ -97,7 +112,7 @@ func runUntilStopped(
 		case <-expired:
 			cancelRunning("the drain timeout passed")
 		case <-overdue:
-			return fmt.Errorf("jobs were still running %s after they were cancelled", cancelGrace)
+			return fmt.Errorf("%w (waited %s)", errJobsStillRunning, cancelGrace)
 		}
 	}
 }
