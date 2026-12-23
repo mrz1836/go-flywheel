@@ -221,6 +221,14 @@ func TestLogMaintenanceErrorSuppressesShutdownErrors(t *testing.T) {
 	sched.logMaintenanceError(ctx, "jobs: suppressed wrapped", fmt.Errorf("sweep: %w", context.Canceled))
 	assert.Empty(t, h.messages, "a cancelled or deadline-exceeded maintenance error is not logged")
 
+	sched.logMaintenanceError(ctx, "jobs: suppressed join",
+		errors.Join(fmt.Errorf("enqueue: %w", context.Canceled), context.DeadlineExceeded))
+	assert.Empty(t, h.messages, "nor is a join of nothing else")
+	sched.logMaintenanceError(ctx, "jobs: joined failure",
+		fmt.Errorf("tick: %w", errors.Join(errors.New("connection reset"), context.DeadlineExceeded)))
+	require.Len(t, h.recordsFor("jobs: joined failure"), 1, "one real failure among them is logged")
+	assert.Contains(t, h.recordsFor("jobs: joined failure")[0].attrs["error"].String(), "connection reset")
+
 	sched.logMaintenanceError(ctx, "jobs: real failure", errors.New("disk full"))
 	require.Len(t, h.recordsFor("jobs: real failure"), 1, "a genuine failure is logged")
 	assert.Equal(t, "disk full", h.recordsFor("jobs: real failure")[0].attrs["error"].String())

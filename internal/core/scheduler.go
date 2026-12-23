@@ -889,12 +889,26 @@ func (s *Scheduler) pruneJobs(ctx context.Context) {
 // every ordinary shutdown would gain an error line the unbounded implementation
 // never produced — a new alert for a non-event. A term that ends cancels its
 // passes the same way, and a pass whose fence check failed (errNotLeader) is one
-// a takeover stopped; the elector logs the term's end once, at warn.
+// a takeover stopped; the elector logs the term's end once, at warn. A joined
+// error, a tick's over several schedules say, is suppressed only when every part
+// of it is such an end: one real failure among them is logged with the rest.
 func (s *Scheduler) logMaintenanceError(ctx context.Context, msg string, err error, attrs ...any) {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errNotLeader) {
+	if onlyStopped(err) {
 		return
 	}
 	s.logger.ErrorContext(ctx, msg, append([]any{"error", err}, attrs...)...)
+}
+
+// onlyStopped reports whether err is a pass being stopped and nothing else: a
+// context's end or a lost leadership, or a join of only those. errors.Is alone
+// would answer for any one part of a join.
+func onlyStopped(err error) bool {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if joined, ok := e.(interface{ Unwrap() []error }); ok { //nolint:errorlint // this walks the chain itself
+			return !slices.ContainsFunc(joined.Unwrap(), func(part error) bool { return !onlyStopped(part) })
+		}
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errNotLeader)
 }
 
 // SampleHealth reads a QueueHealth gauge snapshot through the Scheduler's
