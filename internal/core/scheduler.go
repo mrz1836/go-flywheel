@@ -976,25 +976,11 @@ const duePeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ` +
 // barrier continuations a discard fires.
 //
 // Sweep reclaims whether or not this Scheduler leads: the election gates only
-// the sweep activity Run drives, so a host that sweeps by hand, on a Scheduler
-// built for that alone, keeps doing so. Two sweeps take disjoint batches.
+// the sweep activity Run drives, so a host that sweeps by hand keeps doing so.
+// Two sweeps take disjoint batches. The package-level Sweep runs the same pass
+// without a Scheduler.
 func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
-	start := processNow(ctx)
-	reportCtx, report := withSweepReport(ctx)
-	// The call is marked, so on PostgreSQL a built-in driver judges expiry, and
-	// stamps the reclaim, by the database's now() rather than start.
-	sweepCtx := withDefaultWakeups(withInsertClient(reportCtx, s.client), s.wakeups)
-	n, err := s.driver.Sweep(withRuntimeCall(sweepCtx, &runtimeCall{}), start)
-	duration := processNow(ctx).Sub(start)
-	jobs := report.list()
-	discarded := 0
-	for i := range jobs {
-		if jobs[i].State == StateDiscarded {
-			discarded++
-		}
-	}
-	s.observer.OnSweep(ctx, SweepEvent{Duration: duration, Reclaimed: n, Discarded: discarded, Jobs: jobs})
-	return n, err
+	return sweepLeases(ctx, s.driver, s.client, s.wakeups, s.observer)
 }
 
 // PruneRetention hard-deletes terminal jobs (and their job_runs and captured

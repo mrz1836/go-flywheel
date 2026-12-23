@@ -259,6 +259,7 @@ type (
 	StorageParameterDrift = core.StorageParameterDrift
 	SupersedeEvent        = core.SupersedeEvent
 	SweepEvent            = core.SweepEvent
+	SweepOpts             = core.SweepOpts
 	SweptJob              = core.SweptJob
 	Timeouter             = core.Timeouter
 	TokenBucket           = core.TokenBucket
@@ -960,6 +961,14 @@ func StorageParameterSet(dialect string) ([]StorageParameter, error) {
 
 func StorageParameters(dialect string) ([]string, error) {
 	return core.StorageParameters(dialect)
+}
+
+func Sweep(ctx context.Context, db Executor) (int, error) {
+	return core.Sweep(ctx, db)
+}
+
+func SweepWithOptions(ctx context.Context, db Executor, opts SweepOpts) (int, error) {
+	return core.SweepWithOptions(ctx, db, opts)
 }
 
 func TerminalStates() []JobState {

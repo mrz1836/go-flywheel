@@ -364,7 +364,8 @@ node, err := flywheel.NewNode(flywheel.NodeConfig{
 and the anomaly log with it. Schedulers on one database elect a leader, and only the leader rolls up, so
 every Scheduler may have the rollup on; with `Election: ElectionOff` a duplicate is harmless (every pass
 replaces whole hours, idempotently, serialized per hour) but wasted. A host with its own maintenance loop
-can call `Scheduler.RollupStats(ctx)` instead of the activity.
+can call `Scheduler.RollupStats(ctx)` instead of the activity. One that needs the lease sweep alone, without
+building a Scheduler, calls `SweepWithOptions` with its runners' driver.
 
 <br>
 

@@ -51,7 +51,8 @@ A call that takes options ships as a pair: a plain constructor with the common s
 `…WithOptions` variant that takes a `…Opts` struct — `RetryJob` / `RetryJobWithOptions` + `RetryOpts`,
 `Migrate` / `MigrateWithOptions` + `MigrateOpts`, `InstallIndexes` / `InstallIndexesWithOptions` +
 `IndexOpts`, `NewSQLiteDriver` / `NewSQLiteDriverWithOptions` + `SQLiteOpts`,
-`DeleteFinishedJobs` / `DeleteFinishedJobsWithOptions` + `RetentionOpts`.
+`DeleteFinishedJobs` / `DeleteFinishedJobsWithOptions` + `RetentionOpts`, `Sweep` / `SweepWithOptions` +
+`SweepOpts`.
 
 **The `…Opts` struct documents its zero value in a sentence.** A reader must be able to tell what
 `Opts{}` does without reading the constructor — every field is optional and the zero value is the safe,
