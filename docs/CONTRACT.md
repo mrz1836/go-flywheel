@@ -59,6 +59,11 @@ run stays `started` until the worker returns). `Replay` and `ReplayByParent` ref
 re-queue a job whose attempt still runs, and it says so: that attempt keeps running and its result is
 discarded, so the work runs twice at once.
 
+**A retry can be conditional on the job's state.** With `RetryOpts.IfState`, the state is compared under the
+job's row lock, in the transaction that writes the retry. A job in any other state is left unchanged and the
+call returns `ErrJobStateChanged`, so of several callers who read the same state, one retries the job and the
+others are told it moved, unless it is back in that state by the time they lock it.
+
 **Every attempt is audited.** Before the worker body runs, the runtime commits a `job_runs` row with
 outcome `started` — the run stub. Because it is committed first, a crash mid-attempt leaves a record,
 not a hole: the sweep marks that stub `crashed` rather than deleting it, and its `id` is a stable
@@ -257,6 +262,15 @@ The guarantees, and what each rests on:
 **`Tick`, `Sweep`, `PruneRetention`, `RollupStats`, `ReconcilePeriodics` and `SampleHealth` act whether
 or not the Scheduler leads.** The election gates only the activities `Run` drives, so a host that drives
 maintenance by hand keeps doing so. Two sweeps take disjoint batches, and fires collapse on their bucket.
+
+**`Sweep` and `SweepWithOptions` are the same pass without a Scheduler,** ungated in the same way. The
+driver decides the reclaim grace and the crash limit, so pass the runners' driver when it has options.
+
+**`SchedulerConfig.Election: ElectionSole` changes one thing: who may take a live lease.** The first campaign
+of `Run`, and only that one, takes the lease whatever its expiry and raises the fence. Every guarantee above
+that rests on the fence holds: a holder deposed this way writes nothing in its next pass. What it gives up is
+stability, since any Scheduler that starts in this mode deposes the leader, so it is for a host that runs one
+Scheduler by construction.
 
 **`SchedulerConfig.Election: ElectionOff` restores the behavior before the election:** every Scheduler
 runs every activity, and two double the sweep, retention and sampling load. Turn it off only to compare.

@@ -127,6 +127,15 @@ func TestLeaderResignsOnShutdownPostgres(t *testing.T) {
 	assert.Equal(t, before.Fence+1, after.Fence)
 }
 
+// TestSoleSchedulerLeadsAtOnceAfterACrashPostgres runs the restart on
+// PostgreSQL.
+func TestSoleSchedulerLeadsAtOnceAfterACrashPostgres(t *testing.T) {
+	t.Parallel()
+	db, dsn := newCrashPostgres(t)
+	require.NoError(t, flywheel.Migrate(db))
+	soleSchedulerRestartsAfterACrash(t, db, dsn)
+}
+
 // longestFireGap returns the longest time between two consecutive inserts of
 // the schedule's jobs, by the database's clock.
 func longestFireGap(t *testing.T, db flywheel.Executor) time.Duration {

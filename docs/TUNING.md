@@ -121,8 +121,9 @@ the claim's shape.
 - **A runner naming more than one queue cannot use the ordered index scan** once its queues hold work: its
   claim scans and sorts every ready job in them, about 0.5 s at a million (115 ms at 100,000), whether it names 2
   queues or 50. Its empty poll is still a probe. The fix is not a longer poll interval — it is a runner per
-  queue, whose claim stays a 0.2 ms index scan at any depth. That includes the CLI's default runner over
-  `default` and `periodic` once `default` holds a backlog. A claim that kept one runner and walked each queue's
+  queue, whose claim stays a 0.2 ms index scan at any depth, and `flywheel serve` runs one on PostgreSQL
+  unless `runtime.runner_per_queue` is false. Each runner has its own `Concurrency` and claim loop, so size the
+  pool for `runners × (concurrency + 1) + 1` connections, as `serve` does. A claim that kept one runner and walked each queue's
   index in its place was measured and not adopted: it is fast when busy, but slower than today's claim when
   idle ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)).
 - **A large future-dated backlog costs a poll nothing on PostgreSQL 18,** whose index skip scan seeks past it.
@@ -233,6 +234,10 @@ takeover happens against how often those statements run, and the leader's tolera
 - **`LeaderPollInterval` (5 s): how soon a standby notices.** Each standby tries to take the lease once a
   poll, so ten standbys at the default are two statements a second. Lower it for a faster takeover after
   a clean stop.
+- **`Election: ElectionSole`: no wait after a crash, for a host with one Scheduler.** Its first campaign takes
+  the lease whoever holds it, so a restarted process leads at once whatever `LeaderLease` is, which a long
+  lease otherwise delays. Use it only where one Scheduler runs on the database by construction; several would
+  depose each other at every start.
 - **Against `SweepInterval` (30 s).** The new leader's sweep runs on its own cadence after a takeover, so
   the worst delay a crashed worker's jobs see from a scheduler's crash is `LeaderLease +
   LeaderPollInterval + SweepInterval` on top of the lease recovery above. Keep the lease and the poll well

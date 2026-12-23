@@ -72,7 +72,10 @@ type DBConfig struct {
 
 // RuntimeConfig tunes the runner and scheduler.
 type RuntimeConfig struct {
-	Queues           []string `yaml:"queues"`
+	Queues []string `yaml:"queues"`
+	// Concurrency is how many jobs each of serve's runners runs at once. With a
+	// runner per queue (RunnerPerQueue) every queue has this many slots of its
+	// own, and no setting caps their total.
 	Concurrency      int      `yaml:"concurrency"`
 	Lease            Duration `yaml:"lease"`
 	PollInterval     Duration `yaml:"poll_interval"`
@@ -102,11 +105,19 @@ type RuntimeConfig struct {
 	// -1s) disables it. Serve applies the whole schedules list on every start
 	// either way.
 	ScheduleReconcile Duration `yaml:"schedule_reconcile"`
+	// RunnerPerQueue decides how `serve` spreads its queues over runners: true
+	// runs one runner per queue, each with Concurrency slots; false runs one
+	// runner over every queue, which shares its Concurrency slots among them.
+	// Unset (nil) picks by database: one per queue on PostgreSQL, where a claim
+	// on one queue reads its jobs in run order while a claim over several reads
+	// and sorts the ready jobs of all of them; one runner on SQLite, which has
+	// one writer, so more runners add claims and no throughput.
+	RunnerPerQueue *bool `yaml:"runner_per_queue"`
 	// EnvAllowlist names the host environment variables exec jobs inherit. Nil
 	// uses the ExecWorker default (PATH, HOME, SHELL, LANG, TMPDIR).
 	EnvAllowlist []string `yaml:"env_allowlist"`
-	// Role is what `serve` runs: "all" (the default) runs a runner and the
-	// scheduler; "runner" runs only the runner, which claims and runs jobs;
+	// Role is what `serve` runs: "all" (the default) runs the runners and the
+	// scheduler; "runner" runs only the runners, which claim and run jobs;
 	// "scheduler" runs only the scheduler: the schedules, the lease sweep and
 	// the maintenance. Schedulers on one database elect a leader that does
 	// their work, so any number of "all" or "scheduler" processes is safe; role
@@ -135,6 +146,47 @@ func (r RuntimeConfig) runsRunner() bool { return r.Role != roleScheduler }
 
 // runsScheduler reports whether serve runs the scheduler in r's role.
 func (r RuntimeConfig) runsScheduler() bool { return r.Role != roleRunner }
+
+// splitsRunners reports whether serve runs a runner for each queue on dialect:
+// what runtime.runner_per_queue says, else whether dialect is PostgreSQL.
+func (r RuntimeConfig) splitsRunners(dialect flywheel.Dialect) bool {
+	if r.RunnerPerQueue != nil {
+		return *r.RunnerPerQueue
+	}
+	return dialect == flywheel.DialectPostgres
+}
+
+// runnerQueues returns the queues each of serve's runners claims from on
+// dialect, one entry per runner: every configured queue in one, or one queue in
+// each, in the configured order, a repeated queue counting once. No queues is
+// one runner over none, which the runtime refuses, naming the setting.
+func (r RuntimeConfig) runnerQueues(dialect flywheel.Dialect) [][]string {
+	if len(r.Queues) == 0 || !r.splitsRunners(dialect) {
+		return [][]string{r.Queues}
+	}
+	layout := make([][]string, 0, len(r.Queues))
+	seen := make(map[string]bool, len(r.Queues))
+	for _, queue := range r.Queues {
+		if !seen[queue] {
+			seen[queue] = true
+			layout = append(layout, []string{queue})
+		}
+	}
+	return layout
+}
+
+// describeRunners says what runners serve runs on dialect, for the start log
+// and doctor.
+func (r RuntimeConfig) describeRunners(dialect flywheel.Dialect) string {
+	if !r.runsRunner() {
+		return "none (role " + r.Role + ")"
+	}
+	layout := "over every queue"
+	if r.splitsRunners(dialect) {
+		layout = "one per queue"
+	}
+	return fmt.Sprintf("%d, %s", len(r.runnerQueues(dialect)), layout)
+}
 
 // defaultStatsRollup is the stats rollup cadence `serve` uses when
 // runtime.stats_rollup is unset. A pass with nothing to roll is two primary-key

@@ -112,6 +112,7 @@ func main() {
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
 			DB: db, Driver: driver, Registry: reg,
+			// One runner over both queues: SQLite has one writer; on Postgres, run one per queue.
 			Queues: []string{"default", "periodic"}, Concurrency: 1, ClaimAnyClass: true,
 			Logger: logger, Observer: runLogObserver{log: logger},
 		}},

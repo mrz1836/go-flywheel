@@ -27,6 +27,19 @@ const (
 	// the election existed: two Schedulers on one database each sweep, prune and
 	// sample. Turn it off only to compare the two.
 	ElectionOff ElectionMode = "off"
+	// ElectionSole is ElectionOn for a host that runs one Scheduler on its
+	// database by construction, such as a supervised process with a database of
+	// its own. Run's first campaign takes the lease even while another holder's is
+	// live, so a restart after a crash leads at once instead of waiting out the
+	// lease its dead predecessor left. From then on it renews, stands down, polls
+	// and resigns as ElectionOn does; a first campaign that fails is followed by
+	// polls that wait for a live lease.
+	//
+	// The takeover raises the fence, so a predecessor that is in fact still
+	// running is deposed at its next pass rather than left leading beside it. Do
+	// not use it where several Schedulers share a database on purpose, replicas or
+	// a scheduler role run twice: each start would depose the one that leads.
+	ElectionSole ElectionMode = "sole"
 )
 
 // The election's defaults (SchedulerConfig.LeaderLease, LeaderRenewInterval
@@ -118,11 +131,17 @@ func SchedulerLeader(ctx context.Context, db Executor) (LeaderView, error) {
 // appears, so SQLite's positional rebinding binds the same values.
 const (
 	// acquireLeaderSQL takes the lease for $2 when it is free (expired, or never
-	// taken) or already $2's, and returns its fence. The first acquire inserts
-	// fence 1; a takeover by another holder adds one to the fence and restarts
-	// acquired_at; the holder taking its own lease back keeps both. No row back
-	// means another holder's lease is live. The excluded row carries now, so the
-	// WHERE reads it from there rather than binding it again.
+	// taken) or already $2's, and returns its fence. No row back means another
+	// holder's lease is live. The excluded row carries now, so the WHERE reads it
+	// from there rather than binding it again.
+	acquireLeaderSQL = writeLeaderSQL +
+		`WHERE job_leaders.expires_at <= excluded.renewed_at OR job_leaders.holder = excluded.holder RETURNING fence`
+	// seizeLeaderSQL takes the lease for $2 whoever holds it, and returns its
+	// fence: the first campaign of an ElectionSole Scheduler, and nothing else's.
+	seizeLeaderSQL = writeLeaderSQL + `RETURNING fence`
+	// writeLeaderSQL is what both share. The first acquire inserts fence 1; a
+	// takeover by another holder adds one to the fence and restarts acquired_at;
+	// the holder taking its own lease back keeps both.
 	//
 	// SET name = excluded.name changes nothing, and is there for PostgreSQL's
 	// locks: with a key column in its SET list, ON CONFLICT DO UPDATE locks the
@@ -131,14 +150,13 @@ const (
 	// takeover never lands under a pass in flight. The holder's own renewal sets
 	// no key column, takes the weaker lock that FOR KEY SHARE allows, and so is
 	// never held up by its own passes.
-	acquireLeaderSQL = `INSERT INTO job_leaders (name, holder, executor_id, fence, acquired_at, renewed_at, expires_at) ` +
+	writeLeaderSQL = `INSERT INTO job_leaders (name, holder, executor_id, fence, acquired_at, renewed_at, expires_at) ` +
 		`VALUES (%s, %s, %s, 1, %s, %s, %s) ON CONFLICT (name) DO UPDATE SET name = excluded.name, ` +
 		`holder = excluded.holder, executor_id = excluded.executor_id, ` +
 		`fence = CASE WHEN job_leaders.holder = excluded.holder THEN job_leaders.fence ELSE job_leaders.fence + 1 END, ` +
 		`acquired_at = CASE WHEN job_leaders.holder = excluded.holder THEN job_leaders.acquired_at ` +
 		`ELSE excluded.acquired_at END, ` +
-		`renewed_at = excluded.renewed_at, expires_at = excluded.expires_at ` +
-		`WHERE job_leaders.expires_at <= excluded.renewed_at OR job_leaders.holder = excluded.holder RETURNING fence`
+		`renewed_at = excluded.renewed_at, expires_at = excluded.expires_at `
 	// renewLeaderSQL extends the holder's lease from now, under its fence. No row
 	// changed means the lease passed to another holder.
 	renewLeaderSQL = `UPDATE job_leaders SET renewed_at = %s, expires_at = %s ` +
@@ -176,7 +194,9 @@ type elector struct {
 	lease      time.Duration
 	renew      time.Duration
 	poll       time.Duration
-	logger     *slog.Logger
+	// sole makes the first campaign take a live lease (ElectionSole).
+	sole   bool
+	logger *slog.Logger
 	// mono reads the monotonic clock a term's deadline is measured on, and
 	// afterFunc arms the deadline, returning the function that disarms it:
 	// time.Now and time.AfterFunc, replaced in tests.
@@ -372,18 +392,34 @@ func (e *elector) clock(ctx context.Context) dbClock {
 	return clockOf(ctx, e.db).utc()
 }
 
-// campaign tries to take the lease once, when the elector stands by, and starts
-// a term when it does. It runs under a timeout of one renewal interval, and the
-// term's deadline counts from before the statement was sent. A failure is
-// logged; the next poll campaigns again.
-func (e *elector) campaign(ctx context.Context) {
+// firstCampaign is the campaign Run makes before any activity starts: campaign,
+// or, for an ElectionSole Scheduler, one that takes the lease whatever its
+// expiry. Only this one may: a renewal or a poll that did would take the lease
+// back from the Scheduler that deposed this one.
+func (e *elector) firstCampaign(ctx context.Context) {
+	if e.sole {
+		e.campaignWith(ctx, seizeLeaderSQL)
+		return
+	}
+	e.campaign(ctx)
+}
+
+// campaign tries to take a free lease once.
+func (e *elector) campaign(ctx context.Context) { e.campaignWith(ctx, acquireLeaderSQL) }
+
+// campaignWith tries to take the lease once with statement, acquireLeaderSQL or
+// seizeLeaderSQL, when the elector stands by, and starts a term when it does. It
+// runs under a timeout of one renewal interval, and the term's deadline counts
+// from before the statement was sent. A failure is logged; the next poll
+// campaigns again.
+func (e *elector) campaignWith(ctx context.Context, statement string) {
 	if e.current() != nil {
 		return
 	}
 	start := e.mono()
 	c := e.clock(ctx)
 	var a sqlArgs
-	query := fmt.Sprintf(acquireLeaderSQL, a.bind(e.name), a.bind(e.holder), a.bind(e.executorID),
+	query := fmt.Sprintf(statement, a.bind(e.name), a.bind(e.holder), a.bind(e.executorID),
 		a.now(c), a.now(c), a.nowPlus(c, e.lease))
 	stmtCtx, cancel := context.WithTimeout(ctx, e.renew)
 	defer cancel()

@@ -39,6 +39,7 @@ until it is done.
 | What is in flight, per kind? | `CountActiveByKind` | `jobs_state` | 1.6 ms |
 | What just finished, and how? | `ListFinished`, `RecentFailures` | `jobs_finished` | 0.6–0.7 ms |
 | What finished since the last poll? | `ListRunFinishes` | `job_run_finishes` PK + `job_runs` PK | 9 ms |
+| What finished most recently, newest first, paged back? | `RecentRunFinishes` | `job_run_finishes` PK, backwards + `job_runs` PK | as `ListRunFinishes` |
 | How did each kind do today? | `Stats` (24 h) | `job_stats_hourly` + the raw tail | 17 ms |
 | How did each kind do this month? | `Stats` (30 d) | `job_stats_hourly` + the raw tail | 87 ms |
 | How did each queue do today, and did it keep up? | `Stats` (24 h, `GroupBy: StatsByQueue`; `Enqueued` beside `Attempts`) | `job_stats_hourly` group rows + the raw tail | 20 ms |
@@ -49,6 +50,7 @@ until it is done.
 | Is anything regressing? | `Anomalies` | `job_stats_hourly` | 23 ms |
 | What were the slowest runs today? | `SlowRuns` | `job_run_finishes` + `job_runs` PK | 84 ms |
 | One job's attempts | `ListRuns` | `job_runs_job_attempt` | sub-ms |
+| One attempt, by its run id | `GetRun` | `job_runs` primary key | sub-ms |
 | One job's latest attempt and its output | `LatestRun` | `job_runs_job_attempt` | sub-ms |
 | One job in full: args (bounded), metadata, keys, barrier, latest run | `GetJob` | `jobs` primary key + `job_runs_job_attempt` | 1.2 ms |
 | Which jobs match a filter, a page at a time? | `QueryJobs` | the primary key (newest, oldest, a created window); `jobs_finished`, `jobs_ready`, `jobs_parent_state`; an [explorer index](#the-explorer-index-set-opt-in) for a kind, queue, state, or tag | 2–9 ms; 95 ms for the scheduled sort over a deep queue |
@@ -362,7 +364,8 @@ node, err := flywheel.NewNode(flywheel.NodeConfig{
 and the anomaly log with it. Schedulers on one database elect a leader, and only the leader rolls up, so
 every Scheduler may have the rollup on; with `Election: ElectionOff` a duplicate is harmless (every pass
 replaces whole hours, idempotently, serialized per hour) but wasted. A host with its own maintenance loop
-can call `Scheduler.RollupStats(ctx)` instead of the activity.
+can call `Scheduler.RollupStats(ctx)` instead of the activity. One that needs the lease sweep alone, without
+building a Scheduler, calls `SweepWithOptions` with its runners' driver.
 
 <br>
 
@@ -618,7 +621,7 @@ GORM) and pass the same executor to every read. Code written for the `*gorm.DB` 
 as [`MIGRATING.md`](MIGRATING.md) describes.
 
 Every list read returns at most `MaxReadLimit` (200) rows: `QueryJobs`, `ListChildren`, `ListRunFinishes`,
-`ListJobs`, `ListFinished`, `ListRunning`, `SlowRuns`, `RecentFailures`, `ListRuns`, `ListAudit`,
+`RecentRunFinishes`, `ListJobs`, `ListFinished`, `ListRunning`, `SlowRuns`, `RecentFailures`, `ListRuns`, `ListAudit`,
 `ListLimiters`, `ListNodes`, and `ListNodeStarts`. A larger `Limit` is clamped rather than refused, so a handler
 can pass a request's limit through; one that asks for a row more than its page, to learn whether another
 follows, keeps its page below 200. `ListKinds` and `ListQueues` return every row: they list your kinds
@@ -693,6 +696,10 @@ every column above, newest attempt first. A zero `Limit` reads the newest 200 at
 `BeforeAttempt` set to the previous page's last `Attempt`; `Before` (a `created_at` cursor) also works, and
 is zone-proof on SQLite.
 
+**`GetRun(ctx, db, runID)`** — one attempt by its run id, with the same columns: what a link from a log line,
+an `Observer` event, or a feed entry opens. A run that doesn't exist, or that retention has deleted, is
+`ErrRunNotFound`.
+
 **`LatestRun(ctx, db, jobID)`** — one job's newest attempt and `true`, or `false` when it has none yet:
 `ListRuns` with `Limit: 1`. After `WaitForJob` reports a job succeeded, it is the attempt that succeeded,
 with the worker's `Output`. A job that `FindJob` reads `cancelled` while its run at the job's `Attempt` still
@@ -748,6 +755,15 @@ rather than a long scan; polled again from its cursor, it catches up 1,000 entri
 finishes returned (100 at zero, 200 at most), and a full page's cursor follows its last finish. An entry
 whose run retention has deleted is scanned and skipped. A cursor the feed did not issue is refused with a
 `*ValidationError` naming `after`, and a negative `Settle` with one naming `settle`.
+
+**`RecentRunFinishes(ctx, db, RecentRunFinishesParams{Before, Kinds, Queues, Limit})`** — the same log,
+descending: the first page is the newest finishes, and `Before`, set to the previous page's `NextCursor`,
+reads older ones until `NextCursor` is empty. Its rows, filters, `Limit`, and 1,000-entry scan are the
+feed's, so a page can be short, or empty, and still have a cursor. It has no settle window: a finalize that
+commits after a page was read can land above that page's cursor, and paging back never returns it. So a
+view refreshes by reading its first page again, and a consumer that must see every finish polls
+`ListRunFinishes`. Its cursor is prefixed `rr1.`; one it did not issue, the feed's included, is refused with
+a `*ValidationError` naming `before`.
 
 ### Finding jobs
 
@@ -1082,6 +1098,7 @@ holds a row per process lifetime, pruned at `NodeRetention`, which is also how f
 | Queue depth | `QueueDepths` | 10–30 s | three grouped index reads + one ordered read per queue with ready work |
 | Recently finished | `ListFinished` | 10–30 s | three `LIMIT n` index range scans |
 | An activity feed | `ListRunFinishes`, from its cursor | the view's refresh, 5–60 s | one range of the finish log, at most 1,000 entries, each joined to its run by key |
+| The latest finishes | `RecentRunFinishes`, its first page | 5–60 s | one backward range of the finish log, at most 1,000 entries, each joined to its run by key |
 | A filtered job list | `QueryJobs` | on demand, or 10–30 s | one page: a `LIMIT 51` read (one per state for the finished sort), each job joined to its run by key |
 | A lens's count | `CountJobs` | 30–60 s | at most 10,001 index entries, plus one `EXPLAIN` past the cap |
 | A job's children or tree | `ListChildren`, `JobTree` | on demand | one `jobs_parent_state` range a page; a tree, at most three bounded statements a level |

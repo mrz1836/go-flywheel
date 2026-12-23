@@ -1443,6 +1443,12 @@ its attempt returned, whose run stays `started`. If the re-queued job's new atte
 sweep crashes only the run of the attempt it reclaimed: the older attempt keeps its run `started` until
 it returns, so the crash is counted once.
 
+**A retry can insist on the state you read.** `RetryOpts{IfState: flywheel.StateDiscarded, Force: true}`
+applies only if the job is still `discarded` when its row is locked. A job that moved in the meantime, say
+because someone else retried it first, is left as it is and the call returns `ErrJobStateChanged`, so two
+operators who press the button at once re-run the job once. `IfState` permits nothing by itself: a
+terminal job still needs `Force`.
+
 **The fan-in barrier runs a continuation once a generation completes.** A worker returns `Result.Barrier`
 alongside its children, and the runtime enqueues the continuation exactly once, after the last child
 reaches *any* terminal state — a half-failed generation still gets its finalizer. It is keyed so a
@@ -1879,8 +1885,8 @@ runners live in one process). This is the concrete answer to **queue-per-destina
 limiting requires per-destination queues, the same conclusion the claim path reaches from the other
 direction. A runner's claim over one queue walks the claim index in order and stops at its batch, while a claim
 over several queues scans and sorts every ready job they hold: 0.2 to 1 ms against about half a second at a million
-ready jobs, whether the runner names 2 queues or 50. So a queue is best served by its own runner, the two-queue
-`default` and `periodic` runner of the CLI's defaults and the examples included, once either queue holds a backlog
+ready jobs, whether the runner names 2 queues or 50. So on PostgreSQL a queue is best served by its own runner,
+which is how `flywheel serve` runs there ([`runtime.runner_per_queue`](cmd/flywheel/README.md#runners-and-queues))
 ([BENCHMARKS](docs/BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)).
 
 **Work that spawns work runs ungated, or on a distinct resource.** A coordinator whose only job is to
@@ -2003,14 +2009,20 @@ func newRegistry() *flywheel.Registry {
 **The long-running process** runs a `Node` on its class, and owns the scheduler:
 
 ```go
-// One driver, shared by the runner and the scheduler.
+// One driver, shared by the runners and the scheduler.
 driver := flywheel.NewPostgresDriver(db)
 
-node, _ := flywheel.NewNode(flywheel.NodeConfig{
-    Runners: []flywheel.RunnerConfig{{
+// A runner per queue: each claim stays an index probe, and a busy queue holds
+// back no other.
+runner := func(queue string) flywheel.RunnerConfig {
+    return flywheel.RunnerConfig{
         DB: db, Driver: driver, Registry: newRegistry(),
-        Queues: []string{"default", "periodic"}, ExecutorClass: "worker", Concurrency: 4,
-    }},
+        Queues: []string{queue}, ExecutorClass: "worker", Concurrency: 4,
+    }
+}
+
+node, _ := flywheel.NewNode(flywheel.NodeConfig{
+    Runners:   []flywheel.RunnerConfig{runner("default"), runner("periodic")},
     Scheduler: &flywheel.SchedulerConfig{DB: db, Client: flywheel.NewClient(db), Driver: driver},
 })
 _ = node.Run(ctx)
@@ -2166,6 +2178,9 @@ and the [`observers/`](observers) package ships ready adapters that plug straigh
   observer is passed to the scheduler.
   `observers.NewMulti(...)` fans events out to several observers at once.
 
+Set `NodeConfig.Observer` once and a `Node` gives it to every runner, `AddRunner`'s included, and to its
+scheduler. A component that sets its own `Observer` keeps that one and reports to it alone.
+
 `SampleQueueHealth` ([health.go](internal/core/health.go)) reads a point-in-time gauge snapshot — depth by state
 for every state but `succeeded` (most of a retained table, which each sample would otherwise read in full),
 ready / in-flight counts, and the **oldest-ready age (lag)**, the canonical "are the runners falling
@@ -2183,8 +2198,8 @@ node, _ := flywheel.NewNode(flywheel.NodeConfig{
     Runners: []flywheel.RunnerConfig{{
         DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg,
         Queues: []string{"default"}, ClaimAnyClass: true,
-        Observer: observers.NewMulti(observers.NewSlog(logger), observers.NewMetrics(mem)),
     }},
+    Observer: observers.NewMulti(observers.NewSlog(logger), observers.NewMetrics(mem)), // every runner and the scheduler
     Health: flywheel.HealthConfig{
         Addr: ":9090",
         MetricsHandler: observers.MetricsHandler(mem, func(ctx context.Context) (flywheel.QueueHealth, error) {
@@ -2200,12 +2215,12 @@ for an at-a-glance report of queue health, schedules, and recent failures.
 **Dashboards over the database.** For history rather than this minute, set the scheduler's
 `StatsRollupInterval` and read the runtime's own tables: `ListRunning` (what is running now, slow runs
 flagged), `ListFinished`, `QueryJobs` and `CountJobs` (any filter, paged, with an honest count), `GetJob`
-(one job in full, args bounded), `QueueDepths` and `QueueDepthHistory` (a queue's depth now and over
+(one job in full, args bounded), `GetRun` (one attempt by its run id), `QueueDepths` and `QueueDepthHistory` (a queue's depth now and over
 time), `Stats` and `StatsSeries` (outcomes, jobs enqueued, success rate, duration and queue-wait
 percentiles per kind or per queue over any window, from hourly rollups that outlive retention),
 `ErrorGroups` (what is failing, grouped by fingerprint), `Baselines`, and `Anomalies` (a low-noise "this
 kind got slower / started failing"), `ListRunFinishes` (every finish once, in order, polled from a
-cursor), and `ListChildren` and `JobTree` (a fan-out's children and its tree, within bounds). Every read is bounded and indexed — tens of milliseconds at a million
+cursor), `RecentRunFinishes` (the newest finishes first, paged back), and `ListChildren` and `JobTree` (a fan-out's children and its tree, within bounds). Every read is bounded and indexed — tens of milliseconds at a million
 runs; the next guide covers the queue and failure views.
 [`docs/INTEGRATING.md`](docs/INTEGRATING.md) covers the data contract, each API's cost, recipes, direct
 SQL, and the upgrade for an existing database; the [`opsapi`](opsapi) package serves all of it as JSON over
@@ -2350,6 +2365,16 @@ its time. The feed holds back the newest `Settle` of the log (`DefaultFeedSettle
 that horizon, so a finalize that commits within it is never skipped. A page scans at most 1,000 entries
 and its cursor moves past every one, so a `Kinds` or `Queues` filter returns a short page rather than a
 slow one.
+
+**`RecentRunFinishes` is the same log, newest first,** for a view that shows what just finished and pages
+back from there. It holds nothing back, so use the feed, not this, to consume every finish: one that
+commits late can land above a cursor already issued. Its `NextCursor` is empty at the oldest finish, and
+neither read accepts the other's cursor.
+
+```go
+page, err := flywheel.RecentRunFinishes(ctx, db, flywheel.RecentRunFinishesParams{Limit: 50})
+older, err := flywheel.RecentRunFinishes(ctx, db, flywheel.RecentRunFinishesParams{Before: page.NextCursor})
+```
 
 **Children and trees.** `ListChildren` pages a job's children newest first, each with its metadata and
 latest run, behind a `jc1.` cursor. `JobTree` walks a job's descendants breadth first, within
@@ -2589,6 +2614,15 @@ view, err := flywheel.SchedulerLeader(ctx, db) // who leads, under which fence, 
 ```
 
 `Tick`, `Sweep`, `PruneRetention` and `RollupStats` still act when you call them yourself, leader or not.
+To sweep without a scheduler at hand, from a maintenance command say, call `flywheel.Sweep(ctx, db)`, or
+`SweepWithOptions` with the driver, client and observer your runners and scheduler use.
+
+**One scheduler by construction?** `Election: flywheel.ElectionSole` suits a supervised process with a
+database of its own: on start it takes the lease even from a live holder, so a restart after a crash leads
+at once instead of waiting out the lease its dead predecessor left. Every pass is still fenced, so a
+predecessor that turns out to be alive is deposed, not doubled. Don't use it for replicas: each start
+would depose the leader.
+
 `Election: flywheel.ElectionOff` makes every scheduler run every activity again, as before the election;
 use it only to compare. The release that brings the election adds `job_leaders`: migrate before you deploy
 it. [`docs/CONTRACT.md`](docs/CONTRACT.md) states the guarantees,
@@ -2618,7 +2652,8 @@ A cancelled pass reports the rows it committed alongside the context error — t
 not rolled back — so treat a non-nil error as "partial progress", not "nothing happened".
 
 The reads are bounded the same way. Every list read — `ListJobs`, `ListFinished`, `ListRunning`,
-`SlowRuns`, `RecentFailures`, `ListRuns`, `ListAudit`, `ListRunFinishes`, and `ListChildren` — returns at most `flywheel.MaxReadLimit` (200) rows: a
+`SlowRuns`, `RecentFailures`, `ListRuns`, `ListAudit`, `ListRunFinishes`, `RecentRunFinishes`, and
+`ListChildren` — returns at most `flywheel.MaxReadLimit` (200) rows: a
 larger `Limit` is clamped, so a handler can pass a request's limit straight through. `ListRuns` with no
 `Limit` reads a job's newest 200 attempts; page past them with `BeforeAttempt`. `ChildOutputs` and
 `ChildOutputsWithOptions` are the one exception: with no `Limit` they read every matching child, the fold

@@ -15,19 +15,19 @@ import (
 
 // newServeCmd builds `flywheel serve`: the local daemon. It validates the config,
 // migrates the schema, disables the schedules the config no longer names, and
-// runs the runner + scheduler — which applies the config's schedules on start and
+// runs the runners and the scheduler — which applies the config's schedules on start and
 // re-creates any that go missing — until SIGINT/SIGTERM, draining in-flight work
-// on the way out. Its role (runtime.role, or --role) runs the runner alone or
+// on the way out. Its role (runtime.role, or --role) runs the runners alone or
 // the scheduler alone instead.
 func newServeCmd(configPath *string) *cobra.Command {
 	var role string
 	cmd := &cobra.Command{
 		Use:   "serve",
-		Short: "Run the job runtime (runner + scheduler) until interrupted",
-		Long: "Run the job runtime until interrupted: a runner that claims and runs jobs, and the scheduler, " +
+		Short: "Run the job runtime (runners + scheduler) until interrupted",
+		Long: "Run the job runtime until interrupted: the runners that claim and run jobs, and the scheduler, " +
 			"which fires the schedules and runs the lease sweep and the maintenance.\n\n" +
 			"Schedulers on one database elect a leader that does their work, so several serve processes are " +
-			"safe. --role (or runtime.role) separates the load: runner runs only the runner, scheduler only " +
+			"safe. --role (or runtime.role) separates the load: runner runs only the runners, scheduler only " +
 			"the scheduler, all (the default) both.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -48,7 +48,7 @@ func newServeCmd(configPath *string) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&role, "role", "",
-		"what to run: all (a runner and the scheduler), runner, or scheduler; overrides runtime.role")
+		"what to run: all (the runners and the scheduler), runner, or scheduler; overrides runtime.role")
 	return cmd
 }
 
@@ -91,6 +91,7 @@ func runServe(ctx context.Context, cfg *Config, db flywheel.Executor, driver fly
 		"role", cfg.Runtime.Role,
 		"db", dbLabel(cfg),
 		"queues", cfg.Runtime.Queues,
+		"runners", cfg.Runtime.describeRunners(dialectOfExecutor(db)),
 		"concurrency", cfg.Runtime.Concurrency,
 		"schedules", len(cfg.Schedules),
 		"retention", cfg.Runtime.Retention.Std().String(),
@@ -109,8 +110,8 @@ func validateServeConfig(cfg *Config, db flywheel.Executor, driver flywheel.Driv
 	return err
 }
 
-// newServeNode builds the daemon's Node from cfg: one runner over the
-// configured queues and the scheduler, with the stats rollup at statsRollup and
+// newServeNode builds the daemon's Node from cfg: the runners over the
+// configured queues (serveRunnerConfigs) and the scheduler, with the stats rollup at statsRollup and
 // the config's schedules declared, or the one of the two its role runs.
 // Construction is where an invalid combination of settings — or a malformed
 // schedule — is refused, so it is separate from runServe's migrate and run to
@@ -142,13 +143,35 @@ func newServeNode(
 			return nil, err
 		}
 	}
-	var runners []flywheel.RunnerConfig
-	if cfg.Runtime.runsRunner() {
-		runners = []flywheel.RunnerConfig{{
+	return flywheel.NewNode(flywheel.NodeConfig{
+		Runners:   serveRunnerConfigs(cfg, db, driver, logger, obs),
+		Scheduler: scheduler,
+		Health:    health,
+		Logger:    logger,
+	})
+}
+
+// serveRunnerConfigs builds the runners cfg's role runs over db: none for the
+// scheduler role, else one per set of queues in the runner layout. Each has
+// runtime.concurrency slots of its own, and the runners of a split layout are
+// named after their queue. They share one registry, driver, logger and observer.
+func serveRunnerConfigs(
+	cfg *Config, db flywheel.Executor, driver flywheel.Driver, logger *slog.Logger, obs flywheel.Observer,
+) []flywheel.RunnerConfig {
+	if !cfg.Runtime.runsRunner() {
+		return nil
+	}
+	dialect := dialectOfExecutor(db)
+	split := cfg.Runtime.splitsRunners(dialect)
+	registry := buildRegistry(cfg)
+	layout := cfg.Runtime.runnerQueues(dialect)
+	runners := make([]flywheel.RunnerConfig, 0, len(layout))
+	for _, queues := range layout {
+		runner := flywheel.RunnerConfig{
 			DB:               db,
 			Driver:           driver,
-			Registry:         buildRegistry(cfg),
-			Queues:           cfg.Runtime.Queues,
+			Registry:         registry,
+			Queues:           queues,
 			ClaimAnyClass:    true,
 			Concurrency:      cfg.Runtime.Concurrency,
 			LeaseDuration:    cfg.Runtime.Lease.Std(),
@@ -156,15 +179,13 @@ func newServeNode(
 			RetryBackoffBase: cfg.Runtime.RetryBackoffBase.Std(),
 			Logger:           logger,
 			Observer:         obs,
-		}}
+		}
+		if split && len(queues) == 1 {
+			runner.Name = queues[0]
+		}
+		runners = append(runners, runner)
 	}
-
-	return flywheel.NewNode(flywheel.NodeConfig{
-		Runners:   runners,
-		Scheduler: scheduler,
-		Health:    health,
-		Logger:    logger,
-	})
+	return runners
 }
 
 // serveSchedulerConfig builds the daemon's scheduler configuration: the lease

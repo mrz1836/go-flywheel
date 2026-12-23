@@ -61,6 +61,12 @@ type ArgsValidator[A Args] = core.ArgsValidator[A]
 // in place. It names every difference and unwraps to ErrSchemaIncompatible.
 type SchemaIncompatibleError = core.SchemaIncompatibleError
 
+// RecentRunFinishesPage is one page RecentRunFinishes returned.
+type RecentRunFinishesPage = core.RecentRunFinishesPage
+
+// RecentRunFinishesParams selects a page of RecentRunFinishes.
+type RecentRunFinishesParams = core.RecentRunFinishesParams
+
 type (
 	ActiveCount           = core.ActiveCount
 	Actor                 = core.Actor
@@ -253,6 +259,7 @@ type (
 	StorageParameterDrift = core.StorageParameterDrift
 	SupersedeEvent        = core.SupersedeEvent
 	SweepEvent            = core.SweepEvent
+	SweepOpts             = core.SweepOpts
 	SweptJob              = core.SweptJob
 	Timeouter             = core.Timeouter
 	TokenBucket           = core.TokenBucket
@@ -315,6 +322,7 @@ const (
 	DefaultTreeNodes         = core.DefaultTreeNodes
 	ElectionOff              = core.ElectionOff
 	ElectionOn               = core.ElectionOn
+	ElectionSole             = core.ElectionSole
 	ErrorFingerprintVersion  = core.ErrorFingerprintVersion
 	ErrorPermanent           = core.ErrorPermanent
 	ErrorTimeout             = core.ErrorTimeout
@@ -399,6 +407,7 @@ var (
 	ErrJobNotFound        = core.ErrJobNotFound
 	ErrJobNotTerminal     = core.ErrJobNotTerminal
 	ErrJobRunning         = core.ErrJobRunning
+	ErrJobStateChanged    = core.ErrJobStateChanged
 	ErrJobTerminal        = core.ErrJobTerminal
 	ErrMissingKind        = core.ErrMissingKind
 	ErrNoLeader           = core.ErrNoLeader
@@ -407,6 +416,7 @@ var (
 	ErrPeriodicNotFound   = core.ErrPeriodicNotFound
 	ErrReplayUnbounded    = core.ErrReplayUnbounded
 	ErrRunAlreadyRecorded = core.ErrRunAlreadyRecorded
+	ErrRunNotFound        = core.ErrRunNotFound
 	ErrRunnerStopped      = core.ErrRunnerStopped
 	ErrSQLiteConcurrency  = core.ErrSQLiteConcurrency
 	ErrSQLitePragma       = core.ErrSQLitePragma
@@ -534,6 +544,10 @@ func GetJob(ctx context.Context, db Executor, id string) (JobDetail, error) {
 
 func GetJobWithOptions(ctx context.Context, db Executor, id string, opts GetJobOpts) (JobDetail, error) {
 	return core.GetJobWithOptions(ctx, db, id, opts)
+}
+
+func GetRun(ctx context.Context, db Executor, runID string) (JobRunView, error) {
+	return core.GetRun(ctx, db, runID)
 }
 
 func HistogramBounds(version int) []int64 {
@@ -823,6 +837,10 @@ func RecentFailures(ctx context.Context, db Executor, p RecentFailuresParams) ([
 	return core.RecentFailures(ctx, db, p)
 }
 
+func RecentRunFinishes(ctx context.Context, db Executor, p RecentRunFinishesParams) (RecentRunFinishesPage, error) {
+	return core.RecentRunFinishes(ctx, db, p)
+}
+
 func Replay(ctx context.Context, db Executor, opts ReplayOpts) (ScopeResult, error) {
 	return core.Replay(ctx, db, opts)
 }
@@ -945,6 +963,14 @@ func StorageParameterSet(dialect string) ([]StorageParameter, error) {
 
 func StorageParameters(dialect string) ([]string, error) {
 	return core.StorageParameters(dialect)
+}
+
+func Sweep(ctx context.Context, db Executor) (int, error) {
+	return core.Sweep(ctx, db)
+}
+
+func SweepWithOptions(ctx context.Context, db Executor, opts SweepOpts) (int, error) {
+	return core.SweepWithOptions(ctx, db, opts)
 }
 
 func TerminalStates() []JobState {

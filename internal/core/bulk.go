@@ -116,7 +116,8 @@ type BulkSpec struct {
 	RescheduleAt time.Time
 	// Retry is a BulkRetry's options: Force, ResetAttempts, Budget, and Delay, as
 	// RetryJobWithOptions reads them; AllowRunning is ignored, so a running job
-	// is never retried. It is refused on every other action.
+	// is never retried, and IfState is refused, since the selection chooses the
+	// jobs' states. It is refused on every other action.
 	Retry RetryOpts
 	// Stagger, on a BulkRetry or a BulkReschedule, spreads the jobs' due times
 	// across this window, as ReplayOpts.Stagger does; refused on every other
@@ -1192,7 +1193,7 @@ func bulkActions() []BulkAction {
 
 // validateBulkOptions refuses a reschedule with no time, and an option the
 // spec's action doesn't read: RescheduleAt off a reschedule, Retry off a retry,
-// and Stagger off a retry and a reschedule.
+// Stagger off a retry and a reschedule, and Retry.IfState always.
 func validateBulkOptions(spec BulkSpec) error {
 	switch {
 	case spec.Action == BulkReschedule && spec.RescheduleAt.IsZero():
@@ -1204,7 +1205,7 @@ func validateBulkOptions(spec BulkSpec) error {
 	case spec.Action != BulkRetry && spec.Action != BulkReschedule && spec.Stagger != 0:
 		return newValidationError("stagger", "is read by a retry or a reschedule alone")
 	}
-	return nil
+	return refuseIfState(spec.Retry)
 }
 
 // jobQueryFilters reports whether q sets any filter: every JobQuery field but

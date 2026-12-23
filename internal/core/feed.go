@@ -14,10 +14,11 @@ import (
 // back when ListRunFinishesParams.Settle is zero.
 const DefaultFeedSettle = 5 * time.Second
 
-// feedScanLimit is the most finish-log entries one ListRunFinishes page scans.
+// feedScanLimit is the most finish-log entries one page of ListRunFinishes or
+// RecentRunFinishes scans.
 const feedScanLimit = 1000
 
-// defaultFeedLimit is a ListRunFinishes page when Limit is not positive.
+// defaultFeedLimit is a page of either read when Limit is not positive.
 const defaultFeedLimit = 100
 
 // feedCursorPrefix versions ListRunFinishes' cursor, so a later shape can tell
@@ -86,6 +87,8 @@ type RunFinishPage struct {
 // as given and with no transaction of its own. It is the feed a console polls for
 // what just finished: each call returns the finishes after its cursor, and its
 // NextCursor is where the next call resumes, so every finish is read once.
+//
+// RecentRunFinishes reads the same log newest first, for a view.
 //
 // # The settle window
 //
@@ -175,6 +178,14 @@ type feedEntry struct {
 	found bool
 }
 
+// feedEntrySQL begins every read of the finish log: what an entry reports, off f,
+// a range of the log its caller completes, and r, the entry's run.
+const feedEntrySQL = `SELECT f.finished_at, f.run_id, r.id, r.job_id, ` +
+	resolvedKindExpr + ` AS kind, ` + resolvedQueueExpr + ` AS queue, ` +
+	`r.attempt, r.outcome, r.job_state, r.error_class, r.duration_ms, ` +
+	`CASE WHEN r.superseded THEN 1 ELSE 0 END AS sup ` +
+	`FROM (SELECT finished_at, run_id FROM job_run_finishes `
+
 // feedScanSQL reads the entries after a position, up to the horizon, at most
 // feedScanLimit of them, each with its run. The inner range walks the primary
 // key alone: finished_at >= the position's time starts the range, which the OR
@@ -182,11 +193,7 @@ type feedEntry struct {
 // up to the position's run id. The LEFT JOIN keeps an entry whose run is gone,
 // so the cursor can pass it. Its values are the position's time three times,
 // its run id, the horizon and the scan's limit, in that order.
-const feedScanSQL = `SELECT f.finished_at, f.run_id, r.id, r.job_id, ` +
-	resolvedKindExpr + ` AS kind, ` + resolvedQueueExpr + ` AS queue, ` +
-	`r.attempt, r.outcome, r.job_state, r.error_class, r.duration_ms, ` +
-	`CASE WHEN r.superseded THEN 1 ELSE 0 END AS sup ` +
-	`FROM (SELECT finished_at, run_id FROM job_run_finishes ` +
+const feedScanSQL = feedEntrySQL +
 	`WHERE finished_at >= $1 AND (finished_at > $2 OR (finished_at = $3 AND run_id > $4)) AND finished_at <= $5 ` +
 	`ORDER BY finished_at, run_id LIMIT $6) f ` +
 	`LEFT JOIN job_runs r ON r.id = f.run_id ` +
@@ -197,11 +204,7 @@ const feedScanSQL = `SELECT f.finished_at, f.run_id, r.id, r.job_id, ` +
 // so this is what feedScanSQL would read, without comparing run_id with an empty
 // string, which fails on a host's schema that declares run_id uuid. Its values
 // are the position's time, the horizon and the scan's limit.
-const feedScanFromTimeSQL = `SELECT f.finished_at, f.run_id, r.id, r.job_id, ` +
-	resolvedKindExpr + ` AS kind, ` + resolvedQueueExpr + ` AS queue, ` +
-	`r.attempt, r.outcome, r.job_state, r.error_class, r.duration_ms, ` +
-	`CASE WHEN r.superseded THEN 1 ELSE 0 END AS sup ` +
-	`FROM (SELECT finished_at, run_id FROM job_run_finishes ` +
+const feedScanFromTimeSQL = feedEntrySQL +
 	`WHERE finished_at >= $1 AND finished_at <= $2 ` +
 	`ORDER BY finished_at, run_id LIMIT $3) f ` +
 	`LEFT JOIN job_runs r ON r.id = f.run_id ` +
@@ -216,6 +219,12 @@ func scanFinishes(ctx context.Context, ex Executor, start feedPos, horizon time.
 	if start.RunID == "" {
 		query, args = feedScanFromTimeSQL, []any{start.At, horizon, feedScanLimit}
 	}
+	return queryFeedEntries(ctx, ex, query, args...)
+}
+
+// queryFeedEntries runs query, a statement that begins with feedEntrySQL, on ex
+// and returns every entry it reads.
+func queryFeedEntries(ctx context.Context, ex Executor, query string, args ...any) ([]feedEntry, error) {
 	rows, err := ex.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -271,31 +280,44 @@ type feedPos struct {
 	RunID string
 }
 
-// encodeFeedCursor renders p as an opaque cursor: the prefix, then the finish
-// time in Unix nanoseconds and the run id, as unpadded base64url.
-func encodeFeedCursor(p feedPos) string {
-	body := strconv.FormatInt(p.At.UnixNano(), 10) + ":" + p.RunID
-	return feedCursorPrefix + base64.RawURLEncoding.EncodeToString([]byte(body))
-}
+// encodeFeedCursor renders p as an opaque cursor of ListRunFinishes.
+func encodeFeedCursor(p feedPos) string { return encodeFeedPos(feedCursorPrefix, p) }
 
 // decodeFeedCursor reads a cursor encodeFeedCursor issued, refusing any other.
 func decodeFeedCursor(raw string) (feedPos, error) {
-	malformed := newValidationError("after", "is malformed: pass the NextCursor of a previous page")
-	body, ok := strings.CutPrefix(raw, feedCursorPrefix)
+	p, ok := decodeFeedPos(feedCursorPrefix, raw)
 	if !ok {
-		return feedPos{}, malformed
+		return feedPos{}, newValidationError("after", "is malformed: pass the NextCursor of a previous page")
+	}
+	return p, nil
+}
+
+// encodeFeedPos renders p as an opaque cursor: prefix, which names the read the
+// cursor belongs to, then the finish time in Unix nanoseconds and the run id, as
+// unpadded base64url.
+func encodeFeedPos(prefix string, p feedPos) string {
+	body := strconv.FormatInt(p.At.UnixNano(), 10) + ":" + p.RunID
+	return prefix + base64.RawURLEncoding.EncodeToString([]byte(body))
+}
+
+// decodeFeedPos reads a cursor encodeFeedPos rendered with prefix, and reports
+// false for any other.
+func decodeFeedPos(prefix, raw string) (feedPos, bool) {
+	body, ok := strings.CutPrefix(raw, prefix)
+	if !ok {
+		return feedPos{}, false
 	}
 	data, err := base64.RawURLEncoding.DecodeString(body)
 	if err != nil {
-		return feedPos{}, malformed
+		return feedPos{}, false
 	}
 	ns, runID, ok := strings.Cut(string(data), ":")
 	if !ok {
-		return feedPos{}, malformed
+		return feedPos{}, false
 	}
 	n, err := strconv.ParseInt(ns, 10, 64)
 	if err != nil {
-		return feedPos{}, malformed
+		return feedPos{}, false
 	}
-	return feedPos{At: time.Unix(0, n).UTC(), RunID: runID}, nil
+	return feedPos{At: time.Unix(0, n).UTC(), RunID: runID}, true
 }

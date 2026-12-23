@@ -33,7 +33,8 @@ runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
     Observer:   observer,
 })
 
-// The sweep's metrics come from the Scheduler, so give it the same observer.
+// The sweep's metrics come from the Scheduler, so give it the same observer. In a
+// Node, NodeConfig.Observer sets it on every runner and the scheduler at once.
 scheduler, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
     DB: db, Client: client, Driver: driver, Observer: observer,
 })

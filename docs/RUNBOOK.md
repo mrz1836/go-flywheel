@@ -14,8 +14,8 @@ writes turned on, so is every control it names, recorded in the history under th
 
 ## Reading the metrics
 
-Wire `observers.NewMetrics(rec)` into the runner (and pass the same observer to the scheduler, so sweep
-timing lands in one recorder), then serve `observers.MetricsHandler(rec, sample)`. The scrape exposes:
+Set `observers.NewMetrics(rec)` as `NodeConfig.Observer`, which gives it to every runner and to the
+scheduler, so sweep timing lands in the same recorder (without a `Node`, set it on each), then serve `observers.MetricsHandler(rec, sample)`. The scrape exposes:
 
 | Series | OpenTelemetry | Type | The question it answers |
 |---|---|---|---|
@@ -81,8 +81,9 @@ database is loaded. Adding workers here makes it *worse*. The lever is to reduce
 - Split one runner over many queues into one runner per queue. A claim that names more than one queue
   cannot use an ordered index scan: it scans and sorts every ready job in its queues, about half a second at a
   million, while a single-queue claim is an index probe of a fraction of a millisecond at any depth
-  ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)). That includes a
-  runner over `default` and `periodic`, the CLI's default, once `default` is deep. A cap that has to hold across
+  ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)). `flywheel serve`
+  runs one runner per queue on PostgreSQL; check that `runtime.runner_per_queue` is not `false`
+  (`flywheel doctor` prints the layout). A cap that has to hold across
   the split runners is a shared `DBLimiter` under one `Resource`, not `SetQueueConcurrency`, which caps each
   runner.
 - Check `flywheel_sweep_duration_seconds` and any other database load in the same window — a rising
@@ -288,7 +289,8 @@ debug logging:
 lease sweep logs it when it reclaims the job, just before its `flywheel: lease sweep completed` line, with
 `outcome` `crashed` and no `error_class`, `error`, or `duration`: there was no worker result to report.
 The `run_id` is the crashed run, empty when the process died before writing it. These lines need the
-slog observer passed to the scheduler (`SchedulerConfig.Observer`) as well as the runner.
+slog observer passed to the scheduler as well as the runner: `NodeConfig.Observer` gives it to both.
+`GetRun(ctx, db, runID)` reads the run a line names, with its error, output and timings.
 
 **A warn now and then is the retry ladder doing its job.** Repeated warns for one `kind` with the same
 `error` mean the downstream keeps refusing, and each of those jobs ends in a discard once its budget is
@@ -348,6 +350,15 @@ finish that run — retry it with `RetryOpts{Force: true, AllowRunning: true}`, 
 `flywheel jobs retry <id> --force --allow-running`, which re-queues it regardless. If the re-queued job's
 new attempt then crashes, the sweep crashes only the run of the attempt it reclaimed: the older
 attempt's run stays `started` until it returns, and for good when its process is gone.
+
+<br>
+
+## Symptom: a retry is refused with `flywheel: job state changed`
+
+The retry named the state its caller had read (`RetryOpts.IfState`), and the job had left that state by the
+time the retry locked it: a runner claimed it, or someone else retried or cancelled it first. The error
+(`ErrJobStateChanged`) names the state found, and nothing was written. Read the job again, and its history
+(below) if you need to know who moved it, then decide whether a retry is still wanted.
 
 <br>
 
@@ -951,6 +962,13 @@ scheduling off the nodes that run jobs, run those with `flywheel serve --role ru
 runner`) and one or two processes with `--role scheduler`; in code, leave `NodeConfig.Scheduler` nil on
 the runner nodes, or give a `Node` a `Scheduler` and no runner. The role separates load; the election
 already keeps the work single.
+
+**One scheduler, restarted by a supervisor.** After a crash such a process waits out its own dead
+predecessor's lease before it leads. `SchedulerConfig.Election: ElectionSole` removes the wait: its first
+campaign takes the lease whatever its expiry and raises the fence, logging the usual `leadership gained`. A
+predecessor still alive is deposed at its next pass. Leave it off wherever more than one scheduler runs on
+the database: two would depose each other at each start, which reads in the logs as `leadership lost to
+another holder` after every deploy or restart.
 
 **Turning it off.** `SchedulerConfig.Election: ElectionOff` makes every scheduler run every activity, as
 releases before the election did: two then double the sweep, retention and sampling. It exists to compare
