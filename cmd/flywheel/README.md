@@ -138,7 +138,10 @@ flywheel serve                        # run the runtime until Ctrl+C
 | `flywheel schema diff` | Print, as SQL, the `CREATE TABLE` and `ALTER TABLE … ADD COLUMN` statements that bring the configured database's tables to the first schema file, without running them, or `nothing to add`: the route onto the schema files for a database your own migration tool built before they existed. Fails, naming every column, on a difference no statement fixes |
 
 All commands take `--config <path>` (default `./flywheel.yaml`, else
-`$XDG_CONFIG_HOME/flywheel/flywheel.yaml`).
+`$XDG_CONFIG_HOME/flywheel/flywheel.yaml`). With no file at the default path they
+run on the defaults, but a `--config` that names no file is an error. So is a key
+the config does not define: a misspelled setting stops the command and is named,
+instead of being ignored.
 
 `serve`, `doctor` and `migrate` migrate the database, so point them only at a database the runtime installs
 itself. If your own migration tool owns the schema, vendor the files with `flywheel schema export` and apply
@@ -268,6 +271,8 @@ the backlog. On SQLite, which has a single writer, it runs one runner over all
 of them. `runtime.runner_per_queue` overrides either:
 
 ```yaml
+db:
+  postgres: postgres://flywheel:flywheel@localhost:5432/flywheel
 runtime:
   queues: [default, periodic]
   concurrency: 4                 # per runner

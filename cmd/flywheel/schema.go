@@ -57,8 +57,9 @@ func same(s string) string { return s }
 func newSchemaExportCmd() *cobra.Command {
 	var dialect, format, dir string
 	cmd := &cobra.Command{
-		Use:   "export",
-		Short: "Write the schema files into a directory, in your migration tool's shape",
+		Use:         "export",
+		Annotations: map[string]string{needsNoConfig: "true"},
+		Short:       "Write the schema files into a directory, in your migration tool's shape",
 		Long: "Write the schema files Migrate applies into --dir, named and annotated the way --format's tool\n" +
 			"expects: plain (NNNN_slug.sql), goose (with -- +goose Up) or golang-migrate (NNNN_slug.up.sql).\n" +
 			"There are no down files: the schema is forward-only. A file already in --dir with the same\n" +
@@ -138,8 +139,9 @@ func exportSchema(out io.Writer, dialect, format, dir string) error {
 func newSchemaSQLCmd() *cobra.Command {
 	var dialect string
 	cmd := &cobra.Command{
-		Use:   "sql",
-		Short: "Print the whole schema as one SQL script",
+		Use:         "sql",
+		Annotations: map[string]string{needsNoConfig: "true"},
+		Short:       "Print the whole schema as one SQL script",
 		Long: "Print the schema Migrate builds as one SQL script: the schema files in order, then the storage\n" +
 			"parameters, then the indexes. It is a desired state, for a tool that compares one with a\n" +
 			"database, or for building a scratch database. Install new indexes on a live database with\n" +

@@ -134,9 +134,10 @@ func isTemplateString(s string) bool {
 func newVersionCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
-		Use:   "version",
-		Short: "Print the flywheel version and build metadata",
-		Args:  cobra.NoArgs,
+		Use:         "version",
+		Annotations: map[string]string{needsNoConfig: "true"},
+		Short:       "Print the flywheel version and build metadata",
+		Args:        cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			info := resolveBuildInfo()
 			if asJSON {

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 )
 
@@ -325,7 +328,9 @@ func defaultConfig() Config {
 
 // LoadConfig reads and validates flywheel.yaml at path, applying defaults for any
 // unset runtime field. A missing file yields the defaults (so `flywheel serve`
-// runs out of the box over a default SQLite file).
+// runs out of the box over a default SQLite file); the root command refuses a
+// --config that names none before this runs. A key the schema does not define is
+// refused, since a mistyped setting would otherwise be dropped unseen.
 func LoadConfig(path string) (*Config, error) {
 	cfg := defaultConfig()
 
@@ -336,7 +341,10 @@ func LoadConfig(path string) (*Config, error) {
 	case err != nil:
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	default:
-		if uerr := yaml.Unmarshal(data, &cfg); uerr != nil {
+		dec := yaml.NewDecoder(bytes.NewReader(data))
+		dec.KnownFields(true)
+		// An empty file, or one of comments alone, holds no document: io.EOF.
+		if uerr := dec.Decode(&cfg); uerr != nil && !errors.Is(uerr, io.EOF) {
 			return nil, fmt.Errorf("parse %s: %w", path, uerr)
 		}
 	}
@@ -429,6 +437,24 @@ func validateConfig(cfg *Config) error {
 		if (s.Cron == "") == (s.Every == 0) {
 			return fmt.Errorf("config: schedule %q needs exactly one of cron or every", s.Slug)
 		}
+	}
+	return nil
+}
+
+// needsNoConfig annotates a command that never reads the config, so a --config
+// naming no file is no reason to refuse it.
+const needsNoConfig = "needs-no-config"
+
+// checkConfigFlag refuses a --config that names no file. The missing file at the
+// default path means the defaults, but one the operator named is a mistake, and
+// running on the defaults instead would open a different database.
+func checkConfigFlag(cmd *cobra.Command, _ []string) error {
+	flag := cmd.Flags().Lookup("config")
+	if flag == nil || !flag.Changed || cmd.Annotations[needsNoConfig] != "" {
+		return nil
+	}
+	if _, err := os.Stat(flag.Value.String()); err != nil {
+		return fmt.Errorf("--config %q: %w", flag.Value.String(), err)
 	}
 	return nil
 }

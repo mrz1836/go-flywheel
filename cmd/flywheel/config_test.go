@@ -1,9 +1,12 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -137,6 +140,101 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+// TestLoadConfigRefusesUnknownKeys proves a key the config does not define is
+// refused by name, at every level, instead of being dropped along with the
+// setting it was meant to make.
+func TestLoadConfigRefusesUnknownKeys(t *testing.T) {
+	t.Parallel()
+	for key, body := range map[string]string{
+		"runtimes":       "runtimes:\n  concurrency: 1\n",
+		"pollinterval":   "runtime:\n  pollinterval: 1s\n",
+		"evry":           "schedules:\n  - {slug: s, evry: 1m, cron: \"* * * * *\", worker: exec, exec: {command: x}}\n",
+		"timeout_second": "schedules:\n  - {slug: s, every: 1m, worker: exec, exec: {command: x, timeout_second: 30}}\n",
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Parallel()
+			_, err := LoadConfig(writeConfigFile(t, body))
+			require.ErrorContains(t, err, "field "+key+" not found")
+		})
+	}
+}
+
+// TestLoadConfigAcceptsAnEmptyFile proves a file with nothing in it, or nothing
+// but comments, runs on the defaults.
+func TestLoadConfigAcceptsAnEmptyFile(t *testing.T) {
+	t.Parallel()
+	for name, body := range map[string]string{"empty": "", "comments": "# nothing yet\n", "document marker": "---\n"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := LoadConfig(writeConfigFile(t, body))
+			require.NoError(t, err)
+			assert.Equal(t, []string{"default", "periodic"}, cfg.Runtime.Queues)
+		})
+	}
+}
+
+// commentedSetting is a setting flywheel.example.yaml shows commented out, in
+// its db and runtime sections.
+var commentedSetting = regexp.MustCompile(`(?m)^  # ([a-z_]+: )`)
+
+// TestDocumentedConfigsLoad proves every config the repository shows loads: the
+// example file as it ships and with its commented settings turned on, and each
+// yaml block of the documentation.
+func TestDocumentedConfigsLoad(t *testing.T) {
+	t.Parallel()
+	example := mustRead(t, "flywheel.example.yaml")
+	all := commentedSetting.ReplaceAllString(example, "  $1")
+	require.NotEqual(t, example, all)
+	configs := map[string]string{
+		"example":                       example,
+		"example, every setting on":     all,
+		"examples/local-tasks's config": "db: {sqlite: local-tasks.db}\n",
+	}
+	docs, err := filepath.Glob("../../docs/*.md")
+	require.NoError(t, err)
+	blocks := 0
+	for _, path := range append(docs, "README.md", "../../README.md") {
+		for i, block := range strings.Split(mustRead(t, path), "```yaml\n")[1:] {
+			body, _, closed := strings.Cut(block, "```")
+			require.True(t, closed, path)
+			if strings.HasPrefix(body, "  - slug:") { // one entry of the list
+				body = "schedules:\n" + body
+			}
+			configs[fmt.Sprintf("%s, block %d", path, i+1)] = body
+			blocks++
+		}
+	}
+	require.GreaterOrEqual(t, blocks, 8, "the documentation's yaml blocks are found")
+	for name, body := range configs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := LoadConfig(writeConfigFile(t, body))
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestExplicitConfigMustExist proves --config refuses a path with no file, or an
+// empty one, while a missing file at the default path still runs on the
+// defaults.
+func TestExplicitConfigMustExist(t *testing.T) {
+	dir := t.TempDir() // not parallel: it moves the working directory and HOME
+	t.Chdir(dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	for _, path := range []string{filepath.Join(dir, "typo.yaml"), ""} {
+		_, err := runRoot(t.Context(), "--config", path, "doctor")
+		require.ErrorContains(t, err, "--config", "%q", path)
+		require.ErrorIs(t, err, os.ErrNotExist, "%q", path)
+	}
+	_, err := runRoot(t.Context(), "--config", defaultConfigPath(), "doctor")
+	require.ErrorContains(t, err, "--config", "the default path, given explicitly, must exist too")
+
+	out, err := runRoot(t.Context(), "doctor")
+	require.NoError(t, err)
+	assert.Contains(t, out, defaultConfigPath())
 }
 
 func TestLoadConfigPostgresAllowsHigherConcurrency(t *testing.T) {
