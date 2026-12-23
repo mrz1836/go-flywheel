@@ -1,14 +1,12 @@
 # Building dashboards and external platforms on flywheel
 
-This guide is for a service that imports flywheel to *read* what a flywheel deployment is doing — a
-dashboard, an admin console, an alerting job — from the same database the runtime writes. It covers what
-the runtime records, every read API with its cost and the index behind it, the recipes a dashboard is
-made of, the SQL a non-Go consumer can run directly, and the upgrade that brings an existing database to
-the schema all of this needs.
+This guide is for a dashboard, an admin console, an alerting job, or any other service that reads what a
+flywheel deployment is doing from the database the runtime writes. It covers what the runtime records, each
+read API with its cost and the index behind it, recipes for common panels, the operator API's routes, the SQL a
+consumer outside Go can run, and how to upgrade an existing database.
 
-If you are upgrading a database that already runs flywheel, start with
-[Upgrading an existing database](#upgrading-an-existing-database): it is short, and nothing else here works
-until it is done.
+If your database is behind the release you run, start with
+[Upgrading an existing database](#upgrading-an-existing-database): the reads here need the current schema.
 
 <br>
 
@@ -52,23 +50,23 @@ until it is done.
 | One job's attempts | `ListRuns` | `job_runs_job_attempt` | sub-ms |
 | One attempt, by its run id | `GetRun` | `job_runs` primary key | sub-ms |
 | One job's latest attempt and its output | `LatestRun` | `job_runs_job_attempt` | sub-ms |
-| One job in full: args (bounded), metadata, keys, barrier, latest run | `GetJob` | `jobs` primary key + `job_runs_job_attempt` | 1.2 ms |
-| Which jobs match a filter, a page at a time? | `QueryJobs` | the primary key (newest, oldest, a created window); `jobs_finished`, `jobs_ready`, `jobs_parent_state`; an [explorer index](#the-explorer-index-set-opt-in) for a kind, queue, state, or tag | 2–9 ms; 95 ms for the scheduled sort over a deep queue |
-| How many match, honestly? | `CountJobs` | the filter's index; exact to 10,000, then the cap and an estimate | 1–14 ms |
+| One job in full: args (bounded), metadata, keys, barrier, latest run | `GetJob` | `jobs` primary key + `job_runs_job_attempt` | 0.3 ms |
+| Which jobs match a filter, a page at a time? | `QueryJobs` | the primary key (newest, oldest, a created window); `jobs_finished`, `jobs_ready`, `jobs_parent_state`; an [explorer index](#the-explorer-index-set-opt-in) for a kind, queue, state, or tag | 1–13 ms; 80 ms for the scheduled sort over a deep queue |
+| How many match, honestly? | `CountJobs` | the filter's index; exact to 10,000, then the cap and an estimate | 0.7–8 ms |
 | Which jobs' latest attempt failed this way? | `QueryJobs` with `ErrorClasses`, `Fingerprint`, or `ErrorContains` | each candidate's latest run, by `job_runs_job_attempt` | 3–26 ms |
 | A fan-out's children, or its whole tree? | `ListChildren`, `JobTree` | `jobs_parent_state` | 45 ms for a 2,000-node tree |
 | Has this job finished yet? | `WaitForJob` | `jobs` primary key | sub-ms per poll |
 
-The [measured latencies](#measured-cost) are at the end. Everything above is bounded — by a window, a
-`LIMIT`, or both — so no read's cost grows with the history the database holds.
+The [measured latencies](#measured-cost) are at the end. Every read above is bounded by a window, a `LIMIT`, or
+both.
 [The operator HTTP API](#the-operator-http-api) serves them as JSON, behind your own sign-in.
 
 <br>
 
 ## Upgrading an existing database
 
-A release that changes the schema only adds to it — a new table, or a column that is nullable or carries a
-default — and changes and removes nothing, so:
+A release that changes the schema only adds to it: a new table, or a column that is nullable or carries a
+default. So:
 
 - **a database migrated for a release keeps working with the previous release's binaries**, which never
   read or write what was added — the safe direction of a rolling deploy (on SQLite, a release that stored
@@ -99,10 +97,11 @@ live-database options:
 flywheel migrate --concurrently --lock-timeout 5s
 ```
 
+<!-- snippet:live-migrate -->
 ```go
 err := flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{
-	Concurrently: true,            // CREATE INDEX CONCURRENTLY: never blocks the queue's writers
-	LockTimeout:  5 * time.Second, // fail fast instead of queueing every query behind a long transaction
+    Concurrently: true,            // CREATE INDEX CONCURRENTLY: never blocks the queue's writers
+    LockTimeout:  5 * time.Second, // fail fast instead of queueing every query behind a long transaction
 })
 ```
 
@@ -194,13 +193,14 @@ once it has it.
 
 **3. Install the storage parameters and the indexes at deploy**, from your install or deploy path:
 
+<!-- snippet:install-indexes -->
 ```go
 if err := flywheel.InstallStorageParameters(ctx, db); err != nil {
-	return err
+    return err
 }
 err := flywheel.InstallIndexesWithOptions(ctx, db, flywheel.IndexOpts{
-	Concurrently: true,            // no lock on the table's writers while an index builds
-	LockTimeout:  5 * time.Second, // bounds the plain (non-concurrent) path if you leave Concurrently off
+    Concurrently: true,            // no lock on the table's writers while an index builds
+    LockTimeout:  5 * time.Second, // bounds the plain (non-concurrent) path if you leave Concurrently off
 })
 ```
 
@@ -344,16 +344,17 @@ The live reads — `ListRunning`, `QueueDepths`, `ListFinished`, `SlowRuns` — 
 history reads need the hourly rollup, which a Scheduler runs when `StatsRollupInterval` is set, and a
 queue's depth over time needs the Scheduler to sample it, when `QueueSampleInterval` is set:
 
+<!-- snippet:stats-on -->
 ```go
 node, err := flywheel.NewNode(flywheel.NodeConfig{
-	Runners: runners,
-	Scheduler: &flywheel.SchedulerConfig{
-		DB: db, Client: client, Driver: driver,
-		StatsRollupInterval:  time.Minute, // off when zero, like HealthSampleInterval
-		StatsAnomalyLog:      true,        // warn once when a kind regresses or starts failing
-		HealthSampleInterval: time.Minute, // the heartbeat gains slow_running
-		QueueSampleInterval:  time.Minute, // queue depth over time, for QueueDepthHistory
-	},
+    Runners: runners,
+    Scheduler: &flywheel.SchedulerConfig{
+        DB: db, Client: client, Driver: driver,
+        StatsRollupInterval:  time.Minute, // off when zero, like HealthSampleInterval
+        StatsAnomalyLog:      true,        // warn once when a kind regresses or starts failing
+        HealthSampleInterval: time.Minute, // the heartbeat gains slow_running
+        QueueSampleInterval:  time.Minute, // queue depth over time, for QueueDepthHistory
+    },
 })
 ```
 
@@ -484,11 +485,11 @@ made the change, and never updated. Rows outlive the jobs and schedules they nam
 |---|---|
 | `id` | the entry's id |
 | `created_at` | when the control made the change, in UTC; the entries one transaction wrote share it and order by `id` |
-| `target_type`, `target_id` | what changed: `job` and the job's id, `periodic` and the schedule's slug, `queue` and the queue's name, or `node` and the node's id. `target_id` is text whatever type your schema gives `jobs.id`: compare it with bound values, never join it to another table's key |
-| `action` | `retried`, `replayed`, `cancelled`, `paused`, `resumed`, `activated`, `deactivated`, `deleted`, `restored` or `purged` on a job, `triggered` or `fires_skipped` on a schedule, or `drain_requested` on a node |
+| `target_type`, `target_id` | what changed: `job` and the job's id, `periodic` and the schedule's slug, `queue` and the queue's name, `node` and the node's id, or `limiter` and the limiter's resource. `target_id` is text whatever type your schema gives `jobs.id`: compare it with bound values, never join it to another table's key |
+| `action` | `retried`, `replayed`, `cancelled`, `paused`, `resumed`, `deleted`, `restored`, `purged`, `rescheduled` or `reprioritized` on a job; `paused`, `resumed`, `activated`, `deactivated`, `deleted`, `triggered` or `fires_skipped` on a schedule; `paused`, `resumed` or `limits_set` on a queue; `limits_set` on a limiter; or `drain_requested` on a node |
 | `actor_type`, `actor_id` | who ran the control: `user`, `agent`, or `system` (a control called with no actor), and the host's id for them |
 | `reason`, `source`, `request_id` | why they ran it, the channel they used (`cli` from the CLI), and the request it came from; `''` when absent |
-| `details` | a JSON object: `from_state` on every job entry; the retry options (`force`, `allow_running`, `reset_attempts`, `budget`, `delay_ms`) on `retried` and `replayed`; `was_running` on `cancelled`; `kind` and `state` on `deleted`, `restored` and `purged`, with the `unique_key` and `unique_active_key` a `deleted` job had and the `deleted_at` of a `restored` one; `via` (`parent` or `replay`) and `parent_job_id` (with `via: parent`) on the entries a batched control wrote; `job_id`, the job the run enqueued, on `triggered`; `from` and `to`, the next fire before and after in UTC, on `fires_skipped`; `{}` on a schedule's other entries, a queue's, or a node's |
+| `details` | a JSON object: `from_state` on every job entry; the retry options (`force`, `allow_running`, `reset_attempts`, `budget`, `delay_ms`) on `retried` and `replayed`; `was_running` on `cancelled`; `kind` and `state` on `deleted`, `restored` and `purged`, with the `unique_key` and `unique_active_key` a `deleted` job had and the `deleted_at` of a `restored` one; `from` and `to`, the old and new time in UTC or priority, on `rescheduled` and `reprioritized`; `via` (`parent`, `replay` or `bulk`) on the entries a batched control wrote, with `parent_job_id` for `parent` and `operation_id` for `bulk`; `job_id`, the job the run enqueued, on `triggered`; `from` and `to`, the next fire before and after in UTC, on `fires_skipped`; `from` and `to`, the limit before and after, on `limits_set`; `{}` on every other entry |
 
 **`job_kinds`** — the published kind catalog: one row per kind `PublishKinds` has published, upserted
 by each publish and never deleted, so a kind no release registers any more keeps its row with an old
@@ -656,6 +657,9 @@ sample that counted them would read it all on every scrape.
 
 **`CountActiveByKind(ctx, db)`** — in-flight jobs per (kind, queue, state), non-terminal states only, on
 `jobs_state`. This, not a `GROUP BY kind` over all of `jobs`, is the per-kind backlog read.
+
+**`SchedulerLeader(ctx, db)`** — which scheduler leads, under which fence, and when its lease expires, or
+`ErrNoLeader` when none has led yet ([One leader](guides/scheduler-and-retention.md#one-leader-however-many-schedulers)).
 
 **`ListPeriodics(ctx, db)`** — every schedule, by slug: its kind, queue, cron or interval, `NextRunAt`,
 `LastEnqueuedAt`, `Active`, and `Paused` with `PausedAt` and `PausedBy` (the type, id, and reason of the
@@ -849,9 +853,9 @@ you choose which to pay for.
 
 **What one buys.** A filter whose matches are common among the newest jobs is served by a short walk of
 the primary key, index or not. One whose matches are rare there, or long past, walks far without its
-index: at a million jobs, the newest page of a kind that last ran a month ago took 233 ms
-without `jobs_explore_kind` and 2.3 ms with it, and a tag a thousandth of the jobs carry
-70 ms against 8.9 ms.
+index: at a million jobs, the newest page of a kind that last ran a month ago took 203 ms
+without `jobs_explore_kind` and 1.0 ms with it, and a tag a thousandth of the jobs carry
+19.7 ms against 12.8 ms.
 
 **What one costs.** Every state transition on `jobs` writes every index on it (see
 [`TUNING.md`](TUNING.md#explorer-indexes-and-their-write-cost)): on a zero-work drain each B-tree explorer
@@ -863,8 +867,11 @@ reads with and without each, and each one's write cost.
 `IndexSet`'s, by the same rules:
 
 ```go
-set, err := flywheel.ExplorerIndexSet(db.Name())
-// keep the entries you chose, here kind and queue
+set, err := flywheel.ExplorerIndexSet("postgres") // or "sqlite", which has no tags index
+if err != nil {
+    return err
+}
+// The first two entries are the kind and queue indexes.
 err = flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{ExtraIndexes: set[:2], Concurrently: true})
 ```
 
@@ -901,6 +908,9 @@ loops is listed once, and an unknown or soft-deleted root returns `ErrJobNotFoun
 level at a time, the same statements on PostgreSQL and SQLite, so both return the same tree: a grouped
 count of the level's children, then the children that fit the budget, at most three statements a level
 and each served by `jobs_parent_state`. A fan-out of any width costs what the bounds allow.
+
+**`Progress(ctx, db, parentJobID)`** — a batch's children counted by state; `ProgressMany` counts several batches
+in one read ([Batches and barriers](guides/batches-and-barriers.md)).
 
 **`ChildOutputsWithOptions(ctx, db, parentJobID, ChildOutputsOpts{States, Before, Limit})`** —
 `ChildOutputs` for any states: each matching child with its latest recorded attempt's number and output,
@@ -997,10 +1007,8 @@ set: one primary-key range read of the queue's samples in the window.
 
 ### Who changed what: the control history
 
-Every operator control — `RetryJob`, `RetryJobWithOptions`, `CancelJob`, `PauseByParent`,
-`ResumeByParent`, `CancelByParent`, `Replay`, `ReplayByParent`, `SetPeriodicActive`, `DeletePeriodic`,
-`PausePeriodic`, `ResumePeriodic`, `TriggerPeriodic`, and `SkipMissedFires` — writes one `job_audit`
-entry for each job or schedule it changes, in the transaction that makes the change, attributed to the
+Every operator control writes one `job_audit` entry for each job, schedule, queue, limiter or node it changes,
+in the transaction that makes the change, attributed to the
 actor on its context (`WithActor`; `system` when there is none). A call that changes nothing writes
 nothing. A schedule's entries name its slug, a `triggered` entry's details carry the `job_id` the run
 enqueued, and a `fires_skipped` entry's the next fire before and after, as `from` and `to`.
@@ -1131,17 +1139,21 @@ day per queue, about 43,000 a month.
 
 ### A "running now" panel
 
+<!-- snippet:running-now -->
 ```go
 running, err := flywheel.ListRunning(ctx, db, flywheel.ListRunningParams{WithBaseline: true, Limit: 100})
+if err != nil {
+    return err
+}
 for _, r := range running {
-	switch {
-	case r.Starting:
-		// claimed, attempt not started yet
-	case r.LeaseExpired:
-		// its process stopped renewing — likely dead; the sweep will reclaim it
-	case r.Slow:
-		// far past its kind's p99 (r.BaselineP99)
-	}
+    switch {
+    case r.Starting:
+        // claimed, attempt not started yet
+    case r.LeaseExpired:
+        // its process stopped renewing and is probably dead; the sweep reclaims it
+    case r.Slow:
+        // far past its kind's p99 (r.BaselineP99)
+    }
 }
 ```
 
@@ -1153,7 +1165,7 @@ day, _ := flywheel.Stats(ctx, db, flywheel.StatsParams{From: now.Add(-24 * time.
 week, _ := flywheel.StatsSeries(ctx, db, flywheel.SeriesParams{From: now.Add(-7 * 24 * time.Hour), To: now, Kind: kind})
 slow, _ := flywheel.SlowRuns(ctx, db, flywheel.SlowRunsParams{Kind: kind, Limit: 10})
 failed, _ := flywheel.ListFinished(ctx, db, flywheel.ListFinishedParams{
-	Kind: kind, States: []flywheel.JobState{flywheel.StateDiscarded}, Limit: 20,
+    Kind: kind, States: []flywheel.JobState{flywheel.StateDiscarded}, Limit: 20,
 })
 // Drill from a failure or a slow run into its attempts:
 runs, _ := flywheel.ListRuns(ctx, db, failed[0].ID, flywheel.ListRunsParams{})
@@ -1164,10 +1176,10 @@ runs, _ := flywheel.ListRuns(ctx, db, failed[0].ID, flywheel.ListRunsParams{})
 ```go
 ny, _ := time.LoadLocation("America/New_York")
 points, err := flywheel.StatsSeries(ctx, db, flywheel.SeriesParams{
-	From: now.Add(-90 * 24 * time.Hour), To: now, Interval: flywheel.IntervalDay, Location: ny,
+    From: now.Add(-90 * 24 * time.Hour), To: now, Interval: flywheel.IntervalDay, Location: ny,
 })
 for _, p := range points {
-	// p.Start, p.Stats.Attempts, p.Stats.SuccessRate, p.Stats.Duration.P95, p.Stats.QueueWait.P95 …
+    // p.Start, p.Stats.Attempts, p.Stats.SuccessRate, p.Stats.Duration.P95, p.Stats.QueueWait.P95 …
 }
 ```
 
@@ -1176,12 +1188,16 @@ for _, p := range points {
 Run once an hour, a few minutes after the hour closes, and alert on onsets only — a sustained regression
 is reported every hour it lasts, with `Onset` true only the first time:
 
+<!-- snippet:regression-alerts -->
 ```go
 found, err := flywheel.Anomalies(ctx, db, flywheel.AnomalyParams{})
+if err != nil {
+    return err
+}
 for _, a := range found {
-	if a.Onset {
-		alert(a.Kind, a.Signal, a.Metric, a.Recent, a.Baseline, a.Ratio)
-	}
+    if a.Onset {
+        alert(a.Kind, a.Signal, a.Metric, a.Recent, a.Baseline, a.Ratio)
+    }
 }
 ```
 
@@ -1189,13 +1205,18 @@ Or set `StatsAnomalyLog` and alert on the `jobs: stats anomaly` log line, which 
 
 ### An error-groups panel
 
+<!-- snippet:error-groups -->
 ```go
+now := time.Now()
 res, err := flywheel.ErrorGroups(ctx, db, flywheel.ErrorGroupsParams{
-	From: now.Add(-24 * time.Hour), To: now, WithHourly: true,
+    From: now.Add(-24 * time.Hour), To: now, WithHourly: true,
 })
+if err != nil {
+    return err
+}
 for _, g := range res.Groups {
-	// g.Kind, g.Message, g.Failures, g.Retried, g.Discarded, g.Hourly (a sparkline),
-	// g.FirstSeen (new today?), g.LastSeen, g.LastRunID …
+    // Also g.Retried, g.Discarded, g.Hourly (a sparkline), g.FirstSeen (new today?), g.LastSeen, g.LastRunID.
+    render(g.Kind, g.Message, g.Failures)
 }
 ```
 
@@ -1223,14 +1244,18 @@ It has no web UI: the OpenAPI 3.1 document it serves at `/v1/openapi.json`, comm
 
 ### Mounting it
 
+<!-- snippet:mount-opsapi -->
 ```go
 api, err := opsapi.New(opsapi.Config{
-	DB:        db,      // the pool the runtime writes
-	ReadDB:    replica, // optional: every read goes here instead
-	BasePath:  "/ops",
-	Authorize: authorize,
-	OnError:   func(r *http.Request, err error) { logger.Error("operator api", "path", r.URL.Path, "error", err) },
+    DB:        db,      // the pool the runtime writes
+    ReadDB:    replica, // optional: every read goes here instead
+    BasePath:  "/ops",
+    Authorize: authorize,
+    OnError:   func(r *http.Request, err error) { logger.Error("operator api", "path", r.URL.Path, "error", err) },
 })
+if err != nil {
+    return err
+}
 mux.Handle("/ops/", api) // at BasePath + "/", without http.StripPrefix
 ```
 
@@ -1247,14 +1272,14 @@ parameters:
 
 ```go
 func authorize(r *http.Request, act opsapi.Action, t opsapi.Target) (flywheel.Actor, error) {
-	user, ok := signedIn(r) // your sign-in
-	if !ok {
-		return flywheel.Actor{}, opsapi.ErrUnauthenticated // 401
-	}
-	if !user.may(act, t) {
-		return flywheel.Actor{}, errors.New("not allowed") // 403
-	}
-	return flywheel.Actor{Type: flywheel.ActorUser, ID: user.id}, nil
+    user, ok := signedIn(r) // your sign-in
+    if !ok {
+        return flywheel.Actor{}, opsapi.ErrUnauthenticated // 401
+    }
+    if !user.may(act, t) {
+        return flywheel.Actor{}, errors.New("not allowed") // 403
+    }
+    return flywheel.Actor{Type: flywheel.ActorUser, ID: user.id}, nil
 }
 ```
 
@@ -1284,10 +1309,10 @@ func authorize(r *http.Request, act opsapi.Action, t opsapi.Target) (flywheel.Ac
 
   ```go
   if t.JobID != "" && user.kinds != nil {
-  	job, err := flywheel.FindJob(r.Context(), db, t.JobID)
-  	if err != nil || !slices.Contains(user.kinds, job.Kind) {
-  		return flywheel.Actor{}, errors.New("not your job") // 403, whatever the reason
-  	}
+      job, err := flywheel.FindJob(r.Context(), db, t.JobID)
+      if err != nil || !slices.Contains(user.kinds, job.Kind) {
+          return flywheel.Actor{}, errors.New("not your job") // 403, whatever the reason
+      }
   }
   ```
 
@@ -1368,11 +1393,11 @@ grants no write to a host whose `Authorize` only authenticates.
 
 ```go
 api, err := opsapi.New(opsapi.Config{
-	DB:        db,
-	Authorize: authorize, // now decides each write by its action, too
-	Writes:    true,
-	Client:    client,    // optional: serves the trigger, which enqueues through it
-	AuditHook: mirror,    // optional: your own record, in each control's transaction
+    DB:        db,
+    Authorize: authorize, // now decides each write by its action, too
+    Writes:    true,
+    Client:    client,    // optional: serves the trigger, which enqueues through it
+    AuditHook: mirror,    // optional: your own record, in each control's transaction
 })
 ```
 
@@ -1547,7 +1572,7 @@ WHERE j.state = 'running' AND j.deleted_at IS NULL
 ORDER BY r.started_at NULLS LAST LIMIT 100;
 ```
 
-**Runs that finished in a window:** go through the finish log —
+**Runs that finished in a window,** through the finish log:
 
 ```sql
 SELECT r.* FROM job_run_finishes f JOIN job_runs r ON r.id = f.run_id
@@ -1606,7 +1631,7 @@ are coupled so the rollup never loses data:
   (`RetentionRules`, `RetentionOpts.Rules`), and `RetentionStatus` reports each cutoff after it.
 - **A retention window shorter than one hour plus the grace is refused** (`ErrValidation`) when the rollup
   is on, `RetentionMaxAge` or a rule's: no run would live long enough to be counted. `flywheel serve` instead turns its default rollup
-  off, with a warning, so a config written before this release keeps starting.
+  off, with a warning, so a config whose retention is that short still starts.
 - **Rebuilding pruned hours is refused** unless forced: `RebuildStats` will not replace a complete rollup
   with a recount of the runs retention left.
 - **Rollups have their own retention**, `StatsRetention` (400 days), and the error groups share it: the
@@ -1723,11 +1748,11 @@ into the finalize's `job_runs` UPDATE on PostgreSQL, so no extra round trip), an
 entry when a job reaches a terminal state. The `job_runs` finalize UPDATE stays HOT-eligible, as before.
 Measured against the previous release on the same PostgreSQL 17:
 
-- **About 0.43 KB of WAL per job** in total — roughly 0.27 KB the finish log, 0.18 KB `jobs_finished`, and
-  0.14 KB the wider run rows. At a 1M-job soak that is **+9.6% WAL per job with no throughput loss**; on a
+- **About 0.43 KB of WAL per job** in total: roughly 0.27 KB for the finish log, 0.18 KB for `jobs_finished`, and
+  0.14 KB for the wider run rows, which overlap slightly. At a 1M-job soak that is **+9.6% WAL per job with no throughput loss**; on a
   100k drain of zero-work jobs, whose per-job WAL is only about 2 KB to begin with, it is +22% WAL and
   −3% throughput (within noise).
-- **An index on `job_runs.finished_at`** — the obvious design — **was measured and rejected**: it makes
+- **An index on `job_runs.finished_at` was measured and rejected.** It makes
   every finalize a non-HOT update, which cost about 10% of drain throughput, 21% more WAL per job, and 38%
   more `job_runs` table at 1M jobs.
 
