@@ -53,9 +53,13 @@ func (t timeTable) where() string {
 // written the same way. An earlier release wrote most of its times in the
 // clock's zone, and a host's own SQL may have written another format; until they
 // are rewritten a due job can wait, or a live lease be reclaimed, for as long as
-// the zones are apart. Migrate and Scheduler.Run call it, so an upgrade needs no
-// manual step. It is exported for a host that runs neither, which calls it once
-// after upgrading, before its runners start.
+// the zones are apart. Migrate runs it, and so do a Runner, a Scheduler and Sweep
+// before the first job this process claims, fires or reclaims on a database
+// handle, so an upgrade needs no manual step. It is exported for a host that does
+// it ahead of a deploy, or that only reads or prunes.
+//
+// Stop every process of the earlier release first: one that keeps writing leaves
+// times in its zone, and compares the rewritten ones as wrongly.
 //
 // It covers every time column of every runtime table the database has, not only
 // job_runs, which its name dates from. A text with no offset is read as UTC, as
@@ -74,17 +78,31 @@ func NormalizeRunTimestamps(ctx context.Context, db Executor) (int64, error) {
 	if dialectOf(db) != DialectSQLite {
 		return 0, nil
 	}
-	ex := withSQLiteTimes(db)
+	changed, err := normalizeTimes(ctx, ctx, withSQLiteTimes(db), func() {})
+	if err != nil {
+		return changed, fmt.Errorf("flywheel: NormalizeRunTimestamps: %w", err)
+	}
+	timesGateOf(db).done.Store(true)
+	return changed, nil
+}
+
+// normalizeTimes is NormalizeRunTimestamps on ex, a SQLite executor. Its
+// statements run on ctx, it gives up before the next batch once stop ends, and
+// it calls found when there is something to rewrite, before it starts.
+func normalizeTimes(ctx, stop context.Context, ex Executor, found func()) (int64, error) {
 	tables, err := tablesToNormalize(ctx, ex)
 	if err != nil {
-		return 0, fmt.Errorf("flywheel: NormalizeRunTimestamps: %w", err)
+		return 0, err
+	}
+	if len(tables) > 0 {
+		found()
 	}
 	var changed int64
 	for _, t := range tables {
-		n, err := normalizeTable(ctx, ex, t)
+		n, err := normalizeTable(ctx, stop, ex, t)
 		changed += n
 		if err != nil {
-			return changed, fmt.Errorf("flywheel: NormalizeRunTimestamps: %s, after %d rows: %w", t.name, changed, err)
+			return changed, fmt.Errorf("%s, after %d rows: %w", t.name, changed, err)
 		}
 	}
 	return changed, nil
@@ -138,15 +156,15 @@ type storedTimes struct {
 	times []*string
 }
 
-// normalizeTable rewrites t's times in batches, and returns how many rows it
-// changed.
-func normalizeTable(ctx context.Context, ex Executor, t timeTable) (int64, error) {
+// normalizeTable rewrites t's times in batches, giving up before the next one
+// once stop ends, and returns how many rows it changed.
+func normalizeTable(ctx, stop context.Context, ex Executor, t timeTable) (int64, error) {
 	var (
 		changed int64
 		after   []any
 	)
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := stop.Err(); err != nil {
 			return changed, err
 		}
 		rows, err := readStoredTimes(ctx, ex, t, after)

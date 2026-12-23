@@ -2,10 +2,7 @@ package core
 
 import (
 	"context"
-	"errors"
-	"log/slog"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 	_ "time/tzdata" // the zone database, so the tests run on a host without one
@@ -236,59 +233,6 @@ func TestMigrateRewritesAMixedZoneDatabaseSQLite(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, n)
 	assert.Equal(t, []string{"SELECT", "SELECT"}, log.take(), "the tables' columns, then one probe of them all")
-}
-
-// TestSchedulerRunRewritesTimesBeforeItsFirstPassSQLite proves a host that
-// never calls Migrate is converted at its Scheduler's start, before any pass
-// compares a time; and that a start that could not convert retries until it can,
-// then stops trying.
-func TestSchedulerRunRewritesTimesBeforeItsFirstPassSQLite(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	mustExec(t, db, `INSERT INTO job_queues (queue, updated_at) VALUES ('q', '2026-03-08 09:30:00.5-05:00')`)
-	stored := func() string { return storedText(t, db, `SELECT CAST(updated_at AS TEXT) FROM job_queues`) }
-	var down atomic.Bool
-	down.Store(true)
-	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-		if down.Load() && strings.Contains(query, "NOT GLOB") {
-			return errors.New("unreachable")
-		}
-		return nil
-	}})
-	h := &captureHandler{}
-	sched := newSchedulerCfg(t, SchedulerConfig{
-		DB: db, Client: NewClient(db), Driver: driverForTest(t, db), Logger: slog.New(h), Election: ElectionOff,
-	})
-	names := func() []string {
-		var out []string
-		for _, a := range sched.activities() {
-			out = append(out, a.name)
-		}
-		return out
-	}
-	stopped, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	sched.normalizeTimesOnce(context.Background())
-	assert.True(t, h.has("jobs: rewriting stored times in UTC failed"))
-	assert.Contains(t, names(), "timestamps", "a start that failed retries")
-	assert.Contains(t, stored(), "-05:00")
-
-	down.Store(false)
-	sched.normalizeTimesOnce(context.Background())
-	assert.Equal(t, canonicalMixedTime, stored())
-	assert.NotContains(t, names(), "timestamps", "and once it has, the retry is over")
-
-	mustExec(t, db, `UPDATE job_queues SET updated_at = '2026-03-08 09:30:00.5-05:00'`)
-	fresh := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: driverForTest(t, db), Election: ElectionOff})
-	require.ErrorIs(t, fresh.Run(stopped), context.Canceled)
-	assert.Contains(t, stored(), "-05:00", "a Run already cancelled converts nothing")
-	ctx, cancelRun := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- fresh.Run(ctx) }()
-	require.Eventually(t, func() bool { return stored() == canonicalMixedTime }, 30*time.Second, 5*time.Millisecond)
-	cancelRun()
-	require.ErrorIs(t, <-done, context.Canceled)
 }
 
 // TestNormalizeRewritesInBatchesSQLite proves a large table is rewritten in

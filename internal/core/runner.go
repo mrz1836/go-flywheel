@@ -890,6 +890,12 @@ func (c *errCollector) take() error {
 }
 
 // Run drives the dispatch loop until ctx is cancelled.
+//
+// On SQLite it first rewrites in UTC any time the database holds in another zone
+// (NormalizeRunTimestamps), once per process and database handle, and claims
+// nothing until that has succeeded: a failure is logged and retried like a failed
+// poll, up to MaxPollBackoff apart. RunUntilIdle does the same, and gives up as it
+// does on a failed poll.
 func (r *Runner) Run(ctx context.Context) error { return r.run(ctx, false) }
 
 // RunUntilIdle drives the dispatch loop until every job has reached a terminal
@@ -939,12 +945,30 @@ func (r *Runner) run(ctx context.Context, untilIdle bool) error {
 
 	var backoff pollBackoff
 	var starvation starvationTracker
+	utc := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return r.stopped(untilIdle, err)
 		}
 		if r.stopping() {
 			return r.stopResult(untilIdle)
+		}
+
+		// On SQLite nothing is claimed until every stored time is in UTC, or a job
+		// due hours from now could sort as due. A failure is a failed poll, on the
+		// same ladder.
+		if !utc {
+			if err := ensureUTCTimes(ctx, loopCtx, r.cfg.DB, r.cfg.Logger); err != nil {
+				if loopCtx.Err() != nil {
+					return r.ended(ctx, untilIdle)
+				}
+				if stop := r.onPollError(ctx, loopCtx, &backoff, untilIdle, err); stop != nil {
+					return stop
+				}
+				continue
+			}
+			utc = true
+			backoff.reset()
 		}
 
 		// The channel is taken before the claim: a wake that lands while the

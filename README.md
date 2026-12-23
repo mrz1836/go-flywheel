@@ -2848,7 +2848,8 @@ node, _ := flywheel.NewNode(flywheel.NodeConfig{
 | `ReconcileInterval` | `1m` | How often a declared definition whose row is missing is re-created. A pass with nothing missing is one indexed read that writes nothing. Negative turns the pass off. |
 
 **A cron runs in the zone it is evaluated in, unless it names one.** A `Cron` with no zone fires in the
-zone of the Scheduler's clock (the default clock reads `time.Now()`, the process's local zone), when the
+zone of the Scheduler's clock (the default clock reads `time.Now()`, the process's local zone; one attached
+to the context reads in its own, on PostgreSQL and SQLite alike), when the
 definition is created or changed and on every fire after that. Whether `0 2 * * *` means 02:00 UTC or 02:00
 local time, and whether it follows daylight saving, therefore depends on the host. Prefix the expression
 with `CRON_TZ=<zone>` to pin it: `CRON_TZ=UTC 0 2 * * *`, or `CRON_TZ=America/New_York 0 2 * * *` for

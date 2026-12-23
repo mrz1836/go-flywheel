@@ -401,7 +401,7 @@ the call is handed your transaction:
 | A rolled hour | the window's `SELECT` over `job_run_finishes` and the hour's enqueue counts over the jobs primary key; `BEGIN`; `SELECT pg_advisory_xact_lock($1, $2)`, keyed on the hour; with the guard (`RebuildStats`, a backfill's re-roll), the stored total's `SELECT`; the hour's `DELETE` and, when the recompute has rows, one multi-row `INSERT … ON CONFLICT (key) DO UPDATE` in `job_stats_hourly`, then the same in `job_error_groups_hourly`, more than one only past the rows a statement can bind (2,259 and 6,553; on SQLite 1,129 and 3,276); the progress `UPDATE`; `COMMIT` | the same, without the lock: SQLite has one writer |
 | A rollup pass | the progress `SELECT`; on a first pass, the progress row's `INSERT … ON CONFLICT DO NOTHING`; the retention boundary's `UPDATE` when it moved, and the progress `SELECT` after it; for each stretch, an ordered probe of `job_run_finishes` and one of the jobs primary key, then a rolled hour for an hour with activity or the progress `UPDATE` across a quiet stretch; the progress `SELECT`; one `DELETE` per rollup table below the retention | the same |
 | `BackfillRunFinishes` | a `LIMIT 1` probe for a run with no finish entry; when there is one, a walk of `job_runs` 1,000 ids at a time, each batch's unlogged runs, and their entries' `INSERT … ON CONFLICT DO NOTHING`; a guarded re-roll of each covered hour it added runs to | the same, after `NormalizeRunTimestamps` |
-| `NormalizeRunTimestamps`, also in `Migrate` and at a `Scheduler`'s start | nothing | the tables' columns; one `SELECT` that reads each table once, up to the first time not in the stored form; for each table with one, batches of up to 500 rows in primary-key order, each its `SELECT`, `BEGIN`, one `UPDATE` per row, `COMMIT` |
+| `NormalizeRunTimestamps`, also in `Migrate` and before a process's first claim, sweep or tick on a handle | nothing | the tables' columns; one `SELECT` that reads each table once, up to the first time not in the stored form; for each table with one, batches of up to 500 rows in primary-key order, each its `SELECT`, `BEGIN`, one `UPDATE` per row, `COMMIT` |
 | A queue sample | `QueueDepths`' reads; `BEGIN`; one `INSERT … ON CONFLICT DO NOTHING` of a row for every queue; the `DELETE` of the samples older than `QueueSampleRetention`; `COMMIT` | the same |
 
 On PostgreSQL, with no clock on the context, a retention pass (one for the pass and its rules), a
@@ -699,12 +699,21 @@ until it is listed.
   core converts each time it binds, whatever zone the clock or the caller gave it in, and a time reads back in
   UTC. An earlier release stored `jobs`, `job_periodics` and the limiter tables in the clock's zone;
   `NormalizeRunTimestamps` rewrites those, and any time a host's SQL wrote in another format, in every runtime
-  table. `Migrate` and a `Scheduler`'s start run it, so an upgrade needs no step of its own; stop the older
-  binary first, since one that keeps writing leaves times in its zone until the next start. `job_schema_migrations`
+  table. `Migrate` runs it, and so does the first `Runner`, `Scheduler` or `Sweep` a process starts on a
+  database handle, so an upgrade needs no step of its own: on SQLite nothing is claimed, fired, reclaimed or
+  pruned by them until it has succeeded. It runs once per process and handle; a failure is logged and retried,
+  by a `Runner` as a failed poll and by a `Scheduler` up to 30 seconds apart. It writes in batches of 500 rows, so
+  another process that holds SQLite's write lock past `busy_timeout` fails it with `SQLITE_BUSY`: `Migrate` returns
+  that, and running it again goes on from the batch it reached. **Stop the older binary first.** One that keeps
+  running misreads the rewritten times, and can reclaim a lease that is live, and writes more in its own zone,
+  which stay until a process starts next. `DeleteFinishedJobs` and the reads called on their own rewrite nothing: a
+  host that runs only those calls `NormalizeRunTimestamps` first. Of the CLI's commands, `serve`, `migrate`, `prune`
+  and `stats rebuild` rewrite the times, and `doctor` only when it has a schema to migrate. `job_schema_migrations`
   records when each schema file was applied from the process's clock: it is the schema's bookkeeping, which
   nothing compares with a job's times. A captured run-log line keeps the time the worker logged it, from the
   worker's process. A cron that names no zone is evaluated in the zone of the scheduler's clock, not the stored
-  time's.
+  time's, on both dialects: with a clock attached to the context (`clock.WithClock`), that is the attached clock's
+  zone, on every fire as on the schedule's creation.
 - **The stored text on SQLite** is `2006-01-02 15:04:05.999999999+00:00`: the format its driver
   (`github.com/glebarez/go-sqlite`) has always written. Trailing zeros of the fraction are dropped and a whole
   second has none, which keeps the text in time order: `+` sorts before `.` and before any digit. The core
@@ -1015,12 +1024,16 @@ serializing the callers is yours. SQLite takes no lock: it has one writer.
    expected catalog declares and the database lacks is added, as it would be on adoption. It is the repair
    for a table or column dropped by hand, which `ErrSchemaOutdated` tells an operator to run `Migrate` for.
    A type, default or nullability difference is left alone here; `InspectSchemaWithOptions` reports it.
-3. **The storage parameters.**
-4. **The indexes.**
+3. **The stored times, on SQLite.** Any time in another zone or format than the stored one is rewritten in UTC
+   ([Time](#time)).
+4. **The storage parameters.**
+5. **The indexes.**
 
 On an up-to-date database every step only reads: the version table, one catalog query for the columns, and
 the storage parameters and indexes. No transaction is opened, and on SQLite no write lock is taken, so a
-command that migrates on every run never waits on a long-running process writing to the same file.
+command that migrates on every run never waits on a long-running process writing to the same file. On SQLite
+the third step reads every table through to find nothing to rewrite, so its cost grows with the database:
+around a third of a second for 100,000 jobs on a busy laptop.
 
 ## Adopting an existing database
 
@@ -1048,8 +1061,9 @@ migration lock on PostgreSQL ([above](#the-schema-in-sql-files)):
    with its checksum, as applied.
 5. It applies the later schema files through the usual path.
 
-It never changes a column's type or default (no `ALTER TYPE`, no `SET DEFAULT`), never rewrites a row, and
-never rebuilds a table. Every step is safe to repeat: a run cut short leaves columns behind and no record,
+It never changes a column's type or default (no `ALTER TYPE`, no `SET DEFAULT`) and never rebuilds a
+table, and it rewrites no row, except that on SQLite the same `Migrate` then rewrites in UTC any time stored in
+another zone ([Time](#time)). Every step is safe to repeat: a run cut short leaves columns behind and no record,
 and the next `Migrate` compares again, finds them, and finishes. A catalog read that fails is an error, never
 a verdict that the tables are missing. Two concurrent adoptions on PostgreSQL, each under the lock, run one
 after the other, and the second finds the database versioned.

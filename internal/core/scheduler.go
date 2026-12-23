@@ -53,10 +53,6 @@ type Scheduler struct {
 	statsAnomalyLog bool
 	stats           statsState
 
-	// timesPending is set while Run's rewrite of the times SQLite holds in another
-	// zone than UTC has failed and is waiting to be retried.
-	timesPending atomic.Bool
-
 	// The declared periodics (scheduler_periodics.go). periodics is the validated
 	// copy of SchedulerConfig.Periodics and never changes after construction;
 	// reconcileInterval is zero when the reconcile pass is off.
@@ -657,7 +653,9 @@ func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 // On SQLite, Run first rewrites in UTC any time the database holds in another
 // zone (NormalizeRunTimestamps), as an earlier release wrote them, so its passes
 // compare times that sort. Once a database is converted that is one read of each
-// table. A failure is logged and retried every minute, and stops nothing.
+// table, made once per process and database handle whatever runs on it. Until it
+// succeeds Run neither campaigns for the lease nor starts an activity: a failure
+// is logged and retried, up to 30 seconds apart.
 //
 // Each activity runs on its own goroutine, so none can delay another, and none
 // can overlap itself: a tick arriving while its predecessor is still running is
@@ -691,9 +689,12 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	if err := s.checkSchema(ctx); err != nil {
 		return err
 	}
-	// Before anything here compares a stored time. This and the apply run before
-	// activities(), which adds an activity for a retry either left pending.
-	s.normalizeTimesOnce(ctx)
+	// Before anything here compares a stored time.
+	if err := s.awaitUTCTimes(ctx); err != nil {
+		return fmt.Errorf("jobs: scheduler stopped: %w", err)
+	}
+	// The apply runs before activities() so the reconcile activity is built for a
+	// retry the apply left pending.
 	s.applyDeclaredPeriodics(ctx)
 	if s.elector == nil {
 		s.runActivities(ctx, s.activities())
@@ -772,33 +773,7 @@ func (s *Scheduler) activities() []*activity {
 			done: s.reconcileFinished,
 		})
 	}
-	if s.timesPending.Load() {
-		// On every Scheduler, like the start-up apply's retry.
-		acts = append(acts, &activity{
-			name: "timestamps", interval: normalizeRetryInterval, run: s.normalizeTimesOnce,
-			done: func() bool { return !s.timesPending.Load() },
-		})
-	}
 	return acts
-}
-
-// normalizeRetryInterval is how often a start-up rewrite of the stored times that
-// failed is retried.
-const normalizeRetryInterval = time.Minute
-
-// normalizeTimesOnce rewrites in UTC the times SQLite holds in another zone, and
-// leaves a failure pending for the retry.
-func (s *Scheduler) normalizeTimesOnce(ctx context.Context) {
-	n, err := NormalizeRunTimestamps(ctx, s.db)
-	s.timesPending.Store(err != nil)
-	if err != nil {
-		s.logMaintenanceError(ctx, "jobs: rewriting stored times in UTC failed", err,
-			"retry_in", normalizeRetryInterval.String())
-		return
-	}
-	if n > 0 {
-		s.logger.InfoContext(ctx, "jobs: rewrote stored times in UTC", "rows", n)
-	}
 }
 
 // leaderOnlyScope returns the scope a leader-only activity runs its passes in:
@@ -973,6 +948,9 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 // so. Each fire is idempotent on its bucket's unique key, so a Tick beside the
 // leader's own enqueues no bucket twice.
 func (s *Scheduler) Tick(ctx context.Context) (int, error) {
+	if err := ensureUTCTimes(ctx, ctx, s.db, s.logger); err != nil {
+		return 0, err
+	}
 	ctx = withDefaultWakeups(ctx, s.wakeups)
 	ex := withSQLiteTimes(s.db)
 	// One now for the whole tick: on PostgreSQL the database's, so whether a
@@ -1035,6 +1013,9 @@ const duePeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ` +
 // Two sweeps take disjoint batches. The package-level Sweep runs the same pass
 // without a Scheduler.
 func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
+	if err := ensureUTCTimes(ctx, ctx, s.db, s.logger); err != nil {
+		return 0, err
+	}
 	return sweepLeases(ctx, s.driver, s.client, s.wakeups, s.observer)
 }
 
@@ -1057,6 +1038,9 @@ func (s *Scheduler) Sweep(ctx context.Context) (int, error) {
 func (s *Scheduler) PruneRetention(ctx context.Context) (int64, error) {
 	if s.retentionMaxAge <= 0 {
 		return 0, nil
+	}
+	if err := ensureUTCTimes(ctx, ctx, s.db, s.logger); err != nil {
+		return 0, err
 	}
 	opts := s.retentionOpts
 	opts.HoldForStatsRollup = opts.HoldForStatsRollup || s.statsInterval > 0

@@ -121,8 +121,9 @@ tables but no `job_schema_migrations`. `Migrate` reads the tables' columns from 
 with what the first schema file builds
 ([Adopting an existing database](DATABASE.md#adopting-an-existing-database)), adds any table or column
 they lack, as earlier releases did, and records version 1, creating `job_schema_migrations` in the same
-transaction; then it applies the later files. It changes no column's type or default, rewrites no row, and
-rebuilds nothing. `flywheel migrate` prints `adopted: version 1` beside anything it added, and `flywheel
+transaction; then it applies the later files. It changes no column's type or default and rebuilds
+nothing, and rewrites no row but, on SQLite, one that holds a time in another zone than UTC
+([Time](DATABASE.md#time)). `flywheel migrate` prints `adopted: version 1` beside anything it added, and `flywheel
 doctor` shows the version the files brought it to. A database a host's migration tool brought past the
 first file is adopted at the last version whose tables it already has: every file up to it is recorded,
 and none of them runs again. From then on the database is versioned like a new one, and a `Migrate` that
@@ -149,7 +150,8 @@ second deliberately: `MigrateOpts.Reconcile` is off by default because rebuildin
 drifted index by hand, or set it where a brief lock at startup is acceptable. A database that can't be
 reached fails `Migrate` too; a Runner started without it rides out the outage on its poll backoff.
 
-`flywheel serve` and `flywheel doctor` migrate too, with concurrent index builds, so either can be the
+`flywheel serve` and `flywheel doctor` (on SQLite, only when the schema is out of date) migrate too, with
+concurrent index builds, so either can be the
 first thing to touch a live database without blocking the queue's writers; both also repair an index an
 interrupted `migrate --concurrently` left invalid. Running `flywheel migrate --concurrently --lock-timeout
 5s` first is still the better order: it is the step you can watch and retry.
@@ -303,6 +305,10 @@ schema too.
 
 ### Rolling deploys
 
+On SQLite, stop every process of the previous release before the first one of this release starts: a release
+that stored times in the clock's zone misreads the ones this release rewrites in UTC
+([Time](DATABASE.md#time)). The rest of this section is about PostgreSQL.
+
 During a rolling deploy both releases run against the migrated database. A process of the previous
 release never reads or writes what the release added, so it keeps working; turn on a feature that writes
 something new once the deploy has replaced the previous release's processes. A schedule's overlap and
@@ -327,7 +333,9 @@ incompatible entry in the strict report.
 
 Deploy the previous release's binaries: they run unchanged against the migrated schema, and never read or
 write what the release added. Nothing needs to be dropped. An older binary that runs `Migrate` accepts a
-recorded version it doesn't carry, since a later release's schema only adds to its own.
+recorded version it doesn't carry, since a later release's schema only adds to its own. On SQLite, a
+release that stored times in the clock's zone reads the UTC ones hours off, so let the queue drain before you
+go back to it, or restore the file from before the upgrade.
 
 <br>
 
@@ -578,8 +586,8 @@ Every timestamp is stored in UTC. On PostgreSQL every timestamp column is `times
 On SQLite timestamps are text and compared as text, which is only a time comparison in one zone and one format:
 in SQL of your own, write and compare them as `2006-01-02 15:04:05.999999999+00:00` in UTC (the Go API does it
 for you, whatever zone a time you pass is in). They read back in UTC too; call `.Local()` to show one in the
-host's zone. An earlier release stored most of them in the clock's zone; `Migrate` and a `Scheduler`'s start
-convert those ([`NormalizeRunTimestamps`](#maintenance)).
+host's zone. An earlier release stored most of them in the clock's zone; `Migrate`, and a `Runner`'s, a
+`Scheduler`'s or a `Sweep`'s start, convert those ([`NormalizeRunTimestamps`](#maintenance)).
 
 Rollup hours are UTC hours. `StatsSeries` sums them into calendar days in any zone whose offset is a whole
 number of hours (a day across a DST change is 23 or 25 hours); a half-hour zone such as `Asia/Kolkata` is
@@ -1083,7 +1091,7 @@ holds a row per process lifetime, pruned at `NodeRetention`, which is also how f
 |---|---|
 | `RebuildStats(ctx, db, RebuildOpts{From, To, Force})` | recompute closed hours from raw runs — after a `SeedRun` import, clock skew beyond the grace, or to catch up at once; extends the covered range without leaving a gap (it rolls the hours between too); refuses to shrink an hour whose raw runs retention already pruned unless `Force` |
 | `BackfillRunFinishes(ctx, db)` | write finish-log entries for runs an older release finalized, and re-roll any covered hour they land in; the rollup runs it for you, and `flywheel stats rebuild` runs it before rebuilding |
-| `NormalizeRunTimestamps(ctx, db)` | SQLite only: rewrite in UTC every time, in any runtime table, stored in another zone or format; `Migrate`, a `Scheduler`'s start and the backfill run it for you. A host that runs none of them calls it once after upgrading, before its runners start |
+| `NormalizeRunTimestamps(ctx, db)` | SQLite only: rewrite in UTC every time, in any runtime table, stored in another zone or format; `Migrate`, the backfill, and a `Runner`, `Scheduler` or `Sweep` before its first act run it for you. A host that only reads or prunes calls it once after upgrading, with the older release stopped |
 | `HistogramBounds(version)` | the bucket bounds behind a stored histogram |
 | `InspectSchema`, `InspectSchemaWithOptions`, `InspectIndexes`, `InspectIndexesWithOptions` | the CI parity checks; `InspectSchemaWithOptions` with `Strict` also reports columns whose type, default or nullability differs, and `InspectIndexesWithOptions` also checks the explorer indexes you installed |
 | `SchemaVersion(ctx, db)` | the highest schema version `Migrate` recorded in `job_schema_migrations`; 0 for a database it has not installed or adopted |
