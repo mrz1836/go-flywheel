@@ -782,7 +782,8 @@ and `MetricsObserver` counts the jobs each pass discarded in `flywheel_sweep_dis
 **`LeaseDuration` bounds dispatch liveness, not run duration.** It is how long a *crashed* executor's
 job stays stranded before it is reclaimed, not a ceiling on how long a worker may take. Size it to how
 quickly you want a crash noticed — the default is 30 seconds. `DefaultTimeout` is what bounds a hung
-run.
+run. It is unset by default, and then only `workers.HTTPWorker` bounds itself: five minutes for a request
+that no other timeout covers.
 
 That separation holds because a running job's lease is **renewed automatically** while its worker is
 alive, on a background goroutine, with no worker code:

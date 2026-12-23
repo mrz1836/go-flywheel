@@ -62,3 +62,14 @@ func TestReadsStopAtTheReadTimeoutPostgres(t *testing.T) {
 		return waiting == 0
 	}, 2*time.Second, 20*time.Millisecond, "the backend stopped waiting for the lock")
 }
+
+// TestNULInputsAreInvalidRequestsPostgres is runNULInputs on PostgreSQL, which
+// refuses a NUL in text (SQLSTATE 22021) and in jsonb (22P05): the request is
+// the client's to correct, so each is a 400.
+func TestNULInputsAreInvalidRequestsPostgres(t *testing.T) {
+	t.Parallel()
+	runNULInputs(t, flywheeltest.NewPostgresIsolatedDB(t), map[string]int{
+		"kinds": 400, "tags": 400, "count": 400, "job id": 400,
+		"args_contains": 400, "metadata_contains": 400, "error_contains": 400,
+	})
+}

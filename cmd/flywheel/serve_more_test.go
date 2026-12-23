@@ -86,3 +86,12 @@ func TestRunDoctorHappyPathReportsOK(t *testing.T) {
 	assert.Contains(t, out, "nightly")
 	assert.Contains(t, out, "every 1m0s", "an interval schedule shows its cadence")
 }
+
+func TestCLIServeRefusesABadDrainTimeout(t *testing.T) {
+	t.Parallel()
+	cfg := migratedCLIConfig(t)
+	for _, value := range []string{"soon", "-1s"} {
+		_, err := runRoot(context.Background(), "--config", cfg, "serve", "--drain-timeout="+value)
+		require.ErrorContains(t, err, "--drain-timeout")
+	}
+}

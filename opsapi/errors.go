@@ -58,6 +58,12 @@ const (
 	// sqlStateInvalidText is invalid_text_representation: a value its column's
 	// type cannot hold, such as an id that is not a uuid on a uuid-keyed schema.
 	sqlStateInvalidText = "22P02"
+	// sqlStateNotInRepertoire is character_not_in_repertoire: text the database
+	// cannot store, such as a NUL character or bytes that are not UTF-8.
+	sqlStateNotInRepertoire = "22021"
+	// sqlStateUntranslatable is untranslatable_character: a JSON value jsonb
+	// cannot store, such as one with an escaped NUL (backslash u0000).
+	sqlStateUntranslatable = "22P05"
 	// sqlStateQueryCanceled is query_canceled: statement_timeout, or a cancel.
 	sqlStateQueryCanceled = "57014"
 )
@@ -136,7 +142,7 @@ func classify(ctx context.Context, err error) apiError {
 		return apiError{status: http.StatusBadRequest, code: codeBulkUnbounded, message: err.Error()}
 	case errors.Is(err, flywheel.ErrReplayUnbounded):
 		return apiError{status: http.StatusBadRequest, code: codeReplayUnbounded, message: err.Error()}
-	case state == sqlStateInvalidText:
+	case state == sqlStateInvalidText, state == sqlStateNotInRepertoire, state == sqlStateUntranslatable:
 		return apiError{status: http.StatusBadRequest, code: codeInvalidRequest, message: "a value is not valid for its column's type"}
 	}
 	return internal(err)

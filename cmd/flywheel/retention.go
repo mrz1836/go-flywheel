@@ -43,8 +43,8 @@ func newRetentionCmd(configPath *string) *cobra.Command {
 
 			age := cfg.Runtime.Retention.Std()
 			if cmd.Flags().Changed("older-than") || age <= 0 {
-				if age, err = parseHumanDuration(olderThan); err != nil {
-					return fmt.Errorf("invalid --older-than %q: %w", olderThan, err)
+				if age, err = parseOlderThan(olderThan); err != nil {
+					return err
 				}
 			}
 			rows, err := flywheel.RetentionStatus(cmd.Context(), db.ex, age, rules)

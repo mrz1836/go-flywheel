@@ -782,8 +782,11 @@ flywheel nodes                        # STATE draining, then drained
 In code it is `RequestDrain`; over HTTP, `POST /v1/nodes/{node}/drain`. The node stops claiming within one
 heartbeat (`NodeConfig.RegistryInterval`) and reads `drained` when its last attempt returns. Only a node that
 sets `RegistryInterval` can be drained this way. `flywheel serve` registers no node: stop it with SIGTERM,
-which finishes the running jobs before the process exits. It waits for them without a limit, so a
-supervisor's own kill timeout decides what a long job gets.
+which finishes the running jobs before the process exits. It waits for them without a limit unless
+`runtime.drain_timeout` sets one, after which it cancels them; a second SIGTERM does so at once. A cancelled job
+retries, or is discarded if that was its last attempt. Set the limit below
+the supervisor's own kill timeout, because a killed `serve` can leave its commands running
+([Stopping `serve`](../cmd/flywheel/README.md#stopping-serve)).
 
 A drained node's scheduler keeps ticking, on the bad build, until the process stops. If the fault is in a
 declared schedule, stop the process rather than leave it drained.

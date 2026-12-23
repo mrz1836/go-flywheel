@@ -1,12 +1,17 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -120,12 +125,20 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		"http without url":          "schedules:\n  - slug: s\n    every: 1m\n    worker: http\n",
 		"shell without script":      "schedules:\n  - slug: s\n    every: 1m\n    worker: shell\n",
 		"python without source":     "schedules:\n  - slug: s\n    every: 1m\n    worker: python\n",
+		"shell with two sources":    "schedules:\n  - {slug: s, every: 1m, worker: shell, shell: {script: a.sh, inline: b}}\n",
+		"python with two sources":   "schedules:\n  - {slug: s, every: 1m, worker: python, python: {script: a.py, module: b}}\n",
 		"mage without targets":      "schedules:\n  - slug: s\n    every: 1m\n    worker: mage\n    mage: {dir: /x}\n",
 		"unknown worker":            "schedules:\n  - slug: s\n    every: 1m\n    worker: bogus\n    exec: {command: x}\n",
 		"both cron and every":       "schedules:\n  - slug: s\n    cron: \"* * * * *\"\n    every: 1m\n    worker: exec\n    exec: {command: x}\n",
 		"neither cron nor every":    "schedules:\n  - slug: s\n    worker: exec\n    exec: {command: x}\n",
 		"duplicate slug":            "schedules:\n  - {slug: dup, every: 1m, worker: exec, exec: {command: x}}\n  - {slug: dup, every: 1m, worker: exec, exec: {command: y}}\n",
 		"bad duration":              "runtime:\n  lease: not-a-duration\n",
+		"overflowing duration":      "runtime:\n  retention: 200000d\n",
+		"negative retention":        "runtime:\n  retention: -14d\n",
+		"negative drain timeout":    "runtime:\n  drain_timeout: -1s\n",
+		"negative default timeout":  "runtime:\n  default_timeout: -1s\n",
+		"timeout over the default":  "runtime:\n  default_timeout: 1m\nschedules:\n  - {slug: s, every: 1h, worker: http, http: {url: \"https://x.test\", timeout_seconds: 61}}\n",
+		"negative every":            "schedules:\n  - {slug: s, cron: \"* * * * *\", every: -5m, worker: exec, exec: {command: x}}\n",
 	}
 	for name, body := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -134,6 +147,123 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+// TestLoadConfigRefusesUnknownKeys proves a key the config does not define is
+// refused by name, at every level, instead of being dropped along with the
+// setting it was meant to make.
+func TestLoadConfigRefusesUnknownKeys(t *testing.T) {
+	t.Parallel()
+	for key, body := range map[string]string{
+		"runtimes":       "runtimes:\n  concurrency: 1\n",
+		"pollinterval":   "runtime:\n  pollinterval: 1s\n",
+		"evry":           "schedules:\n  - {slug: s, evry: 1m, cron: \"* * * * *\", worker: exec, exec: {command: x}}\n",
+		"timeout_second": "schedules:\n  - {slug: s, every: 1m, worker: exec, exec: {command: x, timeout_second: 30}}\n",
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Parallel()
+			_, err := LoadConfig(writeConfigFile(t, body))
+			require.ErrorContains(t, err, "field "+key+" not found")
+		})
+	}
+}
+
+// TestLoadConfigAllowsExtensionKeys proves a top-level key starting with x- is
+// allowed, to hold an anchor the rest of the file reuses, and only there: below
+// the top level it is an unknown key like any other, and what an anchor holds is
+// still checked where it is used.
+func TestLoadConfigAllowsExtensionKeys(t *testing.T) {
+	t.Parallel()
+	const uses = "schedules:\n  - {slug: s, every: 1m, worker: exec, exec: {<<: *base, command: x}}\n"
+	cfg, err := LoadConfig(writeConfigFile(t, "x-base: &base {env: {A: \"1\"}, timeout_seconds: 30}\n"+uses))
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"A": "1"}, cfg.Schedules[0].Exec.Env)
+	assert.Equal(t, 30, cfg.Schedules[0].Exec.TimeoutSeconds)
+
+	for key, body := range map[string]string{
+		"x-nested":       "runtime:\n  x-nested: 1\n",
+		"xbase":          "xbase: {a: 1}\n",
+		"timeout_second": "x-base: &base {timeout_second: 30}\n" + uses,
+	} {
+		_, err := LoadConfig(writeConfigFile(t, body))
+		require.ErrorContains(t, err, "field "+key+" not found")
+	}
+}
+
+// TestLoadConfigAcceptsAnEmptyFile proves a file with nothing in it, or nothing
+// but comments, runs on the defaults.
+func TestLoadConfigAcceptsAnEmptyFile(t *testing.T) {
+	t.Parallel()
+	for name, body := range map[string]string{"empty": "", "comments": "# nothing yet\n", "document marker": "---\n"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := LoadConfig(writeConfigFile(t, body))
+			require.NoError(t, err)
+			assert.Equal(t, []string{"default", "periodic"}, cfg.Runtime.Queues)
+		})
+	}
+}
+
+// commentedSetting is a setting flywheel.example.yaml shows commented out, in
+// its db and runtime sections.
+var commentedSetting = regexp.MustCompile(`(?m)^  # ([a-z_]+: )`)
+
+// TestDocumentedConfigsLoad proves every config the repository shows loads: the
+// example file as it ships and with its commented settings turned on, and each
+// yaml block of the documentation.
+func TestDocumentedConfigsLoad(t *testing.T) {
+	t.Parallel()
+	example := mustRead(t, "flywheel.example.yaml")
+	all := commentedSetting.ReplaceAllString(example, "  $1")
+	require.NotEqual(t, example, all)
+	configs := map[string]string{
+		"example":                       example,
+		"example, every setting on":     all,
+		"examples/local-tasks's config": "db: {sqlite: local-tasks.db}\n",
+	}
+	docs, err := filepath.Glob("../../docs/*.md")
+	require.NoError(t, err)
+	blocks := 0
+	for _, path := range append(docs, "README.md", "../../README.md") {
+		for i, block := range strings.Split(mustRead(t, path), "```yaml\n")[1:] {
+			body, _, closed := strings.Cut(block, "```")
+			require.True(t, closed, path)
+			if strings.HasPrefix(body, "  - slug:") { // one entry of the list
+				body = "schedules:\n" + body
+			}
+			configs[fmt.Sprintf("%s, block %d", path, i+1)] = body
+			blocks++
+		}
+	}
+	require.GreaterOrEqual(t, blocks, 8, "the documentation's yaml blocks are found")
+	for name, body := range configs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := LoadConfig(writeConfigFile(t, body))
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestExplicitConfigMustExist proves --config refuses a path with no file, or an
+// empty one, while a missing file at the default path still runs on the
+// defaults.
+func TestExplicitConfigMustExist(t *testing.T) {
+	dir := t.TempDir() // not parallel: it moves the working directory and HOME
+	t.Chdir(dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	for _, path := range []string{filepath.Join(dir, "typo.yaml"), ""} {
+		_, err := runRoot(t.Context(), "--config", path, "doctor")
+		require.ErrorContains(t, err, "--config", "%q", path)
+		require.ErrorIs(t, err, os.ErrNotExist, "%q", path)
+	}
+	_, err := runRoot(t.Context(), "--config", defaultConfigPath(), "doctor")
+	require.ErrorContains(t, err, "--config", "the default path, given explicitly, must exist too")
+
+	out, err := runRoot(t.Context(), "doctor")
+	require.NoError(t, err)
+	assert.Contains(t, out, defaultConfigPath())
 }
 
 func TestLoadConfigPostgresAllowsHigherConcurrency(t *testing.T) {
@@ -165,10 +295,51 @@ func TestLoadConfigDefaultsLeaveMetricsDisabled(t *testing.T) {
 	assert.Zero(t, cfg.Runtime.HealthSampleInterval.Std(), "heartbeat is off by default")
 }
 
+// TestDefaultTimeoutReachesEveryRunner proves runtime.default_timeout is the
+// DefaultTimeout of each runner serve builds, and that unset it is none, so a
+// command that sets no timeout still runs as long as it needs.
+func TestDefaultTimeoutReachesEveryRunner(t *testing.T) {
+	t.Parallel()
+	for body, want := range map[string]time.Duration{
+		"runtime:\n  runner_per_queue: true\n": 0,
+		"runtime:\n  runner_per_queue: true\n  default_timeout: 15m\nschedules:\n" +
+			"  - {slug: s, every: 1h, worker: exec, exec: {command: x, timeout_seconds: 900}}\n": 15 * time.Minute,
+	} {
+		cfg, err := LoadConfig(writeConfigFile(t, body))
+		require.NoError(t, err)
+		db := flywheeltest.NewDB(t)
+		runners := serveRunnerConfigs(cfg, db, flywheel.NewSQLiteDriver(db), newLogger(cfg), nil)
+		require.Len(t, runners, 2)
+		for _, r := range runners {
+			assert.Equal(t, want, r.DefaultTimeout)
+		}
+	}
+}
+
+// TestParseHumanDurationRefusesOverflow proves a number of days or weeks a
+// duration cannot hold is refused, up to the exact limit, instead of wrapping
+// to an unrelated value.
+func TestParseHumanDurationRefusesOverflow(t *testing.T) {
+	t.Parallel()
+	for s, want := range map[string]time.Duration{
+		"106751d":  106751 * 24 * time.Hour,
+		"-106751d": -106751 * 24 * time.Hour,
+		"15250w":   15250 * 7 * 24 * time.Hour,
+	} {
+		got, err := parseHumanDuration(s)
+		require.NoError(t, err, s)
+		assert.Equal(t, want, got, s)
+	}
+	for _, s := range []string{"106752d", "-106752d", "15251w", "213504d", "9223372036854775807w", "99999999999999999999d"} {
+		_, err := parseHumanDuration(s)
+		require.ErrorContains(t, err, "out of range", s)
+	}
+}
+
 // FuzzParseHumanDuration exercises the custom day/week duration parser on
 // arbitrary input. It must never panic; the d/w branch must accept any integer
-// prefix and compute days*unit; and every other input must behave exactly like
-// time.ParseDuration (same value, same error decision).
+// prefix whose duration fits and compute days*unit; and every other input must
+// behave exactly like time.ParseDuration (same value, same error decision).
 func FuzzParseHumanDuration(f *testing.F) {
 	f.Add("30s")
 	f.Add("24h")
@@ -178,6 +349,7 @@ func FuzzParseHumanDuration(f *testing.F) {
 	f.Add("not-a-duration")
 	f.Add("-5m")
 	f.Add("1.5h30m")
+	f.Add("200000d")
 
 	f.Fuzz(func(t *testing.T, s string) {
 		got, err := parseHumanDuration(s)
@@ -186,11 +358,15 @@ func FuzzParseHumanDuration(f *testing.F) {
 		if n := len(s); n >= 2 {
 			if unit := s[n-1]; unit == 'd' || unit == 'w' {
 				if days, aerr := strconv.Atoi(s[:n-1]); aerr == nil {
-					require.NoError(t, err, "an integer %c-suffixed duration must parse", unit)
 					per := 24 * time.Hour
 					if unit == 'w' {
 						per = 7 * 24 * time.Hour
 					}
+					if product := time.Duration(days) * per; product/per != time.Duration(days) {
+						require.Error(t, err, "a duration that overflows must be rejected")
+						return
+					}
+					require.NoError(t, err, "an integer %c-suffixed duration must parse", unit)
 					require.Equal(t, time.Duration(days)*per, got, "d/w duration must be days*unit")
 					return
 				}

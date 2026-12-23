@@ -126,7 +126,7 @@ flywheel serve                        # run the runtime until Ctrl+C
 | `flywheel limits set <resource>` | Override a shared limiter's budget without a deploy: `--max-concurrent`, `--rate`, and `--burst`, each a positive integer or `none` to clear, at least one; a flag left out keeps its override (`--reason`, recorded in its history). The override binds each limiter's next acquire, in every process sharing the database, and revokes no permit already held. The resource must be one `flywheel limits` lists |
 | `flywheel nodes` | List the nodes a host's processes registered (`RegistryInterval`), those that have not stopped first, newest first: each node's id, host, version, start, last heartbeat, state (`live`, `stale`, `draining`, `drained`, or `stopped`, followed by `,leader` for the node whose scheduler leads), and runners, each as its queues and its jobs in flight of its slots (`--stopped-since 24h` also lists those that stopped within that long; `--json`). The CLI registers no node of its own |
 | `flywheel nodes drain <id>` | Ask a node to stop taking work: within one heartbeat it stops its runners' claims and reports `draining`, then `drained` once its jobs in flight finish, and keeps running until it is stopped (`--reason`, recorded in its history). A stopped or unknown node is refused (`flywheel: node not found`) |
-| `flywheel prune` | Delete finished jobs, with their runs and captured log lines, older than a cutoff, holding for the stats rollup when it is on (`--older-than 14d --ignore-stats-rollup`). `--rule kind=<kind>,state=<state>,keep=<duration>` (repeatable; `keep` and a kind or a state required) keeps the finished jobs a rule matches for its own age instead, the most specific matching rule deciding — kind and state, then kind, then state — and the report lists the rules it applied; a malformed rule is refused before anything is deleted |
+| `flywheel prune` | Delete finished jobs, with their runs and captured log lines, older than a cutoff, holding for the stats rollup when it is on (`--older-than 14d --ignore-stats-rollup`). `--rule kind=<kind>,state=<state>,keep=<duration>` (repeatable; `keep` and a kind or a state required) keeps the finished jobs a rule matches for its own age instead, the most specific matching rule deciding — kind and state, then kind, then state — and the report lists the rules it applied; a malformed rule, or an age that is not positive, is refused before anything is deleted |
 | `flywheel retention` | Show what retention keeps and what is due, without deleting anything: one row per `--rule` (as `prune` takes them), in the order given, then the default's, each with the kind and state it matches (`-` for any), how long it keeps them, the cutoff a prune would use now (held for the stats rollup once it has counted any hour), the oldest finished job it keeps, and how many jobs are due (`10000+` past ten thousand). Each job counts once, under the rule that decides it. The default age is `--older-than`, else the config's `runtime.retention`, else 14 days (`--json`) |
 | `flywheel status` | Show queue health, the scheduler's leader, schedules, and recent failures (`--json --watch`) |
 | `flywheel stats` | Outcomes, jobs enqueued, success rate, duration percentiles, and queue wait, per kind, per queue, or per kind and queue (`--since 24h --kind --queue --by queue --json`) |
@@ -138,7 +138,11 @@ flywheel serve                        # run the runtime until Ctrl+C
 | `flywheel schema diff` | Print, as SQL, the `CREATE TABLE` and `ALTER TABLE … ADD COLUMN` statements that bring the configured database's tables to the first schema file, without running them, or `nothing to add`: the route onto the schema files for a database your own migration tool built before they existed. Fails, naming every column, on a difference no statement fixes |
 
 All commands take `--config <path>` (default `./flywheel.yaml`, else
-`$XDG_CONFIG_HOME/flywheel/flywheel.yaml`).
+`$XDG_CONFIG_HOME/flywheel/flywheel.yaml`). With no file at the default path they
+run on the defaults, but a `--config` that names no file is an error. So is a key
+the config does not define: a misspelled setting stops the command and is named,
+instead of being ignored. A top-level key starting with `x-` is allowed, to hold a
+YAML anchor that several schedules share.
 
 `serve`, `doctor` and `migrate` migrate the database, so point them only at a database the runtime installs
 itself. If your own migration tool owns the schema, vendor the files with `flywheel schema export` and apply
@@ -173,8 +177,40 @@ Choose the worker that matches what you run locally:
 | `exec` | any binary or command | `command` (required), `args` |
 | `http` | an HTTP request | `url` (required), `method`, `success_status` |
 
-The command workers (`shell`, `python`, `mage`, `exec`) also accept `env`, `dir`,
-and `timeout_seconds`, and inherit the host env named in `runtime.env_allowlist`.
+Every worker accepts `timeout_seconds`. The command workers (`shell`, `python`,
+`mage`, `exec`) also accept `env` and `dir`, and inherit the host env named in `runtime.env_allowlist`.
+
+`runtime.default_timeout` bounds every attempt of a job that was enqueued with no
+timeout of its own, whatever its worker. It runs around `timeout_seconds`, so the
+shorter of the two ends the attempt, and a schedule whose `timeout_seconds` is
+longer than it is refused rather than cut short. Unset, a command with no
+`timeout_seconds` runs as long as it needs, and an `http` request gets five
+minutes; a longer `timeout_seconds` on the request is honored:
+
+```yaml
+runtime:
+  default_timeout: 1h            # unset = none
+```
+
+On macOS and Linux each command runs in a process group of its own. When it runs
+past its timeout, is cancelled, or exits non-zero, everything still in that group
+is killed, so it doesn't run on beside the retry; on Windows a timeout kills only
+the command itself. A command that exits 0 succeeds even when it
+left a process in the background. That process keeps running, but five seconds
+later it loses the command's output, so redirect its output if it is meant to
+stay up.
+
+A process that moves to a session of its own leaves the group, so it survives the
+kill. The command itself cannot do that, because it leads the group: Python's
+`os.setsid()` raises `PermissionError`, and `setsid cmd` forks and exits 0 at
+once, which records a success while `cmd` still runs. Use `setsid --wait cmd`, or
+start the child in its own session (`subprocess.Popen(..., start_new_session=True)`).
+
+A job no retry can fix is discarded on its first attempt: its command is missing
+or not executable, or its fields are invalid, such as `script` and `inline` both
+set (`serve` refuses a schedule like that at startup). A missing `dir` is retried.
+
+A `schedules:` list looks like this:
 
 ```yaml
 schedules:
@@ -261,6 +297,8 @@ the backlog. On SQLite, which has a single writer, it runs one runner over all
 of them. `runtime.runner_per_queue` overrides either:
 
 ```yaml
+db:
+  postgres: postgres://flywheel:flywheel@localhost:5432/flywheel
 runtime:
   queues: [default, periodic]
   concurrency: 4                 # per runner
@@ -366,6 +404,35 @@ first time a running job crosses its kind's slow line. Without the rollup,
 `flywheel stats` reads raw runs and refuses windows longer than 7 days.
 `flywheel doctor` reports how far the rollup trails now.
 
+## Stopping `serve`
+
+On the first SIGINT or SIGTERM (Ctrl+C, or a supervisor's stop) `serve` starts no
+new job and waits for the running ones, logging that it does. Ctrl+C doesn't
+reach a running command, which has a process group of its own. The wait ends in
+one of three ways:
+
+- the jobs finish;
+- `runtime.drain_timeout` (or `serve --drain-timeout`, which overrides it) passes;
+- a second SIGINT or SIGTERM arrives.
+
+In the last two `serve` cancels the jobs still running, which kills their
+commands, records each as a failed attempt, and exits, within ten seconds at
+most. A cancelled job retries on its usual backoff, but one on its last attempt is
+discarded:
+
+```yaml
+runtime:
+  drain_timeout: 15s             # unset = wait for the running jobs, however long
+```
+
+Under a supervisor that kills a slow stop, always set it, and keep it more than
+ten seconds below the supervisor's limit (launchd's `ExitTimeOut`, systemd's
+`TimeoutStopSec`, a container's stop grace period). **A `serve` that is itself
+killed with SIGKILL, or crashes, can leave its commands running**, and once their
+leases expire their retries run beside them. launchd does not clean them up;
+systemd does with its default `KillMode=control-group`, as does a container that
+stops with `serve`.
+
 ## Run as a background daemon (macOS, launchd)
 
 A per-user LaunchAgent template lives in [`dist/com.mrz1836.flywheel.plist`](dist/com.mrz1836.flywheel.plist):
@@ -376,8 +443,9 @@ cp dist/com.mrz1836.flywheel.plist ~/Library/LaunchAgents/
 launchctl load ~/Library/LaunchAgents/com.mrz1836.flywheel.plist
 ```
 
-`serve` traps SIGTERM (launchctl's stop signal) and drains within `ExitTimeOut`;
-`KeepAlive` restarts it on crash.
+`serve` traps SIGTERM (launchctl's stop signal). The template gives it
+`--drain-timeout 15s` and an `ExitTimeOut` of 30 seconds, so it has stopped by
+itself before launchd kills it; `KeepAlive` restarts it on crash.
 
 ## SQLite hardening
 

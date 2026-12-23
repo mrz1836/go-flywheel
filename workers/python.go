@@ -115,7 +115,7 @@ func (a PythonArgs) invocation(resolve func(string) string) (execInvocation, err
 	var head []string
 	switch {
 	case nonEmptyCount(a.Script, a.Module, a.Inline) != 1:
-		return execInvocation{}, errors.New("python: set exactly one of script, module, or inline")
+		return execInvocation{}, flywheel.Permanent(errors.New("python: set exactly one of script, module, or inline"))
 	case a.Script != "":
 		head = []string{a.Script}
 	case a.Module != "":

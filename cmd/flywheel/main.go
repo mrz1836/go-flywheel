@@ -65,6 +65,8 @@ func newRootCmd() *cobra.Command {
 		Short:         "Durable local job runtime: a cron replacement and queue operator CLI",
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		// Attach, below, runs it before its own hook.
+		PersistentPreRunE: checkConfigFlag,
 	}
 	root.PersistentFlags().StringVar(&configPath, "config", defaultConfigPath(), "path to flywheel.yaml")
 	root.AddCommand(

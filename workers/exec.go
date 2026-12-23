@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"slices"
@@ -21,7 +22,9 @@ const ExecKind = "exec"
 // schedule entry's args template or an Enqueue payload provides these fields.
 type ExecArgs struct {
 	// Command is the binary or script to run. An absolute path is recommended;
-	// a bare name is resolved against the worker's PATH (see ExecWorker env).
+	// a bare name is resolved against the worker's PATH (see ExecWorker env). On
+	// Unix it leads a process group, so it cannot call setsid itself (see
+	// ExecWorker).
 	Command string `json:"command"`
 	// Args are the command's arguments.
 	Args []string `json:"args,omitempty"`
@@ -32,8 +35,9 @@ type ExecArgs struct {
 	Dir string `json:"dir,omitempty"`
 	// Stdin, when non-empty, is written to the command's standard input.
 	Stdin string `json:"stdin,omitempty"`
-	// TimeoutSeconds, when > 0, bounds the command's run time; the worker kills it
-	// and the attempt records a timeout outcome.
+	// TimeoutSeconds, when > 0, bounds the command's run time; the worker kills it,
+	// with its process group (see ExecWorker), and the attempt records a timeout
+	// outcome.
 	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
 
@@ -54,6 +58,24 @@ type ExecOutput struct {
 // retryable error so flywheel's backoff ladder applies. It is the drop-in,
 // zero-Go replacement for a crontab line — strictly better than cron because each
 // run is retried, recorded, and overlap-protected by the lease.
+//
+// On Unix the command runs in a process group of its own, and an attempt that
+// fails, whether it times out, is cancelled, or exits non-zero, kills the whole
+// group, so no process left in it runs on beside the retry. A process that moved
+// to a group or a session of its own is out of reach and runs on, which is what
+// one meant to survive a failure needs. Elsewhere a timeout or a cancellation
+// kills the command alone.
+//
+// A process that leads a group cannot start a session, so a command that calls
+// setsid itself fails: Python's os.setsid raises PermissionError. The setsid
+// program forks instead and exits 0 at once, which records a success while its
+// command still runs: use setsid --wait. A command that needs a session for a
+// child starts the child in one, as Python's start_new_session=True does.
+//
+// A command that exits 0 succeeds, even when it left a process running in the
+// background. That process is left alone, but the attempt waits at most five
+// seconds for it to let go of the command's output, and what it writes there
+// afterwards fails and is not recorded: redirect a background process's output.
 type ExecWorker struct {
 	// EnvAllowlist names the host environment variables passed through to the
 	// child. A nil slice uses a small safe default (PATH, HOME, SHELL, LANG,
@@ -76,14 +98,15 @@ func (ExecWorker) Kind() string { return ExecKind }
 func (w ExecWorker) Work(ctx context.Context, job *flywheel.Job[ExecArgs]) (flywheel.Result, error) {
 	a := job.Args
 	if a.Command == "" {
-		return flywheel.Result{}, errors.New("exec: command is required")
+		return flywheel.Result{}, flywheel.Permanent(errors.New("exec: command is required"))
 	}
 	out, err := runProcess(ctx, execInvocation(a), w.EnvAllowlist, w.MaxOutputBytes)
 	return flywheel.Result{Output: out}, err
 }
 
-// Classify makes an unresolvable command (not found / not executable) and any
-// configured PermanentExitCodes permanent; every other failure stays transient
+// Classify makes an unresolvable command (not found / not executable, whether
+// given as a name or a path), missing args, and any configured
+// PermanentExitCodes permanent; every other failure stays transient
 // and retries. It satisfies flywheel's optional Classifier interface.
 func (w ExecWorker) Classify(err error) flywheel.ErrorClass {
 	return classify(err, w.PermanentExitCodes)
@@ -103,12 +126,17 @@ type execInvocation struct {
 	TimeoutSeconds int
 }
 
+// processWaitDelay is how long an attempt waits, once its command has exited or
+// been killed, for the processes that still hold the command's output to let go.
+const processWaitDelay = 5 * time.Second
+
 // runProcess executes inv and captures its outcome. It bounds the run with
 // TimeoutSeconds (when > 0), captures capped stdout/stderr and the exit code into
-// an ExecOutput, and shapes failures the way the Runner expects: a fired deadline
-// becomes the context error (classified as a timeout), a non-zero exit becomes an
-// *execExitError carrying the code, and a start failure (e.g. command not found)
-// is wrapped so classify can mark it permanent. allow is the host-env allowlist
+// an ExecOutput, and shapes failures the way the Runner expects: a context that
+// ended becomes the context error (a deadline is classified as a timeout), a
+// non-zero exit becomes an *execExitError carrying the code, and a start failure
+// (e.g. command not found) is wrapped so classify can mark it permanent. Every
+// failure kills the command's process group. allow is the host-env allowlist
 // (nil uses the safe default, empty passes nothing); maxOut caps each captured
 // stream (<= 0 uses the 64 KiB default). The ExecOutput is always returned — even
 // on error — so the audit trail records what the command produced.
@@ -132,9 +160,15 @@ func runProcess(ctx context.Context, inv execInvocation, allow []string, maxOut 
 	}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	isolateProcess(cmd)
+	cmd.Cancel = func() error { return killProcess(cmd) }
+	cmd.WaitDelay = processWaitDelay
 
 	start := time.Now()
-	runErr := cmd.Run()
+	runErr := checkDir(inv.Dir)
+	if runErr == nil {
+		runErr = cmd.Run()
+	}
 	out := ExecOutput{
 		Stdout:     stdout.String(),
 		Stderr:     stderr.String(),
@@ -143,13 +177,27 @@ func runProcess(ctx context.Context, inv execInvocation, allow []string, maxOut 
 	if cmd.ProcessState != nil {
 		out.ExitCode = cmd.ProcessState.ExitCode()
 	}
-	if runErr == nil {
+	if runErr == nil || errors.Is(runErr, exec.ErrWaitDelay) {
+		// ErrWaitDelay means the command exited 0 and something it left running
+		// still held its output. The exit code is the command's verdict, and a
+		// retry would start that process again beside itself.
 		return out, nil
 	}
+	// The attempt failed, so a retry may follow: kill what the command left
+	// running, which would otherwise run on beside it. After a timeout or a
+	// cancellation the group is usually dead already, but the command can have
+	// exited by itself just before the kill.
+	if cmd.Process != nil {
+		_ = killProcess(cmd)
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		// The deadline/cancel fired and killed the process; surface the ctx error
-		// so the Runner classifies it as a timeout.
-		return out, fmt.Errorf("exec %q timed out: %w", inv.Command, ctxErr)
+		// The context ended the run; surface its error, so the Runner classifies a
+		// deadline as a timeout.
+		verb := "cancelled"
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			verb = "timed out"
+		}
+		return out, fmt.Errorf("exec %q %s: %w", inv.Command, verb, ctxErr)
 	}
 	if _, ok := errors.AsType[*exec.ExitError](runErr); ok {
 		return out, &execExitError{command: inv.Command, code: out.ExitCode}
@@ -157,12 +205,31 @@ func runProcess(ctx context.Context, inv execInvocation, allow []string, maxOut 
 	return out, fmt.Errorf("exec %q failed to start: %w", inv.Command, runErr)
 }
 
-// classify maps a runProcess error to a flywheel.ErrorClass: an unresolvable
-// command (not found / not executable) and any exit code listed in permanent are
-// permanent failures (no retry); every other failure stays transient and retries.
-// The exec, shell, python, and mage workers share it via their Classify method.
+// checkDir reports whether a command can start in dir (empty is the daemon's
+// own). A start that fails on its directory reports the command's path, so
+// without this check a missing directory reads as a missing command. Resolving
+// "." inside dir also needs the permission that entering it does.
+func checkDir(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	if _, err := os.Stat(dir + string(os.PathSeparator) + "."); err != nil {
+		cause := err
+		if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+			cause = pathErr.Err
+		}
+		return &fs.PathError{Op: "chdir", Path: dir, Err: cause}
+	}
+	return nil
+}
+
+// classify maps an error from a command worker to a flywheel.ErrorClass: args no
+// retry can fix (flywheel.Permanent), a command that cannot be run, and any exit
+// code listed in permanent are permanent failures (no retry); every other failure
+// stays transient and retries. The exec, shell, python, and mage workers share it
+// via their Classify method.
 func classify(err error, permanent []int) flywheel.ErrorClass {
-	if _, ok := errors.AsType[*exec.Error](err); ok {
+	if _, ok := errors.AsType[*flywheel.PermanentError](err); ok || isUnrunnable(err) {
 		return flywheel.ErrorPermanent
 	}
 	var exitErr *execExitError
@@ -170,6 +237,20 @@ func classify(err error, permanent []int) flywheel.ErrorClass {
 		return flywheel.ErrorPermanent
 	}
 	return flywheel.ErrorTransient
+}
+
+// isUnrunnable reports whether err is a command that does not exist or may not be
+// executed: an *exec.Error for a bare name looked up on PATH, and a fork/exec
+// *fs.PathError for one given as a path. checkDir reports a bad working directory
+// under another Op, so it is not taken for a missing command here; it can come
+// back, as an unmounted volume does.
+func isUnrunnable(err error) bool {
+	if _, ok := errors.AsType[*exec.Error](err); ok {
+		return true
+	}
+	pathErr, ok := errors.AsType[*fs.PathError](err)
+	return ok && pathErr.Op == "fork/exec" &&
+		(errors.Is(pathErr.Err, fs.ErrNotExist) || errors.Is(pathErr.Err, fs.ErrPermission))
 }
 
 // buildEnv assembles a child environment from the allowlisted host variables plus
