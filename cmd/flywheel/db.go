@@ -16,7 +16,7 @@ import (
 )
 
 // database is an open database: the executor the commands hand the library,
-// the driver its runner claims through, the dialect, and how to close the pool
+// the driver its runners claim through, the dialect, and how to close the pool
 // under them.
 type database struct {
 	ex      flywheel.Executor
@@ -33,7 +33,9 @@ type database struct {
 func openDB(cfg *Config) (*database, error) {
 	ctx := context.Background()
 	if cfg.DB.Postgres != "" {
-		poolCfg, err := postgresPoolConfig(cfg.DB.Postgres, cfg.Runtime.Concurrency)
+		poolCfg, err := postgresPoolConfig(
+			cfg.DB.Postgres, len(cfg.Runtime.runnerQueues(flywheel.DialectPostgres)), cfg.Runtime.Concurrency,
+		)
 		if err != nil {
 			return nil, fmt.Errorf("open postgres: %w", err)
 		}
@@ -76,16 +78,19 @@ func openDB(cfg *Config) (*database, error) {
 }
 
 // postgresPoolConfig parses dsn into the pool serve runs on. The pool holds at
-// least one connection per worker, plus one for the claim loop and one for the
-// scheduler, so no worker queues for a connection; pgx's default, or a
-// pool_max_conns the DSN sets, is kept when it is larger. pgx caches each
-// statement's plan per connection, as it does by default.
-func postgresPoolConfig(dsn string, concurrency int) (*pgxpool.Config, error) {
+// least one connection per worker and one for the claim loop of each of
+// runners, plus one for the scheduler, so no worker queues for a connection;
+// pgx's default, or a pool_max_conns the DSN sets, is kept when it is larger.
+// pgx caches each statement's plan per connection, as it does by default.
+func postgresPoolConfig(dsn string, runners, concurrency int) (*pgxpool.Config, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("parse dsn: %w", err)
 	}
-	cfg.MaxConns = max(cfg.MaxConns, int32(min(concurrency+2, math.MaxInt32))) //nolint:gosec // min bounds it to an int32
+	// Bounding each factor first keeps the product inside an int64.
+	perRunner := int64(min(concurrency, math.MaxInt32-1)) + 1
+	floor := int64(min(runners, math.MaxInt32))*perRunner + 1
+	cfg.MaxConns = max(cfg.MaxConns, int32(min(floor, math.MaxInt32))) //nolint:gosec // min bounds it to an int32
 	return cfg, nil
 }
 

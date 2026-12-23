@@ -466,8 +466,8 @@ GORM's, whether or not `TranslateError` is on. A unique violation is PostgreSQL'
 `flywheel` takes the same flags and the same config file.
 
 - **On PostgreSQL** it opens a pgx pool (`pgxpool`) instead of a `database/sql` pool. The pool holds at
-  least one connection per worker, plus one for the claim loop and one for the scheduler
-  (`runtime.concurrency + 2`); pgx's default, or a `pool_max_conns` in the DSN, wins when it is larger.
+  least one connection per worker and one per runner for its claim loop, plus one for the scheduler
+  (`runners × (runtime.concurrency + 1) + 1`, with one runner per queue by default); pgx's default, or a `pool_max_conns` in the DSN, wins when it is larger.
 - **On SQLite** it opens the same file with the same driver (`github.com/glebarez/go-sqlite`) and the same
   DSN: WAL, a five-second busy timeout, `NORMAL` sync, foreign keys, `_txlock=immediate`, and one
   connection.

@@ -226,9 +226,10 @@ func runWorkerProcess(ctx context.Context, db flywheel.Executor, logger *slog.Lo
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
-			DB:            db,
-			Driver:        driver,
-			Registry:      newRegistry(),
+			DB:       db,
+			Driver:   driver,
+			Registry: newRegistry(),
+			// One runner over both queues: SQLite has one writer; on Postgres, run one per queue.
 			Queues:        []string{"default", "periodic"},
 			ExecutorClass: classWorker,
 			Concurrency:   1, // SQLite serializes writers; Postgres runs this higher

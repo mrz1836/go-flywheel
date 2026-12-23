@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -54,9 +55,33 @@ func TestIsSQLite(t *testing.T) {
 	assert.False(t, isSQLite(&Config{DB: DBConfig{Postgres: "postgres://x"}}), "a postgres dsn is not sqlite")
 }
 
+// TestPostgresPoolConfigSizesForEveryRunner proves the pool counts every
+// runner serve builds: each holds a connection per worker and one for its claim
+// loop, and the scheduler holds one more, however large the settings are.
+func TestPostgresPoolConfigSizesForEveryRunner(t *testing.T) {
+	t.Parallel()
+	const dsn = "postgres://flywheel@localhost:5432/flywheel?sslmode=disable&pool_max_conns=1"
+	for name, tt := range map[string]struct {
+		runners, concurrency int
+		want                 int32
+	}{
+		"one runner":                    {1, 8, 10},
+		"three runners":                 {3, 8, 28},
+		"past what a pool can count":    {3, math.MaxInt32, math.MaxInt32},
+		"past what an integer can hold": {3, math.MaxInt, math.MaxInt32},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := postgresPoolConfig(dsn, tt.runners, tt.concurrency)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.MaxConns)
+		})
+	}
+}
+
 // TestPostgresPoolConfigSizesForTheDaemon proves the PostgreSQL pool never
-// makes serve's workers queue for a connection: it holds at least one per
-// worker plus the claim loop and the scheduler, keeps pgx's default when that
+// makes serve's workers queue for a connection: with one runner it holds at
+// least one per worker plus the claim loop and the scheduler, keeps pgx's default when that
 // is larger, keeps a size the DSN sets when that is larger, and refuses a DSN
 // pgx cannot parse.
 func TestPostgresPoolConfigSizesForTheDaemon(t *testing.T) {
@@ -68,28 +93,28 @@ func TestPostgresPoolConfigSizesForTheDaemon(t *testing.T) {
 	t.Run("the floor is the concurrency plus the claim loop and the scheduler", func(t *testing.T) {
 		t.Parallel()
 		concurrency := int(defaults.MaxConns) + 6
-		cfg, err := postgresPoolConfig(dsn, concurrency)
+		cfg, err := postgresPoolConfig(dsn, 1, concurrency)
 		require.NoError(t, err)
 		assert.Equal(t, int32(concurrency+2), cfg.MaxConns)
 	})
 
 	t.Run("a larger pgx default is kept", func(t *testing.T) {
 		t.Parallel()
-		cfg, err := postgresPoolConfig(dsn, 1)
+		cfg, err := postgresPoolConfig(dsn, 1, 1)
 		require.NoError(t, err)
 		assert.Equal(t, max(defaults.MaxConns, 3), cfg.MaxConns)
 	})
 
 	t.Run("a larger size the DSN sets is kept", func(t *testing.T) {
 		t.Parallel()
-		cfg, err := postgresPoolConfig(dsn+"&pool_max_conns=40", 4)
+		cfg, err := postgresPoolConfig(dsn+"&pool_max_conns=40", 1, 4)
 		require.NoError(t, err)
 		assert.Equal(t, int32(40), cfg.MaxConns)
 	})
 
 	t.Run("a malformed DSN is refused", func(t *testing.T) {
 		t.Parallel()
-		_, err := postgresPoolConfig("://bad", 1)
+		_, err := postgresPoolConfig("://bad", 1, 1)
 		require.Error(t, err)
 	})
 }

@@ -117,7 +117,8 @@ func runDoctor(
 		_, _ = fmt.Fprintf(out, "  sqlite:       WAL, busy_timeout=5000ms, single writer\n")
 	}
 	_, _ = fmt.Fprintf(out, "  queues:       %v\n", cfg.Runtime.Queues)
-	_, _ = fmt.Fprintf(out, "  concurrency:  %d\n", cfg.Runtime.Concurrency)
+	_, _ = fmt.Fprintf(out, "  runners:      %s\n", cfg.Runtime.describeRunners(dialectOfExecutor(db)))
+	_, _ = fmt.Fprintf(out, "  concurrency:  %d per runner\n", cfg.Runtime.Concurrency)
 	_, _ = fmt.Fprintf(out, "  lease:        %s\n", cfg.Runtime.Lease.Std())
 	_, _ = fmt.Fprintf(out, "  poll:         %s\n", cfg.Runtime.PollInterval.Std())
 	_, _ = fmt.Fprintf(out, "  stats_rollup: %s\n", describeRollupSetting(cfg.Runtime.statsRollupInterval()))

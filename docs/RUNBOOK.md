@@ -81,8 +81,9 @@ database is loaded. Adding workers here makes it *worse*. The lever is to reduce
 - Split one runner over many queues into one runner per queue. A claim that names more than one queue
   cannot use an ordered index scan: it scans and sorts every ready job in its queues, about half a second at a
   million, while a single-queue claim is an index probe of a fraction of a millisecond at any depth
-  ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)). That includes a
-  runner over `default` and `periodic`, the CLI's default, once `default` is deep. A cap that has to hold across
+  ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)). `flywheel serve`
+  runs one runner per queue on PostgreSQL; check that `runtime.runner_per_queue` is not `false`
+  (`flywheel doctor` prints the layout). A cap that has to hold across
   the split runners is a shared `DBLimiter` under one `Resource`, not `SetQueueConcurrency`, which caps each
   runner.
 - Check `flywheel_sweep_duration_seconds` and any other database load in the same window — a rising

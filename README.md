@@ -1885,8 +1885,8 @@ runners live in one process). This is the concrete answer to **queue-per-destina
 limiting requires per-destination queues, the same conclusion the claim path reaches from the other
 direction. A runner's claim over one queue walks the claim index in order and stops at its batch, while a claim
 over several queues scans and sorts every ready job they hold: 0.2 to 1 ms against about half a second at a million
-ready jobs, whether the runner names 2 queues or 50. So a queue is best served by its own runner, the two-queue
-`default` and `periodic` runner of the CLI's defaults and the examples included, once either queue holds a backlog
+ready jobs, whether the runner names 2 queues or 50. So on PostgreSQL a queue is best served by its own runner,
+which is how `flywheel serve` runs there ([`runtime.runner_per_queue`](cmd/flywheel/README.md#runners-and-queues))
 ([BENCHMARKS](docs/BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)).
 
 **Work that spawns work runs ungated, or on a distinct resource.** A coordinator whose only job is to
@@ -2009,14 +2009,20 @@ func newRegistry() *flywheel.Registry {
 **The long-running process** runs a `Node` on its class, and owns the scheduler:
 
 ```go
-// One driver, shared by the runner and the scheduler.
+// One driver, shared by the runners and the scheduler.
 driver := flywheel.NewPostgresDriver(db)
 
-node, _ := flywheel.NewNode(flywheel.NodeConfig{
-    Runners: []flywheel.RunnerConfig{{
+// A runner per queue: each claim stays an index probe, and a busy queue holds
+// back no other.
+runner := func(queue string) flywheel.RunnerConfig {
+    return flywheel.RunnerConfig{
         DB: db, Driver: driver, Registry: newRegistry(),
-        Queues: []string{"default", "periodic"}, ExecutorClass: "worker", Concurrency: 4,
-    }},
+        Queues: []string{queue}, ExecutorClass: "worker", Concurrency: 4,
+    }
+}
+
+node, _ := flywheel.NewNode(flywheel.NodeConfig{
+    Runners:   []flywheel.RunnerConfig{runner("default"), runner("periodic")},
     Scheduler: &flywheel.SchedulerConfig{DB: db, Client: flywheel.NewClient(db), Driver: driver},
 })
 _ = node.Run(ctx)

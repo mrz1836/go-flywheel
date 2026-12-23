@@ -93,7 +93,7 @@ flywheel serve                        # run the runtime until Ctrl+C
 
 | Command | Purpose |
 |---|---|
-| `flywheel serve` | Validate the config (a malformed schedule is refused before the database is touched), migrate (concurrent index builds on PostgreSQL; an up-to-date schema issues no DDL), disable the schedules the config does not name, then run the runner + scheduler until SIGINT/SIGTERM (drains in-flight work), applying the config's `schedules:` on start and re-creating a declared schedule deleted while it runs. `--role runner\|scheduler\|all` (or `runtime.role`) runs the runner alone or the scheduler alone instead; a runner skips the schedules ([Several processes](#several-processes)) |
+| `flywheel serve` | Validate the config (a malformed schedule is refused before the database is touched), migrate (concurrent index builds on PostgreSQL; an up-to-date schema issues no DDL), disable the schedules the config does not name, then run the runners + scheduler until SIGINT/SIGTERM (drains in-flight work), applying the config's `schedules:` on start and re-creating a declared schedule deleted while it runs. `--role runner\|scheduler\|all` (or `runtime.role`) runs the runners alone or the scheduler alone instead; a runner process skips the schedules ([Several processes](#several-processes)) |
 | `flywheel migrate` | Create or upgrade the schema, reporting what it added (`--concurrently --lock-timeout 5s` for a live PostgreSQL database) |
 | `flywheel enqueue <kind> <json>` | Enqueue one job and print its id (`--queue --unique --priority --at`); a `--unique` collision fails with the id of the job holding the key. A kind no runner registers, a typo included, waits as `scheduled` for the runner's unknown-kind grace (15 minutes) before it is discarded |
 | `flywheel jobs ls` | List jobs matching a filter, a page at a time: repeat `--state`, `--kind`, `--queue`, or `--tag` for any of several; `--created-after` and `--created-before` (RFC 3339); filters on each job's latest attempt: `--error-class` (repeat for any of several), `--fingerprint` (an error group's, as `flywheel errors` prints it), and `--error-contains` (text in the error message, any case; PostgreSQL, with a `--created-after` at most 7 days back); `--sort newest\|oldest\|finished\|scheduled` (newest by default; `finished` takes terminal `--state`s, `scheduled` waiting ones); `--limit` (50, at most 200). A page with another after it ends with `next: --cursor <cursor>`, which `--cursor` reads; `--json` prints the page (`items`, `next_cursor`) |
@@ -246,6 +246,26 @@ Otherwise `flywheel doctor` shows which declared schedules are missing, inactive
 or different in the database, and which active ones the file does not declare,
 without failing: `serve` repairs all of it on start.
 
+## Runners and queues
+
+On PostgreSQL `serve` runs one runner per queue in `runtime.queues`, so a busy
+queue holds back no other, and each claim reads its queue in order however deep
+the backlog. On SQLite, which has a single writer, it runs one runner over all
+of them. `runtime.runner_per_queue` overrides either:
+
+```yaml
+runtime:
+  queues: [default, periodic]
+  concurrency: 4                 # per runner
+  runner_per_queue: false        # unset = true on PostgreSQL, false on SQLite
+```
+
+`runtime.concurrency` is each runner's own: with a runner per queue, the example
+above without its last line runs up to four `default` jobs and four `periodic`
+ones at once, eight in all. Lower it, or set `runner_per_queue: false`, to keep
+the process at four. The start log's `runners` field and `flywheel doctor`'s
+`runners:` line show the layout.
+
 ## Several processes
 
 Run as many `serve` processes on one database as you like: their schedulers
@@ -262,7 +282,7 @@ leader:
 
 ```yaml
 runtime:
-  role: all          # all (default): a runner and the scheduler; runner; scheduler
+  role: all          # all (default): the runners and the scheduler; runner; scheduler
 ```
 
 - `runner` claims and runs jobs, and runs no scheduler: it does not apply the
@@ -361,9 +381,11 @@ read while the daemon writes, and the serialized claim never deadlocks.
 ## The PostgreSQL pool
 
 On PostgreSQL every command opens a pgx pool (`pgxpool`). It holds at least one
-connection per worker plus one for the claim loop and one for the scheduler
-(`runtime.concurrency + 2`), so `serve`'s workers never wait for a connection;
+connection per worker and one per runner for its claim loop, plus one for the
+scheduler (`runners × (runtime.concurrency + 1) + 1`: 11 for two queues at
+concurrency 4), so `serve`'s workers never wait for a connection;
 pgx's default size, or a `pool_max_conns` in the DSN, wins when it is larger.
+Count that pool for every `serve` process against the server's `max_connections`.
 Every other pgx DSN parameter (`search_path`, `sslmode`, `pool_max_conn_lifetime`,
 …) applies as written. A database that can't be reached fails the command at
 open.

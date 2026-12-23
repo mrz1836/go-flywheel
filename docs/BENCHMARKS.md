@@ -694,8 +694,9 @@ are 1.03× and 0.99× the empty queue's. On 17 it would, at 56× and about 125×
 
 - **Serve each queue with its own runner.** `NodeConfig.Runners` is a slice, so one process runs several. A runner
   over several queues scans and sorts all of their ready jobs on every claim; that is cheap while they are shallow
-  and half a second at a million. The CLI's default runtime and the examples serve `default` and `periodic` from
-  one runner, which is fine until `default` holds a backlog: then give each queue its own runner.
+  and half a second at a million. `flywheel serve` runs one runner per queue on PostgreSQL. On SQLite, where one
+  writer makes more runners add claims and no throughput, it and the examples serve `default` and `periodic` from
+  one runner.
 - **For a cap across the fleet, share a `DBLimiter`.** `Concurrency` and `SetQueueConcurrency` cap each runner;
   a `DBLimiter` given to every runner that serves a queue, under one `Resource`, caps them together, in every
   process on the database.
