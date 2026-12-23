@@ -864,7 +864,7 @@ func (r *bulkRun) dueAt(i int) time.Time {
 	if r.spec.Stagger <= 0 || total <= 0 {
 		return r.base()
 	}
-	return r.base().Add(time.Duration(int64(r.spec.Stagger) * int64(i) / total))
+	return r.base().Add(staggerOffset(r.spec.Stagger, int64(i), total))
 }
 
 // lockCandidates re-reads the jobs in ids the selection still selects, in id

@@ -649,9 +649,18 @@ func scheduledAtValue(ids []string, base time.Time, window time.Duration, total,
 	args := make([]any, 0, len(ids)*2)
 	for k, id := range ids {
 		b.WriteString(" WHEN %s THEN %s")
-		offset := time.Duration(int64(window) * int64(placed+k) / int64(total))
-		args = append(args, id, base.Add(offset))
+		args = append(args, id, base.Add(staggerOffset(window, int64(placed+k), int64(total))))
 	}
 	b.WriteString(" ELSE scheduled_at END")
 	return sqlFragment{sql: b.String(), args: args}
+}
+
+// staggerOffset is how far into window job i of total lands: window*i/total,
+// which never decreases as i grows and is always short of window. The product is
+// mulDiv's, since three hours times a million jobs is past an int64 of
+// nanoseconds. total is counted before the walk, so a cohort that grew since can
+// reach an i at or past it, and that job takes the last slot. window and total
+// are positive.
+func staggerOffset(window time.Duration, i, total int64) time.Duration {
+	return time.Duration(mulDiv(int64(window), min(i, total-1), total))
 }
