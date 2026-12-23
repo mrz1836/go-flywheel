@@ -86,3 +86,25 @@ func TestInstalledExplorerIndexesInspectCleanPostgres(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, drift, "an extra index on another table is read back by name")
 }
+
+// TestAnInvalidHostCorrectnessIndexIsSentToReconcilePostgres proves the advice
+// for an invalid index follows the kind the host declared: Concurrently refuses
+// to rebuild a correctness index, so its error must not suggest Concurrently.
+func TestAnInvalidHostCorrectnessIndexIsSentToReconcilePostgres(t *testing.T) {
+	t.Parallel()
+	db := NewPostgresIsolatedDB(t)
+	ctx := context.Background()
+	host := []Index{{
+		Name: "host_one_per_tag", Kind: IndexCorrectness, Table: "jobs",
+		DDL: `CREATE UNIQUE INDEX IF NOT EXISTS host_one_per_tag ON jobs (id, kind)`,
+	}}
+	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: host}))
+	mustExec(t, db, `UPDATE pg_index SET indisvalid = false
+		WHERE indexrelid = (current_schema() || '.host_one_per_tag')::regclass`)
+
+	err := InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: host, Concurrently: true})
+	require.ErrorIs(t, err, ErrIndexDrift, "a correctness index is not rebuilt concurrently")
+	assert.Contains(t, err.Error(), "correctness-bearing, so rebuild it with reconciliation")
+	assert.NotContains(t, err.Error(), "--concurrently", "the advice that was just refused")
+	require.NoError(t, InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: host, Reconcile: true}), "the advice works")
+}

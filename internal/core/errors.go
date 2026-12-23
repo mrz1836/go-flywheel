@@ -246,7 +246,7 @@ func (e *IndexDriftError) Error() string {
 		}
 		fmt.Fprintf(&b, "\n  %s: invalid — a CREATE INDEX CONCURRENTLY that failed part-way left it unused by "+
 			"every query and maintained by every write; ", d.Name)
-		if indexKindOf(d.Name) == IndexCorrectness {
+		if d.Kind == IndexCorrectness {
 			b.WriteString("it is correctness-bearing, so rebuild it with reconciliation " +
 				"(IndexOpts.Reconcile or MigrateOpts.Reconcile, which locks the table for the rebuild)")
 		} else {
@@ -262,17 +262,6 @@ func (e *IndexDriftError) Error() string {
 			"definitions, or correct them by hand")
 	}
 	return b.String()
-}
-
-// indexKindOf returns the kind the runtime declares for the named index, or
-// IndexPerformance for a name it does not declare.
-func indexKindOf(name string) IndexKind {
-	for _, idx := range runtimeIndexes() {
-		if idx.Name == name {
-			return idx.Kind
-		}
-	}
-	return IndexPerformance
 }
 
 // Unwrap exposes ErrIndexDrift for errors.Is.

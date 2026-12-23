@@ -24,7 +24,7 @@ func TestIndexDriftErrorDescribesAnInvalidIndex(t *testing.T) {
 	assert.NotContains(t, perf, "enable reconciliation", "nothing in the report has drifted")
 
 	correctness := (&IndexDriftError{Drift: []IndexDrift{
-		{Name: "jobs_unique_key", Installed: "x", Expected: "x", Invalid: true},
+		{Name: "jobs_unique_key", Kind: IndexCorrectness, Installed: "x", Expected: "x", Invalid: true},
 	}}).Error()
 	assert.Contains(t, correctness, "jobs_unique_key: invalid")
 	assert.Contains(t, correctness, "Reconcile", "a unique index is rebuilt only through reconciliation")
