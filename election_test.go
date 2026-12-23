@@ -334,6 +334,8 @@ const soleLease = 10 * time.Minute
 // started in its place, the only Scheduler on the database, takes the live lease
 // under a fence one higher and ticks, long before that lease runs out. Only a
 // first campaign takes a live lease, so leading at all is leading from the start.
+// That the first tick comes within one interval is timed on a synctest clock, by
+// internal/core's TestASoleSchedulerTicksWithinOneInterval.
 func soleSchedulerRestartsAfterACrash(t *testing.T, db flywheel.Executor, dsn string) {
 	t.Helper()
 	in := crashtest.Input{"dsn": dsn, "election": string(flywheel.ElectionSole), "lease": soleLease.String()}

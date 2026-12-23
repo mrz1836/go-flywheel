@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mrz1836/go-foundation/ids"
@@ -105,6 +106,30 @@ func soleTakeoverSuite(t *testing.T, db Executor) {
 func TestASoleSchedulerLeadsAtOnceOverAnUnexpiredLease(t *testing.T) {
 	t.Parallel()
 	soleTakeoverSuite(t, newWALFileDB(t))
+}
+
+// TestASoleSchedulerTicksWithinOneInterval proves a sole Scheduler started over a
+// live lease a dead holder left fires a due periodic within its first tick
+// interval. It runs on a synctest clock, which a loaded machine cannot stretch;
+// that needs a database inside the bubble, so it is SQLite's alone, and the
+// loop it times is the same on both dialects.
+func TestASoleSchedulerTicksWithinOneInterval(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		db := newDB(t)
+		abandonLease(t, db, "dead")
+		interval := 3600
+		require.NoError(t, createPeriodic(t.Context(), db, &jobPeriodicRow{
+			Slug: "due", Kind: "sole.periodic", IntervalSeconds: &interval, NextRunAt: time.Now().UTC().Add(-time.Minute),
+		}))
+		cfg := soleConfig(db, driverForTest(t, db), ElectionSole, &captureHandler{})
+		cfg.TickInterval, cfg.QueueSampleInterval = time.Second, 0
+		runScheduler(t, newSchedulerCfg(t, cfg))
+
+		time.Sleep(cfg.TickInterval)
+		synctest.Wait()
+		assert.EqualValues(t, 1, countRows(t, db, "jobs WHERE kind = $1", "sole.periodic"), "fired within one interval")
+	})
 }
 
 // soleDeposesSuite proves the takeover is safe when the sole Scheduler is not

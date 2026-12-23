@@ -4,6 +4,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,19 +114,22 @@ func TestOwnCommitsWakePostgres(t *testing.T) {
 	}
 }
 
-// TestNotifyCoalescesPostgres proves a burst of wakes on one queue reaches the
-// channel as at most one notification a window, however long the burst takes,
-// rather than one each, and that the burst's last wake is still notified: a
-// notification arrives after the last insert's statement is sent. A receiver of
-// its own records when each notification arrives while the burst runs.
+// TestNotifyCoalescesPostgres proves a burst of wakes on one queue inside one
+// window is notified exactly twice, for its first wake at once and for the rest,
+// the last included, at the window's end, and that each send reaches the
+// channel. It counts the notifications the sender asks for, not only those that
+// arrive: PostgreSQL drops a duplicate inside a transaction, which would hide a
+// burst that was not coalesced.
+//
+// Only a burst that fits in a window can be judged, so one a loaded machine
+// stretches past it is run again, and a test that never gets one fails.
 func TestNotifyCoalescesPostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
 	listener := listenWakeups(t, db)
-	client := NewClientWithOptions(db, ClientOpts{Wakeups: notifyingHub(t, db)})
+	hub := notifyingHub(t, db)
 
-	var mu sync.Mutex
-	var arrived []time.Time
+	var arrived atomic.Int64
 	receiving, stop := context.WithCancel(context.Background())
 	received := make(chan struct{})
 	go func() {
@@ -135,10 +139,8 @@ func TestNotifyCoalescesPostgres(t *testing.T) {
 			if err != nil {
 				return
 			}
-			if n.Payload == "mail" {
-				mu.Lock()
-				arrived = append(arrived, time.Now())
-				mu.Unlock()
+			if strings.HasPrefix(n.Payload, "mail-") {
+				arrived.Add(1)
 			}
 		}
 	}()
@@ -147,38 +149,65 @@ func TestNotifyCoalescesPostgres(t *testing.T) {
 		<-received
 	})
 
-	settled := func() int {
+	// asked counts the notifications the sender asks for by queue, and sends the
+	// statements that ask. Each burst wakes a queue of its own, so what an earlier
+	// one still sends is not counted as its.
+	var mu sync.Mutex
+	asked := map[string]int{}
+	var sends atomic.Int64
+	askedFor := func(queue string) int {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(arrived)
+		return asked[queue]
 	}
-
-	const inserts = 1000
-	var sent, beforeLast atomic.Int64
-	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-		if strings.HasPrefix(normalizeSQL(query), "INSERT INTO jobs") && sent.Add(1) == inserts {
-			beforeLast.Store(int64(settled()))
+	hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, args []any) error {
+		if !strings.HasPrefix(normalizeSQL(query), "SELECT pg_notify(") {
+			return nil
+		}
+		sends.Add(1)
+		mu.Lock()
+		defer mu.Unlock()
+		for _, arg := range args {
+			if queue, ok := arg.(string); ok && strings.HasPrefix(queue, "mail-") {
+				asked[queue]++
+			}
 		}
 		return nil
 	}})
-	start := time.Now()
-	for i := range inserts {
-		_, err := Insert(t.Context(), client, wakeArgs{N: i}, InsertOpts{Queue: "mail"})
-		require.NoError(t, err)
-	}
-	require.EqualValues(t, inserts, sent.Load(), "one statement an insert")
-	require.Eventually(t, func() bool { return int64(settled()) > beforeLast.Load() }, 30*time.Second, 5*time.Millisecond,
-		"the burst's last wake is notified")
-	// The window is 20ms: a second's quiet means the burst has been heard in full.
-	for prev := -1; prev != settled(); {
-		prev = settled()
-		time.Sleep(200 * time.Millisecond)
+	// The window's end sends the rest, and opens the next window, so with none open
+	// a burst has been handed to the sender in full. The sender takes everything due
+	// at once, in order, so once it asks for a later wake it has asked for the burst.
+	waitSent := func(last string) {
+		c := hub.notifier.coalescer
+		require.Eventually(t, func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return len(c.windows) == 0 && len(c.due) == 0
+		}, time.Minute, time.Millisecond, "the coalescer never went quiet")
+		hub.Wake(t.Context(), last)
+		require.Eventually(t, func() bool { return askedFor(last) > 0 }, time.Minute, time.Millisecond,
+			"a wake after the burst was never sent")
 	}
 
-	count := settled()
-	assert.GreaterOrEqual(t, count, 1, "the burst is notified")
-	mu.Lock()
-	burst := arrived[count-1].Sub(start)
-	mu.Unlock()
-	assert.LessOrEqual(t, count, int(burst/notifyWindow)+1, "one notification a window at most, over %s", burst)
+	const (
+		wakes  = 100
+		bursts = 200
+	)
+	judged := false
+	for i := range bursts {
+		queue := fmt.Sprintf("mail-%d", i)
+		start := time.Now()
+		for range wakes {
+			hub.Wake(t.Context(), queue)
+		}
+		judged = time.Since(start) < notifyWindow
+		waitSent(fmt.Sprintf("mail-after-%d", i))
+		if judged {
+			require.Equal(t, 2, askedFor(queue), "the burst's first wake, then the rest at the window's end")
+			break
+		}
+	}
+	require.True(t, judged, "none of %d bursts fitted in a window: the machine is too slow to judge", bursts)
+	require.Eventually(t, func() bool { return arrived.Load() == sends.Load() }, time.Minute, 5*time.Millisecond,
+		"every send reaches the channel")
 }
