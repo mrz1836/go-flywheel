@@ -16,6 +16,10 @@ import (
 // HTTPKind is the job kind HTTPWorker handles.
 const HTTPKind = "http"
 
+// defaultHTTPTimeout bounds a request when neither its args nor its attempt sets
+// a timeout.
+const defaultHTTPTimeout = 5 * time.Minute
+
 // HTTPArgs is the JSON payload for an http job: the request to make and what
 // counts as success.
 type HTTPArgs struct {
@@ -27,7 +31,9 @@ type HTTPArgs struct {
 	Headers map[string]string `json:"headers,omitempty"`
 	// Body, when non-empty, is the request body.
 	Body string `json:"body,omitempty"`
-	// TimeoutSeconds, when > 0, bounds the request.
+	// TimeoutSeconds, when > 0, bounds the request, in place of HTTPWorker's
+	// default. The attempt's own timeout (InsertOpts.Timeout or
+	// RunnerConfig.DefaultTimeout) still applies: the shorter of the two ends it.
 	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 	// SuccessStatus lists the status codes treated as success. Empty means any
 	// 2xx.
@@ -49,6 +55,12 @@ type HTTPOutput struct {
 // into the audit trail and turns a non-success status or transport error into a
 // retryable error so flywheel's backoff applies. It reuses flywheel's HTTPDoer
 // seam, so it is testable with flywheel.FakeHTTPDoer.
+//
+// A request that nothing else bounds is given five minutes, so a server that
+// accepts the connection and never answers cannot hold the slot for good. A
+// timeout set anywhere replaces that default, a longer one included:
+// HTTPArgs.TimeoutSeconds, or a deadline the attempt already has from the job's
+// InsertOpts.Timeout or the runner's DefaultTimeout.
 type HTTPWorker struct {
 	// Doer performs the request. Nil uses flywheel.DefaultHTTPDoer().
 	Doer flywheel.HTTPDoer
@@ -72,9 +84,13 @@ func (w HTTPWorker) Work(ctx context.Context, job *flywheel.Job[HTTPArgs]) (flyw
 	if method == "" {
 		method = http.MethodGet
 	}
-	if a.TimeoutSeconds > 0 {
+	timeout := time.Duration(a.TimeoutSeconds) * time.Second
+	if _, bounded := ctx.Deadline(); timeout <= 0 && !bounded {
+		timeout = defaultHTTPTimeout
+	}
+	if timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(a.TimeoutSeconds)*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 

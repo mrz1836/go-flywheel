@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -131,6 +133,8 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		"bad duration":              "runtime:\n  lease: not-a-duration\n",
 		"overflowing duration":      "runtime:\n  retention: 200000d\n",
 		"negative retention":        "runtime:\n  retention: -14d\n",
+		"negative default timeout":  "runtime:\n  default_timeout: -1s\n",
+		"timeout over the default":  "runtime:\n  default_timeout: 1m\nschedules:\n  - {slug: s, every: 1h, worker: http, http: {url: \"https://x.test\", timeout_seconds: 61}}\n",
 		"negative every":            "schedules:\n  - {slug: s, cron: \"* * * * *\", every: -5m, worker: exec, exec: {command: x}}\n",
 	}
 	for name, body := range tests {
@@ -264,6 +268,27 @@ func TestLoadConfigDefaultsLeaveMetricsDisabled(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, cfg.Runtime.MetricsAddr, "metrics server is off by default")
 	assert.Zero(t, cfg.Runtime.HealthSampleInterval.Std(), "heartbeat is off by default")
+}
+
+// TestDefaultTimeoutReachesEveryRunner proves runtime.default_timeout is the
+// DefaultTimeout of each runner serve builds, and that unset it is none, so a
+// command that sets no timeout still runs as long as it needs.
+func TestDefaultTimeoutReachesEveryRunner(t *testing.T) {
+	t.Parallel()
+	for body, want := range map[string]time.Duration{
+		"runtime:\n  runner_per_queue: true\n": 0,
+		"runtime:\n  runner_per_queue: true\n  default_timeout: 15m\nschedules:\n" +
+			"  - {slug: s, every: 1h, worker: exec, exec: {command: x, timeout_seconds: 900}}\n": 15 * time.Minute,
+	} {
+		cfg, err := LoadConfig(writeConfigFile(t, body))
+		require.NoError(t, err)
+		db := flywheeltest.NewDB(t)
+		runners := serveRunnerConfigs(cfg, db, flywheel.NewSQLiteDriver(db), newLogger(cfg), nil)
+		require.Len(t, runners, 2)
+		for _, r := range runners {
+			assert.Equal(t, want, r.DefaultTimeout)
+		}
+	}
 }
 
 // TestParseHumanDurationRefusesOverflow proves a number of days or weeks a

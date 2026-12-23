@@ -112,6 +112,12 @@ type RuntimeConfig struct {
 	Lease            Duration `yaml:"lease"`
 	PollInterval     Duration `yaml:"poll_interval"`
 	RetryBackoffBase Duration `yaml:"retry_backoff_base"`
+	// DefaultTimeout bounds every attempt of a job enqueued with no timeout of
+	// its own (RunnerConfig.DefaultTimeout). A schedule's timeout_seconds runs
+	// inside it, so it can only be shorter. Unset (zero) sets none: a command
+	// runs as long as it needs, and an http request gets the worker's five
+	// minutes.
+	DefaultTimeout Duration `yaml:"default_timeout"`
 	// Retention, when > 0, enables the daemon's retention sweep in `serve`:
 	// terminal jobs (and their runs) finalized longer ago than this are pruned on
 	// a cadence. Zero (the default) disables it — nothing is ever deleted.
@@ -384,7 +390,8 @@ func applyDefaults(cfg *Config) {
 
 // validateConfig checks each schedule entry names a known worker and exactly one
 // schedule, that SQLite (a single writer) keeps concurrency at 1, that retention
-// and intervals are not negative, and that the role is one serve runs.
+// and intervals are not negative, that no schedule's timeout is longer than the
+// default that would cut it short, and that the role is one serve runs.
 func validateConfig(cfg *Config) error {
 	if cfg.DB.Postgres == "" && cfg.Runtime.Concurrency > 1 {
 		return fmt.Errorf("config: sqlite requires concurrency 1 (got %d); set a postgres dsn to raise it", cfg.Runtime.Concurrency)
@@ -396,6 +403,9 @@ func validateConfig(cfg *Config) error {
 	}
 	if cfg.Runtime.Retention < 0 {
 		return fmt.Errorf("config: runtime.retention (%s) must not be negative; leave it unset to keep finished jobs", cfg.Runtime.Retention.Std())
+	}
+	if cfg.Runtime.DefaultTimeout < 0 {
+		return fmt.Errorf("config: runtime.default_timeout (%s) must not be negative; leave it unset for none", cfg.Runtime.DefaultTimeout.Std())
 	}
 	seen := map[string]bool{}
 	for i := range cfg.Schedules {
@@ -430,6 +440,10 @@ func validateConfig(cfg *Config) error {
 			}
 		default:
 			return fmt.Errorf("config: schedule %q has unknown worker %q (want exec, http, shell, python, or mage)", s.Slug, s.Worker)
+		}
+		if limit, own := cfg.Runtime.DefaultTimeout.Std(), s.timeoutSeconds(); limit > 0 && time.Duration(own) > limit/time.Second {
+			return fmt.Errorf("config: schedule %q: timeout_seconds (%d) is longer than runtime.default_timeout (%s), which would end it first",
+				s.Slug, own, limit)
 		}
 		if s.Every < 0 {
 			return fmt.Errorf("config: schedule %q: every (%s) must be positive", s.Slug, s.Every.Std())

@@ -147,6 +147,23 @@ func (s ScheduleEntry) workerKind() string {
 	}
 }
 
+// timeoutSeconds returns the timeout_seconds of the entry's worker spec, zero
+// when it sets none.
+func (s ScheduleEntry) timeoutSeconds() int {
+	switch s.Worker {
+	case "http":
+		return s.HTTP.TimeoutSeconds
+	case "shell":
+		return s.Shell.TimeoutSeconds
+	case "python":
+		return s.Python.TimeoutSeconds
+	case "mage":
+		return s.Mage.TimeoutSeconds
+	default:
+		return s.Exec.TimeoutSeconds
+	}
+}
+
 // argsTemplate marshals the entry's worker spec into the JSON args template the
 // worker decodes on each fire.
 func (s ScheduleEntry) argsTemplate() ([]byte, error) {

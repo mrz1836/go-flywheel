@@ -176,8 +176,20 @@ Choose the worker that matches what you run locally:
 | `exec` | any binary or command | `command` (required), `args` |
 | `http` | an HTTP request | `url` (required), `method`, `success_status` |
 
-The command workers (`shell`, `python`, `mage`, `exec`) also accept `env`, `dir`,
-and `timeout_seconds`, and inherit the host env named in `runtime.env_allowlist`.
+Every worker accepts `timeout_seconds`. The command workers (`shell`, `python`,
+`mage`, `exec`) also accept `env` and `dir`, and inherit the host env named in `runtime.env_allowlist`.
+
+`runtime.default_timeout` bounds every attempt of a job that was enqueued with no
+timeout of its own, whatever its worker. It runs around `timeout_seconds`, so the
+shorter of the two ends the attempt, and a schedule whose `timeout_seconds` is
+longer than it is refused rather than cut short. Unset, a command with no
+`timeout_seconds` runs as long as it needs, and an `http` request gets five
+minutes; a longer `timeout_seconds` on the request is honored:
+
+```yaml
+runtime:
+  default_timeout: 1h            # unset = none
+```
 
 On macOS and Linux, a command that runs past its timeout is killed with every
 process it started, so none is still running when the retry starts; on Windows
@@ -185,6 +197,8 @@ only the command itself is killed. A command that exits 0 succeeds even when it
 left a process in the background. That process keeps running, but five seconds
 later it loses the command's output, so redirect its output if it is meant to
 stay up.
+
+A `schedules:` list looks like this:
 
 ```yaml
 schedules:

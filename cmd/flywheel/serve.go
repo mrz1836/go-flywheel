@@ -177,6 +177,7 @@ func serveRunnerConfigs(
 			LeaseDuration:    cfg.Runtime.Lease.Std(),
 			PollInterval:     cfg.Runtime.PollInterval.Std(),
 			RetryBackoffBase: cfg.Runtime.RetryBackoffBase.Std(),
+			DefaultTimeout:   cfg.Runtime.DefaultTimeout.Std(),
 			Logger:           logger,
 			Observer:         obs,
 		}
