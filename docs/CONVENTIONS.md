@@ -306,13 +306,13 @@ column.
 
 ## Verifying cohesion
 
-Cohesion is a property you prove, not eyeball. It has two layers.
+Cohesion is a property you prove, not eyeball. It has three layers.
 
 **The fast, doc-focused gate — `scripts/cohesion-check.sh`.** Run it from anywhere; it resolves every
-relative link and `#anchor` in `README.md` and `docs/*.md` (there is no one-liner for the anchor half —
-it computes GitHub heading slugs), re-runs the README voice grep and the hygiene grep, renders godoc per
-package, and builds the examples. It encodes two `go doc` traps, because both look right and neither
-works:
+relative link and `#anchor` in the READMEs and every page under `docs/` (there is no one-liner
+for the anchor half — it computes GitHub heading slugs), re-runs the voice grep over the README, the docs
+index and the guides, and the hygiene grep, renders godoc per package, and builds the examples. It encodes
+two `go doc` traps, because both look right and neither works:
 
 - `go doc ./...` is invalid — `go doc` rejects the wildcard (*too many periods*). Use a per-package
   loop: `go doc .` (the facade), then `go doc ./internal/core` and `./internal/node` (the implementation
@@ -325,6 +325,13 @@ works:
 ./scripts/cohesion-check.sh                        # links + voice/hygiene greps + godoc + examples + lint
 COHESION_SKIP_LINT=1 ./scripts/cohesion-check.sh   # skip the slow golangci-lint passes
 ```
+
+**The doc tests.** `go test -run 'Docs|Readme|Snippets' .` holds [the index](README.md) to the pages that
+exist, the README's table to the guides, and every marked Go block to code that compiles. A block after a
+`<!-- snippet:NAME -->` line equals the region between `// snippet:NAME` and `// end snippet` in the page's
+test file: `runbook_test.go` for the runbook, `guide_some_page_test.go` for `docs/guides/some-page.md`.
+`internal/core/docs_counts_test.go` holds the schema guide's tables and indexes to the code, and
+`cmd/flywheel/config_test.go` loads every `yaml` block in the docs.
 
 **The full gate — `magex` is the authority.** The doc gate does not replace the build/test gate CI runs:
 
