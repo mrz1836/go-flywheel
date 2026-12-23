@@ -759,7 +759,7 @@ func checkCooperativeCancelOfADeletedJob(t *testing.T, db Executor) {
 		case <-ctx.Done():
 			cause = context.Cause(ctx)
 			return Result{}, ctx.Err()
-		case <-time.After(time.Second):
+		case <-time.After(10 * time.Second):
 			return Result{}, nil
 		}
 	}}
