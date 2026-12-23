@@ -61,7 +61,7 @@ func TestConstructorsRefuseATransaction(t *testing.T) {
 	t.Parallel()
 	db, pool := openSQLitePool(t)
 	tx, _, _ := sqlTxOpener(db, flywheel.DialectSQLite)(t)
-	assertConstructorsRefuse(t, pool, tx, flywheel.NewSQLiteDriver)
+	assertConstructorsRefuse(t, pool, tx, flywheel.NewSQLiteDriver, "DB")
 
 	_, err := flywheel.NewSQLiteDriverWithOptions(tx, flywheel.SQLiteOpts{})
 	var invalid *flywheel.ValidationError
@@ -74,10 +74,14 @@ func TestConstructorsRefuseATransaction(t *testing.T) {
 // assertConstructorsRefuse checks every constructor of a component that opens
 // its own transactions: handed tx, an executor on a transaction, it returns a
 // *ValidationError naming the field that holds it; handed pool, it succeeds.
+// driverField is the field a driver built on tx is refused by: DB when its own
+// constructor refuses it, Driver when the component it is handed to does.
 func assertConstructorsRefuse(t *testing.T, pool, tx flywheel.Executor,
-	newDriver func(flywheel.Executor) flywheel.Driver,
+	newDriver func(flywheel.Executor) (flywheel.Driver, error), driverField string,
 ) {
 	t.Helper()
+	pooled, err := newDriver(pool)
+	require.NoError(t, err)
 	client := flywheel.NewClient(pool)
 	runner := func(db flywheel.Executor, driver flywheel.Driver) flywheel.RunnerConfig {
 		return flywheel.RunnerConfig{
@@ -91,11 +95,15 @@ func assertConstructorsRefuse(t *testing.T, pool, tx flywheel.Executor,
 		build func(on flywheel.Executor) error
 	}{
 		{name: "NewRunner", field: "DB", build: func(on flywheel.Executor) error {
-			_, err := flywheel.NewRunner(runner(on, newDriver(pool)))
+			_, err := flywheel.NewRunner(runner(on, pooled))
 			return err
 		}},
-		{name: "NewRunner, its driver", field: "Driver", build: func(on flywheel.Executor) error {
-			_, err := flywheel.NewRunner(runner(pool, newDriver(on)))
+		{name: "NewRunner, its driver", field: driverField, build: func(on flywheel.Executor) error {
+			driver, err := newDriver(on)
+			if err != nil {
+				return err
+			}
+			_, err = flywheel.NewRunner(runner(pool, driver))
 			return err
 		}},
 		{name: "NewScheduler", field: "DB", build: func(on flywheel.Executor) error {
@@ -104,13 +112,17 @@ func assertConstructorsRefuse(t *testing.T, pool, tx flywheel.Executor,
 		}},
 		{name: "NewSchedulerWithConfig", field: "DB", build: func(on flywheel.Executor) error {
 			_, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
-				DB: on, Client: client, Driver: newDriver(pool),
+				DB: on, Client: client, Driver: pooled,
 			})
 			return err
 		}},
-		{name: "NewSchedulerWithConfig, its driver", field: "Driver", build: func(on flywheel.Executor) error {
-			_, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
-				DB: pool, Client: client, Driver: newDriver(on),
+		{name: "NewSchedulerWithConfig, its driver", field: driverField, build: func(on flywheel.Executor) error {
+			driver, err := newDriver(on)
+			if err != nil {
+				return err
+			}
+			_, err = flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
+				DB: pool, Client: client, Driver: driver,
 			})
 			return err
 		}},
@@ -120,14 +132,14 @@ func assertConstructorsRefuse(t *testing.T, pool, tx flywheel.Executor,
 		}},
 		{name: "NewNode", field: "DB", build: func(on flywheel.Executor) error {
 			_, err := flywheel.NewNode(flywheel.NodeConfig{
-				Runners: []flywheel.RunnerConfig{runner(on, newDriver(pool))},
+				Runners: []flywheel.RunnerConfig{runner(on, pooled)},
 			})
 			return err
 		}},
 		{name: "NewNode, its scheduler", field: "DB", build: func(on flywheel.Executor) error {
 			_, err := flywheel.NewNode(flywheel.NodeConfig{
-				Runners:   []flywheel.RunnerConfig{runner(pool, newDriver(pool))},
-				Scheduler: &flywheel.SchedulerConfig{DB: on, Client: client, Driver: newDriver(pool)},
+				Runners:   []flywheel.RunnerConfig{runner(pool, pooled)},
+				Scheduler: &flywheel.SchedulerConfig{DB: on, Client: client, Driver: pooled},
 			})
 			return err
 		}},

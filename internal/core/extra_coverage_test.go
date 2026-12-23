@@ -110,7 +110,7 @@ func TestInsertSurfacesNonDuplicateDBError(t *testing.T) {
 func TestSQLiteDequeueSurfacesSelectError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	closeDB(t, db)
 
 	_, err := d.Dequeue(context.Background(), []string{"default"}, AnyClass, true, 5, time.Second)
@@ -123,7 +123,7 @@ func TestSQLiteDequeueSurfacesSelectError(t *testing.T) {
 func TestSQLiteDequeueSurfacesRowConversionError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	// Seed a claimable row whose tags blob cannot decode to []string.
@@ -251,7 +251,7 @@ func TestInsertFollowUpsPropagatesError(t *testing.T) {
 func TestSweepSurfacesCrashStubError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 
 	past := time.Now().Add(-time.Hour)
 	seedJob(t, db, jobRow{
@@ -756,7 +756,7 @@ func TestNoopObserverMethodsAreInert(t *testing.T) {
 func TestInsertChildInsertsAndDeduplicates(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	fu := FollowUp{Kind: "child", Args: map[string]int{"i": 1}, UniqueKey: "child-key"}

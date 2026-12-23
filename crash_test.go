@@ -77,6 +77,14 @@ func newCrashWALFile(t *testing.T) (flywheel.Executor, string) {
 	return db, dsn
 }
 
+// driverOf returns the default Driver of db's dialect.
+func driverOf(db flywheel.Executor) (flywheel.Driver, error) {
+	if dialectOf(db) == flywheel.DialectPostgres {
+		return flywheel.NewPostgresDriver(db), nil
+	}
+	return flywheel.NewSQLiteDriver(db)
+}
+
 // newCrashNode builds a one-runner node over db whose workers are registered by reg.
 func newCrashNode(db flywheel.Executor, reg *flywheel.Registry) (*flywheel.Node, error) {
 	return newCrashNodeLeased(db, reg, crashLease, 0)
@@ -93,9 +101,9 @@ func newCrashNodeLeased(db flywheel.Executor, reg *flywheel.Registry, lease, hea
 func newCrashNodeLeasedConcurrent(
 	db flywheel.Executor, reg *flywheel.Registry, lease, heartbeat time.Duration, concurrency int,
 ) (*flywheel.Node, error) {
-	driver := flywheel.NewSQLiteDriver(db)
-	if dialectOf(db) == flywheel.DialectPostgres {
-		driver = flywheel.NewPostgresDriver(db)
+	driver, err := driverOf(db)
+	if err != nil {
+		return nil, err
 	}
 	return flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{

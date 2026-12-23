@@ -603,7 +603,7 @@ func TestNewRunnerRejectsSQLiteConcurrencyRegardlessOfClaimBatchSize(t *testing.
 			db := newDB(t)
 			_, err := NewRunner(RunnerConfig{
 				DB:             db,
-				Driver:         NewSQLiteDriver(db),
+				Driver:         mustSQLiteDriver(t, db),
 				Registry:       NewRegistry(),
 				Queues:         []string{"default"},
 				Concurrency:    2,

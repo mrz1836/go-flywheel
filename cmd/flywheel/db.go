@@ -72,8 +72,13 @@ func openDB(cfg *Config) (*database, error) {
 		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
 	}
 	ex := flywheel.WrapSQL(sqlDB)
+	driver, err := flywheel.NewSQLiteDriver(ex)
+	if err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
+	}
 	return &database{
-		ex: ex, driver: flywheel.NewSQLiteDriver(ex), dialect: flywheel.DialectSQLite, close: func() { _ = sqlDB.Close() },
+		ex: ex, driver: driver, dialect: flywheel.DialectSQLite, close: func() { _ = sqlDB.Close() },
 	}, nil
 }
 

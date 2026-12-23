@@ -83,10 +83,8 @@ func startKeyNode(t *testing.T, db flywheel.Executor, w *keyWorker) {
 	t.Helper()
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, w)
-	driver := flywheel.NewSQLiteDriver(db)
-	if dialectOf(db) == flywheel.DialectPostgres {
-		driver = flywheel.NewPostgresDriver(db)
-	}
+	driver, err := driverOf(db)
+	require.NoError(t, err)
 	// Two runners, so a second slot is free while one attempt blocks. The SQLite
 	// driver runs one job at a time per runner.
 	runner := flywheel.RunnerConfig{

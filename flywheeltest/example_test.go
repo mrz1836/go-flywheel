@@ -33,7 +33,7 @@ func TestExampleEnqueueAndWait(t *testing.T) {
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
 			DB:            db,
-			Driver:        flywheel.NewSQLiteDriver(db),
+			Driver:        mustSQLiteDriver(t, db),
 			Registry:      reg,
 			Queues:        []string{"default"},
 			ClaimAnyClass: true,
@@ -61,4 +61,15 @@ func TestExampleEnqueueAndWait(t *testing.T) {
 	cancel()
 	require.NoError(t, <-runErr)
 	assert.EqualValues(t, 1, worker.Calls.Load(), "the enqueued job ran exactly once")
+}
+
+// mustSQLiteDriver returns a SQLite Driver over db, failing the test when its
+// connection is refused.
+func mustSQLiteDriver(t testing.TB, db flywheel.Executor) flywheel.Driver {
+	t.Helper()
+	d, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		t.Fatalf("build the SQLite driver: %v", err)
+	}
+	return d
 }

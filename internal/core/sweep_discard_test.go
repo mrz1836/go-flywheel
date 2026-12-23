@@ -136,7 +136,7 @@ func TestSweepDiscardsAJobWhoseCrashedAttemptWasItsLast(t *testing.T) {
 func TestSweepReturnsAJobWithAttemptsLeftToAvailable(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	s := crashScheduler(t, db, d)
 	id := seedCrashJob(t, db, "crash-loop-left", "default", 3)
 

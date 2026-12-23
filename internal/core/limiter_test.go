@@ -222,14 +222,14 @@ func TestNewRunnerRequiresResourceWithLimiter(t *testing.T) {
 	Register(reg, &successWorker{})
 
 	_, err := NewRunner(RunnerConfig{
-		DB: db, Driver: NewSQLiteDriver(db), Registry: reg,
+		DB: db, Driver: mustSQLiteDriver(t, db), Registry: reg,
 		Queues: []string{"default"}, Concurrency: 1,
 		Limiter: &countingLimiter{next: grantAll()},
 	})
 	require.ErrorIs(t, err, errRunnerNeedsResource, "a Limiter without a Resource is rejected")
 
 	_, err = NewRunner(RunnerConfig{
-		DB: db, Driver: NewSQLiteDriver(db), Registry: reg,
+		DB: db, Driver: mustSQLiteDriver(t, db), Registry: reg,
 		Queues: []string{"default"}, Concurrency: 1,
 		Limiter: &countingLimiter{next: grantAll()}, Resource: "provider:x",
 	})

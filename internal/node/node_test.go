@@ -35,9 +35,9 @@ func requireEventually200(t *testing.T, url string, timeout time.Duration) {
 }
 
 // sqliteRunner is a one-line core.RunnerConfig for a Node test over db.
-func sqliteRunner(db core.Executor, reg *core.Registry) core.RunnerConfig {
+func sqliteRunner(t testing.TB, db core.Executor, reg *core.Registry) core.RunnerConfig {
 	return core.RunnerConfig{
-		DB: db, Driver: core.NewSQLiteDriver(db), Registry: reg,
+		DB: db, Driver: mustSQLiteDriver(t, db), Registry: reg,
 		Queues: []string{"default", "periodic"}, ClaimAnyClass: true,
 		PollInterval: 5 * time.Millisecond,
 	}
@@ -60,7 +60,7 @@ func TestNewNodeRejectsSchedulerWithoutDBAndClient(t *testing.T) {
 	db := ft.NewDB(t)
 	reg := core.NewRegistry()
 	_, err := NewNode(NodeConfig{
-		Runners:   []core.RunnerConfig{sqliteRunner(db, reg)},
+		Runners:   []core.RunnerConfig{sqliteRunner(t, db, reg)},
 		Scheduler: &core.SchedulerConfig{}, // nil DB, Client, and Driver
 	})
 	// The scheduler's own constructor is the authority, so the error names the
@@ -78,7 +78,7 @@ func TestNewNodePropagatesASchedulerConstructionError(t *testing.T) {
 	db := ft.NewDB(t)
 	reg := core.NewRegistry()
 	_, err := NewNode(NodeConfig{
-		Runners:   []core.RunnerConfig{sqliteRunner(db, reg)},
+		Runners:   []core.RunnerConfig{sqliteRunner(t, db, reg)},
 		Scheduler: &core.SchedulerConfig{DB: db, Client: core.NewClient(db)}, // nil Driver
 	})
 	require.ErrorContains(t, err, "scheduler config requires Driver")
@@ -91,7 +91,7 @@ func TestNodeRunDrainsRunnerOnContextCancel(t *testing.T) {
 	w := &ft.SuccessWorker{}
 	core.Register(reg, w)
 
-	node, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(db, reg)}})
+	node, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)}})
 	require.NoError(t, err)
 
 	id, err := core.Insert(context.Background(), core.NewClient(db), ft.SuccessArgs{V: "x"}, core.InsertOpts{})
@@ -131,7 +131,7 @@ func TestNodeProcessesEnqueuedBatch(t *testing.T) {
 	// A single SQLite runner (SQLite serializes writers, so one is the supported
 	// shape) drains the whole batch. Multiple-runner concurrency is exercised on
 	// Postgres in the integration suite.
-	node, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(db, reg)}})
+	node, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)}})
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -158,9 +158,9 @@ func TestNodeRunsSchedulerEnqueuesPeriodic(t *testing.T) {
 	ft.InstallPeriodic(t, db, "node-sched", "test.success", time.Now().Add(-time.Minute), true)
 
 	node, err := NewNode(NodeConfig{
-		Runners: []core.RunnerConfig{sqliteRunner(db, reg)},
+		Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)},
 		Scheduler: &core.SchedulerConfig{
-			DB: db, Client: core.NewClient(db), Driver: core.NewSQLiteDriver(db),
+			DB: db, Client: core.NewClient(db), Driver: mustSQLiteDriver(t, db),
 			TickInterval: 5 * time.Millisecond, SweepInterval: 50 * time.Millisecond,
 		},
 	})
@@ -207,7 +207,7 @@ func TestNodeRunHonorsDrainTimeout(t *testing.T) {
 	core.Register(reg, w)
 
 	node, err := NewNode(NodeConfig{
-		Runners:      []core.RunnerConfig{sqliteRunner(db, reg)},
+		Runners:      []core.RunnerConfig{sqliteRunner(t, db, reg)},
 		DrainTimeout: 100 * time.Millisecond,
 	})
 	require.NoError(t, err)
@@ -312,7 +312,7 @@ func TestNodeServeHealthEndToEnd(t *testing.T) {
 	addr := ft.FreeAddr(t)
 
 	node, err := NewNode(NodeConfig{
-		Runners: []core.RunnerConfig{sqliteRunner(db, reg)},
+		Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)},
 		Health:  HealthConfig{Addr: addr},
 	})
 	require.NoError(t, err)
@@ -351,7 +351,7 @@ func TestNodeServeMetricsEndToEnd(t *testing.T) {
 		_, _ = w.Write([]byte("flywheel_queue_ready 0\n"))
 	})
 	node, err := NewNode(NodeConfig{
-		Runners: []core.RunnerConfig{sqliteRunner(db, reg)},
+		Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)},
 		Health:  HealthConfig{Addr: addr, MetricsHandler: metrics},
 	})
 	require.NoError(t, err)
@@ -402,7 +402,7 @@ func TestNodeRunSurfacesHealthListenError(t *testing.T) {
 
 	node, err := NewNode(NodeConfig{
 		Runners: []core.RunnerConfig{{
-			DB: db, Driver: core.NewSQLiteDriver(db), Registry: reg,
+			DB: db, Driver: mustSQLiteDriver(t, db), Registry: reg,
 			Queues: []string{"default"}, ExecutorClass: "local", Concurrency: 1,
 			PollInterval: time.Hour, // keep the runner quiet so the health error is the first
 		}},
@@ -426,11 +426,22 @@ func TestNodeFailsFastOnAnOutdatedSchema(t *testing.T) {
 	db := ft.NewDB(t)
 	mustExec(t, db, `ALTER TABLE job_runs DROP COLUMN superseded`)
 
-	n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(db, core.NewRegistry())}})
+	n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, db, core.NewRegistry())}})
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	err = n.Run(ctx)
 	require.ErrorIs(t, err, core.ErrSchemaOutdated)
 	assert.Contains(t, err.Error(), "job_runs.superseded")
+}
+
+// mustSQLiteDriver returns a SQLite Driver over db, failing the test when its
+// connection is refused.
+func mustSQLiteDriver(t testing.TB, db core.Executor) core.Driver {
+	t.Helper()
+	d, err := core.NewSQLiteDriver(db)
+	if err != nil {
+		t.Fatalf("build the SQLite driver: %v", err)
+	}
+	return d
 }

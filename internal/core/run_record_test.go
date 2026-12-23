@@ -319,7 +319,7 @@ func TestJobRunViewReportsTruncationAndStack(t *testing.T) {
 // sqliteRecordDriver is the SQLite driver the run-record tests run on.
 func sqliteRecordDriver(t *testing.T, db Executor) Driver {
 	t.Helper()
-	return NewSQLiteDriver(db)
+	return mustSQLiteDriver(t, db)
 }
 
 func TestOversizedOutputIsStoredAsATruncationMarker(t *testing.T) {

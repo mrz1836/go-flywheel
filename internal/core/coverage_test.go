@@ -153,7 +153,7 @@ func TestNewRunnerAppliesZeroValueDefaults(t *testing.T) {
 	db := newDB(t)
 	r, err := NewRunner(RunnerConfig{
 		DB:       db,
-		Driver:   NewSQLiteDriver(db),
+		Driver:   mustSQLiteDriver(t, db),
 		Registry: NewRegistry(),
 		Queues:   []string{"default"},
 		// ExecutorClass, Concurrency, durations and Logger left zero.
@@ -171,7 +171,7 @@ func TestNewRunnerRejectsMissingDependencies(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	reg := NewRegistry()
-	driver := NewSQLiteDriver(db)
+	driver := mustSQLiteDriver(t, db)
 
 	tests := map[string]struct {
 		cfg  RunnerConfig
@@ -441,7 +441,7 @@ func TestSchedulerFirePeriodicWithoutScheduleErrors(t *testing.T) {
 func TestSQLiteDequeueExecutorClassFilterAndEarlyReturns(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	out, err := d.Dequeue(ctx, []string{"default"}, AnyClass, true, 0, time.Second)
@@ -731,7 +731,7 @@ func TestPendingCountSurfacesDBError(t *testing.T) {
 func TestSweepSurfacesDBError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	require.NoError(t, sqlDBOf(t, db).Close())
 
 	_, err := d.Sweep(context.Background(), time.Now())

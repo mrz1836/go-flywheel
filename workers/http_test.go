@@ -129,7 +129,7 @@ func TestHTTPWorkerDefaultTimeout(t *testing.T) {
 			reg := flywheel.NewRegistry()
 			flywheel.Register(reg, workers.HTTPWorker{Doer: doer})
 			runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
-				DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg,
+				DB: db, Driver: mustSQLiteDriver(t, db), Registry: reg,
 				Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1, DefaultTimeout: tc.runnerDefault,
 			})
 			require.NoError(t, err)

@@ -165,7 +165,7 @@ func TestSchedulerRunKeepsMaintenanceActivitiesIndependent(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	blocked := &blockingSweepDriver{Driver: NewSQLiteDriver(db), gate: make(chan struct{})}
+	blocked := &blockingSweepDriver{Driver: mustSQLiteDriver(t, db), gate: make(chan struct{})}
 	sched, err := NewSchedulerWithConfig(SchedulerConfig{
 		DB: db, Client: NewClient(db), Driver: blocked,
 		TickInterval:  time.Millisecond,
@@ -216,7 +216,7 @@ func TestSchedulerRunWaitsForInFlightPasses(t *testing.T) {
 	var finished atomic.Bool
 
 	sched, err := NewSchedulerWithConfig(SchedulerConfig{
-		DB: db, Client: NewClient(db), Driver: NewSQLiteDriver(db),
+		DB: db, Client: NewClient(db), Driver: mustSQLiteDriver(t, db),
 		TickInterval: time.Hour, SweepInterval: time.Hour,
 		Logger: slog.New(&captureHandler{}),
 	})

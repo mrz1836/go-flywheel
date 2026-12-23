@@ -81,7 +81,7 @@ func permanentErr() error {
 func TestBarrierFiresWhenLastChildCompletes(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	parent := declareBarrierParent(t, d, db, ctx, "child", "finalize", 3)
@@ -122,7 +122,7 @@ func TestBarrierFiresWhenLastChildCompletes(t *testing.T) {
 func TestBarrierFiresOnAnyTerminalState(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	declareBarrierParent(t, d, db, ctx, "child", "finalize", 3)
@@ -142,7 +142,7 @@ func TestBarrierFiresOnAnyTerminalState(t *testing.T) {
 func TestBarrierWaitsForARetryingChild(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	declareBarrierParent(t, d, db, ctx, "child", "finalize", 2)
@@ -176,7 +176,7 @@ func TestBarrierWaitsForARetryingChild(t *testing.T) {
 func TestBarrierEnqueuesAtMostOneContinuation(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	declareBarrierParent(t, d, db, ctx, "child", "finalize", 2)
@@ -193,7 +193,7 @@ func TestBarrierEnqueuesAtMostOneContinuation(t *testing.T) {
 func TestBarrierContinuationInheritsParentRouting(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	// A parent on a bespoke queue/class/priority, with a barrier that overrides none.
@@ -243,7 +243,7 @@ func TestBarrierRejectsTooWide(t *testing.T) {
 func TestBarrierRejectsNoChildren(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	seedClaimable(t, db, 1)
@@ -261,7 +261,7 @@ func TestBarrierRejectsNoChildren(t *testing.T) {
 func TestBarrierRejectsNoKind(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	seedClaimable(t, db, 1)
@@ -283,7 +283,7 @@ func TestBarrierExactlyOnceDeterministic(t *testing.T) {
 	t.Parallel()
 	for rep := range 50 {
 		db := newDB(t)
-		d := NewSQLiteDriver(db)
+		d := mustSQLiteDriver(t, db)
 		ctx := context.Background()
 
 		declareBarrierParent(t, d, db, ctx, "child", "finalize", 6)
@@ -349,7 +349,7 @@ func TestResolveBarrierColumnsSurfacesErrors(t *testing.T) {
 func TestFireBarrierIfCompleteToleratesPrunedParent(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	ghost := "pruned-parent"

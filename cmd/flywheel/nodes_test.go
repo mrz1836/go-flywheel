@@ -78,7 +78,7 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
-			DB: db.ex, Driver: flywheel.NewSQLiteDriver(db.ex), Registry: flywheel.NewRegistry(),
+			DB: db.ex, Driver: mustSQLiteDriver(t, db.ex), Registry: flywheel.NewRegistry(),
 			Queues: []string{"idle"}, Concurrency: 1, // a queue with no job, so nothing is ever in flight
 		}},
 		Version: "1.4.0", RegistryInterval: 20 * time.Millisecond,

@@ -65,9 +65,13 @@ func ExampleNewMiddleware() {
 	request.End()
 
 	// The Runner that runs it, every attempt in a consumer span.
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		panic(err)
+	}
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
 		DB:            db,
-		Driver:        flywheel.NewSQLiteDriver(db),
+		Driver:        driver,
 		Registry:      reg,
 		Queues:        []string{"default"},
 		ClaimAnyClass: true,

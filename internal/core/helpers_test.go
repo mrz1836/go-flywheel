@@ -246,3 +246,14 @@ func noGraceSQLiteDriver(db Executor) Driver {
 	}
 	return d
 }
+
+// mustSQLiteDriver returns a SQLite Driver over db, failing the test when its
+// connection is refused.
+func mustSQLiteDriver(t testing.TB, db Executor) Driver {
+	t.Helper()
+	d, err := NewSQLiteDriver(db)
+	if err != nil {
+		t.Fatalf("build the SQLite driver: %v", err)
+	}
+	return d
+}

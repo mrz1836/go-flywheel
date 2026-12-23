@@ -104,7 +104,7 @@ func TestRunnerDefaultTimeoutAppliesWhenNoPerJobTimeout(t *testing.T) {
 	Register(reg, w)
 
 	r, err := NewRunner(RunnerConfig{
-		DB: db, Driver: NewSQLiteDriver(db), Registry: reg,
+		DB: db, Driver: mustSQLiteDriver(t, db), Registry: reg,
 		Queues: []string{"default", "periodic"}, ClaimAnyClass: true, Concurrency: 1,
 		DefaultTimeout: 20 * time.Millisecond,
 	})

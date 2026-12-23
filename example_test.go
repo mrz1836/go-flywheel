@@ -170,8 +170,12 @@ func ExampleNewWakeups() {
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, EmailWorker{})
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		panic(err)
+	}
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
-		DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg, Queues: []string{"default"},
+		DB: db, Driver: driver, Registry: reg, Queues: []string{"default"},
 		Concurrency: 1, ClaimAnyClass: true, PollInterval: time.Minute, Wakeups: wakeups,
 	})
 	if err != nil {
@@ -246,17 +250,21 @@ func ExampleWakeups_Listen() {
 // whole daemon: define workers, register them, and let the Node own the
 // runner/scheduler/health/drain lifecycle.
 func ExampleNewNode() {
-	sqlDB, _ := sql.Open("sqlite", "flywheel.db")
+	sqlDB, _ := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
 	db := flywheel.WrapSQL(sqlDB)
 	_ = flywheel.Migrate(context.Background(), db)
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, EmailWorker{})
 
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		panic(err)
+	}
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
 			DB:       db,
-			Driver:   flywheel.NewSQLiteDriver(db),
+			Driver:   driver,
 			Registry: reg,
 			Queues:   []string{"default", "periodic"},
 			// SQLite is single-writer: keep Concurrency at 1 and claim every class.
@@ -265,7 +273,7 @@ func ExampleNewNode() {
 		}},
 		// The scheduler needs its own Driver (the dialect + observability seam);
 		// SchedulerConfig requires it explicitly, unlike the NewScheduler shorthand.
-		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: flywheel.NewClient(db), Driver: flywheel.NewSQLiteDriver(db)},
+		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: flywheel.NewClient(db), Driver: driver},
 		Health:    flywheel.HealthConfig{Addr: ":8080"},
 		Logger:    slog.New(slog.NewJSONHandler(os.Stdout, nil)),
 	})
@@ -368,13 +376,16 @@ func ExampleSkipMissedFires() {
 // as after a database restore, logging each re-creation once at warn. To retire
 // one, remove it from Periodics first, then delete its row.
 func ExampleSchedulerConfig_periodics() {
-	sqlDB, _ := sql.Open("sqlite", "flywheel.db")
+	sqlDB, _ := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
 	db := flywheel.WrapSQL(sqlDB)
 	_ = flywheel.Migrate(context.Background(), db)
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, EmailWorker{})
-	driver := flywheel.NewSQLiteDriver(db)
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		panic(err)
+	}
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
@@ -548,9 +559,13 @@ func ExampleRunnerConfig_middleware() {
 			return res, err
 		}
 	}
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		panic(err)
+	}
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
 		DB:            db,
-		Driver:        flywheel.NewSQLiteDriver(db),
+		Driver:        driver,
 		Registry:      reg,
 		Queues:        []string{"default"},
 		ClaimAnyClass: true,

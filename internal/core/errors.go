@@ -352,9 +352,8 @@ var ErrSQLiteConcurrency = errors.New("jobs: sqlite driver requires concurrency 
 
 // ErrSQLitePragma reports a SQLite connection missing a pragma the runtime's
 // serialized claim needs (WAL for a file database, a positive busy_timeout, a
-// safe synchronous level). NewSQLiteDriverWithOptions returns it;
-// NewSQLiteDriver logs it through slog.Default() and proceeds, so its
-// one-argument, error-free signature is preserved.
+// safe synchronous level). NewSQLiteDriver and NewSQLiteDriverWithOptions return
+// it, and so does NewScheduler when it builds the driver.
 //
 // The returned error wraps it and names the offending pragma, so match it with
 // errors.Is(err, ErrSQLitePragma) rather than by its text.

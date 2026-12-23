@@ -56,20 +56,21 @@ func (o *tallyObserver) read() (finishes map[string]int, swept bool) {
 // one AddRunner added, and the Scheduler report to it, and a configured and an
 // added runner with an observer of their own report to that one alone. Each
 // queue's one job is reported once.
-func nodeObserverSuite(t *testing.T, db core.Executor, driver func(core.Executor) core.Driver) {
+func nodeObserverSuite(t *testing.T, db core.Executor, driver core.Driver) {
 	t.Helper()
 	reg := core.NewRegistry()
 	core.Register(reg, &ft.SuccessWorker{})
 	shared, own := &tallyObserver{}, &tallyObserver{}
 	runner := func(queue string, obs core.Observer) core.RunnerConfig {
-		cfg := sqliteRunner(db, reg)
-		cfg.Driver, cfg.Queues, cfg.Observer = driver(db), []string{queue}, obs
-		return cfg
+		return core.RunnerConfig{
+			DB: db, Driver: driver, Registry: reg, Observer: obs,
+			Queues: []string{queue}, ClaimAnyClass: true, PollInterval: 5 * time.Millisecond,
+		}
 	}
 	node, err := NewNode(NodeConfig{
 		Runners: []core.RunnerConfig{runner("configured", nil), runner("configured-own", own)},
 		Scheduler: &core.SchedulerConfig{
-			DB: db, Client: core.NewClient(db), Driver: driver(db), SweepInterval: 20 * time.Millisecond,
+			DB: db, Client: core.NewClient(db), Driver: driver, SweepInterval: 20 * time.Millisecond,
 		},
 		Observer: shared,
 	})
@@ -105,7 +106,8 @@ func nodeObserverSuite(t *testing.T, db core.Executor, driver func(core.Executor
 // TestNodeObserverAppliesToRunnersAndScheduler runs the proof on SQLite.
 func TestNodeObserverAppliesToRunnersAndScheduler(t *testing.T) {
 	t.Parallel()
-	nodeObserverSuite(t, ft.NewWALFileDB(t), core.NewSQLiteDriver)
+	db := ft.NewWALFileDB(t)
+	nodeObserverSuite(t, db, mustSQLiteDriver(t, db))
 }
 
 // TestSchedulerKeepsItsOwnObserver proves the node's observer leaves alone a
@@ -116,7 +118,7 @@ func TestSchedulerKeepsItsOwnObserver(t *testing.T) {
 	shared, own := &tallyObserver{}, &tallyObserver{}
 	node, err := NewNode(NodeConfig{
 		Scheduler: &core.SchedulerConfig{
-			DB: db, Client: core.NewClient(db), Driver: core.NewSQLiteDriver(db),
+			DB: db, Client: core.NewClient(db), Driver: mustSQLiteDriver(t, db),
 			SweepInterval: 20 * time.Millisecond, Observer: own,
 		},
 		Observer: shared,

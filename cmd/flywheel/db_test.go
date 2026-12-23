@@ -81,3 +81,14 @@ func TestSQLiteDSNHasHardeningPragmas(t *testing.T) {
 		assert.Contains(t, dsn, want)
 	}
 }
+
+// mustSQLiteDriver returns a SQLite Driver over db, failing the test when its
+// connection is refused.
+func mustSQLiteDriver(t testing.TB, db flywheel.Executor) flywheel.Driver {
+	t.Helper()
+	d, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		t.Fatalf("build the SQLite driver: %v", err)
+	}
+	return d
+}

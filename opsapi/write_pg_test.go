@@ -12,7 +12,9 @@ import (
 // newPostgresWorld is a world on a PostgreSQL schema of its own.
 func newPostgresWorld(t *testing.T) *world {
 	t.Helper()
-	return newWorld(t, flywheeltest.NewPostgresIsolatedDB(t), flywheel.NewPostgresDriver)
+	return newWorld(t, flywheeltest.NewPostgresIsolatedDB(t), func(_ testing.TB, db flywheel.Executor) flywheel.Driver {
+		return flywheel.NewPostgresDriver(db)
+	})
 }
 
 // TestEveryWriteRouteCallsItsControlPostgres is runWriteRoutes on PostgreSQL,

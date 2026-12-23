@@ -146,7 +146,7 @@ func TestStatusShowsTheSchedulerLeader(t *testing.T) {
 	assert.Contains(t, buf.String(), "  leader:       none (no scheduler has run)\n")
 
 	sched, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
-		DB: db.ex, Client: flywheel.NewClient(db.ex), Driver: flywheel.NewSQLiteDriver(db.ex),
+		DB: db.ex, Client: flywheel.NewClient(db.ex), Driver: mustSQLiteDriver(t, db.ex),
 		TickInterval: time.Hour, SweepInterval: time.Hour,
 	})
 	require.NoError(t, err)

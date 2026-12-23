@@ -222,7 +222,10 @@ func enqueueWork(ctx context.Context, db flywheel.Executor, logger *slog.Logger)
 // work is done, leaves SchedulerConfig nil.
 func runWorkerProcess(ctx context.Context, db flywheel.Executor, logger *slog.Logger) error {
 	// One driver, shared by this process's runner and its scheduler.
-	driver := flywheel.NewSQLiteDriver(db)
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		return fmt.Errorf("build driver: %w", err)
+	}
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
@@ -252,9 +255,13 @@ func runWorkerProcess(ctx context.Context, db flywheel.Executor, logger *slog.Lo
 // runBurstProcess is the bounded deployment: no Node, no scheduler, one bare
 // Runner drained under a deadline.
 func runBurstProcess(ctx context.Context, db flywheel.Executor, logger *slog.Logger) error {
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		return fmt.Errorf("build driver: %w", err)
+	}
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
 		DB:            db,
-		Driver:        flywheel.NewSQLiteDriver(db),
+		Driver:        driver,
 		Registry:      newRegistry(), // the same registry the worker process has
 		Queues:        []string{"default"},
 		ExecutorClass: classBurst,

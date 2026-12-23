@@ -60,7 +60,11 @@ func main() {
 
 	// One driver, shared by the runner and the scheduler, so the lease sweep runs
 	// through the same seam every other database operation does.
-	driver := flywheel.NewSQLiteDriver(db)
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		logger.Error("build driver", "error", err)
+		os.Exit(1)
+	}
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{

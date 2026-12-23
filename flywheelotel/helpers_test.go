@@ -89,7 +89,7 @@ func runAll(
 // millisecond.
 func runWith(t *testing.T, ctx context.Context, cfg flywheel.RunnerConfig) {
 	t.Helper()
-	cfg.Driver = flywheel.NewSQLiteDriver(cfg.DB)
+	cfg.Driver = mustSQLiteDriver(t, cfg.DB)
 	cfg.Queues = []string{"default"}
 	cfg.ClaimAnyClass = true
 	cfg.Concurrency = 1
@@ -130,4 +130,15 @@ func sortedByStart(spans []sdktrace.ReadOnlySpan) []sdktrace.ReadOnlySpan {
 	out := slices.Clone(spans)
 	slices.SortFunc(out, func(a, b sdktrace.ReadOnlySpan) int { return a.StartTime().Compare(b.StartTime()) })
 	return out
+}
+
+// mustSQLiteDriver returns a SQLite Driver over db, failing the test when its
+// connection is refused.
+func mustSQLiteDriver(t testing.TB, db flywheel.Executor) flywheel.Driver {
+	t.Helper()
+	d, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		t.Fatalf("build the SQLite driver: %v", err)
+	}
+	return d
 }

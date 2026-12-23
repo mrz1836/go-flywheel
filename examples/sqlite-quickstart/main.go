@@ -68,7 +68,11 @@ func main() {
 	// One driver, shared by the runner and the scheduler. Both reach the same
 	// database through the same seam, so anything wrapped around it — metrics,
 	// tracing — sees the lease sweep as well as the claims.
-	driver := flywheel.NewSQLiteDriver(db)
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		logger.Error("build driver", "error", err)
+		os.Exit(1)
+	}
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{

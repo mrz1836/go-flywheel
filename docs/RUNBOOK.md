@@ -1547,8 +1547,8 @@ claimed as usual, and one running then is skipped. Release them with the same fi
 ## Embedder SQLite checklist
 
 SQLite is a supported dialect, but the connection must be opened correctly or the serialized claim can
-deadlock under load. The library verifies the pragmas at construction (`NewSQLiteDriver` logs a failure;
-`NewSQLiteDriverWithOptions` returns `ErrSQLitePragma`), but it cannot set them for you — they are DSN
+deadlock under load. The library verifies the pragmas at construction (`NewSQLiteDriver` and
+`NewSQLiteDriverWithOptions` return `ErrSQLitePragma`), but it cannot set them for you — they are DSN
 parameters on the connection you open.
 
 **Import the driver you open the database with.** The library imports no SQLite driver, so a program

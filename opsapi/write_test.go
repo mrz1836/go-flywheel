@@ -580,7 +580,7 @@ func TestEveryWriteRouteCallsItsControl(t *testing.T) {
 // the one Authorize returned, and the source "api" unless Authorize named one.
 func TestWriteRecordsActorAndReason(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t, newMemoryDB(t), flywheel.NewSQLiteDriver)
+	w := newWorld(t, newMemoryDB(t), mustSQLiteDriver)
 	var source string
 	h := writesOn(t, Config{DB: w.db, Authorize: func(*http.Request, Action, Target) (flywheel.Actor, error) {
 		return flywheel.Actor{Type: flywheel.ActorAgent, ID: "bot-7", Reason: "ticket 42", Source: source, RequestID: "req-1"}, nil
@@ -607,7 +607,7 @@ func TestWriteRecordsActorAndReason(t *testing.T) {
 func TestForbiddenWriteChangesNothing(t *testing.T) {
 	t.Parallel()
 	base := newMemoryDB(t)
-	w := newWorld(t, base, flywheel.NewSQLiteDriver)
+	w := newWorld(t, base, mustSQLiteDriver)
 	job := w.insert(flywheel.InsertOpts{})
 	db, statements := counted(t, base)
 	audits := w.audits()
@@ -695,7 +695,7 @@ func runAuditHook(t *testing.T, w *world) {
 // TestAuditHookRunsInTheControlsTransaction is runAuditHook on SQLite.
 func TestAuditHookRunsInTheControlsTransaction(t *testing.T) {
 	t.Parallel()
-	runAuditHook(t, newWorld(t, newMemoryDB(t), flywheel.NewSQLiteDriver))
+	runAuditHook(t, newWorld(t, newMemoryDB(t), mustSQLiteDriver))
 }
 
 // TestWritesAreOffByDefault proves a handler built without Config.Writes
@@ -724,7 +724,7 @@ func TestWritesAreOffByDefault(t *testing.T) {
 // on another origin can send without a preflight, never reaches a control.
 func TestFormPostIsRejected(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t, newMemoryDB(t), flywheel.NewSQLiteDriver)
+	w := newWorld(t, newMemoryDB(t), mustSQLiteDriver)
 	job := w.insert(flywheel.InsertOpts{})
 	asked := 0
 	h := writesOn(t, Config{DB: w.db, Authorize: func(r *http.Request, act Action, tg Target) (flywheel.Actor, error) {
@@ -764,7 +764,7 @@ func TestFormPostIsRejected(t *testing.T) {
 // running job is a 409; on, the route re-queues it.
 func TestAllowRunningIsOffByDefault(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t, newMemoryDB(t), flywheel.NewSQLiteDriver)
+	w := newWorld(t, newMemoryDB(t), mustSQLiteDriver)
 	job := w.running()
 	off := mustNew(t, Config{DB: w.db, Writes: true})
 	rec := send(t, off, http.MethodPost, "/v1/jobs/"+job+"/retry-running", `{"reason":"r"}`)
@@ -792,7 +792,7 @@ func TestAllowRunningIsOffByDefault(t *testing.T) {
 func TestReasonIsRequiredForStateChanges(t *testing.T) {
 	t.Parallel()
 	base := newMemoryDB(t)
-	w := newWorld(t, base, flywheel.NewSQLiteDriver)
+	w := newWorld(t, base, mustSQLiteDriver)
 	job := w.insert(flywheel.InsertOpts{Queue: "emails"})
 	db, statements := counted(t, base)
 	var fromAuthorize string
@@ -841,7 +841,7 @@ func TestReasonIsRequiredForStateChanges(t *testing.T) {
 func TestWriteBodiesAreStrict(t *testing.T) {
 	t.Parallel()
 	base := newMemoryDB(t)
-	w := newWorld(t, base, flywheel.NewSQLiteDriver)
+	w := newWorld(t, base, mustSQLiteDriver)
 	job := w.insert(flywheel.InsertOpts{})
 	db, statements := counted(t, base)
 	h := writesOn(t, Config{DB: db})
@@ -897,7 +897,7 @@ func TestWriteBodiesAreStrict(t *testing.T) {
 // answered with its status and stable code.
 func TestWriteErrorsMapToStableCodes(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t, newMemoryDB(t), flywheel.NewSQLiteDriver)
+	w := newWorld(t, newMemoryDB(t), mustSQLiteDriver)
 	ctx := context.Background()
 	var reported errorRecorder
 	h := writesOn(t, Config{DB: w.db, OnError: reported.onError})
@@ -974,7 +974,7 @@ func newMemoryDB(t *testing.T) flywheel.Executor {
 func TestBulkTimeoutReturnsWhereToResume(t *testing.T) {
 	t.Parallel()
 	base := newMemoryDB(t)
-	w := newWorld(t, base, flywheel.NewSQLiteDriver)
+	w := newWorld(t, base, mustSQLiteDriver)
 	q := w.queue("emails")
 	ids := make([]string, 6)
 	for i := range ids {
@@ -1037,7 +1037,7 @@ func TestBulkTimeoutReturnsWhereToResume(t *testing.T) {
 func TestWriteFinishesWhenTheClientLeaves(t *testing.T) {
 	t.Parallel()
 	base := newMemoryDB(t)
-	w := newWorld(t, base, flywheel.NewSQLiteDriver)
+	w := newWorld(t, base, mustSQLiteDriver)
 	job := w.insert(flywheel.InsertOpts{})
 	ctx, leave := context.WithCancel(context.Background())
 	defer leave()
@@ -1081,7 +1081,7 @@ func TestWritesGoToDB(t *testing.T) {
 // Config.Client, which it enqueues through, and enqueues a run with one.
 func TestTriggerNeedsAClient(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t, newMemoryDB(t), flywheel.NewSQLiteDriver)
+	w := newWorld(t, newMemoryDB(t), mustSQLiteDriver)
 	slug := w.schedule()
 	asked := 0
 	authorize := func(r *http.Request, act Action, tg Target) (flywheel.Actor, error) {
@@ -1109,7 +1109,7 @@ func TestTriggerNeedsAClient(t *testing.T) {
 // key that differs from the body's operation_id is refused.
 func TestIdempotencyKeyIsTheOperationID(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t, newMemoryDB(t), flywheel.NewSQLiteDriver)
+	w := newWorld(t, newMemoryDB(t), mustSQLiteDriver)
 	q := w.queue("emails")
 	first, second := w.insert(flywheel.InsertOpts{Queue: q}), w.insert(flywheel.InsertOpts{Queue: q})
 	h := writesOn(t, Config{DB: w.db})
@@ -1145,7 +1145,7 @@ func (failingBody) Read([]byte) (int, error) { return 0, assert.AnError }
 // and Authorize's reason would let the write through.
 func TestACutOffBodyIsRefused(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t, newMemoryDB(t), flywheel.NewSQLiteDriver)
+	w := newWorld(t, newMemoryDB(t), mustSQLiteDriver)
 	job := w.insert(flywheel.InsertOpts{})
 	h := writesOn(t, Config{DB: w.db, Authorize: func(*http.Request, Action, Target) (flywheel.Actor, error) {
 		return flywheel.Actor{Type: flywheel.ActorUser, ID: "operator", Reason: "ticket 42"}, nil

@@ -230,9 +230,10 @@ func main() {
 	// ③ Run a Node: it claims jobs, runs your worker, retries failures, and
 	//    drains cleanly on Ctrl+C. (SQLite runs one job at a time; point it at
 	//    Postgres and raise Concurrency to run several at once.)
+	driver, _ := flywheel.NewSQLiteDriver(db)
 	node, _ := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
-			DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg,
+			DB: db, Driver: driver, Registry: reg,
 			Queues: []string{"default"}, Concurrency: 1, ClaimAnyClass: true,
 		}},
 	})
@@ -2225,7 +2226,7 @@ plus the queue-health gauges, sampled fresh per scrape) alongside `/healthz` and
 mem := observers.NewMemRecorder()
 node, _ := flywheel.NewNode(flywheel.NodeConfig{
     Runners: []flywheel.RunnerConfig{{
-        DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg,
+        DB: db, Driver: driver, Registry: reg,
         Queues: []string{"default"}, ClaimAnyClass: true,
     }},
     Observer: observers.NewMulti(observers.NewSlog(logger), observers.NewMetrics(mem)), // every runner and the scheduler

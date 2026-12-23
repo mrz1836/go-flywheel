@@ -204,7 +204,7 @@ func TestProgressIsWrittenAtMostOncePerHeartbeat(t *testing.T) {
 	t.Parallel()
 	db := newWALFileDB(t)
 	writes := countProgressWrites(t, db)
-	driver := &countingRenewDriver{Driver: NewSQLiteDriver(db)}
+	driver := &countingRenewDriver{Driver: mustSQLiteDriver(t, db)}
 	ctx := t.Context()
 
 	steady := make(chan struct{})
@@ -283,7 +283,7 @@ func TestProgressShowsOnRunsAndRunningJobs(t *testing.T) {
 	}}
 	id, err := Insert(ctx, NewClient(db), progressArgs{V: "reports"}, InsertOpts{})
 	require.NoError(t, err)
-	wait := drainInBackground(t, ctx, progressRunner(t, db, NewSQLiteDriver(db), w))
+	wait := drainInBackground(t, ctx, progressRunner(t, db, mustSQLiteDriver(t, db), w))
 
 	var running []RunningJob
 	require.Eventually(t, func() bool {
@@ -319,7 +319,7 @@ func TestProgressShowsOnRunsAndRunningJobs(t *testing.T) {
 
 	quiet, err := Insert(ctx, NewClient(db), progressArgs{V: "quiet"}, InsertOpts{})
 	require.NoError(t, err)
-	require.NoError(t, progressRunner(t, db, NewSQLiteDriver(db), w).RunUntilIdle(ctx))
+	require.NoError(t, progressRunner(t, db, mustSQLiteDriver(t, db), w).RunUntilIdle(ctx))
 	runs, err = ListRuns(ctx, db, quiet, ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 1)

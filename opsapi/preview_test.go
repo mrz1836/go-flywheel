@@ -17,7 +17,7 @@ import (
 // and the history are as they were after all eight.
 func TestBulkDryRunChangesNothing(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t, newMemoryDB(t), flywheel.NewSQLiteDriver)
+	w := newWorld(t, newMemoryDB(t), mustSQLiteDriver)
 	ctx := context.Background()
 	q := w.queue("emails")
 	for range 2 {
@@ -67,7 +67,7 @@ func TestBulkDryRunChangesNothing(t *testing.T) {
 // replay the apply refuses, the preview refuses the same way.
 func TestReplayPreviewUsesBulkDryRun(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t, newMemoryDB(t), flywheel.NewSQLiteDriver)
+	w := newWorld(t, newMemoryDB(t), mustSQLiteDriver)
 	ctx := context.Background()
 	w.discarded(2, flywheel.InsertOpts{})
 	// The window is written in the zone the runner stamps finalized_at in, the

@@ -717,7 +717,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	return core.NewRunner(cfg)
 }
 
-func NewSQLiteDriver(db Executor) Driver {
+func NewSQLiteDriver(db Executor) (Driver, error) {
 	return core.NewSQLiteDriver(db)
 }
 

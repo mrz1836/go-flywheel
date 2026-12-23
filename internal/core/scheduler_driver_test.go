@@ -31,7 +31,7 @@ func (d *countingDriver) Sweep(ctx context.Context, now time.Time) (int, error) 
 func TestSchedulerSweepRoutesThroughTheInjectedDriver(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	counting := &countingDriver{Driver: NewSQLiteDriver(db)}
+	counting := &countingDriver{Driver: mustSQLiteDriver(t, db)}
 
 	sched, err := NewSchedulerWithConfig(SchedulerConfig{
 		DB: db, Client: NewClient(db), Driver: counting,
@@ -54,7 +54,7 @@ func TestSchedulerSweepReclaimsThroughTheInjectedDriver(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	seedExpiredLease(t, db, "expired-1", now.Add(-time.Hour))
 
-	counting := &countingDriver{Driver: NewSQLiteDriver(db)}
+	counting := &countingDriver{Driver: mustSQLiteDriver(t, db)}
 	sched, err := NewSchedulerWithConfig(SchedulerConfig{
 		DB: db, Client: NewClient(db), Driver: counting,
 	})
@@ -83,10 +83,10 @@ func TestNewSchedulerWithConfigRequiresDBAndClient(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
-	_, err := NewSchedulerWithConfig(SchedulerConfig{Client: NewClient(db), Driver: NewSQLiteDriver(db)})
+	_, err := NewSchedulerWithConfig(SchedulerConfig{Client: NewClient(db), Driver: mustSQLiteDriver(t, db)})
 	require.ErrorIs(t, err, errSchedulerNeedsDB)
 
-	_, err = NewSchedulerWithConfig(SchedulerConfig{DB: db, Driver: NewSQLiteDriver(db)})
+	_, err = NewSchedulerWithConfig(SchedulerConfig{DB: db, Driver: mustSQLiteDriver(t, db)})
 	require.ErrorIs(t, err, errSchedulerNeedsClient)
 }
 

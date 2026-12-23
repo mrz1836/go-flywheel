@@ -13,9 +13,9 @@ import (
 
 // schedulerOnly returns the config of a Scheduler over db that ticks every few
 // milliseconds.
-func schedulerOnly(db core.Executor) *core.SchedulerConfig {
+func schedulerOnly(t testing.TB, db core.Executor) *core.SchedulerConfig {
 	return &core.SchedulerConfig{
-		DB: db, Client: core.NewClient(db), Driver: core.NewSQLiteDriver(db),
+		DB: db, Client: core.NewClient(db), Driver: mustSQLiteDriver(t, db),
 		TickInterval: 5 * time.Millisecond, SweepInterval: 50 * time.Millisecond,
 	}
 }
@@ -37,7 +37,7 @@ func TestANodeRunsASchedulerAlone(t *testing.T) {
 	db := ft.NewWALFileDB(t)
 	ft.InstallPeriodic(t, db, "scheduler-alone", "test.success", time.Now().Add(-time.Minute), true)
 	n, err := NewNode(NodeConfig{
-		Scheduler: schedulerOnly(db), RegistryInterval: registryTestInterval,
+		Scheduler: schedulerOnly(t, db), RegistryInterval: registryTestInterval,
 		Health: HealthConfig{Addr: "127.0.0.1:0"},
 	})
 	require.NoError(t, err)
@@ -65,8 +65,8 @@ func TestARegisteringNodeLeadsUnderItsID(t *testing.T) {
 	t.Parallel()
 	db := ft.NewWALFileDB(t)
 	n, err := NewNode(NodeConfig{
-		Runners:          []core.RunnerConfig{sqliteRunner(db, core.NewRegistry())},
-		Scheduler:        schedulerOnly(db),
+		Runners:          []core.RunnerConfig{sqliteRunner(t, db, core.NewRegistry())},
+		Scheduler:        schedulerOnly(t, db),
 		RegistryInterval: registryTestInterval,
 	})
 	require.NoError(t, err)
@@ -94,8 +94,8 @@ func TestOnlyTheLeadingNodePrunes(t *testing.T) {
 		ID: "eight-days", ExecutorID: "gone:1", Host: "gone", StartedAt: beat.Add(-time.Hour), HeartbeatAt: beat,
 	})
 	n, err := NewNode(NodeConfig{
-		Runners:          []core.RunnerConfig{sqliteRunner(db, core.NewRegistry())},
-		Scheduler:        schedulerOnly(db),
+		Runners:          []core.RunnerConfig{sqliteRunner(t, db, core.NewRegistry())},
+		Scheduler:        schedulerOnly(t, db),
 		RegistryInterval: registryTestInterval,
 	})
 	require.NoError(t, err)

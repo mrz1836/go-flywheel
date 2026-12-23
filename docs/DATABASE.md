@@ -149,8 +149,8 @@ opened.
 scheduler's fires and sweeps, and each limiter call must commit when they finish, for other processes to see
 them; built on a transaction, they would commit only when it did. So `NewRunner`, `NewSchedulerWithConfig` and
 `NewScheduler`, `NewDBLimiter`, `NewNode` (through its runners and its scheduler) and
-`NewSQLiteDriverWithOptions` refuse an executor on a transaction with a `*ValidationError` naming `DB`, and a
-runner and a scheduler also refuse a built-in driver built on one, naming `Driver`. `NewClient` takes either:
+`NewSQLiteDriver` refuse an executor on a transaction with a `*ValidationError` naming `DB`, and a
+runner and a scheduler also refuse a PostgreSQL driver built on one, naming `Driver`. `NewClient` takes either:
 a client built on your transaction enqueues on it.
 
 ## Examples

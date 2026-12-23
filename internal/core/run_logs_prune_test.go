@@ -95,6 +95,6 @@ func TestRunLogsArePrunedWithTheirRuns(t *testing.T) {
 	runLogsPruneSuite(t, func(t *testing.T) (*testDB, Driver) {
 		t.Helper()
 		db := newDB(t)
-		return db, NewSQLiteDriver(db)
+		return db, mustSQLiteDriver(t, db)
 	}, false)
 }

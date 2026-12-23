@@ -38,7 +38,7 @@ func failPeriodicReads(t *testing.T, db *database) {
 		}
 		return nil
 	}})
-	db.ex, db.driver = hooked, flywheel.NewSQLiteDriver(hooked)
+	db.ex, db.driver = hooked, mustSQLiteDriver(t, hooked)
 }
 
 // cliTestDriver returns a SQLite Driver over ex without the pragma check, for a
@@ -100,7 +100,7 @@ func TestServeSchedulerConfigDeclaresTheConfiguredSchedules(t *testing.T) {
 		"negative passes through": {Duration(-time.Second), -time.Second},
 	} {
 		cfg.Runtime.ScheduleReconcile = tt.knob
-		sc, err := serveSchedulerConfig(cfg, db.ex, flywheel.NewSQLiteDriver(db.ex), logger, nil, time.Minute)
+		sc, err := serveSchedulerConfig(cfg, db.ex, mustSQLiteDriver(t, db.ex), logger, nil, time.Minute)
 		require.NoError(t, err, name)
 		assert.Same(t, logger, sc.Logger, "the scheduler logs through the daemon's logger")
 		assert.Equal(t, tt.want, sc.ReconcileInterval, name)
@@ -140,7 +140,7 @@ func TestRunServeRejectsAnInvalidScheduleBeforeWritingAnything(t *testing.T) {
 	t.Run("a fresh database gets no schema", func(t *testing.T) {
 		t.Parallel()
 		db := newBareCLITestDB(t)
-		assertRefused(t, runServe(ctx, cfg, db.ex, flywheel.NewSQLiteDriver(db.ex)))
+		assertRefused(t, runServe(ctx, cfg, db.ex, mustSQLiteDriver(t, db.ex)))
 
 		var tables int64
 		require.NoError(t, db.ex.QueryRow(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables))
@@ -153,7 +153,7 @@ func TestRunServeRejectsAnInvalidScheduleBeforeWritingAnything(t *testing.T) {
 		require.NoError(t, flywheel.UpsertPeriodic(ctx, db.ex, flywheel.PeriodicSpec{
 			Slug: "legacy", Kind: workers.ExecKind, Every: time.Minute, Active: true,
 		}))
-		assertRefused(t, runServe(ctx, cfg, db.ex, flywheel.NewSQLiteDriver(db.ex)))
+		assertRefused(t, runServe(ctx, cfg, db.ex, mustSQLiteDriver(t, db.ex)))
 
 		views, err := flywheel.ListPeriodics(ctx, db.ex)
 		require.NoError(t, err)

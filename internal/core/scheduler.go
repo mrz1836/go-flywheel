@@ -400,7 +400,7 @@ func driverForDialect(dialect string, db Executor) (Driver, error) {
 	case "postgres":
 		return NewPostgresDriver(db), nil
 	case "sqlite":
-		return NewSQLiteDriver(db), nil
+		return NewSQLiteDriver(db)
 	default:
 		return nil, fmt.Errorf(
 			"flywheel: %w: %q: the scheduler supports postgres or sqlite",

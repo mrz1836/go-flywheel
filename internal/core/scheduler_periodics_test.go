@@ -158,7 +158,7 @@ func TestNewSchedulerWithConfigRejectsInvalidPeriodics(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			_, err := NewSchedulerWithConfig(SchedulerConfig{
-				DB: db, Client: NewClient(db), Driver: NewSQLiteDriver(db), Periodics: tt.periodics,
+				DB: db, Client: NewClient(db), Driver: mustSQLiteDriver(t, db), Periodics: tt.periodics,
 			})
 			require.ErrorIs(t, err, ErrValidation)
 			assert.Contains(t, err.Error(), "jobs: scheduler config: "+tt.names)

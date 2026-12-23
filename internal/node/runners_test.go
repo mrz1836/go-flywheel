@@ -75,8 +75,8 @@ func gateRegistry(w *gateWorker) *core.Registry {
 }
 
 // gateRunner is a runner config that claims gateQueue alone, under name.
-func gateRunner(db core.Executor, reg *core.Registry, name string) core.RunnerConfig {
-	cfg := sqliteRunner(db, reg)
+func gateRunner(t testing.TB, db core.Executor, reg *core.Registry, name string) core.RunnerConfig {
+	cfg := sqliteRunner(t, db, reg)
 	cfg.Name = name
 	cfg.Queues = []string{gateQueue}
 	return cfg
@@ -123,7 +123,7 @@ func successRegistry() *core.Registry {
 func TestAddRunnerStartsAtOnceAndIsListedAtOnce(t *testing.T) {
 	t.Parallel()
 	db := ft.NewWALFileDB(t)
-	base := sqliteRunner(db, successRegistry())
+	base := sqliteRunner(t, db, successRegistry())
 	base.Name = "base"
 	n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{base}, RegistryInterval: time.Hour})
 	require.NoError(t, err)
@@ -134,7 +134,7 @@ func TestAddRunnerStartsAtOnceAndIsListedAtOnce(t *testing.T) {
 
 	w := newGateWorker()
 	close(w.release)
-	h, err := n.AddRunner(gateRunner(db, gateRegistry(w), "gate"))
+	h, err := n.AddRunner(gateRunner(t, db, gateRegistry(w), "gate"))
 	require.NoError(t, err)
 	assert.NotEqual(t, RunnerHandle{}, h, "a handle names its runner")
 
@@ -161,15 +161,15 @@ func TestAddRunnerBeforeRunStartsWithRun(t *testing.T) {
 	t.Parallel()
 	db := ft.NewWALFileDB(t)
 	n, err := NewNode(NodeConfig{
-		Runners: []core.RunnerConfig{sqliteRunner(db, successRegistry())}, RegistryInterval: time.Hour,
+		Runners: []core.RunnerConfig{sqliteRunner(t, db, successRegistry())}, RegistryInterval: time.Hour,
 	})
 	require.NoError(t, err)
 
 	w := newGateWorker()
 	close(w.release)
-	_, err = n.AddRunner(gateRunner(db, gateRegistry(w), "gate"))
+	_, err = n.AddRunner(gateRunner(t, db, gateRegistry(w), "gate"))
 	require.NoError(t, err)
-	dropped, err := n.AddRunner(gateRunner(db, gateRegistry(newGateWorker()), "dropped"))
+	dropped, err := n.AddRunner(gateRunner(t, db, gateRegistry(newGateWorker()), "dropped"))
 	require.NoError(t, err)
 	require.NoError(t, n.RemoveRunner(t.Context(), dropped), "a runner that never started leaves at once")
 	require.ErrorIs(t, n.RemoveRunner(t.Context(), dropped), ErrUnknownRunner)
@@ -196,7 +196,7 @@ func TestAddRunnerRefusesADuplicateNameAndAnInvalidConfig(t *testing.T) {
 	db := ft.NewDB(t)
 	reg := successRegistry()
 	named := func(name string) core.RunnerConfig {
-		cfg := sqliteRunner(db, reg)
+		cfg := sqliteRunner(t, db, reg)
 		cfg.Name = name
 		return cfg
 	}
@@ -254,14 +254,14 @@ func TestRemoveRunnerRefusesAHandleThatNamesNoRunner(t *testing.T) {
 	t.Parallel()
 	db := ft.NewDB(t)
 	mk := func() *Node {
-		n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(db, successRegistry())}})
+		n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, db, successRegistry())}})
 		require.NoError(t, err)
 		return n
 	}
 	n, other := mk(), mk()
-	foreign, err := other.AddRunner(gateRunner(db, gateRegistry(newGateWorker()), ""))
+	foreign, err := other.AddRunner(gateRunner(t, db, gateRegistry(newGateWorker()), ""))
 	require.NoError(t, err)
-	h, err := n.AddRunner(gateRunner(db, gateRegistry(newGateWorker()), ""))
+	h, err := n.AddRunner(gateRunner(t, db, gateRegistry(newGateWorker()), ""))
 	require.NoError(t, err)
 	require.NoError(t, n.RemoveRunner(t.Context(), h))
 
@@ -288,14 +288,14 @@ func TestRemoveRunnerDrainsItsJobBeforeItLeaves(t *testing.T) {
 	t.Parallel()
 	db := ft.NewWALFileDB(t)
 	n, err := NewNode(NodeConfig{
-		Runners: []core.RunnerConfig{sqliteRunner(db, successRegistry())}, RegistryInterval: time.Hour,
+		Runners: []core.RunnerConfig{sqliteRunner(t, db, successRegistry())}, RegistryInterval: time.Hour,
 	})
 	require.NoError(t, err)
 	cancel, run := startNode(t, n)
 	_ = onlyNode(t, db)
 
 	w := newGateWorker()
-	h, err := n.AddRunner(gateRunner(db, gateRegistry(w), "gate"))
+	h, err := n.AddRunner(gateRunner(t, db, gateRegistry(w), "gate"))
 	require.NoError(t, err)
 	held := insertGate(t, db)
 	awaitEntered(t, w, 1)
@@ -344,7 +344,7 @@ func TestRemoveRunnerHonorsTheNodeDrainTimeout(t *testing.T) {
 	t.Parallel()
 	db := ft.NewWALFileDB(t)
 	n, err := NewNode(NodeConfig{
-		Runners:          []core.RunnerConfig{sqliteRunner(db, successRegistry())},
+		Runners:          []core.RunnerConfig{sqliteRunner(t, db, successRegistry())},
 		DrainTimeout:     100 * time.Millisecond,
 		RegistryInterval: time.Hour,
 	})
@@ -353,7 +353,7 @@ func TestRemoveRunnerHonorsTheNodeDrainTimeout(t *testing.T) {
 	_ = onlyNode(t, db)
 
 	w := newGateWorker()
-	h, err := n.AddRunner(gateRunner(db, gateRegistry(w), "gate"))
+	h, err := n.AddRunner(gateRunner(t, db, gateRegistry(w), "gate"))
 	require.NoError(t, err)
 	_ = insertGate(t, db)
 	awaitEntered(t, w, 1)
@@ -380,14 +380,14 @@ func TestARequestedDrainIncludesAddedRunners(t *testing.T) {
 	t.Parallel()
 	db := ft.NewWALFileDB(t)
 	n, err := NewNode(NodeConfig{
-		Runners: []core.RunnerConfig{sqliteRunner(db, successRegistry())}, RegistryInterval: registryTestInterval,
+		Runners: []core.RunnerConfig{sqliteRunner(t, db, successRegistry())}, RegistryInterval: registryTestInterval,
 	})
 	require.NoError(t, err)
 	cancel, run := startNode(t, n)
 	node := onlyNode(t, db)
 
 	w := newGateWorker()
-	_, err = n.AddRunner(gateRunner(db, gateRegistry(w), "gate"))
+	_, err = n.AddRunner(gateRunner(t, db, gateRegistry(w), "gate"))
 	require.NoError(t, err)
 	held := insertGate(t, db)
 	awaitEntered(t, w, 1)
@@ -396,7 +396,7 @@ func TestARequestedDrainIncludesAddedRunners(t *testing.T) {
 	require.Eventually(t, func() bool { return onlyNode(t, db).Draining }, 5*time.Second, 5*time.Millisecond,
 		"the node reports draining within a heartbeat")
 	assert.False(t, onlyNode(t, db).Drained, "not drained while the added runner's job is in flight")
-	_, err = n.AddRunner(gateRunner(db, gateRegistry(newGateWorker()), "after"))
+	_, err = n.AddRunner(gateRunner(t, db, gateRegistry(newGateWorker()), "after"))
 	require.ErrorIs(t, err, ErrNodeDraining, "a draining node takes no new runner")
 
 	late := insertGate(t, db)
@@ -410,7 +410,7 @@ func TestARequestedDrainIncludesAddedRunners(t *testing.T) {
 
 	cancel()
 	require.NoError(t, awaitRun(t, run))
-	_, err = n.AddRunner(gateRunner(db, gateRegistry(newGateWorker()), "stopped"))
+	_, err = n.AddRunner(gateRunner(t, db, gateRegistry(newGateWorker()), "stopped"))
 	require.ErrorIs(t, err, ErrNodeDraining, "nor does a stopped one")
 }
 
@@ -421,12 +421,12 @@ func TestARequestedDrainIncludesAddedRunners(t *testing.T) {
 func TestShutdownDrainsAddedRunners(t *testing.T) {
 	t.Parallel()
 	db := ft.NewWALFileDB(t)
-	n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(db, successRegistry())}})
+	n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, db, successRegistry())}})
 	require.NoError(t, err)
 	cancel, run := startNode(t, n)
 
 	w := newGateWorker()
-	_, err = n.AddRunner(gateRunner(db, gateRegistry(w), "gate"))
+	_, err = n.AddRunner(gateRunner(t, db, gateRegistry(w), "gate"))
 	require.NoError(t, err)
 	held := insertGate(t, db)
 	awaitEntered(t, w, 1)
@@ -435,7 +435,7 @@ func TestShutdownDrainsAddedRunners(t *testing.T) {
 	// accepted and drained with the rest, and the first one after is refused.
 	cancel()
 	require.Eventually(t, func() bool {
-		_, err := n.AddRunner(gateRunner(db, gateRegistry(newGateWorker()), "during"))
+		_, err := n.AddRunner(gateRunner(t, db, gateRegistry(newGateWorker()), "during"))
 		return errors.Is(err, ErrNodeDraining)
 	}, 5*time.Second, 5*time.Millisecond, "a node whose drain has begun takes no new runner")
 	select {
@@ -448,7 +448,7 @@ func TestShutdownDrainsAddedRunners(t *testing.T) {
 	require.NoError(t, awaitRun(t, run))
 	assert.Equal(t, string(core.StateSucceeded), ft.JobState(t, db, held), "the added runner's job ran to its end")
 	assert.Zero(t, w.cancelled.Load(), "the host's cancel never reached it")
-	_, err = n.AddRunner(gateRunner(db, gateRegistry(newGateWorker()), "after"))
+	_, err = n.AddRunner(gateRunner(t, db, gateRegistry(newGateWorker()), "after"))
 	require.ErrorIs(t, err, ErrNodeDraining, "a stopped node takes no new runner")
 }
 
@@ -459,7 +459,7 @@ func TestNodeDrainTimeoutCoversAddedRunners(t *testing.T) {
 	db := ft.NewWALFileDB(t)
 	rec := &ft.RecordingHandler{}
 	n, err := NewNode(NodeConfig{
-		Runners:      []core.RunnerConfig{sqliteRunner(db, successRegistry())},
+		Runners:      []core.RunnerConfig{sqliteRunner(t, db, successRegistry())},
 		DrainTimeout: 100 * time.Millisecond,
 		Logger:       slog.New(rec),
 	})
@@ -467,7 +467,7 @@ func TestNodeDrainTimeoutCoversAddedRunners(t *testing.T) {
 	cancel, run := startNode(t, n)
 
 	w := newGateWorker()
-	_, err = n.AddRunner(gateRunner(db, gateRegistry(w), "gate"))
+	_, err = n.AddRunner(gateRunner(t, db, gateRegistry(w), "gate"))
 	require.NoError(t, err)
 	_ = insertGate(t, db)
 	awaitEntered(t, w, 1)
@@ -505,7 +505,7 @@ func TestAddAndRemoveRunnersConcurrentlyWithADrain(t *testing.T) {
 	t.Parallel()
 	db := ft.NewWALFileDB(t)
 	n, err := NewNode(NodeConfig{
-		Runners: []core.RunnerConfig{sqliteRunner(db, successRegistry())}, RegistryInterval: 5 * time.Millisecond,
+		Runners: []core.RunnerConfig{sqliteRunner(t, db, successRegistry())}, RegistryInterval: 5 * time.Millisecond,
 	})
 	require.NoError(t, err)
 	cancel, run := startNode(t, n)
@@ -522,7 +522,7 @@ func TestAddAndRemoveRunnersConcurrentlyWithADrain(t *testing.T) {
 	for range 4 {
 		wg.Go(func() {
 			for range 5 {
-				h, err := n.AddRunner(gateRunner(db, reg, ""))
+				h, err := n.AddRunner(gateRunner(t, db, reg, ""))
 				if errors.Is(err, ErrNodeDraining) {
 					refused.Add(1)
 					return
@@ -549,6 +549,6 @@ func TestAddAndRemoveRunnersConcurrentlyWithADrain(t *testing.T) {
 	assert.GreaterOrEqual(t, added.Load(), int32(4))
 	assert.LessOrEqual(t, refused.Load(), int32(4), "a goroutine stops at its first refusal")
 	assert.Len(t, n.hostedRunners(), 1, "every added runner left; the configured one stays")
-	_, err = n.AddRunner(gateRunner(db, reg, ""))
+	_, err = n.AddRunner(gateRunner(t, db, reg, ""))
 	require.ErrorIs(t, err, ErrNodeDraining)
 }

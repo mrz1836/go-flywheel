@@ -452,7 +452,7 @@ func TestRunDoctorReportsTheSchemaUpgradeAndRollupLag(t *testing.T) {
 
 	// A second run finds nothing to add, and after a rollup pass reports its lag.
 	seedStatsHistory(t, db, 3)
-	rollUp(t, db, flywheel.NewSQLiteDriver(db.ex))
+	rollUp(t, db, mustSQLiteDriver(t, db.ex))
 	buf.Reset()
 	cfg.Runtime.StatsRollup = Duration(-time.Second)
 	require.NoError(t, runDoctor(statusClockCtx(), &buf, "cfg.yaml", cfg, db.ex, cliTestDriver(t, db.ex)))
@@ -521,12 +521,12 @@ func TestRunServeKeepsAShortRetentionConfigStarting(t *testing.T) {
 	// Building the Node is where a refused combination of settings fails; it is
 	// checked directly rather than by running serve against a deadline, which a
 	// slow machine can spend entirely on migrating.
-	node, err := newServeNode(cfg, db.ex, flywheel.NewSQLiteDriver(db.ex), newLogger(cfg), interval)
+	node, err := newServeNode(cfg, db.ex, mustSQLiteDriver(t, db.ex), newLogger(cfg), interval)
 	require.NoError(t, err, "an existing short-retention config keeps working after the upgrade")
 	require.NotNil(t, node)
 
 	cfg.Runtime.StatsRollup = Duration(time.Minute)
-	err = runServe(context.Background(), cfg, db.ex, flywheel.NewSQLiteDriver(db.ex))
+	err = runServe(context.Background(), cfg, db.ex, mustSQLiteDriver(t, db.ex))
 	require.ErrorIs(t, err, flywheel.ErrValidation,
 		"asking for the rollup explicitly with a retention that would delete runs before they are rolled up is refused")
 }

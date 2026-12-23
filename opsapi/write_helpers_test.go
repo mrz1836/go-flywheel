@@ -51,16 +51,25 @@ type world struct {
 }
 
 // newWorld is a world over db, whose runners use the driver newDriver makes.
-func newWorld(t *testing.T, db flywheel.Executor, newDriver func(flywheel.Executor) flywheel.Driver) *world {
+func newWorld(t *testing.T, db flywheel.Executor, newDriver func(testing.TB, flywheel.Executor) flywheel.Driver) *world {
 	t.Helper()
-	return &world{t: t, db: db, driver: newDriver(db), client: flywheel.NewClient(db)}
+	return &world{t: t, db: db, driver: newDriver(t, db), client: flywheel.NewClient(db)}
+}
+
+// mustSQLiteDriver returns a SQLite Driver over db, failing the test when its
+// connection is refused.
+func mustSQLiteDriver(t testing.TB, db flywheel.Executor) flywheel.Driver {
+	t.Helper()
+	d, err := flywheel.NewSQLiteDriver(db)
+	require.NoError(t, err)
+	return d
 }
 
 // newSQLiteWorld is a world on a file-backed SQLite database in WAL mode, so a
 // node can run beside the test's writes.
 func newSQLiteWorld(t *testing.T) *world {
 	t.Helper()
-	return newWorld(t, flywheeltest.NewWALFileDB(t), flywheel.NewSQLiteDriver)
+	return newWorld(t, flywheeltest.NewWALFileDB(t), mustSQLiteDriver)
 }
 
 // queue returns a queue name no other fixture uses.

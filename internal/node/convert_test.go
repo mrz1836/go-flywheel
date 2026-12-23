@@ -59,7 +59,7 @@ func TestNodeConvertsBeforeItClaims(t *testing.T) {
 	w := &convertWorker{ran: make(chan string, 8)}
 	reg := core.NewRegistry()
 	core.Register(reg, w)
-	runner := sqliteRunner(db, reg)
+	runner := sqliteRunner(t, db, reg)
 	n, err := NewNode(NodeConfig{
 		Runners:   []core.RunnerConfig{runner},
 		Scheduler: &core.SchedulerConfig{DB: db, Client: core.NewClient(db), Driver: runner.Driver},

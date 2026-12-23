@@ -86,17 +86,18 @@ func openMigratedPostgres(t *testing.T) (*sql.DB, string) {
 func TestConstructorsRefuseATransactionPostgres(t *testing.T) {
 	t.Parallel()
 	db, dsn := openMigratedPostgres(t)
+	newDriver := func(db flywheel.Executor) (flywheel.Driver, error) { return flywheel.NewPostgresDriver(db), nil }
 
 	t.Run("database/sql", func(t *testing.T) {
 		t.Parallel()
 		tx, _, _ := sqlTxOpener(db, flywheel.DialectPostgres)(t)
-		assertConstructorsRefuse(t, flywheel.WrapSQL(db), tx, flywheel.NewPostgresDriver)
+		assertConstructorsRefuse(t, flywheel.WrapSQL(db), tx, newDriver, "Driver")
 	})
 	t.Run("pgx", func(t *testing.T) {
 		t.Parallel()
 		pool := openPgxPool(t, dsn, 0)
 		tx, _, _ := pgxTxOpener(pool)(t)
-		assertConstructorsRefuse(t, pgxexec.Wrap(pool), tx, flywheel.NewPostgresDriver)
+		assertConstructorsRefuse(t, pgxexec.Wrap(pool), tx, newDriver, "Driver")
 	})
 }
 

@@ -139,7 +139,7 @@ func TestReplayLeavesARunningJobAloneEvenWithAllowRunning(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	raw, _ := runningJob(t, ctx, d, db, "replay-allowed")
 
 	_, err := Replay(ctx, db, ReplayOpts{

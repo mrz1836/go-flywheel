@@ -123,12 +123,15 @@ func TestSQLitePragmaCheckEmbedsBatchingOpts(t *testing.T) {
 	assert.Equal(t, 7, sd.opts.SweepBatchSize, "the embedded batching opts reach the driver")
 }
 
-// TestNewSQLiteDriverLogsButReturnsDriver proves the one-argument constructor
-// keeps its error-free signature: a misconfigured connection is logged, not
-// returned, and a usable driver comes back regardless.
-func TestNewSQLiteDriverLogsButReturnsDriver(t *testing.T) {
-	db := openSQLiteRaw(t, fileDSN(t, ""), 0) // no WAL
+// TestNewSQLiteDriverReturnsTheFailedCheck proves the plain constructor refuses a
+// misconfigured connection, as the options form does, and builds on a good one.
+func TestNewSQLiteDriverReturnsTheFailedCheck(t *testing.T) {
+	d, err := NewSQLiteDriver(openSQLiteRaw(t, fileDSN(t, ""), 0)) // no WAL
+	require.ErrorIs(t, err, ErrSQLitePragma)
+	assert.Contains(t, err.Error(), "journal_mode")
+	assert.Nil(t, d)
 
-	d := NewSQLiteDriver(db)
-	assert.NotNil(t, d, "NewSQLiteDriver returns a driver even when the check fails")
+	d, err = NewSQLiteDriver(newBareSQLite(t))
+	require.NoError(t, err)
+	assert.NotNil(t, d)
 }

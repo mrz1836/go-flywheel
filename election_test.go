@@ -87,9 +87,9 @@ func registerElectScenario() {
 func newElectScheduler(
 	db flywheel.Executor, mode flywheel.ElectionMode, lease time.Duration,
 ) (*flywheel.Scheduler, error) {
-	driver := flywheel.NewSQLiteDriver(db)
-	if dialectOf(db) == flywheel.DialectPostgres {
-		driver = flywheel.NewPostgresDriver(db)
+	driver, err := driverOf(db)
+	if err != nil {
+		return nil, err
 	}
 	return flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
 		DB: db, Client: flywheel.NewClient(db), Driver: driver,

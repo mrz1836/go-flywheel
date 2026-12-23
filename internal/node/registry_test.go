@@ -114,15 +114,15 @@ func TestANodeHeartbeatsAndStopsCleanly(t *testing.T) {
 	mail := core.NewRegistry()
 	mw := &mailWorker{release: make(chan struct{})}
 	core.Register(mail, mw)
-	mailRunner := sqliteRunner(db, mail)
+	mailRunner := sqliteRunner(t, db, mail)
 	mailRunner.Queues = []string{"mail"}
 	mailRunner.ExecutorClass = "ecs"
 	mailRunner.Concurrency = 1
 
 	var logs bytes.Buffer
 	n, err := NewNode(NodeConfig{
-		Runners:          []core.RunnerConfig{sqliteRunner(db, success), mailRunner},
-		Scheduler:        &core.SchedulerConfig{DB: db, Client: core.NewClient(db), Driver: core.NewSQLiteDriver(db)},
+		Runners:          []core.RunnerConfig{sqliteRunner(t, db, success), mailRunner},
+		Scheduler:        &core.SchedulerConfig{DB: db, Client: core.NewClient(db), Driver: mustSQLiteDriver(t, db)},
 		Version:          "1.4.0",
 		Commit:           "abc1234",
 		RegistryInterval: registryTestInterval,
@@ -187,7 +187,7 @@ func TestANodeRefusesToStartWithoutTheNodeTable(t *testing.T) {
 	core.Register(reg, &ft.SuccessWorker{})
 
 	quiet := ft.NewWALFileDB(t)
-	n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(quiet, reg)}})
+	n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, quiet, reg)}})
 	require.NoError(t, err)
 	cancel, done := startNode(t, n)
 	id, err := core.Insert(context.Background(), core.NewClient(quiet), ft.SuccessArgs{V: "x"}, core.InsertOpts{})
@@ -204,7 +204,7 @@ func TestANodeRefusesToStartWithoutTheNodeTable(t *testing.T) {
 	held, err := core.Insert(context.Background(), core.NewClient(db), ft.SuccessArgs{V: "y"}, core.InsertOpts{})
 	require.NoError(t, err)
 	registering, err := NewNode(NodeConfig{
-		Runners: []core.RunnerConfig{sqliteRunner(db, reg)}, RegistryInterval: registryTestInterval,
+		Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)}, RegistryInterval: registryTestInterval,
 	})
 	require.NoError(t, err)
 	ctx, cancelRun := context.WithTimeout(context.Background(), 5*time.Second)
@@ -216,7 +216,7 @@ func TestANodeRefusesToStartWithoutTheNodeTable(t *testing.T) {
 	assert.NoError(t, ctx.Err(), "it stopped at once")
 	assert.Equal(t, string(core.StateAvailable), ft.JobState(t, db, held), "no runner started")
 
-	unregistered, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(db, reg)}})
+	unregistered, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)}})
 	require.NoError(t, err)
 	cancel, done = startNode(t, unregistered)
 	ft.WaitForJobState(t, db, held, string(core.StateSucceeded), 5*time.Second)
@@ -260,7 +260,7 @@ func TestRunsJoinTheirNodeByExecutorAndLifetime(t *testing.T) {
 	reg := core.NewRegistry()
 	core.Register(reg, &ft.SuccessWorker{})
 	n, err := NewNode(NodeConfig{
-		Runners: []core.RunnerConfig{sqliteRunner(db, reg)}, RegistryInterval: registryTestInterval,
+		Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)}, RegistryInterval: registryTestInterval,
 	})
 	require.NoError(t, err)
 	_, _ = startNode(t, n)
@@ -308,7 +308,7 @@ func TestRequestDrainStopsClaimsWithinOneHeartbeat(t *testing.T) {
 	reg := core.NewRegistry()
 	core.Register(reg, success)
 	core.Register(reg, mw)
-	runner := sqliteRunner(db, reg)
+	runner := sqliteRunner(t, db, reg)
 	runner.Queues = []string{"default", "mail"}
 	n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{runner}, RegistryInterval: registryTestInterval})
 	require.NoError(t, err)
@@ -390,7 +390,7 @@ func TestNodeRowsArePrunedOnlyPastNodeRetention(t *testing.T) {
 	}
 	scheduler := func(db core.Executor, retention time.Duration) *core.SchedulerConfig {
 		return &core.SchedulerConfig{
-			DB: db, Client: core.NewClient(db), Driver: core.NewSQLiteDriver(db), NodeRetention: retention,
+			DB: db, Client: core.NewClient(db), Driver: mustSQLiteDriver(t, db), NodeRetention: retention,
 		}
 	}
 	for _, tc := range []struct {
@@ -412,7 +412,7 @@ func TestNodeRowsArePrunedOnlyPastNodeRetention(t *testing.T) {
 			db := ft.NewWALFileDB(t)
 			seed(t, db)
 			n, err := NewNode(NodeConfig{
-				Runners:          []core.RunnerConfig{sqliteRunner(db, core.NewRegistry())},
+				Runners:          []core.RunnerConfig{sqliteRunner(t, db, core.NewRegistry())},
 				Scheduler:        tc.scheduler(db),
 				RegistryInterval: registryTestInterval,
 			})
