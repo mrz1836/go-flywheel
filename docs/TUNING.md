@@ -303,6 +303,8 @@ fails at depth: it binds one parameter per row, and PostgreSQL rejects a stateme
   batch.** A larger `BatchSize`, `SweepBatchSize` or `RetentionBatchSize` reads as 5,000, which keeps every
   statement under both databases' bind limits. A retention pass capped by `RetentionMaxBatches` therefore
   deletes at most 5,000 jobs for each batch it is allowed.
+- **`DriverOpts.FollowUpChunkSize` defaults to 500** and stops at what one insert can bind: 3,640 children
+  on PostgreSQL, 1,820 on SQLite. A larger value reads as that maximum.
 
 <br>
 

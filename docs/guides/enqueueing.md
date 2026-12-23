@@ -189,9 +189,8 @@ finalize transaction, which holds the job's row lock, so its size is capped. The
 chunks of `DriverOpts.FollowUpChunkSize` (500 by default), and at most `DriverOpts.FollowUpLimit` (10,000 by
 default) are allowed. A larger fan-out enqueues nothing and discards the job with `ErrFollowUpLimit`;
 `CompleteTx` returns that error to the worker instead. For more children than that, have the worker enqueue
-them with `InsertMany`, or spawn coordinator jobs that each return a part. Keep `FollowUpChunkSize`
-within the rows per statement above: it is not clamped, and a chunk over the database's bind limit fails the
-finalize.
+them with `InsertMany`, or spawn coordinator jobs that each return a part. A `FollowUpChunkSize` over what one insert
+can bind (3,640 children on PostgreSQL, 1,820 on SQLite) reads as that maximum.
 
 <br>
 
