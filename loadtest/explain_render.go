@@ -69,16 +69,15 @@ func (r ExplainReport) writeHeader(b *strings.Builder) {
 	b.WriteString("\n")
 }
 
-// writeLegend names the conditions, the predicate spellings, and the index
-// variants, so a cell key like A/P1/V3 is readable without the plan below it.
+// writeLegend names the conditions, the predicate spelling, and the index
+// variants, so a cell key like A/P0/V0 is readable without the plan below it.
 func (r ExplainReport) writeLegend(b *strings.Builder) {
 	b.WriteString("conditions\n")
 	for _, c := range r.Conditions {
 		fmt.Fprintf(b, "  %-4s %s\n", c.Name, c.Desc)
 	}
-	b.WriteString("\npredicate spellings\n")
+	b.WriteString("\npredicate spelling\n")
 	fmt.Fprintf(b, "  %-4s %s\n", predicateEmitted, "as the driver emits it: (executor_class = ? OR executor_class = '')")
-	fmt.Fprintf(b, "  %-4s %s\n", predicateInList, "executor_class IN (?, '') — the spelling the SQLite driver already writes")
 	b.WriteString("\nindex variants (every one installed under the name " + claimIndexName + ")\n")
 	for _, v := range r.Variants {
 		fmt.Fprintf(b, "  %-4s %s\n", v.Name, v.Desc)

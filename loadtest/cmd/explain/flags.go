@@ -35,7 +35,7 @@ type options struct {
 	// quiet suppresses the human-readable summary, for a run whose output is
 	// being piped.
 	quiet bool
-	// timeout bounds the whole run. Seeding a million rows and building six
+	// timeout bounds the whole run. Seeding a million rows and building
 	// indexes over them is minutes of work, and a run that wedged would
 	// otherwise hold a schema open indefinitely.
 	timeout time.Duration

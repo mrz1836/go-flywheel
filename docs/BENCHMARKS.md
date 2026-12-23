@@ -56,7 +56,8 @@ go run -tags=loadtest ./loadtest/cmd/scenario -jobs 100000 -runners 4 -workers 8
 go run -tags=loadtest ./loadtest/cmd/scenario -jobs 100000 -mix enqueue \
   -out docs/benchmarks/baseline-100k-enqueue.json
 
-# The claim-predicate matrix: every claim shape against every candidate index, at 1M rows.
+# The claim-predicate matrix: every claim shape with the shipped index and without it, at 1M rows.
+# The committed file also measures the candidate indexes, which commit 18df13e still carries.
 go run -tags=loadtest ./loadtest/cmd/explain -jobs 1000000 -queues 3 \
   -out docs/benchmarks/claim-plans-1m-after.txt
 
@@ -312,11 +313,16 @@ of the claim SQL — the statement lives once, built by `fmt.Sprintf` inside an 
 and a re-typed copy would drift from the runtime silently. Instead the tool **captures what the driver
 sends**: it calls `Dequeue` inside a transaction begun on a recording executor, which keeps each
 statement exactly as the driver wrote it with its bound values, inlines the values as PostgreSQL literals,
-rolls the transaction back, and `EXPLAIN (ANALYZE, BUFFERS)`-es that string. Every candidate
-spelling is derived from the captured statement by one documented `strings.Replace`, so everything except
-the clause under test is byte-identical.
+rolls the transaction back, and `EXPLAIN (ANALYZE, BUFFERS)`-es that string. For this comparison every
+candidate spelling was derived from the captured statement by one documented `strings.Replace`, so
+everything except the clause under test was byte-identical.
+
+The tool now measures only the shipped index (V0) and its absence (V−): V3 below is what ships. The
+candidate indexes and the second spelling are in the tool at commit `18df13e`; the run below is from
+commit `a21915c`, before the index changed, where V0 is the old definition.
 
 ```bash
+git checkout a21915c
 go run -tags=loadtest ./loadtest/cmd/explain \
   -jobs 1000000 -queues 3 -out docs/benchmarks/claim-plans-1m-before.txt
 ```
@@ -348,7 +354,7 @@ V0 is pulled from `flywheel.IndexSet("postgres")` rather than re-typed:
 | | Definition |
 |---|---|
 | V− | absent |
-| V0 | as shipped: `(queue, executor_class, priority, scheduled_at)` |
+| V0 | as shipped then: `(queue, executor_class, priority, scheduled_at)` |
 | V1 | V0 + `AND deleted_at IS NULL` in the predicate |
 | V2 | `(priority, scheduled_at, queue, executor_class)` + V1's predicate |
 | V3 | `(queue, priority, scheduled_at)` + V1's predicate — class dropped from the key |

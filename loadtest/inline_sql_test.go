@@ -207,7 +207,7 @@ RETURNING jobs.id`
 	for _, want := range []string{
 		"scheduled_at <= '2026-07-27 14:08:23.323+00:00'",
 		"queue IN ('q0','q1')",
-		orClassPredicate("o'brien"),
+		"(executor_class = 'o''brien' OR executor_class = '')",
 		"LIMIT 8",
 		"leased_until = '2026-07-27 14:09:23.323+00:00'",
 		"lease_token = 'MINTED-BY-THE-DRIVER'",
@@ -219,9 +219,6 @@ RETURNING jobs.id`
 	}
 	if strings.Contains(sql, "$") {
 		t.Errorf("a placeholder survived the rendering:\n%s", sql)
-	}
-	if _, err := rewriteClassPredicate(sql, "o'brien"); err != nil {
-		t.Errorf("the predicate rewrite must find the rendered class clause: %v", err)
 	}
 	pinned := pinLeaseToken(sql)
 	if !strings.Contains(pinned, "lease_token = '"+pinnedLeaseToken+"'") || strings.Contains(pinned, "MINTED") {
