@@ -7,30 +7,38 @@ your own.
 
 ## Running the daemon
 
-The [`flywheel` CLI](../../cmd/flywheel/README.md) runs the runtime as a local daemon over a SQLite file
-(zero-ops) or Postgres, and replaces cron with durable scheduled jobs — no custom Go required.
-Grab the prebuilt binary for your platform from the
-[releases page](https://github.com/mrz1836/go-flywheel/releases) and install it to `~/.local/bin`
-so `flywheel update` can keep it current (see [Install](../../cmd/flywheel/README.md#install)):
+The [`flywheel` CLI](../../cmd/flywheel/README.md) runs the runtime as a local daemon over a SQLite file or a
+PostgreSQL database. [Install it](../../cmd/flywheel/README.md#install), write a `flywheel.yaml` with the
+schedules you want ([below](#declaring-schedules)), and run it from the file's directory:
 
 ```bash
-flywheel migrate   # stand up the schema
-flywheel serve     # run runner + scheduler until Ctrl+C
-flywheel jobs ls   # inspect the queue
+flywheel doctor    # validate the config and create or upgrade the schema
+flywheel serve     # run the runners and the scheduler until Ctrl+C
 ```
+
+From another terminal, inspect it:
+
+```bash
+flywheel status    # queue health, schedules, recent failures
+flywheel jobs ls   # the jobs, newest first
+```
+
+With no config, `flywheel` uses a SQLite file in your user config directory and no schedules.
 
 <br>
 
 ## Declaring schedules
 
-Declare your jobs in `flywheel.yaml` — each run is retried, audited, and overlap-protected,
-strictly better than a crontab line. Pick the worker that matches what you run locally: `shell`
-(a `.sh` file or inline snippet), `python` (a script, `-m` module, or `-c` snippet), `mage`
-(magex/mage build targets), `exec` (any binary), or `http` (call a URL):
+Declare your jobs in `flywheel.yaml`. Each run is retried on failure and recorded with its output. Pick the
+worker that matches what you run: `shell` (a script file or an inline snippet), `python` (a script, a `-m`
+module, or a `-c` snippet), `mage` (magex/mage build targets), `exec` (any command), or `http` (a URL):
 
 ```yaml
+db:
+  sqlite: ~/.local/state/flywheel/flywheel.db
+
 schedules:
-  - slug: nightly-maintenance      # a shell script — file or inline, no +x needed
+  - slug: nightly-maintenance      # a shell script; it needs no executable bit
     every: 24h
     worker: shell
     shell:
@@ -38,14 +46,14 @@ schedules:
       args: ["--verbose"]
       timeout_seconds: 600
 
-  - slug: hourly-sync              # a Python script — resolves python3, then python
+  - slug: hourly-sync              # a Python script, run with python3, or python
     cron: "0 * * * *"
     worker: python
     python:
-      script: /opt/hermes/sync.py
+      script: /opt/scripts/sync.py
       args: ["--since=1h"]
 
-  - slug: repo-deps-update         # magex/mage targets — the Go-native task runner
+  - slug: repo-deps-update         # magex/mage build targets
     every: 24h
     worker: mage
     mage:
@@ -57,14 +65,20 @@ schedules:
     worker: http
     http:
       url: https://gateway.internal/healthz
+    overlap: skip                  # hold a check back while the last one is still running
+    catch_up: latest               # after downtime, run one check, not every missed one
 ```
 
 The file is the source of truth: `serve` applies it on every start, disables the schedules it does
-not name, and re-creates a declared schedule deleted while it runs. Every run's stdout, stderr, and
-exit code are captured to the `job_runs` audit trail — inspect them with `flywheel jobs inspect <id>`. Prefer to wire it from Go? The
-[examples/local-tasks](../../examples/local-tasks) program registers the shell, python, and mage
-workers and schedules one of each. See the [CLI README](../../cmd/flywheel/README.md) for every
-command, the config reference, and the macOS launchd setup.
+not name, and re-creates a declared schedule deleted while it runs. To stop one until further notice, use
+`flywheel schedule pause`, which survives a restart.
+
+Each command's stdout, stderr and exit code are stored with its run: `flywheel jobs inspect <id>` shows them.
+
+The [CLI README](../../cmd/flywheel/README.md) has every command, [every setting](../../cmd/flywheel/README.md#configuration),
+timeouts, stopping, and the macOS launchd setup. To do the same from Go,
+[examples/local-tasks](../../examples/local-tasks) registers the shell, python and mage workers and schedules
+the shell one.
 
 <br>
 
