@@ -981,6 +981,9 @@ can store is capped, and a cut record says so:
 - **Panics.** A worker that panics fails its attempt with `jobs: worker panicked: <value>`, and the run's
   `error_payload` keeps the goroutine's stack at the panic (`"stack"`, up to 16 KiB), which
   `JobRunView.ErrorStack` reports.
+- **Bytes PostgreSQL cannot store.** A NUL or invalid UTF-8 in an output, an error, a stack, or a
+  follow-up's args or metadata is stored as U+FFFD, on both databases, so a stray byte in a command's
+  output does not cost the run its record.
 
 **The lifetime of `job_runs.id`, so you can decide your FK's `ON DELETE`:**
 

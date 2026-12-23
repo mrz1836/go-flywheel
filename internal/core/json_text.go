@@ -1,9 +1,13 @@
 package core
 
 import (
+	"bytes"
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
+	"unicode/utf8"
 )
 
 // jsonText is a JSON column's value: the bytes stored, as every row struct
@@ -68,3 +72,43 @@ func (j *jsonText) UnmarshalJSON(b []byte) error {
 
 // String returns the stored JSON as text.
 func (j jsonText) String() string { return string(j) }
+
+// storableText returns s with each NUL, and each run of bytes that is not UTF-8,
+// replaced by U+FFFD. PostgreSQL refuses both in a text column, so text a worker
+// supplies passes through it before a finalize writes it, on SQLite too, so the
+// two record the same. Text that holds neither is returned as it is.
+func storableText(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "\uFFFD")
+}
+
+// storableJSON is storableText for encoded JSON, in keys as in values: jsonb
+// refuses the escape \u0000, and the text it is parsed from must be UTF-8, which
+// a json.RawMessage need not be. A backslash that is itself escaped starts no
+// escape, so the text \\u0000, a backslash and five characters, is left alone. b
+// is never written to, and is returned as it is when there is nothing to replace.
+func storableJSON(b []byte) []byte {
+	const nul, replacement = `\u0000`, `\ufffd`
+	if !utf8.Valid(b) {
+		b = bytes.ToValidUTF8(b, []byte("\uFFFD"))
+	}
+	copied := false
+	for from := 0; ; {
+		i := bytes.Index(b[from:], []byte(nul))
+		if i < 0 {
+			return b
+		}
+		i += from
+		before := i
+		for before > 0 && b[before-1] == '\\' {
+			before--
+		}
+		if (i-before)%2 != 0 {
+			from = i + 1
+			continue
+		}
+		if !copied {
+			b, copied = slices.Clone(b), true
+		}
+		from = i + copy(b[i:], replacement)
+	}
+}

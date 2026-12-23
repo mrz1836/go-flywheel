@@ -796,12 +796,16 @@ func runFinalizeUpdate(
 // is byte-identical in shape to one a real failed attempt produced — same cap,
 // same rune-safe cut, same payload keys.
 //
+// A NUL or invalid UTF-8 in either is replaced first (storableText), so no error
+// text can fail the write that records it.
+//
 // The payload holds "message", the stored message. A message cut at the cap
 // also carries "truncated": true and "message_bytes", its length before the
 // cut, so a reader can tell a cut message from a whole one; error_message itself
 // stays a plain prefix of what the worker returned. A recovered panic's stack,
 // when given, is kept as "stack", at most 16 KiB.
 func runErrorFields(message, stack string) (string, jsonText, error) {
+	message = storableText(message)
 	stored := truncate(message, maxErrorMessage)
 	fields := map[string]any{"message": stored}
 	if len(stored) < len(message) {
@@ -809,7 +813,7 @@ func runErrorFields(message, stack string) (string, jsonText, error) {
 		fields["message_bytes"] = len(message)
 	}
 	if stack != "" {
-		fields["stack"] = truncate(stack, maxPanicStack)
+		fields["stack"] = truncate(storableText(stack), maxPanicStack)
 	}
 	payload, err := json.Marshal(fields)
 	if err != nil {
@@ -835,7 +839,9 @@ type TruncatedOutput struct {
 
 // marshalRunOutput renders a worker's structured output into the job_runs.output
 // payload. A nil output stores no value, leaving the column NULL, and an output
-// whose JSON is larger than maxBytes stores a TruncatedOutput instead. It is
+// whose JSON is larger than maxBytes stores a TruncatedOutput instead. A NUL or
+// invalid UTF-8 in it is replaced (storableJSON), so output captured from a
+// command or a response cannot fail the write that records the run. It is
 // shared by the finalize path and SeedRun so both land the same bytes in the
 // column ListRuns reads back.
 func marshalRunOutput(output any, maxBytes int) (jsonText, error) {
@@ -846,6 +852,7 @@ func marshalRunOutput(output any, maxBytes int) (jsonText, error) {
 	if err != nil {
 		return nil, fmt.Errorf("jobs: marshal output: %w", err)
 	}
+	out = storableJSON(out)
 	if len(out) <= maxBytes {
 		return jsonText(out), nil
 	}
@@ -1183,6 +1190,10 @@ const renewLeasePostgresSQL = `UPDATE jobs SET ` +
 // sweep; none on a control's context). A refused one fails the transaction that
 // inserts the row; an inherited key never does.
 //
+// A NUL or invalid UTF-8 in its args or metadata is replaced (storableJSON): the
+// row is written in the transaction that records finished work, which PostgreSQL
+// would otherwise refuse.
+//
 // It preserves the child's asymmetry with a top-level Insert: a child may carry a
 // UniqueKey and, when fu.Parent, a parent_job_id, but never a UniqueActiveKey. It
 // is shared by InsertChild (one child), insertFollowUps (the chunked fan-out), and
@@ -1217,10 +1228,10 @@ func buildChildRow(
 		ID:            ids.NewID(),
 		CreatedAt:     now.stamp(),
 		UpdatedAt:     now.stamp(),
-		Metadata:      st.metadata,
+		Metadata:      storableJSON(st.metadata),
 		Kind:          fu.Kind,
 		Queue:         queue,
-		Args:          jsonText(payload),
+		Args:          storableJSON(payload),
 		Priority:      orInt(routed.Priority, defaultPriority),
 		State:         string(StateAvailable),
 		MaxAttempts:   orInt(routed.MaxAttempts, defaultMaxAttempts),
@@ -1727,6 +1738,11 @@ func insertFollowUps(
 		if err != nil {
 			return 0, &refusedResultError{cause: err}
 		}
+		if now.postgres && storableText(fu.UniqueKey) != fu.UniqueKey {
+			// Replacing bytes could make two keys one and silently drop a child.
+			return 0, &refusedResultError{cause: newValidationError("follow-up unique key",
+				"holds a NUL or invalid UTF-8, which PostgreSQL cannot store")}
+		}
 		rows[i] = row
 	}
 
@@ -1825,7 +1841,7 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 	if err != nil {
 		return "", nil, fmt.Errorf("jobs: marshal barrier spec: %w", err)
 	}
-	return b.Kind, jsonText(specJSON), nil
+	return b.Kind, storableJSON(specJSON), nil
 }
 
 // fireBarrierIfCompleteOn enqueues a parent's barrier continuation when the
