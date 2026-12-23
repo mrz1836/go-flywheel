@@ -20,7 +20,7 @@ import (
 // source, the probe stays on as its regression test.
 //
 // Confirmed and fixed:
-//   - B1: truncate split multi-byte runes (driver.go) — now rune-aware.
+//   - B1: truncate split multi-byte runes (finalize.go) — now rune-aware.
 //   - B2: Scheduler.Tick starved later definitions after one fire error
 //     (scheduler.go) — now isolates per definition and aggregates with
 //     errors.Join.

@@ -136,7 +136,7 @@ func TestSQLiteDequeueSurfacesRowConversionError(t *testing.T) {
 	require.Error(t, err, "a row whose tags cannot be decoded aborts the claim transaction")
 }
 
-// --- driver.go Finalize / insertFollowUps / Sweep error branches ----------------
+// --- finalize.go and sweep.go error branches ------------------------------
 
 // TestFinalizeSurfacesLoadStubError proves Finalize surfaces a failure loading
 // the run stub it must read to compute the attempt duration. The transaction
