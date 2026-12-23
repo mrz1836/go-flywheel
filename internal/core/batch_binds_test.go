@@ -277,6 +277,39 @@ func TestOversizedFollowUpChunkSplitsAtTheBindLimit(t *testing.T) {
 	}
 }
 
+// TestQueueSamplesSplitAtTheBindLimit proves a sample of more queues than one
+// insert can bind is written whole, each queue once.
+func TestQueueSamplesSplitAtTheBindLimit(t *testing.T) {
+	t.Parallel()
+	for _, dialect := range bindDialects() {
+		t.Run(string(dialect.name), func(t *testing.T) {
+			t.Parallel()
+			log := &boundLog{}
+			ex := &bindRecorder{next: discardExec{dialect: dialect.name}, log: log}
+			write := func(queues int) {
+				depths := make([]QueueDepth, queues)
+				for i := range depths {
+					depths[i].Queue = "q" + strconv.Itoa(i)
+				}
+				require.NoError(t, writeQueueSamples(t.Context(), ex, depths, rollupBase))
+			}
+			write(1)
+			cols := len(log.take()[0].args)
+			fits := dialect.binds / cols
+			for queues, want := range map[int][]int{0: nil, fits: {fits}, fits + 1: {fits, 1}} {
+				write(queues)
+				perStatement, bound := rowsPerStatement(t, log, cols, dialect.binds)
+				assert.Equal(t, want, perStatement, "%d queues", queues)
+				for i := range queues {
+					if !assert.Equal(t, "q"+strconv.Itoa(i), bound[i*cols], "every queue is written once, in order") {
+						break
+					}
+				}
+			}
+		})
+	}
+}
+
 // TestRollupUpsertSplitsAtTheBindLimit proves an hour's rows go in one statement
 // up to the last row the dialect can bind and in two from the next, with every
 // row's values in one of them, in order, and none twice.

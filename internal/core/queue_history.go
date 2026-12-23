@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -186,7 +187,7 @@ func (s *Scheduler) sampleQueuesOnce(ctx context.Context) {
 }
 
 // queueSampleColumns is the column list of a queue-sample insert, in the order
-// sampleQueues binds them, and queueSampleColumnCount the values one sample
+// writeQueueSamples binds them, and queueSampleColumnCount the values one sample
 // binds.
 const (
 	queueSampleColumns     = `queue, sampled_at, ready, scheduled_ahead, running, paused, oldest_ready_ms`
@@ -201,8 +202,8 @@ const (
 //	ON CONFLICT DO NOTHING
 //
 // At seven values a queue, a statement fits 4,680 queues under SQLite's limit
-// of 32,766 values and 9,362 under PostgreSQL's 65,535, so a sample of every
-// queue is one statement.
+// of 32,766 values and 9,362 under PostgreSQL's 65,535, so writeQueueSamples
+// sends one for a sample of every queue but the widest.
 func insertQueueSamplesSQL(n int) string {
 	const head = `INSERT INTO job_queue_samples (` + queueSampleColumns + `) VALUES `
 	const tail = ` ON CONFLICT DO NOTHING`
@@ -215,8 +216,8 @@ func insertQueueSamplesSQL(n int) string {
 }
 
 // sampleQueues is sampleQueuesOnce's work, returning its error. The insert and
-// the prune are a statement each, in one transaction, so on the leader the
-// fence check guards both (election.go).
+// the prune are in one transaction, so on the leader the fence check guards both
+// (election.go).
 func (s *Scheduler) sampleQueues(ctx context.Context) error {
 	// One now for the sample, its depths' ages and the prune: the database's on
 	// PostgreSQL, read once, unless the context carries a clock.
@@ -230,15 +231,8 @@ func (s *Scheduler) sampleQueues(ctx context.Context) error {
 		return err
 	}
 	return inTx(ctx, s.db, func(ex Executor) error {
-		if len(depths) > 0 {
-			args := make([]any, 0, len(depths)*queueSampleColumnCount)
-			for _, d := range depths {
-				args = append(args, d.Queue, now, d.Ready, d.ScheduledAhead, d.Running, d.Paused,
-					d.OldestReadyAge.Milliseconds())
-			}
-			if _, err := ex.Exec(ctx, insertQueueSamplesSQL(len(depths)), args...); err != nil {
-				return fmt.Errorf("write queue samples: %w", err)
-			}
+		if err := writeQueueSamples(ctx, ex, depths, now); err != nil {
+			return fmt.Errorf("write queue samples: %w", err)
 		}
 		if _, err := ex.Exec(ctx, `DELETE FROM job_queue_samples WHERE sampled_at < $1`,
 			now.Add(-s.queueSampleRetention)); err != nil {
@@ -246,4 +240,21 @@ func (s *Scheduler) sampleQueues(ctx context.Context) error {
 		}
 		return nil
 	})
+}
+
+// writeQueueSamples writes a sample at now of each of depths on ex, in as many
+// statements as the dialect's bind limit needs: one, for any ordinary number of
+// queues.
+func writeQueueSamples(ctx context.Context, ex Executor, depths []QueueDepth, now time.Time) error {
+	for chunk := range slices.Chunk(depths, maxBinds(dialectOf(ex))/queueSampleColumnCount) {
+		args := make([]any, 0, len(chunk)*queueSampleColumnCount)
+		for _, d := range chunk {
+			args = append(args, d.Queue, now, d.Ready, d.ScheduledAhead, d.Running, d.Paused,
+				d.OldestReadyAge.Milliseconds())
+		}
+		if _, err := ex.Exec(ctx, insertQueueSamplesSQL(len(chunk)), args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
