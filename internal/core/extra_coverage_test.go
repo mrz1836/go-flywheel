@@ -512,9 +512,12 @@ func TestEnqueueBucketDefaultsEmptyPayload(t *testing.T) {
 	sched := newScheduler(t, db)
 
 	def := jobPeriodicRow{Slug: "e", Kind: "cov.k", Queue: "periodic", ArgsTemplate: nil}
-	_, ok, err := sched.enqueueBucket(ctx, def, now)
+	id, ok, err := sched.enqueueBucket(ctx, def, now)
 	require.NoError(t, err)
 	assert.True(t, ok, "the enqueue with a defaulted empty payload succeeds")
+	var args string
+	require.NoError(t, db.QueryRow(ctx, `SELECT args FROM jobs WHERE id = $1`, id).Scan(&args))
+	assert.Equal(t, "{}", args, "no template enqueues an empty object")
 }
 
 // TestEnqueueBucketCollisionIsNoOp proves a bucketed unique_key collision is a

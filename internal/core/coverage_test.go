@@ -357,21 +357,25 @@ func TestPollOnceDequeueErrorPropagates(t *testing.T) {
 
 // --- runner.Run loop --------------------------------------------------------
 
+// TestRunnerRunStopsOnContextCancel proves Run works the queue until its context
+// is cancelled, then returns that cancellation.
 func TestRunnerRunStopsOnContextCancel(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
+	db := newWALFileDB(t)
 	reg := NewRegistry()
 	Register(reg, &successWorker{})
 	r := newRunner(t, db, reg)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	_, err := Insert(ctx, NewClient(db), successArgs{V: "x"}, InsertOpts{})
+	defer cancel()
+	id, err := Insert(ctx, NewClient(db), successArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
 
 	done := make(chan error, 1)
 	go func() { done <- r.Run(ctx) }()
 
-	time.Sleep(50 * time.Millisecond)
+	require.Eventually(t, func() bool { return jobState(t, db, id) == string(StateSucceeded) },
+		10*time.Second, 2*time.Millisecond, "Run works the queue")
 	cancel()
 
 	select {
@@ -384,18 +388,32 @@ func TestRunnerRunStopsOnContextCancel(t *testing.T) {
 
 // --- scheduler.Run loop -----------------------------------------------------
 
+// TestSchedulerRunStopsOnContextCancel proves Run fires due periodics and
+// reclaims expired leases on its tickers until its context is cancelled, then
+// returns that cancellation.
 func TestSchedulerRunStopsOnContextCancel(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
+	db := newWALFileDB(t)
 	sched := newScheduler(t, db)
 	sched.tickInterval = 5 * time.Millisecond
 	sched.sweepInterval = 5 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	now := time.Now().UTC()
+	interval := 3600
+	require.NoError(t, createPeriodic(ctx, db, &jobPeriodicRow{
+		Slug: "due", Kind: "cov.periodic", IntervalSeconds: &interval, NextRunAt: now.Add(-time.Minute),
+	}))
+	expired, _ := seedExpiringJob(t, db, noGraceSQLiteDriver(db), now.Add(-time.Hour), 1, 5)
+
 	done := make(chan error, 1)
 	go func() { done <- sched.Run(ctx) }()
 
-	time.Sleep(40 * time.Millisecond) // let both the tick and sweep tickers fire
+	require.Eventually(t, func() bool { return countRows(t, db, "jobs WHERE kind = $1", "cov.periodic") == 1 },
+		10*time.Second, 2*time.Millisecond, "the tick fires the due periodic")
+	require.Eventually(t, func() bool { return jobState(t, db, expired.ID) == string(StateAvailable) },
+		10*time.Second, 2*time.Millisecond, "the sweep reclaims the expired lease")
 	cancel()
 
 	select {

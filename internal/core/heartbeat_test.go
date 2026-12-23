@@ -254,6 +254,8 @@ func TestNewSchedulerRefusesAnEmptyHealthQueue(t *testing.T) {
 		"a scheduler config refusal keeps its prefix, got %q", err.Error())
 }
 
+// TestSchedulerRunNoHeartbeatWhenIntervalZero proves a zero HealthSampleInterval
+// builds no heartbeat activity, and a Scheduler ticking without one logs none.
 func TestSchedulerRunNoHeartbeatWhenIntervalZero(t *testing.T) {
 	t.Parallel()
 	db := newWALFileDB(t)
@@ -264,15 +266,25 @@ func TestSchedulerRunNoHeartbeatWhenIntervalZero(t *testing.T) {
 	sched := newSchedulerCfg(t, SchedulerConfig{
 		DB: db, Client: NewClient(db),
 		Logger:        slog.New(handler),
-		TickInterval:  time.Hour,
+		TickInterval:  time.Millisecond,
 		SweepInterval: time.Hour,
 		// HealthSampleInterval left zero: the heartbeat is disabled.
 	})
+	for _, a := range sched.activities() {
+		assert.NotEqual(t, "health", a.name, "a zero interval builds no heartbeat activity")
+	}
 
+	interval := 3600
+	require.NoError(t, createPeriodic(ctx, db, &jobPeriodicRow{
+		Slug: "due", Kind: "hb.periodic", IntervalSeconds: &interval, NextRunAt: now.Add(-time.Minute),
+	}))
 	runCtx, cancel := context.WithCancel(ctx)
-	go func() { _ = sched.Run(runCtx) }()
-	time.Sleep(50 * time.Millisecond)
+	done := make(chan error, 1)
+	go func() { done <- sched.Run(runCtx) }()
+	require.Eventually(t, func() bool { return countRows(t, db, "jobs WHERE kind = $1", "hb.periodic") == 1 },
+		10*time.Second, 2*time.Millisecond, "the Scheduler is ticking")
 	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
 
 	assert.False(t, handler.has("jobs: queue health"), "a zero interval arms no heartbeat ticker")
 }
