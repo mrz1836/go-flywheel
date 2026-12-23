@@ -99,7 +99,8 @@ worker only: the finalize, and the follow-ups it inserts, run on the Runner's ow
 **Enqueue is idempotent under a unique key, and enqueue-in-transaction is atomic with your state.** An
 insert carrying `UniqueKey` collides with any job that bears that key, terminal or not, and returns
 `ErrAlreadyEnqueued` instead of creating a duplicate; `UniqueActiveKey` does the same only while a job is
-still live. A `UniqueKey` holds for as long as its job's row exists: retention's hard delete frees it, so
+still live. A `UniqueKey` holds until its job is deleted: `DeleteJob`, `PurgeJob`, and retention each free it, and
+`RestoreJob` does not take it back, so
 an "at most once, ever" that must outlive retention needs the key kept somewhere retention does not prune
 (see [`COOKBOOK.md`](COOKBOOK.md)). The error is an `*AlreadyEnqueuedError` that names the job holding the key (`errors.As`), so
 a caller can join that job instead of dropping the request. Passing `InsertOpts.Exec`, your transaction

@@ -391,7 +391,8 @@ building a Scheduler, calls `SweepWithOptions` with its runners' driver.
 **`jobs`** — one row per job. Stable for SQL: `id`, `kind`, `queue`, `state`, `attempt`, `max_attempts`,
 `priority`, `executor_class`, `parent_job_id`, `created_at` (enqueue time), `scheduled_at` (claimable at;
 moves on retry and snooze), `finalized_at` (set once, on reaching a terminal state), `updated_at` (moves on
-every transition *and every lease renewal* — a liveness signal, not a start time), `deleted_at`.
+every transition *and every lease renewal* — a liveness signal, not a start time), `deleted_at` (set
+while the job is deleted, `NULL` otherwise: say `deleted_at IS NULL` to read live jobs).
 
 **`job_runs`** — one row per attempt: inserted with `outcome = 'started'` when the attempt begins, updated
 once when it ends (by its finalize, or by the lease sweep if its process died).
@@ -482,10 +483,10 @@ made the change, and never updated. Rows outlive the jobs and schedules they nam
 | `id` | the entry's id |
 | `created_at` | when the control made the change, in UTC; the entries one transaction wrote share it and order by `id` |
 | `target_type`, `target_id` | what changed: `job` and the job's id, `periodic` and the schedule's slug, `queue` and the queue's name, or `node` and the node's id. `target_id` is text whatever type your schema gives `jobs.id`: compare it with bound values, never join it to another table's key |
-| `action` | `retried`, `replayed`, `cancelled`, `paused`, `resumed`, `activated`, `deactivated`, `deleted`, `triggered` or `fires_skipped` on a schedule, or `drain_requested` on a node |
+| `action` | `retried`, `replayed`, `cancelled`, `paused`, `resumed`, `activated`, `deactivated`, `deleted`, `restored` or `purged` on a job, `triggered` or `fires_skipped` on a schedule, or `drain_requested` on a node |
 | `actor_type`, `actor_id` | who ran the control: `user`, `agent`, or `system` (a control called with no actor), and the host's id for them |
 | `reason`, `source`, `request_id` | why they ran it, the channel they used (`cli` from the CLI), and the request it came from; `''` when absent |
-| `details` | a JSON object: `from_state` on every job entry; the retry options (`force`, `allow_running`, `reset_attempts`, `budget`, `delay_ms`) on `retried` and `replayed`; `was_running` on `cancelled`; `via` (`parent` or `replay`) and `parent_job_id` (with `via: parent`) on the entries a batched control wrote; `job_id`, the job the run enqueued, on `triggered`; `from` and `to`, the next fire before and after in UTC, on `fires_skipped`; `{}` on a schedule's other entries, a queue's, or a node's |
+| `details` | a JSON object: `from_state` on every job entry; the retry options (`force`, `allow_running`, `reset_attempts`, `budget`, `delay_ms`) on `retried` and `replayed`; `was_running` on `cancelled`; `kind` and `state` on `deleted`, `restored` and `purged`, with the `unique_key` and `unique_active_key` a `deleted` job had and the `deleted_at` of a `restored` one; `via` (`parent` or `replay`) and `parent_job_id` (with `via: parent`) on the entries a batched control wrote; `job_id`, the job the run enqueued, on `triggered`; `from` and `to`, the next fire before and after in UTC, on `fires_skipped`; `{}` on a schedule's other entries, a queue's, or a node's |
 
 **`job_kinds`** — the published kind catalog: one row per kind `PublishKinds` has published, upserted
 by each publish and never deleted, so a kind no release registers any more keeps its row with an old
@@ -565,7 +566,7 @@ against. Its tokens and refill time are internal; the key and the overrides are 
 
 **`job_run_logs`** — the lines workers logged, one row per line an attempt captured: written only by a
 Runner with `RunnerConfig.CaptureLogs` set, on the attempt's heartbeat and once after its finalize, never
-updated, and deleted with the job's runs (retention, `DeleteJob`, a `BulkJobs` delete), before the runs.
+updated, and deleted with the job's runs (retention, `PurgeJob`), before the runs.
 Stable for SQL; `ListRunLogs` reads it:
 
 | Column | Meaning |
@@ -789,7 +790,8 @@ filtered job list. Every field narrows the match, and the values within a field 
 | `Fingerprint` | a job whose latest attempt stored this error fingerprint, 16 lowercase hex characters, as [error groups](#error-groups-what-is-failing) name them |
 | `ErrorContains` | a job whose latest attempt's error message contains this text, in any case, with `%`, `_`, and `\` matching only themselves; within a created window of at most `MaxContainmentWindow`, on PostgreSQL |
 
-Soft-deleted jobs never match. Each `JobListItem` is the job's `JobView`, its metadata as stored, and
+Soft-deleted jobs never match, unless `Deleted` is set, which lists those alone, each with its `DeletedAt`.
+Each `JobListItem` is the job's `JobView`, its metadata as stored, and
 `LatestRun`, a `RunSummary` of the run of the attempt the job names: its outcome, error class, and the
 error's first line, cut at 256 bytes. No list loads args.
 
@@ -1015,7 +1017,7 @@ audit log) written through it commits or rolls back with the change; the hook's 
 and is returned. A host that already wraps each control in a transaction of its own, and hands the control
 that transaction, writes its record there and needs no hook.
 
-**Retention.** Entries outlive the jobs they name: retention and deletes of jobs keep them.
+**Retention.** Entries outlive the jobs they name: retention, deletes and purges of jobs keep them.
 `SchedulerConfig.AuditRetention` prunes entries older than it on the retention cadence, and
 `DeleteAuditEntries` / `DeleteAuditEntriesWithOptions` do it on demand, oldest first, in batches.
 
@@ -1262,6 +1264,7 @@ func authorize(r *http.Request, act opsapi.Action, t opsapi.Target) (flywheel.Ac
   | Action | Routes |
   |---|---|
   | `jobs.read` | `/v1/jobs`, `/v1/jobs/count`, `/v1/jobs/active`, `/v1/jobs/{id}`, and its `/children`, `/tree` and `/progress` |
+  | `deleted_jobs.read` | `/v1/deleted-jobs`, `/v1/deleted-jobs/count`: the deleted jobs, with `/v1/jobs`' filters |
   | `runs.read` | `/v1/jobs/{id}/runs`, and `/v1/runs/running`, `/finished`, `/failures`, `/slow` and `/finishes` |
   | `logs.read` | `/v1/runs/{id}/logs` |
   | `queues.read` | `/v1/queues`, `/v1/queues/{queue}/history` |
@@ -1378,7 +1381,9 @@ api, err := opsapi.New(opsapi.Config{
 | `POST /v1/jobs/{id}/cancel`, `/pause`, `/resume` | `jobs.cancel`, `jobs.pause`, `jobs.resume` | `CancelJob`, `PauseJob`, `ResumeJob` | 204 |
 | `POST /v1/jobs/{id}/reschedule` | `jobs.reschedule` | `RescheduleJob` | 204 |
 | `PUT /v1/jobs/{id}/priority` | `jobs.reprioritize` | `SetJobPriority` | 204 |
-| `DELETE /v1/jobs/{id}` | `jobs.delete` | `DeleteJob` | 204 |
+| `DELETE /v1/jobs/{id}` | `jobs.delete` | `DeleteJob`, which erases nothing | 204 |
+| `POST /v1/jobs/{id}/restore` | `jobs.restore` | `RestoreJob` | 204 |
+| `POST /v1/jobs/{id}/purge` | `jobs.purge` | `PurgeJob`, which cannot be undone | 204 |
 | `POST /v1/jobs/{id}/children/pause`, `/resume`, `/cancel` | `children.pause`, `children.resume`, `children.cancel` | `PauseByParent`, `ResumeByParent`, `CancelByParent` | 200, `ScopeResult` |
 | `POST /v1/jobs/{id}/children/replay` | `children.replay` | `ReplayByParent` | 200, `ScopeResult` |
 | `POST /v1/replay` | `replay.apply` | `Replay` | 200, `ScopeResult` |
@@ -1447,8 +1452,8 @@ does.
 |---|---|
 | retry, retry-running | 204: the job is retried again, its `scheduled_at` now, and another entry is recorded |
 | cancel | 409 `job_terminal` |
-| delete | 404 `job_not_found` |
-| pause, resume, priority; queue pause, resume, concurrency; schedule pause, resume; budget; drain | 204, and nothing changes or is recorded |
+| delete, purge | 404 `job_not_found` |
+| pause, resume, priority, restore; queue pause, resume, concurrency; schedule pause, resume; budget; drain | 204, and nothing changes or is recorded |
 | reschedule | 204: the same time is written again, with another entry |
 | children controls, replay | 200, `changed` 0 |
 | bulk | 200: whatever the selection still holds in the action's source states is changed again |
@@ -1586,7 +1591,7 @@ dashboard moves between them unchanged ([`RUNBOOK.md`](RUNBOOK.md#reading-the-me
 
 ## Retention and the rollup
 
-Retention deletes old jobs with their runs, finish-log entries, and captured log lines; the rollups outlive
+Retention deletes old jobs, soft-deleted ones included, with their runs, finish-log entries, and captured log lines; the rollups outlive
 them, which is what makes month-over-month trends possible on a database that keeps a week of jobs. The two
 are coupled so the rollup never loses data:
 

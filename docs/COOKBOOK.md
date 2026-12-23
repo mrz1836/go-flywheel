@@ -46,6 +46,9 @@ _, err = flywheel.ReplayByParent(ctx, db, parentJobID, flywheel.ReplayOpts{})
 If a later run is *expected* rather than exceptional, you want recipe 2 instead — `UniqueActiveKey` frees
 on a terminal state.
 
+**Deleting the job frees the key.** `DeleteJob`, a bulk delete, and `PurgeJob` free it at once, and
+`RestoreJob` brings the job back without it.
+
 **Retention frees the key.** `DeleteFinishedJobs` (and the scheduler's retention pass) hard-deletes a
 terminal job once it is older than the window, and with the row goes the key: the next `Insert` with it
 lands and runs the work again. When "at most once" has to outlive retention, hold the key where retention
@@ -189,7 +192,8 @@ finished starts the next run: the key freed when the job did.
   replica: a lagging replica has not seen a job enqueued — or named by a collision — a moment ago, so
   the wait returns `ErrJobNotFound` for work that exists, and the join falls apart.
 - **A job that is gone returns `ErrJobNotFound` at once.** That includes one retention deleted mid-wait,
-  and a soft-deleted holder: it still holds its key, so a collision can name it, but no read finds it.
+  and one deleted mid-wait. `DeleteJob` frees the job's keys, but a job you soft-deleted with an `UPDATE` of
+  your own still holds its key, so a collision can name it, and no read finds it.
 - **Polling is cheap and backs off.** One primary-key read at once, then every 500 ms doubling to a 5 s
   ceiling. `WaitForJobWithOptions` takes `WaitOpts` to change the cadence, or to return early on a live
   state — `States: []flywheel.JobState{flywheel.StateRunning}` returns once a runner has claimed the job.
@@ -367,7 +371,7 @@ before writing, kept only because the write and the job's completion commit apar
 
 | You want | Key | Collides with | Frees when | Re-enqueuable? |
 |---|---|---|---|---|
-| At most once | `UniqueKey` | any job that bears the key, terminal or not | only when retention deletes that job | No while its row exists — replay the row instead |
+| At most once | `UniqueKey` | any job that bears the key, terminal or not | that job is deleted, purged, or removed by retention | No until then — replay the row instead |
 | At most one active per subject | `UniqueActiveKey` (any prefix but the reserved `flywheel:periodic:`) | a still-live job with the key | the job reaches a terminal state | Yes, once the active one finishes |
 | One live fire of a periodic schedule | `PeriodicSpec.Overlap: OverlapSkip`, which sets `UniqueActiveKey` `flywheel:periodic:<slug>` on each fire | a still-live fire of the schedule | the fire reaches a terminal state | the next bucket fires; the buckets in between are skipped |
 | Join the in-flight job and wait for its result | `UniqueActiveKey` + `AlreadyEnqueuedError` + `WaitForJob` | a still-live job with the key | the job reaches a terminal state | Yes, once the active one finishes |

@@ -986,7 +986,7 @@ can store is capped, and a cut record says so:
 | Before your worker body runs | The row is **committed** with outcome `started`. A side-effect row written during the attempt can reference it immediately, and it survives a rollback of your own work. |
 | Attempt finishes | The same row is updated in place with the outcome, timings, cost, and `Result.Output`. |
 | Process crashes mid-attempt | The lease sweep marks the row `crashed`, with the state it left the job in (`available`, or `discarded` when that was the job's last attempt or its `MaxCrashes`-th crash). The sweep crashes only the run of the attempt it reclaimed: an older attempt that a retry with `AllowRunning` left running keeps its row `started` until it returns. It is **not deleted**, so your FK never dangles. |
-| Retention runs | The only thing that removes it. `DeleteFinishedJobs` deletes `job_runs` **before** `jobs`, so a host FK onto `job_runs.id` wants **`ON DELETE SET NULL`** — or leave retention disabled. |
+| Retention runs | That, or a `PurgeJob` of the job, is all that removes it; `DeleteJob` keeps it. `DeleteFinishedJobs` deletes `job_runs` **before** `jobs`, so a host FK onto `job_runs.id` wants **`ON DELETE SET NULL`** — or leave retention disabled. |
 
 Need run history that no worker produced — fixtures, a backfill, an import? `flywheel.SeedRun` writes a
 `job_runs` row directly through the executor you pass it (your transaction, wrapped, to write it there),
@@ -1110,7 +1110,7 @@ describe work that happened.
 table's primary key. Page on with `AfterSeq` set to the last `Seq` read. `flywheel jobs logs <run-id>` is the
 same read from the CLI.
 
-**Pruning.** A job's lines are deleted with its runs — by retention, `DeleteJob`, and a `BulkJobs` delete —
+**Pruning.** A job's lines are deleted with its runs — by retention and `PurgeJob`; a `DeleteJob` keeps both —
 after the runs' finish-log entries and before the runs, by `job_id` (the `job_run_logs_job` index), so a
 foreign key of yours from the lines to `job_runs` holds. Lines never outlive the runs they describe.
 
@@ -1604,7 +1604,7 @@ work depends on the intent:
 | Intent | Mechanism | Key |
 |---|---|---|
 | Re-run *this job row*, keeping its id, history, and audit trail | `RetryJobWithOptions` / `Replay*` | — |
-| Enqueue a *new* job for the same logical unit, at most once | new `Insert` | `UniqueKey` — collides with the job that bears it, terminal or not, until retention deletes that job |
+| Enqueue a *new* job for the same logical unit, at most once | new `Insert` | `UniqueKey` — collides with the job that bears it, terminal or not, until that job is deleted |
 | Enqueue a *new* job for a subject that may run again later | new `Insert` | `UniqueActiveKey` — frees on a terminal state |
 
 > A job enqueued with `UniqueKey` cannot be re-enqueued while its row exists: the key collides with the
@@ -1613,7 +1613,8 @@ work depends on the intent:
 > expected to run again later, `UniqueActiveKey` is the key you want.
 >
 > Retention frees the key: once `DeleteFinishedJobs` (or the scheduler's retention pass) deletes the
-> original job, an `Insert` with its key lands and the work runs again. When "at most once, ever" has to
+> original job, an `Insert` with its key lands and the work runs again. `DeleteJob` and `PurgeJob` free it
+> at once, and `RestoreJob` does not take it back. When "at most once, ever" has to
 > outlive retention, keep the key where retention cannot reach it — leave retention off or its window
 > longer than the key must hold, or record the key in a table of your own under a unique constraint, in
 > the same transaction as the enqueue (`InsertOpts.Exec`).
@@ -1691,9 +1692,9 @@ page, err := flywheel.ListAudit(ctx, db, flywheel.ListAuditParams{
 record that it existed and of who acted on it. `SchedulerConfig.AuditRetention` bounds the table (see
 **Retention and scheduler maintenance** below).
 
-**From the CLI.** `flywheel jobs retry`, `cancel`, `reschedule`, `priority`, `pause`, `resume`, and
-`delete`, and `schedule rm`, `enable`, and `disable` take `--reason`, and record the operating-system user with the source `cli`; `flywheel jobs history <job-id>`
-prints a job's history.
+**From the CLI.** `flywheel jobs retry`, `cancel`, `reschedule`, `priority`, `pause`, `resume`, `delete`, and
+`restore`, and `schedule rm`, `enable`, and `disable` take `--reason`, and record the operating-system user
+with the source `cli`; `flywheel jobs history <job-id>` prints a job's history.
 
 `Migrate` creates the table. A host-owned schema gets it from the schema files, applied as
 [Upgrading an existing database](docs/INTEGRATING.md#upgrading-an-existing-database) describes, before
@@ -1702,10 +1703,11 @@ deploying, because every control writes it.
 </details>
 
 <details>
-<summary><strong><code>Changing one job — reschedule, priority, pause, resume, delete</code></strong></summary>
+<summary><strong><code>Changing one job — reschedule, priority, pause, resume, delete, restore, purge</code></strong></summary>
 <br>
 
-**A waiting job can be moved, reprioritized, held, or released in place, and a finished one deleted.**
+**A waiting job can be moved, reprioritized, held, or released in place, and a finished one deleted,
+restored, or erased.**
 Each of these controls changes one job by its id and keeps its id, its lineage, and its history, which a
 cancel and a fresh enqueue would lose:
 
@@ -1720,7 +1722,8 @@ case errors.Is(err, flywheel.ErrJobTerminal):
 case err != nil:
     return err
 }
-// SetJobPriority(ctx, db, jobID, 10), PauseJob, ResumeJob, and DeleteJob take the same shape.
+// SetJobPriority(ctx, db, jobID, 10), PauseJob, ResumeJob, DeleteJob,
+// RestoreJob, and PurgeJob take the same shape.
 ```
 
 **Moving and reprioritizing.** `RescheduleJob` sets the `scheduled_at` of a waiting job — `available`,
@@ -1734,28 +1737,49 @@ where no runner claims it, and `ResumeJob` returns a paused job to `available` w
 kept, so a job paused while deferred stays deferred. Pausing a paused job, or resuming one that isn't
 paused, changes nothing. They are the single-job twins of `PauseByParent` and `ResumeByParent`.
 
-**Deleting.** `DeleteJob` hard-deletes a finished job — `succeeded`, `cancelled`, or `discarded` — with its
-runs and their finish-log entries, in the order retention deletes them: the finish-log entries, then the
-runs, then the job, so a schema that declares foreign keys between the tables sees one order from both.
-The job's history stays, and records the delete. Only the job's own rows go: its children keep their
-`parent_job_id`, and a fan-in barrier it declared and had not fired goes with its row, so it never fires.
+**Deleting, and undoing it.** `DeleteJob` deletes a finished job — `succeeded`, `cancelled`, or `discarded` —
+by setting its `deleted_at`. The job leaves every read and count of jobs and every control, and `RestoreJob`
+brings it back as it was. `QueryJobs` and `CountJobs` with `JobQuery.Deleted` list and count the deleted jobs.
 A job that hasn't finished is refused with `ErrJobNotTerminal`: cancel it first.
 
+> **A delete erases nothing.** The job's args, its runs with their outputs and errors, and their log lines
+> stay in the database until retention removes the job, by when it *finished*, or a purge does; with no
+> retention they stay forever. To erase personal data, call `PurgeJob`.
+
+- **A delete frees the job's unique keys for good.** It clears `UniqueKey` and `UniqueActiveKey`, since the
+  indexes include deleted rows, and records them in its history entry. A restored job comes back without
+  them, so a later `Insert` with the same key does not collide with it and enqueues the work again.
+- **Its runs still count.** Stats, error groups, and the finish feed read runs, not jobs, so no past number
+  changes; the counts and lists of jobs leave it out. `ListRuns` still reads its attempts by its id.
+- **A fan-in barrier it declared waits.** It does not fire while the job is deleted. `RestoreJob` runs the
+  check it missed, and enqueues the continuation if every child has finished. Its children are not deleted.
+- **Restoring a job that isn't deleted** changes nothing and records nothing. One that retention or a purge
+  removed is `ErrJobNotFound`.
+
+**Purging.** `PurgeJob` removes a finished job, deleted or not, from the database at once, with its runs,
+their finish-log entries, and their log lines, in the order retention deletes them. It cannot be undone, and
+an unfired barrier goes with it. What stays: the history (with the reasons people typed, and the unique keys
+an earlier `DeleteJob` recorded, so purge directly when a key holds data to erase), the rolled-up stats, and
+the sample message of an error group already rolled up.
+
 **None of them touches a running job.** A running job's row belongs to the attempt in flight until that
-attempt finalizes, so each control refuses it with `ErrJobRunning` and leaves the job and its lease as
-they were. A finished job is refused with `ErrJobTerminal` (by all but `DeleteJob`), and an id no live job
-has with `ErrJobNotFound`. Each reads the job under a row lock (`FOR UPDATE` on PostgreSQL) in a
-transaction of its own, a savepoint inside yours, and decides from the state it read, so a job claimed a
-moment earlier is refused rather than changed under its attempt.
+attempt finalizes, so each control refuses it with `ErrJobRunning` and leaves the job and its lease as they
+were (a restore finds nothing to undo). A finished job is refused with `ErrJobTerminal` (by all but the last
+three), and an id no live job has (for a restore or a purge, no job at all) with `ErrJobNotFound`. Each reads
+the job under a row lock (`FOR UPDATE` on PostgreSQL) in a transaction of its own, a savepoint inside yours,
+and decides from the state it read, so a job claimed a moment earlier is refused rather than changed under its
+attempt.
 
 **Each records who ran it.** A control that changes the job writes one entry to its history in the same
-transaction, under the context's actor (see **Who changed a job, and why** above): `rescheduled` with the
-old and new time (`from`, `to`, in UTC), `reprioritized` with the old and new priority, `paused`,
-`resumed`, or `deleted` with the job's `kind` and `state`, each with the state the job changed from
-(`from_state`). A call that changes nothing writes nothing.
+transaction, under the context's actor (see **Who changed a job, and why** above): `rescheduled` with the old
+and new time (`from`, `to`, in UTC), `reprioritized` with the old and new priority, `paused`, `resumed`,
+`deleted` with the job's `kind`, `state`, and the unique keys it had, `restored` with when it had been
+deleted, or `purged`, each with the state the job changed from (`from_state`). A call that changes nothing
+writes nothing.
 
 **From the CLI.** `flywheel jobs reschedule <job-id> --at <RFC3339>`, `jobs priority <job-id> <priority>`,
-`jobs pause <job-id>`, `jobs resume <job-id>`, and `jobs delete <job-id>`, each with `--reason`.
+`jobs pause <job-id>`, `jobs resume <job-id>`, `jobs delete <job-id>` (with `--purge` to erase it), and `jobs
+restore <job-id>`, each with `--reason`; `jobs ls --deleted` lists the deleted jobs.
 
 </details>
 
@@ -1803,7 +1827,8 @@ preview is never matched. With both set from the preview, the apply acts on at m
 if the selection grew below the ceiling since (a job moved into the filter), it refuses with
 `ErrBulkTooLarge` rather than act on a set nobody previewed, and you preview again. `MaxJobs` is 10,000 by
 default (`DefaultBulkMaxJobs`) and at most 100,000 (`MaxBulkJobs`). A spec bounded by neither a filter nor
-ids is refused with `ErrBulkUnbounded`, and an option its action doesn't read with a `*ValidationError`.
+ids is refused with `ErrBulkUnbounded`, a `Query` for `Deleted` jobs with a `*ValidationError`, since no
+action may touch one by accident, and an option its action doesn't read with a `*ValidationError`.
 
 **Batches, locks, and concurrent changes.** The apply walks the matches by id, `BatchSize` jobs (500 by
 default, at most 5,000) per transaction. Each batch re-reads its jobs through the filter itself under a row
@@ -1811,8 +1836,8 @@ lock (`FOR UPDATE` on PostgreSQL), classifies each by the state it reads then, a
 still selected and in the action's source states. A job a concurrent call moved is classified by its new
 state; one that left the filter, because someone retried it to `succeeded` a moment earlier, say, is left
 alone and counted nowhere, so a forced retry never re-runs work that just finished. A batch holds its
-jobs' locks until it commits, and a finalize of one of them waits that long. A delete removes each job's
-finish-log entries, runs, and row, in retention's order, and keeps its history.
+jobs' locks until it commits, and a finalize of one of them waits that long. A delete is a
+`DeleteJob` of each, which `RestoreJob` undoes one at a time; there is no bulk purge.
 
 **A forced retry never doubles work.** `Retry.Force` also retries finished jobs, the incident recovery,
 but never one whose attempt still runs: a running job, or a cancelled one whose cancelled attempt hasn't
@@ -2737,7 +2762,7 @@ the cutoff. Pending and running work is never touched, whatever its age. A job's
 do their captured log lines, so a Scheduler with `RetentionMaxAge` set refuses to start without
 `job_run_logs` (`ErrSchemaOutdated`).
 
-**Retention frees `UniqueKey`s.** A `UniqueKey` collides only with a job whose row exists, so deleting a
+**Retention frees `UniqueKey`s.** A `UniqueKey` collides only with a job whose row exists, so removing a
 job frees its key, and an `Insert` with that key afterwards runs the work again. If a key must keep
 refusing duplicates for longer than the window, see **Replaying work** above for where to hold it.
 
