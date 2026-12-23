@@ -176,9 +176,10 @@ type DriverOpts struct {
 	SweepBatchSize int
 
 	// FollowUpChunkSize is the number of child rows per INSERT when a finalize
-	// enqueues a worker's Result.FollowUps. Zero or negative selects
-	// defaultFollowUpChunk. It bounds how long the finalize transaction holds its
-	// row lock while fanning out.
+	// enqueues a worker's Result.FollowUps. Zero or negative selects 500, and
+	// above what one statement can bind, 3,640 rows on PostgreSQL and 1,820 on
+	// SQLite, reads that maximum. It bounds how long the finalize transaction
+	// holds its row lock while fanning out.
 	FollowUpChunkSize int
 
 	// FollowUpLimit is the maximum number of children one attempt may enqueue.
@@ -247,13 +248,11 @@ func (o DriverOpts) sweepBatchSize() int {
 	return boundedBatchSize(o.SweepBatchSize, defaultSweepBatchSize)
 }
 
-// followUpChunkSize resolves the follow-up insert chunk size, applying the
-// default for a non-positive value.
-func (o DriverOpts) followUpChunkSize() int {
-	if o.FollowUpChunkSize <= 0 {
-		return defaultFollowUpChunk
-	}
-	return o.FollowUpChunkSize
+// followUpChunkSize resolves the follow-up insert chunk size on dialect, applying
+// the default for a non-positive value and, above it, the most rows one insert
+// can bind.
+func (o DriverOpts) followUpChunkSize(dialect Dialect) int {
+	return boundedOr(o.FollowUpChunkSize, defaultFollowUpChunk, maxBinds(dialect)/insertJobColumnCount)
 }
 
 // followUpLimit resolves the per-attempt follow-up ceiling, applying the default

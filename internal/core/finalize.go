@@ -821,7 +821,7 @@ func insertFollowUps(
 		rows[i] = row
 	}
 
-	chunkSize := opts.followUpChunkSize()
+	chunkSize := opts.followUpChunkSize(dialectOf(ex))
 	enqueued := 0
 	for start := 0; start < len(rows); start += chunkSize {
 		end := min(start+chunkSize, len(rows))

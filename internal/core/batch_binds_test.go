@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"errors"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -211,6 +213,70 @@ func (e discardExec) Dialect() Dialect { return e.dialect }
 
 func (discardExec) Exec(context.Context, string, ...any) (int64, error) { return 0, nil }
 
+func (discardExec) Query(context.Context, string, ...any) (Rows, error) { return noRows{}, nil }
+
+// noRows is the result of a statement that returned nothing.
+type noRows struct{}
+
+func (noRows) Next() bool        { return false }
+func (noRows) Scan(...any) error { return errors.New("no row to scan") }
+func (noRows) Err() error        { return nil }
+func (noRows) Close() error      { return nil }
+
+// bindDialects is each dialect with the most values it lets one statement bind.
+func bindDialects() []struct {
+	name  Dialect
+	binds int
+} {
+	return []struct {
+		name  Dialect
+		binds int
+	}{{DialectPostgres, 65535}, {DialectSQLite, 32766}}
+}
+
+// rowsPerStatement empties log of its multi-row inserts, holds each to a
+// placeholder for each of its values and to at most binds of them, and returns
+// the rows of cols values each one wrote and every value bound, in order.
+func rowsPerStatement(t *testing.T, log *boundLog, cols, binds int) (perStatement []int, bound []any) {
+	t.Helper()
+	for _, s := range log.take() {
+		perStatement = append(perStatement, len(s.args)/cols)
+		bound = append(bound, s.args...)
+		assert.Contains(t, s.query, "$"+strconv.Itoa(len(s.args))+")", "the statement has a placeholder for each value")
+		assert.NotContains(t, s.query, "$"+strconv.Itoa(len(s.args)+1)+",")
+		assert.LessOrEqual(t, len(s.args), binds)
+	}
+	return perStatement, bound
+}
+
+// TestOversizedFollowUpChunkSplitsAtTheBindLimit proves a FollowUpChunkSize past
+// what one insert can bind takes as many children as it can and the rest in the
+// next: the finalize of a wide fan-out would otherwise fail, and its job's work
+// would run again after every sweep.
+func TestOversizedFollowUpChunkSplitsAtTheBindLimit(t *testing.T) {
+	t.Parallel()
+	for _, dialect := range bindDialects() {
+		t.Run(string(dialect.name), func(t *testing.T) {
+			t.Parallel()
+			log := &boundLog{}
+			ex := &bindRecorder{next: discardExec{dialect: dialect.name}, log: log}
+			insert := func(children int) {
+				_, err := insertFollowUps(t.Context(), ex, DriverOpts{FollowUpChunkSize: oversizedBatch, FollowUpLimit: children},
+					slices.Repeat([]FollowUp{{Kind: "child"}}, children), "parent", nil)
+				require.NoError(t, err)
+			}
+			insert(1)
+			cols := len(log.take()[0].args) // what the real insert binds for one child
+			fits := dialect.binds / cols
+			for children, want := range map[int][]int{fits: {fits}, fits + 1: {fits, 1}} {
+				insert(children)
+				perStatement, _ := rowsPerStatement(t, log, cols, dialect.binds)
+				assert.Equal(t, want, perStatement, "%d children", children)
+			}
+		})
+	}
+}
+
 // TestRollupUpsertSplitsAtTheBindLimit proves an hour's rows go in one statement
 // up to the last row the dialect can bind and in two from the next, with every
 // row's values in one of them, in order, and none twice.
@@ -230,10 +296,7 @@ func TestRollupUpsertSplitsAtTheBindLimit(t *testing.T) {
 		}
 		return errorGroupHourlyArgs(rows)
 	}
-	for _, dialect := range []struct {
-		name  Dialect
-		binds int
-	}{{DialectPostgres, 65535}, {DialectSQLite, 32766}} {
+	for _, dialect := range bindDialects() {
 		for _, table := range []struct {
 			table rollupTable
 			args  func(rows int) []any
@@ -248,16 +311,7 @@ func TestRollupUpsertSplitsAtTheBindLimit(t *testing.T) {
 					ex := &bindRecorder{next: discardExec{dialect: dialect.name}, log: log}
 					require.NoError(t, table.table.upsert(t.Context(), ex, rows, args))
 
-					var perStatement []int
-					var bound []any
-					for _, s := range log.take() {
-						perStatement = append(perStatement, len(s.args)/cols)
-						bound = append(bound, s.args...)
-						last := "$" + strconv.Itoa(len(s.args))
-						assert.Contains(t, s.query, last+")", "the statement has a placeholder for each value")
-						assert.NotContains(t, s.query, "$"+strconv.Itoa(len(s.args)+1)+",")
-						assert.LessOrEqual(t, len(s.args), dialect.binds)
-					}
+					perStatement, bound := rowsPerStatement(t, log, cols, dialect.binds)
 					assert.Equal(t, want, perStatement, "%d rows", rows)
 					assert.True(t, assert.ObjectsAreEqual(args, bound), "%d rows: every value is bound once, in order", rows)
 				}
