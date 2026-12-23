@@ -61,7 +61,7 @@ func newBareSQLite(t testing.TB) *testDB {
 func newDB(t testing.TB) *testDB {
 	t.Helper()
 	db := newBareSQLite(t)
-	if err := Migrate(db); err != nil {
+	if err := Migrate(t.Context(), db); err != nil {
 		t.Fatalf("newDB: migrate: %v", err)
 	}
 	return db
@@ -192,7 +192,7 @@ func newSingleConnMemoryDB(t *testing.T) *testDB {
 	t.Helper()
 	db := openTestDB(t, "sqlite", ":memory:")
 	db.sql.SetMaxOpenConns(1)
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	return db
 }
 
@@ -204,7 +204,7 @@ func newWALFileDB(t *testing.T) *testDB {
 	t.Helper()
 	dsn := "file:" + t.TempDir() + "/flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 	db := openTestDB(t, "sqlite", dsn)
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	return db
 }
 

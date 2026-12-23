@@ -31,7 +31,7 @@ func openBenchSQLite(b *testing.B) *testDB {
 	dsn := "file:" + filepath.Join(b.TempDir(), "bench.db") +
 		"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 	db := openTestDB(b, "sqlite", dsn)
-	if err := Migrate(db); err != nil {
+	if err := Migrate(b.Context(), db); err != nil {
 		b.Fatal(err)
 	}
 	return db

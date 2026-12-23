@@ -29,6 +29,8 @@ import (
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	sqlDB, err := sql.Open("sqlite", "file:flywheel-cron.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
 	if err != nil {
@@ -37,7 +39,7 @@ func main() {
 	}
 	sqlDB.SetMaxOpenConns(1)
 	db := flywheel.WrapSQL(sqlDB)
-	if err := flywheel.Migrate(db); err != nil {
+	if err := flywheel.Migrate(ctx, db); err != nil {
 		logger.Error("migrate", "error", err)
 		os.Exit(1)
 	}
@@ -78,8 +80,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	logger.Info("flywheel exec-cron running; a shell command runs every minute. Ctrl+C to stop")
 	if err := node.Run(ctx); err != nil {
 		logger.Error("node", "error", err)

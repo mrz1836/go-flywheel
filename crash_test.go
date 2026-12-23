@@ -73,7 +73,7 @@ func newCrashWALFile(t *testing.T) (flywheel.Executor, string) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	db := flywheel.WrapSQL(sqlDB)
-	require.NoError(t, flywheel.Migrate(db))
+	require.NoError(t, flywheel.Migrate(t.Context(), db))
 	return db, dsn
 }
 

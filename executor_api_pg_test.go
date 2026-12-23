@@ -76,7 +76,7 @@ func openMigratedPostgres(t *testing.T) (*sql.DB, string) {
 	t.Helper()
 	dsn := newPostgresSchemaDSN(t)
 	db := openPostgresPool(t, dsn, 0)
-	require.NoError(t, flywheel.Migrate(flywheel.WrapSQL(db)))
+	require.NoError(t, flywheel.Migrate(t.Context(), flywheel.WrapSQL(db)))
 	return db, dsn
 }
 
@@ -163,7 +163,7 @@ func TestMigrateHoldsItsLockOnOneConnectionPostgres(t *testing.T) {
 
 			holder := holdMigrationLock(t, dsn)
 			done := make(chan error, 1)
-			go func() { done <- flywheel.Migrate(ex) }()
+			go func() { done <- flywheel.Migrate(t.Context(), ex) }()
 			select {
 			case err := <-done:
 				t.Fatalf("Migrate ran while another session held the migration lock: %v", err)
@@ -187,7 +187,7 @@ func TestMigrateHoldsItsLockOnOneConnectionPostgres(t *testing.T) {
 			var wg sync.WaitGroup
 			errs := make([]error, 2)
 			for i, ex := range []flywheel.Executor{first, second} {
-				wg.Go(func() { errs[i] = flywheel.Migrate(ex) })
+				wg.Go(func() { errs[i] = flywheel.Migrate(t.Context(), ex) })
 			}
 			wg.Wait()
 			require.NoError(t, errs[0])
@@ -213,7 +213,7 @@ func TestMigrateWithoutAConnPinnerRunsWithoutTheLockPostgres(t *testing.T) {
 	release := holdMigrationLock(t, dsn)
 	defer release()
 	done := make(chan error, 1)
-	go func() { done <- flywheel.Migrate(plain) }()
+	go func() { done <- flywheel.Migrate(t.Context(), plain) }()
 	select {
 	case err := <-done:
 		require.NoError(t, err)

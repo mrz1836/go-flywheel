@@ -63,7 +63,7 @@ func startServe(t *testing.T, cfgPath, role string) *database {
 	db, err := openDB(loaded)
 	require.NoError(t, err)
 	t.Cleanup(db.close)
-	require.NoError(t, flywheel.Migrate(db.ex))
+	require.NoError(t, flywheel.Migrate(t.Context(), db.ex))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- runServe(ctx, loaded, db.ex, db.driver) }()
@@ -109,7 +109,7 @@ func TestServeRoleRunnerRunsNoScheduler(t *testing.T) {
 	cfg := writeCLIConfig(t, t.TempDir(), everySecondSchedule)
 	ctx := context.Background()
 	withDB(t, cfg, func(db *database) {
-		require.NoError(t, flywheel.Migrate(db.ex))
+		require.NoError(t, flywheel.Migrate(t.Context(), db.ex))
 		require.NoError(t, flywheel.UpsertPeriodic(ctx, db.ex, flywheel.PeriodicSpec{
 			Slug: "elsewhere", Kind: "exec", Every: time.Hour, Active: true, ArgsTemplate: []byte(`{"command":"true"}`),
 		}))

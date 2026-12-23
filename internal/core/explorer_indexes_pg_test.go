@@ -43,7 +43,7 @@ func TestInstalledExplorerIndexesInspectCleanPostgres(t *testing.T) {
 	require.Len(t, drift, 1)
 	assert.Equal(t, "jobs_explore_tags", drift[0].Name)
 	assert.Empty(t, drift[0].Installed, "a claimed entry that is absent is reported")
-	require.NoError(t, MigrateWithOptions(db, MigrateOpts{ExtraIndexes: set, Concurrently: true}))
+	require.NoError(t, MigrateWithOptions(t.Context(), db, MigrateOpts{ExtraIndexes: set, Concurrently: true}))
 	assert.True(t, pgHasIndex(t, db, "jobs_explore_tags"), "MigrateOpts.ExtraIndexes creates it")
 
 	_, err = db.Exec(ctx, `DROP INDEX jobs_explore_kind`)

@@ -33,7 +33,7 @@ func openSQLitePool(t *testing.T) (*sql.DB, flywheel.Executor) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	ex := flywheel.WrapSQL(db)
-	require.NoError(t, flywheel.Migrate(ex))
+	require.NoError(t, flywheel.Migrate(t.Context(), ex))
 	return db, ex
 }
 

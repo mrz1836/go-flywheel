@@ -22,8 +22,8 @@ func TestSearchPathIsolatesTwoInstallsPostgres(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	a, b := newBarePostgres(t), newBarePostgres(t)
-	require.NoError(t, Migrate(a))
-	require.NoError(t, Migrate(b))
+	require.NoError(t, Migrate(t.Context(), a))
+	require.NoError(t, Migrate(t.Context(), b))
 
 	for _, db := range []Executor{a, b} {
 		_, err := Insert(ctx, NewClient(db), successArgs{V: "report"}, InsertOpts{UniqueKey: "nightly-report"})

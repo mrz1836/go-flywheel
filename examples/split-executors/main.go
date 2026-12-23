@@ -131,14 +131,14 @@ func main() {
 		mode = os.Args[1]
 	}
 
-	db, err := openDB()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	db, err := openDB(ctx)
 	if err != nil {
 		logger.Error("open db", "error", err)
 		os.Exit(1)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	switch mode {
 	case "enqueue":
@@ -160,14 +160,14 @@ func main() {
 // library-owned install: one SQLite file, no other writer, no migration tool. A
 // host whose application schema shares this database installs the tables from
 // its own loader and calls flywheel.InstallIndexes instead.
-func openDB() (flywheel.Executor, error) {
+func openDB(ctx context.Context) (flywheel.Executor, error) {
 	sqlDB, err := sql.Open("sqlite", dbFile)
 	if err != nil {
 		return nil, fmt.Errorf("open: %w", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
 	db := flywheel.WrapSQL(sqlDB)
-	if err := flywheel.Migrate(db); err != nil {
+	if err := flywheel.Migrate(ctx, db); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	return db, nil

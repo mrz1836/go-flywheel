@@ -137,7 +137,9 @@ type IndexOpts struct {
 	// with Concurrently repairs an invalid performance index by dropping and
 	// rebuilding it concurrently. An invalid correctness index is reported as drift
 	// rather than repaired, because dropping a unique index — even an invalid one —
-	// is a guarantee the host gives up on purpose, through Reconcile.
+	// is a guarantee the host gives up on purpose, through Reconcile. So that a
+	// cancelled context leaves none behind, the concurrent build of a correctness
+	// index runs to its end once it has started.
 	Concurrently bool
 
 	// LockTimeout, when positive, bounds how long each schema statement waits to
@@ -339,7 +341,15 @@ func applyIndexes(ctx context.Context, ex Executor, opts IndexOpts) error {
 		case d.Installed == "":
 			// Absent: a first install, not drift. Create it. inspectIndexes preserves
 			// IndexSet order, so absent indexes are created in that order.
-			if err := createIndex(ctx, ex, d.Expected, concurrent, opts.LockTimeout); err != nil {
+			//
+			// A concurrent build of a correctness index is not cancelled with ctx: an
+			// interrupted one leaves an invalid index, which the next run reports as
+			// drift instead of finishing.
+			build := ctx
+			if concurrent && d.Kind == IndexCorrectness {
+				build = context.WithoutCancel(ctx)
+			}
+			if err := createIndex(build, ex, d.Expected, concurrent, opts.LockTimeout); err != nil {
 				return fmt.Errorf("create index %s: %w", d.Name, err)
 			}
 		case d.Invalid && concurrent && d.Kind == IndexPerformance:

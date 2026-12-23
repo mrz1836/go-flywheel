@@ -90,7 +90,7 @@ and one your tool owns moves onto the files with `flywheel schema diff`
 
 ### Library-owned install (`Migrate`, `flywheel migrate`)
 
-If the runtime installs its own schema — `flywheel.Migrate(db)` at startup, or `flywheel serve` — the
+If the runtime installs its own schema — `flywheel.Migrate(ctx, db)` at startup, or `flywheel serve` — the
 upgrade is the same call. Against a loaded PostgreSQL database, run it once *before* the deploy, with the
 live-database options:
 
@@ -99,7 +99,7 @@ flywheel migrate --concurrently --lock-timeout 5s
 ```
 
 ```go
-err := flywheel.MigrateWithOptions(db, flywheel.MigrateOpts{
+err := flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{
 	Concurrently: true,            // CREATE INDEX CONCURRENTLY: never blocks the queue's writers
 	LockTimeout:  5 * time.Second, // fail fast instead of queueing every query behind a long transaction
 })
@@ -863,7 +863,7 @@ reads with and without each, and each one's write cost.
 ```go
 set, err := flywheel.ExplorerIndexSet(db.Name())
 // keep the entries you chose, here kind and queue
-err = flywheel.MigrateWithOptions(db, flywheel.MigrateOpts{ExtraIndexes: set[:2], Concurrently: true})
+err = flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{ExtraIndexes: set[:2], Concurrently: true})
 ```
 
 `InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: …})` does the same without the tables.

@@ -328,7 +328,7 @@ func TestMigrateSurfacesErrorsOnClosedDB(t *testing.T) {
 	db := newBareSQLite(t)
 	closeDB(t, db)
 
-	require.Error(t, Migrate(db), "Migrate against a closed DB surfaces an error")
+	require.Error(t, Migrate(t.Context(), db), "Migrate against a closed DB surfaces an error")
 }
 
 // --- read.go ListJobs error branch ------------------------------------------

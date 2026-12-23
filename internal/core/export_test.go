@@ -97,7 +97,7 @@ func assertMigrationsFSMatchesEmbeddedFiles(t *testing.T, host, migrated Executo
 	installTablesFromMigrations(t, host)
 	require.NoError(t, InstallStorageParameters(ctx, host))
 	require.NoError(t, InstallIndexes(ctx, host))
-	require.NoError(t, Migrate(migrated))
+	require.NoError(t, Migrate(t.Context(), migrated))
 	want, err := readSchemaCatalog(ctx, migrated, runtimeTables())
 	require.NoError(t, err)
 	got, err := readSchemaCatalog(ctx, host, runtimeTables())
@@ -127,7 +127,7 @@ func assertSchemaSQLBuildsTheSameDatabase(t *testing.T, db, migrated Executor) {
 
 	_, err = db.Exec(ctx, script)
 	require.NoError(t, err, "the script runs as one")
-	require.NoError(t, Migrate(migrated))
+	require.NoError(t, Migrate(t.Context(), migrated))
 	want, err := readSchemaCatalog(ctx, migrated, runtimeTables())
 	require.NoError(t, err)
 	got, err := readSchemaCatalog(ctx, db, runtimeTables())
@@ -204,7 +204,7 @@ func assertSchemaDiff(t *testing.T, db Executor, log *boundLog) {
 	assert.Empty(t, drift, "the later files reach the latest schema exactly")
 
 	log.take()
-	require.ErrorIs(t, Migrate(db), ErrSchemaUnversioned)
+	require.ErrorIs(t, Migrate(t.Context(), db), ErrSchemaUnversioned)
 	assert.Empty(t, queriesOf(statementsLike(log.take(), schemaWriteRe)))
 }
 

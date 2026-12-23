@@ -39,7 +39,7 @@ import (
 func NewPostgresIsolatedDB(t testing.TB) *testDB {
 	t.Helper()
 	db := newPostgresSchema(t, "t")
-	if err := Migrate(db); err != nil {
+	if err := Migrate(t.Context(), db); err != nil {
 		t.Fatalf("migrate the isolated schema: %v", err)
 	}
 	return db

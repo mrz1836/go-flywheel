@@ -32,7 +32,7 @@ func TestNestedLockTimeoutLastsUntilTheOuterCommitPostgres(t *testing.T) {
 	tx, err := db.Begin(ctx)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
-	require.NoError(t, MigrateWithOptions(tx, MigrateOpts{LockTimeout: 1500 * time.Millisecond}))
+	require.NoError(t, MigrateWithOptions(t.Context(), tx, MigrateOpts{LockTimeout: 1500 * time.Millisecond}))
 
 	var inside string
 	require.NoError(t, tx.QueryRow(ctx, `SHOW lock_timeout`).Scan(&inside))

@@ -38,7 +38,7 @@ func seededBenchDB(b *testing.B) (*testDB, time.Time) {
 			b.Fatalf("open: %v", err)
 		}
 		db := newTestDB(sqlDB)
-		if err := Migrate(db); err != nil {
+		if err := Migrate(b.Context(), db); err != nil {
 			b.Fatalf("migrate: %v", err)
 		}
 		rng := rand.New(rand.NewPCG(11, 12)) //nolint:gosec // deterministic fixture

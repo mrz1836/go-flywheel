@@ -86,7 +86,7 @@ const utcText = `^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,9})?\+00:00$`
 // own write binds the time the host gives it; the host's soft delete here binds
 // another instant, at another offset, so a column a host stamps is told apart
 // from one the runtime stamps. Two columns hold the wall clock: run-log lines
-// keep the time slog gave their record, and Migrate, which takes no context,
+// keep the time slog gave their record, and Migrate, which reads no clock,
 // stamps each schema file it applies with the time it ran. Those two are pinned
 // by format and zone, not value.
 //
@@ -108,7 +108,7 @@ func TestSQLiteTimestampsGolden(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	db := core.WrapSQL(sqlDB, core.WithDialect(core.DialectSQLite))
-	require.NoError(t, core.Migrate(db))
+	require.NoError(t, core.Migrate(at(0), db))
 	driver, err := core.NewSQLiteDriverWithOptions(db, core.SQLiteOpts{SkipPragmaCheck: true})
 	require.NoError(t, err)
 	client := core.NewClient(db)

@@ -304,6 +304,6 @@ func TestTimesAreConvertedOncePerHandleSQLite(t *testing.T) {
 	assert.Same(t, wrap(db.sql), wrap(db.sql), "two wrappers of one *sql.DB")
 	other := newBareSQLite(t)
 	assert.NotSame(t, wrap(db.sql), wrap(other.sql), "two databases")
-	require.NoError(t, Migrate(WrapSQL(other.sql)))
+	require.NoError(t, Migrate(t.Context(), WrapSQL(other.sql)))
 	assert.True(t, wrap(other.sql).done.Load(), "Migrate converts")
 }

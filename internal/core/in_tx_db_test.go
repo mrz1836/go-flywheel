@@ -126,7 +126,7 @@ func TestInTxTakesTheWriteLockTheDSNAsksFor(t *testing.T) {
 			t.Parallel()
 			dsn := fileDSN(t, "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
 			db := openSQLiteRaw(t, dsn+tc.txlock, 0)
-			require.NoError(t, Migrate(db))
+			require.NoError(t, Migrate(t.Context(), db))
 			other := openSQLiteRaw(t, dsn+"&_pragma=busy_timeout(0)", 1)
 			otherDB := other.sql
 

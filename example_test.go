@@ -52,7 +52,7 @@ func ExampleRegister() {
 func ExampleInsert() {
 	sqlDB, _ := sql.Open("sqlite", "file:example-insert?mode=memory&cache=shared")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	id, err := flywheel.Insert(context.Background(), flywheel.NewClient(db),
 		EmailArgs{To: "a@example.com", Subject: "hi"}, flywheel.InsertOpts{})
@@ -79,7 +79,7 @@ func (DigestWorker) Defaults() flywheel.InsertOpts {
 func ExampleNewClientWithOptions() {
 	sqlDB, _ := sql.Open("sqlite", "file:example-client-registry?mode=memory&cache=shared")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, DigestWorker{})
@@ -109,7 +109,7 @@ func ExampleNewClientWithOptions() {
 func ExampleAlreadyEnqueuedError() {
 	sqlDB, _ := sql.Open("sqlite", "file:example-already-enqueued?mode=memory&cache=shared")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 	ctx, client := context.Background(), flywheel.NewClient(db)
 	opts := flywheel.InsertOpts{UniqueActiveKey: "report:acct-42"}
 
@@ -163,7 +163,7 @@ func ExampleWaitForJob() {
 func ExampleNewWakeups() {
 	sqlDB, _ := sql.Open("sqlite", "file:example-wakeups?mode=memory&cache=shared")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	wakeups := flywheel.NewWakeups()
 	defer func() { _ = wakeups.Close() }()
@@ -248,7 +248,7 @@ func ExampleWakeups_Listen() {
 func ExampleNewNode() {
 	sqlDB, _ := sql.Open("sqlite", "flywheel.db")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, EmailWorker{})
@@ -286,7 +286,7 @@ func ExampleNewNode() {
 func ExampleNode_AddRunner() {
 	sqlDB, _ := sql.Open("pgx", os.Getenv("DATABASE_URL"))
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, EmailWorker{})
@@ -331,7 +331,7 @@ func ExampleNode_AddRunner() {
 func ExampleUpsertPeriodic() {
 	sqlDB, _ := sql.Open("sqlite", "flywheel.db")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	err := flywheel.UpsertPeriodic(context.Background(), db, flywheel.PeriodicSpec{
 		Slug:   "nightly-report",
@@ -350,7 +350,7 @@ func ExampleUpsertPeriodic() {
 func ExampleSkipMissedFires() {
 	sqlDB, _ := sql.Open("sqlite", "flywheel.db")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	ctx := flywheel.WithActor(context.Background(), flywheel.Actor{
 		Type: flywheel.ActorUser, ID: "ops@example.com", Reason: "the outage's reports are stale",
@@ -370,7 +370,7 @@ func ExampleSkipMissedFires() {
 func ExampleSchedulerConfig_periodics() {
 	sqlDB, _ := sql.Open("sqlite", "flywheel.db")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, EmailWorker{})
@@ -533,7 +533,7 @@ func ExampleCancel() {
 func ExampleRunnerConfig_middleware() {
 	sqlDB, _ := sql.Open("sqlite", "file:example-middleware?mode=memory&cache=shared")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, EmailWorker{})
 	_, _ = flywheel.Insert(context.Background(), flywheel.NewClient(db),

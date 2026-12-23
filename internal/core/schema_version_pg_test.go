@@ -70,7 +70,7 @@ func TestConcurrentUpgradesPostgres(t *testing.T) {
 		for _, db := range []Executor{first, second} {
 			go func() {
 				<-start
-				errs <- Migrate(db)
+				errs <- Migrate(t.Context(), db)
 			}()
 		}
 		close(start)

@@ -210,10 +210,13 @@ func (Summarizer) Work(ctx context.Context, job *flywheel.Job[SummarizeDoc]) (fl
 }
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	sqlDB, _ := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
 	sqlDB.SetMaxOpenConns(1)      // SQLite has one writer
 	db := flywheel.WrapSQL(sqlDB) // the executor every call takes
-	_ = flywheel.Migrate(db)      // creates flywheel's tables and indexes
+	_ = flywheel.Migrate(ctx, db) // creates flywheel's tables and indexes
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, Summarizer{})
@@ -221,7 +224,7 @@ func main() {
 	// ② Enqueue work. Returns instantly — the caller never waits on the LLM.
 	//    (Set InsertOpts.Exec to your own transaction, wrapped, to enqueue
 	//    inside it.)
-	_, _ = flywheel.Insert(context.Background(), flywheel.NewClient(db),
+	_, _ = flywheel.Insert(ctx, flywheel.NewClient(db),
 		SummarizeDoc{DocID: "42"}, flywheel.InsertOpts{})
 
 	// ③ Run a Node: it claims jobs, runs your worker, retries failures, and
@@ -234,8 +237,6 @@ func main() {
 		}},
 	})
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	_ = node.Run(ctx) // blocks until Ctrl+C, then drains in-flight jobs
 }
 
@@ -285,9 +286,9 @@ running both means two migration authorities against one database.
 
 | Question | **Library-owned** | **Host-owned** |
 |---|---|---|
-| Who creates the tables? | `Migrate(db)` | your migration tool, from `Migrations()` or `SchemaSQL()` |
-| Who creates the indexes? | `Migrate(db)` | you, with `InstallIndexes` (the set is `IndexSet(dialect)`) |
-| Who sets the storage parameters? | `Migrate(db)` | you, with `InstallStorageParameters` |
+| Who creates the tables? | `Migrate(ctx, db)` | your migration tool, from `Migrations()` or `SchemaSQL()` |
+| Who creates the indexes? | `Migrate(ctx, db)` | you, with `InstallIndexes` (the set is `IndexSet(dialect)`) |
+| Who sets the storage parameters? | `Migrate(ctx, db)` | you, with `InstallStorageParameters` |
 | Who owns migration history? | `Migrate`, in `job_schema_migrations` | your migration tool, in a table of its own |
 | Does the runtime run DDL at startup? | yes, every start | no |
 | Is a co-located host schema safe? | only if the host's tooling excludes all sixteen tables and `job_schema_migrations` | yes — the tables are in your migrations |
@@ -304,7 +305,7 @@ PostgreSQL, the tables can also live in a schema of their own, selected with `se
 ```go
 import "github.com/mrz1836/go-flywheel"
 
-if err := flywheel.Migrate(db); err != nil { // db is a flywheel.Executor: flywheel.WrapSQL(sqlDB) or pgxexec.Wrap(pool)
+if err := flywheel.Migrate(ctx, db); err != nil { // db is a flywheel.Executor: flywheel.WrapSQL(sqlDB) or pgxexec.Wrap(pool)
     return err
 }
 ```
@@ -1308,7 +1309,7 @@ into your own migrations, and check them in CI with `InspectIndexesWithOptions`:
 
 ```go
 set, err := flywheel.ExplorerIndexSet(db.Name()) // kind, queue, state, tags
-err = flywheel.MigrateWithOptions(db, flywheel.MigrateOpts{ExtraIndexes: set[:2]}) // kind and queue
+err = flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{ExtraIndexes: set[:2]}) // kind and queue
 ```
 
 [`docs/INTEGRATING.md`](docs/INTEGRATING.md#finding-jobs) has every field and refusal, and

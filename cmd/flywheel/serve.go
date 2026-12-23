@@ -109,7 +109,7 @@ func serve(
 	if err != nil {
 		return err
 	}
-	if err := migrateOnStart(db); err != nil {
+	if err := migrateOnStart(ctx, db); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 	if cfg.Runtime.runsScheduler() {

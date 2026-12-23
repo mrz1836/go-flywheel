@@ -50,7 +50,7 @@ func postgresExecutorSchemas() []struct {
 		{name: "text ids", open: func(t *testing.T) *sql.DB {
 			t.Helper()
 			db := openPostgresExecutorSchema(t)
-			require.NoError(t, Migrate(WrapSQL(db)))
+			require.NoError(t, Migrate(t.Context(), WrapSQL(db)))
 			return db
 		}},
 		{name: "uuid ids", open: func(t *testing.T) *sql.DB {

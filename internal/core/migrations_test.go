@@ -250,7 +250,7 @@ func assertFreshInstallRecordsVersions(t *testing.T, db Executor, log *boundLog,
 	}
 
 	before := time.Now()
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	after := time.Now()
 
 	sent := log.take()
@@ -262,7 +262,7 @@ func assertFreshInstallRecordsVersions(t *testing.T, db Executor, log *boundLog,
 	}
 	assertSchemaVersions(t, db, d, files, before, after)
 
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	assert.Empty(t, queriesOf(statementsLike(log.take(), schemaWriteRe)), "a second Migrate sends no DDL and no write")
 }
 
@@ -300,14 +300,14 @@ func assertSchemaVersions(t *testing.T, db Executor, d Dialect, files []schemaFi
 // applied, and checks the next Migrate fails naming it before it sends any DDL.
 func assertMigrateRefusesAnEditedAppliedFile(t *testing.T, db Executor, log *boundLog, d Dialect) {
 	t.Helper()
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	files, err := schemaFiles(d)
 	require.NoError(t, err)
 	_, err = db.Exec(context.Background(), `UPDATE job_schema_migrations SET checksum = $1 WHERE version = 1`, "0123abcd")
 	require.NoError(t, err)
 	log.take()
 
-	err = Migrate(db)
+	err = Migrate(t.Context(), db)
 	require.ErrorIs(t, err, errSchemaFileChanged)
 	require.EqualError(t, err, "flywheel: Migrate: schema file 0001_baseline.sql was applied with checksum 0123abcd, "+
 		"but this release's copy has "+files[0].checksum+": an applied schema file must never change; add a new file instead")
@@ -321,14 +321,14 @@ func assertMigrateRefusesAnEditedAppliedFile(t *testing.T, db Executor, log *bou
 // deploy must not crash-loop on it.
 func assertMigrateAcceptsALaterVersion(t *testing.T, db Executor, log *boundLog) {
 	t.Helper()
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	_, err := db.Exec(context.Background(),
 		`INSERT INTO job_schema_migrations (version, name, checksum, applied_at) VALUES ($1, $2, $3, $4)`,
 		9999, "9999_a_later_release.sql", strings.Repeat("0", 64), time.Now().UTC())
 	require.NoError(t, err)
 	log.take()
 
-	require.NoError(t, Migrate(db), "a database a later release migrated still migrates")
+	require.NoError(t, Migrate(t.Context(), db), "a database a later release migrated still migrates")
 	assert.Empty(t, queriesOf(statementsLike(log.take(), schemaWriteRe)), "nothing applied for the later version")
 }
 

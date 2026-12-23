@@ -57,6 +57,6 @@ func TestHostOwnedUpgradeFromThePreviousReleasePostgres(t *testing.T) {
 func TestMigrateUpgradesThePolicyColumnsPostgres(t *testing.T) {
 	t.Parallel()
 	policyUpgradeSuite(t, newBarePostgres(t), func(db Executor) error {
-		return MigrateWithOptions(db, MigrateOpts{Concurrently: true, LockTimeout: 5 * time.Second})
+		return MigrateWithOptions(t.Context(), db, MigrateOpts{Concurrently: true, LockTimeout: 5 * time.Second})
 	})
 }

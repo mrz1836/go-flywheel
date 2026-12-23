@@ -17,7 +17,7 @@ func TestDoctorLeavesStoredTimesAlone(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := newCLITestDB(t)
-	require.NoError(t, flywheel.Migrate(db.ex))
+	require.NoError(t, flywheel.Migrate(t.Context(), db.ex))
 	const lease = "2026-03-08 09:30:00-05:00"
 	_, err := db.ex.Exec(ctx, `INSERT INTO jobs (id, created_at, updated_at, kind, args, state, attempt, scheduled_at, leased_until)
 		VALUES ('j', $1, $2, 'k', '{}', 'running', 1, $3, $4)`, lease, lease, lease, lease)

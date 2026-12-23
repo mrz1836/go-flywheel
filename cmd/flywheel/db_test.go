@@ -20,7 +20,7 @@ func newCLITestDB(t *testing.T) *database {
 	db, err := openDB(cfg)
 	require.NoError(t, err)
 	t.Cleanup(db.close)
-	require.NoError(t, flywheel.Migrate(db.ex))
+	require.NoError(t, flywheel.Migrate(t.Context(), db.ex))
 	return db
 }
 
@@ -40,7 +40,7 @@ func TestOpenDBSQLiteCreatesDirAndWALMode(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(db.close)
 	require.NotNil(t, db.driver)
-	require.NoError(t, flywheel.Migrate(db.ex))
+	require.NoError(t, flywheel.Migrate(t.Context(), db.ex))
 
 	var mode string
 	require.NoError(t, db.ex.QueryRow(context.Background(), "PRAGMA journal_mode").Scan(&mode))

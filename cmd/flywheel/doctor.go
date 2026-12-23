@@ -84,7 +84,7 @@ func runDoctor(
 		return fmt.Errorf("schema check failed: %w", err)
 	}
 	if needed {
-		if err := migrateOnStart(db); err != nil {
+		if err := migrateOnStart(ctx, db); err != nil {
 			return fmt.Errorf("schema check failed: %w", err)
 		}
 	}

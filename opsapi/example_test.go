@@ -24,7 +24,7 @@ func ExampleNew() {
 	}
 	defer func() { _ = sqlDB.Close() }()
 	db := flywheel.WrapSQL(sqlDB)
-	if err = flywheel.Migrate(db); err != nil {
+	if err = flywheel.Migrate(context.Background(), db); err != nil {
 		panic(err)
 	}
 
@@ -72,10 +72,10 @@ func ExampleNew_writes() {
 	}
 	defer func() { _ = sqlDB.Close() }()
 	db := flywheel.WrapSQL(sqlDB)
-	if err = flywheel.Migrate(db); err != nil {
+	ctx := context.Background()
+	if err = flywheel.Migrate(ctx, db); err != nil {
 		panic(err)
 	}
-	ctx := context.Background()
 	id, err := flywheel.Enqueue(ctx, flywheel.NewClient(db), "email.send", []byte(`{"to":"a@example.com"}`), flywheel.InsertOpts{})
 	if err != nil {
 		panic(err)

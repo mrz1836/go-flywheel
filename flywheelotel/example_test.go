@@ -50,7 +50,7 @@ func ExampleNewMiddleware() {
 	}
 	defer func() { _ = sqlDB.Close() }()
 	db := flywheel.WrapSQL(sqlDB)
-	if err = flywheel.Migrate(db); err != nil {
+	if err = flywheel.Migrate(context.Background(), db); err != nil {
 		panic(err)
 	}
 	reg := flywheel.NewRegistry()

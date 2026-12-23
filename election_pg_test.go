@@ -18,7 +18,7 @@ import (
 func newElectPostgres(t *testing.T) (flywheel.Executor, string) {
 	t.Helper()
 	db, dsn := newCrashPostgres(t)
-	require.NoError(t, flywheel.Migrate(db))
+	require.NoError(t, flywheel.Migrate(t.Context(), db))
 	seedElectQueue(t, db)
 	return db, dsn
 }
@@ -28,7 +28,7 @@ func newElectPostgres(t *testing.T) (flywheel.Executor, string) {
 func TestTwoSchedulersActOncePostgres(t *testing.T) {
 	t.Parallel()
 	db, dsn := newCrashPostgres(t)
-	require.NoError(t, flywheel.Migrate(db))
+	require.NoError(t, flywheel.Migrate(t.Context(), db))
 	twoSchedulersActOnce(t, db, dsn)
 }
 
@@ -132,7 +132,7 @@ func TestLeaderResignsOnShutdownPostgres(t *testing.T) {
 func TestSoleSchedulerLeadsAtOnceAfterACrashPostgres(t *testing.T) {
 	t.Parallel()
 	db, dsn := newCrashPostgres(t)
-	require.NoError(t, flywheel.Migrate(db))
+	require.NoError(t, flywheel.Migrate(t.Context(), db))
 	soleSchedulerRestartsAfterACrash(t, db, dsn)
 }
 

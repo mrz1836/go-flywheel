@@ -35,6 +35,8 @@ import (
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	// WAL mode + a single writer connection is the robust local-SQLite setup.
 	sqlDB, err := sql.Open("sqlite", "file:local-tasks.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
@@ -44,7 +46,7 @@ func main() {
 	}
 	sqlDB.SetMaxOpenConns(1)
 	db := flywheel.WrapSQL(sqlDB)
-	if err := flywheel.Migrate(db); err != nil {
+	if err := flywheel.Migrate(ctx, db); err != nil {
 		logger.Error("migrate", "error", err)
 		os.Exit(1)
 	}
@@ -57,7 +59,6 @@ func main() {
 	flywheel.Register(reg, workers.PythonWorker{})
 	flywheel.Register(reg, workers.MageWorker{})
 
-	ctx := context.Background()
 	client := flywheel.NewClient(db)
 	dir := scriptsDir()
 
@@ -124,10 +125,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	runCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	logger.Info("flywheel local-tasks running: shell now + every 30s; python & mage once. Watch outcomes below; Ctrl+C to stop.")
-	if err := node.Run(runCtx); err != nil {
+	if err := node.Run(ctx); err != nil {
 		logger.Error("node", "error", err)
 		os.Exit(1)
 	}

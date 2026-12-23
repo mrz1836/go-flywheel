@@ -100,7 +100,7 @@ func newIsolatedSchema(t *testing.T) (string, core.Executor) {
 	})
 
 	ex := pgxexec.Wrap(pool)
-	if err := core.Migrate(ex); err != nil {
+	if err := core.Migrate(ctx, ex); err != nil {
 		t.Fatalf("migrate schema %s: %v", schema, err)
 	}
 	return scoped, ex

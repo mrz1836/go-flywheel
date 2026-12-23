@@ -49,7 +49,7 @@ var parityFixtures = []struct {
 		"job_queues.max_concurrency", "job_run_logs (table)", "job_leaders (table)",
 	}},
 	{name: "current with three gaps", install: func(t *testing.T, db Executor) {
-		require.NoError(t, Migrate(db))
+		require.NoError(t, Migrate(t.Context(), db))
 		ctx := context.Background()
 		_, err := db.Exec(ctx, "ALTER TABLE job_runs DROP COLUMN error_fingerprint")
 		require.NoError(t, err)
@@ -58,7 +58,7 @@ var parityFixtures = []struct {
 		_, err = db.Exec(ctx, "DROP TABLE job_error_groups_hourly")
 		require.NoError(t, err)
 	}, want: []string{"job_runs.error_fingerprint", "job_stats_hourly.enqueued", "job_error_groups_hourly (table)"}},
-	{name: "current", install: func(t *testing.T, db Executor) { require.NoError(t, Migrate(db)) }, want: []string{}},
+	{name: "current", install: func(t *testing.T, db Executor) { require.NoError(t, Migrate(t.Context(), db)) }, want: []string{}},
 }
 
 // TestInspectSchemaParity is the SQLite half of the proof that InspectSchema,
