@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -83,6 +84,8 @@ func TestErrorsMapToStableCodes(t *testing.T) {
 		{name: "unsupported dialect", target: "/v1/jobs/active", inject: flywheel.ErrUnsupportedDialect, status: 400, code: "unsupported_dialect", message: "unsupported dialect"},
 		{name: "validation", target: "/v1/jobs/active", inject: &flywheel.ValidationError{Field: "states", Message: "is not a job state"}, status: 400, code: "invalid_request", field: "states", message: "is not a job state"},
 		{name: "malformed value", target: "/v1/jobs/active", inject: sqlStateError("22P02"), status: 400, code: "invalid_request"},
+		{name: "a character the encoding lacks", target: "/v1/jobs/active", inject: sqlStateError("22021"), status: 400, code: "invalid_request"},
+		{name: "a character jsonb refuses", target: "/v1/jobs/active", inject: sqlStateError("22P05"), status: 400, code: "invalid_request"},
 		{name: "statement timeout", target: "/v1/jobs/active", inject: sqlStateError("57014"), status: 504, code: "timeout"},
 		{name: "anything else", target: "/v1/jobs/active", inject: errors.New(secret), status: 500, code: "internal"},
 		{name: "a driver error", target: "/v1/jobs/active", inject: sqlStateError("42P01"), status: 500, code: "internal"},
@@ -170,4 +173,38 @@ func TestReadTimeoutIs504(t *testing.T) {
 	rec = do(t, h, ctx, http.MethodGet, "/v1/jobs/active")
 	assert.Empty(t, strings.TrimSpace(rec.Body.String()), "nothing is written to a client that left")
 	assert.Equal(t, 1, reported.count(), "a client that left is not a server error")
+}
+
+// runNULInputs proves a NUL character in a client's input, which PostgreSQL's
+// text and jsonb cannot hold, is never the server's fault: each request answers
+// want, or its own status when want has none, and OnError hears nothing.
+func runNULInputs(t *testing.T, db flywheel.Executor, want map[string]int) {
+	t.Helper()
+	var reported errorRecorder
+	h := mustNew(t, Config{DB: db, OnError: reported.onError})
+	window := "&created_from=" + escapeTime(seedTime().Add(-time.Hour)) + "&created_to=" + escapeTime(seedTime())
+	for name, target := range map[string]string{
+		"kinds":             "/v1/jobs?kinds=a%00b",
+		"tags":              "/v1/jobs?tags=%00",
+		"count":             "/v1/jobs/count?queues=%00",
+		"args_contains":     "/v1/jobs?args_contains=" + url.QueryEscape(`{"a":"\u0000"}`) + window,
+		"metadata_contains": "/v1/jobs?metadata_contains=" + url.QueryEscape(`{"a":"\u0000"}`) + window,
+		"error_contains":    "/v1/jobs?error_contains=abc%00" + window,
+		"job id":            "/v1/jobs/%00",
+	} {
+		rec := get(t, h, target)
+		require.Equal(t, want[name], rec.Code, "%s: %s", name, rec.Body.String())
+		assert.Zero(t, reported.count(), "%s: a client's NUL is not a server error", name)
+	}
+}
+
+// TestNULInputsAreNotServerErrors is runNULInputs on SQLite, whose text holds a
+// NUL: such a filter matches nothing, and the filters SQLite cannot serve are
+// refused as they always are.
+func TestNULInputsAreNotServerErrors(t *testing.T) {
+	t.Parallel()
+	runNULInputs(t, flywheeltest.NewDB(t), map[string]int{
+		"kinds": 200, "tags": 200, "count": 200, "job id": 404,
+		"args_contains": 400, "metadata_contains": 400, "error_contains": 400,
+	})
 }

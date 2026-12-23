@@ -1325,7 +1325,7 @@ input is at fault.
 
 | Status | Code | When |
 |---|---|---|
-| 400 | `invalid_request` | a parameter is unknown, repeated or malformed, or the read refused a value (`field` names it); or a value its column cannot hold, such as an id that is not a uuid on a uuid-keyed schema |
+| 400 | `invalid_request` | a parameter is unknown, repeated or malformed, or the read refused a value (`field` names it); or a value its column cannot hold, such as an id that is not a uuid on a uuid-keyed schema, or a NUL character on PostgreSQL |
 | 400 | `stats_not_rolled_up` | `ErrStatsNotRolledUp`: narrow the window, or turn the rollup on |
 | 400 | `unsupported_dialect` | a filter SQLite cannot serve: `args_contains`, `metadata_contains`, `error_contains` |
 | 400 | `bulk_too_large`, `bulk_unbounded`, `replay_unbounded` | `ErrBulkTooLarge` (with `result`), `ErrBulkUnbounded`, `ErrReplayUnbounded` |
