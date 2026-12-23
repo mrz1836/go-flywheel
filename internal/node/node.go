@@ -74,6 +74,13 @@ type NodeConfig struct {
 	// Logger logs the Node's own lifecycle events. Optional; defaults to
 	// slog.Default(). It does not override a core.RunnerConfig.Logger.
 	Logger *slog.Logger
+	// Observer is the Node's telemetry observer: it fills the Observer of every
+	// runner config in Runners, of every one AddRunner adds, and of Scheduler,
+	// that leaves it nil, so one recorder sees each attempt and each sweep. A
+	// component that sets its own keeps it, and reports to that one alone: the
+	// two are never combined, so nothing is counted twice (observers.NewMulti
+	// reports to several). Nil fills nothing.
+	Observer core.Observer
 	// DrainTimeout bounds how long Run waits for in-flight work after ctx is
 	// cancelled before returning regardless. Zero waits for in-flight work however
 	// long it takes.
@@ -182,7 +189,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 
 	runners := make([]*hostedRunner, 0, len(cfg.Runners))
 	for i := range cfg.Runners {
-		hr, err := newHostedRunner(withNodeWakeups(cfg.Runners[i], cfg.Wakeups))
+		hr, err := newHostedRunner(withNodeDefaults(cfg.Runners[i], cfg))
 		if err != nil {
 			return nil, fmt.Errorf("flywheel: node runner[%d]: %w", i, err)
 		}
@@ -201,6 +208,9 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		schedulerCfg := *cfg.Scheduler
 		if schedulerCfg.Wakeups == nil {
 			schedulerCfg.Wakeups = cfg.Wakeups
+		}
+		if schedulerCfg.Observer == nil {
+			schedulerCfg.Observer = cfg.Observer
 		}
 		var err error
 		if scheduler, err = core.NewSchedulerWithConfig(schedulerCfg); err != nil {
@@ -221,10 +231,15 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	return n, nil
 }
 
-// withNodeWakeups returns cfg with the node's hub when cfg names none.
-func withNodeWakeups(cfg core.RunnerConfig, w *core.Wakeups) core.RunnerConfig {
+// withNodeDefaults returns cfg with the node's hub and observer for whichever of
+// the two cfg leaves nil. One cfg sets is kept as it is, never wrapped, so an
+// attempt is reported once.
+func withNodeDefaults(cfg core.RunnerConfig, node NodeConfig) core.RunnerConfig {
 	if cfg.Wakeups == nil {
-		cfg.Wakeups = w
+		cfg.Wakeups = node.Wakeups
+	}
+	if cfg.Observer == nil {
+		cfg.Observer = node.Observer
 	}
 	return cfg
 }

@@ -2166,6 +2166,9 @@ and the [`observers/`](observers) package ships ready adapters that plug straigh
   observer is passed to the scheduler.
   `observers.NewMulti(...)` fans events out to several observers at once.
 
+Set `NodeConfig.Observer` once and a `Node` gives it to every runner, `AddRunner`'s included, and to its
+scheduler. A component that sets its own `Observer` keeps that one and reports to it alone.
+
 `SampleQueueHealth` ([health.go](internal/core/health.go)) reads a point-in-time gauge snapshot — depth by state
 for every state but `succeeded` (most of a retained table, which each sample would otherwise read in full),
 ready / in-flight counts, and the **oldest-ready age (lag)**, the canonical "are the runners falling
@@ -2183,8 +2186,8 @@ node, _ := flywheel.NewNode(flywheel.NodeConfig{
     Runners: []flywheel.RunnerConfig{{
         DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg,
         Queues: []string{"default"}, ClaimAnyClass: true,
-        Observer: observers.NewMulti(observers.NewSlog(logger), observers.NewMetrics(mem)),
     }},
+    Observer: observers.NewMulti(observers.NewSlog(logger), observers.NewMetrics(mem)), // every runner and the scheduler
     Health: flywheel.HealthConfig{
         Addr: ":9090",
         MetricsHandler: observers.MetricsHandler(mem, func(ctx context.Context) (flywheel.QueueHealth, error) {

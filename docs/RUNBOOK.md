@@ -14,8 +14,8 @@ writes turned on, so is every control it names, recorded in the history under th
 
 ## Reading the metrics
 
-Wire `observers.NewMetrics(rec)` into the runner (and pass the same observer to the scheduler, so sweep
-timing lands in one recorder), then serve `observers.MetricsHandler(rec, sample)`. The scrape exposes:
+Set `observers.NewMetrics(rec)` as `NodeConfig.Observer`, which gives it to every runner and to the
+scheduler, so sweep timing lands in the same recorder (without a `Node`, set it on each), then serve `observers.MetricsHandler(rec, sample)`. The scrape exposes:
 
 | Series | OpenTelemetry | Type | The question it answers |
 |---|---|---|---|

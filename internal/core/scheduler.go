@@ -112,9 +112,9 @@ type SchedulerConfig struct {
 	Logger *slog.Logger
 	// Observer receives a SweepEvent after each stuck-lease reclaim pass, so sweep
 	// timing joins the same telemetry stream as claims and finalizes. Optional;
-	// defaults to a no-op. Pass the same Observer instance the runners hold, so one
-	// recorder accumulates every series — a MetricsObserver here is what records
-	// flywheel_sweep_duration_seconds.
+	// defaults to a no-op, or, in a Node, to NodeConfig.Observer. Pass the same
+	// Observer instance the runners hold, so one recorder accumulates every series —
+	// a MetricsObserver here is what records flywheel_sweep_duration_seconds.
 	Observer Observer
 	// BackfillCap bounds how many missed buckets a due definition with
 	// CatchUpMissed enqueues at once when its PeriodicSpec.MaxCatchUp is zero:

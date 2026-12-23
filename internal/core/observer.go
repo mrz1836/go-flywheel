@@ -74,11 +74,13 @@ type Observer interface {
 	// short for the workload, or the heartbeat is disabled or failing.
 	OnSupersede(ctx context.Context, ev SupersedeEvent)
 	// OnSweep fires once per stuck-lease reclaim pass, after the sweep completes.
-	// Unlike the per-attempt events it is driven by the Scheduler, not the Runner,
-	// so a host that wants sweep timing must pass the same Observer to both
-	// RunnerConfig.Observer and SchedulerConfig.Observer. It is the maintenance
-	// counterpart to OnClaim: a rising sweep duration is a database-load signal,
-	// and a nonzero Reclaimed is the count of leases a crashed executor left behind.
+	// Unlike the per-attempt events it is driven by the Scheduler, not the Runner.
+	// NodeConfig.Observer reaches both; a host that builds them itself passes the
+	// same Observer to RunnerConfig.Observer and SchedulerConfig.Observer. A pass a
+	// host runs with SweepWithOptions reports to SweepOpts.Observer. It is the
+	// maintenance counterpart to OnClaim: a rising sweep duration is a
+	// database-load signal, and a nonzero Reclaimed is the count of leases a
+	// crashed executor left behind.
 	//
 	// A crashed attempt never reaches OnFinish — no worker returned to finalize
 	// it — so SweepEvent.Jobs is where each one is reported: the job, its crashed
