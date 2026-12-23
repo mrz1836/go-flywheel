@@ -1,13 +1,9 @@
 # The exactly-once contract and its limits
 
-This is the most important document in the set, because it is the one that tells you what you do *not*
-need to build. The runtime provides a real exactly-once story for a job's **state**. It does not — and
-cannot — provide exactly-once execution of a worker's **side effects**. Knowing exactly where that line
-falls is what stops you from either reinventing guarantees you already have, or trusting guarantees you
-do not.
+This page says what the runtime guarantees and what it leaves to you. A job's **state** advances exactly once.
+A worker's **side effects** do not carry that guarantee, and cannot: a worker may run more than once for one job.
 
-Read the two lists below as a pair. The first is what you can rely on. The second is what you must
-handle yourself, stated as plainly.
+The first section lists what you can rely on. The second lists what you must handle yourself.
 
 <br>
 
@@ -27,8 +23,8 @@ last (`attempt >= max_attempts`), the sweep discards the job instead, so a job t
 every attempt ends after `max_attempts` crashes rather than looping. With `DriverOpts.MaxCrashes` set, it
 also discards a job on its `MaxCrashes`-th crash, counted over the job's life, whatever attempts remain.
 
-**One clock decides when a job is due and when a lease expires: on PostgreSQL, the database's.** Every
-time the runtime writes or compares is the database's `now()`: a job's creation and default due time, the
+**One clock decides when a job is due and when a lease expires: on PostgreSQL, the database's.** The
+runtime writes and compares these times with the database's `now()`: a job's creation and default due time, the
 claim's due check and lease, a renewal, a retry's or a snooze's due time (its delay added to `now()`), the
 sweep's expiry cutoff, a periodic's due check and next fire, the retention cutoffs, the database limiter's
 refills and holds, a node's heartbeat, and the flags and ages the reads report. A host whose clock is off
@@ -40,7 +36,8 @@ context with `clock.WithClock` still decides every one of these times, as a test
 expects. SQLite runs on one host and keeps that host's clock. Two consequences for your own code: an
 `InsertOpts.ScheduleAt` you compute from your application's clock carries that clock's error, and your own
 SQL that compares go-flywheel's timestamps with your application's clock sees whatever skew your hosts
-have.
+have. Two recorded times come from the process instead: the insert time inside a job's UUIDv7 id, which
+`JobQuery.CreatedFrom` and `CreatedTo` filter on, and a captured log line's `logged_at`.
 
 **A fence bounds a finalize: only the attempt holding the current claim advances the job's state.** Each
 claim mints a lease token, and the finalize's state update is scoped to the job and that token:
@@ -66,15 +63,21 @@ others are told it moved, unless it is back in that state by the time they lock 
 
 **Every attempt is audited.** Before the worker body runs, the runtime commits a `job_runs` row with
 outcome `started` — the run stub. Because it is committed first, a crash mid-attempt leaves a record,
-not a hole: the sweep marks that stub `crashed` rather than deleting it, and its `id` is a stable
+not a gap: the sweep marks that stub `crashed` rather than deleting it, and its `id` is a stable
 foreign-key target a side-effect row can reference. You always know an attempt happened, even one that
 died. The sweep crashes only the run of the attempt it reclaimed: an older attempt that a retry with
 `AllowRunning` left running keeps its stub `started` until it returns, so one crash is recorded once.
 
 **An outcome, once recorded, survives shutdown.** The finalize transaction detaches from context
 cancellation (`context.WithoutCancel`), so a drain or a `SIGTERM` that cancels the worker's context
-mid-finalize does not roll back the outcome the worker already produced. Once finalize has persisted a
-result, the shutdown that arrives a millisecond later cannot lose it.
+mid-finalize does not roll back the outcome the worker already produced.
+
+**A result that cannot be stored does not run the work again.** A follow-up fan-out over
+`DriverOpts.FollowUpLimit`, a barrier over `DriverOpts.BarrierMaxChildren` or with no children, a follow-up with
+invalid tags or metadata, or an output JSON cannot encode is refused the same way every time. So a successful
+attempt that returns one is discarded, with the reason on its run, and none of its follow-ups is enqueued. An
+attempt that failed, snoozed or was cancelled keeps its own outcome. An output over `DriverOpts.MaxOutputBytes`
+is not refused: a marker with its size and first bytes is stored in its place.
 
 **A worker's verdict is explicit, and its order is fixed.** A worker steers its job by what it returns. In
 order of precedence: a job cancelled under the attempt; `Result.Cancel`; `Result.Snooze`; a returned
@@ -96,21 +99,20 @@ after the whole chain has returned, and report what it returned. A middleware th
 skips the worker, and its result is recorded all the same. The context a middleware passes on reaches the
 worker only: the finalize, and the follow-ups it inserts, run on the Runner's own context.
 
-**Enqueue is idempotent under a unique key, and enqueue-in-transaction is atomic with your state.** An
-insert carrying `UniqueKey` collides with any job that bears that key, terminal or not, and returns
-`ErrAlreadyEnqueued` instead of creating a duplicate; `UniqueActiveKey` does the same only while a job is
-still live. A `UniqueKey` holds until its job is deleted: `DeleteJob`, `PurgeJob`, and retention each free it, and
-`RestoreJob` does not take it back, so
-an "at most once, ever" that must outlive retention needs the key kept somewhere retention does not prune
-(see [`COOKBOOK.md`](COOKBOOK.md)). The error is an `*AlreadyEnqueuedError` that names the job holding the key (`errors.As`), so
-a caller can join that job instead of dropping the request. Passing `InsertOpts.Exec`, your transaction
-wrapped as an executor (a pgx or `database/sql` one, or the `*sql.Tx` under an ORM's),
-writes the job row on your transaction, so the job exists **if and only if** your own state change commits — the
-transactional-outbox pattern, without a separate outbox table. A collision on your transaction leaves
-your transaction usable at READ COMMITTED, PostgreSQL's default: the keyed insert skips the duplicate
-rather than failing, so your own writes still commit. Under REPEATABLE READ or SERIALIZABLE, a collision
-with a holder that committed after your transaction took its snapshot surfaces as PostgreSQL's
-serialization failure (SQLSTATE 40001), which such a caller already has to retry; the retried
+**Enqueue is idempotent under a unique key, and enqueue-in-transaction is atomic with your state.** An insert
+carrying `UniqueKey` collides with any job that bears that key, terminal or not, and returns
+`ErrAlreadyEnqueued` instead of creating a duplicate; `UniqueActiveKey` does the same only while a job is still
+live. A `UniqueKey` holds until its job is deleted: `DeleteJob`, a bulk delete, `PurgeJob`, and retention each
+free it, and `RestoreJob` does not take it back, so an "at most once, ever" that must outlive retention needs
+the key kept somewhere retention does not prune (see [`COOKBOOK.md`](COOKBOOK.md)). The error is an
+`*AlreadyEnqueuedError` that names the job holding the key (`errors.As`), so a caller can join that job instead
+of dropping the request. Passing `InsertOpts.Exec`, your transaction wrapped as an executor (a pgx or
+`database/sql` one, or the `*sql.Tx` under an ORM's), writes the job row on your transaction, so the job exists
+**if and only if** your own state change commits — the transactional-outbox pattern, without a separate outbox
+table. A collision on your transaction leaves your transaction usable at READ COMMITTED, PostgreSQL's default:
+the keyed insert skips the duplicate rather than failing, so your own writes still commit. Under REPEATABLE READ
+or SERIALIZABLE, a collision with a holder that committed after your transaction took its snapshot surfaces as
+PostgreSQL's serialization failure (SQLSTATE 40001), which such a caller already has to retry; the retried
 transaction sees the holder and gets the `*AlreadyEnqueuedError`. See [`COOKBOOK.md`](COOKBOOK.md).
 
 **A periodic schedule with `OverlapSkip` has at most one live fire.** Each of its fires carries the unique
@@ -126,13 +128,13 @@ holds the schedule as a fire would. See [Overlap and catch-up](guides/periodic-j
 
 ## What is not guaranteed
 
-**Exactly-once execution of side effects is not guaranteed, and cannot be.** A worker that makes an
-external call — charges a card, sends an email, writes to another system — and is then killed *after*
-the call returns but *before* its finalize commits will run again on recovery (unless that was its last
-attempt, or its `MaxCrashes`-th crash, which discards the job), and make the call a second time. This is not a defect to be fixed; it is a fundamental property of any system that survives crashes.
-The runtime guarantees exactly-once **state advance** (the job moves forward once), not exactly-once
-**side effect** (the external call happens once). The window is real and it is between "the side effect
-completed" and "the finalize committed." One kind of effect can close it outright: a write to the database
+**Exactly-once execution of side effects is not guaranteed, and cannot be.** A worker that makes an external
+call — charges a card, sends an email, writes to another system — and is then killed *after* the call returns
+but *before* its finalize commits will run again on recovery (unless that was its last attempt, or its
+`MaxCrashes`-th crash, which discards the job), and make the call a second time. Every system that recovers work
+after a crash has this window. The runtime guarantees exactly-once **state advance** (the job moves forward
+once), not exactly-once **side effect** (the external call happens once). The window lies between the side
+effect's completion and the finalize's commit. One kind of effect can close it outright: a write to the database
 go-flywheel's own tables are in, completed in the same transaction (see
 [Completing a job inside your own transaction](#completing-a-job-inside-your-own-transaction)).
 
@@ -172,9 +174,9 @@ but never marked done is an attempt that died mid-call, and the next attempt dec
 
 **The lease is a liveness mechanism, not a mutual-exclusion primitive.** It answers "is the worker still
 alive?", not "is anyone else allowed to touch this?". With the heartbeat disabled or failing, a slow
-worker can have its job reclaimed and re-dispatched while it is still running. The fence then stops the
-*state* damage — the slow attempt's finalize is discarded — but it does **not** stop the *side-effect*
-duplication: both attempts ran their external calls. Do not treat holding a lease as holding a lock over
+worker can have its job reclaimed and re-dispatched while it is still running. The fence then protects the
+job's state, because the slow attempt's finalize is discarded, but it does not stop the side effects from
+happening twice: both attempts ran their external calls. Do not treat holding a lease as holding a lock over
 a shared external resource.
 
 **The sweep waits a grace past the lease, and a runner can cancel a worker whose claim is gone.** A sweep
@@ -187,17 +189,17 @@ By default that worker runs on and its result is discarded. `RunnerConfig.Cancel
 cancels its context with the cause `ErrClaimLost` when the runner finds the claim gone, for workers written
 to stop safely mid-step. It shortens the overlap; it does not make the lease a lock.
 
-**A worker that ignores its context runs to completion regardless of timeout.** The runtime cancels the
-worker's context when a lease or execution timeout elapses, but it cannot stop a worker that does not
-check `ctx.Done()`. A goroutine ignoring cancellation runs until it returns on its own. Honor the context
-in any worker whose duration you need bounded.
+**A worker that ignores its context runs to completion regardless of timeout.** The runtime cancels the worker's
+context when its execution timeout elapses, but it cannot stop a worker that does not check `ctx.Done()`. An
+expired lease cancels nothing by itself (see above). A goroutine ignoring cancellation runs until it returns on
+its own. Honor the context in any worker whose duration you need bounded.
 
 **A cancel stops a running worker only when its runner opts in, and only a worker that listens.** By
 default a cancel fences a running attempt's result and its worker runs on. With
 `RunnerConfig.CooperativeCancel`, the first renewal after the cancel cancels the worker's context with the
 cause `ErrJobCancelled`, as long as the database answers the state read that follows it; the fence still
 discards whatever the worker returns. A claim lost to anything but a cancel (the sweep's reclaim, a retry)
-never cancels a worker.
+cancels a worker only under `RunnerConfig.CancelOnLostClaim`.
 
 **A lowered limit holds back new work; it never revokes work already admitted.** A `SetLimiterBudget`
 override below what a limiter has granted grants nothing new until enough permits are released or expire,
@@ -252,11 +254,11 @@ The guarantees, and what each rests on:
   session ended by the server rather than blocking the takeover until it wakes. On SQLite, a transaction
   begun with `_txlock=immediate` holds the file's write lock, so a takeover waits for it; a leader frozen
   inside one holds that lock until it wakes.
-- **What stays unfenced is idempotent.** Writes outside a transaction carry no fence: a fire's job
-  insert collides on its bucket's unique key, and, with `OverlapSkip`, on the schedule's active key while a
-  fire is live, so a deposed leader's fire can't make a second; a fire's cursor-only advance writes what a duplicate would,
-  the reconcile's inserts do nothing when the slug exists, and the rollup's range prune and the node prune
-  delete by predicate.
+- **What stays unfenced is idempotent.** Writes outside a transaction carry no fence: a fire's job insert
+  collides on its bucket's unique key, and, with `OverlapSkip`, on the schedule's active key while a fire is
+  live, so a deposed leader's fire can't make a second; a fire's cursor-only advance writes what a duplicate
+  would, the reconcile's inserts do nothing when the slug exists, and the rollup's range prune and the node
+  prune delete by predicate.
 - **A clean shutdown hands over at once.** A Scheduler whose `Run` returns while it leads gives the lease
   up, and a standby takes it at its next poll.
 
@@ -287,12 +289,13 @@ commits that write and then returns leaves the Runner to record the outcome in a
 crash between the two commits makes the write again on the next attempt. `CompleteTx` puts both in one
 transaction, yours:
 
+<!-- snippet:complete-tx -->
 ```go
 tx, err := pool.Begin(ctx)
 if err != nil {
     return flywheel.Result{}, err
 }
-defer tx.Rollback(ctx)
+defer func() { _ = tx.Rollback(ctx) }() // does nothing after the commit
 if _, err := tx.Exec(ctx, `UPDATE accounts SET balance = balance + $1 WHERE id = $2`,
     job.Args.Amount, job.Args.Account); err != nil {
     return flywheel.Result{}, err
@@ -312,9 +315,9 @@ no lease, so the sweep never reclaims it and no runner claims it again.
 
 **The same fence.** The state advance carries the finalize's fence (`id = $1 AND state = 'running' AND
 lease_token = $2 AND deleted_at IS NULL`), so only the attempt that holds the claim can complete the job. An
-attempt whose job the sweep reclaimed, or an operator cancelled or retried, gets `ErrClaimLost`, wrapped:
-roll back and return. `CompleteTx`'s statements run in a savepoint, so a failure undoes only them and leaves
-your transaction usable.
+attempt whose job the sweep reclaimed, or an operator cancelled or retried, gets `ErrClaimLost`, wrapped: roll
+back and return. `CompleteTx`'s statements run in a savepoint, so a failure undoes only them and leaves your
+transaction usable.
 
 **What the Runner does after.** When `Work` returns, the Runner reads the attempt's run row, one read by
 primary key. If your commit landed, the job is done: the Runner reports the success to `OnFinish`, never to
@@ -323,9 +326,9 @@ without `CompleteTx`. So `Work` must commit or roll back before it returns. With
 follow-ups wake their queues only after your commit: through your transaction's `AfterCommitter` when it has
 one, otherwise from the Runner once its read has seen the commit.
 
-**A late error does not undo a commit.** An error `Work` returns after its commit changes nothing: the
-Runner logs it at warn (`jobs: worker returned an error after completing its job in its own transaction;
-the completion stands`) and ignores the `Result` returned with it. The job and your write are committed.
+**A late error does not undo a commit.** An error `Work` returns after its commit changes nothing: the Runner
+logs it at warn (`jobs: worker returned an error after completing its job in its own transaction; the completion
+stands`) and ignores the `Result` returned with it. The job and your write are committed.
 
 **Call it last.** From its state advance until your commit, your transaction holds the job's row on
 PostgreSQL, and the database's write lock on SQLite, so the attempt's own lease renewal waits for the commit;
@@ -367,21 +370,22 @@ runtime provides.
 | A multi-step external workflow | Any step's completion can outlive the finalize | Make each step individually idempotent on its own `Job.EffectKey(step)`, or checkpoint progress in your own table keyed by it |
 | Mutating shared external state under a "lock" | The lease is liveness, not mutual exclusion | Do not rely on the lease; use a conditional/compare-and-swap write against the external system |
 
-The rule underneath the table: **the runtime makes the job's own state exactly-once for free; you make
-each external effect idempotent, and `Job.EffectKey` is the key you build that on.** A worker whose external
-effects are all idempotent on `Job.EffectKey` inherits end-to-end exactly-once behavior — the state advance
-from the runtime, the side-effect deduplication from you. A write to go-flywheel's own database needs no key
-at all when the job completes in the write's transaction (`CompleteTx`).
+In short: **the runtime advances the job's own state exactly once; you make each external effect idempotent,
+keyed on `Job.EffectKey`.** A worker whose external effects are all idempotent on that key then behaves as
+exactly-once from end to end. A write to go-flywheel's own database needs no key at all when the job completes
+in the write's transaction (`CompleteTx`).
 
 <br>
 
 ## What SQLite does differently
 
-SQLite is a supported dialect, and every guarantee above holds on it. These are the places where its
-reads answer differently from PostgreSQL's.
+SQLite is a supported dialect, and every guarantee above holds on it. These are the places where it behaves
+differently from PostgreSQL.
 
 | Where | PostgreSQL | SQLite |
 |---|---|---|
+| `RunnerConfig.Concurrency` | any | 1: `NewRunner` returns `ErrSQLiteConcurrency` for more, because the claim has no `SKIP LOCKED` |
+| Wake-ups from another process (`WakeupsOpts.Listen`, `WakeupsOpts.Notify`) | through `LISTEN`/`NOTIFY` | not available: a hub wakes the runners of its own process, and others poll |
 | Whose clock stamps and compares times | the database's `now()` | the process's clock: SQLite runs on one host |
 | `JobQuery.ArgsContains`, `JobQuery.MetadataContains` | match with `@>` | refused: `QueryJobs` and `CountJobs` return `ErrUnsupportedDialect` (after the same field checks, so a bad filter is a `*ValidationError` on both) |
 | `JobQuery.ErrorContains` | matches the latest attempt's error message with `ILIKE`, inside a created window of at most `MaxContainmentWindow` | refused the same way: `ErrUnsupportedDialect`, after the window checks |
@@ -389,11 +393,10 @@ reads answer differently from PostgreSQL's.
 | `JobQuery.Tags` | served by `jobs_explore_tags`, a GIN index, when installed | read through `json_each` with no index; `ExplorerIndexSet("sqlite")` has no tags entry |
 | `ScheduledFrom`/`To`, `FinalizedFrom`/`To`, and the `scheduled` and `finished` sorts and their cursors | compare instants | compare the stored text, as `ListFinished` does, which sorts as the times do: every time is stored in UTC, whatever zone it was given in. Times an earlier release stored in another zone are converted by `Migrate`, and before a process first claims, sweeps or fires |
 
-Times read back in UTC on SQLite. The connection itself has rules of its own — WAL, the busy timeout, one writer: see
-the [Embedder SQLite checklist](RUNBOOK.md#embedder-sqlite-checklist).
+Times read back in UTC on SQLite. The connection itself has rules of its own — WAL, the busy timeout, one
+writer: see the [Embedder SQLite checklist](RUNBOOK.md#embedder-sqlite-checklist).
 
 <br>
 
-*The `jobs:` / `flywheel:` log prefixes are an observable contract of a different kind — greppable, and
-matched by tests. That rule, and the other conventions a change to the runtime inherits, live in
-[`CONVENTIONS.md`](CONVENTIONS.md).*
+The `jobs:` and `flywheel:` prefixes of log messages are stable too, so an alert may match them.
+[`COMPATIBILITY.md`](COMPATIBILITY.md) says what a release may change.
