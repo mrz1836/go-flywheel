@@ -52,8 +52,8 @@ func maxBinds(dialect Dialect) int {
 	return maxSQLiteBinds
 }
 
-// maxBatchSize is the most jobs one transaction of a retention pass, a replay, a
-// parent-scoped control or a bulk run takes. Their widest statement, a staggered
+// maxBatchSize is the most jobs one transaction of a lease sweep, a retention
+// pass, a replay, a parent-scoped control or a bulk run takes. Their widest statement, a staggered
 // update, binds three values a job (its id twice and its due time) and a handful
 // more, so 5,000 jobs stay under either dialect's bind limit.
 const maxBatchSize = 5000

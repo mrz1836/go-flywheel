@@ -193,7 +193,7 @@ const (
 // unbounded.
 type DriverOpts struct {
 	// SweepBatchSize is the number of expired leases reclaimed per transaction.
-	// Zero or negative selects defaultSweepBatchSize.
+	// Zero or negative selects 1,000, and above 5,000 reads 5,000.
 	//
 	// It bounds transaction duration and lock-hold time, and on PostgreSQL it
 	// also bounds the statement's bind-parameter count — the reclaim binds one
@@ -268,12 +268,9 @@ func (o DriverOpts) reclaimGrace() time.Duration {
 }
 
 // sweepBatchSize resolves the configured batch size, applying the default for a
-// non-positive value.
+// non-positive value and the maximum above it.
 func (o DriverOpts) sweepBatchSize() int {
-	if o.SweepBatchSize <= 0 {
-		return defaultSweepBatchSize
-	}
-	return o.SweepBatchSize
+	return boundedBatchSize(o.SweepBatchSize, defaultSweepBatchSize)
 }
 
 // followUpChunkSize resolves the follow-up insert chunk size, applying the
