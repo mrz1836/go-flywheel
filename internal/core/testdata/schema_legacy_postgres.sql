@@ -1,7 +1,6 @@
 -- The tables a release before the stats tables installed, frozen: the CREATE TABLE
--- statements GORM's AutoMigrate (gorm.io/gorm v1.31.2, gorm.io/driver/postgres v1.6.3,
--- pgx v5.13.0) emitted for jobRow, legacyJobRunRow, legacyJobPeriodicRow,
--- legacyLimiterBucketRow and limiterHoldRow at commit e36594b, one per line,
+-- statements captured at commit e36594b for jobs, job_runs, job_periodics,
+-- limiter_buckets and limiter_holds as that release sent them, one per line,
 -- unedited. installLegacySchema loads them; its indexes come from IndexSet.
 
 CREATE TABLE "jobs" ("id" text,"created_at" timestamptz NOT NULL,"updated_at" timestamptz NOT NULL,"metadata" JSONB NOT NULL DEFAULT '{}',"kind" text NOT NULL,"queue" text NOT NULL DEFAULT 'default',"args" JSONB NOT NULL,"priority" bigint NOT NULL DEFAULT 100,"state" text NOT NULL DEFAULT 'available',"attempt" bigint NOT NULL DEFAULT 0,"max_attempts" bigint NOT NULL DEFAULT 25,"timeout_ms" bigint,"scheduled_at" timestamptz NOT NULL,"leased_until" timestamptz,"lease_token" text,"unique_key" text,"unique_active_key" text,"parent_job_id" text,"executor_class" text NOT NULL DEFAULT '',"finalized_at" timestamptz,"barrier_kind" text,"barrier_spec" JSONB,"tags" JSONB NOT NULL DEFAULT '[]',"deleted_at" timestamptz,PRIMARY KEY ("id"));

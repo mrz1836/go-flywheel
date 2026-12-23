@@ -135,7 +135,7 @@ notes
   - Conditions E and F name "q-idle", which the seed never writes to, so they measure an empty poll. That is the case
     a deployment spends most of its wall clock in — a runner polls on a fixed interval whether or not there is work
     — and an index that answers a hit quickly and a miss slowly would be worse than the one it replaced.
-  - Every statement was captured from postgresDriver.Dequeue through a recording GORM logger and explained verbatim;
+  - Every statement was captured from postgresDriver.Dequeue through a recording database logger and explained verbatim;
     P1 differs from P0 by exactly one documented Replace of the class clause.
   - EXPLAIN (ANALYZE) executes the claim, so every capture ran inside a transaction that was rolled back. The seeded
     table is identical for every cell.

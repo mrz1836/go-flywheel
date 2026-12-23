@@ -13,12 +13,11 @@ import (
 //
 // It is also the upgrade. Every release's schema change is additive, so
 // migrating a database an older release installed adds what is missing and
-// leaves the rest — and on PostgreSQL binaries still running the older release keep
-// working against the result. On SQLite it also rewrites in UTC any time an
-// earlier release stored in another zone, so that release is stopped first. The report says what was added, so an operator upgrading a
-// live system sees the change rather than inferring it, and says "adopted" when
-// the migration first recorded a schema version on a database an earlier
-// release installed.
+// leaves the rest, and on PostgreSQL binaries still running the older release
+// keep working against the result. On SQLite it also rewrites in UTC any time an
+// earlier release stored in another zone, so that release is stopped first. The
+// report says what was added, so an operator upgrading a live system sees the
+// change rather than inferring it.
 //
 // For a live PostgreSQL database with workers attached, --concurrently builds
 // new indexes without blocking writers and --lock-timeout bounds how long a
@@ -44,10 +43,6 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 			defer db.close()
 
 			ctx := cmd.Context()
-			before, err := flywheel.SchemaVersion(ctx, db.ex)
-			if err != nil {
-				return fmt.Errorf("migrate: inspect schema: %w", err)
-			}
 			gaps, err := flywheel.InspectSchema(ctx, db.ex)
 			if err != nil {
 				return fmt.Errorf("migrate: inspect schema: %w", err)
@@ -57,14 +52,7 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 			}); err != nil {
 				return fmt.Errorf("migrate: %w", err)
 			}
-			after, err := flywheel.SchemaVersion(ctx, db.ex)
-			if err != nil {
-				return fmt.Errorf("migrate: read the schema version: %w", err)
-			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "schema up to date (%s)\n", dbLabel(cfg))
-			if adopted(gaps, before, after) {
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "adopted: version %d\n", after)
-			}
 			if added := describeAdded(gaps); added != "" {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "added: %s\n", added)
 			}
@@ -100,22 +88,6 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 // migrate --lock-timeout` before the deploy, as the upgrade runbook says.
 func migrateOnStart(db flywheel.Executor) error {
 	return flywheel.MigrateWithOptions(db, flywheel.MigrateOpts{Concurrently: true})
-}
-
-// adopted reports whether a migration adopted a database an earlier release
-// installed: one that had no recorded schema version before (before is 0), has
-// one after, and had the jobs table, which every release created, before. A
-// fresh database, which lacked it, was installed rather than adopted.
-func adopted(gaps []flywheel.SchemaDrift, before, after int) bool {
-	if before != 0 || after == 0 {
-		return false
-	}
-	for _, g := range gaps {
-		if g.Table == "jobs" && g.Column == "" {
-			return false
-		}
-	}
-	return true
 }
 
 // describeAdded lists the tables and columns a migration brought, or the empty

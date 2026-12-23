@@ -261,7 +261,7 @@ func ListQueues(ctx context.Context, db Executor) ([]QueueInfo, error) {
 // The statements on job_queues. The table has no soft delete.
 const (
 	// insertQueueRowSQL creates a queue's row unless it has one, with the
-	// values GORM's Create wrote for a new row: no pause, no cap, the actor
+	// values of a queue nobody has touched: no pause, no cap, the actor
 	// columns empty, and updated_at the second %s: now, as dbClock writes it.
 	insertQueueRowSQL = `INSERT INTO job_queues (queue, paused_at, paused_by_type, paused_by_id, paused_reason, ` +
 		`updated_at, max_concurrency) VALUES (%s, NULL, '', '', '', %s, NULL) ON CONFLICT (queue) DO NOTHING`
@@ -273,12 +273,8 @@ const (
 )
 
 // insertQueueRow creates queue's job_queues row, on ex, unless it has one,
-// stamped now. A zero reading is stamped with the local wall clock, which is
-// what GORM's Create filled a zero UpdatedAt with by default.
+// stamped now.
 func insertQueueRow(ctx context.Context, ex Executor, queue string, now dbClock) error {
-	if now.at.IsZero() {
-		now.at = time.Now().Local()
-	}
 	var a sqlArgs
 	_, err := ex.Exec(ctx, fmt.Sprintf(insertQueueRowSQL, a.bind(queue), a.now(now)), a.vals...)
 	return err

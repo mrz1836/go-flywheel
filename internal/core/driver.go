@@ -1938,8 +1938,8 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 // on a soft-deleted parent: the gate (barrierGateSQL), the locked re-read
 // (barrierLockSQL, with FOR UPDATE on PostgreSQL), the count of the pending
 // children (barrierSiblingsSQL), the continuation's insert (conflictInsertChunk),
-// and the clear (clearBarrierSQL). The clear stamps updated_at with the local
-// wall clock, as GORM's default NowFunc did, not the context's clock.
+// and the clear (clearBarrierSQL). The clear and the continuation are stamped by
+// clockOf: the database's now on PostgreSQL, else the context's clock.
 //
 // The finalize that declares a barrier runs it too, on its own job, when some of
 // the children collided with existing unique keys (recordAttempt).
@@ -2018,7 +2018,8 @@ func fireBarrierIfCompleteOn(
 	if err != nil {
 		return false, err
 	}
-	row, err := buildChildRow(ctx, clockOf(ctx, ex), fu, parentID, spawnedBy, InsertSourceBarrier, d,
+	now := clockOf(ctx, ex)
+	row, err := buildChildRow(ctx, now, fu, parentID, spawnedBy, InsertSourceBarrier, d,
 		traceContextOf(spawnedByMetadata))
 	if err != nil {
 		return false, err
@@ -2027,8 +2028,7 @@ func fireBarrierIfCompleteOn(
 		return false, fmt.Errorf("jobs: enqueue barrier continuation: %w", err)
 	}
 	var c sqlArgs
-	cleared := clockAt(ctx, ex, time.Now().Local()).value()
-	set := setList(&c, map[string]any{"barrier_kind": nil, "barrier_spec": nil, "updated_at": cleared})
+	set := setList(&c, map[string]any{"barrier_kind": nil, "barrier_spec": nil, "updated_at": now.value()})
 	if _, err := ex.Exec(ctx, fmt.Sprintf(clearBarrierSQL, set, c.bind(parentID)), c.vals...); err != nil {
 		return false, fmt.Errorf("jobs: clear fired barrier: %w", err)
 	}

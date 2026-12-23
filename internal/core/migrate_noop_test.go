@@ -39,9 +39,8 @@ func (r *ddlRecorder) statements() []string {
 // assertMigrateOfACurrentSchemaRunsNoDDL migrates db, already current, once more
 // through a session whose statements reach a recorder, and asserts it changed
 // nothing. Migrate runs on every `flywheel serve` start, so any DDL here is a
-// lock taken on a live table for no effect: GORM's PostgreSQL migrator, for one,
-// re-sets every quoted jsonb default on each run (an ACCESS EXCLUSIVE lock on
-// jobs), and an unconditional storage ALTER waits on autovacuum.
+// lock taken on a live table for no effect: re-setting a jsonb default that
+// already holds takes an ACCESS EXCLUSIVE lock on jobs, and an unconditional storage ALTER waits on autovacuum.
 func assertMigrateOfACurrentSchemaRunsNoDDL(t *testing.T, db Executor) {
 	t.Helper()
 	rec := &ddlRecorder{}

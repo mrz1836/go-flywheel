@@ -8,8 +8,8 @@ import (
 )
 
 // TestSQLArgsBindListText pins the text bindList writes: one placeholder per
-// element, numbered on from the values already bound, spelled as GORM spelled
-// an expanded slice, and (NULL) for an empty list.
+// element, numbered on from the values already bound, and (NULL) for an empty
+// list, which PostgreSQL needs because it refuses IN ().
 func TestSQLArgsBindListText(t *testing.T) {
 	t.Parallel()
 	var a sqlArgs
@@ -38,7 +38,7 @@ func TestWriteValueRowsText(t *testing.T) {
 	assert.Equal(t, "($1)", b.String())
 }
 
-// TestLimitSQLBindsOnPostgresOnly pins a page's LIMIT as GORM wrote it: a bound
+// TestLimitSQLBindsOnPostgresOnly pins a page's LIMIT: a bound
 // value on PostgreSQL, after the statement's own, and the number itself on
 // SQLite, which binds nothing.
 func TestLimitSQLBindsOnPostgresOnly(t *testing.T) {

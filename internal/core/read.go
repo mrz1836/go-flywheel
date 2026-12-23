@@ -335,8 +335,8 @@ const findJobViewSQL = "SELECT " + jobViewSelect + " FROM jobs WHERE id = $1 AND
 // findJobView reads one job's JobView on ex, soft-deleted excluded. A miss
 // returns ErrJobNotFound and any other failure the raw error, so FindJob,
 // JobTree and WaitForJobWithOptions each wrap a failure in their own words. It
-// reads through Query, as GORM's First did, so an error from the statement is
-// the one returned.
+// reads through Query rather than QueryRow, so an error from the statement is
+// the one returned and no rows is not an error.
 func findJobView(ctx context.Context, ex Executor, id string) (JobView, error) {
 	rows, err := queryJobRows(ctx, ex, findJobViewSQL, id)
 	if err != nil {

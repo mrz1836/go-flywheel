@@ -73,10 +73,9 @@ func TestUpsertPeriodicUpdatesExistingBySlug(t *testing.T) {
 }
 
 // TestUpsertPeriodicInsertHonorsActive proves a new definition is stored with the
-// Active it was upserted with, and that an inactive one never fires. It fails
-// against a bool IsActive: GORM substitutes a column's tag default for a zero
-// value on create, and is_active defaults to true, so an upsert with Active false
-// inserted an active row.
+// Active it was upserted with, and that an inactive one never fires. is_active
+// defaults to true in the database, so an insert that left the column out for a
+// false value would store an active row.
 func TestUpsertPeriodicInsertHonorsActive(t *testing.T) {
 	t.Parallel()
 

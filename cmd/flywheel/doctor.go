@@ -50,10 +50,9 @@ func newDoctorCmd(configPath *string) *cobra.Command {
 // The schema is migrated when it needs to be (doctorMigrates), and is inspected
 // before that, so the report says what the
 // upgrade added — the one place an operator sees, after deploying a new release,
-// exactly which columns and tables it brought — and whether it adopted a
-// database an earlier release installed. After Migrate it reports the recorded
-// schema version and inspects the schema strictly: a difference the runtime
-// works with unchanged, such as a host's uuid id column, is listed as
+// exactly which columns and tables it brought. After Migrate it reports the
+// recorded schema version and inspects the schema strictly: a difference the
+// runtime works with unchanged, such as a uuid id column, is listed as
 // information, and one that changes how the runtime behaves fails the check
 // with a SchemaIncompatibleError naming it.
 //
@@ -72,15 +71,15 @@ func runDoctor(
 	if err := pingDB(ctx, db); err != nil {
 		return fmt.Errorf("database unreachable: %w", err)
 	}
-	before, err := flywheel.SchemaVersion(ctx, db)
-	if err != nil {
-		return fmt.Errorf("schema inspection failed: %w", err)
-	}
 	gaps, err := flywheel.InspectSchema(ctx, db)
 	if err != nil {
 		return fmt.Errorf("schema inspection failed: %w", err)
 	}
-	needed, err := doctorMigrates(ctx, db, before, gaps)
+	recorded, err := flywheel.SchemaVersion(ctx, db)
+	if err != nil {
+		return fmt.Errorf("schema check failed: %w", err)
+	}
+	needed, err := doctorMigrates(ctx, db, recorded, gaps)
 	if err != nil {
 		return fmt.Errorf("schema check failed: %w", err)
 	}
@@ -89,7 +88,7 @@ func runDoctor(
 			return fmt.Errorf("schema check failed: %w", err)
 		}
 	}
-	after, err := flywheel.SchemaVersion(ctx, db)
+	version, err := flywheel.SchemaVersion(ctx, db)
 	if err != nil {
 		return fmt.Errorf("schema check failed: %w", err)
 	}
@@ -118,8 +117,8 @@ func runDoctor(
 	_, _ = fmt.Fprintln(out, "flywheel doctor:")
 	_, _ = fmt.Fprintf(out, "  config:       %s\n", configPath)
 	_, _ = fmt.Fprintf(out, "  database:     %s (reachable, schema OK)\n", dbLabel(cfg))
-	_, _ = fmt.Fprintf(out, "  schema:       %s\n", describeSchemaChange(gaps, before, after))
-	_, _ = fmt.Fprintf(out, "  version:      %d\n", after)
+	_, _ = fmt.Fprintf(out, "  schema:       %s\n", describeSchemaChange(gaps))
+	_, _ = fmt.Fprintf(out, "  version:      %d\n", version)
 	_, _ = fmt.Fprintf(out, "  differences:  %s\n", describeDifferences(compatible))
 	for _, d := range compatible {
 		_, _ = fmt.Fprintf(out, "    - %s\n", d)
@@ -304,21 +303,13 @@ func catchUpOrDefault(p flywheel.CatchUpPolicy) flywheel.CatchUpPolicy {
 }
 
 // describeSchemaChange renders what Migrate did to the schema, given the gaps
-// inspected before it and the schema version before and after: "adopted" when it
-// first recorded a version on a database an earlier release installed, with the
-// tables and columns it added; else "up to date" when nothing was missing, or
-// the tables and columns it brought.
-func describeSchemaChange(gaps []flywheel.SchemaDrift, before, after int) string {
-	added := describeAdded(gaps)
-	switch {
-	case adopted(gaps, before, after) && added == "":
-		return fmt.Sprintf("adopted (version %d)", after)
-	case adopted(gaps, before, after):
-		return fmt.Sprintf("adopted (version %d; added %s)", after, added)
-	case added == "":
+// inspected before it: "up to date" when nothing was missing, or the tables and
+// columns it brought.
+func describeSchemaChange(gaps []flywheel.SchemaDrift) string {
+	if len(gaps) == 0 {
 		return "up to date"
 	}
-	return "upgraded (added " + added + ")"
+	return "upgraded (added " + describeAdded(gaps) + ")"
 }
 
 // doctorMigrates reports whether doctor has a schema to migrate, given its

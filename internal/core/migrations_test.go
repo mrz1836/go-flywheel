@@ -182,7 +182,8 @@ func TestNormalizeSQLiteTableSQL(t *testing.T) {
 	t.Parallel()
 	tests := []struct{ name, in, want string }{
 		{
-			"GORM's text", "CREATE TABLE `jobs` (`id` text,`queue` text NOT NULL DEFAULT \"default\"," +
+			"backquoted names and a double-quoted default",
+			"CREATE TABLE `jobs` (`id` text,`queue` text NOT NULL DEFAULT \"default\"," +
 				"`metadata` JSON NOT NULL DEFAULT '{}',PRIMARY KEY (`id`))",
 			"CREATE TABLE jobs(id text,queue text NOT NULL DEFAULT 'default',metadata JSON NOT NULL DEFAULT '{}'," +
 				"PRIMARY KEY(id))",

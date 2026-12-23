@@ -112,6 +112,8 @@ func hostOwnedInstallSuite(t *testing.T, db flywheel.Executor) {
 	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
 		require.NoError(t, err, "the node ran without a schema error")
 	}
+	require.NoError(t, flywheel.InstallIndexes(ctx, db), "the next deploy's step still runs")
+	require.ErrorIs(t, flywheel.Migrate(db), flywheel.ErrSchemaUnversioned, "Migrate leaves the host's schema to its owner")
 	assertNoVersionTable(t, db)
 }
 

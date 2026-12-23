@@ -71,7 +71,8 @@ A release that changes the schema only adds to it — a new table, or a column t
 default — and changes and removes nothing, so:
 
 - **a database migrated for a release keeps working with the previous release's binaries**, which never
-  read or write what was added — the safe direction of a rolling deploy;
+  read or write what was added — the safe direction of a rolling deploy (on SQLite, a release that stored
+  times in the clock's zone is the exception: see [Rolling deploys](#rolling-deploys));
 - **a release's binaries need the database migrated first.** A Runner, a Scheduler, and a Node each
   check the tables they use at startup and stop with `ErrSchemaOutdated`, naming every missing column and
   table and the fix — rather than claiming work whose audit row they cannot write, or ticking schedules on
@@ -81,11 +82,11 @@ default — and changes and removes nothing, so:
 
 Each schema change is a numbered SQL file embedded in the module
 ([The schema in SQL files](DATABASE.md#the-schema-in-sql-files)), and the routine depends on who owns the
-schema: `Migrate` applies the files it hasn't recorded, and a host's own migration tool applies the files it
-hasn't applied. A database from before the files existed is adopted by `Migrate`, or moved onto them with
-`flywheel schema diff` ([below](#moving-an-existing-database-onto-the-files)).
-[Upgrading a database from before versioned migrations](UPGRADING-LEGACY.md) keeps the statements each
-earlier release documented for it.
+schema: `Migrate` applies the files it hasn't recorded, and a host's own migration tool applies the files
+it hasn't applied. A database from before the files existed takes one step first: `Migrate`'s own goes
+through v0.47.0 ([A database without a version table](DATABASE.md#a-database-without-a-version-table)),
+and one your tool owns moves onto the files with `flywheel schema diff`
+([below](#moving-an-existing-database-onto-the-files)).
 
 ### Library-owned install (`Migrate`, `flywheel migrate`)
 
@@ -116,44 +117,38 @@ applies in `job_schema_migrations`
 files it hasn't recorded, each in its own transaction, and stops before touching the schema if a file it
 already applied has changed.
 
-**The first `Migrate` on a database an earlier release installed adopts it.** Such a database has the
-tables but no `job_schema_migrations`. `Migrate` reads the tables' columns from the catalog, compares them
-with what the first schema file builds
-([Adopting an existing database](DATABASE.md#adopting-an-existing-database)), adds any table or column
-they lack, as earlier releases did, and records version 1, creating `job_schema_migrations` in the same
-transaction; then it applies the later files. It changes no column's type or default and rebuilds
-nothing, and rewrites no row but, on SQLite, one that holds a time in another zone than UTC
-([Time](DATABASE.md#time)). `flywheel migrate` prints `adopted: version 1` beside anything it added, and `flywheel
-doctor` shows the version the files brought it to. A database a host's migration tool brought past the
-first file is adopted at the last version whose tables it already has: every file up to it is recorded,
-and none of them runs again. From then on the database is versioned like a new one, and a `Migrate` that
-finds nothing to do only reads.
+**`Migrate` takes a new database or a versioned one.** A database that has the runtime's tables but no
+version recorded in `job_schema_migrations` was last migrated by v0.43 or an older release, or was built by your own migration
+tool. `Migrate` returns `ErrSchemaUnversioned` for it and changes nothing. If `Migrate` owns the schema,
+open the database once with v0.47.0, then upgrade ([A database without a version
+table](DATABASE.md#a-database-without-a-version-table) has the command). If your tool owns it, leave
+`Migrate` out and follow [the host-owned install](#host-owned-install-your-migration-tool).
 
-**What stops it.** A column whose type, default, nullability or primary key would change how the
-runtime's SQL behaves stops `Migrate` before any statement: `json` where the runtime declares `jsonb`,
-`timestamp` without a time zone, `integer` where it declares `bigint`, a missing default, a nullable
-column it declares `NOT NULL`. The error is a `SchemaIncompatibleError`
-(`errors.Is(err, flywheel.ErrSchemaIncompatible)`) listing every such column, with what was expected and
-what was found. Nothing has changed and nothing is recorded: fix each column with your own DDL
-([the runbook](RUNBOOK.md#symptom-migrate-refuses-an-incompatible-schema) has the statement for each
-type), then run it again. A difference the runtime works with unchanged is accepted, such as a `uuid` id
-column where it declares `text`, `varchar` where it declares `text`, or a `BOOLEAN` declaration on SQLite;
-`flywheel doctor` lists those as information.
+**What `Migrate` repairs, and what it doesn't.** On a versioned database it adds back any table or column
+that was dropped by hand. It stops with a `SchemaIncompatibleError` (`errors.Is(err,
+flywheel.ErrSchemaIncompatible)`), before it adds any, when a missing column can't be added in place: a
+`NOT NULL` column without a default, or part of a primary key. It leaves a column whose type, default or
+nullability was changed alone. `flywheel doctor` checks those: it fails with the same error when a
+difference would change how the runtime's SQL behaves, such as `json` where the runtime declares `jsonb`,
+and lists the ones the runtime works with unchanged, such as a `uuid` id column where it declares `text`,
+as information. [The runbook](RUNBOOK.md#symptom-migrate-refuses-an-incompatible-schema) has the statement
+that fixes each type.
 
 **If you run `Migrate` at every start, keep doing it.** On an up-to-date database it is a few catalog
 reads, with no transaction and, on SQLite, no write lock, so a short-lived command that migrates never
-waits behind a long-running process writing to the same file. Two failures stop a start, both deliberate
-and recoverable: a `SchemaIncompatibleError` (above), which only an unversioned database can raise, and
-an `IndexDriftError`, when an installed index's definition differs from the runtime's. Decide on the
-second deliberately: `MigrateOpts.Reconcile` is off by default because rebuilding the index takes an
-`ACCESS EXCLUSIVE` lock on its table, which a start should not take uninvited. Leave it off and correct a
-drifted index by hand, or set it where a brief lock at startup is acceptable. A database that can't be
-reached fails `Migrate` too; a Runner started without it rides out the outage on its poll backoff.
+waits behind a long-running process writing to the same file. On SQLite it also reads the tables through
+for times to rewrite in UTC, which takes longer as the database grows
+([The schema in SQL files](DATABASE.md#the-schema-in-sql-files)). Three failures stop a start, all deliberate
+and recoverable: `ErrSchemaUnversioned` or a `SchemaIncompatibleError` (above), and an `IndexDriftError`,
+when an installed index's definition differs from the runtime's. Decide on the last deliberately:
+`MigrateOpts.Reconcile` is off by default because rebuilding the index takes an `ACCESS EXCLUSIVE` lock on
+its table, which a start should not take uninvited. Leave it off and correct a drifted index by hand, or
+set it where a brief lock at startup is acceptable. A database that can't be reached fails `Migrate` too;
+a Runner started without it rides out the outage on its poll backoff.
 
 `flywheel serve` and `flywheel doctor` (on SQLite, only when the schema is out of date) migrate too, with
-concurrent index builds, so either can be the
-first thing to touch a live database without blocking the queue's writers; both also repair an index an
-interrupted `migrate --concurrently` left invalid. Running `flywheel migrate --concurrently --lock-timeout
+concurrent index builds, so either can be the first thing to touch a live database without blocking the
+queue's writers; both also repair an index an interrupted `migrate --concurrently` left invalid. Running `flywheel migrate --concurrently --lock-timeout
 5s` first is still the better order: it is the step you can watch and retry.
 
 ### Host-owned install (your migration tool)
@@ -231,22 +226,22 @@ strict, _ := flywheel.InspectSchemaWithOptions(ctx, db, flywheel.InspectSchemaOp
 
 A host-owned database has no `job_schema_migrations`, and the runtime needs none: the startup checks and
 `InspectSchema` read the catalog. Don't run `Migrate`, `flywheel serve` or `flywheel doctor`, which
-migrate, against it: that makes `Migrate` a second migration authority beside your tool.
+migrate, against it: your tool is the schema's one authority, and `Migrate` refuses the database with
+`ErrSchemaUnversioned`.
 
 ### Moving an existing database onto the files
 
-A database your tool built before the schema files existed — from the GORM models earlier releases
-exported (`Models()`), or from the statements earlier releases documented — has the runtime's tables but
-none of the files recorded in your tool. Your tool takes the schema from those files (`Migrations`,
+A database your tool built before the schema files existed has the runtime's tables but none of the files
+recorded in your tool. Your tool takes the schema from those files (`Migrations`,
 `flywheel schema export`, or `SchemaSQL` for a desired state), so move the database onto them once:
 
 1. **Print what it lacks.** `flywheel schema diff`, with a config that points at the database, prints the
    `CREATE TABLE` and `ALTER TABLE … ADD COLUMN` statements that bring its tables to `0001_baseline.sql`,
-   whichever release left them behind, or `nothing to add`; `flywheel.SchemaDiff(ctx, db)` returns the same
-   statements. They are the ones `Migrate`'s adoption runs, from the same code: each column with its type,
-   `NOT NULL` and default, and a job or run id column as `uuid` when your ids are. A difference no statement
-   fixes, such as `json` where the runtime declares `jsonb`, fails the command, listing every column;
-   [the runbook](RUNBOOK.md#symptom-migrate-refuses-an-incompatible-schema) has the fix for each type.
+   whichever release left them behind, or `nothing to add`; `flywheel.SchemaDiff(ctx, db)` returns the
+   same statements: each column with its type, `NOT NULL` and default, and a job or run id column as
+   `uuid` when your ids are. A difference no statement fixes, such as `json` where the runtime declares
+   `jsonb`, fails the command, listing every column; [the
+   runbook](RUNBOOK.md#symptom-migrate-refuses-an-incompatible-schema) has the fix for each type.
 2. **Run them** as you run any migration (`psql -f`, or a migration of your own).
 3. **Record `0001_baseline.sql` as applied in your tool, without running it:**
    - golang-migrate: `migrate -path db/migrations/flywheel -database "…&x-migrations-table=flywheel_schema_migrations" force 1`;
@@ -258,14 +253,16 @@ none of the files recorded in your tool. Your tool takes the schema from those f
 
 ### Switching modes
 
-- **From host-owned to library-owned**, run `Migrate` once your tool has applied the files: it adopts the
-  database, as it adopts one an earlier release installed, and records every file whose tables the database
-  already has, so none runs twice, then applies any your tool had not. From then on `Migrate` applies the
-  files; stop applying them with your tool, whose history table can go.
-- **From library-owned to host-owned**, nothing adopts the database for you. Export the files, record each
-  version `job_schema_migrations` lists as applied in your tool without running it (step 3 above), and stop
-  running `Migrate`, `flywheel serve` and `flywheel doctor` against the database. `job_schema_migrations`
-  can stay or go: the runtime's checks never read it.
+- **From host-owned to library-owned**, run v0.47.0's `flywheel migrate` once ([the
+  command](DATABASE.md#a-database-without-a-version-table)): `Migrate` refuses a database without
+  `job_schema_migrations`, and v0.47.0 creates it, recording every file whose tables the database already
+  has, so none runs twice. It knows the files up to `0003_periodic_policies.sql`, so switch before your
+  tool applies a later one. From then on `Migrate` applies the files; stop applying them with your tool,
+  whose history table can go.
+- **From library-owned to host-owned**, export the files, record each version `job_schema_migrations`
+  lists as applied in your tool without running it (step 3 above), and stop running `Migrate`, `flywheel
+  serve` and `flywheel doctor` against the database. `job_schema_migrations` can stay or go: the runtime's
+  checks never read it.
 
 ### Comparing with a desired state
 
@@ -290,7 +287,7 @@ checks stay apart.
    schema that doesn't exist skips it, and the tables land in the next one, usually `public`.
 2. **Select it on every connection** the runtime, the CLI and your migration tool open:
    - in the connection string: `search_path=flywheel` in a URL for pgx (`pgxpool`, pgx's `database/sql`
-     driver, GORM's PostgreSQL driver) or lib/pq; `psql` and other libpq clients reject that parameter and
+     driver, and ORMs that open it) or lib/pq; `psql` and other libpq clients reject that parameter and
      take `options=-csearch_path%3Dflywheel` instead;
    - or on the role: `ALTER ROLE flywheel_app SET search_path = flywheel;`, which every new session of the
      role starts with.
@@ -625,9 +622,8 @@ without them. The finalize decodes them only when it inserts a row.
 
 Every read takes a `context.Context` and the `flywheel.Executor` to read through — a pool, or a transaction
 of yours; one on a replica is fine, except for `WaitForJob` — and returns JSON-tagged values. None writes.
-Wrap the pool once ([`DATABASE.md`](DATABASE.md#the-executor) has the adapters for pgx, `database/sql` and
-GORM) and pass the same executor to every read. Code written for the `*gorm.DB` API moves onto the executor
-as [`MIGRATING.md`](MIGRATING.md) describes.
+Wrap the pool once ([`DATABASE.md`](DATABASE.md#the-executor) has the adapters for pgx and `database/sql`)
+and pass the same executor to every read.
 
 Every list read returns at most `MaxReadLimit` (200) rows: `QueryJobs`, `ListChildren`, `ListRunFinishes`,
 `RecentRunFinishes`, `ListJobs`, `ListFinished`, `ListRunning`, `SlowRuns`, `RecentFailures`, `ListRuns`, `ListAudit`,
@@ -1094,7 +1090,7 @@ holds a row per process lifetime, pruned at `NodeRetention`, which is also how f
 | `NormalizeRunTimestamps(ctx, db)` | SQLite only: rewrite in UTC every time, in any runtime table, stored in another zone or format; `Migrate`, the backfill, and a `Runner`, `Scheduler`, `Sweep` or `DeleteFinishedJobs` before its first act run it for you. A host that only reads calls it once after upgrading, with the older release stopped |
 | `HistogramBounds(version)` | the bucket bounds behind a stored histogram |
 | `InspectSchema`, `InspectSchemaWithOptions`, `InspectIndexes`, `InspectIndexesWithOptions` | the CI parity checks; `InspectSchemaWithOptions` with `Strict` also reports columns whose type, default or nullability differs, and `InspectIndexesWithOptions` also checks the explorer indexes you installed |
-| `SchemaVersion(ctx, db)` | the highest schema version `Migrate` recorded in `job_schema_migrations`; 0 for a database it has not installed or adopted |
+| `SchemaVersion(ctx, db)` | the highest schema version `Migrate` recorded in `job_schema_migrations`; 0 for a database without that table |
 
 <br>
 

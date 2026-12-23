@@ -29,7 +29,7 @@ const (
 // uses another form rewrites them. On SQLite the runtime binds each time as
 // text, already formatted, so an adapter passes it on as it is and the stored
 // text never depends on its driver. An Executor adapts one database layer (pgx,
-// database/sql, GORM) and owns no transaction: the caller begins, commits and
+// database/sql) and owns no transaction: the caller begins, commits and
 // rolls back, and a statement run through it joins whatever transaction the
 // adapted value is.
 //
@@ -199,9 +199,8 @@ func dialectFromDriverName(name string) Dialect {
 // its finish entry, in a transaction of their own. A *sql.Tx is not. Over a
 // *sql.DB it is also a ConnPinner, so Migrate can hold its PostgreSQL lock on
 // one of the pool's connections. On the pgx driver
-// (github.com/jackc/pgx/v5/stdlib), which GORM's PostgreSQL dialector uses, a
-// connection it lends is also a NotificationWaiter, so a Wakeups hub can
-// listen on it (WakeupsOpts.Listen).
+// (github.com/jackc/pgx/v5/stdlib), a connection it lends is also a
+// NotificationWaiter, so a Wakeups hub can listen on it (WakeupsOpts.Listen).
 //
 // The dialect is detected once, here, from the driver of a *sql.DB; any other
 // conn is PostgreSQL unless WithDialect says otherwise. A transaction a Beginner

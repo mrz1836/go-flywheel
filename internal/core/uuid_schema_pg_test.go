@@ -48,3 +48,28 @@ func uuidHostSchemaStatements(t *testing.T) ([]string, []SchemaDrift) {
 	}
 	return statements, wantDrift
 }
+
+// installUUIDHostSchema runs uuidHostSchemaStatements on db, building what a
+// host's own migration tool might, and returns the drift a strict inspection
+// reports once job_run_logs is added with uuid ids too.
+func installUUIDHostSchema(t *testing.T, db Executor) []SchemaDrift {
+	t.Helper()
+	statements, wantDrift := uuidHostSchemaStatements(t)
+	for _, stmt := range statements {
+		_, err := db.Exec(t.Context(), stmt)
+		require.NoError(t, err, stmt)
+	}
+	return wantDrift
+}
+
+// migrateUUIDSchema builds the runtime's current schema with uuid ids on db, a
+// bare database, and returns the drift a strict inspection reports on it. The
+// first schema file's tables go in with uuid ids and are recorded as that file's;
+// Migrate then applies the later files and adds job_run_logs, which the tables
+// lack, with uuid ids to match theirs (gapTypes).
+func migrateUUIDSchema(t *testing.T, db Executor) []SchemaDrift {
+	t.Helper()
+	wantDrift := installUUIDHostSchema(t, db)
+	require.NoError(t, migrateFromFirstFile(t, db, MigrateOpts{}))
+	return wantDrift
+}

@@ -292,9 +292,7 @@ type auditChange struct {
 //
 // When the database decides, on PostgreSQL, created_at is the transaction's
 // now(), which the insert returns for the entries handed to the hook.
-// Otherwise it is now's reading; a zero one is stamped with the local wall
-// clock, which is what GORM filled a zero CreatedAt with by default, and the
-// entries handed to the hook keep it as given.
+// Otherwise it is now's reading.
 func recordAudit(ctx context.Context, ex Executor, actor Actor, now dbClock, changes []auditChange) error {
 	if len(changes) == 0 {
 		return nil
@@ -302,11 +300,8 @@ func recordAudit(ctx context.Context, ex Executor, actor Actor, now dbClock, cha
 	hook := auditHookFrom(ctx)
 	at := now.at.UTC()
 	var stamp any = at
-	switch {
-	case now.server:
+	if now.server {
 		stamp = nil
-	case at.IsZero():
-		stamp = time.Now().Local()
 	}
 	entries := make([]AuditEntry, len(changes))
 	for i, c := range changes {

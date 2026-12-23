@@ -476,8 +476,7 @@ type InsertOpts struct {
 	Timeout time.Duration
 	// Exec, when set, writes the job row through the caller's executor — a pgx or
 	// database/sql transaction or pool, adapted by pgxexec.Wrap or WrapSQL — so
-	// the job commits or rolls back with the caller's own writes (outbox). A GORM
-	// caller wraps its transaction's connection: WrapSQL(tx.Statement.ConnPool).
+	// the job commits or rolls back with the caller's own writes (outbox).
 	//
 	// The insert is one INSERT … ON CONFLICT DO NOTHING RETURNING id, which is how
 	// it learns whether the row landed. At READ COMMITTED, PostgreSQL's default,
@@ -502,8 +501,7 @@ type InsertOpts struct {
 	//	func (h hookedTx) Dialect() Dialect      { return DialectPostgres }
 	//	_, err := Insert(ctx, c, args, InsertOpts{Exec: hookedTx{pgxexec.Wrap(tx.Tx), tx}})
 	//
-	// Otherwise call Wake once the commit has returned (with GORM, after
-	// Transaction returns nil):
+	// Otherwise call Wake once the commit has returned:
 	//
 	//	_, err := Insert(ctx, c, args, InsertOpts{Queue: "mail", Exec: pgxexec.Wrap(tx)})
 	//	if err == nil && tx.Commit(ctx) == nil {

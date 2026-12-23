@@ -143,19 +143,11 @@ func jobColumns(t *testing.T, db Executor, id string) map[string]any {
 	return row
 }
 
-// fixedNowFunc is an instant no stamp the runtime writes can be, in the tests
-// that tell such a stamp apart from a fixed one: a whole second, years from any
-// clock the suite sets. A test that writes a stamp of its own, standing for
-// one a clock other than the wall clock wrote, binds it.
-func fixedNowFunc() time.Time { return time.Date(2031, 1, 2, 3, 4, 5, 0, time.UTC) }
-
-// assertWallClockStamp checks that at, a stamp the runtime wrote, was read from
-// the wall clock while the call ran, between before and after, and neither is
-// fixedNowFunc's instant nor came from the context's clock. The bounds must be
-// read from the clock that wrote the stamp: two machines' clocks differ.
-func assertWallClockStamp(t *testing.T, at, before, after time.Time, what string) {
+// assertStampWithin checks that at, a stamp the runtime wrote with no clock on
+// the context, was read while the call ran, between before and after. The bounds
+// must be read from the clock that wrote the stamp: two machines' clocks differ.
+func assertStampWithin(t *testing.T, at, before, after time.Time, what string) {
 	t.Helper()
-	assert.False(t, at.Equal(fixedNowFunc()), "%s is not fixedNowFunc's instant", what)
 	assert.False(t, at.Before(before.Truncate(time.Microsecond)), "%s %v is not before the call began (%v)", what, at, before)
 	assert.False(t, at.After(after), "%s %v is not after the call returned (%v)", what, at, after)
 }
@@ -183,8 +175,8 @@ func storedRunLog(t *testing.T, db Executor, runID string) []jobRunLogRow {
 
 // sweepChildrenSuite pins what the sweep, the follow-ups and barriers, the
 // single-row child insert and the run-log flush do with the rows, on db's
-// dialect: the implicit behaviors GORM added to them (the soft-delete filter,
-// the barrier clear's updated_at, the child row's defaults) included.
+// dialect: the soft-delete filter, the barrier clear's updated_at and the child
+// row's defaults included, since no caller asks for those by name.
 //
 //nolint:maintidx // one subtest per behavior, each short
 func sweepChildrenSuite(t *testing.T, open dbOpener) {
@@ -323,10 +315,10 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, childRun, swept[0].RunID)
 		assert.Equal(t, StateDiscarded, swept[0].State)
 		parent := assertBarrierFired(t, db, parentID)
-		assertWallClockStamp(t, parent.UpdatedAt, before, after, "the clear's updated_at")
+		assertStampWithin(t, parent.UpdatedAt, before, after, "the clear's updated_at")
 	})
 
-	t.Run("the last child's finalize fires the barrier, stamped by the wall clock", func(t *testing.T) {
+	t.Run("the last child's finalize fires the barrier, stamped by the context's clock", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		d := driverForTest(t, db)
@@ -337,12 +329,11 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "finalize-barrier"), Result{}, nil)
 		assert.NotNil(t, jobRowByID(t, db, parentID).BarrierKind, "a pending sibling holds the barrier")
 		last := claimOneFrom(t, d, ctx, "finalize-barrier")
-		before := time.Now()
-		finalizeJob(t, d, ctx, last, Result{}, nil)
-		after := time.Now()
+		later := ctxNow.Add(time.Minute)
+		finalizeJob(t, d, clock.WithClock(ctx, clock.NewFixedClock(later)), last, Result{}, nil)
 
 		parent := assertBarrierFired(t, db, parentID)
-		assertWallClockStamp(t, parent.UpdatedAt, before, after, "the clear's updated_at")
+		assert.True(t, later.Equal(parent.UpdatedAt), "the clear's updated_at %v is the clock's now %v", parent.UpdatedAt, later)
 	})
 
 	t.Run("a soft-deleted unfinished child does not hold the barrier open", func(t *testing.T) {

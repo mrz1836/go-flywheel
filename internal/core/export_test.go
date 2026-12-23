@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -155,8 +154,8 @@ var diffTargetRe = regexp.MustCompile(`^(?:CREATE TABLE (\w+) \(|ALTER TABLE (\w
 // assertSchemaDiff checks SchemaDiff on db, built by a release before the stats
 // tables: its statements add exactly the tables and columns that release lacks;
 // applied as a host would, with the indexes and storage parameters after them,
-// they leave no difference at all; and a Migrate afterwards adopts the database
-// with nothing but the version table and its row.
+// they leave no difference at all; and a Migrate afterwards refuses the database,
+// which its host's tool owns, and writes nothing.
 func assertSchemaDiff(t *testing.T, db Executor, log *boundLog) {
 	t.Helper()
 	ctx := t.Context()
@@ -204,20 +203,9 @@ func assertSchemaDiff(t *testing.T, db Executor, log *boundLog) {
 	require.NoError(t, err)
 	assert.Empty(t, drift, "the later files reach the latest schema exactly")
 
-	files, err := schemaFiles(dialectOf(db))
-	require.NoError(t, err)
 	log.take()
-	before := time.Now()
-	require.NoError(t, Migrate(db))
-	after := time.Now()
-	writes := statementsLike(log.take(), schemaWriteRe)
-	require.Len(t, writes, 1+len(files), "the version table and a row for each file, and nothing else: %v",
-		queriesOf(writes))
-	assert.Equal(t, schemaVersionTableDDL(dialectOf(db)), writes[0].query)
-	for _, w := range writes[1:] {
-		assert.Regexp(t, recordVersionRe, w.query)
-	}
-	assertSchemaVersions(t, db, dialectOf(db), files, before, after)
+	require.ErrorIs(t, Migrate(db), ErrSchemaUnversioned)
+	assert.Empty(t, queriesOf(statementsLike(log.take(), schemaWriteRe)))
 }
 
 // assertSchemaDiffRefuses requires SchemaDiff on db to fail with a

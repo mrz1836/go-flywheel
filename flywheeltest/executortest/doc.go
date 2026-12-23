@@ -2,9 +2,9 @@
 //
 // An executor adapter (flywheel.Executor) lets the runtime write jobs and runs
 // through a database layer of the caller's choosing: pgx (pgxexec.Wrap),
-// database/sql (flywheel.WrapSQL, which a GORM handle's connection pool goes
-// through too), or one of your own. [Run] drives an adapter through every behavior the runtime relies
-// on and fails, naming the behavior, where the adapter differs:
+// database/sql (flywheel.WrapSQL), or one of your own. [Run] drives an adapter
+// through every behavior the runtime relies on and fails, naming the behavior,
+// where the adapter differs:
 //
 //   - a job, a batch and a seeded run commit and roll back with the caller's
 //     transaction, beside a write of the caller's own;
@@ -45,7 +45,7 @@
 // the whole suite.
 //
 // The package imports only the standard library, the flywheel package and
-// testify, so a test that runs it links no driver or ORM it does not already
-// use. That promise covers this package's own imports: the flywheel package
+// testify, so a test that runs it links no driver or database library it does
+// not already use. That promise covers this package's own imports: the flywheel package
 // itself still brings in what it is built on.
 package executortest

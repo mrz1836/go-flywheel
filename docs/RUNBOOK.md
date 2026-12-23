@@ -1432,25 +1432,38 @@ matter.
 
 <br>
 
+## Symptom: `Migrate` refuses an unversioned database
+
+`Migrate`, `flywheel migrate`, `flywheel serve` or `flywheel doctor` fails with `ErrSchemaUnversioned`.
+The database has the runtime's tables but no `job_schema_migrations`, or an empty one, and nothing has
+changed. If `Migrate` owns the schema, the database was last migrated by v0.43 or an older release: drop
+the empty table if there is one, run v0.47.0's `flywheel migrate` once, then this release's. If your own migration tool owns the schema, don't run
+these commands against it. [A database without a version
+table](DATABASE.md#a-database-without-a-version-table) has both routes.
+
+<br>
+
 ## Symptom: `Migrate` refuses an incompatible schema
 
-The first `Migrate` on a database an earlier release installed, or one a host's migration tool built,
-adopts it: it compares the runtime's tables with what the schema files build and records the files whose
-tables it already holds as applied, the first at least
-([Adopting an existing database](DATABASE.md#adopting-an-existing-database)). When a column differs in a way
-that changes how the runtime behaves, it stops instead, with `flywheel: N difference(s) between the database
-schema and the runtime's that Migrate does not change in place:` and one line per column, such as
-`jobs.metadata: type json, expected jsonb`. The error is a `SchemaIncompatibleError`; match it with
-`errors.Is(err, flywheel.ErrSchemaIncompatible)`. `flywheel doctor` fails the same way when such a column
-appears on a database that is already versioned.
+A column of the runtime's tables differs in a way that changes how the runtime behaves, or is missing and
+can't be added in place. The message is `flywheel: N difference(s) between the database schema and the
+runtime's that Migrate does not change in place:` and one line per column, such as `jobs.metadata: type
+json, expected jsonb`. The error is a `SchemaIncompatibleError`; match it with `errors.Is(err,
+flywheel.ErrSchemaIncompatible)`. [Comparing a database with the schema
+files](DATABASE.md#comparing-a-database-with-the-schema-files) says which differences count. It comes
+from:
 
-**Nothing has changed.** `Migrate` refuses before its first statement, so no column was added and no version
-recorded; a `flywheel serve` that runs it at start doesn't start. Fix every listed column, then run
-`flywheel migrate` again: it adopts the database and prints `adopted: version N`, the last file it found
-applied, then applies the rest. There is no option to
-accept the difference, because each one is a real change in behavior. On PostgreSQL, run each fix in a
-quiet moment, or with a `lock_timeout`: `ALTER COLUMN … TYPE` rewrites the table under an `ACCESS
-EXCLUSIVE` lock.
+- **`Migrate`**, only for a missing column it can't add back; it stops before it adds any other, and leaves a
+  changed type, default, nullability or key alone.
+- **`flywheel doctor`**, for any incompatible difference, after any migration it runs.
+- **`flywheel schema diff`** (`SchemaDiff`), for a database your own tool built before the schema files; it
+  only reads.
+- **v0.47.0's `Migrate`**, on a database an older release installed (above). It stops before its first
+  statement.
+
+Fix every listed column, then run the command again. There is no option to accept the difference, because
+each one is a real change in behavior. On PostgreSQL, run each fix in a quiet moment, or with a
+`lock_timeout`: `ALTER COLUMN … TYPE` rewrites the table under an `ACCESS EXCLUSIVE` lock.
 
 | Found | Fix (PostgreSQL) |
 |---|---|

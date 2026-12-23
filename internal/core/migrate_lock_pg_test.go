@@ -60,6 +60,7 @@ func TestMigrateLockTimeoutHoldsNoLockPastItsOwnStepPostgres(t *testing.T) {
 	t.Parallel()
 	db := newBarePostgres(t)
 	installLegacySchema(t, db)
+	recordSchemaVersions(t, db, 1)
 	ctx := context.Background()
 
 	holder, err := db.Begin(ctx)
@@ -252,6 +253,7 @@ func TestMigrateRunsOnAPoolOfOneConnectionPostgres(t *testing.T) {
 	t.Parallel()
 	db := newBarePostgres(t)
 	installLegacySchema(t, db)
+	recordSchemaVersions(t, db, 1)
 	db.sql.SetMaxOpenConns(1)
 
 	require.NoError(t, migrateWithin(t, db,

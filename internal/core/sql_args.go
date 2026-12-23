@@ -25,9 +25,9 @@ func (a *sqlArgs) bind(v any) string {
 
 // bindList adds each of vs and returns the parenthesized list of their
 // placeholders, for IN: one placeholder per element, never an array, so the
-// planner sees the list it can match an index against. The list is spelled as
-// GORM spelled an expanded slice, ($2,$3), and an empty one is (NULL), which
-// matches nothing, so a statement moved off GORM keeps its exact text.
+// planner sees the list it can match an index against. An empty list is
+// (NULL), since PostgreSQL refuses IN (): it matches nothing, under IN and
+// under NOT IN alike, so a NOT IN over a list that can be empty needs a guard.
 //
 // The placeholders are written straight into the list, so a list of a thousand
 // ids costs no allocation per placeholder.
@@ -53,8 +53,8 @@ func (a *sqlArgs) bindList(vs []string) string {
 	return b.String()
 }
 
-// limitSQL is the LIMIT clause of a page of up to n rows, written as GORM wrote
-// it: bound on PostgreSQL, in the text on SQLite. A read's statement is prepared
+// limitSQL is the LIMIT clause of a page of up to n rows: bound on
+// PostgreSQL, in the text on SQLite. A read's statement is prepared
 // and its plan cached, and PostgreSQL plans a bound limit differently from one in
 // the text: with the limit in the text, the cached plan for a parent's children
 // on a small table changed to one three times slower. Bound, a page reads with

@@ -11,10 +11,9 @@
 //   - database/sql: WrapSQL(db), or, inside a transaction, WrapSQL(tx) with
 //     WithDialect(DialectOfDB(db)) on SQLite, since a *sql.Tx cannot report its
 //     driver.
-//   - GORM: its connection pool, WrapSQL(sqlDB) with sqlDB, _ := gdb.DB(); inside
-//     a GORM transaction, WrapSQL(tx.Statement.ConnPool), with
-//     WithDialect(DialectSQLite) on SQLite. The statements go to GORM's pool,
-//     not through GORM, so its logger, callbacks and plugins do not see them.
+//   - A library built on database/sql: the *sql.DB or *sql.Tx it holds, wrapped
+//     as above. The statements go straight to that handle, so the library's own
+//     logging and hooks do not see them.
 //
 // Handed your transaction, a call joins it: a job inserted on it exists if and
 // only if your transaction commits, and a control that needs a transaction of
@@ -422,6 +421,7 @@ var (
 	ErrSQLitePragma       = core.ErrSQLitePragma
 	ErrSchemaIncompatible = core.ErrSchemaIncompatible
 	ErrSchemaOutdated     = core.ErrSchemaOutdated
+	ErrSchemaUnversioned  = core.ErrSchemaUnversioned
 	ErrStatsNotRolledUp   = core.ErrStatsNotRolledUp
 	ErrUnknownKind        = core.ErrUnknownKind
 	ErrUnknownRunner      = node.ErrUnknownRunner

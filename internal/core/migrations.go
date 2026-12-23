@@ -219,12 +219,11 @@ func schemaVersionTableDDL(d Dialect) string {
 
 // applySchemaFiles brings ex's tables up to the schema files: on a fresh database it
 // applies them all and creates job_schema_migrations; on a versioned one it checks
-// every recorded file it embeds is unchanged, then applies those not recorded; on a
-// database with the runtime's tables but no version table, which an earlier release
-// installed or a host's migration tool built, it adopts the database (adoptSchema),
-// recording without running them the files whose tables and columns it already
-// holds, then applies the rest. Each file runs in its own transaction, opened by
-// inTx, with its version row.
+// every recorded file it embeds is unchanged, then applies those not recorded. A
+// database with any of the runtime's tables but no recorded version is refused with
+// ErrSchemaUnversioned before anything is written: nothing says which files its
+// tables already hold. Each file runs in its own transaction, opened by inTx, with
+// its version row.
 //
 // A recorded version this release does not embed is accepted: a later release
 // migrated the database, and since every schema change is additive, the tables
@@ -248,6 +247,9 @@ func applySchemaFiles(ctx context.Context, ex Executor,
 		if err != nil {
 			return err
 		}
+		if len(applied) == 0 && len(present) > 1 {
+			return schemaUnversionedError(present)
+		}
 		pending = nil
 		for _, f := range files {
 			recorded, ok := applied[f.version]
@@ -260,15 +262,7 @@ func applySchemaFiles(ctx context.Context, ex Executor,
 			}
 		}
 	case len(present) > 0:
-		// An earlier release installed it, or a host's migration tool did, without
-		// a version table: the first file's tables are there already, perhaps short
-		// of some columns, and so may be a later file's.
-		adopted, err := adoptSchema(ctx, ex, inTx, files, lockTimeout)
-		if err != nil {
-			return err
-		}
-		pending = files[adopted:]
-		present[schemaVersionTable] = true
+		return schemaUnversionedError(present)
 	}
 	createVersionTable := !present[schemaVersionTable]
 	for _, f := range pending {
@@ -280,6 +274,29 @@ func applySchemaFiles(ctx context.Context, ex Executor,
 		createVersionTable = false
 	}
 	return nil
+}
+
+// schemaUnversionedError is ErrSchemaUnversioned for a database holding present,
+// some of the runtime's tables and perhaps an empty job_schema_migrations: it
+// names what was found and the way on for either owner of the schema. v0.47.0
+// is the last release whose Migrate records a version for tables that have none.
+// It does so only when job_schema_migrations is absent, so an empty one is
+// dropped first.
+func schemaUnversionedError(present map[string]bool) error {
+	var found []string
+	for _, table := range runtimeTables() {
+		if present[table] {
+			found = append(found, table)
+		}
+	}
+	versions, first := "no "+schemaVersionTable, "open the database once with go-flywheel v0.47.0"
+	if present[schemaVersionTable] {
+		versions, first = "an empty "+schemaVersionTable, "drop the empty table and "+first
+	}
+	return fmt.Errorf("%w: found %s and %s; if Migrate owns the schema, %s, whose Migrate records the version, "+
+		"then run this release's; if your own migration tool owns it, apply the schema files (Migrations) with that "+
+		"tool and do not run Migrate (docs/DATABASE.md, \"A database without a version table\")",
+		ErrSchemaUnversioned, strings.Join(found, ", "), versions, first)
 }
 
 // applySchemaFile runs one schema file's statements on tx, one per call, and

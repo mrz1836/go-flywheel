@@ -277,27 +277,40 @@ func (e *IndexDriftError) Error() string {
 // Unwrap exposes ErrIndexDrift for errors.Is.
 func (e *IndexDriftError) Unwrap() error { return ErrIndexDrift }
 
+// ErrSchemaUnversioned is returned by Migrate for a database that has any of the
+// runtime's tables but no schema version recorded in job_schema_migrations.
+// Migrate cannot tell which schema files such tables already hold, so it refuses
+// before it writes anything. The wrapping error names the tables it found.
+//
+// Either v0.43 or an older release migrated the database last: open it once with
+// v0.47.0, whose Migrate records the version, then run this release's. Or a
+// host's own migration tool owns the schema: that tool applies the schema files
+// (Migrations), and the host never calls Migrate.
+var ErrSchemaUnversioned = errors.New("flywheel: the database has the runtime's tables but no recorded schema version")
+
 // ErrSchemaIncompatible is the sentinel a SchemaIncompatibleError unwraps to, so
 // a caller can branch on errors.Is(err, ErrSchemaIncompatible) without depending
-// on the error's concrete type. Migrate returns it when the runtime's tables
-// differ from what it declares in a way it does not change in place.
+// on the error's concrete type. Migrate and SchemaDiff return it when the
+// runtime's tables differ from what it declares in a way they cannot settle by
+// adding tables and columns.
 var ErrSchemaIncompatible = errors.New("flywheel: database schema is incompatible with the runtime")
 
-// SchemaIncompatibleError is returned by Migrate, and by SchemaDiff, when the
-// database's copy of the runtime's tables differs from what the runtime declares
-// in a way Migrate does not change in place: a column whose type, default,
-// nullability or primary key would change how the runtime's SQL behaves, or a
-// missing column it cannot add (NOT NULL without a default, or part of a primary
-// key). It carries every such difference, so a host fixes them all at once
-// rather than one failed start at a time, and it unwraps to
-// ErrSchemaIncompatible.
+// SchemaIncompatibleError is returned when the database's copy of the runtime's
+// tables differs from what the runtime declares in a way Migrate does not change
+// in place. Migrate returns it for a missing column it cannot add: one that is
+// NOT NULL without a default, or part of a primary key. SchemaDiff returns it for
+// those and for a column whose type, default, nullability or primary key would
+// change how the runtime's SQL behaves, which Migrate leaves alone and
+// InspectSchemaWithOptions reports. It carries every such difference, so a host
+// fixes them all at once rather than one failed start at a time, and it unwraps
+// to ErrSchemaIncompatible.
 //
-// Migrate returns it before it changes anything, so the database is as it was.
-// There is no option to accept the differences: each one is a change in behavior
-// (a filter that fails, times that sort wrong, a number that overflows, an
-// insert that fails), and the fix is the host's own DDL, which docs/RUNBOOK.md
-// gives for each type. A difference the runtime works with unchanged, such as a
-// uuid id column where it declares text, is accepted and never reported here.
+// Migrate returns it before it adds any missing table or column. There is no
+// option to accept the differences: each one is a change in behavior (a filter
+// that fails, times that sort wrong, a number that overflows, an insert that
+// fails), and the fix is the host's own DDL, which docs/RUNBOOK.md gives for each
+// type. A difference the runtime works with unchanged, such as a uuid id column
+// where it declares text, is accepted and never reported here.
 type SchemaIncompatibleError struct {
 	// Drift is every difference Migrate does not change in place, each naming
 	// the table and column, the kind of difference, and what was expected and

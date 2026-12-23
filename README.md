@@ -132,7 +132,7 @@ The runtime is built from focused, composable pieces:
 - **Job analytics for dashboards** — what is running now, what just finished, per-kind stats over any window, hourly and daily trends from rollups that outlive retention, and low-noise regression alerts ([docs/INTEGRATING.md](docs/INTEGRATING.md))
 - **Idempotent enqueue** — `jobs_unique_key` partial unique index dedupes work, and a collision names the job holding the key ([client.go](internal/core/client.go))
 - **Waiting on a job** — `WaitForJob` blocks until a job reaches a terminal state, polling with backoff under your deadline; joined with the job a collision names, a unit of work runs once for every caller that asks while it is in flight ([wait.go](internal/core/wait.go))
-- **Outbox pattern** — enqueue on the caller's own transaction: pgx, `database/sql` or a GORM transaction, for exactly-once side effects: set `InsertOpts.Exec` to it, wrapped (`pgxexec.Wrap(tx)`, `flywheel.WrapSQL(tx)`) ([docs/DATABASE.md](docs/DATABASE.md))
+- **Outbox pattern** — enqueue on the caller's own transaction: pgx, `database/sql` or the `*sql.Tx` under an ORM's, for exactly-once side effects: set `InsertOpts.Exec` to it, wrapped (`pgxexec.Wrap(tx)`, `flywheel.WrapSQL(tx)`) ([docs/DATABASE.md](docs/DATABASE.md))
 - **Wake-ups after commit** — a `Wakeups` hub wakes idle runners as soon as an insert, a follow-up, a reclaim, a retry, a resume or a periodic fire commits, instead of at their next poll: in the process on PostgreSQL and SQLite, and optionally through a PostgreSQL `NOTIFY` sent on a connection of its own, never inside your transaction, which a hub in another process that listens turns into a wake of its own runners, with polling underneath ([docs/TUNING.md](docs/TUNING.md#wake-ups))
 - **Follow-up jobs (DAG)** — workers return child jobs that are enqueued atomically ([types.go](internal/core/types.go))
 - **Bulk enqueue** — `InsertMany` writes N jobs in bounded, dialect-aware chunks, honoring the outbox transaction and per-row idempotency ([batch.go](internal/core/batch.go))
@@ -252,16 +252,8 @@ runs too? Add a `Scheduler` to the `Node` and declare them in its `Periodics` (s
 [Declared periodics](#declared-periodics), and [`examples/`](examples) for the full set).
 
 On PostgreSQL, open a pgx pool and wrap it instead: `db := pgxexec.Wrap(pool)`, with `pool` from
-`pgxpool.New` and `NewPostgresDriver(db)` as the runner's driver. Already on GORM? Keep it, and wrap its
-pool:
-
-```go
-sqlDB, _ := gdb.DB()
-db := flywheel.WrapSQL(sqlDB)
-```
-
-Upgrading from a release that took `*gorm.DB`? [`docs/MIGRATING.md`](docs/MIGRATING.md) lists what changed
-and how to move.
+`pgxpool.New` and `NewPostgresDriver(db)` as the runner's driver. Already on an ORM? Keep it, and wrap
+the `*sql.DB` under it: `db := flywheel.WrapSQL(sqlDB)` ([docs/DATABASE.md](docs/DATABASE.md#using-an-orm)).
 
 `Migrate` above is the right call when the database is the runtime's alone. If flywheel's tables
 will share a database with your own application schema, use the host-owned path instead — see
@@ -321,13 +313,11 @@ if err := flywheel.Migrate(db); err != nil { // db is a flywheel.Executor: flywh
 one for SQLite, and records each file it applies in `job_schema_migrations`; then it sets the `jobs`
 table's storage parameters and applies the partial and unique indexes, comparing each with the catalog.
 It is idempotent against an up-to-date schema — a re-run only reads, and creates and changes nothing — so
-it is safe to run on every deploy, and it refuses to run if a file it already applied has changed. A
-database an earlier release installed, or one your own migration tool built, is adopted on its first
-`Migrate`: the columns and tables it lacks are added, the schema files whose tables it already holds are
-recorded, and the rest are applied, with no row rewritten. A column that would change how the runtime
-behaves, such as `json` where it declares `jsonb`, stops it with a `SchemaIncompatibleError` naming every
-such column, before any change. See [The schema in SQL files](docs/DATABASE.md#the-schema-in-sql-files)
-and [Adopting an existing database](docs/DATABASE.md#adopting-an-existing-database).
+it is safe to run on every deploy, and it refuses to run if a file it already applied has changed. It also
+refuses a database that has the runtime's tables but no recorded version, with
+`ErrSchemaUnversioned` and before any change: [A database without a version
+table](docs/DATABASE.md#a-database-without-a-version-table) says what to do. See [The schema in SQL
+files](docs/DATABASE.md#the-schema-in-sql-files) for the rest.
 
 **Host-owned** — your migration tool applies the schema files, you apply the indexes:
 
@@ -355,8 +345,7 @@ desired state against its migration directory, such as Atlas, needs the runtime'
 state too, or it proposes dropping them: include the exported files there, which create the tables and
 nothing else. `flywheel schema sql` (`flywheel.SchemaSQL`) prints the whole schema as one script, indexes
 and storage parameters included, for comparing a live database with everything the runtime expects. A
-database GORM's `AutoMigrate` built from `Models()`, which earlier releases had, moves onto the files with
-`flywheel schema diff`;
+database your tool built before the schema files existed moves onto them with `flywheel schema diff`;
 [Upgrading an existing database](docs/INTEGRATING.md#upgrading-an-existing-database) has the routine for
 each mode.
 
@@ -2498,8 +2487,8 @@ notification sent while it was reconnecting costs no poll. With the listener on,
 seconds keeps pick-up fast and the empty claims few ([docs/TUNING.md](docs/TUNING.md#wake-ups)).
 
 **Where it cannot listen, it says so and polls.** It needs a session of its own on the pgx driver: `pgxexec.Wrap`
-over a `*pgxpool.Pool`, or `flywheel.WrapSQL` over a `*sql.DB` opened with `github.com/jackc/pgx/v5/stdlib`, which
-GORM's PostgreSQL dialector uses. Behind a transaction-mode pooler `LISTEN` succeeds and then hears nothing: the
+over a `*pgxpool.Pool`, or `flywheel.WrapSQL` over a `*sql.DB` opened with `github.com/jackc/pgx/v5/stdlib`.
+Behind a transaction-mode pooler `LISTEN` succeeds and then hears nothing: the
 listener sends itself a probe through `DB` after each connect, and without it back logs `jobs: wake-up listener
 received no probe; polling only`. On SQLite there is no `LISTEN`: one warning, and the in-process wakes carry on.
 A node's `/readyz` adds the listener's state below its verdict, `wake-up listener: listening`, without letting it
@@ -3054,8 +3043,7 @@ command, the config reference, and the macOS launchd setup.
 
 - **API Reference** – Dive into the godocs at [pkg.go.dev/github.com/mrz1836/go-flywheel](https://pkg.go.dev/github.com/mrz1836/go-flywheel)
 - **Contract** – The exactly-once guarantees and their limits in [`docs/CONTRACT.md`](docs/CONTRACT.md)
-- **Database layers** – The executor every call takes, enqueueing inside a pgx, `database/sql` or GORM transaction, and how the core writes its SQL, in [`docs/DATABASE.md`](docs/DATABASE.md)
-- **Migrating** – Moving code written for the `*gorm.DB` API onto the executor, with an upgrade checklist, in [`docs/MIGRATING.md`](docs/MIGRATING.md)
+- **Database layers** – The executor every call takes, enqueueing inside a pgx, `database/sql` or ORM transaction, and how the core writes its SQL, in [`docs/DATABASE.md`](docs/DATABASE.md)
 - **Cookbook** – Enqueue recipes for deduplication, joining an in-flight job, side-effect correlation, and recording who enqueued a job in [`docs/COOKBOOK.md`](docs/COOKBOOK.md)
 - **Integrating** – Building dashboards and external platforms on the runtime's data, and upgrading an existing database, in [`docs/INTEGRATING.md`](docs/INTEGRATING.md)
 - **Runbook** – Operating the runtime and reading its metrics in [`docs/RUNBOOK.md`](docs/RUNBOOK.md)

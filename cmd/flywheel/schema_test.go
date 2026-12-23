@@ -139,8 +139,8 @@ func TestSchemaSQLCommand(t *testing.T) {
 
 // TestSchemaDiffCommand proves `flywheel schema diff` prints, for the configured
 // database, the statements that bring its tables to the first schema file, as
-// SQL a host can run: one statement for one missing column; nothing on a current
-// database; and an error naming an incompatible difference.
+// SQL a host can run: one statement for one missing column; nothing once it has
+// run; and an error naming an incompatible difference.
 func TestSchemaDiffCommand(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -166,7 +166,7 @@ func TestSchemaDiffCommand(t *testing.T) {
 	assert.True(t, strings.HasSuffix(statements[0], ";"), "a statement a SQL client runs as written")
 	assert.Contains(t, out, "0001_baseline.sql", "the output names the file it reaches")
 
-	withDB(t, cfg, func(db *database) { require.NoError(t, flywheel.Migrate(db.ex)) })
+	withDB(t, cfg, func(db *database) { mustExec(t, db.ex, strings.TrimSuffix(statements[0], ";")) })
 	out, err = runRoot(ctx, "--config", cfg, "schema", "diff")
 	require.NoError(t, err)
 	assert.Contains(t, out, "nothing to add")

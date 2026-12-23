@@ -56,12 +56,7 @@ func postgresExecutorSchemas() []struct {
 		{name: "uuid ids", open: func(t *testing.T) *sql.DB {
 			t.Helper()
 			db := openPostgresExecutorSchema(t)
-			statements, _ := uuidHostSchemaStatements(t)
-			for _, stmt := range statements {
-				_, err := db.ExecContext(context.Background(), stmt)
-				require.NoError(t, err, stmt)
-			}
-			require.NoError(t, Migrate(WrapSQL(db)))
+			migrateUUIDSchema(t, WrapSQL(db))
 			return db
 		}},
 	}

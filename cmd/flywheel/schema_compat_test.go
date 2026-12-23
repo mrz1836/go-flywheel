@@ -11,34 +11,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestCLIMigrateReportsAnAdoption proves `flywheel migrate` says when it adopts
-// a database with the runtime's tables and no recorded schema version, as an
-// earlier release or a host's own migration tool leaves one: here the schema
-// files applied without Migrate, and missing a column. The first run adds the
-// column and records every file, adopting the database at the latest version;
-// the second reports neither.
-func TestCLIMigrateReportsAnAdoption(t *testing.T) {
+// TestCLIRefusesAnUnversionedDatabase proves `flywheel migrate` and `flywheel
+// doctor` stop on a database with the runtime's tables and no recorded schema
+// version, here the schema files applied without Migrate, naming what they found
+// and the release that records one, and leave it as it was.
+func TestCLIRefusesAnUnversionedDatabase(t *testing.T) {
 	t.Parallel()
 	cfg := writeCLIConfig(t, t.TempDir(), "")
 	ctx := context.Background()
-	files := publishedSchemaFiles(t, "sqlite")
 	withDB(t, cfg, func(db *database) {
-		for _, f := range files {
-			_, err := db.ex.Exec(context.Background(), f.body)
+		for _, f := range publishedSchemaFiles(t, "sqlite") {
+			_, err := db.ex.Exec(ctx, f.body)
 			require.NoError(t, err, f.name)
 		}
 		mustExec(t, db.ex, `ALTER TABLE job_runs DROP COLUMN queue_wait_ms`)
 	})
 
-	out, err := runRoot(ctx, "--config", cfg, "migrate")
-	require.NoError(t, err)
-	assert.Contains(t, out, fmt.Sprintf("adopted: version %d\n", len(files)))
-	assert.Contains(t, out, "added: job_runs.queue_wait_ms")
-
-	out, err = runRoot(ctx, "--config", cfg, "migrate")
-	require.NoError(t, err)
-	assert.NotContains(t, out, "adopted:", "a versioned database is not adopted again")
-	assert.NotContains(t, out, "added:")
+	for _, command := range []string{"migrate", "doctor"} {
+		_, err := runRoot(ctx, "--config", cfg, command)
+		require.ErrorIs(t, err, flywheel.ErrSchemaUnversioned, command)
+		assert.Contains(t, err.Error(), "found jobs, job_runs, ", command)
+		assert.Contains(t, err.Error(), "v0.47.0", command)
+	}
+	withDB(t, cfg, func(db *database) {
+		gaps, err := flywheel.InspectSchema(ctx, db.ex)
+		require.NoError(t, err)
+		require.Len(t, gaps, 1, "nothing was added")
+		assert.Equal(t, "job_runs.queue_wait_ms", gaps[0].String())
+		version, err := flywheel.SchemaVersion(ctx, db.ex)
+		require.NoError(t, err)
+		assert.Zero(t, version, "nothing was recorded")
+	})
 }
 
 // rebuildJobQueues replaces job_queues, empty, with one whose max_concurrency

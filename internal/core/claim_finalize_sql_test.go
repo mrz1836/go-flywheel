@@ -82,8 +82,8 @@ func seedLeasedJob(t *testing.T, db Executor, d Driver, now time.Time) (RawJob, 
 }
 
 // claimFinalizeSuite pins what each statement on a job's way through a runner
-// does with the rows, on db's dialect: the implicit behaviors GORM added to them
-// (the soft-delete filter, the stamps, the run row's defaults) included.
+// does with the rows, on db's dialect: the soft-delete filter, the stamps and
+// the run row's defaults included, since no caller asks for those by name.
 //
 //nolint:maintidx // one subtest per statement, each short
 func claimFinalizeSuite(t *testing.T, open dbOpener) {

@@ -996,8 +996,8 @@ func checkQueueControls(t *testing.T, db Executor) {
 }
 
 // checkLimiterBudgetControl pins SetLimiterBudget: the overrides it writes,
-// updated_at stamped from the wall clock rather than the context's clock, its
-// entry, a no-op, a clear, and an unknown resource.
+// updated_at stamped from the context's clock, its entry, a no-op, a clear, and
+// an unknown resource.
 func checkLimiterBudgetControl(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := ctlCtx()
@@ -1011,12 +1011,10 @@ func checkLimiterBudgetControl(t *testing.T, db Executor) {
 
 	three, four := 3, 4
 	budget := LimiterBudget{MaxConcurrent: &three, Burst: &four}
-	before := time.Now()
 	require.NoError(t, SetLimiterBudget(ctx, db, "ctl-api", budget))
-	after := time.Now()
 	row := readBucket()
 	assert.Equal(t, budget, row.overrides())
-	assertWallClockStamp(t, row.UpdatedAt, before, after, "updated_at")
+	assert.True(t, row.UpdatedAt.Equal(ctlNow), "updated_at %v is the clock's now", row.UpdatedAt)
 	assert.Equal(t, 5, row.Tokens, "the tokens are untouched")
 	assertCtlEntry(t, db, AuditTargetLimiter, "ctl-api", AuditLimitsSet, map[string]any{
 		"from": map[string]any{}, "to": map[string]any{"max_concurrent": float64(3), "burst": float64(4)},

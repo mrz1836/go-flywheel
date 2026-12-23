@@ -40,7 +40,7 @@ func TestSchemaDiffPostgres(t *testing.T) {
 	})
 
 	// A host whose ids are uuid gets its missing table's job and run ids as uuid
-	// too, as adoption would add them.
+	// too, as Migrate would add them.
 	uuidIDs := newBarePostgres(t)
 	installUUIDHostSchema(t, uuidIDs)
 	stmts, err := SchemaDiff(t.Context(), uuidIDs)
