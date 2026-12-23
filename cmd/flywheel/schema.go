@@ -167,11 +167,10 @@ func newSchemaDiffCmd(configPath *string) *cobra.Command {
 		Use:   "diff",
 		Short: "Print the statements that bring the database's tables to the first schema file",
 		Long: "Print, as SQL, the CREATE TABLE and ALTER TABLE ... ADD COLUMN statements that bring the\n" +
-			"configured database's tables to the first schema file, without running them: the statements\n" +
-			"Migrate runs when it adopts a database an earlier release installed. It is the route onto the\n" +
-			"schema files for a database your own migration tool built before they existed: run the\n" +
-			"statements, record the first file as applied in the tool without running it, and let the tool\n" +
-			"apply the files after it. A difference no statement fixes, such as json where the runtime\n" +
+			"configured database's tables to the first schema file, without running them. It is the\n" +
+			"route onto the schema files for a database your own migration tool built before they existed:\n" +
+			"run the statements, record the first file as applied in the tool without running it, and let the\n" +
+			"tool apply the files after it. A difference no statement fixes, such as json where the runtime\n" +
 			"declares jsonb, fails the command, naming every one. It reads the database and changes nothing.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

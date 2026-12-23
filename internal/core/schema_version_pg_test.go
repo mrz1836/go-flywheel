@@ -13,53 +13,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestAdoptAutoMigrateDatabasePostgres(t *testing.T) {
+func TestMigrateRefusesAnUnversionedDatabasePostgres(t *testing.T) {
 	t.Parallel()
-	db, log := tracedPostgres(t)
-	assertAdoptAutoMigrateDatabase(t, db, log, newBarePostgres(t), DialectPostgres)
-	assert.True(t, migrationLockFree(t, db))
-}
-
-func TestAdoptOlderReleaseDatabasePostgres(t *testing.T) {
-	t.Parallel()
-	assertAdoptOlderReleaseDatabase(t, newBarePostgres(t), newBarePostgres(t), "postgres")
-}
-
-func TestAdoptionRecordsEveryFileTheDatabaseAlreadyHasPostgres(t *testing.T) {
-	t.Parallel()
-	db, log := tracedPostgres(t)
-	assertAdoptionRecordsEveryFile(t, db, log, DialectPostgres)
-}
-
-func TestAdoptionAppliesTheLaterFilesItLacksPostgres(t *testing.T) {
-	t.Parallel()
-	db, log := tracedPostgres(t)
-	assertAdoptionAppliesTheLaterFiles(t, db, log, DialectPostgres)
-}
-
-func TestAdoptReportsIncompatibleDifferencesPostgres(t *testing.T) {
-	t.Parallel()
-	db, log := tracedPostgres(t)
-	installEarlierReleaseByAutoMigrate(t, db)
-	for _, stmt := range []string{
-		`ALTER TABLE jobs ALTER COLUMN metadata DROP DEFAULT`,
-		`ALTER TABLE jobs ALTER COLUMN metadata TYPE json USING metadata::json`,
-		`ALTER TABLE jobs ALTER COLUMN metadata SET DEFAULT '{}'`,
-		`ALTER TABLE jobs ALTER COLUMN scheduled_at TYPE timestamp`,
-	} {
-		_, err := db.Exec(t.Context(), stmt)
-		require.NoError(t, err, stmt)
-	}
-	log.take()
-
-	assertMigrateRefuses(t, db, log, []SchemaDrift{
-		{Table: "jobs", Column: "metadata", Kind: SchemaDriftType, Expected: "jsonb", Found: "json"},
-		{Table: "jobs", Column: "scheduled_at", Kind: SchemaDriftType, Expected: "timestamptz", Found: "timestamp"},
+	assertMigrateRefusesUnversioned(t, func(t *testing.T) (Executor, *boundLog) {
+		t.Helper()
+		db, log := tracedPostgres(t)
+		t.Cleanup(func() { assert.True(t, migrationLockFree(t, db), "the refused migration released the lock") })
+		return db, log
 	})
-	version, err := SchemaVersion(t.Context(), db)
-	require.NoError(t, err)
-	assert.Zero(t, version, "nothing is stamped")
+}
+
+func TestMigrateFillsAnEmptyVersionTablePostgres(t *testing.T) {
+	t.Parallel()
+	assertMigrateFillsAnEmptyVersionTable(t, newBarePostgres(t))
+}
+
+func TestMigrateRefusesAGapItCannotFillPostgres(t *testing.T) {
+	t.Parallel()
+	db, log := tracedPostgres(t)
+	assertMigrateRefusesAGapItCannotFill(t, db, log)
 	assert.True(t, migrationLockFree(t, db), "the refused migration released the lock")
+}
+
+func TestMigrateFillsEveryGapExactlyPostgres(t *testing.T) {
+	t.Parallel()
+	assertMigrateFillsEveryGapExactly(t, newBarePostgres(t))
 }
 
 func TestMigrateFastPathIsReadOnlyPostgres(t *testing.T) {
@@ -68,10 +46,10 @@ func TestMigrateFastPathIsReadOnlyPostgres(t *testing.T) {
 	assertMigrateFastPathIsReadOnly(t, db, log)
 }
 
-// TestConcurrentAdoptionPostgres starts two Migrates of one database an earlier
-// release installed at the same instant, from two pools, one capped at a single
+// TestConcurrentUpgradesPostgres starts two Migrates of one older schema, recorded
+// at the first schema file, at the same instant, from two pools, one capped at a single
 // connection: both succeed, the version is recorded once, and the lock is free.
-func TestConcurrentAdoptionPostgres(t *testing.T) {
+func TestConcurrentUpgradesPostgres(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	files, err := schemaFiles(DialectPostgres)
@@ -83,6 +61,7 @@ func TestConcurrentAdoptionPostgres(t *testing.T) {
 	for round := range 3 {
 		first := newBarePostgres(t)
 		installLegacySchema(t, first)
+		recordSchemaVersions(t, first, 1)
 		second := reopenSchema(t, first)
 		second.sql.SetMaxOpenConns(1)
 
@@ -100,7 +79,7 @@ func TestConcurrentAdoptionPostgres(t *testing.T) {
 			case err := <-errs:
 				require.NoError(t, err, "round %d", round)
 			case <-time.After(time.Minute):
-				t.Fatalf("round %d: concurrent adoptions did not finish", round)
+				t.Fatalf("round %d: concurrent upgrades did not finish", round)
 			}
 		}
 		var recorded []int
@@ -118,19 +97,16 @@ func TestConcurrentAdoptionPostgres(t *testing.T) {
 	}
 }
 
-// TestAdoptHostOwnedUUIDSchemaPostgres adopts a schema a host's own migration
-// tool built: the baseline with every id column declared uuid, the runtime's
-// indexes, and no job_run_logs, which a release before it lacked. Migrate adopts
-// it at the first file, adds job_run_logs with uuid ids to match, applies the
-// later files, and a strict inspection reports each id column as a compatible
-// difference; then the runtime runs on it.
-func TestAdoptHostOwnedUUIDSchemaPostgres(t *testing.T) {
+// TestMigrateUUIDSchemaPostgres migrates a schema whose every id column is uuid,
+// recorded at the first schema file and lacking job_run_logs. Migrate adds
+// job_run_logs with uuid ids to match, applies the later files, and a strict
+// inspection reports each id column as a compatible difference; then the runtime
+// runs on it.
+func TestMigrateUUIDSchemaPostgres(t *testing.T) {
 	t.Parallel()
 	db := newBarePostgres(t)
 	ctx := t.Context()
-	wantDrift := installUUIDHostSchema(t, db)
-
-	require.NoError(t, Migrate(db))
+	wantDrift := migrateUUIDSchema(t, db)
 	files, err := schemaFiles(DialectPostgres)
 	require.NoError(t, err)
 	version, err := SchemaVersion(ctx, db)
@@ -141,26 +117,13 @@ func TestAdoptHostOwnedUUIDSchemaPostgres(t *testing.T) {
 	for _, name := range []string{"run_id", "job_id"} {
 		c, ok := found["job_run_logs"].column(name)
 		require.True(t, ok)
-		assert.Equal(t, "uuid", c.Type, "job_run_logs.%s is added as uuid, like the host's other ids", name)
+		assert.Equal(t, "uuid", c.Type, "job_run_logs.%s is added as uuid, like the other ids", name)
 	}
 	drift, err := InspectSchemaWithOptions(ctx, db, InspectSchemaOpts{Strict: true})
 	require.NoError(t, err)
 	assert.Equal(t, wantDrift, drift, "every id column is a compatible difference, and nothing else differs")
 
 	uuidSmokeRun(t, db)
-}
-
-// installUUIDHostSchema runs uuidHostSchemaStatements on db, building what a
-// host's own migration tool might, and returns the drift a strict inspection
-// reports once job_run_logs is added with uuid ids too.
-func installUUIDHostSchema(t *testing.T, db Executor) []SchemaDrift {
-	t.Helper()
-	statements, wantDrift := uuidHostSchemaStatements(t)
-	for _, stmt := range statements {
-		_, err := db.Exec(t.Context(), stmt)
-		require.NoError(t, err, stmt)
-	}
-	return wantDrift
 }
 
 // uuidSmokeRun runs the runtime's main paths on db, whose ids are uuid: insert,

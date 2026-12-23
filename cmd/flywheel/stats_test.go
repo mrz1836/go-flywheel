@@ -478,14 +478,8 @@ func TestRunDoctorSurfacesASchemaInspectionFailure(t *testing.T) {
 func TestDescribeDoctorHelpers(t *testing.T) {
 	t.Parallel()
 	someGaps := []flywheel.SchemaDrift{{Table: "job_runs", Column: "kind"}, {Table: "job_stats_hourly"}}
-	assert.Equal(t, "up to date", describeSchemaChange(nil, 1, 1))
-	assert.Equal(t, "upgraded (added job_runs.kind, job_stats_hourly (table))", describeSchemaChange(someGaps, 1, 1))
-	assert.Equal(t, "adopted (version 1)", describeSchemaChange(nil, 0, 1))
-	assert.Equal(t, "adopted (version 1; added job_runs.kind, job_stats_hourly (table))",
-		describeSchemaChange(someGaps, 0, 1))
-	fresh := []flywheel.SchemaDrift{{Table: "jobs"}, {Table: "job_runs"}}
-	assert.True(t, strings.HasPrefix(describeSchemaChange(fresh, 0, 1), "upgraded (added jobs (table)"),
-		"a database without the jobs table is installed, not adopted")
+	assert.Equal(t, "up to date", describeSchemaChange(nil))
+	assert.Equal(t, "upgraded (added job_runs.kind, job_stats_hourly (table))", describeSchemaChange(someGaps))
 	assert.Equal(t, "none", describeDifferences(nil))
 	assert.Equal(t, "1 compatible, which the runtime works with unchanged:",
 		describeDifferences([]flywheel.SchemaDrift{{Table: "jobs", Column: "id", Compatible: true}}))

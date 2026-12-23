@@ -66,10 +66,9 @@ type SchemaDrift struct {
 	// nothing (no default, no primary key, or a missing table or column).
 	Found string `json:"found,omitempty"`
 	// Compatible reports a difference the runtime works with unchanged, such as
-	// a uuid id column where it declares text (see docs/DATABASE.md, "Adopting
-	// an existing database"). Migrate accepts such a database; an incompatible
-	// difference stops it with a SchemaIncompatibleError. A missing table or
-	// column is never compatible: Migrate adds it.
+	// a uuid id column where it declares text (see docs/DATABASE.md,
+	// "Comparing a database with the schema files"). A missing table or column is
+	// never compatible: Migrate adds it.
 	Compatible bool `json:"compatible,omitempty"`
 }
 
@@ -122,17 +121,17 @@ type InspectSchemaOpts struct {
 	// Strict also reports every column whose type, default or nullability
 	// differs from the runtime's, and every table whose primary key does, each
 	// marked Compatible when the runtime works with it unchanged. A
-	// compatible difference needs no action; an incompatible one stops Migrate
-	// from adopting a database an earlier release installed (see
-	// SchemaIncompatibleError).
+	// compatible difference needs no action. An incompatible one changes how the
+	// runtime's SQL behaves, and Migrate leaves it for the host's own DDL to fix
+	// (see SchemaIncompatibleError).
 	Strict bool
 }
 
 // InspectSchemaWithOptions reports how db's copy of the runtime's tables differs
 // from what this release declares: it reads the database catalog in one query
 // and compares it with the catalog this release's schema files build, by the
-// rules in docs/DATABASE.md ("Adopting an existing database"). It reads and
-// writes nothing else, and needs no job_schema_migrations, so it serves a
+// rules in docs/DATABASE.md ("Comparing a database with the schema files"). It
+// reads and writes nothing else, and needs no job_schema_migrations, so it serves a
 // host-owned schema as well as one Migrate installed.
 //
 // Missing tables and columns come first by table, then by column, in the order

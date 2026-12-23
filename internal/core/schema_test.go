@@ -177,6 +177,37 @@ func installPreviousReleaseSchema(t *testing.T, db Executor) {
 	installIndexesBut(t, db, previousReleaseIndexNames)
 }
 
+// recordSchemaVersions creates job_schema_migrations on db, whose tables some
+// other fixture built, and records the first count schema files in it, running
+// none of them: what makes Migrate treat the tables as those files'.
+func recordSchemaVersions(t *testing.T, db Executor, count int) {
+	t.Helper()
+	ctx := context.Background()
+	d := dialectOf(db)
+	files, err := schemaFiles(d)
+	require.NoError(t, err)
+	require.NoError(t, inTx(ctx, withSQLiteTimes(db), func(tx Executor) error {
+		if _, err := tx.Exec(ctx, schemaVersionTableDDL(d)); err != nil {
+			return err
+		}
+		for _, f := range files[:count] {
+			if err := recordSchemaFile(ctx, tx, f); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+}
+
+// migrateFromFirstFile records db's tables as the first schema file's, then
+// migrates it: the upgrade of an older schema that Migrate's own steps carry
+// out, the later files applied and every table and column still missing added.
+func migrateFromFirstFile(t *testing.T, db Executor, opts MigrateOpts) error {
+	t.Helper()
+	recordSchemaVersions(t, db, 1)
+	return MigrateWithOptions(db, opts)
+}
+
 // applyLaterSchemaFiles runs every schema file after the first on db, each in a
 // transaction of its own, as a host's migration tool carries on with the files
 // once a database from before them has reached the first (docs/INTEGRATING.md,
@@ -483,15 +514,15 @@ func TestSchemaProbeIsNotAVerdictOnAnUnreachableDatabase(t *testing.T) {
 }
 
 // TestMigrateUpgradesALegacySchemaInPlace is the upgrade path end to end on
-// SQLite: a database the previous release installed and wrote history into is
-// migrated, after which the schema and indexes are at parity, the history is
+// SQLite: a database an older release's tables and history are in is recorded
+// at the first schema file and migrated, after which the schema and indexes are at parity, the history is
 // still readable, and an old binary still writing to it keeps working.
 func TestMigrateUpgradesALegacySchemaInPlace(t *testing.T) {
 	t.Parallel()
 	upgradeSuite(t, func(t *testing.T) *testDB {
 		t.Helper()
 		return newBareSQLite(t)
-	}, func(db Executor) error { return Migrate(db) })
+	}, func(db Executor) error { return migrateFromFirstFile(t, db, MigrateOpts{}) })
 }
 
 // upgradeSuite runs the upgrade path against one dialect: bare opens a database

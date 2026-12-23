@@ -116,8 +116,11 @@ func TestInstallIndexesWithReconcileOnAFreshSchema(t *testing.T) {
 func TestMigrateReportsIndexDriftByDefault(t *testing.T) {
 	t.Parallel()
 	db := hostOwnedSchemaWithDriftedStateIndex(t)
+	files, err := schemaFiles(DialectSQLite)
+	require.NoError(t, err)
+	recordSchemaVersions(t, db, len(files))
 
-	err := Migrate(db)
+	err = Migrate(db)
 	require.ErrorIs(t, err, ErrIndexDrift, "Migrate fails loudly on drift by default, like InstallIndexes")
 
 	require.NoError(t, MigrateWithOptions(db, MigrateOpts{Reconcile: true}),

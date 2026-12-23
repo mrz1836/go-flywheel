@@ -300,8 +300,8 @@ func joinedIDTypes(found map[string]expectedTable) (anyUUID, anyOther bool) {
 // tables and columns first by table, then by column, in want's order, each
 // followed by its column's other differences. Each difference other than a gap
 // says whether it is compatible: whether the runtime's SQL works on it unchanged
-// (see docs/DATABASE.md, "Adopting an existing database"). A gap is never
-// compatible; Migrate fills it.
+// (see docs/DATABASE.md, "Comparing a database with the schema files"). A gap
+// is never compatible; Migrate fills it.
 //
 // What is never a difference: a table, column, index or constraint the runtime
 // does not declare; the order of the columns, since a column a later release
@@ -551,10 +551,11 @@ func onlyGaps(drift []SchemaDrift) []SchemaDrift {
 	return gaps
 }
 
-// refusals returns the differences among drift that Migrate does not change in
-// place: every incompatible one, and every gap it cannot fill. A missing column
-// can't be added when it is NOT NULL without a default (the table may hold rows,
-// and SQLite refuses it even when it doesn't) or part of the primary key.
+// refusals returns the differences among drift that adding tables and columns
+// does not settle: every incompatible one, and every gap it cannot fill. A
+// missing column can't be added when it is NOT NULL without a default (the table
+// may hold rows, and SQLite refuses it even when it doesn't) or part of the
+// primary key.
 func refusals(want expectedSchema, drift []SchemaDrift) []SchemaDrift {
 	var out []SchemaDrift
 	for _, d := range drift {
@@ -616,7 +617,7 @@ type tableStatements struct {
 // to a database whose tables are found, from want, grouped by table in the order
 // gaps names them: a CREATE TABLE for a missing table, and an ALTER TABLE … ADD
 // COLUMN, with its type, NOT NULL and default, for each missing column. Column
-// types follow gapTypes. It runs nothing: adoption and the gap step run what it
+// types follow gapTypes. It runs nothing: Migrate's gap step runs what it
 // returns, and SchemaDiff returns it, so the two cannot disagree.
 func gapStatements(
 	d Dialect, want expectedSchema, found map[string]expectedTable, gaps []SchemaDrift,
@@ -674,85 +675,6 @@ func fillGaps(ctx context.Context, d Dialect, inTx func(context.Context, func(Ex
 	return nil
 }
 
-// adoptSchema brings a database without job_schema_migrations, which has the
-// runtime's tables, under the schema files: one an earlier release installed, or
-// one a host's own migration tool built from the files. It reads the database's
-// columns once and picks the version it adopts at: the highest one whose
-// additions it already holds, which is the one whose expected catalog it lacks
-// no more of than the first file's. A host's tool that applied every file this
-// release carries leaves a database adopted at the latest version; one an
-// earlier release installed is adopted at the first. Then, against that
-// version's catalog, it refuses, before any statement, every difference it does
-// not change in place, as one *SchemaIncompatibleError; adds what is missing;
-// and, in one transaction, creates job_schema_migrations and records every file
-// up to that version as applied. It returns the version, so the caller applies
-// the files after it.
-//
-// Every step is safe to repeat: a run cut short leaves added columns behind and
-// no record, and the next one compares again, finds them, and finishes.
-func adoptSchema(ctx context.Context, ex Executor, inTx func(context.Context, func(Executor) error) error,
-	files []schemaFile, lockTimeout time.Duration,
-) (int, error) {
-	d := dialectOf(ex)
-	latest, err := expectedSchemaAt(d, len(files))
-	if err != nil {
-		return 0, err
-	}
-	found, err := readTableColumns(ctx, ex, latest.tableNames())
-	if err != nil {
-		return 0, err
-	}
-	version, want, err := adoptedVersion(d, len(files), found)
-	if err != nil {
-		return 0, err
-	}
-	drift := compareSchema(d, want, found)
-	if refused := refusals(want, drift); len(refused) > 0 {
-		return 0, &SchemaIncompatibleError{Drift: refused}
-	}
-	if err := fillGaps(ctx, d, inTx, want, found, onlyGaps(drift), lockTimeout); err != nil {
-		return 0, err
-	}
-	if err := inTx(ctx, func(tx Executor) error {
-		if _, err := tx.Exec(ctx, schemaVersionTableDDL(d)); err != nil {
-			return fmt.Errorf("create %s: %w", schemaVersionTable, err)
-		}
-		for _, f := range files[:version] {
-			if err := recordSchemaFile(ctx, tx, f); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		return 0, fmt.Errorf("record %s through %s: %w", files[0].name, files[version-1].name, err)
-	}
-	return version, nil
-}
-
-// adoptedVersion returns the schema version adoptSchema adopts a database at,
-// whose tables are found, and that version's expected catalog: the highest of
-// the first count versions whose catalog the database lacks no more of than the
-// first's. Every schema change is additive, so a later catalog's gaps are the
-// first's plus the additions the database lacks, and the same count means it
-// lacks none of them.
-func adoptedVersion(d Dialect, count int, found map[string]expectedTable) (int, expectedSchema, error) {
-	first, err := expectedSchemaAt(d, 1)
-	if err != nil {
-		return 0, expectedSchema{}, err
-	}
-	base := len(onlyGaps(compareSchema(d, first, found)))
-	for version := count; version > 1; version-- {
-		want, err := expectedSchemaAt(d, version)
-		if err != nil {
-			return 0, expectedSchema{}, err
-		}
-		if len(onlyGaps(compareSchema(d, want, found))) == base {
-			return version, want, nil
-		}
-	}
-	return 1, first, nil
-}
-
 // fillSchemaGaps adds any table or column of the latest expected catalog that
 // ex's database lacks: Migrate's repair for a versioned database whose table or
 // column was dropped by hand, which ErrSchemaOutdated tells an operator to fix
@@ -796,8 +718,9 @@ func schemaExecutor(db Executor) (Executor, error) {
 
 // SchemaVersion returns the highest schema version recorded in db's
 // job_schema_migrations, or 0 when the table does not exist: a fresh database,
-// one an earlier release installed and Migrate has not adopted yet, or one whose
-// tables a host's own migration tool owns.
+// one whose tables a host's own migration tool owns, or one last migrated by a
+// release that recorded no version, which Migrate refuses with
+// ErrSchemaUnversioned.
 //
 // It reads and writes nothing else. A version above the number of schema files
 // this release carries means a later release migrated db, which this release

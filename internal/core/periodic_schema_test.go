@@ -185,7 +185,9 @@ func assertNoSchemaOrIndexDrift(t *testing.T, db Executor) {
 // the previous release on SQLite.
 func TestMigrateUpgradesThePreviousReleaseSchema(t *testing.T) {
 	t.Parallel()
-	previousReleaseUpgradeSuite(t, newBareSQLite(t), func(db Executor) error { return Migrate(db) })
+	previousReleaseUpgradeSuite(t, newBareSQLite(t), func(db Executor) error {
+		return migrateFromFirstFile(t, db, MigrateOpts{})
+	})
 }
 
 // installPreviousReleaseByMigrate builds, on a bare database, what the previous

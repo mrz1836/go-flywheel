@@ -421,6 +421,7 @@ var (
 	ErrSQLitePragma       = core.ErrSQLitePragma
 	ErrSchemaIncompatible = core.ErrSchemaIncompatible
 	ErrSchemaOutdated     = core.ErrSchemaOutdated
+	ErrSchemaUnversioned  = core.ErrSchemaUnversioned
 	ErrStatsNotRolledUp   = core.ErrStatsNotRolledUp
 	ErrUnknownKind        = core.ErrUnknownKind
 	ErrUnknownRunner      = node.ErrUnknownRunner

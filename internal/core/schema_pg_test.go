@@ -19,7 +19,7 @@ import (
 func TestMigrateUpgradesALegacySchemaInPlacePostgres(t *testing.T) {
 	t.Parallel()
 	upgradeSuite(t, newBarePostgres, func(db Executor) error {
-		return MigrateWithOptions(db, MigrateOpts{Concurrently: true, LockTimeout: 5 * time.Second})
+		return migrateFromFirstFile(t, db, MigrateOpts{Concurrently: true, LockTimeout: 5 * time.Second})
 	})
 }
 

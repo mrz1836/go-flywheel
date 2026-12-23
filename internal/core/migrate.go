@@ -48,10 +48,9 @@ import (
 // that runs its own DDL inside a versioned schema is a second migration
 // authority with no coordination. A host-owned database never has
 // job_schema_migrations, and nothing in the runtime reads it there: the startup
-// checks and InspectSchema read the catalog. Moving from host-owned to
-// library-owned takes one Migrate, which adopts the database; the reverse takes
-// a step of the host's, recording the applied files in its tool, which
-// docs/INTEGRATING.md ("Switching modes") describes.
+// checks and InspectSchema read the catalog. Migrate refuses a
+// host-owned database with ErrSchemaUnversioned. Moving from one mode to the
+// other takes one step, which docs/INTEGRATING.md ("Switching modes") describes.
 //
 // The half a host most often misses is the indexes. The schema files create
 // tables and columns only: the indexes are applied at every deploy by
@@ -72,9 +71,8 @@ import (
 // record. On a database that already has job_schema_migrations, Migrate first
 // checks each recorded file this release carries against its own copy: if one
 // was edited, it fails naming the file and changes nothing. Then it applies the
-// files not yet recorded. A database that has the tables but no
-// job_schema_migrations, which an earlier release installed or a host's
-// migration tool built, is adopted: see MigrateWithOptions.
+// files not yet recorded. A database that has any of the tables but no
+// recorded version is refused with ErrSchemaUnversioned: see MigrateWithOptions.
 //
 // The indexes it applies are IndexSet for db's dialect, in that order, through
 // the same apply path [InstallIndexes] uses, and the storage parameters are
@@ -167,26 +165,22 @@ type MigrateOpts struct {
 //
 // # Upgrading
 //
-// Against a database an older release installed, Migrate is the upgrade. One
-// with job_schema_migrations gets the schema files it has not recorded. One
-// without it, which an earlier release installed or a host's migration tool
-// built, is adopted: Migrate reads its tables from the catalog and finds the
-// latest schema version whose additions they already carry, the first for a
-// database an earlier release installed; compares the tables with what the
-// files up to that version build; adds the tables and columns they lack; and
-// records those files as applied, in one transaction with the creation of
-// job_schema_migrations. Then it applies the files after them. It never changes
-// a column's type or default, and rewrites no row but, on SQLite, one that
-// holds a time in another zone than UTC. A difference that would change how the
-// runtime behaves (json where it declares jsonb, timestamp without a time zone,
-// a narrower integer, a different default or nullability, a different primary
-// key, or a missing NOT NULL column without a default) stops it before any
-// statement with a *SchemaIncompatibleError naming every one; a difference the
-// runtime works with unchanged, such as a uuid id column, is accepted.
-// docs/DATABASE.md ("Adopting an existing database") has the full table. An
-// adoption cut short is completed by the next Migrate.
+// Against a database v0.44.0 or a later release migrated, Migrate is the
+// upgrade: it applies the schema files job_schema_migrations does not record. It
+// then adds back any table or column that was dropped by hand. It never changes a
+// column's type or default, and rewrites no row but, on SQLite, one that holds a
+// time in another zone than UTC. A missing column it cannot add, one that is NOT
+// NULL without a default or part of a primary key, stops it with a
+// *SchemaIncompatibleError before it adds any.
 //
-// Either way the columns and tables a release adds are additive — defaulted or
+// A database that has any of the runtime's tables but no recorded version is
+// refused with ErrSchemaUnversioned, before anything is written: Migrate cannot
+// tell which files it already holds. v0.43 or an older release migrated it last,
+// and opening it once with v0.47.0 records the version; or a host's own migration
+// tool owns it, and Migrate is the wrong call. docs/DATABASE.md ("A database
+// without a version table") has both routes.
+//
+// The columns and tables a release adds are additive — defaulted or
 // nullable — so they land without rewriting a row (on PostgreSQL 11+ a constant
 // default is a catalog change only), and binaries still running the older
 // release keep working against the result. Migrate, then deploy.
@@ -203,7 +197,7 @@ type MigrateOpts struct {
 // the same CREATE TABLE and one would fail with a duplicate-object error. Handed
 // any other executor, such as a transaction, Migrate runs without the lock, and
 // serializing concurrent migrations is the caller's to arrange. SQLite
-// has a single writer and takes no lock: two processes installing or adopting
+// has a single writer and takes no lock: two processes installing or upgrading
 // one database at the same moment can fail one of them on a table or column the
 // other just added, and its retry finds the work done.
 func MigrateWithOptions(db Executor, opts MigrateOpts) error {
@@ -225,8 +219,8 @@ func MigrateWithOptions(db Executor, opts MigrateOpts) error {
 	return nil
 }
 
-// migrateSchema applies the schema files (adopting a database an earlier
-// release installed), then fills any column gap, then on SQLite rewrites in UTC
+// migrateSchema applies the schema files (refusing a database whose tables
+// have no recorded version), then fills any column gap, then on SQLite rewrites in UTC
 // the times an earlier release stored in another zone (NormalizeRunTimestamps),
 // then applies the storage parameters, then the indexes. The order is
 // load-bearing rather than tidy: fillfactor governs only pages written after it

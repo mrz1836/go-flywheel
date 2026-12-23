@@ -117,10 +117,8 @@ func execSeriesInSlicesPG(t testing.TB, db Executor, sql string, n int, args ...
 
 // newPostgresUUIDDB returns a database on the runtime's current schema whose
 // every job and run id column is uuid rather than text, as a host that owns its
-// schema may declare them (docs/DATABASE.md, "Adopting an existing database").
-// It is built the way such a host gets there: the baseline with uuid ids, the
-// runtime's indexes, then Migrate, which adopts it and adds what the host's
-// schema lacks with uuid ids to match.
+// schema may declare them (docs/DATABASE.md, "Comparing a database with the
+// schema files"). migrateUUIDSchema builds it from the runtime's own schema files.
 //
 // SQL that works on text ids can fail on uuid ones: a comparison of an id with a
 // string literal, a bound id cast to text, an id mixed with text in a UNION or a
@@ -129,10 +127,7 @@ func execSeriesInSlicesPG(t testing.TB, db Executor, sql string, n int, args ...
 func newPostgresUUIDDB(t *testing.T) *testDB {
 	t.Helper()
 	db := newBarePostgres(t)
-	installUUIDHostSchema(t, db)
-	if err := Migrate(db); err != nil {
-		t.Fatalf("migrate the uuid schema: %v", err)
-	}
+	migrateUUIDSchema(t, db)
 	return db
 }
 
