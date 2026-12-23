@@ -9,8 +9,9 @@
     launchctl load   ~/Library/LaunchAgents/com.mrz1836.flywheel.plist   # start
     launchctl unload ~/Library/LaunchAgents/com.mrz1836.flywheel.plist   # stop (drains cleanly)
 
-  `flywheel serve` traps SIGTERM (launchctl's stop signal) and drains in-flight
-  jobs within ExitTimeOut before exit. KeepAlive restarts it on crash.
+  `flywheel serve` traps SIGTERM (launchctl's stop signal), waits up to its
+  drain-timeout for running jobs, then kills their commands and exits, all within
+  ExitTimeOut. KeepAlive restarts it on crash.
 -->
 <plist version="1.0">
 <dict>
@@ -23,6 +24,9 @@
         <string>serve</string>
         <string>--config</string>
         <string>/Users/USERNAME/.config/flywheel/flywheel.yaml</string>
+        <!-- Keep this more than 10 seconds below ExitTimeOut. -->
+        <string>--drain-timeout</string>
+        <string>15s</string>
     </array>
 
     <key>RunAtLoad</key>
@@ -48,7 +52,9 @@
     <key>StandardErrorPath</key>
     <string>/Users/USERNAME/.local/state/flywheel/flywheel.err.log</string>
 
-    <!-- Give in-flight jobs time to drain on `launchctl unload` before SIGKILL. -->
+    <!-- When launchd SIGKILLs serve. That does not reach a running command, which
+         would then overlap its own retry, so serve must have stopped by itself
+         first: raise this with the drain-timeout above. -->
     <key>ExitTimeOut</key>
     <integer>30</integer>
 </dict>

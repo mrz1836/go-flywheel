@@ -151,6 +151,13 @@ type RuntimeConfig struct {
 	// and sorts the ready jobs of all of them; one runner on SQLite, which has
 	// one writer, so more runners add claims and no throughput.
 	RunnerPerQueue *bool `yaml:"runner_per_queue"`
+	// DrainTimeout bounds how long a stopping `serve` waits for the jobs still
+	// running. When it passes they are cancelled, which kills their commands, and
+	// serve exits within cancelGrace. Unset (zero) waits for them however long they
+	// take. Under a supervisor that kills a slow stop, keep it more than cancelGrace
+	// below that supervisor's own limit: the kill does not reach a running command.
+	// `serve --drain-timeout` overrides it.
+	DrainTimeout Duration `yaml:"drain_timeout"`
 	// EnvAllowlist names the host environment variables exec jobs inherit. Nil
 	// uses the ExecWorker default (PATH, HOME, SHELL, LANG, TMPDIR).
 	EnvAllowlist []string `yaml:"env_allowlist"`
@@ -406,6 +413,9 @@ func validateConfig(cfg *Config) error {
 	}
 	if cfg.Runtime.DefaultTimeout < 0 {
 		return fmt.Errorf("config: runtime.default_timeout (%s) must not be negative; leave it unset for none", cfg.Runtime.DefaultTimeout.Std())
+	}
+	if cfg.Runtime.DrainTimeout < 0 {
+		return fmt.Errorf("config: runtime.drain_timeout (%s) must not be negative; leave it unset to wait for running jobs", cfg.Runtime.DrainTimeout.Std())
 	}
 	seen := map[string]bool{}
 	for i := range cfg.Schedules {

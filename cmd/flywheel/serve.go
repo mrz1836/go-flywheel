@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -17,10 +18,11 @@ import (
 // migrates the schema, disables the schedules the config no longer names, and
 // runs the runners and the scheduler — which applies the config's schedules on start and
 // re-creates any that go missing — until SIGINT/SIGTERM, draining in-flight work
-// on the way out. Its role (runtime.role, or --role) runs the runners alone or
+// on the way out, for at most runtime.drain_timeout, or --drain-timeout, or until
+// a second signal. Its role (runtime.role, or --role) runs the runners alone or
 // the scheduler alone instead.
 func newServeCmd(configPath *string) *cobra.Command {
-	var role string
+	var role, drainTimeout string
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Run the job runtime (runners + scheduler) until interrupted",
@@ -28,12 +30,25 @@ func newServeCmd(configPath *string) *cobra.Command {
 			"which fires the schedules and runs the lease sweep and the maintenance.\n\n" +
 			"Schedulers on one database elect a leader that does their work, so several serve processes are " +
 			"safe. --role (or runtime.role) separates the load: runner runs only the runners, scheduler only " +
-			"the scheduler, all (the default) both.",
+			"the scheduler, all (the default) both.\n\n" +
+			"SIGINT or SIGTERM stops it: no new job starts, and it waits for the running ones, for at most " +
+			"--drain-timeout (or runtime.drain_timeout). When that passes, or on a second signal, it cancels " +
+			"them, which kills their commands, and exits.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if role != "" {
 				if err := validateRole("--role", role); err != nil {
 					return err
+				}
+			}
+			var drain time.Duration
+			if drainTimeout != "" {
+				var err error
+				if drain, err = parseHumanDuration(drainTimeout); err != nil {
+					return fmt.Errorf("invalid --drain-timeout %q: %w", drainTimeout, err)
+				}
+				if drain < 0 {
+					return fmt.Errorf("invalid --drain-timeout %q: must not be negative", drainTimeout)
 				}
 			}
 			cfg, db, err := loadAndOpen(*configPath)
@@ -44,18 +59,32 @@ func newServeCmd(configPath *string) *cobra.Command {
 			if role != "" {
 				cfg.Runtime.Role = role
 			}
+			if drainTimeout != "" {
+				cfg.Runtime.DrainTimeout = Duration(drain)
+			}
 			return runServe(cmd.Context(), cfg, db.ex, db.driver)
 		},
 	}
 	cmd.Flags().StringVar(&role, "role", "",
 		"what to run: all (the runners and the scheduler), runner, or scheduler; overrides runtime.role")
+	cmd.Flags().StringVar(&drainTimeout, "drain-timeout", "",
+		"how long a stop waits for running jobs before it cancels them (e.g. 15s; 0s waits without limit); overrides runtime.drain_timeout")
 	return cmd
 }
 
-// runServe builds the Node, migrates, disables the schedules the config no longer
-// names, and runs the Node until ctx is cancelled. It is the testable core of the
-// serve command, taking an already-open db so its build, migrate, and
-// orphan-disable error branches can be exercised with an injected executor.
+// runServe is serve stopped by this process's SIGINT and SIGTERM.
+func runServe(ctx context.Context, cfg *Config, db flywheel.Executor, driver flywheel.Driver) error {
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	return serve(ctx, signals, cfg, db, driver)
+}
+
+// serve builds the Node, migrates, disables the schedules the config no longer
+// names, and runs the Node until ctx is cancelled or a signal arrives. It is the
+// testable core of the serve command, taking an already-open db so its build,
+// migrate, and orphan-disable error branches can be exercised with an injected
+// executor.
 //
 // Every role migrates. Only a role that runs the scheduler disables the
 // schedules the config no longer names: the schedules are the scheduler's, and
@@ -65,13 +94,17 @@ func newServeCmd(configPath *string) *cobra.Command {
 // the declared schedules included — and it does no I/O: a config serve refuses
 // leaves the database exactly as it was, with no DDL run and no row disabled.
 // The Node's scheduler applies the declared schedules itself when it starts.
-func runServe(ctx context.Context, cfg *Config, db flywheel.Executor, driver flywheel.Driver) error {
+func serve(
+	ctx context.Context, signals <-chan os.Signal, cfg *Config, db flywheel.Executor, driver flywheel.Driver,
+) error {
 	logger := newLogger(cfg)
+	work, cancelWork := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelWork()
 	statsRollup, rollupOff := cfg.Runtime.effectiveStatsRollup()
 	if rollupOff != "" {
 		logger.Warn("flywheel serve: stats rollup disabled", "reason", rollupOff)
 	}
-	node, err := newServeNode(cfg, db, driver, logger, statsRollup)
+	node, err := newServeNode(cfg, db, driver, logger, statsRollup, cancelWith(work))
 	if err != nil {
 		return err
 	}
@@ -84,8 +117,6 @@ func runServe(ctx context.Context, cfg *Config, db flywheel.Executor, driver fly
 		}
 	}
 
-	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	logger.Info("flywheel serve: started",
 		"version", resolveVersion(),
 		"role", cfg.Runtime.Role,
@@ -94,11 +125,12 @@ func runServe(ctx context.Context, cfg *Config, db flywheel.Executor, driver fly
 		"runners", cfg.Runtime.describeRunners(dialectOfExecutor(db)),
 		"concurrency", cfg.Runtime.Concurrency,
 		"schedules", len(cfg.Schedules),
+		"drain_timeout", cfg.Runtime.DrainTimeout.Std().String(),
 		"retention", cfg.Runtime.Retention.Std().String(),
 		"stats_rollup", statsRollup.String(),
 		"schedule_reconcile", cfg.Runtime.scheduleReconcileInterval().String(),
 		"metrics_addr", cfg.Runtime.MetricsAddr)
-	return node.Run(sigCtx)
+	return runUntilStopped(ctx, signals, node, cfg.Runtime.DrainTimeout.Std(), cancelWork, logger)
 }
 
 // validateServeConfig reports whether serve would accept cfg, by building the
@@ -116,9 +148,10 @@ func validateServeConfig(cfg *Config, db flywheel.Executor, driver flywheel.Driv
 // Construction is where an invalid combination of settings — or a malformed
 // schedule — is refused, so it is separate from runServe's migrate and run to
 // be checked on its own, and doctor builds it too, to refuse what serve would.
-// It does no I/O.
+// middleware wraps every attempt its runners make. It does no I/O.
 func newServeNode(
 	cfg *Config, db flywheel.Executor, driver flywheel.Driver, logger *slog.Logger, statsRollup time.Duration,
+	middleware ...flywheel.Middleware,
 ) (*flywheel.Node, error) {
 	// Wire telemetry by default: a process-lifetime metrics recorder behind a
 	// fan-out observer (structured debug logs + counters), so every consumer
@@ -143,8 +176,12 @@ func newServeNode(
 			return nil, err
 		}
 	}
+	runners := serveRunnerConfigs(cfg, db, driver, logger, obs)
+	for i := range runners {
+		runners[i].Middleware = middleware
+	}
 	return flywheel.NewNode(flywheel.NodeConfig{
-		Runners:   serveRunnerConfigs(cfg, db, driver, logger, obs),
+		Runners:   runners,
 		Scheduler: scheduler,
 		Health:    health,
 		Logger:    logger,

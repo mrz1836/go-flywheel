@@ -403,6 +403,34 @@ first time a running job crosses its kind's slow line. Without the rollup,
 `flywheel stats` reads raw runs and refuses windows longer than 7 days.
 `flywheel doctor` reports how far the rollup trails now.
 
+## Stopping `serve`
+
+On the first SIGINT or SIGTERM (Ctrl+C, or a supervisor's stop) `serve` starts no
+new job and waits for the running ones, logging that it does. Ctrl+C doesn't
+reach a running command, which has a process group of its own. The wait ends in
+one of three ways:
+
+- the jobs finish;
+- `runtime.drain_timeout` (or `serve --drain-timeout`, which overrides it) passes;
+- a second SIGINT or SIGTERM arrives.
+
+In the last two `serve` cancels the jobs still running, which kills their
+commands, records each as a failed attempt that retries on its usual backoff, and
+exits, within ten seconds at most:
+
+```yaml
+runtime:
+  drain_timeout: 15s             # unset = wait for the running jobs, however long
+```
+
+Under a supervisor that kills a slow stop, always set it, and keep it more than
+ten seconds below the supervisor's limit (launchd's `ExitTimeOut`, systemd's
+`TimeoutStopSec`, a container's stop grace period). **A `serve` that is itself
+killed with SIGKILL, or crashes, can leave its commands running**, and once their
+leases expire their retries run beside them. launchd does not clean them up;
+systemd does with its default `KillMode=control-group`, as does a container that
+stops with `serve`.
+
 ## Run as a background daemon (macOS, launchd)
 
 A per-user LaunchAgent template lives in [`dist/com.mrz1836.flywheel.plist`](dist/com.mrz1836.flywheel.plist):
@@ -413,8 +441,9 @@ cp dist/com.mrz1836.flywheel.plist ~/Library/LaunchAgents/
 launchctl load ~/Library/LaunchAgents/com.mrz1836.flywheel.plist
 ```
 
-`serve` traps SIGTERM (launchctl's stop signal) and drains within `ExitTimeOut`;
-`KeepAlive` restarts it on crash.
+`serve` traps SIGTERM (launchctl's stop signal). The template gives it
+`--drain-timeout 15s` and an `ExitTimeOut` of 30 seconds, so it has stopped by
+itself before launchd kills it; `KeepAlive` restarts it on crash.
 
 ## SQLite hardening
 

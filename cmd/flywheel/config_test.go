@@ -135,6 +135,7 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		"bad duration":              "runtime:\n  lease: not-a-duration\n",
 		"overflowing duration":      "runtime:\n  retention: 200000d\n",
 		"negative retention":        "runtime:\n  retention: -14d\n",
+		"negative drain timeout":    "runtime:\n  drain_timeout: -1s\n",
 		"negative default timeout":  "runtime:\n  default_timeout: -1s\n",
 		"timeout over the default":  "runtime:\n  default_timeout: 1m\nschedules:\n  - {slug: s, every: 1h, worker: http, http: {url: \"https://x.test\", timeout_seconds: 61}}\n",
 		"negative every":            "schedules:\n  - {slug: s, cron: \"* * * * *\", every: -5m, worker: exec, exec: {command: x}}\n",
