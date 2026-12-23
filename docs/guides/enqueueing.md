@@ -7,9 +7,36 @@ outcome. The [enqueue cookbook](../COOKBOOK.md) has the recipes for deduplicatio
 
 ## Contents
 
+- [Insert options](#insert-options)
 - [Tags, metadata, and who enqueued a job](#tags-metadata-and-who-enqueued-a-job)
 - [Bulk enqueue and the follow-up ceiling](#bulk-enqueue-and-the-follow-up-ceiling)
 - [Waiting on a job](#waiting-on-a-job)
+
+<br>
+
+## Insert options
+
+`Insert` takes typed args and reads the job's kind from their `Kind() string` method. `Enqueue` takes the kind
+and pre-marshaled JSON, for a producer that does not import the worker's types. Both return the job's id and
+take an `InsertOpts`:
+
+| Field | What it sets | When left zero |
+|---|---|---|
+| `Queue` | the queue the job lands on | `default` |
+| `Priority` | the claim order; the lowest number is claimed first | 100 |
+| `MaxAttempts` | how many attempts the job gets | 25 |
+| `Timeout` | how long one attempt may run ([order of precedence](workers-and-concurrency.md#what-an-error-does-to-a-job)) | the worker's `Timeouter`, then the runner's `DefaultTimeout` |
+| `ScheduleAt` | when the job becomes claimable | at once |
+| `UniqueKey`, `UniqueActiveKey` | deduplication ([cookbook](../COOKBOOK.md)) | none |
+| `Parent` | the job this one is a child of ([batches](batches-and-barriers.md)) | none |
+| `ExecutorClass` | which pool may claim it ([executors](executors-and-middleware.md#running-one-registry-across-two-executors)) | any pool |
+| `Exec` | your transaction or pool to write through ([database layers](../DATABASE.md#enqueueing-in-your-transaction)) | the Client's database |
+| `RequestID` | the request id stored on the job | the context's |
+| `Tags`, `Metadata` | labels and context stored with the job, below | none |
+
+On a Client built with `ClientOpts.Registry`, a zero `Queue`, `Priority`, `MaxAttempts`, `Timeout`,
+`ExecutorClass` or `Tags` takes the kind's own defaults first: see
+[Worker defaults](deploys-and-kinds.md#worker-defaults).
 
 <br>
 
@@ -18,8 +45,9 @@ outcome. The [enqueue cookbook](../COOKBOOK.md) has the recipes for deduplicatio
 **A job carries tags and metadata from the producer that enqueued it.** Set them on `InsertOpts`, or on
 a `FollowUp` a worker returns:
 
+<!-- snippet:insert-tags -->
 ```go
-_, err := flywheel.Insert(ctx, client, Invoice{ID: id}, flywheel.InsertOpts{
+id, err := flywheel.Insert(ctx, client, Invoice{ID: invoiceID}, flywheel.InsertOpts{
     Tags:     []string{"billing", "eu"},
     Metadata: map[string]any{"tenant": tenantID},
 })
@@ -39,6 +67,7 @@ _, err := flywheel.Insert(ctx, client, Invoice{ID: id}, flywheel.InsertOpts{
 **One hook stamps every insert.** Passing the same metadata at every call site misses the jobs no call
 site creates: follow-ups, periodic fires, barrier continuations. An `InsertHook` on the Client covers them:
 
+<!-- snippet:insert-hook -->
 ```go
 client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{
     InsertHook: func(ctx context.Context, in flywheel.InsertInfo) map[string]any {
@@ -49,16 +78,17 @@ client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{
 ```
 
 It is called once per row, before the row is built, with an `InsertInfo`: the kind, the queue the job
-lands on, the `InsertSource`, the job that spawned the insert, the parent, and the periodic schedule.
+lands on, the `InsertSource`, and, where they apply, the job that spawned the insert, the parent, and the
+periodic schedule.
 
 | Insert | `InsertSource` |
 |---|---|
 | `Insert`, `Enqueue`, `InsertMany`, `InsertManyTyped` through the Client | `client` |
-| A Scheduler's periodic fire, with `SchedulerConfig.Client` | `periodic` |
+| A Scheduler's periodic fire, through `SchedulerConfig.Client`, and a `TriggerPeriodic` through its Client | `periodic` |
 | A worker's `Result.FollowUps`, with `RunnerConfig.Client` | `follow_up`, spawned by the finishing job |
-| A barrier continuation a finalize fires, with `RunnerConfig.Client` | `barrier`, spawned by the finishing child |
+| A barrier continuation a finalize fires, with `RunnerConfig.Client` | `barrier`, spawned by the finishing child, or by the declaring job when no child was left to wait for |
 | A barrier continuation the lease sweep fires, with `SchedulerConfig.Client` | `barrier`, spawned by the last child it discarded |
-| A continuation `CancelJob` or `CancelByParent` fires, even from inside a worker | no hook: a control holds no Client |
+| A continuation a control fires (`CancelJob`, `CancelByParent`, `BulkJobs`, `RestoreJob`), even from inside a worker | no hook: a control holds no Client |
 
 The Runner and the Scheduler carry the Client on the context they pass to `Driver.Finalize` and
 `Driver.Sweep`, never on a worker's, so a `Driver` that wraps a built-in one must pass that context
@@ -83,9 +113,10 @@ or hook can set. `traceparent` and `tracestate` (`MetadataKeyTraceParent`, `Meta
 W3C trace context: a host sets them, usually through a hook, and the runtime copies them forward. A
 worker's follow-ups and the barrier continuation its children fire inherit the finishing job's pair, as
 they inherit its request id, unless the follow-up's own metadata or the Runner's hook sets either key. A
-periodic fire, a continuation the lease sweep or a control fires, and a retry inherit nothing. An inherited
-pair counts toward the 8 KiB limit but never fails a finalize: a follow-up it would push over the limit is
-inserted without it.
+periodic fire and a continuation the lease sweep or a control fires inherit nothing, and a retry keeps the
+metadata its job was inserted with. An inherited value is at most 512 bytes; a longer one is not inherited.
+An inherited pair counts toward the 8 KiB limit but never fails a finalize: a follow-up it would push over the
+limit is inserted without it.
 
 **Keep the hook small and quick.** It may run inside the transaction of a finalize or a sweep batch, so
 it must not block. It cannot refuse an insert, but its keys count toward the 8 KiB limit: a result that
@@ -98,10 +129,10 @@ recipe.
 
 ## Bulk enqueue and the follow-up ceiling
 
-Enqueuing one job is one `Insert`/`Enqueue` call and one row. Enqueuing many that way is one round trip
-per job — a 100k fan-out is 100k statements. `InsertMany` writes them in bounded, dialect-aware chunks
-instead: one multi-row `INSERT` per chunk, so the round trips drop by the chunk factor.
+Enqueuing many jobs with `Insert` or `Enqueue` is one statement per job, so a fan-out of 100,000 is 100,000
+statements. `InsertMany` writes them in bounded chunks instead, one multi-row `INSERT` per chunk.
 
+<!-- snippet:insert-many -->
 ```go
 items := make([]flywheel.BatchItem, len(subjects))
 for i, subject := range subjects {
@@ -118,26 +149,29 @@ for i, subject := range subjects {
 
 res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{})
 // res.Inserted + res.Skipped == len(items).
-// res.IDs stays aligned to the input — empty at any row a unique-key collision skipped.
+// res.IDs is aligned with the input: empty at a row a unique-key collision skipped.
 // res.ExistingIDs is aligned too: at a skipped row, the id of the job holding its key.
 ```
 
-Everything `Enqueue` guarantees for one row holds per row here: the same defaults, the same
-`unique_key`/`unique_active_key` idempotency, the same `ErrAlreadyEnqueued` meaning — a collision is a
-per-row skip, never a failed batch. `res.Skipped` counts the collisions and `res.ExistingIDs` names the
-job holding each skipped row's key (an earlier job, or a sibling earlier in the batch), at the cost of
-one read per chunk that skipped a row. Set `BatchOpts.SkipDuplicates` to drop collisions silently
-instead, which skips that read. `InsertManyTyped[A]` is the generic form: it reads each job's kind from
-the args value, exactly as `Insert` does.
+Everything `Enqueue` guarantees for one row holds per row here: the same defaults, the same unique keys, the
+same tags and metadata rules, the same `InsertHook`. A collision skips its row and never fails the batch.
+`res.Skipped` counts the collisions and `res.ExistingIDs` names the job holding each skipped row's key (an
+earlier job, or a sibling earlier in the batch), at the cost of one read per chunk that skipped a row.
+`BatchOpts.SkipDuplicates` drops collisions without reporting them: `Skipped` stays zero, `ExistingIDs` stays
+empty, and that read is not made. `InsertManyTyped[A]` is the generic form: it reads each job's kind from the
+args value, as `Insert` does, and applies one `InsertOpts` to every row.
 
-**The outbox guarantee carries over.** Hand the batch your transaction and every chunk writes on it —
-the batch opens none of its own, so the rows land with your domain writes or not at all:
+**A batch can join your transaction.** Set `BatchOpts.Exec` to it and every chunk writes on it, so the rows
+land with your own writes or not at all. The batch opens no transaction of its own, and an item that sets
+`InsertOpts.Exec` is refused:
 
+<!-- snippet:insert-many-tx -->
 ```go
-res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Exec: pgxexec.Wrap(tx)}) // or flywheel.WrapSQL(tx)
+// tx is your transaction, wrapped: pgxexec.Wrap(tx) or flywheel.WrapSQL(tx).
+res, err := flywheel.InsertMany(ctx, client, items, flywheel.BatchOpts{Exec: tx})
 ```
 
-Leave both unset, or hand it a pool (`pgxexec.Wrap(pool)`, `flywheel.WrapSQL(db)`), and each chunk commits
+Leave `Exec` unset, or hand it a pool (`pgxexec.Wrap(pool)`, `flywheel.WrapSQL(db)`), and each chunk commits
 in a transaction of its own, so a mid-batch failure leaves the earlier chunks committed and the returned
 error names the failing chunk. Each chunk is one `INSERT … ON CONFLICT DO NOTHING RETURNING id`, whose
 returned ids are the rows that landed. [`DATABASE.md`](../DATABASE.md) has what each option opens.
@@ -151,21 +185,23 @@ a request above the dialect maximum is clamped down, not rejected.
 | SQLite | 32,766 | 1,365 | **500** |
 
 **The follow-up fan-out is bounded the same way.** A worker's `Result.FollowUps` is enqueued inside the
-finalize transaction, so an unbounded fan-out is an unbounded, lock-holding transaction. The children
-are inserted in chunks, and the total is capped: a fan-out past the limit enqueues nothing and
-discards the job with `ErrFollowUpLimit` rather than silently truncating (`CompleteTx` returns it to the
-worker as an ordinary error instead). The bounds are `DriverOpts.FollowUpChunkSize`
-(default 500) and `DriverOpts.FollowUpLimit` (default 10,000) — a fan-out that large is a signal to
-spawn a coordinator job rather than return N children from one attempt.
+finalize transaction, which holds the job's row lock, so its size is capped. The children are inserted in
+chunks of `DriverOpts.FollowUpChunkSize` (500 by default), and at most `DriverOpts.FollowUpLimit` (10,000 by
+default) are allowed. A larger fan-out enqueues nothing and discards the job with `ErrFollowUpLimit`;
+`CompleteTx` returns that error to the worker instead. For more children than that, have the worker enqueue
+them with `InsertMany`, or spawn coordinator jobs that each return a part. Keep `FollowUpChunkSize`
+within the rows per statement above: it is not clamped, and a chunk over the database's bind limit fails the
+finalize.
 
 <br>
 
 ## Waiting on a job
 
-**Enqueue returns at once; `WaitForJob` is how a caller that needs the outcome gets it.** An operator
-command that should not report success until the job ran, a deploy script waiting on a backfill, a
-request that joins a rebuild already in flight — each enqueues (or joins), then waits:
+**An enqueue returns at once; `WaitForJob` blocks until the job finishes.** Use it where a caller needs the
+outcome: an operator command that reports success only once the job ran, a deploy script waiting on a
+backfill, or a request that joins a rebuild already in flight:
 
+<!-- snippet:wait-for-job -->
 ```go
 id, err := flywheel.Insert(ctx, client, RebuildCache{RepoID: repoID}, flywheel.InsertOpts{
     UniqueActiveKey: "rebuild:" + repoID,
@@ -189,17 +225,17 @@ run, _, err := flywheel.LatestRun(ctx, db, id) // the final attempt: Outcome, Er
 
 - **It polls, cheaply.** The first read is immediate; later reads back off from 500 ms to a 5 s ceiling,
   each one primary-key read. `WaitForJobWithOptions` takes a `WaitOpts` to change the cadence.
-- **`WaitOpts.States` ends the wait early** on a live state — `StateRunning`, to return once a runner has
+- **`WaitOpts.States` ends the wait early** on a live state, such as `StateRunning` to return once a runner has
   claimed the job. A terminal state always ends it.
 - **`ctx` is the only bound.** When it ends first, the call returns the last view it read and an error
   wrapping `ctx.Err()` that names the state the job was still in. Without a deadline, a paused job is
   waited on forever.
 - **A job that is gone returns `ErrJobNotFound` at once**, rather than being polled until the deadline.
   A job enqueued on your transaction (`InsertOpts.Exec`) is invisible until it commits, so wait after the
-  commit — and wait on the primary, not a replica: a lagging replica reads a job enqueued or named a
+  commit. Wait on the primary, not a replica: a lagging replica reads a job enqueued or named a
   moment ago as missing.
-- **`LatestRun`** reads a job's newest attempt — once the job succeeded, the attempt that did, with the
-  worker's `Result.Output`.
+- **`LatestRun`** reads a job's newest attempt. Once the job has succeeded, that is the attempt that did, with
+  the worker's `Result.Output`.
 
 Callers that enqueue-or-join the same `UniqueActiveKey` while a job holds it resolve to that job and see
 its outcome, so the work runs once for all of them. The [cookbook](../COOKBOOK.md) has the full recipe,
