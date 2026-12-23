@@ -5,7 +5,7 @@ fixture: 1000000 runs over 30 days across 20 kinds, plus one hour of 100000 runs
 job_runs: 273.1 MB total, 81.2 MB of indexes; job_run_finishes: 100.4 MB; jobs: 337.9 MB total
 job_stats_hourly: 58243 rows, 65.2 MB, rolled up from scratch in 23.305s (719 hours)
 
-Every statement was captured from the flywheel read API named above it through a recording GORM
+Every statement was captured from the flywheel read API named above it through a recording database
 logger and explained verbatim with EXPLAIN (ANALYZE, BUFFERS), after VACUUM (ANALYZE). The clock is
 fixed at the end of the seeded range: the rollups cover every closed hour, and the hour in
 progress is read raw. Latency is the wall time of the whole API call — every statement plus the

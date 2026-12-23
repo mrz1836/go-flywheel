@@ -6,7 +6,7 @@ job_runs: 394.3 MB total, 143.4 MB of indexes; job_run_finishes: 156.7 MB; jobs:
 job_stats_hourly: 58245 rows, 67.1 MB, rolled up from scratch in 18.603s (719 hours)
 job_error_groups_hourly: 40271 rows, 15.0 MB; job_queue_samples: 129600 rows, 17.9 MB
 
-Every statement was captured from the flywheel read API named above it through a recording GORM
+Every statement was captured from the flywheel read API named above it through a recording database
 logger and explained verbatim with EXPLAIN (ANALYZE, BUFFERS), after VACUUM (ANALYZE); the seed is
 analyzed before the rollup too, so the rollup plans with statistics. The clock is
 fixed at the end of the seeded range: the rollups cover every closed hour, and the hour in

@@ -1,7 +1,8 @@
 Excerpt of `explain -query stats -jobs 1000000` (loadtest/cmd/explain), once with the code before the change
 and once after: each side's fixture, its latency table, and every statement and plan of the maintenance
 reads. A statement longer than 300 characters, and a plan line longer than 1,000 (each an IN list of 1,000
-ids), is cut, with its length noted; every other line is as the tool wrote it. The full output reproduces
+ids), is cut, with its length noted; every other line is as the tool wrote it, but for the wording of each
+side's note on the capture. The full output reproduces
 with the command in docs/BENCHMARKS.md.
 
 
@@ -15,7 +16,7 @@ job_stats_hourly: 58245 rows, 67.1 MB, rolled up from scratch in 10.816s (719 ho
 job_error_groups_hourly: 40271 rows, 15.0 MB; job_queue_samples: 129600 rows, 17.9 MB
 
 Every statement was captured from the flywheel read API named above it where it left for the
-database, on the handle's connection pool (those GORM builds and those the runtime runs as plain
+database, on the handle's connection pool (those a query builder builds and those the runtime runs as plain
 SQL alike), with its bound values interpolated by the dialector, and explained verbatim with
 EXPLAIN (ANALYZE, BUFFERS), after VACUUM (ANALYZE); the seed is
 analyzed before the rollup too, so the rollup plans with statistics. The clock is
@@ -544,7 +545,7 @@ job_stats_hourly: 58245 rows, 67.1 MB, rolled up from scratch in 10.325s (719 ho
 job_error_groups_hourly: 40271 rows, 15.0 MB; job_queue_samples: 129600 rows, 17.9 MB
 
 Every statement was captured from the flywheel read API named above it where it left for the
-database, on the handle's connection pool (those GORM builds and those the runtime runs as plain
+database, on the handle's connection pool (those a query builder builds and those the runtime runs as plain
 SQL alike), with its bound values interpolated by the dialector, and explained verbatim with
 EXPLAIN (ANALYZE, BUFFERS), after VACUUM (ANALYZE); the seed is
 analyzed before the rollup too, so the rollup plans with statistics. The clock is

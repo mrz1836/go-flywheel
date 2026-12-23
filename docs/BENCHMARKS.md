@@ -1164,7 +1164,7 @@ numbers with each other, not with the table. Reports of the first pair:
   of `jobs` each (105 buffers against 26); the time saved is the columns not transferred or decoded. A
   job retried `n` times returned `n` runs with their outputs, and returns one.
 
-**The reads as plain SQL, measured.** When the run and stats reads moved off GORM
+**The reads as plain SQL, measured.** When the run and stats reads moved to plain SQL
 ([The run and stats reads as plain SQL](#the-run-and-stats-reads-as-plain-sql)), this characterization ran again,
 once before that change and once after, on an Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3, with PostgreSQL
 17.12 installed on the machine itself (Homebrew) rather than in Docker, and Go 1.27.5. The report,
@@ -1251,12 +1251,12 @@ where the HOT ratios above come from.
 
 `QueryJobs` and `CountJobs` read `jobs` by any filter, and `ExplorerIndexSet` holds four indexes a host may
 add for their common shapes. The reads were measured on **Apple M1 Max, 10 cores, 32 GB, macOS 15.8.3,
-PostgreSQL 17.12** (Homebrew) on the same machine, Go 1.27.5, with the reads as plain SQL
-([The job reads as plain SQL](#the-job-reads-as-plain-sql) compares them with the GORM reads before them); the
-plans and each call's spread are in [`benchmarks/explorer-plans-1m.txt`](benchmarks/explorer-plans-1m.txt).
-The write costs were measured on macOS 15.7, PostgreSQL 17.10 in the `postgres:17-alpine` container on the
-same machine (`shared_buffers` 128MB, `max_wal_size` 1GB, `work_mem` 4MB), Go 1.27.2; a read's statement does
-not change what a write costs, so they were not re-run.
+PostgreSQL 17.12** (Homebrew) on the same machine, Go 1.27.5, with the reads as plain SQL ([The job reads as
+plain SQL](#the-job-reads-as-plain-sql) compares them with the reads before the SQL rewrite); the plans and
+each call's spread are in [`benchmarks/explorer-plans-1m.txt`](benchmarks/explorer-plans-1m.txt). The write
+costs were measured on macOS 15.7, PostgreSQL 17.10 in the `postgres:17-alpine` container on the same machine
+(`shared_buffers` 128MB, `max_wal_size` 1GB, `work_mem` 4MB), Go 1.27.2; a read's statement does not change
+what a write costs, so they were not re-run.
 
 ### Reads at 1,000,000 jobs
 
@@ -2192,12 +2192,12 @@ go run -tags=loadtest ./loadtest/cmd/explain -dsn "$FLYWHEEL_LOADTEST_DATABASE_U
 ## The claim and finalize path as plain SQL
 
 The statements a runner sends for each job — the claim, the run stub, lease renewals and progress, the
-finalize's own statements, the heartbeat's state read, the queue-state read and `RunUntilIdle`'s pending
-count — moved from GORM's builder to plain SQL on the executor
-([What a runner runs](DATABASE.md#what-a-runner-runs)). The statements are the same, apart from GORM's
-default transaction around a single write, so the measurable difference is what building them cost:
-**allocations per job fell by about 42 % and bytes per job by about 64 % on PostgreSQL, the run stub and a
-lease renewal got 32–46 % faster per call, and drain throughput, which the database bounds, did not drop.**
+finalize's own statements, the heartbeat's state read, the queue-state read and `RunUntilIdle`'s pending count
+— moved from a query builder to plain SQL on the executor ([What a runner
+runs](DATABASE.md#what-a-runner-runs)). The statements are the same, apart from the builder's default
+transaction around a single write, so the measurable difference is what building them cost: **allocations per
+job fell by about 42 % and bytes per job by about 64 % on PostgreSQL, the run stub and a lease renewal got
+32–46 % faster per call, and drain throughput, which the database bounds, did not drop.**
 
 **Statements per call,** pinned by `TestHotPathStatementCounts` on both dialects, transactions included:
 
@@ -2210,15 +2210,15 @@ lease renewal got 32–46 % faster per call, and drain throughput, which the dat
 | Finalize, success | 5 → 5 | 6 → 6 |
 | State read after a lost claim, queue-state read, pending count | 1 → 1 each | 1 → 1 each |
 
-The three statements were GORM's default transaction: a `BEGIN` and a `COMMIT` around one `INSERT` or
+The three statements were the builder's default transaction: a `BEGIN` and a `COMMIT` around one `INSERT` or
 `UPDATE`. A job that finishes within one heartbeat now costs 6 statements on PostgreSQL where it cost 8, plus
 its share of a claim, and 7 on SQLite where it cost 9, plus its share of a 4-statement claim; each renewal and
-each progress write costs 1 where it cost 3. A host whose GORM handle sets `SkipDefaultTransaction`, as the
-load harness does, already sent one.
+each progress write costs 1 where it cost 3. A host that had turned that off (`SkipDefaultTransaction`), as the
+load harness had, already sent one.
 
 **Per call.** `BenchmarkHotPathCalls`, a claim of 32 jobs, a run stub, a renewal and a finalize, each on rows
 seeded before the timer, 1,000 calls per sample, six samples per side, through `benchstat` (medians; `~` is no
-significant difference). Its database is a plain GORM handle, so the before column pays the default
+significant difference). The before column's handle kept the builder's defaults, so it pays the default
 transaction:
 
 | SQLite (file, WAL, `_txlock=immediate`) | Time before → after | Bytes before → after | Allocations before → after |
@@ -2238,7 +2238,7 @@ transaction:
 The PostgreSQL claim's samples fall in two groups on both sides, 1.1–1.2 ms and 2.5–3.7 ms, by the state of
 a schema seeded with 32,000 jobs moments earlier, so its time difference is not resolvable here; its
 allocations are exact. The SQLite claim of 32 takes about 6.5 ms over 32,000 jobs because it reads the whole
-table: it binds its three states as values, as GORM bound them, and SQLite uses a partial index only when a
+table: it binds its three states as values, as it did before, and SQLite uses a partial index only when a
 query's `WHERE` spells the index's own condition, `jobs_ready`'s `state IN ('available', 'retryable',
 'scheduled')`. This change keeps the statement as it was; writing the states as literals, as the PostgreSQL
 claim does, is a change of its own.
@@ -2308,9 +2308,10 @@ PostgreSQL, a 100,000-job drain with log capture allocates 28 % less with the sa
 slower.**
 
 **Statements per call** are unchanged, with one exception. `TestSweepAndChildrenStatementCounts` pins them on
-both dialects, transactions included: a sweep batch, a finalize's follow-ups and each barrier check, an acquire,
-a release, a hold sweep and a flush send what they sent before. `Driver.InsertChild` on a pool sent GORM's
-default transaction around its one insert, `BEGIN`, `INSERT`, `COMMIT`, and now sends the `INSERT` alone.
+both dialects, transactions included: a sweep batch, a finalize's follow-ups and each barrier check, an
+acquire, a release, a hold sweep and a flush send what they sent before. `Driver.InsertChild` on a pool sent
+the builder's default transaction around its one insert, `BEGIN`, `INSERT`, `COMMIT`, and now sends the
+`INSERT` alone.
 
 **Per call.** `BenchmarkSweepAndChildrenCalls` times a sweep that reclaims 100 expired leases and crashes their
 stubs, a finalize with 10 follow-ups, a child's finalize that fires its parent's barrier, a flush of 100 log
@@ -2337,9 +2338,9 @@ limiter's 2,000), six samples per side, through `benchstat` (medians; `~` is no 
 The limiter's row is its resource without an override; the one with an override measured the same (716.6 →
 698.2 µs, 527 → 204 allocations). The follow-ups were already one shared multi-row insert on the executor, so
 that finalize barely moves; the barrier's gate, locked read, count and clear, and every limiter statement,
-were built by GORM before. The PostgreSQL sweep runs on a schema the benchmark analyzes after seeding it: a
-freshly written table has no statistics until autovacuum reaches it, and without them the same batch took
-about 98 ms.
+came from the query builder before. The PostgreSQL sweep runs on a schema the benchmark analyzes after seeding
+it: a freshly written table has no statistics until autovacuum reaches it, and without them the same batch
+took about 98 ms.
 
 **Drains.** `BenchmarkSweep100k`, a sweep that reclaims nothing over 100,000 jobs (the fixed cost a scheduler
 pays on every interval), and `BenchmarkDrainWithLogCaptureOn`, 100,000 jobs whose workers log, with capture on,
@@ -2390,16 +2391,16 @@ load of each run, [`sweep-limiter-sql-rounds.txt`](benchmarks/sweep-limiter-sql-
 
 Maintenance moved the same way: retention's batches and the control history's prune, `RetentionStatus`, the
 hourly stats rollup (its window aggregate, the replace of a rolled hour under its advisory lock, coverage
-progress, the prune, the rebuild, backfill and normalize), and queue sampling
-([What maintenance runs](DATABASE.md#what-maintenance-runs)). The statements are GORM's, so the measurable
-difference is again what building them cost: **allocations fell by a third to two thirds on every
-maintenance call but a queue sample, a retention batch's transaction got 9 % shorter on PostgreSQL, a stats
-rollup pass with nothing to roll costs 37–44 % less time, and no call got slower.** At 1,000,000 runs every
-maintenance statement keeps its plan.
+progress, the prune, the rebuild, backfill and normalize), and queue sampling ([What maintenance
+runs](DATABASE.md#what-maintenance-runs)). The statements are the ones sent before, so the measurable
+difference is again what building them cost: **allocations fell by a third to two thirds on every maintenance
+call but a queue sample, a retention batch's transaction got 9 % shorter on PostgreSQL, a stats rollup pass
+with nothing to roll costs 37–44 % less time, and no call got slower.** At 1,000,000 runs every maintenance
+statement keeps its plan.
 
 **Statements per call** are unchanged, with five exceptions. `TestMaintenanceStatementCounts` pins them on both
 dialects, transactions included. The progress row's creation, the rollup's prune of each of its two tables,
-and a queue sample's insert and its prune were each a GORM `Create` or `Delete` on a pool, which sent
+and a queue sample's insert and its prune were each a query-builder call on a pool, which sent
 `BEGIN`, the statement, `COMMIT`; each now sends the statement alone. A retention batch is the same
 transaction of the same statements as before, so the longest transaction retention holds is still one batch.
 
@@ -2428,11 +2429,11 @@ side, through `benchstat` (medians; `~` is no significant difference):
 | `RetentionStatus`, two rules | 2.98 → 2.25 ms (−25 %) | 98.2 → 18.0 KiB | 1,138 → 370 |
 | Sample of 20 queues | 2.31 → 2.24 ms (~) | 242.1 → 221.2 KiB | 2,747 → 2,485 |
 
-A queue sample's statements were few to begin with; the time it saves on SQLite is GORM's transaction around
-its insert and its prune. A first run of these benchmarks found the replace of an hour allocating more than
-GORM had: a `Scan` through the executor's row interface takes its destinations as a slice that escaped to the
-heap once per row, where GORM's `*sql.Rows` kept it on the stack, and a list of 1,000 ids wrote each
-placeholder as a string of its own. Both were fixed before the numbers above were taken.
+A queue sample's statements were few to begin with; the time it saves on SQLite is the builder's transaction
+around its insert and its prune. A first run of these benchmarks found the replace of an hour allocating more
+than the builder had: a `Scan` through the executor's row interface takes its destinations as a slice that
+escaped to the heap once per row, where the builder's `*sql.Rows` kept it on the stack, and a list of 1,000
+ids wrote each placeholder as a string of its own. Both were fixed before the numbers above were taken.
 
 **The stats benchmarks** read through the same window aggregate: `BenchmarkStats24hSQLite` and
 `BenchmarkRollupHourSQLite`, and `BenchmarkStatsReadsPostgres`, over a 100,000-run history. Their time did not
@@ -2505,11 +2506,11 @@ run, [`maintenance-sql-rounds.txt`](benchmarks/maintenance-sql-rounds.txt).
 
 The reads a dashboard, the CLI or an operator calls moved the same way: the job query and its count, `FindJob`,
 `GetJob` and `ListJobs`, a job's runs, children and trees, a batch's progress and its children's outputs, the
-running, finished, slow-run and depth views, the overview and the active counts
-([What the job reads run](DATABASE.md#what-the-job-reads-run)). Each sends the statements GORM sent, so what
-changed is the cost of building them and of reading their rows: **every read but one got faster, by 2–43 %, the
-one other (`JobTree` on PostgreSQL) showed no significant difference, and every read allocates 17–73 % fewer
-times and 21–90 % fewer bytes.** A first run found the one way this could go wrong, a page's limit, below.
+running, finished, slow-run and depth views, the overview and the active counts ([What the job reads
+run](DATABASE.md#what-the-job-reads-run)). Each sends the statements sent before, so what changed is the cost
+of building them and of reading their rows: **every read but one got faster, by 2–43 %, the one other
+(`JobTree` on PostgreSQL) showed no significant difference, and every read allocates 17–73 % fewer times and
+21–90 % fewer bytes.** A first run found the one way this could go wrong, a page's limit, below.
 
 **Statements per call** are unchanged: every one a `SELECT` (and, for a count past its cap on PostgreSQL, the
 same `EXPLAIN` of the uncapped count), none in a transaction. `TestJobReadStatementCounts` pins them on both
@@ -2562,9 +2563,9 @@ statement's text, as the maintenance statements do. On PostgreSQL that made a pa
 3.4 times slower (613 µs → 2.06 ms) and a page of the job query by kind 13 % slower. A read's statement is
 prepared and its plan cached, and PostgreSQL plans the cached, generic form differently when it knows the
 limit: for the children it hashed every run to join them (0.95 ms an execution) where, with the limit a
-parameter, it walks the primary key and probes each job's run (0.44 ms). GORM bound a limit on PostgreSQL and
-wrote it into the text on SQLite; the reads now do the same, and both pages read faster than with GORM. The
-first run's comparison is
+parameter, it walks the primary key and probes each job's run (0.44 ms). The query builder bound a limit on
+PostgreSQL and wrote it into the text on SQLite; the reads now do the same, and both pages read faster than
+before. The first run's comparison is
 [`job-reads-sql-limit-in-text-benchstat.txt`](benchmarks/job-reads-sql-limit-in-text-benchstat.txt).
 
 **At 1,000,000 jobs.** `explain -query explorer -jobs 1000000`, once per side, each seeding the fixture of
@@ -2634,14 +2635,14 @@ The reads behind a dashboard's history and an operator's incident work moved the
 and a run's log lines, the stats with their series, baselines, anomalies and error groups, queue health,
 recent failures and queue-depth history, the control history, and the node, node-start and limiter listings
 ([What the run and stats reads run](DATABASE.md#what-the-run-and-stats-reads-run)). Each sends the statements
-GORM sent, and a stats read spends most of its time in the raw aggregate it shares with the rollup, which had
+sent before, and a stats read spends most of its time in the raw aggregate it shares with the rollup, which had
 already moved, so what changed is again the cost of building the statements and reading their rows: **every
 read but a memoized `Baselines` allocates less, up to 68 % fewer times and 78 % fewer bytes; the control
 history, recent failures and the node, limiter and run-log listings read 17–42 % faster wherever the
 difference is significant; the stats reads take the time they took; and no read got slower.**
 
 **Statements per call** are unchanged: every one a `SELECT`, none in a transaction.
-`TestRunStatsReadStatementCounts` pins them on both dialects; it passed on the GORM code before any read moved.
+`TestRunStatsReadStatementCounts` pins them on both dialects; it passed on the code before any read moved.
 
 **Per call.** `BenchmarkRunStatsReadCalls` times each read on one seeded database: 20,000 runs over two days
 across four kinds and two queues, rolled up but for the last two hours, so each stats read serves rolled hours
@@ -2773,14 +2774,14 @@ run, [`run-stats-reads-sql-rounds.txt`](benchmarks/run-stats-reads-sql-rounds.tx
 The operator controls moved last: the single-job controls, retry and cancel, the parent-scoped controls,
 replay, bulk actions, the queue controls and the queue listing, limiter budgets and drain requests, with the
 control history each writes ([What the controls run](DATABASE.md#what-the-controls-run)). Each sends the
-statements GORM sent, in the same transactions and the same lock order, so what changed is the cost of
+statements sent before, in the same transactions and the same lock order, so what changed is the cost of
 building them and reading their rows: **every call allocates less, 15–67 % fewer times and 11–76 % fewer bytes;
 the single-job and queue, limiter and drain controls run 6–34 % faster wherever the difference is significant;
 a bulk dry run runs 18 % faster on SQLite and in half the time on PostgreSQL; and no call got significantly
 slower.**
 
 **Statements per call** are unchanged, the audit trail's included. `TestControlStatementCounts` pins each call's
-statements by verb on both dialects; it passed on the GORM code before any control moved.
+statements by verb on both dialects; it passed on the code before any control moved.
 
 **Per call.** `BenchmarkControlCalls` times each control on one database: 2,000 jobs across six states, ten
 kinds, 20 queues with a queue row each and 50 parents, and beside them the rows each control acts on. A call
@@ -2846,10 +2847,10 @@ bytes. Each changes 10,000 children in ten batches and writes 10,000 entries, 20
 
 **At 1,000,000 jobs.** `explain -query bulk -jobs 1000000`, once per side, on the fixture of
 [Bulk controls by filter](#bulk-controls-by-filter-a-dry-run-and-an-apply-at-1000000-jobs). Every run read the
-same batches with the same statement but for spacing, quoting and GORM's parentheses, and every plan but one
-is the same: the 10,000-job cohort's dry run without `jobs_explore_kind` walked `jobs_pkey` before and took a
-bitmap scan of `jobs_state` with a top-500 sort after, the choice each run's fresh `ANALYZE` made between
-plans of close cost. One run a side, so read the times as one run's spread:
+same batches with the same statement but for spacing, quoting and the builder's parentheses, and every plan
+but one is the same: the 10,000-job cohort's dry run without `jobs_explore_kind` walked `jobs_pkey` before and
+took a bitmap scan of `jobs_state` with a top-500 sort after, the choice each run's fresh `ANALYZE` made
+between plans of close cost. One run a side, so read the times as one run's spread:
 
 | Run at 1M | Index | Wall before → after | p50 batch before → after |
 |---|---|---|---|
