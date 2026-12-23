@@ -23,7 +23,7 @@ func TestExpectedCatalogsMatchTheSchemaFiles(t *testing.T) {
 }
 
 // TestCatalogDDLRebuildsTheBaseline is the SQLite half of the proof that the
-// CREATE TABLE statements adoption generates from the first expected catalog
+// CREATE TABLE statements the gap check generates from the first expected catalog
 // build what the first schema file builds; see assertCatalogDDLRebuildsTheBaseline.
 func TestCatalogDDLRebuildsTheBaseline(t *testing.T) {
 	t.Parallel()

@@ -218,7 +218,8 @@ A release that changes the schema only adds to it: a new table, or a column that
 a default, in a new numbered schema file.
 [Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database) says how to apply it, and
 it is part of this promise: a database migrated for a release keeps working with the previous release's
-binaries.
+binaries. The exception is SQLite across the release that began storing every time in UTC
+([Time](DATABASE.md#time)): stop the older processes before you upgrade.
 
 `Migrate` upgrades any database that v0.44.0 or a later release has migrated. An older one goes through v0.47.0
 first ([A database without a version table](DATABASE.md#a-database-without-a-version-table)).

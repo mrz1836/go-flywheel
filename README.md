@@ -314,7 +314,7 @@ one for SQLite, and records each file it applies in `job_schema_migrations`; the
 table's storage parameters and applies the partial and unique indexes, comparing each with the catalog.
 It is idempotent against an up-to-date schema — a re-run only reads, and creates and changes nothing — so
 it is safe to run on every deploy, and it refuses to run if a file it already applied has changed. It also
-refuses a database that has the runtime's tables but no `job_schema_migrations`, with
+refuses a database that has the runtime's tables but no recorded version, with
 `ErrSchemaUnversioned` and before any change: [A database without a version
 table](docs/DATABASE.md#a-database-without-a-version-table) says what to do. See [The schema in SQL
 files](docs/DATABASE.md#the-schema-in-sql-files) for the rest.

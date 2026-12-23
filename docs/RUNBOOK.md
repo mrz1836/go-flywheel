@@ -1435,9 +1435,9 @@ matter.
 ## Symptom: `Migrate` refuses an unversioned database
 
 `Migrate`, `flywheel migrate`, `flywheel serve` or `flywheel doctor` fails with `ErrSchemaUnversioned`.
-The database has the runtime's tables but no `job_schema_migrations`, and nothing has changed. If
-`Migrate` owns the schema, the database was last migrated by v0.43 or an older release: run v0.47.0's
-`flywheel migrate` on it once, then this release's. If your own migration tool owns the schema, don't run
+The database has the runtime's tables but no `job_schema_migrations`, or an empty one, and nothing has
+changed. If `Migrate` owns the schema, the database was last migrated by v0.43 or an older release: drop
+the empty table if there is one, run v0.47.0's `flywheel migrate` once, then this release's. If your own migration tool owns the schema, don't run
 these commands against it. [A database without a version
 table](DATABASE.md#a-database-without-a-version-table) has both routes.
 
@@ -1453,8 +1453,9 @@ flywheel.ErrSchemaIncompatible)`. [Comparing a database with the schema
 files](DATABASE.md#comparing-a-database-with-the-schema-files) says which differences count. It comes
 from:
 
-- **`Migrate`**, for a missing column it can't add back; it stops before it adds any other.
-- **`flywheel doctor`**, for any incompatible difference, after it has migrated.
+- **`Migrate`**, only for a missing column it can't add back; it stops before it adds any other, and leaves a
+  changed type, default, nullability or key alone.
+- **`flywheel doctor`**, for any incompatible difference, after any migration it runs.
 - **`flywheel schema diff`** (`SchemaDiff`), for a database your own tool built before the schema files; it
   only reads.
 - **v0.47.0's `Migrate`**, on a database an older release installed (above). It stops before its first

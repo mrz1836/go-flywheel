@@ -273,8 +273,8 @@ The fence is `id = $1 AND state = 'running' AND lease_token = $2 AND deleted_at 
 finalize touch a job only while it is running under the attempt's own claim ([the contract](CONTRACT.md)). A
 finalize whose claim was lost reads the job's state once more, and writes no follow-up and checks no barrier.
 Every barrier statement reads and writes the parent's row by its id, and none touches a soft-deleted parent;
-the clear sets `updated_at` to the database's `now()` on PostgreSQL and from the local wall clock on SQLite
-([Time](#time)). On PostgreSQL the claim compares due times with the database's `now()` and leases from it,
+the clear stamps `updated_at` as every other write does: the database's `now()` on PostgreSQL, the call's
+clock on SQLite ([Time](#time)). On PostgreSQL the claim compares due times with the database's `now()` and leases from it,
 and the stub, the renewal and the fenced finalize, when the runner makes them, stamp it too and return what
 they stored (`RETURNING`), so the counts are the same on both dialects whoever's clock decides. `RunUntilIdle`
 counts the pending jobs after each claim that comes back empty, and every `RunnerConfig.QueueStateRefresh` a
@@ -530,9 +530,7 @@ limit is bound on PostgreSQL and written into the text on SQLite. Every stamp a 
 writes, its history entries' included, is the database's `now()` on PostgreSQL, in the statement, unless the
 context carries a clock; the entries' `INSERT` returns it, for the entries handed to the `AuditHook`. A bulk
 action and a replay read `now()` once first, `SELECT now()`, and spread their due times from it. On SQLite
-`SetLimiterBudget` stamps `updated_at` from the local wall clock; a new queue row or control-history entry
-whose clock reads zero takes the wall clock too. `TestControlStatementCounts` pins these statements on both
-dialects.
+every stamp is the call's clock. `TestControlStatementCounts` pins these statements on both dialects.
 
 ## What the wake-ups run
 
@@ -682,9 +680,6 @@ entry says why it reaches soft-deleted jobs. A new statement fails that test unt
   no clock on the context. A direct call keeps the time it passes, so a test that sweeps "as of" a time still
   does. The stub, the renewal and the finalize then return what they stored, so the events and
   `LeaseRenewal` report the rows' times; an attempt's duration is measured on the runner's monotonic clock.
-- **A few stamps read the local wall clock on SQLite:** a barrier's clear of `updated_at`,
-  `SetLimiterBudget`'s `updated_at`, and a control-history entry or new queue row whose time reads zero. On
-  PostgreSQL they are the database's `now()` like every other.
 - **Every time is stored in UTC.** On SQLite only a single zone makes text order agree with time order, so the
   core converts each time it binds, whatever zone the clock or the caller gave it in, and a time reads back in
   UTC. An earlier release stored `jobs`, `job_periodics` and the limiter tables in the clock's zone;
@@ -785,8 +780,7 @@ through the ORM, and the ORM begins none of their transactions. So nothing set o
   and runs out of reruns returns the driver's unique violation, not the ORM's own error for one; a forced
   retry still returns `ErrAlreadyEnqueued`.
 - **The ORM's clock** stamps nothing: a time comes from the database's `now()` on PostgreSQL, from the call's
-  clock on SQLite or when the context carries one, or for a few stamps from the local wall clock
-  ([Time](#time)).
+  clock on SQLite or when the context carries one ([Time](#time)).
 - **A setting that turns nested transactions off** changes nothing: a call handed your transaction opens a
   savepoint of its own ([Pools and transactions](#pools-and-transactions)).
 - **A context set on the ORM's handle** is not read. Put a clock (`clock.WithClock`) and a request id
@@ -898,8 +892,7 @@ verify, not a behavior change hidden in a rewrite:
     ([Soft delete](#soft-delete));
   - **timestamps:** a write states every time it stamps, `updated_at` included, and keeps each value's source
     and zone: now through `dbClock`, so PostgreSQL's `now()` decides unless the context carries a clock, and
-    SQLite binds the call's clock; the local wall clock for the few SQLite stamps [Time](#time) lists; UTC for
-    the run history. A time a pass computes in Go is read once (`dbClock.read`, `pinNow`);
+    SQLite binds the call's clock; always in UTC ([Time](#time)). A time a pass computes in Go is read once (`dbClock.read`, `pinNow`);
   - **defaults:** an `INSERT` that relies on a column default leaves the column out;
   - **row limits:** a read of one row writes `LIMIT 1`, and an `ORDER BY` when which row matters;
   - **lists:** one placeholder per element, the rule above;
@@ -1017,7 +1010,7 @@ serializing the callers is yours. SQLite takes no lock: it has one writer.
 
 1. **The schema files.** A fresh database, one with neither `job_schema_migrations` nor any of the runtime's
    tables (tables of your own don't count), gets every file. A versioned one gets the checksum check, then
-   the files it hasn't recorded. One with the tables but no `job_schema_migrations` is refused with
+   the files it hasn't recorded. One with the tables but no recorded version is refused with
    `ErrSchemaUnversioned`, before anything changes ([below](#a-database-without-a-version-table)).
 2. **The gap check.** One catalog query reads the tables' columns, and any table or column the last
    expected catalog declares and the database lacks is added: a table with a `CREATE TABLE`, a column with
@@ -1042,12 +1035,13 @@ around a third of a second for 100,000 jobs on a busy laptop.
 ## A database without a version table
 
 `Migrate` returns `ErrSchemaUnversioned` when it finds any of the runtime's tables but no
-`job_schema_migrations`: it can't tell which files the database already holds. Nothing has changed. What to do
+`job_schema_migrations`, or an empty one: it can't tell which files the database already holds. Nothing has changed. What to do
 depends on who owns the schema:
 
 - **`Migrate` owns it.** v0.43 or an older release migrated the database last, before the version table
   existed. Open it once with v0.47.0, which compares the tables, adds what they lack and records the files they
-  hold, then upgrade:
+  hold, then upgrade. If `job_schema_migrations` is there but empty, drop it first, or v0.47.0 takes the
+  database for a new one. On SQLite, stop every older process first ([Time](#time)):
 
   ```bash
   go run github.com/mrz1836/go-flywheel/cmd/flywheel@v0.47.0 migrate --config flywheel.yaml
@@ -1065,10 +1059,10 @@ If v0.47.0 stops with a `SchemaIncompatibleError`, a column differs in a way it 
 
 ## Comparing a database with the schema files
 
-`InspectSchema`, `InspectSchemaWithOptions`, `SchemaDiff`, `flywheel doctor` and the startup checks compare the
-tables' columns and primary keys, read from the catalog, with an expected catalog. The comparison itself
-changes nothing. A catalog read that fails is an error, never a
-verdict that the tables are missing.
+`InspectSchema`, `InspectSchemaWithOptions`, `SchemaDiff`, `flywheel doctor`, `Migrate`'s gap check and the
+startup checks compare the tables' columns and primary keys, read from the catalog, with an expected catalog.
+The comparison itself changes nothing. A catalog read that fails is an error, never a verdict that the tables
+are missing.
 
 **What counts as a difference.** Never: a table, column, index or constraint the runtime doesn't declare;
 the order of the columns, since a column a later release added comes last; whether a primary-key column is

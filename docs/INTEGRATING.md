@@ -71,7 +71,8 @@ A release that changes the schema only adds to it — a new table, or a column t
 default — and changes and removes nothing, so:
 
 - **a database migrated for a release keeps working with the previous release's binaries**, which never
-  read or write what was added — the safe direction of a rolling deploy;
+  read or write what was added — the safe direction of a rolling deploy (on SQLite, a release that stored
+  times in the clock's zone is the exception: see [Rolling deploys](#rolling-deploys));
 - **a release's binaries need the database migrated first.** A Runner, a Scheduler, and a Node each
   check the tables they use at startup and stop with `ErrSchemaOutdated`, naming every missing column and
   table and the fix — rather than claiming work whose audit row they cannot write, or ticking schedules on
@@ -117,7 +118,7 @@ files it hasn't recorded, each in its own transaction, and stops before touching
 already applied has changed.
 
 **`Migrate` takes a new database or a versioned one.** A database that has the runtime's tables but no
-`job_schema_migrations` was last migrated by v0.43 or an older release, or was built by your own migration
+version recorded in `job_schema_migrations` was last migrated by v0.43 or an older release, or was built by your own migration
 tool. `Migrate` returns `ErrSchemaUnversioned` for it and changes nothing. If `Migrate` owns the schema,
 open the database once with v0.47.0, then upgrade ([A database without a version
 table](DATABASE.md#a-database-without-a-version-table) has the command). If your tool owns it, leave
@@ -135,7 +136,9 @@ that fixes each type.
 
 **If you run `Migrate` at every start, keep doing it.** On an up-to-date database it is a few catalog
 reads, with no transaction and, on SQLite, no write lock, so a short-lived command that migrates never
-waits behind a long-running process writing to the same file. Three failures stop a start, all deliberate
+waits behind a long-running process writing to the same file. On SQLite it also reads the tables through
+for times to rewrite in UTC, which takes longer as the database grows
+([The schema in SQL files](DATABASE.md#the-schema-in-sql-files)). Three failures stop a start, all deliberate
 and recoverable: `ErrSchemaUnversioned` or a `SchemaIncompatibleError` (above), and an `IndexDriftError`,
 when an installed index's definition differs from the runtime's. Decide on the last deliberately:
 `MigrateOpts.Reconcile` is off by default because rebuilding the index takes an `ACCESS EXCLUSIVE` lock on
@@ -144,9 +147,8 @@ set it where a brief lock at startup is acceptable. A database that can't be rea
 a Runner started without it rides out the outage on its poll backoff.
 
 `flywheel serve` and `flywheel doctor` (on SQLite, only when the schema is out of date) migrate too, with
-concurrent index builds, so either can be the
-first thing to touch a live database without blocking the queue's writers; both also repair an index an
-interrupted `migrate --concurrently` left invalid. Running `flywheel migrate --concurrently --lock-timeout
+concurrent index builds, so either can be the first thing to touch a live database without blocking the
+queue's writers; both also repair an index an interrupted `migrate --concurrently` left invalid. Running `flywheel migrate --concurrently --lock-timeout
 5s` first is still the better order: it is the step you can watch and retry.
 
 ### Host-owned install (your migration tool)
