@@ -42,7 +42,8 @@ type PeriodicSpec struct {
 	// CRON_TZ=<IANA zone> to pin it — "CRON_TZ=UTC 0 9 * * *", or
 	// "CRON_TZ=America/New_York 0 9 * * *" for 09:00 New York time across
 	// daylight-saving changes — and the schedule runs in that zone wherever it
-	// is evaluated. An unknown zone is refused like any malformed expression.
+	// is evaluated. An unknown zone is refused like any malformed expression, and
+	// so is an expression that matches no time, such as 30 February.
 	Cron string
 	// Every is a fixed interval between fires. Mutually exclusive with Cron.
 	Every time.Duration
@@ -86,7 +87,8 @@ const (
 )
 
 // validate checks the required fields and the exactly-one-of-schedule rule,
-// parsing a cron expression to reject a malformed one up front, rejects an
+// parsing a cron expression to reject one that is malformed or matches no time
+// (30 February) up front, rejects an
 // args template that is not JSON, and checks the policies
 // (validatePolicies). Every failure wraps ErrValidation.
 func (s PeriodicSpec) validate() error {
@@ -107,8 +109,13 @@ func (s PeriodicSpec) validate() error {
 		return newValidationError("every", "must be at least 1 second")
 	}
 	if hasCron {
-		if _, err := cron.ParseStandard(s.Cron); err != nil {
+		schedule, err := cron.ParseStandard(s.Cron)
+		if err != nil {
 			return &cronSpecError{err: fmt.Errorf("flywheel: parse cron %q: %w", s.Cron, err)}
+		}
+		// Any date answers whether a date exists at all, so a fixed one does.
+		if _, err := nextCronMatch(schedule, s.Cron, time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
+			return &cronSpecError{err: fmt.Errorf("flywheel: %w", err)}
 		}
 	}
 	if len(s.ArgsTemplate) > 0 && !json.Valid(s.ArgsTemplate) {
@@ -120,8 +127,8 @@ func (s PeriodicSpec) validate() error {
 	return s.validatePolicies()
 }
 
-// cronSpecError is a malformed cron expression PeriodicSpec.validate rejects. Its
-// text is the parse error's, unchanged — operators search logs for it — and it
+// cronSpecError is a cron expression PeriodicSpec.validate rejects: malformed, or
+// matching no time. A malformed one's text is the parse error's, unchanged — operators search logs for it — and it
 // unwraps to both ErrValidation, which every other validation failure wraps, and
 // the parser's own error.
 //
@@ -144,7 +151,23 @@ func nextFireAfter(spec PeriodicSpec, now time.Time) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, fmt.Errorf("flywheel: parse cron %q: %w", spec.Cron, err)
 	}
-	return schedule.Next(now), nil
+	next, err := nextCronMatch(schedule, spec.Cron, now)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("flywheel: %w", err)
+	}
+	return next, nil
+}
+
+// nextCronMatch returns the first time strictly after t that schedule, parsed
+// from expr, matches, or an error when there is none within five years. The
+// parser reports that as the zero time, which is before every other: stored as
+// a next_run_at it is always due, and a loop up to now never gets past it.
+func nextCronMatch(schedule cron.Schedule, expr string, t time.Time) (time.Time, error) {
+	next := schedule.Next(t)
+	if next.IsZero() {
+		return time.Time{}, fmt.Errorf("cron %q matches no time within five years", expr)
+	}
+	return next, nil
 }
 
 // UpsertPeriodic inserts or updates a periodic definition by slug. On insert it

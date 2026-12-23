@@ -2846,7 +2846,7 @@ driver returns it, on every fire after that. Whether `0 2 * * *` means 02:00 UTC
 whether it follows daylight saving, therefore depends on the host and the driver. Prefix the expression
 with `CRON_TZ=<zone>` to pin it: `CRON_TZ=UTC 0 2 * * *`, or `CRON_TZ=America/New_York 0 2 * * *` for
 02:00 New York time across daylight-saving changes. An unknown zone is refused like any malformed
-expression.
+expression, and so is one that matches no time (`0 0 30 2 *`).
 
 **On start, the declaration wins, except over a pause.** Every start applies the whole declaration with
 `UpsertPeriodic`'s semantics: a missing definition is inserted, a changed one updated, and an unchanged one

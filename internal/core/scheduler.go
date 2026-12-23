@@ -1207,7 +1207,8 @@ func intervalBuckets(start time.Time, intervalSeconds int, now time.Time, limit 
 // Cron has no closed form, so iteration stays O(missed fires); a ring buffer of
 // size limit keeps allocation at O(limit) rather than building the whole history
 // (the same stale-next_run_at unbounded-allocation risk intervalBuckets guards
-// against). A non-positive limit keeps the original unbounded collection.
+// against). A non-positive limit keeps the original unbounded collection. An
+// expression that matches no time after a fire is an error, not a loop.
 func cronBuckets(expr string, start, now time.Time, limit int) ([]time.Time, time.Time, error) {
 	schedule, err := cron.ParseStandard(expr)
 	if err != nil {
@@ -1218,7 +1219,9 @@ func cronBuckets(expr string, start, now time.Time, limit int) ([]time.Time, tim
 		t := start
 		for !t.After(now) {
 			all = append(all, t)
-			t = schedule.Next(t)
+			if t, err = nextCronMatch(schedule, expr, t); err != nil {
+				return nil, time.Time{}, fmt.Errorf("jobs: %w", err)
+			}
 		}
 		return all, t, nil
 	}
@@ -1228,7 +1231,9 @@ func cronBuckets(expr string, start, now time.Time, limit int) ([]time.Time, tim
 	for !t.After(now) {
 		ring[n%limit] = t
 		n++
-		t = schedule.Next(t)
+		if t, err = nextCronMatch(schedule, expr, t); err != nil {
+			return nil, time.Time{}, fmt.Errorf("jobs: %w", err)
+		}
 	}
 	// The most recent min(n, limit) fires, oldest first. The oldest retained fire
 	// is overall index n-count, which lives at ring[(n-count) % limit].

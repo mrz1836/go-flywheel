@@ -306,6 +306,55 @@ func TestCronBucketsRingBufferBounds(t *testing.T) {
 	})
 }
 
+// neverFires is a cron that parses and matches no time: 30 February.
+const neverFires = "0 0 30 2 *"
+
+// TestTickReportsACronThatNeverFires proves a stored cron that matches no time
+// fails its own fire and nothing else: the tick returns, with an error naming
+// the expression, and the definition beside it still fires. Release after
+// release accepted such a cron on an existing schedule, so a database can hold
+// one.
+func TestTickReportsACronThatNeverFires(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []int{0, 10} {
+		requireReturns(t, func() {
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			_, _, err := cronBuckets(neverFires, start, start.Add(time.Hour), limit)
+			assert.ErrorContains(t, err, neverFires)
+		})
+	}
+
+	db := newDB(t)
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ctx := fixedClockCtx(now)
+	for _, slug := range []string{"broken", "healthy"} {
+		require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: slug, Kind: "k", Cron: "* * * * *", Active: true}))
+	}
+	mustExec(t, db, `UPDATE job_periodics SET cron_expr = $1, next_run_at = $2 WHERE slug = 'broken'`, neverFires, time.Time{})
+	sched := newScheduler(t, db)
+	requireReturns(t, func() {
+		n, err := sched.Tick(fixedClockCtx(now.Add(time.Minute)))
+		assert.ErrorContains(t, err, neverFires)
+		assert.Equal(t, 1, n, "the healthy definition fires")
+	})
+}
+
+// requireReturns runs fn and fails the test if it has not returned within ten
+// seconds, so a loop that never ends fails its test and not the whole package.
+func requireReturns(t *testing.T, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("did not return")
+	}
+}
+
 // TestTickOnceAndSweepOnceLogErrors proves the maintenance-activity wrappers log a
 // failure and carry on rather than propagating it, so a transient fault does not
 // stop the scheduler loop.
