@@ -113,7 +113,7 @@ func executorsBoundedProcess(
 		// Every job reached a terminal state.
 	case errors.Is(err, context.DeadlineExceeded):
 		// Budget spent with work outstanding. Normal for a bounded invocation, not a
-		// failure: the leftover jobs stay claimable for the next one.
+		// failure: the next one goes on with the jobs that are left.
 	default:
 		return err // a real failure: an outdated schema or a database error
 	}

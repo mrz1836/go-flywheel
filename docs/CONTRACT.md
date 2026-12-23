@@ -69,8 +69,8 @@ died. The sweep crashes only the run of the attempt it reclaimed: an older attem
 `AllowRunning` left running keeps its stub `started` until it returns, so one crash is recorded once.
 
 **An outcome, once recorded, survives shutdown.** The finalize transaction detaches from context
-cancellation (`context.WithoutCancel`), so a drain or a `SIGTERM` that cancels the worker's context
-mid-finalize does not roll back the outcome the worker already produced.
+cancellation (`context.WithoutCancel`), so a shutdown that cancels the runner's context mid-finalize does not
+roll back the outcome the worker already produced.
 
 **A result that cannot be stored does not run the work again.** A follow-up fan-out over
 `DriverOpts.FollowUpLimit`, a barrier over `DriverOpts.BarrierMaxChildren` or with no children, a follow-up with
@@ -190,7 +190,8 @@ cancels its context with the cause `ErrClaimLost` when the runner finds the clai
 to stop safely mid-step. It shortens the overlap; it does not make the lease a lock.
 
 **A worker that ignores its context runs to completion regardless of timeout.** The runtime cancels the worker's
-context when its execution timeout elapses, but it cannot stop a worker that does not check `ctx.Done()`. An
+context when its execution timeout elapses, and when the runner's own context ends
+([Stopping and draining](guides/workers-and-concurrency.md#stopping-and-draining)), but it cannot stop a worker that does not check `ctx.Done()`. An
 expired lease cancels nothing by itself (see above). A goroutine ignoring cancellation runs until it returns on
 its own. Honor the context in any worker whose duration you need bounded.
 

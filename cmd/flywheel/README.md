@@ -354,7 +354,7 @@ the process at four. The start log's `runners` field and `flywheel doctor`'s
 Run as many `serve` processes on one database as you like: their schedulers
 elect a leader, and only the leader fires the schedules and runs the sweep and
 the maintenance, while the others stand by and take over within about twenty
-seconds if it dies, or at once if it stops cleanly. `flywheel status` names the
+seconds if it dies, or five if it stops cleanly. `flywheel status` names the
 leader:
 
 ```text

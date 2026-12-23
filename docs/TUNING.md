@@ -15,8 +15,8 @@ move them.
 ## Lease and heartbeat sizing
 
 `LeaseDuration` (default 30 s) bounds how long a claim survives without a heartbeat; `HeartbeatInterval`
-(default `LeaseDuration / 3`, floored at 1 s) is how often a live worker renews it. A live worker is
-never reclaimed, because each renewal pushes `leased_until` ahead of the sweep's cutoff.
+(default `LeaseDuration / 3`, floored at 1 s) is how often a live worker renews it. A worker whose renewals
+succeed is never reclaimed, because each one pushes `leased_until` ahead of the sweep's cutoff.
 
 - **Size `LeaseDuration` to how soon a crash must be noticed, not to how long a job runs.** The heartbeat renews
   the lease for as long as the worker is alive, so a job may outlast it many times over. Too long, and a dead
@@ -37,7 +37,7 @@ never reclaimed, because each renewal pushes `leased_until` ahead of the sweep's
   negative. See [the runbook](RUNBOOK.md#the-database-is-down-or-failing-over). When the process that
   died also led the schedulers, the takeover comes first: about `LeaderLease + LeaderPollInterval`, then
   the new leader's first sweep ([Scheduler election](#scheduler-election)).
-- **A failed renewal is retried every quarter of `HeartbeatInterval`, at least once a second,** until it
+- **A failed renewal is retried after a quarter of `HeartbeatInterval`, or a second if that is longer,** until it
   holds or the claim is gone, so a runner re-asserts its lease within seconds of the database returning.
 - **Do not set a lease under three seconds without setting `HeartbeatInterval` explicitly.** The derived
   interval floors at one second, so a lease at or under three seconds gets less renewal headroom than
@@ -466,7 +466,7 @@ outage or is spent partway through it.
 Equal-priority claims are strict FIFO, so a large batch enqueued first drains entirely before a small
 later batch gets a single claim. Fairness is expressed at *enqueue* time through priority banding, not in
 the claim, because ranking the ready set in the claim is `O(ready)`: a round-robin CTE cost 216 ms per
-claim at a million ready rows (≈3,600× the shipped 0.06 ms claim) and spills its sort to disk. Writing
+claim with 166,667 ready rows in a table of a million (≈3,600× the shipped 0.06 ms claim) and spills its sort to disk. Writing
 each parent's *n*-th child into the same priority band lets the untouched `(priority, scheduled_at)`
 claim interleave parents at no extra cost: the longest single-parent run dropped from 10,000 to 13, and each
 parent held at least 43.8 % of every window instead of 0 %. See

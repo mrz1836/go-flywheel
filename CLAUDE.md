@@ -52,8 +52,8 @@ go test -run 'TestDocumentedConfigsLoad' ./cmd/flywheel/     # yaml blocks in th
 
 To have a guide's Go block compiled, put `<!-- snippet:NAME -->` on the line before it and the same code
 between `// snippet:NAME` and `// end snippet` in the page's test file, named `guide_some_page_test.go` for
-`docs/guides/some-page.md`. `runbook_test.go`, `cookbook_test.go`, `integrating_test.go` and `upgrading_test.go` do
-the same for the pages directly under `docs/`. `readme_test.go` builds and runs the README's quick start. Indent a
+`docs/guides/some-page.md`. `contract_test.go`, `cookbook_test.go`, `database_test.go`, `integrating_test.go`,
+`runbook_test.go` and `upgrading_test.go` do the same for the pages directly under `docs/`. `readme_test.go` builds and runs the README's quick start. Indent a
 marked block with four spaces.
 
 ## Building, testing, linting

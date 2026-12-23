@@ -460,8 +460,8 @@ replace `request_id`: the request-to-job trail holds whatever a caller or a hook
 one, it never reaches the follow-ups a worker returns or the jobs a schedule fires, and every new producer
 has to learn the convention. The hook is one place, and it sees every insert path the runtime has.
 
-**What it does not reach, by design:** a continuation fired by `CancelJob` or `CancelByParent`, even one a
-worker calls inside `Work`. A control has no Client, and a worker's context does not carry the Runner's,
+**What it does not reach, by design:** a continuation fired by a control (`CancelJob`, `CancelByParent`,
+`BulkJobs` or `RestoreJob`), even one a worker calls inside `Work`. A control has no Client, and a worker's context does not carry the Runner's,
 so that continuation carries only the context's `request_id`.
 
 **Keep the hook small and quick.** It may run inside the transaction of a finalize or a sweep batch, so

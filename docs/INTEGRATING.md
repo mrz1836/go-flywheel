@@ -361,7 +361,7 @@ node, err := flywheel.NewNode(flywheel.NodeConfig{
 | Field | Default | What it does |
 |---|---|---|
 | `StatsRollupInterval` | 0 (off) | cadence of the rollup, which writes each closed hour's stats rows, enqueue counts, and error groups; a pass with nothing to do is two primary-key reads and an empty range delete of each rollup table, and writes nothing |
-| `StatsRollupGrace` | 5m | how long past an hour's end before it is closed — absorbs clock skew between nodes |
+| `StatsRollupGrace` | 5m | how long past an hour's end before it is closed, so a finalize that commits late still counts in its hour |
 | `StatsMaxHoursPerPass` | 24 | bounds one pass's work during a catch-up |
 | `StatsRetention` | 400 days | how long rollup rows are kept |
 | `StatsAnomalyLog` | false | log each anomaly's onset once, at warn |
@@ -1097,7 +1097,7 @@ holds a row per process lifetime, pruned at `NodeRetention`, which is also how f
 
 | Function | Use |
 |---|---|
-| `RebuildStats(ctx, db, RebuildOpts{From, To, Force})` | recompute closed hours from raw runs — after a `SeedRun` import, clock skew beyond the grace, or to catch up at once; extends the covered range without leaving a gap (it rolls the hours between too); refuses to shrink an hour whose raw runs retention already pruned unless `Force` |
+| `RebuildStats(ctx, db, RebuildOpts{From, To, Force})` | recompute closed hours from raw runs — after a `SeedRun` import or a finish that committed after the grace, or to catch up at once; extends the covered range without leaving a gap (it rolls the hours between too); refuses to shrink an hour whose raw runs retention already pruned unless `Force` |
 | `BackfillRunFinishes(ctx, db)` | write finish-log entries for runs an older release finalized, and re-roll any covered hour they land in; the rollup runs it for you, and `flywheel stats rebuild` runs it before rebuilding |
 | `NormalizeRunTimestamps(ctx, db)` | SQLite only: rewrite in UTC every time, in any runtime table, stored in another zone or format; `Migrate`, the backfill, and a `Runner`, `Scheduler`, `Sweep` or `DeleteFinishedJobs` before its first act run it for you. A host that only reads calls it once after upgrading, with the older release stopped |
 | `HistogramBounds(version)` | the bucket bounds behind a stored histogram |

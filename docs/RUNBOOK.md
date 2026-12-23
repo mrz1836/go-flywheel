@@ -176,9 +176,10 @@ runners wrote ([CONTRACT](CONTRACT.md#what-is-guaranteed)). A clock attached to 
 scheduler's context with `clock.WithClock` replaces the database's, and two different ones there can
 disagree.
 
-A nonzero `flywheel_jobs_superseded_total` is the same failure seen from the other side: a reclaimed job
+`flywheel_jobs_superseded_total` shows the same failure from the other side: a reclaimed job
 is re-dispatched, both attempts run, and the original attempt's finalize is fenced out (its outcome
-discarded) when it finally returns. Every increment is work that ran twice. Alert on it.
+discarded) when it finally returns. Cancelling a running job, or retrying one with `AllowRunning`, adds to it too.
+Every other increment is work that ran twice. Alert on it.
 
 **A job completed in its worker's transaction is a normal success.** A worker that calls `CompleteTx`
 commits the job's completion with its own write, so the job leaves `running` and drops its lease at the
@@ -207,8 +208,8 @@ the reclaim grace (`DriverOpts.ReclaimGrace`, 60 seconds by default).
 **What each part does while the database is away.**
 
 - **Runners keep the work they have.** Each attempt's heartbeat logs `jobs: lease renewal failed` (warn,
-  with `job_id`, `run_id` and the error) and tries again every quarter of the heartbeat interval, at least
-  once a second, with each try cut off before the next is due. A paused or black-holed database
+  with `job_id`, `run_id` and the error) and tries again after a quarter of the heartbeat interval, or a second
+  if that is longer, with each try cut off before the next heartbeat is due. A paused or black-holed database
   therefore fails the renewals quickly instead of hanging them. Workers are not interrupted.
 - **Runners stop claiming.** Polls fail and back off (`RunnerConfig.MaxPollBackoff`, 30 seconds by
   default), so a recovering database is not hit ten times a second by every runner.
@@ -290,8 +291,8 @@ outage the grace covers, and whether the tables stop growing. See
 
 **A scheduler that keeps crashing never does maintenance.** Each of the scheduler's activities first runs one
 interval after the scheduler starts: the sweep after `SweepInterval`, retention after `RetentionInterval`.
-A scheduler restarted more often than its longest interval therefore never sweeps or prunes, however
-healthy each start looks: crashed jobs stay `running` and the tables grow. If the scheduler's process is
+A scheduler restarted more often than an activity's interval therefore never runs that activity, however
+healthy each start looks: without the sweep crashed jobs stay `running`, and without retention the tables grow. If the scheduler's process is
 restarting in a loop, treat it as an outage of the sweep, not a blip, and fix the loop first. The absence of
 `jobs: lease sweep failed` proves nothing here; check that the scheduler stays up for longer than its
 longest interval.

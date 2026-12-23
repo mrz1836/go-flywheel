@@ -158,10 +158,16 @@ keep their leases; if the process then exits, the lease sweep recovers them as i
 deploy that adds a job kind has one more thing to get right; see
 [Rolling deploys and new job kinds](deploys-and-kinds.md#rolling-deploys-and-new-job-kinds).
 
-**A `Node` does this for you.** Cancelling a `Node`'s context asks it to drain, not to abort. Every runner,
+**Cancelling a bare `Runner`'s context interrupts its workers.** The context you give `Run` or `RunUntilIdle`
+reaches every worker, so cancelling it, or its deadline, cancels the jobs in flight too. A worker that returns
+that error has failed an attempt: its job is retried, or discarded if the attempt was its last. To stop without
+interrupting work, call `Drain`.
+
+**A `Node` drains for you.** Cancelling a `Node`'s context asks it to drain, not to abort. Every runner,
 those added with `AddRunner` included, stops claiming, and all of them drain under one
-`NodeConfig.DrainTimeout`. A drain that times out logs a warning with the number of jobs still in flight. Only
-then do the scheduler and the health server stop. A zero `DrainTimeout` waits for in-flight work however long
+`NodeConfig.DrainTimeout`. The scheduler and the health server stop only after the drain. One that times out logs
+a warning with the number of jobs still in flight, cancels their workers' contexts, and returns without waiting
+for them: a job whose attempt is not recorded before the process exits is recovered as after a crash. A zero `DrainTimeout` waits for in-flight work however long
 it takes, since the heartbeat keeps renewing a running job's lease. Size it to the longest drain your
 deployment tolerates.
 

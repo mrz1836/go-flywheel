@@ -78,7 +78,7 @@ case err == nil:
     // Every job reached a terminal state.
 case errors.Is(err, context.DeadlineExceeded):
     // Budget spent with work outstanding. Normal for a bounded invocation, not a
-    // failure: the leftover jobs stay claimable for the next one.
+    // failure: the next one goes on with the jobs that are left.
 default:
     return err // a real failure: an outdated schema or a database error
 }
@@ -94,6 +94,12 @@ ceiling. It returns `flywheel.ErrRunnerStopped` if `Stop` ended it before the qu
 this runner does not register is not an error: it keeps the loop going until `UnknownKindGrace` has passed since
 the job's enqueue, and is then discarded (see
 [Rolling deploys and new job kinds](deploys-and-kinds.md#rolling-deploys-and-new-job-kinds)).
+
+**The deadline interrupts the jobs in flight.** It cancels their workers' contexts, and a worker that returns on it
+has spent an attempt, recorded as a `timeout`: its job is retried, or discarded if the attempt was its last. A
+worker that ignores its context holds `RunUntilIdle` past the deadline. To let running jobs finish instead, call
+`runner.Stop()` while there is still time for them: the runner claims nothing more, and `RunUntilIdle` returns
+`ErrRunnerStopped` once they are done.
 
 **Routing rules:**
 

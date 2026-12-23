@@ -72,7 +72,7 @@ two operators who retry it at the same moment re-run it once. `IfState` permits 
 terminal job still needs `Force`.
 
 **The fan-in barrier runs a continuation once a generation completes.** A worker returns `Result.Barrier`
-alongside its children, and the runtime enqueues the continuation exactly once, after the last child reaches
+alongside its children, and the runtime enqueues the continuation once, after the last child reaches
 *any* terminal state, so a generation with failures still gets its continuation. The continuation has the unique
 key `barrier:<parent id>`, so a retried, discarded, or superseded child cannot enqueue it twice, and it is
 enqueued in the transaction that makes the last pending child terminal: its finalize, a cancel, or the sweep's
@@ -91,6 +91,14 @@ return flywheel.Result{
     Barrier:   &flywheel.Barrier{Kind: "finalize_batch"}, // runs once, when they are all terminal
 }, nil
 ```
+
+**The parent must outlive its children.** The barrier is stored on the parent's row, and the parent has finished
+by the time its children run. If [retention](scheduler-and-retention.md#retention) or a `PurgeJob` removes it before
+the last child ends, the continuation is never enqueued. Keep the retention window longer than your slowest
+batch, retries and pauses included. Children removed early are also missing from what the continuation reads.
+
+**A parent gets one continuation.** Its unique key names the parent, so a parent retried with `Force` that
+declares its barrier again enqueues no second one while the first continuation's row exists.
 
 The continuation's routing is resolved when the barrier is declared and stored with it: an empty
 `Queue`, `ExecutorClass`, or `Priority` on the `Barrier` takes the continuation kind's `Defaults` in the
