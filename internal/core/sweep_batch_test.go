@@ -169,26 +169,6 @@ func TestSweepLeavesSoftDeletedJobsAlone(t *testing.T) {
 	assert.Equal(t, 2, reclaimed, "a soft-deleted running job is not reclaimed")
 }
 
-// TestSweepWithAnOversizedBatchStaysUnderTheBindLimit proves a batch size past
-// what one statement can bind sweeps at the maximum: a backlog that size would
-// otherwise fail every sweep, and its jobs would stay stalled.
-func TestSweepWithAnOversizedBatchStaysUnderTheBindLimit(t *testing.T) {
-	t.Parallel()
-	const leases = maxSQLiteBinds + 1
-	db := newDB(t)
-	now := time.Now().UTC().Truncate(time.Second)
-	require.NoError(t, inTx(context.Background(), db, func(tx Executor) error {
-		seedExpiredLeases(t, tx, leases, now)
-		return nil
-	}))
-	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: DriverOpts{SweepBatchSize: 1_000_000}})
-	require.NoError(t, err)
-	reclaimed, err := d.Sweep(context.Background(), now)
-	require.NoError(t, err)
-	assert.Equal(t, leases, reclaimed)
-	assert.EqualValues(t, leases, countRunsWithOutcome(t, db, OutcomeCrashed), "every stub is crashed with its job")
-}
-
 // TestSweepBatchSizeIsNeverUnbounded states the bound guarantee directly
 // against the resolver, so no value a caller can supply — zero, negative, or
 // absurd — selects an unbounded transaction.

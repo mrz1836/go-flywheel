@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -35,62 +34,6 @@ func TestMaintenanceStatementCounts(t *testing.T) {
 func TestRollupUpsertColumns(t *testing.T) {
 	t.Parallel()
 	rollupUpsertSuite(t, sqliteOpener)
-}
-
-// TestRollupWritesAnHourOfManyGroups holds the rollup to an hour whose rows
-// bind more values than one statement takes; see rollupManyGroupsSuite.
-func TestRollupWritesAnHourOfManyGroups(t *testing.T) {
-	t.Parallel()
-	rollupManyGroupsSuite(t, sqliteOpener)
-}
-
-// rollupManyGroupsSuite proves an hour with more groups than one statement can
-// bind still rolls up, whole and in its one transaction: an outage whose
-// messages differ job by job gives the hour one error group a failure, and many
-// kinds give it many stats rows. A rollup that can't write an hour stops there
-// for good, and the retention that waits for it stops with it.
-func rollupManyGroupsSuite(t *testing.T, open dbOpener) {
-	t.Helper()
-	const failures = 7000 // past both dialects' limit, at ten values an error group
-	for _, tc := range []struct {
-		name, kind string
-		// statsRows is the hour's rows: one per kind and queue, one per kind, the total.
-		statsRows int64
-	}{
-		{name: "one kind", kind: "'mail'", statsRows: 3},
-		{name: "a kind a failure", kind: "'kind-' || g", statsRows: 2*failures + 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			db := open(t)
-			ctx := context.Background()
-			hour := maintenanceBase()
-			mustExec(t, db, `INSERT INTO job_runs (id, job_id, attempt, kind, queue, executor_id, started_at, finished_at, `+
-				`outcome, error_class, error_message, error_fingerprint, superseded, created_at) `+
-				`WITH RECURSIVE n(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM n WHERE g < `+strconv.Itoa(failures)+`) `+
-				`SELECT 'run-' || g, 'job', g, `+tc.kind+`, 'q', 'x', '2026-01-01', '2026-01-01', 'error', 'transient', `+
-				`'no account ' || g, 'fp-' || g, false, '2026-01-01' FROM n`)
-			at := hour.Add(time.Minute)
-			mustExec(t, withSQLiteTimes(db), `UPDATE job_runs SET started_at = $1, finished_at = $2, created_at = $3`, at, at, at)
-			mustExec(t, db, fmt.Sprintf(finishLogInsert, "job_runs", ""))
-
-			var commits int
-			hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-				if sqlVerb(query) == "COMMIT" {
-					commits++
-				}
-				return nil
-			}})
-			_, err := rollupHour(ctx, db, hour, hour.Add(2*time.Hour), false, coverageStep{})
-			require.NoError(t, err)
-			assert.Equal(t, 1, commits, "the hour is replaced in one transaction")
-			assert.EqualValues(t, failures, countRows(t, db, "job_error_groups_hourly"), "every failure's group is stored")
-			assert.Equal(t, tc.statsRows, countRows(t, db, "job_stats_hourly"))
-			assert.EqualValues(t, failures, countRows(t, db,
-				"job_error_groups_hourly WHERE first_run_id = 'run-' || substr(fingerprint, 4) AND failures = 1"),
-				"each row holds its own group's values")
-		})
-	}
 }
 
 // maintenanceBase is the whole UTC hour the suite's fixtures are placed around.

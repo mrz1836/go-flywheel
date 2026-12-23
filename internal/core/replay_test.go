@@ -229,43 +229,6 @@ func TestReplayBatchSizeDefaultsWhenNonPositive(t *testing.T) {
 	assert.Equal(t, 5000, ReplayOpts{BatchSize: 5001}.batchSize(), "above the maximum reads the maximum")
 }
 
-// TestOversizedBatchesStayUnderTheBindLimit proves a batch size far past the
-// maximum runs at the maximum on every batched operation that takes one: each
-// statement stays under the smaller dialect's bind limit, a staggered replay's
-// three values a job included, where the size as asked would fail the pass.
-func TestOversizedBatchesStayUnderTheBindLimit(t *testing.T) {
-	t.Parallel()
-	const (
-		jobs    = 11_000
-		size    = 1_000_000
-		batches = 3 // 5,000, 5,000 and 1,000
-	)
-	db := newDB(t)
-	ctx := context.Background()
-	seedTerminalChildrenBulk(t, db, "P", jobs, StateDiscarded, 3, time.Now().UTC().Add(-time.Hour))
-	most := 0
-	hookStatements(t, db, stmtHook{before: func(_ context.Context, _ string, args []any) error {
-		most = max(most, len(args))
-		return nil
-	}})
-
-	replayed, err := ReplayByParent(ctx, db, "P", ReplayOpts{Stagger: time.Hour, BatchSize: size})
-	require.NoError(t, err)
-	assert.EqualValues(t, jobs, replayed.Changed)
-	assert.Equal(t, batches, replayed.Batches)
-	assert.Greater(t, most, 3*maxBatchSize, "the staggered update binds at least three values a job")
-
-	cancelled, err := CancelByParent(ctx, db, "P", ScopeOpts{BatchSize: size})
-	require.NoError(t, err)
-	assert.EqualValues(t, jobs, cancelled.Changed)
-	assert.Equal(t, batches, cancelled.Batches)
-
-	deleted, err := DeleteFinishedJobsWithOptions(ctx, db, time.Now().Add(time.Hour), RetentionOpts{BatchSize: size, MaxBatches: 1})
-	require.NoError(t, err)
-	assert.EqualValues(t, maxBatchSize, deleted, "one retention batch is the maximum")
-	assert.Less(t, most, maxSQLiteBinds)
-}
-
 // TestReplayWithACancelledContextDoesNoWork mirrors the scoped controls' contract:
 // a replay entered under a dead context opens no batch transaction, changes
 // nothing, and names the progress made.

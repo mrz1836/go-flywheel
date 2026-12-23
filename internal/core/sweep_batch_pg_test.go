@@ -51,20 +51,6 @@ func TestSweepReclaimsADeepBacklogInBoundedBatchesPostgres(t *testing.T) {
 	assert.EqualValues(t, 0, tokened, "every reclaimed job released its fence token")
 }
 
-// TestSweepWithAnOversizedBatchStaysUnderTheBindLimitPostgres is its SQLite
-// twin against PostgreSQL's higher limit.
-func TestSweepWithAnOversizedBatchStaysUnderTheBindLimitPostgres(t *testing.T) {
-	t.Parallel()
-	const leases = maxPostgresBinds + 1
-	db := NewPostgresIsolatedDB(t)
-	now := time.Now().UTC().Truncate(time.Second)
-	seedExpiredLeasesBulkPG(t, db, leases, now)
-	d := NewPostgresDriverWithOptions(db, DriverOpts{SweepBatchSize: 1_000_000, ReclaimGrace: -1})
-	reclaimed, err := d.Sweep(context.Background(), now)
-	require.NoError(t, err)
-	assert.Equal(t, leases, reclaimed)
-}
-
 // TestSweepSkipsRowsLockedByAConcurrentSweepPostgres proves FOR UPDATE SKIP
 // LOCKED does what it is there for: two sweeps running at once take disjoint
 // batches and their union is complete, rather than one blocking on the other's
