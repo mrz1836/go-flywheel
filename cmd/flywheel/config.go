@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -93,6 +96,22 @@ type Config struct {
 	Runtime   RuntimeConfig   `yaml:"runtime"`
 	Log       LogConfig       `yaml:"log"`
 	Schedules []ScheduleEntry `yaml:"schedules"`
+	// Extra collects every other top-level key. Those starting with x- are the
+	// file's own, such as an anchor its schedules reuse; checkExtraKeys refuses
+	// the rest.
+	Extra map[string]any `yaml:",inline"`
+}
+
+// checkExtraKeys refuses a top-level key the config does not define, unless it
+// starts with x-, in the words the decoder refuses a nested one with. Of several
+// it names the first by name, so the error does not vary.
+func checkExtraKeys(extra map[string]any) error {
+	for _, key := range slices.Sorted(maps.Keys(extra)) {
+		if !strings.HasPrefix(key, "x-") {
+			return fmt.Errorf("field %s not found in the config", key)
+		}
+	}
+	return nil
 }
 
 // DBConfig selects the datastore. A non-empty Postgres DSN wins; otherwise the
@@ -359,6 +378,9 @@ func LoadConfig(path string) (*Config, error) {
 		// An empty file, or one of comments alone, holds no document: io.EOF.
 		if uerr := dec.Decode(&cfg); uerr != nil && !errors.Is(uerr, io.EOF) {
 			return nil, fmt.Errorf("parse %s: %w", path, uerr)
+		}
+		if kerr := checkExtraKeys(cfg.Extra); kerr != nil {
+			return nil, fmt.Errorf("parse %s: %w", path, kerr)
 		}
 	}
 

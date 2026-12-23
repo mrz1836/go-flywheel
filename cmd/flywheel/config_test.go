@@ -168,6 +168,28 @@ func TestLoadConfigRefusesUnknownKeys(t *testing.T) {
 	}
 }
 
+// TestLoadConfigAllowsExtensionKeys proves a top-level key starting with x- is
+// allowed, to hold an anchor the rest of the file reuses, and only there: below
+// the top level it is an unknown key like any other, and what an anchor holds is
+// still checked where it is used.
+func TestLoadConfigAllowsExtensionKeys(t *testing.T) {
+	t.Parallel()
+	const uses = "schedules:\n  - {slug: s, every: 1m, worker: exec, exec: {<<: *base, command: x}}\n"
+	cfg, err := LoadConfig(writeConfigFile(t, "x-base: &base {env: {A: \"1\"}, timeout_seconds: 30}\n"+uses))
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"A": "1"}, cfg.Schedules[0].Exec.Env)
+	assert.Equal(t, 30, cfg.Schedules[0].Exec.TimeoutSeconds)
+
+	for key, body := range map[string]string{
+		"x-nested":       "runtime:\n  x-nested: 1\n",
+		"xbase":          "xbase: {a: 1}\n",
+		"timeout_second": "x-base: &base {timeout_second: 30}\n" + uses,
+	} {
+		_, err := LoadConfig(writeConfigFile(t, body))
+		require.ErrorContains(t, err, "field "+key+" not found")
+	}
+}
+
 // TestLoadConfigAcceptsAnEmptyFile proves a file with nothing in it, or nothing
 // but comments, runs on the defaults.
 func TestLoadConfigAcceptsAnEmptyFile(t *testing.T) {

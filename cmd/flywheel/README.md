@@ -141,7 +141,8 @@ All commands take `--config <path>` (default `./flywheel.yaml`, else
 `$XDG_CONFIG_HOME/flywheel/flywheel.yaml`). With no file at the default path they
 run on the defaults, but a `--config` that names no file is an error. So is a key
 the config does not define: a misspelled setting stops the command and is named,
-instead of being ignored.
+instead of being ignored. A top-level key starting with `x-` is allowed, to hold a
+YAML anchor that several schedules share.
 
 `serve`, `doctor` and `migrate` migrate the database, so point them only at a database the runtime installs
 itself. If your own migration tool owns the schema, vendor the files with `flywheel schema export` and apply
