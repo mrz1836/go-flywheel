@@ -282,7 +282,7 @@ func followUpFromBarrierSpec(kind string, specJSON jsonText, parentID string) (F
 	if err := json.Unmarshal(specJSON, &spec); err != nil {
 		return FollowUp{}, nil, fmt.Errorf("jobs: unmarshal barrier spec: %w", err)
 	}
-	return FollowUp{
+	fu := FollowUp{
 		Kind:          kind,
 		Args:          spec.Args,
 		Queue:         spec.Queue,
@@ -290,9 +290,11 @@ func followUpFromBarrierSpec(kind string, specJSON jsonText, parentID string) (F
 		Priority:      spec.Priority,
 		Parent:        true,
 		UniqueKey:     "barrier:" + parentID,
-	}, &kindDefaults{
+	}
+	defaults := &kindDefaults{
 		maxAttempts: spec.MaxAttempts,
 		timeout:     time.Duration(spec.TimeoutMs) * time.Millisecond,
 		tags:        spec.Tags,
-	}, nil
+	}
+	return fu, defaults, nil
 }
