@@ -256,38 +256,6 @@ func readSQLiteTable(ctx context.Context, ex Executor, name string) (catalogTabl
 	return table, nil
 }
 
-// queryEach runs query on ex and calls each for every row, closing the rows
-// before it returns.
-func queryEach(ctx context.Context, ex Executor, query string, args []any, each func(Rows) error) error {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		if err := each(rows); err != nil {
-			return err
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	return rows.Close()
-}
-
-// sqliteDefaultText returns a SQLite column default as single-quoted text when
-// it is a double-quoted string, and as it is otherwise. A default cannot name a
-// column, so SQLite reads "x" there as the string 'x'. SQLite keeps a table's text
-// as it was created: tables from releases before the schema files hold string
-// defaults that way, and the schema files write them as standard SQL.
-func sqliteDefaultText(def string) string {
-	if len(def) < 2 || def[0] != '"' || def[len(def)-1] != '"' {
-		return def
-	}
-	inner := strings.ReplaceAll(def[1:len(def)-1], `""`, `"`)
-	return "'" + strings.ReplaceAll(inner, "'", "''") + "'"
-}
-
 // normalizeSQLiteTableSQL reduces the CREATE TABLE text SQLite stores for a
 // table to what its meaning depends on, so the text two routes wrote for one
 // table compares equal: identifiers lose their quotes (`…`, "…" or […]), a

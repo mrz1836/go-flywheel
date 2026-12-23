@@ -133,6 +133,25 @@ func queryStrings(ctx context.Context, ex Executor, query string, args ...any) (
 	return out, rows.Close()
 }
 
+// queryEach runs query on ex and calls each for every row, closing the rows
+// before it returns.
+func queryEach(ctx context.Context, ex Executor, query string, args []any, each func(Rows) error) error {
+	rows, err := ex.Query(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		if err := each(rows); err != nil {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return rows.Close()
+}
+
 // writeValueRows writes rows parenthesized tuples of cols placeholders each,
 // comma-separated and numbered $1 onward row after row: a multi-row insert's
 // VALUES list, or the list of a row-value IN. The placeholders are written
