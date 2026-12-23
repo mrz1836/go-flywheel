@@ -54,3 +54,15 @@ func TestNodeRegistryStatementCountsPostgres(t *testing.T) {
 		})
 	}
 }
+
+// TestNodeRegistryOutagePostgres is TestNodeRegistryOutage on PostgreSQL, where
+// a prune reads the database's clock first.
+func TestNodeRegistryOutagePostgres(t *testing.T) {
+	t.Parallel()
+	for _, schema := range registryPostgresSchemas() {
+		t.Run(schema.name, func(t *testing.T) {
+			t.Parallel()
+			registryOutageSuite(t, schema.open)
+		})
+	}
+}
