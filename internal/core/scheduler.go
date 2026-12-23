@@ -1036,7 +1036,9 @@ func (s *Scheduler) prunedOnItsCeiling(n int64) bool {
 // fire enqueues one job per due bucket of def its policies keep, advances the
 // definition's next_run_at past now, and records each bucket that enqueued in
 // the definition's history. A tick whose buckets all collided, or were all
-// skipped, advances the cursor alone, with one update.
+// skipped, advances the cursor alone, with one update. One whose enqueue fails
+// partway records the buckets that landed and leaves the cursor for the next
+// tick.
 //
 // The catch-up policy picks the buckets, from the most recent missed ones,
 // which the bucket arithmetic finds without listing the rest: CatchUpMissed
@@ -1084,7 +1086,7 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 	for _, bucket := range buckets {
 		id, ok, err := s.enqueueBucket(ctx, def, bucket)
 		if err != nil {
-			return len(fires), err
+			return len(fires), errors.Join(err, s.recordPartialFires(ctx, def, fires, now))
 		}
 		switch {
 		case ok:
@@ -1101,20 +1103,20 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 		}
 		return 0, nil
 	}
-	if err := s.advanceWithFires(ctx, def, fires, nextRun, now); err != nil {
+	if err := s.recordFires(ctx, def, fires, &nextRun, now); err != nil {
 		return len(fires), fmt.Errorf("jobs: advance periodic %q: %w", def.Slug, err)
 	}
 	return len(fires), nil
 }
 
-// advanceWithFires advances def's next_run_at to nextRun and records fires,
-// the buckets this tick enqueued, in its history, in one transaction. It reads
-// the row's history under a row lock on PostgreSQL, so a concurrent fire or
-// TriggerPeriodic rewrites the history after this one rather than over it, and
-// writes the cursor, last_enqueued_at, and the history together. A definition
-// deleted since the tick loaded it stays deleted.
-func (s *Scheduler) advanceWithFires(
-	ctx context.Context, def jobPeriodicRow, fires []periodicFireEntry, nextRun, now time.Time,
+// recordFires records fires, the buckets this tick enqueued, in def's history
+// and, with nextRun set, advances its next_run_at to it, in one transaction. It
+// reads the row's history under a row lock on PostgreSQL, so a concurrent fire
+// or TriggerPeriodic rewrites the history after this one rather than over it,
+// and writes the cursor, last_enqueued_at, and the history together. A
+// definition deleted since the tick loaded it stays deleted.
+func (s *Scheduler) recordFires(
+	ctx context.Context, def jobPeriodicRow, fires []periodicFireEntry, nextRun *time.Time, now time.Time,
 ) error {
 	return inTx(ctx, s.db, func(ex Executor) error {
 		row, found, err := lockPeriodicByID(ctx, ex, def.ID)
@@ -1125,13 +1127,38 @@ func (s *Scheduler) advanceWithFires(
 		if err != nil {
 			return err
 		}
-		return updatePeriodicColumns(ctx, ex, def.ID, map[string]any{
-			"next_run_at":      nextRun,
+		updates := map[string]any{
 			"updated_at":       now,
 			"last_enqueued_at": now,
 			"recent_jobs":      jsonOrNull(history),
-		})
+		}
+		if nextRun != nil {
+			updates["next_run_at"] = *nextRun
+		}
+		return updatePeriodicColumns(ctx, ex, def.ID, updates)
 	})
+}
+
+// partialFiresTimeout bounds how long a tick cut short waits to record the
+// fires it made.
+const partialFiresTimeout = 5 * time.Second
+
+// recordPartialFires records the fires that landed before an enqueue failed. The
+// cursor stays where it is, so the next tick enqueues the rest; the buckets that
+// landed collide then, which is why they are remembered here or never. It runs
+// though ctx has ended, since a shutdown or the end of a leader's term is one of
+// the ways an enqueue fails; a deposed leader's transaction is still refused by
+// its fence.
+func (s *Scheduler) recordPartialFires(ctx context.Context, def jobPeriodicRow, fires []periodicFireEntry, now time.Time) error {
+	if len(fires) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), partialFiresTimeout)
+	defer cancel()
+	if err := s.recordFires(ctx, def, fires, nil, now); err != nil {
+		return fmt.Errorf("jobs: record fires of periodic %q: %w", def.Slug, err)
+	}
+	return nil
 }
 
 // enqueueBucket enqueues one job for a single time bucket through the Client,

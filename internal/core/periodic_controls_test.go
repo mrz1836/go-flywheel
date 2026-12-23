@@ -540,6 +540,67 @@ func TestEveryFireIsRememberedNewestFirst(t *testing.T) {
 	fireHistorySuite(t, newDB(t))
 }
 
+// interruptedFireSuite proves a fire that fails partway through a backfill
+// remembers the buckets it did enqueue, whether the insert was refused or the
+// tick was cancelled, and leaves the cursor where it was, so the next tick
+// enqueues the rest: every job of the backfill ends up in the history once.
+func interruptedFireSuite(t *testing.T, newDB func(testing.TB) Executor) {
+	t.Helper()
+	for _, name := range []string{"the insert is refused", "the tick is cancelled"} {
+		t.Run(name, func(t *testing.T) {
+			db := newDB(t)
+			t0 := time.Now().UTC().Truncate(time.Minute)
+			at := pauseClock(t0)
+			s := tickingScheduler(t, db)
+			require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: "minutely", Kind: "k", Every: time.Minute, Active: true}))
+			due := mustPeriodic(t, db, "minutely").NextRunAt
+
+			ctx, cancel := context.WithCancel(at(3 * time.Minute))
+			defer cancel()
+			refused := errors.New("refused")
+			inserts := 0
+			hookStatements(t, db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+				if !strings.HasPrefix(normalizeSQL(query), "INSERT INTO jobs") {
+					return nil
+				}
+				if inserts++; inserts != 3 {
+					return nil
+				}
+				if name == "the tick is cancelled" {
+					cancel()
+					return ctx.Err()
+				}
+				return refused
+			}})
+
+			n, err := s.Tick(ctx)
+			require.Error(t, err)
+			require.Equal(t, 2, n)
+			history := mustHistory(t, db, "minutely")
+			require.Len(t, history, 2, "the two buckets that landed")
+			for i, f := range history {
+				bucket := t0.Add(time.Duration(2-i) * time.Minute)
+				assert.True(t, f.FiredAt.Equal(bucket), "%d fired at %s, not %s", i, f.FiredAt, bucket)
+				assert.Equal(t, firedJobID(t, db, "minutely", bucket), f.JobID)
+			}
+			row := mustPeriodic(t, db, "minutely")
+			assert.True(t, row.NextRunAt.Equal(due), "the cursor stays: the third bucket has not fired")
+			require.NotNil(t, row.LastEnqueuedAt)
+
+			n, err = s.Tick(at(3 * time.Minute))
+			require.NoError(t, err)
+			require.Equal(t, 1, n, "the next tick enqueues the bucket that failed")
+			assert.Len(t, mustHistory(t, db, "minutely"), 3)
+		})
+	}
+}
+
+// TestAnInterruptedFireIsRemembered runs the interrupted backfill on SQLite.
+func TestAnInterruptedFireIsRemembered(t *testing.T) {
+	t.Parallel()
+	interruptedFireSuite(t, func(t testing.TB) Executor { return newDB(t) })
+}
+
 // historyOutcomeSuite proves PeriodicHistory reports each fired job's state,
 // its latest run's outcome, and that run's finish time: a job that succeeded,
 // one discarded at its second attempt (the second attempt's outcome, not the

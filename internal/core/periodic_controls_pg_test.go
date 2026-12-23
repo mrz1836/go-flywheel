@@ -39,6 +39,13 @@ func TestEveryFireIsRememberedNewestFirstPostgres(t *testing.T) {
 	fireHistorySuite(t, NewPostgresIsolatedDB(t))
 }
 
+// TestAnInterruptedFireIsRememberedPostgres runs the interrupted backfill on
+// PostgreSQL.
+func TestAnInterruptedFireIsRememberedPostgres(t *testing.T) {
+	t.Parallel()
+	interruptedFireSuite(t, func(t testing.TB) Executor { return NewPostgresIsolatedDB(t) })
+}
+
 // TestPeriodicHistoryReportsEachJobsOutcomePostgres runs the history's read on
 // PostgreSQL.
 func TestPeriodicHistoryReportsEachJobsOutcomePostgres(t *testing.T) {
