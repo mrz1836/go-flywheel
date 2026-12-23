@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 
 	_ "github.com/glebarez/go-sqlite" // the SQLite database/sql driver the fixtures open, registered as "sqlite"
@@ -34,7 +35,27 @@ func openTestDB(t testing.TB, driver, dsn string) *testDB {
 		t.Fatalf("open %s database: %v", driver, err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
+	if strings.Contains(dsn, "mode=memory&cache=shared") {
+		keepMemoryDB(t, driver, dsn)
+	}
 	return newTestDB(db)
+}
+
+// keepMemoryDB holds a connection of its own to a shared in-memory SQLite
+// database until the test ends. SQLite drops the database when its last
+// connection closes, and database/sql closes one whose statement a cancelled
+// context cut off.
+func keepMemoryDB(t testing.TB, driver, dsn string) {
+	t.Helper()
+	db, err := sql.Open(driver, dsn)
+	if err != nil {
+		t.Fatalf("open %s database: %v", driver, err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	// The pool keeps the ping's connection idle, and so open.
+	if err := db.PingContext(context.Background()); err != nil {
+		t.Fatalf("hold %s database: %v", driver, err)
+	}
 }
 
 // session returns a handle on db's pool with a hook slot of its own, so a hook

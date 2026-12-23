@@ -27,7 +27,7 @@ var dbSeq atomic.Uint64
 // and returns the executor over it.
 func NewBareSQLite(t testing.TB) core.Executor {
 	t.Helper()
-	return core.WrapSQL(openSQLite(t, memoryDSN()))
+	return core.WrapSQL(openMemory(t))
 }
 
 // NewSQLDB opens a fresh in-memory SQLite database carrying the full runtime
@@ -36,7 +36,7 @@ func NewBareSQLite(t testing.TB) core.Executor {
 // flywheel.WrapSQL for the executor the runtime takes.
 func NewSQLDB(t testing.TB) *sql.DB {
 	t.Helper()
-	db := openSQLite(t, memoryDSN())
+	db := openMemory(t)
 	require.NoError(t, core.Migrate(t.Context(), core.WrapSQL(db)))
 	return db
 }
@@ -73,6 +73,20 @@ func openSQLite(t testing.TB, dsn string) *sql.DB {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	return db
+}
+
+// openMemory opens a database/sql pool on a fresh in-memory database and holds
+// one connection of its own to it until cleanup. SQLite drops a shared in-memory
+// database when its last connection closes, and database/sql closes one whose
+// statement a cancelled context cut off, so a test that cancels a Runner could
+// otherwise find its tables gone.
+func openMemory(t testing.TB) *sql.DB {
+	t.Helper()
+	dsn := memoryDSN()
+	keeper, err := openSQLite(t, dsn).Conn(context.Background())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = keeper.Close() })
+	return openSQLite(t, dsn)
 }
 
 // JobState reads the state column for jobID, or returns the empty string when

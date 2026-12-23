@@ -203,3 +203,16 @@ func TestWaitForJobStateTimesOutWithTheLastState(t *testing.T) {
 	require.True(t, failed)
 	assert.Equal(t, fmt.Sprintf(`job %s did not reach state "succeeded" within 200ms (last: "available")`, id), msg)
 }
+
+// TestInMemoryDatabaseOutlivesItsConnections proves the in-memory database stays
+// when the pool closes its last connection, as database/sql does with one whose
+// statement a cancelled context cut off.
+func TestInMemoryDatabaseOutlivesItsConnections(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewSQLDB(t)
+	db.SetMaxIdleConns(0) // every statement now closes the connection it used
+	for range 2 {
+		var n int
+		require.NoError(t, db.QueryRowContext(t.Context(), "SELECT count(*) FROM jobs").Scan(&n))
+	}
+}
