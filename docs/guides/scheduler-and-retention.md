@@ -18,20 +18,29 @@ to turn on retention and choose its windows, and the queue-health line it can lo
 ## Maintenance activities
 
 The `Scheduler` runs up to seven maintenance activities, each on its own goroutine and its own
-cadence: the periodic tick, the lease sweep, and — when you enable them — a retention prune, a
-queue-health heartbeat, the hourly stats rollup, the queue-depth sampler, and the reconcile that keeps
-declared periodics present.
+cadence. Two always run; the rest run when you turn them on:
 
-Independence is the point. A slow retention prune must not delay the lease sweep, because the sweep is
-the only path by which work lost to a crashed process comes back. An activity also never overlaps
-itself: the next pass starts only once the last has ended. One that takes longer than its interval is logged
+| Activity | Cadence | Turned on by |
+|---|---|---|
+| The [periodic](periodic-jobs.md) tick | `TickInterval` (1 s) | always |
+| The lease sweep | `SweepInterval` (30 s) | always |
+| The [retention](#retention) prune | `RetentionInterval` (1 h) | `RetentionMaxAge` or `AuditRetention` |
+| The [queue-health heartbeat](#the-queue-health-heartbeat) | `HealthSampleInterval` | `HealthSampleInterval` |
+| The hourly [stats rollup](observability.md#stats-by-queue-queue-history-and-error-groups) | `StatsRollupInterval` | `StatsRollupInterval` |
+| The queue-depth sampler | `QueueSampleInterval` | `QueueSampleInterval` |
+| The reconcile that keeps [declared periodics](periodic-jobs.md#declared-periodics) present | `ReconcileInterval` (1 min) | `Periodics` |
+
+A slow retention prune does not delay the lease sweep, which is the only path by which work lost to a crashed
+process comes back. An activity never overlaps itself: the next pass starts only once the last has ended. One that takes longer than its interval is logged
 at warn, as `jobs: maintenance pass took longer than its interval`, with the time it took. One is a slow pass;
-one after another means the interval is too short for your deployment.
+one after another means the interval is too short for your deployment. Each activity's first pass runs one interval
+after the scheduler starts, so a scheduler that restarts more often than that never runs it.
 
+<!-- snippet:node-scheduler -->
 ```go
 driver := flywheel.NewPostgresDriver(db)
 
-node, _ := flywheel.NewNode(flywheel.NodeConfig{
+node, err := flywheel.NewNode(flywheel.NodeConfig{
     Runners: []flywheel.RunnerConfig{{DB: db, Driver: driver, Registry: reg, Queues: queues}},
     Scheduler: &flywheel.SchedulerConfig{
         DB:     db,
@@ -43,10 +52,13 @@ node, _ := flywheel.NewNode(flywheel.NodeConfig{
 
 Left nil, `Driver` is a default one for the database's dialect. Pass the **same instance** your runners hold
 when it has options or a wrapper. The lease sweep is a database operation like any other: if you wrap your
-driver for metrics or tracing, the wrapper only sees the sweep when it is the wrapper you passed here. Give a wrapper an `Unwrap() flywheel.Driver` method
-that returns the driver inside it. Without one, the runtime can't see that driver: `CompleteTx` applies the
-default `DriverOpts` limits instead of yours, and `NewRunner` doesn't refuse a wrapped SQLite driver with a
-`Concurrency` above 1.
+driver for metrics or tracing, the wrapper only sees the sweep when it is the wrapper you passed here. Give a
+wrapper an `Unwrap() flywheel.Driver` method that returns the driver inside it. Without one, the runtime can't
+see that driver: `CompleteTx` applies the default `DriverOpts` limits instead of yours, and `NewRunner` doesn't
+refuse a wrapped SQLite driver with a `Concurrency` above 1.
+
+On SQLite, a scheduler first rewrites in UTC any time an earlier release stored in another zone, and starts no
+activity until that has succeeded ([Time](../DATABASE.md#time)).
 
 <br>
 
@@ -54,19 +66,26 @@ default `DriverOpts` limits instead of yours, and `NewRunner` doesn't refuse a w
 
 Run a scheduler on every node if you like: two replicas, a rolling deploy's overlap, or a fleet whose
 floor is two. Schedulers on one database elect a leader through a lease in `job_leaders`, timed by the
-database's clock, and only the leader runs these activities; the others stand by. A killed leader is
+database's clock, and only the leader runs these activities; the others stand by. Every scheduler still applies
+its declared periodics when it starts. A killed leader is
 replaced within about a lease and a poll (20 s by default), a paused one stands down at its own deadline
-before another could take over, and one that stops cleanly hands over at once. Every transaction a leader's
+before another could take over, and one that stops cleanly gives the lease up at once, for a standby to take at
+its next poll. Every transaction a leader's
 pass begins first checks the lease's fence, so a deposed leader cannot finish a pass after a takeover.
 
+<!-- snippet:leader -->
 ```go
 cfg := flywheel.SchedulerConfig{
+    DB: db, Client: client, Driver: driver,
     LeaderLease:         15 * time.Second, // the defaults
     LeaderRenewInterval: 5 * time.Second,
     LeaderPollInterval:  5 * time.Second,
 }
 view, err := flywheel.SchedulerLeader(ctx, db) // who leads, under which fence, until when
 ```
+
+`LeaderLease` must be more than twice `LeaderRenewInterval`, or `NewScheduler` refuses the config.
+`SchedulerLeader` returns `ErrNoLeader` on a database no scheduler has led.
 
 `Tick`, `Sweep`, `PruneRetention` and `RollupStats` still act when you call them yourself, leader or not.
 To sweep without a scheduler at hand, from a maintenance command say, call `flywheel.Sweep(ctx, db)`, or
@@ -78,9 +97,9 @@ at once instead of waiting out the lease its dead predecessor left. Every pass i
 predecessor that turns out to be alive is deposed, not doubled. Don't use it for replicas: each start
 would depose the leader.
 
-`Election: flywheel.ElectionOff` makes every scheduler run every activity again, as before the election;
-use it only to compare. The release that brings the election adds `job_leaders`: migrate before you deploy
-it. [`docs/CONTRACT.md`](../CONTRACT.md) states the guarantees,
+`Election: flywheel.ElectionOff` makes every scheduler run every activity; use it only to compare the two.
+With the election on, a scheduler refuses to start without the `job_leaders` table (`ErrSchemaOutdated`), so
+migrate before you deploy. [`docs/CONTRACT.md`](../CONTRACT.md) states the guarantees,
 [the runbook](../RUNBOOK.md#the-scheduler-elects-a-leader) the operator's view, and
 [`docs/TUNING.md`](../TUNING.md#scheduler-election) the settings.
 
@@ -88,9 +107,11 @@ it. [`docs/CONTRACT.md`](../CONTRACT.md) states the guarantees,
 
 ## Everything is bounded
 
-Both maintenance operations work in bounded batches, one transaction per batch, looping until the
-backlog is drained. No batch size — zero, negative, or unset — produces an unbounded transaction.
+The lease sweep and the retention prune work in bounded batches, one transaction per batch, looping until the
+backlog is drained. A batch is 1,000 jobs by default and 5,000 at most: a larger size reads as 5,000, and zero or
+less as the default.
 
+<!-- snippet:batch-sizes -->
 ```go
 // Tune the batches when the defaults do not fit your deployment.
 driver := flywheel.NewPostgresDriverWithOptions(db, flywheel.DriverOpts{SweepBatchSize: 2000})
@@ -108,14 +129,16 @@ unpruned row is only storage, while an unreclaimed lease is stalled work.
 A cancelled pass reports the rows it committed alongside the context error — the completed batches are
 not rolled back — so treat a non-nil error as "partial progress", not "nothing happened".
 
-The reads are bounded the same way. Every list read — `ListJobs`, `ListFinished`, `ListRunning`,
-`SlowRuns`, `RecentFailures`, `ListRuns`, `ListAudit`, `ListRunFinishes`, `RecentRunFinishes`, and
-`ListChildren` — returns at most `flywheel.MaxReadLimit` (200) rows: a
-larger `Limit` is clamped, so a handler can pass a request's limit straight through. `ListRuns` with no
+The reads are bounded the same way. Every read that takes a `Limit` — `QueryJobs`, `ListJobs`, `ListChildren`,
+`ListFinished`, `ListRunning`, `SlowRuns`, `RecentFailures`, `ErrorGroups`, `ListRuns`, `ListRunLogs`,
+`ListAudit`, `ListRunFinishes`, `RecentRunFinishes`, `ListNodes`, and `ListNodeStarts` — returns at most
+`flywheel.MaxReadLimit` (200) rows: a larger `Limit` is clamped, so a handler can pass a request's limit
+straight through. `ListRuns` with no
 `Limit` reads a job's newest 200 attempts; page past them with `BeforeAttempt`. `ChildOutputs` and
-`ChildOutputsWithOptions` are the one exception: with no `Limit` they read every matching child, the fold
+`ChildOutputsWithOptions` are the exception: with no `Limit` they read every matching child, the fold
 a barrier continuation needs, and `DriverOpts.BarrierMaxChildren` bounds that generation. `JobTree` has
-bounds of its own: 10 levels and 2,000 nodes at most.
+bounds of its own: 10 levels and 2,000 nodes at most. The lists your own code bounds (queues, schedules, and
+kinds) come back whole.
 
 <br>
 
@@ -124,9 +147,10 @@ bounds of its own: 10 levels and 2,000 nodes at most.
 Retention is **off by default**. `jobs` and `job_runs` otherwise grow forever: one row per job plus one
 per attempt, so a daemon at 1,000 jobs/day with 1.1 attempts/job accumulates roughly 800k rows a year.
 
-It is off rather than on because the runtime cannot know whether you treat `job_runs` as an audit
-record of record. Turn it on deliberately:
+It is off because the runtime cannot know whether you treat `job_runs` as your record of what ran. Turn it on
+deliberately:
 
+<!-- snippet:retention -->
 ```go
 cfg := flywheel.SchedulerConfig{
     RetentionMaxAge:   30 * 24 * time.Hour,
@@ -134,12 +158,12 @@ cfg := flywheel.SchedulerConfig{
 }
 ```
 
-**Choosing a window.** Longer than the longest question you ask of the audit trail. Thirty to ninety
-days suits most deployments; if you answer "what happened to this job last quarter", you need a
-quarter.
+**Choosing a window.** Keep jobs for as long as you ask what happened to them. Thirty to ninety days suits most
+deployments.
 
 **Before you enable it.** Run one bounded pass by hand and look at what it removes:
 
+<!-- snippet:bounded-prune -->
 ```go
 deleted, err := flywheel.DeleteFinishedJobsWithOptions(ctx, db, cutoff,
     flywheel.RetentionOpts{BatchSize: 100, MaxBatches: 1})
@@ -153,6 +177,7 @@ rollup has counted it.
 of them. `RetentionRules` keep the jobs a rule matches — a kind, a terminal state, or both — for the rule's
 own `MaxAge`, and `RetentionMaxAge` still applies to every job no rule matches:
 
+<!-- snippet:retention-rules -->
 ```go
 cfg := flywheel.SchedulerConfig{
     RetentionMaxAge: 30 * 24 * time.Hour,
@@ -186,7 +211,9 @@ the runs, and the runs before their jobs, which is contractual rather than incid
 `ON DELETE CASCADE` the reverse order lets the cascade do the work silently.
 
 Only terminal jobs are ever removed — succeeded, cancelled, discarded, and only those finalized before
-the cutoff. Pending and running work is never touched, whatever its age. A job's runs go with it, and so
+the cutoff. Pending and running work is never touched, whatever its age. A job deleted with `DeleteJob` goes by
+the same window, counted from when it finished, not from when it was deleted: `RestoreJob` works until then, and
+without retention a deleted job's row stays for good. A job's runs go with it, and so
 do their captured log lines, so a Scheduler with `RetentionMaxAge` set refuses to start without
 `job_run_logs` (`ErrSchemaOutdated`).
 
@@ -198,6 +225,7 @@ refusing duplicates for longer than the window, see [Replaying work](replay.md#r
 the history of who changed what outlives the jobs. Set `AuditRetention` to bound it; zero, the default,
 keeps every entry:
 
+<!-- snippet:audit-retention -->
 ```go
 cfg := flywheel.SchedulerConfig{
     RetentionMaxAge: 30 * 24 * time.Hour,
@@ -230,6 +258,7 @@ queue samples, the node rows, and the stats rollups, and `SchedulerConfig.SetRet
 }
 ```
 
+<!-- snippet:config-retention -->
 ```go
 cfg := flywheel.SchedulerConfig{DB: db, Client: client}
 cfg.SetRetention(jobs.Retention) // jobs is the host's validated config.JobsConfig
@@ -262,8 +291,12 @@ Set `HealthQueues` to have the pulse read only the queues whose lag matters. A h
 sign-up email queue beside a nightly import it paces on purpose would otherwise see the import's backlog
 as lag on every pulse, and an alarm on `oldest_ready_seconds` would fire for a queue that is behind by
 design. Every figure on the line then reads only those queues, and so does `Scheduler.SampleHealth`; the
-message and the field names stay the same, so a filter on the line keeps working. `slow_running` is
-still counted across every queue, since a stalled attempt matters wherever it runs.
+message and the field names stay the same, so a filter on the line keeps working.
+
+With the [stats rollup](observability.md#stats-by-queue-queue-history-and-error-groups) on, the line also
+carries `slow_running`: how many running attempts have run longer than both three times their kind's p99 and its
+p99 plus a minute. It is counted across every queue, whatever `HealthQueues` names, since a stalled attempt
+matters wherever it runs.
 
 <br>
 

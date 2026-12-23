@@ -22,6 +22,7 @@ runners' names, queues, executor classes, and slots, and every kind their regist
 heartbeats it with each runner's jobs in flight, rewrites it at once when `AddRunner` or `RemoveRunner`
 changes its runners, and stamps its stop time when `Run` returns:
 
+<!-- snippet:register-node -->
 ```go
 node, err := flywheel.NewNode(flywheel.NodeConfig{
     Runners:          runners,
@@ -32,13 +33,14 @@ node, err := flywheel.NewNode(flywheel.NodeConfig{
 })
 ```
 
-`ListNodes` lists the nodes that have not stopped, then, with `StoppedSince`, those that stopped since,
-each flagged `Stale` once it has gone `StaleAfter` (a minute by default) without a heartbeat — which is
-how a process that died looks, since it never wrote a stop time. A run belongs to the node whose
-`ExecutorID` matches the run's `executor_id` and whose span covers the run's start. A registering Node that
-runs a Scheduler deletes the rows of nodes silent for longer than `SchedulerConfig.NodeRetention`, at
-start and hourly. With `RegistryInterval` set, `Run` refuses to start, with `ErrSchemaOutdated`, until
-`job_nodes` exists; keep the interval well below `StaleAfter`.
+`ListNodes` lists the nodes that have not stopped, then, with `StoppedSince`, those that stopped since, each flagged
+`Stale` once it has gone `StaleAfter` (a minute by default) without a heartbeat — which is how a process that died
+looks, since it never wrote a stop time. `Leader` marks the node whose Scheduler
+[leads](scheduler-and-retention.md#one-leader-however-many-schedulers). A run belongs to the node whose `ExecutorID`
+matches the run's `executor_id` and whose span covers the run's start. A registering Node whose Scheduler leads
+deletes the rows of nodes silent for longer than `SchedulerConfig.NodeRetention`, at start and hourly; a Scheduler
+outside a registering Node deletes none. With `RegistryInterval` set, `Run` refuses to start, with
+`ErrSchemaOutdated`, until `job_nodes` exists; keep the interval well below `StaleAfter`.
 
 **Node starts, for deploy markers.** Each process start is a node row, so the registry is also a record of
 deploys. `ListNodeStarts` pages through every start in a window, live or stopped, oldest first, behind an
@@ -57,6 +59,7 @@ reserves a slot or asks its limiter, and leaves a paused queue out of its claims
 finish, the queue's jobs keep their states, and `ResumeQueue` lets them be claimed again. Each pause and
 resume records who ran it and why:
 
+<!-- snippet:pause-queue -->
 ```go
 ctx = flywheel.WithActor(ctx, flywheel.Actor{Type: flywheel.ActorUser, ID: userID, Reason: "provider outage"})
 if err := flywheel.PauseQueue(ctx, db, "mail"); err != nil {
@@ -87,13 +90,18 @@ covers the reads, the tables, and the rule that joins a run to its node, and the
 A host whose work comes and goes (a runner per tenant, per provider, or per any resource that is switched
 on and off) adds runners to a running `Node` and removes them again, without a restart:
 
+<!-- snippet:add-runner -->
 ```go
-node, _ := flywheel.NewNode(flywheel.NodeConfig{
+node, err := flywheel.NewNode(flywheel.NodeConfig{
     Runners:          []flywheel.RunnerConfig{baseRunner}, // stays for the node's life
     DrainTimeout:     30 * time.Second,
     RegistryInterval: 15 * time.Second,
 })
-go func() { _ = node.Run(ctx) }()
+if err != nil {
+    return err
+}
+stopped := make(chan error, 1)
+go func() { stopped <- node.Run(ctx) }() // returns once ctx ends and the runners have drained
 
 // The resource is switched on: start a runner for its queue.
 h, err := node.AddRunner(flywheel.RunnerConfig{
@@ -112,30 +120,30 @@ if err := node.RemoveRunner(ctx, h); err != nil {
     var timeout *flywheel.DrainTimeoutError
     if errors.As(err, &timeout) {
         // timeout.InFlight jobs are still running; the runner leaves by itself once they finish.
+        logger.Warn("provider-x is still draining", "in_flight", timeout.InFlight)
     }
 }
 ```
 
-**An added runner is covered as a configured one is.** `AddRunner` validates its config as `NewNode` does,
-through `NewRunner`, and refuses a `Name` another runner on the node already has with `ErrDuplicateRunner`;
-`Name` is optional, and unnamed runners never collide. On a running node the runner starts claiming at
-once. Before `Run` it waits and starts with the others, so a host can build its first set this way. A
-registering node lists it on its row, with its name and its registry's kinds, before `AddRunner` returns,
-and drops it as soon as `RemoveRunner` has removed it, without waiting for the next heartbeat. A requested
-drain and `Run`'s own drain stop and drain it with the rest, under the one `DrainTimeout`, and an error its
-`Run` returns stops the node, as a configured runner's does. Once a drain has begun, or `Run` has returned,
-`AddRunner` refuses with `ErrNodeDraining`.
+**An added runner is covered as a configured one is.** `AddRunner` validates its config as `NewNode` does, through
+`NewRunner`, gives it the node's `Observer` and `Wakeups` where it sets none, and refuses a `Name` another runner on
+the node already has with `ErrDuplicateRunner`; `Name` is optional, and unnamed runners never collide. On a running
+node the runner starts claiming at once. Before `Run` it waits and starts with the others, so a host can build its
+first set this way. A registering node lists it on its row, with its name and its registry's kinds, before `AddRunner`
+returns, and drops it as soon as `RemoveRunner` has removed it, without waiting for the next heartbeat. A requested
+drain and `Run`'s own drain stop and drain it with the rest, under the one `DrainTimeout`, and an error its `Run`
+returns stops the node, as a configured runner's does. Once a drain has begun, or `Run` has returned, `AddRunner`
+refuses with `ErrNodeDraining`.
 
-**What `RemoveRunner` waits for.** It stops the runner's claims and blocks until the jobs it has in flight
-finish, never cancelling one, bounded by its context and the node's `DrainTimeout`, whichever ends first.
-When the wait ends first it returns a `*DrainTimeoutError` naming the jobs still in flight, and the runner
-stays on the node, stopped: it keeps its name and its place on the row, is drained with the rest when the
-node drains, and leaves by itself once its last job finishes; calling `RemoveRunner` again waits for that
-again. A handle that names no runner on the node (the zero `RunnerHandle`, one from another node, or one
-whose runner has left) is refused with `ErrUnknownRunner`. Only `AddRunner` hands out handles, so the
-runners in `NodeConfig.Runners` stay for the node's life, and the first of them is always there for the
-registry and the default readiness check. Both calls are safe from any goroutine, during `Run` and during a
-drain.
+**What `RemoveRunner` waits for.** It stops the runner's claims and blocks until the jobs it has in flight finish,
+never cancelling one, bounded by its context and the node's `DrainTimeout`, whichever ends first. When the wait ends
+first it returns a `*DrainTimeoutError` naming the jobs still in flight, and the runner stays on the node, stopped: it
+keeps its name and its place on the row, is drained with the rest when the node drains, and leaves by itself once its
+last job finishes; calling `RemoveRunner` again waits for that again. A handle that names no runner on the node (the
+zero `RunnerHandle`, one from another node, or one whose runner has left) is refused with `ErrUnknownRunner`. Only
+`AddRunner` hands out handles, so the runners in `NodeConfig.Runners` stay for the node's life. The registry and the
+default readiness check use the database of the first of them, or the Scheduler's on a node configured with none. Both
+calls are safe from any goroutine, during `Run` and during a drain.
 
 <br>
 
@@ -146,12 +154,13 @@ soon as work is committed instead: in the same process directly, and across proc
 `LISTEN`/`NOTIFY`. Give every process a hub that notifies and listens, and hand it to the clients that enqueue
 and to the node:
 
+<!-- snippet:wakeups-hub -->
 ```go
 hub, err := flywheel.NewWakeupsWithOptions(flywheel.WakeupsOpts{Notify: true, Listen: true, DB: pgxexec.Wrap(pool)})
 if err != nil {
     return err
 }
-defer hub.Close()
+defer func() { _ = hub.Close() }()
 client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{Wakeups: hub})
 node, err := flywheel.NewNode(flywheel.NodeConfig{Runners: runners, Wakeups: hub}) // runs hub.Listen while it runs
 ```
@@ -163,6 +172,11 @@ milliseconds, on a connection of its own, never in your transaction. The listene
 another within milliseconds. Each side keeps one connection of `DB` out of the pool, so size it two larger. With
 bare runners rather than a `Node`, run the listener yourself: `go hub.Listen(ctx)`.
 
+**What needs a line of your own.** A control such as `RetryJob` or `ResumeQueue` takes a database, not a
+component, so it finds the hub on its context: `flywheel.WithWakeups(ctx, hub)`. An insert in your own
+transaction wakes nothing until you commit, which go-flywheel can't see: call `hub.Wake(ctx, queue)` once your
+commit returns, or give the transaction's executor an `AfterCommit` method (`AfterCommitter`).
+
 **Polling stays underneath.** A job scheduled for later and a retry's backoff are found by the poll, and so is
 anything a lost notification would have woken. The listener wakes all of its runners once on every connect, so a
 notification sent while it was reconnecting costs no poll. With the listener on, an idle `PollInterval` of 1–5
@@ -172,7 +186,8 @@ seconds keeps pick-up fast and the empty claims few ([docs/TUNING.md](../TUNING.
 over a `*pgxpool.Pool`, or `flywheel.WrapSQL` over a `*sql.DB` opened with `github.com/jackc/pgx/v5/stdlib`.
 Behind a transaction-mode pooler `LISTEN` succeeds and then hears nothing: the
 listener sends itself a probe through `DB` after each connect, and without it back logs `jobs: wake-up listener
-received no probe; polling only`. On SQLite there is no `LISTEN`: one warning, and the in-process wakes carry on.
+received no probe; polling only`. On SQLite there is neither: `NewWakeupsWithOptions` refuses `Notify`, and `Listen`
+logs one warning. Use `NewWakeups()` there, which wakes the runners in the process.
 A node's `/readyz` adds the listener's state below its verdict, `wake-up listener: listening`, without letting it
 change the status ([docs/RUNBOOK.md](../RUNBOOK.md#symptom-jobs-wake-up-listener-received-no-probe)).
 

@@ -19,8 +19,9 @@ it starts and keeps them present while it runs: a definition whose row goes miss
 restored from an older snapshot, a development database rebuilt from migrations under a running node,
 a `DeletePeriodic` — is re-created by the next reconcile pass and logged once, at warn.
 
+<!-- snippet:declared-periodics -->
 ```go
-node, _ := flywheel.NewNode(flywheel.NodeConfig{
+node, err := flywheel.NewNode(flywheel.NodeConfig{
     Runners: []flywheel.RunnerConfig{{DB: db, Driver: driver, Registry: reg, Queues: queues}},
     Scheduler: &flywheel.SchedulerConfig{
         DB:     db,
@@ -38,6 +39,9 @@ node, _ := flywheel.NewNode(flywheel.NodeConfig{
 |---|---|---|
 | `Periodics` | none | The definitions this host declares. Each is validated, and slugs must be unique, when the scheduler is constructed; `Run` applies them on start. |
 | `ReconcileInterval` | `1m` | How often a declared definition whose row is missing is re-created. A pass with nothing missing is one indexed read that writes nothing. Negative turns the pass off. |
+
+A definition sets exactly one of `Cron`, a standard five-field expression, and `Every`, a fixed interval of a
+second or more. **One that names no `Queue` enqueues on `periodic`,** so a runner must serve that queue.
 
 **A cron runs in the zone it is evaluated in, unless it names one.** A `Cron` with no zone fires in the
 zone of the Scheduler's clock (the default clock reads `time.Now()`, the process's local zone; one attached
@@ -118,10 +122,11 @@ comes back — including from a host a rolling deploy has not reached yet.
 Two policies on each definition decide which of its buckets fire: whether a bucket fires while the
 previous fire is still running, and which missed buckets fire after downtime. They are `PeriodicSpec`
 fields, set through `UpsertPeriodic` or `SchedulerConfig.Periodics` like the rest of a definition, and
-their zero values are what every schedule did before they existed.
+their zero values fire every bucket and catch up on missed ones.
 
+<!-- snippet:policies -->
 ```go
-flywheel.PeriodicSpec{
+spec := flywheel.PeriodicSpec{
     Slug: "daily-summary", Kind: "send_report", Cron: "CRON_TZ=UTC 0 9 * * *", Active: true,
     Overlap: flywheel.OverlapSkip, // never two at once
     CatchUp: flywheel.CatchUpNone, // after an outage, wait for tomorrow's 09:00
@@ -172,11 +177,10 @@ does, and returns it. The definition keeps its history and its pause, and one `f
 with the next fire before and after (`from`, `to`), records who skipped it. A definition whose next fire
 is already ahead is left alone, with nothing recorded, and jobs already enqueued are not touched.
 
-**Migrate before you deploy the release that brings the policies.** They are three columns of
-`job_periodics`, added by schema version 3 (`0003_periodic_policies.sql`), and a scheduler refuses to
-start without them (`ErrSchemaOutdated`, naming the columns). `Migrate` adds them; a host-owned schema
-applies the file with its own tool. A definition written before them reads as `OverlapAllow` and
-`CatchUpMissed` and fires exactly as it did.
+**The policies need schema version 3.** They are three columns of `job_periodics`
+(`0003_periodic_policies.sql`), and a scheduler refuses to start without them (`ErrSchemaOutdated`, naming the
+columns). `Migrate` adds them; a host-owned schema applies the file with its own tool. A definition written
+before the columns existed reads as `OverlapAllow` and `CatchUpMissed`.
 
 <br>
 
