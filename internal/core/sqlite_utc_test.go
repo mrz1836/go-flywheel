@@ -147,6 +147,9 @@ func mixedZoneTexts() []string {
 		"2026-03-08 14:30:00.500",
 		"2026-03-08 09:30:00.5 -0500 EST m=+0.012345",
 		"2026-03-08 20:00:00.5 +0530 +0530",
+		"2026-03-08 09:30:00,5-05:00",
+		"2026-03-08 14:30:00,5+00:00",
+		"2026-03-08 14:30:00.500000000001+00:00",
 	}
 }
 
@@ -321,6 +324,30 @@ func TestNormalizeRewritesInBatchesSQLite(t *testing.T) {
 	n, err = NormalizeRunTimestamps(context.Background(), db)
 	require.NoError(t, err)
 	assert.Zero(t, n)
+}
+
+// TestParseSQLiteTimeReadsEveryForm covers the forms without seconds, which no
+// fraction of a second can be written in, and what is no time.
+func TestParseSQLiteTimeReadsEveryForm(t *testing.T) {
+	t.Parallel()
+	for text, want := range map[string]string{
+		"2026-03-08T09:30Z":              "2026-03-08 09:30:00+00:00",
+		"2026-03-08 09:30-05:00":         "2026-03-08 14:30:00+00:00",
+		"2026-03-08T09:30":               "2026-03-08 09:30:00+00:00",
+		"2026-03-08":                     "2026-03-08 00:00:00+00:00",
+		"2026-03-08 09:30:00.1234567899": "2026-03-08 09:30:00.123456789+00:00",
+		"soon":                           "",
+		"1767225600":                     "",
+		"":                               "",
+	} {
+		at, ok := parseSQLiteTime(text)
+		if want == "" {
+			assert.False(t, ok, "%q is no time", text)
+			continue
+		}
+		require.True(t, ok, text)
+		assert.Equal(t, want, sqliteTimeText(at), text)
+	}
 }
 
 // TestNormalizeMergesOneInstantInTwoZonesSQLite proves two entries that are the

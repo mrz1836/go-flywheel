@@ -15,16 +15,17 @@ const normalizeBatchSize = 500
 
 // notUTCTimeSQL is the condition that a column holds a time in any text but the
 // one the core writes (sqliteTimeText): another offset, no offset, a T or a Z,
-// or a fraction with trailing zeros. A NULL is not matched. Text it does not
+// or a fraction with a comma, trailing zeros or more than nine digits. A NULL is
+// not matched. Text it does not
 // match sorts, and compares equal, as its instant does.
 //
 // It runs on every row at every start, so it is written to be cheap on the ones
 // it does not match: one pattern with nothing to backtrack over, then the
-// character before the offset, which in a fraction (text longer than a whole
-// second's 25) is never a zero.
+// shape of a fraction, for text longer than a whole second's 25: a point, at
+// most nine digits, and never a zero before the offset.
 func notUTCTimeSQL(column string) string {
-	return "(" + column + " NOT GLOB '????-??-?? ??:??:??*+00:00' OR (length(" + column + ") > 25 AND substr(" +
-		column + ", -7, 1) NOT BETWEEN '1' AND '9'))"
+	return fmt.Sprintf("(%[1]s NOT GLOB '????-??-?? ??:??:??*+00:00' OR (length(%[1]s) > 25 AND "+
+		"(length(%[1]s) > 35 OR substr(%[1]s, 20, 1) <> '.' OR substr(%[1]s, -7, 1) NOT BETWEEN '1' AND '9')))", column)
 }
 
 // timeTable is one of the runtime's tables as NormalizeRunTimestamps walks it:
@@ -296,7 +297,8 @@ func parseSQLiteTime(text string) (time.Time, bool) {
 	}
 	// Parse accepts a fraction after the seconds whether the layout has one or not.
 	for _, layout := range []string{
-		"2006-01-02 15:04:05Z07:00", "2006-01-02 15:04:05Z0700", "2006-01-02 15:04:05", "2006-01-02 15:04", "2006-01-02",
+		"2006-01-02 15:04:05Z07:00", "2006-01-02 15:04:05Z0700", "2006-01-02 15:04:05",
+		"2006-01-02 15:04Z07:00", "2006-01-02 15:04", "2006-01-02",
 	} {
 		// A year past 9999, or before 0, once in UTC has no form that sorts.
 		if at, err := time.Parse(layout, text); err == nil && at.UTC().Year() >= 0 && at.UTC().Year() <= 9999 {
