@@ -250,12 +250,12 @@ func (t completionTx) AfterCommit(fn func()) {
 	t.completion.deferWake(fn)
 }
 
-// driverOptsOf returns the options of d when it is a built-in driver, found as
-// requireDriverBeginner finds its executor, and the defaults for any other: the
+// driverOptsOf returns the options of d when it is, or unwraps to, a built-in
+// driver (builtinDriver), and the defaults for any other: the
 // follow-up limit and chunk size, the barrier's ceiling, and the output cap
 // CompleteTx applies as the driver's finalize would.
 func driverOptsOf(d Driver) DriverOpts {
-	switch drv := d.(type) {
+	switch drv := builtinDriver(d).(type) {
 	case *postgresDriver:
 		return drv.opts
 	case *sqliteDriver:

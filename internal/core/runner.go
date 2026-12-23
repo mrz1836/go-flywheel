@@ -446,7 +446,8 @@ type Runner struct {
 // finalize, so cfg.DB must be able to begin one (a Beginner, such as a wrapped
 // pool), and so must the executor a built-in Driver was built on: an executor
 // on a transaction is refused with a *ValidationError naming DB, or Driver. A
-// Driver of your own is not checked.
+// Driver of your own is not checked, unless it has an Unwrap method that leads to
+// a built-in one (see Driver).
 //
 //nolint:gocognit,gocyclo // straight-line config validation and zero-value defaulting
 func NewRunner(cfg RunnerConfig) (*Runner, error) {
@@ -478,7 +479,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if cfg.CancelOnLostClaim && cfg.HeartbeatInterval < 0 {
 		return nil, errRunnerCancelOnLostClaimNeedsHeartbeat
 	}
-	if _, isSQLite := cfg.Driver.(*sqliteDriver); isSQLite && cfg.Concurrency > 1 {
+	if _, isSQLite := builtinDriver(cfg.Driver).(*sqliteDriver); isSQLite && cfg.Concurrency > 1 {
 		return nil, ErrSQLiteConcurrency
 	}
 	chain, err := composeMiddleware(cfg.Middleware)

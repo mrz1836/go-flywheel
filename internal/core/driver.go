@@ -37,6 +37,18 @@ const (
 // two implementations — driver_postgres.go (FOR UPDATE SKIP LOCKED) and
 // driver_sqlite.go (BEGIN IMMEDIATE + serialized claim) — so the runtime code
 // above it never sees the SQL dialect.
+//
+// A Driver that wraps another, for metrics or tracing, should also have the
+// method
+//
+//	Unwrap() Driver
+//
+// returning the Driver it wraps. It is optional, and no part of this interface.
+// Through it the runtime finds the built-in driver inside, and holds the wrapper
+// to what that driver needs: NewRunner's ErrSQLiteConcurrency and the refusal of
+// a driver built on a transaction, and the DriverOpts limits CompleteTx applies.
+// Without it a wrapper is taken for a Driver of the host's own: the two checks
+// are skipped, and CompleteTx applies the default limits.
 type Driver interface {
 	// Dequeue atomically claims up to limit ready jobs from the given queues for
 	// the given executor class, leasing each for the lease duration. Unless
@@ -121,6 +133,29 @@ type Driver interface {
 	// sweeper holds the rest rather than that none remain. The next sweep takes
 	// them.
 	Sweep(ctx context.Context, now time.Time) (reclaimed int, err error)
+}
+
+// maxDriverWraps bounds how many wrappers builtinDriver looks through, so an
+// Unwrap that leads back to itself ends. No real stack of decorators comes near it.
+const maxDriverWraps = 100
+
+// builtinDriver returns the built-in driver d is, or wraps through Unwrap methods
+// (see Driver), and nil for a Driver of the host's own: one with no Unwrap on the
+// way, one whose Unwrap returns nil, or a cycle. It is how every check that
+// depends on the concrete driver finds it.
+func builtinDriver(d Driver) Driver {
+	for range maxDriverWraps {
+		switch d.(type) {
+		case *postgresDriver, *sqliteDriver:
+			return d
+		}
+		wrapper, ok := d.(interface{ Unwrap() Driver })
+		if !ok {
+			return nil
+		}
+		d = wrapper.Unwrap()
+	}
+	return nil
 }
 
 // defaultSweepBatchSize is the number of expired leases reclaimed per

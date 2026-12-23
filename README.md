@@ -2598,7 +2598,10 @@ node, _ := flywheel.NewNode(flywheel.NodeConfig{
 
 The `Driver` is required, and it should be the **same instance** your runners hold. The lease sweep is
 a database operation like any other: if you wrap your driver for metrics or tracing, the wrapper only
-sees the sweep when it is the wrapper you passed here.
+sees the sweep when it is the wrapper you passed here. Give a wrapper an `Unwrap() flywheel.Driver` method
+that returns the driver inside it. Without one, the runtime can't see that driver: `CompleteTx` applies the
+default `DriverOpts` limits instead of yours, and `NewRunner` doesn't refuse a wrapped SQLite driver with a
+`Concurrency` above 1.
 
 ### One leader, however many schedulers
 
