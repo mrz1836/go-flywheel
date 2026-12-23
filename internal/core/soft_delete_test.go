@@ -493,7 +493,9 @@ func readDeletedJobs(t *testing.T) func(db Executor) {
 		cursor, err := encodeQueryCursor(queryCursor{Sort: JobSortNewest, ID: "zz"})
 		require.NoError(t, err)
 		for _, q := range []JobQuery{
-			{Deleted: true}, {Deleted: true, Sort: JobSortOldest}, {Deleted: true, Cursor: cursor},
+			{Deleted: true},
+			{Deleted: true, Sort: JobSortOldest},
+			{Deleted: true, Cursor: cursor},
 			{Deleted: true, States: []JobState{StateSucceeded}},
 		} {
 			_, err := QueryJobs(context.Background(), db, q)
