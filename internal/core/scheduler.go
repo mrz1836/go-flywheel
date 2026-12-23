@@ -314,7 +314,9 @@ type SchedulerConfig struct {
 	// several (two replicas, a rolling deploy's overlap) is safe and costs no
 	// more than running one. The zero value and ElectionOn elect; ElectionOff
 	// runs every activity on every Scheduler, as before the election existed.
-	// Turn it off only to compare the two. NewSchedulerWithConfig refuses any
+	// Turn it off only to compare the two. ElectionSole elects too, for a host
+	// with one Scheduler on its database: that Scheduler leads as soon as it
+	// starts, even over the lease a crash left. NewSchedulerWithConfig refuses any
 	// other value.
 	//
 	// The leader holds a lease, a row of job_leaders timed by the database's
@@ -339,9 +341,10 @@ type SchedulerConfig struct {
 	Election ElectionMode
 	// LeaderLease is how long the leader's lease lasts from its last renewal: a
 	// crashed leader is replaced within about LeaderLease plus
-	// LeaderPollInterval. Zero (or negative) selects 15 seconds. It must be more
-	// than twice LeaderRenewInterval, or NewSchedulerWithConfig refuses it: the
-	// leader stands down one renewal interval before its lease runs out.
+	// LeaderPollInterval, or as soon as its successor starts with ElectionSole.
+	// Zero (or negative) selects 15 seconds. It must be more than twice
+	// LeaderRenewInterval, or NewSchedulerWithConfig refuses it: the leader stands
+	// down one renewal interval before its lease runs out.
 	LeaderLease time.Duration
 	// LeaderRenewInterval is how often the leader renews its lease, and how long
 	// it waits for one renewal or acquire. Zero (or negative) selects 5 seconds.
@@ -499,12 +502,12 @@ func NewSchedulerWithConfig(cfg SchedulerConfig) (*Scheduler, error) {
 // on, builds the Scheduler's elector with the defaults for any zero setting.
 func (s *Scheduler) configureElection(cfg SchedulerConfig) error {
 	switch cfg.Election {
-	case "", ElectionOn:
+	case "", ElectionOn, ElectionSole:
 	case ElectionOff:
 		return nil
 	default:
 		return fmt.Errorf("jobs: scheduler config: %w", newValidationError("election",
-			fmt.Sprintf("%q is neither %q nor %q", cfg.Election, ElectionOn, ElectionOff)))
+			fmt.Sprintf("%q is not %q, %q, or %q", cfg.Election, ElectionOn, ElectionSole, ElectionOff)))
 	}
 	lease, renew, poll := cfg.LeaderLease, cfg.LeaderRenewInterval, cfg.LeaderPollInterval
 	if lease <= 0 {
@@ -522,6 +525,7 @@ func (s *Scheduler) configureElection(cfg SchedulerConfig) error {
 				"one renewal interval before its lease runs out", lease, renew)))
 	}
 	s.elector = newElector(s.db, s.logger, lease, renew, poll)
+	s.elector.sole = cfg.Election == ElectionSole
 	return nil
 }
 
@@ -650,10 +654,11 @@ func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 //
 // With the election on (SchedulerConfig.Election, the default), Run first
 // campaigns for the lease, before any activity starts, so a lone Scheduler
-// leads from its first tick, and then renews it while it leads or campaigns
-// again every LeaderPollInterval while it stands by. Every activity but the
-// start-up apply's retry runs only while this Scheduler leads, each pass under
-// the lease's fence; one that stands by keeps its activities ticking and skips
+// leads from its first tick (after a crash, only once the dead leader's lease
+// has run out, unless Election is ElectionSole), and then renews it while it
+// leads or campaigns again every LeaderPollInterval while it stands by. Every
+// activity but the start-up apply's retry runs only while this Scheduler leads,
+// each pass under the lease's fence; one that stands by keeps its activities ticking and skips
 // every pass. Run gives the lease up as it returns, so a standby takes over at
 // its next poll. Each change of leadership is logged at warn, carrying the
 // fence and the holder: "jobs: scheduler leadership gained", "lost to another
@@ -684,7 +689,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	}
 	// The first campaign runs before any activity starts, so a lone Scheduler
 	// leads from its first tick.
-	s.elector.campaign(ctx)
+	s.elector.firstCampaign(ctx)
 	elected := make(chan struct{})
 	go func() {
 		defer close(elected)

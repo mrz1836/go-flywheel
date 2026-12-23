@@ -322,6 +322,7 @@ const (
 	DefaultTreeNodes         = core.DefaultTreeNodes
 	ElectionOff              = core.ElectionOff
 	ElectionOn               = core.ElectionOn
+	ElectionSole             = core.ElectionSole
 	ErrorFingerprintVersion  = core.ErrorFingerprintVersion
 	ErrorPermanent           = core.ErrorPermanent
 	ErrorTimeout             = core.ErrorTimeout

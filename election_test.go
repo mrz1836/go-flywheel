@@ -54,7 +54,8 @@ func (electArgs) Kind() string { return electKind }
 // schedule fires every second and whose sweep, retention pass and queue samples
 // run every second, over a database that prints a line for each transaction it
 // commits. It logs to stdout, so the parent reads the election's lines, and runs
-// until SIGTERM.
+// until SIGTERM. The input's election and lease, when set, are the Scheduler's
+// election mode and its leader's lease.
 func registerElectScenario() {
 	crashtest.Register("elect", func(ctx context.Context, in crashtest.Input) error {
 		sqlDB, err := openCrashDB(in["dsn"])
@@ -62,7 +63,14 @@ func registerElectScenario() {
 			return err
 		}
 		defer func() { _ = sqlDB.Close() }()
-		sched, err := newElectScheduler(&commitLog{Executor: flywheel.WrapSQL(sqlDB), seq: &atomic.Int64{}})
+		lease := electLease
+		if in["lease"] != "" {
+			if lease, err = time.ParseDuration(in["lease"]); err != nil {
+				return err
+			}
+		}
+		sched, err := newElectScheduler(&commitLog{Executor: flywheel.WrapSQL(sqlDB), seq: &atomic.Int64{}},
+			flywheel.ElectionMode(in["election"]), lease)
 		if err != nil {
 			return err
 		}
@@ -74,8 +82,11 @@ func registerElectScenario() {
 	})
 }
 
-// newElectScheduler builds the scenario's Scheduler over db.
-func newElectScheduler(db flywheel.Executor) (*flywheel.Scheduler, error) {
+// newElectScheduler builds the scenario's Scheduler over db, in the given
+// election mode under the given lease.
+func newElectScheduler(
+	db flywheel.Executor, mode flywheel.ElectionMode, lease time.Duration,
+) (*flywheel.Scheduler, error) {
 	driver := flywheel.NewSQLiteDriver(db)
 	if dialectOf(db) == flywheel.DialectPostgres {
 		driver = flywheel.NewPostgresDriver(db)
@@ -87,7 +98,8 @@ func newElectScheduler(db flywheel.Executor) (*flywheel.Scheduler, error) {
 		RetentionMaxAge:     time.Hour,
 		RetentionInterval:   electTick,
 		QueueSampleInterval: electTick,
-		LeaderLease:         electLease,
+		Election:            mode,
+		LeaderLease:         lease,
 		LeaderRenewInterval: electRenew,
 		LeaderPollInterval:  electRenew,
 		Periodics: []flywheel.PeriodicSpec{{
@@ -142,7 +154,13 @@ func (t *loggedTx) Commit(ctx context.Context) error {
 // Scheduler.
 func startElector(t *testing.T, dsn string) *crashtest.Child {
 	t.Helper()
-	c := crashtest.Start(t, "elect", crashtest.Input{"dsn": dsn})
+	return startElectorWith(t, crashtest.Input{"dsn": dsn})
+}
+
+// startElectorWith is startElector with the whole of the scenario's input given.
+func startElectorWith(t *testing.T, in crashtest.Input) *crashtest.Child {
+	t.Helper()
+	c := crashtest.Start(t, "elect", in)
 	c.WaitFor(t, "ready", crashStartTimeout)
 	return c
 }
@@ -302,4 +320,51 @@ func TestTwoSchedulersOnOneSQLiteFile(t *testing.T) {
 	t.Parallel()
 	db, dsn := newCrashWALFile(t)
 	twoSchedulersActOnce(t, db, dsn)
+}
+
+// soleLease is the lease of the restart test's leaders: far longer than the
+// test, so nothing in it takes over because a lease ran out.
+const soleLease = 10 * time.Minute
+
+// soleSchedulerRestartsAfterACrash is the proof both dialects share: a process
+// whose Scheduler leads is SIGKILLed, so it resigns nothing, and the process
+// started in its place, the only Scheduler on the database, takes the live lease
+// under a fence one higher and ticks within one interval of being ready.
+func soleSchedulerRestartsAfterACrash(t *testing.T, db flywheel.Executor, dsn string) {
+	t.Helper()
+	in := crashtest.Input{"dsn": dsn, "election": string(flywheel.ElectionSole), "lease": soleLease.String()}
+	a := startElectorWith(t, in)
+	waitForFires(t, db, 2)
+	require.True(t, leads(t, db, a))
+	before, ok := readElectLease(t, db)
+	require.True(t, ok)
+
+	a.Kill(t)
+	dead, err := flywheel.SchedulerLeader(context.Background(), db)
+	require.NoError(t, err)
+	require.False(t, dead.Expired, "the killed leader left its lease live")
+	fires := countFires(t, db)
+
+	b := startElectorWith(t, in)
+	ready := time.Now()
+	require.Eventually(t, func() bool { return countFires(t, db) > fires }, electTick+electSlack, 10*time.Millisecond,
+		"the restarted Scheduler did not tick within one interval; its predecessor's lease runs until %s\n%s",
+		dead.ExpiresAt, b.Output())
+	t.Logf("ticked %s after it was ready", time.Since(ready))
+	assert.True(t, leads(t, db, b))
+	after, ok := readElectLease(t, db)
+	require.True(t, ok)
+	assert.Equal(t, before.Fence+1, after.Fence)
+	assert.NotEqual(t, before.Holder, after.Holder)
+
+	waitForFires(t, db, countFires(t, db)+2)
+	assert.Zero(t, countDuplicateBuckets(t, db), "one job per bucket across the restart")
+}
+
+// TestSoleSchedulerLeadsAtOnceAfterACrash runs the restart on one SQLite WAL
+// file.
+func TestSoleSchedulerLeadsAtOnceAfterACrash(t *testing.T) {
+	t.Parallel()
+	db, dsn := newCrashWALFile(t)
+	soleSchedulerRestartsAfterACrash(t, db, dsn)
 }

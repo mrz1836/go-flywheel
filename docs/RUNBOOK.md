@@ -962,6 +962,13 @@ runner`) and one or two processes with `--role scheduler`; in code, leave `NodeC
 the runner nodes, or give a `Node` a `Scheduler` and no runner. The role separates load; the election
 already keeps the work single.
 
+**One scheduler, restarted by a supervisor.** After a crash such a process waits out its own dead
+predecessor's lease before it leads. `SchedulerConfig.Election: ElectionSole` removes the wait: its first
+campaign takes the lease whatever its expiry and raises the fence, logging the usual `leadership gained`. A
+predecessor still alive is deposed at its next pass. Leave it off wherever more than one scheduler runs on
+the database: two would depose each other at each start, which reads in the logs as `leadership lost to
+another holder` after every deploy or restart.
+
 **Turning it off.** `SchedulerConfig.Election: ElectionOff` makes every scheduler run every activity, as
 releases before the election did: two then double the sweep, retention and sampling. It exists to compare
 the two, not for production.

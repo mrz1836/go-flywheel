@@ -263,6 +263,15 @@ The guarantees, and what each rests on:
 or not the Scheduler leads.** The election gates only the activities `Run` drives, so a host that drives
 maintenance by hand keeps doing so. Two sweeps take disjoint batches, and fires collapse on their bucket.
 
+**`Sweep` and `SweepWithOptions` are the same pass without a Scheduler,** ungated in the same way. The
+driver decides the reclaim grace and the crash limit, so pass the runners' driver when it has options.
+
+**`SchedulerConfig.Election: ElectionSole` changes one thing: who may take a live lease.** The first campaign
+of `Run`, and only that one, takes the lease whatever its expiry and raises the fence. Every guarantee above
+that rests on the fence holds: a holder deposed this way writes nothing in its next pass. What it gives up is
+stability, since any Scheduler that starts in this mode deposes the leader, so it is for a host that runs one
+Scheduler by construction.
+
 **`SchedulerConfig.Election: ElectionOff` restores the behavior before the election:** every Scheduler
 runs every activity, and two double the sweep, retention and sampling load. Turn it off only to compare.
 [`RUNBOOK.md`](RUNBOOK.md#the-scheduler-elects-a-leader) has the operator's side.

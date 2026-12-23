@@ -2608,6 +2608,15 @@ view, err := flywheel.SchedulerLeader(ctx, db) // who leads, under which fence, 
 ```
 
 `Tick`, `Sweep`, `PruneRetention` and `RollupStats` still act when you call them yourself, leader or not.
+To sweep without a scheduler at hand, from a maintenance command say, call `flywheel.Sweep(ctx, db)`, or
+`SweepWithOptions` with the driver, client and observer your runners and scheduler use.
+
+**One scheduler by construction?** `Election: flywheel.ElectionSole` suits a supervised process with a
+database of its own: on start it takes the lease even from a live holder, so a restart after a crash leads
+at once instead of waiting out the lease its dead predecessor left. Every pass is still fenced, so a
+predecessor that turns out to be alive is deposed, not doubled. Don't use it for replicas: each start
+would depose the leader.
+
 `Election: flywheel.ElectionOff` makes every scheduler run every activity again, as before the election;
 use it only to compare. The release that brings the election adds `job_leaders`: migrate before you deploy
 it. [`docs/CONTRACT.md`](docs/CONTRACT.md) states the guarantees,

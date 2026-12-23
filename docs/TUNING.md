@@ -233,6 +233,10 @@ takeover happens against how often those statements run, and the leader's tolera
 - **`LeaderPollInterval` (5 s): how soon a standby notices.** Each standby tries to take the lease once a
   poll, so ten standbys at the default are two statements a second. Lower it for a faster takeover after
   a clean stop.
+- **`Election: ElectionSole`: no wait after a crash, for a host with one Scheduler.** Its first campaign takes
+  the lease whoever holds it, so a restarted process leads at once whatever `LeaderLease` is, which a long
+  lease otherwise delays. Use it only where one Scheduler runs on the database by construction; several would
+  depose each other at every start.
 - **Against `SweepInterval` (30 s).** The new leader's sweep runs on its own cadence after a takeover, so
   the worst delay a crashed worker's jobs see from a scheduler's crash is `LeaderLease +
   LeaderPollInterval + SweepInterval` on top of the lease recovery above. Keep the lease and the poll well
