@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Executors and middleware
 
 How to run one set of workers in two kinds of process, routed by executor class, and how to run your own code
@@ -17,6 +22,14 @@ around every attempt.
 One registry and one database can serve two kinds of process: a long-running pool, and a bounded one that must
 finish inside an invocation budget (Lambda, a Kubernetes Job, a CI step). `ExecutorClass`, a label you choose,
 routes jobs between them.
+
+```mermaid
+flowchart LR
+    P[Your producers] -->|"ExecutorClass: worker"| DB[(One database)]
+    P -->|"ExecutorClass: burst"| DB
+    DB -->|worker jobs| N["Long-running process<br>Node and scheduler"]
+    DB -->|burst jobs| R["Bounded process<br>RunUntilIdle, then exit"]
+```
 
 ```go
 // One registry, built once, compiled into both binaries. Both know every kind;
@@ -171,4 +184,4 @@ guarantees.
 
 ---
 
-[All documentation](../README.md) · Related: [Deploys and job kinds](deploys-and-kinds.md), [Workers and concurrency](workers-and-concurrency.md), [Observability](observability.md)
+**Next: [Observability](observability.md)** · [All documentation](../README.md) · Related: [Deploys and job kinds](deploys-and-kinds.md), [Workers and concurrency](workers-and-concurrency.md), [Observability](observability.md)

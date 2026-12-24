@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Schema setup
 
 How the runtime's tables, indexes and storage parameters get into your database: the two install paths,
@@ -169,4 +174,4 @@ matches:
 
 ---
 
-[All documentation](../README.md) · Related: [Deploys and job kinds](deploys-and-kinds.md), [The scheduler and retention](scheduler-and-retention.md)
+**Next: [The local daemon](local-daemon.md)** · [All documentation](../README.md) · Related: [Deploys and job kinds](deploys-and-kinds.md), [The scheduler and retention](scheduler-and-retention.md)

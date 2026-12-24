@@ -1,3 +1,8 @@
+<a href="../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../.github/IMAGES/logo-dark.svg">
+  <img src="../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Building dashboards and external platforms on flywheel
 
 This guide is for a dashboard, an admin console, an alerting job, or any other service that reads what a

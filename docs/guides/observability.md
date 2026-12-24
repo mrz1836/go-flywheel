@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Observability
 
 What the runtime reports and where to read it: attempt events, queue health and the metrics endpoint,
@@ -239,4 +244,4 @@ in any states, so a batch's view shows what has been produced before the batch h
 
 ---
 
-[All documentation](../README.md) · Related: [Operator API](operator-api.md), [Finding jobs](finding-jobs.md), [Run output, progress, and logs](run-output-and-logs.md)
+**Next: [Finding jobs](finding-jobs.md)** · [All documentation](../README.md) · Related: [Operator API](operator-api.md), [Finding jobs](finding-jobs.md), [Run output, progress, and logs](run-output-and-logs.md)

@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Enqueueing
 
 What a job carries from its producer, how to enqueue many jobs at once, and how a caller waits for a job's
@@ -244,4 +249,4 @@ including the rare collision whose holder finished before it could be named.
 
 ---
 
-[All documentation](../README.md) · Related: [Deploys and job kinds](deploys-and-kinds.md), [Batches and barriers](batches-and-barriers.md), [Finding jobs](finding-jobs.md)
+**Next: [Workers and concurrency](workers-and-concurrency.md)** · [All documentation](../README.md) · Related: [Deploys and job kinds](deploys-and-kinds.md), [Batches and barriers](batches-and-barriers.md), [Finding jobs](finding-jobs.md)

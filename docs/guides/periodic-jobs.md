@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Periodic jobs
 
 How to declare the jobs that run on a schedule, pause or trigger one, read its past and next fires, and decide
@@ -186,4 +191,4 @@ before the columns existed reads as `OverlapAllow` and `CatchUpMissed`.
 
 ---
 
-[All documentation](../README.md) · Related: [The scheduler and retention](scheduler-and-retention.md), [The local daemon](local-daemon.md), [Deploys and job kinds](deploys-and-kinds.md)
+**Next: [Executors and middleware](executors-and-middleware.md)** · [All documentation](../README.md) · Related: [The scheduler and retention](scheduler-and-retention.md), [The local daemon](local-daemon.md), [Deploys and job kinds](deploys-and-kinds.md)

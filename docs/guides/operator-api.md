@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Operator API
 
 How to serve the runtime's reads, and its controls when you turn them on, as JSON over HTTP from your own
@@ -73,4 +78,4 @@ bodies, the error codes, what a repeat of each write does, and the deadline;
 
 ---
 
-[All documentation](../README.md) · Related: [Job controls](job-controls.md), [Observability](observability.md), [Finding jobs](finding-jobs.md)
+**Next: [Operational runbook](../RUNBOOK.md)** · [All documentation](../README.md) · Related: [Job controls](job-controls.md), [Observability](observability.md), [Finding jobs](finding-jobs.md)

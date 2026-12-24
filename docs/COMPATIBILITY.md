@@ -1,3 +1,8 @@
+<a href="../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../.github/IMAGES/logo-dark.svg">
+  <img src="../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Compatibility
 
 What go-flywheel promises across releases: what an upgrade may change, how long a deprecated API stays,

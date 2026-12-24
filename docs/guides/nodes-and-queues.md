@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Nodes and queues
 
 How to see the processes running your jobs, drain one, pause a queue across the fleet, add and remove runners
@@ -195,4 +200,4 @@ change the status ([docs/RUNBOOK.md](../RUNBOOK.md#symptom-jobs-wake-up-listener
 
 ---
 
-[All documentation](../README.md) · Related: [Limits and admission](limits-and-admission.md), [Workers and concurrency](workers-and-concurrency.md), [The scheduler and retention](scheduler-and-retention.md)
+**Next: [The scheduler and retention](scheduler-and-retention.md)** · [All documentation](../README.md) · Related: [Limits and admission](limits-and-admission.md), [Workers and concurrency](workers-and-concurrency.md), [The scheduler and retention](scheduler-and-retention.md)

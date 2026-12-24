@@ -39,13 +39,18 @@ a sync replaces an edit made here. What is specific to this project goes in `doc
 | An example program | The Examples list in `docs/README.md`, and the count in both READMEs |
 | A logo, diagram or icon | `internal/brand`, which draws `.github/IMAGES/`: see [Brand](docs/CONVENTIONS.md#brand) |
 | A README figure, or the benchmark behind it | Both: `readme_test.go` compares them |
+| A job state, or how a lease, barrier, election or transaction works | The Mermaid diagram on its page, which no test checks |
 | A new, renamed or deleted page | `docs/README.md`; for a guide, also the guide list in `README.md` |
+| The order of the guides | The list in `README.md`, and each guide's "Next" link, which follow the same order |
 
 Regenerate the operator API's document, then read the diff:
 
 ```bash
 FLYWHEEL_UPDATE_GOLDEN=1 go test -run TestOpenAPIDocumentIsCurrent ./opsapi/
 ```
+
+Every page opens with the logo, linked to `README.md`: copy the header of a page in the same folder. A page a tool
+writes is listed in `generatedPages` in `docs_index_test.go` instead.
 
 ## Checking the docs
 

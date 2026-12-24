@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Deploys and job kinds
 
 What happens to a job of a kind only some of your runners know, how to ship a release that adds one, and how
@@ -250,4 +255,4 @@ checked at each insert, so a tag the limits refuse fails every insert of the kin
 
 ---
 
-[All documentation](../README.md) · Related: [Workers and concurrency](workers-and-concurrency.md), [Enqueueing](enqueueing.md), [Executors and middleware](executors-and-middleware.md)
+**Next: [Leases and cancellation](leases-and-cancellation.md)** · [All documentation](../README.md) · Related: [Workers and concurrency](workers-and-concurrency.md), [Enqueueing](enqueueing.md), [Executors and middleware](executors-and-middleware.md)

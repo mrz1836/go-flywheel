@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Replaying work
 
 How to run failed work again after an incident: replaying a parent's children, a kind or a time window, what a
@@ -113,4 +118,4 @@ the jobs are claimed once they are due: for that, give the runner a limiter (see
 
 ---
 
-[All documentation](../README.md) · Related: [Job controls](job-controls.md), [Batches and barriers](batches-and-barriers.md), [Deploys and job kinds](deploys-and-kinds.md)
+**Next: [Limits and admission](limits-and-admission.md)** · [All documentation](../README.md) · Related: [Job controls](job-controls.md), [Batches and barriers](batches-and-barriers.md), [Deploys and job kinds](deploys-and-kinds.md)

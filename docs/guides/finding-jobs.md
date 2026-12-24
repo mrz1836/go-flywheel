@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Finding jobs
 
 How to list and count the jobs a filter matches, and which optional indexes make a filter cheap on a large
@@ -94,4 +99,4 @@ million jobs, with and without its index, and each index's write cost. `flywheel
 
 ---
 
-[All documentation](../README.md) · Related: [Job controls](job-controls.md), [Observability](observability.md), [Operator API](operator-api.md)
+**Next: [Job controls](job-controls.md)** · [All documentation](../README.md) · Related: [Job controls](job-controls.md), [Observability](observability.md), [Operator API](operator-api.md)

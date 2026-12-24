@@ -95,3 +95,65 @@ func TestReadmeLinksEveryGuide(t *testing.T) {
 		assert.True(t, linked[filepath.ToSlash(guide)], "the README's guide table has no link to %s", guide)
 	}
 }
+
+// guideLink matches the first link in a guide's footer that names the next page.
+var guideLink = regexp.MustCompile(`\n\*\*Next: \[[^\]]+\]\(([^)]+)\)\*\* · \[All documentation\]\(\.\./README\.md\)`)
+
+// TestGuidesLeadToTheNext walks the "Next" links from the first guide the README
+// lists, and expects every guide in the README's order, then the runbook.
+func TestGuidesLeadToTheNext(t *testing.T) {
+	t.Parallel()
+	readme, err := os.ReadFile("README.md")
+	require.NoError(t, err)
+	_, list, ok := strings.Cut(string(readme), "\n## Guides\n")
+	require.True(t, ok, "the README has a Guides section")
+	var order []string
+	for _, m := range markdownLink.FindAllStringSubmatch(list, -1) {
+		if strings.HasPrefix(m[1], "docs/guides/") {
+			order = append(order, m[1])
+		}
+	}
+	require.NotEmpty(t, order)
+	for i, guide := range order {
+		want := "docs/RUNBOOK.md"
+		if i+1 < len(order) {
+			want = order[i+1]
+		}
+		page, err := os.ReadFile(guide) //nolint:gosec // a page the README links to
+		require.NoError(t, err)
+		next := guideLink.FindSubmatch(page)
+		if assert.NotNil(t, next, "%s has no link to the next guide", guide) {
+			assert.Equal(t, want, path.Join("docs/guides", string(next[1])), "%s leads out of the README's order", guide)
+		}
+	}
+}
+
+// generatedPages are written by a tool, which would drop a header added by hand.
+var generatedPages = map[string]bool{"docs/benchmarks/soak-1h-local.md": true}
+
+// TestPagesOpenWithTheLogo expects every page to start with the logo, linked to
+// the README, with an image for each theme that exists.
+func TestPagesOpenWithTheLogo(t *testing.T) {
+	t.Parallel()
+	attribute := regexp.MustCompile(`(?:href|src|srcset)="([^"]+)"`)
+	want := []string{"README.md", ".github/IMAGES/logo-dark.svg", ".github/IMAGES/logo-light.svg"}
+	for _, target := range want {
+		require.FileExists(t, target)
+	}
+	for _, page := range append(documentationPages(t), docsIndex) {
+		if generatedPages[page] {
+			continue
+		}
+		raw, err := os.ReadFile(page) //nolint:gosec // a page found under the repository
+		require.NoError(t, err)
+		header, _, ok := strings.Cut(string(raw), "\n\n# ")
+		if !assert.True(t, ok, "%s has nothing above its title", page) {
+			continue
+		}
+		var got []string
+		for _, m := range attribute.FindAllStringSubmatch(header, -1) {
+			got = append(got, path.Join(path.Dir(page), m[1]))
+		}
+		assert.Equal(t, want, got, "%s: the logo above the title", page)
+	}
+}
