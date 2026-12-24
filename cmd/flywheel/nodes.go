@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -51,14 +50,12 @@ func newNodesCmd(configPath *string) *cobra.Command {
 				return writeJSON(cmd.OutOrStdout(), nodes)
 			}
 			const stamp = "2006-01-02 15:04:05"
-			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			_, _ = fmt.Fprintln(tw, "ID\tHOST\tVERSION\tSTARTED\tHEARTBEAT\tSTATE\tRUNNERS")
+			t := newTable(cmd.OutOrStdout(), "ID", "HOST", "VERSION", "STARTED", "HEARTBEAT", "STATE", "RUNNERS")
 			for _, n := range nodes {
-				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-					n.ID, n.Host, orDash(n.Version), n.StartedAt.Format(stamp), n.HeartbeatAt.Format(stamp),
+				t.row(n.ID, n.Host, orDash(n.Version), n.StartedAt.Format(stamp), n.HeartbeatAt.Format(stamp),
 					nodeState(n), nodeRunners(n.Runners))
 			}
-			return tw.Flush()
+			return t.flush()
 		},
 	}
 	cmd.Flags().DurationVar(&stoppedSince, "stopped-since", 0,

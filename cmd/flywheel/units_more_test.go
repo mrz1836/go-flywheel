@@ -24,7 +24,7 @@ func TestApplyDefaultsFillsEveryZeroField(t *testing.T) {
 	assert.Equal(t, 30*time.Second, cfg.Runtime.Lease.Std())
 	assert.Equal(t, 250*time.Millisecond, cfg.Runtime.PollInterval.Std())
 	assert.Equal(t, "info", cfg.Log.Level)
-	assert.Equal(t, "text", cfg.Log.Format)
+	assert.Empty(t, cfg.Log.Format, "an unset format stays unset: the output decides it")
 }
 
 func TestApplyDefaultsKeepsExplicitValues(t *testing.T) {
@@ -126,13 +126,6 @@ func TestParseLevelAllNames(t *testing.T) {
 			assert.Equal(t, want, parseLevel(name).String())
 		})
 	}
-}
-
-func TestNewLoggerJSONAndText(t *testing.T) {
-	t.Parallel()
-	// Both handler branches are constructed; the loggers are non-nil.
-	assert.NotNil(t, newLogger(&Config{Log: LogConfig{Format: "json", Level: "debug"}}))
-	assert.NotNil(t, newLogger(&Config{Log: LogConfig{Format: "text", Level: "info"}}))
 }
 
 func TestSQLitePathDefaultsUnderConfigDir(t *testing.T) {

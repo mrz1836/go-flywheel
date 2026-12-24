@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"text/tabwriter"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -92,37 +91,35 @@ func runStats(ctx context.Context, w io.Writer, db flywheel.Executor, p flywheel
 func renderStatsText(w io.Writer, res flywheel.StatsResult, groupBy flywheel.StatsGroupBy) error {
 	_, _ = fmt.Fprintf(w, "flywheel stats: %s → %s\n",
 		res.From.Format(time.RFC3339), res.To.Format(time.RFC3339))
-	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	label := func(k flywheel.KindStats) string { return k.Kind }
-	header, total := "KIND", "TOTAL"
+	label := func(k flywheel.KindStats) []any { return []any{k.Kind} }
+	header, total := []string{"KIND"}, []any{"TOTAL"}
 	switch groupBy {
 	case flywheel.StatsByQueue:
-		label = func(k flywheel.KindStats) string { return k.Queue }
-		header = "QUEUE"
+		label = func(k flywheel.KindStats) []any { return []any{k.Queue} }
+		header = []string{"QUEUE"}
 	case flywheel.StatsByKindQueue:
-		label = func(k flywheel.KindStats) string { return k.Kind + "\t" + k.Queue }
-		header, total = "KIND\tQUEUE", "TOTAL\t"
+		label = func(k flywheel.KindStats) []any { return []any{k.Kind, k.Queue} }
+		header, total = []string{"KIND", "QUEUE"}, []any{"TOTAL", ""}
 	}
-	_, _ = fmt.Fprintln(tw, header+"\tATTEMPTS\tENQUEUED\tSUCCEEDED\tDISCARDED\tRETRIES\tSUCCESS%\tP50\tP95\tP99\tMAX\tWAIT P95")
+	t := newTable(w, append(header,
+		"ATTEMPTS", "ENQUEUED", "SUCCEEDED", "DISCARDED", "RETRIES", "SUCCESS%", "P50", "P95", "P99", "MAX", "WAIT P95")...)
 	for i := range res.Kinds {
-		writeStatsRow(tw, label(res.Kinds[i]), res.Kinds[i])
+		addStatsRow(t, label(res.Kinds[i]), res.Kinds[i])
 	}
-	writeStatsRow(tw, total, res.Total)
-	if err := tw.Flush(); err != nil {
+	addStatsRow(t, total, res.Total)
+	if err := t.flush(); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintln(w, describeCoverage(res.Coverage))
 	return nil
 }
 
-// writeStatsRow writes one group's (or the total's) row after its label
-// cells.
-func writeStatsRow(w io.Writer, label string, k flywheel.KindStats) {
-	_, _ = fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
-		label, k.Attempts, k.Enqueued, k.Succeeded, k.Discarded, k.Retries, formatSuccessRate(k),
+// addStatsRow adds one group's (or the total's) row after its label cells.
+func addStatsRow(t *table, label []any, k flywheel.KindStats) {
+	t.row(append(label, k.Attempts, k.Enqueued, k.Succeeded, k.Discarded, k.Retries, formatSuccessRate(k),
 		summaryDuration(k.Duration, k.Duration.P50), summaryDuration(k.Duration, k.Duration.P95),
 		summaryDuration(k.Duration, k.Duration.P99), summaryDuration(k.Duration, k.Duration.Max),
-		summaryDuration(k.QueueWait, k.QueueWait.P95))
+		summaryDuration(k.QueueWait, k.QueueWait.P95))...)
 }
 
 // describeCoverage renders how the window was served: from the rollups over

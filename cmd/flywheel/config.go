@@ -317,7 +317,7 @@ func (r RuntimeConfig) scheduleReconcileInterval() time.Duration {
 // LogConfig configures the daemon's structured logger.
 type LogConfig struct {
 	Level  string `yaml:"level"`  // debug|info|warn|error
-	Format string `yaml:"format"` // text|json
+	Format string `yaml:"format"` // text|json|pretty; empty picks by output (newLogHandler)
 }
 
 // ScheduleEntry is one declarative periodic job — a cron line replacement. It
@@ -354,7 +354,7 @@ func defaultConfig() Config {
 			PollInterval: Duration(250 * time.Millisecond),
 			Role:         roleAll,
 		},
-		Log: LogConfig{Level: "info", Format: "text"},
+		Log: LogConfig{Level: "info"},
 	}
 }
 
@@ -411,9 +411,6 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Log.Level == "" {
 		cfg.Log.Level = d.Log.Level
-	}
-	if cfg.Log.Format == "" {
-		cfg.Log.Format = d.Log.Format
 	}
 }
 

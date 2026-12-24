@@ -1,9 +1,7 @@
 package main
 
 import (
-	"fmt"
 	"strconv"
-	"text/tabwriter"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -54,17 +52,16 @@ func newRetentionCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), rows)
 			}
-			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			_, _ = fmt.Fprintln(tw, "KIND\tSTATE\tKEEP\tCUTOFF\tOLDEST\tDUE")
+			t := newTable(cmd.OutOrStdout(), "KIND", "STATE", "KEEP", "CUTOFF", "OLDEST", "DUE")
 			for _, r := range rows {
 				oldest := "-"
 				if r.Oldest != nil {
 					oldest = r.Oldest.UTC().Format(time.RFC3339)
 				}
-				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", orDash(r.Kind), orDash(string(r.State)),
+				t.row(orDash(r.Kind), stateCell(r.State),
 					ageCell(r.MaxAge), r.Cutoff.UTC().Format(time.RFC3339), oldest, dueCell(r.Due))
 			}
-			return tw.Flush()
+			return t.flush()
 		},
 	}
 	cmd.Flags().StringVar(&olderThan, "older-than", defaultPruneAge,

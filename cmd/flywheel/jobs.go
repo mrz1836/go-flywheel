@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -138,21 +137,22 @@ func newJobsLsCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), page)
 			}
-			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			header := "ID\tKIND\tQUEUE\tSTATE\tATTEMPT\tENQUEUED"
+			header := []string{"ID", "KIND", "QUEUE", "STATE", "ATTEMPT", "ENQUEUED"}
 			if q.Deleted {
-				header += "\tDELETED"
+				header = append(header, "DELETED")
 			}
-			_, _ = fmt.Fprintln(tw, header)
+			t := newTable(cmd.OutOrStdout(), header...)
 			for _, v := range page.Items {
-				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s",
-					v.ID, v.Kind, v.Queue, v.State, v.Attempt, v.EnqueuedAt.Local().Format("2006-01-02 15:04:05"))
-				if v.DeletedAt != nil {
-					_, _ = fmt.Fprintf(tw, "\t%s", v.DeletedAt.Local().Format("2006-01-02 15:04:05"))
+				row := []any{
+					v.ID, v.Kind, v.Queue, stateCell(flywheel.JobState(v.State)), v.Attempt,
+					v.EnqueuedAt.Local().Format("2006-01-02 15:04:05"),
 				}
-				_, _ = fmt.Fprintln(tw)
+				if v.DeletedAt != nil {
+					row = append(row, v.DeletedAt.Local().Format("2006-01-02 15:04:05"))
+				}
+				t.row(row...)
 			}
-			if err := tw.Flush(); err != nil {
+			if err := t.flush(); err != nil {
 				return err
 			}
 			if page.NextCursor != "" {
@@ -252,8 +252,7 @@ func runJobsRunning(ctx context.Context, w io.Writer, db flywheel.Executor, p fl
 	if asJSON {
 		return writeJSON(w, running)
 	}
-	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "JOB ID\tKIND\tQUEUE\tATTEMPT\tELAPSED\tLEASE\tBASELINE P99\tSLOW")
+	t := newTable(w, "JOB ID", "KIND", "QUEUE", "ATTEMPT", "ELAPSED", "LEASE", "BASELINE P99", "SLOW")
 	for i := range running {
 		r := running[i]
 		elapsed := "starting"
@@ -275,10 +274,9 @@ func runJobsRunning(ctx context.Context, w io.Writer, db flywheel.Executor, p fl
 		if r.Slow {
 			slow = "SLOW"
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d/%d\t%s\t%s\t%s\t%s\n",
-			r.JobID, r.Kind, r.Queue, r.Attempt, r.MaxAttempts, elapsed, lease, baseline, slow)
+		t.row(r.JobID, r.Kind, r.Queue, fmt.Sprintf("%d/%d", r.Attempt, r.MaxAttempts), elapsed, lease, baseline, slow)
 	}
-	return tw.Flush()
+	return t.flush()
 }
 
 // newJobsInspectCmd shows a job in full and its run history, its args bounded
@@ -345,7 +343,7 @@ func newJobsTreeCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), res)
 			}
-			writeTreeNode(cmd.OutOrStdout(), res.Root)
+			writeTreeNode(cmd.OutOrStdout(), screenFor(cmd.OutOrStdout()), res.Root)
 			if res.Truncated {
 				_, _ = fmt.Fprintln(cmd.OutOrStdout(),
 					"truncated: a bound left children unlisted; raise --depth or --nodes to see more")
@@ -361,10 +359,11 @@ func newJobsTreeCmd(configPath *string) *cobra.Command {
 
 // writeTreeNode writes n and the nodes listed under it, one line each, indented
 // two spaces a level: the job's id, kind, state, and how many children it has.
-func writeTreeNode(w io.Writer, n flywheel.JobTreeNode) {
-	_, _ = fmt.Fprintf(w, "%s%s  %s  %s  children: %d\n", strings.Repeat("  ", n.Depth), n.ID, n.Kind, n.State, n.ChildCount)
+func writeTreeNode(w io.Writer, s screen, n flywheel.JobTreeNode) {
+	_, _ = fmt.Fprintf(w, "%s%s  %s  %s  children: %d\n", strings.Repeat("  ", n.Depth), n.ID, n.Kind,
+		s.paint(stateColor(flywheel.JobState(n.State)), n.State), n.ChildCount)
 	for _, c := range n.Children {
-		writeTreeNode(w, c)
+		writeTreeNode(w, s, c)
 	}
 }
 
@@ -399,13 +398,12 @@ which source, and the reason they gave. The history outlives the job.`,
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), page)
 			}
-			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			_, _ = fmt.Fprintln(tw, "WHEN\tACTION\tACTOR\tSOURCE\tREASON")
+			t := newTable(cmd.OutOrStdout(), "WHEN", "ACTION", "ACTOR", "SOURCE", "REASON")
 			for _, e := range page.Entries {
-				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", e.CreatedAt.UTC().Format(time.RFC3339), e.Action,
+				t.row(e.CreatedAt.UTC().Format(time.RFC3339), e.Action,
 					actorLabel(e.Actor), orDash(e.Actor.Source), orDash(e.Actor.Reason))
 			}
-			if err := tw.Flush(); err != nil {
+			if err := t.flush(); err != nil {
 				return err
 			}
 			if page.NextCursor != "" {
@@ -461,17 +459,15 @@ sequence number printed.`,
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), lines)
 			}
-			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			_, _ = fmt.Fprintln(tw, "SEQ\tTIME\tLEVEL\tMESSAGE\tATTRS")
+			t := newTable(cmd.OutOrStdout(), "SEQ", "TIME", "LEVEL", "MESSAGE", "ATTRS")
 			for _, l := range lines {
 				attrs := "-"
 				if len(l.Attrs) > 0 {
 					attrs = string(l.Attrs)
 				}
-				_, _ = fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\n", l.Seq, l.LoggedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
-					l.Level, l.Message, attrs)
+				t.row(l.Seq, l.LoggedAt.UTC().Format("2006-01-02T15:04:05.000Z"), l.Level, l.Message, attrs)
 			}
-			return tw.Flush()
+			return t.flush()
 		},
 	}
 	cmd.Flags().IntVar(&after, "after", 0, "print the lines after this sequence number")
@@ -499,7 +495,7 @@ func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRu
 	field := func(label, value string) { _, _ = fmt.Fprintf(out, "  %-9s %s\n", label+":", value) }
 	field("kind", job.Kind)
 	field("queue", job.Queue)
-	state := job.State
+	state := screenFor(out).paint(stateColor(flywheel.JobState(job.State)), job.State)
 	if job.CancelPending {
 		state += " (cancel pending)"
 	}
@@ -538,12 +534,11 @@ func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRu
 	}
 	field("runs", strconv.Itoa(len(runs)))
 
-	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "  RUN ID\tOUTCOME\tEXECUTOR\tSTARTED")
+	t := newTable(out, "  RUN ID", "OUTCOME", "EXECUTOR", "STARTED")
 	for _, r := range runs {
-		_, _ = fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", r.ID, r.Outcome, orDash(r.ExecutorClass), r.StartedAt.Format("15:04:05"))
+		t.row("  "+r.ID, outcomeCell(r.Outcome), orDash(r.ExecutorClass), r.StartedAt.Format("15:04:05"))
 	}
-	if err := tw.Flush(); err != nil {
+	if err := t.flush(); err != nil {
 		return err
 	}
 	// Show the captured output and error for runs that recorded them — for the

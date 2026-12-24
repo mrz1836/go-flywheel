@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"text/tabwriter"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -164,6 +163,7 @@ func gatherStatus(ctx context.Context, db flywheel.Executor, cfg *Config, now ti
 
 // renderStatusText writes the human-readable status report to w.
 func renderStatusText(w io.Writer, r statusReport) error {
+	s := screenFor(w)
 	_, _ = fmt.Fprintln(w, "flywheel status:")
 	_, _ = fmt.Fprintf(w, "  database:     %s\n", r.Database)
 	_, _ = fmt.Fprintf(w, "  leader:       %s\n", leaderLine(r.Leader, r.SampledAt))
@@ -173,7 +173,8 @@ func renderStatusText(w io.Writer, r statusReport) error {
 	_, _ = fmt.Fprintf(w, "  lag:          %s (oldest claimable job)\n", formatLag(r.Health.OldestReadyAge))
 	_, _ = fmt.Fprintf(w, "  jobs:         %d total\n", r.Overview.Total)
 	for _, st := range statusStateOrder {
-		_, _ = fmt.Fprintf(w, "    %-11s %d\n", string(st), r.Overview.CountsByState[string(st)])
+		_, _ = fmt.Fprintf(w, "    %s %d\n", s.paint(stateColor(st), fmt.Sprintf("%-11s", string(st))),
+			r.Overview.CountsByState[string(st)])
 	}
 
 	active := 0
@@ -184,29 +185,27 @@ func renderStatusText(w io.Writer, r statusReport) error {
 	}
 	_, _ = fmt.Fprintf(w, "  schedules:    %d active / %d total\n", active, len(r.Schedules))
 	if active > 0 {
-		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+		t := newTable(w)
 		for i := range r.Schedules {
-			s := r.Schedules[i]
-			if !s.Active {
+			p := r.Schedules[i]
+			if !p.Active {
 				continue
 			}
-			_, _ = fmt.Fprintf(tw, "    - %s\t%s\t%s\tnext %s\n",
-				s.Slug, s.Kind, scheduleWhen(s), s.NextRunAt.Local().Format("2006-01-02 15:04:05"))
+			t.row("    - "+p.Slug, p.Kind, scheduleWhen(p), "next "+p.NextRunAt.Local().Format("2006-01-02 15:04:05"))
 		}
-		if err := tw.Flush(); err != nil {
+		if err := t.flush(); err != nil {
 			return err
 		}
 	}
 
 	_, _ = fmt.Fprintf(w, "  recent failures (last 24h): %d\n", len(r.Failures))
 	if len(r.Failures) > 0 {
-		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+		t := newTable(w)
 		for i := range r.Failures {
 			f := r.Failures[i]
-			_, _ = fmt.Fprintf(tw, "    - %s\t%s\t%s: %s\n",
-				f.Kind, f.JobID, orDash(f.ErrorClass), truncateMessage(f.ErrorMessage))
+			t.row("    - "+f.Kind, f.JobID, orDash(f.ErrorClass)+": "+truncateMessage(f.ErrorMessage))
 		}
-		if err := tw.Flush(); err != nil {
+		if err := t.flush(); err != nil {
 			return err
 		}
 	}

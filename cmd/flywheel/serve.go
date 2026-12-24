@@ -118,6 +118,7 @@ func serve(
 		}
 	}
 
+	writeServeBanner(os.Stderr, cfg)
 	logger.Info("flywheel serve: started",
 		"version", resolveVersion(),
 		"role", cfg.Runtime.Role,

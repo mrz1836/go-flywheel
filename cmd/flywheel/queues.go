@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"text/tabwriter"
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/spf13/cobra"
@@ -34,8 +33,7 @@ func newQueuesCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), queues)
 			}
-			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			_, _ = fmt.Fprintln(tw, "QUEUE\tREADY\tAHEAD\tRUNNING\tPAUSED-JOBS\tPAUSED\tBY\tREASON")
+			t := newTable(cmd.OutOrStdout(), "QUEUE", "READY", "AHEAD", "RUNNING", "PAUSED-JOBS", "PAUSED", "BY", "REASON")
 			for _, q := range queues {
 				paused, by, reason := "-", "-", "-"
 				if q.IsPaused {
@@ -44,10 +42,9 @@ func newQueuesCmd(configPath *string) *cobra.Command {
 						by, reason = actorLabel(*q.PausedBy), orDash(q.PausedBy.Reason)
 					}
 				}
-				_, _ = fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n",
-					q.Queue, q.Ready, q.ScheduledAhead, q.Running, q.Paused, paused, by, reason)
+				t.row(q.Queue, q.Ready, q.ScheduledAhead, q.Running, q.Paused, paused, by, reason)
 			}
-			return tw.Flush()
+			return t.flush()
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON instead of a table")

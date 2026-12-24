@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"text/tabwriter"
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/spf13/cobra"
@@ -39,17 +38,16 @@ func newLimitsCmd(configPath *string) *cobra.Command {
 				return writeJSON(cmd.OutOrStdout(), infos)
 			}
 			const stamp = "2006-01-02 15:04:05"
-			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			_, _ = fmt.Fprintln(tw, "RESOURCE\tTOKENS\tHELD\tNEXT-EXPIRY\tMAX-CONCURRENT\tRATE\tBURST")
+			t := newTable(cmd.OutOrStdout(), "RESOURCE", "TOKENS", "HELD", "NEXT-EXPIRY", "MAX-CONCURRENT", "RATE", "BURST")
 			for _, l := range infos {
 				expiry := "-"
 				if l.NextHoldExpiry != nil {
 					expiry = l.NextHoldExpiry.Local().Format(stamp)
 				}
-				_, _ = fmt.Fprintf(tw, "%s\t%d\t%d\t%s\t%s\t%s\t%s\n", l.Resource, l.Tokens, l.Held, expiry,
+				t.row(l.Resource, l.Tokens, l.Held, expiry,
 					limitCell(l.Overrides.MaxConcurrent, "-"), limitCell(l.Overrides.Rate, "-"), limitCell(l.Overrides.Burst, "-"))
 			}
-			return tw.Flush()
+			return t.flush()
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON instead of a table")

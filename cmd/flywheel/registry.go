@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"strings"
@@ -213,16 +214,25 @@ func declaresSchedule(cfg *Config, slug string) bool {
 	return false
 }
 
-// newLogger builds the structured logger the daemon and commands log through.
+// newLogger builds the structured logger the daemon and commands log through,
+// on stderr.
 func newLogger(cfg *Config) *slog.Logger {
-	opts := &slog.HandlerOptions{Level: parseLevel(cfg.Log.Level)}
-	var handler slog.Handler
-	if strings.EqualFold(cfg.Log.Format, "json") {
-		handler = slog.NewJSONHandler(os.Stderr, opts)
-	} else {
-		handler = slog.NewTextHandler(os.Stderr, opts)
+	return slog.New(newLogHandler(os.Stderr, cfg.Log))
+}
+
+// newLogHandler builds the handler log selects over w. An unset format is
+// pretty when w is a terminal and text everywhere else, so what a service or a
+// file gets never depends on who is watching.
+func newLogHandler(w io.Writer, log LogConfig) slog.Handler {
+	opts := &slog.HandlerOptions{Level: parseLevel(log.Level)}
+	switch format := strings.ToLower(log.Format); {
+	case format == "json":
+		return slog.NewJSONHandler(w, opts)
+	case format == "pretty", format == "" && screenFor(w).terminal:
+		return newPrettyHandler(w, opts.Level)
+	default:
+		return slog.NewTextHandler(w, opts)
 	}
-	return slog.New(handler)
 }
 
 // parseLevel maps a level name to slog.Level, defaulting to info.

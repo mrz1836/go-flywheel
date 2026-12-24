@@ -16,6 +16,10 @@ flywheel doctor    # validate the config and create or upgrade the schema
 flywheel serve     # run the runners and the scheduler until Ctrl+C
 ```
 
+In a terminal, `serve` starts with a short banner and logs in a format made for reading, `log.format: pretty`. As a
+service, or with its output in a file, it logs plain `text`; set `log.format` to `text` or `json` to choose one
+everywhere ([In a terminal](../../cmd/flywheel/README.md#in-a-terminal)).
+
 From another terminal, inspect it:
 
 ```bash
