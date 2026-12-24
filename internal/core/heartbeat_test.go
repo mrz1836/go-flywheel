@@ -26,12 +26,13 @@ type captureHandler struct {
 	records  []captured
 }
 
-// captured is one handled record's message plus a snapshot of its attributes,
+// captured is one handled record's message and level plus a snapshot of its attributes,
 // which is what lets a test assert on a logged *count* rather than only on the
 // fact that a message appeared. Attributes are snapshotted at handle time
 // because slog.Record's attribute storage is not safe to read later.
 type captured struct {
 	message string
+	level   slog.Level
 	attrs   map[string]slog.Value
 }
 
@@ -47,7 +48,7 @@ func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.messages = append(h.messages, r.Message)
-	h.records = append(h.records, captured{message: r.Message, attrs: attrs})
+	h.records = append(h.records, captured{message: r.Message, level: r.Level, attrs: attrs})
 	return nil
 }
 
