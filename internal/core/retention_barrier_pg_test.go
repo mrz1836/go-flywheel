@@ -31,10 +31,19 @@ func TestRetentionReadsAParentIDOfAnotherTypePostgres(t *testing.T) {
 		name   string
 		open   dbOpener
 		parent string
-	}{{"uuid id, text parent", newPostgresUUIDDB, "text"}, {"text id, uuid parent", postgresOpener, "uuid"}} {
+	}{
+		{"uuid id, text parent", newPostgresUUIDDB, "text"},
+		{"text id, uuid parent", postgresOpener, "uuid"},
+		{"text id, parent a domain over a domain over uuid", postgresOpener, "job_ref"},
+		{"uuid id, parent a domain over a domain over uuid", newPostgresUUIDDB, "job_ref"},
+		{"uuid id, parent a domain over text", newPostgresUUIDDB, "job_name"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			db := tc.open(t)
+			mustExec(t, db, `CREATE DOMAIN any_ref AS uuid`)
+			mustExec(t, db, `CREATE DOMAIN job_ref AS any_ref`)
+			mustExec(t, db, `CREATE DOMAIN job_name AS text`)
 			mustExec(t, db, `ALTER TABLE jobs ALTER COLUMN parent_job_id TYPE `+tc.parent+` USING parent_job_id::`+tc.parent)
 			f := seedWaitingFamily(t, db, StateAvailable)
 			spent := seedWaitingFamily(t, db, StateSucceeded)

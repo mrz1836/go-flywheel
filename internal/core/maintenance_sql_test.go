@@ -583,7 +583,7 @@ func maintenanceStatementSuite(t *testing.T, open dbOpener) {
 	// PostgreSQL first reads the type of parent_job_id, once for the pass.
 	var parentType []string
 	if pg {
-		parentType = []string{"SELECT"}
+		parentType = []string{"WITH"}
 	}
 	assert.Equal(t, cat(parentType, tx("SELECT", "SELECT", "DELETE", "DELETE", "DELETE", "DELETE"), tx("SELECT")), log.take(),
 		"a retention batch: the ids, the runs' finish keys, the four deletes; then the empty batch")
@@ -602,7 +602,7 @@ func maintenanceStatementSuite(t *testing.T, open dbOpener) {
 
 	_, err = RetentionStatus(ctx, db, time.Hour, []RetentionRule{{State: StateDiscarded, MaxAge: 2 * time.Hour}})
 	require.NoError(t, err)
-	assert.Equal(t, cat(parentType, []string{"SELECT", "SELECT", "SELECT", "SELECT", "SELECT", "SELECT", "SELECT"}), log.take(),
+	assert.Equal(t, cat([]string{"SELECT"}, parentType, []string{"SELECT", "SELECT", "SELECT", "SELECT", "SELECT", "SELECT"}), log.take(),
 		"RetentionStatus: the progress read; the rule's oldest and count; the default's three oldest and count")
 
 	_, err = Enqueue(ctx, NewClient(db), "count.kind", []byte(`{}`), InsertOpts{})

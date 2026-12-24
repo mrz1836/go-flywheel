@@ -343,6 +343,14 @@ func DeleteFinishedJobsWithOptions(
 	return deleted, nil
 }
 
+// parentIDTypeSQL reads whether jobs.parent_job_id is uuid, or a domain that
+// comes down to it, on PostgreSQL.
+const parentIDTypeSQL = `WITH RECURSIVE types AS (` +
+	`SELECT t.oid, t.typbasetype FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid ` +
+	`WHERE a.attrelid = 'jobs'::regclass AND a.attname = 'parent_job_id' ` +
+	`UNION ALL SELECT t.oid, t.typbasetype FROM types JOIN pg_type t ON t.oid = types.typbasetype) ` +
+	`SELECT oid = 'uuid'::regtype FROM types WHERE typbasetype = 0`
+
 // retentionBarrierSQL returns the predicate that keeps from retention a finished
 // parent whose barrier waits on a child still to finish: true for every other
 // job. The barrier is stored on the parent's row, which the last child's
@@ -361,13 +369,13 @@ func DeleteFinishedJobsWithOptions(
 //
 // It reads the type of parent_job_id once, on PostgreSQL: a host may declare it
 // apart from id, one uuid and one text, which have no = between them, and
-// casting the id keeps the index usable.
+// casting the id keeps the index usable. Either may be a domain, over another
+// domain even, so it is the type at the bottom that decides.
 func retentionBarrierSQL(ctx context.Context, db Executor) (func(a *sqlArgs) string, error) {
 	id := "jobs.id"
 	if dialectOf(db) == DialectPostgres {
 		var isUUID bool
-		if err := db.QueryRow(ctx, `SELECT atttypid = 'uuid'::regtype FROM pg_attribute `+
-			`WHERE attrelid = 'jobs'::regclass AND attname = 'parent_job_id'`).Scan(&isUUID); err != nil {
+		if err := db.QueryRow(ctx, parentIDTypeSQL).Scan(&isUUID); err != nil {
 			return nil, fmt.Errorf("read the type of parent_job_id: %w", err)
 		}
 		id += "::text"
