@@ -662,6 +662,87 @@ func bulkMaxIDSuite(t *testing.T, open dbOpener) {
 	})
 }
 
+// bulkEmptyPreviewSuite proves an apply pinned to a preview that matched
+// nothing changes nothing, whatever entered the selection since, and that an
+// apply no preview pinned still acts on the whole selection. textIDs is whether
+// the schema's ids are text, so a host may have ids of its own that sort below
+// every UUID.
+func bulkEmptyPreviewSuite(t *testing.T, open dbOpener, textIDs bool) {
+	t.Helper()
+	ctx := context.Background()
+	byQueue := BulkSpec{Query: JobQuery{Queues: []string{"q"}}, Action: BulkCancel}
+	// previewThenSeed previews spec over a selection that holds nothing, then puts
+	// jobs in it, and returns spec pinned as the documentation pins it.
+	previewThenSeed := func(t *testing.T, db Executor, spec BulkSpec) BulkSpec {
+		t.Helper()
+		spec.DryRun = true
+		seen, err := BulkJobs(ctx, db, spec)
+		require.NoError(t, err)
+		require.Zero(t, seen.Matched)
+		require.True(t, seen.Done)
+		seedBulkJobs(t, db, 1, 3, StateAvailable)
+		if textIDs {
+			seedJob(t, db, jobRow{ID: "0", Kind: "k", Queue: "q", State: string(StateAvailable), ScheduledAt: bulkDay})
+			seedJob(t, db, jobRow{ID: "-host", Kind: "k", Queue: "q", State: string(StateAvailable), ScheduledAt: bulkDay})
+		}
+		spec.DryRun, spec.MaxJobs, spec.MaxID = false, int(seen.Matched), seen.ResumeAfter
+		return spec
+	}
+
+	for _, tc := range []struct {
+		name string
+		spec BulkSpec
+	}{
+		{"by_query", byQueue},
+		{"by_ids", BulkSpec{IDs: []string{bulkID(1), bulkID(2)}, Action: BulkCancel}},
+		{"past_an_after", BulkSpec{Query: byQueue.Query, Action: BulkCancel, After: bulkID(0)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db := open(t)
+			pinned := previewThenSeed(t, db, tc.spec)
+			before := jobsSnapshot(t, db)
+
+			res, err := BulkJobs(ctx, db, pinned)
+			require.NoError(t, err)
+			assert.Zero(t, res.Matched)
+			assert.Zero(t, res.Changed)
+			assert.True(t, res.Done)
+			assert.Equal(t, before, jobsSnapshot(t, db), "the preview showed nothing, so nothing changes")
+
+			pinned.DryRun = true
+			again, err := BulkJobs(ctx, db, pinned)
+			require.NoError(t, err)
+			assert.Equal(t, pinned.MaxID, again.ResumeAfter, "a preview of the pinned spec pins the same")
+
+			unpinned := tc.spec
+			res, err = BulkJobs(ctx, db, unpinned)
+			require.NoError(t, err)
+			assert.EqualValues(t, len(before)-int(countRows(t, db, "jobs WHERE state = $1", string(StateAvailable))), res.Changed)
+			assert.Positive(t, res.Changed, "an apply no preview pinned acts on the selection")
+		})
+	}
+
+	t.Run("its_ceiling_as_an_after_starts_from_the_first_match", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		pinned := previewThenSeed(t, db, byQueue)
+		spec := byQueue
+		spec.After = pinned.MaxID
+		spec.IDs, spec.Query = []string{bulkID(1), bulkID(2)}, JobQuery{}
+		res, err := BulkJobs(ctx, db, spec)
+		require.NoError(t, err)
+		assert.EqualValues(t, 2, res.Changed)
+	})
+}
+
+// TestBulkPinnedToAnEmptyPreviewChangesNothing runs the empty-preview suite on
+// SQLite.
+func TestBulkPinnedToAnEmptyPreviewChangesNothing(t *testing.T) {
+	t.Parallel()
+	bulkEmptyPreviewSuite(t, sqliteOpener, true)
+}
+
 // TestBulkNeverMatchesAJobAboveMaxID runs the id-ceiling suite on SQLite.
 func TestBulkNeverMatchesAJobAboveMaxID(t *testing.T) {
 	t.Parallel()

@@ -968,6 +968,31 @@ func newMemoryDB(t *testing.T) flywheel.Executor {
 	return flywheeltest.NewDB(t)
 }
 
+// TestBulkPinnedToAnEmptyPreviewChangesNothing proves the pins a client copies
+// from a preview that matched nothing, matched as max_jobs and resume_after as
+// max_id, make the apply change nothing, though jobs entered the filter since.
+func TestBulkPinnedToAnEmptyPreviewChangesNothing(t *testing.T) {
+	t.Parallel()
+	db := newMemoryDB(t)
+	w := newWorld(t, db, mustSQLiteDriver)
+	q := w.queue("emails")
+	h := writesOn(t, Config{DB: db})
+	body := `{"reason":"cleanup","query":{"queues":["` + q + `"]}`
+
+	rec := send(t, h, http.MethodPost, "/v1/bulk/cancel/preview", body+`}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	seen := bulkResult(t, rec)
+	require.Zero(t, seen.Matched)
+	require.NotEmpty(t, seen.ResumeAfter, "an empty preview still has a ceiling to pin to")
+
+	id := w.insert(flywheel.InsertOpts{Queue: q})
+	rec = send(t, h, http.MethodPost, "/v1/bulk/cancel",
+		fmt.Sprintf(`%s,"max_jobs":%d,"max_id":%q}`, body, seen.Matched, seen.ResumeAfter))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Zero(t, bulkResult(t, rec).Changed)
+	states(t, w, flywheel.StateAvailable, id)
+}
+
 // TestBulkTimeoutReturnsWhereToResume proves a bulk run the write timeout cuts
 // short answers 504 with the result so far, whose resume_after continues it:
 // called again with after set to it, the run finishes, and each job is changed

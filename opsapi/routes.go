@@ -981,7 +981,7 @@ const bulkApplyDoc = "Runs the action on every job the body selects, by query or
 const bulkPreviewDoc = "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with " +
 	"DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns " +
 	"the newest id it matched as resume_after. Pass that as max_id, and matched as max_jobs, and the apply acts " +
-	"on at most the jobs the preview saw."
+	"on at most the jobs the preview saw: none, when it matched none."
 
 // bulkRoutes are the bulk actions, a route each, and each one's preview.
 func bulkRoutes() []route {

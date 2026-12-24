@@ -667,7 +667,7 @@
                         "type": "array"
                     },
                     "max_id": {
-                        "description": "MaxID selects only jobs whose id sorts at or below it (UUIDv7 ids are insert order), so a job inserted after it is never matched; empty means no bound.",
+                        "description": "MaxID selects only jobs whose id sorts at or below it (UUIDv7 ids are insert order), so a job inserted after it is never matched; empty means no bound, and the nil UUID, which a dry run that matched nothing returns, selects no job.",
                         "type": "string"
                     },
                     "max_jobs": {
@@ -758,7 +758,7 @@
                         "type": "boolean"
                     },
                     "resume_after": {
-                        "description": "ResumeAfter is the last job id this run passed: pass it as After to continue an interrupted run. For a dry run it is the newest id it matched, the MaxJobs-th when capped, which pins a later apply's MaxID to what the preview saw.",
+                        "description": "ResumeAfter is the last job id this run passed: pass it as After to continue an interrupted run. For a dry run it is the newest id it matched, the MaxJobs-th when capped, which pins a later apply's MaxID to what the preview saw. For one that matched nothing it is the spec's After, or without one the nil UUID, and an apply pinned to either changes nothing.",
                         "type": "string"
                     },
                     "sample": {
@@ -3263,7 +3263,7 @@
         },
         "/v1/bulk/cancel/preview": {
             "post": {
-                "description": "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns the newest id it matched as resume_after. Pass that as max_id, and matched as max_jobs, and the apply acts on at most the jobs the preview saw.",
+                "description": "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns the newest id it matched as resume_after. Pass that as max_id, and matched as max_jobs, and the apply acts on at most the jobs the preview saw: none, when it matched none.",
                 "operationId": "previewBulkCancel",
                 "requestBody": {
                     "content": {
@@ -3413,7 +3413,7 @@
         },
         "/v1/bulk/delete/preview": {
             "post": {
-                "description": "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns the newest id it matched as resume_after. Pass that as max_id, and matched as max_jobs, and the apply acts on at most the jobs the preview saw.",
+                "description": "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns the newest id it matched as resume_after. Pass that as max_id, and matched as max_jobs, and the apply acts on at most the jobs the preview saw: none, when it matched none.",
                 "operationId": "previewBulkDelete",
                 "requestBody": {
                     "content": {
@@ -3563,7 +3563,7 @@
         },
         "/v1/bulk/pause/preview": {
             "post": {
-                "description": "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns the newest id it matched as resume_after. Pass that as max_id, and matched as max_jobs, and the apply acts on at most the jobs the preview saw.",
+                "description": "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns the newest id it matched as resume_after. Pass that as max_id, and matched as max_jobs, and the apply acts on at most the jobs the preview saw: none, when it matched none.",
                 "operationId": "previewBulkPause",
                 "requestBody": {
                     "content": {
@@ -3713,7 +3713,7 @@
         },
         "/v1/bulk/reschedule/preview": {
             "post": {
-                "description": "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns the newest id it matched as resume_after. Pass that as max_id, and matched as max_jobs, and the apply acts on at most the jobs the preview saw.",
+                "description": "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns the newest id it matched as resume_after. Pass that as max_id, and matched as max_jobs, and the apply acts on at most the jobs the preview saw: none, when it matched none.",
                 "operationId": "previewBulkReschedule",
                 "requestBody": {
                     "content": {
@@ -3863,7 +3863,7 @@
         },
         "/v1/bulk/resume/preview": {
             "post": {
-                "description": "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns the newest id it matched as resume_after. Pass that as max_id, and matched as max_jobs, and the apply acts on at most the jobs the preview saw.",
+                "description": "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns the newest id it matched as resume_after. Pass that as max_id, and matched as max_jobs, and the apply acts on at most the jobs the preview saw: none, when it matched none.",
                 "operationId": "previewBulkResume",
                 "requestBody": {
                     "content": {
@@ -4013,7 +4013,7 @@
         },
         "/v1/bulk/retry/preview": {
             "post": {
-                "description": "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns the newest id it matched as resume_after. Pass that as max_id, and matched as max_jobs, and the apply acts on at most the jobs the preview saw.",
+                "description": "Reports what the bulk action with this body would do, and changes nothing: BulkJobs with DryRun. It counts and classifies the selection, samples up to 20 of the jobs it would change, and returns the newest id it matched as resume_after. Pass that as max_id, and matched as max_jobs, and the apply acts on at most the jobs the preview saw: none, when it matched none.",
                 "operationId": "previewBulkRetry",
                 "requestBody": {
                     "content": {
