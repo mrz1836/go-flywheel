@@ -71,8 +71,9 @@ func TestKindsCommandListsThePublishedCatalog(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	require.Len(t, lines, 3)
 	assert.Equal(t, []string{"KIND", "QUEUE", "PRIORITY", "ATTEMPTS", "TIMEOUT", "PUBLISHED"}, strings.Fields(lines[0]))
-	assert.Equal(t, []string{"mail.welcome", "mail", "100", "4", "30s", "2026-01-05", "09:00:00"}, strings.Fields(lines[1]))
-	assert.Equal(t, []string{"report.daily", "default", "100", "25", "-", "2026-01-05", "09:00:00"}, strings.Fields(lines[2]))
+	published := strings.Fields(at.Local().Format("2006-01-02 15:04:05"))
+	assert.Equal(t, append([]string{"mail.welcome", "mail", "100", "4", "30s"}, published...), strings.Fields(lines[1]))
+	assert.Equal(t, append([]string{"report.daily", "default", "100", "25", "-"}, published...), strings.Fields(lines[2]))
 
 	out, err = runRoot(ctx, "--config", cfg, "kinds", "--json")
 	require.NoError(t, err)

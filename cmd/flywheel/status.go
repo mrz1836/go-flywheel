@@ -191,7 +191,7 @@ func renderStatusText(w io.Writer, r statusReport) error {
 			if !p.Active {
 				continue
 			}
-			t.row("    - "+p.Slug, p.Kind, scheduleWhen(p), "next "+p.NextRunAt.Local().Format("2006-01-02 15:04:05"))
+			t.row("    - "+p.Slug, p.Kind, scheduleWhen(p), "next "+localTime(p.NextRunAt))
 		}
 		if err := t.flush(); err != nil {
 			return err
