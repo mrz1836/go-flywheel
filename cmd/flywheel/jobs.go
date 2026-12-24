@@ -490,8 +490,14 @@ func actorLabel(a flywheel.Actor) string {
 // those it does not carry left out, then its metadata and args as stored, then
 // the run count, the run table, and each run's captured error and output.
 func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRunView) error {
-	_, _ = fmt.Fprintf(out, "Job %s\n", job.ID)
-	field := func(label, value string) { _, _ = fmt.Fprintf(out, "  %-9s %s\n", label+":", value) }
+	var (
+		fields [][2]string
+		widest int
+	)
+	field := func(label, value string) {
+		fields = append(fields, [2]string{label + ":", value})
+		widest = max(widest, len(label)+1)
+	}
 	field("kind", job.Kind)
 	field("queue", job.Queue)
 	state := screenFor(out).paint(stateColor(flywheel.JobState(job.State)), job.State)
@@ -525,13 +531,19 @@ func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRu
 		field("barrier", job.Barrier.Kind+" on "+job.Barrier.Queue)
 	}
 	// The payloads, as stored, each on a line of its own.
-	_, _ = fmt.Fprintf(out, "  metadata: %s\n", job.Metadata)
+	field("metadata", string(job.Metadata))
 	if job.ArgsOmitted {
-		_, _ = fmt.Fprintf(out, "  args: omitted (%d bytes; raise --max-args-bytes to show)\n", job.ArgsBytes)
+		field("args", fmt.Sprintf("omitted (%d bytes; raise --max-args-bytes to show)", job.ArgsBytes))
 	} else {
-		_, _ = fmt.Fprintf(out, "  args: %s\n", job.Args)
+		field("args", string(job.Args))
 	}
 	field("runs", strconv.Itoa(len(runs)))
+
+	// The values line up past the widest label this job shows.
+	_, _ = fmt.Fprintf(out, "Job %s\n", job.ID)
+	for _, f := range fields {
+		_, _ = fmt.Fprintf(out, "  %-*s %s\n", widest, f[0], f[1])
+	}
 
 	t := newTable(out, "  RUN ID", "OUTCOME", "EXECUTOR", "STARTED")
 	for _, r := range runs {
