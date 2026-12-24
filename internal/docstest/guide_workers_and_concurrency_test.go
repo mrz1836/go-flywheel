@@ -1,0 +1,140 @@
+package docstest
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"testing"
+	"time"
+
+	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/flywheeltest"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// SummarizeDoc is the args type of the guide's function worker.
+type SummarizeDoc struct {
+	DocID string `json:"doc_id"`
+}
+
+// Kind names the job.
+func (SummarizeDoc) Kind() string { return "summarize_doc" }
+
+// summarizeDoc is a named worker function.
+func summarizeDoc(context.Context, *flywheel.Job[SummarizeDoc]) (flywheel.Result, error) {
+	return flywheel.Result{}, nil
+}
+
+// TestGuideWorkersRegisterFunc registers the guide's function and a named one,
+// both with the args type inferred, and runs a job through the guide's on a
+// Runner that selects its own Driver.
+func TestGuideWorkersRegisterFunc(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	registry := flywheel.NewRegistry()
+
+	// snippet:register-func
+	flywheel.RegisterFunc(registry, func(ctx context.Context, job *flywheel.Job[SummarizeDoc]) (flywheel.Result, error) {
+		job.Logger.InfoContext(ctx, "summarizing", "doc", job.Args.DocID)
+		return flywheel.Result{}, nil
+	})
+	// end snippet
+
+	named := flywheel.NewRegistry()
+	flywheel.RegisterFunc(named, summarizeDoc)
+	assert.Equal(t, registry.Kinds(), named.Kinds())
+
+	id, err := flywheel.Insert(t.Context(), flywheel.NewClient(db), SummarizeDoc{DocID: "d1"}, flywheel.InsertOpts{})
+	require.NoError(t, err)
+	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{DB: db, Registry: registry, Queues: []string{"default"}})
+	require.NoError(t, err)
+	require.NoError(t, runner.RunUntilIdle(t.Context()))
+	job, err := flywheel.WaitForJob(t.Context(), db, id)
+	require.NoError(t, err)
+	assert.EqualValues(t, flywheel.StateSucceeded, job.State)
+}
+
+// TestGuideWorkersPool builds a Runner from the guide's settings on a
+// PostgreSQL driver, which opens nothing until it runs, and checks that SQLite
+// refuses the same concurrency.
+func TestGuideWorkersPool(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	cfg := workersPoolConfig()
+	cfg.DB, cfg.Registry, cfg.Queues = db, flywheel.NewRegistry(), []string{"default"}
+
+	cfg.Driver = flywheel.NewPostgresDriver(db)
+	_, err := flywheel.NewRunner(cfg)
+	require.NoError(t, err)
+
+	cfg.Driver, err = flywheel.NewSQLiteDriver(db)
+	require.NoError(t, err)
+	_, err = flywheel.NewRunner(cfg)
+	require.ErrorIs(t, err, flywheel.ErrSQLiteConcurrency)
+}
+
+// TestGuideWorkersDrain runs the guide's stop and drain on an idle Runner: it
+// drains at once, and the stopped Runner then returns without claiming.
+func TestGuideWorkersDrain(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	driver, err := flywheel.NewSQLiteDriver(db)
+	require.NoError(t, err)
+	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
+		DB: db, Driver: driver, Registry: flywheel.NewRegistry(), Queues: []string{"default"},
+	})
+	require.NoError(t, err)
+
+	assert.Zero(t, workersDrain(runner))
+	require.NoError(t, runner.Run(t.Context()))
+}
+
+// workersPoolConfig is the guide's pool and backoff settings.
+func workersPoolConfig() flywheel.RunnerConfig {
+	// snippet:pool-config
+	cfg := flywheel.RunnerConfig{
+		// DB, Registry, Queues, ...
+
+		// Up to eight jobs in flight. Slots refill independently.
+		Concurrency: 8,
+
+		// Optional. Caps how many jobs one claim asks for. Zero claims exactly the
+		// free-slot count, which suits almost every deployment. Set it lower to
+		// smooth claim bursts across a fleet of runners on one database. It never
+		// raises a claim above the free-slot count.
+		ClaimBatchSize: 2,
+
+		// Optional. Ceiling on the delay between polls after consecutive failures;
+		// zero selects 30s. The delay starts at PollInterval, doubles per consecutive
+		// failure with jitter, and resets on the first success.
+		MaxPollBackoff: 30 * time.Second,
+
+		// Optional. Base and ceiling of the per-job retry ladder; zero selects 1s and
+		// 1m. A retry's delay starts at RetryBackoffBase, doubles per attempt with
+		// jitter, and holds flat at MaxRetryBackoff.
+		RetryBackoffBase: 30 * time.Second,
+		MaxRetryBackoff:  30 * time.Minute,
+	}
+	// end snippet
+	return cfg
+}
+
+// workersDrain stops runner, waits for its jobs, and returns how many were in
+// flight when it stopped.
+func workersDrain(runner *flywheel.Runner) int {
+	// snippet:drain
+	runner.Stop()          // claim nothing further; non-blocking, idempotent, final
+	n := runner.InFlight() // how many jobs are executing right now
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := runner.Drain(ctx); err != nil {
+		var timeout *flywheel.DrainTimeoutError
+		if errors.As(err, &timeout) {
+			slog.Warn("drain timed out", "in_flight", timeout.InFlight)
+		}
+	}
+	// end snippet
+	return n
+}

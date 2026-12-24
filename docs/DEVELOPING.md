@@ -36,6 +36,16 @@ The tests run on [GitHub Actions](https://github.com/mrz1836/go-flywheel/actions
 ([configuration](../.github/workflows/integration-postgres.yml)). [Verifying cohesion](CONVENTIONS.md#verifying-cohesion)
 has the commands to run that suite, and the full gate, yourself.
 
+### Where a test goes
+
+- **Beside the code it tests,** for anything in a package of its own.
+- **[`internal/apitest`](../internal/apitest)** for the runtime as a program sees it, through the root package's API:
+  crashes, outages, the election, wake-ups.
+- **[`internal/docstest`](../internal/docstest)** for what holds the documentation to the code.
+
+The root keeps only the package's examples, which Go's documentation needs beside it, and the tests of its exports and
+its imports.
+
 <br>
 
 ## Load harness

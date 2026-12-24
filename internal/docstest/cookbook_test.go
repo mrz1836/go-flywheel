@@ -1,0 +1,259 @@
+package docstest
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/flywheeltest"
+	"github.com/mrz1836/go-flywheel/pgxexec"
+	"github.com/stretchr/testify/require"
+)
+
+// TestCookbookSnippetsCompile proves the cookbook's marked Go blocks are the code
+// this file compiles.
+func TestCookbookSnippetsCompile(t *testing.T) {
+	t.Parallel()
+	requireSnippetsCompiled(t, "docs/COOKBOOK.md", "cookbook_test.go")
+}
+
+// The pgx block compiles here and runs nowhere: the executor suites run the same
+// calls on PostgreSQL.
+var _ = cookbookPgxTransaction
+
+// TestCookbookKeySnippetsRun enqueues twice through each recipe that deduplicates,
+// and finds one job each time.
+func TestCookbookKeySnippetsRun(t *testing.T) {
+	t.Parallel()
+	ctx, db := t.Context(), flywheeltest.NewDB(t)
+	client := flywheel.NewClient(db)
+	for kind, enqueue := range map[string]func() error{
+		"process_webhook": func() error { return cookbookUniqueKey(ctx, client, "d-1") },
+		"sync_repo":       func() error { return cookbookUniqueActiveKey(ctx, client, "r-1") },
+		"daily_digest":    func() error { return cookbookTimeBucket(ctx, client, "u-1") },
+	} {
+		require.NoError(t, enqueue(), kind)
+		count, err := flywheel.CountJobs(ctx, db, flywheel.JobQuery{Kinds: []string{kind}})
+		require.NoError(t, err)
+		require.EqualValues(t, 1, count.N, kind)
+	}
+	// A digest's key may cross midnight between two calls, so only the others repeat.
+	require.NoError(t, cookbookUniqueKey(ctx, client, "d-1"))
+	require.NoError(t, cookbookUniqueActiveKey(ctx, client, "r-1"))
+	count, err := flywheel.CountJobs(ctx, db, flywheel.JobQuery{Kinds: []string{"process_webhook", "sync_repo"}})
+	require.NoError(t, err)
+	require.EqualValues(t, 2, count.N, "a second enqueue adds no job")
+}
+
+// TestCookbookTransactionSnippetRuns commits a job with a write of the caller's own.
+func TestCookbookTransactionSnippetRuns(t *testing.T) {
+	t.Parallel()
+	ctx, sqlDB := t.Context(), flywheeltest.NewSQLDB(t)
+	_, err := sqlDB.ExecContext(ctx, "CREATE TABLE orders (id TEXT)")
+	require.NoError(t, err)
+	db := flywheel.WrapSQL(sqlDB)
+	require.NoError(t, cookbookSQLTransaction(ctx, sqlDB, flywheel.NewClient(db), "o-1"))
+	jobs, err := flywheel.ListJobs(ctx, db, flywheel.ListJobsParams{Kind: "ship_order"})
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+}
+
+// TestCookbookWaitAndRerunSnippetsRun waits for a finished job, reads its output,
+// and then runs it again.
+func TestCookbookWaitAndRerunSnippetsRun(t *testing.T) {
+	t.Parallel()
+	ctx, db := t.Context(), flywheeltest.NewDB(t)
+	client := flywheel.NewClient(db)
+	registry := flywheel.NewRegistry()
+	flywheel.Register(registry, rebuildWorker{})
+	driver, err := flywheel.NewSQLiteDriver(db)
+	require.NoError(t, err)
+	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
+		DB: db, Driver: driver, Registry: registry, Queues: []string{"default"}, Concurrency: 1, ClaimAnyClass: true,
+	})
+	require.NoError(t, err)
+	enqueue := func(ctx context.Context, client *flywheel.Client, repoID string) (string, error) {
+		id, err := flywheel.Insert(ctx, client, RebuildCache{RepoID: repoID}, flywheel.InsertOpts{})
+		if err != nil {
+			return "", err
+		}
+		return id, runner.RunUntilIdle(ctx)
+	}
+	var id string
+	summary, err := cookbookWaitForJob(ctx, db, client, "r-1", func(
+		ctx context.Context, client *flywheel.Client, repoID string,
+	) (string, error) {
+		var err error
+		id, err = enqueue(ctx, client, repoID)
+		return id, err
+	})
+	require.NoError(t, err)
+	require.Equal(t, RebuildSummary{Entries: 7}, summary)
+
+	require.NoError(t, cookbookRerun(ctx, db, id, id))
+	job, err := flywheel.FindJob(ctx, db, id)
+	require.NoError(t, err)
+	require.Equal(t, string(flywheel.StateAvailable), job.State)
+}
+
+// The recipes' job arguments.
+type (
+	// ProcessWebhook is one webhook delivery.
+	ProcessWebhook struct{ DeliveryID string }
+	// SyncRepo syncs one repository.
+	SyncRepo struct{ RepoID string }
+	// DailyDigest is one user's digest for a day.
+	DailyDigest struct{ UserID string }
+	// RebuildCache rebuilds one repository's cache.
+	RebuildCache struct{ RepoID string }
+	// ShipOrder ships one order.
+	ShipOrder struct{ ID string }
+	// RebuildSummary is what a rebuild reports.
+	RebuildSummary struct{ Entries int }
+)
+
+func (ProcessWebhook) Kind() string { return "process_webhook" }
+func (SyncRepo) Kind() string       { return "sync_repo" }
+func (DailyDigest) Kind() string    { return "daily_digest" }
+func (RebuildCache) Kind() string   { return "rebuild_cache" }
+func (ShipOrder) Kind() string      { return "ship_order" }
+
+// rebuildWorker handles RebuildCache jobs.
+type rebuildWorker struct{}
+
+func (rebuildWorker) Kind() string { return "rebuild_cache" }
+
+func (rebuildWorker) Work(context.Context, *flywheel.Job[RebuildCache]) (flywheel.Result, error) {
+	return flywheel.Result{Output: RebuildSummary{Entries: 7}}, nil
+}
+
+func cookbookUniqueKey(ctx context.Context, client *flywheel.Client, id string) error {
+	// snippet:unique-key
+	_, err := flywheel.Insert(ctx, client, ProcessWebhook{DeliveryID: id}, flywheel.InsertOpts{
+		UniqueKey: "webhook:" + id,
+	})
+	if errors.Is(err, flywheel.ErrAlreadyEnqueued) {
+		return nil // already submitted; treat as success, not an error
+	}
+	if err != nil {
+		return err
+	}
+	// end snippet
+	return nil
+}
+
+func cookbookRerun(ctx context.Context, db flywheel.Executor, jobID, parentJobID string) error {
+	// snippet:rerun
+	// Re-run one job by id. Force re-runs a terminal job (plain RetryJob refuses one
+	// with ErrJobTerminal), and ResetAttempts restores its attempt budget...
+	err := flywheel.RetryJobWithOptions(ctx, db, jobID, flywheel.RetryOpts{Force: true, ResetAttempts: true})
+	if err != nil {
+		return err
+	}
+	// ...or every failed child of one parent.
+	_, err = flywheel.ReplayByParent(ctx, db, parentJobID, flywheel.ReplayOpts{})
+	// end snippet
+	return err
+}
+
+func cookbookUniqueActiveKey(ctx context.Context, client *flywheel.Client, repoID string) error {
+	// snippet:unique-active-key
+	_, err := flywheel.Insert(ctx, client, SyncRepo{RepoID: repoID}, flywheel.InsertOpts{
+		UniqueActiveKey: "sync:" + repoID,
+	})
+	if errors.Is(err, flywheel.ErrAlreadyEnqueued) {
+		return nil // a sync for this repo is already in flight
+	}
+	if err != nil {
+		return err
+	}
+	// end snippet
+	return nil
+}
+
+func cookbookWaitForJob(
+	ctx context.Context, db flywheel.Executor, client *flywheel.Client, repoID string,
+	enqueueOrJoin func(context.Context, *flywheel.Client, string) (string, error),
+) (summary RebuildSummary, err error) {
+	// snippet:wait-for-job
+	id, err := enqueueOrJoin(ctx, client, repoID)
+	if err != nil {
+		return summary, err
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	job, err := flywheel.WaitForJob(waitCtx, db, id) // at the deadline, err names the state the job was still in
+	if err != nil {
+		return summary, err
+	}
+	if job.State != string(flywheel.StateSucceeded) {
+		return summary, fmt.Errorf("rebuild %s ended %s", id, job.State)
+	}
+	run, _, err := flywheel.LatestRun(ctx, db, id) // the attempt that succeeded
+	if err != nil {
+		return summary, err
+	}
+	err = json.Unmarshal(run.Output, &summary) // what the worker returned in Result.Output
+	return summary, err
+	// end snippet
+}
+
+func cookbookTimeBucket(ctx context.Context, client *flywheel.Client, userID string) error {
+	// snippet:time-bucket
+	// One job per user per calendar day. Truncate the timestamp to the bucket,
+	// then put the bucket in the key.
+	bucket := time.Now().UTC().Truncate(24 * time.Hour)
+	_, err := flywheel.Insert(ctx, client, DailyDigest{UserID: userID}, flywheel.InsertOpts{
+		UniqueKey: fmt.Sprintf("digest:%s@%d", userID, bucket.Unix()),
+	})
+	if errors.Is(err, flywheel.ErrAlreadyEnqueued) {
+		return nil // this user's digest for today is already queued
+	}
+	if err != nil {
+		return err
+	}
+	// end snippet
+	return nil
+}
+
+func cookbookPgxTransaction(ctx context.Context, pool *pgxpool.Pool, client *flywheel.Client, orderID string) error {
+	// snippet:pgx-transaction
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // does nothing once committed
+	if _, err = tx.Exec(ctx, "INSERT INTO orders (id) VALUES ($1)", orderID); err != nil {
+		return err
+	}
+	opts := flywheel.InsertOpts{Exec: pgxexec.Wrap(tx)}
+	if _, err = flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, opts); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+	// end snippet
+}
+
+func cookbookSQLTransaction(ctx context.Context, sqlDB *sql.DB, client *flywheel.Client, orderID string) error {
+	// snippet:sql-transaction
+	tx, err := sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // does nothing once committed
+	if _, err = tx.ExecContext(ctx, "INSERT INTO orders (id) VALUES ($1)", orderID); err != nil {
+		return err
+	}
+	opts := flywheel.InsertOpts{Exec: flywheel.WrapSQL(tx, flywheel.WithDialect(flywheel.DialectOfDB(sqlDB)))}
+	if _, err = flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, opts); err != nil {
+		return err
+	}
+	return tx.Commit()
+	// end snippet
+}
