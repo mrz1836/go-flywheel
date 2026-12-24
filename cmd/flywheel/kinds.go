@@ -38,7 +38,7 @@ func newKindsCmd(configPath *string) *cobra.Command {
 				if r.TimeoutMs > 0 {
 					timeout = (time.Duration(r.TimeoutMs) * time.Millisecond).String()
 				}
-				t.row(r.Kind, r.Queue, r.Priority, r.MaxAttempts, timeout, r.PublishedAt.Format("2006-01-02 15:04:05"))
+				t.row(r.Kind, r.Queue, r.Priority, r.MaxAttempts, timeout, localTime(r.PublishedAt))
 			}
 			return t.flush()
 		},

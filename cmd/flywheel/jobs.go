@@ -145,10 +145,10 @@ func newJobsLsCmd(configPath *string) *cobra.Command {
 			for _, v := range page.Items {
 				row := []any{
 					v.ID, v.Kind, v.Queue, stateCell(flywheel.JobState(v.State)), v.Attempt,
-					v.EnqueuedAt.Local().Format("2006-01-02 15:04:05"),
+					localTime(v.EnqueuedAt),
 				}
 				if v.DeletedAt != nil {
-					row = append(row, v.DeletedAt.Local().Format("2006-01-02 15:04:05"))
+					row = append(row, localTime(*v.DeletedAt))
 				}
 				t.row(row...)
 			}
@@ -490,7 +490,6 @@ func actorLabel(a flywheel.Actor) string {
 // those it does not carry left out, then its metadata and args as stored, then
 // the run count, the run table, and each run's captured error and output.
 func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRunView) error {
-	const stamp = "2006-01-02 15:04:05"
 	_, _ = fmt.Fprintf(out, "Job %s\n", job.ID)
 	field := func(label, value string) { _, _ = fmt.Fprintf(out, "  %-9s %s\n", label+":", value) }
 	field("kind", job.Kind)
@@ -502,10 +501,10 @@ func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRu
 	field("state", state)
 	field("attempt", fmt.Sprintf("%d/%d", job.Attempt, job.MaxAttempts))
 	field("priority", strconv.Itoa(job.Priority))
-	field("enqueued", job.EnqueuedAt.Local().Format(stamp))
-	field("scheduled", job.ScheduledAt.Local().Format(stamp))
+	field("enqueued", localTime(job.EnqueuedAt))
+	field("scheduled", localTime(job.ScheduledAt))
 	if job.FinalizedAt != nil {
-		field("finalized", job.FinalizedAt.Local().Format(stamp))
+		field("finalized", localTime(*job.FinalizedAt))
 	}
 	if len(job.Tags) > 0 {
 		field("tags", strings.Join(job.Tags, ", "))
@@ -520,7 +519,7 @@ func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRu
 		field("timeout", (time.Duration(*job.TimeoutMs) * time.Millisecond).String())
 	}
 	if job.LeasedUntil != nil {
-		field("leased until", job.LeasedUntil.Local().Format(stamp))
+		field("leased until", localTime(*job.LeasedUntil))
 	}
 	if job.Barrier != nil {
 		field("barrier", job.Barrier.Kind+" on "+job.Barrier.Queue)
@@ -536,7 +535,7 @@ func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRu
 
 	t := newTable(out, "  RUN ID", "OUTCOME", "EXECUTOR", "STARTED")
 	for _, r := range runs {
-		t.row("  "+r.ID, outcomeCell(r.Outcome), orDash(r.ExecutorClass), r.StartedAt.Format("15:04:05"))
+		t.row("  "+r.ID, outcomeCell(r.Outcome), orDash(r.ExecutorClass), r.StartedAt.Local().Format("15:04:05"))
 	}
 	if err := t.flush(); err != nil {
 		return err

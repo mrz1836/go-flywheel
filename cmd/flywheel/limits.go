@@ -37,12 +37,11 @@ func newLimitsCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), infos)
 			}
-			const stamp = "2006-01-02 15:04:05"
 			t := newTable(cmd.OutOrStdout(), "RESOURCE", "TOKENS", "HELD", "NEXT-EXPIRY", "MAX-CONCURRENT", "RATE", "BURST")
 			for _, l := range infos {
 				expiry := "-"
 				if l.NextHoldExpiry != nil {
-					expiry = l.NextHoldExpiry.Local().Format(stamp)
+					expiry = localTime(*l.NextHoldExpiry)
 				}
 				t.row(l.Resource, l.Tokens, l.Held, expiry,
 					limitCell(l.Overrides.MaxConcurrent, "-"), limitCell(l.Overrides.Rate, "-"), limitCell(l.Overrides.Burst, "-"))

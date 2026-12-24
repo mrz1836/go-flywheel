@@ -35,3 +35,10 @@ func dialectOfExecutor(ex flywheel.Executor) flywheel.Dialect {
 	}
 	return flywheel.DialectPostgres
 }
+
+// localTime formats t for a table or a detail, in this host's zone. A time read
+// from the database is in whatever zone its driver chose, UTC on SQLite, so one
+// printed without a zone goes through here.
+func localTime(t time.Time) string {
+	return t.Local().Format("2006-01-02 15:04:05")
+}

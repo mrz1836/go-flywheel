@@ -49,10 +49,9 @@ func newNodesCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), nodes)
 			}
-			const stamp = "2006-01-02 15:04:05"
 			t := newTable(cmd.OutOrStdout(), "ID", "HOST", "VERSION", "STARTED", "HEARTBEAT", "STATE", "RUNNERS")
 			for _, n := range nodes {
-				t.row(n.ID, n.Host, orDash(n.Version), n.StartedAt.Format(stamp), n.HeartbeatAt.Format(stamp),
+				t.row(n.ID, n.Host, orDash(n.Version), localTime(n.StartedAt), localTime(n.HeartbeatAt),
 					nodeState(n), nodeRunners(n.Runners))
 			}
 			return t.flush()
