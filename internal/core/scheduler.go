@@ -361,11 +361,10 @@ type SchedulerConfig struct {
 	Wakeups *Wakeups
 }
 
-// driverFor selects the Driver implementation for db's dialect.
+// driverFor selects the Driver implementation for db's dialect, for a Runner, a
+// Scheduler or a sweep configured without one. Its callers have refused a nil db
+// by their own name before they ask.
 func driverFor(db Executor) (Driver, error) {
-	if db == nil {
-		return nil, errSchedulerNeedsDB
-	}
 	return driverForDialect(string(dialectOf(db)), db)
 }
 
@@ -374,9 +373,9 @@ func driverFor(db Executor) (Driver, error) {
 // testable without standing up a database for every dialect it rejects.
 //
 // It reuses ErrUnsupportedDialect rather than minting a sentinel of its own, so
-// a scheduler over an unsupported dialect fails the same way Migrate, IndexSet,
-// and InstallIndexes already do for it — the dialect gate has one answer, given
-// in one vocabulary.
+// a runner, a scheduler or a sweep over an unsupported dialect fails the same way
+// Migrate, IndexSet, and InstallIndexes already do for it — the dialect gate has
+// one answer, given in one vocabulary.
 func driverForDialect(dialect string, db Executor) (Driver, error) {
 	switch dialect {
 	case "postgres":
@@ -385,7 +384,7 @@ func driverForDialect(dialect string, db Executor) (Driver, error) {
 		return NewSQLiteDriver(db)
 	default:
 		return nil, fmt.Errorf(
-			"flywheel: %w: %q: the scheduler supports postgres or sqlite",
+			"flywheel: %w: %q: the runtime supports postgres or sqlite",
 			ErrUnsupportedDialect, dialect,
 		)
 	}

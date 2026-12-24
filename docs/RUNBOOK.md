@@ -1601,8 +1601,8 @@ claimed as usual, and one running then is skipped. Release them with the same fi
 
 SQLite is a supported dialect, but the connection must be opened correctly or the serialized claim can
 deadlock under load. The library verifies the pragmas at construction (`NewSQLiteDriver` and
-`NewSQLiteDriverWithOptions` return `ErrSQLitePragma`), but it cannot set them for you — they are DSN
-parameters on the connection you open.
+`NewSQLiteDriverWithOptions` return `ErrSQLitePragma`, and so do `NewRunner` and `NewScheduler` given no
+`Driver`), but it cannot set them for you — they are DSN parameters on the connection you open.
 
 **Import the driver you open the database with.** The library imports no SQLite driver, so a program
 that uses it only with PostgreSQL links no SQLite engine. Your program imports the driver it passes to

@@ -1052,3 +1052,28 @@ func InsertManyTyped[A Args](ctx context.Context, c *Client, args []A, opts Inse
 func Register[A Args](reg *Registry, w Worker[A]) {
 	core.Register[A](reg, w)
 }
+
+// RegisterFunc registers a function as the worker for the kind its args type
+// names, for a worker that needs nothing but its Work:
+//
+//	flywheel.RegisterFunc(registry, func(ctx context.Context, job *flywheel.Job[Greet]) (flywheel.Result, error) {
+//		job.Logger.InfoContext(ctx, "hello "+job.Args.Name)
+//		return flywheel.Result{}, nil
+//	})
+//
+// A is inferred from fn, and its Kind method is the one Insert reads. Kind is
+// called once, here, on a zero A, or on a pointer to a zero value when A is a
+// pointer type, so it must not depend on the args' fields.
+//
+// The kind has the runtime's defaults. A worker that needs an optional interface
+// (Defaults, Timeouter, Retryable, Classifier, Describer, ArgsSchemer,
+// ArgsExampler, ArgsValidator) is a type with those methods, registered with
+// Register; one the args type implements is not read.
+//
+// It panics when the kind is already registered, as Register does, and when fn is
+// nil, A is an interface type, or A's Kind is empty.
+func RegisterFunc[A interface{ Kind() string }](
+	reg *Registry, fn func(ctx context.Context, job *Job[A]) (Result, error),
+) {
+	core.RegisterFunc[A](reg, fn)
+}

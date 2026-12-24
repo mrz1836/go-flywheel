@@ -1,16 +1,45 @@
 # Workers and concurrency
 
-How a runner fills its slots, how it backs off when the database or a job fails, which errors are retried, how
-a worker steers the runner by returning an error, and how to stop a runner without losing work.
+How to register a worker, how a runner fills its slots, how it backs off when the database or a job fails, which
+errors are retried, how a worker steers the runner by returning an error, and how to stop a runner without losing
+work.
 
 <br>
 
 ## Contents
 
+- [Registering a worker](#registering-a-worker)
 - [Concurrency and claim batching](#concurrency-and-claim-batching)
 - [Poll and retry backoff](#poll-and-retry-backoff)
 - [What an error does to a job](#what-an-error-does-to-a-job)
 - [Stopping and draining](#stopping-and-draining)
+
+<br>
+
+## Registering a worker
+
+**A worker can be a function.** `RegisterFunc` registers one under the kind its args type names, with the same
+`Kind` method `Insert` reads:
+
+<!-- snippet:register-func -->
+```go
+flywheel.RegisterFunc(registry, func(ctx context.Context, job *flywheel.Job[SummarizeDoc]) (flywheel.Result, error) {
+    job.Logger.InfoContext(ctx, "summarizing", "doc", job.Args.DocID)
+    return flywheel.Result{}, nil
+})
+```
+
+A named function or a method value works the same way. `Kind` is called once, at registration, on a zero value,
+so it must return a constant rather than read the args' fields.
+
+**A worker that declares more is a type.** A function's kind has the runtime's defaults. For its own
+[queue, attempts or timeout](deploys-and-kinds.md#worker-defaults), a [description, schema or args
+check](deploys-and-kinds.md#describing-kinds), a `Timeouter`, a `Retryable` or a `Classifier`, write a type with a
+`Kind` and a `Work` method, add the interface's method to it, and pass it to `Register`. The runtime reads those
+interfaces from the worker, never from the args type.
+
+Both panic at startup on a kind that is already registered. `RegisterFunc` also panics on a nil function, an
+empty kind, and an args type that is an interface.
 
 <br>
 
@@ -23,13 +52,13 @@ the other seven slots claiming and running throughout. An operator can cap a que
 see [Changing limits at runtime](limits-and-admission.md#changing-limits-at-runtime).
 
 At `Concurrency: 1`, the default, a runner runs each job on its own loop goroutine, strictly one after another.
-A SQLite driver requires it: `NewRunner` returns `ErrSQLiteConcurrency` otherwise, because the SQLite claim is a
+SQLite requires it: `NewRunner` returns `ErrSQLiteConcurrency` otherwise, because the SQLite claim is a
 serialized SELECT-then-UPDATE with no `SKIP LOCKED`.
 
 <!-- snippet:pool-config -->
 ```go
 cfg := flywheel.RunnerConfig{
-    // DB, Driver, Registry, Queues, ...
+    // DB, Registry, Queues, ...
 
     // Up to eight jobs in flight. Slots refill independently.
     Concurrency: 8,
@@ -149,8 +178,8 @@ stranded until the sweep, and `Drain` waits for it too.
 **A stopped `Runner` cannot be restarted.** If your process outlives a single invocation (a Lambda on a warm
 container, a bounded drain driven by an external scheduler), build a `Runner` per invocation rather than
 stopping a shared one: `Run` on a stopped `Runner` returns `nil` at once, having claimed nothing. (`RunUntilIdle`
-returns `ErrRunnerStopped`.) `NewRunner` does no I/O, and the `Registry`, `Driver`, and database handle are all
-safe to share.
+returns `ErrRunnerStopped`.) Given a `Driver`, `NewRunner` does no I/O (without one, on SQLite, it reads the
+connection's pragmas), and the `Registry`, `Driver`, and database handle are all safe to share.
 
 **`Drain` does not cancel in-flight work.** It stops claims, then waits. Set `DefaultTimeout`, or a timeout per
 kind or job, to bound an attempt that would hold the drain open. When `Drain` times out, the jobs still running

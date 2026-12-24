@@ -107,7 +107,7 @@ runs until its context ends. A test that enqueues a kind it deliberately leaves 
 
 A worker can describe its kind beside the code that runs it, so an operator tool reads one catalog
 instead of a hand-kept list that drifts from the code. Four optional interfaces declare it, and
-`Register` reads each one once:
+`Register` reads each one once (a function registered with `RegisterFunc` declares none):
 
 | Interface | Declares |
 |---|---|

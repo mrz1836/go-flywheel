@@ -562,3 +562,44 @@ func TestAddAndRemoveRunnersConcurrentlyWithADrain(t *testing.T) {
 	_, err = n.AddRunner(gateRunner(t, db, reg, ""))
 	require.ErrorIs(t, err, ErrNodeDraining)
 }
+
+// TestNodeRunnersSelectTheirDriver proves a configured runner and one added while
+// the node runs, neither with a Driver, each run a job on the default one for
+// their database, and that an added runner's refusal reaches AddRunner's caller.
+func TestNodeRunnersSelectTheirDriver(t *testing.T) {
+	t.Parallel()
+	db := ft.NewDB(t)
+	w := newGateWorker()
+	close(w.release)
+	cfg := core.RunnerConfig{
+		DB: db, Registry: gateRegistry(w), Queues: []string{"default"},
+		ClaimAnyClass: true, PollInterval: 5 * time.Millisecond,
+	}
+	node, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{cfg}})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runErr := make(chan error, 1)
+	go func() { runErr <- node.Run(ctx) }()
+
+	client := core.NewClient(db)
+	_, err = core.Insert(ctx, client, gateArgs{}, core.InsertOpts{})
+	require.NoError(t, err)
+	awaitEntered(t, w, 1)
+
+	cfg.Queues = []string{gateQueue}
+	_, err = node.AddRunner(cfg)
+	require.NoError(t, err)
+	_, err = core.Insert(ctx, client, gateArgs{}, core.InsertOpts{Queue: gateQueue})
+	require.NoError(t, err)
+	awaitEntered(t, w, 1)
+
+	cfg.Concurrency = 2
+	_, err = node.AddRunner(cfg)
+	require.ErrorIs(t, err, core.ErrSQLiteConcurrency)
+
+	cancel()
+	require.NoError(t, <-runErr)
+	assert.Zero(t, w.cancelled.Load())
+}
