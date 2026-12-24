@@ -99,6 +99,7 @@ database with the runtime's tables installed, and `WaitForJobState` waits for a 
 | Page | What it covers, and when to read it |
 |---|---|
 | [Contributing](../.github/CONTRIBUTING.md) | How to propose a change. Read it before your first pull request. |
+| [Working on the repository](DEVELOPING.md) | Build commands, tests, the load harness, hooks, workflows and releases. Read it when you set up to change the code. |
 | [Conventions](CONVENTIONS.md) | The patterns the code holds, and how to verify the docs and the build. Read it before you change the code. |
 | [Engineering standards](../.github/AGENTS.md) | The rules every contributor follows, with an index of the technical conventions. Read it with the conventions. |
 | [CLAUDE.md](../CLAUDE.md) | Where each kind of documentation lives, and what to update with each kind of change. Read it before you edit the docs. |

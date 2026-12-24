@@ -144,14 +144,13 @@ go run .
 ```
 
 ```text
-2026/12/23 23:10:51 INFO flywheel: node started runners=1 scheduler=true health_addr=""
-2026/12/23 23:10:51 WARN jobs: scheduler leadership gained fence=1 holder=01a2a63e-9f06-7347-b8fc-f19e8f85c79d executor_id=laptop.local:76216
-2026/12/23 23:10:51 INFO receipt sent job_id=01a2a63e-9f05-7cd5-8ded-10694cdbcdf7 kind=send_receipt queue=default run_id=01a2a63e-9f07-7c73-9131-20f3dbac2d6b attempt=1 max_attempts=25 order=1042
+2026/12/23 23:30:31 INFO flywheel: node started runners=1 scheduler=true health_addr=""
+2026/12/23 23:30:31 INFO jobs: scheduler leadership gained fence=1 holder=01a2a650-9e70-71fb-bb98-b261efc93229 executor_id=laptop.local:8686
+2026/12/23 23:30:31 INFO receipt sent job_id=01a2a650-9e6f-7b00-9b19-405fe596d227 kind=send_receipt queue=default run_id=01a2a650-9e72-72ea-9d1d-7509dda90a06 attempt=1 max_attempts=25 order=1042
 ```
 
-The warning only marks which process leads the scheduler, for when you run several. Stop the program with Ctrl+C. The job
-and its one attempt are now rows in `flywheel.db`. With the [`flywheel` command](cmd/flywheel/README.md#install), look at
-them:
+Stop the program with Ctrl+C. The job and its one attempt are now rows in `flywheel.db`. With the
+[`flywheel` command](cmd/flywheel/README.md#install), look at them:
 
 ```bash
 echo 'db: {sqlite: flywheel.db}' > flywheel.yaml
@@ -482,8 +481,8 @@ From a developer laptop that also ran the database, PostgreSQL 17. The first two
 
 ## Contributing
 
-Issues and pull requests are welcome: start with the [contributing guide](.github/CONTRIBUTING.md) and the
-[code of conduct](.github/CODE_OF_CONDUCT.md). Report a vulnerability through the
+Issues and pull requests are welcome: start with the [contributing guide](.github/CONTRIBUTING.md),
+[how to work on the repository](docs/DEVELOPING.md) and the [code of conduct](.github/CODE_OF_CONDUCT.md). Report a vulnerability through the
 [security policy](.github/SECURITY.md). AI assistants follow [the same rules as everyone](.github/AGENTS.md).
 
 If flywheel saves you a pager alert, star the repository or

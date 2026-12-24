@@ -18,9 +18,13 @@ holds. This page only says where the documentation lives and what to keep in ste
 | Symptoms and incident procedures | [`docs/RUNBOOK.md`](docs/RUNBOOK.md) |
 | Sizing, and the measurements behind it | [`docs/TUNING.md`](docs/TUNING.md), [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) |
 | Release changes, compatibility policy | [`docs/UPGRADING.md`](docs/UPGRADING.md), [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) |
+| Building, testing and releasing this repository | [`docs/DEVELOPING.md`](docs/DEVELOPING.md) |
 | CLI and config file | [`cmd/flywheel/README.md`](cmd/flywheel/README.md) |
 | OpenTelemetry package | [`flywheelotel/README.md`](flywheelotel/README.md) |
 | API reference | godoc on the exported symbols: [`flywheel.go`](flywheel.go) forwards to `internal/core` and `internal/node` |
+
+Most files under `.github/`, `CONTRIBUTING.md` and `tech-conventions/` among them, are synced from another repository, and
+a sync replaces an edit made here. What is specific to this project goes in `docs/`.
 
 ## When you change X, update Y
 
