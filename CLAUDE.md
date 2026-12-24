@@ -8,7 +8,7 @@ holds. This page only says where the documentation lives and what to keep in ste
 
 | Kind | Where |
 |---|---|
-| Overview, features, install, quick start, guide table | [`README.md`](README.md) |
+| Overview, features, quick start, guide list | [`README.md`](README.md) |
 | Index of every page | [`docs/README.md`](docs/README.md) |
 | How to do one task | [`docs/guides/`](docs/guides/), one page per topic |
 | Guarantees and their limits | [`docs/CONTRACT.md`](docs/CONTRACT.md) |
@@ -32,8 +32,10 @@ holds. This page only says where the documentation lives and what to keep in ste
 | An `opsapi` route or type | `opsapi/openapi.json` by its generator (below), never by hand; [`docs/guides/operator-api.md`](docs/guides/operator-api.md) and the routes in `docs/INTEGRATING.md` |
 | A metric or log line | [`docs/guides/observability.md`](docs/guides/observability.md), `docs/RUNBOOK.md`, and the dashboard in `docs/dashboards/`; `flywheelotel/README.md` for its metrics |
 | A feature | The feature list in `README.md` |
-| An example program | The list in `README.md` |
-| A new, renamed or deleted page | `docs/README.md`; for a guide, also the table in `README.md` |
+| An example program | Its folder is the list: `README.md` and `docs/README.md` say only how many there are |
+| A logo, diagram or icon | `internal/brand`, which draws `.github/IMAGES/`: see [Brand](docs/CONVENTIONS.md#brand) |
+| A README figure, or the benchmark behind it | Both: `readme_test.go` compares them |
+| A new, renamed or deleted page | `docs/README.md`; for a guide, also the guide list in `README.md` |
 
 Regenerate the operator API's document, then read the diff:
 
@@ -53,7 +55,7 @@ go test -run 'TestDocumentedConfigsLoad' ./cmd/flywheel/     # yaml blocks in th
 To have a guide's Go block compiled, put `<!-- snippet:NAME -->` on the line before it and the same code
 between `// snippet:NAME` and `// end snippet` in the page's test file, named `guide_some_page_test.go` for
 `docs/guides/some-page.md`. `contract_test.go`, `cookbook_test.go`, `database_test.go`, `integrating_test.go`,
-`runbook_test.go` and `upgrading_test.go` do the same for the pages directly under `docs/`. `readme_test.go` builds and runs the README's quick start. Indent a
+`runbook_test.go` and `upgrading_test.go` do the same for the pages directly under `docs/`. `readme_test.go` does it for the README, whose quick start it also builds and runs. Indent a
 marked block with four spaces.
 
 ## Building, testing, linting

@@ -304,6 +304,25 @@ column.
 
 <br>
 
+## Brand
+
+- **Name:** go-flywheel, in lower case. The command is `flywheel`.
+- **Tagline:** *Durable background jobs for Go, in the database you already run.* It is `brand.Tagline`, and a test
+  holds the README, the docs index, the package documentation and the CLI to it.
+- **Color:** cobalt, `#1D5BFF`. Green, red and yellow mean a job's state, so they are never decoration.
+- **Claims** are about flywheel only. Naming another project's limits goes stale with its next release.
+
+The logo, diagrams and icons in `.github/IMAGES/` are drawn by [`internal/brand`](../internal/brand), which holds the
+colors for both of GitHub's themes. Change the code, never the files, then:
+
+```bash
+FLYWHEEL_UPDATE_GOLDEN=1 go test ./internal/brand/
+```
+
+That needs `rsvg-convert`, from librsvg, for the PNG. The share image is the exception: it is artwork in the style of the
+author's other projects, and its tagline is shorter so that it fits. After replacing it, upload it under the
+repository's Settings, Social preview: GitHub does not read it from the repository.
+
 ## Verifying cohesion
 
 Three checks prove that the docs, the godoc and the code agree.

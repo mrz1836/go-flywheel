@@ -1,7 +1,9 @@
 # Documentation
 
+**Durable background jobs for Go, in the database you already run.**
+
 Every page of go-flywheel's documentation, grouped by what you are trying to do. New here? Read the
-[quick start](../README.md#-quick-start), then [Schema setup](guides/schema-setup.md), then
+[quick start](../README.md#quick-start), then [Schema setup](guides/schema-setup.md), then
 [The exactly-once contract](CONTRACT.md).
 
 <br>
@@ -15,7 +17,7 @@ Every page of go-flywheel's documentation, grouped by what you are trying to do.
 | [The exactly-once contract](CONTRACT.md) | What the runtime guarantees and what a worker must make idempotent. Read it before you write a worker with side effects. |
 | [The local daemon](guides/local-daemon.md) | Running scripts, build tasks and HTTP calls from a config file. Read it if you are replacing cron. |
 | [The `flywheel` CLI](../cmd/flywheel/README.md) | Installing the CLI, every command, and every config setting. Read it when you run or script the daemon. |
-| [Example programs](../examples) | Five complete programs, from the smallest to an API server ([described here](../README.md#-examples--tests)). Read one to start from. |
+| [Example programs](../examples) | Five complete programs, from the smallest to an API server. Read one to start from. |
 
 <br>
 

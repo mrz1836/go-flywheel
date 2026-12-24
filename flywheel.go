@@ -1,5 +1,6 @@
-// Package flywheel is a durable, transactional background-job runtime for
-// Postgres and SQLite.
+// Package flywheel provides durable background jobs for Go, in the database you
+// already run. That database is PostgreSQL or SQLite, and a job can be enqueued
+// in the same transaction as your own data.
 //
 // # The database
 //

@@ -1,5 +1,7 @@
 # flywheel CLI & daemon
 
+Durable background jobs for Go, in the database you already run. No Go needed here.
+
 `flywheel` is the local daemon and operator CLI for the
 [go-flywheel](../../README.md) job runtime. It runs a runner + scheduler over
 SQLite or PostgreSQL from a `flywheel.yaml` file, turns declarative schedules into
