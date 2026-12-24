@@ -675,13 +675,14 @@ const MaxNextFires = 100
 // p is a view ListPeriodics returned, or one a caller built.
 //
 // The first fire is p.NextRunAt when that is after after. Otherwise a cron
-// takes its next match after after, and an interval keeps its grid: the first
+// takes its next fire after after, and an interval keeps its grid: the first
 // NextRunAt plus a whole number of intervals that is after after, or after plus
-// one interval when NextRunAt is zero. Each later fire is the cron's next match
-// after the one before, or the one before plus the interval. A cron with no
-// CRON_TZ= zone is evaluated in after's zone, as the Scheduler evaluates it in
-// its clock's; pass after in the zone the Scheduler runs in. A cron that
-// matches no time within five years ends the list early.
+// one interval when NextRunAt is zero. An "@every" cron keeps its grid as an
+// interval does. Each later fire is the cron's next one after the one before, or
+// the one before plus the interval. A cron with no CRON_TZ= zone is evaluated in
+// after's zone, as the Scheduler evaluates it in its clock's; pass after in the
+// zone the Scheduler runs in. A cron that matches no time within five years ends
+// the list early.
 //
 // Paused and inactive schedules are listed as if they ran: the times are when
 // the schedule would fire once active and resumed, from p.NextRunAt as it
@@ -699,12 +700,10 @@ func NextPeriodicFires(p PeriodicView, after time.Time, n int) ([]time.Time, err
 	switch {
 	case p.IntervalSeconds > 0:
 		interval := time.Duration(p.IntervalSeconds) * time.Second
-		switch {
-		case p.NextRunAt.IsZero():
+		if next.IsZero() {
 			next = after.Add(interval)
-		case !next.After(after):
-			passed := int64(after.Sub(next) / interval)
-			next = next.Add(time.Duration(passed+1) * interval)
+		} else {
+			_, next = intervalBuckets(next, p.IntervalSeconds, after, 1)
 		}
 		for len(fires) < n {
 			fires = append(fires, next)
@@ -715,7 +714,9 @@ func NextPeriodicFires(p PeriodicView, after time.Time, n int) ([]time.Time, err
 		if err != nil {
 			return nil, &cronSpecError{err: fmt.Errorf("flywheel: parse cron %q: %w", p.Cron, err)}
 		}
-		if !next.After(after) {
+		if _, onGrid, ok := everyBuckets(schedule, next, after, 1); ok && !next.IsZero() {
+			next = onGrid
+		} else if !next.After(after) {
 			next = schedule.Next(after)
 		}
 		for len(fires) < n && !next.IsZero() {

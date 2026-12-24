@@ -377,6 +377,17 @@ func TestCronBucketsIsCheapFromAnyCursor(t *testing.T) {
 		now.AddDate(-9, 0, 0), time.Date(2020, 2, 29, 0, 0, 0, 0, time.UTC), time.Date(2024, 2, 29, 0, 0, 0, 0, time.UTC),
 	}, got, "the cursor itself is a fire, then each one since")
 
+	// An interval counts from its cursor, however few of the missed fires are kept.
+	first := time.Date(2026, 3, 7, 0, 0, 30, 0, time.UTC)
+	got, next, err := cronBuckets(ctx, "@every 1m", first, now.Add(15*time.Second), 10)
+	require.NoError(t, err)
+	want := make([]time.Time, 10)
+	for i := range want {
+		want[i] = now.Add(time.Duration(i-9) * time.Minute)
+	}
+	assert.Equal(t, want, got, "the last ten, each at the cursor's :30")
+	assert.Equal(t, now.Add(time.Minute), next)
+
 	ended, cancel := context.WithCancel(ctx)
 	cancel()
 	_, _, err = cronBuckets(ended, "* * * * *", now.Add(-time.Hour), now, 10)

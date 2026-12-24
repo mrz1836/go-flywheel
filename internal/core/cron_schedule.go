@@ -41,6 +41,19 @@ func parseCron(expr string) (cron.Schedule, error) {
 	return s, nil
 }
 
+// everyBuckets is intervalBuckets for an "@every" cron, and reports false for any
+// other. Such a cron matches no clock: its fires count from the cursor start, as an
+// interval's do, but from start cut to a whole second, since the parser's own fires
+// fall on one.
+func everyBuckets(schedule cron.Schedule, start, now time.Time, limit int) (buckets []time.Time, next time.Time, ok bool) {
+	every, ok := schedule.(cron.ConstantDelaySchedule)
+	if !ok {
+		return nil, time.Time{}, false
+	}
+	buckets, next = intervalBuckets(start.Truncate(time.Second), int(every.Delay/time.Second), now, limit)
+	return buckets, next, true
+}
+
 // wallSchedule is a parsed cron expression whose fires survive a change of the
 // zone's clocks (see PeriodicSpec.Cron).
 //

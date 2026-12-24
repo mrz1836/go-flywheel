@@ -920,9 +920,13 @@ func TestNextFiresHonorCronTZ(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []time.Time{after.Add(5 * time.Minute), after.Add(20 * time.Minute), after.Add(35 * time.Minute)}, fires,
 		"and keeps its grid from one already past")
-	fires, err = NextPeriodicFires(PeriodicView{IntervalSeconds: 900}, after, 2)
+	fires, err = NextPeriodicFires(PeriodicView{IntervalSeconds: 900, NextRunAt: time.Date(1626, 1, 1, 0, 5, 0, 0, time.UTC)}, after, 1)
 	require.NoError(t, err)
-	assert.Equal(t, []time.Time{after.Add(15 * time.Minute), after.Add(30 * time.Minute)}, fires, "a zero NextRunAt starts at after")
+	assert.Equal(t, []time.Time{after.Add(5 * time.Minute)}, fires, "however long past")
+	odd := time.Date(2026, 10, 30, 7, 13, 0, 0, time.UTC)
+	fires, err = NextPeriodicFires(PeriodicView{IntervalSeconds: 900}, odd, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []time.Time{odd.Add(15 * time.Minute), odd.Add(30 * time.Minute)}, fires, "a zero NextRunAt starts at after")
 
 	fires, err = NextPeriodicFires(PeriodicView{IntervalSeconds: 60, NextRunAt: next, Paused: true}, after, MaxNextFires)
 	require.NoError(t, err)

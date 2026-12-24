@@ -659,6 +659,79 @@ func TestPreviewAgreesWithTheTick(t *testing.T) {
 	})
 }
 
+// TestEveryCronKeepsItsGrid proves the preview, a resume and a skip put an
+// "@every" cron's next fire where a tick does: on whole intervals from its
+// cursor, cut to a whole second, whatever its zone's clocks do, and one interval
+// after now when it has no cursor. The ticks that follow make the fires the
+// preview listed.
+func TestEveryCronKeepsItsGrid(t *testing.T) {
+	t.Parallel()
+	const fraction = 200 * time.Millisecond
+	for _, tc := range []struct {
+		name, cron  string
+		cursor, now time.Time
+		want        string
+	}{
+		{
+			name: "a cursor in the past", cron: "@every 90m", want: "2026-01-05 07:30",
+			cursor: utc(t, "2026-01-05 00:00"), now: utc(t, "2026-01-05 07:10"),
+		},
+		{
+			name: "a zone whose clocks went back since", cron: "CRON_TZ=America/New_York @every 90m", want: "2026-11-01 07:40",
+			cursor: utc(t, "2026-11-01 00:10"), now: utc(t, "2026-11-01 07:00"),
+		},
+		{
+			name: "a cursor with a fraction of a second", cron: "@every 90m", want: "2026-01-05 07:30",
+			cursor: utc(t, "2026-01-05 00:00").Add(fraction), now: utc(t, "2026-01-05 07:10"),
+		},
+		{
+			name: "a cursor still ahead", cron: "@every 90m", want: "2026-01-05 08:15",
+			cursor: utc(t, "2026-01-05 08:15"), now: utc(t, "2026-01-05 07:10"),
+		},
+		{
+			name: "no cursor", cron: "@every 90m", want: "2026-01-05 08:40",
+			now: utc(t, "2026-01-05 07:10").Add(fraction),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			sched, now, want := newScheduler(t, db), fixedClockCtx(tc.now), utc(t, tc.want)
+			slugs := []string{"ticked", "resumed", "skipped"}
+			for _, slug := range slugs {
+				require.NoError(t, UpsertPeriodic(now, db, PeriodicSpec{Slug: slug, Kind: slug, Cron: tc.cron, Active: true}))
+				setNextRunAt(t, db, slug, tc.cursor)
+			}
+
+			preview, err := NextPeriodicFires(periodicViewFromRow(mustPeriodic(t, db, "ticked")), tc.now, 4)
+			require.NoError(t, err)
+			require.Len(t, preview, 4)
+			assertSameInstant(t, want, preview[0], "the preview")
+			require.NoError(t, PausePeriodic(now, db, "resumed"))
+			require.NoError(t, ResumePeriodic(now, db, "resumed"))
+			assertSameInstant(t, want, mustPeriodic(t, db, "resumed").NextRunAt, "a resume")
+			next, err := SkipMissedFires(now, db, "skipped")
+			require.NoError(t, err)
+			assertSameInstant(t, want, next, "a skip")
+			_, err = sched.Tick(now)
+			require.NoError(t, err)
+			assertSameInstant(t, want, mustPeriodic(t, db, "ticked").NextRunAt, "a tick")
+
+			for _, at := range preview {
+				_, err = sched.Tick(fixedClockCtx(at))
+				require.NoError(t, err)
+			}
+			for _, slug := range slugs {
+				var fired []time.Time
+				for _, job := range loadJobs(t, db, `kind = $1 AND scheduled_at > $2 AND deleted_at IS NULL ORDER BY scheduled_at`, slug, tc.now) {
+					fired = append(fired, job.ScheduledAt.UTC())
+				}
+				assert.Equal(t, texts(preview), texts(fired), slug)
+			}
+		})
+	}
+}
+
 // TestCronWithAZoneAndNoFieldsIsRefused proves an expression that is a zone and
 // nothing else, or that sets its fields apart from the zone with tabs, is a
 // malformed one like any other, wherever it is read.
