@@ -8,17 +8,17 @@ $ flywheel jobs ls
 
 $ flywheel jobs inspect 01a2a631-841d-7bcb-9d74-9e47678f4551
 Job 01a2a631-841d-7bcb-9d74-9e47678f4551
-  kind:     send_receipt
-  queue:    default
-  state:    [32msucceeded[0m
-  attempt:  2/25
-  priority: 100
-  enqueued: 2026-12-23 22:56:32
+  kind:      send_receipt
+  queue:     default
+  state:     [32msucceeded[0m
+  attempt:   2/25
+  priority:  100
+  enqueued:  2026-12-23 22:56:32
   scheduled: 2026-12-23 22:56:34
   finalized: 2026-12-23 22:56:34
-  metadata: {}
-  args: {"order":1042}
-  runs:     2
+  metadata:  {}
+  args:      {"order":1042}
+  runs:      2
 [1m  RUN ID[0m                                [1mOUTCOME[0m  [1mEXECUTOR[0m  [1mSTARTED[0m
   01a2a631-8a22-783d-ad86-bbd3a17267f4  [32msuccess[0m  -         22:56:34
   01a2a631-8501-7b8d-a7f7-2b4dd15c9891  [1;31merror[0m    -         22:56:32
