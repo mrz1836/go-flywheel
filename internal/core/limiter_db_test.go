@@ -429,6 +429,8 @@ func TestDBLimiterSweepBatchBranches(t *testing.T) {
 		require.NoError(t, err, "drop the holds table so the find fails")
 		_, err = lim.sweepBatch(ctx, anchor, 100)
 		require.ErrorContains(t, err, "find expired holds")
+		_, err = lim.Sweep(ctx)
+		require.ErrorContains(t, err, "find expired holds", "a pass ends at its first failed batch")
 	})
 
 	t.Run("a failed delete is surfaced", func(t *testing.T) {
@@ -481,10 +483,11 @@ func TestDBLimiterSweepHonorsCancellation(t *testing.T) {
 }
 
 // TestDBLimiterRunSweeperStopsOnContextCancel proves the host-driven sweeper loop
-// runs on its interval and returns cleanly when its context is cancelled.
+// reaps expired holds on its interval, pass after pass, and returns cleanly when
+// its context is cancelled.
 func TestDBLimiterRunSweeperStopsOnContextCancel(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
+	db := newWALFileDB(t)
 	lim, err := NewDBLimiter(db, DBLimiterConfig{
 		MaxConcurrent: 1, HoldTTL: time.Minute, SweepInterval: time.Millisecond,
 	})
@@ -494,7 +497,16 @@ func TestDBLimiterRunSweeperStopsOnContextCancel(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); lim.RunSweeper(ctx) }()
 
-	time.Sleep(20 * time.Millisecond) // let a few sweep ticks fire
+	// The second hold expires only once the first is reaped, so a later pass than
+	// the first must reap it.
+	for _, resource := range []string{"first", "second"} {
+		g, err := lim.Acquire(context.Background(), resource, 1)
+		require.NoError(t, err)
+		mustExec(t, db, `UPDATE limiter_holds SET expires_at = $1 WHERE token = $2`, time.Now().Add(-time.Hour), g.Token)
+		require.Eventually(t, func() bool {
+			return countRows(t, db, "limiter_holds WHERE resource = $1", resource) == 0
+		}, 10*time.Second, 2*time.Millisecond, "the sweeper reaps the %s expired hold", resource)
+	}
 	cancel()
 	select {
 	case <-done:

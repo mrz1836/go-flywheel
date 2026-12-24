@@ -146,7 +146,14 @@ func seedRunningJob(t *testing.T, db Executor, d baseDriver, id string, now time
 // split them, ⌈5000/500⌉ = 10 statements at the default chunk size.
 func TestFinalizeChunksLargeFollowUpFanOut(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
+	finalizeLargeFanOutSuite(t, sqliteOpener)
+}
+
+// finalizeLargeFanOutSuite is the body of TestFinalizeChunksLargeFollowUpFanOut and its
+// PostgreSQL twin.
+func finalizeLargeFanOutSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
 	d := baseDriver{db: db}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -176,7 +183,14 @@ func TestFinalizeChunksLargeFollowUpFanOut(t *testing.T) {
 // row roll back with the fan-out.
 func TestFinalizeFailsLoudlyOverFollowUpLimit(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
+	finalizeOverFollowUpLimitSuite(t, sqliteOpener)
+}
+
+// finalizeOverFollowUpLimitSuite is the body of TestFinalizeFailsLoudlyOverFollowUpLimit and its
+// PostgreSQL twin.
+func finalizeOverFollowUpLimitSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
 	d := baseDriver{db: db, opts: DriverOpts{FollowUpLimit: 3}}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -229,7 +243,14 @@ func TestFinalizeAllowsFollowUpsAtLimit(t *testing.T) {
 // skipped by ON CONFLICT DO NOTHING, not counted, and not fatal.
 func TestFinalizeSkipsCollidingFollowUp(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
+	finalizeCollidingFollowUpSuite(t, sqliteOpener)
+}
+
+// finalizeCollidingFollowUpSuite is the body of TestFinalizeSkipsCollidingFollowUp and its
+// PostgreSQL twin.
+func finalizeCollidingFollowUpSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
 	d := baseDriver{db: db}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)

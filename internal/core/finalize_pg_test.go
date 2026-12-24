@@ -2,14 +2,7 @@
 
 package core
 
-import (
-	"context"
-	"testing"
-	"time"
-
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-)
+import "testing"
 
 // TestFinalizeChunksLargeFollowUpFanOutPostgres is A5's success half on Postgres:
 // a 5000-child fan-out is enqueued and counted exactly. 5000 rows × 22 columns
@@ -17,28 +10,7 @@ import (
 // finalize that succeeds can only have chunked them.
 func TestFinalizeChunksLargeFollowUpFanOutPostgres(t *testing.T) {
 	t.Parallel()
-	db := NewPostgresIsolatedDB(t)
-	d := baseDriver{db: db}
-	ctx := context.Background()
-	now := time.Now().UTC().Truncate(time.Second)
-
-	raw, runID := seedRunningJob(t, db, d, "job-fanout", now)
-
-	const n = 5000
-	followUps := make([]FollowUp, n)
-	for i := range followUps {
-		followUps[i] = FollowUp{Kind: "child", Args: map[string]any{"n": i}}
-	}
-	out, finalizeErr := d.Finalize(ctx, raw, runID, Result{FollowUps: followUps}, nil, now.Add(time.Second))
-	require.NoError(t, finalizeErr)
-	assert.Equal(t, n, out.EnqueuedChildren, "every child is enqueued and counted exactly")
-
-	children := countRows(t, db, "jobs WHERE kind = $1", "child")
-	assert.EqualValues(t, n, children)
-
-	var enqueued int
-	require.NoError(t, db.QueryRow(context.Background(), `SELECT enqueued_children FROM job_runs WHERE id = $1`, runID).Scan(&enqueued))
-	assert.Equal(t, n, enqueued, "the audit row records the exact fan-out")
+	finalizeLargeFanOutSuite(t, postgresOpener)
 }
 
 // TestFinalizeFailsLoudlyOverFollowUpLimitPostgres is A5's failure half on
@@ -46,28 +18,7 @@ func TestFinalizeChunksLargeFollowUpFanOutPostgres(t *testing.T) {
 // rolls the whole transaction back — nothing enqueued, state and run row unchanged.
 func TestFinalizeFailsLoudlyOverFollowUpLimitPostgres(t *testing.T) {
 	t.Parallel()
-	db := NewPostgresIsolatedDB(t)
-	d := baseDriver{db: db, opts: DriverOpts{FollowUpLimit: 3}}
-	ctx := context.Background()
-	now := time.Now().UTC().Truncate(time.Second)
-
-	raw, runID := seedRunningJob(t, db, d, "job-overlimit", now)
-
-	followUps := make([]FollowUp, d.opts.followUpLimit()+1)
-	for i := range followUps {
-		followUps[i] = FollowUp{Kind: "child", Args: map[string]any{"n": i}}
-	}
-	out, finalizeErr := d.Finalize(ctx, raw, runID, Result{FollowUps: followUps}, nil, now.Add(time.Second))
-	require.ErrorIs(t, finalizeErr, ErrFollowUpLimit)
-	assert.Zero(t, out.EnqueuedChildren)
-
-	children := countRows(t, db, "jobs WHERE kind = $1", "child")
-	assert.Zero(t, children, "nothing is enqueued when the fan-out exceeds the limit")
-	assert.Equal(t, string(StateRunning), jobState(t, db, raw.ID), "the state advance rolled back with the fan-out")
-
-	var outcome string
-	require.NoError(t, db.QueryRow(context.Background(), `SELECT outcome FROM job_runs WHERE id = $1`, runID).Scan(&outcome))
-	assert.Equal(t, string(OutcomeStarted), outcome, "the run row was not advanced")
+	finalizeOverFollowUpLimitSuite(t, postgresOpener)
 }
 
 // TestFinalizeSkipsCollidingFollowUpPostgres proves the chunked fan-out preserves
@@ -75,25 +26,5 @@ func TestFinalizeFailsLoudlyOverFollowUpLimitPostgres(t *testing.T) {
 // already exists is skipped by ON CONFLICT DO NOTHING, not counted, not fatal.
 func TestFinalizeSkipsCollidingFollowUpPostgres(t *testing.T) {
 	t.Parallel()
-	db := NewPostgresIsolatedDB(t)
-	d := baseDriver{db: db}
-	ctx := context.Background()
-	now := time.Now().UTC().Truncate(time.Second)
-
-	_, err := Enqueue(ctx, NewClient(db), "child", []byte(`{}`), InsertOpts{UniqueKey: "dup"})
-	require.NoError(t, err)
-
-	raw, runID := seedRunningJob(t, db, d, "job-collide", now)
-
-	result := Result{FollowUps: []FollowUp{
-		{Kind: "child", Args: map[string]any{"n": 1}},
-		{Kind: "child", Args: map[string]any{"n": 2}, UniqueKey: "dup"}, // collides, skipped
-		{Kind: "child", Args: map[string]any{"n": 3}},
-	}}
-	out, finalizeErr := d.Finalize(ctx, raw, runID, result, nil, now.Add(time.Second))
-	require.NoError(t, finalizeErr)
-	assert.Equal(t, 2, out.EnqueuedChildren, "the colliding child is skipped, not counted, not fatal")
-
-	children := countRows(t, db, "jobs WHERE kind = $1", "child")
-	assert.EqualValues(t, 3, children, "the pre-existing child plus the two that landed")
+	finalizeCollidingFollowUpSuite(t, postgresOpener)
 }

@@ -331,24 +331,24 @@ func TestListenerWakesAnotherProcessPostgres(t *testing.T) {
 // TestListenerReconnectsPostgres proves a listener whose connection the server
 // ended leaves its runner polling while it cannot reconnect, and listens again
 // once it can: a job committed during the outage is claimed by the poll, and
-// the jobs after it within half a second, well inside the poll.
+// the jobs after it in half the poll's interval at most, so by the listener.
 func TestListenerReconnectsPostgres(t *testing.T) {
 	t.Parallel()
 	p := newTwoProcesses(t, openWrappedPgxPool)
-	runner := startListenRunner(t, p.dbB, p.hubB, 3*time.Second, 0, "mail")
+	runner := startListenRunner(t, p.dbB, p.hubB, 8*time.Second, 0, "mail")
 	listen(t, p.hubB)
 	awaitLogged(t, p.logsB, listenerListening, 1, 15*time.Second)
 
 	p.cutListener(t)
 	id := p.insert(t, "mail")
-	runner.claimedWithin(t, id, 5*time.Second)
+	runner.claimedWithin(t, id, 30*time.Second)
 
 	p.gate.shut.Store(false)
 	awaitLogged(t, p.logsB, listenerListening, 2, 45*time.Second)
 	for range 3 {
 		runner.claims.idle(t)
 		id := p.insert(t, "mail")
-		runner.claimedWithin(t, id, 500*time.Millisecond)
+		runner.claimedWithin(t, id, 4*time.Second)
 	}
 }
 

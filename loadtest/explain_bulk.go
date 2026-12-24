@@ -104,26 +104,13 @@ func ExplainBulk(ctx context.Context, cfg ExplainConfig) (BulkExplainReport, err
 		}
 	}
 
-	admin, err := openPool(cfg.DSN, 2)
+	schema, err := openExplainSchema(ctx, cfg.DSN, explainSession{Conns: 4, UTC: true, Storage: StorageDefault})
+	report.Schema = schema.name
 	if err != nil {
-		return report, fmt.Errorf("loadtest: open admin pool: %w", err)
-	}
-	defer closePool(admin)
-	schema := newSchemaName()
-	report.Schema = schema
-	if err = createSchema(ctx, admin, schema); err != nil {
 		return report, err
 	}
-	defer func() { _ = dropSchema(context.WithoutCancel(ctx), admin, schema) }()
-
-	db, err := openPool(withSearchPath(cfg.DSN, schema)+"&timezone=UTC", 4)
-	if err != nil {
-		return report, fmt.Errorf("loadtest: open work pool: %w", err)
-	}
-	defer closePool(db)
-	if err = installSchema(ctx, db, IndexesFull, StorageDefault); err != nil {
-		return report, err
-	}
+	defer schema.close(ctx)
+	db := schema.db
 	end := seedEpoch.Add(bulkExplainDays * 24 * time.Hour)
 	if err = seedBulkExplainJobs(ctx, db, cfg.Jobs, end); err != nil {
 		return report, err

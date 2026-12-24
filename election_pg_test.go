@@ -9,6 +9,7 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/internal/crashtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -105,22 +106,20 @@ func TestPausedLeaderStandsDownPostgres(t *testing.T) {
 
 // TestLeaderResignsOnShutdownPostgres stops the leader with SIGTERM: it resigns
 // as it shuts down, so the standby takes over at its next poll instead of
-// waiting out the lease.
+// waiting out the lease, which here outlasts the test.
 func TestLeaderResignsOnShutdownPostgres(t *testing.T) {
 	t.Parallel()
 	db, dsn := newElectPostgres(t)
-	a := startElector(t, dsn)
+	in := crashtest.Input{"dsn": dsn, "lease": soleLease.String()}
+	a := startElectorWith(t, in)
 	waitUntilLeads(t, db, a, crashStartTimeout)
-	b := startElector(t, dsn)
+	b := startElectorWith(t, in)
 	waitForFires(t, db, countFires(t, db)+2)
 	before, ok := readElectLease(t, db)
 	require.True(t, ok)
 
-	stopped := time.Now()
 	require.NoError(t, a.Stop(t, 30*time.Second))
-	waitUntilLeads(t, db, b, 30*time.Second)
-	took := time.Since(stopped)
-	assert.Less(t, took, 1500*time.Millisecond, "the standby took over well inside the %s lease", electLease)
+	waitUntilLeads(t, db, b, electHung)
 	assert.Contains(t, a.Output(), "jobs: scheduler leadership resigned")
 	after, ok := readElectLease(t, db)
 	require.True(t, ok)

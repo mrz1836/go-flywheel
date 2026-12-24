@@ -46,6 +46,28 @@ func newPostgresRunner(t *testing.T, db Executor, reg *Registry, concurrency int
 	return runner
 }
 
+// drainWithRunners drains the queue with n runners of concurrency 4 side by
+// side. The first runner to fail stops the others and fails the test.
+func drainWithRunners(t *testing.T, ctx context.Context, db Executor, reg *Registry, n int) { //nolint:revive // ctx-after-t matches the package's test helpers
+	t.Helper()
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	runners := make([]*Runner, n)
+	for i := range runners {
+		runners[i] = newPostgresRunner(t, db, reg, 4)
+	}
+	var wg sync.WaitGroup
+	for _, r := range runners {
+		wg.Go(func() {
+			if err := r.RunUntilIdle(ctx); err != nil {
+				stop(err)
+			}
+		})
+	}
+	wg.Wait()
+	require.NoError(t, context.Cause(ctx), "every runner drains to idle")
+}
+
 func countByState(t *testing.T, db Executor, kind, state string) int64 {
 	t.Helper()
 	return countRows(t, db, "jobs WHERE kind = $1 AND state = $2", kind, state)
@@ -70,18 +92,10 @@ func TestRunnerPGSkipLockedConcurrency(t *testing.T) {
 	}
 
 	// 4 parallel runners with concurrency=4 — 16-way concurrent claims.
-	const runners = 4
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	var wg sync.WaitGroup
-	for range runners {
-		wg.Go(func() {
-			r := newPostgresRunner(t, db, reg, 4)
-			_ = r.RunUntilIdle(ctx)
-		})
-	}
-	wg.Wait()
+	drainWithRunners(t, ctx, db, reg, 4)
 
 	assert.EqualValues(t, totalJobs, worker.processed.Load(),
 		"every job ran exactly once — SKIP LOCKED prevents double-claim")
@@ -238,15 +252,7 @@ func TestRunnerPGFanOutAtomicityNoDoubleDispatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	const runners = 4
-	var wg sync.WaitGroup
-	for range runners {
-		wg.Go(func() {
-			r := newPostgresRunner(t, db, reg, 4)
-			_ = r.RunUntilIdle(ctx)
-		})
-	}
-	wg.Wait()
+	drainWithRunners(t, ctx, db, reg, 4)
 
 	assert.EqualValues(t, 1, parent.processed.Load(), "parent runs exactly once")
 	assert.EqualValues(t, children, child.processed.Load(), "every child runs exactly once")

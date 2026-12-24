@@ -16,7 +16,7 @@ import (
 // capturedRoutedSQL is a claim statement in the shape the PostgreSQL driver
 // emits it, with bind values already interpolated.
 //
-// It is a fixture rather than a live capture so the rewrite can be tested
+// It is a fixture rather than a live capture so the renderer can be tested
 // without a database; TestExplainClaimCapturesTheDriversOwnSQL is what proves
 // the fixture still describes what the driver writes.
 const capturedRoutedSQL = `
@@ -36,85 +36,6 @@ SET state = 'running', attempt = attempt + 1, leased_until = '2026-07-27 14:09:2
 FROM claimed
 WHERE jobs.id = claimed.id
 RETURNING jobs.id`
-
-func TestRewriteClassPredicate(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name     string
-		sql      string
-		class    string
-		want     string
-		wantFail bool
-	}{
-		{
-			name:  "the emitted OR spelling becomes the IN spelling",
-			sql:   capturedRoutedSQL,
-			class: "loadtest",
-			want:  "executor_class IN ('loadtest', '')",
-		},
-		{
-			name:  "a class carrying a quote is escaped the way inlineSQL escapes it",
-			sql:   `AND (executor_class = 'o''brien' OR executor_class = '') AND x`,
-			class: "o'brien",
-			want:  `executor_class IN ('o''brien', '')`,
-		},
-		{
-			name:     "a ClaimAnyClass statement has no clause to respell",
-			sql:      strings.ReplaceAll(capturedRoutedSQL, "AND (executor_class = 'loadtest' OR executor_class = '')", ""),
-			class:    "loadtest",
-			wantFail: true,
-		},
-		{
-			name:     "a statement whose class differs is not silently rewritten",
-			sql:      capturedRoutedSQL,
-			class:    "other",
-			wantFail: true,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			got, err := rewriteClassPredicate(tc.sql, tc.class)
-			if tc.wantFail {
-				if err == nil {
-					t.Fatalf("rewriteClassPredicate must fail loudly rather than pass the statement through, got:\n%s", got)
-				}
-				if !strings.Contains(err.Error(), ErrClaimSQLUnrecognized.Error()) {
-					t.Errorf("error must be matchable as ErrClaimSQLUnrecognized: %v", err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("rewriteClassPredicate: %v", err)
-			}
-			if !strings.Contains(got, tc.want) {
-				t.Errorf("rewritten statement must contain %q:\n%s", tc.want, got)
-			}
-			if strings.Contains(got, "OR executor_class") {
-				t.Errorf("the OR spelling must be gone from the rewritten statement:\n%s", got)
-			}
-		})
-	}
-}
-
-// TestRewriteClassPredicateChangesOnlyTheClause is the property the whole P0/P1
-// comparison rests on: if the rewrite touched anything else, the two plans would
-// differ for a reason the matrix is not about.
-func TestRewriteClassPredicateChangesOnlyTheClause(t *testing.T) {
-	t.Parallel()
-
-	got, err := rewriteClassPredicate(capturedRoutedSQL, "loadtest")
-	if err != nil {
-		t.Fatalf("rewriteClassPredicate: %v", err)
-	}
-	restored := strings.Replace(got, inClassPredicate("loadtest"), orClassPredicate("loadtest"), 1)
-	if restored != capturedRoutedSQL {
-		t.Errorf("undoing the one documented Replace must restore the statement byte for byte:\n%s", restored)
-	}
-}
 
 // seqScanPlan is a claim plan in the shape the published baseline reports: a
 // sequential scan of the whole claimable set, sorted to disk.
@@ -279,87 +200,8 @@ func TestExplainControlComesFromTheRuntime(t *testing.T) {
 	if byName["V0"].DDL != shipped {
 		t.Errorf("V0 must be the shipped DDL verbatim\n got: %s\nwant: %s", byName["V0"].DDL, shipped)
 	}
-	if byName["V1"].DDL != shipped+deletedPredicate {
-		t.Errorf("V1 must be V0 plus exactly one clause, got: %s", byName["V1"].DDL)
-	}
 	if byName["V-"].DDL != "" {
 		t.Errorf("V- is the index-absent condition and must install nothing, got: %s", byName["V-"].DDL)
-	}
-}
-
-// TestExplainVariantsSharePartialPredicate ties the hand-written candidates to
-// the shipped one. If the runtime's claimable states change, this fails rather
-// than letting the candidates index a different set of rows than the control.
-func TestExplainVariantsSharePartialPredicate(t *testing.T) {
-	t.Parallel()
-
-	variants, err := explainVariants()
-	if err != nil {
-		t.Fatalf("explainVariants: %v", err)
-	}
-	for _, v := range variants {
-		if v.DDL == "" {
-			continue
-		}
-		if !strings.Contains(v.DDL, claimStatePredicate) {
-			t.Errorf("%s must carry the shipped partial predicate %q, got: %s", v.Name, claimStatePredicate, v.DDL)
-		}
-		if !strings.Contains(v.DDL, "IF NOT EXISTS "+claimIndexName+" ON jobs (") {
-			t.Errorf("%s must install under the name %s so its plan is comparable, got: %s", v.Name, claimIndexName, v.DDL)
-		}
-		if v.Name != "V0" && !strings.Contains(v.DDL, strings.TrimPrefix(deletedPredicate, " ")) {
-			t.Errorf("%s must fold deleted_at IS NULL into the predicate, got: %s", v.Name, v.DDL)
-		}
-	}
-}
-
-// TestFairnessVariantsShareThePredicateAndDifferOnlyInOrdering pins the property
-// the whole fairness comparison rests on: F0, F1, and F2 apply the identical
-// routed predicate, so a cost delta between them is attributable to the ordering
-// and to nothing else. It also guards the two things a reader looks for — F0 is
-// O(LIMIT) and the ranked variants carry the window function — and the banded
-// variant's priority pre-filter.
-func TestFairnessVariantsShareThePredicateAndDifferOnlyInOrdering(t *testing.T) {
-	t.Parallel()
-
-	queues := []string{"q0", "q1", "q2"}
-	variants := fairnessVariants(queues, "loadtest", 8)
-	if len(variants) != 3 {
-		t.Fatalf("want 3 variants (shipped, ranked, banded), got %d", len(variants))
-	}
-
-	pred := fairnessPredicate(queues, "loadtest")
-	for _, v := range variants {
-		if !strings.Contains(v.SQL, pred) {
-			t.Errorf("%s must carry the shared routed predicate verbatim:\n%s", v.Name, v.SQL)
-		}
-		// Every variant compares scheduled_at against the pinned instant, which is
-		// what keeps the committed artifact reproducible across runs.
-		if !strings.Contains(v.SQL, fairnessNow) {
-			t.Errorf("%s must pin scheduled_at to %s for a reproducible artifact", v.Name, fairnessNow)
-		}
-	}
-
-	f0, f1, f2 := variants[0], variants[1], variants[2]
-	if strings.Contains(f0.SQL, "row_number()") {
-		t.Errorf("F0 is the shipped O(LIMIT) claim and must not rank: %s", f0.SQL)
-	}
-	if !strings.Contains(f0.SQL, "FOR UPDATE SKIP LOCKED") {
-		t.Errorf("F0 must mirror the driver's FOR UPDATE SKIP LOCKED: %s", f0.SQL)
-	}
-	for _, v := range []FairnessVariant{f1, f2} {
-		if !strings.Contains(v.SQL, "row_number() OVER (PARTITION BY COALESCE(parent_job_id, id)") {
-			t.Errorf("%s must rank by parent via the window function: %s", v.Name, v.SQL)
-		}
-		if !strings.Contains(v.SQL, "ORDER BY priority, rn, scheduled_at") {
-			t.Errorf("%s must claim in (priority, rank, scheduled_at) order: %s", v.Name, v.SQL)
-		}
-	}
-	if strings.Contains(f1.SQL, "priority <= (SELECT min(priority)") {
-		t.Errorf("F1 is the unbanded ranked variant and must not pre-filter: %s", f1.SQL)
-	}
-	if !strings.Contains(f2.SQL, "priority <= (SELECT min(priority) FROM jobs WHERE") {
-		t.Errorf("F2 must add the priority-band pre-filter: %s", f2.SQL)
 	}
 }
 
@@ -456,8 +298,7 @@ func TestExplainReportNeverCarriesACredential(t *testing.T) {
 	}
 }
 
-// TestPinLeaseToken covers the one edit made to a captured statement beyond the
-// predicate rewrite. It must leave the statement executable and must not touch
+// TestPinLeaseToken covers the one edit made to a captured statement. It must leave the statement executable and must not touch
 // anything the planner reads.
 func TestPinLeaseToken(t *testing.T) {
 	t.Parallel()
@@ -633,14 +474,14 @@ func TestExplainReportTextCarriesEveryCell(t *testing.T) {
 		Statements: []ExplainStatement{{Condition: "A", Predicate: predicateEmitted, SQL: capturedRoutedSQL}},
 		Cells: []ExplainCell{
 			{Condition: "A", Predicate: predicateEmitted, Variant: "V-", Summary: parsePlan(seqScanPlan), Plan: seqScanPlan},
-			{Condition: "A", Predicate: predicateInList, Variant: "V1", Summary: parsePlan(indexScanPlan), Plan: indexScanPlan},
+			{Condition: "A", Predicate: predicateEmitted, Variant: "V0", Summary: parsePlan(indexScanPlan), Plan: indexScanPlan},
 		},
 		Notes: []string{"a note"},
 	}
 
 	text := report.Text()
 	for _, want := range []string{
-		"A/P0/V-", "A/P1/V1", "external merge  Disk: 3904kB", "500,000",
+		"A/P0/V-", "A/P0/V0", "external merge  Disk: 3904kB", "500,000",
 		"Seq Scan on jobs jobs_1", "Index Scan using jobs_ready on jobs jobs_1",
 		"a note", "1 queue,  routed by executor_class", claimIndexName,
 	} {
@@ -680,7 +521,7 @@ func TestExplainReportTextHasNoTrailingWhitespace(t *testing.T) {
 		Statements: []ExplainStatement{{Condition: "A", Predicate: predicateEmitted, SQL: capturedRoutedSQL}},
 		Cells: []ExplainCell{
 			{Condition: "A", Predicate: predicateEmitted, Variant: "V-", Summary: parsePlan(seqScanPlan), Plan: seqScanPlan},
-			{Condition: "A", Predicate: predicateInList, Variant: "V1", Summary: parsePlan(indexScanPlan), Plan: indexScanPlan},
+			{Condition: "A", Predicate: predicateEmitted, Variant: "V0", Summary: parsePlan(indexScanPlan), Plan: indexScanPlan},
 		},
 		Notes: []string{"a note long enough that the bullet wrapper has to break it across more than one line of output"},
 	}
@@ -737,7 +578,7 @@ func TestExplainClaimCapturesTheDriversOwnSQL(t *testing.T) {
 	}
 	for _, want := range []string{
 		"FOR UPDATE SKIP LOCKED", "ORDER BY priority, scheduled_at", "LIMIT 8",
-		"queue IN ('q0','q1')", orClassPredicate("loadtest"), "deleted_at IS NULL",
+		"queue IN ('q0','q1')", "(executor_class = 'loadtest' OR executor_class = '')", "deleted_at IS NULL",
 	} {
 		if !strings.Contains(sql, want) {
 			t.Errorf("the captured statement must contain %q:\n%s", want, sql)
@@ -776,24 +617,11 @@ func TestExplainClaimRunsTheWholeMatrix(t *testing.T) {
 		t.Fatalf("ExplainClaim: %v", err)
 	}
 
-	// Nine statements: the three routed conditions in both spellings, the three
-	// ClaimAnyClass ones in the single spelling they have.
-	if len(report.Statements) != 9 {
-		t.Errorf("want 9 captured statements, got %d", len(report.Statements))
+	// One statement per condition, each explained under every variant.
+	if len(report.Statements) != len(report.Conditions) {
+		t.Errorf("want %d captured statements, got %d", len(report.Conditions), len(report.Statements))
 	}
-	variants, err := explainVariants()
-	if err != nil {
-		t.Fatalf("explainVariants: %v", err)
-	}
-	want := 0
-	for _, v := range variants {
-		for _, s := range report.Statements {
-			if v.Only == "" || v.Only == s.Condition {
-				want++
-			}
-		}
-	}
-	if len(report.Cells) != want {
+	if want := len(report.Statements) * len(report.Variants); len(report.Cells) != want {
 		t.Fatalf("want %d cells, got %d", want, len(report.Cells))
 	}
 
@@ -813,13 +641,8 @@ func TestExplainClaimRunsTheWholeMatrix(t *testing.T) {
 			t.Errorf("%s: no execution time parsed", cell.Key())
 		}
 	}
-	if !seen["A/P0/V-"] || !seen["D/P0/V3"] || !seen["A/P0/V4"] || !seen["E/P1/V2"] || !seen["F/P0/V0"] {
+	if !seen["A/P0/V-"] || !seen["A/P0/V0"] || !seen["F/P0/V-"] || !seen["F/P0/V0"] {
 		t.Errorf("the matrix is missing a corner: %v", seen)
-	}
-	// V4 is a question about one shape, and measuring it everywhere would triple
-	// the artifact for no information.
-	if seen["B/P0/V4"] {
-		t.Errorf("V4 must be measured under condition A only")
 	}
 
 	// Every EXPLAIN ANALYZE executed the claim inside a rolled-back transaction,
@@ -959,7 +782,9 @@ func TestInstallClaimIndexReplacesRatherThanSkips(t *testing.T) {
 	// point of a variant loop, and would make this test fail the next time the
 	// runtime's own definition changes.
 	const variantKey = "priority, scheduled_at, queue, executor_class"
-	if err = installClaimIndex(ctx, db, variantIndexDDL(variantKey, "")); err != nil {
+	if err = installClaimIndex(ctx, db,
+		"CREATE INDEX IF NOT EXISTS "+claimIndexName+" ON jobs ("+variantKey+") WHERE deleted_at IS NULL",
+	); err != nil {
 		t.Fatalf("installClaimIndex: %v", err)
 	}
 	replaced := definition()

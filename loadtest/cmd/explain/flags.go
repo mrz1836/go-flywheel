@@ -24,21 +24,18 @@ const dsnEnv = "FLYWHEEL_LOADTEST_DATABASE_URL"
 type options struct {
 	cfg loadtest.ExplainConfig
 	// query selects which runtime query to characterize: "claim" (the default, the
-	// claim predicate matrix), "claim-fair", "claim-queues" (the claim over 2, 3,
-	// 10 and 50 queues against per-queue candidates; -queues does not apply),
-	// "claim-backlog" (the one-queue claim behind -jobs future-dated jobs),
-	// "progress" (the batch rollup plan), "stats" (every analytics read API at
-	// the -jobs run count), "explorer" (the job query's shapes, its capped
-	// counts, and GetJob at -jobs jobs, with and without each explorer index),
-	// or "bulk" (a forced-retry dry run and apply of a 1% and a 10% cohort of
-	// -jobs jobs, with and without the kind explorer index).
+	// claim predicate matrix), "progress" (the batch rollup plan), "stats" (every
+	// analytics read API at the -jobs run count), "explorer" (the job query's
+	// shapes, its capped counts, and GetJob at -jobs jobs, with and without each
+	// explorer index), or "bulk" (a forced-retry dry run and apply of a 1% and a
+	// 10% cohort of -jobs jobs, with and without the kind explorer index).
 	query string
 	// out is where the artifact is written; empty means stdout.
 	out string
 	// quiet suppresses the human-readable summary, for a run whose output is
 	// being piped.
 	quiet bool
-	// timeout bounds the whole run. Seeding a million rows and building six
+	// timeout bounds the whole run. Seeding a million rows and building
 	// indexes over them is minutes of work, and a run that wedged would
 	// otherwise hold a schema open indefinitely.
 	timeout time.Duration
@@ -58,8 +55,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 
 	fs.StringVar(&opts.cfg.DSN, "dsn", os.Getenv(dsnEnv),
 		"PostgreSQL target (default $"+dsnEnv+")")
-	fs.StringVar(&opts.query, "query", "claim", "runtime query to characterize: claim, claim-fair, claim-queues, "+
-		"claim-backlog, progress, stats, explorer, or bulk")
+	fs.StringVar(&opts.query, "query", "claim", "runtime query to characterize: claim, progress, stats, explorer, or bulk")
 	fs.IntVar(&opts.cfg.Jobs, "jobs", 1_000_000, "number of claimable rows to seed")
 	fs.IntVar(&opts.cfg.Queues, "queues", 3, "number of distinct queues the rows are spread across")
 	fs.Int64Var(&opts.cfg.Seed, "seed", 1, "run seed; equal seeds produce byte-identical workloads")
@@ -81,11 +77,8 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	if opts.timeout <= 0 {
 		return options{}, fmt.Errorf("explain: -timeout must be positive, got %s", opts.timeout)
 	}
-	switch opts.query {
-	case "claim", "claim-fair", "claim-queues", "claim-backlog", "progress", "stats", "explorer", "bulk":
-	default:
-		return options{}, fmt.Errorf("explain: -query must be claim, claim-fair, claim-queues, claim-backlog, "+
-			"progress, stats, explorer, or bulk, got %q", opts.query)
+	if _, ok := queries()[opts.query]; !ok {
+		return options{}, fmt.Errorf("explain: -query must be claim, progress, stats, explorer, or bulk, got %q", opts.query)
 	}
 	if opts.cfg.DSN == "" {
 		return options{}, fmt.Errorf("explain: no target: pass -dsn or set %s", dsnEnv)

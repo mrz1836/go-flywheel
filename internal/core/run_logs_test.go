@@ -521,16 +521,23 @@ func TestRunLogsAreWrittenByTheHeartbeatAndAfterTheFinalize(t *testing.T) {
 		db := newWALFileDB(t)
 		// The first write takes two statements of 500 lines and less; failing the
 		// second leaves the first half written, or rolled back with it, and the
-		// retry must neither repeat nor lose a line.
+		// retry must neither repeat nor lose a line. OnLeaseRenewed runs before a
+		// heartbeat's write, so waiting there for the worker's lines makes the first
+		// write hold all of them: one that ran while the worker still logged would
+		// be a single statement, and the failure would land on a later write.
 		failRunLogWrites(t, db, func(n int64) bool { return n == 2 })
 		host := &hostLog{}
 		logged, release := make(chan struct{}), make(chan struct{})
 		id, wait := start(t, db, pausing(700, logged, release), func(c *RunnerConfig) {
 			c.Logger = host.logger(slog.LevelInfo)
+			c.OnLeaseRenewed = func(context.Context, LeaseRenewal) error {
+				<-logged
+				return nil
+			}
 		})
 		<-logged
 		runID := runOf(t, db, id)
-		require.Eventually(t, func() bool { return len(runLogLines(t, db, runID)) > 0 },
+		require.Eventually(t, func() bool { return countRows(t, db, "job_run_logs WHERE run_id = $1", runID) == 700 },
 			5*time.Second, 5*time.Millisecond, "a later heartbeat writes what the failed one held")
 		close(release)
 		wait()

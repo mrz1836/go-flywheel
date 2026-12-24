@@ -75,7 +75,14 @@ func TestConflictChunkSkipsIntraBatchDuplicate(t *testing.T) {
 // lands, IDs stay aligned to input order, and the chunk count matches ChunkSize.
 func TestInsertManyInsertsAllRowsInInputOrder(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
+	insertManyInputOrderSuite(t, sqliteOpener)
+}
+
+// insertManyInputOrderSuite is the body of TestInsertManyInsertsAllRowsInInputOrder and its
+// PostgreSQL twin.
+func insertManyInputOrderSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
 	c := NewClient(db)
 	ctx := context.Background()
 
@@ -124,7 +131,14 @@ func TestInsertManyDefaultChunkSizeIsDialectDefault(t *testing.T) {
 // ExistingIDs, with no error.
 func TestInsertManySkipsDuplicatesPerRow(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
+	insertManySkipsDuplicatesSuite(t, sqliteOpener)
+}
+
+// insertManySkipsDuplicatesSuite is the body of TestInsertManySkipsDuplicatesPerRow and its
+// PostgreSQL twin.
+func insertManySkipsDuplicatesSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
 	c := NewClient(db)
 	ctx := context.Background()
 
@@ -368,7 +382,14 @@ func TestInsertManyHolderReadFailureLeavesTheRowsLanded(t *testing.T) {
 // landed.
 func TestInsertManyReportsPartialProgress(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
+	insertManyPartialProgressSuite(t, sqliteOpener)
+}
+
+// insertManyPartialProgressSuite is the body of TestInsertManyReportsPartialProgress and its
+// PostgreSQL twin.
+func insertManyPartialProgressSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
 	c := NewClient(db)
 	ctx := context.Background()
 

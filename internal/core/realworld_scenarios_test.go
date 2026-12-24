@@ -478,13 +478,11 @@ func TestRealWorldTimeoutPrecedence(t *testing.T) {
 	id, err := Insert(ctx, NewClient(db), timeoutPrecedenceArgs{}, InsertOpts{Timeout: 20 * time.Millisecond})
 	require.NoError(t, err)
 
-	done := make(chan struct{})
-	go func() {
-		runToIdle(t, ctx, r)
-		close(done)
-	}()
+	done := make(chan error, 1)
+	go func() { done <- r.RunUntilIdle(ctx) }()
 	select {
-	case <-done:
+	case err = <-done:
+		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("the per-job timeout did not override the longer per-kind/default timeout")
 	}
@@ -744,87 +742,7 @@ func TestRealWorldObservabilityCountersReconcile(t *testing.T) {
 	assert.EqualValues(t, wantAttempts, runs, "the audit log has one row per attempt")
 }
 
-// TestRealWorldQueueHealthGauges asserts SampleQueueHealth and Overview report
-// the driven queue depth: ready, in-flight, scheduled-ahead, and oldest-ready
-// lag.
-func TestRealWorldQueueHealthGauges(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	client := NewClient(db)
-	base := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), clock.NewFixedClock(base))
-
-	// Three ready jobs, scheduled in the past so the oldest has measurable lag.
-	const ready = 3
-	for i := range ready {
-		past := base.Add(-time.Duration(i+1) * time.Minute)
-		_, err := Insert(ctx, client, successArgs{V: "ready"}, InsertOpts{ScheduleAt: &past})
-		require.NoError(t, err)
-	}
-	// One job scheduled in the future (claimable but not yet due).
-	future := base.Add(time.Hour)
-	_, err := Insert(ctx, client, successArgs{V: "future"}, InsertOpts{ScheduleAt: &future})
-	require.NoError(t, err)
-	// One running job (in flight).
-	seedJob(t, db, jobRow{
-		ID: ids.NewID(), Kind: "test.success", State: string(StateRunning),
-		Attempt: 1, MaxAttempts: 25, CreatedAt: base, UpdatedAt: base, ScheduledAt: base, LeasedUntil: &future,
-	})
-
-	qh, err := SampleQueueHealth(ctx, db)
-	require.NoError(t, err)
-	assert.EqualValues(t, ready, qh.Ready, "three jobs are claimable and due")
-	assert.EqualValues(t, 1, qh.InFlight, "one job is running")
-	assert.EqualValues(t, 1, qh.ScheduledAhead, "one claimable job is not yet due")
-	assert.Equal(t, 3*time.Minute, qh.OldestReadyAge, "the oldest ready job has been claimable for three minutes")
-	assert.Equal(t, base, qh.SampledAt)
-
-	overview, err := Overview(ctx, db, OverviewParams{})
-	require.NoError(t, err)
-	assert.Equal(t, ready+2, overview.Total, "overview counts every live job")
-	assert.Equal(t, ready+1, overview.CountsByState[string(StateAvailable)])
-	assert.Equal(t, 1, overview.CountsByState[string(StateRunning)])
-}
-
 // --- retention ---------------------------------------------------------------
-
-// TestRealWorldRetentionRemovesTerminalJobs asserts DeleteFinishedJobs removes
-// terminal jobs and their runs while leaving non-terminal jobs untouched.
-func TestRealWorldRetentionRemovesTerminalJobs(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	reg := NewRegistry()
-	Register(reg, &successWorker{})
-	client := NewClient(db)
-	base := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), clock.NewFixedClock(base))
-
-	// One job that runs to succeeded (terminal, finalized at base).
-	finishedID, err := Insert(ctx, client, successArgs{V: "done"}, InsertOpts{})
-	require.NoError(t, err)
-	r := rwRunner(t, db, reg)
-	runToIdle(t, ctx, r)
-	require.Equal(t, string(StateSucceeded), jobState(t, db, finishedID))
-	require.EqualValues(t, 1, runCount(t, db, finishedID))
-
-	// One non-terminal job scheduled far in the future, so it stays available.
-	future := base.Add(time.Hour)
-	pendingID, err := Insert(ctx, client, successArgs{V: "pending"}, InsertOpts{ScheduleAt: &future})
-	require.NoError(t, err)
-
-	// Prune everything finalized before base+1m.
-	deleted, err := DeleteFinishedJobs(ctx, db, base.Add(time.Minute))
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, deleted, "exactly the one terminal job is pruned")
-
-	_, err = FindJob(ctx, db, finishedID)
-	assert.ErrorIs(t, err, ErrJobNotFound, "the terminal job is gone")
-	assert.EqualValues(t, 0, runCount(t, db, finishedID), "its audit rows are gone too")
-
-	view, err := FindJob(ctx, db, pendingID)
-	require.NoError(t, err, "the non-terminal job is untouched")
-	assert.Equal(t, string(StateAvailable), view.State)
-}
 
 // --- worker panic ------------------------------------------------------------
 

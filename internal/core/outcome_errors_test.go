@@ -348,12 +348,11 @@ func TestSnoozeWithNoDelayIsAvailableAtOnce(t *testing.T) {
 		t.Run(d.String(), func(t *testing.T) {
 			t.Parallel()
 			w := &outcomeWorker{fn: resultErr(Result{}, Snooze(d))}
-			before := time.Now()
 			job, run := runOutcomeJob(t, newDB(t), w, 5)
+			after := time.Now()
 			assert.Equal(t, string(StateScheduled), job.State)
 			assert.Equal(t, 6, job.MaxAttempts)
-			assert.False(t, job.ScheduledAt.After(time.Now()), "claimable now")
-			assert.True(t, job.ScheduledAt.Before(before.Add(time.Second)))
+			assert.False(t, job.ScheduledAt.After(after), "claimable as soon as the attempt ended")
 			assert.Equal(t, string(OutcomeSnooze), run.Outcome)
 		})
 	}

@@ -180,13 +180,10 @@ func TestExplainBulkConfig(t *testing.T) {
 	}
 }
 
-// TestParseFlagsAcceptsEveryQuery pins the -query vocabulary, the stats,
-// explorer, bulk, many-queue and backlog characterizations included, and the
-// rejection of anything else.
+// TestParseFlagsAcceptsEveryQuery pins the -query vocabulary and the rejection
+// of anything else.
 func TestParseFlagsAcceptsEveryQuery(t *testing.T) {
-	for _, q := range []string{
-		"claim", "claim-fair", "claim-queues", "claim-backlog", "progress", "stats", "explorer", "bulk",
-	} {
+	for _, q := range []string{"claim", "progress", "stats", "explorer", "bulk"} {
 		opts, err := parseFlags([]string{"-dsn", testDSN, "-query", q}, io.Discard)
 		if err != nil {
 			t.Errorf("-query %s: %v", q, err)

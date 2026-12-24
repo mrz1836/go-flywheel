@@ -54,7 +54,10 @@ func TestQueueGaugesSampleAtMostOncePerInterval(t *testing.T) {
 
 		var wg sync.WaitGroup
 		for range 5 {
-			wg.Go(func() { collect(t, atClock(t0.Add(2*time.Minute)), reader) })
+			wg.Go(func() {
+				var rm metricdata.ResourceMetrics
+				assert.NoError(t, reader.Collect(atClock(t0.Add(2*time.Minute)), &rm))
+			})
 		}
 		wg.Wait()
 		assert.Equal(t, int32(3), samples.Load(), "concurrent collections take one sample between them")

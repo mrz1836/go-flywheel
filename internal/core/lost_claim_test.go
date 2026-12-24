@@ -11,14 +11,15 @@ import (
 
 // lostClaimSuite reclaims a running attempt's job by hand, with the reclaim
 // grace off, and proves what the attempt's worker sees: with CancelOnLostClaim
-// its context ends with the cause ErrClaimLost within a heartbeat or two, and
+// its context ends with the cause ErrClaimLost at the next renewal, and
 // without it nothing happens to the worker, which is the default.
 func lostClaimSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	pastTheLease := func() time.Time { return time.Now().Add(2 * coopLease) }
 	cancelOnLost := func(cfg *RunnerConfig) { cfg.CancelOnLostClaim = true }
 
-	reclaim := func(t *testing.T, a *coopAttempt) {
+	// reclaim returns how many renewals ran before it.
+	reclaim := func(t *testing.T, a *coopAttempt) int64 {
 		t.Helper()
 		// Take the claim while no renewal is in flight, so the next renewal finds
 		// it gone.
@@ -26,16 +27,19 @@ func lostClaimSuite(t *testing.T, open dbOpener) {
 		n, err := a.driver.Sweep(context.Background(), pastTheLease())
 		require.NoError(t, err)
 		require.Equal(t, 1, n)
+		renewals := a.driver.renewals.Load()
 		a.driver.resume()
+		return renewals
 	}
 
 	t.Run("with CancelOnLostClaim the worker's context ends with ErrClaimLost", func(t *testing.T) {
 		t.Parallel()
 		w := newCoopWorker[coopArgs]("test.coop")
 		a := startCoopAttempt(t, open(t), false, w, InsertOpts{}, cancelOnLost)
-		reclaim(t, a)
+		before := reclaim(t, a)
 
-		w.waitContextDone(t, 2*coopHeartbeat+coopSlack, "the worker was never told its claim was lost")
+		w.waitContextDone(t, "the worker was never told its claim was lost")
+		assert.EqualValues(t, 1, a.driver.renewals.Load()-before, "the next renewal told it")
 		require.ErrorIs(t, w.contextCause(), ErrClaimLost)
 		assert.EqualValues(t, 0, a.probe.reads.Load(), "without CooperativeCancel nothing reads the job's state")
 
@@ -51,6 +55,7 @@ func lostClaimSuite(t *testing.T, open dbOpener) {
 		a := startCoopAttempt(t, open(t), false, w, InsertOpts{})
 		reclaim(t, a)
 
+		a.driver.waitLost(t)
 		w.assertContextAlive(t, 10*coopHeartbeat, "a lost claim must not stop the worker by default")
 		a.finish(t)
 		require.NoError(t, w.contextCause())
@@ -61,9 +66,10 @@ func lostClaimSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		w := newCoopWorker[coopArgs]("test.coop")
 		a := startCoopAttempt(t, open(t), true, w, InsertOpts{}, cancelOnLost)
-		reclaim(t, a)
+		before := reclaim(t, a)
 
-		w.waitContextDone(t, 2*coopHeartbeat+coopSlack, "the worker was never told its claim was lost")
+		w.waitContextDone(t, "the worker was never told its claim was lost")
+		assert.EqualValues(t, 1, a.driver.renewals.Load()-before, "the next renewal told it")
 		require.ErrorIs(t, w.contextCause(), ErrClaimLost)
 		a.finish(t)
 	})
@@ -72,9 +78,10 @@ func lostClaimSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		w := newCoopWorker[coopArgs]("test.coop")
 		a := startCoopAttempt(t, open(t), true, w, InsertOpts{}, cancelOnLost)
-		require.NoError(t, CancelJob(context.Background(), a.db, a.jobID))
+		before := a.cancelJob(t)
 
-		w.waitContextDone(t, 2*coopHeartbeat+coopSlack, "the worker was never told the job was cancelled")
+		w.waitContextDone(t, "the worker was never told the job was cancelled")
+		assert.EqualValues(t, 1, a.driver.renewals.Load()-before, "the next renewal told it")
 		require.ErrorIs(t, w.contextCause(), ErrJobCancelled)
 		require.NotErrorIs(t, w.contextCause(), ErrClaimLost)
 		a.finish(t)

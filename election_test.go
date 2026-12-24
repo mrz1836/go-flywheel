@@ -31,6 +31,9 @@ const (
 	// electSlack is what a child built with -race may add to a bound: a
 	// statement's round trip, a goroutine scheduled late, a poll of the parent's.
 	electSlack = 2 * time.Second
+	// electHung is when a wait gives up on something that never happens. It is far
+	// below soleLease, so what happens before it did not wait that lease out.
+	electHung = time.Minute
 )
 
 // The scenario's names: the kind its schedule fires, the queue a job the test
@@ -329,7 +332,10 @@ const soleLease = 10 * time.Minute
 // soleSchedulerRestartsAfterACrash is the proof both dialects share: a process
 // whose Scheduler leads is SIGKILLed, so it resigns nothing, and the process
 // started in its place, the only Scheduler on the database, takes the live lease
-// under a fence one higher and ticks within one interval of being ready.
+// under a fence one higher and ticks, long before that lease runs out. Only a
+// first campaign takes a live lease, so leading at all is leading from the start.
+// That the first tick comes within one interval is timed on a synctest clock, by
+// internal/core's TestASoleSchedulerTicksWithinOneInterval.
 func soleSchedulerRestartsAfterACrash(t *testing.T, db flywheel.Executor, dsn string) {
 	t.Helper()
 	in := crashtest.Input{"dsn": dsn, "election": string(flywheel.ElectionSole), "lease": soleLease.String()}
@@ -347,8 +353,8 @@ func soleSchedulerRestartsAfterACrash(t *testing.T, db flywheel.Executor, dsn st
 
 	b := startElectorWith(t, in)
 	ready := time.Now()
-	require.Eventually(t, func() bool { return countFires(t, db) > fires }, electTick+electSlack, 10*time.Millisecond,
-		"the restarted Scheduler did not tick within one interval; its predecessor's lease runs until %s\n%s",
+	require.Eventually(t, func() bool { return countFires(t, db) > fires }, electHung, 10*time.Millisecond,
+		"the restarted Scheduler did not tick; its predecessor's lease runs until %s\n%s",
 		dead.ExpiresAt, b.Output())
 	t.Logf("ticked %s after it was ready", time.Since(ready))
 	assert.True(t, leads(t, db, b))

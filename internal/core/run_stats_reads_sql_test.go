@@ -522,7 +522,7 @@ func checkRecentFailureReads(t *testing.T, db Executor) {
 	f1 := seedFailure(t, db, runStatsNow.Add(-time.Minute), 2, "f1 ended", false)
 	f2 := seedFailure(t, db, runStatsNow.Add(-2*time.Minute), 1, "f2 ended", false)
 	seedFailure(t, db, runStatsNow.Add(-30*time.Second), 1, "deleted", true)
-	f3 := seedFailure(t, db, runStatsNow.Add(-3*time.Hour), 1, "f3 ended", false)
+	f3 := seedFailure(t, db, runStatsNow.Add(-365*24*time.Hour), 1, "f3 ended", false)
 
 	views, err := RecentFailures(ctx, db, RecentFailuresParams{Limit: 10})
 	require.NoError(t, err)
@@ -530,9 +530,9 @@ func checkRecentFailureReads(t *testing.T, db Executor) {
 	want := []FailureView{
 		{JobID: f1, Kind: "fail.kind", Queue: "fail-q", Attempt: 2, FinalizedAt: at(-time.Minute), ErrorClass: string(ErrorPermanent), ErrorMessage: "f1 ended"},
 		{JobID: f2, Kind: "fail.kind", Queue: "fail-q", Attempt: 1, FinalizedAt: at(-2 * time.Minute), ErrorClass: string(ErrorPermanent), ErrorMessage: "f2 ended"},
-		{JobID: f3, Kind: "fail.kind", Queue: "fail-q", Attempt: 1, FinalizedAt: at(-3 * time.Hour), ErrorClass: string(ErrorPermanent), ErrorMessage: "f3 ended"},
+		{JobID: f3, Kind: "fail.kind", Queue: "fail-q", Attempt: 1, FinalizedAt: at(-365 * 24 * time.Hour), ErrorClass: string(ErrorPermanent), ErrorMessage: "f3 ended"},
 	}
-	assert.Equal(t, want, failuresUTC(views), "newest first, the soft-deleted job left out")
+	assert.Equal(t, want, failuresUTC(views), "newest first, the soft-deleted job left out, no lower bound without a Since")
 	since, err := RecentFailures(ctx, db, RecentFailuresParams{Since: at(-time.Hour)})
 	require.NoError(t, err)
 	assert.Equal(t, want[:2], failuresUTC(since))

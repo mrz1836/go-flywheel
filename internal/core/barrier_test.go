@@ -43,11 +43,19 @@ func claimOne(t testing.TB, d Driver, ctx context.Context) RawJob {
 //nolint:revive // ctx-as-second-arg matches the testing.TB-first helper convention
 func finalizeJob(t testing.TB, d Driver, ctx context.Context, raw RawJob, result Result, workErr error) FinalizeOutcome {
 	t.Helper()
-	runID := ids.NewID()
-	require.NoError(t, d.InsertRunStub(ctx, runID, raw, time.Now(), "local", "exec"))
-	out, err := d.Finalize(ctx, raw, runID, result, workErr, time.Now())
+	out, err := stubAndFinalize(ctx, d, raw, result, workErr)
 	require.NoError(t, err)
 	return out
+}
+
+// stubAndFinalize is finalizeJob returning its error, for a goroutine, which
+// may not end the test.
+func stubAndFinalize(ctx context.Context, d Driver, raw RawJob, result Result, workErr error) (FinalizeOutcome, error) {
+	runID := ids.NewID()
+	if err := d.InsertRunStub(ctx, runID, raw, time.Now(), "local", "exec"); err != nil {
+		return FinalizeOutcome{}, err
+	}
+	return d.Finalize(ctx, raw, runID, result, workErr, time.Now())
 }
 
 // declareBarrierParent seeds a parent, claims it, and finalizes it with a barrier

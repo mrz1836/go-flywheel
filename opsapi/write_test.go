@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -971,8 +972,18 @@ func newMemoryDB(t *testing.T) flywheel.Executor {
 // short answers 504 with the result so far, whose resume_after continues it:
 // called again with after set to it, the run finishes, and each job is changed
 // once.
+//
+// It runs in a synctest bubble, whose clock moves only while every goroutine
+// waits, so the write's deadline passes in the second batch and nowhere else,
+// however slow the machine is to commit the first.
 func TestBulkTimeoutReturnsWhereToResume(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, bulkTimeoutReturnsWhereToResume)
+}
+
+// bulkTimeoutReturnsWhereToResume is TestBulkTimeoutReturnsWhereToResume's body.
+func bulkTimeoutReturnsWhereToResume(t *testing.T) {
+	t.Helper()
 	base := newMemoryDB(t)
 	w := newWorld(t, base, mustSQLiteDriver)
 	q := w.queue("emails")

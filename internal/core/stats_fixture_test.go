@@ -24,6 +24,12 @@ func sqliteOpener(t *testing.T) *testDB {
 	return newDB(t)
 }
 
+// bareSQLiteOpener is the SQLite dbOpener of an empty database, before Migrate.
+func bareSQLiteOpener(t *testing.T) *testDB {
+	t.Helper()
+	return newBareSQLite(t)
+}
+
 // histRun describes one finished run to seed directly, bypassing the runtime so
 // a test controls exactly which hour it lands in.
 type histRun struct {

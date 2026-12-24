@@ -16,53 +16,32 @@ import (
 	flywheel "github.com/mrz1836/go-flywheel"
 )
 
-// ErrClaimSQLUnrecognized reports that the statement the PostgreSQL driver
-// emitted does not carry the class predicate this file knows how to rewrite.
+// ErrClaimSQLUnrecognized reports that a capture found no statement to explain:
+// the runtime call it recorded sent none.
 //
 // It is a hard error rather than a skipped cell on purpose. The whole point of
-// capturing the driver's own SQL is that the published plans describe the query
-// the runtime actually runs; if the driver's spelling changes underneath, the
-// alternative to failing here is silently explaining P0 twice and labelling one
-// of them P1.
-var ErrClaimSQLUnrecognized = errors.New("captured claim SQL does not carry the expected class predicate")
+// capturing the runtime's own SQL is that the published plans describe the query
+// the runtime actually runs, so a capture that came back empty must not leave a
+// gap in the artifact that reads as a measurement.
+var ErrClaimSQLUnrecognized = errors.New("captured no SQL to explain")
 
 // claimIndexName is the index the claim is supposed to use. Every variant is
 // installed under this one name so the plan output is directly comparable across
 // them — a plan that names a different index would not be.
 const claimIndexName = "jobs_ready"
 
-// claimStatePredicate is the partial-index predicate the shipped jobs_ready
-// carries. The hand-written variants below splice it rather than restating the
-// state list, and TestExplainVariantsSharePartialPredicate asserts the shipped
-// DDL still contains it — so a change to the runtime's claimable states cannot
-// leave the candidate indexes describing a different set of rows than the
-// control does.
-const claimStatePredicate = `WHERE state IN ('available', 'retryable', 'scheduled')`
-
-// deletedPredicate narrows a candidate index to the rows the claim can actually
-// take. The claim filters deleted_at IS NULL (driver_postgres.go) but the
-// shipped index predicate does not, so every candidate tuple needs a heap visit
-// to answer it.
-const deletedPredicate = ` AND deleted_at IS NULL`
-
-// Predicate spellings under test.
-const (
-	// predicateEmitted is the class clause exactly as the PostgreSQL driver
-	// writes it today: an OR on the index's second column.
-	predicateEmitted = "P0"
-	// predicateInList is the spelling the SQLite driver already uses
-	// (driver_sqlite.go). Whether PostgreSQL 17's btree ScalarArrayOp execution
-	// preserves index ordering through it is the open question this matrix
-	// exists to answer.
-	predicateInList = "P1"
-)
+// predicateEmitted labels a statement as the PostgreSQL driver writes it. It is
+// the only spelling measured; the label stays in each cell's key so a run's
+// cells carry the same names as the committed artifacts', which also measured a
+// rewritten one.
+const predicateEmitted = "P0"
 
 // explainSeedClasses is how many distinct executor_class values the seed spreads
 // rows across: the routed class, the empty wildcard, and two foreign classes. A
 // routed claim therefore matches half the table, which is what makes "the class
 // filter's heap visits" a real cost rather than a rounding error — a seed in
-// which every row matched would flatter any variant that drops the column from
-// the key.
+// which every row matched would hide what the shipped index pays for leaving the
+// column out of its key.
 const explainSeedClasses = 4
 
 // defaultExplainQueues and defaultExplainLimit are the matrix's shape defaults.
@@ -180,29 +159,11 @@ func explainConditions() []explainCondition {
 type explainVariant struct {
 	// Name is the variant label carried into the report.
 	Name string
-	// Desc says what the definition is and why it is a candidate.
+	// Desc says what the definition is.
 	Desc string
 	// DDL creates the index. An empty DDL means the variant is "index absent",
 	// which reproduces the published baseline's index-absent row.
 	DDL string
-	// Only, when non-empty, restricts the variant to that one condition. It
-	// exists for the INCLUDE variant, which is a question about one shape rather
-	// than a candidate for the whole matrix.
-	Only string
-}
-
-// variantIndexDDL renders a candidate jobs_ready definition.
-//
-// Every candidate carries the shipped partial predicate plus deleted_at IS NULL,
-// so the only thing that varies between them is the key — which is what makes a
-// delta between two variants attributable to the column order rather than to the
-// rows the index covers.
-func variantIndexDDL(columns, include string) string {
-	ddl := "CREATE INDEX IF NOT EXISTS " + claimIndexName + " ON jobs (" + columns + ")"
-	if include != "" {
-		ddl += " INCLUDE (" + include + ")"
-	}
-	return ddl + " " + claimStatePredicate + deletedPredicate
 }
 
 // explainVariants returns the index definitions under test, control first.
@@ -225,25 +186,6 @@ func explainVariants() ([]explainVariant, error) {
 		{
 			Name: "V0", Desc: "as shipped, from flywheel.IndexSet(\"postgres\")",
 			DDL: shipped,
-		},
-		{
-			Name: "V1", Desc: "V0 + deleted_at IS NULL in the predicate",
-			// Derived from the shipped DDL by appending the predicate, so V1 is
-			// provably V0 plus one clause rather than a retyped approximation of it.
-			DDL: shipped + deletedPredicate,
-		},
-		{
-			Name: "V2", Desc: "ordering columns first: (priority, scheduled_at, queue, executor_class)",
-			DDL: variantIndexDDL("priority, scheduled_at, queue, executor_class", ""),
-		},
-		{
-			Name: "V3", Desc: "class dropped from the key: (queue, priority, scheduled_at)",
-			DDL: variantIndexDDL("queue, priority, scheduled_at", ""),
-		},
-		{
-			Name: "V4", Desc: "V1 + INCLUDE (id), measured under condition A only",
-			DDL:  variantIndexDDL("queue, executor_class, priority, scheduled_at", "id"),
-			Only: "A",
 		},
 	}, nil
 }
@@ -306,7 +248,7 @@ type ExplainCell struct {
 	Plan      []string    `json:"plan"`
 }
 
-// Key is the cell's stable label, "A/P0/V1".
+// Key is the cell's stable label, "A/P0/V0".
 func (c ExplainCell) Key() string { return c.Condition + "/" + c.Predicate + "/" + c.Variant }
 
 // ExplainStatement is one captured claim, kept once rather than per cell: every
@@ -365,6 +307,41 @@ func captureClaimSQL(
 	return pinLeaseToken(inlineSQL(claim.query, claim.args)), nil
 }
 
+// driverClaim returns the statement the PostgreSQL driver sends for one claim
+// and the values bound to it, as a statementLog records them, without
+// claiming: the claim runs in a transaction that is rolled back.
+func driverClaim(
+	ctx context.Context, pool flywheel.Executor, queues []string, class string, claimAny bool, limit int,
+	lease time.Duration,
+) (recordedStatement, error) {
+	log := newStatementLog(pool)
+	tx, err := log.Begin(ctx)
+	if err != nil {
+		return recordedStatement{}, fmt.Errorf("loadtest: begin capture transaction: %w", err)
+	}
+	_, dequeueErr := flywheel.NewPostgresDriver(tx).Dequeue(
+		ctx, queues, flywheel.ExecutorClass(class), claimAny, limit, lease,
+	)
+	if err := tx.Rollback(context.WithoutCancel(ctx)); err != nil {
+		return recordedStatement{}, fmt.Errorf("loadtest: roll back capture transaction: %w", err)
+	}
+	if dequeueErr != nil {
+		return recordedStatement{}, fmt.Errorf("loadtest: capture claim SQL: %w", dequeueErr)
+	}
+	// The claim is the one statement between the transaction's BEGIN and its
+	// ROLLBACK.
+	var claim recordedStatement
+	for _, s := range log.statements() {
+		if s.query != "BEGIN" && s.query != "ROLLBACK" {
+			claim = s
+		}
+	}
+	if strings.TrimSpace(claim.query) == "" {
+		return recordedStatement{}, fmt.Errorf("loadtest: %w: the driver sent no statement", ErrClaimSQLUnrecognized)
+	}
+	return claim, nil
+}
+
 // pinnedLeaseToken is the value every captured statement's lease_token is
 // rewritten to.
 //
@@ -384,8 +361,7 @@ const pinnedLeaseToken = "00000000-0000-7000-8000-000000000000"
 // scanner in every consumer repository will flag.
 //
 // A statement without the marker is returned unchanged rather than treated as an
-// error: the marker is a convenience, and the fidelity check that matters is
-// rewriteClassPredicate's.
+// error: the marker is a convenience, and nothing a plan depends on.
 func pinLeaseToken(sql string) string {
 	const marker = "lease_token = '"
 	start := strings.Index(sql, marker)
@@ -400,34 +376,9 @@ func pinLeaseToken(sql string) string {
 	return sql[:valueAt] + pinnedLeaseToken + sql[valueAt+end:]
 }
 
-// orClassPredicate and inClassPredicate are the two spellings of the class
-// clause. They are written as functions of the class literal so the rewrite
-// below can assert the emitted form is present before replacing it.
-func orClassPredicate(class string) string {
-	return "(executor_class = " + pgLiteral(class) + " OR executor_class = '')"
-}
-
-func inClassPredicate(class string) string {
-	return "executor_class IN (" + pgLiteral(class) + ", '')"
-}
-
 // pgLiteral renders a string as a PostgreSQL literal, with its quotes doubled:
 // the rendering inlineSQL gives a bound string.
 func pgLiteral(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
-
-// rewriteClassPredicate turns the emitted OR spelling into the IN spelling.
-//
-// It is one documented Replace of one clause, so everything except the thing
-// under test stays byte-identical between P0 and P1 — the reason the two plans
-// are comparable at all. A statement that does not contain the emitted spelling
-// is an error, not a pass-through: see ErrClaimSQLUnrecognized.
-func rewriteClassPredicate(sql, class string) (string, error) {
-	from := orClassPredicate(class)
-	if !strings.Contains(sql, from) {
-		return "", fmt.Errorf("loadtest: %w: expected %s", ErrClaimSQLUnrecognized, from)
-	}
-	return strings.Replace(sql, from, inClassPredicate(class), 1), nil
-}
 
 // installClaimIndex drops whatever jobs_ready the schema carries and creates the
 // variant's definition in its place.
@@ -762,8 +713,7 @@ func seedClaimable(ctx context.Context, db pgdb, cfg ExplainConfig, queues, clas
 // and returns the matrix.
 //
 // It provisions its own schema, installs the full production index set through
-// the runtime's own IndexSet, seeds, walks the variant × condition × predicate
-// matrix, and drops the schema. Nothing it measures survives it.
+// the runtime's own IndexSet, seeds, walks the variant × condition matrix, and drops the schema. Nothing it measures survives it.
 //
 // The loop is variant-outer on purpose: building an index over a million rows
 // costs seconds, and re-building it per cell would multiply the run's wall clock
@@ -791,31 +741,13 @@ func ExplainClaim(ctx context.Context, cfg ExplainConfig) (ExplainReport, error)
 		Variants:   variants,
 	}
 
-	admin, err := openPool(cfg.DSN, 2)
+	schema, err := openExplainSchema(ctx, cfg.DSN, explainSession{Conns: 2, Storage: StorageDefault})
+	report.Schema = schema.name
 	if err != nil {
-		return report, fmt.Errorf("loadtest: open admin pool: %w", err)
-	}
-	defer closePool(admin)
-
-	schema := newSchemaName()
-	report.Schema = schema
-	if err = createSchema(ctx, admin, schema); err != nil {
 		return report, err
 	}
-	// The schema is dropped even when the run fails: a matrix that aborted
-	// halfway through still leaves a million rows behind otherwise, and the next
-	// run would be measuring against a full disk.
-	defer func() { _ = dropSchema(context.WithoutCancel(ctx), admin, schema) }()
-
-	db, err := openPool(withSearchPath(cfg.DSN, schema), 2)
-	if err != nil {
-		return report, fmt.Errorf("loadtest: open work pool: %w", err)
-	}
-	defer closePool(db)
-
-	if err = installSchema(ctx, db, IndexesFull, StorageDefault); err != nil {
-		return report, err
-	}
+	defer schema.close(ctx)
+	db := schema.db
 	if err = seedClaimable(ctx, db, cfg, queues, classes); err != nil {
 		return report, err
 	}
@@ -829,7 +761,7 @@ func ExplainClaim(ctx context.Context, cfg ExplainConfig) (ExplainReport, error)
 	// every variant then explains the same bytes. Capturing per variant would let
 	// the embedded now() drift between cells and make two plans differ for a
 	// reason the matrix is not about.
-	statements, err := captureStatements(ctx, cfg, schema, queues)
+	statements, err := captureStatements(ctx, cfg, schema.name, queues)
 	if err != nil {
 		return report, err
 	}
@@ -840,9 +772,6 @@ func ExplainClaim(ctx context.Context, cfg ExplainConfig) (ExplainReport, error)
 			return report, err
 		}
 		for _, stmt := range statements {
-			if variant.Only != "" && variant.Only != stmt.Condition {
-				continue
-			}
 			lines, explainErr := explainStatement(ctx, db, stmt.SQL)
 			if explainErr != nil {
 				return report, explainErr
@@ -859,8 +788,8 @@ func ExplainClaim(ctx context.Context, cfg ExplainConfig) (ExplainReport, error)
 	return report, nil
 }
 
-// captureStatements builds the (condition, predicate) statements the matrix
-// explains, taking each one from the driver rather than from this file.
+// captureStatements builds the statement the matrix explains for each condition,
+// taking each one from the driver rather than from this file.
 func captureStatements(
 	ctx context.Context, cfg ExplainConfig, schema string, queues []string,
 ) ([]ExplainStatement, error) {
@@ -886,17 +815,6 @@ func captureStatements(
 			return nil, captureErr
 		}
 		out = append(out, ExplainStatement{Condition: cond.Name, Predicate: predicateEmitted, SQL: sql})
-
-		// The IN spelling only means something where a class predicate exists at
-		// all: a ClaimAnyClass claim has no clause to respell.
-		if cond.ClaimAny {
-			continue
-		}
-		rewritten, rewriteErr := rewriteClassPredicate(sql, cfg.ExecutorClass)
-		if rewriteErr != nil {
-			return nil, rewriteErr
-		}
-		out = append(out, ExplainStatement{Condition: cond.Name, Predicate: predicateInList, SQL: rewritten})
 	}
 	return out, nil
 }
@@ -921,7 +839,7 @@ func explainNotes(cfg ExplainConfig, classes []string) []string {
 	return []string{
 		fmt.Sprintf(
 			"Rows are spread evenly across %d executor classes (%s), so a routed claim matches half the table. "+
-				"A seed in which every row matched would flatter any variant that drops the class from the key.",
+				"A seed in which every row matched would hide what the index pays for leaving the class out of its key.",
 			len(classes), strings.Join(quoteEmpty(classes), ", "),
 		),
 		fmt.Sprintf(
@@ -937,8 +855,7 @@ func explainNotes(cfg ExplainConfig, classes []string) []string {
 			idleQueue,
 		),
 		"Every statement was captured from postgresDriver.Dequeue through a recording executor, its bound " +
-			"values inlined, and explained verbatim; P1 differs from P0 by exactly one documented Replace of the " +
-			"class clause.",
+			"values inlined, and explained verbatim.",
 		"EXPLAIN (ANALYZE) executes the claim, so every capture ran inside a transaction that was rolled back. " +
 			"The seeded table is identical for every cell.",
 	}

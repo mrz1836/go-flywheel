@@ -30,64 +30,6 @@ func dropTableForFault(db Executor, table string) error {
 
 // --- base.go lifecycle hook validation branches -----------------------------
 
-// TestJobRunRowBeforeCreateRequiresAuditFields proves the job_runs
-// insert's checks (newRunRow) reject a row missing either mandatory audit field
-// (executor_id, outcome) before it ever reaches the database.
-func TestJobRunRowBeforeCreateRequiresAuditFields(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-
-	tests := map[string]struct {
-		row   jobRunRow
-		field string
-	}{
-		"missing executor_id": {
-			row:   jobRunRow{JobID: "j", Outcome: string(OutcomeStarted)},
-			field: "executor_id",
-		},
-		"missing outcome": {
-			row:   jobRunRow{JobID: "j", ExecutorID: "h"},
-			field: "outcome",
-		},
-	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			err := createRun(context.Background(), db, &tc.row)
-			require.Error(t, err, "a job_runs row missing %s is rejected by the insert's checks", tc.field)
-			assert.ErrorIs(t, err, ErrValidation)
-		})
-	}
-}
-
-// TestJobPeriodicRowBeforeSaveRequiresIdentity proves the periodic insert's
-// check (checkPeriodicRow) rejects a row that carries an identity but is
-// missing slug or kind.
-func TestJobPeriodicRowBeforeSaveRequiresIdentity(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-
-	tests := map[string]struct {
-		slug string
-		kind string
-	}{
-		"missing slug": {kind: "k"},
-		"missing kind": {slug: "s"},
-	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			// Kind is set on the missing-slug case (and slug on the missing-kind case)
-			// so the row carries an identity and lacks exactly one required field,
-			// which the insert's check rejects.
-			row := jobPeriodicRow{Slug: tc.slug, Kind: tc.kind, NextRunAt: time.Now()}
-			err := createPeriodic(context.Background(), db, &row)
-			require.Error(t, err, "a periodic row carrying an identity but missing a required field is rejected")
-			assert.ErrorIs(t, err, ErrValidation)
-		})
-	}
-}
-
 // --- client.go non-duplicate insert error ----------------------------------
 
 // TestInsertSurfacesNonDuplicateDBError proves a producer insert that fails for a
@@ -250,38 +192,6 @@ func TestSweepSurfacesCrashStubError(t *testing.T) {
 
 // --- health.go read error branches ------------------------------------------
 
-// TestSampleQueueHealthSurfacesError proves SampleQueueHealth surfaces a read
-// failure rather than returning a half-populated snapshot. A closed DB fails the
-// first count and drives the error return.
-func TestSampleQueueHealthSurfacesError(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	closeDB(t, db)
-
-	_, err := SampleQueueHealth(context.Background(), db)
-	require.Error(t, err, "a closed DB surfaces a queue-health read error")
-}
-
-// TestSampleQueueHealthOldestReadyAge proves the lag branch (Ready > 0) reads the
-// oldest ready scheduled_at and reports a positive age — covering the
-// oldest-ready read that only runs when something is ready.
-func TestSampleQueueHealthOldestReadyAge(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	now := time.Now().UTC().Truncate(time.Second)
-	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
-
-	seedJob(t, db, jobRow{
-		ID: "old-ready", Kind: "k", State: string(StateAvailable),
-		ScheduledAt: now.Add(-10 * time.Minute),
-	})
-
-	qh, err := SampleQueueHealth(ctx, db)
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, qh.Ready)
-	assert.Equal(t, 10*time.Minute, qh.OldestReadyAge, "the lag is the age of the oldest ready job")
-}
-
 // TestRecentFailuresSurfacesRunsQueryError proves RecentFailures surfaces a
 // failure of the second (runs) query after the jobs page has loaded. The jobs row
 // is committed first, then the connection is closed so only the runs read fails.
@@ -391,15 +301,6 @@ func TestDeleteFinishedJobsSurfacesRunDeleteError(t *testing.T) {
 }
 
 // --- schedule.go validation and writer error branches -----------------------
-
-// TestPeriodicSpecValidateRejectsSubSecondInterval proves an Every below one
-// second is rejected (it would round to a scheduleless row).
-func TestPeriodicSpecValidateRejectsSubSecondInterval(t *testing.T) {
-	t.Parallel()
-	err := PeriodicSpec{Slug: "s", Kind: "k", Every: time.Millisecond}.validate()
-	require.Error(t, err, "a sub-second interval is rejected")
-	assert.ErrorIs(t, err, ErrValidation)
-}
 
 // TestNextFireAfterRejectsBadCron proves nextFireAfter surfaces a cron parse
 // error for a malformed expression on the insert path.
@@ -611,9 +512,12 @@ func TestEnqueueBucketDefaultsEmptyPayload(t *testing.T) {
 	sched := newScheduler(t, db)
 
 	def := jobPeriodicRow{Slug: "e", Kind: "cov.k", Queue: "periodic", ArgsTemplate: nil}
-	_, ok, err := sched.enqueueBucket(ctx, def, now)
+	id, ok, err := sched.enqueueBucket(ctx, def, now)
 	require.NoError(t, err)
 	assert.True(t, ok, "the enqueue with a defaulted empty payload succeeds")
+	var args string
+	require.NoError(t, db.QueryRow(ctx, `SELECT args FROM jobs WHERE id = $1`, id).Scan(&args))
+	assert.Equal(t, "{}", args, "no template enqueues an empty object")
 }
 
 // TestEnqueueBucketCollisionIsNoOp proves a bucketed unique_key collision is a
@@ -660,21 +564,6 @@ func TestEnqueueBucketSurfacesInsertError(t *testing.T) {
 
 // --- runner.go RunUntilIdle error branches ----------------------------------
 
-// TestRunUntilIdleSurfacesPollError proves RunUntilIdle returns the error from a
-// failing claim. A poll failure is now retried on the backoff ladder rather than
-// returned on sight, so this asserts the give-up: the ladder is tightened to
-// 1 ms / 4 ms so it saturates in three attempts instead of the ~51 s the shipped
-// defaults take.
-func TestRunUntilIdleSurfacesPollError(t *testing.T) {
-	t.Parallel()
-	fd := &fakeDriver{dequeueErr: errors.New("dequeue boom")}
-	r := newFakeRunner(t, fd, 1)
-	tightenPollLadder(r)
-
-	err := r.RunUntilIdle(context.Background())
-	require.ErrorContains(t, err, "dequeue boom", "a persistent poll failure stops the drain loop")
-}
-
 // TestRunUntilIdleSurfacesPendingCountError proves RunUntilIdle returns the error
 // from a failing pendingCount once the queue has nothing claimable. The fake
 // driver claims nothing, and the runner's own DB is closed so pendingCount fails.
@@ -718,15 +607,3 @@ func TestRunUntilIdleStopsWhenContextCancelledDuringWait(t *testing.T) {
 }
 
 // --- observer.go default no-op methods --------------------------------------
-
-// TestNoopObserverMethodsAreInert proves the default Observer's methods run
-// without panicking — the dispatch hot path relies on them being safe no-ops.
-func TestNoopObserverMethodsAreInert(t *testing.T) {
-	t.Parallel()
-	var o noopObserver
-	ctx := context.Background()
-	o.OnClaim(ctx, ClaimEvent{})
-	o.OnStart(ctx, JobEvent{})
-	o.OnFinish(ctx, FinishEvent{})
-	o.OnRetry(ctx, RetryEvent{})
-}

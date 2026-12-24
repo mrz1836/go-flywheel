@@ -157,7 +157,7 @@ func TestNodeRemovedRunnerDrainsBeforeItLeavesPostgres(t *testing.T) {
 	select {
 	case err := <-removed:
 		require.NoError(t, err)
-	case <-time.After(10 * time.Second):
+	case <-time.After(nodeHung):
 		t.Fatal("RemoveRunner did not return after its jobs finished")
 	}
 	assert.Equal(t, []string{"base"}, runnerNames(listedNode(t, db)), "the row drops the runner as soon as it has left")

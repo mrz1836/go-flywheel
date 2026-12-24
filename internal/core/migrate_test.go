@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/mrz1836/go-foundation/ids"
 )
 
 // migrateTables and migrateIndexes are the schema objects Migrate must create on
@@ -120,20 +122,27 @@ func TestMigrateSQLite(t *testing.T) {
 // collision check (isUniqueViolation) reads the error as a unique violation.
 func TestMigrateSQLiteIdempotencyEnforced(t *testing.T) {
 	t.Parallel()
-	db := newBareSQLite(t)
+	migrateIdempotencyEnforcedSuite(t, bareSQLiteOpener)
+}
+
+// migrateIdempotencyEnforcedSuite is the body of TestMigrateSQLiteIdempotencyEnforced and its
+// PostgreSQL twin.
+func migrateIdempotencyEnforcedSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	db := open(t)
 	if err := Migrate(t.Context(), db); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
 	ctx := context.Background()
 	uk := "idempotency-key-1"
-	first := newJobRowWithUniqueKey("job-1", &uk)
+	first := newJobRowWithUniqueKey(ids.NewID(), &uk)
 	if err := createJob(ctx, db, &first); err != nil {
 		t.Fatalf("first insert: %v", err)
 	}
 
 	dupKey := uk
-	second := newJobRowWithUniqueKey("job-2", &dupKey)
+	second := newJobRowWithUniqueKey(ids.NewID(), &dupKey)
 	err := createJob(ctx, db, &second)
 	if err == nil {
 		t.Fatal("expected duplicate unique_key insert to be rejected, got nil error")
@@ -144,8 +153,8 @@ func TestMigrateSQLiteIdempotencyEnforced(t *testing.T) {
 
 	// The partial index excludes NULL unique_key: two NULL-key jobs must both
 	// insert (no false idempotency collision).
-	a := newJobRowWithUniqueKey("job-3", nil)
-	b := newJobRowWithUniqueKey("job-4", nil)
+	a := newJobRowWithUniqueKey(ids.NewID(), nil)
+	b := newJobRowWithUniqueKey(ids.NewID(), nil)
 	if err := createJob(ctx, db, &a); err != nil {
 		t.Fatalf("null-key insert a: %v", err)
 	}

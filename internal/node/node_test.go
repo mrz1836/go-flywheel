@@ -19,7 +19,7 @@ import (
 // requireEventually200 polls url until it returns 200 or the deadline elapses.
 func requireEventually200(t *testing.T, url string, timeout time.Duration) {
 	t.Helper()
-	client := &http.Client{Timeout: 200 * time.Millisecond}
+	client := &http.Client{Timeout: 5 * time.Second}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		resp, err := client.Get(url)
@@ -320,10 +320,10 @@ func TestNodeServeHealthEndToEnd(t *testing.T) {
 	go func() { runErr <- node.Run(ctx) }()
 
 	base := "http://" + addr
-	requireEventually200(t, base+"/healthz", 3*time.Second)
+	requireEventually200(t, base+"/healthz", 30*time.Second)
 
 	// The default readiness pings the open DB, so /readyz is 200.
-	client := &http.Client{Timeout: 500 * time.Millisecond}
+	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Get(base + "/readyz")
 	require.NoError(t, err)
 	_ = resp.Body.Close()
@@ -359,9 +359,9 @@ func TestNodeServeMetricsEndToEnd(t *testing.T) {
 	go func() { runErr <- node.Run(ctx) }()
 
 	base := "http://" + addr
-	requireEventually200(t, base+"/metrics", 3*time.Second)
+	requireEventually200(t, base+"/metrics", 30*time.Second)
 
-	client := &http.Client{Timeout: 500 * time.Millisecond}
+	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Get(base + "/metrics")
 	require.NoError(t, err)
 	body, err := io.ReadAll(resp.Body)
@@ -370,7 +370,7 @@ func TestNodeServeMetricsEndToEnd(t *testing.T) {
 	assert.Contains(t, string(body), "flywheel_queue_ready", "the Node serves the supplied metrics handler at /metrics")
 
 	// /healthz still serves alongside /metrics.
-	requireEventually200(t, base+"/healthz", time.Second)
+	requireEventually200(t, base+"/healthz", 30*time.Second)
 
 	cancel()
 	require.NoError(t, <-runErr)

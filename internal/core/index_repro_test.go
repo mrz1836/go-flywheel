@@ -74,15 +74,22 @@ func driftNames(drift []IndexDrift) []string {
 // ErrIndexDrift assertion fails.
 func TestInstallerCatchesTheHistoricalDrift(t *testing.T) {
 	t.Parallel()
+	installerHistoricalDriftSuite(t, bareSQLiteOpener, sqliteHasIndex)
+}
+
+// installerHistoricalDriftSuite is the body of TestInstallerCatchesTheHistoricalDrift and its
+// PostgreSQL twin.
+func installerHistoricalDriftSuite(t *testing.T, open dbOpener, hasIndex func(t *testing.T, db Executor, name string) bool) {
+	t.Helper()
 	ctx := context.Background()
-	db := newBareSQLite(t)
+	db := open(t)
 	seedSchemaWithHistoricalDrift(t, db)
 
 	// The old-style presence check is blind: both stale indexes exist under their
 	// runtime names, so a name assertion is green. This is the failure mode.
-	assert.True(t, sqliteHasIndex(t, db, "jobs_ready"),
+	assert.True(t, hasIndex(t, db, "jobs_ready"),
 		"the stale jobs_ready exists by name — a presence check passes against it")
-	assert.True(t, sqliteHasIndex(t, db, "idx_jobs_deleted_at"),
+	assert.True(t, hasIndex(t, db, "idx_jobs_deleted_at"),
 		"the stale idx_jobs_deleted_at exists by name — a presence check passes against it")
 
 	// The definition check is not blind: it reports exactly the two stale indexes.
