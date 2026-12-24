@@ -24,7 +24,7 @@ finish inside an invocation budget (Lambda, a Kubernetes Job, a CI step). `Execu
 routes jobs between them.
 
 ```mermaid
-flowchart LR
+flowchart TB
     P[Your producers] -->|"ExecutorClass: worker"| DB[(One database)]
     P -->|"ExecutorClass: burst"| DB
     DB -->|worker jobs| N["Long-running process<br>Node and scheduler"]

@@ -56,7 +56,7 @@ writes is listed in `generatedPages` in `docs_index_test.go` instead.
 
 ```bash
 COHESION_SKIP_LINT=1 ./scripts/cohesion-check.sh             # links and anchors, voice, hygiene, godoc, examples
-go test -run 'Docs|Readme|Snippets' .                        # index, guide table, quick start, marked Go blocks
+go test -run 'Docs|Readme|Snippets|Guides|Pages' .           # index, guide order, headers, quick start, marked Go blocks
 go test -run 'SchemaGuide' ./internal/core/                  # table and index counts in the schema guide
 go test -run 'TestDocumentedConfigsLoad' ./cmd/flywheel/     # yaml blocks in the docs
 ```

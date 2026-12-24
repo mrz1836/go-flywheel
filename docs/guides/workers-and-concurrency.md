@@ -117,7 +117,7 @@ out, then choose the ceiling and `MaxAttempts` so their ladder covers it.
 
 ## What an error does to a job
 
-A job moves between these states. The runner claims it from any of the three on the left once it is due:
+A job moves between these states. A runner claims it from `available`, `retryable` or `scheduled` once it is due:
 
 ```mermaid
 stateDiagram-v2
