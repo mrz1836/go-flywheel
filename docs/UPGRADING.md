@@ -3,14 +3,61 @@
   <img src="../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
 </picture></a>
 
-# Upgrading from v0.47.0
+# Upgrading
+
+What each release asks of a program, a config and a database, newest first. Read every section that names the release
+you run, or a later one.
+
+<br>
+
+## Contents
+
+- [From v0.49.0](#from-v0490)
+- [From v0.47.0 or earlier](#from-v0470-or-earlier)
+
+<br>
+
+## From v0.49.0
+
+### Cron schedules when the clocks change
+
+In a zone with daylight saving, a cron used to lose the times the clocks skipped, and to run twice at those they
+repeated. Now:
+
+- **A time the clocks skip runs at the first moment after the gap.** `CRON_TZ=America/New_York 0 2 * * *` runs at 03:00
+  that night.
+- **A time they repeat runs the first time only.**
+- **A cron that runs in every hour of the day still runs at every real hour,** such as `0 * * * *` or `*/15 * * * *`,
+  and an `Every` keeps its interval.
+
+**Who should look:** anyone with a schedule limited to some hours that must run through a repeated hour.
+`*/5 0-6 * * *` now pauses for that hour. Use every hour of the day (`*/5 * * * *`), an interval
+(`Every: 5 * time.Minute`), or the hours converted to UTC (`CRON_TZ=UTC */5 4-11 * * *` covers 00:00 to 06:59 in New
+York all year) instead.
+
+**The first run after the upgrade** is the one the old release had already stored, so near a clock change it can still
+be lost or run twice. Upgrade at least a day away from one: a week for a weekly schedule, a month for a monthly one.
+If you can't, look at each schedule's next run in `flywheel schedule ls`, which prints it in your shell's zone. One that
+passes over the skipped time is lost: run it that night with `flywheel schedule trigger <slug>`. One that repeats a time
+already run would run again: pause the schedule until that time has passed, then resume it.
+
+Your code, config and database stay as they are.
+[Time zones and clock changes](guides/periodic-jobs.md#time-zones-and-clock-changes) has the rules and their limits.
+
+### An `@every` cron keeps its times when resumed
+
+The scheduler counts the runs of a cron such as `@every 90m` from its next run, as it does for an `Every`. A resume, a
+skip and `NextPeriodicFires` counted from now instead once that run had passed. They now keep the schedule on its times
+too. There is nothing to do, and an `Every` runs as before.
+
+<br>
+
+## From v0.47.0 or earlier
 
 What the release after v0.47.0 asks of a program, a config and a database that ran on v0.47.0 or earlier.
 The compiler finds every Go change; the others are listed because it can't.
 
-<br>
-
-## Before you deploy
+### Before you deploy
 
 1. **Check the last release that migrated the database.** One that v0.43 or an older release migrated last goes
    through v0.47.0 first ([below](#a-database-without-a-recorded-version)).
@@ -20,11 +67,9 @@ The compiler finds every Go change; the others are listed because it can't.
 4. Then migrate and deploy as for any release
    ([Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database)).
 
-<br>
+### Go API
 
-## Go API
-
-### `Migrate` takes a context
+#### `Migrate` takes a context
 
 Before:
 
@@ -55,7 +100,7 @@ A cancelled `Migrate` returns the context's error. If your program treats any st
 `context.Canceled` first, or a normal stop during startup is reported as one. To keep the earlier behavior, where a
 stop waits for the migration, pass `context.WithoutCancel(ctx)`.
 
-### `NewSQLiteDriver` returns an error
+#### `NewSQLiteDriver` returns an error
 
 Before:
 
@@ -90,7 +135,7 @@ WAL. `NewSQLiteDriver` also refuses a nil executor, and one on a transaction, wi
 the connection by other means, `SQLiteOpts.SkipPragmaCheck` in `NewSQLiteDriverWithOptions` skips the check; pass
 that driver to them too, in `SweepOpts.Driver` and `SchedulerConfig.Driver`.
 
-### `NewScheduler` takes a `SchedulerConfig`
+#### `NewScheduler` takes a `SchedulerConfig`
 
 Before:
 
@@ -110,7 +155,7 @@ scheduler, err := flywheel.NewScheduler(flywheel.SchedulerConfig{DB: db, Client:
 selects the default one for the database. In v0.48.0 a `RunnerConfig` still needs its `Driver`; in later releases
 a nil one selects the default there too.
 
-### `Driver` has no `InsertChild`
+#### `Driver` has no `InsertChild`
 
 Before:
 
@@ -140,7 +185,7 @@ id, err := flywheel.Enqueue(ctx, client, "thumbnail", payload, flywheel.InsertOp
 
 A `Driver` of your own can drop the method.
 
-### Deleting a job can be undone
+#### Deleting a job can be undone
 
 `DeleteJob` and a bulk delete used to remove a job's rows at once. They now mark the job deleted: it leaves every
 list and control, and `RestoreJob` brings it back, without its unique keys. The rows, args and output included, stay
@@ -173,41 +218,39 @@ If you read the tables with SQL of your own, add `deleted_at IS NULL` to queries
 In the operator API, restoring, purging and listing deleted jobs each have an authorization action of their own, so
 an `Authorize` that allows only actions it knows refuses them until you add them.
 
-### A result that can't be stored discards its job
+#### A result that can't be stored discards its job
 
 When a worker returned a result the runtime refuses (too many follow-ups, a barrier that is too wide or has no
 children, or an output that can't be encoded), its job was left to the lease sweep and run again. It is now
 discarded on that attempt, with the reason on its run.
 
-### Batch sizes stop at 5,000
+#### Batch sizes stop at 5,000
 
 A larger `BatchSize` on a retention, replay or parent-scoped call, `SchedulerConfig.RetentionBatchSize`, or
 `DriverOpts.SweepBatchSize` now reads as 5,000. A larger one could bind more values than the database accepts,
 which failed the pass.
 
-### Retention keeps a parent whose barrier waits
+#### Retention keeps a parent whose barrier waits
 
 Retention used to delete a finished parent by its age even while its children ran, and the barrier's continuation was
 then never enqueued. It now keeps the parent until its last child finishes. A child left paused, or never run, keeps
 its parent too: finish or cancel the child, or remove the parent with `PurgeJob`.
 
-### An empty bulk preview pins an apply that does nothing
+#### An empty bulk preview pins an apply that does nothing
 
 A dry run that runs to its end and matches nothing now returns the nil UUID
 (`00000000-0000-0000-0000-000000000000`) as `ResumeAfter`, where it was empty, or the spec's `After` when one was set. As `MaxID` the nil UUID selects no job. Code that tests
 `ResumeAfter == ""` for an empty preview should test `Matched == 0`. An interrupted dry run returns the spec's
 `After`, or empty: don't pin an apply to it.
 
-### Wrapping a `Driver`
+#### Wrapping a `Driver`
 
 Give a `Driver` that wraps a built-in one an `Unwrap() flywheel.Driver` method. `CompleteTx` and `NewRunner` use it
 to find the built-in driver's limits, which a wrapper hid from them.
 
-<br>
+### Database
 
-## Database
-
-### A database without a recorded version
+#### A database without a recorded version
 
 `Migrate` returns `ErrSchemaUnversioned`, and changes nothing, for a database that has the runtime's tables but no
 version in `job_schema_migrations`. If v0.43 or an older release migrated it last, open it once with v0.47.0,
@@ -221,7 +264,7 @@ A database that v0.44.0 or a later release migrated needs nothing. If your own m
 don't call `Migrate`. [A database without a version table](DATABASE.md#a-database-without-a-version-table) covers
 both.
 
-### SQLite times are in UTC
+#### SQLite times are in UTC
 
 Every time is now stored in UTC on SQLite; earlier releases stored most of them in the machine's zone. The first
 `Migrate`, `Runner`, `Scheduler` or prune rewrites the stored ones. **Stop every process of the older release
@@ -232,11 +275,9 @@ still running. Going back to the older release has the same problem, so keep a c
 Times read from SQLite now come back in UTC. If you print them, convert them first, with `.Local()` for example. If
 your own SQL compares a stored time with one you bind, bind it in UTC.
 
-<br>
+### CLI and workers
 
-## CLI and workers
-
-### The config is read strictly
+#### The config is read strictly
 
 `flywheel` now refuses a config with a key it doesn't know, at any level, instead of ignoring it. A top-level key
 that starts with `x-`, for YAML anchors, is allowed. It also refuses a `--config` path that doesn't exist, a
@@ -245,13 +286,13 @@ negative `runtime.retention`, and an age that is not positive in `prune --older-
 In a schedule, it refuses more than one source (`shell.script` with `shell.inline`, or two of `python.script`,
 `python.module` and `python.inline`), and a negative `every`, which it ignored beside a `cron`.
 
-### A cron that never matches is refused
+#### A cron that never matches is refused
 
 A cron that matches no time within five years, such as 30 February, is an error where the schedule is declared:
 `UpsertPeriodic`, `SchedulerConfig.Periodics`, and the config's `schedules`. It used to be stored, and could hang the
 scheduler.
 
-### `runtime.default_timeout`
+#### `runtime.default_timeout`
 
 A new key that bounds every attempt of a job with no timeout of its own. Unset, commands still run as long as they
 need. A schedule whose `timeout_seconds` is longer than it is refused.
@@ -261,12 +302,12 @@ runtime:
   default_timeout: 1h
 ```
 
-### `HTTPWorker` gives up after five minutes
+#### `HTTPWorker` gives up after five minutes
 
 An `http` request had no limit of its own. It now ends after five minutes when neither its `timeout_seconds`, the
 job's `InsertOpts.Timeout` nor the runner's `DefaultTimeout` sets one. For a slower endpoint, set one of them.
 
-### Commands that can't run, and what a failed one leaves
+#### Commands that can't run, and what a failed one leaves
 
 - A command given as a path that is missing or not executable is discarded at once, not retried until its attempts
   run out. So is a job whose args no worker can run, such as a `shell` job with both a script and inline code.
@@ -274,7 +315,7 @@ job's `InsertOpts.Timeout` nor the runner's `DefaultTimeout` sets one. For a slo
   it. One that exits 0 still leaves them running. A command that must outlive its job starts a session of its own
   ([Replacing cron](../cmd/flywheel/README.md#replacing-cron)).
 
-### A second signal stops `serve`
+#### A second signal stops `serve`
 
 The first SIGINT or SIGTERM still waits for running jobs. A second one now cancels them; a cancelled job is retried
 unless that was its last attempt. `runtime.drain_timeout`, or `serve --drain-timeout`, does the same after a limit;

@@ -981,7 +981,7 @@ flywheel schedule ls --json | jq -r --arg r "$STOP" '.[] | select(.paused_by.rea
 - **Restart in steps when the backlog is large.** Resume one queue, check that its jobs succeed, then the next.
   A cap (`flywheel queues concurrency <queue> <n>`) or a limiter's budget holds the first rush back; see
   [Lowering a limit during an incident](#lowering-a-limit-during-an-incident).
-- **A resumed schedule drops the fires it missed** and fires next at its first time after now. Run one you need
+- **A resumed schedule drops the fires it missed** and goes on from the next one. Run one you need
   with `flywheel schedule trigger <slug>`. If every missed fire must run, leave the schedules alone and pause
   only the queues: their jobs then wait in the queue.
 - **Confirm** that `flywheel queues` and `flywheel schedule ls --json` show no pause with the stop's reason, and
@@ -1337,6 +1337,41 @@ release**, which would also misread the rewritten times. [Time](DATABASE.md#time
 
 <br>
 
+## Symptom: a schedule ran an hour late, or paused for an hour
+
+If it began on a night the clocks changed, nothing is wrong. A cron in a zone with daylight saving runs each
+wall-clock time it names once, and an interval counts real time:
+
+| What you see | The clocks went | Why |
+|---|---|---|
+| `0 2 * * *` ran at 03:00 | forward | There was no 02:00 that night, so it ran at the first moment after the gap. |
+| `*/5 0-6 * * *` ran nothing for an hour | back | The hour from 01:00 happened twice, and its times ran the first time only. |
+| `every: 24h` runs an hour later than it did | forward | A day later is an hour later by the clock, until they go back. |
+
+**Check it:**
+
+```bash
+flywheel schedule ls                      # each schedule's cron, with the zone it names
+flywheel schedule history nightly-report  # its latest 20 fires, in UTC
+```
+
+`FIRED AT` is when a run was due, not when it started. Convert it to the schedule's zone (the scheduler's, when the cron
+names none) before you compare: in New York, the run at 03:00 shows as `07:00:00Z`, as 02:00 did the night before.
+If it is then a time the cron names, and the job still started late, the clocks are not the cause: it waited for a
+scheduler ([The scheduler elects a leader](#the-scheduler-elects-a-leader)) or for a runner
+([the queue is deep](#symptom-the-queue-is-deep)).
+
+**If the schedule can't move or pause, write it another way:**
+
+- A nightly job that must keep its time: pick one the clocks never skip. In New York that is any time outside 02:00 to
+  03:00, such as `0 4 * * *`.
+- A frequent job that must not pause: use every hour of the day (`*/5 * * * *`), an interval (`every: 5m`), or the
+  hours converted to UTC (`CRON_TZ=UTC */5 4-11 * * *` covers 00:00 to 06:59 in New York all year).
+
+[Time zones and clock changes](guides/periodic-jobs.md#time-zones-and-clock-changes) has the rules.
+
+<br>
+
 ## Declared periodics come back
 
 A scheduler with `SchedulerConfig.Periodics` set — `flywheel serve` declares its `schedules:` list this
@@ -1369,8 +1404,8 @@ outage say, see [Skipping fires a schedule missed](#skipping-fires-a-schedule-mi
 beside it, and the reason, which its `--json` adds, and writes a `paused` entry to the control history. Each
 start still applies the declaration's kind, queue, args, and cadence to it, and says it found the schedule
 paused.
-`ResumePeriodic` (`flywheel schedule resume <slug> --reason …`) releases it at its first fire time after
-now; the fires it missed while paused are not run. `SetPeriodicActive(false)` (`flywheel schedule
+`ResumePeriodic` (`flywheel schedule resume <slug> --reason …`) releases it: a next fire still ahead is kept,
+and the fires it missed while paused are not run. `SetPeriodicActive(false)` (`flywheel schedule
 disable`) is the declaration's switch instead: it holds while the scheduler runs — the reconcile only
 inserts, and never re-activates — but the next start re-applies the declaration, `Active` included. To
 turn a schedule off in code, declare it with `Active: false`, or remove it from the CLI's file. A schedule

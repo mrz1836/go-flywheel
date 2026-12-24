@@ -82,7 +82,7 @@ default. So:
   a column that is not there — and a call that writes a table the database lacks fails naming it.
 
 **So the order is always: migrate the database, then deploy the binaries.** [`UPGRADING.md`](UPGRADING.md) has
-what the release after v0.47.0 changes besides.
+what each release changes besides.
 
 Each schema change is a numbered SQL file embedded in the module
 ([The schema in SQL files](DATABASE.md#the-schema-in-sql-files)), and the routine depends on who owns the
@@ -472,8 +472,8 @@ imported — counts as the discard when its job is discarded at that attempt, an
 declaring the schedule in `SchedulerConfig.Periodics` re-applies on every start; `paused_at` is when an
 operator paused it with `PausePeriodic`, NULL while it is not paused, and nothing that declares a schedule
 writes it. `paused_by_type`, `paused_by_id`, and `paused_reason` are the actor who paused it, empty while
-it is not paused. A paused schedule's `next_run_at` stays where the pause found it until `ResumePeriodic`
-moves it to the first fire after now. `source` is `declared` when a scheduler's start or reconcile last
+it is not paused. A paused schedule's `next_run_at` stays where the pause found it; `ResumePeriodic` moves
+one that has passed to the first fire after now. `source` is `declared` when a scheduler's start or reconcile last
 wrote the definition, `upserted` when `UpsertPeriodic` did, and empty on a row no release since the
 column was added has written. `overlap_policy` (`allow` or `skip`), `catch_up_policy` (`missed`, `latest`,
 or `none`), and `max_catch_up` (the cap on `missed`, 0 for the scheduler's `BackfillCap`) are the
@@ -682,8 +682,10 @@ the schedule by slug, the fired jobs by primary key, and their latest runs by `j
 
 **`NextPeriodicFires(view, after, n)`** — a schedule's next `n` fire times after `after`, at most
 `MaxNextFires` (100), computed from a `PeriodicView` without reading the database: a cron in its
-`CRON_TZ=` zone, or in `after`'s zone when it names none; an interval on its grid from `NextRunAt`. A
-paused or inactive schedule is listed as if it ran.
+`CRON_TZ=` zone, or in `after`'s zone when it names none; an interval, or a cron of `@every`, on its grid from
+`NextRunAt`. They are the times the scheduler fires at, also when
+[the clocks change](guides/periodic-jobs.md#time-zones-and-clock-changes). A paused or inactive schedule is listed
+as if it ran.
 
 **`WaitForJob(ctx, db, id)`** — blocks until one job reaches a terminal state and returns its `JobView`:
 one primary-key read at once, then every 500 ms doubling to 5 s. `ctx` is the only bound; at the deadline

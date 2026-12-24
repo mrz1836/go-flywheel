@@ -13,7 +13,6 @@ import (
 
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
-	"github.com/robfig/cron/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -149,7 +148,7 @@ func resumeNoBackfillSuite(t *testing.T, db Executor) {
 	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{Slug: "cron", Kind: "test.cron", Cron: expr, Active: true}))
 	require.NoError(t, PausePeriodic(at(time.Minute), db, "cron"))
 	require.NoError(t, ResumePeriodic(at(22*time.Minute), db, "cron"))
-	sched, err := cron.ParseStandard(expr)
+	sched, err := parseCron(expr)
 	require.NoError(t, err)
 	assert.True(t, mustPeriodic(t, db, "cron").NextRunAt.Equal(sched.Next(t0.Add(22*time.Minute))),
 		"a cron resumes at its next match after now")

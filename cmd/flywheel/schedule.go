@@ -244,9 +244,10 @@ func newScheduleResumeCmd(configPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "resume <slug>",
 		Short: "Resume a paused schedule at its next fire time",
-		Long: "Resume a paused schedule. It fires next at its first fire time after now;\n" +
-			"the fires it missed while paused are not run. A disabled schedule stays\n" +
-			"disabled. Resuming a schedule that is not paused changes nothing.",
+		Long: "Resume a paused schedule. A next fire still ahead is kept, and one that has\n" +
+			"passed moves to the first fire time after now: the fires the schedule\n" +
+			"missed while paused are not run. A disabled schedule stays disabled. Resuming\n" +
+			"a schedule that is not paused changes nothing.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			_, err := mutateSchedule(cmd, *configPath, args[0], reason, flywheel.ResumePeriodic, "resumed")

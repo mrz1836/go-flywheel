@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/mrz1836/go-foundation/clock"
-	"github.com/robfig/cron/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -279,7 +278,7 @@ func schedulerSQLSuite(t *testing.T, open dbOpener) {
 		assert.Nil(t, after.IntervalSeconds)
 		require.NotNil(t, after.CronExpr)
 		assert.Equal(t, "0 * * * *", *after.CronExpr)
-		hourly, err := cron.ParseStandard("0 * * * *")
+		hourly, err := parseCron("0 * * * *")
 		require.NoError(t, err)
 		next := hourly.Next(t0.Add(110 * time.Second))
 		assertSameInstant(t, next, after.NextRunAt, "a cron takes its next match after now")

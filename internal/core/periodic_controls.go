@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/robfig/cron/v3"
 )
 
 // PausePeriodic holds a periodic definition by slug: from the next tick it
@@ -79,9 +77,10 @@ func PausePeriodic(ctx context.Context, db Executor, slug string) error {
 	return err
 }
 
-// ResumePeriodic releases a definition PausePeriodic held, by slug. It fires
-// next at its first fire time after now, so the fires the pause skipped are
-// never enqueued — a long pause does not end in a burst of backfilled jobs.
+// ResumePeriodic releases a definition PausePeriodic held, by slug. A next fire
+// still ahead is kept, and one that has passed moves to the first fire time after
+// now, so the fires the pause skipped are never enqueued — a long pause does not
+// end in a burst of backfilled jobs.
 //
 // This function performs the following steps:
 //   - Resolves the context's actor (WithActor; the system when there is none),
@@ -92,9 +91,10 @@ func PausePeriodic(ctx context.Context, db Executor, slug string) error {
 //   - Returns nil, writing nothing, when the definition is not paused.
 //   - Clears the pause and who paused it and, when its next_run_at is not after
 //     now, moves it to the first fire after now on the definition's own
-//     schedule: an interval keeps its phase (next_run_at plus the smallest
-//     whole number of intervals that passes now), and a cron takes its next
-//     match after now. A next_run_at still in the future is kept.
+//     schedule: an interval, or an "@every" cron, keeps its phase (next_run_at
+//     plus the smallest whole number of intervals that passes now), and any
+//     other cron takes its next fire after now. A next_run_at still in the
+//     future is kept.
 //   - Writes one AuditResumed entry for the slug, attributed to the actor, and
 //     runs the context's audit hook.
 //
@@ -113,7 +113,7 @@ func PausePeriodic(ctx context.Context, db Executor, slug string) error {
 // its own (a savepoint in a caller's transaction).
 //
 // Notes: resuming leaves the Active flag alone, so a definition that is also
-// inactive stays off; and a cron with no CRON_TZ= zone takes its next match in
+// inactive stays off; and a cron with no CRON_TZ= zone takes its next fire in
 // the clock's zone, as on its creation (see PeriodicSpec.Cron).
 func ResumePeriodic(ctx context.Context, db Executor, slug string) error {
 	actor, err := resolveActor(ctx)
@@ -168,8 +168,9 @@ func ResumePeriodic(ctx context.Context, db Executor, slug string) error {
 //   - Returns its next_run_at, writing nothing, when that is already after now:
 //     there is nothing to skip.
 //   - Otherwise moves next_run_at to the first fire after now on the
-//     definition's own schedule, as ResumePeriodic does: an interval keeps its
-//     phase, and a cron takes its next match after now.
+//     definition's own schedule, as ResumePeriodic does: an interval, or an
+//     "@every" cron, keeps its phase, and any other cron takes its next fire
+//     after now.
 //   - Writes one AuditFiresSkipped entry for the slug, attributed to the actor,
 //     its details the next fire before and after (from, to), and runs the
 //     context's audit hook.
@@ -576,9 +577,12 @@ func resumedNextRun(row jobPeriodicRow, now time.Time) (time.Time, error) {
 		_, next := intervalBuckets(row.NextRunAt, *row.IntervalSeconds, now, 1)
 		return next, nil
 	case row.CronExpr != nil && *row.CronExpr != "":
-		schedule, err := cron.ParseStandard(*row.CronExpr)
+		schedule, err := parseCron(*row.CronExpr)
 		if err != nil {
 			return time.Time{}, fmt.Errorf("parse cron %q: %w", *row.CronExpr, err)
+		}
+		if _, next, ok := everyBuckets(schedule, row.NextRunAt, now, 1); ok && !row.NextRunAt.IsZero() {
+			return next, nil
 		}
 		return nextCronMatch(schedule, *row.CronExpr, now)
 	default:

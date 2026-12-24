@@ -1270,14 +1270,11 @@ func intervalBuckets(start time.Time, intervalSeconds int, now time.Time, limit 
 // walk ends when ctx does, and an expression that matches no time is an error,
 // not a loop.
 func cronBuckets(ctx context.Context, expr string, start, now time.Time, limit int) ([]time.Time, time.Time, error) {
-	schedule, err := cron.ParseStandard(expr)
+	schedule, err := parseCron(expr)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("jobs: parse cron %q: %w", expr, err)
 	}
-	// "@every 1h" is an interval, whose fires count from start rather than match a
-	// clock, and are had by arithmetic. As the parser's, they fall on a whole second.
-	if every, ok := schedule.(cron.ConstantDelaySchedule); ok && !start.After(now) {
-		buckets, next := intervalBuckets(start.Truncate(time.Second), int(every.Delay/time.Second), now, limit)
+	if buckets, next, ok := everyBuckets(schedule, start, now, limit); ok {
 		return buckets, next, nil
 	}
 	for window := time.Hour; ; window *= 2 {

@@ -5,14 +5,15 @@
 
 # Periodic jobs
 
-How to declare the jobs that run on a schedule, pause or trigger one, read its past and next fires, and decide
-what happens when a fire overlaps the last one or was missed.
+How to declare the jobs that run on a schedule, choose the time zone they follow, pause or trigger one, read its
+past and next fires, and decide what happens when a fire overlaps the last one or was missed.
 
 <br>
 
 ## Contents
 
 - [Declared periodics](#declared-periodics)
+- [Time zones and clock changes](#time-zones-and-clock-changes)
 - [Overlap and catch-up](#overlap-and-catch-up)
 
 <br>
@@ -46,16 +47,8 @@ node, err := flywheel.NewNode(flywheel.NodeConfig{
 | `ReconcileInterval` | `1m` | How often a declared definition whose row is missing is re-created. A pass with nothing missing is one indexed read that writes nothing. Negative turns the pass off. |
 
 A definition sets exactly one of `Cron`, a standard five-field expression, and `Every`, a fixed interval of a
-second or more. **One that names no `Queue` enqueues on `periodic`,** so a runner must serve that queue.
-
-**A cron runs in the zone it is evaluated in, unless it names one.** A `Cron` with no zone fires in the
-zone of the Scheduler's clock (the default clock reads `time.Now()`, the process's local zone; one attached
-to the context reads in its own, on PostgreSQL and SQLite alike), when the
-definition is created or changed and on every fire after that. Whether `0 2 * * *` means 02:00 UTC or 02:00
-local time, and whether it follows daylight saving, therefore depends on the host. Prefix the expression
-with `CRON_TZ=<zone>` to pin it: `CRON_TZ=UTC 0 2 * * *`, or `CRON_TZ=America/New_York 0 2 * * *` for
-02:00 New York time across daylight-saving changes. An unknown zone is refused like any malformed
-expression, and so is one that matches no time (`0 0 30 2 *`).
+second or more. **One that names no `Queue` enqueues on `periodic`,** so a runner must serve that queue. A cron
+runs in the scheduler's zone unless it names one ([Time zones and clock changes](#time-zones-and-clock-changes)).
 
 **On start, the declaration wins, except over a pause.** Every start applies the whole declaration with
 `UpsertPeriodic`'s semantics: a missing definition is inserted, a changed one updated, and an unchanged one
@@ -76,11 +69,11 @@ paused, and in one `paused` or `resumed` entry in the control history, in the sa
 still applies a paused definition's kind, queue, args, and cadence, and logs `jobs: declared periodic is
 paused` (fields `slug`, `paused_at`, `paused_by_type`) once, at info. A definition fires only when it is
 active and not paused, so a pause holds whatever the declaration says, and `Active: false` in code turns a
-definition off whatever the pause says. A resume moves `next_run_at` to the first fire after now on the
-definition's own schedule: the fires the pause skipped are not backfilled, and an inactive definition
-stays inactive. Pausing a paused definition, or resuming one that is not paused, changes nothing and
-records nothing; an unknown slug is `ErrPeriodicNotFound`. The pause lives on the row, so `DeletePeriodic`
-removes it with the row.
+definition off whatever the pause says. A resume keeps a `next_run_at` still ahead, and moves a past one to
+the first fire after now on the definition's own schedule: the fires the pause skipped are not backfilled,
+and an inactive definition stays inactive. Pausing a paused definition, or resuming one that is not paused,
+changes nothing and records nothing; an unknown slug is `ErrPeriodicNotFound`. The pause lives on the row, so
+`DeletePeriodic` removes it with the row.
 
 **To run a definition now, trigger it.** `TriggerPeriodic(ctx, client, slug)` (`flywheel schedule
 trigger`) enqueues one job of the definition's kind, args, and queue, due now, and returns its id — on a
@@ -119,6 +112,52 @@ insert does nothing when the slug exists, and only the scheduler whose insert la
 **Retiring a declared definition** takes two steps, in this order: remove it from `Periodics` on every
 host that declares it, then delete its row. A row deleted while a running scheduler still declares it
 comes back — including from a host a rolling deploy has not reached yet.
+
+<br>
+
+## Time zones and clock changes
+
+**A cron runs in the zone it is evaluated in, unless it names one.** With no zone, that is the scheduler's
+local zone, or the zone of a clock attached to its context. An `UpsertPeriodic`, a resume or a skip computes
+the next fire in its caller's zone instead: with the CLI, your shell's. Whether `0 2 * * *` means 02:00 UTC or
+02:00 local time, and whether it follows daylight saving, therefore depends on the host. Prefix the expression
+with `CRON_TZ=<zone>` to pin it: `CRON_TZ=UTC 0 2 * * *`, or `CRON_TZ=America/New_York 0 2 * * *` for
+02:00 New York time across daylight-saving changes. An unknown zone is refused like any malformed
+expression, and so is one that matches no time (`0 0 30 2 *`).
+
+**When the clocks change, a daily cron still runs once a day.** In a zone with daylight saving, one night a
+year skips an hour and another repeats one. Three rules say what a schedule does then, in the zone its cron names or,
+when it names none, in the scheduler's:
+
+- **A cron that runs in every hour of the day follows real time.** It fires whenever the wall clock matches, so an
+  hourly or a 15-minute schedule runs straight through.
+- **Any other cron names wall-clock times, and each one runs once.** A time that is skipped runs at the first moment
+  after the gap. A time that happens twice runs the first time only.
+- **An interval counts real time** and never notices: an `Every`, or a cron of `@every 90m`. An `Every` of 24 hours
+  that ran at 02:00 runs at 03:00 from the night the clocks go forward until they go back.
+
+Only the set of hours decides, not how it is written: `*` and `0-23` are every hour, and `*/2` is not.
+
+In New York the clocks go forward from 02:00 to 03:00, and back from 02:00 to 01:00:
+
+| Cron | The night they go forward | The night they go back |
+|---|---|---|
+| `0 2 * * *` | runs at 03:00: there is no 02:00 | runs at 02:00 |
+| `30 1 * * *` | runs at 01:30 | runs at the first 01:30, not the second |
+| `0 * * * *` | runs every hour: at 01:00, then 03:00 | runs every hour: at 01:00 twice, then 02:00 |
+| `*/15 2 * * *` | runs once, at 03:00 | runs at 02:00, 02:15, 02:30 and 02:45 |
+| `0 */2 * * *` | runs at 00:00, at 03:00 for 02:00, and at 04:00 | runs at 00:00, and at 02:00, three hours later |
+
+Three limits follow from the rules:
+
+- **Skipped times become one run,** because they all move to the same moment. If the cron names that moment as well,
+  it is still one run: `0 2,3 * * *` runs once that night, at 03:00.
+- **A frequent schedule limited to some hours pauses while an hour repeats.** `*/5 0-6 * * *` runs at 01:55 and next
+  at 02:00, 65 minutes later. To run straight through, use every hour of the day, an `Every`, or the hours converted
+  to UTC: `CRON_TZ=UTC */5 4-11 * * *` covers 00:00 to 06:59 in New York all year, plus the hour before in winter
+  or after in summer.
+- **Where the clocks move by 30 minutes,** as on Lord Howe Island, an hourly schedule keeps its minute, so one wait
+  that night is 30 or 90 minutes.
 
 <br>
 

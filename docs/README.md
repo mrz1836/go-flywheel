@@ -76,7 +76,7 @@ database with the runtime's tables installed, and `WaitForJobState` waits for a 
 | [Leases and cancellation](guides/leases-and-cancellation.md) | Crash recovery, the heartbeat, the fence, and stopping a running job. Read it when jobs run for longer than a few seconds. |
 | [Run output, progress, and logs](guides/run-output-and-logs.md) | What each attempt records, and its limits. Read it before you build a run table of your own. |
 | [Batches and barriers](guides/batches-and-barriers.md) | Following and controlling a fan-out, its continuation, and fairness between batches. Read it when one job spawns many. |
-| [Periodic jobs](guides/periodic-jobs.md) | Declaring schedules, pausing and triggering them, overlap, and missed fires. Read it when work runs on a clock. |
+| [Periodic jobs](guides/periodic-jobs.md) | Declaring schedules, time zones and clock changes, pausing and triggering, overlap, and missed fires. Read it when work runs on a clock. |
 | [Executors and middleware](guides/executors-and-middleware.md) | Splitting work between two kinds of process, and running code around every attempt. Read it when one pool is not enough. |
 
 <br>
@@ -114,7 +114,7 @@ database with the runtime's tables installed, and `WaitForJobState` waits for a 
 
 | Page | What it covers, and when to read it |
 |---|---|
-| [Upgrading](UPGRADING.md) | The Go, config, worker and database changes a release asks for, with before and after code. Read it before you upgrade. |
+| [Upgrading](UPGRADING.md) | What each release asks of your code, config, workers, schedules and database, newest first. Read it before you upgrade. |
 | [Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database) | The database steps for each install path. Read it with the page above. |
 | [Compatibility](COMPATIBILITY.md) | What a release may change, and how changes are announced. Read it to know what an upgrade can break. |
 

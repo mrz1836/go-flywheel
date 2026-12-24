@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/robfig/cron/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -601,7 +600,7 @@ func skipMissedFiresSuite(t *testing.T, db Executor) {
 	require.NoError(t, PausePeriodic(WithActor(at(time.Minute), scheduleOperator), db, "paused"))
 	next, err = SkipMissedFires(at(22*time.Minute), db, "paused")
 	require.NoError(t, err)
-	sched, err := cron.ParseStandard(expr)
+	sched, err := parseCron(expr)
 	require.NoError(t, err)
 	assertSameInstant(t, sched.Next(t0.Add(22*time.Minute)), next, "a cron takes its next match after now")
 	row = mustPeriodic(t, db, "paused")
