@@ -135,34 +135,7 @@ func TestDeleteFinishedJobsPurgesSoftDeletedTerminalJobsPostgres(t *testing.T) {
 // database rather than by review, which is the argument for doing that at all.
 func TestDeleteFinishedJobsOnAUUIDKeyedSchemaPostgres(t *testing.T) {
 	t.Parallel()
-	db := NewPostgresIsolatedDB(t)
-
-	// Rebuild the job tables with uuid keys, the way a host's migration would.
-	mustExec(t, db, `DROP TABLE IF EXISTS job_runs, jobs CASCADE`)
-	mustExec(t, db, `
-		CREATE TABLE jobs (
-			id uuid PRIMARY KEY,
-			created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL,
-			deleted_at timestamptz,
-			metadata jsonb NOT NULL DEFAULT '{}', kind text NOT NULL,
-			queue text NOT NULL DEFAULT 'default', args jsonb NOT NULL,
-			priority int NOT NULL DEFAULT 100, state text NOT NULL DEFAULT 'available',
-			attempt int NOT NULL DEFAULT 0, max_attempts int NOT NULL DEFAULT 25,
-			timeout_ms int, scheduled_at timestamptz NOT NULL,
-			leased_until timestamptz, lease_token text,
-			unique_key text, unique_active_key text, parent_job_id uuid,
-			executor_class text NOT NULL DEFAULT '', finalized_at timestamptz,
-			tags jsonb NOT NULL DEFAULT '[]'
-		)`)
-	mustExec(t, db, `
-		CREATE TABLE job_runs (
-			id uuid PRIMARY KEY, job_id uuid NOT NULL, attempt int NOT NULL,
-			executor_class text NOT NULL DEFAULT '', executor_id text NOT NULL,
-			started_at timestamptz NOT NULL, finished_at timestamptz,
-			outcome text NOT NULL, error_class text, error_message text,
-			error_payload jsonb, output jsonb, duration_ms int, cost_micros bigint,
-			enqueued_children int NOT NULL DEFAULT 0, created_at timestamptz NOT NULL
-		)`)
+	db := newPostgresUUIDDB(t)
 
 	finalized := time.Now().UTC().Add(-90 * 24 * time.Hour)
 	const backlog = 2_500
