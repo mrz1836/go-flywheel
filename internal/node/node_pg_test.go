@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -74,6 +75,53 @@ func pgGateRunner(db core.Executor, reg *core.Registry, name string, concurrency
 	}
 }
 
+// claimWatch is a Driver that knows when its runner has stopped claiming. Stop
+// keeps a runner from starting another claim, and lets one already on its way to
+// the database finish: that one may still take a job enqueued after Stop.
+type claimWatch struct {
+	core.Driver
+
+	mu      sync.Mutex
+	started int // claims begun
+	open    int // claims not yet answered
+}
+
+// Unwrap returns the driver inside, as a wrapped Driver must.
+func (d *claimWatch) Unwrap() core.Driver { return d.Driver }
+
+// Dequeue counts the claim while the driver inside makes it.
+func (d *claimWatch) Dequeue(
+	ctx context.Context, queues []string, class core.ExecutorClass, claimAny bool, limit int, lease time.Duration,
+) ([]core.RawJob, error) {
+	d.mu.Lock()
+	d.started++
+	d.open++
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.open--
+		d.mu.Unlock()
+	}()
+	return d.Driver.Dequeue(ctx, queues, class, claimAny, limit, lease)
+}
+
+// awaitQuiet waits until the stopped runner's last claim has been answered and
+// no other has begun for twenty of the runner's poll intervals.
+func (d *claimWatch) awaitQuiet(t *testing.T) {
+	t.Helper()
+	const quiet = 100 * time.Millisecond
+	last, since := -1, time.Now()
+	require.Eventually(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.started != last || d.open > 0 {
+			last, since = d.started, time.Now()
+			return false
+		}
+		return time.Since(since) >= quiet
+	}, nodeHung, 5*time.Millisecond, "the stopped runner goes on claiming")
+}
+
 // pgBaseRunner is the configured runner the Postgres node tests start with.
 func pgBaseRunner(db core.Executor) core.RunnerConfig {
 	return core.RunnerConfig{
@@ -132,7 +180,10 @@ func TestNodeRemovedRunnerDrainsBeforeItLeavesPostgres(t *testing.T) {
 	_ = onlyNode(t, db)
 
 	w := newGateWorker()
-	h, err := n.AddRunner(pgGateRunner(db, gateRegistry(w), "gate", 3))
+	gate := pgGateRunner(db, gateRegistry(w), "gate", 3)
+	claims := &claimWatch{Driver: gate.Driver}
+	gate.Driver = claims
+	h, err := n.AddRunner(gate)
 	require.NoError(t, err)
 	held := []string{insertGate(t, db), insertGate(t, db)}
 	awaitEntered(t, w, 2)
@@ -144,6 +195,7 @@ func TestNodeRemovedRunnerDrainsBeforeItLeavesPostgres(t *testing.T) {
 	assert.Equal(t, 2, timeout.InFlight, "both jobs are still in flight")
 	assert.Equal(t, []string{"base", "gate"}, runnerNames(listedNode(t, db)), "the runner stays listed meanwhile")
 
+	claims.awaitQuiet(t)
 	late := insertGate(t, db)
 	removed := make(chan error, 1)
 	go func() { removed <- n.RemoveRunner(t.Context(), h) }()
@@ -184,7 +236,10 @@ func TestNodeRequestedDrainIncludesAddedRunnersPostgres(t *testing.T) {
 	node := onlyNode(t, db)
 
 	w := newGateWorker()
-	_, err = n.AddRunner(pgGateRunner(db, gateRegistry(w), "gate", 2))
+	gate := pgGateRunner(db, gateRegistry(w), "gate", 2)
+	claims := &claimWatch{Driver: gate.Driver}
+	gate.Driver = claims
+	_, err = n.AddRunner(gate)
 	require.NoError(t, err)
 	held := insertGate(t, db)
 	awaitEntered(t, w, 1)
@@ -195,6 +250,7 @@ func TestNodeRequestedDrainIncludesAddedRunnersPostgres(t *testing.T) {
 	_, err = n.AddRunner(pgGateRunner(db, gateRegistry(newGateWorker()), "after", 1))
 	require.ErrorIs(t, err, ErrNodeDraining)
 
+	claims.awaitQuiet(t)
 	late := insertGate(t, db)
 	close(w.release)
 	require.Eventually(t, func() bool { return onlyNode(t, db).Drained }, 5*time.Second, 5*time.Millisecond)
