@@ -6,7 +6,6 @@ import (
 	"io"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -85,27 +84,30 @@ func runErrors(ctx context.Context, w io.Writer, db flywheel.Executor, p flywhee
 // failures, oldest first.
 func renderErrorsText(w io.Writer, p flywheel.ErrorGroupsParams, res flywheel.ErrorGroupsResult) error {
 	_, _ = fmt.Fprintf(w, "flywheel errors: %s → %s\n", p.From.Format(time.RFC3339), p.To.Format(time.RFC3339))
-	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	header := "FINGERPRINT\tKIND\tCLASS\tFAILURES\tRETRIED\tDISCARDED\tFIRST SEEN\tLAST SEEN\tMESSAGE"
-	if p.WithHourly {
-		header += "\tHOURLY"
+	header := []string{
+		"FINGERPRINT", "KIND", "CLASS", "FAILURES", "RETRIED", "DISCARDED", "FIRST SEEN", "LAST SEEN", "MESSAGE",
 	}
-	_, _ = fmt.Fprintln(tw, header)
+	if p.WithHourly {
+		header = append(header, "HOURLY")
+	}
+	t := newTable(w, header...)
 	for i := range res.Groups {
 		g := res.Groups[i]
-		row := fmt.Sprintf("%s\t%s\t%s\t%d\t%d\t%d\t%s\t%s\t%s", g.Fingerprint, g.Kind, orDash(g.ErrorClass),
-			g.Failures, g.Retried, g.Discarded, g.FirstSeen.UTC().Format(time.RFC3339),
-			g.LastSeen.UTC().Format(time.RFC3339), cutRunes(g.Message, errorsMessageWidth))
+		row := []any{
+			g.Fingerprint, g.Kind, orDash(g.ErrorClass), g.Failures, g.Retried, g.Discarded,
+			g.FirstSeen.UTC().Format(time.RFC3339), g.LastSeen.UTC().Format(time.RFC3339),
+			cutRunes(g.Message, errorsMessageWidth),
+		}
 		if p.WithHourly {
 			counts := make([]string, len(g.Hourly))
 			for j, n := range g.Hourly {
 				counts[j] = strconv.FormatInt(n, 10)
 			}
-			row += "\t" + strings.Join(counts, ",")
+			row = append(row, strings.Join(counts, ","))
 		}
-		_, _ = fmt.Fprintln(tw, row)
+		t.row(row...)
 	}
-	if err := tw.Flush(); err != nil {
+	if err := t.flush(); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintln(w, describeCoverage(res.Coverage))

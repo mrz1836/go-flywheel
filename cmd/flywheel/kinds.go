@@ -1,8 +1,6 @@
 package main
 
 import (
-	"fmt"
-	"text/tabwriter"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -34,17 +32,15 @@ func newKindsCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), records)
 			}
-			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			_, _ = fmt.Fprintln(tw, "KIND\tQUEUE\tPRIORITY\tATTEMPTS\tTIMEOUT\tPUBLISHED")
+			t := newTable(cmd.OutOrStdout(), "KIND", "QUEUE", "PRIORITY", "ATTEMPTS", "TIMEOUT", "PUBLISHED")
 			for _, r := range records {
 				timeout := "-"
 				if r.TimeoutMs > 0 {
 					timeout = (time.Duration(r.TimeoutMs) * time.Millisecond).String()
 				}
-				_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\n",
-					r.Kind, r.Queue, r.Priority, r.MaxAttempts, timeout, r.PublishedAt.Format("2006-01-02 15:04:05"))
+				t.row(r.Kind, r.Queue, r.Priority, r.MaxAttempts, timeout, r.PublishedAt.Format("2006-01-02 15:04:05"))
 			}
-			return tw.Flush()
+			return t.flush()
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON instead of a table")

@@ -199,7 +199,7 @@ A duration is a Go duration such as `30s` or `1h30m`, or a number of days or wee
 | `runtime.health_sample_interval` | unset: off | The cadence of the queue-health log line |
 | `runtime.env_allowlist` | `PATH`, `HOME`, `SHELL`, `LANG`, `TMPDIR` | The environment variables commands inherit |
 | `log.level` | `info` | `debug`, `info`, `warn`, or `error` |
-| `log.format` | `text` | `text` or `json` |
+| `log.format` | `pretty` on a terminal, `text` everywhere else | `text`, `json`, or `pretty` ([In a terminal](#in-a-terminal)) |
 | `schedules` | none | The schedules `serve` applies ([Replacing cron](#replacing-cron)) |
 
 ## Replacing cron
@@ -376,6 +376,34 @@ runtime:
 
 Every role migrates on start. A fleet of `all` processes is correct; roles keep
 the scheduling off the processes that run jobs.
+
+## In a terminal
+
+In a terminal, a command colors its table headers, job states and run outcomes, and `serve` starts with a short
+banner and logs in the `pretty` format. The state is always written out too, so nothing depends on the color.
+
+A pipe or a file gets plain text with none of this, and `--json` is the same everywhere. In a script, read `--json`:
+the text layout may change between releases.
+
+- **Color** is off when `NO_COLOR` is set and not empty, or `TERM` is `dumb`.
+- **Control characters** in a table's text, such as a newline or an escape sequence in a job's log line, show in a
+  terminal as `\n` or `\x1b`. Text outside a table, such as the error and output `jobs inspect` prints, shows as it
+  is stored.
+- **`pretty` logs** are for reading. Each record is one line: the local time without the date, the level, the message,
+  then the attributes as `text` writes them:
+
+  ```text
+  15:04:05.000 INFO  jobs: queue health  ready=3 inflight=1
+  ```
+
+  When `log.format` is unset, `serve` picks `pretty` only if stderr is a terminal. A service, a pipe or a file gets
+  `text`, with the full timestamp. A format you set applies everywhere, `pretty` included, which has no color outside
+  a terminal:
+
+  ```yaml
+  log:
+    format: text                 # text, json, or pretty; unset = pretty on a terminal, text elsewhere
+  ```
 
 ## Metrics & status
 

@@ -28,7 +28,7 @@ runtime:
 
 log:
   level: info # debug | info | warn | error
-  format: text # text | json
+  # format: text  # text | json | pretty (for reading); unset = pretty on a terminal, text everywhere else
 
 # Declarative cron replacement. Each entry becomes a durable, retried, audited
 # periodic job with a run history, catch-up after downtime, and overlap control.

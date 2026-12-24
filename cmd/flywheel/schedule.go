@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"text/tabwriter"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -51,17 +50,16 @@ func newScheduleLsCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), views)
 			}
-			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			_, _ = fmt.Fprintln(tw, "SLUG\tKIND\tSCHEDULE\tACTIVE\tPAUSED\tSOURCE\tNEXT RUN")
+			t := newTable(cmd.OutOrStdout(), "SLUG", "KIND", "SCHEDULE", "ACTIVE", "PAUSED", "SOURCE", "NEXT RUN")
 			for _, v := range views {
 				schedule := v.Cron
 				if schedule == "" {
 					schedule = fmt.Sprintf("every %ds", v.IntervalSeconds)
 				}
-				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%t\t%s\t%s\t%s\n", v.Slug, v.Kind, schedule, v.Active,
+				t.row(v.Slug, v.Kind, schedule, v.Active,
 					pausedLabel(v), orDash(string(v.Source)), v.NextRunAt.Local().Format("2006-01-02 15:04:05"))
 			}
-			return tw.Flush()
+			return t.flush()
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON instead of a table")
@@ -346,8 +344,7 @@ func newScheduleHistoryCmd(configPath *string) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), history)
 			}
-			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			_, _ = fmt.Fprintln(tw, "JOB ID\tFIRED AT\tMANUAL\tSTATE\tOUTCOME\tFINISHED")
+			t := newTable(cmd.OutOrStdout(), "JOB ID", "FIRED AT", "MANUAL", "STATE", "OUTCOME", "FINISHED")
 			for _, f := range history {
 				manual, finished := "-", "-"
 				if f.Manual {
@@ -356,10 +353,9 @@ func newScheduleHistoryCmd(configPath *string) *cobra.Command {
 				if f.FinishedAt != nil {
 					finished = f.FinishedAt.UTC().Format(time.RFC3339)
 				}
-				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", f.JobID, f.FiredAt.UTC().Format(time.RFC3339),
-					manual, orDash(string(f.State)), orDash(f.Outcome), finished)
+				t.row(f.JobID, f.FiredAt.UTC().Format(time.RFC3339), manual, stateCell(f.State), outcomeCell(f.Outcome), finished)
 			}
-			return tw.Flush()
+			return t.flush()
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON instead of a table")
