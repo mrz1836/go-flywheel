@@ -1,20 +1,34 @@
 # Enqueue cookbook
 
-Deduplication, at-most-one-active, and side-effect correlation are things the runtime already answers
-with a unique index and a pre-allocated id, and what a job carries from the producer that enqueued it is
-one hook on the Client. This is the how-to, recipe by recipe, each with the anti-pattern it replaces —
-because recognizing your own code in the anti-pattern is what makes the recipe land. For the guarantees
-underneath these recipes, see [`CONTRACT.md`](CONTRACT.md).
+Recipes for enqueueing a job once, joining one in flight, making side effects safe to repeat, and recording
+who enqueued a job. Most name the anti-pattern they replace. For the guarantees underneath them, see
+[`CONTRACT.md`](CONTRACT.md).
+
+<br>
+
+## Contents
+
+- [1. Enqueue this exact unit of work at most once](#1-enqueue-this-exact-unit-of-work-at-most-once--uniquekey)
+- [2. At most one active job per subject](#2-at-most-one-active-job-per-subject--uniqueactivekey)
+- [3. Enqueue or join the in-flight job, then wait](#3-enqueue-or-join-the-in-flight-job-then-wait--alreadyenqueuederror--waitforjob)
+- [4. One job per time bucket](#4-one-job-per-time-bucket--the-bucketed-key)
+- [5. Correlate a side effect to the attempt that produced it](#5-correlate-a-side-effect-to-the-attempt-that-produced-it--jobrunid)
+- [5a. Make an external call happen once](#5a-make-an-external-call-happen-once--jobeffectkey)
+- [5b. Commit a database write and the job's completion together](#5b-commit-a-database-write-and-the-jobs-completion-together--completetx)
+- [6. Choosing between them](#6-choosing-between-them--the-decision-table)
+- [7. Record who enqueued a job](#7-record-who-enqueued-a-job--an-insert-hook-tags-and-metadata)
+- [8. Stop retrying, snooze or cancel from deep inside a helper](#8-stop-retrying-snooze-or-cancel-from-deep-inside-a-helper)
+- [9. Enqueue inside your own transaction](#9-enqueue-inside-your-own-transaction--pgx-databasesql-or-an-orm)
 
 <br>
 
 ## 1. Enqueue this exact unit of work at most once — `UniqueKey`
 
 Deduplicate a webhook delivery, a one-time migration, an idempotent command: the same logical unit must
-produce at most one job. `UniqueKey` collides with any job that bears the key — terminal or not — for as
-long as that job's row exists, and returns `ErrAlreadyEnqueued`. With retention on, that is until
-retention deletes the job (see the last paragraph of this recipe).
+produce at most one job. `UniqueKey` collides with any job that bears the key, finished or not, and returns
+`ErrAlreadyEnqueued`, until that job is deleted by you or by retention (see the end of this recipe).
 
+<!-- snippet:unique-key -->
 ```go
 _, err := flywheel.Insert(ctx, client, ProcessWebhook{DeliveryID: id}, flywheel.InsertOpts{
     UniqueKey: "webhook:" + id,
@@ -30,21 +44,23 @@ if err != nil {
 The error also names the original job: `errors.As` into a `*flywheel.AlreadyEnqueuedError` and its
 `ExistingID` is the job holding the key, ready to report or inspect.
 
-**The consequence to plan for: this job cannot be re-enqueued while its row exists.** The key collides
-with the original row, so a second `Insert` with the same key returns `ErrAlreadyEnqueued`, even after the
-first job succeeded. To run that unit of work *again*, keep its row and replay it rather than
-re-enqueuing:
+**The job cannot be enqueued again while it holds the key,** even after it succeeded. To run that unit of work
+again, retry or replay the job rather than enqueueing another:
 
+<!-- snippet:rerun -->
 ```go
 // Re-run one job by id. Force re-runs a terminal job (plain RetryJob refuses one
 // with ErrJobTerminal), and ResetAttempts restores its attempt budget...
 err := flywheel.RetryJobWithOptions(ctx, db, jobID, flywheel.RetryOpts{Force: true, ResetAttempts: true})
-// ...or a whole failed cohort by lineage or failure window.
+if err != nil {
+    return err
+}
+// ...or every failed child of one parent.
 _, err = flywheel.ReplayByParent(ctx, db, parentJobID, flywheel.ReplayOpts{})
 ```
 
-If a later run is *expected* rather than exceptional, you want recipe 2 instead — `UniqueActiveKey` frees
-on a terminal state.
+If a later run is expected rather than exceptional, use recipe 2: `UniqueActiveKey` frees when the job
+finishes.
 
 **Deleting the job frees the key.** `DeleteJob`, a bulk delete, and `PurgeJob` free it at once, and
 `RestoreJob` brings the job back without it.
@@ -60,12 +76,13 @@ in a table of your own under a unique constraint, written in the same transactio
 
 ## 2. At most one active job per subject — `UniqueActiveKey`
 
-"Is there already a job running for this subject?" — one open order per account, one active
-investigation per person, one in-flight sync per repository. `UniqueActiveKey` collides only with a
+One open order per account, one active investigation per person, one sync in flight per repository.
+`UniqueActiveKey` collides only with a
 *still-live* job carrying the same key (available, running, retryable, scheduled, or paused) and frees
 once that job reaches a terminal state, so the next request after the current one finishes enqueues
 normally.
 
+<!-- snippet:unique-active-key -->
 ```go
 _, err := flywheel.Insert(ctx, client, SyncRepo{RepoID: repoID}, flywheel.InsertOpts{
     UniqueActiveKey: "sync:" + repoID,
@@ -73,18 +90,19 @@ _, err := flywheel.Insert(ctx, client, SyncRepo{RepoID: repoID}, flywheel.Insert
 if errors.Is(err, flywheel.ErrAlreadyEnqueued) {
     return nil // a sync for this repo is already in flight
 }
+if err != nil {
+    return err
+}
 ```
 
-That is the whole check. The unique index answers "is there already an active job for this subject?" in
-the insert itself, and the error answers "which one?": `errors.As` into a
-`*flywheel.AlreadyEnqueuedError` and its `ExistingID` is the in-flight job — which a caller that needs
-the result can join and wait on, as recipe 3 shows.
+The unique index makes the check in the insert itself, and the error names the job in flight: `errors.As` into a
+`*flywheel.AlreadyEnqueuedError` and read its `ExistingID`. A caller that needs the result can wait on that job,
+as recipe 3 shows.
 
-**The anti-pattern it replaces — don't do this:**
+**The anti-pattern it replaces:** a scan of the kind's live jobs before the insert.
 
 ```go
-// ANTI-PATTERN: an N-row scan plus N JSON decodes to answer a question a
-// unique index answers in one insert.
+// ANTI-PATTERN: reads and decodes every live job of the kind.
 rows, err := db.Query(ctx, `SELECT args FROM jobs WHERE kind = $1 AND deleted_at IS NULL
     AND state IN ('available', 'running', 'retryable', 'scheduled', 'paused')`, "sync_repo")
 if err != nil {
@@ -101,22 +119,20 @@ for rows.Next() {
         return err
     }
     if args.RepoID == repoID {
-        return nil // already active — found the hard way
+        return nil // already active
     }
 }
 // ...only now enqueue, with a race window between the scan and the insert.
 ```
 
-The scan loads every non-terminal job of the kind and decodes each one to find a match. It is `O(active
-jobs)`, it re-runs on every enqueue, and — worse than slow — it has a race: two callers can both scan,
-both find nothing, and both enqueue. `UniqueActiveKey` has none of those problems; the collision is
-resolved atomically by the database.
+The scan costs more with every live job, runs on every enqueue, and has a race: two callers can both scan, both
+find nothing, and both enqueue. With `UniqueActiveKey` the database resolves the collision atomically.
 
 **Keys that start with `flywheel:periodic:` are reserved.** A periodic schedule with `OverlapSkip` gives
 each fire the key `flywheel:periodic:` plus its slug, so the schedule never has two live fires
-([Overlap and catch-up](../README.md#overlap-and-catch-up)). Nothing refuses such a key on your own insert, but a job that carries one holds
-that schedule's fires back while it is live, exactly as a live fire does. Pick any other prefix for your
-own subjects.
+([Overlap and catch-up](guides/periodic-jobs.md#overlap-and-catch-up)). Nothing refuses such a key on your own
+insert, but a job that carries one holds that schedule's fires back while it is live, as a live fire does. Pick
+any other prefix for your own subjects.
 
 **Re-running finished jobs keeps the one-live-job guarantee.** A forced `RetryJobWithOptions` on a
 terminal job whose key a newer live job holds returns an `*AlreadyEnqueuedError` naming that job. A
@@ -129,10 +145,9 @@ completes.
 
 ## 3. Enqueue or join the in-flight job, then wait — `AlreadyEnqueuedError` + `WaitForJob`
 
-"Rebuild the cache unless a rebuild is already running, then tell me when it is done." Recipe 2 stops a
-second job from starting; this recipe also hands the second caller the first job, so it can wait on
-the run already in flight instead of dropping its request or starting a duplicate. The collision names
-the job holding the key, and `WaitForJob` blocks until a job reaches a terminal state.
+Rebuild a cache unless a rebuild is already running, and return when it is done. Recipe 2 stops a second job from
+starting. Here the second caller also waits on the first job: the collision names the job holding the key, and
+`WaitForJob` blocks until it reaches a terminal state.
 
 ```go
 // enqueueOrJoin starts a rebuild for repoID, or joins the one already in
@@ -156,29 +171,34 @@ func enqueueOrJoin(ctx context.Context, client *flywheel.Client, repoID string) 
     }
     return "", errors.New("rebuild key kept changing hands")
 }
+```
 
+Then wait on the job it returned:
+
+<!-- snippet:wait-for-job -->
+```go
 id, err := enqueueOrJoin(ctx, client, repoID)
 if err != nil {
-    return err
+    return summary, err
 }
 waitCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 defer cancel()
-job, err := flywheel.WaitForJob(waitCtx, db, id) // err names the state it was still in at the deadline
+job, err := flywheel.WaitForJob(waitCtx, db, id) // at the deadline, err names the state the job was still in
 if err != nil {
-    return err
+    return summary, err
 }
 if job.State != string(flywheel.StateSucceeded) {
-    return fmt.Errorf("rebuild %s ended %s", id, job.State)
+    return summary, fmt.Errorf("rebuild %s ended %s", id, job.State)
 }
 run, _, err := flywheel.LatestRun(ctx, db, id) // the attempt that succeeded
 if err != nil {
-    return err
+    return summary, err
 }
-var summary RebuildSummary
-return json.Unmarshal(run.Output, &summary) // what the worker returned in Result.Output
+err = json.Unmarshal(run.Output, &summary) // what the worker returned in Result.Output
+return summary, err
 ```
 
-Every caller that arrives while the job is live — whichever one started it — waits on the same id and
+Every caller that arrives while the job is live waits on the same id and
 reads the same output, so the work runs once for all of them. A caller that arrives after the job
 finished starts the next run: the key freed when the job did.
 
@@ -189,29 +209,28 @@ finished starts the next run: the key freed when the job did.
 - **Wait after an outbox commit.** A job inserted on `InsertOpts.Exec` is invisible to `db` until your
   transaction commits, and waiting on it before then returns `ErrJobNotFound`.
 - **Wait on the primary.** Pass `WaitForJob` the database the job was written through, not a read
-  replica: a lagging replica has not seen a job enqueued — or named by a collision — a moment ago, so
-  the wait returns `ErrJobNotFound` for work that exists, and the join falls apart.
-- **A job that is gone returns `ErrJobNotFound` at once.** That includes one retention deleted mid-wait,
-  and one deleted mid-wait. `DeleteJob` frees the job's keys, but a job you soft-deleted with an `UPDATE` of
+  replica: a lagging replica may not have a job that was enqueued, or named by a collision, a moment ago, and
+  the wait then returns `ErrJobNotFound` for work that exists.
+- **A job that is gone returns `ErrJobNotFound` at once,** including one deleted during the wait. `DeleteJob` frees the job's keys, but a job you soft-deleted with an `UPDATE` of
   your own still holds its key, so a collision can name it, and no read finds it.
-- **Polling is cheap and backs off.** One primary-key read at once, then every 500 ms doubling to a 5 s
-  ceiling. `WaitForJobWithOptions` takes `WaitOpts` to change the cadence, or to return early on a live
-  state — `States: []flywheel.JobState{flywheel.StateRunning}` returns once a runner has claimed the job.
+- **Polling is cheap and backs off.** One primary-key read at once, then another after 500 ms, doubling to every
+  5 s. `WaitForJobWithOptions` takes `WaitOpts` to change the cadence, or to return early on a live
+  state: `States: []flywheel.JobState{flywheel.StateRunning}` returns once a runner has claimed the job.
 
-**The anti-pattern it replaces:** a scan of the kind's live jobs plus an args decode to find the job already
-running for this subject (recipe 2's anti-pattern, with its race), then a `FindJob` loop with a fixed sleep
-and no deadline. The collision names the job atomically, and `WaitForJob` is the loop — with backoff, the
-context honored, and a pruned job reported rather than polled forever.
+**The anti-pattern it replaces:** recipe 2's scan to find the job already running, then a `FindJob` loop with a
+fixed sleep and no deadline. `WaitForJob` is that loop with backoff, your context honored, and a missing job
+reported rather than polled forever.
 
 <br>
 
 ## 4. One job per time bucket — the bucketed key
 
 Enqueue at most one job per subject per time window: one digest email per user per day, one rollup per
-account per hour. This is `UniqueKey` (or `UniqueActiveKey`) with the time bucket folded into the key,
-and it is exactly the pattern the scheduler uses to make a periodic tick idempotent — a tick that fires
-twice for the same bucket computes the same key and the second insert is a successful no-op.
+account per hour. This is `UniqueKey` (or `UniqueActiveKey`) with the time bucket in the key. The scheduler
+makes a periodic tick idempotent the same way: a tick that fires twice for one bucket computes the same key,
+and the second insert adds nothing.
 
+<!-- snippet:time-bucket -->
 ```go
 // One job per user per calendar day. Truncate the timestamp to the bucket,
 // then put the bucket in the key.
@@ -222,9 +241,12 @@ _, err := flywheel.Insert(ctx, client, DailyDigest{UserID: userID}, flywheel.Ins
 if errors.Is(err, flywheel.ErrAlreadyEnqueued) {
     return nil // this user's digest for today is already queued
 }
+if err != nil {
+    return err
+}
 ```
 
-The bucket width is yours to choose — `Truncate(time.Hour)` for hourly, a date string for daily. A
+The bucket width is yours to choose: `Truncate(time.Hour)` for hourly, a date string for daily. A
 retry, a restart, or two producers racing all compute the same key for the same window, so at most one
 job per bucket is created no matter how many times the code runs.
 
@@ -233,8 +255,8 @@ job per bucket is created no matter how many times the code runs.
 ## 5. Correlate a side effect to the attempt that produced it — `Job.RunID`
 
 A worker that writes to another table needs to record *which attempt* produced each write, so you can
-trace an effect back to its run. `Job.RunID` is the pre-allocated `job_runs.id` for the attempt — unique
-and already committed (the run stub is written before the worker body), so a row you write may carry it as
+trace an effect back to its run. `Job.RunID` is the attempt's `job_runs.id`. The run's row is committed before
+the worker starts, so a row you write may carry it as
 a foreign key safely. It names one attempt: every retry, reclaim, forced retry and replay gets a new one, so
 it is a correlation id, not an idempotency key. To make an effect happen once, see the next recipe.
 
@@ -256,9 +278,8 @@ func (w *EnrichWorker) Work(ctx context.Context, job *flywheel.Job[EnrichArgs]) 
 }
 ```
 
-**The anti-pattern it replaces:** a parallel job-lifecycle table — your own `enrichment_runs` with your
-own status column, attempt counter, and started/finished timestamps, maintained by hand alongside the
-job. The runtime already keeps `job_runs`: one audit row per attempt, with the outcome, the timing, and
+**The anti-pattern it replaces:** a job-lifecycle table of your own, with a status column, an attempt counter,
+and started and finished times maintained by hand beside the job. The runtime already keeps `job_runs`: one audit row per attempt, with the outcome, the timing, and
 `Result.Output`. Correlate to `Job.RunID` and read `job_runs` instead of rebuilding it.
 
 <br>
@@ -371,21 +392,19 @@ before writing, kept only because the write and the job's completion commit apar
 
 | You want | Key | Collides with | Frees when | Re-enqueuable? |
 |---|---|---|---|---|
-| At most once | `UniqueKey` | any job that bears the key, terminal or not | that job is deleted, purged, or removed by retention | No until then — replay the row instead |
+| At most once | `UniqueKey` | any job that bears the key, terminal or not | that job is deleted, purged, or removed by retention | No, until then: retry or replay the job |
 | At most one active per subject | `UniqueActiveKey` (any prefix but the reserved `flywheel:periodic:`) | a still-live job with the key | the job reaches a terminal state | Yes, once the active one finishes |
 | One live fire of a periodic schedule | `PeriodicSpec.Overlap: OverlapSkip`, which sets `UniqueActiveKey` `flywheel:periodic:<slug>` on each fire | a still-live fire of the schedule | the fire reaches a terminal state | the next bucket fires; the buckets in between are skipped |
 | Join the in-flight job and wait for its result | `UniqueActiveKey` + `AlreadyEnqueuedError` + `WaitForJob` | a still-live job with the key | the job reaches a terminal state | Yes, once the active one finishes |
 | At most one per time window | either, with the bucket in the key | same-bucket job | per the key type above | per the key type above |
-| Correlate an effect to an attempt | *(not a unique key)* — use `Job.RunID` | — | — | — |
-| Make an external call happen once across attempts | *(not a job key)* — use `Job.EffectKey(name)` as the provider's idempotency key or a ledger's unique key | — | — | a new job has new keys |
-| Commit a write to the runtime's database and the job's completion together | *(not a job key)* — `CompleteTx` on the write's transaction | — | — | the job completes iff your transaction commits |
+| Correlate an effect to an attempt | *(not a unique key)*: use `Job.RunID` | — | — | — |
+| Make an external call happen once across attempts | *(not a job key)*: use `Job.EffectKey(name)` as the provider's idempotency key or a ledger's unique key | — | — | a new job has new keys |
+| Commit a write to the runtime's database and the job's completion together | *(not a job key)*: `CompleteTx` on the write's transaction | — | — | the job completes iff your transaction commits |
 | Enqueue atomically with your own write | *(any key)* + `InsertOpts.Exec` (pgx, `database/sql`, or the `*sql.Tx` under an ORM's transaction) | per the key | per the key | the job exists iff your transaction commits; a collision leaves the transaction usable |
 
-The distinction that trips people up: **`UniqueKey` colliding with a terminal job is a feature, not a
-bug.** It is what "at most once" means. If you find yourself wanting the key to free up after the
-job finishes, you wanted `UniqueActiveKey` — choose it before working around `UniqueKey`. The one thing
-that frees a `UniqueKey` is retention deleting its job; recipe 1 says what to do when the guarantee must
-outlast that.
+**`UniqueKey` collides with a finished job on purpose:** that is what "at most once" means. If the key should
+free when the job finishes, use `UniqueActiveKey`. Only deleting the job frees a `UniqueKey`, whether you delete
+it or retention does; recipe 1 says what to do when the guarantee must outlast that.
 
 `InsertOpts`' godoc points here; this table is the expanded form of the one-line summaries on the
 `UniqueKey` and `UniqueActiveKey` fields.
@@ -395,7 +414,7 @@ outlast that.
 ## 7. Record who enqueued a job — an insert hook, tags, and metadata
 
 An operator looking at a job wants to know where it came from: which user, which service, which request.
-Every job already carries the request id it was enqueued under. The rest belongs in its metadata, and one
+A job already carries the request id of the context it was enqueued under, when there is one. The rest belongs in its metadata, and one
 `InsertHook` on the Client puts it there for every job, including the ones no call site of yours creates.
 
 ```go
@@ -441,9 +460,9 @@ replace `request_id`: the request-to-job trail holds whatever a caller or a hook
 one, it never reaches the follow-ups a worker returns or the jobs a schedule fires, and every new producer
 has to learn the convention. The hook is one place, and it sees every insert path the runtime has.
 
-**What it does not reach, by design:** a continuation fired by `CancelJob` or `CancelByParent`, even one a
-worker calls inside `Work`. A control holds no Client, and a worker's context never carries the Runner's,
-so that continuation carries the context's `request_id` alone.
+**What it does not reach, by design:** a continuation fired by a control (`CancelJob`, `CancelByParent`,
+`BulkJobs` or `RestoreJob`), even one a worker calls inside `Work`. A control has no Client, and a worker's context does not carry the Runner's,
+so that continuation carries only the context's `request_id`.
 
 **Keep the hook small and quick.** It may run inside the transaction of a finalize or a sweep batch, so
 it must not block on I/O. It cannot refuse an insert, but its keys count toward `MaxMetadataBytes`
@@ -510,22 +529,45 @@ translating the same error into a `Result` at every worker.
 ## 9. Enqueue inside your own transaction — pgx, `database/sql` or an ORM
 
 The job must exist if and only if your own write commits. Hand the insert your transaction, whatever layer
-it comes from:
+it comes from. With pgx:
 
+<!-- snippet:pgx-transaction -->
 ```go
-// pgx
-tx, _ := pool.Begin(ctx)
-defer tx.Rollback(ctx)
-_, _ = tx.Exec(ctx, "INSERT INTO orders (id) VALUES ($1)", orderID)
-_, err := flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, flywheel.InsertOpts{Exec: pgxexec.Wrap(tx)})
-
-// database/sql
-tx, _ := sqlDB.BeginTx(ctx, nil)
-defer tx.Rollback()
-_, err = flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, flywheel.InsertOpts{Exec: flywheel.WrapSQL(tx)})
+tx, err := pool.Begin(ctx)
+if err != nil {
+    return err
+}
+defer func() { _ = tx.Rollback(ctx) }() // does nothing once committed
+if _, err = tx.Exec(ctx, "INSERT INTO orders (id) VALUES ($1)", orderID); err != nil {
+    return err
+}
+opts := flywheel.InsertOpts{Exec: pgxexec.Wrap(tx)}
+if _, err = flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, opts); err != nil {
+    return err
+}
+return tx.Commit(ctx)
 ```
 
-On SQLite, add `flywheel.WithDialect(flywheel.DialectSQLite)` to `WrapSQL`: a `*sql.Tx` can't name its driver.
+With `database/sql`:
+
+<!-- snippet:sql-transaction -->
+```go
+tx, err := sqlDB.BeginTx(ctx, nil)
+if err != nil {
+    return err
+}
+defer func() { _ = tx.Rollback() }() // does nothing once committed
+if _, err = tx.ExecContext(ctx, "INSERT INTO orders (id) VALUES ($1)", orderID); err != nil {
+    return err
+}
+opts := flywheel.InsertOpts{Exec: flywheel.WrapSQL(tx, flywheel.WithDialect(flywheel.DialectOfDB(sqlDB)))}
+if _, err = flywheel.Insert(ctx, client, ShipOrder{ID: orderID}, opts); err != nil {
+    return err
+}
+return tx.Commit()
+```
+
+`WithDialect` matters on SQLite: a `*sql.Tx` can't name its driver, and is taken for PostgreSQL without it.
 With an ORM over `database/sql`, take the `*sql.Tx` under its transaction and wrap that the same way
 ([Using an ORM](DATABASE.md#using-an-orm)).
 
@@ -550,6 +592,9 @@ run the wake once it has committed, by giving its executor an `AfterCommit` meth
 type hookedTx struct{ flywheel.Executor; tx *myTx } // myTx runs its OnCommit funcs after COMMIT
 func (h hookedTx) AfterCommit(fn func())            { h.tx.OnCommit(fn) }
 func (h hookedTx) Dialect() flywheel.Dialect        { return flywheel.DialectPostgres } // forward the real one
+```
+
+```go
 _, err := flywheel.Insert(ctx, client, ShipOrder{ID: orderID},
     flywheel.InsertOpts{Exec: hookedTx{pgxexec.Wrap(tx.Tx), tx}})
 ```

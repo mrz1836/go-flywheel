@@ -3,19 +3,15 @@
 `flywheel` is the local daemon and operator CLI for the
 [go-flywheel](../../README.md) job runtime. It runs a runner + scheduler over
 SQLite or PostgreSQL from a `flywheel.yaml` file, turns declarative schedules into
-durable cron replacements, and inspects and operates the queue.
+durable jobs in place of cron, and inspects and operates the queue.
 
-It lives in the single Go module rooted at the repository — there is no separate
-`go.mod` here; the command and the library ship together.
+The command and the library are one Go module and share a version.
 
 ## Install
 
-Install the latest prebuilt release into `~/.local/bin` — a user-writable directory, so no
-`sudo`, and `flywheel update` can self-update in place afterward.
-
-No `curl … | sudo bash` here — we don't ask you to pipe a mystery script into your shell
-and hope for the best. Every line below is in the open, and the download is checked against
-the release's published SHA-256 checksums before anything lands on your `PATH`:
+This installs the latest release for macOS or Linux (arm64 or amd64) into `~/.local/bin`, a directory you can
+write to, so `flywheel update` can replace it later without `sudo`. It checks the download against the release's
+published SHA-256 checksums first. Make sure `~/.local/bin` is on your `PATH`.
 
 ```bash
 # Install the latest flywheel release into ~/.local/bin, verified against checksums.txt
@@ -30,17 +26,16 @@ mkdir -p ~/.local/bin && cd "$(mktemp -d)" && curl -fsSLO "$U/$F" \
 flywheel version
 ```
 
-Prefer to grab a specific build yourself? Every release on the [releases page][releases]
-ships `go-flywheel_<ver>_checksums.txt`, so you can verify it by hand with `shasum -a 256 -c`.
-From here on, `flywheel update` keeps the binary current on its own (see [Updating](#updating)).
+To choose a build yourself, download it from the [releases page][releases], and verify it against that release's
+`go-flywheel_<version>_checksums.txt` with `shasum -a 256 --ignore-missing -c`.
 
-No CGO or C toolchain required — SQLite is the pure-Go `github.com/glebarez/go-sqlite` driver, built on
-`modernc.org/sqlite`, so the binary cross-compiles to every platform.
+With Go 1.26 or later, you can build it instead. It needs no C toolchain: the SQLite driver is pure Go. The
+binary lands in the Go bin directory, where `flywheel update` refuses to replace it, so update it with the same
+command:
 
-> **Skip `go install` for everyday use.** It lands the binary in `~/go/bin`, where the Go
-> toolchain owns it, so `flywheel update` will refuse to replace it and you're back to
-> updating by hand. Use the release binary above. (`go build ./cmd/flywheel` from a
-> checkout is fine for development.)
+```bash
+go install github.com/mrz1836/go-flywheel/cmd/flywheel@latest
+```
 
 [releases]: https://github.com/mrz1836/go-flywheel/releases
 
@@ -49,45 +44,58 @@ No CGO or C toolchain required — SQLite is the pure-Go `github.com/glebarez/go
 Self-update is provided by [go-selfupdate](https://github.com/mrz1836/go-selfupdate).
 `flywheel update` (alias `flywheel upgrade`) downloads the latest release, verifies its
 SHA-256 checksum against the published `go-flywheel_<ver>_checksums.txt`, and atomically
-replaces the running binary — nothing is written until the download has been verified.
+replaces the running binary. Nothing is written until the download has been verified.
 
 | Flag | Effect |
 |---|---|
-| `--check` | Report whether a newer release is available without installing |
-| `--force` | Reinstall the latest release even when it is not newer than the running build |
+| `--check`, `-c` | Report whether a newer release is available without installing |
+| `--force`, `-f` | Reinstall the latest release even when it is not newer than the running build |
 | `--verbose`, `-v` | Narrate each step (and print the release notes with `--check`) |
 
-`flywheel update` replaces the binary **in place**, so where it lives matters. Two
-conditions have to hold, and both fail loudly with a message that names the fix:
+`flywheel update` replaces the binary in place, so two conditions have to hold. When one does not, the command
+fails with a message that names the fix:
 
-- **The install directory must be writable by you.** A binary in a root-owned location
-  like `/usr/local/bin` fails with `install dir not writable` — updating it would need
-  `sudo`. Install into a user-writable dir such as `~/.local/bin` instead.
-- **The binary must not be owned by another installer.** A `go install` build (in the Go
-  bin directory) or a Homebrew binary is **refused rather than overwritten** — replacing
-  a file another tool believes it owns would break both. Update those the way they were
-  installed: `go install …@latest`, or `brew upgrade flywheel`.
-
-A plain binary in a user-writable `PATH` directory — the [Option B](#install) install —
-updates cleanly, no `sudo`.
+- **You can write to the install directory.** A binary in a root-owned directory such as `/usr/local/bin` fails
+  with `install dir not writable`. Install into a directory of your own, such as `~/.local/bin`.
+- **No other installer owns the binary.** One that `go install` or Homebrew put there is refused, not
+  overwritten. Update it with the installer it came from.
 
 Every other command runs a passive, cached (24h) background check and prints a one-line
-"a new version is available" notice — it never blocks or fails a command. The check is
+"a new version is available" notice. It never blocks or fails a command. The check is
 skipped for a development build and can be silenced with `FLYWHEEL_NO_UPDATE_CHECK=1`
 (or the shared `NO_UPDATE_CHECK` / `CI`). When a GitHub token is needed for rate limits
 it is read from `FLYWHEEL_GITHUB_TOKEN`, then `GITHUB_TOKEN`, then `GH_TOKEN`.
 
 ## Quick start
 
-```bash
-# Write a config (see flywheel.example.yaml)
-mkdir -p ~/.config/flywheel
-cp flywheel.example.yaml ~/.config/flywheel/flywheel.yaml
+Write a config, check it, and start the daemon:
 
-flywheel doctor                       # validate config + database
-flywheel migrate                      # stand up the schema
-flywheel serve                        # run the runtime until Ctrl+C
+```bash
+mkdir -p ~/flywheel && cd ~/flywheel
+cat > flywheel.yaml <<'EOF'
+db:
+  sqlite: ~/flywheel/flywheel.db
+schedules:
+  - slug: hello
+    every: 1m
+    worker: shell
+    shell:
+      inline: echo "hello from flywheel"
+EOF
+
+flywheel doctor                       # validate the config, create the schema
+flywheel serve                        # run until Ctrl+C
 ```
+
+In another terminal, in the same directory, look at what ran:
+
+```bash
+flywheel jobs ls                      # the first run comes within a minute
+flywheel jobs inspect <job-id>        # its output, exit code and attempts
+```
+
+[`flywheel.example.yaml`](flywheel.example.yaml) shows every worker and most settings.
+[Configuration](#configuration) lists the settings and where the file is looked for.
 
 ## Commands
 
@@ -129,7 +137,7 @@ flywheel serve                        # run the runtime until Ctrl+C
 | `flywheel nodes drain <id>` | Ask a node to stop taking work: within one heartbeat it stops its runners' claims and reports `draining`, then `drained` once its jobs in flight finish, and keeps running until it is stopped (`--reason`, recorded in its history). A stopped or unknown node is refused (`flywheel: node not found`) |
 | `flywheel prune` | Delete finished jobs, with their runs and captured log lines, older than a cutoff, holding for the stats rollup when it is on (`--older-than 14d --ignore-stats-rollup`). `--rule kind=<kind>,state=<state>,keep=<duration>` (repeatable; `keep` and a kind or a state required) keeps the finished jobs a rule matches for its own age instead, the most specific matching rule deciding — kind and state, then kind, then state — and the report lists the rules it applied; a malformed rule, or an age that is not positive, is refused before anything is deleted |
 | `flywheel retention` | Show what retention keeps and what is due, without deleting anything: one row per `--rule` (as `prune` takes them), in the order given, then the default's, each with the kind and state it matches (`-` for any), how long it keeps them, the cutoff a prune would use now (held for the stats rollup once it has counted any hour), the oldest finished job it keeps, and how many jobs are due (`10000+` past ten thousand). Each job counts once, under the rule that decides it. The default age is `--older-than`, else the config's `runtime.retention`, else 14 days (`--json`) |
-| `flywheel status` | Show queue health, the scheduler's leader, schedules, and recent failures (`--json --watch`) |
+| `flywheel status` | Show queue health, the scheduler's leader, schedules, and recent failures (`--json`; `--watch` redraws it every `--interval`, 2 seconds by default) |
 | `flywheel stats` | Outcomes, jobs enqueued, success rate, duration percentiles, and queue wait, per kind, per queue, or per kind and queue (`--since 24h --kind --queue --by queue --json`) |
 | `flywheel errors` | Error groups over a recent window, the most failures first: each group's fingerprint, kind, error class, failures, retried, discarded, first and last seen (UTC), and its normalized message cut to 60 characters, then the coverage line `flywheel stats` prints (`--since 24h --kind --fingerprint --limit 50 --json`; `--hourly` adds each group's failures hour by hour, over a window of at most 7 days) |
 | `flywheel stats rebuild` | Backfill the finish log for runs an older release finalized, then recompute the hourly stats rollups for a range, rolling any hours between it and the rollup's progress too (`--from --to [--force]`) |
@@ -137,13 +145,13 @@ flywheel serve                        # run the runtime until Ctrl+C
 | `flywheel schema export` | Write the schema files `migrate` applies into a directory, for your own migration tool: `--format plain` (`NNNN_slug.sql`), `goose` (`-- +goose Up`) or `golang-migrate` (`NNNN_slug.up.sql`), no down files (`--dialect postgres\|sqlite --dir <path>`). A file already there is left alone when it matches and stops the export when it doesn't. Needs no config or database |
 | `flywheel schema sql` | Print the whole schema as one SQL script: the schema files, then the storage parameters, then the indexes (`--dialect postgres\|sqlite`). A desired state for a tool that compares one with a database. Needs no config or database |
 | `flywheel schema diff` | Print, as SQL, the `CREATE TABLE` and `ALTER TABLE … ADD COLUMN` statements that bring the configured database's tables to the first schema file, without running them, or `nothing to add`: the route onto the schema files for a database your own migration tool built before they existed. Fails, naming every column, on a difference no statement fixes |
+| `flywheel update` (or `upgrade`) | Replace the binary with the latest release ([Updating](#updating)) |
+| `flywheel version` | Print the version, commit, build date, Go version, and platform (`--json`) |
+| `flywheel completion <shell>` | Print the completion script for `bash`, `zsh`, `fish`, or `powershell` |
 
-All commands take `--config <path>` (default `./flywheel.yaml`, else
-`$XDG_CONFIG_HOME/flywheel/flywheel.yaml`). With no file at the default path they
-run on the defaults, but a `--config` that names no file is an error. So is a key
-the config does not define: a misspelled setting stops the command and is named,
-instead of being ignored. A top-level key starting with `x-` is allowed, to hold a
-YAML anchor that several schedules share.
+Every command that uses a config or database takes `--config <path>`. Without it, a command reads
+`./flywheel.yaml` when there is one, else `flywheel/flywheel.yaml` in your user config directory:
+`~/Library/Application Support` on macOS, and `$XDG_CONFIG_HOME` or `~/.config` on Linux.
 
 `serve`, `doctor` and `migrate` migrate the database, so point them only at a database the runtime installs
 itself. If your own migration tool owns the schema, vendor the files with `flywheel schema export` and apply
@@ -157,29 +165,60 @@ them as they are. An older `serve` still running on the file would misread the r
 a job that is running. Until they are rewritten, the commands that only read can sort or count jobs by a time
 hours off.
 
-The control commands — `jobs retry`, `cancel`, `reschedule`, `priority`, `pause`, `resume`, `delete`, and `restore`,
+The control commands (`jobs retry`, `cancel`, `reschedule`, `priority`, `pause`, `resume`, `delete`, and `restore`,
 `schedule rm`, `enable`, `disable`, `pause`, `resume`, `trigger`, and `skip`, `queues pause`, `resume`, and
-`concurrency`, `limits set`, and `nodes drain` — run as the operating-system user (its name, else `$USER`)
+`concurrency`, `limits set`, and `nodes drain`) run as the operating-system user (its name, else `$USER`)
 with the source `cli`, so `flywheel jobs history` and `ListAudit` show who ran each one and the
 `--reason` they gave.
 
+## Configuration
+
+With no file at the default path, a command runs on the defaults below. A `--config` that names no file is an
+error, and so is a key the config does not define, which stops the command and is named. A top-level key that
+starts with `x-` is allowed, to hold a YAML anchor that several schedules share.
+
+A duration is a Go duration such as `30s` or `1h30m`, or a number of days or weeks, such as `14d` or `2w`.
+
+| Key | Default | What it sets |
+|---|---|---|
+| `db.sqlite` | `flywheel/flywheel.db` in your user config directory | The SQLite file |
+| `db.postgres` | unset | The PostgreSQL DSN. When set, it wins over `db.sqlite` |
+| `runtime.queues` | `[default, periodic]` | The queues `serve` claims from |
+| `runtime.concurrency` | `1` | Jobs each runner runs at once. SQLite allows only 1 |
+| `runtime.runner_per_queue` | `true` on PostgreSQL, `false` on SQLite | One runner for each queue, or one for all ([Runners and queues](#runners-and-queues)) |
+| `runtime.role` | `all` | What `serve` runs: `all`, `runner`, or `scheduler` ([Several processes](#several-processes)) |
+| `runtime.lease` | `30s` | How long a claim lasts without a heartbeat |
+| `runtime.poll_interval` | `250ms` | The pause between polls that find no work |
+| `runtime.retry_backoff_base` | `1s` | The first retry's delay, doubled for each later one, up to a minute |
+| `runtime.default_timeout` | none | The limit on each attempt of a job with no timeout of its own ([Replacing cron](#replacing-cron)) |
+| `runtime.drain_timeout` | none | How long a stopping `serve` waits for running jobs ([Stopping `serve`](#stopping-serve)) |
+| `runtime.retention` | unset: jobs are kept | The age at which `serve` prunes a finished job and its runs |
+| `runtime.stats_rollup` | `1m` | The cadence of the hourly statistics; negative turns them off ([Job statistics](#job-statistics)) |
+| `runtime.schedule_reconcile` | `1m` | How often a deleted declared schedule is re-created; negative turns it off |
+| `runtime.metrics_addr` | unset: off | The address of `/healthz`, `/readyz` and `/metrics` ([Metrics & status](#metrics--status)) |
+| `runtime.health_sample_interval` | unset: off | The cadence of the queue-health log line |
+| `runtime.env_allowlist` | `PATH`, `HOME`, `SHELL`, `LANG`, `TMPDIR` | The environment variables commands inherit |
+| `log.level` | `info` | `debug`, `info`, `warn`, or `error` |
+| `log.format` | `text` | `text` or `json` |
+| `schedules` | none | The schedules `serve` applies ([Replacing cron](#replacing-cron)) |
+
 ## Replacing cron
 
-Declare your jobs in `flywheel.yaml` (or with `flywheel schedule add`). Each run
-is durable, retried with backoff, overlap-protected by the lease, and fully
-recorded in the `job_runs` audit trail — strictly better than a crontab line.
-Choose the worker that matches what you run locally:
+Declare your jobs in `flywheel.yaml`, or with `flywheel schedule add`. Each run is durable, retried with
+backoff, and recorded with its output. Choose the worker that matches what you run:
 
 | `worker:` | Runs | Key fields |
 |---|---|---|
-| `shell` | a `.sh` script file, or an inline snippet | `script` \| `inline`, `args`, `shell` (default `sh`) |
+| `shell` | a shell script file, or an inline snippet | `script` \| `inline`, `args`, `shell` (default `sh`) |
 | `python` | a `.py` script, a `-m` module, or a `-c` snippet | `script` \| `module` \| `inline`, `args`, `interpreter` (default `python3`→`python`) |
 | `mage` | magex / mage build targets | `targets` (required), `binary` (default `magex`), `dir` |
 | `exec` | any binary or command | `command` (required), `args` |
-| `http` | an HTTP request | `url` (required), `method`, `success_status` |
+| `http` | an HTTP request | `url` (required), `method`, `headers`, `body`, `success_status` |
 
 Every worker accepts `timeout_seconds`. The command workers (`shell`, `python`,
-`mage`, `exec`) also accept `env` and `dir`, and inherit the host env named in `runtime.env_allowlist`.
+`mage`, `exec`) also accept `env` and `dir`, and inherit the host env named in `runtime.env_allowlist`;
+all but `mage` accept `stdin`. A schedule also takes a `queue`, `periodic` by default, which must be one
+that `runtime.queues` names or another process serves.
 
 `runtime.default_timeout` bounds every attempt of a job that was enqueued with no
 timeout of its own, whatever its worker. It runs around `timeout_seconds`, so the
@@ -226,7 +265,7 @@ schedules:
     cron: "0 * * * *"
     worker: python
     python:
-      script: /opt/hermes/sync.py
+      script: /opt/scripts/sync.py
       args: ["--since=1h"]
 
   - slug: repo-deps-update         # magex/mage targets (magex needs no magefile)
@@ -237,7 +276,7 @@ schedules:
       dir: /Users/me/projects/my-repo
 ```
 
-Two optional keys on a schedule say what happens around downtime and slow
+Optional keys on a schedule say what happens around downtime and slow
 runs. `overlap: skip` holds a fire back while the schedule's previous one is
 still queued or running, instead of starting a second. `catch_up` picks which
 fires missed while no scheduler ran are run when it comes back: `missed` (the
@@ -256,16 +295,14 @@ minute, by default), so a morning report never arrives in the afternoon:
 ```
 
 `flywheel schedule skip <slug>` drops a schedule's missed fires once, by hand.
-The policies arrive with schema version 3, which `serve` and `flywheel migrate`
-apply.
 
 After a run, see its captured stdout/stderr and exit code with `flywheel jobs
 inspect <id>`. A complete [`flywheel.example.yaml`](flywheel.example.yaml) with
 every worker type ships alongside this README.
 
 **The file is the source of truth.** Every `serve` start applies the
-`schedules:` list — an unchanged schedule keeps its cadence, a changed one is
-updated, and one an operator disabled is enabled again — and disables any active
+`schedules:` list (an unchanged schedule keeps its cadence, a changed one is
+updated, and one an operator disabled is enabled again) and disables any active
 schedule the file does not name, keeping its row and history. A schedule paused
 with `flywheel schedule pause` stays paused: `serve` applies the file's kind,
 args, and cadence to it and logs `jobs: declared periodic is paused`. While `serve`
@@ -284,7 +321,7 @@ config still declares warns that `serve` will bring it back, and `flywheel
 schedule disable` holds only until the next start: to stop a declared schedule
 until further notice, `flywheel schedule pause` it, and `flywheel schedule
 resume` it later. A schedule `serve` would
-refuse — a malformed cron, or an interval under a second — stops `serve`
+refuse, such as one with a malformed cron or an interval under a second, stops `serve`
 before it touches the database, and fails `flywheel doctor` too.
 Otherwise `flywheel doctor` shows which declared schedules are missing, inactive,
 or different in the database, and which active ones the file does not declare,
@@ -317,7 +354,7 @@ the process at four. The start log's `runners` field and `flywheel doctor`'s
 Run as many `serve` processes on one database as you like: their schedulers
 elect a leader, and only the leader fires the schedules and runs the sweep and
 the maintenance, while the others stand by and take over within about twenty
-seconds if it dies, or at once if it stops cleanly. `flywheel status` names the
+seconds if it dies, or five if it stops cleanly. `flywheel status` names the
 leader:
 
 ```text
@@ -342,10 +379,10 @@ the scheduling off the processes that run jobs.
 
 ## Metrics & status
 
-`flywheel status` prints an at-a-glance operator report — queue health (ready /
-in-flight / **lag**), the scheduler's leader, per-state counts, active
-schedules, and the last day's failures — read straight from the database, so it
-works whether or not a daemon is running:
+`flywheel status` reports queue health (ready, in flight, and lag, the age of the
+oldest job waiting to run), the scheduler's leader, per-state counts, schedules, and
+the last day's failures. It reads the database, so it works whether or not a daemon
+is running:
 
 ```bash
 flywheel status            # text report
@@ -436,11 +473,14 @@ stops with `serve`.
 
 ## Run as a background daemon (macOS, launchd)
 
-A per-user LaunchAgent template lives in [`dist/com.mrz1836.flywheel.plist`](dist/com.mrz1836.flywheel.plist):
+A per-user LaunchAgent template lives in [`dist/com.mrz1836.flywheel.plist`](dist/com.mrz1836.flywheel.plist).
+It expects the binary in `/usr/local/bin` and the config in `~/.config/flywheel`; the install above puts the
+binary in `~/.local/bin`:
 
 ```bash
+mkdir -p ~/.local/state/flywheel     # the template logs here
 cp dist/com.mrz1836.flywheel.plist ~/Library/LaunchAgents/
-# edit the USERNAME paths inside, then:
+# edit the copy: your user name, and the paths of the binary and the config, then:
 launchctl load ~/Library/LaunchAgents/com.mrz1836.flywheel.plist
 ```
 
@@ -451,8 +491,8 @@ itself before launchd kills it; `KeepAlive` restarts it on crash.
 ## SQLite hardening
 
 The daemon opens SQLite in WAL mode with `busy_timeout=5000`,
-`_txlock=immediate`, and a single writer connection — so `flywheel jobs ls` can
-read while the daemon writes, and the serialized claim never deadlocks.
+`synchronous=NORMAL`, `foreign_keys=on`, `_txlock=immediate`, and a single connection, so `flywheel jobs ls`
+can read while the daemon writes, and the serialized claim never deadlocks.
 
 ## The PostgreSQL pool
 

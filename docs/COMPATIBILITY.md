@@ -4,8 +4,8 @@ What go-flywheel promises across releases: what an upgrade may change, how long 
 and how a changed default is announced. A host reads it to know what an upgrade can break. A
 contributor reads it to know what a change owes before it ships.
 
-The module is on the v0 line. Go's module rules let a v0 release change anything; this module holds
-itself to more than that, as set out below.
+The module is on the v0 line. Go's module rules let a v0 release change anything; this module promises more
+than that, as set out below.
 
 <br>
 
@@ -75,8 +75,8 @@ the runtime detects with a type assertion: `DialectProvider` extends `Executor` 
 
 **Types from other modules follow their own promise.** Some signatures carry types this module does not
 own: pgx's types, and `FakeHTTPDoer`, which is go-foundation's `testutil/httpfake.FakeHTTPDoer`
-(also reachable as `testutil.FakeHTTPDoer`) under this module's name. This promise covers which of those types an API takes or returns, not the types'
-own APIs.
+(also reachable as `testutil.FakeHTTPDoer`) under this module's name. This promise covers which of those types an
+API takes or returns, not the types' own APIs.
 
 **OpenTelemetry's messaging attributes follow upstream.** The span attributes `flywheelotel` takes from
 OpenTelemetry's messaging conventions are at Development stability there, so when the pinned conventions
@@ -259,8 +259,8 @@ The job fails only when it cannot produce the report, so a broken run never read
 them through aliases (`DriverOpts = core.DriverOpts`), and the comparison tool,
 [`apidiff`](https://pkg.go.dev/golang.org/x/exp/cmd/apidiff), matches a type from another package by its
 name alone. A field removed from `core.DriverOpts`, or one whose type changed, is invisible in a diff of
-the root package; it shows only in a diff of `internal/core`. Every symbol those two packages export is public through the root package (the
-facade test holds that), so their entries are as real as the root's.
+the root package; it shows only in a diff of `internal/core`. Every symbol those two packages export is public
+through the root package, which the facade test checks, so their entries count as the root's do.
 
 **Run it locally** against any tag, branch or commit. It compares the working tree, uncommitted edits
 included:

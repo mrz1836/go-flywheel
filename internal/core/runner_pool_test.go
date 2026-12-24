@@ -326,8 +326,9 @@ func TestRunnerKeepsClaimingWhileOneJobIsSlow(t *testing.T) {
 		10*time.Second, 5*time.Millisecond,
 		"the fast jobs finish while the straggler still holds its slot")
 
-	assert.EqualValues(t, 1, w.current.Load(),
-		"exactly one job — the straggler — is still in flight")
+	// The straggler holds its slot from its claim, but may only now begin to run.
+	require.Eventually(t, func() bool { return w.current.Load() == 1 },
+		10*time.Second, 5*time.Millisecond, "exactly one job — the straggler — is still in flight")
 
 	close(release)
 	require.Eventually(t, func() bool { return w.done.Load() == fastJobs+1 },

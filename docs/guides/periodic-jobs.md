@@ -1,0 +1,189 @@
+# Periodic jobs
+
+How to declare the jobs that run on a schedule, pause or trigger one, read its past and next fires, and decide
+what happens when a fire overlaps the last one or was missed.
+
+<br>
+
+## Contents
+
+- [Declared periodics](#declared-periodics)
+- [Overlap and catch-up](#overlap-and-catch-up)
+
+<br>
+
+## Declared periodics
+
+Declare the periodic jobs a host runs in `SchedulerConfig.Periodics`. The scheduler applies them when
+it starts and keeps them present while it runs: a definition whose row goes missing — a database
+restored from an older snapshot, a development database rebuilt from migrations under a running node,
+a `DeletePeriodic` — is re-created by the next reconcile pass and logged once, at warn.
+
+<!-- snippet:declared-periodics -->
+```go
+node, err := flywheel.NewNode(flywheel.NodeConfig{
+    Runners: []flywheel.RunnerConfig{{DB: db, Driver: driver, Registry: reg, Queues: queues}},
+    Scheduler: &flywheel.SchedulerConfig{
+        DB:     db,
+        Client: flywheel.NewClient(db),
+        Driver: driver,
+        Periodics: []flywheel.PeriodicSpec{
+            {Slug: "nightly-report", Kind: "send_report", Cron: "0 2 * * *", Active: true},
+            {Slug: "inventory-sync", Kind: "sync_inventory", Every: 15 * time.Minute, Active: true},
+        },
+    },
+})
+```
+
+| Field | Default | What it does |
+|---|---|---|
+| `Periodics` | none | The definitions this host declares. Each is validated, and slugs must be unique, when the scheduler is constructed; `Run` applies them on start. |
+| `ReconcileInterval` | `1m` | How often a declared definition whose row is missing is re-created. A pass with nothing missing is one indexed read that writes nothing. Negative turns the pass off. |
+
+A definition sets exactly one of `Cron`, a standard five-field expression, and `Every`, a fixed interval of a
+second or more. **One that names no `Queue` enqueues on `periodic`,** so a runner must serve that queue.
+
+**A cron runs in the zone it is evaluated in, unless it names one.** A `Cron` with no zone fires in the
+zone of the Scheduler's clock (the default clock reads `time.Now()`, the process's local zone; one attached
+to the context reads in its own, on PostgreSQL and SQLite alike), when the
+definition is created or changed and on every fire after that. Whether `0 2 * * *` means 02:00 UTC or 02:00
+local time, and whether it follows daylight saving, therefore depends on the host. Prefix the expression
+with `CRON_TZ=<zone>` to pin it: `CRON_TZ=UTC 0 2 * * *`, or `CRON_TZ=America/New_York 0 2 * * *` for
+02:00 New York time across daylight-saving changes. An unknown zone is refused like any malformed
+expression, and so is one that matches no time (`0 0 30 2 *`).
+
+**On start, the declaration wins, except over a pause.** Every start applies the whole declaration with
+`UpsertPeriodic`'s semantics: a missing definition is inserted, a changed one updated, and an unchanged one
+keeps its `next_run_at` cursor, so a restart does not reset a cadence. `Active` is applied too, so a
+declared definition an operator deactivated with `SetPeriodicActive` is active again after the next start.
+A `PeriodicSpec`'s zero `Active` is inactive: a definition meant to fire says `Active: true`. When the
+database is unreachable at start, `Run` keeps going — it logs `jobs: declared periodic apply failed`
+and retries the declarations that did not land on the reconcile cadence, every minute when the pass is
+off, until they do. A declaration that keeps failing holds back only itself: the reconcile keeps every
+other declared definition present meanwhile.
+
+**To stop a declared definition at run time, pause it.** `Active` is the declaration's switch; a pause is
+the operator's, and nothing that declares a definition writes it — not a start, not the reconcile, not
+`UpsertPeriodic`. `PausePeriodic(ctx, db, slug)` (`flywheel schedule pause --reason`) holds a definition
+through every restart until `ResumePeriodic` (`flywheel schedule resume`). Each records who ran it and why
+— the context's actor (`WithActor`; the system when there is none) — on the row while the definition is
+paused, and in one `paused` or `resumed` entry in the control history, in the same transaction. A start
+still applies a paused definition's kind, queue, args, and cadence, and logs `jobs: declared periodic is
+paused` (fields `slug`, `paused_at`, `paused_by_type`) once, at info. A definition fires only when it is
+active and not paused, so a pause holds whatever the declaration says, and `Active: false` in code turns a
+definition off whatever the pause says. A resume moves `next_run_at` to the first fire after now on the
+definition's own schedule: the fires the pause skipped are not backfilled, and an inactive definition
+stays inactive. Pausing a paused definition, or resuming one that is not paused, changes nothing and
+records nothing; an unknown slug is `ErrPeriodicNotFound`. The pause lives on the row, so `DeletePeriodic`
+removes it with the row.
+
+**To run a definition now, trigger it.** `TriggerPeriodic(ctx, client, slug)` (`flywheel schedule
+trigger`) enqueues one job of the definition's kind, args, and queue, due now, and returns its id — on a
+paused or inactive definition too, which is how an operator re-runs a fire the schedule missed. It sets
+no unique key, so two triggers enqueue two jobs; it inserts through the client, so the client's
+`InsertHook` sees `InsertSourcePeriodic` and the slug, as for a scheduled fire; and it leaves the pause
+and the next fire alone. The job, its history entry, and one `triggered` entry in the control history,
+naming the job, commit together. A definition with `OverlapSkip` (below) is the exception: its run
+carries the schedule's unique active key, so while a fire is live the trigger is refused with an
+`*AlreadyEnqueuedError` naming that fire (`errors.Is(err, flywheel.ErrAlreadyEnqueued)`), and nothing is
+written.
+
+**Every fire is remembered.** Each definition keeps its latest 20 fires (`PeriodicHistorySize`), newest
+first, on its row: a scheduled fire at its bucket's time, each bucket of a backfill on its own, and a
+trigger marked manual; a bucket that collided with a job already enqueued for it is not remembered again.
+`PeriodicHistory(ctx, db, slug)` (`flywheel schedule history`) returns them with each job's state, its
+latest run's outcome, and that run's finish time; a job retention removed keeps its id and fire time, with
+no state. `ListPeriodics` reports each definition's `Paused`, `PausedAt`, and `PausedBy`; its
+`LastJobID`, the newest fire's job; its cron's `TimeZone`; and its `Source`, `declared` when a
+scheduler's start or reconcile last wrote it and `upserted` when `UpsertPeriodic` (`flywheel schedule
+add`) did. `NextPeriodicFires(view, after, n)` lists a definition's next `n` fires, at most
+`MaxNextFires` (100), with a cron that names no zone evaluated in `after`'s zone.
+
+The pause, who made it, the source, and the history are columns of `job_periodics`, and a scheduler
+refuses to start without them (`ErrSchemaOutdated`): `Migrate` adds them to an existing database, and a
+host-owned schema gets them from the schema files
+([Upgrading an existing database](../INTEGRATING.md#upgrading-an-existing-database)).
+
+**While it runs, the reconcile only inserts.** A definition that exists — deactivated, paused, or edited by
+hand — is left exactly as it is until the next start, and one this host does not declare is never
+touched. A re-created definition fires next at its first fire time after the re-creation; the runs it
+missed while gone are not backfilled. Several schedulers declaring the same definitions is safe: the
+insert does nothing when the slug exists, and only the scheduler whose insert landed logs
+`jobs: declared periodic was missing and has been re-created` (fields `slug`, `kind`, `next_run_at`).
+
+**Retiring a declared definition** takes two steps, in this order: remove it from `Periodics` on every
+host that declares it, then delete its row. A row deleted while a running scheduler still declares it
+comes back — including from a host a rolling deploy has not reached yet.
+
+<br>
+
+## Overlap and catch-up
+
+Two policies on each definition decide which of its buckets fire: whether a bucket fires while the
+previous fire is still running, and which missed buckets fire after downtime. They are `PeriodicSpec`
+fields, set through `UpsertPeriodic` or `SchedulerConfig.Periodics` like the rest of a definition, and
+their zero values fire every bucket and catch up on missed ones.
+
+<!-- snippet:policies -->
+```go
+spec := flywheel.PeriodicSpec{
+    Slug: "daily-summary", Kind: "send_report", Cron: "CRON_TZ=UTC 0 9 * * *", Active: true,
+    Overlap: flywheel.OverlapSkip, // never two at once
+    CatchUp: flywheel.CatchUpNone, // after an outage, wait for tomorrow's 09:00
+}
+```
+
+| Field | Values | Default | What it does |
+|---|---|---|---|
+| `Overlap` | `OverlapAllow`, `OverlapSkip` | `OverlapAllow` | `OverlapSkip` skips a bucket that comes due while an earlier fire of the definition is live (available, scheduled, running, retryable, or paused), and moves on to the next fire. |
+| `CatchUp` | `CatchUpMissed`, `CatchUpLatest`, `CatchUpNone` | `CatchUpMissed` | Which missed buckets fire when the definition is next due: the most recent ones, up to `MaxCatchUp`; only the newest; or the newest only while it is barely late. |
+| `MaxCatchUp` | 0 to 1,000 | 0: `SchedulerConfig.BackfillCap` (10) | The most missed buckets `CatchUpMissed` fires at once, each due at its own time. Refused with the other catch-up policies, which fire one bucket at most. |
+
+Which to pick:
+
+| A schedule that… | `Overlap` | `CatchUp` | Why |
+|---|---|---|---|
+| sends a report for a fixed time (a 09:00 summary) | `OverlapSkip` | `CatchUpNone` | A report that arrives at 14:00 after an outage is worse than none; the next one is tomorrow's. |
+| sweeps or cleans up (expire sessions every 5 minutes) | `OverlapSkip` | `CatchUpLatest` | Each run does all the work there is, so two at once only contend, and one run makes up for every missed one. |
+| syncs with another system (pull inventory every 15 minutes) | `OverlapSkip` | `CatchUpLatest` | The newest run fetches everything since the last; a replayed one fetches the same data again. |
+| does per-bucket work (roll up each hour) | `OverlapAllow` | `CatchUpMissed`, `MaxCatchUp` as long as your longest outage | Each bucket is its own unit of work, so every missed one must run, and two may run at once. |
+
+**`OverlapSkip` holds a key, not a lock.** Each fire carries the unique active key `flywheel:periodic:`
+plus the slug, beside its bucket key, so the database's unique index refuses a second live fire, across
+however many schedulers tick the definition, with no read. A bucket it refuses moves the cursor on like
+one that fired, is not remembered in the definition's history, and is logged at debug as
+`jobs: periodic fire skipped` (fields `slug`, `bucket`, `reason`: `overlap` or `catch-up`). The prefix is
+reserved: a job you enqueue with such a key holds the schedule as a live fire would. Three edges follow
+from the key: fires enqueued before a definition switched to `OverlapSkip` carry none, so the first fire
+after the switch does not wait for them; the follow-ups and barrier continuations a fire's job enqueues
+carry none either; and with `CatchUpMissed` a catch-up enqueues only the oldest bucket it would replay,
+since the later ones meet that live fire, so pair `OverlapSkip` with `CatchUpLatest` to fire the newest.
+
+**`CatchUpNone` fires on time, and only on time.** A tick sees a bucket a moment after it comes due, and
+a restart or a leader takeover delays that tick further, so "barely late" is a grace: the longest of one
+minute, twice `TickInterval`, and, with the election on, `LeaderLease` plus `LeaderPollInterval`, one
+minute at the defaults. A bucket later than that is skipped, and the definition fires next at its
+following fire time. A definition whose interval is shorter than the grace never has a bucket that late,
+so for it `CatchUpNone` is `CatchUpLatest`.
+
+**The policies are the declaration's.** Every upsert writes all three, as it writes `Active`: a definition
+declared in `Periodics` takes its declared policies again on each start, whatever an `UpsertPeriodic` or
+`flywheel schedule add` set since. Changing a policy keeps the definition's next fire; only a changed
+cadence moves it. `ListPeriodics` reports each definition's `Overlap`, `CatchUp`, and `MaxCatchUp`.
+
+**To skip the fires a definition missed, now:** `SkipMissedFires(ctx, db, slug)` (`flywheel schedule
+skip --reason`) moves its next fire to its first fire time after now, on its own schedule, as a resume
+does, and returns it. The definition keeps its history and its pause, and one `fires_skipped` entry,
+with the next fire before and after (`from`, `to`), records who skipped it. A definition whose next fire
+is already ahead is left alone, with nothing recorded, and jobs already enqueued are not touched.
+
+**The policies need schema version 3.** They are three columns of `job_periodics`
+(`0003_periodic_policies.sql`), and a scheduler refuses to start without them (`ErrSchemaOutdated`, naming the
+columns). `Migrate` adds them; a host-owned schema applies the file with its own tool. A definition written
+before the columns existed reads as `OverlapAllow` and `CatchUpMissed`.
+
+<br>
+
+---
+
+[All documentation](../README.md) · Related: [The scheduler and retention](scheduler-and-retention.md), [The local daemon](local-daemon.md), [Deploys and job kinds](deploys-and-kinds.md)

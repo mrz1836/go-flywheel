@@ -243,9 +243,9 @@ type SchedulerConfig struct {
 	StatsRollupInterval time.Duration
 	// StatsRollupGrace is how long after an hour ends the rollup waits before
 	// closing it, so a run that finalizes a moment late still lands in its own
-	// hour. Zero selects five minutes. A run finalized later than this — a node's
-	// clock skewed further — is missed by the rollup until RebuildStats covers its
-	// hour.
+	// hour. Zero selects five minutes. A run whose finalize commits later than this
+	// is missed by the rollup until RebuildStats covers its hour. On PostgreSQL the
+	// database's clock times both, so the nodes' clocks play no part.
 	StatsRollupGrace time.Duration
 	// StatsMaxHoursPerPass bounds the hours one rollup pass closes. Zero selects
 	// 24, which spreads a first pass over a long history — or a catch-up after

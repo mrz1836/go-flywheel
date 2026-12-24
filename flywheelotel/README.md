@@ -26,19 +26,24 @@ client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{
 
 observer := observers.NewMetrics(flywheelotel.NewRecorder())
 runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
-    // DB, Registry, Queues, ...
-    Driver:     driver,
+    DB: db, Driver: driver, Registry: reg, Queues: []string{"default"},
     Client:     client,
     Middleware: []flywheel.Middleware{flywheelotel.NewMiddleware()},
     Observer:   observer,
 })
+if err != nil {
+    return err
+}
 
 // The sweep's metrics come from the Scheduler, so give it the same observer. In a
 // Node, NodeConfig.Observer sets it on every runner and the scheduler at once.
 scheduler, err := flywheel.NewScheduler(flywheel.SchedulerConfig{
     DB: db, Client: client, Driver: driver, Observer: observer,
 })
-registration, err := flywheelotel.RegisterQueueGauges(scheduler.SampleHealth)
+if err != nil {
+    return err
+}
+registration, err := flywheelotel.RegisterQueueGauges(scheduler.SampleHealth) // registration.Unregister stops them
 ```
 
 Every constructor has a `…WithOptions` form. The zero `Opts` uses the global providers
@@ -104,7 +109,7 @@ Runner, which records it on the run.
 which metric, exactly as it does for the Prometheus endpoint, and the two cannot drift. Each metric is
 recorded under an OpenTelemetry name that a Prometheus exporter translates back to the `observers` name, and
 with the same attribute keys (`kind`, `queue`, `outcome`, `error_class`, `executor_class`), so queries carry
-over.
+over. The [runbook](../docs/RUNBOOK.md#reading-the-metrics) says what each one tells an operator.
 
 | OpenTelemetry | Unit | Instrument | Prometheus name |
 |---|---|---|---|

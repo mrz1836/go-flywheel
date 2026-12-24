@@ -20,8 +20,9 @@ bearer token in `$TOKEN`.
 
 ## Reading the metrics
 
-Set `observers.NewMetrics(rec)` as `NodeConfig.Observer`, which gives it to every runner and to the
-scheduler, so sweep timing lands in the same recorder (without a `Node`, set it on each), then serve `observers.MetricsHandler(rec, sample)`. The scrape exposes:
+Set `observers.NewMetrics(rec)` as `NodeConfig.Observer`, which gives it to every runner and to the scheduler, so
+sweep timing lands in the same recorder (without a `Node`, set it on each), then serve
+`observers.MetricsHandler(rec, sample)`. The scrape exposes:
 
 | Series | OpenTelemetry | Type | The question it answers |
 |---|---|---|---|
@@ -116,8 +117,9 @@ returns the job to the pool. This is the runtime's only recovery path for work l
 process, and it is working as designed when it runs occasionally. It is a problem when it runs
 *constantly*.
 
-**How the sweep works.** The scheduler reclaims jobs in state `running` whose `leased_until` is in the
-past, in bounded batches, on its sweep cadence (30 seconds by default). The stale run stub of each
+**How the sweep works.** The scheduler reclaims jobs in state `running` whose `leased_until` passed
+longer ago than the reclaim grace (`DriverOpts.ReclaimGrace`, 60 seconds by default), in bounded batches, on its
+sweep cadence (30 seconds by default). The stale run stub of each
 reclaimed attempt — the `job_runs` row committed before the worker body ran — is marked with outcome
 `crashed`, so a crash leaves an audit record rather than a hole. A crash spends the attempt it
 interrupted: a job whose crashed attempt was its last (`attempt >= max_attempts`), or, with
@@ -158,9 +160,11 @@ lease on a heartbeat, so `leased_until` stays ahead of the sweep's cutoff for as
 alive — even for a job that legitimately runs for many minutes. A live, heartbeating worker is therefore
 never reclaimed. If a job *is* being reclaimed while its worker is still running, the cause is one of:
 
-- **The lease is too short for the work.** The worker's runtime exceeds the lease and the heartbeat
-  interval is not holding it. Lengthen `LeaseDuration` to comfortably exceed the p99 worker duration, or
-  confirm the heartbeat is enabled. See the lease/heartbeat sizing section of [`TUNING.md`](TUNING.md).
+- **The heartbeat is off or too slow.** With `HeartbeatInterval` negative nothing renews the lease, so a job
+  that runs longer than the lease plus the grace is reclaimed while it works: turn the heartbeat on, or raise
+  `LeaseDuration` above the longest job. A lease of three seconds or less has too little room for the derived
+  interval, which is never under a second. See
+  [Lease and heartbeat sizing](TUNING.md#lease-and-heartbeat-sizing).
 - **The heartbeat is failing.** The renewal is a database write; if the database is unavailable the
   renewal fails and the lease lapses. The runner logs each failure as `jobs: lease renewal failed` and
   retries within seconds, but nothing else acts on it. The sweep's reclaim grace (next section) is what
@@ -172,9 +176,10 @@ runners wrote ([CONTRACT](CONTRACT.md#what-is-guaranteed)). A clock attached to 
 scheduler's context with `clock.WithClock` replaces the database's, and two different ones there can
 disagree.
 
-A nonzero `flywheel_jobs_superseded_total` is the same failure seen from the other side: a reclaimed job
+`flywheel_jobs_superseded_total` shows the same failure from the other side: a reclaimed job
 is re-dispatched, both attempts run, and the original attempt's finalize is fenced out (its outcome
-discarded) when it finally returns. Every increment is work that ran twice. Alert on it.
+discarded) when it finally returns. Cancelling a running job, or retrying one with `AllowRunning`, adds to it too.
+Every other increment is work that ran twice. Alert on it.
 
 **A job completed in its worker's transaction is a normal success.** A worker that calls `CompleteTx`
 commits the job's completion with its own write, so the job leaves `running` and drops its lease at the
@@ -203,8 +208,8 @@ the reclaim grace (`DriverOpts.ReclaimGrace`, 60 seconds by default).
 **What each part does while the database is away.**
 
 - **Runners keep the work they have.** Each attempt's heartbeat logs `jobs: lease renewal failed` (warn,
-  with `job_id`, `run_id` and the error) and tries again every quarter of the heartbeat interval, at least
-  once a second, with each try cut off before the next is due. A paused or black-holed database
+  with `job_id`, `run_id` and the error) and tries again after a quarter of the heartbeat interval, or a second
+  if that is longer, with each try cut off before the next heartbeat is due. A paused or black-holed database
   therefore fails the renewals quickly instead of hanging them. Workers are not interrupted.
 - **Runners stop claiming.** Polls fail and back off (`RunnerConfig.MaxPollBackoff`, 30 seconds by
   default), so a recovering database is not hit ten times a second by every runner.
@@ -234,9 +239,8 @@ the reclaim grace (`DriverOpts.ReclaimGrace`, 60 seconds by default).
 So an outage is ridden out when `outage - lease < grace`, where `outage - lease` is how long the leases
 had lapsed when the database returned. **Size `ReclaimGrace` to the longest failover you expect**, and
 remember what it costs: recovery from a *real* crash takes about the lease plus the grace plus the sweep
-interval (30 seconds by default), roughly two minutes with the defaults, where it used to take one. A
-negative `ReclaimGrace` turns the grace off and restores the old behavior, a reclaim as soon as a lease
-expires.
+interval (30 seconds by default), roughly two minutes with the defaults. A negative `ReclaimGrace` turns the
+grace off: a lease is reclaimed as soon as a sweep finds it expired.
 
 **What to look for in the logs.**
 
@@ -287,8 +291,8 @@ outage the grace covers, and whether the tables stop growing. See
 
 **A scheduler that keeps crashing never does maintenance.** Each of the scheduler's activities first runs one
 interval after the scheduler starts: the sweep after `SweepInterval`, retention after `RetentionInterval`.
-A scheduler restarted more often than its longest interval therefore never sweeps or prunes, however
-healthy each start looks: crashed jobs stay `running` and the tables grow. If the scheduler's process is
+A scheduler restarted more often than an activity's interval therefore never runs that activity, however
+healthy each start looks: without the sweep crashed jobs stay `running`, and without retention the tables grow. If the scheduler's process is
 restarting in a loop, treat it as an outage of the sweep, not a blip, and fix the loop first. The absence of
 `jobs: lease sweep failed` proves nothing here; check that the scheduler stays up for longer than its
 longest interval.
@@ -318,6 +322,13 @@ The `run_id` is the crashed run, empty when the process died before writing it. 
 slog observer passed to the scheduler as well as the runner: `NodeConfig.Observer` gives it to both.
 `GetRun(ctx, db, runID)` reads the run a line names, with its error, output and timings. To see what has
 just finished, whatever the outcome, page `RecentRunFinishes`, newest first, by kind or queue.
+
+**A result the runtime can't store discards the job.** A worker that returns success with more follow-ups than
+`DriverOpts.FollowUpLimit` (`ErrFollowUpLimit`), a barrier that is too wide (`ErrBarrierTooWide`) or has no
+children (`ErrBarrierNoChildren`), or an output that can't be stored as JSON is recorded as a `permanent` error
+naming what was refused, on that attempt, since a retry would return the same result. None of its follow-ups is
+inserted. The work itself ran, so check what it did before you fix the worker and replay the job. An attempt that
+had already failed keeps its own error, with `its result was not stored` added.
 
 **A warn now and then is the retry ladder doing its job.** Repeated warns for one `kind` with the same
 `error` mean the downstream keeps refusing, and each of those jobs ends in a discard once its budget is
@@ -407,7 +418,7 @@ the CLI's own commands, which take `--reason` and record the operating-system us
 request id, and details: the state the job changed from, and the options the call used. The history
 outlives the job, so a job retention has pruned still has one.
 
-**A control fails with a missing `job_audit` relation.** Every control writes the table, so this release
+**A control fails with a missing `job_audit` relation.** Every control writes the table, so the binary
 was deployed before its migration ran. Migrate (`flywheel migrate`, or, on a host-owned schema, the new
 schema files applied with your migration tool, as
 [`INTEGRATING.md`](INTEGRATING.md#upgrading-an-existing-database) describes), then run the control again:
@@ -485,8 +496,8 @@ nothing and records nothing.
 - **Refused with `flywheel: job has already reached a terminal state` (`ErrJobTerminal`).** The job has
   finished, so there is nothing to move, reprioritize, hold, or release. Retry it with `--force` to run it
   again, or delete it.
-- **`delete`, with or without `--purge`, refused with `flywheel: job has not reached a terminal state` (`ErrJobNotTerminal`).** Only a
-  finished job is deleted or purged. Cancel it first.
+- **`delete`, with or without `--purge`, refused with `flywheel: job has not reached a terminal state`
+  (`ErrJobNotTerminal`).** Only a finished job is deleted or purged. Cancel it first.
 - **A resumed job isn't claimed yet.** `resume` keeps the job's `scheduled_at`, so a job paused while
   deferred runs at its time, not at once. Reschedule it to the current time to run it now.
 - **Deleted to erase personal data? A delete does not.** It hides the job; the args, run outputs, error
@@ -495,9 +506,9 @@ nothing and records nothing.
   purge keeps the job's history: the reasons typed, and the unique keys an earlier plain delete recorded. If
   the keys themselves are personal data, purge without deleting first, or prune the history
   (`DeleteAuditEntries`). An error group already rolled up keeps its sample message.
-- **Deleted the wrong job?** `flywheel jobs ls --deleted` lists the deleted jobs, with when each was deleted;
-  after a bulk delete, the control history (`ListAudit`, or `GET /v1/audit`, with action `deleted`) names each
-  job with its `operation_id`. Run `flywheel jobs restore` for each before retention reaches it: the window runs from the job's
+- **Deleted the wrong job?** `flywheel jobs ls --deleted` lists the deleted jobs, with when each was deleted; after a
+  bulk delete, the control history (`ListAudit`, or `GET /v1/audit`, with action `deleted`) names each job with its
+  `operation_id`. Run `flywheel jobs restore` for each before retention reaches it: the window runs from the job's
   finish, not from the delete. A bulk delete has no bulk undo.
 - **What comes back.** The job as it was, with its runs and history, but without its unique keys: the delete
   freed them, and another job may hold them now. An enqueue with the old key does not collide with the
@@ -589,9 +600,9 @@ curl -sX POST "$OPS/v1/bulk/retry" -H "Authorization: Bearer $TOKEN" \
     "max_jobs": 4210, "max_id": "<resume_after from the preview>", "stagger": "15m"}'
 ```
 
-- **Stop when the preview matched nothing.** Its pins are then no pins: a `MaxJobs` of 0 means the default
-  10,000, and an empty `MaxID` sets no ceiling, so an apply would act on whatever has entered the filter since.
-  Over HTTP the same goes for `max_jobs` and `max_id`.
+- **A preview that matched nothing pins an apply that changes nothing.** Its `ResumeAfter` is the nil UUID
+  (`00000000-0000-0000-0000-000000000000`), which as `MaxID` selects no job. Copy both pins as they are, over HTTP
+  too. That holds for a preview that finished: one that returned an error pins nothing, so run it again.
 - **`ErrBulkTooLarge`, nothing changed.** The selection grew since the preview: a job at or below the
   ceiling moved into the filter. Preview again, and apply what the new preview counts.
 - **`ErrBulkTooLarge`, some changed.** The selection grew past `MaxJobs` while the run walked it. The
@@ -677,8 +688,6 @@ paused, and stays paused for the jobs that arrive.
   [`INTEGRATING.md`](INTEGRATING.md#upgrading-an-existing-database) describes). A host that
   cannot migrate first sets `QueueStateRefresh` negative, which turns the check off, and queue pause with
   it.
-- **During a rolling deploy** a runner of a release without queue pause still claims a paused queue's
-  jobs. Pause a queue once the deploy has replaced those runners.
 
 <br>
 
@@ -710,6 +719,10 @@ with the limit before and after.
 - **What can be overridden.** `--rate` applies only to a limiter configured with an `Interval`, and
   `--max-concurrent` only to one configured with a `HoldTTL`; `--burst` always applies. The resource must
   appear in `flywheel limits`: a limiter creates its row on its first `Acquire`.
+- **When the limiter itself fails.** A runner whose `Acquire` returns an error logs
+  `jobs: limiter failed; admitting anyway` and claims without the gate. With
+  `RunnerConfig.LimiterFailClosed` it claims nothing and backs off as after a failed poll
+  (`jobs: poll failed`): set it where going over the budget costs more than waiting.
 - **Clear it when the incident ends.** An override outlives the incident until someone clears it:
   `flywheel limits set provider:x --max-concurrent none` (each flag left out keeps its override), and
   `flywheel queues concurrency exports none`. `flywheel limits` and `flywheel queues --json`
@@ -760,11 +773,12 @@ within `ListNodesParams.StaleAfter`, a minute by default:
   node's clock and judged by the reader's, so a reader whose clock runs ahead of the node's by more than
   `StaleAfter` sees it stale.
 
-**How long node rows are kept.** A registering Node that runs a Scheduler deletes the rows of nodes whose
-last heartbeat is older than `SchedulerConfig.NodeRetention` (7 days by default), at start and then
-hourly. A Node without a Scheduler prunes nothing, so the setting on the node that runs your Scheduler
-governs the fleet. A stale node stays listed until then; `flywheel nodes --stopped-since 24h` also lists
-the nodes that stopped in the last day, as far back as retention keeps them.
+**How long node rows are kept.** The registering Node whose Scheduler leads deletes the rows of nodes whose last
+heartbeat is older than `SchedulerConfig.NodeRetention` (7 days by default), at start and then hourly. A Node without
+a Scheduler prunes nothing, and neither does a Scheduler outside a registering Node, so the setting on the node that
+leads governs the fleet: give every scheduler the same one. A stale node stays listed until then;
+`flywheel nodes --stopped-since 24h` also lists the nodes that stopped in the last day, as far back as retention keeps
+them.
 
 <br>
 
@@ -815,6 +829,8 @@ declared schedule, stop the process rather than leave it drained.
 **3. Deploy the fix, or the previous release.** Stop the drained processes and start the good build. Confirm it
 with `flywheel nodes`: every live node shows the good version. The previous release runs on the newer schema,
 so going back needs no migration ([Stats and the upgrade that brings them](#stats-and-the-upgrade-that-brings-them)).
+The exception is a SQLite file and a release that stores its times in another zone
+([Upgrading](UPGRADING.md#sqlite-times-are-in-utc)).
 
 **Rolling back past a new kind discards its jobs.** The previous release doesn't register a kind the bad one
 added, and a runner discards a job of an unknown kind once it is older than `RunnerConfig.UnknownKindGrace`,
@@ -915,7 +931,7 @@ them:
 - **An attempt whose process died counts as running until the sweep reclaims it,** about two minutes at the
   defaults: the lease, the reclaim grace, and the sweep interval. A scheduler must be running for that.
 - **A count that keeps being replaced by new jobs** is a runner that isn't seeing the pause: one with
-  `QueueStateRefresh` negative, one serving a queue the stop missed, or one of a release without queue pause.
+  `QueueStateRefresh` negative, or one serving a queue the stop missed.
   `flywheel jobs running --json` names each job's queue and executor.
 - **Expect lag alarms.** `flywheel_queue_ready` and `flywheel_queue_oldest_ready_seconds` count the jobs of a
   paused queue, so both climb until the restart.
@@ -1068,12 +1084,12 @@ PostgreSQL, give the hub a `DB` on pgx: `pgxexec.Wrap`, or `WrapSQL` over a `*sq
 
 ## Symptom: jobs deferred or discarded as `jobs: unknown job kind`
 
-A runner that claims a job of a kind its `Registry` does not register runs nothing. While the job is
-younger than `RunnerConfig.UnknownKindGrace` (15 minutes from its enqueue by default) it defers the job,
-a snooze that spends none of its retry budget, for a runner that does register the kind; past the window
-it discards the job. Each deferral is due again after one second, doubling per claim up to a minute, so a
-job no runner registers writes at most 21 `job_runs` rows over the default window. The README's
-**Rolling deploys and new job kinds** covers the mechanism and how to ship a new kind.
+A runner that claims a job of a kind its `Registry` does not register runs nothing. While the job is younger than
+`RunnerConfig.UnknownKindGrace` (15 minutes from its enqueue by default) it defers the job, a snooze that spends none
+of its retry budget, for a runner that does register the kind; past the window it discards the job. Each deferral is
+due again after one second, doubling per claim up to a minute, so a job no runner registers writes at most 21
+`job_runs` rows over the default window. [Rolling deploys and new job
+kinds](guides/deploys-and-kinds.md#rolling-deploys-and-new-job-kinds) covers the mechanism and how to ship a new kind.
 
 **Log lines.**
 
@@ -1171,7 +1187,8 @@ transaction, so it will not take a table-wide lock or exhaust the bind-parameter
 run for a long time and generate significant WAL clearing a large backlog. Enable it during a low-load
 window the first time, and consider a tighter `RetentionBatchSize` and a `RetentionMaxBatches` ceiling
 to bound the work each pass does. A pass that ends on its `RetentionMaxBatches` ceiling every tick is
-logged, so "retention can never keep up with its window" is visible rather than silent.
+logged as `jobs: retention sweep stopped on its batch ceiling`: a run of those lines means the window can't be
+kept at that ceiling.
 
 **The host-FK caveat.** The runtime declares no foreign keys of its own, so retention deleting a
 terminal job and its `job_runs` is safe. But if *your* schema declares a foreign key onto `job_runs.id`
@@ -1237,7 +1254,7 @@ concerns, at warn, carrying the fence and the holder:
 | `jobs: scheduler leadership lost to another holder` | A renewal found the lease another scheduler's. |
 | `jobs: scheduler leader fence check failed; standing down` | A pass found the lease another scheduler's: it wrote nothing. |
 | `jobs: scheduler leadership resigned` (info) | Its `Run` returned, and it gave the lease up. |
-| `jobs: scheduler lease renewal failed` / `leader election failed` | One renewal or campaign failed, usually the database; the next one retries. |
+| `jobs: scheduler lease renewal failed`, `jobs: scheduler leader election failed` | One renewal or campaign failed, usually the database; the next one retries. |
 
 A stand-down followed by a gain on another process is a takeover working as designed. A stand-down every
 few minutes on a healthy fleet means renewals are slow: check the database's latency, then
@@ -1267,13 +1284,49 @@ predecessor still alive is deposed at its next pass. Leave it off wherever more 
 the database: two would depose each other at each start, which reads in the logs as `leadership lost to
 another holder` after every deploy or restart.
 
-**Turning it off.** `SchedulerConfig.Election: ElectionOff` makes every scheduler run every activity, as
-releases before the election did: two then double the sweep, retention and sampling. It exists to compare
+**Turning it off.** `SchedulerConfig.Election: ElectionOff` makes every scheduler run every activity: two then
+double the sweep, retention and sampling. It exists to compare
 the two, not for production.
 
-**Before upgrading.** A release with the election needs `job_leaders`: run `flywheel migrate` (or
-`Migrate`), or apply the new schema file with your migration tool, before you deploy it. A scheduler that
-elects refuses to start without the table, with `ErrSchemaOutdated` naming it.
+**It needs a table.** A scheduler that elects refuses to start without `job_leaders`, with `ErrSchemaOutdated`
+naming it: run `flywheel migrate` (or `Migrate`), or apply the schema file with your migration tool, before you
+deploy.
+
+<br>
+
+## Symptom: `jobs: maintenance pass took longer than its interval`
+
+One of the scheduler's activities took longer than its own interval, so its cadence is not being met. The line is
+logged at warn, once per slow pass, with `activity`, `elapsed` and `interval`. The passes it missed are dropped,
+not queued behind it, and the other activities run on their own cadence meanwhile. One line is one slow pass. A
+run of them for the same `activity` means:
+
+- **`sweep`:** crashed jobs wait longer to come back. Check the database's load, then `flywheel_sweep_reclaimed_total`:
+  a deep backlog of expired leases takes several batches to clear.
+- **`retention`:** the backlog is deeper than one interval clears. Cap each pass with `RetentionMaxBatches`, or
+  raise `RetentionInterval`.
+- **`periodic`:** a tick enqueues more, or slower, than its second allows. Check insert latency, and how many
+  schedules share a due time.
+- **`stats`, `queue samples`, `health`, `reconcile`:** the database is slow, or the interval is shorter than the
+  read needs: raise it.
+
+<br>
+
+## Symptom: a SQLite process claims nothing after an upgrade
+
+Every time is stored in UTC on SQLite, and earlier releases stored most of them in the machine's zone. The first
+runner, scheduler, sweep or prune on such a file rewrites them, and claims, fires, reclaims or prunes nothing until
+that has succeeded:
+
+| Line | Level | Meaning |
+|---|---|---|
+| `jobs: rewriting stored times in UTC; nothing is claimed until it is done` | info | the rewrite has started |
+| `jobs: rewrote stored times in UTC` | info | it finished, and work goes on |
+| `jobs: scheduler waiting: rewriting stored times in UTC failed` | error | the scheduler could not finish it, and tries again within 30 seconds |
+
+A failure is usually `SQLITE_BUSY`: another process holds the file's write lock. **Stop every process of the older
+release**, which would also misread the rewritten times. [Time](DATABASE.md#time) has the details, and
+[Upgrading](UPGRADING.md#sqlite-times-are-in-utc) the order of the steps.
 
 <br>
 
@@ -1380,7 +1433,7 @@ the skip while no scheduler runs, or pause the schedule first: a resume, too, mo
 without running what was missed. A schedule that should never replay what it missed wants a catch-up
 policy instead (`catch_up: none` or `latest` in `flywheel.yaml`, `CatchUp` in code), and one that should
 never run twice at once wants `overlap: skip`
-([Overlap and catch-up](../README.md#overlap-and-catch-up)).
+([Overlap and catch-up](guides/periodic-jobs.md#overlap-and-catch-up)).
 
 **Reading the skips.** Each bucket a policy skips is logged at debug as `jobs: periodic fire skipped`, with
 `slug`, `bucket`, and `reason`. A steady run of `overlap` for one schedule means its jobs take longer than
@@ -1409,7 +1462,8 @@ migrate before deploying this binary: …
 ```
 
 and claims nothing. Migrate and restart it. A binary of the previous release is fine against the migrated
-schema, so the rollback is a redeploy.
+schema, so the rollback is a redeploy, except on SQLite across the release that moved its times to UTC
+([Upgrading](UPGRADING.md#sqlite-times-are-in-utc)).
 
 **`flywheel doctor` after an upgrade** reports what the migration added, index parity, and the rollup's
 lag:
@@ -1456,12 +1510,12 @@ matter.
 
 ## Symptom: `Migrate` refuses an unversioned database
 
-`Migrate`, `flywheel migrate`, `flywheel serve` or `flywheel doctor` fails with `ErrSchemaUnversioned`.
-The database has the runtime's tables but no `job_schema_migrations`, or an empty one, and nothing has
-changed. If `Migrate` owns the schema, the database was last migrated by v0.43 or an older release: drop
-the empty table if there is one, run v0.47.0's `flywheel migrate` once, then this release's. If your own migration tool owns the schema, don't run
-these commands against it. [A database without a version
-table](DATABASE.md#a-database-without-a-version-table) has both routes.
+`Migrate`, `flywheel migrate`, `flywheel serve` or `flywheel doctor` fails with `ErrSchemaUnversioned`. The database
+has the runtime's tables but no `job_schema_migrations`, or an empty one, and nothing has changed. If `Migrate` owns
+the schema, the database was last migrated by v0.43 or an older release: drop the empty table if there is one, run
+v0.47.0's `flywheel migrate` once, then this release's. If your own migration tool owns the schema, don't run these
+commands against it. [A database without a version table](DATABASE.md#a-database-without-a-version-table) has both
+routes.
 
 <br>
 
@@ -1501,10 +1555,9 @@ each one is a real change in behavior. On PostgreSQL, run each fix in a quiet mo
 | `primary key …, expected (…)` | restore the expected primary key; keep yours as a unique index if you need it |
 | `jobs.kind: missing (…)` | add the column with a default, fill it, and drop the default only if the expected definition has none |
 
-**On SQLite**, a column's type can't be changed in place. Rebuild the table: create it under a new name with
-the expected definition (the first expected catalog, `internal/core/catalogs/sqlite/0001_baseline.json`,
-lists it), copy the rows, drop the old table, rename the new one, and re-run `Migrate` to restore its
-indexes. Do it with every process stopped.
+**On SQLite**, a column's type can't be changed in place. Rebuild the table: create it under a new name with the
+expected definition (the last file in `internal/core/catalogs/sqlite` lists every table's columns), copy the rows,
+drop the old table, rename the new one, and re-run `Migrate` to restore its indexes. Do it with every process stopped.
 
 **What is safe to leave.** A difference the runtime works with unchanged never stops `Migrate`: a `uuid` id
 column, `varchar` where the runtime declares `text`, a default on a column the runtime always writes, and on
@@ -1516,7 +1569,7 @@ indexes and constraints of your own on the runtime's tables are never reported.
 
 ## Not yet available
 
-Two things an operator may look for don't exist. Each has a workaround, and a contribution is welcome.
+Two things an operator may look for don't exist. Each has a workaround.
 
 **Pausing a kind.** A pause holds a queue, a schedule, a parent's children, or one job, never a kind.
 

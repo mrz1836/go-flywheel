@@ -2,6 +2,7 @@ package flywheel_test
 
 import (
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -9,6 +10,39 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// TestGuideSnippetsCompile holds each guide's marked Go blocks to the test file
+// named after it: docs/guides/some-page.md is compiled by guide_some_page_test.go,
+// as the runbook is by runbook_test.go. A guide that marks a block without that
+// file fails, and so does a file whose guide, or whose guide's markers, are gone.
+func TestGuideSnippetsCompile(t *testing.T) {
+	t.Parallel()
+	pages, err := filepath.Glob("docs/guides/*.md")
+	require.NoError(t, err)
+	require.NotEmpty(t, pages, "docs/guides holds the guides")
+	sources, err := filepath.Glob("guide_*_test.go")
+	require.NoError(t, err)
+
+	compiled := map[string]bool{}
+	for _, page := range pages {
+		slug := strings.TrimSuffix(filepath.Base(page), ".md")
+		source := "guide_" + strings.ReplaceAll(slug, "-", "_") + "_test.go"
+		raw, err := os.ReadFile(page) //nolint:gosec // a page the glob above found
+		require.NoError(t, err)
+		marked := strings.Contains(string(raw), "<!-- snippet:")
+		if !marked && !slices.Contains(sources, source) {
+			continue
+		}
+		compiled[source] = true
+		t.Run(slug, func(t *testing.T) {
+			t.Parallel()
+			requireSnippetsCompiled(t, page, source)
+		})
+	}
+	for _, source := range sources {
+		assert.True(t, compiled[source], "%s names no page in docs/guides", source)
+	}
+}
 
 // requireSnippetsCompiled checks that the marked Go blocks of the page at
 // pagePath and the snippet regions of the test file at sourcePath are the same
