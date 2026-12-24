@@ -1,0 +1,30 @@
+$ flywheel jobs ls
+[1mID[0m                                    [1mKIND[0m            [1mQUEUE[0m    [1mSTATE[0m      [1mATTEMPT[0m  [1mENQUEUED[0m
+01a2a631-a83e-7c0a-923a-bddc35b75ca3  nightly_report  default  available  0        2026-12-23 22:56:41
+01a2a631-a376-7dea-a8ec-fc2a3b5f5223  sync_customer   default  [33mretryable[0m  2        2026-12-23 22:56:40
+01a2a631-841d-7bcb-9d74-9e47678f4551  send_receipt    default  [32msucceeded[0m  2        2026-12-23 22:56:32
+01a2a631-8406-7cc1-b31b-4cd8865cb7cf  send_receipt    default  [32msucceeded[0m  1        2026-12-23 22:56:32
+01a2a631-83f2-7298-9d48-6159566a2098  charge_card     default  [1;31mdiscarded[0m  1        2026-12-23 22:56:32
+
+$ flywheel jobs inspect 01a2a631-841d-7bcb-9d74-9e47678f4551
+Job 01a2a631-841d-7bcb-9d74-9e47678f4551
+  kind:     send_receipt
+  queue:    default
+  state:    [32msucceeded[0m
+  attempt:  2/25
+  priority: 100
+  enqueued: 2026-12-23 22:56:32
+  scheduled: 2026-12-23 22:56:34
+  finalized: 2026-12-23 22:56:34
+  metadata: {}
+  args: {"order":1042}
+  runs:     2
+[1m  RUN ID[0m                                [1mOUTCOME[0m  [1mEXECUTOR[0m  [1mSTARTED[0m
+  01a2a631-8a22-783d-ad86-bbd3a17267f4  [32msuccess[0m  -         22:56:34
+  01a2a631-8501-7b8d-a7f7-2b4dd15c9891  [1;31merror[0m    -         22:56:32
+
+  run 01a2a631-8a22-783d-ad86-bbd3a17267f4 (success):
+    output: {"message_id":"msg_8f2c","to":"ada@example.com"}
+
+  run 01a2a631-8501-7b8d-a7f7-2b4dd15c9891 (error):
+    error:  mail server: 421 try again later
