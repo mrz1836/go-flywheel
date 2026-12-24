@@ -43,34 +43,34 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"client.go keyHoldersSQL": {
 			unscoped: "the unique indexes have no deleted_at condition, so a soft-deleted job still holds its key",
 		},
-		"driver.go barrierGateSQL": {
+		"barrier.go barrierGateSQL": {
 			unscoped: "a deleted parent's barrier is locked too, so a finishing child and a restore take turns",
 		},
-		"driver.go barrierLockSQL": {
+		"barrier.go barrierLockSQL": {
 			unscoped: "it reads deleted_at under the lock, and a deleted parent's barrier does not fire",
 		},
-		"driver.go barrierRoutingSQL": {
+		"barrier.go barrierRoutingSQL": {
 			unscoped: "a job deleted under its attempt still has its routing; the fence after it finds the claim lost",
 		},
-		"driver.go attemptJobStateSQL": {
+		"finalize.go attemptJobStateSQL": {
 			unscoped: "a worker hears that its job was cancelled even when the job was deleted since",
 		},
-		"driver.go barrierSiblingsSQL": {filters: true},
-		"driver.go clearBarrierSQL":    {filters: true},
-		"driver.go crashStaleStubs": {
+		"barrier.go barrierSiblingsSQL": {filters: true},
+		"barrier.go clearBarrierSQL":    {filters: true},
+		"sweep.go crashStaleStubs": {
 			unscoped: "the job ids come from the reclaim, which already left soft-deleted jobs out",
 		},
-		"driver.go finalizeFenceSQL": {filters: true},
+		"finalize.go finalizeFenceSQL": {filters: true},
 		"driver.go insertRunStubSQL": {
 			unscoped: "a job soft-deleted while it was claimed still has its attempt recorded; only a missing row has none",
 		},
 		"driver.go insertRunStubPostgresSQL": {
 			unscoped: "a job soft-deleted while it was claimed still has its attempt recorded; only a missing row has none",
 		},
-		"driver.go jobExistsSQL": {
+		"finalize.go jobExistsSQL": {
 			unscoped: "it asks whether the row is gone, which a soft delete does not make it",
 		},
-		"driver.go liveJobStateSQL":                        {filters: true},
+		"finalize.go liveJobStateSQL":                      {filters: true},
 		"driver.go renewLeaseSQL":                          {filters: true},
 		"driver.go renewLeasePostgresSQL":                  {filters: true},
 		"driver_postgres.go postgresDriver.Dequeue":        {filters: true},
@@ -139,11 +139,11 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"retention_status.go retentionOldest": {
 			unscoped: "it reports what a retention pass would delete, which includes soft-deleted jobs",
 		},
-		"runner.go Runner.pendingCount": {filters: true},
-		"schedule.go retryActiveKeySQL": {filters: true},
-		"schedule.go scopeBatch":        {filters: true},
-		"schedule.go scopeByParent #1":  {filters: true},
-		"schedule.go scopeByParent #2":  {filters: true},
+		"runner.go Runner.pendingCount":     {filters: true},
+		"job_controls.go retryActiveKeySQL": {filters: true},
+		"job_controls.go scopeBatch":        {filters: true},
+		"job_controls.go scopeByParent #1":  {filters: true},
+		"job_controls.go scopeByParent #2":  {filters: true},
 		"seed.go seedJobSQL": {
 			unscoped: "a soft-deleted job's history can still be seeded, as before the executor path",
 		},

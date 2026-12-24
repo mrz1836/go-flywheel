@@ -182,7 +182,7 @@ func writeSeededRun(ctx context.Context, ex Executor, row *jobRunRow, failed boo
 		return fmt.Errorf("flywheel: SeedRun: read job: %w", err)
 	}
 	if failed {
-		fingerprint := fingerprintOf(row.Kind, "", derefString(row.ErrorMessage), nil)
+		fingerprint := fingerprintOf(row.Kind, "", deref(row.ErrorMessage), nil)
 		row.ErrorFingerprint = &fingerprint
 	}
 

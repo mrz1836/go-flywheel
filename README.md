@@ -2604,9 +2604,9 @@ declared periodics present.
 
 Independence is the point. A slow retention prune must not delay the lease sweep, because the sweep is
 the only path by which work lost to a crashed process comes back. An activity also never overlaps
-itself: a tick that arrives while its predecessor is still running is skipped and logged at warn with
-a **consecutive** skip count. One skip is a slow pass; a climbing count is a cadence your deployment
-needs to widen.
+itself: the next pass starts only once the last has ended. One that takes longer than its interval is logged
+at warn, as `jobs: maintenance pass took longer than its interval`, with the time it took. One is a slow pass;
+one after another means the interval is too short for your deployment.
 
 ```go
 driver := flywheel.NewPostgresDriver(db)

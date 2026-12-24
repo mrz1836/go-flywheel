@@ -536,23 +536,8 @@ const (
 // soft-deleted or not, on ex.
 func historyJobs(ctx context.Context, ex Executor, ids []string) ([]jobRow, error) {
 	var args sqlArgs
-	rows, err := ex.Query(ctx, fmt.Sprintf(historyJobsSQL, args.bindList(ids)), args.vals...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []jobRow
-	for rows.Next() {
-		var job jobRow
-		if err := rows.Scan(&job.ID, &job.State, &job.Attempt); err != nil {
-			return nil, err
-		}
-		out = append(out, job)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	query := fmt.Sprintf(historyJobsSQL, args.bindList(ids))
+	return queryAll(ctx, ex, func(r *jobRow) []any { return []any{&r.ID, &r.State, &r.Attempt} }, query, args.vals...)
 }
 
 // historyRuns reads the job id, attempt, outcome, and finish time of the run at
@@ -570,23 +555,9 @@ func historyRuns(ctx context.Context, ex Executor, jobs []jobRow) ([]jobRunRow, 
 		pairs.WriteString("(" + args.bind(job.ID) + "," + args.bind(job.Attempt) + ")")
 	}
 	pairs.WriteByte(')')
-	rows, err := ex.Query(ctx, fmt.Sprintf(historyRunsSQL, pairs.String()), args.vals...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []jobRunRow
-	for rows.Next() {
-		var run jobRunRow
-		if err := rows.Scan(&run.JobID, &run.Attempt, &run.Outcome, &run.FinishedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, run)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	return queryAll(ctx, ex, func(r *jobRunRow) []any {
+		return []any{&r.JobID, &r.Attempt, &r.Outcome, &r.FinishedAt}
+	}, fmt.Sprintf(historyRunsSQL, pairs.String()), args.vals...)
 }
 
 // resumedNextRun is the next_run_at a resume writes for row at now: row's own

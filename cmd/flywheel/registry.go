@@ -24,16 +24,7 @@ type execSpec struct {
 }
 
 // toArgs converts the spec into the worker's args type.
-func (e execSpec) toArgs() workers.ExecArgs {
-	return workers.ExecArgs{
-		Command:        e.Command,
-		Args:           e.Args,
-		Env:            e.Env,
-		Dir:            e.Dir,
-		Stdin:          e.Stdin,
-		TimeoutSeconds: e.TimeoutSeconds,
-	}
-}
+func (e execSpec) toArgs() workers.ExecArgs { return workers.ExecArgs(e) }
 
 // httpSpec is the YAML form of an http schedule's request.
 type httpSpec struct {
@@ -46,16 +37,7 @@ type httpSpec struct {
 }
 
 // toArgs converts the spec into the worker's args type.
-func (h httpSpec) toArgs() workers.HTTPArgs {
-	return workers.HTTPArgs{
-		Method:         h.Method,
-		URL:            h.URL,
-		Headers:        h.Headers,
-		Body:           h.Body,
-		TimeoutSeconds: h.TimeoutSeconds,
-		SuccessStatus:  h.SuccessStatus,
-	}
-}
+func (h httpSpec) toArgs() workers.HTTPArgs { return workers.HTTPArgs(h) }
 
 // shellSpec is the YAML form of a shell schedule's script.
 type shellSpec struct {
@@ -70,18 +52,7 @@ type shellSpec struct {
 }
 
 // toArgs converts the spec into the worker's args type.
-func (s shellSpec) toArgs() workers.ShellArgs {
-	return workers.ShellArgs{
-		Script:         s.Script,
-		Inline:         s.Inline,
-		Args:           s.Args,
-		Shell:          s.Shell,
-		Env:            s.Env,
-		Dir:            s.Dir,
-		Stdin:          s.Stdin,
-		TimeoutSeconds: s.TimeoutSeconds,
-	}
-}
+func (s shellSpec) toArgs() workers.ShellArgs { return workers.ShellArgs(s) }
 
 // pythonSpec is the YAML form of a python schedule's program.
 type pythonSpec struct {
@@ -97,19 +68,7 @@ type pythonSpec struct {
 }
 
 // toArgs converts the spec into the worker's args type.
-func (p pythonSpec) toArgs() workers.PythonArgs {
-	return workers.PythonArgs{
-		Script:         p.Script,
-		Module:         p.Module,
-		Inline:         p.Inline,
-		Args:           p.Args,
-		Interpreter:    p.Interpreter,
-		Env:            p.Env,
-		Dir:            p.Dir,
-		Stdin:          p.Stdin,
-		TimeoutSeconds: p.TimeoutSeconds,
-	}
-}
+func (p pythonSpec) toArgs() workers.PythonArgs { return workers.PythonArgs(p) }
 
 // mageSpec is the YAML form of a mage schedule's targets.
 type mageSpec struct {
@@ -121,15 +80,7 @@ type mageSpec struct {
 }
 
 // toArgs converts the spec into the worker's args type.
-func (m mageSpec) toArgs() workers.MageArgs {
-	return workers.MageArgs{
-		Targets:        m.Targets,
-		Binary:         m.Binary,
-		Dir:            m.Dir,
-		Env:            m.Env,
-		TimeoutSeconds: m.TimeoutSeconds,
-	}
-}
+func (m mageSpec) toArgs() workers.MageArgs { return workers.MageArgs(m) }
 
 // workerKind returns the registered worker kind a schedule entry targets.
 func (s ScheduleEntry) workerKind() string {

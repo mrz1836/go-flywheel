@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"log/slog"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,92 +12,38 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// skippedTickMessage is the warn line an overlapping tick emits.
-const skippedTickMessage = "jobs: maintenance tick skipped, previous pass still running"
+// slowPassMessage is the warn line a pass longer than its interval emits.
+const slowPassMessage = "jobs: maintenance pass took longer than its interval"
 
-// TestActivitySkipsATickWhosePredecessorIsStillRunning covers the guard at the
-// unit the guard lives on. A pass that outlasts its interval must skip the next
-// tick rather than run concurrently with itself — two overlapping retention
-// passes would delete from the same window twice.
-func TestActivitySkipsATickWhosePredecessorIsStillRunning(t *testing.T) {
+// TestActivityWarnsWhenAPassOutlastsItsInterval proves a pass that takes longer
+// than the activity's interval is logged with the activity's name, and that one
+// within it is not.
+func TestActivityWarnsWhenAPassOutlastsItsInterval(t *testing.T) {
 	t.Parallel()
 
-	release := make(chan struct{})
-	entered := make(chan struct{}, 1)
-	var runs atomic.Int64
-
-	a := &activity{
-		name:     "slow",
-		interval: time.Millisecond,
-		run: func(context.Context) {
-			runs.Add(1)
-			entered <- struct{}{}
-			<-release
-		},
-	}
 	handler := &captureHandler{}
 	logger := slog.New(handler)
 
-	// Start a pass and park it inside run.
-	go a.tick(context.Background(), logger)
-	<-entered
+	quick := &activity{name: "quick", interval: time.Hour, run: func(context.Context) {}}
+	quick.tick(context.Background(), logger)
+	require.False(t, handler.has(slowPassMessage), "a pass within its interval is not logged")
 
-	// A tick arriving while that pass is parked is skipped, not queued.
-	a.tick(context.Background(), logger)
-	a.tick(context.Background(), logger)
+	slow := &activity{name: "slow", interval: time.Millisecond}
+	slow.run = func(context.Context) {
+		for start := time.Now(); time.Since(start) <= slow.interval; {
+			runtime.Gosched()
+		}
+	}
+	slow.tick(context.Background(), logger)
 
-	assert.EqualValues(t, 1, runs.Load(), "the overlapping ticks did not run the work")
-	require.True(t, handler.has(skippedTickMessage), "a skipped tick is logged")
-
-	records := handler.recordsFor(skippedTickMessage)
-	require.Len(t, records, 2)
+	records := handler.recordsFor(slowPassMessage)
+	require.Len(t, records, 1)
 	assert.Equal(t, "slow", records[0].attrs["activity"].String(),
 		"the log names which activity fell behind")
-	assert.EqualValues(t, 1, records[0].attrs["consecutive_skips"].Int64())
-	assert.EqualValues(t, 2, records[1].attrs["consecutive_skips"].Int64(),
-		"consecutive skips accumulate while the pass is still running")
-
-	close(release)
-}
-
-// TestActivityResetsTheSkipCountAfterAPassCompletes pins the word
-// "consecutive". A monotonically climbing lifetime counter cannot distinguish a
-// system that fell behind once an hour ago from one that is falling behind now,
-// which is the entire diagnostic value of the number.
-func TestActivityResetsTheSkipCountAfterAPassCompletes(t *testing.T) {
-	t.Parallel()
-
-	release := make(chan struct{})
-	entered := make(chan struct{}, 1)
-	var slow atomic.Bool
-	slow.Store(true)
-
-	a := &activity{
-		name:     "bursty",
-		interval: time.Millisecond,
-		run: func(context.Context) {
-			if slow.Load() {
-				entered <- struct{}{}
-				<-release
-			}
-		},
-	}
-	handler := &captureHandler{}
-	logger := slog.New(handler)
-
-	go a.tick(context.Background(), logger)
-	<-entered
-	a.tick(context.Background(), logger) // skip 1
-	a.tick(context.Background(), logger) // skip 2
-	require.EqualValues(t, 2, a.skips.Load())
-
-	// Let the slow pass finish, then run a fast one to completion.
-	slow.Store(false)
-	close(release)
-	require.Eventually(t, func() bool { return !a.running.Load() }, time.Second, time.Millisecond)
-	a.tick(context.Background(), logger)
-
-	assert.EqualValues(t, 0, a.skips.Load(), "a completed pass resets the consecutive count")
+	assert.Equal(t, "1ms", records[0].attrs["interval"].String())
+	elapsed, err := time.ParseDuration(records[0].attrs["elapsed"].String())
+	require.NoError(t, err)
+	assert.Greater(t, elapsed, slow.interval)
 }
 
 // TestActivityLoopStopsOnContextCancel proves the loop exits on cancellation,
@@ -222,8 +169,8 @@ func TestSchedulerRunWaitsForInFlightPasses(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// A hand-built activity set is the honest way to drive this: the guard and
-	// the wait live on activity, and Run's contract is that it waits for them.
+	// A hand-built activity set is the honest way to drive this: the loop
+	// lives on activity, and Run's contract is that it waits for them.
 	acts := []*activity{{
 		name:     "slow",
 		interval: time.Millisecond,

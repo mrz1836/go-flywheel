@@ -459,29 +459,19 @@ func runFinishKeys(ctx context.Context, ex Executor, jobIDs []string) ([]runFini
 	if dialectOf(ex) == DialectPostgres {
 		query += ` FOR UPDATE`
 	}
-	rows, err := ex.Query(ctx, query, a.vals...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
 	var (
 		keys     []runFinishKey
 		finished *time.Time
 		id       string
 	)
-	dest := []any{&finished, &id} // one list for every row (see queryStrings)
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
+	if err := scanEach(ctx, ex, []any{&finished, &id}, func() {
 		if finished != nil {
 			keys = append(keys, runFinishKey{FinishedAt: *finished, ID: id})
 		}
-	}
-	if err := rows.Err(); err != nil {
+	}, query, a.vals...); err != nil {
 		return nil, err
 	}
-	return keys, rows.Close()
+	return keys, nil
 }
 
 // finishDeleteChunk is the number of finish-log keys deleted per statement:

@@ -106,52 +106,23 @@ const nextHoldExpirySQL = `SELECT expires_at FROM limiter_holds WHERE resource =
 // queryLimiterBuckets runs query, a read of limiter_buckets selecting resource,
 // tokens, updated_at and the three overrides, on ex and returns its rows.
 func queryLimiterBuckets(ctx context.Context, ex Executor, query string, args []any) ([]limiterBucketRow, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var (
-		out []limiterBucketRow
-		row limiterBucketRow
-	)
-	dest := []any{
-		&row.Resource, &row.Tokens, &row.UpdatedAt, &row.MaxConcurrentOverride, &row.RateOverride, &row.BurstOverride,
-	}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
+	return queryAll(ctx, ex, func(r *limiterBucketRow) []any {
+		return []any{
+			&r.Resource, &r.Tokens, &r.UpdatedAt, &r.MaxConcurrentOverride, &r.RateOverride, &r.BurstOverride,
 		}
-		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	}, query, args...)
 }
 
 // sumLiveHolds runs query, a (resource, held) sum per resource, on ex and
 // returns the sums by resource.
 func sumLiveHolds(ctx context.Context, ex Executor, query string, args []any) (map[string]int64, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
 	var (
 		resource string
 		n        int64
+		out      = map[string]int64{}
 	)
-	out := map[string]int64{}
-	dest := []any{&resource, &n}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out[resource] = n
-	}
-	if err := rows.Err(); err != nil {
+	if err := scanEach(ctx, ex, []any{&resource, &n}, func() { out[resource] = n }, query, args...); err != nil {
 		return nil, err
 	}
-	return out, rows.Close()
+	return out, nil
 }

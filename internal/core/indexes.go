@@ -709,27 +709,13 @@ func readInstalledIndexDefs(ctx context.Context, ex Executor, extraNames []strin
 func scanIndexDefs(
 	ctx context.Context, ex Executor, out map[string]installedIndex, readsValid bool, query string, args ...any,
 ) error {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return err
+	var name string
+	idx := installedIndex{valid: true}
+	dest := []any{&name, &idx.def}
+	if readsValid {
+		dest = append(dest, &idx.valid)
 	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var name string
-		idx := installedIndex{valid: true}
-		dest := []any{&name, &idx.def}
-		if readsValid {
-			dest = append(dest, &idx.valid)
-		}
-		if err := rows.Scan(dest...); err != nil {
-			return err
-		}
-		out[name] = idx
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	return rows.Close()
+	return scanEach(ctx, ex, dest, func() { out[name] = idx }, query, args...)
 }
 
 // index-definition normalization regexes, compiled once.

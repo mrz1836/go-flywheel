@@ -56,24 +56,12 @@ type RunLogCapture struct {
 
 // lines resolves MaxLines against its default and its maximum.
 func (c RunLogCapture) lines() int {
-	switch {
-	case c.MaxLines <= 0:
-		return DefaultRunLogLines
-	case c.MaxLines > MaxRunLogLines:
-		return MaxRunLogLines
-	}
-	return c.MaxLines
+	return boundedOr(c.MaxLines, DefaultRunLogLines, MaxRunLogLines)
 }
 
 // bytes resolves MaxBytes against its default and its maximum.
 func (c RunLogCapture) bytes() int {
-	switch {
-	case c.MaxBytes <= 0:
-		return DefaultRunLogBytes
-	case c.MaxBytes > MaxRunLogBytes:
-		return MaxRunLogBytes
-	}
-	return c.MaxBytes
+	return boundedOr(c.MaxBytes, DefaultRunLogBytes, MaxRunLogBytes)
 }
 
 // runLogBuffer is one attempt's captured lines between its worker and the
@@ -465,29 +453,20 @@ func ListRunLogs(ctx context.Context, db Executor, runID string, p ListRunLogsPa
 // returns each row it reads as a RunLogLine: an empty slice, not nil, when
 // there is none.
 func queryRunLogLines(ctx context.Context, ex Executor, query string, args []any) ([]RunLogLine, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
 	var (
 		r   jobRunLogRow
 		out = []RunLogLine{}
 	)
 	dest := []any{&r.RunID, &r.Seq, &r.JobID, &r.LoggedAt, &r.Level, &r.Message, (*[]byte)(&r.Attrs)}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
+	if err := scanEach(ctx, ex, dest, func() {
 		out = append(out, RunLogLine{
 			Seq: int(r.Seq), LoggedAt: r.LoggedAt.UTC(), Level: slog.Level(r.Level).String(), Message: r.Message,
 			Attrs: runLogAttrs(r.Attrs),
 		})
-	}
-	if err := rows.Err(); err != nil {
+	}, query, args...); err != nil {
 		return nil, err
 	}
-	return out, rows.Close()
+	return out, nil
 }
 
 // runLogAttrs returns a stored line's attributes, compacted, or nil when it has

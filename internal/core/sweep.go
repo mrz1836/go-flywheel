@@ -3,7 +3,12 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
+	"sync"
+	"time"
 )
 
 // errSweepNeedsDB is returned by Sweep and SweepWithOptions without a database.
@@ -101,4 +106,416 @@ func sweepLeases(
 	}
 	observer.OnSweep(ctx, SweepEvent{Duration: duration, Reclaimed: n, Discarded: discarded, Jobs: jobs})
 	return n, err
+}
+
+// reclaimFunc is one dialect's expired-lease batch: it selects up to limit jobs
+// whose lease expired before cutoff (the sweep's now less DriverOpts.ReclaimGrace),
+// discards each one whose crashed attempt was
+// its last or spent its crash budget (spentAttempts, crashBudgetSpent) and
+// returns the rest to available, clears every fence token, and reports the jobs
+// it reclaimed in reclaim order. now stamps what the reclaim writes
+// (finalized_at, updated_at); cutoff alone decides which leases are expired.
+//
+// Its statements run on ex, the batch's transaction.
+//
+// The dialect passes this *up* into the shared loop rather than the loop
+// reaching *down* into the dialect, because Go embedding promotes methods
+// without dispatching them: a loop on baseDriver calling d.reclaimExpired would
+// bind to baseDriver's own copy, never the outer type's, and the SKIP LOCKED
+// path would silently never run.
+type reclaimFunc func(ctx context.Context, ex Executor, now, cutoff time.Time, limit int) ([]reclaimedJob, error)
+
+// reclaimedJob is one job a reclaim batch took from an expired lease: the state
+// the reclaim left it in, and what the sweep needs to crash its run stub, report
+// it, and check its parent's barrier.
+type reclaimedJob struct {
+	ID, State, Kind, Queue string
+	Attempt, MaxAttempts   int
+	ParentJobID            *string
+}
+
+// reclaimRow is one expired lease as a dialect's reclaim reads it, with the
+// lease that orders it. State is the state the reclaim applied.
+type reclaimRow struct {
+	ID          string
+	State       string
+	Kind        string
+	Queue       string
+	Attempt     int
+	MaxAttempts int
+	ParentJobID *string
+	LeasedUntil time.Time
+}
+
+// inReclaimOrder returns rows as reclaimed jobs, oldest expired lease first and
+// then by id. A PostgreSQL UPDATE returns its rows in no particular order, so
+// both dialects sort here and report a batch the same way.
+func inReclaimOrder(rows []reclaimRow) []reclaimedJob {
+	slices.SortStableFunc(rows, func(a, b reclaimRow) int {
+		if c := a.LeasedUntil.Compare(b.LeasedUntil); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	jobs := make([]reclaimedJob, len(rows))
+	for i, r := range rows {
+		jobs[i] = reclaimedJob{
+			ID: r.ID, State: r.State, Kind: r.Kind, Queue: r.Queue,
+			Attempt: r.Attempt, MaxAttempts: r.MaxAttempts, ParentJobID: r.ParentJobID,
+		}
+	}
+	return jobs
+}
+
+// spentAttempts reports whether a reclaimed attempt was the job's last, which is
+// one of the two things that make the sweep discard the job rather than return
+// it: the same budget rule a failed attempt's finalize applies (planFinalize).
+// The other is crashBudgetSpent.
+func spentAttempts(attempt, maxAttempts int) bool {
+	return attempt >= maxAttempts
+}
+
+// crashBudgetSpent reports whether a reclaim spends the job's crash budget: with
+// earlierCrashes recorded on its runs, the reclaim in progress is its
+// maxCrashes-th crash. The reclaim counts whether or not its attempt wrote a run.
+// A budget of zero or less is never spent (DriverOpts.MaxCrashes).
+func crashBudgetSpent(earlierCrashes, maxCrashes int) bool {
+	return maxCrashes > 0 && 1+earlierCrashes >= maxCrashes
+}
+
+// crashedRunCondition is the SQL condition, over a job_runs row aliased r, for a
+// run the lease sweep crashed: it reads crashed, or it was crashed and its
+// attempt's late finalize has since written its own outcome over it, superseded,
+// which keeps the job state the sweep recorded. Only the sweep writes a job
+// state on a run whose finalize was superseded, so this is the stats' own rule
+// (runAgg.observe), and a crash counts toward a crash budget exactly as it
+// counts in the stats. Both dialects' reclaims use it, so they cannot disagree.
+const crashedRunCondition = `(r.outcome = 'crashed' OR (r.superseded AND r.job_state IS NOT NULL))`
+
+// sweep runs reclaim in bounded batches until the backlog is drained or ctx is
+// cancelled, reporting the total reclaimed across every batch.
+//
+// It is the shared half of every dialect's Sweep: the loop, the bound, and the
+// cancellation contract are dialect-independent, and only the batch's reclaim
+// statement is not.
+//
+// Each batch's jobs are added to the report on ctx, if there is one, only once
+// the batch has committed, so a batch that rolls back reports nothing.
+//
+// There is deliberately no ceiling on the number of batches, where retention
+// has one. An unreclaimed lease is stalled work — a job no runner will pick up
+// until the sweep releases it — while an unpruned row is only storage. Stopping
+// a sweep early to bound its duty cycle would trade a recovery guarantee for
+// tidiness.
+func (d *baseDriver) sweep(ctx context.Context, now time.Time, reclaim reclaimFunc) (int, error) {
+	batchSize := d.opts.sweepBatchSize()
+	cutoff := now.Add(-d.opts.reclaimGrace())
+	report := sweepReportFrom(ctx)
+	reclaimed := 0
+	for {
+		// Cancellation is checked between batches only. Interrupting a batch
+		// mid-transaction would roll it back and lose work already done, and a
+		// batch is bounded by construction, so the wait is bounded too.
+		if err := ctx.Err(); err != nil {
+			return reclaimed, fmt.Errorf("jobs: sweep cancelled after %d reclaimed: %w", reclaimed, err)
+		}
+		swept, err := d.sweepBatch(ctx, now, cutoff, batchSize, reclaim)
+		if err != nil {
+			return reclaimed, err
+		}
+		reclaimed += len(swept)
+		report.add(swept)
+		// A short batch means the backlog is drained — not that it is empty. Under
+		// SKIP LOCKED it may instead mean a concurrent sweeper holds the rest,
+		// which the next sweep collects.
+		if len(swept) < batchSize {
+			return reclaimed, nil
+		}
+	}
+}
+
+// sweepBatch reclaims one bounded batch, crashes its stale run stubs, and runs
+// the barrier check for the parents of the jobs it discarded, inside a single
+// transaction, so a batch can never leave a job available or discarded with its
+// audit row still reading started, or end a generation without its continuation.
+// It returns the batch's jobs in reclaim order, each with its crashed run and the
+// state the reclaim applied.
+//
+// inTx opens the transaction on the driver's executor, so a SQLite DSN's
+// _txlock=immediate applies to it, and every statement in it is plain SQL on its
+// executor.
+func (d *baseDriver) sweepBatch(
+	ctx context.Context, now, cutoff time.Time, limit int, reclaim reclaimFunc,
+) ([]SweptJob, error) {
+	var swept []SweptJob
+	err := inTx(ctx, d.db, func(ex Executor) error {
+		jobs, err := reclaim(ctx, ex, now, cutoff, limit)
+		if err != nil {
+			return err
+		}
+		if len(jobs) == 0 {
+			return nil
+		}
+		runs, err := crashStaleStubs(ctx, ex, jobs, now)
+		if err != nil {
+			return fmt.Errorf("jobs: crash stale stubs: %w", err)
+		}
+		if err := fireDiscardedParentsBarriers(ctx, ex, jobs); err != nil {
+			return err
+		}
+		noteReclaimed(ctx, ex, jobs)
+		swept = make([]SweptJob, len(jobs))
+		for i, j := range jobs {
+			swept[i] = SweptJob{
+				JobEvent: JobEvent{
+					JobID: j.ID, RunID: runs[j.ID], Kind: j.Kind, Queue: j.Queue, Attempt: j.Attempt,
+				},
+				MaxAttempts: j.MaxAttempts,
+				State:       JobState(j.State),
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("jobs: sweep: %w", err)
+	}
+	return swept, nil
+}
+
+// noteReclaimed wakes the queues of the jobs a sweep batch returned to
+// available, once the batch commits, for the hub ctx carries. A discarded job
+// wakes nothing; its continuation, if it fired one, woke its own queue.
+func noteReclaimed(ctx context.Context, ex Executor, jobs []reclaimedJob) {
+	if wakeupsFrom(ctx) == nil {
+		return
+	}
+	var queues []string
+	for _, j := range jobs {
+		if j.State == string(StateAvailable) && !slices.Contains(queues, j.Queue) {
+			queues = append(queues, j.Queue)
+		}
+	}
+	noteRunnable(ctx, ex, queues...)
+}
+
+// sweepReportKey is the context key a sweep's report travels under.
+type sweepReportKey struct{}
+
+// sweepReport collects the jobs one Scheduler.Sweep reclaimed, as the built-in
+// drivers commit each batch.
+//
+// It travels on the context rather than through the Driver interface. Driver is
+// public and is wrapped (for metrics, tracing, or fault injection), so a new
+// Sweep result would break every implementation, and an optional interface found
+// by type assertion would be lost behind any wrapper. A wrapper that passes its
+// context through, as a wrapper does, carries the report for free.
+type sweepReport struct {
+	mu   sync.Mutex
+	jobs []SweptJob
+}
+
+// withSweepReport returns ctx carrying a fresh report, and the report.
+func withSweepReport(ctx context.Context) (context.Context, *sweepReport) {
+	report := &sweepReport{}
+	return context.WithValue(ctx, sweepReportKey{}, report), report
+}
+
+// sweepReportFrom returns the report ctx carries, or nil when it carries none: a
+// sweep called directly rather than through Scheduler.Sweep.
+func sweepReportFrom(ctx context.Context) *sweepReport {
+	report, _ := ctx.Value(sweepReportKey{}).(*sweepReport)
+	return report
+}
+
+// add appends one committed batch's jobs. A nil report ignores them.
+func (r *sweepReport) add(jobs []SweptJob) {
+	if r == nil || len(jobs) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.jobs = append(r.jobs, jobs...)
+}
+
+// list returns the jobs reported so far, in the order they were reclaimed.
+func (r *sweepReport) list() []SweptJob {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.jobs)
+}
+
+// crashedStub is one run stub the sweep marked crashed.
+type crashedStub struct {
+	ID      string
+	JobID   string
+	Attempt int
+}
+
+// crashedStubDest returns where a row of a stub's id, job id and attempt, in
+// that order, scans to.
+func crashedStubDest(s *crashedStub) []any { return []any{&s.ID, &s.JobID, &s.Attempt} }
+
+// crashStaleStubs marks the run stub of each reclaimed attempt crashed and logs
+// its finish, on ex, the batch's transaction — one statement per state the
+// reclaim applied on PostgreSQL, and a read and a write per state on SQLite, for
+// the reasons finalizeRunRow gives. It returns, per job, the run of its crashed
+// attempt: the stub at the job's attempt. A job whose process died before it
+// committed that stub has none.
+//
+// Only that stub is the sweep's to end. An older attempt of the same job can
+// still be running — a retry with RetryOpts.AllowRunning re-queued the job while
+// it ran — and its stub, still started, is left for that attempt's own finalize,
+// which records it as superseded. Crashing it too would count one reclaim as two
+// crashed attempts, and as two discards when the reclaim ended the job. An older
+// attempt whose process died as well keeps its stub started, as a cancelled
+// job's running attempt does.
+//
+// Each stub is found through its job's own attempt, keyed by the batch's job
+// ids, so a statement binds one value per job: the bound SweepBatchSize already
+// places on the reclaim. On PostgreSQL that is a data-modifying CTE per state:
+//
+//	WITH u AS (UPDATE job_runs SET finished_at = $1, job_state = $2, outcome = $3 FROM jobs j
+//	  WHERE j.id IN ($4,…) AND job_runs.job_id = j.id AND job_runs.attempt = j.attempt
+//	  AND job_runs.outcome = $n RETURNING job_runs.id, job_runs.job_id, job_runs.attempt, job_runs.finished_at),
+//	f AS (<the finish-log insert from u>) SELECT id, job_id, attempt FROM u
+//
+// The job ids come from the reclaim, which already left soft-deleted jobs out,
+// so the join adds no deleted_at condition.
+//
+// The stub records the state the reclaim applied to its job, so a crashed
+// attempt's effect on the job — back to available, or discarded when it ended
+// the job — is countable from runs alone, like every finalized attempt's.
+func crashStaleStubs(ctx context.Context, ex Executor, jobs []reclaimedJob, now time.Time) (map[string]string, error) {
+	byState := make(map[string][]string, 2)
+	for _, j := range jobs {
+		byState[j.State] = append(byState[j.State], j.ID)
+	}
+	finished := callClock(ctx, ex, now).utc().value()
+	upd := func(state string) map[string]any {
+		return map[string]any{
+			"outcome":     string(OutcomeCrashed),
+			"finished_at": finished,
+			"job_state":   state,
+		}
+	}
+	states := []string{string(StateAvailable), string(StateDiscarded)}
+
+	var stubs []crashedStub
+	if dialectOf(ex) == DialectPostgres {
+		for _, state := range states {
+			group := byState[state]
+			if len(group) == 0 {
+				continue
+			}
+			var a sqlArgs
+			set := setList(&a, upd(state))
+			crashed, err := queryAll(ctx, ex, crashedStubDest, `WITH u AS (UPDATE job_runs SET `+set+` FROM jobs j `+
+				`WHERE j.id IN `+a.bindList(group)+` AND job_runs.job_id = j.id AND job_runs.attempt = j.attempt `+
+				`AND job_runs.outcome = `+a.bind(string(OutcomeStarted))+
+				` RETURNING job_runs.id, job_runs.job_id, job_runs.attempt, job_runs.finished_at), `+
+				`f AS (`+fmt.Sprintf(finishLogInsert, "u", "")+`) SELECT id, job_id, attempt FROM u`, a.vals...)
+			if err != nil {
+				return nil, err
+			}
+			stubs = append(stubs, crashed...)
+		}
+	} else {
+		var err error
+		if stubs, err = crashStaleStubsSQLite(ctx, ex, jobs, states, upd); err != nil {
+			return nil, err
+		}
+	}
+
+	runs := make(map[string]string, len(stubs))
+	for _, s := range stubs {
+		runs[s.JobID] = s.ID
+	}
+	return runs, nil
+}
+
+// crashStaleStubsSQLite is crashStaleStubs without a data-modifying CTE: it
+// reads the batch's started stubs, keeps each one at its job's attempt, and
+// crashes those by run id, one update per state, before logging their finishes.
+// The single writer holds the batch's lock, so the read and the writes cannot
+// diverge:
+//
+//	SELECT id, job_id, attempt FROM job_runs WHERE job_id IN ($1,…) AND outcome = $n
+//	UPDATE job_runs SET finished_at = $1, job_state = $2, outcome = $3 WHERE id IN ($4,…)
+//	<the finish-log insert from job_runs> AND id IN ($1,…)
+func crashStaleStubsSQLite(
+	ctx context.Context, ex Executor, jobs []reclaimedJob, states []string, upd func(state string) map[string]any,
+) ([]crashedStub, error) {
+	ids := make([]string, len(jobs))
+	byID := make(map[string]reclaimedJob, len(jobs))
+	for i, j := range jobs {
+		ids[i] = j.ID
+		byID[j.ID] = j
+	}
+	var a sqlArgs
+	started, err := queryAll(ctx, ex, crashedStubDest, `SELECT id, job_id, attempt FROM job_runs WHERE job_id IN `+
+		a.bindList(ids)+` AND outcome = `+a.bind(string(OutcomeStarted)), a.vals...)
+	if err != nil {
+		return nil, err
+	}
+
+	var stubs []crashedStub
+	runsByState := make(map[string][]string, len(states))
+	for _, s := range started {
+		if j := byID[s.JobID]; s.Attempt == j.Attempt {
+			stubs = append(stubs, s)
+			runsByState[j.State] = append(runsByState[j.State], s.ID)
+		}
+	}
+	if len(stubs) == 0 {
+		return nil, nil
+	}
+	for _, state := range states {
+		if group := runsByState[state]; len(group) > 0 {
+			var u sqlArgs
+			set := setList(&u, upd(state))
+			if _, err := ex.Exec(ctx, `UPDATE job_runs SET `+set+` WHERE id IN `+u.bindList(group), u.vals...); err != nil {
+				return nil, err
+			}
+		}
+	}
+	runIDs := make([]string, len(stubs))
+	for i, s := range stubs {
+		runIDs[i] = s.ID
+	}
+	var f sqlArgs
+	if _, err := ex.Exec(ctx, fmt.Sprintf(finishLogInsert, "job_runs", " AND id IN "+f.bindList(runIDs)),
+		f.vals...); err != nil {
+		return nil, err
+	}
+	return stubs, nil
+}
+
+// reclaimUpdate is the jobs-row column set for a lease reclaim that returns the
+// job to the queue. Only SQLite's reclaim uses it (reclaimJobsSQL), with
+// reclaimDiscardUpdate for the jobs it discards. PostgreSQL's reclaim is one statement that decides each
+// row's state in place, with a CASE, so it spells the same columns out in its
+// SQL; a change here has to be made there too.
+//
+// Clearing the token is what makes the reclaim final: the attempt whose lease
+// just expired can no longer finalize over the next claim, and it cannot renew
+// the lease it no longer holds either. Dropping it would silently reopen the
+// double-execution window the fence exists to close.
+func reclaimUpdate(now time.Time) map[string]any {
+	return map[string]any{
+		"state":        string(StateAvailable),
+		"leased_until": nil,
+		"lease_token":  nil,
+		"updated_at":   now,
+	}
+}
+
+// reclaimDiscardUpdate is the jobs-row column set for a lease reclaim whose
+// crashed attempt was the job's last, or spent its crash budget: reclaimUpdate's
+// columns, with the job discarded and finalized at now, as a finalize discards a
+// job whose last attempt failed.
+func reclaimDiscardUpdate(now time.Time) map[string]any {
+	upd := reclaimUpdate(now)
+	upd["state"] = string(StateDiscarded)
+	upd["finalized_at"] = now
+	return upd
 }

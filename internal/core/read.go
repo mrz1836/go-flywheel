@@ -219,10 +219,7 @@ const MaxReadLimit = 200
 // readLimit resolves a list read's page size: def when limit is not positive,
 // and never more than MaxReadLimit.
 func readLimit(limit, def int) int {
-	if limit <= 0 {
-		return def
-	}
-	return min(limit, MaxReadLimit)
+	return boundedOr(limit, def, MaxReadLimit)
 }
 
 // ListRunsParams configures a ListRuns (or ChildOutputs) page. Limit caps the
@@ -351,28 +348,7 @@ func findJobView(ctx context.Context, ex Executor, id string) (JobView, error) {
 // queryJobRows runs query, a statement selecting jobViewColumns from jobs, on ex
 // and returns every row it reads.
 func queryJobRows(ctx context.Context, ex Executor, query string, args ...any) ([]jobRow, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var (
-		out []jobRow
-		row jobRow
-	)
-	// One destination list for every row: built in the loop, the variadic
-	// slice an interface's Scan takes escapes, an allocation per row.
-	dest := jobViewDest(&row)
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	return queryAll(ctx, ex, jobViewDest, query, args...)
 }
 
 // jobViewColumns is exactly the columns jobViewFromRow reads — every JobView
@@ -508,27 +484,15 @@ func Overview(ctx context.Context, db Executor, p OverviewParams) (JobsOverview,
 // queryStateCounts runs query, a statement selecting a state and a count per
 // row, on ex and returns the counts by state.
 func queryStateCounts(ctx context.Context, ex Executor, query string, args ...any) (map[string]int, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	out := map[string]int{}
 	var (
 		state string
 		n     int
+		out   = map[string]int{}
 	)
-	dest := []any{&state, &n}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out[state] = n
-	}
-	if err := rows.Err(); err != nil {
+	if err := scanEach(ctx, ex, []any{&state, &n}, func() { out[state] = n }, query, args...); err != nil {
 		return nil, err
 	}
-	return out, rows.Close()
+	return out, nil
 }
 
 // CountRuns returns the total number of recorded job attempts (job_runs rows),
@@ -587,26 +551,7 @@ func jobRunDest(r *jobRunRow) []any {
 // queryRunRows runs query, a statement selecting jobRunColumns, on ex and
 // returns every row it reads.
 func queryRunRows(ctx context.Context, ex Executor, query string, args ...any) ([]jobRunRow, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var (
-		out []jobRunRow
-		row jobRunRow
-	)
-	dest := jobRunDest(&row)
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	return queryAll(ctx, ex, jobRunDest, query, args...)
 }
 
 // jobViewFromRow projects an unexported jobRow into the public JobView.
@@ -615,10 +560,6 @@ func queryRunRows(ctx context.Context, ex Executor, query string, args ...any) (
 // value that does not decode is a hand-written row, and it reads as no tags
 // rather than failing the whole page it sits on.
 func jobViewFromRow(r jobRow) JobView {
-	parent := ""
-	if r.ParentJobID != nil {
-		parent = *r.ParentJobID
-	}
 	tags := []string{}
 	if len(r.Tags) > 0 {
 		var decoded []string
@@ -631,7 +572,7 @@ func jobViewFromRow(r jobRow) JobView {
 		Kind:          r.Kind,
 		Queue:         r.Queue,
 		State:         r.State,
-		ParentJobID:   parent,
+		ParentJobID:   deref(r.ParentJobID),
 		EnqueuedAt:    r.CreatedAt,
 		Attempt:       r.Attempt,
 		MaxAttempts:   r.MaxAttempts,
@@ -666,12 +607,8 @@ func jobRunViewFromRow(r jobRunRow) JobRunView {
 		Progress:         decodeProgress(r.Progress),
 		ProgressAt:       r.ProgressAt,
 	}
-	if r.ErrorClass != nil {
-		v.ErrorClass = *r.ErrorClass
-	}
-	if r.JobState != nil {
-		v.JobState = *r.JobState
-	}
+	v.ErrorClass = deref(r.ErrorClass)
+	v.JobState = deref(r.JobState)
 	v.ErrorFingerprint = runViewFingerprint(r)
 	if len(r.Output) > 0 {
 		v.Output = json.RawMessage(r.Output)
@@ -705,14 +642,7 @@ func runViewFingerprint(r jobRunRow) string {
 	if !failedOutcome(RunOutcome(r.Outcome)) || r.Kind == "" {
 		return ""
 	}
-	var class, message string
-	if r.ErrorClass != nil {
-		class = *r.ErrorClass
-	}
-	if r.ErrorMessage != nil {
-		message = *r.ErrorMessage
-	}
-	return ErrorFingerprint(r.Kind, ErrorClass(class), message)
+	return ErrorFingerprint(r.Kind, ErrorClass(deref(r.ErrorClass)), deref(r.ErrorMessage))
 }
 
 // isTruncatedOutput reports whether a stored output is a TruncatedOutput: an

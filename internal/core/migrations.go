@@ -304,14 +304,11 @@ func schemaUnversionedError(present map[string]bool) error {
 // same transaction. On PostgreSQL a positive lockTimeout bounds each
 // statement's wait for its table lock.
 func applySchemaFile(ctx context.Context, tx Executor, f schemaFile, createVersionTable bool, lockTimeout time.Duration) error {
-	d := dialectOf(tx)
-	if d == DialectPostgres && lockTimeout > 0 {
-		if _, err := tx.Exec(ctx, lockTimeoutStatement(lockTimeout)); err != nil {
-			return fmt.Errorf("set lock_timeout: %w", err)
-		}
+	if err := setLocalLockTimeout(ctx, tx, lockTimeout); err != nil {
+		return err
 	}
 	if createVersionTable {
-		if _, err := tx.Exec(ctx, schemaVersionTableDDL(d)); err != nil {
+		if _, err := tx.Exec(ctx, schemaVersionTableDDL(dialectOf(tx))); err != nil {
 			return fmt.Errorf("create %s: %w", schemaVersionTable, err)
 		}
 	}
@@ -352,55 +349,33 @@ func statementLabel(stmt string) string {
 // presentTables reports which of names exist as tables in ex's database: in the
 // current schema on PostgreSQL. It is one catalog read.
 func presentTables(ctx context.Context, ex Executor, names []string) (map[string]bool, error) {
-	holders := make([]string, len(names))
-	args := make([]any, len(names))
-	for i, name := range names {
-		holders[i] = "$" + strconv.Itoa(i+1)
-		args[i] = name
-	}
+	var a sqlArgs
+	in := a.bindList(names)
 	query := `SELECT table_name FROM information_schema.tables
-		WHERE table_schema = current_schema() AND table_name IN (` + strings.Join(holders, ", ") + `)`
+		WHERE table_schema = current_schema() AND table_name IN ` + in
 	if dialectOf(ex) == DialectSQLite {
-		query = `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (` + strings.Join(holders, ", ") + `)`
+		query = `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ` + in
 	}
-	rows, err := ex.Query(ctx, query, args...)
+	found, err := queryStrings(ctx, ex, query, a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("list the runtime's tables: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-	present := make(map[string]bool, len(names))
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, fmt.Errorf("list the runtime's tables: %w", err)
-		}
+	present := make(map[string]bool, len(found))
+	for _, name := range found {
 		present[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list the runtime's tables: %w", err)
 	}
 	return present, nil
 }
 
 // appliedSchemaFiles reads job_schema_migrations: each recorded version's checksum.
 func appliedSchemaFiles(ctx context.Context, ex Executor) (map[int]string, error) {
-	rows, err := ex.Query(ctx, `SELECT version, checksum FROM `+schemaVersionTable)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", schemaVersionTable, err)
-	}
-	defer func() { _ = rows.Close() }()
-	applied := map[int]string{}
-	for rows.Next() {
-		var (
-			version  int
-			checksum string
-		)
-		if err := rows.Scan(&version, &checksum); err != nil {
-			return nil, fmt.Errorf("read %s: %w", schemaVersionTable, err)
-		}
-		applied[version] = checksum
-	}
-	if err := rows.Err(); err != nil {
+	var (
+		version  int
+		checksum string
+		applied  = map[int]string{}
+	)
+	if err := scanEach(ctx, ex, []any{&version, &checksum}, func() { applied[version] = checksum },
+		`SELECT version, checksum FROM `+schemaVersionTable); err != nil {
 		return nil, fmt.Errorf("read %s: %w", schemaVersionTable, err)
 	}
 	return applied, nil

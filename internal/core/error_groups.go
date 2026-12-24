@@ -367,14 +367,6 @@ func runFinishTimes(ctx context.Context, ex Executor, ids map[string]struct{}) (
 	return out, rows.Close()
 }
 
-// deref returns *s, or "" for nil.
-func deref(s *string) string {
-	if s == nil {
-		return ""
-	}
-	return *s
-}
-
 // errorGroupKey keys an error group: the failures of one kind that share a
 // fingerprint.
 type errorGroupKey struct {

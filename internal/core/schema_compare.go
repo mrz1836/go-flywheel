@@ -657,10 +657,8 @@ func fillGaps(ctx context.Context, d Dialect, inTx func(context.Context, func(Ex
 ) error {
 	for _, table := range gapStatements(d, want, found, gaps) {
 		if err := inTx(ctx, func(tx Executor) error {
-			if d == DialectPostgres && lockTimeout > 0 {
-				if _, err := tx.Exec(ctx, lockTimeoutStatement(lockTimeout)); err != nil {
-					return fmt.Errorf("set lock_timeout: %w", err)
-				}
+			if err := setLocalLockTimeout(ctx, tx, lockTimeout); err != nil {
+				return err
 			}
 			for _, stmt := range table.statements {
 				if _, err := tx.Exec(ctx, stmt); err != nil {
@@ -745,4 +743,17 @@ func SchemaVersion(ctx context.Context, db Executor) (int, error) {
 		return 0, fmt.Errorf("flywheel: SchemaVersion: read %s: %w", schemaVersionTable, err)
 	}
 	return version, nil
+}
+
+// sqliteDefaultText returns a SQLite column default as single-quoted text when
+// it is a double-quoted string, and as it is otherwise. A default cannot name a
+// column, so SQLite reads "x" there as the string 'x'. SQLite keeps a table's text
+// as it was created: tables from releases before the schema files hold string
+// defaults that way, and the schema files write them as standard SQL.
+func sqliteDefaultText(def string) string {
+	if len(def) < 2 || def[0] != '"' || def[len(def)-1] != '"' {
+		return def
+	}
+	inner := strings.ReplaceAll(def[1:len(def)-1], `""`, `"`)
+	return "'" + strings.ReplaceAll(inner, "'", "''") + "'"
 }

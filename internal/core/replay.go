@@ -540,28 +540,10 @@ func readReplayBatch(
 	}
 	inner := "SELECT id, unique_active_key FROM jobs WHERE " + strings.Join(conds, " AND ") +
 		" AND deleted_at IS NULL ORDER BY id " + limitSQL(&a, dialectOf(ex), batchSize)
-	rows, err := ex.Query(ctx, "SELECT batch.id, batch.unique_active_key, "+activeKeyHeld("batch")+
+	return queryAll(ctx, ex, func(c *replayCandidate) []any {
+		return []any{&c.ID, &c.UniqueActiveKey, &c.Held}
+	}, "SELECT batch.id, batch.unique_active_key, "+activeKeyHeld("batch")+
 		" AS held FROM ("+inner+") AS batch ORDER BY batch.id", a.vals...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var (
-		out []replayCandidate
-		c   replayCandidate
-	)
-	dest := []any{&c.ID, &c.UniqueActiveKey, &c.Held}
-	for rows.Next() {
-		c = replayCandidate{}
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
 }
 
 // replayChanges is one AuditReplayed change per replayed id: the state it

@@ -289,29 +289,11 @@ func insertJobsSQL(n int, d Dialect) string {
 	var b strings.Builder
 	b.Grow(len(head) + len(tail) + n*insertJobColumnCount*7)
 	b.WriteString(head)
-	p := 0
-	for r := range n {
-		if r > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteByte('(')
-		for c := range insertJobColumnCount {
-			if c > 0 {
-				b.WriteString(", ")
-			}
-			p++
-			stamped := d == DialectPostgres &&
-				(c == insertCreatedAtColumn || c == insertUpdatedAtColumn || c == insertScheduledAtColumn)
-			if stamped {
-				b.WriteString("COALESCE(")
-			}
-			b.WriteByte('$')
-			b.WriteString(strconv.Itoa(p))
-			if stamped {
-				b.WriteString("::timestamptz, now())")
-			}
-		}
-		b.WriteByte(')')
+	if d == DialectPostgres {
+		writeValueRows(&b, n, insertJobColumnCount,
+			insertCreatedAtColumn, insertUpdatedAtColumn, insertScheduledAtColumn)
+	} else {
+		writeValueRows(&b, n, insertJobColumnCount)
 	}
 	b.WriteString(tail)
 	return b.String()
@@ -377,27 +359,20 @@ func readKeyHolders(ctx context.Context, ex Executor, keys, activeKeys []string)
 	if !ok {
 		return h, nil
 	}
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return keyHolders{}, err
-	}
-	defer func() { _ = rows.Close() }()
 	keySet, activeSet := keySetOf(keys), keySetOf(activeKeys)
 	live := nonTerminalStateStrings()
-	for rows.Next() {
-		var id, state string
-		var uk, uak *string
-		if err := rows.Scan(&id, &uk, &uak, &state); err != nil {
-			return keyHolders{}, err
-		}
+	var (
+		id, state string
+		uk, uak   *string
+	)
+	if err := scanEach(ctx, ex, []any{&id, &uk, &uak, &state}, func() {
 		if uk != nil && keySet[*uk] {
 			h.byKey[*uk] = id
 		}
 		if uak != nil && activeSet[*uak] && slices.Contains(live, state) {
 			h.byActiveKey[*uak] = id
 		}
-	}
-	if err := rows.Err(); err != nil {
+	}, query, args...); err != nil {
 		return keyHolders{}, err
 	}
 	return h, nil
@@ -499,7 +474,7 @@ func (c *Client) stampFor(ctx context.Context, kind string, opts InsertOpts, ori
 		Kind:         kind,
 		Queue:        orString(opts.Queue, defaultQueue),
 		Source:       origin.source,
-		ParentJobID:  derefString(opts.Parent),
+		ParentJobID:  deref(opts.Parent),
 		PeriodicSlug: origin.periodicSlug,
 	}, opts.Tags, opts.Metadata, requestID, traceContext{})
 }
@@ -548,6 +523,25 @@ func buildRow(now dbClock, kind string, payload []byte, opts InsertOpts) jobRow 
 		row.TimeoutMs = &ms
 	}
 	return row
+}
+
+// deref returns the value p points to, or the zero value for nil: a nullable
+// column where NULL and zero read the same.
+func deref[T any](p *T) T {
+	if p == nil {
+		var zero T
+		return zero
+	}
+	return *p
+}
+
+// boundedOr resolves a caller's bound: def when v is not positive, and never
+// more than most.
+func boundedOr(v, def, most int) int {
+	if v <= 0 {
+		return def
+	}
+	return min(v, most)
 }
 
 // orString returns value when non-empty, otherwise fallback.

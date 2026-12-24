@@ -162,8 +162,8 @@ func JobTree(ctx context.Context, db Executor, rootJobID string, p JobTreeParams
 	if err != nil {
 		return JobTreeResult{}, fmt.Errorf("flywheel: job tree: %w", err)
 	}
-	maxDepth := treeBound(p.MaxDepth, DefaultTreeDepth, MaxTreeDepth)
-	maxNodes := treeBound(p.MaxNodes, DefaultTreeNodes, MaxTreeNodes)
+	maxDepth := boundedOr(p.MaxDepth, DefaultTreeDepth, MaxTreeDepth)
+	maxNodes := boundedOr(p.MaxNodes, DefaultTreeNodes, MaxTreeNodes)
 
 	w := treeWalk{nodes: []treeWalkNode{{view: root}}, listed: map[string]bool{root.ID: true}}
 	level := []int{0}
@@ -173,15 +173,6 @@ func JobTree(ctx context.Context, db Executor, rootJobID string, p JobTreeParams
 		}
 	}
 	return JobTreeResult{Root: w.build(0, 0), Nodes: len(w.nodes), Truncated: w.truncated}, nil
-}
-
-// treeBound resolves a JobTree bound: def when v is not positive, and never
-// more than maxV.
-func treeBound(v, def, maxV int) int {
-	if v <= 0 {
-		return def
-	}
-	return min(v, maxV)
 }
 
 // treeWalk is a JobTree walk in progress: the nodes listed so far, in the order
@@ -270,29 +261,15 @@ func (w *treeWalk) descend(ctx context.Context, ex Executor, level []int, last b
 // countChildren counts the children of each of parents, soft-deleted ones
 // aside, in one grouped statement over jobs_parent_state.
 func countChildren(ctx context.Context, ex Executor, parents []string) (map[string]int64, error) {
-	var a sqlArgs
-	rows, err := ex.Query(ctx, "SELECT parent_job_id, count(*) AS n FROM jobs WHERE parent_job_id IN "+
-		a.bindList(parents)+" AND deleted_at IS NULL GROUP BY parent_job_id", a.vals...)
-	if err != nil {
-		return nil, fmt.Errorf("count children: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	out := make(map[string]int64, len(parents))
 	var (
+		a      sqlArgs
 		parent string
 		n      int64
 	)
-	dest := []any{&parent, &n}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, fmt.Errorf("count children: %w", err)
-		}
-		out[parent] = n
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("count children: %w", err)
-	}
-	if err := rows.Close(); err != nil {
+	out := make(map[string]int64, len(parents))
+	query := "SELECT parent_job_id, count(*) AS n FROM jobs WHERE parent_job_id IN " +
+		a.bindList(parents) + " AND deleted_at IS NULL GROUP BY parent_job_id"
+	if err := scanEach(ctx, ex, []any{&parent, &n}, func() { out[parent] = n }, query, a.vals...); err != nil {
 		return nil, fmt.Errorf("count children: %w", err)
 	}
 	return out, nil

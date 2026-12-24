@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -537,8 +536,7 @@ func (s *Scheduler) configureRetentionRules(cfg SchedulerConfig) error {
 	return nil
 }
 
-// activity is one maintenance loop: a name, a cadence, the work, and a guard
-// that skips a tick whose predecessor is still running.
+// activity is one maintenance loop: a name, a cadence, and the work.
 //
 // Each activity owns a goroutine. Before that, Run was a single select over
 // four tickers with every case inline, so a slow retention prune blocked the
@@ -547,9 +545,6 @@ func (s *Scheduler) configureRetentionRules(cfg SchedulerConfig) error {
 // wrong direction: retention is slow because the database is under load, the
 // sweep it blocks is what recovers leases, and the leases it fails to recover
 // are what keeps jobs from being re-dispatched.
-//
-// It is always used through a pointer. An atomic.Bool in a value slice is a
-// copylocks vet failure, and a copied guard guards nothing.
 type activity struct {
 	// name labels the activity in logs.
 	name string
@@ -560,13 +555,6 @@ type activity struct {
 	// generic error would lose the strings hosts key their alerts on. Each
 	// closure logs its own failure in its own words.
 	run func(context.Context)
-	// running is the self-overlap guard: a tick arriving while a pass is still in
-	// flight is skipped rather than queued.
-	running atomic.Bool
-	// skips counts *consecutive* skipped ticks, reset by every completed pass.
-	// One skip is a slow pass; a climbing count is a cadence the deployment has
-	// to widen, and only a consecutive count distinguishes the two.
-	skips atomic.Int64
 	// done, when set, is asked after every tick and ends the loop once it
 	// reports true. It is for an activity whose work can run out — the reconcile
 	// with its pass off, once the start-up apply's retry has landed — so its
@@ -582,7 +570,9 @@ type activity struct {
 }
 
 // loop runs the activity until ctx is cancelled, or until its done hook reports
-// that it has no work left.
+// that it has no work left. Passes run one at a time on this goroutine, so they
+// never overlap: the ticker drops the ticks a slow pass misses, keeping at most
+// one to run once the pass ends.
 func (a *activity) loop(ctx context.Context, logger *slog.Logger) {
 	ticker := time.NewTicker(a.interval)
 	defer ticker.Stop()
@@ -599,8 +589,8 @@ func (a *activity) loop(ctx context.Context, logger *slog.Logger) {
 	}
 }
 
-// tick runs one pass unless the previous one is still going, in which case it
-// records and logs the skip. A leader-only activity's tick on a Scheduler that
+// tick runs one pass, and logs one that took longer than the interval: its
+// cadence is not being met. A leader-only activity's tick on a Scheduler that
 // stands by does nothing.
 func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 	if a.scope != nil {
@@ -611,16 +601,14 @@ func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 		defer release()
 		ctx = scoped
 	}
-	if !a.running.CompareAndSwap(false, true) {
-		logger.WarnContext(ctx, "jobs: maintenance tick skipped, previous pass still running",
-			"activity", a.name,
-			"consecutive_skips", a.skips.Add(1),
-			"interval", a.interval.String())
-		return
-	}
-	defer a.running.Store(false)
+	start := time.Now()
 	a.run(ctx)
-	a.skips.Store(0)
+	if elapsed := time.Since(start); elapsed > a.interval {
+		logger.WarnContext(ctx, "jobs: maintenance pass took longer than its interval",
+			"activity", a.name,
+			"elapsed", elapsed.String(),
+			"interval", a.interval.String())
+	}
 }
 
 // Run ticks periodic definitions and runs the stuck-lease sweep until ctx is
@@ -646,8 +634,9 @@ func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 // is logged and retried, up to 30 seconds apart.
 //
 // Each activity runs on its own goroutine, so none can delay another, and none
-// can overlap itself: a tick arriving while its predecessor is still running is
-// skipped and logged at warn rather than queued behind it.
+// can overlap itself: a pass that takes longer than its interval is logged at
+// warn, and the ticks it missed are dropped, all but one, rather than queued
+// behind it.
 //
 // With the election on (SchedulerConfig.Election, the default), Run first
 // campaigns for the lease, before any activity starts, so a lone Scheduler

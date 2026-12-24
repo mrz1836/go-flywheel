@@ -175,26 +175,16 @@ func ProgressMany(ctx context.Context, db Executor, parentJobIDs []string) (map[
 // readParentStates reads the state of each of ids that is a live job, in one
 // statement; an id with no live row is absent.
 func readParentStates(ctx context.Context, ex Executor, ids []string) (map[string]JobState, error) {
-	var a sqlArgs
-	rows, err := ex.Query(ctx, "SELECT id, state FROM jobs WHERE id IN "+a.bindList(ids)+" AND deleted_at IS NULL",
-		a.vals...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
+	var (
+		a         sqlArgs
+		id, state string
+	)
 	out := make(map[string]JobState, len(ids))
-	var id, state string
-	dest := []any{&id, &state}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out[id] = JobState(state)
-	}
-	if err := rows.Err(); err != nil {
+	query := "SELECT id, state FROM jobs WHERE id IN " + a.bindList(ids) + " AND deleted_at IS NULL"
+	if err := scanEach(ctx, ex, []any{&id, &state}, func() { out[id] = JobState(state) }, query, a.vals...); err != nil {
 		return nil, err
 	}
-	return out, rows.Close()
+	return out, nil
 }
 
 // groupCount is one row of a count grouped by something and a state.
@@ -206,26 +196,7 @@ type groupCount struct {
 // queryGroupCounts runs query, a statement selecting a group, a state and a
 // count per row, on ex and returns every row it reads.
 func queryGroupCounts(ctx context.Context, ex Executor, query string, args ...any) ([]groupCount, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var (
-		out []groupCount
-		row groupCount
-	)
-	dest := []any{&row.group, &row.state, &row.n}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	return queryAll(ctx, ex, func(c *groupCount) []any { return []any{&c.group, &c.state, &c.n} }, query, args...)
 }
 
 // ProgressByKind returns counts-by-state grouped by job kind — the parentless
@@ -430,55 +401,34 @@ func ChildOutputsWithOptions(ctx context.Context, db Executor, parentJobID strin
 // queryChildStates runs query, a statement selecting a child's id and state, on
 // ex and returns an output entry for every row it reads, its run not yet read.
 func queryChildStates(ctx context.Context, ex Executor, query string, args ...any) ([]ChildOutput, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
 	var (
-		out   []ChildOutput
-		id    string
-		state string
+		out       []ChildOutput
+		id, state string
 	)
-	dest := []any{&id, &state}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
+	if err := scanEach(ctx, ex, []any{&id, &state}, func() {
 		out = append(out, ChildOutput{JobID: id, State: JobState(state)})
-	}
-	if err := rows.Err(); err != nil {
+	}, query, args...); err != nil {
 		return nil, err
 	}
-	return out, rows.Close()
+	return out, nil
 }
 
 // readLatestOutputs reads the runs of ids, each child's attempts in ascending
 // order, and returns the last one read per child: its highest attempt, with its
 // output as stored, nil when NULL.
 func readLatestOutputs(ctx context.Context, ex Executor, ids []string) (map[string]ChildOutput, error) {
-	var a sqlArgs
-	rows, err := ex.Query(ctx, "SELECT job_id, attempt, output FROM job_runs WHERE job_id IN "+a.bindList(ids)+
-		" ORDER BY attempt asc", a.vals...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	out := make(map[string]ChildOutput, len(ids))
 	var (
+		a       sqlArgs
 		jobID   string
 		attempt int
 		output  []byte
 	)
-	dest := []any{&jobID, &attempt, &output}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
+	out := make(map[string]ChildOutput, len(ids))
+	query := "SELECT job_id, attempt, output FROM job_runs WHERE job_id IN " + a.bindList(ids) + " ORDER BY attempt asc"
+	if err := scanEach(ctx, ex, []any{&jobID, &attempt, &output}, func() {
 		out[jobID] = ChildOutput{Attempt: attempt, Output: output}
-	}
-	if err := rows.Err(); err != nil {
+	}, query, a.vals...); err != nil {
 		return nil, err
 	}
-	return out, rows.Close()
+	return out, nil
 }

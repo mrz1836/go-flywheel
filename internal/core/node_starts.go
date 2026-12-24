@@ -2,10 +2,8 @@ package core
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -91,13 +89,7 @@ func ListNodeStarts(ctx context.Context, db Executor, p NodeStartsParams) (NodeS
 		}
 		after = &c
 	}
-	limit := p.Limit
-	switch {
-	case limit <= 0:
-		limit = defaultNodeStartsLimit
-	case limit > MaxReadLimit:
-		limit = MaxReadLimit
-	}
+	limit := readLimit(p.Limit, defaultNodeStartsLimit)
 	ex := withSQLiteTimes(db)
 	var a sqlArgs
 	// A page without Until reads up to now: on PostgreSQL the database's,
@@ -120,7 +112,7 @@ func ListNodeStarts(ctx context.Context, db Executor, p NodeStartsParams) (NodeS
 	}
 	// One row past the page says whether another page follows.
 	query += " ORDER BY started_at, id " + limitSQL(&a, dialectOf(ex), limit+1)
-	rows, err := scanNodeRows(ctx, ex, query, a.vals, nodeStartDest)
+	rows, err := queryAll(ctx, ex, nodeStartDest, query, a.vals...)
 	if err != nil {
 		return NodeStartsPage{}, fmt.Errorf("flywheel: list node starts: %w", err)
 	}
@@ -173,23 +165,16 @@ func nodeStartFromRow(row jobNodeRow) (NodeStart, error) {
 // encodeNodeStartsCursor is the cursor that reads the starts after row: its
 // started_at as read, to the nanosecond, and its id.
 func encodeNodeStartsCursor(row jobNodeRow) string {
-	raw, _ := json.Marshal(nodeStartsCursor{StartedAt: row.StartedAt.Format(time.RFC3339Nano), ID: row.ID}) // two strings always encode
-	return nodeStartsCursorPrefix + base64.RawURLEncoding.EncodeToString(raw)
+	cursor, _ := encodeJSONCursor(nodeStartsCursorPrefix, // two strings always encode
+		nodeStartsCursor{StartedAt: row.StartedAt.Format(time.RFC3339Nano), ID: row.ID})
+	return cursor
 }
 
 // decodeNodeStartsCursor reads a cursor encodeNodeStartsCursor wrote, reporting
 // false for anything else.
 func decodeNodeStartsCursor(s string) (nodeStartsCursor, bool) {
-	body, ok := strings.CutPrefix(s, nodeStartsCursorPrefix)
-	if !ok {
-		return nodeStartsCursor{}, false
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(body)
-	if err != nil {
-		return nodeStartsCursor{}, false
-	}
 	var c nodeStartsCursor
-	if err := json.Unmarshal(raw, &c); err != nil || c.ID == "" {
+	if !decodeJSONCursor(nodeStartsCursorPrefix, s, &c) || c.ID == "" {
 		return nodeStartsCursor{}, false
 	}
 	if _, err := time.Parse(time.RFC3339Nano, c.StartedAt); err != nil {

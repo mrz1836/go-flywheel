@@ -311,7 +311,7 @@ func TestBarrierExactlyOnceDeterministic(t *testing.T) {
 // continuation.
 func TestFollowUpFromBarrierSpecRejectsBadJSON(t *testing.T) {
 	t.Parallel()
-	_, err := followUpFromBarrierSpec("cont", jsonText("not json"), "parent-id")
+	_, _, err := followUpFromBarrierSpec("cont", jsonText("not json"), "parent-id")
 	require.ErrorContains(t, err, "unmarshal barrier spec")
 }
 

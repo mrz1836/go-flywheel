@@ -176,20 +176,10 @@ func listRunning(
 			JobID: r.JobID, Kind: r.Kind, Queue: r.Queue,
 			Attempt: r.Attempt, MaxAttempts: r.MaxAttempts,
 			LeasedUntil: r.LeasedUntil, StartedAt: r.StartedAt,
+			ParentJobID: deref(r.ParentJobID), RunID: deref(r.RunID),
+			ExecutorClass: deref(r.ExecutorClass), ExecutorID: deref(r.ExecutorID),
 			Starting: r.RunID == nil,
 			Progress: decodeProgress(r.Progress),
-		}
-		if r.ParentJobID != nil {
-			rj.ParentJobID = *r.ParentJobID
-		}
-		if r.RunID != nil {
-			rj.RunID = *r.RunID
-		}
-		if r.ExecutorClass != nil {
-			rj.ExecutorClass = *r.ExecutorClass
-		}
-		if r.ExecutorID != nil {
-			rj.ExecutorID = *r.ExecutorID
 		}
 		if r.StartedAt != nil {
 			rj.Elapsed = max(now.Sub(*r.StartedAt), 0)
@@ -227,29 +217,12 @@ type runningRow struct {
 // queryRunningRows runs query, listRunning's read, on ex and returns every row
 // it reads, its columns scanned in the select list's order.
 func queryRunningRows(ctx context.Context, ex Executor, query string, args ...any) ([]runningRow, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var (
-		out []runningRow
-		r   runningRow
-	)
-	dest := []any{
-		&r.JobID, &r.Kind, &r.Queue, &r.Attempt, &r.MaxAttempts, &r.ParentJobID, &r.LeasedUntil,
-		&r.RunID, &r.ExecutorClass, &r.ExecutorID, &r.StartedAt, &r.Progress,
-	}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
+	return queryAll(ctx, ex, func(r *runningRow) []any {
+		return []any{
+			&r.JobID, &r.Kind, &r.Queue, &r.Attempt, &r.MaxAttempts, &r.ParentJobID, &r.LeasedUntil,
+			&r.RunID, &r.ExecutorClass, &r.ExecutorID, &r.StartedAt, &r.Progress,
 		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	}, query, args...)
 }
 
 // slowRunThreshold is the elapsed time past which a run of a kind with baseline
@@ -546,26 +519,7 @@ type queueCount struct {
 // queryQueueCounts runs query, a statement selecting a queue and a count per
 // row, on ex and returns every row it reads.
 func queryQueueCounts(ctx context.Context, ex Executor, query string, args ...any) ([]queueCount, error) {
-	rows, err := ex.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var (
-		out []queueCount
-		c   queueCount
-	)
-	dest := []any{&c.queue, &c.n}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
+	return queryAll(ctx, ex, func(c *queueCount) []any { return []any{&c.queue, &c.n} }, query, args...)
 }
 
 // heldCountsSQL counts each queue's jobs in either of two states, running and
@@ -593,27 +547,16 @@ func CountActiveByKind(ctx context.Context, db Executor) ([]ActiveCount, error) 
 	}
 	ex := withSQLiteTimes(db)
 	var a sqlArgs
-	rows, err := ex.Query(ctx, "SELECT kind, queue, state, count(*) AS count FROM jobs WHERE state IN "+
+	out, err := queryAll(ctx, ex, func(c *ActiveCount) []any {
+		return []any{&c.Kind, &c.Queue, &c.State, &c.Count}
+	}, "SELECT kind, queue, state, count(*) AS count FROM jobs WHERE state IN "+
 		a.bindList(nonTerminalStateStrings())+" AND deleted_at IS NULL GROUP BY kind, queue, state "+
 		"ORDER BY kind, queue, state", a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: CountActiveByKind: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-	out := []ActiveCount{}
-	var c ActiveCount
-	dest := []any{&c.Kind, &c.Queue, &c.State, &c.Count}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, fmt.Errorf("flywheel: CountActiveByKind: %w", err)
-		}
-		out = append(out, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("flywheel: CountActiveByKind: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("flywheel: CountActiveByKind: %w", err)
+	if out == nil {
+		out = []ActiveCount{}
 	}
 	return out, nil
 }
