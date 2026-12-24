@@ -108,14 +108,16 @@ func main() {
 	check(flywheel.Migrate(ctx, db)) // create flywheel's tables
 
 	// Enqueue a job.
-	_, err = flywheel.Insert(ctx, flywheel.NewClient(db), SendReceipt{Order: 1042}, flywheel.InsertOpts{})
+	client := flywheel.NewClient(db)
+	_, err = flywheel.Insert(ctx, client, SendReceipt{Order: 1042}, flywheel.InsertOpts{})
 	check(err)
 
 	// Run jobs until Ctrl+C.
 	registry := flywheel.NewRegistry()
 	flywheel.RegisterFunc(registry, sendReceipt)
 	node, err := flywheel.NewNode(flywheel.NodeConfig{Runners: []flywheel.RunnerConfig{{
-		DB: db, Registry: registry, Queues: []string{"default"}, Concurrency: 1, ClaimAnyClass: true,
+		DB: db, Registry: registry,
+		Queues: []string{"default"}, Concurrency: 1, ClaimAnyClass: true,
 	}}})
 	check(err)
 	check(node.Run(ctx))
@@ -364,21 +366,21 @@ When a worker's process dies, nobody has to notice:
 
 <table>
 <tr>
-<td align="center" width="33%">
+<td align="center" valign="top" width="33%">
 
 ### 0.96 ms
 
 median time to claim work
 
 </td>
-<td align="center" width="33%">
+<td align="center" valign="top" width="33%">
 
 ### 9,500 jobs/s
 
 through 4 runners of 8 workers
 
 </td>
-<td align="center" width="33%">
+<td align="center" valign="top" width="33%">
 
 ### 95 %
 
