@@ -125,6 +125,7 @@ cfg := flywheel.SchedulerConfig{
 `RetentionMaxBatches` bounds how much a single scheduled prune does, which makes its duty cycle
 predictable when the backlog is months deep. The sweep has no equivalent ceiling on purpose: an
 unpruned row is only storage, while an unreclaimed lease is stalled work.
+A pass deletes at most `RetentionMaxBatches` × `RetentionBatchSize` jobs; parents it keeps for a barrier don't count.
 
 A cancelled pass reports the rows it committed alongside the context error — the completed batches are
 not rolled back — so treat a non-nil error as "partial progress", not "nothing happened".

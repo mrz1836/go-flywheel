@@ -602,7 +602,7 @@ curl -sX POST "$OPS/v1/bulk/retry" -H "Authorization: Bearer $TOKEN" \
 
 - **A preview that matched nothing pins an apply that changes nothing.** Its `ResumeAfter` is the nil UUID
   (`00000000-0000-0000-0000-000000000000`), which as `MaxID` selects no job. Copy both pins as they are, over HTTP
-  too.
+  too. That holds for a preview that finished: one that returned an error pins nothing, so run it again.
 - **`ErrBulkTooLarge`, nothing changed.** The selection grew since the preview: a job at or below the
   ceiling moved into the filter. Preview again, and apply what the new preview counts.
 - **`ErrBulkTooLarge`, some changed.** The selection grew past `MaxJobs` while the run walked it. The

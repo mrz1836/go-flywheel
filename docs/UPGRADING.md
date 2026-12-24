@@ -187,9 +187,10 @@ its parent too: finish or cancel the child, or remove the parent with `PurgeJob`
 
 ### An empty bulk preview pins an apply that does nothing
 
-A dry run that matches nothing now returns the nil UUID (`00000000-0000-0000-0000-000000000000`) as `ResumeAfter`,
-where it was empty, or the spec's `After` when one was set. As `MaxID` the nil UUID selects no job. Code that tests
-`ResumeAfter == ""` for an empty preview should test `Matched == 0`.
+A dry run that runs to its end and matches nothing now returns the nil UUID
+(`00000000-0000-0000-0000-000000000000`) as `ResumeAfter`, where it was empty, or the spec's `After` when one was set. As `MaxID` the nil UUID selects no job. Code that tests
+`ResumeAfter == ""` for an empty preview should test `Matched == 0`. An interrupted dry run returns the spec's
+`After`, or empty: don't pin an apply to it.
 
 ### Wrapping a `Driver`
 
