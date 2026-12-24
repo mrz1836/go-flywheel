@@ -66,7 +66,9 @@ func electorLifecycleSuite(t *testing.T, db Executor) {
 	a.campaign(ctx)
 	require.NotNil(t, a.current(), "the first campaign takes the free lease")
 	assert.EqualValues(t, 1, fenceOf(a))
-	assert.True(t, ha.has("jobs: scheduler leadership gained"))
+	gained := ha.recordsFor("jobs: scheduler leadership gained")
+	require.Len(t, gained, 1)
+	assert.Equal(t, slog.LevelInfo, gained[0].level, "taking a free lease is a normal start, not a warning")
 	b.campaign(ctx)
 	assert.Nil(t, b.current(), "a live lease is not taken")
 
@@ -99,7 +101,9 @@ func electorLifecycleSuite(t *testing.T, db Executor) {
 	a.renewTerm(ctx)
 	assert.Nil(t, a.current(), "a renewal that finds another holder ends the term")
 	require.Error(t, term.ctx.Err(), "and cancels the term's context")
-	assert.True(t, ha.has("jobs: scheduler leadership lost to another holder"))
+	lost := ha.recordsFor("jobs: scheduler leadership lost to another holder")
+	require.Len(t, lost, 1)
+	assert.Equal(t, slog.LevelWarn, lost[0].level)
 
 	b.resign(ctx)
 	assert.Nil(t, b.current())
