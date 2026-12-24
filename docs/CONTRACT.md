@@ -120,6 +120,15 @@ or SERIALIZABLE, a collision with a holder that committed after your transaction
 PostgreSQL's serialization failure (SQLSTATE 40001), which such a caller already has to retry; the retried
 transaction sees the holder and gets the `*AlreadyEnqueuedError`. See [`COOKBOOK.md`](COOKBOOK.md).
 
+**Each wall-clock time a cron names is one fire, even when the clocks change.** In the cron's zone, a time the
+clocks skip fires at the first moment after the gap, and a time they repeat fires the first time only. Skipped
+times that land on one moment are one fire. A cron that runs in every hour of the day follows real time instead:
+it fires whenever the wall clock matches, in a repeated hour too. This is one fire enqueued, not one execution:
+the job's worker can run more than once, as any job's can ([below](#what-is-not-guaranteed)). The usual limits
+hold: the catch-up policy decides which missed fires still run, a paused schedule fires nothing, and `OverlapSkip`
+skips a fire while an earlier one is live. See
+[Time zones and clock changes](guides/periodic-jobs.md#time-zones-and-clock-changes).
+
 **A periodic schedule with `OverlapSkip` has at most one live fire.** Each of its fires carries the unique
 active key `flywheel:periodic:` plus its slug, beside the bucket's unique key, so the database's unique index
 refuses a second fire while one is available, scheduled, running, retryable or paused: across any number of

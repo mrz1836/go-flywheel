@@ -7858,7 +7858,7 @@
         },
         "/v1/periodics/{slug}/resume": {
             "post": {
-                "description": "Releases a definition PausePeriodic held, by slug. It fires next at its first fire time after now, so the fires the pause skipped are never enqueued — a long pause does not end in a burst of backfilled jobs.",
+                "description": "Releases a definition PausePeriodic held, by slug. A next fire still ahead is kept, and one that has passed moves to the first fire time after now, so the fires the pause skipped are never enqueued — a long pause does not end in a burst of backfilled jobs.",
                 "operationId": "resumePeriodic",
                 "parameters": [
                     {

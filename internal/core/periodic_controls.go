@@ -77,9 +77,10 @@ func PausePeriodic(ctx context.Context, db Executor, slug string) error {
 	return err
 }
 
-// ResumePeriodic releases a definition PausePeriodic held, by slug. It fires
-// next at its first fire time after now, so the fires the pause skipped are
-// never enqueued — a long pause does not end in a burst of backfilled jobs.
+// ResumePeriodic releases a definition PausePeriodic held, by slug. A next fire
+// still ahead is kept, and one that has passed moves to the first fire time after
+// now, so the fires the pause skipped are never enqueued — a long pause does not
+// end in a burst of backfilled jobs.
 //
 // This function performs the following steps:
 //   - Resolves the context's actor (WithActor; the system when there is none),
