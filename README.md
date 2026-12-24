@@ -485,11 +485,50 @@ Issues and pull requests are welcome: start with the [contributing guide](.githu
 [how to work on the repository](docs/DEVELOPING.md) and the [code of conduct](.github/CODE_OF_CONDUCT.md). Report a vulnerability through the
 [security policy](.github/SECURITY.md). AI assistants follow [the same rules as everyone](.github/AGENTS.md).
 
-If flywheel saves you a pager alert, star the repository or
-[sponsor its author](https://github.com/sponsors/mrz1836), also
-[in bitcoin](https://mrz1818.com/?tab=tips&utm_source=github&utm_medium=sponsor-link&utm_campaign=go-flywheel&utm_term=go-flywheel&utm_content=go-flywheel).
+If flywheel saves you a pager alert,
+[star the repository](https://github.com/mrz1836/go-flywheel/stargazers). It helps others find it.
 
-<sub>[MIT licensed](LICENSE). Made by [MrZ](https://github.com/mrz1836). The Go gopher on the social card was designed by
+<br>
+
+<div align="center">
+
+<a href="https://github.com/mrz1836"><img src="https://images.weserv.nl/?url=github.com/mrz1836.png&w=256&h=256&fit=cover&mask=circle&output=png" alt="Mr. Z" width="128" height="128"></a>
+
+## Built by [Mr. Z](https://github.com/mrz1836)
+
+Software engineer and open-source builder. Go, DevOps and bitcoin.
+
+<a href="https://github.com/mrz1836"><img src="https://img.shields.io/github/followers/mrz1836?style=for-the-badge&logo=github&label=Follow&color=1D5BFF" alt="Follow on GitHub"></a>
+<a href="https://github.com/sponsors/mrz1836"><img src="https://img.shields.io/badge/Sponsor-1D5BFF?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor"></a>
+<a href="https://mrz1818.com/?tab=tips&utm_source=github&utm_medium=sponsor-link&utm_campaign=go-flywheel&utm_term=go-flywheel&utm_content=go-flywheel"><img src="https://img.shields.io/badge/Tip-1D5BFF?style=for-the-badge&logo=bitcoin&logoColor=white" alt="Tip in bitcoin"></a>
+<a href="https://x.com/mrz1818"><img src="https://img.shields.io/badge/mrz1818-1D5BFF?style=for-the-badge&logo=x&logoColor=white" alt="Follow on X"></a>
+<a href="https://mrz1818.com"><img src="https://img.shields.io/badge/mrz1818.com-1D5BFF?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website"></a>
+
+<br>
+
+**This project runs on more of Mr. Z's work**
+
+<table>
+<tr>
+<td align="center" width="33%">
+<a href="https://github.com/mrz1836/mage-x"><img src="https://raw.githubusercontent.com/mrz1836/mage-x/master/.github/images/share-image.png" alt="mage-x" width="250"></a><br>
+builds it
+</td>
+<td align="center" width="33%">
+<a href="https://github.com/mrz1836/go-fortress"><img src="https://raw.githubusercontent.com/mrz1836/go-fortress/master/.github/IMAGES/share-image.png" alt="go-fortress" width="250"></a><br>
+tests and ships it
+</td>
+<td align="center" width="33%">
+<a href="https://github.com/mrz1836/go-pre-commit"><img src="https://raw.githubusercontent.com/mrz1836/go-pre-commit/master/.github/images/share-image.png" alt="go-pre-commit" width="250"></a><br>
+checks every commit
+</td>
+</tr>
+</table>
+
+<sub>[MIT licensed](LICENSE). The Go gopher on the social cards was designed by
 [Renee French](https://reneefrench.blogspot.com/) and is used under
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The lettering in the pictures is Inter and JetBrains Mono,
-under the [SIL Open Font License](internal/brand/OFL.txt).</sub>
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).<br>
+The lettering in the pictures is Inter and JetBrains Mono, under the
+[SIL Open Font License](internal/brand/OFL.txt).</sub>
+
+</div>
