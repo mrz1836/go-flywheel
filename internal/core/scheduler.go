@@ -129,7 +129,8 @@ type SchedulerConfig struct {
 	// RetentionMaxAge enables the retention sweep: terminal jobs (and their
 	// job_runs) finalized longer ago than this are hard-deleted. Zero (the
 	// default) disables retention entirely — no surprise deletes for an embedded
-	// consumer that never asked for them.
+	// consumer that never asked for them. A parent whose Barrier waits on an
+	// unfinished child is kept past it (see DeleteFinishedJobsWithOptions).
 	//
 	// With the stats rollup enabled, retention never deletes a run the rollup has
 	// not counted yet: the cutoff is the earlier of now minus RetentionMaxAge and

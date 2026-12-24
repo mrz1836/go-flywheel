@@ -2459,7 +2459,7 @@
                     },
                     "due": {
                         "$ref": "#/components/schemas/JobCount",
-                        "description": "Due counts the jobs the row decides that finalized before Cutoff, exactly up to DefaultCountCap, with the planner's estimate past it on PostgreSQL, as CountJobs counts."
+                        "description": "Due counts the jobs the row decides that finalized before Cutoff, less the parents a pass keeps because their barrier waits on an unfinished child, exactly up to DefaultCountCap, with the planner's estimate past it on PostgreSQL, as CountJobs counts."
                     },
                     "kind": {
                         "description": "Kind and State are the rule's; both are empty on the default's row.",
@@ -2471,7 +2471,7 @@
                         "type": "integer"
                     },
                     "oldest": {
-                        "description": "Oldest is when the oldest finished job the row decides finalized, in UTC; nil when it decides none.",
+                        "description": "Oldest is when the oldest finished job the row decides finalized, in UTC; nil when it decides none. A parent kept for its barrier counts here, so this can stay older than Cutoff after a pass.",
                         "format": "date-time",
                         "type": "string"
                     },

@@ -1,0 +1,110 @@
+//go:build integration
+
+package core
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestRetentionKeepsAParentWhoseBarrierWaitsPostgres(t *testing.T) {
+	t.Parallel()
+	for _, schema := range postgresIDSchemas() {
+		t.Run(schema.name, func(t *testing.T) {
+			t.Parallel()
+			retentionBarrierSuite(t, schema.open)
+		})
+	}
+}
+
+// TestRetentionReadsAParentIDOfAnotherTypePostgres proves retention works where
+// a host declares jobs.id and jobs.parent_job_id as different types, uuid and
+// text, which the schema check accepts and PostgreSQL has no = for.
+func TestRetentionReadsAParentIDOfAnotherTypePostgres(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		open   dbOpener
+		parent string
+	}{{"uuid id, text parent", newPostgresUUIDDB, "text"}, {"text id, uuid parent", postgresOpener, "uuid"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db := tc.open(t)
+			mustExec(t, db, `ALTER TABLE jobs ALTER COLUMN parent_job_id TYPE `+tc.parent+` USING parent_job_id::`+tc.parent)
+			f := seedWaitingFamily(t, db, StateAvailable)
+			spent := seedWaitingFamily(t, db, StateSucceeded)
+			ctx := fixedClockCtx(retentionNow)
+			status, err := RetentionStatus(ctx, db, 30*retentionDay, nil)
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, status[0].Due.N)
+			n, err := DeleteFinishedJobs(ctx, db, retentionNow.Add(-30*retentionDay))
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, n)
+			assert.Equal(t, []string{f.parent}, jobIDs(t, db, "batch"), "%s went", spent.parent)
+		})
+	}
+}
+
+// TestRetentionRacesTheLastChildPostgres proves a child that finishes while a
+// batch runs still fires its parent's barrier: the batch read the parent as
+// waiting, so it neither locks nor deletes it, and the child, finishing before
+// the batch's first delete, finds it.
+func TestRetentionRacesTheLastChildPostgres(t *testing.T) {
+	t.Parallel()
+	db := NewPostgresIsolatedDB(t)
+	f := seedWaitingFamily(t, db, StateAvailable)
+	seedWaitingFamily(t, db, StateSucceeded) // what the batch deletes
+	ctx := fixedClockCtx(retentionNow)
+	batch := db.session()
+	finished := false
+	hookStatements(t, batch, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+		if sqlVerb(query) != "DELETE" || finished {
+			return nil
+		}
+		finished = true
+		// A batch that had locked the parent would hold the cancel up for good.
+		bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return CancelJob(bounded, db, f.child)
+	}})
+	n, err := DeleteFinishedJobs(ctx, batch, retentionNow.Add(-30*retentionDay))
+	require.NoError(t, err)
+	require.True(t, finished)
+	assert.EqualValues(t, 1, n)
+	assert.Equal(t, []string{f.parent}, jobIDs(t, db, "batch"))
+	assert.Len(t, jobIDs(t, db, "after.batch"), 1, "the continuation runs")
+}
+
+// TestRetentionFindsAWaitingChildByIndexPostgres proves the child lookup is a
+// probe of jobs_parent_state for a parent that waits, and never a hash of every
+// unfinished job, which PostgreSQL may plan for an EXISTS here.
+func TestRetentionFindsAWaitingChildByIndexPostgres(t *testing.T) {
+	t.Parallel()
+	for _, schema := range postgresIDSchemas() {
+		t.Run(schema.name, func(t *testing.T) {
+			t.Parallel()
+			db := schema.open(t)
+			for range 100 { // enough unfinished jobs that a probe by state is no equal of one by parent
+				seedWaitingFamily(t, db, StateAvailable)
+			}
+			mustExec(t, db, `ANALYZE jobs`)
+			read := retentionBatchRead(t, db)
+			var plan string
+			require.NoError(t, inTx(t.Context(), db, func(tx Executor) error {
+				if _, err := tx.Exec(t.Context(), `SET LOCAL enable_seqscan = off`); err != nil {
+					return err
+				}
+				rows, err := queryStrings(t.Context(), tx, `EXPLAIN `+read.query, read.args...)
+				plan = strings.Join(rows, "\n")
+				return err
+			}))
+			assert.Regexp(t, `(?s)SubPlan.*Index (Only )?Scan using jobs_parent_state on jobs child.*Index Cond: \(\(?parent_job_id = `, plan)
+			assert.NotContains(t, plan, "hashed")
+		})
+	}
+}

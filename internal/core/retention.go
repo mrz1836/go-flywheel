@@ -193,6 +193,9 @@ func (o RetentionOpts) batchSize() int {
 //
 // Deleting a job frees its InsertOpts.UniqueKey: the key collides only with a
 // job whose row exists, so an insert with it afterwards runs the work again.
+//
+// It keeps a finished parent whose Barrier waits on an unfinished child (see
+// DeleteFinishedJobsWithOptions).
 func DeleteFinishedJobs(ctx context.Context, db Executor, olderThan time.Time) (int64, error) {
 	return DeleteFinishedJobsWithOptions(ctx, db, olderThan, RetentionOpts{})
 }
@@ -205,6 +208,19 @@ func DeleteFinishedJobs(ctx context.Context, db Executor, olderThan time.Time) (
 // storage, so its statements reach past the soft-delete scope: soft-deleted
 // terminal jobs are selected and purged too, so their audit rows do not
 // orphan.
+//
+// # A parent whose barrier waits is kept
+//
+// A finished job that declared a Barrier stays, whatever its age and whichever
+// rule decides it, while the barrier has not fired and at least one of its
+// children is unfinished: the last child to finish reads the barrier off the
+// parent's row, so deleting the parent first would lose the continuation. Once
+// the barrier fires, the next pass deletes the parent if it is past its age. A
+// barrier with no unfinished child left holds nothing. A soft-deleted child does
+// not count, as the barrier itself does not count it, and a soft-deleted parent
+// is kept as any other is, so a RestoreJob still finds it. A child nobody
+// finishes, one left paused say, keeps its parent for as long as it stays so;
+// PurgeJob removes such a parent on purpose.
 //
 // # Delete order is contractual
 //
@@ -281,6 +297,10 @@ func DeleteFinishedJobsWithOptions(
 		}
 		now = at.In(olderThan.Location())
 	}
+	noBarrierWaits, err := retentionBarrierSQL(ctx, db)
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: delete finished jobs: %w", err)
+	}
 	cutoff := retentionCutoff(now, olderThan, opts.Rules, capAt)
 	batchSize := opts.batchSize()
 	var (
@@ -296,7 +316,7 @@ func DeleteFinishedJobsWithOptions(
 				"flywheel: delete finished jobs cancelled after %d deleted: %w", deleted, err,
 			)
 		}
-		n, last, err := deleteFinishedBatch(ctx, db, cutoff, cursor, batchSize)
+		n, last, err := deleteFinishedBatch(ctx, db, cutoff, noBarrierWaits, cursor, batchSize)
 		deleted += n
 		if err != nil {
 			return deleted, err
@@ -310,9 +330,48 @@ func DeleteFinishedJobsWithOptions(
 	return deleted, nil
 }
 
+// retentionBarrierSQL returns the predicate that keeps from retention a finished
+// parent whose barrier waits on a child still to finish: true for every other
+// job. The barrier is stored on the parent's row, which the last child's
+// finish reads to enqueue the continuation, so deleting the parent first would
+// lose it without a word. RetentionStatus counts through it too.
+//
+// A barrier with no unfinished child holds nothing: nothing is left to fire it.
+// The children counted are the ones the barrier's own check counts
+// (barrierSiblingsSQL), so the two agree on when it is done, and a parent whose
+// barrier fired reads as having none.
+//
+// The barrier is tested first, so a job that declared none costs no lookup, and
+// the lookup is a probe of jobs_parent_state. It is a scalar subquery rather
+// than an EXISTS because PostgreSQL may run a correlated EXISTS under an OR as a
+// hash of every unfinished job in the table.
+//
+// It reads the type of parent_job_id once, on PostgreSQL: a host may declare it
+// apart from id, one uuid and one text, which have no = between them, and
+// casting the id keeps the index usable.
+func retentionBarrierSQL(ctx context.Context, db Executor) (func(a *sqlArgs) string, error) {
+	id := "jobs.id"
+	if dialectOf(db) == DialectPostgres {
+		var isUUID bool
+		if err := db.QueryRow(ctx, `SELECT atttypid = 'uuid'::regtype FROM pg_attribute `+
+			`WHERE attrelid = 'jobs'::regclass AND attname = 'parent_job_id'`).Scan(&isUUID); err != nil {
+			return nil, fmt.Errorf("read the type of parent_job_id: %w", err)
+		}
+		id += "::text"
+		if isUUID {
+			id = "jobs.id::uuid"
+		}
+	}
+	return func(a *sqlArgs) string {
+		return `(barrier_kind IS NULL OR (SELECT 1 FROM jobs AS child WHERE child.parent_job_id = ` + id +
+			` AND child.state NOT IN ` + a.bindList(terminalStateStrings()) + ` AND child.deleted_at IS NULL LIMIT 1) IS NULL)`
+	}, nil
+}
+
 // deleteFinishedBatch removes one bounded batch inside a single transaction,
 // reporting how many jobs it deleted and the last id it saw — the cursor for the
-// next batch. cutoff writes the finalized_at predicate retentionCutoff built.
+// next batch. cutoff writes the finalized_at predicate retentionCutoff built, and
+// noBarrierWaits the one retentionBarrierSQL did.
 //
 // The transaction is one inTx begins on db, so a SQLite DSN's _txlock=immediate
 // takes the write lock at its BEGIN, or a savepoint when db is a transaction
@@ -329,6 +388,9 @@ func DeleteFinishedJobsWithOptions(
 // detects exhaustion. It is distinct from a zero count: a batch can select rows
 // whose jobs delete affects fewer rows than the runs delete did.
 //
+// A parent whose barrier waits is never in the batch, so it neither ends a pass
+// early nor spends its MaxBatches.
+//
 // The cursor predicate is added only once there is a cursor, rather than seeded
 // with an empty string that every id sorts after. An empty string is a valid
 // value for a text id and an *invalid literal* for a uuid one, and a host is
@@ -336,26 +398,14 @@ func DeleteFinishedJobsWithOptions(
 // create it as text, so a sentinel comparison would work everywhere the library
 // tests itself and fail on a schema it never builds.
 func deleteFinishedBatch(
-	ctx context.Context, db Executor, cutoff func(a *sqlArgs) string, cursor string, limit int,
+	ctx context.Context, db Executor, cutoff, noBarrierWaits func(a *sqlArgs) string, cursor string, limit int,
 ) (int64, string, error) {
 	var (
 		deleted int64
 		last    string
 	)
 	err := inTx(ctx, db, func(ex Executor) error {
-		// Every terminal job, soft-deleted ones included: retention reclaims
-		// storage.
-		var a sqlArgs
-		query := `SELECT id FROM jobs WHERE state IN ` + a.bindList(terminalStateStrings()) +
-			` AND finalized_at IS NOT NULL AND ` + cutoff(&a)
-		if cursor != "" {
-			query += ` AND id > ` + a.bind(cursor)
-		}
-		query += ` ORDER BY id LIMIT ` + strconv.Itoa(limit)
-		if dialectOf(ex) == DialectPostgres {
-			query += ` FOR UPDATE SKIP LOCKED`
-		}
-		ids, err := queryStrings(ctx, ex, query, a.vals...)
+		ids, err := readFinishedBatch(ctx, ex, cutoff, noBarrierWaits, cursor, limit)
 		if err != nil {
 			return fmt.Errorf("flywheel: find finished jobs: %w", err)
 		}
@@ -375,6 +425,62 @@ func deleteFinishedBatch(
 		return 0, "", fmt.Errorf("flywheel: delete finished jobs: %w", err)
 	}
 	return deleted, last, nil
+}
+
+// readFinishedBatch reads the ids of the next batch past cursor, in id order: up
+// to limit finished jobs past their age that no barrier holds, soft-deleted ones
+// included, since retention reclaims storage. None means there are no more.
+//
+// PostgreSQL applies both predicates in one read, which visits each row anyway to
+// lock it. SQLite answers the age alone from jobs_finished, and testing the
+// barrier there would read the row of every job due, on every batch of a deep
+// backlog. So it cuts the page first and tests the page's rows alone, reading on
+// past any that wait: one statement, unless a page held one.
+func readFinishedBatch(
+	ctx context.Context, ex Executor, cutoff, noBarrierWaits func(a *sqlArgs) string, cursor string, limit int,
+) ([]string, error) {
+	page := func(a *sqlArgs, cursor string) string {
+		query := `SELECT id FROM jobs WHERE state IN ` + a.bindList(terminalStateStrings()) +
+			` AND finalized_at IS NOT NULL AND ` + cutoff(a)
+		if cursor != "" {
+			query += ` AND id > ` + a.bind(cursor)
+		}
+		return query
+	}
+	if dialectOf(ex) == DialectPostgres {
+		var a sqlArgs
+		query := page(&a, cursor) + ` AND ` + noBarrierWaits(&a) + ` ORDER BY id LIMIT ` + strconv.Itoa(limit) +
+			` FOR UPDATE SKIP LOCKED`
+		return queryStrings(ctx, ex, query, a.vals...)
+	}
+	type candidate struct {
+		id   string
+		free bool
+	}
+	var ids []string
+	for {
+		var a sqlArgs
+		// Bound in the order the text names them, which is how SQLite numbers $n.
+		query := `SELECT page.id, ` + noBarrierWaits(&a)
+		query += ` FROM (` + page(&a, cursor) + ` ORDER BY id LIMIT ` + strconv.Itoa(limit-len(ids)) +
+			`) AS page JOIN jobs ON jobs.id = page.id ORDER BY page.id`
+		rows, err := queryAll(ctx, ex, func(c *candidate) []any { return []any{&c.id, &c.free} }, query, a.vals...)
+		if err != nil {
+			return nil, err
+		}
+		waiting := false
+		for _, c := range rows {
+			cursor = c.id
+			if c.free {
+				ids = append(ids, c.id)
+			} else {
+				waiting = true
+			}
+		}
+		if !waiting {
+			return ids, nil
+		}
+	}
 }
 
 // deleteJobRowsOn hard-deletes the jobs in ids with their runs, on ex, in the
