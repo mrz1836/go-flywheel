@@ -103,6 +103,6 @@ func TestMigrateSucceedsOnSQLiteWithStorageParameters(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)
 
-	require.NoError(t, Migrate(db))
-	require.NoError(t, Migrate(db), "Migrate stays idempotent with the storage step in it")
+	require.NoError(t, Migrate(t.Context(), db))
+	require.NoError(t, Migrate(t.Context(), db), "Migrate stays idempotent with the storage step in it")
 }

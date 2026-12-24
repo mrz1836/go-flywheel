@@ -666,8 +666,8 @@ func ListRuns(ctx context.Context, db Executor, jobID string, p ListRunsParams) 
 	return core.ListRuns(ctx, db, jobID, p)
 }
 
-func Migrate(db Executor) error {
-	return core.Migrate(db)
+func Migrate(ctx context.Context, db Executor) error {
+	return core.Migrate(ctx, db)
 }
 
 // Migrations returns the schema files for dialect ("postgres" or "sqlite") as a
@@ -677,8 +677,8 @@ func Migrations(dialect string) (fs.FS, error) {
 	return core.Migrations(dialect)
 }
 
-func MigrateWithOptions(db Executor, opts MigrateOpts) error {
-	return core.MigrateWithOptions(db, opts)
+func MigrateWithOptions(ctx context.Context, db Executor, opts MigrateOpts) error {
+	return core.MigrateWithOptions(ctx, db, opts)
 }
 
 func NewClient(db Executor) *Client {
@@ -717,7 +717,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	return core.NewRunner(cfg)
 }
 
-func NewSQLiteDriver(db Executor) Driver {
+func NewSQLiteDriver(db Executor) (Driver, error) {
 	return core.NewSQLiteDriver(db)
 }
 
@@ -725,12 +725,8 @@ func NewSQLiteDriverWithOptions(db Executor, opts SQLiteOpts) (Driver, error) {
 	return core.NewSQLiteDriverWithOptions(db, opts)
 }
 
-func NewScheduler(db Executor, client *Client) (*Scheduler, error) {
-	return core.NewScheduler(db, client)
-}
-
-func NewSchedulerWithConfig(cfg SchedulerConfig) (*Scheduler, error) {
-	return core.NewSchedulerWithConfig(cfg)
+func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
+	return core.NewScheduler(cfg)
 }
 
 func NewTokenBucket(cfg TokenBucketConfig) *TokenBucket {

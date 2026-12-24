@@ -17,10 +17,10 @@ import (
 func newCLITestDB(t *testing.T) *database {
 	t.Helper()
 	cfg := &Config{DB: DBConfig{SQLite: filepath.Join(t.TempDir(), "flywheel.db")}}
-	db, err := openDB(cfg)
+	db, err := openDB(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(db.close)
-	require.NoError(t, flywheel.Migrate(db.ex))
+	require.NoError(t, flywheel.Migrate(t.Context(), db.ex))
 	return db
 }
 
@@ -36,11 +36,11 @@ func TestOpenDBSQLiteCreatesDirAndWALMode(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{DB: DBConfig{SQLite: filepath.Join(dir, "nested", "flywheel.db")}}
 
-	db, err := openDB(cfg)
+	db, err := openDB(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(db.close)
 	require.NotNil(t, db.driver)
-	require.NoError(t, flywheel.Migrate(db.ex))
+	require.NoError(t, flywheel.Migrate(t.Context(), db.ex))
 
 	var mode string
 	require.NoError(t, db.ex.QueryRow(context.Background(), "PRAGMA journal_mode").Scan(&mode))
@@ -80,4 +80,15 @@ func TestSQLiteDSNHasHardeningPragmas(t *testing.T) {
 	for _, want := range []string{"_pragma=journal_mode(WAL)", "_pragma=busy_timeout(5000)", "_txlock=immediate"} {
 		assert.Contains(t, dsn, want)
 	}
+}
+
+// mustSQLiteDriver returns a SQLite Driver over db, failing the test when its
+// connection is refused.
+func mustSQLiteDriver(t testing.TB, db flywheel.Executor) flywheel.Driver {
+	t.Helper()
+	d, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		t.Fatalf("build the SQLite driver: %v", err)
+	}
+	return d
 }

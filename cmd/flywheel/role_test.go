@@ -60,10 +60,10 @@ func startServe(t *testing.T, cfgPath, role string) *database {
 	loaded, err := LoadConfig(cfgPath)
 	require.NoError(t, err)
 	loaded.Runtime.Role = role
-	db, err := openDB(loaded)
+	db, err := openDB(t.Context(), loaded)
 	require.NoError(t, err)
 	t.Cleanup(db.close)
-	require.NoError(t, flywheel.Migrate(db.ex))
+	require.NoError(t, flywheel.Migrate(t.Context(), db.ex))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- runServe(ctx, loaded, db.ex, db.driver) }()
@@ -109,7 +109,7 @@ func TestServeRoleRunnerRunsNoScheduler(t *testing.T) {
 	cfg := writeCLIConfig(t, t.TempDir(), everySecondSchedule)
 	ctx := context.Background()
 	withDB(t, cfg, func(db *database) {
-		require.NoError(t, flywheel.Migrate(db.ex))
+		require.NoError(t, flywheel.Migrate(t.Context(), db.ex))
 		require.NoError(t, flywheel.UpsertPeriodic(ctx, db.ex, flywheel.PeriodicSpec{
 			Slug: "elsewhere", Kind: "exec", Every: time.Hour, Active: true, ArgsTemplate: []byte(`{"command":"true"}`),
 		}))
@@ -145,8 +145,8 @@ func TestStatusShowsTheSchedulerLeader(t *testing.T) {
 	require.NoError(t, renderStatusOnce(ctx, &buf, db.ex, cfg, false))
 	assert.Contains(t, buf.String(), "  leader:       none (no scheduler has run)\n")
 
-	sched, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
-		DB: db.ex, Client: flywheel.NewClient(db.ex), Driver: flywheel.NewSQLiteDriver(db.ex),
+	sched, err := flywheel.NewScheduler(flywheel.SchedulerConfig{
+		DB: db.ex, Client: flywheel.NewClient(db.ex), Driver: mustSQLiteDriver(t, db.ex),
 		TickInterval: time.Hour, SweepInterval: time.Hour,
 	})
 	require.NoError(t, err)

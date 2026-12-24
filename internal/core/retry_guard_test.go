@@ -63,7 +63,7 @@ func TestAllowRunningRequeuesARunningJob(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	raw, runID := runningJob(t, ctx, d, db, "allowed")
 
 	require.NoError(t, RetryJobWithOptions(ctx, db, raw.ID, RetryOpts{AllowRunning: true}))

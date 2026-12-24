@@ -15,7 +15,7 @@ import (
 func TestChildOutputsReturnsFinalOutputPerChild(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	parent := declareBarrierParent(t, d, db, ctx, "child", "finalize", 3)
@@ -44,7 +44,7 @@ func TestChildOutputsReturnsFinalOutputPerChild(t *testing.T) {
 func TestChildOutputsCoversChildrenWithNoRun(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	parent := declareBarrierParent(t, d, db, ctx, "child", "finalize", 3)
@@ -80,7 +80,7 @@ func TestChildOutputsCoversChildrenWithNoRun(t *testing.T) {
 func TestChildOutputsExcludesPendingChildren(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	parent := declareBarrierParent(t, d, db, ctx, "child", "finalize", 3)

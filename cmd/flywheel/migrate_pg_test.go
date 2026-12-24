@@ -22,7 +22,7 @@ import (
 // FLYWHEEL_REQUIRE_POSTGRES says the suite must not skip.
 func newCLIPostgresDB(t *testing.T) *database {
 	t.Helper()
-	db, err := openDB(&Config{DB: DBConfig{Postgres: newCLIPostgresDSN(t)}, Runtime: defaultConfig().Runtime})
+	db, err := openDB(t.Context(), &Config{DB: DBConfig{Postgres: newCLIPostgresDSN(t)}, Runtime: defaultConfig().Runtime})
 	require.NoError(t, err)
 	t.Cleanup(db.close)
 	return db
@@ -46,10 +46,10 @@ func TestMigrateOnStartRepairsAnInvalidIndexPostgres(t *testing.T) {
 	t.Parallel()
 	db := newCLIPostgresDB(t)
 	ctx := context.Background()
-	require.NoError(t, migrateOnStart(db.ex), "a fresh install")
+	require.NoError(t, migrateOnStart(t.Context(), db.ex), "a fresh install")
 	invalidateIndex(t, db, "jobs_finished")
 
-	require.NoError(t, migrateOnStart(db.ex))
+	require.NoError(t, migrateOnStart(t.Context(), db.ex))
 	drift, err := flywheel.InspectIndexes(ctx, db.ex)
 	require.NoError(t, err)
 	assert.Empty(t, drift, "the invalid index was rebuilt valid")
@@ -61,7 +61,7 @@ func TestMigrateOnStartRepairsAnInvalidIndexPostgres(t *testing.T) {
 func TestRunDoctorRepairsAnInvalidIndexPostgres(t *testing.T) {
 	t.Parallel()
 	db := newCLIPostgresDB(t)
-	require.NoError(t, migrateOnStart(db.ex))
+	require.NoError(t, migrateOnStart(t.Context(), db.ex))
 	invalidateIndex(t, db, "jobs_finished")
 
 	var out bytes.Buffer

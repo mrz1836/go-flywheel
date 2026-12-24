@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -308,7 +307,7 @@ func TestDefaultTimeoutReachesEveryRunner(t *testing.T) {
 		cfg, err := LoadConfig(writeConfigFile(t, body))
 		require.NoError(t, err)
 		db := flywheeltest.NewDB(t)
-		runners := serveRunnerConfigs(cfg, db, flywheel.NewSQLiteDriver(db), newLogger(cfg), nil)
+		runners := serveRunnerConfigs(cfg, db, mustSQLiteDriver(t, db), newLogger(cfg), nil)
 		require.Len(t, runners, 2)
 		for _, r := range runners {
 			assert.Equal(t, want, r.DefaultTimeout)

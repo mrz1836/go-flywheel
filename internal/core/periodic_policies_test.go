@@ -461,7 +461,7 @@ func policyValidationSuite(t *testing.T, db Executor) {
 		assert.Equal(t, tc.field, verr.Field, tc.name)
 		assert.Zero(t, periodicRowCount(t, db, spec.Slug), "%s: nothing is written", tc.name)
 
-		_, err = NewSchedulerWithConfig(SchedulerConfig{
+		_, err = NewScheduler(SchedulerConfig{
 			DB: db, Client: NewClient(db), Driver: driverForTest(t, db), Periodics: []PeriodicSpec{spec},
 		})
 		require.ErrorAs(t, err, &verr, "%s: a declaration is refused too", tc.name)

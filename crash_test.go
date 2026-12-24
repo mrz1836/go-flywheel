@@ -73,8 +73,16 @@ func newCrashWALFile(t *testing.T) (flywheel.Executor, string) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	db := flywheel.WrapSQL(sqlDB)
-	require.NoError(t, flywheel.Migrate(db))
+	require.NoError(t, flywheel.Migrate(t.Context(), db))
 	return db, dsn
+}
+
+// driverOf returns the default Driver of db's dialect.
+func driverOf(db flywheel.Executor) (flywheel.Driver, error) {
+	if dialectOf(db) == flywheel.DialectPostgres {
+		return flywheel.NewPostgresDriver(db), nil
+	}
+	return flywheel.NewSQLiteDriver(db)
 }
 
 // newCrashNode builds a one-runner node over db whose workers are registered by reg.
@@ -93,9 +101,9 @@ func newCrashNodeLeased(db flywheel.Executor, reg *flywheel.Registry, lease, hea
 func newCrashNodeLeasedConcurrent(
 	db flywheel.Executor, reg *flywheel.Registry, lease, heartbeat time.Duration, concurrency int,
 ) (*flywheel.Node, error) {
-	driver := flywheel.NewSQLiteDriver(db)
-	if dialectOf(db) == flywheel.DialectPostgres {
-		driver = flywheel.NewPostgresDriver(db)
+	driver, err := driverOf(db)
+	if err != nil {
+		return nil, err
 	}
 	return flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
@@ -132,7 +140,7 @@ func newCrashSchedulerGrace(db flywheel.Executor, client *flywheel.Client, grace
 			return nil, err
 		}
 	}
-	return flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{DB: db, Client: client, Driver: driver})
+	return flywheel.NewScheduler(flywheel.SchedulerConfig{DB: db, Client: client, Driver: driver})
 }
 
 // TestCrashChild is the entry point a child process runs; see crashtest.

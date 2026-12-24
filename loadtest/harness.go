@@ -771,7 +771,7 @@ func (h *Harness) startRunners(ctx context.Context) error {
 	})
 	sweeper := newTimingDriver(inner, h.timings, h.cfg.Runners).
 		countingReclaims(&h.prog.reclaimed)
-	scheduler, err := flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{
+	scheduler, err := flywheel.NewScheduler(flywheel.SchedulerConfig{
 		DB:     h.sched.ex,
 		Client: flywheel.NewClient(h.sched.ex),
 		Driver: sweeper,

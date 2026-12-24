@@ -93,7 +93,7 @@ func TestMigrateWhileRunnerDrainsSQLite(t *testing.T) {
 	go func() {
 		var errs []error
 		for range 50 {
-			if err := Migrate(migrateDB); err != nil {
+			if err := Migrate(t.Context(), migrateDB); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -134,7 +134,7 @@ func TestSchemaVersion(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, version, "no version table")
 
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	files, err := schemaFiles(DialectSQLite)
 	require.NoError(t, err)
 	version, err = SchemaVersion(ctx, db)
@@ -213,7 +213,7 @@ func assertMigrateRefusesUnversioned(t *testing.T, open func(t *testing.T) (Exec
 			log.take()
 
 			for _, opts := range []MigrateOpts{{}, {Reconcile: true, Concurrently: true, LockTimeout: time.Second}} {
-				err = MigrateWithOptions(db, opts)
+				err = MigrateWithOptions(t.Context(), db, opts)
 				require.ErrorIs(t, err, ErrSchemaUnversioned)
 				assert.Contains(t, err.Error(), tc.want)
 				assert.Contains(t, err.Error(), "if your own migration tool owns it, apply the schema files")
@@ -235,7 +235,7 @@ func assertMigrateRefusesUnversioned(t *testing.T, open func(t *testing.T) (Exec
 func assertMigrateFillsAnEmptyVersionTable(t *testing.T, db Executor) {
 	t.Helper()
 	recordSchemaVersions(t, db, 0)
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	files, err := schemaFiles(dialectOf(db))
 	require.NoError(t, err)
 	assert.Equal(t, len(files), mustSchemaVersion(t, db))
@@ -248,12 +248,12 @@ func assertMigrateFillsAnEmptyVersionTable(t *testing.T, db Executor) {
 // changes anything: the other column is not added either.
 func assertMigrateRefusesAGapItCannotFill(t *testing.T, db Executor, log *boundLog) {
 	t.Helper()
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	mustExec(t, db, "ALTER TABLE job_queues DROP COLUMN updated_at")
 	mustExec(t, db, "ALTER TABLE job_queues DROP COLUMN max_concurrency")
 	log.take()
 
-	err := Migrate(db)
+	err := Migrate(t.Context(), db)
 	require.ErrorIs(t, err, ErrSchemaIncompatible)
 	var incompatible *SchemaIncompatibleError
 	require.ErrorAs(t, err, &incompatible)
@@ -302,10 +302,10 @@ func assertMigrateFillsEveryGapExactly(t *testing.T, db Executor) {
 // probes the column check once sent per table.
 func assertMigrateFastPathIsReadOnly(t *testing.T, db Executor, log *boundLog) {
 	t.Helper()
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	log.take()
 
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	sent := log.take()
 	require.NotEmpty(t, sent, "the recorder sees the second Migrate")
 	assert.Empty(t, queriesOf(statementsLike(sent, schemaWriteRe)), "no DDL and no write")

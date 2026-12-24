@@ -58,7 +58,7 @@ func TestExplorerIndexesAreNeverInstalledByDefault(t *testing.T) {
 	drift, err := InspectIndexes(ctx, db)
 	require.NoError(t, err)
 	assert.Empty(t, drift, "InspectIndexes reports nothing about an explorer index a host installed")
-	require.NoError(t, Migrate(db), "a plain Migrate leaves a host's explorer indexes alone")
+	require.NoError(t, Migrate(t.Context(), db), "a plain Migrate leaves a host's explorer indexes alone")
 	assert.True(t, sqliteHasIndex(t, db, "jobs_explore_kind"))
 }
 
@@ -125,7 +125,7 @@ func TestInstalledExplorerIndexesInspectClean(t *testing.T) {
 	t.Run("migrate", func(t *testing.T) {
 		db := newBareSQLite(t)
 		set := explorerSet(t, "sqlite")
-		require.NoError(t, MigrateWithOptions(db, MigrateOpts{ExtraIndexes: set}))
+		require.NoError(t, MigrateWithOptions(t.Context(), db, MigrateOpts{ExtraIndexes: set}))
 		for _, idx := range set {
 			assert.True(t, sqliteHasIndex(t, db, idx.Name), "Migrate creates %s when asked", idx.Name)
 		}
@@ -184,7 +184,7 @@ func TestExtraIndexesRefuseANameIndexSetDeclares(t *testing.T) {
 					return InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: extras})
 				},
 				"migrate": func(db Executor) error {
-					return MigrateWithOptions(db, MigrateOpts{ExtraIndexes: extras})
+					return MigrateWithOptions(t.Context(), db, MigrateOpts{ExtraIndexes: extras})
 				},
 				"inspect": func(db Executor) error {
 					_, err := InspectIndexesWithOptions(ctx, db, InspectIndexOpts{ExtraIndexes: extras})

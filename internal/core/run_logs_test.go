@@ -266,7 +266,7 @@ func TestRunLogsCaptureTheWorkersLinesAndAttrs(t *testing.T) {
 	runLogsCaptureSuite(t, func(t *testing.T) (*testDB, Driver) {
 		t.Helper()
 		db := newDB(t)
-		return db, NewSQLiteDriver(db)
+		return db, mustSQLiteDriver(t, db)
 	})
 }
 
@@ -278,7 +278,7 @@ func TestListRunLogsPagesByLevelAndSequence(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	ctx := context.Background()
-	_, runID := runLoggingJob(t, db, NewSQLiteDriver(db), logging(func(l *slog.Logger) {
+	_, runID := runLoggingJob(t, db, mustSQLiteDriver(t, db), logging(func(l *slog.Logger) {
 		l.Debug("one")
 		l.Info("two")
 		l.Warn("three")
@@ -378,7 +378,7 @@ func TestRunLogsStopAtTheirBoundsWithATruncationLine(t *testing.T) {
 	t.Run("past MaxLines", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		_, runID := runLoggingJob(t, db, NewSQLiteDriver(db), logging(func(l *slog.Logger) {
+		_, runID := runLoggingJob(t, db, mustSQLiteDriver(t, db), logging(func(l *slog.Logger) {
 			for i := 1; i <= 25; i++ {
 				l.Info(fmt.Sprintf("line %d", i))
 			}
@@ -399,7 +399,7 @@ func TestRunLogsStopAtTheirBoundsWithATruncationLine(t *testing.T) {
 		// 1,024 bytes (840), a fifth would pass it (1,050). Counted by message
 		// alone, six would fit.
 		msg, pad := strings.Repeat("m", 150), strings.Repeat("p", 50)
-		_, runID := runLoggingJob(t, db, NewSQLiteDriver(db), logging(func(l *slog.Logger) {
+		_, runID := runLoggingJob(t, db, mustSQLiteDriver(t, db), logging(func(l *slog.Logger) {
 			for range 7 {
 				l.Info(msg, "pad", pad)
 			}
@@ -417,7 +417,7 @@ func TestRunLogsStopAtTheirBoundsWithATruncationLine(t *testing.T) {
 	t.Run("zero bounds select the defaults, and larger ones the maxima", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		_, runID := runLoggingJob(t, db, NewSQLiteDriver(db), logging(func(l *slog.Logger) {
+		_, runID := runLoggingJob(t, db, mustSQLiteDriver(t, db), logging(func(l *slog.Logger) {
 			for i := 1; i <= DefaultRunLogLines+1; i++ {
 				l.Info("x")
 			}
@@ -474,7 +474,7 @@ func TestRunLogsAreWrittenByTheHeartbeatAndAfterTheFinalize(t *testing.T) {
 		ctx := context.Background()
 		id, err := Insert(ctx, NewClient(db), runLogArgs{}, InsertOpts{})
 		require.NoError(t, err)
-		return id, drainInBackground(t, ctx, runLogRunner(t, db, NewSQLiteDriver(db), w, tune))
+		return id, drainInBackground(t, ctx, runLogRunner(t, db, mustSQLiteDriver(t, db), w, tune))
 	}
 	runOf := func(t *testing.T, db Executor, jobID string) string {
 		t.Helper()
@@ -557,7 +557,7 @@ func TestRunLogsAreWrittenByTheHeartbeatAndAfterTheFinalize(t *testing.T) {
 		db := newWALFileDB(t)
 		failRunLogWrites(t, db, func(int64) bool { return true })
 		host := &hostLog{}
-		jobID, runID := runLoggingJob(t, db, NewSQLiteDriver(db), logging(func(l *slog.Logger) { l.Info("lost") }),
+		jobID, runID := runLoggingJob(t, db, mustSQLiteDriver(t, db), logging(func(l *slog.Logger) { l.Info("lost") }),
 			func(c *RunnerConfig) {
 				c.HeartbeatInterval = -1
 				c.Logger = host.logger(slog.LevelInfo)

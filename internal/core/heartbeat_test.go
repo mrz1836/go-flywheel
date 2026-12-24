@@ -241,7 +241,7 @@ func TestTheHealthPulseReadsOnlyItsHealthQueues(t *testing.T) {
 func TestNewSchedulerRefusesAnEmptyHealthQueue(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	s, err := NewSchedulerWithConfig(SchedulerConfig{
+	s, err := NewScheduler(SchedulerConfig{
 		DB: db, Client: NewClient(db), Driver: noGraceSQLiteDriver(db),
 		HealthQueues: []string{"mail", ""},
 	})

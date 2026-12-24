@@ -41,7 +41,7 @@ func newErrorsCmd(configPath *string) *cobra.Command {
 			if window <= 0 {
 				return fmt.Errorf("invalid --since %q: must be positive", since)
 			}
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}

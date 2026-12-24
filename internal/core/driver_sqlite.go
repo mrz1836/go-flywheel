@@ -31,26 +31,19 @@ type SQLiteOpts struct {
 }
 
 // NewSQLiteDriver returns a Driver backed by a SQLite connection, with the
-// default batching options. It verifies the connection's pragmas and logs any
-// failure through slog.Default(), returning the driver regardless so its
-// one-argument, error-free signature is preserved.
+// default batching options. It verifies the connection's pragmas and returns
+// ErrSQLitePragma, naming the pragma, for one the serialized claim could deadlock
+// or lose a committed outcome on. docs/RUNBOOK.md has the embedder checklist.
 //
 // The connection should be opened with the _txlock=immediate DSN parameter so the
 // write lock is taken up front: a transaction that starts deferred and upgrades
 // to a write mid-claim can fail with SQLITE_BUSY even against a single writer.
 // _txlock is a DSN parameter no PRAGMA reports, so the check cannot see it:
-// confirm it in the DSN (docs/RUNBOOK.md has the embedder checklist). A host that
-// wants a missing pragma to be fatal should call NewSQLiteDriverWithOptions.
-func NewSQLiteDriver(db Executor) Driver {
-	db = withSQLiteTimes(db)
-	if err := checkSQLitePragmas(db, slog.Default()); err != nil {
-		slog.Default().Error(
-			"flywheel: sqlite connection check failed; the serialized claim can deadlock under load — "+
-				"use NewSQLiteDriverWithOptions to make this fatal, or see the embedder checklist in docs/RUNBOOK.md",
-			"error", err,
-		)
-	}
-	return &sqliteDriver{baseDriver{db: db, opts: DriverOpts{}}}
+// confirm it in the DSN.
+//
+// NewSQLiteDriver is NewSQLiteDriverWithOptions(db, SQLiteOpts{}).
+func NewSQLiteDriver(db Executor) (Driver, error) {
+	return NewSQLiteDriverWithOptions(db, SQLiteOpts{})
 }
 
 // NewSQLiteDriverWithOptions returns a Driver backed by a SQLite connection, with

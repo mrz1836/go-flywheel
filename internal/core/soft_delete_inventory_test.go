@@ -70,8 +70,6 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"driver.go jobExistsSQL": {
 			unscoped: "it asks whether the row is gone, which a soft delete does not make it",
 		},
-		"driver.go insertChildSQL":                         {unscoped: "an insert: there is no row yet to have been deleted"},
-		"driver.go insertChildPostgresSQL":                 {unscoped: "an insert: there is no row yet to have been deleted"},
 		"driver.go liveJobStateSQL":                        {filters: true},
 		"driver.go renewLeaseSQL":                          {filters: true},
 		"driver.go renewLeasePostgresSQL":                  {filters: true},

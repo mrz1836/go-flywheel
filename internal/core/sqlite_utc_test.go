@@ -221,11 +221,11 @@ func TestMigrateRewritesAMixedZoneDatabaseSQLite(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	seedMixedZones(t, db)
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	assertEveryTimeIsCanonical(t, db)
 
 	log := logStatements(t, db)
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	for _, verb := range log.take() {
 		assert.NotContains(t, []string{"BEGIN", "UPDATE", "INSERT", "DELETE"}, verb, "a second Migrate only reads")
 	}

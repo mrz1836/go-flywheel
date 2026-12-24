@@ -19,7 +19,7 @@ import (
 // the lease the Schedulers elect their leader through — with their
 // NOT-NULL constraints, column defaults, and the jobs soft-delete
 // column, plus the partial and unique indexes and the storage parameters. A
-// host in this mode calls Migrate(db) and nothing else. The limiter tables are
+// host in this mode calls Migrate(ctx, db) and nothing else. The limiter tables are
 // additive: a host that never constructs a DBLimiter simply leaves them empty.
 //
 // # Choosing an install mode
@@ -30,9 +30,9 @@ import (
 //
 //	Question                      Library-owned            Host-owned
 //	----------------------------  -----------------------  -------------------------------
-//	Who creates the tables?       Migrate(db)              your migration tool, from
+//	Who creates the tables?       Migrate(ctx, db)         your migration tool, from
 //	                                                       Migrations or SchemaSQL
-//	Who creates the indexes?      Migrate(db)              you, with InstallIndexes
+//	Who creates the indexes?      Migrate(ctx, db)         you, with InstallIndexes
 //	Who owns migration history?   Migrate, in              your migration tool, in its
 //	                              job_schema_migrations    own table
 //	Runtime runs DDL at startup?  yes, every start         no
@@ -94,9 +94,10 @@ import (
 // MigrateOpts.Reconcile to rebuild it instead. See MigrateOpts.Reconcile for
 // the lock that takes.
 //
-// Migrate is MigrateWithOptions(db, MigrateOpts{}).
-func Migrate(db Executor) error {
-	return MigrateWithOptions(db, MigrateOpts{})
+// Migrate is MigrateWithOptions(ctx, db, MigrateOpts{}), which says what
+// cancelling ctx does.
+func Migrate(ctx context.Context, db Executor) error {
+	return MigrateWithOptions(ctx, db, MigrateOpts{})
 }
 
 // MigrateOpts configures MigrateWithOptions. The zero value is the library-owned
@@ -200,7 +201,28 @@ type MigrateOpts struct {
 // has a single writer and takes no lock: two processes installing or upgrading
 // one database at the same moment can fail one of them on a table or column the
 // other just added, and its retry finds the work done.
-func MigrateWithOptions(db Executor, opts MigrateOpts) error {
+//
+// # Cancelling
+//
+// ctx reaches every statement, and the wait for the migration lock. When it
+// ends, Migrate gives up with an error that wraps ctx's, and leaves the steps it
+// committed: each is additive and idempotent, so the next Migrate with the same
+// options carries on from there.
+//
+// On PostgreSQL the statement in flight is cancelled too, with one exception: a
+// concurrent build of a correctness index (IndexCorrectness) that has started
+// runs to its end, and Migrate returns ctx's error after it. Cancelled, it would
+// leave an invalid unique index, which Migrate reports rather than replaces (see
+// IndexOpts.Concurrently).
+//
+// On SQLite the statement in flight finishes first, and Migrate gives up before
+// the next one: cancelling a statement can close its connection, and with it an
+// in-memory database. A statement can wait out the connection's busy_timeout
+// for another process's write lock.
+//
+// ctx's clock, if it carries one, is not read: job_schema_migrations records the
+// wall-clock time each file was applied.
+func MigrateWithOptions(ctx context.Context, db Executor, opts MigrateOpts) error {
 	if db == nil {
 		return fmt.Errorf("flywheel: Migrate: db is nil")
 	}
@@ -209,9 +231,11 @@ func MigrateWithOptions(db Executor, opts MigrateOpts) error {
 	if err := checkExtraIndexes(runtimeIndexes(), opts.ExtraIndexes); err != nil {
 		return fmt.Errorf("flywheel: Migrate: %w", err)
 	}
-	ctx := context.Background()
-	ex := withSQLiteTimes(db)
-	if err := withMigrationLock(ctx, ex, func(conn Executor) error {
+	exclusively := withMigrationLock
+	if dialectOf(db) == DialectSQLite {
+		exclusively = betweenStatements
+	}
+	if err := exclusively(ctx, db, func(conn Executor) error {
 		return migrateSchema(ctx, conn, opts)
 	}); err != nil {
 		return fmt.Errorf("flywheel: Migrate: %w", err)
@@ -262,9 +286,10 @@ const migrationLockPoll = 100 * time.Millisecond
 
 // withMigrationLock runs fn on one pinned connection while holding the
 // migration advisory lock for ex's current schema, on PostgreSQL, when ex is a
-// ConnPinner. SQLite, and any other executor (a transaction, whose caller owns
-// the serialization, or one that cannot lend a connection), run fn against ex
-// directly.
+// ConnPinner. Any other executor (a transaction, whose caller owns the
+// serialization, or one that cannot lend a connection) runs fn against ex
+// directly, and so does any dialect but PostgreSQL. SQLite takes no lock:
+// MigrateWithOptions runs it through betweenStatements instead.
 //
 // Three details make it safe:
 //

@@ -51,7 +51,7 @@ func TestMigrateLeavesAForeignIndexAlone(t *testing.T) {
 	t.Parallel()
 	db := schemaWithForeignJobsIndex(t)
 
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	assert.True(t, sqliteHasIndex(t, db, "jobs_parent"), "Migrate leaves a foreign index alone")
 	assert.True(t, sqliteHasIndex(t, db, "jobs_parent_state"))
 }

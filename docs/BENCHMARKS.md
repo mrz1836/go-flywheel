@@ -2309,8 +2309,8 @@ slower.**
 
 **Statements per call** are unchanged, with one exception. `TestSweepAndChildrenStatementCounts` pins them on
 both dialects, transactions included: a sweep batch, a finalize's follow-ups and each barrier check, an
-acquire, a release, a hold sweep and a flush send what they sent before. `Driver.InsertChild` on a pool sent
-the builder's default transaction around its one insert, `BEGIN`, `INSERT`, `COMMIT`, and now sends the
+acquire, a release, a hold sweep and a flush send what they sent before. `Driver.InsertChild`, since removed, on a pool
+sent the builder's default transaction around its one insert, `BEGIN`, `INSERT`, `COMMIT`, and now sends the
 `INSERT` alone.
 
 **Per call.** `BenchmarkSweepAndChildrenCalls` times a sweep that reclaims 100 expired leases and crashes their

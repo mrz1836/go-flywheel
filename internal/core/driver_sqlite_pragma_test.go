@@ -41,6 +41,8 @@ func TestSQLitePragmaCheckRejectsFileWithoutWAL(t *testing.T) {
 	require.ErrorIs(t, err, ErrSQLitePragma)
 	assert.Nil(t, d, "a failed check returns no driver")
 	assert.Contains(t, err.Error(), "journal_mode", "the error names the offending pragma")
+	assert.Contains(t, err.Error(), "_pragma=journal_mode(WAL)", "the fix, for the modernc.org/sqlite drivers")
+	assert.Contains(t, err.Error(), "_journal_mode=WAL", "and for mattn/go-sqlite3, which ignores _pragma")
 }
 
 // TestSQLitePragmaCheckRejectsZeroBusyTimeout proves a WAL file database with the
@@ -51,7 +53,8 @@ func TestSQLitePragmaCheckRejectsZeroBusyTimeout(t *testing.T) {
 
 	_, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{})
 	require.ErrorIs(t, err, ErrSQLitePragma)
-	assert.Contains(t, err.Error(), "busy_timeout")
+	assert.Contains(t, err.Error(), "_pragma=busy_timeout(5000)")
+	assert.Contains(t, err.Error(), "_busy_timeout=5000")
 }
 
 // TestSQLitePragmaCheckRejectsSynchronousOff proves synchronous=OFF is refused: a
@@ -123,12 +126,15 @@ func TestSQLitePragmaCheckEmbedsBatchingOpts(t *testing.T) {
 	assert.Equal(t, 7, sd.opts.SweepBatchSize, "the embedded batching opts reach the driver")
 }
 
-// TestNewSQLiteDriverLogsButReturnsDriver proves the one-argument constructor
-// keeps its error-free signature: a misconfigured connection is logged, not
-// returned, and a usable driver comes back regardless.
-func TestNewSQLiteDriverLogsButReturnsDriver(t *testing.T) {
-	db := openSQLiteRaw(t, fileDSN(t, ""), 0) // no WAL
+// TestNewSQLiteDriverReturnsTheFailedCheck proves the plain constructor refuses a
+// misconfigured connection, as the options form does, and builds on a good one.
+func TestNewSQLiteDriverReturnsTheFailedCheck(t *testing.T) {
+	d, err := NewSQLiteDriver(openSQLiteRaw(t, fileDSN(t, ""), 0)) // no WAL
+	require.ErrorIs(t, err, ErrSQLitePragma)
+	assert.Contains(t, err.Error(), "journal_mode")
+	assert.Nil(t, d)
 
-	d := NewSQLiteDriver(db)
-	assert.NotNil(t, d, "NewSQLiteDriver returns a driver even when the check fails")
+	d, err = NewSQLiteDriver(newBareSQLite(t))
+	require.NoError(t, err)
+	assert.NotNil(t, d)
 }

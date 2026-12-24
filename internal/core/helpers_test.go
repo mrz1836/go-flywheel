@@ -61,7 +61,7 @@ func newBareSQLite(t testing.TB) *testDB {
 func newDB(t testing.TB) *testDB {
 	t.Helper()
 	db := newBareSQLite(t)
-	if err := Migrate(db); err != nil {
+	if err := Migrate(t.Context(), db); err != nil {
 		t.Fatalf("newDB: migrate: %v", err)
 	}
 	return db
@@ -153,31 +153,27 @@ func clockCtx(ctx context.Context, clk clock.Clock) context.Context {
 //
 // It exists so a test whose subject is a tick, a sweep, or a prune does not
 // carry three lines of construction error handling that its assertion never
-// reads. The construction contract itself — that a Driver is required, and that
-// the dialect selects one — is asserted directly in scheduler_driver_test.go,
+// reads. The construction contract itself — what is required, and that the
+// dialect selects a Driver — is asserted directly in scheduler_driver_test.go,
 // which is where a reader should look for it.
 func newScheduler(t testing.TB, db Executor) *Scheduler {
 	t.Helper()
-	s, err := NewSchedulerWithConfig(SchedulerConfig{DB: db, Client: NewClient(db), Driver: noGraceSQLiteDriver(db)})
+	s, err := NewScheduler(SchedulerConfig{DB: db, Client: NewClient(db), Driver: noGraceSQLiteDriver(db)})
 	if err != nil {
 		t.Fatalf("newScheduler: %v", err)
 	}
 	return s
 }
 
-// newSchedulerCfg builds a Scheduler from cfg, defaulting the SQLite driver when
-// the caller left one out, and fails the test on a construction error.
-//
-// The Driver default is a convenience for tests configuring some *other* field —
-// a retention window, a backfill cap — and it is deliberately not available to
-// production code: NewSchedulerWithConfig rejects a nil Driver, and
-// TestNewSchedulerWithConfigRequiresADriver is what holds that line.
+// newSchedulerCfg builds a Scheduler from cfg and fails the test on a
+// construction error. A nil Driver is noGraceSQLiteDriver here, not the default
+// NewScheduler selects, whose sweep waits out a grace.
 func newSchedulerCfg(t testing.TB, cfg SchedulerConfig) *Scheduler {
 	t.Helper()
 	if cfg.Driver == nil && cfg.DB != nil {
 		cfg.Driver = noGraceSQLiteDriver(cfg.DB)
 	}
-	s, err := NewSchedulerWithConfig(cfg)
+	s, err := NewScheduler(cfg)
 	if err != nil {
 		t.Fatalf("newSchedulerCfg: %v", err)
 	}
@@ -192,7 +188,7 @@ func newSingleConnMemoryDB(t *testing.T) *testDB {
 	t.Helper()
 	db := openTestDB(t, "sqlite", ":memory:")
 	db.sql.SetMaxOpenConns(1)
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	return db
 }
 
@@ -204,7 +200,7 @@ func newWALFileDB(t *testing.T) *testDB {
 	t.Helper()
 	dsn := "file:" + t.TempDir() + "/flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 	db := openTestDB(t, "sqlite", dsn)
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	return db
 }
 
@@ -243,6 +239,17 @@ func noGraceSQLiteDriver(db Executor) Driver {
 	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: DriverOpts{ReclaimGrace: -1}, SkipPragmaCheck: true})
 	if err != nil {
 		panic(err)
+	}
+	return d
+}
+
+// mustSQLiteDriver returns a SQLite Driver over db, failing the test when its
+// connection is refused.
+func mustSQLiteDriver(t testing.TB, db Executor) Driver {
+	t.Helper()
+	d, err := NewSQLiteDriver(db)
+	if err != nil {
+		t.Fatalf("build the SQLite driver: %v", err)
 	}
 	return d
 }

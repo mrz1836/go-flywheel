@@ -473,16 +473,6 @@ func defaultsFollowUpSuite(t *testing.T, db Executor) {
 		assert.Equal(t, parentID, *child.ParentJobID, "nor a parent")
 		assert.True(t, child.ScheduledAt.Before(time.Now().Add(7*24*time.Hour)), "nor a schedule")
 	}
-
-	// InsertChild, the Driver's single-row seam, applies the defaults of the
-	// registry its context carries, and none without one.
-	d := driverForTest(t, db)
-	fu := FollowUp{Kind: "mail.welcome", Args: map[string]string{"case": "seam"}, Parent: true}
-	require.NoError(t, d.InsertChild(withKindRegistry(ctx, reg), db, fu, "seam-parent"))
-	fu.Args = map[string]string{"case": "bare-seam"}
-	require.NoError(t, d.InsertChild(ctx, db, fu, "seam-parent"))
-	assert.Equal(t, welcomeRouting(), routingOfRow(childByCase(t, db, "seam-parent", "seam")))
-	assert.Equal(t, runtimeRouting(), routingOfRow(childByCase(t, db, "seam-parent", "bare-seam")))
 }
 
 // TestDefaultsReachFollowUps proves a Runner fills a follow-up's zero fields

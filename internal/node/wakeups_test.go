@@ -59,17 +59,17 @@ func TestNodeWakeupsReachItsComponents(t *testing.T) {
 	core.Register(reg, w)
 	hub := core.NewWakeups()
 	runner := func(d core.Driver, queue string) core.RunnerConfig {
-		cfg := sqliteRunner(db, reg)
+		cfg := sqliteRunner(t, db, reg)
 		cfg.Driver, cfg.Queues, cfg.PollInterval = d, []string{queue}, time.Minute
 		return cfg
 	}
-	configured := newIdleSignal(core.NewSQLiteDriver(db))
-	added := newIdleSignal(core.NewSQLiteDriver(db))
+	configured := newIdleSignal(mustSQLiteDriver(t, db))
+	added := newIdleSignal(mustSQLiteDriver(t, db))
 
 	node, err := NewNode(NodeConfig{
 		Runners: []core.RunnerConfig{runner(configured, "periodic")},
 		Scheduler: &core.SchedulerConfig{
-			DB: db, Client: core.NewClient(db), Driver: core.NewSQLiteDriver(db), TickInterval: 20 * time.Millisecond,
+			DB: db, Client: core.NewClient(db), Driver: mustSQLiteDriver(t, db), TickInterval: 20 * time.Millisecond,
 		},
 		Wakeups: hub,
 	})
@@ -147,7 +147,7 @@ func TestSQLiteNodePollsWithListenOn(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = hub.Close() })
 
-	node, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(db, reg)}, Wakeups: hub})
+	node, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)}, Wakeups: hub})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	runErr := make(chan error, 1)

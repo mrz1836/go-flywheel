@@ -131,14 +131,14 @@ func main() {
 		mode = os.Args[1]
 	}
 
-	db, err := openDB()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	db, err := openDB(ctx)
 	if err != nil {
 		logger.Error("open db", "error", err)
 		os.Exit(1)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	switch mode {
 	case "enqueue":
@@ -160,14 +160,14 @@ func main() {
 // library-owned install: one SQLite file, no other writer, no migration tool. A
 // host whose application schema shares this database installs the tables from
 // its own loader and calls flywheel.InstallIndexes instead.
-func openDB() (flywheel.Executor, error) {
+func openDB(ctx context.Context) (flywheel.Executor, error) {
 	sqlDB, err := sql.Open("sqlite", dbFile)
 	if err != nil {
 		return nil, fmt.Errorf("open: %w", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
 	db := flywheel.WrapSQL(sqlDB)
-	if err := flywheel.Migrate(db); err != nil {
+	if err := flywheel.Migrate(ctx, db); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	return db, nil
@@ -222,7 +222,10 @@ func enqueueWork(ctx context.Context, db flywheel.Executor, logger *slog.Logger)
 // work is done, leaves SchedulerConfig nil.
 func runWorkerProcess(ctx context.Context, db flywheel.Executor, logger *slog.Logger) error {
 	// One driver, shared by this process's runner and its scheduler.
-	driver := flywheel.NewSQLiteDriver(db)
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		return fmt.Errorf("build driver: %w", err)
+	}
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
@@ -252,9 +255,13 @@ func runWorkerProcess(ctx context.Context, db flywheel.Executor, logger *slog.Lo
 // runBurstProcess is the bounded deployment: no Node, no scheduler, one bare
 // Runner drained under a deadline.
 func runBurstProcess(ctx context.Context, db flywheel.Executor, logger *slog.Logger) error {
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		return fmt.Errorf("build driver: %w", err)
+	}
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
 		DB:            db,
-		Driver:        flywheel.NewSQLiteDriver(db),
+		Driver:        driver,
 		Registry:      newRegistry(), // the same registry the worker process has
 		Queues:        []string{"default"},
 		ExecutorClass: classBurst,

@@ -78,7 +78,8 @@ default — and changes and removes nothing, so:
   table and the fix — rather than claiming work whose audit row they cannot write, or ticking schedules on
   a column that is not there — and a call that writes a table the database lacks fails naming it.
 
-**So the order is always: migrate the database, then deploy the binaries.**
+**So the order is always: migrate the database, then deploy the binaries.** [`UPGRADING.md`](UPGRADING.md) has
+what the release after v0.47.0 changes besides.
 
 Each schema change is a numbered SQL file embedded in the module
 ([The schema in SQL files](DATABASE.md#the-schema-in-sql-files)), and the routine depends on who owns the
@@ -90,7 +91,7 @@ and one your tool owns moves onto the files with `flywheel schema diff`
 
 ### Library-owned install (`Migrate`, `flywheel migrate`)
 
-If the runtime installs its own schema — `flywheel.Migrate(db)` at startup, or `flywheel serve` — the
+If the runtime installs its own schema — `flywheel.Migrate(ctx, db)` at startup, or `flywheel serve` — the
 upgrade is the same call. Against a loaded PostgreSQL database, run it once *before* the deploy, with the
 live-database options:
 
@@ -99,7 +100,7 @@ flywheel migrate --concurrently --lock-timeout 5s
 ```
 
 ```go
-err := flywheel.MigrateWithOptions(db, flywheel.MigrateOpts{
+err := flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{
 	Concurrently: true,            // CREATE INDEX CONCURRENTLY: never blocks the queue's writers
 	LockTimeout:  5 * time.Second, // fail fast instead of queueing every query behind a long transaction
 })
@@ -863,7 +864,7 @@ reads with and without each, and each one's write cost.
 ```go
 set, err := flywheel.ExplorerIndexSet(db.Name())
 // keep the entries you chose, here kind and queue
-err = flywheel.MigrateWithOptions(db, flywheel.MigrateOpts{ExtraIndexes: set[:2], Concurrently: true})
+err = flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{ExtraIndexes: set[:2], Concurrently: true})
 ```
 
 `InstallIndexesWithOptions(ctx, db, IndexOpts{ExtraIndexes: …})` does the same without the tables.

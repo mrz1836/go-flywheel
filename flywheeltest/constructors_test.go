@@ -37,7 +37,7 @@ func TestFlywheeltestReturnsTheExecutor(t *testing.T) {
 		require.NoError(t, ex.QueryRow(context.Background(),
 			`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'jobs'`).Scan(&tables))
 		assert.Zero(t, tables, "a bare database carries no schema")
-		require.NoError(t, flywheel.Migrate(ex))
+		require.NoError(t, flywheel.Migrate(t.Context(), ex))
 		assertUsableExecutor(t, ex, flywheel.DialectSQLite)
 	})
 }

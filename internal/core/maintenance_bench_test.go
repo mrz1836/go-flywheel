@@ -133,7 +133,7 @@ func benchMaintenanceCalls(b *testing.B, open func(*testing.B) *testDB) {
 				b.Fatal(err)
 			}
 		}
-		s, err := NewSchedulerWithConfig(SchedulerConfig{
+		s, err := NewScheduler(SchedulerConfig{
 			DB: db, Client: NewClient(db), Driver: noGraceSQLiteDriverOrPostgres(db), QueueSampleInterval: time.Minute,
 		})
 		if err != nil {

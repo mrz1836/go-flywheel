@@ -8,7 +8,7 @@ import "github.com/mrz1836/go-flywheel/config"
 // NodeRetention from Nodes, and StatsRetention from Stats. It sets every one of
 // them, so a zero in r sets that field to zero, which means what the field's
 // own documentation says. It changes no other field and checks nothing:
-// config.JobsConfig.Validate checks the block, and NewSchedulerWithConfig checks
+// config.JobsConfig.Validate checks the block, and NewScheduler checks
 // the rules against the stats rollup's grace.
 func (c *SchedulerConfig) SetRetention(r config.RetentionConfig) {
 	c.RetentionMaxAge = r.Jobs

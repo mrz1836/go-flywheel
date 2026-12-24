@@ -27,7 +27,7 @@ func TestExecWorkerThroughRunnerRecordsAudit(t *testing.T) {
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, workers.ExecWorker{})
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
-		DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg,
+		DB: db, Driver: mustSQLiteDriver(t, db), Registry: reg,
 		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1,
 	})
 	require.NoError(t, err)
@@ -58,7 +58,7 @@ func TestExecWorkerThroughRunnerRetriesOnNonZeroExit(t *testing.T) {
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, workers.ExecWorker{})
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
-		DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg,
+		DB: db, Driver: mustSQLiteDriver(t, db), Registry: reg,
 		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1,
 		RetryBackoffBase: 1, // 1ns base keeps the retry loop fast
 	})
@@ -93,7 +93,7 @@ func discardedAtOnce(t *testing.T, kind string, args any) {
 	flywheel.Register(reg, workers.MageWorker{})
 	flywheel.Register(reg, workers.HTTPWorker{Doer: flywheel.NewFakeHTTPDoer()})
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
-		DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg,
+		DB: db, Driver: mustSQLiteDriver(t, db), Registry: reg,
 		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1, RetryBackoffBase: 1,
 	})
 	require.NoError(t, err)
@@ -136,4 +136,15 @@ func TestInvalidArgsAreNotRetried(t *testing.T) {
 			discardedAtOnce(t, tc.kind, tc.args)
 		})
 	}
+}
+
+// mustSQLiteDriver returns a SQLite Driver over db, failing the test when its
+// connection is refused.
+func mustSQLiteDriver(t testing.TB, db flywheel.Executor) flywheel.Driver {
+	t.Helper()
+	d, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		t.Fatalf("build the SQLite driver: %v", err)
+	}
+	return d
 }

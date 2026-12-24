@@ -85,7 +85,7 @@ func (r *RetentionConfig) configured() bool {
 
 // validate checks the block on its own terms: no negative age, and rules the
 // Scheduler would accept. It cannot see the stats rollup's grace, so a rule
-// shorter than one hour plus that grace is left to NewSchedulerWithConfig.
+// shorter than one hour plus that grace is left to NewScheduler.
 func (r *RetentionConfig) validate() error {
 	ages := []struct {
 		name string

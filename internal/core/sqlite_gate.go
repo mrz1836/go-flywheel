@@ -40,6 +40,9 @@ func timesGateKey(ex Executor) any {
 		case *sqliteTimesPool:
 			ex = e.ex
 			continue
+		case *wholeStatementsPool:
+			ex = e.handle
+			continue
 		case *sqlDBPool:
 			return weak.Make(e.db)
 		case *sqlPool, *sqlPinnedConn:

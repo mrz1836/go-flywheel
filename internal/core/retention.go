@@ -78,7 +78,7 @@ type RetentionRule struct {
 }
 
 // validateRetentionRules checks rules before any statement runs. It is the one
-// check DeleteFinishedJobsWithOptions, NewSchedulerWithConfig, and
+// check DeleteFinishedJobsWithOptions, NewScheduler, and
 // RetentionStatus share, naming the rule it refuses by its index.
 func validateRetentionRules(rules []RetentionRule) error {
 	type key struct {

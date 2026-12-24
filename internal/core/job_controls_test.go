@@ -229,7 +229,7 @@ func TestPurgeRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
 	t.Run("a declared barrier goes with the row", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
-		d := NewSQLiteDriver(db)
+		d := mustSQLiteDriver(t, db)
 		ctx := context.Background()
 
 		parent := declareBarrierParent(t, d, db, ctx, "child", "rollup", 1)
@@ -288,7 +288,7 @@ func TestRescheduleMovesOnlyScheduledAt(t *testing.T) {
 		ID: "resched-later", Kind: "leaf", Queue: "later", State: string(StateAvailable),
 		MaxAttempts: 5, CreatedAt: ahead, UpdatedAt: ahead, ScheduledAt: ahead,
 	})
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	batch, err := d.Dequeue(context.Background(), []string{"later"}, AnyClass, true, 1, time.Minute)
 	require.NoError(t, err)
 	require.Empty(t, batch, "a job scheduled an hour ahead is not claimable yet")
@@ -382,7 +382,7 @@ func TestResumeKeepsScheduledAt(t *testing.T) {
 	assert.Equal(t, string(AuditResumed), row.Action)
 	assert.Equal(t, map[string]any{"from_state": "paused"}, auditDetails(t, row))
 
-	batch, err := NewSQLiteDriver(db).Dequeue(context.Background(), []string{"default"}, AnyClass, true, 1, time.Minute)
+	batch, err := mustSQLiteDriver(t, db).Dequeue(context.Background(), []string{"default"}, AnyClass, true, 1, time.Minute)
 	require.NoError(t, err)
 	assert.Empty(t, batch, "a job resumed an hour before its time is not claimed early")
 }

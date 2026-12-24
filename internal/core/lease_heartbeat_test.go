@@ -127,7 +127,7 @@ func runSweeps(t *testing.T, ctx context.Context, driver Driver) { //nolint:revi
 func TestLeaseHeartbeatPreventsReclaim(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := NewSQLiteDriver(db)
+	driver := mustSQLiteDriver(t, db)
 	ctx := t.Context()
 
 	worker := &leaseWorker{release: make(chan struct{})}
@@ -198,7 +198,7 @@ func TestLeaseHeartbeatStopsWhenTheAttemptEnds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
-			driver := &countingRenewDriver{Driver: NewSQLiteDriver(db)}
+			driver := &countingRenewDriver{Driver: mustSQLiteDriver(t, db)}
 			ctx := context.Background()
 
 			reg := NewRegistry()
@@ -250,7 +250,7 @@ func TestLeaseHeartbeatStopsOnClaimLoss(t *testing.T) {
 	// the same writers instead of failing them, removing the flake without weakening
 	// what the test exercises.
 	db := newWALFileDB(t)
-	driver := &countingRenewDriver{Driver: NewSQLiteDriver(db)}
+	driver := &countingRenewDriver{Driver: mustSQLiteDriver(t, db)}
 	ctx := t.Context()
 
 	worker := &leaseWorker{release: make(chan struct{})}
@@ -315,7 +315,7 @@ func TestLeaseHeartbeatStopsOnClaimLoss(t *testing.T) {
 func TestLeaseHeartbeatCallsOnLeaseRenewed(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := NewSQLiteDriver(db)
+	driver := mustSQLiteDriver(t, db)
 	ctx := t.Context()
 
 	worker := &leaseWorker{release: make(chan struct{})}
@@ -406,7 +406,7 @@ func TestHeartbeatIntervalResolution(t *testing.T) {
 func TestLeaseHeartbeatOnSingleConnectionSQLite(t *testing.T) {
 	t.Parallel()
 	db := newSingleConnMemoryDB(t)
-	driver := &countingRenewDriver{Driver: NewSQLiteDriver(db)}
+	driver := &countingRenewDriver{Driver: mustSQLiteDriver(t, db)}
 	ctx := t.Context()
 
 	worker := &leaseWorker{release: make(chan struct{})}
@@ -445,7 +445,7 @@ func TestNewRunnerStillRejectsSQLiteConcurrency(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	_, err := NewRunner(RunnerConfig{
-		DB: db, Driver: NewSQLiteDriver(db), Registry: NewRegistry(),
+		DB: db, Driver: mustSQLiteDriver(t, db), Registry: NewRegistry(),
 		Queues: []string{"default"}, Concurrency: 2,
 	})
 	require.ErrorIs(t, err, ErrSQLiteConcurrency)
@@ -457,7 +457,7 @@ func TestNewRunnerStillRejectsSQLiteConcurrency(t *testing.T) {
 func TestLeaseHeartbeatDisabledMakesNoRenewals(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := &countingRenewDriver{Driver: NewSQLiteDriver(db)}
+	driver := &countingRenewDriver{Driver: mustSQLiteDriver(t, db)}
 	ctx := context.Background()
 
 	worker := &leaseWorker{release: closedChan()}

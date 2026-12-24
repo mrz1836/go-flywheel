@@ -39,8 +39,7 @@ func newValidationError(field, msg string) error {
 // Callers compare it with errors.Is and treat the work as already submitted.
 //
 // Insert and Enqueue return it inside an *AlreadyEnqueuedError naming that job, so
-// errors.As recovers the holder's id and errors.Is matches either form. The
-// retained Driver.InsertChild seam returns it bare.
+// errors.As recovers the holder's id and errors.Is matches either form.
 var ErrAlreadyEnqueued = errors.New("jobs: already enqueued")
 
 // AlreadyEnqueuedError is what Insert and Enqueue return when a unique key
@@ -352,9 +351,8 @@ var ErrSQLiteConcurrency = errors.New("jobs: sqlite driver requires concurrency 
 
 // ErrSQLitePragma reports a SQLite connection missing a pragma the runtime's
 // serialized claim needs (WAL for a file database, a positive busy_timeout, a
-// safe synchronous level). NewSQLiteDriverWithOptions returns it;
-// NewSQLiteDriver logs it through slog.Default() and proceeds, so its
-// one-argument, error-free signature is preserved.
+// safe synchronous level). NewSQLiteDriver and NewSQLiteDriverWithOptions return
+// it, and so does NewScheduler when it builds the driver.
 //
 // The returned error wraps it and names the offending pragma, so match it with
 // errors.Is(err, ErrSQLitePragma) rather than by its text.
@@ -461,8 +459,7 @@ func recoveredPanic(rec any) *panicError {
 	return &panicError{value: rec, stack: truncate(string(debug.Stack()), maxPanicStack)}
 }
 
-// SchedulerConfig validation errors returned by NewScheduler and
-// NewSchedulerWithConfig.
+// SchedulerConfig validation errors returned by NewScheduler.
 //
 // They are unexported for the same reason errRunnerNeedsDriver is: a
 // construction failure is a wiring bug the caller fixes in source, not a
@@ -471,7 +468,6 @@ func recoveredPanic(rec any) *panicError {
 var (
 	errSchedulerNeedsDB     = errors.New("jobs: scheduler config requires DB")
 	errSchedulerNeedsClient = errors.New("jobs: scheduler config requires Client")
-	errSchedulerNeedsDriver = errors.New("jobs: scheduler config requires Driver")
 )
 
 // errPeriodicNoSchedule is returned when a periodic definition has neither a

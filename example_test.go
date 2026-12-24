@@ -52,7 +52,7 @@ func ExampleRegister() {
 func ExampleInsert() {
 	sqlDB, _ := sql.Open("sqlite", "file:example-insert?mode=memory&cache=shared")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	id, err := flywheel.Insert(context.Background(), flywheel.NewClient(db),
 		EmailArgs{To: "a@example.com", Subject: "hi"}, flywheel.InsertOpts{})
@@ -79,7 +79,7 @@ func (DigestWorker) Defaults() flywheel.InsertOpts {
 func ExampleNewClientWithOptions() {
 	sqlDB, _ := sql.Open("sqlite", "file:example-client-registry?mode=memory&cache=shared")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, DigestWorker{})
@@ -109,7 +109,7 @@ func ExampleNewClientWithOptions() {
 func ExampleAlreadyEnqueuedError() {
 	sqlDB, _ := sql.Open("sqlite", "file:example-already-enqueued?mode=memory&cache=shared")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 	ctx, client := context.Background(), flywheel.NewClient(db)
 	opts := flywheel.InsertOpts{UniqueActiveKey: "report:acct-42"}
 
@@ -163,15 +163,19 @@ func ExampleWaitForJob() {
 func ExampleNewWakeups() {
 	sqlDB, _ := sql.Open("sqlite", "file:example-wakeups?mode=memory&cache=shared")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	wakeups := flywheel.NewWakeups()
 	defer func() { _ = wakeups.Close() }()
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, EmailWorker{})
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		panic(err)
+	}
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
-		DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg, Queues: []string{"default"},
+		DB: db, Driver: driver, Registry: reg, Queues: []string{"default"},
 		Concurrency: 1, ClaimAnyClass: true, PollInterval: time.Minute, Wakeups: wakeups,
 	})
 	if err != nil {
@@ -246,26 +250,29 @@ func ExampleWakeups_Listen() {
 // whole daemon: define workers, register them, and let the Node own the
 // runner/scheduler/health/drain lifecycle.
 func ExampleNewNode() {
-	sqlDB, _ := sql.Open("sqlite", "flywheel.db")
+	sqlDB, _ := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, EmailWorker{})
 
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		panic(err)
+	}
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
 			DB:       db,
-			Driver:   flywheel.NewSQLiteDriver(db),
+			Driver:   driver,
 			Registry: reg,
 			Queues:   []string{"default", "periodic"},
 			// SQLite is single-writer: keep Concurrency at 1 and claim every class.
 			Concurrency:   1,
 			ClaimAnyClass: true,
 		}},
-		// The scheduler needs its own Driver (the dialect + observability seam);
-		// SchedulerConfig requires it explicitly, unlike the NewScheduler shorthand.
-		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: flywheel.NewClient(db), Driver: flywheel.NewSQLiteDriver(db)},
+		// The runner's Driver, so whatever wraps it sees the lease sweep too.
+		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: flywheel.NewClient(db), Driver: driver},
 		Health:    flywheel.HealthConfig{Addr: ":8080"},
 		Logger:    slog.New(slog.NewJSONHandler(os.Stdout, nil)),
 	})
@@ -286,7 +293,7 @@ func ExampleNewNode() {
 func ExampleNode_AddRunner() {
 	sqlDB, _ := sql.Open("pgx", os.Getenv("DATABASE_URL"))
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, EmailWorker{})
@@ -331,7 +338,7 @@ func ExampleNode_AddRunner() {
 func ExampleUpsertPeriodic() {
 	sqlDB, _ := sql.Open("sqlite", "flywheel.db")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	err := flywheel.UpsertPeriodic(context.Background(), db, flywheel.PeriodicSpec{
 		Slug:   "nightly-report",
@@ -350,7 +357,7 @@ func ExampleUpsertPeriodic() {
 func ExampleSkipMissedFires() {
 	sqlDB, _ := sql.Open("sqlite", "flywheel.db")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	ctx := flywheel.WithActor(context.Background(), flywheel.Actor{
 		Type: flywheel.ActorUser, ID: "ops@example.com", Reason: "the outage's reports are stale",
@@ -368,13 +375,16 @@ func ExampleSkipMissedFires() {
 // as after a database restore, logging each re-creation once at warn. To retire
 // one, remove it from Periodics first, then delete its row.
 func ExampleSchedulerConfig_periodics() {
-	sqlDB, _ := sql.Open("sqlite", "flywheel.db")
+	sqlDB, _ := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, EmailWorker{})
-	driver := flywheel.NewSQLiteDriver(db)
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		panic(err)
+	}
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
@@ -533,7 +543,7 @@ func ExampleCancel() {
 func ExampleRunnerConfig_middleware() {
 	sqlDB, _ := sql.Open("sqlite", "file:example-middleware?mode=memory&cache=shared")
 	db := flywheel.WrapSQL(sqlDB)
-	_ = flywheel.Migrate(db)
+	_ = flywheel.Migrate(context.Background(), db)
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, EmailWorker{})
 	_, _ = flywheel.Insert(context.Background(), flywheel.NewClient(db),
@@ -548,9 +558,13 @@ func ExampleRunnerConfig_middleware() {
 			return res, err
 		}
 	}
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		panic(err)
+	}
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
 		DB:            db,
-		Driver:        flywheel.NewSQLiteDriver(db),
+		Driver:        driver,
 		Registry:      reg,
 		Queues:        []string{"default"},
 		ClaimAnyClass: true,

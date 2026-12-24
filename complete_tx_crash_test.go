@@ -222,10 +222,8 @@ func completeTxCrashAfterCommit(t *testing.T, db flywheel.Executor, dsn string) 
 	var ran atomic.Int64
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, postWorker{db: db, afterComplete: func(context.Context, flywheel.Executor, string) { ran.Add(1) }})
-	driver := flywheel.NewSQLiteDriver(db)
-	if dialectOf(db) == flywheel.DialectPostgres {
-		driver = flywheel.NewPostgresDriver(db)
-	}
+	driver, err := driverOf(db)
+	require.NoError(t, err)
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
 		DB: db, Driver: driver, Registry: reg, Queues: []string{"default"}, ClaimAnyClass: true,
 		PollInterval: 20 * time.Millisecond,

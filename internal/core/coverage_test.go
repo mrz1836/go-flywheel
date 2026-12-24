@@ -153,7 +153,7 @@ func TestNewRunnerAppliesZeroValueDefaults(t *testing.T) {
 	db := newDB(t)
 	r, err := NewRunner(RunnerConfig{
 		DB:       db,
-		Driver:   NewSQLiteDriver(db),
+		Driver:   mustSQLiteDriver(t, db),
 		Registry: NewRegistry(),
 		Queues:   []string{"default"},
 		// ExecutorClass, Concurrency, durations and Logger left zero.
@@ -171,7 +171,7 @@ func TestNewRunnerRejectsMissingDependencies(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	reg := NewRegistry()
-	driver := NewSQLiteDriver(db)
+	driver := mustSQLiteDriver(t, db)
 
 	tests := map[string]struct {
 		cfg  RunnerConfig
@@ -297,8 +297,6 @@ func (f *fakeDriver) RenewLease(context.Context, string, string, time.Time) (boo
 	}
 	return !f.claimLost, nil
 }
-
-func (f *fakeDriver) InsertChild(context.Context, Executor, FollowUp, string) error { return nil }
 
 func (f *fakeDriver) Sweep(context.Context, time.Time) (int, error) { return 0, nil }
 
@@ -441,7 +439,7 @@ func TestSchedulerFirePeriodicWithoutScheduleErrors(t *testing.T) {
 func TestSQLiteDequeueExecutorClassFilterAndEarlyReturns(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
 	out, err := d.Dequeue(ctx, []string{"default"}, AnyClass, true, 0, time.Second)
@@ -555,7 +553,7 @@ func (fanoutChildWorker) Work(context.Context, *Job[fanoutChildArgs]) (Result, e
 	return Result{}, nil
 }
 
-func TestRunnerFollowUpsInsertChildSkipCollisionAndRecordOutput(t *testing.T) {
+func TestRunnerFollowUpsSkipCollisionAndRecordOutput(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	reg := NewRegistry()
@@ -731,7 +729,7 @@ func TestPendingCountSurfacesDBError(t *testing.T) {
 func TestSweepSurfacesDBError(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	require.NoError(t, sqlDBOf(t, db).Close())
 
 	_, err := d.Sweep(context.Background(), time.Now())

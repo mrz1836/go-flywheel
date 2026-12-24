@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"slices"
 	"strings"
@@ -137,7 +138,11 @@ type IndexOpts struct {
 	// with Concurrently repairs an invalid performance index by dropping and
 	// rebuilding it concurrently. An invalid correctness index is reported as drift
 	// rather than repaired, because dropping a unique index — even an invalid one —
-	// is a guarantee the host gives up on purpose, through Reconcile.
+	// is a guarantee the host gives up on purpose, through Reconcile. So that a
+	// cancelled context leaves none behind, the concurrent build of a correctness
+	// index runs to its end once it has started, which can be a wait for a
+	// transaction another session holds open, and the cancellation is returned
+	// after it. A line logged through slog.Default() names the index meanwhile.
 	Concurrently bool
 
 	// LockTimeout, when positive, bounds how long each schema statement waits to
@@ -339,7 +344,13 @@ func applyIndexes(ctx context.Context, ex Executor, opts IndexOpts) error {
 		case d.Installed == "":
 			// Absent: a first install, not drift. Create it. inspectIndexes preserves
 			// IndexSet order, so absent indexes are created in that order.
-			if err := createIndex(ctx, ex, d.Expected, concurrent, opts.LockTimeout); err != nil {
+			var err error
+			if concurrent && d.Kind == IndexCorrectness {
+				err = buildCorrectnessIndex(ctx, ex, d, slog.Default())
+			} else {
+				err = createIndex(ctx, ex, d.Expected, concurrent, opts.LockTimeout)
+			}
+			if err != nil {
 				return fmt.Errorf("create index %s: %w", d.Name, err)
 			}
 		case d.Invalid && concurrent && d.Kind == IndexPerformance:
@@ -403,6 +414,38 @@ func createIndex(ctx context.Context, ex Executor, ddl string, concurrent bool, 
 		_, err := tx.Exec(ctx, ddl)
 		return err
 	})
+}
+
+// buildCorrectnessIndex builds one absent correctness index concurrently. Once it
+// has started, the build is not cancelled with ctx: an interrupted one leaves an
+// invalid index, which the next run reports as drift instead of finishing. When
+// ctx ends during it, it says on logger what it is waiting for, and returns ctx's
+// error once the index is built.
+//
+// ctx does end the wait to start it, a pool's for a connection included, so the
+// build runs on a connection taken first when ex can lend one (ConnPinner).
+func buildCorrectnessIndex(ctx context.Context, ex Executor, d IndexDrift, logger *slog.Logger) error {
+	if pool, ok := ex.(ConnPinner); ok {
+		conn, err := pool.PinConn(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+		ex = conn
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() {
+		logger.WarnContext(ctx, "flywheel: stopping once a unique index is built: cut short, it would be left invalid; "+
+			"the build waits for the transactions already open in the database",
+			"index", d.Name)
+	})
+	defer stop()
+	if err := createIndex(context.WithoutCancel(ctx), ex, d.Expected, true, 0); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 // repairInvalidIndex replaces an index a failed concurrent build left invalid,

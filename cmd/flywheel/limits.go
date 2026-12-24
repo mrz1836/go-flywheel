@@ -25,7 +25,7 @@ func newLimitsCmd(configPath *string) *cobra.Command {
 			"it at runtime (MAX-CONCURRENT, RATE, BURST; - where none is set).",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -94,7 +94,7 @@ func newLimitsSetCmd(configPath *string) *cobra.Command {
 				parsed[name] = n
 			}
 
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}

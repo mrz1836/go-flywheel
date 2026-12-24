@@ -127,7 +127,7 @@ the claim's shape.
   index in its place was measured and not adopted: it is fast when busy, but slower than today's claim when
   idle ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)).
 - **A large future-dated backlog costs a poll nothing on PostgreSQL 18,** whose index skip scan seeks past it.
-  On PostgreSQL 17 (deprecated) every poll of a queue with nothing due reads the claim index entry of every
+  On PostgreSQL 17 (no longer supported) every poll of a queue with nothing due reads the claim index entry of every
   job scheduled ahead in it, as does a claim whose due jobs sit at a higher priority number than the backlog:
   21–24 ms per million scheduled jobs. There, keep a deep scheduled backlog on a queue of its own, with a
   longer poll interval, or move to 18.

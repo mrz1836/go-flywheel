@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -16,7 +15,7 @@ func TestRunServeFailsToMigrateOnClosedDB(t *testing.T) {
 	db := newCLITestDB(t)
 	db.close()
 
-	err := runServe(context.Background(), &Config{Runtime: defaultConfig().Runtime}, db.ex, flywheel.NewSQLiteDriver(db.ex))
+	err := runServe(context.Background(), &Config{Runtime: defaultConfig().Runtime}, db.ex, db.driver)
 	require.Error(t, err, "serve fails to migrate against a closed database")
 	assert.Contains(t, err.Error(), "migrate")
 }
@@ -33,7 +32,7 @@ func TestRunServeFailsToDisableOrphansOnAListFailure(t *testing.T) {
 		Schedules: []ScheduleEntry{{Slug: "x", Worker: "exec", Every: Duration(time.Minute), Exec: &execSpec{Command: "true"}}},
 	}
 
-	err := runServe(context.Background(), cfg, db.ex, flywheel.NewSQLiteDriver(db.ex))
+	err := runServe(context.Background(), cfg, db.ex, mustSQLiteDriver(t, db.ex))
 	require.Error(t, err, "serve fails when it cannot disable the orphaned schedules")
 	assert.Contains(t, err.Error(), "reconcile schedules: ")
 }
@@ -44,7 +43,7 @@ func TestRunServeFailsToBuildNodeWithNoQueues(t *testing.T) {
 	// makes NewNode reject the runner, exercising serve's node-build error branch.
 	db := newCLITestDB(t)
 	cfg := &Config{Runtime: RuntimeConfig{Queues: nil, Concurrency: 1}}
-	err := runServe(context.Background(), cfg, db.ex, flywheel.NewSQLiteDriver(db.ex))
+	err := runServe(context.Background(), cfg, db.ex, mustSQLiteDriver(t, db.ex))
 	require.Error(t, err, "a runtime with no queues cannot build a node")
 }
 

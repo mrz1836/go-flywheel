@@ -118,20 +118,6 @@ func (d *timingDriver) RenewLease(
 	return d.inner.RenewLease(ctx, jobID, leaseToken, until)
 }
 
-// InsertChild delegates. It is structurally unreachable through this decorator.
-//
-// The runtime's finalize calls insertFollowUps, which calls InsertChild on its
-// own concrete receiver rather than through the Driver interface. A decorator's
-// copy is therefore never invoked, and a histogram wired to it would report zero
-// observations for a path that ran thousands of times. Documented rather than
-// measured, because a zero that looks like a measurement is worse than no
-// measurement.
-func (d *timingDriver) InsertChild(
-	ctx context.Context, ex flywheel.Executor, fu flywheel.FollowUp, parentID string,
-) error {
-	return d.inner.InsertChild(ctx, ex, fu, parentID)
-}
-
 // Sweep times the lease sweep and counts what it reclaimed.
 //
 // The reclaim counter lives here rather than in the loop above the driver

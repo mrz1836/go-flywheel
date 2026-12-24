@@ -13,5 +13,6 @@ import (
 // PostgreSQL.
 func TestNodeObserverAppliesToRunnersAndSchedulerPostgres(t *testing.T) {
 	t.Parallel()
-	nodeObserverSuite(t, ft.NewPostgresIsolatedDB(t), core.NewPostgresDriver)
+	db := ft.NewPostgresIsolatedDB(t)
+	nodeObserverSuite(t, db, core.NewPostgresDriver(db))
 }

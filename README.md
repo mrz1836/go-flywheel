@@ -210,10 +210,13 @@ func (Summarizer) Work(ctx context.Context, job *flywheel.Job[SummarizeDoc]) (fl
 }
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	sqlDB, _ := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
 	sqlDB.SetMaxOpenConns(1)      // SQLite has one writer
 	db := flywheel.WrapSQL(sqlDB) // the executor every call takes
-	_ = flywheel.Migrate(db)      // creates flywheel's tables and indexes
+	_ = flywheel.Migrate(ctx, db) // creates flywheel's tables and indexes
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, Summarizer{})
@@ -221,21 +224,20 @@ func main() {
 	// ② Enqueue work. Returns instantly — the caller never waits on the LLM.
 	//    (Set InsertOpts.Exec to your own transaction, wrapped, to enqueue
 	//    inside it.)
-	_, _ = flywheel.Insert(context.Background(), flywheel.NewClient(db),
+	_, _ = flywheel.Insert(ctx, flywheel.NewClient(db),
 		SummarizeDoc{DocID: "42"}, flywheel.InsertOpts{})
 
 	// ③ Run a Node: it claims jobs, runs your worker, retries failures, and
 	//    drains cleanly on Ctrl+C. (SQLite runs one job at a time; point it at
 	//    Postgres and raise Concurrency to run several at once.)
+	driver, _ := flywheel.NewSQLiteDriver(db)
 	node, _ := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
-			DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg,
+			DB: db, Driver: driver, Registry: reg,
 			Queues: []string{"default"}, Concurrency: 1, ClaimAnyClass: true,
 		}},
 	})
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	_ = node.Run(ctx) // blocks until Ctrl+C, then drains in-flight jobs
 }
 
@@ -285,9 +287,9 @@ running both means two migration authorities against one database.
 
 | Question | **Library-owned** | **Host-owned** |
 |---|---|---|
-| Who creates the tables? | `Migrate(db)` | your migration tool, from `Migrations()` or `SchemaSQL()` |
-| Who creates the indexes? | `Migrate(db)` | you, with `InstallIndexes` (the set is `IndexSet(dialect)`) |
-| Who sets the storage parameters? | `Migrate(db)` | you, with `InstallStorageParameters` |
+| Who creates the tables? | `Migrate(ctx, db)` | your migration tool, from `Migrations()` or `SchemaSQL()` |
+| Who creates the indexes? | `Migrate(ctx, db)` | you, with `InstallIndexes` (the set is `IndexSet(dialect)`) |
+| Who sets the storage parameters? | `Migrate(ctx, db)` | you, with `InstallStorageParameters` |
 | Who owns migration history? | `Migrate`, in `job_schema_migrations` | your migration tool, in a table of its own |
 | Does the runtime run DDL at startup? | yes, every start | no |
 | Is a co-located host schema safe? | only if the host's tooling excludes all sixteen tables and `job_schema_migrations` | yes — the tables are in your migrations |
@@ -304,7 +306,7 @@ PostgreSQL, the tables can also live in a schema of their own, selected with `se
 ```go
 import "github.com/mrz1836/go-flywheel"
 
-if err := flywheel.Migrate(db); err != nil { // db is a flywheel.Executor: flywheel.WrapSQL(sqlDB) or pgxexec.Wrap(pool)
+if err := flywheel.Migrate(ctx, db); err != nil { // db is a flywheel.Executor: flywheel.WrapSQL(sqlDB) or pgxexec.Wrap(pool)
     return err
 }
 ```
@@ -1308,7 +1310,7 @@ into your own migrations, and check them in CI with `InspectIndexesWithOptions`:
 
 ```go
 set, err := flywheel.ExplorerIndexSet(db.Name()) // kind, queue, state, tags
-err = flywheel.MigrateWithOptions(db, flywheel.MigrateOpts{ExtraIndexes: set[:2]}) // kind and queue
+err = flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{ExtraIndexes: set[:2]}) // kind and queue
 ```
 
 [`docs/INTEGRATING.md`](docs/INTEGRATING.md#finding-jobs) has every field and refusal, and
@@ -2224,7 +2226,7 @@ plus the queue-health gauges, sampled fresh per scrape) alongside `/healthz` and
 mem := observers.NewMemRecorder()
 node, _ := flywheel.NewNode(flywheel.NodeConfig{
     Runners: []flywheel.RunnerConfig{{
-        DB: db, Driver: flywheel.NewSQLiteDriver(db), Registry: reg,
+        DB: db, Driver: driver, Registry: reg,
         Queues: []string{"default"}, ClaimAnyClass: true,
     }},
     Observer: observers.NewMulti(observers.NewSlog(logger), observers.NewMetrics(mem)), // every runner and the scheduler
@@ -2619,9 +2621,9 @@ node, _ := flywheel.NewNode(flywheel.NodeConfig{
 })
 ```
 
-The `Driver` is required, and it should be the **same instance** your runners hold. The lease sweep is
-a database operation like any other: if you wrap your driver for metrics or tracing, the wrapper only
-sees the sweep when it is the wrapper you passed here. Give a wrapper an `Unwrap() flywheel.Driver` method
+Left nil, `Driver` is a default one for the database's dialect. Pass the **same instance** your runners hold
+when it has options or a wrapper. The lease sweep is a database operation like any other: if you wrap your
+driver for metrics or tracing, the wrapper only sees the sweep when it is the wrapper you passed here. Give a wrapper an `Unwrap() flywheel.Driver` method
 that returns the driver inside it. Without one, the runtime can't see that driver: `CompleteTx` applies the
 default `DriverOpts` limits instead of yours, and `NewRunner` doesn't refuse a wrapped SQLite driver with a
 `Concurrency` above 1.
@@ -3072,6 +3074,7 @@ command, the config reference, and the macOS launchd setup.
 - **Cookbook** – Enqueue recipes for deduplication, joining an in-flight job, side-effect correlation, and recording who enqueued a job in [`docs/COOKBOOK.md`](docs/COOKBOOK.md)
 - **Integrating** – Building dashboards and external platforms on the runtime's data, and upgrading an existing database, in [`docs/INTEGRATING.md`](docs/INTEGRATING.md)
 - **Runbook** – Operating the runtime and reading its metrics in [`docs/RUNBOOK.md`](docs/RUNBOOK.md)
+- **Upgrading** – Before and after code for each changed Go call, and the config and database steps an upgrade needs, in [`docs/UPGRADING.md`](docs/UPGRADING.md)
 - **Compatibility** – What a release may change, how deprecations and changed defaults are announced, and the API report every pull request gets, in [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)
 - **OpenTelemetry** – Traces from enqueue to worker, the attempt metrics and the queue gauges, in the [`flywheelotel`](flywheelotel/README.md) package
 - **Tuning** – Sizing the knobs from measured numbers in [`docs/TUNING.md`](docs/TUNING.md)

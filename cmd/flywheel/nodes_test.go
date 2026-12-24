@@ -29,7 +29,7 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
 	ctx := context.Background()
-	_, db, err := loadAndOpen(cfg)
+	_, db, err := loadAndOpen(t.Context(), cfg)
 	require.NoError(t, err)
 	defer db.close()
 	_, err = flywheel.Enqueue(ctx, flywheel.NewClient(db.ex), "report.daily", []byte(`{}`), flywheel.InsertOpts{})
@@ -78,7 +78,7 @@ func TestNodesAndQueuesCommands(t *testing.T) {
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
-			DB: db.ex, Driver: flywheel.NewSQLiteDriver(db.ex), Registry: flywheel.NewRegistry(),
+			DB: db.ex, Driver: mustSQLiteDriver(t, db.ex), Registry: flywheel.NewRegistry(),
 			Queues: []string{"idle"}, Concurrency: 1, // a queue with no job, so nothing is ever in flight
 		}},
 		Version: "1.4.0", RegistryInterval: 20 * time.Millisecond,

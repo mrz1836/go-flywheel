@@ -162,7 +162,7 @@ func TestSweepLeavesSoftDeletedJobsAlone(t *testing.T) {
 	seedExpiredLeases(t, db, 3, now)
 	softDeleteJob(t, db, "expired-0000")
 
-	d := NewSQLiteDriver(db)
+	d := mustSQLiteDriver(t, db)
 	reclaimed, err := d.Sweep(context.Background(), now)
 	require.NoError(t, err)
 

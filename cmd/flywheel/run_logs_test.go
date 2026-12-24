@@ -36,14 +36,14 @@ func TestJobsLogsCommandPrintsAnAttemptsLines(t *testing.T) {
 	t.Parallel()
 	cfg := migratedCLIConfig(t)
 	ctx := context.Background()
-	_, db, err := loadAndOpen(cfg)
+	_, db, err := loadAndOpen(t.Context(), cfg)
 	require.NoError(t, err)
 	reg := flywheel.NewRegistry()
 	flywheel.Register[cliLogArgs](reg, cliLogWorker{})
 	id, err := flywheel.Insert(ctx, flywheel.NewClient(db.ex), cliLogArgs{}, flywheel.InsertOpts{})
 	require.NoError(t, err)
 	r, err := flywheel.NewRunner(flywheel.RunnerConfig{
-		DB: db.ex, Driver: flywheel.NewSQLiteDriver(db.ex), Registry: reg, Queues: []string{"default"},
+		DB: db.ex, Driver: mustSQLiteDriver(t, db.ex), Registry: reg, Queues: []string{"default"},
 		ClaimAnyClass: true, QueueStateRefresh: -1, CaptureLogs: &flywheel.RunLogCapture{},
 		Logger: slog.New(slog.DiscardHandler),
 	})

@@ -87,9 +87,7 @@ func inTxDBSuite(t *testing.T, open dbOpener) {
 func writeThroughBoth(ctx context.Context, t *testing.T, ex Executor) string {
 	t.Helper()
 	row := buildRow(processClock(ctx), "tx.handle", []byte(`{}`), InsertOpts{})
-	require.NoError(t, completeRow(&row))
-	_, err := ex.Exec(ctx, insertChildSQL, insertArgs(&row)...)
-	require.NoError(t, err)
+	require.NoError(t, createJob(ctx, ex, &row))
 	n, err := ex.Exec(ctx, `UPDATE jobs SET priority = $1 WHERE id = $2`, 7, row.ID)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, n, "the update sees the uncommitted insert: one transaction")
@@ -126,7 +124,7 @@ func TestInTxTakesTheWriteLockTheDSNAsksFor(t *testing.T) {
 			t.Parallel()
 			dsn := fileDSN(t, "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
 			db := openSQLiteRaw(t, dsn+tc.txlock, 0)
-			require.NoError(t, Migrate(db))
+			require.NoError(t, Migrate(t.Context(), db))
 			other := openSQLiteRaw(t, dsn+"&_pragma=busy_timeout(0)", 1)
 			otherDB := other.sql
 

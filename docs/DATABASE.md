@@ -147,10 +147,10 @@ opened.
 
 **Components that open transactions of their own need a pool.** A runner's claim and finalize, a
 scheduler's fires and sweeps, and each limiter call must commit when they finish, for other processes to see
-them; built on a transaction, they would commit only when it did. So `NewRunner`, `NewSchedulerWithConfig` and
-`NewScheduler`, `NewDBLimiter`, `NewNode` (through its runners and its scheduler) and
-`NewSQLiteDriverWithOptions` refuse an executor on a transaction with a `*ValidationError` naming `DB`, and a
-runner and a scheduler also refuse a built-in driver built on one, naming `Driver`. `NewClient` takes either:
+them; built on a transaction, they would commit only when it did. So `NewRunner`, `NewScheduler`,
+`NewDBLimiter`, `NewNode` (through its runners and its scheduler) and
+`NewSQLiteDriver` refuse an executor on a transaction with a `*ValidationError` naming `DB`, and a
+runner and a scheduler also refuse a PostgreSQL driver built on one, naming `Driver`. `NewClient` takes either:
 a client built on your transaction enqueues on it.
 
 ## Examples
@@ -161,7 +161,7 @@ A pool, wrapped once at start, goes to everything that doesn't join your transac
 pool, err := pgxpool.New(ctx, dsn)
 if err != nil { return err }
 db := pgxexec.Wrap(pool) // a Beginner and a ConnPinner; or flywheel.WrapSQL(sqlDB) for a *sql.DB
-if err := flywheel.Migrate(db); err != nil { return err }
+if err := flywheel.Migrate(ctx, db); err != nil { return err }
 client := flywheel.NewClient(db)
 // db is also RunnerConfig.DB, SchedulerConfig.DB, the driver's, and the db of every read and control.
 ```
@@ -901,7 +901,7 @@ func TestMyAdapter(t *testing.T) {
     executortest.Run(t, func(t *testing.T) executortest.DB {
         pool := openEmptyDatabase(t) // yours: your driver's pool on a fresh database or schema
         ex := myadapter.Wrap(pool)   // a Beginner
-        require.NoError(t, flywheel.Migrate(ex))
+        require.NoError(t, flywheel.Migrate(t.Context(), ex))
         return executortest.DB{
             Dialect: flywheel.DialectPostgres,
             Client:  flywheel.NewClient(ex),
@@ -1076,6 +1076,15 @@ the storage parameters and indexes. No transaction is opened, and on SQLite no w
 command that migrates on every run never waits on a long-running process writing to the same file. On SQLite
 the third step reads every table through to find nothing to rewrite, so its cost grows with the database:
 around a third of a second for 100,000 jobs on a busy laptop.
+
+**Cancelling it.** `Migrate` gives up when its context ends, also while it waits for the migration lock, and
+keeps the steps it committed; the next `Migrate` with the same options carries on from them. On PostgreSQL the
+statement in flight is cancelled, except the concurrent build of a correctness index, which finishes: cut short,
+it would leave an invalid unique index that `Migrate` doesn't replace on its own. That build waits for the
+transactions already open in the database, so a long one delays the stop; a log line names the index, and ending
+that transaction lets it finish. `Migrate` then returns the cancellation, and starts no other build. On SQLite the statement in
+flight finishes and the next one doesn't start, because cancelling a statement can close its connection, and an
+in-memory database goes with it.
 
 ## A database without a version table
 

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"log/slog"
 	"strconv"
@@ -447,20 +446,21 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, 2, readRun(t, db, runID).EnqueuedChildren)
 	})
 
-	t.Run("InsertChild writes the row a whole-row insert of it would", func(t *testing.T) {
+	t.Run("a follow-up is the row a whole-row insert of it would write", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		d := driverForTest(t, db)
 		now := hotPathClock()
 		ctx := clock.WithClock(context.Background(), clock.NewFixedClock(now))
 		later := now.Add(time.Hour)
-		parentID := ids.NewID()
+		parentID, err := Enqueue(ctx, NewClient(db), "follow.parent", []byte(`{}`), InsertOpts{Queue: "seam-parent"})
+		require.NoError(t, err)
 		fu := FollowUp{
 			Kind: "child.seam", Args: map[string]int{"n": 1}, Queue: "seam", Priority: 7, ExecutorClass: "gpu",
 			Tags: []string{"seam"}, UniqueKey: "seam-key", Parent: true, ScheduleAt: &later,
 			Metadata: map[string]any{"source": "test"},
 		}
-		require.NoError(t, d.InsertChild(ctx, db, fu, parentID))
+		finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "seam-parent"), Result{FollowUps: []FollowUp{fu}}, nil)
 		var child jobRow
 		require.NoError(t, db.QueryRow(ctx, `SELECT `+allJobColumns+` FROM jobs WHERE unique_key = $1 AND deleted_at IS NULL
 			ORDER BY id LIMIT 1`, "seam-key").Scan(jobRowDest(&child)...))
@@ -483,25 +483,6 @@ func sweepChildrenSuite(t *testing.T, open dbOpener) {
 			}
 			assert.Equal(t, w, got[col], "column %s", col)
 		}
-
-		err = d.InsertChild(ctx, db, fu, parentID)
-		require.ErrorIs(t, err, ErrAlreadyEnqueued, "a duplicate is already enqueued")
-
-		// Inside a caller's transaction the collision is still the database's own
-		// error: on PostgreSQL it aborts the transaction.
-		rollback := errors.New("roll back")
-		err = inTx(context.Background(), db, func(tx Executor) error {
-			require.ErrorIs(t, d.InsertChild(ctx, tx, fu, parentID), ErrAlreadyEnqueued)
-			var n int64
-			readErr := tx.QueryRow(context.Background(), `SELECT count(*) FROM jobs WHERE deleted_at IS NULL`).Scan(&n)
-			if dialectOf(db) == DialectPostgres {
-				assert.Error(t, readErr, "a unique violation aborts a PostgreSQL transaction")
-			} else {
-				assert.NoError(t, readErr)
-			}
-			return rollback
-		})
-		require.ErrorIs(t, err, rollback)
 	})
 
 	t.Run("a flush larger than one statement lands whole and in sequence", func(t *testing.T) {
@@ -668,10 +649,6 @@ func sweepChildrenStatementSuite(t *testing.T, open dbOpener) {
 	finalize(claimOneFrom(t, d, ctx, "count-barrier"), Result{})
 	assert.Equal(t, tx(seq([]string{"SELECT", "UPDATE"}, barrierFire, runRow)...), log.take(),
 		"the last child of a barrier: it fires")
-
-	// The single-row child insert, on a pool.
-	require.NoError(t, d.InsertChild(ctx, db, FollowUp{Kind: "child.seam", UniqueKey: "count-seam"}, ids.NewID()))
-	assert.Equal(t, []string{"INSERT"}, log.take(), "InsertChild on a pool: one statement")
 
 	// The database limiter.
 	clockCtxAt := func(at time.Time) context.Context {

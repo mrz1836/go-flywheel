@@ -119,7 +119,7 @@ func TestNewRunnerDefaultsAndFloorsMaxPollBackoff(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			r, err := NewRunner(RunnerConfig{
-				DB: db, Driver: NewSQLiteDriver(db), Registry: NewRegistry(),
+				DB: db, Driver: mustSQLiteDriver(t, db), Registry: NewRegistry(),
 				Queues: []string{"default"}, PollInterval: tc.poll, MaxPollBackoff: tc.maxPoll,
 			})
 			require.NoError(t, err)
@@ -194,7 +194,7 @@ func TestNewRunnerDefaultsMaxRetryBackoff(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			r, err := NewRunner(RunnerConfig{
-				DB: db, Driver: NewSQLiteDriver(db), Registry: NewRegistry(),
+				DB: db, Driver: mustSQLiteDriver(t, db), Registry: NewRegistry(),
 				Queues: []string{"default"}, MaxRetryBackoff: tc.cap,
 			})
 			require.NoError(t, err)

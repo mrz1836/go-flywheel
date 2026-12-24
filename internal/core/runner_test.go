@@ -291,7 +291,7 @@ func TestRunnerSqliteDriverRejectsConcurrencyGreaterThanOne(t *testing.T) {
 
 	_, err := NewRunner(RunnerConfig{
 		DB:            db,
-		Driver:        NewSQLiteDriver(db),
+		Driver:        mustSQLiteDriver(t, db),
 		Registry:      reg,
 		Queues:        []string{"default"},
 		ExecutorClass: "local",

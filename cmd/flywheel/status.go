@@ -62,7 +62,7 @@ func newStatusCmd(configPath *string) *cobra.Command {
 		Short: "Show queue health, schedules, and recent failures",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, db, err := loadAndOpen(*configPath)
+			cfg, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}

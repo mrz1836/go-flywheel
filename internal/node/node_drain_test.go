@@ -61,7 +61,7 @@ func TestNodeAwaitDrainDrainsEachRunnerBeforeReturning(t *testing.T) {
 	core.Register(reg, w)
 
 	// No DrainTimeout: the drain waits for in-flight work however long it takes.
-	node, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(db, reg)}})
+	node, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)}})
 	require.NoError(t, err)
 
 	id, err := core.Insert(context.Background(), core.NewClient(db), nodeDrainArgs{}, core.InsertOpts{})
@@ -108,7 +108,7 @@ func TestNodeDrainTimeoutWarningNamesTheInFlightCount(t *testing.T) {
 
 	rec := &ft.RecordingHandler{}
 	node, err := NewNode(NodeConfig{
-		Runners:      []core.RunnerConfig{sqliteRunner(db, reg)},
+		Runners:      []core.RunnerConfig{sqliteRunner(t, db, reg)},
 		DrainTimeout: 100 * time.Millisecond,
 		Logger:       slog.New(rec),
 	})

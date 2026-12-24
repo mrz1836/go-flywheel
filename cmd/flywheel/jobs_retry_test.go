@@ -15,7 +15,7 @@ func seedCLIJob(t *testing.T, cfg, id, state string) {
 	t.Helper()
 	loaded, err := LoadConfig(cfg)
 	require.NoError(t, err)
-	db, err := openDB(loaded)
+	db, err := openDB(t.Context(), loaded)
 	require.NoError(t, err)
 	defer db.close()
 	now := "2026-06-22 12:00:00"

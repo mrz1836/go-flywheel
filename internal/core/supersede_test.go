@@ -21,7 +21,7 @@ import (
 func TestSupersedeReplacesFinishForALostClaim(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := NewSQLiteDriver(db)
+	driver := mustSQLiteDriver(t, db)
 	ctx := t.Context()
 
 	worker := &leaseWorker{release: make(chan struct{})}

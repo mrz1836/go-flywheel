@@ -23,7 +23,7 @@ func openSQLiteExecutor(t *testing.T) (*sql.DB, Executor) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	ex := WrapSQL(db)
-	require.NoError(t, Migrate(ex))
+	require.NoError(t, Migrate(t.Context(), ex))
 	return db, ex
 }
 

@@ -38,7 +38,7 @@ func newScheduleLsCmd(configPath *string) *cobra.Command {
 		Short: "List periodic schedules",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -114,7 +114,7 @@ func newScheduleAddCmd(configPath *string) *cobra.Command {
 				return fmt.Errorf("--args must be valid JSON")
 			}
 
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -271,7 +271,7 @@ func newScheduleTriggerCmd(configPath *string) *cobra.Command {
 			"history (`flywheel schedule history`) and recorded with --reason.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -302,7 +302,7 @@ func newScheduleSkipCmd(configPath *string) *cobra.Command {
 			"skip is recorded with --reason; a schedule with nothing to skip records nothing.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -333,7 +333,7 @@ func newScheduleHistoryCmd(configPath *string) *cobra.Command {
 			"job retention has removed shows no state.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -381,7 +381,7 @@ func setPeriodicActive(active bool) func(context.Context, flywheel.Executor, str
 func mutateSchedule(
 	cmd *cobra.Command, configPath, slug, reason string, mutate func(context.Context, flywheel.Executor, string) error, verb string,
 ) (*Config, error) {
-	cfg, db, err := loadAndOpen(configPath)
+	cfg, db, err := loadAndOpen(cmd.Context(), configPath)
 	if err != nil {
 		return nil, err
 	}

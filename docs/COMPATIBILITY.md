@@ -185,7 +185,8 @@ that nearly every signature takes. Such a change still ships in a minor release,
 
 **Before v1, such a change may ship without a shim, a rewriting tool or an announcement release when its
 migration is a uniform, compiler-guided edit at each call site; it always ships with a migration guide and a
-BREAKING release note.**
+BREAKING release note.** A breaking release that is already being made may also remove, under
+this rule, an API the runtime itself no longer uses.
 
 **Example: the executor.** The first release after v0.45.0 made `flywheel.Executor` the database type in every
 signature that takes one, and dropped the database library those signatures had named from the module's
@@ -195,14 +196,20 @@ every host's module graph, no rewriting tool and no announcement release, and wi
 [the migration guide](https://github.com/mrz1836/go-flywheel/blob/v0.47.0/docs/MIGRATING.md) and a BREAKING
 release note.
 
+**Example: the release after v0.47.0.** `Migrate` took a context, `NewSQLiteDriver` returned an error,
+`NewScheduler` took its config, and `Driver` lost `InsertChild`. Each is one edit the compiler names at each call
+site, and the first three kept their names, so no deprecated form could stand beside the new one. They shipped
+together, in one breaking release, with [the upgrade guide](UPGRADING.md) and BREAKING release notes, and without
+an announcement release.
+
 <br>
 
 ## Supported versions
 
 - **Go:** the version on `go.mod`'s `go` line, or later.
 - **PostgreSQL:** the major versions the integration suite runs on in CI, which is 18
-  (`.github/workflows/integration-postgres.yml`). PostgreSQL 17 is deprecated: CI stopped testing it
-  after v0.45.0, v0.46.0's notes announce it, and v0.47.0 removes it from this list.
+  (`.github/workflows/integration-postgres.yml`). PostgreSQL 17 was deprecated in
+  v0.46.0 and dropped in v0.47.0.
 - **SQLite:** 3.35 or later, the first with `RETURNING`. An older library is refused with
   `ErrSQLiteTooOld`.
 

@@ -120,10 +120,10 @@ func TestMigrateReportsIndexDriftByDefault(t *testing.T) {
 	require.NoError(t, err)
 	recordSchemaVersions(t, db, len(files))
 
-	err = Migrate(db)
+	err = Migrate(t.Context(), db)
 	require.ErrorIs(t, err, ErrIndexDrift, "Migrate fails loudly on drift by default, like InstallIndexes")
 
-	require.NoError(t, MigrateWithOptions(db, MigrateOpts{Reconcile: true}),
+	require.NoError(t, MigrateWithOptions(t.Context(), db, MigrateOpts{Reconcile: true}),
 		"MigrateOpts.Reconcile rebuilds the drifted index")
 	drift, err := InspectIndexes(context.Background(), db)
 	require.NoError(t, err)

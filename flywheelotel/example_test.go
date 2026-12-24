@@ -50,7 +50,7 @@ func ExampleNewMiddleware() {
 	}
 	defer func() { _ = sqlDB.Close() }()
 	db := flywheel.WrapSQL(sqlDB)
-	if err = flywheel.Migrate(db); err != nil {
+	if err = flywheel.Migrate(context.Background(), db); err != nil {
 		panic(err)
 	}
 	reg := flywheel.NewRegistry()
@@ -65,9 +65,13 @@ func ExampleNewMiddleware() {
 	request.End()
 
 	// The Runner that runs it, every attempt in a consumer span.
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		panic(err)
+	}
 	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
 		DB:            db,
-		Driver:        flywheel.NewSQLiteDriver(db),
+		Driver:        driver,
 		Registry:      reg,
 		Queues:        []string{"default"},
 		ClaimAnyClass: true,

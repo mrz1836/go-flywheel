@@ -27,7 +27,7 @@ func verifySQLitePragmas(ex Executor) (inMemory bool, err error) {
 	inMemory = strings.EqualFold(journalMode, "memory")
 	if !inMemory && !strings.EqualFold(journalMode, "wal") {
 		return false, fmt.Errorf(
-			"%w: journal_mode is %q, want wal — open with the _pragma=journal_mode(WAL) DSN parameter",
+			"%w: journal_mode is %q, want wal — open with _pragma=journal_mode(WAL) in the DSN, or _journal_mode=WAL for mattn/go-sqlite3",
 			ErrSQLitePragma, journalMode,
 		)
 	}
@@ -38,7 +38,7 @@ func verifySQLitePragmas(ex Executor) (inMemory bool, err error) {
 	}
 	if busyTimeout <= 0 {
 		return false, fmt.Errorf(
-			"%w: busy_timeout is %d, want > 0 — open with the _pragma=busy_timeout(5000) DSN parameter",
+			"%w: busy_timeout is %d, want > 0 — open with _pragma=busy_timeout(5000) in the DSN, or _busy_timeout=5000 for mattn/go-sqlite3",
 			ErrSQLitePragma, busyTimeout,
 		)
 	}

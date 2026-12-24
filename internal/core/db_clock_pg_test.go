@@ -90,7 +90,7 @@ func TestClockSkewDoesNotReclaimLiveLeasesPostgres(t *testing.T) {
 			go func() { runErr <- r.Run(runCtx) }()
 			<-started
 
-			sched, err := NewSchedulerWithConfig(SchedulerConfig{DB: db, Client: client, Driver: driver})
+			sched, err := NewScheduler(SchedulerConfig{DB: db, Client: client, Driver: driver})
 			require.NoError(t, err)
 			fast := withProcessSkew(ctx, time.Minute)
 			for end := time.Now().Add(3*lease + heartbeat/2); time.Now().Before(end); {
@@ -193,7 +193,7 @@ func TestPeriodicTickUsesTheDatabasesClockPostgres(t *testing.T) {
 	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{
 		Slug: "clock.every-ten", Kind: skewArgs{}.Kind(), Every: 10 * time.Minute, Active: true,
 	}))
-	s, err := NewSchedulerWithConfig(SchedulerConfig{DB: db, Client: NewClient(db), Driver: NewPostgresDriver(db)})
+	s, err := NewScheduler(SchedulerConfig{DB: db, Client: NewClient(db), Driver: NewPostgresDriver(db)})
 	require.NoError(t, err)
 	n, err := s.Tick(withProcessSkew(ctx, time.Hour))
 	require.NoError(t, err)
@@ -208,7 +208,7 @@ func TestRetentionUsesTheDatabasesClockPostgres(t *testing.T) {
 	ctx := context.Background()
 	db := NewPostgresIsolatedDB(t)
 	job := seedFinishedJob(t, db, skewArgs{}.Kind(), StateSucceeded, databaseNow(t, db).Add(-30*time.Minute))
-	s, err := NewSchedulerWithConfig(SchedulerConfig{
+	s, err := NewScheduler(SchedulerConfig{
 		DB: db, Client: NewClient(db), Driver: NewPostgresDriver(db), RetentionMaxAge: time.Hour, AuditRetention: time.Hour,
 	})
 	require.NoError(t, err)
@@ -298,7 +298,7 @@ func TestReadFlagsUseTheDatabasesClockPostgres(t *testing.T) {
 	t.Run("the stats rollup's closed hours", func(t *testing.T) {
 		t.Parallel()
 		db := NewPostgresIsolatedDB(t)
-		s, err := NewSchedulerWithConfig(SchedulerConfig{DB: db, Client: NewClient(db), Driver: NewPostgresDriver(db)})
+		s, err := NewScheduler(SchedulerConfig{DB: db, Client: NewClient(db), Driver: NewPostgresDriver(db)})
 		require.NoError(t, err)
 		res, err := s.RollupStats(withProcessSkew(ctx, 2*time.Hour))
 		require.NoError(t, err)

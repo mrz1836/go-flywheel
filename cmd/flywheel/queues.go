@@ -21,7 +21,7 @@ func newQueuesCmd(configPath *string) *cobra.Command {
 			"why. --json also reports each queue's concurrency cap, as max_concurrency.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -72,7 +72,7 @@ func newQueuesConcurrencyCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -132,7 +132,7 @@ func newQueuesResumeCmd(configPath *string) *cobra.Command {
 func mutateQueue(
 	cmd *cobra.Command, configPath, queue, reason string, mutate func(context.Context, flywheel.Executor, string) error, verb string,
 ) error {
-	_, db, err := loadAndOpen(configPath)
+	_, db, err := loadAndOpen(cmd.Context(), configPath)
 	if err != nil {
 		return err
 	}

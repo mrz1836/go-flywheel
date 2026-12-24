@@ -64,7 +64,7 @@ func TestCLIControlsRecordTheOperatorAndReason(t *testing.T) {
 		_, err = runRoot(ctx, append([]string{"--config", cfg}, args...)...)
 		require.NoError(t, err, args)
 	}
-	_, db, err := loadAndOpen(cfg)
+	_, db, err := loadAndOpen(t.Context(), cfg)
 	require.NoError(t, err)
 	defer db.close()
 	schedule, err := flywheel.ListAudit(ctx, db.ex, flywheel.ListAuditParams{

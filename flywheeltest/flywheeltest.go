@@ -37,7 +37,7 @@ func NewBareSQLite(t testing.TB) core.Executor {
 func NewSQLDB(t testing.TB) *sql.DB {
 	t.Helper()
 	db := openSQLite(t, memoryDSN())
-	require.NoError(t, core.Migrate(core.WrapSQL(db)))
+	require.NoError(t, core.Migrate(t.Context(), core.WrapSQL(db)))
 	return db
 }
 
@@ -56,7 +56,7 @@ func NewWALFileDB(t testing.TB) core.Executor {
 	t.Helper()
 	dsn := "file:" + t.TempDir() + "/flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 	ex := core.WrapSQL(openSQLite(t, dsn))
-	require.NoError(t, core.Migrate(ex))
+	require.NoError(t, core.Migrate(t.Context(), ex))
 	return ex
 }
 

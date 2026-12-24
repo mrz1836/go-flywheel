@@ -1,0 +1,230 @@
+# Upgrading from v0.47.0
+
+What the release after v0.47.0 asks of a program, a config and a database that ran on v0.47.0 or earlier.
+The compiler finds every Go change; the others are listed because it can't.
+
+<br>
+
+## Before you deploy
+
+1. **Check the last release that migrated the database.** One that v0.43 or an older release migrated last goes
+   through v0.47.0 first ([below](#a-database-without-a-recorded-version)).
+2. **On SQLite, stop every older process** ([below](#sqlite-times-are-in-utc)).
+3. **Check the config file** with the new binary's `flywheel doctor`, which refuses what `serve` would
+   ([below](#the-config-is-read-strictly)). It also migrates a database that is behind.
+4. Then migrate and deploy as for any release
+   ([Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database)).
+
+<br>
+
+## Go API
+
+### `Migrate` takes a context
+
+Before:
+
+```go
+if err := flywheel.Migrate(db); err != nil {
+    return err
+}
+err := flywheel.MigrateWithOptions(db, flywheel.MigrateOpts{Concurrently: true})
+```
+
+After:
+
+<!-- snippet:migrate -->
+```go
+if err := flywheel.Migrate(ctx, db); err != nil {
+    return err
+}
+err := flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{Concurrently: true})
+```
+
+Pass the context your program's signals cancel: a `Migrate` that waits for another migrator, or for a table,
+then ends on SIGTERM, and the next one carries on. Only a unique index's concurrent build, once started, is left
+to finish, which can wait for a transaction another session holds open
+([what cancelling it does](DATABASE.md#the-schema-in-sql-files)). In a test, `t.Context()` works, except in a
+`t.Cleanup`, where it is already cancelled.
+
+### `NewSQLiteDriver` returns an error
+
+Before:
+
+```go
+driver := flywheel.NewSQLiteDriver(db)
+```
+
+After:
+
+<!-- snippet:sqlite-driver -->
+```go
+driver, err := flywheel.NewSQLiteDriver(db)
+if err != nil {
+    return err
+}
+```
+
+It used to log a connection the claim can't safely run on and carry on. It now returns `ErrSQLitePragma`, so **a
+plain file path, such as `sql.Open("sqlite", "app.db")`, now fails**: it has no WAL. Open the file with the
+parameters your SQLite driver reads:
+
+| Driver | DSN |
+|---|---|
+| `github.com/glebarez/go-sqlite`, `modernc.org/sqlite` | `file:app.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate` |
+| `github.com/mattn/go-sqlite3` | `file:app.db?_journal_mode=WAL&_busy_timeout=5000&_txlock=immediate` |
+
+[The SQLite checklist](RUNBOOK.md#embedder-sqlite-checklist) has the rest of them. An in-memory database needs no
+WAL. `NewSQLiteDriver` also refuses a nil executor, and one on a transaction, with a `*ValidationError` naming
+`DB`: build it on the pool.
+
+`Sweep`, and `NewScheduler` with no `Driver`, build the driver themselves and return the same errors. If you set up
+the connection by other means, `SQLiteOpts.SkipPragmaCheck` in `NewSQLiteDriverWithOptions` skips the check; pass
+that driver to them too, in `SweepOpts.Driver` and `SchedulerConfig.Driver`.
+
+### `NewScheduler` takes a `SchedulerConfig`
+
+Before:
+
+```go
+scheduler, err := flywheel.NewScheduler(db, client)
+scheduler, err = flywheel.NewSchedulerWithConfig(flywheel.SchedulerConfig{DB: db, Client: client, Driver: driver})
+```
+
+After:
+
+<!-- snippet:scheduler -->
+```go
+scheduler, err := flywheel.NewScheduler(flywheel.SchedulerConfig{DB: db, Client: client, Driver: driver})
+```
+
+`NewSchedulerWithConfig` is gone: rename the call. A nil `Driver`, there and in `NodeConfig.Scheduler`, now
+selects the default one for the database.
+
+### `Driver` has no `InsertChild`
+
+Before:
+
+```go
+err := driver.InsertChild(ctx, tx, flywheel.FollowUp{Kind: "thumbnail", Args: args, Parent: true}, parentID)
+```
+
+After, return the child from the parent's worker:
+
+<!-- snippet:follow-up -->
+```go
+return flywheel.Result{FollowUps: []flywheel.FollowUp{
+    {Kind: "thumbnail", Args: args, Parent: true}, // Args is any value: the runtime encodes it
+}}, nil
+```
+
+or insert it yourself, on your transaction:
+
+<!-- snippet:insert-child -->
+```go
+payload, err := json.Marshal(args) // Enqueue takes JSON bytes
+if err != nil {
+    return "", err
+}
+id, err := flywheel.Enqueue(ctx, client, "thumbnail", payload, flywheel.InsertOpts{Exec: tx, Parent: &parentID})
+```
+
+A `Driver` of your own can drop the method.
+
+### Deleting a job can be undone
+
+`DeleteJob` and a bulk delete used to remove a job's rows at once. They now mark the job deleted: it leaves every
+list and control, and `RestoreJob` brings it back, without its unique keys. The rows, args and output included, stay
+in the table until retention or a purge removes them.
+
+If you delete jobs to erase data, call `PurgeJob` instead.
+
+Before:
+
+```go
+err := flywheel.DeleteJob(ctx, db, jobID)
+```
+
+After:
+
+<!-- snippet:purge-job -->
+```go
+err := flywheel.PurgeJob(ctx, db, jobID)
+```
+
+If you delete jobs to free space, turn retention on: without it, deleted jobs are never removed. In the operator
+API, restoring, purging and listing deleted jobs each have an authorization action of their own, so an `Authorize`
+that allows only actions it knows refuses them until you add them.
+
+<br>
+
+## Database
+
+### A database without a recorded version
+
+`Migrate` returns `ErrSchemaUnversioned`, and changes nothing, for a database that has the runtime's tables but no
+version in `job_schema_migrations`. If v0.43 or an older release migrated it last, open it once with v0.47.0,
+which records the version:
+
+```bash
+go run github.com/mrz1836/go-flywheel/cmd/flywheel@v0.47.0 migrate --config flywheel.yaml
+```
+
+A database that v0.44.0 or a later release migrated needs nothing. If your own migration tool owns the schema,
+don't call `Migrate`. [A database without a version table](DATABASE.md#a-database-without-a-version-table) covers
+both.
+
+### SQLite times are in UTC
+
+Every time is now stored in UTC on SQLite; earlier releases stored most of them in the machine's zone. The first
+`Migrate`, `Runner`, `Scheduler` or prune rewrites the stored ones. **Stop every process of the older release
+first:** one that keeps running misreads the rewritten times, and can run a job early or reclaim a job that is
+still running. Going back to the older release has the same problem, so keep a copy of the file.
+[Time](DATABASE.md#time) has the details. PostgreSQL is not affected.
+
+<br>
+
+## CLI and workers
+
+### The config is read strictly
+
+`flywheel` now refuses a config with a key it doesn't know, at any level, instead of ignoring it. A top-level key
+that starts with `x-`, for YAML anchors, is allowed. It also refuses a `--config` path that doesn't exist, a
+negative `runtime.retention`, and an age that is not positive in `prune --older-than` and the retention rules.
+
+In a schedule, it refuses more than one source (`shell.script` with `shell.inline`, or two of `python.script`,
+`python.module` and `python.inline`), and a negative `every`, which it ignored beside a `cron`.
+
+### A cron that never matches is refused
+
+A cron that matches no time within five years, such as 30 February, is an error where the schedule is declared:
+`UpsertPeriodic`, `SchedulerConfig.Periodics`, and the config's `schedules`. It used to be stored, and could hang the
+scheduler.
+
+### `runtime.default_timeout`
+
+A new key that bounds every attempt of a job with no timeout of its own. Unset, commands still run as long as they
+need. A schedule whose `timeout_seconds` is longer than it is refused.
+
+```yaml
+runtime:
+  default_timeout: 1h
+```
+
+### `HTTPWorker` gives up after five minutes
+
+An `http` request had no limit of its own. It now ends after five minutes when neither its `timeout_seconds`, the
+job's `InsertOpts.Timeout` nor the runner's `DefaultTimeout` sets one. For a slower endpoint, set one of them.
+
+### Commands that can't run, and what a failed one leaves
+
+- A command given as a path that is missing or not executable is discarded at once, not retried until its attempts
+  run out. So is a job whose args no worker can run, such as a `shell` job with both a script and inline code.
+- On macOS and Linux, a command that times out, is cancelled or exits non-zero takes its background processes with
+  it. One that exits 0 still leaves them running. A command that must outlive its job starts a session of its own
+  ([Workers and schedules](../cmd/flywheel/README.md)).
+
+### A second signal stops `serve`
+
+The first SIGINT or SIGTERM still waits for running jobs. A second one now cancels them; a cancelled job is retried
+unless that was its last attempt. `runtime.drain_timeout`, or `serve --drain-timeout`, does the same after a limit;
+unset, the wait has none.

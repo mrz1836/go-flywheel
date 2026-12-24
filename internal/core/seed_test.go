@@ -48,7 +48,7 @@ func TestSeedRunMatchesARuntimeWrittenRow(t *testing.T) {
 
 	ctx := context.Background()
 	db := newDB(t)
-	driver := NewSQLiteDriver(db)
+	driver := mustSQLiteDriver(t, db)
 
 	// The runtime's own path: a stub committed before the worker body, then a
 	// finalize carrying the worker's output and error.

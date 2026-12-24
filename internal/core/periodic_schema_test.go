@@ -270,5 +270,5 @@ func policyUpgradeSuite(t *testing.T, db Executor, migrate func(Executor) error)
 // previous release's schema version on SQLite.
 func TestMigrateUpgradesThePolicyColumns(t *testing.T) {
 	t.Parallel()
-	policyUpgradeSuite(t, newBareSQLite(t), func(db Executor) error { return Migrate(db) })
+	policyUpgradeSuite(t, newBareSQLite(t), func(db Executor) error { return Migrate(t.Context(), db) })
 }

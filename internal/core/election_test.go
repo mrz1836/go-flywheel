@@ -471,8 +471,8 @@ func TestSchedulerConfigValidatesTheElection(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			cfg := tt.cfg
-			cfg.DB, cfg.Client, cfg.Driver = db, NewClient(db), NewSQLiteDriver(db)
-			_, err := NewSchedulerWithConfig(cfg)
+			cfg.DB, cfg.Client, cfg.Driver = db, NewClient(db), mustSQLiteDriver(t, db)
+			_, err := NewScheduler(cfg)
 			var ve *ValidationError
 			require.ErrorAs(t, err, &ve)
 			assert.Equal(t, tt.field, ve.Field)

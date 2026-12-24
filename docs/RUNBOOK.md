@@ -1547,8 +1547,8 @@ claimed as usual, and one running then is skipped. Release them with the same fi
 ## Embedder SQLite checklist
 
 SQLite is a supported dialect, but the connection must be opened correctly or the serialized claim can
-deadlock under load. The library verifies the pragmas at construction (`NewSQLiteDriver` logs a failure;
-`NewSQLiteDriverWithOptions` returns `ErrSQLitePragma`), but it cannot set them for you — they are DSN
+deadlock under load. The library verifies the pragmas at construction (`NewSQLiteDriver` and
+`NewSQLiteDriverWithOptions` return `ErrSQLitePragma`), but it cannot set them for you — they are DSN
 parameters on the connection you open.
 
 **Import the driver you open the database with.** The library imports no SQLite driver, so a program
@@ -1560,6 +1560,13 @@ database.
 
 ```
 file:/path/to/app.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_txlock=immediate
+```
+
+That is the form `github.com/glebarez/go-sqlite` and `modernc.org/sqlite` read. `github.com/mattn/go-sqlite3`
+ignores `_pragma` and has a parameter for each:
+
+```
+file:/path/to/app.db?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL&_foreign_keys=1&_txlock=immediate
 ```
 
 | Pragma | Why it is required |

@@ -87,7 +87,7 @@ func TestMigrateSQLite(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)
 
-	if err := Migrate(db); err != nil {
+	if err := Migrate(t.Context(), db); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
@@ -109,7 +109,7 @@ func TestMigrateSQLite(t *testing.T) {
 
 	// Idempotent: a second Migrate must not error (every file recorded, every
 	// index matching).
-	if err := Migrate(db); err != nil {
+	if err := Migrate(t.Context(), db); err != nil {
 		t.Fatalf("Migrate (second call): %v", err)
 	}
 }
@@ -121,7 +121,7 @@ func TestMigrateSQLite(t *testing.T) {
 func TestMigrateSQLiteIdempotencyEnforced(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)
-	if err := Migrate(db); err != nil {
+	if err := Migrate(t.Context(), db); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
@@ -157,7 +157,7 @@ func TestMigrateSQLiteIdempotencyEnforced(t *testing.T) {
 // TestMigrateNilDB guards the nil-db precondition.
 func TestMigrateNilDB(t *testing.T) {
 	t.Parallel()
-	if err := Migrate(nil); err == nil {
+	if err := Migrate(t.Context(), nil); err == nil {
 		t.Fatal("expected an error for a nil db")
 	}
 }

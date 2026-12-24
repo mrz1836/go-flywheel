@@ -46,7 +46,7 @@ func assertMigrateOfACurrentSchemaRunsNoDDL(t *testing.T, db Executor) {
 	rec := &ddlRecorder{}
 	session := testDBOf(t, db).session()
 	hookStatements(t, session, stmtHook{before: rec.before})
-	require.NoError(t, MigrateWithOptions(session, MigrateOpts{Concurrently: true}))
+	require.NoError(t, MigrateWithOptions(t.Context(), session, MigrateOpts{Concurrently: true}))
 	assert.Empty(t, rec.statements(), "a Migrate of an up-to-date schema issues no DDL")
 }
 
@@ -55,6 +55,6 @@ func assertMigrateOfACurrentSchemaRunsNoDDL(t *testing.T, db Executor) {
 func TestMigrateOfACurrentSchemaRunsNoDDL(t *testing.T) {
 	t.Parallel()
 	db := newBareSQLite(t)
-	require.NoError(t, Migrate(db))
+	require.NoError(t, Migrate(t.Context(), db))
 	assertMigrateOfACurrentSchemaRunsNoDDL(t, db)
 }

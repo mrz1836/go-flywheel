@@ -179,8 +179,7 @@ func (d *permitDriver) finalizedResults() []Result {
 func (*permitDriver) RenewLease(context.Context, string, string, time.Time) (bool, error) {
 	return true, nil
 }
-func (*permitDriver) InsertChild(context.Context, Executor, FollowUp, string) error { return nil }
-func (*permitDriver) Sweep(context.Context, time.Time) (int, error)                 { return 0, nil }
+func (*permitDriver) Sweep(context.Context, time.Time) (int, error) { return 0, nil }
 
 // newGatedRunner builds a Runner over a fake Driver with a Limiter, defaulting the
 // fields a limiter test does not care about. It is the shared constructor for the
@@ -222,14 +221,14 @@ func TestNewRunnerRequiresResourceWithLimiter(t *testing.T) {
 	Register(reg, &successWorker{})
 
 	_, err := NewRunner(RunnerConfig{
-		DB: db, Driver: NewSQLiteDriver(db), Registry: reg,
+		DB: db, Driver: mustSQLiteDriver(t, db), Registry: reg,
 		Queues: []string{"default"}, Concurrency: 1,
 		Limiter: &countingLimiter{next: grantAll()},
 	})
 	require.ErrorIs(t, err, errRunnerNeedsResource, "a Limiter without a Resource is rejected")
 
 	_, err = NewRunner(RunnerConfig{
-		DB: db, Driver: NewSQLiteDriver(db), Registry: reg,
+		DB: db, Driver: mustSQLiteDriver(t, db), Registry: reg,
 		Queues: []string{"default"}, Concurrency: 1,
 		Limiter: &countingLimiter{next: grantAll()}, Resource: "provider:x",
 	})

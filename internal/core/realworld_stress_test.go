@@ -221,7 +221,7 @@ func kindStateCount(t *testing.T, db Executor, kind string, state JobState) int 
 func TestRealWorldStressChaosLeaseExpiry(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := NewSQLiteDriver(db)
+	driver := mustSQLiteDriver(t, db)
 	base := time.Now().UTC().Truncate(time.Second)
 
 	const total = 300

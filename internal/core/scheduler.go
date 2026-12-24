@@ -77,13 +77,12 @@ type Scheduler struct {
 	wakeups *Wakeups
 }
 
-// SchedulerConfig configures a Scheduler. DB, Client, and Driver are required;
-// the cadence and backfill knobs default when left zero. It is the config form a
-// Node composes; NewScheduler is the two-argument shorthand for the common case.
+// SchedulerConfig configures a Scheduler. DB and Client are required; Driver and
+// the cadence and backfill knobs default when left zero.
 type SchedulerConfig struct {
 	// DB is the database the Scheduler reads periodic definitions from and runs
 	// the stuck-lease sweep against. It must be able to begin a transaction (a
-	// Beginner, such as a wrapped pool): NewSchedulerWithConfig refuses a
+	// Beginner, such as a wrapped pool): NewScheduler refuses a
 	// transaction with a *ValidationError naming DB.
 	DB Executor
 	// Client is the producer the Scheduler enqueues periodic jobs through. One
@@ -92,8 +91,8 @@ type SchedulerConfig struct {
 	// the barrier continuations the lease sweep fires, which it reaches through
 	// the context the Scheduler passes to Driver.Sweep.
 	Client *Client
-	// Driver is the seam the lease sweep runs through. Required: a Scheduler
-	// constructs no Driver of its own.
+	// Driver is the seam the lease sweep runs through. Nil selects a default one
+	// for DB's dialect, which nothing else can see.
 	//
 	// A host that instruments, traces, or fault-injects its Driver must see the
 	// sweep like every other database operation, and it only does if the same
@@ -151,7 +150,7 @@ type SchedulerConfig struct {
 	// kept less. The most specific rule decides (see RetentionOpts.Rules), and
 	// the stats-rollup hold caps every rule's cutoff as it caps the default.
 	//
-	// NewSchedulerWithConfig refuses rules without RetentionMaxAge, which is what
+	// NewScheduler refuses rules without RetentionMaxAge, which is what
 	// turns retention on, a rule RetentionOpts.Rules refuses, and, with the stats
 	// rollup on, a rule shorter than one hour plus StatsRollupGrace, as it
 	// refuses such a RetentionMaxAge. RetentionStatus reports what each rule
@@ -202,7 +201,7 @@ type SchedulerConfig struct {
 	// doesn't set it off. The pulse keeps its message and its fields.
 	// slow_running stays counted across every queue: a stalled attempt is worth
 	// knowing about on any of them. Empty (the default) reads every queue.
-	// NewSchedulerWithConfig refuses an empty name.
+	// NewScheduler refuses an empty name.
 	HealthQueues []string
 	// QueueSampleInterval enables the queue-depth history: when > 0 the
 	// Scheduler samples every queue's depth on this cadence — what QueueDepths
@@ -318,7 +317,7 @@ type SchedulerConfig struct {
 	// runs every activity on every Scheduler, as before the election existed.
 	// Turn it off only to compare the two. ElectionSole elects too, for a host
 	// with one Scheduler on its database: that Scheduler leads as soon as it
-	// starts, even over the lease a crash left. NewSchedulerWithConfig refuses any
+	// starts, even over the lease a crash left. NewScheduler refuses any
 	// other value.
 	//
 	// The leader holds a lease, a row of job_leaders timed by the database's
@@ -345,7 +344,7 @@ type SchedulerConfig struct {
 	// crashed leader is replaced within about LeaderLease plus
 	// LeaderPollInterval, or as soon as its successor starts with ElectionSole.
 	// Zero (or negative) selects 15 seconds. It must be more than twice
-	// LeaderRenewInterval, or NewSchedulerWithConfig refuses it: the leader stands
+	// LeaderRenewInterval, or NewScheduler refuses it: the leader stands
 	// down one renewal interval before its lease runs out.
 	LeaderLease time.Duration
 	// LeaderRenewInterval is how often the leader renews its lease, and how long
@@ -360,23 +359,6 @@ type SchedulerConfig struct {
 	// Client has a hub of its own, which a fire then uses; a hub on the context
 	// a tick or a sweep is called with wins. See Wakeups.
 	Wakeups *Wakeups
-}
-
-// NewScheduler returns a Scheduler over db and the producer client with the
-// default cadence and backfill cap, selecting the Driver from db's dialect.
-//
-// It is the shorthand for a host that does not wrap its Driver. A host that
-// does — for metrics, tracing, or fault injection — should use
-// NewSchedulerWithConfig and pass the same wrapped instance its runners hold,
-// because a Driver this constructor builds is one nothing else can see.
-//
-// An unsupported dialect returns ErrUnsupportedDialect.
-func NewScheduler(db Executor, client *Client) (*Scheduler, error) {
-	driver, err := driverFor(db)
-	if err != nil {
-		return nil, err
-	}
-	return NewSchedulerWithConfig(SchedulerConfig{DB: db, Client: client, Driver: driver})
 }
 
 // driverFor selects the Driver implementation for db's dialect.
@@ -400,7 +382,7 @@ func driverForDialect(dialect string, db Executor) (Driver, error) {
 	case "postgres":
 		return NewPostgresDriver(db), nil
 	case "sqlite":
-		return NewSQLiteDriver(db), nil
+		return NewSQLiteDriver(db)
 	default:
 		return nil, fmt.Errorf(
 			"flywheel: %w: %q: the scheduler supports postgres or sqlite",
@@ -409,28 +391,34 @@ func driverForDialect(dialect string, db Executor) (Driver, error) {
 	}
 }
 
-// NewSchedulerWithConfig returns a Scheduler from cfg, applying the cadence and
+// NewScheduler returns a Scheduler from cfg, applying the cadence and
 // backfill defaults for any field left zero.
 //
-// It is the single authority on SchedulerConfig validity: DB, Client, and
-// Driver are all required here rather than being re-checked by each caller, so
-// a Node and a directly-constructed Scheduler reject the same configurations
-// with the same errors. The Scheduler begins transactions of its own on cfg.DB
+// It is the single authority on SchedulerConfig validity: DB and Client are
+// required here rather than being re-checked by each caller, so a Node and a
+// directly-constructed Scheduler reject the same configurations with the same
+// errors. A nil Driver selects the default one for DB's dialect, whose own
+// refusals it returns: ErrSQLitePragma for a SQLite connection the driver cannot
+// run on, and ErrUnsupportedDialect. The Scheduler begins transactions of its own on cfg.DB
 // and on its Driver's executor (each fire's history, the lease sweep), so both
 // must be able to begin one: an executor on a transaction is refused with a
 // *ValidationError naming DB, or Driver.
-func NewSchedulerWithConfig(cfg SchedulerConfig) (*Scheduler, error) {
+func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
 	switch {
 	case cfg.DB == nil:
 		return nil, errSchedulerNeedsDB
 	case cfg.Client == nil:
 		return nil, errSchedulerNeedsClient
-	case cfg.Driver == nil:
-		return nil, errSchedulerNeedsDriver
 	}
 	cfg.DB = withSQLiteTimes(cfg.DB)
 	if err := requireBeginner("DB", cfg.DB); err != nil {
 		return nil, err
+	}
+	if cfg.Driver == nil {
+		var err error
+		if cfg.Driver, err = driverFor(cfg.DB); err != nil {
+			return nil, err
+		}
 	}
 	if err := requireDriverBeginner(cfg.Driver); err != nil {
 		return nil, err

@@ -520,7 +520,7 @@ func (w *recoverWorker) Work(_ context.Context, _ *Job[recoverArgs]) (Result, er
 func TestRealWorldCrashRecoveryLeaseExpiry(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := NewSQLiteDriver(db)
+	driver := mustSQLiteDriver(t, db)
 	base := time.Now().UTC().Truncate(time.Second)
 
 	reg := NewRegistry()
@@ -573,7 +573,7 @@ func TestRealWorldCrashRecoveryLeaseExpiry(t *testing.T) {
 func TestRealWorldSupersededFinalizeIsNoDoubleFinalize(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	driver := NewSQLiteDriver(db)
+	driver := mustSQLiteDriver(t, db)
 	base := time.Now().UTC().Truncate(time.Second)
 	ctx := clockCtx(context.Background(), clock.NewFixedClock(base))
 

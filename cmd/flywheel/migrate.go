@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -36,7 +37,7 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 			"release's processes first, since they would misread the rewritten times.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, db, err := loadAndOpen(*configPath)
+			cfg, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
@@ -47,7 +48,7 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("migrate: inspect schema: %w", err)
 			}
-			if err := flywheel.MigrateWithOptions(db.ex, flywheel.MigrateOpts{
+			if err := flywheel.MigrateWithOptions(ctx, db.ex, flywheel.MigrateOpts{
 				Concurrently: concurrently, LockTimeout: lockTimeout,
 			}); err != nil {
 				return fmt.Errorf("migrate: %w", err)
@@ -60,7 +61,7 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&concurrently, "concurrently", false,
-		"PostgreSQL: build new indexes with CREATE INDEX CONCURRENTLY, without blocking writers")
+		"PostgreSQL: build new indexes with CREATE INDEX CONCURRENTLY, without blocking writers; an interrupt lets a unique index that is being built finish first")
 	cmd.Flags().DurationVar(&lockTimeout, "lock-timeout", 0,
 		"PostgreSQL: fail a schema statement that waits longer than this for its table lock (0 waits indefinitely)")
 	return cmd
@@ -85,9 +86,12 @@ func newMigrateCmd(configPath *string) *cobra.Command {
 // It sets no LockTimeout: a daemon that failed its start whenever a long
 // transaction held a table for a few seconds would crash-loop at exactly the
 // moments a database is busiest. An operator who wants the bound runs `flywheel
-// migrate --lock-timeout` before the deploy, as the upgrade runbook says.
-func migrateOnStart(db flywheel.Executor) error {
-	return flywheel.MigrateWithOptions(db, flywheel.MigrateOpts{Concurrently: true})
+// migrate --lock-timeout` before the deploy, as the upgrade runbook says. A
+// SIGTERM ends the wait instead, and the next start carries on. The one it does
+// not end is a unique index's concurrent build, which waits for the transactions
+// already open and is left to finish, with a log line that names the index.
+func migrateOnStart(ctx context.Context, db flywheel.Executor) error {
+	return flywheel.MigrateWithOptions(ctx, db, flywheel.MigrateOpts{Concurrently: true})
 }
 
 // describeAdded lists the tables and columns a migration brought, or the empty

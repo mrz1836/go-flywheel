@@ -36,7 +36,7 @@ func pgHasIndex(t *testing.T, db Executor, name string) bool {
 func TestMigratePostgres(t *testing.T) {
 	db := newBarePostgres(t)
 
-	if err := Migrate(db); err != nil {
+	if err := Migrate(t.Context(), db); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
@@ -56,7 +56,7 @@ func TestMigratePostgres(t *testing.T) {
 		}
 	}
 
-	if err := Migrate(db); err != nil {
+	if err := Migrate(t.Context(), db); err != nil {
 		t.Fatalf("Migrate (second call): %v", err)
 	}
 }
@@ -67,7 +67,7 @@ func TestMigratePostgres(t *testing.T) {
 // (isUniqueViolation) reads as a unique violation.
 func TestMigratePostgresIdempotencyEnforced(t *testing.T) {
 	db := newBarePostgres(t)
-	if err := Migrate(db); err != nil {
+	if err := Migrate(t.Context(), db); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 
@@ -108,10 +108,10 @@ func TestMigrateTwiceInAQuotedSchemaPostgres(t *testing.T) {
 		t.Run(prefix, func(t *testing.T) {
 			t.Parallel()
 			db := newPostgresSchema(t, prefix)
-			if err := Migrate(db); err != nil {
+			if err := Migrate(t.Context(), db); err != nil {
 				t.Fatalf("Migrate: %v", err)
 			}
-			if err := Migrate(db); err != nil {
+			if err := Migrate(t.Context(), db); err != nil {
 				t.Fatalf("Migrate (second call): %v", err)
 			}
 			drift, err := InspectIndexes(context.Background(), db)

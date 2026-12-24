@@ -174,7 +174,7 @@ func newSchemaDiffCmd(configPath *string) *cobra.Command {
 			"declares jsonb, fails the command, naming every one. It reads the database and changes nothing.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, db, err := loadAndOpen(*configPath)
+			_, db, err := loadAndOpen(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}

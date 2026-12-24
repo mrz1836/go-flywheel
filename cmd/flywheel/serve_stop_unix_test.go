@@ -52,10 +52,10 @@ func startStoppable(t *testing.T, drain time.Duration) *stoppable {
 	cfg, err := LoadConfig(writeCLIConfig(t, dir, ""))
 	require.NoError(t, err)
 	cfg.Runtime.DrainTimeout = Duration(drain)
-	db, err := openDB(cfg)
+	db, err := openDB(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(db.close)
-	require.NoError(t, flywheel.Migrate(db.ex))
+	require.NoError(t, flywheel.Migrate(t.Context(), db.ex))
 	args, err := json.Marshal(workers.ExecArgs{
 		Command: "sh", Args: []string{"-c", `exec >"$1"; echo $$; read _ <"$2"`, "sh", alive, finish}, TimeoutSeconds: 300,
 	})

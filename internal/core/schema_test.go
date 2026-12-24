@@ -205,7 +205,7 @@ func recordSchemaVersions(t *testing.T, db Executor, count int) {
 func migrateFromFirstFile(t *testing.T, db Executor, opts MigrateOpts) error {
 	t.Helper()
 	recordSchemaVersions(t, db, 1)
-	return MigrateWithOptions(db, opts)
+	return MigrateWithOptions(t.Context(), db, opts)
 }
 
 // applyLaterSchemaFiles runs every schema file after the first on db, each in a

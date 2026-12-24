@@ -40,6 +40,8 @@ func (GreetWorker) Work(ctx context.Context, job *flywheel.Job[GreetArgs]) (flyw
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	// WAL mode + a single writer connection is the robust local-SQLite setup.
 	sqlDB, err := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
@@ -49,7 +51,7 @@ func main() {
 	}
 	sqlDB.SetMaxOpenConns(1)
 	db := flywheel.WrapSQL(sqlDB)
-	if err := flywheel.Migrate(db); err != nil {
+	if err := flywheel.Migrate(ctx, db); err != nil {
 		logger.Error("migrate", "error", err)
 		os.Exit(1)
 	}
@@ -57,7 +59,7 @@ func main() {
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, GreetWorker{})
 
-	if _, err := flywheel.Insert(context.Background(), flywheel.NewClient(db),
+	if _, err := flywheel.Insert(ctx, flywheel.NewClient(db),
 		GreetArgs{Name: "world"}, flywheel.InsertOpts{}); err != nil {
 		logger.Error("enqueue", "error", err)
 		os.Exit(1)
@@ -66,7 +68,11 @@ func main() {
 	// One driver, shared by the runner and the scheduler. Both reach the same
 	// database through the same seam, so anything wrapped around it — metrics,
 	// tracing — sees the lease sweep as well as the claims.
-	driver := flywheel.NewSQLiteDriver(db)
+	driver, err := flywheel.NewSQLiteDriver(db)
+	if err != nil {
+		logger.Error("build driver", "error", err)
+		os.Exit(1)
+	}
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
@@ -82,8 +88,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	logger.Info("flywheel quickstart running; press Ctrl+C to stop")
 	if err := node.Run(ctx); err != nil {
 		logger.Error("node", "error", err)

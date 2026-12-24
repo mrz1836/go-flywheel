@@ -99,7 +99,7 @@ func TestServeRunnerPerQueueKeyWinsPostgres(t *testing.T) {
 	path := writeTwoQueuePostgresConfig(t, newCLIPostgresDSN(t), "  runner_per_queue: false\n")
 	cfg, err := LoadConfig(path)
 	require.NoError(t, err)
-	db, err := openDB(cfg)
+	db, err := openDB(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(db.close)
 	runners := layoutConfigs(t, path, db)
