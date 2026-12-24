@@ -1270,7 +1270,7 @@ func intervalBuckets(start time.Time, intervalSeconds int, now time.Time, limit 
 // walk ends when ctx does, and an expression that matches no time is an error,
 // not a loop.
 func cronBuckets(ctx context.Context, expr string, start, now time.Time, limit int) ([]time.Time, time.Time, error) {
-	schedule, err := cron.ParseStandard(expr)
+	schedule, err := parseCron(expr)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("jobs: parse cron %q: %w", expr, err)
 	}

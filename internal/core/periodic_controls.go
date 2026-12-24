@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/robfig/cron/v3"
 )
 
 // PausePeriodic holds a periodic definition by slug: from the next tick it
@@ -576,7 +574,7 @@ func resumedNextRun(row jobPeriodicRow, now time.Time) (time.Time, error) {
 		_, next := intervalBuckets(row.NextRunAt, *row.IntervalSeconds, now, 1)
 		return next, nil
 	case row.CronExpr != nil && *row.CronExpr != "":
-		schedule, err := cron.ParseStandard(*row.CronExpr)
+		schedule, err := parseCron(*row.CronExpr)
 		if err != nil {
 			return time.Time{}, fmt.Errorf("parse cron %q: %w", *row.CronExpr, err)
 		}
