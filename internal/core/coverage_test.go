@@ -170,7 +170,6 @@ func TestNewRunnerRejectsMissingDependencies(t *testing.T) {
 		want error
 	}{
 		"no db":       {RunnerConfig{Driver: driver, Registry: reg, Queues: []string{"default"}}, errRunnerNeedsDB},
-		"no driver":   {RunnerConfig{DB: db, Registry: reg, Queues: []string{"default"}}, errRunnerNeedsDriver},
 		"no registry": {RunnerConfig{DB: db, Driver: driver, Queues: []string{"default"}}, errRunnerNeedsRegistry},
 		"no queue":    {RunnerConfig{DB: db, Driver: driver, Registry: reg}, errRunnerNeedsQueue},
 	}

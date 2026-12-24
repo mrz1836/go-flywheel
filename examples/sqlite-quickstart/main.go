@@ -23,17 +23,11 @@ type GreetArgs struct {
 	Name string `json:"name"`
 }
 
-// Kind names the worker for these args.
+// Kind names the job, for the insert and for the worker.
 func (GreetArgs) Kind() string { return "greet" }
 
-// GreetWorker handles greet jobs.
-type GreetWorker struct{}
-
-// Kind is the stable worker name.
-func (GreetWorker) Kind() string { return "greet" }
-
-// Work logs a greeting; a real worker would do durable side-effect work here.
-func (GreetWorker) Work(ctx context.Context, job *flywheel.Job[GreetArgs]) (flywheel.Result, error) {
+// greet logs a greeting; a real worker would do durable side-effect work here.
+func greet(ctx context.Context, job *flywheel.Job[GreetArgs]) (flywheel.Result, error) {
 	job.Logger.InfoContext(ctx, "hello "+job.Args.Name)
 	return flywheel.Result{}, nil
 }
@@ -44,7 +38,7 @@ func main() {
 	defer stop()
 
 	// WAL mode + a single writer connection is the robust local-SQLite setup.
-	sqlDB, err := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
+	sqlDB, err := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate")
 	if err != nil {
 		logger.Error("open db", "error", err)
 		os.Exit(1)
@@ -57,30 +51,21 @@ func main() {
 	}
 
 	reg := flywheel.NewRegistry()
-	flywheel.Register(reg, GreetWorker{})
+	flywheel.RegisterFunc(reg, greet)
 
-	if _, err := flywheel.Insert(ctx, flywheel.NewClient(db),
-		GreetArgs{Name: "world"}, flywheel.InsertOpts{}); err != nil {
+	client := flywheel.NewClient(db)
+	if _, err := flywheel.Insert(ctx, client, GreetArgs{Name: "world"}, flywheel.InsertOpts{}); err != nil {
 		logger.Error("enqueue", "error", err)
-		os.Exit(1)
-	}
-
-	// One driver, shared by the runner and the scheduler. Both reach the same
-	// database through the same seam, so anything wrapped around it — metrics,
-	// tracing — sees the lease sweep as well as the claims.
-	driver, err := flywheel.NewSQLiteDriver(db)
-	if err != nil {
-		logger.Error("build driver", "error", err)
 		os.Exit(1)
 	}
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
-			DB: db, Driver: driver, Registry: reg,
+			DB: db, Registry: reg,
 			// One runner over both queues: SQLite has one writer; on Postgres, run one per queue.
 			Queues: []string{"default", "periodic"}, Concurrency: 1, ClaimAnyClass: true, Logger: logger,
 		}},
-		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: flywheel.NewClient(db), Driver: driver},
+		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: client},
 		Logger:    logger,
 	})
 	if err != nil {

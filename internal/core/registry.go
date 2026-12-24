@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -182,6 +183,66 @@ func Register[A Args](reg *Registry, w Worker[A]) {
 	entry.info = describeKind(kind, w, entry.defaults)
 	entry.validate = argsValidation(w)
 	reg.entries[kind] = entry
+}
+
+// funcWorker is the Worker RegisterFunc registers: a kind and the function that
+// runs it. It implements no optional interface, so its kind takes every default.
+type funcWorker[A Args] struct {
+	kind string
+	work func(ctx context.Context, job *Job[A]) (Result, error)
+}
+
+// Kind returns the kind read from the args type.
+func (w funcWorker[A]) Kind() string { return w.kind }
+
+// Work calls the function.
+func (w funcWorker[A]) Work(ctx context.Context, job *Job[A]) (Result, error) {
+	return w.work(ctx, job)
+}
+
+// RegisterFunc registers fn as the worker for the kind A names: Register for a
+// worker that needs nothing but its Work. A is inferred from fn, and its Kind
+// method is the one Insert reads, so a job and its worker cannot disagree on the
+// kind.
+//
+// Kind is called once, here, on a zero A, or on a pointer to a zero value when A
+// is a pointer type, so it must not depend on the args' fields.
+//
+// A function declares none of the optional worker interfaces, and one the args
+// type implements is not read: its kind has the runtime's default routing,
+// retries and error classes, no timeout of its own, and no description, schema
+// or validator. A worker that needs Defaults, Timeouter, Retryable, Classifier,
+// Describer, ArgsSchemer, ArgsExampler or ArgsValidator is a type with those
+// methods, registered with Register.
+//
+// It panics as Register does for a kind already registered, and also when fn is
+// nil, when A is an interface type, which no job's args decode into, and when A's
+// Kind is empty.
+func RegisterFunc[A kindNamer](reg *Registry, fn func(ctx context.Context, job *Job[A]) (Result, error)) {
+	kind := argsKind[A]()
+	if fn == nil {
+		panic(fmt.Sprintf("jobs: nil worker function for kind %q", kind))
+	}
+	Register(reg, funcWorker[A]{kind: kind, work: fn})
+}
+
+// argsKind returns the kind A names, calling its Kind on a value that is never a
+// nil pointer. It panics when A is an interface type, which has no value to ask,
+// or when the kind is empty.
+func argsKind[A kindNamer]() string {
+	var args A
+	t := reflect.TypeFor[A]()
+	switch t.Kind() { //nolint:exhaustive // every other kind's zero value can be asked
+	case reflect.Interface:
+		panic(fmt.Sprintf("jobs: args type %s is an interface: use the concrete type the job is enqueued with", t))
+	case reflect.Pointer:
+		args, _ = reflect.New(t.Elem()).Interface().(A)
+	}
+	kind := args.Kind()
+	if kind == "" {
+		panic(fmt.Sprintf("jobs: args type %s names an empty kind", t))
+	}
+	return kind
 }
 
 // lookup returns the registered entry for kind.

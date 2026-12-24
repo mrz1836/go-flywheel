@@ -13,6 +13,48 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// SummarizeDoc is the args type of the guide's function worker.
+type SummarizeDoc struct {
+	DocID string `json:"doc_id"`
+}
+
+// Kind names the job.
+func (SummarizeDoc) Kind() string { return "summarize_doc" }
+
+// summarizeDoc is a named worker function.
+func summarizeDoc(context.Context, *flywheel.Job[SummarizeDoc]) (flywheel.Result, error) {
+	return flywheel.Result{}, nil
+}
+
+// TestGuideWorkersRegisterFunc registers the guide's function and a named one,
+// both with the args type inferred, and runs a job through the guide's on a
+// Runner that selects its own Driver.
+func TestGuideWorkersRegisterFunc(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	registry := flywheel.NewRegistry()
+
+	// snippet:register-func
+	flywheel.RegisterFunc(registry, func(ctx context.Context, job *flywheel.Job[SummarizeDoc]) (flywheel.Result, error) {
+		job.Logger.InfoContext(ctx, "summarizing", "doc", job.Args.DocID)
+		return flywheel.Result{}, nil
+	})
+	// end snippet
+
+	named := flywheel.NewRegistry()
+	flywheel.RegisterFunc(named, summarizeDoc)
+	assert.Equal(t, registry.Kinds(), named.Kinds())
+
+	id, err := flywheel.Insert(t.Context(), flywheel.NewClient(db), SummarizeDoc{DocID: "d1"}, flywheel.InsertOpts{})
+	require.NoError(t, err)
+	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{DB: db, Registry: registry, Queues: []string{"default"}})
+	require.NoError(t, err)
+	require.NoError(t, runner.RunUntilIdle(t.Context()))
+	job, err := flywheel.WaitForJob(t.Context(), db, id)
+	require.NoError(t, err)
+	assert.EqualValues(t, flywheel.StateSucceeded, job.State)
+}
+
 // TestGuideWorkersPool builds a Runner from the guide's settings on a
 // PostgreSQL driver, which opens nothing until it runs, and checks that SQLite
 // refuses the same concurrency.
@@ -52,7 +94,7 @@ func TestGuideWorkersDrain(t *testing.T) {
 func workersPoolConfig() flywheel.RunnerConfig {
 	// snippet:pool-config
 	cfg := flywheel.RunnerConfig{
-		// DB, Driver, Registry, Queues, ...
+		// DB, Registry, Queues, ...
 
 		// Up to eight jobs in flight. Slots refill independently.
 		Concurrency: 8,

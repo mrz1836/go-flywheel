@@ -102,7 +102,8 @@ scheduler, err := flywheel.NewScheduler(flywheel.SchedulerConfig{DB: db, Client:
 ```
 
 `NewSchedulerWithConfig` is gone: rename the call. A nil `Driver`, there and in `NodeConfig.Scheduler`, now
-selects the default one for the database. A `RunnerConfig` still needs its `Driver`.
+selects the default one for the database. In v0.48.0 a `RunnerConfig` still needs its `Driver`; in later releases
+a nil one selects the default there too.
 
 ### `Driver` has no `InsertChild`
 

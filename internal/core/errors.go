@@ -397,7 +397,6 @@ var ErrMissingKind = errors.New("jobs: args value must implement Kind() string")
 // RunnerConfig validation errors returned by NewRunner.
 var (
 	errRunnerNeedsDB       = errors.New("jobs: runner config requires DB")
-	errRunnerNeedsDriver   = errors.New("jobs: runner config requires Driver")
 	errRunnerNeedsRegistry = errors.New("jobs: runner config requires Registry")
 	errRunnerNeedsQueue    = errors.New("jobs: runner config requires at least one queue")
 	// errRunnerNeedsResource is returned when a Limiter is configured without a
@@ -461,7 +460,7 @@ func recoveredPanic(rec any) *panicError {
 
 // SchedulerConfig validation errors returned by NewScheduler.
 //
-// They are unexported for the same reason errRunnerNeedsDriver is: a
+// They are unexported for the same reason errRunnerNeedsDB is: a
 // construction failure is a wiring bug the caller fixes in source, not a
 // runtime condition it branches on. An exported sentinel invites a caller to
 // handle what it should have prevented.

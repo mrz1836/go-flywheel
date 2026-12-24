@@ -83,7 +83,13 @@ type RunnerConfig struct {
 	// It must be able to begin a transaction (a Beginner, such as a wrapped
 	// pool): NewRunner refuses a transaction with a *ValidationError naming DB.
 	DB Executor
-	// Driver claims and finalizes jobs.
+	// Driver claims and finalizes jobs. Nil selects a default one for DB's
+	// dialect, which is PostgreSQL unless DB says otherwise (DialectProvider).
+	//
+	// Set it to pass options (NewPostgresDriverWithOptions,
+	// NewSQLiteDriverWithOptions) or a wrapper that instruments the built-in one,
+	// and hand the same instance to SchedulerConfig.Driver, so the lease sweep
+	// runs through it too.
 	Driver Driver
 	// Registry maps job kinds to workers. Its workers' Defaults also fill the
 	// zero fields of the follow-ups this Runner's finalizes insert and of the
@@ -436,10 +442,14 @@ type Runner struct {
 	unknownKindsWarned sync.Map
 }
 
-// NewRunner validates cfg and returns a Runner. It returns ErrSQLiteConcurrency
-// when a SQLite driver is wired with Concurrency greater than 1: the SQLite
-// claim is a serialized SELECT-then-UPDATE with no SKIP LOCKED, so it is only
-// correct with a single claimant.
+// NewRunner validates cfg and returns a Runner. A nil Driver selects the default
+// one for DB's dialect, whose own refusals it returns: ErrSQLitePragma for a
+// SQLite connection the driver cannot run on, and ErrUnsupportedDialect.
+//
+// It returns ErrSQLiteConcurrency when a SQLite driver, given or selected, is
+// wired with Concurrency greater than 1: the SQLite claim is a serialized
+// SELECT-then-UPDATE with no SKIP LOCKED, so it is only correct with a single
+// claimant.
 //
 // A Runner outlives any transaction and begins its own on every claim and
 // finalize, so cfg.DB must be able to begin one (a Beginner, such as a wrapped
@@ -458,7 +468,10 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		return nil, err
 	}
 	if cfg.Driver == nil {
-		return nil, errRunnerNeedsDriver
+		var err error
+		if cfg.Driver, err = driverFor(cfg.DB); err != nil {
+			return nil, err
+		}
 	}
 	if err := requireDriverBeginner(cfg.Driver); err != nil {
 		return nil, err
@@ -550,8 +563,9 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 // driven by an external scheduler. A Runner kept in a package variable and stopped
 // once will, on every later invocation, return immediately having claimed nothing:
 // no error, no log line, no work. Build a Runner per invocation instead. NewRunner
-// does no I/O, and the Registry, Driver, and database handle are all safe to share
-// across them.
+// does no I/O when it is given a Driver (without one, on SQLite, it reads the
+// connection's pragmas), and the Registry, Driver, and database handle are all
+// safe to share across them.
 func (r *Runner) Stop() {
 	r.stopOnce.Do(func() { close(r.stopCh) })
 }

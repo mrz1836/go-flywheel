@@ -113,6 +113,7 @@ func TestNewSchedulerRejectsAnUnsupportedDialect(t *testing.T) {
 	_, err := driverForDialect("mysql", db)
 	require.ErrorIs(t, err, ErrUnsupportedDialect)
 	assert.Contains(t, err.Error(), "mysql", "the error names the offending dialect")
+	assert.NotContains(t, err.Error(), "scheduler", "a runner and a sweep return the same error")
 }
 
 // TestDriverForDialectSelectsBothSupportedDialects covers the postgres arm,
