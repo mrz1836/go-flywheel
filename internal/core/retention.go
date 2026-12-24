@@ -446,7 +446,13 @@ func deleteFinishedBatch(
 	var out finishedBatch
 	apart := waiting || dialectOf(db) != DialectPostgres
 	run := func(ex Executor) error {
-		page, err := readFinishedPage(ctx, ex, cutoff, noBarrierWaits, cursor, size, apart)
+		limit := size
+		if !apart {
+			// Every row this read returns is locked, so it reads no more than the
+			// batch may take: a waiting parent past that would hold up its last child.
+			limit = min(size, room)
+		}
+		page, err := readFinishedPage(ctx, ex, cutoff, noBarrierWaits, cursor, limit, apart)
 		if err != nil {
 			return fmt.Errorf("flywheel: find finished jobs: %w", err)
 		}

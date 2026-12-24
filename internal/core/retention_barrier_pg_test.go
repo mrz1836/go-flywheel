@@ -4,6 +4,7 @@ package core
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -86,6 +87,39 @@ func TestRetentionRacesTheLastChildPostgres(t *testing.T) {
 	require.True(t, finished)
 	assert.EqualValues(t, 1, n)
 	assert.Equal(t, []string{f.parent}, jobIDs(t, db, "batch"))
+	assert.Len(t, jobIDs(t, db, "after.batch"), 1, "the continuation runs")
+}
+
+// TestRetentionLocksNoParentPastItsLastDeletePostgres proves a pass with fewer
+// jobs left to delete than a page holds does not lock a waiting parent it stops
+// short of: that parent's last child finishes while the batch deletes.
+func TestRetentionLocksNoParentPastItsLastDeletePostgres(t *testing.T) {
+	t.Parallel()
+	db := NewPostgresIsolatedDB(t)
+	// Pages of two and four deletes: (spent, waiting), (spent, spent), then one
+	// delete left for (spent, waiting).
+	seedWaitingFamily(t, db, StateSucceeded)
+	seedWaitingFamily(t, db, StateAvailable)
+	seedWaitingFamily(t, db, StateSucceeded)
+	seedWaitingFamily(t, db, StateSucceeded)
+	final := seedWaitingFamily(t, db, StateSucceeded)
+	past := seedWaitingFamily(t, db, StateAvailable)
+	ctx := fixedClockCtx(retentionNow)
+	batch := db.session()
+	finished := false
+	hookStatements(t, batch, stmtHook{before: func(_ context.Context, query string, args []any) error {
+		if sqlVerb(query) != "DELETE" || finished || !slices.Contains(args, any(final.parent)) {
+			return nil
+		}
+		finished = true
+		bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return CancelJob(bounded, db, past.child)
+	}})
+	n, err := DeleteFinishedJobsWithOptions(ctx, batch, retentionNow.Add(-30*retentionDay), RetentionOpts{BatchSize: 2, MaxBatches: 2})
+	require.NoError(t, err)
+	require.True(t, finished)
+	assert.EqualValues(t, 4, n)
 	assert.Len(t, jobIDs(t, db, "after.batch"), 1, "the continuation runs")
 }
 
