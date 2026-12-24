@@ -156,8 +156,9 @@ type BulkResult struct {
 	// ResumeAfter is the last job id this run passed: pass it as After to
 	// continue an interrupted run. For a dry run it is the newest id it matched,
 	// the MaxJobs-th when capped, which pins a later apply's MaxID to what the
-	// preview saw. For one that matched nothing it is the spec's After, or without
-	// one the nil UUID, and an apply pinned to either changes nothing.
+	// preview saw. For one that ran to its end and matched nothing it is the
+	// spec's After, or without one the nil UUID, and an apply pinned to either
+	// changes nothing.
 	ResumeAfter string `json:"resume_after,omitempty"`
 }
 
@@ -425,13 +426,18 @@ func (r *bulkRun) walk(ctx context.Context, db, ex Executor) (BulkResult, error)
 }
 
 // snapshot is the result so far. A dry run that has matched nothing resumes
-// after its own After, or without one hands back matchesNoID rather than an
-// empty ResumeAfter, which an apply pinned to it would read as no ceiling.
+// after its own After. One that walked the whole selection to find that, with no
+// After, hands back matchesNoID rather than an empty ResumeAfter, which an apply
+// pinned to it would read as no ceiling; one cut short has not found the
+// selection empty, and where it resumes is where it began.
 func (r *bulkRun) snapshot() BulkResult {
 	res := r.result
 	res.ResumeAfter = r.cursor
 	if r.spec.DryRun && r.passed == 0 {
-		res.ResumeAfter = orString(r.spec.After, matchesNoID)
+		res.ResumeAfter = r.spec.After
+		if res.ResumeAfter == "" && res.Done {
+			res.ResumeAfter = matchesNoID
+		}
 	}
 	return res
 }

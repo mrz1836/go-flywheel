@@ -758,7 +758,7 @@
                         "type": "boolean"
                     },
                     "resume_after": {
-                        "description": "ResumeAfter is the last job id this run passed: pass it as After to continue an interrupted run. For a dry run it is the newest id it matched, the MaxJobs-th when capped, which pins a later apply's MaxID to what the preview saw. For one that matched nothing it is the spec's After, or without one the nil UUID, and an apply pinned to either changes nothing.",
+                        "description": "ResumeAfter is the last job id this run passed: pass it as After to continue an interrupted run. For a dry run it is the newest id it matched, the MaxJobs-th when capped, which pins a later apply's MaxID to what the preview saw. For one that ran to its end and matched nothing it is the spec's After, or without one the nil UUID, and an apply pinned to either changes nothing.",
                         "type": "string"
                     },
                     "sample": {

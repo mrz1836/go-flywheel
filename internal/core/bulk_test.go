@@ -723,6 +723,21 @@ func bulkEmptyPreviewSuite(t *testing.T, open dbOpener, textIDs bool) {
 		})
 	}
 
+	t.Run("an_interrupted_preview_hands_back_its_own_after", func(t *testing.T) {
+		t.Parallel()
+		db := open(t)
+		stopped, cancel := context.WithCancel(ctx)
+		cancel()
+		for _, after := range []string{"", bulkID(0)} {
+			spec := byQueue
+			spec.DryRun, spec.After = true, after
+			res, err := BulkJobs(stopped, db, spec)
+			require.ErrorIs(t, err, context.Canceled)
+			assert.False(t, res.Done)
+			assert.Equal(t, after, res.ResumeAfter, "it has not found the selection empty, and resumes where it began")
+		}
+	})
+
 	t.Run("its_ceiling_as_an_after_starts_from_the_first_match", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
