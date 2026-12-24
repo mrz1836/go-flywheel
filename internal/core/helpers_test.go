@@ -204,7 +204,7 @@ func newWALFileDB(t *testing.T) *testDB {
 	return db
 }
 
-// rwRunner builds a single-concurrency SQLite Runner that claims every executor
+// rwRunner builds a single-concurrency Runner on db's dialect that claims every executor
 // class on the default and periodic queues, with a tight poll interval so
 // backoff/snooze scenarios drain fast. The optional mutators tweak the config
 // (backoff base, observer, default timeout, ...). It is the generic observed
@@ -212,9 +212,15 @@ func newWALFileDB(t *testing.T) *testDB {
 // all build on.
 func rwRunner(t testing.TB, db Executor, reg *Registry, mutators ...func(*RunnerConfig)) *Runner {
 	t.Helper()
+	var driver Driver
+	if dialectOf(db) == DialectPostgres {
+		driver = NewPostgresDriverWithOptions(db, DriverOpts{ReclaimGrace: -1})
+	} else {
+		driver = noGraceSQLiteDriver(db)
+	}
 	cfg := RunnerConfig{
 		DB:            db,
-		Driver:        noGraceSQLiteDriver(db),
+		Driver:        driver,
 		Registry:      reg,
 		Queues:        []string{"default", "periodic"},
 		ExecutorClass: "local",

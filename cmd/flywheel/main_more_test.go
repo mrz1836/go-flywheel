@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -33,6 +34,30 @@ func TestRunReturnsOneAndWritesErrorOnFailure(t *testing.T) {
 	code := run(context.Background(), []string{"no-such-command"}, &stderr)
 	assert.Equal(t, 1, code, "a failing command exits 1")
 	assert.Contains(t, stderr.String(), "flywheel:", "the error is prefixed and written to stderr")
+}
+
+// TestRunPrintsTheProgramNameOnce proves an error the library already prefixed
+// with flywheel: is printed with that prefix once, as every other error is.
+func TestRunPrintsTheProgramNameOnce(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("FLYWHEEL_NO_UPDATE_CHECK", "1")
+	cfg := writeCLIConfig(t, t.TempDir(), "")
+	_, err := runRoot(t.Context(), "--config", cfg, "migrate")
+	require.NoError(t, err)
+	out, err := runRoot(t.Context(), "--config", cfg, "enqueue", "exec", `{"command":"true"}`)
+	require.NoError(t, err)
+
+	var stderr bytes.Buffer
+	code := run(t.Context(), []string{"--config", cfg, "jobs", "delete", strings.TrimSpace(out)}, &stderr)
+	assert.Equal(t, 1, code)
+	assert.True(t, strings.HasPrefix(stderr.String(), "flywheel: job has not reached a terminal state"), stderr.String())
+
+	// A command that wraps the library's error does not repeat it either.
+	stderr.Reset()
+	code = run(t.Context(), []string{"schema", "sql", "--dialect", "mysql"}, &stderr)
+	assert.Equal(t, 1, code)
+	assert.Equal(t, 1, strings.Count(stderr.String(), "flywheel: "), stderr.String())
 }
 
 // TestUpdateCommandWiring locks the seam between newRootCmd and the go-selfupdate
