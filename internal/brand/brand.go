@@ -74,6 +74,7 @@ func Images() []Image {
 			Image{File: "logo-" + t.Name + ".svg", SVG: logo(t), Theme: &t},
 			Image{File: "how-it-works-" + t.Name + ".svg", SVG: howItWorks(t), Theme: &t},
 			Image{File: "crash-recovery-" + t.Name + ".svg", SVG: crashRecovery(t), Theme: &t},
+			Image{File: "cli-" + t.Name + ".svg", SVG: cliSession(t), Theme: &t},
 		)
 	}
 	for _, i := range icons() {
