@@ -1,7 +1,9 @@
 # Documentation
 
+**Durable background jobs for Go, in the database you already run.**
+
 Every page of go-flywheel's documentation, grouped by what you are trying to do. New here? Read the
-[quick start](../README.md#-quick-start), then [Schema setup](guides/schema-setup.md), then
+[quick start](../README.md#quick-start), then [Schema setup](guides/schema-setup.md), then
 [The exactly-once contract](CONTRACT.md).
 
 <br>
@@ -15,7 +17,24 @@ Every page of go-flywheel's documentation, grouped by what you are trying to do.
 | [The exactly-once contract](CONTRACT.md) | What the runtime guarantees and what a worker must make idempotent. Read it before you write a worker with side effects. |
 | [The local daemon](guides/local-daemon.md) | Running scripts, build tasks and HTTP calls from a config file. Read it if you are replacing cron. |
 | [The `flywheel` CLI](../cmd/flywheel/README.md) | Installing the CLI, every command, and every config setting. Read it when you run or script the daemon. |
-| [Example programs](../examples) | Five complete programs, from the smallest to an API server ([described here](../README.md#-examples--tests)). Read one to start from. |
+| [Example programs](#examples) | Five complete programs, from the smallest to an API server. Read one to start from. |
+
+### Examples
+
+Clone the repository and run one with `go run ./examples/<name>`:
+
+- **[`sqlite-quickstart`](../examples/sqlite-quickstart)**, the smallest: a worker, one enqueue, and a runner and
+  scheduler over a local SQLite file.
+- **[`exec-cron`](../examples/exec-cron)**, a cron replacement: a shell command on an interval, with no job-specific Go.
+- **[`local-tasks`](../examples/local-tasks)**: a shell script, a Python script and a build target run as durable jobs,
+  with their output captured.
+- **[`split-executors`](../examples/split-executors)**: one registry across a long-running pool and a bounded one,
+  routed by `ExecutorClass`.
+- **[`dashboard-api`](../examples/dashboard-api)**: the operator API's read routes over an existing database, behind a
+  bearer token.
+
+To test your own jobs, [`flywheeltest`](https://pkg.go.dev/github.com/mrz1836/go-flywheel/flywheeltest) opens a throwaway
+database with the runtime's tables installed, and `WaitForJobState` waits for a job to reach a state.
 
 <br>
 
@@ -80,6 +99,7 @@ Every page of go-flywheel's documentation, grouped by what you are trying to do.
 | Page | What it covers, and when to read it |
 |---|---|
 | [Contributing](../.github/CONTRIBUTING.md) | How to propose a change. Read it before your first pull request. |
+| [Working on the repository](DEVELOPING.md) | Build commands, tests, the load harness, hooks, workflows and releases. Read it when you set up to change the code. |
 | [Conventions](CONVENTIONS.md) | The patterns the code holds, and how to verify the docs and the build. Read it before you change the code. |
 | [Engineering standards](../.github/AGENTS.md) | The rules every contributor follows, with an index of the technical conventions. Read it with the conventions. |
 | [CLAUDE.md](../CLAUDE.md) | Where each kind of documentation lives, and what to update with each kind of change. Read it before you edit the docs. |

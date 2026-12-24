@@ -1,139 +1,326 @@
 <div align="center">
 
-# 🎡&nbsp;&nbsp;go-flywheel
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/IMAGES/logo-dark.svg">
+  <img src=".github/IMAGES/logo-light.svg" alt="go-flywheel" width="380">
+</picture>
 
-**Durable background jobs for Go, backed by PostgreSQL or SQLite**
+## Durable background jobs for Go, in the database you already run.
 
-<br/>
+Enqueue in the same transaction as your data. Jobs are retried, recovered after a crash, and recorded.<br>
+No Redis, no broker. PostgreSQL or SQLite.
 
-<a href="https://github.com/mrz1836/go-flywheel/releases"><img src="https://img.shields.io/github/release-pre/mrz1836/go-flywheel?include_prereleases&style=flat-square&logo=github&color=black" alt="Release"></a>
-<a href="https://golang.org/"><img src="https://img.shields.io/github/go-mod/go-version/mrz1836/go-flywheel?style=flat-square&logo=go&color=00ADD8" alt="Go Version"></a>
-<a href="https://github.com/mrz1836/go-flywheel/blob/master/LICENSE"><img src="https://img.shields.io/github/license/mrz1836/go-flywheel?style=flat-square&color=blue" alt="License"></a>
+<a href="https://github.com/mrz1836/go-flywheel/releases"><img src="https://img.shields.io/github/v/release/mrz1836/go-flywheel?style=flat-square&color=1D5BFF" alt="Release"></a>
+<a href="https://pkg.go.dev/github.com/mrz1836/go-flywheel"><img src="https://img.shields.io/badge/go-reference-1D5BFF?style=flat-square&logo=go&logoColor=white" alt="Go reference"></a>
+<a href="https://github.com/mrz1836/go-flywheel/actions"><img src="https://img.shields.io/github/actions/workflow/status/mrz1836/go-flywheel/fortress.yml?branch=master&style=flat-square&label=build" alt="Build"></a>
+<a href="https://codecov.io/gh/mrz1836/go-flywheel"><img src="https://img.shields.io/codecov/c/github/mrz1836/go-flywheel?style=flat-square" alt="Coverage"></a>
+<a href="https://scorecard.dev/viewer/?uri=github.com/mrz1836/go-flywheel"><img src="https://img.shields.io/ossf-scorecard/github.com/mrz1836/go-flywheel?style=flat-square&label=scorecard" alt="OpenSSF Scorecard"></a>
+<a href="LICENSE"><img src="https://img.shields.io/github/license/mrz1836/go-flywheel?style=flat-square" alt="License"></a>
 
-<br/>
+**[Quick start](#quick-start)** · **[Guides](#guides)** · **[Examples](docs/README.md#examples)** · **[API reference](https://pkg.go.dev/github.com/mrz1836/go-flywheel)**
 
-<table align="center" border="0">
-  <tr>
-    <td align="right">
-       <code>CI / CD</code> &nbsp;&nbsp;
-    </td>
-    <td align="left">
-       <a href="https://github.com/mrz1836/go-flywheel/actions"><img src="https://img.shields.io/github/actions/workflow/status/mrz1836/go-flywheel/fortress.yml?branch=master&label=build&logo=github&style=flat-square" alt="Build"></a>
-       <a href="https://github.com/mrz1836/go-flywheel/actions"><img src="https://img.shields.io/github/last-commit/mrz1836/go-flywheel?style=flat-square&logo=git&logoColor=white&label=last%20update" alt="Last Commit"></a>
-    </td>
-    <td align="right">
-       &nbsp;&nbsp;&nbsp;&nbsp; <code>Quality</code> &nbsp;&nbsp;
-    </td>
-    <td align="left">
-       <a href="https://codecov.io/gh/mrz1836/go-flywheel"><img src="https://codecov.io/gh/mrz1836/go-flywheel/branch/master/graph/badge.svg?style=flat-square" alt="Coverage"></a>
-    </td>
-  </tr>
+<br>
 
-  <tr>
-    <td align="right">
-       <code>Security</code> &nbsp;&nbsp;
-    </td>
-    <td align="left">
-       <a href="https://scorecard.dev/viewer/?uri=github.com/mrz1836/go-flywheel"><img src="https://api.scorecard.dev/projects/github.com/mrz1836/go-flywheel/badge?style=flat-square" alt="Scorecard"></a>
-       <a href=".github/SECURITY.md"><img src="https://img.shields.io/badge/policy-active-success?style=flat-square&logo=security&logoColor=white" alt="Security"></a>
-    </td>
-    <td align="right">
-       &nbsp;&nbsp;&nbsp;&nbsp; <code>Community</code> &nbsp;&nbsp;
-    </td>
-    <td align="left">
-       <a href="https://github.com/mrz1836/go-flywheel/graphs/contributors"><img src="https://img.shields.io/github/contributors/mrz1836/go-flywheel?style=flat-square&color=orange" alt="Contributors"></a>
-       <a href="https://mrz1818.com/"><img src="https://img.shields.io/badge/donate-bitcoin-ff9900?style=flat-square&logo=bitcoin" alt="Bitcoin"></a>
-    </td>
-  </tr>
-</table>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/IMAGES/how-it-works-dark.svg">
+  <img src=".github/IMAGES/how-it-works-light.svg" alt="Your transaction commits an order and a job together. The flywheel turns, and a worker finishes the job on its first attempt." width="830">
+</picture>
 
 </div>
 
-<br/>
-<br/>
+<br>
 
-<div align="center">
+<table>
+<tr>
+<td width="33%" valign="top">
 
-### <code>Project Navigation</code>
+### One transaction
 
-</div>
+The job is a row in your database. It commits with the order it belongs to, or it never existed. There is no
+second system to fall out of step.
 
-<table align="center">
-  <tr>
-    <td align="center" width="33%">
-       📦&nbsp;<a href="#-installation"><code>Installation</code></a>
-    </td>
-    <td align="center" width="33%">
-       🚀&nbsp;<a href="#-quick-start"><code>Quick&nbsp;start</code></a>
-    </td>
-    <td align="center" width="33%">
-       📖&nbsp;<a href="#-guides"><code>Guides</code></a>
-    </td>
-  </tr>
-  <tr>
-    <td align="center">
-       🧪&nbsp;<a href="#-examples--tests"><code>Examples&nbsp;&&nbsp;Tests</code></a>
-    </td>
-    <td align="center">
-       📚&nbsp;<a href="#-documentation"><code>Documentation</code></a>
-    </td>
-    <td align="center">
-       ⚡&nbsp;<a href="#-benchmarks"><code>Benchmarks</code></a>
-    </td>
-  </tr>
-  <tr>
-    <td align="center">
-       🤝&nbsp;<a href="#-contributing"><code>Contributing</code></a>
-    </td>
-    <td align="center">
-      🛠️&nbsp;<a href="#-code-standards"><code>Code&nbsp;Standards</code></a>
-    </td>
-    <td align="center">
-      🤖&nbsp;<a href="#-ai-usage--assistant-guidelines"><code>AI&nbsp;Usage</code></a>
-    </td>
-  </tr>
-  <tr>
-    <td align="center">
-       👥&nbsp;<a href="#-maintainers"><code>Maintainers</code></a>
-    </td>
-    <td align="center">
-       ⚖️&nbsp;<a href="#-license"><code>License</code></a>
-    </td>
-    <td align="center">
-    </td>
-  </tr>
+[Enqueue in your transaction](docs/DATABASE.md#enqueueing-in-your-transaction)
+
+</td>
+<td width="33%" valign="top">
+
+### Survives a crash
+
+Kill a process halfway through its work. A scheduler returns its jobs to the queue, within two minutes by default,
+and another worker finishes them.
+
+[Leases and recovery](docs/guides/leases-and-cancellation.md)
+
+</td>
+<td width="33%" valign="top">
+
+### See every attempt
+
+Each try keeps its outcome, timing, cost, output and error. Read them from Go, from the command line, or with SQL.
+
+[Run output and logs](docs/guides/run-output-and-logs.md)
+
+</td>
+</tr>
 </table>
-<br/>
 
-## 🧩 About
+**All the code is MIT. There is no paid tier.**
 
-**go-flywheel** is a durable **job runtime** for Go. It turns a PostgreSQL or SQLite database into a reliable
-work queue with typed workers, a scheduler, automatic retries, and an audit record of every attempt. There is
-no Redis, broker, or job server to operate. Jobs live in the same database as your data, so enqueueing one can
-be part of the transaction that writes the rest.
+<br>
 
-There are two ways to use it:
+## Quick start
 
-- **Embed it.** Define a worker, wire a `Node`, and your own process runs the jobs
-  ([Quick start](#-quick-start)).
-- **Run the daemon.** The [`flywheel` CLI](cmd/flywheel/README.md) replaces cron: it runs shell scripts, Python
-  scripts, magex/mage targets, commands and HTTP calls from a config file, with no Go of your own
-  ([The local daemon](docs/guides/local-daemon.md)).
+You need Go 1.26 or later, and PostgreSQL 18 or SQLite 3.35 or later. This program brings its own SQLite. In an empty
+directory, save it as `main.go`:
 
-### When to use it
+```go
+package main
 
-| A good fit | Look elsewhere |
-|---|---|
-| Work that is slow, flaky, or costly, and must not be lost: API and model calls, emails, reports, imports | Work that must finish before the caller continues |
-| Jobs that must exist if and only if your own database write commits | A database other than PostgreSQL or SQLite |
-| Scheduled work that needs retries and a history | Workers written in other languages: the daemon can run them as commands, but the runtime is a Go library |
-| Teams that would rather operate one database than a database and a broker | Streaming or fan-out messaging, or more jobs per second than your database can write ([Benchmarks](#-benchmarks)) |
+import (
+	"context"
+	"database/sql"
+	"log"
+	"os/signal"
+	"syscall"
 
-A worker can run more than once for the same job: a process can die after the work is done and before that is
-recorded. The runtime moves a job's *state* forward exactly once, and gives a worker what it needs to make its
-*side effects* safe to repeat. [The exactly-once contract](docs/CONTRACT.md) says precisely what is guaranteed.
+	_ "github.com/glebarez/go-sqlite" // a pure-Go SQLite driver
+	flywheel "github.com/mrz1836/go-flywheel"
+)
 
-### Features
+// SendReceipt is a job's arguments. Kind names the work.
+type SendReceipt struct{ Order int }
+
+func (SendReceipt) Kind() string { return "send_receipt" }
+
+// sendReceipt does the work. If it returns an error, the job is retried.
+func sendReceipt(ctx context.Context, job *flywheel.Job[SendReceipt]) (flywheel.Result, error) {
+	job.Logger.InfoContext(ctx, "receipt sent", "order", job.Args.Order)
+	return flywheel.Result{}, nil
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	conn, err := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)"+
+		"&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate")
+	check(err)
+	conn.SetMaxOpenConns(1) // SQLite has one writer
+	db := flywheel.WrapSQL(conn)
+	check(flywheel.Migrate(ctx, db)) // create flywheel's tables
+
+	// Enqueue a job.
+	client := flywheel.NewClient(db)
+	_, err = flywheel.Insert(ctx, client, SendReceipt{Order: 1042}, flywheel.InsertOpts{})
+	check(err)
+
+	// Run jobs until Ctrl+C.
+	registry := flywheel.NewRegistry()
+	flywheel.RegisterFunc(registry, sendReceipt)
+	node, err := flywheel.NewNode(flywheel.NodeConfig{
+		Runners: []flywheel.RunnerConfig{{
+			DB: db, Registry: registry,
+			Queues: []string{"default"}, Concurrency: 1, ClaimAnyClass: true,
+		}},
+		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: client}, // recovers crashed jobs
+	})
+	check(err)
+	check(node.Run(ctx))
+}
+
+func check(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+Run it:
+
+```bash
+go mod init example.com/quickstart
+go mod tidy
+go run .
+```
+
+```text
+2026/12/23 23:30:31 INFO flywheel: node started runners=1 scheduler=true health_addr=""
+2026/12/23 23:30:31 INFO jobs: scheduler leadership gained fence=1 holder=01a2a650-9e70-71fb-bb98-b261efc93229 executor_id=laptop.local:8686
+2026/12/23 23:30:31 INFO receipt sent job_id=01a2a650-9e6f-7b00-9b19-405fe596d227 kind=send_receipt queue=default run_id=01a2a650-9e72-72ea-9d1d-7509dda90a06 attempt=1 max_attempts=25 order=1042
+```
+
+Stop the program with Ctrl+C. The job and its one attempt are now rows in `flywheel.db`. With the
+[`flywheel` command](cmd/flywheel/README.md#install), look at them:
+
+```bash
+echo 'db: {sqlite: flywheel.db}' > flywheel.yaml
+flywheel jobs ls
+```
+
+<details>
+<summary><b>Use PostgreSQL</b></summary>
+<br>
+
+Wrap a [pgx](https://github.com/jackc/pgx) pool in place of the SQLite handle, and raise `Concurrency`:
+
+<!-- snippet:postgres -->
+```go
+pool, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
+if err != nil {
+    return err
+}
+db := pgxexec.Wrap(pool)
+```
+
+`pgxexec` is `github.com/mrz1836/go-flywheel/pgxexec`. On an ORM,
+[wrap the `*sql.DB` under it](docs/DATABASE.md#using-an-orm).
+
+If the database also holds your application's tables, install flywheel's with your own migration tool instead of
+`Migrate`, which is for a database that is the runtime's alone ([Schema setup](docs/guides/schema-setup.md)).
+
+</details>
+
+<details>
+<summary><b>Enqueue in your own transaction</b></summary>
+<br>
+
+Pass the transaction to `Insert`. The order and its receipt commit together, or not at all:
+
+<!-- snippet:transaction -->
+```go
+tx, err := pool.Begin(ctx)
+if err != nil {
+    return err
+}
+defer func() { _ = tx.Rollback(ctx) }()
+
+if _, err = tx.Exec(ctx, "INSERT INTO orders (id) VALUES ($1)", 1042); err != nil {
+    return err
+}
+opts := flywheel.InsertOpts{Exec: pgxexec.Wrap(tx)}
+if _, err = flywheel.Insert(ctx, client, SendReceipt{Order: 1042}, opts); err != nil {
+    return err
+}
+return tx.Commit(ctx)
+```
+
+</details>
+
+<details>
+<summary><b>Before you go to production</b></summary>
+<br>
+
+- **Keep a `Scheduler`** on at least one node, as above. Without one, the jobs of a crashed process stay stuck. It also
+  runs your [schedules](docs/guides/periodic-jobs.md).
+- **Turn on retention.** Finished jobs are kept until you set `RetentionMaxAge`
+  ([Retention](docs/guides/scheduler-and-retention.md#retention)).
+- **Make side effects safe to repeat.** A process can die after the work is done and before that is recorded, so a
+  worker can run twice for one job. [The exactly-once contract](docs/CONTRACT.md) says what is guaranteed, and what
+  helps.
+- **SQLite suits one process** running one job at a time. Use PostgreSQL to run jobs concurrently, or in several
+  processes. [Compatibility](docs/COMPATIBILITY.md#supported-versions) lists the supported versions.
+
+</details>
+
+### Not writing Go? Replace cron
+
+[Install the `flywheel` command](cmd/flywheel/README.md#install), and give it a `flywheel.yaml`:
+
+```yaml
+db:
+  sqlite: ~/.local/state/flywheel/flywheel.db
+
+schedules:
+  - slug: nightly-backup
+    cron: "0 2 * * *"
+    catch_up: latest     # after downtime, run once, not once per missed night
+    worker: shell
+    shell:
+      script: /usr/local/bin/backup.sh
+```
+
+While `flywheel serve` is up, the script runs every night, is retried when it fails, and has its output kept. It also runs
+Python scripts, build targets, commands and HTTP calls ([The local daemon](docs/guides/local-daemon.md)).
+
+<br>
+
+## Features
+
+<table>
+<tr>
+<td width="33%" valign="top">
+<img src=".github/IMAGES/icon-transaction.svg" alt="" width="36" height="36">
+
+**[Transactional enqueue](docs/DATABASE.md#enqueueing-in-your-transaction)**<br>
+A job on your transaction exists only if it commits.
+
+</td>
+<td width="33%" valign="top">
+<img src=".github/IMAGES/icon-retry.svg" alt="" width="36" height="36">
+
+**[Retries and timeouts](docs/guides/workers-and-concurrency.md)**<br>
+Backoff with jitter, and a time limit per job or kind.
+
+</td>
+<td width="33%" valign="top">
+<img src=".github/IMAGES/icon-recovery.svg" alt="" width="36" height="36">
+
+**[Crash recovery](docs/guides/leases-and-cancellation.md)**<br>
+A dead process's jobs go back in the queue.
+
+</td>
+</tr>
+<tr>
+<td width="33%" valign="top">
+<img src=".github/IMAGES/icon-schedule.svg" alt="" width="36" height="36">
+
+**[Schedules](docs/guides/periodic-jobs.md)**<br>
+Cron or interval, with overlap and catch-up rules.
+
+</td>
+<td width="33%" valign="top">
+<img src=".github/IMAGES/icon-unique.svg" alt="" width="36" height="36">
+
+**[Unique jobs](docs/COOKBOOK.md)**<br>
+One job ever, or one live job per customer.
+
+</td>
+<td width="33%" valign="top">
+<img src=".github/IMAGES/icon-limits.svg" alt="" width="36" height="36">
+
+**[Rate and concurrency limits](docs/guides/limits-and-admission.md)**<br>
+Per process, or shared by all of them.
+
+</td>
+</tr>
+<tr>
+<td width="33%" valign="top">
+<img src=".github/IMAGES/icon-batches.svg" alt="" width="36" height="36">
+
+**[Batches and barriers](docs/guides/batches-and-barriers.md)**<br>
+Fan out, then continue when every job is done.
+
+</td>
+<td width="33%" valign="top">
+<img src=".github/IMAGES/icon-controls.svg" alt="" width="36" height="36">
+
+**[Job controls](docs/guides/job-controls.md)**<br>
+Pause, cancel, retry or restore, with a record of who and why.
+
+</td>
+<td width="33%" valign="top">
+<img src=".github/IMAGES/icon-observe.svg" alt="" width="36" height="36">
+
+**[Metrics and tracing](docs/guides/observability.md)**<br>
+Prometheus, OpenTelemetry, and stats in SQL.
+
+</td>
+</tr>
+</table>
+
+<details>
+<summary><b>The full list</b></summary>
+<br>
 
 **Enqueue**
 
@@ -145,7 +332,7 @@ recorded. The runtime moves a job's *state* forward exactly once, and gives a wo
 
 **Run**
 
-- **Typed workers** — a generic `Worker[A]` receives decoded, typed arguments
+- **Typed workers** — a plain function, or a generic `Worker[A]`, receives decoded, typed arguments ([Registering a worker](docs/guides/workers-and-concurrency.md#registering-a-worker))
 - **One-call lifecycle** — a `Node` runs the runners, the scheduler, and an optional health and metrics server, and drains on shutdown; runners can join and leave while it runs ([Nodes and queues](docs/guides/nodes-and-queues.md))
 - **Bounded concurrency** — each runner keeps up to `Concurrency` jobs in flight, and one slow job never holds up the others ([Workers and concurrency](docs/guides/workers-and-concurrency.md))
 - **Retries and timeouts** — exponential backoff with jitter, per-job and per-kind timeouts, and errors that discard, snooze or cancel a job ([What an error does](docs/guides/workers-and-concurrency.md#what-an-error-does-to-a-job))
@@ -168,392 +355,141 @@ recorded. The runtime moves a job's *state* forward exactly once, and gives a wo
 - **CLI** — `flywheel` runs the daemon and inspects and controls any flywheel database ([CLI](cmd/flywheel/README.md))
 - **Retention and schema tools** — bounded cleanup with rules per kind and state, and a schema you install with `Migrate` or export to your own migration tool ([Retention](docs/guides/scheduler-and-retention.md#retention), [Schema setup](docs/guides/schema-setup.md))
 
-<br/>
-
-## 📦 Installation
-
-```shell script
-go get github.com/mrz1836/go-flywheel@latest
-```
-
-**Requirements:**
-
-- **Go** 1.26 or later.
-- **A database:** PostgreSQL 18, the version CI tests, or SQLite 3.35 or later. SQLite suits one process that
-  runs one job at a time. Use PostgreSQL to run jobs concurrently or in several processes.
-- **A driver,** which your program imports: [pgx](https://github.com/jackc/pgx) for PostgreSQL, used directly or
-  through `database/sql`, or a `database/sql` driver for SQLite, as in the quick start.
-
-[Compatibility](docs/COMPATIBILITY.md#supported-versions) has the support policy. To install the command-line
-daemon instead, see the [CLI's install steps](cmd/flywheel/README.md#install).
-
-<br/>
-
-## 🚀 Quick start
-
-This program enqueues one job and runs it: a call to a language model, which is slow, metered, and sometimes
-rate-limited. It has three parts: **① define the work, ② enqueue it, and ③ run a `Node` that processes it.**
-Save it as `main.go` in an empty directory:
-
-```go
-package main
-
-import (
-	"context"
-	"database/sql"
-	"log"
-	"os/signal"
-	"syscall"
-
-	_ "github.com/glebarez/go-sqlite" // a pure-Go SQLite driver: no cgo
-	flywheel "github.com/mrz1836/go-flywheel"
-)
-
-// ① Define the work: typed arguments, and the worker that handles them.
-
-// SummarizeDoc is the job's arguments, stored as JSON.
-type SummarizeDoc struct {
-	DocID string `json:"doc_id"`
-}
-
-// Kind names the worker these arguments are for.
-func (SummarizeDoc) Kind() string { return "summarize_doc" }
-
-// Summarizer is the worker. Its fields hold what the work needs, such as a client.
-type Summarizer struct{}
-
-// Kind names the jobs this worker handles.
-func (Summarizer) Kind() string { return "summarize_doc" }
-
-// Work runs one attempt. An error is retried with backoff.
-func (Summarizer) Work(ctx context.Context, job *flywheel.Job[SummarizeDoc]) (flywheel.Result, error) {
-	summary, costMicros, err := callModel(ctx, job.Args.DocID)
-	if err != nil {
-		return flywheel.Result{}, err
-	}
-	job.Logger.InfoContext(ctx, "summarized", "doc_id", job.Args.DocID)
-	return flywheel.Result{Output: summary, CostMicros: costMicros}, nil // stored with this attempt
-}
-
-// callModel stands in for a call to a model provider.
-func callModel(_ context.Context, docID string) (summary string, costMicros int64, err error) {
-	return "Summary of document " + docID, 1_200, nil
-}
-
-func main() {
-	if err := run(); err != nil {
-		log.Fatal(err)
-	}
-}
-
-func run() error {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	sqlDB, err := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)"+
-		"&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = sqlDB.Close() }()
-	sqlDB.SetMaxOpenConns(1) // SQLite has one writer
-
-	db := flywheel.WrapSQL(sqlDB) // the executor every call takes
-	if err = flywheel.Migrate(ctx, db); err != nil { // create or upgrade flywheel's tables
-		return err
-	}
-
-	// ② Enqueue the work. Insert returns as soon as the job is stored.
-	client := flywheel.NewClient(db)
-	if _, err = flywheel.Insert(ctx, client, SummarizeDoc{DocID: "42"}, flywheel.InsertOpts{}); err != nil {
-		return err
-	}
-
-	// ③ Run a Node. It claims jobs and runs their workers until Ctrl+C, then
-	// waits for the jobs in flight.
-	registry := flywheel.NewRegistry()
-	flywheel.Register(registry, Summarizer{})
-	driver, err := flywheel.NewSQLiteDriver(db)
-	if err != nil {
-		return err
-	}
-	node, err := flywheel.NewNode(flywheel.NodeConfig{
-		Runners: []flywheel.RunnerConfig{{
-			DB: db, Driver: driver, Registry: registry,
-			Queues: []string{"default"}, Concurrency: 1, ClaimAnyClass: true,
-		}},
-	})
-	if err != nil {
-		return err
-	}
-	return node.Run(ctx)
-}
-```
-
-Then run it, and stop it with Ctrl+C once it logs `summarized`:
-
-```shell script
-go mod init example.com/quickstart
-go mod tidy
-go run .
-```
-
-The job, its one attempt, the summary and the cost are now in `flywheel.db`. With the
-[CLI](cmd/flywheel/README.md) installed, look at them:
-
-```shell script
-echo 'db: {sqlite: flywheel.db}' > flywheel.yaml
-flywheel jobs ls
-flywheel jobs inspect <job-id>
-```
-
-**Where to go next:**
-
-- **On PostgreSQL,** wrap a pgx pool, `db := pgxexec.Wrap(pool)`, use `flywheel.NewPostgresDriver(db)`, and raise
-  `Concurrency`. On an ORM, wrap the `*sql.DB` under it with `flywheel.WrapSQL`
-  ([Using an ORM](docs/DATABASE.md#using-an-orm)).
-- **Before you share a database** with your application's own tables, read
-  [Schema setup](docs/guides/schema-setup.md): `Migrate` is for a database that is the runtime's alone.
-- **Before you write a worker with side effects,** read [The exactly-once contract](docs/CONTRACT.md).
-- **Set `NodeConfig.Scheduler` in production,** on at least one node. It recovers the jobs of a crashed process,
-  and runs your [schedules](docs/guides/periodic-jobs.md) and
-  [retention](docs/guides/scheduler-and-retention.md).
-
-<br/>
-
-## 📖 Guides
-
-Each guide covers one topic.
-
-| Guide | What it covers |
-|---|---|
-| **Start** | |
-| [Schema setup](docs/guides/schema-setup.md) | The two ways to install the tables and indexes, and how to pick one |
-| [The local daemon](docs/guides/local-daemon.md) | Replacing cron with durable jobs from a config file, no Go needed |
-| **Build** | |
-| [Enqueueing](docs/guides/enqueueing.md) | Tags and metadata, bulk enqueue, waiting on a job |
-| [Workers and concurrency](docs/guides/workers-and-concurrency.md) | Slots and claims, backoff, retries, stopping without losing work |
-| [Deploys and job kinds](docs/guides/deploys-and-kinds.md) | Rolling out a new kind, describing kinds, worker defaults |
-| [Leases and cancellation](docs/guides/leases-and-cancellation.md) | Crash recovery, the heartbeat and the fence, stopping a running job |
-| [Run output, progress, and logs](docs/guides/run-output-and-logs.md) | What each attempt records |
-| [Batches and barriers](docs/guides/batches-and-barriers.md) | Fan-out progress and controls, the fan-in continuation, fairness |
-| <a name="declared-periodics"></a><a name="overlap-and-catch-up"></a>[Periodic jobs](docs/guides/periodic-jobs.md) | Declared periodics, pause and trigger, overlap and catch-up |
-| [Executors and middleware](docs/guides/executors-and-middleware.md) | One registry across two processes, code around every attempt |
-| **Operate** | |
-| [Observability](docs/guides/observability.md) | Metrics, OpenTelemetry, stats, error groups, the finish feed |
-| [Finding jobs](docs/guides/finding-jobs.md) | Filtered queries, capped counts, optional indexes |
-| [Job controls](docs/guides/job-controls.md) | Changing one job or many, deleting and purging, the audit history |
-| [Replaying work](docs/guides/replay.md) | Recovering failed work, and retry versus re-enqueue |
-| [Limits and admission](docs/guides/limits-and-admission.md) | Gating claims on a downstream, changing limits at runtime |
-| [Nodes and queues](docs/guides/nodes-and-queues.md) | The fleet, queue pause, runners added at runtime, wake-ups |
-| <a name="one-leader-however-many-schedulers"></a><a name="everything-is-bounded"></a><a name="retention"></a><a name="the-queue-health-heartbeat"></a>[The scheduler and retention](docs/guides/scheduler-and-retention.md) | Leader election, bounded maintenance, retention, the queue-health line |
-| [Operator API](docs/guides/operator-api.md) | The reads and controls as JSON over HTTP |
-
-<br/>
-
-## 📚 Documentation
-
-- **Index** – Every page, grouped by what you are trying to do, in [`docs/README.md`](docs/README.md)
-- **API Reference** – The godoc at [pkg.go.dev/github.com/mrz1836/go-flywheel](https://pkg.go.dev/github.com/mrz1836/go-flywheel)
-- **Contract** – What the runtime guarantees, and what it does not, in [`docs/CONTRACT.md`](docs/CONTRACT.md)
-- **Database layers** – Executors, enqueueing in your transaction, ORMs, and the schema files in [`docs/DATABASE.md`](docs/DATABASE.md)
-- **Cookbook** – Recipes for deduplication, joining a job in flight, and safe side effects in [`docs/COOKBOOK.md`](docs/COOKBOOK.md)
-- **Integrating** – Dashboards and platforms on the runtime's data, the operator API's routes, and database upgrades in [`docs/INTEGRATING.md`](docs/INTEGRATING.md)
-- **CLI** – Every command and the config file in [`cmd/flywheel/README.md`](cmd/flywheel/README.md)
-- **OpenTelemetry** – Traces, attempt metrics and queue gauges in [`flywheelotel/README.md`](flywheelotel/README.md)
-- **Runbook** – What to do when a signal moves in [`docs/RUNBOOK.md`](docs/RUNBOOK.md)
-- **Tuning** – Sizing each setting from measured numbers in [`docs/TUNING.md`](docs/TUNING.md)
-- **Dashboards** – A Grafana dashboard to import in [`docs/dashboards/`](docs/dashboards/README.md)
-- **Benchmarks** – The measurements, their environment, and how to repeat them in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
-- **Upgrading** – The code, config and database changes an upgrade needs in [`docs/UPGRADING.md`](docs/UPGRADING.md)
-- **Compatibility** – What a release may change, and the supported versions, in [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)
-
-<br/>
-
-<details>
-<summary><strong><code>Repository Features</code></strong></summary>
-<br/>
-
-This repository includes 24 built-in features covering CI/CD, security, code quality, developer experience, and community tooling.
-
-**[View the full Repository Features list →](.github/docs/repository-features.md)**
-
 </details>
 
-<details>
-<summary><strong><code>Library Deployment</code></strong></summary>
-<br/>
+<br>
 
-This project uses [goreleaser](https://github.com/goreleaser/goreleaser) for streamlined binary and library deployment to GitHub. To get started, install it via:
+## See it run
 
-```bash
-brew install goreleaser
-```
+This receipt failed once, was retried, and went through. The `flywheel` command shows both attempts, for any flywheel
+database:
 
-The release process is defined in the [.goreleaser.yml](.goreleaser.yml) configuration file.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/IMAGES/cli-dark.svg">
+  <img src=".github/IMAGES/cli-light.svg" alt="The flywheel command lists five jobs with their states, then shows one job whose first attempt failed and whose second succeeded." width="830">
+</picture>
 
-Then create and push a new Git tag using:
+When a worker's process dies, the scheduler returns its jobs to the queue:
 
-```bash
-magex version:bump bump=patch branch=master push
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/IMAGES/crash-recovery-dark.svg">
+  <img src=".github/IMAGES/crash-recovery-light.svg" alt="Worker A runs a job and its process dies. The lease runs out, the scheduler requeues the job, and worker B finishes it on the second attempt." width="830">
+</picture>
 
-The tag starts the release workflow, which builds the binaries and publishes them with their checksums.
+<br>
 
-</details>
+## Numbers
 
-<details>
-<summary><strong><code>Pre-commit Hooks</code></strong></summary>
-<br/>
+<table>
+<tr>
+<td align="center" valign="top" width="33%">
 
-Set up go-pre-commit to run the same formatting, linting, and tests defined in [AGENTS.md](.github/AGENTS.md) before every commit:
+### 0.96 ms
 
-```bash
-go install github.com/mrz1836/go-pre-commit/cmd/go-pre-commit@latest
-go-pre-commit install
-```
+median time to claim work
 
-The system is configured via modular env files in [`.github/env/`](.github/env/README.md). See the [go-pre-commit documentation](https://github.com/mrz1836/go-pre-commit) for details.
+</td>
+<td align="center" valign="top" width="33%">
 
-</details>
+### 9,500 jobs/s
 
-<details>
-<summary><strong><code>GitHub Workflows</code></strong></summary>
-<br/>
+through 4 runners of 8 workers
 
-All workflows are driven by modular configuration in [`.github/env/`](.github/env/README.md) — no YAML editing required.
+</td>
+<td align="center" valign="top" width="33%">
 
-**[View all workflows and the control center →](.github/docs/workflows.md)**
+### 95 %
 
-</details>
+of slots busy, though one job in ten is 20 times slower
 
-<details>
-<summary><strong><code>Updating Dependencies</code></strong></summary>
-<br/>
+</td>
+</tr>
+</table>
 
-To update all dependencies (Go modules, linters, and related tools), run:
+From a developer laptop that also ran the database, PostgreSQL 17. The first two come from draining 100,000 jobs that do no work.
+[The benchmarks](docs/BENCHMARKS.md) have the environment and the command behind each number, and
+[Tuning](docs/TUNING.md) has how to size your own.
 
-```bash
-magex deps:update
-```
+<br>
 
-It updates the Go modules and the tools [MAGE-X](https://github.com/mrz1836/mage-x) manages in one step.
+## Look elsewhere if
 
-</details>
+- **You need a web UI.** There is a [JSON operator API](docs/guides/operator-api.md) to build one on, and a
+  [Grafana dashboard](docs/dashboards/README.md), but no pages to click.
+- **You need multi-step workflows** with branches and dependencies. A job can start others and
+  [continue when they finish](docs/guides/batches-and-barriers.md), and that is as far as it goes.
+- **Your workers are in another language.** The daemon runs them as commands, but the runtime is a Go library.
+- **You are streaming events,** or need more jobs per second than your database can write.
 
-<details>
-<summary><strong><code>Build Commands</code></strong></summary>
-<br/>
+<br>
 
-The project builds with [MAGE-X](https://github.com/mrz1836/mage-x). Install it, then list its commands:
+## Guides
 
-```bash script
-go install github.com/mrz1836/mage-x/cmd/magex@latest
-magex help
-```
+<table>
+<tr>
+<td width="33%" valign="top">
 
-</details>
+**Start**
 
-<br/>
+- [Schema setup](docs/guides/schema-setup.md)
+- [The local daemon](docs/guides/local-daemon.md)
+- [The exactly-once contract](docs/CONTRACT.md)
+- [Database layers and ORMs](docs/DATABASE.md)
+- [The `flywheel` command](cmd/flywheel/README.md)
+- [Five example programs](docs/README.md#examples)
 
-## 🧪 Examples & Tests
+</td>
+<td width="33%" valign="top">
 
-Five complete programs live under [`examples/`](examples). Clone the repository and run one with
-`go run ./examples/<name>`:
+**Build**
 
-- **[`sqlite-quickstart`](examples/sqlite-quickstart)** — the smallest one: a worker, one enqueue, and a runner and scheduler over a local SQLite file.
-- **[`exec-cron`](examples/exec-cron)** — a cron replacement: `ExecWorker` runs a shell command on an interval, with no job-specific Go.
-- **[`local-tasks`](examples/local-tasks)** — a shell script, a Python script, and a magex/mage target run as durable jobs, with their output captured.
-- **[`split-executors`](examples/split-executors)** — one registry across a long-running pool and a bounded, invocation-scoped one, routed by `ExecutorClass`.
-- **[`dashboard-api`](examples/dashboard-api)** — the read routes of the operator API over an existing database, behind a bearer token.
+- [Enqueueing](docs/guides/enqueueing.md)
+- [Cookbook](docs/COOKBOOK.md)
+- [Workers and concurrency](docs/guides/workers-and-concurrency.md)
+- [Deploys and job kinds](docs/guides/deploys-and-kinds.md)
+- [Leases and cancellation](docs/guides/leases-and-cancellation.md)
+- [Run output, progress, and logs](docs/guides/run-output-and-logs.md)
+- [Batches and barriers](docs/guides/batches-and-barriers.md)
+- <a name="declared-periodics"></a><a name="overlap-and-catch-up"></a>[Periodic jobs](docs/guides/periodic-jobs.md)
+- [Executors and middleware](docs/guides/executors-and-middleware.md)
+- [Testing your jobs](https://pkg.go.dev/github.com/mrz1836/go-flywheel/flywheeltest)
 
-**Testing your integration.** The [`flywheeltest`](flywheeltest) package opens an in-memory or file-backed SQLite
-database, or an isolated PostgreSQL schema, with the runtime's tables installed. `WaitForJobState` waits for a
-job, and fails at once when it ends in another state. If you write your own executor adapter,
-[`flywheeltest/executortest`](flywheeltest/executortest) checks that it behaves like the built-in ones.
+</td>
+<td width="33%" valign="top">
 
-**Testing this repository.** The tests run on [GitHub Actions](https://github.com/mrz1836/go-flywheel/actions) with
-[Go 1.26.x](https://go.dev/doc/go1.26) ([configuration](.github/workflows/fortress.yml)), and the integration
-suite runs on PostgreSQL 18 ([configuration](.github/workflows/integration-postgres.yml)).
+**Operate**
 
-Run all tests (fast):
+- [Observability](docs/guides/observability.md)
+- [OpenTelemetry](flywheelotel/README.md)
+- [Finding jobs](docs/guides/finding-jobs.md)
+- [Job controls](docs/guides/job-controls.md)
+- [Replaying work](docs/guides/replay.md)
+- [Limits and admission](docs/guides/limits-and-admission.md)
+- [Nodes and queues](docs/guides/nodes-and-queues.md)
+- <a name="one-leader-however-many-schedulers"></a><a name="everything-is-bounded"></a><a name="retention"></a><a name="the-queue-health-heartbeat"></a>[The scheduler and retention](docs/guides/scheduler-and-retention.md)
+- [Operator API](docs/guides/operator-api.md)
+- [Runbook](docs/RUNBOOK.md)
+- [Upgrading](docs/UPGRADING.md)
 
-```bash script
-magex test
-```
+</td>
+</tr>
+</table>
 
-Run all tests with race detector (slower):
-```bash script
-magex test:race
-```
+**[All documentation](docs/README.md)** lists every page by what you are trying to do.
 
-<br/>
+<br>
 
-## ⚡ Benchmarks
+## Contributing
 
-Run the Go benchmarks:
+Issues and pull requests are welcome: start with the [contributing guide](.github/CONTRIBUTING.md),
+[how to work on the repository](docs/DEVELOPING.md) and the [code of conduct](.github/CODE_OF_CONDUCT.md). Report a vulnerability through the
+[security policy](.github/SECURITY.md). AI assistants follow [the same rules as everyone](.github/AGENTS.md).
 
-```bash script
-magex bench
-```
+If flywheel saves you a pager alert, star the repository or
+[sponsor its author](https://github.com/sponsors/mrz1836), also
+[in bitcoin](https://mrz1818.com/?tab=tips&utm_source=github&utm_medium=sponsor-link&utm_campaign=go-flywheel&utm_term=go-flywheel&utm_content=go-flywheel).
 
-**[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** has the runtime's measurements on real PostgreSQL, with the
-environment and the command behind each number. The reports are committed under
-[`docs/benchmarks/`](docs/benchmarks/).
-
-These three size a deployment. Each comes from a 100,000-job run on a developer laptop that also ran the
-database, so treat them as floors:
-
-| | |
-|---|---|
-| **Claim p50 / p99** | 0.96 ms / 1.91 ms, served by an ordered index scan |
-| **Drain throughput** | about 9,500 jobs/s with 4 runners of 8 workers, and no simulated work |
-| **Slot utilization** | 95 % at `Concurrency: 8`, on a workload where 10 % of jobs run 20 times longer |
-
-The last one matters most for real work: a slow job occupies one slot and does not stall the others, so the work
-itself sets the throughput, not the dispatch loop.
-
-A load harness in [`loadtest/`](loadtest/) measures the hot paths. It has its own build tag, so an ordinary
-`go test ./...` leaves it out:
-
-```bash
-export FLYWHEEL_LOADTEST_DATABASE_URL="postgres://localhost:5432/flywheel_test?sslmode=disable"
-go test -tags=loadtest -run='^$' -bench='BenchmarkClaim100k|BenchmarkEnqueue100k' -benchtime=1x ./loadtest/
-```
-
-<br/>
-
-## 🛠️ Code Standards
-Read the project's [code standards](.github/CODE_STANDARDS.md). [`docs/CONVENTIONS.md`](docs/CONVENTIONS.md) has
-the patterns this library holds, such as message prefixes, error names and test layout.
-
-<br/>
-
-## 🤖 AI Usage & Assistant Guidelines
-Read the [AI Usage & Assistant Guidelines](.github/tech-conventions/ai-compliance.md) for details on how AI is used in this project and how to interact with the AI assistants.
-
-<br/>
-
-## 👥 Maintainers
-| [<img src="https://github.com/mrz1836.png" height="50" width="50" alt="MrZ" />](https://github.com/mrz1836) |
-|:-----------------------------------------------------------------------------------------------------------:|
-|                                      [MrZ](https://github.com/mrz1836)                                      |
-
-<br/>
-
-## 🤝 Contributing
-View the [contributing guidelines](.github/CONTRIBUTING.md) and please follow the [code of conduct](.github/CODE_OF_CONDUCT.md).
-
-### How can I help?
-All kinds of contributions are welcome :raised_hands:!
-The most basic way to show your support is to star :star2: the project, or to raise issues :speech_balloon:.
-You can also support this project by [becoming a sponsor on GitHub](https://github.com/sponsors/mrz1836) :clap:
-or by making a [**bitcoin donation**](https://mrz1818.com/?tab=tips&utm_source=github&utm_medium=sponsor-link&utm_campaign=go-flywheel&utm_term=go-flywheel&utm_content=go-flywheel) to ensure this journey continues indefinitely! :rocket:
-
-[![Stars](https://img.shields.io/github/stars/mrz1836/go-flywheel?label=Please%20like%20us&style=social&v=2)](https://github.com/mrz1836/go-flywheel/stargazers)
-
-<br/>
-
-## 📝 License
-
-[![License](https://img.shields.io/github/license/mrz1836/go-flywheel.svg?style=flat&v=1)](LICENSE)
+<sub>[MIT licensed](LICENSE). Made by [MrZ](https://github.com/mrz1836). The Go gopher on the social card was designed by
+[Renee French](https://reneefrench.blogspot.com/) and is used under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The lettering in the pictures is Inter and JetBrains Mono,
+under the [SIL Open Font License](internal/brand/OFL.txt).</sub>

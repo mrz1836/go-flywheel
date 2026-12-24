@@ -65,7 +65,7 @@ func newRootCmd() *cobra.Command {
 	var configPath string
 	root := &cobra.Command{
 		Use:           "flywheel",
-		Short:         "Durable local job runtime: a cron replacement and queue operator CLI",
+		Short:         "Durable background jobs for Go, in the database you already run",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		// Attach, below, runs it before its own hook.
