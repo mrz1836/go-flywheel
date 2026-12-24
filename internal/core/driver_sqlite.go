@@ -60,10 +60,14 @@ func NewSQLiteDriver(db Executor) (Driver, error) {
 //
 // The claim and the sweep each begin a transaction on db, so db must be able to
 // begin one: a pool, not a transaction. One that cannot is refused with a
-// *ValidationError naming DB.
+// *ValidationError naming DB, and so is a PostgreSQL executor.
 func NewSQLiteDriverWithOptions(db Executor, opts SQLiteOpts) (Driver, error) {
 	if db == nil {
 		return nil, newValidationError("DB", "is nil")
+	}
+	// Only one that says so: an adapter without a Dialect may well be SQLite.
+	if p, ok := db.(DialectProvider); ok && p.Dialect() == DialectPostgres {
+		return nil, newValidationError("DB", "is a PostgreSQL executor: use NewPostgresDriver")
 	}
 	db = withSQLiteTimes(db)
 	if err := requireBeginner("DB", db); err != nil {

@@ -138,3 +138,21 @@ func TestNewSQLiteDriverReturnsTheFailedCheck(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, d)
 }
+
+// postgresExecutor reports the PostgreSQL dialect, as an executor over a
+// PostgreSQL pool does.
+type postgresExecutor struct{ Executor }
+
+func (postgresExecutor) Dialect() Dialect { return DialectPostgres }
+
+// TestNewSQLiteDriverRefusesAPostgresExecutor proves a PostgreSQL executor is
+// refused for what it is, not for a pragma it has none of.
+func TestNewSQLiteDriverRefusesAPostgresExecutor(t *testing.T) {
+	t.Parallel()
+	_, err := NewSQLiteDriver(postgresExecutor{newDB(t)})
+	var ve *ValidationError
+	require.ErrorAs(t, err, &ve)
+	assert.Equal(t, "DB", ve.Field)
+	assert.Contains(t, err.Error(), "NewPostgresDriver")
+	assert.NotErrorIs(t, err, ErrSQLitePragma)
+}
