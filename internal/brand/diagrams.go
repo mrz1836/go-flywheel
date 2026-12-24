@@ -62,12 +62,12 @@ func howItWorks(t Theme) string {
 	return c.String()
 }
 
-// crashRecovery is a timeline: a worker's process dies, the job's lease runs
-// out, and another worker finishes the job.
+// crashRecovery is a timeline: a worker's process dies, the scheduler requeues
+// the job once its lease has run out, and another worker finishes it.
 func crashRecovery(t Theme) string {
 	c := newCanvas(1000, 300, "How a crashed job is recovered",
-		"Worker A runs a job and its process dies. The lease it held expires, the job returns to the queue, "+
-			"and worker B finishes it on the second attempt.")
+		"Worker A runs a job and its process dies. The lease it held expires, the scheduler returns the job to "+
+			"the queue, and worker B finishes it on the second attempt.")
 	const (
 		laneA, laneB = 84, 204
 		bar          = 48
@@ -91,7 +91,8 @@ func crashRecovery(t Theme) string {
 	c.addf(`<path d="M448 %[1]dH660V%[2]d" fill="none" stroke="%[3]s" stroke-width="3" stroke-dasharray="1 9" stroke-linecap="round" stroke-linejoin="round"/>`,
 		laneA, laneB-bar/2-14, t.Muted)
 	c.addf(`<path d="M652 %dl8 9l8-9" fill="none" stroke="%s" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>`, laneB-bar/2-17, t.Muted)
-	c.text(680, laneA+7+40, 19, regular, t.Muted, start, "its lease runs out")
+	c.text(680, laneA+40, 19, regular, t.Muted, start, "its lease runs out, and the")
+	c.text(680, laneA+64, 19, regular, t.Muted, start, "scheduler requeues the job")
 	c.addf(`</g><g class="b">`)
 	c.rect(640, laneB-bar/2, 330, bar, 10, t.Good, "")
 	c.addf(`</g><g class="bt">`)
