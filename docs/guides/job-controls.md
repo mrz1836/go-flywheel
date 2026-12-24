@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Job controls
 
 The controls an operator runs on jobs: changing one job by its id, changing every job a filter matches, and the
@@ -283,4 +288,4 @@ deploying, because every control writes it.
 
 ---
 
-[All documentation](../README.md) · Related: [Replaying work](replay.md), [Batches and barriers](batches-and-barriers.md), [Operator API](operator-api.md)
+**Next: [Replaying work](replay.md)** · [All documentation](../README.md) · Related: [Replaying work](replay.md), [Batches and barriers](batches-and-barriers.md), [Operator API](operator-api.md)

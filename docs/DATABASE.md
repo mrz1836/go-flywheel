@@ -1,3 +1,8 @@
+<a href="../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../.github/IMAGES/logo-dark.svg">
+  <img src="../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Database layers
 
 go-flywheel runs every statement on the executor its caller passes: a small interface over a pgx pool or
@@ -45,6 +50,24 @@ transaction, a `database/sql` pool or transaction, the one under an ORM included
 - [How the schema ships](#how-the-schema-ships)
 
 ## Enqueueing in your transaction
+
+The job is written by your transaction, so no runner can see it until you commit, and a rollback leaves no trace of
+it:
+
+```mermaid
+sequenceDiagram
+    participant App as Your code
+    participant DB as Database
+    participant R as Runner
+    App->>DB: BEGIN
+    App->>DB: INSERT your order
+    App->>DB: flywheel.Insert, on the same transaction
+    R->>DB: anything to claim?
+    DB-->>R: nothing yet
+    App->>DB: COMMIT
+    R->>DB: anything to claim?
+    DB-->>R: the job
+```
 
 | Your transaction | Single insert | Bulk (`InsertMany`) | Seeded run (`SeedRun`) | Adapter |
 |---|---|---|---|---|

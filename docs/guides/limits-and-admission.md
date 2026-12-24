@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Limits and admission
 
 How to keep a runner from claiming work a downstream dependency cannot take yet, and how to change a limit
@@ -166,4 +171,4 @@ Overrides outlive the incident that set them until someone clears them, so check
 
 ---
 
-[All documentation](../README.md) · Related: [Workers and concurrency](workers-and-concurrency.md), [Nodes and queues](nodes-and-queues.md), [Batches and barriers](batches-and-barriers.md)
+**Next: [Nodes and queues](nodes-and-queues.md)** · [All documentation](../README.md) · Related: [Workers and concurrency](workers-and-concurrency.md), [Nodes and queues](nodes-and-queues.md), [Batches and barriers](batches-and-barriers.md)

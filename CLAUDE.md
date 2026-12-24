@@ -39,7 +39,9 @@ a sync replaces an edit made here. What is specific to this project goes in `doc
 | An example program | The Examples list in `docs/README.md`, and the count in both READMEs |
 | A logo, diagram or icon | `internal/brand`, which draws `.github/IMAGES/`: see [Brand](docs/CONVENTIONS.md#brand) |
 | A README figure, or the benchmark behind it | Both: `readme_test.go` compares them |
+| A job state, or how a lease, barrier, election or transaction works | The Mermaid diagram on its page, which no test checks |
 | A new, renamed or deleted page | `docs/README.md`; for a guide, also the guide list in `README.md` |
+| The order of the guides | The list in `README.md`, and each guide's "Next" link, which follow the same order |
 
 Regenerate the operator API's document, then read the diff:
 
@@ -47,11 +49,14 @@ Regenerate the operator API's document, then read the diff:
 FLYWHEEL_UPDATE_GOLDEN=1 go test -run TestOpenAPIDocumentIsCurrent ./opsapi/
 ```
 
+Every page opens with the logo, linked to `README.md`: copy the header of a page in the same folder. A page a tool
+writes is listed in `generatedPages` in `docs_index_test.go` instead.
+
 ## Checking the docs
 
 ```bash
 COHESION_SKIP_LINT=1 ./scripts/cohesion-check.sh             # links and anchors, voice, hygiene, godoc, examples
-go test -run 'Docs|Readme|Snippets' .                        # index, guide table, quick start, marked Go blocks
+go test -run 'Docs|Readme|Snippets|Guides|Pages' .           # index, guide order, headers, quick start, marked Go blocks
 go test -run 'SchemaGuide' ./internal/core/                  # table and index counts in the schema guide
 go test -run 'TestDocumentedConfigsLoad' ./cmd/flywheel/     # yaml blocks in the docs
 ```

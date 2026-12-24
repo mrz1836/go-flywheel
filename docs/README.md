@@ -1,10 +1,36 @@
+<a href="../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../.github/IMAGES/logo-dark.svg">
+  <img src="../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Documentation
 
 **Durable background jobs for Go, in the database you already run.**
 
-Every page of go-flywheel's documentation, grouped by what you are trying to do. New here? Read the
-[quick start](../README.md#quick-start), then [Schema setup](guides/schema-setup.md), then
-[The exactly-once contract](CONTRACT.md).
+Every page, grouped by what you are trying to do. New here? Read these three first:
+
+<table>
+<tr>
+<td width="33%" valign="top">
+
+**1. [Quick start](../README.md#quick-start)**<br>
+A complete program that runs a job.
+
+</td>
+<td width="33%" valign="top">
+
+**2. [Schema setup](guides/schema-setup.md)**<br>
+How the tables get into your database.
+
+</td>
+<td width="33%" valign="top">
+
+**3. [The exactly-once contract](CONTRACT.md)**<br>
+What is guaranteed, and what is yours to handle.
+
+</td>
+</tr>
+</table>
 
 <br>
 

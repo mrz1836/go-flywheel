@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # The local daemon
 
 How to run your scripts, build tasks and HTTP calls as durable scheduled jobs from a config file, with no Go of
@@ -88,4 +93,4 @@ the shell one.
 
 ---
 
-[All documentation](../README.md) · Related: [Periodic jobs](periodic-jobs.md), [Schema setup](schema-setup.md)
+**Next: [Enqueueing](enqueueing.md)** · [All documentation](../README.md) · Related: [Periodic jobs](periodic-jobs.md), [Schema setup](schema-setup.md)

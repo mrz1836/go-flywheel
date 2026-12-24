@@ -1,3 +1,8 @@
+<a href="../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../.github/IMAGES/logo-dark.svg">
+  <img src="../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # flywheelotel
 
 OpenTelemetry for [go-flywheel](../README.md): one trace from the request that enqueued a job into its

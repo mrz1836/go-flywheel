@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Workers and concurrency
 
 How to register a worker, how a runner fills its slots, how it backs off when the database or a job fails, which
@@ -112,6 +117,30 @@ out, then choose the ceiling and `MaxAttempts` so their ladder covers it.
 
 ## What an error does to a job
 
+A job moves between these states. A runner claims it from `available`, `retryable` or `scheduled` once it is due:
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> available: Insert
+    available --> running: claimed
+    running --> succeeded: the worker returns
+    running --> retryable: an error, attempts left
+    retryable --> running: claimed after a backoff
+    running --> scheduled: Snooze
+    scheduled --> running: claimed when due
+    running --> available: its process died
+    running --> discarded: no attempts left, or a permanent error
+    running --> cancelled: Cancel
+    succeeded --> [*]
+    discarded --> [*]
+    cancelled --> [*]
+```
+
+Operators move jobs too: a waiting job can be paused, which holds it until it is resumed as `available`, and any
+unfinished job can be cancelled ([Job controls](job-controls.md)). A job enqueued for a later time is `available`
+with a due time in the future, not `scheduled`.
+
 **An error is retried unless its class says otherwise.** Every failed attempt is recorded with an error class:
 
 | Class | When | What happens |
@@ -204,4 +233,4 @@ deployment tolerates.
 
 ---
 
-[All documentation](../README.md) · Related: [Leases and cancellation](leases-and-cancellation.md), [Limits and admission](limits-and-admission.md), [Deploys and job kinds](deploys-and-kinds.md)
+**Next: [Deploys and job kinds](deploys-and-kinds.md)** · [All documentation](../README.md) · Related: [Leases and cancellation](leases-and-cancellation.md), [Limits and admission](limits-and-admission.md), [Deploys and job kinds](deploys-and-kinds.md)

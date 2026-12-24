@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # The scheduler and retention
 
 What the scheduler does in the background, how several schedulers elect one leader, how its work is bounded, how
@@ -63,6 +68,24 @@ activity until that has succeeded ([Time](../DATABASE.md#time)).
 <br>
 
 ## One leader, however many schedulers
+
+```mermaid
+sequenceDiagram
+    participant A as Scheduler A
+    participant DB as Database
+    participant B as Scheduler B
+    A->>DB: take the lease
+    Note over A: leads, and does the maintenance
+    B->>DB: take the lease?
+    DB-->>B: held by A, so stand by
+    loop while A lives
+        A->>DB: renew the lease
+    end
+    Note over A: the process dies
+    Note over DB: the lease expires
+    B->>DB: take the lease
+    Note over B: leads
+```
 
 Run a scheduler on every node if you like: two replicas, a rolling deploy's overlap, or a fleet whose
 floor is two. Schedulers on one database elect a leader through a lease in `job_leaders`, timed by the
@@ -308,4 +331,4 @@ matters wherever it runs.
 
 ---
 
-[All documentation](../README.md) · Related: [Periodic jobs](periodic-jobs.md), [Schema setup](schema-setup.md), [Observability](observability.md)
+**Next: [Operator API](operator-api.md)** · [All documentation](../README.md) · Related: [Periodic jobs](periodic-jobs.md), [Schema setup](schema-setup.md), [Observability](observability.md)

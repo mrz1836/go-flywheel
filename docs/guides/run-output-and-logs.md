@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Run output, progress, and logs
 
 What each attempt leaves behind: the output and error on its `job_runs` row, the progress it reports while it
@@ -232,4 +237,4 @@ to start, with `ErrSchemaOutdated`, until `job_run_logs` exists.
 
 ---
 
-[All documentation](../README.md) · Related: [Observability](observability.md), [Finding jobs](finding-jobs.md), [Leases and cancellation](leases-and-cancellation.md)
+**Next: [Batches and barriers](batches-and-barriers.md)** · [All documentation](../README.md) · Related: [Observability](observability.md), [Finding jobs](finding-jobs.md), [Leases and cancellation](leases-and-cancellation.md)

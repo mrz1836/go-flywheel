@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Leases and cancellation
 
 How a running job's lease is held and renewed, what happens when a process dies or loses its claim, and what
@@ -22,6 +27,23 @@ crashes on their own, set `DriverOpts.MaxCrashes`: the sweep then also discards 
 crash, counted over the job's life, however many attempts it has left. The sweep reports each job it reclaimed
 in `SweepEvent.Jobs`, the slog observer logs each crashed attempt as it logs any failed one, and
 `MetricsObserver` counts the jobs each pass discarded in `flywheel_sweep_discarded_total`.
+
+```mermaid
+sequenceDiagram
+    participant A as Worker A
+    participant DB as Database
+    participant S as Scheduler
+    participant B as Worker B
+    A->>DB: claim the job, with a lease
+    loop heartbeat, while A runs
+        A->>DB: renew the lease
+    end
+    Note over A: the process dies
+    Note over DB: the lease expires, then the grace passes
+    S->>DB: sweep, and return the job to the queue
+    B->>DB: claim the job, with a new lease
+    B->>DB: finish it
+```
 
 **A crashed job is recovered after its lease, a grace, and the next sweep.** `LeaseDuration` is 30 seconds by
 default. The sweep reclaims a job only once its lease has been expired for longer than
@@ -178,4 +200,4 @@ the sweep reclaims only running jobs, so nothing will finish that run. The
 
 ---
 
-[All documentation](../README.md) · Related: [Workers and concurrency](workers-and-concurrency.md), [Job controls](job-controls.md), [Run output, progress, and logs](run-output-and-logs.md)
+**Next: [Run output, progress, and logs](run-output-and-logs.md)** · [All documentation](../README.md) · Related: [Workers and concurrency](workers-and-concurrency.md), [Job controls](job-controls.md), [Run output, progress, and logs](run-output-and-logs.md)

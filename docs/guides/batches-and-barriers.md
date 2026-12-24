@@ -1,3 +1,8 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
 # Batches and barriers
 
 How to follow, pause, resume and cancel the children of one job, how to run a continuation once they have all
@@ -70,6 +75,17 @@ applies only if the job is still `discarded` when its row is locked. A job that 
 example because someone else retried it first, is left as it is and the call returns `ErrJobStateChanged`, so
 two operators who retry it at the same moment re-run it once. `IfState` permits nothing by itself: a
 terminal job still needs `Force`.
+
+```mermaid
+flowchart LR
+    P[Parent job] -->|FollowUps| C1[Child 1]
+    P -->|FollowUps| C2[Child 2]
+    P -->|FollowUps| C3[Child 3]
+    C1 -->|succeeded| B{Barrier: all finished?}
+    C2 -->|discarded| B
+    C3 -->|succeeded| B
+    B -->|once| F[Continuation]
+```
 
 **The fan-in barrier runs a continuation once a generation completes.** A worker returns `Result.Barrier`
 alongside its children, and the runtime enqueues the continuation once, after the last child reaches
@@ -154,4 +170,4 @@ a priority below that range, and work that may wait one above it.
 
 ---
 
-[All documentation](../README.md) · Related: [Replaying work](replay.md), [Job controls](job-controls.md), [Enqueueing](enqueueing.md)
+**Next: [Periodic jobs](periodic-jobs.md)** · [All documentation](../README.md) · Related: [Replaying work](replay.md), [Job controls](job-controls.md), [Enqueueing](enqueueing.md)
