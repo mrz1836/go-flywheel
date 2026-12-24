@@ -221,9 +221,10 @@ do their captured log lines, so a Scheduler with `RetentionMaxAge` set refuses t
 job frees its key, and an `Insert` with that key afterwards runs the work again. If a key must keep
 refusing duplicates for longer than the window, see [Replaying work](replay.md#retry-or-re-enqueue) for where to hold it.
 
-**Retention drops a waiting barrier.** A parent that declared a `Barrier` has finished, so it is pruned by its own
-finish time even while its children still wait, and its continuation then never runs. Keep the window longer than
-your slowest batch: see [the fan-in barrier](batches-and-barriers.md#batch-progress-controls-and-the-fan-in-barrier).
+**Retention keeps a parent whose barrier waits.** A parent that declared a `Barrier` has finished, but it stays past
+its age while the barrier has not fired and a child is unfinished. `flywheel retention` leaves it out of DUE, though it
+can be the OLDEST. The first pass after the barrier fires removes it. See
+[the fan-in barrier](batches-and-barriers.md#batch-progress-controls-and-the-fan-in-barrier).
 
 **The control history has a window of its own.** Retention keeps a pruned job's `job_audit` entries, so
 the history of who changed what outlives the jobs. Set `AuditRetention` to bound it; zero, the default,

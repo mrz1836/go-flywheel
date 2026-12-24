@@ -141,8 +141,9 @@ default (`DefaultBulkMaxJobs`) and at most 100,000 (`MaxBulkJobs`). A spec bound
 ids is refused with `ErrBulkUnbounded`, a `Query` for `Deleted` jobs with a `*ValidationError`, since no
 bulk action changes a deleted job, and an option its action doesn't read with a `*ValidationError`.
 
-Don't apply a preview that matched nothing. Its `Matched` is 0, which `MaxJobs` reads as the default, and its
-`ResumeAfter` is empty, which `MaxID` reads as no bound.
+**A preview that matched nothing pins an apply that changes nothing.** Its `ResumeAfter` is the nil UUID
+(`00000000-0000-0000-0000-000000000000`), and a `MaxID` of that selects no job. If the preview set `After`, its
+`ResumeAfter` is that `After`: keep `After` on the apply.
 
 **Batches, locks, and concurrent changes.** The apply walks the matches by id, `BatchSize` jobs (500 by
 default, at most 5,000) per transaction. Each batch re-reads its jobs through the filter itself under a row

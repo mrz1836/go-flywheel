@@ -92,10 +92,11 @@ return flywheel.Result{
 }, nil
 ```
 
-**The parent must outlive its children.** The barrier is stored on the parent's row, and the parent has finished
-by the time its children run. If [retention](scheduler-and-retention.md#retention) or a `PurgeJob` removes it before
-the last child ends, the continuation is never enqueued. Keep the retention window longer than your slowest
-batch, retries and pauses included. Children removed early are also missing from what the continuation reads.
+**Retention keeps the parent while its barrier waits.** The barrier is stored on the parent's row, and the parent
+has finished by the time its children run. [Retention](scheduler-and-retention.md#retention) keeps it, whatever its
+age, until its last child finishes; a child left paused keeps it for as long as it stays paused. A `PurgeJob` removes
+it at once, and the continuation is then never enqueued. Children that finished are still pruned by their own age, and
+are then missing from what the continuation reads, so keep the window longer than your slowest batch.
 
 **A parent gets one continuation.** Its unique key names the parent, so a parent retried with `Force` that
 declares its barrier again enqueues no second one while the first continuation's row exists.

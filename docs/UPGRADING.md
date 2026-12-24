@@ -179,6 +179,18 @@ A larger `BatchSize` on a retention, replay or parent-scoped call, `SchedulerCon
 `DriverOpts.SweepBatchSize` now reads as 5,000. A larger one could bind more values than the database accepts,
 which failed the pass.
 
+### Retention keeps a parent whose barrier waits
+
+Retention used to delete a finished parent by its age even while its children ran, and the barrier's continuation was
+then never enqueued. It now keeps the parent until its last child finishes. A child left paused, or never run, keeps
+its parent too: finish or cancel the child, or remove the parent with `PurgeJob`.
+
+### An empty bulk preview pins an apply that does nothing
+
+A dry run that matches nothing now returns the nil UUID (`00000000-0000-0000-0000-000000000000`) as `ResumeAfter`,
+where it was empty, or the spec's `After` when one was set. As `MaxID` the nil UUID selects no job. Code that tests
+`ResumeAfter == ""` for an empty preview should test `Matched == 0`.
+
 ### Wrapping a `Driver`
 
 Give a `Driver` that wraps a built-in one an `Unwrap() flywheel.Driver` method. `CompleteTx` and `NewRunner` use it
