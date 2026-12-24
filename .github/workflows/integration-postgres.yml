@@ -233,7 +233,7 @@ jobs:
           set -euo pipefail
           go test -tags=integration -race -count=1 -timeout=15m -v \
             -run 'TestRestartPostgresComesBack|TestPausePostgresComesBack|TestOutageLongerThanLeaseDoesNotRunJobsTwicePostgres' \
-            . 2>&1 | tee /tmp/crash-outage.log
+            ./internal/apitest 2>&1 | tee /tmp/crash-outage.log
           for name in TestRestartPostgresComesBack TestPausePostgresComesBack TestOutageLongerThanLeaseDoesNotRunJobsTwicePostgres; do
             if grep -qE "^--- PASS: ${name}\b" /tmp/crash-outage.log; then
               echo "  ✅ ${name}"

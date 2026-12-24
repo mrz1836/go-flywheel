@@ -38,7 +38,7 @@ a sync replaces an edit made here. What is specific to this project goes in `doc
 | A feature | The feature list in `README.md` |
 | An example program | The Examples list in `docs/README.md`, and the count in both READMEs |
 | A logo, diagram or icon | `internal/brand`, which draws `.github/IMAGES/`: see [Brand](docs/CONVENTIONS.md#brand) |
-| A README figure, or the benchmark behind it | Both: `readme_test.go` compares them |
+| A README figure, or the benchmark behind it | Both: `internal/docstest/readme_test.go` compares them |
 | A job state, or how a lease, barrier, election or transaction works | The Mermaid diagram on its page, which no test checks |
 | A new, renamed or deleted page | `docs/README.md`; for a guide, also the guide list in `README.md` |
 | The order of the guides | The list in `README.md`, and each guide's "Next" link, which follow the same order |
@@ -50,19 +50,19 @@ FLYWHEEL_UPDATE_GOLDEN=1 go test -run TestOpenAPIDocumentIsCurrent ./opsapi/
 ```
 
 Every page opens with the logo, linked to `README.md`: copy the header of a page in the same folder. A page a tool
-writes is listed in `generatedPages` in `docs_index_test.go` instead.
+writes is listed in `generatedPages` in `internal/docstest/docs_index_test.go` instead.
 
 ## Checking the docs
 
 ```bash
 COHESION_SKIP_LINT=1 ./scripts/cohesion-check.sh             # links and anchors, voice, hygiene, godoc, examples
-go test -run 'Docs|Readme|Snippets|Guides|Pages' .           # index, guide order, headers, quick start, marked Go blocks
+go test ./internal/docstest/                                 # index, guide order, headers, quick start, marked Go blocks
 go test -run 'SchemaGuide' ./internal/core/                  # table and index counts in the schema guide
 go test -run 'TestDocumentedConfigsLoad' ./cmd/flywheel/     # yaml blocks in the docs
 ```
 
 To have a guide's Go block compiled, put `<!-- snippet:NAME -->` on the line before it and the same code
-between `// snippet:NAME` and `// end snippet` in the page's test file, named `guide_some_page_test.go` for
+between `// snippet:NAME` and `// end snippet` in the page's test file, in [`internal/docstest/`](internal/docstest/), named `guide_some_page_test.go` for
 `docs/guides/some-page.md`. `contract_test.go`, `cookbook_test.go`, `database_test.go`, `integrating_test.go`,
 `runbook_test.go` and `upgrading_test.go` do the same for the pages directly under `docs/`. `readme_test.go` does it for the README, whose quick start it also builds and runs. Indent a
 marked block with four spaces.

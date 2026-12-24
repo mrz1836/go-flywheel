@@ -350,7 +350,7 @@ two `go doc` traps, because both look right and neither works:
 COHESION_SKIP_LINT=1 ./scripts/cohesion-check.sh   # skip the slow golangci-lint passes
 ```
 
-**The doc tests.** `go test -run 'Docs|Readme|Snippets' .` holds [the index](README.md) to the pages that
+**The doc tests.** `go test ./internal/docstest/` holds [the index](README.md) to the pages that
 exist, the README's table to the guides, and every marked Go block to code that compiles. A block after a
 `<!-- snippet:NAME -->` line equals the region between `// snippet:NAME` and `// end snippet` in the page's
 test file: `runbook_test.go` for the runbook, `guide_some_page_test.go` for `docs/guides/some-page.md`.
