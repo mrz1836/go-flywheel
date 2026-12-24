@@ -115,6 +115,54 @@ func retentionBarrierSuite(t *testing.T, open dbOpener) {
 		assert.Len(t, jobIDs(t, db, "after.batch"), 1)
 	})
 
+	t.Run("a run of kept parents is read a page at a time", func(t *testing.T) {
+		t.Parallel()
+		const size = 10
+		db := open(t)
+		var all []waitingFamily
+		for range 90 {
+			all = append(all, seedWaitingFamily(t, db, StateAvailable))
+		}
+		slices.SortFunc(all, func(x, y waitingFamily) int { return strings.Compare(x.parent, y.parent) })
+		// One short of a batch goes, then eighty wait, then one more goes.
+		for i, f := range all {
+			if i < size-1 || i == len(all)-1 {
+				mustExec(t, db, `DELETE FROM jobs WHERE id = $1`, f.child)
+			}
+		}
+		log := &boundLog{}
+		session := db.session()
+		hookStatements(t, session, stmtHook{before: func(_ context.Context, query string, args []any) error {
+			log.add(query, args, false)
+			return nil
+		}})
+		// The one batch allowed is ten jobs, wherever they are: pages of nothing
+		// but kept parents neither end the pass nor count against it.
+		n, err := DeleteFinishedJobsWithOptions(ctx, session, cutoff, RetentionOpts{BatchSize: size, MaxBatches: 1})
+		require.NoError(t, err)
+		assert.EqualValues(t, size, n)
+		var reads, short, begins int
+		for _, s := range log.take() {
+			if strings.Contains(s.query, "AS child") {
+				reads++
+				if !strings.Contains(s.query, "LIMIT 10") {
+					short++
+				}
+			}
+			if s.query == "BEGIN" {
+				begins++
+			}
+		}
+		pages := len(all) / size
+		if dialectOf(db) == DialectPostgres {
+			pages++ // the first page is read again, once it turns out to hold parents that wait
+		}
+		assert.Equal(t, pages, reads, "each page of the run is read once")
+		assert.Zero(t, short, "every read is a whole page")
+		assert.Equal(t, reads, begins, "and each in a transaction of its own")
+		assert.Len(t, jobIDs(t, db, "batch"), len(all)-size)
+	})
+
 	t.Run("a purge removes a waiting parent on purpose", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)

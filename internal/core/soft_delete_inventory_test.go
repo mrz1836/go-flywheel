@@ -127,10 +127,13 @@ func softDeleteInventory() map[string]softDeleteHandling {
 		"replay.go activeKeyHeld": {
 			unscoped: "jobs_unique_active_key has no deleted_at condition, so a soft-deleted holder still blocks",
 		},
-		"retention.go readFinishedBatch #1": {
+		"retention.go readFinishedPage #1": {
 			unscoped: "retention reclaims storage: a soft-deleted finished job is pruned too, so its history does not orphan",
 		},
-		"retention.go readFinishedBatch #2": {
+		"retention.go readFinishedPage #2": {
+			unscoped: "it locks the jobs the page chose to delete, soft-deleted ones included",
+		},
+		"retention.go readFinishedPage #3": {
 			unscoped: "it joins the jobs the page already chose, soft-deleted ones included",
 		},
 		"retention.go deleteJobRowsOn": {
