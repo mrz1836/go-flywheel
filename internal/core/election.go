@@ -450,7 +450,9 @@ func (e *elector) startTerm(ctx context.Context, fence int64, start time.Time, c
 	e.mu.Lock()
 	e.term = t
 	e.mu.Unlock()
-	e.logger.WarnContext(ctx, "jobs: scheduler leadership gained",
+	// Info, as the resign is: taking a free lease is how every Scheduler starts,
+	// and how a deploy hands over. A term that ends badly is what warns (end).
+	e.logger.InfoContext(ctx, "jobs: scheduler leadership gained",
 		"fence", fence, "holder", e.holder, "executor_id", e.executorID)
 	t.extend(start.Add(e.lease - e.renew))
 }

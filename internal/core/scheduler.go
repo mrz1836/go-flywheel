@@ -646,10 +646,10 @@ func (a *activity) tick(ctx context.Context, logger *slog.Logger) {
 // activity but the start-up apply's retry runs only while this Scheduler leads,
 // each pass under the lease's fence; one that stands by keeps its activities ticking and skips
 // every pass. Run gives the lease up as it returns, so a standby takes over at
-// its next poll. Each change of leadership is logged at warn, carrying the
-// fence and the holder: "jobs: scheduler leadership gained", "lost to another
-// holder", "stood down at its deadline", "fence check failed"; the resign at
-// info.
+// its next poll. Each change of leadership is logged, carrying the fence and the
+// holder: at info, "jobs: scheduler leadership gained" and "resigned", which a
+// normal start and stop log; at warn, "lost to another holder", "stood down at
+// its deadline" and "fence check failed".
 //
 // Run returns only when ctx is cancelled, and waits for any in-flight pass
 // before returning. That wait is bounded by one batch rather than one backlog —

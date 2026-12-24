@@ -1245,18 +1245,20 @@ applies its declared periodics when it starts. [`CONTRACT.md`](CONTRACT.md) stat
   name = 'scheduler'`.
 
 **What a takeover looks like in the logs.** Each change of leadership is logged by the scheduler it
-concerns, at warn, carrying the fence and the holder:
+concerns, carrying the fence and the holder. Every line is at warn but the two a normal start and stop log:
 
 | Line | Meaning |
 |---|---|
-| `jobs: scheduler leadership gained` | This scheduler took the lease and leads from its next tick. |
+| `jobs: scheduler leadership gained` (info) | This scheduler took the lease and leads from its next tick. |
 | `jobs: scheduler leader stood down at its deadline` | Its renewals failed, or the process paused, for a lease less one renewal interval: it stopped acting before another could take over. |
 | `jobs: scheduler leadership lost to another holder` | A renewal found the lease another scheduler's. |
 | `jobs: scheduler leader fence check failed; standing down` | A pass found the lease another scheduler's: it wrote nothing. |
 | `jobs: scheduler leadership resigned` (info) | Its `Run` returned, and it gave the lease up. |
 | `jobs: scheduler lease renewal failed`, `jobs: scheduler leader election failed` | One renewal or campaign failed, usually the database; the next one retries. |
 
-A stand-down followed by a gain on another process is a takeover working as designed. A stand-down every
+A stand-down followed by a gain on another process is a takeover working as designed. A gain with neither a
+stand-down nor a resign before it follows a leader that died without a word, or is the first on this database: its
+`fence` is then 1. To alert on takeovers, match the gain by its text, whatever its level, and leave out deploys. A stand-down every
 few minutes on a healthy fleet means renewals are slow: check the database's latency, then
 `LeaderRenewInterval`.
 
