@@ -13,6 +13,18 @@ func TestBulkNeverMatchesAJobAboveMaxIDPostgres(t *testing.T) {
 	bulkMaxIDSuite(t, postgresOpener)
 }
 
+// TestBulkPinnedToAnEmptyPreviewChangesNothingPostgres runs the empty-preview
+// suite on PostgreSQL, with text and with uuid ids.
+func TestBulkPinnedToAnEmptyPreviewChangesNothingPostgres(t *testing.T) {
+	t.Parallel()
+	for _, schema := range postgresIDSchemas() {
+		t.Run(schema.name, func(t *testing.T) {
+			t.Parallel()
+			bulkEmptyPreviewSuite(t, schema.open, schema.name == "text ids")
+		})
+	}
+}
+
 // TestBulkResumesWithoutRepeatingAJobPostgres runs the resume suite on
 // PostgreSQL.
 func TestBulkResumesWithoutRepeatingAJobPostgres(t *testing.T) {

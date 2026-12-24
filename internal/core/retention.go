@@ -2,8 +2,10 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -27,8 +29,10 @@ type RetentionOpts struct {
 	// parameter per row, and the extended protocol rejects a statement carrying
 	// more than 65,535 of them outright.
 	BatchSize int
-	// MaxBatches, when positive, caps how many batches one pass runs. Zero runs
-	// until the backlog is exhausted.
+	// MaxBatches, when positive, caps one pass at this many batches of jobs:
+	// MaxBatches times BatchSize deleted. Zero runs until the backlog is
+	// exhausted. A parent kept for its barrier is read and passed, and does not
+	// count.
 	//
 	// It exists so a scheduled prune has a predictable duty cycle: a first pass
 	// against a long-lived database has months of history to remove, and a host
@@ -193,6 +197,9 @@ func (o RetentionOpts) batchSize() int {
 //
 // Deleting a job frees its InsertOpts.UniqueKey: the key collides only with a
 // job whose row exists, so an insert with it afterwards runs the work again.
+//
+// It keeps a finished parent whose Barrier waits on an unfinished child (see
+// DeleteFinishedJobsWithOptions).
 func DeleteFinishedJobs(ctx context.Context, db Executor, olderThan time.Time) (int64, error) {
 	return DeleteFinishedJobsWithOptions(ctx, db, olderThan, RetentionOpts{})
 }
@@ -205,6 +212,19 @@ func DeleteFinishedJobs(ctx context.Context, db Executor, olderThan time.Time) (
 // storage, so its statements reach past the soft-delete scope: soft-deleted
 // terminal jobs are selected and purged too, so their audit rows do not
 // orphan.
+//
+// # A parent whose barrier waits is kept
+//
+// A finished job that declared a Barrier stays, whatever its age and whichever
+// rule decides it, while the barrier has not fired and at least one of its
+// children is unfinished: the last child to finish reads the barrier off the
+// parent's row, so deleting the parent first would lose the continuation. Once
+// the barrier fires, the next pass deletes the parent if it is past its age. A
+// barrier with no unfinished child left holds nothing. A soft-deleted child does
+// not count, as the barrier itself does not count it, and a soft-deleted parent
+// is kept as any other is, so a RestoreJob still finds it. A child nobody
+// finishes, one left paused say, keeps its parent for as long as it stays so;
+// PurgeJob removes such a parent on purpose.
 //
 // # Delete order is contractual
 //
@@ -281,13 +301,25 @@ func DeleteFinishedJobsWithOptions(
 		}
 		now = at.In(olderThan.Location())
 	}
+	noBarrierWaits, err := retentionBarrierSQL(ctx, db)
+	if err != nil {
+		return 0, fmt.Errorf("flywheel: delete finished jobs: %w", err)
+	}
 	cutoff := retentionCutoff(now, olderThan, opts.Rules, capAt)
 	batchSize := opts.batchSize()
+	// MaxBatches is a budget of jobs, not a count of transactions: a page that
+	// holds parents whose barrier waits deletes fewer than a batch, or none, and
+	// spends only what it deletes.
+	room := math.MaxInt
+	if opts.MaxBatches > 0 && opts.MaxBatches <= math.MaxInt/batchSize {
+		room = opts.MaxBatches * batchSize
+	}
 	var (
 		deleted int64
 		cursor  string
+		waiting bool // whether the last page held a parent whose barrier waits
 	)
-	for batch := 0; opts.MaxBatches <= 0 || batch < opts.MaxBatches; batch++ {
+	for room > 0 {
 		// Cancellation is checked between batches only. Interrupting a batch
 		// mid-transaction would roll it back and lose work already done, and a
 		// batch is bounded by construction, so the wait is bounded too.
@@ -296,38 +328,111 @@ func DeleteFinishedJobsWithOptions(
 				"flywheel: delete finished jobs cancelled after %d deleted: %w", deleted, err,
 			)
 		}
-		n, last, err := deleteFinishedBatch(ctx, db, cutoff, cursor, batchSize)
-		deleted += n
+		b, err := deleteFinishedBatch(ctx, db, cutoff, noBarrierWaits, cursor, batchSize, room, waiting)
 		if err != nil {
 			return deleted, err
 		}
-		if last == "" {
-			// The batch selected nothing: the backlog is exhausted.
+		deleted += b.deleted
+		if b.last == "" {
+			// The page was empty: the backlog is exhausted.
 			return deleted, nil
 		}
-		cursor = last
+		room -= b.taken
+		cursor, waiting = b.last, b.waiting
 	}
 	return deleted, nil
 }
 
-// deleteFinishedBatch removes one bounded batch inside a single transaction,
-// reporting how many jobs it deleted and the last id it saw — the cursor for the
-// next batch. cutoff writes the finalized_at predicate retentionCutoff built.
+// parentIDTypeSQL reads whether jobs.parent_job_id is uuid, or a domain that
+// comes down to it, on PostgreSQL.
+const parentIDTypeSQL = `WITH RECURSIVE types AS (` +
+	`SELECT t.oid, t.typbasetype FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid ` +
+	`WHERE a.attrelid = 'jobs'::regclass AND a.attname = 'parent_job_id' ` +
+	`UNION ALL SELECT t.oid, t.typbasetype FROM types JOIN pg_type t ON t.oid = types.typbasetype) ` +
+	`SELECT oid = 'uuid'::regtype FROM types WHERE typbasetype = 0`
+
+// retentionBarrierSQL returns the predicate that keeps from retention a finished
+// parent whose barrier waits on a child still to finish: true for every other
+// job. The barrier is stored on the parent's row, which the last child's
+// finish reads to enqueue the continuation, so deleting the parent first would
+// lose it without a word. RetentionStatus counts through it too.
+//
+// A barrier with no unfinished child holds nothing: nothing is left to fire it.
+// The children counted are the ones the barrier's own check counts
+// (barrierSiblingsSQL), so the two agree on when it is done, and a parent whose
+// barrier fired reads as having none.
+//
+// The barrier is tested first, so a job that declared none costs no lookup, and
+// the lookup is a probe of jobs_parent_state. It is a scalar subquery rather
+// than an EXISTS because PostgreSQL may run a correlated EXISTS under an OR as a
+// hash of every unfinished job in the table.
+//
+// It reads the type of parent_job_id once, on PostgreSQL: a host may declare it
+// apart from id, one uuid and one text, which have no = between them, and
+// casting the id keeps the index usable. Either may be a domain, over another
+// domain even, so it is the type at the bottom that decides.
+func retentionBarrierSQL(ctx context.Context, db Executor) (func(a *sqlArgs) string, error) {
+	id := "jobs.id"
+	if dialectOf(db) == DialectPostgres {
+		var isUUID bool
+		if err := db.QueryRow(ctx, parentIDTypeSQL).Scan(&isUUID); err != nil {
+			return nil, fmt.Errorf("read the type of parent_job_id: %w", err)
+		}
+		id += "::text"
+		if isUUID {
+			id = "jobs.id::uuid"
+		}
+	}
+	return func(a *sqlArgs) string {
+		return `(barrier_kind IS NULL OR (SELECT 1 FROM jobs AS child WHERE child.parent_job_id = ` + id +
+			` AND child.state NOT IN ` + a.bindList(terminalStateStrings()) + ` AND child.deleted_at IS NULL LIMIT 1) IS NULL)`
+	}, nil
+}
+
+// finishedBatch is what one retention transaction did.
+type finishedBatch struct {
+	// deleted is how many jobs its delete removed, and taken how many it chose:
+	// a delete can affect fewer rows than the runs delete did.
+	deleted int64
+	taken   int
+	// last is the last id the page held, kept parents included: the cursor for
+	// the next page. Empty means the page was, which is how the caller detects
+	// exhaustion; a page that took nothing is not the end.
+	last string
+	// waiting is whether the page held a parent whose barrier waits.
+	waiting bool
+}
+
+// errParentWaits rolls back a retention transaction whose read locked a parent
+// it is to keep, so the page is read again without locking it.
+var errParentWaits = errors.New("a parent's barrier waits")
+
+// deleteFinishedBatch reads one page of size finished jobs past cursor and
+// deletes the ones no barrier holds, at most room of them, inside a single
+// transaction. cutoff writes the finalized_at predicate retentionCutoff built,
+// and noBarrierWaits the one retentionBarrierSQL did.
+//
+// One page a transaction is what bounds it however many parents are kept: a run
+// of them is passed a page at a time, each its own short transaction.
+//
+// A kept parent must not stay locked while the batch deletes, or its last child
+// could not finish meanwhile. Reading around it costs PostgreSQL a second visit
+// to every row, which a table without barriers should not pay, so a page is
+// first read and locked in one scan. If it held a parent that waits, that
+// transaction rolls back with nothing done and the page is read again the other
+// way; waiting says the page before held one, so this one starts there.
 //
 // The transaction is one inTx begins on db, so a SQLite DSN's _txlock=immediate
 // takes the write lock at its BEGIN, or a savepoint when db is a transaction
 // already. Its statements run on the executor.
 //
-// On PostgreSQL the read locks the jobs it returns until the batch commits, so a
+// On PostgreSQL the read locks the jobs it takes until the batch commits, so a
 // forced retry or replay can't put one back to work between the read and the
-// deletes, which go by id alone. PostgreSQL checks the predicate again on a row
-// that changed before it was locked, and leaves it out if it no longer matches.
-// A job another transaction holds is passed over rather than waited for, and a
-// later pass takes it if it is still due. SQLite has one writer at a time.
-//
-// An empty last id means the batch selected no rows, which is how the caller
-// detects exhaustion. It is distinct from a zero count: a batch can select rows
-// whose jobs delete affects fewer rows than the runs delete did.
+// deletes, which go by id alone. PostgreSQL checks the age and the state again on
+// a row that changed before it was locked, and leaves it out if it no longer
+// matches. A job another transaction holds is passed over rather than waited
+// for, and a later pass takes it if it is still due. SQLite has one writer at a
+// time.
 //
 // The cursor predicate is added only once there is a cursor, rather than seeded
 // with an empty string that every id sorts after. An empty string is a valid
@@ -336,45 +441,104 @@ func DeleteFinishedJobsWithOptions(
 // create it as text, so a sentinel comparison would work everywhere the library
 // tests itself and fail on a schema it never builds.
 func deleteFinishedBatch(
-	ctx context.Context, db Executor, cutoff func(a *sqlArgs) string, cursor string, limit int,
-) (int64, string, error) {
-	var (
-		deleted int64
-		last    string
-	)
-	err := inTx(ctx, db, func(ex Executor) error {
-		// Every terminal job, soft-deleted ones included: retention reclaims
-		// storage.
-		var a sqlArgs
-		query := `SELECT id FROM jobs WHERE state IN ` + a.bindList(terminalStateStrings()) +
-			` AND finalized_at IS NOT NULL AND ` + cutoff(&a)
-		if cursor != "" {
-			query += ` AND id > ` + a.bind(cursor)
+	ctx context.Context, db Executor, cutoff, noBarrierWaits func(a *sqlArgs) string, cursor string, size, room int, waiting bool,
+) (finishedBatch, error) {
+	var out finishedBatch
+	apart := waiting || dialectOf(db) != DialectPostgres
+	run := func(ex Executor) error {
+		limit := size
+		if !apart {
+			// Every row this read returns is locked, so it reads no more than the
+			// batch may take: a waiting parent past that would hold up its last child.
+			limit = min(size, room)
 		}
-		query += ` ORDER BY id LIMIT ` + strconv.Itoa(limit)
-		if dialectOf(ex) == DialectPostgres {
-			query += ` FOR UPDATE SKIP LOCKED`
-		}
-		ids, err := queryStrings(ctx, ex, query, a.vals...)
+		page, err := readFinishedPage(ctx, ex, cutoff, noBarrierWaits, cursor, limit, apart)
 		if err != nil {
 			return fmt.Errorf("flywheel: find finished jobs: %w", err)
 		}
-		if len(ids) == 0 {
+		out = finishedBatch{}
+		var ids []string
+		for _, j := range page {
+			if len(ids) == room {
+				break
+			}
+			if !j.take && !apart {
+				return errParentWaits
+			}
+			out.waiting = out.waiting || j.waits
+			if j.take {
+				ids = append(ids, j.id)
+			}
+			out.last = j.id
+		}
+		out.taken = len(ids)
+		if out.taken == 0 {
 			return nil
 		}
-		n, err := deleteJobRowsOn(ctx, ex, ids)
-		if err != nil {
-			return err
-		}
-		deleted = n
-		// The ids came ordered by id, so the last is the batch's high-water mark.
-		last = ids[len(ids)-1]
-		return nil
-	})
-	if err != nil {
-		return 0, "", fmt.Errorf("flywheel: delete finished jobs: %w", err)
+		out.deleted, err = deleteJobRowsOn(ctx, ex, ids)
+		return err
 	}
-	return deleted, last, nil
+	err := inTx(ctx, db, run)
+	if errors.Is(err, errParentWaits) {
+		apart = true
+		err = inTx(ctx, db, run)
+	}
+	if err != nil {
+		return finishedBatch{}, fmt.Errorf("flywheel: delete finished jobs: %w", err)
+	}
+	return out, nil
+}
+
+// finishedPageJob is one job of a retention page. The batch takes it unless its
+// barrier waits or another transaction holds it; which of the two is read only
+// where the rows were not locked as they were read.
+type finishedPageJob struct {
+	id          string
+	take, waits bool
+}
+
+// readFinishedPage reads the next size finished jobs past their age and cursor,
+// in id order, soft-deleted ones included, since retention reclaims storage.
+//
+// The page is cut by age alone, and only its own rows are tested for a waiting
+// barrier, so a read costs the same however many parents wait. SQLite cuts it
+// from jobs_finished without reading a job, which testing the barrier there
+// would undo. PostgreSQL locks the rows it reads as it reads them, the parents
+// that wait included, or with apart set only the rows the batch takes, in a
+// second visit.
+func readFinishedPage(
+	ctx context.Context, ex Executor, cutoff, noBarrierWaits func(a *sqlArgs) string, cursor string, size int, apart bool,
+) ([]finishedPageJob, error) {
+	var a sqlArgs
+	due := func() string {
+		return `state IN ` + a.bindList(terminalStateStrings()) + ` AND finalized_at IS NOT NULL AND ` + cutoff(&a)
+	}
+	cut := func() string {
+		where := due()
+		if cursor != "" {
+			where += ` AND id > ` + a.bind(cursor)
+		}
+		return ` FROM jobs WHERE ` + where + ` ORDER BY id LIMIT ` + strconv.Itoa(size)
+	}
+	// Values are bound in the order the text names them, which is how SQLite
+	// numbers $n.
+	var query string
+	switch {
+	case !apart:
+		// A row it returns and does not take is a parent that waits: a row another
+		// transaction holds is not returned.
+		query = `SELECT id, ` + noBarrierWaits(&a) + `, false` + cut()
+		query += ` FOR UPDATE SKIP LOCKED`
+	case dialectOf(ex) == DialectPostgres:
+		query = `WITH page AS MATERIALIZED (SELECT id, ` + noBarrierWaits(&a) + ` AS free` + cut()
+		query += `), taken AS MATERIALIZED (SELECT jobs.id FROM page JOIN jobs ON jobs.id = page.id WHERE page.free AND ` +
+			due() + ` FOR UPDATE OF jobs SKIP LOCKED) ` +
+			`SELECT page.id, taken.id IS NOT NULL, NOT page.free FROM page LEFT JOIN taken ON taken.id = page.id ORDER BY page.id`
+	default:
+		query = `SELECT id, free, NOT free FROM (SELECT page.id, ` + noBarrierWaits(&a) + ` AS free FROM (SELECT id` + cut()
+		query += `) AS page JOIN jobs ON jobs.id = page.id) AS tested ORDER BY id`
+	}
+	return queryAll(ctx, ex, func(j *finishedPageJob) []any { return []any{&j.id, &j.take, &j.waits} }, query, a.vals...)
 }
 
 // deleteJobRowsOn hard-deletes the jobs in ids with their runs, on ex, in the

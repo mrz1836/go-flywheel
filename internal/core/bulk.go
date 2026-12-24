@@ -107,7 +107,8 @@ type BulkSpec struct {
 	After string
 	// MaxID selects only jobs whose id sorts at or below it (UUIDv7 ids are
 	// insert order), so a job inserted after it is never matched; empty means no
-	// bound.
+	// bound, and the nil UUID, which a dry run that matched nothing returns,
+	// selects no job.
 	MaxID string
 	// OperationID is recorded in every audit entry's details, as operation_id.
 	OperationID string
@@ -155,9 +156,17 @@ type BulkResult struct {
 	// ResumeAfter is the last job id this run passed: pass it as After to
 	// continue an interrupted run. For a dry run it is the newest id it matched,
 	// the MaxJobs-th when capped, which pins a later apply's MaxID to what the
-	// preview saw.
+	// preview saw. For one that ran to its end and matched nothing it is the
+	// spec's After, or without one the nil UUID, and an apply pinned to either
+	// changes nothing.
 	ResumeAfter string `json:"resume_after,omitempty"`
 }
+
+// matchesNoID is the MaxID a dry run that matched nothing hands back: the nil
+// UUID, which reads as an id on a uuid column and a text one alike. A selection
+// under it is empty by name rather than by order (selectionConds), since a host's
+// own text ids may sort below it.
+const matchesNoID = "00000000-0000-0000-0000-000000000000"
 
 // defaultBulkBatchSize is a batch when BulkSpec.BatchSize is not positive.
 const defaultBulkBatchSize = 500
@@ -192,7 +201,8 @@ const defaultBulkBatchSize = 500
 // there with ErrBulkTooLarge and keeps the batches it committed. So with MaxJobs
 // at a preview's Matched and MaxID at its ResumeAfter, an apply acts on at most
 // the jobs the preview saw, and refuses a selection that grew since, changing
-// nothing.
+// nothing. A preview that saw none pins the same way: its Matched, 0, reads as
+// the default MaxJobs, but its ResumeAfter selects no job.
 //
 // # Batches
 //
@@ -415,10 +425,20 @@ func (r *bulkRun) walk(ctx context.Context, db, ex Executor) (BulkResult, error)
 	return r.snapshot(), nil
 }
 
-// snapshot is the result so far.
+// snapshot is the result so far. A dry run that has matched nothing resumes
+// after its own After. One that walked the whole selection to find that, with no
+// After, hands back matchesNoID rather than an empty ResumeAfter, which an apply
+// pinned to it would read as no ceiling; one cut short has not found the
+// selection empty, and where it resumes is where it began.
 func (r *bulkRun) snapshot() BulkResult {
 	res := r.result
 	res.ResumeAfter = r.cursor
+	if r.spec.DryRun && r.passed == 0 {
+		res.ResumeAfter = r.spec.After
+		if res.ResumeAfter == "" && res.Done {
+			res.ResumeAfter = matchesNoID
+		}
+	}
 	return res
 }
 
@@ -549,7 +569,8 @@ func (r *bulkRun) probe(ctx context.Context, ex Executor) (bool, error) {
 // selectionConds writes the conditions that narrow a statement on jobs to the
 // jobs the spec selects, binding each value on a: the query's filter, through
 // QueryJobs' own code (jobFilterConds), or the given chunk of IDs; then past
-// After and at or below MaxID, each a bound value. Every statement the run
+// After and at or below MaxID, each a bound value, or none at all under
+// matchesNoID. Every statement the run
 // issues selects through it, and adds the soft-delete scope itself.
 func (r *bulkRun) selectionConds(a *sqlArgs, chunk []string) []string {
 	var conds []string
@@ -561,7 +582,11 @@ func (r *bulkRun) selectionConds(a *sqlArgs, chunk []string) []string {
 	if r.spec.After != "" {
 		conds = append(conds, "jobs.id > "+a.bind(r.spec.After))
 	}
-	if r.spec.MaxID != "" {
+	switch r.spec.MaxID {
+	case "":
+	case matchesNoID:
+		conds = append(conds, "1 = 0")
+	default:
 		conds = append(conds, "jobs.id <= "+a.bind(r.spec.MaxID))
 	}
 	return conds
