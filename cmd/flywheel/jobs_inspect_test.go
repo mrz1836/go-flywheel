@@ -3,12 +3,16 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// inspectField matches a field's label in jobs inspect's text, up to its value.
+var inspectField = regexp.MustCompile(`^  [a-z ]+: +`)
 
 // TestCLIJobsInspectShowsTheFullDetailWithArgsBounded proves `jobs inspect`
 // shows a job in full, with its args left out past --max-args-bytes and shown
@@ -41,7 +45,15 @@ func TestCLIJobsInspectShowsTheFullDetailWithArgsBounded(t *testing.T) {
 	assert.Contains(t, out, "report:eu", "the unique active key")
 	assert.Contains(t, out, "timeout:")
 	assert.Contains(t, out, `{"source":"test"}`, "the metadata as stored")
-	assert.Contains(t, out, "args: omitted (102400 bytes; raise --max-args-bytes to show)")
+	assert.Contains(t, out, "omitted (102400 bytes; raise --max-args-bytes to show)")
+	fields, _, _ := strings.Cut(out, "  RUN ID")
+	values := map[int]bool{}
+	for line := range strings.Lines(fields) {
+		if label := inspectField.FindString(line); label != "" {
+			values[len(label)] = true
+		}
+	}
+	assert.Len(t, values, 1, "every value starts in one column:\n%s", fields)
 	assert.NotContains(t, out, "xxxxxxxx", "the payload is not printed past the bound")
 	assert.Contains(t, out, "runs:")
 

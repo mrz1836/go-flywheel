@@ -80,7 +80,7 @@ func TestCLIJobsInspectListsRunHistory(t *testing.T) {
 
 	out, err := runRoot(context.Background(), "--config", cfg, "jobs", "inspect", "j-runs")
 	require.NoError(t, err)
-	assert.Contains(t, out, "runs:     2", "the run count is reported")
+	assert.Regexp(t, `runs: +2\n`, out, "the run count is reported")
 	assert.Contains(t, out, "j-runs-1", "the run row is listed")
 	assert.Contains(t, out, "local", "the run's executor class is shown")
 	assert.Contains(t, out, `exec "sh" exited with code 1`, "the failed run's error is shown")
