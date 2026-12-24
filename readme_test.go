@@ -57,7 +57,8 @@ func TestReadmeQuickStartRuns(t *testing.T) {
 		time.Minute, 50*time.Millisecond, "the worker runs")
 	require.NoError(t, run.Process.Signal(syscall.SIGTERM))
 	require.NoError(t, run.Wait(), "the program drains and exits 0")
-	require.NotContains(t, logged(), "WARN", "the first program a reader runs logs no warning")
+	require.Equal(t, 1, strings.Count(logged(), "WARN"), "the first program a reader runs logs one warning, which the README explains")
+	require.Contains(t, logged(), "WARN jobs: scheduler leadership gained")
 
 	sqlDB, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "flywheel.db"))
 	require.NoError(t, err)

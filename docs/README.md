@@ -17,7 +17,24 @@ Every page of go-flywheel's documentation, grouped by what you are trying to do.
 | [The exactly-once contract](CONTRACT.md) | What the runtime guarantees and what a worker must make idempotent. Read it before you write a worker with side effects. |
 | [The local daemon](guides/local-daemon.md) | Running scripts, build tasks and HTTP calls from a config file. Read it if you are replacing cron. |
 | [The `flywheel` CLI](../cmd/flywheel/README.md) | Installing the CLI, every command, and every config setting. Read it when you run or script the daemon. |
-| [Example programs](../examples) | Five complete programs, from the smallest to an API server. Read one to start from. |
+| [Example programs](#examples) | Five complete programs, from the smallest to an API server. Read one to start from. |
+
+### Examples
+
+Clone the repository and run one with `go run ./examples/<name>`:
+
+- **[`sqlite-quickstart`](../examples/sqlite-quickstart)**, the smallest: a worker, one enqueue, and a runner and
+  scheduler over a local SQLite file.
+- **[`exec-cron`](../examples/exec-cron)**, a cron replacement: a shell command on an interval, with no job-specific Go.
+- **[`local-tasks`](../examples/local-tasks)**: a shell script, a Python script and a build target run as durable jobs,
+  with their output captured.
+- **[`split-executors`](../examples/split-executors)**: one registry across a long-running pool and a bounded one,
+  routed by `ExecutorClass`.
+- **[`dashboard-api`](../examples/dashboard-api)**: the operator API's read routes over an existing database, behind a
+  bearer token.
+
+To test your own jobs, [`flywheeltest`](https://pkg.go.dev/github.com/mrz1836/go-flywheel/flywheeltest) opens a throwaway
+database with the runtime's tables installed, and `WaitForJobState` waits for a job to reach a state.
 
 <br>
 

@@ -32,7 +32,7 @@ holds. This page only says where the documentation lives and what to keep in ste
 | An `opsapi` route or type | `opsapi/openapi.json` by its generator (below), never by hand; [`docs/guides/operator-api.md`](docs/guides/operator-api.md) and the routes in `docs/INTEGRATING.md` |
 | A metric or log line | [`docs/guides/observability.md`](docs/guides/observability.md), `docs/RUNBOOK.md`, and the dashboard in `docs/dashboards/`; `flywheelotel/README.md` for its metrics |
 | A feature | The feature list in `README.md` |
-| An example program | Its folder is the list: `README.md` and `docs/README.md` say only how many there are |
+| An example program | The Examples list in `docs/README.md`, and the count in both READMEs |
 | A logo, diagram or icon | `internal/brand`, which draws `.github/IMAGES/`: see [Brand](docs/CONVENTIONS.md#brand) |
 | A README figure, or the benchmark behind it | Both: `readme_test.go` compares them |
 | A new, renamed or deleted page | `docs/README.md`; for a guide, also the guide list in `README.md` |

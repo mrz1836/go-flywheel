@@ -5,7 +5,7 @@
   <img src=".github/IMAGES/logo-light.svg" alt="go-flywheel" width="380">
 </picture>
 
-### Durable background jobs for Go, in the database you already run.
+## Durable background jobs for Go, in the database you already run.
 
 Enqueue in the same transaction as your data. Jobs are retried, recovered after a crash, and recorded.<br>
 No Redis, no broker. PostgreSQL or SQLite.
@@ -17,7 +17,7 @@ No Redis, no broker. PostgreSQL or SQLite.
 <a href="https://scorecard.dev/viewer/?uri=github.com/mrz1836/go-flywheel"><img src="https://img.shields.io/ossf-scorecard/github.com/mrz1836/go-flywheel?style=flat-square&label=scorecard" alt="OpenSSF Scorecard"></a>
 <a href="LICENSE"><img src="https://img.shields.io/github/license/mrz1836/go-flywheel?style=flat-square" alt="License"></a>
 
-**[Quick start](#quick-start)** · **[Guides](#guides)** · **[Examples](examples)** · **[API reference](https://pkg.go.dev/github.com/mrz1836/go-flywheel)**
+**[Quick start](#quick-start)** · **[Guides](#guides)** · **[Examples](docs/README.md#examples)** · **[API reference](https://pkg.go.dev/github.com/mrz1836/go-flywheel)**
 
 <br>
 
@@ -46,7 +46,8 @@ second system to fall out of step.
 
 ### Survives a crash
 
-Kill a process halfway through its work. Its jobs return to the queue, and another worker finishes them.
+Kill a process halfway through its work. A scheduler returns its jobs to the queue, within two minutes by default,
+and another worker finishes them.
 
 [Leases and recovery](docs/guides/leases-and-cancellation.md)
 
@@ -55,7 +56,7 @@ Kill a process halfway through its work. Its jobs return to the queue, and anoth
 
 ### See every attempt
 
-Each try keeps its outcome, timing, cost, output and error. Query them with SQL, or from the command line.
+Each try keeps its outcome, timing, cost, output and error. Read them from Go, from the command line, or with SQL.
 
 [Run output and logs](docs/guides/run-output-and-logs.md)
 
@@ -63,13 +64,14 @@ Each try keeps its outcome, timing, cost, output and error. Query them with SQL,
 </tr>
 </table>
 
-**Everything is MIT. There is no paid tier.**
+**All the code is MIT. There is no paid tier.**
 
 <br>
 
 ## Quick start
 
-You need Go 1.26 or later. In an empty directory, save this as `main.go`:
+You need Go 1.26 or later, and PostgreSQL 18 or SQLite 3.35 or later. This program brings its own SQLite. In an empty
+directory, save it as `main.go`:
 
 ```go
 package main
@@ -115,10 +117,13 @@ func main() {
 	// Run jobs until Ctrl+C.
 	registry := flywheel.NewRegistry()
 	flywheel.RegisterFunc(registry, sendReceipt)
-	node, err := flywheel.NewNode(flywheel.NodeConfig{Runners: []flywheel.RunnerConfig{{
-		DB: db, Registry: registry,
-		Queues: []string{"default"}, Concurrency: 1, ClaimAnyClass: true,
-	}}})
+	node, err := flywheel.NewNode(flywheel.NodeConfig{
+		Runners: []flywheel.RunnerConfig{{
+			DB: db, Registry: registry,
+			Queues: []string{"default"}, Concurrency: 1, ClaimAnyClass: true,
+		}},
+		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: client}, // recovers crashed jobs
+	})
 	check(err)
 	check(node.Run(ctx))
 }
@@ -139,11 +144,19 @@ go run .
 ```
 
 ```text
-2026/12/23 22:59:01 INFO flywheel: node started runners=1 scheduler=false health_addr=""
-2026/12/23 22:59:01 INFO receipt sent job_id=01a2a633-ca7b-743d-a534-dcd9c2b8d284 kind=send_receipt queue=default run_id=01a2a633-ca7c-7cae-b773-6b49a467795a attempt=1 max_attempts=25 order=1042
+2026/12/23 23:10:51 INFO flywheel: node started runners=1 scheduler=true health_addr=""
+2026/12/23 23:10:51 WARN jobs: scheduler leadership gained fence=1 holder=01a2a63e-9f06-7347-b8fc-f19e8f85c79d executor_id=laptop.local:76216
+2026/12/23 23:10:51 INFO receipt sent job_id=01a2a63e-9f05-7cd5-8ded-10694cdbcdf7 kind=send_receipt queue=default run_id=01a2a63e-9f07-7c73-9131-20f3dbac2d6b attempt=1 max_attempts=25 order=1042
 ```
 
-Stop it with Ctrl+C. The job and its one attempt are now rows in `flywheel.db`.
+The warning only marks which process leads the scheduler, for when you run several. Stop the program with Ctrl+C. The job
+and its one attempt are now rows in `flywheel.db`. With the [`flywheel` command](cmd/flywheel/README.md#install), look at
+them:
+
+```bash
+echo 'db: {sqlite: flywheel.db}' > flywheel.yaml
+flywheel jobs ls
+```
 
 <details>
 <summary><b>Use PostgreSQL</b></summary>
@@ -162,6 +175,9 @@ db := pgxexec.Wrap(pool)
 
 `pgxexec` is `github.com/mrz1836/go-flywheel/pgxexec`. On an ORM,
 [wrap the `*sql.DB` under it](docs/DATABASE.md#using-an-orm).
+
+If the database also holds your application's tables, install flywheel's with your own migration tool instead of
+`Migrate`, which is for a database that is the runtime's alone ([Schema setup](docs/guides/schema-setup.md)).
 
 </details>
 
@@ -195,13 +211,13 @@ return tx.Commit(ctx)
 <summary><b>Before you go to production</b></summary>
 <br>
 
-- **Set `NodeConfig.Scheduler`** on at least one node. It recovers the jobs of a crashed process, and runs your
-  [schedules](docs/guides/periodic-jobs.md) and [retention](docs/guides/scheduler-and-retention.md).
+- **Keep a `Scheduler`** on at least one node, as above. Without one, the jobs of a crashed process stay stuck. It also
+  runs your [schedules](docs/guides/periodic-jobs.md).
+- **Turn on retention.** Finished jobs are kept until you set `RetentionMaxAge`
+  ([Retention](docs/guides/scheduler-and-retention.md#retention)).
 - **Make side effects safe to repeat.** A process can die after the work is done and before that is recorded, so a
   worker can run twice for one job. [The exactly-once contract](docs/CONTRACT.md) says what is guaranteed, and what
   helps.
-- **Sharing a database with your own tables?** Read [Schema setup](docs/guides/schema-setup.md) first: `Migrate` is
-  for a database that is the runtime's alone.
 - **SQLite suits one process** running one job at a time. Use PostgreSQL to run jobs concurrently, or in several
   processes. [Compatibility](docs/COMPATIBILITY.md#supported-versions) lists the supported versions.
 
@@ -218,13 +234,14 @@ db:
 schedules:
   - slug: nightly-backup
     cron: "0 2 * * *"
+    catch_up: latest     # after downtime, run once, not once per missed night
     worker: shell
     shell:
       script: /usr/local/bin/backup.sh
 ```
 
-`flywheel serve` runs it every night, retries it when it fails, and keeps its output. It also runs Python scripts,
-build targets, commands and HTTP calls ([The local daemon](docs/guides/local-daemon.md)).
+While `flywheel serve` is up, the script runs every night, is retried when it fails, and has its output kept. It also runs
+Python scripts, build targets, commands and HTTP calls ([The local daemon](docs/guides/local-daemon.md)).
 
 <br>
 
@@ -353,11 +370,11 @@ database:
   <img src=".github/IMAGES/cli-light.svg" alt="The flywheel command lists five jobs with their states, then shows one job whose first attempt failed and whose second succeeded." width="830">
 </picture>
 
-When a worker's process dies, nobody has to notice:
+When a worker's process dies, the scheduler returns its jobs to the queue:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/IMAGES/crash-recovery-dark.svg">
-  <img src=".github/IMAGES/crash-recovery-light.svg" alt="Worker A runs a job and its process dies. The lease runs out, and worker B finishes the job on the second attempt." width="830">
+  <img src=".github/IMAGES/crash-recovery-light.svg" alt="Worker A runs a job and its process dies. The lease runs out, the scheduler requeues the job, and worker B finishes it on the second attempt." width="830">
 </picture>
 
 <br>
@@ -390,7 +407,7 @@ of slots busy, though one job in ten is 20 times slower
 </tr>
 </table>
 
-From a developer laptop that also ran PostgreSQL. The first two come from draining 100,000 jobs that do no work.
+From a developer laptop that also ran the database, PostgreSQL 17. The first two come from draining 100,000 jobs that do no work.
 [The benchmarks](docs/BENCHMARKS.md) have the environment and the command behind each number, and
 [Tuning](docs/TUNING.md) has how to size your own.
 
@@ -420,7 +437,7 @@ From a developer laptop that also ran PostgreSQL. The first two come from draini
 - [The exactly-once contract](docs/CONTRACT.md)
 - [Database layers and ORMs](docs/DATABASE.md)
 - [The `flywheel` command](cmd/flywheel/README.md)
-- [Five example programs](examples)
+- [Five example programs](docs/README.md#examples)
 
 </td>
 <td width="33%" valign="top">
@@ -436,7 +453,7 @@ From a developer laptop that also ran PostgreSQL. The first two come from draini
 - [Batches and barriers](docs/guides/batches-and-barriers.md)
 - <a name="declared-periodics"></a><a name="overlap-and-catch-up"></a>[Periodic jobs](docs/guides/periodic-jobs.md)
 - [Executors and middleware](docs/guides/executors-and-middleware.md)
-- [Testing your jobs](flywheeltest)
+- [Testing your jobs](https://pkg.go.dev/github.com/mrz1836/go-flywheel/flywheeltest)
 
 </td>
 <td width="33%" valign="top">
@@ -467,8 +484,7 @@ From a developer laptop that also ran PostgreSQL. The first two come from draini
 
 Issues and pull requests are welcome: start with the [contributing guide](.github/CONTRIBUTING.md) and the
 [code of conduct](.github/CODE_OF_CONDUCT.md). Report a vulnerability through the
-[security policy](.github/SECURITY.md). The project's rules for AI-assisted changes are in its
-[AI guidelines](.github/tech-conventions/ai-compliance.md).
+[security policy](.github/SECURITY.md). AI assistants follow [the same rules as everyone](.github/AGENTS.md).
 
 If flywheel saves you a pager alert, star the repository or
 [sponsor its author](https://github.com/sponsors/mrz1836), also
@@ -476,4 +492,5 @@ If flywheel saves you a pager alert, star the repository or
 
 <sub>[MIT licensed](LICENSE). Made by [MrZ](https://github.com/mrz1836). The Go gopher on the social card was designed by
 [Renee French](https://reneefrench.blogspot.com/) and is used under
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).</sub>
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The lettering in the pictures is Inter and JetBrains Mono,
+under the [SIL Open Font License](internal/brand/OFL.txt).</sub>
