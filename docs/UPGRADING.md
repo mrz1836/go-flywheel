@@ -46,6 +46,10 @@ to finish, which can wait for a transaction another session holds open
 ([what cancelling it does](DATABASE.md#the-schema-in-sql-files)). In a test, `t.Context()` works, except in a
 `t.Cleanup`, where it is already cancelled.
 
+A cancelled `Migrate` returns the context's error. If your program treats any startup error as a failure, check for
+`context.Canceled` first, or a normal stop during startup is reported as one. To keep the earlier behavior, where a
+stop waits for the migration, pass `context.WithoutCancel(ctx)`.
+
 ### `NewSQLiteDriver` returns an error
 
 Before:
@@ -75,7 +79,7 @@ parameters your SQLite driver reads:
 
 [The SQLite checklist](RUNBOOK.md#embedder-sqlite-checklist) has the rest of them. An in-memory database needs no
 WAL. `NewSQLiteDriver` also refuses a nil executor, and one on a transaction, with a `*ValidationError` naming
-`DB`: build it on the pool.
+`DB`: build it on the pool. So is a PostgreSQL executor: choose the driver by dialect before you build one.
 
 `Sweep`, and `NewScheduler` with no `Driver`, build the driver themselves and return the same errors. If you set up
 the connection by other means, `SQLiteOpts.SkipPragmaCheck` in `NewSQLiteDriverWithOptions` skips the check; pass
@@ -98,7 +102,7 @@ scheduler, err := flywheel.NewScheduler(flywheel.SchedulerConfig{DB: db, Client:
 ```
 
 `NewSchedulerWithConfig` is gone: rename the call. A nil `Driver`, there and in `NodeConfig.Scheduler`, now
-selects the default one for the database.
+selects the default one for the database. A `RunnerConfig` still needs its `Driver`.
 
 ### `Driver` has no `InsertChild`
 
@@ -151,9 +155,17 @@ After:
 err := flywheel.PurgeJob(ctx, db, jobID)
 ```
 
-If you delete jobs to free space, turn retention on: without it, deleted jobs are never removed. In the operator
-API, restoring, purging and listing deleted jobs each have an authorization action of their own, so an `Authorize`
-that allows only actions it knows refuses them until you add them.
+A purge is recorded as `purged` in the job's history, where a delete is `deleted`. There is no bulk purge: call
+`PurgeJob` for each job.
+
+If you delete jobs to free space, turn retention on: without it, deleted jobs are never removed. It counts from when
+the job finished, not from when it was deleted.
+
+If you read the tables with SQL of your own, add `deleted_at IS NULL` to queries on `jobs`, and join `job_runs` to
+`jobs` to leave out the runs of deleted ones. A foreign key's `ON DELETE` action now runs at the purge.
+
+In the operator API, restoring, purging and listing deleted jobs each have an authorization action of their own, so
+an `Authorize` that allows only actions it knows refuses them until you add them.
 
 ### A result that can't be stored discards its job
 
@@ -197,6 +209,9 @@ Every time is now stored in UTC on SQLite; earlier releases stored most of them 
 first:** one that keeps running misreads the rewritten times, and can run a job early or reclaim a job that is
 still running. Going back to the older release has the same problem, so keep a copy of the file.
 [Time](DATABASE.md#time) has the details. PostgreSQL is not affected.
+
+Times read from SQLite now come back in UTC. If you print them, convert them first, with `.Local()` for example. If
+your own SQL compares a stored time with one you bind, bind it in UTC.
 
 <br>
 
