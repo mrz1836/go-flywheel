@@ -1,21 +1,28 @@
 # ------------------------------------------------------------------------------------
 #  Integration — PostgreSQL Workflow
 #
-#  Purpose: Execute the integration-tagged test suite against a real PostgreSQL server.
+#  Purpose: Run the tests that need a real PostgreSQL server.
 #  The runtime's claim path is a single CTE using FOR UPDATE SKIP LOCKED, which SQLite
 #  cannot express, so the exactly-once guarantees (concurrent claim, multi-runner
 #  dispatch, unique-key races, lease expiry, fan-out atomicity) are exercised nowhere
 #  else. Without this workflow they are verified by CI zero times.
+#
+#  Two jobs run side by side, each with a server of its own:
+#    - postgres: every test in a file with the integration build tag
+#    - outages: the tests that stop the server or kill workers, and the load harness
+#
+#  Tests that need no PostgreSQL run in GoFortress, not here. The exception is a pull
+#  request from a fork: GoFortress runs no tests on one, so this workflow runs them all.
 #
 #  Repo-owned: this file is deliberately NOT part of the synced fortress-* set and does
 #  not depend on .github/actions/*, which the sync also owns. A repo-owned guarantee
 #  must not be removable by an upstream template update.
 #
 #  Hardening:
-#    - Default-deny permissions; the single job requests contents:read only
+#    - Default-deny permissions; each job requests contents:read only
 #    - Third-party actions pinned to commit SHAs with human-readable version comments
 #    - Checkout runs without persisting credentials
-#    - Pinned runner image and an explicit job timeout
+#    - Pinned runner image and explicit job timeouts
 #    - GOTOOLCHAIN=local: the toolchain in go.mod is used, never downloaded on demand
 #    - Test caching defeated (-count=1) so a green run always reflects a real execution
 #
@@ -37,7 +44,7 @@ name: Integration (PostgreSQL)
 # runner or add a pending check. Note what is deliberately NOT ignored:
 # .github/workflows/** — a change to this file must re-run this workflow.
 #
-# Caution for later: if this job is ever made a required status check under branch
+# Caution for later: if a job here is ever made a required status check under branch
 # protection, paths-ignore becomes a trap. GitHub treats a required check that
 # never ran as permanently pending and blocks the merge. The fix at that point is
 # a companion always-succeeds job, not deleting these filters.
@@ -68,22 +75,34 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Both jobs resolve their target from this DSN, each on its own runner. sslmode=disable
+  # is correct for a loopback service container; there is no network path to secure.
+  FLYWHEEL_TEST_DATABASE_URL: postgres://flywheel:flywheel@localhost:5432/flywheel_test?sslmode=disable
+  # Turn "no database, skip the suite" into a hard failure. Without this, a typo in
+  # the variable above would skip every Postgres test and still report success —
+  # a green build that proves nothing, which is the exact failure this workflow
+  # exists to prevent.
+  FLYWHEEL_REQUIRE_POSTGRES: "1"
+  # Use the toolchain declared in go.mod; never fetch one mid-build.
+  GOTOOLCHAIN: local
+
 jobs:
   # ----------------------------------------------------------------------------------
-  # Integration suite against a real PostgreSQL server
+  # Every PostgreSQL test
   #
   # Workflow phases (each preserved as a step):
-  #   📥 Checkout code          → source only, no credentials persisted
-  #   🐹 Set up Go              → version resolved from go.mod, no toolchain download
-  #   🐘 Wait for PostgreSQL    → fail fast with a clear message if the service is down
-  #   🧪 Run integration suite  → -tags=integration -race, skips made fatal
-  #   ✅ Assert coverage        → prove the exactly-once tests ran rather than skipped
+  #   📥 Checkout code           → source only, no credentials persisted
+  #   🐹 Set up Go               → version resolved from go.mod, no toolchain download
+  #   🐘 Wait for PostgreSQL     → fail fast with a clear message if the service is down
+  #   🧪 Run the suite           → -tags=integration -race, skips made fatal
+  #   ✅ Every test ran          → hold the log to the tests the source has
+  #   ✅ The exactly-once tests  → prove by name that they ran rather than skipped
   # ----------------------------------------------------------------------------------
   postgres:
     name: 🐘 PostgreSQL 18
     runs-on: ubuntu-24.04
-    # The integration suite and the short soak share this budget: the soak alone
-    # runs for about three minutes, longer under -race on a shared runner.
+    # Far more than the PostgreSQL tests need: a pull request from a fork runs every test.
     timeout-minutes: 30
     permissions:
       contents: read # Required: checkout the source under test
@@ -93,12 +112,12 @@ jobs:
     #
     # One major version, tracked by its floating tag so each patch release is picked
     # up. docs/COMPATIBILITY.md defines the supported PostgreSQL versions as the ones
-    # this job tests: changing the tag changes that promise, so update both together
-    # (and the job name above). Swap the tag for a digest pin (postgres@sha256:...)
-    # if you want image immutability too; the cost is a manual bump on every upstream
-    # patch release.
+    # this workflow tests: changing the tag changes that promise, so update both together
+    # (and the job names). The other job starts the same server (*postgres-server).
+    # Swap the tag for a digest pin (postgres@sha256:...) if you want image immutability
+    # too; the cost is a manual bump on every upstream patch release.
     # ------------------------------------------------------------------
-    services:
+    services: &postgres-server
       postgres:
         image: postgres:18-alpine
         env:
@@ -111,22 +130,21 @@ jobs:
         # repository's YAML formatter, which leaves a marker comment behind.
         options: '--health-cmd="pg_isready -U flywheel -d flywheel_test" --health-interval=5s --health-timeout=5s --health-retries=10 --health-start-period=5s'
     env:
-      # The suite resolves its target from this DSN. sslmode=disable is correct for a
-      # loopback service container; there is no network path to secure.
-      FLYWHEEL_TEST_DATABASE_URL: postgres://flywheel:flywheel@localhost:5432/flywheel_test?sslmode=disable
-      # Turn "no database, skip the suite" into a hard failure. Without this, a typo in
-      # the variable above would skip every Postgres test and still report success —
-      # a green build that proves nothing, which is the exact failure this workflow
-      # exists to prevent.
-      FLYWHEEL_REQUIRE_POSTGRES: "1"
-      # Use the toolchain declared in go.mod; never fetch one mid-build.
-      GOTOOLCHAIN: local
+      # The tests to run, by name: go test can't select by build tag, so the names carry
+      # it (docs/CONVENTIONS.md, "The Postgres test mirror"). The two SQLite tests are the
+      # election's, which this job asserts beside their PostgreSQL twins. A pull request
+      # from a fork runs every test, since GoFortress runs none there.
+      TESTS: "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '.' || 'Postgres|PG|^TestTwoSchedulersOnOneSQLiteFile$|^TestSoleSchedulerLeadsAtOnceAfterACrash$' }}"
+      # The tests this job leaves out. The first three stop and pause the server, and run
+      # in the other job. The last needs a connection pooler, which CI has none of.
+      LEFT_OUT: TestRestartPostgresComesBack|TestPausePostgresComesBack|TestOutageLongerThanLeaseDoesNotRunJobsTwicePostgres|TestListenerProbeFallsBackBehindPoolerPostgres
 
     steps:
-      # --------------------------------------------------------------------
-      # Check out the code under test
-      # --------------------------------------------------------------------
-      - name: 📥 Checkout code
+      - &checkout
+        # --------------------------------------------------------------------
+        # Check out the code under test
+        # --------------------------------------------------------------------
+        name: 📥 Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -138,6 +156,9 @@ jobs:
       # that composite action is owned by the upstream sync and takes four inputs fed by
       # the fortress configuration machinery this workflow deliberately does not join.
       # go-version-file keeps the version correct without a second source of truth.
+      #
+      # The cache is named by a hash of go.mod, the default, and the first run to finish
+      # after a change saves it. The other job hashes another file, so each has its own.
       # --------------------------------------------------------------------
       - name: 🐹 Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -145,11 +166,12 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      # --------------------------------------------------------------------
-      # Confirm the service is reachable before running anything expensive, so a
-      # container failure reads as a container failure rather than a test failure.
-      # --------------------------------------------------------------------
-      - name: 🐘 Wait for PostgreSQL
+      - &wait-for-postgres
+        # --------------------------------------------------------------------
+        # Confirm the service is reachable before running anything expensive, so a
+        # container failure reads as a container failure rather than a test failure.
+        # --------------------------------------------------------------------
+        name: 🐘 Wait for PostgreSQL
         run: |
           set -euo pipefail
           for i in $(seq 1 30); do
@@ -171,15 +193,26 @@ jobs:
       - name: 🧪 Run the integration suite
         run: |
           set -euo pipefail
-          go test -tags=integration -race -count=1 -timeout=15m -v ./... 2>&1 | tee /tmp/integration-postgres.log
+          go test -tags=integration -race -count=1 -timeout=15m -v \
+            -run "${TESTS}" -skip "^(${LEFT_OUT})\$" ./... 2>&1 | tee /tmp/integration-postgres.log
+
+      # --------------------------------------------------------------------
+      # Prove that no PostgreSQL test was left out.
+      #
+      # The suite picks its tests by name, and a pattern that misses one would leave the
+      # run green. This takes the names from the source instead of the pattern: every test
+      # in a file with the integration build tag must have reported PASS.
+      # --------------------------------------------------------------------
+      - name: ✅ Assert every PostgreSQL test ran
+        run: ./scripts/postgres-tests-ran.sh /tmp/integration-postgres.log "${LEFT_OUT}"
 
       # --------------------------------------------------------------------
       # Prove the guarantees were actually exercised.
       #
-      # FLYWHEEL_REQUIRE_POSTGRES already makes a missing DSN fatal. This is the second
-      # line of defense: it asserts the exactly-once and crash-recovery tests reported PASS by name,
-      # so a future refactor that renames, moves, or accidentally excludes them turns
-      # the build red instead of quietly reducing coverage to nothing.
+      # The step above holds the run to the tests the source has, so it can't miss one that
+      # was deleted. This is the second line of defense: it asserts by name that the
+      # exactly-once and crash-recovery tests reported PASS, so a refactor that renames,
+      # moves or removes one turns the build red instead of quietly reducing coverage.
       # --------------------------------------------------------------------
       - name: ✅ Assert the exactly-once tests ran
         run: |
@@ -218,13 +251,40 @@ jobs:
           fi
           echo "All exactly-once and crash-recovery guarantees exercised against real PostgreSQL."
 
+  # ----------------------------------------------------------------------------------
+  # Outages, killed workers and the load harness
+  #
+  # These tests restart, stop and pause the PostgreSQL container, which cuts every
+  # connection to it, so they can't share a server with the suite, whose packages run in
+  # parallel. The harness kills processes and measures drains, and has a build tag of its own.
+  # ----------------------------------------------------------------------------------
+  outages:
+    name: 🔌 Outages and load (PostgreSQL 18)
+    runs-on: ubuntu-24.04
+    # The short soak alone runs for about three minutes.
+    timeout-minutes: 20
+    permissions:
+      contents: read # Required: checkout the source under test
+    services: *postgres-server
+    steps:
+      - *checkout
+
+      # The cache is named by a hash of go.sum here. With the suite's name for it, this
+      # shorter job would save first, and the suite would compile what it lacks every time.
+      - name: 🐹 Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - *wait-for-postgres
+
       # --------------------------------------------------------------------
       # Crash and outage tests that act on the server itself.
       #
-      # These restart, stop and pause the PostgreSQL container, which cuts every connection
-      # to it. They run alone, after the suite, because the suite's packages run in
-      # parallel against the same server and a restart would fail them at random.
-      # FLYWHEEL_TEST_PG_CONTAINER is set only here, so the suite step skips them.
+      # Each case skips itself without FLYWHEEL_TEST_PG_CONTAINER, and a test whose cases
+      # skipped still reports PASS, so a skipped case fails this step too.
       # --------------------------------------------------------------------
       - name: 🔌 Run the server restart, stop and pause tests
         env:
@@ -242,6 +302,10 @@ jobs:
               exit 1
             fi
           done
+          if grep -E -- '--- SKIP: ' /tmp/crash-outage.log; then
+            echo "::error::The cases above were skipped. They need the container, and run nowhere else."
+            exit 1
+          fi
 
       # --------------------------------------------------------------------
       # Compile the load harness.
