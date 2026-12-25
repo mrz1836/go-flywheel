@@ -1053,6 +1053,10 @@ func (s *Scheduler) prunedOnItsCeiling(n int64) bool {
 // partway records the buckets that landed and leaves the cursor for the next
 // tick.
 //
+// The cursor follows the cadence of def, the row as the tick loaded it. When
+// another writer has changed the cadence since, the cursor stored with the
+// change stands, and the fires this tick made are recorded all the same.
+//
 // The catch-up policy picks the buckets, from the most recent missed ones,
 // which the bucket arithmetic finds without listing the rest: CatchUpMissed
 // keeps up to MaxCatchUp, or backfillCap; CatchUpLatest keeps the newest; and
@@ -1120,7 +1124,7 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 	}
 
 	if len(fires) == 0 {
-		err := updatePeriodicColumns(ctx, s.db, def.ID, map[string]any{"next_run_at": nextRun, "updated_at": now})
+		_, err := updatePeriodicSameCadence(ctx, s.db, def, map[string]any{"next_run_at": nextRun, "updated_at": now})
 		if err != nil {
 			return 0, fmt.Errorf("jobs: advance periodic %q: %w", def.Slug, err)
 		}
@@ -1137,7 +1141,8 @@ func (s *Scheduler) fire(ctx context.Context, def jobPeriodicRow, now time.Time)
 // reads the row's history under a row lock on PostgreSQL, so a concurrent fire
 // or TriggerPeriodic rewrites the history after this one rather than over it,
 // and writes the cursor, last_enqueued_at, and the history together. A
-// definition deleted since the tick loaded it stays deleted.
+// definition whose cadence changed since the tick loaded it keeps its cursor,
+// and one deleted since stays deleted.
 func (s *Scheduler) recordFires(
 	ctx context.Context, def jobPeriodicRow, fires []periodicFireEntry, nextRun *time.Time, now time.Time,
 ) error {
@@ -1155,7 +1160,7 @@ func (s *Scheduler) recordFires(
 			"last_enqueued_at": now,
 			"recent_jobs":      jsonOrNull(history),
 		}
-		if nextRun != nil {
+		if nextRun != nil && sameCadence(row, def) {
 			updates["next_run_at"] = *nextRun
 		}
 		return updatePeriodicColumns(ctx, ex, def.ID, updates)
