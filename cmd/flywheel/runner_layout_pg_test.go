@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -89,7 +90,7 @@ func TestServeRoleRunnerSplitsTooPostgres(t *testing.T) {
 	cfg, err := LoadConfig(path)
 	require.NoError(t, err)
 	cfg.Runtime.Role = roleScheduler
-	assert.Empty(t, serveRunnerConfigs(cfg, db.ex, db.driver, newLogger(cfg), nil, nil))
+	assert.Empty(t, serveRunnerConfigs(cfg, db.ex, db.driver, slog.New(slog.DiscardHandler), nil, nil))
 }
 
 // TestServeRunnerPerQueueKeyWinsPostgres proves runtime.runner_per_queue: false

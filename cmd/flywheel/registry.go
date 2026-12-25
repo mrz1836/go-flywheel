@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"strings"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -239,12 +238,6 @@ func declaresSchedule(cfg *Config, slug string) bool {
 		}
 	}
 	return false
-}
-
-// newLogger builds the structured logger the daemon and commands log through,
-// on stderr.
-func newLogger(cfg *Config) *slog.Logger {
-	return slog.New(newLogHandler(os.Stderr, cfg.Log, parseLevel(cfg.Log.Level)))
 }
 
 // newLogHandler builds the handler log's format selects over w, for the records at

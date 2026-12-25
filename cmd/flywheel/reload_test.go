@@ -914,7 +914,7 @@ func TestReloadGivesUp(t *testing.T) {
 	logger := slogTo(&log, LogConfig{Format: "text"})
 	secrets, err := newServeSecrets(cfg)
 	require.NoError(t, err)
-	node, err := newServeNode(cfg, host.db, host.driver, logger, time.Minute, secrets)
+	node, err := newServeNode(cfg, host.db, host.driver, logger, secrets)
 	require.NoError(t, err)
 	r := &reloader{
 		file: configFile{path: writeConfigFile(t, reloadConfig(db, "", "secrets: {new: {value: new-value}}\n"+hourly("a=2h")))},

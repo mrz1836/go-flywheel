@@ -273,8 +273,8 @@ const defaultStatsRollup = time.Minute
 const rollupMinRetention = time.Hour + 5*time.Minute
 
 // statsRollupInterval resolves runtime.stats_rollup to the scheduler's
-// StatsRollupInterval: the default when unset, zero (off) when negative. See
-// effectiveStatsRollup for the retention guard serve applies on top.
+// StatsRollupInterval: the default when unset, zero (off) when negative or when the
+// retention guard turns the default off (effectiveStatsRollup).
 func (r RuntimeConfig) statsRollupInterval() time.Duration {
 	interval, _ := r.effectiveStatsRollup()
 	return interval

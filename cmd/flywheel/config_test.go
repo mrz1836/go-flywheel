@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -313,7 +314,7 @@ func TestDefaultTimeoutReachesEveryRunner(t *testing.T) {
 		cfg, err := LoadConfig(writeConfigFile(t, body))
 		require.NoError(t, err)
 		db := flywheeltest.NewDB(t)
-		runners := serveRunnerConfigs(cfg, db, mustSQLiteDriver(t, db), newLogger(cfg), nil, nil)
+		runners := serveRunnerConfigs(cfg, db, mustSQLiteDriver(t, db), slog.New(slog.DiscardHandler), nil, nil)
 		require.Len(t, runners, 2)
 		for _, r := range runners {
 			assert.Equal(t, want, r.DefaultTimeout)

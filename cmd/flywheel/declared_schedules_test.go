@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"regexp"
 	"strings"
 	"testing"
@@ -90,7 +91,7 @@ func TestServeSchedulerConfigDeclaresTheConfiguredSchedules(t *testing.T) {
 		},
 	}
 
-	logger := newLogger(cfg)
+	logger := slog.New(slog.DiscardHandler)
 	for name, tt := range map[string]struct {
 		knob Duration
 		want time.Duration
@@ -100,10 +101,11 @@ func TestServeSchedulerConfigDeclaresTheConfiguredSchedules(t *testing.T) {
 		"negative passes through": {Duration(-time.Second), -time.Second},
 	} {
 		cfg.Runtime.ScheduleReconcile = tt.knob
-		sc, err := serveSchedulerConfig(cfg, db.ex, mustSQLiteDriver(t, db.ex), logger, nil, time.Minute)
+		sc, err := serveSchedulerConfig(cfg, db.ex, mustSQLiteDriver(t, db.ex), logger, nil)
 		require.NoError(t, err, name)
 		assert.Same(t, logger, sc.Logger, "the scheduler logs through the daemon's logger")
 		assert.Equal(t, tt.want, sc.ReconcileInterval, name)
+		assert.Equal(t, time.Minute, sc.StatsRollupInterval, "the rollup is on by default")
 		require.Len(t, sc.Periodics, 2, name)
 		assert.Equal(t, "nightly", sc.Periodics[0].Slug)
 		assert.Equal(t, workers.ExecKind, sc.Periodics[0].Kind)
