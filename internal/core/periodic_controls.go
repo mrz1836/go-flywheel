@@ -566,32 +566,3 @@ func historyRuns(ctx context.Context, ex Executor, jobs []jobRow) ([]jobRunRow, 
 		return []any{&r.JobID, &r.Attempt, &r.Outcome, &r.FinishedAt}
 	}, fmt.Sprintf(historyRunsSQL, pairs.String()), args.vals...)
 }
-
-// resumedNextRun is the next_run_at a resume writes for row at now: row's own
-// next_run_at when it is still after now, else the first fire strictly after
-// now on row's schedule.
-func resumedNextRun(row jobPeriodicRow, now time.Time) (time.Time, error) {
-	if row.NextRunAt.After(now) {
-		return row.NextRunAt, nil
-	}
-	switch {
-	case row.IntervalSeconds != nil && *row.IntervalSeconds > 0:
-		if row.NextRunAt.IsZero() {
-			// No fire was ever computed, so there is no phase to keep.
-			return now.Add(time.Duration(*row.IntervalSeconds) * time.Second), nil
-		}
-		_, next := intervalBuckets(row.NextRunAt, *row.IntervalSeconds, now, 1)
-		return next, nil
-	case row.CronExpr != nil && *row.CronExpr != "":
-		schedule, err := parseCron(*row.CronExpr)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("parse cron %q: %w", *row.CronExpr, err)
-		}
-		if _, next, ok := everyBuckets(schedule, row.NextRunAt, now, 1); ok && !row.NextRunAt.IsZero() {
-			return next, nil
-		}
-		return nextCronMatch(schedule, *row.CronExpr, now)
-	default:
-		return time.Time{}, fmt.Errorf("%w: %q", errPeriodicNoSchedule, row.Slug)
-	}
-}
