@@ -122,13 +122,9 @@ func (s PeriodicSpec) validate() error {
 		return newValidationError("every", "must be at least 1 second")
 	}
 	if hasCron {
-		schedule, err := parseCron(s.Cron)
-		if err != nil {
-			return &cronSpecError{err: fmt.Errorf("flywheel: parse cron %q: %w", s.Cron, err)}
-		}
 		// Any date answers whether a date exists at all, so a fixed one does.
-		if _, err := nextCronMatch(schedule, s.Cron, time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
-			return &cronSpecError{err: fmt.Errorf("flywheel: %w", err)}
+		if _, err := nextFireAfter(s, time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
+			return &cronSpecError{err: err}
 		}
 	}
 	if len(s.ArgsTemplate) > 0 && !json.Valid(s.ArgsTemplate) {

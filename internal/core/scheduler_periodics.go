@@ -92,13 +92,6 @@ func (s *Scheduler) reconcileEnabled() bool {
 	return s.reconcileInterval > 0 || s.hasPendingPeriodics()
 }
 
-// reconcileFinished reports whether the reconcile activity has no work left for
-// the rest of Run: the pass is off and nothing is waiting to be retried. It is
-// the activity's done hook, so its goroutine exits once the retry has landed.
-func (s *Scheduler) reconcileFinished() bool {
-	return s.reconcileInterval <= 0 && !s.hasPendingPeriodics()
-}
-
 // hasPendingPeriodics reports whether a declaration Run could not apply is still
 // waiting to be retried.
 func (s *Scheduler) hasPendingPeriodics() bool {
@@ -227,8 +220,8 @@ func (s *Scheduler) applyPeriodics(ctx context.Context, from *[]PeriodicSpec) {
 // for whoever waits for the failure to end.
 func (s *Scheduler) setPendingPeriodics(ctx context.Context, pending []PeriodicSpec) {
 	s.periodicsMu.Lock()
-	recovered := s.applyFailed && len(pending) == 0
-	s.pendingPeriodics, s.applyFailed = pending, len(pending) > 0
+	recovered := len(s.pendingPeriodics) > 0 && len(pending) == 0
+	s.pendingPeriodics = pending
 	declared := len(s.periodics)
 	s.periodicsMu.Unlock()
 	if recovered {

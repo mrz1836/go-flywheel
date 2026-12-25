@@ -64,12 +64,10 @@ type Scheduler struct {
 	// periodicsMu guards the fields below, and is held only to read or set them,
 	// never across a database call. periodics is a validated copy of
 	// SchedulerConfig.Periodics, or of the last ReplacePeriodics' specs;
-	// pendingPeriodics are those Run could not apply yet, and applyFailed is
-	// whether a failure has been logged since the last success.
+	// pendingPeriodics are those Run could not apply yet.
 	periodicsMu      sync.Mutex
 	periodics        []PeriodicSpec
 	pendingPeriodics []PeriodicSpec
-	applyFailed      bool
 
 	// elector holds this Scheduler's part in the leader election (election.go);
 	// nil with ElectionOff, when every activity runs on every Scheduler.
@@ -761,7 +759,7 @@ func (s *Scheduler) activities() []*activity {
 	if s.reconcileEnabled() {
 		acts = append(acts, &activity{
 			name: "reconcile", interval: s.reconcileCadence(), run: s.reconcileOnce,
-			done: s.reconcileFinished,
+			done: func() bool { return !s.reconcileEnabled() },
 		})
 	}
 	return acts

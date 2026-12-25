@@ -16,11 +16,11 @@ import (
 //
 // A pause is held apart from the definition's Active flag, which is the
 // declaration's own switch (see SetPeriodicActive). Nothing that declares a
-// definition writes the pause — not UpsertPeriodic, not the Scheduler's
-// start-up apply of SchedulerConfig.Periodics, not its reconcile — so a paused
-// definition stays paused through every restart that re-declares it, while the
-// declaration still updates its kind, queue, args, and cadence. A definition
-// fires only when it is active and not paused.
+// definition writes the pause — not UpsertPeriodic, not ReplacePeriodics, not
+// the Scheduler's start-up apply of SchedulerConfig.Periodics, not its
+// reconcile — so a paused definition stays paused through every restart that
+// re-declares it, while the declaration still updates its kind, queue, args, and
+// cadence. A definition fires only when it is active and not paused.
 //
 // It records who paused the definition and why: the type, id, and reason of
 // the context's actor (WithActor; the system when there is none) on the row,
