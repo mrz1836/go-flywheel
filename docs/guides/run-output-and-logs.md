@@ -136,6 +136,10 @@ They find a value as it is, and as URLs, JSON and base64 write it. They also fin
 in a URL, and the start of a value where the output breaks off.
 [The `Secrets` documentation](https://pkg.go.dev/github.com/mrz1836/go-flywheel/workers#Secrets) has the exact rules.
 
+A panic in the HTTP client you give `http` is masked as an error is. If the job's URL refers to a secret, the panic's
+text is left out, since any part of it may show the address. An error of the Go runtime, such as a nil map write, keeps
+its text. The run's stack still says where the panic came from.
+
 **It is a safety net, not a boundary.** These get past it:
 
 - **A value of fewer than 8 bytes.** Hiding `1234` would hide ordinary output. `serve` warns about such a secret by name.

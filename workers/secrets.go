@@ -44,13 +44,14 @@ const maxSecretFileBytes = 64 * 1024
 // that has a Secrets may use every one of them, and with HTTPWorker may send it
 // anywhere.
 //
-// Masking replaces a value with [secret:NAME] in the captured output and the error.
-// It covers the current and the previous value of each secret this Secrets has
-// read, whether or not the job asked for it; Check reads them all. It finds a value
-// as it is, percent-encoded or decoded, escaped for JSON, and in base64, alone or
-// inside a longer text, as in HTTP Basic, with line breaks in it or not. It also
-// finds the first 8 bytes or more of a value at the very end of the output, where a
-// command that was killed can leave them.
+// Masking replaces a value with [secret:NAME] in the captured output and the error,
+// and in the text of a panic in HTTPWorker's Doer. It covers the current and the
+// previous value of each secret this Secrets has read, whether or not the job asked
+// for it; Check reads them all. It finds a value as it is, percent-encoded or
+// decoded, escaped for JSON, and in base64, alone or inside a longer text, as in
+// HTTP Basic, with line breaks in it or not. It also finds the first 8 bytes or more
+// of a value at the very end of the output, where a command that was killed can
+// leave them.
 //
 // Some parts of a value are found by themselves: each line of a value of several,
 // without the spaces, brackets and quotes around it, when 8 bytes with 4 letters or
@@ -59,12 +60,12 @@ const maxSecretFileBytes = 64 * 1024
 //
 // It is a safety net, not a boundary. What it does not find: a value under 8
 // bytes, since hiding "1234" would hide ordinary output; one that a command
-// reverses, splits, hashes or changes the case of; one written in hexadecimal, for
-// HTML, escaped twice, or in base64 whose lines are indented; an emoji escaped for
-// JSON; any other part of a value. So declare the part that is secret by itself, a
-// token and not the URL around it. Output with so many near matches of a long
-// secret that masking it would take too long ends early, in "[rest not shown: too
-// many near matches of a secret]".
+// reverses, splits, hashes or changes the case of; one written in hexadecimal, as
+// the numbers of its bytes, for HTML, escaped twice, or in base64 whose lines are
+// indented; an emoji escaped for JSON; any other part of a value. So declare the
+// part that is secret by itself, a token and not the URL around it. Output with so
+// many near matches of a long secret that masking it would take too long ends early,
+// in "[rest not shown: too many near matches of a secret]".
 //
 // A Secrets is safe for concurrent use. Create it with NewSecrets, and do not copy
 // it.

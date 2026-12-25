@@ -261,6 +261,8 @@ func reloadChangesNothingWhenInvalid(t *testing.T, db string) {
 		"a null document":       {"null\n", "holds no config"},
 		"half a file":           {valid[:len(valid)-3], "did not find expected"},
 		"an unknown key":        {valid + "schedule: []\n", "field schedule not found"},
+		"a key that is no text": {valid + "? !!binary \"//79\"\n: 1\n", "a field not found in the config"},
+		"a map key by a merge":  {valid + "  - {slug: d, every: 1h, worker: exec, exec: {command: x, env: {<<: {A: b}, {{ extra }}: x}}}\n", "a map or a list cannot be a key"},
 		"an undeclared secret":  {valid + "  - {slug: d, every: 1h, worker: exec, exec: {command: x, env: {A: \"${secret:old}\"}}}\n", `the secret \"old\", which is not declared`},
 		"a plain secret":        {valid + "  - {slug: d, every: 1h, worker: exec, exec: {command: x, env: {TOKEN: abc}}}\n", "exec.env.TOKEN holds a secret in plain text"},
 		"no such role":          {strings.Replace(valid, "20ms, ", "20ms, role: both", 1), "runtime.role"},

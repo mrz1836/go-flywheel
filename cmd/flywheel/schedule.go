@@ -228,8 +228,9 @@ func newSchedulePauseCmd(configPath *string) *cobra.Command {
 		Long: "Pause a periodic schedule: it stops firing and stays paused through every\n" +
 			"start and reload of `flywheel serve` until `flywheel schedule resume`. Both still\n" +
 			"apply the config's kind, args, and cadence to a schedule it declares, and log that\n" +
-			"it is paused. The pause records who paused it and --reason, which `schedule ls`\n" +
-			"shows. Pausing a paused schedule changes nothing.",
+			"it is paused. The pause records who paused it, which `schedule ls` shows, and\n" +
+			"--reason, which `schedule ls --json` adds. Pausing a paused schedule changes\n" +
+			"nothing.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			_, err := mutateSchedule(cmd, *configPath, args[0], reason, flywheel.PausePeriodic, "paused")

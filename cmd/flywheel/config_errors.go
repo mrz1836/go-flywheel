@@ -6,7 +6,7 @@ import (
 	"regexp"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 // yamlProblem is something wrong at a line of the config.
@@ -39,7 +39,9 @@ var (
 	quotedAnchor = regexp.MustCompile(`(?s)^yaml: unknown anchor '(.*)' referenced$`)
 	quotedCycle  = regexp.MustCompile(`(?s)^yaml: anchor '.*' value contains itself$`)
 	quotedScalar = regexp.MustCompile(`(?s)^yaml: cannot decode (!!\w+) \x60.*\x60 as a (!!\w+)$`)
-	quotedMapKey = regexp.MustCompile(`(?s)^yaml: invalid map key: .*$`)
+	// Beside a merge, the decoder says this in the words of the Go runtime, which are
+	// "runtime error: hash of unhashable type T" or "hash of unhashable type: T".
+	quotedMapKey = regexp.MustCompile(`(?s)^yaml: (?:invalid map key: |(?:runtime error: )?hash of unhashable type).*$`)
 )
 
 // hideConfigText returns an error of the YAML decoder without the text it quotes from
@@ -83,9 +85,11 @@ func hideLineText(line string, data []byte) string {
 // readsAsKey reports whether key, which the config does not take, is written as one in
 // data, the file: with a colon after it, and then a space or the end of the line. YAML
 // also takes a lone word in a map for a key, as in {command: sync, hunter2}, and that
-// may be a secret.
+// may be a secret. A !!binary key can hold bytes that are no text: no pattern can be
+// made of them, and they do not read as a key.
 func readsAsKey(key string, data []byte) bool {
-	return regexp.MustCompile(`(?m)(?:^|[\s,{"'])` + regexp.QuoteMeta(key) + `["']?[ \t]*:(?:\s|$)`).Match(data)
+	written, err := regexp.Compile(`(?m)(?:^|[\s,{"'])` + regexp.QuoteMeta(key) + `["']?[ \t]*:(?:\s|$)`)
+	return err == nil && written.Match(data)
 }
 
 // topLevelLine returns the line of a top-level key of the file, or 1 for a key that a
