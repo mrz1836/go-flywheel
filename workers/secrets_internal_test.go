@@ -135,17 +135,6 @@ func TestResolveReportsOneErrorForOneJob(t *testing.T) {
 	}
 }
 
-func TestSecretFileIsReadPerAttempt(t *testing.T) {
-	t.Parallel()
-	path := filepath.Join(t.TempDir(), "token")
-	s := newTestSecrets(t, map[string]SecretSource{"token": {File: path}})
-	for _, value := range []string{"first value", "second value", "first value"} {
-		rotate(t, path, value)
-		got, _ := resolveText(t, s, "${secret:token}")
-		assert.Equal(t, value, got)
-	}
-}
-
 // TestOneFinalNewlineIsDropped proves the three sources read a value alike: an
 // editor, a YAML block and a command substitution each leave a newline, which would
 // make a header invalid.
@@ -218,8 +207,9 @@ func TestResolveOfNoArgs(t *testing.T) {
 	assert.Empty(t, env)
 }
 
-// TestRotatedSecretStaysMasked proves an attempt masks the value before the last
-// rotation too: a command may still hold it, or print a file that does.
+// TestRotatedSecretStaysMasked proves each attempt reads the value anew, and masks
+// the one before the last rotation too: a command may still hold it, or print a
+// file that does.
 func TestRotatedSecretStaysMasked(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "token")
@@ -235,7 +225,8 @@ func TestRotatedSecretStaysMasked(t *testing.T) {
 	}
 	for i, step := range steps {
 		rotate(t, path, step.value)
-		_, held := resolveText(t, s, "${secret:token}")
+		got, held := resolveText(t, s, "${secret:token}")
+		require.Equal(t, step.value, got, "after rotation %d", i)
 		require.Equal(t, step.want, held.mask(all, 100), "after rotation %d", i)
 	}
 }
