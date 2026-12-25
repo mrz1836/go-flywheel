@@ -5,15 +5,16 @@
 
 # Workers and concurrency
 
-How to register a worker, how a runner fills its slots, how it backs off when the database or a job fails, which
-errors are retried, how a worker steers the runner by returning an error, and how to stop a runner without losing
-work.
+How to register a worker of your own or a ready-made one, how a runner fills its slots, how it backs off when the
+database or a job fails, which errors are retried, how a worker steers the runner by returning an error, and how to
+stop a runner without losing work.
 
 <br>
 
 ## Contents
 
 - [Registering a worker](#registering-a-worker)
+- [Ready-made workers](#ready-made-workers)
 - [Concurrency and claim batching](#concurrency-and-claim-batching)
 - [Poll and retry backoff](#poll-and-retry-backoff)
 - [What an error does to a job](#what-an-error-does-to-a-job)
@@ -45,6 +46,54 @@ interfaces from the worker, never from the args type.
 
 Both panic at startup on a kind that is already registered. `RegisterFunc` also panics on a nil function, an
 empty kind, and an args type that is an interface.
+
+<br>
+
+## Ready-made workers
+
+The [`workers`](https://pkg.go.dev/github.com/mrz1836/go-flywheel/workers) package has five that need no job-specific Go:
+`ExecWorker` runs a command, `ShellWorker` and `PythonWorker` a script, `MageWorker` build targets, and `HTTPWorker` calls
+a URL. Register the ones you use, and enqueue their args, such as `workers.ShellArgs`.
+[examples/local-tasks](../../examples/local-tasks) runs three of them.
+
+**A password or a token goes in as `${secret:NAME}`,** since the database stores a job's args. The worker's `Secrets` says
+where each value is, and the worker reads it when an attempt starts:
+
+<!-- snippet:worker-secrets -->
+```go
+secrets, err := workers.NewSecrets(map[string]workers.SecretSource{
+    "api_token":   {Env: "API_TOKEN"},
+    "db_password": {File: "/run/secrets/db_password"},
+})
+if err != nil {
+    return nil, err
+}
+flywheel.Register(registry, workers.ShellWorker{Secrets: secrets})
+flywheel.Register(registry, workers.HTTPWorker{Secrets: secrets})
+
+// At the start: reads every value, so that the output of each job is masked.
+for _, problem := range secrets.Check() {
+    logger.Warn("a declared secret has a problem", "error", problem)
+}
+```
+
+To declare others while the runners run, hand `Replace` all of them, and check again. Attempts already running keep what
+they started with:
+
+<!-- snippet:replace-secrets -->
+```go
+err := secrets.Replace(map[string]workers.SecretSource{
+    "api_token": {File: "/run/secrets/api_token"}, // db_password is left out, so no job can name it
+})
+```
+
+**If your program also changes its schedules,** declare the old and the new secrets together, change the schedules with
+[`ReplacePeriodics`](periodic-jobs.md#declared-periodics), and only then drop the old secrets, or jobs fail with
+`not declared` until a retry.
+
+[The daemon's guide](local-daemon.md#secrets) has the fields that take a reference and how to write one.
+[Masking secrets](run-output-and-logs.md#masking-secrets) has what is hidden. Only the daemon refuses a secret in plain
+text: here, nothing checks a job's args for one.
 
 <br>
 

@@ -184,7 +184,7 @@ anywhere. Declare only what the daemon's jobs need.
 scheduler needs the key alone.
 
 A value that a command prints or a server sends back is replaced with `[secret:NAME]` before it is stored.
-[Masking secrets](run-output-and-logs.md#masking-secrets) has the forms it finds, and its limits.
+[Masking secrets](run-output-and-logs.md#masking-secrets) has what it finds, and its limits.
 
 <br>
 

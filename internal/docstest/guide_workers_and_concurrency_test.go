@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
+	"github.com/mrz1836/go-flywheel/workers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -53,6 +55,68 @@ func TestGuideWorkersRegisterFunc(t *testing.T) {
 	job, err := flywheel.WaitForJob(t.Context(), db, id)
 	require.NoError(t, err)
 	assert.EqualValues(t, flywheel.StateSucceeded, job.State)
+}
+
+// TestGuideWorkersSecrets runs the guide's workers with its secrets. One is not there,
+// which Check reports. The other reaches the command and is masked in its output, and
+// the replacement declares it alone.
+func TestGuideWorkersSecrets(t *testing.T) {
+	t.Setenv("API_TOKEN", "a-token-for-the-guide")
+	db := flywheeltest.NewDB(t)
+	registry := flywheel.NewRegistry()
+	var log strings.Builder
+	secrets, err := workersWithSecrets(registry, slog.New(slog.NewTextHandler(&log, nil)))
+	require.NoError(t, err)
+	assert.Contains(t, log.String(), "db_password")
+	assert.NotContains(t, log.String(), "api_token")
+
+	id, err := flywheel.Insert(t.Context(), flywheel.NewClient(db), workers.ShellArgs{
+		Inline: `echo "$TOKEN"; test "$TOKEN" = a-token-for-the-guide`, Env: map[string]string{"TOKEN": "${secret:api_token}"},
+	}, flywheel.InsertOpts{})
+	require.NoError(t, err)
+	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{DB: db, Registry: registry, Queues: []string{"default"}})
+	require.NoError(t, err)
+	require.NoError(t, runner.RunUntilIdle(t.Context()))
+	job, err := flywheel.WaitForJob(t.Context(), db, id)
+	require.NoError(t, err)
+	assert.EqualValues(t, flywheel.StateSucceeded, job.State)
+	run, _, err := flywheel.LatestRun(t.Context(), db, id)
+	require.NoError(t, err)
+	assert.Contains(t, string(run.Output), "[secret:api_token]")
+
+	require.NoError(t, replaceSecrets(secrets))
+	problems := secrets.Check()
+	require.Len(t, problems, 1, "only the new file is declared, and it is not here either")
+	assert.ErrorContains(t, problems[0], "api_token")
+}
+
+func workersWithSecrets(registry *flywheel.Registry, logger *slog.Logger) (*workers.Secrets, error) {
+	// snippet:worker-secrets
+	secrets, err := workers.NewSecrets(map[string]workers.SecretSource{
+		"api_token":   {Env: "API_TOKEN"},
+		"db_password": {File: "/run/secrets/db_password"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	flywheel.Register(registry, workers.ShellWorker{Secrets: secrets})
+	flywheel.Register(registry, workers.HTTPWorker{Secrets: secrets})
+
+	// At the start: reads every value, so that the output of each job is masked.
+	for _, problem := range secrets.Check() {
+		logger.Warn("a declared secret has a problem", "error", problem)
+	}
+	// end snippet
+	return secrets, nil
+}
+
+func replaceSecrets(secrets *workers.Secrets) error {
+	// snippet:replace-secrets
+	err := secrets.Replace(map[string]workers.SecretSource{
+		"api_token": {File: "/run/secrets/api_token"}, // db_password is left out, so no job can name it
+	})
+	// end snippet
+	return err
 }
 
 // TestGuideWorkersPool builds a Runner from the guide's settings on a

@@ -71,7 +71,10 @@ func periodicDeclared(
 			Client: flywheel.NewClient(db),
 			Driver: driver,
 			Periodics: []flywheel.PeriodicSpec{
-				{Slug: "nightly-report", Kind: "send_report", Cron: "0 2 * * *", Active: true},
+				{
+					Slug: "nightly-report", Kind: "send_report", Cron: "0 2 * * *", Active: true,
+					ArgsTemplate: []byte(`{"format": "pdf"}`),
+				},
 				{Slug: "inventory-sync", Kind: "sync_inventory", Every: 15 * time.Minute, Active: true},
 			},
 		},

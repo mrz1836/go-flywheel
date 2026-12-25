@@ -35,7 +35,10 @@ node, err := flywheel.NewNode(flywheel.NodeConfig{
         Client: flywheel.NewClient(db),
         Driver: driver,
         Periodics: []flywheel.PeriodicSpec{
-            {Slug: "nightly-report", Kind: "send_report", Cron: "0 2 * * *", Active: true},
+            {
+                Slug: "nightly-report", Kind: "send_report", Cron: "0 2 * * *", Active: true,
+                ArgsTemplate: []byte(`{"format": "pdf"}`),
+            },
             {Slug: "inventory-sync", Kind: "sync_inventory", Every: 15 * time.Minute, Active: true},
         },
     },
@@ -48,8 +51,9 @@ node, err := flywheel.NewNode(flywheel.NodeConfig{
 | `ReconcileInterval` | `1m` | How often a declared definition whose row is missing is re-created. A pass with nothing missing is one indexed read that writes nothing. Negative turns the pass off. |
 
 A definition sets exactly one of `Cron`, a standard five-field expression, and `Every`, a fixed interval of a
-second or more. **One that names no `Queue` enqueues on `periodic`,** so a runner must serve that queue. A cron
-runs in the scheduler's zone unless it names one ([Time zones and clock changes](#time-zones-and-clock-changes)).
+second or more. **`ArgsTemplate` holds the args of the jobs it enqueues,** as JSON; without one they are `{}`.
+**One that names no `Queue` enqueues on `periodic`,** so a runner must serve that queue. A cron runs in the
+scheduler's zone unless it names one ([Time zones and clock changes](#time-zones-and-clock-changes)).
 
 **On start, the declaration wins, except over a pause.** Every start applies the whole declaration with
 `UpsertPeriodic`'s semantics: a missing definition is inserted, a changed one updated, and an unchanged one
@@ -83,7 +87,7 @@ start writes none. From then on the reconcile keeps the new list present.
 
 When it returns an error, nothing has changed, in the database or in the scheduler. The one exception is a
 connection lost, or a context that ends, during the commit, when the rows may have changed: call it again with the
-same arguments. Four more things to know:
+same arguments. Five more things to know:
 
 - **A changed cadence counts from now.** The next fire is the new cadence's first one after the call. Move a nightly job
   from 02:00 to 01:30 at 01:45 and that night has no run, so make such a change by day.
@@ -92,6 +96,8 @@ same arguments. Four more things to know:
 - **A definition that comes back catches up.** It kept its next fire while it was off, so when a later call declares
   it again its `CatchUp` policy decides which missed runs fire ([Overlap and catch-up](#overlap-and-catch-up)).
 - **Jobs already enqueued run,** and a fire that has already begun when the change commits completes with the old args.
+- **When the new args name other [secrets](workers-and-concurrency.md#ready-made-workers),** declare the old and the new
+  ones together, replace the schedules, then drop the old ones, or jobs fail with `not declared` until a retry.
 
 **To stop a declared definition at run time, pause it.** `Active` is the declaration's switch; a pause is
 the operator's, and nothing that declares a definition writes it — not a start, not the reconcile, not

@@ -128,28 +128,28 @@ runID, err := flywheel.SeedRun(ctx, db, flywheel.RunSeed{
 
 The ready-made workers (`exec`, `shell`, `python`, `mage` and `http`) replace the value of each secret they know with
 `[secret:NAME]`, in the captured stdout, stderr and response body and in the error, before anything is stored or logged.
-They know the ones [`flywheel.yaml` declares](local-daemon.md#secrets), or the `workers.Secrets` your program gives them.
-A job doesn't have to ask for a secret to have it masked.
+They know the ones [`flywheel.yaml` declares](local-daemon.md#secrets), or those
+[your program gives them](workers-and-concurrency.md#ready-made-workers). A job doesn't have to ask for a secret to have
+it masked.
 
-They find a value as it is, percent-encoded or decoded as in a URL, escaped for JSON, and in base64, alone or inside a
-longer text, as in HTTP Basic. Some parts of a value are found by themselves: each line of a value of several, unless it is
-short or mostly punctuation; the password of a URL; and the user and the path of an `http` or `https` URL without one.
+They find a value as it is, and as URLs, JSON and base64 write it. They also find a line of a longer value, the password
+in a URL, and the start of a value where the output breaks off.
+[The `Secrets` documentation](https://pkg.go.dev/github.com/mrz1836/go-flywheel/workers#Secrets) has the exact rules.
 
 **It is a safety net, not a boundary.** These get past it:
 
 - **A value of fewer than 8 bytes.** Hiding `1234` would hide ordinary output. `serve` warns about such a secret by name.
-- **A value that a command changes:** reversed, split, hashed, in another case, in hexadecimal, escaped for HTML, escaped
-  twice, or in base64 whose lines are indented.
-- **Any other part of a value,** apart from its start at the very end of the output, where a command that is killed can
-  leave one. So declare the token, and not the URL around it.
+- **A value that a command changes,** by reversing, splitting or hashing it, say.
+- **Most parts of a value,** such as one parameter of a URL that is a secret. Declare the part that is secret by itself:
+  the token, not the URL around it.
 - **A value the process has not read.** It masks the last two values it read of each secret. A command that reads the
   secret's file itself, just after a rotation, can print a newer one, and one that keeps an old value through two
   rotations can print that.
 - **What the workers don't capture:** a file the command writes, and the output, errors and log lines of a worker of your
   own.
 
-Masking takes a few milliseconds. In the rare output that is full of near matches of a long secret it stops, and the rest is
-replaced with `[rest not shown: too many near matches of a secret]`.
+Output that ends in `[rest not shown: too many near matches of a secret]` was so full of text like a long secret that
+masking all of it would have taken too long.
 
 If a value got out, change it at its source. Then remove what holds it: `flywheel jobs delete --purge <id>` erases a job
 with its runs.
