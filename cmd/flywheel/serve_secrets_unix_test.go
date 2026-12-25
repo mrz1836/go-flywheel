@@ -41,8 +41,7 @@ func startServeProcess(t *testing.T, path string, env ...string) *serveProcess {
 func startServeWith(t *testing.T, path string, change func(*exec.Cmd)) *serveProcess {
 	t.Helper()
 	p := launchServe(t, path, change)
-	require.Eventually(t, func() bool { return strings.Contains(p.log.String(), "flywheel serve: started") },
-		serveStopWait, 20*time.Millisecond, "serve started")
+	p.awaitLog(t, "flywheel serve: started")
 	return p
 }
 
@@ -61,6 +60,13 @@ func launchServe(t *testing.T, path string, change func(*exec.Cmd)) *serveProces
 	defer signal.Stop(hangups)
 	require.NoError(t, p.cmd.Start())
 	return p
+}
+
+// awaitLog waits until serve has logged text.
+func (p *serveProcess) awaitLog(t *testing.T, text string) {
+	t.Helper()
+	require.Eventually(t, func() bool { return strings.Contains(p.log.String(), text) },
+		reloadWait, 10*time.Millisecond, "serve logs %q", text)
 }
 
 // stop ends serve as a supervisor does, and returns all it logged.
@@ -183,7 +189,7 @@ schedules:`+
 			err := db.ex.QueryRow(t.Context(), `SELECT count(DISTINCT CAST(j.args AS TEXT)) FROM jobs j
 				JOIN job_runs r ON r.job_id = j.id WHERE r.outcome = 'error'`).Scan(&failed)
 			return err == nil && failed == len(slugs)
-		}, serveStopWait, 50*time.Millisecond, "an attempt of each schedule failed")
+		}, reloadWait, 50*time.Millisecond, "an attempt of each schedule failed")
 	})
 	log := serve.stop(t)
 	withDB(t, config, func(db *database) { dump = dumpDatabase(t, db) })
@@ -237,7 +243,7 @@ func TestServeRoleSchedulerReadsNoSecret(t *testing.T) {
 		require.Eventually(t, func() bool {
 			var fired int
 			return db.ex.QueryRow(t.Context(), `SELECT count(*) FROM jobs`).Scan(&fired) == nil && fired > 0
-		}, serveStopWait, 50*time.Millisecond, "the schedule fires")
+		}, reloadWait, 50*time.Millisecond, "the schedule fires")
 	})
 	assert.Empty(t, linesWith(serve.stop(t), "a declared secret has a problem"))
 }

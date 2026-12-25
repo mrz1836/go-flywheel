@@ -271,16 +271,21 @@ func TestPlainSecretInAScheduleIsRefused(t *testing.T) {
 			check(t, "http", `url: "https://x.test", headers: {`+header+`: "TEXT"}`, "http.headers."+header)
 		})
 	}
-	for worker, source := range map[string]string{"exec": "command: x", "shell": "inline: x", "python": "module: x", "mage": "targets: [x]"} {
-		for _, name := range []string{
-			"TOKEN", "github_Token", "MY_SECRET", "db_password", "Smtp_Passwd", "STRIPE_API_KEY", "api_key",
-			"DJANGO_SECRET_KEY", "aws_secret_access_key",
-		} {
-			t.Run(worker+" "+name, func(t *testing.T) {
-				t.Parallel()
-				check(t, worker, source+`, env: {`+name+`: "TEXT"}`, worker+".env."+name)
-			})
-		}
+	for _, name := range []string{
+		"TOKEN", "github_Token", "MY_SECRET", "db_password", "Smtp_Passwd", "STRIPE_API_KEY", "api_key",
+		"DJANGO_SECRET_KEY", "aws_secret_access_key",
+	} {
+		t.Run("exec "+name, func(t *testing.T) {
+			t.Parallel()
+			check(t, "exec", `command: x, env: {`+name+`: "TEXT"}`, "exec.env."+name)
+		})
+	}
+	// The rule reads the field and the name alone, so one name is enough for each other worker.
+	for worker, source := range map[string]string{"shell": "inline: x", "python": "module: x", "mage": "targets: [x]"} {
+		t.Run(worker, func(t *testing.T) {
+			t.Parallel()
+			check(t, worker, source+`, env: {TOKEN: "TEXT"}`, worker+".env.TOKEN")
+		})
 	}
 
 	t.Run("a url's password", func(t *testing.T) {

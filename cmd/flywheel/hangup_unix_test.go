@@ -17,26 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// hangupConfig writes a config over a SQLite file in a directory of its own, at log
-// level info, with the given schedules, and returns its path.
-func hangupConfig(t *testing.T, schedules string) string {
-	t.Helper()
-	dir := t.TempDir()
-	return writeConfigFile(t, "db: {sqlite: "+dir+"/flywheel.db}\nruntime: {poll_interval: 30ms}\nlog: {format: text}\n"+schedules)
-}
-
-// everyHour is a schedules: list of one that never fires in a test.
-func everyHour(slug string) string {
-	return "schedules:\n  - {slug: " + slug + ", every: 1h, worker: exec, exec: {command: \"true\"}}\n"
-}
-
-// awaitLog waits until serve has logged text.
-func (p *serveProcess) awaitLog(t *testing.T, text string) {
-	t.Helper()
-	require.Eventually(t, func() bool { return strings.Contains(p.log.String(), text) },
-		serveStopWait, 10*time.Millisecond, "serve logs %q", text)
-}
-
 // onOwnTerminal returns a change that starts a process with a terminal of its own,
 // though its stdin is /dev/null, and a function that closes the terminal, as closing its
 // window does.
@@ -67,7 +47,7 @@ func onOwnTerminal(t *testing.T) (change func(*exec.Cmd), hangUp func()) {
 // pipe ends it as usual.
 func TestServeOutlivesItsLogPipe(t *testing.T) {
 	t.Parallel()
-	config := hangupConfig(t, "")
+	config := writeConfigFile(t, reloadConfig(sqliteFile(t), "", ""))
 	reader, writer, err := os.Pipe()
 	require.NoError(t, err)
 	serve := launchServe(t, config, func(cmd *exec.Cmd) { cmd.Stderr = writer })
@@ -85,7 +65,7 @@ func TestServeOutlivesItsLogPipe(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotContains(t, string(run.Output), "survived")
 
-		id, open := gatedJob(t, db)
+		id, open := gatedJob(t, db, "default")
 		require.NoError(t, reader.Close())
 		require.NoError(t, serve.cmd.Process.Signal(syscall.SIGTERM))
 		open()
@@ -116,14 +96,14 @@ func TestReloadReadsRegularFilesOnly(t *testing.T) {
 // SIGHUP applies the changed file, says so, and does not end the process.
 func TestHangupReloadsTheDaemon(t *testing.T) {
 	t.Parallel()
-	config := hangupConfig(t, everyHour("before"))
+	config := writeConfigFile(t, reloadConfig(sqliteFile(t), "", hourly("before=1h")))
 	serve := startServeProcess(t, config)
 	assert.NotEmpty(t, linesWith(serve.log.String(), "sighup=reload"), "the started line says what a SIGHUP does")
 	withDB(t, config, func(db *database) {
 		require.Eventually(t, func() bool {
 			views, err := flywheel.ListPeriodics(t.Context(), db.ex)
 			return err == nil && len(views) == 1
-		}, serveStopWait, 10*time.Millisecond, "serve applied the file")
+		}, reloadWait, 10*time.Millisecond, "serve applied the file")
 	})
 
 	body := strings.ReplaceAll(mustRead(t, config), "slug: before", "slug: after")
@@ -145,11 +125,11 @@ func TestHangupReloadsTheDaemon(t *testing.T) {
 func TestHangupInATerminalDrains(t *testing.T) {
 	t.Parallel()
 	inTerminal, hangUp := onOwnTerminal(t)
-	config := hangupConfig(t, "")
+	config := writeConfigFile(t, reloadConfig(sqliteFile(t), "", ""))
 	serve := startServeWith(t, config, inTerminal)
 	assert.NotEmpty(t, linesWith(serve.log.String(), "sighup=stop"))
 	withDB(t, config, func(db *database) {
-		id, open := gatedJob(t, db)
+		id, open := gatedJob(t, db, "default")
 		hangUp()
 		serve.awaitLog(t, "stopping, waiting for the running jobs")
 		require.NoError(t, serve.cmd.Process.Signal(syscall.SIGHUP))
@@ -169,7 +149,7 @@ func TestHangupInATerminalDrains(t *testing.T) {
 func TestIgnoredHangupStaysIgnored(t *testing.T) {
 	t.Parallel()
 	inTerminal, hangUp := onOwnTerminal(t)
-	config := hangupConfig(t, everyHour("before"))
+	config := writeConfigFile(t, reloadConfig(sqliteFile(t), "", hourly("before=1h")))
 	serve := startServeWith(t, config, func(cmd *exec.Cmd) {
 		inTerminal(cmd)
 		self, args := cmd.Path, cmd.Args[1:]
