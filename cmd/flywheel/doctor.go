@@ -115,7 +115,7 @@ func runDoctor(
 	if err != nil {
 		return fmt.Errorf("schedule check failed: %w", err)
 	}
-	schedules := compareSchedules(specs, periodics)
+	schedules, undeclared := compareSchedules(specs, periodics), undeclaredSchedules(cfg, periodics)
 	secretNotes, err := describeSecrets(cfg)
 	if err != nil {
 		return fmt.Errorf("secrets check failed: %w", err)
@@ -154,13 +154,13 @@ func runDoctor(
 		}
 		_, _ = fmt.Fprintln(out, line)
 	}
-	if n := len(schedules.undeclared); n > 0 {
+	if n := len(undeclared); n > 0 {
 		pronoun := "it"
 		if n > 1 {
 			pronoun = "them"
 		}
 		_, _ = fmt.Fprintf(out, "  undeclared:   %d active (%s): serve disables %s on its next start or reload\n",
-			n, strings.Join(schedules.undeclared, ", "), pronoun)
+			n, strings.Join(undeclared, ", "), pronoun)
 	}
 	_, _ = fmt.Fprintf(out, "  secrets:      %d declared\n", len(cfg.Secrets))
 	for _, note := range secretNotes {
@@ -211,23 +211,17 @@ type scheduleReport struct {
 	// missing, inactive, and differs count the declared schedules in each state;
 	// one schedule can be both inactive and different.
 	missing, inactive, differs int
-	// undeclared names the active rows the config does not declare, which serve
-	// disables on its next start or reload.
-	undeclared []string
 }
 
 // compareSchedules compares the declared specs with the database's periodic
-// rows. Each spec is checked for a missing, inactive, or differing row, and
-// every active row no spec declares is listed as undeclared.
+// rows. Each spec is checked for a missing, inactive, or differing row.
 func compareSchedules(specs []flywheel.PeriodicSpec, rows []flywheel.PeriodicView) scheduleReport {
 	bySlug := make(map[string]*flywheel.PeriodicView, len(rows))
 	for i := range rows {
 		bySlug[rows[i].Slug] = &rows[i]
 	}
 	report := scheduleReport{notes: make([]string, len(specs))}
-	declared := make(map[string]bool, len(specs))
 	for i, spec := range specs {
-		declared[spec.Slug] = true
 		row, ok := bySlug[spec.Slug]
 		if !ok {
 			report.missing++
@@ -244,11 +238,6 @@ func compareSchedules(specs []flywheel.PeriodicSpec, rows []flywheel.PeriodicVie
 			notes = append(notes, "[differs ("+strings.Join(fields, ", ")+"): serve updates it on its next start or reload]")
 		}
 		report.notes[i] = strings.Join(notes, " ")
-	}
-	for i := range rows {
-		if rows[i].Active && !declared[rows[i].Slug] {
-			report.undeclared = append(report.undeclared, rows[i].Slug)
-		}
 	}
 	return report
 }
