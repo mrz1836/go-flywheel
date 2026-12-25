@@ -152,7 +152,7 @@ func pausedQueueSuite(t *testing.T, db Executor, concurrency int) {
 // TestAPausedQueueIsNotClaimedWithinOneRefresh runs the suite on SQLite.
 func TestAPausedQueueIsNotClaimedWithinOneRefresh(t *testing.T) {
 	t.Parallel()
-	pausedQueueSuite(t, newWALFileDB(t), 1)
+	pausedQueueSuite(t, newDB(t), 1)
 }
 
 // TestResumingAQueueResumesClaims proves a Runner whose every queue is paused
@@ -163,7 +163,7 @@ func TestAPausedQueueIsNotClaimedWithinOneRefresh(t *testing.T) {
 // once.
 func TestResumingAQueueResumesClaims(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	w := &queueWorker{}
 	operator := WithActor(context.Background(), queueOperator)
 	require.NoError(t, PauseQueue(operator, db, "a"))
@@ -233,7 +233,7 @@ func TestARunnerKeepsItsLastPausedSetWhenARefreshFails(t *testing.T) {
 	t.Parallel()
 	t.Run("after a successful read", func(t *testing.T) {
 		t.Parallel()
-		db := newWALFileDB(t)
+		db := newDB(t)
 		var fail atomic.Bool
 		failQueueStateReads(t, db, &fail)
 		operator := WithActor(context.Background(), queueOperator)
@@ -260,7 +260,7 @@ func TestARunnerKeepsItsLastPausedSetWhenARefreshFails(t *testing.T) {
 	})
 	t.Run("before any read succeeds", func(t *testing.T) {
 		t.Parallel()
-		db := newWALFileDB(t)
+		db := newDB(t)
 		var fail atomic.Bool
 		failQueueStateReads(t, db, &fail)
 		require.NoError(t, PauseQueue(WithActor(context.Background(), queueOperator), db, "a"))

@@ -105,7 +105,7 @@ func soleTakeoverSuite(t *testing.T, db Executor) {
 // TestASoleSchedulerLeadsAtOnceOverAnUnexpiredLease runs the takeover on SQLite.
 func TestASoleSchedulerLeadsAtOnceOverAnUnexpiredLease(t *testing.T) {
 	t.Parallel()
-	soleTakeoverSuite(t, newWALFileDB(t))
+	soleTakeoverSuite(t, newDB(t))
 }
 
 // TestASoleSchedulerTicksWithinOneInterval proves a sole Scheduler started over a
@@ -171,7 +171,7 @@ func soleDeposesSuite(t *testing.T, db Executor) {
 // TestASoleSchedulerDeposesALivePredecessor runs the proof on SQLite.
 func TestASoleSchedulerDeposesALivePredecessor(t *testing.T) {
 	t.Parallel()
-	soleDeposesSuite(t, newWALFileDB(t))
+	soleDeposesSuite(t, newDB(t))
 }
 
 // TestASoleSchedulerTakesTheLeaseOnItsFirstCampaignAlone proves a first campaign
@@ -179,7 +179,7 @@ func TestASoleSchedulerDeposesALivePredecessor(t *testing.T) {
 // by for a live lease.
 func TestASoleSchedulerTakesTheLeaseOnItsFirstCampaignAlone(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	abandonLease(t, db, "dead")
 	var campaigns atomic.Int64
 	session := db.session()

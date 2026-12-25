@@ -789,7 +789,7 @@ func TestReconcileOnceLogsFailures(t *testing.T) {
 // once its next fire time arrives.
 func TestSchedulerRunRecreatesADeletedPeriodicAndFiresIt(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	h := &captureHandler{}
 	clock := clock.NewSimulatedClock(time.Now().UTC().Truncate(time.Second))
 	s := newSchedulerCfg(t, SchedulerConfig{

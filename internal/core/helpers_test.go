@@ -2,8 +2,8 @@ package core
 
 import (
 	"context"
-	"fmt"
-	"sync/atomic"
+	"net/url"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -11,24 +11,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// dbSeq disambiguates the per-test shared-cache in-memory DSN.
+// newBareSQLite opens a fresh SQLite database with NO schema applied: a file in
+// the test's temp directory, configured as the runbook asks a host to configure
+// one. It is the open half every SQLite fixture in the package shares, so the DSN
+// and the cleanup are written once: newDB migrates on top of it,
+// newDBWithIndexKinds installs a reduced schema on top of it, and the migrate
+// tests use it directly to exercise Migrate from scratch.
 //
-//nolint:gochecknoglobals // sequence counter for per-test DSN uniqueness
-var dbSeq atomic.Uint64
-
-// newBareSQLite opens a fresh in-memory SQLite database with NO schema applied.
-// It is the open half every SQLite fixture in the package shares, so the DSN and
-// the cleanup are written once: newDB migrates on top of it, newDBWithIndexKinds
-// installs a reduced schema on top of it, and the migrate tests use it directly
-// to exercise Migrate from scratch.
+// Cleanup runs in reverse, so the pool closes before its directory is removed.
 func newBareSQLite(t testing.TB) *testDB {
 	t.Helper()
-	return openTestDB(t, "sqlite", fmt.Sprintf("file:flywheel-test-%d?mode=memory&cache=shared", dbSeq.Add(1)))
+	// The directory is named after the test, and a second case of one name has a
+	// # in it, which ends the path of a file: URI unless it is escaped.
+	path := url.URL{Path: filepath.Join(t.TempDir(), "flywheel.db")}
+	db := openTestDB(t, "sqlite", "file:"+path.EscapedPath()+
+		"?_pragma=journal_mode(WAL)"+
+		"&_pragma=busy_timeout(5000)"+
+		"&_pragma=synchronous(NORMAL)"+
+		"&_pragma=foreign_keys(1)"+
+		"&_txlock=immediate")
+	// The first connection puts the new file in WAL mode. Two that race to do it
+	// don't wait for each other: one fails with "database is locked".
+	if err := db.sql.PingContext(t.Context()); err != nil {
+		t.Fatalf("newBareSQLite: open: %v", err)
+	}
+	return db
 }
 
-// newDB builds a fresh in-memory SQLite database carrying the runtime's full
-// production schema — every table and every index, exactly what a host gets from
-// Migrate. It is the default fixture for the package's functional tests.
+// newDB builds a fresh SQLite database carrying the runtime's full production
+// schema — every table and every index, exactly what a host gets from Migrate. It
+// is the default fixture for the package's functional tests.
 //
 // # Why the whole schema, not a reduced one
 //
@@ -48,16 +60,17 @@ func newBareSQLite(t testing.TB) *testDB {
 // index DDL. A test that wants a deliberately reduced schema calls
 // newDBWithIndexKinds and says at the call site why.
 //
-// # Two deliberate divergences from a production pool
+// # The pool is a host's
 //
-// The DSN uses shared-cache so the runner's claim transaction and a concurrent
-// writer reach the same in-memory database, and the pool is left uncapped.
-// A downstream host that opens a bare `:memory:` database must set
-// SetMaxOpenConns(1), because each pooled connection would otherwise get its own
-// private empty database. That is a workaround for a DSN this fixture does not
-// use, not a stricter setting: capping the pool at one here would turn any test
-// that holds a transaction open while issuing a second query into a deadlock
-// instead of a red assertion.
+// The database is a WAL file, and the pool is left uncapped: a runner, its
+// heartbeat and a scheduler can write while the test reads, each on a connection
+// of its own. The file takes one write transaction at a time, and one begun on the
+// pool is a write from its start. While it is open, a write sent on the pool
+// instead of on the transaction waits out the busy timeout, five seconds, and
+// fails with "database is locked"; a read on the pool sees what was committed
+// before it.
+//
+// A test about an in-memory database calls newSingleConnMemoryDB.
 func newDB(t testing.TB) *testDB {
 	t.Helper()
 	db := newBareSQLite(t)
@@ -67,10 +80,10 @@ func newDB(t testing.TB) *testDB {
 	return db
 }
 
-// newDBWithIndexKinds builds an in-memory SQLite database whose schema carries
-// only the named index kinds — the tables from the schema files, then the
-// IndexSet entries matching kinds and nothing else. Passing no kinds yields a
-// schema with no indexes at all.
+// newDBWithIndexKinds builds a SQLite database whose schema carries only the named
+// index kinds — the tables from the schema files, then the IndexSet entries
+// matching kinds and nothing else. Passing no kinds yields a schema with no
+// indexes at all.
 //
 // It exists to quantify what a kind is worth, and it is derived from IndexSet so
 // it cannot drift from the real set. No functional test may use it: a test that
@@ -188,18 +201,6 @@ func newSingleConnMemoryDB(t *testing.T) *testDB {
 	t.Helper()
 	db := openTestDB(t, "sqlite", ":memory:")
 	db.sql.SetMaxOpenConns(1)
-	require.NoError(t, Migrate(t.Context(), db))
-	return db
-}
-
-// newWALFileDB opens a fresh file-backed SQLite database in WAL mode — the same
-// configuration the local daemon uses — so a Node's runner can write while the
-// test polls the DB to observe progress, without hitting shared-cache LOCKED
-// errors. Migrate stands up the full schema.
-func newWALFileDB(t *testing.T) *testDB {
-	t.Helper()
-	dsn := "file:" + t.TempDir() + "/flywheel.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
-	db := openTestDB(t, "sqlite", dsn)
 	require.NoError(t, Migrate(t.Context(), db))
 	return db
 }

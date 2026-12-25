@@ -50,7 +50,8 @@ func ExampleRegister() {
 
 // ExampleInsert enqueues a typed job onto a SQLite-backed queue.
 func ExampleInsert() {
-	sqlDB, _ := sql.Open("sqlite", "file:example-insert?mode=memory&cache=shared")
+	sqlDB, _ := sql.Open("sqlite", ":memory:")
+	sqlDB.SetMaxOpenConns(1) // each connection to :memory: is a database of its own
 	db := flywheel.WrapSQL(sqlDB)
 	_ = flywheel.Migrate(context.Background(), db)
 
@@ -77,7 +78,8 @@ func (DigestWorker) Defaults() flywheel.InsertOpts {
 // takes its kind's Defaults for every field it leaves zero, and keeps the
 // fields it names.
 func ExampleNewClientWithOptions() {
-	sqlDB, _ := sql.Open("sqlite", "file:example-client-registry?mode=memory&cache=shared")
+	sqlDB, _ := sql.Open("sqlite", ":memory:")
+	sqlDB.SetMaxOpenConns(1) // each connection to :memory: is a database of its own
 	db := flywheel.WrapSQL(sqlDB)
 	_ = flywheel.Migrate(context.Background(), db)
 
@@ -107,7 +109,8 @@ func ExampleNewClientWithOptions() {
 // holding the key, so the caller can join that job instead of dropping the
 // request.
 func ExampleAlreadyEnqueuedError() {
-	sqlDB, _ := sql.Open("sqlite", "file:example-already-enqueued?mode=memory&cache=shared")
+	sqlDB, _ := sql.Open("sqlite", ":memory:")
+	sqlDB.SetMaxOpenConns(1) // each connection to :memory: is a database of its own
 	db := flywheel.WrapSQL(sqlDB)
 	_ = flywheel.Migrate(context.Background(), db)
 	ctx, client := context.Background(), flywheel.NewClient(db)
@@ -161,7 +164,8 @@ func ExampleWaitForJob() {
 // Client enqueues is claimed as soon as its insert commits, rather than at the
 // Runner's next poll, a minute away here.
 func ExampleNewWakeups() {
-	sqlDB, _ := sql.Open("sqlite", "file:example-wakeups?mode=memory&cache=shared")
+	sqlDB, _ := sql.Open("sqlite", ":memory:")
+	sqlDB.SetMaxOpenConns(1) // each connection to :memory: is a database of its own
 	db := flywheel.WrapSQL(sqlDB)
 	_ = flywheel.Migrate(context.Background(), db)
 
@@ -541,7 +545,8 @@ func ExampleCancel() {
 // it and reports the outcome the Runner records for it. A middleware can also
 // hand the worker a context of its own: a span, a tenant, a deadline policy.
 func ExampleRunnerConfig_middleware() {
-	sqlDB, _ := sql.Open("sqlite", "file:example-middleware?mode=memory&cache=shared")
+	sqlDB, _ := sql.Open("sqlite", ":memory:")
+	sqlDB.SetMaxOpenConns(1) // each connection to :memory: is a database of its own
 	db := flywheel.WrapSQL(sqlDB)
 	_ = flywheel.Migrate(context.Background(), db)
 	reg := flywheel.NewRegistry()

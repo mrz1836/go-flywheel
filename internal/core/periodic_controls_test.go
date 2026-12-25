@@ -866,7 +866,7 @@ func TestSourceRecordsTheLastWriter(t *testing.T) {
 // resume and another restart, the schedule fires at its next fire time.
 func TestSchedulerRunKeepsAPausedScheduleFromFiring(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	clock := clock.NewSimulatedClock(time.Now().UTC().Truncate(time.Second))
 	start := func(h *captureHandler) func() {
 		t.Helper()

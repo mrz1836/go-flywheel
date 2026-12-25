@@ -302,5 +302,5 @@ func injectedClockSuite(t *testing.T, open dbOpener, newDriver clockDriverFunc) 
 // TestInjectedClockStillControlsTime runs injectedClockSuite on SQLite.
 func TestInjectedClockStillControlsTime(t *testing.T) {
 	t.Parallel()
-	injectedClockSuite(t, walFileOpener, sqliteClockDriver)
+	injectedClockSuite(t, sqliteOpener, sqliteClockDriver)
 }

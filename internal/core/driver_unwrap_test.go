@@ -41,7 +41,7 @@ func TestWrappedDriverKeepsItsSettings(t *testing.T) {
 
 	t.Run("CompleteTx refuses a fan-out over the wrapped limit", func(t *testing.T) {
 		t.Parallel()
-		e := newLedgerEnv(t, walFileOpener, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs]) (Result, error) {
+		e := newLedgerEnv(t, sqliteOpener, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs]) (Result, error) {
 			return Result{}, e.postAndComplete(ctx, job, Result{FollowUps: []FollowUp{{Kind: "a"}, {Kind: "b"}}})
 		}, InsertOpts{}, func(cfg *RunnerConfig) {
 			d, err := NewSQLiteDriverWithOptions(cfg.DB, SQLiteOpts{

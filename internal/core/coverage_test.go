@@ -364,7 +364,7 @@ func TestStepRunnerDequeueErrorPropagates(t *testing.T) {
 // is cancelled, then returns that cancellation.
 func TestRunnerRunStopsOnContextCancel(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	reg := NewRegistry()
 	Register(reg, &successWorker{})
 	r := newRunner(t, db, reg)
@@ -396,7 +396,7 @@ func TestRunnerRunStopsOnContextCancel(t *testing.T) {
 // returns that cancellation.
 func TestSchedulerRunStopsOnContextCancel(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	sched := newScheduler(t, db)
 	sched.tickInterval = 5 * time.Millisecond
 	sched.sweepInterval = 5 * time.Millisecond

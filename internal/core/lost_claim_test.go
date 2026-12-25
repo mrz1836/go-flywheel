@@ -91,7 +91,7 @@ func lostClaimSuite(t *testing.T, open dbOpener) {
 // TestLostClaimCancelsTheWorker runs lostClaimSuite on SQLite.
 func TestLostClaimCancelsTheWorker(t *testing.T) {
 	t.Parallel()
-	lostClaimSuite(t, walFileOpener)
+	lostClaimSuite(t, sqliteOpener)
 }
 
 // TestCancelOnLostClaimNeedsTheHeartbeat proves the setting is refused where no

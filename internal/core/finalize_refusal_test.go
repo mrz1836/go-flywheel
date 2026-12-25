@@ -21,7 +21,7 @@ import (
 
 func TestRefusedResultDiscardsTheJob(t *testing.T) {
 	t.Parallel()
-	refusedResultSuite(t, walFileOpener)
+	refusedResultSuite(t, sqliteOpener)
 }
 
 // refusedResultSuite runs one attempt whose finalize cannot store what its worker
@@ -256,7 +256,7 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 // drain, which reports only what it could not record.
 func TestRefusedResultEndsRunUntilIdle(t *testing.T) {
 	t.Parallel()
-	e := newLedgerEnv(t, walFileOpener, func(context.Context, *ledgerEnv, *Job[ledgerArgs]) (Result, error) {
+	e := newLedgerEnv(t, sqliteOpener, func(context.Context, *ledgerEnv, *Job[ledgerArgs]) (Result, error) {
 		return Result{Barrier: &Barrier{Kind: "finalize"}}, nil
 	}, InsertOpts{})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -270,7 +270,7 @@ func TestRefusedResultEndsRunUntilIdle(t *testing.T) {
 // only the output is dropped, and the run says so.
 func TestUnstorableOutputKeepsTheVerdict(t *testing.T) {
 	t.Parallel()
-	keptVerdictSuite(t, walFileOpener, math.NaN())
+	keptVerdictSuite(t, sqliteOpener, math.NaN())
 }
 
 // keptVerdictSuite runs one attempt per verdict, each with output, which the
@@ -352,7 +352,7 @@ func TestOnlyTheOutputsOwnDataErrorIsARefusal(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			e := newLedgerEnv(t, walFileOpener, func(context.Context, *ledgerEnv, *Job[ledgerArgs]) (Result, error) {
+			e := newLedgerEnv(t, sqliteOpener, func(context.Context, *ledgerEnv, *Job[ledgerArgs]) (Result, error) {
 				return Result{Output: tc.output, FollowUps: []FollowUp{{Kind: "child"}}}, nil
 			}, InsertOpts{})
 			var failed atomic.Bool

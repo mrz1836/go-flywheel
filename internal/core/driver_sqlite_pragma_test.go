@@ -82,7 +82,7 @@ func TestSQLitePragmaCheckAcceptsHardenedFile(t *testing.T) {
 }
 
 // TestSQLitePragmaCheckAcceptsInMemoryShapes proves both real in-memory shapes —
-// bare :memory: with a single connection, and the library's own shared-cache DSN
+// bare :memory: with a single connection, and a shared-cache DSN with several
 // — construct successfully. An in-memory database cannot use WAL, so the check
 // exempts journal_mode for it.
 func TestSQLitePragmaCheckAcceptsInMemoryShapes(t *testing.T) {

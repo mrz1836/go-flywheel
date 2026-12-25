@@ -44,11 +44,12 @@ func ExampleNewMiddleware() {
 	defer func() { _ = tp.Shutdown(context.Background()) }()
 	tracer := tp.Tracer("example")
 
-	sqlDB, err := sql.Open("sqlite", "file:example-otel?mode=memory&cache=shared")
+	sqlDB, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		panic(err)
 	}
 	defer func() { _ = sqlDB.Close() }()
+	sqlDB.SetMaxOpenConns(1) // each connection to :memory: is a database of its own
 	db := flywheel.WrapSQL(sqlDB)
 	if err = flywheel.Migrate(context.Background(), db); err != nil {
 		panic(err)

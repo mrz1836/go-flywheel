@@ -111,7 +111,7 @@ func TestSchedulerPruneRetentionDisabledIsNoOp(t *testing.T) {
 
 func TestSchedulerRunFiresRetentionOnCadence(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t) // file-backed WAL so the Run goroutine and the poll don't deadlock
+	db := newDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
 
 	seedFinished(t, db, "old-done", StateSucceeded, now.Add(-30*24*time.Hour))

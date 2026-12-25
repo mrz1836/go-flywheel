@@ -108,8 +108,6 @@ func TestRunnerConvertsBeforeItClaimsSQLite(t *testing.T) {
 		go func() { done <- r.Run(fixedClockCtx(gateNow())) }()
 
 		assert.Equal(t, "due", receive(t, ran))
-		// Stop, not a cancelled context, which would cut the finalize off, close
-		// its connection and drop the in-memory database with it.
 		r.Stop()
 		require.NoError(t, <-done)
 		assert.Zero(t, countRows(t, db, "job_runs WHERE job_id = $1", "later"), "a job due in three hours waits")

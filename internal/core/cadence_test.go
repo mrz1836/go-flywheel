@@ -472,7 +472,7 @@ func tickAcrossClockChangesSuite(t *testing.T, open dbOpener) {
 	} {
 		t.Run(night.name, func(t *testing.T) {
 			t.Parallel()
-			db := concurrentDB(t, open)
+			db := open(t)
 			from := utc(t, night.from).In(newYork)
 			schedules := map[string]string{"zoned": "CRON_TZ=America/New_York " + night.cron, "plain": night.cron}
 			for slug, expr := range schedules {

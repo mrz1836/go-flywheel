@@ -19,7 +19,7 @@ import (
 
 func TestDBLimiterStatements(t *testing.T) {
 	t.Parallel()
-	dbLimiterSuite(t, walFileOpener)
+	dbLimiterSuite(t, sqliteOpener)
 }
 
 // limiterBucket reads resource's bucket row.

@@ -24,47 +24,47 @@ import (
 
 func TestCompleteTxCommitsWriteAndCompletionTogether(t *testing.T) {
 	t.Parallel()
-	completeTxCommitsSuite(t, walFileOpener)
+	completeTxCommitsSuite(t, sqliteOpener)
 }
 
 func TestCompleteTxRollbackLeavesJobToRunner(t *testing.T) {
 	t.Parallel()
-	completeTxRollbackSuite(t, walFileOpener)
+	completeTxRollbackSuite(t, sqliteOpener)
 }
 
 func TestCompleteTxAfterLostClaimFails(t *testing.T) {
 	t.Parallel()
-	completeTxLostClaimSuite(t, walFileOpener)
+	completeTxLostClaimSuite(t, sqliteOpener)
 }
 
 func TestHeartbeatStopsQuietlyAfterCompleteTx(t *testing.T) {
 	t.Parallel()
-	completeTxHeartbeatSuite(t, walFileOpener)
+	completeTxHeartbeatSuite(t, sqliteOpener)
 }
 
 func TestCompleteTxLateErrorKeepsTheCompletion(t *testing.T) {
 	t.Parallel()
-	completeTxLateErrorSuite(t, walFileOpener)
+	completeTxLateErrorSuite(t, sqliteOpener)
 }
 
 func TestCompleteTxCancelledContextLeavesJobToRunner(t *testing.T) {
 	t.Parallel()
-	completeTxCancelledSuite(t, walFileOpener)
+	completeTxCancelledSuite(t, sqliteOpener)
 }
 
 func TestCompleteTxEnqueuesFollowUpsWithTheCommit(t *testing.T) {
 	t.Parallel()
-	completeTxFollowUpsSuite(t, walFileOpener)
+	completeTxFollowUpsSuite(t, sqliteOpener)
 }
 
 func TestCompleteTxWakesFollowUpsAfterTheCommit(t *testing.T) {
 	t.Parallel()
-	completeTxWakesSuite(t, walFileOpener)
+	completeTxWakesSuite(t, sqliteOpener)
 }
 
 func TestCompleteTxStatementCounts(t *testing.T) {
 	t.Parallel()
-	completeTxStatementSuite(t, walFileOpener)
+	completeTxStatementSuite(t, sqliteOpener)
 }
 
 // --- fixtures ---------------------------------------------------------------
@@ -763,7 +763,7 @@ func TestCompleteTxRefusesMisuse(t *testing.T) {
 
 	t.Run("a nil job, or one the Runner did not build", func(t *testing.T) {
 		t.Parallel()
-		db := walFileOpener(t)
+		db := sqliteOpener(t)
 		tx := beginTx(t, db)
 		requireInvalid(t, CompleteTx[ledgerArgs](ctx, tx, nil, Result{}), "job")
 		requireInvalid(t, CompleteTx(ctx, tx, &Job[ledgerArgs]{ID: ids.NewID()}, Result{}), "job")
@@ -778,7 +778,7 @@ func TestCompleteTxRefusesMisuse(t *testing.T) {
 			defer mu.Unlock()
 			errs[name] = err
 		}
-		e := newLedgerEnv(t, walFileOpener, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs]) (Result, error) {
+		e := newLedgerEnv(t, sqliteOpener, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs]) (Result, error) {
 			tx, err := e.db.Begin(ctx)
 			if err != nil {
 				return Result{}, err

@@ -17,7 +17,7 @@ import (
 // platform on top of flywheel: periodic ingestion, fan-out DAGs, retries with
 // backoff, rate-limit handling via snooze, crash recovery, idempotent enqueue,
 // the outbox pattern, observability, and retention. Every scenario drives
-// through the public API on an in-memory SQLite database.
+// through the public API on a SQLite database.
 
 // --- shared real-world test helpers -----------------------------------------
 //

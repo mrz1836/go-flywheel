@@ -91,7 +91,7 @@ func reclaimGraceSuite(t *testing.T, open dbOpener, newDriver func(Executor, Dri
 // TestReclaimGraceDelaysTheSweep runs reclaimGraceSuite on SQLite.
 func TestReclaimGraceDelaysTheSweep(t *testing.T) {
 	t.Parallel()
-	reclaimGraceSuite(t, walFileOpener, func(db Executor, opts DriverOpts) Driver {
+	reclaimGraceSuite(t, sqliteOpener, func(db Executor, opts DriverOpts) Driver {
 		d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{DriverOpts: opts, SkipPragmaCheck: true})
 		require.NoError(t, err)
 		return d
@@ -103,7 +103,7 @@ func TestReclaimGraceDelaysTheSweep(t *testing.T) {
 // lands after the lease lapsed, and before the sweep took it, still holds.
 func TestARenewalInsideTheGraceStillHoldsTheClaim(t *testing.T) {
 	t.Parallel()
-	db := walFileOpener(t)
+	db := sqliteOpener(t)
 	d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{SkipPragmaCheck: true})
 	require.NoError(t, err)
 	now := time.Now().UTC()

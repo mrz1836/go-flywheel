@@ -164,7 +164,7 @@ func TestPeriodicOverlapAllowIsTodaysBehavior(t *testing.T) {
 // bucket of its own, and in every round exactly one fire is live afterwards.
 func overlapSkipTwoSchedulersSuite(t *testing.T, open dbOpener) {
 	t.Helper()
-	db := concurrentDB(t, open)
+	db := open(t)
 	t0 := periodicClock()
 	at := pauseClock(t0)
 	require.NoError(t, UpsertPeriodic(at(0), db, PeriodicSpec{

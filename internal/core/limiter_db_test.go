@@ -487,7 +487,7 @@ func TestDBLimiterSweepHonorsCancellation(t *testing.T) {
 // its context is cancelled.
 func TestDBLimiterRunSweeperStopsOnContextCancel(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	lim, err := NewDBLimiter(db, DBLimiterConfig{
 		MaxConcurrent: 1, HoldTTL: time.Minute, SweepInterval: time.Millisecond,
 	})

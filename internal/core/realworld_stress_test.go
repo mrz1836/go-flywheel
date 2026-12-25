@@ -14,7 +14,7 @@ import (
 )
 
 // realworld_stress_test.go drives bounded throughput and chaos scenarios sized
-// for a single-writer in-memory SQLite database: hundreds–low-thousands of jobs,
+// for a single-writer SQLite database: hundreds–low-thousands of jobs,
 // short wall time, fully deterministic. The exactly-once guarantees are the same
 // ones a data-intelligence platform leans on when it drains a backlog or recovers
 // from a crashed executor.
@@ -311,14 +311,6 @@ func TestRealWorldStressRunnerRestartResumesCleanly(t *testing.T) {
 	db := newDB(t)
 	ctx := context.Background()
 
-	// Pin one connection open so the shared-cache in-memory database survives the
-	// brief idle gap between the two runners (the cache is dropped when its last
-	// connection closes).
-	sqlDB := sqlDBOf(t, db)
-	keepAlive, err := sqlDB.Conn(ctx)
-	require.NoError(t, err)
-	defer func() { _ = keepAlive.Close() }()
-
 	const total = 400
 	const stopAfter = 100
 
@@ -337,7 +329,7 @@ func TestRealWorldStressRunnerRestartResumesCleanly(t *testing.T) {
 
 	// First runner: stops itself after exactly stopAfter jobs.
 	r1 := newRunner(t, db, reg)
-	err = r1.RunUntilIdle(stopCtx)
+	err := r1.RunUntilIdle(stopCtx)
 	require.ErrorIs(t, err, context.Canceled, "the first runner stops on cancel")
 	require.EqualValues(t, stopAfter, tracker.distinct(), "the first runner stopped mid-backlog")
 

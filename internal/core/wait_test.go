@@ -480,7 +480,7 @@ func assertWaitFollowsARealRunner(t *testing.T, db Executor, newRunner func(*Reg
 
 func TestWaitForJobFollowsARealRunner(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	assertWaitFollowsARealRunner(t, db, func(reg *Registry) *Runner { return rwRunner(t, db, reg) })
 }
 
@@ -567,6 +567,6 @@ func assertEnqueueOrJoinRunsTheWorkOnce(
 
 func TestEnqueueOrJoinThenWaitRunsTheWorkOnce(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	assertEnqueueOrJoinRunsTheWorkOnce(t, db, func(reg *Registry) *Runner { return rwRunner(t, db, reg) }, 5, false)
 }

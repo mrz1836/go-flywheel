@@ -93,7 +93,7 @@ func TestSchedulerSampleHealthReturnsSnapshot(t *testing.T) {
 
 func TestSchedulerRunEmitsHealthHeartbeatOnCadence(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t) // file-backed WAL so the Run goroutine and the sampler don't deadlock
+	db := newDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
@@ -259,7 +259,7 @@ func TestNewSchedulerRefusesAnEmptyHealthQueue(t *testing.T) {
 // builds no heartbeat activity, and a Scheduler ticking without one logs none.
 func TestSchedulerRunNoHeartbeatWhenIntervalZero(t *testing.T) {
 	t.Parallel()
-	db := newWALFileDB(t)
+	db := newDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	ctx := clockCtx(context.Background(), clock.NewFixedClock(now))
 
