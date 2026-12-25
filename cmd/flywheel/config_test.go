@@ -272,6 +272,64 @@ func TestExplicitConfigMustExist(t *testing.T) {
 	assert.Contains(t, out, defaultConfigPath())
 }
 
+// TestValidateConfigNamesTheFirstMistake proves what validateConfig says of each mistake,
+// and which one it names of several: the config starts with all of them, and each step
+// repairs the one that was named.
+func TestValidateConfigNamesTheFirstMistake(t *testing.T) {
+	t.Parallel()
+	cfg := &Config{
+		Runtime: RuntimeConfig{
+			Concurrency: 4, Role: "both", Retention: Duration(-time.Hour), DefaultTimeout: Duration(-time.Second), DrainTimeout: Duration(-time.Second),
+		},
+		Schedules: []ScheduleEntry{
+			{Worker: "bogus", Cron: "* * * * *", Every: Duration(-5 * time.Minute)},
+			{Slug: "a", Worker: "http", Every: Duration(time.Hour)},
+			{Slug: "c", Worker: "shell", Every: Duration(time.Hour)},
+			{Slug: "d", Worker: "python", Every: Duration(time.Hour)},
+			{Slug: "e", Worker: "mage"},
+		},
+	}
+	runtime, a, b, c, d, e := &cfg.Runtime, &cfg.Schedules[0], &cfg.Schedules[1], &cfg.Schedules[2], &cfg.Schedules[3], &cfg.Schedules[4]
+	for _, mistake := range []struct {
+		want   string
+		repair func()
+	}{
+		{"sqlite requires concurrency 1 (got 4); set a postgres dsn to raise it", func() { cfg.DB.Postgres = "postgres://x" }},
+		{`runtime.role "both" is not all, runner, or scheduler`, func() { runtime.Role = roleAll }},
+		{"runtime.retention (-1h0m0s) must not be negative; leave it unset to keep finished jobs", func() { runtime.Retention = 0 }},
+		{"runtime.default_timeout (-1s) must not be negative; leave it unset for none", func() { runtime.DefaultTimeout = Duration(time.Minute) }},
+		{"runtime.drain_timeout (-1s) must not be negative; leave it unset to wait for running jobs", func() { runtime.DrainTimeout = 0 }},
+
+		{"schedule[0] is missing a slug", func() { a.Slug = "a" }},
+		{`schedule "a" has unknown worker "bogus" (want exec, http, shell, python, or mage)`, func() { a.Worker = "exec" }},
+		{`schedule "a" (exec) needs an exec.command`, func() { a.Exec = &execSpec{TimeoutSeconds: 61} }},
+		{`schedule "a" (exec) needs an exec.command`, func() { a.Exec.Command = "x" }},
+		{`schedule "a": timeout_seconds (61) is longer than runtime.default_timeout (1m0s), which would end it first`, func() { a.Exec.TimeoutSeconds = 60 }},
+		{`schedule "a": every (-5m0s) must be positive`, func() { a.Every = Duration(time.Hour) }},
+		{`schedule "a" needs exactly one of cron or every`, func() { a.Cron = "" }},
+
+		{`duplicate schedule slug "a"`, func() { b.Slug = "b" }},
+		{`schedule "b" (http) needs an http.url`, func() { b.HTTP = &httpSpec{} }},
+		{`schedule "b" (http) needs an http.url`, func() { b.HTTP.URL = "https://x.test" }},
+
+		{`schedule "c" (shell) needs exactly one of shell.script or shell.inline`, func() { c.Shell = &shellSpec{} }},
+		{`schedule "c" (shell) needs exactly one of shell.script or shell.inline`, func() { c.Shell = &shellSpec{Script: "a", Inline: "b"} }},
+		{`schedule "c" (shell) needs exactly one of shell.script or shell.inline`, func() { c.Shell.Script = "" }},
+
+		{`schedule "d" (python) needs exactly one of python.script, python.module, or python.inline`, func() { d.Python = &pythonSpec{} }},
+		{`schedule "d" (python) needs exactly one of python.script, python.module, or python.inline`, func() { d.Python = &pythonSpec{Module: "a", Inline: "b"} }},
+		{`schedule "d" (python) needs exactly one of python.script, python.module, or python.inline`, func() { d.Python.Module = "" }},
+
+		{`schedule "e" (mage) needs at least one mage.targets entry`, func() { e.Mage = &mageSpec{} }},
+		{`schedule "e" (mage) needs at least one mage.targets entry`, func() { e.Mage.Targets = []string{"x"} }},
+		{`schedule "e" needs exactly one of cron or every`, func() { e.Cron = "* * * * *" }},
+	} {
+		require.EqualError(t, validateConfig(cfg), "config: "+mistake.want)
+		mistake.repair()
+	}
+	require.NoError(t, validateConfig(cfg))
+}
+
 func TestLoadConfigPostgresAllowsHigherConcurrency(t *testing.T) {
 	t.Parallel()
 	cfg, err := LoadConfig(writeConfigFile(t, "db:\n  postgres: postgres://x\nruntime:\n  concurrency: 8\n"))

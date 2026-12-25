@@ -169,8 +169,8 @@ func TestServeCancelsTheRunningJobOnASecondSignal(t *testing.T) {
 // flywheel binary running serve.
 const serveChildEnv = "FLYWHEEL_TEST_SERVE_CONFIG"
 
-// TestServeChild is the process TestServeProcessStopsOnTwoSignals signals: main
-// itself, with its own signal handler. It does nothing in an ordinary run.
+// TestServeChild is the process of each test that starts one to run serve: main itself,
+// with its own signal handler. It does nothing in an ordinary run.
 func TestServeChild(t *testing.T) {
 	config := os.Getenv(serveChildEnv)
 	if config == "" {

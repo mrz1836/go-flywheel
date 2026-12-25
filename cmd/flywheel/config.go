@@ -185,8 +185,9 @@ type RuntimeConfig struct {
 	// below that supervisor's own limit: the kill does not reach a running command.
 	// `serve --drain-timeout` overrides it.
 	DrainTimeout Duration `yaml:"drain_timeout"`
-	// EnvAllowlist names the host environment variables exec jobs inherit. Nil
-	// uses the ExecWorker default (PATH, HOME, SHELL, LANG, TMPDIR).
+	// EnvAllowlist names the host environment variables every command inherits,
+	// whichever worker runs it. Nil uses the workers' default (PATH, HOME, SHELL,
+	// LANG, TMPDIR).
 	EnvAllowlist []string `yaml:"env_allowlist"`
 	// Role is what `serve` runs: "all" (the default) runs the runners and the
 	// scheduler; "runner" runs only the runners, which claim and run jobs;
@@ -422,10 +423,9 @@ func applyDefaults(cfg *Config) {
 	}
 }
 
-// validateConfig checks each schedule entry names a known worker and exactly one
-// schedule, that SQLite (a single writer) keeps concurrency at 1, that retention
-// and intervals are not negative, that no schedule's timeout is longer than the
-// default that would cut it short, and that the role is one serve runs.
+// validateConfig checks that SQLite (a single writer) keeps concurrency at 1, that the
+// role is one serve runs, that retention and timeouts are not negative, and that each
+// schedule entry has a slug of its own and is valid by itself (ScheduleEntry.validate).
 func validateConfig(cfg *Config) error {
 	if cfg.DB.Postgres == "" && cfg.Runtime.Concurrency > 1 {
 		return fmt.Errorf("config: sqlite requires concurrency 1 (got %d); set a postgres dsn to raise it", cfg.Runtime.Concurrency)
@@ -454,40 +454,50 @@ func validateConfig(cfg *Config) error {
 			return fmt.Errorf("config: duplicate schedule slug %q", s.Slug)
 		}
 		seen[s.Slug] = true
-		switch s.Worker {
-		case "exec":
-			if s.Exec == nil || s.Exec.Command == "" {
-				return fmt.Errorf("config: schedule %q (exec) needs an exec.command", s.Slug)
-			}
-		case "http":
-			if s.HTTP == nil || s.HTTP.URL == "" {
-				return fmt.Errorf("config: schedule %q (http) needs an http.url", s.Slug)
-			}
-		case "shell":
-			if s.Shell == nil || countSet(s.Shell.Script, s.Shell.Inline) != 1 {
-				return fmt.Errorf("config: schedule %q (shell) needs exactly one of shell.script or shell.inline", s.Slug)
-			}
-		case "python":
-			if s.Python == nil || countSet(s.Python.Script, s.Python.Module, s.Python.Inline) != 1 {
-				return fmt.Errorf("config: schedule %q (python) needs exactly one of python.script, python.module, or python.inline", s.Slug)
-			}
-		case "mage":
-			if s.Mage == nil || len(s.Mage.Targets) == 0 {
-				return fmt.Errorf("config: schedule %q (mage) needs at least one mage.targets entry", s.Slug)
-			}
-		default:
-			return fmt.Errorf("config: schedule %q has unknown worker %q (want exec, http, shell, python, or mage)", s.Slug, s.Worker)
+		if err := s.validate(cfg.Runtime.DefaultTimeout.Std()); err != nil {
+			return err
 		}
-		if limit, own := cfg.Runtime.DefaultTimeout.Std(), s.timeoutSeconds(); limit > 0 && time.Duration(own) > limit/time.Second {
-			return fmt.Errorf("config: schedule %q: timeout_seconds (%d) is longer than runtime.default_timeout (%s), which would end it first",
-				s.Slug, own, limit)
+	}
+	return nil
+}
+
+// validate checks that the entry names a known worker and gives it what it needs to
+// run, that its timeout is no longer than limit, the default that would cut it short
+// (zero is none), and that it has exactly one of cron and every.
+func (s ScheduleEntry) validate(limit time.Duration) error {
+	switch s.Worker {
+	case "exec":
+		if s.Exec == nil || s.Exec.Command == "" {
+			return fmt.Errorf("config: schedule %q (exec) needs an exec.command", s.Slug)
 		}
-		if s.Every < 0 {
-			return fmt.Errorf("config: schedule %q: every (%s) must be positive", s.Slug, s.Every.Std())
+	case "http":
+		if s.HTTP == nil || s.HTTP.URL == "" {
+			return fmt.Errorf("config: schedule %q (http) needs an http.url", s.Slug)
 		}
-		if (s.Cron == "") == (s.Every == 0) {
-			return fmt.Errorf("config: schedule %q needs exactly one of cron or every", s.Slug)
+	case "shell":
+		if s.Shell == nil || countSet(s.Shell.Script, s.Shell.Inline) != 1 {
+			return fmt.Errorf("config: schedule %q (shell) needs exactly one of shell.script or shell.inline", s.Slug)
 		}
+	case "python":
+		if s.Python == nil || countSet(s.Python.Script, s.Python.Module, s.Python.Inline) != 1 {
+			return fmt.Errorf("config: schedule %q (python) needs exactly one of python.script, python.module, or python.inline", s.Slug)
+		}
+	case "mage":
+		if s.Mage == nil || len(s.Mage.Targets) == 0 {
+			return fmt.Errorf("config: schedule %q (mage) needs at least one mage.targets entry", s.Slug)
+		}
+	default:
+		return fmt.Errorf("config: schedule %q has unknown worker %q (want exec, http, shell, python, or mage)", s.Slug, s.Worker)
+	}
+	if own := s.timeoutSeconds(); limit > 0 && time.Duration(own) > limit/time.Second {
+		return fmt.Errorf("config: schedule %q: timeout_seconds (%d) is longer than runtime.default_timeout (%s), which would end it first",
+			s.Slug, own, limit)
+	}
+	if s.Every < 0 {
+		return fmt.Errorf("config: schedule %q: every (%s) must be positive", s.Slug, s.Every.Std())
+	}
+	if (s.Cron == "") == (s.Every == 0) {
+		return fmt.Errorf("config: schedule %q needs exactly one of cron or every", s.Slug)
 	}
 	return nil
 }
