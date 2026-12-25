@@ -2,9 +2,11 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -105,8 +107,7 @@ func synthesizeRollups(t testing.TB, db Executor, rng *rand.Rand, base time.Time
 		}
 		rows = append(rows, hourRows(hour, aggs, hour)...)
 	}
-	for lo := 0; lo < len(rows); lo += 500 {
-		batch := rows[lo:min(lo+500, len(rows))]
+	for batch := range slices.Chunk(rows, historyBatch) {
 		require.NoError(t, statsHourlyTable.upsert(context.Background(), db, len(batch), statsHourlyArgs(batch)))
 	}
 	// Record the synthesized hours as covered, as the rollup that wrote them would.
@@ -156,18 +157,31 @@ func noiseSeeds(t *testing.T) []uint64 {
 	return []uint64{1, 2, 3}
 }
 
+// forEachNoiseSeed runs check once per seed, each on a database of its own. The
+// seeds are independent, so they run in parallel, each as a subtest that names
+// its seed.
+func forEachNoiseSeed(t *testing.T, check func(t *testing.T, seed uint64)) {
+	t.Helper()
+	for _, seed := range noiseSeeds(t) {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			t.Parallel()
+			check(t, seed)
+		})
+	}
+}
+
 // TestAnomalyNoiseSuiteRaisesNothingOnNormalHistory is the gate on the
 // detector's defaults: a week of evaluations over realistic, noisy, normal
 // history raises not a single anomaly.
 func TestAnomalyNoiseSuiteRaisesNothingOnNormalHistory(t *testing.T) {
 	t.Parallel()
-	for _, seed := range noiseSeeds(t) {
+	forEachNoiseSeed(t, func(t *testing.T, seed uint64) {
 		db := newDB(t)
 		rng := rand.New(rand.NewPCG(seed, 77)) //nolint:gosec // deterministic test data
 		synthesizeRollups(t, db, rng, rollupBase)
 		all := evaluateWeek(t, db, rollupBase)
 		assert.Empty(t, all, "seed %d: normal history must raise nothing", seed)
-	}
+	})
 }
 
 // TestAnomalyNoiseSuiteFlagsRealRegressionsOnce proves the detector is not
@@ -175,7 +189,7 @@ func TestAnomalyNoiseSuiteRaisesNothingOnNormalHistory(t *testing.T) {
 // sustained, are each reported as exactly one onset — and nothing else is.
 func TestAnomalyNoiseSuiteFlagsRealRegressionsOnce(t *testing.T) {
 	t.Parallel()
-	for _, seed := range noiseSeeds(t) {
+	forEachNoiseSeed(t, func(t *testing.T, seed uint64) {
 		db := newDB(t)
 		rng := rand.New(rand.NewPCG(seed, 78)) //nolint:gosec // deterministic test data
 		regressAt, spikeAt := 9*24+5, 11*24+14
@@ -200,7 +214,7 @@ func TestAnomalyNoiseSuiteFlagsRealRegressionsOnce(t *testing.T) {
 		assert.Equal(t, SignalFailureSpike, spike.Signal)
 		assert.Equal(t, rollupBase.Add(time.Duration(spikeAt+1)*time.Hour), spike.Hour)
 		assert.Equal(t, "discard_rate", spike.Metric)
-	}
+	})
 }
 
 // TestAnomaliesReportContinuationsAndDefaults covers the API surface beyond the

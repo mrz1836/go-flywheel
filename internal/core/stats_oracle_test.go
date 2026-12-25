@@ -57,12 +57,15 @@ func checkOracle(t *testing.T, db Executor, rng *rand.Rand, n int) {
 		to := from.Add(time.Duration(1+rng.Int64N(spanMin)) * time.Minute)
 		f := oracleFilters[i%len(oracleFilters)]
 
+		// The window's runs are the same however they are grouped, so they are read
+		// once.
+		raw := rawRuns(t, db, from, to, f)
 		for _, groupBy := range []StatsGroupBy{"", StatsByQueue, StatsByKindQueue} {
 			got, err := Stats(ctx, db, StatsParams{
 				From: from, To: to, Kind: f.Kind, Queue: f.Queue, MaxRawSpan: -1, GroupBy: groupBy,
 			})
 			require.NoError(t, err)
-			wantKinds, wantTotal := rawGroupedStats(t, db, from, to, f, groupBy)
+			wantKinds, wantTotal := groupRawStats(raw, groupBy)
 			require.Equal(t, wantKinds, got.Kinds, "window %s..%s filter %+v grouped %q", from, to, f, groupBy)
 			require.Equal(t, wantTotal, got.Total, "window %s..%s filter %+v grouped %q", from, to, f, groupBy)
 		}
@@ -328,6 +331,7 @@ func checkErrorGroupsOracle(t *testing.T, db Executor, rng *rand.Rand, n int) {
 	p, _, err := readStatsProgress(ctx, db)
 	require.NoError(t, err)
 	spanMin := int64(oracleSpan / time.Minute)
+	rolled := rolledFailures{}
 	groups, lookedBack := 0, 0
 	for i := range n {
 		from := rollupBase.Add(time.Duration(rng.Int64N(spanMin+240)-120) * time.Minute)
@@ -338,7 +342,8 @@ func checkErrorGroupsOracle(t *testing.T, db Executor, rng *rand.Rand, n int) {
 		})
 		require.NoError(t, err)
 		require.Less(t, len(got.Groups), MaxReadLimit, "the oracle compares every group")
-		require.Equal(t, rawErrorGroups(t, db, from, to, kind, p), got.Groups, "window %s..%s kind %q", from, to, kind)
+		want := rawErrorGroupsWith(t, db, from, to, kind, rolled.before(t, db, to, kind, p))
+		require.Equal(t, want, got.Groups, "window %s..%s kind %q", from, to, kind)
 		groups += len(got.Groups)
 		for _, g := range got.Groups {
 			if g.FirstSeen.Before(from) {
@@ -355,18 +360,54 @@ func checkErrorGroupsOracle(t *testing.T, db Executor, rng *rand.Rand, n int) {
 // window or in the rolled hours that start before to.
 func rawErrorGroups(t *testing.T, db Executor, from, to time.Time, kind string, p statsProgress) []ErrorGroup {
 	t.Helper()
-	ctx := context.Background()
-	win, err := aggregateWindow(ctx, db, from, to, statsFilter{Kind: kind})
-	require.NoError(t, err)
-	rolled := windowAgg{groups: map[errorGroupKey]*errorGroupAgg{}}
-	if p.covered() {
-		rolled, err = aggregateWindow(ctx, db, p.From, minTime(p.To, ceilHour(to)), statsFilter{Kind: kind})
-		require.NoError(t, err)
+	return rawErrorGroupsWith(t, db, from, to, kind, rolledFailures{}.before(t, db, to, kind, p))
+}
+
+// rolledRange is what decides which failures of the rolled hours a window looks
+// back over: the Unix end of the range, and the kind.
+type rolledRange struct {
+	end  int64
+	kind string
+}
+
+// rolledFailures remembers those failures, aggregated from raw job_runs, per
+// range: every window that ends past the last rolled hour looks back over the
+// same one, which is all of them. Use it only while neither the runs nor the
+// covered range change.
+type rolledFailures map[rolledRange]map[errorGroupKey]*errorGroupAgg
+
+// before returns the failures of kind in the rolled hours that start before to.
+func (r rolledFailures) before(
+	t *testing.T, db Executor, to time.Time, kind string, p statsProgress,
+) map[errorGroupKey]*errorGroupAgg {
+	t.Helper()
+	if !p.covered() {
+		return nil
 	}
+	end := minTime(p.To, ceilHour(to))
+	key := rolledRange{end: end.Unix(), kind: kind}
+	groups, ok := r[key]
+	if !ok {
+		win, err := aggregateWindow(context.Background(), db, p.From, end, statsFilter{Kind: kind})
+		require.NoError(t, err)
+		groups = win.groups
+		r[key] = groups
+	}
+	return groups
+}
+
+// rawErrorGroupsWith is rawErrorGroups with the failures of the rolled hours
+// before to already read.
+func rawErrorGroupsWith(
+	t *testing.T, db Executor, from, to time.Time, kind string, rolled map[errorGroupKey]*errorGroupAgg,
+) []ErrorGroup {
+	t.Helper()
+	win, err := aggregateWindow(context.Background(), db, from, to, statsFilter{Kind: kind})
+	require.NoError(t, err)
 	out := make([]ErrorGroup, 0, len(win.groups))
 	for key, g := range win.groups {
 		first := g.First
-		if r, ok := rolled.groups[key]; ok && r.First.before(first) {
+		if r, ok := rolled[key]; ok && r.First.before(first) {
 			first = r.First
 		}
 		eg := ErrorGroup{
