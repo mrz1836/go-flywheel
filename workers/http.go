@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -75,9 +77,11 @@ type HTTPWorker struct {
 	// Secrets resolves the ${secret:NAME} references in the job's URL, header values
 	// and body when an attempt starts, and masks their values in the body and the
 	// error it records. An error shows the URL as the job holds it, and only a
-	// general reason when that has a reference. A request that holds a value does
-	// not follow a redirect to another scheme, host or port: the attempt fails, and
-	// names the origin to put in the URL. Nil leaves references as they are and
+	// general reason when that has a reference. The text of a panic in the Doer is
+	// masked too. When the URL has a reference it is left out, unless the panic is an
+	// error of the Go runtime, such as a nil map write. A request that holds a value
+	// does not follow a redirect to another scheme, host or port: the attempt fails,
+	// and names the origin to put in the URL. Nil leaves references as they are and
 	// masks nothing.
 	Secrets *Secrets
 }
@@ -103,6 +107,14 @@ func (w HTTPWorker) Work(ctx context.Context, job *flywheel.Job[HTTPArgs]) (flyw
 	storedURL := job.Args.URL
 	names, _ := secretref.Names(storedURL)
 	secretURL := held.used && len(names) > 0
+	if w.Secrets != nil {
+		// The Runner records the text of a panic in the Doer, or in the body it returned.
+		defer func() {
+			if value := recover(); value != nil {
+				panic(maskPanic(value, held, secretURL))
+			}
+		}()
+	}
 
 	method := a.Method
 	if method == "" {
@@ -174,6 +186,34 @@ func (w HTTPWorker) Work(ctx context.Context, job *flywheel.Job[HTTPArgs]) (flyw
 		return res, held.maskError(fmt.Errorf("http: %s %s returned status %d", method, storedURL, resp.StatusCode))
 	}
 	return res, nil
+}
+
+// maskPanic returns what a panic of the host's client goes on with: value itself, or
+// its masked text when that would show a secret. For a URL that holds a secret,
+// masking is not enough, as hideURL says, so the text is left out. The exceptions
+// are http.ErrAbortHandler and an error of the Go runtime, such as a nil map write.
+func maskPanic(value any, held attemptSecrets, secretURL bool) any {
+	if secretURL && !isOfRuntime(value) && value != http.ErrAbortHandler {
+		return "the text is left out, because it may show the address, which holds a secret"
+	}
+	text := fmt.Sprint(value)
+	if masked := held.replace(text, len(text), false); masked != text {
+		return masked
+	}
+	return value
+}
+
+// isOfRuntime reports whether value is a runtime.Error of a type that package runtime
+// declares. A host's type can be a runtime.Error too, with any text.
+func isOfRuntime(value any) bool {
+	if _, ok := value.(runtime.Error); !ok {
+		return false
+	}
+	declared := reflect.TypeOf(value)
+	if declared.Kind() == reflect.Pointer {
+		declared = declared.Elem()
+	}
+	return declared.PkgPath() == "runtime"
 }
 
 // isSuccessStatus reports whether status counts as success: a member of the
