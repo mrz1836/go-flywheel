@@ -122,8 +122,7 @@ if err != nil {
 
 // Later, the resource is switched off: stop claiming, finish what is in flight, leave.
 if err := node.RemoveRunner(ctx, h); err != nil {
-    var timeout *flywheel.DrainTimeoutError
-    if errors.As(err, &timeout) {
+    if timeout, ok := errors.AsType[*flywheel.DrainTimeoutError](err); ok {
         // timeout.InFlight jobs are still running; the runner leaves by itself once they finish.
         logger.Warn("provider-x is still draining", "in_flight", timeout.InFlight)
     }
