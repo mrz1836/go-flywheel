@@ -5,13 +5,11 @@ package main
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"testing"
-	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
+	"github.com/mrz1836/go-flywheel/internal/testkit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -71,22 +69,11 @@ func TestRunDoctorRepairsAnInvalidIndexPostgres(t *testing.T) {
 	assert.Contains(t, out.String(), "status:       OK")
 }
 
-// newCLIPostgresDSN creates a fresh, empty PostgreSQL schema, dropped on
-// cleanup, and returns a DSN whose connections resolve to it.
+// newCLIPostgresDSN returns the DSN of a fresh, empty PostgreSQL schema, dropped
+// on cleanup.
 func newCLIPostgresDSN(t *testing.T) string {
 	t.Helper()
-	dsn := flywheeltest.RequirePostgresDSN(t)
-	ctx := context.Background()
-	base, err := pgxpool.New(ctx, dsn)
-	require.NoError(t, err)
-	schema := fmt.Sprintf("cli_%d_%d", time.Now().UnixNano(), flywheeltest.PGSchemaSeq.Add(1))
-	_, err = base.Exec(ctx, `CREATE SCHEMA `+schema)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_, _ = base.Exec(context.Background(), `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-		base.Close()
-	})
-	return flywheeltest.WithSearchPath(dsn, schema)
+	return testkit.NewPostgresSchema(t, flywheeltest.RequirePostgresDSN(t))
 }
 
 // TestCLIMigrateThenServeRunsAJobPostgres proves a fresh PostgreSQL schema goes

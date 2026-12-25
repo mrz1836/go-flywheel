@@ -123,7 +123,7 @@ func (o *outageRun) assertNothingRanTwice(t *testing.T) {
 	t.Helper()
 	assert.Zero(t, o.swept, "the sweep reclaimed nothing across %d sweeps", o.sweeps)
 	for _, id := range o.ids {
-		flywheeltest.WaitForJobState(t, o.db, id, string(flywheel.StateSucceeded), 2*outageWork)
+		flywheeltest.WaitForJobState(t, o.db, id, flywheel.StateSucceeded, 2*outageWork)
 	}
 	for _, id := range o.ids {
 		runs, err := flywheel.ListRuns(context.Background(), o.db, id, flywheel.ListRunsParams{})
@@ -188,6 +188,6 @@ func realCrashRecoveredAfterTheGrace(t *testing.T, db flywheel.Executor, dsn str
 			t.Errorf("the test's runner: %v", rerr)
 		}
 	})
-	flywheeltest.WaitForJobState(t, db, id, string(flywheel.StateSucceeded), 30*time.Second)
+	flywheeltest.WaitForJobState(t, db, id, flywheel.StateSucceeded, 30*time.Second)
 	assert.Equal(t, 2, readCrashJob(t, db, id).Attempt, "attempt two finished it")
 }

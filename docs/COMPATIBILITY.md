@@ -214,6 +214,14 @@ time. A release that only warned would have gone on storing it. It shipped with
 [the upgrade guide](UPGRADING.md#a-secret-written-in-a-schedule-is-refused) and a BREAKING release note, and
 without an announcement release.
 
+**Example: the release after v0.50.0.** `flywheeltest` gave a job's state as a `flywheel.JobState`, folded
+`NewWALFileDB` into `NewDB`, and lost the helpers that only this module's own tests needed. Only test code changes, and
+each edit is a uniform one. The compiler names every call that changed, but not a state compared with a string by an
+assertion that takes any type: one that wants the two equal fails when the test runs, and one that wants them different
+passes and checks nothing. A search for `JobState(` finds both, and
+[the upgrade guide](UPGRADING.md#a-job-state-has-its-type) says so. It shipped with that guide and a BREAKING release
+note, and without an announcement release.
+
 <br>
 
 ## Supported versions

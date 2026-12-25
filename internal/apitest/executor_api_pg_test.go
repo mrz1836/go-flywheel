@@ -5,9 +5,7 @@ package apitest
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,31 +13,17 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib" // the "pgx" database/sql driver
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
+	"github.com/mrz1836/go-flywheel/internal/testkit"
 	"github.com/mrz1836/go-flywheel/pgxexec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// executorSchemaSeq disambiguates the schemas newPostgresSchemaDSN mints.
-//
-//nolint:gochecknoglobals // per-process sequence counter for schema uniqueness
-var executorSchemaSeq atomic.Uint64
-
-// newPostgresSchemaDSN creates a fresh, empty PostgreSQL schema, drops it when
-// the test ends, and returns a DSN whose connections resolve names in it.
+// newPostgresSchemaDSN returns the DSN of a fresh, empty PostgreSQL schema,
+// dropped when the test ends.
 func newPostgresSchemaDSN(t *testing.T) string {
 	t.Helper()
-	dsn := flywheeltest.RequirePostgresDSN(t)
-	base, err := sql.Open("pgx", dsn)
-	require.NoError(t, err)
-	schema := fmt.Sprintf("exec_%d_%d", time.Now().UnixNano(), executorSchemaSeq.Add(1))
-	_, err = base.ExecContext(context.Background(), `CREATE SCHEMA `+schema)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_, _ = base.ExecContext(context.Background(), `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-		_ = base.Close()
-	})
-	return flywheeltest.WithSearchPath(dsn, schema)
+	return testkit.NewPostgresSchema(t, flywheeltest.RequirePostgresDSN(t))
 }
 
 // openPostgresPool opens dsn through database/sql, capped at maxOpen

@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,6 +42,29 @@ func TestUpgradingSnippetsRun(t *testing.T) {
 	result, err := upgradedFollowUp(map[string]int{"width": 320})
 	require.NoError(t, err)
 	require.Len(t, result.FollowUps, 1)
+}
+
+// TestUpgradingJobStateSnippetRuns runs the state checks on a job a runner
+// finished.
+func TestUpgradingJobStateSnippetRuns(t *testing.T) {
+	t.Parallel()
+	ctx, db := t.Context(), flywheeltest.NewDB(t)
+	reg := flywheel.NewRegistry()
+	flywheel.Register(reg, &flywheeltest.SuccessWorker{})
+	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{DB: db, Registry: reg, Queues: []string{"default"}})
+	require.NoError(t, err)
+	id, err := flywheel.Insert(ctx, flywheel.NewClient(db), flywheeltest.SuccessArgs{}, flywheel.InsertOpts{})
+	require.NoError(t, err)
+	require.NoError(t, runner.RunUntilIdle(ctx))
+	upgradedJobState(t, db, id)
+}
+
+func upgradedJobState(t *testing.T, db flywheel.Executor, id string) {
+	t.Helper()
+	// snippet:job-state
+	flywheeltest.WaitForJobState(t, db, id, flywheel.StateSucceeded, 10*time.Second)
+	assert.Equal(t, flywheel.StateSucceeded, flywheeltest.JobState(t, db, id))
+	// end snippet
 }
 
 func upgradedPurge(ctx context.Context, db flywheel.Executor, jobID string) error {

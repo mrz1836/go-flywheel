@@ -181,7 +181,7 @@ func completeTxCrashBeforeCommit(t *testing.T, db flywheel.Executor, dsn string)
 		}
 	}})
 	runCrashNode(t, db, reg)
-	flywheeltest.WaitForJobState(t, db, id, string(flywheel.StateSucceeded), 30*time.Second)
+	flywheeltest.WaitForJobState(t, db, id, flywheel.StateSucceeded, 30*time.Second)
 
 	assert.Equal(t, string(flywheel.StateSucceeded), stateInTx.Load(), "attempt two completed inside its transaction")
 	assert.Equal(t, 1, crashLedgerRows(t, db, id), "the posting was applied exactly once")

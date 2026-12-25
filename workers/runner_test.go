@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newRunnerDB opens an in-memory SQLite database with the flywheel schema applied.
+// newRunnerDB opens a SQLite database with the flywheel schema applied.
 func newRunnerDB(t *testing.T) flywheel.Executor {
 	t.Helper()
 	return flywheeltest.NewDB(t)

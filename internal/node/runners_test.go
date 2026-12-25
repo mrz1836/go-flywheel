@@ -11,6 +11,7 @@ import (
 
 	ft "github.com/mrz1836/go-flywheel/flywheeltest"
 	core "github.com/mrz1836/go-flywheel/internal/core"
+	"github.com/mrz1836/go-foundation/testutil/logtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -126,7 +127,7 @@ func successRegistry() *core.Registry {
 // than at the next heartbeat, which this node takes an hour apart.
 func TestAddRunnerStartsAtOnceAndIsListedAtOnce(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	base := sqliteRunner(t, db, successRegistry())
 	base.Name = "base"
 	n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{base}, RegistryInterval: time.Hour})
@@ -150,7 +151,7 @@ func TestAddRunnerStartsAtOnceAndIsListedAtOnce(t *testing.T) {
 	assert.Equal(t, []string{"node.gate", "test.success"}, after.Kinds, "and the kinds its registry registers")
 
 	id := insertGate(t, db)
-	ft.WaitForJobState(t, db, id, string(core.StateSucceeded), 5*time.Second)
+	ft.WaitForJobState(t, db, id, core.StateSucceeded, 5*time.Second)
 	assert.EqualValues(t, 1, w.completed.Load(), "the added runner ran the job")
 
 	cancel()
@@ -163,7 +164,7 @@ func TestAddRunnerStartsAtOnceAndIsListedAtOnce(t *testing.T) {
 // Run leaves at once, never having run.
 func TestAddRunnerBeforeRunStartsWithRun(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	n, err := NewNode(NodeConfig{
 		Runners: []core.RunnerConfig{sqliteRunner(t, db, successRegistry())}, RegistryInterval: time.Hour,
 	})
@@ -179,12 +180,12 @@ func TestAddRunnerBeforeRunStartsWithRun(t *testing.T) {
 	require.ErrorIs(t, n.RemoveRunner(t.Context(), dropped), ErrUnknownRunner)
 
 	id := insertGate(t, db)
-	assert.Equal(t, string(core.StateAvailable), ft.JobState(t, db, id), "nothing claims before Run")
+	assert.Equal(t, core.StateAvailable, ft.JobState(t, db, id), "nothing claims before Run")
 
 	cancel, run := startNode(t, n)
 	assert.Equal(t, []string{"", "gate"}, runnerNames(onlyNode(t, db)),
 		"the row Run writes at start lists the runner added before it, and not the one removed")
-	ft.WaitForJobState(t, db, id, string(core.StateSucceeded), 5*time.Second)
+	ft.WaitForJobState(t, db, id, core.StateSucceeded, 5*time.Second)
 	assert.EqualValues(t, 1, w.completed.Load(), "the runner added before Run started with it")
 
 	cancel()
@@ -290,7 +291,7 @@ func TestRemoveRunnerRefusesAHandleThatNamesNoRunner(t *testing.T) {
 // runner listed, stopped, for a second call to wait out.
 func TestRemoveRunnerDrainsItsJobBeforeItLeaves(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	n, err := NewNode(NodeConfig{
 		Runners: []core.RunnerConfig{sqliteRunner(t, db, successRegistry())}, RegistryInterval: time.Hour,
 	})
@@ -331,10 +332,10 @@ func TestRemoveRunnerDrainsItsJobBeforeItLeaves(t *testing.T) {
 	}
 	assert.Equal(t, []string{""}, runnerNames(listedNode(t, db)), "the row drops the runner as soon as it has left")
 	assert.Equal(t, []string{"test.success"}, listedNode(t, db).Kinds, "and its kinds")
-	assert.Equal(t, string(core.StateSucceeded), ft.JobState(t, db, held), "the job in flight ran to its end")
+	assert.Equal(t, core.StateSucceeded, ft.JobState(t, db, held), "the job in flight ran to its end")
 	assert.EqualValues(t, 1, w.completed.Load())
 	assert.Zero(t, w.cancelled.Load(), "the removal never cancelled the job")
-	assert.Equal(t, string(core.StateAvailable), ft.JobState(t, db, late), "a stopped runner claims nothing more")
+	assert.Equal(t, core.StateAvailable, ft.JobState(t, db, late), "a stopped runner claims nothing more")
 	require.ErrorIs(t, n.RemoveRunner(t.Context(), h), ErrUnknownRunner, "a runner that has left is gone")
 
 	cancel()
@@ -346,7 +347,7 @@ func TestRemoveRunnerDrainsItsJobBeforeItLeaves(t *testing.T) {
 // removal timed out leaves by itself once its job finishes.
 func TestRemoveRunnerHonorsTheNodeDrainTimeout(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	n, err := NewNode(NodeConfig{
 		Runners:          []core.RunnerConfig{sqliteRunner(t, db, successRegistry())},
 		DrainTimeout:     100 * time.Millisecond,
@@ -382,7 +383,7 @@ func TestRemoveRunnerHonorsTheNodeDrainTimeout(t *testing.T) {
 // on.
 func TestARequestedDrainIncludesAddedRunners(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	n, err := NewNode(NodeConfig{
 		Runners: []core.RunnerConfig{sqliteRunner(t, db, successRegistry())}, RegistryInterval: registryTestInterval,
 	})
@@ -408,8 +409,8 @@ func TestARequestedDrainIncludesAddedRunners(t *testing.T) {
 	require.Eventually(t, func() bool { return onlyNode(t, db).Drained }, 5*time.Second, 5*time.Millisecond,
 		"drained once the added runner's job finished")
 	time.Sleep(4 * registryTestInterval)
-	assert.Equal(t, string(core.StateSucceeded), ft.JobState(t, db, held))
-	assert.Equal(t, string(core.StateAvailable), ft.JobState(t, db, late), "the added runner claims nothing after the drain")
+	assert.Equal(t, core.StateSucceeded, ft.JobState(t, db, held))
+	assert.Equal(t, core.StateAvailable, ft.JobState(t, db, late), "the added runner claims nothing after the drain")
 	assert.Zero(t, w.cancelled.Load())
 
 	cancel()
@@ -424,7 +425,7 @@ func TestARequestedDrainIncludesAddedRunners(t *testing.T) {
 // AddRunner is refused while the drain runs and after Run returns.
 func TestShutdownDrainsAddedRunners(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, db, successRegistry())}})
 	require.NoError(t, err)
 	cancel, run := startNode(t, n)
@@ -450,7 +451,7 @@ func TestShutdownDrainsAddedRunners(t *testing.T) {
 
 	close(w.release)
 	require.NoError(t, awaitRun(t, run))
-	assert.Equal(t, string(core.StateSucceeded), ft.JobState(t, db, held), "the added runner's job ran to its end")
+	assert.Equal(t, core.StateSucceeded, ft.JobState(t, db, held), "the added runner's job ran to its end")
 	assert.Zero(t, w.cancelled.Load(), "the host's cancel never reached it")
 	_, err = n.AddRunner(gateRunner(t, db, gateRegistry(newGateWorker()), "after"))
 	require.ErrorIs(t, err, ErrNodeDraining, "a stopped node takes no new runner")
@@ -460,8 +461,8 @@ func TestShutdownDrainsAddedRunners(t *testing.T) {
 // added runner's drain too, and the warning names the runner.
 func TestNodeDrainTimeoutCoversAddedRunners(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
-	rec := &ft.RecordingHandler{}
+	db := ft.NewDB(t)
+	rec := &logtest.RecordingHandler{}
 	n, err := NewNode(NodeConfig{
 		Runners:      []core.RunnerConfig{sqliteRunner(t, db, successRegistry())},
 		DrainTimeout: 100 * time.Millisecond,
@@ -507,7 +508,7 @@ func TestNodeDrainTimeoutCoversAddedRunners(t *testing.T) {
 // Run returns cleanly.
 func TestAddAndRemoveRunnersConcurrentlyWithADrain(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	n, err := NewNode(NodeConfig{
 		Runners: []core.RunnerConfig{sqliteRunner(t, db, successRegistry())}, RegistryInterval: 5 * time.Millisecond,
 	})

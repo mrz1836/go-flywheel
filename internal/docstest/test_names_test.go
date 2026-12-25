@@ -9,6 +9,7 @@ import (
 	"go/types"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -29,13 +30,22 @@ var (
 	testFunction = regexp.MustCompile(`^(Test|Fuzz|Example)([^a-z]|$)`)
 	// postgresTest matches the names CI's PostgreSQL job selects.
 	postgresTest = regexp.MustCompile(`Postgres|PG`)
+	// helperPackages are the packages whose helpers may need a server, and say so
+	// with Postgres in their names.
+	helperPackages = []string{
+		"github.com/mrz1836/go-flywheel/flywheeltest",
+		"github.com/mrz1836/go-flywheel/internal/testkit",
+	}
 )
 
 // TestIntegrationTestsAreNamedForPostgres holds every test that needs PostgreSQL
 // to a name CI's PostgreSQL job selects. A test, fuzz test or example in a file
 // with the integration tag fails here without Postgres or PG in its name: the job
 // would leave it out. So does a file without the tag that reads the server's
-// address, since its tests are not held to the name.
+// address, or that uses a helper that does, since its tests are not held to the
+// name. The helpers themselves have no tag, so without this check such a test
+// would compile, skip itself where there is no server, and run in the PostgreSQL
+// job only if it happened to have the name.
 func TestIntegrationTestsAreNamedForPostgres(t *testing.T) {
 	t.Parallel()
 	integrationFiles := 0
@@ -88,6 +98,15 @@ func checkTestNames(file string, source []byte) (integration bool, problems []st
 		return false, nil, nil
 	}
 	integration = needsTag(built, "integration")
+	helpers, unqualified := helperImports(parsed)
+	needsServer := func(n ast.Node, what string) {
+		if !integration {
+			problems = append(problems, fmt.Sprintf(
+				"%s: %s in a file without the integration tag: move the test to a *_pg_test.go file that has it, under a name that ends in Postgres",
+				fset.Position(n.Pos()), what,
+			))
+		}
+	}
 	ast.Inspect(parsed, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.FuncDecl:
@@ -98,19 +117,46 @@ func checkTestNames(file string, source []byte) (integration bool, problems []st
 				))
 			}
 		case *ast.BasicLit:
-			if integration || n.Kind != token.STRING {
+			if n.Kind != token.STRING {
 				break
 			}
 			if text, err := strconv.Unquote(n.Value); err == nil && strings.Contains(text, postgresURLVariable) {
-				problems = append(problems, fmt.Sprintf(
-					"%s: %s is read in a file without the integration tag: move the test to a *_pg_test.go file that has it, under a name that ends in Postgres",
-					fset.Position(n.Pos()), postgresURLVariable,
-				))
+				needsServer(n, postgresURLVariable+" is read")
+			}
+		case *ast.SelectorExpr:
+			if pkg, ok := n.X.(*ast.Ident); ok && helpers[pkg.Name] && strings.Contains(n.Sel.Name, "Postgres") {
+				needsServer(n, pkg.Name+"."+n.Sel.Name+" is used")
+			}
+		case *ast.CallExpr:
+			if fn, ok := n.Fun.(*ast.Ident); ok && unqualified && strings.Contains(fn.Name, "Postgres") {
+				needsServer(n, fn.Name+" is used")
 			}
 		}
 		return true
 	})
 	return integration, problems, nil
+}
+
+// helperImports returns the names by which the file refers to helperPackages, and
+// whether it calls their helpers by name alone: it imports one with a dot, or is
+// in one itself.
+func helperImports(file *ast.File) (names map[string]bool, unqualified bool) {
+	names = map[string]bool{}
+	for _, pkg := range helperPackages {
+		unqualified = unqualified || file.Name.Name == path.Base(pkg)
+		for _, spec := range file.Imports {
+			switch {
+			case spec.Path.Value != strconv.Quote(pkg):
+			case spec.Name == nil:
+				names[path.Base(pkg)] = true
+			case spec.Name.Name == ".":
+				unqualified = true
+			default:
+				names[spec.Name.Name] = true
+			}
+		}
+	}
+	return names, unqualified
 }
 
 // buildConstraint returns the file's //go:build expression, or nil without one.
@@ -163,6 +209,9 @@ func TestCheckTestNames(t *testing.T) {
 		badName  = "package p\n\nfunc TestClaim(t *testing.T) {}\n"
 		whatToDo = "end its name in Postgres"
 		readsURL = "package p\n\nvar dsn = os.Getenv(\"" + postgresURLVariable + "\")\n"
+		root     = "github.com/mrz1836/go-flywheel/"
+		imports  = "package p\n\nimport \"" + root + "flywheeltest\"\n\n"
+		opensDB  = imports + "func TestClaim(t *testing.T) { flywheeltest.NewPostgresIsolatedDB(t) }\n"
 	)
 	for _, tc := range []struct {
 		name        string
@@ -190,6 +239,17 @@ func TestCheckTestNames(t *testing.T) {
 		{"a platform reads the variable", "//go:build unix\n\n" + readsURL, false, "without the integration tag"},
 		{"the variable inside a longer string", "package p\n\nvar env = `" + postgresURLVariable + "=x`\n", false, "without the integration tag"},
 		{"the variable in a comment", "package p\n\n// Skipped without " + postgresURLVariable + ".\nvar x int\n", false, ""},
+		{"the tag opens a database", tagged + opensDB, true, "TestClaim has neither"},
+		{"the tag takes a helper", tagged + imports + "var open = flywheeltest.NewPostgresIsolatedDB\n", true, ""},
+		{"no constraint opens a database", opensDB, false, "p_test.go:5:32: flywheeltest.NewPostgresIsolatedDB is used"},
+		{"no constraint takes a helper", imports + "var dsn = flywheeltest.RequirePostgresDSN\n", false, "flywheeltest.RequirePostgresDSN is used"},
+		{"a platform opens a database", "//go:build unix\n\n" + opensDB, false, "without the integration tag"},
+		{"a helper of the repository's own", "package p\n\nimport \"" + root + "internal/testkit\"\n\nvar open = testkit.NewPostgresSchema\n", false, "testkit.NewPostgresSchema is used"},
+		{"a package under another name", "package p\n\nimport ft \"" + root + "flywheeltest\"\n\nvar open = ft.NewPostgresIsolatedDSN\n", false, "ft.NewPostgresIsolatedDSN is used"},
+		{"a package with no name", "package p\n\nimport . \"" + root + "flywheeltest\"\n\nfunc TestClaim(t *testing.T) { NewPostgresIsolatedDB(t) }\n", false, "NewPostgresIsolatedDB is used"},
+		{"inside the package", "package testkit\n\nfunc TestSchema(t *testing.T) { NewPostgresSchema(t, dsn) }\n", false, "NewPostgresSchema is used"},
+		{"another package's name", imports + "var driver = flywheel.NewPostgresDriver\n\nvar open = flywheeltest.NewDB\n", false, ""},
+		{"a helper in a comment", imports + "// NewPostgresIsolatedDB opens one.\nvar open = flywheeltest.NewDB\n", false, ""},
 		{"the load harness", "//go:build loadtest && unix\n\n" + readsURL, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

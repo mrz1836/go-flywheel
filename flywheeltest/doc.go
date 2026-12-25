@@ -4,8 +4,8 @@
 // Testing a background-job integration usually means standing up a database with
 // the runtime schema applied, enqueueing work, and waiting for a job to reach a
 // terminal state. This package packages those steps so a consumer's tests can do
-// them in one line each, against a real (in-memory or file-backed) SQLite database
-// or an isolated PostgreSQL schema, with no bespoke harness of their own.
+// them in one line each, against a real SQLite database or an isolated PostgreSQL
+// schema, with no bespoke harness of their own.
 //
 // # Databases
 //
@@ -15,26 +15,32 @@
 // SQLite is opened through database/sql and wrapped with flywheel.WrapSQL;
 // PostgreSQL is a pgx pool wrapped with pgxexec.Wrap.
 //
-//   - [NewBareSQLite] opens an empty in-memory SQLite database with no schema.
-//   - [NewDB] opens an in-memory SQLite database with the full runtime schema
-//     migrated in — the usual starting point for a unit test.
+//   - [NewDB] opens a SQLite database with the full runtime schema migrated in,
+//     the usual starting point for a test. It is a file in the test's temp
+//     directory, in WAL mode, so a test can read while a runner writes, or while
+//     a transaction is open. It takes one write transaction at a time.
 //   - [NewSQLDB] opens the same kind of database as NewDB and returns its
 //     *sql.DB instead, for a test that needs the pool itself: to close it, cap
 //     it, or read its statistics.
-//   - [NewWALFileDB] opens a file-backed SQLite database in WAL mode, the shape a
-//     runner needs so it can write while a test polls for progress.
-//   - [NewPostgresIsolatedDB] mints a fresh, uniquely named PostgreSQL schema with
-//     the runtime schema migrated in, dropped on cleanup, so parallel tests do not
-//     collide. It skips (or, under FLYWHEEL_REQUIRE_POSTGRES, fails) when no test
-//     database is configured; see [RequirePostgresDSN].
-//   - [NewPostgresIsolatedDSN] mints the same kind of schema and returns its DSN
+//   - [NewBareSQLite] opens the same kind of file with no schema.
+//   - [NewPostgresIsolatedDB] creates a new PostgreSQL schema with the runtime
+//     schema migrated in, dropped on cleanup, so parallel tests do not collide.
+//   - [NewPostgresIsolatedDSN] creates the same kind of schema and returns its DSN
 //     instead of an executor, so a second process (a child runner a test kills,
 //     say) can open the very schema the test uses.
 //
+// The PostgreSQL helpers need a server on which they can create schemas: set
+// FLYWHEEL_TEST_DATABASE_URL to its DSN, a postgres:// URL or keywords and values
+// ("host=localhost dbname=jobs"). Without it they skip the test. Set
+// FLYWHEEL_REQUIRE_POSTGRES in CI to fail it instead, so a run can't pass with
+// every PostgreSQL test skipped. [RequirePostgresDSN] does the same for a test
+// that connects to the server itself.
+//
 // # Assertions
 //
-//   - [JobState] reads a job's current state column, or the empty string when
-//     there is no such job.
+//   - [JobState] reads a job's current state as a flywheel.JobState, which is
+//     empty when there is no such job. Compare it with flywheel.StateSucceeded, not
+//     "succeeded": testify's Equal tells the two types apart.
 //   - [WaitForJobState] waits until a job reaches an expected state — built on
 //     flywheel.WaitForJobWithOptions — failing at once when the job ends in a
 //     different terminal state or is not found, or the state asked for is not a
@@ -42,9 +48,6 @@
 //
 // # Helpers
 //
-//   - [FreeAddr] reserves an ephemeral loopback address for a server under test.
-//   - [InstallPeriodic] seeds a due periodic definition directly, so a scheduler
-//     test has something to fire.
 //   - [SuccessArgs] and [SuccessWorker] are a trivial always-succeeding job type and
 //     worker, handy for exercising a runner end to end.
 //

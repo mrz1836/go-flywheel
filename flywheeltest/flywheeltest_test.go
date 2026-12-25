@@ -15,17 +15,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// recordingTB is a testing.TB whose failures are recorded instead of reported:
-// Fatalf, Fatal, and FailNow record the message and end only the goroutine they
-// run on (runtime.Goexit, as the real ones do), so a test can assert that a
-// helper fails, and how, without failing itself. Every other method reaches the
-// real test.
+// recordingTB is a testing.TB whose failures and skips are recorded instead of
+// reported: Fatalf, Fatal, FailNow and Skipf record the message and end only the
+// goroutine they run on (runtime.Goexit, as the real ones do), so a test can
+// assert that a helper fails or skips, and how, without doing so itself. Every
+// other method reaches the real test.
 type recordingTB struct {
 	testing.TB
 
-	mu     sync.Mutex
-	failed bool
-	msg    string
+	mu      sync.Mutex
+	failed  bool
+	msg     string
+	skipped string // Skipf's message
 }
 
 // Helper is a no-op: there is no output to attribute.
@@ -49,6 +50,12 @@ func (r *recordingTB) Fatal(args ...any) {
 // FailNow records a failure and ends the calling goroutine.
 func (r *recordingTB) FailNow() {
 	r.record("")
+	runtime.Goexit()
+}
+
+// Skipf records a skip and ends the calling goroutine.
+func (r *recordingTB) Skipf(format string, args ...any) {
+	r.skipped = fmt.Sprintf(format, args...)
 	runtime.Goexit()
 }
 
@@ -118,7 +125,7 @@ func TestWaitForJobStateReturnsAtTheState(t *testing.T) {
 			tc.shape(t, db, id)
 
 			rec := runRecorded(t, func(tb testing.TB) {
-				flywheeltest.WaitForJobState(tb, db, id, string(tc.state), 5*time.Second)
+				flywheeltest.WaitForJobState(tb, db, id, tc.state, 5*time.Second)
 			})
 			failed, msg := rec.result()
 			assert.False(t, failed, msg)
@@ -162,7 +169,7 @@ func TestWaitForJobStateFailsFast(t *testing.T) {
 
 			start := time.Now()
 			rec := runRecorded(t, func(tb testing.TB) {
-				flywheeltest.WaitForJobState(tb, db, id, string(flywheel.StateSucceeded), 30*time.Second)
+				flywheeltest.WaitForJobState(tb, db, id, flywheel.StateSucceeded, 30*time.Second)
 			})
 			failed, msg := rec.result()
 			require.True(t, failed, "the helper fails")
@@ -197,22 +204,9 @@ func TestWaitForJobStateTimesOutWithTheLastState(t *testing.T) {
 	id := enqueue(t, db)
 
 	rec := runRecorded(t, func(tb testing.TB) {
-		flywheeltest.WaitForJobState(tb, db, id, string(flywheel.StateSucceeded), 200*time.Millisecond)
+		flywheeltest.WaitForJobState(tb, db, id, flywheel.StateSucceeded, 200*time.Millisecond)
 	})
 	failed, msg := rec.result()
 	require.True(t, failed)
 	assert.Equal(t, fmt.Sprintf(`job %s did not reach state "succeeded" within 200ms (last: "available")`, id), msg)
-}
-
-// TestInMemoryDatabaseOutlivesItsConnections proves the in-memory database stays
-// when the pool closes its last connection, as database/sql does with one whose
-// statement a cancelled context cut off.
-func TestInMemoryDatabaseOutlivesItsConnections(t *testing.T) {
-	t.Parallel()
-	db := flywheeltest.NewSQLDB(t)
-	db.SetMaxIdleConns(0) // every statement now closes the connection it used
-	for range 2 {
-		var n int
-		require.NoError(t, db.QueryRowContext(t.Context(), "SELECT count(*) FROM jobs").Scan(&n))
-	}
 }

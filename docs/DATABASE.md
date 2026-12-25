@@ -862,7 +862,7 @@ write through the ORM's side of it. Its change, its history entry and your row s
 control (`BulkJobs`, `CancelByParent` and the other `…ByParent` controls) commits each batch on its own when it
 runs on a pool; inside your transaction every batch waits for your commit.
 
-**In tests,** `flywheeltest.NewSQLDB(t)` returns a migrated in-memory SQLite `*sql.DB`: open the ORM on it as an
+**In tests,** `flywheeltest.NewSQLDB(t)` returns the `*sql.DB` of a migrated SQLite file: open the ORM on it as an
 existing connection and wrap it with `WrapSQL`, and both see one database.
 
 ## Writing an adapter
@@ -938,8 +938,8 @@ func TestMyAdapter(t *testing.T) {
 The suite package imports only the standard library, `flywheel` and testify. Your factory opens the database
 with your own driver, migrates it, and builds the `Client` on an executor; the suite writes through your
 adapter and reads back through it. [`flywheeltest`](../flywheeltest) can hand the factory a fresh database to
-open: `NewSQLDB` a migrated in-memory SQLite `*sql.DB`, and, under the `integration` build tag,
-`NewPostgresIsolatedDSN` the DSN of a migrated PostgreSQL schema of its own.
+open: `NewSQLDB` the `*sql.DB` of a migrated SQLite file, and `NewPostgresIsolatedDSN` the DSN of a migrated
+PostgreSQL schema of its own, on the server `FLYWHEEL_TEST_DATABASE_URL` names.
 
 On SQLite, each time a statement binds reaches your adapter as text the runtime already formatted
 ([Time](#time)), and an unset one as `nil`. Pass the values to your driver as they are: the stored text is

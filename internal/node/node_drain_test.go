@@ -9,6 +9,7 @@ import (
 
 	ft "github.com/mrz1836/go-flywheel/flywheeltest"
 	core "github.com/mrz1836/go-flywheel/internal/core"
+	"github.com/mrz1836/go-foundation/testutil/logtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -55,7 +56,7 @@ func (w *nodeDrainWorker) Work(ctx context.Context, _ *core.Job[nodeDrainArgs]) 
 // in-flight job runs to its own completion, and only then does the node tear down.
 func TestNodeAwaitDrainDrainsEachRunnerBeforeReturning(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	reg := core.NewRegistry()
 	w := &nodeDrainWorker{started: make(chan struct{}), release: make(chan struct{})}
 	core.Register(reg, w)
@@ -90,7 +91,7 @@ func TestNodeAwaitDrainDrainsEachRunnerBeforeReturning(t *testing.T) {
 	}
 
 	assert.True(t, w.completed.Load(), "the worker ran to its own completion")
-	assert.Equal(t, string(core.StateSucceeded), ft.JobState(t, db, id),
+	assert.Equal(t, core.StateSucceeded, ft.JobState(t, db, id),
 		"the drained job recorded its success rather than being retried")
 }
 
@@ -101,12 +102,12 @@ func TestNodeAwaitDrainDrainsEachRunnerBeforeReturning(t *testing.T) {
 // know how many it abandoned.
 func TestNodeDrainTimeoutWarningNamesTheInFlightCount(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	reg := core.NewRegistry()
 	w := &blockingWorker{started: make(chan struct{}), release: make(chan struct{}), done: make(chan struct{})}
 	core.Register(reg, w)
 
-	rec := &ft.RecordingHandler{}
+	rec := &logtest.RecordingHandler{}
 	node, err := NewNode(NodeConfig{
 		Runners:      []core.RunnerConfig{sqliteRunner(t, db, reg)},
 		DrainTimeout: 100 * time.Millisecond,

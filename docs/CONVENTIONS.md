@@ -80,7 +80,10 @@ plain name, has no tag, and runs everywhere.
 can't select them by build tag. So every test, fuzz test and example in a file with the `integration` tag has
 `Postgres` or `PG` in its name, and a new one ends in `Postgres`: the job would leave out one that has neither.
 `TestIntegrationTestsAreNamedForPostgres`, in `internal/docstest`, fails on such a name. It also fails on a test
-file that reads `FLYWHEEL_TEST_DATABASE_URL` without the tag, since the rule would not reach its tests.
+file without the tag that reads `FLYWHEEL_TEST_DATABASE_URL`, or that uses a helper of `flywheeltest` or
+`internal/testkit` with `Postgres` in its name, so a new helper that needs a server has it. The helpers have no tag, so
+that any program's tests can call them. Without this check, a test in such a file would compile, skip itself where there
+is no server, and run in the PostgreSQL job only if it happened to have the name.
 
 <br>
 
@@ -180,10 +183,11 @@ Two tools prove crash behavior, and each has its job.
 `crashtest.Start` puts the child in its own process group and kills the group when the test ends, so a
 failing test leaves no process behind.
 
-**Give the parent and child one database.** In-memory SQLite is private to its process, so a child needs a WAL
-file (the DSN shape `flywheeltest.NewWALFileDB` uses). On PostgreSQL, `flywheeltest.NewPostgresIsolatedDSN`
-returns the DSN of a fresh schema for both to open. Tag a child's connections with `crashtest.WithAppName`
-so `crashtest.DropConnections` can cut them without touching the test's own.
+**Give the parent and child one database.** On SQLite, both open one WAL file by its DSN (`newCrashWALFile`, in
+`internal/apitest`): an in-memory database is private to its process. On PostgreSQL,
+`flywheeltest.NewPostgresIsolatedDSN` returns the DSN of a fresh schema for both to open. Tag a child's
+connections with `crashtest.WithAppName` so `crashtest.DropConnections` can cut them without touching the
+test's own.
 
 **Environment variables.**
 
@@ -248,7 +252,7 @@ in `opsapi`, holds that line.
 
 <br>
 
-## No SQLite driver in the library
+## No database driver in the library
 
 SQLite is a first-class dialect, but the library imports no SQLite driver: a program that uses only
 PostgreSQL should not link a SQLite engine, and a program that uses SQLite already imports the driver it
@@ -261,6 +265,10 @@ driver name as glebarez, so the two can't share a test binary.
 module comes to depend on a known SQLite driver, directly or through a dependency, and names the import
 that brings it in. Code that needs something from a SQLite connection asks the executor itself (its dialect,
 `dialectOf`, through `DialectProvider`; a `PRAGMA` query), never a driver's types.
+
+`TestCoreImportsNoPostgresDriver` does the same for PostgreSQL: a program that uses only SQLite links no pgx.
+The packages that open or adapt PostgreSQL themselves import it: `pgxexec`, `flywheeltest`, the CLI, the
+`dashboard-api` example, and `internal/testkit`, which only tests and `flywheeltest` use.
 
 <br>
 

@@ -33,12 +33,12 @@ func TestGuideExecutorsBoundedProcess(t *testing.T) {
 	burst, err := flywheel.Insert(ctx, client, flywheeltest.SuccessArgs{}, flywheel.InsertOpts{ExecutorClass: "burst"})
 	require.NoError(t, err)
 	require.NoError(t, executorsBoundedProcess(ctx, db, driver, reg, 1, time.Minute, 0))
-	assert.Equal(t, string(flywheel.StateSucceeded), flywheeltest.JobState(t, db, burst))
+	assert.Equal(t, flywheel.StateSucceeded, flywheeltest.JobState(t, db, burst))
 
 	other, err := flywheel.Insert(ctx, client, flywheeltest.SuccessArgs{}, flywheel.InsertOpts{ExecutorClass: "worker"})
 	require.NoError(t, err)
 	require.NoError(t, executorsBoundedProcess(ctx, db, driver, reg, 1, 50*time.Millisecond, 0))
-	assert.Equal(t, string(flywheel.StateAvailable), flywheeltest.JobState(t, db, other))
+	assert.Equal(t, flywheel.StateAvailable, flywheeltest.JobState(t, db, other))
 }
 
 // TestGuideMiddleware runs the guide's middleware: it wraps the attempt and
@@ -60,7 +60,7 @@ func TestGuideMiddleware(t *testing.T) {
 	runner, err := flywheel.NewRunner(cfg)
 	require.NoError(t, err)
 	require.NoError(t, runner.RunUntilIdle(ctx))
-	assert.Equal(t, string(flywheel.StateSucceeded), flywheeltest.JobState(t, db, id))
+	assert.Equal(t, flywheel.StateSucceeded, flywheeltest.JobState(t, db, id))
 }
 
 // executorsWorkerProcess is the guide's long-running process.

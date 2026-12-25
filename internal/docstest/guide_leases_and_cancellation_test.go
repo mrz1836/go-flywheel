@@ -36,7 +36,7 @@ func (w leasesHoldWorker) Work(context.Context, *flywheel.Job[struct{}]) (flywhe
 // once it has returned.
 func TestGuideLeasesCancelPending(t *testing.T) {
 	t.Parallel()
-	db := flywheeltest.NewWALFileDB(t)
+	db := flywheeltest.NewDB(t)
 	ctx := t.Context()
 	worker := leasesHoldWorker{started: make(chan struct{}), release: make(chan struct{})}
 	reg := flywheel.NewRegistry()

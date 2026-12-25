@@ -9,6 +9,7 @@ import (
 
 	ft "github.com/mrz1836/go-flywheel/flywheeltest"
 	core "github.com/mrz1836/go-flywheel/internal/core"
+	"github.com/mrz1836/go-flywheel/internal/testkit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -53,7 +54,7 @@ func awaitIdle(t *testing.T, d *idleSignal) {
 // was claimed because a wake reached it.
 func TestNodeWakeupsReachItsComponents(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	reg := core.NewRegistry()
 	w := &ft.SuccessWorker{}
 	core.Register(reg, w)
@@ -95,7 +96,7 @@ func TestNodeWakeupsReachItsComponents(t *testing.T) {
 
 	// A minute overdue, the definition fires the bucket it missed and the
 	// current one: two jobs, and the first of them to run proves the wake.
-	ft.InstallPeriodic(t, db, "wake-fire", "test.success", time.Now().Add(-time.Minute), true)
+	testkit.InstallPeriodic(t, db, "wake-fire", "test.success", time.Now().Add(-time.Minute))
 	require.Eventually(t, func() bool { return w.Calls.Load() >= 2 }, 2*time.Second, 5*time.Millisecond,
 		"the Scheduler's fire woke the configured runner")
 }
@@ -138,7 +139,7 @@ func (h *warnLogs) count(msg string) int {
 // polling as it always has.
 func TestSQLiteNodePollsWithListenOn(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	reg := core.NewRegistry()
 	w := &ft.SuccessWorker{}
 	core.Register(reg, w)

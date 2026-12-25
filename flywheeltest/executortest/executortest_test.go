@@ -45,8 +45,8 @@ func executorFactory(open func(t *testing.T) flywheel.Executor) executortest.Fac
 	}
 }
 
-// sqliteSQL opens the database/sql adapter on a migrated in-memory SQLite
-// database: WrapSQL over its *sql.DB, which begins its own transactions.
+// sqliteSQL opens the database/sql adapter on a migrated SQLite database:
+// WrapSQL over its *sql.DB, which begins its own transactions.
 func sqliteSQL(t *testing.T) flywheel.Executor { return flywheel.WrapSQL(flywheeltest.NewSQLDB(t)) }
 
 // sqliteExecutor opens the executor flywheeltest.NewDB returns.
