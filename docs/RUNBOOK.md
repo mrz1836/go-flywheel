@@ -1343,7 +1343,8 @@ few minutes on a healthy fleet means renewals are slow: check the database's lat
   reclaimed up to that much later than with a scheduler that never moved.
 - **A frozen leader** (a long pause, a debugger, a starved host): it stands down at its own deadline,
   10 s after its last renewal, before its lease runs out. If it froze inside a transaction, PostgreSQL ends
-  that session after one lease idle, and the takeover follows.
+  that session after one lease idle, and the takeover follows. A process that wakes after the takeover logs
+  whichever it notices first: its deadline, the lost lease or the failed fence check.
 
 **Separating load.** Several `all` processes are safe and cost no more maintenance than one. To keep
 scheduling off the nodes that run jobs, run those with `flywheel serve --role runner` (`runtime.role:
