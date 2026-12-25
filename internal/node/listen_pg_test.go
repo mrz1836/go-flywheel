@@ -64,13 +64,13 @@ func backendAlive(t *testing.T, pool *pgxpool.Pool, pid int64) bool {
 	return n > 0
 }
 
-// TestListenerStopsWithNode proves a Node whose hub listens runs the listener
-// as one of its components and stops it with them: /readyz shows the
+// TestListenerStopsWithNodePostgres proves a Node whose hub listens runs the
+// listener as one of its components and stops it with them: /readyz shows the
 // listener's state while it runs, and once Run has returned the listener's
 // backend is gone from the server and no goroutine of the node is left.
 //
 // It does not run in parallel: it counts the process's goroutines.
-func TestListenerStopsWithNode(t *testing.T) {
+func TestListenerStopsWithNodePostgres(t *testing.T) {
 	dsn := ft.NewPostgresIsolatedDSN(t)
 	ctx := context.Background()
 	runnerPool, err := pgxpool.New(ctx, dsn)

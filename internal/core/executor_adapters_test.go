@@ -14,19 +14,20 @@ import (
 // joins, whatever the data layer: the options that route the insert to it, a write
 // of the caller's own on the same handle, and how the caller ends it.
 type adapterTx struct {
-	opts          InsertOpts
-	batch         BatchOpts
-	seedDB        Executor
-	write         func(ctx context.Context, id string) error
-	commit        func() error
-	rollback      func() error
-	transactional bool
+	opts     InsertOpts
+	batch    BatchOpts
+	seedDB   Executor
+	write    func(ctx context.Context, id string) error
+	commit   func() error
+	rollback func() error
 }
 
-// adapter opens an adapterTx. name labels the subtest.
+// adapter opens an adapterTx. name labels the subtest, and transactional says
+// whether begin begins a transaction: a pool has none of the caller's to join.
 type adapter struct {
-	name  string
-	begin func(t *testing.T) adapterTx
+	name          string
+	transactional bool
+	begin         func(t *testing.T) adapterTx
 }
 
 // domainTable is the caller's own table the adapters write beside the job.
@@ -42,7 +43,7 @@ func createDomainTable(t *testing.T, db Executor) {
 // begins: the insert and the caller's own write both run on the TxExecutor it
 // returns, and the caller ends the transaction through it.
 func executorTxAdapter(db Executor) adapter {
-	return adapter{"executor tx", func(t *testing.T) adapterTx {
+	return adapter{"executor tx", true, func(t *testing.T) adapterTx {
 		pool, ok := WrapSQL(sqlDBOf(t, db)).(Beginner)
 		require.True(t, ok, "the executor over a pool can begin")
 		tx, err := pool.Begin(context.Background())
@@ -55,16 +56,15 @@ func executorTxAdapter(db Executor) adapter {
 				_, err := tx.Exec(ctx, "INSERT INTO "+domainTable+" (id) VALUES ($1)", id)
 				return err
 			},
-			commit:        func() error { return tx.Commit(context.Background()) },
-			rollback:      func() error { return tx.Rollback(context.Background()) },
-			transactional: true,
+			commit:   func() error { return tx.Commit(context.Background()) },
+			rollback: func() error { return tx.Rollback(context.Background()) },
 		}
 	}}
 }
 
 // sqlAdapter joins a database/sql transaction through InsertOpts.Exec.
 func sqlAdapter(db Executor) adapter {
-	return adapter{"sql tx", func(t *testing.T) adapterTx {
+	return adapter{"sql tx", true, func(t *testing.T) adapterTx {
 		sqlDB := sqlDBOf(t, db)
 		tx, err := sqlDB.Begin()
 		require.NoError(t, err)
@@ -77,16 +77,15 @@ func sqlAdapter(db Executor) adapter {
 				_, err := tx.ExecContext(ctx, rebindFor(DialectOfDB(sqlDB), "INSERT INTO "+domainTable+" (id) VALUES ($1)"), id)
 				return err
 			},
-			commit:        tx.Commit,
-			rollback:      tx.Rollback,
-			transactional: true,
+			commit:   tx.Commit,
+			rollback: tx.Rollback,
 		}
 	}}
 }
 
 // sqlPoolAdapter inserts through a *sql.DB, with no caller transaction.
 func sqlPoolAdapter(db Executor) adapter {
-	return adapter{"sql pool", func(t *testing.T) adapterTx {
+	return adapter{"sql pool", false, func(t *testing.T) adapterTx {
 		sqlDB := sqlDBOf(t, db)
 		ex := WrapSQL(sqlDB)
 		return adapterTx{
@@ -138,7 +137,7 @@ func assertInsertJoinsCallerTransaction(t *testing.T, db Executor, adapters []ad
 			assert.EqualValues(t, 1, countWhere(t, db, "jobs", "id = $1", id), "the job committed")
 			assert.EqualValues(t, 1, countWhere(t, db, domainTable, "id = $1", id), "the caller's row committed")
 		})
-		if !a.begin(t).transactional {
+		if !a.transactional {
 			continue
 		}
 		t.Run(a.name+"/rollback", func(t *testing.T) {
@@ -216,6 +215,9 @@ func assertInsertManyJoinsCallerTransaction(t *testing.T, db Executor, adapters 
 	c := NewClient(db)
 
 	for _, a := range adapters {
+		if !a.transactional {
+			continue
+		}
 		for _, commit := range []bool{true, false} {
 			name := a.name + "/rollback"
 			if commit {
@@ -223,9 +225,6 @@ func assertInsertManyJoinsCallerTransaction(t *testing.T, db Executor, adapters 
 			}
 			t.Run(name, func(t *testing.T) {
 				tx := a.begin(t)
-				if !tx.transactional {
-					t.Skip("a pool has no transaction of the caller's to join")
-				}
 				kind := "many." + name
 				res, err := InsertMany(ctx, c, kindItems(kind, 3), tx.batch)
 				if err != nil {
@@ -265,11 +264,11 @@ func assertSeedRunOnExecutor(t *testing.T, db Executor, adapters []adapter) {
 	c := NewClient(db)
 
 	for _, a := range adapters {
+		if !a.transactional {
+			continue
+		}
 		t.Run(a.name, func(t *testing.T) {
 			tx := a.begin(t)
-			if !tx.transactional {
-				t.Skip("a pool has no transaction of the caller's to join")
-			}
 			kind := "seed." + a.name
 			jobID, err := Enqueue(ctx, c, kind, []byte(`{}`), tx.opts)
 			require.NoError(t, err)

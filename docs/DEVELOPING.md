@@ -31,16 +31,42 @@ magex bench
 magex deps:update  # Go modules, linters and related tools
 ```
 
-The tests run on [GitHub Actions](https://github.com/mrz1836/go-flywheel/actions)
-([configuration](../.github/workflows/fortress.yml)), and the integration suite runs there on PostgreSQL 18
-([configuration](../.github/workflows/integration-postgres.yml)). [Verifying cohesion](CONVENTIONS.md#verifying-cohesion)
-has the commands to run that suite, and the full gate, yourself.
+[Verifying cohesion](CONVENTIONS.md#verifying-cohesion) has the full gate, to run before a pull request.
+
+### What CI runs
+
+[GitHub Actions](https://github.com/mrz1836/go-flywheel/actions) runs the tests of every pull request that changes more
+than documentation. Three jobs share them, side by side and with the race detector:
+
+| Job | What it runs | Workflow |
+|---|---|---|
+| `Test (Linux …)` | Every test that needs no PostgreSQL | [`fortress.yml`](../.github/workflows/fortress.yml) |
+| `PostgreSQL 18` | Every test that needs PostgreSQL, chosen by `Postgres` or `PG` in its name | [`integration-postgres.yml`](../.github/workflows/integration-postgres.yml) |
+| `Outages and load (PostgreSQL 18)` | The tests that restart, stop or pause the server, and the load harness's | [`integration-postgres.yml`](../.github/workflows/integration-postgres.yml) |
+
+One PostgreSQL test runs in no job, because it needs a connection pooler. To run it, set `FLYWHEEL_TEST_POOLER_URL`
+([what it takes](CONVENTIONS.md#crash-and-outage-tests-kill-a-real-process-not-a-context)).
+
+On a pull request from a fork, `Test (Linux …)` is skipped, and `PostgreSQL 18` runs its tests as well as its own.
+
+To run the PostgreSQL tests yourself, use any PostgreSQL 18 server where you can create schemas, such as this one:
+
+```bash
+docker run -d --name flywheel-test -e POSTGRES_PASSWORD=flywheel -p 5432:5432 postgres:18-alpine
+export FLYWHEEL_TEST_DATABASE_URL="postgres://postgres:flywheel@localhost:5432/postgres?sslmode=disable"
+go test -tags=integration -race -count=1 -run 'Postgres|PG' ./...
+```
+
+Without `FLYWHEEL_TEST_DATABASE_URL` they skip themselves, and `go test` still prints `ok`. To make that a failure, set
+`FLYWHEEL_REQUIRE_POSTGRES=1`.
 
 ### Where a test goes
 
 - **Beside the code it tests,** for anything in a package of its own.
 - **[`internal/apitest`](../internal/apitest)** for the runtime as a program sees it, through the root package's API:
   crashes, outages, the election, wake-ups.
+- **In a `*_pg_test.go` file** in either place, if it needs PostgreSQL, under a name that ends in `Postgres`
+  ([why](CONVENTIONS.md#the-postgres-test-mirror-_pg_testgo-testpostgres)).
 - **[`internal/docstest`](../internal/docstest)** for what holds the documentation to the code.
 
 The root keeps only the package's examples, which Go's documentation needs beside it, and the tests of its exports and

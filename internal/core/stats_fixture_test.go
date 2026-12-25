@@ -159,8 +159,11 @@ func writeHistory(t testing.TB, db Executor, runs []histRun) {
 	mustExec(t, db, fmt.Sprintf(finishLogInsert, "job_runs", " AND kind <> ''"))
 }
 
-// historyBatch is how many rows one of insertInBatches' statements writes.
-const historyBatch = 200
+// historyBatch is how many rows one statement writes when a test seeds history or
+// rollups. It is small because the SQLite driver finds each value it binds by
+// scanning all of the statement's, so a large statement costs more than the many
+// small ones it replaces.
+const historyBatch = 15
 
 // insertInBatches inserts rows into table on ex, historyBatch rows to a
 // multi-row INSERT, each row binding its values in columns' order.
@@ -342,8 +345,20 @@ func rawGroupedStats(
 	t *testing.T, db Executor, from, to time.Time, f statsFilter, groupBy StatsGroupBy,
 ) ([]KindStats, KindStats) {
 	t.Helper()
+	return groupRawStats(rawRuns(t, db, from, to, f), groupBy)
+}
+
+// rawRuns aggregates the window per (kind, queue) entirely from raw job_runs.
+func rawRuns(t *testing.T, db Executor, from, to time.Time, f statsFilter) map[statsGroup]*runAgg {
+	t.Helper()
 	aggs, err := aggregateRuns(fixedClockCtx(to), db, from, to, f)
 	require.NoError(t, err)
+	return aggs
+}
+
+// groupRawStats is rawGroupedStats' grouping. It leaves aggs unchanged, so one
+// read of a window serves every grouping of it.
+func groupRawStats(aggs map[statsGroup]*runAgg, groupBy StatsGroupBy) ([]KindStats, KindStats) {
 	byGroup := map[[2]string]*runAgg{}
 	total := newRunAgg("", "")
 	for _, a := range aggs {

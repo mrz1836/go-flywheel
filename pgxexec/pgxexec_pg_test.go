@@ -43,7 +43,7 @@ func mustExec(t *testing.T, db flywheel.Executor, query string, args ...any) {
 	require.NoError(t, err, query)
 }
 
-func TestInsertJoinsAPgxTransaction(t *testing.T) {
+func TestInsertJoinsAPgxTransactionPostgres(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := flywheeltest.NewPostgresIsolatedDB(t)
@@ -72,7 +72,7 @@ func TestInsertJoinsAPgxTransaction(t *testing.T) {
 	}
 }
 
-func TestInsertCollisionOnAPgxTransactionLeavesItUsable(t *testing.T) {
+func TestInsertCollisionOnAPgxTransactionLeavesItUsablePostgres(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := flywheeltest.NewPostgresIsolatedDB(t)
@@ -113,7 +113,7 @@ func TestInsertCollisionOnAPgxTransactionLeavesItUsable(t *testing.T) {
 	assert.Zero(t, count(t, db, "jobs", "kind = $1", "dup"))
 }
 
-func TestInsertManyJoinsAPgxTransaction(t *testing.T) {
+func TestInsertManyJoinsAPgxTransactionPostgres(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := flywheeltest.NewPostgresIsolatedDB(t)
@@ -143,7 +143,7 @@ func TestInsertManyJoinsAPgxTransaction(t *testing.T) {
 	}
 }
 
-func TestSeedRunJoinsAPgxTransaction(t *testing.T) {
+func TestSeedRunJoinsAPgxTransactionPostgres(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := flywheeltest.NewPostgresIsolatedDB(t)
@@ -185,7 +185,7 @@ func TestSeedRunJoinsAPgxTransaction(t *testing.T) {
 	}
 }
 
-func TestWrapBeginsOnAPoolOrConnOnly(t *testing.T) {
+func TestWrapBeginsOnAPoolOrConnOnlyPostgres(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := flywheeltest.NewPostgresIsolatedDB(t)

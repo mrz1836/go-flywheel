@@ -29,7 +29,7 @@ func pgAdapters(t *testing.T, db Executor) []adapter {
 	std := pgxStdlibDB(t, db)
 	return []adapter{
 		executorTxAdapter(db),
-		{"pgx stdlib tx", func(t *testing.T) adapterTx {
+		{"pgx stdlib tx", true, func(t *testing.T) adapterTx {
 			tx, err := std.Begin()
 			require.NoError(t, err)
 			ex := WrapSQL(tx)
@@ -41,10 +41,10 @@ func pgAdapters(t *testing.T, db Executor) []adapter {
 					_, err := tx.ExecContext(ctx, "INSERT INTO "+domainTable+" (id) VALUES ($1)", id)
 					return err
 				},
-				commit: tx.Commit, rollback: tx.Rollback, transactional: true,
+				commit: tx.Commit, rollback: tx.Rollback,
 			}
 		}},
-		{"pgx stdlib pool", func(t *testing.T) adapterTx {
+		{"pgx stdlib pool", false, func(t *testing.T) adapterTx {
 			ex := WrapSQL(std)
 			return adapterTx{
 				opts:   InsertOpts{Exec: ex},

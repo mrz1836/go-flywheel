@@ -219,7 +219,7 @@ without an announcement release.
 ## Supported versions
 
 - **Go:** the version on `go.mod`'s `go` line, or later.
-- **PostgreSQL:** the major versions the integration suite runs on in CI, which is 18
+- **PostgreSQL:** the major versions the PostgreSQL tests run on in CI, which is 18
   (`.github/workflows/integration-postgres.yml`). PostgreSQL 17 was deprecated in
   v0.46.0 and dropped in v0.47.0.
 - **SQLite:** 3.35 or later, the first with `RETURNING`. An older library is refused with

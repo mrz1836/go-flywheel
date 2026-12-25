@@ -275,6 +275,7 @@ func assertInsertManyResultIsTheSameAtEveryChunkSize(t *testing.T, dialect Diale
 	for _, skip := range []bool{false, true} {
 		for _, size := range []int{1, 0, hardMax + 1} {
 			t.Run(fmt.Sprintf("ChunkSize %d, SkipDuplicates %v", size, skip), func(t *testing.T) {
+				t.Parallel()
 				db := open(t)
 				c := NewClient(db)
 				label := map[string]string{}

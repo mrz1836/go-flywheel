@@ -141,14 +141,14 @@ func seedPlanProbeJobs(ctx context.Context, t *testing.T, db Executor, queues []
 	require.NoError(t, err)
 }
 
-// TestClaimReachesItsIndex is the regression gate a name-based index assertion
-// cannot give.
+// TestClaimReachesItsIndexPostgres is the regression gate a name-based index
+// assertion cannot give.
 //
 // For each shape the index is keyed to serve, it requires the plan to use
 // jobs_ready and to carry no Sort above the scan. A Sort there means the claim
 // is ordering the whole ready set to return LIMIT rows, which is the O(table)
 // behavior the key change exists to remove.
-func TestClaimReachesItsIndex(t *testing.T) {
+func TestClaimReachesItsIndexPostgres(t *testing.T) {
 	ctx := context.Background()
 	db := NewPostgresIsolatedDB(t)
 	queues := []string{"q0", "q1", "q2"}
@@ -199,13 +199,13 @@ func TestClaimReachesItsIndex(t *testing.T) {
 	}
 }
 
-// TestClaimReachesItsIndexWithAGenericPlan explains the claim as the database
-// runs it once its plan is cached: prepared, with its values left as
+// TestClaimReachesItsIndexWithAGenericPlanPostgres explains the claim as the
+// database runs it once its plan is cached: prepared, with its values left as
 // parameters. The claim compares due times against the database's clock with
 // COALESCE($n::timestamptz, now()), and a generic plan must still walk
 // jobs_ready with that bound, which an explain of the statement with its values
 // written in cannot show.
-func TestClaimReachesItsIndexWithAGenericPlan(t *testing.T) {
+func TestClaimReachesItsIndexWithAGenericPlanPostgres(t *testing.T) {
 	ctx := context.Background()
 	db := NewPostgresIsolatedDB(t)
 	seedPlanProbeJobs(ctx, t, db, []string{"q0", "q1", "q2"})
@@ -247,13 +247,13 @@ func TestClaimReachesItsIndexWithAGenericPlan(t *testing.T) {
 	}
 }
 
-// TestClaimIndexCoversTheClaimsPredicate pins the index's shape against the
-// claim's, in the database rather than in the DDL string.
+// TestClaimIndexCoversTheClaimsPredicatePostgres pins the index's shape against
+// the claim's, in the database rather than in the DDL string.
 //
 // The two have to agree on more than the columns: the claim filters
 // deleted_at IS NULL, and an index whose predicate omits it makes the database
 // visit the heap to reject every soft-deleted candidate.
-func TestClaimIndexCoversTheClaimsPredicate(t *testing.T) {
+func TestClaimIndexCoversTheClaimsPredicatePostgres(t *testing.T) {
 	ctx := context.Background()
 	db := NewPostgresIsolatedDB(t)
 
