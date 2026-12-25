@@ -83,8 +83,7 @@ repeated. Now:
 
 **Who should look:** anyone with a schedule limited to some hours that must run through a repeated hour.
 `*/5 0-6 * * *` now pauses for that hour. Use every hour of the day (`*/5 * * * *`), an interval
-(`Every: 5 * time.Minute`), or the hours converted to UTC (`CRON_TZ=UTC */5 4-11 * * *` covers 00:00 to 06:59 in New
-York all year) instead.
+(`Every: 5 * time.Minute`), or [the hours converted to UTC](guides/periodic-jobs.md#time-zones-and-clock-changes) instead.
 
 **The first run after the upgrade** is the one the old release had already stored, so near a clock change it can still
 be lost or run twice. Upgrade at least a day away from one: a week for a weekly schedule, a month for a monthly one.

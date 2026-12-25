@@ -110,9 +110,9 @@ view, err := flywheel.SchedulerLeader(ctx, db) // who leads, under which fence, 
 `LeaderLease` must be more than twice `LeaderRenewInterval`, or `NewScheduler` refuses the config.
 `SchedulerLeader` returns `ErrNoLeader` on a database no scheduler has led.
 
-`Tick`, `Sweep`, `PruneRetention` and `RollupStats` still act when you call them yourself, leader or not.
-To sweep without a scheduler at hand, from a maintenance command say, call `flywheel.Sweep(ctx, db)`, or
-`SweepWithOptions` with the driver, client and observer your runners and scheduler use.
+`Tick`, `Sweep`, `PruneRetention`, `RollupStats`, `ReconcilePeriodics`, `ReplacePeriodics` and `SampleHealth` still act
+when you call them yourself, leader or not. To sweep without a scheduler at hand, from a maintenance command say, call
+`flywheel.Sweep(ctx, db)`, or `SweepWithOptions` with the driver, client and observer your runners and scheduler use.
 
 **One scheduler by construction?** `Election: flywheel.ElectionSole` suits a supervised process with a
 database of its own: on start it takes the lease even from a live holder, so a restart after a crash leads

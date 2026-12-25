@@ -10,6 +10,15 @@ your own, how to give them a password or a token, and how to change them while t
 
 <br>
 
+## Contents
+
+- [Running the daemon](#running-the-daemon)
+- [Declaring schedules](#declaring-schedules)
+- [Secrets](#secrets)
+- [Reloading](#reloading)
+
+<br>
+
 ## Running the daemon
 
 The [`flywheel` CLI](../../cmd/flywheel/README.md) runs the runtime as a local daemon over a SQLite file or a
@@ -78,12 +87,16 @@ schedules:
     catch_up: latest               # after downtime, run one check, not every missed one
 ```
 
-A `cron` runs at its next time, and an `every` first runs one interval after it is added. To try a schedule right away,
-run `flywheel schedule trigger <slug>` once `serve` has read the file.
+A schedule sets either `cron` or `every`. A `cron` first runs at its next time, in `serve`'s local zone unless it names
+another, as in `cron: "CRON_TZ=America/New_York 0 2 * * *"`
+([Time zones and clock changes](periodic-jobs.md#time-zones-and-clock-changes)). An `every` is a second or longer, and
+first runs one interval after it is added. To try a schedule right away, run `flywheel schedule trigger <slug>` once
+`serve` has read the file.
 
 The file is the source of truth: `serve` applies it on every start and [reload](#reloading), disables the schedules it
 does not name, and re-creates a declared schedule deleted while it runs. To stop one until further notice, use
-`flywheel schedule pause`, which outlasts both.
+`flywheel schedule pause`, which outlasts both. To remove one for good, take it out of the file and reload first, then
+delete its row with `flywheel schedule rm <slug>`.
 
 Each command's stdout, stderr and exit code are stored with its run: `flywheel jobs inspect <id>` shows them.
 
@@ -150,6 +163,9 @@ script. Nor is `runtime.env_allowlist` a way to pass one, since every command of
   [the masking](run-output-and-logs.md#masking-secrets) finds the key wherever it is printed.
 - **HTTP Basic needs the encoded text.** Store what `printf '%s' 'user:password' | base64 | tr -d '\n'` prints, and
   write `Authorization: "Basic ${secret:reports_login}"`.
+- **A request that holds a secret follows no redirect to another scheme, host or port,** `http` to `https` on the same
+  host included. The attempt fails, and its error names the origin to put in the `url`, unless the `url` takes its host
+  from a secret.
 - **`$${secret:` writes `${secret:` itself,** in a field where a reference works.
 
 **When a value can't be read,** `serve` starts and logs a warning. A job that needs the value fails that attempt with the
@@ -232,14 +248,16 @@ are checked against the settings that still run.
 **A reload switches on every schedule in the file, and switches off every other one,** as a restart does. That undoes a
 `flywheel schedule disable`, and switches off what `flywheel schedule add` wrote and the file doesn't name.
 
-- **A changed schedule** uses its new settings from its next run on. If its `cron` or `every` changed, its next run is the
+- **An unchanged schedule** keeps its next run.
+- **A changed one** uses its new settings from its next run on. If its `cron` or `every` changed, its next run is the
   first new time after the reload.
 - **A paused one** takes its new settings too, and stays paused.
 - **A removed one** keeps its row and its history. Put back later, it catches up on the runs it missed, as its `catch_up`
   says. To drop them, run `flywheel schedule skip <slug>` **before** you put it back: after the reload they have run.
 
 **Jobs are left alone.** A running one finishes with the settings and secrets it started with. A queued one keeps its
-settings, and reads its secrets from the new file: if one isn't declared there, the attempt fails and is retried.
+settings, and reads its secrets from the new file. If one isn't declared there, the job fails. It is retried while it has
+attempts left, and then discarded, so keep an old secret in the file until the jobs that name it have run.
 
 **A new `env` secret** needs its variable in the daemon's environment already, so set it and restart, or use a `file`. A
 secret file with a new value needs no reload.

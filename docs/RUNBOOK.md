@@ -421,7 +421,7 @@ level:
 - **The error comes from the database,** or says `gave up after 30s`: send the signal again once the database answers.
   That is also the repair in the one case where something may have changed. When the connection was lost during the
   commit, the database can hold the new schedules while the daemon still has the old file's secrets, so jobs fail with
-  `not declared` and are retried until the next reload.
+  `not declared` until the next reload, and one that runs out of attempts is discarded.
 - **No line at all:** look for `sighup` in the `flywheel serve: started` line. Only `sighup=reload` reloads. With
   `log.level` at `warn` or above, neither that line nor the one of a reload that succeeds is logged.
 
@@ -1433,7 +1433,7 @@ scheduler ([The scheduler elects a leader](#the-scheduler-elects-a-leader)) or f
 - A nightly job that must keep its time: pick one the clocks never skip. In New York that is any time outside 02:00 to
   03:00, such as `0 4 * * *`.
 - A frequent job that must not pause: use every hour of the day (`*/5 * * * *`), an interval (`every: 5m`), or the
-  hours converted to UTC (`CRON_TZ=UTC */5 4-11 * * *` covers 00:00 to 06:59 in New York all year).
+  [hours converted to UTC](guides/periodic-jobs.md#time-zones-and-clock-changes).
 
 [Time zones and clock changes](guides/periodic-jobs.md#time-zones-and-clock-changes) has the rules.
 
@@ -1455,35 +1455,21 @@ still declared. The re-created definition fires next at its first fire time afte
 runs it missed while gone are not backfilled. To drop the runs a schedule missed for any other reason, an
 outage say, see [Skipping fires a schedule missed](#skipping-fires-a-schedule-missed).
 
-**Retiring a declared schedule.** Order matters:
+**To retire, stop or run a declared schedule:**
 
-1. Remove it from the declarations — `Periodics`, a `ReplacePeriodics` call, or the `schedules:` list — on every
-   node that runs a scheduler. During a rolling deploy, a node still running the old declarations
-   re-creates the row.
-2. Then delete the row with `DeletePeriodic` or `flywheel schedule rm`. `flywheel serve` also disables a
-   schedule its file no longer names, on its next start or reload, which keeps the row and its history.
+- **To retire it,** stop declaring it first, on every node that runs a scheduler: take it out of the `schedules:` list
+  and [reload](guides/local-daemon.md#reloading) or restart `serve`, or out of `Periodics` or the `ReplacePeriodics`
+  call. Then delete its row with `flywheel schedule rm <slug>`. A node that still declares it, during a rolling deploy
+  say, re-creates the row.
+- **To stop it,** pause it: `flywheel schedule pause <slug> --reason "provider outage"`. The pause holds through every
+  restart and reload. `flywheel schedule disable <slug>` holds only until the next start, reload or `ReplacePeriodics`.
+- **To start it again,** resume it: `flywheel schedule resume <slug> --reason "provider is back"`. The fires it missed
+  while paused are not run.
+- **To run it now,** paused or disabled too, trigger it: `flywheel schedule trigger <slug> --reason "the fix is in"`. Its
+  pause and next fire stay as they are, and `flywheel schedule history <slug>` shows how the run ended.
 
-`flywheel schedule rm` warns when the slug is still declared in the config it loaded.
-
-**Stopping a declared schedule.** Pause it, and say why: `PausePeriodic` (`flywheel schedule pause <slug>
---reason "provider outage"`) holds it through every restart and reload, because no start, reload, reconcile, or
-`UpsertPeriodic` writes the pause. The pause records who paused it, which `flywheel schedule ls` shows
-beside it, and the reason, which its `--json` adds, and writes a `paused` entry to the control history. Each
-start and reload still applies the declaration's kind, queue, args, and cadence to it, and says it found the
-schedule paused.
-`ResumePeriodic` (`flywheel schedule resume <slug> --reason …`) releases it: a next fire still ahead is kept,
-and the fires it missed while paused are not run. `SetPeriodicActive(false)` (`flywheel schedule
-disable`) is the declaration's switch instead: it holds while the scheduler runs — the reconcile only
-inserts, and never re-activates — but the next start, `ReplacePeriodics`, or `serve`'s reload re-applies the declaration,
-`Active` included. To turn a schedule off in code, declare it with `Active: false`, or remove it from the
-CLI's file. A schedule fires only when it is active and not paused; `flywheel schedule ls` shows both.
-
-**Running a schedule now.** When a run is needed before its next fire — the one a pause skipped, or a
-re-run once a fix is in — trigger it: `TriggerPeriodic` (`flywheel schedule trigger <slug> --reason …`)
-enqueues one job of the schedule's kind, args, and queue, due now, and prints its id. It works on a paused
-or disabled schedule and leaves its pause and next fire alone, so the schedule stays stopped while the one
-run goes through. `flywheel schedule history <slug>` lists the schedule's latest fires, scheduled and
-manual, with how each job ended.
+`flywheel schedule ls` shows whether each schedule is active, and whether it is paused and by whom.
+[Periodic jobs](guides/periodic-jobs.md) has the rules behind these, and the calls that do the same in Go.
 
 **`flywheel doctor`** compares the file with the database and reports, without failing the check:
 
