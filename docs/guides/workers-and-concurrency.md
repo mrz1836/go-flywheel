@@ -88,8 +88,13 @@ err := secrets.Replace(map[string]workers.SecretSource{
 ```
 
 **If your program also changes its schedules,** declare the old and the new secrets together, change the schedules with
-[`ReplacePeriodics`](periodic-jobs.md#declared-periodics), and only then drop the old secrets, or jobs fail with
-`not declared` until a retry.
+[`ReplacePeriodics`](periodic-jobs.md#replacing-the-declaration), and drop the old secrets once the jobs enqueued before
+the change have run, since those still name them. A job whose secret isn't declared fails with `not declared`. It is
+retried while it has attempts left, and then discarded.
+
+**A request that holds a secret follows no redirect to another scheme, host or port.** `HTTPWorker` sees to that when its
+`Doer`, the HTTP client you give it, is an `*http.Client` or the default one. A `Doer` of any other type is given the
+values, and the worker can't see where it sends them, so it must refuse such a redirect itself.
 
 [The daemon's guide](local-daemon.md#secrets) has the fields that take a reference and how to write one.
 [Masking secrets](run-output-and-logs.md#masking-secrets) has what is hidden. Only the daemon refuses a secret in plain

@@ -5,8 +5,8 @@
 
 # Periodic jobs
 
-How to declare the jobs that run on a schedule, change them without a restart, choose the time zone they follow,
-pause or trigger one, read its past and next fires, and decide what happens when a fire overlaps the last one or
+How to declare the jobs that run on a schedule, change them without a restart, pause, trigger or retire one, read its
+past and next fires, choose the time zone they follow, and decide what happens when a fire overlaps the last one or
 was missed.
 
 <br>
@@ -14,6 +14,11 @@ was missed.
 ## Contents
 
 - [Declared periodics](#declared-periodics)
+- [Replacing the declaration](#replacing-the-declaration)
+- [Pausing and resuming](#pausing-and-resuming)
+- [Triggering a run](#triggering-a-run)
+- [History and next fires](#history-and-next-fires)
+- [Retiring a definition](#retiring-a-definition)
 - [Time zones and clock changes](#time-zones-and-clock-changes)
 - [Overlap and catch-up](#overlap-and-catch-up)
 
@@ -58,12 +63,24 @@ scheduler's zone unless it names one ([Time zones and clock changes](#time-zones
 **On start, the declaration wins, except over a pause.** Every start applies the whole declaration with
 `UpsertPeriodic`'s semantics: a missing definition is inserted, a changed one updated, and an unchanged one
 keeps its `next_run_at` cursor, so a restart does not reset a cadence. `Active` is applied too, so a
-declared definition an operator deactivated with `SetPeriodicActive` is active again after the next start.
+declared definition an operator deactivated with `SetPeriodicActive(ctx, db, slug, false)` (`flywheel
+schedule disable`) is active again after the next start.
 A `PeriodicSpec`'s zero `Active` is inactive: a definition meant to fire says `Active: true`. When the
 database is unreachable at start, `Run` keeps going — it logs `jobs: declared periodic apply failed`
 and retries the declarations that did not land on the reconcile cadence, every minute when the pass is
 off, until they do. A declaration that keeps failing holds back only itself: the reconcile keeps every
 other declared definition present meanwhile.
+
+**While it runs, the reconcile only inserts.** A definition that exists — deactivated, paused, or edited by
+hand — is left exactly as it is until the next start or `ReplacePeriodics`, and one this host does not declare is
+never touched. A re-created definition fires next at its first fire time after the re-creation; the runs it
+missed while gone are not backfilled. Several schedulers declaring the same definitions is safe: the
+insert does nothing when the slug exists, and only the scheduler whose insert landed logs
+`jobs: declared periodic was missing and has been re-created` (fields `slug`, `kind`, `next_run_at`).
+
+<br>
+
+## Replacing the declaration
 
 **To change the declaration without a restart, replace it.** `ReplacePeriodics`, on the node or on its scheduler,
 takes every definition the host declares from now on and applies the change in one transaction:
@@ -96,8 +113,12 @@ same arguments. Five more things to know:
 - **A definition that comes back catches up.** It kept its next fire while it was off, so when a later call declares
   it again its `CatchUp` policy decides which missed runs fire ([Overlap and catch-up](#overlap-and-catch-up)).
 - **Jobs already enqueued run,** and a fire that has already begun when the change commits completes with the old args.
-- **When the new args name other [secrets](workers-and-concurrency.md#ready-made-workers),** declare the old and the new
-  ones together, replace the schedules, then drop the old ones, or jobs fail with `not declared` until a retry.
+- **When the new args name other secrets,** a job fails with `not declared` while its secret isn't declared yet, or once it
+  is dropped. [Change the two in order](workers-and-concurrency.md#ready-made-workers).
+
+<br>
+
+## Pausing and resuming
 
 **To stop a declared definition at run time, pause it.** `Active` is the declaration's switch; a pause is
 the operator's, and nothing that declares a definition writes it — not a start, not the reconcile, not
@@ -114,6 +135,10 @@ and an inactive definition stays inactive. Pausing a paused definition, or resum
 changes nothing and records nothing; an unknown slug is `ErrPeriodicNotFound`. The pause lives on the row, so
 `DeletePeriodic` removes it with the row.
 
+<br>
+
+## Triggering a run
+
 **To run a definition now, trigger it.** `TriggerPeriodic(ctx, client, slug)` (`flywheel schedule
 trigger`) enqueues one job of the definition's kind, args, and queue, due now, and returns its id — on a
 paused or inactive definition too, which is how an operator re-runs a fire the schedule missed. It sets
@@ -124,6 +149,10 @@ naming the job, commit together. A definition with `OverlapSkip` (below) is the 
 carries the schedule's unique active key, so while a fire is live the trigger is refused with an
 `*AlreadyEnqueuedError` naming that fire (`errors.Is(err, flywheel.ErrAlreadyEnqueued)`), and nothing is
 written.
+
+<br>
+
+## History and next fires
 
 **Every fire is remembered.** Each definition keeps its latest 20 fires (`PeriodicHistorySize`), newest
 first, on its row: a scheduled fire at its bucket's time, each bucket of a backfill on its own, and a
@@ -141,17 +170,15 @@ refuses to start without them (`ErrSchemaOutdated`): `Migrate` adds them to an e
 host-owned schema gets them from the schema files
 ([Upgrading an existing database](../INTEGRATING.md#upgrading-an-existing-database)).
 
-**While it runs, the reconcile only inserts.** A definition that exists — deactivated, paused, or edited by
-hand — is left exactly as it is until the next start or `ReplacePeriodics`, and one this host does not declare is
-never touched. A re-created definition fires next at its first fire time after the re-creation; the runs it
-missed while gone are not backfilled. Several schedulers declaring the same definitions is safe: the
-insert does nothing when the slug exists, and only the scheduler whose insert landed logs
-`jobs: declared periodic was missing and has been re-created` (fields `slug`, `kind`, `next_run_at`).
+<br>
+
+## Retiring a definition
 
 **Retiring a declared definition** takes two steps, in this order: stop declaring it on every host that does, in
-`Periodics` or with `ReplacePeriodics`, then delete its row. A row deleted while a running scheduler still declares
-it comes back — including from a host a rolling deploy has not reached yet. A definition removed from `Periodics`
-alone keeps firing until its row is deleted or switched off; `ReplacePeriodics` switches it off itself.
+`Periodics` or with `ReplacePeriodics`, then delete its row with `DeletePeriodic(ctx, db, slug)` (`flywheel schedule
+rm`). A row deleted while a running scheduler still declares it comes back — including from a host a rolling deploy has
+not reached yet. A definition removed from `Periodics` alone keeps firing until its row is deleted or switched off;
+`ReplacePeriodics` switches it off itself.
 
 <br>
 

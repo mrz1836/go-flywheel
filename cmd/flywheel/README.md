@@ -127,7 +127,7 @@ flywheel jobs inspect <job-id>        # its output, exit code and attempts
 | `flywheel jobs delete <id>` | Delete a finished job (succeeded, cancelled, or discarded): it leaves every list and count of jobs, frees its unique keys, and `jobs restore` brings it back. **Its data stays in the database**, args included, until `prune` or retention removes it; `--purge` erases the job and its runs at once, for good, deleted before or not. Its history stays, with the delete in it (`--reason`); **a plain delete's entry keeps the unique keys it freed, even after a later `--purge`**, so when a key holds data to erase, purge without deleting first. A job that hasn't finished is refused (`flywheel: job has not reached a terminal state`): cancel it first |
 | `flywheel jobs restore <id>` | Bring a deleted job back in the state it was deleted in, without its unique keys, which the delete freed; a job that isn't deleted is left as it is (`--reason`, recorded in its history). A purged or pruned job is not found (`flywheel: job not found`) |
 | `flywheel schedule ls` | List periodic schedules, with whether each is active, whether it is paused and by whom (`yes (user:alice)`), and its source: `declared` when `serve` applied it from the file, `upserted` when `schedule add` wrote it (`--json`, which adds the pause's reason, the last job, the cron's zone, and the `overlap`, `catch_up`, and `max_catch_up` policies) |
-| `flywheel schedule add <slug> <kind>` | Add/update a schedule (`--cron \| --every`, `--args`), until the next start or reload of `serve`, which switches it off unless the file names it. A `--cron` that names no zone runs in the daemon's local zone, except its first run, which is in this shell's. Prefix it with `CRON_TZ=<zone>` to pin one, for example `--cron "CRON_TZ=UTC 0 9 * * *"`. When a zone's clocks change, a time they skip runs right after the gap and a time they repeat runs once, while a cron that runs in every hour follows real time ([Time zones and clock changes](../../docs/guides/periodic-jobs.md#time-zones-and-clock-changes)). `--overlap skip` holds a fire back while the schedule's previous one is live; `--catch-up latest\|none` runs only the newest missed fire after downtime, or none unless it is barely late; `--max-catch-up` caps the default `--catch-up missed` (1 to 1000; 10 when unset). Each add writes all three, so an add without them puts a schedule back on the defaults |
+| `flywheel schedule add <slug> <kind>` | Add/update a schedule (`--cron \| --every`, `--args`), until the next start or reload of `serve`, which switches it off unless the file names it. A `--cron` that names no zone runs in the daemon's local zone, except its first run, which is in this shell's. Prefix it with `CRON_TZ=<zone>` to pin one, for example `--cron "CRON_TZ=UTC 0 9 * * *"` ([Time zones and clock changes](../../docs/guides/periodic-jobs.md#time-zones-and-clock-changes)). `--overlap skip` holds a fire back while the schedule's previous one is live; `--catch-up latest\|none` runs only the newest missed fire after downtime, or none unless it is barely late; `--max-catch-up` caps the default `--catch-up missed` (1 to 1000; 10 when unset). Each add writes all three, so an add without them puts a schedule back on the defaults |
 | `flywheel schedule rm <slug>` | Remove a schedule (warns when the config declares it: `serve` re-creates it; `--reason`, recorded in its history) |
 | `flywheel schedule enable <slug>` / `disable <slug>` | Reactivate or deactivate a schedule, keeping its row (`--reason`, recorded in its history). This is the config's own switch: for a schedule the file declares, the next `serve` start or reload re-applies the file's setting |
 | `flywheel schedule pause <slug>` / `resume <slug>` | Hold a schedule through every `serve` start and reload until it is resumed; a resume keeps a next fire still ahead, and never runs the fires it missed (`--reason`, recorded with the pause and in its history). Pausing a paused schedule, or resuming one that isn't paused, changes nothing |
@@ -229,20 +229,9 @@ all but `mage` accept `stdin`. A schedule also takes a `queue`, `periodic` by de
 that `runtime.queues` names or another process serves.
 
 The job database stores all of these fields, so a password or a token goes under `secrets:`, and the schedule names it
-in `env`, `stdin`, `url`, `headers` or `body`. `serve` refuses a schedule with one written in plain text, such as an
-`Authorization` header or a `DB_PASSWORD` variable ([Secrets](../../docs/guides/local-daemon.md#secrets)):
-
-```yaml
-secrets:
-  db_password: {file: /run/secrets/db_password}
-schedules:
-  - slug: nightly-export
-    cron: "0 2 * * *"
-    worker: shell
-    shell:
-      script: /usr/local/bin/export.sh
-      env: {DB_PASSWORD: "${secret:db_password}"}
-```
+as `${secret:NAME}` in `env`, `stdin`, `url`, `headers` or `body`. `serve` refuses a schedule with one written in plain
+text, such as an `Authorization` header or a `DB_PASSWORD` variable. [Secrets](../../docs/guides/local-daemon.md#secrets)
+has an example and the rules.
 
 `runtime.default_timeout` bounds every attempt of a job that was enqueued with no
 timeout of its own, whatever its worker. It runs around `timeout_seconds`, so the
@@ -274,36 +263,11 @@ A job no retry can fix is discarded on its first attempt: its command is missing
 or not executable, or its fields are invalid, such as `script` and `inline` both
 set (`serve` refuses a schedule like that at startup). A missing `dir` is retried.
 
-A `schedules:` list looks like this:
-
-```yaml
-schedules:
-  - slug: nightly-maintenance      # shell script (no executable bit needed)
-    cron: "0 2 * * *"
-    worker: shell
-    shell:
-      script: /usr/local/bin/maintenance.sh
-      timeout_seconds: 600
-
-  - slug: hourly-sync              # python script (resolves python3, then python)
-    cron: "0 * * * *"
-    worker: python
-    python:
-      script: /opt/scripts/sync.py
-      args: ["--since=1h"]
-
-  - slug: repo-deps-update         # magex/mage targets (magex needs no magefile)
-    every: 24h
-    worker: mage
-    mage:
-      targets: ["deps:update"]     # e.g. ["test"], ["lint"], ["version:bump", "push=true"]
-      dir: /Users/me/projects/my-repo
-```
-
-A `cron:` runs in `serve`'s local zone. Pin another by naming it first, as in
-`cron: "CRON_TZ=America/New_York 0 2 * * *"`. An `every:` first runs one interval
-after the schedule is added. For a first try, `flywheel schedule trigger <slug>`
-runs either now.
+Each entry of `schedules:` has a `slug`, a `worker` with its fields, and either a
+`cron`, which runs in `serve`'s local zone unless it names another, or an `every`.
+[Declaring schedules](../../docs/guides/local-daemon.md#declaring-schedules) has
+examples and says when each first runs, and
+[`flywheel.example.yaml`](flywheel.example.yaml) shows every worker.
 
 Optional keys on a schedule say what happens around downtime and slow
 runs. `overlap: skip` holds a fire back while the schedule's previous one is
@@ -325,39 +289,16 @@ minute, by default), so a morning report never arrives in the afternoon:
 
 `flywheel schedule skip <slug>` drops a schedule's missed fires once, by hand.
 
-After a run, see its captured stdout/stderr and exit code with `flywheel jobs
-inspect <id>`. A complete [`flywheel.example.yaml`](flywheel.example.yaml) with
-every worker type ships alongside this README.
-
-**The file is the source of truth.** Every start of `serve`, and every
-[reload](../../docs/guides/local-daemon.md#reloading) on a SIGHUP, applies the
-`schedules:` list (an unchanged schedule keeps its cadence, a changed one is
-updated, and one an operator disabled is enabled again) and disables any active
-schedule the file does not name, one from `flywheel schedule add` too, keeping its
-row and history. A schedule paused with `flywheel schedule pause` stays paused:
-`serve` applies the file's kind, args, and cadence to it and logs
-`jobs: declared periodic is paused`. While `serve` runs, a declared schedule whose
-row is deleted (`flywheel schedule rm`, a restore, a rebuilt database) comes back
-within `runtime.schedule_reconcile`, with a
-`jobs: declared periodic was missing and has been re-created` warning:
-
-```yaml
-runtime:
-  schedule_reconcile: 1m         # unset = 1m; negative (e.g. -1s) = off
-```
-
-To retire a schedule, remove it from the file first and reload `serve`; delete
-the row afterwards if you want it gone. `flywheel schedule rm` on a slug the
-config still declares warns that `serve` will bring it back, and `flywheel
-schedule disable` holds only until the next start or reload: to stop a declared schedule
-until further notice, `flywheel schedule pause` it, and `flywheel schedule
-resume` it later. A schedule `serve` would
-refuse, such as one with a malformed cron or an interval under a second, stops `serve`
-before it touches the database, and fails `flywheel doctor` too.
-Otherwise `flywheel doctor` shows which declared schedules are missing, inactive,
-or different in the database, and which active ones the file does not declare,
-without failing: `serve` repairs all of it on its next start or reload. It doesn't
-compare the args, so a schedule whose command, URL or `env` changed still reads `in sync`.
+**The file is the source of truth.** On every start and
+[reload](../../docs/guides/local-daemon.md#reloading), `serve` applies the
+`schedules:` list and disables every active schedule the list does not name. To
+remove one for good, take it out of the file and reload `serve` first, then delete
+its row with `flywheel schedule rm`. Until the reload, `serve` re-creates it. To
+stop one until further notice, use `flywheel schedule pause`: a `disable` holds
+only until the next start or reload.
+[Declaring schedules](../../docs/guides/local-daemon.md#declaring-schedules) has
+the rest, and [the runbook](../../docs/RUNBOOK.md#declared-periodics-come-back)
+explains what `flywheel doctor` says when the file and the database differ.
 
 ## Runners and queues
 

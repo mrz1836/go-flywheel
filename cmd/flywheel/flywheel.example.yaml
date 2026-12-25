@@ -50,7 +50,8 @@ secrets:
 #
 # This list is the source of truth: serve applies it on every start and reload, disables
 # schedules it does not name, and re-creates a listed schedule deleted while it
-# runs. To retire one, remove it here first.
+# runs. To retire one, remove it here and reload serve first, then delete its row:
+# flywheel schedule rm <slug>
 #
 # Optional on every entry (schema version 3; serve migrates to it):
 #   overlap: allow | skip            — skip holds a fire back while the previous one is live
