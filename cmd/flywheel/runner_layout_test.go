@@ -60,7 +60,7 @@ func layoutConfigs(t *testing.T, path string, db *database) []flywheel.RunnerCon
 	t.Helper()
 	cfg, err := LoadConfig(path)
 	require.NoError(t, err)
-	return serveRunnerConfigs(cfg, db.ex, db.driver, newLogger(cfg), nil)
+	return serveRunnerConfigs(cfg, db.ex, db.driver, newLogger(cfg), nil, nil)
 }
 
 // TestServeKeepsOneRunnerOnSQLite proves serve on SQLite, which has one writer,

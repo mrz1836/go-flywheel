@@ -248,7 +248,8 @@ rolling deploy's overlap, or a scheduler on every node. They elect one leader th
   samples, and the reconcile of declared periodics, and, inside a registering `Node`, the prune of old
   node rows;
 - every Scheduler still applies its declared `Periodics` on start, and retries what it could not apply,
-  so each deploy lands its declaration whether or not it leads.
+  so each deploy lands its declaration whether or not it leads. `ReplacePeriodics` applies a new declaration
+  the same way, in one transaction.
 
 The guarantees, and what each rests on:
 
@@ -277,9 +278,10 @@ The guarantees, and what each rests on:
 - **A clean shutdown hands over at once.** A Scheduler whose `Run` returns while it leads gives the lease
   up, and a standby takes it at its next poll.
 
-**`Tick`, `Sweep`, `PruneRetention`, `RollupStats`, `ReconcilePeriodics` and `SampleHealth` act whether
-or not the Scheduler leads.** The election gates only the activities `Run` drives, so a host that drives
-maintenance by hand keeps doing so. Two sweeps take disjoint batches, and fires collapse on their bucket.
+**`Tick`, `Sweep`, `PruneRetention`, `RollupStats`, `ReconcilePeriodics`, `ReplacePeriodics` and
+`SampleHealth` act whether or not the Scheduler leads.** The election gates only the activities `Run`
+drives, so a host that drives maintenance by hand keeps doing so. Two sweeps take disjoint batches, and
+fires collapse on their bucket.
 
 **`Sweep` and `SweepWithOptions` are the same pass without a Scheduler,** ungated in the same way. The
 driver decides the reclaim grace and the crash limit, so pass the runners' driver when it has options.

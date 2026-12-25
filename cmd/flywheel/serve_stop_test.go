@@ -27,10 +27,10 @@ func TestServeGivesUpWithoutClosingTheDatabase(t *testing.T) {
 		signals <- syscall.SIGTERM
 		signals <- syscall.SIGTERM
 		start := time.Now()
-		err := runUntilStopped(t.Context(), signals, func(context.Context) error {
+		err := runUntilStopped(t.Context(), serveSignals{stop: signals}, func(context.Context) error {
 			<-hung
 			return nil
-		}, 0, func() {}, slog.New(slog.DiscardHandler))
+		}, nil, 0, func() {}, slog.New(slog.DiscardHandler))
 		require.ErrorIs(t, err, errJobsStillRunning)
 		assert.Equal(t, cancelGrace, time.Since(start))
 
@@ -41,5 +41,45 @@ func TestServeGivesUpWithoutClosingTheDatabase(t *testing.T) {
 		closed := false
 		closeAfterServe(&database{close: func() { closed = true }}, err)
 		assert.True(t, closed, "any other return closes the database")
+	}
+}
+
+// TestOnlyInterruptsAndTermsCancelJobs proves the running jobs are cancelled on the
+// second SIGINT or SIGTERM, as the log says, and that no SIGHUP counts as one of them,
+// the one that stopped serve included.
+func TestOnlyInterruptsAndTermsCancelJobs(t *testing.T) {
+	t.Parallel()
+	const hup, intr, term = syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM
+	for name, tt := range map[string]struct {
+		signals []os.Signal
+		cancels bool
+	}{
+		"one":                   {[]os.Signal{term}, false},
+		"two":                   {[]os.Signal{term, intr}, true},
+		"hangups":               {[]os.Signal{hup, hup, hup}, false},
+		"a term after a hangup": {[]os.Signal{hup, term}, false},
+		"a hangup after a term": {[]os.Signal{term, hup}, false},
+		"two, hangups or not":   {[]os.Signal{hup, term, hup, intr}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				stops := make(chan os.Signal, len(tt.signals))
+				for _, sig := range tt.signals {
+					stops <- sig
+				}
+				cancelled := make(chan struct{})
+				start := time.Now()
+				require.NoError(t, runUntilStopped(t.Context(), serveSignals{stop: stops}, func(ctx context.Context) error {
+					<-ctx.Done()
+					select {
+					case <-cancelled:
+					case <-time.After(time.Minute): // the job's own end
+					}
+					return nil
+				}, nil, 0, func() { close(cancelled) }, slog.New(slog.DiscardHandler)))
+				assert.Equal(t, tt.cancels, time.Since(start) == 0)
+			})
+		})
 	}
 }

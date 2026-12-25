@@ -384,6 +384,26 @@ func (n *Node) Run(ctx context.Context) error {
 	return nil
 }
 
+// ReplacePeriodics makes specs the periodics the node's Scheduler declares, and
+// switches off those it declared before that specs leaves out, in one transaction.
+// It is Scheduler.ReplacePeriodics, which documents it. A Node with no Scheduler
+// returns an error wrapping a *ValidationError.
+func (n *Node) ReplacePeriodics(ctx context.Context, specs []core.PeriodicSpec) error {
+	return n.ReplacePeriodicsWithOptions(ctx, specs, core.ReplacePeriodicsOpts{})
+}
+
+// ReplacePeriodicsWithOptions is ReplacePeriodics with explicit options, as
+// Scheduler.ReplacePeriodicsWithOptions takes them.
+func (n *Node) ReplacePeriodicsWithOptions(
+	ctx context.Context, specs []core.PeriodicSpec, opts core.ReplacePeriodicsOpts,
+) error {
+	if n.scheduler == nil {
+		return fmt.Errorf("flywheel: replace periodics: %w",
+			&core.ValidationError{Field: "Scheduler", Message: "is required: this node has none"})
+	}
+	return n.scheduler.ReplacePeriodicsWithOptions(ctx, specs, opts)
+}
+
 // drainContext bounds a drain by DrainTimeout, on parent. Run's drain passes a
 // fresh background context, since the caller's is already cancelled by the time
 // it is needed; RemoveRunner passes its caller's, so whichever ends first ends

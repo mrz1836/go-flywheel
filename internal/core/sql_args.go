@@ -53,6 +53,16 @@ func (a *sqlArgs) bindList(vs []string) string {
 	return b.String()
 }
 
+// isOrNull returns the condition that a nullable column holds v, for writing
+// after the column's name: "= $n" with v's value bound on a, or "IS NULL" for a
+// nil v, since no value equals a bound NULL.
+func isOrNull[T any](a *sqlArgs, v *T) string {
+	if v == nil {
+		return "IS NULL"
+	}
+	return "= " + a.bind(*v)
+}
+
 // limitSQL is the LIMIT clause of a page of up to n rows: bound on
 // PostgreSQL, in the text on SQLite. A read's statement is prepared
 // and its plan cached, and PostgreSQL plans a bound limit differently from one in

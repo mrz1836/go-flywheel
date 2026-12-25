@@ -165,9 +165,9 @@ func TestCLIScheduleTriggerAndHistory(t *testing.T) {
 }
 
 // TestCLIScheduleHelpSaysWhichSwitchHoldsThroughAStart pins the help to the
-// behavior: enable and disable are the config's switch, which serve's next
-// start re-applies; pause holds through every start until resume, which runs
-// none of the fires the pause skipped.
+// behavior: enable and disable are the config's switch, which serve's next start
+// or reload re-applies, and an added schedule goes the same way; pause holds
+// through all of them until resume, which runs none of the fires the pause skipped.
 func TestCLIScheduleHelpSaysWhichSwitchHoldsThroughAStart(t *testing.T) {
 	t.Parallel()
 	help := func(args ...string) string {
@@ -179,11 +179,13 @@ func TestCLIScheduleHelpSaysWhichSwitchHoldsThroughAStart(t *testing.T) {
 
 	for _, cmd := range []string{"enable", "disable"} {
 		h := help("schedule", cmd, "--help")
-		assert.Contains(t, h, "the next `flywheel serve` start re-applies", cmd)
+		assert.Contains(t, h, "the next start or reload of `flywheel serve` re-applies", cmd)
 		assert.Contains(t, h, "flywheel schedule pause", cmd)
 	}
-	h := help("schedule", "pause", "--help")
-	assert.Contains(t, h, "stays paused through every `flywheel serve` start")
+	h := help("schedule", "add", "--help")
+	assert.Contains(t, h, "`flywheel serve` switches the schedule off at its next start or reload, unless its config file names the slug")
+	h = help("schedule", "pause", "--help")
+	assert.Contains(t, h, "stays paused through every start and reload of `flywheel serve`")
 	assert.Contains(t, h, "until `flywheel schedule resume`")
 	h = help("schedule", "resume", "--help")
 	assert.Contains(t, h, "first fire time after now")
@@ -200,7 +202,7 @@ func TestCLIScheduleHelpSaysWhichSwitchHoldsThroughAStart(t *testing.T) {
 	}
 
 	h = help("schedule", "--help")
-	assert.Contains(t, h, "pause Hold a schedule until it is resumed, through every restart")
+	assert.Contains(t, h, "pause Hold a schedule until it is resumed, through every restart and reload")
 	assert.Contains(t, h, "resume Resume a paused schedule at its next fire time")
 	assert.Contains(t, h, "trigger Run a schedule now, paused or not")
 	assert.Contains(t, h, "history Show a schedule's latest fires and how each ended")

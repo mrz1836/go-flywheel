@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/internal/secretref"
 )
 
 // HTTPKind is the job kind HTTPWorker handles.
@@ -62,11 +64,22 @@ type HTTPOutput struct {
 // HTTPArgs.TimeoutSeconds, or a deadline the attempt already has from the job's
 // InsertOpts.Timeout or the runner's DefaultTimeout.
 type HTTPWorker struct {
-	// Doer performs the request. Nil uses flywheel.DefaultHTTPDoer().
+	// Doer performs the request. Nil uses flywheel.DefaultHTTPDoer(). With Secrets
+	// set, one that is neither that nor an *http.Client must itself refuse to follow
+	// a redirect to another scheme, host or port: it is given the values, and the
+	// worker cannot see where it sends them.
 	Doer flywheel.HTTPDoer
 	// MaxBodyBytes caps the captured response body stored in HTTPOutput. Zero uses
 	// a 64 KiB default.
 	MaxBodyBytes int
+	// Secrets resolves the ${secret:NAME} references in the job's URL, header values
+	// and body when an attempt starts, and masks their values in the body and the
+	// error it records. An error shows the URL as the job holds it, and only a
+	// general reason when that has a reference. A request that holds a value does
+	// not follow a redirect to another scheme, host or port: the attempt fails, and
+	// names the origin to put in the URL. Nil leaves references as they are and
+	// masks nothing.
+	Secrets *Secrets
 }
 
 // Kind names the http job kind.
@@ -75,12 +88,22 @@ func (HTTPWorker) Kind() string { return HTTPKind }
 // Work performs the request and captures its outcome. A non-success status or a
 // transport error is returned as an error (recorded on the run row); the status
 // and captured body are always present in Result.Output. Args that make no valid
-// request, such as a missing URL, are a permanent failure.
+// request, such as a missing URL, are a permanent failure. A URL that refers to a
+// secret and is not valid is retried instead, since a repaired secret may mend it.
 func (w HTTPWorker) Work(ctx context.Context, job *flywheel.Job[HTTPArgs]) (flywheel.Result, error) {
 	a := job.Args
 	if a.URL == "" {
 		return flywheel.Result{}, flywheel.Permanent(errors.New("http: url is required"))
 	}
+	held, err := w.Secrets.resolve(&a.Headers, &a.URL, &a.Body)
+	if err != nil {
+		return flywheel.Result{}, fmt.Errorf("http: %w", err)
+	}
+	// An error shows the URL as the job holds it, never the one that is called.
+	storedURL := job.Args.URL
+	names, _ := secretref.Names(storedURL)
+	secretURL := held.used && len(names) > 0
+
 	method := a.Method
 	if method == "" {
 		method = http.MethodGet
@@ -101,7 +124,10 @@ func (w HTTPWorker) Work(ctx context.Context, job *flywheel.Job[HTTPArgs]) (flyw
 	}
 	req, err := http.NewRequestWithContext(ctx, method, a.URL, body) //nolint:gosec // HTTPWorker intentionally calls operator-configured URLs
 	if err != nil {
-		return flywheel.Result{}, flywheel.Permanent(fmt.Errorf("http: build request: %w", err))
+		if _, invalidURL := errors.AsType[*url.Error](err); invalidURL && secretURL {
+			return flywheel.Result{}, errors.New("http: url is not valid once its secrets are in place")
+		}
+		return flywheel.Result{}, held.maskError(flywheel.Permanent(fmt.Errorf("http: build request: %w", err)))
 	}
 	for k, v := range a.Headers {
 		req.Header.Set(k, v)
@@ -111,11 +137,18 @@ func (w HTTPWorker) Work(ctx context.Context, job *flywheel.Job[HTTPArgs]) (flyw
 	if doer == nil {
 		doer = flywheel.DefaultHTTPDoer()
 	}
+	if held.used {
+		doer = guardRedirects(doer, storedURL)
+	}
 
 	start := time.Now()
 	resp, err := doer.Do(req)
 	if err != nil {
-		return flywheel.Result{}, fmt.Errorf("http: %s %s: %w", method, a.URL, err)
+		// The client's error for a refused redirect shows the whole new address.
+		if _, refused := errors.AsType[*redirectError](err); refused || secretURL {
+			err = hideURL(err, storedURL)
+		}
+		return flywheel.Result{}, held.maskError(fmt.Errorf("http: %s %s: %w", method, storedURL, err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -123,19 +156,22 @@ func (w HTTPWorker) Work(ctx context.Context, job *flywheel.Job[HTTPArgs]) (flyw
 	if maxBody <= 0 {
 		maxBody = defaultMaxOutputBytes
 	}
-	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(maxBody)))
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(held.captureLimit(maxBody))))
 	if readErr != nil {
-		return flywheel.Result{}, fmt.Errorf("http: read body from %s: %w", a.URL, readErr)
+		if secretURL {
+			readErr = hideURL(readErr, storedURL)
+		}
+		return flywheel.Result{}, held.maskError(fmt.Errorf("http: read body from %s: %w", storedURL, readErr))
 	}
 	out := HTTPOutput{
 		Status:     resp.StatusCode,
-		Body:       string(bodyBytes),
+		Body:       held.mask(string(bodyBytes), maxBody),
 		DurationMs: time.Since(start).Milliseconds(),
 	}
 	res := flywheel.Result{Output: out}
 
 	if !isSuccessStatus(resp.StatusCode, a.SuccessStatus) {
-		return res, fmt.Errorf("http: %s %s returned status %d", method, a.URL, resp.StatusCode)
+		return res, held.maskError(fmt.Errorf("http: %s %s returned status %d", method, storedURL, resp.StatusCode))
 	}
 	return res, nil
 }

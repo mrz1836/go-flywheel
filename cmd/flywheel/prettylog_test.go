@@ -19,7 +19,9 @@ import (
 )
 
 // slogTo is a logger over the handler log selects for w.
-func slogTo(w io.Writer, log LogConfig) *slog.Logger { return slog.New(newLogHandler(w, log)) }
+func slogTo(w io.Writer, log LogConfig) *slog.Logger {
+	return slog.New(newLogHandler(w, log, parseLevel(log.Level)))
+}
 
 // prettyLine splits a pretty line into its time, level, message and attributes.
 var prettyLine = regexp.MustCompile(`^(\d\d:\d\d:\d\d\.\d{3} )?([A-Z]+[-+\d]*) +(.*?)(?:  (\S+=.*))?$`)

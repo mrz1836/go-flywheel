@@ -3,24 +3,25 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/observers"
+	"github.com/mrz1836/go-flywheel/workers"
 	"github.com/spf13/cobra"
 )
 
 // newServeCmd builds `flywheel serve`: the local daemon. It validates the config,
 // migrates the schema, disables the schedules the config no longer names, and
-// runs the runners and the scheduler — which applies the config's schedules on start and
-// re-creates any that go missing — until SIGINT/SIGTERM, draining in-flight work
-// on the way out, for at most runtime.drain_timeout, or --drain-timeout, or until
-// a second signal. Its role (runtime.role, or --role) runs the runners alone or
-// the scheduler alone instead.
+// runs the runners and the scheduler — which applies the config's schedules on
+// start and re-creates any that go missing — until SIGINT/SIGTERM, draining
+// in-flight work on the way out, for at most runtime.drain_timeout, or
+// --drain-timeout, or until a second signal. A SIGHUP reloads the config meanwhile
+// (reloader). Its role (runtime.role, or --role) runs the runners alone or the
+// scheduler alone instead.
 func newServeCmd(configPath *string) *cobra.Command {
 	var role, drainTimeout string
 	cmd := &cobra.Command{
@@ -33,35 +34,27 @@ func newServeCmd(configPath *string) *cobra.Command {
 			"the scheduler, all (the default) both.\n\n" +
 			"SIGINT or SIGTERM stops it: no new job starts, and it waits for the running ones, for at most " +
 			"--drain-timeout (or runtime.drain_timeout). When that passes, or on a second signal, it cancels " +
-			"them, which kills their commands, and exits.",
+			"them, which kills their commands, and exits.\n\n" +
+			"SIGHUP makes it read the config file again and apply its schedules, secrets and log.level. A file " +
+			"with a mistake in it changes nothing, and running jobs are not disturbed. The log names what " +
+			"needs a restart. Started from a terminal, it stops on SIGHUP instead, since the terminal has closed.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if role != "" {
-				if err := validateRole("--role", role); err != nil {
-					return err
-				}
-			}
-			var drain time.Duration
-			if drainTimeout != "" {
-				var err error
-				if drain, err = parseHumanDuration(drainTimeout); err != nil {
-					return fmt.Errorf("invalid --drain-timeout %q: %w", drainTimeout, err)
-				}
-				if drain < 0 {
-					return fmt.Errorf("invalid --drain-timeout %q: must not be negative", drainTimeout)
-				}
-			}
-			cfg, db, err := loadAndOpen(cmd.Context(), *configPath)
+			overrides, err := parseServeOverrides(role, drainTimeout)
 			if err != nil {
 				return err
 			}
-			if role != "" {
-				cfg.Runtime.Role = role
+			ctx, signals, release := listenForSignals(cmd.Context())
+			defer release()
+			cfg, db, err := loadAndOpen(ctx, *configPath)
+			if err != nil {
+				return err
 			}
-			if drainTimeout != "" {
-				cfg.Runtime.DrainTimeout = Duration(drain)
-			}
-			err = runServe(cmd.Context(), cfg, db.ex, db.driver)
+			overrides.apply(cfg)
+			err = serve(ctx, serveHost{
+				db: db.ex, driver: db.driver, file: configFile{path: *configPath, overrides: overrides},
+				signals: signals, log: os.Stderr,
+			}, cfg)
 			closeAfterServe(db, err)
 			return err
 		},
@@ -73,39 +66,85 @@ func newServeCmd(configPath *string) *cobra.Command {
 	return cmd
 }
 
-// runServe is serve stopped by this process's SIGINT and SIGTERM.
-func runServe(ctx context.Context, cfg *Config, db flywheel.Executor, driver flywheel.Driver) error {
-	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(signals)
-	return serve(ctx, signals, cfg, db, driver)
+// serveOverrides are what serve's flags say over its config file.
+type serveOverrides struct {
+	role         string // empty leaves the file's
+	drainTimeout *Duration
+}
+
+// parseServeOverrides reads the flags, an empty one of which was not given.
+func parseServeOverrides(role, drainTimeout string) (serveOverrides, error) {
+	overrides := serveOverrides{role: role}
+	if role != "" {
+		if err := validateRole("--role", role); err != nil {
+			return overrides, err
+		}
+	}
+	if drainTimeout != "" {
+		limit, err := parseHumanDuration(drainTimeout)
+		if err != nil {
+			return overrides, fmt.Errorf("invalid --drain-timeout %q: %w", drainTimeout, err)
+		}
+		if limit < 0 {
+			return overrides, fmt.Errorf("invalid --drain-timeout %q: must not be negative", drainTimeout)
+		}
+		overrides.drainTimeout = (*Duration)(&limit)
+	}
+	return overrides, nil
+}
+
+// apply sets the overrides on cfg.
+func (o serveOverrides) apply(cfg *Config) {
+	if o.role != "" {
+		cfg.Runtime.Role = o.role
+	}
+	if o.drainTimeout != nil {
+		cfg.Runtime.DrainTimeout = *o.drainTimeout
+	}
+}
+
+// serveHost is what a serve runs on, besides its config.
+type serveHost struct {
+	db     flywheel.Executor
+	driver flywheel.Driver
+	// file is where the config came from, and a reload finds it again.
+	file    configFile
+	signals serveSignals
+	// log is where the log and the banner go.
+	log io.Writer
 }
 
 // serve builds the Node, migrates, disables the schedules the config no longer
-// names, and runs the Node until ctx is cancelled or a signal arrives. It is the
-// testable core of the serve command, taking an already-open db so its build,
-// migrate, and orphan-disable error branches can be exercised with an injected
-// executor.
+// names, and runs the Node until ctx is cancelled or a signal stops it. A signal can
+// also make it read the config again (reloader). It is the testable core of the serve
+// command, taking an already-open db so its build, migrate, and orphan-disable error
+// branches can be exercised with an injected executor.
 //
 // Every role migrates. Only a role that runs the scheduler disables the
 // schedules the config no longer names: the schedules are the scheduler's, and
 // a runner's config need not declare them.
 //
-// The Node is built first because building it is what validates the config —
-// the declared schedules included — and it does no I/O: a config serve refuses
-// leaves the database exactly as it was, with no DDL run and no row disabled.
+// The secrets are checked and the Node is built first because that is what
+// validates the config — the declared schedules included — and it does no I/O: a
+// config serve refuses leaves the database exactly as it was, with no DDL run and
+// no row disabled.
 // The Node's scheduler applies the declared schedules itself when it starts.
-func serve(
-	ctx context.Context, signals <-chan os.Signal, cfg *Config, db flywheel.Executor, driver flywheel.Driver,
-) error {
-	logger := newLogger(cfg)
+func serve(ctx context.Context, host serveHost, cfg *Config) error {
+	db, driver := host.db, host.driver
+	level := new(slog.LevelVar)
+	level.Set(parseLevel(cfg.Log.Level))
+	logger := slog.New(newLogHandler(host.log, cfg.Log, level))
+	secrets, err := newServeSecrets(cfg)
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
 	work, cancelWork := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelWork()
 	statsRollup, rollupOff := cfg.Runtime.effectiveStatsRollup()
 	if rollupOff != "" {
 		logger.Warn("flywheel serve: stats rollup disabled", "reason", rollupOff)
 	}
-	node, err := newServeNode(cfg, db, driver, logger, statsRollup, cancelWith(work))
+	node, err := newServeNode(cfg, db, driver, logger, statsRollup, secrets, cancelWith(work))
 	if err != nil {
 		return err
 	}
@@ -118,7 +157,10 @@ func serve(
 		}
 	}
 
-	writeServeBanner(os.Stderr, cfg)
+	writeServeBanner(host.log, cfg)
+	if cfg.Runtime.runsRunner() {
+		logSecretProblems(logger, secrets)
+	}
 	logger.Info("flywheel serve: started",
 		"version", resolveVersion(),
 		"role", cfg.Runtime.Role,
@@ -131,29 +173,51 @@ func serve(
 		"retention", cfg.Runtime.Retention.Std().String(),
 		"stats_rollup", statsRollup.String(),
 		"schedule_reconcile", cfg.Runtime.scheduleReconcileInterval().String(),
-		"metrics_addr", cfg.Runtime.MetricsAddr)
-	return runUntilStopped(ctx, signals, node.Run, cfg.Runtime.DrainTimeout.Std(), cancelWork, logger)
+		"metrics_addr", cfg.Runtime.MetricsAddr,
+		"sighup", string(host.signals.hangup))
+	reloads := &reloader{
+		file: host.file, db: db, driver: driver, node: node, secrets: secrets, level: level, logger: logger,
+		timeout: reloadTimeout, running: cfg,
+	}
+	return runUntilStopped(ctx, host.signals, node.Run, reloads.reload, cfg.Runtime.DrainTimeout.Std(), cancelWork, logger)
 }
 
-// validateServeConfig reports whether serve would accept cfg, by building the
-// Node it would run over db and driver and discarding it. Construction does no
-// I/O, so it reads and writes nothing.
+// logSecretProblems reads every declared secret, and logs one line for each that a
+// job would not find, or whose value is too short to hide in what a job prints. One
+// bad file must not stop the schedules that do not use it, so none of them stops
+// serve. Reading them all also makes the workers hide a value in the output of a job
+// that did not ask for it.
+func logSecretProblems(logger *slog.Logger, secrets *workers.Secrets) {
+	for _, problem := range secrets.Check() {
+		logger.Warn("flywheel serve: a declared secret has a problem", "error", problem)
+	}
+}
+
+// validateServeConfig reports whether serve would accept cfg, by checking its
+// schedules against its secrets and building the Node it would run over db and
+// driver, which it discards. That does no I/O, so it reads and writes nothing, the
+// secrets included.
 func validateServeConfig(cfg *Config, db flywheel.Executor, driver flywheel.Driver) error {
+	secrets, err := newServeSecrets(cfg)
+	if err != nil {
+		return err
+	}
 	statsRollup, _ := cfg.Runtime.effectiveStatsRollup()
-	_, err := newServeNode(cfg, db, driver, newLogger(cfg), statsRollup)
+	_, err = newServeNode(cfg, db, driver, newLogger(cfg), statsRollup, secrets)
 	return err
 }
 
 // newServeNode builds the daemon's Node from cfg: the runners over the
-// configured queues (serveRunnerConfigs) and the scheduler, with the stats rollup at statsRollup and
-// the config's schedules declared, or the one of the two its role runs.
-// Construction is where an invalid combination of settings — or a malformed
-// schedule — is refused, so it is separate from runServe's migrate and run to
-// be checked on its own, and doctor builds it too, to refuse what serve would.
-// middleware wraps every attempt its runners make. It does no I/O.
+// configured queues (serveRunnerConfigs) and the scheduler, with the stats rollup
+// at statsRollup and the config's schedules declared, or the one of the two its
+// role runs. Construction is where an invalid combination of settings — or a
+// malformed schedule — is refused, so it is separate from what serve does with the
+// Node: a reload and doctor build one too, to refuse what a start would.
+// Its workers resolve references through secrets, and middleware wraps every
+// attempt its runners make. It does no I/O.
 func newServeNode(
 	cfg *Config, db flywheel.Executor, driver flywheel.Driver, logger *slog.Logger, statsRollup time.Duration,
-	middleware ...flywheel.Middleware,
+	secrets *workers.Secrets, middleware ...flywheel.Middleware,
 ) (*flywheel.Node, error) {
 	// Wire telemetry by default: a process-lifetime metrics recorder behind a
 	// fan-out observer (structured debug logs + counters), so every consumer
@@ -178,7 +242,7 @@ func newServeNode(
 			return nil, err
 		}
 	}
-	runners := serveRunnerConfigs(cfg, db, driver, logger, obs)
+	runners := serveRunnerConfigs(cfg, db, driver, logger, obs, secrets)
 	for i := range runners {
 		runners[i].Middleware = middleware
 	}
@@ -196,13 +260,14 @@ func newServeNode(
 // named after their queue. They share one registry, driver, logger and observer.
 func serveRunnerConfigs(
 	cfg *Config, db flywheel.Executor, driver flywheel.Driver, logger *slog.Logger, obs flywheel.Observer,
+	secrets *workers.Secrets,
 ) []flywheel.RunnerConfig {
 	if !cfg.Runtime.runsRunner() {
 		return nil
 	}
 	dialect := dialectOfExecutor(db)
 	split := cfg.Runtime.splitsRunners(dialect)
-	registry := buildRegistry(cfg)
+	registry := buildRegistry(cfg, secrets)
 	layout := cfg.Runtime.runnerQueues(dialect)
 	runners := make([]flywheel.RunnerConfig, 0, len(layout))
 	for _, queues := range layout {

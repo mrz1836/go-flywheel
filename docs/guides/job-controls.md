@@ -206,7 +206,7 @@ queue, schedule, node or limiter it changes:
 |---|---|
 | One job | `RetryJob`, `RetryJobWithOptions`, `CancelJob`, and the controls of [Changing one job](#changing-one-job) |
 | Many jobs | `BulkJobs`, `Replay`, `ReplayByParent`, `PauseByParent`, `ResumeByParent`, `CancelByParent` |
-| A schedule | `SetPeriodicActive`, `DeletePeriodic`, `PausePeriodic`, `ResumePeriodic`, `TriggerPeriodic`, `SkipMissedFires` |
+| A schedule | `SetPeriodicActive`, `DeletePeriodic`, `PausePeriodic`, `ResumePeriodic`, `TriggerPeriodic`, `SkipMissedFires`, and `ReplacePeriodics` for each schedule it switches on or off |
 | A queue | `PauseQueue`, `ResumeQueue`, `SetQueueConcurrency` |
 | A node | `RequestDrain` |
 | A limiter | `SetLimiterBudget` |
@@ -232,7 +232,8 @@ record (an unknown `Type`, a `Reason` over 1,024 bytes, or a `Source` over 64) i
 
 Enqueues write no entry: who enqueued a job is its metadata (see
 [Tags, metadata, and who enqueued a job](enqueueing.md#tags-metadata-and-who-enqueued-a-job)). Neither does the
-lease sweep: its crashes are recorded in `job_runs`.
+lease sweep: its crashes are recorded in `job_runs`. Nor does applying a schedule's definition, with `UpsertPeriodic`
+or at a scheduler's start, even when it switches the schedule on or off.
 
 **The history agrees with the change.** An entry is written in the transaction that makes its change (each
 batch's, for the batched calls), so it exists exactly when the change committed, and a caller's rollback

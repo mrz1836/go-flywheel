@@ -15,8 +15,12 @@
 // failures identically; they differ only in how they build the command line and in
 // the kind recorded on each run.
 //
-// The package depends only on the standard library and the flywheel root package,
-// so importing it adds no new dependency to a consumer. The command workers run the
+// A job that needs a password or a token names it, as ${secret:NAME}, and the
+// worker's Secrets reads the value when the attempt starts, so the job's row never
+// holds it. See Secrets.
+//
+// The package depends only on the standard library and this module, so importing it
+// adds no new dependency to a consumer. The command workers run the
 // exact command they assemble and HTTPWorker calls the exact URL it is handed:
 // validating those inputs (command allowlists, SSRF protection) is the operator's
 // responsibility, the same contract as flywheel.DefaultHTTPDoer.

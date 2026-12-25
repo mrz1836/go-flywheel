@@ -351,8 +351,9 @@ transaction:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
-| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due; for each, one job `INSERT … ON CONFLICT DO NOTHING` per bucket its catch-up policy keeps, through the scheduler's `Client` (with `OverlapSkip` the row also carries the schedule's `unique_active_key`, so a live fire refuses it in the same statement, with no read); when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided or was skipped, one `UPDATE` of the next fire; when an `INSERT` fails after others landed, the same transaction without the next fire, which the next tick takes up | the same, without `FOR UPDATE` |
-| `UpsertPeriodic`, and a `Scheduler`'s start-up apply | the definition's `SELECT` by slug, then an `INSERT … ON CONFLICT DO NOTHING` for a new slug or an `UPDATE` by id; an insert that lost to a concurrent one reads the slug again and updates the row that won | the same |
+| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due; for each, one job `INSERT … ON CONFLICT DO NOTHING` per bucket its catch-up policy keeps, through the scheduler's `Client` (with `OverlapSkip` the row also carries the schedule's `unique_active_key`, so a live fire refuses it in the same statement, with no read); when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided or was skipped, one `UPDATE` of the next fire; when an `INSERT` fails after others landed, the same transaction without the next fire, which the next tick takes up. The next fire is written only while the definition's cron and interval are the ones the first `SELECT` read: the transaction compares them with the row it locked, and the lone `UPDATE` in its `WHERE` | the same, without `FOR UPDATE` |
+| `UpsertPeriodic`, and a `Scheduler`'s start-up apply | the definition's `SELECT` by slug, then an `INSERT … ON CONFLICT DO NOTHING` for a new slug or an `UPDATE` by id, whose `WHERE` checks that the cron and interval are still the ones read; when another writer got in between, so that either changed no row, it starts again from the `SELECT`, up to 100 times | the same |
+| `Scheduler.ReplacePeriodics` | `BEGIN`; for each definition it declares or switches off, in slug order, its `SELECT … FOR UPDATE`, then an upsert's `INSERT` or `UPDATE` as above, or for one to switch off that is still on, its `UPDATE`; for each it switched on or off, the control history's `INSERT`; `COMMIT` | the same, without `FOR UPDATE` |
 | `Scheduler.ReconcilePeriodics` | one `SELECT slug … WHERE slug IN (…)` of the declared slugs; one `INSERT … ON CONFLICT DO NOTHING` for each missing one | the same |
 | `PausePeriodic`, `ResumePeriodic`, `SetPeriodicActive`, `DeletePeriodic` | `BEGIN`; the definition's `SELECT … FOR UPDATE`; its `UPDATE`, or its `DELETE`; the control history's `INSERT`; `COMMIT`. A pause of a paused definition, or a resume of one that isn't, stops after the `SELECT`, and setting the active flag it already has records no entry | the same, without `FOR UPDATE` |
 | `TriggerPeriodic` | the same, on the client's executor, with the job's `INSERT` before the definition's `UPDATE`. With `OverlapSkip`, an insert a live fire refuses is followed by one `SELECT` of the job holding the key, on the same transaction, which then rolls back | the same, without `FOR UPDATE` |
@@ -365,12 +366,12 @@ transaction:
 Every other write commits on its own, one statement each: the upsert's insert or update, the update of a tick whose
 buckets all collided, the reconcile's inserts, `PublishKinds`, and the node's writes. Each write to `job_periodics`
 stamps `updated_at` with the call's now, and a new definition's `created_at` too; its history starts as the column's
-default, `[]`. On PostgreSQL, with no clock on the context, a tick, an upsert, a reconcile that finds a slug missing,
-`ResumePeriodic`, `TriggerPeriodic`, `SkipMissedFires`, `PublishKinds`, a node's start and its prune first read the
-database's `now()` once, `SELECT now()`, and compute from it; the other controls and a node's heartbeat and stop stamp
-`now()` in their own statements. The catalog's and the registry's times are UTC. The reads name their columns, so on a
-database whose schema is older than the binary they fail naming the column it lacks; a `Scheduler` already refuses to
-start on one (`ErrSchemaOutdated`). `TestSchedulerStatementCounts` and `TestNodeRegistryStatementCounts` pin these
+default, `[]`. On PostgreSQL, with no clock on the context, a tick, an upsert, `ReplacePeriodics`, a reconcile that
+finds a slug missing, `ResumePeriodic`, `TriggerPeriodic`, `SkipMissedFires`, `PublishKinds`, a node's start and its
+prune first read the database's `now()` once, `SELECT now()`, and compute from it; the other controls and a node's
+heartbeat and stop stamp `now()` in their own statements. The catalog's and the registry's times are UTC. The reads
+name their columns, so on a database whose schema is older than the binary they fail naming the column it lacks; a
+`Scheduler` already refuses to start on one (`ErrSchemaOutdated`). `TestSchedulerStatementCounts` and `TestNodeRegistryStatementCounts` pin these
 statements on both dialects.
 
 ## What the election runs

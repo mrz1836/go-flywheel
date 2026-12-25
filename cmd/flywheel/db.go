@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -84,12 +85,13 @@ func openDB(ctx context.Context, cfg *Config) (*database, error) {
 // postgresPoolConfig parses dsn into the pool serve runs on. The pool holds at
 // least one connection per worker and one for the claim loop of each of
 // runners, plus one for the scheduler, so no worker queues for a connection;
-// pgx's default, or a pool_max_conns the DSN sets, is kept when it is larger.
+// pgx's default, or a pool_max_conns the DSN sets, is kept when it is larger. Its
+// error leaves out pgx's, which quotes the DSN and misses the password in some of them.
 // pgx caches each statement's plan per connection, as it does by default.
 func postgresPoolConfig(dsn string, runners, concurrency int) (*pgxpool.Config, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("parse dsn: %w", err)
+		return nil, errors.New("db.postgres is not a valid connection string; its text is not shown, since it can hold a password")
 	}
 	// Bounding each factor first keeps the product inside an int64.
 	perRunner := int64(min(concurrency, math.MaxInt32-1)) + 1

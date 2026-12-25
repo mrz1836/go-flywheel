@@ -90,8 +90,9 @@ type PeriodicSource string
 
 // The paths that write a periodic definition.
 const (
-	// PeriodicDeclared is a definition a Scheduler applied from
-	// SchedulerConfig.Periodics at its start, or re-created in its reconcile.
+	// PeriodicDeclared is a definition a Scheduler declares: it applied it from
+	// SchedulerConfig.Periodics at its start or in ReplacePeriodics, or re-created
+	// it in its reconcile.
 	PeriodicDeclared PeriodicSource = "declared"
 	// PeriodicUpserted is a definition UpsertPeriodic wrote, as
 	// `flywheel schedule add` does.
@@ -196,9 +197,12 @@ func nextCronMatch(schedule cron.Schedule, expr string, t time.Time) (time.Time,
 // slug next applies it, and leaves the definition's history alone.
 //
 // It is safe to call concurrently for one slug — two hosts declaring the same new
-// schedule at once. The call whose insert loses adopts the row that landed and
-// updates it, so concurrent upserts end exactly where the same calls made one
-// after the other would: the last writer's spec wins.
+// schedule at once, or moving it to different cadences. A call that finds the row
+// inserted, removed, or moved to another cadence since it read it reads it again
+// and applies its spec to what is there, so concurrent upserts end exactly where
+// the same calls made one after the other would: the last writer's spec wins, with
+// a next fire that fits its cadence. It returns an error, having written nothing,
+// when none of 100 tries lands.
 //
 // It is the exported writer for job_periodics, behind `flywheel schedule add`. A
 // host declaring its schedules in code will usually rather set
@@ -209,15 +213,32 @@ func UpsertPeriodic(ctx context.Context, db Executor, spec PeriodicSpec) error {
 	return err
 }
 
+// upsertPeriodicRounds bounds how often one upsert reads its row again. Another
+// writer wins each round this one loses, so only a slug rewritten without pause
+// uses them up, or a row that no write of the upsert's can land on.
+const upsertPeriodicRounds = 100
+
 // upsertPeriodic is UpsertPeriodic writing source as the definition's source. It
 // also returns the row it updated, as it read it before the update, or the zero
-// row for one it inserted: the Scheduler's start-up apply reads its pause to log
-// a declaration it finds paused, with no query of its own.
+// row for one it inserted: the Scheduler reads its pause to log a declaration it
+// finds paused, with no query of its own.
 //
-// Its statements (the lookup, the insert or the update, and the re-read after a
-// lost insert) each commit on their own on db's pool, or join db's transaction
-// when db is one.
+// Its statements each commit on their own on db's pool, or join db's transaction
+// when db is one. It opens none of its own: on SQLite a transaction that reads
+// and then writes can fail at once when another writer commits between the two.
+// The insert and the update instead do nothing to a row that is not as the
+// lookup found it, and the next round starts from a new lookup.
 func upsertPeriodic(ctx context.Context, db Executor, spec PeriodicSpec, source PeriodicSource) (jobPeriodicRow, error) {
+	return upsertPeriodicWith(ctx, db, spec, source, loadPeriodic)
+}
+
+// upsertPeriodicWith is upsertPeriodic with lookup in place of its read of the
+// definition: lockPeriodicBySlug, in a transaction that goes by more of the row it
+// updated than its cadence.
+func upsertPeriodicWith(
+	ctx context.Context, db Executor, spec PeriodicSpec, source PeriodicSource,
+	lookup func(ctx context.Context, ex Executor, slug string) (jobPeriodicRow, bool, error),
+) (jobPeriodicRow, error) {
 	if err := spec.validate(); err != nil {
 		return jobPeriodicRow{}, err
 	}
@@ -228,27 +249,27 @@ func upsertPeriodic(ctx context.Context, db Executor, spec PeriodicSpec, source 
 		return jobPeriodicRow{}, fmt.Errorf("flywheel: upsert periodic %q: %w", spec.Slug, err)
 	}
 
-	existing, found, err := loadPeriodic(ctx, ex, spec.Slug)
-	if err != nil {
-		return jobPeriodicRow{}, err
-	}
-	if !found {
-		_, inserted, ierr := insertPeriodic(ctx, ex, spec, source, now)
-		if ierr != nil || inserted {
-			return jobPeriodicRow{}, ierr
-		}
-		// A concurrent writer inserted the slug between the lookup and the insert.
-		// Treating that as success could leave its spec in place rather than this
-		// one — a rolling deploy that changes a cron would keep the old one — so
-		// adopt the row that landed and apply this spec to it.
-		if existing, found, err = loadPeriodic(ctx, ex, spec.Slug); err != nil {
+	for range upsertPeriodicRounds {
+		existing, found, err := lookup(ctx, ex, spec.Slug)
+		if err != nil {
 			return jobPeriodicRow{}, err
 		}
-		if !found {
-			return jobPeriodicRow{}, fmt.Errorf("flywheel: upsert periodic %q: inserted and removed concurrently", spec.Slug)
+		var landed bool
+		if found {
+			landed, err = updatePeriodic(ctx, ex, existing, spec, source, now)
+		} else {
+			// An insert that did nothing lost to a concurrent writer's. Treating that
+			// as success could leave the other spec in place rather than this one,
+			// and a rolling deploy that changes a cron would keep the old one.
+			_, landed, err = insertPeriodic(ctx, ex, spec, source, now)
+		}
+		if err != nil || landed {
+			return existing, err
 		}
 	}
-	return existing, updatePeriodic(ctx, ex, existing, spec, source, now)
+	return jobPeriodicRow{}, fmt.Errorf("flywheel: upsert periodic %q: not written in %d tries: other writers kept "+
+		"changing it, or it can't be written: another unique index on job_periodics refuses it, or its cron_expr or "+
+		"interval_seconds is stored in another form", spec.Slug, upsertPeriodicRounds)
 }
 
 // periodicColumns are job_periodics' columns, in the order periodicDest scans
@@ -278,6 +299,9 @@ const (
 	// updatePeriodicSQL writes a column set to one definition: the first %s is
 	// the SET list (setList), the second the definition's id.
 	updatePeriodicSQL = `UPDATE job_periodics SET %s WHERE id = %s`
+	// sameCadenceSQL makes updatePeriodicSQL write only while the definition has
+	// the cadence it was read with: each %s is what the column must hold (isOrNull).
+	sameCadenceSQL = ` AND cron_expr %s AND interval_seconds %s`
 	// deletePeriodicSQL removes a definition, and its history with it.
 	deletePeriodicSQL = `DELETE FROM job_periodics WHERE id = $1`
 	// listPeriodicsSQL reads every definition, ordered by slug.
@@ -309,6 +333,26 @@ func updatePeriodicColumns(ctx context.Context, ex Executor, id string, upd map[
 	set := setList(&args, upd)
 	_, err := ex.Exec(ctx, fmt.Sprintf(updatePeriodicSQL, set, args.bind(id)), args.vals...)
 	return err
+}
+
+// updatePeriodicSameCadence writes the column set upd to row, a definition read
+// earlier, on ex, and reports whether it did. A next fire worked out from row fits
+// row's cadence alone, so a definition whose cadence has changed since, or that is
+// gone, is left as it is. The check is part of the update: on PostgreSQL, one that
+// waited for another writer to commit makes it on the row that writer left.
+func updatePeriodicSameCadence(
+	ctx context.Context, ex Executor, row jobPeriodicRow, upd map[string]any,
+) (bool, error) {
+	var args sqlArgs
+	query := fmt.Sprintf(updatePeriodicSQL+sameCadenceSQL, setList(&args, upd), args.bind(row.ID),
+		isOrNull(&args, row.CronExpr), isOrNull(&args, row.IntervalSeconds))
+	n, err := ex.Exec(ctx, query, args.vals...)
+	return n > 0, err
+}
+
+// sameCadence reports whether two reads of one definition hold one cadence.
+func sameCadence(a, b jobPeriodicRow) bool {
+	return deref(a.CronExpr) == deref(b.CronExpr) && deref(a.IntervalSeconds) == deref(b.IntervalSeconds)
 }
 
 // loadPeriodic reads the periodic definition for slug, reporting a missing one
@@ -427,14 +471,16 @@ func insertPeriodicRow(ctx context.Context, ex Executor, row jobPeriodicRow) (jo
 	}
 }
 
-// updatePeriodic reconciles an existing periodic row in place. It writes the
-// spec's definition, Active, and policies, and source as the row's source, and
-// never the pause columns or the history: the pause belongs to PausePeriodic
-// and ResumePeriodic alone, and the history to the fires. The cursor moves only
-// when the cadence changed (scheduleChanged), never for a policy.
+// updatePeriodic reconciles an existing periodic row in place, and reports whether
+// it did: a row whose cadence is no longer the one existing holds, or that is
+// gone, is left alone. It writes the spec's definition, Active, and policies, and
+// source as the row's source, and never the pause columns or the history: the
+// pause belongs to PausePeriodic and ResumePeriodic alone, and the history to the
+// fires. The cursor moves only when the cadence changed (scheduleChanged), never
+// for a policy.
 func updatePeriodic(
 	ctx context.Context, ex Executor, existing jobPeriodicRow, spec PeriodicSpec, source PeriodicSource, now time.Time,
-) error {
+) (bool, error) {
 	queue, args := periodicQueueAndArgs(spec)
 	updates := map[string]any{
 		"kind":             spec.Kind,
@@ -457,14 +503,15 @@ func updatePeriodic(
 	if scheduleChanged(existing, spec) {
 		nextRun, err := nextFireAfter(spec, now)
 		if err != nil {
-			return err
+			return false, err
 		}
 		updates["next_run_at"] = nextRun
 	}
-	if err := updatePeriodicColumns(ctx, ex, existing.ID, updates); err != nil {
-		return fmt.Errorf("flywheel: update periodic %q: %w", spec.Slug, err)
+	updated, err := updatePeriodicSameCadence(ctx, ex, existing, updates)
+	if err != nil {
+		return false, fmt.Errorf("flywheel: update periodic %q: %w", spec.Slug, err)
 	}
-	return nil
+	return updated, nil
 }
 
 // scheduleChanged reports whether spec's schedule differs from the existing row,
@@ -485,10 +532,11 @@ func scheduleChanged(existing jobPeriodicRow, spec PeriodicSpec) bool {
 //
 // The active flag is the declaration's own switch: PeriodicSpec.Active writes
 // it too, so a host that declares the definition in SchedulerConfig.Periodics
-// re-applies its declared Active on its next start, undoing this call. To stop
-// a declared definition at run time, through every restart, use PausePeriodic.
-// The two are separate, and the definition fires only when it is active and not
-// paused; this call neither pauses nor resumes it.
+// re-applies its declared Active on its next start, and one that names it in
+// ReplacePeriodics does at once, undoing this call. To stop a declared
+// definition at run time, through every restart, use PausePeriodic. The two are
+// separate, and the definition fires only when it is active and not paused; this
+// call neither pauses nor resumes it.
 //
 // It reads the definition under a row lock (FOR UPDATE on PostgreSQL) in a
 // transaction of its own, and, when the flag flips, writes one AuditActivated or
@@ -507,26 +555,38 @@ func SetPeriodicActive(ctx context.Context, db Executor, slug string, active boo
 		if err != nil {
 			return err
 		}
-		now := clockOf(ctx, ex)
-		if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
-			"is_active":  active,
-			"updated_at": now.value(),
-		}); err != nil {
-			return err
-		}
-		if (row.IsActive != nil && *row.IsActive) == active {
-			return nil
-		}
-		action := AuditDeactivated
-		if active {
-			action = AuditActivated
-		}
-		return recordAudit(ctx, ex, actor, now, []auditChange{{target: AuditTargetPeriodic, targetID: slug, action: action}})
+		return writePeriodicActive(ctx, ex, actor, row, active)
 	})
 	if err != nil && !errors.Is(err, ErrPeriodicNotFound) {
 		return fmt.Errorf("flywheel: set periodic %q active: %w", slug, err)
 	}
 	return err
+}
+
+// writePeriodicActive sets the active flag of row, a definition locked on ex, a
+// transaction, and records the change in the control history when the flag flips.
+func writePeriodicActive(ctx context.Context, ex Executor, actor Actor, row jobPeriodicRow, active bool) error {
+	now := clockOf(ctx, ex)
+	if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
+		"is_active":  active,
+		"updated_at": now.value(),
+	}); err != nil {
+		return err
+	}
+	return auditPeriodicActive(ctx, ex, actor, now, row, active)
+}
+
+// auditPeriodicActive records in the control history that row's definition, as it
+// was read, is now active or not, unless it was already.
+func auditPeriodicActive(ctx context.Context, ex Executor, actor Actor, now dbClock, row jobPeriodicRow, active bool) error {
+	if deref(row.IsActive) == active {
+		return nil
+	}
+	action := AuditDeactivated
+	if active {
+		action = AuditActivated
+	}
+	return recordAudit(ctx, ex, actor, now, []auditChange{{target: AuditTargetPeriodic, targetID: row.Slug, action: action}})
 }
 
 // DeletePeriodic removes a periodic definition by slug. Jobs it already enqueued

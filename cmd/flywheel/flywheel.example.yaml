@@ -2,6 +2,8 @@
 #
 # Run with:  flywheel serve --config flywheel.yaml
 # Validate:  flywheel doctor --config flywheel.yaml
+# Reload:    systemctl reload, or a SIGHUP, for a serve that a service manager runs; in a terminal it stops serve.
+#            It applies schedules, secrets and log.level. The rest needs a restart.
 
 db:
   # Exactly one datastore. The SQLite path is the zero-ops default for a local
@@ -23,18 +25,30 @@ runtime:
   # health_sample_interval: 30s  # log a queue-health heartbeat (ready/in-flight/lag) on this cadence; unset = off
   # stats_rollup: 1m  # roll finished runs into hourly stats for `flywheel stats`; unset = 1m, negative (-1s) = off
   # schedule_reconcile: 1m  # re-create declared schedules deleted while serve runs; unset = 1m, negative (-1s) = off
-  # env_allowlist: [PATH, HOME, SHELL, LANG, TMPDIR]  # host env exec jobs inherit
+  # env_allowlist: [PATH, HOME, SHELL, LANG, TMPDIR]  # host env every command inherits; a password goes in secrets: instead
   # role: all  # what serve runs: all (the runners and the scheduler), runner, or scheduler; --role overrides it
 
 log:
   level: info # debug | info | warn | error
   # format: text  # text | json | pretty (for reading); unset = pretty on a terminal, text everywhere else
 
+# Passwords and tokens. A schedule names one as ${secret:NAME} in env, stdin, url,
+# headers or body, so the job database holds the name and never the value, which is
+# read when the job runs. Set exactly one of:
+#   env   — a variable of the daemon's own environment
+#   file  — an absolute path, or one that starts with ~/, the daemon's $HOME
+#   value — the text itself, for a config file that is already private
+# One newline at the end of a value is dropped. Keep a reference in quotes.
+secrets:
+  # db_password: {file: /run/secrets/db_password}
+  reports_token: {env: REPORTS_TOKEN}
+
 # Declarative cron replacement. Each entry becomes a durable, retried, audited
 # periodic job with a run history, catch-up after downtime, and overlap control.
-# Use exactly one of `cron` or `every`.
+# Use exactly one of `cron` or `every`, which first runs one interval after it is
+# added. To run a schedule now: flywheel schedule trigger <slug>
 #
-# This list is the source of truth: serve applies it on every start, disables
+# This list is the source of truth: serve applies it on every start and reload, disables
 # schedules it does not name, and re-creates a listed schedule deleted while it
 # runs. To retire one, remove it here first.
 #
@@ -51,7 +65,7 @@ log:
 #   http    — call a URL (health checks, webhooks)
 schedules:
   - slug: nightly-report
-    every: 24h
+    cron: "0 2 * * *" # standard 5-field cron, in serve's local zone
     queue: periodic
     worker: exec
     exec:
@@ -61,7 +75,7 @@ schedules:
 
   # Run a shell script file. No executable bit needed; runs as `sh <script>`.
   - slug: nightly-maintenance
-    every: 24h
+    cron: "30 2 * * *"
     queue: periodic
     worker: shell
     shell:
@@ -73,7 +87,7 @@ schedules:
 
   # Run a Python script. The interpreter resolves to python3 (then python).
   - slug: hourly-sync
-    cron: "0 * * * *" # standard 5-field cron
+    cron: "0 * * * *"
     queue: periodic
     worker: python
     python:
@@ -105,3 +119,12 @@ schedules:
       url: https://gateway.internal/healthz
       timeout_seconds: 10
       success_status: [200, 204]
+
+  # Send a token from secrets:. A plain one here would stop serve from starting.
+  - slug: push-report
+    every: 24h
+    worker: http
+    http:
+      method: POST
+      url: https://reports.example.com/push
+      headers: {Authorization: "Bearer ${secret:reports_token}"}

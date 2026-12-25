@@ -9,6 +9,7 @@ import (
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/workers"
 	"github.com/spf13/cobra"
 )
 
@@ -16,8 +17,8 @@ import (
 // and ping the database, bring the schema up to date (reporting what that changed,
 // the schema version, and any difference from the runtime's tables), and print
 // the effective settings, the index parity, how the declared schedules compare
-// with the database, and the stats rollup's lag — a one-shot health check before
-// installing the daemon or after an upgrade.
+// with the database, what is off with the secrets, and the stats rollup's lag — a
+// one-shot health check before installing the daemon or after an upgrade.
 func newDoctorCmd(configPath *string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "doctor",
@@ -42,10 +43,11 @@ func newDoctorCmd(configPath *string) *cobra.Command {
 // effective-settings report to out. It is the testable core of the doctor command,
 // so its database-error branches can be driven with an injected executor.
 //
-// It first validates the config exactly as serve does — by building the Node
-// serve would run over db and driver, which does no I/O — so a config serve would
-// refuse, a malformed schedule above all, fails the check before the database is
-// touched, the way a config LoadConfig rejects does.
+// It first validates the config exactly as serve does — by checking its schedules
+// against its secrets and building the Node serve would run over db and driver,
+// which does no I/O — so a config serve would refuse, a malformed schedule above
+// all, fails the check before the database is touched, the way a config LoadConfig
+// rejects does.
 //
 // The schema is migrated when it needs to be (doctorMigrates), and is inspected
 // before that, so the report says what the
@@ -57,9 +59,10 @@ func newDoctorCmd(configPath *string) *cobra.Command {
 // with a SchemaIncompatibleError naming it.
 //
 // The schedules are compared with the database and their drift reported, but
-// drift does not fail the check: serve repairs every kind of it on start, and an
-// inactive declared schedule may be an operator's deliberate `schedule disable`.
-// A fresh install, where doctor runs before serve, shows every schedule missing.
+// drift does not fail the check: serve repairs every kind of it on its next start
+// or reload, and an inactive declared schedule may be an operator's deliberate
+// `schedule disable`. A fresh install, where doctor runs before serve, shows every
+// schedule missing. The secrets' notes fail nothing either (describeSecrets).
 //
 //nolint:gocyclo // a flat sequence of independent checks and report lines
 func runDoctor(
@@ -113,6 +116,10 @@ func runDoctor(
 		return fmt.Errorf("schedule check failed: %w", err)
 	}
 	schedules := compareSchedules(specs, periodics)
+	secretNotes, err := describeSecrets(cfg)
+	if err != nil {
+		return fmt.Errorf("secrets check failed: %w", err)
+	}
 
 	_, _ = fmt.Fprintln(out, "flywheel doctor:")
 	_, _ = fmt.Fprintf(out, "  config:       %s\n", configPath)
@@ -152,8 +159,12 @@ func runDoctor(
 		if n > 1 {
 			pronoun = "them"
 		}
-		_, _ = fmt.Fprintf(out, "  undeclared:   %d active (%s): serve disables %s on start\n",
+		_, _ = fmt.Fprintf(out, "  undeclared:   %d active (%s): serve disables %s on its next start or reload\n",
 			n, strings.Join(schedules.undeclared, ", "), pronoun)
+	}
+	_, _ = fmt.Fprintf(out, "  secrets:      %d declared\n", len(cfg.Secrets))
+	for _, note := range secretNotes {
+		_, _ = fmt.Fprintf(out, "    - %s\n", note)
 	}
 
 	health, err := flywheel.SampleQueueHealth(ctx, db)
@@ -172,6 +183,25 @@ func runDoctor(
 	return nil
 }
 
+// describeSecrets returns what an operator should know about the config's secrets:
+// each one that a job started from this shell would not find, or whose value is too
+// short to mask, and each place where a schedule seems to hold one in plain text, or
+// names one to no effect. No note holds a value, and none fails the check: the
+// daemon's environment is not this shell's, and a name can mislead.
+func describeSecrets(cfg *Config) ([]string, error) {
+	var notes []string
+	if cfg.Runtime.runsRunner() {
+		secrets, err := workers.NewSecrets(cfg.Secrets)
+		if err != nil {
+			return nil, err
+		}
+		for _, problem := range secrets.Check() {
+			notes = append(notes, problem.Error()+", seen from this shell; the daemon's environment may differ")
+		}
+	}
+	return append(notes, scheduleSecretNotes(cfg)...), nil
+}
+
 // scheduleReport is doctor's comparison of the declared schedules with the
 // job_periodics rows serve keeps in line with them.
 type scheduleReport struct {
@@ -182,7 +212,7 @@ type scheduleReport struct {
 	// one schedule can be both inactive and different.
 	missing, inactive, differs int
 	// undeclared names the active rows the config does not declare, which serve
-	// disables on start.
+	// disables on its next start or reload.
 	undeclared []string
 }
 
@@ -207,11 +237,11 @@ func compareSchedules(specs []flywheel.PeriodicSpec, rows []flywheel.PeriodicVie
 		var notes []string
 		if !row.Active {
 			report.inactive++
-			notes = append(notes, "[inactive: serve re-activates it on start]")
+			notes = append(notes, "[inactive: serve re-activates it on its next start or reload]")
 		}
 		if fields := scheduleDrift(spec, row); len(fields) > 0 {
 			report.differs++
-			notes = append(notes, "[differs ("+strings.Join(fields, ", ")+"): serve updates it on start]")
+			notes = append(notes, "[differs ("+strings.Join(fields, ", ")+"): serve updates it on its next start or reload]")
 		}
 		report.notes[i] = strings.Join(notes, " ")
 	}

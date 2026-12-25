@@ -37,7 +37,8 @@ than that, as set out below.
   That is every exported name, its signature, its struct fields and methods, and the behavior its
   documentation states.
 - **The columns [the data contract](INTEGRATING.md#tables-and-columns) lists as stable** for direct SQL.
-- **The CLI's commands, flags and config keys,** and the field names of its `--json` output.
+- **The CLI's commands, flags and config keys,** the `${secret:NAME}` form of a reference, which stored jobs hold, and the
+  field names of its `--json` output.
 - **The operator API's `/v1`:** its routes and their methods, their actions, query parameters and request
   body field names, its error codes, the success status of each write, and the field names of its
   responses, which are the JSON tags of the types it serves. Within `/v1` they change only by addition;
@@ -189,9 +190,9 @@ that nearly every signature takes. Such a change still ships in a minor release,
 - **an announcement in the previous minor release's notes,** so no host meets it unwarned.
 
 **Before v1, such a change may ship without a shim, a rewriting tool or an announcement release when its
-migration is a uniform, compiler-guided edit at each call site; it always ships with a migration guide and a
-BREAKING release note.** A breaking release that is already being made may also remove, under
-this rule, an API the runtime itself no longer uses.
+migration is a uniform edit that a tool names at each place: the compiler at a call site, or `flywheel doctor`
+at a field of the config file. It always ships with a migration guide and a BREAKING release note.** A breaking
+release that is already being made may also remove, under this rule, an API the runtime itself no longer uses.
 
 **Example: the executor.** The first release after v0.45.0 made `flywheel.Executor` the database type in every
 signature that takes one, and dropped the database library those signatures had named from the module's
@@ -206,6 +207,12 @@ release note.
 site, and the first three kept their names, so no deprecated form could stand beside the new one. They shipped
 together, in one breaking release, with [the upgrade guide](UPGRADING.md) and BREAKING release notes, and without
 an announcement release.
+
+**Example: the release after v0.49.0.** `flywheel serve` refused a secret written in a schedule, which the job
+database stored. `flywheel doctor` names each field, and moving the text to `secrets:` is the same edit each
+time. A release that only warned would have gone on storing it. It shipped with
+[the upgrade guide](UPGRADING.md#a-secret-written-in-a-schedule-is-refused) and a BREAKING release note, and
+without an announcement release.
 
 <br>
 

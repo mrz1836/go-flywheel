@@ -312,12 +312,41 @@ func TestUpsertPeriodicAdoptsARowInsertedConcurrently(t *testing.T) {
 	assert.True(t, views[0].Active)
 }
 
-// TestUpsertPeriodicReportsARowRemovedMidUpsert covers the narrowest window: the
-// insert lost to a concurrent writer, and the row it lost to was deleted before the
-// upsert could re-read it. There is nothing to adopt, so it says so rather than
-// reporting success for a definition that does not exist.
-func TestUpsertPeriodicReportsARowRemovedMidUpsert(t *testing.T) {
+// TestUpsertPeriodicInsertsARowRemovedMidUpsert deletes the row an upsert is
+// about to write: the one its insert lost to, before it is read again, or the one
+// it read, before the update. The upsert came last, so its definition is there.
+func TestUpsertPeriodicInsertsARowRemovedMidUpsert(t *testing.T) {
 	t.Parallel()
+	t.Run("before its update", func(t *testing.T) {
+		t.Parallel()
+		db := newDB(t)
+		ctx := context.Background()
+		spec := PeriodicSpec{Slug: "p", Kind: "test.mine", Every: time.Minute, Active: true}
+		require.NoError(t, UpsertPeriodic(ctx, db, spec))
+		var fired atomic.Bool
+		upserting := db.session()
+		hookStatements(t, upserting, stmtHook{before: func(_ context.Context, query string, _ []any) error {
+			if !strings.HasPrefix(normalizeSQL(query), periodicUpdatePrefix) || fired.Swap(true) {
+				return nil
+			}
+			return DeletePeriodic(ctx, db, "p")
+		}})
+		require.NoError(t, UpsertPeriodic(ctx, upserting, spec))
+		require.True(t, fired.Load())
+		assert.Equal(t, "test.mine", mustPeriodic(t, db, "p").Kind)
+	})
+
+	t.Run("after its insert lost", func(t *testing.T) {
+		t.Parallel()
+		upsertAfterALostInsertIsUndone(t)
+	})
+}
+
+// upsertAfterALostInsertIsUndone is the narrower of the two windows: a
+// competitor's row makes the upsert's insert do nothing, and is gone again by the
+// time the upsert looks for it.
+func upsertAfterALostInsertIsUndone(t *testing.T) {
+	t.Helper()
 	db := newDB(t)
 	ctx := context.Background()
 
@@ -333,8 +362,9 @@ func TestUpsertPeriodicReportsARowRemovedMidUpsert(t *testing.T) {
 		deleteNext.Store(true)
 	})
 
-	err := UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "p", Kind: "test.mine", Every: time.Minute, Active: true})
-	require.ErrorContains(t, err, `flywheel: upsert periodic "p": inserted and removed concurrently`)
+	require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "p", Kind: "test.mine", Every: time.Minute, Active: true}))
+	require.False(t, deleteNext.Load(), "the competitor's row was removed")
+	assert.Equal(t, "test.mine", mustPeriodic(t, db, "p").Kind)
 }
 
 // assertInsertPeriodicReportsWhetherItLanded is the body of

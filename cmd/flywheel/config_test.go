@@ -207,9 +207,9 @@ func TestLoadConfigAcceptsAnEmptyFile(t *testing.T) {
 // its db and runtime sections.
 var commentedSetting = regexp.MustCompile(`(?m)^  # ([a-z_]+: )`)
 
-// TestDocumentedConfigsLoad proves every config the repository shows loads: the
-// example file as it ships and with its commented settings turned on, and each
-// yaml block of the documentation.
+// TestDocumentedConfigsLoad proves every config the repository shows loads, and that
+// its schedules hold to its secrets: the example file as it ships and with its
+// commented settings turned on, and each yaml block of the documentation.
 func TestDocumentedConfigsLoad(t *testing.T) {
 	t.Parallel()
 	example := mustRead(t, "flywheel.example.yaml")
@@ -242,8 +242,10 @@ func TestDocumentedConfigsLoad(t *testing.T) {
 	for name, body := range configs {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			_, err := LoadConfig(writeConfigFile(t, body))
+			cfg, err := LoadConfig(writeConfigFile(t, body))
 			require.NoError(t, err)
+			_, err = newServeSecrets(cfg)
+			require.NoError(t, err, "serve takes its schedules")
 		})
 	}
 }
@@ -311,7 +313,7 @@ func TestDefaultTimeoutReachesEveryRunner(t *testing.T) {
 		cfg, err := LoadConfig(writeConfigFile(t, body))
 		require.NoError(t, err)
 		db := flywheeltest.NewDB(t)
-		runners := serveRunnerConfigs(cfg, db, mustSQLiteDriver(t, db), newLogger(cfg), nil)
+		runners := serveRunnerConfigs(cfg, db, mustSQLiteDriver(t, db), newLogger(cfg), nil, nil)
 		require.Len(t, runners, 2)
 		for _, r := range runners {
 			assert.Equal(t, want, r.DefaultTimeout)

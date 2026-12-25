@@ -129,9 +129,13 @@ const (
 	// resumed by ResumeQueue, or a periodic definition resumed by
 	// ResumePeriodic.
 	AuditResumed AuditAction = "resumed"
-	// AuditActivated is a periodic definition SetPeriodicActive turned on.
+	// AuditActivated is a periodic definition SetPeriodicActive or a Scheduler's
+	// ReplacePeriodics turned on. A start or an UpsertPeriodic that turns one on
+	// writes no entry.
 	AuditActivated AuditAction = "activated"
-	// AuditDeactivated is a periodic definition SetPeriodicActive turned off.
+	// AuditDeactivated is a periodic definition SetPeriodicActive or a Scheduler's
+	// ReplacePeriodics turned off. A start or an UpsertPeriodic that turns one off
+	// writes no entry.
 	AuditDeactivated AuditAction = "deactivated"
 	// AuditDeleted is a periodic definition DeletePeriodic removed, or a
 	// finished job DeleteJob or a BulkJobs delete soft-deleted. A job's details

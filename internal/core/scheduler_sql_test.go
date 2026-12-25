@@ -637,6 +637,15 @@ func schedulerStatementSuite(t *testing.T, open dbOpener) {
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
 	assert.Equal(t, []string{"SELECT", "INSERT"}, log.take(), "a reconcile that re-creates one definition")
+	replacement := []PeriodicSpec{declaredSpec("count.n")}
+	require.NoError(t, r.ReplacePeriodics(at(0), replacement))
+	assert.Equal(t, tx("SELECT", "INSERT", "SELECT", "UPDATE", "INSERT"), log.take(),
+		"ReplacePeriodics: the new definition, then the one left out, its flag and the entry")
+	require.NoError(t, r.ReplacePeriodicsWithOptions(at(0), replacement, ReplacePeriodicsOpts{Disable: []string{"count.r"}}))
+	assert.Equal(t, tx("SELECT", "UPDATE", "SELECT"), log.take(),
+		"ReplacePeriodics again: the definition's update, and one that is off already")
+	require.NoError(t, DeletePeriodic(at(0), db, "count.n"))
+	log.take()
 
 	require.NoError(t, PausePeriodic(at(2*time.Minute), db, slug))
 	assert.Equal(t, tx("SELECT", "UPDATE", "INSERT"), log.take(), "PausePeriodic")

@@ -340,10 +340,11 @@ Prometheus, OpenTelemetry, and stats in SQL.
 - **Safe side effects** — `CompleteTx` commits a worker's writes and its job's completion together, and `Job.EffectKey` is an idempotency key that survives retries ([Cookbook](docs/COOKBOOK.md#5a-make-an-external-call-happen-once--jobeffectkey))
 - **Self-describing kinds** — a worker declares its default queue, retries and timeout, documents its arguments, and can refuse bad ones at enqueue; a rolling deploy defers a kind the old release lacks ([Deploys and job kinds](docs/guides/deploys-and-kinds.md))
 - **Follow-ups and barriers** — a worker returns child jobs that are enqueued with its result, and a continuation runs once they all finish ([Batches and barriers](docs/guides/batches-and-barriers.md))
-- **Schedules** — cron or interval schedules declared in code, with overlap and catch-up policies; a daily cron runs once a day through clock changes, and any number of schedulers elect one leader ([Periodic jobs](docs/guides/periodic-jobs.md))
+- **Schedules** — cron or interval schedules declared in code and changed without a restart, with overlap and catch-up policies; a daily cron runs once a day through clock changes, and any number of schedulers elect one leader ([Periodic jobs](docs/guides/periodic-jobs.md))
 - **Routing and limits** — executor classes route jobs to pools of processes, and rate and concurrency limiters, in process or shared through the database, hold work back before it is claimed ([Executors](docs/guides/executors-and-middleware.md), [Limits](docs/guides/limits-and-admission.md))
 - **Fast pick-up** — runners poll, and an optional hub wakes them as soon as work commits, across processes with PostgreSQL's `LISTEN`/`NOTIFY` ([Faster pick-up](docs/guides/nodes-and-queues.md#faster-pick-up-with-listennotify))
-- **Ready-made workers** — `ExecWorker`, `ShellWorker`, `PythonWorker`, `MageWorker` and `HTTPWorker` need no job-specific Go ([workers/](workers))
+- **Ready-made workers** — `ExecWorker`, `ShellWorker`, `PythonWorker`, `MageWorker` and `HTTPWorker` need no job-specific Go ([Ready-made workers](docs/guides/workers-and-concurrency.md#ready-made-workers))
+- **Secrets stay out of the database** — a job names a password or a token, the ready-made workers read it when the job runs, and what a command prints is masked ([Secrets](docs/guides/local-daemon.md#secrets))
 
 **Operate**
 
@@ -352,7 +353,7 @@ Prometheus, OpenTelemetry, and stats in SQL.
 - **Statistics** — success rates, duration percentiles, error groups and regression alerts from hourly rollups that outlive the jobs ([Building dashboards](docs/INTEGRATING.md))
 - **Controls** — retry, cancel, pause, reschedule, reprioritize, delete, restore and purge one job, or most of these for every job a filter matches; pause or cap a queue; drain a node. Each change records who made it and why ([Job controls](docs/guides/job-controls.md))
 - **Operator API** — the reads and controls as JSON over HTTP, with an OpenAPI document, behind your own sign-in ([Operator API](docs/guides/operator-api.md))
-- **CLI** — `flywheel` runs the daemon and inspects and controls any flywheel database ([CLI](cmd/flywheel/README.md))
+- **CLI** — `flywheel` runs the daemon, which takes a changed config without a restart, and inspects and controls any flywheel database ([CLI](cmd/flywheel/README.md), [Reloading](docs/guides/local-daemon.md#reloading))
 - **Retention and schema tools** — bounded cleanup with rules per kind and state, and a schema you install with `Migrate` or export to your own migration tool ([Retention](docs/guides/scheduler-and-retention.md#retention), [Schema setup](docs/guides/schema-setup.md))
 
 </details>

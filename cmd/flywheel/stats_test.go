@@ -521,7 +521,7 @@ func TestRunServeKeepsAShortRetentionConfigStarting(t *testing.T) {
 	// Building the Node is where a refused combination of settings fails; it is
 	// checked directly rather than by running serve against a deadline, which a
 	// slow machine can spend entirely on migrating.
-	node, err := newServeNode(cfg, db.ex, mustSQLiteDriver(t, db.ex), newLogger(cfg), interval)
+	node, err := newServeNode(cfg, db.ex, mustSQLiteDriver(t, db.ex), newLogger(cfg), interval, nil)
 	require.NoError(t, err, "an existing short-retention config keeps working after the upgrade")
 	require.NotNil(t, node)
 

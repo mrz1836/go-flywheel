@@ -5,14 +5,15 @@
 
 # Run output, progress, and logs
 
-What each attempt leaves behind: the output and error on its `job_runs` row, the progress it reports while it
-runs, and the lines its worker logged.
+What each attempt leaves behind: the output and error on its `job_runs` row, with the secrets hidden, the progress it
+reports while it runs, and the lines its worker logged.
 
 <br>
 
 ## Contents
 
 - [Recording what an attempt did](#recording-what-an-attempt-did)
+- [Masking secrets](#masking-secrets)
 - [Reporting progress from a running job](#reporting-progress-from-a-running-job)
 - [Capturing a run's log lines](#capturing-a-runs-log-lines)
 
@@ -123,6 +124,38 @@ runID, err := flywheel.SeedRun(ctx, db, flywheel.RunSeed{
 
 <br>
 
+## Masking secrets
+
+The ready-made workers (`exec`, `shell`, `python`, `mage` and `http`) replace the value of each secret they know with
+`[secret:NAME]`, in the captured stdout, stderr and response body and in the error, before anything is stored or logged.
+They know the ones [`flywheel.yaml` declares](local-daemon.md#secrets), or those
+[your program gives them](workers-and-concurrency.md#ready-made-workers). A job doesn't have to ask for a secret to have
+it masked.
+
+They find a value as it is, and as URLs, JSON and base64 write it. They also find a line of a longer value, the password
+in a URL, and the start of a value where the output breaks off.
+[The `Secrets` documentation](https://pkg.go.dev/github.com/mrz1836/go-flywheel/workers#Secrets) has the exact rules.
+
+**It is a safety net, not a boundary.** These get past it:
+
+- **A value of fewer than 8 bytes.** Hiding `1234` would hide ordinary output. `serve` warns about such a secret by name.
+- **A value that a command changes,** by reversing, splitting or hashing it, say.
+- **Most parts of a value,** such as one parameter of a URL that is a secret. Declare the part that is secret by itself:
+  the token, not the URL around it.
+- **A value the process has not read.** It masks the last two values it read of each secret. A command that reads the
+  secret's file itself, just after a rotation, can print a newer one, and one that keeps an old value through two
+  rotations can print that.
+- **What the workers don't capture:** a file the command writes, and the output, errors and log lines of a worker of your
+  own.
+
+Output that ends in `[rest not shown: too many near matches of a secret]` was so full of text like a long secret that
+masking all of it would have taken too long.
+
+If a value got out, change it at its source. Then remove what holds it: `flywheel jobs delete --purge <id>` erases a job
+with its runs.
+
+<br>
+
 ## Reporting progress from a running job
 
 `Job.SetProgress` lets a worker report how far along it is, as often as it likes, at a cost of at most one
@@ -200,8 +233,8 @@ as slog's JSON handler writes them (`{"tenant":"t1","req":{"status":200}}`). The
 onto `job.Logger` — `job_id`, `kind`, `queue`, `run_id`, `attempt`, `max_attempts`, and `request_id` — are
 left out, since each line is already keyed by its attempt; a worker's own attribute with one of those names
 is kept as written. Your handler receives exactly the records it receives without capture: `MinLevel` filters
-only what is kept. Lines hold whatever your workers log, so keep secrets and personal data out of them, as
-you would out of any log.
+only what is kept. Lines hold whatever your workers log, and nothing masks them, so keep secrets and personal data out
+of them, as you would out of any log.
 
 **The bounds.** An attempt keeps at most `MaxLines` lines (zero selects `DefaultRunLogLines`, 1,000; at most
 `MaxRunLogLines`, 10,000) and `MaxBytes` bytes (zero selects `DefaultRunLogBytes`, 256 KiB; at most

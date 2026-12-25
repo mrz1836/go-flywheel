@@ -8,6 +8,7 @@
     # edit the paths below to your username, then:
     launchctl load   ~/Library/LaunchAgents/com.mrz1836.flywheel.plist   # start
     launchctl unload ~/Library/LaunchAgents/com.mrz1836.flywheel.plist   # stop (drains cleanly)
+    launchctl kill HUP gui/$(id -u)/com.mrz1836.flywheel                 # reload flywheel.yaml after a change
 
   `flywheel serve` traps SIGTERM (launchctl's stop signal), waits up to its
   drain-timeout for running jobs, then kills their commands and exits, all within

@@ -118,7 +118,7 @@ func TestBuildRegistryRegistersAllWorkers(t *testing.T) {
 	// each registry is independent and every kind (exec, shell, python, mage, http)
 	// is registered exactly once per registry.
 	assert.NotPanics(t, func() {
-		buildRegistry(&Config{})
-		buildRegistry(&Config{})
+		buildRegistry(&Config{}, nil)
+		buildRegistry(&Config{}, nil)
 	})
 }

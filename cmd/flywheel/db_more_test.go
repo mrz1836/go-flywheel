@@ -14,10 +14,18 @@ func TestOpenDBPostgresParseError(t *testing.T) {
 	// A malformed Postgres DSN fails at the parse stage — before any dial — so the
 	// Postgres branch's error path is covered with no network or socket connection
 	// to a real database.
-	_, err := openDB(t.Context(), &Config{DB: DBConfig{Postgres: "://bad"}})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "open postgres", "the Postgres open error is wrapped")
+	//
+	// pgx quotes the text in its own error, and finds the password in some forms only.
+	for _, dsn := range []string{
+		"://bad", "postgres://app:hunter2", "host=db password = hunter2 port=54x", "postgres://app:hunter2@db:54x/app",
+	} {
+		_, err := openDB(t.Context(), &Config{DB: DBConfig{Postgres: dsn}})
+		require.EqualError(t, err, "open postgres: "+badDSN, dsn)
+	}
 }
+
+// badDSN is what every command says of a db.postgres that is no connection string.
+const badDSN = "db.postgres is not a valid connection string; its text is not shown, since it can hold a password"
 
 func TestOpenDBSQLiteDirCreationError(t *testing.T) {
 	t.Parallel()

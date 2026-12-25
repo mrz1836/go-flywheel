@@ -344,7 +344,8 @@ job. A job of a kind no runner registers is discarded the same way and also logs
 (next section).
 
 **The error text is logged as the worker returned it.** Keep secrets and personal data out of worker
-errors, or wrap them before returning.
+errors, or wrap them before returning. The ready-made workers
+[mask the secrets they know](guides/run-output-and-logs.md#masking-secrets) themselves.
 
 <br>
 
@@ -357,6 +358,72 @@ is not consulted. The usual causes are a producer bug, a field whose type change
 hand-written payload passed to `Enqueue`. Fix the producer or the args type, then replay the discarded
 jobs (`flywheel.Replay` with the kind). Callers can match the error with `errors.Is(err,
 flywheel.ErrDecodeArgs)`.
+
+<br>
+
+## Symptom: a secret can't be read
+
+A job that names a [declared secret](guides/local-daemon.md#secrets) fails its attempt before its command or its request
+starts when the value isn't there. The error has the worker's prefix, the secret's name and the reason, never the path or
+the value: `shell: secret "db_password": file not found`. It is `transient`, so the job is retried, and uses the value as
+soon as it is back.
+
+`flywheel serve` reads every declared secret when it starts and after each reload, unless its role runs no jobs, and logs
+one line for each that has a problem. It runs all the same:
+
+| Message | Level | Meaning |
+|---|---|---|
+| `flywheel serve: a declared secret has a problem` | warn | `error` names the secret and the reason |
+
+What the usual reasons ask for:
+
+- **`environment variable is not set`:** the variable is missing from the daemon's environment, which is not your shell's.
+  Set it where the service is defined and restart `serve`, or use a `file`.
+- **`file not found`, `permission denied`, `not a directory` or `not a regular file`:** check the path in the config as
+  the user the daemon runs as. `~/` is the daemon's `$HOME`, and `home directory is unknown` means it has none.
+- **`value is empty` or `file is larger than 64 KiB`:** the path or the variable is likely the wrong one, or whatever
+  writes the file has not finished.
+- **`not declared`:** this process's config has no such name. Give each process that runs jobs the same `secrets:`, and
+  look for a typo in a job that was enqueued by hand.
+- **`value is under 8 bytes, too short to mask`:** jobs work, but a command that prints the value shows it.
+
+Then the retries go through by themselves, or run a discarded job again: `flywheel jobs retry <id> --force`.
+
+**Two related errors are not about reading.** `malformed secret reference` is `permanent`, since no retry changes a job's
+args: correct the reference and enqueue the job again. `refused a redirect to <origin>` means the request held a secret and
+the server sent it elsewhere: if that address is right, set `url` to it.
+
+**`flywheel doctor`** lists the same problems as its own shell sees them, and still ends with `status: OK`:
+
+```text
+  secrets:      2 declared
+    - secret "db_password": file not found, seen from this shell; the daemon's environment may differ
+```
+
+<br>
+
+## Symptom: a config reload was refused
+
+Each [reload](guides/local-daemon.md#reloading) a SIGHUP asked for ends in one of these lines from `flywheel serve`, at its
+level:
+
+| Message | Level | Meaning |
+|---|---|---|
+| `flywheel serve: config reloaded` | info | the file is applied. `added` and `changed` count its schedules against the ones that ran until then, and `disabled` the active ones it doesn't name; a process whose role is `runner` leaves the three out. `restart_needed` lists the changed keys that wait for a restart, on every reload until then |
+| `flywheel serve: config reload refused, still running the previous config` | error | nothing changed. `error` says why |
+| `flywheel serve: config reload abandoned, serve is stopping` | info | a stop came first. The next start reads the file |
+
+- **The error names the file, a line or a schedule:** correct it and send the signal again. `flywheel doctor` checks the
+  file by the same rules, but for an empty one: a start takes that as the defaults, and a reload refuses it. An error that
+  begins `with the settings that wait for a restart as they are now` is about a file that is sound by itself: a new
+  `timeout_seconds` is longer than the `runtime.default_timeout` still in force, say. Restart `serve`, or change that part
+  later.
+- **The error comes from the database,** or says `gave up after 30s`: send the signal again once the database answers.
+  That is also the repair in the one case where something may have changed. When the connection was lost during the
+  commit, the database can hold the new schedules while the daemon still has the old file's secrets, so jobs fail with
+  `not declared` and are retried until the next reload.
+- **No line at all:** look for `sighup` in the `flywheel serve: started` line. Only `sighup=reload` reloads. With
+  `log.level` at `warn` or above, neither that line nor the one of a reload that succeeds is logged.
 
 <br>
 
@@ -1390,26 +1457,26 @@ outage say, see [Skipping fires a schedule missed](#skipping-fires-a-schedule-mi
 
 **Retiring a declared schedule.** Order matters:
 
-1. Remove it from the declarations — `Periodics`, or the `schedules:` list — and deploy that to every
+1. Remove it from the declarations — `Periodics`, a `ReplacePeriodics` call, or the `schedules:` list — on every
    node that runs a scheduler. During a rolling deploy, a node still running the old declarations
    re-creates the row.
 2. Then delete the row with `DeletePeriodic` or `flywheel schedule rm`. `flywheel serve` also disables a
-   schedule its file no longer names on its next start, which keeps the row and its history.
+   schedule its file no longer names, on its next start or reload, which keeps the row and its history.
 
 `flywheel schedule rm` warns when the slug is still declared in the config it loaded.
 
 **Stopping a declared schedule.** Pause it, and say why: `PausePeriodic` (`flywheel schedule pause <slug>
---reason "provider outage"`) holds it through every restart, because no start, reconcile, or
+--reason "provider outage"`) holds it through every restart and reload, because no start, reload, reconcile, or
 `UpsertPeriodic` writes the pause. The pause records who paused it, which `flywheel schedule ls` shows
 beside it, and the reason, which its `--json` adds, and writes a `paused` entry to the control history. Each
-start still applies the declaration's kind, queue, args, and cadence to it, and says it found the schedule
-paused.
+start and reload still applies the declaration's kind, queue, args, and cadence to it, and says it found the
+schedule paused.
 `ResumePeriodic` (`flywheel schedule resume <slug> --reason …`) releases it: a next fire still ahead is kept,
 and the fires it missed while paused are not run. `SetPeriodicActive(false)` (`flywheel schedule
 disable`) is the declaration's switch instead: it holds while the scheduler runs — the reconcile only
-inserts, and never re-activates — but the next start re-applies the declaration, `Active` included. To
-turn a schedule off in code, declare it with `Active: false`, or remove it from the CLI's file. A schedule
-fires only when it is active and not paused; `flywheel schedule ls` shows both.
+inserts, and never re-activates — but the next start, `ReplacePeriodics`, or `serve`'s reload re-applies the declaration,
+`Active` included. To turn a schedule off in code, declare it with `Active: false`, or remove it from the
+CLI's file. A schedule fires only when it is active and not paused; `flywheel schedule ls` shows both.
 
 **Running a schedule now.** When a run is needed before its next fire — the one a pause skipped, or a
 re-run once a fix is in — trigger it: `TriggerPeriodic` (`flywheel schedule trigger <slug> --reason …`)
@@ -1424,14 +1491,15 @@ manual, with how each job ended.
   schedules:    4 declared (1 missing, 1 inactive, 1 differs)
     - nightly              exec  0 2 * * *
     - ping                 http  every 1m0s  [not in database: serve creates it]
-    - sync                 shell every 24h0m0s  [inactive: serve re-activates it on start]
-    - deps                 mage  every 24h0m0s  [differs (schedule, policy): serve updates it on start]
-  undeclared:   1 active (legacy): serve disables it on start
+    - sync                 shell every 24h0m0s  [inactive: serve re-activates it on its next start or reload]
+    - deps                 mage  every 24h0m0s  [differs (schedule, policy): serve updates it on its next start or reload]
+  undeclared:   1 active (legacy): serve disables it on its next start or reload
 ```
 
 `differs` names what the file and the row disagree on: `kind`, `schedule` (the cron or the interval),
 `queue`, and `policy`, any of `overlap`, `catch_up`, and `max_catch_up` (a key the file leaves out counts as
-its default).
+its default). It doesn't compare the args: a schedule whose command, URL or `env` changed reads `in sync`, and
+`serve` updates it all the same.
 
 **Log lines.**
 
@@ -1439,8 +1507,8 @@ its default).
 |---|---|---|
 | `jobs: declared periodic was missing and has been re-created` | warn | a declared definition's row was gone and this scheduler re-created it — fields `slug`, `kind`, `next_run_at` |
 | `jobs: declared periodic apply failed` | error | `Run` could not apply some declarations at start (`pending` says how many); they are retried every `retry_in` until they land — the reconcile cadence, or a minute with the pass off. Meanwhile the reconcile keeps every other declared definition present |
-| `jobs: declared periodics applied` | info | the retry landed every declaration |
-| `jobs: declared periodic is paused` | info | a start applied a declaration to a schedule an operator paused; it stays paused, and fires nothing, until `ResumePeriodic` — fields `slug`, `paused_at`, and `paused_by_type`, the kind of actor who paused it. Logged once per start for each |
+| `jobs: declared periodics applied` | info | after a failed apply, the retry landed every declaration, or `ReplacePeriodics` applied a new one in its place |
+| `jobs: declared periodic is paused` | info | a start, or `ReplacePeriodics`, applied a declaration to a schedule an operator paused; it stays paused, and fires nothing, until `ResumePeriodic` — fields `slug`, `paused_at`, and `paused_by_type`, the kind of actor who paused it. Logged once per start or call for each |
 | `jobs: periodic reconcile failed` | error | a reconcile pass hit a database error; the next pass retries |
 | `jobs: periodic fire skipped` | debug | a schedule's policy skipped one of its buckets: `reason` `overlap` when its previous fire was still live (`OverlapSkip`), `catch-up` when its newest bucket was later than the grace (`CatchUpNone`) — fields `slug`, `bucket`, `reason`. See [Skipping fires a schedule missed](#skipping-fires-a-schedule-missed) |
 

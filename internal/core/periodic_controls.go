@@ -341,7 +341,7 @@ func TriggerPeriodic(ctx context.Context, c *Client, slug string) (string, error
 // SQLite has no row lock and needs none: its writers are already serialized,
 // the same idiom lockBucket uses. A missing definition is ErrPeriodicNotFound.
 func lockPeriodic(ctx context.Context, ex Executor, slug string) (jobPeriodicRow, error) {
-	row, found, err := lockPeriodicWhere(ctx, ex, periodicBySlugSQL, slug)
+	row, found, err := lockPeriodicBySlug(ctx, ex, slug)
 	switch {
 	case err != nil:
 		return jobPeriodicRow{}, err
@@ -350,6 +350,12 @@ func lockPeriodic(ctx context.Context, ex Executor, slug string) (jobPeriodicRow
 	default:
 		return row, nil
 	}
+}
+
+// lockPeriodicBySlug is lockPeriodic, reporting a missing definition as
+// found == false.
+func lockPeriodicBySlug(ctx context.Context, ex Executor, slug string) (jobPeriodicRow, bool, error) {
+	return lockPeriodicWhere(ctx, ex, periodicBySlugSQL, slug)
 }
 
 // lockPeriodicByID reads the definition id on ex, locked as lockPeriodic locks

@@ -41,7 +41,7 @@ What is guaranteed, and what is yours to handle.
 | [Overview and quick start](../README.md) | What the runtime is, when to use it, its features, and a complete first program. Read it first. |
 | [Schema setup](guides/schema-setup.md) | The two ways to install the tables and indexes. Read it before the first deploy. |
 | [The exactly-once contract](CONTRACT.md) | What the runtime guarantees and what a worker must make idempotent. Read it before you write a worker with side effects. |
-| [The local daemon](guides/local-daemon.md) | Running scripts, build tasks and HTTP calls from a config file. Read it if you are replacing cron. |
+| [The local daemon](guides/local-daemon.md) | Running scripts, build tasks and HTTP calls from a config file, keeping their secrets out of the database, and reloading the file. Read it if you are replacing cron. |
 | [The `flywheel` CLI](../cmd/flywheel/README.md) | Installing the CLI, every command, and every config setting. Read it when you run or script the daemon. |
 | [Example programs](#examples) | Five complete programs, from the smallest to an API server. Read one to start from. |
 
@@ -71,10 +71,10 @@ database with the runtime's tables installed, and `WaitForJobState` waits for a 
 | [Enqueueing](guides/enqueueing.md) | Tags and metadata, bulk enqueue, and waiting on a job. Read it when you write a producer. |
 | [Enqueue cookbook](COOKBOOK.md) | Recipes for deduplication, joining a job in flight, and side effects that must happen once. Read it when you choose a unique key. |
 | [Database layers](DATABASE.md) | The executor every call takes, enqueueing inside your transaction, using an ORM, and the schema files. Read it when you wire the database. |
-| [Workers and concurrency](guides/workers-and-concurrency.md) | Registering a worker, slots, claims, backoff, errors that are not retried, and draining. Read it when you write a worker or configure a runner. |
+| [Workers and concurrency](guides/workers-and-concurrency.md) | Registering a worker, the ready-made ones, slots, claims, backoff, errors that are not retried, and draining. Read it when you write a worker or configure a runner. |
 | [Deploys and job kinds](guides/deploys-and-kinds.md) | Shipping a new kind, describing kinds, and worker defaults. Read it before a deploy that adds a worker. |
 | [Leases and cancellation](guides/leases-and-cancellation.md) | Crash recovery, the heartbeat, the fence, and stopping a running job. Read it when jobs run for longer than a few seconds. |
-| [Run output, progress, and logs](guides/run-output-and-logs.md) | What each attempt records, and its limits. Read it before you build a run table of your own. |
+| [Run output, progress, and logs](guides/run-output-and-logs.md) | What each attempt records, its limits, and how secrets are masked. Read it before you build a run table of your own. |
 | [Batches and barriers](guides/batches-and-barriers.md) | Following and controlling a fan-out, its continuation, and fairness between batches. Read it when one job spawns many. |
 | [Periodic jobs](guides/periodic-jobs.md) | Declaring schedules, time zones and clock changes, pausing and triggering, overlap, and missed fires. Read it when work runs on a clock. |
 | [Executors and middleware](guides/executors-and-middleware.md) | Splitting work between two kinds of process, and running code around every attempt. Read it when one pool is not enough. |
