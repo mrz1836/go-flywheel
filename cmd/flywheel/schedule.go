@@ -150,14 +150,15 @@ func newScheduleAddCmd(configPath *string) *cobra.Command {
 
 // newScheduleRmCmd removes a periodic schedule by slug. A slug the config still
 // declares is removed all the same, with a warning: serve re-creates it, so
-// retiring it means removing it from the config first.
+// retiring it means removing it from the config, and reloading serve, first.
 func newScheduleRmCmd(configPath *string) *cobra.Command {
 	var reason string
 	cmd := &cobra.Command{
 		Use:   "rm <slug>",
 		Short: "Remove a periodic schedule",
 		Long: "Remove a periodic schedule. A schedule the config file declares comes back:\n" +
-			"`flywheel serve` re-creates it. To retire one, remove it from the config first.",
+			"`flywheel serve` re-creates it. To retire one, remove it from the config and\n" +
+			"reload or restart `flywheel serve` first: until then, serve still declares it.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			slug := args[0]
@@ -167,7 +168,8 @@ func newScheduleRmCmd(configPath *string) *cobra.Command {
 			}
 			if declaresSchedule(cfg, slug) {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
-					"warning: %s is declared in %s; flywheel serve re-creates it — remove it from the config to retire it\n",
+					"warning: %s is declared in %s; flywheel serve re-creates it — "+
+						"to retire it, remove it from the config, reload serve, then run this again\n",
 					slug, *configPath)
 			}
 			return nil

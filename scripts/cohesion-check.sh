@@ -21,10 +21,11 @@ section() { printf '\n=== %s ===\n' "$1"; }
 
 # ---------------------------------------------------------------------------
 # 1. Link check: every relative link + #anchor in the READMEs, CLAUDE.md, and
-#    every page under docs/ resolves. A page named here that can't be read fails.
-#    That docs/README.md lists every page is TestDocsIndexLinksEveryPage's job.
-#    There is no one-liner for this; the checker computes GitHub heading slugs
-#    so in-page nav anchors are validated too.
+#    every page under docs/ resolves, outside code blocks. A page named here that
+#    can't be read fails, and so does a code block that is never closed. That
+#    docs/README.md lists every page is TestDocsIndexLinksEveryPage's job. There
+#    is no one-liner for this; the checker computes GitHub heading slugs so in-page
+#    nav anchors are validated too.
 # ---------------------------------------------------------------------------
 section "link check (READMEs + CLAUDE.md + docs/**/*.md)"
 perl - README.md CLAUDE.md docs/*.md docs/guides/*.md docs/dashboards/*.md docs/benchmarks/*.md \
@@ -80,6 +81,15 @@ for my $f (@files) {
     local $/;
     my $content = <$fh>;
     close $fh;
+    # A code block holds no links, though Go's errors.AsType[T](err) looks like one. A
+    # block that is never closed would hide the links after it, up to the end of the
+    # next block, so it fails too.
+    my $unclosed = 0;
+    $content =~ s{^[ ]*```[^\n]*\n(.*?)^[ ]*```[ ]*$}{ $unclosed = 1 if $1 =~ /^[ ]*```/m; '' }gmse;
+    if ($unclosed || $content =~ /^[ ]*```/m) {
+        print "  UNCLOSED BLOCK $f\n";
+        $bad++;
+    }
     (my $dir = $f) =~ s{/[^/]*$}{};
     $dir = '.' if $dir eq $f;
 
@@ -109,7 +119,7 @@ for my $f (@files) {
     }
 }
 
-if ($bad) { print "$bad broken link(s)\n"; exit 1; }
+if ($bad) { print "$bad problem(s)\n"; exit 1; }
 print "all links resolve\n";
 exit 0;
 PERL

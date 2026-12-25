@@ -194,8 +194,7 @@ func workersDrain(runner *flywheel.Runner) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := runner.Drain(ctx); err != nil {
-		var timeout *flywheel.DrainTimeoutError
-		if errors.As(err, &timeout) {
+		if timeout, ok := errors.AsType[*flywheel.DrainTimeoutError](err); ok {
 			slog.Warn("drain timed out", "in_flight", timeout.InFlight)
 		}
 	}
