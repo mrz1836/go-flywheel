@@ -3,6 +3,7 @@ package flywheeltest
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -148,13 +149,18 @@ func (a Attempt) noWorker() string {
 // indent keeps the later lines of a text that has several inside the message.
 func indent(text string) string { return strings.ReplaceAll(text, "\n", "\n    ") }
 
-// belowTheWorker are the functions under which a stack is the runtime's and the
-// test's own: the first of them called the worker, or the outermost middleware.
-var belowTheWorker = []string{ //nolint:gochecknoglobals // a fixed list
-	"github.com/mrz1836/go-flywheel/internal/core.funcWorker[",
-	"github.com/mrz1836/go-flywheel/internal/core.Register[",
-	"github.com/mrz1836/go-flywheel/flywheeltest.captureReturn.",
-}
+// belowTheWorker matches the frame that called the worker, or the outermost
+// middleware. From there down a stack is the runtime's and the test's own.
+//
+// Each of the first three is a closure, or calls one. The compiler names a closure
+// that it inlines after the function it puts it in, and Go's versions differ in what
+// they inline: captureReturn's is flywheeltest.captureReturn.func1 or
+// flywheeltest.newRunner.func1.captureReturn.1. runChain, a method that calls them,
+// is there for a name that nobody has seen yet.
+var belowTheWorker = regexp.MustCompile(`^github\.com/mrz1836/go-flywheel/(` +
+	`internal/core\.(.*\.)?(funcWorker|Register)\[|` +
+	`flywheeltest\.(.*\.)?captureReturn\.|` +
+	`internal/core\.\(\*Runner\)\.runChain\()`)
 
 // usefulStack cuts the stack of a recovered panic down to the code that panicked:
 // it leaves out the recovery on top, and what called the worker below. A stack it
@@ -162,9 +168,7 @@ var belowTheWorker = []string{ //nolint:gochecknoglobals // a fixed list
 func usefulStack(stack string) string {
 	frames := strings.Split(strings.TrimSpace(stack), "\n")
 	top := slices.IndexFunc(frames, func(line string) bool { return strings.HasPrefix(line, "panic(") })
-	bottom := slices.IndexFunc(frames, func(line string) bool {
-		return slices.ContainsFunc(belowTheWorker, func(name string) bool { return strings.HasPrefix(line, name) })
-	})
+	bottom := slices.IndexFunc(frames, belowTheWorker.MatchString)
 	if bottom < 0 {
 		bottom = len(frames) // the runner cuts a long stack at its end
 	}
