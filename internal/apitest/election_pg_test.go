@@ -64,12 +64,14 @@ func TestKilledLeaderIsReplacedWithinOneLeasePostgres(t *testing.T) {
 }
 
 // TestPausedLeaderStandsDownPostgres freezes the leader with SIGSTOP for longer
-// than its lease: the standby takes over. When the old leader wakes, its own
-// deadline has passed, so it stands down and says so, and no COMMIT it sends
-// from then on succeeds: not a sample's, a retention pass's, a sweep's or a
-// fire's history's. A COMMIT it sent before it froze may land, ahead of the
-// takeover, which waits for it. The queue is still sampled once per interval,
-// and each bucket still holds one job.
+// than its lease: the standby takes over. When the old leader wakes, it stands
+// down and says why, and no COMMIT it sends from then on succeeds: not a
+// sample's, a retention pass's, a sweep's or a fire's history's. Which reason it
+// gives is a race: the timer of its own deadline, a renewal, and a pass's fence
+// check are all due as it wakes, and the first to get there ends the term. Each
+// has an exact test in the core, on a clock of its own. A COMMIT it sent before it
+// froze may land, ahead of the takeover, which waits for it. The queue is still
+// sampled once per interval, and each bucket still holds one job.
 func TestPausedLeaderStandsDownPostgres(t *testing.T) {
 	t.Parallel()
 	db, dsn := newElectPostgres(t)
@@ -92,8 +94,11 @@ func TestPausedLeaderStandsDownPostgres(t *testing.T) {
 	samples0, fires0 := countSamples(t, db), countFires(t, db)
 	a.Resume(t)
 	require.Eventually(t, func() bool {
-		return strings.Contains(a.Output()[offA:], "jobs: scheduler leader stood down at its deadline")
-	}, 30*time.Second, 20*time.Millisecond, "the old leader logs that it stood down\n%s", a.Output())
+		woke := a.Output()[offA:]
+		return strings.Contains(woke, "jobs: scheduler leader stood down at its deadline") ||
+			strings.Contains(woke, "jobs: scheduler leadership lost to another holder") ||
+			strings.Contains(woke, "jobs: scheduler leader fence check failed; standing down")
+	}, 30*time.Second, 20*time.Millisecond, "the old leader never said that it stood down\n%s", outputSince{a, offA})
 	waitForFires(t, db, fires0+5)
 
 	assert.Empty(t, commitsSentSince(a, offA),

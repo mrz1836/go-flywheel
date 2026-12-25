@@ -203,8 +203,18 @@ func leads(t *testing.T, db flywheel.Executor, c *crashtest.Child) bool {
 func waitUntilLeads(t *testing.T, db flywheel.Executor, c *crashtest.Child, timeout time.Duration) {
 	t.Helper()
 	require.Eventually(t, func() bool { return leads(t, db, c) }, timeout, 20*time.Millisecond,
-		"the child never took the lease\n%s", c.Output())
+		"the child never took the lease\n%s", outputSince{c, 0})
 }
+
+// outputSince is what c has written after its first offset bytes, for the message of
+// a wait that fails. It is read when the message is printed, not when the wait began.
+type outputSince struct {
+	c      *crashtest.Child
+	offset int
+}
+
+// String implements fmt.Stringer.
+func (o outputSince) String() string { return o.c.Output()[o.offset:] }
 
 // countRows counts what query reads, one count(*) column bound to args.
 func countRows(t *testing.T, db flywheel.Executor, query string, args ...any) int {
@@ -355,7 +365,7 @@ func soleSchedulerRestartsAfterACrash(t *testing.T, db flywheel.Executor, dsn st
 	ready := time.Now()
 	require.Eventually(t, func() bool { return countFires(t, db) > fires }, electHung, 10*time.Millisecond,
 		"the restarted Scheduler did not tick; its predecessor's lease runs until %s\n%s",
-		dead.ExpiresAt, b.Output())
+		dead.ExpiresAt, outputSince{b, 0})
 	t.Logf("ticked %s after it was ready", time.Since(ready))
 	assert.True(t, leads(t, db, b))
 	after, ok := readElectLease(t, db)
