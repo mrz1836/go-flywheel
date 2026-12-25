@@ -214,7 +214,7 @@ func TestANodeRefusesToStartWithoutTheNodeTable(t *testing.T) {
 	assert.Contains(t, err.Error(), "job_nodes (table)", "the error names the missing table")
 	assert.Contains(t, err.Error(), "flywheel migrate", "and how to fix it")
 	assert.NoError(t, ctx.Err(), "it stopped at once")
-	assert.Equal(t, core.StateAvailable, ft.JobState(t, db, held), "no runner started")
+	assert.Equal(t, core.StateAvailable, ft.StateOf(t, db, held), "no runner started")
 
 	unregistered, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)}})
 	require.NoError(t, err)
@@ -337,7 +337,7 @@ func TestRequestDrainStopsClaimsWithinOneHeartbeat(t *testing.T) {
 	require.Eventually(t, func() bool { return onlyNode(t, db).HeartbeatAt.After(beat) }, 5*time.Second,
 		5*time.Millisecond, "a drained node keeps heartbeating")
 	time.Sleep(4 * registryTestInterval)
-	assert.Equal(t, core.StateAvailable, ft.JobState(t, db, late), "no attempt starts after the drain")
+	assert.Equal(t, core.StateAvailable, ft.StateOf(t, db, late), "no attempt starts after the drain")
 	assert.Zero(t, success.Calls.Load())
 
 	page, err := core.ListAudit(context.Background(), db, core.ListAuditParams{

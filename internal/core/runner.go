@@ -921,11 +921,8 @@ func (r *Runner) Run(ctx context.Context) error { return r.run(ctx, false) }
 // RunnerConfig.UnknownKindGrace has passed since its enqueue: it is deferred,
 // not discarded, for a runner that does register it. A queue holding one keeps
 // RunUntilIdle polling that long, fifteen minutes at the default. The window is
-// measured by the runtime's clock (the database's on PostgreSQL, unless the
-// context carries a clock), so it is only the clock moving that ends it: under
-// a frozen clock attached to the context (a clock.FixedClock) a deferred job
-// never ages, and RunUntilIdle polls until ctx is done. A test that enqueues a
-// kind it deliberately leaves unregistered sets UnknownKindGrace negative.
+// measured by the runtime's clock: the context's when it carries one, else the
+// database's on PostgreSQL and the process's on SQLite.
 func (r *Runner) RunUntilIdle(ctx context.Context) error { return r.run(ctx, true) }
 
 // run is the dispatch loop both entry points share. The untilIdle flag selects

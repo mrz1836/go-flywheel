@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mrz1836/go-foundation/ids"
@@ -46,29 +48,46 @@ func StepRunner(ctx context.Context, r *Runner) (jobID string, ran bool, err err
 }
 
 // StepRunnerJob is StepRunner for one job, whatever else is due and however
-// urgent. A job r can't claim now is an error that says why: a *JobNotDueError
-// when only its time has not come, and one wrapping ErrJobNotFound when there is
-// no such job. On PostgreSQL a job whose row another transaction holds is one too:
-// the claim passes over the row, as Dequeue does, and doesn't wait.
+// urgent. It returns true once the job is claimed, beside any error its attempt
+// then hit. A job r can't claim now is an error that says why, beside false: a
+// *JobNotDueError when only its time has not come, and one wrapping ErrJobNotFound
+// when there is no such job. On PostgreSQL a job whose row another transaction
+// holds is one too: the claim passes over the row, as Dequeue does, and doesn't
+// wait.
 //
 // The claim is a statement of its own, on the database of r's built-in Driver, or
 // on RunnerConfig.DB when the Driver is the host's. So a Driver that wraps another
 // doesn't see it as a Dequeue, but sees the rest of the attempt.
-func StepRunnerJob(ctx context.Context, r *Runner, jobID string) error {
+func StepRunnerJob(ctx context.Context, r *Runner, jobID string) (ran bool, err error) {
 	queues, err := r.beforeClaim(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	start := processNow(ctx)
 	raw, claimed, err := r.claimByID(ctx, jobID, queues)
 	took := processNow(ctx).Sub(start)
 	switch {
 	case err != nil:
-		return fmt.Errorf("jobs: claim job %s: %w", jobID, err)
+		return false, fmt.Errorf("jobs: claim job %s: %w", jobID, err)
 	case !claimed:
-		return r.whyNotClaimed(ctx, jobID, queues)
+		if err := r.whyNotClaimed(ctx, jobID, queues); err != nil {
+			return false, err
+		}
+		return false, r.unexplainedRefusal(jobID)
 	}
-	return r.runClaimed(ctx, raw, took)
+	return true, r.runClaimed(ctx, raw, took)
+}
+
+// WhyNotClaimed returns why r can't claim the job now, in StepRunnerJob's words,
+// and nil when nothing about the job stops it. It only reads, so a caller can ask
+// about a job it doesn't want to run. A nil promises no claim: another transaction
+// may hold the job's row.
+func WhyNotClaimed(ctx context.Context, r *Runner, jobID string) error {
+	queues, err := r.beforeClaim(ctx)
+	if err != nil {
+		return err
+	}
+	return r.whyNotClaimed(ctx, jobID, queues)
 }
 
 // JobNotDueError is what StepRunnerJob returns for a job that r could claim but
@@ -233,8 +252,9 @@ func (r *Runner) claimByID(ctx context.Context, id string, queues []string) (Raw
 	return raw, err == nil, err
 }
 
-// whyNotClaimed reads a job claimByID just passed over and returns why. When
-// several reasons hold, it gives the one a caller has to deal with first.
+// whyNotClaimed reads a job and returns why r can't claim it from queues, or nil
+// when nothing in its row says so. When several reasons hold, it gives the one a
+// caller has to deal with first.
 func (r *Runner) whyNotClaimed(ctx context.Context, id string, queues []string) error {
 	ex := r.claimDB()
 	var row jobRow
@@ -250,11 +270,12 @@ func (r *Runner) whyNotClaimed(ctx context.Context, id string, queues []string) 
 
 	switch {
 	case isTerminalStateString(row.State):
-		return fmt.Errorf("jobs: job %s is %s already", id, row.State)
+		return fmt.Errorf("jobs: job %s is already %s", id, row.State)
 	case !slices.Contains(claimableStates, row.State): // running or paused
 		return fmt.Errorf("jobs: job %s is %s", id, row.State)
 	case !slices.Contains(r.cfg.Queues, row.Queue):
-		return fmt.Errorf("jobs: job %s is on queue %q, which this runner doesn't serve", id, row.Queue)
+		return fmt.Errorf("jobs: job %s is on queue %q, which this runner doesn't serve: it serves %s",
+			id, row.Queue, quotedList(r.cfg.Queues))
 	case !slices.Contains(queues, row.Queue):
 		return fmt.Errorf("jobs: job %s is on queue %q, which is paused", id, row.Queue)
 	case !r.cfg.ClaimAnyClass && row.ExecutorClass != "" && row.ExecutorClass != string(r.cfg.ExecutorClass):
@@ -269,11 +290,24 @@ func (r *Runner) whyNotClaimed(ctx context.Context, id string, queues []string) 
 	if row.ScheduledAt.After(now) {
 		return &JobNotDueError{JobID: id, ScheduledAt: row.ScheduledAt, CreatedAt: row.CreatedAt, Now: now}
 	}
-	// Nothing in the row explains it. On either dialect the job may have changed or
-	// come due between the two statements. PostgreSQL's claim also passes over a
-	// locked row, and SQLite's compares times as text, which a time written by hand
-	// in another zone defeats.
-	if c.postgres {
+	return nil
+}
+
+// quotedList is names in quotes, with a comma between two.
+func quotedList(names []string) string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = strconv.Quote(name)
+	}
+	return strings.Join(quoted, ", ")
+}
+
+// unexplainedRefusal is why claimByID passed over a job whose row has no reason.
+// On either dialect the job may have changed or come due between the claim and the
+// read of its row. PostgreSQL's claim also passes over a locked row, and SQLite's
+// compares times as text, which a time written by hand in another zone defeats.
+func (r *Runner) unexplainedRefusal(id string) error {
+	if dialectOf(r.claimDB()) == DialectPostgres {
 		return fmt.Errorf("jobs: job %s could not be claimed: another transaction held its row, "+
 			"or it became claimable only just after", id)
 	}

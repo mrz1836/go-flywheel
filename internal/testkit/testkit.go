@@ -38,18 +38,30 @@ func InstallPeriodic(t testing.TB, db core.Executor, slug, kind string, nextRunA
 // finds and creates tables there.
 func NewPostgresSchema(t testing.TB, dsn string) string {
 	t.Helper()
+	scoped, err := CreatePostgresSchema(t, dsn)
+	require.NoError(t, err)
+	return scoped
+}
+
+// CreatePostgresSchema is NewPostgresSchema for a caller that says itself what went
+// wrong, when no server answers for example.
+func CreatePostgresSchema(t testing.TB, dsn string) (string, error) {
+	t.Helper()
 	ctx := context.Background()
 	pool, err := pgxpool.New(ctx, dsn)
-	require.NoError(t, err)
+	if err != nil {
+		return "", err
+	}
 	t.Cleanup(pool.Close)
 
 	// An id, so packages tested at the same time never pick one name.
 	schema := "t_" + strings.ReplaceAll(ids.NewID(), "-", "")
-	_, err = pool.Exec(ctx, `CREATE SCHEMA `+schema)
-	require.NoError(t, err)
+	if _, err = pool.Exec(ctx, `CREATE SCHEMA `+schema); err != nil {
+		return "", err
+	}
 	t.Cleanup(func() { _, _ = pool.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`) })
 
-	return withSearchPath(dsn, schema)
+	return withSearchPath(dsn, schema), nil
 }
 
 // withSearchPath returns dsn with schema as its search_path. pgx takes the last

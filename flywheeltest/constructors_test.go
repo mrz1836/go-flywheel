@@ -59,10 +59,10 @@ func TestNewDBReadsBesideAnOpenTransaction(t *testing.T) {
 	id, err := flywheel.Enqueue(ctx, client, "constructor.tx", []byte(`{}`), flywheel.InsertOpts{Exec: tx})
 	require.NoError(t, err)
 
-	assert.Equal(t, flywheel.StateAvailable, flywheeltest.JobState(t, tx, id), "the transaction sees its own write")
-	assert.Empty(t, flywheeltest.JobState(t, db, id), "the pool reads, and does not see it yet")
+	assert.Equal(t, flywheel.StateAvailable, flywheeltest.StateOf(t, tx, id), "the transaction sees its own write")
+	assert.Empty(t, flywheeltest.StateOf(t, db, id), "the pool reads, and does not see it yet")
 	require.NoError(t, tx.Commit(ctx))
-	assert.Equal(t, flywheel.StateAvailable, flywheeltest.JobState(t, db, id), "the pool sees it once it is committed")
+	assert.Equal(t, flywheel.StateAvailable, flywheeltest.StateOf(t, db, id), "the pool sees it once it is committed")
 }
 
 // TestSQLiteDatabasesAreFilesOfTheTest proves each SQLite constructor opens a
@@ -184,19 +184,19 @@ func assertUsableExecutor(t *testing.T, ex flywheel.Executor, dialect flywheel.D
 	client := flywheel.NewClient(ex)
 	id, err := flywheel.Enqueue(ctx, client, "constructor.pool", []byte(`{}`), flywheel.InsertOpts{})
 	require.NoError(t, err)
-	assert.Equal(t, flywheel.StateAvailable, flywheeltest.JobState(t, ex, id))
+	assert.Equal(t, flywheel.StateAvailable, flywheeltest.StateOf(t, ex, id))
 
 	committed := enqueueInTx(t, beginner, client, func(tx flywheel.TxExecutor) error { return tx.Commit(ctx) })
-	assert.Equal(t, flywheel.StateAvailable, flywheeltest.JobState(t, ex, committed),
+	assert.Equal(t, flywheel.StateAvailable, flywheeltest.StateOf(t, ex, committed),
 		"a job enqueued on a committed transaction lands")
 	rolledBack := enqueueInTx(t, beginner, client, func(tx flywheel.TxExecutor) error { return tx.Rollback(ctx) })
-	assert.Empty(t, flywheeltest.JobState(t, ex, rolledBack), "a job enqueued on a rolled-back transaction does not")
+	assert.Empty(t, flywheeltest.StateOf(t, ex, rolledBack), "a job enqueued on a rolled-back transaction does not")
 
 	pinner, ok := ex.(flywheel.ConnPinner)
 	require.Truef(t, ok, "%T is not a flywheel.ConnPinner", ex)
 	conn, err := pinner.PinConn(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, flywheel.StateAvailable, flywheeltest.JobState(t, conn, id),
+	assert.Equal(t, flywheel.StateAvailable, flywheeltest.StateOf(t, conn, id),
 		"the lent connection reaches the same database")
 	require.NoError(t, conn.Close(ctx))
 }

@@ -22,15 +22,17 @@ you run, or a later one.
 
 ### The test helpers
 
-Only the tests that import `flywheeltest` change. The compiler finds each place in the table. It does not find
-[a state compared with a string](#a-job-state-has-its-type), or a test that
-[wrote beside an open transaction](#a-tests-sqlite-database-is-a-file).
+Only the tests that import `flywheeltest` change. The compiler finds each place in the table, but a file with a build tag
+only when you build with that tag: `go vet -tags=<tag> ./...`. It does not find a test that
+[wrote beside an open transaction, or a row that breaks a foreign key](#a-tests-sqlite-database-is-a-file).
 
 | Before | After |
 |---|---|
 | `NewWALFileDB(t)` | `NewDB(t)`: the same file, which now [enforces foreign keys](#a-tests-sqlite-database-is-a-file) |
+| `JobState(t, db, id)` | `StateOf(t, db, id)`, and compare it [with a constant](#a-job-state-has-its-type) |
 | `WaitForJobState(t, db, id, string(flywheel.StateSucceeded), timeout)` | Without the `string(…)` |
-| `InstallPeriodic(…)` | `flywheel.UpsertPeriodic`, and `flywheel.TriggerPeriodic` for a job at once |
+| `InstallPeriodic(…)`, to test that a schedule fires | Declare it in the `SchedulerConfig` you give `flywheeltest.New`, and [`Advance`](guides/testing.md#a-schedule) to its time |
+| `InstallPeriodic(…)`, for a scheduler the test runs itself | `flywheel.UpsertPeriodic`, and `flywheel.TriggerPeriodic(ctx, client, slug)` for a job at once, where `client` is a `*flywheel.Client` |
 | `WithSearchPath`, for a second connection to the schema of `NewPostgresIsolatedDB` | `NewPostgresIsolatedDSN(t)`, and open it as often as you need |
 | `WithSearchPath`, for a schema you create | Add `search_path=<schema>` to the query of the database's URL |
 | `FreeAddr(t)` | `nettest.FreeAddr(t)`, from `github.com/mrz1836/go-foundation/testutil/nettest` |
@@ -39,20 +41,14 @@ Only the tests that import `flywheeltest` change. The compiler finds each place 
 
 #### A job state has its type
 
-`JobState` returns a `flywheel.JobState`, and `WaitForJobState` takes one. Both used a `string`. testify tells the two
-types apart, so a comparison with a string still compiles, and is now wrong:
-
-- **One that wants them equal fails** when the test runs: `assert.Equal(t, "succeeded", flywheeltest.JobState(t, db, id))`.
-- **One that wants them different always passes,** and checks nothing:
-  `assert.NotEqual(t, "available", flywheeltest.JobState(t, db, id))`, or `NotContains` with a `[]string`.
-
-Nothing reports the second kind. Search your tests for `JobState(` inside an assertion, and compare each with the
-constant:
+`StateOf` returns a `flywheel.JobState`, where `JobState` returned a `string`, and `WaitForJobState` takes one. testify
+tells the two types apart, so a state never equals the string `"succeeded"`, and an `assert.NotEqual` with a string always
+passes. At each place the compiler names, compare with the constant:
 
 <!-- snippet:job-state -->
 ```go
 flywheeltest.WaitForJobState(t, db, id, flywheel.StateSucceeded, 10*time.Second)
-assert.Equal(t, flywheel.StateSucceeded, flywheeltest.JobState(t, db, id))
+assert.Equal(t, flywheel.StateSucceeded, flywheeltest.StateOf(t, db, id))
 ```
 
 #### A test's SQLite database is a file

@@ -1,9 +1,7 @@
 package flywheeltest
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"regexp"
@@ -119,28 +117,10 @@ func notWantedMessage(kind string, shown []core.JobDetail, count int) string {
 	return strings.Join(appendMore(text, count), "\n")
 }
 
-// failedReadMessage says that reading what failed with err, and adds what to do
-// about it in the two cases where the error alone doesn't.
+// failedReadMessage says that reading what from db failed with err, and what to do
+// about it.
 func failedReadMessage(db core.Executor, what string, err error) string {
-	message := fmt.Sprintf("can't read %s: %v", what, err)
-	var postgres interface{ SQLState() string }
-	if errors.As(err, &postgres) && postgres.SQLState() == "25P02" { // in_failed_sql_transaction
-		return message + "\n  an earlier statement in this transaction failed, and PostgreSQL runs nothing more in it: " +
-			"look for an error the code under test didn't return"
-	}
-	if provider, ok := db.(core.DialectProvider); ok && provider.Dialect() == core.DialectSQLite {
-		return message
-	}
-	// Both databases run this, and answer differently, so it does no harm to a
-	// transaction that is still healthy: the read may have failed in the client.
-	// PostgreSQL reads '1' as a number here, and SQLite compares text with a number.
-	var dialect string
-	err = db.QueryRow(context.Background(), `SELECT CASE WHEN '1' = 1 THEN 'postgres' ELSE 'sqlite' END`).Scan(&dialect)
-	if err == nil && dialect == "sqlite" {
-		return message + "\n  db is a SQLite connection, but it says it is PostgreSQL: wrap it with " +
-			"flywheel.WrapSQL(conn, flywheel.WithDialect(flywheel.DialectSQLite))"
-	}
-	return message
+	return fmt.Sprintf("can't read %s: %v", what, err) + adviceFor(db, err)
 }
 
 // wantLine shows the wanted args and each option that is set.

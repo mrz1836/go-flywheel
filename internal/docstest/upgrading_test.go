@@ -63,7 +63,7 @@ func upgradedJobState(t *testing.T, db flywheel.Executor, id string) {
 	t.Helper()
 	// snippet:job-state
 	flywheeltest.WaitForJobState(t, db, id, flywheel.StateSucceeded, 10*time.Second)
-	assert.Equal(t, flywheel.StateSucceeded, flywheeltest.JobState(t, db, id))
+	assert.Equal(t, flywheel.StateSucceeded, flywheeltest.StateOf(t, db, id))
 	// end snippet
 }
 

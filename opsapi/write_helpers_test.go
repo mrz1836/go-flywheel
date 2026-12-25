@@ -223,7 +223,7 @@ func (w *world) job(id string) flywheel.JobView {
 // state is id's state, or "" when no job has it.
 func (w *world) state(id string) flywheel.JobState {
 	w.t.Helper()
-	return flywheeltest.JobState(w.t, w.db, id)
+	return flywheeltest.StateOf(w.t, w.db, id)
 }
 
 // audits counts the control history's entries.

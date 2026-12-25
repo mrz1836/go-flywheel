@@ -1,15 +1,15 @@
-// Package flywheeltest provides ready-made test fixtures for code that embeds the
-// flywheel job runtime.
+// Package flywheeltest helps a program that uses flywheel test its jobs, in
+// ordinary Go tests, against a real database.
 //
-// Testing a background-job integration usually means standing up a database with
-// the runtime schema applied, then checking that the code under test enqueued the
-// right job, running a job through its worker, or waiting for one to reach a
-// terminal state. This package packages those steps so a consumer's tests can do
-// them in one line each, against a real SQLite database or an isolated PostgreSQL
-// schema, with no bespoke harness of their own. The guide, docs/guides/testing.md,
-// has complete tests to start from.
+// A test of a job asks one of three questions, and each has its helpers below:
 //
-// # Checking what was enqueued
+//   - Did my code enqueue the right job?
+//   - Does my worker do the right thing with it?
+//   - Does the retry, or the schedule, happen when it should?
+//
+// The guide, docs/guides/testing.md, has complete tests to start from.
+//
+// # Did my code enqueue the right job?
 //
 // Each check reads the jobs table through any flywheel.Executor. Pass a
 // transaction to see what the code under test enqueued in it before it commits,
@@ -23,7 +23,7 @@
 //   - [Enqueued] returns every job of a kind, oldest first, each an [EnqueuedJob]
 //     with its args decoded, to check some of the args, a count, or an order.
 //
-// # Running a job
+// # Does my worker do the right thing with it?
 //
 // [New] returns an [Env], which runs jobs with the flywheel.RunnerConfig the program
 // uses in production: the same middleware, timeouts and retries. They run one at a
@@ -35,8 +35,20 @@
 //   - Both return an [Attempt]: the job and the run as stored, and the result and
 //     the error the worker returned. [Attempt.Require] fails the test unless the job
 //     is in the state given, and says what the attempt did instead.
-//   - [Env.Context] carries the Env's clock, for the code that enqueues.
-//     Config.Start sets the clock. Without it, the clock follows the real time.
+//
+// # Does the retry, or the schedule, happen when it should?
+//
+// An Env has a clock of its own, and time passes only on it. Each of these returns
+// the attempts it made, in order.
+//
+//   - [Env.RunDue] runs what is due now, and fires the schedules of
+//     Config.Scheduler that are.
+//   - [Env.Advance] moves the clock on, stopping at each moment a job or a schedule
+//     is due, to run it then.
+//   - [Env.Drain] runs jobs until none is left, moving the clock to each retry,
+//     snooze and later job.
+//   - [Env.Context] carries the clock, for the code that enqueues, and [Env.Now]
+//     reads it. Config.Start sets it. Without that it follows the real time.
 //
 // # Databases
 //
@@ -67,26 +79,22 @@
 // every PostgreSQL test skipped. [RequirePostgresDSN] does the same for a test
 // that connects to the server itself.
 //
-// # Job states
-//
-//   - [JobState] reads a job's current state as a flywheel.JobState, which is
-//     empty when there is no such job. Compare it with flywheel.StateSucceeded, not
-//     "succeeded": testify's Equal tells the two types apart.
-//   - [WaitForJobState] waits until a job reaches an expected state — built on
-//     flywheel.WaitForJobWithOptions — failing at once when the job ends in a
-//     different terminal state or is not found, or the state asked for is not a
-//     job state, and with the last observed state on timeout.
-//
-// # Helpers
-//
-//   - [SuccessArgs] and [SuccessWorker] are a trivial always-succeeding job type and
-//     worker, handy for exercising a runner end to end.
-//
 // Every database helper registers its own cleanup, so a test never has to close a
-// connection or drop a schema by hand. The fixtures take a [testing.TB], so they
-// work from tests, benchmarks, and subtests alike.
+// connection or drop a schema by hand.
 //
-// See the package examples for the common enqueue-and-wait flow through the public
-// flywheel API. A conformance suite for executor adapters lives in the
-// executortest subpackage.
+// # A real node
+//
+// A test of several jobs at once, or of a program's start and stop, runs a
+// flywheel.Node, and waits for its jobs.
+//
+//   - [WaitForJobState] waits until a job is in a state. It fails at once when the
+//     job ends in another one or is not found, and with the last state it saw when
+//     the time is up.
+//   - [StateOf] reads a job's state now, which is empty when there is no such job.
+//     Compare it with a constant, such as flywheel.StateSucceeded.
+//   - [SuccessArgs] and [SuccessWorker] are a job that always succeeds, to try a
+//     runner with.
+//
+// Every helper takes a [testing.TB], so it works in tests and benchmarks alike. A
+// conformance suite for executor adapters is in the executortest subpackage.
 package flywheeltest

@@ -7,6 +7,13 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// SetMaxSteps sets what one call of e may do, and returns what it was. A thousand
+// attempts take many seconds under the race detector.
+func (e *Env) SetMaxSteps(n int) (was int) {
+	was, e.maxSteps = e.maxSteps, n
+	return was
+}
+
 // TestRoundUp proves a reading of the real time is never before the time it reads.
 // Within one microsecond the difference is too small for a test of an Env to hit,
 // but a job stamped in it would not be due.

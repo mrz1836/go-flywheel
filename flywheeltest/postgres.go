@@ -63,7 +63,10 @@ func NewPostgresIsolatedDSN(t testing.TB) string {
 func newIsolatedSchema(t testing.TB) (string, core.Executor) {
 	t.Helper()
 	ctx := context.Background()
-	dsn := testkit.NewPostgresSchema(t, RequirePostgresDSN(t))
+	dsn, err := testkit.CreatePostgresSchema(t, RequirePostgresDSN(t))
+	if err != nil { // pgx leaves the password out of its errors
+		t.Fatalf("can't create a schema on the PostgreSQL server that %s names: %v", databaseURLEnv, err)
+	}
 	pool, err := pgxpool.New(ctx, dsn)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)

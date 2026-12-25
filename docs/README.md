@@ -50,7 +50,7 @@ What is guaranteed, and what is yours to handle.
 Clone the repository and run one with `go run ./examples/<name>`:
 
 - **[`sqlite-quickstart`](../examples/sqlite-quickstart)**, the smallest: a worker, one enqueue, and a runner and
-  scheduler over a local SQLite file.
+  scheduler over a local SQLite file. It has a test of its job.
 - **[`exec-cron`](../examples/exec-cron)**, a cron replacement: a shell command on an interval, with no job-specific Go.
 - **[`local-tasks`](../examples/local-tasks)**: a shell script, a Python script and a build target run as durable jobs,
   with their output captured.
@@ -77,7 +77,7 @@ To test the jobs of your own program, see [Testing your jobs](guides/testing.md)
 | [Batches and barriers](guides/batches-and-barriers.md) | Following and controlling a fan-out, its continuation, and fairness between batches. Read it when one job spawns many. |
 | [Periodic jobs](guides/periodic-jobs.md) | Declaring schedules, time zones and clock changes, pausing and triggering, overlap, and missed fires. Read it when work runs on a clock. |
 | [Executors and middleware](guides/executors-and-middleware.md) | Splitting work between two kinds of process, and running code around every attempt. Read it when one pool is not enough. |
-| [Testing your jobs](guides/testing.md) | Checking in a test that your code enqueued the right job, running a job through its worker, and the database to test on. Read it when you write the first test of code that enqueues, or of a worker. |
+| [Testing your jobs](guides/testing.md) | Checking in a test that your code enqueued the right job, running a job through its worker, moving time to a retry or a schedule, and the database to test on. Read it when you write the first test of code that enqueues, or of a worker. |
 
 <br>
 

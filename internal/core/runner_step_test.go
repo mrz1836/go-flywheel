@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"runtime"
@@ -35,6 +36,11 @@ func TestStepRunnerJob(t *testing.T) {
 func TestStepRunnerJobRefusals(t *testing.T) {
 	t.Parallel()
 	stepRefusalSuite(t, sqliteOpener)
+}
+
+func TestStepRunnerJobClaimsWhatDequeueClaims(t *testing.T) {
+	t.Parallel()
+	stepClaimMatrix(t, sqliteOpener)
 }
 
 func TestStepRunnerJobConcurrentClaims(t *testing.T) {
@@ -183,6 +189,15 @@ func (e *stepEnv) step(t *testing.T) string {
 	return id
 }
 
+// stepJob is StepRunnerJob, less ran, which is true exactly when there is no error
+// unless the runtime fails after the claim.
+func stepJob(t *testing.T, ctx context.Context, r *Runner, id string) error { //nolint:revive // t leads, as in every helper here
+	t.Helper()
+	ran, err := StepRunnerJob(ctx, r, id)
+	require.Equal(t, err == nil, ran, "%v", err)
+	return err
+}
+
 // claims are the claims the Observer was told of.
 func (e *stepEnv) claims() []ClaimEvent {
 	claims, _, _, _ := e.obs.snapshot()
@@ -326,7 +341,7 @@ func stepRunnerJobSuite(t *testing.T, open dbOpener) {
 		e := newStepEnv(t, open(t))
 		urgent := e.enqueue(t, InsertOpts{Priority: 1})
 		id := e.enqueue(t, InsertOpts{Priority: 200, Queue: "mail"})
-		require.NoError(t, StepRunnerJob(e.ctx(), e.runner, id))
+		require.NoError(t, stepJob(t, e.ctx(), e.runner, id))
 		require.Len(t, e.ran, 1)
 		assert.Equal(t, id, e.ran[0].ID)
 		assert.Equal(t, string(StateSucceeded), jobState(t, e.db, id))
@@ -353,7 +368,7 @@ func stepRunnerJobSuite(t *testing.T, open dbOpener) {
 					Metadata: map[string]any{"tenant": "t1"}, ExecutorClass: "local",
 				}
 				byID := e.enqueueIn(t, -time.Hour, opts)
-				require.NoError(t, StepRunnerJob(ctx, e.runner, byID))
+				require.NoError(t, stepJob(t, ctx, e.runner, byID))
 				byDequeue := e.enqueueIn(t, -time.Hour, opts)
 				id, ran, err := StepRunner(ctx, e.runner)
 				require.NoError(t, err)
@@ -398,7 +413,7 @@ func stepRunnerJobSuite(t *testing.T, open dbOpener) {
 		for _, state := range claimableStates {
 			id := e.enqueue(t, InsertOpts{})
 			stepSetState(t, e.db, id, JobState(state))
-			require.NoError(t, StepRunnerJob(e.ctx(), e.runner, id), state)
+			require.NoError(t, stepJob(t, e.ctx(), e.runner, id), state)
 			assert.Equal(t, string(StateSucceeded), jobState(t, e.db, id), state)
 		}
 	})
@@ -406,7 +421,7 @@ func stepRunnerJobSuite(t *testing.T, open dbOpener) {
 	t.Run("its attempt goes through the wrapped Driver", func(t *testing.T) {
 		t.Parallel()
 		e := newStepEnv(t, open(t))
-		require.NoError(t, StepRunnerJob(e.ctx(), e.runner, e.enqueue(t, InsertOpts{})))
+		require.NoError(t, stepJob(t, e.ctx(), e.runner, e.enqueue(t, InsertOpts{})))
 		assert.Equal(t, []string{"InsertRunStub", "Finalize"}, e.driver.calls)
 	})
 
@@ -442,7 +457,7 @@ func stepRunnerJobSuite(t *testing.T, open dbOpener) {
 					}
 				})
 				id := e.enqueue(t, InsertOpts{})
-				require.NoError(t, StepRunnerJob(e.ctx(), e.runner, id))
+				require.NoError(t, stepJob(t, e.ctx(), e.runner, id))
 				assert.Equal(t, string(StateSucceeded), jobState(t, db, id))
 				assert.Equal(t, tc.onDB, *onDB)
 				assert.Equal(t, tc.onDrvr, *onDriver)
@@ -453,14 +468,14 @@ func stepRunnerJobSuite(t *testing.T, open dbOpener) {
 	t.Run("one claim event", func(t *testing.T) {
 		t.Parallel()
 		e := newStepEnv(t, open(t))
-		require.NoError(t, StepRunnerJob(e.ctx(), e.runner, e.enqueue(t, InsertOpts{})))
+		require.NoError(t, stepJob(t, e.ctx(), e.runner, e.enqueue(t, InsertOpts{})))
 		assert.Equal(t, []ClaimEvent{{ExecutorClass: "local", Queues: []string{"default", "mail"}, Claimed: 1}}, e.claims())
 	})
 
 	t.Run("a job of any class for a runner that claims them all", func(t *testing.T) {
 		t.Parallel()
 		e := newStepEnv(t, open(t), func(cfg *RunnerConfig) { cfg.ClaimAnyClass = true })
-		require.NoError(t, StepRunnerJob(e.ctx(), e.runner, e.enqueue(t, InsertOpts{ExecutorClass: "gpu"})))
+		require.NoError(t, stepJob(t, e.ctx(), e.runner, e.enqueue(t, InsertOpts{ExecutorClass: "gpu"})))
 		require.Len(t, e.ran, 1)
 		assert.Equal(t, "gpu", e.ran[0].ExecutorClass)
 	})
@@ -470,7 +485,9 @@ func stepRunnerJobSuite(t *testing.T, open dbOpener) {
 		e := newStepEnv(t, open(t))
 		id := e.enqueue(t, InsertOpts{})
 		outage := failFinalize(t, e.db)
-		require.ErrorIs(t, StepRunnerJob(e.ctx(), e.runner, id), outage)
+		ran, err := StepRunnerJob(e.ctx(), e.runner, id)
+		require.ErrorIs(t, err, outage)
+		assert.True(t, ran, "the job was claimed")
 		assert.Len(t, e.ran, 1)
 		assert.Equal(t, string(StateRunning), jobState(t, e.db, id), "nothing was recorded")
 	})
@@ -492,7 +509,7 @@ func stepRunnerJobSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, string(left), jobState(t, e.db, id))
 
 		stepSetState(t, e.db, id, StateAvailable)
-		require.ErrorContains(t, StepRunnerJob(e.ctx(), e.runner, id), "decode tags")
+		require.ErrorContains(t, stepJob(t, e.ctx(), e.runner, id), "decode tags")
 		assert.Equal(t, string(StateRunning), jobState(t, e.db, id))
 		assert.Empty(t, e.ran)
 	})
@@ -502,7 +519,7 @@ func stepRunnerJobSuite(t *testing.T, open dbOpener) {
 		e := newStepEnv(t, open(t))
 		e.runner.Stop()
 		id := e.enqueue(t, InsertOpts{})
-		require.NoError(t, StepRunnerJob(e.ctx(), e.runner, id))
+		require.NoError(t, stepJob(t, e.ctx(), e.runner, id))
 		assert.Equal(t, string(StateSucceeded), jobState(t, e.db, id))
 	})
 
@@ -510,7 +527,7 @@ func stepRunnerJobSuite(t *testing.T, open dbOpener) {
 		t.Parallel()
 		e := newStepEnv(t, open(t), func(cfg *RunnerConfig) { cfg.Registry = NewRegistry() })
 		id := e.enqueue(t, InsertOpts{})
-		require.NoError(t, StepRunnerJob(e.ctx(), e.runner, id))
+		require.NoError(t, stepJob(t, e.ctx(), e.runner, id))
 		assert.Equal(t, string(StateScheduled), jobState(t, e.db, id))
 	})
 
@@ -520,12 +537,12 @@ func stepRunnerJobSuite(t *testing.T, open dbOpener) {
 		assert.Empty(t, e.step(t), "the paused set is read, and nothing is paused")
 		id := e.enqueue(t, InsertOpts{Queue: "mail"})
 		require.NoError(t, PauseQueue(e.ctx(), e.db, "mail"))
-		require.Error(t, StepRunnerJob(e.ctx(), e.runner, id))
+		require.Error(t, stepJob(t, e.ctx(), e.runner, id))
 		require.NoError(t, PauseQueue(e.ctx(), e.db, "default"))
-		require.EqualError(t, StepRunnerJob(e.ctx(), e.runner, id),
+		require.EqualError(t, stepJob(t, e.ctx(), e.runner, id),
 			"jobs: job "+id+` is on queue "mail", which is paused`, "with every queue paused")
 		require.NoError(t, ResumeQueue(e.ctx(), e.db, "mail"))
-		require.NoError(t, StepRunnerJob(e.ctx(), e.runner, id))
+		require.NoError(t, stepJob(t, e.ctx(), e.runner, id))
 		assert.Len(t, e.ran, 1)
 	})
 }
@@ -543,21 +560,27 @@ func stepRefusalSuite(t *testing.T, open dbOpener) {
 		alone, with InsertOpts
 		want        string
 	}{
-		{"succeeded", StateSucceeded, InsertOpts{}, InsertOpts{Queue: "mail", ExecutorClass: "gpu"}, "is succeeded already"},
-		{"cancelled", StateCancelled, InsertOpts{}, InsertOpts{Queue: "mail", ExecutorClass: "gpu"}, "is cancelled already"},
-		{"discarded", StateDiscarded, InsertOpts{}, InsertOpts{Queue: "mail", ExecutorClass: "gpu"}, "is discarded already"},
+		{"succeeded", StateSucceeded, InsertOpts{}, InsertOpts{Queue: "mail", ExecutorClass: "gpu"}, "is already succeeded"},
+		{"cancelled", StateCancelled, InsertOpts{}, InsertOpts{Queue: "mail", ExecutorClass: "gpu"}, "is already cancelled"},
+		{"discarded", StateDiscarded, InsertOpts{}, InsertOpts{Queue: "mail", ExecutorClass: "gpu"}, "is already discarded"},
 		{"running", StateRunning, InsertOpts{}, InsertOpts{Queue: "mail", ExecutorClass: "gpu"}, "is running"},
 		{"paused", StatePaused, InsertOpts{}, InsertOpts{Queue: "mail", ExecutorClass: "gpu"}, "is paused"},
 		{
-			"its queue is paused", StateAvailable, InsertOpts{Queue: "mail"}, InsertOpts{Queue: "mail", ExecutorClass: "gpu"},
+			"its queue is paused", StateAvailable,
+			InsertOpts{Queue: "mail"},
+			InsertOpts{Queue: "mail", ExecutorClass: "gpu"},
 			`is on queue "mail", which is paused`,
 		},
 		{
-			"its queue is not served", StateAvailable, InsertOpts{Queue: "reports"},
-			InsertOpts{Queue: "reports", ExecutorClass: "gpu"}, `is on queue "reports", which this runner doesn't serve`,
+			"its queue is not served", StateAvailable,
+			InsertOpts{Queue: "reports"},
+			InsertOpts{Queue: "reports", ExecutorClass: "gpu"},
+			`is on queue "reports", which this runner doesn't serve: it serves "default", "mail"`,
 		},
 		{
-			"its class", StateAvailable, InsertOpts{ExecutorClass: "gpu"}, InsertOpts{ExecutorClass: "gpu"},
+			"its class", StateAvailable,
+			InsertOpts{ExecutorClass: "gpu"},
+			InsertOpts{ExecutorClass: "gpu"},
 			`needs executor class "gpu"`,
 		},
 	} {
@@ -565,7 +588,8 @@ func stepRefusalSuite(t *testing.T, open dbOpener) {
 			for _, id := range []string{e.enqueueIn(t, -time.Hour, tc.alone), e.enqueueIn(t, time.Hour, tc.with)} {
 				stepSetState(t, e.db, id, tc.state)
 				before := loadJob(t, e.db, id)
-				require.EqualError(t, StepRunnerJob(e.ctx(), e.runner, id), "jobs: job "+id+" "+tc.want)
+				require.EqualError(t, stepJob(t, e.ctx(), e.runner, id), "jobs: job "+id+" "+tc.want)
+				require.EqualError(t, WhyNotClaimed(e.ctx(), e.runner, id), "jobs: job "+id+" "+tc.want)
 				assert.Equal(t, before, loadJob(t, e.db, id), "a refusal changes nothing")
 			}
 		})
@@ -574,14 +598,14 @@ func stepRefusalSuite(t *testing.T, open dbOpener) {
 	t.Run("not due", func(t *testing.T) {
 		id := e.enqueueIn(t, time.Hour, InsertOpts{})
 		before := loadJob(t, e.db, id)
-		require.EqualError(t, StepRunnerJob(e.ctx(), e.runner, id),
+		require.EqualError(t, stepJob(t, e.ctx(), e.runner, id),
 			"jobs: job "+id+" is due in 1h0m0s, at 2026-03-08 15:30:00.123456 UTC")
 		assert.Equal(t, before, loadJob(t, e.db, id), "a refusal changes nothing")
 	})
 
 	t.Run("not found", func(t *testing.T) {
 		id := ids.NewID()
-		err := StepRunnerJob(e.ctx(), e.runner, id)
+		err := stepJob(t, e.ctx(), e.runner, id)
 		require.ErrorIs(t, err, ErrJobNotFound)
 		require.EqualError(t, err, "jobs: claim job "+id+": flywheel: job not found")
 	})
@@ -589,7 +613,8 @@ func stepRefusalSuite(t *testing.T, open dbOpener) {
 	t.Run("deleted", func(t *testing.T) {
 		id := e.enqueue(t, InsertOpts{})
 		softDeleteJob(t, e.db, id)
-		require.ErrorIs(t, StepRunnerJob(e.ctx(), e.runner, id), ErrJobNotFound)
+		require.ErrorIs(t, stepJob(t, e.ctx(), e.runner, id), ErrJobNotFound)
+		require.ErrorIs(t, WhyNotClaimed(e.ctx(), e.runner, id), ErrJobNotFound)
 	})
 
 	// The caller adds its own advice from the times.
@@ -598,11 +623,20 @@ func stepRefusalSuite(t *testing.T, open dbOpener) {
 		id := e.enqueueIn(t, 2*time.Hour, InsertOpts{})
 		e.clk.Advance(time.Minute)
 		var notDue *JobNotDueError
-		require.ErrorAs(t, StepRunnerJob(e.ctx(), e.runner, id), &notDue)
+		require.ErrorAs(t, stepJob(t, e.ctx(), e.runner, id), &notDue)
 		assert.Equal(t, id, notDue.JobID)
 		assert.True(t, created.Add(2*time.Hour).Equal(notDue.ScheduledAt), "scheduled at %v", notDue.ScheduledAt)
 		assert.True(t, created.Equal(notDue.CreatedAt), "created at %v", notDue.CreatedAt)
 		assert.True(t, e.now().Equal(notDue.Now), "now %v", notDue.Now)
+	})
+
+	t.Run("why not, of a job that can be claimed", func(t *testing.T) {
+		id := e.enqueue(t, InsertOpts{})
+		before := loadJob(t, e.db, id)
+		require.NoError(t, WhyNotClaimed(e.ctx(), e.runner, id))
+		assert.Equal(t, before, loadJob(t, e.db, id), "it is only asked about")
+		var notDue *JobNotDueError
+		require.ErrorAs(t, WhyNotClaimed(e.ctx(), e.runner, e.enqueueIn(t, time.Hour, InsertOpts{})), &notDue)
 	})
 
 	t.Run("not due by the database's clock", func(t *testing.T) {
@@ -610,7 +644,7 @@ func stepRefusalSuite(t *testing.T, open dbOpener) {
 		id, err := Insert(context.Background(), NewClient(e.db), stepArgs{}, InsertOpts{ScheduleAt: &at})
 		require.NoError(t, err)
 		var notDue *JobNotDueError
-		require.ErrorAs(t, StepRunnerJob(context.Background(), e.runner, id), &notDue)
+		require.ErrorAs(t, stepJob(t, context.Background(), e.runner, id), &notDue)
 		assert.WithinDuration(t, time.Now(), notDue.Now, time.Minute)
 	})
 
@@ -624,11 +658,61 @@ func stepRefusalSuite(t *testing.T, open dbOpener) {
 			}
 			return nil
 		}})
-		require.EqualError(t, StepRunnerJob(e.ctx(), e.runner, id), stepUnexplained(e.db, id))
+		require.EqualError(t, stepJob(t, e.ctx(), e.runner, id), stepUnexplained(e.db, id))
 	})
 
 	assert.Empty(t, e.ran, "no refused job runs")
 	assert.Empty(t, e.claims(), "nor is one reported as claimed")
+}
+
+// stepClaimMatrix holds the claim by id to Dequeue's: of jobs in every state, on a
+// queue served, paused or not served, for no class, the runner's or another, due or
+// not, and deleted or not, StepRunnerJob claims those that StepRunner does, which
+// asks the Driver, and no other.
+func stepClaimMatrix(t *testing.T, open dbOpener) {
+	t.Helper()
+	for _, claimAny := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ClaimAnyClass %t", claimAny), func(t *testing.T) {
+			t.Parallel()
+			// Each way has a database of its own, with the same jobs.
+			matrix := func() (e *stepEnv, ids []string, names map[string]string) {
+				e, names = newStepEnv(t, open(t), func(cfg *RunnerConfig) { cfg.ClaimAnyClass = claimAny }), map[string]string{}
+				require.NoError(t, PauseQueue(e.ctx(), e.db, "mail"))
+				for _, state := range append(NonTerminalStates(), TerminalStates()...) {
+					for _, queue := range []string{"default", "mail", "reports"} {
+						for _, class := range []ExecutorClass{AnyClass, "local", "gpu"} {
+							for _, wait := range []time.Duration{0, time.Microsecond} {
+								for _, deleted := range []any{nil, e.now()} {
+									id := e.enqueueIn(t, wait, InsertOpts{Queue: queue, ExecutorClass: class})
+									mustExec(t, e.db, `UPDATE jobs SET state = $1, deleted_at = $2 WHERE id = $3`, string(state), deleted, id)
+									ids = append(ids, id)
+									names[id] = fmt.Sprintf("%s on %s for %q, due in %s, deleted %t", state, queue, class, wait, deleted != nil)
+								}
+							}
+						}
+					}
+				}
+				return e, ids, names
+			}
+			var byID, byDequeue []string
+			e, ids, names := matrix()
+			for _, id := range ids {
+				if ran, _ := StepRunnerJob(e.ctx(), e.runner, id); ran {
+					byID = append(byID, names[id])
+				}
+			}
+			e, _, names = matrix()
+			for id := e.step(t); id != ""; id = e.step(t) {
+				byDequeue = append(byDequeue, names[id])
+			}
+			assert.ElementsMatch(t, byDequeue, byID)
+			classes := 2
+			if claimAny {
+				classes = 3
+			}
+			assert.Len(t, byID, len(claimableStates)*classes, "the live jobs due on the served queue")
+		})
+	}
 }
 
 // stepConcurrentClaimsSuite claims one job by id from several Runners at once.
@@ -663,7 +747,8 @@ func stepConcurrentClaimsSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 		go func() {
 			<-start
-			results <- StepRunnerJob(ctx, r, id)
+			_, err := StepRunnerJob(ctx, r, id)
+			results <- err
 		}()
 	}
 	close(start)
@@ -878,7 +963,7 @@ func TestStepRunnerJobRefusesATimeInAnotherZoneSQLite(t *testing.T) {
 	assert.Equal(t, id, e.step(t), "the stored times have been converted")
 	id = e.enqueue(t, InsertOpts{})
 	mustExec(t, e.db, `UPDATE jobs SET scheduled_at = '2026-03-08 23:00:00+09:00' WHERE id = $1`, id)
-	require.EqualError(t, StepRunnerJob(e.ctx(), e.runner, id), stepUnexplained(e.db, id))
+	require.EqualError(t, stepJob(t, e.ctx(), e.runner, id), stepUnexplained(e.db, id))
 }
 
 // TestNextDueKeepsNanosecondsSQLite proves NextDue returns the time SQLite
@@ -956,7 +1041,8 @@ func TestStepsRefuseAnOutdatedSchemaSQLite(t *testing.T) {
 	e := newStepEnv(t, db)
 	_, _, err := StepRunner(e.ctx(), e.runner)
 	require.ErrorIs(t, err, ErrSchemaOutdated)
-	require.ErrorIs(t, StepRunnerJob(e.ctx(), e.runner, "x"), ErrSchemaOutdated)
+	require.ErrorIs(t, stepJob(t, e.ctx(), e.runner, "x"), ErrSchemaOutdated)
+	require.ErrorIs(t, WhyNotClaimed(e.ctx(), e.runner, "x"), ErrSchemaOutdated)
 	_, _, err = NextDue(e.ctx(), e.runner, nil)
 	require.ErrorIs(t, err, ErrSchemaOutdated)
 }
@@ -984,7 +1070,7 @@ func TestStepsConvertStoredTimesFirstSQLite(t *testing.T) {
 		t.Parallel()
 		r, _ := gateRunner(t, newUnconvertedDB(t), quiet)
 		var notDue *JobNotDueError
-		require.ErrorAs(t, StepRunnerJob(ctx, r, "later"), &notDue)
+		require.ErrorAs(t, stepJob(t, ctx, r, "later"), &notDue)
 	})
 
 	t.Run("NextDue", func(t *testing.T) {
@@ -1049,7 +1135,8 @@ func TestStepErrorsNameTheStatementSQLite(t *testing.T) {
 
 // stepAnyJob claims a job that does not exist.
 func stepAnyJob(ctx context.Context, e *stepEnv, _ *Scheduler) error {
-	return StepRunnerJob(ctx, e.runner, "x")
+	_, err := StepRunnerJob(ctx, e.runner, "x")
+	return err
 }
 
 // nextDueErr is NextDue's error.

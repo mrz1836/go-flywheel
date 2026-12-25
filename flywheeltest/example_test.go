@@ -63,46 +63,6 @@ func TestExampleEnqueueAndWait(t *testing.T) {
 	assert.EqualValues(t, 1, worker.Calls.Load(), "the enqueued job ran exactly once")
 }
 
-// emailInvoice is the job approveInvoice enqueues.
-type emailInvoice struct {
-	InvoiceID int `json:"invoice_id"`
-}
-
-// Kind names the work.
-func (emailInvoice) Kind() string { return "email_invoice" }
-
-// approveInvoice stands for the code under test: it enqueues an email in the
-// transaction that approves the invoice.
-func approveInvoice(ctx context.Context, client *flywheel.Client, tx flywheel.Executor, id int) error {
-	_, err := flywheel.Insert(ctx, client, emailInvoice{InvoiceID: id}, flywheel.InsertOpts{Queue: "mail", Exec: tx})
-	return err
-}
-
-// TestExampleRequireEnqueued shows how a consumer checks what its own code
-// enqueued: through the transaction before the commit, when nobody else sees the
-// job, and through the pool after it. No runner is needed.
-func TestExampleRequireEnqueued(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	db := flywheeltest.NewDB(t)
-
-	// Run the code under test in a transaction.
-	tx, err := db.(flywheel.Beginner).Begin(ctx)
-	require.NoError(t, err)
-	defer func() { _ = tx.Rollback(ctx) }()
-	require.NoError(t, approveInvoice(ctx, flywheel.NewClient(db), tx, 42))
-
-	// The transaction sees the job, on the queue it should be on. The pool does not.
-	want := flywheel.InsertOpts{Queue: "mail"}
-	flywheeltest.RequireEnqueued(t, tx, emailInvoice{InvoiceID: 42}, want)
-	flywheeltest.RequireNotEnqueued[emailInvoice](t, db)
-
-	// After the commit, everybody sees it.
-	require.NoError(t, tx.Commit(ctx))
-	job := flywheeltest.RequireEnqueued(t, db, emailInvoice{InvoiceID: 42}, want)
-	assert.Equal(t, 42, job.Args.InvoiceID, "the job comes back with its args decoded")
-}
-
 // mustSQLiteDriver returns a SQLite Driver over db, failing the test when its
 // connection is refused.
 func mustSQLiteDriver(t testing.TB, db flywheel.Executor) flywheel.Driver {

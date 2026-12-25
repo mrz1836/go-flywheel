@@ -2,38 +2,51 @@ package flywheeltest
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/mrz1836/go-foundation/clock"
-
 	core "github.com/mrz1836/go-flywheel/internal/core"
+	"github.com/mrz1836/go-foundation/clock"
 )
 
 // Config is what an Env runs. Only Runner is required.
 type Config struct {
 	// Runner is the config of the runner that runs the jobs. Use the one your
 	// program runs in production, on the test's database, so that a test meets the
-	// same middleware, timeouts and retries.
+	// same middleware, timeouts and retries. A program that runs a Node passes one of
+	// its NodeConfig.Runners. The Observer and the Wakeups that the Node would have
+	// filled in are not there: set them if the test needs them.
+	//
+	// An Env stands in for one runner, and has a clock of its own, so a test of several
+	// runners doesn't use an Env for each. When they share a Registry, copy the config
+	// of one, and set Queues to all the queues the test needs.
 	//
 	// New changes a copy: Concurrency is 1, one more Middleware goes around yours,
 	// to see what the worker returned, and a nil Logger becomes the test's output.
-	// Limiter and Wakeups are not used.
+	//
+	// What else differs from a runner that runs: Limiter is not asked. Nothing waits
+	// on Wakeups, though a follow-up still wakes your other runners through it. A
+	// Driver of your own sees each claim of RunDue, Advance and Drain as a Dequeue of
+	// one job, but not the claim of RunJob and Work, which is by the job's id. What
+	// your program puts on the context it gives Run is not on the worker's: a
+	// middleware can put it there.
 	Runner core.RunnerConfig
 	// Scheduler is the config of the scheduler that owns the schedules, when the
 	// test has any. New writes its Periodics to the database, as the scheduler does
-	// when it starts. A nil Logger becomes the test's output here too.
+	// when it starts, and Env.RunDue and Env.Advance fire them. One that is in the
+	// database already keeps its next fire, which another clock may have set. The
+	// scheduler's other work, such as retention, doesn't run. A nil Logger becomes
+	// the test's output here too.
 	Scheduler *core.SchedulerConfig
-	// Start is the first reading of the Env's clock, cut to the microsecond, which
-	// is what PostgreSQL stores. The clock then stays where it is, so the code under
-	// test must be given Env.Context, or it enqueues jobs that are not due yet.
+	// Start is the first reading of the Env's clock, rounded up to the microsecond,
+	// the smallest step PostgreSQL stores. A cron expression that names no zone is read
+	// in the zone of Start. The clock then moves only when the test moves it, so the
+	// code under test must be given Env.Context, or it enqueues jobs that are not due
+	// yet.
 	//
 	// The zero value starts at the real time and follows it: see Env.
 	Start time.Time
@@ -48,9 +61,13 @@ type Config struct {
 // # The clock
 //
 // An Env has a clock of its own, which every time the runtime reads or stores
-// comes from. It stands still while a job runs. With Config.Start it reads exactly
-// that. Without, it starts at the real time, and RunJob and Work first move it up
-// to the real time, so a job enqueued without Env.Context is due all the same.
+// comes from, but for two: the insert time inside a job's id, which
+// JobQuery.CreatedFrom and CreatedTo filter on, and a captured log line's.
+//
+// It stands still while a job runs, and Advance and Drain move it. With Config.Start
+// it reads exactly that at first. Without, it starts at the real time, and each call
+// that runs jobs first moves it up to the real time if it is behind, so a job enqueued
+// without Env.Context is due all the same.
 //
 // A timeout, the heartbeat and time.Sleep in a worker take real time.
 //
@@ -62,14 +79,18 @@ type Config struct {
 // and its job stays running.
 type Env struct {
 	t         testing.TB
+	cfg       core.RunnerConfig // as the test gave it
 	db        core.Executor
 	client    *core.Client
 	runner    *core.Runner
 	scheduler *core.Scheduler // nil without Config.Scheduler
+	schedules core.Executor   // the database of the scheduler
 
 	ctx     context.Context //nolint:containedctx // the test's, which lasts as long as the Env
 	clock   *clock.SimulatedClock
 	follows bool // whether the clock is moved up to the real time
+
+	maxSteps int // what one call of RunDue, Advance or Drain may do
 }
 
 // New returns an Env that runs jobs with cfg's runner, on a clock of its own.
@@ -85,18 +106,21 @@ func New(t testing.TB, cfg Config) *Env {
 		t.Fatalf("flywheeltest.New: Config.Runner: %v", err)
 	}
 
-	e := &Env{t: t, db: cfg.Runner.DB, client: cfg.Runner.Client, runner: runner, follows: cfg.Start.IsZero()}
+	e := &Env{
+		t: t, cfg: cfg.Runner, db: cfg.Runner.DB, client: cfg.Runner.Client, runner: runner, follows: cfg.Start.IsZero(),
+		maxSteps: defaultMaxSteps,
+	}
 	if e.client == nil {
 		e.client = core.NewClientWithOptions(e.db, core.ClientOpts{Registry: cfg.Runner.Registry})
 	}
-	// Truncate keeps the zone, which a cron expression that names none is read in.
-	e.clock = clock.NewSimulatedClock(cfg.Start.Truncate(time.Microsecond))
+	e.clock = clock.NewSimulatedClock(roundUp(cfg.Start))
 	e.ctx = clock.WithClock(t.Context(), e.clock)
 	e.followRealTime()
 
 	if cfg.Scheduler != nil {
+		e.schedules = cfg.Scheduler.DB
 		if e.scheduler, err = newScheduler(e.ctx, *cfg.Scheduler, logger); err != nil {
-			t.Fatalf("flywheeltest.New: Config.Scheduler: %v", err)
+			t.Fatalf("flywheeltest.New: Config.Scheduler: %v%s", err, e.adviceFor(err))
 		}
 	}
 	return e
@@ -104,12 +128,19 @@ func New(t testing.TB, cfg Config) *Env {
 
 // newRunner builds the runner of an Env from the host's config.
 func newRunner(cfg core.RunnerConfig, logger *slog.Logger) (*core.Runner, error) {
-	// NewRunner names a nil entry by its place, which is one later once the Env's
-	// own is in front.
-	if i := slices.IndexFunc(cfg.Middleware, func(mw core.Middleware) bool { return mw == nil }); i >= 0 {
-		return nil, fmt.Errorf("jobs: runner config: Middleware[%d] is nil", i)
+	// The Env's own goes around the first one, in its place, so that NewRunner's
+	// errors name each by the place it has in the host's config.
+	cfg.Middleware = slices.Clone(cfg.Middleware)
+	if len(cfg.Middleware) == 0 {
+		cfg.Middleware = []core.Middleware{captureReturn}
+	} else if outermost := cfg.Middleware[0]; outermost != nil {
+		cfg.Middleware[0] = func(next core.AttemptFunc) core.AttemptFunc {
+			if around := outermost(next); around != nil {
+				return captureReturn(around)
+			}
+			return nil
+		}
 	}
-	cfg.Middleware = slices.Concat([]core.Middleware{captureReturn}, cfg.Middleware)
 	cfg.Concurrency = 1
 	if cfg.Logger == nil {
 		cfg.Logger = logger
@@ -150,8 +181,12 @@ func (e *Env) RunJob(id string) Attempt {
 	e.t.Helper()
 	e.followRealTime()
 	var got returned
-	if err := core.StepRunnerJob(context.WithValue(e.ctx, returnedKey{}, &got), e.runner, id); err != nil {
-		e.t.Fatal(notRunMessage(id, err, got))
+	ran, err := core.StepRunnerJob(context.WithValue(e.ctx, returnedKey{}, &got), e.runner, id)
+	switch {
+	case err != nil && ran:
+		e.t.Fatal(e.notRecordedMessage(id, err, got))
+	case err != nil:
+		e.t.Fatal(e.notClaimedMessage(err))
 	}
 	return e.readAttempt(id, got)
 }
@@ -163,18 +198,19 @@ func (e *Env) RunJob(id string) Attempt {
 // Defaults apply. An insert that fails, one that meets a unique key included,
 // fails the test.
 //
-// opts.Exec must be nil, since a runner can't see a job before its transaction
-// commits. To run such a job, commit, and pass its id to RunJob.
+// opts.Exec must be nil. A runner can't see a job before its transaction commits, so
+// to run one of a transaction of your own, commit it, and pass the job's id to
+// RunJob.
 func Work[A core.Args](e *Env, args A, opts core.InsertOpts) Attempt {
 	e.t.Helper()
 	if opts.Exec != nil {
-		e.t.Fatal("Work can't enqueue on InsertOpts.Exec: a runner sees no job before its transaction commits\n" +
-			"  enqueue the job yourself, commit, and pass its id to RunJob")
+		e.t.Fatal("leave InsertOpts.Exec nil: Work enqueues on the runner's database\n" +
+			"  to run a job of a transaction of your own, commit it, and pass the job's id to RunJob")
 	}
 	e.followRealTime()
 	id, err := core.Insert(e.ctx, e.client, args, opts)
 	if err != nil {
-		e.t.Fatal(notEnqueuedMessage(err))
+		e.t.Fatal(e.notEnqueuedMessage(err))
 	}
 	return e.RunJob(id)
 }
@@ -190,7 +226,7 @@ func (e *Env) followRealTime() {
 	now := time.Now()
 	stamped, err := core.DatabaseNow(e.t.Context(), e.db) // without the Env's clock, which it would read instead
 	if err != nil {
-		e.t.Fatalf("can't read the database's time: %v%s", err, hintFor(err))
+		e.t.Fatalf("can't read the database's time: %v%s", err, e.adviceFor(err))
 	}
 	if stamped.After(now) {
 		now = stamped
@@ -200,69 +236,15 @@ func (e *Env) followRealTime() {
 	}
 }
 
-// roundUp returns at in whole microseconds, the next one when it is between two.
-// PostgreSQL stores no more, and a clock cut down to one would read a time before
-// that of a job SQLite stamped a moment ago.
+// roundUp returns at in whole microseconds, the next one when it is between two, in
+// at's zone. PostgreSQL stores no more, and a clock cut down to one would read a time
+// before that of a job SQLite stamped a moment ago.
 func roundUp(at time.Time) time.Time {
 	whole := at.Truncate(time.Microsecond)
 	if whole.Before(at) {
 		whole = whole.Add(time.Microsecond)
 	}
 	return whole
-}
-
-// notEnqueuedMessage says why Work could not enqueue its job.
-func notEnqueuedMessage(err error) string {
-	message := "can't enqueue the job: " + err.Error()
-	if held, ok := errors.AsType[*core.AlreadyEnqueuedError](err); ok && held.ExistingID != "" {
-		return message + fmt.Sprintf(": job %s has the unique key %q", held.ExistingID, held.Key) +
-			"\n  to test what your code does then, enqueue the job with flywheel.Insert, which returns this error"
-	}
-	return message + hintFor(err)
-}
-
-// notRunMessage says why RunJob has no attempt to return: the job can't be
-// claimed, or the runtime failed on the way.
-func notRunMessage(id string, err error, got returned) string {
-	if notDue, ok := errors.AsType[*core.JobNotDueError](err); ok {
-		return err.Error() + "\n  " + notDueHint(notDue)
-	}
-	if errors.Is(err, core.ErrJobNotFound) {
-		return err.Error() + "\n  if it was enqueued in a transaction, commit first: a runner sees only what is committed"
-	}
-	// Every other answer about the job itself starts by naming it.
-	if strings.HasPrefix(err.Error(), "jobs: job "+id+" ") {
-		return err.Error()
-	}
-	message := fmt.Sprintf("the runtime failed, so no attempt of job %s was recorded: %v", id, err)
-	switch {
-	case !got.done:
-		return message + hintFor(err)
-	case got.err != nil:
-		return message + "\n  its worker had run, and returned the error: " + indent(got.err.Error())
-	}
-	return message + "\n  its worker had run, and returned no error"
-}
-
-// notDueHint says what time it is for a job that is not due.
-func notDueHint(e *core.JobNotDueError) string {
-	if e.CreatedAt.After(e.Now) {
-		return fmt.Sprintf("it was enqueued by another clock, at %s, after the Env's %s: "+
-			"pass env.Context() to the code that enqueues it", showTime(e.CreatedAt), showTime(e.Now))
-	}
-	return "the Env's clock reads " + showTime(e.Now)
-}
-
-// hintFor says what to do about an error of the runtime, on a line of its own, in
-// the two cases where a test causes it.
-func hintFor(err error) string {
-	switch {
-	case errors.Is(err, context.Canceled):
-		return "\n  the test's context has ended: an Env can't be used in t.Cleanup"
-	case strings.Contains(err.Error(), "database is locked"):
-		return "\n  a transaction that is still open holds the SQLite database: commit it first, or roll it back"
-	}
-	return ""
 }
 
 // testLogger returns a logger whose lines go to t's output, which go test shows

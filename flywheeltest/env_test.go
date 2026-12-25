@@ -80,17 +80,6 @@ func exec(t *testing.T, db flywheel.Executor, query string, args ...any) {
 	require.EqualValues(t, 1, n)
 }
 
-// failsIn runs fn, which must fail its test, and returns the message. The failure
-// is reported in file, the test's own.
-func failsIn(t *testing.T, file string, fn func(tb testing.TB)) string {
-	t.Helper()
-	rec := runRecorded(t, fn)
-	failed, message := rec.result()
-	require.True(t, failed, "it must fail the test")
-	assert.Equal(t, file, rec.file, "every function between the test and the failure calls t.Helper")
-	return message
-}
-
 // TestWorkRunsTheWholePath proves an attempt goes the way it does under a running
 // runner: the args are decoded, the middleware wraps the worker in its order, the
 // observer hears of it, the timeout and the panic recovery hold, CompleteTx works,
@@ -192,10 +181,11 @@ func workRunsTheWholePath(t *testing.T, db flywheel.Executor) {
 	}
 
 	t.Run("a panic", func(t *testing.T) {
-		env := newEnv(t, db, func(context.Context, *flywheel.Job[sendReceipt]) (flywheel.Result, error) { panic("no template") })
+		env := newEnv(t, db, func(context.Context, *flywheel.Job[sendReceipt]) (flywheel.Result, error) { panic(unwell) })
 		got := flywheeltest.Work(env, sendReceipt{}, flywheel.InsertOpts{})
 		got.Require(t, flywheel.StateRetryable)
-		require.EqualError(t, got.Err, "jobs: worker panicked: no template")
+		require.EqualError(t, got.Err, "jobs: worker panicked: connection refused")
+		require.NotErrorIs(t, got.Err, unwell, "the runtime wraps no panic value, as Err's doc says")
 		assert.Contains(t, got.Run.ErrorStack, "env_test.go")
 	})
 
@@ -242,7 +232,7 @@ func workRunsTheWholePath(t *testing.T, db flywheel.Executor) {
 		got := flywheeltest.Work(newEnv(t, db, succeed), resizeImage{Path: "b.png"}, flywheel.InsertOpts{})
 		got.Require(t, flywheel.StateScheduled)
 		assert.Empty(t, got.Result)
-		require.EqualError(t, got.Err, "jobs: unknown job kind")
+		require.ErrorIs(t, got.Err, flywheel.ErrUnknownKind)
 		assert.Equal(t, "snooze", got.Run.Outcome)
 	})
 
@@ -259,17 +249,7 @@ func workRunsTheWholePath(t *testing.T, db flywheel.Executor) {
 
 	t.Run("a completion in the worker's own transaction", func(t *testing.T) {
 		late := errors.New("close: broken pipe")
-		got := flywheeltest.Work(newEnv(t, db, func(ctx context.Context, job *flywheel.Job[sendReceipt]) (flywheel.Result, error) {
-			tx, err := db.(flywheel.Beginner).Begin(ctx)
-			if err != nil {
-				return flywheel.Result{}, err
-			}
-			defer func() { _ = tx.Rollback(ctx) }()
-			if err := flywheel.CompleteTx(ctx, tx, job, flywheel.Result{Output: "stored"}); err != nil {
-				return flywheel.Result{}, err
-			}
-			return flywheel.Result{}, errors.Join(tx.Commit(ctx), late)
-		}), sendReceipt{}, flywheel.InsertOpts{})
+		got := flywheeltest.Work(newEnv(t, db, completeAndCommit(db, late)), sendReceipt{}, flywheel.InsertOpts{})
 		got.Require(t, flywheel.StateSucceeded)
 		require.ErrorIs(t, got.Err, late)
 		assert.JSONEq(t, `"stored"`, string(got.Run.Output))
@@ -331,6 +311,7 @@ func (archiveWorker) Kind() string { return "archive" }
 func (archiveWorker) Defaults() flywheel.InsertOpts {
 	return flywheel.InsertOpts{Queue: "slow", MaxAttempts: 3}
 }
+
 func (archiveWorker) Work(context.Context, *flywheel.Job[archive]) (flywheel.Result, error) {
 	return flywheel.Result{}, nil
 }
@@ -344,7 +325,7 @@ func TestWorkSaysWhyItCannotEnqueue(t *testing.T) {
 	holder := enqueueAt(t, db, testStart(), unique)
 	work := func(opts flywheel.InsertOpts) string {
 		t.Helper()
-		return failsIn(t, "env_test.go", func(tb testing.TB) {
+		return failure(t, func(tb testing.TB) {
 			flywheeltest.Work(newEnv(tb, db, succeed), sendReceipt{OrderID: 42}, opts)
 		})
 	}
@@ -356,11 +337,13 @@ func TestWorkSaysWhyItCannotEnqueue(t *testing.T) {
 	assert.Equal(t, "can't enqueue the job: jobs: insert: flywheel: tags holds an empty tag", work(flywheel.InsertOpts{Tags: []string{""}}))
 
 	tx := begin(t, db)
-	assert.Equal(t, lines(
-		"Work can't enqueue on InsertOpts.Exec: a runner sees no job before its transaction commits",
-		"  enqueue the job yourself, commit, and pass its id to RunJob",
-	), work(flywheel.InsertOpts{Exec: tx}))
+	refused := lines(
+		"leave InsertOpts.Exec nil: Work enqueues on the runner's database",
+		"  to run a job of a transaction of your own, commit it, and pass the job's id to RunJob",
+	)
+	assert.Equal(t, refused, work(flywheel.InsertOpts{Exec: tx}))
 	require.NoError(t, tx.Rollback(t.Context()))
+	assert.Equal(t, refused, work(flywheel.InsertOpts{Exec: db}), "a pool is no transaction")
 	assert.Len(t, flywheeltest.Enqueued[sendReceipt](t, db), 1, "no refused job was written")
 }
 
@@ -382,7 +365,7 @@ func runJobRunsOnlyThatJob(t *testing.T, db flywheel.Executor) {
 	id := enqueueAt(t, db, testStart(), flywheel.InsertOpts{Priority: 200})
 	env.RunJob(id).Require(t, flywheel.StateSucceeded)
 	assert.Equal(t, []string{id}, ran)
-	assert.Equal(t, flywheel.StateAvailable, flywheeltest.JobState(t, db, urgent))
+	assert.Equal(t, flywheel.StateAvailable, flywheeltest.StateOf(t, db, urgent))
 }
 
 // TestRunJobKeepsEachAttemptApart proves an attempt is reported with its own
@@ -436,10 +419,9 @@ func TestRunJobSaysWhyNot(t *testing.T) {
 		tx := begin(t, db)
 		id := insert(t, tx, sendReceipt{}, flywheel.InsertOpts{})
 		assert.Equal(t, lines(
-			"the runtime failed, so no attempt of job "+id+" was recorded: jobs: claim job "+id+
-				": database is locked (5) (SQLITE_BUSY)",
-			"  a transaction that is still open holds the SQLite database: commit it first, or roll it back",
-		), refusal(t, db, id))
+			"jobs: claim job "+id+": database is locked (5) (SQLITE_BUSY)",
+			openTransactionHint,
+		), failure(t, runJob(db, id)))
 	})
 }
 
@@ -454,21 +436,23 @@ func runJobSaysWhyNot(t *testing.T, db flywheel.Executor) {
 		state flywheel.JobState
 		want  string
 	}{
-		{"finished", flywheel.InsertOpts{}, flywheel.StateSucceeded, "is succeeded already"},
-		{"cancelled", flywheel.InsertOpts{}, flywheel.StateCancelled, "is cancelled already"},
+		{"finished", flywheel.InsertOpts{}, flywheel.StateSucceeded, "is already succeeded"},
+		{"cancelled", flywheel.InsertOpts{}, flywheel.StateCancelled, "is already cancelled"},
 		{"paused", flywheel.InsertOpts{}, flywheel.StatePaused, "is paused"},
 		{"running", flywheel.InsertOpts{}, flywheel.StateRunning, "is running"},
 		{"on a paused queue", flywheel.InsertOpts{Queue: "mail"}, flywheel.StateAvailable, `is on queue "mail", which is paused`},
 		{
-			"on another queue", flywheel.InsertOpts{Queue: "reports"}, flywheel.StateAvailable,
-			`is on queue "reports", which this runner doesn't serve`,
+			"on another queue",
+			flywheel.InsertOpts{Queue: "reports"},
+			flywheel.StateAvailable,
+			`is on queue "reports", which this runner doesn't serve: it serves "default", "mail"`,
 		},
 		{"of another class", flywheel.InsertOpts{ExecutorClass: "gpu"}, flywheel.StateAvailable, `needs executor class "gpu"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id := enqueueAt(t, db, start, tc.opts)
 			exec(t, db, `UPDATE jobs SET state = $1 WHERE id = $2`, string(tc.state), id)
-			assert.Equal(t, "jobs: job "+id+" "+tc.want, refusal(t, db, id))
+			assert.Equal(t, "jobs: job "+id+" "+tc.want, failure(t, runJob(db, id)))
 		})
 	}
 
@@ -477,8 +461,8 @@ func runJobSaysWhyNot(t *testing.T, db flywheel.Executor) {
 		id := enqueueAt(t, db, start, flywheel.InsertOpts{ScheduleAt: &later})
 		assert.Equal(t, lines(
 			"jobs: job "+id+" is due in 2h0m0s, at 2026-03-02 11:00:00 UTC",
-			"  the Env's clock reads 2026-03-02 09:00:00 UTC",
-		), refusal(t, db, id))
+			"  the Env's clock reads 2026-03-02 09:00:00 UTC: env.Advance moves it, and runs the job when it is due",
+		), failure(t, runJob(db, id)))
 	})
 
 	t.Run("enqueued by another clock", func(t *testing.T) {
@@ -486,16 +470,16 @@ func runJobSaysWhyNot(t *testing.T, db flywheel.Executor) {
 		assert.Equal(t, lines(
 			"jobs: job "+id+" is due in 24h0m0s, at 2026-03-03 09:00:00 UTC",
 			"  it was enqueued by another clock, at 2026-03-03 09:00:00 UTC, after the Env's 2026-03-02 09:00:00 UTC: "+
-				"pass env.Context() to the code that enqueues it",
-		), refusal(t, db, id))
+				"pass env.Context() to the code that enqueues it, or use one Env if another Env did",
+		), failure(t, runJob(db, id)))
 	})
 
 	t.Run("not there", func(t *testing.T) {
 		const id = "01a2af00-1e65-72d6-b89e-78509a61edc4"
 		assert.Equal(t, lines(
 			"jobs: claim job "+id+": flywheel: job not found",
-			"  if it was enqueued in a transaction, commit first: a runner sees only what is committed",
-		), refusal(t, db, id))
+			"  it was deleted, or enqueued on another database, or in a transaction that is not committed yet",
+		), failure(t, runJob(db, id)))
 	})
 
 	runs, err := flywheel.CountRuns(ctx, db)
@@ -503,11 +487,9 @@ func runJobSaysWhyNot(t *testing.T, db flywheel.Executor) {
 	assert.Zero(t, runs, "no refused job ran")
 }
 
-// refusal runs the job in an Env of its own, which must fail the test, and returns
-// the message.
-func refusal(t *testing.T, db flywheel.Executor, id string) string {
-	t.Helper()
-	return failsIn(t, "env_test.go", func(tb testing.TB) { newEnv(tb, db, succeed).RunJob(id) })
+// runJob returns a test that runs the job in an Env of its own.
+func runJob(db flywheel.Executor, id string) func(testing.TB) {
+	return func(tb testing.TB) { newEnv(tb, db, succeed).RunJob(id) }
 }
 
 // TestRunJobReportsAFailedRuntime proves that an attempt the runtime could not
@@ -528,13 +510,13 @@ func runJobReportsAFailedRuntime(t *testing.T, inner flywheel.Executor) {
 		{"before the worker", "INSERT INTO job_runs", succeed, []string{"jobs: insert run stub: connection reset"}},
 		{"after the worker succeeded", "SELECT started_at", succeed, []string{
 			"jobs: finalize: jobs: load run stub: connection reset",
-			"  its worker had run, and returned no error",
+			"  the attempt had ended, with no error",
 		}},
 		{"after the worker failed", "SELECT started_at", func(context.Context, *flywheel.Job[sendReceipt]) (flywheel.Result, error) {
 			return flywheel.Result{}, errors.New("mailbox full")
 		}, []string{
 			"jobs: finalize: jobs: load run stub: connection reset",
-			"  its worker had run, and returned the error: mailbox full",
+			"  the attempt had ended, with the error: mailbox full",
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -546,11 +528,130 @@ func runJobReportsAFailedRuntime(t *testing.T, inner flywheel.Executor) {
 				}
 				return nil
 			}})
-			message := failsIn(t, "env_test.go", func(tb testing.TB) { newEnv(tb, db, tc.work).RunJob(id) })
+			message := failure(t, func(tb testing.TB) { newEnv(tb, db, tc.work).RunJob(id) })
 			assert.Equal(t, "the runtime failed, so no attempt of job "+id+" was recorded: "+lines(tc.want...), message)
-			assert.Equal(t, flywheel.StateRunning, flywheeltest.JobState(t, db, id))
+			assert.Equal(t, flywheel.StateRunning, flywheeltest.StateOf(t, db, id))
 		})
 	}
+}
+
+// TestADatabaseWithoutTables proves each helper that meets a database nobody migrated
+// says so, whatever statement found out.
+func TestADatabaseWithoutTables(t *testing.T) {
+	t.Parallel()
+	aDatabaseWithoutTables(t, flywheeltest.NewBareSQLite(t))
+}
+
+func aDatabaseWithoutTables(t *testing.T, db flywheel.Executor) {
+	t.Helper()
+	const id = "01a2af00-1e65-72d6-b89e-78509a61edc4"
+	for name, call := range map[string]func(tb testing.TB){
+		"RequireEnqueued": func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, sendReceipt{}, flywheel.InsertOpts{}) },
+		"StateOf":         func(tb testing.TB) { flywheeltest.StateOf(tb, db, id) },
+		"WaitForJobState": func(tb testing.TB) {
+			flywheeltest.WaitForJobState(tb, db, id, flywheel.StateSucceeded, time.Second)
+		},
+		"Work":   func(tb testing.TB) { flywheeltest.Work(newEnv(tb, db, succeed), sendReceipt{}, flywheel.InsertOpts{}) },
+		"RunJob": func(tb testing.TB) { newEnv(tb, db, succeed).RunJob(id) },
+		"RunDue": func(tb testing.TB) { newEnv(tb, db, succeed).RunDue() },
+		"New with a scheduler": func(tb testing.TB) {
+			newTimeEnv(tb, db, testStart(), succeed, receipts("daily", cronOf("0 9 * * *")))
+		},
+	} {
+		message := failure(t, call)
+		assert.Equal(t, 1, strings.Count(message, noTables), "%s: %s", name, message)
+		assert.True(t, strings.HasSuffix(message, noTables), "%s: %s", name, message)
+	}
+
+	// One that has the runtime's tables, and lacks another, is no such case.
+	migrated := flywheeltest.NewDB(t)
+	_, err := migrated.Exec(t.Context(), `DROP TABLE job_periodics`)
+	require.NoError(t, err)
+	assert.NotContains(t, failure(t, func(tb testing.TB) {
+		newTimeEnv(tb, migrated, testStart(), succeed, receipts("daily", cronOf("0 9 * * *")))
+	}), "none of the runtime's tables")
+}
+
+// notADialect hides what a database says it is, as an executor of the host's own may.
+type notADialect struct{ flywheel.Executor }
+
+func (n notADialect) Begin(ctx context.Context) (flywheel.TxExecutor, error) {
+	return n.Executor.(flywheel.Beginner).Begin(ctx)
+}
+
+// TestEveryFailureGetsItsAdvice proves the advice doesn't depend on which call met
+// the error, nor on whether it was the runner's database or the scheduler's.
+func TestEveryFailureGetsItsAdvice(t *testing.T) {
+	t.Parallel()
+	daily := receipts("daily", cronOf("0 10 * * *"))
+
+	t.Run("New beside an open transaction", func(t *testing.T) {
+		t.Parallel()
+		db := openWithTimeout(t, 20*time.Millisecond)
+		begin(t, db)
+		message := failure(t, func(tb testing.TB) { newTimeEnv(tb, db, testStart(), succeed, daily) })
+		assert.True(t, strings.HasPrefix(message, "flywheeltest.New: Config.Scheduler: "), message)
+		assert.True(t, strings.HasSuffix(message, "database is locked (5) (SQLITE_BUSY)\n"+openTransactionHint), message)
+	})
+
+	t.Run("a database that says it is another", func(t *testing.T) {
+		t.Parallel()
+		db := notADialect{flywheeltest.NewDB(t)}
+		const advice = "\n  db is a SQLite connection, but it says it is PostgreSQL: wrap it with " +
+			"flywheel.WrapSQL(conn, flywheel.WithDialect(flywheel.DialectSQLite))"
+		for name, call := range map[string]func(tb testing.TB){
+			"Work":   func(tb testing.TB) { flywheeltest.Work(newEnv(tb, db, succeed), sendReceipt{}, flywheel.InsertOpts{}) },
+			"RunDue": func(tb testing.TB) { newEnv(tb, db, succeed).RunDue() },
+		} {
+			message := failure(t, call)
+			assert.True(t, strings.HasSuffix(message, advice), "%s: %s", name, message)
+		}
+	})
+
+	t.Run("the scheduler's database", func(t *testing.T) {
+		t.Parallel()
+		jobs, schedules := flywheeltest.NewDB(t), flywheeltest.NewDB(t)
+		message := failure(t, func(tb testing.TB) {
+			env := flywheeltest.New(tb, flywheeltest.Config{
+				Runner: runnerConfig(jobs, succeed), Start: testStart(),
+				Scheduler: &flywheel.SchedulerConfig{
+					DB: schedules, Client: flywheel.NewClient(jobs), Periodics: []flywheel.PeriodicSpec{daily},
+				},
+			})
+			for _, table := range []string{"job_periodics", "jobs"} {
+				_, err := schedules.Exec(t.Context(), "DROP TABLE "+table)
+				require.NoError(t, err)
+			}
+			env.Advance(time.Hour)
+		})
+		assert.Contains(t, message, "can't read the schedules: ")
+		assert.True(t, strings.HasSuffix(message, noTables), message)
+	})
+}
+
+// noTables ends the message of a call on a database that nobody migrated.
+const noTables = "\n  it has none of the runtime's tables: run flywheel.Migrate, or open it with flywheeltest.NewDB"
+
+// openTransactionHint ends the message of a call that met a SQLite database held by
+// a transaction.
+const openTransactionHint = "  a transaction that is still open, of the test or of a worker, holds the SQLite database: commit it, or roll it back"
+
+// TestAWorkerThatLeavesItsTransactionOpen pins the message when a worker completes
+// its job in a transaction and forgets to commit: the runtime can't record the
+// attempt beside it.
+func TestAWorkerThatLeavesItsTransactionOpen(t *testing.T) {
+	t.Parallel()
+	db := openWithTimeout(t, 20*time.Millisecond)
+	id := enqueueAt(t, db, testStart(), flywheel.InsertOpts{})
+	assert.Equal(t, lines(
+		"the runtime failed, so no attempt of job "+id+" was recorded: jobs: finalize: database is locked (5) (SQLITE_BUSY)",
+		"  the attempt had ended, with no error",
+		openTransactionHint,
+	), failure(t, func(tb testing.TB) {
+		newEnv(tb, db, func(ctx context.Context, job *flywheel.Job[sendReceipt]) (flywheel.Result, error) {
+			return flywheel.Result{}, flywheel.CompleteTx(ctx, begin(t, db), job, flywheel.Result{})
+		}).RunJob(id)
+	}))
 }
 
 // openWithTimeout opens a SQLite database whose connections wait this long for a
@@ -566,9 +667,9 @@ func openWithTimeout(t *testing.T, wait time.Duration) flywheel.Executor {
 	return ex
 }
 
-// TestStartIsTheClocksFirstReading proves a clock with a Start reads that, to the
-// microsecond and in its zone, and stays there: every time the runtime stores is
-// the test's.
+// TestStartIsTheClocksFirstReading proves a clock with a Start reads that, rounded up
+// to the microsecond and in its zone, and stays there: a job scheduled for Start is
+// due, and every time the runtime stores is the test's.
 func TestStartIsTheClocksFirstReading(t *testing.T) {
 	t.Parallel()
 	startIsTheClocksFirstReading(t, flywheeltest.NewDB(t))
@@ -579,13 +680,15 @@ func startIsTheClocksFirstReading(t *testing.T, db flywheel.Executor) {
 	zone := time.FixedZone("CET", 3600)
 	start := time.Date(2026, 3, 2, 8, 0, 0, 123_456_789, zone)
 	env := flywheeltest.New(t, flywheeltest.Config{Runner: runnerConfig(db, succeed), Start: start})
-	want := time.Date(2026, 3, 2, 8, 0, 0, 123_456_000, zone)
-	require.Equal(t, want, env.Now(), "cut to the microsecond, in its zone")
+	want := time.Date(2026, 3, 2, 8, 0, 0, 123_457_000, zone)
+	require.Equal(t, want, env.Now(), "the next whole microsecond, in its zone")
 	assert.Equal(t, want, clock.ClockFrom(env.Context()).Now(env.Context()))
 
-	id, err := flywheel.Insert(env.Context(), flywheel.NewClient(db), sendReceipt{}, flywheel.InsertOpts{})
+	id, err := flywheel.Insert(env.Context(), flywheel.NewClient(db), sendReceipt{}, flywheel.InsertOpts{ScheduleAt: &start})
 	require.NoError(t, err)
-	got := env.RunJob(id)
+	env.RunJob(id).Require(t, flywheel.StateSucceeded)
+
+	got := flywheeltest.Work(env, sendReceipt{}, flywheel.InsertOpts{})
 	assert.Equal(t, want, env.Now(), "running a job takes no time")
 	require.NotNil(t, got.Job.FinalizedAt)
 	require.NotNil(t, got.Run.FinishedAt)
@@ -620,7 +723,20 @@ func zeroStartRunsJobsEnqueuedWithoutTheContext(t *testing.T, db flywheel.Execut
 		got.Require(t, flywheel.StateSucceeded)
 		assert.Equal(t, env.Now(), env.Now().Truncate(time.Microsecond), "in whole microseconds")
 		assert.True(t, env.Now().Equal(*got.Run.FinishedAt), "Now is the time the job ran at")
+
+		insert(t, db, sendReceipt{}, flywheel.InsertOpts{})
+		assert.Len(t, env.RunDue(), 1)
+		insert(t, db, sendReceipt{}, flywheel.InsertOpts{})
+		assert.Len(t, env.Advance(0), 1)
 	}
+
+	// The clock is ahead of the real time now, and stays so: what is enqueued
+	// without the context is in its past.
+	env.Advance(time.Hour)
+	ahead := env.Now()
+	insert(t, db, sendReceipt{}, flywheel.InsertOpts{})
+	assert.Len(t, env.RunDue(), 1)
+	assert.Equal(t, ahead, env.Now())
 }
 
 // TestNewSaysWhatIsWrong pins what New reports about a config it can't use.
@@ -644,6 +760,19 @@ func TestNewSaysWhatIsWrong(t *testing.T) {
 			}, "Config.Runner: jobs: runner config: Middleware[1] is nil",
 		},
 		{
+			"a middleware that gives no function", func(cfg *flywheeltest.Config) {
+				cfg.Runner.Middleware = []flywheel.Middleware{
+					func(next flywheel.AttemptFunc) flywheel.AttemptFunc { return next },
+					func(flywheel.AttemptFunc) flywheel.AttemptFunc { return nil },
+				}
+			}, "Config.Runner: jobs: runner config: Middleware[1] returned a nil AttemptFunc",
+		},
+		{
+			"a first middleware that gives none", func(cfg *flywheeltest.Config) {
+				cfg.Runner.Middleware = []flywheel.Middleware{func(flywheel.AttemptFunc) flywheel.AttemptFunc { return nil }}
+			}, "Config.Runner: jobs: runner config: Middleware[0] returned a nil AttemptFunc",
+		},
+		{
 			"a scheduler without a client", func(cfg *flywheeltest.Config) { cfg.Scheduler = &flywheel.SchedulerConfig{DB: db} },
 			"Config.Scheduler: jobs: scheduler config requires Client",
 		},
@@ -660,7 +789,7 @@ func TestNewSaysWhatIsWrong(t *testing.T) {
 			cfg := flywheeltest.Config{Runner: good}
 			tc.change(&cfg)
 			assert.Equal(t, "flywheeltest.New: "+tc.want,
-				failsIn(t, "env_test.go", func(tb testing.TB) { flywheeltest.New(tb, cfg) }))
+				failure(t, func(tb testing.TB) { flywheeltest.New(tb, cfg) }))
 		})
 	}
 }
@@ -796,8 +925,8 @@ func workerThatEndsTheTest(t *testing.T, db flywheel.Executor) {
 	assert.Equal(t, "the receipt has no total", message)
 	time.Sleep(3 * heartbeat) // one that still ran would renew the lease in this time
 	assert.Equal(t, stopped, renewals.Load(), "the heartbeat has stopped")
-	assert.Equal(t, flywheel.StateRunning, flywheeltest.JobState(t, db, id))
-	assert.Equal(t, "jobs: job "+id+" is running", refusal(t, db, id), "the next one says what is left")
+	assert.Equal(t, flywheel.StateRunning, flywheeltest.StateOf(t, db, id))
+	assert.Equal(t, "jobs: job "+id+" is running", failure(t, runJob(db, id)), "the next one says what is left")
 }
 
 // TestEnvAfterTheTest pins what an Env says in t.Cleanup, where the test's context
@@ -808,8 +937,7 @@ func TestEnvAfterTheTest(t *testing.T) {
 	id := enqueueAt(t, db, testStart(), flywheel.InsertOpts{})
 	var message string
 	t.Run("the test", func(t *testing.T) {
-		t.Cleanup(func() { message = refusal(t, db, id) })
+		t.Cleanup(func() { message = failure(t, runJob(db, id)) })
 	})
-	assert.Contains(t, message, "the runtime failed, so no attempt of job "+id+" was recorded: ")
 	assert.Contains(t, message, "context canceled\n  the test's context has ended: an Env can't be used in t.Cleanup")
 }

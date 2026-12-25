@@ -61,27 +61,6 @@ func begin(t *testing.T, db flywheel.Executor) flywheel.TxExecutor {
 	return tx
 }
 
-// requireFailure runs check and expects it to fail with exactly message, on the
-// line that called it.
-func requireFailure(t *testing.T, message string, check func(tb testing.TB)) {
-	t.Helper()
-	failed, got := failureOf(t, check)
-	require.True(t, failed, "the check passed, want it to fail with:\n%s", message)
-	assert.Equal(t, message, got)
-}
-
-// failureOf runs check and returns whether it failed, and with what message. A
-// failure is reported on the line of the test that called the check.
-func failureOf(t *testing.T, check func(tb testing.TB)) (bool, string) {
-	t.Helper()
-	rec := runRecorded(t, check)
-	failed, message := rec.result()
-	if failed {
-		assert.Equal(t, "enqueued_test.go", rec.file, "every function between the test and the failure calls t.Helper")
-	}
-	return failed, message
-}
-
 // lines joins the lines of a failure message.
 func lines(text ...string) string { return strings.Join(text, "\n") }
 
@@ -110,32 +89,31 @@ func checkInOpenTransaction(t *testing.T, db flywheel.Executor) {
 	assert.Equal(t, args, job.Args)
 	flywheeltest.RequireNotEnqueued[sendReceipt](t, db)
 	assert.Empty(t, flywheeltest.Enqueued[sendReceipt](t, db))
-	requireFailure(t, lines(
+	assert.Equal(t, lines(
 		`no "send_receipt" job was enqueued`,
 		`  want  args {"order_id":42}`,
 		`  the jobs table is empty`,
 		theOpenTransactionHint,
-	), func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, args, flywheel.InsertOpts{}) })
-	requireFailure(t, lines(
+	), failure(t, func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, args, flywheel.InsertOpts{}) }))
+	assert.Equal(t, lines(
 		`a "send_receipt" job was enqueued, want none`,
 		`    `+id+`  available  args {"order_id":42}   queue default`,
-	), func(tb testing.TB) { flywheeltest.RequireNotEnqueued[sendReceipt](tb, tx) })
+	), failure(t, func(tb testing.TB) { flywheeltest.RequireNotEnqueued[sendReceipt](tb, tx) }))
 
 	require.NoError(t, tx.Commit(ctx))
 	assert.Equal(t, id, flywheeltest.RequireEnqueued(t, db, args, flywheel.InsertOpts{}).ID)
-	failed, _ := failureOf(t, func(tb testing.TB) { flywheeltest.RequireNotEnqueued[sendReceipt](tb, db) })
-	assert.True(t, failed)
+	failure(t, func(tb testing.TB) { flywheeltest.RequireNotEnqueued[sendReceipt](tb, db) })
 
 	undone, image := begin(t, db), resizeImage{Path: "a.png"}
 	insert(t, undone, image, flywheel.InsertOpts{})
 	flywheeltest.RequireEnqueued(t, undone, image, flywheel.InsertOpts{})
-	requireFailure(t, lines( // through a transaction, there is no hint to use one
+	assert.Equal(t, lines( // through a transaction, there is no hint to use one
 		`no "archive" job was enqueued`,
 		`  want  args {}`,
 		`  jobs of other kinds: resize_image (1), send_receipt (1)`,
-	), func(tb testing.TB) {
+	), failure(t, func(tb testing.TB) {
 		flywheeltest.RequireEnqueued(tb, undone, anyJSON{"archive", `{}`}, flywheel.InsertOpts{})
-	})
+	}))
 	require.NoError(t, undone.Rollback(ctx))
 	flywheeltest.RequireNotEnqueued[resizeImage](t, db)
 }
@@ -192,8 +170,7 @@ func checkEachOption(t *testing.T, db flywheel.Executor) {
 			assert.Equal(t, id, flywheeltest.RequireEnqueued(t, db, args, flywheel.InsertOpts{}).ID, "nothing set, nothing checked")
 			assert.Equal(t, id, flywheeltest.RequireEnqueued(t, db, args, tc.same).ID)
 
-			failed, message := failureOf(t, func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, args, tc.other) })
-			require.True(t, failed, "a job that differs in one option matches")
+			message := failure(t, func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, args, tc.other) })
 			assert.Equal(t, []string{tc.difference}, differencesIn(message))
 		})
 	}
@@ -216,10 +193,9 @@ func differencesIn(message string) []string {
 func TestRequireEnqueuedRefusesExec(t *testing.T) {
 	t.Parallel()
 	db := flywheeltest.NewDB(t)
-	requireFailure(t, "want.Exec is set: to look for a job in a transaction, pass the transaction as db and leave Exec nil",
-		func(tb testing.TB) {
-			flywheeltest.RequireEnqueued(tb, db, sendReceipt{OrderID: 42}, flywheel.InsertOpts{Exec: db})
-		})
+	assert.Equal(t, "want.Exec is set: to look for a job in a transaction, pass the transaction as db and leave Exec nil", failure(t, func(tb testing.TB) {
+		flywheeltest.RequireEnqueued(tb, db, sendReceipt{OrderID: 42}, flywheel.InsertOpts{Exec: db})
+	}))
 }
 
 // TestEnqueuedInsertOptionsAreAllCompared proves RequireEnqueued compares every
@@ -243,7 +219,7 @@ func checkEveryOptionIsCompared(t *testing.T, db flywheel.Executor) {
 			without := anyJSON{kind: "without." + field.Name, text: `{}`}
 			insert(t, db, without, flywheel.InsertOpts{})
 			flywheeltest.RequireEnqueued(t, db, without, flywheel.InsertOpts{})
-			failed, _ := failureOf(t, func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, without, want) })
+			failed, _ := runRecorded(t, func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, without, want) }).result()
 			require.True(t, failed, "RequireEnqueued doesn't compare InsertOpts.%s: it matches a job enqueued without it", field.Name)
 
 			if want.Exec != nil {
@@ -355,10 +331,7 @@ func checkJSON(t *testing.T, db flywheel.Executor, cases []jsonCase) {
 				assert.Equal(t, id, flywheeltest.RequireEnqueued(t, db, want, flywheel.InsertOpts{}).ID)
 				return
 			}
-			failed, message := failureOf(t, func(tb testing.TB) {
-				flywheeltest.RequireEnqueued(tb, db, want, flywheel.InsertOpts{})
-			})
-			require.True(t, failed, "%s matches %s", tc.stored, tc.want)
+			message := failure(t, func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, want, flywheel.InsertOpts{}) })
 			assert.Equal(t, []string{tc.difference}, differencesIn(message))
 		})
 	}
@@ -391,14 +364,14 @@ func checkRefusesTwo(t *testing.T, db flywheel.Executor) {
 	first := insert(t, db, args, flywheel.InsertOpts{Queue: "mail"})
 	insert(t, db, sendReceipt{OrderID: 41}, flywheel.InsertOpts{})
 	second := insert(t, db, args, flywheel.InsertOpts{})
-	requireFailure(t, lines(
+	assert.Equal(t, lines(
 		`2 "send_receipt" jobs match, want exactly one`,
 		`  want  args {"order_id":42}`,
 		`  found:`,
 		`    `+first+`  available  args {"order_id":42}   queue mail`,
 		`    `+second+`  available  args {"order_id":42}   queue default`,
 		`  if the code should enqueue them all, set another option in want to pick one, or read them with Enqueued`,
-	), func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, args, flywheel.InsertOpts{}) })
+	), failure(t, func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, args, flywheel.InsertOpts{}) }))
 	assert.Equal(t, first, flywheeltest.RequireEnqueued(t, db, args, flywheel.InsertOpts{Queue: "mail"}).ID)
 }
 
@@ -413,43 +386,43 @@ func checkShowsWhatIsThere(t *testing.T, db flywheel.Executor) {
 	t.Helper()
 	args, mail := sendReceipt{OrderID: 42}, flywheel.InsertOpts{Queue: "mail"}
 	requireMail := func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, args, mail) }
-	requireFailure(t, lines(
+	assert.Equal(t, lines(
 		`no "send_receipt" job was enqueued`,
 		`  want  args {"order_id":42}   queue mail`,
 		`  the jobs table is empty`,
 		theOpenTransactionHint,
-	), requireMail)
+	), failure(t, requireMail))
 
 	remove(t, db, insert(t, db, anyJSON{"archive", `{}`}, flywheel.InsertOpts{}))
-	requireFailure(t, lines(
+	assert.Equal(t, lines(
 		`no "send_receipt" job was enqueued`,
 		`  want  args {"order_id":42}   queue mail`,
 		`  the jobs table has only deleted jobs, which don't count`,
 		theOpenTransactionHint,
-	), requireMail)
+	), failure(t, requireMail))
 
 	remove(t, db, insert(t, db, args, mail))
-	requireFailure(t, lines(
+	assert.Equal(t, lines(
 		`no "send_receipt" job matches`,
 		`  want  args {"order_id":42}   queue mail`,
 		`  1 deleted job of this kind doesn't count`,
 		theOpenTransactionHint,
-	), requireMail)
+	), failure(t, requireMail))
 
 	remove(t, db, insert(t, db, args, mail))
 	insert(t, db, resizeImage{Path: "a.png"}, flywheel.InsertOpts{})
 	insert(t, db, resizeImage{Path: "b.png"}, flywheel.InsertOpts{})
 	insert(t, db, anyJSON{"archive", `{}`}, flywheel.InsertOpts{})
-	requireFailure(t, lines(
+	assert.Equal(t, lines(
 		`no "send_receipt" job matches`,
 		`  want  args {"order_id":42}   queue mail`,
 		`  2 deleted jobs of this kind don't count`,
 		`  jobs of other kinds: archive (1), resize_image (2)`,
 		theOpenTransactionHint,
-	), requireMail)
+	), failure(t, requireMail))
 
 	far := insert(t, db, sendReceipt{OrderID: 40}, flywheel.InsertOpts{})
-	requireFailure(t, lines(
+	assert.Equal(t, lines(
 		`no "send_receipt" job matches`,
 		`  want  args {"order_id":42}   queue mail`,
 		`  found 1 job of this kind:`,
@@ -459,12 +432,12 @@ func checkShowsWhatIsThere(t *testing.T, db flywheel.Executor) {
 		`  2 deleted jobs of this kind don't count`,
 		`  jobs of other kinds: archive (1), resize_image (2)`,
 		theOpenTransactionHint,
-	), requireMail)
+	), failure(t, requireMail))
 
 	wrongArgs := insert(t, db, sendReceipt{OrderID: 41}, mail)
 	wrongQueue := insert(t, db, args, flywheel.InsertOpts{})
 	newestFar := insert(t, db, sendReceipt{OrderID: 39}, flywheel.InsertOpts{})
-	requireFailure(t, lines(
+	assert.Equal(t, lines(
 		`no "send_receipt" job matches`,
 		`  want  args {"order_id":42}   queue mail`,
 		`  found 4 jobs of this kind, the closest first:`,
@@ -480,7 +453,7 @@ func checkShowsWhatIsThere(t *testing.T, db flywheel.Executor) {
 		`        queue: got default, want mail`,
 		`  2 deleted jobs of this kind don't count`,
 		`  jobs of other kinds: archive (1), resize_image (2)`,
-	), requireMail)
+	), failure(t, requireMail))
 }
 
 // remove deletes the job with this id, which only a finished job can be.
@@ -506,7 +479,7 @@ func checkWantedArgsFirst(t *testing.T, db flywheel.Executor) {
 	for order := range 10 {
 		insert(t, db, sendReceipt{OrderID: int64(order)}, want)
 	}
-	_, message := failureOf(t, func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, sendReceipt{OrderID: 42}, want) })
+	message := failure(t, func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, sendReceipt{OrderID: 42}, want) })
 	assert.True(t, strings.HasPrefix(message, lines(
 		`no "send_receipt" job matches`,
 		`  want  args {"order_id":42}   queue mail   priority 5`,
@@ -525,20 +498,20 @@ func TestRequireEnqueuedShowsEveryWantedOption(t *testing.T) {
 	t.Parallel()
 	parent, at := "p1", time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC)
 	db := flywheeltest.NewDB(t)
-	requireFailure(t, lines(
+	assert.Equal(t, lines(
 		`no "send_receipt" job was enqueued`,
 		`  want  args {"order_id":42}   queue mail   priority 5   max_attempts 3   executor_class gpu   unique_key k1`+
 			`   unique_active_key k2   parent p1   timeout 30s   schedule_at 2026-03-02 09:00:00 UTC   tags ["eu"]`+
 			`   metadata {"tenant":"t1"}   request_id r1`,
 		`  the jobs table is empty`,
 		theOpenTransactionHint,
-	), func(tb testing.TB) {
+	), failure(t, func(tb testing.TB) {
 		flywheeltest.RequireEnqueued(tb, db, sendReceipt{OrderID: 42}, flywheel.InsertOpts{
 			Queue: "mail", Priority: 5, MaxAttempts: 3, ExecutorClass: "gpu", UniqueKey: "k1", UniqueActiveKey: "k2",
 			Parent: &parent, Timeout: 30 * time.Second, ScheduleAt: &at, Tags: []string{"eu"},
 			Metadata: map[string]any{"tenant": "t1"}, RequestID: "r1",
 		})
-	})
+	}))
 }
 
 // TestRequireEnqueuedListsTenJobs proves a message stays readable: ten jobs at
@@ -568,12 +541,12 @@ func checkListsTenJobs(t *testing.T, db flywheel.Executor) {
 		none = append(none, `    `+ids[i]+`  available  args `+cut+`   queue default`)
 	}
 	wanted = append(wanted, `    and 3 more`, `  jobs of other kinds: short (1)`, theOpenTransactionHint)
-	requireFailure(t, lines(wanted...), func(tb testing.TB) {
+	assert.Equal(t, lines(wanted...), failure(t, func(tb testing.TB) {
 		flywheeltest.RequireEnqueued(tb, db, anyJSON{"long", `{}`}, flywheel.InsertOpts{})
-	})
-	requireFailure(t, lines(append(none, `    and 3 more`)...), func(tb testing.TB) {
+	}))
+	assert.Equal(t, lines(append(none, `    and 3 more`)...), failure(t, func(tb testing.TB) {
 		flywheeltest.RequireNotEnqueued[*longJob](tb, db)
-	})
+	}))
 	assert.Equal(t, shortest, flywheeltest.RequireEnqueued(t, db, anyJSON{"short", `"x"`}, flywheel.InsertOpts{}).ID)
 }
 
@@ -638,17 +611,16 @@ func checkEnqueuedStates(t *testing.T, db flywheel.Executor) {
 		require.NoError(t, err)
 		assert.Equal(t, string(state), flywheeltest.RequireEnqueued(t, db, args, flywheel.InsertOpts{}).State)
 		assert.Len(t, flywheeltest.Enqueued[sendReceipt](t, db), 1)
-		requireFailure(t, lines(
+		assert.Equal(t, lines(
 			`a "send_receipt" job was enqueued, want none`,
 			`    `+id+`  `+string(state)+`  args {"order_id":42}   queue default`,
-		), func(tb testing.TB) { flywheeltest.RequireNotEnqueued[sendReceipt](tb, db) })
+		), failure(t, func(tb testing.TB) { flywheeltest.RequireNotEnqueued[sendReceipt](tb, db) }))
 	}
 
 	require.NoError(t, flywheel.DeleteJob(ctx, db, id))
 	flywheeltest.RequireNotEnqueued[sendReceipt](t, db)
 	assert.Empty(t, flywheeltest.Enqueued[sendReceipt](t, db))
-	failed, _ := failureOf(t, func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, args, flywheel.InsertOpts{}) })
-	assert.True(t, failed)
+	failure(t, func(tb testing.TB) { flywheeltest.RequireEnqueued(tb, db, args, flywheel.InsertOpts{}) })
 }
 
 // TestEnqueuedRefusesArgsThatDoNotDecode proves args their own type can't hold
@@ -665,8 +637,7 @@ func checkArgsThatDoNotDecode(t *testing.T, db flywheel.Executor) {
 	bad := insert(t, db, anyJSON{"send_receipt", `{"order_id":"forty"}`}, flywheel.InsertOpts{})
 
 	assert.Equal(t, good, flywheeltest.RequireEnqueued(t, db, sendReceipt{OrderID: 42}, flywheel.InsertOpts{}).ID)
-	failed, message := failureOf(t, func(tb testing.TB) { flywheeltest.Enqueued[sendReceipt](tb, db) })
-	require.True(t, failed)
+	message := failure(t, func(tb testing.TB) { flywheeltest.Enqueued[sendReceipt](tb, db) })
 	first, rest, _ := strings.Cut(message, "\n")
 	assert.Contains(t, first, "job "+bad+" has args that don't decode into flywheeltest_test.sendReceipt: json: cannot unmarshal string")
 	assert.Equal(t, `  args {"order_id":"forty"}`, rest)
@@ -680,7 +651,7 @@ func TestRequireEnqueuedShowsArgsThatAreNotJSON(t *testing.T) {
 	id := insert(t, db, sendReceipt{OrderID: 42}, flywheel.InsertOpts{Tags: []string{"eu"}})
 	_, err := db.Exec(t.Context(), `UPDATE jobs SET args = $1, metadata = $2 WHERE id = $3`, `{"order_id":42} 7`, `{`, id)
 	require.NoError(t, err)
-	requireFailure(t, lines(
+	assert.Equal(t, lines(
 		`no "send_receipt" job matches`,
 		`  want  args {"order_id":42}   metadata {"tenant":"t1"}`,
 		`  found 1 job of this kind:`,
@@ -688,9 +659,9 @@ func TestRequireEnqueuedShowsArgsThatAreNotJSON(t *testing.T) {
 		`        args: not valid JSON: invalid character '7' after top-level value`,
 		`        metadata: not valid JSON: unexpected end of JSON input`,
 		theOpenTransactionHint,
-	), func(tb testing.TB) {
+	), failure(t, func(tb testing.TB) {
 		flywheeltest.RequireEnqueued(tb, db, sendReceipt{OrderID: 42}, flywheel.InsertOpts{Metadata: map[string]any{"tenant": "t1"}})
-	})
+	}))
 }
 
 // noKind is args of no kind.
@@ -751,7 +722,7 @@ func TestChecksRefuseWhatNoJobCanHave(t *testing.T) {
 			},
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) { requireFailure(t, tc.message, tc.check) })
+		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.message, failure(t, tc.check)) })
 	}
 
 	named := emptyKind{Name: "report"}
@@ -818,15 +789,15 @@ func TestRequireEnqueuedRefusesArgsJSONLeavesOut(t *testing.T) {
 		return "the args are stored as {}: field " + field + " is set, but JSON leaves it out because " + reason +
 			", so its value can't be checked, and the worker would not receive it either"
 	}
-	requireFailure(t, leftOut("unexportedCoupon.orderID", "it isn't exported"), func(tb testing.TB) {
+	assert.Equal(t, leftOut("unexportedCoupon.orderID", "it isn't exported"), failure(t, func(tb testing.TB) {
 		flywheeltest.RequireEnqueued(tb, db, unexportedCoupon{orderID: "o2"}, flywheel.InsertOpts{})
-	})
-	requireFailure(t, leftOut("unexportedCoupon.orderID", "it isn't exported"), func(tb testing.TB) {
+	}))
+	assert.Equal(t, leftOut("unexportedCoupon.orderID", "it isn't exported"), failure(t, func(tb testing.TB) {
 		flywheeltest.RequireEnqueued(tb, db, &embeddedCoupon{unexportedCoupon{orderID: "o2"}}, flywheel.InsertOpts{})
-	})
-	requireFailure(t, leftOut("untaggedCoupon.OrderID", `its tag is json:"-"`), func(tb testing.TB) {
+	}))
+	assert.Equal(t, leftOut("untaggedCoupon.OrderID", `its tag is json:"-"`), failure(t, func(tb testing.TB) {
 		flywheeltest.RequireEnqueued(tb, db, untaggedCoupon{OrderID: "o2"}, flywheel.InsertOpts{})
-	})
+	}))
 
 	assert.Equal(t, id, flywheeltest.RequireEnqueued(t, db, unexportedCoupon{}, flywheel.InsertOpts{}).ID, "nothing is set")
 	assert.Equal(t, id, flywheeltest.RequireEnqueued(t, db, optionalCoupon{Codes: []string{}}, flywheel.InsertOpts{}).ID,
@@ -837,9 +808,9 @@ func TestRequireEnqueuedRefusesArgsJSONLeavesOut(t *testing.T) {
 	byPointer := &byPointerCoupon{orderID: "o1"}
 	written = insert(t, db, byPointer, flywheel.InsertOpts{})
 	assert.Equal(t, written, flywheeltest.RequireEnqueued(t, db, byPointer, flywheel.InsertOpts{}).ID, "the type decides itself")
-	requireFailure(t, leftOut("byPointerCoupon.orderID", "it isn't exported"), func(tb testing.TB) {
+	assert.Equal(t, leftOut("byPointerCoupon.orderID", "it isn't exported"), failure(t, func(tb testing.TB) {
 		flywheeltest.RequireEnqueued(tb, db, *byPointer, flywheel.InsertOpts{})
-	})
+	}))
 	cached := insert(t, db, cachedCoupon{OrderID: "o1", price: 1}, flywheel.InsertOpts{})
 	assert.Equal(t, cached, flywheeltest.RequireEnqueued(t, db, cachedCoupon{OrderID: "o1", price: 2}, flywheel.InsertOpts{}).ID,
 		"a field may be left out beside one that is stored")
@@ -892,10 +863,9 @@ func TestChecksExplainAFailedRead(t *testing.T) {
 	tx, err := sqlDB.BeginTx(t.Context(), nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
-	failed, message := failureOf(t, func(tb testing.TB) {
+	message := failure(t, func(tb testing.TB) {
 		flywheeltest.RequireEnqueued(tb, flywheel.WrapSQL(tx), sendReceipt{OrderID: 42}, flywheel.InsertOpts{})
 	})
-	require.True(t, failed)
 	first, rest, _ := strings.Cut(message, "\n")
 	assert.Contains(t, first, "can't read job "+id+": flywheel: get job: ")
 	assert.Equal(t, "  db is a SQLite connection, but it says it is PostgreSQL: wrap it with "+
@@ -906,6 +876,5 @@ func TestChecksExplainAFailedRead(t *testing.T) {
 
 	require.NoError(t, tx.Rollback())
 	require.NoError(t, sqlDB.Close())
-	requireFailure(t, "can't read the jobs table: flywheel: query jobs: sql: database is closed",
-		func(tb testing.TB) { flywheeltest.RequireNotEnqueued[sendReceipt](tb, db) })
+	assert.Equal(t, "can't read the jobs table: flywheel: query jobs: sql: database is closed", failure(t, func(tb testing.TB) { flywheeltest.RequireNotEnqueued[sendReceipt](tb, db) }))
 }

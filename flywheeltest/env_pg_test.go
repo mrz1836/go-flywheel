@@ -4,6 +4,7 @@ package flywheeltest_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
+	"github.com/mrz1836/go-flywheel/internal/stmthook"
+	"github.com/mrz1836/go-flywheel/internal/testkit"
 	"github.com/mrz1836/go-flywheel/pgxexec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -59,6 +62,141 @@ func TestWorkerThatEndsTheTestPostgres(t *testing.T) {
 	workerThatEndsTheTest(t, flywheeltest.NewPostgresIsolatedDB(t))
 }
 
+func TestRunDueRunsWhatIsDuePostgres(t *testing.T) {
+	t.Parallel()
+	runDueRunsWhatIsDue(t, flywheeltest.NewPostgresIsolatedDB(t))
+}
+
+func TestAdvanceFiresEachScheduleTimePostgres(t *testing.T) {
+	t.Parallel()
+	advanceFiresEachScheduleTime(t, flywheeltest.NewPostgresIsolatedDB)
+}
+
+func TestAdvanceStopsAtTheTargetPostgres(t *testing.T) {
+	t.Parallel()
+	advanceStopsAtTheTarget(t, flywheeltest.NewPostgresIsolatedDB(t))
+}
+
+func TestDrainRunsRetriesWithoutSleepingPostgres(t *testing.T) {
+	t.Parallel()
+	drainRunsRetriesWithoutSleeping(t, flywheeltest.NewPostgresIsolatedDB(t))
+}
+
+func TestDrainRunsAllThatFollowsPostgres(t *testing.T) {
+	t.Parallel()
+	drainRunsAllThatFollows(t, flywheeltest.NewPostgresIsolatedDB(t))
+}
+
+func TestDrainReportsPausedJobsPostgres(t *testing.T) {
+	t.Parallel()
+	drainReportsPausedJobs(t, flywheeltest.NewPostgresIsolatedDB(t))
+}
+
+func TestTheClockHintPostgres(t *testing.T) {
+	t.Parallel()
+	theClockHint(t, flywheeltest.NewPostgresIsolatedDB(t))
+}
+
+// TestAStuckJobEndsTheCallPostgres holds the job's row in a transaction, as a test
+// that forgot to commit does. The claim passes over it, and the job runs once the
+// transaction has ended.
+func TestAStuckJobEndsTheCallPostgres(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewPostgresIsolatedDB(t)
+	id := enqueueAt(t, db, testStart(), flywheel.InsertOpts{})
+	tx := begin(t, db)
+	exec(t, tx, `UPDATE jobs SET priority = 1 WHERE id = $1`, id)
+	aStuckJobEndsTheCall(t, db, id, "2026-03-02 09:00:00 UTC",
+		"  most likely a transaction that is still open holds its row: commit it, or roll it back")
+	require.NoError(t, tx.Rollback(t.Context()))
+	assert.Len(t, newEnv(t, db, succeed).RunDue(), 1)
+}
+
+// TestAJobReleasedMeanwhilePostgres proves a job whose row another transaction held
+// for a moment, as another runner's claim does, runs once it is let go.
+func TestAJobReleasedMeanwhilePostgres(t *testing.T) {
+	t.Parallel()
+	inner := flywheeltest.NewPostgresIsolatedDB(t)
+	id := enqueueAt(t, inner, testStart(), flywheel.InsertOpts{})
+	tx := begin(t, inner)
+	exec(t, tx, `UPDATE jobs SET priority = 1 WHERE id = $1`, id)
+	db := stmthook.Wrap(inner)
+	stmthook.Install(t, db, stmthook.Hook{Before: func(ctx context.Context, query string, _ []any) error {
+		if strings.HasPrefix(stmthook.Normalize(query), "SELECT scheduled_at FROM jobs") {
+			_ = tx.Rollback(ctx)
+		}
+		return nil
+	}})
+	assert.Len(t, newEnv(t, db, succeed).RunDue(), 1)
+}
+
+// TestAStuckScheduleElsewherePostgres proves the cause named for a schedule is that of
+// the scheduler's database, which need not be the runner's.
+func TestAStuckScheduleElsewherePostgres(t *testing.T) {
+	t.Parallel()
+	jobs, schedules := flywheeltest.NewPostgresIsolatedDB(t), flywheeltest.NewDB(t)
+	assert.Equal(t, lines(
+		`Advance can't go on: the schedule "daily" has been due since 2026-03-02 08:30:00 UTC, and doesn't run`,
+		"  most likely its next_run_at is not stored in UTC, and SQLite compares times as text",
+	), failure(t, func(tb testing.TB) {
+		env := flywheeltest.New(tb, flywheeltest.Config{
+			Runner: runnerConfig(jobs, succeed),
+			Scheduler: &flywheel.SchedulerConfig{
+				DB: schedules, Client: flywheel.NewClient(jobs),
+				Periodics: []flywheel.PeriodicSpec{receipts("daily", cronOf("0 10 * * *"))},
+			},
+			Start: testStart(),
+		})
+		env.RunDue()
+		exec(t, schedules, `UPDATE job_periodics SET next_run_at = '2026-03-02 17:30:00+09:00' WHERE slug = 'daily'`)
+		env.Advance(time.Hour)
+	}))
+}
+
+func TestJobsEnqueuedMeanwhilePostgres(t *testing.T) {
+	t.Parallel()
+	jobsEnqueuedMeanwhile(t, flywheeltest.NewPostgresIsolatedDB)
+}
+
+func TestRunDueKeepsUpWithTheRealTimePostgres(t *testing.T) {
+	t.Parallel()
+	runDueKeepsUpWithTheRealTime(t, flywheeltest.NewPostgresIsolatedDB(t))
+}
+
+// TestWorkInAnAbortedTransactionPostgres proves Work gives the advice a check gives
+// when its Client is on a transaction that an earlier statement aborted.
+func TestWorkInAnAbortedTransactionPostgres(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewPostgresIsolatedDB(t)
+	tx := begin(t, db)
+	_, err := tx.Exec(t.Context(), `SELECT 1/0`)
+	require.Error(t, err)
+	cfg := runnerConfig(db, succeed)
+	cfg.Client = flywheel.NewClient(tx)
+	message := failure(t, func(tb testing.TB) {
+		flywheeltest.Work(flywheeltest.New(tb, flywheeltest.Config{Runner: cfg}), sendReceipt{}, flywheel.InsertOpts{})
+	})
+	assert.Contains(t, message, "\n  an earlier statement in this transaction failed, and PostgreSQL runs nothing more in it")
+}
+
+func TestACallThatRanNothingSaysWhyPostgres(t *testing.T) {
+	t.Parallel()
+	aCallThatRanNothingSaysWhy(t, flywheeltest.NewPostgresIsolatedDB(t))
+}
+
+func TestADatabaseWithoutTablesPostgres(t *testing.T) {
+	t.Parallel()
+	pool, err := pgxpool.New(t.Context(), testkit.NewPostgresSchema(t, flywheeltest.RequirePostgresDSN(t)))
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	aDatabaseWithoutTables(t, pgxexec.Wrap(pool))
+
+	// A check in a transaction meets the same, though the transaction is then aborted.
+	tx := begin(t, pgxexec.Wrap(pool))
+	assert.Contains(t, failure(t, func(tb testing.TB) { flywheeltest.RequireNotEnqueued[sendReceipt](tb, tx) }),
+		"it has none of the runtime's tables")
+}
+
 // TestRunJobSaysWhyNotPostgres also meets a job in a transaction that is still
 // open. Nothing holds the database here, so the claim runs, and finds no job.
 func TestRunJobSaysWhyNotPostgres(t *testing.T) {
@@ -71,8 +209,8 @@ func TestRunJobSaysWhyNotPostgres(t *testing.T) {
 		id := insert(t, tx, sendReceipt{}, flywheel.InsertOpts{})
 		assert.Equal(t, lines(
 			"jobs: claim job "+id+": flywheel: job not found",
-			"  if it was enqueued in a transaction, commit first: a runner sees only what is committed",
-		), refusal(t, db, id))
+			"  it was deleted, or enqueued on another database, or in a transaction that is not committed yet",
+		), failure(t, runJob(db, id)))
 	})
 }
 

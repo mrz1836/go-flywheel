@@ -214,10 +214,10 @@ func TestNodeRemovedRunnerDrainsBeforeItLeavesPostgres(t *testing.T) {
 	}
 	assert.Equal(t, []string{"base"}, runnerNames(listedNode(t, db)), "the row drops the runner as soon as it has left")
 	for _, id := range held {
-		assert.Equal(t, core.StateSucceeded, ft.JobState(t, db, id), "a job in flight ran to its end")
+		assert.Equal(t, core.StateSucceeded, ft.StateOf(t, db, id), "a job in flight ran to its end")
 	}
 	assert.Zero(t, w.cancelled.Load())
-	assert.Equal(t, core.StateAvailable, ft.JobState(t, db, late),
+	assert.Equal(t, core.StateAvailable, ft.StateOf(t, db, late),
 		"the stopped runner left its free slot unused")
 
 	cancel()
@@ -255,8 +255,8 @@ func TestNodeRequestedDrainIncludesAddedRunnersPostgres(t *testing.T) {
 	close(w.release)
 	require.Eventually(t, func() bool { return onlyNode(t, db).Drained }, 5*time.Second, 5*time.Millisecond)
 	time.Sleep(4 * registryTestInterval)
-	assert.Equal(t, core.StateSucceeded, ft.JobState(t, db, held))
-	assert.Equal(t, core.StateAvailable, ft.JobState(t, db, late), "the added runner claims nothing after the drain")
+	assert.Equal(t, core.StateSucceeded, ft.StateOf(t, db, held))
+	assert.Equal(t, core.StateAvailable, ft.StateOf(t, db, late), "the added runner claims nothing after the drain")
 
 	cancel()
 	require.NoError(t, awaitRun(t, run))
@@ -293,7 +293,7 @@ func TestNodeShutdownDrainsAddedRunnersPostgres(t *testing.T) {
 
 	close(w.release)
 	require.NoError(t, awaitRun(t, run))
-	assert.Equal(t, core.StateSucceeded, ft.JobState(t, db, held))
+	assert.Equal(t, core.StateSucceeded, ft.StateOf(t, db, held))
 	assert.Zero(t, w.cancelled.Load())
 	nodes, err := core.ListNodes(context.Background(), db, core.ListNodesParams{StoppedSince: node.StartedAt})
 	require.NoError(t, err)

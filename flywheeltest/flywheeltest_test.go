@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sync"
 	"testing"
@@ -114,6 +115,20 @@ func runRecorded(t *testing.T, fn func(tb testing.TB)) *recordingTB {
 	}()
 	<-done
 	return rec
+}
+
+// failure runs fn, which must fail its test, and returns the message. The failure is
+// reported in the file fn is written in, as every function between the two calls
+// t.Helper.
+func failure(t *testing.T, fn func(tb testing.TB)) string {
+	t.Helper()
+	rec := runRecorded(t, fn)
+	failed, message := rec.result()
+	require.True(t, failed, "it must fail the test")
+	pc := reflect.ValueOf(fn).Pointer()
+	file, _ := runtime.FuncForPC(pc).FileLine(pc)
+	assert.Equal(t, filepath.Base(file), rec.file, "every function between the test and the failure calls t.Helper")
+	return message
 }
 
 // enqueue writes one available job and returns its id.

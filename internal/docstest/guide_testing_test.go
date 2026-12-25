@@ -1,43 +1,14 @@
 package docstest
 
-// snippet:check-enqueued
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
 )
-
-// EmailInvoice is the job: its arguments, and the kind that names it.
-type EmailInvoice struct {
-	InvoiceID int `json:"invoice_id"`
-}
-
-func (EmailInvoice) Kind() string { return "email_invoice" }
-
-// ApproveInvoice is the code under test. db is the pool, or a transaction.
-func ApproveInvoice(ctx context.Context, client *flywheel.Client, db flywheel.Executor, id int) error {
-	// ... mark the invoice as approved, on db ...
-	_, err := flywheel.Insert(ctx, client, EmailInvoice{InvoiceID: id}, flywheel.InsertOpts{
-		Queue: "mail",
-		Exec:  db,
-	})
-	return err
-}
-
-func TestApproveInvoiceEmailsTheCustomer(t *testing.T) {
-	db := flywheeltest.NewDB(t) // a new, empty SQLite database
-	client := flywheel.NewClient(db)
-
-	if err := ApproveInvoice(t.Context(), client, db, 42); err != nil {
-		t.Fatal(err)
-	}
-
-	flywheeltest.RequireEnqueued(t, db, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{Queue: "mail"})
-}
-
-// end snippet
 
 // snippet:check-transaction
 func TestApproveInvoiceEmailsNobodyBeforeTheCommit(t *testing.T) {
@@ -82,14 +53,11 @@ func RunnerConfig(db flywheel.Executor, worker EmailInvoiceWorker) flywheel.Runn
 	return flywheel.RunnerConfig{DB: db, Registry: registry, Queues: []string{"mail"}}
 }
 
-// serverDown is the error of a mail server that is down.
-type serverDown struct{}
-
-func (serverDown) Error() string { return "connection refused" }
+var errServerDown = errors.New("connection refused")
 
 func TestEmailInvoiceIsRetriedWhenTheServerIsDown(t *testing.T) {
 	db := flywheeltest.NewDB(t)
-	worker := EmailInvoiceWorker{Send: func(context.Context, int) error { return serverDown{} }}
+	worker := EmailInvoiceWorker{Send: func(context.Context, int) error { return errServerDown }}
 	env := flywheeltest.New(t, flywheeltest.Config{Runner: RunnerConfig(db, worker)})
 
 	got := flywheeltest.Work(env, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{Queue: "mail"})
@@ -122,18 +90,115 @@ func TestApprovedInvoiceIsEmailed(t *testing.T) {
 
 // end snippet
 
+// snippet:move-to-a-retry
+func TestEmailInvoiceIsSentOnceTheServerIsBack(t *testing.T) {
+	answer := errServerDown
+	worker := EmailInvoiceWorker{Send: func(context.Context, int) error { return answer }}
+	db := flywheeltest.NewDB(t)
+	env := flywheeltest.New(t, flywheeltest.Config{Runner: RunnerConfig(db, worker)})
+	flywheeltest.Work(env, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{Queue: "mail"}).
+		Require(t, flywheel.StateRetryable)
+
+	answer = nil // the server is back
+	attempts := env.Drain()
+
+	if len(attempts) != 1 {
+		t.Fatalf("the email took %d more attempts, want 1", len(attempts))
+	}
+	attempts[0].Require(t, flywheel.StateSucceeded)
+}
+
+// end snippet
+
+// snippet:move-over-a-week
+// SchedulerConfig is the config the program builds its scheduler from.
+func SchedulerConfig(db flywheel.Executor) *flywheel.SchedulerConfig {
+	return &flywheel.SchedulerConfig{
+		DB:     db,
+		Client: flywheel.NewClient(db),
+		Periodics: []flywheel.PeriodicSpec{{
+			Slug: "daily-invoice", Kind: "email_invoice", Queue: "mail", Cron: "0 9 * * *", Active: true,
+			ArgsTemplate: []byte(`{"invoice_id": 42}`),
+		}},
+	}
+}
+
+func TestDailyInvoiceIsEmailedAtNine(t *testing.T) {
+	db := flywheeltest.NewDB(t)
+	env := flywheeltest.New(t, flywheeltest.Config{
+		Runner:    RunnerConfig(db, EmailInvoiceWorker{Send: func(context.Context, int) error { return nil }}),
+		Scheduler: SchedulerConfig(db),
+		Start:     time.Date(2026, 3, 2, 8, 0, 0, 0, time.UTC),
+	})
+
+	if sent := env.Advance(59 * time.Minute); len(sent) != 0 {
+		t.Errorf("%d emails were sent before 9:00, want none", len(sent))
+	}
+	if sent := env.Advance(time.Minute); len(sent) != 1 {
+		t.Errorf("%d emails were sent at 9:00, want 1", len(sent))
+	}
+	if sent := env.Advance(7 * 24 * time.Hour); len(sent) != 7 {
+		t.Errorf("%d emails were sent in the week after, want 7", len(sent))
+	}
+}
+
+// end snippet
+
+// snippet:run-a-node
+func TestNodeEmailsAnApprovedInvoice(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	db := flywheeltest.NewDB(t)
+	worker := EmailInvoiceWorker{Send: func(context.Context, int) error { return nil }}
+	node, err := flywheel.NewNode(flywheel.NodeConfig{
+		Runners: []flywheel.RunnerConfig{RunnerConfig(db, worker)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- node.Run(ctx) }()
+
+	if err := ApproveInvoice(ctx, flywheel.NewClient(db), db, 42); err != nil {
+		t.Fatal(err)
+	}
+	job := flywheeltest.RequireEnqueued(t, db, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{})
+	flywheeltest.WaitForJobState(t, db, job.ID, flywheel.StateSucceeded, 10*time.Second)
+
+	stop()
+	if err := <-stopped; err != nil {
+		t.Errorf("the node stopped with: %v", err)
+	}
+}
+
+// end snippet
+
+// TestGuideTestingReadsAnAttempt runs the guide's snippet that reads what came back.
+func TestGuideTestingReadsAnAttempt(t *testing.T) {
+	t.Parallel()
+	worker := EmailInvoiceWorker{Send: func(context.Context, int) error { return errServerDown }}
+	env := flywheeltest.New(t, flywheeltest.Config{Runner: RunnerConfig(flywheeltest.NewDB(t), worker)})
+	// snippet:read-attempt
+	got := flywheeltest.Work(env, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{Queue: "mail"})
+	if !errors.Is(got.Err, errServerDown) {
+		t.Errorf("the attempt failed with %v, want %v", got.Err, errServerDown)
+	}
+	if wait := got.Job.ScheduledAt.Sub(env.Now()); wait > 5*time.Second {
+		t.Errorf("the retry is %s away, want it within 5 seconds", wait)
+	}
+	// end snippet
+}
+
 // TestGuideTestingRunsAtATime runs the guide's snippet that sets an Env's clock.
 func TestGuideTestingRunsAtATime(t *testing.T) {
 	t.Parallel()
-	db, start := flywheeltest.NewDB(t), nineOClock()
+	db := flywheeltest.NewDB(t)
 	client := flywheel.NewClient(db)
 	worker := EmailInvoiceWorker{Send: func(context.Context, int) error { return nil }}
 
 	// snippet:run-at
-	env := flywheeltest.New(t, flywheeltest.Config{
-		Runner: RunnerConfig(db, worker),
-		Start:  start, // a time.Time, such as 9:00 on 2 March 2026
-	})
+	start := time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC)
+	env := flywheeltest.New(t, flywheeltest.Config{Runner: RunnerConfig(db, worker), Start: start})
 	if err := ApproveInvoice(env.Context(), client, db, 42); err != nil {
 		t.Fatal(err)
 	}

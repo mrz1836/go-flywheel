@@ -78,6 +78,9 @@ missed while gone are not backfilled. Several schedulers declaring the same defi
 insert does nothing when the slug exists, and only the scheduler whose insert landed logs
 `jobs: declared periodic was missing and has been re-created` (fields `slug`, `kind`, `next_run_at`).
 
+**To test that a schedule fires when it should, [move time in a test](testing.md#move-time).** A week of a daily schedule
+takes milliseconds, and each job runs with the clock at its own time.
+
 <br>
 
 ## Replacing the declaration

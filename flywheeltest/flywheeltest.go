@@ -70,16 +70,19 @@ func openSQLite(t testing.TB) *sql.DB {
 	return db
 }
 
-// JobState reads the state column for jobID, or returns the empty string when
-// no live job has that id: none was inserted, or it is deleted.
-func JobState(t testing.TB, ex core.Executor, jobID string) core.JobState {
+// StateOf returns the state of a job, or the empty state when no live job has that
+// id: none was inserted, or it is deleted. Compare it with a constant, such as
+// flywheel.StateSucceeded: testify's Equal tells a state from a string.
+func StateOf(t testing.TB, db core.Executor, jobID string) core.JobState {
 	t.Helper()
 	var state core.JobState
-	err := ex.QueryRow(context.Background(), `SELECT state FROM jobs WHERE id = $1 AND deleted_at IS NULL`, jobID).Scan(&state)
+	err := db.QueryRow(context.Background(), `SELECT state FROM jobs WHERE id = $1 AND deleted_at IS NULL`, jobID).Scan(&state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ""
 	}
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatal(failedReadMessage(db, "job "+jobID, err))
+	}
 	return state
 }
 
@@ -90,10 +93,11 @@ const waitPollInterval = 5 * time.Millisecond
 // WaitForJobState waits until jobID is in state, failing the test at once when
 // the job ends in a different terminal state or does not exist, or when state is
 // not a job state at all, and with the last observed state when timeout elapses
-// first. It is flywheel's WaitForJobWithOptions with timeout as the deadline,
-// reading every 5ms; a non-terminal state is waited for as one of
+// first. It is for a job that a Node runs in the background: an Env leaves
+// nothing to wait for. It is flywheel's WaitForJobWithOptions with timeout as the
+// deadline, reading every 5ms; a non-terminal state is waited for as one of
 // WaitOpts.States.
-func WaitForJobState(t testing.TB, ex core.Executor, jobID string, state core.JobState, timeout time.Duration) {
+func WaitForJobState(t testing.TB, db core.Executor, jobID string, state core.JobState, timeout time.Duration) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -102,14 +106,14 @@ func WaitForJobState(t testing.TB, ex core.Executor, jobID string, state core.Jo
 	if !slices.Contains(core.TerminalStates(), state) {
 		opts.States = []core.JobState{state}
 	}
-	view, err := core.WaitForJobWithOptions(ctx, ex, jobID, opts)
+	view, err := core.WaitForJobWithOptions(ctx, db, jobID, opts)
 	switch {
 	case errors.Is(err, core.ErrJobNotFound):
 		t.Fatalf("job %s not found while waiting for state %q", jobID, state)
 	case errors.Is(err, context.DeadlineExceeded):
 		t.Fatalf("job %s did not reach state %q within %s (last: %q)", jobID, state, timeout, view.State)
 	case err != nil:
-		t.Fatalf("job %s: waiting for state %q: %v", jobID, state, err)
+		t.Fatalf("job %s: waiting for state %q: %v%s", jobID, state, err, adviceFor(db, err))
 	case view.State != string(state):
 		t.Fatalf("job %s reached terminal state %q while waiting for %q", jobID, view.State, state)
 	}

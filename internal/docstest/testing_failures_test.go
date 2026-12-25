@@ -17,8 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// enqueueForTomorrow enqueues each invoice's email for a day from now. It is here
-// because the imports of guide_testing_test.go are those the guide shows.
+// enqueueForTomorrow enqueues each invoice's email for a day from now.
 func enqueueForTomorrow(t *testing.T, db flywheel.Executor, emails ...EmailInvoice) {
 	t.Helper()
 	tomorrow := time.Now().Add(24 * time.Hour)
@@ -31,15 +30,20 @@ func enqueueForTomorrow(t *testing.T, db flywheel.Executor, emails ...EmailInvoi
 // nineOClock is the time the guide's tests start at when they set one.
 func nineOClock() time.Time { return time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC) }
 
-// messageTB keeps the message a check fails with, in place of failing the test.
+// messageTB keeps the message a check fails with, in place of failing the test, and
+// what it logs.
 type messageTB struct {
 	testing.TB
 
 	message string
+	logged  string
 }
 
 // Helper does nothing: the message is all that is kept.
 func (*messageTB) Helper() {}
+
+// Log keeps what is logged.
+func (m *messageTB) Log(args ...any) { m.logged = fmt.Sprint(args...) }
 
 // Fatal keeps the message and ends the goroutine, as a real one does.
 func (m *messageTB) Fatal(args ...any) {
@@ -49,7 +53,7 @@ func (m *messageTB) Fatal(args ...any) {
 
 // TestGuideTestingShowsRealFailures holds the failures the guide shows to the
 // ones the helpers print, but for the ids and the delay of a retry, which is
-// random.
+// random. What Drain logs is held the same way.
 func TestGuideTestingShowsRealFailures(t *testing.T) {
 	t.Parallel()
 	page, err := os.ReadFile("docs/guides/testing.md")
@@ -88,7 +92,7 @@ func TestGuideTestingShowsRealFailures(t *testing.T) {
 	nearMisses := failure(requireMail)
 
 	env := func(tb testing.TB) *flywheeltest.Env {
-		worker := EmailInvoiceWorker{Send: func(context.Context, int) error { return serverDown{} }}
+		worker := EmailInvoiceWorker{Send: func(context.Context, int) error { return errServerDown }}
 		return flywheeltest.New(tb, flywheeltest.Config{Runner: RunnerConfig(db, worker), Start: nineOClock()})
 	}
 	retried := failure(func(tb testing.TB) {
@@ -100,11 +104,23 @@ func TestGuideTestingShowsRealFailures(t *testing.T) {
 	require.NoError(t, err)
 	tooEarly := failure(func(tb testing.TB) { env(tb).RunJob(early) })
 
+	// The jobs above are finished with, but for two.
+	_, err = db.Exec(ctx, `UPDATE jobs SET state = 'succeeded'`)
+	require.NoError(t, err)
+	log := &messageTB{TB: t}
+	left := env(log)
+	held, err := flywheel.Insert(left.Context(), client, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{Queue: "mail"})
+	require.NoError(t, err)
+	require.NoError(t, flywheel.PauseJob(left.Context(), db, held))
+	_, err = flywheel.Enqueue(left.Context(), client, "archive_invoice", []byte(`{}`), flywheel.InsertOpts{Queue: "archive"})
+	require.NoError(t, err)
+	left.Drain()
+
 	ids := regexp.MustCompile(`[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}`)
-	delay := regexp.MustCompile(`next due 2026-03-02 09:00:0[01] UTC, in [0-9.]+m?s`)
+	delay := regexp.MustCompile(`next due 2026-03-02 09:00:0[01](\.\d+)? UTC, in [0-9.]+m?s`)
 	fixed := func(failures []string) string {
 		text := ids.ReplaceAllString(strings.Join(failures, "\n---\n"), "ID")
 		return delay.ReplaceAllString(text, "next due SOON")
 	}
-	assert.Equal(t, fixed([]string{nearMisses, nothingYet, retried, tooEarly}), fixed(shown))
+	assert.Equal(t, fixed([]string{nearMisses, nothingYet, retried, tooEarly, log.logged}), fixed(shown))
 }

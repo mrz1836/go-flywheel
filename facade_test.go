@@ -34,6 +34,7 @@ var facadeExempt = map[string]string{
 	"StepRunner": "runs the next due job once on the caller's goroutine, for go-flywheel's own packages outside " +
 		"the core that run jobs one at a time, such as flywheeltest",
 	"StepRunnerJob":  "is StepRunner for one job, for the same packages",
+	"WhyNotClaimed":  "says why StepRunnerJob would refuse a job, without running one, for the same packages",
 	"JobNotDueError": "is StepRunnerJob's refusal of a job whose time has not come, for the same packages",
 	"NextDue":        "reads when the next job or schedule is due, for the same packages",
 	"ListenerState": "reports a listening hub's state for a Node's readiness detail; a public accessor waits " +

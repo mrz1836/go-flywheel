@@ -10,27 +10,40 @@ import (
 
 // Attempt is one attempt of a job, as the runtime recorded it.
 type Attempt struct {
-	// Job is the job after the attempt, with its args whatever their size. When the
-	// job was deleted while the attempt ran, State is empty, and only ID, Kind,
-	// Queue, Attempt and MaxAttempts are set.
+	// Job is the job after the attempt, with its args whatever their size. Job.State
+	// is a string: compare it with string(flywheel.StateSucceeded), or use Require.
+	//
+	// When the job was deleted while the attempt ran, State is empty, and only ID,
+	// Kind, Queue, Attempt and MaxAttempts are set. When it was deleted before the
+	// attempt began, only ID is.
 	Job core.JobDetail
 	// Run is the attempt's row in job_runs: its outcome, its error, its output. It
-	// is zero when the run was purged with its job while the attempt ran.
+	// is zero when the run is gone with its job, or never was.
 	Run core.JobRunView
 	// Result is what the worker returned, its FollowUps included, whether or not
-	// the runtime applied it.
+	// the runtime applied it. A snooze or a cancel that the worker returned as an
+	// error, with flywheel.Snooze or flywheel.Cancel, is in Err, and not in
+	// Result.Snooze or Result.Cancel.
 	Result core.Result
-	// Err is the error the worker returned, or the one the runner made of its
-	// panic, so errors.Is and errors.As work on it. Like Result, it is what your
-	// outermost middleware passed on.
+	// Err is the error the worker returned, so errors.Is and errors.As work on it.
+	// Like Result, it is what your outermost middleware passed on, which is what the
+	// runner was given.
 	//
-	// It is nil when the worker succeeded but its result could not be stored, such
-	// as an Output that has no JSON form: the job is discarded, and Run.Error says
-	// why.
+	// A panic is an error with the text of the panic. The runner doesn't wrap the
+	// value, so errors.Is doesn't find an error the worker panicked with.
 	//
-	// It has the text of Run.Error, and no more, in two cases: the runner has no
-	// worker for the job's kind, or one of your middleware panicked.
+	// It is nil when no error reached the runner, though the result could not be
+	// stored, such as an Output that has no JSON form: the job is discarded, and
+	// Run.Error says why.
+	//
+	// It is flywheel.ErrUnknownKind when the runner has no worker for the job's kind.
+	// When your middleware panicked, it has the text of the panic, and no more.
 	Err error
+
+	// ranNothing is set when nothing of the program's ran: the runner has no worker
+	// for the kind, or the job was deleted before the attempt began. The run's error
+	// can't tell, since a worker may return flywheel.ErrUnknownKind itself.
+	ranNothing bool
 }
 
 // Require fails the test unless the attempt left its job in state. The failure
@@ -80,7 +93,7 @@ func captureReturn(next core.AttemptFunc) core.AttemptFunc {
 // readAttempt reads what the attempt that just ended left in the database.
 func (e *Env) readAttempt(id string, got returned) Attempt {
 	e.t.Helper()
-	a := Attempt{Result: got.result, Err: got.err}
+	a := Attempt{Result: got.result, Err: got.err, ranNothing: got.attempt.RunID == ""}
 	job, err := core.GetJobWithOptions(e.ctx, e.db, id, core.GetJobOpts{MaxArgsBytes: -1})
 	switch {
 	case err == nil:
@@ -105,8 +118,16 @@ func (e *Env) readAttempt(id string, got returned) Attempt {
 	case job.LatestRun != nil:
 		a.Run = *job.LatestRun
 	}
-	if !got.done && a.Run.Error != nil {
+	switch {
+	case got.done:
+	case a.ranNothing && a.Run.ID != "":
+		a.Err = core.ErrUnknownKind // which the run has as text
+	case a.Run.Error != nil:
 		a.Err = errors.New(*a.Run.Error)
+	case a.Run.ID != "": // a completed job's run has no error
+		a.Err = errors.New("a middleware panicked after the job was completed: the runner's log says why")
+	case !a.ranNothing:
+		a.Err = errors.New("a middleware panicked, and the job's run is gone")
 	}
 	return a
 }

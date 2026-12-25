@@ -91,7 +91,7 @@ func TestNodeAwaitDrainDrainsEachRunnerBeforeReturning(t *testing.T) {
 	}
 
 	assert.True(t, w.completed.Load(), "the worker ran to its own completion")
-	assert.Equal(t, core.StateSucceeded, ft.JobState(t, db, id),
+	assert.Equal(t, core.StateSucceeded, ft.StateOf(t, db, id),
 		"the drained job recorded its success rather than being retried")
 }
 

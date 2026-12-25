@@ -17,7 +17,11 @@ func (a Attempt) explain(want core.JobState) string {
 	if a.Job.State == "" {
 		state = "was deleted"
 	}
-	text := []string{fmt.Sprintf("job %s (%s) %s, want %s", a.Job.ID, a.Job.Kind, state, want)}
+	job := a.Job.ID
+	if a.Job.Kind != "" {
+		job += " (" + a.Job.Kind + ")"
+	}
+	text := []string{fmt.Sprintf("job %s %s, want %s", job, state, want)}
 	if a.Run.ID != "" {
 		text = append(text, "  "+a.whatItDid())
 	}
@@ -35,12 +39,16 @@ func (a Attempt) whatItDid() string {
 	attempt := fmt.Sprintf("attempt %d", a.Run.Attempt)
 	outcome := core.RunOutcome(a.Run.Outcome)
 	switch {
-	case outcome == core.OutcomeSnooze && a.kindIsUnknown():
+	case outcome == core.OutcomeSnooze && a.ranNothing:
 		return attempt + " ran nothing: " + a.noWorker()
+	case outcome == core.OutcomeSnooze && a.Run.Superseded:
+		return attempt + " asked to snooze the job" + a.because()
 	case outcome == core.OutcomeSnooze:
 		return attempt + " snoozed the job" + a.because()
-	case outcome == core.OutcomeCancelled && a.Run.Superseded:
+	case outcome == core.OutcomeCancelled && !a.askedToCancel(): // its context was cancelled, with the job
 		return attempt + " was cancelled" + a.because()
+	case outcome == core.OutcomeCancelled && a.Run.Superseded:
+		return attempt + " asked to cancel the job" + a.because()
 	case outcome == core.OutcomeCancelled:
 		return attempt + " cancelled the job" + a.because()
 	}
@@ -49,16 +57,18 @@ func (a Attempt) whatItDid() string {
 	case outcome != core.OutcomeSuccess:
 		return attempt + " failed: " + a.Run.ErrorClass + a.because()
 	case a.Err != nil:
-		return attempt + " succeeded when its CompleteTx committed, and the error it returned after that was ignored: " +
+		return attempt + " succeeded when its CompleteTx committed, and the error after that was ignored: " +
 			indent(a.Err.Error())
 	}
-	return attempt + " succeeded: the worker returned no error"
+	return attempt + " succeeded: no error reached the runner"
 }
 
 // whatFollowed says what the attempt's end did to the job, and why. It is empty
 // when that needs no words.
 func (a Attempt) whatFollowed() []string {
 	switch {
+	case a.Job.State == "" && a.ranNothing:
+		return []string{"it was deleted before the attempt began, so nothing ran"}
 	case a.Job.State == "":
 		return []string{"the job was deleted while the attempt ran, so nothing the attempt returned was applied"}
 	case a.Run.Superseded && a.Job.State == string(core.StateCancelled):
@@ -71,9 +81,9 @@ func (a Attempt) whatFollowed() []string {
 	case core.StateRetryable:
 		return []string{a.nextDue()}
 	case core.StateScheduled:
-		if a.kindIsUnknown() {
+		if a.ranNothing {
 			return []string{
-				"the job waits for a runner that has one, until RunnerConfig.UnknownKindGrace has passed since its enqueue",
+				"the job waits for a runner that has one, until RunnerConfig.UnknownKindGrace is over",
 				a.nextDue(),
 			}
 		}
@@ -88,12 +98,12 @@ func (a Attempt) whatFollowed() []string {
 func (a Attempt) whyDiscarded() string {
 	class := core.ErrorClass(a.Run.ErrorClass)
 	switch {
-	case a.kindIsUnknown():
-		return a.noWorker() + ", and RunnerConfig.UnknownKindGrace has passed since the job's enqueue"
+	case a.ranNothing:
+		return a.noWorker() + ", and RunnerConfig.UnknownKindGrace is over"
 	case a.Err == nil:
-		return "the worker returned no error, but its result could not be stored"
-	case errors.Is(a.Err, core.ErrDecodeArgs):
-		return "the worker never ran, since it can't decode the job's args: " + showArgs(a.Job)
+		return "no error reached the runner, but the result could not be stored"
+	case errors.Is(a.Err, core.ErrDecodeArgs): // the runtime's own, or one a worker returned
+		return "its error says that args don't decode, which a retry can't change: " + showArgs(a.Job)
 	case class == core.ErrorPermanent || class == core.ErrorValidation:
 		return fmt.Sprintf("a %s error is not retried", class)
 	}
@@ -110,7 +120,7 @@ func (a Attempt) because() string {
 
 // nextDue says when the job is due again, and how long that is after the attempt.
 func (a Attempt) nextDue() string {
-	at := a.Job.ScheduledAt.UTC().Format("2006-01-02 15:04:05 MST")
+	at := showTime(a.Job.ScheduledAt.Round(time.Millisecond))
 	if a.Run.FinishedAt == nil {
 		return "next due " + at
 	}
@@ -121,9 +131,13 @@ func (a Attempt) nextDue() string {
 	return fmt.Sprintf("next due %s, in %s", at, wait.Round(time.Millisecond))
 }
 
-// kindIsUnknown reports whether the runner had no worker for the job's kind.
-func (a Attempt) kindIsUnknown() bool {
-	return a.Run.Error != nil && *a.Run.Error == core.ErrUnknownKind.Error()
+// askedToCancel reports whether the attempt itself asked to cancel its job.
+func (a Attempt) askedToCancel() bool {
+	if a.Result.Cancel {
+		return true
+	}
+	_, asked := errors.AsType[*core.CancelError](a.Err)
+	return asked
 }
 
 // noWorker says that no worker is registered for the job's kind.

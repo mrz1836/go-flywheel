@@ -934,9 +934,12 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 // and is logged at debug ("jobs: periodic fire skipped").
 //
 // Tick fires whether or not this Scheduler leads: the election gates only the
-// activities Run drives, so a host or a test that ticks by hand keeps doing
-// so. Each fire is idempotent on its bucket's unique key, so a Tick beside the
-// leader's own enqueues no bucket twice.
+// activities Run drives, so a host that ticks by hand keeps doing so. Each fire
+// is idempotent on its bucket's unique key, so a Tick beside the leader's own
+// enqueues no bucket twice.
+//
+// A test of a schedule doesn't need it: flywheeltest.New takes the same
+// SchedulerConfig, and its Env.Advance moves time to each fire.
 func (s *Scheduler) Tick(ctx context.Context) (int, error) {
 	if err := ensureUTCTimes(ctx, ctx, s.db, s.logger); err != nil {
 		return 0, err
