@@ -231,7 +231,8 @@ func TestCLIScheduleRmWarnsOnlyForADeclaredSlug(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, out, "removed nightly")
 	assert.Contains(t, out,
-		"warning: nightly is declared in "+cfg+"; flywheel serve re-creates it — remove it from the config to retire it")
+		"warning: nightly is declared in "+cfg+"; flywheel serve re-creates it — "+
+			"to retire it, remove it from the config, reload serve, then run this again")
 
 	out, err = runRoot(ctx, "--config", cfg, "schedule", "rm", "adhoc")
 	require.NoError(t, err)
