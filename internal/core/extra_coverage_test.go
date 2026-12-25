@@ -301,7 +301,7 @@ func TestDeleteFinishedJobsSurfacesRunDeleteError(t *testing.T) {
 	require.Error(t, err, "a failed run delete after ids are found surfaces an error")
 }
 
-// --- schedule.go validation and writer error branches -----------------------
+// --- cadence.go and schedule.go error branches ------------------------------
 
 // TestNextFireAfterRejectsBadCron proves nextFireAfter surfaces a cron parse
 // error for a malformed expression on the insert path.

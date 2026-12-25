@@ -338,16 +338,9 @@ func TestUpsertPeriodicInsertsARowRemovedMidUpsert(t *testing.T) {
 		ctx := context.Background()
 		spec := PeriodicSpec{Slug: "p", Kind: "test.mine", Every: time.Minute, Active: true}
 		require.NoError(t, UpsertPeriodic(ctx, db, spec))
-		var fired atomic.Bool
-		upserting := db.session()
-		hookStatements(t, upserting, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-			if !strings.HasPrefix(normalizeSQL(query), periodicUpdatePrefix) || fired.Swap(true) {
-				return nil
-			}
-			return DeletePeriodic(ctx, db, "p")
-		}})
-		require.NoError(t, UpsertPeriodic(ctx, upserting, spec))
-		require.True(t, fired.Load())
+		require.NoError(t, changeBefore(periodicUpdatePrefix)(t, db,
+			func(ex Executor) error { return UpsertPeriodic(ctx, ex, spec) },
+			func(ex Executor) error { return DeletePeriodic(ctx, ex, "p") }))
 		assert.Equal(t, "test.mine", mustPeriodic(t, db, "p").Kind)
 	})
 
