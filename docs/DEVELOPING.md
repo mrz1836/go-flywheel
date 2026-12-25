@@ -44,6 +44,9 @@ than documentation. Three jobs share them, side by side and with the race detect
 | `PostgreSQL 18` | Every test that needs PostgreSQL, chosen by `Postgres` or `PG` in its name | [`integration-postgres.yml`](../.github/workflows/integration-postgres.yml) |
 | `Outages and load (PostgreSQL 18)` | The tests that restart, stop or pause the server, and the load harness's | [`integration-postgres.yml`](../.github/workflows/integration-postgres.yml) |
 
+One PostgreSQL test runs in no job, because it needs a connection pooler. To run it, set `FLYWHEEL_TEST_POOLER_URL`
+([what it takes](CONVENTIONS.md#crash-and-outage-tests-kill-a-real-process-not-a-context)).
+
 On a pull request from a fork, `Test (Linux …)` is skipped, and `PostgreSQL 18` runs its tests as well as its own.
 
 To run the PostgreSQL tests yourself, use any PostgreSQL 18 server where you can create schemas, such as this one:

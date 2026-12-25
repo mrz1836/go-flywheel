@@ -92,6 +92,9 @@ env:
   FLYWHEEL_REQUIRE_POSTGRES: "1"
   # Use the toolchain declared in go.mod; never fetch one mid-build.
   GOTOOLCHAIN: local
+  # The tests that restart, stop or pause the server. The suite leaves out exactly these,
+  # and the other job runs exactly these, so a test can't fall between the two.
+  OUTAGE_TESTS: TestRestartPostgresComesBack|TestPausePostgresComesBack|TestOutageLongerThanLeaseDoesNotRunJobsTwicePostgres
 
 jobs:
   # ----------------------------------------------------------------------------------
@@ -141,9 +144,8 @@ jobs:
       # election's, which this job asserts beside their PostgreSQL twins. A pull request
       # from a fork runs every test, since GoFortress runs none there.
       TESTS: "${{ (inputs.every-test || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && '.' || 'Postgres|PG|^TestTwoSchedulersOnOneSQLiteFile$|^TestSoleSchedulerLeadsAtOnceAfterACrash$' }}"
-      # The tests this job leaves out. The first three stop and pause the server, and run
-      # in the other job. The last needs a connection pooler, which CI has none of.
-      LEFT_OUT: TestRestartPostgresComesBack|TestPausePostgresComesBack|TestOutageLongerThanLeaseDoesNotRunJobsTwicePostgres|TestListenerProbeFallsBackBehindPoolerPostgres
+      # The one test no job runs: it needs a connection pooler, and CI has none.
+      POOLER_TEST: TestListenerProbeFallsBackBehindPoolerPostgres
 
     steps:
       - &checkout
@@ -203,7 +205,7 @@ jobs:
         run: |
           set -euo pipefail
           go test -tags=integration -race -count=1 -timeout=15m -v \
-            -run "${TESTS}" -skip "^(${LEFT_OUT})\$" ./... 2>&1 | tee /tmp/integration-postgres.log
+            -run "${TESTS}" -skip "^(${OUTAGE_TESTS}|${POOLER_TEST})\$" ./... 2>&1 | tee /tmp/integration-postgres.log
 
       # --------------------------------------------------------------------
       # Prove that no PostgreSQL test was left out.
@@ -213,7 +215,7 @@ jobs:
       # in a file with the integration build tag must have reported PASS, with no case skipped.
       # --------------------------------------------------------------------
       - name: ✅ Assert every PostgreSQL test ran
-        run: ./scripts/postgres-tests-ran.sh /tmp/integration-postgres.log "${LEFT_OUT}"
+        run: ./scripts/postgres-tests-ran.sh /tmp/integration-postgres.log "${OUTAGE_TESTS}|${POOLER_TEST}"
 
       # --------------------------------------------------------------------
       # Prove the guarantees were actually exercised.
@@ -291,8 +293,8 @@ jobs:
       # --------------------------------------------------------------------
       # Crash and outage tests that act on the server itself.
       #
-      # Each case skips itself without FLYWHEEL_TEST_PG_CONTAINER, and a test whose cases
-      # skipped still reports PASS, so a skipped case fails this step too.
+      # The cases that act on the server skip themselves without FLYWHEEL_TEST_PG_CONTAINER,
+      # and their test still reports PASS, so a skipped case fails this step too.
       # --------------------------------------------------------------------
       - name: 🔌 Run the server restart, stop and pause tests
         env:
@@ -300,9 +302,9 @@ jobs:
         run: |
           set -euo pipefail
           go test -tags=integration -race -count=1 -timeout=15m -v \
-            -run 'TestRestartPostgresComesBack|TestPausePostgresComesBack|TestOutageLongerThanLeaseDoesNotRunJobsTwicePostgres' \
+            -run "^(${OUTAGE_TESTS})\$" \
             ./internal/apitest 2>&1 | tee /tmp/crash-outage.log
-          for name in TestRestartPostgresComesBack TestPausePostgresComesBack TestOutageLongerThanLeaseDoesNotRunJobsTwicePostgres; do
+          for name in ${OUTAGE_TESTS//|/ }; do
             if grep -qE "^--- PASS: ${name}\b" /tmp/crash-outage.log; then
               echo "  ✅ ${name}"
             else
