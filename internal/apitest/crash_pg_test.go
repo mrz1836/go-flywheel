@@ -65,10 +65,10 @@ func TestEffectKeyStabilityPostgres(t *testing.T) {
 	effectKeyStability(t, db)
 }
 
-// TestDropConnectionsCutsOnlyTheTaggedProcess drops the child's server-side
-// connections, checks the test's own survive, and checks the child's next query
-// is served by a fresh connection.
-func TestDropConnectionsCutsOnlyTheTaggedProcess(t *testing.T) {
+// TestDropConnectionsCutsOnlyTheTaggedProcessPostgres drops the child's
+// server-side connections, checks the test's own survive, and checks the child's
+// next query is served by a fresh connection.
+func TestDropConnectionsCutsOnlyTheTaggedProcessPostgres(t *testing.T) {
 	t.Parallel()
 	ownSQL, dsn := newCrashPostgresPool(t)
 	require.NoError(t, ownSQL.Ping())

@@ -72,9 +72,15 @@ common default, stated in the struct's doc comment (`RetentionOpts`, `IndexOpts`
 A behavior that must be proven against real PostgreSQL — anything depending on `FOR UPDATE SKIP LOCKED`,
 a partial index's plan, a real concurrent claim, or a server-side count — lives in a `*_pg_test.go` file
 in a function suffixed `Postgres` (`TestParentScopedControlsPostgres`,
-`TestInstallStorageParametersReachesAHostOwnedSchemaPostgres`). These run under `-tags=integration`
-against `FLYWHEEL_TEST_DATABASE_URL`; the SQLite-backed unit test of the same behavior keeps the plain
-name and runs everywhere. The suffix is what lets the two suites be selected apart.
+`TestInstallStorageParametersReachesAHostOwnedSchemaPostgres`). The file has the `integration` build tag, and
+its tests run against `FLYWHEEL_TEST_DATABASE_URL`. The SQLite-backed unit test of the same behavior keeps the
+plain name, has no tag, and runs everywhere.
+
+**The name decides whether CI runs the test.** CI's PostgreSQL job selects tests by name, because `go test`
+can't select them by build tag. So every test in a file with the `integration` tag has `Postgres` or `PG` in its
+name: the job would leave out one that doesn't, and still pass. `TestIntegrationTestsAreNamedForPostgres`, in
+`internal/docstest`, fails on such a name. It also fails on a test file that reads
+`FLYWHEEL_TEST_DATABASE_URL` without the tag, since the rule would not reach its tests.
 
 <br>
 
