@@ -150,6 +150,9 @@ sees. The helpers live in `internal/core/rows_test.go`:
 - **An interface never gains a method.** Every exported interface is one a host implements or satisfies,
   so a new method breaks it. Add an optional interface and detect it with a type assertion, as
   `DialectProvider` extends `Executor`.
+- **A new insert option can be checked in a test.** `flywheeltest.RequireEnqueued` compares it with the stored job, and
+  the table in [Testing your jobs](guides/testing.md#what-is-compared) says how.
+  `TestEnqueuedInsertOptionsAreAllCompared` fails on a field that is not compared.
 - **A changed default, a deprecation, or a removal drafts its release-note line** in the pull request's
   description, under Impact / Risk, including how to keep the old behavior.
 
@@ -354,7 +357,8 @@ two `go doc` traps, because both look right and neither works:
 
 - `go doc ./...` is invalid — `go doc` rejects the wildcard (*too many periods*). Use a per-package
   loop: `go doc .` (the facade), then `go doc ./internal/core` and `./internal/node` (the implementation
-  behind it), then `./config`, `./observers`, `./flywheelotel`, `./opsapi`, `./workers`, `./cmd/flywheel`.
+  behind it), then `./config`, `./observers`, `./flywheelotel`, `./flywheeltest`, `./opsapi`, `./pgxexec`,
+  `./workers`, `./cmd/flywheel`.
 - `go doc` has no build-tag support (no `-tags` flag, and `GOFLAGS=-tags` is ignored), so it cannot
   reach a package that is entirely behind a build tag. The `loadtest` package is proven with
   `go build -tags=loadtest ./loadtest/...` instead.
@@ -367,8 +371,11 @@ COHESION_SKIP_LINT=1 ./scripts/cohesion-check.sh   # skip the slow golangci-lint
 **The doc tests.** `go test ./internal/docstest/` holds [the index](README.md) to the pages that
 exist, the README's table to the guides, and every marked Go block to code that compiles. A block after a
 `<!-- snippet:NAME -->` line equals the region between `// snippet:NAME` and `// end snippet` in the page's
-test file: `runbook_test.go` for the runbook, `guide_some_page_test.go` for `docs/guides/some-page.md`.
-`upgrading_test.go` and `database_test.go` do the same for the upgrade guide and `DATABASE.md`.
+test file: `runbook_test.go` for the runbook, `guide_some_page_test.go` for `docs/guides/some-page.md`. A guide's
+block that shows a file's imports goes in `guide_some_page_imports_test.go` instead, where the formatter can't
+merge them with others.
+`upgrading_test.go` and `database_test.go` do the same for the upgrade guide and `DATABASE.md`, and
+`testing_failures_test.go` holds the failures the testing guide shows to what the helpers print.
 `internal/core/docs_counts_test.go` holds the schema guide's tables and indexes to the code, and
 `cmd/flywheel/config_test.go` loads every `yaml` block in the docs.
 

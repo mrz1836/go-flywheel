@@ -84,6 +84,9 @@ your transaction, they are two statements on it.
 In a batch, where the rows go is chosen once, by `BatchOpts`: an item whose own `InsertOpts.Exec` is set is
 refused with a `*ValidationError` rather than written outside your transaction.
 
+A test can prove that your code enqueues on its transaction: [look for the job through the transaction, and through the
+pool](guides/testing.md#in-a-transaction).
+
 ## The executor
 
 Every call that reaches the database takes a `flywheel.Executor`: as its `db` argument, a config's `DB` field,
@@ -863,7 +866,8 @@ control (`BulkJobs`, `CancelByParent` and the other `…ByParent` controls) comm
 runs on a pool; inside your transaction every batch waits for your commit.
 
 **In tests,** `flywheeltest.NewSQLDB(t)` returns the `*sql.DB` of a migrated SQLite file: open the ORM on it as an
-existing connection and wrap it with `WrapSQL`, and both see one database.
+existing connection and wrap it with `WrapSQL`, and both see one database. [Testing your
+jobs](guides/testing.md#choose-a-database) has the other databases a test can open.
 
 ## Writing an adapter
 

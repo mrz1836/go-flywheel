@@ -157,6 +157,9 @@ echo 'db: {sqlite: flywheel.db}' > flywheel.yaml
 flywheel jobs ls
 ```
 
+To check in a Go test that your code enqueues a job, and that its worker does the right thing, see [Testing your
+jobs](docs/guides/testing.md).
+
 <details>
 <summary><b>Use PostgreSQL</b></summary>
 <br>
@@ -345,6 +348,7 @@ Prometheus, OpenTelemetry, and stats in SQL.
 - **Fast pick-up** — runners poll, and an optional hub wakes them as soon as work commits, across processes with PostgreSQL's `LISTEN`/`NOTIFY` ([Faster pick-up](docs/guides/nodes-and-queues.md#faster-pick-up-with-listennotify))
 - **Ready-made workers** — `ExecWorker`, `ShellWorker`, `PythonWorker`, `MageWorker` and `HTTPWorker` need no job-specific Go ([Ready-made workers](docs/guides/workers-and-concurrency.md#ready-made-workers))
 - **Secrets stay out of the database** — a job names a password or a token, the ready-made workers read it when the job runs, and what a command prints is masked ([Secrets](docs/guides/local-daemon.md#secrets))
+- **Test helpers** — in an ordinary Go test, check what your code enqueued, run a job the way your runner would, and move time to its retry or its schedule without sleeping ([Testing your jobs](docs/guides/testing.md))
 
 **Operate**
 
