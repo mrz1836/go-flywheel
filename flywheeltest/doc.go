@@ -2,10 +2,25 @@
 // flywheel job runtime.
 //
 // Testing a background-job integration usually means standing up a database with
-// the runtime schema applied, enqueueing work, and waiting for a job to reach a
-// terminal state. This package packages those steps so a consumer's tests can do
-// them in one line each, against a real SQLite database or an isolated PostgreSQL
-// schema, with no bespoke harness of their own.
+// the runtime schema applied, then checking that the code under test enqueued the
+// right job, or waiting for a job to reach a terminal state. This package packages
+// those steps so a consumer's tests can do them in one line each, against a real
+// SQLite database or an isolated PostgreSQL schema, with no bespoke harness of
+// their own. The guide, docs/guides/testing.md, has complete tests to start from.
+//
+// # Checking what was enqueued
+//
+// Each check reads the jobs table through any flywheel.Executor. Pass a
+// transaction to see what the code under test enqueued in it before it commits,
+// or the pool to prove that nobody else sees that yet.
+//
+//   - [RequireEnqueued] fails the test unless exactly one job has the args given
+//     and every flywheel.InsertOpts field that is set, and returns the job. The
+//     failure shows the jobs that are there, the closest first, and how each one
+//     differs.
+//   - [RequireNotEnqueued] fails the test if there is any job of a kind.
+//   - [Enqueued] returns every job of a kind, oldest first, each an [EnqueuedJob]
+//     with its args decoded, to check some of the args, a count, or an order.
 //
 // # Databases
 //
@@ -36,7 +51,7 @@
 // every PostgreSQL test skipped. [RequirePostgresDSN] does the same for a test
 // that connects to the server itself.
 //
-// # Assertions
+// # Job states
 //
 //   - [JobState] reads a job's current state as a flywheel.JobState, which is
 //     empty when there is no such job. Compare it with flywheel.StateSucceeded, not

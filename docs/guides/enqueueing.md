@@ -43,6 +43,9 @@ On a Client built with `ClientOpts.Registry`, a zero `Queue`, `Priority`, `MaxAt
 `ExecutorClass` or `Tags` takes the kind's own defaults first: see
 [Worker defaults](deploys-and-kinds.md#worker-defaults).
 
+To check in a test that your code enqueues the job you expect, with these options, use
+[`flywheeltest.RequireEnqueued`](testing.md#check-what-was-enqueued).
+
 <br>
 
 ## Tags, metadata, and who enqueued a job

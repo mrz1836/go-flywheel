@@ -94,29 +94,34 @@ func guideSnippets(t *testing.T, page string) map[string]string {
 }
 
 // sourceSnippets returns each `// snippet:NAME` … `// end snippet` region of
-// a test file, by name, with one level of indentation removed and tabs read as
-// four spaces.
+// a test file, by name, with tabs read as four spaces. A region inside a function
+// loses one level of indentation. One whose marker is not indented holds whole
+// declarations: it keeps its indentation, and loses the blank line gofmt puts
+// after the last of them.
 func sourceSnippets(t *testing.T, source string) map[string]string {
 	t.Helper()
 	snippets := map[string]string{}
 	var (
-		name string
-		body strings.Builder
+		name, indent string
+		body         strings.Builder
 	)
 	for line := range strings.Lines(source) {
 		trimmed := strings.TrimSpace(line)
 		switch {
 		case name == "":
 			if n, ok := strings.CutPrefix(trimmed, "// snippet:"); ok {
-				name = n
+				name, indent = n, ""
+				if strings.HasPrefix(line, "\t") {
+					indent = "\t"
+				}
 			}
 		case trimmed == "// end snippet":
 			require.NotContains(t, snippets, name, "snippet %s is defined twice", name)
-			snippets[name] = body.String()
+			snippets[name] = strings.TrimRight(body.String(), "\n") + "\n"
 			name = ""
 			body.Reset()
 		default:
-			line = strings.TrimPrefix(line, "\t")
+			line = strings.TrimPrefix(line, indent)
 			body.WriteString(strings.ReplaceAll(line, "\t", "    "))
 		}
 	}

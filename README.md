@@ -453,7 +453,7 @@ From a developer laptop that also ran the database, PostgreSQL 17. The first two
 - [Batches and barriers](docs/guides/batches-and-barriers.md)
 - <a name="declared-periodics"></a><a name="overlap-and-catch-up"></a>[Periodic jobs](docs/guides/periodic-jobs.md)
 - [Executors and middleware](docs/guides/executors-and-middleware.md)
-- [Testing your jobs](https://pkg.go.dev/github.com/mrz1836/go-flywheel/flywheeltest)
+- [Testing your jobs](docs/guides/testing.md)
 
 </td>
 <td width="33%" valign="top">
