@@ -63,6 +63,89 @@ func TestApproveInvoiceEmailsNobodyBeforeTheCommit(t *testing.T) {
 
 // end snippet
 
+// snippet:run-one
+// EmailInvoiceWorker is the job's worker. Send reaches the mail server, or stands in for it in a test.
+type EmailInvoiceWorker struct {
+	Send func(ctx context.Context, invoiceID int) error
+}
+
+func (EmailInvoiceWorker) Kind() string { return "email_invoice" }
+
+func (w EmailInvoiceWorker) Work(ctx context.Context, job *flywheel.Job[EmailInvoice]) (flywheel.Result, error) {
+	return flywheel.Result{}, w.Send(ctx, job.Args.InvoiceID)
+}
+
+// RunnerConfig is the config the program builds its runner from.
+func RunnerConfig(db flywheel.Executor, worker EmailInvoiceWorker) flywheel.RunnerConfig {
+	registry := flywheel.NewRegistry()
+	flywheel.Register(registry, worker)
+	return flywheel.RunnerConfig{DB: db, Registry: registry, Queues: []string{"mail"}}
+}
+
+// serverDown is the error of a mail server that is down.
+type serverDown struct{}
+
+func (serverDown) Error() string { return "connection refused" }
+
+func TestEmailInvoiceIsRetriedWhenTheServerIsDown(t *testing.T) {
+	db := flywheeltest.NewDB(t)
+	worker := EmailInvoiceWorker{Send: func(context.Context, int) error { return serverDown{} }}
+	env := flywheeltest.New(t, flywheeltest.Config{Runner: RunnerConfig(db, worker)})
+
+	got := flywheeltest.Work(env, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{Queue: "mail"})
+
+	got.Require(t, flywheel.StateRetryable)
+}
+
+// end snippet
+
+// snippet:run-enqueued
+func TestApprovedInvoiceIsEmailed(t *testing.T) {
+	var emailed int
+	worker := EmailInvoiceWorker{Send: func(_ context.Context, invoiceID int) error {
+		emailed = invoiceID
+		return nil
+	}}
+	db := flywheeltest.NewDB(t)
+	env := flywheeltest.New(t, flywheeltest.Config{Runner: RunnerConfig(db, worker)})
+
+	if err := ApproveInvoice(env.Context(), flywheel.NewClient(db), db, 42); err != nil {
+		t.Fatal(err)
+	}
+	job := flywheeltest.RequireEnqueued(t, db, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{})
+	env.RunJob(job.ID).Require(t, flywheel.StateSucceeded)
+
+	if emailed != 42 {
+		t.Errorf("invoice %d was emailed, want 42", emailed)
+	}
+}
+
+// end snippet
+
+// TestGuideTestingRunsAtATime runs the guide's snippet that sets an Env's clock.
+func TestGuideTestingRunsAtATime(t *testing.T) {
+	t.Parallel()
+	db, start := flywheeltest.NewDB(t), nineOClock()
+	client := flywheel.NewClient(db)
+	worker := EmailInvoiceWorker{Send: func(context.Context, int) error { return nil }}
+
+	// snippet:run-at
+	env := flywheeltest.New(t, flywheeltest.Config{
+		Runner: RunnerConfig(db, worker),
+		Start:  start, // a time.Time, such as 9:00 on 2 March 2026
+	})
+	if err := ApproveInvoice(env.Context(), client, db, 42); err != nil {
+		t.Fatal(err)
+	}
+	job := flywheeltest.RequireEnqueued(t, db, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{ScheduleAt: &start})
+	got := env.RunJob(job.ID)
+	if !got.Run.StartedAt.Equal(start) {
+		t.Errorf("the job ran at %s, want %s", got.Run.StartedAt, start)
+	}
+	// end snippet
+	got.Require(t, flywheel.StateSucceeded)
+}
+
 // TestGuideTestingReadsJobs runs the guide's snippets that read what a check
 // returns.
 func TestGuideTestingReadsJobs(t *testing.T) {

@@ -5,14 +5,16 @@
 
 # Testing your jobs
 
-How to prove, in an ordinary Go test, that your code enqueued the right job, and how to choose the database that test
-runs on. The helpers are in the package `github.com/mrz1836/go-flywheel/flywheeltest`.
+How to prove, in an ordinary Go test, that your code enqueued the right job, and that your worker does the right thing
+with it. Also how to choose the database those tests run on. The helpers are in the package
+`github.com/mrz1836/go-flywheel/flywheeltest`.
 
 <br>
 
 ## Contents
 
 - [Check what was enqueued](#check-what-was-enqueued)
+- [Run one job](#run-one-job)
 - [Choose a database](#choose-a-database)
 
 <br>
@@ -220,6 +222,174 @@ if first := jobs[0].Args.InvoiceID; first != 7 {
   on the pool waits for it, and the test hangs. The databases below allow several connections.
 - **Arguments that don't decode fail `Enqueued`,** since the job's worker could not read them either. The message shows
   the arguments and the error.
+
+<br>
+
+## Run one job
+
+**`Work` enqueues a job, runs it once, and returns what happened.** The job runs the way your runner runs it in
+production: its arguments are decoded, your middleware wraps the worker, the timeout applies, and a panic is recovered.
+When `Work` returns, the attempt is over, so there is nothing to wait for.
+
+Give `New` the config your program builds its runner from, on the test's database. This test proves that an email is
+retried when the mail server is down:
+
+<!-- snippet:run-one -->
+```go
+// EmailInvoiceWorker is the job's worker. Send reaches the mail server, or stands in for it in a test.
+type EmailInvoiceWorker struct {
+    Send func(ctx context.Context, invoiceID int) error
+}
+
+func (EmailInvoiceWorker) Kind() string { return "email_invoice" }
+
+func (w EmailInvoiceWorker) Work(ctx context.Context, job *flywheel.Job[EmailInvoice]) (flywheel.Result, error) {
+    return flywheel.Result{}, w.Send(ctx, job.Args.InvoiceID)
+}
+
+// RunnerConfig is the config the program builds its runner from.
+func RunnerConfig(db flywheel.Executor, worker EmailInvoiceWorker) flywheel.RunnerConfig {
+    registry := flywheel.NewRegistry()
+    flywheel.Register(registry, worker)
+    return flywheel.RunnerConfig{DB: db, Registry: registry, Queues: []string{"mail"}}
+}
+
+// serverDown is the error of a mail server that is down.
+type serverDown struct{}
+
+func (serverDown) Error() string { return "connection refused" }
+
+func TestEmailInvoiceIsRetriedWhenTheServerIsDown(t *testing.T) {
+    db := flywheeltest.NewDB(t)
+    worker := EmailInvoiceWorker{Send: func(context.Context, int) error { return serverDown{} }}
+    env := flywheeltest.New(t, flywheeltest.Config{Runner: RunnerConfig(db, worker)})
+
+    got := flywheeltest.Work(env, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{Queue: "mail"})
+
+    got.Require(t, flywheel.StateRetryable)
+}
+```
+
+**An attempt that fails doesn't fail the test.** You say how it should end, by the state it should leave the job in:
+
+| The worker | The job is then |
+|---|---|
+| returned no error | `StateSucceeded` |
+| returned an error, panicked, or ran out of time | `StateRetryable` |
+| did so on the last attempt, or returned an error that is [not retried](workers-and-concurrency.md#what-an-error-does-to-a-job) | `StateDiscarded` |
+| returned `flywheel.Snooze` | `StateScheduled` |
+| returned `flywheel.Cancel` | `StateCancelled` |
+
+An `Env` differs from your runner in three ways. It runs one job at a time, whatever `Concurrency` says. It doesn't ask
+the `Limiter`. If the config has no `Logger`, the log goes to the test's output, which `go test` shows when the test fails.
+
+### When the job ends in another state
+
+`Require` says what the attempt did, and what that did to the job. This is what the test above prints if it wants
+`StateSucceeded`:
+
+```text
+job 01a2af05-354b-700f-b4cd-bd215eed8749 (email_invoice) is retryable, want succeeded
+  attempt 1 of 25 failed: transient: connection refused
+  next due 2026-03-02 09:00:01 UTC, in 1.034s
+```
+
+- **The attempt** has its number, how many the job may have, the [class of its
+  error](workers-and-concurrency.md#what-an-error-does-to-a-job), and the error.
+- **A retry or a snooze** says when the job is due again. The delay of a retry is partly random, so check the state, not
+  the exact time.
+- **A panic** adds its stack, down to your worker.
+- **A discarded job** says why it is not retried: the kind of error, arguments that don't decode, or no attempts left.
+- **A kind without a worker** is named. Usually the worker isn't registered in the config you gave `New`.
+
+### What came back
+
+| Field of the attempt | What it holds |
+|---|---|
+| `Job` | The job after the attempt, with the fields of [`GetJob`](finding-jobs.md#listing-jobs)'s result |
+| `Run` | The attempt as stored: its outcome, its error, its output |
+| `Result` | What the worker returned, with its follow-ups |
+| `Err` | The error the worker returned, so `errors.Is` works on it, or the one made of its panic |
+
+A follow-up is a job like any other, so check it with [`RequireEnqueued`](#check-what-was-enqueued). It stays where it is
+until you run it too.
+
+### A job your code enqueued
+
+**`RunJob` runs a job that is there already.** This test goes the whole way, from the approval to the email:
+
+<!-- snippet:run-enqueued -->
+```go
+func TestApprovedInvoiceIsEmailed(t *testing.T) {
+    var emailed int
+    worker := EmailInvoiceWorker{Send: func(_ context.Context, invoiceID int) error {
+        emailed = invoiceID
+        return nil
+    }}
+    db := flywheeltest.NewDB(t)
+    env := flywheeltest.New(t, flywheeltest.Config{Runner: RunnerConfig(db, worker)})
+
+    if err := ApproveInvoice(env.Context(), flywheel.NewClient(db), db, 42); err != nil {
+        t.Fatal(err)
+    }
+    job := flywheeltest.RequireEnqueued(t, db, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{})
+    env.RunJob(job.ID).Require(t, flywheel.StateSucceeded)
+
+    if emailed != 42 {
+        t.Errorf("invoice %d was emailed, want 42", emailed)
+    }
+}
+```
+
+Only that job runs, even when others are due before it. The test fails, with the reason, if your runner could not take
+the job now: it is finished or paused, it is due later, or it is on a queue the runner doesn't serve.
+
+### The clock
+
+**An `Env` has a clock of its own, which stands still while a job runs.** Every time the runtime stores comes from it. By
+default it follows the real time, and you can ignore it.
+
+To choose the time, set `Start`, and pass `env.Context()` to the code that enqueues. The context carries the clock:
+
+<!-- snippet:run-at -->
+```go
+env := flywheeltest.New(t, flywheeltest.Config{
+    Runner: RunnerConfig(db, worker),
+    Start:  start, // a time.Time, such as 9:00 on 2 March 2026
+})
+if err := ApproveInvoice(env.Context(), client, db, 42); err != nil {
+    t.Fatal(err)
+}
+job := flywheeltest.RequireEnqueued(t, db, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{ScheduleAt: &start})
+got := env.RunJob(job.ID)
+if !got.Run.StartedAt.Equal(start) {
+    t.Errorf("the job ran at %s, want %s", got.Run.StartedAt, start)
+}
+```
+
+Code that enqueues on another context uses the real time. Its job is then due in the `Env`'s future, and the failure
+says so:
+
+```text
+jobs: job 01a2af05-36d5-7a16-b788-88f1af573298 is due in 24h0m0s, at 2026-03-03 09:00:00 UTC
+  it was enqueued by another clock, at 2026-03-03 09:00:00 UTC, after the Env's 2026-03-02 09:00:00 UTC: pass env.Context() to the code that enqueues it
+```
+
+`env.Now()` returns the clock's time. `time.Now()` in your own code is still the real time.
+
+### What an `Env` can't do
+
+- **Shorten real time.** A timeout, `time.Sleep` and a network call in a worker take as long as they take. To test a
+  timeout, give the job a short one: `flywheel.InsertOpts{Timeout: 20 * time.Millisecond}`. The duration a run records
+  is zero, because the clock stands still.
+- **Run a job before its transaction commits.** No runner sees it until then. So `Work` refuses `InsertOpts.Exec`: enqueue
+  the job in your transaction, commit, and pass its id to `RunJob`.
+- **Outlive a failure in the worker.** A worker runs on the test's goroutine, so `t.Fatal` in it ends the test in the
+  middle of the attempt. Return an error from the worker instead, and check it in the test.
+- **Serve several tests.** It fails the test that `New` was given, so make one for each subtest. It can't be used in
+  `t.Cleanup`, or from two goroutines.
+- **Find a race.** Jobs run one at a time. To test what happens when several run at once, start a real
+  [`Node`](nodes-and-queues.md).
 
 <br>
 

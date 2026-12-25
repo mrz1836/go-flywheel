@@ -915,6 +915,7 @@ func (r *Runner) Run(ctx context.Context) error { return r.run(ctx, false) }
 // RunUntilIdle drives the dispatch loop until every job has reached a terminal
 // state, then returns. It is for a bounded process that drains the queue and
 // exits: it waits in real time for each retry and each job scheduled for later.
+// A test runs its jobs with flywheeltest.New instead, one at a time.
 //
 // A job of a kind this Runner does not register is not terminal until
 // RunnerConfig.UnknownKindGrace has passed since its enqueue: it is deferred,

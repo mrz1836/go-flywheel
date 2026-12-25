@@ -3,10 +3,11 @@
 //
 // Testing a background-job integration usually means standing up a database with
 // the runtime schema applied, then checking that the code under test enqueued the
-// right job, or waiting for a job to reach a terminal state. This package packages
-// those steps so a consumer's tests can do them in one line each, against a real
-// SQLite database or an isolated PostgreSQL schema, with no bespoke harness of
-// their own. The guide, docs/guides/testing.md, has complete tests to start from.
+// right job, running a job through its worker, or waiting for one to reach a
+// terminal state. This package packages those steps so a consumer's tests can do
+// them in one line each, against a real SQLite database or an isolated PostgreSQL
+// schema, with no bespoke harness of their own. The guide, docs/guides/testing.md,
+// has complete tests to start from.
 //
 // # Checking what was enqueued
 //
@@ -21,6 +22,21 @@
 //   - [RequireNotEnqueued] fails the test if there is any job of a kind.
 //   - [Enqueued] returns every job of a kind, oldest first, each an [EnqueuedJob]
 //     with its args decoded, to check some of the args, a count, or an order.
+//
+// # Running a job
+//
+// [New] returns an [Env], which runs jobs with the flywheel.RunnerConfig the program
+// uses in production: the same middleware, timeouts and retries. They run one at a
+// time on the test's own goroutine, so nothing has to be waited for.
+//
+//   - [Work] enqueues a job and runs one attempt of it.
+//   - [Env.RunJob] runs one attempt of a job that is there already, such as one the
+//     code under test enqueued, and fails the test when it can't be claimed now.
+//   - Both return an [Attempt]: the job and the run as stored, and the result and
+//     the error the worker returned. [Attempt.Require] fails the test unless the job
+//     is in the state given, and says what the attempt did instead.
+//   - [Env.Context] carries the Env's clock, for the code that enqueues.
+//     Config.Start sets the clock. Without it, the clock follows the real time.
 //
 // # Databases
 //

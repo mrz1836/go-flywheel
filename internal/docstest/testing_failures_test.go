@@ -1,6 +1,7 @@
 package docstest
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"regexp"
@@ -11,6 +12,7 @@ import (
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
+	"github.com/mrz1836/go-foundation/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -25,6 +27,9 @@ func enqueueForTomorrow(t *testing.T, db flywheel.Executor, emails ...EmailInvoi
 		require.NoError(t, err)
 	}
 }
+
+// nineOClock is the time the guide's tests start at when they set one.
+func nineOClock() time.Time { return time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC) }
 
 // messageTB keeps the message a check fails with, in place of failing the test.
 type messageTB struct {
@@ -43,7 +48,8 @@ func (m *messageTB) Fatal(args ...any) {
 }
 
 // TestGuideTestingShowsRealFailures holds the failures the guide shows to the
-// ones the checks print, but for the ids.
+// ones the helpers print, but for the ids and the delay of a retry, which is
+// random.
 func TestGuideTestingShowsRealFailures(t *testing.T) {
 	t.Parallel()
 	page, err := os.ReadFile("docs/guides/testing.md")
@@ -81,9 +87,24 @@ func TestGuideTestingShowsRealFailures(t *testing.T) {
 	}
 	nearMisses := failure(requireMail)
 
+	env := func(tb testing.TB) *flywheeltest.Env {
+		worker := EmailInvoiceWorker{Send: func(context.Context, int) error { return serverDown{} }}
+		return flywheeltest.New(tb, flywheeltest.Config{Runner: RunnerConfig(db, worker), Start: nineOClock()})
+	}
+	retried := failure(func(tb testing.TB) {
+		flywheeltest.Work(env(tb), EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{Queue: "mail"}).
+			Require(tb, flywheel.StateSucceeded)
+	})
+	dayLater := clock.WithClock(ctx, clock.NewFixedClock(nineOClock().Add(24*time.Hour)))
+	early, err := flywheel.Insert(dayLater, client, EmailInvoice{InvoiceID: 42}, flywheel.InsertOpts{Queue: "mail"})
+	require.NoError(t, err)
+	tooEarly := failure(func(tb testing.TB) { env(tb).RunJob(early) })
+
 	ids := regexp.MustCompile(`[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}`)
-	assert.Equal(t,
-		ids.ReplaceAllString(strings.Join([]string{nearMisses, nothingYet}, "\n---\n"), "ID"),
-		ids.ReplaceAllString(strings.Join(shown, "\n---\n"), "ID"),
-	)
+	delay := regexp.MustCompile(`next due 2026-03-02 09:00:0[01] UTC, in [0-9.]+m?s`)
+	fixed := func(failures []string) string {
+		text := ids.ReplaceAllString(strings.Join(failures, "\n---\n"), "ID")
+		return delay.ReplaceAllString(text, "next due SOON")
+	}
+	assert.Equal(t, fixed([]string{nearMisses, nothingYet, retried, tooEarly}), fixed(shown))
 }
