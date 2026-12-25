@@ -302,6 +302,19 @@ func TestReplaceSwapsTheDeclarations(t *testing.T) {
 	require.EqualError(t, err, `secret "dropped": not declared`)
 }
 
+// TestValueReadBeforeAReplaceIsMasked proves an attempt masks a value it read just
+// before a Replace dropped the secret's name.
+func TestValueReadBeforeAReplaceIsMasked(t *testing.T) {
+	t.Parallel()
+	const value = "hunter2-hunter2"
+	s := newTestSecrets(t, map[string]SecretSource{"token": {Value: value}})
+	require.NoError(t, s.Replace(nil))
+
+	masks := s.remember(map[string]string{"token": value})
+
+	assert.Equal(t, "[secret:token]", masks.mask(value, 100))
+}
+
 func TestZeroSecretsIsUsable(t *testing.T) {
 	t.Parallel()
 	var s Secrets

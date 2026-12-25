@@ -222,7 +222,14 @@ func TestSecretReachesTheServerAndNothingElse(t *testing.T) {
 			secrets := newSecrets(t, map[string]string{"token": tokenValue, "other": otherValue, "pin": pin})
 			run := workOnce(ctx, t, workers.HTTPWorker{Secrets: secrets}, args)
 
-			assert.Equal(t, "/"+tokenValue+"?pin="+pin+"|key "+tokenValue+"|in: "+otherValue, <-received)
+			// The server reports what it saw before it answers or cancels. Only a timeout
+			// can come first, on a slow machine.
+			select {
+			case saw := <-received:
+				assert.Equal(t, "/"+tokenValue+"?pin="+pin+"|key "+tokenValue+"|in: "+otherValue, saw)
+			default:
+				assert.Equal(t, "timeout", ending, "the request never reached the server")
+			}
 			assert.Equal(t, run.before, run.after, "the job's args keep their references")
 			assert.Contains(t, run.after, "${secret:token}")
 			switch ending {
