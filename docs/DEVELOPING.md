@@ -31,10 +31,30 @@ magex bench
 magex deps:update  # Go modules, linters and related tools
 ```
 
-The tests run on [GitHub Actions](https://github.com/mrz1836/go-flywheel/actions)
-([configuration](../.github/workflows/fortress.yml)), and the integration suite runs there on PostgreSQL 18
-([configuration](../.github/workflows/integration-postgres.yml)). [Verifying cohesion](CONVENTIONS.md#verifying-cohesion)
-has the commands to run that suite, and the full gate, yourself.
+[Verifying cohesion](CONVENTIONS.md#verifying-cohesion) has the full gate, to run before a pull request.
+
+### What CI runs
+
+[GitHub Actions](https://github.com/mrz1836/go-flywheel/actions) runs the tests of every pull request in three jobs,
+side by side and with the race detector:
+
+| Job | What it runs | Workflow |
+|---|---|---|
+| `Test (Linux)` | Every test that needs no PostgreSQL | [`fortress.yml`](../.github/workflows/fortress.yml) |
+| `PostgreSQL 18` | Every test that needs PostgreSQL, chosen by `Postgres` or `PG` in its name | [`integration-postgres.yml`](../.github/workflows/integration-postgres.yml) |
+| `Outages and load` | The tests that stop the server or kill workers, and the load harness's own | [`integration-postgres.yml`](../.github/workflows/integration-postgres.yml) |
+
+On a pull request from a fork, the first job doesn't run, and `PostgreSQL 18` runs its tests too.
+
+To run the PostgreSQL tests yourself, on any PostgreSQL 18 you can create schemas in:
+
+```bash
+docker run -d --name flywheel-test -e POSTGRES_PASSWORD=flywheel -p 5432:5432 postgres:18-alpine
+export FLYWHEEL_TEST_DATABASE_URL="postgres://postgres:flywheel@localhost:5432/postgres?sslmode=disable"
+go test -tags=integration -race -run 'Postgres|PG' ./...
+```
+
+Without `FLYWHEEL_TEST_DATABASE_URL` they skip themselves. To make that a failure, set `FLYWHEEL_REQUIRE_POSTGRES=1`.
 
 ### Where a test goes
 

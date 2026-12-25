@@ -24,17 +24,18 @@ import (
 const postgresURLVariable = "FLYWHEEL_TEST_" + "DATABASE_URL"
 
 var (
-	// testFunction matches the names go test runs: Test, then no lower-case letter.
-	testFunction = regexp.MustCompile(`^Test([^a-z]|$)`)
+	// testFunction matches the names go test runs without -bench: one of the
+	// three words, then no lower-case letter.
+	testFunction = regexp.MustCompile(`^(Test|Fuzz|Example)([^a-z]|$)`)
 	// postgresTest matches the names CI's PostgreSQL job selects.
 	postgresTest = regexp.MustCompile(`Postgres|PG`)
 )
 
 // TestIntegrationTestsAreNamedForPostgres holds every test that needs PostgreSQL
-// to a name CI's PostgreSQL job selects. A test in a file with the integration
-// tag fails here without Postgres or PG in its name: the job would leave it out
-// and stay green. So does a file without the tag that reads the server's address,
-// since its tests are not held to the name.
+// to a name CI's PostgreSQL job selects. A test, fuzz test or example in a file
+// with the integration tag fails here without Postgres or PG in its name: the job
+// would leave it out and stay green. So does a file without the tag that reads
+// the server's address, since its tests are not held to the name.
 func TestIntegrationTestsAreNamedForPostgres(t *testing.T) {
 	t.Parallel()
 	integrationFiles := 0
@@ -92,8 +93,8 @@ func checkTestNames(file string, source []byte) (integration bool, problems []st
 		case *ast.FuncDecl:
 			if integration && isTest(n) && !postgresTest.MatchString(n.Name.Name) {
 				problems = append(problems, fmt.Sprintf(
-					"%s: %s has neither Postgres nor PG in its name, so CI's PostgreSQL job leaves it out: rename it to %sPostgres",
-					fset.Position(n.Name.Pos()), n.Name.Name, n.Name.Name))
+					"%s: %s has neither Postgres nor PG in its name, so CI's PostgreSQL job leaves it out: end its name in Postgres",
+					fset.Position(n.Name.Pos()), n.Name.Name))
 			}
 		case *ast.BasicLit:
 			if integration || n.Kind != token.STRING {
@@ -137,22 +138,29 @@ func needsTag(expr constraint.Expr, tag string) bool {
 	return false
 }
 
-// isTest reports whether go test runs fn as a test. TestMain takes a *testing.M,
-// so it is not one.
+// isTest reports whether go test runs fn, and selects it by name: a test, a fuzz
+// test, whose seeds it runs, or an example. TestMain takes a *testing.M, so it is
+// none of them, and a benchmark runs only when asked for.
 func isTest(fn *ast.FuncDecl) bool {
-	params := fn.Type.Params
-	return fn.Recv == nil && testFunction.MatchString(fn.Name.Name) &&
-		params.NumFields() == 1 && types.ExprString(params.List[0].Type) == "*testing.T"
+	name, params := testFunction.FindStringSubmatch(fn.Name.Name), fn.Type.Params
+	if fn.Recv != nil || name == nil {
+		return false
+	}
+	if name[1] == "Example" {
+		return params.NumFields() == 0
+	}
+	want := map[string]string{"Test": "*testing.T", "Fuzz": "*testing.F"}[name[1]]
+	return params.NumFields() == 1 && types.ExprString(params.List[0].Type) == want
 }
 
 // TestCheckTestNames proves the check on short files, one for each decision.
 func TestCheckTestNames(t *testing.T) {
 	t.Parallel()
 	const (
-		tagged    = "//go:build integration\n\n"
-		badName   = "package p\n\nfunc TestClaim(t *testing.T) {}\n"
-		badRename = "rename it to TestClaimPostgres"
-		readsURL  = "package p\n\nvar dsn = os.Getenv(\"" + postgresURLVariable + "\")\n"
+		tagged   = "//go:build integration\n\n"
+		badName  = "package p\n\nfunc TestClaim(t *testing.T) {}\n"
+		whatToDo = "end its name in Postgres"
+		readsURL = "package p\n\nvar dsn = os.Getenv(\"" + postgresURLVariable + "\")\n"
 	)
 	for _, tc := range []struct {
 		name        string
@@ -163,10 +171,15 @@ func TestCheckTestNames(t *testing.T) {
 		{"Postgres in the name", tagged + "package p\n\nfunc TestClaimPostgres(t *testing.T) {}\n", true, ""},
 		{"PG in the name", tagged + "package p\n\nfunc TestClaimPGRace(t *testing.T) {}\n", true, ""},
 		{"neither in the name", tagged + badName, true, "p_test.go:5:6: TestClaim has neither"},
-		{"the message says what to do", tagged + badName, true, badRename},
+		{"the message says what to do", tagged + badName, true, whatToDo},
+		{"a fuzz test", tagged + "package p\n\nfunc FuzzClaim(f *testing.F) {}\n", true, "FuzzClaim has neither"},
+		{"an example", tagged + "package p\n\nfunc ExampleClient_claim() {}\n", true, "ExampleClient_claim has neither"},
+		{"a fuzz test and an example with the name", tagged + "package p\n\nfunc FuzzClaimPostgres(f *testing.F) {}\n\nfunc ExampleClient_onPostgres() {}\n", true, ""},
+		{"a benchmark", tagged + "package p\n\nfunc BenchmarkClaim(b *testing.B) {}\n", true, ""},
+		{"not a fuzz test or an example", tagged + "package p\n\nfunc FuzzClaim(t *testing.T) {}\n\nfunc ExampleClaim(n int) {}\n\nfunc Examples() {}\n", true, ""},
 		{"not a test", tagged + "package p\n\nfunc TestMain(m *testing.M) {}\n\nfunc (s suite) TestClaim(t *testing.T) {}\n\nfunc Testing(t *testing.T) {}\n\nfunc TestTwo(t *testing.T, n int) {}\n", true, ""},
-		{"the tag and a platform", "//go:build integration && unix\n\n" + badName, true, badRename},
-		{"the tag and not a platform", "//go:build !windows && integration\n\n" + badName, true, badRename},
+		{"the tag and a platform", "//go:build integration && unix\n\n" + badName, true, whatToDo},
+		{"the tag and not a platform", "//go:build !windows && integration\n\n" + badName, true, whatToDo},
 		{"the tag or a platform", "//go:build integration || unix\n\n" + badName, false, ""},
 		{"without the tag", "//go:build !integration\n\n" + badName, false, ""},
 		{"no constraint", badName, false, ""},

@@ -13,6 +13,7 @@
 #
 #  Tests that need no PostgreSQL run in GoFortress, not here. The exception is a pull
 #  request from a fork: GoFortress runs no tests on one, so this workflow runs them all.
+#  A manual run can do the same.
 #
 #  Repo-owned: this file is deliberately NOT part of the synced fortress-* set and does
 #  not depend on .github/actions/*, which the sync also owns. A repo-owned guarantee
@@ -64,6 +65,11 @@ on:
       - "LICENSE"
       - ".github/ISSUE_TEMPLATE/**"
   workflow_dispatch: # Allow manual triggering — bypasses paths-ignore
+    inputs:
+      every-test:
+        description: Run every test, not only those that need PostgreSQL
+        type: boolean
+        default: false
 
 # Security: Restrict default permissions (jobs must explicitly request what they need)
 permissions: {}
@@ -134,7 +140,7 @@ jobs:
       # it (docs/CONVENTIONS.md, "The Postgres test mirror"). The two SQLite tests are the
       # election's, which this job asserts beside their PostgreSQL twins. A pull request
       # from a fork runs every test, since GoFortress runs none there.
-      TESTS: "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '.' || 'Postgres|PG|^TestTwoSchedulersOnOneSQLiteFile$|^TestSoleSchedulerLeadsAtOnceAfterACrash$' }}"
+      TESTS: "${{ (inputs.every-test || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && '.' || 'Postgres|PG|^TestTwoSchedulersOnOneSQLiteFile$|^TestSoleSchedulerLeadsAtOnceAfterACrash$' }}"
       # The tests this job leaves out. The first three stop and pause the server, and run
       # in the other job. The last needs a connection pooler, which CI has none of.
       LEFT_OUT: TestRestartPostgresComesBack|TestPausePostgresComesBack|TestOutageLongerThanLeaseDoesNotRunJobsTwicePostgres|TestListenerProbeFallsBackBehindPoolerPostgres
@@ -157,14 +163,17 @@ jobs:
       # the fortress configuration machinery this workflow deliberately does not join.
       # go-version-file keeps the version correct without a second source of truth.
       #
-      # The cache is named by a hash of go.mod, the default, and the first run to finish
-      # after a change saves it. The other job hashes another file, so each has its own.
+      # The cache is named by a hash of the files in cache-dependency-path, and the first
+      # job to finish with that name saves it for all. go.mod alone, the default, is the API
+      # report's name for it, and go.sum alone the other job's. Those jobs are shorter and
+      # compile less, so this one would start from a cache that lacks most of what it needs.
       # --------------------------------------------------------------------
       - name: 🐹 Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.*
 
       - &wait-for-postgres
         # --------------------------------------------------------------------
@@ -201,7 +210,7 @@ jobs:
       #
       # The suite picks its tests by name, and a pattern that misses one would leave the
       # run green. This takes the names from the source instead of the pattern: every test
-      # in a file with the integration build tag must have reported PASS.
+      # in a file with the integration build tag must have reported PASS, with no case skipped.
       # --------------------------------------------------------------------
       - name: ✅ Assert every PostgreSQL test ran
         run: ./scripts/postgres-tests-ran.sh /tmp/integration-postgres.log "${LEFT_OUT}"
@@ -269,8 +278,7 @@ jobs:
     steps:
       - *checkout
 
-      # The cache is named by a hash of go.sum here. With the suite's name for it, this
-      # shorter job would save first, and the suite would compile what it lacks every time.
+      # go.sum gives this job a cache of its own (see the suite's Go toolchain step).
       - name: 🐹 Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
