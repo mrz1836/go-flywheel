@@ -137,9 +137,9 @@ func TestRetryBackoffIsAnchoredToTheDatabasePostgres(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			n, err := r.pollOnce(withProcessSkew(ctx, -time.Hour))
+			_, ran, err := StepRunner(withProcessSkew(ctx, -time.Hour), r)
 			require.NoError(t, err)
-			require.Equal(t, 1, n)
+			require.True(t, ran)
 			now := databaseNow(t, db)
 
 			row := loadJob(t, db, id)

@@ -305,6 +305,9 @@ func (d *sqliteDriver) Dequeue(
 // The claimable states and the class pair (the runner's class, and the empty
 // class a job any class may run carries) are bound, and the limit, the
 // runtime's own number, is written into the text.
+//
+// A change to what it claims is a change to postgresDriver.Dequeue and
+// canClaimSQL too.
 func selectClaimable(
 	ctx context.Context, ex Executor, queues []string, class ExecutorClass, claimAny bool, limit int, now time.Time,
 ) ([]jobRow, error) {

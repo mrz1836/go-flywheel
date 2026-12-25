@@ -19,7 +19,7 @@ import (
 // does register the kind can take it, and discard it once the window has passed.
 //
 // The database-backed tests run on a SimulatedClock and drive one claim at a time
-// through pollOnce. A FixedClock will not do: both drivers decide what is
+// through StepRunner. A FixedClock will not do: both drivers decide what is
 // claimable from the context clock, so a deferred job under a frozen clock never
 // becomes claimable again.
 
@@ -94,9 +94,9 @@ func (f *unknownKindFixture) runner(t *testing.T, reg *Registry, mutators ...fun
 // pollOne claims and settles exactly one job at the clock's current instant.
 func (f *unknownKindFixture) pollOne(t *testing.T, r *Runner) {
 	t.Helper()
-	n, err := r.pollOnce(f.ctx())
+	_, ran, err := StepRunner(f.ctx(), r)
 	require.NoError(t, err)
-	require.Equal(t, 1, n, "one job was claimable at %s", f.now())
+	require.True(t, ran, "one job was claimable at %s", f.now())
 }
 
 // loadJobRow reads one jobs row back.
@@ -497,7 +497,7 @@ func TestDispatchUnknownKindFinalizeErrorPropagates(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = r.pollOnce(context.Background())
+	_, _, err = StepRunner(context.Background(), r)
 	require.ErrorIs(t, err, finalizeErr)
 	requireDeferredResults(t, fd.finalizedResults(), 1)
 
@@ -551,9 +551,9 @@ func TestObserverSupersededUnknownKindDeferralFiresOnSupersede(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	claimed, err := r.pollOnce(context.Background())
+	_, ran, err := StepRunner(context.Background(), r)
 	require.NoError(t, err)
-	require.Equal(t, 1, claimed)
+	require.True(t, ran)
 	requireDeferredResults(t, pd.finalizedResults(), 1)
 
 	supersedes := obs.snapshotSupersedes()

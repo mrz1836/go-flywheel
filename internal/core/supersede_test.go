@@ -36,7 +36,7 @@ func TestSupersedeReplacesFinishForALostClaim(t *testing.T) {
 	dispatched := make(chan struct{})
 	go func() {
 		defer close(dispatched)
-		_, _ = r.pollOnce(ctx)
+		_, _, _ = StepRunner(ctx, r)
 	}()
 
 	// Take the claim away while the worker is mid-flight, then let it finish

@@ -77,9 +77,9 @@ func runOutcomeJob(t *testing.T, db Executor, w Worker[outcomeArgs], maxAttempts
 
 	id, err := Insert(ctx, NewClient(db), outcomeArgs{V: "x"}, InsertOpts{MaxAttempts: maxAttempts})
 	require.NoError(t, err)
-	claimed, err := r.pollOnce(ctx)
+	_, ran, err := StepRunner(ctx, r)
 	require.NoError(t, err)
-	require.Equal(t, 1, claimed)
+	require.True(t, ran)
 
 	runs := runsOf(t, db, id)
 	require.Len(t, runs, 1)
@@ -156,9 +156,9 @@ func cancelSuite(t *testing.T, open dbOpener) {
 		fn: resultErr(Result{}, fmt.Errorf("wrap: %w", Cancel(errOutcomeBoom))),
 	})
 	r := outcomeRunner(t, db, reg)
-	claimed, err := r.pollOnce(ctx)
+	_, ran, err := StepRunner(ctx, r)
 	require.NoError(t, err)
-	require.Equal(t, 1, claimed)
+	require.True(t, ran)
 
 	ids := pendingChildIDs(t, db, parentID, StateCancelled)
 	require.Len(t, ids, 1)

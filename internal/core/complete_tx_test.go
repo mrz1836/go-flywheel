@@ -160,9 +160,9 @@ func newLedgerEnv(t *testing.T, open dbOpener, fn ledgerWork, opts InsertOpts, m
 // run dispatches the job and waits for its attempt to finish.
 func (e *ledgerEnv) run(t *testing.T) {
 	t.Helper()
-	n, err := e.runner.pollOnce(context.Background())
+	_, ran, err := StepRunner(context.Background(), e.runner)
 	require.NoError(t, err)
-	require.Equal(t, 1, n, "the job was claimed")
+	require.True(t, ran, "the job was claimed")
 }
 
 // post writes job's ledger row on ex.
@@ -636,9 +636,9 @@ func completeTxFollowUpsSuite(t *testing.T, open dbOpener) {
 			return Result{}, tx.Commit(ctx)
 		}})
 		r := coopRunner(t, db, d, reg, false, nil, &recordingHandler{})
-		n, err := r.pollOnce(ctx)
+		_, ran, err := StepRunner(ctx, r)
 		require.NoError(t, err)
-		require.Equal(t, 1, n)
+		require.True(t, ran)
 
 		assert.EqualValues(t, 1, inTx, "the barrier fired inside the worker's transaction")
 

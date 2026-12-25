@@ -913,7 +913,8 @@ func (c *errCollector) take() error {
 func (r *Runner) Run(ctx context.Context) error { return r.run(ctx, false) }
 
 // RunUntilIdle drives the dispatch loop until every job has reached a terminal
-// state, then returns. It is the deterministic test driver.
+// state, then returns. It is for a bounded process that drains the queue and
+// exits: it waits in real time for each retry and each job scheduled for later.
 //
 // A job of a kind this Runner does not register is not terminal until
 // RunnerConfig.UnknownKindGrace has passed since its enqueue: it is deferred,
@@ -938,6 +939,9 @@ func (r *Runner) RunUntilIdle(ctx context.Context) error { return r.run(ctx, tru
 // reservations, and dispatches every claimed job into the pool without waiting
 // for it. A slow job therefore holds one slot, not the loop: the remaining slots
 // keep claiming.
+//
+// beforeClaim repeats what it does before a claim, for StepRunner: a change to one
+// belongs in the other.
 func (r *Runner) run(ctx context.Context, untilIdle bool) error {
 	if err := r.checkSchema(ctx); err != nil {
 		return err

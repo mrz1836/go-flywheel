@@ -426,9 +426,9 @@ func pollOneOn(t *testing.T, db Executor, reg *Registry, queue string) {
 		cfg.Driver = driverForTest(t, db)
 		cfg.Queues = []string{queue}
 	})
-	claimed, err := r.pollOnce(context.Background())
+	_, ran, err := StepRunner(context.Background(), r)
 	require.NoError(t, err)
-	require.Equal(t, 1, claimed)
+	require.True(t, ran)
 }
 
 // childByCase reads the follow-up whose args carry case c.
