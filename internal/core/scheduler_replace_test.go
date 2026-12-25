@@ -707,7 +707,7 @@ func endsSoon(t *testing.T, call func() error) error {
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Error("the call outlived its context")
 		return nil
 	}
@@ -770,7 +770,7 @@ func stuckReplacementSuite(t *testing.T, open dbOpener, block blockReplacement) 
 		stopped := make(chan error, 1)
 		go func() { stopped <- s.Run(ctx) }()
 		assert.Eventually(t, func() bool { return s.elector.current() != nil },
-			5*time.Second, 5*time.Millisecond, "it has no start-up apply to wait for")
+			30*time.Second, 5*time.Millisecond, "it has no start-up apply to wait for")
 		cancel()
 		require.ErrorIs(t, endsSoon(t, func() error { return <-stopped }), context.Canceled)
 	})

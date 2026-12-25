@@ -169,6 +169,42 @@ func TestResumeDoesNotBackfillSkippedFires(t *testing.T) {
 	resumeNoBackfillSuite(t, newDB(t))
 }
 
+// TestResumeReportsAScheduleItCannotFollow proves a resume and a skip of a row
+// that holds no schedule they can read say which, and leave the row as it was.
+func TestResumeReportsAScheduleItCannotFollow(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		cron   any
+		reason string
+		is     error
+	}{
+		"a malformed cron": {
+			cron: "CRON_TZ=UTC", is: errCronZoneAlone,
+			reason: `parse cron "CRON_TZ=UTC": expected a space and a schedule after the zone, as in "CRON_TZ=UTC 0 9 * * *"`,
+		},
+		"neither a cron nor an interval": {is: errPeriodicNoSchedule, reason: `jobs: periodic has no schedule: "s"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			ctx := fixedClockCtx(now)
+			require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: "s", Kind: "k", Every: time.Minute, Active: true}))
+			require.NoError(t, PausePeriodic(ctx, db, "s"))
+			mustExec(t, db, `UPDATE job_periodics SET interval_seconds = NULL, cron_expr = $1, next_run_at = $2`, tc.cron, now)
+			before := mustPeriodic(t, db, "s")
+
+			err := ResumePeriodic(ctx, db, "s")
+			require.ErrorIs(t, err, tc.is)
+			require.EqualError(t, err, `flywheel: resume periodic "s": `+tc.reason)
+			_, err = SkipMissedFires(ctx, db, "s")
+			require.ErrorIs(t, err, tc.is)
+			require.EqualError(t, err, `flywheel: skip missed fires "s": `+tc.reason)
+			assert.Equal(t, before, mustPeriodic(t, db, "s"))
+		})
+	}
+}
+
 // pauseIdempotentSuite proves pausing a paused schedule and resuming one that is
 // not paused change nothing — not even updated_at — and that both refuse an
 // unknown slug with ErrPeriodicNotFound.

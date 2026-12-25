@@ -10,6 +10,7 @@ import (
 
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
+	"github.com/robfig/cron/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -277,6 +278,14 @@ func TestIntervalBucketsGuardsAndBounds(t *testing.T) {
 		assert.Equal(t, []time.Time{t0, at(1), at(2), at(3)}, buckets)
 		assert.Equal(t, at(4), next)
 	})
+	t.Run("a start's fraction of a second and its zone are kept", func(t *testing.T) {
+		t.Parallel()
+		zone := time.FixedZone("ahead", 3600)
+		later := func(n int) time.Time { return at(n).Add(500 * time.Millisecond).In(zone) }
+		buckets, next := intervalBuckets(later(0), 60, at(2).Add(200*time.Millisecond), 10)
+		assert.Equal(t, []time.Time{later(0), later(1)}, buckets, "the third is due 300ms after now")
+		assert.Equal(t, later(2), next)
+	})
 }
 
 // TestCronBucketsRingBufferBounds pins the ring-buffer cap: the unbounded branch
@@ -309,13 +318,18 @@ func TestCronBucketsRingBufferBounds(t *testing.T) {
 	})
 	t.Run("a malformed expression is surfaced", func(t *testing.T) {
 		t.Parallel()
+		_, parseErr := cron.ParseStandard("not a cron")
+		require.Error(t, parseErr)
 		_, _, err := cronBuckets(context.Background(), "not a cron", t0, at(3), 10)
-		require.ErrorContains(t, err, "parse cron")
+		require.EqualError(t, err, `jobs: parse cron "not a cron": `+parseErr.Error())
 	})
 }
 
-// neverFires is a cron that parses and matches no time: 30 February.
-const neverFires = "0 0 30 2 *"
+// neverFires are crons that parse and match no time, 30 February: one that names a
+// wall-clock time, and one that runs in every hour. The second names a zone because
+// a schedule that took the zero time for a fire would move it by the zone's offset,
+// and UTC has none to show it.
+var neverFires = []string{"0 0 30 2 *", "CRON_TZ=America/New_York 0 * 30 2 *"} //nolint:gochecknoglobals // read-only
 
 // TestTickReportsACronThatNeverFires proves a stored cron that matches no time
 // fails its own fire and nothing else: the tick returns, with an error naming
@@ -324,12 +338,27 @@ const neverFires = "0 0 30 2 *"
 // one.
 func TestTickReportsACronThatNeverFires(t *testing.T) {
 	t.Parallel()
-	for _, limit := range []int{0, 10} {
-		requireReturns(t, func() {
-			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-			_, _, err := cronBuckets(context.Background(), neverFires, start, start.Add(time.Hour), limit)
-			assert.ErrorContains(t, err, neverFires)
+	for _, expr := range neverFires {
+		t.Run(expr, func(t *testing.T) {
+			t.Parallel()
+			tickReportsNeverFires(t, expr)
 		})
+	}
+}
+
+// tickReportsNeverFires is TestTickReportsACronThatNeverFires for expr.
+func tickReportsNeverFires(t *testing.T, expr string) {
+	t.Helper()
+	want := `jobs: cron "` + expr + `" matches no time within five years`
+	for _, limit := range []int{0, 10} {
+		// A walk from the cursor, and one that looks back from now.
+		for _, late := range []time.Duration{time.Hour, 48 * time.Hour} {
+			requireReturns(t, func() {
+				start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+				_, _, err := cronBuckets(context.Background(), expr, start, start.Add(late), limit)
+				assert.EqualError(t, err, want)
+			})
+		}
 	}
 
 	db := newDB(t)
@@ -338,11 +367,11 @@ func TestTickReportsACronThatNeverFires(t *testing.T) {
 	for _, slug := range []string{"broken", "healthy"} {
 		require.NoError(t, UpsertPeriodic(ctx, db, PeriodicSpec{Slug: slug, Kind: "k", Cron: "* * * * *", Active: true}))
 	}
-	mustExec(t, db, `UPDATE job_periodics SET cron_expr = $1, next_run_at = $2 WHERE slug = 'broken'`, neverFires, time.Time{})
+	mustExec(t, db, `UPDATE job_periodics SET cron_expr = $1, next_run_at = $2 WHERE slug = 'broken'`, expr, time.Time{})
 	sched := newScheduler(t, db)
 	requireReturns(t, func() {
 		n, err := sched.Tick(fixedClockCtx(now.Add(time.Minute)))
-		assert.ErrorContains(t, err, neverFires)
+		assert.ErrorContains(t, err, expr)
 		assert.Equal(t, 1, n, "the healthy definition fires")
 	})
 }
@@ -377,6 +406,13 @@ func TestCronBucketsIsCheapFromAnyCursor(t *testing.T) {
 		now.AddDate(-9, 0, 0), time.Date(2020, 2, 29, 0, 0, 0, 0, time.UTC), time.Date(2024, 2, 29, 0, 0, 0, 0, time.UTC),
 	}, got, "the cursor itself is a fire, then each one since")
 
+	requireReturns(t, func() {
+		got, next, err := cronBuckets(ctx, "0 0 1 1 *", ancient, now, 1000)
+		assert.NoError(t, err)
+		assert.Len(t, got, 401, "every New Year since the cursor, which are fewer than the limit")
+		assert.Equal(t, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), next)
+	})
+
 	// An interval counts from its cursor, however few of the missed fires are kept.
 	first := time.Date(2026, 3, 7, 0, 0, 30, 0, time.UTC)
 	got, next, err := cronBuckets(ctx, "@every 1m", first, now.Add(15*time.Second), 10)
@@ -392,6 +428,7 @@ func TestCronBucketsIsCheapFromAnyCursor(t *testing.T) {
 	cancel()
 	_, _, err = cronBuckets(ended, "* * * * *", now.Add(-time.Hour), now, 10)
 	require.ErrorIs(t, err, context.Canceled)
+	require.EqualError(t, err, "jobs: context canceled")
 }
 
 // TestTickRestartsAScheduleWithNoCursor proves a zero next_run_at beside a valid

@@ -9,6 +9,7 @@ import (
 
 	"github.com/mrz1836/go-foundation/clock"
 	"github.com/mrz1836/go-foundation/ids"
+	"github.com/robfig/cron/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -306,8 +307,10 @@ func TestDeleteFinishedJobsSurfacesRunDeleteError(t *testing.T) {
 // error for a malformed expression on the insert path.
 func TestNextFireAfterRejectsBadCron(t *testing.T) {
 	t.Parallel()
+	_, parseErr := cron.ParseStandard("not a cron")
+	require.Error(t, parseErr)
 	_, err := nextFireAfter(PeriodicSpec{Cron: "not a cron"}, time.Now())
-	require.Error(t, err, "a malformed cron expression is surfaced")
+	require.EqualError(t, err, `flywheel: parse cron "not a cron": `+parseErr.Error())
 }
 
 // TestUpsertPeriodicSurfacesLoadError proves UpsertPeriodic surfaces a failure of

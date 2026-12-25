@@ -745,6 +745,7 @@ func TestCronWithAZoneAndNoFieldsIsRefused(t *testing.T) {
 			require.NotPanics(t, func() {
 				err := PeriodicSpec{Slug: "s", Kind: "k", Cron: expr}.validate()
 				require.ErrorIs(t, err, ErrValidation)
+				require.ErrorIs(t, err, errCronZoneAlone, "and what the parser said is beneath it")
 				assert.EqualError(t, err, want)
 				_, err = NextPeriodicFires(PeriodicView{Cron: expr}, utc(t, "2026-01-01 00:00"), 1)
 				require.ErrorIs(t, err, ErrValidation)
