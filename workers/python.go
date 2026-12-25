@@ -60,6 +60,12 @@ type PythonWorker struct {
 	MaxOutputBytes int
 	// PermanentExitCodes are exit codes treated as permanent failures (no retry).
 	PermanentExitCodes []int
+	// Secrets resolves the ${secret:NAME} references in Env values and Stdin when an
+	// attempt starts, and masks their values in the captured streams and the error.
+	// A command line is no place for a secret, since other users of the machine can
+	// read it, so a reference in Script, Module, Inline or Args is left as it is. Nil leaves
+	// every reference as it is and masks nothing.
+	Secrets *Secrets
 	// lookPath resolves an interpreter name to a path; nil uses exec.LookPath. It is
 	// the injectable seam that makes interpreter resolution testable.
 	lookPath func(string) (string, error)
@@ -75,8 +81,7 @@ func (w PythonWorker) Work(ctx context.Context, job *flywheel.Job[PythonArgs]) (
 	if err != nil {
 		return flywheel.Result{}, err
 	}
-	out, runErr := runProcess(ctx, inv, w.EnvAllowlist, w.MaxOutputBytes)
-	return flywheel.Result{Output: out}, runErr
+	return runCommand(ctx, PythonKind, inv, w.EnvAllowlist, w.MaxOutputBytes, w.Secrets)
 }
 
 // Classify reuses the shared exec classification: a missing interpreter or a

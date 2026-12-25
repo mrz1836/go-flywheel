@@ -87,6 +87,12 @@ type ExecWorker struct {
 	// PermanentExitCodes are exit codes treated as permanent failures (no retry).
 	// By default every non-zero exit is transient and retried.
 	PermanentExitCodes []int
+	// Secrets resolves the ${secret:NAME} references in Env values and Stdin when an
+	// attempt starts, and masks their values in the captured streams and the error.
+	// A command line is no place for a secret, since other users of the machine can
+	// read it, so a reference in Command or Args is left as it is. Nil leaves
+	// every reference as it is and masks nothing.
+	Secrets *Secrets
 }
 
 // Kind names the exec job kind.
@@ -100,8 +106,7 @@ func (w ExecWorker) Work(ctx context.Context, job *flywheel.Job[ExecArgs]) (flyw
 	if a.Command == "" {
 		return flywheel.Result{}, flywheel.Permanent(errors.New("exec: command is required"))
 	}
-	out, err := runProcess(ctx, execInvocation(a), w.EnvAllowlist, w.MaxOutputBytes)
-	return flywheel.Result{Output: out}, err
+	return runCommand(ctx, ExecKind, execInvocation(a), w.EnvAllowlist, w.MaxOutputBytes, w.Secrets)
 }
 
 // Classify makes an unresolvable command (not found / not executable, whether
@@ -126,6 +131,20 @@ type execInvocation struct {
 	TimeoutSeconds int
 }
 
+// runCommand runs inv as one attempt of a job of kind, with the secrets its env and
+// stdin refer to. The Result holds no output when a secret cannot be resolved,
+// since the command never ran.
+func runCommand(
+	ctx context.Context, kind string, inv execInvocation, allow []string, maxOut int, secrets *Secrets,
+) (flywheel.Result, error) {
+	held, err := secrets.resolve(&inv.Env, &inv.Stdin)
+	if err != nil {
+		return flywheel.Result{}, fmt.Errorf("%s: %w", kind, err)
+	}
+	out, err := runProcess(ctx, inv, allow, maxOut, held)
+	return flywheel.Result{Output: out}, held.maskError(err)
+}
+
 // processWaitDelay is how long an attempt waits, once its command has exited or
 // been killed, for the processes that still hold the command's output to let go.
 const processWaitDelay = 5 * time.Second
@@ -138,9 +157,10 @@ const processWaitDelay = 5 * time.Second
 // (e.g. command not found) is wrapped so classify can mark it permanent. Every
 // failure kills the command's process group. allow is the host-env allowlist
 // (nil uses the safe default, empty passes nothing); maxOut caps each captured
-// stream (<= 0 uses the 64 KiB default). The ExecOutput is always returned — even
-// on error — so the audit trail records what the command produced.
-func runProcess(ctx context.Context, inv execInvocation, allow []string, maxOut int) (ExecOutput, error) {
+// stream (<= 0 uses the 64 KiB default), and held masks it. The ExecOutput is
+// always returned — even on error — so the audit trail records what the command
+// produced. The error's text is not masked yet: runCommand does that.
+func runProcess(ctx context.Context, inv execInvocation, allow []string, maxOut int, held attemptSecrets) (ExecOutput, error) {
 	if inv.TimeoutSeconds > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(inv.TimeoutSeconds)*time.Second)
@@ -149,8 +169,8 @@ func runProcess(ctx context.Context, inv execInvocation, allow []string, maxOut 
 	if maxOut <= 0 {
 		maxOut = defaultMaxOutputBytes
 	}
-	stdout := &cappedBuffer{cap: maxOut}
-	stderr := &cappedBuffer{cap: maxOut}
+	stdout := &cappedBuffer{cap: held.captureLimit(maxOut)}
+	stderr := &cappedBuffer{cap: held.captureLimit(maxOut)}
 
 	cmd := exec.CommandContext(ctx, inv.Command, inv.Args...) //nolint:gosec // workers intentionally run operator-configured commands
 	cmd.Env = buildEnv(allow, inv.Env)
@@ -170,8 +190,8 @@ func runProcess(ctx context.Context, inv execInvocation, allow []string, maxOut 
 		runErr = cmd.Run()
 	}
 	out := ExecOutput{
-		Stdout:     stdout.String(),
-		Stderr:     stderr.String(),
+		Stdout:     held.mask(stdout.String(), maxOut),
+		Stderr:     held.mask(stderr.String(), maxOut),
 		DurationMs: time.Since(start).Milliseconds(),
 	}
 	if cmd.ProcessState != nil {
