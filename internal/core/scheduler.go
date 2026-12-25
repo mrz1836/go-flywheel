@@ -52,15 +52,22 @@ type Scheduler struct {
 	statsAnomalyLog bool
 	stats           statsState
 
-	// The declared periodics (scheduler_periodics.go). periodics is the validated
-	// copy of SchedulerConfig.Periodics and never changes after construction;
-	// reconcileInterval is zero when the reconcile pass is off.
-	periodics         []PeriodicSpec
+	// The declared periodics (scheduler_periodics.go). reconcileInterval is zero
+	// when the reconcile pass is off.
 	reconcileInterval time.Duration
-	// periodicsMu guards the start-up apply's retry state: the declarations Run
-	// could not apply, and whether a failure has been logged since the last
-	// success. Run's apply and the reconcile activity run on different goroutines.
+	// periodicsTurn is a one-slot turn (takePeriodicsTurn) held by whatever writes
+	// definitions from the fields below, the start-up apply, the reconcile pass or
+	// ReplacePeriodics, from before it reads them until its writes are done, so none
+	// writes one that has been replaced meanwhile. It is taken before a transaction
+	// and never inside one: on SQLite one connection may be all there is.
+	periodicsTurn chan struct{}
+	// periodicsMu guards the fields below, and is held only to read or set them,
+	// never across a database call. periodics is a validated copy of
+	// SchedulerConfig.Periodics, or of the last ReplacePeriodics' specs;
+	// pendingPeriodics are those Run could not apply yet, and applyFailed is
+	// whether a failure has been logged since the last success.
 	periodicsMu      sync.Mutex
+	periodics        []PeriodicSpec
 	pendingPeriodics []PeriodicSpec
 	applyFailed      bool
 
@@ -105,8 +112,8 @@ type SchedulerConfig struct {
 	// would be choosing a dialect it was never told.
 	Driver Driver
 	// Logger logs tick and sweep failures, the re-creation of a declared
-	// periodic that went missing, and a declared periodic a start finds paused.
-	// Optional; defaults to slog.Default().
+	// periodic that went missing, and a declared periodic that a start or
+	// ReplacePeriodics finds paused. Optional; defaults to slog.Default().
 	Logger *slog.Logger
 	// Observer receives a SweepEvent after each stuck-lease reclaim pass, so sweep
 	// timing joins the same telemetry stream as claims and finalizes. Optional;
@@ -267,7 +274,8 @@ type SchedulerConfig struct {
 	// on start with UpsertPeriodic's semantics — a missing definition is inserted, a
 	// changed one updated, an unchanged one keeps its next_run_at cursor — so every
 	// restart re-applies the whole declaration, Active included, and never the
-	// pause.
+	// pause. ReplacePeriodics changes the declaration without a restart, and then
+	// what follows holds for its specs.
 	//
 	// The declaration's Active and an operator's pause are two switches, and a
 	// definition fires only when it is active and not paused. A declared definition
@@ -286,23 +294,26 @@ type SchedulerConfig struct {
 	// rebuilt from migrations under a running node, a DeletePeriodic — and logs each
 	// re-creation once, at warn. It only ever inserts: a definition that exists —
 	// deactivated with SetPeriodicActive, paused, edited by hand — is left exactly
-	// as it is until the next start, and one this host does not declare is never
-	// touched. A re-created definition fires next at its first fire time after the
-	// re-creation; the fires it missed while gone are not backfilled.
+	// as it is until the next start or ReplacePeriodics, and one this host does not
+	// declare is never touched. A re-created definition fires next at its first
+	// fire time after the re-creation; the fires it missed while gone are not
+	// backfilled.
 	//
 	// Retire a declared definition by removing it here first, on every host that
 	// declares it, and deleting its row second: a row deleted while it is still
-	// declared comes back.
+	// declared comes back. Removing it leaves the row active, and firing, until
+	// then; removing it with ReplacePeriodics switches it off.
 	//
 	// Every definition is validated, and slugs must be unique, when the Scheduler
 	// is constructed. A PeriodicSpec's zero Active is inactive, so a definition
-	// meant to fire says Active: true. Nil (the default) declares nothing, and the
-	// Scheduler then reads and writes job_periodics exactly as without the field.
+	// meant to fire says Active: true. Nil (the default) declares nothing.
 	Periodics []PeriodicSpec
 	// ReconcileInterval is the cadence at which missing declared periodics are
 	// re-created. Zero selects one minute — a pass with nothing missing is one
-	// indexed read and writes nothing; a negative value disables the pass. It has
-	// no effect without Periodics.
+	// indexed read and writes nothing, and one with nothing declared does not touch
+	// the database; a negative value disables the pass. The pass runs whether or not
+	// Periodics declares anything, so what ReplacePeriodics declares later is kept
+	// present too.
 	//
 	// Disabling the pass does not disable the start-up apply's retry: declarations
 	// Run could not apply — the database was unreachable, or refused one — are
@@ -326,8 +337,8 @@ type SchedulerConfig struct {
 	// drives: the periodic tick, the lease sweep, retention, the queue-health
 	// pulse, the stats rollup, the queue samples, and the reconcile pass.
 	// Every Scheduler still applies its declared Periodics on start, and Tick,
-	// Sweep, PruneRetention, RollupStats, ReconcilePeriodics and SampleHealth
-	// act whether or not it leads.
+	// Sweep, PruneRetention, RollupStats, ReconcilePeriodics, ReplacePeriodics and
+	// SampleHealth act whether or not it leads.
 	//
 	// The leader stands down at its own deadline, a lease less one renewal
 	// interval after the start of its last successful renewal, by its monotonic
@@ -447,6 +458,7 @@ func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
 		queueSampleInterval:  max(cfg.QueueSampleInterval, 0),
 		queueSampleRetention: cfg.QueueSampleRetention,
 		wakeups:              cfg.Wakeups,
+		periodicsTurn:        make(chan struct{}, 1),
 	}
 	if s.logger == nil {
 		s.logger = slog.Default()
@@ -713,9 +725,11 @@ func (s *Scheduler) runActivities(ctx context.Context, activities []*activity) {
 // Retention, the health heartbeat, and the queue samples stay opt-in structurally rather than by a
 // disabled ticker: no interval, no goroutine. A capability that is off should
 // cost nothing, not tick into a branch that returns early. The reconcile
-// activity follows the same rule: it runs only with Periodics declared, and with
-// the pass disabled only while a start-up apply that failed is waiting to be
-// retried — its goroutine exits once the retry lands.
+// activity follows the same rule by its interval: with the pass disabled it runs
+// only while a start-up apply that failed is waiting to be retried, and its
+// goroutine exits once the retry lands. With the pass on it runs even when
+// nothing is declared yet, since ReplacePeriodics can declare the first
+// definition while Run runs; until then its pass returns without a query.
 func (s *Scheduler) activities() []*activity {
 	// Every activity but the reconcile runs on the leader alone; the reconcile
 	// gates its own pass, since every Scheduler retries its start-up apply.

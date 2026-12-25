@@ -469,13 +469,13 @@ imported — counts as the discard when its job is discarded at that attempt, an
 `paused_at`, `paused_by_type`, `paused_by_id`, `paused_reason`, `source`, `overlap_policy`,
 `catch_up_policy`, and `max_catch_up`. A schedule fires only when
 `is_active` is true and `paused_at` is NULL. `is_active` is the declaration's switch, which a host
-declaring the schedule in `SchedulerConfig.Periodics` re-applies on every start; `paused_at` is when an
-operator paused it with `PausePeriodic`, NULL while it is not paused, and nothing that declares a schedule
-writes it. `paused_by_type`, `paused_by_id`, and `paused_reason` are the actor who paused it, empty while
+declaring the schedule in `SchedulerConfig.Periodics` re-applies on every start, and `ReplacePeriodics`
+when it is called; `paused_at` is when an operator paused it with `PausePeriodic`, NULL while it is not
+paused, and nothing that declares a schedule writes it. `paused_by_type`, `paused_by_id`, and `paused_reason` are the actor who paused it, empty while
 it is not paused. A paused schedule's `next_run_at` stays where the pause found it; `ResumePeriodic` moves
-one that has passed to the first fire after now. `source` is `declared` when a scheduler's start or reconcile last
-wrote the definition, `upserted` when `UpsertPeriodic` did, and empty on a row no release since the
-column was added has written. `overlap_policy` (`allow` or `skip`), `catch_up_policy` (`missed`, `latest`,
+one that has passed to the first fire after now. `source` is `declared` when a scheduler's start,
+`ReplacePeriodics` or reconcile last wrote the definition, `upserted` when `UpsertPeriodic` did, and empty
+on a row no release since the column was added has written. `overlap_policy` (`allow` or `skip`), `catch_up_policy` (`missed`, `latest`,
 or `none`), and `max_catch_up` (the cap on `missed`, 0 for the scheduler's `BackfillCap`) are the
 schedule's policies ([Overlap and catch-up](guides/periodic-jobs.md#overlap-and-catch-up)), written on every upsert
 like `is_active`; each column's default is the behavior every schedule had before it existed. A row your
@@ -1520,8 +1520,8 @@ or by checking `Origin` against your own in `Authorize`.
 #### What is not exposed
 
 - **`UpsertPeriodic`, `DeletePeriodic` and `SetPeriodicActive`.** A schedule's definition belongs to your
-  code, which declares it at start: one changed over HTTP is undone by the next deploy. Pause and resume are
-  the switch an operator needs.
+  code, which declares it at start or with `ReplacePeriodics`: one changed over HTTP is undone by the next of
+  either. Pause and resume are the switch an operator needs.
 - **Enqueueing.** A job's arguments are typed by your workers, and a new job is your application's business,
   not an operator's control.
 - **`RetryJob`.** `/retry` calls `RetryJobWithOptions`, whose zero options are `RetryJob`.

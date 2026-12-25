@@ -1390,7 +1390,7 @@ outage say, see [Skipping fires a schedule missed](#skipping-fires-a-schedule-mi
 
 **Retiring a declared schedule.** Order matters:
 
-1. Remove it from the declarations — `Periodics`, or the `schedules:` list — and deploy that to every
+1. Remove it from the declarations — `Periodics`, a `ReplacePeriodics` call, or the `schedules:` list — on every
    node that runs a scheduler. During a rolling deploy, a node still running the old declarations
    re-creates the row.
 2. Then delete the row with `DeletePeriodic` or `flywheel schedule rm`. `flywheel serve` also disables a
@@ -1407,9 +1407,9 @@ paused.
 `ResumePeriodic` (`flywheel schedule resume <slug> --reason …`) releases it: a next fire still ahead is kept,
 and the fires it missed while paused are not run. `SetPeriodicActive(false)` (`flywheel schedule
 disable`) is the declaration's switch instead: it holds while the scheduler runs — the reconcile only
-inserts, and never re-activates — but the next start re-applies the declaration, `Active` included. To
-turn a schedule off in code, declare it with `Active: false`, or remove it from the CLI's file. A schedule
-fires only when it is active and not paused; `flywheel schedule ls` shows both.
+inserts, and never re-activates — but the next start, or `ReplacePeriodics`, re-applies the declaration,
+`Active` included. To turn a schedule off in code, declare it with `Active: false`, or remove it from the
+CLI's file. A schedule fires only when it is active and not paused; `flywheel schedule ls` shows both.
 
 **Running a schedule now.** When a run is needed before its next fire — the one a pause skipped, or a
 re-run once a fix is in — trigger it: `TriggerPeriodic` (`flywheel schedule trigger <slug> --reason …`)
@@ -1439,8 +1439,8 @@ its default).
 |---|---|---|
 | `jobs: declared periodic was missing and has been re-created` | warn | a declared definition's row was gone and this scheduler re-created it — fields `slug`, `kind`, `next_run_at` |
 | `jobs: declared periodic apply failed` | error | `Run` could not apply some declarations at start (`pending` says how many); they are retried every `retry_in` until they land — the reconcile cadence, or a minute with the pass off. Meanwhile the reconcile keeps every other declared definition present |
-| `jobs: declared periodics applied` | info | the retry landed every declaration |
-| `jobs: declared periodic is paused` | info | a start applied a declaration to a schedule an operator paused; it stays paused, and fires nothing, until `ResumePeriodic` — fields `slug`, `paused_at`, and `paused_by_type`, the kind of actor who paused it. Logged once per start for each |
+| `jobs: declared periodics applied` | info | after a failed apply, the retry landed every declaration, or `ReplacePeriodics` applied a new one in its place |
+| `jobs: declared periodic is paused` | info | a start, or `ReplacePeriodics`, applied a declaration to a schedule an operator paused; it stays paused, and fires nothing, until `ResumePeriodic` — fields `slug`, `paused_at`, and `paused_by_type`, the kind of actor who paused it. Logged once per start or call for each |
 | `jobs: periodic reconcile failed` | error | a reconcile pass hit a database error; the next pass retries |
 | `jobs: periodic fire skipped` | debug | a schedule's policy skipped one of its buckets: `reason` `overlap` when its previous fire was still live (`OverlapSkip`), `catch-up` when its newest bucket was later than the grace (`CatchUpNone`) — fields `slug`, `bucket`, `reason`. See [Skipping fires a schedule missed](#skipping-fires-a-schedule-missed) |
 

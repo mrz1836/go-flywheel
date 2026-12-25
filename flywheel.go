@@ -218,6 +218,7 @@ type (
 	RebuildResult         = core.RebuildResult
 	RecentFailuresParams  = core.RecentFailuresParams
 	Registry              = core.Registry
+	ReplacePeriodicsOpts  = core.ReplacePeriodicsOpts
 	ReplayOpts            = core.ReplayOpts
 	Result                = core.Result
 	RetentionOpts         = core.RetentionOpts

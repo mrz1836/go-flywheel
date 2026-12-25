@@ -90,8 +90,9 @@ type PeriodicSource string
 
 // The paths that write a periodic definition.
 const (
-	// PeriodicDeclared is a definition a Scheduler applied from
-	// SchedulerConfig.Periodics at its start, or re-created in its reconcile.
+	// PeriodicDeclared is a definition a Scheduler declares: it applied it from
+	// SchedulerConfig.Periodics at its start or in ReplacePeriodics, or re-created
+	// it in its reconcile.
 	PeriodicDeclared PeriodicSource = "declared"
 	// PeriodicUpserted is a definition UpsertPeriodic wrote, as
 	// `flywheel schedule add` does.
@@ -531,10 +532,11 @@ func scheduleChanged(existing jobPeriodicRow, spec PeriodicSpec) bool {
 //
 // The active flag is the declaration's own switch: PeriodicSpec.Active writes
 // it too, so a host that declares the definition in SchedulerConfig.Periodics
-// re-applies its declared Active on its next start, undoing this call. To stop
-// a declared definition at run time, through every restart, use PausePeriodic.
-// The two are separate, and the definition fires only when it is active and not
-// paused; this call neither pauses nor resumes it.
+// re-applies its declared Active on its next start, and one that names it in
+// ReplacePeriodics does at once, undoing this call. To stop a declared
+// definition at run time, through every restart, use PausePeriodic. The two are
+// separate, and the definition fires only when it is active and not paused; this
+// call neither pauses nor resumes it.
 //
 // It reads the definition under a row lock (FOR UPDATE on PostgreSQL) in a
 // transaction of its own, and, when the flag flips, writes one AuditActivated or
@@ -553,26 +555,38 @@ func SetPeriodicActive(ctx context.Context, db Executor, slug string, active boo
 		if err != nil {
 			return err
 		}
-		now := clockOf(ctx, ex)
-		if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
-			"is_active":  active,
-			"updated_at": now.value(),
-		}); err != nil {
-			return err
-		}
-		if (row.IsActive != nil && *row.IsActive) == active {
-			return nil
-		}
-		action := AuditDeactivated
-		if active {
-			action = AuditActivated
-		}
-		return recordAudit(ctx, ex, actor, now, []auditChange{{target: AuditTargetPeriodic, targetID: slug, action: action}})
+		return writePeriodicActive(ctx, ex, actor, row, active)
 	})
 	if err != nil && !errors.Is(err, ErrPeriodicNotFound) {
 		return fmt.Errorf("flywheel: set periodic %q active: %w", slug, err)
 	}
 	return err
+}
+
+// writePeriodicActive sets the active flag of row, a definition locked on ex, a
+// transaction, and records the change in the control history when the flag flips.
+func writePeriodicActive(ctx context.Context, ex Executor, actor Actor, row jobPeriodicRow, active bool) error {
+	now := clockOf(ctx, ex)
+	if err := updatePeriodicColumns(ctx, ex, row.ID, map[string]any{
+		"is_active":  active,
+		"updated_at": now.value(),
+	}); err != nil {
+		return err
+	}
+	return auditPeriodicActive(ctx, ex, actor, now, row, active)
+}
+
+// auditPeriodicActive records in the control history that row's definition, as it
+// was read, is now active or not, unless it was already.
+func auditPeriodicActive(ctx context.Context, ex Executor, actor Actor, now dbClock, row jobPeriodicRow, active bool) error {
+	if deref(row.IsActive) == active {
+		return nil
+	}
+	action := AuditDeactivated
+	if active {
+		action = AuditActivated
+	}
+	return recordAudit(ctx, ex, actor, now, []auditChange{{target: AuditTargetPeriodic, targetID: row.Slug, action: action}})
 }
 
 // DeletePeriodic removes a periodic definition by slug. Jobs it already enqueued

@@ -23,7 +23,7 @@ to turn on retention and choose its windows, and the queue-health line it can lo
 ## Maintenance activities
 
 The `Scheduler` runs up to seven maintenance activities, each on its own goroutine and its own
-cadence. Two always run; the rest run when you turn them on:
+cadence. Two always run, the reconcile runs unless you turn it off, and the rest run when you turn them on:
 
 | Activity | Cadence | Turned on by |
 |---|---|---|
@@ -33,7 +33,7 @@ cadence. Two always run; the rest run when you turn them on:
 | The [queue-health heartbeat](#the-queue-health-heartbeat) | `HealthSampleInterval` | `HealthSampleInterval` |
 | The hourly [stats rollup](observability.md#stats-by-queue-queue-history-and-error-groups) | `StatsRollupInterval` | `StatsRollupInterval` |
 | The queue-depth sampler | `QueueSampleInterval` | `QueueSampleInterval` |
-| The reconcile that keeps [declared periodics](periodic-jobs.md#declared-periodics) present | `ReconcileInterval` (1 min) | `Periodics` |
+| The reconcile that keeps [declared periodics](periodic-jobs.md#declared-periodics) present | `ReconcileInterval` (1 min) | always, unless `ReconcileInterval` is negative |
 
 A slow retention prune does not delay the lease sweep, which is the only path by which work lost to a crashed
 process comes back. An activity never overlaps itself: the next pass starts only once the last has ended. One that takes longer than its interval is logged

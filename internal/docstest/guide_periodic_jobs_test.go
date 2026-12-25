@@ -12,8 +12,9 @@ import (
 )
 
 // TestPeriodicGuideSnippets runs the page's snippets: the node applies the
-// declared definitions on start, on the periodic queue, and the policies are
-// accepted and read back.
+// declared definitions on start, on the periodic queue; the replacement changes
+// one, adds one and switches one off; and the policies are accepted and read
+// back.
 func TestPeriodicGuideSnippets(t *testing.T) {
 	t.Parallel()
 	db := flywheeltest.NewDB(t)
@@ -39,10 +40,20 @@ func TestPeriodicGuideSnippets(t *testing.T) {
 		assert.Equal(t, flywheel.PeriodicDeclared, v.Source)
 	}
 
+	require.NoError(t, periodicReplaced(t.Context(), node))
+	views, err = flywheel.ListPeriodics(t.Context(), db)
+	require.NoError(t, err)
+	active := map[string]bool{}
+	for _, v := range views {
+		active[v.Slug] = v.Active
+	}
+	assert.Equal(t, map[string]bool{"inventory-sync": true, "nightly-report": false, "stock-alert": true}, active)
+	assert.Equal(t, 300, views[0].IntervalSeconds)
+
 	require.NoError(t, flywheel.UpsertPeriodic(t.Context(), db, periodicPolicies()))
 	views, err = flywheel.ListPeriodics(t.Context(), db)
 	require.NoError(t, err)
-	require.Len(t, views, 3)
+	require.Len(t, views, 4)
 	assert.Equal(t, "daily-summary", views[0].Slug)
 	assert.Equal(t, flywheel.OverlapSkip, views[0].Overlap)
 	assert.Equal(t, flywheel.CatchUpNone, views[0].CatchUp)
@@ -67,6 +78,17 @@ func periodicDeclared(
 	})
 	// end snippet
 	return node, err
+}
+
+func periodicReplaced(ctx context.Context, node *flywheel.Node) error {
+	// snippet:replace-periodics
+	// nightly-report is left out, so it is switched off.
+	err := node.ReplacePeriodics(ctx, []flywheel.PeriodicSpec{
+		{Slug: "inventory-sync", Kind: "sync_inventory", Every: 5 * time.Minute, Active: true}, // was 15 minutes
+		{Slug: "stock-alert", Kind: "check_stock", Every: time.Hour, Active: true},             // new
+	})
+	// end snippet
+	return err
 }
 
 func periodicPolicies() flywheel.PeriodicSpec {

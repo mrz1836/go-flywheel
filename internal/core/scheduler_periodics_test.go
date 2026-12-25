@@ -210,9 +210,10 @@ func TestReconcileIntervalResolution(t *testing.T) {
 	}
 }
 
-// TestReconcileActivityRunsOnlyWithDeclaredPeriodics pins the structural opt-in:
-// no declarations, no activity, and a disabled pass costs no goroutine either.
-func TestReconcileActivityRunsOnlyWithDeclaredPeriodics(t *testing.T) {
+// TestReconcileActivityRunsWhileThePassIsOn proves the pass alone decides whether
+// the activity runs, and not what was declared at the start: ReplacePeriodics can
+// declare the first definition later. A disabled pass costs no goroutine.
+func TestReconcileActivityRunsWhileThePassIsOn(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 
@@ -221,8 +222,9 @@ func TestReconcileActivityRunsOnlyWithDeclaredPeriodics(t *testing.T) {
 		interval  time.Duration
 		want      time.Duration // zero: no reconcile activity
 	}{
-		"nothing declared":                  {nil, 0, 0},
-		"nothing declared, interval set":    {nil, time.Second, 0},
+		"nothing declared":                  {nil, 0, time.Minute},
+		"nothing declared, interval set":    {nil, time.Second, time.Second},
+		"nothing declared, pass disabled":   {nil, -1, 0},
 		"declared, default interval":        {[]PeriodicSpec{declaredSpec("a")}, 0, time.Minute},
 		"declared, explicit interval":       {[]PeriodicSpec{declaredSpec("a")}, 5 * time.Second, 5 * time.Second},
 		"declared, pass disabled":           {[]PeriodicSpec{declaredSpec("a")}, -1, 0},
@@ -600,17 +602,20 @@ func TestReconcilePeriodicsIsSilentWhenNothingIsMissing(t *testing.T) {
 }
 
 // TestReconcilePeriodicsWithNothingDeclaredSkipsTheDatabase proves a Scheduler
-// that declares nothing costs nothing: the call returns without a query, so even
-// a closed database is not an error.
+// that declares nothing costs nothing: the call, and the activity's pass, return
+// without a query, so even a closed database is not an error.
 func TestReconcilePeriodicsWithNothingDeclaredSkipsTheDatabase(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	s := declaringScheduler(t, db, &captureHandler{}, 0)
+	h := &captureHandler{}
+	s := declaringScheduler(t, db, h, 0)
 	closeDB(t, db)
 
 	n, err := s.ReconcilePeriodics(context.Background())
 	require.NoError(t, err)
 	assert.Zero(t, n)
+	s.reconcileOnce(context.Background())
+	assert.Empty(t, h.messages)
 }
 
 // TestReconcilePeriodicsRecreatesAnInactiveDeclarationInactive proves a
