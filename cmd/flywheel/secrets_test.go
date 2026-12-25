@@ -549,7 +549,7 @@ func TestDoctorNotesWhatLooksLikeASecret(t *testing.T) {
 			out := accepted(t, tt.schedule)
 			assert.NotContains(t, out, "hunter2")
 			var notes []string
-			for _, line := range strings.Split(secretsReport(t, out), "\n") {
+			for line := range strings.SplitSeq(secretsReport(t, out), "\n") {
 				if note, found := strings.CutPrefix(line, `    - schedule "report": `); found {
 					notes = append(notes, note)
 				}
@@ -606,8 +606,8 @@ func TestEveryTextOfAScheduleIsClassified(t *testing.T) {
 	for name := range takesSecrets {
 		assert.True(t, seen[name], "takesSecrets lists %s, which no schedule has", name)
 	}
-	for i := range entry.NumField() {
-		if field := entry.Field(i); field.Type.Kind() == reflect.Pointer {
+	for field := range entry.Fields() {
+		if field.Type.Kind() == reflect.Pointer {
 			assert.NotNil(t, specs[field.Tag.Get("yaml")], "%s is a worker this test does not know", field.Name)
 		}
 	}
@@ -619,7 +619,7 @@ func TestTextsOfAMapAreInOrder(t *testing.T) {
 	t.Parallel()
 	env := map[string]string{}
 	var want []string
-	for _, key := range strings.Split("abcdefghijklmnop", "") {
+	for key := range strings.SplitSeq("abcdefghijklmnop", "") {
 		env[key] = "x"
 		want = append(want, "exec.env."+key)
 	}
@@ -640,8 +640,8 @@ func holdsText(typ reflect.Type) bool {
 	case reflect.Slice, reflect.Array, reflect.Pointer, reflect.Map:
 		return holdsText(typ.Elem())
 	case reflect.Struct:
-		for i := range typ.NumField() {
-			if holdsText(typ.Field(i).Type) {
+		for field := range typ.Fields() {
+			if holdsText(field.Type) {
 				return true
 			}
 		}
