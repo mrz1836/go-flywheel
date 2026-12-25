@@ -69,6 +69,9 @@ Without `FLYWHEEL_TEST_DATABASE_URL` they skip themselves, and `go test` still p
   ([why](CONVENTIONS.md#the-postgres-test-mirror-_pg_testgo-testpostgres)).
 - **[`internal/docstest`](../internal/docstest)** for what holds the documentation to the code.
 
+A helper that the tests of several packages share goes in [`internal/testkit`](../internal/testkit). One that helps a
+program test its own jobs goes in [`flywheeltest`](../flywheeltest), which is public.
+
 The root keeps only the package's examples, which Go's documentation needs beside it, and the tests of its exports and
 its imports.
 

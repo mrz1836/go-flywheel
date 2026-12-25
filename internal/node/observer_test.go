@@ -106,7 +106,7 @@ func nodeObserverSuite(t *testing.T, db core.Executor, driver core.Driver) {
 // TestNodeObserverAppliesToRunnersAndScheduler runs the proof on SQLite.
 func TestNodeObserverAppliesToRunnersAndScheduler(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	nodeObserverSuite(t, db, mustSQLiteDriver(t, db))
 }
 
@@ -114,7 +114,7 @@ func TestNodeObserverAppliesToRunnersAndScheduler(t *testing.T) {
 // Scheduler that set one.
 func TestSchedulerKeepsItsOwnObserver(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	shared, own := &tallyObserver{}, &tallyObserver{}
 	node, err := NewNode(NodeConfig{
 		Scheduler: &core.SchedulerConfig{

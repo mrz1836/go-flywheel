@@ -29,6 +29,13 @@
 // and the rest exactly as before, while the implementation lives behind an
 // enforced internal boundary. The exported surface here is identical to the flat
 // package it replaced.
+//
+// # Testing
+//
+// The flywheeltest package helps a program test its jobs in ordinary Go tests:
+// it checks what was enqueued, runs one job the way a Runner does, and moves time
+// to a retry or a schedule. docs/guides/testing.md has complete tests to start
+// from.
 package flywheel
 
 import (

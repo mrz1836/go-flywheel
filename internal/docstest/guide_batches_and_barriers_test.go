@@ -29,7 +29,7 @@ func (batchesParentWorker) Work(context.Context, *flywheel.Job[struct{}]) (flywh
 // leaves it alone.
 func TestGuideBatchesBarrier(t *testing.T) {
 	t.Parallel()
-	db := flywheeltest.NewWALFileDB(t)
+	db := flywheeltest.NewDB(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	reg := flywheel.NewRegistry()

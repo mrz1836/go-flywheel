@@ -7,6 +7,7 @@ import (
 
 	ft "github.com/mrz1836/go-flywheel/flywheeltest"
 	core "github.com/mrz1836/go-flywheel/internal/core"
+	"github.com/mrz1836/go-flywheel/internal/testkit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -34,8 +35,8 @@ func TestNewNodeRequiresARunnerOrAScheduler(t *testing.T) {
 // written through the Scheduler's database, lists no runner.
 func TestANodeRunsASchedulerAlone(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
-	ft.InstallPeriodic(t, db, "scheduler-alone", "test.success", time.Now().Add(-time.Minute), true)
+	db := ft.NewDB(t)
+	testkit.InstallPeriodic(t, db, "scheduler-alone", "test.success", time.Now().Add(-time.Minute))
 	n, err := NewNode(NodeConfig{
 		Scheduler: schedulerOnly(t, db), RegistryInterval: registryTestInterval,
 		Health: HealthConfig{Addr: "127.0.0.1:0"},
@@ -63,7 +64,7 @@ func TestANodeRunsASchedulerAlone(t *testing.T) {
 // ListNodes marks it the leader.
 func TestARegisteringNodeLeadsUnderItsID(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	n, err := NewNode(NodeConfig{
 		Runners:          []core.RunnerConfig{sqliteRunner(t, db, core.NewRegistry())},
 		Scheduler:        schedulerOnly(t, db),
@@ -88,7 +89,7 @@ func TestARegisteringNodeLeadsUnderItsID(t *testing.T) {
 // prune due, and once it leads, it prunes.
 func TestOnlyTheLeadingNodePrunes(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	beat := time.Now().UTC().Add(-8 * 24 * time.Hour)
 	insertNodeRows(t, db, nodeRow{
 		ID: "eight-days", ExecutorID: "gone:1", Host: "gone", StartedAt: beat.Add(-time.Hour), HeartbeatAt: beat,

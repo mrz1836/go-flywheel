@@ -208,9 +208,9 @@ func TestLeaseHeartbeatStopsWhenTheAttemptEnds(t *testing.T) {
 			_, err := Insert(ctx, NewClient(db), leaseArgs{V: "x"}, InsertOpts{})
 			require.NoError(t, err)
 
-			// One poll: claim, dispatch, finish. The attempt is over by the time
+			// One step: claim, dispatch, finish. The attempt is over by the time
 			// this returns, heartbeat included — stop waits for the goroutine.
-			_, err = r.pollOnce(ctx)
+			_, _, err = StepRunner(ctx, r)
 			require.NoError(t, err)
 			require.EqualValues(t, 1, tc.worker.entries.Load(), "the worker ran")
 
@@ -264,7 +264,7 @@ func TestLeaseHeartbeatStopsOnClaimLoss(t *testing.T) {
 	dispatched := make(chan struct{})
 	go func() {
 		defer close(dispatched)
-		_, _ = r.pollOnce(ctx)
+		_, _, _ = StepRunner(ctx, r)
 	}()
 
 	// Wait for the claim, then take it away the way a sweep does. A retry takes a
@@ -339,7 +339,7 @@ func TestLeaseHeartbeatCallsOnLeaseRenewed(t *testing.T) {
 	dispatched := make(chan struct{})
 	go func() {
 		defer close(dispatched)
-		_, _ = r.pollOnce(ctx)
+		_, _, _ = StepRunner(ctx, r)
 	}()
 
 	// A returning error does not stop renewal: the callback keeps being called.
@@ -420,7 +420,7 @@ func TestLeaseHeartbeatOnSingleConnectionSQLite(t *testing.T) {
 	dispatched := make(chan struct{})
 	go func() {
 		defer close(dispatched)
-		_, _ = r.pollOnce(ctx)
+		_, _, _ = StepRunner(ctx, r)
 	}()
 
 	require.Eventually(t, func() bool { return driver.renewals.Load() >= 3 },
@@ -452,7 +452,7 @@ func TestLeaseHeartbeatDisabledMakesNoRenewals(t *testing.T) {
 
 	_, err := Insert(ctx, NewClient(db), leaseArgs{V: "x"}, InsertOpts{})
 	require.NoError(t, err)
-	_, err = r.pollOnce(ctx)
+	_, _, err = StepRunner(ctx, r)
 	require.NoError(t, err)
 
 	assert.Zero(t, driver.renewals.Load(), "a disabled heartbeat issues no renewals")

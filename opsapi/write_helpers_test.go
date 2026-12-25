@@ -16,6 +16,7 @@ import (
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/mrz1836/go-flywheel/internal/stmthook"
+	"github.com/mrz1836/go-flywheel/internal/testkit"
 	"github.com/stretchr/testify/require"
 )
 
@@ -65,11 +66,10 @@ func mustSQLiteDriver(t testing.TB, db flywheel.Executor) flywheel.Driver {
 	return d
 }
 
-// newSQLiteWorld is a world on a file-backed SQLite database in WAL mode, so a
-// node can run beside the test's writes.
+// newSQLiteWorld is a world on a fresh SQLite database.
 func newSQLiteWorld(t *testing.T) *world {
 	t.Helper()
-	return newWorld(t, flywheeltest.NewWALFileDB(t), mustSQLiteDriver)
+	return newWorld(t, flywheeltest.NewDB(t), mustSQLiteDriver)
 }
 
 // queue returns a queue name no other fixture uses.
@@ -116,7 +116,7 @@ func (w *world) discarded(n int, opts flywheel.InsertOpts) []string {
 	done := make(chan error, 1)
 	go func() { done <- runner.Run(runCtx) }()
 	for _, id := range ids {
-		flywheeltest.WaitForJobState(w.t, w.db, id, string(flywheel.StateDiscarded), 10*time.Second)
+		flywheeltest.WaitForJobState(w.t, w.db, id, flywheel.StateDiscarded, 10*time.Second)
 	}
 	stop()
 	require.ErrorIs(w.t, <-done, context.Canceled)
@@ -152,7 +152,7 @@ func (w *world) parent(n int) (string, []string) {
 func (w *world) schedule() string {
 	w.t.Helper()
 	slug := w.queue("digest")
-	flywheeltest.InstallPeriodic(w.t, w.db, slug, emailArgs{}.Kind(), time.Now().Add(-10*time.Minute), true)
+	testkit.InstallPeriodic(w.t, w.db, slug, emailArgs{}.Kind(), time.Now().Add(-10*time.Minute))
 	return slug
 }
 
@@ -223,7 +223,7 @@ func (w *world) job(id string) flywheel.JobView {
 // state is id's state, or "" when no job has it.
 func (w *world) state(id string) flywheel.JobState {
 	w.t.Helper()
-	return flywheel.JobState(flywheeltest.JobState(w.t, w.db, id))
+	return flywheeltest.StateOf(w.t, w.db, id)
 }
 
 // audits counts the control history's entries.

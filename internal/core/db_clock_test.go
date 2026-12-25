@@ -197,9 +197,9 @@ func injectedClockSuite(t *testing.T, open dbOpener, newDriver clockDriverFunc) 
 			ClaimAnyClass: true, HeartbeatInterval: -1,
 		})
 		require.NoError(t, err)
-		n, err := r.pollOnce(atClock(ctx, base))
+		_, ran, err := StepRunner(atClock(ctx, base), r)
 		require.NoError(t, err)
-		require.Equal(t, 1, n)
+		require.True(t, ran)
 
 		row := loadJob(t, db, id)
 		assert.True(t, base.Add(30*time.Second).Equal(row.ScheduledAt), "snoozed to %v", row.ScheduledAt)

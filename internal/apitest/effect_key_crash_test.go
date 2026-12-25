@@ -146,7 +146,7 @@ func killAfterTheEffect(t *testing.T, db flywheel.Executor, dsn, keyMode string)
 			t.Errorf("the test's runner: %v", rerr)
 		}
 	})
-	flywheeltest.WaitForJobState(t, db, id, string(flywheel.StateSucceeded), 30*time.Second)
+	flywheeltest.WaitForJobState(t, db, id, flywheel.StateSucceeded, 30*time.Second)
 
 	runs, err := flywheel.ListRuns(ctx, db, id, flywheel.ListRunsParams{})
 	require.NoError(t, err)

@@ -108,7 +108,7 @@ func onlyNode(t *testing.T, db core.Executor) core.NodeInfo {
 // when Run returns, after which it is listed only back to a StoppedSince.
 func TestANodeHeartbeatsAndStopsCleanly(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	success := core.NewRegistry()
 	core.Register(success, &ft.SuccessWorker{})
 	mail := core.NewRegistry()
@@ -186,13 +186,13 @@ func TestANodeRefusesToStartWithoutTheNodeTable(t *testing.T) {
 	reg := core.NewRegistry()
 	core.Register(reg, &ft.SuccessWorker{})
 
-	quiet := ft.NewWALFileDB(t)
+	quiet := ft.NewDB(t)
 	n, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, quiet, reg)}})
 	require.NoError(t, err)
 	cancel, done := startNode(t, n)
 	id, err := core.Insert(context.Background(), core.NewClient(quiet), ft.SuccessArgs{V: "x"}, core.InsertOpts{})
 	require.NoError(t, err)
-	ft.WaitForJobState(t, quiet, id, string(core.StateSucceeded), 5*time.Second)
+	ft.WaitForJobState(t, quiet, id, core.StateSucceeded, 5*time.Second)
 	cancel()
 	require.NoError(t, awaitRun(t, done))
 	var rows int64
@@ -214,12 +214,12 @@ func TestANodeRefusesToStartWithoutTheNodeTable(t *testing.T) {
 	assert.Contains(t, err.Error(), "job_nodes (table)", "the error names the missing table")
 	assert.Contains(t, err.Error(), "flywheel migrate", "and how to fix it")
 	assert.NoError(t, ctx.Err(), "it stopped at once")
-	assert.Equal(t, string(core.StateAvailable), ft.JobState(t, db, held), "no runner started")
+	assert.Equal(t, core.StateAvailable, ft.StateOf(t, db, held), "no runner started")
 
 	unregistered, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)}})
 	require.NoError(t, err)
 	cancel, done = startNode(t, unregistered)
-	ft.WaitForJobState(t, db, held, string(core.StateSucceeded), 5*time.Second)
+	ft.WaitForJobState(t, db, held, core.StateSucceeded, 5*time.Second)
 	cancel()
 	require.NoError(t, awaitRun(t, done), "a Node that does not register needs no job_nodes")
 }
@@ -249,7 +249,7 @@ func TestTheNodeWritesEveryColumnTheRuntimeDeclares(t *testing.T) {
 // span and outside the earlier one's.
 func TestRunsJoinTheirNodeByExecutorAndLifetime(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	now := time.Now().UTC()
 	oldStart, oldStop := now.Add(-2*time.Hour), now.Add(-time.Hour)
 	insertNodeRows(t, db, nodeRow{
@@ -267,7 +267,7 @@ func TestRunsJoinTheirNodeByExecutorAndLifetime(t *testing.T) {
 	current := onlyNode(t, db)
 	id, err := core.Insert(context.Background(), core.NewClient(db), ft.SuccessArgs{V: "x"}, core.InsertOpts{})
 	require.NoError(t, err)
-	ft.WaitForJobState(t, db, id, string(core.StateSucceeded), 5*time.Second)
+	ft.WaitForJobState(t, db, id, core.StateSucceeded, 5*time.Second)
 	runs, err := core.ListRuns(context.Background(), db, id, core.ListRunsParams{})
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
@@ -302,7 +302,7 @@ func TestRunsJoinTheirNodeByExecutorAndLifetime(t *testing.T) {
 // the request is recorded once, with its actor and reason.
 func TestRequestDrainStopsClaimsWithinOneHeartbeat(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	success := &ft.SuccessWorker{}
 	mw := &mailWorker{release: make(chan struct{})}
 	reg := core.NewRegistry()
@@ -337,7 +337,7 @@ func TestRequestDrainStopsClaimsWithinOneHeartbeat(t *testing.T) {
 	require.Eventually(t, func() bool { return onlyNode(t, db).HeartbeatAt.After(beat) }, 5*time.Second,
 		5*time.Millisecond, "a drained node keeps heartbeating")
 	time.Sleep(4 * registryTestInterval)
-	assert.Equal(t, string(core.StateAvailable), ft.JobState(t, db, late), "no attempt starts after the drain")
+	assert.Equal(t, core.StateAvailable, ft.StateOf(t, db, late), "no attempt starts after the drain")
 	assert.Zero(t, success.Calls.Load())
 
 	page, err := core.ListAudit(context.Background(), db, core.ListAuditParams{
@@ -409,7 +409,7 @@ func TestNodeRowsArePrunedOnlyPastNodeRetention(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			db := ft.NewWALFileDB(t)
+			db := ft.NewDB(t)
 			seed(t, db)
 			n, err := NewNode(NodeConfig{
 				Runners:          []core.RunnerConfig{sqliteRunner(t, db, core.NewRegistry())},

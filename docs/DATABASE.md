@@ -84,6 +84,9 @@ your transaction, they are two statements on it.
 In a batch, where the rows go is chosen once, by `BatchOpts`: an item whose own `InsertOpts.Exec` is set is
 refused with a `*ValidationError` rather than written outside your transaction.
 
+A test can prove that your code enqueues on its transaction: [look for the job through the transaction, and through the
+pool](guides/testing.md#in-a-transaction).
+
 ## The executor
 
 Every call that reaches the database takes a `flywheel.Executor`: as its `db` argument, a config's `DB` field,
@@ -351,7 +354,7 @@ transaction:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
-| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due; for each, one job `INSERT … ON CONFLICT DO NOTHING` per bucket its catch-up policy keeps, through the scheduler's `Client` (with `OverlapSkip` the row also carries the schedule's `unique_active_key`, so a live fire refuses it in the same statement, with no read); when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided or was skipped, one `UPDATE` of the next fire; when an `INSERT` fails after others landed, the same transaction without the next fire, which the next tick takes up. The next fire is written only while the definition's cron and interval are the ones the first `SELECT` read: the transaction compares them with the row it locked, and the lone `UPDATE` in its `WHERE` | the same, without `FOR UPDATE` |
+| `Scheduler.Tick` | the `SELECT` of the definitions that are active, not paused and due, in the order they were due, then by slug; for each, one job `INSERT … ON CONFLICT DO NOTHING` per bucket its catch-up policy keeps, through the scheduler's `Client` (with `OverlapSkip` the row also carries the schedule's `unique_active_key`, so a live fire refuses it in the same statement, with no read); when at least one landed, `BEGIN`, the definition's `SELECT … FOR UPDATE`, one `UPDATE` of its next fire, `last_enqueued_at` and history, `COMMIT`; when every bucket collided or was skipped, one `UPDATE` of the next fire; when an `INSERT` fails after others landed, the same transaction without the next fire, which the next tick takes up. The next fire is written only while the definition's cron and interval are the ones the first `SELECT` read: the transaction compares them with the row it locked, and the lone `UPDATE` in its `WHERE` | the same, without `FOR UPDATE` |
 | `UpsertPeriodic`, and a `Scheduler`'s start-up apply | the definition's `SELECT` by slug, then an `INSERT … ON CONFLICT DO NOTHING` for a new slug or an `UPDATE` by id, whose `WHERE` checks that the cron and interval are still the ones read; when another writer got in between, so that either changed no row, it starts again from the `SELECT`, up to 100 times | the same |
 | `Scheduler.ReplacePeriodics` | `BEGIN`; for each definition it declares or switches off, in slug order, its `SELECT … FOR UPDATE`, then an upsert's `INSERT` or `UPDATE` as above, or for one to switch off that is still on, its `UPDATE`; for each it switched on or off, the control history's `INSERT`; `COMMIT` | the same, without `FOR UPDATE` |
 | `Scheduler.ReconcilePeriodics` | one `SELECT slug … WHERE slug IN (…)` of the declared slugs; one `INSERT … ON CONFLICT DO NOTHING` for each missing one | the same |
@@ -862,8 +865,9 @@ write through the ORM's side of it. Its change, its history entry and your row s
 control (`BulkJobs`, `CancelByParent` and the other `…ByParent` controls) commits each batch on its own when it
 runs on a pool; inside your transaction every batch waits for your commit.
 
-**In tests,** `flywheeltest.NewSQLDB(t)` returns a migrated in-memory SQLite `*sql.DB`: open the ORM on it as an
-existing connection and wrap it with `WrapSQL`, and both see one database.
+**In tests,** `flywheeltest.NewSQLDB(t)` returns the `*sql.DB` of a migrated SQLite file: open the ORM on it as an
+existing connection and wrap it with `WrapSQL`, and both see one database. [Testing your
+jobs](guides/testing.md#choose-a-database) has the other databases a test can open.
 
 ## Writing an adapter
 
@@ -938,8 +942,8 @@ func TestMyAdapter(t *testing.T) {
 The suite package imports only the standard library, `flywheel` and testify. Your factory opens the database
 with your own driver, migrates it, and builds the `Client` on an executor; the suite writes through your
 adapter and reads back through it. [`flywheeltest`](../flywheeltest) can hand the factory a fresh database to
-open: `NewSQLDB` a migrated in-memory SQLite `*sql.DB`, and, under the `integration` build tag,
-`NewPostgresIsolatedDSN` the DSN of a migrated PostgreSQL schema of its own.
+open: `NewSQLDB` the `*sql.DB` of a migrated SQLite file, and `NewPostgresIsolatedDSN` the DSN of a migrated
+PostgreSQL schema of its own, on the server `FLYWHEEL_TEST_DATABASE_URL` names.
 
 On SQLite, each time a statement binds reaches your adapter as text the runtime already formatted
 ([Time](#time)), and an unset one as `nil`. Pass the values to your driver as they are: the stored text is

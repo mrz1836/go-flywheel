@@ -101,10 +101,8 @@ the deploy, or the roll-forward, is complete; a runner still without the kind di
 
 **`RunUntilIdle` waits out the window.** A deferred job is not terminal, so `RunUntilIdle` over a queue
 holding a job of a kind no runner registers keeps polling until the window has passed and the job is
-discarded: 15 minutes at the default, longer than `go test`'s default 10-minute timeout. The window is
-read from the context's clock, so under a frozen test clock a deferred job never ages and `RunUntilIdle`
-runs until its context ends. A test that enqueues a kind it deliberately leaves unregistered sets
-`UnknownKindGrace` negative. For a test that forgot to `Register` a worker, the warn line names the kind.
+discarded, 15 minutes at the default. In a test, [run your jobs](testing.md#run-one-job) with
+`flywheeltest.New` instead: it waits for nothing, and names a kind that has no worker.
 
 <br>
 

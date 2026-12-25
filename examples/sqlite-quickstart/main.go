@@ -4,6 +4,8 @@
 // example.
 //
 //	go run ./examples/sqlite-quickstart
+//
+// Its test, main_test.go, runs the job without the daemon.
 package main
 
 import (
@@ -32,6 +34,18 @@ func greet(ctx context.Context, job *flywheel.Job[GreetArgs]) (flywheel.Result, 
 	return flywheel.Result{}, nil
 }
 
+// runnerConfig is the runner of this program. The test in main_test.go runs jobs
+// with the same one.
+func runnerConfig(db flywheel.Executor, logger *slog.Logger) flywheel.RunnerConfig {
+	reg := flywheel.NewRegistry()
+	flywheel.RegisterFunc(reg, greet)
+	return flywheel.RunnerConfig{
+		DB: db, Registry: reg,
+		// One runner over both queues: SQLite has one writer; on Postgres, run one per queue.
+		Queues: []string{"default", "periodic"}, Concurrency: 1, ClaimAnyClass: true, Logger: logger,
+	}
+}
+
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -50,9 +64,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	reg := flywheel.NewRegistry()
-	flywheel.RegisterFunc(reg, greet)
-
 	client := flywheel.NewClient(db)
 	if _, err := flywheel.Insert(ctx, client, GreetArgs{Name: "world"}, flywheel.InsertOpts{}); err != nil {
 		logger.Error("enqueue", "error", err)
@@ -60,11 +71,7 @@ func main() {
 	}
 
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
-		Runners: []flywheel.RunnerConfig{{
-			DB: db, Registry: reg,
-			// One runner over both queues: SQLite has one writer; on Postgres, run one per queue.
-			Queues: []string{"default", "periodic"}, Concurrency: 1, ClaimAnyClass: true, Logger: logger,
-		}},
+		Runners:   []flywheel.RunnerConfig{runnerConfig(db, logger)},
 		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: client},
 		Logger:    logger,
 	})

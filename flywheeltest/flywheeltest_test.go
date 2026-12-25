@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
+	"reflect"
 	"runtime"
 	"sync"
 	"testing"
@@ -15,21 +17,39 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// recordingTB is a testing.TB whose failures are recorded instead of reported:
-// Fatalf, Fatal, and FailNow record the message and end only the goroutine they
-// run on (runtime.Goexit, as the real ones do), so a test can assert that a
-// helper fails, and how, without failing itself. Every other method reaches the
-// real test.
+// recordingTB is a testing.TB whose failures and skips are recorded instead of
+// reported: Fatalf, Fatal, FailNow and Skipf record the message and end only the
+// goroutine they run on (runtime.Goexit, as the real ones do), so a test can
+// assert that a helper fails or skips, and how, without doing so itself. Every
+// other method reaches the real test.
 type recordingTB struct {
 	testing.TB
 
-	mu     sync.Mutex
-	failed bool
-	msg    string
+	mu      sync.Mutex
+	failed  bool
+	msg     string
+	file    string          // the file a real test would report the failure in
+	helpers map[string]bool // the functions that called Helper
+	skipped string          // Skipf's message
 }
 
-// Helper is a no-op: there is no output to attribute.
-func (*recordingTB) Helper() {}
+// Helper marks the function that calls it, which a failure is not reported in.
+func (r *recordingTB) Helper() {
+	caller, _ := callersOf(1).Next()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.helpers == nil {
+		r.helpers = map[string]bool{}
+	}
+	r.helpers[caller.Function] = true
+}
+
+// callersOf returns the frames above the function that calls it, less the first
+// skip of them.
+func callersOf(skip int) *runtime.Frames {
+	callers := make([]uintptr, 32)
+	return runtime.CallersFrames(callers[:runtime.Callers(skip+2, callers)])
+}
 
 // Errorf records a failure and returns.
 func (r *recordingTB) Errorf(format string, args ...any) { r.record(fmt.Sprintf(format, args...)) }
@@ -52,12 +72,27 @@ func (r *recordingTB) FailNow() {
 	runtime.Goexit()
 }
 
-// record notes a failure, keeping the first message.
+// Skipf records a skip and ends the calling goroutine.
+func (r *recordingTB) Skipf(format string, args ...any) {
+	r.skipped = fmt.Sprintf(format, args...)
+	runtime.Goexit()
+}
+
+// record notes a failure, keeping the first message and the file it is reported
+// in: the first caller's that is not a helper, as in a real test.
 func (r *recordingTB) record(msg string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.failed {
-		r.failed, r.msg = true, msg
+	if r.failed {
+		return
+	}
+	r.failed, r.msg = true, msg
+	frames := callersOf(2) // from the function that called Fatalf, Errorf, Fatal or FailNow
+	for {
+		frame, more := frames.Next()
+		if r.file = filepath.Base(frame.File); !more || !r.helpers[frame.Function] {
+			return
+		}
 	}
 }
 
@@ -80,6 +115,20 @@ func runRecorded(t *testing.T, fn func(tb testing.TB)) *recordingTB {
 	}()
 	<-done
 	return rec
+}
+
+// failure runs fn, which must fail its test, and returns the message. The failure is
+// reported in the file fn is written in, as every function between the two calls
+// t.Helper.
+func failure(t *testing.T, fn func(tb testing.TB)) string {
+	t.Helper()
+	rec := runRecorded(t, fn)
+	failed, message := rec.result()
+	require.True(t, failed, "it must fail the test")
+	pc := reflect.ValueOf(fn).Pointer()
+	file, _ := runtime.FuncForPC(pc).FileLine(pc)
+	assert.Equal(t, filepath.Base(file), rec.file, "every function between the test and the failure calls t.Helper")
+	return message
 }
 
 // enqueue writes one available job and returns its id.
@@ -118,7 +167,7 @@ func TestWaitForJobStateReturnsAtTheState(t *testing.T) {
 			tc.shape(t, db, id)
 
 			rec := runRecorded(t, func(tb testing.TB) {
-				flywheeltest.WaitForJobState(tb, db, id, string(tc.state), 5*time.Second)
+				flywheeltest.WaitForJobState(tb, db, id, tc.state, 5*time.Second)
 			})
 			failed, msg := rec.result()
 			assert.False(t, failed, msg)
@@ -162,7 +211,7 @@ func TestWaitForJobStateFailsFast(t *testing.T) {
 
 			start := time.Now()
 			rec := runRecorded(t, func(tb testing.TB) {
-				flywheeltest.WaitForJobState(tb, db, id, string(flywheel.StateSucceeded), 30*time.Second)
+				flywheeltest.WaitForJobState(tb, db, id, flywheel.StateSucceeded, 30*time.Second)
 			})
 			failed, msg := rec.result()
 			require.True(t, failed, "the helper fails")
@@ -197,22 +246,9 @@ func TestWaitForJobStateTimesOutWithTheLastState(t *testing.T) {
 	id := enqueue(t, db)
 
 	rec := runRecorded(t, func(tb testing.TB) {
-		flywheeltest.WaitForJobState(tb, db, id, string(flywheel.StateSucceeded), 200*time.Millisecond)
+		flywheeltest.WaitForJobState(tb, db, id, flywheel.StateSucceeded, 200*time.Millisecond)
 	})
 	failed, msg := rec.result()
 	require.True(t, failed)
 	assert.Equal(t, fmt.Sprintf(`job %s did not reach state "succeeded" within 200ms (last: "available")`, id), msg)
-}
-
-// TestInMemoryDatabaseOutlivesItsConnections proves the in-memory database stays
-// when the pool closes its last connection, as database/sql does with one whose
-// statement a cancelled context cut off.
-func TestInMemoryDatabaseOutlivesItsConnections(t *testing.T) {
-	t.Parallel()
-	db := flywheeltest.NewSQLDB(t)
-	db.SetMaxIdleConns(0) // every statement now closes the connection it used
-	for range 2 {
-		var n int
-		require.NoError(t, db.QueryRowContext(t.Context(), "SELECT count(*) FROM jobs").Scan(&n))
-	}
 }

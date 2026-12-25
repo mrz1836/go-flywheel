@@ -133,7 +133,7 @@ func registryOutageSuite(t *testing.T, open registryOpener) {
 // lands.
 func TestANodeStartsThroughARegistryOutage(t *testing.T) {
 	t.Parallel()
-	inner := ft.NewWALFileDB(t)
+	inner := ft.NewDB(t)
 	registry := stmthook.Wrap(inner)
 	var down atomic.Bool
 	var refused atomic.Int32

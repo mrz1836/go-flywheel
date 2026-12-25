@@ -19,8 +19,8 @@ import (
 func TestExampleEnqueueAndWait(t *testing.T) {
 	t.Parallel()
 
-	// A file-backed WAL database lets the runner write while the test polls.
-	db := flywheeltest.NewWALFileDB(t)
+	// The runner can write while the test polls: the database is a file in WAL mode.
+	db := flywheeltest.NewDB(t)
 
 	// Register a worker. SuccessWorker is the trivial always-succeeding worker the
 	// package ships for exactly this kind of end-to-end check.
@@ -56,7 +56,7 @@ func TestExampleEnqueueAndWait(t *testing.T) {
 	runErr := make(chan error, 1)
 	go func() { runErr <- node.Run(ctx) }()
 
-	flywheeltest.WaitForJobState(t, db, id, string(flywheel.StateSucceeded), 5*time.Second)
+	flywheeltest.WaitForJobState(t, db, id, flywheel.StateSucceeded, 5*time.Second)
 
 	cancel()
 	require.NoError(t, <-runErr)

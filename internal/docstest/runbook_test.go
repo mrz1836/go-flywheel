@@ -9,6 +9,7 @@ import (
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
+	"github.com/mrz1836/go-flywheel/internal/testkit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -50,8 +51,8 @@ func TestRunbookEmergencyStop(t *testing.T) {
 	_, err := flywheel.Enqueue(ctx, flywheel.NewClient(db), "send_invoice", []byte(`{}`), flywheel.InsertOpts{Queue: "invoices"})
 	require.NoError(t, err)
 	overdue := time.Now().UTC().Add(-time.Hour)
-	flywheeltest.InstallPeriodic(t, db, "nightly-report", "send_report", overdue, true)
-	flywheeltest.InstallPeriodic(t, db, "weekly-digest", "send_digest", overdue, true)
+	testkit.InstallPeriodic(t, db, "nightly-report", "send_report", overdue)
+	testkit.InstallPeriodic(t, db, "weekly-digest", "send_digest", overdue)
 
 	before := flywheel.WithActor(ctx, flywheel.Actor{Type: flywheel.ActorUser, ID: "someone-else", Reason: earlier})
 	require.NoError(t, flywheel.PauseQueue(before, db, "mail"))

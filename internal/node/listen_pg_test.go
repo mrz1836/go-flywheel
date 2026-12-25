@@ -16,6 +16,7 @@ import (
 	ft "github.com/mrz1836/go-flywheel/flywheeltest"
 	core "github.com/mrz1836/go-flywheel/internal/core"
 	"github.com/mrz1836/go-flywheel/pgxexec"
+	"github.com/mrz1836/go-foundation/testutil/nettest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -90,7 +91,7 @@ func TestListenerStopsWithNodePostgres(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = hub.Close() })
 	db := pgxexec.Wrap(runnerPool)
-	addr := ft.FreeAddr(t)
+	addr := nettest.FreeAddr(t)
 	node, err := NewNode(NodeConfig{
 		Runners: []core.RunnerConfig{{
 			DB: db, Driver: core.NewPostgresDriver(db), Registry: successRegistry(),

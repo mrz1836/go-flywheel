@@ -497,12 +497,15 @@ func TestListenerUnavailableWarnsOnce(t *testing.T) {
 			db := tt.db(t)
 			logs := &captureHandler{}
 			hub := newListeningHub(t, WakeupsOpts{DB: db, Logger: slog.New(logs)})
-			listenInBackground(t, hub)
+			stop := listenInBackground(t, hub)
 			requireListenerState(t, hub, "unavailable")
 			if fake, ok := db.(*fakeListenDB); ok {
 				assert.Never(t, func() bool { return len(fake.pinTimes()) > 1 }, 200*time.Millisecond,
 					10*time.Millisecond, "the listener stops trying")
 			}
+			// The listener reports its state before it logs why, so the log is
+			// complete only once the listener has stopped.
+			stop()
 			records := logs.recordsFor(msgListenUnusable)
 			require.Len(t, records, 1)
 			assert.Contains(t, records[0].attrs, "reason")

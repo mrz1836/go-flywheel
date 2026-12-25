@@ -54,9 +54,9 @@ func undecodableArgsSuite(t *testing.T, db Executor) {
 	id, err := Enqueue(ctx, NewClient(db), "decode.strict", []byte(`{"n":"not a number"}`), InsertOpts{})
 	require.NoError(t, err)
 
-	claimed, err := r.pollOnce(ctx)
+	_, ran, err := StepRunner(ctx, r)
 	require.NoError(t, err)
-	require.Equal(t, 1, claimed)
+	require.True(t, ran)
 
 	assert.False(t, worker.ran, "the worker never runs on args it cannot receive")
 	assert.Empty(t, worker.classified, "the worker's classifier is not asked about a decode failure")

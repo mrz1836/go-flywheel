@@ -80,7 +80,10 @@ plain name, has no tag, and runs everywhere.
 can't select them by build tag. So every test, fuzz test and example in a file with the `integration` tag has
 `Postgres` or `PG` in its name, and a new one ends in `Postgres`: the job would leave out one that has neither.
 `TestIntegrationTestsAreNamedForPostgres`, in `internal/docstest`, fails on such a name. It also fails on a test
-file that reads `FLYWHEEL_TEST_DATABASE_URL` without the tag, since the rule would not reach its tests.
+file without the tag that reads `FLYWHEEL_TEST_DATABASE_URL`, or that uses a helper of `flywheeltest` or
+`internal/testkit` with `Postgres` in its name, so a new helper that needs a server has it. The helpers have no tag, so
+that any program's tests can call them. Without this check, a test in such a file would compile, skip itself where there
+is no server, and run in the PostgreSQL job only if it happened to have the name.
 
 <br>
 
@@ -147,6 +150,9 @@ sees. The helpers live in `internal/core/rows_test.go`:
 - **An interface never gains a method.** Every exported interface is one a host implements or satisfies,
   so a new method breaks it. Add an optional interface and detect it with a type assertion, as
   `DialectProvider` extends `Executor`.
+- **A new insert option can be checked in a test.** `flywheeltest.RequireEnqueued` compares it with the stored job, and
+  the table in [Testing your jobs](guides/testing.md#what-is-compared) says how.
+  `TestEnqueuedInsertOptionsAreAllCompared` fails on a field that is not compared.
 - **A changed default, a deprecation, or a removal drafts its release-note line** in the pull request's
   description, under Impact / Risk, including how to keep the old behavior.
 
@@ -180,10 +186,11 @@ Two tools prove crash behavior, and each has its job.
 `crashtest.Start` puts the child in its own process group and kills the group when the test ends, so a
 failing test leaves no process behind.
 
-**Give the parent and child one database.** In-memory SQLite is private to its process, so a child needs a WAL
-file (the DSN shape `flywheeltest.NewWALFileDB` uses). On PostgreSQL, `flywheeltest.NewPostgresIsolatedDSN`
-returns the DSN of a fresh schema for both to open. Tag a child's connections with `crashtest.WithAppName`
-so `crashtest.DropConnections` can cut them without touching the test's own.
+**Give the parent and child one database.** On SQLite, both open one WAL file by its DSN (`newCrashWALFile`, in
+`internal/apitest`): an in-memory database is private to its process. On PostgreSQL,
+`flywheeltest.NewPostgresIsolatedDSN` returns the DSN of a fresh schema for both to open. Tag a child's
+connections with `crashtest.WithAppName` so `crashtest.DropConnections` can cut them without touching the
+test's own.
 
 **Environment variables.**
 
@@ -248,7 +255,7 @@ in `opsapi`, holds that line.
 
 <br>
 
-## No SQLite driver in the library
+## No database driver in the library
 
 SQLite is a first-class dialect, but the library imports no SQLite driver: a program that uses only
 PostgreSQL should not link a SQLite engine, and a program that uses SQLite already imports the driver it
@@ -261,6 +268,10 @@ driver name as glebarez, so the two can't share a test binary.
 module comes to depend on a known SQLite driver, directly or through a dependency, and names the import
 that brings it in. Code that needs something from a SQLite connection asks the executor itself (its dialect,
 `dialectOf`, through `DialectProvider`; a `PRAGMA` query), never a driver's types.
+
+`TestCoreImportsNoPostgresDriver` does the same for PostgreSQL: a program that uses only SQLite links no pgx.
+The packages that open or adapt PostgreSQL themselves import it: `pgxexec`, `flywheeltest`, the CLI, the
+`dashboard-api` example, and `internal/testkit`, which only tests and `flywheeltest` use.
 
 <br>
 
@@ -346,7 +357,8 @@ two `go doc` traps, because both look right and neither works:
 
 - `go doc ./...` is invalid — `go doc` rejects the wildcard (*too many periods*). Use a per-package
   loop: `go doc .` (the facade), then `go doc ./internal/core` and `./internal/node` (the implementation
-  behind it), then `./config`, `./observers`, `./flywheelotel`, `./opsapi`, `./workers`, `./cmd/flywheel`.
+  behind it), then `./config`, `./observers`, `./flywheelotel`, `./flywheeltest`, `./opsapi`, `./pgxexec`,
+  `./workers`, `./cmd/flywheel`.
 - `go doc` has no build-tag support (no `-tags` flag, and `GOFLAGS=-tags` is ignored), so it cannot
   reach a package that is entirely behind a build tag. The `loadtest` package is proven with
   `go build -tags=loadtest ./loadtest/...` instead.
@@ -359,8 +371,11 @@ COHESION_SKIP_LINT=1 ./scripts/cohesion-check.sh   # skip the slow golangci-lint
 **The doc tests.** `go test ./internal/docstest/` holds [the index](README.md) to the pages that
 exist, the README's table to the guides, and every marked Go block to code that compiles. A block after a
 `<!-- snippet:NAME -->` line equals the region between `// snippet:NAME` and `// end snippet` in the page's
-test file: `runbook_test.go` for the runbook, `guide_some_page_test.go` for `docs/guides/some-page.md`.
-`upgrading_test.go` and `database_test.go` do the same for the upgrade guide and `DATABASE.md`.
+test file: `runbook_test.go` for the runbook, `guide_some_page_test.go` for `docs/guides/some-page.md`. A guide's
+block that shows a file's imports goes in `guide_some_page_imports_test.go` instead, where the formatter can't
+merge them with others.
+`upgrading_test.go` and `database_test.go` do the same for the upgrade guide and `DATABASE.md`, and
+`testing_failures_test.go` holds the failures the testing guide shows to what the helpers print.
 `internal/core/docs_counts_test.go` holds the schema guide's tables and indexes to the code, and
 `cmd/flywheel/config_test.go` loads every `yaml` block in the docs.
 

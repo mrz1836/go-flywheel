@@ -63,9 +63,9 @@ func runFinishWaitJob(t *testing.T, wrap func(Driver) Driver) (FinishEvent, JobR
 	id, err := Insert(ctx, NewClient(db), finishWaitArgs{}, InsertOpts{})
 	require.NoError(t, err)
 	clk.Advance(3 * time.Second)
-	n, err := r.pollOnce(ctx)
+	_, ran, err := StepRunner(ctx, r)
 	require.NoError(t, err)
-	require.Equal(t, 1, n, "the job was claimable")
+	require.True(t, ran, "the job was claimable")
 
 	_, _, finishes, _ := obs.snapshot()
 	require.Len(t, finishes, 1, "the attempt finished once")

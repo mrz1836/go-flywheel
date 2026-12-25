@@ -103,7 +103,7 @@ func hostOwnedInstallSuite(t *testing.T, db flywheel.Executor) {
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- node.Run(runCtx) }()
-	flywheeltest.WaitForJobState(t, db, id, string(flywheel.StateSucceeded), 30*time.Second)
+	flywheeltest.WaitForJobState(t, db, id, flywheel.StateSucceeded, 30*time.Second)
 	require.Eventually(t, func() bool {
 		nodes, err := flywheel.ListNodes(ctx, db, flywheel.ListNodesParams{})
 		return err == nil && len(nodes) == 1

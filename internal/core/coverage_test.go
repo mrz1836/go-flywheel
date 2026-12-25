@@ -182,7 +182,7 @@ func TestNewRunnerRejectsMissingDependencies(t *testing.T) {
 	}
 }
 
-// --- pollOnce / dispatch via a fake driver ----------------------------------
+// --- one batch and one step via a fake driver -------------------------------
 
 // fakeDriver is an in-memory Driver double that lets the runner be exercised at
 // Concurrency > 1 (which the SQLite driver forbids) and lets stub/dequeue error
@@ -333,7 +333,7 @@ func TestPollOnceConcurrentJoinsFinalizeErrors(t *testing.T) {
 	require.Error(t, err, "a finalize error from a concurrent dispatch is joined and surfaced")
 }
 
-func TestPollOnceSerialStubErrorPropagates(t *testing.T) {
+func TestStepRunnerStubErrorPropagates(t *testing.T) {
 	t.Parallel()
 	fd := &fakeDriver{
 		batch:   []RawJob{{ID: "a", Kind: "test.success", Args: []byte(`{}`)}},
@@ -341,17 +341,21 @@ func TestPollOnceSerialStubErrorPropagates(t *testing.T) {
 	}
 	r := newFakeRunner(t, fd, 1)
 
-	_, err := r.pollOnce(context.Background())
+	id, ran, err := StepRunner(context.Background(), r)
 	require.ErrorContains(t, err, "stub failed")
+	assert.True(t, ran, "the job was claimed")
+	assert.Equal(t, "a", id, "and is named beside the error")
 }
 
-func TestPollOnceDequeueErrorPropagates(t *testing.T) {
+func TestStepRunnerDequeueErrorPropagates(t *testing.T) {
 	t.Parallel()
 	fd := &fakeDriver{dequeueErr: errors.New("dequeue failed")}
 	r := newFakeRunner(t, fd, 1)
 
-	_, err := r.pollOnce(context.Background())
+	id, ran, err := StepRunner(context.Background(), r)
 	require.ErrorContains(t, err, "dequeue failed")
+	assert.False(t, ran)
+	assert.Empty(t, id)
 }
 
 // --- runner.Run loop --------------------------------------------------------

@@ -84,9 +84,9 @@ GOBIN="$work/bin" go install "golang.org/x/exp/cmd/apidiff@$APIDIFF_VERSION" ||
     die "could not install apidiff $APIDIFF_VERSION"
 apidiff="$work/bin/apidiff"
 
-# Files behind the integration tag are public API too: flywheeltest's
-# PostgreSQL helpers live in one. Each tree is loaded as the module it is,
-# never through a go.work file above it.
+# An older base keeps flywheeltest's PostgreSQL helpers, which are public API,
+# behind the integration tag: without it here, they would read as added since.
+# Each tree is loaded as the module it is, never through a go.work file above it.
 export GOFLAGS="${GOFLAGS:+$GOFLAGS }-tags=integration"
 export GOWORK=off
 

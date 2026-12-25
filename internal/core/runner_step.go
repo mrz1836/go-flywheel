@@ -1,0 +1,327 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mrz1836/go-foundation/ids"
+)
+
+// StepRunner claims the next due job r can run and runs one attempt of it on the
+// caller's goroutine. It returns the job's id and true once a job is claimed,
+// beside any error its attempt then hit, and false when none is due. An attempt
+// that fails is not an error: its job's row says how it ended.
+//
+// The attempt is the one Run makes, through r's Driver, Observer and Middleware.
+// But it asks no Limiter and takes no slot, so Drain and InFlight don't count it.
+// It reads r's paused queues again first, so a pause or a resume made just before
+// is obeyed. It runs whether or not r was stopped.
+//
+// It exists for go-flywheel's own packages outside the core that run jobs one at
+// a time, such as the test helpers in flywheeltest. Being under internal/, it is
+// out of reach of every other module, and the root package does not forward it.
+func StepRunner(ctx context.Context, r *Runner) (jobID string, ran bool, err error) {
+	queues, err := r.beforeClaim(ctx)
+	if err != nil || len(queues) == 0 {
+		return "", false, err
+	}
+	start := processNow(ctx)
+	batch, err := r.cfg.Driver.Dequeue(
+		ctx, queues, r.cfg.ExecutorClass, r.cfg.ClaimAnyClass, 1, r.cfg.LeaseDuration,
+	)
+	took := processNow(ctx).Sub(start)
+	switch {
+	case err != nil:
+		return "", false, err
+	case len(batch) == 0:
+		return "", false, nil
+	case len(batch) > 1:
+		return "", false, fmt.Errorf("jobs: the driver returned %d jobs to a claim of one", len(batch))
+	}
+	return batch[0].ID, true, r.runClaimed(ctx, batch[0], took)
+}
+
+// StepRunnerJob is StepRunner for one job, whatever else is due and however
+// urgent. It returns true once the job is claimed, beside any error its attempt
+// then hit. A job r can't claim now is an error that says why, beside false: a
+// *JobNotDueError when only its time has not come, and one wrapping ErrJobNotFound
+// when there is no such job. On PostgreSQL a job whose row another transaction
+// holds is one too: the claim passes over the row, as Dequeue does, and doesn't
+// wait.
+//
+// The claim is a statement of its own, on the database of r's built-in Driver, or
+// on RunnerConfig.DB when the Driver is the host's. So a Driver that wraps another
+// doesn't see it as a Dequeue, but sees the rest of the attempt.
+func StepRunnerJob(ctx context.Context, r *Runner, jobID string) (ran bool, err error) {
+	queues, err := r.beforeClaim(ctx)
+	if err != nil {
+		return false, err
+	}
+	start := processNow(ctx)
+	raw, claimed, err := r.claimByID(ctx, jobID, queues)
+	took := processNow(ctx).Sub(start)
+	switch {
+	case err != nil:
+		return false, fmt.Errorf("jobs: claim job %s: %w", jobID, err)
+	case !claimed:
+		if err := r.whyNotClaimed(ctx, jobID, queues); err != nil {
+			return false, err
+		}
+		return false, r.unexplainedRefusal(jobID)
+	}
+	return true, r.runClaimed(ctx, raw, took)
+}
+
+// WhyNotClaimed returns why r can't claim the job now, in StepRunnerJob's words,
+// and nil when nothing about the job stops it. It only reads, so a caller can ask
+// about a job it doesn't want to run. A nil promises no claim: another transaction
+// may hold the job's row.
+func WhyNotClaimed(ctx context.Context, r *Runner, jobID string) error {
+	queues, err := r.beforeClaim(ctx)
+	if err != nil {
+		return err
+	}
+	return r.whyNotClaimed(ctx, jobID, queues)
+}
+
+// JobNotDueError is what StepRunnerJob returns for a job that r could claim but
+// for its time, so a caller can say what to do about it.
+type JobNotDueError struct {
+	JobID string
+	// ScheduledAt is when the job is due.
+	ScheduledAt time.Time
+	// CreatedAt is when the job was enqueued. After Now, it was enqueued by another
+	// clock than the one the claim read.
+	CreatedAt time.Time
+	// Now is the time by the clock the claim read: the context's, or the
+	// database's on PostgreSQL when the context carries none.
+	Now time.Time
+}
+
+// Error says when the job is due, and how long that is from now.
+func (e *JobNotDueError) Error() string {
+	return fmt.Sprintf("jobs: job %s is due in %s, at %s", e.JobID, e.ScheduledAt.Sub(e.Now),
+		e.ScheduledAt.UTC().Format("2006-01-02 15:04:05.999999999 MST"))
+}
+
+// NextDue returns the next moment there is something to do: the earliest time a
+// job r can claim is due, or an active schedule of s that is not paused fires,
+// and false when there is neither. A moment that has passed means it is due now.
+// A nil s leaves schedules out. s may use another database than r.
+//
+// The moment is in the zone of the context's clock, not the one the database gives
+// it back in, since a caller sets that clock to it: Tick reads a cron that names no
+// zone in the clock's.
+//
+// A moment promises no attempt. A schedule's fire may be one its overlap or
+// catch-up policy skips, or enqueue on a queue r doesn't serve, and another
+// transaction may hold a job's row. So a caller that goes from moment to moment
+// checks that NextDue moved on, not that something ran.
+//
+// It reads r's paused queues again first, as StepRunner does, so a job on a queue
+// paused since the last claim doesn't count.
+func NextDue(ctx context.Context, r *Runner, s *Scheduler) (at time.Time, ok bool, err error) {
+	queues, err := r.beforeClaim(ctx)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	zone := processNow(ctx).Location()
+	// Each read orders by the column and takes the first row. SQLite gives a time
+	// back as a time only when the statement selects the column itself, which a
+	// min() of it is not.
+	var a sqlArgs
+	at, ok, err = queryTime(ctx, r.claimDB(), "SELECT scheduled_at FROM jobs WHERE "+r.canClaimSQL(&a, queues)+
+		" AND deleted_at IS NULL ORDER BY scheduled_at LIMIT 1", a.vals...)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("jobs: next due job: %w", err)
+	}
+	if s == nil {
+		return at.In(zone), ok, nil
+	}
+	if err := ensureUTCTimes(ctx, ctx, s.db, s.logger); err != nil {
+		return time.Time{}, false, err
+	}
+	fire, scheduled, err := queryTime(ctx, s.db, "SELECT next_run_at FROM job_periodics "+
+		"WHERE is_active = $1 AND paused_at IS NULL ORDER BY next_run_at LIMIT 1", true)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("jobs: next due periodic: %w", err)
+	}
+	if scheduled && (!ok || fire.Before(at)) {
+		return fire.In(zone), true, nil
+	}
+	return at.In(zone), ok, nil
+}
+
+// beforeClaim does what run does before it claims, and returns the queues to
+// claim from: it checks the schema, converts the times an earlier release stored
+// on SQLite, and reads the paused queues again, unless QueueStateRefresh turns
+// that off. run spreads these over its loop, with a retry for each, so what it
+// gains before a claim is added here too.
+func (r *Runner) beforeClaim(ctx context.Context) ([]string, error) {
+	if err := r.checkSchema(ctx); err != nil {
+		return nil, err
+	}
+	if err := ensureUTCTimes(ctx, ctx, r.cfg.DB, r.cfg.Logger); err != nil {
+		return nil, err
+	}
+	r.expireQueueState()
+	return r.claimable(ctx), nil
+}
+
+// runClaimed reports a claim of one job that took took to the Observer, as
+// claimAndDispatch does for a batch, then runs the job's attempt.
+func (r *Runner) runClaimed(ctx context.Context, raw RawJob, took time.Duration) error {
+	r.cfg.Observer.OnClaim(ctx, ClaimEvent{
+		ExecutorClass: r.cfg.ExecutorClass,
+		Queues:        r.cfg.Queues,
+		Claimed:       1,
+		Duration:      took,
+	})
+	return r.dispatch(ctx, raw, func() {})
+}
+
+// claimDB is the database r's claims go to: the built-in driver's, or
+// RunnerConfig.DB when the Driver is the host's own.
+func (r *Runner) claimDB() Executor {
+	switch d := builtinDriver(r.cfg.Driver).(type) {
+	case *postgresDriver:
+		return d.db
+	case *sqliteDriver:
+		return d.db
+	}
+	return r.cfg.DB
+}
+
+// canClaimSQL is the condition that a job is one r may claim once it is due: its
+// state, its queue among queues, and its executor class. The caller adds the time
+// and deleted_at IS NULL. Both drivers' Dequeue claims by the same condition, so a
+// change to one is a change to all three.
+func (r *Runner) canClaimSQL(a *sqlArgs, queues []string) string {
+	cond := "state IN " + a.bindList(claimableStates) + " AND queue IN " + a.bindList(queues)
+	if !r.cfg.ClaimAnyClass {
+		cond += " AND executor_class IN " + a.bindList([]string{string(r.cfg.ExecutorClass), ""})
+	}
+	return cond
+}
+
+// claimByID claims and leases one job if r may claim it now, and reports whether
+// it did. It is one statement, and a job it claims has the row Dequeue would have
+// left. On SQLite:
+//
+//	UPDATE jobs SET state = 'running', attempt = attempt + 1,
+//	  leased_until = <now + lease>, lease_token = <token>, updated_at = <now>
+//	WHERE id = <id> AND scheduled_at <= <now> AND state IN (…) AND queue IN (…)
+//	  [AND executor_class IN (…)] AND deleted_at IS NULL
+//	RETURNING <claimedColumns>
+//
+// On PostgreSQL the same condition is in a subselect that locks the row, so one
+// another transaction holds is passed over rather than waited for:
+//
+//	WHERE id = (SELECT id FROM jobs WHERE id = <id> AND … FOR UPDATE SKIP LOCKED)
+//
+// Every value is bound, and now as Dequeue's claim binds it on each dialect
+// (dbClock).
+//
+// A claimed row that can't be read back, such as one whose tags are not a list, is
+// an error and stays running, as after Dequeue on PostgreSQL. On SQLite Dequeue
+// rolls such a claim back; this one has committed.
+func (r *Runner) claimByID(ctx context.Context, id string, queues []string) (RawJob, bool, error) {
+	ex := r.claimDB()
+	c := clockOf(ctx, ex)
+	token := ids.NewID()
+	var a sqlArgs
+	set := "leased_until = " + a.nowPlus(c, r.cfg.LeaseDuration) + ", lease_token = " + a.bind(token) +
+		", updated_at = " + a.now(c)
+	where := "id = " + a.bind(id) + " AND scheduled_at <= " + a.now(c) + " AND " + r.canClaimSQL(&a, queues) +
+		" AND deleted_at IS NULL"
+	if c.postgres {
+		where = "id = (SELECT id FROM jobs WHERE " + where + " FOR UPDATE SKIP LOCKED)"
+	}
+	rows, err := queryAll(ctx, ex, claimedDest, "UPDATE jobs SET state = 'running', attempt = attempt + 1, "+set+
+		" WHERE "+where+" RETURNING "+claimedColumns, a.vals...)
+	if err != nil || len(rows) == 0 {
+		return RawJob{}, false, err
+	}
+	raw, err := rawFromRow(rows[0], rows[0].Attempt, token)
+	return raw, err == nil, err
+}
+
+// whyNotClaimed reads a job and returns why r can't claim it from queues, or nil
+// when nothing in its row says so. When several reasons hold, it gives the one a
+// caller has to deal with first.
+func (r *Runner) whyNotClaimed(ctx context.Context, id string, queues []string) error {
+	ex := r.claimDB()
+	var row jobRow
+	err := ex.QueryRow(ctx, "SELECT state, queue, executor_class, scheduled_at, created_at FROM jobs "+
+		"WHERE id = $1 AND deleted_at IS NULL", id).
+		Scan(&row.State, &row.Queue, &row.ExecutorClass, &row.ScheduledAt, &row.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrJobNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("jobs: claim job %s: %w", id, err)
+	}
+
+	switch {
+	case isTerminalStateString(row.State):
+		return fmt.Errorf("jobs: job %s is already %s", id, row.State)
+	case !slices.Contains(claimableStates, row.State): // running or paused
+		return fmt.Errorf("jobs: job %s is %s", id, row.State)
+	case !slices.Contains(r.cfg.Queues, row.Queue):
+		return fmt.Errorf("jobs: job %s is on queue %q, which this runner doesn't serve: it serves %s",
+			id, row.Queue, quotedList(r.cfg.Queues))
+	case !slices.Contains(queues, row.Queue):
+		return fmt.Errorf("jobs: job %s is on queue %q, which is paused", id, row.Queue)
+	case !r.cfg.ClaimAnyClass && row.ExecutorClass != "" && row.ExecutorClass != string(r.cfg.ExecutorClass):
+		return fmt.Errorf("jobs: job %s needs executor class %q", id, row.ExecutorClass)
+	}
+
+	c := clockOf(ctx, ex)
+	now, err := c.read(ctx, ex)
+	if err != nil {
+		return fmt.Errorf("jobs: claim job %s: %w", id, err)
+	}
+	if row.ScheduledAt.After(now) {
+		return &JobNotDueError{JobID: id, ScheduledAt: row.ScheduledAt, CreatedAt: row.CreatedAt, Now: now}
+	}
+	return nil
+}
+
+// quotedList is names in quotes, with a comma between two.
+func quotedList(names []string) string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = strconv.Quote(name)
+	}
+	return strings.Join(quoted, ", ")
+}
+
+// unexplainedRefusal is why claimByID passed over a job whose row has no reason.
+// On either dialect the job may have changed or come due between the claim and the
+// read of its row. PostgreSQL's claim also passes over a locked row, and SQLite's
+// compares times as text, which a time written by hand in another zone defeats.
+func (r *Runner) unexplainedRefusal(id string) error {
+	if dialectOf(r.claimDB()) == DialectPostgres {
+		return fmt.Errorf("jobs: job %s could not be claimed: another transaction held its row, "+
+			"or it became claimable only just after", id)
+	}
+	return fmt.Errorf("jobs: job %s could not be claimed: it changed or came due only just now, "+
+		"or its scheduled_at is not stored in UTC", id)
+}
+
+// queryTime runs query, which selects one time, on ex, and reports whether it
+// found a row.
+func queryTime(ctx context.Context, ex Executor, query string, args ...any) (time.Time, bool, error) {
+	var at time.Time
+	err := ex.QueryRow(ctx, query, args...).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	return at, err == nil, err
+}

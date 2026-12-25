@@ -165,13 +165,13 @@ func effectKeyStability(t *testing.T, db flywheel.Executor) {
 		return n > 0
 	}, 30*time.Second, 10*time.Millisecond, "the sweep never reclaimed the expired lease")
 	waitForCalls(t, w, id, 4)
-	flywheeltest.WaitForJobState(t, db, id, string(flywheel.StateSucceeded), 30*time.Second)
+	flywheeltest.WaitForJobState(t, db, id, flywheel.StateSucceeded, 30*time.Second)
 	close(release)
 
 	// A forced retry of the succeeded job.
 	require.NoError(t, flywheel.RetryJobWithOptions(ctx, db, id, flywheel.RetryOpts{Force: true}))
 	waitForCalls(t, w, id, 5)
-	flywheeltest.WaitForJobState(t, db, id, string(flywheel.StateSucceeded), 30*time.Second)
+	flywheeltest.WaitForJobState(t, db, id, flywheel.StateSucceeded, 30*time.Second)
 
 	calls := w.callsFor(id)
 	require.Len(t, calls, 5)
@@ -186,7 +186,7 @@ func effectKeyStability(t *testing.T, db flywheel.Executor) {
 	// first error, and the replay's attempt carries the same key.
 	discardID, err := flywheel.Insert(ctx, client, keyArgs{}, flywheel.InsertOpts{MaxAttempts: 1})
 	require.NoError(t, err)
-	flywheeltest.WaitForJobState(t, db, discardID, string(flywheel.StateDiscarded), 30*time.Second)
+	flywheeltest.WaitForJobState(t, db, discardID, flywheel.StateDiscarded, 30*time.Second)
 	_, err = flywheel.Replay(ctx, db, flywheel.ReplayOpts{Kinds: []string{"effectkey.record"}})
 	require.NoError(t, err)
 	waitForCalls(t, w, discardID, 2)
@@ -199,7 +199,7 @@ func effectKeyStability(t *testing.T, db flywheel.Executor) {
 
 func TestEffectKeyStability(t *testing.T) {
 	t.Parallel()
-	effectKeyStability(t, flywheeltest.NewWALFileDB(t))
+	effectKeyStability(t, flywheeltest.NewDB(t))
 }
 
 func TestEffectKeyFormat(t *testing.T) {

@@ -12,8 +12,69 @@ you run, or a later one.
 
 ## Contents
 
+- [From v0.50.0](#from-v0500)
 - [From v0.49.0](#from-v0490)
 - [From v0.47.0 or earlier](#from-v0470-or-earlier)
+
+<br>
+
+## From v0.50.0
+
+### The test helpers
+
+Only the tests that import `flywheeltest` change. The compiler finds each place in the table, but a file with a build tag
+only when you build with that tag: `go vet -tags=<tag> ./...`. It does not find a test that
+[wrote beside an open transaction, or a row that breaks a foreign key](#a-tests-sqlite-database-is-a-file).
+
+| Before | After |
+|---|---|
+| `NewWALFileDB(t)` | `NewDB(t)`: the same file, which now [enforces foreign keys](#a-tests-sqlite-database-is-a-file) |
+| `JobState(t, db, id)` | `StateOf(t, db, id)`, and compare it [with a constant](#a-job-state-has-its-type) |
+| `WaitForJobState(t, db, id, string(flywheel.StateSucceeded), timeout)` | Without the `string(…)` |
+| `InstallPeriodic(…)`, to test that a schedule fires | Declare it in the `SchedulerConfig` you give `flywheeltest.New`, and [`Advance`](guides/testing.md#a-schedule) to its time |
+| `InstallPeriodic(…)`, for a scheduler the test runs itself | `flywheel.UpsertPeriodic`, and `flywheel.TriggerPeriodic(ctx, client, slug)` for a job at once, where `client` is a `*flywheel.Client` |
+| `WithSearchPath`, for a second connection to the schema of `NewPostgresIsolatedDB` | `NewPostgresIsolatedDSN(t)`, and open it as often as you need |
+| `WithSearchPath`, for a schema you create | Add `search_path=<schema>` to the query of the database's URL |
+| `FreeAddr(t)` | `nettest.FreeAddr(t)`, from `github.com/mrz1836/go-foundation/testutil/nettest` |
+| `RecordingHandler` | `logtest.RecordingHandler`, from `github.com/mrz1836/go-foundation/testutil/logtest` |
+| `PGSchemaSeq` | A counter of your own |
+
+#### A job state has its type
+
+`StateOf` returns a `flywheel.JobState`, where `JobState` returned a `string`, and `WaitForJobState` takes one. testify
+tells the two types apart, so a state never equals the string `"succeeded"`, and an `assert.NotEqual` with a string always
+passes. At each place the compiler names, compare with the constant:
+
+<!-- snippet:job-state -->
+```go
+flywheeltest.WaitForJobState(t, db, id, flywheel.StateSucceeded, 10*time.Second)
+assert.Equal(t, flywheel.StateSucceeded, flywheeltest.StateOf(t, db, id))
+```
+
+#### A test's SQLite database is a file
+
+`NewDB`, `NewSQLDB` and `NewBareSQLite` open a file in the test's temp directory, in WAL mode. They used to open a
+database in memory. The calls stay the same, and three things differ:
+
+- **One write transaction at a time.** A transaction takes the write lock when it begins, even if it never writes, as a
+  runner's claim needs. While one is open, a second one, or a write on the pool, waits five seconds and fails with
+  `database is locked (5) (SQLITE_BUSY)`. In memory, both could go through. Pass the open transaction to the code under
+  test (`InsertOpts.Exec`), or commit it first. If the open one only reads, begin it on the `*sql.DB` of `NewSQLDB` with
+  `&sql.TxOptions{ReadOnly: true}`, which leaves the write lock free.
+- **A read on the pool returns while a transaction is open,** and sees only what is committed. It used to wait for the
+  transaction.
+- **Foreign keys are enforced.** No helper did that before, `NewWALFileDB` included. A test that puts a row in a table of
+  your own must now satisfy the keys that table declares.
+
+#### The PostgreSQL helpers need no build tag
+
+`NewPostgresIsolatedDB`, `NewPostgresIsolatedDSN` and `RequirePostgresDSN` were built only with `-tags=integration`. Your
+files that call them can keep a tag of their own. If they have `//go:build integration` only for these helpers, remove
+that line from each file in the same change that drops `-tags=integration` from your test command: with the line and
+without the flag, the tests are not compiled, and the run passes without them.
+
+The helpers take a `testing.TB`, so a benchmark can call them, and they still skip the test when
+`FLYWHEEL_TEST_DATABASE_URL` is not set.
 
 <br>
 

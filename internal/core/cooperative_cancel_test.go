@@ -277,7 +277,7 @@ func coopRunner(
 	return r
 }
 
-// coopDispatch is one pollOnce running in the background.
+// coopDispatch is one StepRunner running in the background.
 type coopDispatch struct {
 	done chan struct{}
 	err  error
@@ -292,7 +292,7 @@ func dispatchOne(t *testing.T, r *Runner, d *gatedRenewDriver, letGo func()) *co
 	ctx := context.WithValue(context.Background(), dispatchCtxKey{}, true)
 	go func() {
 		defer close(cd.done)
-		_, cd.err = r.pollOnce(ctx)
+		_, _, cd.err = StepRunner(ctx, r)
 	}()
 	t.Cleanup(func() {
 		d.resume()

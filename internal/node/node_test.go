@@ -12,6 +12,8 @@ import (
 
 	ft "github.com/mrz1836/go-flywheel/flywheeltest"
 	core "github.com/mrz1836/go-flywheel/internal/core"
+	"github.com/mrz1836/go-flywheel/internal/testkit"
+	"github.com/mrz1836/go-foundation/testutil/nettest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -84,7 +86,7 @@ func TestNewNodePropagatesASchedulerConstructionError(t *testing.T) {
 
 func TestNodeRunDrainsRunnerOnContextCancel(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	reg := core.NewRegistry()
 	w := &ft.SuccessWorker{}
 	core.Register(reg, w)
@@ -99,7 +101,7 @@ func TestNodeRunDrainsRunnerOnContextCancel(t *testing.T) {
 	runErr := make(chan error, 1)
 	go func() { runErr <- node.Run(ctx) }()
 
-	ft.WaitForJobState(t, db, id, string(core.StateSucceeded), 3*time.Second)
+	ft.WaitForJobState(t, db, id, core.StateSucceeded, 3*time.Second)
 	cancel()
 
 	select {
@@ -113,7 +115,7 @@ func TestNodeRunDrainsRunnerOnContextCancel(t *testing.T) {
 
 func TestNodeProcessesEnqueuedBatch(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	reg := core.NewRegistry()
 	w := &ft.SuccessWorker{}
 	core.Register(reg, w)
@@ -137,7 +139,7 @@ func TestNodeProcessesEnqueuedBatch(t *testing.T) {
 	go func() { runErr <- node.Run(ctx) }()
 
 	for _, id := range ids {
-		ft.WaitForJobState(t, db, id, string(core.StateSucceeded), 5*time.Second)
+		ft.WaitForJobState(t, db, id, core.StateSucceeded, 5*time.Second)
 	}
 	cancel()
 	require.NoError(t, <-runErr)
@@ -146,14 +148,14 @@ func TestNodeProcessesEnqueuedBatch(t *testing.T) {
 
 func TestNodeRunsSchedulerEnqueuesPeriodic(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	reg := core.NewRegistry()
 	w := &ft.SuccessWorker{}
 	core.Register(reg, w)
 
 	// A periodic that was due a minute ago must fire immediately once the Node's
 	// scheduler ticks; the Node's runner then processes the enqueued job.
-	ft.InstallPeriodic(t, db, "node-sched", "test.success", time.Now().Add(-time.Minute), true)
+	testkit.InstallPeriodic(t, db, "node-sched", "test.success", time.Now().Add(-time.Minute))
 
 	node, err := NewNode(NodeConfig{
 		Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)},
@@ -199,7 +201,7 @@ func (w *blockingWorker) Work(_ context.Context, _ *core.Job[blockingArgs]) (cor
 
 func TestNodeRunHonorsDrainTimeout(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	reg := core.NewRegistry()
 	w := &blockingWorker{started: make(chan struct{}), release: make(chan struct{}), done: make(chan struct{})}
 	core.Register(reg, w)
@@ -304,10 +306,10 @@ func TestNodeHealthMuxMetricsIs404WhenHandlerNil(t *testing.T) {
 
 func TestNodeServeHealthEndToEnd(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	reg := core.NewRegistry()
 	core.Register(reg, &ft.SuccessWorker{})
-	addr := ft.FreeAddr(t)
+	addr := nettest.FreeAddr(t)
 
 	node, err := NewNode(NodeConfig{
 		Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)},
@@ -339,10 +341,10 @@ func TestNodeServeHealthEndToEnd(t *testing.T) {
 
 func TestNodeServeMetricsEndToEnd(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	reg := core.NewRegistry()
 	core.Register(reg, &ft.SuccessWorker{})
-	addr := ft.FreeAddr(t)
+	addr := nettest.FreeAddr(t)
 
 	metrics := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -394,7 +396,7 @@ func TestDBPingerReadiness(t *testing.T) {
 // error through drainErrors.
 func TestNodeRunSurfacesHealthListenError(t *testing.T) {
 	t.Parallel()
-	db := ft.NewWALFileDB(t)
+	db := ft.NewDB(t)
 	reg := core.NewRegistry()
 	core.Register(reg, &ft.SuccessWorker{})
 

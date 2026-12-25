@@ -7,7 +7,8 @@
 
 Recipes for enqueueing a job once, joining one in flight, making side effects safe to repeat, and recording
 who enqueued a job. Most name the anti-pattern they replace. For the guarantees underneath them, see
-[`CONTRACT.md`](CONTRACT.md).
+[`CONTRACT.md`](CONTRACT.md). To check in a test that your code follows one, see
+[Testing your jobs](guides/testing.md).
 
 <br>
 
@@ -386,6 +387,8 @@ return flywheel.Result{}, tx.Commit()
 - **Successes only.** Return a snooze, a retry or a cancel from `Work`, as always.
 - **Call it last.** Until your commit, your transaction holds the job's row (on SQLite, the write lock), and
   the attempt's lease renewal waits for it.
+- **In a test, [run a job through the worker](guides/testing.md#run-one-job).** Calling its `Work` method yourself fails,
+  because `CompleteTx` refuses a `Job` that no runner built.
 
 **The anti-pattern it replaces:** a dedup table per worker, a row keyed on the job that each attempt checks
 before writing, kept only because the write and the job's completion commit apart.

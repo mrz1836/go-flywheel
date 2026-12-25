@@ -47,6 +47,9 @@ interfaces from the worker, never from the args type.
 Both panic at startup on a kind that is already registered. `RegisterFunc` also panics on a nil function, an
 empty kind, and an args type that is an interface.
 
+**To test a worker, [run a job through it](testing.md#run-one-job).** One call in an ordinary Go test runs it with your own
+runner's config, and says what became of the job.
+
 <br>
 
 ## Ready-made workers

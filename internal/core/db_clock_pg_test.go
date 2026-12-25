@@ -137,9 +137,9 @@ func TestRetryBackoffIsAnchoredToTheDatabasePostgres(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			n, err := r.pollOnce(withProcessSkew(ctx, -time.Hour))
+			_, ran, err := StepRunner(withProcessSkew(ctx, -time.Hour), r)
 			require.NoError(t, err)
-			require.Equal(t, 1, n)
+			require.True(t, ran)
 			now := databaseNow(t, db)
 
 			row := loadJob(t, db, id)
@@ -182,6 +182,14 @@ func TestInsertStampsTheDatabasesTimePostgres(t *testing.T) {
 			assert.Len(t, claimOnce(t, ctx, NewPostgresDriver(db), "default"), 2, "both are due now")
 		})
 	}
+}
+
+// TestTickFiresInTheOrderDuePostgres is the twin of TestTickFiresInTheOrderDue. An
+// UPDATE moves a row, so without an order the rows come back in another one from tick
+// to tick.
+func TestTickFiresInTheOrderDuePostgres(t *testing.T) {
+	t.Parallel()
+	tickFiresInTheOrderDue(t, NewPostgresIsolatedDB(t))
 }
 
 // TestPeriodicTickUsesTheDatabasesClockPostgres ticks from a scheduler an hour

@@ -60,7 +60,7 @@ than that, as set out below.
   APIs.
 - **The CLI's human-readable output:** table layouts, column widths, wording. A script reads `--json`.
 - **Message text after the prefix.** The prefix and the sentinel are the contract; the sentence after
-  them may be reworded to say something more clearly.
+  them may be reworded to say something more clearly. So may what a `flywheeltest` check prints when it fails.
 - **Index names and shapes, and the columns the data contract does not list.**
 
 **What "compatible" means for Go code.** As with Go's own compatibility promise, a few uses of an API can
@@ -214,6 +214,14 @@ time. A release that only warned would have gone on storing it. It shipped with
 [the upgrade guide](UPGRADING.md#a-secret-written-in-a-schedule-is-refused) and a BREAKING release note, and
 without an announcement release.
 
+**Example: the release after v0.50.0.** `flywheeltest` folded `NewWALFileDB` into `NewDB`, lost the helpers that only
+this module's own tests needed, and gave a job's state as a `flywheel.JobState`. The helper that returned it as a string got
+a new name with the new type, `StateOf`: under the old one, a comparison with a string would have compiled and checked
+nothing. Only test code changes, each edit is a uniform one, and the compiler names every place, in the files it builds.
+What it misses fails when it runs: a test that writes beside an open transaction on a SQLite database, or writes a row that
+breaks a foreign key. It shipped with [the upgrade guide](UPGRADING.md#the-test-helpers) and a BREAKING release note, and
+without an announcement release.
+
 <br>
 
 ## Supported versions
@@ -272,7 +280,8 @@ them through aliases (`DriverOpts = core.DriverOpts`), and the comparison tool,
 [`apidiff`](https://pkg.go.dev/golang.org/x/exp/cmd/apidiff), matches a type from another package by its
 name alone. A field removed from `core.DriverOpts`, or one whose type changed, is invisible in a diff of
 the root package; it shows only in a diff of `internal/core`. Every symbol those two packages export is public
-through the root package, which the facade test checks, so their entries count as the root's do.
+through the root package, so their entries count as the root's do. The exceptions are the few that only this module's own
+packages use: `facade_test.go` lists each in `facadeExempt`, with the reason, and a change to one breaks nobody.
 
 **Run it locally** against any tag, branch or commit. It compares the working tree, uncommitted edits
 included:

@@ -37,12 +37,13 @@ therefore cannot claim a job before it is due, nor reclaim a lease another host 
 attempt's duration and its execution timeout are measured on the worker's own monotonic clock, since they
 time the work. Inside your transaction, an insert's `now()` is your transaction's, and `CompleteTx` stamps
 the job's finish with its own statement's start, `statement_timestamp()`. A clock attached to the
-context with `clock.WithClock` still decides every one of these times, as a test that freezes time
-expects. SQLite runs on one host and keeps that host's clock. Two consequences for your own code: an
-`InsertOpts.ScheduleAt` you compute from your application's clock carries that clock's error, and your own
-SQL that compares go-flywheel's timestamps with your application's clock sees whatever skew your hosts
-have. Two recorded times come from the process instead: the insert time inside a job's UUIDv7 id, which
-`JobQuery.CreatedFrom` and `CreatedTo` filter on, and a captured log line's `logged_at`.
+context with `clock.WithClock` decides all of these times instead, except the execution timeout. That is how
+[a test moves time](guides/testing.md#move-time). SQLite runs on one host and keeps that host's clock.
+Two consequences for your own code: an `InsertOpts.ScheduleAt` you compute from your application's clock
+carries that clock's error, and your own SQL that compares go-flywheel's timestamps with your application's
+clock sees whatever skew your hosts have. Two recorded times come from the process instead: the insert time
+inside a job's UUIDv7 id, which `JobQuery.CreatedFrom` and `CreatedTo` filter on, and a captured log line's
+`logged_at`.
 
 **A fence bounds a finalize: only the attempt holding the current claim advances the job's state.** Each
 claim mints a lease token, and the finalize's state update is scoped to the job and that token:

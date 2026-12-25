@@ -2,15 +2,13 @@ package core
 
 import "context"
 
-// pollOnce claims one batch and dispatches it *to completion*, returning the
-// batch size and the first error the attempt produced.
+// pollOnce claims one batch into the pool and dispatches it *to completion*,
+// returning the batch size and the errors its attempts produced, joined.
 //
-// It is a synchronous seam for tests, and the dispatch loop deliberately does
-// not call it: waiting for the whole batch is precisely the barrier the pool
-// exists to remove. It survives because half a dozen tests use it as "run one
-// attempt to completion" to pin heartbeat and supersede invariants, and
-// rewriting those to poll a running loop would trade a sharp assertion for a
-// timing-dependent one.
+// It is a synchronous seam for the tests of a batch and of the pool, and the
+// dispatch loop deliberately does not call it: waiting for the whole batch is
+// precisely the barrier the pool exists to remove. A test that means "run one
+// attempt" calls StepRunner.
 func (r *Runner) pollOnce(ctx context.Context) (int, error) {
 	reserved, err := r.pool.reserve(ctx, r.claimLimit())
 	if err != nil {

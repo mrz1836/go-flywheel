@@ -93,7 +93,7 @@ func TestGuideEnqueueingBulk(t *testing.T) {
 // one repository: both callers see the outcome of the one job.
 func TestGuideEnqueueingWaits(t *testing.T) {
 	t.Parallel()
-	db := flywheeltest.NewWALFileDB(t)
+	db := flywheeltest.NewDB(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	client := flywheel.NewClient(db)

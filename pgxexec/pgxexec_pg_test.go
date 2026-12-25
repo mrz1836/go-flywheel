@@ -22,7 +22,10 @@ func connect(t *testing.T, db flywheel.Executor) *pgx.Conn {
 	t.Helper()
 	var schema string
 	require.NoError(t, db.QueryRow(context.Background(), "SELECT current_schema()").Scan(&schema))
-	conn, err := pgx.Connect(context.Background(), flywheeltest.WithSearchPath(flywheeltest.RequirePostgresDSN(t), schema))
+	cfg, err := pgx.ParseConfig(flywheeltest.RequirePostgresDSN(t))
+	require.NoError(t, err)
+	cfg.RuntimeParams["search_path"] = schema
+	conn, err := pgx.ConnectConfig(context.Background(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 	return conn

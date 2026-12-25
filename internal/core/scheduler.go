@@ -923,6 +923,9 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 // now(), unless the context carries a clock (clock.WithClock), and on SQLite
 // the process's clock.
 //
+// The definitions fire in the order they were due, and those due at the same time
+// in the order of their slugs. Their jobs then run as any others do, by priority.
+//
 // Each definition's policies decide which of its due buckets enqueue: its
 // catch-up policy which missed buckets it fires, and its overlap policy
 // whether a bucket fires while an earlier fire is live (see
@@ -931,9 +934,12 @@ func (s *Scheduler) logHealth(ctx context.Context) {
 // and is logged at debug ("jobs: periodic fire skipped").
 //
 // Tick fires whether or not this Scheduler leads: the election gates only the
-// activities Run drives, so a host or a test that ticks by hand keeps doing
-// so. Each fire is idempotent on its bucket's unique key, so a Tick beside the
-// leader's own enqueues no bucket twice.
+// activities Run drives, so a host that ticks by hand keeps doing so. Each fire
+// is idempotent on its bucket's unique key, so a Tick beside the leader's own
+// enqueues no bucket twice.
+//
+// A test of a schedule doesn't need it: flywheeltest.New takes the same
+// SchedulerConfig, and its Env.Advance moves time to each fire.
 func (s *Scheduler) Tick(ctx context.Context) (int, error) {
 	if err := ensureUTCTimes(ctx, ctx, s.db, s.logger); err != nil {
 		return 0, err
@@ -969,9 +975,11 @@ func (s *Scheduler) Tick(ctx context.Context) (int, error) {
 }
 
 // duePeriodicsSQL reads the definitions a tick fires: active ($1, bound true),
-// not paused, and due at $2, the tick's now.
+// not paused, and due at $2, the tick's now. The order is for the caller of Tick:
+// without one, PostgreSQL gives the rows in another order once an update has moved
+// one.
 const duePeriodicsSQL = `SELECT ` + periodicColumns + ` FROM job_periodics ` +
-	`WHERE is_active = $1 AND paused_at IS NULL AND next_run_at <= $2`
+	`WHERE is_active = $1 AND paused_at IS NULL AND next_run_at <= $2 ORDER BY next_run_at, slug`
 
 // Sweep reclaims jobs whose lease has expired — state running with leased_until
 // in the past, which is what a job looks like when its executor died mid-attempt

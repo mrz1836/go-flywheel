@@ -57,11 +57,11 @@ import (
 // claim: the lease sweep reclaimed the job, or an operator cancelled or retried
 // it. Roll back and return; the job belongs to another attempt now. It returns
 // a *ValidationError for a nil job, a Job the Runner did not build (one a test
-// constructs), a nil tx, a tx that can begin transactions (a pool, which would
-// commit the completion apart from the worker's writes), a result with Snooze
-// or Cancel, and a second call in one attempt, once a call has succeeded or
-// while one is still running. A call that failed does not count: the worker may
-// call again.
+// constructs: run the job with flywheeltest.Work instead), a nil tx, a tx that
+// can begin transactions (a pool, which would commit the completion apart from
+// the worker's writes), a result with Snooze or Cancel, and a second call in one
+// attempt, once a call has succeeded or while one is still running. A call that
+// failed does not count: the worker may call again.
 //
 // From its state advance until the commit, tx holds the job's row lock on
 // PostgreSQL, and the write lock on SQLite, so the attempt's lease renewal

@@ -166,7 +166,7 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 			return nil
 		}})
 
-		_, err := e.runner.pollOnce(context.Background())
+		_, _, err := StepRunner(context.Background(), e.runner)
 		require.ErrorIs(t, err, outage)
 		assert.Equal(t, 1, finalizes, "no second finalize")
 		assert.Equal(t, string(StateRunning), jobState(t, e.db, e.jobID), "the sweep recovers it")
@@ -221,7 +221,7 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 				return map[string]any{"k": strings.Repeat("x", MaxMetadataBytes)}
 			}})
 		})
-		_, err := e.runner.pollOnce(context.Background())
+		_, _, err := StepRunner(context.Background(), e.runner)
 		require.ErrorIs(t, err, ErrValidation)
 		assert.Equal(t, string(StateRunning), jobState(t, e.db, e.jobID), "the sweep recovers it")
 		_, _, finishes, _ := e.obs.snapshot()
@@ -246,7 +246,7 @@ func refusedResultSuite(t *testing.T, open dbOpener) {
 			barrier_spec = '{"queue":"default","executor_class":"","priority":0}' WHERE id = $1`, parentID)
 		mustExec(t, e.db, `UPDATE jobs SET parent_job_id = $1 WHERE id = $2`, parentID, e.jobID)
 
-		_, err = e.runner.pollOnce(context.Background())
+		_, _, err = StepRunner(context.Background(), e.runner)
 		require.ErrorIs(t, err, ErrValidation)
 		assert.Equal(t, string(StateRunning), jobState(t, e.db, e.jobID))
 	})
@@ -362,7 +362,7 @@ func TestOnlyTheOutputsOwnDataErrorIsARefusal(t *testing.T) {
 				}
 				return nil
 			}})
-			_, err := e.runner.pollOnce(context.Background())
+			_, _, err := StepRunner(context.Background(), e.runner)
 			require.True(t, failed.Load(), "the statement ran")
 			assert.Equal(t, string(tc.want), jobState(t, e.db, e.jobID))
 			assert.Equal(t, tc.want == StateRunning, err != nil)

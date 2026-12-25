@@ -46,9 +46,9 @@ type connKey struct{}
 // connection the statement was sent on. The wrapper puts it on the context
 // Before and Executed receive, so a hook can run a statement of its own in the
 // hooked statement's transaction. That is the only way to change a row the
-// transaction holds: on SQLite's in-memory shared cache another connection
-// waits on the transaction's write lock, and on PostgreSQL on its row locks. A
-// statement run on it reaches no hook. Conn returns nil for any other context.
+// transaction holds: another connection waits, on SQLite for the transaction's
+// write lock and on PostgreSQL for its row locks. A statement run on it reaches
+// no hook. Conn returns nil for any other context.
 func Conn(ctx context.Context) core.Executor {
 	ex, _ := ctx.Value(connKey{}).(core.Executor)
 	return ex
