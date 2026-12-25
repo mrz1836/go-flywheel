@@ -12,7 +12,7 @@ import (
 
 	"github.com/mrz1836/go-flywheel/internal/secretref"
 	"github.com/mrz1836/go-flywheel/workers"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 // SecretsConfig is the secrets: key: where the value of each secret is, by name.

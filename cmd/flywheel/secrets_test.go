@@ -358,6 +358,10 @@ func TestConfigErrorsNeverQuoteAValue(t *testing.T) {
 		"an alias in itself":     {"x-token: &" + v + " [*" + v + "]\n", "anchor"},
 		"a typed scalar":         {"x-token: !!int " + v + "\n", "!!int"},
 		"a map for a key":        {"x-token: {? {a: " + v + "} : b}\n", "key"},
+		"a map key by a merge":   {"x-env: &env {A: b}\n" + scheduleWith("exec", "command: x, env: {<<: *env, {"+v+": a}: b}"), "yaml: a map or a list cannot be a key"},
+		"a key before a merge":   {"x-env: &env {A: b}\n" + scheduleWith("exec", "command: x, env: {{{ "+v+" }}: b, <<: *env}"), "yaml: a map or a list cannot be a key"},
+		"a list key by a merge":  {"x-env: &env {A: b}\n" + scheduleWith("exec", "command: x, env: {<<: *env, ["+v+"]: b}"), "yaml: a map or a list cannot be a key"},
+		"a template by a merge":  {"x-env: &env {A: b}\n" + scheduleWith("exec", "command: x, env: {<<: *env, {{ "+v+" }}: b}"), "yaml: a map or a list cannot be a key"},
 		"a key that is no text":  {"? !!binary " + base64.StdEncoding.EncodeToString([]byte("\xff"+v)) + "\n: 1\n", "line 1: a field not found in the config"},
 		"a merge of itself":      {"schedules:\n  - &" + v + " {slug: a, <<: *" + v + "}\n", "anchor"},
 	} {

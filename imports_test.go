@@ -137,7 +137,7 @@ var directDependencies = map[string]string{
 	"go.opentelemetry.io/otel/sdk":        "flywheelotel's tests read back the spans it records",
 	"go.opentelemetry.io/otel/sdk/metric": "flywheelotel's tests read back the metrics it records",
 	"go.opentelemetry.io/otel/trace":      "flywheelotel's spans",
-	"gopkg.in/yaml.v3":                    "the CLI's config file",
+	"go.yaml.in/yaml/v3":                  "the CLI's config file",
 	"modernc.org/sqlite":                  "internal/modernctest, which runs the runtime's writes on a second SQLite driver",
 }
 

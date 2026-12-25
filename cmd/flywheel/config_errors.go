@@ -6,7 +6,7 @@ import (
 	"regexp"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 // yamlProblem is something wrong at a line of the config.
@@ -39,7 +39,9 @@ var (
 	quotedAnchor = regexp.MustCompile(`(?s)^yaml: unknown anchor '(.*)' referenced$`)
 	quotedCycle  = regexp.MustCompile(`(?s)^yaml: anchor '.*' value contains itself$`)
 	quotedScalar = regexp.MustCompile(`(?s)^yaml: cannot decode (!!\w+) \x60.*\x60 as a (!!\w+)$`)
-	quotedMapKey = regexp.MustCompile(`(?s)^yaml: invalid map key: .*$`)
+	// Beside a merge, the decoder says this in the words of the Go runtime, which are
+	// "runtime error: hash of unhashable type T" or "hash of unhashable type: T".
+	quotedMapKey = regexp.MustCompile(`(?s)^yaml: (?:invalid map key: |(?:runtime error: )?hash of unhashable type).*$`)
 )
 
 // hideConfigText returns an error of the YAML decoder without the text it quotes from
