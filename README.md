@@ -344,6 +344,7 @@ Prometheus, OpenTelemetry, and stats in SQL.
 - **Routing and limits** — executor classes route jobs to pools of processes, and rate and concurrency limiters, in process or shared through the database, hold work back before it is claimed ([Executors](docs/guides/executors-and-middleware.md), [Limits](docs/guides/limits-and-admission.md))
 - **Fast pick-up** — runners poll, and an optional hub wakes them as soon as work commits, across processes with PostgreSQL's `LISTEN`/`NOTIFY` ([Faster pick-up](docs/guides/nodes-and-queues.md#faster-pick-up-with-listennotify))
 - **Ready-made workers** — `ExecWorker`, `ShellWorker`, `PythonWorker`, `MageWorker` and `HTTPWorker` need no job-specific Go ([workers/](workers))
+- **Secrets stay out of the database** — a job names a password or a token, the ready-made workers read it when the job runs, and what a command prints is masked ([Secrets](docs/guides/local-daemon.md#secrets))
 
 **Operate**
 

@@ -23,12 +23,23 @@ runtime:
   # health_sample_interval: 30s  # log a queue-health heartbeat (ready/in-flight/lag) on this cadence; unset = off
   # stats_rollup: 1m  # roll finished runs into hourly stats for `flywheel stats`; unset = 1m, negative (-1s) = off
   # schedule_reconcile: 1m  # re-create declared schedules deleted while serve runs; unset = 1m, negative (-1s) = off
-  # env_allowlist: [PATH, HOME, SHELL, LANG, TMPDIR]  # host env exec jobs inherit
+  # env_allowlist: [PATH, HOME, SHELL, LANG, TMPDIR]  # host env every command inherits; a password goes in secrets: instead
   # role: all  # what serve runs: all (the runners and the scheduler), runner, or scheduler; --role overrides it
 
 log:
   level: info # debug | info | warn | error
   # format: text  # text | json | pretty (for reading); unset = pretty on a terminal, text everywhere else
+
+# Passwords and tokens. A schedule names one as ${secret:NAME} in env, stdin, url,
+# headers or body, so the job database holds the name and never the value, which is
+# read when the job runs. Set exactly one of:
+#   env   — a variable of the daemon's own environment
+#   file  — an absolute path, or one that starts with ~/, the daemon's $HOME
+#   value — the text itself, for a config file that is already private
+# One newline at the end of a value is dropped. Keep a reference in quotes.
+secrets:
+  # db_password: {file: /run/secrets/db_password}
+  reports_token: {env: REPORTS_TOKEN}
 
 # Declarative cron replacement. Each entry becomes a durable, retried, audited
 # periodic job with a run history, catch-up after downtime, and overlap control.
@@ -105,3 +116,12 @@ schedules:
       url: https://gateway.internal/healthz
       timeout_seconds: 10
       success_status: [200, 204]
+
+  # Send a token from secrets:. A plain one here would stop serve from starting.
+  - slug: push-report
+    every: 24h
+    worker: http
+    http:
+      method: POST
+      url: https://reports.example.com/push
+      headers: {Authorization: "Bearer ${secret:reports_token}"}

@@ -99,6 +99,22 @@ func (s ScheduleEntry) workerKind() string {
 	}
 }
 
+// spec returns the entry's worker spec, a pointer to it.
+func (s ScheduleEntry) spec() any {
+	switch s.Worker {
+	case "http":
+		return s.HTTP
+	case "shell":
+		return s.Shell
+	case "python":
+		return s.Python
+	case "mage":
+		return s.Mage
+	default:
+		return s.Exec
+	}
+}
+
 // timeoutSeconds returns the timeout_seconds of the entry's worker spec, zero
 // when it sets none.
 func (s ScheduleEntry) timeoutSeconds() int {
@@ -136,14 +152,15 @@ func (s ScheduleEntry) argsTemplate() ([]byte, error) {
 // buildRegistry registers the generic workers so any schedule (or ad-hoc enqueue)
 // of those kinds can run with no custom Go: exec/shell/python/mage run local
 // commands, scripts, and build targets, and http calls a URL. The command workers
-// share the configured host-env allowlist.
-func buildRegistry(cfg *Config) *flywheel.Registry {
+// share the configured host-env allowlist, and all of them share secrets.
+func buildRegistry(cfg *Config, secrets *workers.Secrets) *flywheel.Registry {
 	reg := flywheel.NewRegistry()
-	flywheel.Register(reg, workers.ExecWorker{EnvAllowlist: cfg.Runtime.EnvAllowlist})
-	flywheel.Register(reg, workers.ShellWorker{EnvAllowlist: cfg.Runtime.EnvAllowlist})
-	flywheel.Register(reg, workers.PythonWorker{EnvAllowlist: cfg.Runtime.EnvAllowlist})
-	flywheel.Register(reg, workers.MageWorker{EnvAllowlist: cfg.Runtime.EnvAllowlist})
-	flywheel.Register(reg, workers.HTTPWorker{Doer: flywheel.DefaultHTTPDoer()})
+	allow := cfg.Runtime.EnvAllowlist
+	flywheel.Register(reg, workers.ExecWorker{EnvAllowlist: allow, Secrets: secrets})
+	flywheel.Register(reg, workers.ShellWorker{EnvAllowlist: allow, Secrets: secrets})
+	flywheel.Register(reg, workers.PythonWorker{EnvAllowlist: allow, Secrets: secrets})
+	flywheel.Register(reg, workers.MageWorker{EnvAllowlist: allow, Secrets: secrets})
+	flywheel.Register(reg, workers.HTTPWorker{Doer: flywheel.DefaultHTTPDoer(), Secrets: secrets})
 	return reg
 }
 

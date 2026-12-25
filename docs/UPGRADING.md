@@ -19,6 +19,53 @@ you run, or a later one.
 
 ## From v0.49.0
 
+### A secret written in a schedule is refused
+
+The job database stores a schedule's fields, once with the schedule and again with each of its jobs. A password or a
+token in one of them was stored too, for anyone who can read a job or a backup. `flywheel.yaml` now has a `secrets:` key,
+and `serve` doesn't start, and `doctor` fails, while a schedule has:
+
+- a plain `Authorization`, `Proxy-Authorization` or `Cookie` header;
+- a plain `env` value under a name that ends in `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`, `SECRET_KEY` or
+  `SECRET_ACCESS_KEY`;
+- a password in its `url`, as in `https://user:password@host`;
+- a header or a variable whose name has a space or a `=` in it, or a `:` and no value: its value is stuck to its name.
+
+Upper and lower case are the same. Move the text to `secrets:`, and name it where it was:
+
+```diff
++secrets:
++  reports_token: {file: /etc/flywheel/reports_token}
++
+ schedules:
+   - slug: push-report
+     every: 24h
+     worker: http
+     http:
+       url: https://reports.example.com/push
+-      headers: {Authorization: "Bearer THE-TOKEN"}
++      headers: {Authorization: "Bearer ${secret:reports_token}"}
+```
+
+`{value: "THE-TOKEN"}` works as well, and is enough when the name only looks like a secret's.
+[Secrets](guides/local-daemon.md#secrets) has the rest.
+
+**To move a secret:**
+
+1. **Check the file** with the new binary's `flywheel doctor`. It names one schedule and field at a time, and notes others
+   that seem to hold a secret.
+2. **Stop every older `serve` that runs jobs** before a scheduler starts with a file that uses `secrets:`. An older one
+   sends the text `${secret:reports_token}` as it is, and the job fails.
+3. **Start the new `serve`, then change the secret itself,** at the service that gave it to you. The old one is still in
+   the jobs that ran, in the schedules that are switched off, and in your backups. `flywheel schedule rm <slug>` removes
+   such a schedule. A job that was enqueued before the upgrade and has not finished still sends the old secret: let it
+   finish first, or cancel it.
+
+**`${secret:` means a reference** in the `env`, `stdin`, `url`, `headers` and `body` of every job the daemon runs, and not
+only of a schedule. Write `$${secret:` for the text itself.
+
+Go code is not affected: the ready-made workers leave the text alone until you set their new `Secrets` field.
+
 ### Cron schedules when the clocks change
 
 In a zone with daylight saving, a cron used to lose the times the clocks skipped, and to run twice at those they

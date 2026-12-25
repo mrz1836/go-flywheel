@@ -23,7 +23,8 @@ import (
 // "24h", or "14d", so flywheel.yaml can use human-readable durations.
 type Duration time.Duration
 
-// UnmarshalYAML parses a duration string into d.
+// UnmarshalYAML parses a duration string into d. Like every error of the decoder,
+// its own gives the line and not the text.
 func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
 	var s string
 	if err := value.Decode(&s); err != nil {
@@ -33,8 +34,11 @@ func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
 		return nil
 	}
 	parsed, err := parseHumanDuration(s)
+	if errors.Is(err, errDurationRange) {
+		return yamlProblems{{value.Line, errDurationRange.Error()}}.err()
+	}
 	if err != nil {
-		return fmt.Errorf("invalid duration %q: %w", s, err)
+		return yamlProblems{{value.Line, "invalid duration: want a number and its unit, such as 30s, 1h30m or 14d"}}.err()
 	}
 	*d = Duration(parsed)
 	return nil
@@ -96,6 +100,9 @@ type Config struct {
 	Runtime   RuntimeConfig   `yaml:"runtime"`
 	Log       LogConfig       `yaml:"log"`
 	Schedules []ScheduleEntry `yaml:"schedules"`
+	// Secrets says where each secret is that a schedule or a job names as
+	// ${secret:NAME}.
+	Secrets SecretsConfig `yaml:"secrets"`
 	// Extra collects every other top-level key. Those starting with x- are the
 	// file's own, such as an anchor its schedules reuse; checkExtraKeys refuses
 	// the rest.
@@ -103,12 +110,13 @@ type Config struct {
 }
 
 // checkExtraKeys refuses a top-level key the config does not define, unless it
-// starts with x-, in the words the decoder refuses a nested one with. Of several
-// it names the first by name, so the error does not vary.
-func checkExtraKeys(extra map[string]any) error {
+// starts with x-, in the words the decoder refuses a nested one with. Of several it
+// takes the first by name, so the error does not vary. data is the file.
+func checkExtraKeys(extra map[string]any, data []byte) error {
 	for _, key := range slices.Sorted(maps.Keys(extra)) {
 		if !strings.HasPrefix(key, "x-") {
-			return fmt.Errorf("field %s not found in the config", key)
+			text := fmt.Sprintf("line %d: field %s not found in the config", topLevelLine(data, key), key)
+			return errors.New(hideLineText(text, data))
 		}
 	}
 	return nil
@@ -362,7 +370,8 @@ func defaultConfig() Config {
 // unset runtime field. A missing file yields the defaults (so `flywheel serve`
 // runs out of the box over a default SQLite file); the root command refuses a
 // --config that names none before this runs. A key the schema does not define is
-// refused, since a mistyped setting would otherwise be dropped unseen.
+// refused, since a mistyped setting would otherwise be dropped unseen. An error of
+// the YAML shows its line and no text that may be a secret.
 func LoadConfig(path string) (*Config, error) {
 	cfg := defaultConfig()
 
@@ -377,9 +386,9 @@ func LoadConfig(path string) (*Config, error) {
 		dec.KnownFields(true)
 		// An empty file, or one of comments alone, holds no document: io.EOF.
 		if uerr := dec.Decode(&cfg); uerr != nil && !errors.Is(uerr, io.EOF) {
-			return nil, fmt.Errorf("parse %s: %w", path, uerr)
+			return nil, fmt.Errorf("parse %s: %w", path, hideConfigText(uerr, data))
 		}
-		if kerr := checkExtraKeys(cfg.Extra); kerr != nil {
+		if kerr := checkExtraKeys(cfg.Extra, data); kerr != nil {
 			return nil, fmt.Errorf("parse %s: %w", path, kerr)
 		}
 	}

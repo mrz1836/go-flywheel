@@ -344,7 +344,8 @@ job. A job of a kind no runner registers is discarded the same way and also logs
 (next section).
 
 **The error text is logged as the worker returned it.** Keep secrets and personal data out of worker
-errors, or wrap them before returning.
+errors, or wrap them before returning. The ready-made workers
+[mask the secrets they know](guides/run-output-and-logs.md#masking-secrets) themselves.
 
 <br>
 
@@ -357,6 +358,47 @@ is not consulted. The usual causes are a producer bug, a field whose type change
 hand-written payload passed to `Enqueue`. Fix the producer or the args type, then replay the discarded
 jobs (`flywheel.Replay` with the kind). Callers can match the error with `errors.Is(err,
 flywheel.ErrDecodeArgs)`.
+
+<br>
+
+## Symptom: a secret can't be read
+
+A job that names a [declared secret](guides/local-daemon.md#secrets) fails its attempt before its command or its request
+starts when the value isn't there. The error has the worker's prefix, the secret's name and the reason, never the path or
+the value: `shell: secret "db_password": file not found`. It is `transient`, so the job is retried, and uses the value as
+soon as it is back.
+
+`flywheel serve` reads every declared secret when it starts, unless its role runs no jobs, and logs one line for each that
+has a problem. It starts all the same:
+
+| Message | Level | Meaning |
+|---|---|---|
+| `flywheel serve: a declared secret has a problem` | warn | `error` names the secret and the reason |
+
+What the usual reasons ask for:
+
+- **`environment variable is not set`:** the variable is missing from the daemon's environment, which is not your shell's.
+  Set it where the service is defined and restart `serve`, or use a `file`.
+- **`file not found`, `permission denied`, `not a directory` or `not a regular file`:** check the path in the config as
+  the user the daemon runs as. `~/` is the daemon's `$HOME`, and `home directory is unknown` means it has none.
+- **`value is empty` or `file is larger than 64 KiB`:** the path or the variable is likely the wrong one, or whatever
+  writes the file has not finished.
+- **`not declared`:** this process's config has no such name. Give each process that runs jobs the same `secrets:`, and
+  look for a typo in a job that was enqueued by hand.
+- **`value is under 8 bytes, too short to mask`:** jobs work, but a command that prints the value shows it.
+
+Then the retries go through by themselves, or run a discarded job again: `flywheel jobs retry <id> --force`.
+
+**Two related errors are not about reading.** `malformed secret reference` is `permanent`, since no retry changes a job's
+args: correct the reference and enqueue the job again. `refused a redirect to <origin>` means the request held a secret and
+the server sent it elsewhere: if that address is right, set `url` to it.
+
+**`flywheel doctor`** lists the same problems as its own shell sees them, and still ends with `status: OK`:
+
+```text
+  secrets:      2 declared
+    - secret "db_password": file not found, seen from this shell; the daemon's environment may differ
+```
 
 <br>
 

@@ -108,7 +108,7 @@ flywheel jobs inspect <job-id>        # its output, exit code and attempts
 
 | Command | Purpose |
 |---|---|
-| `flywheel serve` | Validate the config (a malformed schedule is refused before the database is touched), migrate (concurrent index builds on PostgreSQL; an up-to-date schema issues no DDL), disable the schedules the config does not name, then run the runners + scheduler until SIGINT/SIGTERM (drains in-flight work), applying the config's `schedules:` on start and re-creating a declared schedule deleted while it runs. `--role runner\|scheduler\|all` (or `runtime.role`) runs the runners alone or the scheduler alone instead; a runner process skips the schedules ([Several processes](#several-processes)) |
+| `flywheel serve` | Validate the config (a malformed schedule, or a secret in plain text in one, is refused before the database is touched), migrate (concurrent index builds on PostgreSQL; an up-to-date schema issues no DDL), disable the schedules the config does not name, then run the runners + scheduler until SIGINT/SIGTERM (drains in-flight work), applying the config's `schedules:` on start and re-creating a declared schedule deleted while it runs. `--role runner\|scheduler\|all` (or `runtime.role`) runs the runners alone or the scheduler alone instead; a runner process skips the schedules ([Several processes](#several-processes)) |
 | `flywheel migrate` | Create or upgrade the schema, reporting what it added (`--concurrently --lock-timeout 5s` for a live PostgreSQL database) |
 | `flywheel enqueue <kind> <json>` | Enqueue one job and print its id (`--queue --unique --priority --at`); a `--unique` collision fails with the id of the job holding the key. A kind no runner registers, a typo included, waits as `scheduled` for the runner's unknown-kind grace (15 minutes) before it is discarded |
 | `flywheel jobs ls` | List jobs matching a filter, a page at a time: repeat `--state`, `--kind`, `--queue`, or `--tag` for any of several; `--created-after` and `--created-before` (RFC 3339); `--deleted` for the deleted jobs alone, which are otherwise left out; filters on each job's latest attempt: `--error-class` (repeat for any of several), `--fingerprint` (an error group's, as `flywheel errors` prints it), and `--error-contains` (text in the error message, any case; PostgreSQL, with a `--created-after` at most 7 days back); `--sort newest\|oldest\|finished\|scheduled` (newest by default; `finished` takes terminal `--state`s, `scheduled` waiting ones); `--limit` (50, at most 200). A page with another after it ends with `next: --cursor <cursor>`, which `--cursor` reads; `--json` prints the page (`items`, `next_cursor`) |
@@ -148,7 +148,7 @@ flywheel jobs inspect <job-id>        # its output, exit code and attempts
 | `flywheel stats` | Outcomes, jobs enqueued, success rate, duration percentiles, and queue wait, per kind, per queue, or per kind and queue (`--since 24h --kind --queue --by queue --json`) |
 | `flywheel errors` | Error groups over a recent window, the most failures first: each group's fingerprint, kind, error class, failures, retried, discarded, first and last seen (UTC), and its normalized message cut to 60 characters, then the coverage line `flywheel stats` prints (`--since 24h --kind --fingerprint --limit 50 --json`; `--hourly` adds each group's failures hour by hour, over a window of at most 7 days) |
 | `flywheel stats rebuild` | Backfill the finish log for runs an older release finalized, then recompute the hourly stats rollups for a range, rolling any hours between it and the rollup's progress too (`--from --to [--force]`) |
-| `flywheel doctor` | Validate the config as `serve` does (failing on anything `serve` would refuse, such as a malformed schedule), migrate (as `serve` does; on SQLite, only when the schema is out of date), print effective settings, compare the declared schedules with the database (missing, inactive, differing, undeclared), and report the stats rollup's lag |
+| `flywheel doctor` | Validate the config as `serve` does (failing on anything `serve` would refuse, such as a malformed schedule or a secret in plain text), migrate (as `serve` does; on SQLite, only when the schema is out of date), print effective settings, compare the declared schedules with the database (missing, inactive, differing, undeclared), note each secret that can't be read from this shell and each field that seems to hold one in plain text, and report the stats rollup's lag |
 | `flywheel schema export` | Write the schema files `migrate` applies into a directory, for your own migration tool: `--format plain` (`NNNN_slug.sql`), `goose` (`-- +goose Up`) or `golang-migrate` (`NNNN_slug.up.sql`), no down files (`--dialect postgres\|sqlite --dir <path>`). A file already there is left alone when it matches and stops the export when it doesn't. Needs no config or database |
 | `flywheel schema sql` | Print the whole schema as one SQL script: the schema files, then the storage parameters, then the indexes (`--dialect postgres\|sqlite`). A desired state for a tool that compares one with a database. Needs no config or database |
 | `flywheel schema diff` | Print, as SQL, the `CREATE TABLE` and `ALTER TABLE … ADD COLUMN` statements that bring the configured database's tables to the first schema file, without running them, or `nothing to add`: the route onto the schema files for a database your own migration tool built before they existed. Fails, naming every column, on a difference no statement fixes |
@@ -204,10 +204,11 @@ A duration is a Go duration such as `30s` or `1h30m`, or a number of days or wee
 | `runtime.schedule_reconcile` | `1m` | How often a deleted declared schedule is re-created; negative turns it off |
 | `runtime.metrics_addr` | unset: off | The address of `/healthz`, `/readyz` and `/metrics` ([Metrics & status](#metrics--status)) |
 | `runtime.health_sample_interval` | unset: off | The cadence of the queue-health log line |
-| `runtime.env_allowlist` | `PATH`, `HOME`, `SHELL`, `LANG`, `TMPDIR` | The environment variables commands inherit |
+| `runtime.env_allowlist` | `PATH`, `HOME`, `SHELL`, `LANG`, `TMPDIR` | The environment variables every command inherits. A password goes in `secrets` instead |
 | `log.level` | `info` | `debug`, `info`, `warn`, or `error` |
 | `log.format` | `pretty` on a terminal, `text` everywhere else | `text`, `json`, or `pretty` ([In a terminal](#in-a-terminal)) |
 | `schedules` | none | The schedules `serve` applies ([Replacing cron](#replacing-cron)) |
+| `secrets` | none | Where each secret is that a schedule or a job names as `${secret:NAME}`: `env`, `file` or `value`, without one newline at its end ([Secrets](../../docs/guides/local-daemon.md#secrets)) |
 
 ## Replacing cron
 
@@ -226,6 +227,22 @@ Every worker accepts `timeout_seconds`. The command workers (`shell`, `python`,
 `mage`, `exec`) also accept `env` and `dir`, and inherit the host env named in `runtime.env_allowlist`;
 all but `mage` accept `stdin`. A schedule also takes a `queue`, `periodic` by default, which must be one
 that `runtime.queues` names or another process serves.
+
+The job database stores all of these fields, so a password or a token goes under `secrets:`, and the schedule names it
+in `env`, `stdin`, `url`, `headers` or `body`. `serve` refuses a schedule with one written in plain text, such as an
+`Authorization` header or a `DB_PASSWORD` variable ([Secrets](../../docs/guides/local-daemon.md#secrets)):
+
+```yaml
+secrets:
+  db_password: {file: /run/secrets/db_password}
+schedules:
+  - slug: nightly-export
+    every: 24h
+    worker: shell
+    shell:
+      script: /usr/local/bin/export.sh
+      env: {DB_PASSWORD: "${secret:db_password}"}
+```
 
 `runtime.default_timeout` bounds every attempt of a job that was enqueued with no
 timeout of its own, whatever its worker. It runs around `timeout_seconds`, so the

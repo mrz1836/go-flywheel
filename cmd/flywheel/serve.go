@@ -11,6 +11,7 @@ import (
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/observers"
+	"github.com/mrz1836/go-flywheel/workers"
 	"github.com/spf13/cobra"
 )
 
@@ -91,21 +92,26 @@ func runServe(ctx context.Context, cfg *Config, db flywheel.Executor, driver fly
 // schedules the config no longer names: the schedules are the scheduler's, and
 // a runner's config need not declare them.
 //
-// The Node is built first because building it is what validates the config —
-// the declared schedules included — and it does no I/O: a config serve refuses
-// leaves the database exactly as it was, with no DDL run and no row disabled.
+// The secrets are checked and the Node is built first because that is what
+// validates the config — the declared schedules included — and it does no I/O: a
+// config serve refuses leaves the database exactly as it was, with no DDL run and
+// no row disabled.
 // The Node's scheduler applies the declared schedules itself when it starts.
 func serve(
 	ctx context.Context, signals <-chan os.Signal, cfg *Config, db flywheel.Executor, driver flywheel.Driver,
 ) error {
 	logger := newLogger(cfg)
+	secrets, err := newServeSecrets(cfg)
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
 	work, cancelWork := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelWork()
 	statsRollup, rollupOff := cfg.Runtime.effectiveStatsRollup()
 	if rollupOff != "" {
 		logger.Warn("flywheel serve: stats rollup disabled", "reason", rollupOff)
 	}
-	node, err := newServeNode(cfg, db, driver, logger, statsRollup, cancelWith(work))
+	node, err := newServeNode(cfg, db, driver, logger, statsRollup, secrets, cancelWith(work))
 	if err != nil {
 		return err
 	}
@@ -119,6 +125,9 @@ func serve(
 	}
 
 	writeServeBanner(os.Stderr, cfg)
+	if cfg.Runtime.runsRunner() {
+		logSecretProblems(logger, secrets)
+	}
 	logger.Info("flywheel serve: started",
 		"version", resolveVersion(),
 		"role", cfg.Runtime.Role,
@@ -135,12 +144,28 @@ func serve(
 	return runUntilStopped(ctx, signals, node.Run, cfg.Runtime.DrainTimeout.Std(), cancelWork, logger)
 }
 
-// validateServeConfig reports whether serve would accept cfg, by building the
-// Node it would run over db and driver and discarding it. Construction does no
-// I/O, so it reads and writes nothing.
+// logSecretProblems reads every declared secret, and logs one line for each that a
+// job would not find, or whose value is too short to hide in what a job prints. One
+// bad file must not stop the schedules that do not use it, so none of them stops
+// serve. Reading them all also makes the workers hide a value in the output of a job
+// that did not ask for it.
+func logSecretProblems(logger *slog.Logger, secrets *workers.Secrets) {
+	for _, problem := range secrets.Check() {
+		logger.Warn("flywheel serve: a declared secret has a problem", "error", problem)
+	}
+}
+
+// validateServeConfig reports whether serve would accept cfg, by checking its
+// schedules against its secrets and building the Node it would run over db and
+// driver, which it discards. That does no I/O, so it reads and writes nothing, the
+// secrets included.
 func validateServeConfig(cfg *Config, db flywheel.Executor, driver flywheel.Driver) error {
+	secrets, err := newServeSecrets(cfg)
+	if err != nil {
+		return err
+	}
 	statsRollup, _ := cfg.Runtime.effectiveStatsRollup()
-	_, err := newServeNode(cfg, db, driver, newLogger(cfg), statsRollup)
+	_, err = newServeNode(cfg, db, driver, newLogger(cfg), statsRollup, secrets)
 	return err
 }
 
@@ -150,10 +175,11 @@ func validateServeConfig(cfg *Config, db flywheel.Executor, driver flywheel.Driv
 // Construction is where an invalid combination of settings — or a malformed
 // schedule — is refused, so it is separate from runServe's migrate and run to
 // be checked on its own, and doctor builds it too, to refuse what serve would.
-// middleware wraps every attempt its runners make. It does no I/O.
+// Its workers resolve references through secrets, and middleware wraps every
+// attempt its runners make. It does no I/O.
 func newServeNode(
 	cfg *Config, db flywheel.Executor, driver flywheel.Driver, logger *slog.Logger, statsRollup time.Duration,
-	middleware ...flywheel.Middleware,
+	secrets *workers.Secrets, middleware ...flywheel.Middleware,
 ) (*flywheel.Node, error) {
 	// Wire telemetry by default: a process-lifetime metrics recorder behind a
 	// fan-out observer (structured debug logs + counters), so every consumer
@@ -178,7 +204,7 @@ func newServeNode(
 			return nil, err
 		}
 	}
-	runners := serveRunnerConfigs(cfg, db, driver, logger, obs)
+	runners := serveRunnerConfigs(cfg, db, driver, logger, obs, secrets)
 	for i := range runners {
 		runners[i].Middleware = middleware
 	}
@@ -196,13 +222,14 @@ func newServeNode(
 // named after their queue. They share one registry, driver, logger and observer.
 func serveRunnerConfigs(
 	cfg *Config, db flywheel.Executor, driver flywheel.Driver, logger *slog.Logger, obs flywheel.Observer,
+	secrets *workers.Secrets,
 ) []flywheel.RunnerConfig {
 	if !cfg.Runtime.runsRunner() {
 		return nil
 	}
 	dialect := dialectOfExecutor(db)
 	split := cfg.Runtime.splitsRunners(dialect)
-	registry := buildRegistry(cfg)
+	registry := buildRegistry(cfg, secrets)
 	layout := cfg.Runtime.runnerQueues(dialect)
 	runners := make([]flywheel.RunnerConfig, 0, len(layout))
 	for _, queues := range layout {
