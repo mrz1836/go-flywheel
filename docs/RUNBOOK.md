@@ -368,8 +368,8 @@ starts when the value isn't there. The error has the worker's prefix, the secret
 the value: `shell: secret "db_password": file not found`. It is `transient`, so the job is retried, and uses the value as
 soon as it is back.
 
-`flywheel serve` reads every declared secret when it starts, unless its role runs no jobs, and logs one line for each that
-has a problem. It starts all the same:
+`flywheel serve` reads every declared secret when it starts and after each reload, unless its role runs no jobs, and logs
+one line for each that has a problem. It runs all the same:
 
 | Message | Level | Meaning |
 |---|---|---|
@@ -399,6 +399,31 @@ the server sent it elsewhere: if that address is right, set `url` to it.
   secrets:      2 declared
     - secret "db_password": file not found, seen from this shell; the daemon's environment may differ
 ```
+
+<br>
+
+## Symptom: a config reload was refused
+
+Each [reload](guides/local-daemon.md#reloading) a SIGHUP asked for ends in one of these lines from `flywheel serve`, at its
+level:
+
+| Message | Level | Meaning |
+|---|---|---|
+| `flywheel serve: config reloaded` | info | the file is applied. `added` and `changed` count its schedules against the ones that ran until then, and `disabled` the active ones it doesn't name; a process whose role is `runner` leaves the three out. `restart_needed` lists the changed keys that wait for a restart, on every reload until then |
+| `flywheel serve: config reload refused, still running the previous config` | error | nothing changed. `error` says why |
+| `flywheel serve: config reload abandoned, serve is stopping` | info | a stop came first. The next start reads the file |
+
+- **The error names the file, a line or a schedule:** correct it and send the signal again. `flywheel doctor` checks the
+  file by the same rules, but for an empty one: a start takes that as the defaults, and a reload refuses it. An error that
+  begins `with the settings that wait for a restart as they are now` is about a file that is sound by itself: a new
+  `timeout_seconds` is longer than the `runtime.default_timeout` still in force, say. Restart `serve`, or change that part
+  later.
+- **The error comes from the database,** or says `gave up after 30s`: send the signal again once the database answers.
+  That is also the repair in the one case where something may have changed. When the connection was lost during the
+  commit, the database can hold the new schedules while the daemon still has the old file's secrets, so jobs fail with
+  `not declared` and are retried until the next reload.
+- **No line at all:** look for `sighup` in the `flywheel serve: started` line. Only `sighup=reload` reloads. With
+  `log.level` at `warn` or above, neither that line nor the one of a reload that succeeds is logged.
 
 <br>
 
@@ -1436,20 +1461,20 @@ outage say, see [Skipping fires a schedule missed](#skipping-fires-a-schedule-mi
    node that runs a scheduler. During a rolling deploy, a node still running the old declarations
    re-creates the row.
 2. Then delete the row with `DeletePeriodic` or `flywheel schedule rm`. `flywheel serve` also disables a
-   schedule its file no longer names on its next start, which keeps the row and its history.
+   schedule its file no longer names, on its next start or reload, which keeps the row and its history.
 
 `flywheel schedule rm` warns when the slug is still declared in the config it loaded.
 
 **Stopping a declared schedule.** Pause it, and say why: `PausePeriodic` (`flywheel schedule pause <slug>
---reason "provider outage"`) holds it through every restart, because no start, reconcile, or
+--reason "provider outage"`) holds it through every restart and reload, because no start, reload, reconcile, or
 `UpsertPeriodic` writes the pause. The pause records who paused it, which `flywheel schedule ls` shows
 beside it, and the reason, which its `--json` adds, and writes a `paused` entry to the control history. Each
-start still applies the declaration's kind, queue, args, and cadence to it, and says it found the schedule
-paused.
+start and reload still applies the declaration's kind, queue, args, and cadence to it, and says it found the
+schedule paused.
 `ResumePeriodic` (`flywheel schedule resume <slug> --reason …`) releases it: a next fire still ahead is kept,
 and the fires it missed while paused are not run. `SetPeriodicActive(false)` (`flywheel schedule
 disable`) is the declaration's switch instead: it holds while the scheduler runs — the reconcile only
-inserts, and never re-activates — but the next start, or `ReplacePeriodics`, re-applies the declaration,
+inserts, and never re-activates — but the next start, `ReplacePeriodics`, or `serve`'s reload re-applies the declaration,
 `Active` included. To turn a schedule off in code, declare it with `Active: false`, or remove it from the
 CLI's file. A schedule fires only when it is active and not paused; `flywheel schedule ls` shows both.
 
@@ -1466,14 +1491,15 @@ manual, with how each job ended.
   schedules:    4 declared (1 missing, 1 inactive, 1 differs)
     - nightly              exec  0 2 * * *
     - ping                 http  every 1m0s  [not in database: serve creates it]
-    - sync                 shell every 24h0m0s  [inactive: serve re-activates it on start]
-    - deps                 mage  every 24h0m0s  [differs (schedule, policy): serve updates it on start]
-  undeclared:   1 active (legacy): serve disables it on start
+    - sync                 shell every 24h0m0s  [inactive: serve re-activates it on its next start or reload]
+    - deps                 mage  every 24h0m0s  [differs (schedule, policy): serve updates it on its next start or reload]
+  undeclared:   1 active (legacy): serve disables it on its next start or reload
 ```
 
 `differs` names what the file and the row disagree on: `kind`, `schedule` (the cron or the interval),
 `queue`, and `policy`, any of `overlap`, `catch_up`, and `max_catch_up` (a key the file leaves out counts as
-its default).
+its default). It doesn't compare the args: a schedule whose command, URL or `env` changed reads `in sync`, and
+`serve` updates it all the same.
 
 **Log lines.**
 

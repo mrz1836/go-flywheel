@@ -23,15 +23,9 @@ you run, or a later one.
 
 The job database stores a schedule's fields, once with the schedule and again with each of its jobs. A password or a
 token in one of them was stored too, for anyone who can read a job or a backup. `flywheel.yaml` now has a `secrets:` key,
-and `serve` doesn't start, and `doctor` fails, while a schedule has:
-
-- a plain `Authorization`, `Proxy-Authorization` or `Cookie` header;
-- a plain `env` value under a name that ends in `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`, `SECRET_KEY` or
-  `SECRET_ACCESS_KEY`;
-- a password in its `url`, as in `https://user:password@host`;
-- a header or a variable whose name has a space or a `=` in it, or a `:` and no value: its value is stuck to its name.
-
-Upper and lower case are the same. Move the text to `secrets:`, and name it where it was:
+and `serve` and `doctor` refuse a schedule with a secret in plain text: an `Authorization` or `Cookie` header, a variable
+such as `DB_PASSWORD`, or a password in the `url`. [The full list](guides/local-daemon.md#what-is-refused) is in the guide.
+Move the text to `secrets:`, and name it where it was:
 
 ```diff
 +secrets:
@@ -42,29 +36,39 @@ Upper and lower case are the same. Move the text to `secrets:`, and name it wher
      every: 24h
      worker: http
      http:
+       method: POST
        url: https://reports.example.com/push
 -      headers: {Authorization: "Bearer THE-TOKEN"}
 +      headers: {Authorization: "Bearer ${secret:reports_token}"}
 ```
 
 `{value: "THE-TOKEN"}` works as well, and is enough when the name only looks like a secret's.
-[Secrets](guides/local-daemon.md#secrets) has the rest.
 
 **To move a secret:**
 
-1. **Check the file** with the new binary's `flywheel doctor`. It names one schedule and field at a time, and notes others
-   that seem to hold a secret.
+1. **Check the file** with the new binary's `flywheel doctor`. It names one schedule and field at a time. Once nothing is
+   refused, it notes the places that only seem to hold a secret.
 2. **Stop every older `serve` that runs jobs** before a scheduler starts with a file that uses `secrets:`. An older one
    sends the text `${secret:reports_token}` as it is, and the job fails.
-3. **Start the new `serve`, then change the secret itself,** at the service that gave it to you. The old one is still in
-   the jobs that ran, in the schedules that are switched off, and in your backups. `flywheel schedule rm <slug>` removes
-   such a schedule. A job that was enqueued before the upgrade and has not finished still sends the old secret: let it
-   finish first, or cancel it.
+3. **Start the new `serve`.** Until a start or a reload with the new file, the database holds the old text. `doctor` doesn't
+   say so: it compares no args, and calls the schedule `in sync`.
+4. **Change the secret itself,** at the service that gave it to you. The old one is still in the jobs that ran, in the
+   schedules that are switched off, and in your backups. `flywheel schedule rm <slug>` removes such a schedule. A job that
+   was enqueued before the move and has not finished still sends the old secret: let it finish first, or cancel it.
 
 **`${secret:` means a reference** in the `env`, `stdin`, `url`, `headers` and `body` of every job the daemon runs, and not
 only of a schedule. Write `$${secret:` for the text itself.
 
-Go code is not affected: the ready-made workers leave the text alone until you set their new `Secrets` field.
+Go code is not affected: the ready-made workers leave the text alone until you set
+[their new `Secrets` field](guides/workers-and-concurrency.md#ready-made-workers).
+
+### SIGHUP reloads `serve`
+
+A SIGHUP used to end `flywheel serve` at once: it did not wait for the running jobs, and left their commands behind. Now
+it makes `serve` read its config file again and [apply it](guides/local-daemon.md#reloading). A `serve` that was started
+from a terminal still ends when the terminal closes, but drains first, as on SIGTERM.
+
+**Who should look:** anyone whose scripts stop the daemon with SIGHUP. Send SIGTERM.
 
 ### Cron schedules when the clocks change
 

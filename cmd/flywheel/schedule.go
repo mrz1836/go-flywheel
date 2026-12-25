@@ -96,6 +96,8 @@ func newScheduleAddCmd(configPath *string) *cobra.Command {
 		Short: "Add or update a periodic schedule",
 		Long: "Add or update a periodic schedule for a worker kind. Provide exactly one of\n" +
 			"--cron or --every. --args is the JSON args template fired on each run.\n\n" +
+			"`flywheel serve` switches the schedule off at its next start or reload, unless\n" +
+			"its config file names the slug. Declare a schedule there to keep it.\n\n" +
 			"--overlap skip holds a fire back while the schedule's previous one is still\n" +
 			"running or waiting. --catch-up picks which missed fires run after downtime:\n" +
 			"missed (the most recent, up to --max-catch-up, or 10), latest (only the\n" +
@@ -178,8 +180,8 @@ func newScheduleRmCmd(configPath *string) *cobra.Command {
 // activeSwitchHelp is the part of enable's and disable's help that says whose
 // switch they flip: the config's, which serve re-applies, unlike a pause.
 const activeSwitchHelp = "This is the config's own on/off switch: for a schedule the config file\n" +
-	"declares, the next `flywheel serve` start re-applies the file's setting.\n" +
-	"To stop a schedule through every restart, use `flywheel schedule pause`;\n" +
+	"declares, the next start or reload of `flywheel serve` re-applies the file's\n" +
+	"setting. To stop a schedule until further notice, use `flywheel schedule pause`;\n" +
 	"a pause is separate, and a schedule fires only when enabled and not paused."
 
 // newScheduleEnableCmd reactivates a periodic schedule by slug.
@@ -222,10 +224,10 @@ func newSchedulePauseCmd(configPath *string) *cobra.Command {
 	var reason string
 	cmd := &cobra.Command{
 		Use:   "pause <slug>",
-		Short: "Hold a schedule until it is resumed, through every restart",
+		Short: "Hold a schedule until it is resumed, through every restart and reload",
 		Long: "Pause a periodic schedule: it stops firing and stays paused through every\n" +
-			"`flywheel serve` start until `flywheel schedule resume`. A start still applies\n" +
-			"the config's kind, args, and cadence to a schedule it declares, and logs that\n" +
+			"start and reload of `flywheel serve` until `flywheel schedule resume`. Both still\n" +
+			"apply the config's kind, args, and cadence to a schedule it declares, and log that\n" +
 			"it is paused. The pause records who paused it and --reason, which `schedule ls`\n" +
 			"shows. Pausing a paused schedule changes nothing.",
 		Args: cobra.ExactArgs(1),

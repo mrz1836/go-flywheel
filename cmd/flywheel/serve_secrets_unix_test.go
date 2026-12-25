@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -29,34 +28,32 @@ type serveProcess struct {
 	log syncBuffer
 }
 
-// syncBuffer is a buffer one goroutine writes while another reads it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 // startServeProcess runs serve over the config at path, with env added to its
-// environment, and returns once it has started.
+// environment, in a session of its own, as a service manager does, so that it has no
+// terminal. It returns once serve has started.
 func startServeProcess(t *testing.T, path string, env ...string) *serveProcess {
 	t.Helper()
-	p := &serveProcess{cmd: exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestServeChild$")} //nolint:gosec // this test binary
-	p.cmd.Env = append(append(os.Environ(), serveChildEnv+"="+path), env...)
-	p.cmd.Stdout, p.cmd.Stderr = &p.log, &p.log
-	require.NoError(t, p.cmd.Start())
+	return startServeWith(t, path, func(cmd *exec.Cmd) { cmd.Env = append(cmd.Env, env...) })
+}
+
+// startServeWith is startServeProcess with the command changed by change first.
+func startServeWith(t *testing.T, path string, change func(*exec.Cmd)) *serveProcess {
+	t.Helper()
+	p := launchServe(t, path, change)
 	require.Eventually(t, func() bool { return strings.Contains(p.log.String(), "flywheel serve: started") },
 		serveStopWait, 20*time.Millisecond, "serve started")
+	return p
+}
+
+// launchServe is startServeWith without the wait for the start.
+func launchServe(t *testing.T, path string, change func(*exec.Cmd)) *serveProcess {
+	t.Helper()
+	p := &serveProcess{cmd: exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestServeChild$")} //nolint:gosec // this test binary
+	p.cmd.Env = append(os.Environ(), serveChildEnv+"="+path)
+	p.cmd.Stdout, p.cmd.Stderr = &p.log, &p.log
+	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	change(p.cmd)
+	require.NoError(t, p.cmd.Start())
 	return p
 }
 
@@ -66,52 +63,6 @@ func (p *serveProcess) stop(t *testing.T) string {
 	require.NoError(t, p.cmd.Process.Signal(syscall.SIGTERM))
 	require.NoError(t, p.cmd.Wait(), "serve exits 0")
 	return p.log.String()
-}
-
-// dumpDatabase returns every value of every column of every table in db, as text,
-// one a line.
-func dumpDatabase(t *testing.T, db *database) string {
-	t.Helper()
-	read := func(query string) []string {
-		rows, err := db.ex.Query(t.Context(), query)
-		require.NoError(t, err, query)
-		defer func() { _ = rows.Close() }()
-		var values []string
-		for rows.Next() {
-			var value string
-			require.NoError(t, rows.Scan(&value), query)
-			values = append(values, value)
-		}
-		require.NoError(t, rows.Err(), query)
-		return values
-	}
-	tables := `SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()`
-	columns := `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '%s'`
-	if dialectOfExecutor(db.ex) == flywheel.DialectSQLite {
-		tables = `SELECT name FROM sqlite_master WHERE type = 'table'`
-		columns = `SELECT name FROM pragma_table_info('%s')`
-	}
-	var dump strings.Builder
-	for _, table := range read(tables) {
-		for _, column := range read(fmt.Sprintf(columns, table)) {
-			for _, value := range read(fmt.Sprintf(`SELECT CAST(%q AS TEXT) FROM %q WHERE %q IS NOT NULL`, column, table, column)) {
-				_, _ = fmt.Fprintf(&dump, "%s.%s: %s\n", table, column, value)
-			}
-		}
-	}
-	return dump.String()
-}
-
-// linesWith returns the lines of text that hold part, so that a failure shows them
-// and not all of a dump or a log.
-func linesWith(text, part string) []string {
-	var found []string
-	for line := range strings.Lines(text) {
-		if strings.Contains(line, part) {
-			found = append(found, line)
-		}
-	}
-	return found
 }
 
 // received is what an HTTP server was sent.

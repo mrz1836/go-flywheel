@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"syscall"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -25,13 +26,17 @@ var errServeStopping = errors.New("flywheel serve stopped before the job finishe
 // cancelGrace of their cancellation.
 var errJobsStillRunning = errors.New("jobs were still running after they were cancelled")
 
+// errReloadStillRunning is serve giving up on a reload of its config that did not end
+// within cancelGrace of its cancellation.
+var errReloadStillRunning = errors.New("a config reload was still running after it was cancelled")
+
 // closeAfterServe closes serve's database once serve returned err, unless serve
-// gave up on running jobs. Closing a pool waits for every connection, and one of
-// those jobs may hold a connection to a database that has stopped answering, so
+// gave up on running jobs or a reload. Closing a pool waits for every connection, and
+// one of those may hold a connection to a database that has stopped answering, so
 // the close could hang the exit serve just forced. The process ends next, which
 // drops the connections anyway.
 func closeAfterServe(db *database, err error) {
-	if !errors.Is(err, errJobsStillRunning) {
+	if !errors.Is(err, errJobsStillRunning) && !errors.Is(err, errReloadStillRunning) {
 		db.close()
 	}
 }
@@ -56,20 +61,31 @@ func cancelWith(work context.Context) flywheel.Middleware {
 	}
 }
 
-// runUntilStopped calls run, a Node's Run, until ctx ends or a signal arrives, then drains it:
-// no new job starts, and the running ones finish. cancelWork ends that wait, by
-// cancelling the running jobs, when limit has passed (zero is no limit) or on a
-// second signal. Its error reports jobs still running cancelGrace later.
+// runUntilStopped calls run, a Node's Run, until ctx ends or a stop signal arrives,
+// then drains it: no new job starts, and the running ones finish. cancelWork ends that
+// wait, by cancelling the running jobs, when limit has passed (zero is no limit) or on
+// a second SIGINT or SIGTERM. Its error reports jobs still running cancelGrace later.
+// No SIGHUP counts as either: a shell that closes sends its jobs more than one.
 //
 // It counts signals itself, whatever ended ctx, because main's own handler ends
 // ctx on the same first signal that arrives here.
+//
+// Beside it, so that a reload that waits on the database holds up no stop, reload runs
+// on each reload signal (reloadOnSignals). The drain ends the one in progress. It gets
+// cancelGrace to return once run has.
 func runUntilStopped(
-	ctx context.Context, signals <-chan os.Signal, run func(context.Context) error, limit time.Duration, cancelWork func(), logger *slog.Logger,
+	ctx context.Context, signals serveSignals, run func(context.Context) error, reload func(context.Context),
+	limit time.Duration, cancelWork func(), logger *slog.Logger,
 ) error {
 	runCtx, drain := context.WithCancel(ctx)
 	defer drain()
 	done := make(chan error, 1)
 	go func() { done <- run(runCtx) }()
+	reloaded := make(chan struct{})
+	go func() {
+		defer close(reloaded)
+		reloadOnSignals(runCtx, signals.reload, reload)
+	}()
 
 	var (
 		ended             = ctx.Done()
@@ -99,20 +115,46 @@ func runUntilStopped(
 	for {
 		select {
 		case err := <-done:
-			return err
+			drain() // the Node may have ended by itself
+			select {
+			case <-reloaded:
+				return err
+			case <-overdue: // the cancelled jobs may have used some of the time
+			case <-time.After(cancelGrace):
+			}
+			return errors.Join(err, errReloadStillRunning)
 		case <-ended:
 			ended = nil
 			startDrain()
-		case <-signals:
-			if signalled {
-				cancelRunning("a second signal")
+		case sig := <-signals.stop:
+			if sig != syscall.SIGHUP {
+				if signalled {
+					cancelRunning("a second signal")
+				}
+				signalled = true
 			}
-			signalled = true
 			startDrain()
 		case <-expired:
 			cancelRunning("the drain timeout passed")
 		case <-overdue:
 			return fmt.Errorf("%w (waited %s)", errJobsStillRunning, cancelGrace)
+		}
+	}
+}
+
+// reloadOnSignals calls reload on each signal, one at a time, until ctx ends. One that
+// arrives during a reload waits in the channel, and is dropped when ctx has ended by
+// then.
+func reloadOnSignals(ctx context.Context, signals <-chan os.Signal, reload func(context.Context)) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-signals:
+			if ctx.Err() != nil {
+				return
+			}
+			reload(ctx)
 		}
 	}
 }

@@ -67,7 +67,11 @@ func startStoppable(t *testing.T, drain time.Duration) *stoppable {
 		db: db, jobID: id, signals: make(chan os.Signal), dead: make(chan struct{}), done: make(chan error, 1),
 		finish: func() { require.NoError(t, os.WriteFile(finish, []byte("exit\n"), 0o600)) },
 	}
-	go func() { s.done <- serve(context.Background(), s.signals, cfg, db.ex, db.driver) }()
+	go func() {
+		s.done <- serve(context.Background(), serveHost{
+			db: db.ex, driver: db.driver, signals: serveSignals{stop: s.signals}, log: os.Stderr,
+		}, cfg)
+	}()
 
 	pid := make(chan int, 1)
 	go func() {

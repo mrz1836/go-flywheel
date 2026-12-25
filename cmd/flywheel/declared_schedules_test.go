@@ -293,11 +293,11 @@ func TestRunDoctorReportsDeclaredSchedulesAgainstTheDatabase(t *testing.T) {
 	assert.Contains(t, out, "  schedules:    4 declared (1 missing, 1 inactive, 1 differs)\n")
 	assert.Contains(t, out, "    - nightly              exec  0 2 * * *\n", "a schedule in sync carries no note")
 	assert.Contains(t, out, "    - ping                 http  every 1m0s  [not in database: serve creates it]\n")
-	assert.Contains(t, out, "    - sync                 shell every 24h0m0s  [inactive: serve re-activates it on start]\n")
+	assert.Contains(t, out, "    - sync                 shell every 24h0m0s  [inactive: serve re-activates it on its next start or reload]\n")
 	assert.Contains(t, out,
-		"    - deps                 mage  every 24h0m0s  [differs (schedule, queue, policy): serve updates it on start]\n",
+		"    - deps                 mage  every 24h0m0s  [differs (schedule, queue, policy): serve updates it on its next start or reload]\n",
 		"a queue the config leaves unset is compared with the default serve writes")
-	assert.Contains(t, out, "  undeclared:   1 active (legacy): serve disables it on start\n",
+	assert.Contains(t, out, "  undeclared:   1 active (legacy): serve disables it on its next start or reload\n",
 		"an inactive undeclared row is already where serve leaves it, so it is not reported")
 	assert.Contains(t, out, "  status:       OK", "drift is reported, not failed")
 }

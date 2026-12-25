@@ -272,8 +272,10 @@ func TestPlainSecretInAScheduleIsRefused(t *testing.T) {
 		})
 	}
 	for worker, source := range map[string]string{"exec": "command: x", "shell": "inline: x", "python": "module: x", "mage": "targets: [x]"} {
-		for _, name := range []string{"TOKEN", "github_Token", "MY_SECRET", "db_password", "Smtp_Passwd", "STRIPE_API_KEY", "api_key",
-			"DJANGO_SECRET_KEY", "aws_secret_access_key"} {
+		for _, name := range []string{
+			"TOKEN", "github_Token", "MY_SECRET", "db_password", "Smtp_Passwd", "STRIPE_API_KEY", "api_key",
+			"DJANGO_SECRET_KEY", "aws_secret_access_key",
+		} {
 			t.Run(worker+" "+name, func(t *testing.T) {
 				t.Parallel()
 				check(t, worker, source+`, env: {`+name+`: "TEXT"}`, worker+".env."+name)

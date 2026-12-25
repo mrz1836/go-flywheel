@@ -2,6 +2,8 @@
 #
 # Run with:  flywheel serve --config flywheel.yaml
 # Validate:  flywheel doctor --config flywheel.yaml
+# Reload:    systemctl reload, or a SIGHUP, for a serve that a service manager runs; in a terminal it stops serve.
+#            It applies schedules, secrets and log.level. The rest needs a restart.
 
 db:
   # Exactly one datastore. The SQLite path is the zero-ops default for a local
@@ -43,9 +45,10 @@ secrets:
 
 # Declarative cron replacement. Each entry becomes a durable, retried, audited
 # periodic job with a run history, catch-up after downtime, and overlap control.
-# Use exactly one of `cron` or `every`.
+# Use exactly one of `cron` or `every`, which first runs one interval after it is
+# added. To run a schedule now: flywheel schedule trigger <slug>
 #
-# This list is the source of truth: serve applies it on every start, disables
+# This list is the source of truth: serve applies it on every start and reload, disables
 # schedules it does not name, and re-creates a listed schedule deleted while it
 # runs. To retire one, remove it here first.
 #
@@ -62,7 +65,7 @@ secrets:
 #   http    — call a URL (health checks, webhooks)
 schedules:
   - slug: nightly-report
-    every: 24h
+    cron: "0 2 * * *" # standard 5-field cron, in serve's local zone
     queue: periodic
     worker: exec
     exec:
@@ -72,7 +75,7 @@ schedules:
 
   # Run a shell script file. No executable bit needed; runs as `sh <script>`.
   - slug: nightly-maintenance
-    every: 24h
+    cron: "30 2 * * *"
     queue: periodic
     worker: shell
     shell:
@@ -84,7 +87,7 @@ schedules:
 
   # Run a Python script. The interpreter resolves to python3 (then python).
   - slug: hourly-sync
-    cron: "0 * * * *" # standard 5-field cron
+    cron: "0 * * * *"
     queue: periodic
     worker: python
     python:

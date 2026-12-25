@@ -194,31 +194,41 @@ func scheduleSpecs(cfg *Config) ([]flywheel.PeriodicSpec, error) {
 
 // disableOrphanSchedules makes flywheel.yaml the declarative source of truth for
 // which schedules fire: it disables every active definition the config does not
-// name. Removing a schedule from the file therefore stops it firing on the next
-// serve, while preserving its row (and history) for inspection.
+// name. Removing a schedule from the file therefore stops it firing from the next
+// start, or reload, on, while preserving its row (and history) for inspection.
 //
 // It is the half of the reconcile the scheduler cannot do. Serve hands the
 // declared schedules to the scheduler, which applies them on start — unchanged
 // entries keep their cadence cursor — and re-creates any that go missing while
 // it runs; what the scheduler cannot know is which rows the file no longer
-// names, so serve disables those here, once, on start.
+// names, so serve disables those here, once, on start. A reload hands them to the
+// scheduler with the new schedules, in one transaction (reloader).
 func disableOrphanSchedules(ctx context.Context, db flywheel.Executor, cfg *Config) error {
-	configured := make(map[string]bool, len(cfg.Schedules))
-	for i := range cfg.Schedules {
-		configured[cfg.Schedules[i].Slug] = true
-	}
-	existing, err := flywheel.ListPeriodics(ctx, db)
+	orphans, err := orphanSchedules(ctx, db, cfg)
 	if err != nil {
-		return fmt.Errorf("reconcile schedules: %w", err)
+		return err
 	}
-	for _, v := range existing {
-		if v.Active && !configured[v.Slug] {
-			if derr := flywheel.SetPeriodicActive(ctx, db, v.Slug, false); derr != nil {
-				return fmt.Errorf("disable orphan schedule %q: %w", v.Slug, derr)
-			}
+	for _, slug := range orphans {
+		if err := flywheel.SetPeriodicActive(ctx, db, slug, false); err != nil {
+			return fmt.Errorf("disable orphan schedule %q: %w", slug, err)
 		}
 	}
 	return nil
+}
+
+// orphanSchedules lists the active definitions in db that the config does not name.
+func orphanSchedules(ctx context.Context, db flywheel.Executor, cfg *Config) ([]string, error) {
+	existing, err := flywheel.ListPeriodics(ctx, db)
+	if err != nil {
+		return nil, fmt.Errorf("reconcile schedules: %w", err)
+	}
+	var orphans []string
+	for _, v := range existing {
+		if v.Active && !declaresSchedule(cfg, v.Slug) {
+			orphans = append(orphans, v.Slug)
+		}
+	}
+	return orphans, nil
 }
 
 // declaresSchedule reports whether the config declares a schedule with slug.
@@ -234,14 +244,14 @@ func declaresSchedule(cfg *Config, slug string) bool {
 // newLogger builds the structured logger the daemon and commands log through,
 // on stderr.
 func newLogger(cfg *Config) *slog.Logger {
-	return slog.New(newLogHandler(os.Stderr, cfg.Log))
+	return slog.New(newLogHandler(os.Stderr, cfg.Log, parseLevel(cfg.Log.Level)))
 }
 
-// newLogHandler builds the handler log selects over w. An unset format is
-// pretty when w is a terminal and text everywhere else, so what a service or a
-// file gets never depends on who is watching.
-func newLogHandler(w io.Writer, log LogConfig) slog.Handler {
-	opts := &slog.HandlerOptions{Level: parseLevel(log.Level)}
+// newLogHandler builds the handler log's format selects over w, for the records at
+// or above level. An unset format is pretty when w is a terminal and text everywhere
+// else, so what a service or a file gets never depends on who is watching.
+func newLogHandler(w io.Writer, log LogConfig, level slog.Leveler) slog.Handler {
+	opts := &slog.HandlerOptions{Level: level}
 	switch format := strings.ToLower(log.Format); {
 	case format == "json":
 		return slog.NewJSONHandler(w, opts)

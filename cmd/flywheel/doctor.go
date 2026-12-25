@@ -59,10 +59,10 @@ func newDoctorCmd(configPath *string) *cobra.Command {
 // with a SchemaIncompatibleError naming it.
 //
 // The schedules are compared with the database and their drift reported, but
-// drift does not fail the check: serve repairs every kind of it on start, and an
-// inactive declared schedule may be an operator's deliberate `schedule disable`.
-// A fresh install, where doctor runs before serve, shows every schedule missing.
-// The secrets' notes fail nothing either (describeSecrets).
+// drift does not fail the check: serve repairs every kind of it on its next start
+// or reload, and an inactive declared schedule may be an operator's deliberate
+// `schedule disable`. A fresh install, where doctor runs before serve, shows every
+// schedule missing. The secrets' notes fail nothing either (describeSecrets).
 //
 //nolint:gocyclo // a flat sequence of independent checks and report lines
 func runDoctor(
@@ -159,7 +159,7 @@ func runDoctor(
 		if n > 1 {
 			pronoun = "them"
 		}
-		_, _ = fmt.Fprintf(out, "  undeclared:   %d active (%s): serve disables %s on start\n",
+		_, _ = fmt.Fprintf(out, "  undeclared:   %d active (%s): serve disables %s on its next start or reload\n",
 			n, strings.Join(schedules.undeclared, ", "), pronoun)
 	}
 	_, _ = fmt.Fprintf(out, "  secrets:      %d declared\n", len(cfg.Secrets))
@@ -212,7 +212,7 @@ type scheduleReport struct {
 	// one schedule can be both inactive and different.
 	missing, inactive, differs int
 	// undeclared names the active rows the config does not declare, which serve
-	// disables on start.
+	// disables on its next start or reload.
 	undeclared []string
 }
 
@@ -237,11 +237,11 @@ func compareSchedules(specs []flywheel.PeriodicSpec, rows []flywheel.PeriodicVie
 		var notes []string
 		if !row.Active {
 			report.inactive++
-			notes = append(notes, "[inactive: serve re-activates it on start]")
+			notes = append(notes, "[inactive: serve re-activates it on its next start or reload]")
 		}
 		if fields := scheduleDrift(spec, row); len(fields) > 0 {
 			report.differs++
-			notes = append(notes, "[differs ("+strings.Join(fields, ", ")+"): serve updates it on start]")
+			notes = append(notes, "[differs ("+strings.Join(fields, ", ")+"): serve updates it on its next start or reload]")
 		}
 		report.notes[i] = strings.Join(notes, " ")
 	}

@@ -168,7 +168,7 @@ type RuntimeConfig struct {
 	// row was deleted while it runs — by `flywheel schedule rm`, a restore, or a
 	// rebuilt database. Unset (zero) selects one minute; a negative value (e.g.
 	// -1s) disables it. Serve applies the whole schedules list on every start
-	// either way.
+	// and reload either way.
 	ScheduleReconcile Duration `yaml:"schedule_reconcile"`
 	// RunnerPerQueue decides how `serve` spreads its queues over runners: true
 	// runs one runner per queue, each with Concurrency slots; false runs one
@@ -345,7 +345,7 @@ type ScheduleEntry struct {
 	// Overlap, CatchUp, and MaxCatchUp are the schedule's policies
 	// (flywheel.PeriodicSpec): overlap is allow (the default) or skip; catch_up
 	// is missed (the default), latest, or none; max_catch_up caps missed, zero
-	// for the scheduler's default. Serve applies them on every start, like the
+	// for the scheduler's default. Serve applies them whenever it applies the
 	// rest of the entry.
 	Overlap    flywheel.OverlapPolicy `yaml:"overlap"`
 	CatchUp    flywheel.CatchUpPolicy `yaml:"catch_up"`
@@ -373,29 +373,28 @@ func defaultConfig() Config {
 // refused, since a mistyped setting would otherwise be dropped unseen. An error of
 // the YAML shows its line and no text that may be a secret.
 func LoadConfig(path string) (*Config, error) {
-	cfg := defaultConfig()
-
 	data, err := os.ReadFile(path) //nolint:gosec // path is an operator-supplied config file
-	switch {
-	case os.IsNotExist(err):
-		// No file: run on the defaults.
-	case err != nil:
+	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read %s: %w", path, err)
-	default:
-		dec := yaml.NewDecoder(bytes.NewReader(data))
-		dec.KnownFields(true)
-		// An empty file, or one of comments alone, holds no document: io.EOF.
-		if uerr := dec.Decode(&cfg); uerr != nil && !errors.Is(uerr, io.EOF) {
-			return nil, fmt.Errorf("parse %s: %w", path, hideConfigText(uerr, data))
-		}
-		if kerr := checkExtraKeys(cfg.Extra, data); kerr != nil {
-			return nil, fmt.Errorf("parse %s: %w", path, kerr)
-		}
 	}
+	return parseConfig(path, data)
+}
 
+// parseConfig is LoadConfig for the text of the file at path. No text is the defaults.
+func parseConfig(path string, data []byte) (*Config, error) {
+	cfg := defaultConfig()
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	// An empty file, or one of comments alone, holds no document: io.EOF.
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("parse %s: %w", path, hideConfigText(err, data))
+	}
+	if err := checkExtraKeys(cfg.Extra, data); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
 	applyDefaults(&cfg)
-	if verr := validateConfig(&cfg); verr != nil {
-		return nil, verr
+	if err := validateConfig(&cfg); err != nil {
+		return nil, err
 	}
 	return &cfg, nil
 }
