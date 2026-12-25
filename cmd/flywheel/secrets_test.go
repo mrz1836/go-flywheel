@@ -24,7 +24,7 @@ const plainValue = "hunter2-hunter2"
 func refusal(t *testing.T, body string) string {
 	t.Helper()
 	config := writeCLIConfig(t, t.TempDir(), body)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second) // a serve that accepts the file would run on
+	ctx, cancel := context.WithTimeout(t.Context(), reloadWait) // a serve that accepts the file would run on
 	defer cancel()
 	out, serveErr := runRoot(ctx, "--config", config, "serve")
 	require.Error(t, serveErr, "serve refuses the file")
@@ -402,7 +402,7 @@ func TestServeWithoutSecretsSendsNoReference(t *testing.T) {
 	require.Eventually(t, func() bool {
 		run, found, err := flywheel.LatestRun(t.Context(), db.ex, id)
 		return err == nil && found && run.Error != nil && *run.Error == `exec: secret "missing": not declared`
-	}, 10*time.Second, 20*time.Millisecond)
+	}, reloadWait, 20*time.Millisecond)
 }
 
 // TestOtherCommandsRunOnARefusedFile proves only serve and doctor hold a file to

@@ -518,7 +518,10 @@ func TestReloadOfARunner(t *testing.T) {
 	assert.Equal(t, `msg="flywheel serve: config reloaded"`, strings.TrimSpace(line[strings.Index(line, "msg="):]))
 	assert.Equal(t, before, dumpTable(t, r.database, "job_periodics"))
 	assert.Empty(t, r.run(t, `test "$SECRET" = new-value`, "${secret:new}"))
-	assert.Len(t, linesWith(r.log.String(), `error="secret \"bad\": file not found"`), 1, "the new secrets are checked")
+	// serve logs what the check of the secrets finds after the line reload waits for.
+	require.Eventually(t, func() bool {
+		return len(linesWith(r.log.String(), `error="secret \"bad\": file not found"`)) == 1
+	}, reloadWait, 10*time.Millisecond, "the new secrets are checked")
 }
 
 // TestReloadOfAScheduler proves a process that runs no job applies the schedules, and
@@ -528,6 +531,9 @@ func TestReloadOfAScheduler(t *testing.T) {
 	db := sqliteFile(t)
 	r := startReloadable(t, reloadConfig(db, "role: scheduler", hourly("a=1h")), nil)
 	assert.Contains(t, r.reload(t, reloadConfig(db, "role: scheduler", "secrets: {bad: {file: /nonexistent}}\n"+hourly("b=1h"))), "added=1 changed=0 disabled=1")
+	// A check of the secrets would log after the line reload waits for. Reloads run one at
+	// a time, so once a second one has logged its line, the first is over.
+	assert.Contains(t, r.hangup(t), "added=0 changed=0 disabled=0")
 	assert.Empty(t, linesWith(r.log.String(), "has a problem"))
 }
 
@@ -772,7 +778,9 @@ func (r *reloadable) stopsDuringAReload(t *testing.T, id string, open func()) {
 }
 
 // TestJobsAreCancelledDuringAReload proves the drain timeout and a second signal still
-// cancel the running jobs while a reload does not end.
+// cancel the running jobs while a reload does not end, and that the jobs and the reload
+// share one cancelGrace: serve returns that long after the cancel, though the jobs took
+// some of it to end.
 func TestJobsAreCancelledDuringAReload(t *testing.T) {
 	t.Parallel()
 	for name, tt := range map[string]struct {
@@ -786,22 +794,27 @@ func TestJobsAreCancelledDuringAReload(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
+				hung := make(chan struct{})
+				defer close(hung)
 				stops, hangups := make(chan os.Signal, 2), make(chan os.Signal, 1)
 				hangups <- syscall.SIGHUP
 				cancelled := make(chan struct{})
 				var waited time.Duration
 				start := time.Now()
-				require.NoError(t, runUntilStopped(t.Context(), serveSignals{stop: stops, reload: hangups}, func(context.Context) error {
+				err := runUntilStopped(t.Context(), serveSignals{stop: stops, reload: hangups}, func(context.Context) error {
 					<-cancelled
 					waited = time.Since(start)
+					time.Sleep(3 * time.Second) // the commands take a while to die
 					return nil
 				}, func(context.Context) {
 					for _, sig := range tt.stops {
 						stops <- sig
 					}
-					<-cancelled
-				}, tt.limit, func() { close(cancelled) }, slog.New(slog.DiscardHandler)))
+					<-hung
+				}, tt.limit, func() { close(cancelled) }, slog.New(slog.DiscardHandler))
+				require.ErrorIs(t, err, errReloadStillRunning)
 				assert.Equal(t, tt.after, waited)
+				assert.Equal(t, tt.after+cancelGrace, time.Since(start))
 			})
 		})
 	}

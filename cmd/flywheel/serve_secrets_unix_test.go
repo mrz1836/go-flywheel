@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -53,6 +54,11 @@ func launchServe(t *testing.T, path string, change func(*exec.Cmd)) *serveProces
 	p.cmd.Stdout, p.cmd.Stderr = &p.log, &p.log
 	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	change(p.cmd)
+	// A child gets the default of a signal this process takes, and inherits one it
+	// ignores, as it does SIGHUP under nohup.
+	hangups := make(chan os.Signal, 1)
+	signal.Notify(hangups, syscall.SIGHUP)
+	defer signal.Stop(hangups)
 	require.NoError(t, p.cmd.Start())
 	return p
 }
