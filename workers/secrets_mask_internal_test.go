@@ -37,6 +37,8 @@ func TestSecretMaskForms(t *testing.T) {
 		outer  = "outer-inner-value-outer"
 		lines  = "first-line-of-key\r\nshort\nsecond-line-of-key"
 		twice  = "abcdefgh-abcdefgh"
+		long   = "a token that is long enough to be wrapped when it is written in base64, twice over"
+		packed = "dXNlcjogYSB0b2tlbiB0aGF0IGlzIGxvbmcgZW5vdWdoIHRvIGJlIHdyYXBwZWQgd2hlbiBpdCBpcyB3cml0dGVuIGluIGJhc2U2NCwgdHdpY2Ugb3Zlcgo=" // "user: ", long and a newline
 	)
 	tests := []struct {
 		name   string
@@ -58,6 +60,9 @@ func TestSecretMaskForms(t *testing.T) {
 		{"base64 with padding", map[string]string{"s": binary + "!"}, "b fn5+Pz8/Pj4+IQ==", "b [secret:s]Q=="},
 		{"base64 without padding", map[string]string{"s": binary + "!"}, "b fn5-Pz8_Pj4-IQ", "b [secret:s]Q"},
 		{"base64 of the value and a newline", map[string]string{"s": binary + "!"}, "b fn5+Pz8/Pj4+IQo=", "b [secret:s]Qo="},
+		{"base64 at 64 columns", map[string]string{"s": long}, packed[:64] + "\n" + packed[64:] + " end", "dXNlcjog[secret:s]go= end"},
+		{"base64 at 76 columns", map[string]string{"s": long}, packed[:76] + "\r\n" + packed[76:] + " end", "dXNlcjog[secret:s]go= end"},
+		{"base64 at 64 columns, in JSON", map[string]string{"s": long}, packed[:64] + `\n` + packed[64:] + `" end`, `dXNlcjog[secret:s]go=" end`},
 		{
 			"a password in a URL, as HTTP Basic",
 			map[string]string{"s": "https://user:p%40ss-word-2024@x.test/a"},
@@ -69,10 +74,19 @@ func TestSecretMaskForms(t *testing.T) {
 			"Basic aHVudGVyMi1odW50ZXIyOg==", "Basic [secret:s]Og==",
 		},
 		{"the user of a URL with a password", map[string]string{"s": "https://postgres:hunter2-hunter2@x.test/a"}, "postgres is up", "postgres is up"},
+		{"the user of a database", map[string]string{"s": "postgres://postgres@db:5432/app"}, "postgres is up", "postgres is up"},
+		{"the password of a database", map[string]string{"s": "postgres://app:hunter2-hunter2@db/reporting"}, "bad hunter2-hunter2!", "bad [secret:s]!"},
+		{"the name of a database", map[string]string{"s": "postgres://app:hunter2-hunter2@db/reporting"}, "wrote /reporting/a", "wrote /reporting/a"},
+		{"the path of a URL with a password", map[string]string{"s": "https://app:hunter2-hunter2@x.test/reporting"}, "wrote /reporting/a", "wrote /reporting/a"},
 		{
 			"the path of a URL without its query",
 			map[string]string{"s": "https://x.test/services/T0/B0/xyz?key=v"},
 			"Cannot POST /services/T0/B0/xyz.", "Cannot POST [secret:s].",
+		},
+		{
+			"the start of a URL's path, at the end",
+			map[string]string{"s": "https://hooks.example.com/services/T0/B0/xyzxyz"},
+			"read /etc/services", "read /etc/services",
 		},
 		{"a value decoded and trimmed", map[string]string{"s": "%20hunter2-hunter2%0A"}, "<hunter2-hunter2>", "<[secret:s]>"},
 		{"a line that is a password", map[string]string{"s": "login: app\np@$$w0rd!\n"}, "bad p@$$w0rd! given", "bad [secret:s] given"},
@@ -92,12 +106,23 @@ func TestSecretMaskForms(t *testing.T) {
 			map[string]string{"s": lines},
 			"1 second-line-of-key\n2 short\n3 first-line-of-key\r\nend", "1 [secret:s]\n2 short\n3 [secret:s]\r\nend",
 		},
+		{"the start of a line, at the end", map[string]string{"s": "first line of a key\nsecond line of a key"}, "the second line", "the second line"},
 		{"several lines, in JSON", map[string]string{"s": lines}, `"first-line-of-key\r\nshort\nsecond-line-of-key"`, `"[secret:s]"`},
 		{"a value that ends in a newline", map[string]string{"s": binary + "\n"}, "b " + binary + " c", "b [secret:s] c"},
 		{"8 bytes", map[string]string{"s": "12345678"}, "a 12345678 b", "a [secret:s] b"},
 		{"under 8 bytes", map[string]string{"s": "1234567"}, "a 1234567 b", "a 1234567 b"},
 		{"under 8 bytes, encoded", map[string]string{"s": "~~~???"}, "a fn5+Pz8/ b", "a fn5+Pz8/ b"},
 		{"the longer of two values", map[string]string{"a": inner, "z": outer}, outer + " " + inner, "[secret:z] [secret:a]"},
+		{
+			"two values that start alike",
+			map[string]string{"long": "hunter2-hunter2-and-more", "short": "hunter2-hunter2"},
+			"hunter2-hunter2-and-more hunter2-hunter2 hunter2-hunter2-and-less.", "[secret:long] [secret:short] [secret:short]-and-less.",
+		},
+		{
+			"the shorter of two that start alike, at the end",
+			map[string]string{"long": "hunter2-hunter2-and-more", "short": "hunter2-hunter2"},
+			"it ends in hunter2-hunter2", "it ends in [secret:short]",
+		},
 		{
 			"two values that overlap",
 			map[string]string{"a": "abcdefgh12345", "z": "12345ijklmnopq"},

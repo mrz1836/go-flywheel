@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"testing"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -60,7 +61,7 @@ func layoutConfigs(t *testing.T, path string, db *database) []flywheel.RunnerCon
 	t.Helper()
 	cfg, err := LoadConfig(path)
 	require.NoError(t, err)
-	return serveRunnerConfigs(cfg, db.ex, db.driver, newLogger(cfg), nil, nil)
+	return serveRunnerConfigs(cfg, db.ex, db.driver, slog.New(slog.DiscardHandler), nil, nil)
 }
 
 // TestServeKeepsOneRunnerOnSQLite proves serve on SQLite, which has one writer,

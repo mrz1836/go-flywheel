@@ -208,7 +208,7 @@ func TestInvalidURLWithASecret(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			state, runs := runSecretJob(t, newSecrets(t, map[string]string{"hook": "https://9931 acme7", "token": tokenValue}), tc.args)
+			state, runs := runJob(t, newSecrets(t, map[string]string{"hook": "https://9931 acme7", "token": tokenValue}), tc.args)
 			assert.Equal(t, string(flywheel.StateDiscarded), state)
 			require.Len(t, runs, tc.runs)
 			assert.Equal(t, tc.want, runError(runs[0]))

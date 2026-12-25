@@ -120,7 +120,7 @@ func (w ExecWorker) Classify(err error) flywheel.ErrorClass {
 // execInvocation is a fully-resolved process to run: the command and its
 // arguments, plus the environment, working directory, stdin, and timeout that
 // shape the run. The shell, python, and mage workers each translate their typed
-// args into one of these and hand it to runProcess, so every worker kind shares a
+// args into one of these and hand it to runCommand, so every worker kind shares a
 // single execution path, output-capture policy, and error-shaping contract.
 type execInvocation struct {
 	Command        string

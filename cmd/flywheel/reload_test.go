@@ -26,8 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// reloadWait bounds each wait of the reload tests, far above what a loaded machine
-// needs.
+// reloadWait bounds each wait of the tests that run serve: far above what a loaded
+// machine needs, and below the five minutes that the command of a stoppable runs.
 const reloadWait = 60 * time.Second
 
 // reloadable is serve running in this process over a config file.
@@ -115,8 +115,16 @@ func startReloadable(t *testing.T, config string, change func(*serveHost)) *relo
 // the reload has ended.
 func (r *reloadable) reload(t *testing.T, config string) string {
 	t.Helper()
+	before := len(r.outcomes())
+	r.startReload(t, config)
+	return r.awaitOutcome(t, before)
+}
+
+// startReload is reload without the wait for its end.
+func (r *reloadable) startReload(t *testing.T, config string) {
+	t.Helper()
 	require.NoError(t, os.WriteFile(r.path, []byte(config), 0o600))
-	return r.hangup(t)
+	r.hangups <- syscall.SIGHUP
 }
 
 // hangup sends a hangup and returns the line serve logs for it.
@@ -124,9 +132,15 @@ func (r *reloadable) hangup(t *testing.T) string {
 	t.Helper()
 	before := len(r.outcomes())
 	r.hangups <- syscall.SIGHUP
-	var after []string
-	require.Eventually(t, func() bool { after = r.outcomes(); return len(after) > before }, reloadWait, 10*time.Millisecond, "the reload ended")
-	return after[before]
+	return r.awaitOutcome(t, before)
+}
+
+// awaitOutcome waits for the reload after the first n to end, and returns its line.
+func (r *reloadable) awaitOutcome(t *testing.T, n int) string {
+	t.Helper()
+	var lines []string
+	require.Eventually(t, func() bool { lines = r.outcomes(); return len(lines) > n }, reloadWait, 10*time.Millisecond, "the reload ended")
+	return lines[n]
 }
 
 // outcomes returns the line of each reload so far.
@@ -502,6 +516,8 @@ func reloadForAnotherDatabase(t *testing.T, db, runtime, other, otherRuntime str
 	r := startReloadable(t, reloadConfig(db, runtime, hourly("a=1h")), nil)
 	bad := reloadConfig(other, otherRuntime, "schedules:\n  - {slug: b, cron: \"61 * * * *\", worker: exec, exec: {command: x}}\n")
 	assert.Contains(t, r.reload(t, bad), "refused", "the rest of the file is still checked")
+	unstartable := reloadConfig(other, "retention: 30m, stats_rollup: 1m, "+otherRuntime, hourly("b=1h"))
+	assert.Contains(t, r.reload(t, unstartable), "refused", "and so are the settings that wait for a restart")
 	line := r.reload(t, reloadConfig(other, otherRuntime, hourly("b=1h")))
 	assert.Contains(t, line, "added=1 changed=0 disabled=1")
 	assert.True(t, r.periodics(t)["b"].Active, "in the open database")
@@ -520,7 +536,10 @@ func TestReloadOfARunner(t *testing.T) {
 	assert.Equal(t, `msg="flywheel serve: config reloaded"`, strings.TrimSpace(line[strings.Index(line, "msg="):]))
 	assert.Equal(t, before, dumpTable(t, r.database, "job_periodics"))
 	assert.Empty(t, r.run(t, `test "$SECRET" = new-value`, "${secret:new}"))
-	assert.Len(t, linesWith(r.log.String(), `error="secret \"bad\": file not found"`), 1, "the new secrets are checked")
+	// serve logs what the check of the secrets finds after the line reload waits for.
+	require.Eventually(t, func() bool {
+		return len(linesWith(r.log.String(), `error="secret \"bad\": file not found"`)) == 1
+	}, reloadWait, 10*time.Millisecond, "the new secrets are checked")
 }
 
 // TestReloadOfAScheduler proves a process that runs no job applies the schedules, and
@@ -530,6 +549,9 @@ func TestReloadOfAScheduler(t *testing.T) {
 	db := sqliteFile(t)
 	r := startReloadable(t, reloadConfig(db, "role: scheduler", hourly("a=1h")), nil)
 	assert.Contains(t, r.reload(t, reloadConfig(db, "role: scheduler", "secrets: {bad: {file: /nonexistent}}\n"+hourly("b=1h"))), "added=1 changed=0 disabled=1")
+	// A check of the secrets would log after the line reload waits for. Reloads run one at
+	// a time, so once a second one has logged its line, the first is over.
+	assert.Contains(t, r.hangup(t), "added=0 changed=0 disabled=0")
 	assert.Empty(t, linesWith(r.log.String(), "has a problem"))
 }
 
@@ -575,8 +597,7 @@ func TestReloadKeepsBothSecretsUntilTheCommit(t *testing.T) {
 		}
 	}
 	r.log.watch.Store(&watch)
-	require.NoError(t, os.WriteFile(r.path, []byte(reloadConfig(db, "", "secrets: {new: {value: a-value}}\n"+hourly("a=2h"))), 0o600))
-	r.hangups <- syscall.SIGHUP
+	r.startReload(t, reloadConfig(db, "", "secrets: {new: {value: a-value}}\n"+hourly("a=2h")))
 	await(t, committed)
 	fromOld, fromNew := r.run(t, `test "$SECRET" = a-value`, "${secret:old}"), r.run(t, `test "$SECRET" = a-value`, "${secret:new}")
 	release()
@@ -607,8 +628,7 @@ func TestJobDuringAReloadGetsTheOldSecret(t *testing.T) {
 		return nil
 	}))
 	armed.Store(true)
-	require.NoError(t, os.WriteFile(r.path, []byte(reloadConfig(db, "", "secrets: {shared: {value: new-value}}\n")), 0o600))
-	r.hangups <- syscall.SIGHUP
+	r.startReload(t, reloadConfig(db, "", "secrets: {shared: {value: new-value}}\n"))
 	await(t, entered)
 	assert.InDelta(t, reloadTimeout, limit, float64(10*time.Second))
 	assert.Empty(t, r.run(t, `test "$SECRET" = old-value`, "${secret:shared}"))
@@ -694,8 +714,7 @@ func TestHangupsDuringAReloadMakeOneMore(t *testing.T) {
 		return nil
 	}))
 	armed.Store(true)
-	require.NoError(t, os.WriteFile(r.path, []byte(reloadConfig(db, "", hourly("a=1h", "b=1h"))), 0o600))
-	r.hangups <- syscall.SIGHUP
+	r.startReload(t, reloadConfig(db, "", hourly("a=1h", "b=1h")))
 	await(t, entered)
 	require.NoError(t, os.WriteFile(r.path, []byte(reloadConfig(db, "", hourly("a=1h", "c=1h"))), 0o600))
 	for range 3 {
@@ -711,23 +730,6 @@ func TestHangupsDuringAReloadMakeOneMore(t *testing.T) {
 	assert.True(t, r.periodics(t)["c"].Active)
 	assert.Contains(t, r.hangup(t), "added=0", "and no third was waiting")
 	assert.Len(t, r.outcomes(), 3)
-}
-
-// TestReloadIsIgnoredWhileDraining proves a hangup after a stop does nothing.
-func TestReloadIsIgnoredWhileDraining(t *testing.T) {
-	t.Parallel()
-	db := sqliteFile(t)
-	r := startReloadable(t, reloadConfig(db, "", hourly("a=1h")), nil)
-	id, open := gatedJob(t, r.database)
-	r.stops <- syscall.SIGTERM
-	require.Eventually(t, func() bool { return strings.Contains(r.log.String(), "flywheel serve: stopping") }, reloadWait, 10*time.Millisecond)
-	require.NoError(t, os.WriteFile(r.path, []byte(reloadConfig(db, "", hourly("b=1h"))), 0o600))
-	r.hangups <- syscall.SIGHUP
-	open()
-	require.NoError(t, <-r.done)
-	assert.Empty(t, r.outcomes())
-	assert.NotContains(t, r.periodics(t), "b")
-	awaitJob(t, r.database, id, flywheel.StateSucceeded)
 }
 
 // TestStopIsNotHeldByAReload proves serve stops while a reload waits on the database: a
@@ -746,10 +748,9 @@ func TestStopIsNotHeldByAReload(t *testing.T) {
 		}
 		return nil
 	}))
-	id, open := gatedJob(t, r.database)
+	id, open := gatedJob(t, r.database, "default")
 	armed.Store(true)
-	require.NoError(t, os.WriteFile(r.path, []byte(reloadConfig(db, "", hourly("a=2h"))), 0o600))
-	r.hangups <- syscall.SIGHUP
+	r.startReload(t, reloadConfig(db, "", hourly("a=2h")))
 	await(t, entered)
 	r.stopsDuringAReload(t, id, open)
 }
@@ -774,7 +775,9 @@ func (r *reloadable) stopsDuringAReload(t *testing.T, id string, open func()) {
 }
 
 // TestJobsAreCancelledDuringAReload proves the drain timeout and a second signal still
-// cancel the running jobs while a reload does not end.
+// cancel the running jobs while a reload does not end, and that the jobs and the reload
+// share one cancelGrace: serve returns that long after the cancel, though the jobs took
+// some of it to end.
 func TestJobsAreCancelledDuringAReload(t *testing.T) {
 	t.Parallel()
 	for name, tt := range map[string]struct {
@@ -788,22 +791,27 @@ func TestJobsAreCancelledDuringAReload(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
+				hung := make(chan struct{})
+				defer close(hung)
 				stops, hangups := make(chan os.Signal, 2), make(chan os.Signal, 1)
 				hangups <- syscall.SIGHUP
 				cancelled := make(chan struct{})
 				var waited time.Duration
 				start := time.Now()
-				require.NoError(t, runUntilStopped(t.Context(), serveSignals{stop: stops, reload: hangups}, func(context.Context) error {
+				err := runUntilStopped(t.Context(), serveSignals{stop: stops, reload: hangups}, func(context.Context) error {
 					<-cancelled
 					waited = time.Since(start)
+					time.Sleep(3 * time.Second) // the commands take a while to die
 					return nil
 				}, func(context.Context) {
 					for _, sig := range tt.stops {
 						stops <- sig
 					}
-					<-cancelled
-				}, tt.limit, func() { close(cancelled) }, slog.New(slog.DiscardHandler)))
+					<-hung
+				}, tt.limit, func() { close(cancelled) }, slog.New(slog.DiscardHandler))
+				require.ErrorIs(t, err, errReloadStillRunning)
 				assert.Equal(t, tt.after, waited)
+				assert.Equal(t, tt.after+cancelGrace, time.Since(start))
 			})
 		})
 	}
@@ -857,14 +865,15 @@ func TestReloadEndsWithTheNode(t *testing.T) {
 	})
 }
 
-// TestNoReloadStartsInADrain proves a hangup that waited for a reload to end starts no
-// other once a stop has ended that one, however long the drain goes on.
+// TestNoReloadStartsInADrain proves a stop ends the reload in progress at once, and that
+// a hangup that waited for it starts no other, however long the drain goes on.
 func TestNoReloadStartsInADrain(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		stops, hangups := make(chan os.Signal, 1), make(chan os.Signal, 1)
 		hangups <- syscall.SIGHUP
-		reloads := 0
+		reloads, start := 0, time.Now()
+		var ended time.Duration
 		require.NoError(t, runUntilStopped(t.Context(), serveSignals{stop: stops, reload: hangups}, func(ctx context.Context) error {
 			<-ctx.Done()
 			time.Sleep(time.Minute) // a job that runs on
@@ -875,8 +884,10 @@ func TestNoReloadStartsInADrain(t *testing.T) {
 				stops <- syscall.SIGTERM
 			}
 			<-ctx.Done()
+			ended = time.Since(start)
 		}, 0, func() {}, slog.New(slog.DiscardHandler)))
 		assert.Equal(t, 1, reloads)
+		assert.Zero(t, ended, "the stop ended it, and not the end of the Node")
 	})
 }
 
@@ -903,7 +914,7 @@ func TestReloadGivesUp(t *testing.T) {
 	logger := slogTo(&log, LogConfig{Format: "text"})
 	secrets, err := newServeSecrets(cfg)
 	require.NoError(t, err)
-	node, err := newServeNode(cfg, host.db, host.driver, logger, time.Minute, secrets)
+	node, err := newServeNode(cfg, host.db, host.driver, logger, secrets)
 	require.NoError(t, err)
 	r := &reloader{
 		file: configFile{path: writeConfigFile(t, reloadConfig(db, "", "secrets: {new: {value: new-value}}\n"+hourly("a=2h")))},

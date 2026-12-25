@@ -3,12 +3,9 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
-	"os"
-	"path/filepath"
+	"log/slog"
 	"testing"
-	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/stretchr/testify/assert"
@@ -30,33 +27,16 @@ func writeTwoQueuePostgresConfig(t *testing.T, dsn, extra string) string {
 // that waits for a file, and proves a job on the other queue still finishes.
 func runsWhileTheOtherQueueIsBusy(t *testing.T, db *database) {
 	t.Helper()
-	ctx := context.Background()
-	client := flywheel.NewClient(db.ex)
-	enqueue := func(queue, script string) string {
-		args, err := json.Marshal(map[string]any{"command": "sh", "args": []string{"-c", script}})
-		require.NoError(t, err)
-		id, err := flywheel.Enqueue(ctx, client, "exec", args, flywheel.InsertOpts{Queue: queue})
-		require.NoError(t, err)
-		return id
-	}
-	reaches := func(id string, state flywheel.JobState, why string) {
-		require.Eventually(t, func() bool {
-			job, err := flywheel.GetJob(ctx, db.ex, id)
-			return err == nil && job.State == string(state)
-		}, 10*time.Second, 20*time.Millisecond, why)
-	}
 	for busy, other := range map[string]string{"default": "periodic", "periodic": "default"} {
-		gate := filepath.Join(t.TempDir(), "open")
-		open := func() { assert.NoError(t, os.WriteFile(gate, nil, 0o600)) }
-		t.Cleanup(open) // a failed assertion must not leave the job, and serve's drain, waiting
-		held := enqueue(busy, "while [ ! -f '"+gate+"' ]; do sleep 0.05; done")
-		reaches(held, flywheel.StateRunning, busy+" is busy")
-		reaches(enqueue(other, "true"), flywheel.StateSucceeded, other+" runs while "+busy+" is busy")
-		job, err := flywheel.GetJob(ctx, db.ex, held)
+		held, open := gatedJob(t, db, busy)
+		free, err := flywheel.Enqueue(t.Context(), flywheel.NewClient(db.ex), "exec", []byte(`{"command": "true"}`), flywheel.InsertOpts{Queue: other})
 		require.NoError(t, err)
-		assert.Equal(t, string(flywheel.StateRunning), job.State, "and "+busy+" was busy throughout")
+		awaitJob(t, db, free, flywheel.StateSucceeded)
+		job, err := flywheel.GetJob(t.Context(), db.ex, held)
+		require.NoError(t, err)
+		assert.Equal(t, string(flywheel.StateRunning), job.State, busy+" was busy while "+other+" ran a job")
 		open()
-		reaches(held, flywheel.StateSucceeded, busy+" finishes")
+		awaitJob(t, db, held, flywheel.StateSucceeded)
 	}
 }
 
@@ -89,7 +69,7 @@ func TestServeRoleRunnerSplitsTooPostgres(t *testing.T) {
 	cfg, err := LoadConfig(path)
 	require.NoError(t, err)
 	cfg.Runtime.Role = roleScheduler
-	assert.Empty(t, serveRunnerConfigs(cfg, db.ex, db.driver, newLogger(cfg), nil, nil))
+	assert.Empty(t, serveRunnerConfigs(cfg, db.ex, db.driver, slog.New(slog.DiscardHandler), nil, nil))
 }
 
 // TestServeRunnerPerQueueKeyWinsPostgres proves runtime.runner_per_queue: false

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"strings"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -25,7 +24,7 @@ type execSpec struct {
 }
 
 // toArgs converts the spec into the worker's args type.
-func (e execSpec) toArgs() workers.ExecArgs { return workers.ExecArgs(e) }
+func (e execSpec) toArgs() workerArgs { return workers.ExecArgs(e) }
 
 // httpSpec is the YAML form of an http schedule's request.
 type httpSpec struct {
@@ -38,7 +37,7 @@ type httpSpec struct {
 }
 
 // toArgs converts the spec into the worker's args type.
-func (h httpSpec) toArgs() workers.HTTPArgs { return workers.HTTPArgs(h) }
+func (h httpSpec) toArgs() workerArgs { return workers.HTTPArgs(h) }
 
 // shellSpec is the YAML form of a shell schedule's script.
 type shellSpec struct {
@@ -53,7 +52,7 @@ type shellSpec struct {
 }
 
 // toArgs converts the spec into the worker's args type.
-func (s shellSpec) toArgs() workers.ShellArgs { return workers.ShellArgs(s) }
+func (s shellSpec) toArgs() workerArgs { return workers.ShellArgs(s) }
 
 // pythonSpec is the YAML form of a python schedule's program.
 type pythonSpec struct {
@@ -69,7 +68,7 @@ type pythonSpec struct {
 }
 
 // toArgs converts the spec into the worker's args type.
-func (p pythonSpec) toArgs() workers.PythonArgs { return workers.PythonArgs(p) }
+func (p pythonSpec) toArgs() workerArgs { return workers.PythonArgs(p) }
 
 // mageSpec is the YAML form of a mage schedule's targets.
 type mageSpec struct {
@@ -81,26 +80,23 @@ type mageSpec struct {
 }
 
 // toArgs converts the spec into the worker's args type.
-func (m mageSpec) toArgs() workers.MageArgs { return workers.MageArgs(m) }
+func (m mageSpec) toArgs() workerArgs { return workers.MageArgs(m) }
 
-// workerKind returns the registered worker kind a schedule entry targets.
-func (s ScheduleEntry) workerKind() string {
-	switch s.Worker {
-	case "http":
-		return workers.HTTPKind
-	case "shell":
-		return workers.ShellKind
-	case "python":
-		return workers.PythonKind
-	case "mage":
-		return workers.MageKind
-	default:
-		return workers.ExecKind
-	}
+// workerSpec is the YAML form of a worker's args: what an entry holds under exec, http,
+// shell, python or mage.
+type workerSpec interface {
+	// toArgs converts the spec into the worker's args type.
+	toArgs() workerArgs
 }
 
+// workerArgs are the args of a worker's job, which name the worker's kind.
+type workerArgs interface{ Kind() string }
+
+// workerKind returns the registered worker kind a schedule entry targets.
+func (s ScheduleEntry) workerKind() string { return s.spec().toArgs().Kind() }
+
 // spec returns the entry's worker spec, a pointer to it.
-func (s ScheduleEntry) spec() any {
+func (s ScheduleEntry) spec() workerSpec {
 	switch s.Worker {
 	case "http":
 		return s.HTTP
@@ -134,20 +130,7 @@ func (s ScheduleEntry) timeoutSeconds() int {
 
 // argsTemplate marshals the entry's worker spec into the JSON args template the
 // worker decodes on each fire.
-func (s ScheduleEntry) argsTemplate() ([]byte, error) {
-	switch s.Worker {
-	case "http":
-		return json.Marshal(s.HTTP.toArgs())
-	case "shell":
-		return json.Marshal(s.Shell.toArgs())
-	case "python":
-		return json.Marshal(s.Python.toArgs())
-	case "mage":
-		return json.Marshal(s.Mage.toArgs())
-	default:
-		return json.Marshal(s.Exec.toArgs())
-	}
-}
+func (s ScheduleEntry) argsTemplate() ([]byte, error) { return json.Marshal(s.spec().toArgs()) }
 
 // buildRegistry registers the generic workers so any schedule (or ad-hoc enqueue)
 // of those kinds can run with no custom Go: exec/shell/python/mage run local
@@ -222,13 +205,19 @@ func orphanSchedules(ctx context.Context, db flywheel.Executor, cfg *Config) ([]
 	if err != nil {
 		return nil, fmt.Errorf("reconcile schedules: %w", err)
 	}
-	var orphans []string
-	for _, v := range existing {
-		if v.Active && !declaresSchedule(cfg, v.Slug) {
-			orphans = append(orphans, v.Slug)
+	return undeclaredSchedules(cfg, existing), nil
+}
+
+// undeclaredSchedules returns the slugs of the active rows that the config does not
+// name, in the order of rows. Serve disables them on a start or a reload.
+func undeclaredSchedules(cfg *Config, rows []flywheel.PeriodicView) []string {
+	var slugs []string
+	for i := range rows {
+		if rows[i].Active && !declaresSchedule(cfg, rows[i].Slug) {
+			slugs = append(slugs, rows[i].Slug)
 		}
 	}
-	return orphans, nil
+	return slugs
 }
 
 // declaresSchedule reports whether the config declares a schedule with slug.
@@ -239,12 +228,6 @@ func declaresSchedule(cfg *Config, slug string) bool {
 		}
 	}
 	return false
-}
-
-// newLogger builds the structured logger the daemon and commands log through,
-// on stderr.
-func newLogger(cfg *Config) *slog.Logger {
-	return slog.New(newLogHandler(os.Stderr, cfg.Log, parseLevel(cfg.Log.Level)))
 }
 
 // newLogHandler builds the handler log's format selects over w, for the records at

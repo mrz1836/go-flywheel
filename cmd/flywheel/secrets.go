@@ -212,9 +212,9 @@ func textsOf(prefix string, spec reflect.Value) []scheduleText {
 func (s ScheduleEntry) secretFields() string {
 	var fields []string
 	spec := reflect.TypeOf(s.spec()).Elem()
-	for i := range spec.NumField() {
-		if field := spec.Field(i).Tag.Get("yaml"); takesSecrets[field] {
-			fields = append(fields, s.Worker+"."+field)
+	for field := range spec.Fields() {
+		if name := field.Tag.Get("yaml"); takesSecrets[name] {
+			fields = append(fields, s.Worker+"."+name)
 		}
 	}
 	last := len(fields) - 1

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -30,11 +29,6 @@ func TestReloadAddsChangesAndDisablesPostgres(t *testing.T) {
 	reloadAddsChangesAndDisables(t, postgresSchema(t))
 }
 
-func TestReloadChangesNothingWhenInvalidPostgres(t *testing.T) {
-	t.Parallel()
-	reloadChangesNothingWhenInvalid(t, postgresSchema(t))
-}
-
 func TestReloadIsOneTransactionPostgres(t *testing.T) {
 	t.Parallel()
 	reloadIsOneTransaction(t, postgresSchema(t))
@@ -52,14 +46,12 @@ func TestReloadForAnotherDatabasePostgres(t *testing.T) {
 }
 
 // blockingTx runs query in a transaction of its own on the database config selects, and
-// returns a wait for another connection to queue behind it, and its rollback.
+// returns a wait for another connection to queue behind it, and its rollback. The wait
+// looks for a lock on that transaction's id, and not at pg_blocking_pids: a CREATE INDEX
+// CONCURRENTLY in a parallel test waits for every open transaction, this one too.
 func blockingTx(t *testing.T, config, query string) (awaitBlocked, rollback func()) {
 	t.Helper()
-	cfg, err := LoadConfig(config)
-	require.NoError(t, err)
-	db, err := openDB(t.Context(), cfg)
-	require.NoError(t, err)
-	t.Cleanup(db.close)
+	db := openCLIConfigDB(t, config)
 	tx, err := db.ex.(flywheel.Beginner).Begin(t.Context())
 	require.NoError(t, err)
 	_, err = tx.Exec(t.Context(), query)
@@ -77,7 +69,9 @@ func blockingTx(t *testing.T, config, query string) (awaitBlocked, rollback func
 	return func() {
 		require.Eventually(t, func() bool {
 			var blocked int
-			err := db.ex.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, pid).Scan(&blocked)
+			err := db.ex.QueryRow(t.Context(), `SELECT count(*) FROM pg_locks waiter
+				JOIN pg_locks holder ON holder.locktype = 'transactionid' AND holder.transactionid = waiter.transactionid
+				WHERE waiter.locktype = 'transactionid' AND NOT waiter.granted AND holder.granted AND holder.pid = $1`, pid).Scan(&blocked)
 			return err == nil && blocked > 0
 		}, reloadWait, 10*time.Millisecond, "a connection waits for the transaction")
 	}, rollback
@@ -89,10 +83,9 @@ func TestStopIsNotHeldByAReloadPostgres(t *testing.T) {
 	t.Parallel()
 	db := postgresSchema(t)
 	r := startReloadable(t, reloadConfig(db, "", hourly("a=1h")), nil)
-	id, open := gatedJob(t, r.database)
+	id, open := gatedJob(t, r.database, "default")
 	awaitBlocked, _ := blockingTx(t, r.path, `UPDATE job_periodics SET queue = queue WHERE slug = 'a'`)
-	require.NoError(t, os.WriteFile(r.path, []byte(reloadConfig(db, "", hourly("a=2h"))), 0o600))
-	r.hangups <- syscall.SIGHUP
+	r.startReload(t, reloadConfig(db, "", hourly("a=2h")))
 	awaitBlocked()
 	r.stopsDuringAReload(t, id, open)
 }
@@ -110,7 +103,6 @@ func TestHangupDuringAMigrationIsKeptPostgres(t *testing.T) {
 	require.NoError(t, os.WriteFile(config, []byte(reloadConfig(db, "", hourly("b=1h"))), 0o600))
 	require.NoError(t, serve.cmd.Process.Signal(syscall.SIGHUP))
 	rollback()
-	require.Eventually(t, func() bool { return strings.Contains(serve.log.String(), "config reloaded") },
-		reloadWait, 10*time.Millisecond, "the hangup was kept")
+	serve.awaitLog(t, "config reloaded")
 	assert.NotEmpty(t, linesWith(serve.stop(t), "config reloaded\" added=1 changed=0"))
 }

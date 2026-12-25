@@ -2,7 +2,6 @@ package workers_test
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -81,39 +80,6 @@ func TestSecretIsMaskedAsTheServerSawIt(t *testing.T) {
 	}
 }
 
-// TestSecretIsMaskedAsOtherToolsWriteIt has a command print a secret the way other
-// programs escape it. Each text is written out by hand.
-func TestSecretIsMaskedAsOtherToolsWriteIt(t *testing.T) {
-	t.Parallel()
-	const long = "a token that is long enough to be wrapped when it is written in base64, twice over"
-	wrap := func(text string, width int, lineBreak string) string {
-		var lines []string
-		for ; len(text) > width; text = text[width:] {
-			lines = append(lines, text[:width])
-		}
-		return strings.Join(append(lines, text), lineBreak)
-	}
-	wrapped := base64.StdEncoding.EncodeToString([]byte("user: " + long + "\n"))
-	for name, tc := range map[string]struct{ value, text, want string }{
-		"curl, in lower case":       {"pa/ss word&é", "q=pa%2fss%20word%26%c3%a9&r=1", "q=[secret:s]&r=1"},
-		"jq and Python, for a URL":  {"pa/ss word&é", "q=pa/ss%20word%26%C3%A9&r=1", "q=[secret:s]&r=1"},
-		"encodeURIComponent":        {"it's (a) secret!", "q=it's%20(a)%20secret!&r=1", "q=[secret:s]&r=1"},
-		"PHP, in JSON":              {"pa/ss word&é", `{"p":"pa\/ss word&\u00e9"}`, `{"p":"[secret:s]"}`},
-		"JSON in upper case":        {"pa/ss word&é", `{"p":"pa/ss word\u0026\u00E9"}`, `{"p":"[secret:s]"}`},
-		"base64 at 64 columns":      {long, wrap(wrapped, 64, "\n") + " end", "dXNlcjog[secret:s]go= end"},
-		"base64 at 76 columns":      {long, wrap(wrapped, 76, "\r\n") + " end", "dXNlcjog[secret:s]go= end"},
-		"base64 at 64, inside JSON": {long, wrap(wrapped, 64, `\n`) + `" end`, `dXNlcjog[secret:s]go=" end`},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			got := workOnce(t.Context(), t, workers.ShellWorker{Secrets: newSecrets(t, map[string]string{"s": tc.value})},
-				workers.ShellArgs{Inline: `printf %s "$1"`, Args: []string{tc.text}, Env: map[string]string{"S": "${secret:s}"}})
-			require.NoError(t, got.err)
-			assert.Equal(t, tc.want, got.res.Output.(workers.ExecOutput).Stdout)
-		})
-	}
-}
-
 // TestSecretCutOffByAKillIsMasked proves the start of a value is masked where the
 // output ends in it, as it can when a command is killed between two writes.
 func TestSecretCutOffByAKillIsMasked(t *testing.T) {
@@ -137,25 +103,6 @@ func TestSecretCutOffByAKillIsMasked(t *testing.T) {
 	assert.Equal(t, "token=[secret:token]", got.res.Output.(workers.ExecOutput).Stdout)
 }
 
-// TestSecretFileOfManyLinesLeavesOtherOutputAlone proves a credentials file masks
-// its telling lines, and not the punctuation it shares with any other JSON.
-func TestSecretFileOfManyLinesLeavesOtherOutputAlone(t *testing.T) {
-	t.Parallel()
-	const credentials = "{\n    \"keys\": [\n        {\n            \"private_key\": \"abcdefghijkl\"\n        },\n        {\n        }\n    ]\n}\n"
-	const other = "{\n    \"rows\": [\n        {\n            \"name\": \"invoice\"\n        },\n        {\n        }\n    ]\n}\n"
-	w := workers.ShellWorker{Secrets: newSecrets(t, map[string]string{"google": credentials})}
-	require.Empty(t, w.Secrets.Check())
-	for text, want := range map[string]string{
-		other:                                 other,
-		credentials:                           "[secret:google]\n",
-		"\"private_key\": \"abcdefghijkl\"\n": "\"[secret:google]\"\n",
-	} {
-		got := workOnce(t.Context(), t, w, workers.ShellArgs{Inline: "cat", Stdin: text})
-		require.NoError(t, got.err)
-		assert.Equal(t, want, got.res.Output.(workers.ExecOutput).Stdout)
-	}
-}
-
 // TestSecretsLeaveTheirCommonPrefixAlone proves the work of masking is not used up
 // by ordinary output: many secrets that start alike, and a job that prints that
 // start on each line, still show all of it.
@@ -174,47 +121,6 @@ func TestSecretsLeaveTheirCommonPrefixAlone(t *testing.T) {
 	out := got.res.Output.(workers.ExecOutput).Stdout
 	assert.Equal(t, text[len(text)-60:], out[max(0, len(out)-60):], "the end is shown")
 	assert.Len(t, out, len(text))
-}
-
-// TestSecretURLsLeaveOtherOutputAlone proves the parts of a URL that is a secret
-// are masked where they are likely to be secret themselves, and not elsewhere.
-func TestSecretURLsLeaveOtherOutputAlone(t *testing.T) {
-	t.Parallel()
-	for name, tc := range map[string]struct{ value, text, want string }{
-		"a database user":             {"postgres://postgres@db:5432/app", "postgres is up", "postgres is up"},
-		"a database name":             {"postgres://app:hunter2-hunter2@db/reporting", "wrote /reporting/a", "wrote /reporting/a"},
-		"a database password":         {"postgres://app:hunter2-hunter2@db/reporting", "bad hunter2-hunter2!", "bad [secret:s]!"},
-		"a path beside a password":    {"https://app:hunter2-hunter2@x.test/reporting", "wrote /reporting/a", "wrote /reporting/a"},
-		"a path that ends the output": {"https://hooks.example.com/services/T0/B0/xyzxyz", "read /etc/services", "read /etc/services"},
-		"the start of a path, last":   {"https://hooks.example.com/services/T0/B0/xyzxyz", "listing /services/", "listing /services/"},
-		"a line that ends the output": {"first line of a key\nsecond line of a key", "the second line", "the second line"},
-		"the start of a whole value":  {"https://hooks.example.com/services/T0/B0/xyzxyz", "POST https://hooks.example.com/ser", "POST [secret:s]"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			w := workers.ShellWorker{Secrets: newSecrets(t, map[string]string{"s": tc.value})}
-			require.Empty(t, w.Secrets.Check())
-			got := workOnce(t.Context(), t, w, workers.ShellArgs{Inline: "cat", Stdin: tc.text})
-			require.NoError(t, got.err)
-			assert.Equal(t, tc.want, got.res.Output.(workers.ExecOutput).Stdout)
-		})
-	}
-}
-
-// TestSecretsWithACommonStart proves the longer of two values is masked whole, and
-// each under its own name.
-func TestSecretsWithACommonStart(t *testing.T) {
-	t.Parallel()
-	w := workers.ShellWorker{Secrets: newSecrets(t, map[string]string{"long": tokenValue + "-and-more", "short": tokenValue})}
-	require.Empty(t, w.Secrets.Check())
-	for text, want := range map[string]string{
-		tokenValue + "-and-more " + tokenValue + " " + tokenValue + "-and-less.": "[secret:long] [secret:short] [secret:short]-and-less.",
-		"it ends in " + tokenValue: "it ends in [secret:short]",
-	} {
-		got := workOnce(t.Context(), t, w, workers.ShellArgs{Inline: "cat", Stdin: text})
-		require.NoError(t, got.err)
-		assert.Equal(t, want, got.res.Output.(workers.ExecOutput).Stdout)
-	}
 }
 
 // TestSecretIsMaskedInEachHTTPError has each error HTTPWorker returns quote a

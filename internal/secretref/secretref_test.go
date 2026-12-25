@@ -46,35 +46,13 @@ func TestReferencesAreExpanded(t *testing.T) {
 		{"a value that holds a reference", "${secret:nested}", "a ${secret:token} b", []string{"nested"}},
 		{"a value that opens a reference", "${secret:open}token}", "${secret:token}", []string{"open"}},
 		{"a value that ends in the escape", "${secret:dollar}${secret:token}", "ends in $hunter2-hunter2", []string{"dollar", "token"}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			got, err := expand(tt.text)
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, got)
-			names, err := secretref.Names(tt.text)
-			require.NoError(t, err)
-			assert.Equal(t, tt.names, names)
-		})
-	}
-}
-
-func TestLiteralReferenceIsEscaped(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name  string
-		text  string
-		want  string
-		names []string
-	}{
-		{"a reference", "$${secret:token}", "${secret:token}", nil},
-		{"inside a text", "a $${secret:absent} b", "a ${secret:absent} b", nil},
-		{"what would be malformed", "$${secret:", "${secret:", nil},
-		{"only the nearest dollar is dropped", "$$${secret:token}", "$${secret:token}", nil},
-		{"beside a reference", "$${secret:token}=${secret:token}", "${secret:token}=hunter2-hunter2", []string{"token"}},
-		{"after a reference", "${secret:token}$${secret:token}", "hunter2-hunter2${secret:token}", []string{"token"}},
-		{"around a reference", "$${secret:${secret:token}}", "${secret:hunter2-hunter2}", []string{"token"}},
+		{"an escaped reference", "$${secret:token}", "${secret:token}", nil},
+		{"an escape inside a text", "a $${secret:absent} b", "a ${secret:absent} b", nil},
+		{"an escape of what would be malformed", "$${secret:", "${secret:", nil},
+		{"only the nearest dollar escapes", "$$${secret:token}", "$${secret:token}", nil},
+		{"an escape beside a reference", "$${secret:token}=${secret:token}", "${secret:token}=hunter2-hunter2", []string{"token"}},
+		{"an escape after a reference", "${secret:token}$${secret:token}", "hunter2-hunter2${secret:token}", []string{"token"}},
+		{"an escape around a reference", "$${secret:${secret:token}}", "${secret:hunter2-hunter2}", []string{"token"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

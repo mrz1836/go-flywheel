@@ -23,10 +23,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// serveStopWait bounds each wait of the tests that stop serve, far above what a
-// loaded machine needs and below the job's own life.
-const serveStopWait = 60 * time.Second
-
 // stoppable is serve running one command that would run for five minutes.
 type stoppable struct {
 	db    *database
@@ -98,7 +94,7 @@ func startStoppable(t *testing.T, drain time.Duration) *stoppable {
 				<-s.dead
 			}
 		})
-	case <-time.After(serveStopWait):
+	case <-time.After(reloadWait):
 		require.FailNow(t, "the command never started")
 	}
 	return s
@@ -112,7 +108,7 @@ func (s *stoppable) awaitReturn(t *testing.T, state flywheel.JobState) {
 	select {
 	case err := <-s.done:
 		require.NoError(t, err)
-	case <-time.After(serveStopWait):
+	case <-time.After(reloadWait):
 		require.FailNow(t, "serve never returned")
 	}
 	job, err := flywheel.FindJob(t.Context(), s.db.ex, s.jobID)
@@ -120,7 +116,7 @@ func (s *stoppable) awaitReturn(t *testing.T, state flywheel.JobState) {
 	assert.Equal(t, string(state), job.State, "serve returned after the attempt was recorded")
 	select {
 	case <-s.dead:
-	case <-time.After(serveStopWait):
+	case <-time.After(reloadWait):
 		require.FailNow(t, "the command outlived serve")
 	}
 }
@@ -130,7 +126,7 @@ func (s *stoppable) signal(t *testing.T, sig os.Signal) {
 	t.Helper()
 	select {
 	case s.signals <- sig:
-	case <-time.After(serveStopWait):
+	case <-time.After(reloadWait):
 		require.FailNow(t, "serve took no signal")
 	}
 }
@@ -169,8 +165,8 @@ func TestServeCancelsTheRunningJobOnASecondSignal(t *testing.T) {
 // flywheel binary running serve.
 const serveChildEnv = "FLYWHEEL_TEST_SERVE_CONFIG"
 
-// TestServeChild is the process TestServeProcessStopsOnTwoSignals signals: main
-// itself, with its own signal handler. It does nothing in an ordinary run.
+// TestServeChild is the process of each test that starts one to run serve: main itself,
+// with its own signal handler. It does nothing in an ordinary run.
 func TestServeChild(t *testing.T) {
 	config := os.Getenv(serveChildEnv)
 	if config == "" {
@@ -186,10 +182,8 @@ func TestServeChild(t *testing.T) {
 // the command dead and the reason on the job's run.
 func TestServeProcessStopsOnTwoSignals(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	config := filepath.Join(dir, "flywheel.yaml")
-	require.NoError(t, os.WriteFile(config, []byte("db: {sqlite: "+dir+"/flywheel.db}\n"), 0o600))
-	alive := filepath.Join(dir, "alive")
+	config := writeConfigFile(t, "db: "+sqliteFile(t)+"\n")
+	alive := filepath.Join(t.TempDir(), "alive")
 	require.NoError(t, syscall.Mkfifo(alive, 0o600))
 	_, err := runRoot(t.Context(), "--config", config, "migrate")
 	require.NoError(t, err)
@@ -200,21 +194,7 @@ func TestServeProcessStopsOnTwoSignals(t *testing.T) {
 	id, err := runRoot(t.Context(), "--config", config, "enqueue", "exec", string(args))
 	require.NoError(t, err)
 
-	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestServeChild$") //nolint:gosec // this test binary
-	child.Env = append(os.Environ(), serveChildEnv+"="+config)
-	stderr, err := child.StderrPipe()
-	require.NoError(t, err)
-	require.NoError(t, child.Start())
-	log := bufio.NewScanner(stderr)
-	waitFor := func(text string) {
-		for log.Scan() {
-			if strings.Contains(log.Text(), text) {
-				return
-			}
-		}
-		require.FailNow(t, "serve exited without logging: "+text)
-	}
-
+	serve := launchServe(t, config, func(*exec.Cmd) {})
 	file, err := os.Open(alive) // returns once the command has opened its end
 	require.NoError(t, err)
 	defer func() { _ = file.Close() }()
@@ -222,18 +202,18 @@ func TestServeProcessStopsOnTwoSignals(t *testing.T) {
 	_, err = command.ReadString('\n')
 	require.NoError(t, err)
 
-	require.NoError(t, child.Process.Signal(syscall.SIGINT))
-	waitFor("a second SIGINT or SIGTERM cancels them")
+	require.NoError(t, serve.cmd.Process.Signal(syscall.SIGINT))
+	serve.awaitLog(t, "a second SIGINT or SIGTERM cancels them")
+	assert.NotContains(t, serve.log.String(), "cancelling the running jobs")
 	view, err := runRoot(t.Context(), "--config", config, "jobs", "inspect", strings.TrimSpace(id))
 	require.NoError(t, err)
 	assert.NotContains(t, view, errServeStopping.Error(), "the first signal cancels nothing")
 
-	require.NoError(t, child.Process.Signal(syscall.SIGINT))
-	waitFor("cancelling the running jobs")
+	require.NoError(t, serve.cmd.Process.Signal(syscall.SIGINT))
+	serve.awaitLog(t, "cancelling the running jobs")
 	_, err = io.Copy(io.Discard, command)
 	require.NoError(t, err, "the command is dead")
-	_, _ = io.Copy(io.Discard, stderr)
-	require.NoError(t, child.Wait(), "serve exits 0")
+	require.NoError(t, serve.cmd.Wait(), "serve exits 0")
 	view, err = runRoot(t.Context(), "--config", config, "jobs", "inspect", strings.TrimSpace(id))
 	require.NoError(t, err)
 	assert.Contains(t, view, errServeStopping.Error())

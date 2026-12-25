@@ -86,15 +86,15 @@ func readTexts(t *testing.T, db *database, query string) []string {
 	return values
 }
 
-// gatedJob enqueues a command that runs until open is called, and returns once it
-// runs.
-func gatedJob(t *testing.T, db *database) (id string, open func()) {
+// gatedJob enqueues a command on queue that runs until open is called, and returns once
+// it runs.
+func gatedJob(t *testing.T, db *database, queue string) (id string, open func()) {
 	t.Helper()
 	gate := filepath.Join(t.TempDir(), "open")
 	open = func() { assert.NoError(t, os.WriteFile(gate, nil, 0o600)) }
 	t.Cleanup(open) // a failed test must not leave the command running
 	id, err := flywheel.Enqueue(t.Context(), flywheel.NewClient(db.ex), "exec",
-		[]byte(`{"command": "sh", "args": ["-c", "while [ ! -f '`+gate+`' ]; do sleep 0.02; done"]}`), flywheel.InsertOpts{})
+		[]byte(`{"command": "sh", "args": ["-c", "while [ ! -f '`+gate+`' ]; do sleep 0.02; done"]}`), flywheel.InsertOpts{Queue: queue})
 	require.NoError(t, err)
 	awaitJob(t, db, id, flywheel.StateRunning)
 	return id, open

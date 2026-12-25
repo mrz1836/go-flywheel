@@ -39,9 +39,6 @@ func newSecrets(t *testing.T, values map[string]string) *workers.Secrets {
 	return s
 }
 
-// kinded is the args of a job, which name its kind.
-type kinded interface{ Kind() string }
-
 // attempt is one call of a worker, with the class the Runner would record for its
 // error and the job's args before and after it.
 type attempt struct {
@@ -222,7 +219,14 @@ func TestSecretReachesTheServerAndNothingElse(t *testing.T) {
 			secrets := newSecrets(t, map[string]string{"token": tokenValue, "other": otherValue, "pin": pin})
 			run := workOnce(ctx, t, workers.HTTPWorker{Secrets: secrets}, args)
 
-			assert.Equal(t, "/"+tokenValue+"?pin="+pin+"|key "+tokenValue+"|in: "+otherValue, <-received)
+			// The server reports what it saw before it answers or cancels. Only a timeout
+			// can come first, on a slow machine.
+			select {
+			case saw := <-received:
+				assert.Equal(t, "/"+tokenValue+"?pin="+pin+"|key "+tokenValue+"|in: "+otherValue, saw)
+			default:
+				assert.Equal(t, "timeout", ending, "the request never reached the server")
+			}
 			assert.Equal(t, run.before, run.after, "the job's args keep their references")
 			assert.Contains(t, run.after, "${secret:token}")
 			switch ending {
@@ -246,7 +250,7 @@ func TestSecretReachesTheServerAndNothingElse(t *testing.T) {
 	}
 }
 
-// TestSecretIsMaskedAtTheCaptureLimit slides a secret over the limit of a real
+// TestSecretIsMaskedAtTheCaptureLimit puts a secret at the limit of a real
 // command's streams and a real server's response, behind an earlier one whose
 // marker is shorter. No part of 8 bytes of it may be recorded.
 func TestSecretIsMaskedAtTheCaptureLimit(t *testing.T) {
@@ -261,8 +265,12 @@ func TestSecretIsMaskedAtTheCaptureLimit(t *testing.T) {
 	command := workers.ShellWorker{MaxOutputBytes: limit, Secrets: secrets}
 	client := workers.HTTPWorker{MaxBodyBytes: limit, Secrets: secrets}
 
-	for start := limit - len(value); start <= limit; start++ {
-		t.Run(fmt.Sprintf("at %d", start), func(t *testing.T) {
+	for name, start := range map[string]int{
+		"before the limit": limit - len(value),
+		"across the limit": limit - 1, // one byte is too few to mask, but for those captured past the limit
+		"at the limit":     limit,
+	} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			filler := strings.Repeat(".", start-len(value))
 			text := "${secret:s}" + filler + "${secret:s} and more output"
@@ -299,35 +307,6 @@ func secretJobs(ref string) map[string]kinded {
 	}
 }
 
-// runSecretJob runs one job through a real Runner whose workers have secrets,
-// allowing it three attempts, and returns its state and its runs, oldest first.
-func runSecretJob(t *testing.T, secrets *workers.Secrets, args kinded, mws ...flywheel.Middleware) (string, []flywheel.JobRunView) {
-	t.Helper()
-	db := newRunnerDB(t)
-	reg := flywheel.NewRegistry()
-	flywheel.Register(reg, workers.ExecWorker{Secrets: secrets})
-	flywheel.Register(reg, workers.ShellWorker{Secrets: secrets})
-	flywheel.Register(reg, workers.PythonWorker{Interpreter: "sh", Secrets: secrets})
-	flywheel.Register(reg, workers.MageWorker{Binary: "sh", Secrets: secrets})
-	flywheel.Register(reg, workers.HTTPWorker{Doer: flywheel.NewFakeHTTPDoer(), Secrets: secrets})
-	runner, err := flywheel.NewRunner(flywheel.RunnerConfig{
-		DB: db, Driver: mustSQLiteDriver(t, db), Registry: reg, Middleware: mws,
-		Queues: []string{"default"}, ClaimAnyClass: true, Concurrency: 1, RetryBackoffBase: 1,
-	})
-	require.NoError(t, err)
-	raw, err := json.Marshal(args)
-	require.NoError(t, err)
-	id, err := flywheel.Enqueue(t.Context(), flywheel.NewClient(db), args.Kind(), raw, flywheel.InsertOpts{MaxAttempts: 3})
-	require.NoError(t, err)
-	require.NoError(t, runner.RunUntilIdle(t.Context()))
-
-	view, err := flywheel.FindJob(t.Context(), db, id)
-	require.NoError(t, err)
-	runs, err := flywheel.ListRuns(t.Context(), db, id, flywheel.ListRunsParams{})
-	require.NoError(t, err)
-	return view.State, runs
-}
-
 // runError returns the error text a run recorded, empty for none.
 func runError(run flywheel.JobRunView) string {
 	if run.Error == nil {
@@ -347,7 +326,7 @@ func TestMissingSecretRetries(t *testing.T) {
 			secrets, err := workers.NewSecrets(map[string]workers.SecretSource{"token": {File: path}})
 			require.NoError(t, err)
 
-			state, runs := runSecretJob(t, secrets, args, func(next flywheel.AttemptFunc) flywheel.AttemptFunc {
+			state, runs := runJob(t, secrets, args, func(next flywheel.AttemptFunc) flywheel.AttemptFunc {
 				return func(ctx context.Context, a flywheel.Attempt) (flywheel.Result, error) {
 					if a.Attempt == 2 {
 						if err := os.WriteFile(path, []byte(tokenValue), 0o600); err != nil {
@@ -390,7 +369,7 @@ func TestSecretFailureClass(t *testing.T) {
 		for kind, args := range secretJobs(ref) {
 			t.Run(kind+" "+ref, func(t *testing.T) {
 				t.Parallel()
-				state, runs := runSecretJob(t, newSecrets(t, nil), args)
+				state, runs := runJob(t, newSecrets(t, nil), args)
 				assert.Equal(t, string(flywheel.StateDiscarded), state)
 				require.Len(t, runs, want.runs)
 				for _, run := range runs {

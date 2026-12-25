@@ -6,7 +6,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/observers"
@@ -144,7 +143,7 @@ func serve(ctx context.Context, host serveHost, cfg *Config) error {
 	if rollupOff != "" {
 		logger.Warn("flywheel serve: stats rollup disabled", "reason", rollupOff)
 	}
-	node, err := newServeNode(cfg, db, driver, logger, statsRollup, secrets, cancelWith(work))
+	node, err := newServeNode(cfg, db, driver, logger, secrets, cancelWith(work))
 	if err != nil {
 		return err
 	}
@@ -202,21 +201,20 @@ func validateServeConfig(cfg *Config, db flywheel.Executor, driver flywheel.Driv
 	if err != nil {
 		return err
 	}
-	statsRollup, _ := cfg.Runtime.effectiveStatsRollup()
-	_, err = newServeNode(cfg, db, driver, newLogger(cfg), statsRollup, secrets)
+	_, err = newServeNode(cfg, db, driver, slog.New(slog.DiscardHandler), secrets)
 	return err
 }
 
 // newServeNode builds the daemon's Node from cfg: the runners over the
-// configured queues (serveRunnerConfigs) and the scheduler, with the stats rollup
-// at statsRollup and the config's schedules declared, or the one of the two its
-// role runs. Construction is where an invalid combination of settings — or a
-// malformed schedule — is refused, so it is separate from what serve does with the
-// Node: a reload and doctor build one too, to refuse what a start would.
+// configured queues (serveRunnerConfigs) and the scheduler, with the config's
+// schedules declared, or the one of the two its role runs. Construction is where an
+// invalid combination of settings — or a malformed schedule — is refused, so it is
+// separate from what serve does with the Node: a reload and doctor build one too, to
+// refuse what a start would.
 // Its workers resolve references through secrets, and middleware wraps every
 // attempt its runners make. It does no I/O.
 func newServeNode(
-	cfg *Config, db flywheel.Executor, driver flywheel.Driver, logger *slog.Logger, statsRollup time.Duration,
+	cfg *Config, db flywheel.Executor, driver flywheel.Driver, logger *slog.Logger,
 	secrets *workers.Secrets, middleware ...flywheel.Middleware,
 ) (*flywheel.Node, error) {
 	// Wire telemetry by default: a process-lifetime metrics recorder behind a
@@ -238,7 +236,7 @@ func newServeNode(
 	var scheduler *flywheel.SchedulerConfig
 	if cfg.Runtime.runsScheduler() {
 		var err error
-		if scheduler, err = serveSchedulerConfig(cfg, db, driver, logger, obs, statsRollup); err != nil {
+		if scheduler, err = serveSchedulerConfig(cfg, db, driver, logger, obs); err != nil {
 			return nil, err
 		}
 	}
@@ -294,13 +292,12 @@ func serveRunnerConfigs(
 }
 
 // serveSchedulerConfig builds the daemon's scheduler configuration: the lease
-// sweep through the runner's driver and observer, the configured retention and
-// heartbeat, the stats rollup at statsRollup, and the config's schedules as the
-// declared periodics, kept present on the runtime.schedule_reconcile cadence. It
-// logs through the daemon's logger, so its lines honor log.level and log.format.
+// sweep through the runner's driver and observer, the configured retention,
+// heartbeat and stats rollup, and the config's schedules as the declared periodics,
+// kept present on the runtime.schedule_reconcile cadence. It logs through the
+// daemon's logger, so its lines honor log.level and log.format.
 func serveSchedulerConfig(
 	cfg *Config, db flywheel.Executor, driver flywheel.Driver, logger *slog.Logger, obs flywheel.Observer,
-	statsRollup time.Duration,
 ) (*flywheel.SchedulerConfig, error) {
 	specs, err := scheduleSpecs(cfg)
 	if err != nil {
@@ -322,7 +319,7 @@ func serveSchedulerConfig(
 		// The hourly stats rollup is on by default for the daemon — it is what
 		// `flywheel stats` reads past the last few hours — and so is the anomaly
 		// log, which warns once when a kind slows down or starts failing.
-		StatsRollupInterval: statsRollup,
+		StatsRollupInterval: cfg.Runtime.statsRollupInterval(),
 		StatsAnomalyLog:     true,
 		// The file is the source of truth: the scheduler applies these on start
 		// and re-creates any whose row is deleted while serve runs. The interval

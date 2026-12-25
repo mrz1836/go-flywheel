@@ -25,7 +25,7 @@ const plainValue = "hunter2-hunter2"
 func refusal(t *testing.T, body string) string {
 	t.Helper()
 	config := writeCLIConfig(t, t.TempDir(), body)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second) // a serve that accepts the file would run on
+	ctx, cancel := context.WithTimeout(t.Context(), reloadWait) // a serve that accepts the file would run on
 	defer cancel()
 	out, serveErr := runRoot(ctx, "--config", config, "serve")
 	require.Error(t, serveErr, "serve refuses the file")
@@ -272,16 +272,21 @@ func TestPlainSecretInAScheduleIsRefused(t *testing.T) {
 			check(t, "http", `url: "https://x.test", headers: {`+header+`: "TEXT"}`, "http.headers."+header)
 		})
 	}
-	for worker, source := range map[string]string{"exec": "command: x", "shell": "inline: x", "python": "module: x", "mage": "targets: [x]"} {
-		for _, name := range []string{
-			"TOKEN", "github_Token", "MY_SECRET", "db_password", "Smtp_Passwd", "STRIPE_API_KEY", "api_key",
-			"DJANGO_SECRET_KEY", "aws_secret_access_key",
-		} {
-			t.Run(worker+" "+name, func(t *testing.T) {
-				t.Parallel()
-				check(t, worker, source+`, env: {`+name+`: "TEXT"}`, worker+".env."+name)
-			})
-		}
+	for _, name := range []string{
+		"TOKEN", "github_Token", "MY_SECRET", "db_password", "Smtp_Passwd", "STRIPE_API_KEY", "api_key",
+		"DJANGO_SECRET_KEY", "aws_secret_access_key",
+	} {
+		t.Run("exec "+name, func(t *testing.T) {
+			t.Parallel()
+			check(t, "exec", `command: x, env: {`+name+`: "TEXT"}`, "exec.env."+name)
+		})
+	}
+	// The rule reads the field and the name alone, so one name is enough for each other worker.
+	for worker, source := range map[string]string{"shell": "inline: x", "python": "module: x", "mage": "targets: [x]"} {
+		t.Run(worker, func(t *testing.T) {
+			t.Parallel()
+			check(t, worker, source+`, env: {TOKEN: "TEXT"}`, worker+".env.TOKEN")
+		})
 	}
 
 	t.Run("a url's password", func(t *testing.T) {
@@ -408,7 +413,7 @@ func TestServeWithoutSecretsSendsNoReference(t *testing.T) {
 	require.Eventually(t, func() bool {
 		run, found, err := flywheel.LatestRun(t.Context(), db.ex, id)
 		return err == nil && found && run.Error != nil && *run.Error == `exec: secret "missing": not declared`
-	}, 10*time.Second, 20*time.Millisecond)
+	}, reloadWait, 20*time.Millisecond)
 }
 
 // TestOtherCommandsRunOnARefusedFile proves only serve and doctor hold a file to
@@ -555,7 +560,7 @@ func TestDoctorNotesWhatLooksLikeASecret(t *testing.T) {
 			out := accepted(t, tt.schedule)
 			assert.NotContains(t, out, "hunter2")
 			var notes []string
-			for _, line := range strings.Split(secretsReport(t, out), "\n") {
+			for line := range strings.SplitSeq(secretsReport(t, out), "\n") {
 				if note, found := strings.CutPrefix(line, `    - schedule "report": `); found {
 					notes = append(notes, note)
 				}
@@ -612,8 +617,8 @@ func TestEveryTextOfAScheduleIsClassified(t *testing.T) {
 	for name := range takesSecrets {
 		assert.True(t, seen[name], "takesSecrets lists %s, which no schedule has", name)
 	}
-	for i := range entry.NumField() {
-		if field := entry.Field(i); field.Type.Kind() == reflect.Pointer {
+	for field := range entry.Fields() {
+		if field.Type.Kind() == reflect.Pointer {
 			assert.NotNil(t, specs[field.Tag.Get("yaml")], "%s is a worker this test does not know", field.Name)
 		}
 	}
@@ -625,7 +630,7 @@ func TestTextsOfAMapAreInOrder(t *testing.T) {
 	t.Parallel()
 	env := map[string]string{}
 	var want []string
-	for _, key := range strings.Split("abcdefghijklmnop", "") {
+	for key := range strings.SplitSeq("abcdefghijklmnop", "") {
 		env[key] = "x"
 		want = append(want, "exec.env."+key)
 	}
@@ -646,8 +651,8 @@ func holdsText(typ reflect.Type) bool {
 	case reflect.Slice, reflect.Array, reflect.Pointer, reflect.Map:
 		return holdsText(typ.Elem())
 	case reflect.Struct:
-		for i := range typ.NumField() {
-			if holdsText(typ.Field(i).Type) {
+		for field := range typ.Fields() {
+			if holdsText(field.Type) {
 				return true
 			}
 		}
