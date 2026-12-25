@@ -34,8 +34,8 @@ var (
 // TestIntegrationTestsAreNamedForPostgres holds every test that needs PostgreSQL
 // to a name CI's PostgreSQL job selects. A test, fuzz test or example in a file
 // with the integration tag fails here without Postgres or PG in its name: the job
-// would leave it out and stay green. So does a file without the tag that reads
-// the server's address, since its tests are not held to the name.
+// would leave it out. So does a file without the tag that reads the server's
+// address, since its tests are not held to the name.
 func TestIntegrationTestsAreNamedForPostgres(t *testing.T) {
 	t.Parallel()
 	integrationFiles := 0
@@ -94,7 +94,8 @@ func checkTestNames(file string, source []byte) (integration bool, problems []st
 			if integration && isTest(n) && !postgresTest.MatchString(n.Name.Name) {
 				problems = append(problems, fmt.Sprintf(
 					"%s: %s has neither Postgres nor PG in its name, so CI's PostgreSQL job leaves it out: end its name in Postgres",
-					fset.Position(n.Name.Pos()), n.Name.Name))
+					fset.Position(n.Name.Pos()), n.Name.Name,
+				))
 			}
 		case *ast.BasicLit:
 			if integration || n.Kind != token.STRING {
@@ -103,7 +104,8 @@ func checkTestNames(file string, source []byte) (integration bool, problems []st
 			if text, err := strconv.Unquote(n.Value); err == nil && strings.Contains(text, postgresURLVariable) {
 				problems = append(problems, fmt.Sprintf(
 					"%s: %s is read in a file without the integration tag: move the test to a *_pg_test.go file that has it, under a name that ends in Postgres",
-					fset.Position(n.Pos()), postgresURLVariable))
+					fset.Position(n.Pos()), postgresURLVariable,
+				))
 			}
 		}
 		return true

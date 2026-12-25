@@ -78,7 +78,7 @@ plain name, has no tag, and runs everywhere.
 
 **The name decides whether CI runs the test.** CI's PostgreSQL job selects tests by name, because `go test`
 can't select them by build tag. So every test, fuzz test and example in a file with the `integration` tag has
-`Postgres` or `PG` in its name: the job would leave out one that doesn't, and still pass.
+`Postgres` or `PG` in its name, and a new one ends in `Postgres`: the job would leave out one that has neither.
 `TestIntegrationTestsAreNamedForPostgres`, in `internal/docstest`, fails on such a name. It also fails on a test
 file that reads `FLYWHEEL_TEST_DATABASE_URL` without the tag, since the rule would not reach its tests.
 

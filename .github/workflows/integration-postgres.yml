@@ -5,11 +5,11 @@
 #  The runtime's claim path is a single CTE using FOR UPDATE SKIP LOCKED, which SQLite
 #  cannot express, so the exactly-once guarantees (concurrent claim, multi-runner
 #  dispatch, unique-key races, lease expiry, fan-out atomicity) are exercised nowhere
-#  else. Without this workflow they are verified by CI zero times.
+#  else.
 #
 #  Two jobs run side by side, each with a server of its own:
-#    - postgres: every test in a file with the integration build tag
-#    - outages: the tests that stop the server or kill workers, and the load harness
+#    - postgres: the tests in the files with the integration build tag
+#    - outages: those of them that restart, stop or pause the server, and the load harness
 #
 #  Tests that need no PostgreSQL run in GoFortress, not here. The exception is a pull
 #  request from a fork: GoFortress runs no tests on one, so this workflow runs them all.
@@ -318,10 +318,9 @@ jobs:
       # --------------------------------------------------------------------
       # Compile the load harness.
       #
-      # loadtest/ is excluded from the default test matrix, which means it is also
-      # excluded from the linter and from `go build ./...`. Nothing else in CI would
-      # notice if it stopped compiling. This step buys that coverage back for the
-      # price of a vet pass — it runs no load and touches no database.
+      # loadtest/ is excluded from the default test matrix and from `go build ./...`.
+      # This step checks that all of it still compiles, for the price of a vet pass — it
+      # runs no load and touches no database.
       # --------------------------------------------------------------------
       - name: 🏗️ Vet the load harness
         run: go vet -tags=loadtest ./...
