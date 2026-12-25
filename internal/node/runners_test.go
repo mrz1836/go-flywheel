@@ -484,15 +484,16 @@ func TestNodeDrainTimeoutCoversAddedRunners(t *testing.T) {
 
 	var warned bool
 	for _, entry := range rec.Records() {
-		if entry["level"] != slog.LevelWarn.String() {
+		// On a slow machine the first runner may outlast the timeout too, with no job
+		// in flight, and is warned about as well.
+		if entry["level"] != slog.LevelWarn.String() || entry["name"] != "gate" {
 			continue
 		}
 		warned = true
-		assert.EqualValues(t, 1, entry["runner"], "the warning names the added runner")
-		assert.Equal(t, "gate", entry["name"])
+		assert.EqualValues(t, 1, entry["runner"])
 		assert.EqualValues(t, 1, entry["in_flight"])
 	}
-	assert.True(t, warned, "a drain that timed out logs a warning")
+	assert.True(t, warned, "a drain that timed out logs a warning that names the added runner")
 
 	// Past the drain budget Run tears the node down, which ends the held job's
 	// context; let it unwind before the database goes away.
