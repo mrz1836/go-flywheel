@@ -83,9 +83,11 @@ func hideLineText(line string, data []byte) string {
 // readsAsKey reports whether key, which the config does not take, is written as one in
 // data, the file: with a colon after it, and then a space or the end of the line. YAML
 // also takes a lone word in a map for a key, as in {command: sync, hunter2}, and that
-// may be a secret.
+// may be a secret. A !!binary key can hold bytes that are no text: no pattern can be
+// made of them, and they do not read as a key.
 func readsAsKey(key string, data []byte) bool {
-	return regexp.MustCompile(`(?m)(?:^|[\s,{"'])` + regexp.QuoteMeta(key) + `["']?[ \t]*:(?:\s|$)`).Match(data)
+	written, err := regexp.Compile(`(?m)(?:^|[\s,{"'])` + regexp.QuoteMeta(key) + `["']?[ \t]*:(?:\s|$)`)
+	return err == nil && written.Match(data)
 }
 
 // topLevelLine returns the line of a top-level key of the file, or 1 for a key that a
