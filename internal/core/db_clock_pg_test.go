@@ -184,6 +184,14 @@ func TestInsertStampsTheDatabasesTimePostgres(t *testing.T) {
 	}
 }
 
+// TestTickFiresInTheOrderDuePostgres is the twin of TestTickFiresInTheOrderDue. An
+// UPDATE moves a row, so without an order the rows come back in another one from tick
+// to tick.
+func TestTickFiresInTheOrderDuePostgres(t *testing.T) {
+	t.Parallel()
+	tickFiresInTheOrderDue(t, NewPostgresIsolatedDB(t))
+}
+
 // TestPeriodicTickUsesTheDatabasesClockPostgres ticks from a scheduler an hour
 // fast: nothing is due yet by the database's clock, so nothing is enqueued.
 func TestPeriodicTickUsesTheDatabasesClockPostgres(t *testing.T) {

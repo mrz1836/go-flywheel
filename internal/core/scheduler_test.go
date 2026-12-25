@@ -111,6 +111,37 @@ func TestSchedulerTickIdempotentOnRepeatTick(t *testing.T) {
 	assert.Equal(t, first, second, "a repeat tick at the same clock instant must be a no-op")
 }
 
+// TestTickFiresInTheOrderDue proves a tick fires the definitions that are due in the
+// order they were due, and by slug when several were due at once, whatever the order
+// of their rows.
+func TestTickFiresInTheOrderDue(t *testing.T) {
+	t.Parallel()
+	tickFiresInTheOrderDue(t, newDB(t))
+}
+
+func tickFiresInTheOrderDue(t *testing.T, db *testDB) {
+	t.Helper()
+	now := hotPathClock()
+	for _, due := range []struct {
+		slug string
+		ago  time.Duration
+	}{{"c", time.Second}, {"b", time.Second}, {"z", 3 * time.Second}, {"a", time.Second}, {"y", 2 * time.Second}} {
+		installPeriodic(t, db, due.slug, "k", now.Add(-due.ago), true)
+	}
+	var fired []string
+	s, err := NewScheduler(SchedulerConfig{DB: db, Driver: driverForTest(t, db), Client: NewClientWithOptions(db, ClientOpts{
+		InsertHook: func(_ context.Context, in InsertInfo) map[string]any {
+			fired = append(fired, in.PeriodicSlug)
+			return nil
+		},
+	})})
+	require.NoError(t, err)
+	n, err := s.Tick(fixedClockCtx(now))
+	require.NoError(t, err)
+	assert.Equal(t, 5, n)
+	assert.Equal(t, []string{"z", "y", "a", "b", "c"}, fired)
+}
+
 func TestSchedulerTickSkipsInactiveDefinitions(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
