@@ -6,10 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
-
-	"github.com/robfig/cron/v3"
 )
 
 // PeriodicSpec declares a periodic (cron or fixed-interval) job. It is the
@@ -122,13 +119,9 @@ func (s PeriodicSpec) validate() error {
 		return newValidationError("every", "must be at least 1 second")
 	}
 	if hasCron {
-		schedule, err := parseCron(s.Cron)
-		if err != nil {
-			return &cronSpecError{err: fmt.Errorf("flywheel: parse cron %q: %w", s.Cron, err)}
-		}
 		// Any date answers whether a date exists at all, so a fixed one does.
-		if _, err := nextCronMatch(schedule, s.Cron, time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
-			return &cronSpecError{err: fmt.Errorf("flywheel: %w", err)}
+		if _, err := nextFireAfter(s, time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
+			return &cronSpecError{err: err}
 		}
 	}
 	if len(s.ArgsTemplate) > 0 && !json.Valid(s.ArgsTemplate) {
@@ -154,34 +147,6 @@ func (e *cronSpecError) Error() string { return e.err.Error() }
 
 // Unwrap exposes ErrValidation and the parse error for errors.Is and errors.As.
 func (e *cronSpecError) Unwrap() []error { return []error{ErrValidation, e.err} }
-
-// nextFireAfter returns the first fire time strictly after now for spec.
-func nextFireAfter(spec PeriodicSpec, now time.Time) (time.Time, error) {
-	if spec.Every > 0 {
-		return now.Add(spec.Every), nil
-	}
-	schedule, err := parseCron(spec.Cron)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("flywheel: parse cron %q: %w", spec.Cron, err)
-	}
-	next, err := nextCronMatch(schedule, spec.Cron, now)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("flywheel: %w", err)
-	}
-	return next, nil
-}
-
-// nextCronMatch returns the first fire strictly after t of schedule, parsed from
-// expr, or an error when there is none within five years. The schedule reports
-// that as the zero time, which is before every other: stored as a next_run_at it
-// is always due, and a loop up to now never gets past it.
-func nextCronMatch(schedule cron.Schedule, expr string, t time.Time) (time.Time, error) {
-	next := schedule.Next(t)
-	if next.IsZero() {
-		return time.Time{}, fmt.Errorf("cron %q matches no time within five years", expr)
-	}
-	return next, nil
-}
 
 // UpsertPeriodic inserts or updates a periodic definition by slug. On insert it
 // seeds next_run_at to the next fire after now (so a fresh schedule does not fire
@@ -712,19 +677,6 @@ func periodicViewFromRow(r jobPeriodicRow) PeriodicView {
 	}
 	v.IntervalSeconds = deref(r.IntervalSeconds)
 	return v
-}
-
-// cronTimeZone returns the zone a cron expression names with a CRON_TZ= or TZ=
-// prefix — the text between the "=" and the first space, as the cron parser
-// reads it — and whether it has such a prefix at all.
-func cronTimeZone(expr string) (zone string, named bool) {
-	for _, prefix := range []string{"CRON_TZ=", "TZ="} {
-		if rest, ok := strings.CutPrefix(expr, prefix); ok {
-			zone, _, _ = strings.Cut(rest, " ")
-			return zone, true
-		}
-	}
-	return "", false
 }
 
 // MaxNextFires is the most fire times one NextPeriodicFires call lists.

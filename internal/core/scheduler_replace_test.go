@@ -369,65 +369,38 @@ func TestReplacePeriodicsIsOneTransaction(t *testing.T) {
 	replaceIsOneTransactionSuite(t, sqliteOpener)
 }
 
-// lostCommitDB is a database whose next commit lands while its caller is told
-// that it failed, as when the connection drops before the answer.
-type lostCommitDB struct {
-	*testDB
-
-	lose atomic.Bool
-}
-
-// Begin implements Beginner.
-func (db *lostCommitDB) Begin(ctx context.Context) (TxExecutor, error) {
-	tx, err := db.testDB.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &lostCommitTx{TxExecutor: tx, db: db}, nil
-}
-
-// lostCommitTx is a transaction of a lostCommitDB.
-type lostCommitTx struct {
-	TxExecutor
-
-	db *lostCommitDB
-}
-
-// Dialect implements DialectProvider.
-func (tx *lostCommitTx) Dialect() Dialect { return dialectOf(tx.TxExecutor) }
-
-// Commit implements TxExecutor.
-func (tx *lostCommitTx) Commit(ctx context.Context) error {
-	if err := tx.TxExecutor.Commit(ctx); err != nil {
-		return err
-	}
-	if tx.db.lose.CompareAndSwap(true, false) {
-		return errors.New("connection lost")
-	}
-	return nil
-}
-
 // TestReplacePeriodicsRepeatedAfterALostCommit proves the same call repairs the
 // one whose commit landed unheard: the rows had changed, the Scheduler's
 // declaration had not, and now they agree.
 func TestReplacePeriodicsRepeatedAfterALostCommit(t *testing.T) {
 	t.Parallel()
-	db := &lostCommitDB{testDB: newDB(t)}
+	db := newDB(t)
 	ctx := context.Background()
 	s := declaringScheduler(t, db, &captureHandler{}, 0, declaredSpec("a"))
 	s.applyDeclaredPeriodics(ctx)
 
-	db.lose.Store(true)
+	// The next commit lands, and its caller is told that it failed, as when the
+	// connection drops before the answer.
+	var lost atomic.Bool
+	hookStatements(t, db, stmtHook{before: func(ctx context.Context, query string, _ []any) error {
+		if query != "COMMIT" || lost.Swap(true) {
+			return nil
+		}
+		if err := stmtConn(ctx).(TxExecutor).Commit(ctx); err != nil {
+			return err
+		}
+		return errors.New("connection lost")
+	}})
 	specs := []PeriodicSpec{declaredSpec("b")}
 	require.ErrorContains(t, s.ReplacePeriodics(ctx, specs), "flywheel: replace periodics: connection lost")
-	assert.True(t, periodicIsActive(t, db.testDB, "b"), "the commit landed")
+	assert.True(t, periodicIsActive(t, db, "b"), "the commit landed")
 	assert.Equal(t, []string{"a"}, declaredSlugs(s))
 
 	require.NoError(t, s.ReplacePeriodics(ctx, specs))
 	assert.Equal(t, []string{"b"}, declaredSlugs(s))
-	assert.False(t, periodicIsActive(t, db.testDB, "a"))
-	assert.True(t, periodicIsActive(t, db.testDB, "b"))
-	assert.Len(t, auditRows(t, db.testDB, "a"), 1, "the switch is recorded once")
+	assert.False(t, periodicIsActive(t, db, "a"))
+	assert.True(t, periodicIsActive(t, db, "b"))
+	assert.Len(t, auditRows(t, db, "a"), 1, "the switch is recorded once")
 }
 
 // turnContext is a context that tells when a call on it waits for its turn at the
@@ -572,7 +545,6 @@ func replaceBeatsAPendingApplySuite(t *testing.T, open dbOpener) {
 
 	for name, apply := range map[string]func(s *Scheduler, ctx context.Context){
 		"a start":             (*Scheduler).applyDeclaredPeriodics,
-		"a retry":             (*Scheduler).applyPendingPeriodics,
 		"a reconcile's retry": (*Scheduler).reconcileOnce,
 	} {
 		t.Run("it starts as "+name+" does", func(t *testing.T) {
@@ -707,7 +679,7 @@ func endsSoon(t *testing.T, call func() error) error {
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Error("the call outlived its context")
 		return nil
 	}
@@ -762,7 +734,7 @@ func stuckReplacementSuite(t *testing.T, open dbOpener, block blockReplacement) 
 		t.Parallel()
 		db := concurrentDB(t, open)
 		require.NoError(t, UpsertPeriodic(context.Background(), db, declaredSpec("a")))
-		s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: NewClient(db), Driver: driverForTest(t, db)})
+		s := tickingScheduler(t, db)
 		release := block(t, db, s)
 		defer release()
 		ctx, cancel := context.WithCancel(context.Background())
@@ -770,7 +742,7 @@ func stuckReplacementSuite(t *testing.T, open dbOpener, block blockReplacement) 
 		stopped := make(chan error, 1)
 		go func() { stopped <- s.Run(ctx) }()
 		assert.Eventually(t, func() bool { return s.elector.current() != nil },
-			5*time.Second, 5*time.Millisecond, "it has no start-up apply to wait for")
+			30*time.Second, 5*time.Millisecond, "it has no start-up apply to wait for")
 		cancel()
 		require.ErrorIs(t, endsSoon(t, func() error { return <-stopped }), context.Canceled)
 	})

@@ -160,10 +160,10 @@ type jobPeriodicRow struct {
 	// PausedAt is when an operator paused the definition with PausePeriodic, and
 	// nil while it is not paused. A definition fires only when it is active and
 	// not paused. PausePeriodic and ResumePeriodic alone write it and the three
-	// columns after it: UpsertPeriodic, the Scheduler's start-up apply, and its
-	// reconcile never do, so a pause holds through every restart that re-declares
-	// the definition. Nullable, so a row an older binary inserts is valid and not
-	// paused.
+	// columns after it: UpsertPeriodic, ReplacePeriodics, the Scheduler's start-up
+	// apply, and its reconcile never do, so a pause holds through every restart
+	// that re-declares the definition. Nullable, so a row an older binary inserts
+	// is valid and not paused.
 	PausedAt *time.Time
 	// PausedByType, PausedByID, and PausedReason are the type, id, and reason of
 	// the actor who paused the definition, while it is paused; empty otherwise.

@@ -210,19 +210,34 @@ func TestUpsertPeriodicRejectsAnArgsTemplateThatIsNotJSON(t *testing.T) {
 // writing a next fire that is always due.
 func TestPeriodicRejectsACronThatNeverFires(t *testing.T) {
 	t.Parallel()
+	for _, expr := range neverFires {
+		t.Run(expr, func(t *testing.T) {
+			t.Parallel()
+			periodicRejectsNeverFires(t, expr)
+		})
+	}
+}
+
+// periodicRejectsNeverFires is TestPeriodicRejectsACronThatNeverFires for expr.
+func periodicRejectsNeverFires(t *testing.T, expr string) {
+	t.Helper()
 	db := newDB(t)
-	ctx := fixedClockCtx(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
-	spec := PeriodicSpec{Slug: "s", Kind: "k", Cron: neverFires, Active: true}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ctx := fixedClockCtx(now)
+	spec := PeriodicSpec{Slug: "s", Kind: "k", Cron: expr, Active: true}
+	reason := `cron "` + expr + `" matches no time within five years`
 
 	require.ErrorIs(t, spec.validate(), ErrValidation)
+	_, err := nextFireAfter(spec, now)
+	require.EqualError(t, err, "flywheel: "+reason)
 	require.ErrorIs(t, UpsertPeriodic(ctx, db, spec), ErrValidation, "a new schedule")
 
 	valid := spec
 	valid.Cron = "0 0 29 2 *"
 	require.NoError(t, UpsertPeriodic(ctx, db, valid), "a leap day is a time")
-	err := UpsertPeriodic(ctx, db, spec)
+	err = UpsertPeriodic(ctx, db, spec)
 	require.ErrorIs(t, err, ErrValidation, "an existing schedule")
-	require.EqualError(t, err, `flywheel: cron "0 0 30 2 *" matches no time within five years`)
+	require.EqualError(t, err, "flywheel: "+reason)
 	views, err := ListPeriodics(ctx, db)
 	require.NoError(t, err)
 	require.Len(t, views, 1)
@@ -230,10 +245,10 @@ func TestPeriodicRejectsACronThatNeverFires(t *testing.T) {
 	assert.True(t, views[0].NextRunAt.Equal(time.Date(2028, 2, 29, 0, 0, 0, 0, time.UTC)), views[0].NextRunAt)
 
 	require.NoError(t, PausePeriodic(ctx, db, "s"))
-	mustExec(t, db, `UPDATE job_periodics SET cron_expr = $1, next_run_at = $2`, neverFires, time.Time{})
-	require.ErrorContains(t, ResumePeriodic(ctx, db, "s"), neverFires)
+	mustExec(t, db, `UPDATE job_periodics SET cron_expr = $1, next_run_at = $2`, expr, time.Time{})
+	require.EqualError(t, ResumePeriodic(ctx, db, "s"), `flywheel: resume periodic "s": `+reason)
 	_, err = SkipMissedFires(ctx, db, "s")
-	require.ErrorContains(t, err, neverFires)
+	require.EqualError(t, err, `flywheel: skip missed fires "s": `+reason)
 }
 
 // TestPeriodicSpecCronErrorKeepsItsText proves wrapping ErrValidation did not
@@ -323,16 +338,9 @@ func TestUpsertPeriodicInsertsARowRemovedMidUpsert(t *testing.T) {
 		ctx := context.Background()
 		spec := PeriodicSpec{Slug: "p", Kind: "test.mine", Every: time.Minute, Active: true}
 		require.NoError(t, UpsertPeriodic(ctx, db, spec))
-		var fired atomic.Bool
-		upserting := db.session()
-		hookStatements(t, upserting, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-			if !strings.HasPrefix(normalizeSQL(query), periodicUpdatePrefix) || fired.Swap(true) {
-				return nil
-			}
-			return DeletePeriodic(ctx, db, "p")
-		}})
-		require.NoError(t, UpsertPeriodic(ctx, upserting, spec))
-		require.True(t, fired.Load())
+		require.NoError(t, changeBefore(periodicUpdatePrefix)(t, db,
+			func(ex Executor) error { return UpsertPeriodic(ctx, ex, spec) },
+			func(ex Executor) error { return DeletePeriodic(ctx, ex, "p") }))
 		assert.Equal(t, "test.mine", mustPeriodic(t, db, "p").Kind)
 	})
 
