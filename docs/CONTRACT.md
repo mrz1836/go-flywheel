@@ -275,9 +275,9 @@ The guarantees, and what each rests on:
   unexpired. A pass that finds otherwise writes nothing and ends the leader's term at once. On PostgreSQL
   the check holds the row `FOR KEY SHARE` until the transaction ends, so a takeover waits for a pass in
   flight, and limits the transaction's idle time to one lease, so a leader frozen inside one has its
-  session ended by the server rather than blocking the takeover until it wakes. On SQLite, a transaction
-  begun with `_txlock=immediate` holds the file's write lock, so a takeover waits for it; a leader frozen
-  inside one holds that lock until it wakes.
+  session ended by the server rather than blocking the takeover until it wakes. On SQLite, the transaction
+  holds the file's write lock from its start, so a takeover waits for it; a leader frozen inside one holds
+  that lock until it wakes.
 - **What stays unfenced is idempotent.** Writes outside a transaction carry no fence: a fire's job insert
   collides on its bucket's unique key, and, with `OverlapSkip`, on the schedule's active key while a fire is
   live, so a deposed leader's fire can't make a second; a fire's cursor-only advance writes what a duplicate
@@ -312,11 +312,11 @@ The window above has one case the runtime can close outright: a worker whose eff
 database go-flywheel's tables live in, such as a state change, a ledger row or an aggregate. A worker that
 commits that write and then returns leaves the Runner to record the outcome in a second transaction, and a
 crash between the two commits makes the write again on the next attempt. `CompleteTx` puts both in one
-transaction, yours:
+transaction, yours. Begin it with the executor the runner has, which works the same on PostgreSQL and on SQLite:
 
 <!-- snippet:complete-tx -->
 ```go
-tx, err := pool.Begin(ctx)
+tx, err := db.(flywheel.Beginner).Begin(ctx) // db is flywheel.WrapSQL(sqlDB), or pgxexec.Wrap(pool)
 if err != nil {
     return flywheel.Result{}, err
 }
@@ -325,11 +325,15 @@ if _, err := tx.Exec(ctx, `UPDATE accounts SET balance = balance + $1 WHERE id =
     job.Args.Amount, job.Args.Account); err != nil {
     return flywheel.Result{}, err
 }
-if err := flywheel.CompleteTx(ctx, pgxexec.Wrap(tx), job, flywheel.Result{}); err != nil {
+if err := flywheel.CompleteTx(ctx, tx, job, flywheel.Result{}); err != nil {
     return flywheel.Result{}, err // ErrClaimLost: another attempt owns the job now
 }
 return flywheel.Result{}, tx.Commit(ctx)
 ```
+
+A pgx transaction of your own goes in as `pgxexec.Wrap(tx)`, and a `*sql.Tx` as `flywheel.WrapSQL(tx)`
+([Cookbook](COOKBOOK.md#5b-commit-a-database-write-and-the-jobs-completion-together--completetx)). On SQLite a `*sql.Tx`
+takes no turn among the writers ([Writers on SQLite](DATABASE.md#writers-on-sqlite)).
 
 **The guarantee.** `CompleteTx` writes on your transaction what the Runner's finalize writes for a success,
 through the same code: the job's state advance, `Result.FollowUps` and a `Barrier`, the barrier check of the
@@ -411,6 +415,7 @@ differently from PostgreSQL.
 |---|---|---|
 | Writers | side by side: a transaction locks the rows it writes, and a claim skips those (`SKIP LOCKED`) | one at a time: a claim, a renewal, a finalize and each write of yours take turns at the file. The jobs run side by side all the same, as many as `RunnerConfig.Concurrency` says |
 | Wake-ups from another process (`WakeupsOpts.Listen`, `WakeupsOpts.Notify`) | through `LISTEN`/`NOTIFY` | not available: a hub wakes the runners of its own process, and others poll |
+| A power loss, or a crash of the operating system | keeps every commit, unless you turn `synchronous_commit` off | with `synchronous=NORMAL` it can undo the last commits, so that a job runs again or an enqueue is gone; `FULL` keeps them. A crash of the process undoes none |
 | Whose clock stamps and compares times | the database's `now()` | the process's clock: SQLite runs on one host |
 | `JobQuery.ArgsContains`, `JobQuery.MetadataContains` | match with `@>` | refused: `QueryJobs` and `CountJobs` return `ErrUnsupportedDialect` (after the same field checks, so a bad filter is a `*ValidationError` on both) |
 | `JobQuery.ErrorContains` | matches the latest attempt's error message with `ILIKE`, inside a created window of at most `MaxContainmentWindow` | refused the same way: `ErrUnsupportedDialect`, after the window checks |

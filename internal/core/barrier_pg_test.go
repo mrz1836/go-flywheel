@@ -8,5 +8,5 @@ import "testing"
 // PostgreSQL.
 func TestBarrierFiresExactlyOnceUnderConcurrentChaosPostgres(t *testing.T) {
 	t.Parallel()
-	barrierChaosSuite(t, NewPostgresIsolatedDB(t), 50)
+	barrierChaosSuite(t, 50, NewPostgresIsolatedDB(t))
 }

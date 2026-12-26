@@ -66,10 +66,12 @@ import (
 // From its state advance until the commit, tx holds the job's row lock on
 // PostgreSQL, and the write lock on SQLite, so the attempt's lease renewal
 // waits for the commit, and one that waits past its deadline logs a failed
-// renewal and retries; that is why CompleteTx comes last. With a
-// single-connection SQLite pool, claims and renewals wait for the worker's
-// transaction. A *sql.Tx on SQLite needs WrapSQL's WithDialect(DialectSQLite),
-// since WrapSQL detects the dialect only from a *sql.DB.
+// renewal and retries; that is why CompleteTx comes last. On SQLite every other
+// write to the file waits for the commit too: the claims, and the renewals and
+// finalizes of the other jobs. Begin tx there with the Runner's own executor (a
+// Beginner), so that it takes its turn among them. A *sql.Tx takes none, and needs
+// WrapSQL's WithDialect(DialectSQLite), since WrapSQL detects the dialect only from
+// a *sql.DB.
 //
 // On PostgreSQL the job's finish, and the run's, is the start of CompleteTx's
 // own statement, statement_timestamp(), rather than the start of tx, which may

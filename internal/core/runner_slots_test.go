@@ -17,13 +17,21 @@ import (
 // its claims, renewals and finalizes take turns at the file, and only the workers run
 // side by side. The suites run on PostgreSQL too, from the package's _pg_test.go files.
 
-// meeting returns a worker whose jobs each wait until n of them run at once.
-func meeting(n int32) func(context.Context, *Job[busyArgs]) (Result, error) {
-	var in atomic.Int32
+// meeting returns a worker whose first n jobs each wait until all of them run at once,
+// and a little longer, in which a job too many would start too; and the most jobs of it
+// that have run at once.
+func meeting(n int32) (work func(context.Context, *Job[busyArgs]) (Result, error), peak *atomic.Int32) {
+	var in, running atomic.Int32
+	peak = &atomic.Int32{}
 	all := make(chan struct{})
 	return func(ctx context.Context, _ *Job[busyArgs]) (Result, error) {
+		now := running.Add(1)
+		defer running.Add(-1)
+		for most := peak.Load(); now > most && !peak.CompareAndSwap(most, now); {
+			most = peak.Load()
+		}
 		if in.Add(1) == n {
-			close(all)
+			time.AfterFunc(50*time.Millisecond, func() { close(all) })
 		}
 		select {
 		case <-all:
@@ -31,7 +39,7 @@ func meeting(n int32) func(context.Context, *Job[busyArgs]) (Result, error) {
 		case <-ctx.Done():
 			return Result{}, ctx.Err()
 		}
-	}
+	}, peak
 }
 
 // insertBusy enqueues n busyArgs jobs on db.
@@ -56,7 +64,7 @@ func requireEachRanOnce(t *testing.T, db Executor, n int) {
 }
 
 // TestRunnerSQLiteRunsJobsSideBySide proves a Runner on SQLite runs as many jobs
-// at once as its Concurrency says, however it came by its driver, whatever it
+// at once as its Concurrency says, and never more, however it came by its driver, whatever it
 // claims at a time, and on whatever it was given to reach the database.
 func TestRunnerSQLiteRunsJobsSideBySide(t *testing.T) {
 	t.Parallel()
@@ -108,12 +116,14 @@ func TestRunnerSQLiteRunsJobsSideBySide(t *testing.T) {
 			const jobs = 10 * slots
 			insertBusy(t, cfg.DB, jobs)
 			reg := NewRegistry()
-			RegisterFunc(reg, meeting(slots))
+			work, peak := meeting(slots)
+			RegisterFunc(reg, work)
 			cfg.Registry, cfg.Queues, cfg.Concurrency = reg, []string{defaultQueue}, slots
 			cfg.PollInterval, cfg.HeartbeatInterval = 2*time.Millisecond, 5*time.Millisecond
 			r, err := NewRunner(cfg)
 			require.NoError(t, err)
 			require.NoError(t, drain(t, r))
+			assert.EqualValues(t, slots, peak.Load(), "the most that ran at once")
 			requireEachRanOnce(t, cfg.DB, jobs)
 		})
 	}

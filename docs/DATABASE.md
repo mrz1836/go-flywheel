@@ -175,7 +175,8 @@ says:
   long the busy timeout is.
 - **Writers take turns,** in the order they come. A transaction has its turn until it ends, an `Exec` until it
   returns, and a `Query` or `QueryRow` that begins with `INSERT`, `UPDATE`, `DELETE` or `REPLACE` until its rows are
-  closed or its row is scanned. Every `WrapSQL` over one `*sql.DB` shares the turns.
+  closed or its row is scanned. Every `WrapSQL` over one `*sql.DB` shares the turns. **Send your own writes through the
+  executor too,** a worker's above all: one sent on the `*sql.DB` itself takes no turn.
 - **A write gives up on a transaction that stays open.** It waits as long as the writers before it keep finishing.
   When one of them keeps a transaction, or the rows of a write, open for five seconds while it waits, it fails with
   `database is locked (5) (SQLITE_BUSY)` and says what it waited for. It fails the same way when no connection of the
@@ -184,6 +185,7 @@ says:
   timeout runs out, or for a connection until its five seconds do, and fail. The writers that were in line all that time
   waited as long for the same thing. One such wait may be bad luck, and they stay in line. With the second in a row they
   fail too, so a write hears of a file that nobody releases within three busy timeouts, however many wait before it.
+  [The runbook](RUNBOOK.md#symptom-database-is-locked) says what each of these errors means, and what to do.
 - **Any other read takes no turn.** It runs beside an open transaction, and sees what was committed before it. It
   needs a connection all the same, and waits for one until its context ends.
 
@@ -231,9 +233,11 @@ How a transaction ends:
   statement doesn't say that the transaction is gone, and any statement after it commits on its own. So roll back after
   any error here too. `Commit` or `Rollback` then returns an error that says `no transaction is active`.
 
-**What has no part in the turns:** another process, another `*sql.DB` on the same file, a transaction begun with
-`sqlDB.BeginTx`, your ORM's included, and a write that begins with `WITH`. The file's own lock keeps them apart, and
-each waits for it up to its connection's busy timeout.
+**What has no part in the turns:** another process, another `*sql.DB` on the same file, a write sent on the `*sql.DB`
+itself, with `sqlDB.ExecContext` or in a transaction from `sqlDB.BeginTx`, your ORM's included, and a write that begins
+with `WITH`. The file's own lock keeps them apart, and each waits for it up to its connection's busy timeout. That lock
+has no queue: a connection that finds it taken sleeps and tries again. So the more writers go around the turns, the
+longer each waits, and the slower all of them get, the runtime's included.
 
 - **Over a `*sql.Conn`,** all of this holds for the writers of that one executor: they take turns of their own, so a
   write from one goroutine never lands in a transaction another has open there. The same goes for a single goroutine.
@@ -285,7 +289,8 @@ if _, err := flywheel.Insert(ctx, client, SendEmail{To: "a@example.com"},
 return tx.Commit(ctx) // the job exists if and only if this commits
 ```
 
-`database/sql`:
+`database/sql`, for a transaction your code or your ORM already has. On SQLite, begin one with the executor where you
+can ([Writers on SQLite](#writers-on-sqlite)):
 
 <!-- snippet:sql-tx -->
 ```go

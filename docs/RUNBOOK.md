@@ -86,14 +86,15 @@ lever is capacity:
 
 - Raise `Concurrency` (the worker-pool size) on the existing runners, up to what the connection pool
   supports — a runner needs roughly one connection per concurrent worker plus its claim.
-- Add runners, or add processes. A runner per queue is the deployment the claim index is built for; see
-  the multi-queue note below.
+- On PostgreSQL, add runners, or add processes. A runner per queue is the deployment the claim index is built for;
+  see the multi-queue note below. On SQLite, raise `Concurrency` instead: each runner's polls take a turn at the file,
+  so another runner adds load where a slot adds none.
 
 **Rising claim p99 (`flywheel_claim_duration_seconds`) with lag flat → contention.** The runners are
 keeping up, but each claim is getting slower — executors are contending for the same rows, or the
 database is loaded. Adding workers here makes it *worse*. The lever is to reduce contention:
 
-- Split one runner over many queues into one runner per queue. A claim that names more than one queue
+- On PostgreSQL, split one runner over many queues into one runner per queue. A claim that names more than one queue
   cannot use an ordered index scan: it scans and sorts every ready job in its queues, about half a second at a
   million, while a single-queue claim is an index probe of a fraction of a millisecond at any depth
   ([BENCHMARKS](BENCHMARKS.md#claims-across-many-queues-and-behind-a-future-dated-backlog)). `flywheel serve`
@@ -101,6 +102,8 @@ database is loaded. Adding workers here makes it *worse*. The lever is to reduce
   (`flywheel doctor` prints the layout). A cap that has to hold across
   the split runners is a shared `DBLimiter` under one `Resource`, not `SetQueueConcurrency`, which caps each
   runner.
+- On SQLite, a claim that gets slower waits for its turn to write. Look for the transaction that stays open
+  ([`database is locked`](#symptom-database-is-locked)).
 - Check `flywheel_sweep_duration_seconds` and any other database load in the same window — a rising
   claim p99 that tracks a rising sweep p99 is the database, not the queue.
 
@@ -254,7 +257,7 @@ grace off: a lease is reclaimed as soon as a sweep finds it expired.
 | `jobs: lease renewal failed` | One renewal could not reach the database. It is retried within seconds. |
 | `jobs: lease claim lost; this attempt's result will be discarded` | A renewal reached the database and the job had already been reclaimed or claimed elsewhere. The worker runs on unless `RunnerConfig.CancelOnLostClaim` is set. An attempt whose worker has returned never logs it: a claim lost that late is reported by the finalize, as superseded, or not at all when that finalize is given up, whose error alone is logged. Nor does a job the worker completed in its own transaction (`CompleteTx`). |
 | `jobs: claim lost before the job started; not running it` | The job was purged, cancelled, or reclaimed by the sweep between its claim and its start. No worker ran, and no run is recorded. After a purge or a cancel there is nothing to do. For a job that was reclaimed, something held the runner up for longer than the lease and the grace: on SQLite, look for a file that stays busy. |
-| `jobs: database is busy; trying the write again` | SQLite only. An attempt's `write` (`run stub`, `finalize` or `completion check`) found the file locked for longer than its connection waits. It is tried again, for up to one lease when the work is done, and the worker doesn't run again. Once in a while, a backup or a long write of another program explains it. Often, look for a transaction that stays open: in the program that shares the file, or in a worker that writes through one and is slow to commit. |
+| `jobs: database is busy; trying the write again` | SQLite only. An attempt's `write` (`run stub`, `finalize` or `completion check`) found the file locked for longer than its connection waits. It is tried again, for up to one lease when the work is done, and the worker doesn't run again. Once in a while, a backup or a long write of another program explains it. Often, look for a transaction that stays open: in the program that shares the file, or in a worker that writes through one and is slow to commit. See [`database is locked`](#symptom-database-is-locked). |
 | `jobs: lease sweep failed`, `jobs: poll failed` | The scheduler or a runner could not reach the database. Both retry on their own. |
 
 **What to check after recovery.**
@@ -1411,8 +1414,19 @@ release**, which would also misread the rewritten times. [Time](DATABASE.md#time
 
 A SQLite file takes one write at a time, and this error, `SQLITE_BUSY`, is a write that could not have it. A call in your
 own code returns it, and nothing was written: roll back your transaction, if it was in one, and try again. The runtime
-tries its own writes again. A finished job's result is kept for about a lease meanwhile
-(`jobs: database is busy; trying the write again`), and the job only runs a second time when the file stays busy for longer.
+tries its own writes again. A finished job's result is kept for about a lease meanwhile, and the job only runs a second
+time when the file stays busy for longer. A file that is held shows in the log as:
+
+- `jobs: database is busy; trying the write again`: a job's start or its result waits;
+- `jobs: poll failed`: a claim;
+- `jobs: lease renewal failed`: a heartbeat;
+- `jobs: lease sweep failed`: the sweep;
+- `jobs: scheduler leader stood down at its deadline`: the scheduler could not renew its own lease, and goes on once it can.
+
+**With `github.com/mattn/go-sqlite3`** a finished job is less safe. The runtime can't recognize that driver's own error, so
+it tries each job's result once, and leaves a job whose result was refused to the sweep, which runs it again. Give the
+file a longer busy timeout there (`_busy_timeout`). The driver's text is `database is locked` in every case, without the
+numbers below.
 
 The text says what the write waited for:
 
@@ -1420,14 +1434,15 @@ The text says what the write waited for:
 |---|---|---|
 | `… waited 5s for another write transaction of this process to end` | This process kept a transaction, or the rows of an `INSERT … RETURNING` or another write, open for five seconds. Often the write waits for its own caller: it was sent on the pool from inside a transaction. | Run every statement on the transaction while it is open, the runtime's calls too ([Writers on SQLite](DATABASE.md#writers-on-sqlite)). Do slow work before you begin, and commit as soon as you have written. |
 | `… waited 5s for a free connection of the pool` | Every connection of a capped pool was in use. | Raise `SetMaxOpenConns`, or leave a file's pool uncapped. Close the rows of each query. |
-| `database is locked (5) (SQLITE_BUSY)`, also with `… for the file, as the write before it in this process did` | Something else held the file for longer than the busy timeout: another process, another `*sql.DB` on the file, or a transaction begun with `BeginTx`. | Find it: `lsof /path/to/app.db` lists the processes that have the file open. A backup tool, a shell left in a transaction and a long import are the usual ones. |
+| `database is locked (5) (SQLITE_BUSY)`, also with `… for the file, as the write before it in this process did` | Something else held the file for longer than the busy timeout: another process, another `*sql.DB` on the file, a transaction begun with `BeginTx`, or, for a write sent on the `*sql.DB` itself, any transaction of this process. | Send this process's writes through the executor `WrapSQL` returned, where they take turns. For another process, find it: `lsof /path/to/app.db` lists the processes that have the file open. A backup tool, a shell left in a transaction and a long import are the usual ones. |
 | `database is locked (517)` | A transaction of yours, begun with `BeginTx`, read first, and another writer got in before its own first write. It comes at once, whatever the busy timeout is. | Put `_txlock=immediate` in the DSN, or begin with the executor's `Begin`, which takes the write lock at once. |
-| `database is locked`, as the first processes start on a new file | Two connections switched the file to WAL at the same moment. | Create the file from one process, with `Migrate`, before you start the others. |
+| `database is locked`, `table job_schema_migrations already exists` or `duplicate column name: …`, as several processes start on a new file or after an upgrade | They switched the file to WAL, or migrated it, at the same moment, and nothing makes them take turns at that. | Run `Migrate` again: it finds the work done. Or run it from one process before you start the others. |
 
 **When it comes often,** look for the transaction that stays open too long. While it does, no job on the file is claimed,
-renewed or recorded, and `flywheel_finalize_duration_seconds` rises. When it outlasts the lease and the reclaim grace, the
-sweep can take jobs that are still running. When no single transaction is to blame, the file has more writes than it can
-take: make each job write less, or move to PostgreSQL.
+renewed or recorded, and `flywheel_finalize_duration_seconds` rises. When it goes on for about as long as the lease and
+the reclaim grace, the sweep can take jobs that are still running. When no single transaction is to blame, send this
+process's writes through the executor. If they are, the file has more writes than it can take: make each job write less,
+or move to PostgreSQL.
 
 <br>
 
@@ -1749,12 +1764,13 @@ file:/path/to/app.db?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL&_f
 |---|---|
 | `journal_mode(WAL)` | Reads and writes don't block each other. **Required for a file.** An in-memory database cannot use WAL and is exempt from this one requirement. |
 | `busy_timeout(5000)` | A write waits for another process to let go of the file, instead of failing at once with `SQLITE_BUSY`. **Required.** |
-| `synchronous(NORMAL)` | A committed outcome survives a crash. `OFF` risks losing committed job state on power loss and is **rejected**; `NORMAL` or `FULL` are safe. |
+| `synchronous(NORMAL)` | How a commit reaches the disk. With `NORMAL`, a power loss or a crash of the operating system can undo the last commits: the file stays sound, but a job may run again, or an enqueue be gone. `FULL` keeps every commit, for one more sync of the disk each. A crash of your process loses nothing with either. `OFF` can leave the file corrupt after a power loss and is **rejected**. |
 | `foreign_keys(1)` | A host foreign key onto `job_runs` is unenforced without it. The runtime declares none, so this is **warned about, not required** — set it if your schema has such an FK. |
 | `_txlock=immediate` | For **your own** transactions: one begun with `BeginTx` that reads before it writes, one you pass to `CompleteTx` among them, can fail with `database is locked (517)` without it. The runtime's take the write lock as they begin, whatever the DSN says. Nothing checks this one. |
 
-**The pool.** Leave it uncapped for a file. The writers of one process take turns, in the order they come, so more
-connections don't make them fight over the file, and a slow read holds up no write
+**The pool.** Leave it uncapped for a file. The writes a process sends through `WrapSQL` take turns, in the order they
+come, so more connections don't make them fight over the file, and a slow read holds up no write. Send your own writes
+through it too: those on the `*sql.DB` itself take no turn, and slow the others down
 ([Writers on SQLite](DATABASE.md#writers-on-sqlite)). If you do cap it, a read inside your own open transaction still
 needs a connection of its own, unless it is sent on that transaction.
 

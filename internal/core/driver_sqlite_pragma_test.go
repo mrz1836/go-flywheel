@@ -57,8 +57,8 @@ func TestSQLitePragmaCheckRejectsZeroBusyTimeout(t *testing.T) {
 	assert.Contains(t, err.Error(), "_busy_timeout=5000")
 }
 
-// TestSQLitePragmaCheckRejectsSynchronousOff proves synchronous=OFF is refused: a
-// durable job runtime must not risk losing a committed outcome on power loss.
+// TestSQLitePragmaCheckRejectsSynchronousOff proves synchronous=OFF is refused: with it
+// a power loss can corrupt the file.
 func TestSQLitePragmaCheckRejectsSynchronousOff(t *testing.T) {
 	db := openSQLiteRaw(t, fileDSN(t,
 		"_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(OFF)"), 0)

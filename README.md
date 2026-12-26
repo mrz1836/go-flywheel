@@ -105,7 +105,7 @@ func main() {
 	conn, err := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)"+
 		"&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate")
 	check(err)
-	db := flywheel.WrapSQL(conn)
+	db := flywheel.WrapSQL(conn) // use it for your own writes too
 	check(flywheel.Migrate(ctx, db)) // create flywheel's tables
 
 	// Enqueue a job.
@@ -205,6 +205,8 @@ if _, err = flywheel.Insert(ctx, client, SendReceipt{Order: 1042}, opts); err !=
 }
 return tx.Commit(ctx)
 ```
+
+On SQLite, begin the transaction on `db` ([Writers on SQLite](docs/DATABASE.md#writers-on-sqlite)).
 
 </details>
 

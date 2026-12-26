@@ -41,7 +41,8 @@ func (w EnrichWorker) Work(ctx context.Context, job *flywheel.Job[EnrichArgs]) (
     // A side-effect row correlated to the attempt that produced it. RunID is safe
     // to reference: the run row is committed before your worker body starts. A
     // retry has a RunID of its own; key an external call on job.EffectKey instead.
-    if _, err := w.db.ExecContext(ctx,
+    // w.db is the executor the runner has.
+    if _, err := w.db.Exec(ctx,
         `INSERT INTO source_fetches (id, provider, job_run_id) VALUES ($1, $2, $3)`,
         fetch.ID, fetch.Provider, job.RunID, // job_run_id: FK → job_runs.id
     ); err != nil {

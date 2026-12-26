@@ -64,6 +64,55 @@ func TestCookbookTransactionSnippetRuns(t *testing.T) {
 	require.Len(t, jobs, 1)
 }
 
+// PayInvoice is the job of the cookbook's worker that completes its job with a write.
+type PayInvoice struct {
+	InvoiceID string `json:"invoice_id"`
+}
+
+// Kind names the job.
+func (PayInvoice) Kind() string { return "pay_invoice" }
+
+// invoiceWorker is that worker. db is the executor its Runner has.
+type invoiceWorker struct{ db flywheel.Executor }
+
+func (invoiceWorker) Kind() string { return "pay_invoice" }
+
+func (w invoiceWorker) Work(ctx context.Context, job *flywheel.Job[PayInvoice]) (flywheel.Result, error) {
+	// snippet:complete-tx
+	tx, err := w.db.(flywheel.Beginner).Begin(ctx) // w.db is flywheel.WrapSQL(sqlDB), or pgxexec.Wrap(pool)
+	if err != nil {
+		return flywheel.Result{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // does nothing once committed
+	if _, err = tx.Exec(ctx, `UPDATE invoices SET status = 'paid' WHERE id = $1`, job.Args.InvoiceID); err != nil {
+		return flywheel.Result{}, err
+	}
+	// Last, just before the commit: from here on the transaction holds the job's row.
+	if err = flywheel.CompleteTx(ctx, tx, job, flywheel.Result{}); err != nil {
+		return flywheel.Result{}, err // ErrClaimLost: roll back, another attempt owns the job
+	}
+	return flywheel.Result{}, tx.Commit(ctx)
+	// end snippet
+}
+
+// TestCookbookCompleteTxSnippetRuns runs the worker on SQLite: the invoice is paid, and
+// the job has succeeded.
+func TestCookbookCompleteTxSnippetRuns(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	_, err := db.Exec(t.Context(), `CREATE TABLE invoices (id TEXT PRIMARY KEY, status TEXT NOT NULL)`)
+	require.NoError(t, err)
+	_, err = db.Exec(t.Context(), `INSERT INTO invoices (id, status) VALUES ('i-1', 'open')`)
+	require.NoError(t, err)
+	registry := flywheel.NewRegistry()
+	flywheel.Register(registry, invoiceWorker{db: db})
+	env := flywheeltest.New(t, flywheeltest.Config{Runner: flywheel.RunnerConfig{DB: db, Registry: registry, Queues: []string{"default"}}})
+	flywheeltest.Work(env, PayInvoice{InvoiceID: "i-1"}, flywheel.InsertOpts{}).Require(t, flywheel.StateSucceeded)
+	var status string
+	require.NoError(t, db.QueryRow(t.Context(), `SELECT status FROM invoices WHERE id = 'i-1'`).Scan(&status))
+	require.Equal(t, "paid", status)
+}
+
 // TestCookbookWaitAndRerunSnippetsRun waits for a finished job, reads its output,
 // and then runs it again.
 func TestCookbookWaitAndRerunSnippetsRun(t *testing.T) {

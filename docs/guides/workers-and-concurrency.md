@@ -159,10 +159,14 @@ It depends on what a job spends its time on:
   renewals and finalizes, and what your workers write to the same file, go one after another. The runner's own are short,
   and one claim fills every free slot, so even quick jobs gain from a few slots. Leave the connection pool uncapped
   ([the SQLite checklist](../RUNBOOK.md#embedder-sqlite-checklist)).
+- **On SQLite, send a worker's writes through the executor `WrapSQL` returned:** its `Exec`, or a transaction from its
+  `Begin`. Those take their turn. A write on the `*sql.DB` itself takes none. The writers then get in each other's way,
+  and more slots can make the jobs slower ([Writers on SQLite](../DATABASE.md#writers-on-sqlite)).
 - **Keep a worker's transaction on a SQLite file short.** While it holds the write lock, no job on that file is claimed,
-  renewed or recorded. Do the slow part first, then begin, write and commit. If a transaction is held for longer than the
-  lease and the reclaim grace, 90 seconds at the defaults, the sweep can take jobs that are still running, and they run
-  a second time.
+  renewed or recorded, and other writes fail with [`database is locked`](../RUNBOOK.md#symptom-database-is-locked). Do
+  the slow part first, then begin, write and commit. If a transaction is held for about as long as the lease and the
+  reclaim grace together, 90 seconds at the defaults, the sweep can take jobs that are still running, and they run a
+  second time.
 - **On SQLite, prefer more slots to more runners.** Each runner's polls take a turn at the file, also when there is
   nothing to claim. Start a second runner for a queue that must have slots of its own.
 

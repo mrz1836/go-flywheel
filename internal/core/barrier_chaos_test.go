@@ -14,24 +14,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestBarrierFiresExactlyOnceUnderConcurrentChaos runs the suite on SQLite.
+// TestBarrierFiresExactlyOnceUnderConcurrentChaos runs the suite on SQLite, over two
+// handles on one file, as two processes have it. The writers of one handle take turns,
+// so between the two only the file's own lock is left, which each transaction must take
+// as it begins: the DSN doesn't ask for that.
 func TestBarrierFiresExactlyOnceUnderConcurrentChaos(t *testing.T) {
 	t.Parallel()
-	barrierChaosSuite(t, newDB(t), 5)
+	dsn := fileDSN(t, walSettings)
+	db := openTestDB(t, "sqlite", dsn)
+	require.NoError(t, Migrate(t.Context(), db))
+	barrierChaosSuite(t, 5, db, openTestDB(t, "sqlite", dsn))
 }
 
 // barrierChaosSuite is A7: a barrier over 100 children where 20 retry once, 5 are
 // discarded, 3 are cancelled, and one attempt is superseded — the whole generation
-// drained by concurrent workers — enqueues the continuation exactly once, keyed on
-// the parent, in each of reps repetitions. What it tests is what keeps two children
-// finalizing at once from each counting the other as pending, when the barrier would
-// never fire: the FOR UPDATE in fireBarrierIfCompleteOn on PostgreSQL, and the write
-// lock a transaction takes as it begins on SQLite.
-func barrierChaosSuite(t *testing.T, db Executor, reps int) {
+// drained by concurrent workers, spread over dbs, the handles on one database —
+// enqueues the continuation exactly once, keyed on the parent, in each of reps
+// repetitions. What it tests is what orders two children that finalize at once. On
+// PostgreSQL it is the FOR UPDATE in fireBarrierIfCompleteOn, without which each could
+// count the other as pending, and the barrier would never fire. On SQLite it is the
+// write lock a transaction takes as it begins, without which one of the two fails when
+// it comes to write.
+func barrierChaosSuite(t *testing.T, reps int, dbs ...Executor) {
 	t.Helper()
 	const children, workers = 100, 8
 	for rep := range reps {
-		runBarrierChaosRep(t, db, rep, children, workers)
+		runBarrierChaosRep(t, dbs, rep, children, workers)
 	}
 }
 
@@ -39,9 +47,9 @@ func barrierChaosSuite(t *testing.T, db Executor, reps int) {
 // barrier over `children` children (continuation on its own queue so the drain
 // never claims it), drains them concurrently through a mix of outcomes, and asserts
 // the continuation landed exactly once.
-func runBarrierChaosRep(t *testing.T, db Executor, rep, children, workers int) {
+func runBarrierChaosRep(t *testing.T, dbs []Executor, rep, children, workers int) {
 	t.Helper()
-	ctx := context.Background()
+	ctx, db := context.Background(), dbs[0]
 	_, err := db.Exec(ctx, `DELETE FROM job_runs`)
 	require.NoError(t, err)
 	_, err = db.Exec(ctx, `DELETE FROM jobs`)
@@ -69,9 +77,11 @@ func runBarrierChaosRep(t *testing.T, db Executor, rep, children, workers int) {
 	drainCtx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	var wg sync.WaitGroup
-	for range workers {
+	for i := range workers {
+		own := dbs[i%len(dbs)]
+		driver := driverForTest(t, own)
 		wg.Go(func() {
-			if err := drainBarrierChildren(drainCtx, d, db, tags, &nextTag, &seen); err != nil {
+			if err := drainBarrierChildren(drainCtx, driver, own, tags, &nextTag, &seen); err != nil {
 				stop(err)
 			}
 		})

@@ -455,8 +455,8 @@ type LedgerArgs struct {
 func (LedgerArgs) Kind() string { return "ledger.post" }
 
 // LedgerWorker writes its entry to the database the jobs live in, and
-// completes its job on the same transaction.
-type LedgerWorker struct{ DB *sql.DB }
+// completes its job on the same transaction. DB is the executor its Runner has.
+type LedgerWorker struct{ DB flywheel.Executor }
 
 // Kind is the stable worker name, matching LedgerArgs.Kind.
 func (LedgerWorker) Kind() string { return "ledger.post" }
@@ -464,41 +464,36 @@ func (LedgerWorker) Kind() string { return "ledger.post" }
 // Work posts the entry and completes the job in one transaction: both commit,
 // or neither does.
 func (w LedgerWorker) Work(ctx context.Context, job *flywheel.Job[LedgerArgs]) (flywheel.Result, error) {
-	tx, err := w.DB.BeginTx(ctx, nil)
+	tx, err := w.DB.(flywheel.Beginner).Begin(ctx) // on SQLite it takes its turn to write
 	if err != nil {
 		return flywheel.Result{}, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO ledger_entries (account, amount) VALUES ($1, $2)`,
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `INSERT INTO ledger_entries (account, amount) VALUES ($1, $2)`,
 		job.Args.Account, job.Args.Amount); err != nil {
 		return flywheel.Result{}, err
 	}
-	// Last, just before the commit. On SQLite, pass
-	// flywheel.WrapSQL(tx, flywheel.WithDialect(flywheel.DialectSQLite)).
-	if err := flywheel.CompleteTx(ctx, flywheel.WrapSQL(tx), job, flywheel.Result{}); err != nil {
+	// Last, just before the commit.
+	if err := flywheel.CompleteTx(ctx, tx, job, flywheel.Result{}); err != nil {
 		return flywheel.Result{}, err // a lost claim: the deferred rollback undoes the entry
 	}
-	return flywheel.Result{}, tx.Commit()
+	return flywheel.Result{}, tx.Commit(ctx)
 }
 
 // ExampleCompleteTx registers a worker whose write to the jobs' own database
 // commits with its job's completion, so a crash can never post the entry twice
 // nor finish the job without it.
 func ExampleCompleteTx() {
-	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+	sqlDB, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
 	if err != nil {
 		panic(err)
 	}
-	defer func() { _ = db.Close() }()
+	defer func() { _ = sqlDB.Close() }()
+	db := flywheel.WrapSQL(sqlDB)
 
 	reg := flywheel.NewRegistry()
 	flywheel.Register(reg, LedgerWorker{DB: db})
-	_, err = flywheel.NewRunner(flywheel.RunnerConfig{
-		DB:       flywheel.WrapSQL(db),
-		Driver:   flywheel.NewPostgresDriver(flywheel.WrapSQL(db)),
-		Registry: reg,
-		Queues:   []string{"default"},
-	})
+	_, err = flywheel.NewRunner(flywheel.RunnerConfig{DB: db, Registry: reg, Queues: []string{"default"}})
 	if err != nil {
 		panic(err)
 	}

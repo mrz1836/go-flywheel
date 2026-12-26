@@ -158,9 +158,9 @@ func main() {
 }
 
 // openDB opens the shared database and installs the schema. This example is the
-// library-owned install: one SQLite file, no other writer, no migration tool. A
-// host whose application schema shares this database installs the tables from
-// its own loader and calls flywheel.InstallIndexes instead.
+// library-owned install: one SQLite file with nothing but the jobs in it, and no
+// migration tool. A host whose application schema shares this database installs the
+// tables from its own loader and calls flywheel.InstallIndexes instead.
 func openDB(ctx context.Context) (flywheel.Executor, error) {
 	sqlDB, err := sql.Open("sqlite", dbFile)
 	if err != nil {

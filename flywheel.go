@@ -809,7 +809,10 @@ func PeriodicHistory(ctx context.Context, db Executor, slug string) ([]PeriodicF
 // and the end of its context rolls the transaction back. While the transaction is
 // open, run every statement on it. A write sent on the pool waits for the
 // transaction to end, and fails with "database is locked" after five seconds.
-// docs/DATABASE.md, "Writers on SQLite", has the details.
+//
+// The writes sent through it take turns at the file, the runtime's and yours. One sent
+// on the *sql.DB itself takes none, and slows the others down. docs/DATABASE.md,
+// "Writers on SQLite", has the details.
 func WrapSQL(conn SQLConn, opts ...SQLOption) Executor {
 	return core.WrapSQL(conn, opts...)
 }
@@ -1071,7 +1074,8 @@ func Insert[A Args](ctx context.Context, c *Client, args A, opts InsertOpts) (st
 }
 
 // CompleteTx completes a job as a success on the worker's own transaction, so
-// the completion commits or rolls back with the worker's writes.
+// the completion commits or rolls back with the worker's writes. On SQLite, begin
+// that transaction with the Runner's executor (Beginner).
 func CompleteTx[A Args](ctx context.Context, tx Executor, job *Job[A], result Result) error {
 	return core.CompleteTx[A](ctx, tx, job, result)
 }

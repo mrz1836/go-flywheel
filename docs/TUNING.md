@@ -106,9 +106,9 @@ independently, so a slow job occupies one slot rather than stalling the batch be
 - **`ClaimBatchSize` is almost always best left zero** (claim exactly the free-slot count). Set it below
   `Concurrency` only to smooth claim bursts across a large fleet; it is never raised above the free-slot
   count, because a claimed job the runner cannot immediately start is a job leased and not running.
-- **On SQLite, leave the pool uncapped, or cap it no lower than the slots and a few more.** The writes take turns at the
-  file, so the runtime writes on one connection at a time, and the others serve reads. On a pool of one, each read, yours
-  included, holds up the claims, renewals and finalizes behind it.
+- **On SQLite, leave the pool uncapped, or cap it no lower than the slots and a few more.** A worker that reads from the
+  file, or has a transaction open on it, uses a connection of its own meanwhile, and the runtime needs one to write and a
+  few to read. On a pool of one, each read, yours included, holds up the claims, renewals and finalizes behind it.
 - **More slots help jobs that wait or compute.** On SQLite they do little for jobs that mostly write to the file their
   own jobs are in, since those writes take turns too ([Choosing the number of
   slots](guides/workers-and-concurrency.md#choosing-the-number-of-slots)).

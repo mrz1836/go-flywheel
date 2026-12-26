@@ -20,8 +20,9 @@ import (
 // other executor is not refused for it.
 //
 // Every database needs a positive busy_timeout, to absorb the brief claim lock
-// instead of failing with SQLITE_BUSY, and a synchronous level of NORMAL or
-// FULL, so a committed outcome survives a crash.
+// instead of failing with SQLITE_BUSY, and a synchronous level of NORMAL or FULL,
+// with which a power loss leaves the file sound. NORMAL can lose the last commits
+// to one, and FULL loses none. A crash of the process alone loses none with either.
 //
 // Beyond that it reads pragmas only, so it makes no assumption about the driver
 // or how the connection was opened.
@@ -65,11 +66,11 @@ func verifySQLitePragmas(ex Executor) (inMemory bool, err error) {
 	if err != nil {
 		return false, fmt.Errorf("%w: reading synchronous: %w", ErrSQLitePragma, err)
 	}
-	// 1 is NORMAL and 2 is FULL, both safe. 0 is OFF, which can lose a committed
-	// write on power loss: the failure a durable job runtime exists to prevent.
+	// With 0, OFF, SQLite never waits for the disk, so a power loss can corrupt the
+	// file, and every job in it with it. 1 is NORMAL and 2 is FULL.
 	if synchronous != 1 && synchronous != 2 {
 		return false, fmt.Errorf(
-			"%w: synchronous is %d, want NORMAL(1) or FULL(2), not OFF(0)",
+			"%w: synchronous is %d, want NORMAL(1) or FULL(2); with OFF(0) a power loss can corrupt the file",
 			ErrSQLitePragma, synchronous,
 		)
 	}
