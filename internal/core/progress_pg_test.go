@@ -72,3 +72,15 @@ func TestChildOutputsPostgres(t *testing.T) {
 		assert.NotEmpty(t, o.Output)
 	}
 }
+
+// TestChildOutputsBeyondTheBindLimitPostgres is TestChildOutputsBeyondTheBindLimit on
+// PostgreSQL, whose protocol counts a statement's values in 16 bits.
+func TestChildOutputsBeyondTheBindLimitPostgres(t *testing.T) {
+	t.Parallel()
+	for _, schema := range postgresIDSchemas() {
+		t.Run(schema.name, func(t *testing.T) {
+			t.Parallel()
+			assertChildOutputsBeyondTheBindLimit(t, schema.open(t))
+		})
+	}
+}

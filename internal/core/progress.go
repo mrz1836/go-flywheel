@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -322,11 +323,12 @@ type ChildOutputsOpts struct {
 // at most that many children. A positive p.Limit is applied as given; a caller
 // that pages children for display passes one.
 //
-// The outputs come from a second read keyed by the page's child ids rather than a
-// SQL join, mirroring RecentFailures: the runs are loaded ordered by attempt, and
-// the last row seen per child — the highest attempt — is the one that reached the
-// terminal state. A terminal child with no recorded run (cancelled before it was
-// claimed) still gets an entry, with a zero Attempt and an empty Output.
+// The outputs come from a second read keyed by the page's child ids, 5,000 children
+// a statement, rather than a SQL join, mirroring RecentFailures: the runs are loaded
+// ordered by attempt, and the last row seen per child — the highest attempt — is the
+// one that reached the terminal state. A terminal child with no recorded run
+// (cancelled before it was claimed) still gets an entry, with a zero Attempt and an
+// empty Output.
 //
 // It is ChildOutputsWithOptions with the terminal states and p's Before and
 // Limit.
@@ -416,19 +418,25 @@ func queryChildStates(ctx context.Context, ex Executor, query string, args ...an
 // readLatestOutputs reads the runs of ids, each child's attempts in ascending
 // order, and returns the last one read per child: its highest attempt, with its
 // output as stored, nil when NULL.
+//
+// A parent can have any number of children, and a statement binds a value for each
+// id, so it reads maxBatchSize children at a time, which either dialect can
+// bind. A child's runs are all in one statement.
 func readLatestOutputs(ctx context.Context, ex Executor, ids []string) (map[string]ChildOutput, error) {
 	var (
-		a       sqlArgs
 		jobID   string
 		attempt int
 		output  []byte
 	)
 	out := make(map[string]ChildOutput, len(ids))
-	query := "SELECT job_id, attempt, output FROM job_runs WHERE job_id IN " + a.bindList(ids) + " ORDER BY attempt asc"
-	if err := scanEach(ctx, ex, []any{&jobID, &attempt, &output}, func() {
-		out[jobID] = ChildOutput{Attempt: attempt, Output: output}
-	}, query, a.vals...); err != nil {
-		return nil, err
+	for chunk := range slices.Chunk(ids, maxBatchSize) {
+		var a sqlArgs
+		query := "SELECT job_id, attempt, output FROM job_runs WHERE job_id IN " + a.bindList(chunk) + " ORDER BY attempt asc"
+		if err := scanEach(ctx, ex, []any{&jobID, &attempt, &output}, func() {
+			out[jobID] = ChildOutput{Attempt: attempt, Output: output}
+		}, query, a.vals...); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }

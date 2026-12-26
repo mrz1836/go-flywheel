@@ -582,7 +582,7 @@ for instance). None opens a transaction of its own, and none writes:
 | `ListChildren` | the page of `QueryJobs`, by parent | 1 | 1 |
 | `JobTree` | the root by primary key; for each level, a grouped count of its children, then the children the node budget leaves room for, in one statement for the parents taken whole and one for a parent taken in part | 1 + up to 3 a level | the same |
 | `Progress` | the parent's state by primary key; the children's grouped counts; the oldest pending child's `scheduled_at`, when one is pending | 2 or 3 | the same |
-| `ProgressMany`, `ProgressByKind`, `ChildOutputs` | the parents' states and the grouped counts; the grouped counts; the children's ids and states, then their runs' attempts and outputs | 2, 1, 2 | the same |
+| `ProgressMany`, `ProgressByKind`, `ChildOutputs` | the parents' states and the grouped counts; the grouped counts; the children's ids and states, then their runs' attempts and outputs, 5,000 children a statement | 2, 1, 1 + 1 per 5,000 children | the same |
 | `ListRunning` | the running jobs, each `LEFT JOIN`ed to its current attempt's run, starting jobs last | 1 | 1 |
 | `SlowRuns` | a range of `job_run_finishes` joined to `job_runs` | 1 | 1 |
 | `QueueDepths` | the ready and scheduled-ahead counts by queue, the running and paused counts by queue and state, and the oldest ready job of each queue with one | 3 + 1 a ready queue | the same |
