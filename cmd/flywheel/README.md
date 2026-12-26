@@ -127,11 +127,11 @@ flywheel jobs inspect <job-id>        # its output, exit code and attempts
 | `flywheel jobs delete <id>` | Delete a finished job (succeeded, cancelled, or discarded): it leaves every list and count of jobs, frees its unique keys, and `jobs restore` brings it back. **Its data stays in the database**, args included, until `prune` or retention removes it; `--purge` erases the job and its runs at once, for good, deleted before or not. Its history stays, with the delete in it (`--reason`); **a plain delete's entry keeps the unique keys it freed, even after a later `--purge`**, so when a key holds data to erase, purge without deleting first. A job that hasn't finished is refused (`flywheel: job has not reached a terminal state`): cancel it first |
 | `flywheel jobs restore <id>` | Bring a deleted job back in the state it was deleted in, without its unique keys, which the delete freed; a job that isn't deleted is left as it is (`--reason`, recorded in its history). A purged or pruned job is not found (`flywheel: job not found`) |
 | `flywheel schedule ls` | List periodic schedules, with whether each is active, whether it is paused and by whom (`yes (user:alice)`), and its source: `declared` when `serve` applied it from the file, `upserted` when `schedule add` wrote it (`--json`, which adds the pause's reason, the last job, the cron's zone, and the `overlap`, `catch_up`, and `max_catch_up` policies) |
-| `flywheel schedule add <slug> <kind>` | Add/update a schedule (`--cron \| --every`, `--args`), until the next start or reload of `serve`, which switches it off unless the file names it. A `--cron` that names no zone runs in the daemon's local zone, except its first run, which is in this shell's. Prefix it with `CRON_TZ=<zone>` to pin one, for example `--cron "CRON_TZ=UTC 0 9 * * *"` ([Time zones and clock changes](../../docs/guides/periodic-jobs.md#time-zones-and-clock-changes)). `--overlap skip` holds a fire back while the schedule's previous one is live; `--catch-up latest\|none` runs only the newest missed fire after downtime, or none unless it is barely late; `--max-catch-up` caps the default `--catch-up missed` (1 to 1000; 10 when unset). Each add writes all three, so an add without them puts a schedule back on the defaults |
+| `flywheel schedule add <slug> <kind>` | Add/update a schedule (`--cron \| --every`, `--args`), until the next start or reload of `serve`, which switches it off unless the file names it. A `--cron` that names no zone runs in the daemon's local zone, except its first run, which is in this shell's. Prefix it with `CRON_TZ=<zone>` to pin one, for example `--cron "CRON_TZ=UTC 0 9 * * *"` ([Time zones and clock changes](../../docs/guides/periodic-jobs.md#time-zones-and-clock-changes)). `--overlap skip` leaves out a fire while the schedule's previous one is live; without it the schedule may run beside itself, which one in the file does not ([Slow runs and downtime](#slow-runs-and-downtime)). `--catch-up latest\|none` runs only the newest missed fire after downtime, or none unless it is barely late; `--max-catch-up` caps the default `--catch-up missed` (1 to 1000; 10 when unset). Each add writes all three, so an add without them puts a schedule back on the defaults |
 | `flywheel schedule rm <slug>` | Remove a schedule (warns when the config declares it: `serve` re-creates it; `--reason`, recorded in its history) |
 | `flywheel schedule enable <slug>` / `disable <slug>` | Reactivate or deactivate a schedule, keeping its row (`--reason`, recorded in its history). This is the config's own switch: for a schedule the file declares, the next `serve` start or reload re-applies the file's setting |
 | `flywheel schedule pause <slug>` / `resume <slug>` | Hold a schedule through every `serve` start and reload until it is resumed; a resume keeps a next fire still ahead, and never runs the fires it missed (`--reason`, recorded with the pause and in its history). Pausing a paused schedule, or resuming one that isn't paused, changes nothing |
-| `flywheel schedule trigger <slug>` | Run a schedule now, paused or disabled too, and print `triggered <slug>: job <id>`: one job of its kind, args, and queue, due at once, as a manual run. Its pause and next fire stay as they are (`--reason`, recorded in its history). A schedule with `overlap: skip` refuses it while a fire is live (`jobs: already enqueued`) |
+| `flywheel schedule trigger <slug>` | Run a schedule now, paused or disabled too, and print `triggered <slug>: job <id>`: one job of its kind, args, and queue, due at once, as a manual run. Its pause and next fire stay as they are (`--reason`, recorded in its history). A schedule with `overlap: skip`, as one in the file has unless it says otherwise, refuses it while an earlier job of it has not finished, names that job, and says what to do about it |
 | `flywheel schedule skip <slug>` | Move a schedule's next fire to its first fire time after now, so the fires it missed never run, and print `skipped missed fires of <slug>; next fire <time>` (UTC). Jobs already enqueued stay; a paused schedule stays paused (`--reason`, recorded in its history). A schedule with nothing to skip changes nothing |
 | `flywheel schedule history <slug>` | List a schedule's latest fires, newest first, at most 20: each fire's job, when it fired (UTC), whether it was a manual run, and the job's state, its latest run's outcome, and when that run finished (`--json`) |
 | `flywheel kinds` | List the kind catalog a host's processes published with `PublishKinds`, sorted by kind: each kind's default queue, priority, attempts, and timeout (`-` for none), and when it was last published (local time; `--json` prints the records, with each kind's description, args schema and example, and publisher). The CLI publishes no catalog of its own |
@@ -191,7 +191,7 @@ A duration is a Go duration such as `30s` or `1h30m`, or a number of days or wee
 | `db.sqlite` | `flywheel/flywheel.db` in your user config directory | The SQLite file |
 | `db.postgres` | unset | The PostgreSQL DSN. When set, it wins over `db.sqlite` |
 | `runtime.queues` | `[default, periodic]` | The queues `serve` claims from |
-| `runtime.concurrency` | `1` | Jobs each runner runs at once. SQLite allows only 1 |
+| `runtime.concurrency` | `4` | Jobs each runner runs at once ([Runners and queues](#runners-and-queues)) |
 | `runtime.runner_per_queue` | `true` on PostgreSQL, `false` on SQLite | One runner for each queue, or one for all ([Runners and queues](#runners-and-queues)) |
 | `runtime.role` | `all` | What `serve` runs: `all`, `runner`, or `scheduler` ([Several processes](#several-processes)) |
 | `runtime.lease` | `30s` | How long a claim lasts without a heartbeat |
@@ -269,26 +269,6 @@ Each entry of `schedules:` has a `slug`, a `worker` with its fields, and either 
 examples and says when each first runs, and
 [`flywheel.example.yaml`](flywheel.example.yaml) shows every worker.
 
-Optional keys on a schedule say what happens around downtime and slow
-runs. `overlap: skip` holds a fire back while the schedule's previous one is
-still queued or running, instead of starting a second. `catch_up` picks which
-fires missed while no scheduler ran are run when it comes back: `missed` (the
-default) runs the most recent ones, up to `max_catch_up` (10 when unset);
-`latest` runs only the newest; `none` runs it only if it is barely late (a
-minute, by default), so a morning report never arrives in the afternoon:
-
-```yaml
-  - slug: morning-report
-    cron: "CRON_TZ=UTC 0 9 * * *"
-    worker: shell
-    overlap: skip                  # allow (default) | skip
-    catch_up: none                 # missed (default) | latest | none
-    shell:
-      script: /usr/local/bin/report.sh
-```
-
-`flywheel schedule skip <slug>` drops a schedule's missed fires once, by hand.
-
 **The file is the source of truth.** On every start and
 [reload](../../docs/guides/local-daemon.md#reloading), `serve` applies the
 `schedules:` list and disables every active schedule the list does not name. To
@@ -300,27 +280,70 @@ only until the next start or reload.
 the rest, and [the runbook](../../docs/RUNBOOK.md#declared-periodics-come-back)
 explains what `flywheel doctor` says when the file and the database differ.
 
+### Slow runs and downtime
+
+A schedule never runs beside itself: a run that comes due while the last one is
+still waiting, running or being retried is left out. After downtime, a schedule
+that missed runs does one. Three optional keys on an entry change that:
+
+| The entry sets | A run due while the last one goes on | After downtime |
+|---|---|---|
+| none of them | is left out | one run |
+| `catch_up: latest` | is left out | one run, the newest that was missed |
+| `catch_up: none` | is left out | nothing, unless the newest is barely late: a minute, by default |
+| `catch_up: missed`, `max_catch_up: 24` or `overlap: allow` | starts beside it | the most recent missed runs, up to `max_catch_up`, or 10 |
+
+An `overlap` set beside one of the others decides the second column. Then
+`allow` with `catch_up: latest` or `none` makes up for no more than that one run,
+and `skip` with `catch_up: missed` does one run too, the first of those it would
+have made up for. `max_catch_up: 1` asks for one run, so it changes nothing.
+
+So a report that is useless in the afternoon asks for no catch-up:
+
+```yaml
+  - slug: morning-report
+    cron: "CRON_TZ=UTC 0 9 * * *"
+    worker: shell
+    catch_up: none
+    shell:
+      script: /usr/local/bin/report.sh
+```
+
+With `log.level: debug`, `serve` logs each run it leaves out, as `jobs: periodic
+fire skipped`. A command that hangs holds its schedule for good, so give it a
+`timeout_seconds`, or set `runtime.default_timeout`: without either, a command has
+no limit, and only an `http` request ends by itself, after five minutes.
+
+`flywheel schedule skip <slug>` drops a schedule's missed runs once, by hand.
+[Overlap and catch-up](../../docs/guides/periodic-jobs.md#overlap-and-catch-up)
+has the details.
+
 ## Runners and queues
 
-On PostgreSQL `serve` runs one runner per queue in `runtime.queues`, so a busy
-queue holds back no other, and each claim reads its queue in order however deep
-the backlog. On SQLite, which has a single writer, it runs one runner over all
-of them. `runtime.runner_per_queue` overrides either:
+A runner of `serve` runs up to four jobs at once, so one long command doesn't
+hold up the rest. `runtime.concurrency` changes that: a job that runs a command
+or calls a URL costs `serve` little, so the limit is what the commands themselves
+take from the machine. Set it to 1 to have a runner do one job after another.
+
+On SQLite one runner serves every queue in `runtime.queues`, and its slots are
+shared among them. On PostgreSQL each queue has a runner, so a busy queue holds
+back no other, and each claim reads its queue in order however deep the backlog.
+`runtime.runner_per_queue` overrides either:
 
 ```yaml
 db:
   postgres: postgres://flywheel:flywheel@localhost:5432/flywheel
 runtime:
   queues: [default, periodic]
-  concurrency: 4                 # per runner
+  concurrency: 8                 # per runner; unset = 4
   runner_per_queue: false        # unset = true on PostgreSQL, false on SQLite
 ```
 
-`runtime.concurrency` is each runner's own: with a runner per queue, the example
-above without its last line runs up to four `default` jobs and four `periodic`
-ones at once, eight in all. Lower it, or set `runner_per_queue: false`, to keep
-the process at four. The start log's `runners` field and `flywheel doctor`'s
-`runners:` line show the layout.
+`runtime.concurrency` is each runner's own. The example runs up to eight jobs at
+once. Without its last line there is a runner per queue, so it runs up to eight
+`default` jobs and eight `periodic` ones. The start log's `runners` and
+`concurrency` fields, and the lines of the same names in `flywheel doctor`, show
+the layout.
 
 ## Several processes
 
@@ -531,15 +554,18 @@ sudo systemctl reload flywheel       # after a change to the config
 ## SQLite hardening
 
 The daemon opens SQLite in WAL mode with `busy_timeout=5000`,
-`synchronous=NORMAL`, `foreign_keys=on`, `_txlock=immediate`, and a single connection, so `flywheel jobs ls`
-can read while the daemon writes, and the serialized claim never deadlocks.
+`synchronous=NORMAL`, `foreign_keys=on` and `_txlock=immediate`, so `flywheel jobs ls`
+can read while the daemon writes, and a write of one process waits for another's.
+It has at most four connections, however many jobs run: its writes take turns, and
+the jobs' commands need none. If something else holds the file for long, see
+[`database is locked`](../../docs/RUNBOOK.md#symptom-database-is-locked).
 
 ## The PostgreSQL pool
 
 On PostgreSQL every command opens a pgx pool (`pgxpool`). It holds at least one
 connection per worker and one per runner for its claim loop, plus one for the
-scheduler (`runners × (runtime.concurrency + 1) + 1`: 11 for two queues at
-concurrency 4), so `serve`'s workers never wait for a connection;
+scheduler (`runners × (runtime.concurrency + 1) + 1`: 11 by default, for two
+queues with four jobs each), so `serve`'s workers never wait for a connection;
 pgx's default size, or a `pool_max_conns` in the DSN, wins when it is larger.
 Count that pool for every `serve` process against the server's `max_connections`.
 Every other pgx DSN parameter (`search_path`, `sslmode`, `pool_max_conn_lifetime`,

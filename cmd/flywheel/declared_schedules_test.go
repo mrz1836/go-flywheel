@@ -272,7 +272,7 @@ func seedDoctorSchedules(t *testing.T, db *database, cfg *Config) {
 	deps := specs[3]
 	deps.Every = 12 * time.Hour
 	deps.Queue = "elsewhere"
-	deps.Overlap = flywheel.OverlapSkip
+	deps.Overlap = flywheel.OverlapAllow
 	require.NoError(t, flywheel.UpsertPeriodic(ctx, db.ex, deps))
 	for _, slug := range []string{"legacy", "retired"} {
 		require.NoError(t, flywheel.UpsertPeriodic(ctx, db.ex, flywheel.PeriodicSpec{

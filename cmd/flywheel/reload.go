@@ -113,17 +113,13 @@ func (r *reloader) apply(ctx context.Context) (changes []any, err error) {
 	return changes, nil
 }
 
-// checkAlone reports whether serve would start with cfg.
+// checkAlone reports whether serve would start with cfg. It checks what cfg says of the
+// runners and the schedules over the open database, also when cfg names another.
 func (r *reloader) checkAlone(cfg Config) error {
 	if cfg.DB.Postgres != "" {
 		if _, err := postgresPoolConfig(cfg.DB.Postgres, 1, 1); err != nil {
 			return fmt.Errorf("config: %w", err)
 		}
-	}
-	// A file for PostgreSQL may ask for more jobs at once than the open SQLite database
-	// allows. Everything else in it can be checked over that one.
-	if isSQLite(r.running) && !isSQLite(&cfg) {
-		cfg.Runtime.Concurrency = 1
 	}
 	return r.check(&cfg)
 }

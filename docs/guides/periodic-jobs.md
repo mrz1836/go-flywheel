@@ -151,7 +151,7 @@ and the next fire alone. The job, its history entry, and one `triggered` entry i
 naming the job, commit together. A definition with `OverlapSkip` (below) is the exception: its run
 carries the schedule's unique active key, so while a fire is live the trigger is refused with an
 `*AlreadyEnqueuedError` naming that fire (`errors.Is(err, flywheel.ErrAlreadyEnqueued)`), and nothing is
-written.
+written. `flywheel schedule trigger` prints the live job's id.
 
 <br>
 
@@ -252,6 +252,11 @@ spec := flywheel.PeriodicSpec{
 | `Overlap` | `OverlapAllow`, `OverlapSkip` | `OverlapAllow` | `OverlapSkip` skips a bucket that comes due while an earlier fire of the definition is live (available, scheduled, running, retryable, or paused), and moves on to the next fire. |
 | `CatchUp` | `CatchUpMissed`, `CatchUpLatest`, `CatchUpNone` | `CatchUpMissed` | Which missed buckets fire when the definition is next due: the most recent ones, up to `MaxCatchUp`; only the newest; or the newest only while it is barely late. |
 | `MaxCatchUp` | 0 to 1,000 | 0: `SchedulerConfig.BackfillCap` (10) | The most missed buckets `CatchUpMissed` fires at once, each due at its own time. Refused with the other catch-up policies, which fire one bucket at most. |
+
+**In the daemon's `flywheel.yaml`, `overlap` defaults to `skip`.** The defaults above are the library's, and
+`flywheel schedule add`'s: they leave nothing out that you didn't ask to. An entry of the file that sets no `overlap` is
+stored with `skip`, or, when it sets `catch_up: missed` or `max_catch_up`, with `allow`, since it asks for every missed
+fire ([Slow runs and downtime](../../cmd/flywheel/README.md#slow-runs-and-downtime)).
 
 Which to pick:
 

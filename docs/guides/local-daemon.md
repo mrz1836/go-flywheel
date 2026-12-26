@@ -43,6 +43,10 @@ flywheel jobs ls   # the jobs, newest first
 
 With no config, `flywheel` uses a SQLite file in your user config directory and no schedules.
 
+**Up to four jobs run at once,** or four of each queue on PostgreSQL, so a nightly backup doesn't hold up a health check.
+`runtime.concurrency` sets another number, and 1 runs them one after another ([Runners and
+queues](../../cmd/flywheel/README.md#runners-and-queues)).
+
 <br>
 
 ## Declaring schedules
@@ -83,8 +87,7 @@ schedules:
     worker: http
     http:
       url: https://gateway.internal/healthz
-    overlap: skip                  # hold a check back while the last one is still running
-    catch_up: latest               # after downtime, run one check, not every missed one
+    catch_up: none                 # after downtime, wait for the next check
 ```
 
 A schedule sets either `cron` or `every`. A `cron` first runs at its next time, in `serve`'s local zone unless it names
@@ -92,6 +95,12 @@ another, as in `cron: "CRON_TZ=America/New_York 0 2 * * *"`
 ([Time zones and clock changes](periodic-jobs.md#time-zones-and-clock-changes)). An `every` is a second or longer, and
 first runs one interval after it is added. To try a schedule right away, run `flywheel schedule trigger <slug>` once
 `serve` has read the file.
+
+**A schedule never runs beside itself.** A run that comes due while the last one is still waiting, running or being
+retried is left out, and `flywheel schedule trigger` is refused meanwhile. After downtime a schedule that missed runs does
+one. When each run is work of its own, such as one import for each hour, set `max_catch_up` to the most you want made up
+for: those runs may then go side by side. `overlap` and `catch_up` say the rest
+([Slow runs and downtime](../../cmd/flywheel/README.md#slow-runs-and-downtime)).
 
 The file is the source of truth: `serve` applies it on every start and [reload](#reloading), disables the schedules it
 does not name, and re-creates a declared schedule deleted while it runs. To stop one until further notice, use

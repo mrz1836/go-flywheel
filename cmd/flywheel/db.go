@@ -26,11 +26,24 @@ type database struct {
 	close   func()
 }
 
+// sqliteConns is how many connections the pool on a SQLite file opens at most, and keeps.
+//
+// The number does not follow runtime.concurrency. The runtime's writes take turns, so one
+// connection writes for all the jobs that run, and the commands and requests of those
+// jobs use none. The other three are for reads, which don't wait for a write: the
+// scheduler's, a command's, and those of a metrics scrape, whose number is not serve's to
+// choose, and which should not open more and more connections.
+const sqliteConns = 4
+
+// sqliteInMemory is the db.sqlite of a database that is in no file and ends with its
+// process.
+const sqliteInMemory = ":memory:"
+
 // openDB opens the database the config selects and pings it, so a database
 // that cannot be reached or written fails here, naming it, and a connect that
 // waits ends with ctx. A non-empty Postgres DSN wins, opened as a pgx pool sized
 // for serve's workers; otherwise a hardened, WAL-mode SQLite file is opened
-// (single writer, busy-timeout, immediate transactions).
+// (sqliteDSN), on a pool of sqliteConns connections.
 func openDB(ctx context.Context, cfg *Config) (*database, error) {
 	if cfg.DB.Postgres != "" {
 		poolCfg, err := postgresPoolConfig(
@@ -60,13 +73,10 @@ func openDB(ctx context.Context, cfg *Config) (*database, error) {
 	if mkErr := os.MkdirAll(filepath.Dir(path), 0o750); mkErr != nil {
 		return nil, fmt.Errorf("create sqlite dir: %w", mkErr)
 	}
-	sqlDB, err := sql.Open("sqlite", sqliteDSN(path))
+	sqlDB, err := openSQLitePool(path)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
 	}
-	// SQLite is a single writer; one connection serializes writes cleanly and
-	// pairs with the enforced Concurrency 1.
-	sqlDB.SetMaxOpenConns(1)
 	if err = sqlDB.PingContext(ctx); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
@@ -80,6 +90,22 @@ func openDB(ctx context.Context, cfg *Config) (*database, error) {
 	return &database{
 		ex: ex, driver: driver, dialect: flywheel.DialectSQLite, close: func() { _ = sqlDB.Close() },
 	}, nil
+}
+
+// openSQLitePool returns the pool on the SQLite file at path, or on a database in memory.
+// It opens no connection.
+func openSQLitePool(path string) (*sql.DB, error) {
+	sqlDB, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		return nil, err
+	}
+	conns := sqliteConns
+	if path == sqliteInMemory {
+		conns = 1 // each connection to it would open a database of its own
+	}
+	sqlDB.SetMaxOpenConns(conns)
+	sqlDB.SetMaxIdleConns(conns)
+	return sqlDB, nil
 }
 
 // postgresPoolConfig parses dsn into the pool serve runs on. The pool holds at
@@ -115,8 +141,8 @@ func sqlitePath(cfg *Config) (string, error) {
 }
 
 // sqliteDSN builds the hardened DSN: WAL journaling for concurrent reads, a busy
-// timeout to absorb the brief claim lock, immediate transactions for the
-// serialized claim, and foreign keys on. The pragmas use glebarez/go-sqlite's
+// timeout for a write that finds another process writing, immediate transactions,
+// and foreign keys on. The pragmas use glebarez/go-sqlite's
 // `_pragma=` query syntax (a pure-Go driver built on modernc.org/sqlite, so the
 // release needs no CGO).
 func sqliteDSN(path string) string {

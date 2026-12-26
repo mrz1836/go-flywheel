@@ -13,7 +13,7 @@ db:
 
 runtime:
   queues: [default, periodic] # logical queues this node claims from
-  concurrency: 1 # jobs each runner runs at once; SQLite is single-writer (keep 1); Postgres may raise it
+  concurrency: 4 # jobs each runner runs at once; 1 = one job after another
   # runner_per_queue: true  # one runner per queue, each with its own concurrency; unset = true on Postgres, false on SQLite
   lease: 30s # visibility timeout on a claimed job
   poll_interval: 250ms # pause between empty polls
@@ -53,10 +53,15 @@ secrets:
 # runs. To retire one, remove it here and reload serve first, then delete its row:
 # flywheel schedule rm <slug>
 #
-# Optional on every entry (schema version 3; serve migrates to it):
-#   overlap: allow | skip            — skip holds a fire back while the previous one is live
-#   catch_up: missed | latest | none — which fires missed during downtime run when serve is back
-#   max_catch_up: 24                 — the most `missed` runs at once (unset = 10)
+# Without any of these keys, a schedule never runs beside itself: a run due while the last
+# one goes on is left out, and downtime is made up for with one run. Optional on every entry
+# (schema version 3; serve migrates to it):
+#   overlap: skip | allow            — allow starts a run beside the last one, and, unless catch_up
+#                                      says latest or none, makes up for every missed run
+#   catch_up: missed | latest | none — which runs missed during downtime are done when serve is back
+#   max_catch_up: 24                 — the most `missed` does (unset = 10)
+# catch_up: missed and a max_catch_up above 1 ask for several missed runs, so they set overlap
+# to allow unless the entry says skip.
 #
 # Pick the worker that matches what you run locally:
 #   exec    — any binary or command (lowest level)
@@ -68,6 +73,7 @@ schedules:
   - slug: nightly-report
     cron: "0 2 * * *" # standard 5-field cron, in serve's local zone
     queue: periodic
+    catch_up: none # after a night without serve, wait for the next one
     worker: exec
     exec:
       command: /usr/local/bin/report
@@ -113,8 +119,6 @@ schedules:
   - slug: gateway-healthcheck
     every: 1m
     worker: http
-    overlap: skip # never two checks at once
-    catch_up: latest # after downtime, one check rather than one per missed minute
     http:
       method: GET
       url: https://gateway.internal/healthz

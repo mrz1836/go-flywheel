@@ -592,7 +592,7 @@ runs twice.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts := flywheel.RetryOpts{Force: force, AllowRunning: allowRunning}
 			retry := func(ctx context.Context, db flywheel.Executor, id string) error {
-				return flywheel.RetryJobWithOptions(ctx, db, id, opts)
+				return describeCollision(flywheel.RetryJobWithOptions(ctx, db, id, opts))
 			}
 			return mutateJob(cmd, *configPath, args[0], reason, retry, "retried")
 		},

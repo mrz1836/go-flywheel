@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -85,6 +86,17 @@ func TestPostgresPoolConfigSizesForEveryRunner(t *testing.T) {
 			assert.Equal(t, tt.want, cfg.MaxConns)
 		})
 	}
+}
+
+// TestPostgresPoolConfigByDefault proves what serve's pool holds on PostgreSQL with no
+// setting at all: four jobs and a claim for each of the two queues, and the scheduler.
+func TestPostgresPoolConfigByDefault(t *testing.T) {
+	t.Parallel()
+	runtime := defaultConfig().Runtime
+	cfg, err := postgresPoolConfig("postgres://flywheel@localhost:5432/flywheel?pool_max_conns=1",
+		len(runtime.runnerQueues(flywheel.DialectPostgres)), runtime.Concurrency)
+	require.NoError(t, err)
+	assert.EqualValues(t, 11, cfg.MaxConns)
 }
 
 // TestPostgresPoolConfigSizesForTheDaemon proves the PostgreSQL pool never

@@ -64,17 +64,6 @@ func layoutConfigs(t *testing.T, path string, db *database) []flywheel.RunnerCon
 	return serveRunnerConfigs(cfg, db.ex, db.driver, slog.New(slog.DiscardHandler), nil, nil)
 }
 
-// TestServeKeepsOneRunnerOnSQLite proves serve on SQLite, which has one writer,
-// runs one unnamed runner over every queue.
-func TestServeKeepsOneRunnerOnSQLite(t *testing.T) {
-	t.Parallel()
-	runners := layoutConfigs(t, writeCLIConfig(t, t.TempDir(), ""), newCLITestDB(t))
-	require.Len(t, runners, 1)
-	assert.Equal(t, []string{"default", "periodic"}, runners[0].Queues)
-	assert.Equal(t, 1, runners[0].Concurrency)
-	assert.Empty(t, runners[0].Name)
-}
-
 // TestServeRunnerPerQueueKeyWinsOnSQLite proves runtime.runner_per_queue: true
 // splits the queues on SQLite too, and that serve accepts the layout.
 func TestServeRunnerPerQueueKeyWinsOnSQLite(t *testing.T) {
@@ -98,5 +87,6 @@ func TestDoctorReportsTheRunnerLayout(t *testing.T) {
 	cfg := &Config{DB: DBConfig{SQLite: "/x/y.db"}, Runtime: defaultConfig().Runtime}
 	var out bytes.Buffer
 	require.NoError(t, runDoctor(context.Background(), &out, "cfg.yaml", cfg, db.ex, db.driver))
-	assert.Contains(t, out.String(), "  runners:      1, over every queue\n")
+	assert.Contains(t, out.String(), "  sqlite:       WAL, busy_timeout=5000ms\n")
+	assert.Contains(t, out.String(), "  runners:      1, over every queue\n  concurrency:  4 per runner\n")
 }

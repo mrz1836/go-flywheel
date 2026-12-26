@@ -1555,15 +1555,15 @@ and nothing is recorded. Jobs already enqueued are not touched: cancel them to s
 the skip while no scheduler runs, or pause the schedule first: a resume, too, moves the next fire past now
 without running what was missed. A schedule that should never replay what it missed wants a catch-up
 policy instead (`catch_up: none` or `latest` in `flywheel.yaml`, `CatchUp` in code), and one that should
-never run twice at once wants `overlap: skip`
+never run twice at once wants `OverlapSkip`, which a schedule in `flywheel.yaml` has unless it says otherwise
 ([Overlap and catch-up](guides/periodic-jobs.md#overlap-and-catch-up)).
 
 **Reading the skips.** Each bucket a policy skips is logged at debug as `jobs: periodic fire skipped`, with
 `slug`, `bucket`, and `reason`. A steady run of `overlap` for one schedule means its jobs take longer than
 its interval: widen the interval, or make the work faster. A `catch-up` after a restart is the policy doing
 its job. Under `OverlapSkip` a manual run is refused while a fire is live:
-`flywheel schedule trigger` fails with `jobs: already enqueued`, and `TriggerPeriodic`'s
-`*AlreadyEnqueuedError` names the live job.
+`flywheel schedule trigger` fails with `jobs: already enqueued` and names the live job, as `TriggerPeriodic`'s
+`*AlreadyEnqueuedError` does. Wait until that job has finished.
 
 <br>
 

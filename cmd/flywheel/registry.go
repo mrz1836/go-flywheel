@@ -167,12 +167,27 @@ func scheduleSpecs(cfg *Config) ([]flywheel.PeriodicSpec, error) {
 			Cron:         s.Cron,
 			Every:        s.Every.Std(),
 			Active:       true,
-			Overlap:      s.Overlap,
+			Overlap:      s.overlapPolicy(),
 			CatchUp:      s.CatchUp,
 			MaxCatchUp:   s.MaxCatchUp,
 		})
 	}
 	return specs, nil
+}
+
+// overlapPolicy is the overlap policy serve stores for the entry: the one it sets, else
+// skip. Serve runs several jobs at once, so a schedule slower than its interval would
+// run beside itself, which few scripts are written for. An entry that asks for several
+// missed fires, with catch_up missed or max_catch_up, gets allow: under skip only the
+// first of them runs.
+func (s ScheduleEntry) overlapPolicy() flywheel.OverlapPolicy {
+	switch {
+	case s.Overlap != "":
+		return s.Overlap
+	case s.MaxCatchUp > 1, s.CatchUp == flywheel.CatchUpMissed && s.MaxCatchUp != 1:
+		return flywheel.OverlapAllow
+	}
+	return flywheel.OverlapSkip
 }
 
 // disableOrphanSchedules makes flywheel.yaml the declarative source of truth for

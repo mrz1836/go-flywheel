@@ -86,15 +86,28 @@ func readTexts(t *testing.T, db *database, query string) []string {
 	return values
 }
 
+// waitForFile is a shell command that runs until there is a file at path, or the process
+// that started it is gone: tests that are killed must not leave it running.
+func waitForFile(path string) string {
+	return "while [ ! -f '" + path + "' ] && kill -0 $PPID; do sleep 0.02; done"
+}
+
+// gate returns a shell command that runs until open is called. A serve that stops waits
+// for the command, so a test opens the gate before that, whatever else happens.
+func gate(t *testing.T) (command string, open func()) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "open")
+	return waitForFile(path), func() { assert.NoError(t, os.WriteFile(path, nil, 0o600)) }
+}
+
 // gatedJob enqueues a command on queue that runs until open is called, and returns once
 // it runs.
 func gatedJob(t *testing.T, db *database, queue string) (id string, open func()) {
 	t.Helper()
-	gate := filepath.Join(t.TempDir(), "open")
-	open = func() { assert.NoError(t, os.WriteFile(gate, nil, 0o600)) }
+	command, open := gate(t)
 	t.Cleanup(open) // a failed test must not leave the command running
 	id, err := flywheel.Enqueue(t.Context(), flywheel.NewClient(db.ex), "exec",
-		[]byte(`{"command": "sh", "args": ["-c", "while [ ! -f '`+gate+`' ]; do sleep 0.02; done"]}`), flywheel.InsertOpts{Queue: queue})
+		[]byte(`{"command": "sh", "args": ["-c", "`+command+`"]}`), flywheel.InsertOpts{Queue: queue})
 	require.NoError(t, err)
 	awaitJob(t, db, id, flywheel.StateRunning)
 	return id, open

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -98,11 +99,14 @@ func newScheduleAddCmd(configPath *string) *cobra.Command {
 			"--cron or --every. --args is the JSON args template fired on each run.\n\n" +
 			"`flywheel serve` switches the schedule off at its next start or reload, unless\n" +
 			"its config file names the slug. Declare a schedule there to keep it.\n\n" +
-			"--overlap skip holds a fire back while the schedule's previous one is still\n" +
+			"--overlap skip leaves out a fire while the schedule's previous one is still\n" +
 			"running or waiting. --catch-up picks which missed fires run after downtime:\n" +
 			"missed (the most recent, up to --max-catch-up, or 10), latest (only the\n" +
 			"newest), or none (only one that is barely late). Each add writes all three,\n" +
-			"so an add without them puts a schedule back on the defaults.",
+			"so an add without them puts a schedule back on the defaults.\n\n" +
+			"The default here is --overlap allow, so a schedule slower than its interval\n" +
+			"runs beside itself. A schedule in the config file skips instead, unless its\n" +
+			"entry says otherwise.",
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, positional []string) error {
 			slug, kind := positional[0], positional[1]
@@ -142,7 +146,7 @@ func newScheduleAddCmd(configPath *string) *cobra.Command {
 	cmd.Flags().DurationVar(&every, "every", 0, "fixed interval (e.g. 5m, 24h)")
 	cmd.Flags().StringVar(&args, "args", "{}", "JSON args template fired on each run")
 	cmd.Flags().StringVar(&queue, "queue", "", "queue (default: periodic)")
-	cmd.Flags().StringVar(&overlap, "overlap", "", "allow (the default) or skip: hold a fire back while the previous one is live")
+	cmd.Flags().StringVar(&overlap, "overlap", "", "allow (the default) or skip: leave out a fire while the previous one is live")
 	cmd.Flags().StringVar(&catchUp, "catch-up", "", "missed (the default), latest, or none: which missed fires run after downtime")
 	cmd.Flags().IntVar(&maxCatchUp, "max-catch-up", 0, "most missed fires --catch-up missed runs at once, 1-1000 (default: the scheduler's, 10)")
 	return cmd
@@ -272,7 +276,10 @@ func newScheduleTriggerCmd(configPath *string) *cobra.Command {
 		Long: "Enqueue one job of the schedule's kind, args, and queue now, as a manual run,\n" +
 			"and print its id. It works on a paused or disabled schedule, and leaves its\n" +
 			"pause and its next fire as they are. The run is remembered in the schedule's\n" +
-			"history (`flywheel schedule history`) and recorded with --reason.",
+			"history (`flywheel schedule history`) and recorded with --reason.\n\n" +
+			"A schedule with overlap skip, the default for one in the config file, runs one\n" +
+			"job at a time, so it is refused while an earlier one is waiting, running,\n" +
+			"paused or due for a retry. The error names that job, and what to do about it.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			_, db, err := loadAndOpen(cmd.Context(), *configPath)
@@ -282,6 +289,13 @@ func newScheduleTriggerCmd(configPath *string) *cobra.Command {
 			defer db.close()
 			ctx := flywheel.WithActor(cmd.Context(), operatorActor(reason))
 			id, err := flywheel.TriggerPeriodic(ctx, flywheel.NewClient(db.ex), args[0])
+			if live, ok := errors.AsType[*flywheel.AlreadyEnqueuedError](err); ok && live.ExistingID != "" {
+				return &triggerRefusedError{
+					text: fmt.Sprintf("%s was not triggered, since with overlap skip it runs one job at a time: %s",
+						args[0], describeLiveJob(ctx, db.ex, live.ExistingID)),
+					cause: err,
+				}
+			}
 			if err != nil {
 				return err
 			}
@@ -291,6 +305,38 @@ func newScheduleTriggerCmd(configPath *string) *cobra.Command {
 	}
 	addReasonFlag(cmd, &reason)
 	return cmd
+}
+
+// triggerRefusedError is a trigger's refusal by a live job of its schedule, in words for
+// an operator. The library's own is only for errors.Is and errors.As.
+type triggerRefusedError struct {
+	text  string
+	cause error
+}
+
+func (e *triggerRefusedError) Error() string { return e.text }
+
+func (e *triggerRefusedError) Unwrap() error { return e.cause }
+
+// describeLiveJob says what the job that holds its schedule is doing, and what an operator
+// who wants another run can do about it.
+func describeLiveJob(ctx context.Context, db flywheel.Executor, id string) string {
+	job, err := flywheel.FindJob(ctx, db, id)
+	if err != nil {
+		return fmt.Sprintf("job %s had not finished. Try again", id)
+	}
+	switch flywheel.JobState(job.State) {
+	case flywheel.StateRunning:
+		return fmt.Sprintf("job %s is running. Wait until it has finished: a cancel would free the schedule, but the job's command runs on", id)
+	case flywheel.StateRetryable:
+		return fmt.Sprintf("job %s failed and waits for its next attempt. To make that now: flywheel jobs retry %s", id, id)
+	case flywheel.StatePaused:
+		return fmt.Sprintf("job %s is paused. To let it run: flywheel jobs resume %s", id, id)
+	case flywheel.StateAvailable, flywheel.StateScheduled:
+		return fmt.Sprintf("job %s waits to run. Wait for it, or drop it: flywheel jobs cancel %s", id, id)
+	default:
+		return fmt.Sprintf("job %s has finished meanwhile. Try again", id)
+	}
 }
 
 // newScheduleSkipCmd moves a periodic schedule's next fire past now, by slug, so

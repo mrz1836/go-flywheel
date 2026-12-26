@@ -363,7 +363,7 @@ func TestReloadLeavesARunningJobAlone(t *testing.T) {
 	t.Parallel()
 	db, dir := sqliteFile(t), t.TempDir()
 	script := filepath.Join(dir, "wait.sh")
-	require.NoError(t, os.WriteFile(script, []byte("echo $$ >>"+dir+"/ran\nwhile [ ! -f "+dir+"/open ]; do sleep 0.02; done\n"+
+	require.NoError(t, os.WriteFile(script, []byte("echo $$ >>"+dir+"/ran\n"+waitForFile(filepath.Join(dir, "open"))+"\n"+
 		"test \"$SECRET\" = old-value && echo \"$SECRET\"\n"), 0o600))
 	r := startReloadable(t, reloadConfig(db, "", "secrets: {old: {value: old-value}}\n"+
 		"schedules:\n  - {slug: long, every: 1s, overlap: skip, worker: shell, shell: {script: "+script+", env: {SECRET: \"${secret:old}\"}}}\n"), nil)

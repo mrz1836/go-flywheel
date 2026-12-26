@@ -37,7 +37,6 @@ func writeCLIConfig(t *testing.T, dir, extra string) string {
   sqlite: %s/flywheel.db
 runtime:
   queues: [default, periodic]
-  concurrency: 1
   poll_interval: 30ms
 log:
   level: error

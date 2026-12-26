@@ -103,6 +103,52 @@ func TestCLISchedulePauseResume(t *testing.T) {
 	require.ErrorIs(t, err, flywheel.ErrPeriodicNotFound)
 }
 
+// TestCLIScheduleTriggerWhileAFireIsLive proves `schedule trigger` of a schedule with
+// overlap skip says which job is in the way, what it is doing and what to do about it, and
+// enqueues nothing; and that a forced retry of an older run names that job too.
+func TestCLIScheduleTriggerWhileAFireIsLive(t *testing.T) {
+	t.Parallel()
+	cfg := migratedCLIConfig(t)
+	run := func(args ...string) (string, error) {
+		out, err := runRoot(context.Background(), append([]string{"--config", cfg}, args...)...)
+		return strings.TrimSpace(out), err
+	}
+	trigger := func() string {
+		out, err := run("schedule", "trigger", "nightly")
+		require.NoError(t, err)
+		return strings.TrimPrefix(out, "triggered nightly: job ")
+	}
+	_, err := run("schedule", "add", "nightly", "exec", "--every", "1h", "--overlap", "skip", "--args", `{"command":"true"}`)
+	require.NoError(t, err)
+	db := openCLIConfigDB(t, cfg)
+	older := trigger()
+	mustExec(t, db.ex, `UPDATE jobs SET state = 'succeeded' WHERE id = $1`, older)
+	live := trigger()
+
+	const refused = "nightly was not triggered, since with overlap skip it runs one job at a time: job "
+	for state, want := range map[flywheel.JobState]string{
+		flywheel.StateAvailable: " waits to run. Wait for it, or drop it: flywheel jobs cancel " + live,
+		flywheel.StateScheduled: " waits to run. Wait for it, or drop it: flywheel jobs cancel " + live,
+		flywheel.StateRunning:   " is running. Wait until it has finished: a cancel would free the schedule, but the job's command runs on",
+		flywheel.StateRetryable: " failed and waits for its next attempt. To make that now: flywheel jobs retry " + live,
+		flywheel.StatePaused:    " is paused. To let it run: flywheel jobs resume " + live,
+	} {
+		mustExec(t, db.ex, `UPDATE jobs SET state = $1 WHERE id = $2`, string(state), live)
+		_, err = run("schedule", "trigger", "nightly")
+		require.ErrorIs(t, err, flywheel.ErrAlreadyEnqueued, state)
+		require.EqualError(t, err, refused+live+want, state)
+
+		_, err = run("jobs", "retry", older, "--force")
+		require.ErrorIs(t, err, flywheel.ErrAlreadyEnqueued, state)
+		require.ErrorContains(t, err, "job "+live+` holds key "flywheel:periodic:nightly"`, state)
+	}
+	assert.Contains(t, describeLiveJob(t.Context(), db.ex, older), "has finished meanwhile. Try again")
+	assert.Contains(t, describeLiveJob(t.Context(), db.ex, "gone"), "had not finished. Try again")
+	history, err := run("schedule", "history", "nightly")
+	require.NoError(t, err)
+	assert.Len(t, strings.Split(history, "\n"), 3, "two runs: %s", history)
+}
+
 // TestCLIScheduleTriggerAndHistory proves `schedule trigger` runs a paused
 // schedule now and prints its job, recorded under the operator's name and
 // --reason; that `history` lists the run as a manual fire, newest first, in

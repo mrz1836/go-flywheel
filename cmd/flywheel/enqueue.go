@@ -63,8 +63,8 @@ func newEnqueueCmd(configPath *string) *cobra.Command {
 }
 
 // describeCollision adds the holder's id and key to a unique-key collision, so
-// the message names the job the enqueue collided with. Any other error is
-// returned as it is.
+// the message names the job an enqueue, or a forced retry, collided with. Any other
+// error is returned as it is.
 func describeCollision(err error) error {
 	var dup *flywheel.AlreadyEnqueuedError
 	if !errors.As(err, &dup) {

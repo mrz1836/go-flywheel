@@ -132,9 +132,9 @@ type DBConfig struct {
 // RuntimeConfig tunes the runner and scheduler.
 type RuntimeConfig struct {
 	Queues []string `yaml:"queues"`
-	// Concurrency is how many jobs each of serve's runners runs at once. With a
-	// runner per queue (RunnerPerQueue) every queue has this many slots of its
-	// own, and no setting caps their total.
+	// Concurrency is how many jobs each of serve's runners runs at once, four when
+	// unset. With a runner per queue (RunnerPerQueue) every queue has this many slots
+	// of its own, and no setting caps their total.
 	Concurrency      int      `yaml:"concurrency"`
 	Lease            Duration `yaml:"lease"`
 	PollInterval     Duration `yaml:"poll_interval"`
@@ -175,8 +175,8 @@ type RuntimeConfig struct {
 	// runner over every queue, which shares its Concurrency slots among them.
 	// Unset (nil) picks by database: one per queue on PostgreSQL, where a claim
 	// on one queue reads its jobs in run order while a claim over several reads
-	// and sorts the ready jobs of all of them; one runner on SQLite, which has
-	// one writer, so more runners add claims and no throughput.
+	// and sorts the ready jobs of all of them; one runner on SQLite, where every
+	// runner's polls take a turn at the file.
 	RunnerPerQueue *bool `yaml:"runner_per_queue"`
 	// DrainTimeout bounds how long a stopping `serve` waits for the jobs still
 	// running. When it passes they are cancelled, which kills their commands, and
@@ -344,10 +344,10 @@ type ScheduleEntry struct {
 	Python *pythonSpec `yaml:"python"`
 	Mage   *mageSpec   `yaml:"mage"`
 	// Overlap, CatchUp, and MaxCatchUp are the schedule's policies
-	// (flywheel.PeriodicSpec): overlap is allow (the default) or skip; catch_up
-	// is missed (the default), latest, or none; max_catch_up caps missed, zero
-	// for the scheduler's default. Serve applies them whenever it applies the
-	// rest of the entry.
+	// (flywheel.PeriodicSpec): overlap is allow or skip, and unset picks one
+	// (overlapPolicy); catch_up is missed (the default), latest, or none;
+	// max_catch_up caps missed, zero for the scheduler's default. Serve applies
+	// them whenever it applies the rest of the entry.
 	Overlap    flywheel.OverlapPolicy `yaml:"overlap"`
 	CatchUp    flywheel.CatchUpPolicy `yaml:"catch_up"`
 	MaxCatchUp int                    `yaml:"max_catch_up"`
@@ -358,7 +358,7 @@ func defaultConfig() Config {
 	return Config{
 		Runtime: RuntimeConfig{
 			Queues:       []string{"default", "periodic"},
-			Concurrency:  1,
+			Concurrency:  4,
 			Lease:        Duration(30 * time.Second),
 			PollInterval: Duration(250 * time.Millisecond),
 			Role:         roleAll,
@@ -423,13 +423,10 @@ func applyDefaults(cfg *Config) {
 	}
 }
 
-// validateConfig checks that SQLite (a single writer) keeps concurrency at 1, that the
-// role is one serve runs, that retention and timeouts are not negative, and that each
-// schedule entry has a slug of its own and is valid by itself (ScheduleEntry.validate).
+// validateConfig checks that the role is one serve runs, that retention and timeouts are
+// not negative, and that each schedule entry has a slug of its own and is valid by itself
+// (ScheduleEntry.validate).
 func validateConfig(cfg *Config) error {
-	if cfg.DB.Postgres == "" && cfg.Runtime.Concurrency > 1 {
-		return fmt.Errorf("config: sqlite requires concurrency 1 (got %d); set a postgres dsn to raise it", cfg.Runtime.Concurrency)
-	}
 	if cfg.Runtime.Role != "" {
 		if err := validateRole("runtime.role", cfg.Runtime.Role); err != nil {
 			return err
