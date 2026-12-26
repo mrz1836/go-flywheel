@@ -298,10 +298,10 @@ func TestTimesAreConvertedOncePerHandleSQLite(t *testing.T) {
 	wg.Wait()
 	assert.EqualValues(t, 1, probes.Load())
 
-	wrap := func(conn *sql.DB) *timesGate { return timesGateOf(withSQLiteTimes(WrapSQL(conn))) }
+	wrap := func(conn *sql.DB) *sqliteHandle { return sqliteHandleOf(withSQLiteTimes(WrapSQL(conn))) }
 	assert.Same(t, wrap(db.sql), wrap(db.sql), "two wrappers of one *sql.DB")
 	other := newBareSQLite(t)
 	assert.NotSame(t, wrap(db.sql), wrap(other.sql), "two databases")
 	require.NoError(t, Migrate(t.Context(), WrapSQL(other.sql)))
-	assert.True(t, wrap(other.sql).done.Load(), "Migrate converts")
+	assert.True(t, wrap(other.sql).utc.Load(), "Migrate converts")
 }

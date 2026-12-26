@@ -2,6 +2,7 @@ package executortest_test
 
 import (
 	"context"
+	"database/sql"
 	"go/parser"
 	"go/token"
 	"os"
@@ -49,12 +50,34 @@ func executorFactory(open func(t *testing.T) flywheel.Executor) executortest.Fac
 // WrapSQL over its *sql.DB, which begins its own transactions.
 func sqliteSQL(t *testing.T) flywheel.Executor { return flywheel.WrapSQL(flywheeltest.NewSQLDB(t)) }
 
+// sqliteWithoutTxlock opens the database/sql adapter on a migrated SQLite database
+// whose DSN has no _txlock.
+func sqliteWithoutTxlock(t *testing.T) flywheel.Executor {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "jobs.db")+
+		"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	ex := flywheel.WrapSQL(db)
+	require.NoError(t, flywheel.Migrate(t.Context(), ex))
+	return ex
+}
+
 // sqliteExecutor opens the executor flywheeltest.NewDB returns.
 func sqliteExecutor(t *testing.T) flywheel.Executor { return flywheeltest.NewDB(t) }
 
 func TestExecutorConformanceSQL(t *testing.T) {
 	t.Parallel()
 	executortest.Run(t, executorFactory(sqliteSQL))
+}
+
+// TestExecutorConformanceWithoutTxlock proves a DSN needs no _txlock for WrapSQL to
+// pass the suite. It doesn't prove that BEGIN takes the file's lock: within one
+// pool the writers' turns refuse a second transaction too. The core's
+// TestSQLiteBeginTakesTheWriteLock does, from another handle.
+func TestExecutorConformanceWithoutTxlock(t *testing.T) {
+	t.Parallel()
+	executortest.Run(t, executorFactory(sqliteWithoutTxlock))
 }
 
 func TestExecutorConformanceFlywheeltest(t *testing.T) {

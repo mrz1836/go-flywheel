@@ -12,9 +12,9 @@ import (
 
 // sqliteDriver is the SQLite Driver implementation. It claims jobs with a
 // serialized SELECT-then-UPDATE inside a BEGIN IMMEDIATE transaction. SQLite has
-// no SKIP LOCKED, so nothing stops a second claimant from selecting the same
-// row: it is correct only at Concurrency 1, which NewRunner enforces with
-// ErrSQLiteConcurrency.
+// no SKIP LOCKED, and needs none: the transaction holds the file's write lock from
+// before the SELECT, so a second claimant selects only once the first has
+// committed. NewRunner runs one job at a time on it (ErrSQLiteConcurrency).
 type sqliteDriver struct {
 	baseDriver
 }
@@ -35,11 +35,11 @@ type SQLiteOpts struct {
 // ErrSQLitePragma, naming the pragma, for one the serialized claim could deadlock
 // or lose a committed outcome on. docs/RUNBOOK.md has the embedder checklist.
 //
-// The connection should be opened with the _txlock=immediate DSN parameter so the
-// write lock is taken up front: a transaction that starts deferred and upgrades
-// to a write mid-claim can fail with SQLITE_BUSY even against a single writer.
-// _txlock is a DSN parameter no PRAGMA reports, so the check cannot see it:
-// confirm it in the DSN.
+// An in-memory database needs a pool of one connection (SetMaxOpenConns(1)):
+// WrapSQL over a *sql.DB that may open more is refused, with ErrSQLitePragma.
+//
+// db's transactions must take the write lock as they begin (Beginner), as WrapSQL's
+// do. No PRAGMA reports it, so the check cannot see it.
 //
 // NewSQLiteDriver is NewSQLiteDriverWithOptions(db, SQLiteOpts{}).
 func NewSQLiteDriver(db Executor) (Driver, error) {
@@ -52,15 +52,15 @@ func NewSQLiteDriver(db Executor) (Driver, error) {
 // concurrent job claiming, returning ErrSQLitePragma (naming the offending
 // pragma) on a hard failure.
 //
-// The runtime's SQLite claim is a serialized SELECT-then-UPDATE that must take
-// the write lock up front; without BEGIN IMMEDIATE semantics a concurrent reader
-// can hold a shared lock the claim then cannot upgrade, deadlocking under exactly
-// the load the runtime is for. The check reports a misconfigured connection at
-// construction rather than as an intermittent failure later.
+// The check reports a misconfigured connection at construction rather than as an
+// intermittent failure later: a file that is not in WAL, a busy timeout of zero, an
+// unsafe synchronous level, and an in-memory database on a pool that may open a
+// second connection to it.
 //
-// The claim and the sweep each begin a transaction on db, so db must be able to
-// begin one: a pool, not a transaction. One that cannot is refused with a
-// *ValidationError naming DB, and so is a PostgreSQL executor.
+// The claim, the finalize and the sweep each begin a transaction on db, so db must
+// be able to begin one, with the write lock (Beginner): a pool, not a transaction.
+// One that cannot is refused with a *ValidationError naming DB, and so is a
+// PostgreSQL executor.
 func NewSQLiteDriverWithOptions(db Executor, opts SQLiteOpts) (Driver, error) {
 	if db == nil {
 		return nil, newValidationError("DB", "is nil")
@@ -143,7 +143,7 @@ func (d *sqliteDriver) Sweep(ctx context.Context, now time.Time) (int, error) {
 // what the reclaim writes.
 //
 // Its statements are plain SQL on ex, the batch's transaction, which inTx
-// began, so a DSN's _txlock=immediate holds the write lock from the read on:
+// began and which holds the write lock from before the read:
 // expiredLeasesSQL, then reclaimJobsSQL once per state. Both spell deleted_at IS
 // NULL out, as the PostgreSQL path does, so a soft-deleted running job is left
 // alone.
@@ -242,9 +242,9 @@ func (d *sqliteDriver) earlierCrashes(ctx context.Context, ex Executor, rows []r
 // Dequeue claims up to limit ready jobs. SQLite has no SKIP LOCKED, so the
 // claim is a SELECT of the highest-priority rows (selectClaimable) followed by
 // an UPDATE of their ids (leaseClaimed), both inside one transaction. inTx
-// begins it on the driver's executor, so a connection opened with
-// _txlock=immediate takes the write lock at BEGIN, before the SELECT, and the
-// claim never has to upgrade a read lock another connection could be holding.
+// begins it on the driver's executor, whose Begin takes the write lock before the
+// SELECT, so no other claim reads in between, and this one never has to upgrade a
+// read lock.
 func (d *sqliteDriver) Dequeue(
 	ctx context.Context, queues []string, class ExecutorClass, claimAny bool, limit int, lease time.Duration,
 ) ([]RawJob, error) {

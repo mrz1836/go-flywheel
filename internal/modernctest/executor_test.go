@@ -1,0 +1,259 @@
+package modernctest_test
+
+import (
+	"context"
+	"database/sql"
+	"path/filepath"
+	"testing"
+	"time"
+
+	flywheel "github.com/mrz1836/go-flywheel"
+	"github.com/mrz1836/go-flywheel/flywheeltest/executortest"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// walSettings are the settings the runtime asks of a connection. They leave
+// _txlock out: a transaction must take the write lock without it.
+const walSettings = "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"
+
+// openFile opens a pool on the file at path with the given DSN settings.
+func openFile(t *testing.T, path, settings string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+path+"?"+settings)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// openMigrated opens a pool on a new file with the runtime's tables and indexes.
+func openMigrated(t *testing.T, path string) (*sql.DB, flywheel.Executor) {
+	t.Helper()
+	db := openFile(t, path, walSettings)
+	ex := flywheel.WrapSQL(db)
+	require.NoError(t, flywheel.Migrate(t.Context(), ex))
+	return db, ex
+}
+
+// begin begins a transaction on ex.
+func begin(t *testing.T, ex flywheel.Executor) flywheel.TxExecutor {
+	t.Helper()
+	tx, err := ex.(flywheel.Beginner).Begin(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	return tx
+}
+
+// countJobs counts the jobs committed so far.
+func countJobs(t *testing.T, ex flywheel.Executor) int {
+	t.Helper()
+	var n int
+	require.NoError(t, ex.QueryRow(t.Context(), `SELECT count(*) FROM jobs`).Scan(&n))
+	return n
+}
+
+// TestModerncExecutorConformance runs the conformance suite on WrapSQL over this
+// driver.
+func TestModerncExecutorConformance(t *testing.T) {
+	t.Parallel()
+	executortest.Run(t, func(t *testing.T) executortest.DB {
+		_, ex := openMigrated(t, filepath.Join(t.TempDir(), "jobs.db"))
+		return executortest.DB{
+			Dialect: flywheel.DialectSQLite,
+			Client:  flywheel.NewClient(ex),
+			Pool:    executortest.Handle{Exec: ex},
+		}
+	})
+}
+
+// TestModerncBeginTakesTheWriteLock proves a transaction is a write from its
+// start on this driver too: another handle on the file can't begin one until it
+// ends, though neither DSN asks for that.
+func TestModerncBeginTakesTheWriteLock(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "jobs.db")
+	_, ex := openMigrated(t, path)
+	other := flywheel.WrapSQL(openFile(t, path, "_pragma=busy_timeout(20)"))
+
+	tx := begin(t, ex)
+	_, err := other.(flywheel.Beginner).Begin(t.Context())
+	var busy interface{ Code() int }
+	require.ErrorAs(t, err, &busy)
+	assert.Equal(t, 5, busy.Code()&0xff, "SQLITE_BUSY: %v", err)
+	require.NoError(t, tx.Commit(t.Context()))
+	require.NoError(t, begin(t, other).Commit(t.Context()))
+}
+
+// TestModerncCancelledWait proves a write that waits for an open transaction of
+// this process gives up when its context ends, and that the transaction, and the
+// writes after it, go on.
+func TestModerncCancelledWait(t *testing.T) {
+	t.Parallel()
+	_, ex := openMigrated(t, filepath.Join(t.TempDir(), "jobs.db"))
+	client := flywheel.NewClient(ex)
+	tx := begin(t, ex)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(20*time.Millisecond, cancel)
+	_, err := flywheel.Insert(ctx, client, sendReport{}, flywheel.InsertOpts{})
+	require.ErrorIs(t, err, context.Canceled)
+
+	_, err = flywheel.Insert(t.Context(), client, sendReport{}, flywheel.InsertOpts{Exec: tx})
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit(t.Context()))
+	_, err = flywheel.Insert(t.Context(), client, sendReport{}, flywheel.InsertOpts{})
+	require.NoError(t, err)
+	assert.Equal(t, 2, countJobs(t, ex))
+}
+
+// TestModerncCancelledStatementEndsItsTransaction proves a transaction commits
+// nothing after one of its statements was cut off, on this driver, which reports
+// the context's error rather than SQLite's.
+func TestModerncCancelledStatementEndsItsTransaction(t *testing.T) {
+	t.Parallel()
+	db, ex := openMigrated(t, filepath.Join(t.TempDir(), "jobs.db"))
+	client := flywheel.NewClient(ex)
+	tx := begin(t, ex)
+	_, err := flywheel.Insert(t.Context(), client, sendReport{}, flywheel.InsertOpts{Exec: tx})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	_, err = tx.Exec(ctx, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) UPDATE jobs SET priority = (SELECT max(i) FROM n)`)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	_, err = flywheel.Insert(t.Context(), client, sendReport{}, flywheel.InsertOpts{Exec: tx})
+	require.ErrorIs(t, err, context.DeadlineExceeded, "it takes no more statements")
+	require.ErrorIs(t, tx.Commit(t.Context()), context.DeadlineExceeded)
+
+	assert.Zero(t, db.Stats().InUse)
+	assert.Zero(t, countJobs(t, ex))
+	_, err = flywheel.Insert(t.Context(), client, sendReport{}, flywheel.InsertOpts{})
+	require.NoError(t, err, "the next writer gets its turn")
+}
+
+// TestModerncCancelledBegin proves a Begin that waits for another handle's
+// transaction gives up when its context ends, not when the other one does, and
+// leaves the turn free. On a file its busy timeout would end the wait. In a shared
+// cache nothing would.
+func TestModerncCancelledBegin(t *testing.T) {
+	t.Parallel()
+	for name, dsn := range map[string]string{
+		"a file":         "file:" + filepath.Join(t.TempDir(), "jobs.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(30000)",
+		"a shared cache": "file:cancelled-begin?mode=memory&cache=shared",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var handles [2]flywheel.Executor
+			for i := range handles {
+				db, err := sql.Open("sqlite", dsn)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = db.Close() })
+				db.SetMaxOpenConns(1)
+				require.NoError(t, db.PingContext(t.Context()))
+				handles[i] = flywheel.WrapSQL(db)
+			}
+			tx := begin(t, handles[0])
+
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			failed := make(chan error, 1)
+			go func() {
+				_, err := handles[1].(flywheel.Beginner).Begin(ctx)
+				failed <- err
+			}()
+			select {
+			case err := <-failed:
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Begin went on waiting after its context ended")
+			}
+			require.NoError(t, tx.Commit(t.Context()))
+			require.NoError(t, begin(t, handles[1]).Commit(t.Context()))
+		})
+	}
+}
+
+// TestModerncTxHoldsItsConnection proves Close on a connection the caller holds
+// waits for the end of the transaction begun on it, on this driver too, so the
+// pool never lends a connection with a transaction open.
+func TestModerncTxHoldsItsConnection(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "jobs.db")
+	_, ex := openMigrated(t, path)
+	db := openFile(t, path, walSettings)
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	client := flywheel.NewClient(ex)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tx, err := flywheel.WrapSQL(conn, flywheel.WithDialect(flywheel.DialectSQLite)).(flywheel.Beginner).Begin(ctx)
+	require.NoError(t, err)
+	_, err = flywheel.Insert(ctx, client, sendReport{}, flywheel.InsertOpts{Exec: tx})
+	require.NoError(t, err)
+
+	closed := make(chan error, 1)
+	go func() { closed <- conn.Close() }()
+	select {
+	case err := <-closed:
+		t.Errorf("Close returned with the transaction open: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the end of its context did not free the connection")
+	}
+	_, err = flywheel.Insert(t.Context(), client, sendReport{}, flywheel.InsertOpts{Exec: flywheel.WrapSQL(db)})
+	require.NoError(t, err)
+	assert.Equal(t, 1, countJobs(t, ex), "what another connection sees")
+}
+
+// TestModerncCancelledBeginOnAConnection proves a Begin on a connection the caller
+// holds gives up when its context ends too, though the DSN makes database/sql's own
+// BEGIN wait for the lock, and leaves the connection open.
+func TestModerncCancelledBeginOnAConnection(t *testing.T) {
+	t.Parallel()
+	for name, dsn := range map[string]string{
+		"a file": "file:" + filepath.Join(t.TempDir(), "jobs.db") +
+			"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(30000)&_txlock=immediate",
+		"a shared cache": "file:cancelled-begin-conn?mode=memory&cache=shared&_txlock=immediate",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var handles [2]*sql.DB
+			for i := range handles {
+				db, err := sql.Open("sqlite", dsn)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = db.Close() })
+				db.SetMaxOpenConns(1)
+				require.NoError(t, db.PingContext(t.Context()))
+				handles[i] = db
+			}
+			tx := begin(t, flywheel.WrapSQL(handles[0]))
+			conn, err := handles[1].Conn(t.Context())
+			require.NoError(t, err)
+			ex := flywheel.WrapSQL(conn, flywheel.WithDialect(flywheel.DialectSQLite))
+
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			failed := make(chan error, 1)
+			go func() {
+				_, err := ex.(flywheel.Beginner).Begin(ctx)
+				failed <- err
+			}()
+			select {
+			case err := <-failed:
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Begin went on waiting after its context ended")
+			}
+			require.NoError(t, tx.Commit(t.Context()))
+			require.NoError(t, begin(t, ex).Commit(t.Context()), "the connection is still open")
+			require.NoError(t, conn.Close())
+		})
+	}
+}

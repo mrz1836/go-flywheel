@@ -82,26 +82,26 @@ func TestSQLitePragmaCheckAcceptsHardenedFile(t *testing.T) {
 }
 
 // TestSQLitePragmaCheckAcceptsInMemoryShapes proves both real in-memory shapes —
-// bare :memory: with a single connection, and a shared-cache DSN with several
-// — construct successfully. An in-memory database cannot use WAL, so the check
-// exempts journal_mode for it.
+// bare :memory:, and a shared-cache DSN — construct successfully on a pool of one
+// connection. An in-memory database cannot use WAL, so the check exempts
+// journal_mode for it. TestInMemoryNeedsOneConnection has the pools it refuses.
 func TestSQLitePragmaCheckAcceptsInMemoryShapes(t *testing.T) {
-	cases := []struct {
-		name    string
-		dsn     string
-		maxOpen int
-	}{
-		{"bare memory, single connection", ":memory:", 1},
-		{"shared-cache memory", "file:pragma-shared?mode=memory&cache=shared", 0},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			db := openSQLiteRaw(t, tc.dsn, tc.maxOpen)
-			d, err := NewSQLiteDriverWithOptions(db, SQLiteOpts{})
+	for name, dsn := range map[string]string{
+		"bare memory":         ":memory:",
+		"shared-cache memory": "file:pragma-shared?mode=memory&cache=shared",
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := openSQLiteRaw(t, dsn, 1)
+			d, err := NewSQLiteDriverWithOptions(WrapSQL(db.sql), SQLiteOpts{})
 			require.NoError(t, err, "an in-memory database must not be rejected")
 			assert.NotNil(t, d)
 		})
 	}
+	t.Run("a pool of the host's own, which can't be asked its size", func(t *testing.T) {
+		d, err := NewSQLiteDriverWithOptions(openSQLiteRaw(t, ":memory:", 0), SQLiteOpts{})
+		require.NoError(t, err)
+		assert.NotNil(t, d)
+	})
 }
 
 // TestSQLitePragmaCheckSkip proves SkipPragmaCheck bypasses verification, so even

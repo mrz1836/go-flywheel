@@ -241,9 +241,8 @@ func (d *baseDriver) sweep(ctx context.Context, now time.Time, reclaim reclaimFu
 // It returns the batch's jobs in reclaim order, each with its crashed run and the
 // state the reclaim applied.
 //
-// inTx opens the transaction on the driver's executor, so a SQLite DSN's
-// _txlock=immediate applies to it, and every statement in it is plain SQL on its
-// executor.
+// inTx opens the transaction on the driver's executor, holding SQLite's write
+// lock from its BEGIN, and every statement in it is plain SQL on its executor.
 func (d *baseDriver) sweepBatch(
 	ctx context.Context, now, cutoff time.Time, limit int, reclaim reclaimFunc,
 ) ([]SweptJob, error) {

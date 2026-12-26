@@ -3,15 +3,14 @@ package flywheeltest_test
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	flywheel "github.com/mrz1836/go-flywheel"
@@ -415,13 +414,15 @@ func TestRunJobSaysWhyNot(t *testing.T) {
 	// The transaction holds the whole database, so the claim fails before anything
 	// can say that the job is not there yet.
 	t.Run("in an open transaction", func(t *testing.T) {
-		db := openWithTimeout(t, 20*time.Millisecond)
-		tx := begin(t, db)
-		id := insert(t, tx, sendReceipt{}, flywheel.InsertOpts{})
-		assert.Equal(t, lines(
-			"jobs: claim job "+id+": database is locked (5) (SQLITE_BUSY)",
-			openTransactionHint,
-		), failure(t, runJob(db, id)))
+		synctest.Test(t, func(t *testing.T) {
+			db := flywheeltest.NewDB(t)
+			tx := begin(t, db)
+			id := insert(t, tx, sendReceipt{}, flywheel.InsertOpts{})
+			assert.Equal(t, lines(
+				"jobs: claim job "+id+": "+lockedByATransaction,
+				openTransactionHint,
+			), failure(t, runJob(db, id)))
+		})
 	})
 }
 
@@ -587,11 +588,13 @@ func TestEveryFailureGetsItsAdvice(t *testing.T) {
 
 	t.Run("New beside an open transaction", func(t *testing.T) {
 		t.Parallel()
-		db := openWithTimeout(t, 20*time.Millisecond)
-		begin(t, db)
-		message := failure(t, func(tb testing.TB) { newTimeEnv(tb, db, testStart(), succeed, daily) })
-		assert.True(t, strings.HasPrefix(message, "flywheeltest.New: Config.Scheduler: "), message)
-		assert.True(t, strings.HasSuffix(message, "database is locked (5) (SQLITE_BUSY)\n"+openTransactionHint), message)
+		synctest.Test(t, func(t *testing.T) {
+			db := flywheeltest.NewDB(t)
+			begin(t, db)
+			message := failure(t, func(tb testing.TB) { newTimeEnv(tb, db, testStart(), succeed, daily) })
+			assert.True(t, strings.HasPrefix(message, "flywheeltest.New: Config.Scheduler: "), message)
+			assert.True(t, strings.HasSuffix(message, lockedByATransaction+"\n"+openTransactionHint), message)
+		})
 	})
 
 	t.Run("a database that says it is another", func(t *testing.T) {
@@ -636,35 +639,28 @@ const noTables = "\n  it has none of the runtime's tables: run flywheel.Migrate,
 // a transaction.
 const openTransactionHint = "  a transaction that is still open, of the test or of a worker, holds the SQLite database: commit it, or roll it back"
 
+// lockedByATransaction is the error of a write that waited for one. The tests that
+// meet it run in a bubble, where the five seconds take no time.
+const lockedByATransaction = "database is locked (5) (SQLITE_BUSY): waited 5s for another write transaction of this process to end"
+
 // TestAWorkerThatLeavesItsTransactionOpen pins the message when a worker completes
 // its job in a transaction and forgets to commit: the runtime can't record the
 // attempt beside it.
 func TestAWorkerThatLeavesItsTransactionOpen(t *testing.T) {
 	t.Parallel()
-	db := openWithTimeout(t, 20*time.Millisecond)
-	id := enqueueAt(t, db, testStart(), flywheel.InsertOpts{})
-	assert.Equal(t, lines(
-		"the runtime failed, so no attempt of job "+id+" was recorded: jobs: finalize: database is locked (5) (SQLITE_BUSY)",
-		"  the attempt had ended, with no error",
-		openTransactionHint,
-	), failure(t, func(tb testing.TB) {
-		newEnv(tb, db, func(ctx context.Context, job *flywheel.Job[sendReceipt]) (flywheel.Result, error) {
-			return flywheel.Result{}, flywheel.CompleteTx(ctx, begin(t, db), job, flywheel.Result{})
-		}).RunJob(id)
-	}))
-}
-
-// openWithTimeout opens a SQLite database whose connections wait this long for a
-// transaction that holds it. NewDB's wait five seconds.
-func openWithTimeout(t *testing.T, wait time.Duration) flywheel.Executor {
-	t.Helper()
-	db, err := sql.Open("sqlite", fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(%d)"+
-		"&_pragma=foreign_keys(1)&_txlock=immediate", filepath.Join(t.TempDir(), "jobs.db"), wait.Milliseconds()))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	ex := flywheel.WrapSQL(db)
-	require.NoError(t, flywheel.Migrate(t.Context(), ex))
-	return ex
+	synctest.Test(t, func(t *testing.T) {
+		db := flywheeltest.NewDB(t)
+		id := enqueueAt(t, db, testStart(), flywheel.InsertOpts{})
+		assert.Equal(t, lines(
+			"the runtime failed, so no attempt of job "+id+" was recorded: jobs: finalize: "+lockedByATransaction,
+			"  the attempt had ended, with no error",
+			openTransactionHint,
+		), failure(t, func(tb testing.TB) {
+			newEnv(tb, db, func(ctx context.Context, job *flywheel.Job[sendReceipt]) (flywheel.Result, error) {
+				return flywheel.Result{}, flywheel.CompleteTx(ctx, begin(t, db), job, flywheel.Result{})
+			}).RunJob(id)
+		}))
+	})
 }
 
 // TestStartIsTheClocksFirstReading proves a clock with a Start reads that, rounded up

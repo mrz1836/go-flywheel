@@ -67,6 +67,7 @@ func behaviors() []behavior {
 		{"transaction rollback", transactionRollback},
 		{"pool", poolWrites},
 		{"pool begins", poolBegins},
+		{"begin takes the write lock", beginTakesTheWriteLock},
 		{"collisions", collisions},
 		{"batch collisions", batchCollisions},
 		{"chunk sizes", chunkSizes},

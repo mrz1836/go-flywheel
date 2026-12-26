@@ -82,7 +82,7 @@ func NormalizeRunTimestamps(ctx context.Context, db Executor) (int64, error) {
 	if err != nil {
 		return changed, fmt.Errorf("flywheel: NormalizeRunTimestamps: %w", err)
 	}
-	timesGateOf(db).done.Store(true)
+	sqliteHandleOf(db).utc.Store(true)
 	return changed, nil
 }
 

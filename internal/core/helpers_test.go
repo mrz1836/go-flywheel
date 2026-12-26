@@ -66,9 +66,8 @@ func newBareSQLite(t testing.TB) *testDB {
 // heartbeat and a scheduler can write while the test reads, each on a connection
 // of its own. The file takes one write transaction at a time, and one begun on the
 // pool is a write from its start. While it is open, a write sent on the pool
-// instead of on the transaction waits out the busy timeout, five seconds, and
-// fails with "database is locked"; a read on the pool sees what was committed
-// before it.
+// instead of on the transaction waits five seconds, and fails with "database is
+// locked"; a read on the pool sees what was committed before it.
 //
 // A test about an in-memory database calls newSingleConnMemoryDB.
 func newDB(t testing.TB) *testDB {

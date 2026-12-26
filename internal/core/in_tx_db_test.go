@@ -103,51 +103,37 @@ func seedTxJob(t *testing.T, db Executor, kind string) string {
 	return row.ID
 }
 
-// TestInTxTakesTheWriteLockTheDSNAsksFor proves inTx begins its transaction
-// the way the connection's DSN says: with _txlock=immediate, SQLite's write
-// lock is held from BEGIN, before any statement, so the serialized claim never
-// has to upgrade a read lock. A second connection that asks for the write lock
-// while the transaction is open, and does not wait, is refused. On a DSN
-// without the parameter the same request succeeds, which is what shows the test
-// can tell the two apart.
-func TestInTxTakesTheWriteLockTheDSNAsksFor(t *testing.T) {
+// TestInTxTakesTheWriteLock proves the transaction inTx begins holds SQLite's
+// write lock from BEGIN, before any statement, whether or not the connection's
+// DSN asks for it with _txlock=immediate, so the serialized claim never has to
+// upgrade a read lock. A second connection that asks for the write lock while the
+// transaction is open, and does not wait, is refused. Once it has ended the same
+// request succeeds, which is what shows the test can tell the two apart.
+func TestInTxTakesTheWriteLock(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name    string
-		txlock  string
-		blocked bool
-	}{
-		{name: "immediate", txlock: "&_txlock=immediate", blocked: true},
-		{name: "deferred", txlock: "", blocked: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, txlock := range map[string]string{"immediate": "&_txlock=immediate", "deferred": ""} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			dsn := fileDSN(t, "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
-			db := openSQLiteRaw(t, dsn+tc.txlock, 0)
+			db := openSQLiteRaw(t, dsn+txlock, 0)
 			require.NoError(t, Migrate(t.Context(), db))
-			other := openSQLiteRaw(t, dsn+"&_pragma=busy_timeout(0)", 1)
-			otherDB := other.sql
-
 			ctx := context.Background()
+			other, err := openSQLiteRaw(t, dsn+"&_pragma=busy_timeout(0)", 1).sql.Conn(ctx)
+			require.NoError(t, err)
+			defer func() { _ = other.Close() }()
+
 			require.NoError(t, inTx(ctx, db, func(Executor) error {
-				conn, err := otherDB.Conn(ctx)
-				require.NoError(t, err)
-				defer func() { _ = conn.Close() }()
-				_, beginErr := conn.ExecContext(ctx, "BEGIN IMMEDIATE")
-				if beginErr == nil {
-					_, err = conn.ExecContext(ctx, "ROLLBACK")
-					require.NoError(t, err)
-				}
-				if tc.blocked {
-					require.Error(t, beginErr, "the write lock is held from BEGIN")
-					var lite interface{ Code() int }
-					require.ErrorAs(t, beginErr, &lite)
-					assert.Equal(t, 5, lite.Code()&0xff, "SQLITE_BUSY: %v", beginErr)
-				} else {
-					assert.NoError(t, beginErr, "a deferred BEGIN takes no lock until a statement runs")
-				}
+				_, err := other.ExecContext(ctx, "BEGIN IMMEDIATE")
+				require.Error(t, err, "the write lock is held from BEGIN")
+				var lite interface{ Code() int }
+				require.ErrorAs(t, err, &lite)
+				assert.Equal(t, 5, lite.Code()&0xff, "SQLITE_BUSY: %v", err)
 				return nil
 			}))
+			_, err = other.ExecContext(ctx, "BEGIN IMMEDIATE")
+			require.NoError(t, err, "the lock is free once the transaction has ended")
+			_, err = other.ExecContext(ctx, "ROLLBACK")
+			require.NoError(t, err)
 		})
 	}
 }

@@ -133,9 +133,9 @@ var _ Limiter = (*DBLimiter)(nil)
 // grants nothing until enough holds are released or expire; it never revokes
 // one.
 //
-// The transaction is one inTx begins on the limiter's executor, so a SQLite
-// DSN's _txlock=immediate takes the write lock at its BEGIN, and its statements
-// are plain SQL on that transaction: seedBucketSQL, lockBucket, then, with a cap in force,
+// The transaction is one inTx begins on the limiter's executor, which on SQLite
+// holds the write lock from its BEGIN, and its statements are plain SQL on that
+// transaction: seedBucketSQL, lockBucket, then, with a cap in force,
 // reclaimHoldsSQL and heldPermitsSQL, updateBucketSQL, and insertHoldSQL for a
 // positive grant under a concurrency cap. Every time they write, and every
 // refill and expiry they compute, counts from now: the context's clock when it
@@ -253,11 +253,10 @@ func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant,
 
 // lockBucket loads the resource's bucket row for update, on ex, the Acquire's
 // transaction: lockBucketSQL, every column read by position. The FOR UPDATE
-// clause is PostgreSQL-only: SQLite has no row lock, but the library opens it
-// with _txlock=immediate so a plain managed transaction is already a BEGIN
-// IMMEDIATE that serializes writers — the same idiom the barrier's parent lock
-// uses. A resource with no bucket row fails with an error satisfying
-// errors.Is(err, sql.ErrNoRows).
+// clause is PostgreSQL-only: SQLite has no row lock, but the transaction holds
+// the file's write lock from its BEGIN (Beginner), which serializes writers — the
+// same idiom the barrier's parent lock uses. A resource with no bucket row fails
+// with an error satisfying errors.Is(err, sql.ErrNoRows).
 //
 // On PostgreSQL it also reads the transaction's now(), which it returns, so a
 // grant that counts from the database's clock costs no statement of its own; on

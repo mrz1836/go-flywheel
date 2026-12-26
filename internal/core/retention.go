@@ -422,9 +422,9 @@ var errParentWaits = errors.New("a parent's barrier waits")
 // transaction rolls back with nothing done and the page is read again the other
 // way; waiting says the page before held one, so this one starts there.
 //
-// The transaction is one inTx begins on db, so a SQLite DSN's _txlock=immediate
-// takes the write lock at its BEGIN, or a savepoint when db is a transaction
-// already. Its statements run on the executor.
+// The transaction is one inTx begins on db, which on SQLite holds the write lock
+// from its BEGIN, or a savepoint when db is a transaction already. Its statements
+// run on the executor.
 //
 // On PostgreSQL the read locks the jobs it takes until the batch commits, so a
 // forced retry or replay can't put one back to work between the read and the

@@ -6,18 +6,20 @@ import "context"
 // noticed before each of fn's statements and never during one: a statement
 // refuses to start on an ended ctx, and one that started runs to its end.
 //
-// Cancelling a statement in flight, or the context an open transaction began on,
-// can make database/sql close the connection, and an in-memory database is gone
-// with its last one. Between two statements fn gives up with ctx's error and its
+// Cancelling a statement in flight can cost the connection: a driver may call an
+// interrupted one unusable, and database/sql closes the one a transaction of its
+// own (BeginTx) was cancelled on. An in-memory database is gone with its last
+// connection. Between two statements fn gives up with ctx's error and its
 // transaction is rolled back, on a connection that stays.
 //
 // Over a *sql.DB, fn runs on one connection of the pool, returned to it after,
 // so that only taking the connection waits for the pool, and ctx ends that wait.
-// Any other executor is used as it is: its wait for a connection, if it has one,
-// is part of a statement.
+// Its transactions wait for the file's lock, not for a turn among the pool's
+// writers (sqliteDBPool). Any other executor is used as it is: its wait for a
+// connection, if it has one, is part of a statement.
 func betweenStatements(ctx context.Context, ex Executor, fn func(Executor) error) error {
 	inner := ex
-	if pool, ok := ex.(*sqlDBPool); ok {
+	if pool, ok := ex.(*sqliteDBPool); ok {
 		conn, err := pool.db.Conn(ctx)
 		if err != nil {
 			return err
@@ -71,7 +73,7 @@ type wholeStatementsPool struct {
 	wholeStatements
 
 	beginner Beginner
-	// handle is the executor the caller gave, which timesGateKey identifies the
+	// handle is the executor the caller gave, which sqliteHandleKey identifies the
 	// database by.
 	handle Executor
 }

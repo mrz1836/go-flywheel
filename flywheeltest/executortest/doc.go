@@ -10,6 +10,10 @@
 //     transaction, beside a write of the caller's own;
 //   - on a pool, each write lands on its own, and a pool that can open a
 //     transaction (flywheel.Beginner) commits and rolls one back;
+//   - on SQLite, a transaction the pool opens takes the write lock as it begins,
+//     so a second one can't begin beside it. Give the suite a pool that can open a
+//     second connection: on one that can't, the second transaction never gets as
+//     far as the lock;
 //   - a unique-key collision, including one with a soft-deleted holder, names
 //     the holder and leaves the caller's transaction usable;
 //   - a batch reports its collisions and names their holders at every chunk
@@ -41,8 +45,8 @@
 // job_runs_job_attempt. The suite creates one table of its own, caller_rows,
 // for the caller's writes. Subtests run one after another, so a factory need not
 // be safe for concurrent use. While a transaction is open the suite reads only
-// through it, so a SQLite database whose writers lock each other out still runs
-// the whole suite.
+// through it, and begins another one only to see it refused, so a SQLite database
+// whose writers lock each other out still runs the whole suite.
 //
 // The package imports only the standard library, the flywheel package and
 // testify, so a test that runs it links no driver or database library it does

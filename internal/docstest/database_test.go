@@ -39,7 +39,7 @@ func TestDatabaseSnippetsCompile(t *testing.T) {
 }
 
 // TestDatabaseSnippetsRun runs the database/sql transaction on SQLite, whose
-// dialect a *sql.Tx can't name for itself.
+// dialect a *sql.Tx can't name for itself, and the one the pool's Begin opens.
 func TestDatabaseSnippetsRun(t *testing.T) {
 	t.Parallel()
 	ctx, sqlDB := t.Context(), flywheeltest.NewSQLDB(t)
@@ -48,6 +48,14 @@ func TestDatabaseSnippetsRun(t *testing.T) {
 	jobs, err := flywheel.ListJobs(ctx, db, flywheel.ListJobsParams{})
 	require.NoError(t, err)
 	require.Len(t, jobs, 1, "the job committed with the transaction")
+
+	_, err = db.Exec(ctx, `CREATE TABLE recipients (email TEXT PRIMARY KEY)`)
+	require.NoError(t, err)
+	require.NoError(t, databaseSQLiteBegin(ctx, db, flywheel.NewClient(db)))
+	jobs, err = flywheel.ListJobs(ctx, db, flywheel.ListJobsParams{})
+	require.NoError(t, err)
+	require.Len(t, jobs, 2, "and so did the second")
+	require.ErrorContains(t, databaseSQLiteBegin(ctx, db, flywheel.NewClient(db)), "UNIQUE constraint failed")
 }
 
 func databasePool(ctx context.Context, dsn string) error {
@@ -98,6 +106,24 @@ func databaseSQLTx(ctx context.Context, sqlDB *sql.DB, client *flywheel.Client) 
 		return err
 	}
 	return tx.Commit()
+	// end snippet
+}
+
+func databaseSQLiteBegin(ctx context.Context, db flywheel.Executor, client *flywheel.Client) error {
+	type SendEmail = databaseSendEmail
+	// snippet:sqlite-begin
+	tx, err := db.(flywheel.Beginner).Begin(ctx) // db is flywheel.WrapSQL(sqlDB)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // does nothing once the commit has landed
+	if _, err := tx.Exec(ctx, "INSERT INTO recipients (email) VALUES ($1)", "a@example.com"); err != nil {
+		return err
+	}
+	if _, err := flywheel.Insert(ctx, client, SendEmail{To: "a@example.com"}, flywheel.InsertOpts{Exec: tx}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx) // the job exists if and only if this commits
 	// end snippet
 }
 

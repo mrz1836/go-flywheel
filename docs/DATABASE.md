@@ -147,8 +147,8 @@ through savepoints, on a client built on your transaction, leaves it usable.
 history, a retention batch, a schema file) opens it on the executor it was handed:
 
 - **On a pool** (a `Beginner`), it begins a transaction through the executor's `Begin`, and commits it when
-  the call succeeds. On SQLite, `WrapSQL`'s `Begin` is `database/sql`'s `BeginTx`, so a DSN's
-  `_txlock=immediate` takes the write lock at its `BEGIN`.
+  the call succeeds. On SQLite, that transaction takes the write lock as it begins
+  ([Writers on SQLite](#writers-on-sqlite)).
 - **On your transaction**, it opens a savepoint inside it, `flywheel_sp_1` (and `flywheel_sp_2` for one inside
   that, and so on), released when the call succeeds, rolled back to and released when it fails. A failure
   rolls back only that call and leaves your transaction usable on PostgreSQL: a control a unique index
@@ -164,6 +164,83 @@ them; built on a transaction, they would commit only when it did. So `NewRunner`
 `NewSQLiteDriver` refuse an executor on a transaction with a `*ValidationError` naming `DB`, and a
 runner and a scheduler also refuse a PostgreSQL driver built on one, naming `Driver`. `NewClient` takes either:
 a client built on your transaction enqueues on it.
+
+### Writers on SQLite
+
+A SQLite file has one writer at a time. `WrapSQL` over a SQLite `*sql.DB` is built around that, whatever the DSN
+says:
+
+- **A transaction takes the write lock as it begins,** with `BEGIN IMMEDIATE`, even one that only reads. A
+  transaction that reads first and asks for the lock later is refused when another writer got in between, however
+  long the busy timeout is.
+- **Writers take turns,** in the order they come. A transaction has its turn until it ends, an `Exec` until it
+  returns, and a `Query` or `QueryRow` that begins with `INSERT`, `UPDATE`, `DELETE` or `REPLACE` until its rows are
+  closed or its row is scanned. Every `WrapSQL` over one `*sql.DB` shares the turns.
+- **A write gives up on a transaction that stays open.** It waits as long as the writers before it keep finishing.
+  When one of them keeps a transaction, or the rows of a write, open for five seconds while it waits, it fails with
+  `database is locked (5) (SQLITE_BUSY)` and says what it waited for. It fails the same way when its turn has come and
+  no connection of the pool is free for five seconds.
+- **Any other read takes no turn.** It runs beside an open transaction, and sees what was committed before it. It
+  needs a connection all the same, and waits for one until its context ends.
+
+**While your transaction is open, run every statement on it,** the runtime's calls too:
+
+<!-- snippet:sqlite-begin -->
+```go
+tx, err := db.(flywheel.Beginner).Begin(ctx) // db is flywheel.WrapSQL(sqlDB)
+if err != nil {
+    return err
+}
+defer func() { _ = tx.Rollback(ctx) }() // does nothing once the commit has landed
+if _, err := tx.Exec(ctx, "INSERT INTO recipients (email) VALUES ($1)", "a@example.com"); err != nil {
+    return err
+}
+if _, err := flywheel.Insert(ctx, client, SendEmail{To: "a@example.com"}, flywheel.InsertOpts{Exec: tx}); err != nil {
+    return err
+}
+return tx.Commit(ctx) // the job exists if and only if this commits
+```
+
+A statement sent on the pool instead doesn't see what the transaction has written. A write also gets in the way of the
+transaction, and how depends on what began it:
+
+| Your transaction | The write on the pool |
+|---|---|
+| begun with `Begin` | fails after five seconds |
+| begun with `sqlDB.BeginTx`, and holding the write lock | waits out its connection's busy timeout, then fails |
+| begun with `sqlDB.BeginTx`, and it has only read | succeeds, and the transaction's own next write fails with `database is locked (517)` |
+
+On a pool of one connection, the transaction has the only one. A write on the pool then fails after five seconds, and a
+read waits until its context ends.
+
+How a transaction ends:
+
+- **With the context you passed to `Begin`.** When that context ends first, the transaction is rolled back, so one that
+  is forgotten doesn't hold the file for ever. `Commit` ends the transaction whatever it returns: when it fails, or the
+  context you passed to `Commit` has ended, everything is rolled back.
+- **At an error SQLite may have ended it for.** SQLite rolls a transaction back by itself when a statement is
+  interrupted, the disk is full, or a read or write of the file fails, and the next statement would then commit on its
+  own. After such an error, or a context that ended during a statement, the transaction takes no more statements, and
+  `Commit` returns that error and rolls back. The errors are known by their `Code()` method. `mattn/go-sqlite3` has a
+  field instead, so with that driver only an ended context stops the transaction: roll back after any error.
+- **When your own SQL asks for it,** with `RAISE(ROLLBACK)` in a trigger or `INSERT OR ROLLBACK`. The error of that
+  statement doesn't say that the transaction is gone, and any statement after it commits on its own. So roll back after
+  any error here too. `Commit` or `Rollback` then returns an error that says `no transaction is active`.
+
+**What has no part in the turns:** another process, another `*sql.DB` on the same file, a transaction begun with
+`sqlDB.BeginTx`, your ORM's included, and a write that begins with `WITH`. The file's own lock keeps them apart, and
+each waits for it up to its connection's busy timeout.
+
+- **Over a `*sql.Conn`,** a transaction is the same, and takes no turn. Pass `WithDialect(DialectSQLite)`: without it,
+  `WrapSQL` takes the connection for PostgreSQL, and `Begin` takes no lock. The end of the transaction leaves your
+  connection open, and `Close` on the connection waits for that end.
+- **A transaction begun with `sqlDB.BeginTx`** begins as your DSN says. Put `_txlock=immediate` in the DSN if it reads
+  before it writes.
+- **To read several things as they were at one moment** without holding up the writers, use `sqlDB.BeginTx` on a DSN
+  without `_txlock=immediate`.
+- **A database in memory needs a pool of one connection,** `sqlDB.SetMaxOpenConns(1)`: each connection to `:memory:`
+  opens a database of its own, and two connections to a shared cache get in each other's way in ways a busy timeout
+  doesn't cover. `NewSQLiteDriver` refuses a larger pool.
 
 ## Examples
 
@@ -326,7 +403,7 @@ its commit has landed the runner skips the finalize: one read in place of five o
 The lease sweep (`Scheduler.Sweep`, through the driver's `Sweep`) reclaims the jobs whose lease expired, in
 batches of `DriverOpts.SweepBatchSize`, and `DBLimiter` admits work against budgets every process sharing the
 database sees. Both run plain SQL on the executor they were built on, a pool, each batch and each call in one
-transaction the core begins on it, so a SQLite DSN's `_txlock=immediate` takes the write lock at its `BEGIN`:
+transaction the core begins on it, which on SQLite holds the write lock from its `BEGIN`:
 
 | Call | PostgreSQL | SQLite |
 |---|---|---|
@@ -400,10 +477,8 @@ transaction of the old leader still holding the row, and evaluates its `WHERE` a
 it. A renewal and a resign set no key column and take `FOR NO KEY UPDATE`, which `FOR KEY SHARE` allows, so the
 leader's own passes never hold up its renewal. The `set_config` is transaction-local: a pass's transaction may
 sit idle for one lease, and a leader frozen inside one has its session ended by the server instead of holding
-the row until it wakes. On SQLite, a transaction begun with `_txlock=immediate` holds the file's write lock
-from its `BEGIN`, so a takeover's write waits for it; on a deferred one, a takeover committed after the check
-fails the pass's first write with `SQLITE_BUSY_SNAPSHOT`. `TestTakeoverWaitsForThePassInFlightPostgres` pins
-the PostgreSQL locks.
+the row until it wakes. On SQLite, the pass's transaction holds the file's write lock from its `BEGIN`, so a
+takeover's write waits for it. `TestTakeoverWaitsForThePassInFlightPostgres` pins the PostgreSQL locks.
 
 **What is fenced.** Every transaction a leader's pass begins: each sweep batch, each retention and
 control-history batch, each rolled hour, a fire's history, and a queue sample, which is one transaction for
@@ -525,10 +600,9 @@ dialects.
 ## What the controls run
 
 The controls run plain SQL on the executor they were given. Each change is one transaction the core begins on
-it (`BEGIN` on a pool, so a SQLite DSN's `_txlock=immediate` applies), or a savepoint in yours when a control
-is handed your transaction, so a refused control leaves that transaction usable on PostgreSQL; a batched
-control opens one per batch. The counts below leave out the `BEGIN` and `COMMIT`, or the savepoint's own
-statements:
+it (`BEGIN` on a pool), or a savepoint in yours when a control is handed your transaction, so a refused control
+leaves that transaction usable on PostgreSQL; a batched control opens one per batch. The counts below leave out the
+`BEGIN` and `COMMIT`, or the savepoint's own statements:
 
 | Call | In each transaction | Statements |
 |---|---|---|
@@ -662,7 +736,7 @@ so a partial index can match them, and every other value is bound.
 ## Dialect rules
 
 - **Locking.** `FOR UPDATE SKIP LOCKED` and `FOR UPDATE` are PostgreSQL's. SQLite serializes writers, and
-  the claim takes the write lock up front on a `_txlock=immediate` connection, so it needs neither.
+  every transaction the core begins takes the write lock up front, so it needs neither.
 - **JSON.** `args`, `metadata` and `tags` are bound as text: PostgreSQL parses them as `jsonb`, SQLite
   stores them as written.
 - **Timestamps on SQLite are text,** compared as text, so their exact bytes decide sort order and range
@@ -825,9 +899,9 @@ if err := flywheel.CancelJob(ctx, ex, staleID); err != nil { // a savepoint in t
 return nil // your ORM commits
 ```
 
-The ORM still commits or rolls back the transaction it opened; the executor never does. On SQLite, the pool is
-the one the ORM opened, with its DSN, so `_txlock=immediate` in that DSN still takes the write lock at each
-`BEGIN` the core sends.
+The ORM still commits or rolls back the transaction it opened; the executor never does. On SQLite, the
+transactions the core begins take the write lock whatever the DSN says. Those the ORM begins follow the DSN: put
+`_txlock=immediate` in it if they read before they write ([Writers on SQLite](#writers-on-sqlite)).
 
 - **Wrap the `*sql.DB`, not a type the ORM puts in front of it.** An ORM may keep its pool behind a type of its
   own, a prepared-statement cache for one. `WrapSQL` runs statements through any value with `ExecContext`,
@@ -897,6 +971,11 @@ its release fail; a setting; a statement plan cached before a column was added) 
 second `Close` must do nothing. `WrapSQL` over a `*sql.DB` and `pgxexec.Wrap` over a `*pgxpool.Pool` work this
 way. An adapter over a transaction implements neither `Beginner` nor `ConnPinner`.
 
+**On SQLite, `Begin` must take the write lock.** Begin each transaction with `BEGIN IMMEDIATE`, or with whatever your
+driver has for it, both on the pool and on a connection it lends. The runtime's transactions read before they write, so
+they need it ([Writers on SQLite](#writers-on-sqlite)), and nothing checks it at run time. The conformance suite below
+does, on a pool that can open a second connection.
+
 **Implement `NotificationWaiter` on the `PinnedConn` if a `Wakeups` hub will listen through your adapter.** A hub
 with `WakeupsOpts.Listen` runs `LISTEN` on the connection `PinConn` lends, then waits on it:
 
@@ -920,9 +999,9 @@ type Notification struct {
 (`github.com/jackc/pgx/v5/stdlib`); `WrapSQL` on any other driver returns `errors.ErrUnsupported`.
 
 The [`flywheeltest/executortest`](../flywheeltest/executortest) package is a conformance suite for an adapter:
-transactions that commit and roll back, collisions and their holders, every chunk size, JSON, NULLs,
-timestamps to the microsecond, error mapping, cancellation, and the statement count. Run it from your
-adapter's tests with a factory that opens a fresh database:
+transactions that commit and roll back, the write lock a SQLite transaction takes as it begins, collisions and their
+holders, every chunk size, JSON, NULLs, timestamps to the microsecond, error mapping, cancellation, and the statement
+count. Run it from your adapter's tests with a factory that opens a fresh database:
 
 ```go
 func TestMyAdapter(t *testing.T) {

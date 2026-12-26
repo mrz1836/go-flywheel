@@ -72,22 +72,39 @@ func afterAuditDeletes(t *testing.T, db Executor, fn func()) {
 	}})
 }
 
-// cancelAfterContext is a context whose Err reports cancellation once cancel
-// is called, while Done never closes: a statement already running is not cut
-// short, and the cancellation shows at the next check between batches.
-type cancelAfterContext struct {
-	context.Context
+// onCommitDB is a test database that calls committed after each transaction
+// begun on it commits.
+type onCommitDB struct {
+	*testDB
 
-	cancelled atomic.Bool
+	committed func()
 }
 
-func (c *cancelAfterContext) cancel() { c.cancelled.Store(true) }
-
-func (c *cancelAfterContext) Err() error {
-	if c.cancelled.Load() {
-		return context.Canceled
+// Begin implements Beginner.
+func (db *onCommitDB) Begin(ctx context.Context) (TxExecutor, error) {
+	tx, err := db.testDB.Begin(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return c.Context.Err()
+	return &onCommitTx{TxExecutor: tx, committed: db.committed}, nil
+}
+
+type onCommitTx struct {
+	TxExecutor
+
+	committed func()
+}
+
+// Dialect implements DialectProvider.
+func (tx *onCommitTx) Dialect() Dialect { return dialectOf(tx.TxExecutor) }
+
+// Commit implements TxExecutor.
+func (tx *onCommitTx) Commit(ctx context.Context) error {
+	err := tx.TxExecutor.Commit(ctx)
+	if err == nil {
+		tx.committed()
+	}
+	return err
 }
 
 // TestDeleteAuditEntriesPrunesOnlyOlderEntriesInBatches proves the prune deletes
@@ -127,10 +144,10 @@ func TestDeleteAuditEntriesPrunesOnlyOlderEntriesInBatches(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		seedAgedAuditEntries(t, db, cutoff)
-		ctx := &cancelAfterContext{Context: context.Background()}
-		afterAuditDeletes(t, db, ctx.cancel)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 
-		n, err := DeleteAuditEntriesWithOptions(ctx, db, cutoff, RetentionOpts{BatchSize: 2})
+		n, err := DeleteAuditEntriesWithOptions(ctx, &onCommitDB{testDB: db, committed: cancel}, cutoff, RetentionOpts{BatchSize: 2})
 		require.ErrorIs(t, err, context.Canceled)
 		assert.Contains(t, err.Error(), "cancelled after 2 deleted")
 		assert.EqualValues(t, 2, n, "the first batch committed")
