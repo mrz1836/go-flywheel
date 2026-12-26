@@ -32,11 +32,9 @@ func TestWaitForJobFollowsARealRunnerPostgres(t *testing.T) {
 	assertWaitFollowsARealRunner(t, db, fastPostgresRunner(t, db))
 }
 
-// TestEnqueueOrJoinThenWaitRunsTheWorkOncePostgres races 20 callers to
-// enqueue-or-join one subject under a UniqueActiveKey, then wait: one insert
-// lands, the other 19 name it and join, and the work runs once.
+// TestEnqueueOrJoinThenWaitRunsTheWorkOncePostgres races the callers on PostgreSQL.
 func TestEnqueueOrJoinThenWaitRunsTheWorkOncePostgres(t *testing.T) {
 	t.Parallel()
 	db := NewPostgresIsolatedDB(t)
-	assertEnqueueOrJoinRunsTheWorkOnce(t, db, fastPostgresRunner(t, db), 20, true)
+	assertEnqueueOrJoinRunsTheWorkOnce(t, db, fastPostgresRunner(t, db))
 }

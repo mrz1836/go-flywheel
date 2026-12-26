@@ -62,16 +62,15 @@ func registryRunner(t *testing.T, db core.Executor) *hostedRunner {
 	t.Helper()
 	reg := core.NewRegistry()
 	core.Register(reg, &mailWorker{release: make(chan struct{})})
-	driver, concurrency := core.NewPostgresDriver(db), 3
+	driver := core.NewPostgresDriver(db)
 	if isSQLite(db) {
 		var err error
 		driver, err = core.NewSQLiteDriverWithOptions(db, core.SQLiteOpts{SkipPragmaCheck: true})
 		require.NoError(t, err)
-		concurrency = 1
 	}
 	hr, err := newHostedRunner(core.RunnerConfig{
 		Name: "mailer", DB: db, Driver: driver, Registry: reg, Queues: []string{"mail"},
-		ClaimAnyClass: true, Concurrency: concurrency,
+		ClaimAnyClass: true, Concurrency: 3,
 	})
 	require.NoError(t, err)
 	return hr

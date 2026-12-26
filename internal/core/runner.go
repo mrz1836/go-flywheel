@@ -250,10 +250,16 @@ type RunnerConfig struct {
 	// Concurrency is the maximum number of jobs this Runner runs at once — its
 	// pool size. The Runner claims to fill its free slots and dispatches each
 	// job independently, so a slow job occupies one slot rather than stalling
-	// the others. A SQLite driver requires 1.
+	// the others. Zero, or less, is 1, on PostgreSQL and on SQLite.
 	//
 	// At 1 the Runner dispatches inline on its own loop goroutine: one job in
-	// flight, sequential, no goroutine per job.
+	// flight, sequential, no goroutine per job. Above 1 workers run beside each
+	// other, so what they share must be safe for that.
+	//
+	// On SQLite the workers run side by side and the writes to the file take
+	// turns: the Runner's claims, renewals and finalizes, and the workers' own. So
+	// more slots help jobs that wait, on a request or a command, and jobs that
+	// compute. They do little for jobs that mostly write to the same file.
 	Concurrency int
 	// ClaimBatchSize caps how many jobs one Dequeue asks for. Zero (the default)
 	// claims exactly the number of free slots, which is right for almost every
@@ -446,11 +452,6 @@ type Runner struct {
 // one for DB's dialect, whose own refusals it returns: ErrSQLitePragma for a
 // SQLite connection the driver cannot run on, and ErrUnsupportedDialect.
 //
-// It returns ErrSQLiteConcurrency when a SQLite driver, given or selected, is
-// wired with Concurrency greater than 1: the SQLite claim is a serialized
-// SELECT-then-UPDATE with no SKIP LOCKED, so it is only correct with a single
-// claimant.
-//
 // A Runner outlives any transaction and begins its own on every claim and
 // finalize, so cfg.DB must be able to begin one (a Beginner, such as a wrapped
 // pool), and so must the executor a built-in Driver was built on: an executor
@@ -490,9 +491,6 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	}
 	if cfg.CancelOnLostClaim && cfg.HeartbeatInterval < 0 {
 		return nil, errRunnerCancelOnLostClaimNeedsHeartbeat
-	}
-	if _, isSQLite := builtinDriver(cfg.Driver).(*sqliteDriver); isSQLite && cfg.Concurrency > 1 {
-		return nil, ErrSQLiteConcurrency
 	}
 	chain, err := composeMiddleware(cfg.Middleware)
 	if err != nil {

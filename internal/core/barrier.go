@@ -111,8 +111,9 @@ func resolveBarrierColumns(ctx context.Context, ex Executor, raw RawJob, b *Barr
 // the fast gate, having taken no lock and issued no completion count. When a barrier
 // is declared it serializes concurrent completion checks on the parent row: without
 // that, two children becoming terminal at once could each see the other as still
-// pending under READ COMMITTED and neither fire. On SQLite the single-writer model
-// already serializes those writes, so the row lock is taken on PostgreSQL alone.
+// pending under READ COMMITTED and neither fire. On SQLite each of those transactions
+// holds the file's write lock from its start, so the row lock is taken on PostgreSQL
+// alone.
 //
 // Its statements are plain SQL on ex, each on the parent's row by its id, and a
 // soft-deleted parent's barrier does not fire: the gate (barrierGateSQL), the locked re-read

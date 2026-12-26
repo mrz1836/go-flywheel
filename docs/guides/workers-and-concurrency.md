@@ -113,9 +113,8 @@ job finalizes. One slow job holds one slot, never the loop: at `Concurrency: 8`,
 the other seven slots claiming and running throughout. An operator can cap a queue lower while the runner runs:
 see [Changing limits at runtime](limits-and-admission.md#changing-limits-at-runtime).
 
-At `Concurrency: 1`, the default, a runner runs each job on its own loop goroutine, strictly one after another.
-SQLite requires it: `NewRunner` returns `ErrSQLiteConcurrency` otherwise, because the SQLite claim is a
-serialized SELECT-then-UPDATE with no `SKIP LOCKED`.
+At `Concurrency: 1`, the default on PostgreSQL and on SQLite, a runner runs each job on its own loop goroutine,
+strictly one after another. Above 1, workers run beside each other, so whatever they share must be safe for that.
 
 <!-- snippet:pool-config -->
 ```go
@@ -143,6 +142,34 @@ cfg := flywheel.RunnerConfig{
     MaxRetryBackoff:  30 * time.Minute,
 }
 ```
+
+### Choosing the number of slots
+
+It depends on what a job spends its time on:
+
+| A job mostly | Slots |
+|---|---|
+| waits: for a request, a command, another service | many. A waiting job costs this machine little, so the limit is what the other side can take |
+| computes | about as many as the CPUs you want to give to jobs |
+| writes to the database its jobs are in | on PostgreSQL, as many as its connections and its disk can take. On SQLite, a few: more bring little |
+
+- **On PostgreSQL, size the connection pool with the slots.** A runner needs a connection for each of them, and one for
+  its claims ([Tuning](../TUNING.md#concurrency-pool-size-and-the-connection-pool)).
+- **On SQLite, jobs run side by side and writes take turns.** A file takes one write at a time, so the runner's claims,
+  renewals and finalizes, and what your workers write to the same file, go one after another. The runner's own are short,
+  and one claim fills every free slot, so even quick jobs gain from a few slots. Leave the connection pool uncapped
+  ([the SQLite checklist](../RUNBOOK.md#embedder-sqlite-checklist)).
+- **Keep a worker's transaction on a SQLite file short.** While it holds the write lock, no job on that file is claimed,
+  renewed or recorded. Do the slow part first, then begin, write and commit. If a transaction is held for longer than the
+  lease and the reclaim grace, 90 seconds at the defaults, the sweep can take jobs that are still running, and they run
+  a second time.
+- **On SQLite, prefer more slots to more runners.** Each runner's polls take a turn at the file, also when there is
+  nothing to claim. Start a second runner for a queue that must have slots of its own.
+
+**A worker that waits for another job takes two slots.** `WaitForJob` on a job in the worker's own queue needs a slot
+free to run that job in, and when every slot holds a worker that waits, none of them ever ends. It also needs a runner in
+`Run`, as a `Node`'s are. `RunUntilIdle`, once it finds nothing to claim, waits for its running jobs to end before it
+looks again. To go on when other jobs are done without holding a slot, use a [barrier](batches-and-barriers.md).
 
 <br>
 

@@ -438,7 +438,6 @@ var (
 	ErrRunAlreadyRecorded = core.ErrRunAlreadyRecorded
 	ErrRunNotFound        = core.ErrRunNotFound
 	ErrRunnerStopped      = core.ErrRunnerStopped
-	ErrSQLiteConcurrency  = core.ErrSQLiteConcurrency
 	ErrSQLitePragma       = core.ErrSQLitePragma
 	ErrSchemaIncompatible = core.ErrSchemaIncompatible
 	ErrSchemaOutdated     = core.ErrSchemaOutdated

@@ -97,7 +97,7 @@ func newCrashNodeLeased(db flywheel.Executor, reg *flywheel.Registry, lease, hea
 }
 
 // newCrashNodeLeasedConcurrent is newCrashNodeLeased with the runner's concurrency
-// given, for a child that holds several jobs at once. SQLite allows one.
+// given, for a child that holds several jobs at once.
 func newCrashNodeLeasedConcurrent(
 	db flywheel.Executor, reg *flywheel.Registry, lease, heartbeat time.Duration, concurrency int,
 ) (*flywheel.Node, error) {

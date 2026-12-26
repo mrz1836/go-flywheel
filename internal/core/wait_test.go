@@ -504,16 +504,14 @@ func enqueueOrJoin(ctx context.Context, c *Client, args waitArgs, key string) (s
 	return "", errors.New("enqueue or join: the key changed hands twice")
 }
 
-// assertEnqueueOrJoinRunsTheWorkOnce has callers enqueue-or-join one subject
-// while a runner works it, then wait, and proves the work ran once: every caller
-// resolves to the same job and sees it succeed. The worker holds its one run
-// until every caller has joined, so no caller can arrive after the job finished
-// and legitimately start a second run. Concurrent callers race the insert; the
-// others join one at a time.
-func assertEnqueueOrJoinRunsTheWorkOnce(
-	t *testing.T, db Executor, newRunner func(*Registry) *Runner, callers int, concurrent bool,
-) {
+// assertEnqueueOrJoinRunsTheWorkOnce races 20 callers to enqueue-or-join one subject
+// under a UniqueActiveKey, while a runner works it, then has them wait, and proves the
+// work ran once: one insert lands, and every caller resolves to that job and sees it
+// succeed. The worker holds its one run until every caller has joined, so no caller
+// can arrive after the job finished and legitimately start a second run.
+func assertEnqueueOrJoinRunsTheWorkOnce(t *testing.T, db Executor, newRunner func(*Registry) *Runner) {
 	t.Helper()
+	const callers = 20
 	w := &waitWorker{gate: make(chan struct{})}
 	reg := NewRegistry()
 	Register(reg, w)
@@ -525,33 +523,20 @@ func assertEnqueueOrJoinRunsTheWorkOnce(
 	ids := make([]string, callers)
 	views := make([]JobView, callers)
 	errs := make([]error, callers)
-	if concurrent {
-		var joined, waited sync.WaitGroup
-		joined.Add(callers)
-		waited.Add(callers)
-		for i := range callers {
-			go func() {
-				defer waited.Done()
-				ids[i], errs[i] = enqueueOrJoin(ctx, c, waitArgs{Subject: "repo-1"}, "sync:repo-1")
-				joined.Done()
-				if errs[i] == nil {
-					views[i], errs[i] = WaitForJobWithOptions(ctx, db, ids[i], waitPoll)
-				}
-			}()
-		}
-		joined.Wait()
-		close(w.gate)
-		waited.Wait()
-	} else {
-		for i := range callers {
+	var joined, waited sync.WaitGroup
+	joined.Add(callers)
+	for i := range callers {
+		waited.Go(func() {
 			ids[i], errs[i] = enqueueOrJoin(ctx, c, waitArgs{Subject: "repo-1"}, "sync:repo-1")
-			require.NoError(t, errs[i])
-		}
-		close(w.gate)
-		for i := range callers {
-			views[i], errs[i] = WaitForJobWithOptions(ctx, db, ids[i], waitPoll)
-		}
+			joined.Done()
+			if errs[i] == nil {
+				views[i], errs[i] = WaitForJobWithOptions(ctx, db, ids[i], waitPoll)
+			}
+		})
 	}
+	joined.Wait()
+	close(w.gate)
+	waited.Wait()
 
 	for i := range callers {
 		require.NoError(t, errs[i], "caller %d", i)
@@ -568,5 +553,7 @@ func assertEnqueueOrJoinRunsTheWorkOnce(
 func TestEnqueueOrJoinThenWaitRunsTheWorkOnce(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	assertEnqueueOrJoinRunsTheWorkOnce(t, db, func(reg *Registry) *Runner { return rwRunner(t, db, reg) }, 5, false)
+	assertEnqueueOrJoinRunsTheWorkOnce(t, db, func(reg *Registry) *Runner {
+		return rwRunner(t, db, reg, func(cfg *RunnerConfig) { cfg.Concurrency = 4 })
+	})
 }

@@ -831,7 +831,7 @@ func TestNewLeavesTheConfigAlone(t *testing.T) {
 	// Room after the last entry is where an append to the caller's slice would go.
 	list := []flywheel.Middleware{count, count, nil, nil}
 	cfg.Middleware = list[:2]
-	cfg.Concurrency = 8 // which SQLite refuses
+	cfg.Concurrency = 8
 	for range 2 {
 		env := flywheeltest.New(t, flywheeltest.Config{Runner: cfg})
 		flywheeltest.Work(env, sendReceipt{}, flywheel.InsertOpts{}).Require(t, flywheel.StateSucceeded)

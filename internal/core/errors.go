@@ -345,11 +345,6 @@ func (e *SchemaIncompatibleError) Error() string {
 // Unwrap exposes ErrSchemaIncompatible for errors.Is.
 func (e *SchemaIncompatibleError) Unwrap() error { return ErrSchemaIncompatible }
 
-// ErrSQLiteConcurrency is returned by NewRunner when a SQLite driver is wired
-// with a concurrency greater than 1 — SQLite serializes writers and a second
-// concurrent dequeue would deadlock.
-var ErrSQLiteConcurrency = errors.New("jobs: sqlite driver requires concurrency 1")
-
 // ErrSQLitePragma reports a SQLite connection missing a pragma the runtime's
 // serialized claim needs (WAL for a file database, a positive busy_timeout, a
 // safe synchronous level). NewSQLiteDriver and NewSQLiteDriverWithOptions return

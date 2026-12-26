@@ -267,12 +267,11 @@ func ExampleNewNode() {
 	}
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
-			DB:       db,
-			Driver:   driver,
-			Registry: reg,
-			Queues:   []string{"default", "periodic"},
-			// SQLite is single-writer: keep Concurrency at 1 and claim every class.
-			Concurrency:   1,
+			DB:            db,
+			Driver:        driver,
+			Registry:      reg,
+			Queues:        []string{"default", "periodic"},
+			Concurrency:   8, // up to eight jobs side by side
 			ClaimAnyClass: true,
 		}},
 		// The runner's Driver, so whatever wraps it sees the lease sweep too.

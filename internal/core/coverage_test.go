@@ -184,9 +184,8 @@ func TestNewRunnerRejectsMissingDependencies(t *testing.T) {
 
 // --- one batch and one step via a fake driver -------------------------------
 
-// fakeDriver is an in-memory Driver double that lets the runner be exercised at
-// Concurrency > 1 (which the SQLite driver forbids) and lets stub/dequeue error
-// paths be forced deterministically.
+// fakeDriver is an in-memory Driver double that serves the runner a fixed batch and
+// lets stub/dequeue error paths be forced deterministically.
 type fakeDriver struct {
 	mu          sync.Mutex
 	batch       []RawJob

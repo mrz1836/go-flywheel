@@ -128,9 +128,8 @@ func TestNodeProcessesEnqueuedBatch(t *testing.T) {
 		ids[i] = id
 	}
 
-	// A single SQLite runner (SQLite serializes writers, so one is the supported
-	// shape) drains the whole batch. Multiple-runner concurrency is exercised on
-	// Postgres in the integration suite.
+	// One runner of one slot drains the whole batch. Several, of several slots, are in
+	// slots_test.go.
 	node, err := NewNode(NodeConfig{Runners: []core.RunnerConfig{sqliteRunner(t, db, reg)}})
 	require.NoError(t, err)
 

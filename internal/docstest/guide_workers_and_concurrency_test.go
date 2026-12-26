@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -119,23 +120,27 @@ func replaceSecrets(secrets *workers.Secrets) error {
 	return err
 }
 
-// TestGuideWorkersPool builds a Runner from the guide's settings on a
-// PostgreSQL driver, which opens nothing until it runs, and checks that SQLite
-// refuses the same concurrency.
+// TestGuideWorkersPool runs eight jobs at once on a Runner with the guide's settings:
+// none ends before all of them have started.
 func TestGuideWorkersPool(t *testing.T) {
 	t.Parallel()
 	db := flywheeltest.NewDB(t)
 	cfg := workersPoolConfig()
 	cfg.DB, cfg.Registry, cfg.Queues = db, flywheel.NewRegistry(), []string{"default"}
-
-	cfg.Driver = flywheel.NewPostgresDriver(db)
-	_, err := flywheel.NewRunner(cfg)
+	var together sync.WaitGroup
+	together.Add(cfg.Concurrency)
+	flywheel.RegisterFunc(cfg.Registry, func(context.Context, *flywheel.Job[SummarizeDoc]) (flywheel.Result, error) {
+		together.Done()
+		together.Wait()
+		return flywheel.Result{}, nil
+	})
+	for range cfg.Concurrency {
+		_, err := flywheel.Insert(t.Context(), flywheel.NewClient(db), SummarizeDoc{DocID: "d1"}, flywheel.InsertOpts{})
+		require.NoError(t, err)
+	}
+	runner, err := flywheel.NewRunner(cfg)
 	require.NoError(t, err)
-
-	cfg.Driver, err = flywheel.NewSQLiteDriver(db)
-	require.NoError(t, err)
-	_, err = flywheel.NewRunner(cfg)
-	require.ErrorIs(t, err, flywheel.ErrSQLiteConcurrency)
+	require.NoError(t, runner.RunUntilIdle(t.Context()))
 }
 
 // TestGuideWorkersDrain runs the guide's stop and drain on an idle Runner: it

@@ -105,7 +105,6 @@ func main() {
 	conn, err := sql.Open("sqlite", "file:flywheel.db?_pragma=journal_mode(WAL)"+
 		"&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate")
 	check(err)
-	conn.SetMaxOpenConns(1) // SQLite has one writer
 	db := flywheel.WrapSQL(conn)
 	check(flywheel.Migrate(ctx, db)) // create flywheel's tables
 
@@ -120,7 +119,7 @@ func main() {
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
 			DB: db, Registry: registry,
-			Queues: []string{"default"}, Concurrency: 1, ClaimAnyClass: true,
+			Queues: []string{"default"}, Concurrency: 4, ClaimAnyClass: true,
 		}},
 		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: client}, // recovers crashed jobs
 	})
@@ -164,7 +163,7 @@ jobs](docs/guides/testing.md).
 <summary><b>Use PostgreSQL</b></summary>
 <br>
 
-Wrap a [pgx](https://github.com/jackc/pgx) pool in place of the SQLite handle, and raise `Concurrency`:
+Wrap a [pgx](https://github.com/jackc/pgx) pool in place of the SQLite handle:
 
 <!-- snippet:postgres -->
 ```go
@@ -220,8 +219,9 @@ return tx.Commit(ctx)
 - **Make side effects safe to repeat.** A process can die after the work is done and before that is recorded, so a
   worker can run twice for one job. [The exactly-once contract](docs/CONTRACT.md) says what is guaranteed, and what
   helps.
-- **SQLite suits one process** running one job at a time. Use PostgreSQL to run jobs concurrently, or in several
-  processes. [Compatibility](docs/COMPATIBILITY.md#supported-versions) lists the supported versions.
+- **SQLite suits one machine.** Jobs run side by side, in one process or several, but writes to the file take turns. Use
+  PostgreSQL for workers on several machines, or for jobs that mostly write to the database.
+  [Compatibility](docs/COMPATIBILITY.md#supported-versions) lists the supported versions.
 
 </details>
 

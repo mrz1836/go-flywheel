@@ -260,15 +260,15 @@ func TestModerncCancelledBeginOnAConnection(t *testing.T) {
 	}
 }
 
-// runner builds a runner over ex for sendReport jobs, one at a time.
-func runner(t *testing.T, ex flywheel.Executor, work func() error) *flywheel.Runner {
+// runner builds a runner over ex for sendReport jobs, slots of them at a time.
+func runner(t *testing.T, ex flywheel.Executor, slots int, work func(ctx context.Context) error) *flywheel.Runner {
 	t.Helper()
 	reg := flywheel.NewRegistry()
-	flywheel.RegisterFunc(reg, func(context.Context, *flywheel.Job[sendReport]) (flywheel.Result, error) {
-		return flywheel.Result{}, work()
+	flywheel.RegisterFunc(reg, func(ctx context.Context, _ *flywheel.Job[sendReport]) (flywheel.Result, error) {
+		return flywheel.Result{}, work(ctx)
 	})
 	r, err := flywheel.NewRunner(flywheel.RunnerConfig{
-		DB: ex, Registry: reg, Queues: []string{"default"}, Concurrency: 1, PollInterval: 5 * time.Millisecond,
+		DB: ex, Registry: reg, Queues: []string{"default"}, Concurrency: slots, PollInterval: 5 * time.Millisecond,
 	})
 	require.NoError(t, err)
 	return r
@@ -291,30 +291,94 @@ func count(t *testing.T, ex flywheel.Executor, from string) int {
 	return n
 }
 
-// TestModerncLosesNoFinalizeWithoutTxlock proves runners that share a file finish
-// every job in one attempt on this driver, though the DSN has no _txlock.
-func TestModerncLosesNoFinalizeWithoutTxlock(t *testing.T) {
-	t.Parallel()
-	_, ex := openMigrated(t, filepath.Join(t.TempDir(), "jobs.db"))
-	const jobs, runners = 200, 8
-	items := make([]flywheel.BatchItem, jobs)
+// insertReports enqueues n sendReport jobs on ex.
+func insertReports(t *testing.T, ex flywheel.Executor, n int) {
+	t.Helper()
+	items := make([]flywheel.BatchItem, n)
 	for i := range items {
 		items[i] = flywheel.BatchItem{Kind: sendReport{}.Kind(), Args: []byte(`{}`)}
 	}
 	_, err := flywheel.InsertMany(t.Context(), flywheel.NewClient(ex), items, flywheel.BatchOpts{})
 	require.NoError(t, err)
+}
+
+// requireEachRanOnce asserts that all n jobs succeeded, each in the one attempt it had.
+func requireEachRanOnce(t *testing.T, ex flywheel.Executor, n int) {
+	t.Helper()
+	assert.Equal(t, n, count(t, ex, `jobs WHERE state = 'succeeded'`))
+	assert.Equal(t, n, count(t, ex, `job_runs WHERE outcome = 'success'`))
+	assert.Equal(t, n, count(t, ex, `job_runs`))
+}
+
+// TestModerncRunsJobsSideBySide proves a runner of several slots runs that many jobs
+// at once on this driver, on a pool of many connections and of one, and on a database
+// in memory: no job starts its work before four are at it.
+func TestModerncRunsJobsSideBySide(t *testing.T) {
+	t.Parallel()
+	const slots, jobs = 4, 40
+	for name, open := range map[string]func(t *testing.T) flywheel.Executor{
+		"a file": func(t *testing.T) flywheel.Executor {
+			t.Helper()
+			_, ex := openMigrated(t, filepath.Join(t.TempDir(), "jobs.db"))
+			return ex
+		},
+		"a file on one connection": func(t *testing.T) flywheel.Executor {
+			t.Helper()
+			db, ex := openMigrated(t, filepath.Join(t.TempDir(), "jobs.db"))
+			db.SetMaxOpenConns(1)
+			return ex
+		},
+		"in memory": func(t *testing.T) flywheel.Executor {
+			t.Helper()
+			db, err := sql.Open("sqlite", "file::memory:?_pragma=busy_timeout(5000)")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			db.SetMaxOpenConns(1)
+			ex := flywheel.WrapSQL(db)
+			require.NoError(t, flywheel.Migrate(t.Context(), ex))
+			return ex
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ex := open(t)
+			insertReports(t, ex, jobs)
+			var working atomic.Int32
+			together := make(chan struct{})
+			require.NoError(t, drain(t, runner(t, ex, slots, func(ctx context.Context) error {
+				if working.Add(1) == slots {
+					close(together)
+				}
+				select {
+				case <-together:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			})))
+			requireEachRanOnce(t, ex, jobs)
+		})
+	}
+}
+
+// TestModerncLosesNoFinalizeWithoutTxlock proves runners that share a file, each of
+// several slots, finish every job in one attempt on this driver, though the DSN has no
+// _txlock.
+func TestModerncLosesNoFinalizeWithoutTxlock(t *testing.T) {
+	t.Parallel()
+	_, ex := openMigrated(t, filepath.Join(t.TempDir(), "jobs.db"))
+	const jobs, runners, slots = 500, 2, 8
+	insertReports(t, ex, jobs)
 
 	var calls atomic.Int64
 	var wg sync.WaitGroup
 	for range runners {
-		r := runner(t, ex, func() error { calls.Add(1); return nil })
+		r := runner(t, ex, slots, func(context.Context) error { calls.Add(1); return nil })
 		wg.Go(func() { assert.NoError(t, drain(t, r)) })
 	}
 	wg.Wait()
 	assert.EqualValues(t, jobs, calls.Load())
-	assert.Equal(t, jobs, count(t, ex, `jobs WHERE state = 'succeeded'`))
-	assert.Equal(t, jobs, count(t, ex, `job_runs WHERE outcome = 'success'`))
-	assert.Equal(t, jobs, count(t, ex, `job_runs`))
+	requireEachRanOnce(t, ex, jobs)
 }
 
 // TestModerncTriesABusyFinalizeAgain proves a finished job is recorded, and its
@@ -330,14 +394,12 @@ func TestModerncTriesABusyFinalizeAgain(t *testing.T) {
 	require.NoError(t, err)
 
 	var calls atomic.Int64
-	require.NoError(t, drain(t, runner(t, ex, func() error {
+	require.NoError(t, drain(t, runner(t, ex, 1, func(context.Context) error {
 		calls.Add(1)
 		tx := begin(t, other)
 		time.AfterFunc(300*time.Millisecond, func() { _ = tx.Commit(context.Background()) })
 		return nil
 	})))
 	assert.EqualValues(t, 1, calls.Load())
-	assert.Equal(t, 1, count(t, ex, `jobs WHERE state = 'succeeded'`))
-	assert.Equal(t, 1, count(t, ex, `job_runs WHERE outcome = 'success'`))
-	assert.Equal(t, 1, count(t, ex, `job_runs`))
+	requireEachRanOnce(t, ex, 1)
 }

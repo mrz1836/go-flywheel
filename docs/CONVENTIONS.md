@@ -20,8 +20,7 @@ names *what kind of operation is speaking*.
 - **`jobs:`** is the hot runtime path a job travels: the driver's claim / enqueue / finalize, the
   runner's dispatch and its poll-backoff, limiter-gate, and heartbeat log lines, the scheduler's lease
   sweep, and the sentinels a job's own lifecycle raises (`ErrAlreadyEnqueued`, `ErrUnknownKind`,
-  `ErrMissingKind`, `ErrSQLiteConcurrency`, the runner/scheduler config-validation errors, the
-  worker-panic error).
+  `ErrMissingKind`, the runner/scheduler config-validation errors, the worker-panic error).
 - **`flywheel:`** is everything out of band of that path — the library and schema operations a host runs around the
   queue rather than through it, and a `Node`'s own lifecycle and registry: `Migrate` / `InstallIndexes` /
   `InstallStorageParameters`, the audit and health reads, `SeedRun`, `Replay*`, retention, the limiter's own

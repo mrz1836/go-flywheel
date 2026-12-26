@@ -14,7 +14,7 @@ import (
 // serialized SELECT-then-UPDATE inside a BEGIN IMMEDIATE transaction. SQLite has
 // no SKIP LOCKED, and needs none: the transaction holds the file's write lock from
 // before the SELECT, so a second claimant selects only once the first has
-// committed. NewRunner runs one job at a time on it (ErrSQLiteConcurrency).
+// committed. Claims take turns; the jobs they claim run side by side.
 type sqliteDriver struct {
 	baseDriver
 }
@@ -32,8 +32,8 @@ type SQLiteOpts struct {
 
 // NewSQLiteDriver returns a Driver backed by a SQLite connection, with the
 // default batching options. It verifies the connection's pragmas and returns
-// ErrSQLitePragma, naming the pragma, for one the serialized claim could deadlock
-// or lose a committed outcome on. docs/RUNBOOK.md has the embedder checklist.
+// ErrSQLitePragma, naming the pragma, for one on which a claim could fail at once
+// or a committed outcome be lost. docs/RUNBOOK.md has the embedder checklist.
 //
 // An in-memory database needs a pool of one connection (SetMaxOpenConns(1)):
 // WrapSQL over a *sql.DB that may open more is refused, with ErrSQLitePragma.
@@ -92,8 +92,8 @@ func checkSQLitePragmas(ex Executor, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	// An in-memory database is exempt from the warning: a single writer makes
-	// foreign_keys moot.
+	// An in-memory database is exempt from the warning: it dies with its process, and
+	// a host's foreign keys with it.
 	if !inMemory {
 		warnSQLitePragmas(ex, logger)
 	}
@@ -115,10 +115,10 @@ func warnSQLitePragmas(ex Executor, logger *slog.Logger) {
 
 // Sweep reclaims expired leases in bounded batches.
 //
-// SQLite has no SKIP LOCKED, and needs none: it serializes writers, so there is
-// never a second transaction holding rows this one would want to skip. Batching
-// still earns its place here — it bounds how long the single writer is held, and
-// on a busy database that is the whole contention story.
+// SQLite has no SKIP LOCKED, and needs none: each batch's transaction holds the
+// file's write lock from its start, so there is never a second one holding rows this
+// one would want to skip. Batching still earns its place here — it bounds how long the
+// claims, renewals and finalizes in line behind it wait.
 func (d *sqliteDriver) Sweep(ctx context.Context, now time.Time) (int, error) {
 	return d.sweep(ctx, now, d.reclaimExpired)
 }

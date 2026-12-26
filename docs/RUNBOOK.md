@@ -1150,8 +1150,8 @@ What to check:
 **`jobs: wake-up listener unavailable; polling only`** is logged once, at warn, when `Listen` runs where it
 cannot: on SQLite, which has no `LISTEN`, or over a `database/sql` driver other than pgx's (`reason` says which).
 The hub does not try again, `/readyz` adds `wake-up listener: unavailable`, and the runners poll as they would
-without it. On SQLite, drop `Listen`: one process owns the database, and its hub already wakes its runners. On
-PostgreSQL, give the hub a `DB` on pgx: `pgxexec.Wrap`, or `WrapSQL` over a `*sql.DB` opened with
+without it. On SQLite, drop `Listen`: the hub wakes the runners of its own process without it, and those of another
+process on the file find work by polling. On PostgreSQL, give the hub a `DB` on pgx: `pgxexec.Wrap`, or `WrapSQL` over a `*sql.DB` opened with
 `github.com/jackc/pgx/v5/stdlib`.
 
 <br>
@@ -1404,6 +1404,30 @@ that has succeeded:
 A failure is usually `SQLITE_BUSY`: another process holds the file's write lock. **Stop every process of the older
 release**, which would also misread the rewritten times. [Time](DATABASE.md#time) has the details, and
 [Upgrading](UPGRADING.md#sqlite-times-are-in-utc) the order of the steps.
+
+<br>
+
+## Symptom: `database is locked`
+
+A SQLite file takes one write at a time, and this error, `SQLITE_BUSY`, is a write that could not have it. A call in your
+own code returns it, and nothing was written: roll back your transaction, if it was in one, and try again. The runtime
+tries its own writes again. A finished job's result is kept for about a lease meanwhile
+(`jobs: database is busy; trying the write again`), and the job only runs a second time when the file stays busy for longer.
+
+The text says what the write waited for:
+
+| The error | What happened | What to do |
+|---|---|---|
+| `… waited 5s for another write transaction of this process to end` | This process kept a transaction, or the rows of an `INSERT … RETURNING` or another write, open for five seconds. Often the write waits for its own caller: it was sent on the pool from inside a transaction. | Run every statement on the transaction while it is open, the runtime's calls too ([Writers on SQLite](DATABASE.md#writers-on-sqlite)). Do slow work before you begin, and commit as soon as you have written. |
+| `… waited 5s for a free connection of the pool` | Every connection of a capped pool was in use. | Raise `SetMaxOpenConns`, or leave a file's pool uncapped. Close the rows of each query. |
+| `database is locked (5) (SQLITE_BUSY)`, also with `… for the file, as the write before it in this process did` | Something else held the file for longer than the busy timeout: another process, another `*sql.DB` on the file, or a transaction begun with `BeginTx`. | Find it: `lsof /path/to/app.db` lists the processes that have the file open. A backup tool, a shell left in a transaction and a long import are the usual ones. |
+| `database is locked (517)` | A transaction of yours, begun with `BeginTx`, read first, and another writer got in before its own first write. It comes at once, whatever the busy timeout is. | Put `_txlock=immediate` in the DSN, or begin with the executor's `Begin`, which takes the write lock at once. |
+| `database is locked`, as the first processes start on a new file | Two connections switched the file to WAL at the same moment. | Create the file from one process, with `Migrate`, before you start the others. |
+
+**When it comes often,** look for the transaction that stays open too long. While it does, no job on the file is claimed,
+renewed or recorded, and `flywheel_finalize_duration_seconds` rises. When it outlasts the lease and the reclaim grace, the
+sweep can take jobs that are still running. When no single transaction is to blame, the file has more writes than it can
+take: make each job write less, or move to PostgreSQL.
 
 <br>
 
@@ -1698,17 +1722,17 @@ claimed as usual, and one running then is skipped. Release them with the same fi
 
 ## Embedder SQLite checklist
 
-SQLite is a supported dialect, but the connection must be opened correctly or the serialized claim can
-deadlock under load. The library verifies the pragmas at construction (`NewSQLiteDriver` and
-`NewSQLiteDriverWithOptions` return `ErrSQLitePragma`, and so do `NewRunner` and `NewScheduler` given no
-`Driver`), but it cannot set them for you — they are DSN parameters on the connection you open.
+SQLite is a supported dialect, but the connection must be opened with the right settings, or writes fail as soon as two
+meet. The library verifies them at construction (`NewSQLiteDriver` and `NewSQLiteDriverWithOptions` return
+`ErrSQLitePragma`, and so do `NewRunner` and `NewScheduler` given no `Driver`), but it cannot set them for you — they are
+DSN parameters on the connection you open.
 
 **Import the driver you open the database with.** The library imports no SQLite driver, so a program
 that uses it only with PostgreSQL links no SQLite engine. Your program imports the driver it passes to
 `sql.Open` (the README's quickstart uses `github.com/glebarez/go-sqlite`), as it already does to open the
 database.
 
-**The exact DSN.** Open the connection with every one of these:
+**The DSN:**
 
 ```
 file:/path/to/app.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_txlock=immediate
@@ -1721,19 +1745,25 @@ ignores `_pragma` and has a parameter for each:
 file:/path/to/app.db?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL&_foreign_keys=1&_txlock=immediate
 ```
 
-| Pragma | Why it is required |
+| Setting | Why |
 |---|---|
-| `journal_mode(WAL)` | Readers do not block the claim's writer. **Required for a file database.** An in-memory database cannot use WAL and is exempt from this one requirement. |
-| `busy_timeout(5000)` | Absorbs the brief claim lock instead of failing immediately with `SQLITE_BUSY`. **Required.** |
+| `journal_mode(WAL)` | Reads and writes don't block each other. **Required for a file.** An in-memory database cannot use WAL and is exempt from this one requirement. |
+| `busy_timeout(5000)` | A write waits for another process to let go of the file, instead of failing at once with `SQLITE_BUSY`. **Required.** |
 | `synchronous(NORMAL)` | A committed outcome survives a crash. `OFF` risks losing committed job state on power loss and is **rejected**; `NORMAL` or `FULL` are safe. |
 | `foreign_keys(1)` | A host foreign key onto `job_runs` is unenforced without it. The runtime declares none, so this is **warned about, not required** — set it if your schema has such an FK. |
-| `_txlock=immediate` | The claim's write lock is taken up front. Without it the transaction starts deferred and can hit `SQLITE_BUSY` upgrading to a write mid-claim, even against a single writer. **Required.** It is a DSN parameter no `PRAGMA` reports, and the check runs through the executor, which can't read the DSN, so it neither sees the parameter nor warns when it is missing. |
+| `_txlock=immediate` | For **your own** transactions: one begun with `BeginTx` that reads before it writes, one you pass to `CompleteTx` among them, can fail with `database is locked (517)` without it. The runtime's take the write lock as they begin, whatever the DSN says. Nothing checks this one. |
 
-**Confirm `_txlock=immediate` in your DSN yourself:** nothing checks it for you.
+**The pool.** Leave it uncapped for a file. The writers of one process take turns, in the order they come, so more
+connections don't make them fight over the file, and a slow read holds up no write
+([Writers on SQLite](DATABASE.md#writers-on-sqlite)). If you do cap it, a read inside your own open transaction still
+needs a connection of its own, unless it is sent on that transaction.
 
-**The single-writer constraint.** SQLite serializes writers and has no `SKIP LOCKED`, so the runtime's
-SQLite driver is correct only at `Concurrency: 1` — `NewRunner` enforces this with
-`ErrSQLiteConcurrency`. Cap the connection pool to a single writer as well
-(`sqlDB.SetMaxOpenConns(1)`): a second connection racing the claim is the exact contention `_txlock` and
-the busy timeout exist to survive, and one writer removes it entirely. SQLite is for embedded,
-single-process deployments; use PostgreSQL when you need concurrent claiming across processes.
+**A database in memory needs exactly one connection,** `sqlDB.SetMaxOpenConns(1)`: another one would open a database of
+its own. `NewSQLiteDriver` refuses a larger pool.
+
+**The slots.** `RunnerConfig.Concurrency` is how many jobs run at once, as on PostgreSQL
+([Choosing the number of slots](guides/workers-and-concurrency.md#choosing-the-number-of-slots)).
+
+**The processes.** Several on one machine can share a file, each with runners of its own: a job goes to one of them. The
+file must be on a local disk, since SQLite's locks can't be relied on over a network file system. For workers on several
+machines, use PostgreSQL.

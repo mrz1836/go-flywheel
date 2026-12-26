@@ -56,16 +56,6 @@ func TestWrappedDriverKeepsItsSettings(t *testing.T) {
 		require.ErrorIs(t, finishes[0].Err, ErrFollowUpLimit)
 	})
 
-	t.Run("the SQLite concurrency check", func(t *testing.T) {
-		t.Parallel()
-		db := newDB(t)
-		_, err := NewRunner(RunnerConfig{
-			DB: db, Driver: wrapDriver(mustSQLiteDriver(t, db)), Registry: NewRegistry(),
-			Queues: []string{"default"}, Concurrency: 2,
-		})
-		require.ErrorIs(t, err, ErrSQLiteConcurrency)
-	})
-
 	t.Run("the check for a driver built on a transaction", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)

@@ -201,17 +201,12 @@ func TestFinalizeRetriesABusyFile(t *testing.T) {
 		var atOnce sync.WaitGroup
 		atOnce.Add(jobs)
 		var once sync.Once
-		var runs sync.WaitGroup
-		for range jobs {
-			r := f.runner(t, func(context.Context, *Job[busyArgs]) (Result, error) {
-				atOnce.Done()
-				atOnce.Wait()
-				once.Do(func() { f.take(t, 3500*time.Millisecond) })
-				return Result{}, nil
-			})
-			runs.Go(func() { assert.NoError(t, drain(t, r)) })
-		}
-		runs.Wait()
+		require.NoError(t, drain(t, f.runner(t, func(context.Context, *Job[busyArgs]) (Result, error) {
+			atOnce.Done()
+			atOnce.Wait()
+			once.Do(func() { f.take(t, 3500*time.Millisecond) })
+			return Result{}, nil
+		}, func(cfg *RunnerConfig) { cfg.Concurrency = jobs })))
 
 		assert.EqualValues(t, jobs, f.calls.Load(), "each worker ran once")
 		for _, id := range ids {
@@ -712,8 +707,8 @@ func TestCancelByParentThatWaitedSaysWhenItCancelled(t *testing.T) {
 	})
 }
 
-// TestManyFinalizesGiveUpTogether proves runners that share a file nobody lets go of
-// end within the same time, however many they are: their waits don't add up. A write
+// TestManyFinalizesGiveUpTogether proves the slots of a runner whose file nobody lets go
+// of end within the same time, however many they are: their waits don't add up. A write
 // in line hears of the file within three waits for it, the one it came in the middle of
 // and two more, so a finalize ends three waits, a lease and three waits after its worker.
 func TestManyFinalizesGiveUpTogether(t *testing.T) {
@@ -724,29 +719,21 @@ func TestManyFinalizesGiveUpTogether(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				f := openBusyFileWaiting(t, wait)
+				insertBusy(t, f.db, slots)
 				var entered, runs sync.WaitGroup
 				entered.Add(slots)
 				release := make(chan struct{})
-				runners := make([]*Runner, slots)
-				for i := range runners {
-					f.insert(t)
-					runners[i] = f.runner(t, func(context.Context, *Job[busyArgs]) (Result, error) {
-						entered.Done()
-						<-release
-						return Result{}, nil
-					}, leaseOf(lease))
-					runs.Go(func() { assert.NoError(t, runners[i].Run(t.Context())) })
-				}
+				r := f.runner(t, func(context.Context, *Job[busyArgs]) (Result, error) {
+					entered.Done()
+					<-release
+					return Result{}, nil
+				}, leaseOf(lease), func(cfg *RunnerConfig) { cfg.Concurrency = slots })
+				runs.Go(func() { assert.NoError(t, r.Run(t.Context())) })
 				entered.Wait()
 				f.take(t, time.Hour)
 				start := time.Now()
 				close(release)
-				for _, r := range runners {
-					r.Stop()
-				}
-				for _, r := range runners {
-					require.NoError(t, r.Drain(t.Context()))
-				}
+				require.NoError(t, r.Drain(t.Context()))
 				took := time.Since(start)
 				t.Logf("%d finalizes in line gave up after %s", slots, took)
 				assert.GreaterOrEqual(t, took, lease)
@@ -877,35 +864,34 @@ func TestBusyRetrySpacing(t *testing.T) {
 	})
 }
 
-// TestSQLiteDeferredDSNLosesNoFinalize proves runners that share a file whose DSN
-// doesn't ask for the write lock at BEGIN finish every job, each in one attempt.
+// TestSQLiteDeferredDSNLosesNoFinalize proves the slots that share a file whose DSN
+// doesn't ask for the write lock at BEGIN finish every job, each in one attempt: the
+// slots of one runner, and those of several.
 func TestSQLiteDeferredDSNLosesNoFinalize(t *testing.T) {
 	t.Parallel()
-	db := openSQLiteRaw(t, fileDSN(t, walSettings), 10)
-	require.NoError(t, Migrate(t.Context(), db))
-	const jobs, runners = 240, 8
-	items := make([]BatchItem, jobs)
-	for i := range items {
-		items[i] = BatchItem{Kind: "test.busy", Args: fmt.Appendf(nil, `{"n":%d}`, i)}
-	}
-	_, err := InsertMany(t.Context(), NewClient(db), items, BatchOpts{})
-	require.NoError(t, err)
+	const jobs, slots = 500, 8
+	for _, runners := range []int{1, 4} {
+		t.Run(fmt.Sprintf("%d runners", runners), func(t *testing.T) {
+			t.Parallel()
+			db := openSQLiteRaw(t, fileDSN(t, walSettings), 10)
+			require.NoError(t, Migrate(t.Context(), db))
+			insertBusy(t, db, jobs)
 
-	var calls atomic.Int64
-	reg := NewRegistry()
-	RegisterFunc(reg, func(context.Context, *Job[busyArgs]) (Result, error) {
-		calls.Add(1)
-		return Result{}, nil
-	})
-	var wg sync.WaitGroup
-	for range runners {
-		r := rwRunner(t, db, reg)
-		wg.Go(func() { assert.NoError(t, r.RunUntilIdle(t.Context())) })
-	}
-	wg.Wait()
+			var calls atomic.Int64
+			reg := NewRegistry()
+			RegisterFunc(reg, func(context.Context, *Job[busyArgs]) (Result, error) {
+				calls.Add(1)
+				return Result{}, nil
+			})
+			var wg sync.WaitGroup
+			for range runners {
+				r := rwRunner(t, db, reg, func(cfg *RunnerConfig) { cfg.Concurrency = slots })
+				wg.Go(func() { assert.NoError(t, drain(t, r)) })
+			}
+			wg.Wait()
 
-	assert.EqualValues(t, jobs, calls.Load())
-	assert.EqualValues(t, jobs, countJobsInState(t, db, StateSucceeded))
-	assert.EqualValues(t, jobs, countRows(t, db, "job_runs WHERE outcome = 'success' AND superseded = 0"))
-	assert.EqualValues(t, jobs, countRows(t, db, "job_runs"))
+			assert.EqualValues(t, jobs, calls.Load())
+			requireEachRanOnce(t, db, jobs)
+		})
+	}
 }

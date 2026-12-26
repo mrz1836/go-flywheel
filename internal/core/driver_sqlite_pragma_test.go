@@ -9,8 +9,8 @@ import (
 )
 
 // openSQLiteRaw opens a SQLite database at dsn with no schema, closing the pool
-// at test end. maxOpen, when positive, caps the pool so the :memory:
-// single-writer shape can be reproduced exactly.
+// at test end. maxOpen, when positive, caps the pool: a database in memory needs a
+// cap of one.
 func openSQLiteRaw(t *testing.T, dsn string, maxOpen int) *testDB {
 	t.Helper()
 	db := openTestDB(t, "sqlite", dsn)

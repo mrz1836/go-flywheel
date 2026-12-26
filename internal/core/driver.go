@@ -21,10 +21,10 @@ import (
 //
 // returning the Driver it wraps. It is optional, and no part of this interface.
 // Through it the runtime finds the built-in driver inside, and holds the wrapper
-// to what that driver needs: NewRunner's ErrSQLiteConcurrency and the refusal of
-// a driver built on a transaction, and the DriverOpts limits CompleteTx applies.
-// Without it a wrapper is taken for a Driver of the host's own: the two checks
-// are skipped, and CompleteTx applies the default limits.
+// to what that driver needs: the refusal of a driver built on a transaction, and
+// the DriverOpts limits CompleteTx applies. Without it a wrapper is taken for a
+// Driver of the host's own: that check is skipped, and CompleteTx applies the
+// default limits.
 type Driver interface {
 	// Dequeue atomically claims up to limit ready jobs from the given queues for
 	// the given executor class, leasing each for the lease duration. Unless

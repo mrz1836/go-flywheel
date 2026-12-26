@@ -26,25 +26,23 @@ const (
 	// sharedProcesses is how many processes run jobs from the file, the one to be
 	// killed among them.
 	sharedProcesses = 3
-	// sharedRunners is how many runners each process has on the file. Each runs one
-	// job at a time.
-	sharedRunners = 4
+	// sharedSlots is how many jobs each runner on the file runs at once.
+	sharedSlots = 8
 	// holdQueue has the jobs only the process to be killed runs, and never ends.
 	holdQueue = "hold"
 )
 
-// sharedNode builds a node of sharedRunners runners over db on each of queues.
+// sharedNode builds a node over db with a runner of sharedSlots slots for each of
+// queues.
 func sharedNode(
 	db flywheel.Executor, reg *flywheel.Registry, lease time.Duration, queues ...string,
 ) (*flywheel.Node, error) {
 	var runners []flywheel.RunnerConfig
 	for _, queue := range queues {
-		for range sharedRunners {
-			runners = append(runners, flywheel.RunnerConfig{
-				DB: db, Registry: reg, Queues: []string{queue}, ClaimAnyClass: true, Concurrency: 1,
-				PollInterval: 20 * time.Millisecond, LeaseDuration: lease,
-			})
-		}
+		runners = append(runners, flywheel.RunnerConfig{
+			DB: db, Registry: reg, Queues: []string{queue}, ClaimAnyClass: true, Concurrency: sharedSlots,
+			PollInterval: 20 * time.Millisecond, LeaseDuration: lease,
+		})
 	}
 	return flywheel.NewNode(flywheel.NodeConfig{Runners: runners})
 }
@@ -52,8 +50,8 @@ func sharedNode(
 // registerSharedFileScenario adds the process that runs jobs from a file other
 // processes run jobs from too. It keeps its first jobs until every process has one,
 // so that none of them finds the queue empty. With "hold" set it also takes the jobs of
-// holdQueue, and marks "holding" once each of its runners there has one, and it has
-// one of the others.
+// holdQueue, and marks "holding" once each of its slots there has one, and it has one of
+// the others.
 func registerSharedFileScenario() {
 	crashtest.Register("share-a-file", func(ctx context.Context, in crashtest.Input) error {
 		db, err := openCrashDB(in["dsn"])
@@ -80,7 +78,7 @@ func registerSharedFileScenario() {
 		})
 		queues := []string{"default"}
 		if in["hold"] != "" {
-			holding.Add(sharedRunners)
+			holding.Add(sharedSlots)
 			go func() {
 				holding.Wait()
 				crashtest.Mark("holding")
@@ -115,12 +113,12 @@ func TestSQLiteProcessesShareAFile(t *testing.T) {
 	db := flywheel.WrapSQL(sqlDB)
 	require.NoError(t, flywheel.Migrate(ctx, db))
 	client := flywheel.NewClient(db)
-	const jobs = 400
-	items := make([]flywheel.BatchItem, 0, jobs+sharedRunners)
+	const jobs = 1000
+	items := make([]flywheel.BatchItem, 0, jobs+sharedSlots)
 	for range jobs {
 		items = append(items, flywheel.BatchItem{Kind: sharedArgs{}.Kind(), Args: []byte(`{}`)})
 	}
-	for range sharedRunners {
+	for range sharedSlots {
 		items = append(items, flywheel.BatchItem{
 			Kind: holdArgs{}.Kind(), Args: []byte(`{}`), Opts: flywheel.InsertOpts{Queue: holdQueue},
 		})
@@ -177,7 +175,7 @@ func TestSQLiteProcessesShareAFile(t *testing.T) {
 	assert.Greater(t, count("(SELECT DISTINCT executor_id FROM job_runs WHERE kind = 'shared.work' AND outcome = 'success')"), 1,
 		"more than one process ran them")
 	crashed := count("job_runs WHERE outcome <> 'success'")
-	assert.GreaterOrEqual(t, crashed, sharedRunners, "the jobs it held")
+	assert.GreaterOrEqual(t, crashed, sharedSlots, "the jobs it held")
 	assert.Equal(t, crashed, count("job_runs WHERE outcome = 'crashed' AND executor_id LIKE $1", fmt.Sprintf("%%:%d", doomed.PID())),
 		"no other attempt crashed, or was lost")
 }

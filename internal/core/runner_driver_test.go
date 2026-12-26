@@ -39,19 +39,14 @@ func TestNewRunnerSelectsTheDriverFromTheDialect(t *testing.T) {
 }
 
 // TestNewRunnerWithoutADriverReturnsItsRefusals proves a Runner that selects its
-// own Driver is refused where one given that Driver would be: SQLite's single
-// claimant, its pragmas, a transaction, and a dialect with no Driver.
+// own Driver is refused where one given that Driver would be: SQLite's pragmas, a
+// transaction, and a dialect with no Driver.
 func TestNewRunnerWithoutADriverReturnsItsRefusals(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	reg := NewRegistry()
 
-	concurrent := driverlessConfig(db, reg)
-	concurrent.Concurrency = 2
-	_, err := NewRunner(concurrent)
-	require.ErrorIs(t, err, ErrSQLiteConcurrency)
-
-	_, err = NewRunner(driverlessConfig(openSQLiteRaw(t, fileDSN(t, ""), 0), reg))
+	_, err := NewRunner(driverlessConfig(openSQLiteRaw(t, fileDSN(t, ""), 0), reg))
 	require.ErrorIs(t, err, ErrSQLitePragma)
 
 	_, err = NewRunner(driverlessConfig(otherDialectDB{db}, reg))

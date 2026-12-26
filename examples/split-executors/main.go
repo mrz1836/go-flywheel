@@ -22,9 +22,10 @@
 //     several long-running processes may each run one; a process that exits
 //     when its work is done would only hand the leadership back and forth.
 //
-// It uses a shared SQLite file so both modes run on one machine with no setup. A
-// real split deployment uses PostgreSQL, whose SKIP LOCKED claim is what makes
-// two pools safe at concurrency above 1.
+// It uses a shared SQLite file so both modes run on one machine with no setup:
+// several processes can claim from one file, and no job goes to two of them. A
+// real split deployment uses PostgreSQL, which processes on several machines can
+// reach.
 package main
 
 import (
@@ -165,7 +166,6 @@ func openDB(ctx context.Context) (flywheel.Executor, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open: %w", err)
 	}
-	sqlDB.SetMaxOpenConns(1)
 	db := flywheel.WrapSQL(sqlDB)
 	if err := flywheel.Migrate(ctx, db); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
@@ -232,10 +232,11 @@ func runWorkerProcess(ctx context.Context, db flywheel.Executor, logger *slog.Lo
 			DB:       db,
 			Driver:   driver,
 			Registry: newRegistry(),
-			// One runner over both queues: SQLite has one writer; on Postgres, run one per queue.
+			// One runner over both queues: on SQLite each runner's polls take a turn at the
+			// file. On Postgres, run one per queue.
 			Queues:        []string{"default", "periodic"},
 			ExecutorClass: classWorker,
-			Concurrency:   1, // SQLite serializes writers; Postgres runs this higher
+			Concurrency:   4,
 			Logger:        logger,
 		}},
 		Scheduler: &flywheel.SchedulerConfig{DB: db, Client: flywheel.NewClient(db), Driver: driver},
@@ -265,7 +266,7 @@ func runBurstProcess(ctx context.Context, db flywheel.Executor, logger *slog.Log
 		Registry:      newRegistry(), // the same registry the worker process has
 		Queues:        []string{"default"},
 		ExecutorClass: classBurst,
-		Concurrency:   1,
+		Concurrency:   4,
 		Logger:        logger,
 	})
 	if err != nil {

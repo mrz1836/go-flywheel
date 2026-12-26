@@ -28,9 +28,9 @@ type StorageParameter struct {
 // for the given dialect name ("postgres" or "sqlite"), in application order.
 //
 // SQLite returns an empty set rather than an error. It has no per-table
-// equivalent of these settings and needs none — it is a single-writer embedded
-// database with no autovacuum daemon and no per-page fill target — so "nothing
-// to apply" is the correct, documented behavior rather than a silent gap. An
+// equivalent of these settings and needs none — it is an embedded database with
+// no autovacuum daemon and no per-page fill target — so "nothing to apply" is the
+// correct, documented behavior rather than a silent gap. An
 // unsupported dialect returns ErrUnsupportedDialect, the same error IndexSet
 // returns for it.
 //

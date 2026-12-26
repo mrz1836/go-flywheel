@@ -14,8 +14,8 @@ import (
 )
 
 // realworld_stress_test.go drives bounded throughput and chaos scenarios sized
-// for a single-writer SQLite database: hundreds–low-thousands of jobs,
-// short wall time, fully deterministic. The exactly-once guarantees are the same
+// for a SQLite file: hundreds–low-thousands of jobs, short wall time, fully
+// deterministic. The exactly-once guarantees are the same
 // ones a data-intelligence platform leans on when it drains a backlog or recovers
 // from a crashed executor.
 
@@ -158,8 +158,8 @@ func (w *stormSnoozeWorker) Work(_ context.Context, job *Job[stormSnoozeArgs]) (
 }
 
 // TestRealWorldStressMixedOutcomeStorm interleaves four outcome classes (success,
-// transient-retry, permanent-fail, snooze) and reconciles the final overview
-// against the expected tallies.
+// transient-retry, permanent-fail, snooze) across eight slots, and reconciles the
+// final overview against the expected tallies.
 func TestRealWorldStressMixedOutcomeStorm(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -173,7 +173,7 @@ func TestRealWorldStressMixedOutcomeStorm(t *testing.T) {
 	Register(reg, &stormRetryWorker{})
 	Register(reg, &stormPermanentWorker{})
 	Register(reg, &stormSnoozeWorker{})
-	r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.RetryBackoffBase = time.Millisecond })
+	r := rwRunner(t, db, reg, func(c *RunnerConfig) { c.Concurrency, c.RetryBackoffBase = 8, time.Millisecond })
 
 	client := NewClient(db)
 	for i := range each {

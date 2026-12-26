@@ -740,7 +740,8 @@ const statsLockClass = 0x666c7977
 // overlapping the rollup — delete and re-insert the same keys concurrently, and
 // each can end up waiting on a key the other inserted: a deadlock PostgreSQL
 // breaks by failing one of them. Serialized, the second replace simply runs after
-// the first and writes the same rows. SQLite needs no lock: it has one writer.
+// the first and writes the same rows. SQLite needs no lock: it has one writer at a
+// time.
 func lockStatsHour(ctx context.Context, ex Executor, hour time.Time) error {
 	if dialectOf(ex) != DialectPostgres {
 		return nil

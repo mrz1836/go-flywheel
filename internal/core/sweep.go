@@ -445,8 +445,8 @@ func crashStaleStubs(ctx context.Context, ex Executor, jobs []reclaimedJob, now 
 // crashStaleStubsSQLite is crashStaleStubs without a data-modifying CTE: it
 // reads the batch's started stubs, keeps each one at its job's attempt, and
 // crashes those by run id, one update per state, before logging their finishes.
-// The single writer holds the batch's lock, so the read and the writes cannot
-// diverge:
+// The batch's transaction holds the file's write lock, so the read and the writes
+// cannot diverge:
 //
 //	SELECT id, job_id, attempt FROM job_runs WHERE job_id IN ($1,…) AND outcome = $n
 //	UPDATE job_runs SET finished_at = $1, job_state = $2, outcome = $3 WHERE id IN ($4,…)

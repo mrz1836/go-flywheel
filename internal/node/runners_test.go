@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"sync"
@@ -220,13 +221,6 @@ func TestAddRunnerRefusesADuplicateNameAndAnInvalidConfig(t *testing.T) {
 	}{
 		{name: "the name of a configured runner", cfg: named("a"), wantIs: ErrDuplicateRunner},
 		{name: "a config NewRunner refuses", cfg: core.RunnerConfig{Name: "b"}, wantMsg: "runner config requires DB"},
-		{
-			name: "a SQLite runner above one slot", cfg: func() core.RunnerConfig {
-				cfg := named("c")
-				cfg.Concurrency = 2
-				return cfg
-			}(), wantIs: core.ErrSQLiteConcurrency,
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, err := n.AddRunner(tc.cfg)
@@ -566,8 +560,8 @@ func TestAddAndRemoveRunnersConcurrentlyWithADrain(t *testing.T) {
 }
 
 // TestNodeRunnersSelectTheirDriver proves a configured runner and one added while
-// the node runs, neither with a Driver, each run a job on the default one for
-// their database, and that an added runner's refusal reaches AddRunner's caller.
+// the node runs, neither with a Driver, each run jobs on the default one for their
+// database, and that what that driver refuses reaches AddRunner's caller.
 func TestNodeRunnersSelectTheirDriver(t *testing.T) {
 	t.Parallel()
 	db := ft.NewDB(t)
@@ -590,16 +584,21 @@ func TestNodeRunnersSelectTheirDriver(t *testing.T) {
 	require.NoError(t, err)
 	awaitEntered(t, w, 1)
 
-	cfg.Queues = []string{gateQueue}
+	cfg.Queues, cfg.Concurrency = []string{gateQueue}, 2
 	_, err = node.AddRunner(cfg)
 	require.NoError(t, err)
-	_, err = core.Insert(ctx, client, gateArgs{}, core.InsertOpts{Queue: gateQueue})
-	require.NoError(t, err)
-	awaitEntered(t, w, 1)
+	for range 4 {
+		_, err = core.Insert(ctx, client, gateArgs{}, core.InsertOpts{Queue: gateQueue})
+		require.NoError(t, err)
+	}
+	awaitEntered(t, w, 4)
 
-	cfg.Concurrency = 2
+	inMemory, err := sql.Open("sqlite", ":memory:") // more than one connection could open it
+	require.NoError(t, err)
+	defer func() { _ = inMemory.Close() }()
+	cfg.DB = core.WrapSQL(inMemory)
 	_, err = node.AddRunner(cfg)
-	require.ErrorIs(t, err, core.ErrSQLiteConcurrency)
+	require.ErrorIs(t, err, core.ErrSQLitePragma)
 
 	cancel()
 	require.NoError(t, <-runErr)

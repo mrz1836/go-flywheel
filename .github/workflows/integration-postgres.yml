@@ -3,9 +3,8 @@
 #
 #  Purpose: Run the tests that need a real PostgreSQL server.
 #  The runtime's claim path is a single CTE using FOR UPDATE SKIP LOCKED, which SQLite
-#  cannot express, so the exactly-once guarantees (concurrent claim, multi-runner
-#  dispatch, unique-key races, lease expiry, fan-out atomicity) are exercised nowhere
-#  else.
+#  cannot express, so what it guarantees (concurrent claims, multi-runner dispatch,
+#  unique-key races, lease expiry, fan-out atomicity) is proven nowhere else.
 #
 #  Two jobs run side by side, each with a server of its own:
 #    - postgres: the tests in the files with the integration build tag

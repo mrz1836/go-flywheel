@@ -1182,7 +1182,7 @@ session-level advisory lock for the current schema throughout, so two processes 
 after the other and the second finds nothing to do. It then ends that connection rather than return it to the
 pool ([Writing an adapter](#writing-an-adapter)). Handed any other executor, a transaction or an adapter
 without `ConnPinner`, it migrates without the lock: on your transaction, each file is a savepoint in it, and
-serializing the callers is yours. SQLite takes no lock: it has one writer.
+serializing the callers is yours. SQLite takes no such lock: it has one writer at a time.
 
 **What `Migrate` runs, in order:**
 

@@ -16,8 +16,9 @@ The first section lists what you can rely on. The second lists what you must han
 
 **A claim is exclusive.** When a job is claimed, exactly one executor holds it. On PostgreSQL this is
 `SELECT … FOR UPDATE SKIP LOCKED`: concurrent claimants lock disjoint rows and skip what another already
-holds, so N runners polling the same queue never hand the same job to two workers. On SQLite the writer
-is serialized to the same end. You do not need your own "is anyone else working this?" check.
+holds, so N runners polling the same queue never hand the same job to two workers. On SQLite a claim holds the
+file's write lock from before it reads, so the next one, of this process or another, finds only what it left. You
+do not need your own "is anyone else working this?" check.
 
 **A lease bounds a claim, and a heartbeat holds it while the worker lives.** The claim carries a lease
 with an expiry. A live worker renews it on a heartbeat, pushing the expiry ahead for as long as it runs,
@@ -408,7 +409,7 @@ differently from PostgreSQL.
 
 | Where | PostgreSQL | SQLite |
 |---|---|---|
-| `RunnerConfig.Concurrency` | any | 1: `NewRunner` returns `ErrSQLiteConcurrency` for more, because the claim has no `SKIP LOCKED` |
+| Writers | side by side: a transaction locks the rows it writes, and a claim skips those (`SKIP LOCKED`) | one at a time: a claim, a renewal, a finalize and each write of yours take turns at the file. The jobs run side by side all the same, as many as `RunnerConfig.Concurrency` says |
 | Wake-ups from another process (`WakeupsOpts.Listen`, `WakeupsOpts.Notify`) | through `LISTEN`/`NOTIFY` | not available: a hub wakes the runners of its own process, and others poll |
 | Whose clock stamps and compares times | the database's `now()` | the process's clock: SQLite runs on one host |
 | `JobQuery.ArgsContains`, `JobQuery.MetadataContains` | match with `@>` | refused: `QueryJobs` and `CountJobs` return `ErrUnsupportedDialect` (after the same field checks, so a bad filter is a `*ValidationError` on both) |
@@ -417,8 +418,9 @@ differently from PostgreSQL.
 | `JobQuery.Tags` | served by `jobs_explore_tags`, a GIN index, when installed | read through `json_each` with no index; `ExplorerIndexSet("sqlite")` has no tags entry |
 | `ScheduledFrom`/`To`, `FinalizedFrom`/`To`, and the `scheduled` and `finished` sorts and their cursors | compare instants | compare the stored text, as `ListFinished` does, which sorts as the times do: every time is stored in UTC, whatever zone it was given in. Times an earlier release stored in another zone are converted by `Migrate`, and before a process first claims, sweeps or fires |
 
-Times read back in UTC on SQLite. The connection itself has rules of its own — WAL, the busy timeout, one
-writer: see the [Embedder SQLite checklist](RUNBOOK.md#embedder-sqlite-checklist).
+Times read back in UTC on SQLite. The connection has rules of its own, WAL and a busy timeout among them: see the
+[Embedder SQLite checklist](RUNBOOK.md#embedder-sqlite-checklist). [Writers on SQLite](DATABASE.md#writers-on-sqlite)
+says how writes take turns.
 
 <br>
 

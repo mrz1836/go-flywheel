@@ -176,8 +176,8 @@ type Node struct {
 }
 
 // NewNode validates cfg and constructs the Node. Each runner is built through
-// core.NewRunner (so the SQLite concurrency-1 guard and every zero-value default
-// still apply) and the scheduler, when configured, through core.NewScheduler.
+// core.NewRunner (so its checks and every zero-value default still apply) and the
+// scheduler, when configured, through core.NewScheduler.
 func NewNode(cfg NodeConfig) (*Node, error) {
 	if len(cfg.Runners) == 0 && cfg.Scheduler == nil {
 		return nil, errNodeNeedsRunner

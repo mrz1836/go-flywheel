@@ -38,7 +38,6 @@ func main() {
 		logger.Error("open db", "error", err)
 		os.Exit(1)
 	}
-	sqlDB.SetMaxOpenConns(1)
 	db := flywheel.WrapSQL(sqlDB)
 	if err := flywheel.Migrate(ctx, db); err != nil {
 		logger.Error("migrate", "error", err)
@@ -70,8 +69,11 @@ func main() {
 	node, err := flywheel.NewNode(flywheel.NodeConfig{
 		Runners: []flywheel.RunnerConfig{{
 			DB: db, Driver: driver, Registry: reg,
-			// One runner over both queues: SQLite has one writer; on Postgres, run one per queue.
-			Queues: []string{"default", "periodic"}, Concurrency: 1, ClaimAnyClass: true, Logger: logger,
+			// One runner over both queues: on SQLite each runner's polls take a turn at the
+			// file. On Postgres, run one per queue.
+			Queues: []string{"default", "periodic"},
+			// Up to four commands side by side, so a slow one doesn't hold up the others.
+			Concurrency: 4, ClaimAnyClass: true, Logger: logger,
 		}},
 		Scheduler: &flywheel.SchedulerConfig{
 			DB: db, Client: flywheel.NewClient(db), Driver: driver, Logger: logger,

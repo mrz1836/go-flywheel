@@ -99,15 +99,19 @@ independently, so a slow job occupies one slot rather than stalling the batch be
 - **Independent slots matter most when durations vary.** On a workload with 10 % of jobs at 20× the base
   duration, they kept 95.4 % of the slots busy, against 24.4 % when each batch waits for its slowest job, and ran
   1,036 jobs/s against 247. On a *uniform* workload the difference is not measurable.
-- **Size the connection pool to `runners × (concurrency + 1) + 1`,** as `flywheel serve` does on PostgreSQL: one
+- **On PostgreSQL, size the connection pool to `runners × (concurrency + 1) + 1`,** as `flywheel serve` does: one
   connection for each worker, one for each runner's claim, and one for the scheduler. Add one for each side of a
   `Wakeups` hub ([Wake-ups](#wake-ups)) and what your own code uses. A smaller pool makes workers and heartbeats
   wait for a connection.
 - **`ClaimBatchSize` is almost always best left zero** (claim exactly the free-slot count). Set it below
   `Concurrency` only to smooth claim bursts across a large fleet; it is never raised above the free-slot
   count, because a claimed job the runner cannot immediately start is a job leased and not running.
-- **SQLite requires `Concurrency: 1`** and a single-writer pool (`SetMaxOpenConns(1)`). This is enforced
-  with `ErrSQLiteConcurrency`; see [`RUNBOOK.md`](RUNBOOK.md).
+- **On SQLite, leave the pool uncapped, or cap it no lower than the slots and a few more.** The writes take turns at the
+  file, so the runtime writes on one connection at a time, and the others serve reads. On a pool of one, each read, yours
+  included, holds up the claims, renewals and finalizes behind it.
+- **More slots help jobs that wait or compute.** On SQLite they do little for jobs that mostly write to the file their
+  own jobs are in, since those writes take turns too ([Choosing the number of
+  slots](guides/workers-and-concurrency.md#choosing-the-number-of-slots)).
 - **A queue's cap lowers the pool at runtime, never past `Concurrency`.** `SetQueueConcurrency` caps how
   many of a queue's jobs each runner serving it runs; the runner reads it with the paused set, once per
   `QueueStateRefresh`, and applies the smallest cap among its queues. While every slot is busy the runner
