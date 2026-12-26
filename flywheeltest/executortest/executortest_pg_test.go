@@ -34,6 +34,7 @@ func postgresExecutor(t *testing.T) flywheel.Executor { return flywheeltest.NewP
 // and has no case for a behavior that only SQLite has.
 func TestExecutorConformanceSQLPostgres(t *testing.T) {
 	t.Parallel()
+	flywheeltest.RequirePostgresDSN(t) // skips here, not case by case, without PostgreSQL
 	open := executorFactory(postgresSQL)
 	opened := map[string]int{}
 	executortest.Run(t, func(t *testing.T) executortest.DB {
