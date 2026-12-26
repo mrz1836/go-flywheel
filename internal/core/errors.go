@@ -353,7 +353,7 @@ func (e *SchemaIncompatibleError) Unwrap() error { return ErrSchemaIncompatible 
 //
 // The returned error wraps it and names what is wrong, the pragma or the pool, so
 // match it with errors.Is(err, ErrSQLitePragma) rather than by its text.
-var ErrSQLitePragma = errors.New("flywheel: sqlite connection is missing a required pragma")
+var ErrSQLitePragma = errors.New("flywheel: sqlite database is not set up for the runtime")
 
 // ErrRunnerStopped is returned by RunUntilIdle when Stop ended the dispatch loop
 // before the queue reached a terminal state. It promised a drained queue and did
