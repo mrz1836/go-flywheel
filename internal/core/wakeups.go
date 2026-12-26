@@ -19,7 +19,7 @@ import (
 //
 // The runtime wakes only after the commit that made the work visible, and only
 // for work due now:
-//   - an insert, a batch, a finalize's follow-ups and barrier continuation, the
+//   - an insert, a batch, a finalize's follow-ups, a continuation, the
 //     jobs a sweep returns to available, a retry, a replay, a resume, a
 //     reschedule to now, a queue resume, a manual periodic run, and a periodic
 //     fire, each after the transaction it opened commits, or at once for a
@@ -412,7 +412,7 @@ type wakeupsKey struct{}
 // WithWakeups returns a copy of ctx carrying w, the hub every control called
 // with it wakes once it commits: RetryJob and RetryJobWithOptions, Replay and
 // ReplayByParent, BulkJobs, ResumeJob, ResumeByParent, RescheduleJob,
-// ResumeQueue, and the barrier continuation a CancelJob or CancelByParent
+// ResumeQueue, and the continuations a CancelJob, a CancelByParent or a bulk cancel
 // enqueues. Controls take a database rather than a component, so the context is
 // how they find the hub.
 //

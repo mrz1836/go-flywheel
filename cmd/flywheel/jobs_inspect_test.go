@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -76,4 +77,38 @@ func TestCLIJobsInspectShowsTheFullDetailWithArgsBounded(t *testing.T) {
 	assert.Equal(t, "report:2026-06-22", got.Job["unique_key"])
 	assert.NotContains(t, got.Job, "args", "args past the bound are left out")
 	assert.NotNil(t, got.Runs)
+}
+
+// TestCLIJobsInspectShowsWhatFollowsAJob proves `jobs inspect` names what will follow a
+// job when it ends and when its children have ended, and, for a job that follows another,
+// which one and how that one ended. A job with neither shows none of the three.
+func TestCLIJobsInspectShowsWhatFollowsAJob(t *testing.T) {
+	t.Parallel()
+	cfg := migratedCLIConfig(t)
+	db := openCLIConfigDB(t, cfg)
+	ctx := t.Context()
+
+	id, err := flywheel.Enqueue(ctx, flywheel.NewClient(db.ex), "charge_invoice", []byte(`{}`), flywheel.InsertOpts{
+		OnEnd: []flywheel.Continuation{
+			{On: flywheel.EndFailure, Kind: "refund_invoice"},
+			{On: flywheel.EndSuccess, Kind: "email_receipt", Queue: "mail"},
+		},
+	})
+	require.NoError(t, err)
+	mustExec(t, db.ex, `UPDATE jobs SET on_children_end = $1 WHERE id = $2`,
+		`{"next":[{"on":"any","kind":"assemble_report"}]}`, id)
+	out, err := runRoot(ctx, "--config", cfg, "jobs", "inspect", id)
+	require.NoError(t, err)
+	assert.Regexp(t, `(?m)^  when it ends: +refund_invoice \(failure\), email_receipt on mail \(success\)$`, out)
+	assert.Regexp(t, `(?m)^  when its children end: +assemble_report \(any\)$`, out)
+	assert.NotContains(t, out, "follows:")
+
+	require.NoError(t, flywheel.CancelJob(ctx, db.ex, id))
+	page, err := flywheel.QueryJobs(ctx, db.ex, flywheel.JobQuery{Kinds: []string{"refund_invoice"}})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1, "the cancel is a failure, so the refund follows")
+	out, err = runRoot(ctx, "--config", cfg, "jobs", "inspect", page.Items[0].ID)
+	require.NoError(t, err)
+	assert.Regexp(t, `(?m)^  follows: +`+id+` \(charge_invoice, cancelled\)$`, out)
+	assert.NotContains(t, out, "when it")
 }

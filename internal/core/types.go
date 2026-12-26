@@ -147,9 +147,10 @@ type Classifier interface {
 
 // Defaults is an optional worker interface that declares a kind's routing once,
 // on its worker. Register calls Defaults once and keeps six of the fields it
-// returns: Queue, Priority, MaxAttempts, Timeout, ExecutorClass, and Tags. Every
-// other field (UniqueKey, UniqueActiveKey, ScheduleAt, Parent, Exec, RequestID,
-// Metadata) is ignored.
+// returns: Queue, Priority, MaxAttempts, Timeout, ExecutorClass, and Tags. It panics
+// for one that returns an OnEnd, which an insert or a FollowUp names. Every other field
+// (UniqueKey, UniqueActiveKey, ScheduleAt, Parent, Exec, RequestID, Metadata) is
+// ignored.
 //
 // An insert that knows the worker's Registry fills each of those fields it leaves
 // zero from them, so a field the call sets always wins. These inserts know it:
@@ -157,8 +158,8 @@ type Classifier interface {
 //   - every insert through a Client built with ClientOpts.Registry: Insert,
 //     Enqueue, InsertMany, InsertManyTyped, and the periodic fires of a
 //     Scheduler whose SchedulerConfig.Client it is;
-//   - a Runner's finalize, through RunnerConfig.Registry: the follow-ups it
-//     inserts and the barrier continuation it declares.
+//   - a Runner's finalize, through RunnerConfig.Registry: the follow-ups and the
+//     continuations it inserts.
 //
 // A Client built with NewClient, the flywheel CLI's enqueue, and a custom Driver
 // that does not finalize through a built-in one apply none, and neither does a
@@ -169,9 +170,9 @@ type Classifier interface {
 // attempts, no timeout, AnyClass, no tags). Tags count as left zero when the
 // call names none, and the kind's then replace them whole, never merged. A
 // FollowUp names no max attempts or timeout, so a follow-up takes those from its
-// kind's Defaults or the runtime's. A barrier continuation's queue, executor
-// class, and priority take the Barrier's own value, then the kind's Defaults,
-// then the spawning job's (see Barrier). A Timeout is stored on the job like
+// kind's Defaults or the runtime's. A continuation's queue, executor class, and
+// priority take its own value, then the kind's Defaults, then the followed job's
+// (see Continuation). A Timeout is stored on the job like
 // InsertOpts.Timeout, so it overrides the worker's Timeouter. Since a zero field
 // is one the call left unset, a call cannot choose AnyClass for a kind whose
 // Defaults name an ExecutorClass, or no tags for a kind whose Defaults name some.
@@ -216,9 +217,10 @@ type Job[A Args] struct {
 	Tags       []string
 	// Metadata is the job's metadata object as the claim returned it: the keys
 	// its insert stored (InsertOpts.Metadata or FollowUp.Metadata, and an
-	// InsertHook's), the request id under MetadataKeyRequestID, and the trace
+	// InsertHook's), the request id under MetadataKeyRequestID, the trace
 	// context a follow-up inherits under MetadataKeyTraceParent and
-	// MetadataKeyTraceState. It is "{}" for a job inserted with none of these,
+	// MetadataKeyTraceState, and what a continuation follows, under the reserved key
+	// flywheel_ended, which Ended decodes. It is "{}" for a job inserted with none of these,
 	// and may be empty for a row written outside the runtime or on a Job the
 	// Runner did not build.
 	//
@@ -300,7 +302,7 @@ type RawJob struct {
 	// request_id through to the worker's ctx and slog attrs, hands the whole
 	// object to the worker as Job.Metadata and to every Middleware as
 	// Attempt.Metadata, and the finalize reads its trace context for the
-	// follow-ups and barrier continuation it inserts. A worker reads the request
+	// follow-ups it inserts. A worker reads the request
 	// id via [ctxutil.RequestIDFrom] rather than parsing it.
 	Metadata []byte
 }
@@ -318,56 +320,29 @@ type Result struct {
 	Cancel bool
 	// FollowUps are child jobs enqueued atomically with finalization.
 	FollowUps []FollowUp
-	// Barrier, when set, declares a continuation to run once every child in this
-	// result reaches a terminal state. It requires at least one FollowUp with Parent
-	// set — the barrier is scoped to this job's children — and is applied only on a
-	// successful finalize, alongside those children. See Barrier.
-	Barrier *Barrier
+	// OnChildrenEnd lists what to enqueue when the job and all of its children have
+	// ended, at most MaxContinuations of them. It takes at least one FollowUp with Parent
+	// set, or the result is refused with ErrNoChildren, and is read of a success alone.
+	//
+	// The job and its children are a group, and it ends once: with the last child still
+	// pending, in the transaction that ends it, whether that is a finalize, a cancel or
+	// the lease sweep. EndSuccess holds when every child succeeded, and EndFailure when
+	// one was cancelled or discarded. All of the job's children count, those of an earlier
+	// run included. A child whose UniqueKey a job outside the group holds is not inserted,
+	// and is not waited for: EndedJob.Skipped counts those, and when they are all there
+	// is, the group ends with the job itself, as a success.
+	//
+	// A cancelled child counts as ended at the cancel, so a continuation can start while
+	// that child's worker is still running (EndedJob.AttemptMayRun). A group can end more
+	// than once: a finished child that is retried, or a child added later, opens it again.
+	// When children failed, replay the children (ReplayByParent) and not the job: its new
+	// run adds children to the same group, in which the old failure still counts.
+	//
+	// The continuation reads what the children recorded with ChildOutputs, by
+	// EndedJob.JobID.
+	OnChildrenEnd []Continuation
 	// CostMicros is the accumulated external-call cost for this attempt.
 	CostMicros int64
-}
-
-// Barrier declares a continuation that runs once every child of this generation
-// has reached a terminal state. A worker returns it alongside the children
-// themselves (Result.FollowUps with Parent set).
-//
-// The continuation is enqueued in the transaction that makes the last pending
-// child terminal: its finalize, a cancel, or the sweep's discard. A child whose
-// UniqueKey another job holds is not inserted, so it is not waited for; when that
-// leaves none pending, the declaring finalize enqueues the continuation. A child
-// the job already had is waited for like the ones it returned. It is keyed
-// ("barrier:<parent id>") so a retried, discarded, cancelled, or superseded child
-// can never enqueue it twice. It runs when the last child reaches any terminal
-// state — succeeded, cancelled, or discarded — because a partly-failed generation
-// still needs its finalizer. A cancelled running child counts as terminal at the
-// cancel, so the continuation can start while that child's worker is still
-// running: a cancel fences an attempt's result, it does not await the worker. The
-// continuation reads its children's recorded outputs through ChildOutputs.
-//
-// The continuation is resolved when the barrier is declared, in the finalize
-// that returns it. Each of Queue, ExecutorClass, and Priority takes the Barrier's
-// own value, then the continuation kind's Defaults in the Runner's Registry, then
-// the spawning job's; its max attempts, timeout, and tags take the kind's
-// Defaults, or the runtime's. All of it is stored with the barrier, so whichever
-// path fires it builds the same continuation, and a kind without Defaults
-// inherits the spawning job's routing.
-//
-// A barrier-bearing generation is bounded by DriverOpts.BarrierMaxChildren
-// (default 10,000): its children take turns on the parent's row as they end, so a
-// wider fan-out is refused with ErrBarrierTooWide, directing the host to a tree of
-// bounded generations.
-type Barrier struct {
-	// Kind is the continuation's worker kind. Required.
-	Kind string
-	// Args is the continuation's payload.
-	Args any
-	// Queue and ExecutorClass route the continuation. An empty value takes the
-	// continuation kind's Defaults, then the spawning job's.
-	Queue         string
-	ExecutorClass ExecutorClass
-	// Priority, when zero, takes the continuation kind's Defaults, then the
-	// spawning job's.
-	Priority int
 }
 
 // FollowUp describes a child job a worker requests be enqueued.
@@ -404,6 +379,9 @@ type FollowUp struct {
 	// merged object past MaxMetadataBytes is left out.
 	Tags     []string
 	Metadata map[string]any
+	// OnEnd lists what to enqueue when the child ends, as InsertOpts.OnEnd does. A refused
+	// entry discards the job that returns it, as a refused tag does.
+	OnEnd []Continuation
 }
 
 // InsertOpts configures a single Insert.
@@ -527,6 +505,14 @@ type InsertOpts struct {
 	//
 	// The worker reads it back as Job.Metadata. MetadataKeyTraceParent and
 	// MetadataKeyTraceState are the W3C trace context's keys: the job's
-	// follow-ups and barrier continuation inherit them (see FollowUp.Metadata).
+	// follow-ups and continuations inherit them (see FollowUp.Metadata).
 	Metadata map[string]any
+	// OnEnd lists what to enqueue when the job ends, at most MaxContinuations of them,
+	// each for a success, a failure or any end. They are enqueued in the transaction that
+	// ends the job, also when its process was killed. A retry of the runtime's own and a
+	// snooze are not ends. See Continuation.
+	//
+	// An entry without a condition or a kind, or one that can't be stored, fails the
+	// insert with a *ValidationError naming "on_end", and nothing is written.
+	OnEnd []Continuation
 }

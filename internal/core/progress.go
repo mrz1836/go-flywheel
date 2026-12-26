@@ -275,9 +275,8 @@ func isTerminalStateString(s string) bool {
 }
 
 // ChildOutput is one child of a parent, paired with the recorded output of its
-// latest attempt. ChildOutputs reads the terminal children: the fold a barrier
-// continuation reads, since the barrier fires when the generation is complete,
-// and this is how the continuation sees what the generation produced.
+// latest attempt. ChildOutputs reads the terminal children, which is how a continuation
+// that follows the end of a group (Result.OnChildrenEnd) sees what the group produced.
 // ChildOutputsWithOptions reads the children in any states.
 type ChildOutput struct {
 	JobID string `json:"job_id"`
@@ -313,15 +312,14 @@ type ChildOutputsOpts struct {
 // newest attempt per child, reading through db. It pages the terminal children by
 // created_at (newest first): p.Before is a created_at cursor (zero means newest),
 // p.BeforeAttempt is ignored, and a positive p.Limit caps the page; a zero
-// p.Limit reads every terminal child, which is the fold a barrier continuation
-// wants over a bounded generation.
+// p.Limit reads every terminal child, which is what a continuation of the whole group
+// wants.
 //
 // That zero is the one list read MaxReadLimit does not cap, on purpose: a
 // continuation that folded only the first MaxReadLimit children would act on
-// part of its generation as though it were the whole. The generation is bounded
-// instead, by DriverOpts.BarrierMaxChildren (10,000 by default), so a fold reads
-// at most that many children. A positive p.Limit is applied as given; a caller
-// that pages children for display passes one.
+// part of its group as though it were the whole. A positive p.Limit is applied as
+// given; a caller that pages children for display passes one, and a continuation of a
+// very wide group may page with one too.
 //
 // The outputs come from a second read keyed by the page's child ids, 5,000 children
 // a statement, rather than a SQL join, mirroring RecentFailures: the runs are loaded

@@ -130,8 +130,11 @@ func TestRebindQuestionSkipsStringLiterals(t *testing.T) {
 
 func TestSQLiteAtLeast(t *testing.T) {
 	t.Parallel()
-	for v, want := range map[string]bool{"3.54.1": true, "3.35.0": true, "3.34.9": false, "4.0.0": true, "2.99": false, "x": false, "3": false} {
-		assert.Equal(t, want, sqliteAtLeast(v, 3, 35), v)
+	for v, want := range map[string]bool{
+		"3.54.1": true, "3.35.5": true, "3.35.4": false, "3.35": false, "3.36": true, "3.34.9": false, "4.0.0": true,
+		"2.99": false, "x": false, "3": false, "3.35.x": false,
+	} {
+		assert.Equal(t, want, sqliteAtLeast(v, [3]int{3, 35, 5}), v)
 	}
 }
 

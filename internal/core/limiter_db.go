@@ -255,7 +255,7 @@ func (l *DBLimiter) Acquire(ctx context.Context, resource string, n int) (Grant,
 // transaction: lockBucketSQL, every column read by position. The FOR UPDATE
 // clause is PostgreSQL-only: SQLite has no row lock, but the transaction holds
 // the file's write lock from its BEGIN (Beginner), which serializes writers — the
-// same idiom the barrier's parent lock uses. A resource with no bucket row fails
+// same idiom the end of a group uses on its parent (lockGroup). A resource with no bucket row fails
 // with an error satisfying errors.Is(err, sql.ErrNoRows).
 //
 // On PostgreSQL it also reads the transaction's now(), which it returns, so a

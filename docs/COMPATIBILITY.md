@@ -218,9 +218,15 @@ time. A release that only warned would have gone on storing it. It shipped with
 [the upgrade guide](UPGRADING.md#a-secret-written-in-a-schedule-is-refused) and a BREAKING release note, and
 without an announcement release.
 
-**Example: the release after v0.50.0.** It made two such changes, with [the upgrade guide](UPGRADING.md#from-v0500) and
+**Example: the release after v0.50.0.** It made three such changes, with [the upgrade guide](UPGRADING.md#from-v0500) and
 BREAKING release notes, and without an announcement release.
 
+- **Barriers became [continuations](guides/what-runs-next.md).** `Result.Barrier` and every name built on it went, and the
+  compiler names each use. It can't name two changes inside the job a barrier enqueued: `job.ParentJobID` is nil there,
+  and nil `Args` pass the parent's. The upgrade guide leads with those two. No shim stood in, because the old form made
+  the enqueued job a child of the group it followed, which the new one can't be. It is also the one
+  [change to the schema](#the-schema) that an older release can't run beside, and it raised the oldest SQLite from 3.35.0
+  to 3.35.5.
 - **A runner on SQLite ran several jobs at once.** `ErrSQLiteConcurrency` had nothing left to report, and the compiler names
   each use of it. A database in memory came to need a pool of one connection, which `NewSQLiteDriver` says when the program
   starts. An adapter's `Begin` came to need SQLite's write lock, which the conformance suite checks. Nothing names a write
@@ -242,8 +248,8 @@ BREAKING release notes, and without an announcement release.
 - **PostgreSQL:** the major versions the PostgreSQL tests run on in CI, which is 18
   (`.github/workflows/integration-postgres.yml`). PostgreSQL 17 was deprecated in
   v0.46.0 and dropped in v0.47.0.
-- **SQLite:** 3.35 or later, the first with `RETURNING`. An older library is refused with
-  `ErrSQLiteTooOld`.
+- **SQLite:** 3.35.5 or later: 3.35 is the first with `RETURNING`, and a `DROP COLUMN` in an earlier 3.35 could corrupt
+  the file. An older library is refused with `ErrSQLiteTooOld`.
 
 Raising a minimum, which includes dropping a PostgreSQL major version from that list, is announced in the
 notes of the minor release before the one that raises it. When a dependency's security fix forces a newer
@@ -257,9 +263,16 @@ A release that changes the schema only adds to it: a new table, or a column that
 a default, in a new numbered schema file.
 [Upgrading an existing database](INTEGRATING.md#upgrading-an-existing-database) says how to apply it, and
 it is part of this promise: a database migrated for a release keeps working with the previous release's
-binaries. So both can run on it during a deploy, on one SQLite file too: no job goes to two of them. The exception is
-SQLite across v0.48.0, which began storing every time in UTC ([Time](DATABASE.md#time)): stop the processes of an older
-release before you upgrade.
+binaries. So both can run on it during a deploy, on one SQLite file too: no job goes to two of them.
+
+Two upgrades are exceptions. Stop every process of the older release before them:
+
+- **From v0.50.0 or older, on both databases.** Schema version 4 converts the columns `barrier_kind` and `barrier_spec`
+  of `jobs` and drops them. An older release would still run on the result, and that is why it must not: it ends jobs
+  without enqueueing what follows them, and nobody would see an error. Its own `Migrate` puts the two columns back.
+  There is no way back to it but a backup from before the upgrade
+  ([From v0.50.0](UPGRADING.md#barriers-are-now-continuations)).
+- **On SQLite, across v0.48.0,** which began storing every time in UTC ([Time](DATABASE.md#time)).
 
 `Migrate` upgrades any database that v0.44.0 or a later release has migrated. An older one goes through v0.47.0
 first ([A database without a version table](DATABASE.md#a-database-without-a-version-table)).

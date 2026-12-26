@@ -590,8 +590,8 @@ func completeTxCancelledSuite(t *testing.T, open dbOpener) {
 
 // completeTxFollowUpsSuite proves a completion's follow-ups are enqueued as a
 // finalize's are, with their kind's Defaults and the Runner's InsertHook, and
-// commit with the worker's transaction; and that completing a child fires its
-// parent's barrier.
+// commit with the worker's transaction; and that completing a group's last child
+// enqueues what follows the group.
 func completeTxFollowUpsSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	ctx := context.Background()
@@ -642,7 +642,7 @@ func completeTxFollowUpsSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, string(InsertSourceFollowUp), child.Metadata["source"])
 	})
 
-	t.Run("completing the last child fires its parent's barrier", func(t *testing.T) {
+	t.Run("completing the last child ends the group", func(t *testing.T) {
 		t.Parallel()
 		db := open(t)
 		mustExec(t, db, ledgerDDL)
@@ -651,8 +651,8 @@ func completeTxFollowUpsSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 		parent := claimOneFrom(t, d, ctx, "parents")
 		finalizeJob(t, d, ctx, parent, Result{
-			FollowUps: []FollowUp{{Kind: "ledger.post", Parent: true, Args: ledgerArgs{Amount: 9}}},
-			Barrier:   &Barrier{Kind: "ledger.reconcile"},
+			FollowUps:     []FollowUp{{Kind: "ledger.post", Parent: true, Args: ledgerArgs{Amount: 9}}},
+			OnChildrenEnd: []Continuation{{On: EndAny, Kind: "ledger.reconcile"}},
 		}, nil)
 		require.EqualValues(t, 1, countJobsOfKind(t, db, "ledger.post"))
 		require.Zero(t, countJobsOfKind(t, db, "ledger.reconcile"))
@@ -681,11 +681,13 @@ func completeTxFollowUpsSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 		require.True(t, ran)
 
-		assert.EqualValues(t, 1, inTx, "the barrier fired inside the worker's transaction")
+		assert.EqualValues(t, 1, inTx, "the group ended inside the worker's transaction")
 
 		conts := listJobsOfKind(t, db, "ledger.reconcile")
-		require.Len(t, conts, 1, "the child's completion fired the barrier once")
-		assert.Equal(t, parentID, conts[0].ParentJobID)
+		require.Len(t, conts, 1, "the child's completion ended the group once")
+		ended, ok := endedOf(jobRowByID(t, db, conts[0].ID).Metadata)
+		require.True(t, ok)
+		assert.Equal(t, parentID, ended.JobID)
 	})
 }
 
@@ -830,8 +832,8 @@ func TestCompleteTxRefusesMisuse(t *testing.T) {
 			record("a pool", CompleteTx(ctx, e.db, job, Result{}))
 			record("a snooze", CompleteTx(ctx, tx, job, Result{Snooze: &snooze}))
 			record("a cancel", CompleteTx(ctx, tx, job, Result{Cancel: true}))
-			// A call whose writes fail does not count: the barrier names no child.
-			record("a failed call", CompleteTx(ctx, tx, job, Result{Barrier: &Barrier{Kind: "ledger.reconcile"}}))
+			// A call whose writes fail does not count: the result has no child to follow.
+			record("a failed call", CompleteTx(ctx, tx, job, Result{OnChildrenEnd: []Continuation{{On: EndAny, Kind: "ledger.reconcile"}}}))
 
 			// A second call while the first is still running.
 			gate := &gatedTx{TxExecutor: tx, entered: make(chan struct{}), release: make(chan struct{})}
@@ -858,7 +860,7 @@ func TestCompleteTxRefusesMisuse(t *testing.T) {
 		requireInvalid(t, errs["a pool"], "tx")
 		requireInvalid(t, errs["a snooze"], "result")
 		requireInvalid(t, errs["a cancel"], "result")
-		require.ErrorIs(t, errs["a failed call"], ErrBarrierNoChildren)
+		require.ErrorIs(t, errs["a failed call"], ErrNoChildren)
 		requireInvalid(t, errs["while running"], "job")
 		require.NoError(t, errs["first"], "the first complete call succeeds after the failed one")
 		requireInvalid(t, errs["after done"], "job")

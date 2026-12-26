@@ -11,7 +11,7 @@ import (
 )
 
 // BenchmarkFinalizeByGroupWidth measures what a child's finalize costs as its
-// parent's group grows, when the parent waits on the group with a barrier: groups
+// parent's group grows, when something follows the group: groups
 // of 10, 10,000 and 100,000 children. Beside each child it finalizes a job without
 // a parent, in turn on the same database, so the two meet the same tables, caches
 // and disk. It reports the median and the 99th percentile of each, in
@@ -136,10 +136,10 @@ func seedBenchGroups(ctx context.Context, b *testing.B, db *testDB, width, n int
 		}
 	}
 	perGroup := min(n, width-2)
-	kind, spec := "bench.continuation", jsonText(`{"args":{},"queue":"default","executor_class":"","priority":100}`)
+	list := jsonText(`{"next":[{"on":"any","kind":"bench.continuation","args":{}}]}`)
 	parents := make([]jobRow, (n+perGroup-1)/perGroup)
 	for i := range parents {
-		parents[i] = jobRow{Kind: "bench.parent", State: string(StateSucceeded), BarrierKind: &kind, BarrierSpec: spec}
+		parents[i] = jobRow{Kind: "bench.parent", State: string(StateSucceeded), OnChildrenEnd: list}
 	}
 	if err := insertBenchJobRows(ctx, db, parents); err != nil {
 		b.Fatal(err)

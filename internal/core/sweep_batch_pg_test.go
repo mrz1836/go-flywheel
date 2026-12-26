@@ -51,7 +51,7 @@ func TestSweepReclaimsADeepBacklogInBoundedBatchesPostgres(t *testing.T) {
 	assert.EqualValues(t, 0, tokened, "every reclaimed job released its fence token")
 }
 
-// TestSweepSkipsRowsLockedByAConcurrentSweepPostgres proves FOR UPDATE SKIP
+// TestSweepSkipsRowsLockedByAConcurrentSweepPostgres proves SKIP
 // LOCKED does what it is there for: two sweeps running at once take disjoint
 // batches and their union is complete, rather than one blocking on the other's
 // row locks for a whole transaction.

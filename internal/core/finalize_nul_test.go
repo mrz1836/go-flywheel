@@ -77,23 +77,27 @@ func finalizeNULSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, "jobs: worker panicked: bad \uFFFD frame", *run.Error)
 	})
 
-	t.Run("follow-up and barrier", func(t *testing.T) {
+	t.Run("follow-up and continuations", func(t *testing.T) {
 		t.Parallel()
 		e, run := attempt(t, Result{
 			FollowUps: []FollowUp{{
 				Kind: "child", Queue: "children", Parent: true,
 				Args: json.RawMessage(`{"line":"a\u0000b\udc00"}`), Metadata: map[string]any{"from": "x\x00"},
+				OnEnd: []Continuation{{On: EndAny, Kind: "receipt", Args: json.RawMessage(`{"line":"d\u0000"}`)}},
 			}},
-			Barrier: &Barrier{Kind: "finalize", Args: json.RawMessage(`{"line":"c\u0000"}`)},
+			OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize", Args: json.RawMessage(`{"line":"c\u0000"}`)}},
 		}, succeed)
 		require.Equal(t, string(OutcomeSuccess), run.Outcome)
 		children := loadJobs(t, e.db, "kind = $1", "child")
 		require.Len(t, children, 1)
 		assert.JSONEq(t, `{"line":"a\ufffdb\ufffd"}`, string(children[0].Args))
 		assert.JSONEq(t, `{"from":"x\ufffd"}`, string(children[0].Metadata))
-		var spec barrierSpec
-		require.NoError(t, json.Unmarshal(jobRowByID(t, e.db, e.jobID).BarrierSpec, &spec))
-		assert.JSONEq(t, `{"line":"c\ufffd"}`, string(spec.Args))
+		own, err := onEndOf(children[0].OnEnd)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"line":"d\ufffd"}`, string(own.Own[0].Args))
+		list, err := childrenEndOf(jobRowByID(t, e.db, e.jobID).OnChildrenEnd)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"line":"c\ufffd"}`, string(list.Next[0].Args))
 	})
 
 	t.Run("follow-up unique key", func(t *testing.T) {

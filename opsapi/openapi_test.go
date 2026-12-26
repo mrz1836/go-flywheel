@@ -45,7 +45,7 @@ const regenerate = "FLYWHEEL_UPDATE_GOLDEN=1 go test -run TestOpenAPIDocumentIsC
 // refuses any other. Their constants become the schema's enum.
 func closedEnums() []string {
 	return []string{
-		"ActorType", "AnomalySignal", "AuditAction", "AuditOrder", "AuditTarget", "ErrorClass",
+		"ActorType", "AnomalySignal", "AuditAction", "AuditOrder", "AuditTarget", "EndCondition", "EndReason", "ErrorClass",
 		"JobSort", "JobState", "RunOutcome", "SeriesInterval", "StatsGroupBy",
 	}
 }
@@ -1045,7 +1045,8 @@ func (g *docGen) properties(t reflect.Type, props map[string]any, required *[]an
 		if name == "" {
 			name = f.Name
 		}
-		omit := slices.Contains(strings.Split(opts, ","), "omitempty")
+		options := strings.Split(opts, ",")
+		omit := slices.Contains(options, "omitempty") || slices.Contains(options, "omitzero")
 		kind := f.Type.Kind()
 		null := !omit && f.Type != rawType && (kind == reflect.Pointer || kind == reflect.Slice || kind == reflect.Map)
 		s := g.schema(f.Type, null)

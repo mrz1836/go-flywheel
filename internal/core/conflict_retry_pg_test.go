@@ -27,6 +27,11 @@ func TestScopedControlRerunsAfterAConflictPostgres(t *testing.T) {
 	scopedConflictSuite(t, postgresOpener)
 }
 
+func TestSweepRerunsAfterAConflictPostgres(t *testing.T) {
+	t.Parallel()
+	sweepConflictSuite(t, postgresOpener)
+}
+
 func TestCompleteTxConflictIsASnoozePostgres(t *testing.T) {
 	t.Parallel()
 	for _, schema := range postgresIDSchemas() {
@@ -44,7 +49,7 @@ func TestCompleteTxConflictIsASnoozePostgres(t *testing.T) {
 // TestReplayRetriesABatchThatLosesAKeyDeadlockPostgres explains.
 func losesADeadlock(t *testing.T, db *testDB, held, wanted string, call func() error) (lost bool, err error) {
 	t.Helper()
-	const lock = `SELECT id FROM jobs WHERE id = $1 FOR NO KEY UPDATE` // so a run stub, which shares the key, gets by
+	const lock = `SELECT id FROM jobs WHERE id = $1` + lockToUpdate
 	ctx := context.Background()
 	host := beginTx(t, db)
 	pid := backendPID(t, host)
@@ -86,7 +91,7 @@ func TestFinalizeRerunsAfterADeadlockPostgres(t *testing.T) {
 		db := NewPostgresIsolatedDB(t)
 		d := driverForTest(t, db)
 		ctx := context.Background()
-		parentID := declareBarrierOn(t, ctx, d, db, "deadlock", 1)
+		parentID := declareGroupOn(t, ctx, d, db, "deadlock", 1)
 		var calls atomic.Int32
 		reg := NewRegistry()
 		RegisterFunc(reg, func(context.Context, *Job[siblingArgs]) (Result, error) {
@@ -110,7 +115,7 @@ func TestFinalizeRerunsAfterADeadlockPostgres(t *testing.T) {
 		require.Len(t, runs, 1)
 		assert.Equal(t, string(OutcomeSuccess), runs[0].Outcome)
 		assert.JSONEq(t, `"done"`, string(runs[0].Output))
-		assertBarrierFired(t, db, parentID)
+		assertGroupEnded(t, db, parentID)
 		assert.Len(t, logs.recordsFor(conflictRetryMessage), 1)
 		return true
 	})
@@ -139,7 +144,7 @@ func TestScopedControlRerunsAfterADeadlockPostgres(t *testing.T) {
 	})
 }
 
-// siblingArgs are the args of the children declareBarrierOn enqueues.
+// siblingArgs are the args of the children declareGroupOn enqueues.
 type siblingArgs struct{}
 
 // Kind implements Args.
@@ -158,8 +163,8 @@ func repeatableReadDB(t *testing.T, db *testDB) *testDB {
 // TestFinalizesThatEndTogetherUnderRepeatableReadPostgres ends 20 siblings at the
 // same moment on a database whose transactions are REPEATABLE READ by default. Each
 // finalize that finds the parent updated since it began fails with a serialization
-// failure. None of the work is run again for it, and the last one to land fires the
-// barrier.
+// failure. None of the work is run again for it, and the last one to land ends the
+// group.
 func TestFinalizesThatEndTogetherUnderRepeatableReadPostgres(t *testing.T) {
 	t.Parallel()
 	const children = 20
@@ -167,7 +172,7 @@ func TestFinalizesThatEndTogetherUnderRepeatableReadPostgres(t *testing.T) {
 	db.sql.SetMaxIdleConns(children)
 	d := driverForTest(t, db)
 	ctx := context.Background()
-	parentID := declareBarrierOn(t, ctx, d, db, "together", children)
+	parentID := declareGroupOn(t, ctx, d, db, "together", children)
 
 	var calls atomic.Int32
 	var working sync.WaitGroup
@@ -199,7 +204,7 @@ func TestFinalizesThatEndTogetherUnderRepeatableReadPostgres(t *testing.T) {
 		assert.Equal(t, string(StateSucceeded), row.State)
 		assert.Equal(t, 1, row.Attempt)
 	}
-	assertBarrierFired(t, db, parentID)
+	assertGroupEnded(t, db, parentID)
 	assert.NotEmpty(t, logs.recordsFor(conflictRetryMessage), "some of them met")
 }
 
@@ -218,7 +223,7 @@ func TestCompleteTxConflictSpendsNoAttemptPostgres(t *testing.T) {
 	parentID, err := Enqueue(ctx, NewClient(db), "race.parent", []byte(`{}`), InsertOpts{Queue: "elsewhere"})
 	require.NoError(t, err)
 	finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "elsewhere"), Result{
-		FollowUps: barrierFollowUps(raceArgs{}.Kind(), children), Barrier: &Barrier{Kind: "finalize", Queue: "elsewhere"},
+		FollowUps: childFollowUps(raceArgs{}.Kind(), children), OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize", Queue: "elsewhere"}},
 	}, nil)
 	mustExec(t, db, `UPDATE jobs SET max_attempts = 1 WHERE parent_job_id = $1`, parentID)
 
@@ -257,7 +262,7 @@ func TestCompleteTxConflictSpendsNoAttemptPostgres(t *testing.T) {
 	require.NoError(t, awaitRace(t, stopped))
 
 	assert.EqualValues(t, children, countRows(t, db, "jobs WHERE kind = $1 AND state = 'succeeded'", raceArgs{}.Kind()))
-	assertBarrierFired(t, db, parentID)
+	assertGroupEnded(t, db, parentID)
 	assert.Zero(t, countRows(t, db, "job_runs WHERE outcome = 'error'"))
 	snoozed := loadRuns(t, db, "outcome = 'snooze' ORDER BY id")
 	require.NotEmpty(t, snoozed, "some of them met")
@@ -290,7 +295,7 @@ func TestCompleteTxConflictOnItsOwnRowSpendsAnAttemptPostgres(t *testing.T) {
 }
 
 // TestCompleteTxDeadlockSpendsNoAttemptPostgres deadlocks the CompleteTx of a parent
-// that declares a barrier, which locks its live child and then its own row, with a
+// that returns OnChildrenEnd, which locks its live child and then its own row, with a
 // transaction that takes the two in id order, as a batched control over both does.
 // The parent's only attempt isn't spent for it.
 func TestCompleteTxDeadlockSpendsNoAttemptPostgres(t *testing.T) {
@@ -299,9 +304,13 @@ func TestCompleteTxDeadlockSpendsNoAttemptPostgres(t *testing.T) {
 		t.Helper()
 		db := NewPostgresIsolatedDB(t)
 		same := func(*testing.T) *testDB { return db }
+		working, let := make(chan struct{}), make(chan struct{})
+		began := sync.OnceFunc(func() { close(working) })
 		e := newLedgerEnv(t, same, func(ctx context.Context, e *ledgerEnv, job *Job[ledgerArgs]) (Result, error) {
+			began()
+			<-let
 			return Result{}, e.postAndComplete(ctx, job, Result{
-				FollowUps: barrierFollowUps("child", 1), Barrier: &Barrier{Kind: "finalize"},
+				FollowUps: childFollowUps("child", 1), OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}},
 			})
 		}, InsertOpts{MaxAttempts: 1}, func(c *RunnerConfig) {
 			// A renewal would wait for the job's row too, and be taken for the CompleteTx.
@@ -311,8 +320,14 @@ func TestCompleteTxDeadlockSpendsNoAttemptPostgres(t *testing.T) {
 
 		raw := claimOne(t, driverForTest(t, db), context.Background())
 		require.Equal(t, e.jobID, raw.ID)
+		// The attempt is at work before the transaction takes the job's row, which its run
+		// stub would wait for.
+		done := make(chan error, 1)
+		go func() { done <- e.runner.dispatch(context.Background(), raw, func() {}, time.Minute) }()
+		<-working
 		lost, err := losesADeadlock(t, db, e.jobID, child.ID, func() error {
-			return e.runner.dispatch(context.Background(), raw, func() {}, time.Minute)
+			close(let)
+			return <-done
 		})
 		if !lost {
 			return false

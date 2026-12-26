@@ -140,6 +140,9 @@ func checkEachOption(t *testing.T, db flywheel.Executor) {
 	at := time.Date(2026, 3, 2, 9, 0, 0, 123456789, time.FixedZone("", 3600))
 	sameMicrosecond, nextMicrosecond := at.Truncate(time.Microsecond).UTC(), at.Add(time.Microsecond)
 	type opts = flywheel.InsertOpts
+	onEnd := func(list ...flywheel.Continuation) opts { return opts{OnEnd: list} }
+	refund := flywheel.Continuation{On: flywheel.EndFailure, Kind: "refund", Queue: "money", Priority: 5, Tags: []string{"eu", "vip"}}
+	alert := flywheel.Continuation{On: flywheel.EndAny, Kind: "alert", Args: map[string]any{"n": 1, "to": "ops"}}
 	for _, tc := range []optionCase{
 		{"queue", opts{Queue: "mail"}, opts{Queue: "mail"}, opts{Queue: "bulk mail"}, `queue: got mail, want "bulk mail"`},
 		{"queue by default", opts{}, opts{Queue: "default"}, opts{Queue: "mail"}, `queue: got default, want mail`},
@@ -163,6 +166,23 @@ func checkEachOption(t *testing.T, db flywheel.Executor) {
 		{"text in another script", opts{UniqueKey: "naïve"}, opts{}, opts{UniqueKey: "日本"}, `unique_key: got naïve, want 日本`},
 		{"request id", opts{RequestID: "r1"}, opts{RequestID: "r1"}, opts{RequestID: "r2"}, `request_id: got r1, want r2`},
 		{"no request id", opts{}, opts{}, opts{RequestID: "r2"}, `request_id: got none, want r2`},
+		{
+			"some of what follows it", onEnd(refund, alert), onEnd(flywheel.Continuation{On: flywheel.EndFailure, Kind: "refund", Tags: []string{"vip"}}),
+			onEnd(flywheel.Continuation{On: flywheel.EndSuccess, Kind: "refund"}, alert),
+			`on_end: got [{"on":"failure","kind":"refund","queue":"money","priority":5,"tags":["eu","vip"]},` +
+				`{"on":"any","kind":"alert","args":{"n":1,"to":"ops"}}], missing [{"on":"success","kind":"refund"}]`,
+		},
+		{
+			"the args of what follows it", onEnd(alert), onEnd(flywheel.Continuation{On: flywheel.EndAny, Kind: "alert", Args: anyJSON{text: `{"to":"ops","n":1.0}`}}),
+			onEnd(flywheel.Continuation{On: flywheel.EndAny, Kind: "alert"}),
+			`on_end: got [{"on":"any","kind":"alert","args":{"n":1,"to":"ops"}}], missing [{"on":"any","kind":"alert"}]`,
+		},
+		{
+			"the routing of what follows it", onEnd(refund), onEnd(refund), onEnd(flywheel.Continuation{On: flywheel.EndFailure, Kind: "refund", ExecutorClass: "gpu"}),
+			`on_end: got [{"on":"failure","kind":"refund","queue":"money","priority":5,"tags":["eu","vip"]}], ` +
+				`missing [{"on":"failure","kind":"refund","executor_class":"gpu"}]`,
+		},
+		{"nothing follows it", opts{}, onEnd(), onEnd(flywheel.Continuation{On: flywheel.EndAny, Kind: "alert"}), `on_end: got none, missing [{"on":"any","kind":"alert"}]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := anyJSON{kind: "option." + tc.name, text: `{}`}
@@ -239,6 +259,7 @@ func sampleOption(t *testing.T, field reflect.StructField, db flywheel.Executor)
 	text, at := "sample", time.Now().Add(time.Hour)
 	for _, sample := range []any{
 		text, &text, flywheel.ExecutorClass(text), 7, time.Minute, &at, []string{text}, map[string]any{text: 1},
+		[]flywheel.Continuation{{On: flywheel.EndAny, Kind: text}},
 	} {
 		if value := reflect.ValueOf(sample); value.Type() == field.Type {
 			return value
@@ -502,7 +523,7 @@ func TestRequireEnqueuedShowsEveryWantedOption(t *testing.T) {
 		`no "send_receipt" job was enqueued`,
 		`  want  args {"order_id":42}   queue mail   priority 5   max_attempts 3   executor_class gpu   unique_key k1`+
 			`   unique_active_key k2   parent p1   timeout 30s   schedule_at 2026-03-02 09:00:00 UTC   tags ["eu"]`+
-			`   metadata {"tenant":"t1"}   request_id r1`,
+			`   metadata {"tenant":"t1"}   request_id r1   on_end [{"on":"any","kind":"alert"}]`,
 		`  the jobs table is empty`,
 		theOpenTransactionHint,
 	), failure(t, func(tb testing.TB) {
@@ -510,6 +531,7 @@ func TestRequireEnqueuedShowsEveryWantedOption(t *testing.T) {
 			Queue: "mail", Priority: 5, MaxAttempts: 3, ExecutorClass: "gpu", UniqueKey: "k1", UniqueActiveKey: "k2",
 			Parent: &parent, Timeout: 30 * time.Second, ScheduleAt: &at, Tags: []string{"eu"},
 			Metadata: map[string]any{"tenant": "t1"}, RequestID: "r1",
+			OnEnd: []flywheel.Continuation{{On: flywheel.EndAny, Kind: "alert"}},
 		})
 	}))
 }
@@ -719,6 +741,12 @@ func TestChecksRefuseWhatNoJobCanHave(t *testing.T) {
 			"metadata JSON can't hold", "want.Metadata can't be stored as JSON, so no job has it: json: unsupported value: NaN",
 			func(tb testing.TB) {
 				flywheeltest.RequireEnqueued(tb, db, sendReceipt{}, flywheel.InsertOpts{Metadata: map[string]any{"rate": math.NaN()}})
+			},
+		},
+		{
+			"a continuation's args JSON can't hold", "the args of want.OnEnd[0] can't be stored as JSON, so no job has them: json: unsupported type: chan int",
+			func(tb testing.TB) {
+				flywheeltest.RequireEnqueued(tb, db, sendReceipt{}, flywheel.InsertOpts{OnEnd: []flywheel.Continuation{{Args: unencodable{}}}})
 			},
 		},
 	} {

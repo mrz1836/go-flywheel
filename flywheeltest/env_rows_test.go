@@ -69,9 +69,12 @@ func endings(db flywheel.Executor) []ending {
 			UniqueKey: "order-42", Metadata: map[string]any{"tenant": "acme"}, RequestID: "req-1",
 		}},
 		{name: "follow-ups", work: give(flywheel.Result{FollowUps: children[:1]}), opts: flywheel.InsertOpts{RequestID: "req-2"}},
-		{name: "follow-ups with a barrier", work: give(flywheel.Result{
-			FollowUps: children, Barrier: &flywheel.Barrier{Kind: "archive", Args: archive{}},
+		{name: "follow-ups with a continuation after them", work: give(flywheel.Result{
+			FollowUps: children, OnChildrenEnd: []flywheel.Continuation{{On: flywheel.EndAny, Kind: "archive", Args: archive{}}},
 		})},
+		{name: "success that is followed", work: succeed, opts: flywheel.InsertOpts{
+			OnEnd: []flywheel.Continuation{{On: flywheel.EndSuccess, Kind: "archive"}, {On: flywheel.EndFailure, Kind: "archive"}},
+		}},
 		{name: "retry", work: fail(refused)},
 		{name: "last attempt", work: fail(refused), opts: flywheel.InsertOpts{MaxAttempts: 1}},
 		{name: "permanent", work: fail(flywheel.Permanent(refused))},

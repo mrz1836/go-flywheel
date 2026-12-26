@@ -69,10 +69,10 @@ context propagator.
 **The insert hook carries the caller's trace into the job.** On an insert through a Client it writes the
 inserting context's trace context into the job's metadata, under `flywheel.MetadataKeyTraceParent` and
 `flywheel.MetadataKeyTraceState`. It starts no span: the insert is the caller's operation, under the
-caller's span. It writes nothing for a follow-up, a barrier continuation or a periodic fire:
+caller's span. It writes nothing for a follow-up, a continuation or a periodic fire:
 
-- A **follow-up** or **barrier continuation** inherits the finishing job's trace context from the core, so a
-  chain of jobs stays in one trace.
+- A **follow-up** inherits the finishing job's trace context from the core, and a **continuation** that of the job it
+  follows, so a chain of jobs stays in one trace.
 - A **periodic fire** starts a new trace.
 
 A `tracestate` longer than 512 bytes is left out, so an oversized header from a client cannot fail an

@@ -36,7 +36,7 @@ func TestAfterTransitionsCostsAParentlessJobNothing(t *testing.T) {
 	for _, to := range []JobState{StateSucceeded, StateDiscarded, StateRetryable} {
 		var err error
 		allocs := testing.AllocsPerRun(100, func() {
-			_, err = afterTransitions(ctx, nil, []transition{{JobID: "job", From: StateRunning, To: to}})
+			err = afterTransitions(ctx, nil, []transition{{JobID: "job", From: StateRunning, To: to}})
 		})
 		require.NoError(t, err)
 		assert.Zero(t, allocs, "a job that ends %s", to)
@@ -82,6 +82,8 @@ type moveEnv struct {
 	db     *testDB
 	d      Driver
 	parent string
+	// onEnd is what follows each child.
+	onEnd []Continuation
 }
 
 // newMoveEnv seeds the parent on db.
@@ -94,7 +96,7 @@ func newMoveEnv(t *testing.T, db *testDB) *moveEnv {
 // child seeds one of the parent's children, in state, and returns its id.
 func (e *moveEnv) child(t *testing.T, state JobState) string {
 	t.Helper()
-	row := jobRow{Kind: "move.child", State: string(state), ParentJobID: &e.parent, Attempt: 1}
+	row := jobRow{Kind: "move.child", State: string(state), ParentJobID: &e.parent, Attempt: 1, OnEnd: e.stored(t)}
 	now := time.Now()
 	if isTerminalStateString(row.State) {
 		row.FinalizedAt = &now
@@ -106,12 +108,21 @@ func (e *moveEnv) child(t *testing.T, state JobState) string {
 	return insertJob(t, e.db, row).ID
 }
 
+// stored is e.onEnd as a row holds it.
+func (e *moveEnv) stored(t *testing.T) jsonText {
+	t.Helper()
+	list, err := storeOnEnd(e.onEnd)
+	require.NoError(t, err)
+	return list
+}
+
 // claim enqueues a child of the parent with maxAttempts, claims it, and writes
 // its run stub.
 func (e *moveEnv) claim(t *testing.T, maxAttempts int) (RawJob, string) {
 	t.Helper()
 	insertJob(t, e.db, jobRow{
 		Kind: "move.child", ParentJobID: &e.parent, MaxAttempts: maxAttempts, ScheduledAt: time.Now().Add(-time.Minute),
+		OnEnd: e.stored(t),
 	})
 	return crashAttempt(t, context.Background(), e.d, defaultQueue)
 }
@@ -131,12 +142,21 @@ type transitionPath struct {
 	// act takes the path on ctx, which carries the hook, and returns the moves it
 	// must report, and in how many calls.
 	act func(t *testing.T, ctx context.Context, e *moveEnv) (calls int, want []jobMove)
+	// reason is why the path ends its jobs, or "" when it doesn't.
+	reason EndReason
+}
+
+// reasonOf is why a job ended that a path moved to to, unless it crashed.
+func reasonOf(to JobState) EndReason {
+	return map[JobState]EndReason{
+		StateSucceeded: ReasonSucceeded, StateDiscarded: ReasonFailed, StateCancelled: ReasonCancelled,
+	}[to]
 }
 
 // finalizePath is the path of an attempt that returned result and workErr, which
 // moves its job from running to to.
 func finalizePath(name string, maxAttempts int, result Result, workErr error, to JobState) transitionPath {
-	return transitionPath{name: name, act: func(t *testing.T, ctx context.Context, e *moveEnv) (int, []jobMove) {
+	return transitionPath{name: name, reason: reasonOf(to), act: func(t *testing.T, ctx context.Context, e *moveEnv) (int, []jobMove) {
 		raw, runID := e.claim(t, maxAttempts)
 		out, err := e.d.Finalize(ctx, raw, runID, result, workErr, time.Now())
 		require.NoError(t, err)
@@ -148,9 +168,11 @@ func finalizePath(name string, maxAttempts int, result Result, workErr error, to
 // unknownKindPath is the path of a claimed job no worker is registered for, age
 // old, which moves it to to.
 func unknownKindPath(name string, age time.Duration, to JobState) transitionPath {
-	return transitionPath{name: name, act: func(t *testing.T, ctx context.Context, e *moveEnv) (int, []jobMove) {
+	return transitionPath{name: name, reason: reasonOf(to), act: func(t *testing.T, ctx context.Context, e *moveEnv) (int, []jobMove) {
 		at := time.Now().Add(-age)
-		id := insertJob(t, e.db, jobRow{Kind: orphanKind, ParentJobID: &e.parent, CreatedAt: at, ScheduledAt: at}).ID
+		id := insertJob(t, e.db, jobRow{
+			Kind: orphanKind, ParentJobID: &e.parent, CreatedAt: at, ScheduledAt: at, OnEnd: e.stored(t),
+		}).ID
 		_, ran, err := StepRunner(ctx, hotPathRunner(t, e.db, e.d))
 		require.NoError(t, err)
 		require.True(t, ran)
@@ -161,9 +183,9 @@ func unknownKindPath(name string, age time.Duration, to JobState) transitionPath
 // workerPath is the path of a runner's attempt whose worker is fn, on a job that
 // is the parent's child, which moves it to to.
 func workerPath(name string, fn ledgerWork, to JobState) transitionPath {
-	return transitionPath{name: name, act: func(t *testing.T, ctx context.Context, e *moveEnv) (int, []jobMove) {
+	return transitionPath{name: name, reason: reasonOf(to), act: func(t *testing.T, ctx context.Context, e *moveEnv) (int, []jobMove) {
 		same := func(*testing.T) *testDB { return e.db }
-		led := newLedgerEnv(t, same, fn, InsertOpts{Parent: &e.parent})
+		led := newLedgerEnv(t, same, fn, InsertOpts{Parent: &e.parent, OnEnd: e.onEnd})
 		_, ran, err := StepRunner(ctx, led.runner)
 		require.NoError(t, err)
 		require.True(t, ran)
@@ -174,7 +196,11 @@ func workerPath(name string, fn ledgerWork, to JobState) transitionPath {
 // sweepPath is the path of a claim whose process died, on a job of maxAttempts,
 // which the sweep moves to to.
 func sweepPath(name string, maxAttempts int, to JobState) transitionPath {
-	return transitionPath{name: name, act: func(t *testing.T, ctx context.Context, e *moveEnv) (int, []jobMove) {
+	reason := reasonOf(to)
+	if reason != "" {
+		reason = ReasonCrashed
+	}
+	return transitionPath{name: name, reason: reason, act: func(t *testing.T, ctx context.Context, e *moveEnv) (int, []jobMove) {
 		raw, _ := e.claim(t, maxAttempts)
 		n, err := e.d.Sweep(ctx, time.Now().Add(2*crashLease))
 		require.NoError(t, err)
@@ -188,7 +214,7 @@ func sweepPath(name string, maxAttempts int, to JobState) transitionPath {
 func jobControlPath(
 	name string, from, to JobState, control func(ctx context.Context, db Executor, id string) error,
 ) transitionPath {
-	return transitionPath{name: name, act: func(t *testing.T, ctx context.Context, e *moveEnv) (int, []jobMove) {
+	return transitionPath{name: name, reason: reasonOf(to), act: func(t *testing.T, ctx context.Context, e *moveEnv) (int, []jobMove) {
 		id := e.child(t, from)
 		require.NoError(t, control(ctx, e.db, id))
 		return 1, []jobMove{e.move(id, from, to)}
@@ -200,7 +226,7 @@ func jobControlPath(
 func batchControlPath(
 	name string, from, to JobState, control func(ctx context.Context, e *moveEnv) (batches int, err error),
 ) transitionPath {
-	return transitionPath{name: name, act: func(t *testing.T, ctx context.Context, e *moveEnv) (int, []jobMove) {
+	return transitionPath{name: name, reason: reasonOf(to), act: func(t *testing.T, ctx context.Context, e *moveEnv) (int, []jobMove) {
 		want := make([]jobMove, 3)
 		for i := range want {
 			want[i] = e.move(e.child(t, from), from, to)

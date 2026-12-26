@@ -33,7 +33,7 @@ func (w stampTestWorker) Work(ctx context.Context, job *Job[json.RawMessage]) (R
 }
 
 // stampRunner builds a single-slot Runner over db's own dialect, polling queues,
-// whose follow-ups and barrier continuations take client's options.
+// whose follow-ups and continuations take client's options.
 func stampRunner(t *testing.T, db Executor, reg *Registry, client *Client, queues ...string) *Runner {
 	t.Helper()
 	r, err := NewRunner(RunnerConfig{
@@ -408,7 +408,7 @@ func hookClientCases() []hookPathCase {
 }
 
 // runSpawningJob runs, through a Runner whose Client is hooked, a job that
-// returns a parented and an unparented follow-up and a barrier over the
+// returns a parented and an unparented follow-up and a continuation after the
 // parented one, then lets the children and the continuation finish. It returns
 // the recorder and the spawning job's id.
 func runSpawningJob(t *testing.T, db Executor) (*hookRecorder, string) {
@@ -418,8 +418,8 @@ func runSpawningJob(t *testing.T, db Executor) (*hookRecorder, string) {
 	reg := NewRegistry()
 	Register(reg, stampTestWorker{kind: "stamp.parent", fn: func(context.Context, *Job[json.RawMessage]) (Result, error) {
 		return Result{
-			FollowUps: []FollowUp{{Kind: "stamp.child", Parent: true}, {Kind: "stamp.loose"}},
-			Barrier:   &Barrier{Kind: "stamp.cont"},
+			FollowUps:     []FollowUp{{Kind: "stamp.child", Parent: true}, {Kind: "stamp.loose"}},
+			OnChildrenEnd: []Continuation{{On: EndAny, Kind: "stamp.cont"}},
 		}, nil
 	}})
 	for _, kind := range []string{"stamp.child", "stamp.loose", "stamp.cont"} {
@@ -453,15 +453,14 @@ func hookFollowUpCase(t *testing.T, db Executor) {
 	}
 }
 
-// hookFinalizeBarrierCase proves the continuation a child's finalize fires is
-// stamped as spawned by that child.
-func hookFinalizeBarrierCase(t *testing.T, db Executor) {
+// hookFinalizeContinuationCase proves the continuation a child's finalize enqueues is
+// stamped as spawned by the job it follows, the parent.
+func hookFinalizeContinuationCase(t *testing.T, db Executor) {
 	rec, parentID := runSpawningJob(t, db)
-	child := jobRowOfKind(t, db, "stamp.child")
 	assert.Equal(t, []InsertInfo{{
-		Kind: "stamp.cont", Queue: "default", Source: InsertSourceBarrier, SpawnedBy: child.ID, ParentJobID: parentID,
-	}}, rec.bySource(InsertSourceBarrier))
-	assertStamped(t, db, jobRowOfKind(t, db, "stamp.cont").ID, InsertSourceBarrier)
+		Kind: "stamp.cont", Queue: "default", Source: InsertSourceContinuation, SpawnedBy: parentID,
+	}}, rec.bySource(InsertSourceContinuation))
+	assertStamped(t, db, jobRowOfKind(t, db, "stamp.cont").ID, InsertSourceContinuation)
 }
 
 // hookPeriodicCase proves a Scheduler's periodic fire is stamped with its
@@ -482,35 +481,32 @@ func hookPeriodicCase(t *testing.T, db Executor) {
 	assertStamped(t, db, jobRowOfKind(t, db, "stamp.periodic").ID, InsertSourcePeriodic)
 }
 
-// hookSweepBarrierCase proves the continuation the lease sweep fires, by
+// hookSweepContinuationCase proves the continuation the lease sweep enqueues, by
 // discarding a parent's last pending children on their last crashed attempt,
-// is stamped as spawned by the last of them in reclaim order.
-func hookSweepBarrierCase(t *testing.T, db Executor) {
+// is stamped as spawned by the parent, and once.
+func hookSweepContinuationCase(t *testing.T, db Executor) {
 	rec, client := hookedClient(db)
 	d := driverForTest(t, db)
 	s := newSchedulerCfg(t, SchedulerConfig{DB: db, Client: client, Driver: d})
 	ctx := context.Background()
-	parentID := declareBarrierParent(t, d, db, ctx, "stamp.child", "stamp.cont", 2)
+	parentID := declareGroup(t, d, db, ctx, "stamp.child", "stamp.cont", 2)
 	mustExec(t, db, `UPDATE jobs SET max_attempts = $1, updated_at = $2 WHERE parent_job_id = $3 AND deleted_at IS NULL`,
 		1, time.Now(), parentID)
 
-	first, _ := crashAttempt(t, ctx, d, "default")
-	time.Sleep(10 * time.Millisecond) // the second lease expires strictly later
-	second, _ := crashAttempt(t, ctx, d, "default")
-	firstLease, secondLease := jobRowByID(t, db, first.ID).LeasedUntil, jobRowByID(t, db, second.ID).LeasedUntil
-	require.True(t, secondLease.After(*firstLease), "the second crash is reclaimed last")
+	crashAttempt(t, ctx, d, "default")
+	crashAttempt(t, ctx, d, "default")
 
 	sweepPastTheLease(t, s)
 	assert.Equal(t, []InsertInfo{{
-		Kind: "stamp.cont", Queue: "default", Source: InsertSourceBarrier, SpawnedBy: second.ID, ParentJobID: parentID,
-	}}, rec.bySource(InsertSourceBarrier))
-	assertStamped(t, db, jobRowOfKind(t, db, "stamp.cont").ID, InsertSourceBarrier)
+		Kind: "stamp.cont", Queue: "default", Source: InsertSourceContinuation, SpawnedBy: parentID,
+	}}, rec.bySource(InsertSourceContinuation))
+	assertStamped(t, db, jobRowOfKind(t, db, "stamp.cont").ID, InsertSourceContinuation)
 }
 
-// controlBarrierParent declares a barrier over one child, due an hour from now
+// controlGroupParent has a continuation follow one child, due an hour from now
 // so no runner claims it before a control ends it, and returns the parent and
 // child ids.
-func controlBarrierParent(t *testing.T, db Executor) (string, string) {
+func controlGroupParent(t *testing.T, db Executor) (string, string) {
 	t.Helper()
 	ctx := context.Background()
 	d := driverForTest(t, db)
@@ -519,37 +515,36 @@ func controlBarrierParent(t *testing.T, db Executor) (string, string) {
 	require.Equal(t, ids[0], parent.ID)
 	later := time.Now().Add(time.Hour)
 	finalizeJob(t, d, ctx, parent, Result{
-		FollowUps: []FollowUp{{Kind: "stamp.child", Parent: true, ScheduleAt: &later}},
-		Barrier:   &Barrier{Kind: "stamp.cont"},
+		FollowUps:     []FollowUp{{Kind: "stamp.child", Parent: true, ScheduleAt: &later}},
+		OnChildrenEnd: []Continuation{{On: EndAny, Kind: "stamp.cont"}},
 	}, nil)
 	return parent.ID, jobRowOfKind(t, db, "stamp.child").ID
 }
 
-// assertUnstampedContinuation asserts the parent's continuation carries the
-// request id alone.
-func assertUnstampedContinuation(t *testing.T, db Executor, requestID string) {
+// assertUnstampedContinuation asserts the parent's continuation carries nothing beside
+// what it follows: no hook's keys, and no request id, since the parent has none.
+func assertUnstampedContinuation(t *testing.T, db Executor) {
 	t.Helper()
-	cont := jobRowOfKind(t, db, "stamp.cont")
-	assert.JSONEq(t, fmt.Sprintf(`{"request_id":%q}`, requestID), string(cont.Metadata))
+	assert.JSONEq(t, `{}`, hostMetadata(t, jobRowOfKind(t, db, "stamp.cont")))
 }
 
-// hookControlCases end a parent's last pending child with a control: each fires
+// hookControlCases end a parent's last pending child with a control: each enqueues
 // the continuation with no hook.
 func hookControlCases() []hookPathCase {
 	return []hookPathCase{
 		{"CancelJob", func(t *testing.T, db Executor) {
-			_, childID := controlBarrierParent(t, db)
+			_, childID := controlGroupParent(t, db)
 			require.NoError(t, CancelJob(ctxutil.WithRequestID(context.Background(), "req-control"), db, childID))
-			assertUnstampedContinuation(t, db, "req-control")
+			assertUnstampedContinuation(t, db)
 		}},
 		{"CancelByParent", func(t *testing.T, db Executor) {
-			parentID, _ := controlBarrierParent(t, db)
+			parentID, _ := controlGroupParent(t, db)
 			_, err := CancelByParent(ctxutil.WithRequestID(context.Background(), "req-control"), db, parentID, ScopeOpts{})
 			require.NoError(t, err)
-			assertUnstampedContinuation(t, db, "req-control")
+			assertUnstampedContinuation(t, db)
 		}},
 		{"in_worker", func(t *testing.T, db Executor) {
-			_, childID := controlBarrierParent(t, db)
+			_, childID := controlGroupParent(t, db)
 			rec, client := hookedClient(db)
 			reg := NewRegistry()
 			Register(reg, stampTestWorker{kind: "stamp.canceller", fn: func(ctx context.Context, job *Job[json.RawMessage]) (Result, error) {
@@ -566,7 +561,7 @@ func hookControlCases() []hookPathCase {
 			require.NoError(t, drainWithin(stampRunner(t, db, reg, client, "default")))
 			assert.Equal(t, string(StateCancelled), jobRowByID(t, db, childID).State)
 			assert.Empty(t, rec.list(), "a worker's own context carries no Client, and the continuation inserts nothing")
-			assertUnstampedContinuation(t, db, "req-worker")
+			assertUnstampedContinuation(t, db)
 		}},
 	}
 }
@@ -575,7 +570,7 @@ func hookControlCases() []hookPathCase {
 // insert a host makes and every one the runtime makes for it: inserts through
 // the Client, follow-ups and continuations through RunnerConfig.Client, and
 // periodic fires and the sweep's continuations through SchedulerConfig.Client.
-// A continuation a control fires runs no hook.
+// A continuation a control enqueues runs no hook.
 func TestInsertHookStampsEveryInsertPath(t *testing.T) {
 	t.Parallel()
 	t.Run("client", func(t *testing.T) {
@@ -584,9 +579,9 @@ func TestInsertHookStampsEveryInsertPath(t *testing.T) {
 	})
 	runHookCases(t, sqliteOpener, []hookPathCase{
 		{"follow_up", hookFollowUpCase},
-		{"finalize_barrier", hookFinalizeBarrierCase},
+		{"finalize_continuation", hookFinalizeContinuationCase},
 		{"periodic", hookPeriodicCase},
-		{"sweep_barrier", hookSweepBarrierCase},
+		{"sweep_continuation", hookSweepContinuationCase},
 	})
 	t.Run("control", func(t *testing.T) {
 		t.Parallel()

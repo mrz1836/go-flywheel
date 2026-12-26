@@ -58,6 +58,9 @@ type EnqueuedJob[A core.Args] struct {
 //   - Metadata must all be in the job's metadata, each key with an equal value.
 //     The job may have more keys.
 //   - RequestID must be the request id in the job's metadata.
+//   - OnEnd must all be on the job, which may have more. On, Kind and Args must be
+//     equal, where nil Args want a continuation that is passed the job's own. Its other
+//     fields are checked when they are set.
 //   - Exec must be nil. It says where to write a job, and db says where to look.
 func RequireEnqueued[A core.Args](t testing.TB, db core.Executor, args A, want core.InsertOpts) EnqueuedJob[A] {
 	t.Helper()

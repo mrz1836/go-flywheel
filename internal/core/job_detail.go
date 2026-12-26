@@ -28,7 +28,8 @@ type JobDetail struct {
 	ArgsOmitted bool `json:"args_omitted,omitempty"`
 	// Metadata is the job's metadata object as stored: the request id it was
 	// enqueued under, the producer's keys, an insert hook's (see InsertOpts),
-	// and the trace context a follow-up inherited (see FollowUp.Metadata). It is
+	// the trace context a follow-up inherited (see FollowUp.Metadata), and what Ended
+	// decodes, under flywheel_ended. It is
 	// {} when the stored value is empty or NULL.
 	Metadata json.RawMessage `json:"metadata"`
 	// UniqueKey and UniqueActiveKey are the job's unique keys, empty when unset.
@@ -40,9 +41,16 @@ type JobDetail struct {
 	// LeasedUntil is when the running attempt's lease expires; nil when no
 	// attempt holds the job.
 	LeasedUntil *time.Time `json:"leased_until,omitempty"`
-	// Barrier is the continuation this job declared over its children, while it
-	// has not fired; nil otherwise.
-	Barrier *BarrierView `json:"barrier,omitempty"`
+	// OnEnd is what follows the job's end (InsertOpts.OnEnd), and OnChildrenEnd what
+	// follows the end of its children (Result.OnChildrenEnd). They are still here after
+	// what they name was enqueued, since a job that is retried can end again.
+	OnEnd         []ContinuationView `json:"on_end,omitempty"`
+	OnChildrenEnd []ContinuationView `json:"on_children_end,omitempty"`
+	// SourceJobID is the job this one was enqueued to follow, and Ended how that job
+	// ended, as it was then; both are empty for a job that follows none. For the end of a
+	// group, it is the parent.
+	SourceJobID string    `json:"source_job_id,omitempty"`
+	Ended       *EndedJob `json:"ended,omitempty"`
 	// CancelPending reports a job cancelled while its attempt still runs: the job
 	// is cancelled and the run of its current attempt still reads started. It
 	// turns false when that attempt's late finalize records it. An attempt whose
@@ -53,17 +61,22 @@ type JobDetail struct {
 	LatestRun *JobRunView `json:"latest_run,omitempty"`
 }
 
-// BarrierView is a declared barrier's continuation, as stored when the barrier
-// was declared: the job it enqueues once every child of the generation is
-// terminal (see Barrier).
-type BarrierView struct {
-	Kind          string        `json:"kind"`
-	Queue         string        `json:"queue"`
-	ExecutorClass ExecutorClass `json:"executor_class"`
-	Priority      int           `json:"priority"`
-	// Args is the continuation's args as stored. A barrier's args are routing
-	// data its worker wrote, so they are not bounded by GetJobOpts.MaxArgsBytes.
-	Args json.RawMessage `json:"args,omitempty"`
+// ContinuationView is one Continuation as a job's row stores it, with what its kind's
+// Defaults filled in then. A field that is absent is decided when the job ends: by the
+// kind's Defaults, then by the job it follows, or for the last three by the runtime's
+// defaults.
+type ContinuationView struct {
+	On   EndCondition `json:"on"`
+	Kind string       `json:"kind"`
+	// Args is the args as stored, which GetJobOpts.MaxArgsBytes does not bound. Absent
+	// means that the args of the job it follows are passed on.
+	Args          json.RawMessage `json:"args,omitempty"`
+	Queue         string          `json:"queue,omitempty"`
+	Priority      int             `json:"priority,omitempty"`
+	ExecutorClass ExecutorClass   `json:"executor_class,omitempty"`
+	MaxAttempts   int             `json:"max_attempts,omitempty"`
+	TimeoutMs     int             `json:"timeout_ms,omitempty"`
+	Tags          []string        `json:"tags,omitempty"`
 }
 
 // GetJobOpts configures GetJobWithOptions. The zero value loads args of up to
@@ -103,7 +116,7 @@ func GetJobWithOptions(ctx context.Context, db Executor, id string, opts GetJobO
 	var a sqlArgs
 	length := argsLengthSQL(dialectOf(ex))
 	query := "SELECT " + jobViewSelect + ", metadata, unique_key, unique_active_key, timeout_ms, leased_until, " +
-		"barrier_kind, barrier_spec, " + length + " AS args_bytes, "
+		"on_end, on_children_end, source_job_id, " + length + " AS args_bytes, "
 	if bound < 0 {
 		query += "args"
 	} else {
@@ -144,12 +157,13 @@ type jobDetailRow struct {
 
 // jobDetailDest returns where GetJob's row scans to, in its select list's
 // order: the JobView's columns, then the metadata, the unique keys, the
-// timeout, the lease, the barrier, the args' length and the args. Each JSON
+// timeout, the lease, what follows it and what it follows, the args' length and the
+// args. Each JSON
 // column scans as the bytes stored, nil when NULL or, for args, not selected.
 func jobDetailDest(r *jobDetailRow) []any {
 	return append(jobViewDest(&r.Job), (*[]byte)(&r.Job.Metadata), &r.Job.UniqueKey, &r.Job.UniqueActiveKey,
-		&r.Job.TimeoutMs, &r.Job.LeasedUntil, &r.Job.BarrierKind, (*[]byte)(&r.Job.BarrierSpec), &r.ArgsBytes,
-		(*[]byte)(&r.Job.Args))
+		&r.Job.TimeoutMs, &r.Job.LeasedUntil, (*[]byte)(&r.Job.OnEnd), (*[]byte)(&r.Job.OnChildrenEnd),
+		&r.Job.SourceJobID, &r.ArgsBytes, (*[]byte)(&r.Job.Args))
 }
 
 // jobRunByAttemptSQL reads one job's run of one attempt, by job_runs_job_attempt.
@@ -185,17 +199,34 @@ func jobDetailFromRow(row jobDetailRow, bound int) JobDetail {
 	if len(job.Metadata) > 0 {
 		detail.Metadata = json.RawMessage(job.Metadata)
 	}
-	if job.BarrierKind != nil {
-		// Best effort, like a JobView's tags: a spec that does not decode is a
-		// hand-written row, and it reads as the barrier's kind alone.
-		detail.Barrier = &BarrierView{Kind: *job.BarrierKind}
-		var spec barrierSpec
-		if err := json.Unmarshal(job.BarrierSpec, &spec); err == nil {
-			detail.Barrier.Queue = spec.Queue
-			detail.Barrier.ExecutorClass = ExecutorClass(spec.ExecutorClass)
-			detail.Barrier.Priority = spec.Priority
-			detail.Barrier.Args = spec.Args
+	// Best effort, like a JobView's tags: a list that does not decode is a
+	// hand-written row, and it reads as none.
+	if list, err := onEndOf(job.OnEnd); err == nil {
+		detail.OnEnd = continuationViews(list.Own)
+	}
+	if list, err := childrenEndOf(job.OnChildrenEnd); err == nil {
+		detail.OnChildrenEnd = continuationViews(list.Next)
+	}
+	if job.SourceJobID != nil {
+		detail.SourceJobID = *job.SourceJobID
+		if ended, ok := endedOf(job.Metadata); ok {
+			detail.Ended = &ended
 		}
 	}
 	return detail
+}
+
+// continuationViews returns a stored list as JobDetail shows it, nil for an empty one.
+func continuationViews(list []storedContinuation) []ContinuationView {
+	if len(list) == 0 {
+		return nil
+	}
+	views := make([]ContinuationView, len(list))
+	for i, e := range list {
+		views[i] = ContinuationView{
+			On: e.On, Kind: e.Kind, Args: e.Args, Queue: e.Queue, Priority: e.Priority,
+			ExecutorClass: ExecutorClass(e.ExecutorClass), MaxAttempts: e.MaxAttempts, TimeoutMs: e.TimeoutMs, Tags: e.Tags,
+		}
+	}
+	return views
 }

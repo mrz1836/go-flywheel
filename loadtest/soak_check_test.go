@@ -261,7 +261,7 @@ func TestSoakDetectsOrphanedDomainRow(t *testing.T) {
 }
 
 // TestSoakFollowUpsCheck proves the follow-up check: each succeeded fan-out or
-// barrier parent has exactly one child per slot, a barrier parent exactly one
+// group parent has exactly one child per slot, a group parent exactly one
 // continuation, and that continuation finished.
 func TestSoakFollowUpsCheck(t *testing.T) {
 	t.Parallel()
@@ -273,7 +273,7 @@ func TestSoakFollowUpsCheck(t *testing.T) {
 		}
 		return m
 	}
-	parents := map[string]string{"f": behaviorFanOut, "b": behaviorBarrier}
+	parents := map[string]string{"f": behaviorFanOut, "b": behaviorGroup}
 
 	ok := judgeFollowUps(parents, map[string]map[int]slotCount{"f": full(""), "b": full("k")}, nil)
 	if ok.Verdict != VerdictPass || ok.Checked != 2 {

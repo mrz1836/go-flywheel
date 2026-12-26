@@ -59,7 +59,7 @@ func TestChildOutputsPostgres(t *testing.T) {
 	d := NewPostgresDriver(db)
 	ctx := context.Background()
 
-	parent := declareBarrierParent(t, d, db, ctx, "child", "finalize", 4)
+	parent := declareGroup(t, d, db, ctx, "child", "finalize", 4)
 	for i := range 4 {
 		finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{Output: map[string]int{"n": i}}, nil)
 	}

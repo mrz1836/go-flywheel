@@ -11,18 +11,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The tests in this file prove that what a barrier reads of a parent's children goes
+// The tests in this file prove that what the end of a job reads of a parent's children goes
 // to that parent's own entries in jobs_parent_state, whatever the planner has been
 // told of the table. That is what keeps a child's finalize from costing more as its
-// generation, or the rest of the table, grows. The PostgreSQL mirror is
-// barrier_probe_pg_test.go.
+// group, or the rest of the table, grows. The PostgreSQL mirror is
+// groups_probe_pg_test.go.
 
 // The moments readsOfChildren has a database gather its statistics at.
 const (
 	statsNever  = "never"
-	statsQuiet  = "before the generation, when nothing was live"
-	statsLive   = "while the generation was live"
-	statsFilled = "when the table was the generation alone"
+	statsQuiet  = "before the group, when nothing was live"
+	statsLive   = "while the group was live"
+	statsFilled = "when the table was the group alone"
 )
 
 // childStatistics is every one of those moments.
@@ -30,19 +30,19 @@ func childStatistics() []string { return []string{statsNever, statsQuiet, statsL
 
 // readsOfChildren seeds a table in which one parent's children are a small part, with
 // statistics gathered with analyze at the moment when says, runs the finalize of one of
-// them and that of a parent which declares a barrier over children it already has, and
+// them and that of a parent which has something follow children it already has, and
 // returns the statements that read a parent's children, with their values.
 func readsOfChildren(t *testing.T, db *testDB, when, analyze string) []boundStatement {
 	t.Helper()
 	ctx := t.Context()
 	d := driverForTest(t, db)
-	// Two hundred past generations of a hundred, then a new one of a thousand, then jobs
+	// Two hundred past groups of a hundred, then a new one of a thousand, then jobs
 	// that wait for something else. With much less, PostgreSQL reads the right index even
 	// for a statement that leaves it the choice.
 	var parentID string
 	steps := []func(){
 		func() { seedPlainJobs(t, db, 20_000, "succeeded", pastParentID(db)) },
-		func() { parentID = seedWideGeneration(t, db, 1000) },
+		func() { parentID = seedWideGroup(t, db, 1000) },
 	}
 	if when == statsFilled {
 		slices.Reverse(steps)
@@ -59,7 +59,7 @@ func readsOfChildren(t *testing.T, db *testDB, when, analyze string) []boundStat
 
 	log := logBinds(t, db)
 	finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "wide-parent"), Result{
-		FollowUps: barrierFollowUps("wide.child", 1), Barrier: &Barrier{Kind: "finalize"},
+		FollowUps: childFollowUps("wide.child", 1), OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}},
 	}, nil)
 	finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "wide-child"), Result{}, nil)
 	var reads []boundStatement
@@ -100,9 +100,11 @@ func TestReadsOfChildrenUseTheParentIndex(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			reads := readsOfChildren(t, db, when, `ANALYZE`)
-			require.Len(t, reads, 1, "the child's probe: SQLite locks no children")
-			assert.Equal(t, "SEARCH jobs USING INDEX jobs_parent_state (parent_job_id=? AND state=?)\n",
-				sqlitePlan(t, db, reads[0].query, reads[0].args...), "one search, and no sort")
+			require.Len(t, reads, 2, "the parent's probe, as it ends itself, and the child's: SQLite locks no children")
+			for _, read := range reads {
+				assert.Equal(t, "SEARCH jobs USING INDEX jobs_parent_state (parent_job_id=? AND state=?)\n",
+					sqlitePlan(t, db, read.query, read.args...), "one search, and no sort")
+			}
 		})
 	}
 }
@@ -134,9 +136,9 @@ func probeStatesSuite(t *testing.T, open dbOpener) {
 	}
 }
 
-// seedWideGeneration enqueues a parent, which waits on the queue wide-parent, and
+// seedWideGroup enqueues a parent, which waits on the queue wide-parent, and
 // children children of it on wide-child, and returns the parent's id.
-func seedWideGeneration(t *testing.T, db Executor, children int) string {
+func seedWideGroup(t *testing.T, db Executor, children int) string {
 	t.Helper()
 	parentID, err := Enqueue(t.Context(), NewClient(db), "wide.parent", []byte(`{}`), InsertOpts{Queue: "wide-parent"})
 	require.NoError(t, err)

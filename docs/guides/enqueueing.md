@@ -33,7 +33,8 @@ take an `InsertOpts`:
 | `Timeout` | how long one attempt may run ([order of precedence](workers-and-concurrency.md#what-an-error-does-to-a-job)) | the worker's `Timeouter`, then the runner's `DefaultTimeout` |
 | `ScheduleAt` | when the job becomes claimable | at once |
 | `UniqueKey`, `UniqueActiveKey` | deduplication ([cookbook](../COOKBOOK.md)) | none |
-| `Parent` | the job this one is a child of ([batches](batches-and-barriers.md)) | none |
+| `Parent` | the job this one is a child of ([batches](what-runs-next.md#batch-progress-and-controls)) | none |
+| `OnEnd` | the jobs to enqueue when this one succeeds, fails, or either ([what runs next](what-runs-next.md)) | none |
 | `ExecutorClass` | which pool may claim it ([executors](executors-and-middleware.md#running-one-registry-across-two-executors)) | any pool |
 | `Exec` | your transaction or pool to write through ([database layers](../DATABASE.md#enqueueing-in-your-transaction)) | the Client's database |
 | `RequestID` | the request id stored on the job | the context's |
@@ -70,10 +71,10 @@ id, err := flywheel.Insert(ctx, client, Invoice{ID: invoiceID}, flywheel.InsertO
   `*ValidationError` naming `tags` or `metadata`. `InsertMany` checks every item before its first chunk
   and names the item; a follow-up's refusal discards the job that returned it, with the reason on
   its run. If only the insert hook's metadata is at fault, the finalize fails instead and the lease sweep
-  recovers the job.
+  recovers the job; a continuation is enqueued without what the hook added.
 
 **One hook stamps every insert.** Passing the same metadata at every call site misses the jobs no call
-site creates: follow-ups, periodic fires, barrier continuations. An `InsertHook` on the Client covers them:
+site creates: follow-ups, periodic fires, continuations. An `InsertHook` on the Client covers them:
 
 <!-- snippet:insert-hook -->
 ```go
@@ -94,9 +95,8 @@ periodic schedule.
 | `Insert`, `Enqueue`, `InsertMany`, `InsertManyTyped` through the Client | `client` |
 | A Scheduler's periodic fire, through `SchedulerConfig.Client`, and a `TriggerPeriodic` through its Client | `periodic` |
 | A worker's `Result.FollowUps`, with `RunnerConfig.Client` | `follow_up`, spawned by the finishing job |
-| A barrier continuation a finalize fires, with `RunnerConfig.Client` | `barrier`, spawned by the finishing child, or by the declaring job when no child was left to wait for |
-| A barrier continuation the lease sweep fires, with `SchedulerConfig.Client` | `barrier`, spawned by the last child it discarded |
-| A continuation a control fires (`CancelJob`, `CancelByParent`, `BulkJobs`, `RestoreJob`), even from inside a worker | no hook: a control holds no Client |
+| A [continuation](what-runs-next.md) of a job a finalize ends, with `RunnerConfig.Client`, or the lease sweep, with `SchedulerConfig.Client` | `continuation`, spawned by the job it follows, which for a group is the parent |
+| A continuation of a job a control ends (`CancelJob`, `CancelByParent`, `BulkJobs`), even from inside a worker | no hook: a control holds no Client |
 
 The Runner and the Scheduler carry the Client on the context they pass to `Driver.Finalize` and
 `Driver.Sweep`, never on a worker's, so a `Driver` that wraps a built-in one must pass that context
@@ -116,20 +116,22 @@ func (w InvoiceWorker) Work(ctx context.Context, job *flywheel.Job[Invoice]) (fl
 It is read-only: it shares the claimed bytes, and nothing a worker writes to it is stored. `MetadataValue`
 decodes on every call, so a worker that reads several keys unmarshals `job.Metadata` once instead.
 
-**Three keys are the runtime's.** `request_id` (`MetadataKeyRequestID`) is the request id, which no caller
+**Four keys are the runtime's.** `request_id` (`MetadataKeyRequestID`) is the request id, which no caller
 or hook can set. `traceparent` and `tracestate` (`MetadataKeyTraceParent`, `MetadataKeyTraceState`) are the
 W3C trace context: a host sets them, usually through a hook, and the runtime copies them forward. A
-worker's follow-ups and the barrier continuation its children fire inherit the finishing job's pair, as
-they inherit its request id, unless the follow-up's own metadata or the Runner's hook sets either key. A
-periodic fire and a continuation the lease sweep or a control fires inherit nothing, and a retry keeps the
+worker's follow-ups inherit the finishing job's pair, as they inherit its request id, and a continuation inherits
+both from the job it follows, unless the follow-up's own metadata or the hook sets either key. A
+periodic fire inherits nothing, and a retry keeps the
 metadata its job was inserted with. An inherited value is at most 512 bytes; a longer one is not inherited.
-An inherited pair counts toward the 8 KiB limit but never fails a finalize: a follow-up it would push over the
-limit is inserted without it.
+An inherited pair counts toward the 8 KiB limit but never fails a finalize: a job it would push over the
+limit is inserted without it. `flywheel_ended` holds what a continuation follows, which its worker reads with
+`job.Ended()`. An insert drops that key from your metadata and your hook's, so a follow-up that copies `job.Metadata` is
+not taken for a continuation.
 
 **Keep the hook small and quick.** It may run inside the transaction of a finalize or a sweep batch, so
 it must not block. It cannot refuse an insert, but its keys count toward the 8 KiB limit: a result that
-pushes the metadata past it, or that JSON cannot encode, fails the insert, and inside a finalize or a
-sweep batch it fails that transaction. `GetJob` reads a job back in full, its metadata included. The
+pushes the metadata past it, or that JSON cannot encode, fails the insert, and for a follow-up the finalize
+that inserts it. Only a continuation is enqueued without it, since the end of a job must not fail. `GetJob` reads a job back in full, its metadata included. The
 [cookbook](../COOKBOOK.md#7-record-who-enqueued-a-job--an-insert-hook-tags-and-metadata) has the full
 recipe.
 
@@ -198,7 +200,7 @@ chunks of `DriverOpts.FollowUpChunkSize` (500 by default), and at most `DriverOp
 default) are allowed. A larger fan-out enqueues nothing and discards the job with `ErrFollowUpLimit`;
 `CompleteTx` returns that error to the worker instead. For more children than that, have the worker enqueue
 them with `InsertMany`, or spawn coordinator jobs that each return a part. A `FollowUpChunkSize` over what one insert
-can bind (3,640 children on PostgreSQL, 1,820 on SQLite) reads as that maximum.
+can bind (3,276 children on PostgreSQL, 1,638 on SQLite) reads as that maximum.
 
 <br>
 
@@ -252,4 +254,4 @@ including the rare collision whose holder finished before it could be named.
 
 ---
 
-**Next: [Workers and concurrency](workers-and-concurrency.md)** · [All documentation](../README.md) · Related: [Deploys and job kinds](deploys-and-kinds.md), [Batches and barriers](batches-and-barriers.md), [Finding jobs](finding-jobs.md)
+**Next: [Workers and concurrency](workers-and-concurrency.md)** · [All documentation](../README.md) · Related: [Deploys and job kinds](deploys-and-kinds.md), [What runs next](what-runs-next.md), [Finding jobs](finding-jobs.md)

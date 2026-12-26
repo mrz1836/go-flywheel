@@ -13,7 +13,7 @@ import (
 )
 
 // jsonText is a JSON column's value: the bytes stored, as every row struct
-// holds args, metadata, tags, outputs, barrier specs and log attributes.
+// holds args, metadata, tags, outputs, continuations and log attributes.
 //
 // It binds as text on both dialects (PostgreSQL parses jsonb from it) and as
 // NULL when empty. A NULL column scans to the JSON literal null, so a reader of

@@ -172,13 +172,13 @@ func TestPlanShapesEachMix(t *testing.T) {
 		}
 	})
 
-	t.Run("barrier is fan-out plus one continuation per parent", func(t *testing.T) {
+	t.Run("group is fan-out plus one continuation per parent", func(t *testing.T) {
 		t.Parallel()
 		cfg := cfg
-		cfg.Mix = WorkloadBarrier
+		cfg.Mix = WorkloadGroup
 		p := plan(cfg)
-		if !p.Barrier {
-			t.Error("the barrier mix must declare a barrier")
+		if !p.Group {
+			t.Error("the group mix must have a continuation follow the children")
 		}
 		if p.Children != fanOutChildren {
 			t.Errorf("Children = %d, want %d", p.Children, fanOutChildren)
@@ -194,7 +194,7 @@ func TestPlanShapesEachMix(t *testing.T) {
 
 	t.Run("children overrides the fan-out width", func(t *testing.T) {
 		t.Parallel()
-		for _, mix := range []Workload{WorkloadFanOut, WorkloadBarrier} {
+		for _, mix := range []Workload{WorkloadFanOut, WorkloadGroup} {
 			cfg := cfg
 			cfg.Mix = mix
 			cfg.Children = 100
@@ -205,26 +205,22 @@ func TestPlanShapesEachMix(t *testing.T) {
 	})
 }
 
-// TestWorkDriverOptsRaisesBoundsForWideFanOut proves the harness lifts the
-// runtime's follow-up and barrier ceilings when -children exceeds them, so a
+// TestWorkDriverOptsRaisesTheBoundForWideFanOut proves the harness lifts the
+// runtime's follow-up ceiling when -children exceeds it, so a
 // wide-generation run does not fail every parent's finalize, and leaves the zero
-// value (the runtime default) for a run within them.
-func TestWorkDriverOptsRaisesBoundsForWideFanOut(t *testing.T) {
+// value (the runtime default) for a run within it.
+func TestWorkDriverOptsRaisesTheBoundForWideFanOut(t *testing.T) {
 	t.Parallel()
 
-	within := workDriverOpts(Config{Mix: WorkloadBarrier, Children: 1000})
-	if within.FollowUpLimit != 0 || within.BarrierMaxChildren != 0 {
+	within := workDriverOpts(Config{Mix: WorkloadGroup, Children: 1000})
+	if within.FollowUpLimit != 0 {
 		t.Errorf("within the ceiling the opts must be the runtime default, got %+v", within)
 	}
 
-	wide := workDriverOpts(Config{Mix: WorkloadBarrier, Children: 100_000})
-	if wide.FollowUpLimit != 100_000 || wide.BarrierMaxChildren != 100_000 {
-		t.Errorf("a wide barrier must raise both bounds, got %+v", wide)
-	}
-
-	fanOut := workDriverOpts(Config{Mix: WorkloadFanOut, Children: 100_000})
-	if fanOut.FollowUpLimit != 100_000 || fanOut.BarrierMaxChildren != 0 {
-		t.Errorf("a wide fan-out raises only the follow-up bound, got %+v", fanOut)
+	for _, mix := range []Workload{WorkloadGroup, WorkloadFanOut} {
+		if wide := workDriverOpts(Config{Mix: mix, Children: 100_000}); wide.FollowUpLimit != 100_000 {
+			t.Errorf("a wide %s must raise the bound, got %+v", mix, wide)
+		}
 	}
 }
 

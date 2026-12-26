@@ -70,7 +70,7 @@ Each try keeps its outcome, timing, cost, output and error. Read them from Go, f
 
 ## Quick start
 
-You need Go 1.26 or later, and PostgreSQL 18 or SQLite 3.35 or later. This program brings its own SQLite. In an empty
+You need Go 1.26 or later, and PostgreSQL 18 or SQLite 3.35.5 or later. This program brings its own SQLite. In an empty
 directory, save it as `main.go`:
 
 ```go
@@ -303,8 +303,8 @@ Per process, or shared by all of them.
 <td width="33%" valign="top">
 <img src=".github/IMAGES/icon-batches.svg" alt="" width="36" height="36">
 
-**[Batches and barriers](docs/guides/batches-and-barriers.md)**<br>
-Fan out, then continue when every job is done.
+**[What runs next](docs/guides/what-runs-next.md)**<br>
+Run a job when another one ends, or when a whole batch has.
 
 </td>
 <td width="33%" valign="top">
@@ -345,7 +345,7 @@ Prometheus, OpenTelemetry, and stats in SQL.
 - **Crash recovery** — a heartbeat holds each job's lease, and the jobs of a dead process are reclaimed ([Leases and cancellation](docs/guides/leases-and-cancellation.md))
 - **Safe side effects** — `CompleteTx` commits a worker's writes and its job's completion together, and `Job.EffectKey` is an idempotency key that survives retries ([Cookbook](docs/COOKBOOK.md#5a-make-an-external-call-happen-once--jobeffectkey))
 - **Self-describing kinds** — a worker declares its default queue, retries and timeout, documents its arguments, and can refuse bad ones at enqueue; a rolling deploy defers a kind the old release lacks ([Deploys and job kinds](docs/guides/deploys-and-kinds.md))
-- **Follow-ups and barriers** — a worker returns child jobs that are enqueued with its result, and a continuation runs once they all finish ([Batches and barriers](docs/guides/batches-and-barriers.md))
+- **What runs next** — a job names what to enqueue when it succeeds or fails, and a worker returns child jobs and what follows them all, in the transaction that ends the last one ([What runs next](docs/guides/what-runs-next.md))
 - **Schedules** — cron or interval schedules declared in code and changed without a restart, with overlap and catch-up policies; a daily cron runs once a day through clock changes, and any number of schedulers elect one leader ([Periodic jobs](docs/guides/periodic-jobs.md))
 - **Routing and limits** — executor classes route jobs to pools of processes, and rate and concurrency limiters, in process or shared through the database, hold work back before it is claimed ([Executors](docs/guides/executors-and-middleware.md), [Limits](docs/guides/limits-and-admission.md))
 - **Fast pick-up** — runners poll, and an optional hub wakes them as soon as work commits, across processes with PostgreSQL's `LISTEN`/`NOTIFY` ([Faster pick-up](docs/guides/nodes-and-queues.md#faster-pick-up-with-listennotify))
@@ -425,7 +425,7 @@ From a developer laptop that also ran the database, PostgreSQL 17. The first two
 - **You need a web UI.** There is a [JSON operator API](docs/guides/operator-api.md) to build one on, and a
   [Grafana dashboard](docs/dashboards/README.md), but no pages to click.
 - **You need multi-step workflows** with branches and dependencies. A job can start others and
-  [continue when they finish](docs/guides/batches-and-barriers.md), and that is as far as it goes.
+  [continue when they finish](docs/guides/what-runs-next.md), and that is as far as it goes.
 - **Your workers are in another language.** The daemon runs them as commands, but the runtime is a Go library.
 - **You are streaming events,** or need more jobs per second than your database can write.
 
@@ -457,7 +457,7 @@ From a developer laptop that also ran the database, PostgreSQL 17. The first two
 - [Deploys and job kinds](docs/guides/deploys-and-kinds.md)
 - [Leases and cancellation](docs/guides/leases-and-cancellation.md)
 - [Run output, progress, and logs](docs/guides/run-output-and-logs.md)
-- [Batches and barriers](docs/guides/batches-and-barriers.md)
+- [What runs next](docs/guides/what-runs-next.md)
 - <a name="declared-periodics"></a><a name="overlap-and-catch-up"></a>[Periodic jobs](docs/guides/periodic-jobs.md)
 - [Executors and middleware](docs/guides/executors-and-middleware.md)
 - [Testing your jobs](docs/guides/testing.md)

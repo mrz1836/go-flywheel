@@ -527,8 +527,14 @@ func writeJobDetail(out io.Writer, job flywheel.JobDetail, runs []flywheel.JobRu
 	if job.LeasedUntil != nil {
 		field("leased until", localTime(*job.LeasedUntil))
 	}
-	if job.Barrier != nil {
-		field("barrier", job.Barrier.Kind+" on "+job.Barrier.Queue)
+	if job.Ended != nil {
+		field("follows", fmt.Sprintf("%s (%s, %s)", job.SourceJobID, job.Ended.Kind, job.Ended.Reason))
+	}
+	if len(job.OnEnd) > 0 {
+		field("when it ends", nextJobs(job.OnEnd))
+	}
+	if len(job.OnChildrenEnd) > 0 {
+		field("when its children end", nextJobs(job.OnChildrenEnd))
 	}
 	// The payloads, as stored, each on a line of its own.
 	field("metadata", string(job.Metadata))
@@ -660,6 +666,20 @@ func writeJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+// nextJobs names the kinds of a list of continuations, each with the queue it names, if
+// any, and the end it follows: "refund_invoice (failure), email_receipt on mail (success)".
+func nextJobs(list []flywheel.ContinuationView) string {
+	names := make([]string, len(list))
+	for i, next := range list {
+		name := next.Kind
+		if next.Queue != "" {
+			name += " on " + next.Queue
+		}
+		names[i] = fmt.Sprintf("%s (%s)", name, next.On)
+	}
+	return strings.Join(names, ", ")
 }
 
 // orDash returns s, or "-" when s is empty (the wildcard executor class).

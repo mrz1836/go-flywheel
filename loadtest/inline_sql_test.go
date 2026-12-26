@@ -194,7 +194,7 @@ WITH claimed AS (
       AND (executor_class = $4 OR executor_class = '')
     ORDER BY priority, scheduled_at
     LIMIT $5
-    FOR UPDATE SKIP LOCKED
+    FOR NO KEY UPDATE SKIP LOCKED
 )
 UPDATE jobs
 SET state = 'running', attempt = attempt + 1, leased_until = $6, lease_token = $7, updated_at = $1

@@ -204,6 +204,13 @@ hunt. Two lines do belong to it:
   then returned an error. The job stays `succeeded` and the error is not recorded on the run; whatever failed
   after the commit is the worker's to handle.
 
+**`jobs: a continuation was enqueued without part of what was asked for`** (warn, with `kind` and `reason`) is a job that
+[runs after another](guides/what-runs-next.md) and lacks what an `InsertHook` or its kind's `Defaults` would have added.
+The `reason` says which of the two failed and why. The end of a job never waits for either, so the continuation was
+enqueued all the same: fix the hook or the `Defaults`, and look at the jobs of that `kind` if they needed the metadata,
+the queue or the attempts that were left out. The line is logged once for a finalize, a sweep batch or a control,
+however many continuations it concerns.
+
 <br>
 
 ## The database is down or failing over
@@ -335,8 +342,8 @@ slog observer passed to the scheduler as well as the runner: `NodeConfig.Observe
 just finished, whatever the outcome, page `RecentRunFinishes`, newest first, by kind or queue.
 
 **A result the runtime can't store discards the job.** A worker that returns success with more follow-ups than
-`DriverOpts.FollowUpLimit` (`ErrFollowUpLimit`), a barrier that is too wide (`ErrBarrierTooWide`) or has no
-children (`ErrBarrierNoChildren`), or an output that can't be stored as JSON is recorded as a `permanent` error
+`DriverOpts.FollowUpLimit` (`ErrFollowUpLimit`), an `OnChildrenEnd` with no child to follow (`ErrNoChildren`) or an
+entry it can't store, or an output that can't be stored as JSON is recorded as a `permanent` error
 naming what was refused, on that attempt, since a retry would return the same result. None of its follow-ups is
 inserted. The work itself ran, so check what it did before you fix the worker and replay the job. An attempt that
 had already failed keeps its own error, with `its result was not stored` added.
@@ -527,8 +534,8 @@ only the trace context a job carries.
 span has status `Error` and the class in `error.type`; `flywheel.run.outcome` is what the run row records.
 
 **A job's retries are siblings.** Each attempt is a span of its own under the same parent, so a job that
-failed twice and then succeeded shows three `process` spans in one trace. A follow-up or a barrier
-continuation joins the trace of the job that enqueued it.
+failed twice and then succeeded shows three `process` spans in one trace. A follow-up joins the trace of the
+job that enqueued it, and a continuation that of the job it follows.
 
 **When the trace is not where you expect it:**
 
@@ -590,14 +597,13 @@ nothing and records nothing.
   finish, not from the delete. A bulk delete has no bulk undo.
 - **What comes back.** The job as it was, with its runs and history, but without its unique keys: the delete
   freed them, and another job may hold them now. An enqueue with the old key does not collide with the
-  restored job. The keys are in the delete's history entry. A fan-in barrier the job had declared does not
-  fire while it is deleted; the restore runs the check, and enqueues the continuation if every child has
-  finished.
+  restored job. The keys are in the delete's history entry. What was to follow the job's children was
+  enqueued when they had all finished, deleted or not.
 - **What still counts a deleted job.** Its runs stay in the stats, the error groups, and the finish feed, so
   no past number moves. Counts and lists of jobs, a parent's progress, and the recent failures leave it out.
 - **What a purge removes.** The job, its runs, their log lines, and their finish-log entries, in the order
   `flywheel prune` deletes them. Its history stays, with the purge in it. Its children keep their
-  `parent_job_id`, and a barrier it declared and had not fired goes with it, so that barrier never fires.
+  `parent_job_id`, and the list of what was to follow them goes with it, so nothing does.
 
 <br>
 
@@ -907,8 +913,9 @@ declared schedule, stop the process rather than leave it drained.
 **3. Deploy the fix, or the previous release.** Stop the drained processes and start the good build. Confirm it
 with `flywheel nodes`: every live node shows the good version. The previous release runs on the newer schema,
 so going back needs no migration ([Stats and the upgrade that brings them](#stats-and-the-upgrade-that-brings-them)).
-The exception is a SQLite file and a release that stores its times in another zone
-([Upgrading](UPGRADING.md#sqlite-times-are-in-utc)).
+There are two exceptions: v0.50.0 and older must never run on a database that a later release has migrated
+([Barriers are now continuations](UPGRADING.md#barriers-are-now-continuations)), and neither must a release that stores its
+times in another zone on a SQLite file ([Upgrading](UPGRADING.md#sqlite-times-are-in-utc)).
 
 **Rolling back past a new kind discards its jobs.** The previous release doesn't register a kind the bad one
 added, and a runner discards a job of an unknown kind once it is older than `RunnerConfig.UnknownKindGrace`,
@@ -1286,7 +1293,7 @@ returned a `Result.Output` larger than the driver's `DriverOpts.MaxOutputBytes` 
 default). The attempt finalized as it would have; only its record was cut. `$bytes` is the output's
 marshaled size, and `$head` its first 1,024 bytes, a preview that usually ends mid-value.
 `JobRunView.OutputTruncated` (`output_truncated`) is true for such a run, and `ChildOutputs` hands the
-marker to a barrier continuation as that child's output.
+marker to a continuation as that child's output.
 
 - **A reader needs the result whole** (a continuation folds it, a dashboard shows it): raise
   `MaxOutputBytes` on the driver every runner and the scheduler share, or store the result in a table of
@@ -1607,8 +1614,9 @@ migrate before deploying this binary: …
 ```
 
 and claims nothing. Migrate and restart it. A binary of the previous release is fine against the migrated
-schema, so the rollback is a redeploy, except on SQLite across the release that moved its times to UTC
-([Upgrading](UPGRADING.md#sqlite-times-are-in-utc)).
+schema, so the rollback is a redeploy, except to v0.50.0 or older
+([Barriers are now continuations](UPGRADING.md#barriers-are-now-continuations)), and on SQLite across the release that
+moved its times to UTC ([Upgrading](UPGRADING.md#sqlite-times-are-in-utc)).
 
 **`flywheel doctor` after an upgrade** reports what the migration added, index parity, and the rollup's
 lag:

@@ -274,7 +274,7 @@ one that fired, is not remembered in the definition's history, and is logged at 
 `jobs: periodic fire skipped` (fields `slug`, `bucket`, `reason`: `overlap` or `catch-up`). The prefix is
 reserved: a job you enqueue with such a key holds the schedule as a live fire would. Three edges follow
 from the key: fires enqueued before a definition switched to `OverlapSkip` carry none, so the first fire
-after the switch does not wait for them; the follow-ups and barrier continuations a fire's job enqueues
+after the switch does not wait for them; the follow-ups and continuations of a fire's job
 carry none either; and with `CatchUpMissed` a catch-up enqueues only the oldest bucket it would replay and
 skips the later ones, also when that fire has already finished, so pair `OverlapSkip` with `CatchUpLatest`
 to fire the newest.

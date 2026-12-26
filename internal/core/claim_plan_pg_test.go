@@ -71,7 +71,7 @@ func captureClaim(
 	// A session has a hook slot of its own, so the hook stays off db.
 	capture := testDBOf(t, db).session()
 	hookStatements(t, capture, stmtHook{before: func(_ context.Context, query string, args []any) error {
-		if strings.Contains(query, "FOR UPDATE SKIP LOCKED") {
+		if strings.Contains(query, lockToUpdate+" SKIP LOCKED") {
 			claim.sql, claim.args = query, args
 		}
 		return nil

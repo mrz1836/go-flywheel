@@ -45,6 +45,46 @@ func TestUpgradingSnippetsRun(t *testing.T) {
 	require.Len(t, result.FollowUps, 1)
 }
 
+// TestUpgradingContinuationSnippetsRun runs a report that splits into two pages, and the
+// job after them, which reads what both returned.
+func TestUpgradingContinuationSnippetsRun(t *testing.T) {
+	t.Parallel()
+	db := flywheeltest.NewDB(t)
+	var got []flywheel.ChildOutput
+	reg := flywheel.NewRegistry()
+	flywheel.Register(reg, upgradeWorker{kind: "report", work: func(context.Context, *flywheel.Job[struct{}]) (flywheel.Result, error) {
+		return upgradedOnChildrenEnd([]flywheel.FollowUp{{Kind: "page", Parent: true}, {Kind: "page", Parent: true}})
+	}})
+	flywheel.Register(reg, upgradeWorker{kind: "page", work: func(context.Context, *flywheel.Job[struct{}]) (flywheel.Result, error) {
+		return flywheel.Result{Output: "text"}, nil
+	}})
+	flywheel.Register(reg, upgradeWorker{kind: "assemble_report", work: func(ctx context.Context, job *flywheel.Job[struct{}]) (_ flywheel.Result, err error) {
+		got, err = upgradedEnded(ctx, db, job)
+		return flywheel.Result{}, err
+	}})
+	env := flywheeltest.New(t, flywheeltest.Config{Runner: flywheel.RunnerConfig{DB: db, Registry: reg, Queues: []string{"default"}}})
+	_, err := flywheel.Enqueue(env.Context(), flywheel.NewClient(db), "report", []byte(`{}`), flywheel.InsertOpts{})
+	require.NoError(t, err)
+	for _, attempt := range env.RunDue() {
+		attempt.Require(t, flywheel.StateSucceeded)
+	}
+	assert.Len(t, got, 2)
+}
+
+// upgradeWorker is a worker of any kind that takes no args.
+type upgradeWorker struct {
+	kind string
+	work func(context.Context, *flywheel.Job[struct{}]) (flywheel.Result, error)
+}
+
+// Kind names its kind.
+func (w upgradeWorker) Kind() string { return w.kind }
+
+// Work calls its function.
+func (w upgradeWorker) Work(ctx context.Context, job *flywheel.Job[struct{}]) (flywheel.Result, error) {
+	return w.work(ctx, job)
+}
+
 // TestUpgradingSQLiteSnippetsRun runs the SQLite ones: a pool in memory, opened as the
 // page says, on which a runner of eight slots is built and a job is enqueued on an open
 // transaction, and an adapter that begins through WrapSQL.
@@ -142,6 +182,25 @@ func (p *myPool) Begin(ctx context.Context) (flywheel.TxExecutor, error) {
 }
 
 // end snippet
+
+// upgradedOnChildrenEnd is what a worker that split its work up returns.
+func upgradedOnChildrenEnd(pages []flywheel.FollowUp) (flywheel.Result, error) {
+	// snippet:on-children-end
+	return flywheel.Result{
+		FollowUps:     pages,
+		OnChildrenEnd: []flywheel.Continuation{{On: flywheel.EndAny, Kind: "assemble_report", Args: struct{}{}}},
+	}, nil
+	// end snippet
+}
+
+// upgradedEnded reads what the children of the job a continuation follows returned.
+func upgradedEnded(ctx context.Context, db flywheel.Executor, job *flywheel.Job[struct{}]) ([]flywheel.ChildOutput, error) {
+	// snippet:ended
+	ended, _ := job.Ended()
+	outputs, err := flywheel.ChildOutputs(ctx, db, ended.JobID, flywheel.ListRunsParams{})
+	// end snippet
+	return outputs, err
+}
 
 func upgradedPurge(ctx context.Context, db flywheel.Executor, jobID string) error {
 	// snippet:purge-job

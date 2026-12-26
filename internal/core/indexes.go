@@ -842,18 +842,25 @@ func runtimeIndexes() []Index {
 			DDL: `CREATE INDEX IF NOT EXISTS jobs_ready ON jobs (queue, priority, scheduled_at) WHERE state IN ('available', 'retryable', 'scheduled') AND deleted_at IS NULL`,
 		},
 		{
-			// Performance: follow-up / DAG lookup, the batch rollup, and the fan-in
-			// barrier's probe for a child still live.
+			// Performance: follow-up / DAG lookup, the batch rollup, and the look for a
+			// child still live when a group may have ended.
 			//
 			// The key is (parent_job_id, state), a superset of the retired
 			// (parent_job_id) index: a leading-column prefix serves every plain
 			// parent lookup the old index did, and the trailing state column serves
 			// the rollup's GROUP BY parent_job_id, state index-only, without a heap
-			// visit per child, and lets the barrier's probe go straight to the live
+			// visit per child, and lets that look go straight to the live
 			// states, however many children have ended. deleted_at IS NULL matches the
 			// soft-delete scope, which is what makes it usable for those reads.
 			Name: "jobs_parent_state", Kind: IndexPerformance, Table: "jobs",
 			DDL: `CREATE INDEX IF NOT EXISTS jobs_parent_state ON jobs (parent_job_id, state) WHERE parent_job_id IS NOT NULL AND deleted_at IS NULL`,
+		},
+		{
+			// Performance: the continuations that follow a job, and whether one of them is
+			// still live. A job that follows none is not in it, so a deployment that uses no
+			// continuations writes nothing to it.
+			Name: "jobs_source", Kind: IndexPerformance, Table: "jobs",
+			DDL: `CREATE INDEX IF NOT EXISTS jobs_source ON jobs (source_job_id, state) WHERE source_job_id IS NOT NULL AND deleted_at IS NULL`,
 		},
 		{
 			// Performance: stuck-lease / orphan-recovery sweep.

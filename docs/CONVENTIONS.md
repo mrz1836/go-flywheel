@@ -25,7 +25,7 @@ a coin flip — it names *what kind of operation is speaking*.
   queue rather than through it, and a `Node`'s own lifecycle and registry: `Migrate` / `InstallIndexes` /
   `InstallStorageParameters`, the audit and health reads, `SeedRun`, `Replay*`, retention, the limiter's own
   construction and database sweep, driver and pragma construction, and the library-level sentinels (`ErrValidation`,
-  `ErrUnsupportedDialect`, `ErrIndexDrift`, `ErrSQLitePragma`, `ErrFollowUpLimit`, `ErrBarrierTooWide`).
+  `ErrUnsupportedDialect`, `ErrIndexDrift`, `ErrSQLitePragma`, `ErrFollowUpLimit`).
 
 The dividing line is the operation, not the file: a file that does both (`internal/core/errors.go`,
 `internal/core/scheduler.go`, `internal/core/driver_sqlite.go`) carries both prefixes, one per operation.
@@ -73,7 +73,7 @@ common default, stated in the struct's doc comment (`RetentionOpts`, `IndexOpts`
 
 ## The Postgres test mirror: `*_pg_test.go`, `Test…Postgres`
 
-A behavior that must be proven against real PostgreSQL — anything depending on `FOR UPDATE SKIP LOCKED`,
+A behavior that must be proven against real PostgreSQL — anything depending on row locks and `SKIP LOCKED`,
 a partial index's plan, a real concurrent claim, or a server-side count — lives in a `*_pg_test.go` file
 in a function suffixed `Postgres` (`TestParentScopedControlsPostgres`,
 `TestInstallStorageParametersReachesAHostOwnedSchemaPostgres`). The file has the `integration` build tag, and
@@ -290,6 +290,12 @@ expected catalogs generated from the files (below) are what the schema is held t
 `TestExpectedCatalogsMatchTheSchemaFiles` and its PostgreSQL mirror fail when what the files build differs
 from them, and `TestMigrationTreesMatchAcrossDialects` holds the two directories to one list of names.
 Indexes still go in `IndexSet`.
+
+**One file is not additive: `0004_continuations.sql`.** It converts `jobs.barrier_kind` and `jobs.barrier_spec` into
+`on_children_end`, and drops them. An older release can't run beside one that reads the new columns, whether the old ones
+stay or not: the jobs it ends enqueue nothing that follows them, and nobody sees an error. A change that needs the same
+owes the same: a conversion in the file that can run twice, a BREAKING release note that says to stop every process
+first, and the reason in [`COMPATIBILITY.md`](COMPATIBILITY.md#the-schema).
 
 **The files are published to hosts' own tools, byte for byte** (`Migrations`, `flywheel schema export`), so
 write each one to run under any of them:

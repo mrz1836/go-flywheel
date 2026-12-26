@@ -14,7 +14,7 @@ import (
 // BenchmarkSweepAndChildrenCalls measures, one call at a time, the statements
 // around a job's own claim and finalize: a sweep that reclaims 100 expired
 // leases and crashes their stubs, a finalize that inserts 10 follow-ups, a
-// child's finalize that fires its parent's barrier, a flush of 100 captured log
+// child's finalize that ends its group, a flush of 100 captured log
 // lines, and a DBLimiter acquire with its release. It runs on a SQLite file in
 // WAL mode with _txlock=immediate, the configuration the runbook asks a host
 // for; its PostgreSQL mirror is BenchmarkSweepAndChildrenCallsPostgres, which
@@ -73,10 +73,10 @@ func benchSweepAndChildrenCalls(b *testing.B, open func(*testing.B) *testDB, wit
 		}
 	})
 
-	b.Run("barrierFire", func(b *testing.B) {
+	b.Run("groupEnd", func(b *testing.B) {
 		db := open(b)
 		d := benchDriver(b, db)
-		children, runIDs := seedBenchBarrierChildren(ctx, b, db, b.N)
+		children, runIDs := seedBenchGroupChildren(ctx, b, db, b.N)
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := range b.N {
@@ -198,18 +198,17 @@ func claimBenchJobs(ctx context.Context, b *testing.B, db Executor, d Driver, n 
 	return raws, runIDs
 }
 
-// seedBenchBarrierChildren seeds n finished parents, each with a declared
-// barrier and one running child, the generation's last, and the child's run
+// seedBenchGroupChildren seeds n finished parents, each with a continuation and one
+// running child for it to follow, and the child's run
 // stub; it returns the children as a claim handed them out, and their stubs.
-func seedBenchBarrierChildren(ctx context.Context, b *testing.B, db Executor, n int) ([]RawJob, []string) {
+func seedBenchGroupChildren(ctx context.Context, b *testing.B, db Executor, n int) ([]RawJob, []string) {
 	b.Helper()
 	now := time.Now()
-	kind := "bench.continuation"
-	spec := jsonText(`{"args":{},"queue":"default","executor_class":"","priority":100}`)
+	list := jsonText(`{"next":[{"on":"any","kind":"bench.continuation","args":{}}]}`)
 	parents := make([]jobRow, n)
 	for i := range parents {
 		parents[i] = jobRow{
-			Kind: "bench.parent", State: string(StateSucceeded), ScheduledAt: now, BarrierKind: &kind, BarrierSpec: spec,
+			Kind: "bench.parent", State: string(StateSucceeded), ScheduledAt: now, OnChildrenEnd: list,
 		}
 	}
 	if err := insertBenchJobRows(ctx, db, parents); err != nil {

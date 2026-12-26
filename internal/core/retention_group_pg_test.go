@@ -13,12 +13,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRetentionKeepsAParentWhoseBarrierWaitsPostgres(t *testing.T) {
+func TestRetentionKeepsAParentWhoseChildrenAreAwaitedPostgres(t *testing.T) {
 	t.Parallel()
 	for _, schema := range postgresIDSchemas() {
 		t.Run(schema.name, func(t *testing.T) {
 			t.Parallel()
-			retentionBarrierSuite(t, schema.open)
+			retentionGroupSuite(t, schema.open)
 		})
 	}
 }
@@ -61,7 +61,7 @@ func TestRetentionReadsAParentIDOfAnotherTypePostgres(t *testing.T) {
 }
 
 // TestRetentionRacesTheLastChildPostgres proves a child that finishes while a
-// batch runs still fires its parent's barrier: the batch read the parent as
+// batch runs still ends its group: the batch read the parent as
 // waiting, so it neither locks nor deletes it, and the child, finishing before
 // the batch's first delete, finds it.
 func TestRetentionRacesTheLastChildPostgres(t *testing.T) {

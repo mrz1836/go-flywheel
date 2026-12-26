@@ -1,0 +1,281 @@
+<a href="../../README.md"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.github/IMAGES/logo-dark.svg">
+  <img src="../../.github/IMAGES/logo-light.svg" alt="go-flywheel" height="32">
+</picture></a>
+
+# What runs next
+
+How to run a job when another one ends, or when all of a job's children have ended. How to follow, pause, resume and
+cancel those children, and how to keep one large batch from starving another.
+
+<br>
+
+## Contents
+
+- [When a job ends](#when-a-job-ends)
+- [When all children have ended](#when-all-children-have-ended)
+- [What to remember](#what-to-remember)
+- [What a continuation takes over](#what-a-continuation-takes-over)
+- [Groups in detail](#groups-in-detail)
+- [Batch progress and controls](#batch-progress-and-controls)
+- [Fairness across parents](#fairness-across-parents)
+
+<br>
+
+## When a job ends
+
+**When a job ends, or when all of a job's children have ended, the runtime can enqueue another job, in the same
+transaction.** That other job is called a continuation. It is enqueued even when the first one's process was killed.
+
+**Name what follows a job when you insert it.** Each entry says which end it follows and which kind to run:
+
+<!-- snippet:on-end -->
+```go
+id, err := flywheel.Insert(ctx, client, charge, flywheel.InsertOpts{OnEnd: []flywheel.Continuation{
+    {On: flywheel.EndFailure, Kind: "refund_invoice"}, // gets the charge's args
+    {On: flywheel.EndSuccess, Kind: "email_receipt"},
+}})
+```
+
+A job a worker returns takes the same list, in `FollowUp.OnEnd`.
+
+**An undo asks whether there is still something to undo.** Someone may have retried the job since it failed:
+
+<!-- snippet:still-ended -->
+```go
+func (w RefundInvoice) Work(ctx context.Context, job *flywheel.Job[ChargeArgs]) (flywheel.Result, error) {
+    if ended, ok := job.Ended(); ok {
+        // Someone may have retried the charge since. Then there is nothing to undo.
+        if still, err := ended.StillEnded(ctx, w.DB); err != nil || !still {
+            return flywheel.Result{}, err
+        }
+    }
+    return flywheel.Result{}, w.Refund(ctx, job.Args.InvoiceID)
+}
+```
+
+**One alert worker can serve many kinds.** Name it with `Args: struct{}{}`, since nil would pass it each kind's args:
+
+<!-- snippet:alert -->
+```go
+func (w Alert) Work(ctx context.Context, job *flywheel.Job[struct{}]) (flywheel.Result, error) {
+    ended, _ := job.Ended()
+    return flywheel.Result{}, w.Post(ctx, ended.Kind+" "+ended.JobID+": "+ended.Error)
+}
+```
+
+`job.Ended()` returns an `EndedJob`: the job's id, kind, queue, state, attempt and last run, when it ended, the `Reason`
+(`succeeded`, `failed`, `cancelled` or `crashed`), and the error its last attempt recorded. A crash records none.
+
+<br>
+
+## When all children have ended
+
+**A worker splits work up by returning children, and names what follows them all:**
+
+<!-- snippet:children-end -->
+```go
+return flywheel.Result{
+    FollowUps:     pages, // each with Parent: true
+    OnChildrenEnd: []flywheel.Continuation{{On: flywheel.EndAny, Kind: "assemble_report"}},
+}, nil
+```
+
+The continuation reads what the children produced through the job it follows, their parent:
+
+<!-- snippet:child-outputs -->
+```go
+ended, _ := job.Ended()
+// ended.Children counts them by state, for example 2 succeeded and 1 discarded.
+outputs, err := flywheel.ChildOutputs(ctx, w.DB, ended.JobID, flywheel.ListRunsParams{})
+```
+
+`ChildOutputs` returns one entry per finished child: its final state, and what its last attempt recorded as output.
+
+```mermaid
+flowchart LR
+    P[Parent job] -->|FollowUps| C1[Child 1]
+    P -->|FollowUps| C2[Child 2]
+    P -->|FollowUps| C3[Child 3]
+    C1 -->|succeeded| B{All ended?}
+    C2 -->|discarded| B
+    C3 -->|succeeded| B
+    B -->|EndFailure, EndAny| F[Continuation]
+```
+
+<br>
+
+## What to remember
+
+1. **Say when.** `EndSuccess`, `EndFailure` or `EndAny`. For children, success means every one succeeded, and failure
+   means at least one didn't. A cancelled job didn't succeed.
+2. **Once per end.** The runtime's own retries, snoozes and crash recoveries aren't ends. A finished job that someone
+   retries by hand can end again, and its continuations then run again. That is why an undo asks `StillEnded` first.
+3. **A cancelled or crashed job's worker may still be running** when its continuation starts. `ended.AttemptMayRun` says
+   so.
+4. **A continuation isn't a child.** Its worker finds what it follows with `job.Ended()`, not `job.ParentJobID`.
+   `Progress`, `ListChildren`, `CancelByParent` and the other calls that take a parent leave it out.
+5. **When children fail, replay the failed children, not the parent** ([`ReplayByParent`](replay.md)). A retried parent
+   adds new children to the same group, and the old failure still counts, so a second run that goes well would still end
+   as a failure.
+6. **A group is the children that are left.** Once retention or a delete has removed a child, or the parent, a later
+   replay is judged without it. Replay a group while it is whole.
+
+A continuation has no timeout. If you need a deadline for a batch, measure it with `BatchProgress.OldestPendingAge`, the
+time since the longest-waiting pending child was due. A deadline measured from when the batch was spawned would also end
+a healthy batch that is only behind a deep backlog.
+
+<br>
+
+## What a continuation takes over
+
+| Field | Where it comes from |
+|---|---|
+| `Args` | the entry; nil passes on the args of the job it follows. For a worker that takes none, pass `struct{}{}` |
+| `Queue`, `Priority`, `ExecutorClass` | the entry, then its kind's `Defaults`, then the job it follows |
+| `Tags` | the entry, then its kind's `Defaults` |
+| Max attempts, timeout | its kind's `Defaults`, then the runtime's |
+| Request id, trace context | the job it follows |
+
+The `Defaults` are read from the `Registry` of the client that inserts the job, or of the Runner that records the result,
+and stored with the list. What is still empty is filled when the job ends, from the `Registry` of the Runner, or of the
+Scheduler's `Client` ([Worker defaults](deploys-and-kinds.md#worker-defaults)). A job control has none.
+
+A list holds at most `MaxContinuations` entries, which is 4. An entry without `On` or `Kind`, with args that can't be
+stored as JSON, or with tags past the limits, is refused: by the insert, with a `*ValidationError` naming `on_end`, or
+with the worker's result, which discards the job.
+
+An [`InsertHook`](enqueueing.md#tags-metadata-and-who-enqueued-a-job) sees a continuation as
+`InsertSourceContinuation`, spawned by the job it follows. A hook that fails can't stop a job from ending: the
+continuation is enqueued without what the hook adds, and the runtime logs a warning.
+
+<br>
+
+## Groups in detail
+
+**A group is a parent and its children, and it is open while any of them is unfinished,** the parent included. Only the
+children decide whether it succeeded. It is judged in the transaction that ends its last job: a finalize, a cancel, or
+the sweep's discard. `CancelByParent` over a parent's last pending children therefore enqueues what follows them.
+
+- **A child whose `UniqueKey` another job holds is not enqueued, and not waited for.** If that happens to every child,
+  and the job has no other, the group ends with the parent, as a success. `ended.Skipped` counts the ones whose key is
+  held by a job outside the group.
+- **A job added to a group that has ended opens it again,** and so does a child that is retried or replayed. The group
+  then ends once more. A continuation that adds a child to the group it follows would therefore start itself again, for
+  ever.
+- **A cancelled running child has ended at the cancel,** so what follows can start while that child's worker still runs.
+- **A parent that is retried by hand** drops its list when no child is unfinished, since that group has been judged. The
+  new run returns its own. With a child still running the list stays, and the group is judged when the parent has ended
+  again, by the new run's list if it returns one.
+- **A paused child is unfinished,** so its group waits for it.
+
+A result with `OnChildrenEnd` and no child with `Parent: true` is refused with `ErrNoChildren`, and the job is discarded.
+`DriverOpts.FollowUpLimit` bounds the children of one result. A group may be larger than that, and the end of a child
+does not cost more as its group grows.
+
+**Retention keeps the parent while its group is open.** The list is stored on the parent's row, and the parent has
+finished by the time its children run. [Retention](scheduler-and-retention.md#retention) keeps it, whatever its age, until
+its last child finishes; a child left paused keeps it for as long as it stays paused. A `PurgeJob` removes it at once, and
+nothing then follows the children. Children that finished are still pruned by their own age, and are then missing from
+what the continuation reads, so keep the window longer than your slowest batch.
+
+**In a transaction of your own that ends in [`CompleteTx`](../CONTRACT.md#completing-a-job-inside-your-own-transaction),
+use `READ COMMITTED`.** In a stricter one, two children that end together conflict, and one of them has to run again.
+
+<br>
+
+## Batch progress and controls
+
+A worker spawns children by returning `FollowUp{Parent: true}`, and the enqueuing caller sets a child's
+parent with `InsertOpts.Parent`. The batch reads and controls below work from that parent id.
+
+**`Progress` reports how a batch is doing.** It returns a `BatchProgress`: the per-state child counts, the
+totals, the parent's own state, and the age of the oldest pending child. An index serves the counts
+(`jobs_parent_state`), so the read stays cheap on a large batch.
+
+<!-- snippet:progress -->
+```go
+p, err := flywheel.Progress(ctx, db, parentID)
+// p.CountsByState["succeeded"], p.Total, p.Terminal, p.Pending
+// p.Pending == 0 means the batch is complete.
+```
+
+A parent that is unknown, deleted, or already removed by retention is not an error: its `ParentState` is empty,
+and any children that remain are still counted. `ProgressMany` rolls up several parents in two reads, whatever
+their number, and gives a childless or unknown parent an entry too, so a dashboard can tell "no children" from
+"unknown id". `ProgressByKind` rolls up by kind instead of by parent. Neither fills `OldestPendingAge`.
+
+**`paused` is a job state of its own.** No runner claims a paused job, and it stays held until a resume returns
+it to `available`. It is unfinished work, so rollups count it as pending and it keeps `RunUntilIdle` polling.
+
+**Pause, resume, and cancel act on all of a parent's children.** Each works in batches of
+`ScopeOpts.BatchSize` children (1,000 by default, at most 5,000), one transaction per batch, and counts what it
+left alone by reason. None of them interrupts a running child or changes a finished one:
+
+<!-- snippet:cancel-by-parent -->
+```go
+res, err := flywheel.CancelByParent(ctx, db, parentID, flywheel.ScopeOpts{})
+// res.Changed cancelled; res.SkippedRunning left in flight; res.SkippedTerminal left as they were.
+```
+
+`PauseByParent` holds every claimable child; `ResumeByParent` returns the paused ones to `available`, preserving
+a deferred child's schedule. The per-id `CancelJob` and `RetryJob` leave a finished job as it is too, and return
+`ErrJobTerminal`. To re-run a finished job, call `RetryJobWithOptions` with `Force`; to re-run many failures,
+see [Replaying work](replay.md). `CancelJob`, unlike `CancelByParent`, also cancels a running job: see
+[Cancelling a running job](leases-and-cancellation.md#cancelling-a-running-job). Moving, reprioritizing,
+holding, releasing, or deleting one job is [Changing one job](job-controls.md#changing-one-job). Each of these
+controls records who ran it, and why, in the history of every job it changes:
+[Who changed a job, and why](job-controls.md#who-changed-a-job-and-why).
+
+**A retry never starts a job while its attempt still runs.** `RetryJob` refuses a running job with
+`ErrJobRunning` and leaves it and its lease alone: re-queueing it would let a runner start a second attempt
+beside the first, and the job's side effects would happen twice at once. `Force` adds finished jobs to what a
+retry accepts; it still refuses a job cancelled while its attempt runs, because a cancel fences that attempt
+without awaiting its worker. Wait for the attempt to finish, or pass `RetryOpts{AllowRunning: true}` to re-queue
+it anyway: the running attempt keeps going, its result is discarded, and the work runs twice. That is also the
+way past a cancelled job whose process died before its attempt returned, whose run stays `started`. If the
+re-queued job's new attempt then crashes, the sweep crashes only the run of the attempt it reclaimed: the older
+attempt keeps its run `started` until it returns, so the crash is counted once.
+
+**A retry can insist on the state you read.** `RetryOpts{IfState: flywheel.StateDiscarded, Force: true}`
+applies only if the job is still `discarded` when its row is locked. A job that moved in the meantime, for
+example because someone else retried it first, is left as it is and the call returns `ErrJobStateChanged`, so
+two operators who retry it at the same moment re-run it once. `IfState` permits nothing by itself: a
+terminal job still needs `Force`.
+
+<br>
+
+## Fairness across parents
+
+**The claim is `ORDER BY priority, scheduled_at`, so equal-priority work is strict FIFO.** A lower
+priority number is claimed first; ties break by schedule time. That order reads only the front of the queue,
+however deep the backlog is, but it means a large batch enqueued first is claimed in full before a small batch
+enqueued a minute later gets a single claim. When the two batches belong to different parents, tenants or
+customers, the first one starves the second.
+
+**To interleave batches, band their priorities at enqueue time.** Give each parent's *n*-th child the same
+priority, and the claim's `(priority, scheduled_at)` order takes one child from each parent in turn. The
+runtime does not rank parents in the claim itself, because that would read the whole ready set on every poll:
+with 166,667 ready rows in a table of a million, such a claim takes 216 ms where the shipped one takes 0.06 ms
+([measured](../BENCHMARKS.md#parent-fairness-the-claim-cost-that-chose-the-mechanism)).
+
+<!-- snippet:banding -->
+```go
+const priorityBase = 100 // the runtime's default priority; zero would mean "unset"
+for _, children := range [][]flywheel.BatchItem{parentA, parentB} {
+    for i := range children {
+        children[i].Opts.Priority = priorityBase + i
+    }
+}
+```
+
+**Bands use up priority numbers.** A large batch reaches far past its base: child 5,000 at base 100 has priority
+5,100 and is claimed after every job at a lower number, unbanded ones included. Cap the offset with a window
+(`priorityBase + i%window`) so that a batch stays within a range you reserve, and give work that must run first
+a priority below that range, and work that may wait one above it.
+
+<br>
+
+---
+
+**Next: [Periodic jobs](periodic-jobs.md)** · [All documentation](../README.md) · Related: [Replaying work](replay.md), [Job controls](job-controls.md), [Enqueueing](enqueueing.md)

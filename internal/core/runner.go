@@ -92,11 +92,11 @@ type RunnerConfig struct {
 	// runs through it too.
 	Driver Driver
 	// Registry maps job kinds to workers. Its workers' Defaults also fill the
-	// zero fields of the follow-ups this Runner's finalizes insert and of the
-	// barrier continuations they declare; see Defaults.
+	// zero fields of the follow-ups and of the continuations this Runner's finalizes
+	// insert; see Defaults.
 	Registry *Registry
 	// Client is the producer whose ClientOpts apply to this Runner's follow-ups
-	// and barrier continuations: its InsertHook stamps each one. Nil applies
+	// and continuations: its InsertHook stamps each one. Nil applies
 	// none. It reaches them through the context the Runner passes to
 	// Driver.Finalize, and never through a worker's own context, so a Driver that
 	// wraps a built-in one passes that context through.
@@ -386,7 +386,7 @@ type RunnerConfig struct {
 	// limiter's, and not a failing poll's, so a wake cannot hammer a database
 	// that is failing.
 	//
-	// The same hub wakes the Runner's own follow-ups and barrier continuations,
+	// The same hub wakes the Runner's own follow-ups and continuations,
 	// once each finalize commits; a hub on the context Run is given wins. Nil
 	// leaves the Runner polling as it always has. See Wakeups.
 	Wakeups *Wakeups
@@ -1757,20 +1757,14 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	// reported as a success it never had.
 	//
 	// Finalize runs on the parent ctx, not the (possibly expired) workCtx, so a
-	// timed-out attempt still records its outcome. The ctx carries the Registry,
-	// so the follow-ups and barrier continuations it declares take their kinds'
-	// Defaults, and the Client, whose InsertHook stamps them, without a change to
-	// the Driver interface. Only this context carries the Client: the worker's
-	// never does. It also carries the Runner's hub, so the follow-ups and the
-	// continuation wake their queues once the finalize commits.
-	finalizeCtx := withInsertClient(withKindRegistry(ctx, r.cfg.Registry), r.cfg.Client)
-	finalizeCtx = withDefaultWakeups(finalizeCtx, r.cfg.Wakeups)
+	// timed-out attempt still records its outcome.
+	finalizeCtx := r.stepContext(ctx)
 	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, busy)
 	// The finalize rolled back, so the attempt still holds its claim, and another
 	// one records the refusal under the same fence. Left leased, the job would be
 	// swept as crashed and its finished work run again, to be refused again. Any
 	// other error is the database's, and the sweep recovers it. Two rounds settle
-	// any result: the follow-ups or the barrier may be refused, then the output.
+	// any result: the follow-ups or what follows them may be refused, then the output.
 	// Each round is a write of its own to a busy database, tried again as the first.
 	for round := 0; round < 2 && isRefusedResult(err); round++ {
 		result, finalErr = refusedAttempt(result, finalErr, err)
@@ -1785,6 +1779,16 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 	return nil
 }
 
+// stepContext returns ctx carrying what a finalize inserts jobs with, without a change
+// to the Driver interface: the Registry, so its follow-ups and continuations take their
+// kinds' Defaults; the Client, whose InsertHook stamps them; the hub, so they wake their
+// queues once the finalize commits; and the Logger, for what is left out of one. Only a
+// finalize's context carries the Client, never a worker's.
+func (r *Runner) stepContext(ctx context.Context) context.Context {
+	ctx = withInsertClient(withKindRegistry(ctx, r.cfg.Registry), r.cfg.Client)
+	return withStepLogger(withDefaultWakeups(ctx, r.cfg.Wakeups), r.cfg.Logger)
+}
+
 // refusedAttempt is what an attempt is recorded as when its finalize refused to
 // store part of what the worker returned. A success becomes a permanent error
 // carrying the refusal, since a retry would only return the same result. Any
@@ -1792,7 +1796,7 @@ func (r *Runner) dispatch(ctx context.Context, raw RawJob, releasePermit func(),
 // failed, snoozed or was cancelled whatever its output holds, and the refusal is
 // added to its error message.
 //
-// What is recorded has no follow-ups or barrier, and no output when the output is
+// What is recorded has no follow-ups and no OnChildrenEnd, and no output when the output is
 // what was refused. The cost the worker reported is kept.
 func refusedAttempt(result Result, workErr, refusal error) (Result, error) {
 	kept := Result{
@@ -1893,10 +1897,8 @@ func (r *Runner) finalizeUnknownKind(
 		result.Snooze = &delay
 		finalErr = ErrUnknownKind
 	}
-	// A discard can end a parent's last pending child: the Client stamps the
-	// continuation that fires, and the hub wakes its queue.
-	finalizeCtx := withDefaultWakeups(withInsertClient(ctx, r.cfg.Client), r.cfg.Wakeups)
-	out, err := r.finalize(finalizeCtx, raw, runID, result, finalErr, &at, busy)
+	// A discard ends the job, and may end the group it is in.
+	out, err := r.finalize(r.stepContext(ctx), raw, runID, result, finalErr, &at, busy)
 	if err != nil {
 		return err
 	}

@@ -25,16 +25,19 @@ func TestDefaultsReachFollowUpsPostgres(t *testing.T) {
 	defaultsFollowUpSuite(t, NewPostgresIsolatedDB(t))
 }
 
-// TestDefaultsReachBarrierContinuationsOnEveryFiringPathPostgres stores the
-// barrier spec in PostgreSQL's jsonb column and fires it on every path.
-func TestDefaultsReachBarrierContinuationsOnEveryFiringPathPostgres(t *testing.T) {
+// TestDefaultsReachContinuationsOnEveryEndingPathPostgres stores the list in
+// PostgreSQL's jsonb column and ends the group on every path.
+func TestDefaultsReachContinuationsOnEveryEndingPathPostgres(t *testing.T) {
 	t.Parallel()
-	defaultsBarrierSuite(t, postgresOpener)
+	defaultsContinuationSuite(t, postgresOpener)
 }
 
-// TestABarrierSpecStoredWithoutDefaultsBuildsItsOldRowPostgres fires a spec
-// stored without attempts or a timeout on PostgreSQL.
-func TestABarrierSpecStoredWithoutDefaultsBuildsItsOldRowPostgres(t *testing.T) {
+func TestAStoredListIsFilledWhenTheGroupEndsPostgres(t *testing.T) {
 	t.Parallel()
-	legacyBarrierSuite(t, postgresOpener)
+	for _, schema := range postgresIDSchemas() {
+		t.Run(schema.name, func(t *testing.T) {
+			t.Parallel()
+			storedListSuite(t, schema.open)
+		})
+	}
 }

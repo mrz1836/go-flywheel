@@ -226,8 +226,9 @@ func schemaVersionTableDDL(d Dialect) string {
 // its version row.
 //
 // A recorded version this release does not embed is accepted: a later release
-// migrated the database, and since every schema change is additive, the tables
-// carry everything this release reads and writes.
+// migrated the database, and since a schema change is additive, the tables
+// carry everything this release reads and writes. Version 4 alone is not, for the
+// releases before it (docs/COMPATIBILITY.md, "The schema").
 func applySchemaFiles(ctx context.Context, ex Executor,
 	inTx func(context.Context, func(Executor) error) error, lockTimeout time.Duration,
 ) error {

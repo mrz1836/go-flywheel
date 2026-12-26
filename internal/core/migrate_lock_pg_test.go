@@ -60,7 +60,12 @@ func TestMigrateLockTimeoutHoldsNoLockPastItsOwnStepPostgres(t *testing.T) {
 	t.Parallel()
 	db := newBarePostgres(t)
 	installLegacySchema(t, db)
-	recordSchemaVersions(t, db, 1)
+	// The later files are applied already, since one of them writes jobs: what is left is
+	// the gap step, whose ADD COLUMNs are job_runs', and then the storage step.
+	applyLaterSchemaFiles(t, db)
+	files, err := schemaFiles(DialectPostgres)
+	require.NoError(t, err)
+	recordSchemaVersions(t, db, len(files))
 	ctx := context.Background()
 
 	holder, err := db.Begin(ctx)

@@ -9,7 +9,7 @@ import (
 )
 
 // postgresDriver is the PostgreSQL Driver implementation. It claims jobs with a
-// single CTE statement using FOR UPDATE SKIP LOCKED, so N executors poll the
+// single CTE statement using FOR NO KEY UPDATE SKIP LOCKED, so N executors poll the
 // same table with zero blocking and no double-execution: a claimant skips rows
 // another transaction already holds instead of queueing behind them.
 type postgresDriver struct {
@@ -30,7 +30,7 @@ func NewPostgresDriverWithOptions(db Executor, opts DriverOpts) Driver {
 }
 
 // Sweep reclaims expired leases in bounded batches, each taken with
-// FOR UPDATE SKIP LOCKED.
+// FOR NO KEY UPDATE SKIP LOCKED.
 //
 // SKIP LOCKED is what makes two concurrent sweeps safe: each takes a disjoint
 // batch instead of one blocking on the other's row locks for a whole
@@ -52,7 +52,7 @@ func (d *postgresDriver) Sweep(ctx context.Context, now time.Time) (int, error) 
 // (the job's earlier crashes, counted from its own runs, plus this one); the
 // UPDATE then applies each row's own state, stamping finalized_at on a discard,
 // and RETURNING hands back what the stub update, the sweep's report, and the
-// barrier check need. Splitting it into a SELECT and an UPDATE would hold the
+// step (afterTransitions) need. Splitting it into a SELECT and an UPDATE would hold the
 // locks across a round trip for no benefit. The columns it writes are
 // reclaimUpdate's and reclaimDiscardUpdate's, which SQLite applies as two
 // updates.
@@ -91,7 +91,7 @@ WITH expired AS (
     WHERE state = 'running' AND leased_until < %[2]s AND deleted_at IS NULL
     ORDER BY leased_until
     LIMIT %[3]s
-    FOR UPDATE SKIP LOCKED
+    FOR NO KEY UPDATE SKIP LOCKED
 )
 UPDATE jobs
 SET state = CASE WHEN expired.spent THEN 'discarded' ELSE 'available' END,
@@ -100,10 +100,12 @@ SET state = CASE WHEN expired.spent THEN 'discarded' ELSE 'available' END,
 FROM expired
 WHERE jobs.id = expired.id
 RETURNING jobs.id, jobs.state, jobs.kind, jobs.queue, jobs.attempt, jobs.max_attempts, jobs.parent_job_id,
-    expired.leased_until`, spent, expiredBefore, batch, at)
+    expired.leased_until, %[5]s`, spent, expiredBefore, batch, at, hasNextSQL)
 
 	reclaimed, err := queryAll(ctx, ex, func(r *reclaimRow) []any {
-		return []any{&r.ID, &r.State, &r.Kind, &r.Queue, &r.Attempt, &r.MaxAttempts, &r.ParentJobID, &r.LeasedUntil}
+		return []any{
+			&r.ID, &r.State, &r.Kind, &r.Queue, &r.Attempt, &r.MaxAttempts, &r.ParentJobID, &r.LeasedUntil, &r.HasNext,
+		}
 	}, sql, a.vals...)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: reclaim jobs: %w", err)
@@ -122,7 +124,7 @@ RETURNING jobs.id, jobs.state, jobs.kind, jobs.queue, jobs.attempt, jobs.max_att
 //	    WHERE state IN ('available', 'retryable', 'scheduled') AND deleted_at IS NULL
 //	      AND scheduled_at <= COALESCE($1::timestamptz, now()) AND queue IN ($2,…)
 //	      [AND (executor_class = $n OR executor_class = '')]
-//	    ORDER BY priority, scheduled_at LIMIT $n FOR UPDATE SKIP LOCKED)
+//	    ORDER BY priority, scheduled_at LIMIT $n FOR NO KEY UPDATE SKIP LOCKED)
 //	UPDATE jobs SET state = 'running', attempt = attempt + 1,
 //	    leased_until = COALESCE($n::timestamptz, now() + $n::bigint * interval '1 microsecond'),
 //	    lease_token = $n, updated_at = COALESCE($1::timestamptz, now())
@@ -165,7 +167,7 @@ WITH claimed AS (
       %[3]s
     ORDER BY priority, scheduled_at
     LIMIT %[4]s
-    FOR UPDATE SKIP LOCKED
+    FOR NO KEY UPDATE SKIP LOCKED
 )
 UPDATE jobs
 SET state = 'running', attempt = attempt + 1, leased_until = %[5]s, lease_token = %[6]s, updated_at = %[1]s

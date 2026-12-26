@@ -32,8 +32,8 @@ func softDeleteSuite(t *testing.T, open dbOpener) {
 	}{
 		{"a_deleted_job_leaves_every_read_and_comes_back", checkDeleteAndRestore},
 		{"a_delete_frees_both_unique_keys_and_records_them", checkDeleteFreesKeys},
-		{"a_restore_runs_the_barrier_check_it_missed", checkRestoreFiresBarrier},
-		{"a_deleted_child_does_not_hold_its_parents_barrier", checkDeletedChildAndBarrier},
+		{"a_deleted_parents_group_ends_as_any_other", checkDeletedParentsGroup},
+		{"a_deleted_child_does_not_hold_its_group_open", checkDeletedChildAndGroup},
 		{"a_purge_erases_a_job_deleted_or_not", checkPurge},
 		{"a_purge_under_a_running_attempt_leaves_nothing", checkPurgeOfARunningAttempt},
 		{"a_job_purged_before_its_attempt_starts_is_not_run", checkPurgeOfAClaimedJob},
@@ -242,58 +242,43 @@ func checkDeleteFreesKeys(t *testing.T, db Executor) {
 	require.NoError(t, err)
 }
 
-// seedBarrierParent writes a succeeded job with a barrier declared and not
-// fired, and n available children of it.
-func seedBarrierParent(t *testing.T, db Executor, n int) (parent string, kids []string) {
+// seedAwaitedChildren writes a succeeded job with a continuation after its children, and
+// n available children of it.
+func seedAwaitedChildren(t *testing.T, db Executor, n int) (parent string, kids []string) {
 	t.Helper()
 	parent, kids = seedCtlChildren(t, db, n, StateAvailable)
 	seedCtl(t, db, ctlJob{id: parent, state: StateSucceeded})
-	mustExec(t, db, `UPDATE jobs SET barrier_kind = 'ctl.after', barrier_spec = '{"queue":"ctl-q","priority":100}'
+	mustExec(t, db, `UPDATE jobs SET on_children_end = '{"next":[{"on":"any","kind":"ctl.after"}]}'
 		WHERE id = $1 AND deleted_at IS NULL`, parent)
 	return parent, kids
 }
 
-func checkRestoreFiresBarrier(t *testing.T, db Executor) {
+func checkDeletedParentsGroup(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := ctlCtx()
-	parent, kids := seedBarrierParent(t, db, 2)
+	parent, kids := seedAwaitedChildren(t, db, 2)
 
 	require.NoError(t, DeleteJob(ctx, db, parent))
 	require.NoError(t, CancelJob(ctx, db, kids[0]))
-	require.NoError(t, RestoreJob(ctx, db, parent))
 	assert.Zero(t, countJobsOfKind(t, db, "ctl.after"), "a child is still pending")
-
-	require.NoError(t, DeleteJob(ctx, db, parent))
 	require.NoError(t, CancelJob(ctx, db, kids[1]))
-	assert.Zero(t, countJobsOfKind(t, db, "ctl.after"), "a deleted parent's barrier does not fire")
-	require.NoError(t, RestoreJob(ctx, db, parent))
-	assert.EqualValues(t, 1, countJobsOfKind(t, db, "ctl.after"), "the restore ran the check it missed")
-	assert.Nil(t, jobRowByID(t, db, parent).BarrierKind, "and the barrier is spent")
+	assert.EqualValues(t, 1, countJobsOfKind(t, db, "ctl.after"), "the last child ends the group of a deleted parent too")
 
-	require.NoError(t, DeleteJob(ctx, db, parent))
 	require.NoError(t, RestoreJob(ctx, db, parent))
-	assert.EqualValues(t, 1, countJobsOfKind(t, db, "ctl.after"), "it fires once")
-
-	// Restored while a child is pending, the parent's barrier waits for it.
-	parent, kids = seedBarrierParent(t, db, 1)
-	require.NoError(t, DeleteJob(ctx, db, parent))
-	require.NoError(t, RestoreJob(ctx, db, parent))
-	assert.EqualValues(t, 1, countJobsOfKind(t, db, "ctl.after"))
-	require.NoError(t, CancelJob(ctx, db, kids[0]))
-	assert.EqualValues(t, 2, countJobsOfKind(t, db, "ctl.after"), "and fires when it finishes")
+	assert.EqualValues(t, 1, countJobsOfKind(t, db, "ctl.after"), "and the restore enqueues nothing")
 }
 
-func checkDeletedChildAndBarrier(t *testing.T, db Executor) {
+func checkDeletedChildAndGroup(t *testing.T, db Executor) {
 	t.Helper()
 	ctx := ctlCtx()
-	_, kids := seedBarrierParent(t, db, 2)
+	_, kids := seedAwaitedChildren(t, db, 2)
 	require.NoError(t, CancelJob(ctx, db, kids[0]))
 	require.NoError(t, DeleteJob(ctx, db, kids[0]), "a finished child")
 	assert.Zero(t, countJobsOfKind(t, db, "ctl.after"), "its sibling is still pending")
 	require.NoError(t, CancelJob(ctx, db, kids[1]))
-	assert.EqualValues(t, 1, countJobsOfKind(t, db, "ctl.after"), "the last child fires the barrier")
+	assert.EqualValues(t, 1, countJobsOfKind(t, db, "ctl.after"), "the last child ends the group")
 	require.NoError(t, RestoreJob(ctx, db, kids[0]))
-	assert.EqualValues(t, 1, countJobsOfKind(t, db, "ctl.after"), "restoring a child fires nothing")
+	assert.EqualValues(t, 1, countJobsOfKind(t, db, "ctl.after"), "restoring a child enqueues nothing")
 }
 
 func checkPurge(t *testing.T, db Executor) {
@@ -659,7 +644,7 @@ func lostAttempts() []lostAttempt {
 	}
 	snooze := time.Minute
 	kids := []FollowUp{{Kind: "lost.child", Parent: true}}
-	barrier := Result{Output: "fan-out", FollowUps: kids, Barrier: &Barrier{Kind: "lost.after"}}
+	followed := Result{Output: "fan-out", FollowUps: kids, OnChildrenEnd: []Continuation{{On: EndAny, Kind: "lost.after"}}}
 	return []lostAttempt{
 		{"success", returns(Result{}, nil), OutcomeSuccess, "", false},
 		{"output", returns(Result{Output: "report"}, nil), OutcomeSuccess, `"report"`, false},
@@ -668,10 +653,10 @@ func lostAttempts() []lostAttempt {
 		{"snooze", returns(Result{Snooze: &snooze}, nil), OutcomeSnooze, "", false},
 		{"cancel", returns(Result{Cancel: true}, nil), OutcomeCancelled, "", false},
 		{"follow-ups", returns(Result{FollowUps: kids}, nil), OutcomeSuccess, "", false},
-		{"barrier", returns(barrier, nil), OutcomeSuccess, `"fan-out"`, false},
-		{"a barrier with no children", returns(Result{Barrier: &Barrier{Kind: "lost.after"}}, nil), OutcomeError, "", true},
+		{"children and what follows them", returns(followed, nil), OutcomeSuccess, `"fan-out"`, false},
+		{"OnChildrenEnd with no children", returns(Result{OnChildrenEnd: []Continuation{{On: EndAny, Kind: "lost.after"}}}, nil), OutcomeError, "", true},
 		{"CompleteTx", completes(Result{Output: "done"}), OutcomeSuccess, `"rolled back"`, false},
-		{"CompleteTx with a barrier", completes(barrier), OutcomeSuccess, `"rolled back"`, false},
+		{"CompleteTx with children and what follows them", completes(followed), OutcomeSuccess, `"rolled back"`, false},
 	}
 }
 
@@ -731,7 +716,7 @@ func checkLostAttemptsEndCleanly(
 		require.NoError(t, RestoreJob(ctx, db, id), name)
 		restored := jobRowByID(t, db, id)
 		assert.Equal(t, string(StateCancelled), restored.State, name)
-		assert.Nil(t, restored.BarrierKind, name)
+		assert.Empty(t, restored.OnChildrenEnd, name)
 		require.NoError(t, RetryJobWithOptions(context.Background(), db, id, RetryOpts{Force: true}),
 			"%s: no attempt reads as still running", name)
 		assert.Equal(t, string(StateAvailable), jobState(t, db, id), name)

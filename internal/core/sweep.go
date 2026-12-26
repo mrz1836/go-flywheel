@@ -25,10 +25,10 @@ type SweepOpts struct {
 	// default Driver knows only their defaults. The sweep then runs on the Driver's
 	// own database.
 	Driver Driver
-	// Client is the producer whose ClientOpts.InsertHook stamps the barrier
-	// continuations a discard fires, as SchedulerConfig.Client does. Without one
-	// they are enqueued unstamped, so set it when the runners' and the Scheduler's
-	// Clients have a hook.
+	// Client is the producer whose ClientOpts.InsertHook stamps the continuations of
+	// the jobs the sweep discards, and whose ClientOpts.Registry gives them their kinds'
+	// Defaults, as SchedulerConfig.Client does. Without one they are enqueued unstamped,
+	// so set it when the runners' and the Scheduler's Clients have a hook.
 	Client *Client
 	// Observer receives the pass's one SweepEvent, as SchedulerConfig.Observer
 	// does. Optional.
@@ -77,22 +77,26 @@ func SweepWithOptions(ctx context.Context, db Executor, opts SweepOpts) (int, er
 	if err := ensureUTCTimes(ctx, ctx, db, slog.Default()); err != nil {
 		return 0, err
 	}
-	return sweepLeases(ctx, driver, opts.Client, nil, opts.Observer)
+	return sweepLeases(ctx, driver, opts.Client, nil, opts.Observer, slog.Default())
 }
 
 // sweepLeases runs one reclaim pass through driver, reports it to observer, when
 // there is one, and returns how many jobs it reclaimed. client's insert hook
-// stamps the continuations the pass enqueues, and the hub ctx carries, or else
-// wakeups, is woken for the jobs it returns to available.
+// stamps the continuations the pass enqueues, and its registry gives them their kinds'
+// defaults. The hub ctx carries, or else wakeups, is woken for them and for the jobs
+// the pass returns to available. log is told what was left out of a continuation.
 func sweepLeases(
-	ctx context.Context, driver Driver, client *Client, wakeups *Wakeups, observer Observer,
+	ctx context.Context, driver Driver, client *Client, wakeups *Wakeups, observer Observer, log *slog.Logger,
 ) (int, error) {
 	start := processNow(ctx)
 	reportCtx, report := withSweepReport(ctx)
 	// The call is marked, so on PostgreSQL a built-in driver judges expiry, and
 	// stamps the reclaim, by the database's now() rather than start. On SQLite it
 	// stamps the reclaim by the clock once it has the file.
-	sweepCtx := withDefaultWakeups(withInsertClient(reportCtx, client), wakeups)
+	sweepCtx := withStepLogger(withDefaultWakeups(withInsertClient(reportCtx, client), wakeups), log)
+	if client != nil {
+		sweepCtx = withKindRegistry(sweepCtx, client.registry)
+	}
 	n, err := driver.Sweep(withRuntimeCall(sweepCtx, &runtimeCall{}), start)
 	duration := processNow(ctx).Sub(start)
 	if observer == nil {
@@ -133,6 +137,7 @@ type reclaimedJob struct {
 	ID, State, Kind, Queue string
 	Attempt, MaxAttempts   int
 	ParentJobID            *string
+	HasNext                bool
 }
 
 // reclaimRow is one expired lease as a dialect's reclaim reads it, with the
@@ -146,6 +151,8 @@ type reclaimRow struct {
 	MaxAttempts int
 	ParentJobID *string
 	LeasedUntil time.Time
+	// HasNext is whether something follows the job (transition.HasNext).
+	HasNext bool
 }
 
 // inReclaimOrder returns rows as reclaimed jobs, oldest expired lease first and
@@ -162,7 +169,7 @@ func inReclaimOrder(rows []reclaimRow) []reclaimedJob {
 	for i, r := range rows {
 		jobs[i] = reclaimedJob{
 			ID: r.ID, State: r.State, Kind: r.Kind, Queue: r.Queue,
-			Attempt: r.Attempt, MaxAttempts: r.MaxAttempts, ParentJobID: r.ParentJobID,
+			Attempt: r.Attempt, MaxAttempts: r.MaxAttempts, ParentJobID: r.ParentJobID, HasNext: r.HasNext,
 		}
 	}
 	return jobs
@@ -200,6 +207,11 @@ const crashedRunCondition = `(r.outcome = 'crashed' OR (r.superseded AND r.job_s
 // cancellation contract are dialect-independent, and only the batch's reclaim
 // statement is not.
 //
+// A batch that PostgreSQL fails for the sake of another transaction is run again, at
+// most replayBatchRetries times. It takes the jobs it reclaims in the order their leases
+// ended, and what follows them on their parents' rows, so a control or a finalize that
+// takes some of the same rows another way round can deadlock with it.
+//
 // Each batch's jobs are added to the report on ctx, if there is one, only once
 // the batch has committed, so a batch that rolls back reports nothing.
 //
@@ -220,8 +232,11 @@ func (d *baseDriver) sweep(ctx context.Context, now time.Time, reclaim reclaimFu
 		if err := ctx.Err(); err != nil {
 			return reclaimed, fmt.Errorf("jobs: sweep cancelled after %d reclaimed: %w", reclaimed, err)
 		}
-		swept, err := d.sweepBatch(ctx, now, cutoff, batchSize, reclaim)
-		if err != nil {
+		var swept []SweptJob
+		if err := rerunBatch(isTxConflict, func() (err error) {
+			swept, err = d.sweepBatch(ctx, now, cutoff, batchSize, reclaim)
+			return err
+		}); err != nil {
 			return reclaimed, err
 		}
 		reclaimed += len(swept)
@@ -238,7 +253,7 @@ func (d *baseDriver) sweep(ctx context.Context, now time.Time, reclaim reclaimFu
 // sweepBatch reclaims one bounded batch, crashes its stale run stubs, and runs
 // what the jobs' moves set off (afterTransitions), inside a single transaction, so
 // a batch can never leave a job available or discarded with its audit row still
-// reading started, or end a generation without its continuation. It returns the
+// reading started, or end a job without what follows it. It returns the
 // batch's jobs in reclaim order, each with its crashed run and the state the
 // reclaim applied.
 //
@@ -271,9 +286,15 @@ func (d *baseDriver) sweepBatch(
 		}
 		moves := make([]transition, len(jobs))
 		for i, j := range jobs {
-			moves[i] = transition{JobID: j.ID, ParentJobID: j.ParentJobID, From: StateRunning, To: JobState(j.State)}
+			moves[i] = transition{
+				JobID: j.ID, ParentJobID: j.ParentJobID, From: StateRunning, To: JobState(j.State),
+				HasNext: j.HasNext, RunID: runs[j.ID],
+			}
+			if moves[i].ended() {
+				moves[i].Reason = ReasonCrashed
+			}
 		}
-		if _, err := afterTransitions(ctx, ex, moves); err != nil {
+		if err := afterTransitions(ctx, ex, moves); err != nil {
 			return err
 		}
 		noteReclaimed(ctx, ex, jobs)
@@ -297,7 +318,7 @@ func (d *baseDriver) sweepBatch(
 
 // noteReclaimed wakes the queues of the jobs a sweep batch returned to
 // available, once the batch commits, for the hub ctx carries. A discarded job
-// wakes nothing; its continuation, if it fired one, woke its own queue.
+// wakes nothing; what follows it woke its own queue.
 func noteReclaimed(ctx context.Context, ex Executor, jobs []reclaimedJob) {
 	if wakeupsFrom(ctx) == nil {
 		return

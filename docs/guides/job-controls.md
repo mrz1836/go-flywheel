@@ -65,14 +65,14 @@ A job that hasn't finished is refused with `ErrJobNotTerminal`: cancel it first.
   them, so a later `Insert` with the same key does not collide with it and enqueues the work again.
 - **Its runs still count.** Stats, error groups, and the finish feed read runs, not jobs, so no past number
   changes; the counts and lists of jobs leave it out. `ListRuns` still reads its attempts by its id.
-- **A fan-in barrier it declared waits.** It does not fire while the job is deleted. `RestoreJob` runs the
-  check it missed, and enqueues the continuation if every child has finished. Its children are not deleted.
+- **Its children are not deleted,** and [what follows them](what-runs-next.md) is enqueued when they have all ended, as if
+  the job were there.
 - **Restoring a job that isn't deleted** changes nothing and records nothing. One that retention or a purge
   removed is `ErrJobNotFound`.
 
 **Purging.** `PurgeJob` removes a finished job, deleted or not, from the database at once, with its runs,
 their finish-log entries, and their log lines, in the order retention deletes them. It cannot be undone, and
-an unfired barrier goes with it. What stays: the history (with the reasons people typed, and the unique keys
+the list of what was to follow its children goes with it. What stays: the history (with the reasons people typed, and the unique keys
 an earlier `DeleteJob` recorded, so purge directly when a key holds data to erase), the rolled-up stats, and
 the sample message of an error group already rolled up.
 
@@ -80,7 +80,7 @@ the sample message of an error group already rolled up.
 attempt finalizes, so each control refuses it with `ErrJobRunning` and leaves the job and its lease as they
 were (a restore finds nothing to undo). A finished job is refused with `ErrJobTerminal` (by all but the last
 three), and an id no live job has (for a restore or a purge, no job at all) with `ErrJobNotFound`. Each reads
-the job under a row lock (`FOR UPDATE` on PostgreSQL) in a transaction of its own, a savepoint inside yours,
+the job under a row lock (`FOR NO KEY UPDATE` on PostgreSQL) in a transaction of its own, a savepoint inside yours,
 and decides from the state it read, so a job claimed a moment earlier is refused rather than changed under its
 attempt.
 
@@ -152,7 +152,7 @@ bulk action changes a deleted job, and an option its action doesn't read with a 
 
 **Batches, locks, and concurrent changes.** The apply walks the matches by id, `BatchSize` jobs (500 by
 default, at most 5,000) per transaction. Each batch re-reads its jobs through the filter itself under a row
-lock (`FOR UPDATE` on PostgreSQL), classifies each by the state it reads then, and changes only the rows
+lock (`FOR NO KEY UPDATE` on PostgreSQL), classifies each by the state it reads then, and changes only the rows
 still selected and in the action's source states. A job a concurrent call moved is classified by its new
 state. One that left the filter, for example because someone retried it a moment earlier and it succeeded, is
 left alone and counted nowhere, so a forced retry never re-runs work that just finished. A batch holds its
@@ -180,13 +180,13 @@ if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) 
 }
 ```
 
-**The history and barriers.** Each changed job gets one entry in its history, in its batch's transaction,
+**The history, and what runs next.** Each changed job gets one entry in its history, in its batch's transaction,
 under the context's actor: `retried`, `cancelled`, `deleted`, `rescheduled`, `paused`, or `resumed`, with
 `via: bulk`, the spec's `operation_id`, the state the job changed from, and the details its single-job
 control records. A skipped job gets none, and a `WithAuditHook` hook runs once per batch, its error rolling
-that batch back. A bulk cancel that ends the last pending children of a parent with a fan-in barrier runs
-the barrier's continuation once, as `CancelByParent` does, and never cancels a continuation it enqueued,
-even when the filter matches it.
+that batch back. A bulk cancel enqueues what follows each job it ends, and each group it ends the last job of
+([What runs next](what-runs-next.md)). It never cancels a continuation created since it began, even when the filter
+matches it.
 
 **A preview walks its whole selection.** A dry run reads every match up to `MaxJobs`, so its cost grows with the
 selection. A filter rare along the id order walks far without its explorer index: a dry run over 1% of a million
@@ -237,7 +237,7 @@ or at a scheduler's start, even when it switches the schedule on or off.
 
 **The history agrees with the change.** An entry is written in the transaction that makes its change (each
 batch's, for the batched calls), so it exists exactly when the change committed, and a caller's rollback
-removes both. A control reads the job under a row lock (`FOR UPDATE` on PostgreSQL) and records
+removes both. A control reads the job under a row lock (`FOR NO KEY UPDATE` on PostgreSQL) and records
 the state it found there, so a concurrent change commits first and the entry names the state the job
 changed from. A job that a batched call left as it was gets no entry. A call that changes nothing writes nothing.
 
@@ -289,4 +289,4 @@ deploying, because every control writes it.
 
 ---
 
-**Next: [Replaying work](replay.md)** · [All documentation](../README.md) · Related: [Replaying work](replay.md), [Batches and barriers](batches-and-barriers.md), [Operator API](operator-api.md)
+**Next: [Replaying work](replay.md)** · [All documentation](../README.md) · Related: [Replaying work](replay.md), [What runs next](what-runs-next.md), [Operator API](operator-api.md)

@@ -28,18 +28,18 @@ const (
 	behaviorEffect = "effect"
 	// behaviorFanOut enqueues three children when it succeeds.
 	behaviorFanOut = "fan-out"
-	// behaviorBarrier enqueues three children and a continuation that runs once
+	// behaviorGroup enqueues three children and a continuation that runs once
 	// all three have finished.
-	behaviorBarrier = "barrier"
-	// behaviorChild is a fan-out or barrier child, and behaviorContinuation a
-	// barrier's continuation; both work like behaviorFast.
+	behaviorGroup = "group"
+	// behaviorChild is a fan-out or group child, and behaviorContinuation a
+	// group's continuation; both work like behaviorFast.
 	behaviorChild        = "child"
 	behaviorContinuation = "continuation"
 	// behaviorPeriodic is a periodic fire; it works like behaviorFast.
 	behaviorPeriodic = "periodic"
 )
 
-// continuationIndex is the child index a barrier continuation records, beside the
+// continuationIndex is the child index a continuation records, beside the
 // children's 0, 1 and 2; a job with no parent records noChildIndex.
 const (
 	continuationIndex = -1
@@ -270,7 +270,7 @@ func (t *jobTracker) retire(id, behavior, state string) {
 		switch behavior {
 		case behaviorEffect:
 			t.succeededEffects = append(t.succeededEffects, id)
-		case behaviorFanOut, behaviorBarrier:
+		case behaviorFanOut, behaviorGroup:
 			t.succeededParents[id] = behavior
 		}
 	case "discarded":
@@ -457,7 +457,7 @@ type slotCount struct {
 }
 
 // judgeFollowUps judges the follow-ups of the parents seen to succeed (parents,
-// id to behavior): each has exactly one job per child slot, and a barrier parent
+// id to behavior): each has exactly one job per child slot, and a group parent
 // exactly one continuation, which finished (it is not in stuck). children maps a
 // parent to its slots, child index to how many distinct jobs ran in it; a slot
 // that ran as two jobs is a violation whether or not its parent was seen.
@@ -479,7 +479,7 @@ func judgeFollowUps(parents map[string]string, children map[string]map[int]slotC
 		}
 		k := slots[continuationIndex]
 		switch {
-		case parents[parent] != behaviorBarrier:
+		case parents[parent] != behaviorGroup:
 			if k.jobs != 0 {
 				why = append(why, "a fan-out parent got a continuation")
 			}
@@ -508,7 +508,7 @@ func judgeFollowUps(parents map[string]string, children map[string]map[int]slotC
 		c.Detail = examples(bad)
 		return c
 	}
-	c.Detail = fmt.Sprintf("each of %d parents seen succeeded has its %d children, and each barrier parent one "+
+	c.Detail = fmt.Sprintf("each of %d parents seen succeeded has its %d children, and each group parent one "+
 		"finished continuation", len(parents), soakChildren)
 	return c
 }

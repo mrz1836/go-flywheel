@@ -342,9 +342,9 @@ func InsertManyTyped[A Args](
 }
 
 // conflictInsertChunk inserts one chunk of pre-built job rows on ex and reports
-// which landed. It is the one conflict-insert primitive InsertMany and the
-// finalize's follow-up fan-out and barrier continuation share; the chunk
-// iteration and the transaction policy wrap it per caller.
+// which landed. It is the one conflict-insert primitive InsertMany, the finalize's
+// follow-up fan-out and the continuations share; the chunk iteration and the
+// transaction policy wrap it per caller.
 //
 // Every row is completed and checked first (completeRow), so a refused row fails
 // its chunk before any SQL runs. The chunk is then one statement, insertJobsSQL

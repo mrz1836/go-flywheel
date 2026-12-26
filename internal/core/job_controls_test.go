@@ -162,7 +162,7 @@ func TestDeleteRefusesALiveJob(t *testing.T) {
 
 // TestPurgeRemovesRunsAndFinishEntriesAndKeepsTheHistory proves PurgeJob
 // removes a finished job with its runs and their finish-log entries, keeps the
-// job's history and adds its own entry, and that a barrier the purged job
+// job's history and adds its own entry, and that what was to follow the purged job
 // declared goes with its row and never fires.
 func TestPurgeRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
 	t.Parallel()
@@ -226,13 +226,13 @@ func TestPurgeRemovesRunsAndFinishEntriesAndKeepsTheHistory(t *testing.T) {
 		assert.Equal(t, map[string]any{"from_state": "discarded", "kind": "report.build", "state": "discarded"}, details)
 	})
 
-	t.Run("a declared barrier goes with the row", func(t *testing.T) {
+	t.Run("what follows its children goes with the row", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
 		d := mustSQLiteDriver(t, db)
 		ctx := context.Background()
 
-		parent := declareBarrierParent(t, d, db, ctx, "child", "rollup", 1)
+		parent := declareGroup(t, d, db, ctx, "child", "rollup", 1)
 		require.Equal(t, string(StateSucceeded), jobState(t, db, parent))
 		var child jobRow
 		require.NoError(t, db.QueryRow(ctx, `SELECT `+allJobColumns+` FROM jobs

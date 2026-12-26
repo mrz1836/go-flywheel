@@ -29,7 +29,7 @@ WITH claimed AS (
       AND (executor_class = 'loadtest' OR executor_class = '')
     ORDER BY priority, scheduled_at
     LIMIT 8
-    FOR UPDATE SKIP LOCKED
+    FOR NO KEY UPDATE SKIP LOCKED
 )
 UPDATE jobs
 SET state = 'running', attempt = attempt + 1, leased_until = '2026-07-27 14:09:23.323+00:00'
@@ -577,7 +577,7 @@ func TestExplainClaimCapturesTheDriversOwnSQL(t *testing.T) {
 		t.Fatalf("captureClaimSQL: %v", err)
 	}
 	for _, want := range []string{
-		"FOR UPDATE SKIP LOCKED", "ORDER BY priority, scheduled_at", "LIMIT 8",
+		"FOR NO KEY UPDATE SKIP LOCKED", "ORDER BY priority, scheduled_at", "LIMIT 8",
 		"queue IN ('q0','q1')", "(executor_class = 'loadtest' OR executor_class = '')", "deleted_at IS NULL",
 	} {
 		if !strings.Contains(sql, want) {

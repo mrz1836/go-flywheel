@@ -55,7 +55,7 @@ If your database is behind the release you run, start with
 | One job's attempts | `ListRuns` | `job_runs_job_attempt` | sub-ms |
 | One attempt, by its run id | `GetRun` | `job_runs` primary key | sub-ms |
 | One job's latest attempt and its output | `LatestRun` | `job_runs_job_attempt` | sub-ms |
-| One job in full: args (bounded), metadata, keys, barrier, latest run | `GetJob` | `jobs` primary key + `job_runs_job_attempt` | 0.3 ms |
+| One job in full: args (bounded), metadata, keys, what follows it and what it follows, latest run | `GetJob` | `jobs` primary key + `job_runs_job_attempt` | 0.3 ms |
 | Which jobs match a filter, a page at a time? | `QueryJobs` | the primary key (newest, oldest, a created window); `jobs_finished`, `jobs_ready`, `jobs_parent_state`; an [explorer index](#the-explorer-index-set-opt-in) for a kind, queue, state, or tag | 1–13 ms; 80 ms for the scheduled sort over a deep queue |
 | How many match, honestly? | `CountJobs` | the filter's index; exact to 10,000, then the cap and an estimate | 0.7–8 ms |
 | Which jobs' latest attempt failed this way? | `QueryJobs` with `ErrorClasses`, `Fingerprint`, or `ErrorContains` | each candidate's latest run, by `job_runs_job_attempt` | 3–26 ms |
@@ -69,6 +69,11 @@ both.
 <br>
 
 ## Upgrading an existing database
+
+**Coming from v0.50.0 or an older release, stop every process first,** whichever database you run and whoever owns the
+schema: `0004_continuations.sql` converts two columns of `jobs` and drops them.
+[Barriers are now continuations](UPGRADING.md#barriers-are-now-continuations) has the steps. What this section says of
+the previous release's binaries holds for every other upgrade.
 
 A release that changes the schema only adds to it: a new table, or a column that is nullable or carries a
 default. So:
@@ -187,14 +192,16 @@ migrate -path db/migrations/flywheel \
   -database "postgres://app@db.internal/app?sslmode=require&x-migrations-table=flywheel_schema_migrations" up
 ```
 
-Each file creates tables and adds columns, and runs whole in the transaction your tool wraps it in. Its
+Each file creates tables and adds columns, and runs whole in the transaction your tool wraps it in. One does more:
+`0004_continuations.sql` also converts and drops two columns of `jobs`, and holds that table for as long as it takes to
+read it through a few times, with every process of the runtime stopped. A file's
 statements end at a semicolon that ends a line, and none refuses a transaction, so a tool that splits a file
 at line ends runs it as written. An `ADD COLUMN` takes a brief `ACCESS EXCLUSIVE` lock on its table, so on
 a live database give your tool's connection the lock timeout you give your own migrations. The files
 leave the timeout to you on purpose: a `SET` in a file would override yours. The columns
 `0003_periodic_policies.sql` adds to `job_periodics` carry constant defaults, which PostgreSQL 11 and later
 apply from the catalog without rewriting the table, so the lock is held only while each statement runs,
-once it has it.
+once it has it. Apply the files before step 3: the index `jobs_source` is on a column that `0004_continuations.sql` adds.
 
 **3. Install the storage parameters and the indexes at deploy**, from your install or deploy path:
 
@@ -310,7 +317,8 @@ schema too.
 
 During a rolling deploy both releases run against the migrated database, on PostgreSQL or on one SQLite file. A process
 of the previous release never reads or writes what the release added, so it keeps working; turn on a feature that writes
-something new once the deploy has replaced the previous release's processes. A schedule's overlap and
+something new once the deploy has replaced the previous release's processes. The upgrade from v0.50.0 or older
+[can't be rolled out this way](UPGRADING.md#barriers-are-now-continuations). A schedule's overlap and
 catch-up policies, for one, take effect once every scheduler runs the release that brings them: a
 scheduler of the previous release that leads meanwhile fires every schedule as `allow` and `missed`.
 
@@ -327,7 +335,7 @@ later release starts.
 On a library-owned install:
 
 ```bash
-flywheel doctor # schema: up to date · version: 3 · differences: none · indexes: in sync · …
+flywheel doctor # schema: up to date · version: 4 · differences: none · indexes: in sync · …
 ```
 
 On a host-owned one, the parity check of step 4 above: empty gaps, index drift and storage drift, and no
@@ -336,7 +344,8 @@ incompatible entry in the strict report.
 ### Rolling back
 
 Deploy the previous release's binaries: they run unchanged against the migrated schema, and never read or
-write what the release added. Nothing needs to be dropped. An older binary that runs `Migrate` accepts a
+write what the release added. Nothing needs to be dropped. **There is no such way back to v0.50.0 or older:** those
+releases would end jobs without enqueueing what follows them. Restore the backup you made before that upgrade. An older binary that runs `Migrate` accepts a
 recorded version it doesn't carry, since a later release's schema only adds to its own. On SQLite, a
 release that stored times in the clock's zone reads the UTC ones hours off, so let the queue drain before you
 go back to it, or restore the file from before the upgrade.
@@ -602,28 +611,27 @@ refused for day buckets.
 ### Metadata keys the runtime reads
 
 A job's metadata object is the producer's: `InsertOpts.Metadata`, a `FollowUp`'s, and an `InsertHook`'s
-keys, which a worker reads back as `Job.Metadata` and `GetJob` returns. Three keys are the runtime's:
+keys, which a worker reads back as `Job.Metadata` and `GetJob` returns. Four keys are the runtime's:
 
 | Key | Constant | Set by | Read by |
 |---|---|---|---|
 | `request_id` | `MetadataKeyRequestID` | the insert: `InsertOpts.RequestID`, else the inserting context's. No caller or hook can set it | the Runner, onto the worker's context and `Job.Logger` |
 | `traceparent` | `MetadataKeyTraceParent` | the host, usually through an `InsertHook` such as `flywheelotel.NewInsertHook` | the finalize, which copies it forward; a tracing middleware |
 | `tracestate` | `MetadataKeyTraceState` | the host, beside `traceparent` | as `traceparent` |
+| `flywheel_ended` | none: read it with `Job.Ended` | the end of a job, on each [continuation](guides/what-runs-next.md) it enqueues. An insert drops it from a caller's or a hook's metadata, so a copy of `Job.Metadata` carries none | `Job.Ended`, `JobDetail.Ended` |
 
 What a new job takes from the job that caused it:
 
 | New job | `request_id` | `traceparent` and `tracestate` |
 |---|---|---|
 | A worker's follow-up (`Result.FollowUps`) | the finishing job's | the finishing job's, unless the follow-up's metadata or the Runner's hook sets either key |
-| A barrier continuation a child's finalize fires | the finishing child's | the finishing child's, unless the Runner's hook sets either key |
-| A barrier continuation the lease sweep fires | the sweep's context's, usually none | none |
-| A continuation `CancelJob` or `CancelByParent` fires | the control's context's | none |
+| A continuation, whoever ends the job | that of the job it follows, which for a group is the parent | the same job's, unless the hook of the Runner or the Scheduler sets either key |
 | A periodic fire | the Scheduler's context's, usually none | none: it starts a new trace |
 | A retry, a snooze, a replay | its own: a job's metadata never changes | its own |
 
 The two trace keys travel together, and each is inherited only as a string of 1 to 512 bytes. They count
-toward `MaxMetadataBytes`, but never fail a finalize: a follow-up they would push past the limit is inserted
-without them. The finalize decodes them only when it inserts a row.
+toward `MaxMetadataBytes`, but never fail a finalize: a job they would push past the limit is inserted
+without them. `flywheel_ended` doesn't count toward it. The finalize decodes the metadata only when it inserts a row.
 
 <br>
 
@@ -726,8 +734,9 @@ reads outcome `started` is a cancel still waiting on a running attempt: the work
 
 **`GetJob(ctx, db, id)` / `GetJobWithOptions(ctx, db, id, GetJobOpts{MaxArgsBytes})`** — one job in full,
 the read behind a page that shows a single job: its `JobView`, plus its args as stored, its metadata, both
-unique keys, its timeout and lease, a declared barrier that has not fired (`BarrierView`), `CancelPending`,
-and `LatestRun`, the run of the attempt the job names. It returns what is stored, unredacted. Args are
+unique keys, its timeout and lease, what follows it and its children (`OnEnd`, `OnChildrenEnd`), what it follows
+(`SourceJobID`, and `Ended`, how that job ended), `CancelPending`, and `LatestRun`, the run of the attempt the job
+names. It returns what is stored, unredacted. Args are
 measured in SQL and selected in the same statement only within `MaxArgsBytes` (1 MiB at zero; a negative
 bound loads any size), so a larger payload never leaves the database: the detail reports its size
 (`ArgsBytes`) and `ArgsOmitted`. `CancelPending` is the cancel `LatestRun` shows above, read for you: the job
@@ -919,7 +928,7 @@ count of the level's children, then the children that fit the budget, at most th
 and each served by `jobs_parent_state`. A fan-out of any width costs what the bounds allow.
 
 **`Progress(ctx, db, parentJobID)`** — a batch's children counted by state; `ProgressMany` counts several batches
-in one read ([Batches and barriers](guides/batches-and-barriers.md)).
+in one read ([What runs next](guides/what-runs-next.md)).
 
 **`ChildOutputsWithOptions(ctx, db, parentJobID, ChildOutputsOpts{States, Before, Limit})`** —
 `ChildOutputs` for any states: each matching child with its latest recorded attempt's number and output,

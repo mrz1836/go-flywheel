@@ -20,18 +20,105 @@ you run, or a later one.
 
 ## From v0.50.0
 
-SQLite now runs several jobs at once, as PostgreSQL does. Most programs need no change. Find what you do in the table:
+**Stop every process of the old release before this upgrade,** also when you never used a barrier. Then migrate, and start
+the new one: [Barriers are now continuations](#barriers-are-now-continuations) says why. SQLite also runs several jobs at
+once now, as PostgreSQL does. Find what you do in the table:
 
 | You | Read |
 |---|---|
+| run anything on v0.50.0 or older | [Barriers are now continuations](#barriers-are-now-continuations): the order of the steps |
+| return a `Result.Barrier` | [Barriers are now continuations](#barriers-are-now-continuations): two changes that the compiler doesn't find |
 | run `flywheel serve`, on SQLite or on PostgreSQL | [`serve` runs four jobs at once](#serve-runs-four-jobs-at-once), and [A schedule in the file waits for its last run](#a-schedule-in-the-file-waits-for-its-last-run) |
 | run jobs on SQLite from Go | [Jobs on SQLite](#jobs-on-sqlite) |
 | give the runtime an executor or a `Driver` of your own | [An executor or a driver of your own](#an-executor-or-a-driver-of-your-own) |
 | alert on log lines | [Two log lines](#two-log-lines) |
 | import `flywheeltest` | [The test helpers](#the-test-helpers) |
 
-The schema stays as it is. During a deploy the old release can run beside the new one on the same database, on one SQLite
-file too, as long as the old one's DSN has `_txlock=immediate`, as `flywheel serve`'s has.
+### Barriers are now continuations
+
+A worker that split its work up returned a `Barrier` to run a job after the children. That job is now a
+[continuation](guides/what-runs-next.md), and any job can have some: when it succeeds, when it fails, or either way.
+
+#### Two changes the compiler doesn't find
+
+They are in the job that a barrier enqueued:
+
+- **`job.ParentJobID` is nil there.** A continuation isn't a child of the job it follows. Read `job.Ended()`.
+- **Nil `Args` now pass the parent's.** They used to arrive as `null`. For a worker that takes none, pass `struct{}{}`.
+
+Before:
+
+```go
+// In the parent's worker:
+return flywheel.Result{FollowUps: pages, Barrier: &flywheel.Barrier{Kind: "assemble_report"}}, nil
+
+// In assemble_report's:
+outputs, err := flywheel.ChildOutputs(ctx, db, *job.ParentJobID, flywheel.ListRunsParams{})
+```
+
+After:
+
+<!-- snippet:on-children-end -->
+```go
+return flywheel.Result{
+    FollowUps:     pages,
+    OnChildrenEnd: []flywheel.Continuation{{On: flywheel.EndAny, Kind: "assemble_report", Args: struct{}{}}},
+}, nil
+```
+
+<!-- snippet:ended -->
+```go
+ended, _ := job.Ended()
+outputs, err := flywheel.ChildOutputs(ctx, db, ended.JobID, flywheel.ListRunsParams{})
+```
+
+`EndAny` is what a barrier did: the job runs whatever became of the children. `EndSuccess` and `EndFailure` choose, and
+`ended.Children` counts the children by state.
+
+#### What else is gone or different
+
+| Gone | Instead |
+|---|---|
+| `Barrier`, `Result.Barrier` | `Continuation`, `Result.OnChildrenEnd` |
+| `ErrBarrierNoChildren` | `ErrNoChildren` |
+| `ErrBarrierTooWide`, `DriverOpts.BarrierMaxChildren` | nothing: a group may have any number of children. `DriverOpts.FollowUpLimit` still bounds one result |
+| `InsertSourceBarrier`, whose value was `barrier` | `InsertSourceContinuation`, whose value is `continuation`. A hook sees no parent, and the job it follows as `SpawnedBy` |
+| `JobDetail.Barrier`, `BarrierView`, and `barrier` in the operator API and in `flywheel jobs inspect --json` | `JobDetail.OnChildrenEnd`, and `on_children_end` |
+| The columns `barrier_kind` and `barrier_spec`, and the unique key `barrier:<parent id>` | `on_children_end` and `source_job_id` |
+
+- **`Progress`, `ListChildren`, `ChildOutputs`, `CancelByParent` and the other calls that take a parent leave the
+  continuation out.** To cancel or retry it, use its own id.
+- **It is enqueued once for each time the children end,** not once for each parent. Replay a failed child, and the
+  continuation runs again when that one has ended.
+- **It takes its request id and its trace from the job it follows,** also when a sweep or a control ends the last child.
+- **A deleted parent's continuation doesn't wait for `RestoreJob`.** It is enqueued when the children have ended.
+- **A finished parent's `updated_at` moves** when a child ends, if something follows the children.
+- **`DriverOpts.FollowUpChunkSize` stops at 3,276** on PostgreSQL and at 1,638 on SQLite, where it was 3,640 and 1,820.
+- **SQLite must be 3.35.5 or later.** It was 3.35.0, whose `DROP COLUMN` could corrupt a file. The drivers this module
+  uses bring a newer one.
+
+#### Upgrade in this order
+
+1. **Stop every process of the old release:** runners, schedulers, and whatever enqueues. Most of what it does still works
+   on the new schema, and that is the danger. It ends jobs without a look at what follows them, so those jobs never run,
+   and nothing reports it. Its `Migrate` also puts the two old columns back.
+2. **Back up the database.** There is no way back to the old release but this.
+3. **Migrate,** with `flywheel migrate`, `flywheel.Migrate`, or your own tool and `0004_continuations.sql`, then the
+   indexes. PostgreSQL reads `jobs` through a few times in one transaction, so allow for that on a large table. Two things
+   make it fail, and change nothing: a view of yours on `barrier_kind` or `barrier_spec`, and a deferred constraint on
+   `jobs`. Drop them first.
+4. **Start the new release.**
+
+**What was under way goes on.** A barrier that waits becomes an `OnChildrenEnd` with `EndAny`. A continuation the old
+release enqueued finds the job it follows in `job.Ended()`, whatever its state, so a worker written as above handles it
+too. Three things to know:
+
+- **Some barriers are enqueued by the migration itself.** Their children have all finished and nothing was left to enqueue
+  them: the parent was deleted, or two children ended without seeing each other. If you don't want that for a deleted
+  parent, purge it first.
+- **A continuation that was itself deleted stays a child.** The delete cleared the key it is recognized by. Restored and
+  retried, it has no `job.Ended()`.
+- **Of a parent that is gone, only the id is left** in `job.Ended()`.
 
 ### `serve` runs four jobs at once
 

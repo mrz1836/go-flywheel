@@ -118,7 +118,7 @@ each mode.
 
 Step 2 is required. The schema files give your tool the tables and
 columns; they do not create the indexes, because the install compares each one's definition with the
-catalog and can build it concurrently, which a migration file cannot. `IndexSet` declares eighteen
+catalog and can build it concurrently, which a migration file cannot. `IndexSet` declares nineteen
 indexes, and four of them are correctness-bearing: `jobs_unique_key`, `jobs_unique_active_key`, `job_runs_job_attempt`,
 and `idx_job_periodics_slug`. Without `jobs_unique_key` and `jobs_unique_active_key` the database accepts
 duplicate enqueues, and `ErrAlreadyEnqueued` is never returned. Use `flywheel.IndexSet(dialect)` when

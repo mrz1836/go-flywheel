@@ -74,7 +74,7 @@ To test the jobs of your own program, see [Testing your jobs](guides/testing.md)
 | [Deploys and job kinds](guides/deploys-and-kinds.md) | Shipping a new kind, describing kinds, and worker defaults. Read it before a deploy that adds a worker. |
 | [Leases and cancellation](guides/leases-and-cancellation.md) | Crash recovery, the heartbeat, the fence, and stopping a running job. Read it when jobs run for longer than a few seconds. |
 | [Run output, progress, and logs](guides/run-output-and-logs.md) | What each attempt records, its limits, and how secrets are masked. Read it before you build a run table of your own. |
-| [Batches and barriers](guides/batches-and-barriers.md) | Following and controlling a fan-out, its continuation, and fairness between batches. Read it when one job spawns many. |
+| [What runs next](guides/what-runs-next.md) | Running a job when another one ends or when all of its children have, controlling a batch, and fairness between batches. Read it when one job leads to others. |
 | [Periodic jobs](guides/periodic-jobs.md) | Declaring schedules, time zones and clock changes, pausing and triggering, overlap, and missed fires. Read it when work runs on a clock. |
 | [Executors and middleware](guides/executors-and-middleware.md) | Splitting work between two kinds of process, and running code around every attempt. Read it when one pool is not enough. |
 | [Testing your jobs](guides/testing.md) | Checking in a test that your code enqueued the right job, running a job through its worker, moving time to a retry or a schedule, and the database to test on. Read it when you write the first test of code that enqueues, or of a worker. |

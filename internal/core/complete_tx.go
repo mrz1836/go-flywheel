@@ -37,8 +37,8 @@ import (
 // It writes on tx what the Runner's finalize writes for a success, through the
 // same code: the job's state advance, under the same fence (the job must still
 // be running under this attempt's claim); result's FollowUps, with their kinds'
-// Defaults and the Runner's InsertHook, and its Barrier; the barrier check of
-// the job's parent; and the attempt's run row, with result's Output and
+// Defaults and the Runner's InsertHook, and its OnChildrenEnd; what follows the end of
+// the job, and of the group it is in; and the attempt's run row, with result's Output and
 // CostMicros, and its finish entry. They run in a savepoint, so a failure
 // undoes only them and leaves tx usable. None of it is visible to anyone else
 // until tx commits, and a rollback undoes it with the worker's own writes.
@@ -79,7 +79,7 @@ import (
 // waits for the commit, and one that waits past its deadline logs a failed
 // renewal and retries; that is why CompleteTx comes last. On PostgreSQL the renewals
 // of two others can wait for the commit as well: those of the live children the job
-// already has, when result declares a Barrier, since tx then holds their rows, and
+// already has, when result has an OnChildrenEnd, since tx then holds their rows, and
 // that of the job's parent while the parent runs. On SQLite every other
 // write to the file waits for the commit too: the claims, and the renewals and
 // finalizes of the other jobs. Begin tx there with the Runner's own executor (a
@@ -93,8 +93,8 @@ import (
 // insert in it is. On SQLite, or with a clock attached to ctx, it is the
 // process's reading.
 //
-// A result it cannot store (ErrFollowUpLimit, ErrBarrierTooWide,
-// ErrBarrierNoChildren, an output that cannot be encoded) is an ordinary error
+// A result it cannot store (ErrFollowUpLimit, ErrNoChildren, a Continuation that is
+// refused, an output that cannot be encoded) is an ordinary error
 // too, returned to the worker, which may call again with another result. Returned
 // from Work it is classified as any error is; only the Runner's own finalize
 // discards the job for it. So is a busy SQLite database, which only the Runner's
@@ -192,9 +192,9 @@ func (c *txCompletion) complete(ctx context.Context, tx Executor, result Result)
 
 // write runs a success finalize's statements on tx, in a savepoint, and returns
 // the finish the rows hold. Its context carries what the Runner's own finalize
-// context does, for the follow-ups and the barrier continuation: the Runner's
+// context does, for the follow-ups and the continuations: the Runner's
 // Registry, for their kinds' Defaults; its Client, whose InsertHook stamps
-// them; and its hub, whose wakes wait for the commit (completionTx).
+// them; its hub, whose wakes wait for the commit (completionTx); and its Logger.
 //
 // On PostgreSQL the state advance stamps the statement's time, and the run row
 // is given the instant the advance stored, so the job and the run agree. On SQLite
@@ -207,7 +207,7 @@ func (c *txCompletion) complete(ctx context.Context, tx Executor, result Result)
 func (c *txCompletion) write(ctx context.Context, tx Executor, result Result, finishedAt time.Time) (time.Time, error) {
 	r := c.runner
 	opts := driverOptsOf(r.cfg.Driver)
-	ctx = withDefaultWakeups(withInsertClient(withKindRegistry(ctx, r.cfg.Registry), r.cfg.Client), r.cfg.Wakeups)
+	ctx = r.stepContext(ctx)
 	plan := planFinalize(c.raw, result, nil, finishedAt)
 	clk := clockAt(ctx, tx, finishedAt)
 	clk.statement = true
@@ -216,19 +216,19 @@ func (c *txCompletion) write(ctx context.Context, tx Executor, result Result, fi
 	finishedOn := finishedAt
 	err := inTx(ctx, completionTx{Executor: tx, completion: c}, func(ex Executor) error {
 		var out FinalizeOutcome
-		advanced, stamped, err := advanceAttempt(ctx, ex, opts, c.raw, plan, result, clk, &out)
+		adv, err := advanceAttempt(ctx, ex, c.raw, plan, result, clk, &out)
 		if err != nil {
 			return err
 		}
-		if !advanced {
+		if !adv.held {
 			return ErrClaimLost
 		}
 		runClock := clk
-		if stamped != nil {
-			finishedOn = *stamped
-			runClock = dbClock{at: *stamped, postgres: true}
+		if adv.finished != nil {
+			finishedOn = *adv.finished
+			runClock = dbClock{at: *adv.finished, postgres: true}
 		}
-		_, err = recordAttempt(ctx, ex, opts, c.raw, c.runID, plan, result, nil, runClock, durationMs, false)
+		_, err = recordAttempt(ctx, ex, opts, c.raw, c.runID, plan, adv, result, nil, runClock, durationMs)
 		return err
 	})
 	return finishedOn, err
@@ -306,8 +306,8 @@ func (t completionTx) AfterCommit(fn func()) {
 
 // driverOptsOf returns the options of d when it is, or unwraps to, a built-in
 // driver (builtinDriver), and the defaults for any other: the
-// follow-up limit and chunk size, the barrier's ceiling, and the output cap
-// CompleteTx applies as the driver's finalize would.
+// follow-up limit and chunk size and the output cap CompleteTx applies as the driver's
+// finalize would.
 func driverOptsOf(d Driver) DriverOpts {
 	switch drv := builtinDriver(d).(type) {
 	case *postgresDriver:

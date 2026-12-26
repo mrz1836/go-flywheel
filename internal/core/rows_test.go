@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -60,10 +61,10 @@ func queryStringList(t testing.TB, ex Executor, query string, args ...any) []str
 
 // allJobColumns are every column of jobs a jobRow holds, in the order
 // jobRowDest scans them: the columns an insert writes (insertJobColumns), then
-// the five a claim, a finalize and a barrier write. The runtime itself never
+// the four a claim and a finalize write. The runtime itself never
 // reads a whole job, so this is the one column list the tests keep of their
 // own.
-const allJobColumns = insertJobColumns + `, leased_until, lease_token, finalized_at, barrier_kind, barrier_spec`
+const allJobColumns = insertJobColumns + `, leased_until, lease_token, finalized_at, on_children_end`
 
 // jobRowDest returns where a row selected as allJobColumns scans to: r's
 // fields, in the list's order. An id scans into a string, so a uuid id reads as
@@ -73,13 +74,13 @@ func jobRowDest(r *jobRow) []any {
 		&r.ID, &r.CreatedAt, &r.UpdatedAt, (*[]byte)(&r.Metadata), &r.Kind, &r.Queue, (*[]byte)(&r.Args),
 		&r.Priority, &r.State, &r.Attempt, &r.MaxAttempts, &r.TimeoutMs, &r.ScheduledAt,
 		&r.UniqueKey, &r.UniqueActiveKey, &r.ParentJobID, &r.ExecutorClass, (*[]byte)(&r.Tags),
-		&r.LeasedUntil, &r.LeaseToken, &r.FinalizedAt, &r.BarrierKind, (*[]byte)(&r.BarrierSpec),
+		(*[]byte)(&r.OnEnd), &r.SourceJobID, &r.LeasedUntil, &r.LeaseToken, &r.FinalizedAt, (*[]byte)(&r.OnChildrenEnd),
 	}
 }
 
 // jobRowArgs lists r's fields in allJobColumns' order.
 func jobRowArgs(r *jobRow) []any {
-	return append(insertArgs(r), r.LeasedUntil, r.LeaseToken, r.FinalizedAt, r.BarrierKind, r.BarrierSpec)
+	return append(insertArgs(r), r.LeasedUntil, r.LeaseToken, r.FinalizedAt, r.OnChildrenEnd)
 }
 
 // findJob reads job id unless it is soft-deleted. A missing job is
@@ -174,7 +175,7 @@ func createJob(ctx context.Context, ex Executor, row *jobRow) error {
 	if row.ScheduledAt.IsZero() {
 		row.ScheduledAt = now
 	}
-	_, err := withSQLiteTimes(ex).Exec(ctx, `INSERT INTO jobs (`+allJobColumns+`) VALUES (`+placeholderList(23)+`)`,
+	_, err := withSQLiteTimes(ex).Exec(ctx, `INSERT INTO jobs (`+allJobColumns+`) VALUES (`+placeholderList(24)+`)`,
 		jobRowArgs(row)...)
 	return err
 }
@@ -185,6 +186,19 @@ func insertJob(t testing.TB, ex Executor, row jobRow) jobRow {
 	t.Helper()
 	require.NoError(t, createJob(context.Background(), ex, &row), "insert job")
 	return row
+}
+
+// hostMetadata returns row's metadata without what the runtime stores of the job it
+// follows, which must be there: what a test of a hook or of a trace context compares.
+func hostMetadata(t testing.TB, row jobRow) string {
+	t.Helper()
+	var keys map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(row.Metadata, &keys))
+	require.Contains(t, keys, metadataKeyEnded)
+	delete(keys, metadataKeyEnded)
+	out, err := json.Marshal(keys)
+	require.NoError(t, err)
+	return string(out)
 }
 
 // softDeleteJob soft-deletes a job, as a host retiring it would.

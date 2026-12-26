@@ -165,7 +165,7 @@ whether to wire a hub, whether to turn its notifications on, and whether to list
 - **Wire one hub through the process.** A `NewWakeups()` hub handed to the Clients that enqueue
   (`ClientOpts.Wakeups`) and to the Node (`NodeConfig.Wakeups`, which fills its runners and its Scheduler) lets
   an idle runner claim a job as soon as the commit that made it runnable returns, rather than at its next
-  `PollInterval`: an insert, a finalize's follow-ups and barrier continuation, the jobs a sweep returns to
+  `PollInterval`: an insert, a finalize's follow-ups and continuations, the jobs a sweep returns to
   available, a retry, a replay, a resume, a queue resume, and a periodic fire. A control takes the hub from its
   context (`WithWakeups`). It adds no statement, except that a control called with a hub reads back the queue
   of each job it changed (`RETURNING queue`), and it works the same on SQLite. A job due later wakes nothing:
@@ -318,8 +318,8 @@ fails at depth: it binds one parameter per row, and PostgreSQL rejects a stateme
   batch.** A larger `BatchSize`, `SweepBatchSize` or `RetentionBatchSize` reads as 5,000, which keeps every
   statement under both databases' bind limits. A retention pass capped by `RetentionMaxBatches` therefore
   deletes at most 5,000 jobs for each batch it is allowed.
-- **`DriverOpts.FollowUpChunkSize` defaults to 500** and stops at what one insert can bind: 3,640 children
-  on PostgreSQL, 1,820 on SQLite. A larger value reads as that maximum.
+- **`DriverOpts.FollowUpChunkSize` defaults to 500** and stops at what one insert can bind: 3,276 children
+  on PostgreSQL, 1,638 on SQLite. A larger value reads as that maximum.
 
 <br>
 
@@ -485,4 +485,4 @@ claim with 166,667 ready rows in a table of a million (≈3,600× the shipped 0.
 each parent's *n*-th child into the same priority band lets the untouched `(priority, scheduled_at)`
 claim interleave parents at no extra cost: the longest single-parent run dropped from 10,000 to 13, and each
 parent held at least 43.8 % of every window instead of 0 %. See
-[Fairness across parents](guides/batches-and-barriers.md#fairness-across-parents) for the how-to.
+[Fairness across parents](guides/what-runs-next.md#fairness-across-parents) for the how-to.

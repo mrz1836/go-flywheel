@@ -118,7 +118,7 @@ func (o ReplayOpts) replayStates() []JobState {
 // progress returned alongside the wrapped context error, with the committed batches
 // kept.
 //
-// Each batch locks the children it is about to replay, in id order (FOR UPDATE on
+// Each batch locks the children it is about to replay, in id order (FOR NO KEY UPDATE on
 // PostgreSQL), and writes one AuditReplayed entry per child it returned to
 // available, in its own transaction: attributed to the context's actor
 // (WithActor; the system when there is none), with via "parent" and the parent's
@@ -491,7 +491,7 @@ func replayBatch(
 		// A Delay defers the cohort, and polling finds it when it is due; a
 		// Stagger's first jobs are due at once, so it wakes.
 		wakes := wakeupsFrom(ctx) != nil && opts.Delay <= 0
-		replayed, queues, e := updateJobsReturningIDs(ctx, ex, upd, func(a *sqlArgs) string {
+		replayed, e := updateJobs(ctx, ex, upd, func(a *sqlArgs) string {
 			guard := "id IN " + a.bindList(live) + " AND state IN " + a.bindList(stateStrs) + " AND NOT " + activeKeyHeld("jobs")
 			if namesCancelled(stateStrs) {
 				guard += " AND NOT " + cancelledAttemptStillRuns("jobs")
@@ -503,13 +503,13 @@ func replayBatch(
 		}
 		b.changed = int64(len(replayed))
 		if wakes {
-			noteRunnable(ctx, ex, distinctQueues(queues)...)
+			noteRunnable(ctx, ex, queuesOf(replayed)...)
 		}
 		moves := make([]transition, len(replayed))
-		for i, id := range replayed {
-			moves[i] = transition{JobID: id, From: states[id], To: StateAvailable}
+		for i, r := range replayed {
+			moves[i] = transition{JobID: r.ID, From: states[r.ID], To: StateAvailable, HasNext: r.HasNext}
 		}
-		if _, err := afterTransitions(ctx, ex, moves); err != nil {
+		if err := afterTransitions(ctx, ex, moves); err != nil {
 			return err
 		}
 		return recordAudit(ctx, ex, actor, clockOf(ctx, ex), replayChanges(replayed, states, opts, audit))
@@ -546,20 +546,20 @@ func readReplayBatch(
 		" AS held FROM ("+inner+") AS batch ORDER BY batch.id", a.vals...)
 }
 
-// replayChanges is one AuditReplayed change per replayed id: the state it
+// replayChanges is one AuditReplayed change per replayed job: the state it
 // changed from, the retry options the replay used (allow_running false, since a
 // replay ignores it), and what bounded the cohort.
-func replayChanges(ids []string, states map[string]JobState, opts ReplayOpts, audit auditScope) []auditChange {
+func replayChanges(jobs []changedJob, states map[string]JobState, opts ReplayOpts, audit auditScope) []auditChange {
 	retry := opts.RetryOpts
 	retry.AllowRunning = false
-	changes := make([]auditChange, len(ids))
-	for i, id := range ids {
-		details := retryDetails(states[id], retry)
+	changes := make([]auditChange, len(jobs))
+	for i, j := range jobs {
+		details := retryDetails(states[j.ID], retry)
 		details["via"] = audit.via
 		if audit.parentJobID != "" {
 			details["parent_job_id"] = audit.parentJobID
 		}
-		changes[i] = auditChange{target: AuditTargetJob, targetID: id, action: AuditReplayed, details: details}
+		changes[i] = auditChange{target: AuditTargetJob, targetID: j.ID, action: AuditReplayed, details: details}
 	}
 	return changes
 }

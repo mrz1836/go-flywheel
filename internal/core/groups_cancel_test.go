@@ -21,46 +21,32 @@ func pendingChildIDs(t testing.TB, db Executor, parentID string, state JobState)
 	return ids
 }
 
-// assertBarrierContinuations checks how many continuations of kind "finalize"
-// the parent's barrier enqueued. One means it fired exactly once: the
-// continuation is keyed on the parent, joins the parent's generation, waits to
-// run, and the parent's barrier is cleared. Zero means it is still armed.
-func assertBarrierContinuations(t testing.TB, db Executor, parentID string, want int64) {
+// assertContinuations checks how many continuations of kind "finalize" the end of the
+// parent's group enqueued: one for a group that has ended (assertGroupEnded), and none
+// for one that is still open (assertGroupOpen).
+func assertContinuations(t testing.TB, db Executor, parentID string, want int64) {
 	t.Helper()
 	require.EqualValues(t, want, countJobsOfKind(t, db, "finalize"), "continuations enqueued")
-
-	ctx := context.Background()
-	parent, err := findJob(ctx, db, parentID)
-	require.NoError(t, err)
 	if want == 0 {
-		assert.NotNil(t, parent.BarrierKind, "a barrier that has not fired stays armed")
+		assertGroupOpen(t, db, parentID)
 		return
 	}
-	assert.Nil(t, parent.BarrierKind, "the barrier is cleared once it fires")
-
-	var cont jobRow
-	require.NoError(t, db.QueryRow(ctx, `SELECT `+allJobColumns+` FROM jobs WHERE kind = $1 AND deleted_at IS NULL
-		ORDER BY id LIMIT 1`, "finalize").Scan(jobRowDest(&cont)...))
-	require.NotNil(t, cont.UniqueKey)
-	assert.Equal(t, "barrier:"+parentID, *cont.UniqueKey)
-	require.NotNil(t, cont.ParentJobID)
-	assert.Equal(t, parentID, *cont.ParentJobID)
-	assert.Equal(t, string(StateAvailable), cont.State, "the continuation waits to run")
+	assertGroupEnded(t, db, parentID)
 }
 
-// cancelBarrierCase is one way a cancel can make children terminal outside a
+// cancelGroupCase is one way a cancel can make children terminal outside a
 // finalize, and how many continuations it must leave behind.
-type cancelBarrierCase struct {
+type cancelGroupCase struct {
 	name     string
 	children int
 	act      func(t *testing.T, ctx context.Context, d Driver, db Executor, parentID string)
 	want     int64
 }
 
-// cancelBarrierCases are the cancel paths that end a generation, and one that
+// cancelGroupCases are the cancel paths that end a group, and one that
 // does not.
-func cancelBarrierCases() []cancelBarrierCase {
-	return []cancelBarrierCase{
+func cancelGroupCases() []cancelGroupCase {
+	return []cancelGroupCase{
 		{
 			name:     "CancelByParent with no child running",
 			children: 3,
@@ -108,7 +94,7 @@ func cancelBarrierCases() []cancelBarrierCase {
 				require.NoError(t, d.InsertRunStub(ctx, runID, running, time.Now(), "local", "exec"))
 
 				require.NoError(t, CancelJob(ctx, db, running.ID))
-				assertBarrierContinuations(t, db, parentID, 1)
+				assertContinuations(t, db, parentID, 1)
 
 				// The cancelled attempt finishes afterwards. Its finalize is
 				// superseded, so it enqueues nothing more.
@@ -132,29 +118,28 @@ func cancelBarrierCases() []cancelBarrierCase {
 	}
 }
 
-// cancelBarrierSuite runs every cancel case on a fresh database from open.
-func cancelBarrierSuite(t *testing.T, open dbOpener) {
+// cancelGroupSuite runs every cancel case on a fresh database from open.
+func cancelGroupSuite(t *testing.T, open dbOpener) {
 	t.Helper()
-	for _, tc := range cancelBarrierCases() {
+	for _, tc := range cancelGroupCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			db := open(t)
 			d := driverForTest(t, db)
 			ctx := context.Background()
-			parentID := declareBarrierParent(t, d, db, ctx, "child", "finalize", tc.children)
+			parentID := declareGroup(t, d, db, ctx, "child", "finalize", tc.children)
 
 			tc.act(t, ctx, d, db, parentID)
-			assertBarrierContinuations(t, db, parentID, tc.want)
+			assertContinuations(t, db, parentID, tc.want)
 		})
 	}
 }
 
-// TestCancellingTheLastPendingChildFiresItsParentsBarrier proves a barrier runs
-// its continuation when a cancel, not a finalize, makes the last pending child
-// terminal: CancelByParent, including a batch that fills exactly, and CancelJob,
-// including on a running child. A cancel that leaves a child pending fires
-// nothing.
-func TestCancellingTheLastPendingChildFiresItsParentsBarrier(t *testing.T) {
+// TestCancellingTheLastPendingChildEndsTheGroup proves that a group ends when a cancel,
+// not a finalize, ends its last pending child: CancelByParent, including a batch that
+// fills exactly, and CancelJob, including on a running child. A cancel that leaves a
+// child pending ends nothing.
+func TestCancellingTheLastPendingChildEndsTheGroup(t *testing.T) {
 	t.Parallel()
-	cancelBarrierSuite(t, sqliteOpener)
+	cancelGroupSuite(t, sqliteOpener)
 }

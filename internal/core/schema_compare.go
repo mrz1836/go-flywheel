@@ -250,7 +250,7 @@ ORDER BY m.name, p.cid`
 //
 //nolint:gochecknoglobals // a fixed lookup table
 var idColumns = map[string]bool{
-	"jobs.id": true, "jobs.parent_job_id": true, "jobs.lease_token": true,
+	"jobs.id": true, "jobs.parent_job_id": true, "jobs.source_job_id": true, "jobs.lease_token": true,
 	"job_runs.id": true, "job_runs.job_id": true,
 	"job_periodics.id": true, "job_audit.id": true, "job_nodes.id": true, "limiter_holds.token": true,
 	"job_run_finishes.run_id": true, "job_run_logs.run_id": true, "job_run_logs.job_id": true,
@@ -271,7 +271,7 @@ var joinedIDs = []string{"jobs.id", "job_runs.job_id", "job_runs.id", "job_run_f
 //
 //nolint:gochecknoglobals // a fixed lookup table
 var jobRunIDs = map[string]bool{
-	"jobs.id": true, "jobs.parent_job_id": true, "job_runs.id": true, "job_runs.job_id": true,
+	"jobs.id": true, "jobs.parent_job_id": true, "jobs.source_job_id": true, "job_runs.id": true, "job_runs.job_id": true,
 	"job_run_finishes.run_id": true, "job_run_logs.run_id": true, "job_run_logs.job_id": true,
 	"job_stats_hourly.slowest_run_id":      true,
 	"job_error_groups_hourly.first_run_id": true, "job_error_groups_hourly.last_run_id": true,

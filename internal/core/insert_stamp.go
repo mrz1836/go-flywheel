@@ -34,11 +34,10 @@ const (
 	// InsertHook can set it.
 	MetadataKeyRequestID = constants.FieldRequestID
 	// MetadataKeyTraceParent holds a W3C traceparent: the trace the job's
-	// attempts belong to. The follow-ups and barrier continuation a job's
-	// finalize inserts inherit it, with MetadataKeyTraceState, unless their own
-	// metadata or the Runner's InsertHook sets either key. A periodic fire and
-	// a continuation the lease sweep or a control fires inherit nothing, and a
-	// retried job keeps the metadata it was inserted with.
+	// attempts belong to. The follow-ups a job's finalize inserts inherit it, and so do
+	// the continuations that follow the job, with MetadataKeyTraceState, unless their
+	// own metadata or an InsertHook sets either key. A periodic fire inherits nothing,
+	// and a retried job keeps the metadata it was inserted with.
 	MetadataKeyTraceParent = "traceparent"
 	// MetadataKeyTraceState holds the W3C tracestate that goes with
 	// MetadataKeyTraceParent. It is inherited only beside a traceparent.
@@ -64,10 +63,9 @@ const (
 	// InsertSourceFollowUp is one of a worker's Result.FollowUps, inserted by
 	// its finalize.
 	InsertSourceFollowUp InsertSource = "follow_up"
-	// InsertSourceBarrier is a barrier's continuation, fired by the finalize or
-	// the lease sweep that made the generation's last pending child terminal, or
-	// by the declaring finalize when it left no child pending.
-	InsertSourceBarrier InsertSource = "barrier"
+	// InsertSourceContinuation is a Continuation, inserted by whatever ended the job it
+	// follows: a finalize, the lease sweep, or a cancel.
+	InsertSourceContinuation InsertSource = "continuation"
 )
 
 // InsertInfo describes the job an InsertHook is called for.
@@ -79,12 +77,11 @@ type InsertInfo struct {
 	// Source is the insert path.
 	Source InsertSource
 	// SpawnedBy is the job that caused the insert: the finishing job, for a
-	// follow-up; for a barrier continuation, the child whose finalize fired it,
-	// or the last child whose discard by the lease sweep fired it, or the
-	// declaring job itself, when its children collided with existing unique keys
-	// and none was left to wait for. It is empty for any other source.
+	// follow-up, and the job it follows, for a continuation: the parent, when it follows
+	// the end of a parent's children. It is empty for any other source.
 	SpawnedBy string
-	// ParentJobID is the parent the new job records; empty when it has none.
+	// ParentJobID is the parent the new job records; empty when it has none, as a
+	// continuation never does.
 	ParentJobID string
 	// PeriodicSlug is the schedule a periodic fire is for; empty otherwise.
 	PeriodicSlug string
@@ -93,32 +90,32 @@ type InsertInfo struct {
 // InsertHook stamps a job's metadata as the job is inserted, so a host records
 // who or what enqueued every job in one place: the hook's keys are merged into
 // the job's metadata over the caller's (InsertOpts.Metadata, FollowUp.Metadata),
-// under the request id, which neither can replace. A follow-up's or barrier
+// under the request id, which neither can replace. A follow-up's or a
 // continuation's inherited trace context sits beneath both: a hook that sets
 // MetadataKeyTraceParent or MetadataKeyTraceState replaces it.
 //
 // It is called once per row, before the row is built, on every insert through
 // the Client whose ClientOpts carries it; through RunnerConfig.Client, on the
-// follow-ups and barrier continuations that Runner's finalizes insert; and
-// through SchedulerConfig.Client, on periodic fires and the barrier
-// continuations the lease sweep fires. A continuation fired by a control
-// (CancelJob, CancelByParent) runs no hook, even one a worker calls inside
-// Work: the Runner's Client rides only on the context it finalizes on, never on
+// follow-ups and continuations that Runner's finalizes insert; and through
+// SchedulerConfig.Client, on periodic fires and the continuations the lease sweep
+// inserts. A continuation inserted by a cancel runs no hook, even one a worker calls
+// inside Work: the Runner's Client rides only on the context it finalizes on, never on
 // a worker's.
 //
 // It returns no error, so it cannot refuse an insert, but its result counts
 // toward MaxMetadataBytes: a result that pushes the merged metadata past the
-// limit, or that JSON cannot encode, fails the insert, and inside a finalize or
-// a sweep batch it fails that whole transaction. It may run inside the
+// limit, or that JSON cannot encode, fails the insert, and for a follow-up the whole
+// finalize. A continuation is inserted without it instead, with a warning, since the
+// end of the job it follows must stand. The hook may run inside the
 // transaction of a finalize or a sweep batch, so it must not block, and it may
 // be called from several finalizes at once. It may read ctx: the caller's on a
 // Client insert, and in a finalize the context the Runner finalizes on, which
 // carries the finishing job's request id.
 type InsertHook func(ctx context.Context, in InsertInfo) map[string]any
 
-// stamp is what an insert writes beside a job's args: its tags and its
-// metadata, both validated.
-type stamp struct{ tags, metadata jsonText }
+// stamp is what an insert writes beside a job's args: its tags, its metadata, and what
+// follows its end, all validated. onEnd is nil for nothing.
+type stamp struct{ tags, metadata, onEnd jsonText }
 
 // stampRow validates tags, calls hook once (when there is one) with in, and
 // merges the job's metadata over requestID and the trace context it inherits,
@@ -126,9 +123,8 @@ type stamp struct{ tags, metadata jsonText }
 // field.
 //
 // Every insert path builds its row's tags and metadata here, so they cannot
-// drift on a limit or on the order the metadata merges in. Only a finalize's
-// follow-ups and barrier continuation pass an inherited trace context; every
-// other path passes the zero one.
+// drift on a limit or on the order the metadata merges in. Only follow-ups and
+// continuations pass an inherited trace context; every other path passes the zero one.
 func stampRow(
 	ctx context.Context, hook InsertHook, in InsertInfo, tags []string, meta map[string]any, requestID string,
 	inherited traceContext,
@@ -210,10 +206,11 @@ func metadataValue(metadata []byte, key string) (any, bool) {
 	return v, true
 }
 
-// apply writes the stamp's tags and metadata onto row.
+// apply writes the stamp's tags, metadata and continuations onto row.
 func (st stamp) apply(row *jobRow) {
 	row.Tags = st.tags
 	row.Metadata = st.metadata
+	row.OnEnd = st.onEnd
 }
 
 // tagsJSON returns tags as the JSON array jobs.tags stores: in order, the first
@@ -258,7 +255,8 @@ func tagsJSON(tags []string) (jsonText, error) {
 // metadataJSON merges a job's metadata object: the inherited trace context,
 // then the caller's keys over it, then the hook's over those, then the request
 // id over all, so none can replace it (with no request id, the object has no
-// request_id key at all). The trace context's two keys travel together: when
+// request_id key at all). The key a continuation's EndedJob is stored under is dropped
+// from both, since it would make a job that follows nothing look like one that does. The trace context's two keys travel together: when
 // the caller or the hook sets either one, neither is inherited. With nothing to
 // merge it returns exactly what an insert wrote before metadata could be
 // passed: the request id alone, or {}.
@@ -272,12 +270,12 @@ func metadataJSON(requestID string, inherited traceContext, caller, hooked map[s
 	}
 	merged := make(map[string]any, len(caller)+len(hooked)+3)
 	for k, v := range caller {
-		if k != MetadataKeyRequestID {
+		if k != MetadataKeyRequestID && k != metadataKeyEnded {
 			merged[k] = v
 		}
 	}
 	for k, v := range hooked {
-		if k != MetadataKeyRequestID {
+		if k != MetadataKeyRequestID && k != metadataKeyEnded {
 			merged[k] = v
 		}
 	}
@@ -327,9 +325,9 @@ type insertOrigin struct {
 // Scheduler sweeps on.
 type insertClientKey struct{}
 
-// withInsertClient returns ctx carrying c, so the follow-ups and barrier
-// continuations the finalize or sweep it reaches inserts are stamped by c's
-// hook. A nil c returns ctx unchanged.
+// withInsertClient returns ctx carrying c, so the follow-ups and continuations the
+// finalize or sweep it reaches inserts are stamped by c's hook. A nil c returns ctx
+// unchanged.
 func withInsertClient(ctx context.Context, c *Client) context.Context {
 	if c == nil {
 		return ctx

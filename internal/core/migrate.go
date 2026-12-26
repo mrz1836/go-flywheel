@@ -138,7 +138,7 @@ type MigrateOpts struct {
 	// EXCLUSIVE lock an ADD COLUMN takes on job_runs is released the moment
 	// job_runs is done, not held while the rest of the schema is migrated. A
 	// Migrate that fails part-way therefore leaves the steps before the failure
-	// applied; every step is additive and idempotent, so the retry completes it.
+	// applied; every step can run again, so the retry completes it.
 	LockTimeout time.Duration
 
 	// ExtraIndexes are indexes the host chooses to install beside IndexSet's,
@@ -186,6 +186,11 @@ type MigrateOpts struct {
 // default is a catalog change only), and binaries still running the older
 // release keep working against the result. Migrate, then deploy.
 //
+// Version 4 of the schema is the exception: it converts jobs.barrier_kind and
+// jobs.barrier_spec, which v0.50.0 and older releases read and write, and drops them.
+// Stop every process of such a release before Migrate crosses it, and don't start one
+// again. docs/UPGRADING.md has the steps.
+//
 // # Concurrent callers
 //
 // On PostgreSQL, handed an executor that can lend it a connection (a
@@ -206,8 +211,8 @@ type MigrateOpts struct {
 //
 // ctx reaches every statement, and the wait for the migration lock. When it
 // ends, Migrate gives up with an error that wraps ctx's, and leaves the steps it
-// committed: each is additive and idempotent, so the next Migrate with the same
-// options carries on from there.
+// committed: each can run again, so the next Migrate with the same options carries
+// on from there.
 //
 // On PostgreSQL the statement in flight is cancelled too, with one exception: a
 // concurrent build of a correctness index (IndexCorrectness) that has started

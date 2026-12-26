@@ -24,8 +24,9 @@ func TestReadsOfChildrenUseTheParentIndexPostgres(t *testing.T) {
 				db := schema.open(t)
 				mustExec(t, db, `ALTER TABLE jobs SET (autovacuum_enabled = false)`)
 				reads := readsOfChildren(t, db, when, `ANALYZE jobs`)
-				require.Len(t, reads, 3, "the parent's probe, its lock on the children it found, and the child's probe")
-				require.Contains(t, reads[1].query, "FOR UPDATE")
+				require.Len(t, reads, 4,
+					"the parent's probe, its lock on the children it found, its probe as it ends, and the child's probe")
+				require.Contains(t, reads[1].query, lockToUpdate)
 				if when == statsFilled {
 					// Then only the probe is sure of its index. The lock, which the probe
 					// keeps from a parent without a live child, may scan the table.

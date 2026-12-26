@@ -270,9 +270,10 @@ func seedReadsFixture(t testing.TB, db Executor, now time.Time) readsFixture {
 	// The parent carries every column a detail reads.
 	p := f.jobs["P"]
 	p.MaxAttempts, p.ExecutorClass, p.UpdatedAt = 3, "gpu", f.at(-1)
-	uniqueKey, activeKey, timeout, barrier := "uk-P", "uak-P", 60000, "reads.fold"
-	p.UniqueKey, p.UniqueActiveKey, p.TimeoutMs, p.BarrierKind = &uniqueKey, &activeKey, &timeout, &barrier
-	p.BarrierSpec = jsonText(`{"args": {"fold": true}, "queue": "reads-main", "priority": 7, "executor_class": "gpu"}`)
+	uniqueKey, activeKey, timeout := "uk-P", "uak-P", 60000
+	p.UniqueKey, p.UniqueActiveKey, p.TimeoutMs = &uniqueKey, &activeKey, &timeout
+	p.OnEnd = jsonText(`{"own": [{"on": "failure", "kind": "reads.undo"}]}`)
+	p.OnChildrenEnd = jsonText(`{"next": [{"on": "any", "args": {"fold": true}, "kind": "reads.fold", "queue": "reads-main", "priority": 7, "executor_class": "gpu"}]}`)
 	f.jobs["P"] = p
 	for _, j := range readsFixtureJobs {
 		seedJob(t, db, f.jobs[j.key])
@@ -623,9 +624,10 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 		assert.Equal(t, "uak-P", detail.UniqueActiveKey)
 		assert.Equal(t, new(60000), detail.TimeoutMs)
 		assert.Equal(t, &leased, timePtrUTC(detail.LeasedUntil))
-		assert.Equal(t, &BarrierView{
-			Kind: "reads.fold", Queue: "reads-main", ExecutorClass: "gpu", Priority: 7, Args: json.RawMessage(`{"fold": true}`),
-		}, detail.Barrier)
+		assert.Equal(t, []ContinuationView{{On: EndFailure, Kind: "reads.undo"}}, detail.OnEnd)
+		assert.Equal(t, []ContinuationView{{
+			On: EndAny, Kind: "reads.fold", Queue: "reads-main", ExecutorClass: "gpu", Priority: 7, Args: json.RawMessage(`{"fold": true}`),
+		}}, detail.OnChildrenEnd)
 		assert.False(t, detail.CancelPending)
 		assert.Equal(t, f.runView("P1"), runViewUTC(*detail.LatestRun), "GetJob's run")
 
@@ -633,7 +635,8 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 		require.NotNil(t, detail.LatestRun)
 		assert.Equal(t, f.runView("C2r2"), runViewUTC(*detail.LatestRun), "every column of a run")
-		assert.Nil(t, detail.Barrier)
+		assert.Empty(t, detail.OnEnd)
+		assert.Empty(t, detail.OnChildrenEnd)
 		assert.Nil(t, detail.LeasedUntil)
 		assert.Equal(t, json.RawMessage(`{}`), detail.Args)
 		detail, err = GetJobWithOptions(ctx, db, f.id("P"), GetJobOpts{MaxArgsBytes: 19})
@@ -919,7 +922,8 @@ func jobReadsSQLSuite(t *testing.T, open dbOpener) {
 		assert.False(t, runs[0].OutputTruncated)
 		detail, err := GetJob(ctx, db, f.id("C4"))
 		require.NoError(t, err)
-		assert.Nil(t, detail.Barrier, "a NULL barrier")
+		assert.Empty(t, detail.OnEnd, "a NULL list")
+		assert.Empty(t, detail.OnChildrenEnd, "a NULL list")
 		assert.Equal(t, json.RawMessage(`{"n": 4}`), detail.Args)
 		assert.Equal(t, json.RawMessage(`{"step": 4}`), detail.Metadata)
 	})

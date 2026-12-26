@@ -16,7 +16,7 @@ func TestInsertHookStampsEveryInsertPathPostgres(t *testing.T) {
 	})
 	runHookCases(t, postgresOpener, []hookPathCase{
 		{"follow_up", hookFollowUpCase},
-		{"finalize_barrier", hookFinalizeBarrierCase},
-		{"sweep_barrier", hookSweepBarrierCase},
+		{"finalize_continuation", hookFinalizeContinuationCase},
+		{"sweep_continuation", hookSweepContinuationCase},
 	})
 }

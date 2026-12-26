@@ -13,8 +13,8 @@ import (
 
 // TestPostgresIsolatedDBInstallsEveryProductionIndex makes the Postgres fixture
 // itself the subject, against the same independent oracle the SQLite half uses.
-// It matters more here than there: this is the only dialect that runs the FOR
-// UPDATE SKIP LOCKED claim, so a reduced schema under this fixture means the
+// It matters more here than there: this is the only dialect that runs the SKIP
+// LOCKED claim, so a reduced schema under this fixture means the
 // exactly-once concurrency tests exercise a plan production never uses.
 func TestPostgresIsolatedDBInstallsEveryProductionIndex(t *testing.T) {
 	db := NewPostgresIsolatedDB(t)

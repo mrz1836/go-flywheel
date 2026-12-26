@@ -14,40 +14,40 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestBarrierFiresExactlyOnceUnderConcurrentChaos runs the suite on SQLite, over two
+// TestGroupEndsOnceUnderConcurrentChaos runs the suite on SQLite, over two
 // handles on one file, as two processes have it. The writers of one handle take turns,
 // so between the two only the file's own lock is left, which each transaction must take
 // as it begins: the DSN doesn't ask for that.
-func TestBarrierFiresExactlyOnceUnderConcurrentChaos(t *testing.T) {
+func TestGroupEndsOnceUnderConcurrentChaos(t *testing.T) {
 	t.Parallel()
 	dsn := fileDSN(t, walSettings)
 	db := openTestDB(t, "sqlite", dsn)
 	require.NoError(t, Migrate(t.Context(), db))
-	barrierChaosSuite(t, 5, db, openTestDB(t, "sqlite", dsn))
+	groupChaosSuite(t, 5, db, openTestDB(t, "sqlite", dsn))
 }
 
-// barrierChaosSuite is A7: a barrier over 100 children where 20 retry once, 5 are
-// discarded, 3 are cancelled, and one attempt is superseded — the whole generation
-// drained by concurrent workers, spread over dbs, the handles on one database —
-// enqueues the continuation exactly once, keyed on the parent, in each of reps
+// groupChaosSuite ends a group of 100 children where 20 retry once, 5 are
+// discarded, 3 are cancelled, and one attempt is superseded, the whole group
+// drained by concurrent workers, spread over dbs, the handles on one database. The
+// continuation is enqueued exactly once in each of reps
 // repetitions. What it tests is what orders two children that finalize at once. On
-// PostgreSQL it is the update of the parent's row in fireBarrierIfCompleteOn, without
-// which each could see the other as live, and the barrier would never fire. On SQLite it is the
+// PostgreSQL it is the update of the parent's row in lockGroup, without
+// which each could see the other as live, and the group would never end. On SQLite it is the
 // write lock a transaction takes as it begins, without which one of the two fails when
 // it comes to write.
-func barrierChaosSuite(t *testing.T, reps int, dbs ...Executor) {
+func groupChaosSuite(t *testing.T, reps int, dbs ...Executor) {
 	t.Helper()
 	const children, workers = 100, 8
 	for rep := range reps {
-		runBarrierChaosRep(t, dbs, rep, children, workers)
+		runGroupChaosRep(t, dbs, rep, children, workers)
 	}
 }
 
-// runBarrierChaosRep drives one repetition: it clears the tables, declares a
-// barrier over `children` children (continuation on its own queue so the drain
+// runGroupChaosRep drives one repetition: it clears the tables, has a parent return
+// `children` children and a continuation after them (on its own queue so the drain
 // never claims it), drains them concurrently through a mix of outcomes, and asserts
 // the continuation landed exactly once.
-func runBarrierChaosRep(t *testing.T, dbs []Executor, rep, children, workers int) {
+func runGroupChaosRep(t *testing.T, dbs []Executor, rep, children, workers int) {
 	t.Helper()
 	ctx, db := context.Background(), dbs[0]
 	_, err := db.Exec(ctx, `DELETE FROM job_runs`)
@@ -56,16 +56,16 @@ func runBarrierChaosRep(t *testing.T, dbs []Executor, rep, children, workers int
 	require.NoError(t, err)
 	d := driverForTest(t, db)
 
-	// Declare the barrier: a parent on the default queue fanning out `children`
-	// children, with the continuation routed to its own queue.
+	// A parent on the default queue fans out `children` children, with the continuation
+	// routed to its own queue.
 	seedJob(t, db, jobRow{
 		ID: "P", Kind: "coordinator", Queue: "default", State: string(StateAvailable),
 		MaxAttempts: 5, ScheduledAt: time.Now().Add(-time.Minute),
 	})
 	parent := claimOneFrom(t, d, ctx, "default")
 	finalizeJob(t, d, ctx, parent, Result{
-		FollowUps: barrierFollowUps("child", children),
-		Barrier:   &Barrier{Kind: "finalize", Queue: "cont"},
+		FollowUps:     childFollowUps("child", children),
+		OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize", Queue: "cont"}},
 	}, nil)
 
 	tags := chaosOutcomeTags(children, rep)
@@ -81,7 +81,7 @@ func runBarrierChaosRep(t *testing.T, dbs []Executor, rep, children, workers int
 		own := dbs[i%len(dbs)]
 		driver := driverForTest(t, own)
 		wg.Go(func() {
-			if err := drainBarrierChildren(drainCtx, driver, own, tags, &nextTag, &seen); err != nil {
+			if err := drainGroupChildren(drainCtx, driver, own, tags, &nextTag, &seen); err != nil {
 				stop(err)
 			}
 		})
@@ -95,11 +95,12 @@ func runBarrierChaosRep(t *testing.T, dbs []Executor, rep, children, workers int
 	require.Zero(t, pending, "rep %d: every child must reach a terminal state", rep)
 
 	conts := loadJobs(t, db, "kind = $1 AND deleted_at IS NULL", "finalize")
-	require.Len(t, conts, 1, "rep %d: the barrier fires exactly once under concurrency", rep)
-	require.NotNil(t, conts[0].UniqueKey)
-	assert.Equal(t, "barrier:P", *conts[0].UniqueKey, "rep %d: the continuation is barrier-keyed", rep)
-	require.NotNil(t, conts[0].ParentJobID)
-	assert.Equal(t, "P", *conts[0].ParentJobID)
+	require.Len(t, conts, 1, "rep %d: the group ends exactly once under concurrency", rep)
+	ended, ok := endedOf(conts[0].Metadata)
+	require.True(t, ok)
+	assert.Equal(t, "P", ended.JobID)
+	assert.Equal(t, map[JobState]int{StateSucceeded: children - 8, StateDiscarded: 5, StateCancelled: 3}, ended.Children,
+		"rep %d: every child is counted, as it ended", rep)
 }
 
 // countPendingChaosChildren counts the live children of the chaos parent P
@@ -113,11 +114,11 @@ func countPendingChaosChildren(ctx context.Context, db Executor) (int64, error) 
 	return n, err
 }
 
-// drainBarrierChildren is one worker's loop: it claims children and finalizes each
+// drainGroupChildren is one worker's loop: it claims children and finalizes each
 // through its assigned outcome, returning when no child is claimable and none is
-// pending, or on the first error. It is the concurrent finalize path the barrier's
-// exactly-once guarantee is stressed on.
-func drainBarrierChildren(
+// pending, or on the first error. It is the concurrent finalize path on which a group
+// must end exactly once.
+func drainGroupChildren(
 	ctx context.Context, d Driver, db Executor, tags []string, nextTag *atomic.Int64, seen *sync.Map,
 ) error {
 	for {
@@ -159,7 +160,7 @@ func applyChaosOutcome(ctx context.Context, d Driver, db Executor, child RawJob,
 		result.Cancel = true
 	case "supersede":
 		// Reclaim the child under the attempt: clear its token so the finalize is
-		// superseded (and must not fire the barrier), then return it to available so
+		// superseded (and must not end the group), then return it to available so
 		// the drain re-claims and completes it.
 		runID := ids.NewID()
 		if err := d.InsertRunStub(ctx, runID, child, time.Now(), "local", "exec"); err != nil {

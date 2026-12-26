@@ -19,12 +19,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The tests in this file prove that a generation's last end fires its barrier
-// when the jobs of the generation end at the same time, or end while their parent
+// The tests in this file prove that a group's last end is followed when the jobs of
+// the group end at the same time, or end while their parent
 // declares. They are PostgreSQL's alone. On SQLite a transaction that writes holds
 // the file from its start, so none of these can overlap: whichever comes second
 // begins once the first has committed. The two orders that leaves are
-// TestBarrierOverCollidingChildren's, and TestBarrierFiresExactlyOnceUnderConcurrentChaos
+// TestGroupOfCollidingChildren's, and TestGroupEndsOnceUnderConcurrentChaos
 // runs children that end at once over two handles on one file.
 
 // TestLastChildrenEndingTogetherFireOncePostgres ends the 50 children of one
@@ -43,7 +43,7 @@ func TestLastChildrenEndingTogetherFireOncePostgres(t *testing.T) {
 	ctx := t.Context()
 	for round := range rounds {
 		queue := fmt.Sprintf("round-%d", round)
-		parentID := declareBarrierOn(t, ctx, d, db, queue, children)
+		parentID := declareGroupOn(t, ctx, d, db, queue, children)
 		claimed, err := d.Dequeue(ctx, []string{queue}, AnyClass, true, children, time.Minute)
 		require.NoError(t, err)
 		require.Len(t, claimed, children)
@@ -69,7 +69,7 @@ func TestLastChildrenEndingTogetherFireOncePostgres(t *testing.T) {
 		for _, err := range errs {
 			require.NoError(t, err, "round %d", round)
 		}
-		assertBarrierFired(t, db, parentID)
+		assertGroupEnded(t, db, parentID)
 	}
 }
 
@@ -197,7 +197,7 @@ func (r *repeatableReadRunner) assertConflictThenContinuation(t *testing.T, db *
 		require.True(t, ran)
 	}
 	require.Equal(t, string(StateSucceeded), jobState(t, db, childID))
-	assertBarrierFired(t, db, parentID)
+	assertGroupEnded(t, db, parentID)
 
 	runs := runsOf(t, db, childID)
 	require.GreaterOrEqual(t, len(runs), 2, "the stale attempt, and the one that completed the job")
@@ -209,7 +209,7 @@ func (r *repeatableReadRunner) assertConflictThenContinuation(t *testing.T, db *
 
 // TestRepeatableReadChildDoesNotLoseTheContinuationPostgres completes children in
 // REPEATABLE READ transactions whose snapshots are older than what they must know: a
-// sibling's end, or the barrier itself. Such a transaction can't see it, so it must
+// sibling's end, or the list itself. Such a transaction can't see it, so it must
 // fail, with a serialization failure, rather than commit an end that nobody acts
 // on. Its retry sees the truth and enqueues the continuation.
 func TestRepeatableReadChildDoesNotLoseTheContinuationPostgres(t *testing.T) {
@@ -223,7 +223,7 @@ func TestRepeatableReadChildDoesNotLoseTheContinuationPostgres(t *testing.T) {
 			parentID, err := Enqueue(ctx, NewClient(db), "race.parent", []byte(`{}`), InsertOpts{})
 			require.NoError(t, err)
 			finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{
-				FollowUps: barrierFollowUps(raceArgs{}.Kind(), 2), Barrier: &Barrier{Kind: "finalize"},
+				FollowUps: childFollowUps(raceArgs{}.Kind(), 2), OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}},
 			}, nil)
 
 			r := newRepeatableReadRunner(t, db, "default")
@@ -251,8 +251,8 @@ func TestRepeatableReadChildDoesNotLoseTheContinuationPostgres(t *testing.T) {
 			r := newRepeatableReadRunner(t, db, "default")
 			stale := r.hold(t)
 			finalizeJob(t, d, ctx, parent, Result{
-				FollowUps: []FollowUp{{Kind: raceArgs{}.Kind(), UniqueKey: "race-child", Parent: true}},
-				Barrier:   &Barrier{Kind: "finalize"},
+				FollowUps:     []FollowUp{{Kind: raceArgs{}.Kind(), UniqueKey: "race-child", Parent: true}},
+				OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}},
 			}, nil)
 			assert.Zero(t, countJobsOfKind(t, db, "finalize"), "the child still runs")
 			stale.finish(t)
@@ -261,7 +261,7 @@ func TestRepeatableReadChildDoesNotLoseTheContinuationPostgres(t *testing.T) {
 		})
 
 		// The child the parent enqueues ends first and leaves the end to the one that
-		// still runs, so nothing but that one can fire the barrier.
+		// still runs, so nothing but that one can end the group.
 		t.Run(schema.name+"/a parent that declares over another child too", func(t *testing.T) {
 			t.Parallel()
 			db := schema.open(t)
@@ -276,7 +276,7 @@ func TestRepeatableReadChildDoesNotLoseTheContinuationPostgres(t *testing.T) {
 			r := newRepeatableReadRunner(t, db, "default")
 			stale := r.hold(t)
 			finalizeJob(t, d, ctx, parent, Result{
-				FollowUps: barrierFollowUps("child", 1), Barrier: &Barrier{Kind: "finalize"},
+				FollowUps: childFollowUps("child", 1), OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}},
 			}, nil)
 			finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
 			assert.Zero(t, countJobsOfKind(t, db, "finalize"), "the first child still runs")
@@ -342,7 +342,7 @@ type declareRace struct {
 }
 
 // newDeclareRace enqueues and claims a parent on db, beside a job outside its
-// generation that holds the key declares names.
+// group that holds the key declares names.
 func newDeclareRace(t *testing.T, db *testDB) *declareRace {
 	t.Helper()
 	ctx := context.Background()
@@ -379,19 +379,19 @@ func (r *declareRace) finalize(t *testing.T, session *testDB, raw RawJob, result
 	return done
 }
 
-// declares is the result of a parent that declares a barrier over one child, whose
-// key a job outside the generation holds. The parent enqueues no child, so its
-// generation is the children it already has.
+// declares is the result of a parent that has something follow one child, whose
+// key a job outside the group holds. The parent enqueues no child, so its
+// group is the children it already has.
 func declares() Result {
 	return Result{
-		FollowUps: []FollowUp{{Kind: "child", UniqueKey: "taken", Parent: true}},
-		Barrier:   &Barrier{Kind: "finalize"},
+		FollowUps:     []FollowUp{{Kind: "child", UniqueKey: "taken", Parent: true}},
+		OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}},
 	}
 }
 
 // TestDeclareRacesAnExistingChildPostgres overlaps the finalize of a parent that
-// declares a barrier with the finalize of a child it already had. When the child
-// is the generation's last, one of the two must see the other's end and enqueue
+// returns OnChildrenEnd with the finalize of a child it already had. When the child
+// is the group's last, one of the two must see the other's end and enqueue
 // the continuation, whichever commits first; and the two must not deadlock.
 func TestDeclareRacesAnExistingChildPostgres(t *testing.T) {
 	t.Parallel()
@@ -421,7 +421,7 @@ func declareRaceSuite(t *testing.T, open dbOpener) {
 
 		require.NoError(t, awaitRace(t, childDone))
 		require.NoError(t, awaitRace(t, parentDone))
-		assertBarrierFired(t, r.db, r.parent.ID)
+		assertGroupEnded(t, r.db, r.parent.ID)
 	})
 
 	t.Run("the parent declares first", func(t *testing.T) {
@@ -438,28 +438,28 @@ func declareRaceSuite(t *testing.T, open dbOpener) {
 
 		require.NoError(t, awaitRace(t, parentDone))
 		require.NoError(t, awaitRace(t, childDone))
-		assertBarrierFired(t, r.db, r.parent.ID)
+		assertGroupEnded(t, r.db, r.parent.ID)
 	})
 
 	t.Run("a child added while the parent declares ends first", func(t *testing.T) {
 		t.Parallel()
 		r := newDeclareRace(t, open(t))
 
-		// The parent is held before it writes its own row, past anything it did about
+		// The parent is held before it locks its own row, past anything it did about
 		// the children it had.
-		parentHeld := holdBefore(t, r.parents, "UPDATE jobs SET barrier_kind")
+		parentHeld := holdBefore(t, r.parents, lockDeclaringSQL)
 		parentDone := r.finalize(t, r.parents, r.parent, declares())
 		parentHeld.await(t, parentDone)
 		childHeld := holdBefore(t, r.childDB, "COMMIT")
 		childDone := r.finalize(t, r.childDB, r.child(t), Result{})
 		childHeld.await(t, childDone)
 		parentHeld.let()
-		assert.True(t, blockedBy(t, r.db, childHeld.pid, parentDone), "the parent waits for the child it finds")
+		assert.True(t, blockedBy(t, r.db, childHeld.pid, parentDone), "the parent waits for the child that looked for a list")
 		childHeld.let()
 
 		require.NoError(t, awaitRace(t, childDone))
 		require.NoError(t, awaitRace(t, parentDone))
-		assertBarrierFired(t, r.db, r.parent.ID)
+		assertGroupEnded(t, r.db, r.parent.ID)
 	})
 
 	t.Run("the children are locked in id order", func(t *testing.T) {
@@ -485,20 +485,20 @@ func declareRaceSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, awaitRace(t, parentDone))
 	})
 
-	t.Run("a retried parent declares again while a child of its first barrier ends", func(t *testing.T) {
+	t.Run("a retried parent declares again while a child of its first run ends", func(t *testing.T) {
 		t.Parallel()
 		ctx := context.Background()
 		r := newDeclareRace(t, open(t))
 		d := driverForTest(t, r.db)
 		finalizeJob(t, d, ctx, r.parent, Result{
-			FollowUps: barrierFollowUps("child", 2), Barrier: &Barrier{Kind: "finalize"},
+			FollowUps: childFollowUps("child", 2), OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}},
 		}, nil)
 		require.NoError(t, RetryJobWithOptions(ctx, r.db, r.parent.ID, RetryOpts{Force: true}))
 		r.parent = claimOneFrom(t, d, ctx, "race-parent")
 
 		// The child has written its own row and is about to look at its parent. The
-		// parent's first barrier still waits, so the child will lock the parent's row.
-		held := holdBefore(t, r.childDB, "SELECT barrier_kind")
+		// parent's first list is still there, so the child will lock the parent's row.
+		held := holdBefore(t, r.childDB, "SELECT id, on_children_end")
 		childDone := r.finalize(t, r.childDB, claimOne(t, d, ctx), Result{})
 		held.await(t, childDone)
 		parentDone := r.finalize(t, r.parents, r.parent, declares())
@@ -509,7 +509,7 @@ func declareRaceSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, awaitRace(t, parentDone), "neither may be the victim of a deadlock")
 		assert.Zero(t, countJobsOfKind(t, r.db, "finalize"), "the other child is left")
 		finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil)
-		assertBarrierFired(t, r.db, r.parent.ID)
+		assertGroupEnded(t, r.db, r.parent.ID)
 	})
 }
 
@@ -557,18 +557,17 @@ func joins(kind string) map[string]func(t *testing.T, db *testDB, parentID strin
 	}
 }
 
-// ownChild is the result of a parent that declares a barrier over one child it
-// enqueues.
+// ownChild is the result of a parent that has something follow one child it enqueues.
 func ownChild() Result {
 	return Result{
-		FollowUps: []FollowUp{{Kind: "child", Queue: "own", Parent: true}}, Barrier: &Barrier{Kind: "finalize"},
+		FollowUps: []FollowUp{{Kind: "child", Queue: "own", Parent: true}}, OnChildrenEnd: []Continuation{{On: EndAny, Kind: "finalize"}},
 	}
 }
 
 // TestChildThatJoinsWhileItsParentFinishesPostgres makes a job a live child of a
-// parent whose finalize has declared a barrier and is not committed, and ends it.
+// parent whose finalize has declared a list and is not committed, and ends it.
 // The parent's own child, which ends after that commit, sees the other as live and
-// leaves the end to it. So the other must not end without having seen the barrier.
+// leaves the end to it. So the other must not end without having seen the list.
 func TestChildThatJoinsWhileItsParentFinishesPostgres(t *testing.T) {
 	t.Parallel()
 	for _, schema := range postgresIDSchemas() {
@@ -601,7 +600,7 @@ func TestChildThatJoinsWhileItsParentFinishesPostgres(t *testing.T) {
 				childHeld.let()
 				require.NoError(t, awaitRace(t, childDone))
 				require.NoError(t, awaitRace(t, own))
-				assertBarrierFired(t, r.db, r.parent.ID)
+				assertGroupEnded(t, r.db, r.parent.ID)
 			})
 		}
 
@@ -664,7 +663,7 @@ func TestChildrenThatJoinTogetherPostgres(t *testing.T) {
 		ending.Go(func() { errs[i] = runner.dispatch(ctx, raw, func() {}, time.Minute) })
 	}
 	require.Eventually(t, func() bool {
-		return countRows(t, r.db, `pg_stat_activity WHERE query LIKE 'SELECT barrier_kind%'
+		return countRows(t, r.db, `pg_stat_activity WHERE query LIKE 'SELECT on_children_end%'
 			AND $1 = ANY(pg_blocking_pids(pid))`, parentHeld.pid) >= 1 &&
 			countRows(t, r.db, `pg_locks WHERE granted AND locktype = 'relation' AND mode = 'RowShareLock' AND relation = 'jobs'::regclass`) >= joining
 	}, raceWait, 5*time.Millisecond, "every child waits for the parent")
@@ -676,48 +675,29 @@ func TestChildrenThatJoinTogetherPostgres(t *testing.T) {
 	assert.Empty(t, logs.recordsFor(conflictRetryMessage), "none deadlocked")
 	assert.Zero(t, countJobsOfKind(t, r.db, "finalize"), "the parent's own child is left")
 	finalizeJob(t, d, ctx, claimOneFrom(t, d, ctx, "own"), Result{}, nil)
-	assertBarrierFired(t, r.db, r.parent.ID)
+	assertGroupEnded(t, r.db, r.parent.ID)
 }
 
 // TestChildrenOfARunningParentEndSideBySidePostgres ends two children of a running
 // parent that declared nothing, the second while the first is not committed. Neither
-// waits for the other, also when both had to wait for the parent's lease renewal.
+// waits for the other, nor for a renewal of the parent's lease that is not committed.
 func TestChildrenOfARunningParentEndSideBySidePostgres(t *testing.T) {
 	t.Parallel()
-	for name, renewing := range map[string]bool{"the parent is left alone": false, "the parent renews its lease": true} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			r := newDeclareRace(t, NewPostgresIsolatedDB(t))
-			first, second := r.child(t), r.child(t)
-			renewal := beginTx(t, r.db)
-			pid := backendPID(t, renewal)
-			if renewing {
-				mustExec(t, renewal, `UPDATE jobs SET updated_at = now() WHERE id = $1`, r.parent.ID)
-			}
-			firstHeld := holdBefore(t, r.childDB, "COMMIT")
-			firstDone := r.finalize(t, r.childDB, first, Result{})
-			if renewing {
-				require.True(t, blockedBy(t, r.db, pid, firstDone), "the first child waits for the renewal")
-			}
-			secondDone := r.finalize(t, r.db, second, Result{})
-			if renewing {
-				require.Eventually(t, func() bool {
-					return countRows(t, r.db, `pg_stat_activity WHERE pid IN (SELECT pid FROM pg_locks WHERE NOT granted)
-						AND query LIKE 'SELECT barrier_kind%' AND $1 = ANY(pg_blocking_pids(pid))`, pid) == 2
-				}, raceWait, 5*time.Millisecond, "both wait for the renewal")
-			}
-			require.NoError(t, renewal.Commit(t.Context()))
-			firstHeld.await(t, firstDone)
-			assert.False(t, blockedBy(t, r.db, firstHeld.pid, secondDone), "the second does not wait for the first")
-			require.NoError(t, awaitRace(t, secondDone))
-			firstHeld.let()
-			require.NoError(t, awaitRace(t, firstDone))
-		})
-	}
+	r := newDeclareRace(t, NewPostgresIsolatedDB(t))
+	first, second := r.child(t), r.child(t)
+	renewal := beginTx(t, r.db)
+	mustExec(t, renewal, `UPDATE jobs SET updated_at = now() WHERE id = $1`, r.parent.ID)
+	firstHeld := holdBefore(t, r.childDB, "COMMIT")
+	firstDone := r.finalize(t, r.childDB, first, Result{})
+	firstHeld.await(t, firstDone)
+	require.NoError(t, awaitRace(t, r.finalize(t, r.db, second, Result{})))
+	require.NoError(t, renewal.Commit(t.Context()), "which does not wait for the first")
+	firstHeld.let()
+	require.NoError(t, awaitRace(t, firstDone))
 }
 
 // TestChildOfAParentThatIsRetriedPostgres ends a child that looked at its parent
-// when the parent had finished without a barrier. The parent is then retried, and
+// when the parent had finished without a list. The parent is then retried, and
 // its second run declares one.
 func TestChildOfAParentThatIsRetriedPostgres(t *testing.T) {
 	t.Parallel()
@@ -748,7 +728,7 @@ func TestChildOfAParentThatIsRetriedPostgres(t *testing.T) {
 
 			require.NoError(t, awaitRace(t, childDone))
 			require.NoError(t, awaitRace(t, parentDone))
-			assertBarrierFired(t, r.db, r.parent.ID)
+			assertGroupEnded(t, r.db, r.parent.ID)
 		})
 
 		for name, result := range map[string]Result{"declares nothing new": declares(), "declares a child": ownChild()} {

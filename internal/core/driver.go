@@ -10,7 +10,7 @@ import (
 )
 
 // Driver is the database seam the Runner and Scheduler reach through. It has
-// two implementations — driver_postgres.go (FOR UPDATE SKIP LOCKED) and
+// two implementations — driver_postgres.go (FOR NO KEY UPDATE SKIP LOCKED) and
 // driver_sqlite.go (BEGIN IMMEDIATE + serialized claim) — so the runtime code
 // above it never sees the SQL dialect.
 //
@@ -111,7 +111,7 @@ type Driver interface {
 	// which makes an interrupted sweep work redone rather than work lost.
 	//
 	// One Sweep does not guarantee a drained backlog. On PostgreSQL a batch is
-	// taken with FOR UPDATE SKIP LOCKED, so a short batch may mean a concurrent
+	// taken with FOR NO KEY UPDATE SKIP LOCKED, so a short batch may mean a concurrent
 	// sweeper holds the rest rather than that none remain. The next sweep takes
 	// them.
 	Sweep(ctx context.Context, now time.Time) (reclaimed int, err error)
@@ -159,11 +159,6 @@ const (
 	// larger fan-out is a design error: spawn a fan-out coordinator job instead of
 	// returning N children from one attempt.
 	defaultFollowUpLimit = 10000
-	// defaultBarrierMaxChildren caps a barrier-bearing generation. It shares
-	// defaultFollowUpLimit's value but is a separate bound: the children of a
-	// barrier take turns on the parent's row as they end, on top of the cheap chunked
-	// insert FollowUpLimit bounds, so an operator may want to cap it independently.
-	defaultBarrierMaxChildren = 10000
 	// defaultReclaimGrace is how long a lease must be expired before the sweep
 	// reclaims it, when DriverOpts.ReclaimGrace is left zero. It is sized to ride
 	// out a typical managed-database failover, which commonly outlasts the lease.
@@ -185,7 +180,7 @@ type DriverOpts struct {
 
 	// FollowUpChunkSize is the number of child rows per INSERT when a finalize
 	// enqueues a worker's Result.FollowUps. Zero or negative selects 500, and
-	// above what one statement can bind, 3,640 rows on PostgreSQL and 1,820 on
+	// above what one statement can bind, 3,276 rows on PostgreSQL and 1,638 on
 	// SQLite, reads that maximum. It bounds how long the finalize transaction
 	// holds its row lock while fanning out.
 	FollowUpChunkSize int
@@ -205,14 +200,6 @@ type DriverOpts struct {
 	// kilobyte. JobRunView.OutputTruncated reports the marker. SeedRun applies
 	// the default.
 	MaxOutputBytes int
-
-	// BarrierMaxChildren caps the children of a generation that carries a
-	// Result.Barrier. Zero or negative selects defaultBarrierMaxChildren. A wider
-	// barrier fails the finalize with ErrBarrierTooWide. It is a separate, and often
-	// tighter, bound than FollowUpLimit: the children of a barrier-bearing
-	// generation take turns on the parent's row as they end, where those of a plain
-	// fan-out never wait for each other.
-	BarrierMaxChildren int
 
 	// MaxCrashes, when positive, also discards a job on its MaxCrashes-th crashed
 	// attempt. Zero or negative gives crashes no budget of their own: a crash spends
@@ -279,15 +266,6 @@ func (o DriverOpts) maxOutputBytes() int {
 		return defaultMaxOutputBytes
 	}
 	return o.MaxOutputBytes
-}
-
-// barrierMaxChildren resolves the per-generation barrier ceiling, applying the
-// default for a non-positive value.
-func (o DriverOpts) barrierMaxChildren() int {
-	if o.BarrierMaxChildren <= 0 {
-		return defaultBarrierMaxChildren
-	}
-	return o.BarrierMaxChildren
 }
 
 // claimableStates are the job states Dequeue may claim from.
@@ -466,16 +444,17 @@ const insertRunStubSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue
 // whole milliseconds, never below zero, as queueWaitMs measures it in Go. It
 // returns the start and the wait it stored, and no row for a job whose row ($13)
 // is gone or no longer the claim's ($14 and $15). The job's row is found by its
-// primary key, and locked against its delete, with the weakest lock that conflicts
-// with one, so a purge at that moment either deletes this run or leaves it
-// unwritten.
+// primary key, and locked against its delete and every change (lockToUpdate). A purge at
+// that moment either deletes this run or leaves it unwritten, and a sweep or a cancel
+// that is taking the claim is waited for, and then found to have taken it. A sweep could
+// otherwise look for the job's stub just before this one is there to be crashed.
 const insertRunStubPostgresSQL = `INSERT INTO job_runs (id, job_id, attempt, kind, queue, executor_class, ` +
 	`executor_id, started_at, outcome, queue_wait_ms, created_at) SELECT $1, $2, $3, $4, $5, $6, $7, ` +
 	`COALESCE($8::timestamptz, now()), $9, COALESCE($10::bigint, CASE WHEN $12::timestamptz IS NULL THEN NULL ` +
 	`ELSE GREATEST(floor(extract(epoch FROM now() - $12::timestamptz) * 1000), 0)::bigint END), ` +
 	`COALESCE($11::timestamptz, now()) FROM jobs WHERE id = $13 ` +
 	`AND ($14::text IS NULL OR (state = 'running' AND lease_token = $15)) ` +
-	`FOR KEY SHARE RETURNING started_at, queue_wait_ms`
+	`FOR SHARE RETURNING started_at, queue_wait_ms`
 
 // queueWaitMs is how long an attempt waited for a worker, as job_runs records it:
 // queueWaitOf in whole milliseconds, nil when the wait is unknown.

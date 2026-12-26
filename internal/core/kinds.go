@@ -90,7 +90,8 @@ func (reg *Registry) Validate(kind string, args []byte) error {
 }
 
 // Enqueue is a validated Enqueue: it checks kind and args with Validate, fills
-// each field opts leaves zero from the kind's Defaults (see Defaults), and then
+// each field opts leaves zero from the kind's Defaults (see Defaults), and what each of
+// its OnEnd entries leaves empty from that kind's, and then
 // enqueues through c exactly as Enqueue does, so c's own ClientOpts apply and a
 // unique-key collision is an *AlreadyEnqueuedError. A kind the registry does
 // not register, or args Validate refuses, is refused at once and writes no row,
@@ -100,7 +101,7 @@ func (reg *Registry) Enqueue(ctx context.Context, c *Client, kind string, args [
 	if err := reg.Validate(kind, args); err != nil {
 		return "", err
 	}
-	return Enqueue(ctx, c, kind, args, reg.defaultsFor(kind).applyTo(opts))
+	return Enqueue(withKindRegistry(ctx, reg), c, kind, args, reg.defaultsFor(kind).applyTo(opts))
 }
 
 // decodeJobArgs decodes raw into A as a worker receives it: an empty payload is the

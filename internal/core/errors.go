@@ -89,25 +89,15 @@ func (e *AlreadyEnqueuedError) Unwrap() error { return ErrAlreadyEnqueued }
 // returning N children from one attempt.
 var ErrFollowUpLimit = errors.New("flywheel: follow-up count exceeds the configured limit")
 
-// ErrBarrierTooWide is returned by Finalize when a worker declares a Result.Barrier
-// over more children than DriverOpts.BarrierMaxChildren allows. It is separate from
-// ErrFollowUpLimit and checked in addition to it: the children of a barrier take
-// turns on the parent's row as they end, which an operator may want to cap more
-// tightly than the general fan-out ceiling. Like ErrFollowUpLimit it is fatal
-// rather than truncating, and
-// it ends the job, or is returned by CompleteTx, in the same way, directing the host
-// to a tree of bounded generations.
-var ErrBarrierTooWide = errors.New("flywheel: barrier-bearing generation exceeds the configured limit")
-
-// ErrBarrierNoChildren is returned by Finalize when a worker declares a
-// Result.Barrier but returns no FollowUp with Parent set. A barrier is scoped to a
-// job's children, so one with no children could never fire — a silently
-// never-running continuation is exactly the do-nothing footgun the runtime refuses.
-// It ends the job, or is returned by CompleteTx, as ErrFollowUpLimit is.
-var ErrBarrierNoChildren = errors.New("flywheel: barrier declared with no child follow-ups")
+// ErrNoChildren is returned by Finalize when a worker returns a Result.OnChildrenEnd
+// but no FollowUp with Parent set. The list follows the end of the job's children, so
+// a job without one has nothing for it to follow, and most likely a FollowUp is
+// missing its Parent. It ends the job, or is returned by CompleteTx, as
+// ErrFollowUpLimit is.
+var ErrNoChildren = errors.New("flywheel: OnChildrenEnd needs a follow-up with Parent set")
 
 // refusedResultError marks an error a finalize raised from what the worker itself
-// returned: an output, a follow-up or a barrier that cannot be stored. The same
+// returned: an output, a follow-up or a continuation that cannot be stored. The same
 // result is refused every time. A refusal of what the host's InsertHook added is
 // not one, since the worker did nothing wrong. Its text is the cause's own.
 type refusedResultError struct {
@@ -123,14 +113,13 @@ func (e *refusedResultError) Error() string { return e.cause.Error() }
 func (e *refusedResultError) Unwrap() error { return e.cause }
 
 // isRefusedResult reports whether a finalize failed because the attempt's result
-// cannot be stored, rather than because of the database. The three sentinels are
+// cannot be stored, rather than because of the database. The two sentinels are
 // matched by themselves too, for a Driver of the host's own that returns them.
 func isRefusedResult(err error) bool {
 	if _, ok := errors.AsType[*refusedResultError](err); ok {
 		return true
 	}
-	return errors.Is(err, ErrFollowUpLimit) || errors.Is(err, ErrBarrierTooWide) ||
-		errors.Is(err, ErrBarrierNoChildren)
+	return errors.Is(err, ErrFollowUpLimit) || errors.Is(err, ErrNoChildren)
 }
 
 // ErrRunAlreadyRecorded is returned by SeedRun when a seeded run collides with

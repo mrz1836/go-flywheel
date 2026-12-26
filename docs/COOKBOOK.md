@@ -25,6 +25,7 @@ who enqueued a job. Most name the anti-pattern they replace. For the guarantees 
 - [7. Record who enqueued a job](#7-record-who-enqueued-a-job--an-insert-hook-tags-and-metadata)
 - [8. Stop retrying, snooze or cancel from deep inside a helper](#8-stop-retrying-snooze-or-cancel-from-deep-inside-a-helper)
 - [9. Enqueue inside your own transaction](#9-enqueue-inside-your-own-transaction--pgx-databasesql-or-an-orm)
+- [10. Undo a job that failed for good](#10-undo-a-job-that-failed-for-good--insertoptsonend)
 
 <br>
 
@@ -454,18 +455,18 @@ A job already carries the request id of the context it was enqueued under, when 
 ```go
 client := flywheel.NewClientWithOptions(db, flywheel.ClientOpts{
     InsertHook: func(ctx context.Context, in flywheel.InsertInfo) map[string]any {
-        meta := map[string]any{"via": string(in.Source)} // client, periodic, follow_up, barrier
+        meta := map[string]any{"via": string(in.Source)} // client, periodic, follow_up, continuation
         if user, ok := userFrom(ctx); ok {
             meta["enqueued_by"] = user.ID
         }
         if in.SpawnedBy != "" {
-            meta["spawned_by"] = in.SpawnedBy // the job whose finalize or discard caused this one
+            meta["spawned_by"] = in.SpawnedBy // the job that returned this one, or that it follows
         }
         return meta
     },
 })
 
-// The same Client on the Runner and the Scheduler carries the hook to the follow-ups, barrier
+// The same Client on the Runner and the Scheduler carries the hook to the follow-ups,
 // continuations, and periodic fires they insert.
 runner, err := flywheel.NewRunner(flywheel.RunnerConfig{ /* ... */ Client: client})
 scheduler, err := flywheel.NewScheduler(flywheel.SchedulerConfig{ /* ... */ Client: client})
@@ -544,7 +545,8 @@ func (InvoiceWorker) Work(ctx context.Context, job *flywheel.Job[InvoiceArgs]) (
   explicitly.
 - `Snooze(d)` reschedules the job `d` from now and raises its `max_attempts` by one, so the attempt is not
   spent. A zero or negative `d` makes it claimable immediately.
-- `Cancel(err)` moves the job to `cancelled`, and a barrier waiting on it as its last child fires.
+- `Cancel(err)` moves the job to `cancelled`, which ends it: what follows it, or the group it was the last job of, is
+  enqueued.
 - The message of each lands on the run's `error_message`; `errors.Is` still reaches the cause.
 
 **Precedence.** A job cancelled under the attempt, then `Result.Cancel`, then `Result.Snooze`, then a
@@ -648,3 +650,28 @@ A wrapper that adds `AfterCommit` must forward `Dialect` too: an executor withou
 so a wrapped SQLite transaction would be sent PostgreSQL's SQL. A rollback must never run the functions. With
 an ORM that has no after-commit callback, call `Wake` once its transaction call has returned nil. Either way
 the wake is a hint: without one, the runners find the job at their next poll.
+
+<br>
+
+## 10. Undo a job that failed for good — `InsertOpts.OnEnd`
+
+A charge that is discarded, cancelled, or lost with its process may have taken the money. Its own worker can't give it
+back, since nothing of it runs any more. Name the undo when you enqueue the job:
+
+<!-- snippet:undo -->
+```go
+_, err := flywheel.Insert(ctx, client, ChargeInvoice{InvoiceID: id}, flywheel.InsertOpts{
+    OnEnd: []flywheel.Continuation{{On: flywheel.EndFailure, Kind: "refund_invoice"}}, // gets the same args
+})
+```
+
+The runtime enqueues the refund in the transaction that ends the charge, whoever ends it. In the refund's worker:
+
+- **Ask `StillEnded` first.** Somebody may have retried the charge meanwhile, and it may have gone through.
+- **Refund what was charged, not what was asked for.** The charge may have failed before it reached the provider. Look it
+  up under the charge's own key, `ended.JobID + ":charge"`, which is what its `Job.EffectKey("charge")` returned.
+- **Give the refund a key of its own,** `job.EffectKey("refund")`, since the refund can be retried too.
+- **`ended.AttemptMayRun` means that the charge's worker may still be at it.** Return a `Snooze` until its own timeout is
+  over.
+
+[What runs next](guides/what-runs-next.md) has the worker, and the rules.

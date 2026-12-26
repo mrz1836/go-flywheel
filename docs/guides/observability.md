@@ -47,6 +47,10 @@ sweep takes it, or, with `github.com/mattn/go-sqlite3`, after a single try. On P
 undid the write. [The runbook](../RUNBOOK.md#symptom-database-is-locked) has the other lines a held file causes, and what to
 look for.
 
+`jobs: a continuation was enqueued without part of what was asked for` (warn, with `kind` and `reason`) names a hook or
+a kind's `Defaults` that failed while a job ended. What [runs next](what-runs-next.md) was enqueued all the same. The
+runner logs it, the scheduler when its sweep ends the job, and `slog.Default()` when a job control does.
+
 Set `NodeConfig.Observer` once and a `Node` gives it to every runner, `AddRunner`'s included, and to its
 scheduler. A component that sets its own `Observer` keeps that one and reports to it alone.
 

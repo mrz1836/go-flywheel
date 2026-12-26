@@ -366,7 +366,7 @@ func marshalRunOutput(output any, maxBytes int) (jsonText, error) {
 // row: it is superseded, with no state, and nothing is written.
 //
 // Its own statements are plain SQL on the transaction inTx opens: the stub's
-// start (runStartedSQL), then advanceAttempt's (the barrier's declaration and
+// start (runStartedSQL), then advanceAttempt's (what follows the job's children and
 // the fenced state advance), the state a superseding claim left
 // (liveJobStateSQL), and recordAttempt's (the follow-up inserts, what the job's
 // move sets off, and the run row with its finish entry). CompleteTx runs the
@@ -446,12 +446,12 @@ func (d *baseDriver) Finalize(
 		// running again under a *different* attempt, the original attempt's
 		// finalize still matches, and whichever attempt finishes first wins
 		// regardless of which one holds the lease.
-		advanced, finished, err := advanceAttempt(txCtx, ex, d.opts, raw, plan, result, c, &out)
+		adv, err := advanceAttempt(txCtx, ex, raw, plan, result, c, &out)
 		if err != nil {
 			return err
 		}
-		out.Superseded = !advanced
-		stamped = finished
+		out.Superseded = !adv.held
+		stamped = adv.finished
 		if out.Superseded {
 			// Nothing was scheduled, because nothing was written to the job at all.
 			out.ScheduledAt = nil
@@ -474,7 +474,7 @@ func (d *baseDriver) Finalize(
 		}
 
 		out.EnqueuedChildren, err = recordAttempt(
-			txCtx, ex, d.opts, raw, runID, plan, result, workErr, c, durationMs, out.Superseded,
+			txCtx, ex, d.opts, raw, runID, plan, adv, result, workErr, c, durationMs,
 		)
 		return err
 	})
@@ -506,22 +506,35 @@ func jobGone(ctx context.Context, ex Executor, id string) (bool, error) {
 	return n == 0, nil
 }
 
+// advancedJob is what the state advance of a finalize did (advanceAttempt).
+type advancedJob struct {
+	// held is whether the attempt still held the claim. When it didn't, nothing was
+	// written to the job.
+	held bool
+	// finished is the finish the database's clock stamped, nil when it didn't decide.
+	finished *time.Time
+	// hasNext is whether the job has a list of what follows it (transition.HasNext).
+	hasNext bool
+}
+
 // advanceAttempt is the first half of a finalize, on ex: it advances the job's
-// state under the fence (advanceFinalized) and reports whether the attempt
-// still held the claim, and the finish the database's clock stamped when it
-// decided. A barrier that result declares on a success is folded into the
-// advance, so it is written atomically under the fence and never on a
-// superseded finalize. It is validated first, against opts' ceiling, so a
-// too-wide or childless barrier fails the whole finalize rather than
-// half-declaring itself.
+// state under the fence (advanceFinalized). What result asks to follow the end of the
+// job's children, on a success, is folded into the advance, so it is written atomically
+// under the fence and never on a superseded finalize. It is checked first
+// (validateChildrenEnd), so a list that can't be stored fails the whole finalize rather
+// than half of it. A run that asks for nothing leaves the list the row has: after a
+// retry, children of an earlier run may still be at work.
 //
 // On PostgreSQL the live children the job already has are locked before its own row
 // is written (lockLiveChildren): one that is ending has then either committed, or
-// waits and finds the barrier. It matters for a child of a retried job, which may have
-// looked for the barrier while the job was finished, before its retry, and not have
+// waits and finds the list. It matters for a child of a retried job, which may have
+// looked for one while the job was finished, before its retry, and not have
 // committed yet. The children come first because a child's finalize locks its own row
 // and then its parent's: a parent that took its own first and then waited for that
 // child would deadlock with it.
+//
+// Then the job's own row is locked against the children it does not know of, which may
+// be looking for a list this moment (lockDeclaring).
 //
 // On SQLite the finalize's transaction has the file, so no child is ending beside
 // it, and nothing is locked.
@@ -529,81 +542,78 @@ func jobGone(ctx context.Context, ex Executor, id string) (bool, error) {
 // Its times are c's. Finalize and CompleteTx both run it, so the two cannot
 // drift on what a completion writes to the job.
 func advanceAttempt(
-	ctx context.Context, ex Executor, opts DriverOpts, raw RawJob, plan finalizePlan, result Result, c dbClock,
-	out *FinalizeOutcome,
-) (advanced bool, finished *time.Time, err error) {
+	ctx context.Context, ex Executor, raw RawJob, plan finalizePlan, result Result, c dbClock, out *FinalizeOutcome,
+) (advancedJob, error) {
 	upd := jobFinalizeUpdate(plan, c)
-	if plan.followUps && result.Barrier != nil {
-		if err := validateBarrier(result, opts.barrierMaxChildren()); err != nil {
-			return false, nil, &refusedResultError{cause: err}
-		}
-		kind, specJSON, err := resolveBarrierColumns(ctx, ex, raw, result.Barrier)
-		if errors.Is(err, sql.ErrNoRows) {
-			// The job was purged under the attempt, so the fence has no row to match.
-			return false, nil, nil
-		}
+	if plan.followUps && len(result.OnChildrenEnd) > 0 {
+		list, err := validateChildrenEnd(ctx, result)
 		if err != nil {
-			return false, nil, err
+			return advancedJob{}, &refusedResultError{cause: err}
 		}
-		upd["barrier_kind"] = kind
-		upd["barrier_spec"] = jsonOrNull(specJSON)
+		upd["on_children_end"] = jsonOrNull(list)
 		if c.postgres {
 			if err := lockLiveChildren(ctx, ex, raw.ID); err != nil {
-				return false, nil, err
+				return advancedJob{}, err
+			}
+			if err := lockDeclaring(ctx, ex, raw.ID); err != nil {
+				return advancedJob{}, err
 			}
 		}
 	}
-	advanced, finished, err = advanceFinalized(ctx, ex, upd, raw, c, out)
+	adv, err := advanceFinalized(ctx, ex, upd, raw, c, out)
 	if err != nil {
-		return false, nil, fmt.Errorf("jobs: advance job state: %w", err)
+		return advancedJob{}, fmt.Errorf("jobs: advance job state: %w", err)
 	}
-	return advanced, finished, nil
+	return adv, nil
 }
 
-// recordAttempt is the second half of a finalize, on ex: the follow-up inserts
-// of an attempt that was not superseded and what the job's move sets off
-// (afterTransitions), then the run row with its finish entry, stamped with
+// recordAttempt is the second half of a finalize, on ex, after adv, the first: the
+// follow-up inserts of an attempt that still held its claim and what the job's move
+// sets off (afterTransitions), then the run row with its finish entry, stamped with
 // finished. It reports how many follow-ups were enqueued.
 //
-// The finishing job's metadata goes to every row it inserts, so each inherits
+// The finishing job's metadata goes to every follow-up it inserts, so each inherits
 // its trace context; it is decoded only when one is built.
 //
-// The move is reported for every outcome, a retry's and a snooze's too. When it
-// ends the job, its parent's barrier, if it declared one, may now be complete:
-// whichever way the job ended, so a half-failed generation still gets its
-// finalizer. A superseded finalize moved nothing: a cancel or a sweep discard that
+// The move is reported for every outcome, a retry's and a snooze's too, whichever way
+// the job ended. A superseded finalize moved nothing: a cancel or a sweep discard that
 // took the claim reported the move itself, in the transaction that made it.
 //
-// A finalize that declares a barrier and enqueues none of its children has its own
-// barrier checked too (transition.NoChildEnqueued): with every child's unique key
-// already taken, no child of the generation is left to finish and run the check. A
-// child it did enqueue is pending, and keeps the barrier waiting as ever.
+// Follow-ups whose unique keys other jobs hold are in the job's group only when their
+// holders are. A finalize that asks for something to follow the group therefore stores
+// how many are not (EndedJob.Skipped). A group of which none is left ends with the job
+// itself, in the step, like any other.
 func recordAttempt(
-	ctx context.Context, ex Executor, opts DriverOpts, raw RawJob, runID string, plan finalizePlan,
-	result Result, workErr error, finished dbClock, durationMs int, superseded bool,
+	ctx context.Context, ex Executor, opts DriverOpts, raw RawJob, runID string, plan finalizePlan, adv advancedJob,
+	result Result, workErr error, finished dbClock, durationMs int,
 ) (int, error) {
 	enqueued := 0
-	if !superseded {
-		childless := false
+	if adv.held {
 		if plan.followUps {
-			var children int
+			var collided []string
 			var err error
-			enqueued, children, err = insertFollowUps(ctx, ex, opts, result.FollowUps, raw.ID, raw.Metadata)
-			if err != nil {
+			if enqueued, collided, err = insertFollowUps(ctx, ex, opts, result.FollowUps, raw.ID, raw.Metadata); err != nil {
 				return 0, err
 			}
-			childless = result.Barrier != nil && children == 0
+			if len(collided) > 0 && len(result.OnChildrenEnd) > 0 {
+				skipped, err := outsideGroup(ctx, ex, raw.ID, collided)
+				if err != nil {
+					return 0, err
+				}
+				if skipped > 0 {
+					if err := setListCount(ctx, ex, raw.ID, "skipped", skipped); err != nil {
+						return 0, err
+					}
+				}
+			}
 		}
-		if _, err := afterTransitions(ctx, ex, []transition{{
-			JobID: raw.ID, ParentJobID: raw.ParentJobID, From: StateRunning, To: plan.jobState,
-			Metadata: raw.Metadata, NoChildEnqueued: childless,
-		}}); err != nil {
+		if err := afterTransitions(ctx, ex, []transition{finalizedMove(raw, runID, plan, adv, workErr)}); err != nil {
 			return 0, err
 		}
 	}
 
 	runUpd, err := runFinalizeUpdate(
-		plan, result, workErr, raw.Kind, finished, durationMs, enqueued, superseded, opts.maxOutputBytes(),
+		plan, result, workErr, raw.Kind, finished, durationMs, enqueued, !adv.held, opts.maxOutputBytes(),
 	)
 	if err != nil {
 		return 0, err
@@ -620,41 +630,70 @@ func recordAttempt(
 	return enqueued, nil
 }
 
+// finalizedMove is the move a finalize made by plan, for the step. How the attempt went
+// is told only for a job that something may follow: the run holds it for any other.
+func finalizedMove(raw RawJob, runID string, plan finalizePlan, adv advancedJob, workErr error) transition {
+	m := transition{
+		JobID: raw.ID, ParentJobID: raw.ParentJobID, From: StateRunning, To: plan.jobState,
+		HasNext: adv.hasNext, RunID: runID, ByAttempt: true,
+	}
+	switch plan.jobState {
+	case StateSucceeded:
+		m.Reason = ReasonSucceeded
+	case StateCancelled:
+		m.Reason = ReasonCancelled
+	case StateDiscarded:
+		m.Reason = ReasonFailed
+	}
+	if adv.hasNext {
+		m.ErrorClass = deref(plan.errorClass)
+		if workErr != nil {
+			m.Error = storableText(workErr.Error())
+		}
+	}
+	return m
+}
+
 // advanceFinalized applies upd, a finalize's jobs column set, to raw's row under
-// the fence (finalizeFenceSQL), on ex, and reports whether the attempt still
-// held the claim: false means the fence matched no row.
+// the fence (finalizeFenceSQL), on ex, and reports what it did: a fence that matched no
+// row means that the attempt no longer held the claim. The statement also reads back
+// whether something follows the job.
 //
-// On PostgreSQL the statement returns the finish and the due time it stored.
+// On PostgreSQL it returns the finish and the due time it stored too.
 // When the database's clock decided (c.server), the stored due time replaces
 // the plan's as out's ScheduledAt for a retry or a snooze, and the stored
 // finish, in UTC, is returned for the caller's mark. Elsewhere out keeps the
 // plan's, which are the stored ones, and the finish is nil.
 func advanceFinalized(
 	ctx context.Context, ex Executor, upd map[string]any, raw RawJob, c dbClock, out *FinalizeOutcome,
-) (bool, *time.Time, error) {
-	var a sqlArgs
+) (advancedJob, error) {
+	var (
+		a                   sqlArgs
+		finished, scheduled time.Time
+		adv                 = advancedJob{held: true}
+	)
 	set := setList(&a, upd)
-	query := fmt.Sprintf(finalizeFenceSQL, set, a.bind(raw.ID), a.bind(raw.LeaseToken))
-	if !c.postgres {
-		n, err := ex.Exec(ctx, query, a.vals...)
-		return n > 0, nil, err
+	query := fmt.Sprintf(finalizeFenceSQL, set, a.bind(raw.ID), a.bind(raw.LeaseToken)) + ` RETURNING ` + hasNextSQL
+	var err error
+	if c.postgres {
+		err = ex.QueryRow(ctx, query+`, updated_at, scheduled_at`, a.vals...).Scan(&adv.hasNext, &finished, &scheduled)
+	} else {
+		err = ex.QueryRow(ctx, query, a.vals...).Scan(&adv.hasNext)
 	}
-	var finished, scheduled time.Time
-	switch err := ex.QueryRow(ctx, query+` RETURNING updated_at, scheduled_at`, a.vals...).
-		Scan(&finished, &scheduled); {
+	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return false, nil, nil
+		return advancedJob{}, nil
 	case err != nil:
-		return false, nil, err
-	}
-	if !c.server {
-		return true, nil, nil
+		return advancedJob{}, err
+	case !c.server:
+		return adv, nil
 	}
 	if out.ScheduledAt != nil {
 		out.ScheduledAt = &scheduled
 	}
 	finished = finished.UTC()
-	return true, &finished, nil
+	adv.finished = &finished
+	return adv, nil
 }
 
 // runStartedSQL reads when a run stub started, by its primary key.
@@ -676,36 +715,31 @@ const liveJobStateSQL = `SELECT state FROM jobs WHERE id = $1 AND deleted_at IS 
 // after it was cancelled is no less cancelled for its running worker.
 const attemptJobStateSQL = `SELECT state FROM jobs WHERE id = $1 LIMIT 1`
 
-// buildChildRow constructs the jobs row for one follow-up from fu, the spawning
-// job's id, and d, the defaults of fu's kind (nil for none), stamped for source
-// as spawned by spawnedBy.
+// buildChildRow constructs the jobs row for one follow-up from fu, the finishing job's
+// id, and d, the defaults of fu's kind (nil for none).
 //
 // Each routing field fu leaves zero takes d's, then the runtime's default: queue,
 // priority, executor class, and tags from fu, max attempts and timeout from d
 // alone, since a FollowUp names neither.
 //
 // Its tags are fu's, else d's. Its metadata is fu's, merged over inherited (the
-// trace context of the job whose finalize inserts the row; zero on every other
-// path) and under the context's request id, and stamped by the InsertHook of
-// the Client ctx carries (the Runner's on a finalize, the Scheduler's on a
-// sweep; none on a control's context). A refused one fails the transaction that
-// inserts the row; an inherited key never does.
+// finishing job's trace context) and under the context's request id, and stamped by
+// the InsertHook of the Client ctx carries, the Runner's. A refused one fails the
+// finalize; an inherited key never does. What follows its end is fu.OnEnd, each entry
+// filled from its kind's defaults in the Registry ctx carries.
 //
 // A NUL or invalid UTF-8 in its args or metadata is replaced (storableJSON): the
 // row is written in the transaction that records finished work, which PostgreSQL
 // would otherwise refuse.
 //
 // It preserves the child's asymmetry with a top-level Insert: a child may carry a
-// UniqueKey and, when fu.Parent, a parent_job_id, but never a UniqueActiveKey. It
-// is shared by insertFollowUps (the chunked fan-out) and the barrier's
-// continuation, so they cannot drift on a child's row shape.
+// UniqueKey and, when fu.Parent, a parent_job_id, but never a UniqueActiveKey.
 //
 // Its created_at, updated_at and default due time are now's: left zero for the
 // insert to stamp with the database's now() when the database decides
 // (insertArgsOn), its reading otherwise.
 func buildChildRow(
-	ctx context.Context, now dbClock, fu FollowUp, parentID, spawnedBy string, source InsertSource, d *kindDefaults,
-	inherited traceContext,
+	ctx context.Context, now dbClock, fu FollowUp, parentID string, d *kindDefaults, inherited traceContext,
 ) (jobRow, error) {
 	payload, err := json.Marshal(fu.Args)
 	if err != nil {
@@ -720,8 +754,11 @@ func buildChildRow(
 		recordedParent = parentID
 	}
 	st, err := stampRow(ctx, insertHookFrom(ctx), InsertInfo{
-		Kind: fu.Kind, Queue: queue, Source: source, SpawnedBy: spawnedBy, ParentJobID: recordedParent,
+		Kind: fu.Kind, Queue: queue, Source: InsertSourceFollowUp, SpawnedBy: parentID, ParentJobID: recordedParent,
 	}, routed.Tags, fu.Metadata, ctxutil.RequestIDFrom(ctx), inherited)
+	if err == nil {
+		st.onEnd, err = storeOnEnd(fu.OnEnd, kindRegistryFrom(ctx))
+	}
 	if err != nil {
 		return jobRow{}, fmt.Errorf("jobs: build follow-up %q: %w", fu.Kind, err)
 	}
@@ -739,6 +776,7 @@ func buildChildRow(
 		ScheduledAt:   now.stamp(),
 		ExecutorClass: string(routed.ExecutorClass),
 		Tags:          st.tags,
+		OnEnd:         st.onEnd,
 	}
 	if routed.Timeout > 0 {
 		ms := int(routed.Timeout.Milliseconds())
@@ -812,42 +850,42 @@ func finalizeRunRow(ctx context.Context, ex Executor, runID string, upd map[stri
 // so the fan-out stays atomic with the state advance) — instead of one statement
 // per child holding the row lock across the whole set. The count is the number of
 // rows that actually landed, which each chunk's INSERT … RETURNING id reports: a
-// colliding child is skipped by ON CONFLICT DO NOTHING and does not count.
-// children is how many of them are children of parentID (FollowUp.Parent).
+// colliding child is skipped by ON CONFLICT DO NOTHING and does not count. collided is
+// the unique keys of the skipped ones that were to be children of parentID
+// (FollowUp.Parent), one for each.
 //
 // parentMetadata is the finishing job's metadata. Its trace context is decoded
 // once, here, and every child inherits it (see FollowUp.Metadata).
 func insertFollowUps(
 	ctx context.Context, ex Executor, opts DriverOpts, followUps []FollowUp, parentID string, parentMetadata []byte,
-) (enqueued, children int, err error) {
+) (enqueued int, collided []string, err error) {
 	if len(followUps) == 0 {
-		return 0, 0, nil
+		return 0, nil, nil
 	}
 	if len(followUps) > opts.followUpLimit() {
-		return 0, 0, ErrFollowUpLimit
+		return 0, nil, ErrFollowUpLimit
 	}
 
 	inherited := traceContextOf(parentMetadata)
 	now := clockOf(ctx, ex)
 	rows := make([]jobRow, len(followUps))
 	for i, fu := range followUps {
-		if err := validateRouting("follow-up", fu.Kind, fu.Queue, fu.ExecutorClass); err != nil {
-			return 0, 0, &refusedResultError{cause: err}
+		if err := validateRouting(fu.Kind, fu.Queue, fu.ExecutorClass); err != nil {
+			return 0, nil, &refusedResultError{cause: err}
 		}
-		row, err := buildChildRow(ctx, now, fu, parentID, parentID, InsertSourceFollowUp,
-			kindDefaultsFrom(ctx, fu.Kind), inherited)
+		row, err := buildChildRow(ctx, now, fu, parentID, kindDefaultsFrom(ctx, fu.Kind), inherited)
 		if err != nil {
 			// The insert hook's metadata may be what was refused. Only a follow-up
 			// that cannot be built without the hook is the worker's own mistake.
-			if _, own := buildChildRow(withoutInsertClient(ctx), now, fu, parentID, parentID, InsertSourceFollowUp,
+			if _, own := buildChildRow(withoutInsertClient(ctx), now, fu, parentID,
 				kindDefaultsFrom(ctx, fu.Kind), inherited); own != nil {
-				return 0, 0, &refusedResultError{cause: own}
+				return 0, nil, &refusedResultError{cause: own}
 			}
-			return 0, 0, err
+			return 0, nil, err
 		}
 		if now.postgres && storableText(fu.UniqueKey) != fu.UniqueKey {
 			// Replacing bytes could make two keys one and silently drop a child.
-			return 0, 0, &refusedResultError{cause: newValidationError("follow-up unique key",
+			return 0, nil, &refusedResultError{cause: newValidationError("follow-up unique key",
 				"holds a NUL or invalid UTF-8, which PostgreSQL cannot store")}
 		}
 		rows[i] = row
@@ -858,29 +896,26 @@ func insertFollowUps(
 		end := min(start+chunkSize, len(rows))
 		landed, err := conflictInsertChunk(ctx, ex, rows[start:end])
 		if err != nil {
-			return enqueued, children, err
+			return enqueued, nil, err
 		}
 		enqueued += len(landed)
-		for i := range rows[start:end] {
-			if _, ok := landed[rows[start+i].ID]; ok && rows[start+i].ParentJobID != nil {
-				children++
+		if len(landed) == end-start {
+			continue
+		}
+		for _, row := range rows[start:end] {
+			if _, ok := landed[row.ID]; !ok && row.ParentJobID != nil {
+				collided = append(collided, deref(row.UniqueKey))
 			}
 		}
 	}
-	return enqueued, children, nil
+	return enqueued, collided, nil
 }
 
-// validateRouting rejects a kind, queue or executor class that holds a NUL or
-// invalid UTF-8, naming the field: what is a "follow-up" or a "barrier".
-// PostgreSQL cannot store one, and replacing its bytes, as a payload's are, would
-// send the job to a worker or a queue nobody named.
-func validateRouting(what, kind, queue string, class ExecutorClass) error {
-	for _, f := range [...]struct{ name, value string }{
-		{"kind", kind}, {"queue", queue}, {"executor class", string(class)},
-	} {
-		if storableText(f.value) != f.value {
-			return newValidationError(what+" "+f.name, "holds a NUL or invalid UTF-8")
-		}
+// validateRouting rejects a follow-up whose kind, queue or executor class holds a NUL
+// or invalid UTF-8 (unstorableRouting), naming the field.
+func validateRouting(kind, queue string, class ExecutorClass) error {
+	if name := unstorableRouting(kind, queue, class); name != "" {
+		return newValidationError("follow-up "+name, "holds a NUL or invalid UTF-8")
 	}
 	return nil
 }

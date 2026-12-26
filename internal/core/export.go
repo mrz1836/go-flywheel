@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -27,11 +28,13 @@ func checkSchemaDialect(dialect string) error {
 // tool owns the database: copy the files into a migration directory of their
 // own (`flywheel schema export` writes them in the names and annotations goose
 // and golang-migrate expect), or apply them with a runner of the host's, and
-// keep their history in a table of the tool's, never job_schema_migrations. Every file is forward-only and additive, and
+// keep their history in a table of the tool's, never job_schema_migrations. Every file is forward-only, and
 // a released file never changes: a schema change is a new file, under the same
 // name on both dialects.
 //
-// The files create tables and columns only. They create no
+// The files create tables and columns, and 0004_continuations.sql also converts two
+// columns of jobs and drops them, so every process of v0.50.0 or an older release has
+// stopped before it runs. They create no
 // job_schema_migrations, which is Migrate's record, not the host's; and no index
 // and no storage parameter, which a host installs after them, at every deploy,
 // with InstallIndexes and InstallStorageParameters. Each file's statements end at
@@ -128,7 +131,8 @@ func SchemaSQL(dialect string) (string, error) {
 // first file applied in the tool without running it, and let the tool apply the
 // files after it. `flywheel schema diff` prints them. Indexes and storage
 // parameters are not in them: InstallIndexes and InstallStorageParameters
-// install those, as at every deploy.
+// install those, as at every deploy. On a database the later files have reached, a
+// column they dropped is not in them either.
 //
 // A difference no added table or column settles, such as a json column where the
 // runtime declares jsonb, returns a *SchemaIncompatibleError naming every one, and no
@@ -151,7 +155,11 @@ func SchemaDiff(ctx context.Context, db Executor) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: SchemaDiff: %w", err)
 	}
-	drift := compareSchema(d, want, found)
+	latest, err := latestExpectedSchema(d)
+	if err != nil {
+		return nil, fmt.Errorf("flywheel: SchemaDiff: %w", err)
+	}
+	drift := withoutDropped(compareSchema(d, want, found), want, latest, found)
 	if refused := refusals(want, drift); len(refused) > 0 {
 		return nil, fmt.Errorf("flywheel: SchemaDiff: %w", &SchemaIncompatibleError{Drift: refused})
 	}
@@ -160,4 +168,28 @@ func SchemaDiff(ctx context.Context, db Executor) ([]string, error) {
 		statements = append(statements, table.statements...)
 	}
 	return statements, nil
+}
+
+// withoutDropped returns drift, a comparison with first, the first schema file's tables,
+// without the columns that a later file dropped from found. A missing column that latest
+// has no more was dropped, rather than never there, when its table has a column that only
+// a later file adds. A database that lacks both predates the first file, and needs the
+// column for the file that converts and drops it.
+func withoutDropped(drift []SchemaDrift, first, latest expectedSchema, found map[string]expectedTable) []SchemaDrift {
+	dropped := func(d SchemaDrift) bool {
+		if d.Kind != SchemaDriftMissing || d.Column == "" {
+			return false
+		}
+		now, _ := latest.table(d.Table)
+		if _, kept := now.column(d.Column); kept {
+			return false
+		}
+		then, _ := first.table(d.Table)
+		return slices.ContainsFunc(now.Columns, func(c expectedColumn) bool {
+			_, old := then.column(c.Name)
+			_, there := found[d.Table].column(c.Name)
+			return !old && there
+		})
+	}
+	return slices.DeleteFunc(drift, dropped)
 }

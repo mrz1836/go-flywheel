@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,7 +19,7 @@ type Dialect string
 const (
 	// DialectPostgres is PostgreSQL: $n placeholders and jsonb columns.
 	DialectPostgres Dialect = "postgres"
-	// DialectSQLite is SQLite 3.35 or later: ? placeholders and text JSON.
+	// DialectSQLite is SQLite 3.35.5 or later: ? placeholders and text JSON.
 	DialectSQLite Dialect = "sqlite"
 )
 
@@ -395,8 +396,9 @@ type errRow struct{ err error }
 // Scan returns the error.
 func (r errRow) Scan(...any) error { return r.err }
 
-// The oldest SQLite with RETURNING.
-const sqliteMinMajor, sqliteMinMinor = 3, 35
+// sqliteMinVersion is the oldest SQLite the runtime runs on (ErrSQLiteTooOld), as its
+// major, minor and patch numbers.
+var sqliteMinVersion = [3]int{3, 35, 5} //nolint:gochecknoglobals // a constant, which an array can't be
 
 var sqliteGate struct {
 	mu   sync.Mutex
@@ -404,8 +406,9 @@ var sqliteGate struct {
 	err  error
 }
 
-// ErrSQLiteTooOld reports a SQLite library older than 3.35, which has no RETURNING.
-var ErrSQLiteTooOld = errors.New("flywheel: SQLite 3.35 or later is required (RETURNING)")
+// ErrSQLiteTooOld reports a SQLite library older than 3.35.5. RETURNING came with 3.35.0,
+// and until 3.35.5 the DROP COLUMN in a schema file could damage the database file.
+var ErrSQLiteTooOld = errors.New("flywheel: SQLite 3.35.5 or later is required (RETURNING and DROP COLUMN)")
 
 // prepareSQL readies a statement for e's dialect: it rebinds the placeholders
 // for SQLite, after checking once per process that the library is new enough.
@@ -437,7 +440,7 @@ func checkSQLiteVersion(ctx context.Context, conn SQLConn) error {
 	defer sqliteGate.mu.Unlock()
 	if !sqliteGate.done {
 		sqliteGate.done = true
-		if !sqliteAtLeast(v, sqliteMinMajor, sqliteMinMinor) {
+		if !sqliteAtLeast(v, sqliteMinVersion) {
 			sqliteGate.err = fmt.Errorf("%w (found %s)", ErrSQLiteTooOld, v)
 		}
 	}
@@ -451,19 +454,22 @@ func sqliteGateResult() (done bool, err error) {
 	return sqliteGate.done, sqliteGate.err
 }
 
-// sqliteAtLeast reports whether version "major.minor.patch" is at least
-// major.minor.
-func sqliteAtLeast(version string, major, minor int) bool {
+// sqliteAtLeast reports whether version, "major.minor.patch" or "major.minor", is
+// least or a later one.
+func sqliteAtLeast(version string, least [3]int) bool {
 	parts := strings.Split(version, ".")
 	if len(parts) < 2 {
 		return false
 	}
-	maj, err1 := strconv.Atoi(parts[0])
-	mnr, err2 := strconv.Atoi(parts[1])
-	if err1 != nil || err2 != nil {
-		return false
+	var v [3]int
+	for i := range min(len(parts), len(v)) {
+		n, err := strconv.Atoi(parts[i])
+		if err != nil {
+			return false
+		}
+		v[i] = n
 	}
-	return maj > major || (maj == major && mnr >= minor)
+	return slices.Compare(v[:], least[:]) >= 0
 }
 
 // rebindQuestion rewrites $n placeholders as ?, leaving anything inside a

@@ -170,8 +170,8 @@ miss the cancel.
 recorded as the cancel it was: outcome `cancelled`, `superseded`, its error wrapped in `ErrJobCancelled`
 (`jobs: job cancelled while running: context canceled`), and no error class, so it never counts as a failure.
 A worker that finishes anyway keeps its `success`, also superseded. Either way nothing is applied to the job,
-which is already terminal: no follow-ups, and a parent's barrier fires at the cancel, never again at the late
-finalize.
+which is already terminal: no follow-ups. [What follows the job](what-runs-next.md), or the group it was the last job
+of, is enqueued at the cancel, never again at the late finalize.
 
 **What it cannot stop.** A worker that ignores its context runs on, exactly as without the setting; the cancel
 reaches a worker only through `ctx`. Its latency is the heartbeat interval. A `Driver` that issues no lease

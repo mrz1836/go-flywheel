@@ -22,11 +22,11 @@ type RetentionStatusRow struct {
 	// finalized before it.
 	Cutoff time.Time `json:"cutoff"`
 	// Oldest is when the oldest finished job the row decides finalized, in UTC;
-	// nil when it decides none. A parent kept for its barrier counts here, so this
+	// nil when it decides none. A parent kept for its children counts here, so this
 	// can stay older than Cutoff after a pass.
 	Oldest *time.Time `json:"oldest,omitempty"`
 	// Due counts the jobs the row decides that finalized before Cutoff, less the
-	// parents a pass keeps because their barrier waits on an unfinished child,
+	// parents a pass keeps because something follows an unfinished child of theirs,
 	// exactly
 	// up to DefaultCountCap, with the planner's estimate past it on PostgreSQL,
 	// as CountJobs counts.
@@ -75,7 +75,7 @@ func RetentionStatus(
 			func(*sqlArgs) string { return strconv.Itoa(len(rules)) })
 	}
 
-	noBarrierWaits, err := retentionBarrierSQL(ctx, ex)
+	noneAwaited, err := retentionGroupSQL(ctx, ex)
 	if err != nil {
 		return nil, fmt.Errorf("flywheel: retention status: %w", err)
 	}
@@ -97,7 +97,7 @@ func RetentionStatus(
 		if row.Oldest, err = retentionOldest(ctx, ex, states, decides); err != nil {
 			return nil, fmt.Errorf("flywheel: retention status: %w", err)
 		}
-		due := func(a *sqlArgs) string { return decides(a) + " AND " + noBarrierWaits(a) }
+		due := func(a *sqlArgs) string { return decides(a) + " AND " + noneAwaited(a) }
 		if row.Due, err = retentionDue(ctx, ex, states, row.Cutoff, due); err != nil {
 			return nil, fmt.Errorf("flywheel: retention status: %w", err)
 		}

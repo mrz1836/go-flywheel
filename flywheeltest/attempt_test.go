@@ -261,8 +261,8 @@ func attemptRequireMessage(t *testing.T, db flywheel.Executor) {
 	// READ COMMITTED. The job is due again at a random time within a second.
 	t.Run("a CompleteTx that lost to another transaction", func(t *testing.T) {
 		parent := flywheeltest.Work(newEnv(t, db, give(flywheel.Result{
-			FollowUps: []flywheel.FollowUp{{Kind: "send_receipt", Args: sendReceipt{OrderID: 7}, Parent: true}},
-			Barrier:   &flywheel.Barrier{Kind: "resize_image"},
+			FollowUps:     []flywheel.FollowUp{{Kind: "send_receipt", Args: sendReceipt{OrderID: 7}, Parent: true}},
+			OnChildrenEnd: []flywheel.Continuation{{On: flywheel.EndAny, Kind: "resize_image"}},
 		})), sendReceipt{}, flywheel.InsertOpts{})
 		parent.Require(t, flywheel.StateSucceeded)
 		var child string
@@ -279,7 +279,7 @@ func attemptRequireMessage(t *testing.T, db flywheel.Executor) {
 		message := failure(t, func(tb testing.TB) { got.Require(tb, flywheel.StateSucceeded) })
 		assert.Contains(t, message, "is scheduled, want succeeded\n"+
 			"  attempt 1 spent nothing: its CompleteTx lost to another transaction: "+
-			"jobs: complete in transaction: jobs: lock barrier parent: could not serialize access\n")
+			"jobs: complete in transaction: jobs: lock the parent of a group: could not serialize access\n")
 	})
 
 	t.Run("a job purged before its attempt", func(t *testing.T) {

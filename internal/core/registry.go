@@ -131,7 +131,7 @@ func NewRegistry() *Registry {
 // (Describer, ArgsSchemer, ArgsExampler, ArgsValidator). It panics the same way,
 // naming the kind and what failed, when w's args schema fails to build or is not
 // valid JSON, or its example args are not valid JSON, and the kind is not
-// registered.
+// registered. So it does when w's Defaults return an OnEnd, which nothing would read.
 func Register[A Args](reg *Registry, w Worker[A]) {
 	kind := w.Kind()
 
@@ -175,7 +175,11 @@ func Register[A Args](reg *Registry, w Worker[A]) {
 		entry.retryable = r
 	}
 	if d, ok := any(w).(Defaults); ok {
-		entry.defaults = kindDefaultsOf(d.Defaults())
+		opts := d.Defaults()
+		if len(opts.OnEnd) > 0 {
+			panic(fmt.Sprintf("jobs: the Defaults of kind %q return OnEnd, which only an insert or a FollowUp can name", kind))
+		}
+		entry.defaults = kindDefaultsOf(opts)
 	}
 	if to, ok := any(w).(Timeouter); ok {
 		entry.timeouter = to
@@ -263,12 +267,13 @@ func (reg *Registry) defaultsFor(kind string) *kindDefaults {
 	return e.defaults
 }
 
-// kindRegistryKey carries a Runner's Registry on the context it finalizes on.
+// kindRegistryKey carries a Registry on the context a Runner finalizes on, a Scheduler
+// sweeps on, or Registry.Enqueue inserts on.
 type kindRegistryKey struct{}
 
-// withKindRegistry returns ctx carrying reg, so the finalize it reaches applies
-// reg's worker defaults to the follow-ups and barrier continuations it inserts.
-// A nil reg returns ctx unchanged.
+// withKindRegistry returns ctx carrying reg, so the finalize or the sweep it reaches
+// applies reg's worker defaults to the follow-ups and continuations it inserts, and an
+// insert to the continuations the job names. A nil reg returns ctx unchanged.
 func withKindRegistry(ctx context.Context, reg *Registry) context.Context {
 	if reg == nil {
 		return ctx
@@ -276,10 +281,15 @@ func withKindRegistry(ctx context.Context, reg *Registry) context.Context {
 	return context.WithValue(ctx, kindRegistryKey{}, reg)
 }
 
+// kindRegistryFrom returns the Registry ctx carries, or nil when it carries none.
+func kindRegistryFrom(ctx context.Context) *Registry {
+	reg, _ := ctx.Value(kindRegistryKey{}).(*Registry)
+	return reg
+}
+
 // kindDefaultsFrom returns the defaults kind's worker declares in the Registry
 // ctx carries, or nil when ctx carries none or that registry does not register
 // the kind.
 func kindDefaultsFrom(ctx context.Context, kind string) *kindDefaults {
-	reg, _ := ctx.Value(kindRegistryKey{}).(*Registry)
-	return reg.defaultsFor(kind)
+	return kindRegistryFrom(ctx).defaultsFor(kind)
 }

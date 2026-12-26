@@ -32,8 +32,8 @@
 // NewInsertHook writes the inserting context's trace context into the job's
 // metadata (flywheel.MetadataKeyTraceParent, flywheel.MetadataKeyTraceState).
 // It starts no span: the insert is the caller's operation, under the caller's
-// span. The core copies those keys onto the follow-ups and barrier
-// continuations a job's finalize inserts, so a chain of jobs stays in one trace;
+// span. The core copies those keys onto a job's follow-ups and onto the
+// continuations that follow it, so a chain of jobs stays in one trace;
 // a periodic fire starts a new one.
 //
 // NewMiddleware runs every attempt in a span of kind Consumer, named

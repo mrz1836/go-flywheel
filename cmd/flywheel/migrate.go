@@ -12,10 +12,12 @@ import (
 
 // newMigrateCmd builds `flywheel migrate`: stand up or update the schema.
 //
-// It is also the upgrade. Every release's schema change is additive, so
+// It is also the upgrade. A release's schema change is additive, so
 // migrating a database an older release installed adds what is missing and
 // leaves the rest, and on PostgreSQL binaries still running the older release
-// keep working against the result. On SQLite it also rewrites in UTC any time an
+// keep working against the result. The exception is a database of v0.50.0 or an
+// older release, two of whose columns are converted and dropped: that release is
+// stopped first (docs/UPGRADING.md). On SQLite it also rewrites in UTC any time an
 // earlier release stored in another zone, so that release is stopped first. The
 // report says what was added, so an operator upgrading a live system sees the
 // change rather than inferring it.

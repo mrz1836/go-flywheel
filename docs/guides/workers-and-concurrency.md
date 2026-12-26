@@ -173,7 +173,7 @@ It depends on what a job spends its time on:
 **A worker that waits for another job takes two slots.** `WaitForJob` on a job in the worker's own queue needs a slot
 free to run that job in, and when every slot holds a worker that waits, none of them ever ends. It also needs a runner in
 `Run`, as a `Node`'s are. `RunUntilIdle`, once it finds nothing to claim, waits for its running jobs to end before it
-looks again. To go on when other jobs are done without holding a slot, use a [barrier](batches-and-barriers.md).
+looks again. To go on when other jobs are done without holding a slot, name [what runs next](what-runs-next.md).
 
 <br>
 

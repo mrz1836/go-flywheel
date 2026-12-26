@@ -12,13 +12,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRetentionKeepsAParentWhoseBarrierWaits(t *testing.T) {
+func TestRetentionKeepsAParentWhoseChildrenAreAwaited(t *testing.T) {
 	t.Parallel()
-	retentionBarrierSuite(t, sqliteOpener)
+	retentionGroupSuite(t, sqliteOpener)
 }
 
-// waitingFamily is a finished parent past any retention age that declared a
-// barrier it has not fired, and its one child.
+// waitingFamily is a finished parent past any retention age with a continuation that
+// follows the end of its one child, and that child.
 type waitingFamily struct {
 	parent, child string
 }
@@ -27,11 +27,10 @@ type waitingFamily struct {
 func seedWaitingFamily(t *testing.T, db Executor, childState JobState) waitingFamily {
 	t.Helper()
 	old := retentionNow.Add(-100 * retentionDay)
-	kind := "after.batch"
 	f := waitingFamily{parent: ids.NewID(), child: ids.NewID()}
 	seedJob(t, db, jobRow{
 		ID: f.parent, Kind: "batch", Queue: "q", State: string(StateSucceeded), ScheduledAt: old, FinalizedAt: &old,
-		BarrierKind: &kind, BarrierSpec: jsonText(`{"queue":"q","executor_class":"","priority":100}`),
+		OnChildrenEnd: jsonText(`{"next":[{"on":"any","kind":"after.batch"}]}`),
 	})
 	child := jobRow{ID: f.child, Kind: "leaf", Queue: "q", State: string(childState), ScheduledAt: old, ParentJobID: &f.parent}
 	if slices.Contains(TerminalStates(), childState) {
@@ -48,9 +47,9 @@ func jobIDs(t *testing.T, db Executor, kind string) []string {
 	return queryStringList(t, db, `SELECT id FROM jobs WHERE kind = $1 ORDER BY id`, kind)
 }
 
-// retentionBarrierSuite proves retention keeps a finished parent as long as its
-// barrier can still fire, and no longer.
-func retentionBarrierSuite(t *testing.T, open dbOpener) {
+// retentionGroupSuite proves retention keeps a finished parent as long as the end of
+// its children can still be followed, and no longer.
+func retentionGroupSuite(t *testing.T, open dbOpener) {
 	t.Helper()
 	const maxAge = 30 * retentionDay
 	ctx := fixedClockCtx(retentionNow)
@@ -68,14 +67,14 @@ func retentionBarrierSuite(t *testing.T, open dbOpener) {
 		kept = append(kept, deleted.parent)
 
 		// None of these waits for anything: their children have finished, are
-		// deleted, or never were, or they declared no barrier.
+		// deleted, or never were, or nothing follows them.
 		spent := seedWaitingFamily(t, db, StateSucceeded)
 		gone := seedWaitingFamily(t, db, StateAvailable)
 		mustExec(t, db, `UPDATE jobs SET deleted_at = scheduled_at WHERE id = $1`, gone.child)
 		childless := seedWaitingFamily(t, db, StateAvailable)
 		mustExec(t, db, `DELETE FROM jobs WHERE id = $1`, childless.child)
 		plain := seedWaitingFamily(t, db, StateAvailable)
-		mustExec(t, db, `UPDATE jobs SET barrier_kind = NULL, barrier_spec = NULL WHERE id = $1`, plain.parent)
+		mustExec(t, db, `UPDATE jobs SET on_children_end = NULL WHERE id = $1`, plain.parent)
 		due := []string{spent.parent, gone.parent, childless.parent, plain.parent}
 
 		for _, rules := range [][]RetentionRule{nil, {{Kind: "batch", MaxAge: maxAge}}} {
@@ -107,10 +106,10 @@ func retentionBarrierSuite(t *testing.T, open dbOpener) {
 		require.NoError(t, err)
 
 		require.NoError(t, CancelJob(ctx, db, f.child))
-		require.Len(t, jobIDs(t, db, "after.batch"), 1, "the last child's end fires the barrier")
+		require.Len(t, jobIDs(t, db, "after.batch"), 1, "the last child's end is followed")
 		n, err := DeleteFinishedJobs(ctx, db, cutoff)
 		require.NoError(t, err)
-		assert.EqualValues(t, 1, n, "a fired barrier holds nothing, its pending continuation included")
+		assert.EqualValues(t, 1, n, "a group that has ended holds nothing")
 		assert.Empty(t, jobIDs(t, db, "batch"))
 		assert.Len(t, jobIDs(t, db, "after.batch"), 1)
 	})

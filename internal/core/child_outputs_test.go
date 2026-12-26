@@ -19,7 +19,7 @@ func TestChildOutputsReturnsFinalOutputPerChild(t *testing.T) {
 	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
-	parent := declareBarrierParent(t, d, db, ctx, "child", "finalize", 3)
+	parent := declareGroup(t, d, db, ctx, "child", "finalize", 3)
 	for i := range 3 {
 		finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{Output: map[string]int{"n": i}}, nil)
 	}
@@ -48,7 +48,7 @@ func TestChildOutputsCoversChildrenWithNoRun(t *testing.T) {
 	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
-	parent := declareBarrierParent(t, d, db, ctx, "child", "finalize", 3)
+	parent := declareGroup(t, d, db, ctx, "child", "finalize", 3)
 	// One child runs and succeeds; the rest are cancelled before being claimed.
 	finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{Output: map[string]string{"ok": "yes"}}, nil)
 	res, err := CancelByParent(ctx, db, parent, ScopeOpts{})
@@ -84,7 +84,7 @@ func TestChildOutputsExcludesPendingChildren(t *testing.T) {
 	d := mustSQLiteDriver(t, db)
 	ctx := context.Background()
 
-	parent := declareBarrierParent(t, d, db, ctx, "child", "finalize", 3)
+	parent := declareGroup(t, d, db, ctx, "child", "finalize", 3)
 	finalizeJob(t, d, ctx, claimOne(t, d, ctx), Result{}, nil) // one done, two still available
 
 	outs, err := ChildOutputs(ctx, db, parent, ListRunsParams{})

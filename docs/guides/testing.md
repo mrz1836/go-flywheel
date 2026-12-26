@@ -133,6 +133,7 @@ The table is empty when the code returned before it enqueued anything, when it e
 | `Tags` | it has every tag you name. It may have more |
 | `Metadata` | it has every key you name, with an equal value. It may have more |
 | `RequestID` | it was enqueued under this request id |
+| `OnEnd` | it has every [continuation](what-runs-next.md) you name, with the same `On`, `Kind` and `Args`. It may have more. `Args` left nil matches one that is passed the job's own, and the other fields count when you set them |
 | `Exec` | never: leave it nil. It says where to write a job. To say where to look, pass the transaction as `db` |
 
 - **Build the `Client` in the test as your program does.** What is compared is the stored job. The [worker's
@@ -327,7 +328,7 @@ if wait := got.Job.ScheduledAt.Sub(env.Now()); wait > 5*time.Second {
 A worker that returns `flywheel.Snooze(d)` returns an error too, so the snooze is in `Err`. `Result.Snooze` is only for a
 worker that sets it.
 
-A [follow-up](batches-and-barriers.md), a job that the worker returned to be enqueued with its result, is a job like any
+A [follow-up](what-runs-next.md), a job that the worker returned to be enqueued with its result, is a job like any
 other. Check it with [`RequireEnqueued`](#check-what-was-enqueued). It stays where it is until you run it too, or call
 [`Drain`](#move-time).
 
@@ -408,7 +409,7 @@ func TestEmailInvoiceIsSentOnceTheServerIsBack(t *testing.T) {
 }
 ```
 
-A snooze, a job scheduled for next week, a follow-up and [a barrier](batches-and-barriers.md) are run the same way. A
+A snooze, a job scheduled for next week, a follow-up and [what runs after it](what-runs-next.md) are run the same way. A
 retry's delay is partly random, so check that the retry ran, not when.
 
 **Jobs run in the order a runner claims them:** by priority, then by the time they are due. Two that are alike in both, such

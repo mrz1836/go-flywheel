@@ -15,7 +15,7 @@ The first section lists what you can rely on. The second lists what you must han
 ## What is guaranteed
 
 **A claim is exclusive.** When a job is claimed, exactly one executor holds it. On PostgreSQL this is
-`SELECT … FOR UPDATE SKIP LOCKED`: concurrent claimants lock disjoint rows and skip what another already
+`SELECT … FOR NO KEY UPDATE SKIP LOCKED`: concurrent claimants lock disjoint rows and skip what another already
 holds, so N runners polling the same queue never hand the same job to two workers. On SQLite a claim holds the
 file's write lock from before it reads, so the next one, of this process or another, finds only what it left. You
 do not need your own "is anyone else working this?" check.
@@ -95,8 +95,8 @@ transaction, with a deadlock (SQLSTATE 40P01) or a serialization failure (40001)
 again for about one `LeaseDuration` too, under the same fence, and doesn't call the worker again.
 
 **A result that cannot be stored does not run the work again.** A follow-up fan-out over
-`DriverOpts.FollowUpLimit`, a barrier over `DriverOpts.BarrierMaxChildren` or with no children, a follow-up with
-invalid tags or metadata, or an output JSON cannot encode is refused the same way every time. So a successful
+`DriverOpts.FollowUpLimit`, an `OnChildrenEnd` with no children, a follow-up or a continuation with
+invalid tags, metadata or args, or an output JSON cannot encode is refused the same way every time. So a successful
 attempt that returns one is discarded, with the reason on its run, and none of its follow-ups is enqueued. An
 attempt that failed, snoozed or was cancelled keeps its own outcome. An output over `DriverOpts.MaxOutputBytes`
 is not refused: a marker with its size and first bytes is stored in its place.
@@ -138,6 +138,14 @@ or SERIALIZABLE, a collision with a holder that committed after your transaction
 PostgreSQL's serialization failure (SQLSTATE 40001), which such a caller already has to retry; the retried
 transaction sees the holder and gets the `*AlreadyEnqueuedError`. See [`COOKBOOK.md`](COOKBOOK.md).
 
+**What follows a job is enqueued in the transaction that ends it.** `InsertOpts.OnEnd` names the jobs to enqueue when a
+job succeeds or fails, and `Result.OnChildrenEnd` those to enqueue when all of its children have ended. Whatever ends the
+job inserts them, with the state it writes: a finalize, `CompleteTx`, the lease sweep that gives up on a job whose process
+died, or a cancel. So each is enqueued once for each end, and never without it. The children of one parent take turns on
+its row, so when several end at once exactly one of them is the last. A retry, a snooze and a reclaim are no ends. A
+finished job that somebody retries by hand can end again, and what follows it is then enqueued again.
+[What runs next](guides/what-runs-next.md) has the rules.
+
 **Each wall-clock time a cron names is one fire, even when the clocks change.** In the cron's zone, a time the
 clocks skip fires at the first moment after the gap, and a time they repeat fires the first time only. Skipped
 times that land on one moment are one fire. A cron that runs in every hour of the day follows real time instead:
@@ -153,7 +161,7 @@ refuses a second fire while one is available, scheduled, running, retryable or p
 Schedulers ticking the schedule at once, with or without the election, and against a manual run, since
 `TriggerPeriodic` carries the key too. A bucket refused this way is skipped, never queued for later. What the
 key does not cover: fires enqueued before the schedule switched to `OverlapSkip` carry no key, the follow-ups
-and barrier continuations a fire's job enqueues carry none, and a job a host enqueues with the reserved key
+and continuations of a fire's job carry none, and a job a host enqueues with the reserved key
 holds the schedule as a fire would. See [Overlap and catch-up](guides/periodic-jobs.md#overlap-and-catch-up).
 
 <br>
@@ -233,6 +241,10 @@ default a cancel fences a running attempt's result and its worker runs on. With
 cause `ErrJobCancelled`, as long as the database answers the state read that follows it; the fence still
 discards whatever the worker returns. A claim lost to anything but a cancel (the sweep's reclaim, a retry)
 cancels a worker only under `RunnerConfig.CancelOnLostClaim`.
+
+**What follows a cancelled or crashed job may run beside its worker.** Neither a cancel nor the lease sweep waits for the
+attempt that held the job. `EndedJob.AttemptMayRun` tells the job that follows, and `EndedJob.StillEnded` whether somebody
+has retried the first one since: an undo asks before it undoes anything.
 
 **A lowered limit holds back new work; it never revokes work already admitted.** A `SetLimiterBudget`
 override below what a limiter has granted grants nothing new until enough permits are released or expire,
@@ -346,8 +358,8 @@ A pgx transaction of your own goes in as `pgxexec.Wrap(tx)`, and a `*sql.Tx` as 
 takes no turn among the writers ([Writers on SQLite](DATABASE.md#writers-on-sqlite)).
 
 **The guarantee.** `CompleteTx` writes on your transaction what the Runner's finalize writes for a success,
-through the same code: the job's state advance, `Result.FollowUps` and a `Barrier`, the barrier check of the
-job's parent, and the attempt's run row with its finish entry. Your write and the job's completion then
+through the same code: the job's state advance, `Result.FollowUps` and `Result.OnChildrenEnd`, what follows the
+job or the group it ends, and the attempt's run row with its finish entry. Your write and the job's completion then
 commit together or not at all. A crash before your commit leaves neither, so the sweep reclaims the job and
 the next attempt makes the write once. A crash after it leaves both: the job is already `succeeded` and holds
 no lease, so the sweep never reclaims it and no runner claims it again.
@@ -371,23 +383,27 @@ stands`) and ignores the `Result` returned with it. The job and your write are c
 
 **Call it last.** From its state advance until your commit, your transaction holds the job's row on
 PostgreSQL, and the database's write lock on SQLite, so the attempt's own lease renewal waits for the commit;
-a renewal that waits too long logs `lease renewal failed` and retries. On PostgreSQL other renewals can wait for it too: a
-result that declares a `Barrier` also holds the rows of the live children the job already has, and a child whose parent
-still runs holds the parent's against changes. On SQLite every other write to the file waits for
+a renewal that waits too long logs `lease renewal failed` and retries. On PostgreSQL other jobs can wait for it too: a
+result with an `OnChildrenEnd` also holds the rows of the live children the job already has, the last children of one
+parent take turns on its row, and a parent that returns an `OnChildrenEnd` waits for a child that is just ending. Nothing
+else that happens to a running parent waits for its children. On SQLite every other write to the file waits for
 your transaction as well. Once the commit lands, the heartbeat stops quietly: a claim the attempt completed is not a lost
 one.
 
 **A conflict costs no attempt.** On PostgreSQL `CompleteTx` can lose to another transaction: with a deadlock (SQLSTATE
 40P01), or, under `REPEATABLE READ`, with a serialization failure (40001). Your transaction then keeps the view it began
-with. When the job's parent, or another child of it, has changed since, `CompleteTx` can't tell whether this job is the
-last of its group, and fails. Roll back and return the error, wrapped or not. The Runner snoozes the job for a random time
+with. When something follows the parent's children, and the parent or another child has changed since, `CompleteTx` can't
+tell whether this job is the last of its group, and fails. Roll back and return the error, wrapped or not. The Runner snoozes the job for a random time
 of up to a second, with the error on its run, so no attempt is spent, and your write is made again. In a wide group that
 can happen several times; it stops as the others finish. What your worker says of the job itself still counts: a returned
 `Cancel`, `Snooze`, `Permanent` or `ErrValidation`, and a panic.
 
 **Use READ COMMITTED.** It is PostgreSQL's default, and meets none of the 40001s. Under a stricter level some do cost an
 attempt: one on a row of your own, one on the job's row, which a lease renewal changes during a long transaction, and one
-that comes at your own commit, as it can under `SERIALIZABLE`.
+that comes at your own commit, as it can under `SERIALIZABLE`. A stricter level can also mislead what runs next, without
+an error. A parent that names what follows its children judges them by the view its transaction began with, so it can miss
+one that was added, retried or replayed since. In a rare case, when the parent's transaction also holds a foreign-key lock
+on its own job (a row of yours that references `jobs`), nothing follows the group at all.
 
 **The finish is your statement's time.** On PostgreSQL the job's and the run's finish are the start of
 `CompleteTx`'s own statement (`statement_timestamp()`), not the start of your transaction, which may have

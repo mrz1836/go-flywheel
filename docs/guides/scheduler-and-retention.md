@@ -153,7 +153,7 @@ cfg := flywheel.SchedulerConfig{
 `RetentionMaxBatches` bounds how much a single scheduled prune does, which makes its duty cycle
 predictable when the backlog is months deep. The sweep has no equivalent ceiling on purpose: an
 unpruned row is only storage, while an unreclaimed lease is stalled work.
-A pass deletes at most `RetentionMaxBatches` × `RetentionBatchSize` jobs; parents it keeps for a barrier don't count.
+A pass deletes at most `RetentionMaxBatches` × `RetentionBatchSize` jobs; parents it keeps for their children don't count.
 
 A cancelled pass reports the rows it committed alongside the context error — the completed batches are
 not rolled back — so treat a non-nil error as "partial progress", not "nothing happened".
@@ -165,7 +165,7 @@ The reads are bounded the same way. Every read that takes a `Limit` — `QueryJo
 straight through. `ListRuns` with no
 `Limit` reads a job's newest 200 attempts; page past them with `BeforeAttempt`. `ChildOutputs` and
 `ChildOutputsWithOptions` are the exception: with no `Limit` they read every matching child, the fold
-a barrier continuation needs, and `DriverOpts.BarrierMaxChildren` bounds that generation. `JobTree` has
+a continuation needs, so pass one where a parent may have very many children. `JobTree` has
 bounds of its own: 10 levels and 2,000 nodes at most. The lists your own code bounds (queues, schedules, and
 kinds) come back whole.
 
@@ -250,10 +250,10 @@ do their captured log lines, so a Scheduler with `RetentionMaxAge` set refuses t
 job frees its key, and an `Insert` with that key afterwards runs the work again. If a key must keep
 refusing duplicates for longer than the window, see [Replaying work](replay.md#retry-or-re-enqueue) for where to hold it.
 
-**Retention keeps a parent whose barrier waits.** A parent that declared a `Barrier` has finished, but it stays past
-its age while the barrier has not fired and a child is unfinished. `flywheel retention` leaves it out of DUE, though it
-can be the OLDEST. The first pass after the barrier fires removes it. See
-[the fan-in barrier](batches-and-barriers.md#batch-progress-controls-and-the-fan-in-barrier).
+**Retention keeps a parent whose children something waits for.** A parent that returned an `OnChildrenEnd` has finished,
+but it stays past its age while a child is unfinished. `flywheel retention` leaves it out of DUE, though it can be the
+OLDEST. The first pass after the last child has ended removes it. See
+[Groups in detail](what-runs-next.md#groups-in-detail).
 
 **The control history has a window of its own.** Retention keeps a pruned job's `job_audit` entries, so
 the history of who changed what outlives the jobs. Set `AuditRetention` to bound it; zero, the default,

@@ -92,6 +92,8 @@ type (
 	AfterCommitter        = core.AfterCommitter
 	AlreadyEnqueuedError  = core.AlreadyEnqueuedError
 	ConnPinner            = core.ConnPinner
+	Continuation          = core.Continuation
+	ContinuationView      = core.ContinuationView
 	PinnedConn            = core.PinnedConn
 	Notification          = core.Notification
 	NotificationWaiter    = core.NotificationWaiter
@@ -118,8 +120,6 @@ type (
 	AuditTarget           = core.AuditTarget
 	Attempt               = core.Attempt
 	AttemptFunc           = core.AttemptFunc
-	Barrier               = core.Barrier
-	BarrierView           = core.BarrierView
 	Baseline              = core.Baseline
 	BatchItem             = core.BatchItem
 	BatchOpts             = core.BatchOpts
@@ -147,6 +147,9 @@ type (
 	DriverOpts            = core.DriverOpts
 	DurationSummary       = core.DurationSummary
 	ElectionMode          = core.ElectionMode
+	EndCondition          = core.EndCondition
+	EndReason             = core.EndReason
+	EndedJob              = core.EndedJob
 	ErrorClass            = core.ErrorClass
 	ErrorFingerprinter    = core.ErrorFingerprinter
 	ErrorGroup            = core.ErrorGroup
@@ -350,8 +353,11 @@ const (
 	ErrorValidation          = core.ErrorValidation
 	IndexCorrectness         = core.IndexCorrectness
 	IndexPerformance         = core.IndexPerformance
-	InsertSourceBarrier      = core.InsertSourceBarrier
+	EndAny                   = core.EndAny
+	EndFailure               = core.EndFailure
+	EndSuccess               = core.EndSuccess
 	InsertSourceClient       = core.InsertSourceClient
+	InsertSourceContinuation = core.InsertSourceContinuation
 	InsertSourceFollowUp     = core.InsertSourceFollowUp
 	InsertSourcePeriodic     = core.InsertSourcePeriodic
 	IntervalDay              = core.IntervalDay
@@ -363,6 +369,7 @@ const (
 	MaxActorSourceBytes      = core.MaxActorSourceBytes
 	MaxBulkJobs              = core.MaxBulkJobs
 	MaxContainmentWindow     = core.MaxContainmentWindow
+	MaxContinuations         = core.MaxContinuations
 	MaxCountCap              = core.MaxCountCap
 	MaxHistoryPoints         = core.MaxHistoryPoints
 	MaxMetadataBytes         = core.MaxMetadataBytes
@@ -392,6 +399,10 @@ const (
 	PeriodicDeclared         = core.PeriodicDeclared
 	PeriodicHistorySize      = core.PeriodicHistorySize
 	PeriodicUpserted         = core.PeriodicUpserted
+	ReasonCancelled          = core.ReasonCancelled
+	ReasonCrashed            = core.ReasonCrashed
+	ReasonFailed             = core.ReasonFailed
+	ReasonSucceeded          = core.ReasonSucceeded
 	SchemaDriftDefault       = core.SchemaDriftDefault
 	SchemaDriftMissing       = core.SchemaDriftMissing
 	SchemaDriftNullability   = core.SchemaDriftNullability
@@ -414,8 +425,6 @@ const (
 
 var (
 	ErrAlreadyEnqueued    = core.ErrAlreadyEnqueued
-	ErrBarrierNoChildren  = core.ErrBarrierNoChildren
-	ErrBarrierTooWide     = core.ErrBarrierTooWide
 	ErrBulkTooLarge       = core.ErrBulkTooLarge
 	ErrBulkUnbounded      = core.ErrBulkUnbounded
 	ErrClaimLost          = core.ErrClaimLost
@@ -430,6 +439,7 @@ var (
 	ErrJobStateChanged    = core.ErrJobStateChanged
 	ErrJobTerminal        = core.ErrJobTerminal
 	ErrMissingKind        = core.ErrMissingKind
+	ErrNoChildren         = core.ErrNoChildren
 	ErrNoLeader           = core.ErrNoLeader
 	ErrNodeDraining       = node.ErrNodeDraining
 	ErrNodeNotFound       = core.ErrNodeNotFound

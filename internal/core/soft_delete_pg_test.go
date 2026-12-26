@@ -71,12 +71,10 @@ func idType(t *testing.T, db Executor) string {
 	return typ
 }
 
-// TestRestoreRacingTheLastChildFiresTheBarrierPostgres runs a restore of a
-// barrier's parent against the finish of its last child, in both orders. Neither
-// sees what the other has not committed, so the second must wait for the first:
-// if both went ahead, the child would find its parent deleted, the restore would
-// find the child pending, and the continuation would never be enqueued.
-func TestRestoreRacingTheLastChildFiresTheBarrierPostgres(t *testing.T) {
+// TestRestoreRacingTheLastChildPostgres runs a restore of a parent against the finish
+// of its last child, in both orders. Both write the parent's row, so the second waits
+// for the first, and the group ends once.
+func TestRestoreRacingTheLastChildPostgres(t *testing.T) {
 	t.Parallel()
 	restore := func(db Executor, parent, _ string) error { return RestoreJob(ctlCtx(), db, parent) }
 	finish := func(db Executor, _, child string) error { return CancelJob(ctlCtx(), db, child) }
@@ -91,7 +89,7 @@ func TestRestoreRacingTheLastChildFiresTheBarrierPostgres(t *testing.T) {
 			t.Run(c.name+", "+s.name, func(t *testing.T) {
 				t.Parallel()
 				db := s.open(t)
-				parent, kids := seedBarrierParent(t, db, 1)
+				parent, kids := seedAwaitedChildren(t, db, 1)
 				require.NoError(t, DeleteJob(ctlCtx(), db, parent))
 
 				tx, err := db.Begin(context.Background())
@@ -212,8 +210,8 @@ func blockedBy(t *testing.T, db Executor, pid int64, done chan error) bool {
 }
 
 // TestPurgeInsideAFinalizeSupersedesItPostgres purges the job after its
-// attempt's finalize has read the run and before it reads the job's routing for
-// a barrier, the one read of the job row the finalize makes outside its fence.
+// attempt's finalize has read the run and before it writes the job's row, while it looks
+// for the live children of a job that has something follow them.
 func TestPurgeInsideAFinalizeSupersedesItPostgres(t *testing.T) {
 	t.Parallel()
 	for _, s := range postgresIDSchemas() {
@@ -230,14 +228,14 @@ func TestPurgeInsideAFinalizeSupersedesItPostgres(t *testing.T) {
 			attempt := db.session()
 			purged := false
 			hookStatements(t, attempt, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-				if query != barrierRoutingSQL {
+				if query != liveChildPostgresSQL() || purged {
 					return nil
 				}
 				purged = true
 				return PurgeJob(ctlCtx(), db, raw.ID)
 			}})
 			out, err := NewPostgresDriver(attempt).Finalize(ctx, raw, runID, Result{
-				FollowUps: []FollowUp{{Kind: "lost.child", Parent: true}}, Barrier: &Barrier{Kind: "lost.after"},
+				FollowUps: []FollowUp{{Kind: "lost.child", Parent: true}}, OnChildrenEnd: []Continuation{{On: EndAny, Kind: "lost.after"}},
 			}, nil, time.Now())
 			require.NoError(t, err)
 			require.True(t, purged)

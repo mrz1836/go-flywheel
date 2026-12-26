@@ -129,8 +129,9 @@ func (d *sqliteDriver) Sweep(ctx context.Context, now time.Time) (int, error) {
 //
 // It is a SELECT of the oldest expired leases followed by an UPDATE per state
 // the reclaim applies, all inside the caller's transaction — structurally the
-// same shape as this dialect's Dequeue, for the same reason: without a
-// RETURNING-capable UPDATE the rows have to be read before they are written.
+// same shape as this dialect's Dequeue, for the same reason: SQLite's UPDATE has no
+// LIMIT and no order, so the batch has to be chosen before it is written. Each update
+// reads back which of its jobs something follows.
 // The SELECT reads each job's attempt against its budget (attempt >=
 // max_attempts, the rule a failed attempt's finalize applies), which splits the
 // batch into the jobs to discard (reclaimDiscardUpdate) and the jobs to return
@@ -172,6 +173,7 @@ func (d *sqliteDriver) reclaimExpired(
 		rows[i].State = string(StateAvailable)
 		available = append(available, rows[i].ID)
 	}
+	hasNext := make(map[string]bool, len(rows))
 	for _, group := range []struct {
 		ids []string
 		upd map[string]any
@@ -184,9 +186,15 @@ func (d *sqliteDriver) reclaimExpired(
 		}
 		var a sqlArgs
 		set := setList(&a, group.upd)
-		if _, err := ex.Exec(ctx, fmt.Sprintf(reclaimJobsSQL, set, a.bindList(group.ids)), a.vals...); err != nil {
+		var id string
+		var next bool
+		if err := scanEach(ctx, ex, []any{&id, &next}, func() { hasNext[id] = next },
+			fmt.Sprintf(reclaimJobsSQL, set, a.bindList(group.ids)), a.vals...); err != nil {
 			return nil, fmt.Errorf("jobs: reclaim jobs: %w", err)
 		}
+	}
+	for i := range rows {
+		rows[i].HasNext = hasNext[rows[i].ID]
 	}
 	return inReclaimOrder(rows), nil
 }
@@ -198,9 +206,10 @@ const expiredLeasesSQL = `SELECT id, kind, queue, attempt, max_attempts, parent_
 	`WHERE state = $1 AND leased_until < $2 AND deleted_at IS NULL ORDER BY leased_until LIMIT %d`
 
 // reclaimJobsSQL applies one reclaim column set (reclaimUpdate or
-// reclaimDiscardUpdate) to the jobs it names that are not soft-deleted: the
-// first %s is the SET list (setList), the second the ids.
-const reclaimJobsSQL = `UPDATE jobs SET %s WHERE id IN %s AND deleted_at IS NULL`
+// reclaimDiscardUpdate) to the jobs it names that are not soft-deleted, and reads back
+// whether something follows each (hasNextSQL): the first %s is the SET list (setList),
+// the second the ids.
+const reclaimJobsSQL = `UPDATE jobs SET %s WHERE id IN %s AND deleted_at IS NULL RETURNING id, ` + hasNextSQL
 
 // selectExpiredLeases reads expiredLeasesSQL on ex into reclaim rows, and closes
 // its rows before it returns, so the reclaim's updates can run on the same

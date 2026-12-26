@@ -105,9 +105,9 @@ type mixPlan struct {
 	SlowShare          float64
 	// Bulk reports whether this mix seeds through the bulk path.
 	Bulk bool
-	// Barrier reports whether each parent declares a fan-in barrier over its
-	// children, which the runtime completes with one continuation per parent.
-	Barrier bool
+	// Group reports whether a continuation follows each parent's children, which adds
+	// one job per parent.
+	Group bool
 	// ParentID, when non-empty, seeds the rows directly as leaf children of that
 	// parent rather than fanning them out at runtime. It is how a replay cohort gets
 	// a lineage to scope ReplayByParent to and a controllable per-child budget.
@@ -115,19 +115,19 @@ type mixPlan struct {
 }
 
 // TotalJobs reports how many jobs the run will process, parents plus children,
-// plus one barrier continuation per parent when the mix declares a barrier. It is
-// what the drain fraction is measured against, so a barrier run's denominator
+// plus one continuation per parent when the mix has them. It is
+// what the drain fraction is measured against, so a group run's denominator
 // counts the continuation the runtime enqueues rather than only the rows it seeded.
 func (p mixPlan) TotalJobs() int {
 	total := p.Rows * (1 + p.Children)
-	if p.Barrier {
+	if p.Group {
 		total += p.Rows
 	}
 	return total
 }
 
 // childCount is how many children each parent fans out: the configured override
-// when set, otherwise the fan-out default. It sizes both the fan-out and barrier
+// when set, otherwise the fan-out default. It sizes both the fan-out and group
 // mixes.
 func childCount(cfg Config) int {
 	if cfg.Children > 0 {
@@ -136,27 +136,24 @@ func childCount(cfg Config) int {
 	return fanOutChildren
 }
 
-// runtimeFanOutCeiling mirrors the runtime's default FollowUpLimit /
-// BarrierMaxChildren (defaultFollowUpLimit, defaultBarrierMaxChildren). It is
-// duplicated here because those defaults are unexported; workDriverOpts only ever
-// raises a bound above it, never lowers one, so a drift in the runtime's default
+// runtimeFanOutCeiling mirrors the runtime's default FollowUpLimit
+// (defaultFollowUpLimit). It is
+// duplicated here because that default is unexported; workDriverOpts only ever
+// raises the bound above it, never lowers it, so a drift in the runtime's default
 // cannot make the harness stricter than the runtime.
 const runtimeFanOutCeiling = 10_000
 
-// workDriverOpts sizes the runner driver's fan-out and barrier bounds to the run's
+// workDriverOpts sizes the runner driver's fan-out bound to the run's
 // child count, so a -children beyond the runtime's default ceiling does not fail
-// every parent's finalize with ErrFollowUpLimit or ErrBarrierTooWide. A run at or
+// every parent's finalize with ErrFollowUpLimit. A run at or
 // below the ceiling gets the zero value, which is exactly the runtime default.
 func workDriverOpts(cfg Config) flywheel.DriverOpts {
 	// The grace is off: a fault that expires leases and sweeps by hand (see
 	// Harness.reclaimExpired) expects the reclaim to happen at once.
 	opts := flywheel.DriverOpts{ReclaimGrace: -1}
 	c := childCount(cfg)
-	if (cfg.Mix == WorkloadFanOut || cfg.Mix == WorkloadBarrier) && c > runtimeFanOutCeiling {
+	if (cfg.Mix == WorkloadFanOut || cfg.Mix == WorkloadGroup) && c > runtimeFanOutCeiling {
 		opts.FollowUpLimit = c
-	}
-	if cfg.Mix == WorkloadBarrier && c > runtimeFanOutCeiling {
-		opts.BarrierMaxChildren = c
 	}
 	return opts
 }
@@ -187,13 +184,13 @@ func plan(cfg Config) mixPlan {
 			p.Children = childCount(cfg)
 			p.Rows = max(1, cfg.Jobs/(1+p.Children))
 		}
-	case WorkloadBarrier:
-		// The same fan-out shape, plus a barrier: each parent declares a
-		// continuation over its children. The continuation is one extra job per
+	case WorkloadGroup:
+		// The same fan-out shape, plus a join: a continuation follows each parent's
+		// children. The continuation is one extra job per
 		// parent, so the parent budget leaves room for it — one parent per
 		// (2 + children) jobs — keeping the run's total near Config.Jobs.
 		p.Children = childCount(cfg)
-		p.Barrier = true
+		p.Group = true
 		p.Rows = max(1, cfg.Jobs/(2+p.Children))
 	case WorkloadMixedSpeed:
 		base := cfg.WorkDuration

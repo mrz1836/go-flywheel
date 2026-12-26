@@ -194,7 +194,7 @@ func TestCompleteTxConflictIsASnooze(t *testing.T) {
 
 // The statements a CompleteTx of a child can lose at, as normalizeSQL writes them.
 const (
-	// parentLockSQL is the update of the parent whose barrier the child may complete.
+	// parentLockSQL is the update of the parent whose group the child may end.
 	parentLockSQL = "UPDATE jobs SET updated_at"
 	// ownRowSQL is the update of the job's own row.
 	ownRowSQL = finalizeSQL
@@ -222,7 +222,7 @@ func completeTxConflictSuite(t *testing.T, open dbOpener) {
 		}
 	}
 	opaque := func(err error) error { return fmt.Errorf("post the entry: %v", err) } //nolint:errorlint // what a worker may do
-	const lockText = "post the entry: jobs: complete in transaction: jobs: lock barrier parent: sqlstate 40001"
+	const lockText = "post the entry: jobs: complete in transaction: jobs: lock the parent of a group: sqlstate 40001"
 
 	for name, tc := range map[string]struct {
 		fails      string
@@ -264,7 +264,7 @@ func completeTxConflictSuite(t *testing.T, open dbOpener) {
 		"a deadlock": {
 			fails: parentLockSQL, with: sqlStateError("40P01"), work: returns(Result{}, opaque),
 			state: StateScheduled, outcome: OutcomeSnooze,
-			text: "post the entry: jobs: complete in transaction: jobs: lock barrier parent: sqlstate 40P01",
+			text: "post the entry: jobs: complete in transaction: jobs: lock the parent of a group: sqlstate 40P01",
 		},
 		"a deadlock on the job's own row": {
 			fails: ownRowSQL, with: sqlStateError("40P01"), work: returns(Result{}, opaque),
@@ -298,7 +298,7 @@ func completeTxConflictSuite(t *testing.T, open dbOpener) {
 			db := open(t)
 			d := driverForTest(t, db)
 			ctx := t.Context()
-			parentID := declareBarrierOn(t, ctx, d, db, "conflict-parent", 1)
+			parentID := declareGroupOn(t, ctx, d, db, "conflict-parent", 1)
 
 			var told []RunOutcome
 			var toldClass ErrorClass
@@ -356,4 +356,63 @@ func completeTxConflictSuite(t *testing.T, open dbOpener) {
 type classifiedLedgerWorker struct {
 	ledgerWorker
 	Classifier
+}
+
+// TestSweepRerunsAfterAConflict runs a sweep's batch again when it loses to another
+// transaction: the jobs it reclaims would otherwise wait for the next sweep, and stay
+// with a runner that is gone.
+func TestSweepRerunsAfterAConflict(t *testing.T) {
+	t.Parallel()
+	sweepConflictSuite(t, sqliteOpener)
+}
+
+// sweepConflictSuite sweeps a crashed last attempt while the statements that crash its
+// run stub fail, on a database open builds: the batch is run again at most
+// replayBatchRetries times, and reports nothing for the tries that lost.
+func sweepConflictSuite(t *testing.T, open dbOpener) {
+	t.Helper()
+	const stubs = "WITH u AS (UPDATE job_runs"
+	setUp := func(t *testing.T) (db Executor, d Driver, jobID, prefix string) {
+		t.Helper()
+		db, prefix = open(t), stubs
+		if dialectOf(db) == DialectSQLite {
+			prefix = "UPDATE job_runs"
+		}
+		e := newMoveEnv(t, db.(*testDB))
+		e.onEnd = []Continuation{{On: EndFailure, Kind: "after"}}
+		raw, _ := e.claim(t, 1)
+		return db, e.d, raw.ID, prefix
+	}
+	sweep := func(d Driver) (n int, swept []SweptJob, err error) {
+		ctx, report := withSweepReport(context.Background())
+		n, err = d.Sweep(ctx, time.Now().Add(2*crashLease))
+		return n, report.list(), err
+	}
+
+	for _, state := range []string{"40P01", "40001"} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+			db, d, jobID, prefix := setUp(t)
+			sent := loseStatements(t, db, prefix, replayBatchRetries, sqlStateError(state))
+			n, swept, err := sweep(d)
+			require.NoError(t, err)
+			assert.EqualValues(t, replayBatchRetries+1, sent.Load())
+			assert.Equal(t, 1, n)
+			require.Len(t, swept, 1, "each job is reported once")
+			assert.Equal(t, jobID, swept[0].JobID)
+			assert.EqualValues(t, 1, countJobsOfKind(t, db, "after"))
+		})
+	}
+
+	t.Run("one that keeps losing", func(t *testing.T) {
+		t.Parallel()
+		db, d, jobID, prefix := setUp(t)
+		sent := loseStatements(t, db, prefix, 1000, sqlStateError("40P01"))
+		n, swept, err := sweep(d)
+		require.ErrorIs(t, err, sqlStateError("40P01"))
+		assert.EqualValues(t, replayBatchRetries+1, sent.Load())
+		assert.Zero(t, n)
+		assert.Empty(t, swept)
+		assert.Equal(t, string(StateRunning), jobState(t, db, jobID), "the next sweep finds it as it was")
+	})
 }

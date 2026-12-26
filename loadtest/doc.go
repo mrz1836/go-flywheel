@@ -82,7 +82,7 @@
 // runs and once more after every process has stopped: no job is lost (none
 // disappears sooner than retention could have removed it), no job runs twice at
 // once, every effect key is applied once, every transactional enqueue agrees
-// with its transaction, every fan-out and barrier parent got exactly its
+// with its transaction, every fan-out and group parent got exactly its
 // children, every fault recovered, and no process exited unexplained. It also
 // judges whether each pruned table stopped growing, by comparing its high-water
 // mark in the run's final third with the one in its middle third. Each check is

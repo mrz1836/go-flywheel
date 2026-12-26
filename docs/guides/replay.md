@@ -48,6 +48,11 @@ budget only if it never snoozed: every snooze raised it by one. Set `Budget` to 
 is never lowered: it is the `job_runs(job_id, attempt)` audit key, so the replay's runs continue the sequence
 rather than colliding with the recorded failures.
 
+**Replaying a group's children ends the group again.** When the last of them has ended, [what follows
+them](what-runs-next.md) is enqueued once more, and it sees how all the children stand then. A replay in several batches
+can end the group once per batch, when one batch has finished before the next one starts. To have one end, raise
+`BatchSize` until one batch holds them all, or [pause the queue](nodes-and-queues.md#nodes-and-queue-pause) first.
+
 <br>
 
 ## What a replay leaves alone
@@ -118,4 +123,4 @@ the jobs are claimed once they are due: for that, give the runner a limiter (see
 
 ---
 
-**Next: [Limits and admission](limits-and-admission.md)** · [All documentation](../README.md) · Related: [Job controls](job-controls.md), [Batches and barriers](batches-and-barriers.md), [Deploys and job kinds](deploys-and-kinds.md)
+**Next: [Limits and admission](limits-and-admission.md)** · [All documentation](../README.md) · Related: [Job controls](job-controls.md), [What runs next](what-runs-next.md), [Deploys and job kinds](deploys-and-kinds.md)

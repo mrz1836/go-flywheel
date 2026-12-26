@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 	"strings"
 )
@@ -14,20 +15,46 @@ type transition struct {
 	// leaves it nil: only the parent of a job that ended matters.
 	ParentJobID *string
 	From, To    JobState
-	// Metadata is the job's metadata when a finalize made the move, whose claim
-	// already holds it: a continuation the move fires inherits its trace context.
-	// The sweep and the controls don't read it, and leave it nil.
-	Metadata []byte
-	// NoChildEnqueued is set by a finalize that declared a barrier and enqueued none
-	// of the children, since other jobs held their unique keys. None is left whose
-	// end would fire the barrier, so the job's own barrier is checked with its own
-	// end.
-	NoChildEnqueued bool
+	// Reason is why the job ended, when the move ended it.
+	Reason EndReason
+	// HasNext is whether the job has a list of what follows it, on_end or
+	// on_children_end, read back by the update that moved it (hasNextSQL). Without one,
+	// the job's own end sends no statement.
+	HasNext bool
+	// RunID, ErrorClass and Error are how the job's last attempt went, when a finalize
+	// or the sweep ended the job: they know, and a finalize writes its run after the
+	// step. RunID is empty for any other path, and the step reads the run.
+	RunID      string
+	ErrorClass ErrorClass
+	Error      string
+	// ByAttempt is set by a finalize: the attempt itself ended the job, and has returned.
+	ByAttempt bool
 }
 
+// hasNextSQL reads a transition's HasNext back from the update of a jobs row.
+const hasNextSQL = `(on_end IS NOT NULL OR on_children_end IS NOT NULL)`
+
 // ended reports whether the move finished a job that had not finished.
-func (t transition) ended() bool {
+func (t *transition) ended() bool {
 	return !isTerminalStateString(string(t.From)) && isTerminalStateString(string(t.To))
+}
+
+// revived reports whether the move put a finished job back to work.
+func (t *transition) revived() bool {
+	return isTerminalStateString(string(t.From)) && !isTerminalStateString(string(t.To))
+}
+
+// attemptMayRun reports whether the job was ended from outside while an attempt held
+// it, by a cancel or by the sweep, so that its worker may not have returned.
+func (t *transition) attemptMayRun() bool { return t.From == StateRunning && !t.ByAttempt }
+
+// lastRun is how the job's last attempt went, as the move tells it.
+func (t *transition) lastRun() lastRun {
+	run := lastRun{ID: t.RunID, Class: t.ErrorClass, Message: t.Error}
+	if t.Reason == ReasonCrashed {
+		run.Outcome = OutcomeCrashed
+	}
+	return run
 }
 
 // afterTransitions reacts to moves already written on ex, in the same
@@ -42,57 +69,145 @@ func (t transition) ended() bool {
 // The controls that only hold, move, prioritize or remove a job don't either.
 //
 // moved is one move from a finalize and up to a batch of them from a sweep or a
-// batched control, each job at most once. A job that ended may have been its
-// parent's last child still pending, so each distinct parent of the jobs that
-// ended has its barrier checked (fireBarrierIfCompleteOn), once and in id order:
-// two calls whose jobs share parents then lock those parents' rows in the same
-// order.
+// batched control, each job at most once. In order:
 //
-// The call is on every finalize's path. For a job without a parent it sends no
-// statement and builds nothing, which is why it takes no clock: reading one is work,
-// and only a check that fires needs it.
+//   - The jobs that ended have their on_end continuations inserted (enqueueOnEnd).
+//   - The finished jobs that were put back to work forget a group that has been judged
+//     (forgetEndedGroups).
+//   - The groups that may have ended are judged, once each and the parent with the
+//     highest id first: that of each parent a child of which ended, and that of each
+//     job that ended itself. Two calls whose jobs share parents then lock those parents'
+//     rows in the same order. An id is higher the later its job was inserted, so the
+//     order goes from children up to their ancestors, as the end of a single job does.
 //
-// fired is the ids of the parents whose barrier the call fired, in id order. A
-// cancel that goes on in batches needs them: the continuation is a pending child
-// of the parent it follows, and the next batch would cancel it.
-func afterTransitions(ctx context.Context, ex Executor, moved []transition) (fired []string, err error) {
+// The call is on every finalize's path. For a job without a parent and without a list
+// it sends no statement and builds nothing.
+func afterTransitions(ctx context.Context, ex Executor, moved []transition) error {
 	if hook := transitionHookFrom(ctx); hook != nil {
 		// A copy, so that the caller's moves need not outlive the call.
 		hook(append([]transition(nil), moved...))
 	}
 
-	// checks pairs each parent to check with the move that asks for it, by index.
-	type check struct {
-		parentID string
-		by       int
-	}
-	var checks []check
+	var (
+		ended     []int
+		revived   []string
+		parentIDs []string
+	)
 	for i := range moved {
-		if !moved[i].ended() {
-			continue
-		}
-		if moved[i].NoChildEnqueued {
-			checks = append(checks, check{moved[i].JobID, i})
-		}
-		if moved[i].ParentJobID != nil {
-			checks = append(checks, check{*moved[i].ParentJobID, i})
-		}
-	}
-	slices.SortStableFunc(checks, func(a, b check) int { return strings.Compare(a.parentID, b.parentID) })
-	for i, c := range checks {
-		if i+1 < len(checks) && checks[i+1].parentID == c.parentID {
-			continue // The last of the parent's children to have moved spawns its continuation.
-		}
-		by := moved[c.by]
-		ok, err := fireBarrierIfCompleteOn(ctx, ex, c.parentID, by.JobID, by.Metadata)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			fired = append(fired, c.parentID)
+		m := &moved[i]
+		switch {
+		case m.ended():
+			if m.HasNext {
+				ended = append(ended, i)
+			}
+			if m.ParentJobID != nil {
+				parentIDs = append(parentIDs, *m.ParentJobID)
+			}
+		case m.HasNext && m.revived():
+			revived = append(revived, m.JobID)
 		}
 	}
-	return fired, nil
+	var own []group
+	if len(ended) > 0 {
+		var err error
+		if own, err = enqueueOnEnd(ctx, ex, moved, ended); err != nil {
+			return err
+		}
+	}
+	if len(revived) > 0 {
+		if err := forgetEndedGroups(ctx, ex, revived); err != nil {
+			return err
+		}
+	}
+	if len(parentIDs) == 0 && len(own) == 0 {
+		return nil
+	}
+	return judgeGroups(ctx, ex, moved, parentIDs, own)
+}
+
+// group is one group that may have ended.
+type group struct {
+	parentID string
+	// parent and move are set when the call's moves ended the parent itself: its row is
+	// written and read already, so nothing else can judge the group before the commit.
+	parent *followedJob
+	move   transition
+}
+
+// judgeGroups judges the groups of parentIDs, each the parent of a child that ended in
+// moved, and own, those of the jobs that ended in moved and have a list for the end of
+// their children.
+func judgeGroups(ctx context.Context, ex Executor, moved []transition, parentIDs []string, own []group) error {
+	groups := own
+	if len(parentIDs) > 0 {
+		parentIDs = slices.DeleteFunc(parentIDs, func(id string) bool {
+			return slices.ContainsFunc(own, func(g group) bool { return g.parentID == id })
+		})
+		slices.Sort(parentIDs)
+		parentIDs = slices.Compact(parentIDs)
+	}
+	var gates map[string]openGate
+	if len(parentIDs) > 0 {
+		var err error
+		if gates, err = readGates(ctx, ex, parentIDs); err != nil {
+			return err
+		}
+		for _, id := range parentIDs {
+			if g := gates[id]; g.declared || g.unsettled {
+				groups = append(groups, group{parentID: id})
+			}
+		}
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	slices.SortFunc(groups, func(a, b group) int { return strings.Compare(b.parentID, a.parentID) })
+
+	// The run of a child that is being finalized is recorded after the step.
+	ending := ""
+	if len(moved) == 1 && moved[0].ByAttempt {
+		ending = moved[0].RunID
+	}
+	for _, g := range groups {
+		if g.parent == nil {
+			ready, err := groupDeclared(ctx, ex, g.parentID, gates[g.parentID])
+			if err == nil && ready {
+				ready, err = lockGroup(ctx, ex, g.parentID)
+			}
+			if err != nil {
+				return err
+			}
+			if !ready {
+				continue
+			}
+		}
+		if err := endGroup(ctx, ex, g, ending); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// stepLoggerKey is the context key the logger of whoever ends a job travels under: the
+// Runner's or the Scheduler's.
+type stepLoggerKey struct{}
+
+// withStepLogger returns ctx carrying log, for what the step has to warn about. A nil
+// log returns ctx unchanged.
+func withStepLogger(ctx context.Context, log *slog.Logger) context.Context {
+	if log == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, stepLoggerKey{}, log)
+}
+
+// stepLoggerFrom returns the logger ctx carries, or slog.Default for a control, which
+// has none.
+func stepLoggerFrom(ctx context.Context) *slog.Logger {
+	if log, ok := ctx.Value(stepLoggerKey{}).(*slog.Logger); ok {
+		return log
+	}
+	return slog.Default()
 }
 
 // transitionHookKey is the context key a test's hook on afterTransitions travels

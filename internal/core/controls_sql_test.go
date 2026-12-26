@@ -1256,8 +1256,7 @@ func controlStatementSuite(t *testing.T, open dbOpener) {
 		{"PauseJob", func() error { return PauseJob(ctx, db, toPause) }, tx("SELECT", "UPDATE", "INSERT")},
 		{"ResumeJob", func() error { return ResumeJob(ctx, db, toResume) }, tx("SELECT", "UPDATE", "INSERT")},
 		{"DeleteJob", func() error { return DeleteJob(ctx, db, toDelete) }, tx("SELECT", "UPDATE", "INSERT")},
-		// The restore's second read is the barrier gate.
-		{"RestoreJob", func() error { return RestoreJob(ctx, db, toDelete) }, tx("SELECT", "UPDATE", "SELECT", "INSERT")},
+		{"RestoreJob", func() error { return RestoreJob(ctx, db, toDelete) }, tx("SELECT", "UPDATE", "INSERT")},
 		{"RestoreJob, not deleted", func() error { return RestoreJob(ctx, db, toDelete) }, tx("SELECT")},
 		// The lock, the read of its runs' finish entries (none), its run logs,
 		// runs and row.
