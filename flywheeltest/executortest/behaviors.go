@@ -147,11 +147,9 @@ func poolBegins(t *testing.T, s *suite) {
 const lockWait = 100 * time.Millisecond
 
 // beginTakesTheWriteLock: on SQLite a transaction the pool begins is a write from
-// its start, before its first statement, so a second one can't begin beside it.
+// its start, before its first statement, so a second one can't begin beside it. A
+// PostgreSQL transaction locks the rows it writes, so the suite has no such case there.
 func beginTakesTheWriteLock(t *testing.T, s *suite) {
-	if s.Dialect != flywheel.DialectSQLite {
-		t.Skip("only SQLite has one writer at a time: a PostgreSQL transaction locks the rows it writes")
-	}
 	b, ok := s.Pool.Exec.(flywheel.Beginner)
 	if !ok {
 		t.Skipf("Pool.Exec (%T) is not a flywheel.Beginner: the runtime begins no transaction on it", s.Pool.Exec)

@@ -11,7 +11,8 @@
 //   - on a pool, each write lands on its own, and a pool that can open a
 //     transaction (flywheel.Beginner) commits and rolls one back;
 //   - on SQLite, a transaction the pool opens takes the write lock as it begins,
-//     so a second one can't begin beside it. Give the suite a pool that can open a
+//     so a second one can't begin beside it. PostgreSQL has no such lock, and a run
+//     on it has no such case. Give the suite a pool that can open a
 //     second connection: on one that can't, the second transaction never gets as
 //     far as the lock;
 //   - a unique-key collision, including one with a soft-deleted holder, names

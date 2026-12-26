@@ -4,12 +4,14 @@ package executortest_test
 
 import (
 	"database/sql"
+	"strings"
 	"testing"
 
 	_ "github.com/jackc/pgx/v5/stdlib" // the database/sql driver the SQL factory opens, registered as "pgx"
 	flywheel "github.com/mrz1836/go-flywheel"
 	"github.com/mrz1836/go-flywheel/flywheeltest"
 	"github.com/mrz1836/go-flywheel/flywheeltest/executortest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,9 +30,20 @@ func postgresSQL(t *testing.T) flywheel.Executor {
 // returns.
 func postgresExecutor(t *testing.T) flywheel.Executor { return flywheeltest.NewPostgresIsolatedDB(t) }
 
+// TestExecutorConformanceSQLPostgres also proves the suite opens one database a case,
+// and has no case for a behavior that only SQLite has.
 func TestExecutorConformanceSQLPostgres(t *testing.T) {
 	t.Parallel()
-	executortest.Run(t, executorFactory(postgresSQL))
+	open := executorFactory(postgresSQL)
+	opened := map[string]int{}
+	executortest.Run(t, func(t *testing.T) executortest.DB {
+		opened[strings.TrimPrefix(t.Name(), "TestExecutorConformanceSQLPostgres/")]++
+		return open(t)
+	})
+	assert.NotContains(t, opened, "begin_takes_the_write_lock")
+	for name, times := range opened {
+		assert.Equal(t, 1, times, name)
+	}
 }
 
 func TestExecutorConformanceFlywheeltestPostgres(t *testing.T) {

@@ -58,35 +58,47 @@ type Tx struct {
 type behavior struct {
 	name string
 	run  func(t *testing.T, s *suite)
+	// only is the one dialect that has the behavior, or empty when both do.
+	only flywheel.Dialect
 }
 
 // behaviors lists the suite in the order Run runs it.
 func behaviors() []behavior {
 	return []behavior{
-		{"transaction commit", transactionCommit},
-		{"transaction rollback", transactionRollback},
-		{"pool", poolWrites},
-		{"pool begins", poolBegins},
-		{"begin takes the write lock", beginTakesTheWriteLock},
-		{"collisions", collisions},
-		{"batch collisions", batchCollisions},
-		{"chunk sizes", chunkSizes},
-		{"json", jsonColumns},
-		{"null columns", nullColumns},
-		{"timestamps", timestamps},
-		{"errors", errorMapping},
-		{"context cancellation", contextCancellation},
-		{"statement count", statementCount},
+		{name: "transaction commit", run: transactionCommit},
+		{name: "transaction rollback", run: transactionRollback},
+		{name: "pool", run: poolWrites},
+		{name: "pool begins", run: poolBegins},
+		{name: "begin takes the write lock", run: beginTakesTheWriteLock, only: flywheel.DialectSQLite},
+		{name: "collisions", run: collisions},
+		{name: "batch collisions", run: batchCollisions},
+		{name: "chunk sizes", run: chunkSizes},
+		{name: "json", run: jsonColumns},
+		{name: "null columns", run: nullColumns},
+		{name: "timestamps", run: timestamps},
+		{name: "errors", run: errorMapping},
+		{name: "context cancellation", run: contextCancellation},
+		{name: "statement count", run: statementCount},
 	}
 }
 
 // Run runs every behavior of the suite as a subtest of t, each on a fresh
-// database from open.
+// database from open. One that only the other dialect has is no subtest.
 func Run(t *testing.T, open Factory) {
 	t.Helper()
+	var dialect flywheel.Dialect // as the first subtest's database says
 	for _, b := range behaviors() {
+		if b.only != "" && dialect != "" && b.only != dialect {
+			continue
+		}
 		t.Run(b.name, func(t *testing.T) {
-			b.run(t, newSuite(t, open(t)))
+			s := newSuite(t, open(t))
+			dialect = s.Dialect
+			if b.only != "" && b.only != dialect {
+				// Only when go test's -run picks this subtest alone.
+				t.Skipf("only a %s database has this behavior", b.only)
+			}
+			b.run(t, s)
 		})
 	}
 }
