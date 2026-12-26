@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -27,7 +28,8 @@ func (busyArgs) Kind() string { return "test.busy" }
 
 // busyFile is a SQLite file with a runner's pool on it, and a handle of its own
 // that takes the file as another process does. Its connections wait a second for
-// the file. The tests run in a bubble, where the waiting takes no time.
+// the file. The tests run in a bubble, where the waiting takes no time: the file is a
+// playedFile.
 type busyFile struct {
 	db       *testDB
 	other    *testDB
@@ -44,11 +46,16 @@ func openBusyFile(t *testing.T) *busyFile {
 // openBusyFileWaiting is openBusyFile whose connections wait for the file for wait.
 func openBusyFileWaiting(t *testing.T, wait time.Duration) *busyFile {
 	t.Helper()
-	dsn := fileDSN(t, fmt.Sprintf("_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(%d)", wait.Milliseconds()))
-	f := &busyFile{
-		db: openTestDB(t, "sqlite", dsn), other: openTestDB(t, "sqlite", dsn),
-		logs: &captureHandler{}, observer: &recordingObserver{},
-	}
+	file := newPlayedFile(t, wait)
+	db, _ := file.open(t)
+	other, _ := file.open(t)
+	return newBusyFile(t, db, other)
+}
+
+// newBusyFile is the busyFile of two handles on one file.
+func newBusyFile(t *testing.T, db, other *sql.DB) *busyFile {
+	t.Helper()
+	f := &busyFile{db: newTestDB(db), other: newTestDB(other), logs: &captureHandler{}, observer: &recordingObserver{}}
 	require.NoError(t, Migrate(t.Context(), f.db))
 	return f
 }
@@ -67,10 +74,10 @@ func (f *busyFile) take(t *testing.T, d time.Duration, statements ...func(tx Exe
 // prefix is about to run on the runner's pool.
 func (f *busyFile) takeBefore(t *testing.T, prefix string, d time.Duration) {
 	t.Helper()
-	var once sync.Once
+	var taken atomic.Bool
 	hookStatements(t, f.db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-		if strings.HasPrefix(normalizeSQL(query), prefix) {
-			once.Do(func() { f.take(t, d) })
+		if strings.HasPrefix(normalizeSQL(query), prefix) && !taken.Swap(true) {
+			f.take(t, d)
 		}
 		return nil
 	}})
@@ -200,11 +207,16 @@ func TestFinalizeRetriesABusyFile(t *testing.T) {
 		}
 		var atOnce sync.WaitGroup
 		atOnce.Add(jobs)
-		var once sync.Once
+		var last atomic.Int64
+		held := make(chan struct{})
 		require.NoError(t, drain(t, f.runner(t, func(context.Context, *Job[busyArgs]) (Result, error) {
 			atOnce.Done()
 			atOnce.Wait()
-			once.Do(func() { f.take(t, 3500*time.Millisecond) })
+			if last.Add(1) == jobs {
+				f.take(t, 3500*time.Millisecond)
+				close(held)
+			}
+			<-held
 			return Result{}, nil
 		}, func(cfg *RunnerConfig) { cfg.Concurrency = jobs })))
 
@@ -228,6 +240,32 @@ func TestFinalizeRetriesABusyFile(t *testing.T) {
 			assert.Equal(t, 1, n, "job %s warned once, at its first failure", id)
 		}
 	})
+}
+
+// TestFinalizeRetriesAFileThatIsReallyHeld is TestFinalizeRetriesABusyFile in real
+// time, against SQLite's own lock: the file is let go once a finalize has met it.
+func TestFinalizeRetriesAFileThatIsReallyHeld(t *testing.T) {
+	t.Parallel()
+	dsn := fileDSN(t, "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(50)")
+	f := newBusyFile(t, openTestDB(t, "sqlite", dsn).sql, openTestDB(t, "sqlite", dsn).sql)
+	id := f.insert(t)
+	r := f.runner(t, func(context.Context, *Job[busyArgs]) (Result, error) {
+		tx := beginTx(t, f.other)
+		go func() {
+			for len(f.logs.recordsFor(busyRetryMessage)) == 0 && t.Context().Err() == nil {
+				time.Sleep(time.Millisecond)
+			}
+			assert.NoError(t, tx.Commit(context.Background()))
+		}()
+		return Result{}, nil
+	})
+	require.NoError(t, drain(t, r))
+
+	assert.EqualValues(t, 1, f.calls.Load(), "the worker ran once")
+	f.requireOneRun(t, id, StateSucceeded, OutcomeSuccess)
+	assert.Len(t, f.observer.finishes, 1)
+	require.Len(t, f.logs.recordsFor(busyRetryMessage), 1)
+	assert.Equal(t, "finalize", f.logs.recordsFor(busyRetryMessage)[0].attrs["write"].String())
 }
 
 // TestFinalizeGivesUpAfterALease proves a runner whose file stays busy gives a
@@ -753,14 +791,12 @@ func TestRunStubWhoseClaimWasTakenRunsNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := openBusyFile(t)
 		id := f.insert(t)
-		var once sync.Once
+		var swept atomic.Bool
 		hookStatements(t, f.db, stmtHook{before: func(_ context.Context, query string, _ []any) error {
-			if strings.HasPrefix(normalizeSQL(query), "INSERT INTO job_runs") {
-				once.Do(func() {
-					// Another process sweeps the job, and holds the file a little longer.
-					f.take(t, 1500*time.Millisecond, func(tx Executor) {
-						mustExec(t, tx, `UPDATE jobs SET state = 'available', lease_token = NULL, leased_until = NULL WHERE id = $1`, id)
-					})
+			if strings.HasPrefix(normalizeSQL(query), "INSERT INTO job_runs") && !swept.Swap(true) {
+				// Another process sweeps the job, and holds the file a little longer.
+				f.take(t, 1500*time.Millisecond, func(tx Executor) {
+					mustExec(t, tx, `UPDATE jobs SET state = 'available', lease_token = NULL, leased_until = NULL WHERE id = $1`, id)
 				})
 			}
 			return nil

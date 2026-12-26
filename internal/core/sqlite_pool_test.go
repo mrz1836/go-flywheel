@@ -47,6 +47,14 @@ func notesOn(t testing.TB, db *sql.DB) *sqliteDBPool {
 	return ex
 }
 
+// openPlayedNotes is openNotes on a playedFile.
+func openPlayedNotes(t testing.TB, file *playedFile, maxOpen int) (*sql.DB, *sqliteDBPool, *sqliteFaults) {
+	t.Helper()
+	db, faults := file.open(t)
+	db.SetMaxOpenConns(maxOpen)
+	return db, notesOn(t, db), faults
+}
+
 const insertNote = `INSERT INTO notes (id) VALUES ($1)`
 
 // noteIDs returns the ids in notes, in the order they were written.
@@ -1388,14 +1396,14 @@ func TestSQLiteBurstOfWritersAllGetTheirTurn(t *testing.T) {
 // seconds after a transaction opened, not after they came.
 func TestSQLiteWriterWaitingForTheFileHoldsNobodyUpInVain(t *testing.T) {
 	t.Parallel()
-	patient := "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(30000)"
+	const patient = 30 * time.Second
 
 	t.Run("and then it finishes", func(t *testing.T) {
 		t.Parallel()
-		dsn := fileDSN(t, patient)
+		file := newPlayedFile(t, patient)
 		synctest.Test(t, func(t *testing.T) {
-			_, ex := openNotes(t, dsn, 0)
-			_, other := openNotes(t, dsn, 0)
+			_, ex, _ := openPlayedNotes(t, file, 0)
+			_, other, _ := openPlayedNotes(t, file, 0)
 			// One that has ended long ago counts for nothing either.
 			require.NoError(t, mustBegin(t, t.Context(), ex).Commit(t.Context()))
 			time.Sleep(time.Second)
@@ -1425,10 +1433,10 @@ func TestSQLiteWriterWaitingForTheFileHoldsNobodyUpInVain(t *testing.T) {
 
 	t.Run("and then it stays open", func(t *testing.T) {
 		t.Parallel()
-		dsn := fileDSN(t, patient)
+		file := newPlayedFile(t, patient)
 		synctest.Test(t, func(t *testing.T) {
-			_, ex := openNotes(t, dsn, 0)
-			_, other := openNotes(t, dsn, 0)
+			_, ex, _ := openPlayedNotes(t, file, 0)
+			_, other, _ := openPlayedNotes(t, file, 0)
 			outside := mustBegin(t, t.Context(), other)
 			begun := make(chan TxExecutor, 1)
 			go func() { begun <- mustBegin(t, t.Context(), ex) }()
@@ -1527,10 +1535,10 @@ func TestSQLiteWritersInLineShareAWait(t *testing.T) {
 		for next, call := range calls {
 			t.Run(name+", "+next, func(t *testing.T) {
 				t.Parallel()
-				dsn := fileDSN(t, walSettings)
+				file := newPlayedFile(t, 5*time.Second)
 				synctest.Test(t, func(t *testing.T) {
-					db, ex := openNotes(t, dsn, 1)
-					_, other := openNotes(t, dsn, 0)
+					db, ex, _ := openPlayedNotes(t, file, 1)
+					_, other, _ := openPlayedNotes(t, file, 0)
 					block(t, db, other)
 
 					start := time.Now()
@@ -1579,10 +1587,10 @@ func TestSQLiteOneWaitInVainFailsOneWriter(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			dsn := fileDSN(t, walSettings)
+			file := newPlayedFile(t, 5*time.Second)
 			synctest.Test(t, func(t *testing.T) {
-				db, ex := openNotes(t, dsn, 1)
-				_, other := openNotes(t, dsn, 0)
+				db, ex, _ := openPlayedNotes(t, file, 1)
+				_, other, _ := openPlayedNotes(t, file, 0)
 				letGo := block(t, db, other)
 				var writers sync.WaitGroup
 				errs := make([]error, 6)
@@ -1653,11 +1661,10 @@ func TestSQLiteWritersCountAgainAfterOneHadIt(t *testing.T) {
 	for name, call := range third {
 		t.Run("the file, "+name, func(t *testing.T) {
 			t.Parallel()
-			dsn := fileDSN(t, walSettings)
+			file := newPlayedFile(t, 5*time.Second)
 			synctest.Test(t, func(t *testing.T) {
-				_, other := openNotes(t, dsn, 0)
-				db, faults := openFaults(t, dsn)
-				ex := notesOn(t, db)
+				_, other, _ := openPlayedNotes(t, file, 0)
+				_, ex, faults := openPlayedNotes(t, file, 0)
 				_, err := ex.Exec(t.Context(), insertNote, "taken")
 				require.NoError(t, err)
 				hold := func(d time.Duration) {
@@ -1665,10 +1672,10 @@ func TestSQLiteWritersCountAgainAfterOneHadIt(t *testing.T) {
 					time.AfterFunc(d, func() { _ = tx.Commit(context.Background()) })
 				}
 				hold(12 * time.Second)
-				var once sync.Once
+				var held atomic.Bool
 				faults.before(func(_ int, query string) error {
-					if strings.Contains(query, "('3')") { // the fourth writer's
-						once.Do(func() { hold(6 * time.Second) })
+					if strings.Contains(query, "('3')") && !held.Swap(true) { // the fourth writer's
+						hold(6 * time.Second)
 					}
 					return nil
 				})
@@ -1709,13 +1716,9 @@ func TestSQLiteRefusalAtOnceIsNoWait(t *testing.T) {
 	t.Parallel()
 	dsn := fileDSN(t, walSettings)
 	synctest.Test(t, func(t *testing.T) {
-		_, ex := openNotes(t, dsn, 0)
-		_, other := openNotes(t, dsn, 0)
-		_, err := ex.Exec(t.Context(), insertNote, "read")
-		require.NoError(t, err)
-		reading, err := other.Query(t.Context(), `SELECT id FROM notes`)
-		require.NoError(t, err)
-		require.True(t, reading.Next())
+		db, faults := openFaults(t, dsn)
+		ex := notesOn(t, db)
+		faults.failOn("PRAGMA", errPlayedFileBusy)
 
 		// All of them are in line before the first is refused.
 		tx := mustBegin(t, t.Context(), ex)
@@ -1738,9 +1741,69 @@ func TestSQLiteRefusalAtOnceIsNoWait(t *testing.T) {
 		}
 		require.NoError(t, tx.Commit(t.Context()))
 		writers.Wait()
-		require.NoError(t, reading.Close())
-		assert.Equal(t, []string{"read", "0", "1", "2"}, noteIDs(t, ex))
+		assert.Equal(t, []string{"0", "1", "2"}, noteIDs(t, ex))
 	})
+}
+
+// TestSQLiteRefusesAJournalModeAtOnce proves SQLite does refuse one so: the busy
+// timeout, ten minutes here, is not waited out.
+func TestSQLiteRefusesAJournalModeAtOnce(t *testing.T) {
+	t.Parallel()
+	dsn := fileDSN(t, "_pragma=journal_mode(WAL)&_pragma=busy_timeout(600000)")
+	_, ex := openNotes(t, dsn, 0)
+	_, other := openNotes(t, dsn, 0)
+	_, err := ex.Exec(t.Context(), insertNote, "read")
+	require.NoError(t, err)
+	reading, err := other.Query(t.Context(), `SELECT id FROM notes`)
+	require.NoError(t, err)
+	require.True(t, reading.Next())
+	_, err = ex.Exec(t.Context(), `PRAGMA journal_mode = DELETE`)
+	requireBusy(t, err)
+	require.NoError(t, reading.Close())
+}
+
+// TestSQLiteFileNobodyLetsGoOf proves the writers in line at a file that is really
+// held, in real time, whichever call they make: the first two wait for it in vain, and
+// those behind them fail with the second, without a wait of their own.
+func TestSQLiteFileNobodyLetsGoOf(t *testing.T) {
+	t.Parallel()
+	const timeout = 3 * sqliteShortestWait / 2
+	dsn := fileDSN(t, fmt.Sprintf("_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(%d)", timeout.Milliseconds()))
+	_, ex := openNotes(t, dsn, 0)
+	_, other := openNotes(t, dsn, 0)
+	require.NoError(t, ex.turn.take(t.Context(), time.Minute))
+	held := mustBegin(t, t.Context(), other)
+
+	errs := make([]error, 6)
+	var writers sync.WaitGroup
+	for i := range errs {
+		writers.Go(func() {
+			switch i % 3 {
+			case 0:
+				_, errs[i] = ex.Begin(t.Context())
+			case 1:
+				errs[i] = ex.QueryRow(t.Context(), insertNote+` RETURNING id`, "x").Scan(new(string))
+			default:
+				_, errs[i] = ex.Exec(t.Context(), insertNote, "x")
+			}
+		})
+		require.Eventually(t, func() bool {
+			ex.turn.mu.Lock()
+			defer ex.turn.mu.Unlock()
+			return len(ex.turn.line) == i+1
+		}, 10*time.Second, time.Millisecond)
+	}
+	start := time.Now()
+	ex.turn.give()
+	writers.Wait()
+	assert.GreaterOrEqual(t, time.Since(start), 2*timeout)
+	for i, err := range errs {
+		requireBusy(t, err)
+		assert.Equal(t, i >= 2, strings.Contains(err.Error(), "as the write before it"), "writer %d: %v", i, err)
+	}
+	require.NoError(t, held.Rollback(t.Context()))
+	assert.Empty(t, noteIDs(t, ex))
+	requireFree(t, ex)
 }
 
 // TestSQLiteSecondWaitInVainInARow proves what a writer in line counts: the waits it

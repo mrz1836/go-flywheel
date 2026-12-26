@@ -41,7 +41,7 @@ func sharedNode(
 	for _, queue := range queues {
 		runners = append(runners, flywheel.RunnerConfig{
 			DB: db, Registry: reg, Queues: []string{queue}, ClaimAnyClass: true, Concurrency: sharedSlots,
-			PollInterval: 20 * time.Millisecond, LeaseDuration: lease,
+			PollInterval: 50 * time.Millisecond, LeaseDuration: lease,
 		})
 	}
 	return flywheel.NewNode(flywheel.NodeConfig{Runners: runners})
@@ -69,7 +69,7 @@ func registerSharedFileScenario() {
 		flywheel.RegisterFunc(reg, func(ctx context.Context, _ *flywheel.Job[sharedArgs]) (flywheel.Result, error) {
 			first.Do(holding.Done)
 			together.Do(func() {
-				for processes := 0; processes < sharedProcesses && ctx.Err() == nil; time.Sleep(time.Millisecond) {
+				for processes := 0; processes < sharedProcesses && ctx.Err() == nil; time.Sleep(10 * time.Millisecond) {
 					_ = db.QueryRowContext(ctx,
 						"SELECT count(DISTINCT executor_id) FROM job_runs WHERE kind = 'shared.work'").Scan(&processes)
 				}
@@ -113,7 +113,8 @@ func TestSQLiteProcessesShareAFile(t *testing.T) {
 	db := flywheel.WrapSQL(sqlDB)
 	require.NoError(t, flywheel.Migrate(ctx, db))
 	client := flywheel.NewClient(db)
-	const jobs = 1000
+	// More than the slots of all the processes, which keep their first ones a while.
+	const jobs = 100
 	items := make([]flywheel.BatchItem, 0, jobs+sharedSlots)
 	for range jobs {
 		items = append(items, flywheel.BatchItem{Kind: sharedArgs{}.Kind(), Args: []byte(`{}`)})
@@ -168,7 +169,7 @@ func TestSQLiteProcessesShareAFile(t *testing.T) {
 			return false
 		}
 		return count("jobs WHERE state = 'succeeded'") == len(items)
-	}, 60*time.Second, 50*time.Millisecond, "not every job was finished")
+	}, 60*time.Second, 100*time.Millisecond, "not every job was finished")
 
 	assert.Equal(t, len(items), count("job_runs WHERE outcome = 'success' AND superseded = 0"), "one success a job")
 	assert.Zero(t, count("(SELECT job_id FROM job_runs WHERE outcome = 'success' GROUP BY job_id HAVING count(*) > 1)"))

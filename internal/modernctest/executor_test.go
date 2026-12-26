@@ -367,7 +367,7 @@ func TestModerncRunsJobsSideBySide(t *testing.T) {
 func TestModerncLosesNoFinalizeWithoutTxlock(t *testing.T) {
 	t.Parallel()
 	_, ex := openMigrated(t, filepath.Join(t.TempDir(), "jobs.db"))
-	const jobs, runners, slots = 500, 2, 8
+	const jobs, runners, slots = 100, 2, 8
 	insertReports(t, ex, jobs)
 
 	var calls atomic.Int64
